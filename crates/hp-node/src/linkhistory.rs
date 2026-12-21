@@ -43,11 +43,11 @@
 //! restarts does not continue (the history copy is not resumed across a restart of N), so this
 //! needs no row in the store.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use hp_identity::devhistory::{ConvPlan, Fresh, HistorySender, Unit};
 use hp_session::graph::Node;
-use hp_store::sql::{params, OptionalExtension, Transaction};
+use hp_store::sql::{params, params_from_iter, OptionalExtension, Transaction};
 use hp_store::StoreError;
 use hp_wire::devrecord::{HistoryItem, MessageHead, UserText};
 use hp_wire::session::{ctype, Content, ContentObject};
@@ -130,30 +130,118 @@ impl Snapshot {
 
 type Loaded = (MessageHead, Vec<HistoryItem>, Vec<HistoryItem>);
 
-/// One message as the history copy sends it, or `None` when it is not sent (gone, expired, or a
-/// body that does not decode).
-fn load_message(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8], now_ms: u64) -> R<Option<Loaded>> {
-    type Row = (Vec<u8>, Vec<u8>, i64, i64, i64, Vec<u8>, i64, Option<i64>, i64, i64, Option<i64>, i64, i64);
-    let row: Option<Row> = tx
-        .prepare_cached(
-            "SELECT sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, expires_ms, edited, deleted, read_ms, delivery, graph_pos \
-             FROM message WHERE conv_id = ?1 AND message_id = ?2",
-        )?
-        .query_row(params![&conv[..], &id[..]], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?))
-        })
-        .optional()?;
-    let Some((sa, sd, sent, recv, ct, body, state, expires, edited, deleted, read, delivery, gpos)) = row else { return Ok(None) };
-    // the expiry pass has run (deleted = 2), or the time has passed: not sent
+/// Messages read ahead by one query, in [`Snapshot::load_wanted`]: the next ones of the fixed list
+/// of the same conversation (the order sends a conversation's messages in runs).
+const READ_AHEAD: usize = 64;
+
+impl Snapshot {
+    /// Loads every unit `sender` wants now, in one transaction (the history copy's pump). A message
+    /// unit that is not read yet reads it and the next `READ_AHEAD - 1` of its conversation's list
+    /// with one query each for the rows, their reactions and their edges, instead of three queries
+    /// a message. What is read ahead lives only for this call, at this `now_ms`: expiry and
+    /// deletions are still judged when the messages are loaded, never at an earlier pump.
+    pub fn load_wanted(&self, tx: &Transaction<'_>, sender: &mut HistorySender, now_ms: u64) -> R<()> {
+        let mut ahead: HashMap<[u8; 8], Option<Loaded>> = HashMap::new();
+        while sender.wants_units() {
+            let Some(u) = sender.next_unit() else { break };
+            let Unit::Message { conv, index } = u else {
+                self.load(tx, u, sender, now_ms)?;
+                continue;
+            };
+            let (Some(p), Some(list)) = (self.plan.get(conv), self.ids.get(conv)) else { continue };
+            let i = index as usize;
+            let Some(id) = list.get(i) else { continue };
+            if !ahead.contains_key(id) {
+                let run = list.get(i..(i + READ_AHEAD).min(list.len())).unwrap_or(&[]);
+                for (k, v) in load_batch(tx, &p.conv_id, run, now_ms)? {
+                    ahead.insert(k, v);
+                }
+            }
+            if let Some(Some((head, reactions, edges))) = ahead.remove(id) {
+                sender.push_message(&head, &reactions, &edges, now_ms).map_err(|_| StoreError::Corrupt("history message"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `n` placeholders after `?1`: `?2, ?3, …`.
+fn marks(n: usize) -> String {
+    (2..n + 2).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ")
+}
+
+/// [`load_message`] for a run of ids of one conversation, by three queries. An id that is gone,
+/// expired, or whose body does not decode maps to `None`, as `load_message` gives.
+fn load_batch(tx: &Transaction<'_>, conv: &[u8; 16], ids: &[[u8; 8]], now_ms: u64) -> R<Vec<([u8; 8], Option<Loaded>)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // a fixed number of placeholders, so each statement is prepared once: the run padded with
+    // its last id
+    let mut keys: Vec<Vec<u8>> = vec![conv.to_vec()];
+    keys.extend((0..READ_AHEAD).map(|k| ids.get(k).or(ids.last()).map(|x| x.to_vec()).unwrap_or_default()));
+    let m = marks(READ_AHEAD);
+    type Row = (Vec<u8>, MessageRow);
+    let rows: Vec<Row> = {
+        let sql = format!(
+            "SELECT message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, expires_ms, edited, deleted, read_ms, delivery, graph_pos FROM message WHERE conv_id = ?1 AND message_id IN ({m})"
+        );
+        let mut st = tx.prepare_cached(&sql)?;
+        let it = st.query_map(params_from_iter(keys.iter()), |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?)))
+        })?;
+        it.collect::<Result<_, _>>()?
+    };
+    let mut reactions: BTreeMap<[u8; 8], Vec<HistoryItem>> = BTreeMap::new();
+    {
+        let sql = format!("SELECT target, account, op, graph_pos, emoji FROM reaction WHERE conv_id = ?1 AND target IN ({m}) ORDER BY target, account, emoji");
+        let mut st = tx.prepare_cached(&sql)?;
+        let it = st.query_map(params_from_iter(keys.iter()), |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)))?;
+        for x in it {
+            let (t, acc, op, gpos, emoji) = x?;
+            let (Some(target), Some(account)) = (arr::<8>(&t), arr::<32>(&acc)) else { continue };
+            if emoji.is_empty() {
+                continue;
+            }
+            reactions.entry(target).or_default().push(HistoryItem::Reaction { conv_id: *conv, target, account, add: op == 1, graph_pos: gpos.max(0) as u64, emoji: UserText(emoji.into_bytes()) });
+        }
+    }
+    let mut edges: BTreeMap<[u8; 8], Vec<HistoryItem>> = BTreeMap::new();
+    {
+        let sql = format!("SELECT message_id, parent_id FROM message_parent WHERE conv_id = ?1 AND message_id IN ({m}) ORDER BY message_id, parent_id");
+        let mut st = tx.prepare_cached(&sql)?;
+        let it = st.query_map(params_from_iter(keys.iter()), |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        for x in it {
+            let (mid, pid) = x?;
+            let (Some(message_id), Some(parent_id)) = (arr::<8>(&mid), arr::<8>(&pid)) else { continue };
+            edges.entry(message_id).or_default().push(HistoryItem::ParentEdge { conv_id: *conv, message_id, parent_id });
+        }
+    }
+    let mut by_id: HashMap<[u8; 8], Loaded> = HashMap::new();
+    for (mid, row) in rows {
+        let Some(id) = arr::<8>(&mid) else { continue };
+        let Some(head) = head_of(conv, &id, row, now_ms)? else { continue };
+        let r = if head.deleted { Vec::new() } else { reactions.remove(&id).unwrap_or_default() };
+        let e = edges.remove(&id).unwrap_or_default();
+        by_id.insert(id, (head, r, e));
+    }
+    Ok(ids.iter().map(|id| (*id, by_id.remove(id))).collect())
+}
+
+type MessageRow = (Vec<u8>, Vec<u8>, i64, i64, i64, Vec<u8>, i64, Option<i64>, i64, i64, Option<i64>, i64, i64);
+
+/// A stored row as the history copy sends its head, or `None` when it is not sent (expired by the
+/// expiry pass or by `now_ms`, or a body that does not decode).
+fn head_of(conv: &[u8; 16], id: &[u8; 8], row: MessageRow, now_ms: u64) -> R<Option<MessageHead>> {
+    let (sa, sd, sent, recv, ct, body, state, expires, edited, deleted, read, delivery, gpos) = row;
     if deleted == 2 || expires.is_some_and(|t| t as u64 <= now_ms) {
         return Ok(None);
     }
-    // N refuses a body that does not decode, and its store could not load it: not sent (a3)
     if ContentObject::decode(&body).is_err() {
         return Ok(None);
     }
     let (Some(sender_account), Some(sender_device)) = (arr::<32>(&sa), arr::<16>(&sd)) else { return Err(StoreError::Corrupt("message sender")) };
-    let head = MessageHead {
+    Ok(Some(MessageHead {
         conv_id: *conv,
         message_id: *id,
         sender_account,
@@ -170,9 +258,25 @@ fn load_message(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8], now_ms: u64
         graph_pos: gpos.max(0) as u64,
         body_len: body.len() as u32,
         body: UserText(body),
-    };
+    }))
+}
+
+/// One message as the history copy sends it, or `None` when it is not sent (gone, expired, or a
+/// body that does not decode).
+fn load_message(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8], now_ms: u64) -> R<Option<Loaded>> {
+    let row: Option<MessageRow> = tx
+        .prepare_cached(
+            "SELECT sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, expires_ms, edited, deleted, read_ms, delivery, graph_pos \
+             FROM message WHERE conv_id = ?1 AND message_id = ?2",
+        )?
+        .query_row(params![&conv[..], &id[..]], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?))
+        })
+        .optional()?;
+    let Some(row) = row else { return Ok(None) };
+    let Some(head) = head_of(conv, id, row, now_ms)? else { return Ok(None) };
     // a deleted message has no reactions (apply_delete removed them); its edges stay
-    let reactions = if deleted == 1 { Vec::new() } else { load_reactions(tx, conv, id)? };
+    let reactions = if head.deleted { Vec::new() } else { load_reactions(tx, conv, id)? };
     let edges: Vec<HistoryItem> = {
         let mut st = tx.prepare_cached("SELECT parent_id FROM message_parent WHERE conv_id = ?1 AND message_id = ?2 ORDER BY parent_id")?;
         let it = st.query_map(params![&conv[..], &id[..]], |r| r.get::<_, Vec<u8>>(0))?;

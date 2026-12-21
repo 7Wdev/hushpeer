@@ -604,7 +604,32 @@ The mobile renderer passes the surface configuration required by the locked vers
   - **The upkeep on `main` (stand-in, 2026-12-16): gate on `2300e82`.** Windows (`hp-*` crates built from scratch, `HP_CRASH_STRIDE=10`, `hp-netsim` single-threaded): clippy clean on 17 crates; release 571 passed, 0 failed, 17 ignored; debug `hp-wire`/`hp-crypto`/`hp-identity` 290 passed, 0 failed, 1 ignored; the burst tests 3 of 3 and the crash test passed. Linux (Cloud helper): release 571 passed, 0 failed. Migration 8 changed in place (`rotation_unsent`), so a store made with an earlier M5a build must be made again.
   - **Next, before 6a (z1, found by the stand-in; issue #1, comment 7785337892; Cloud helper):** an edit to empty text, or a link preview with an invalid URL, stores a body that does not decode, and then the account does not open at the next start. Fix: refuse such an object when it is sent, tell the user, and let `store::load` pass over one bad row.
   - **Open (from reading, comment 7785596909; proposed for 6b, waits for orch):** a joiner's messages sent before it has the inviter's address key set stay bound to the invite tag (`outbox.tag0`), so they never arrive once the inviter stops listening on that tag.
-- **Step 8, the device link in the simulator (orch's implementor, 2026-12-17; uncommitted, gate running):**
+- **The history copy's profile (2026-12-17, reported to orch; temporary instrumentation, removed):**
+  - Run: desktop CPU, 10 000 × 2 KB in 20 conversations, 3.3 MB/s.
+  - Per side over the copy:
+    - E: store loads 4 307 ms; sealing and framing 25 ms.
+    - N: opening 21 ms; import transactions 3 120 ms; the engine's `commit_and_release` 1 331 ms over 137 iterations (max 88 ms).
+    - E and Bob: `commit_and_release` 1 834 ms.
+  - SQLite on both engine threads is the bound, not the crypto. E, N and Bob share one machine in the simulator.
+  - Proposed, none changing a constant or a rule:
+    - (a) E's loads on a reader connection off the engine thread;
+    - (b) N's writes on a writer thread, as §2.7 prescribes;
+    - (c) no full engine commit (every session re-encoded) for iterations where only the copy changed something;
+    - (d) batched SELECTs for a unit range.
+    - (a) and (b) need reader and writer connections in `hp-store`.
+  - **Orch's order:** (c) and (d) first, then 6e's engine side, then (a) and (b) only if the target is still missed. Rules for (a) and (b): post on issue #1 before touching `hp-store`; the reader is query_only, and the writer is the only writer during the copy; both take their keys from the same vault path, wiped after use; a crash test shows a half-written import batch never acks.
+  - **(c) and (d) built, uncommitted, gate running:**
+    - (d): `linkhistory::Snapshot::load_wanted` reads a run of up to 64 ids of a conversation with three queries. What it reads ahead lives only for one pump's transaction, so expiry and deletion are still judged at the load. The pump calls it. New test `batched_reads_load_what_single_reads_load`.
+    - (c): N emits the import's view effects at once, without dirtying the engine, so no session re-encoding happens for the copy alone.
+    - **Re-measured** (10 000 × 2 KB, two runs):
+
+      | CPU | Before | After |
+      |---|---|---|
+      | Desktop | 3.1 MB/s | **6.2–6.4 MB/s**, meeting D2's ≥ 5 MB/s in the simulator |
+      | Budget phone | 0.7 MB/s | 1.2–1.3 MB/s |
+
+      L2 is copied in 1.29 s (was 3.41 s), still row for row. The resume after a drop takes 3.10 s on desktop (was 6.36 s) and 41.88 s on the budget phone (was 49.01 s).
+- **Step 8, the device link in the simulator (orch's implementor, 2026-12-17; committed, bb672f4 and rebased onto 6d as 4890383):**
   - **Results (this PC; contact Bob on Wi-Fi, E and N on the access named; wide-area paths):**
     - **Link time**, from both confirmations to N's `LinkDone`, no history, 3 runs each:
 

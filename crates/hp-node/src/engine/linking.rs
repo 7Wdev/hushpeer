@@ -355,9 +355,12 @@ impl Engine {
                     }
                 }
                 DlOut::Effects(fx) => {
-                    if let Some(live) = self.live.as_mut() {
-                        live.extra_fx.extend(fx);
-                        live.dirty = true;
+                    // written in the import's own transaction: only their events go now, with no
+                    // engine commit (which re-encodes every session) for the copy alone
+                    if let Some(live) = self.live.as_ref() {
+                        for f in &fx {
+                            live.emit_effect(f, &self.ev);
+                        }
                     }
                 }
             }

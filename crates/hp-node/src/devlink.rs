@@ -819,13 +819,7 @@ impl ELink {
         // message makes room for more units
         loop {
             if let Some(snap) = c.snapshot.as_ref() {
-                let r = store.transaction(|tx, _| {
-                    while sender.wants_units() {
-                        let Some(u) = sender.next_unit() else { break };
-                        snap.load(tx, u, sender, now)?;
-                    }
-                    Ok(())
-                });
+                let r = store.transaction(|tx, _| snap.load_wanted(tx, sender, now));
                 if r.is_err() {
                     abort_on(&mut self.wires, link, Some(sess), AbortReason::Internal, out);
                     c.sess = None;

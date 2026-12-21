@@ -602,3 +602,75 @@ fn a6_speed() {
     let mb = bytes as f64 / 1e6;
     println!("PROBE {mb:.1} MB of records; E loads {load:?} ({:.1} MB/s); N imports {import:?} ({:.1} MB/s)", mb / load.as_secs_f64(), mb / import.as_secs_f64());
 }
+
+/// The pump's batched reads (`load_wanted`, profile fix (d)) give the sender exactly what the
+/// per-unit `load` gives, message for message, with a deleted, an expired and a gone message in
+/// the runs and more than one read-ahead run per conversation.
+#[test]
+fn batched_reads_load_what_single_reads_load() {
+    let mut e = store("e-batch");
+    let peers: Vec<[u8; 32]> = (1..=3u8).map(|i| [0x40 + i; 32]).collect();
+    for p in &peers {
+        contact(&e, p);
+        conv(&e, p);
+    }
+    for k in 0..300u32 {
+        let p = &peers[(k % 3) as usize];
+        let id = (k as u64 + 1).to_be_bytes();
+        let b = text(5_000 + u64::from(k), vec![], &format!("m{k}"));
+        e.conn()
+            .execute(
+                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, ?6, 1, 2, ?7)",
+                params![&cv(p)[..], &id[..], &p[..], &[7u8; 16][..], 5_000 + i64::from(k), b, i64::from(k)],
+            )
+            .unwrap();
+        if k > 2 {
+            let parent = (k as u64 - 2).to_be_bytes();
+            e.conn().execute("INSERT INTO message_parent (conv_id, message_id, parent_id) VALUES (?1, ?2, ?3)", params![&cv(p)[..], &id[..], &parent[..]]).unwrap();
+        }
+        if k % 7 == 0 {
+            e.conn().execute("INSERT INTO reaction (conv_id, target, account, emoji, op, graph_pos) VALUES (?1, ?2, ?3, 'x', 1, 1)", params![&cv(p)[..], &id[..], &p[..]]).unwrap();
+        }
+    }
+    let marker = ContentObject { ctype: ctype::DELETE, sent_ms: 1, parents: vec![], payload: 10u64.to_be_bytes().to_vec() }.encode().unwrap();
+    e.conn().execute("UPDATE message SET deleted = 1, body = ?1 WHERE message_id = ?2", params![marker, &10u64.to_be_bytes()[..]]).unwrap();
+    e.conn().execute("UPDATE message SET expires_ms = 50 WHERE message_id = ?1", [&20u64.to_be_bytes()[..]]).unwrap();
+    e.conn().execute("UPDATE message SET body = x'01' WHERE message_id = ?1", [&30u64.to_be_bytes()[..]]).unwrap();
+    let snap = e.transaction(|tx, _| Snapshot::take(tx)).unwrap();
+    // one copy through single loads, one through batched loads, the same window
+    let run = |batched: bool, e: &mut Store| -> Vec<Vec<u8>> {
+        let mut s = HistorySender::new(&snap.plan);
+        let mut out = Vec::new();
+        let mut upto = 0u64;
+        loop {
+            e.transaction(|tx, _| {
+                if batched {
+                    snap.load_wanted(tx, &mut s, 100)
+                } else {
+                    while s.wants_units() {
+                        let Some(u) = s.next_unit() else { break };
+                        snap.load(tx, u, &mut s, 100)?;
+                    }
+                    Ok(())
+                }
+            })
+            .unwrap();
+            match s.next_message() {
+                Some(SealedInner::HistoryRecords(r)) => {
+                    upto += r.len() as u64;
+                    out.extend(r.iter().map(|x| [&[x.kind][..], &x.body[..]].concat()));
+                }
+                Some(SealedInner::HistoryEnd(c)) => {
+                    out.push(c.to_be_bytes().to_vec());
+                    return out;
+                }
+                _ => unreachable!(),
+            }
+            s.on_ack(upto).unwrap();
+        }
+    };
+    let single = run(false, &mut e);
+    let batched = run(true, &mut e);
+    assert!(single.len() > 300);
+    assert_eq!(batched, single, "the same records, in the same order");
+}
