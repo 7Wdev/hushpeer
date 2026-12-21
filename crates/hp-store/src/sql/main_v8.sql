@@ -13,18 +13,25 @@ CREATE TABLE sync_lww (              -- newest op applied per key (§4.2)
   kind INTEGER NOT NULL, key BLOB NOT NULL, counter INTEGER NOT NULL,
   device_id BLOB NOT NULL CHECK (length(device_id) = 16), tombstone_until_ms INTEGER,
   undoes BLOB,                       -- §4.4 (step 6b, in place): kind 6 only, the named Block's counter (8, BE) ‖ device_id (16)
+  blocked_ms INTEGER, source INTEGER, -- §4.3 (in place, orch 7808384432): kind 5 only, the Block's body, the same on every device
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (kind, key),
-  CHECK ((kind = 6) = (undoes IS NOT NULL)), CHECK (undoes IS NULL OR length(undoes) = 24));
+  CHECK ((kind = 6) = (undoes IS NOT NULL)), CHECK (undoes IS NULL OR length(undoes) = 24),
+  CHECK ((kind = 5) = (blocked_ms IS NOT NULL)), CHECK ((kind = 5) = (source IS NOT NULL)), CHECK (source IS NULL OR source IN (1, 2, 3)),
+  CHECK (kind NOT IN (5, 6) OR length(key) = 56));   -- a Block's own op id, or the Block an Unblock names, after the account
 ALTER TABLE account ADD COLUMN sync_hash_key_sealed BLOB;  -- §4.4: 32 B sync_hash_key, sealed under the device key; made at creation, linking and restore
 CREATE TABLE sync_pending (          -- §4.4: an op that has not yet left for an own device; no op bytes
   to_device BLOB NOT NULL CHECK (length(to_device) = 16),
   kind INTEGER NOT NULL CHECK (kind BETWEEN 1 AND 20), key BLOB NOT NULL CHECK (length(key) >= 1),
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (to_device, kind, key));
 CREATE TABLE sync_gone (             -- §4.4: a deletion older than SYNC_TOMBSTONE, shrunk to key_hash and op id, kept for good
-  kind INTEGER NOT NULL CHECK (kind IN (4, 11)),   -- ContactRemoved, InviteRevoked
+  kind INTEGER NOT NULL CHECK (kind IN (4, 5, 6, 11)),   -- ContactRemoved, InviteRevoked; a Block and its Unblock, or a lone Unblock (§4.3)
   key_hash BLOB NOT NULL CHECK (length(key_hash) = 8), counter INTEGER NOT NULL CHECK (counter >= 1),
   device_id BLOB NOT NULL CHECK (length(device_id) = 16),
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (kind, key_hash, counter, device_id));
+CREATE TABLE sync_mark (             -- §4.3 (in place, orch 7808670964, Q-S19): an Unblock row (kind 6, by its key) that own device
+  to_device BLOB NOT NULL CHECK (length(to_device) = 16),   -- to_device has not yet shown it holds: it may not shrink to sync_gone
+  key BLOB NOT NULL CHECK (length(key) = 56),
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (to_device, key));
 CREATE TABLE manifest_publish_pending (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(slot)

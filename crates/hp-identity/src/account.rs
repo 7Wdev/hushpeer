@@ -12,6 +12,7 @@ use hp_wire::consts::{
     REUSABLE_PREKEY_ROTATION, RESTORE_BEACON_HOLD, SPK_GRACE, SPK_ROTATION, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use hp_wire::{AddressKeySet, ContactRequest, OwnAddressKeySet, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
+use hp_wire::devrecord::StateItem;
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
@@ -217,11 +218,40 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
     // an own device's label and last sight go with it (M5a §3.2), and only the own account's: a
     // contact knows our device ids from our manifest and could list and drop one of them
     tx.execute("DELETE FROM own_device WHERE device_id = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
+    // so do the sync ops still waiting for it (M5a §4.4; Stand-in's review of 6b, point 4), also
+    // only the own account's
+    tx.execute("DELETE FROM sync_pending WHERE to_device = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
+    // and its marks on the Unblock rows, which no longer wait for it (M5a §4.3, Q-S19)
+    tx.execute("DELETE FROM sync_mark WHERE to_device = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
     Ok(())
 }
 
 /// Verifies and accepts a received (or own) manifest (M1a §5.2, §5.3).
 pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 32]>, now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
+    accept_manifest_in(store, bytes, expected, None, now_ms)
+}
+
+/// E at a link's commit point (M5a §2.5 step 5): accepts the new own manifest, which adds
+/// `linked` (N), as [`accept_manifest`], except that N is marked only on the `Unblock` rows it did
+/// not get in `sent`, the state stream E sent it (orch, 2026-12-17: N holds exactly E's kind 6
+/// rows then, so E adds no mark for N on them; a row stored or replaced here since the export is
+/// marked). Refused if the manifest is not the own account's or does not list N.
+pub fn accept_linked_manifest(store: &mut Store, bytes: &[u8], linked: &[u8; DEVICE_ID_LEN], sent: &[StateItem], now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
+    let own: Vec<u8> = store.conn().query_row("SELECT account_id FROM account WHERE id = 1", [], |r| r.get(0))?;
+    let own: [u8; 32] = arr(&own, "account_id")?;
+    if !verify_manifest(bytes, Some(&own))?.devices.iter().any(|d| d.device_id == *linked) {
+        return Err(IdentityError::InvalidInput("the manifest does not list the linked device"));
+    }
+    accept_manifest_in(store, bytes, Some(&own), Some((linked, sent)), now_ms)
+}
+
+fn accept_manifest_in(
+    store: &mut Store,
+    bytes: &[u8],
+    expected: Option<&[u8; 32]>,
+    linked: Option<(&[u8; DEVICE_ID_LEN], &[StateItem])>,
+    now_ms: u64,
+) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
     let m = verify_manifest(bytes, expected)?;
     let stored = load_manifest(store, &m.account_id)?;
     let d = decide(stored.as_ref().map(|(m, b)| (m, b.as_slice())), &m, bytes)?;
@@ -248,6 +278,18 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
                         drop_unlisted_waiting(tx, &m.account_id, old.version, &m.devices)?;
                     }
                     prune_contact_sets(tx, sealer, &m.account_id)?;
+                } else if let Some((old, _)) = &stored {
+                    // an own device linked since: it must show it holds every Unblock row here
+                    // before one shrinks (M5a §4.3, Q-S19)
+                    let me: Option<Vec<u8>> = tx.query_row("SELECT device_id FROM device_self WHERE id = 1", [], |r| r.get(0)).optional()?;
+                    for d in m.devices.iter().filter(|d| !old.devices.iter().any(|o| o.device_id == d.device_id)) {
+                        match linked {
+                            _ if me.as_deref() == Some(&d.device_id[..]) => {}
+                            // E, linking N: N holds the rows it got (orch, 2026-12-17)
+                            Some((n, sent)) if *n == d.device_id => crate::syncstore::mark_linked_here(tx, n, sent)?,
+                            _ => crate::syncstore::mark_linked(tx, &d.device_id)?,
+                        }
+                    }
                 }
                 Ok(())
             })?;
@@ -292,11 +334,26 @@ pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn
                     "UPDATE own_spk SET superseded_ms = ?1, delete_after_ms = ?2 WHERE spk_id = ?3",
                     params![now_ms as i64, (now_ms + ms_of(SPK_GRACE)) as i64, id],
                 )?;
-                tx.execute(
-                    "UPDATE own_spk SET superseded_ms = coalesce(superseded_ms, ?1), delete_after_ms = ?2 \
-                     WHERE spk_id = (SELECT spk_id FROM own_spk WHERE created_s <= ?3 ORDER BY created_s DESC, spk_id DESC LIMIT 1)",
-                    params![now_ms as i64, (now_ms + ms_of(SPK_GRACE)) as i64, latest_not_ahead_s(now_ms)],
-                )?;
+                let used: Option<u32> = tx
+                    .query_row("SELECT spk_id FROM own_spk WHERE created_s <= ?1 ORDER BY created_s DESC, spk_id DESC LIMIT 1", [latest_not_ahead_s(now_ms)], |r| r.get(0))
+                    .optional()?;
+                if let Some(used) = used {
+                    tx.execute(
+                        "UPDATE own_spk SET superseded_ms = coalesce(superseded_ms, ?1), delete_after_ms = ?2 WHERE spk_id = ?3",
+                        params![now_ms as i64, (now_ms + ms_of(SPK_GRACE)) as i64, used],
+                    )?;
+                    // Stand-in's review of 6a, point 1: an older prekey that peers still use (the
+                    // clock ran slow) opens setups for its full grace from now, so the rows of
+                    // the setups that may name it last as long, plus the skew. A row does not
+                    // say which prekey its setup named, so every row with a deadline is kept so
+                    // long; none is kept shorter.
+                    if used != id {
+                        tx.execute(
+                            "UPDATE seen_setup SET until_ms = max(until_ms, ?1) WHERE until_ms > 0",
+                            [(now_ms + ms_of(SPK_GRACE) + hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64) as i64],
+                        )?;
+                    }
+                }
                 tx.execute("INSERT INTO own_spk (spk_id, created_s, record, seed_sealed) VALUES (?1, ?2, ?3, ?4)", params![new_id, secs(now_ms) as i64, &rec[..], sealed])?;
                 mark_unsent(tx, "spk_id", i64::from(new_id))?;
                 // M1b C3: a setup accepted until now named the prekey just superseded or the one
@@ -1454,24 +1511,32 @@ pub fn eligible_intro_keys(store: &Store) -> Result<Vec<SecretBytes<32>>> {
 
 /// Blocks an account (M1a §8.5).
 pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
-    txn(store, |tx, _| {
-        tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&account_id[..], now_ms as i64, source])?;
-        tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
-        tx.execute("DELETE FROM prekey WHERE account_id = ?1", [&account_id[..]])?;
-        tx.execute("DELETE FROM request WHERE requester_id = ?1", [&account_id[..]])?;
-        tx.execute("DELETE FROM address_key_set WHERE account_id = ?1", [&account_id[..]])?;
-        tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
-        // a blocked account is no mailbox: its slot is freed and it is never asked again (§5.2)
-        tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
-        tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
-        Ok(())
-    })?;
+    txn(store, |tx, _| block_rows(tx, account_id, source, now_ms))?;
     store.note_key_deletion();
     Ok(())
 }
 
+/// [`block`]'s rows, in the caller's transaction (with its sync op: `syncstore::block_with_op`).
+pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
+    tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&account_id[..], now_ms as i64, source])?;
+    tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM prekey WHERE account_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM request WHERE requester_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM address_key_set WHERE account_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
+    // a blocked account is no mailbox: its slot is freed and it is never asked again (§5.2)
+    tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
+    tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
+    Ok(())
+}
+
 pub fn unblock(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
-    txn(store, |tx, _| Ok(tx.execute("DELETE FROM blocklist WHERE account_id = ?1", [&account_id[..]])?))?;
+    txn(store, |tx, _| unblock_rows(tx, account_id))
+}
+
+/// [`unblock`]'s rows, in the caller's transaction (with its sync op: `syncstore::unblock_with_op`).
+pub(crate) fn unblock_rows(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    tx.execute("DELETE FROM blocklist WHERE account_id = ?1", [&account_id[..]])?;
     Ok(())
 }
 

@@ -1767,14 +1767,14 @@ impl Engine {
                 if peer == live.account.account_id {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "own account");
                 }
-                if let Err(e) = account::block(&mut live.store, &peer, BLOCK_SOURCE_CONTACT, now) {
+                // M5a §4.2: the own other devices block it too, by the op made in the block's own
+                // transaction (Stand-in's review of 6b, point 3)
+                if let Err(e) = hp_identity::syncstore::block_with_op(&mut live.store, live.repair.key(), &live.account, &peer, BLOCK_SOURCE_CONTACT, now) {
                     return err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}"));
                 }
                 live.dev.block(peer);
                 live.backup_dirty = true;
                 live.contacts.remove(&peer);
-                // M5a §4.2: the own other devices block it too
-                live.repair.made(&mut live.store, &live.account, hp_wire::sync::SyncBody::Block { account_id: peer, blocked_ms: now, source: BLOCK_SOURCE_CONTACT }, now);
                 keys_changed = live.rotate_keys(now, rng);
                 let _ = self.ev.send(Event::Blocked { conv, blocked: true });
             }
@@ -1808,16 +1808,14 @@ impl Engine {
             },
             Command::Unblock { conv } => {
                 let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
-                if let Err(e) = account::unblock(&mut live.store, &peer) {
+                // M5a §4.3: the Unblock names the Block stored here (with none, none goes), made
+                // in the unblock's own transaction (Stand-in's review of 6b, point 3)
+                if let Err(e) = hp_identity::syncstore::unblock_with_op(&mut live.store, live.repair.key(), &live.account, &peer, now) {
                     return err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}"));
                 }
                 // the keys were rotated: talking again needs a new invite (HLD §5.6)
                 live.dev.blocked.remove(&peer);
                 live.backup_dirty = true;
-                // M5a §4.3: the Unblock names the Block stored here; with none, none goes
-                if let Ok(Some(body)) = hp_identity::syncstore::unblock_body(live.store.conn(), &peer) {
-                    live.repair.made(&mut live.store, &live.account, body, now);
-                }
                 let _ = self.ev.send(Event::Blocked { conv, blocked: false });
             }
             Command::SendText { conv, text, reply_to, preview } => {
@@ -5038,7 +5036,7 @@ mod own_delivery_tests {
         let manifest = build_manifest(&keys.aik, vec![e.device_entry(1), n_entry], vec![], cur.version, 1, &mut rng).unwrap();
         let items = export_state(&store_e, &e, &root, &manifest, &n_rec).unwrap();
         let mut vault_n = InMemoryVault::new(&mut rng);
-        let (mut store_n, n) = Account::create_from_link(&dir_n, &mut vault_n, &mut NoAuth, &mut rng, T0, n_keys(), &n_rec, &n_seed, items).unwrap();
+        let (mut store_n, n) = Account::create_from_link(&dir_n, &mut vault_n, &mut NoAuth, &mut rng, T0, n_keys(), &n_rec, &n_seed, items, &e.device.device_id).unwrap();
         assert_eq!(spk_of(&store_n, &own, &e.device.device_id), Some(1));
 
         let mut dev_e = device_of(&store_e, &e);
@@ -5305,7 +5303,7 @@ mod own_fixture {
         let manifest = build_manifest(&keys.aik, vec![e.device_entry(1), n_entry], vec![], cur.version, 1, &mut rng).unwrap();
         let items = export_state(&store_e, &e, &root, &manifest, &n_rec).unwrap();
         let mut vault_n = InMemoryVault::new(&mut rng);
-        let (store_n, n) = Account::create_from_link(&dirs[1], &mut vault_n, &mut NoAuth, &mut rng, T0, n_keys(), &n_rec, &n_seed, items).unwrap();
+        let (store_n, n) = Account::create_from_link(&dirs[1], &mut vault_n, &mut NoAuth, &mut rng, T0, n_keys(), &n_rec, &n_seed, items, &e.device.device_id).unwrap();
         account::accept_manifest(&mut store_e, &manifest, Some(&own), T0).unwrap();
         account::accept_prekey(&mut store_e, &own, &n_rec, T0).unwrap();
         store_e.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'B', 'b', 0)", params![&B[..]]).unwrap();
@@ -5485,9 +5483,14 @@ mod repair_tests {
         syncstore::digest(s, &hk, own).unwrap()
     }
 
+    /// The row at `key`; for a `Block` or `Unblock`, the newest row of the account `key`.
     fn lww(s: &Store, kind: u8, key: &[u8]) -> Option<(OpId, Option<Vec<u8>>)> {
         s.conn()
-            .query_row("SELECT counter, device_id, undoes FROM sync_lww WHERE kind = ?1 AND key = ?2", params![kind, key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?)))
+            .query_row(
+                "SELECT counter, device_id, undoes FROM sync_lww WHERE kind = ?1 AND (key = ?2 OR (kind IN (5, 6) AND substr(key, 1, 32) = ?2)) ORDER BY counter DESC, device_id DESC LIMIT 1",
+                params![kind, key],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?)),
+            )
             .optional()
             .unwrap()
             .map(|(c, d, u)| (OpId { counter: c as u64, device_id: d.try_into().unwrap() }, u))
@@ -5542,7 +5545,7 @@ mod repair_tests {
         let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
         re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 1, source: 1 }, T0 + 1);
         let (b1, _) = lww(&o.store_e, sync_kind::BLOCK, &X).unwrap();
-        let body = syncstore::unblock_body(o.store_e.conn(), &X).unwrap().unwrap();
+        let body = syncstore::unblock_bodies(o.store_e.conn(), &X).unwrap().pop().unwrap();
         re.made(&mut o.store_e, &o.e, body, T0 + 2);
         let (u1, undoes) = lww(&o.store_e, sync_kind::UNBLOCK, &X).unwrap();
         assert_eq!(undoes.as_deref(), Some(&[&b1.counter.to_be_bytes()[..], &b1.device_id[..]].concat()[..]));
@@ -5648,6 +5651,102 @@ mod repair_tests {
         o.cleanup();
     }
 
+    fn set_ms(s: &Store, k: &str, v: u64) {
+        s.conn().execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![k, &v.to_be_bytes()[..]]).unwrap();
+    }
+
+    fn get_ms(s: &Store, k: &str) -> u64 {
+        let v: Vec<u8> = s.conn().query_row("SELECT value FROM settings WHERE key = ?1", [k], |r| r.get(0)).unwrap();
+        u64::from_be_bytes(v.try_into().unwrap())
+    }
+
+    /// Stand-in's review of 6b, point 2: a daily digest time stored under a clock a year fast
+    /// does not stop the daily digest for a year, also across a restart: more than a day plus
+    /// `PREKEY_FUTURE_SKEW` ahead, it is due now. Within that it waits.
+    #[test]
+    fn a_daily_digest_time_from_a_fast_clock_is_due_now() {
+        let mut o = linked("rp-fastday", 78);
+        let own = o.e.account_id;
+        let skew = hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64;
+        both_know_b(&mut o);
+        let now = T0 + DAY;
+        set_ms(&o.store_e, "sync_daily_ms", now + DAY + skew);
+        let mut re = Repair::new(&o.store_e, now);
+        assert!(re.step(&mut o.store_e, &o.e, &mut o.dev_e, now, &mut o.rng).evs.is_empty(), "a day plus the skew ahead: it waits");
+        set_ms(&o.store_e, "sync_daily_ms", T0 + 365 * DAY);
+        let mut re = Repair::new(&o.store_e, now);
+        let s = re.step(&mut o.store_e, &o.e, &mut o.dev_e, now, &mut o.rng);
+        let got = o.deliver_n(&s.evs, now);
+        let mut rn = Repair::new(&o.store_n, T0);
+        assert_eq!(hear(&mut rn, &own, got), 1, "one digest to N");
+        assert_eq!(get_ms(&o.store_e, "sync_daily_ms"), now + DAY, "the next a day from now");
+        o.cleanup();
+    }
+
+    /// Stand-in's review of 6b, point 2: a link that went down under a clock a year fast does
+    /// not keep the lists off a mailbox for a year. The seven days start again when the clock is
+    /// right (the time is past the skew ahead), never sooner: a list reaches a mailbox only after
+    /// seven days without a link as this device's clock counts them.
+    #[test]
+    fn a_link_gone_under_a_fast_clock_lets_the_lists_wait_seven_days_from_now() {
+        let mut o = linked("rp-fastlink", 79);
+        let (own, ed, nd) = (o.e.account_id, o.e.device.device_id, o.n.device.device_id);
+        both_know_b(&mut o);
+        let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
+        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: false }, T0 + 1);
+        re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 2, &mut o.rng);
+        commit(&mut o.store_e, &mut re);
+        // a link to N comes up and goes down while E's clock runs a year fast
+        let fast = T0 + 365 * DAY;
+        re.own_node(nd, NODE_N, fast);
+        re.link_up(1, NODE_N, fast);
+        re.link_down(1, fast);
+        // the clock is right again
+        let now = T0 + DAY;
+        re.step(&mut o.store_e, &o.e, &mut o.dev_e, now, &mut o.rng);
+        commit(&mut o.store_e, &mut re);
+        // N's own lists wait: its link to E went down just after
+        rn.own_node(ed, NODE_E, now + 1);
+        rn.link_up(1, NODE_E, now + 1);
+        rn.link_down(1, now + 1);
+        // E's lists wait seven days from now: none goes a moment before
+        let lists_of_e = |o: &mut Own, re: &mut Repair, rn: &mut Repair, t: u64| {
+            let sn = rn.step(&mut o.store_n, &o.n, &mut o.dev_n, t, &mut o.rng);
+            commit(&mut o.store_n, rn);
+            let got = o.deliver_e(&sn.evs, t);
+            assert_eq!(hear(re, &own, got), 1, "N's digest");
+            let se = re.step(&mut o.store_e, &o.e, &mut o.dev_e, t, &mut o.rng);
+            commit(&mut o.store_e, re);
+            assert!(se.link.is_empty());
+            lists(&own, &o.deliver_n(&se.evs, t))
+        };
+        assert_eq!(lists_of_e(&mut o, &mut re, &mut rn, now + 7 * DAY - 1), 0, "within the seven days from now");
+        assert!(lists_of_e(&mut o, &mut re, &mut rn, now + 8 * DAY) > 0, "past seven days from now, through a mailbox");
+        o.cleanup();
+    }
+
+    /// Stand-in's review of 6b, point 2: a shrink time set under a clock a year fast does not
+    /// keep old removals out of `sync_gone` for a year.
+    #[test]
+    fn a_shrink_time_from_a_fast_clock_is_due_now() {
+        let mut o = linked("rp-fastshrink", 80);
+        let ed = o.e.device.device_id;
+        both_know_b(&mut o);
+        let mut re = Repair::new(&o.store_e, T0);
+        re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 365 * DAY, &mut o.rng);
+        commit(&mut o.store_e, &mut re);
+        o.store_e
+            .conn()
+            .execute("INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms) VALUES (?1, ?2, 1, ?3, ?4)", params![sync_kind::CONTACT_REMOVED, &X[..], &ed[..], (T0 + DAY) as i64])
+            .unwrap();
+        re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 2 * DAY, &mut o.rng);
+        commit(&mut o.store_e, &mut re);
+        assert!(lww(&o.store_e, sync_kind::CONTACT_REMOVED, &X).is_none(), "the old removal shrank");
+        let gone: i64 = o.store_e.conn().query_row("SELECT count(*) FROM sync_gone", [], |r| r.get(0)).unwrap();
+        assert_eq!(gone, 1);
+        o.cleanup();
+    }
+
     /// A start after more than `BUNDLE_MAX_LIFETIME` offline sends a digest at once.
     #[test]
     fn a_start_after_three_days_offline_sends_a_digest() {
@@ -5656,10 +5755,12 @@ mod repair_tests {
         // a device whose clock is 0 sends no digest
         both_know_b(&mut o);
         let set = |s: &Store, k: &str, v: u64| s.conn().execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![k, &v.to_be_bytes()[..]]).unwrap();
-        set(&o.store_e, "sync_daily_ms", T0 + 30 * DAY);
+        // the daily digest is not due (a time more than a day ahead would be: point 2)
+        set(&o.store_e, "sync_daily_ms", T0 + 3 * DAY);
         set(&o.store_e, "sync_alive_ms", T0);
         let mut re = Repair::new(&o.store_e, T0 + 2 * DAY);
         assert!(re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 2 * DAY, &mut o.rng).evs.is_empty(), "two days: no trigger");
+        set(&o.store_e, "sync_daily_ms", T0 + 5 * DAY);
         set(&o.store_e, "sync_alive_ms", T0);
         let mut re = Repair::new(&o.store_e, T0 + 4 * DAY);
         let s = re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 4 * DAY, &mut o.rng);
@@ -5885,6 +5986,142 @@ mod linkonly_tests {
         for d in dirs {
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+}
+
+/// Stand-in's review of 6b, point 3: a block (or unblock) and its sync op are one transaction, so
+/// no stop between them leaves a block the own other devices never learn of; a failure to make
+/// the op is reported and changes nothing. An account whose hash key is not made yet still makes
+/// the op: its rows wait until the repair has the key.
+#[cfg(test)]
+mod block_op_tests {
+    use super::own_fixture::{linked, Own, T0};
+    use super::{conv_of, Config, Engine, Platform};
+    use crate::api::{Command, ConvId, ErrorKind, Event};
+    use crate::power::{Clock, SimulatedPower};
+    use hp_crypto::test_rng::TestRng;
+    use hp_identity::account;
+    use hp_platform::{KeyVault, NoAuth};
+    use hp_store::sql::{params, OptionalExtension};
+    use hp_store::Store;
+    use hp_wire::consts::SYNC_COUNTER_MAX;
+    use hp_wire::sync::sync_kind;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    const X: [u8; 32] = [0x58; 32];
+
+    struct At(u64);
+    impl Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    /// E's engine on its stored state at `now`, without links, and its events.
+    fn start(dir: &std::path::Path, vault: Box<dyn KeyVault + Send>, now: u64) -> (Engine, tokio::runtime::Runtime, mpsc::UnboundedReceiver<Event>) {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (me, _) = mpsc::unbounded_channel();
+        let (ev, evr) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.to_path_buf());
+        cfg.discovery = false;
+        let plat = Platform {
+            vault,
+            auth: Box::new(NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(now)),
+            rng: Box::new(TestRng::seeded(8)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
+        e.open_existing().unwrap();
+        (e, rt, evr)
+    }
+
+    /// E with a conversation with X (not a contact), stored, then its engine started.
+    fn setup(name: &str, seed: u64, prep: impl FnOnce(&Store)) -> (Engine, tokio::runtime::Runtime, mpsc::UnboundedReceiver<Event>, [std::path::PathBuf; 2], [u8; 16]) {
+        let o = linked(name, seed);
+        let Own { dirs, vault_e, mut store_e, mut dev_e, n, mut rng, .. } = o;
+        store_e.conn().execute("INSERT INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&conv_of(&X)[..], &X[..]]).unwrap();
+        prep(&store_e);
+        hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop((store_e, dev_e));
+        let (eng, rt, evr) = start(&dirs[0], Box::new(vault_e), T0 + 10);
+        (eng, rt, evr, dirs, n.device.device_id)
+    }
+
+    fn storage_errors(evr: &mut mpsc::UnboundedReceiver<Event>) -> usize {
+        let mut n = 0;
+        while let Ok(e) = evr.try_recv() {
+            n += usize::from(matches!(e, Event::Error { kind: ErrorKind::Storage, .. }));
+        }
+        n
+    }
+
+    // a Block or Unblock row is keyed by its account and the Block's id (M5a §4.3)
+    fn lww(s: &Store, kind: u8) -> bool {
+        s.conn().query_row("SELECT 1 FROM sync_lww WHERE kind = ?1 AND substr(key, 1, 32) = ?2", params![kind, &X[..]], |_| Ok(())).optional().unwrap().is_some()
+    }
+
+    fn pending(s: &Store, to: &[u8; 16], kind: u8) -> bool {
+        s.conn().query_row("SELECT 1 FROM sync_pending WHERE to_device = ?1 AND kind = ?2 AND substr(key, 1, 32) = ?3", params![&to[..], kind, &X[..]], |_| Ok(())).optional().unwrap().is_some()
+    }
+
+    fn set_clock(s: &Store, c: u64) {
+        s.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET counter = excluded.counter", [c as i64]).unwrap();
+    }
+
+    fn cleanup(eng: Engine, rt: tokio::runtime::Runtime, dirs: [std::path::PathBuf; 2]) {
+        drop(eng);
+        drop(rt);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_block_whose_op_cannot_be_made_is_refused_and_changes_nothing() {
+        // E's sync clock is at its end: no op can be made
+        let (mut eng, rt, mut evr, dirs, _) = setup("bo-err", 81, |s| set_clock(s, SYNC_COUNTER_MAX - 1));
+        let conv = ConvId(conv_of(&X));
+        eng.command(1, Command::Block { conv });
+        let live = eng.live.as_ref().unwrap();
+        assert_eq!(account::blocked(&live.store, &X).unwrap(), lww(&live.store, sync_kind::BLOCK), "the block and its op go together");
+        assert!(!account::blocked(&live.store, &X).unwrap(), "nothing changed");
+        assert_eq!(storage_errors(&mut evr), 1, "and the failure was reported");
+        // a block that goes; then the clock is at its end, and the unblock cannot make its op
+        set_clock(&eng.live.as_ref().unwrap().store, 5);
+        eng.command(2, Command::Block { conv });
+        assert!(account::blocked(&eng.live.as_ref().unwrap().store, &X).unwrap());
+        assert_eq!(storage_errors(&mut evr), 0);
+        set_clock(&eng.live.as_ref().unwrap().store, SYNC_COUNTER_MAX - 1);
+        eng.command(3, Command::Unblock { conv });
+        let live = eng.live.as_ref().unwrap();
+        assert!(account::blocked(&live.store, &X).unwrap(), "the unblock changed nothing");
+        assert!(!lww(&live.store, sync_kind::UNBLOCK));
+        assert_eq!(storage_errors(&mut evr), 1, "and its failure was reported");
+        cleanup(eng, rt, dirs);
+    }
+
+    #[test]
+    fn without_the_hash_key_a_block_and_an_unblock_still_make_their_ops() {
+        let (mut eng, rt, mut evr, dirs, nd) = setup("bo-nokey", 82, |s| {
+            s.conn().execute("UPDATE account SET sync_hash_key_sealed = NULL WHERE id = 1", []).unwrap();
+        });
+        assert!(!eng.live.as_ref().unwrap().repair.has_key(), "the repair is off until the key is made");
+        let conv = ConvId(conv_of(&X));
+        eng.command(1, Command::Block { conv });
+        let live = eng.live.as_ref().unwrap();
+        assert!(account::blocked(&live.store, &X).unwrap());
+        assert!(lww(&live.store, sync_kind::BLOCK) && pending(&live.store, &nd, sync_kind::BLOCK), "the Block op waits for N");
+        eng.command(2, Command::Unblock { conv });
+        let live = eng.live.as_ref().unwrap();
+        assert!(!account::blocked(&live.store, &X).unwrap());
+        assert!(lww(&live.store, sync_kind::UNBLOCK) && pending(&live.store, &nd, sync_kind::UNBLOCK), "the Unblock op waits for N");
+        assert_eq!(storage_errors(&mut evr), 0);
+        cleanup(eng, rt, dirs);
     }
 }
 

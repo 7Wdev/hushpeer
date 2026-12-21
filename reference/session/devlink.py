@@ -49,6 +49,7 @@ DEVLINK_SEALED_PLAIN_MAX = 60 * 1024
 DEVLINK_SEALED_CT_MAX = DEVLINK_SEALED_PLAIN_MAX + 16
 DEVLINK_STATE_PAD_STEP = 64 * 1024
 DEVICE_LABEL_MAX = 32
+SYNC_COUNTER_MAX = 1 << 63
 
 # message types (§7.2)
 HELLO, OFFER, ACCEPT, CONFIRM, ABORT, SEALED, RESUME_HELLO, RESUME_OFFER = range(1, 9)
@@ -288,6 +289,124 @@ def parse_records(plain):
     if o != len(plain):
         raise Abort(BAD_RECORD, "trailing bytes")
     return out
+
+
+REC_SYNC_LWW = 18
+REC_SYNC_GONE = 22
+K_BLOCK, K_UNBLOCK = 5, 6
+SYNC_LWW_KEY_MAX = 56
+SYNC_GONE_KINDS = (4, 5, 6, 11)
+
+
+def encode_sync_lww(kind, key, counter, device_id, tombstone_until_ms, undoes=None, blocked=None):
+    """§7.3 row 18: kind (1) ‖ key_len (1) ‖ key ‖ counter (8) ‖ device_id (16) ‖
+    tombstone_until_ms (8) ‖ undoes (24) ‖ blocked_ms (8) ‖ source (1). `undoes` = counter (8, BE) ‖
+    device_id (16) is the Block an Unblock (kind 6) names, all zeros for every other kind.
+    `blocked` = (blocked_ms, source) is a Block row's own (kind 5), zero for every other kind."""
+    u = bytes(24) if undoes is None else u64(undoes[0]) + undoes[1]
+    b = bytes(9) if blocked is None else u64(blocked[0]) + u8(blocked[1])
+    return u8(kind) + u8(len(key)) + key + u64(counter) + device_id + u64(tombstone_until_ms) + u + b
+
+
+def parse_sync_lww(body):
+    """Checks a SyncLww body (§7.3 row 18, 68-123 B); a malformed one aborts the link with BadRecord.
+    The op kind is 1..=20 (Q-M5a-30); key_len 1..=SYNC_LWW_KEY_MAX (56, Q-S17)."""
+    if len(body) < 2:
+        raise Abort(BAD_RECORD, "SyncLww short")
+    kind, kl = body[0], body[1]
+    if not 1 <= kind <= 20:
+        raise Abort(BAD_RECORD, "SyncLww kind")
+    if not 1 <= kl <= SYNC_LWW_KEY_MAX:
+        raise Abort(BAD_RECORD, "SyncLww key_len")
+    if len(body) != 2 + kl + 8 + 16 + 8 + 24 + 8 + 1:
+        raise Abort(BAD_RECORD, "SyncLww length")
+    o = 2 + kl
+    key = body[2:o]
+    counter = int.from_bytes(body[o:o + 8], "big")
+    dev = body[o + 8:o + 24]
+    tomb = int.from_bytes(body[o + 24:o + 32], "big")
+    u = body[o + 32:o + 56]
+    bms, src = int.from_bytes(body[o + 56:o + 64], "big"), body[o + 64]
+    if not 1 <= counter < SYNC_COUNTER_MAX:
+        raise Abort(BAD_RECORD, "SyncLww counter")
+    if dev == bytes(16):
+        raise Abort(BAD_RECORD, "SyncLww device_id")
+    if kind != K_UNBLOCK:
+        if u != bytes(24):
+            raise Abort(BAD_RECORD, "SyncLww undoes not zero on a kind other than 6")
+        undoes = None
+    else:
+        if u == bytes(24):
+            raise Abort(BAD_RECORD, "SyncLww undoes zero on kind 6")
+        uc, ud = int.from_bytes(u[:8], "big"), u[8:]
+        if not 1 <= uc < SYNC_COUNTER_MAX:
+            raise Abort(BAD_RECORD, "SyncLww undoes counter")
+        if ud == bytes(16):
+            raise Abort(BAD_RECORD, "SyncLww undoes device_id")
+        undoes = (uc, ud)
+    if kind == K_BLOCK:
+        if not 1 <= src <= 3:
+            raise Abort(BAD_RECORD, "SyncLww source on kind 5 not 1..3")
+        blocked = (bms, src)
+    else:
+        if bms != 0 or src != 0:
+            raise Abort(BAD_RECORD, "SyncLww blocked_ms or source not zero on a kind other than 5")
+        blocked = None
+    return kind, key, counter, dev, tomb, undoes, blocked
+
+
+def encode_sync_gone(kind, key_hash, counter, device_id):
+    """§7.3 row 22: kind (1: 4, 5, 6 or 11) ‖ key_hash (8) ‖ counter (8) ‖ device_id (16), 33 B."""
+    return u8(kind) + key_hash + u64(counter) + device_id
+
+
+def parse_sync_gone(body):
+    if len(body) != 33:
+        raise Abort(BAD_RECORD, "SyncGone length")
+    kind, kh, counter, dev = body[0], body[1:9], int.from_bytes(body[9:17], "big"), body[17:33]
+    if kind not in SYNC_GONE_KINDS:
+        raise Abort(BAD_RECORD, "SyncGone kind")
+    if not 1 <= counter < SYNC_COUNTER_MAX:
+        raise Abort(BAD_RECORD, "SyncGone counter")
+    if dev == bytes(16):
+        raise Abort(BAD_RECORD, "SyncGone device_id")
+    return kind, kh, counter, dev
+
+
+def check_record_body(rec):
+    """The body rules this reference checks on N: SyncLww and SyncGone (the rest are hp-identity's)."""
+    if rec[0] == REC_SYNC_LWW:
+        parse_sync_lww(rec[6:])
+    elif rec[0] == REC_SYNC_GONE:
+        parse_sync_gone(rec[6:])
+
+
+class StateOrder:
+    """§7.3: the SyncGone rows come right after the SyncLww rows, sorted by kind, key_hash, counter,
+    then device_id. The 33 B body is those fields in that order, big-endian, so the byte order is the
+    sort order. READING (Q-M5a-32): strictly ascending (a repeated row is malformed); one unbroken run
+    of SyncGone rows, which, when there are SyncLww rows, starts at the record after the last one; no
+    SyncLww or SyncGone row after the run."""
+
+    def __init__(self):
+        self.prev, self.lww_seen, self.gone_body, self.gone_done = None, False, None, False
+
+    def feed(self, rec):
+        kind = rec[0]
+        if kind == REC_SYNC_GONE:
+            if self.gone_done or (self.lww_seen and self.gone_body is None and self.prev != REC_SYNC_LWW):
+                raise Abort(BAD_RECORD, "SyncGone not right after the SyncLww rows")
+            if self.gone_body is not None and rec[6:] <= self.gone_body:
+                raise Abort(BAD_RECORD, "SyncGone rows not in ascending order")
+            self.gone_body = rec[6:]
+        else:
+            if self.gone_body is not None:
+                self.gone_done = True
+            if kind == REC_SYNC_LWW:
+                if self.gone_body is not None:
+                    raise Abort(BAD_RECORD, "SyncLww after the SyncGone rows")
+                self.lww_seen = True
+        self.prev = kind
 
 
 STATE_END, STATE_PADDING = 21, 0xFF

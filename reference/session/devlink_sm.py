@@ -572,7 +572,11 @@ class N(Party):
             self.phase = "wait_state"
             return out
         if self.phase == "wait_state" and t == I_STATE:
+            if not hasattr(self, "state_order"):
+                self.state_order = StateOrder()
             for r in parse_records(plain):
+                check_record_body(r)
+                self.state_order.feed(r)
                 self.state_recs.append(r)
                 if r[0] == STATE_END:
                     before = self.state_recs[:-1]

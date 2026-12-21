@@ -31,7 +31,7 @@ NOT_HASHED = (12, 19, 20)
 K_AKS = 7
 
 # §4.4 key bytes, per kind
-KEY_LEN = {1: 32, 3: 32, 4: 32, 5: 32, 6: 32, 2: 48, 7: 32, 8: 8, 9: 8, 11: 8, 10: 12, 13: 1, 14: 16,
+KEY_LEN = {1: 32, 3: 32, 4: 32, 5: 56, 6: 56, 2: 48, 7: 32, 8: 8, 9: 8, 11: 8, 10: 12, 13: 1, 14: 16,
            15: 1, 16: 32, 17: 32, 18: 16}
 
 
@@ -78,6 +78,9 @@ def key_bytes(kind, *fields):
     elif kind == 10:
         invite_tag, prekey_id = fields
         k = invite_tag + u32(prekey_id)
+    elif kind in (5, 6):                     # Q-S17: account_id ‖ counter ‖ device_id of the Block
+        account_id, counter, device_id = fields
+        k = account_id + u64(counter) + device_id
     elif kind in (13, 15):
         (v,) = fields
         k = u8(v) if isinstance(v, int) else v

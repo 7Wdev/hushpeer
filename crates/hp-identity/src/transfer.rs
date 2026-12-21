@@ -9,8 +9,8 @@ use hp_crypto::{hash, SecretBytes, XwhSecretKey};
 use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::params;
 use hp_store::{seal_value, Store};
-use hp_wire::devrecord::{ContactRow, InviteRow, MailboxDuty, MailboxOwn, OwnAks, Provisional, Setting, StateItem, SyncLww, UserText};
-use hp_wire::sync::OpId;
+use hp_wire::devrecord::{ContactRow, InviteRow, MailboxDuty, MailboxOwn, OwnAks, Provisional, Setting, StateItem, SyncGone, SyncLww, UserText};
+use hp_wire::sync::{sync_kind, OpId};
 use hp_wire::{InviteKind, Manifest, OwnAddressKeySet, PrekeyRecord, SecretKey32};
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
@@ -233,8 +233,9 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
     if let Some(c) = rows(store, "SELECT counter FROM sync_clock WHERE id = 1", |r| r.get::<_, i64>(0))?.pop() {
         out.push(StateItem::SyncClock(c as u64));
     }
-    for (kind, key, counter, dev, until, undoes) in rows(store, "SELECT kind, key, counter, device_id, tombstone_until_ms, undoes FROM sync_lww ORDER BY kind, key", |r| {
-        Ok((r.get::<_, u8>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<Vec<u8>>>(5)?))
+    type LwwRow = (u8, Vec<u8>, i64, Vec<u8>, Option<i64>, Option<Vec<u8>>, Option<i64>, Option<u8>);
+    for (kind, key, counter, dev, until, undoes, blocked_ms, source) in rows(store, "SELECT kind, key, counter, device_id, tombstone_until_ms, undoes, blocked_ms, source FROM sync_lww ORDER BY kind, key", |r| {
+        Ok::<LwwRow, _>((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
     })? {
         let undoes = match undoes {
             Some(u) => {
@@ -243,7 +244,18 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
             }
             None => None,
         };
-        out.push(StateItem::SyncLww(SyncLww { kind, key, counter: counter as u64, device_id: arr(&dev, "device_id")?, tombstone_until_ms: opt_u64(until), undoes }));
+        // a Block row's own blocked_ms and source go with it (§7.3 row 18), zero for other kinds
+        let blocked_ms = u64::try_from(blocked_ms.unwrap_or(0)).map_err(|_| IdentityError::Corrupt("sync_lww.blocked_ms"))?;
+        let source = source.unwrap_or(0);
+        out.push(StateItem::SyncLww(SyncLww { kind, key, counter: counter as u64, device_id: arr(&dev, "device_id")?, tombstone_until_ms: opt_u64(until), undoes, blocked_ms, source }));
+    }
+    // sync_gone (orch, 2026-12-17; §7.3): N derives the same sync_hash_key, so the rows stay
+    // valid, and its kind 4, 5, 6 and 11 digests equal E's
+    for (kind, kh, counter, dev) in rows(store, "SELECT kind, key_hash, counter, device_id FROM sync_gone ORDER BY kind, key_hash, counter, device_id", |r| {
+        Ok((r.get::<_, u8>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?))
+    })? {
+        let counter = u64::try_from(counter).map_err(|_| IdentityError::Corrupt("sync_gone.counter"))?;
+        out.push(StateItem::SyncGone(SyncGone { kind, key_hash: arr(&kh, "sync_gone.key_hash")?, counter, device_id: arr(&dev, "device_id")? }));
     }
     for (id, until) in rows(store, "SELECT account_id, until_ms FROM sync_tombstone_contact ORDER BY account_id", |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))? {
         out.push(StateItem::SyncTombstone { account_id: arr(&id, "account_id")?, until_ms: until as u64 });
@@ -273,7 +285,9 @@ impl Account {
     /// (`spk_record`, `spk_seed`) are the ones N sent in its `DeviceOffer`.
     ///
     /// The root seed must give the manifest's `account_id`, else `WrongAccountId` (`BadAccount`
-    /// on the link), and the manifest must list `device` with its keys.
+    /// on the link), and the manifest must list `device` with its keys. `linked_by` is E's
+    /// `device_id`, another device of the manifest: the transferred `Unblock` rows are marked for
+    /// every other own device but E (M5a §4.3, orch 2026-12-17).
     ///
     /// Invites (§4.2): N stores every open one, so it can show and revoke it, with the device
     /// that made it. Reusable ones are answered by N too (their bundles are sealed for N);
@@ -289,8 +303,9 @@ impl Account {
         spk_record: &[u8],
         spk_seed: &SecretBytes<32>,
         items: Vec<StateItem>,
+        linked_by: &[u8; hp_wire::consts::DEVICE_ID_LEN],
     ) -> Result<(Store, Account)> {
-        let (pending, account) = Self::create_from_link_pending(dir, vault, auth, rng, now_ms, device, spk_record, spk_seed, items)?;
+        let (pending, account) = Self::create_from_link_pending(dir, vault, auth, rng, now_ms, device, spk_record, spk_seed, items, linked_by)?;
         Ok((pending.finalize()?, account))
     }
 
@@ -309,6 +324,7 @@ impl Account {
         spk_record: &[u8],
         spk_seed: &SecretBytes<32>,
         items: Vec<StateItem>,
+        linked_by: &[u8; hp_wire::consts::DEVICE_ID_LEN],
     ) -> Result<(hp_store::PendingStore, Account)> {
         // the own part first, checked before anything is written
         let mut it = items.into_iter();
@@ -327,6 +343,10 @@ impl Account {
         let me = manifest.devices.iter().find(|d| d.device_id == account.device.device_id).ok_or(IdentityError::InvalidInput("this device is not in the manifest"))?;
         if account.device_entry(me.added_at) != *me {
             return Err(IdentityError::InvalidInput("this device's keys are not the manifest's"));
+        }
+        // E, the device that linked this one, is another device of the manifest
+        if *linked_by == account.device.device_id || !manifest.devices.iter().any(|d| d.device_id == *linked_by) {
+            return Err(IdentityError::InvalidInput("the linking device is not another device of the manifest"));
         }
         let spk = PrekeyRecord::decode(spk_record)?;
         if spk.device_id != account.device.device_id {
@@ -374,13 +394,13 @@ impl Account {
             tx.execute("INSERT INTO rotation_state (id) VALUES (1)", [])?;
             Ok(())
         })?;
-        import(store, &account, rest, now_ms, rng)?;
+        import(store, &account, rest, linked_by, now_ms, rng)?;
         Ok((pending, account))
     }
 }
 
 /// Seals and writes the rest of the stream (after the root seed and the manifest).
-fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by: &[u8; hp_wire::consts::DEVICE_ID_LEN], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
     let me = account.account_id;
     // invites first, so contacts can point at the new ids
     let mut invite_ids: HashMap<[u8; 8], i64> = HashMap::new();
@@ -399,6 +419,12 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
             _ => {}
         }
     }
+
+    // the own other devices but E, each marked for the Unblock rows that come (M5a §4.3, Q-S19):
+    // at the commit point this device holds exactly E's kind 6 rows (orch, 2026-12-17)
+    let others: Vec<[u8; hp_wire::consts::DEVICE_ID_LEN]> = crate::account::load_manifest(store, &me)?
+        .map(|(m, _)| m.devices.iter().map(|d| d.device_id).filter(|d| *d != account.device.device_id && d != linked_by).collect())
+        .unwrap_or_default();
 
     // sealing, all of it before the transaction
     let mut sql: Vec<(String, Vec<hp_store::sql::Value>)> = Vec::new();
@@ -596,16 +622,31 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
                 ));
             }
             StateItem::SyncClock(c) => sql.push(("INSERT INTO sync_clock (id, counter) VALUES (1, ?1)".to_string(), vec![i(*c as i64)])),
-            StateItem::SyncLww(l) => sql.push((
-                "INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms, undoes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)".to_string(),
-                vec![
-                    i(i64::from(l.kind)),
-                    b(&l.key),
-                    i(l.counter as i64),
-                    b(&l.device_id),
-                    on(l.tombstone_until_ms),
-                    l.undoes.map_or(V::Null, |u| V::Blob([&u.counter.to_be_bytes()[..], &u.device_id[..]].concat())),
-                ],
+            StateItem::SyncLww(l) => {
+                // a Block row's own blocked_ms and source come with its record (§7.3 row 18;
+                // orch, 2026-12-17): never taken from elsewhere
+                let (ms, source) = if l.kind == sync_kind::BLOCK {
+                    (i(i64::try_from(l.blocked_ms).map_err(|_| IdentityError::InvalidInput("sync_lww blocked_ms"))?), i(i64::from(l.source)))
+                } else {
+                    (V::Null, V::Null)
+                };
+                sql.push((
+                    "INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms, undoes, blocked_ms, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)".to_string(),
+                    vec![
+                        i(i64::from(l.kind)),
+                        b(&l.key),
+                        i(l.counter as i64),
+                        b(&l.device_id),
+                        on(l.tombstone_until_ms),
+                        l.undoes.map_or(V::Null, |u| V::Blob([&u.counter.to_be_bytes()[..], &u.device_id[..]].concat())),
+                        ms,
+                        source,
+                    ],
+                ));
+            }
+            StateItem::SyncGone(g) => sql.push((
+                "INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (?1, ?2, ?3, ?4)".to_string(),
+                vec![i(i64::from(g.kind)), b(&g.key_hash), i(g.counter as i64), b(&g.device_id)],
             )),
             StateItem::SyncTombstone { account_id, until_ms } => sql.push((
                 "INSERT INTO sync_tombstone_contact (account_id, until_ms) VALUES (?1, ?2)".to_string(),
@@ -622,6 +663,9 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, now_ms: u
     txn(store, |tx, _| {
         for (q, args) in &sql {
             tx.execute(q, hp_store::sql::params_from_iter(args.iter()))?;
+        }
+        for d in &others {
+            crate::syncstore::mark_linked(tx, d)?;
         }
         Ok(())
     })?;

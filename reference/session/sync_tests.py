@@ -1,7 +1,7 @@
 """Rejection and rule tests for the M5a §4.4 sync reference. Usage: python sync_tests.py"""
 
 import sync_wire as W
-from sync_sm import Device
+from sync_sm import Device, block_key, key_op_id
 
 fails = 0
 
@@ -135,11 +135,119 @@ check("an op of a device in neither list is dropped",
       b.recv(A, ("op", 18, D, 3, bytes([0xEE]) * 16, "x"), 0) == [] and (18, D) not in b.lww)
 check("a ContactUpdate for a missing contact leaves no row",
       b.recv(A, ("op", 3, bytes([9]) * 32, 4, A, "nick"), 0) == [] and (3, bytes([9]) * 32) not in b.lww)
-b.recv(A, ("op", 5, bytes([9]) * 32, 5, A, "block"), 0)
-b.recv(A, ("op", 6, bytes([9]) * 32, 6, A, (4, A)), 0)
-check("an Unblock naming another Block undoes nothing", b.blocked(bytes([9]) * 32))
-b.recv(A, ("op", 6, bytes([9]) * 32, 7, A, (5, A)), 0)
-check("an Unblock naming the newest Block undoes it", not b.blocked(bytes([9]) * 32))
+Y9 = bytes([9]) * 32
+bk = lambda acc, c, d: block_key(acc, (c, d))          # noqa: E731
+b.recv(A, ("op", 5, bk(Y9, 5, A), 5, A, "block"), 0)
+b.recv(A, ("op", 6, bk(Y9, 4, A), 6, A, (4, A)), 0)
+check("an Unblock naming another Block undoes nothing", b.blocked(Y9))
+b.recv(A, ("op", 6, bk(Y9, 5, A), 7, A, (5, A)), 0)
+check("an Unblock naming the Block undoes it", not b.blocked(Y9))
+
+# Q-S17 (orch, 2026-12-17): one row per Block and per Unblock, both keyed by 56 B
+check("kinds 5 and 6 have 56 B keys", W.KEY_LEN[5] == 56 and W.KEY_LEN[6] == 56)
+q = Device("Q", B, acct, root, [A, B])
+Y = bytes([0x59]) * 32
+q.recv(A, ("op", 5, Y, 5, A, "block"), 0)
+check("a Block with a 32 B key is dropped", not q.blocked(Y) and not q.lww)
+q.recv(A, ("op", 5, bk(Y, 4, A), 5, A, "block"), 0)
+check("a Block whose key does not carry its own id is dropped", not q.lww)
+q.recv(A, ("op", 6, bk(Y, 4, A), 6, A, (3, A)), 0)
+check("an Unblock whose key does not carry its undoes is dropped", not q.lww)
+q.recv(A, ("op", 6, bk(Y, 0, A), 6, A, (0, A)), 0)
+check("an Unblock naming counter 0 is dropped", not q.lww)
+# the Cloud helper's case: device 1 (B here) blocks and unblocks; device 0 (A) blocks with a smaller id
+q.recv(B, ("op", 5, bk(Y, 9, B), 9, B, "block (B)"), 0)
+q.recv(B, ("op", 6, bk(Y, 9, B), 10, B, (9, B)), 0)
+q.recv(A, ("op", 5, bk(Y, 8, A), 8, A, "block (A)"), 0)
+check("an older Block (8, A) keeps Y blocked after (9, B) is undone", q.blocked(Y))
+check("the live Block is the older one", q.live_blocks(Y) == [bk(Y, 8, A)])
+q2 = Device("Q2", B, acct, root, [A, B])
+q2.recv(B, ("op", 6, bk(Y, 9, B), 10, B, (9, B)), 0)
+check("an Unblock before its Block: no row of kind 5, not blocked", not q2.blocked(Y) and (6, bk(Y, 9, B)) in q2.lww)
+q2.recv(B, ("op", 5, bk(Y, 9, B), 9, B, "block (B)"), 0)
+check("its Block arriving later is stored and stays undone", (5, bk(Y, 9, B)) in q2.lww and not q2.blocked(Y))
+# one user unblock: one Unblock per live Block; blocked_ms and source from the newest live Block
+u = Device("U", A, acct, root, [A, B])
+u.recv(B, ("op", 5, bk(Y, 3, B), 3, B, "old block"), 0)
+u.make(5, Y, "new block", 0)
+check("block_info is the newest live Block's", u.block_info(Y) == "new block")
+ops = u.unblock(Y, 0)
+check("unblock makes one Unblock per live Block, each naming its Block",
+      [o[5] for o in ops] == [key_op_id(k) for k in sorted([bk(Y, 3, B), bk(Y, u.clock - 2, A)])]
+      and not u.blocked(Y) and u.block_info(Y) is None)
+# the pair moves to sync_gone 90 days after its Unblock; a re-sent Block is dropped and the Unblock goes back
+g = Device("G", A, acct, root, [A, B])
+g.recv(B, ("op", 5, bk(Y, 3, B), 3, B, "block"), 0)
+g.recv(B, ("op", 6, bk(Y, 3, B), 4, B, (3, B)), 0)
+g.tick(W.SYNC_TOMBSTONE_MS - 1)
+check("the pair is kept until 90 days after the Unblock", (5, bk(Y, 3, B)) in g.lww and (6, bk(Y, 3, B)) in g.lww)
+g.tick(W.SYNC_TOMBSTONE_MS)
+check("Q-S19: at 90 days the pair stays whole while B has not matched kind 6 since",
+      (5, bk(Y, 3, B)) in g.lww and (6, bk(Y, 3, B)) in g.lww)
+other = W.digest(6, [])
+body = W.encode_digest_body({k: (other if k == 6 else v) for k, v in g.digests().items()})
+g.recv(B, ("bytes", W.encode_op(21, 5, B, body)), W.SYNC_TOMBSTONE_MS + 1)
+g.tick(W.SYNC_TOMBSTONE_MS + 1)
+check("a digest from B with another kind 6 digest does not count", (6, bk(Y, 3, B)) in g.lww)
+g.recv(B, ("bytes", W.encode_op(21, 6, B, W.encode_digest_body(g.digests()))), W.SYNC_TOMBSTONE_MS + 2)
+g.tick(W.SYNC_TOMBSTONE_MS + 2)
+check("after a matching kind 6 digest from B, both move to sync_gone", not g.lww and {x[0] for x in g.gone} == {5, 6})
+# Q-S19 marks (the stand-in's revision): one per other device, cleared by a matching kind 6 digest
+m = Device("M", A, acct, root, [A, B, D])
+m.recv(B, ("op", 6, bk(Y, 3, B), 4, B, (3, B)), 0)
+row = m.lww[(6, bk(Y, 3, B))]
+check("a stored Unblock gets a mark for each other device in the manifest", row["marks"] == {B, D})
+m.revoke(D)
+check("a revoked device's marks are dropped", row["marks"] == {B})
+E5 = bytes([0xE5]) * 16
+m.add_device(E5)
+check("a newly linked device gets a mark on every kind 6 row", row["marks"] == {B, E5})
+m.recv(B, ("bytes", W.encode_op(21, 5, B, W.encode_digest_body(m.digests()))), 1)
+check("a matching kind 6 digest clears that peer's marks only", row["marks"] == {E5})
+m.tick(W.SYNC_TOMBSTONE_MS)
+check("90 days over with a mark left: kept whole", (6, bk(Y, 3, B)) in m.lww)
+m.add_device(bytes([0xE6]) * 16)
+m.recv(E5, ("bytes", W.encode_op(21, 6, E5, W.encode_digest_body(m.digests()))), 2)
+m.tick(W.SYNC_TOMBSTONE_MS)
+check("a device linked later than the match still holds a mark", (6, bk(Y, 3, B)) in m.lww and row["marks"] == {bytes([0xE6]) * 16})
+m.recv(bytes([0xE6]) * 16, ("bytes", W.encode_op(21, 7, bytes([0xE6]) * 16, W.encode_digest_body(m.digests()))), 3)
+m.tick(W.SYNC_TOMBSTONE_MS)
+check("a lone Unblock with no mark left and its 90 days over moves to sync_gone",
+      not m.lww and {x[0] for x in m.gone} == {6})
+# Q-S20 as changed: a Block arriving for a gone lone Unblock becomes a gone kind 5 row
+check("before: the lone Unblock left no kind 5 gone row", {x[0] for x in m.gone} == {6})
+m.recv(B, ("op", 5, bk(Y, 3, B), 3, B, "block"), 4)
+check("a Block for a gone Unblock is stored as a gone kind 5 row, not as a live row",
+      not m.lww and sorted(x[0] for x in m.gone) == [5, 6] and not m.blocked(Y))
+held = Device("H", B, acct, root, [A, B])
+held.gone = {(5, W.key_hash(held.shk, 5, bk(Y, 3, B)), 3, B), (6, W.key_hash(held.shk, 6, bk(Y, 3, B)), 4, B)}
+check("its kind 5 digest then equals a device's that held the pair", m.digests()[5] == held.digests()[5])
+n_before = len(m.gone)
+m.recv(B, ("op", 5, bk(Y, 3, B), 3, B, "block"), 5)
+check("a second copy adds nothing", len(m.gone) == n_before)
+# a link (orch, 2026-12-17): E adds no mark for N on its kind 6 rows; N marks every other device but E
+N0 = bytes([0xE7]) * 16
+e = Device("E", A, acct, root, [A, B])
+e.recv(B, ("op", 6, bk(Y, 3, B), 4, B, (3, B)), 0)
+e.add_device(N0, linked_here=True)
+check("E, linking N, adds no mark for N on its existing kind 6 rows", e.lww[(6, bk(Y, 3, B))]["marks"] == {B})
+n = Device("N", N0, acct, root, [A, B, N0])
+n.load_transfer({k: {"id": r["id"], "val": r["val"], "until": r["until"]} for k, r in e.lww.items()}, e.gone, A)
+check("N marks every other device except E on the transferred kind 6 rows", n.lww[(6, bk(Y, 3, B))]["marks"] == {B})
+e.recv(B, ("op", 6, bk(Y, 5, B), 6, B, (5, B)), 1)
+check("a kind 6 row stored after the commit point gets a mark for N as usual",
+      e.lww[(6, bk(Y, 5, B))]["marks"] == {B, N0})
+c3 = Device("C3", B, acct, root, [A, B])
+c3.recv(A, ("op", 6, bk(Y, 3, B), 4, B, (3, B)), 0)
+c3.add_device(N0)
+check("another own device that learns of N adds a mark for N", N0 in c3.lww[(6, bk(Y, 3, B))]["marks"])
+d5_before = g.digests()[5]
+back = g.recv(B, ("op", 5, bk(Y, 3, B), 3, B, "block"), W.SYNC_TOMBSTONE_MS)
+check("a re-sent Block of a gone pair is dropped; the Unblock is sent back under its stored id",
+      not g.blocked(Y) and back == [(B, ("op", 6, bk(Y, 3, B), 4, B, (3, B)))] and g.digests()[5] == d5_before)
+check("only once per round", g.recv(B, ("op", 5, bk(Y, 3, B), 3, B, "block"), W.SYNC_TOMBSTONE_MS) == [])
+check("a re-sent Unblock of a gone pair is dropped",
+      g.recv(B, ("op", 6, bk(Y, 3, B), 4, B, (3, B)), W.SYNC_TOMBSTONE_MS) == [] and not g.lww)
 
 # orphan rule (orch ruling 2026-12-17): a removal with no kind 1 (8) row left deletes kinds 2, 3 (9, 10)
 c = Device("C", B, acct, root, [A, B])
@@ -157,6 +265,16 @@ c.recv(B, ("op", 10, tag + bytes(4), 8, B, "prekey"), 0)
 c.recv(A, ("op", 11, tag, 7, A, "revoked"), 0)
 check("an InviteRevoked with no InviteCreated left deletes newer kind 9 and 10 rows",
       (9, tag) not in c.lww and (10, tag + bytes(4)) not in c.lww and (11, tag) in c.lww)
+
+# ruling on Q-6d-3: an AksUpdate made by a revoked device is refused, even with no kind 7 row stored
+R = bytes([0xD0]) * 16
+r = Device("R", B, acct, root, [A, B], revoked=[R])
+r.recv(A, ("op", 7, acct, 9, R, (9, 9, bytes([1]) * 318)), 0)
+check("a revoked maker's AksUpdate is refused with no kind 7 row stored", (7, acct) not in r.lww)
+r.recv(A, ("op", 7, acct, 10, A, (3, 5, bytes([2]) * 318)), 0)
+check("a current maker's AksUpdate is then taken", r.lww[(7, acct)]["id"] == (10, A))
+r.recv(A, ("op", 7, acct, 11, R, (9, 9, bytes([3]) * 318)), 0)
+check("a revoked maker's AksUpdate does not replace a stored set", r.lww[(7, acct)]["id"] == (10, A))
 
 print("FAILURES:", fails)
 raise SystemExit(1 if fails else 0)
