@@ -7,7 +7,7 @@ use common::*;
 use hp_wire::consts::*;
 use hp_wire::devlink::{history_kind, state_kind, Record};
 use hp_wire::devrecord::*;
-use hp_wire::sync::OpId;
+use hp_wire::sync::{block_key, split_block_key, OpId};
 use hp_wire::identity::{AddressKeySet, OwnAddressKeySet, SecretKey32};
 use hp_wire::{ErrorKind, Field};
 use zeroize::Zeroizing;
@@ -96,16 +96,39 @@ fn states() -> Vec<(&'static str, StateItem)> {
         ("devrec_sync_clock", StateItem::SyncClock(SYNC_COUNTER_MAX - 1)),
         (
             "devrec_sync_lww",
-            StateItem::SyncLww(SyncLww { kind: 4, key: pat::<32>(0x40).to_vec(), counter: 99, device_id: pat(0x4B), tombstone_until_ms: Some(1_770_000_000_009), undoes: None }),
+            StateItem::SyncLww(SyncLww { kind: 4, key: pat::<32>(0x40).to_vec(), counter: 99, device_id: pat(0x4B), tombstone_until_ms: Some(1_770_000_000_009), undoes: None, blocked_ms: 0, source: 0 }),
         ),
         (
             "devrec_sync_lww_prekey",
-            StateItem::SyncLww(SyncLww { kind: 2, key: pat::<48>(0x42).to_vec(), counter: 101, device_id: pat(0x4E), tombstone_until_ms: None, undoes: None }),
+            StateItem::SyncLww(SyncLww { kind: 2, key: pat::<48>(0x42).to_vec(), counter: 101, device_id: pat(0x4E), tombstone_until_ms: None, undoes: None, blocked_ms: 0, source: 0 }),
         ),
         (
             "devrec_sync_lww_unblock",
-            StateItem::SyncLww(SyncLww { kind: 6, key: pat::<32>(0x41).to_vec(), counter: 100, device_id: pat(0x4C), tombstone_until_ms: None, undoes: Some(OpId { counter: 98, device_id: pat(0x4D) }) }),
+            StateItem::SyncLww(SyncLww {
+                kind: 6,
+                key: block_key(&pat(0x41), &OpId { counter: 98, device_id: pat(0x4D) }).to_vec(),
+                counter: 100,
+                device_id: pat(0x4C),
+                tombstone_until_ms: Some(1_770_000_000_012),
+                undoes: Some(OpId { counter: 98, device_id: pat(0x4D) }),
+                blocked_ms: 0,
+                source: 0,
+            }),
         ),
+        (
+            "devrec_sync_lww_block",
+            StateItem::SyncLww(SyncLww {
+                kind: 5,
+                key: block_key(&pat(0x41), &OpId { counter: 98, device_id: pat(0x4D) }).to_vec(),
+                counter: 98,
+                device_id: pat(0x4D),
+                tombstone_until_ms: None,
+                undoes: None,
+                blocked_ms: 1_770_000_000_013,
+                source: 2,
+            }),
+        ),
+        ("devrec_sync_gone", StateItem::SyncGone(SyncGone { kind: 6, key_hash: pat(0x4F), counter: 102, device_id: pat(0x50) })),
         ("devrec_sync_tombstone", StateItem::SyncTombstone { account_id: pat(0x4C), until_ms: 1_770_000_000_010 }),
         ("devrec_device_label", StateItem::DeviceLabel { device_id: pat(0x4D), label: UserText(b"work laptop".to_vec()), last_seen_ms: Some(1_770_000_000_011) }),
         ("devrec_end", StateItem::End { count: 41, hash: pat(0x4E) }),
@@ -144,7 +167,7 @@ fn histories() -> Vec<(&'static str, HistoryItem)> {
 
 /// A record's bytes in the stream framing: `kind ‖ ver ‖ len ‖ body`.
 fn framed(r: &Record) -> Vec<u8> {
-    let mut v = vec![r.kind, 1];
+    let mut v = vec![r.kind, DEVLINK_VERSION];
     v.extend_from_slice(&(r.body.len() as u32).to_be_bytes());
     v.extend_from_slice(&r.body);
     v
@@ -167,6 +190,7 @@ fn state_golden_and_round_trips() {
     let all = states();
     let kinds: std::collections::BTreeSet<u8> = all.iter().map(|(_, s)| s.kind()).collect();
     let mut want: std::collections::BTreeSet<u8> = (state_kind::ROOT_SEED..=state_kind::END).collect();
+    want.insert(state_kind::SYNC_GONE);
     want.insert(state_kind::PADDING);
     assert_eq!(kinds, want, "every state kind has a vector");
     for (name, item) in all {
@@ -226,7 +250,7 @@ fn state_rejections() {
     let body = |s: StateItem| s.to_record().unwrap().body.to_vec();
     // unknown kinds
     assert_eq!(state_err(0, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
-    assert_eq!(state_err(22, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
+    assert_eq!(state_err(23, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
     // contact: unknown flag, padding past the name, zeroed fields that must be zero, a zero secret
     let c = body(StateItem::Contact(contact(false)));
     let flag_at = 32 + 65 + 65;
@@ -303,9 +327,9 @@ fn state_rejections() {
     // the sync clock and counters stay below 2^63; keys are 1..=32 bytes
     assert_eq!(state_err(state_kind::SYNC_CLOCK, &SYNC_COUNTER_MAX.to_be_bytes()), ErrorKind::OutOfRange(Field::DevlinkValue));
     assert!(StateItem::SyncClock(SYNC_COUNTER_MAX).to_record().is_err());
-    let lww = SyncLww { kind: 1, key: vec![7], counter: 1, device_id: pat(1), tombstone_until_ms: None, undoes: None };
+    let lww = SyncLww { kind: 1, key: vec![7], counter: 1, device_id: pat(1), tombstone_until_ms: None, undoes: None, blocked_ms: 0, source: 0 };
     let l = body(StateItem::SyncLww(lww.clone()));
-    for n in [0u8, 49] {
+    for n in [0u8, 57] {
         let mut v = l.clone();
         v[1] = n;
         assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "{n}");
@@ -317,8 +341,8 @@ fn state_rejections() {
     v[11..27].fill(0);
     assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::Device));
     assert!(StateItem::SyncLww(SyncLww { key: vec![], ..lww.clone() }).to_record().is_err());
-    assert!(StateItem::SyncLww(SyncLww { key: vec![0; 49], ..lww.clone() }).to_record().is_err());
-    // kinds 1..=20 only (Q-M5a-30); a 48-byte key (a ContactPrekey, Q-M5a-31) goes
+    assert!(StateItem::SyncLww(SyncLww { key: vec![0; 57], ..lww.clone() }).to_record().is_err());
+    // kinds 1..=20 only (Q-M5a-30); a 56-byte key (a Block or Unblock, orch 7808384432) goes
     for k in [0u8, 21, 22, 255] {
         let mut v = l.clone();
         v[0] = k;
@@ -327,30 +351,110 @@ fn state_rejections() {
     }
     let wide = SyncLww { kind: 2, key: vec![0x22; SYNC_LWW_KEY_MAX], ..lww.clone() };
     assert!(matches!(StateItem::from_record(&rec(state_kind::SYNC_LWW, body(StateItem::SyncLww(wide.clone())))).unwrap(), StateItem::SyncLww(x) if x == wide));
+    assert_eq!(SYNC_LWW_KEY_MAX, 56);
     // `undoes` (§7.3 row 18): 24 B after the tombstone, present exactly for kind 6
-    assert_eq!(l.len(), 3 + 8 + 16 + 8 + 24);
+    assert_eq!(l.len(), 3 + 8 + 16 + 8 + 24 + 9);
     let mut v = l.clone();
     v[35..43].copy_from_slice(&5u64.to_be_bytes());
     v[43..59].fill(9);
     assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "undoes on kind 1");
-    let un = SyncLww { kind: 6, undoes: Some(OpId { counter: 5, device_id: pat(9) }), ..lww.clone() };
+    let named = OpId { counter: 5, device_id: pat(9) };
+    let un = SyncLww { kind: 6, key: block_key(&pat(8), &named).to_vec(), undoes: Some(named), ..lww.clone() };
     let u = body(StateItem::SyncLww(un.clone()));
+    assert_eq!(u.len(), 123, "the longest SyncLww row");
     assert!(matches!(StateItem::from_record(&rec(state_kind::SYNC_LWW, u.clone())).unwrap(), StateItem::SyncLww(x) if x == un));
+    let ua = 2 + 56 + 8 + 16 + 8;
     let mut v = u.clone();
-    v[35..59].fill(0);
+    v[ua..ua + 24].fill(0);
     assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "kind 6 without undoes");
     let mut v = u.clone();
-    v[35..43].fill(0);
+    v[ua..ua + 8].fill(0);
     assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "undoes counter 0");
     let mut v = u.clone();
-    v[35..43].copy_from_slice(&SYNC_COUNTER_MAX.to_be_bytes());
+    v[ua..ua + 8].copy_from_slice(&SYNC_COUNTER_MAX.to_be_bytes());
     assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "undoes counter max");
-    let mut v = u;
-    v[43..59].fill(0);
+    let mut v = u.clone();
+    v[ua + 8..ua + 24].fill(0);
     assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "undoes device 0");
+    // a kind 6 key names exactly its undoes, a kind 5 key the row's own id (§4.4, orch 7808384432)
+    let mut v = u.clone();
+    v[ua + 7] ^= 1;
+    assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "undoes other than the key's block");
+    let mut v = u.clone();
+    v[2 + 32 + 7] ^= 1;
+    assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "key other than the undoes");
     assert!(StateItem::SyncLww(SyncLww { undoes: None, ..un.clone() }).to_record().is_err());
-    assert!(StateItem::SyncLww(SyncLww { kind: 1, ..un }).to_record().is_err());
-    assert!(StateItem::SyncLww(SyncLww { undoes: Some(OpId { counter: 0, device_id: pat(9) }), kind: 6, ..lww }).to_record().is_err());
+    assert!(StateItem::SyncLww(SyncLww { kind: 1, ..un.clone() }).to_record().is_err());
+    assert!(StateItem::SyncLww(SyncLww { key: vec![7], ..un.clone() }).to_record().is_err(), "kind 6 with a short key");
+    assert!(StateItem::SyncLww(SyncLww { undoes: Some(OpId { counter: 0, device_id: pat(9) }), kind: 6, ..lww.clone() }).to_record().is_err());
+    let own = OpId { counter: 7, device_id: pat(10) };
+    let bl = SyncLww { kind: 5, key: block_key(&pat(8), &own).to_vec(), counter: 7, device_id: pat(10), tombstone_until_ms: None, undoes: None, blocked_ms: 100, source: 1 };
+    let b = body(StateItem::SyncLww(bl.clone()));
+    assert!(matches!(StateItem::from_record(&rec(state_kind::SYNC_LWW, b.clone())).unwrap(), StateItem::SyncLww(x) if x == bl));
+    let mut v = b.clone();
+    v[2 + 56 + 7] ^= 1;
+    assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "a Block key naming another op");
+    assert!(StateItem::SyncLww(SyncLww { counter: 8, ..bl.clone() }).to_record().is_err());
+    assert!(StateItem::SyncLww(SyncLww { key: pat::<32>(8).to_vec(), ..bl.clone() }).to_record().is_err(), "kind 5 keyed by the account alone");
+    // a Block row's blocked_ms (8) and source (1) after undoes (§7.3 row 18; orch, 2026-12-17):
+    // source 1 to 3 for kind 5, both zero for every other kind
+    let ba = 2 + 56 + 8 + 16 + 8 + 24;
+    assert_eq!(b.len(), ba + 9);
+    assert_eq!((&b[ba..ba + 8], b[ba + 8]), (&100u64.to_be_bytes()[..], 1));
+    for src in [0u8, 4, 255] {
+        let mut v = b.clone();
+        v[ba + 8] = src;
+        assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "kind 5 source {src}");
+        assert!(StateItem::SyncLww(SyncLww { source: src, ..bl.clone() }).to_record().is_err());
+    }
+    for (row, at) in [(&l, 3 + 8 + 16 + 8 + 24), (&u, ba)] {
+        let mut v = row.clone();
+        v[at + 3] = 1;
+        assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "blocked_ms on another kind");
+        let mut v = row.clone();
+        v[at + 8] = 1;
+        assert_eq!(state_err(state_kind::SYNC_LWW, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "source on another kind");
+    }
+    assert!(StateItem::SyncLww(SyncLww { blocked_ms: 5, ..lww.clone() }).to_record().is_err());
+    assert!(StateItem::SyncLww(SyncLww { source: 1, ..un.clone() }).to_record().is_err());
+    let mut v = b.clone();
+    v.truncate(ba + 8);
+    assert!(StateItem::from_record(&rec(state_kind::SYNC_LWW, v)).is_err(), "no source");
+    let zero_ms = SyncLww { blocked_ms: 0, ..bl };
+    assert!(matches!(StateItem::from_record(&rec(state_kind::SYNC_LWW, body(StateItem::SyncLww(zero_ms.clone())))).unwrap(), StateItem::SyncLww(x) if x == zero_ms));
+    // a sync_gone row (kind 22; orch, 2026-12-17): kind (1) ‖ key_hash (8) ‖ counter (8) ‖
+    // device_id (16), 33 B; kinds 4, 5, 6 and 11; counter 1..SYNC_COUNTER_MAX; device not zero
+    let gone = SyncGone { kind: 5, key_hash: pat(3), counter: 9, device_id: pat(4) };
+    let g = body(StateItem::SyncGone(gone.clone()));
+    assert_eq!(g.len(), SYNC_GONE_LEN);
+    assert_eq!(SYNC_GONE_LEN, 33);
+    assert_eq!((g[0], &g[1..9], &g[9..17], &g[17..]), (5, &pat::<8>(3)[..], &9u64.to_be_bytes()[..], &pat::<16>(4)[..]));
+    for k in [4u8, 5, 6, 11] {
+        let x = SyncGone { kind: k, ..gone.clone() };
+        assert!(matches!(StateItem::from_record(&rec(state_kind::SYNC_GONE, body(StateItem::SyncGone(x.clone())))).unwrap(), StateItem::SyncGone(y) if y == x));
+    }
+    for k in [0u8, 1, 3, 7, 10, 12, 20, 21, 22, 255] {
+        let mut v = g.clone();
+        v[0] = k;
+        assert_eq!(state_err(state_kind::SYNC_GONE, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "gone kind {k}");
+        assert!(StateItem::SyncGone(SyncGone { kind: k, ..gone.clone() }).to_record().is_err());
+    }
+    for c in [0u64, SYNC_COUNTER_MAX, u64::MAX] {
+        let mut v = g.clone();
+        v[9..17].copy_from_slice(&c.to_be_bytes());
+        assert_eq!(state_err(state_kind::SYNC_GONE, &v), ErrorKind::OutOfRange(Field::DevlinkValue), "counter {c}");
+        assert!(StateItem::SyncGone(SyncGone { counter: c, ..gone.clone() }).to_record().is_err());
+    }
+    let mut v = g.clone();
+    v[17..].fill(0);
+    assert_eq!(state_err(state_kind::SYNC_GONE, &v), ErrorKind::OutOfRange(Field::Device));
+    assert!(StateItem::SyncGone(SyncGone { device_id: [0; 16], ..gone.clone() }).to_record().is_err());
+    assert_eq!(state_err(state_kind::SYNC_GONE, &g[..32]), ErrorKind::Truncated);
+    let mut v = g.clone();
+    v.push(0);
+    assert!(StateItem::from_record(&rec(state_kind::SYNC_GONE, v)).is_err(), "trailing byte");
+    let dbg = format!("{:?}", StateItem::SyncGone(SyncGone { key_hash: [0xAB; 8], ..gone }));
+    assert!(!dbg.contains("171, 171, 171"), "the key hash is not printed: {dbg}");
     // labels, padding, the AKS inside and the conversation id
     assert!(StateItem::DeviceLabel { device_id: pat(1), label: UserText(vec![b'x'; DEVICE_LABEL_MAX + 1]), last_seen_ms: None }.to_record().is_err());
     assert_eq!(state_err(state_kind::DEVICE_LABEL, &[0; 16 + 33 + 8]), ErrorKind::OutOfRange(Field::Device));
@@ -437,4 +541,28 @@ fn user_text_is_not_printed() {
             assert!(!dbg.contains(word), "{word} in {dbg}");
         }
     }
+}
+
+/// The key of a `Block` and of the `Unblock` that names it (§4.4; orch, 7808384432):
+/// `account_id ‖ counter (8, BE) ‖ device_id`, and back.
+#[test]
+fn block_keys_name_one_block() {
+    let id = OpId { counter: 0x0102_0304_0506_0708, device_id: pat(3) };
+    let k = block_key(&pat(2), &id);
+    assert_eq!(k.len(), SYNC_BLOCK_KEY_LEN);
+    assert_eq!(&k[..32], &pat::<32>(2)[..]);
+    assert_eq!(&k[32..40], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(&k[40..], &pat::<16>(3)[..]);
+    assert_eq!(split_block_key(&k), Some((pat(2), id)));
+    assert_eq!(split_block_key(&k[..55]), None);
+    assert_eq!(split_block_key(&[&k[..], &[0]].concat()), None);
+    let mut z = k;
+    z[32..40].fill(0);
+    assert_eq!(split_block_key(&z), None, "counter 0");
+    let mut z = k;
+    z[32..40].copy_from_slice(&SYNC_COUNTER_MAX.to_be_bytes());
+    assert_eq!(split_block_key(&z), None, "counter at the maximum");
+    let mut z = k;
+    z[40..].fill(0);
+    assert_eq!(split_block_key(&z), None, "device 0");
 }

@@ -82,7 +82,7 @@ fn a_new_device_gets_the_whole_account_and_nothing_it_must_not() {
     let mut rng = TestRng::seeded(62);
     let dir = tmpdir("tf-a-n");
     let mut vault = InMemoryVault::new(&mut rng);
-    let (n_store, n_acc) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(61), &spk_record, &spk_seed, items).unwrap();
+    let (n_store, n_acc) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(61), &spk_record, &spk_seed, items, &e.account.device.device_id).unwrap();
 
     assert_eq!(n_acc.account_id, e.account.account_id);
     assert_eq!(n_acc.display_name, e.account.display_name);
@@ -134,17 +134,23 @@ fn a_wrong_root_or_a_device_not_in_the_manifest_leaves_no_store() {
     // another account's root seed
     let mut wrong = items();
     wrong[0] = StateItem::RootSeed(hp_wire::SecretKey32::from_bytes([9; 32]));
-    let r = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(71), &spk_record, &spk_seed, wrong);
+    let r = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(71), &spk_record, &spk_seed, wrong, &e.account.device.device_id);
     assert!(matches!(r, Err(IdentityError::WrongAccountId)), "{:?}", r.err());
     assert!(!dir.exists());
 
     // a device the manifest doesn't list
-    let r = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(79), &spk_record, &spk_seed, items());
+    let r = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(79), &spk_record, &spk_seed, items(), &e.account.device.device_id);
     assert!(matches!(r, Err(IdentityError::InvalidInput(_))));
     assert!(!dir.exists());
 
     // the stream must open with the root seed
-    let r = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(71), &spk_record, &spk_seed, items().into_iter().skip(1).collect());
+    let r = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(71), &spk_record, &spk_seed, items().into_iter().skip(1).collect(), &e.account.device.device_id);
     assert!(matches!(r, Err(IdentityError::InvalidInput(_))));
     assert!(!dir.exists());
+    // the linking device must be another device of the manifest (M5a §4.3, link-time marks)
+    for by in [n_keys(71).device_id, [0x42; 16]] {
+        let r = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(71), &spk_record, &spk_seed, items(), &by);
+        assert!(matches!(r, Err(IdentityError::InvalidInput(_))));
+        assert!(!dir.exists());
+    }
 }

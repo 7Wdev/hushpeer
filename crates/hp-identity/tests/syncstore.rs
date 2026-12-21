@@ -6,8 +6,9 @@ mod common;
 
 use common::*;
 use hp_crypto::test_rng::TestRng;
+use hp_crypto::SecretBytes;
 use hp_identity::account;
-use hp_identity::keys::DeviceKeys;
+use hp_identity::keys::{AccountKeys, DeviceKeys};
 use hp_identity::manifest::build_manifest;
 use hp_identity::prekey::create_spk;
 use hp_identity::syncrepair::{RepairMemory, SyncHashKey};
@@ -20,11 +21,12 @@ use hp_store::sql::{params, OptionalExtension};
 use hp_store::{BucketKind, PutPolicy, Store};
 use hp_wire::consts::MAILBOX_QUOTA_PER_OWNER;
 use hp_wire::devrecord::UserText;
-use hp_wire::sync::{sync_kind, MailboxAnswer, MailboxAsk, OpId, SyncBody, SyncOp};
+use hp_wire::sync::{block_key, sync_kind, MailboxAnswer, MailboxAsk, OpId, SyncBody, SyncOp};
 
 const DAY: u64 = 86_400_000;
 const B: [u8; 32] = [0xB; 32];
 const X: [u8; 32] = [0x5; 32];
+const Y: [u8; 32] = [0x6; 32];
 
 /// E and N, linked: one account, two devices of its manifest.
 struct Pair {
@@ -59,6 +61,14 @@ fn linked(name: &str, seed: u64) -> Pair {
 
 /// [`linked`], with `before` run on E's store just before its state is exported.
 fn linked_with(name: &str, seed: u64, before: impl FnOnce(&Store)) -> Pair {
+    link_full(name, seed, false, before, |_| {}).0
+}
+
+/// E (and with `with_d` a third own device D, in E's manifest only) linked to N: `before` runs on
+/// E's store just before its state is exported, `between` after the export and before E's commit
+/// point. E commits with [`account::accept_linked_manifest`], N imports with E as the device that
+/// linked it. Returns D's id too.
+fn link_full(name: &str, seed: u64, with_d: bool, before: impl FnOnce(&Store), between: impl FnOnce(&mut Node)) -> (Pair, Option<[u8; 16]>) {
     let mut e = Node::new(name, seed);
     let keys = e.account.aik(&e.store, &mut e.vault, &mut NoAuth).unwrap();
     let b = Node::new(&format!("{name}-b"), seed + 1);
@@ -67,22 +77,40 @@ fn linked_with(name: &str, seed: u64, before: impl FnOnce(&Store)) -> Pair {
     // the ContactAdded that a sync-aware device made when B was added
     e.store.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, 1)", []).unwrap();
     e.store.conn().execute("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, ?1, 1, ?2)", params![&B[..], &e.account.device.device_id[..]]).unwrap();
+    let own = e.account.account_id;
+    let entry = |k: DeviceKeys| Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: k, display_name: String::new() }.device_entry(2);
+    let mut devs = vec![e.account.device_entry(1)];
+    let d = with_d.then(|| {
+        let dk = n_keys(seed + 5);
+        let id = dk.device_id;
+        let (d_rec, _) = create_spk(&dk.dsk, id, 1, T0 / 1000, &mut e.rng).unwrap();
+        devs.push(entry(dk));
+        let (cur, _) = account::load_manifest(&e.store, &own).unwrap().unwrap();
+        let m = build_manifest(&keys.aik, devs.clone(), vec![], cur.version, 1, &mut e.rng).unwrap();
+        account::accept_manifest(&mut e.store, &m, Some(&own), T0).unwrap();
+        account::accept_prekey(&mut e.store, &own, &d_rec, T0).unwrap();
+        id
+    });
     let nk = n_keys(seed + 2);
     let (spk_record, spk_seed) = create_spk(&nk.dsk, nk.device_id, 1, T0 / 1000, &mut e.rng).unwrap();
-    let (cur, _) = account::load_manifest(&e.store, &e.account.account_id).unwrap().unwrap();
-    let devs = vec![e.account.device_entry(1), Account { account_id: e.account.account_id, aik_pub: keys.aik_pub.clone(), device: nk, display_name: String::new() }.device_entry(2)];
+    let (cur, _) = account::load_manifest(&e.store, &own).unwrap().unwrap();
+    let n_id = nk.device_id;
+    devs.push(entry(nk));
     let manifest = build_manifest(&keys.aik, devs, vec![], cur.version, 1, &mut e.rng).unwrap();
     let root = e.account.root_seed(&e.store, &mut e.vault, &mut NoAuth).unwrap();
     before(&e.store);
     let items = export_state(&e.store, &e.account, &root, &manifest, &spk_record).unwrap();
+    // what E keeps of the stream it sent (StateItem is not Clone: it holds secrets)
+    let sent = export_state(&e.store, &e.account, &root, &manifest, &spk_record).unwrap();
     let mut rng = TestRng::seeded(seed + 3);
     let n_dir = tmpdir(&format!("{name}-n"));
     let mut vault = InMemoryVault::new(&mut rng);
-    let (n_store, n) = Account::create_from_link(&n_dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(seed + 2), &spk_record, &spk_seed, items).unwrap();
-    let own = e.account.account_id;
-    account::accept_manifest(&mut e.store, &manifest, Some(&own), T0).unwrap();
+    let e_id = e.account.device.device_id;
+    let (n_store, n) = Account::create_from_link(&n_dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(seed + 2), &spk_record, &spk_seed, items, &e_id).unwrap();
+    between(&mut e);
+    account::accept_linked_manifest(&mut e.store, &manifest, &n_id, &sent, T0).unwrap();
     let hk = SyncHashKey::derive(&root);
-    Pair { e, n_store, n, n_dir, hk }
+    (Pair { e, n_store, n, n_dir, hk }, d)
 }
 
 fn own_e(p: &Pair) -> OwnDevices {
@@ -190,7 +218,7 @@ fn a_rebuilt_unblock_names_the_stored_block_not_a_newer_one() {
     p.n_store.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET counter = excluded.counter", [u1.counter as i64]).unwrap();
     let (b2, _) = syncstore::make_op(&mut p.n_store, &p.hk, &on, block(X), T0 + 30, &mut rng()).unwrap();
     assert!(b2 > u1);
-    let op = syncstore::rebuild(&p.n_store, sync_kind::BLOCK, &X).unwrap().unwrap();
+    let op = syncstore::rebuild(&p.n_store, sync_kind::BLOCK, &block_key(&X, &b2)).unwrap().unwrap();
     let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut RepairMemory::default(), on.device, &op.encode().unwrap(), None, T0 + 40, &mut rng()).unwrap();
     assert!(a.send.is_empty());
     assert!(blocked(&p.e.store, &X), "N's newer block stands on E");
@@ -304,12 +332,185 @@ fn an_account_without_a_hash_key_gets_one_from_its_root_seed() {
 }
 
 #[test]
-fn an_unblock_made_here_names_the_stored_block() {
+fn an_unblock_made_here_names_every_block_that_stands() {
     let mut p = linked("ss-unblock-body", 980);
-    let oe = own_e(&p);
-    assert!(syncstore::unblock_body(p.e.store.conn(), &X).unwrap().is_none(), "no stored Block, no Unblock");
+    let (oe, on) = (own_e(&p), own_n(&p));
+    assert!(syncstore::unblock_bodies(p.e.store.conn(), &X).unwrap().is_empty(), "no stored Block, no Unblock");
     let (b1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, block(X), T0 + 10, &mut rng()).unwrap();
-    assert!(matches!(syncstore::unblock_body(p.e.store.conn(), &X).unwrap(), Some(SyncBody::Unblock { undoes, account_id }) if undoes == b1 && account_id == X));
+    // N blocks X too, and E hears of it
+    p.n_store.conn().execute("UPDATE sync_clock SET counter = ?1", [b1.counter as i64]).unwrap();
+    let (b2, _) = syncstore::make_op(&mut p.n_store, &p.hk, &on, block(X), T0 + 20, &mut rng()).unwrap();
+    let op = syncstore::rebuild(&p.n_store, sync_kind::BLOCK, &block_key(&X, &b2)).unwrap().unwrap();
+    syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut RepairMemory::default(), on.device, &op.encode().unwrap(), None, T0 + 30, &mut rng()).unwrap();
+    let names: Vec<OpId> = syncstore::unblock_bodies(p.e.store.conn(), &X)
+        .unwrap()
+        .into_iter()
+        .map(|b| match b {
+            SyncBody::Unblock { undoes, account_id } if account_id == X => undoes,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(names, vec![b1, b2], "one for each standing Block, oldest first");
+    // the user's unblock: both Unblocks, in the same transaction as the blocklist change
+    syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &X, T0 + 40, &mut rng()).unwrap();
+    assert!(!blocked(&p.e.store, &X));
+    let w = syncstore::waiting(&p.e.store, &on.device).unwrap();
+    let un: Vec<OpId> = w.iter().filter_map(|x| x.op.as_ref()).filter_map(|o| match o.body { SyncBody::Unblock { undoes, .. } => Some(undoes), _ => None }).collect();
+    assert_eq!(un, vec![b1, b2]);
+    assert!(syncstore::unblock_bodies(p.e.store.conn(), &X).unwrap().is_empty());
+}
+
+/// A local unblock with two `Block`s standing tells the node once that the account is unblocked:
+/// the first `Unblock` leaves the other `Block` standing and the row as it is, so the account is
+/// not blocked again on the way (no stray `Blocked`, no second pass over its contact rows).
+#[test]
+fn a_local_unblock_of_two_blocks_tells_only_unblocked() {
+    let mut p = linked("ss-unblock-two", 981);
+    let oe = own_e(&p);
+    let (b1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::Block { account_id: X, blocked_ms: T0 + 1, source: 2 }, T0 + 10, &mut rng()).unwrap();
+    let (b2, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::Block { account_id: X, blocked_ms: T0 + 2, source: 3 }, T0 + 11, &mut rng()).unwrap();
+    assert!(b1 < b2 && blocked(&p.e.store, &X));
+    let effects = syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &X, T0 + 20, &mut rng()).unwrap();
+    assert_eq!(effects, vec![syncstore::Effect::Unblocked(X)]);
+    assert!(!blocked(&p.e.store, &X));
+    assert!(syncstore::unblock_bodies(p.e.store.conn(), &X).unwrap().is_empty());
+    // with no Block standing (a block made before sync ops were made) the row goes and nothing is told
+    account::block(&mut p.e.store, &Y, 1, T0 + 30).unwrap();
+    assert!(blocked(&p.e.store, &Y));
+    assert!(syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &Y, T0 + 40, &mut rng()).unwrap().is_empty());
+    assert!(!blocked(&p.e.store, &Y));
+}
+
+/// The blocklist row shows the newest standing `Block`'s values (orch's ruling, rule 5), and a
+/// `Block` this device had not seen blocks again after an unblock, with the effect that tells the
+/// node (rule 7).
+#[test]
+fn a_block_not_seen_before_an_unblock_blocks_again() {
+    let mut p = linked("ss-reblock", 985);
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let mut mem = RepairMemory::default();
+    let (b1, a) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::Block { account_id: X, blocked_ms: T0 + 1, source: 2 }, T0 + 10, &mut rng()).unwrap();
+    let _ = (b1, a);
+    syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &X, T0 + 20, &mut rng()).unwrap();
+    assert!(!blocked(&p.e.store, &X));
+    // N, which saw neither, blocks X
+    let (b2, _) = syncstore::make_op(&mut p.n_store, &p.hk, &on, SyncBody::Block { account_id: X, blocked_ms: T0 + 2, source: 3 }, T0 + 15, &mut rng()).unwrap();
+    let op = syncstore::rebuild(&p.n_store, sync_kind::BLOCK, &block_key(&X, &b2)).unwrap().unwrap();
+    let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, on.device, &op.encode().unwrap(), None, T0 + 30, &mut rng()).unwrap();
+    assert_eq!(a.effects, vec![syncstore::Effect::Blocked(X)]);
+    let row: (i64, u8) = p.e.store.conn().query_row("SELECT blocked_ms, source FROM blocklist WHERE account_id = ?1", [&X[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(row, ((T0 + 2) as i64, 3), "the standing Block's own values");
+    // the same Block again changes nothing and tells nothing
+    let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, on.device, &op.encode().unwrap(), None, T0 + 31, &mut rng()).unwrap();
+    assert!(a.effects.is_empty());
+    // a rebuilt Block keeps its own values
+    assert!(matches!(syncstore::rebuild(&p.e.store, sync_kind::BLOCK, &block_key(&X, &b2)).unwrap().unwrap().body, SyncBody::Block { blocked_ms, source: 3, .. } if blocked_ms == T0 + 2));
+}
+
+/// An `Unblock` row shrinks only once its 90 days are over and every own other device has shown an
+/// equal kind 6 digest (Q-S19), and takes its `Block` with it; a `Block` re-sent after that gets its
+/// `Unblock` back under the stored id, once per round (Q-S18).
+#[test]
+fn an_unblock_shrinks_once_every_own_device_holds_it() {
+    let mut p = linked("ss-marks", 987);
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let (b1, _) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, block(X), T0 + 10, &mut rng()).unwrap();
+    syncstore::unblock_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &X, T0 + 20, &mut rng()).unwrap();
+    let marks = |st: &Store| -> i64 { st.conn().query_row("SELECT count(*) FROM sync_mark", [], |r| r.get(0)).unwrap() };
+    assert_eq!(marks(&p.e.store), 1, "N is marked");
+    assert_eq!(syncstore::shrink(&mut p.e.store, &p.hk, T0 + 91 * DAY).unwrap(), 0, "the 90 days are over, the mark is not");
+    // N gets both ops and marks E in turn; their digests cross
+    let (mut me, mut mn) = (RepairMemory::default(), RepairMemory::default());
+    for w in syncstore::waiting(&p.e.store, &on.device).unwrap() {
+        syncstore::receive(&mut p.n_store, &p.hk, &on, &mut mn, oe.device, &w.op.unwrap().encode().unwrap(), None, T0 + 30, &mut rng()).unwrap();
+    }
+    assert!(!blocked(&p.n_store, &X));
+    assert_eq!(marks(&p.n_store), 1, "E is marked on N");
+    assert!(me.start_digest(on.device, T0 + 91 * DAY));
+    let d = syncstore::digest_op(&p.e.store, &p.hk, &oe).unwrap().unwrap();
+    exchange(&mut p, vec![(true, d.encode().unwrap().to_vec())], &mut me, &mut mn, T0 + 91 * DAY);
+    assert_eq!(marks(&p.n_store), 0, "N saw E's equal kind 6 digest");
+    let dn = syncstore::digest_op(&p.n_store, &p.hk, &on).unwrap().unwrap();
+    exchange(&mut p, vec![(false, dn.encode().unwrap().to_vec())], &mut me, &mut mn, T0 + 91 * DAY);
+    assert_eq!(marks(&p.e.store), 0);
+    let before = syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap();
+    assert_eq!(syncstore::shrink(&mut p.e.store, &p.hk, T0 + 91 * DAY).unwrap(), 2, "the Unblock and its Block");
+    assert_eq!(syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap(), before, "shrinking changes no digest");
+    let gone: i64 = p.e.store.conn().query_row("SELECT count(*) FROM sync_gone WHERE kind IN (5, 6)", [], |r| r.get(0)).unwrap();
+    assert_eq!(gone, 2);
+    // the old Block, re-sent: dropped, and its Unblock goes back once per round
+    let old = SyncOp { id: b1, body: block(X) };
+    let mut mem = RepairMemory::default();
+    let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, on.device, &old.encode().unwrap(), None, T0 + 92 * DAY, &mut rng()).unwrap();
+    assert!(!blocked(&p.e.store, &X));
+    assert_eq!(a.send.len(), 1);
+    assert!(matches!(a.send[0].body, SyncBody::Unblock { undoes, account_id } if undoes == b1 && account_id == X));
+    let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, on.device, &old.encode().unwrap(), None, T0 + 92 * DAY, &mut rng()).unwrap();
+    assert!(a.send.is_empty(), "once per round");
+    assert_eq!(syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap(), before);
+}
+
+/// Q-S17, Q-S18 and Q-S20 as the reference has them: an op of kind 5 or 6 whose pair is in
+/// `sync_gone` is dropped whatever its id; only a `Block` gets its `Unblock` back. After a lone
+/// `Unblock` shrank alone, its `Block` is dropped as a live row and kept as a gone kind 5 row
+/// (Q-S20 as changed); an `Unblock` leaves `sync_gone` as it is.
+#[test]
+fn an_op_of_a_gone_pair_is_dropped_and_only_a_block_gets_its_unblock_back() {
+    let mut p = linked("ss-gone-pair", 991);
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let nd = on.device;
+    let blk = OpId { counter: 3, device_id: nd };
+    let unb = SyncOp { id: OpId { counter: 5, device_id: nd }, body: SyncBody::Unblock { undoes: blk, account_id: X } };
+    // a lone Unblock on E (its Block never came), held by N too
+    let (mut me, mut mn) = (RepairMemory::default(), RepairMemory::default());
+    syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut me, nd, &unb.encode().unwrap(), None, T0 + 10, &mut rng()).unwrap();
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut mn, oe.device, &unb.encode().unwrap(), None, T0 + 10, &mut rng()).unwrap();
+    let now = T0 + 91 * DAY;
+    assert!(me.start_digest(nd, now));
+    let d = syncstore::digest_op(&p.e.store, &p.hk, &oe).unwrap().unwrap();
+    exchange(&mut p, vec![(true, d.encode().unwrap().to_vec())], &mut me, &mut mn, now);
+    let dn = syncstore::digest_op(&p.n_store, &p.hk, &on).unwrap().unwrap();
+    exchange(&mut p, vec![(false, dn.encode().unwrap().to_vec())], &mut me, &mut mn, now);
+    assert_eq!(syncstore::shrink(&mut p.e.store, &p.hk, now).unwrap(), 1, "the lone Unblock alone");
+    let gone = |st: &Store| -> Vec<(i64, i64)> {
+        let mut q = st.conn().prepare("SELECT kind, counter FROM sync_gone ORDER BY kind, counter").unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(gone(&p.e.store), vec![(6, 5)]);
+    let before = syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap();
+    // Unblocks of the gone pair with another id: dropped, nothing back, sync_gone as it was
+    let mut mem = RepairMemory::default();
+    for c in [4u64, 9] {
+        let u = SyncOp { id: OpId { counter: c, device_id: nd }, body: SyncBody::Unblock { undoes: blk, account_id: X } };
+        let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, nd, &u.encode().unwrap(), None, now, &mut rng()).unwrap();
+        assert!(a.send.is_empty(), "counter {c}");
+        assert_eq!(gone(&p.e.store), vec![(6, 5)], "counter {c}");
+    }
+    // its Block: dropped as a live row, the Unblock goes back, and it is kept as a gone kind 5
+    // row (Q-S20 as changed, orch 2026-12-17), so kind 5 agrees with a device that held the pair
+    let b = SyncOp { id: blk, body: block(X) };
+    let a = syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, nd, &b.encode().unwrap(), None, now, &mut rng()).unwrap();
+    assert_eq!(a.send.len(), 1);
+    assert!(matches!(a.send[0].body, SyncBody::Unblock { undoes, account_id } if undoes == blk && account_id == X) && a.send[0].id == unb.id);
+    assert!(!blocked(&p.e.store, &X));
+    assert_eq!(gone(&p.e.store), vec![(5, 3), (6, 5)], "a gone kind 5 row (Q-S20 as changed)");
+    let after = syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap();
+    assert_eq!(after.get(6), before.get(6));
+    assert_ne!(after.get(5), before.get(5));
+    // a second copy adds nothing
+    syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut mem, nd, &b.encode().unwrap(), None, now + 1, &mut rng()).unwrap();
+    assert_eq!(gone(&p.e.store), vec![(5, 3), (6, 5)]);
+    assert_eq!(syncstore::digest(&p.e.store, &p.hk, &oe.account).unwrap(), after);
+}
+
+/// An account made before the sync hash key was kept can still block (orch's ruling, rule 6).
+#[test]
+fn a_block_needs_no_hash_key() {
+    let mut p = linked("ss-block-nohk", 989);
+    syncstore::block_with_op(&mut p.e.store, None, &p.e.account, &X, 1, T0 + 10, &mut rng()).unwrap();
+    assert!(blocked(&p.e.store, &X));
+    syncstore::unblock_with_op(&mut p.e.store, None, &p.e.account, &X, T0 + 20, &mut rng()).unwrap();
+    assert!(!blocked(&p.e.store, &X));
 }
 
 /// §7.3 row 18: a kind 6 row's `undoes`, and a kind 2 row's 48-byte key, go with the link transfer, so N's stored `Unblock`
@@ -322,7 +523,7 @@ fn the_link_transfer_carries_an_unblocks_undoes() {
         st.conn()
             .execute(
                 "INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, 3, ?2, ?3)",
-                params![&X[..], &[0x77u8; 16][..], &named],
+                params![&block_key(&X, &undoes)[..], &[0x77u8; 16][..], &named],
             )
             .unwrap();
         // a ContactPrekey row, keyed by account_id ‖ device_id (48 B, Q-M5a-31)
@@ -331,11 +532,18 @@ fn the_link_transfer_carries_an_unblocks_undoes() {
     let prekey = |st: &Store| -> Option<i64> { st.conn().query_row("SELECT counter FROM sync_lww WHERE kind = 2 AND length(key) = 48", [], |r| r.get(0)).optional().unwrap() };
     assert_eq!(prekey(&p.n_store), Some(4), "a 48-byte key goes with the link transfer");
     let row = |st: &Store| -> Option<(i64, Vec<u8>, Option<Vec<u8>>)> {
-        st.conn().query_row("SELECT counter, device_id, undoes FROM sync_lww WHERE kind = 6 AND key = ?1", [&X[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().unwrap()
+        st.conn().query_row("SELECT counter, device_id, undoes FROM sync_lww WHERE kind = 6 AND key = ?1", [&block_key(&X, &undoes)[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().unwrap()
     };
     assert_eq!(row(&p.n_store), row(&p.e.store));
     assert_eq!(row(&p.n_store).unwrap().2, Some(named));
-    assert!(matches!(syncstore::rebuild(&p.n_store, sync_kind::UNBLOCK, &X).unwrap().unwrap().body, SyncBody::Unblock { undoes: u, .. } if u == undoes));
+    assert!(matches!(syncstore::rebuild(&p.n_store, sync_kind::UNBLOCK, &block_key(&X, &undoes)).unwrap().unwrap().body, SyncBody::Unblock { undoes: u, .. } if u == undoes));
+    // at the commit point N holds exactly E's kind 6 rows, so neither marks the other (orch,
+    // 2026-12-17; the link-time marks are tested below)
+    let marked = |st: &Store, d: &[u8; 16]| -> bool {
+        st.conn().query_row("SELECT 1 FROM sync_mark WHERE to_device = ?1 AND key = ?2", params![&d[..], &block_key(&X, &undoes)[..]], |_| Ok(())).optional().unwrap().is_some()
+    };
+    assert!(!marked(&p.n_store, &p.e.account.device.device_id));
+    assert!(!marked(&p.e.store, &p.n.device.device_id));
 }
 
 // ------------------------------------------------------------- mailbox kinds 15, 17, 20 (step 6d)
@@ -853,4 +1061,222 @@ fn a_set_that_loses_the_tie_has_its_mailbox_keys_held_as_after_a_rotation() {
     assert_eq!(held(listen_until(e) + 1), (false, true), "then recognised only");
     assert_eq!(held(hold_until(listen_until(e))), (false, true));
     assert_eq!(held(hold_until(listen_until(e)) + 1), (false, false), "until MAILBOX_HOLD_EPOCHS after");
+}
+
+/// Link-time marks (orch, 2026-12-17; M5a §4.3): at the link's commit point N holds exactly E's
+/// kind 6 rows. So N marks each transferred `Unblock` row for every other own device but E; E
+/// adds no mark for N on the rows N got; a row E stored after the export (N lacks it) and every
+/// row stored after the commit point are marked for N as usual; an own device that learns of N
+/// from the manifest marks N on every row.
+#[test]
+fn link_time_marks_follow_the_commit_point() {
+    let k = |c: u64| block_key(&X, &OpId { counter: c, device_id: [0x77; 16] });
+    let unblock = |st: &Store, c: u64| {
+        let named = [&c.to_be_bytes()[..], &[0x77u8; 16][..]].concat();
+        st.conn()
+            .execute("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, ?2, ?3, ?4)", params![&k(c)[..], (c + 1) as i64, &[0x77u8; 16][..], &named])
+            .unwrap();
+    };
+    let (mut p, d) = link_full("ss-link-marks", 962, true, |st| unblock(st, 2), |e| unblock(&e.store, 4));
+    let d = d.unwrap();
+    let (ed, nd) = (p.e.account.device.device_id, p.n.device.device_id);
+    let marks = |st: &Store, key: &[u8]| -> Vec<Vec<u8>> {
+        let mut q = st.conn().prepare("SELECT to_device FROM sync_mark WHERE key = ?1 ORDER BY to_device").unwrap();
+        q.query_map([key], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    let sorted = |mut v: Vec<[u8; 16]>| -> Vec<Vec<u8>> {
+        v.sort_unstable();
+        v.into_iter().map(|x| x.to_vec()).collect()
+    };
+    assert_eq!(marks(&p.n_store, &k(2)), sorted(vec![d]), "N marks D but not E on a transferred row");
+    assert!(marks(&p.e.store, &k(2)).iter().all(|x| x[..] != nd[..]), "E adds no mark for N on a row N got");
+    assert_eq!(marks(&p.e.store, &k(4)), sorted(vec![nd]), "a row E stored after the export is marked for N");
+    // after the commit point: a new Unblock on E is marked for every other own device
+    let on = own_e(&p);
+    let mut mem = RepairMemory::default();
+    let u = SyncOp { id: OpId { counter: 9, device_id: d }, body: SyncBody::Unblock { undoes: OpId { counter: 6, device_id: [0x77; 16] }, account_id: X } };
+    syncstore::receive(&mut p.e.store, &p.hk, &on, &mut mem, d, &u.encode().unwrap(), None, T0 + 1, &mut rng()).unwrap();
+    assert_eq!(marks(&p.e.store, &k(6)), sorted(vec![d, nd]), "a row stored after the commit point is marked for D and N");
+    // N marks E on a row it stores after the commit point
+    let on = own_n(&p);
+    let u = SyncOp { id: OpId { counter: 11, device_id: d }, body: SyncBody::Unblock { undoes: OpId { counter: 8, device_id: [0x77; 16] }, account_id: X } };
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut mem, d, &u.encode().unwrap(), None, T0 + 1, &mut rng()).unwrap();
+    assert_eq!(marks(&p.n_store, &k(8)), sorted(vec![d, ed]));
+}
+
+/// A `Block` row's own `blocked_ms` and `source` go in its record (§7.3 row 18; orch,
+/// 2026-12-17), so N never invents them: with b1 (ms 100, source 2) and b2 (ms 200, source 3)
+/// both standing, N holds 100 on b1 and 200 on b2 (the reviewer's case: N took the blocklist's 200
+/// for both), and an undone Block keeps its own values too.
+#[test]
+fn the_link_transfer_carries_each_blocks_own_values() {
+    let dv = [0x77u8; 16];
+    let (b1, b2, b3) = (OpId { counter: 2, device_id: dv }, OpId { counter: 3, device_id: dv }, OpId { counter: 4, device_id: dv });
+    let p = linked_with("ss-transfer-block", 955, |st| {
+        for (b, ms, source) in [(b1, 100i64, 2u8), (b2, 200, 3), (b3, 50, 1)] {
+            st.conn()
+                .execute("INSERT INTO sync_lww (kind, key, counter, device_id, blocked_ms, source) VALUES (5, ?1, ?2, ?3, ?4, ?5)", params![&block_key(&X, &b)[..], b.counter as i64, &dv[..], ms, source])
+                .unwrap();
+        }
+        // b3 is undone
+        let named = [&b3.counter.to_be_bytes()[..], &dv[..]].concat();
+        st.conn().execute("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, 5, ?2, ?3)", params![&block_key(&X, &b3)[..], &dv[..], &named]).unwrap();
+        st.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 200, 3)", params![&X[..]]).unwrap();
+    });
+    assert!(blocked(&p.n_store, &X));
+    let body = |b: &OpId| syncstore::rebuild(&p.n_store, sync_kind::BLOCK, &block_key(&X, b)).unwrap().unwrap().body;
+    assert!(matches!(body(&b1), SyncBody::Block { blocked_ms: 100, source: 2, account_id } if account_id == X));
+    assert!(matches!(body(&b2), SyncBody::Block { blocked_ms: 200, source: 3, account_id } if account_id == X));
+    assert!(matches!(body(&b3), SyncBody::Block { blocked_ms: 50, source: 1, account_id } if account_id == X));
+}
+
+/// One own device of the sync_gone transfer test: its store, account and repair memory.
+struct Dev3 {
+    store: Store,
+    account: Account,
+    mem: RepairMemory,
+    _dir: Option<std::path::PathBuf>,
+}
+
+impl Drop for Dev3 {
+    fn drop(&mut self) {
+        if let Some(d) = &self._dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+impl Dev3 {
+    fn own(&self) -> OwnDevices {
+        OwnDevices::load(&self.store, &self.account).unwrap()
+    }
+
+    fn id(&self) -> [u8; 16] {
+        self.account.device.device_id
+    }
+}
+
+/// E links a new device (seed `seed`): the manifest grows by it, E commits with
+/// `accept_linked_manifest` and stores its prekey record, and every device of `others` accepts
+/// the new manifest and the record.
+fn link_new(e: &mut Dev3, keys: &AccountKeys, root: &SecretBytes<32>, rng: &mut TestRng, name: &str, seed: u64, others: &mut [&mut Dev3]) -> Dev3 {
+    let own = e.account.account_id;
+    let nk = n_keys(seed);
+    let n_id = nk.device_id;
+    let (spk_record, spk_seed) = create_spk(&nk.dsk, n_id, 1, T0 / 1000, rng).unwrap();
+    let (cur, _) = account::load_manifest(&e.store, &own).unwrap().unwrap();
+    let mut devs = cur.devices.clone();
+    devs.push(Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: nk, display_name: String::new() }.device_entry(cur.version + 1));
+    let manifest = build_manifest(&keys.aik, devs, vec![], cur.version, 1, rng).unwrap();
+    let items = export_state(&e.store, &e.account, root, &manifest, &spk_record).unwrap();
+    let sent = export_state(&e.store, &e.account, root, &manifest, &spk_record).unwrap();
+    let dir = tmpdir(name);
+    let mut vault = InMemoryVault::new(rng);
+    let e_id = e.id();
+    let (store, account) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, rng, T0, n_keys(seed), &spk_record, &spk_seed, items, &e_id).unwrap();
+    account::accept_linked_manifest(&mut e.store, &manifest, &n_id, &sent, T0).unwrap();
+    account::accept_prekey(&mut e.store, &own, &spk_record, T0).unwrap();
+    for o in others.iter_mut() {
+        account::accept_manifest(&mut o.store, &manifest, Some(&own), T0).unwrap();
+        account::accept_prekey(&mut o.store, &own, &spk_record, T0).unwrap();
+    }
+    Dev3 { store, account, mem: RepairMemory::default(), _dir: Some(dir) }
+}
+
+/// `from` sends its `SyncDigest` to `to` (the receiving side clears its marks for `from` when
+/// their kind 6 digests match). No lists go (no route): the ops already went.
+fn digest_to(hk: &SyncHashKey, from: &mut Dev3, to: &mut Dev3, now: u64) {
+    from.mem.start_digest(to.id(), now);
+    let d = syncstore::digest_op(&from.store, hk, &from.own()).unwrap().unwrap();
+    let (own, peer) = (to.own(), from.id());
+    syncstore::receive(&mut to.store, hk, &own, &mut to.mem, peer, &d.encode().unwrap(), None, now, &mut rng()).unwrap();
+}
+
+/// The op at `(kind, key)` on `from`, rebuilt and delivered to `to`.
+fn deliver3(hk: &SyncHashKey, from: &Dev3, to: &mut Dev3, kind: u8, key: &[u8], now: u64) {
+    let op = syncstore::rebuild(&from.store, kind, key).unwrap().unwrap();
+    let (own, peer) = (to.own(), from.id());
+    syncstore::receive(&mut to.store, hk, &own, &mut to.mem, peer, &op.encode().unwrap(), None, now, &mut rng()).unwrap();
+}
+
+/// The keys of the `Block` (kind 5) rows of `X` on `d`.
+fn block_keys(d: &Dev3) -> Vec<Vec<u8>> {
+    let mut q = d.store.conn().prepare("SELECT key FROM sync_lww WHERE kind = 5 ORDER BY key").unwrap();
+    q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+fn mark_count(d: &Dev3) -> i64 {
+    d.store.conn().query_row("SELECT count(*) FROM sync_mark", [], |r| r.get(0)).unwrap()
+}
+
+/// `sync_gone` in the link transfer (orch, 2026-12-17; §7.3): A and B shrink a Block/Unblock pair;
+/// C, linked afterwards, gets the gone rows (and the gone kind 4 and 11 rows), so its kind 4, 5, 6
+/// and 11 digests equal A's. A then makes a new pair: all three kind 6 digests match, every mark
+/// clears, and the pair shrinks on all three after 90 days. Without the record C's kind 6 digest
+/// differs and the marks for C never clear.
+#[test]
+fn a_new_device_gets_sync_gone_and_its_digests_match() {
+    let mut rng = TestRng::seeded(970);
+    let a_dir = tmpdir("ss-gone-a");
+    let mut vault = InMemoryVault::new(&mut rng);
+    let (store, account) = Account::create(&a_dir, &mut vault, &mut NoAuth, &mut rng, T0, "A").unwrap();
+    let keys = account.aik(&store, &mut vault, &mut NoAuth).unwrap();
+    let root = account.root_seed(&store, &mut vault, &mut NoAuth).unwrap();
+    let mut av = Dev3 { store, account, mem: RepairMemory::default(), _dir: Some(a_dir) };
+    let a_id = av.id();
+    let hk = SyncHashKey::derive(&root);
+    let mut b = link_new(&mut av, &keys, &root, &mut rng, "ss-gone-b", 972, &mut []);
+    // the first pair, held by A and B, shrinks on both
+    syncstore::block_with_op(&mut av.store, Some(&hk), &av.account, &X, 1, T0 + 10, &mut rng).unwrap();
+    let k1 = block_keys(&av).pop().unwrap();
+    syncstore::unblock_with_op(&mut av.store, Some(&hk), &av.account, &X, T0 + 20, &mut rng).unwrap();
+    deliver3(&hk, &av, &mut b, 5, &k1, T0 + 30);
+    deliver3(&hk, &av, &mut b, 6, &k1, T0 + 30);
+    digest_to(&hk, &mut av, &mut b, T0 + 40);
+    digest_to(&hk, &mut b, &mut av, T0 + 40);
+    assert_eq!((mark_count(&av), mark_count(&b)), (0, 0));
+    let later = T0 + 91 * DAY;
+    assert_eq!(syncstore::shrink(&mut av.store, &hk, later).unwrap(), 2);
+    assert_eq!(syncstore::shrink(&mut b.store, &hk, later).unwrap(), 2);
+    // A and B also hold gone removals (kinds 4 and 11)
+    for x in [&av, &b] {
+        for (k, c) in [(4u8, 3i64), (11, 4)] {
+            x.store.conn().execute("INSERT INTO sync_gone (kind, key_hash, counter, device_id) VALUES (?1, ?2, ?3, ?4)", params![k, &[k; 8][..], c, &a_id[..]]).unwrap();
+        }
+    }
+    // C is linked by A
+    let mut c = link_new(&mut av, &keys, &root, &mut rng, "ss-gone-c", 974, &mut [&mut b]);
+    let d = |x: &Dev3| syncstore::digest(&x.store, &hk, &x.account.account_id).unwrap();
+    for k in [4u8, 5, 6, 11] {
+        assert_eq!(d(&c).get(k), d(&av).get(k), "kind {k}: C's digest equals A's after the link");
+    }
+    // A makes a new pair; it reaches B and C
+    let now = later + 10;
+    syncstore::block_with_op(&mut av.store, Some(&hk), &av.account, &X, 1, now, &mut rng).unwrap();
+    let k2 = block_keys(&av).pop().unwrap();
+    syncstore::unblock_with_op(&mut av.store, Some(&hk), &av.account, &X, now, &mut rng).unwrap();
+    for x in [&mut b, &mut c] {
+        deliver3(&hk, &av, x, 5, &k2, now);
+        deliver3(&hk, &av, x, 6, &k2, now);
+    }
+    assert_eq!(d(&b).get(6), d(&av).get(6));
+    assert_eq!(d(&c).get(6), d(&av).get(6), "all three kind 6 digests match");
+    // every pair of devices compares: every mark clears
+    let t = now + 3_600_000;
+    digest_to(&hk, &mut av, &mut b, t);
+    digest_to(&hk, &mut b, &mut av, t);
+    digest_to(&hk, &mut av, &mut c, t);
+    digest_to(&hk, &mut c, &mut av, t);
+    digest_to(&hk, &mut b, &mut c, t);
+    digest_to(&hk, &mut c, &mut b, t);
+    assert_eq!((mark_count(&av), mark_count(&b), mark_count(&c)), (0, 0, 0), "every mark cleared");
+    // and the new pair shrinks on all three after 90 days
+    let end = now + 91 * DAY;
+    for x in [&mut av, &mut b, &mut c] {
+        assert_eq!(syncstore::shrink(&mut x.store, &hk, end).unwrap(), 2);
+    }
+    for k in [4u8, 5, 6, 11] {
+        assert_eq!(d(&c).get(k), d(&av).get(k), "kind {k}");
+        assert_eq!(d(&b).get(k), d(&av).get(k), "kind {k}");
+    }
 }
