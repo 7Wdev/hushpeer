@@ -307,7 +307,7 @@ Sync bundles are addressed to the receiving own device's device tag and up to 3 
 | `ContactAdded` | `account_id` | Store the contact, its manifest and its newest address key sets (carried in the op). Then set up sessions to its devices when it first sends to them (M1b). |
 | `ContactPrekey` | `account_id`, `device_id` | One prekey record of the contact, checked against its stored manifest as M1b checks a record from the contact itself. One op per record, because a `ContactAdded` with 8 records would not fit one content object (§7.4). *Provisional, for orch.* |
 | `ContactUpdate` | `account_id` | Nickname, verified flag. |
-| `ContactRemoved` | `account_id` | Delete the contact and its sessions; tombstone. |
+| `ContactRemoved` | `account_id` | Delete the contact and its sessions, and what §4.5 keeps for it (B9); tombstone. |
 | `Block` / `Unblock` | `account_id ‖ counter ‖ device_id`: a `Block`'s own op id, or the id of the `Block` an `Unblock` names (§4.3) | M1a §8.5 locally, without a second rotation: the device that blocked requests the rotation, and the new address key set arrives by `AksUpdate`. |
 | `AksUpdate` | own `account_id` | The new own address key set (rotation or mailbox update); highest `aks_version` wins, the counter is ignored for it. |
 | `InviteCreated` / `InviteChanged` | `invite_tag` | Store or update the invite with its seed, options, state and label. |
@@ -485,7 +485,36 @@ The address key set is one per account. Any device may start a rotation (block, 
 
 **No gap requests towards contacts** (a deviation from M1b §8 rule 4 and HLD §6.4, §0 V12; orch's ruling of 2026-12-16, 7783238366). M1b §8 rule 4 sends a gap request for missing parents to the peer's devices as well as to own other devices. M5a does not build it towards contacts: a gap request goes only between own devices, and a `GAP_REQUEST` from a contact is ignored, with a test. The reason: each answer names older parents, so someone who restores an account (with a stolen phrase, say) could ask its contacts for a whole conversation, step by step. Rule 4 is not built today (nothing writes `graph_gap`), so nothing is exposed now.
 
-The messages that a contact sends only to the existing device while a new one is linked, and those queued for a device that is removed, reach the account's other devices by two other rules that orch approved on 2026-12-16 (7783238366, 7783376974): A, the existing device forwards them, and B, undelivered messages follow the account. They come with step 6b and are the Cloud helper's to specify, with their wire format; this spec does not specify them yet.
+The messages that a contact sends only to the existing device while a new one is linked, and those queued for a device that is removed, reach the account's other devices by two rules that orch approved on 2026-12-16 (7783238366, 7783376974), with the format orch approved later (the `forward` flag, `HAVE_IDS` and both ways to recognise the ack): **A**, the existing device forwards them, and **B**, undelivered messages follow the account. Code: `hp-session` (`Device::forward_to`, `send_offer_to`, `resend_to`, `Event::Offer`), `hp-node::forward`.
+
+**The format** (`hp-wire` 0.1.1, vectors `dm_forward_inline`, `dm_forward_pointer`, `content_have_ids`).
+- **`DeviceMessage.flags` bit 2, `forward`** (M1b §7.1). Valid only with bits 0 (`self_sync`, with `conv_peer`) and 1 (`resend`, with `orig_device`) set and an Inline or Pointer body; anything else is `OutOfRange(Flags)`, and bits 3 to 7 stay `ReservedNonZero`. The layout is unchanged: `dtype ‖ flags ‖ conv_peer ‖ orig_device ‖ body`. The body is the contact's content object, byte for byte; a long one goes as chunks under the own account and a Pointer, as own delivery does.
+- **`HAVE_IDS` (`0x1B`)**: `n (1, 1..=HAVE_IDS_MAX = 40) ‖ ids (8 B each)`, no trailing bytes. Between own devices only (`self_sync = 1`, `conv_peer` set, `forward = 0`), never in a graph, never shown. A `HAVE_IDS` from a contact, or in the own conversation, is dropped.
+- **`GAP_REQUEST` (`0x09`)** between own devices about a contact's conversation (`self_sync = 1`, `conv_peer` = the contact) is the answer to a `HAVE_IDS`. It never enters a graph either. A contact's `GAP_REQUEST` keeps the M1b path and is answered by nothing (above).
+
+**Rule A, the new device N** takes a forward only if all of these hold: it comes from a session with an own device (the session's own peer device); `conv_peer` is not the own account and not blocked; `orig_device` is a device of `conv_peer`'s current manifest, or of a manifest N got with its link that a newer one has dropped since (`link_contact_device`, kept until `BUNDLE_MAX_LIFETIME_MAILBOX` after N's own `added_at`); and the content type is one a peer may send (`TEXT`, `REPLY`, `REACTION`, `EDIT`, `DELETE`, `DISAPPEARING`, `TEXT_PREVIEW`; `peer_may_send`). Its `message_id` is computed with `(conv_peer, orig_device)`, the id N would get from the contact itself, so N drops duplicates by id, and the sender of the message is the contact: who may edit or delete is checked against it, so a forwarded edit or delete of a message that is not that contact's own is never applied, and one whose target N does not hold yet is held like any early edit (orch's addition at that approval). `sent_ms` stays the original's; the receive time is N's own.
+
+**Rule A, the existing device E.**
+- **Start:** at the publish of an own manifest, each own other device that it lists with `added_at` within `BUNDLE_MAX_LIFETIME_MAILBOX` and that never started (`forward_device`) starts: a link's new device does, a revocation's or a restore's publish lists none. Every device of every final contact is then watched for it (`forward_watch`), and the message id of the `MANIFEST` object sent to each contact is kept. A device the contact adds later is watched from its first message. *Provisional, for orch:* the start is at the publish, which follows the commit point at once; step 6c's link driver may call `forward::start` at its commit point instead.
+- **The ack** of the manifest by a contact device is either its routing ack of that `MANIFEST` object (the bundle is purged well before its row's expiry: at least `MBOX_EXPIRY_JITTER` + 1 min, since the router reports an expiry and an ack alike), or a message of that device that descends from the `MANIFEST` object (bounded to 512 ancestors): the device held the manifest when it wrote, so it wrote to N too. *Deviation from the approved post:* "its first message sent with N among the recipients" cannot be seen, since no message lists its recipients (the Stand-in, 7783353617); descent is what shows it.
+- **Before the ack**, each message that E gets from that device (from the session's own peer device, not a re-send or a forward) is forwarded to N at once. A device that never acknowledges is forwarded to for `SYNC_TOMBSTONE` (90 upkeep days, below).
+- **For `BUNDLE_MAX_LIFETIME_MAILBOX` after the ack** (30 upkeep days, below), E keeps the ids it gets from that device (`forward_offer`) and offers them to N in one round per conversation at most every `HAVE_IDS_EVERY` (1 day): every id not yet offered, oldest first, in as many `HAVE_IDS` of up to `HAVE_IDS_MAX` ids as it takes, so a conversation busier than 40 messages a day loses none (B5, 7801677280). N answers each with a `GAP_REQUEST` listing the ids it lacks, and E forwards those. E answers a `GAP_REQUEST` only from a current own device that is still watched for that contact, and only with messages held from that contact of the types above. A last round stamped later than the clock now reads (made while it ran fast) holds the next round back no longer.
+- **Upkeep order** (B6): at each upkeep tick the day's offers go first, then the windows that ended are closed (`forward::round`). So the ids kept before a stop longer than the window are offered once before they go.
+- **The windows count upkeep days** (B7; orch, 7804116956), not the time since a stored date: each watch counts the days since its start, or since its ack (`forward_watch.days`, back to 0 at the ack), and ends at 90 (no ack) or 30 (after it). A day counts at the first upkeep tick at least a day after the tick that last counted (`forward_day.last_ms`, one row); a tick whose clock reads earlier than that moves it back and counts nothing. So the windows count days the app has really seen, at most one a day: a clock that runs fast for a while counts one day, a link made under a slow clock is not old once the clock is right, and a device that was off counts one day when it starts. The cost is that a device off for weeks keeps its windows that much longer, which only sends a few more offers and forwards to an own device.
+- **A contact removed or blocked** (B9): its watches, its ids waiting to be offered, the forwards of its messages and the re-sends to it waiting (`forward_out` by `conv_account`), and its devices a link's forward may name (`link_contact_device`) are deleted in the transaction that removes or blocks it: `account::block`, the `ContactRemoved` and `Block` ops (`syncstore`), and the drop of a provisional contact. Nothing waiting for it goes out if it is added again.
+- Forwards wait in `forward_out` until the session with N exists, and leave with the commit that writes their outbox rows, as `sync_pending` does (§4.4), so a stop loses none and sends none twice for long. A revoked device is forgotten.
+
+**Rule B, on a contact.** When a contact's newer manifest drops devices, this device sends its own messages in that conversation again, unchanged (same content object, same id), to each device of the new manifest: those within `BUNDLE_MAX_LIFETIME_MAILBOX` that no device of that account acknowledged (no routing ack, `message.acked`; no Delivered receipt), the newest `RULE_B_RESEND_MAX` (500), and only to a device with no outbox row for it still waiting. A message edited since is skipped, since its stored object is no longer the one sent and its id comes from its first content (`graph.rs`); its `EDIT`, an ordinary message of its own, still goes, and the new device shows it in the edited message's place (below). The re-sent rows name the message, so their routing ack marks it acknowledged. Receivers drop duplicates by id. No own device gets a copy, and nothing is new on the wire.
+
+**An edit whose target is not here** (B8; a visible change the owner approved, orch 7804437732; receiving side only, nothing new on the wire). An `EDIT` whose target this device does not hold is held as before (`pending_edit`) and is also shown as a message: its own row (`message.stand_in_for` = the target's id), so the edit's text, from the edit's sender, marked edited, at the edit's place in the order and with its `sent_ms`. No text is copied anywhere, and no replaced text is kept (HLD §6.5).
+- Of several edits of one target from one sender, the last to arrive is shown, since held edits are applied in arrival order (`arrived_ms`, then the order they were held) and so it is the one the target shows when each may change it.
+- When the target arrives, the shown row goes (`Event::MessageRemoved`): the held edits apply as before, so the target shows edited if an edit may change it (same sender, within `EDIT_WINDOW`, as `apply_edit` checks), and unchanged if none may.
+- A `DELETE` of the missing target from the edit's sender removes the shown row, and that sender's held edits of it go from the hold, their rows keeping the deleted marker in place of their text: the delete wins if the target is that sender's, and neither applies if it is not. A later edit of it from that sender is not shown, and goes the same way.
+- The conversation's disappearing timer counts from the edit's `sent_ms`; when it ends the row shows as expired and its held copy goes too. A shown edit is not marked read (only messages are).
+
+**Tests** (`hp-node`, `engine::forward_tests`; `hp-session/tests/forward.rs`): a contact offline through the whole link writes to E days later and N gets the message once; moving to a new phone, the messages queued for the old one reach the new one exactly once; a message reaching E after the ack reaches N once by `HAVE_IDS` and `GAP_REQUEST`; a contact's `GAP_REQUEST` to E is ignored; a forwarded edit or delete of N's own message is never applied. The review's (issue #1, 7801677280; the Stand-in's probes `si_f1` to `si_f6`): a busy chat offers every id before the window ends (B5); ids kept before a long stop are still offered (B6); one fast tick does not end the forwarding, and a link made under a slow clock still forwards (B7), with a fast tick that counts one day while the offers go on; a block drops what waits for the blocked contact (B9; and in `hp-identity/tests/syncstore.rs`, a removal or a block applied from an op); an edited message reaches the new phone as its edit, shown (B8; `view.rs`: shown with its timer, the target allowed, not allowed, several edits, a delete).
+
+**Security:** a forward reaches only a current own device, and N trusts its sender's name only from its own device, which already gave it the whole history. No new field reaches a contact or a mailbox: a mailbox sees an ordinary own-device bundle. Rule B re-sends only to the contact's current devices what they could already read.
 
 ---
 
@@ -886,6 +915,7 @@ The receiver checks that each message's `MessageMore` pieces follow it, in order
 | `0x18` | `MAILBOX_RELEASE` | `slot (1)` | every device of the mailbox |
 | `0x19` | `MAILBOX_BACKUP` | `week (4) ‖ piece_tag (8) ‖ len (2) ‖ BackupPiece` (§6.1) | every device of each mailbox |
 | `0x1A` | `MAILBOX_BACKUP_RETAG` | `from_week (4) ‖ to_week (4) ‖ count (1, 1..=BACKUP_PIECES_MAX) ‖ piece_tag (8) × count`, with `to_week > from_week` and distinct tags (§6.1) | every device of each mailbox |
+| `0x1B` | `HAVE_IDS` | `n (1, 1..=HAVE_IDS_MAX) ‖ ids (8 B each)` (§4.5; step 6b) | one own other device, with `self_sync = 1` and `conv_peer` set |
 
 A content payload is at most 65 535 B (u16), Pointer content included, so every body above fits one: the largest `SyncOp` is a full `SyncList` page, 63 523 B (step 6b); the largest other is a `ContactAdded` with 8 devices and two address key sets, 40 499 B (40 515 B with step 6a's set format `0x03`).
 
@@ -975,6 +1005,9 @@ None of the HLD §17 constants changes. New ones: the owner decided those marked
 | `SYNC_RESEND_MAX` | 256 ops re-sent per round (§4.4; step 6b) | implementation (orch, 2026-12-16) |
 | `SYNC_DIGEST_EVERY` | 1 day (§4.4; step 6b) | implementation (orch, 2026-12-16) |
 | `SYNC_DIGEST_GAP` | 1 h: one digest per peer device, one list round per kind per peer (§4.4; step 6b) | implementation (orch, 2026-12-16) |
+| `HAVE_IDS_MAX` | 40 ids per `HAVE_IDS` (= the `GAP_REQUEST` limit; §4.5; step 6b) | implementation |
+| `HAVE_IDS_EVERY` | 1 day: one `HAVE_IDS` per conversation at most this often (§4.5; step 6b) | implementation |
+| `RULE_B_RESEND_MAX` | 500 messages re-sent per dropped-device manifest per conversation (§4.5; step 6b) | implementation |
 | `MBOX_HANDOVER_SKIP` | 4 bundles (ordering only; never adds waiting) | implementation (Q5 rules) |
 | `MBOX_EXPIRY_JITTER` | 6 h | implementation (Q5 rules) |
 | `DEVICE_LABEL_MAX` | 32 B | implementation |
@@ -1029,6 +1062,28 @@ CREATE TABLE sync_mark (             -- §4.3 (in place, Q-S19): an Unblock row 
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (to_device, key));
 CREATE TABLE manifest_publish_pending (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
+-- step 6b (§4.5; not yet on main), in migration 8 in place: forwards to a new own device (rule A), re-sends (rule B)
+CREATE TABLE forward_device (device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16), since_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);   -- own devices whose forwarding started, once each
+CREATE TABLE forward_watch (         -- per new own device and contact device
+  new_device BLOB NOT NULL, account_id BLOB NOT NULL, device_id BLOB NOT NULL, since_ms INTEGER NOT NULL,
+  manifest_msg BLOB,                 -- the MANIFEST object's message id sent to that contact
+  acked_ms INTEGER,                  -- NULL: forward at once; else offer ids for BUNDLE_MAX_LIFETIME_MAILBOX after the ack
+  offered_ms INTEGER NOT NULL DEFAULT 0,
+  days INTEGER NOT NULL DEFAULT 0,   -- B7: upkeep days since the start, or since the ack; the window, in days
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (new_device, account_id, device_id));
+CREATE TABLE forward_day (id INTEGER PRIMARY KEY CHECK (id = 1),   -- B7: the upkeep tick that last counted a day
+  last_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE forward_offer (new_device BLOB NOT NULL, account_id BLOB NOT NULL, message_id BLOB NOT NULL,
+  received_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (new_device, account_id, message_id));
+CREATE TABLE forward_out (           -- kind 1 a forward to an own device, 2 a re-send to a contact device
+  kind INTEGER NOT NULL CHECK (kind IN (1, 2)), to_account BLOB NOT NULL, to_device BLOB NOT NULL,
+  conv_account BLOB NOT NULL, message_id BLOB NOT NULL, until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (kind, to_account, to_device, message_id));
+CREATE TABLE link_contact_device (account_id BLOB NOT NULL, device_id BLOB NOT NULL, until_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
+ALTER TABLE message ADD COLUMN acked INTEGER NOT NULL DEFAULT 0;   -- a routing ack from a device of the conversation's account
+ALTER TABLE message ADD COLUMN stand_in_for BLOB;   -- B8: an EDIT shown in place of its missing target (the target's id)
 CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(slot)
   slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 0 AND 4),
   account_id BLOB NOT NULL CHECK (length(account_id) = 32),
