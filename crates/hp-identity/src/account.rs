@@ -1166,6 +1166,7 @@ fn drop_contact(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
         tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
         tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
         tx.execute("DELETE FROM message WHERE sender_account_id = ?1", [&account_id[..]])?;
+        drop_forwards(tx, account_id)?;
         Ok(())
     })?;
     store.note_key_deletion();
@@ -1509,6 +1510,21 @@ pub fn eligible_intro_keys(store: &Store) -> Result<Vec<SecretBytes<32>>> {
     Ok(contact_intro_keys(store, 0)?.into_iter().map(|(_, k)| k).collect())
 }
 
+/// M5a §4.5 (B9, 7801677280): what rules A and B keep for a contact that is removed or blocked
+/// (watches, ids to offer, forwards and re-sends waiting, its devices a link's forward may name)
+/// goes with it, in the same transaction, so nothing of it goes out if it is added again.
+pub(crate) fn drop_forwards(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    for t in [
+        "DELETE FROM forward_watch WHERE account_id = ?1",
+        "DELETE FROM forward_offer WHERE account_id = ?1",
+        "DELETE FROM forward_out WHERE conv_account = ?1",
+        "DELETE FROM link_contact_device WHERE account_id = ?1",
+    ] {
+        tx.execute(t, [&account_id[..]])?;
+    }
+    Ok(())
+}
+
 /// Blocks an account (M1a §8.5). A blocked owner's mailbox duty ends and its bucket, with what it
 /// held, is deleted (M5a §5.6).
 pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
@@ -1530,6 +1546,7 @@ pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8
     // a blocked account is no mailbox: its slot is freed and it is never asked again (§5.2)
     tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
     crate::mailbox_store::end_duty(tx, account_id)?;
+    drop_forwards(tx, account_id)?;
     tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
     Ok(())
 }

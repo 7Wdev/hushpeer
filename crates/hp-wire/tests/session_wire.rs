@@ -131,11 +131,14 @@ fn body_vector_and_rejections() {
 #[test]
 fn device_message_vectors() {
     let cases: Vec<(&str, DeviceMessage)> = vec![
-        ("dm_inline", DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Inline(zeroize::Zeroizing::new(content().encode().unwrap())) }),
-        ("dm_pointer", DeviceMessage { conv_peer: Some(pat(30)), orig_device: Some(pat(31)), body: DmBody::Pointer { ck: SecretKey32::from_bytes(pat(32)), content_hash: pat(33), content_len: 1000, count: 3 } }),
-        ("dm_ack", DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }),
-        ("dm_setup_empty", DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Setup(None) }),
-        ("dm_setup_content", DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Setup(Some(content().encode().unwrap())) }),
+        ("dm_inline", DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Inline(zeroize::Zeroizing::new(content().encode().unwrap())) }),
+        ("dm_pointer", DeviceMessage { conv_peer: Some(pat(30)), orig_device: Some(pat(31)), forward: false, body: DmBody::Pointer { ck: SecretKey32::from_bytes(pat(32)), content_hash: pat(33), content_len: 1000, count: 3 } }),
+        ("dm_ack", DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ack }),
+        ("dm_setup_empty", DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Setup(None) }),
+        ("dm_setup_content", DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Setup(Some(content().encode().unwrap())) }),
+        // M5a §4.5 rule A: a contact's content forwarded between own devices (flags 0x07)
+        ("dm_forward_inline", DeviceMessage { conv_peer: Some(pat(30)), orig_device: Some(pat(31)), forward: true, body: DmBody::Inline(zeroize::Zeroizing::new(content().encode().unwrap())) }),
+        ("dm_forward_pointer", DeviceMessage { conv_peer: Some(pat(30)), orig_device: Some(pat(31)), forward: true, body: DmBody::Pointer { ck: SecretKey32::from_bytes(pat(32)), content_hash: pat(33), content_len: 1000, count: 3 } }),
     ];
     for (name, m) in cases {
         let b = m.encode().unwrap();
@@ -147,8 +150,63 @@ fn device_message_vectors() {
         assert!(DeviceMessage::decode(&t).is_err(), "{name} trailing");
     }
     // the pointer device message is 72 B (C1 table)
-    let p = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Pointer { ck: SecretKey32::from_bytes(pat(32)), content_hash: pat(33), content_len: 1000, count: 3 } };
+    let p = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Pointer { ck: SecretKey32::from_bytes(pat(32)), content_hash: pat(33), content_len: 1000, count: 3 } };
     assert_eq!(p.encode().unwrap().len(), 72);
+}
+
+/// M5a §4.5 rule A: flags bit 2 `forward` is valid only with bits 0 (`self_sync`) and 1
+/// (`resend`), and only on an Inline or Pointer body; bits 3 to 7 stay reserved.
+#[test]
+fn forward_flag_needs_both_other_flags_and_a_content_body() {
+    let inline = || DmBody::Inline(zeroize::Zeroizing::new(content().encode().unwrap()));
+    let ok = DeviceMessage { conv_peer: Some(pat(30)), orig_device: Some(pat(31)), forward: true, body: inline() }.encode().unwrap();
+    assert_eq!(ok[1], 0x07);
+    let back = DeviceMessage::decode(&ok).unwrap();
+    assert!(back.forward && back.conv_peer == Some(pat(30)) && back.orig_device == Some(pat(31)));
+    for (cp, od) in [(None, None), (Some(pat(30)), None), (None, Some(pat(31)))] {
+        assert!(DeviceMessage { conv_peer: cp, orig_device: od, forward: true, body: inline() }.encode().is_err(), "forward without both flags is not encoded");
+    }
+    for body in [DmBody::Ack, DmBody::Setup(None), DmBody::Setup(Some(content().encode().unwrap()))] {
+        assert!(DeviceMessage { conv_peer: Some(pat(30)), orig_device: Some(pat(31)), forward: true, body }.encode().is_err());
+    }
+    // flags 0x04, 0x05 and 0x06 on the wire: refused
+    for (flags, drop) in [(0x04u8, 48usize), (0x05, 16), (0x06, 32)] {
+        let mut b = vec![ok[0], flags];
+        b.extend_from_slice(&ok[2 + drop..]);
+        assert!(DeviceMessage::decode(&b).is_err(), "flags {flags:#04x}");
+    }
+    for bit in 3..8 {
+        let mut b = ok.to_vec();
+        b[1] |= 1 << bit;
+        assert!(DeviceMessage::decode(&b).is_err(), "reserved bit {bit}");
+    }
+    // a forwarded ack or setup body on the wire: refused
+    let ack = [0x03u8, 0x07].iter().copied().chain(pat::<48>(1)).collect::<Vec<u8>>();
+    assert!(DeviceMessage::decode(&ack).is_err());
+    let plain = DeviceMessage { conv_peer: Some(pat(30)), orig_device: Some(pat(31)), forward: false, body: inline() }.encode().unwrap();
+    assert!(!DeviceMessage::decode(&plain).unwrap().forward);
+}
+
+/// M5a §4.5 rule A: `HAVE_IDS` (0x1B) is `n (1, 1..=40) ‖ ids (8 B each)`, no trailing bytes.
+#[test]
+fn have_ids_vector_and_limits() {
+    let ids: Vec<[u8; 8]> = (0..3).map(|i| pat(50 + i)).collect();
+    let c = ContentObject { ctype: ctype::HAVE_IDS, sent_ms: 1_764_000_000_123, parents: vec![], payload: [&[3u8][..], &ids.concat()].concat() };
+    let b = c.encode().unwrap();
+    golden("content_have_ids", &b);
+    assert_eq!(ContentObject::decode(&b).unwrap(), c);
+    assert_eq!(Content::parse(&c).unwrap(), Content::HaveIds(ids.clone()));
+    let full: Vec<[u8; 8]> = (0..40).map(pat).collect();
+    let c40 = ContentObject { ctype: ctype::HAVE_IDS, sent_ms: 1, parents: vec![], payload: [&[40u8][..], &full.concat()].concat() };
+    assert_eq!(Content::parse(&c40).unwrap(), Content::HaveIds(full.clone()));
+    let mut bad: Vec<Vec<u8>> = vec![vec![], vec![0], vec![1], [&[1u8][..], &[7; 9][..]].concat(), [&[2u8][..], &[7; 8][..]].concat()];
+    bad.push([&[41u8][..], &[7; 41 * 8][..]].concat());
+    bad.push([&[40u8][..], &full.concat()[..], &[0u8][..]].concat());
+    for p in bad {
+        let o = ContentObject { ctype: ctype::HAVE_IDS, sent_ms: 1, parents: vec![], payload: p.clone() };
+        assert!(Content::parse(&o).is_err(), "{} B", p.len());
+        assert!(ContentObject::decode(&o.encode().unwrap()).is_err());
+    }
 }
 
 #[test]

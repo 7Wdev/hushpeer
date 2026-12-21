@@ -620,6 +620,15 @@ pub const LINK_SAS_DIGITS: u32 = 6;
 pub const LINK_DIGIT_TRIES: u32 = 3;
 /// How long N may resume an interrupted history copy (§2.7).
 pub const HISTORY_RESUME: Duration = secs(5 * MIN);
+/// Completed setups held in all whose claimed device of a known account (a contact, or the own
+/// account) that account's manifest does not list yet (M5a §2.5, orch's rulings on the L1 race and
+/// on issue #1, 7808489675 and 7808579486). One per (account, claimed device), each for at most
+/// `HISTORY_RESUME`; when full, a new setup is not held and nothing held goes. Implementation.
+pub const SETUP_HOLD_MAX: u32 = 64;
+/// Of those, held at most per account of the bound link that brought the setup's last fragment
+/// (orch, 7808579486 and 7808670964); a setup with no known sender counts only against
+/// `SETUP_HOLD_MAX`. Implementation.
+pub const SETUP_HOLD_PER_SENDER: u32 = 16;
 /// History records per transaction on N, each acknowledged by `HistoryAck`.
 pub const HISTORY_TXN_RECORDS: u32 = 500;
 /// E sends at most this far past the last acknowledged history record.
@@ -713,6 +722,16 @@ pub const SYNC_DIGEST_EVERY: Duration = secs(DAY);
 /// At most one `SyncDigest` per own peer device per this long, whatever triggered it; also at most
 /// one `SyncList` round per kind per peer per this long (M5a §4.4).
 pub const SYNC_DIGEST_GAP: Duration = secs(HOUR);
+/// Ids in one `HAVE_IDS` offer (M5a §4.5 rule A), as many as a `GAP_REQUEST` can ask back.
+pub const HAVE_IDS_MAX: usize = 40;
+/// An own device offers a newly linked own device the ids of one conversation at most this
+/// often, for `BUNDLE_MAX_LIFETIME_MAILBOX` after a contact device acknowledged the new manifest
+/// (M5a §4.5 rule A; implementation constant).
+pub const HAVE_IDS_EVERY: Duration = secs(DAY);
+/// The most of its own unacknowledged messages a device sends again to a contact's remaining
+/// devices when the contact's newer manifest drops a device (M5a §4.5 rule B; implementation
+/// constant).
+pub const RULE_B_RESEND_MAX: usize = 500;
 /// A sender's own bundle for an owner's mailbox is not among the first this many bundles sent on a
 /// busy link (M5a §5.3 rule 3; ordering only, never adds waiting).
 pub const MBOX_HANDOVER_SKIP: u32 = 4;

@@ -86,7 +86,9 @@ pub enum Input {
     /// M4 §15.15 ("send first, stamp later"; provisional for orch): an own bundle without
     /// postage, for the contact device at the other end of `link` (a link in the bound set). It
     /// goes out by case D on `link` only: never on another link, never uplinked, carried or
-    /// sprayed, never to the oracle. `Stamp` makes it an ordinary own bundle.
+    /// sprayed, never to the oracle. `Stamp` makes it an ordinary own bundle. Given again for
+    /// another bound link (M5a: a content chunk to an account tag, one link per device of the
+    /// account), it goes by D on each of its links.
     OwnDirect { bundle: Bundle, ack_secret: Option<[u8; 16]>, link: LinkId },
     /// M4 §15.15: the postage nonce of an own direct bundle (the `bundle_id` does not cover the
     /// nonce, so the id stays). A nonce below the minimum is ignored.
@@ -363,8 +365,9 @@ pub struct Router {
     /// M4 deferred delete (C2): copies handed over by L, F or R that the peer has not yet
     /// confirmed in a newer summary. Restored when it does not list them, or when the link ends.
     handed: Vec<Handed>,
-    /// M4 §15.15: own bundles without postage → the bound link they may go out on (case D).
-    direct: HashMap<[u8; 16], LinkId>,
+    /// M4 §15.15: own bundles without postage → the bound links they may go out on (case D);
+    /// more than one for a content chunk to an account tag (M5a, one per device of the account).
+    direct: HashMap<[u8; 16], BTreeSet<LinkId>>,
     /// M4 §15.15: see `Input::SetBoundLinks`.
     bound: BTreeSet<LinkId>,
     /// M4 §15.15: bundles for this device without postage that arrived on a link not (yet) bound:
@@ -1063,10 +1066,20 @@ impl Router {
             Input::Own { bundle, ack_secret } => self.own_bundle(bundle, ack_secret, now_ms),
             Input::OwnDirect { bundle, ack_secret, link } => {
                 // a bundle with enough postage already is an ordinary own bundle
-                if postage_bits(bundle.bundle_id(), bundle.postage_nonce()) < u32::from(self.p.min_postage(bundle.kind() == BundleKind::Symbol)) {
-                    self.direct.insert(*bundle.bundle_id(), link);
+                let id = *bundle.bundle_id();
+                let mut more = false;
+                if postage_bits(&id, bundle.postage_nonce()) < u32::from(self.p.min_postage(bundle.kind() == BundleKind::Symbol)) {
+                    // M5a (orch, issue #1, 7808489675): the same bundle may be given for several
+                    // bound links (a content chunk to an account tag, one link per device of the
+                    // account); it goes on each of them, and only on them
+                    more = self.direct.get(&id).is_some_and(|d| !d.is_empty()) && self.stores.held.contains_key(&id);
+                    self.direct.entry(id).or_default().insert(link);
                 }
-                self.own_bundle(bundle, ack_secret, now_ms);
+                if more {
+                    self.queue_now(id, true);
+                } else {
+                    self.own_bundle(bundle, ack_secret, now_ms);
+                }
             }
             Input::Stamp { bundle_id, nonce } => {
                 if self.direct.contains_key(&bundle_id)
@@ -1112,9 +1125,12 @@ impl Router {
             }
             Input::Repoint { from, to } => {
                 if from != to && self.bound.contains(&to) {
-                    let ids: Vec<[u8; 16]> = self.direct.iter().filter(|(_, l)| **l == from).map(|(id, _)| *id).collect();
+                    let ids: Vec<[u8; 16]> = self.direct.iter().filter(|(_, l)| l.contains(&from)).map(|(id, _)| *id).collect();
                     for id in ids {
-                        self.direct.insert(id, to);
+                        if let Some(l) = self.direct.get_mut(&id) {
+                            l.remove(&from);
+                            l.insert(to);
+                        }
                         if let Some(k) = self.links.get_mut(&to) {
                             k.sent_since.remove(&id);
                         }
@@ -2063,7 +2079,7 @@ impl Router {
         let now = self.now_ms;
         // M4 §15.15: an own bundle without postage goes out on its bound link only
         let direct = self.direct.get(id);
-        if direct.is_some_and(|d| *d != link || !self.bound.contains(d)) {
+        if direct.is_some_and(|d| !d.contains(&link) || !self.bound.contains(&link)) {
             return Err(false);
         }
         let Some(k) = self.links.get(&link) else { return Err(false) };

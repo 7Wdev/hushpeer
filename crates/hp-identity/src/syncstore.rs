@@ -346,6 +346,8 @@ fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> R
     }
     // a removed or blocked account is no mailbox (§5.2)
     tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account[..]])?;
+    // nor forwarded, offered or re-sent to (§4.5, B9)
+    crate::account::drop_forwards(tx, account)?;
     Ok(())
 }
 

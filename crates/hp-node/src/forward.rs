@@ -1,0 +1,485 @@
+//! M5a §4.5 (step 6b): messages that reach only one own device.
+//!
+//! **Rule A** (the existing device E, while a new own device N is linked): from E's commit point
+//! (the manifest with N published) until a contact device acknowledges that manifest, E forwards
+//! to N each message it gets from that device, as a `forward` device message naming the contact
+//! and its device, so N holds it under the contact's own id. The acknowledgement is the device's
+//! routing ack of the `MANIFEST` object, or a message of it that descends from that object (the
+//! device held the manifest when it wrote, so it wrote to N as well). For
+//! `BUNDLE_MAX_LIFETIME_MAILBOX` after the ack, E keeps the ids it gets from that contact's
+//! devices and offers them to N (`HAVE_IDS`, all of them in one round a day per conversation); N
+//! asks back for what it lacks (`GAP_REQUEST`), and E forwards those. A device that never
+//! acknowledges is forwarded for `SYNC_TOMBSTONE` (orch, 2026-12-16).
+//! Both windows count upkeep days, not the time since a stored date: at most one a day, so
+//! neither a clock that runs fast for a while nor a link made under a slow clock ends them early
+//! (B7, 7801677280).
+//!
+//! **Rule B** (a contact): when a contact's newer manifest drops a device, this device sends its
+//! own messages in that conversation that no device of that account acknowledged again, unchanged
+//! (same ids), to the devices of the new manifest.
+//!
+//! Everything waits in `forward_out` until the session to its device exists, and leaves with the
+//! commit that writes its outbox rows (as `sync_pending` does, §4.4), so a stop loses nothing. On
+//! the new device, the contact devices of the manifests it got with its link that a newer
+//! manifest drops are kept for `BUNDLE_MAX_LIFETIME_MAILBOX`, so a forward may still name them.
+//!
+//! Nothing here logs: ids and devices stay out of every trace.
+
+use std::collections::BTreeSet;
+
+use hp_session::graph::message_id;
+use hp_session::{peer_may_send, Device};
+use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
+use hp_store::{Store, StoreError};
+use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, HAVE_IDS_EVERY, HAVE_IDS_MAX, MBOX_EXPIRY_JITTER, RULE_B_RESEND_MAX, SYNC_TOMBSTONE};
+use hp_wire::session::ContentObject;
+
+fn ms(d: std::time::Duration) -> u64 {
+    d.as_millis() as u64
+}
+
+/// One day, in ms: the upkeep counts at most one a day (B7).
+const DAY_MS: u64 = 86_400_000;
+
+fn days(d: std::time::Duration) -> i64 {
+    (ms(d) / DAY_MS) as i64
+}
+
+/// A purge of an own bundle counts as its routing ack only if it comes this long before the row's
+/// expiry: a bundle with mailbox tags may expire up to `MBOX_EXPIRY_JITTER` early, and the
+/// router reports an expiry and an ack alike (node-local reading). An ack read as an expiry only
+/// makes this device forward or re-send once more, which the receiver drops by id.
+fn ack_margin_ms() -> u64 {
+    ms(MBOX_EXPIRY_JITTER) + 60_000
+}
+
+/// How far back the ancestry of a contact's message is searched for the manifest object.
+const ANCESTRY_MAX: usize = 512;
+
+pub(crate) const KIND_FORWARD: u8 = 1;
+pub(crate) const KIND_RESEND: u8 = 2;
+
+/// One `forward_out` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Out {
+    pub kind: u8,
+    pub to_account: [u8; 32],
+    pub to_device: [u8; 16],
+    pub conv: [u8; 32],
+    pub id: [u8; 8],
+}
+
+fn arr<const N: usize>(v: &[u8]) -> Option<[u8; N]> {
+    <[u8; N]>::try_from(v).ok()
+}
+
+/// Rule A, at the publish of an own manifest: its own other devices added within
+/// `BUNDLE_MAX_LIFETIME_MAILBOX` whose forwarding never started (a link's new device; a
+/// revocation's or a restore's publish lists none).
+pub(crate) fn new_own_devices(conn: &Connection, own_device: &[u8; 16], manifest: &[u8], now: u64) -> Vec<[u8; 16]> {
+    let Ok(m) = hp_wire::manifest::Manifest::decode(manifest) else { return Vec::new() };
+    m.devices
+        .iter()
+        .filter(|d| &d.device_id != own_device && d.added_at.saturating_mul(1000).saturating_add(ms(BUNDLE_MAX_LIFETIME_MAILBOX)) >= now)
+        .filter(|d| conn.query_row("SELECT 1 FROM forward_device WHERE device_id = ?1", [&d.device_id[..]], |_| Ok(())).optional().ok().flatten().is_none())
+        .map(|d| d.device_id)
+        .collect()
+}
+
+/// Rule A: forwarding to `new_device` starts, for every device of every contact in `contacts`
+/// (account, its devices), once.
+pub(crate) fn start(store: &mut Store, new_device: &[u8; 16], contacts: &[([u8; 32], Vec<[u8; 16]>)], now: u64) -> Result<(), StoreError> {
+    store.transaction(|tx, _| {
+        if tx.execute("INSERT OR IGNORE INTO forward_device (device_id, since_ms) VALUES (?1, ?2)", params![&new_device[..], now as i64])? == 0 {
+            return Ok(());
+        }
+        for (acc, devs) in contacts {
+            for d in devs {
+                tx.execute("INSERT OR IGNORE INTO forward_watch (new_device, account_id, device_id, since_ms) VALUES (?1, ?2, ?3, ?4)", params![&new_device[..], &acc[..], &d[..], now as i64])?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Rule A: the `MANIFEST` object naming the new devices went to `peer` as message `id`; each of
+/// its devices acknowledges that one (a publish sent again after a stop names the newer copy).
+pub(crate) fn manifest_sent(store: &mut Store, peer: &[u8; 32], id: &[u8; 8]) -> Result<(), StoreError> {
+    store.transaction(|tx, _| {
+        tx.execute("UPDATE forward_watch SET manifest_msg = ?1 WHERE account_id = ?2 AND acked_ms IS NULL", params![&id[..], &peer[..]])?;
+        Ok(())
+    })
+}
+
+/// In the commit, before the outbox rows of a purged own bundle are deleted: a purge well before
+/// the row's expiry is its routing ack. It marks the message acknowledged by the conversation's
+/// account (rule B) and, for a `MANIFEST` that a watch waits on, that device's ack (rule A).
+pub(crate) fn purged(tx: &Transaction<'_>, bundle_id: &[u8; 16], now: u64) -> Result<(), StoreError> {
+    // (to_account, to_device, conv_id, message_id, expiry_ms)
+    type Row = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<i64>);
+    let rows: Vec<Row> = {
+        let mut st = tx.prepare("SELECT to_account, to_device, conv_id, message_id, expiry_ms FROM outbox WHERE bundle_id = ?1")?;
+        st.query_map([&bundle_id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.flatten().collect()
+    };
+    for (acc, dev, conv, mid, expiry) in rows {
+        let (Some(acc), Some(conv), Some(mid)) = (acc, conv, mid) else { continue };
+        if (expiry.unwrap_or(0).max(0) as u64) < now.saturating_add(ack_margin_ms()) {
+            continue;
+        }
+        tx.execute("UPDATE message SET acked = 1 WHERE conv_id = ?1 AND message_id = ?2", params![&conv, &mid])?;
+        if let Some(dev) = dev {
+            tx.execute("UPDATE forward_watch SET acked_ms = ?1, days = 0 WHERE account_id = ?2 AND device_id = ?3 AND manifest_msg = ?4 AND acked_ms IS NULL", params![now as i64, &acc, &dev, &mid])?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether message `id` of conversation `conv` descends from message `anc` (bounded).
+fn descends(dev: &Device, conv: &[u8; 32], id: &[u8; 8], anc: &[u8; 8]) -> bool {
+    let Some(g) = dev.graphs.get(conv) else { return false };
+    let mut seen = BTreeSet::new();
+    let mut todo: Vec<[u8; 8]> = g.nodes.get(id).map(|n| n.parents.clone()).unwrap_or_default();
+    while let Some(p) = todo.pop() {
+        if &p == anc {
+            return true;
+        }
+        if seen.len() >= ANCESTRY_MAX || !seen.insert(p) {
+            continue;
+        }
+        if let Some(n) = g.nodes.get(&p) {
+            todo.extend(n.parents.iter().copied());
+        }
+    }
+    false
+}
+
+/// Rule A, on E: message `id` of contact `peer` arrived from its device `device` (the session's
+/// own peer device, not a re-send). For each new own device watched for this contact: the ack
+/// if the message descends from the manifest object; then a forward at once (before the ack), or
+/// the id kept for the next offer (after it, within the window). A contact device that joined
+/// the contact's manifest after the start is watched from now.
+pub(crate) fn on_contact_message(store: &mut Store, dev: &Device, peer: &[u8; 32], device: &[u8; 16], id: &[u8; 8], now: u64) -> Result<(), StoreError> {
+    if dev.blocked.contains(peer) {
+        return Ok(());
+    }
+    let ct = dev.graphs.get(peer).and_then(|g| g.nodes.get(id)).and_then(|n| ContentObject::decode(&n.content).ok()).map(|c| c.ctype);
+    if !ct.is_some_and(peer_may_send) {
+        return Ok(());
+    }
+    let news: Vec<Vec<u8>> = {
+        let mut st = store.conn().prepare("SELECT DISTINCT new_device FROM forward_watch WHERE account_id = ?1")?;
+        st.query_map([&peer[..]], |r| r.get(0))?.flatten().collect()
+    };
+    if news.is_empty() {
+        return Ok(());
+    }
+    let mut rows = Vec::new();
+    for n in news {
+        let Some(n) = arr::<16>(&n) else { continue };
+        let row: Option<(i64, Option<Vec<u8>>, Option<i64>)> = store
+            .conn()
+            .query_row("SELECT days, manifest_msg, acked_ms FROM forward_watch WHERE new_device = ?1 AND account_id = ?2 AND device_id = ?3", params![&n[..], &peer[..], &device[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        rows.push((n, row));
+    }
+    store.transaction(|tx, _| {
+        for (n, row) in &rows {
+            // (acked, upkeep days since the ack, the manifest object)
+            let (mut acked, mut seen, mmsg) = match row {
+                Some((d, m, a)) => (a.is_some(), *d, m.as_deref().and_then(arr::<8>)),
+                None => {
+                    // a device the contact added since the start: watched from now
+                    let mmsg: Option<Vec<u8>> = tx.query_row("SELECT manifest_msg FROM forward_watch WHERE new_device = ?1 AND account_id = ?2 LIMIT 1", params![&n[..], &peer[..]], |r| r.get(0)).optional()?.flatten();
+                    tx.execute("INSERT OR IGNORE INTO forward_watch (new_device, account_id, device_id, since_ms, manifest_msg) VALUES (?1, ?2, ?3, ?4, ?5)", params![&n[..], &peer[..], &device[..], now as i64, mmsg])?;
+                    (false, 0, mmsg.as_deref().and_then(arr::<8>))
+                }
+            };
+            if !acked && mmsg.is_some_and(|m| descends(dev, peer, id, &m)) {
+                tx.execute("UPDATE forward_watch SET acked_ms = ?1, days = 0 WHERE new_device = ?2 AND account_id = ?3 AND device_id = ?4", params![now as i64, &n[..], &peer[..], &device[..]])?;
+                (acked, seen) = (true, 0);
+            }
+            match acked {
+                false => {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![KIND_FORWARD, &dev.account[..], &n[..], &peer[..], &id[..], now.saturating_add(ms(BUNDLE_MAX_LIFETIME_MAILBOX)) as i64],
+                    )?;
+                }
+                true if seen < days(BUNDLE_MAX_LIFETIME_MAILBOX) => {
+                    tx.execute("INSERT OR IGNORE INTO forward_offer (new_device, account_id, message_id, received_ms) VALUES (?1, ?2, ?3, ?4)", params![&n[..], &peer[..], &id[..], now as i64])?;
+                }
+                true => {}
+            }
+        }
+        Ok(())
+    })
+}
+
+/// One offer: (new device, contact, ids).
+pub(crate) type Offer = ([u8; 16], [u8; 32], Vec<[u8; 8]>);
+
+/// Rule A, on E: the offers due now, one round per (new device, contact) per `HAVE_IDS_EVERY`:
+/// every id kept, oldest first, in as many offers of up to `HAVE_IDS_MAX` ids as it takes, so a
+/// busy conversation loses none to the window's end (B5, 7801677280). Only for new devices
+/// `reachable` says have a session. The caller sends each and passes the ones that went to
+/// [`offered`] in the commit that writes their outbox rows.
+pub(crate) fn due_offers(conn: &Connection, now: u64, reachable: &dyn Fn(&[u8; 16]) -> bool) -> Result<Vec<Offer>, StoreError> {
+    let pairs: Vec<(Vec<u8>, Vec<u8>, i64)> = {
+        let mut st = conn.prepare("SELECT DISTINCT o.new_device, o.account_id, (SELECT max(offered_ms) FROM forward_watch w WHERE w.new_device = o.new_device AND w.account_id = o.account_id) FROM forward_offer o")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?.unwrap_or(0))))?.flatten().collect()
+    };
+    let mut out = Vec::new();
+    for (n, acc, last) in pairs {
+        let (Some(n), Some(acc)) = (arr::<16>(&n), arr::<32>(&acc)) else { continue };
+        // a last offer later than now (made while the clock ran fast) holds nothing back (B7)
+        let last = last.max(0) as u64;
+        if !reachable(&n) || (last <= now && now < last.saturating_add(ms(HAVE_IDS_EVERY))) {
+            continue;
+        }
+        let ids: Vec<[u8; 8]> = {
+            let mut st = conn.prepare("SELECT message_id FROM forward_offer WHERE new_device = ?1 AND account_id = ?2 ORDER BY received_ms, message_id")?;
+            st.query_map(params![&n[..], &acc[..]], |r| r.get::<_, Vec<u8>>(0))?.flatten().filter_map(|v| arr::<8>(&v)).collect()
+        };
+        out.extend(ids.chunks(HAVE_IDS_MAX).map(|c| (n, acc, c.to_vec())));
+    }
+    Ok(out)
+}
+
+/// Rule A, on E, once per upkeep tick: the offers due now ([`due_offers`]), then the windows that
+/// ended ([`expire`]). In this order, the ids kept before a stop longer than the window are
+/// offered once before they go (B6, 7801677280); the caller sends the offers returned (their rows
+/// are gone already, and [`offered`] finds none).
+pub(crate) fn round(store: &mut Store, now: u64, reachable: &dyn Fn(&[u8; 16]) -> bool) -> Result<Vec<Offer>, StoreError> {
+    let due = due_offers(store.conn(), now, reachable)?;
+    expire(store, now)?;
+    Ok(due)
+}
+
+/// In the commit that writes their outbox rows: the offered ids leave, and the offer time is kept.
+pub(crate) fn offered(tx: &Transaction<'_>, sent: &[Offer], now: u64) -> Result<(), StoreError> {
+    for (n, acc, ids) in sent {
+        for id in ids {
+            tx.execute("DELETE FROM forward_offer WHERE new_device = ?1 AND account_id = ?2 AND message_id = ?3", params![&n[..], &acc[..], &id[..]])?;
+        }
+        tx.execute("UPDATE forward_watch SET offered_ms = ?1 WHERE new_device = ?2 AND account_id = ?3", params![now as i64, &n[..], &acc[..]])?;
+    }
+    Ok(())
+}
+
+/// Rule A, on E: a `GAP_REQUEST` from own device `from` about contact `peer`'s conversation.
+/// Answered only for a current own device (`from_current`) still watched for this contact, and
+/// only with messages held from that contact; each becomes a forward. A contact's `GAP_REQUEST`
+/// never comes here (M5a V12: no gap requests towards contacts).
+pub(crate) fn answer_gap(store: &mut Store, dev: &Device, from: &[u8; 16], from_current: bool, peer: &[u8; 32], ids: &[[u8; 8]], now: u64) -> Result<usize, StoreError> {
+    if !from_current || from == &dev.device_id || dev.blocked.contains(peer) {
+        return Ok(0);
+    }
+    let watched = store.conn().query_row("SELECT 1 FROM forward_watch WHERE new_device = ?1 AND account_id = ?2 LIMIT 1", params![&from[..], &peer[..]], |_| Ok(())).optional()?.is_some();
+    if !watched {
+        return Ok(0);
+    }
+    let Some(g) = dev.graphs.get(peer) else { return Ok(0) };
+    let held: Vec<[u8; 8]> = ids.iter().take(HAVE_IDS_MAX).filter(|id| g.nodes.get(*id).is_some_and(|n| &n.sender_account == peer && ContentObject::decode(&n.content).is_ok_and(|c| peer_may_send(c.ctype)))).copied().collect();
+    store.transaction(|tx, _| {
+        for id in &held {
+            tx.execute(
+                "INSERT OR IGNORE INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![KIND_FORWARD, &dev.account[..], &from[..], &peer[..], &id[..], now.saturating_add(ms(BUNDLE_MAX_LIFETIME_MAILBOX)) as i64],
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(held.len())
+}
+
+/// Rule A, on N: the ids of an offer that this device does not hold.
+pub(crate) fn lacking(dev: &Device, peer: &[u8; 32], ids: &[[u8; 8]]) -> Vec<[u8; 8]> {
+    let g = dev.graphs.get(peer);
+    let mut v: Vec<[u8; 8]> = ids.iter().filter(|id| !g.is_some_and(|g| g.nodes.contains_key(*id))).copied().collect();
+    v.sort();
+    v.dedup();
+    v.truncate(HAVE_IDS_MAX);
+    v
+}
+
+/// Rule B, at a contact `peer`'s newer manifest that drops devices: this device's own messages in
+/// that conversation within `BUNDLE_MAX_LIFETIME_MAILBOX` that no device of `peer` acknowledged
+/// (routing ack or Delivered receipt), the newest `RULE_B_RESEND_MAX`, go again to each device of
+/// the new manifest that has no outbox row for it still waiting.
+pub(crate) fn queue_resends(store: &mut Store, own: &[u8; 32], own_device: &[u8; 16], peer: &[u8; 32], conv_id: &[u8; 16], remaining: &[[u8; 16]], now: u64) -> Result<usize, StoreError> {
+    let since = now.saturating_sub(ms(BUNDLE_MAX_LIFETIME_MAILBOX)) as i64;
+    let msgs: Vec<(Vec<u8>, i64, Vec<u8>)> = {
+        let mut st = store.conn().prepare(
+            "SELECT message_id, content_type, body FROM message WHERE conv_id = ?1 AND sender_account_id = ?2 AND sender_device_id = ?3 AND acked = 0 AND delivery < 2 AND deleted = 0 AND received_ms >= ?4 ORDER BY received_ms DESC LIMIT ?5",
+        )?;
+        st.query_map(params![&conv_id[..], &own[..], &own_device[..], since, RULE_B_RESEND_MAX as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.flatten().collect()
+    };
+    let mut n = 0;
+    store.transaction(|tx, _| {
+        for (mid, ct, body) in &msgs {
+            let Some(id) = arr::<8>(mid) else { continue };
+            // an edited body is no longer the object sent: its id would not match
+            if !u8::try_from(*ct).is_ok_and(peer_may_send) || message_id(own, own_device, body) != id {
+                continue;
+            }
+            for d in remaining {
+                let waiting = tx.query_row("SELECT 1 FROM outbox WHERE to_account = ?1 AND to_device = ?2 AND message_id = ?3 LIMIT 1", params![&peer[..], &d[..], &id[..]], |_| Ok(())).optional()?.is_some();
+                if waiting {
+                    continue;
+                }
+                n += tx.execute(
+                    "INSERT OR IGNORE INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![KIND_RESEND, &peer[..], &d[..], &peer[..], &id[..], now.saturating_add(ms(BUNDLE_MAX_LIFETIME_MAILBOX)) as i64],
+                )?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(n)
+}
+
+/// The rows of `forward_out` that can go now (in their time, and a session to their device
+/// exists, `reachable`). The caller sends each and passes the ones that went to [`clear`] in the
+/// commit that writes their outbox rows; [`expire`] drops those past their time.
+pub(crate) fn ready(conn: &Connection, now: u64, reachable: &dyn Fn(&[u8; 32], &[u8; 16]) -> bool) -> Result<Vec<Out>, StoreError> {
+    // (kind, to_account, to_device, conv_account, message_id)
+    type Row = (i64, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+    let rows: Vec<Row> = {
+        let mut st = conn.prepare("SELECT kind, to_account, to_device, conv_account, message_id FROM forward_out WHERE until_ms >= ?1 ORDER BY kind, to_device, message_id")?;
+        st.query_map([now as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.flatten().collect()
+    };
+    Ok(rows
+        .into_iter()
+        .filter_map(|(k, a, d, c, m)| Some(Out { kind: u8::try_from(k).ok()?, to_account: arr(&a)?, to_device: arr(&d)?, conv: arr(&c)?, id: arr(&m)? }))
+        .filter(|o| reachable(&o.to_account, &o.to_device))
+        .collect())
+}
+
+/// The rows of [`ready`] (but those in `skip`, sent and not yet committed) sent through the
+/// session layer: each with its events, or `None` when it can never go (its message is no longer
+/// held, or the session layer refuses it); both leave with the next commit ([`clear`]). A row
+/// whose session is not active yet is left out and waits.
+pub(crate) fn send_ready(conn: &Connection, dev: &mut Device, skip: &[Out], now: u64, rng: &mut dyn rand_core::CryptoRng) -> Vec<(Out, Option<Vec<hp_session::Event>>)> {
+    let own = dev.account;
+    let with_session: BTreeSet<([u8; 32], [u8; 16])> = dev.sessions.iter().map(|s| (s.peer_account, s.peer_device)).collect();
+    let Ok(rows) = ready(conn, now, &|a, d| with_session.contains(&(*a, *d))) else { return Vec::new() };
+    let mut out = Vec::new();
+    for o in rows {
+        if skip.contains(&o) {
+            continue;
+        }
+        let node = dev.graphs.get(&o.conv).and_then(|g| g.nodes.get(&o.id)).map(|n| (n.sender_account, n.sender_device, n.content.clone()));
+        let r = match node {
+            Some((sa, sd, content)) if o.kind == KIND_FORWARD && sa == o.conv && o.to_account == own => dev.forward_to(&o.to_device, &o.conv, &sd, &content, now, rng),
+            Some((sa, _, content)) if o.kind == KIND_RESEND && sa == own && o.to_account == o.conv => dev.resend_to(&o.to_account, &content, &[o.to_device], now, rng),
+            _ => Err(hp_session::SessionError::WrongConversation),
+        };
+        match r {
+            Ok(evs) if evs.iter().any(|e| matches!(e, hp_session::Event::Emit { to: Some(_), .. })) => out.push((o, Some(evs))),
+            // no active session yet: it waits
+            Ok(_) => {}
+            Err(_) => out.push((o, None)),
+        }
+    }
+    out
+}
+
+/// The content object of an offer of ids or a gap request (`n ‖ ids`).
+pub(crate) fn offer_object(ct: u8, ids: &[[u8; 8]], now: u64) -> ContentObject {
+    let mut payload = vec![ids.len() as u8];
+    for i in ids {
+        payload.extend_from_slice(i);
+    }
+    ContentObject { ctype: ct, sent_ms: now, parents: Vec::new(), payload }
+}
+
+/// In the commit that writes their outbox rows: the rows that went (or can never go) leave.
+pub(crate) fn clear(tx: &Transaction<'_>, sent: &[Out]) -> Result<(), StoreError> {
+    for o in sent {
+        tx.execute("DELETE FROM forward_out WHERE kind = ?1 AND to_account = ?2 AND to_device = ?3 AND message_id = ?4", params![o.kind, &o.to_account[..], &o.to_device[..], &o.id[..]])?;
+    }
+    Ok(())
+}
+
+/// Upkeep (with the offers): a day counted on every watch, at most one a day (B7): the first tick
+/// a day after the one that last counted; a clock read earlier than that tick moves it back and
+/// counts nothing. Then the watches past their window, their offers, and rows past their time go.
+pub(crate) fn expire(store: &mut Store, now: u64) -> Result<(), StoreError> {
+    let now = now as i64;
+    store.transaction(|tx, _| {
+        let last: Option<i64> = tx.query_row("SELECT last_ms FROM forward_day WHERE id = 1", [], |r| r.get(0)).optional()?;
+        match last {
+            None => {
+                tx.execute("INSERT INTO forward_day (id, last_ms) VALUES (1, ?1)", [now])?;
+            }
+            Some(l) if now < l => {
+                tx.execute("UPDATE forward_day SET last_ms = ?1 WHERE id = 1", [now])?;
+            }
+            Some(l) if now >= l.saturating_add(DAY_MS as i64) => {
+                tx.execute("UPDATE forward_day SET last_ms = ?1 WHERE id = 1", [now])?;
+                tx.execute("UPDATE forward_watch SET days = days + 1", [])?;
+            }
+            Some(_) => {}
+        }
+        tx.execute(
+            "DELETE FROM forward_watch WHERE (acked_ms IS NOT NULL AND days >= ?1) OR (acked_ms IS NULL AND days >= ?2)",
+            params![days(BUNDLE_MAX_LIFETIME_MAILBOX), days(SYNC_TOMBSTONE)],
+        )?;
+        tx.execute("DELETE FROM forward_offer WHERE NOT EXISTS (SELECT 1 FROM forward_watch w WHERE w.new_device = forward_offer.new_device AND w.account_id = forward_offer.account_id)", [])?;
+        tx.execute("DELETE FROM link_contact_device WHERE until_ms < ?1", [now])?;
+        tx.execute("DELETE FROM forward_out WHERE until_ms < ?1", [now])?;
+        Ok(())
+    })
+}
+
+/// An own device left the manifest (revoked): nothing more is forwarded or offered to it.
+pub(crate) fn forget(store: &mut Store, own: &[u8; 32], device: &[u8; 16]) -> Result<(), StoreError> {
+    store.transaction(|tx, _| {
+        tx.execute("DELETE FROM forward_watch WHERE new_device = ?1", [&device[..]])?;
+        tx.execute("DELETE FROM forward_offer WHERE new_device = ?1", [&device[..]])?;
+        tx.execute("DELETE FROM forward_out WHERE to_account = ?1 AND to_device = ?2", params![&own[..], &device[..]])?;
+        Ok(())
+    })
+}
+
+/// On a new device: contact `peer`'s newer manifest dropped `removed`. Within
+/// `BUNDLE_MAX_LIFETIME_MAILBOX` of this device's own `added_at` (the manifests it holds then
+/// came with its link, or soon after), a forward may still name them until that window ends.
+pub(crate) fn note_dropped(store: &mut Store, own_added_ms: Option<u64>, peer: &[u8; 32], removed: &[[u8; 16]], now: u64) -> Result<(), StoreError> {
+    let Some(added) = own_added_ms else { return Ok(()) };
+    let until = added.saturating_add(ms(BUNDLE_MAX_LIFETIME_MAILBOX));
+    if removed.is_empty() || now > until {
+        return Ok(());
+    }
+    store.transaction(|tx, _| {
+        for d in removed {
+            tx.execute("INSERT OR REPLACE INTO link_contact_device (account_id, device_id, until_ms) VALUES (?1, ?2, ?3)", params![&peer[..], &d[..], until as i64])?;
+        }
+        Ok(())
+    })
+}
+
+/// The contact devices a forward may name besides the current manifests' (`Device::link_devices`).
+pub(crate) fn link_devices(conn: &Connection, now: u64) -> BTreeSet<([u8; 32], [u8; 16])> {
+    let Ok(mut st) = conn.prepare("SELECT account_id, device_id FROM link_contact_device WHERE until_ms >= ?1") else { return BTreeSet::new() };
+    st.query_map([now as i64], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))
+        .map(|it| it.flatten().filter_map(|(a, d)| Some((arr::<32>(&a)?, arr::<16>(&d)?))).collect())
+        .unwrap_or_default()
+}
+
+/// This device's `added_at` in the own manifest, in ms.
+pub(crate) fn own_added_ms(store: &Store, own: &[u8; 32], own_device: &[u8; 16]) -> Option<u64> {
+    let (m, _) = hp_identity::account::load_manifest(store, own).ok().flatten()?;
+    m.devices.iter().find(|d| &d.device_id == own_device).map(|d| d.added_at.saturating_mul(1000))
+}
+
+/// The watches of one new device, for tests: (contact, device) → acked.
+#[cfg(test)]
+pub(crate) fn watches(conn: &Connection, new_device: &[u8; 16]) -> std::collections::BTreeMap<([u8; 32], [u8; 16]), Option<u64>> {
+    let mut st = conn.prepare("SELECT account_id, device_id, acked_ms FROM forward_watch WHERE new_device = ?1").unwrap();
+    st.query_map([&new_device[..]], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Option<i64>>(2)?)))
+        .unwrap()
+        .flatten()
+        .filter_map(|(a, d, k)| Some(((arr::<32>(&a)?, arr::<16>(&d)?), k.map(|k| k as u64))))
+        .collect()
+}

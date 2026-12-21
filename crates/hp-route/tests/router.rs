@@ -1182,6 +1182,38 @@ fn an_unstamped_bundle_goes_only_by_case_d_on_its_bound_link() {
     assert!(!b.holds(&id), "B's own bundle: not stored");
 }
 
+/// M5a (orch, issue #1, 7808489675): a content chunk goes to the account tag, which every
+/// device of the account listens on. Sent without postage, it goes on each bound link of the
+/// account's devices (one `OwnDirect` per link), by D on each, and on no other link.
+#[test]
+fn an_unstamped_bundle_given_two_bound_links_goes_on_both_and_no_other() {
+    let mut rng = TestRng::seeded(44);
+    let (mut a, mut b, mut d) = (node(1, vec![]), node(2, vec![]), node(3, vec![]));
+    let mut c = node(4, vec![]);
+    c.step(Input::SetServedTags(served(&[dev_tag(2, T0), dev_tag(3, T0)])), T0, &mut rng);
+    // one bundle that both B (link 1) and D (link 2) take as their own
+    let x = unstamp(bundle([dev_tag(2, T0), dev_tag(3, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 44, 8, 2, T0));
+    let id = *x.bundle_id();
+    a.step(Input::SetBoundLinks(vec![1, 2]), T0, &mut rng);
+    a.step(Input::OwnDirect { bundle: x.clone(), ack_secret: None, link: 1 }, T0, &mut rng);
+    a.step(Input::OwnDirect { bundle: x, ack_secret: None, link: 2 }, T0, &mut rng);
+    assert!(a.is_direct(&id));
+    // never on a third link (an anchor serving both tags)
+    let got = swap_frames(&mut [&mut a, &mut c], 3, T0, &mut rng, true);
+    assert!(transfers_of(&got, &id).is_empty() && !c.holds(&id), "never on another link");
+    for (r, l) in [(&mut b, 1u64), (&mut d, 2u64)] {
+        r.step(Input::SetBoundLinks(vec![l]), T0, &mut rng);
+        let got = swap_frames(&mut [&mut a, r], l, T0, &mut rng, true);
+        assert_eq!(transfers_of(&got, &id).iter().map(|t| (t.0, t.1, t.2)).collect::<Vec<_>>(), vec![(0, Case::D, l)], "by D on link {l}");
+        assert_eq!(sessions_of(&got, 1), vec![id], "the device on link {l} gets it");
+    }
+    // a replacement for link 1 takes link 1's part only
+    a.step(Input::LinkDown { link: 1 }, T0, &mut rng);
+    a.step(Input::SetBoundLinks(vec![2, 5]), T0, &mut rng);
+    a.step(Input::Repoint { from: 1, to: 5 }, T0, &mut rng);
+    assert!(a.is_direct(&id));
+}
+
 #[test]
 fn a_relay_refuses_an_unstamped_bundle_even_from_a_bound_link() {
     let mut rng = TestRng::seeded(41);
