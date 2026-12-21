@@ -544,17 +544,17 @@ fn a_removal_or_a_block_drops_the_forwarding_rows_of_the_contact() {
         put_forward_rows(s, &c);
     }
     // E removes B; N applies E's op
-    syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::ContactRemoved { account_id: B }, T0 + 10).unwrap();
-    let rm = syncstore::rebuild(p.e.store.conn(), sync_kind::CONTACT_REMOVED, &B).unwrap().unwrap();
-    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &rm.encode().unwrap(), None, T0 + 20).unwrap();
+    syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::ContactRemoved { account_id: B }, T0 + 10, &mut rng()).unwrap();
+    let rm = syncstore::rebuild(&p.e.store, sync_kind::CONTACT_REMOVED, &B).unwrap().unwrap();
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &rm.encode().unwrap(), None, T0 + 20, &mut rng()).unwrap();
     for s in [&p.e.store, &p.n_store] {
         assert_eq!(forward_rows(s, &B), 0, "the removed contact's");
         assert_eq!(forward_rows(s, &c), 5, "another contact's stay");
     }
     // a block, made on N and applied on E
-    let (id, _) = syncstore::make_op(&mut p.n_store, &p.hk, &on, block(c), T0 + 30).unwrap();
-    let bl = syncstore::rebuild(p.n_store.conn(), sync_kind::BLOCK, &block_key(&c, &id)).unwrap().unwrap();
-    syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut RepairMemory::default(), on.device, &bl.encode().unwrap(), None, T0 + 40).unwrap();
+    let (id, _) = syncstore::make_op(&mut p.n_store, &p.hk, &on, block(c), T0 + 30, &mut rng()).unwrap();
+    let bl = syncstore::rebuild(&p.n_store, sync_kind::BLOCK, &block_key(&c, &id)).unwrap().unwrap();
+    syncstore::receive(&mut p.e.store, &p.hk, &oe, &mut RepairMemory::default(), on.device, &bl.encode().unwrap(), None, T0 + 40, &mut rng()).unwrap();
     for s in [&p.e.store, &p.n_store] {
         assert_eq!(forward_rows(s, &c), 0, "the blocked contact's");
     }
@@ -568,7 +568,7 @@ fn a_block_with_its_op_drops_the_forwarding_rows_of_the_contact() {
     let c = [0xC; 32];
     put_forward_rows(&p.e.store, &B);
     put_forward_rows(&p.e.store, &c);
-    syncstore::block_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &B, 1, T0 + 10).unwrap();
+    syncstore::block_with_op(&mut p.e.store, Some(&p.hk), &p.e.account, &B, 1, T0 + 10, &mut rng()).unwrap();
     assert!(blocked(&p.e.store, &B));
     assert_eq!(forward_rows(&p.e.store, &B), 0, "the blocked contact's");
     assert_eq!(forward_rows(&p.e.store, &c), 5, "another contact's stay");
