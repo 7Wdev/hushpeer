@@ -175,6 +175,27 @@ The §7.3 bytes passed on by orch:
 - **Cross vectors** (orch, 2026-12-18) are built from the Rust side's inputs, with `pat(seed, n)`: byte i = `rotl8(((i·31) + seed) mod 256, 3) XOR (i >> 8)`. Bodies are compared; the framing stays `ver 0x02`, since the Rust golden files' `0x01` is being raised as a test-file mistake.
   - All four match byte for byte: `devrec_sync_lww_block`, `devrec_sync_lww_unblock`, `devrec_sync_gone` and `devrec_sync_lww_prekey` (115 B).
 
+## Q-M5a-33. `LinkedBy`, state kind 23 (orch, 2026-12-21)
+
+The text orch passed on, which the Cloud helper is adding to §7.3:
+- **Body:** `device_id (16, not zero)`, E's own device, the one sending the stream.
+- **Place:** exactly once, the very next record after `OwnManifest`. The stream goes in the order of the table (RootSeed, OwnManifest, LinkedBy, OwnPrekey, …), so it also comes before the first `OwnPrekey`.
+- **Check:** it must be a device of that manifest and not N. Missing, repeated, elsewhere, zero, N's own id or outside the manifest is `BadRecord`. The handshake proves only that E holds the code's sk_E, so that is the whole check.
+- **Use:** N uses it for the link-time marks (§4.4) and does not store it. It is counted in `End.count` and covered by the End hash and the padding. A backup never carries it, and `DEVLINK_VERSION` stays 0x02.
+
+**Reference does:**
+- **Writer:** `with_linked_by` puts it in E's stream.
+- **Checks:** `LinkedByRule` on N. A record of the wrong size is also `BadRecord`.
+- **Marks:** `N._link_time_marks` marks each transferred kind 6 row for every other device of the manifest except E. `sync_sm.Device.load_transfer`'s `from_device` is this record's body.
+- **Manifest list:** N's manifest device list is an input of the vectors (orch's answer 4). The synthetic `OwnManifest` can't be read, and the .kat says so. The Rust side reads it from the real manifest.
+
+**Scenarios:**
+- `linked_by_third_device_same_label` (the stand-in's case a): three own devices all labelled "phone"; the link completes and N marks the third device, not E;
+- `cut_after_linked_by` (case b): a test knob ends a message right after LinkedBy and the link drops; N ends with nothing stored, and E publishes nothing;
+- `linked_by_names_n`: N aborts with `BadRecord`.
+
+The record vector is `devrec_linked_by`.
+
 ## Q-M5a-27. Resume after the code is used: §2.2 contradicts §2.7 (a gap)
 
 §2.2 says "E accepts device-link messages only while it has a live code. Otherwise the channel's messages are dropped without an answer." §2.1 says one code is good for one session. So after the commit point E has no live code, but §2.7's resume needs E to answer a `ResumeHello` on a new link.

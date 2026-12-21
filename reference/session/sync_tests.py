@@ -241,6 +241,12 @@ c3 = Device("C3", B, acct, root, [A, B])
 c3.recv(A, ("op", 6, bk(Y, 3, B), 4, B, (3, B)), 0)
 c3.add_device(N0)
 check("another own device that learns of N adds a mark for N", N0 in c3.lww[(6, bk(Y, 3, B))]["marks"])
+# LinkedBy (orch, 2026-12-21; the stand-in's case a): three own devices with the same label; N marks the third
+C9 = bytes([0xC9]) * 16
+n3 = Device("N3", N0, acct, root, [A, C9, N0])
+n3.load_transfer({k: {"id": r["id"], "val": r["val"], "until": r["until"]} for k, r in e.lww.items()}, e.gone, A)
+check("three own devices: N marks the third device on each transferred kind 6 row, not E (LinkedBy)",
+      all(r["marks"] == {C9} for (k, _), r in n3.lww.items() if k == 6))
 d5_before = g.digests()[5]
 back = g.recv(B, ("op", 5, bk(Y, 3, B), 3, B, "block"), W.SYNC_TOMBSTONE_MS)
 check("a re-sent Block of a gone pair is dropped; the Unblock is sent back under its stored id",
