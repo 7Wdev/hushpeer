@@ -566,3 +566,86 @@ fn a_message_expiring_during_the_copy_is_left_out() {
     assert!(p.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, .. })), "{:?}", p.n_ev);
     assert_eq!(p.n_messages(), 199);
 }
+
+impl Pair {
+    /// Another own device in E's manifest, from before the link; with `label` its name on E.
+    fn add_own_device(&mut self, label: Option<&str>) -> [u8; 16] {
+        let id = self.ea.account_id;
+        let keys = self.ea.aik(&self.es, &mut self.evault, &mut NoAuth).unwrap();
+        let k = DeviceKeys::generate(&mut self.rng, &[]);
+        let device = k.device_id;
+        let (rec, _) = hp_identity::prekey::create_spk(&k.dsk, device, 1, T0 / 1000, &mut self.rng).unwrap();
+        let entry = Account { account_id: id, aik_pub: keys.aik_pub.clone(), device: k, display_name: String::new() }.device_entry(3);
+        let (cur, _) = account::load_manifest(&self.es, &id).unwrap().unwrap();
+        let mut devs = cur.devices.clone();
+        devs.push(entry);
+        let m = hp_identity::manifest::build_manifest(&keys.aik, devs, vec![], cur.version, 1, &mut self.rng).unwrap();
+        account::accept_manifest(&mut self.es, &m, Some(&id), T0).unwrap();
+        account::accept_prekey(&mut self.es, &id, &rec, T0).unwrap();
+        if let Some(l) = label {
+            self.label(&device, l);
+        }
+        device
+    }
+
+    fn label(&self, device: &[u8; 16], label: &str) {
+        self.es.conn().execute("INSERT INTO own_device (device_id, label) VALUES (?1, ?2) ON CONFLICT (device_id) DO UPDATE SET label = excluded.label", params![&device[..], label]).unwrap();
+    }
+
+    /// An `Unblock` row on E: N marks every own device but the one that linked it for it.
+    fn unblock_row(&self) {
+        let me = self.ea.device.device_id;
+        self.es
+            .conn()
+            .execute("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, 2, ?2, ?3)", params![&[&[0xAB; 32][..], &1u64.to_be_bytes()[..], &me[..]].concat(), &me[..], &[&1u64.to_be_bytes()[..], &me[..]].concat()])
+            .unwrap();
+    }
+
+    fn n_marks(&self) -> Vec<Vec<u8>> {
+        let mut st = self.ns.as_ref().expect("N is linked").conn().prepare("SELECT to_device FROM sync_mark").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+    }
+}
+
+/// The interim `linked_by` (until the `LinkedBy` record), first outcome: E is the only other
+/// device, whatever its label. N does not mark it.
+#[test]
+fn linked_by_with_one_other_device_is_that_device() {
+    let mut p = Pair::new(0, 10, HISTORY_TXN_RECORDS);
+    p.unblock_row();
+    p.confirm(false);
+    assert!(p.n_ev.contains(&DlEvent::Linked), "{:?}", p.n_ev);
+    assert!(p.n_marks().is_empty(), "E is not marked: N holds exactly its rows");
+}
+
+/// Second outcome: a third device, and E's label is its own alone. N marks only the other one.
+#[test]
+fn linked_by_with_a_unique_label_is_the_device_with_it() {
+    let mut p = Pair::new(0, 10, HISTORY_TXN_RECORDS);
+    let me = p.ea.device.device_id;
+    p.label(&me, "laptop");
+    let other = p.add_own_device(Some("tablet"));
+    p.unblock_row();
+    p.confirm(false);
+    assert!(p.n_ev.contains(&DlEvent::Linked), "{:?}", p.n_ev);
+    assert_eq!(p.n_marks(), vec![other.to_vec()], "the other device, not E");
+}
+
+/// Third outcome: a third device, and E's label is empty or not its own alone. N cannot tell which
+/// device linked it: `BadRecord`, nothing is published and nothing is left on N.
+#[test]
+fn linked_by_with_an_empty_or_repeated_label_aborts() {
+    for (e_label, other) in [(None, Some("tablet")), (None, None), (Some("phone 1"), Some("phone 1"))] {
+        let mut p = Pair::new(0, 10, HISTORY_TXN_RECORDS);
+        let me = p.ea.device.device_id;
+        if let Some(l) = e_label {
+            p.label(&me, l);
+        }
+        p.add_own_device(other);
+        p.confirm(false);
+        assert!(p.n_ev.contains(&DlEvent::Failed(Failure::Aborted(AbortReason::BadRecord))), "{e_label:?} {other:?}: {:?}", p.n_ev);
+        assert!(p.e_ev.contains(&DlEvent::Failed(Failure::Aborted(AbortReason::BadRecord))), "{:?}", p.e_ev);
+        assert_eq!((p.published, p.e_devices()), (0, 2));
+        assert!(!p.ndir.exists() && creating(&p.ndir) == 0);
+    }
+}
