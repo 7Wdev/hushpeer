@@ -271,6 +271,10 @@ pub enum Event {
     /// An own message was stored (queued) or a message changed (edit, delete, reaction, expiry).
     MessageChanged { conv: ConvId, item: MessageItem },
     MessageStateChanged { conv: ConvId, id: MessageId, state: Delivery },
+    /// M5a §4.5 (B8): a message shown in place of one this device never got (an edit of it) is no
+    /// longer shown: the message itself arrived (and shows as edited, if the edit applied), or its
+    /// sender deleted it.
+    MessageRemoved { conv: ConvId, id: MessageId },
     Typing { conv: ConvId, on: bool },
     PreviewReady { url: String, title: String, description: String },
     PreviewFailed { url: String, reason: String },
@@ -289,5 +293,6 @@ pub enum Event {
     /// `unreadable_rows`: stored messages whose content did not decode at this start, loaded
     /// without parents (z1; should stay 0 outside a bug).
     Stats { outbox: u32, built: u64, flow_sent: u64, commits: u32, busy_us: u64, own_off_anchor: u64, unreadable_rows: u64 },
+    /// The answer to `Shutdown`, and the last event: the links and the account's databases are closed.
     Stopped,
 }

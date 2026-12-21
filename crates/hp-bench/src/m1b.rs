@@ -100,7 +100,7 @@ pub fn run(base: &Path) {
             let mut best = 0;
             for len in 1..RATCHET_BODY_LEN {
                 let c = ContentObject { ctype: ctype::TEXT, sent_ms: 1, parents: (0..parents).map(|i| [i; 8]).collect(), payload: vec![b'a'; len] };
-                let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Inline(c.encode().unwrap().into()) }.encode().unwrap();
+                let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Inline(c.encode().unwrap().into()) }.encode().unwrap();
                 if encode_body(&p, &dm).is_ok() {
                     best = len;
                 }
@@ -122,7 +122,7 @@ pub fn run(base: &Path) {
     }
     // an envelope from a session Bob does not have
     let (mut stranger, _) = setup::initiate(&[9; 32], &[9; 16], &a_dik, &to, None, 0, &mut rng, &mut NoTrace).unwrap();
-    let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }.encode().unwrap();
+    let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ack }.encode().unwrap();
     let foreign = stranger.encrypt(&dm, 1, &mut rng, &mut NoTrace).unwrap();
     let Ok(Envelope::Ratchet(fr)) = Envelope::decode(&foreign) else { return };
     // one attempt: one AEAD open of the 76 B header ciphertext with a wrong key
