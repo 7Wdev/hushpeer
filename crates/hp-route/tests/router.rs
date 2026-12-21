@@ -1185,14 +1185,20 @@ fn an_unstamped_bundle_goes_only_by_case_d_on_its_bound_link() {
 /// M5a (orch, issue #1, 7808489675): a content chunk goes to the account tag, which every
 /// device of the account listens on. Sent without postage, it goes on each bound link of the
 /// account's devices (one `OwnDirect` per link), by D on each, and on no other link.
+/// Merged with 6d: B and D are two devices of one account and the chunk's slot 0 is its account
+/// tag, as the engine builds it; slots 1 to 3 are mailbox tags there (M5a §5.3), so a second
+/// device's tag in slot 1 would make it a mailbox's bundle (rule 2: none without postage).
 #[test]
 fn an_unstamped_bundle_given_two_bound_links_goes_on_both_and_no_other() {
     let mut rng = TestRng::seeded(44);
-    let (mut a, mut b, mut d) = (node(1, vec![]), node(2, vec![]), node(3, vec![]));
+    let (mut a, mut b) = (node(1, vec![]), node(2, vec![]));
+    let mut d = Router::new(params(), T0);
+    d.step(Input::SetSources { own: TagSource { tag_key: key(2), device_id: [3; 16] }, duties: vec![] }, T0, &mut TestRng::seeded(3));
+    let acct = tag(&key(2), TagKind::Account, T0 / 86_400_000);
     let mut c = node(4, vec![]);
-    c.step(Input::SetServedTags(served(&[dev_tag(2, T0), dev_tag(3, T0)])), T0, &mut rng);
+    c.step(Input::SetServedTags(served(&[acct])), T0, &mut rng);
     // one bundle that both B (link 1) and D (link 2) take as their own
-    let x = unstamp(bundle([dev_tag(2, T0), dev_tag(3, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 44, 8, 2, T0));
+    let x = unstamp(bundle([acct, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 44, 8, 2, T0));
     let id = *x.bundle_id();
     a.step(Input::SetBoundLinks(vec![1, 2]), T0, &mut rng);
     a.step(Input::OwnDirect { bundle: x.clone(), ack_secret: None, link: 1 }, T0, &mut rng);
