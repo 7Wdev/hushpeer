@@ -636,16 +636,29 @@ fn batched_reads_load_what_single_reads_load() {
     e.conn().execute("UPDATE message SET deleted = 1, body = ?1 WHERE message_id = ?2", params![marker, &10u64.to_be_bytes()[..]]).unwrap();
     e.conn().execute("UPDATE message SET expires_ms = 50 WHERE message_id = ?1", [&20u64.to_be_bytes()[..]]).unwrap();
     e.conn().execute("UPDATE message SET body = x'01' WHERE message_id = ?1", [&30u64.to_be_bytes()[..]]).unwrap();
+    // the same message id in two conversations, both within one read-ahead
+    for (p, t) in [(&peers[0], "in the first"), (&peers[1], "in the second")] {
+        let id = 0xABCDu64.to_be_bytes();
+        let b = text(6_000, vec![], t);
+        e.conn()
+            .execute(
+                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, ?4, 6000, 6000, 1, ?5, 1, 2, 999)",
+                params![&cv(p)[..], &id[..], &p[..], &[7u8; 16][..], b],
+            )
+            .unwrap();
+    }
     let snap = e.transaction(|tx, _| Snapshot::take(tx)).unwrap();
-    // one copy through single loads, one through batched loads, the same window
+    // one copy through single loads, one through batched loads whose calls share one read-ahead
+    // (as a pump's do), the same window
     let run = |batched: bool, e: &mut Store| -> Vec<Vec<u8>> {
         let mut s = HistorySender::new(&snap.plan);
+        let mut ahead = ReadAhead::default();
         let mut out = Vec::new();
         let mut upto = 0u64;
         loop {
             e.transaction(|tx, _| {
                 if batched {
-                    snap.load_wanted(tx, &mut s, 100)
+                    snap.load_wanted(tx, &mut s, &mut ahead, 100)
                 } else {
                     while s.wants_units() {
                         let Some(u) = s.next_unit() else { break };
@@ -673,4 +686,83 @@ fn batched_reads_load_what_single_reads_load() {
     let batched = run(true, &mut e);
     assert!(single.len() > 300);
     assert_eq!(batched, single, "the same records, in the same order");
+}
+
+/// The calls of one pump share what was read ahead: messages of 20 KB, about three to a `load_wanted`
+/// call, are each read from the store once. (With a read-ahead per call, 64 were read for every
+/// three used.)
+#[test]
+fn a_pump_reads_each_message_once() {
+    let mut e = store("e-once");
+    let p = [0x51u8; 32];
+    contact(&e, &p);
+    conv(&e, &p);
+    for k in 0..150u32 {
+        let b = text(5_000 + u64::from(k), vec![], &"x".repeat(20_000));
+        e.conn()
+            .execute(
+                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, ?6, 1, 2, ?7)",
+                params![&cv(&p)[..], &u64::from(k + 1).to_be_bytes()[..], &p[..], &[7u8; 16][..], 5_000 + i64::from(k), b, i64::from(k)],
+            )
+            .unwrap();
+    }
+    let snap = e.transaction(|tx, _| Snapshot::take(tx)).unwrap();
+    let mut s = HistorySender::new(&snap.plan);
+    let mut ahead = ReadAhead::default();
+    let (mut calls, mut sent) = (0, 0u64);
+    // one pump, as `ELink::pump`: load, send what the window allows, until neither moves
+    loop {
+        e.transaction(|tx, _| snap.load_wanted(tx, &mut s, &mut ahead, 100)).unwrap();
+        calls += 1;
+        let before = sent;
+        while let Some(m) = s.next_message() {
+            if let SealedInner::HistoryRecords(r) = m {
+                sent += r.len() as u64;
+            }
+        }
+        if sent == before || !s.wants_units() {
+            break;
+        }
+    }
+    assert!(calls > 10 && sent >= 150, "{calls} calls, {sent} records: more than one call to a read-ahead");
+    assert_eq!(ahead.read, 150, "each message read once in {calls} calls");
+}
+
+/// The first round takes 50 messages of each conversation and a read brings 64: what is left of
+/// one conversation's run is dropped at the next read, so a pump over many conversations never
+/// holds more than one run.
+#[test]
+fn a_pump_holds_one_run_at_most() {
+    let mut e = store("e-one-run");
+    for c in 0..12u8 {
+        let p = [0x60 + c; 32];
+        contact(&e, &p);
+        conv(&e, &p);
+        for k in 0..70u32 {
+            let b = text(5_000 + u64::from(k), vec![], "x");
+            e.conn()
+                .execute(
+                    "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, ?6, 1, 2, ?7)",
+                    params![&cv(&p)[..], &u64::from(k + 1).to_be_bytes()[..], &p[..], &[7u8; 16][..], 5_000 + i64::from(k), b, i64::from(k)],
+                )
+                .unwrap();
+        }
+    }
+    let snap = e.transaction(|tx, _| Snapshot::take(tx)).unwrap();
+    let mut s = HistorySender::new(&snap.plan);
+    let mut ahead = ReadAhead::default();
+    let mut most = 0;
+    loop {
+        e.transaction(|tx, _| snap.load_wanted(tx, &mut s, &mut ahead, 100)).unwrap();
+        most = most.max(ahead.rows.len());
+        let mut sent = false;
+        while s.next_message().is_some() {
+            sent = true;
+        }
+        if !sent || !s.wants_units() {
+            break;
+        }
+    }
+    assert!(ahead.read > 12 * 50, "all the tails in one pump: {}", ahead.read);
+    assert!(most <= READ_AHEAD, "{most} messages held");
 }

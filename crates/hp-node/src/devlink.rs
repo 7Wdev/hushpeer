@@ -71,7 +71,7 @@ use hp_wire::{DeviceEntry, PrekeyRecord};
 use rand_core::CryptoRng;
 use zeroize::Zeroizing;
 
-use crate::linkhistory::{fresh, Finish, Importer, NewNode, Snapshot};
+use crate::linkhistory::{fresh, Finish, Importer, NewNode, ReadAhead, Snapshot};
 use crate::view::Effect;
 
 type LinkId = u64;
@@ -849,10 +849,11 @@ impl ELink {
             return;
         }
         // load what the sender wants, send what the window allows, until neither moves: a sent
-        // message makes room for more units
+        // message makes room for more units. What is read ahead is this pump's only
+        let mut ahead = ReadAhead::default();
         loop {
             if let Some(snap) = c.snapshot.as_ref() {
-                let r = store.transaction(|tx, _| snap.load_wanted(tx, sender, now));
+                let r = store.transaction(|tx, _| snap.load_wanted(tx, sender, &mut ahead, now));
                 if r.is_err() {
                     abort_on(&mut self.wires, link, Some(sess), AbortReason::Internal, out);
                     c.sess = None;

@@ -134,14 +134,33 @@ type Loaded = (MessageHead, Vec<HistoryItem>, Vec<HistoryItem>);
 /// of the same conversation (the order sends a conversation's messages in runs).
 const READ_AHEAD: usize = 64;
 
+/// The messages read and not yet given to the sender, for **one pump** (one engine step, one
+/// `now`): the pump makes it, gives it to each of its [`Snapshot::load_wanted`] calls and drops it.
+/// One call stops at a full 60 KiB message, long before it has used the run it read, so a map of
+/// its own would read most rows again in the next call. Nothing is kept between pumps: expiry and
+/// deletions are judged at the pump that sends the message. It holds one run at most
+/// (`READ_AHEAD` messages): a new read drops what is left of the last. The key names the conversation (its
+/// place in the plan) too, since two conversations can hold the same message id.
+#[derive(Default)]
+pub struct ReadAhead {
+    rows: HashMap<(usize, [u8; 8]), Option<Loaded>>,
+    /// Ids read from the store (tests).
+    #[cfg(test)]
+    read: usize,
+}
+
+impl core::fmt::Debug for ReadAhead {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "ReadAhead({})", self.rows.len())
+    }
+}
+
 impl Snapshot {
     /// Loads every unit `sender` wants now, in one transaction (the history copy's pump). A message
-    /// unit that is not read yet reads it and the next `READ_AHEAD - 1` of its conversation's list
-    /// with one query each for the rows, their reactions and their edges, instead of three queries
-    /// a message. What is read ahead lives only for this call, at this `now_ms`: expiry and
-    /// deletions are still judged when the messages are loaded, never at an earlier pump.
-    pub fn load_wanted(&self, tx: &Transaction<'_>, sender: &mut HistorySender, now_ms: u64) -> R<()> {
-        let mut ahead: HashMap<[u8; 8], Option<Loaded>> = HashMap::new();
+    /// unit that is not in `ahead` reads it and the next `READ_AHEAD - 1` of its conversation's
+    /// list with one query each for the rows, their reactions and their edges, instead of three
+    /// queries a message. Every call with the same `ahead` has the same `now_ms`.
+    pub fn load_wanted(&self, tx: &Transaction<'_>, sender: &mut HistorySender, ahead: &mut ReadAhead, now_ms: u64) -> R<()> {
         while sender.wants_units() {
             let Some(u) = sender.next_unit() else { break };
             let Unit::Message { conv, index } = u else {
@@ -151,13 +170,20 @@ impl Snapshot {
             let (Some(p), Some(list)) = (self.plan.get(conv), self.ids.get(conv)) else { continue };
             let i = index as usize;
             let Some(id) = list.get(i) else { continue };
-            if !ahead.contains_key(id) {
+            if !ahead.rows.contains_key(&(conv, *id)) {
                 let run = list.get(i..(i + READ_AHEAD).min(list.len())).unwrap_or(&[]);
+                // what is left is another conversation's (its tail took fewer than were read), so
+                // no more than one run is ever held
+                ahead.rows.clear();
+                #[cfg(test)]
+                {
+                    ahead.read += run.len();
+                }
                 for (k, v) in load_batch(tx, &p.conv_id, run, now_ms)? {
-                    ahead.insert(k, v);
+                    ahead.rows.insert((conv, k), v);
                 }
             }
-            if let Some(Some((head, reactions, edges))) = ahead.remove(id) {
+            if let Some(Some((head, reactions, edges))) = ahead.rows.remove(&(conv, *id)) {
                 sender.push_message(&head, &reactions, &edges, now_ms).map_err(|_| StoreError::Corrupt("history message"))?;
             }
         }
