@@ -356,11 +356,15 @@ struct Live {
     /// (one revocation at a time).
     revoking: Option<[u8; 16]>,
     /// M5a §3.2, R1: a revocation committed in this iteration: its new address key set is sent
-    /// only after the commit of the manifest's sends (`aks_held`), at the next tick
+    /// only after the commit of the manifest's sends succeeded (`aks_held`, kept while that commit
+    /// fails: each tick queues the manifest again and retries it), at the next tick
     /// (`aks_after_revoke`), so the manifest leaves in an engine step of its own. Its
     /// `rotation_unsent` mark sends it after a stop in between.
     aks_held: bool,
     aks_after_revoke: bool,
+    /// R1: the revoked device, answered with `DeviceRevoked` by the commit that queues the
+    /// manifest; the command (until told that a failed commit left the revocation pending).
+    revoke_answer: Option<(Option<CommandId>, [u8; 16])>,
     /// M4 §6.3: inviters whose request is being rebuilt for a re-send.
     resending: BTreeSet<[u8; 32]>,
     /// M4 §6.3: first requests being built off the engine thread, by inviter (one at a time per
@@ -878,6 +882,7 @@ impl Engine {
             revoking: None,
             aks_held: false,
             aks_after_revoke: false,
+            revoke_answer: None,
             resending: BTreeSet::new(),
             pending_requests: BTreeMap::new(),
             request_jobs: Vec::new(),
@@ -1496,6 +1501,12 @@ impl Engine {
         let (mut rotated, mut new_epoch, mut flood_changed, mut contacts_dropped) = (false, false, false, false);
         if let Some(live) = self.live.as_mut() {
             // M5a §3.2, R1: a revocation's new address key set, in the step after its manifest's
+            // R1 (orch): the commit of a revocation's manifest step failed: the manifest is queued
+            // again by its mark and the commit retried; the set stays held until it succeeds
+            if live.aks_held {
+                live.publish_manifest(now, &mut *self.plat.rng);
+                live.dirty = true;
+            }
             if live.aks_after_revoke && !live.aks_held {
                 live.aks_after_revoke = false;
                 rotated |= live.rotate_keys(now, &mut *self.plat.rng);
@@ -2207,13 +2218,23 @@ impl Engine {
         });
         live.dirty = false;
         live.repair.committed();
-        // M5a §3.2, R1: a revocation's manifest has had its commit; its set may go now
-        live.aks_held = false;
         if let Err(e) = r {
             // the lists on a live link go with the session state they were sealed with
             live.repair.lists_released(false);
             err(&self.ev, None, ErrorKind::Storage, &format!("commit: {e:?}"));
+            // R1 (orch): a revocation's manifest step not committed: its set stays held, nothing
+            // of it is sent, the next tick retries; the command is told once that it is pending
+            if live.aks_held
+                && let Some((cmd @ Some(_), _)) = live.revoke_answer.as_mut()
+            {
+                err(&self.ev, cmd.take(), ErrorKind::Storage, "the revocation is stored, its manifest not yet queued: the commit is retried");
+            }
             return;
+        }
+        // M5a §3.2, R1: a revocation's manifest has had its commit; its set may go now
+        live.aks_held = false;
+        if let Some((_, device)) = live.revoke_answer.take() {
+            let _ = self.ev.send(Event::DeviceRevoked { device: api::DeviceId(device), root_exposed_if_unlocked: true });
         }
         if self.crash_here(0) {
             return;
@@ -2335,7 +2356,8 @@ impl Engine {
         live.dirty = true;
         match live.commit_revocation(&s.device, &s.base, &manifest, now, &mut *self.plat.rng) {
             Ok(()) => {
-                let _ = self.ev.send(Event::DeviceRevoked { device: api::DeviceId(s.device), root_exposed_if_unlocked: true });
+                // answered by the commit that queues the manifest (R1)
+                live.revoke_answer = Some((Some(id), s.device));
                 self.after_key_rotation();
                 let _ = self.me.send(EngineInput::Tick);
             }
