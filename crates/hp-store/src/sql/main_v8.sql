@@ -133,3 +133,12 @@ ALTER TABLE message ADD COLUMN acked INTEGER NOT NULL DEFAULT 0;
 -- B8 (orch, 7804437732): an EDIT whose target this device does not hold is shown in its place, as a
 -- message; the target's id, until the target arrives or a delete of it from the same sender
 ALTER TABLE message ADD COLUMN stand_in_for BLOB CHECK (stand_in_for IS NULL OR length(stand_in_for) = 8);
+-- §2.5 step 6 (orch, issue #1, 7808478619 and 7808579486): a completed setup held until its
+-- account's manifest lists the claimed device, so the hold survives a restart. At most
+-- SETUP_HOLD_MAX rows; each goes when it opens, after HISTORY_RESUME, or when its account or
+-- device goes. setup_sealed: the setup's bytes, claimed account and device, fragment object id
+-- and count, arrival and the sending link's account, sealed under the device key. row_key = setup_id.
+CREATE TABLE held_setup (
+  setup_id BLOB PRIMARY KEY CHECK (length(setup_id) = 16),
+  setup_sealed BLOB NOT NULL, arrived_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);

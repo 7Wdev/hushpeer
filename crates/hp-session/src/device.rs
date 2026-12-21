@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use hp_crypto::labels::{SESSION_CONTENT, SESSION_CONTENT_ID, SESSION_OBJECT_ID};
 use hp_crypto::{aead_open, aead_seal, derive_key, hash, SecretBytes, XWingPublicKey, XWingSecretKey, XwhPublicKey, XwhSecretKey};
 use hp_wire::consts::{
-    BUNDLE_MAX_LIFETIME, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, HELD_ENVELOPES_MAX, HINT_WINDOW, REQUEST_BODY_LEN, SETUP_RESEND,
+    BUNDLE_MAX_LIFETIME, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, HELD_ENVELOPES_MAX, HINT_WINDOW, HISTORY_RESUME, REQUEST_BODY_LEN,
+    SETUP_HOLD_MAX, SETUP_HOLD_PER_SENDER, SETUP_RESEND,
 };
 use hp_wire::session::{ctype, Content, ContentChunk, ContentObject, DeviceMessage, DmBody, Envelope, Fragment, SetupMode};
 use hp_wire::{ContactRequest, InviteKind, SecretKey32};
@@ -166,6 +167,35 @@ pub(crate) struct PendingPointer {
     pub(crate) forwarded: bool,
 }
 
+/// A completed contact-mode setup that claims a device of a known account (a contact, or the own
+/// account) which that account's manifest does not list yet (M5a §2.5, orch's ruling on the L1
+/// race). Held sealed: only the setup's bytes and what opening it later needs. No key from it is
+/// kept and nothing is sent until the device is listed. Stored as a sealed `held_setup` row, so
+/// it survives a restart (issue #1, 7808478619 point 2).
+pub(crate) struct HeldSetup {
+    pub(crate) account: [u8; 32],
+    pub(crate) device: [u8; 16],
+    pub(crate) setup_id: [u8; 16],
+    pub(crate) setup: Vec<u8>,
+    /// The fragments it came in (object id, count), for their routing acks when it opens.
+    pub(crate) frags: ([u8; 8], u8),
+    /// The tag of the envelope that completed it.
+    pub(crate) tag: u64,
+    pub(crate) arrived_ms: u64,
+    /// The account of the bound link its last fragment came on (`deliver_from`), whose share of
+    /// the hold it takes; `None` when no bound link brought it.
+    pub(crate) via: Option<[u8; 32]>,
+}
+
+/// What `hold_setup` did with a setup.
+enum Hold {
+    Held,
+    /// Not an account to hold for (not known, or blocked): `UnknownInitiator`, as before.
+    NotKnown,
+    /// A cap is full, or its (account, device) already holds another setup: `HoldFull`.
+    Full,
+}
+
 pub struct Device {
     pub account: [u8; 32],
     pub device_id: [u8; 16],
@@ -187,6 +217,12 @@ pub struct Device {
     /// `BLAKE3(envelope)[0..16]` → time it was consumed (§6.3; purged at `tick`, Q-R3).
     pub(crate) seen_env: BTreeMap<[u8; 16], u64>,
     pub(crate) seen_setup: BTreeSet<[u8; 16]>,
+    /// Setups held until their account's manifest lists the claimed device (M5a §2.5): one per
+    /// (account, device), at most `SETUP_HOLD_MAX` in all and `SETUP_HOLD_PER_SENDER` per sending
+    /// link's account, each for at most `HISTORY_RESUME`. Rows (`held_setup`), not in the blob.
+    pub(crate) held_setups: Vec<HeldSetup>,
+    /// The account of the bound link the envelope being delivered came on (`deliver_from`).
+    pub(crate) via: Option<[u8; 32]>,
     pub(crate) hints: HashMap<[u8; 8], [u8; 16]>,
     pub(crate) held: Vec<(u64, [u8; ENVELOPE_LEN], u64)>,
     pub(crate) fragments: BTreeMap<[u8; 8], FragState>,
@@ -229,6 +265,7 @@ pub(crate) struct Committed {
     pub(crate) chunks: HashMap<[u8; 16], [u8; 32]>,
     pub(crate) pointers: BTreeSet<[u8; 16]>,
     pub(crate) seen_setup: BTreeSet<[u8; 16]>,
+    pub(crate) held_setups: BTreeSet<[u8; 16]>,
 }
 
 /// A change to the row-stored part of the device (M1-review D9), taken by the driver with
@@ -316,6 +353,8 @@ impl Device {
             setups: HashMap::new(),
             seen_env: BTreeMap::new(),
             seen_setup: BTreeSet::new(),
+            held_setups: Vec::new(),
+            via: None,
             hints: HashMap::new(),
             held: Vec::new(),
             fragments: BTreeMap::new(),
@@ -393,6 +432,39 @@ impl Device {
         self.held.retain(|(_, _, at)| alive(*at, held_life));
         self.fragments.retain(|_, f| alive(f.arrived_ms, held_life));
         self.chunks.retain(|_, c| alive(c.arrived_ms, held_life));
+        self.expire_held_setups(now_ms);
+    }
+
+    /// Drops the held setups older than `HISTORY_RESUME` (M5a §2.5).
+    fn expire_held_setups(&mut self, now_ms: u64) {
+        let life = HISTORY_RESUME.as_millis() as u64;
+        self.drop_held_setups(|h| now_ms.saturating_sub(h.arrived_ms) > life);
+    }
+
+    /// Drops the held setups `gone` names. None of them opened, so each one's fragments leave
+    /// `seen_envelope`: sent again, byte for byte, it completes and is judged again (issue #1,
+    /// 7808478619 point 2).
+    fn drop_held_setups(&mut self, gone: impl Fn(&HeldSetup) -> bool) {
+        let (out, keep): (Vec<HeldSetup>, Vec<HeldSetup>) = core::mem::take(&mut self.held_setups).into_iter().partition(|h| gone(h));
+        self.held_setups = keep;
+        for h in out {
+            self.unsee(0x01, &h.setup);
+        }
+    }
+
+    /// Removes the fragments of an object that completed but did not open from `seen_envelope`
+    /// (issue #1, 7808478619 point 2). `fragment` gives exactly the envelopes it came in again: a
+    /// fragment's bytes depend only on the object. Without this, a re-send of the same setup (the
+    /// sender's `SETUP_RESEND`) is a duplicate, fragment by fragment, and never completes.
+    fn unsee(&mut self, obj_type: u8, obj: &[u8]) {
+        let Ok(envs) = fragment(obj_type, obj) else { return };
+        for e in envs {
+            let mut h = [0u8; 16];
+            h.copy_from_slice(&hash(&e)[..16]);
+            if self.seen_env.remove(&h).is_some() {
+                self.rows.push(RowChange::SeenGone { hash: h });
+            }
+        }
     }
 
     /// Blocks an account: its sessions are deleted and any later message from it is dropped
@@ -402,6 +474,7 @@ impl Device {
         let gone: Vec<[u8; 16]> = self.sessions.iter().filter(|s| s.peer_account == account).map(|s| s.id).collect();
         self.sessions.retain(|s| s.peer_account != account);
         self.hints.retain(|_, v| !gone.contains(v));
+        self.drop_held_setups(|h| h.account == account);
     }
 
     /// M5a §3.2: a device revoked from its account's manifest (an own device or a contact's).
@@ -418,6 +491,7 @@ impl Device {
             self.setups.remove(id);
         }
         self.pointers.retain(|_, p| !(&p.sender_account == account && &p.sender_device == device));
+        self.drop_held_setups(|h| &h.account == account && &h.device == device);
         self.known.retain(|k| !(&k.account == account && &k.device_id == device));
     }
 
@@ -446,6 +520,73 @@ impl Device {
         let mut ev = Vec::new();
         self.retry_held(now_ms, rng, &mut ev, 0);
         ev
+    }
+
+    /// Number of setups held until their account's manifest lists the claimed device (M5a §2.5).
+    pub fn held_setups(&self) -> usize {
+        self.held_setups.len()
+    }
+
+    /// M5a §2.5: after an accepted manifest changed `known`, opens each held setup whose claimed
+    /// device `known` now lists, as any setup (every check of M1b §3.4 runs: prekey, identity,
+    /// key confirmation, `seen_setup`), then retries the held envelopes, which the new sessions
+    /// may open. A held setup whose account is no longer known (dropped, blocked) goes; one whose
+    /// device is still not listed stays, until `HISTORY_RESUME` ends. One that goes without
+    /// opening leaves its fragments' `seen_envelope` entries (`drop_held_setups`). Returns the
+    /// events, as `deliver` does.
+    pub fn open_held_setups(&mut self, now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Event> {
+        self.expire_held_setups(now_ms);
+        let mut ev = Vec::new();
+        let mut opened = false;
+        for h in core::mem::take(&mut self.held_setups) {
+            if !self.holds_for(&h.account) {
+                self.unsee(0x01, &h.setup);
+                continue;
+            }
+            if !self.known.iter().any(|k| k.account == h.account && k.device_id == h.device) {
+                self.held_setups.push(h);
+                continue;
+            }
+            let mut tmp = Vec::new();
+            let r = self.on_setup(&h.setup, None, false, h.frags, h.tag, now_ms, rng, &mut tmp);
+            recv_then_msgs(&mut ev, tmp, Event::Recv { tag: h.tag, result: r });
+            if !matches!(r, "ok" | "dup") {
+                self.unsee(0x01, &h.setup);
+            }
+            opened |= r == "ok";
+        }
+        if opened {
+            self.retry_held(now_ms, rng, &mut ev, 0);
+        }
+        ev
+    }
+
+    /// A setup claiming an unlisted device of `account` may be held: the account is known (a
+    /// contact's or the own manifest, or a joiner's inviter) and not blocked.
+    fn holds_for(&self, account: &[u8; 32]) -> bool {
+        !self.blocked.contains(account) && self.known.iter().any(|k| &k.account == account)
+    }
+
+    /// Holds a setup (M5a §2.5; caps by orch, issue #1, 7808489675, 7808579486, 7808670964). A
+    /// setup already held is not held twice. One per (account, claimed device); at most
+    /// `SETUP_HOLD_MAX` in all and `SETUP_HOLD_PER_SENDER` per account of the bound link that
+    /// brought it (none counted for a setup with no known sender). When a cap is full, or the pair
+    /// already holds another setup, the new one is not held and nothing held goes: made-up claims
+    /// cannot push a real setup out, and the caller frees the new one's fragments for a re-send.
+    fn hold_setup(&mut self, h: HeldSetup) -> Hold {
+        if !self.holds_for(&h.account) {
+            return Hold::NotKnown;
+        }
+        if self.held_setups.iter().any(|x| x.setup_id == h.setup_id) {
+            return Hold::Held;
+        }
+        let pair_taken = self.held_setups.iter().any(|x| x.account == h.account && x.device == h.device);
+        let sender_full = h.via.is_some_and(|v| self.held_setups.iter().filter(|x| x.via == Some(v)).count() >= SETUP_HOLD_PER_SENDER as usize);
+        if pair_taken || sender_full || self.held_setups.len() >= SETUP_HOLD_MAX as usize {
+            return Hold::Full;
+        }
+        self.held_setups.push(h);
+        Hold::Held
     }
 
     /// An acknowledgement (`DmBody::Ack`, M1a §6.7–§6.8) in session `sid`: the inviter's answer to
@@ -833,7 +974,16 @@ impl Device {
     /// was consumed (decrypted, held, or stored as a fragment or chunk); one that failed may be
     /// delivered again (§6.3, build clarification).
     pub fn deliver(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Event> {
+        self.deliver_from(tag, env, now_ms, rng, None)
+    }
+
+    /// `deliver` of an envelope that came on a link bound to a contact or own device of account
+    /// `from` (M5a §2.5: a setup held from it counts against that account's share of the hold).
+    /// `None`: no bound link brought it (another node, a mailbox, the LAN before binding).
+    pub fn deliver_from(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, from: Option<[u8; 32]>) -> Vec<Event> {
+        self.via = from;
         let ev = self.deliver_inner(tag, env, now_ms, rng);
+        self.via = None;
         let consumed = ev.iter().any(|e| matches!(e, Event::Recv { tag: t, result } if *t == tag && matches!(*result, "ok" | "held")));
         if consumed {
             let mut h = [0u8; 16];
@@ -926,7 +1076,7 @@ impl Device {
             return;
         }
         let (setup_bytes, psk) = if st.obj == 0x01 {
-            (obj, None)
+            (obj.clone(), None)
         } else {
             match ContactRequest::decode(&obj) {
                 Ok(r) => {
@@ -947,22 +1097,42 @@ impl Device {
             }
         };
         let mut tmp = Vec::new();
-        let r = self.on_setup(&setup_bytes, psk.as_ref(), (f.object_id, st.count), now_ms, rng, &mut tmp);
+        let r = self.on_setup(&setup_bytes, psk.as_ref(), st.obj == 0x01, (f.object_id, st.count), tag, now_ms, rng, &mut tmp);
         recv_then_msgs(ev, tmp, Event::Recv { tag, result: r });
-        if r == "ok" {
-            self.retry_held(now_ms, rng, ev, tag);
+        match r {
+            "ok" => self.retry_held(now_ms, rng, ev, tag),
+            // held, or already opened: its fragments stay seen
+            "held" | "dup" => {}
+            // refused, or not held: the same setup sent again must complete (issue #1,
+            // 7808478619 point 2); `deliver` does not add this last fragment either
+            _ => self.unsee(st.obj, &obj),
         }
     }
 
-    fn on_setup(&mut self, setup: &[u8], psk: Option<&SecretBytes<32>>, frags: ([u8; 8], u8), now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> &'static str {
+    #[allow(clippy::too_many_arguments)]
+    fn on_setup(&mut self, setup: &[u8], psk: Option<&SecretBytes<32>>, may_hold: bool, frags: ([u8; 8], u8), tag: u64, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> &'static str {
         let sid = setup::setup_id(setup);
         if self.seen_setup.contains(&sid) || self.sessions.iter().any(|s| s.setup_id == sid) {
             return "dup";
         }
         let mut rec = Vec::new();
-        let opened = setup::respond(setup, &BKeys { d: self }, psk, now_ms, rng, &mut Rec(&mut rec));
+        let opened = setup::respond_or_claim(setup, &BKeys { d: self }, psk, now_ms, rng, &mut Rec(&mut rec));
         match opened {
-            Ok(o) => {
+            // M5a §2.5: a device of a known account that its manifest does not list yet: held
+            // sealed until a manifest lists it (`open_held_setups`), not refused
+            // (only a setup that came as a setup object, whose fragments `unsee` can name)
+            Ok(Err((account, device))) => {
+                if !may_hold {
+                    return "UnknownInitiator";
+                }
+                let h = HeldSetup { account, device, setup_id: sid, setup: setup.to_vec(), frags, tag, arrived_ms: now_ms, via: self.via };
+                match self.hold_setup(h) {
+                    Hold::Held => "held",
+                    Hold::NotKnown => "UnknownInitiator",
+                    Hold::Full => "HoldFull",
+                }
+            }
+            Ok(Ok(o)) => {
                 ev.extend(rec);
                 for i in 0..frags.1 {
                     ev.push(Event::FragmentAck { object_id: frags.0, index: i, ack: setup::fragment_ack(&o.setup_secret, i) });

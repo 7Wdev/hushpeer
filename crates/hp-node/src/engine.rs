@@ -158,8 +158,9 @@ pub(crate) enum EngineInput {
     Command(CommandId, Command),
     Link(LinkEvent),
     Tick,
-    /// Built outbox rows: (row, bundle, the bound link of a bundle sent without postage).
-    Built(Vec<(i64, Bundle, Option<u64>)>),
+    /// Built outbox rows: (row, bundle, the bound links of a bundle sent without postage; none
+    /// for a stamped one).
+    Built(Vec<(i64, Bundle, Vec<u64>)>),
     /// M4 §15.15: the postage nonce minted later for a row sent without it: (row, bundle id, nonce).
     Stamped(i64, [u8; 16], [u8; 8]),
     Preview(Result<(String, String, String), (String, String)>),
@@ -249,7 +250,7 @@ struct Live {
     /// Delivered bundles without an ack secret: (bundle, consumed?).
     no_ack_after: Vec<([u8; 16], bool)>,
     own_after: Vec<(Bundle, Option<[u8; 16]>)>,
-    built_rows: Vec<(i64, Bundle, Option<u64>)>,
+    built_rows: Vec<(i64, Bundle, Vec<u64>)>,
     purged: Vec<[u8; 16]>,
     carried: Vec<[u8; 16]>,
     identity: Vec<IdOp>,
@@ -319,27 +320,31 @@ struct Live {
     /// only its two ends can compute.
     link_bind: HashMap<u64, ([u8; 16], [u8; 16])>,
     /// Links authenticated as a contact's device: the contact named, inside the end-to-end
-    /// session, a binding value of this link. Link → contact account.
-    bound: BTreeMap<u64, [u8; 32]>,
+    /// session, a binding value of this link. Link → (contact account, device), the device of the
+    /// session the binding came in (issue #1, 7808489675: kept per device, so a row to one device
+    /// of a contact never goes without postage on another device's link).
+    bound: BTreeMap<u64, DevKey>,
     /// Link bindings this device sent: (contact, link, answer?).
     hinted: BTreeSet<([u8; 32], u64, bool)>,
     /// Envelopes (`h16`) whose bundles are always stamped: the link bindings themselves.
     must_stamp: BTreeSet<[u8; 16]>,
-    /// Own bundles sent without postage: outbox row → (bound link, when built).
-    direct_rows: BTreeMap<i64, (u64, u64)>,
-    /// Bundles being built without postage: outbox row → (the link bound when the job started,
-    /// contact). The link can go down before the bundle is built (see `direct_link_now`).
-    building_direct: BTreeMap<i64, (u64, [u8; 32])>,
+    /// Own bundles sent without postage: outbox row → (bound links, when built). One link for a
+    /// row to a device; a content chunk to an account tag goes on each bound link of the account.
+    direct_rows: BTreeMap<i64, (Vec<u64>, u64)>,
+    /// Bundles being built without postage: outbox row → each (link bound when the job started,
+    /// its contact device). A link can go down before the bundle is built (`direct_link_now`).
+    building_direct: BTreeMap<i64, Vec<(u64, DevKey)>>,
     /// The device key at the other end of each internet link.
     link_node: HashMap<u64, [u8; 32]>,
-    /// A contact's device key, from the link last bound to it (to recognise a replacement link).
-    node_of: HashMap<[u8; 32], [u8; 32]>,
-    /// Bound links that went down: link → (contact, when). Their direct rows wait up to
+    /// A contact device's node key, from the link last bound to it (to recognise a replacement
+    /// link).
+    node_of: HashMap<DevKey, [u8; 32]>,
+    /// Bound links that went down: link → (contact device, when). Their direct rows wait up to
     /// `REBIND_MS` for another link to the same device to be bound, then are stamped.
-    lost_bound: HashMap<u64, ([u8; 32], u64)>,
-    /// `bound` by contact (contact → one bound link), shared with the build jobs: a bundle whose
-    /// contact gets a bound link while its job is minting the bundles before it goes without
-    /// postage (`share_bound`).
+    lost_bound: HashMap<u64, (DevKey, u64)>,
+    /// `bound` by contact device (device → one bound link), shared with the build jobs: a bundle
+    /// whose device gets a bound link while its job is minting the bundles before it goes
+    /// without postage (`share_bound`).
     bound_share: BoundShare,
     /// M4 §15.15 (provisional for orch): the tier-5 hint, contact devices whose last link was
     /// relayed → until when the hint holds. Kept in the settings table (`relay_hint`).
@@ -383,12 +388,15 @@ const STAMP_LATER_MS: u64 = 20_000;
 /// (the rows already built were moved to it, `repoint`), the bundle goes there too. Otherwise it
 /// stays on `link`: it then waits `REBIND_MS` from the loss for a replacement, as the rows built
 /// before the loss do, and is stamped after that.
-fn direct_link_now(bound: &BTreeMap<u64, [u8; 32]>, acc: &[u8; 32], link: u64) -> u64 {
+fn direct_link_now(bound: &BTreeMap<u64, DevKey>, key: &DevKey, link: u64) -> u64 {
     if bound.contains_key(&link) {
         return link;
     }
-    bound.iter().find(|(_, a)| *a == acc).map_or(link, |(l, _)| *l)
+    bound.iter().find(|(_, k)| *k == key).map_or(link, |(l, _)| *l)
 }
+
+/// A contact's (or the own account's) device: (account, device).
+type DevKey = ([u8; 32], [u8; 16]);
 
 /// M4: the contact devices the internet node keeps reachable: announced (non-provisional)
 /// contacts with an address key set and a manifest, one entry per manifest device. Sent with
@@ -442,8 +450,8 @@ fn save_node_cache(store: &mut Store, n: &hp_net::dht::NodeCache, now: u64) {
     }
 }
 
-/// Contact → one of its bound links, as the build jobs see it.
-type BoundShare = Arc<std::sync::Mutex<BTreeMap<[u8; 32], u64>>>;
+/// Contact device → one of its bound links, as the build jobs see it.
+type BoundShare = Arc<std::sync::Mutex<BTreeMap<DevKey, u64>>>;
 
 /// M4 §15.16: the link a bundle to contact `acc` is built for without postage, if any: a bound
 /// link of `acc`; else, while a bound link of `acc` that went down waits for its replacement
@@ -452,11 +460,43 @@ type BoundShare = Arc<std::sync::Mutex<BTreeMap<[u8; 32], u64>>>;
 /// wait were minted at once: crossing dials retired the inviter's bound link just before its 41
 /// identity bundles were built, and they took 10 s to mint on a slow phone while the replacement
 /// was bound within a second.
-fn direct_link_for(bound: &BTreeMap<u64, [u8; 32]>, lost_bound: &HashMap<u64, ([u8; 32], u64)>, acc: &[u8; 32], now: u64) -> Option<u64> {
-    if let Some((l, _)) = bound.iter().find(|(_, a)| *a == acc) {
+fn direct_link_for(bound: &BTreeMap<u64, DevKey>, lost_bound: &HashMap<u64, (DevKey, u64)>, key: &DevKey, now: u64) -> Option<u64> {
+    if let Some((l, _)) = bound.iter().find(|(_, k)| *k == key) {
         return Some(*l);
     }
-    lost_bound.iter().filter(|(_, (a, t))| a == acc && now < t.saturating_add(REBIND_MS)).max_by_key(|(l, (_, t))| (*t, **l)).map(|(l, _)| *l)
+    lost_bound.iter().filter(|(_, (k, t))| k == key && now < t.saturating_add(REBIND_MS)).max_by_key(|(l, (_, t))| (*t, **l)).map(|(l, _)| *l)
+}
+
+/// The links an outbox row to `acc` goes on without postage; none: it is stamped at once
+/// (issue #1, 7808478619 point 3, orch's ruling 7808489675). A row to device `to_device` goes
+/// only on a link bound to that very device (`direct_link_for`): on another device's link that
+/// device would refuse it, and the right device's copy waited `STAMP_LATER_MS`. A content chunk
+/// (no `to_device`) goes to the account tag, which every listed device of the account listens
+/// on: on each one's bound link, or stamped at once if a listed device has none, so one stamped
+/// bundle reaches them all. `listed`: the account's devices in `known`, this device left out.
+/// The same for own devices (orch's ruling 3, 7808337845).
+fn direct_links_for(bound: &BTreeMap<u64, DevKey>, lost_bound: &HashMap<u64, (DevKey, u64)>, acc: &[u8; 32], to_device: Option<[u8; 16]>, listed: &[[u8; 16]], now: u64) -> Vec<u64> {
+    if let Some(d) = to_device {
+        return direct_link_for(bound, lost_bound, &(*acc, d), now).into_iter().collect();
+    }
+    let mut links = Vec::new();
+    for d in listed {
+        match direct_link_for(bound, lost_bound, &(*acc, *d), now) {
+            Some(l) => links.push(l),
+            None => return Vec::new(),
+        }
+    }
+    links.sort_unstable();
+    links.dedup();
+    links
+}
+
+/// M4 §15.15: whether an own bundle sent without postage on `links` at `at` is stamped now: when
+/// `STAMP_LATER_MS` has passed, or when one of its links went down and its wait for a replacement
+/// (`REBIND_MS`) is over (that link's device then needs the stamped copy).
+fn direct_row_due(links: &[u64], at: u64, bound: &BTreeMap<u64, DevKey>, lost_bound: &HashMap<u64, (DevKey, u64)>, now: u64) -> bool {
+    let waiting = |l: &u64| lost_bound.get(l).is_some_and(|(_, t)| now < t + REBIND_MS);
+    now >= at + STAMP_LATER_MS || links.iter().any(|l| !bound.contains_key(l) && !waiting(l))
 }
 
 /// M4 §15.15: how long the direct rows of a bound link that went down wait for a replacement link
@@ -1004,6 +1044,21 @@ impl Engine {
         }
         live.dev.known = known_devices(&live.store, &live.account.account_id, &live.dev);
         live.dev.link_devices = crate::forward::link_devices(live.store.conn(), now);
+        // M5a §2.5: a setup held because its account's manifest did not list the device yet
+        // opens once an accepted manifest lists it (every manifest accepted comes through here)
+        if live.dev.held_setups() > 0 {
+            let now = self.plat.clock.now_ms();
+            let before = live.dev.held_setups();
+            let opened = live.dev.open_held_setups(now, &mut *self.plat.rng);
+            // a setup that left the hold, opened or not, changes its row (and, if it did not
+            // open, its fragments' seen_envelope rows): commit
+            if !opened.is_empty() || live.dev.held_setups() != before {
+                live.dirty = true;
+            }
+            if !opened.is_empty() {
+                live.pending_session(opened, now);
+            }
+        }
         self.net_sync();
     }
 
@@ -1337,9 +1392,9 @@ impl Engine {
                     live.handle_router(outs, now, &mut *self.plat.rng);
                     let _ = self.ev.send(Event::LinkStateChanged { lan_links: self.lan_links.len() as u32 });
                 }
-                if let Some(acc) = lost {
-                    live.lost_bound.insert(id, (acc, now));
-                    live.rebind(&acc, now, &mut *self.plat.rng);
+                if let Some(key) = lost {
+                    live.lost_bound.insert(id, (key, now));
+                    live.rebind(&key, now, &mut *self.plat.rng);
                 }
             }
             LinkEvent::Stream { id, send, recv } => {
@@ -2142,19 +2197,24 @@ impl Engine {
         let nb = built.len();
         for (row, b, direct) in built {
             let ack = live.row_ack(row);
-            let input = match direct {
-                Some(link) => {
-                    let link = match live.building_direct.remove(&row) {
-                        Some((_, acc)) => direct_link_now(&live.bound, &acc, link),
-                        None => link,
-                    };
-                    live.direct_rows.insert(row, (link, now));
-                    RIn::OwnDirect { bundle: b, ack_secret: ack, link }
-                }
-                None => RIn::Own { bundle: b, ack_secret: ack },
+            let planned = live.building_direct.remove(&row);
+            if direct.is_empty() {
+                let outs = live.router.step(RIn::Own { bundle: b, ack_secret: ack }, now, &mut *self.plat.rng);
+                live.handle_router(outs, now, &mut *self.plat.rng);
+                continue;
+            }
+            // each link as planned, or its device's replacement if it went down meanwhile
+            let mut links: Vec<u64> = match planned {
+                Some(p) => p.iter().map(|(l, key)| direct_link_now(&live.bound, key, *l)).collect(),
+                None => direct,
             };
-            let outs = live.router.step(input, now, &mut *self.plat.rng);
-            live.handle_router(outs, now, &mut *self.plat.rng);
+            links.sort_unstable();
+            links.dedup();
+            live.direct_rows.insert(row, (links.clone(), now));
+            for link in links {
+                let outs = live.router.step(RIn::OwnDirect { bundle: b.clone(), ack_secret: ack, link }, now, &mut *self.plat.rng);
+                live.handle_router(outs, now, &mut *self.plat.rng);
+            }
         }
         // diagnostics only: each of these scans every held bundle, so not without tracing
         if nb > 0 && tracing() {
@@ -2247,8 +2307,7 @@ impl Engine {
         if live.direct_rows.is_empty() {
             return;
         }
-        let waiting = |l: &u64| live.lost_bound.get(l).is_some_and(|(_, t)| now < t + REBIND_MS);
-        let due: Vec<i64> = live.direct_rows.iter().filter(|(_, (l, at))| (!live.bound.contains_key(l) && !waiting(l)) || now >= at + STAMP_LATER_MS).map(|(r, _)| *r).collect();
+        let due: Vec<i64> = live.direct_rows.iter().filter(|(_, (l, at))| direct_row_due(l, *at, &live.bound, &live.lost_bound, now)).map(|(r, _)| *r).collect();
         live.lost_bound.retain(|_, (_, t)| now < *t + REBIND_MS);
         let mut jobs = Vec::new();
         for row in due {
@@ -2299,7 +2358,7 @@ impl Engine {
             let Ok(env) = <[u8; ENVELOPE_LEN]>::try_from(env.as_slice()) else { continue };
             let tag0 = match tag0.and_then(|t| <[u8; 8]>::try_from(t.as_slice()).ok()) {
                 Some(t) => Some(t),
-                None => to_acc.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok()).and_then(|a| live.address(&a, to_dev.and_then(|d| <[u8; 16]>::try_from(d.as_slice()).ok()), now)),
+                None => to_acc.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok()).and_then(|a| live.address(&a, to_dev.as_deref().and_then(|d| <[u8; 16]>::try_from(d).ok()), now)),
             };
             let Some(tag0) = tag0 else { continue };
             let ack = ack.and_then(|s| live.store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &s).ok()).and_then(|v| <[u8; 16]>::try_from(v.expose_secret()).ok());
@@ -2310,15 +2369,30 @@ impl Engine {
             if stamp {
                 bindings.insert(row);
             }
-            // the contact, for a row that may go without postage (link bindings never do)
+            // the contact, for a row that may go without postage (link bindings never do), and
+            // the links it goes on: its device's own bound link, or each listed device's for a
+            // chunk to the account tag (issue #1, 7808489675)
             let acc = if stamp { None } else { to_acc.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok()) };
-            let direct = acc.and_then(|a| direct_link_for(&live.bound, &live.lost_bound, &a, now).map(|l| (l, a)));
-            if let Some(d) = direct {
-                live.building_direct.insert(row, d);
+            let to_dev = to_dev.as_deref().and_then(|d| <[u8; 16]>::try_from(d).ok());
+            let me = live.account.device.device_id;
+            let direct: Vec<(u64, DevKey)> = match acc {
+                Some(a) => {
+                    let listed: Vec<[u8; 16]> = live.dev.known.iter().filter(|k| k.account == a && k.device_id != me).map(|k| k.device_id).collect();
+                    direct_links_for(&live.bound, &live.lost_bound, &a, to_dev, &listed, now)
+                        .into_iter()
+                        .filter_map(|l| live.bound.get(&l).copied().or_else(|| live.lost_bound.get(&l).map(|(k, _)| *k)).map(|k| (l, k)))
+                        .collect()
+                }
+                None => Vec::new(),
+            };
+            if !direct.is_empty() {
+                live.building_direct.insert(row, direct.clone());
             }
-            let direct = direct.map(|(l, _)| l);
+            let direct: Vec<u64> = direct.into_iter().map(|(l, _)| l).collect();
+            // the device a row to one device may still go without postage to (the stall fix)
+            let key = acc.zip(to_dev);
             live.building.insert(row);
-            jobs.push((row, env, tag0, ack, expiry, direct, acc));
+            jobs.push((row, env, tag0, ack, expiry, direct, key));
         }
         if jobs.is_empty() {
             return;
@@ -2335,7 +2409,7 @@ impl Engine {
         // the bundles that could not wait came only with their stamp, 20 s on (25-29 s first
         // contacts). The cost is the binding's one mint before the identity goes. Only the order
         // changes: every bundle is checked, and stamped or not, as before.
-        jobs.sort_by_key(|j| (!bindings.contains(&j.0), j.5.is_none()));
+        jobs.sort_by_key(|j| (!bindings.contains(&j.0), j.5.is_empty()));
         // postage is CPU-bound (about 0.3 s per bundle on one core at 22 bits, and random: a
         // geometric number of tries). M4 latency pass (stand-in 2026-12-03; provisional for orch):
         // the burst is minted in outbox order with every core on one bundle at a time, each bundle
@@ -2355,45 +2429,44 @@ impl Engine {
             // fragments are one such burst. Each nonce is still `postage_mint`'s, checked with the
             // `blake3` crate; nothing is minted before the outbox row exists; the burst's helper
             // stream ends when the burst is dropped at the end of this task.
-            let mut jobs: Vec<_> = jobs.into_iter().map(|(row, env, tag0, ack, expiry, direct, acc)| (row, outbound::unstamped(&env, tag0, ack.as_ref(), expiry, &mut rng), direct, acc)).collect();
-            let bound_now = |acc: &Option<[u8; 32]>| acc.and_then(|a| share.lock().ok().and_then(|m| m.get(&a).copied()));
+            let mut jobs: Vec<_> = jobs.into_iter().map(|(row, env, tag0, ack, expiry, direct, key)| (row, outbound::unstamped(&env, tag0, ack.as_ref(), expiry, &mut rng), direct, key)).collect();
+            let bound_now = |key: &Option<DevKey>| key.and_then(|k| share.lock().ok().and_then(|m| m.get(&k).copied()));
             let mut burst = hp_crypto::PostageBurst::new(POSTAGE_BITS_MSG, threads).ok();
             for k in 0..jobs.len() {
-                let (row, b, direct, acc) = (jobs[k].0, jobs[k].1.take(), jobs[k].2, jobs[k].3);
-                // M4 §15.16 (the stall fix): a contact that got a bound link while this job minted
-                // the bundles before this one gets this one without postage, on that link
-                let direct = direct.or_else(|| {
-                    let l = bound_now(&acc);
-                    if l.is_some() {
-                        trace(format_args!("a bundle to be minted goes without postage: its contact has a bound link now"));
-                    }
-                    l
-                });
+                let (row, b, mut direct, key) = (jobs[k].0, jobs[k].1.take(), std::mem::take(&mut jobs[k].2), jobs[k].3);
+                // M4 §15.16 (the stall fix): a contact device that got a bound link while this job
+                // minted the bundles before this one gets this one without postage, on that link
+                if direct.is_empty()
+                    && let Some(l) = bound_now(&key)
+                {
+                    trace(format_args!("a bundle to be minted goes without postage: its contact has a bound link now"));
+                    direct.push(l);
+                }
                 let t = std::time::Instant::now();
-                let out: Vec<(i64, Bundle, Option<u64>)> = b
+                let out: Vec<(i64, Bundle, Vec<u64>)> = b
                     .and_then(|mut b| {
-                        let n = match (direct, burst.as_mut()) {
-                            (None, Some(burst)) => {
+                        let n = match (direct.is_empty(), burst.as_mut()) {
+                            (true, Some(burst)) => {
                                 // the next bundle to be stamped, as far as known now (one that
                                 // goes without postage after all only costs the helper's start)
-                                let next = jobs[k + 1..].iter().find(|j| j.1.is_some() && j.2.is_none() && bound_now(&j.3).is_none()).and_then(|j| j.1.as_ref()).map(|b| *b.bundle_id());
+                                let next = jobs[k + 1..].iter().find(|j| j.1.is_some() && j.2.is_empty() && bound_now(&j.3).is_none()).and_then(|j| j.1.as_ref()).map(|b| *b.bundle_id());
                                 burst.mint(b.bundle_id(), next.as_ref())
                             }
-                            (None, None) => hp_crypto::postage_mint_parallel(b.bundle_id(), POSTAGE_BITS_MSG, threads).ok()?,
-                            (Some(_), _) => hp_crypto::postage_mint_parallel(b.bundle_id(), 0, threads).ok()?,
+                            (true, None) => hp_crypto::postage_mint_parallel(b.bundle_id(), POSTAGE_BITS_MSG, threads).ok()?,
+                            (false, _) => hp_crypto::postage_mint_parallel(b.bundle_id(), 0, threads).ok()?,
                         };
                         b.set_postage_nonce(n);
                         Some(b)
                     })
-                    .map(|b| (row, b, direct))
+                    .map(|b| (row, b, direct.clone()))
                     .into_iter()
                     .collect();
                 // tests only: minting as on the modelled device, a bundle without postage at its
                 // CPU's speed
                 if let Some(c) = sim {
                     let spent = t.elapsed();
-                    let extra = match (direct, out.first()) {
-                        (None, Some((_, b, _))) => c.mint_extra(spent, u64::from_be_bytes(*b.postage_nonce()).saturating_add(1)),
+                    let extra = match (direct.is_empty(), out.first()) {
+                        (true, Some((_, b, _))) => c.mint_extra(spent, u64::from_be_bytes(*b.postage_nonce()).saturating_add(1)),
                         _ => spent.mul_f64((c.slowdown - 1.0).max(0.0)),
                     };
                     std::thread::sleep(extra);
@@ -3063,13 +3136,14 @@ impl Live {
         for (peer, dev, answer, value, arrived) in ins {
             let hit = binding_link(&self.link_bind, answer, &value);
             let mut fresh = false;
+            let key = (peer, dev);
             if let Some(l) = hit
-                && self.bound.insert(l, peer) != Some(peer)
+                && self.bound.insert(l, key) != Some(key)
             {
                 if let Some(n) = self.link_node.get(&l).copied() {
-                    self.node_of.insert(peer, n);
+                    self.node_of.insert(key, n);
                 }
-                changed.push(peer);
+                changed.push(key);
                 fresh = true;
                 // §15.34: the internet node matches the link to this contact device at once
                 self.contact_bound.push((l, peer, dev));
@@ -3080,7 +3154,7 @@ impl Live {
             }
             match (hit, arrived) {
                 (Some(l), _) if fresh || self.in_first_contact(&peer) => self.send_link_binding(&peer, None, l, true, now, rng),
-                (None, Some(a)) if self.wants_rebind(&peer) => self.send_link_binding(&peer, None, a, false, now, rng),
+                (None, Some(a)) if self.wants_rebind(&key) => self.send_link_binding(&peer, None, a, false, now, rng),
                 _ => {}
             }
         }
@@ -3088,8 +3162,13 @@ impl Live {
             self.share_bound();
             let outs = self.router.step(RIn::SetBoundLinks(self.bound.keys().copied().collect()), now, rng);
             self.handle_router(outs, now, rng);
-            for acc in changed {
-                self.repoint(&acc, now, rng);
+            let mut accs = BTreeSet::new();
+            for key in changed {
+                self.repoint(&key, now, rng);
+                if !accs.insert(key.0) {
+                    continue;
+                }
+                let acc = key.0;
                 // M4 §15.16: a joiner whose inviter's binding bound a link has its answer to the
                 // request: the inviter sends bindings only after accepting it, in that session.
                 // The identity goes now, without postage on that link, rather than after the
@@ -3108,19 +3187,19 @@ impl Live {
     /// postage wait on the lost link (M4 §15.16), each other link to the same device (crossing
     /// dials leave a newer one) is offered for binding, and the rows wait up to `REBIND_MS`; with
     /// no such link they are stamped at once.
-    fn rebind(&mut self, acc: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
-        if self.bound.values().any(|a| a == acc) {
-            self.repoint(acc, now, rng);
+    fn rebind(&mut self, key: &DevKey, now: u64, rng: &mut dyn CryptoRng) {
+        if self.bound.values().any(|k| k == key) {
+            self.repoint(key, now, rng);
             return;
         }
-        let node = self.node_of.get(acc).copied();
+        let node = self.node_of.get(key).copied();
         let cands: Vec<u64> = self.link_node.iter().filter(|(_, k)| Some(**k) == node).map(|(l, _)| *l).collect();
-        if cands.is_empty() || !self.wants_rebind(acc) {
-            self.lost_bound.retain(|_, (a, _)| a != acc);
+        if cands.is_empty() || !self.wants_rebind(key) {
+            self.lost_bound.retain(|_, (k, _)| k != key);
             return;
         }
         for l in cands {
-            self.send_link_binding(acc, None, l, false, now, rng);
+            self.send_link_binding(&key.0, None, l, false, now, rng);
         }
     }
 
@@ -3128,10 +3207,10 @@ impl Live {
     /// was lost and that still wants one (`wants_rebind`), its binding is offered.
     fn rebind_to(&mut self, l: u64, now: u64, rng: &mut dyn CryptoRng) {
         let Some(n) = self.link_node.get(&l).copied() else { return };
-        let accs: BTreeSet<[u8; 32]> = self.lost_bound.values().map(|(a, _)| *a).filter(|a| self.node_of.get(a) == Some(&n) && !self.bound.values().any(|b| b == a)).collect();
-        for a in accs {
-            if self.wants_rebind(&a) {
-                self.send_link_binding(&a, None, l, false, now, rng);
+        let keys: BTreeSet<DevKey> = self.lost_bound.values().map(|(k, _)| *k).filter(|k| self.node_of.get(k) == Some(&n) && !self.bound.values().any(|b| b == k)).collect();
+        for k in keys {
+            if self.wants_rebind(&k) {
+                self.send_link_binding(&k.0, None, l, false, now, rng);
             }
         }
     }
@@ -3149,9 +3228,10 @@ impl Live {
     /// lost link while the replacement is awaited (`direct_link_for`). Before, a bound link lost
     /// after the contact was confirmed but before its identity bundles were built was not
     /// replaced from this side, and those bundles were all minted.
-    fn wants_rebind(&self, acc: &[u8; 32]) -> bool {
-        let lost = |l: &u64| self.lost_bound.get(l).is_some_and(|(a, _)| a == acc);
-        self.direct_rows.values().any(|(l, _)| lost(l)) || self.building_direct.values().any(|(l, _)| lost(l)) || self.in_first_contact(acc) || self.unbuilt_to(acc)
+    fn wants_rebind(&self, key: &DevKey) -> bool {
+        let lost = |l: &u64| self.lost_bound.get(l).is_some_and(|(k, _)| k == key);
+        let acc = &key.0;
+        self.direct_rows.values().any(|(ls, _)| ls.iter().any(lost)) || self.building_direct.values().any(|ls| ls.iter().any(|(l, _)| lost(l))) || self.in_first_contact(acc) || self.unbuilt_to(acc)
     }
 
     /// Whether the outbox has rows to `acc` without a bundle yet, other than link bindings (which
@@ -3161,11 +3241,11 @@ impl Live {
         st.query_map([&acc[..]], |r| r.get::<_, Vec<u8>>(0)).map(|it| it.flatten().any(|e| !self.must_stamp.contains(&h16(&e)))).unwrap_or(false)
     }
 
-    /// Publishes `bound` to the build jobs (`bound_share`), by contact.
+    /// Publishes `bound` to the build jobs (`bound_share`), by contact device.
     fn share_bound(&self) {
-        let by_acc: BTreeMap<[u8; 32], u64> = self.bound.iter().map(|(l, a)| (*a, *l)).collect();
+        let by_dev: BTreeMap<DevKey, u64> = self.bound.iter().map(|(l, k)| (*k, *l)).collect();
         if let Ok(mut m) = self.bound_share.lock() {
-            *m = by_acc;
+            *m = by_dev;
         }
     }
 
@@ -3180,15 +3260,15 @@ impl Live {
         hinted_changed
     }
 
-    /// M4 §15.15: `acc` has a bound link: the direct rows of its lost links go on it.
-    fn repoint(&mut self, acc: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
-        let Some(to) = self.bound.iter().find(|(_, a)| *a == acc).map(|(l, _)| *l) else { return };
-        let lost: Vec<u64> = self.lost_bound.iter().filter(|(_, (a, _))| a == acc).map(|(l, _)| *l).collect();
+    /// M4 §15.15: contact device `key` has a bound link: the direct rows of its lost links go on it.
+    fn repoint(&mut self, key: &DevKey, now: u64, rng: &mut dyn CryptoRng) {
+        let Some(to) = self.bound.iter().find(|(_, k)| *k == key).map(|(l, _)| *l) else { return };
+        let lost: Vec<u64> = self.lost_bound.iter().filter(|(_, (k, _))| k == key).map(|(l, _)| *l).collect();
         for from in lost {
             self.lost_bound.remove(&from);
             let mut n = 0;
-            for (l, _) in self.direct_rows.values_mut() {
-                if *l == from {
+            for (ls, _) in self.direct_rows.values_mut() {
+                if let Some(l) = ls.iter_mut().find(|l| **l == from) {
                     *l = to;
                     n += 1;
                 }
@@ -3334,7 +3414,11 @@ impl Live {
                     if let Ok(Envelope::Fragment(f)) = Envelope::decode(&envelope[..]) {
                         self.frag_bundle.insert((f.object_id, f.index), bundle_id);
                     }
-                    let evs = self.dev.deliver(tag, &envelope[..], now, rng);
+                    // M5a §2.5 (orch, 7808670964): a setup held from this bundle counts against the
+                    // share of the account of the bound link it came on; none when no bound link
+                    // brought it (another node's, a mailbox's)
+                    let via = rl.and_then(|l| self.bound.get(&l).map(|k| k.0));
+                    let evs = self.dev.deliver_from(tag, &envelope[..], now, rng, via);
                     self.dirty = true;
                     // answer the router for every delivered bundle (after the commit): consumed
                     // ones with their ack secret (or none: chunks, fragments), failed ones are kept
@@ -4394,17 +4478,20 @@ mod binding_tests {
 
 #[cfg(test)]
 mod direct_link_tests {
-    use super::{direct_link_for, direct_link_now, REBIND_MS};
+    use super::{direct_link_for, direct_link_now, direct_links_for, direct_row_due, DevKey, REBIND_MS, STAMP_LATER_MS};
     use std::collections::{BTreeMap, HashMap};
+
+    const E: [u8; 16] = [0xE; 16];
+    const N: [u8; 16] = [0x4E; 16];
 
     /// The stall of the stand-in's IW comparison (2026-12-09): the inviter's bound link was lost
     /// just before its identity bundles were built. They are built for the lost link while the
     /// replacement is awaited, not minted; after the wait, or with no lost link, they are minted.
     #[test]
     fn rows_built_while_a_lost_bound_link_awaits_its_replacement_go_without_postage() {
-        let (a, b) = ([1u8; 32], [2u8; 32]);
-        let mut bound: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
-        let mut lost: HashMap<u64, ([u8; 32], u64)> = HashMap::new();
+        let (a, b) = (([1u8; 32], E), ([2u8; 32], E));
+        let mut bound: BTreeMap<u64, DevKey> = BTreeMap::new();
+        let mut lost: HashMap<u64, (DevKey, u64)> = HashMap::new();
         // nothing bound, nothing lost: minted
         assert_eq!(direct_link_for(&bound, &lost, &a, 1_000), None);
         // bound: on that link
@@ -4423,13 +4510,13 @@ mod direct_link_tests {
         bound.insert(11, a);
         assert_eq!(direct_link_for(&bound, &lost, &a, 1_000), Some(11));
         // another contact's links never count
-        assert_eq!(direct_link_for(&bound, &lost, &[3u8; 32], 1_000), None);
+        assert_eq!(direct_link_for(&bound, &lost, &([3u8; 32], E), 1_000), None);
     }
 
     #[test]
     fn a_bundle_built_for_a_lost_bound_link_goes_to_the_contacts_other_bound_link() {
-        let (a, b) = ([1u8; 32], [2u8; 32]);
-        let mut bound: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
+        let (a, b) = (([1u8; 32], E), ([2u8; 32], E));
+        let mut bound: BTreeMap<u64, DevKey> = BTreeMap::new();
         bound.insert(7, a);
         // still bound: unchanged
         assert_eq!(direct_link_now(&bound, &a, 7), 7);
@@ -4441,6 +4528,81 @@ mod direct_link_tests {
         bound.insert(12, a);
         bound.insert(11, a);
         assert_eq!(direct_link_now(&bound, &a, 7), 11);
+    }
+
+    /// Issue #1, 7808478619 point 3 (orch, 7808489675): with a link bound to contact A's device E
+    /// and another to A's device N, each device's rows go without postage on that device's own
+    /// link. Before, the links were kept per account: N's row went on E's link, E refused it, and
+    /// N's copy waited `STAMP_LATER_MS` (20 s) for its postage.
+    #[test]
+    fn a_two_device_contacts_rows_each_go_on_their_own_devices_bound_link() {
+        let a = [1u8; 32];
+        let mut bound: BTreeMap<u64, DevKey> = BTreeMap::new();
+        let lost: HashMap<u64, (DevKey, u64)> = HashMap::new();
+        bound.insert(7, (a, E));
+        bound.insert(8, (a, N));
+        assert_eq!(direct_links_for(&bound, &lost, &a, Some(E), &[E, N], 1_000), vec![7]);
+        assert_eq!(direct_links_for(&bound, &lost, &a, Some(N), &[E, N], 1_000), vec![8]);
+        // only E's link is up: N's row is stamped at once, never sent on E's link
+        bound.remove(&8);
+        assert_eq!(direct_links_for(&bound, &lost, &a, Some(N), &[E, N], 1_000), Vec::<u64>::new());
+        assert_eq!(direct_links_for(&bound, &lost, &a, Some(E), &[E, N], 1_000), vec![7]);
+        // N's replacement link takes N's rows only
+        bound.insert(9, (a, N));
+        assert_eq!(direct_link_now(&bound, &(a, N), 8), 9);
+        assert_eq!(direct_link_now(&bound, &(a, E), 8), 7, "a lost link of N's never goes to E's");
+    }
+
+    /// Content chunks go to the account tag: on each bound link of the account's listed devices,
+    /// or, when a listed device has no bound link, stamped at once (one bundle reaches them all).
+    #[test]
+    fn chunks_go_on_each_bound_link_of_the_account_or_are_stamped_at_once() {
+        let a = [1u8; 32];
+        let mut bound: BTreeMap<u64, DevKey> = BTreeMap::new();
+        let mut lost: HashMap<u64, (DevKey, u64)> = HashMap::new();
+        bound.insert(7, (a, E));
+        bound.insert(8, (a, N));
+        bound.insert(3, ([2u8; 32], E));
+        assert_eq!(direct_links_for(&bound, &lost, &a, None, &[E, N], 1_000), vec![7, 8]);
+        // a third listed device with no bound link: stamped at once
+        assert_eq!(direct_links_for(&bound, &lost, &a, None, &[E, N, [0x33; 16]], 1_000), Vec::<u64>::new());
+        // no listed device: stamped
+        assert_eq!(direct_links_for(&bound, &lost, &a, None, &[], 1_000), Vec::<u64>::new());
+        // N's link went down just now: built for it while its replacement is awaited
+        bound.remove(&8);
+        lost.insert(8, ((a, N), 1_000));
+        assert_eq!(direct_links_for(&bound, &lost, &a, None, &[E, N], 1_500), vec![7, 8]);
+        assert_eq!(direct_links_for(&bound, &lost, &a, None, &[E, N], 1_000 + REBIND_MS), Vec::<u64>::new());
+    }
+
+    /// Orch's ruling 3 (7808337845; 7808489675): an own device's rows on a live link bound to
+    /// that own device go without postage, as a contact's do; chunks to the own account tag too.
+    #[test]
+    fn an_own_devices_rows_go_without_postage_on_its_bound_link() {
+        let own = [9u8; 32];
+        let mut bound: BTreeMap<u64, DevKey> = BTreeMap::new();
+        let lost: HashMap<u64, (DevKey, u64)> = HashMap::new();
+        bound.insert(4, (own, N));
+        assert_eq!(direct_links_for(&bound, &lost, &own, Some(N), &[N], 1_000), vec![4]);
+        assert_eq!(direct_links_for(&bound, &lost, &own, None, &[N], 1_000), vec![4]);
+        assert_eq!(direct_links_for(&bound, &lost, &own, Some(E), &[N, E], 1_000), Vec::<u64>::new());
+    }
+
+    /// A row sent without postage is stamped when one of its links is lost for good (its device
+    /// then needs the stamped copy) or after `STAMP_LATER_MS`; not while a lost link waits.
+    #[test]
+    fn a_row_on_several_links_is_stamped_when_one_is_lost_for_good() {
+        let a = [1u8; 32];
+        let mut bound: BTreeMap<u64, DevKey> = BTreeMap::new();
+        let mut lost: HashMap<u64, (DevKey, u64)> = HashMap::new();
+        bound.insert(7, (a, E));
+        bound.insert(8, (a, N));
+        assert!(!direct_row_due(&[7, 8], 1_000, &bound, &lost, 2_000));
+        assert!(direct_row_due(&[7, 8], 1_000, &bound, &lost, 1_000 + STAMP_LATER_MS));
+        bound.remove(&8);
+        lost.insert(8, ((a, N), 2_000));
+        assert!(!direct_row_due(&[7, 8], 1_000, &bound, &lost, 2_000 + REBIND_MS - 1), "waits for N's replacement");
+        assert!(direct_row_due(&[7, 8], 1_000, &bound, &lost, 2_000 + REBIND_MS));
     }
 }
 

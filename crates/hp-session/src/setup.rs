@@ -218,6 +218,24 @@ pub trait SetupKeysB {
 
 /// Runs M1b §3.4.
 pub fn respond(setup: &[u8], keys: &dyn SetupKeysB, psk: Option<&SecretBytes<32>>, now_ms: u64, rng: &mut dyn CryptoRng, tr: &mut dyn Trace) -> Result<Opened, SessionError> {
+    respond_or_claim(setup, keys, psk, now_ms, rng, tr)?.map_err(|_| SessionError::UnknownInitiator)
+}
+
+/// An opened setup, or the `(account, device)` that an unknown initiator's identity block claims.
+pub(crate) type OpenedOrClaim = Result<Opened, ([u8; 32], [u8; 16])>;
+
+/// As [`respond`], but a contact-mode setup whose initiator device `keys` does not know gives
+/// `Ok(Err((account, device)))`, the device its identity block claims (M5a §2.5: the caller may
+/// hold it). Only `K1` is derived to read that block, as for the refusal; it is wiped here, and no
+/// session key is derived and nothing is recorded in `tr`.
+pub(crate) fn respond_or_claim(
+    setup: &[u8],
+    keys: &dyn SetupKeysB,
+    psk: Option<&SecretBytes<32>>,
+    now_ms: u64,
+    rng: &mut dyn CryptoRng,
+    tr: &mut dyn Trace,
+) -> Result<OpenedOrClaim, SessionError> {
     let m = SetupMessage::decode(setup).map_err(|_| SessionError::Malformed)?;
     let psk_b: &[u8] = match (m.mode, psk) {
         (SetupMode::Invite, Some(p)) => p.expose_secret(),
@@ -238,7 +256,7 @@ pub fn respond(setup: &[u8], keys: &dyn SetupKeysB, psk: Option<&SecretBytes<32>
             let mut d = [0u8; 16];
             a.copy_from_slice(i.get(..32).ok_or(SessionError::BadIdentityBlock)?);
             d.copy_from_slice(i.get(32..48).ok_or(SessionError::BadIdentityBlock)?);
-            let dik = keys.initiator_dik(&a, &d).ok_or(SessionError::UnknownInitiator)?;
+            let Some(dik) = keys.initiator_dik(&a, &d) else { return Ok(Err((a, d))) };
             (Some(a), d, dik, None)
         }
         SetupMode::Invite => {
@@ -287,5 +305,5 @@ pub fn respond(setup: &[u8], keys: &dyn SetupKeysB, psk: Option<&SecretBytes<32>
     let (kind, h, hk) = sess.open_header(&f).ok_or(SessionError::KeyConfirmationFailed)?;
     let (sess, dm) = sess.decrypt(&f, kind, &h, &hk, now_ms, rng, tr).map_err(|_| SessionError::KeyConfirmationFailed)?;
     debug_assert_eq!(m.f.len(), ENVELOPE_LEN);
-    Ok(Opened { session: sess, mode: m.mode, initiator_account: account, initiator_device: device, initiator_dik: Box::new(*dik_a.as_bytes()), body, first_dm: dm, setup_secret: s })
+    Ok(Ok(Opened { session: sess, mode: m.mode, initiator_account: account, initiator_device: device, initiator_dik: Box::new(*dik_a.as_bytes()), body, first_dm: dm, setup_secret: s }))
 }
