@@ -1,0 +1,468 @@
+//! The owner E and its mailbox M as two engines with real stores and sessions, without sockets:
+//! the test plays the links.
+
+use super::*;
+use crate::backup_send::{Object, WINDOW};
+use crate::power::SimulatedPower;
+use hp_crypto::test_rng::TestRng;
+use hp_identity::backup::week_of;
+use hp_link::LinkKind;
+use hp_platform::{InMemoryVault, NoAuth};
+use hp_wire::backup::BackupPiece;
+use hp_wire::consts::{BACKUP_PIECES_MAX, BACKUP_PIECE_DATA_MAX};
+use hp_wire::sync::{MailboxAsk, MailboxBackup, MailboxBackupHeld, MailboxBackupRetag};
+use hp_wire::SecretKey32;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const T0: u64 = 1_800_000_000_000;
+const HOUR: u64 = 3_600_000;
+
+#[derive(Clone)]
+struct At(Arc<AtomicU64>);
+impl Clock for At {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+struct Node {
+    e: Engine,
+    _rt: tokio::runtime::Runtime,
+    dir: PathBuf,
+    ev: mpsc::UnboundedSender<Event>,
+    _evr: mpsc::UnboundedReceiver<Event>,
+    node: [u8; 32],
+}
+
+/// E, M and the clock of both.
+struct Pair {
+    e: Node,
+    m: Node,
+    clock: At,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Node {
+    fn live(&mut self) -> &mut Live {
+        self.e.live.as_mut().unwrap()
+    }
+    fn key(&mut self) -> DevKey {
+        let a = &self.live().account;
+        (a.account_id, a.device.device_id)
+    }
+    fn up(&mut self, id: u64, peer: [u8; 32], kind: LinkKind) {
+        let now = self.e.now();
+        self.e.link(LinkEvent::Up { id, peer, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind }, now);
+    }
+    fn down(&mut self, id: u64) {
+        let now = self.e.now();
+        self.e.link(LinkEvent::Down { id, reason: None }, now);
+    }
+    /// What this iteration's commit releases as `Flow` frames: (link, frame, a backup's).
+    fn frames(&mut self) -> Vec<(u64, Vec<u8>, bool)> {
+        let live = self.live();
+        let low = live.backups.frames.iter().cloned().map(|(l, f)| (l, f, true));
+        live.sync_frames.iter().cloned().map(|(l, f)| (l, f, false)).chain(low).collect()
+    }
+    /// The bundles' envelopes of this iteration (outbox rows to be).
+    fn rows(&mut self) -> Vec<Vec<u8>> {
+        self.live().out.iter().map(|r| r.envelope.to_vec()).collect()
+    }
+    /// An envelope as a bundle would bring it.
+    fn bundle(&mut self, env: &[u8]) {
+        let now = self.e.now();
+        let ev = self.ev.clone();
+        let live = self.e.live.as_mut().unwrap();
+        live.next_tag += 1;
+        let evs = live.dev.deliver(live.next_tag, env, now, &mut *self.e.plat.rng);
+        live.dirty = true;
+        live.session_events(evs, &ev, now);
+    }
+    fn pieces_held(&mut self) -> usize {
+        self.live().store.relay().items(BucketKind::Recovery).unwrap().len()
+    }
+}
+
+fn start(name: &str, dir: &std::path::Path, vault: InMemoryVault, clock: &At, seed: u64, node: u8) -> Node {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let (me, _) = mpsc::unbounded_channel();
+    let (ev, evr) = mpsc::unbounded_channel();
+    let mut cfg = Config::new(dir.to_path_buf());
+    cfg.discovery = false;
+    let plat = Platform {
+        vault: Box::new(vault),
+        auth: Box::new(NoAuth),
+        power: Arc::new(SimulatedPower::full()),
+        lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+        clock: Arc::new(clock.clone()),
+        rng: Box::new(TestRng::seeded(seed)),
+        net: Arc::new(crate::preview::OsNet),
+        internet: Arc::new(hp_net::node::ProductionNet),
+    };
+    let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev.clone());
+    e.open_existing().unwrap_or_else(|x| panic!("{name}: {x}"));
+    Node { e, _rt: rt, dir: dir.to_path_buf(), ev, _evr: evr, node: [node; 32] }
+}
+
+/// E and M are contacts with a session both ways; M is E's active mailbox in slot 0 and serves it.
+fn pair(name: &str, seed: u64) -> Pair {
+    let clock = At(Arc::new(AtomicU64::new(T0)));
+    let mut rng = TestRng::seeded(seed);
+    let mut made = ["e", "m"].map(|x| {
+        let dir = std::env::temp_dir().join(format!("hp-node-bk-{name}-{x}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut vault = InMemoryVault::new(&mut rng);
+        let (s, a) = Account::create(&dir, &mut vault, &mut NoAuth, &mut rng, T0, x).unwrap();
+        (dir, vault, s, a)
+    });
+    // each knows the other's address key set, manifest and prekey record
+    for (i, j) in [(0, 1), (1, 0)] {
+        let (id, set, man, rec) = {
+            let (_, _, s, a) = &made[j];
+            (a.account_id, account::own_aks(s, a).unwrap(), account::load_manifest(s, &a.account_id).unwrap().unwrap().1, account::own_prekey_record(s).unwrap())
+        };
+        let s = &mut made[i].2;
+        account::add_contact(s, &id, "C", &set, T0, &mut rng).unwrap();
+        account::accept_manifest(s, &man, Some(&id), T0).unwrap();
+        account::accept_prekey(s, &id, &rec, T0).unwrap();
+    }
+    let [(de, ve, se, _), (dm, vm, sm, _)] = made;
+    drop((se, sm));
+    let mut p = Pair { e: start("e", &de, ve, &clock, seed + 1, 0xE1), m: start("m", &dm, vm, &clock, seed + 2, 0xA1), clock };
+    let (ek, mk) = (p.e.key(), p.m.key());
+    p.e.e.refresh_contacts();
+    p.m.e.refresh_contacts();
+    // the session: E's setup, and M's answer in it
+    let live = p.e.e.live.as_mut().unwrap();
+    let k = live.dev.known.iter().find(|k| k.account == mk.0).unwrap().clone();
+    let evs = live.dev.setup(&k, None, T0, &mut *p.e.e.plat.rng).unwrap();
+    live.emit_rows(&mk.0, evs);
+    p.settle();
+    let live = p.m.e.live.as_mut().unwrap();
+    live.send_quiet(&ek.0, ctype::MAILBOX_RELEASE, vec![4], T0, &mut *p.m.e.plat.rng);
+    p.settle();
+    // M is E's mailbox, both ways
+    let live = p.e.e.live.as_mut().unwrap();
+    account::apply_mailbox_plan(&mut live.store, &hp_identity::mailbox::plan(&[], &[mk.0]), T0, &mut *p.e.e.plat.rng).unwrap();
+    live.store.conn().execute("UPDATE mailbox_own SET state = 2", []).unwrap();
+    let ask = MailboxAsk { slot: 0, key: SecretKey32::from_bytes([5; 32]), quota: 100 << 20 }.encode().unwrap().to_vec();
+    let ev = p.m.ev.clone();
+    let live = p.m.e.live.as_mut().unwrap();
+    live.identity_op(IdOp::Mailbox(ek.0, ctype::MAILBOX_ASK, T0, zeroize::Zeroizing::new(ask)), T0, &mut *p.m.e.plat.rng, &ev);
+    p.settle();
+    assert_eq!(hp_identity::mailbox_store::serving_quota(p.m.live().store.conn(), &ek.0).unwrap(), Some(100 << 20));
+    p
+}
+
+impl Pair {
+    fn mbox(&mut self) -> account::OwnMailbox {
+        account::current_mailboxes(&self.e.live().store).unwrap()[0]
+    }
+    /// Link `id` comes up between them, and each has bound it (as after a binding both ways).
+    fn link(&mut self, id: u64) {
+        let (en, mn, ek, mk) = (self.e.node, self.m.node, self.e.key(), self.m.key());
+        self.e.up(id, mn, LinkKind::Internet);
+        self.m.up(id, en, LinkKind::Internet);
+        self.e.live().bound.insert(id, mk);
+        self.m.live().bound.insert(id, ek);
+    }
+    fn unlink(&mut self, id: u64) {
+        self.e.down(id);
+        self.m.down(id);
+    }
+    /// The bundles of both sides, delivered, until none is left.
+    fn settle(&mut self) {
+        for _ in 0..20 {
+            let (a, b) = (self.e.rows(), self.m.rows());
+            self.e.e.commit_and_release();
+            self.m.e.commit_and_release();
+            // a commit can queue more (a binding's answer)
+            if a.is_empty() && b.is_empty() && self.e.rows().is_empty() && self.m.rows().is_empty() {
+                return;
+            }
+            a.iter().for_each(|x| self.m.bundle(x));
+            b.iter().for_each(|x| self.e.bundle(x));
+        }
+        panic!("never settles");
+    }
+    /// One round of link `id`: each side's commit releases its frames and the other side gets
+    /// them; then E hears that its backup frames have gone. How many of E's frames were a backup's.
+    fn round(&mut self, id: u64) -> usize {
+        let (fe, fm) = (self.e.frames(), self.m.frames());
+        self.e.e.commit_and_release();
+        self.m.e.commit_and_release();
+        let now = self.clock.now_ms();
+        let mut n = 0;
+        for (from_e, frames) in [(true, fe), (false, fm)] {
+            let to = if from_e { &mut self.m } else { &mut self.e };
+            for (l, pt, backup) in frames {
+                assert_eq!(l, id, "on this link only");
+                n += usize::from(backup);
+                assert!(from_e || !backup);
+                to.e.link(LinkEvent::Frame { id, plain: Box::new(pt.try_into().unwrap()) }, now);
+            }
+        }
+        if n > 0 {
+            self.e.e.link(LinkEvent::LowSent { id }, now);
+        }
+        n
+    }
+    /// Rounds until nothing moves; the number of E's backup frames.
+    fn run(&mut self, id: u64) -> usize {
+        let mut n = 0;
+        for _ in 0..200 {
+            let k = self.round(id);
+            n += k;
+            if k == 0 && self.e.frames().is_empty() && self.m.frames().is_empty() && !self.m.live().dirty && !self.e.live().dirty {
+                return n;
+            }
+        }
+        panic!("never ends");
+    }
+    fn send(&mut self, sent_ms: u64, objects: &[Object]) -> Result<(), MailboxSendError> {
+        let (m, now) = (self.mbox(), self.clock.now_ms());
+        let live = self.e.e.live.as_mut().unwrap();
+        live.send_to_mailbox(&m, sent_ms, objects, now, &mut *self.e.e.plat.rng)
+    }
+    fn route(&mut self) -> Option<u64> {
+        let m = self.mbox();
+        self.e.live().backup_route(&m)
+    }
+    /// What E last heard that M holds.
+    fn heard(&mut self) -> Option<MailboxBackupHeld> {
+        let m = self.m.key().0;
+        self.e.live().backup_held.get(&m).copied()
+    }
+    fn outbox(&mut self) -> i64 {
+        self.e.live().store.conn().query_row("SELECT count(*) FROM outbox", [], |r| r.get(0)).unwrap()
+    }
+}
+
+fn tag(week: u32, i: u8) -> [u8; 8] {
+    let mut t = [i; 8];
+    t[..4].copy_from_slice(&week.to_be_bytes());
+    t
+}
+
+/// A whole post of `n` pieces under `week`'s tags.
+fn post(week: u32, b: u8, n: usize) -> Vec<Object> {
+    let ps = BackupPiece::split(&vec![b; (n - 1) * BACKUP_PIECE_DATA_MAX + 10]).unwrap();
+    ps.into_iter().enumerate().map(|(i, piece)| (ctype::MAILBOX_BACKUP, MailboxBackup { week, piece_tag: tag(week, i as u8), piece }.encode().unwrap())).collect()
+}
+
+fn retag(from_week: u32, to_week: u32, n: u8) -> Vec<Object> {
+    vec![(ctype::MAILBOX_BACKUP_RETAG, MailboxBackupRetag { from_week, to_week, piece_tags: (0..n).map(|i| tag(to_week, i)).collect() }.encode().unwrap())]
+}
+
+fn held(week: u32, post_ms: u64, count: u8) -> Option<MailboxBackupHeld> {
+    Some(MailboxBackupHeld { week, post_ms, count })
+}
+
+/// Orch's A and B (7938602668, 7945543850): a post goes as `Flow` frames on the live bound link,
+/// never as bundles, and the mailbox answers once it holds the whole of it; so does a retag.
+#[test]
+fn a_post_goes_over_the_live_link_and_the_mailbox_says_what_it_holds() {
+    let mut p = pair("post", 301);
+    let wk = week_of(T0);
+    assert_eq!(p.route(), None);
+    assert_eq!(p.send(T0, &post(wk, 1, 7)), Err(MailboxSendError::NoLink), "no bundle instead");
+    assert!(p.e.rows().is_empty() && p.e.frames().is_empty());
+    p.link(7);
+    assert_eq!(p.route(), Some(7));
+    let rows = p.outbox();
+    p.send(T0, &post(wk, 1, 7)).unwrap();
+    assert!(p.e.rows().is_empty(), "never an outbox row");
+    let n = p.run(7);
+    // a piece of 7 200 B: 20 chunks and the message that names them; the last piece is small
+    assert_eq!(n, 6 * 21 + 1);
+    assert_eq!(p.outbox(), rows);
+    assert_eq!((p.heard(), p.m.pieces_held()), (held(wk, T0, 7), 7));
+    let p0 = p.m.live().store.relay().piece_by_tag(&tag(wk, 0), T0).unwrap().unwrap();
+    assert_eq!(BackupPiece::decode(&p0).unwrap().data, vec![1; BACKUP_PIECE_DATA_MAX]);
+    // the next week's retag, by the post's own time
+    p.clock.0.store(T0 + 7 * 24 * HOUR, Ordering::Relaxed);
+    p.send(T0, &retag(wk, wk + 1, 7)).unwrap();
+    assert!(p.run(7) > 0);
+    assert_eq!((p.heard(), p.m.pieces_held()), (held(wk + 1, T0, 7), 7));
+    // one for a post that M does not hold: the answer names the one it does
+    p.send(T0 + 1, &retag(wk + 1, wk + 2, 7)).unwrap();
+    p.run(7);
+    assert_eq!(p.heard(), held(wk + 1, T0, 7));
+    assert_eq!(p.outbox(), rows, "the answers were no bundles either");
+}
+
+/// A link that drops takes the unsent rest with it, the mailbox keeps what it held whole, and the
+/// post goes again on the next link (`backup_route` names another).
+#[test]
+fn a_link_that_drops_leaves_the_held_set_and_the_post_goes_again_on_the_next() {
+    let mut p = pair("drop", 311);
+    let (wk, to) = (week_of(T0), p.m.key());
+    p.link(7);
+    p.send(T0, &post(wk, 1, 3)).unwrap();
+    p.run(7);
+    let have = held(wk, T0, 3);
+    assert_eq!(p.heard(), have);
+    let new = post(wk, 2, 12);
+    p.send(T0 + HOUR, &new).unwrap();
+    p.round(7);
+    assert_eq!(p.e.live().backups.waiting(&to), 12 - WINDOW, "the second window is sealed, not committed");
+    // both ends lose the link in the middle of it
+    p.unlink(7);
+    assert_eq!((p.route(), p.e.live().backups.waiting(&to), p.e.frames().len()), (None, 0, 0));
+    p.settle();
+    assert_eq!((p.heard(), p.m.pieces_held()), (have, 3));
+    assert!(p.m.live().keeper.is_empty(), "the unfinished post went with its link");
+    p.link(8);
+    assert_eq!(p.route(), Some(8));
+    p.send(T0 + HOUR, &new).unwrap();
+    p.run(8);
+    assert_eq!((p.heard(), p.m.pieces_held()), (held(wk, T0 + HOUR, 12), 12));
+}
+
+/// Pieces are sealed a window at a time, the next when the last has left; a newer post takes the
+/// place of what still waits; the same one handed over again on the same link is not sent twice.
+#[test]
+fn pieces_wait_for_the_link_and_a_newer_post_overtakes() {
+    let mut p = pair("window", 321);
+    let (wk, to) = (week_of(T0), p.m.key());
+    p.link(7);
+    p.send(T0, &post(wk, 1, BACKUP_PIECES_MAX)).unwrap();
+    assert_eq!(p.e.frames().len(), WINDOW * 21, "one window");
+    p.e.e.commit_and_release();
+    p.e.e.commit_and_release();
+    assert!(p.e.frames().is_empty(), "no more until the link says the frames have gone");
+    p.send(T0, &post(wk, 1, BACKUP_PIECES_MAX)).unwrap();
+    assert_eq!(p.e.live().backups.waiting(&to), BACKUP_PIECES_MAX - WINDOW, "not started again");
+    p.send(T0 + HOUR, &post(wk, 2, 2)).unwrap();
+    assert!(p.e.frames().is_empty(), "the older post's frames are still on the link");
+    let now = p.clock.now_ms();
+    p.e.e.link(LinkEvent::LowSent { id: 7 }, now);
+    assert_eq!(p.run(7), 21 + 1, "only the newer post");
+    assert_eq!((p.heard(), p.m.pieces_held()), (held(wk, T0 + HOUR, 2), 2));
+    // nothing goes when nothing is new
+    p.send(T0 + HOUR, &post(wk, 2, 2)).unwrap();
+    assert_eq!(p.run(7), 0);
+}
+
+/// The largest backup: whole at the mailbox, with no chunk of it left behind there.
+#[test]
+fn the_largest_backup_arrives_whole() {
+    let mut p = pair("largest", 331);
+    let wk = week_of(T0);
+    p.link(7);
+    p.send(T0, &post(wk, 1, BACKUP_PIECES_MAX)).unwrap();
+    assert_eq!(p.run(7), (BACKUP_PIECES_MAX - 1) * 21 + 1);
+    assert_eq!((p.heard(), p.m.pieces_held()), (held(wk, T0, BACKUP_PIECES_MAX as u8), BACKUP_PIECES_MAX));
+}
+
+/// A refused post is answered too, over the link; after the duty ended nothing is taken.
+#[test]
+fn a_refused_post_is_answered_over_the_link() {
+    let mut p = pair("refused", 341);
+    let (wk, ek) = (week_of(T0), p.e.key().0);
+    p.link(7);
+    p.send(T0 + 5, &post(wk, 1, 2)).unwrap();
+    p.run(7);
+    p.send(T0 + 4, &post(wk, 2, 3)).unwrap();
+    p.run(7);
+    assert_eq!((p.heard(), p.m.pieces_held()), (held(wk, T0 + 5, 2), 2), "an older post");
+    p.m.live().store.conn().execute("UPDATE mailbox_duty SET state = 2 WHERE owner = ?1", [&ek[..]]).unwrap();
+    p.send(T0 + 6, &post(wk, 3, 3)).unwrap();
+    p.run(7);
+    assert_eq!((p.heard(), p.m.pieces_held()), (held(wk, T0 + 5, 2), 2), "not served any more");
+}
+
+/// A commit that fails sends nothing; the same pieces go with the next one.
+#[test]
+fn pieces_whose_commit_failed_go_with_the_next() {
+    let mut p = pair("commit", 351);
+    let (wk, to) = (week_of(T0), p.m.key());
+    p.link(7);
+    p.send(T0, &post(wk, 1, 6)).unwrap();
+    p.e.live().store.conn().execute_batch("PRAGMA query_only = 1").unwrap();
+    p.e.e.commit_and_release();
+    p.e.live().store.conn().execute_batch("PRAGMA query_only = 0").unwrap();
+    assert!(p.e.frames().is_empty() && p.e.live().low_frames.is_empty(), "nothing leaves");
+    assert_eq!(p.e.live().backups.waiting(&to), 6);
+    p.e.e.tick(T0);
+    p.run(7);
+    assert_eq!(p.heard(), held(wk, T0, 6));
+}
+
+/// Backup objects are taken from a live link only, and an answer only from an active mailbox.
+#[test]
+fn no_piece_is_taken_from_a_bundle_and_no_answer_from_anyone_but_a_mailbox() {
+    let mut p = pair("only", 361);
+    let (wk, ek, mk) = (week_of(T0), p.e.key(), p.m.key());
+    let live = p.e.e.live.as_mut().unwrap();
+    for (ct, payload) in post(wk, 1, 1).into_iter().chain(retag(wk, wk + 1, 1)) {
+        live.send_quiet(&mk.0, ct, payload, T0, &mut *p.e.e.plat.rng);
+    }
+    p.settle();
+    assert_eq!((p.heard(), p.m.pieces_held()), (None, 0));
+    let lie = MailboxBackupHeld { week: wk, post_ms: T0, count: 1 };
+    let say = |p: &mut Pair| {
+        let live = p.m.e.live.as_mut().unwrap();
+        live.send_quiet(&ek.0, ctype::MAILBOX_BACKUP_HELD, lie.encode().unwrap(), T0, &mut *p.m.e.plat.rng);
+        p.settle();
+    };
+    p.e.live().store.conn().execute("UPDATE mailbox_own SET state = 1", []).unwrap();
+    say(&mut p);
+    assert_eq!(p.heard(), None, "asked, not active");
+    assert_eq!(p.send(T0, &post(wk, 1, 1)), Err(MailboxSendError::NotAllowed));
+    p.e.live().store.conn().execute("UPDATE mailbox_own SET state = 2", []).unwrap();
+    say(&mut p);
+    assert_eq!(p.heard(), Some(lie), "an active one's answer counts, also as a message");
+    // the owner is no mailbox of the mailbox's
+    let live = p.e.e.live.as_mut().unwrap();
+    live.send_quiet(&mk.0, ctype::MAILBOX_BACKUP_HELD, lie.encode().unwrap(), T0, &mut *p.e.e.plat.rng);
+    p.settle();
+    assert!(p.m.live().backup_held.is_empty());
+}
+
+/// Orch's rulings 7797045695 (b) and 7969634348 (1, 2): the owner offers a direct internet link to
+/// its mailbox for binding, once, in the session with that device; both ends then have it bound
+/// and a post can go. Never a LAN link, never one to another contact, never a second offer.
+#[test]
+fn a_mailboxs_internet_link_is_bound_once_and_a_lan_link_never() {
+    let mut p = pair("bind", 371);
+    let (wk, en, mn, ek, mk) = (week_of(T0), p.e.node, p.m.node, p.e.key(), p.m.key());
+    let found = |p: &mut Pair| {
+        let c = hp_net::node::ContactEndpoint { account: mk.0, device_id: mk.1, node_key: mn, addr: "192.0.2.9:4000".parse().unwrap() };
+        p.e.e.input(EngineInput::Net(hp_net::node::NetEvent::ContactEndpoint(c)));
+    };
+    let second = |p: &mut Pair| {
+        let t = p.clock.0.fetch_add(1_000, Ordering::Relaxed) + 1_000;
+        p.e.live().bind_mailbox_links(t, &mut TestRng::seeded(9));
+        p.e.rows().len()
+    };
+    // a LAN link to the same node, and no link at all
+    found(&mut p);
+    assert_eq!(second(&mut p), 0);
+    p.e.up(5, mn, LinkKind::Lan);
+    p.m.up(5, en, LinkKind::Lan);
+    assert_eq!(second(&mut p), 0, "a LAN link stays unbound");
+    p.e.up(6, mn, LinkKind::Internet);
+    p.m.up(6, en, LinkKind::Internet);
+    p.e.live().store.conn().execute("UPDATE mailbox_own SET state = 1", []).unwrap();
+    assert_eq!(second(&mut p), 0, "not a mailbox (yet)");
+    p.e.live().store.conn().execute("UPDATE mailbox_own SET state = 2", []).unwrap();
+    assert_eq!(second(&mut p), 1, "one envelope, to the device at the other end");
+    let offer = p.e.rows();
+    p.e.e.commit_and_release();
+    assert_eq!(second(&mut p), 0, "once per link");
+    offer.iter().for_each(|x| p.m.bundle(x));
+    p.settle();
+    assert_eq!((p.e.live().bound.get(&6), p.m.live().bound.get(&6)), (Some(&mk), Some(&ek)));
+    assert!(!p.e.live().bound.contains_key(&5) && !p.m.live().bound.contains_key(&5));
+    assert_eq!(p.route(), Some(6));
+    let now = p.clock.now_ms();
+    p.send(now, &post(wk, 1, 2)).unwrap();
+    p.run(6);
+    assert_eq!(p.heard(), held(wk, now, 2));
+}

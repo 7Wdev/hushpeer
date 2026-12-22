@@ -1,0 +1,246 @@
+//! M5a §6.1 (step 6e, B), the mailbox's side of the backup: the pieces of a post put together
+//! until all of them are here, what then becomes of them, and the answer (`MailboxBackupHeld`).
+//!
+//! **A post comes over one live link** (`backup_send`), whole: when the link goes down, the owner's
+//! device starts again on the next one. So an unfinished post is kept in memory only, one per
+//! link, and goes with its link. What the mailbox holds is never a mixture of two posts: a whole
+//! set takes the place of the held one in one step ([`Sets::store_set`]).
+//!
+//! **Every whole post and every retag gets an answer,** a refused one too: it names the set the
+//! mailbox holds after it. Without it, a refused post would come again on every link. So the
+//! pieces of a post that will be refused are counted too, but not kept. Refused are:
+//! - a post of an account this device does not serve (any more);
+//! - one not newer than the held set by (week, the post's time, the posting device);
+//! - one more than a week ahead of this device's clock, by its week or its time: a device whose
+//!   clock runs fast must not shut out the owner's others;
+//! - one whose hold has ended already, or that is over the owner's quota or the store's cap;
+//! - one that comes while [`UNFINISHED_MAX`] others are being put together (offered again later).
+//!
+//! A retag moves the held set only if it names that very post (by its time; another own device may
+//! have made it): an older set moved to a newer week would shut out a newer post that comes late.
+//!
+//! Nothing here logs.
+
+use std::collections::BTreeMap;
+
+use hp_identity::backup::week_of;
+use hp_store::{PieceOutcome, Store, StoreError};
+use hp_wire::backup::BackupPiece;
+use hp_wire::consts::RECOVERY_BACKUP_HOLD;
+use hp_wire::sync::{MailboxBackup, MailboxBackupHeld, MailboxBackupRetag};
+
+type Acc = [u8; 32];
+type Dev = [u8; 16];
+/// A piece as the mailbox files it: its tag, and the encoded `BackupPiece`.
+type Piece = ([u8; 8], Vec<u8>);
+
+/// Posts put together at once on this device, at most about 4 MiB (node-local; orch, 7969634348).
+pub(crate) const UNFINISHED_MAX: usize = 8;
+
+const WEEK_MS: u64 = 7 * 86_400_000;
+
+/// Until when a set under `week`'s tags is held: `RECOVERY_BACKUP_HOLD` after the week ends
+/// (`week_of`: weeks start on Mondays, the epoch was a Thursday).
+fn hold_until(week: u32) -> u64 {
+    ((u64::from(week) + 1) * WEEK_MS).saturating_sub(3 * 86_400_000).saturating_add(RECOVERY_BACKUP_HOLD.as_millis() as u64)
+}
+
+/// Whether `week` is at most one ahead of this device's clock.
+fn week_ok(week: u32, now: u64) -> bool {
+    week <= week_of(now).saturating_add(1)
+}
+
+/// A held set's place in the order of posts: a greater one replaces it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Order {
+    pub week: u32,
+    pub post_ms: u64,
+    pub device: Dev,
+}
+
+/// The sets a mailbox holds for its owners (C of orch's 7938602668, as in 7969634348). Whole sets
+/// only. Until the relay store has them itself, [`PieceSets`].
+pub(crate) trait Sets {
+    /// Files the whole set of one post, `pieces` in order, in the place of the held one, if
+    /// `order` is greater than the held set's and it fits the quota and the cap. Returns whether
+    /// it did, and what is held now.
+    fn store_set(&mut self, owner: &Acc, quota: u64, order: Order, pieces: &[Piece], now: u64, expires: u64) -> Result<(bool, MailboxBackupHeld), StoreError>;
+    /// Moves the held set to `to_week`'s tags and renews its hold, if it is `tags.len()` pieces of
+    /// the post made at `post_ms`, under `from_week`. Returns what is held now.
+    fn retag_set(&mut self, owner: &Acc, post_ms: u64, weeks: (u32, u32), tags: &[[u8; 8]], now: u64, expires: u64) -> Result<MailboxBackupHeld, StoreError>;
+    /// What is held, and its place in the order of posts.
+    fn held_set(&mut self, owner: &Acc, now: u64) -> Result<Option<(Order, u8)>, StoreError>;
+}
+
+fn held(h: Option<(Order, u8)>) -> MailboxBackupHeld {
+    h.map_or(MailboxBackupHeld::NONE, |(o, count)| MailboxBackupHeld { week: o.week, post_ms: o.post_ms, count })
+}
+
+/// One post being put together.
+struct Unfinished {
+    owner: Acc,
+    order: Order,
+    /// Which pieces have come.
+    seen: Vec<bool>,
+    /// The pieces, by index; `None`: this post will be refused, so nothing of it is kept.
+    pieces: Option<Vec<Piece>>,
+}
+
+/// The posts being put together, by the link they come on.
+#[derive(Default)]
+pub(crate) struct Keeper {
+    posts: BTreeMap<u64, Unfinished>,
+}
+
+impl Keeper {
+    /// Link `link` went down: the post that came on it starts again on another one.
+    pub fn link_down(&mut self, link: u64) {
+        self.posts.remove(&link);
+    }
+
+    /// A piece of the post that device `from` made at `post_ms`, on link `link`. `quota`: the
+    /// bucket's, if this device serves the owner now. The answer, once the post is whole.
+    #[allow(clippy::too_many_arguments)]
+    pub fn piece(&mut self, sets: &mut dyn Sets, link: u64, from: (&Acc, &Dev), post_ms: u64, p: MailboxBackup, quota: Option<u64>, now: u64) -> Result<Option<MailboxBackupHeld>, StoreError> {
+        let order = Order { week: p.week, post_ms, device: *from.1 };
+        let BackupPiece { index, count, .. } = p.piece;
+        let same = |u: &Unfinished| u.owner == *from.0 && u.order == order && u.seen.len() == usize::from(count);
+        if !self.posts.get(&link).is_some_and(same) {
+            // a new post: what came of another one on this link is given up
+            self.posts.remove(&link);
+            let keep = quota.is_some() && self.kept() < UNFINISHED_MAX && may_come(sets, from.0, &order, now)?;
+            self.posts.insert(link, Unfinished { owner: *from.0, order, seen: vec![false; usize::from(count)], pieces: keep.then(|| vec![Piece::default(); usize::from(count)]) });
+        }
+        let Some(u) = self.posts.get_mut(&link) else { return Ok(None) };
+        let i = usize::from(index);
+        // `BackupPiece` holds index < count; a piece that comes twice counts once
+        let Some(seen) = u.seen.get_mut(i).filter(|s| !**s) else { return Ok(None) };
+        *seen = true;
+        if let Some(slot) = u.pieces.as_mut().and_then(|v| v.get_mut(i))
+            && let Ok(bytes) = p.piece.encode()
+        {
+            *slot = (p.piece_tag, bytes);
+        }
+        if !u.seen.iter().all(|s| *s) {
+            return Ok(None);
+        }
+        let Some(u) = self.posts.remove(&link) else { return Ok(None) };
+        match (u.pieces, quota) {
+            (Some(pieces), Some(quota)) => Ok(Some(sets.store_set(from.0, quota, order, &pieces, now, hold_until(order.week))?.1)),
+            _ => Ok(Some(held(sets.held_set(from.0, now)?))),
+        }
+    }
+
+    /// The weekly retag of the post made at `post_ms`. Always answered.
+    pub fn retag(&mut self, sets: &mut dyn Sets, owner: &Acc, post_ms: u64, r: &MailboxBackupRetag, serving: bool, now: u64) -> Result<MailboxBackupHeld, StoreError> {
+        let expires = hold_until(r.to_week);
+        if serving && week_ok(r.to_week, now) && expires > now {
+            return sets.retag_set(owner, post_ms, (r.from_week, r.to_week), &r.piece_tags, now, expires);
+        }
+        Ok(held(sets.held_set(owner, now)?))
+    }
+
+    /// Whether no post is being put together.
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.posts.is_empty()
+    }
+
+    /// How many posts have their pieces kept.
+    fn kept(&self) -> usize {
+        self.posts.values().filter(|u| u.pieces.is_some()).count()
+    }
+}
+
+/// Whether a post at `order` could take the held set's place, by what its first piece shows.
+fn may_come(sets: &mut dyn Sets, owner: &Acc, order: &Order, now: u64) -> Result<bool, StoreError> {
+    Ok(order.post_ms != 0 && week_ok(order.week, now) && week_ok(week_of(order.post_ms), now) && hold_until(order.week) > now && sets.held_set(owner, now)?.is_none_or(|(h, _)| *order > h))
+}
+
+/// [`Sets`] over the relay store's single pieces, **until its whole sets are there** (orch's C).
+/// Which post the pieces are is a `settings` row of the main store, `week (4) ‖ post_ms (8) ‖
+/// device (16) ‖ count (1)`. It goes before the pieces change and is written after them, so a stop
+/// in between leaves "none held", and the owner posts again: never a mixture taken for a set.
+pub(crate) struct PieceSets<'a>(pub &'a mut Store);
+
+fn row_key(owner: &Acc) -> String {
+    let mut k = "mailbox_backup:".to_string();
+    for b in owner {
+        k.push_str(&format!("{b:02x}"));
+    }
+    k
+}
+
+impl PieceSets<'_> {
+    fn write_row(&mut self, owner: &Acc, row: Option<(Order, u8)>) -> Result<(), StoreError> {
+        self.0.transaction(|tx, _| {
+            match row {
+                None => tx.execute("DELETE FROM settings WHERE key = ?1", [row_key(owner)])?,
+                Some((o, count)) => {
+                    let v = [&o.week.to_be_bytes()[..], &o.post_ms.to_be_bytes(), &o.device, &[count]].concat();
+                    tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", hp_store::sql::params![row_key(owner), v])?
+                }
+            };
+            Ok(())
+        })
+    }
+}
+
+impl Sets for PieceSets<'_> {
+    fn store_set(&mut self, owner: &Acc, quota: u64, order: Order, pieces: &[Piece], now: u64, expires: u64) -> Result<(bool, MailboxBackupHeld), StoreError> {
+        let was = self.held_set(owner, now)?;
+        // the set fits beside everything else, or it is refused before anything is dropped
+        let need: u64 = pieces.iter().map(|(_, b)| b.len() as u64 + hp_wire::consts::RELAY_ITEM_OVERHEAD).sum();
+        let (used, cap) = self.0.relay().totals()?;
+        if was.is_some_and(|(h, _)| order <= h) || need > quota || used.saturating_add(need) > cap {
+            return Ok((false, held(was)));
+        }
+        self.write_row(owner, None)?;
+        self.0.relay().drop_bucket(hp_store::BucketKind::Recovery, owner)?;
+        for (i, (tag, bytes)) in pieces.iter().enumerate() {
+            if !matches!(self.0.relay().store_piece(owner, quota, order.week, i as u8, tag, bytes, now, expires)?, PieceOutcome::Stored { .. }) {
+                self.0.relay().drop_bucket(hp_store::BucketKind::Recovery, owner)?;
+                return Ok((false, MailboxBackupHeld::NONE));
+            }
+        }
+        let row = Some((order, pieces.len() as u8));
+        self.write_row(owner, row)?;
+        Ok((true, held(row)))
+    }
+
+    fn retag_set(&mut self, owner: &Acc, post_ms: u64, (from, to): (u32, u32), tags: &[[u8; 8]], now: u64, expires: u64) -> Result<MailboxBackupHeld, StoreError> {
+        let was = self.held_set(owner, now)?;
+        let Some((h, count)) = was.filter(|(h, n)| h.post_ms == post_ms && h.week == from && to > from && usize::from(*n) == tags.len()) else { return Ok(held(was)) };
+        let moved = self.0.relay().retag_pieces(owner, from, to, tags, expires)?;
+        // moved already, if a stop came between the pieces and the row
+        let there = moved || matches!(tags.first(), Some(t) if self.0.relay().piece_by_tag(t, now)?.is_some());
+        if !there {
+            return Ok(held(was));
+        }
+        let row = Some((Order { week: to, ..h }, count));
+        self.write_row(owner, row)?;
+        Ok(held(row))
+    }
+
+    fn held_set(&mut self, owner: &Acc, now: u64) -> Result<Option<(Order, u8)>, StoreError> {
+        use hp_store::sql::OptionalExtension;
+        let v: Option<Vec<u8>> = self.0.conn().query_row("SELECT value FROM settings WHERE key = ?1", [row_key(owner)], |r| r.get(0)).optional()?;
+        let Some(v) = v else { return Ok(None) };
+        let parse = || -> Option<(Order, u8)> {
+            let (week, rest) = v.split_first_chunk::<4>()?;
+            let (post, rest) = rest.split_first_chunk::<8>()?;
+            let (device, rest) = rest.split_first_chunk::<16>()?;
+            let [count] = rest else { return None };
+            Some((Order { week: u32::from_be_bytes(*week), post_ms: u64::from_be_bytes(*post), device: *device }, *count))
+        };
+        // the pieces ran out, or went with a block: nothing is held
+        if self.0.relay().bucket_empty(hp_store::BucketKind::Recovery, owner, now)? {
+            self.write_row(owner, None)?;
+            return Ok(None);
+        }
+        Ok(parse())
+    }
+}
+
+#[cfg(test)]
+mod tests;

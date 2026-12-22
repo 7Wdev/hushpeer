@@ -290,12 +290,20 @@ struct Contact {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code, reason = "returned by the 6d/6e seam"))]
 enum MailboxSendError {
-    /// Not one of this account's active mailboxes (`account::current_mailboxes`), or a content
-    /// type other than `MAILBOX_BACKUP` and `MAILBOX_BACKUP_RETAG`.
+    /// Not one of this account's active mailboxes (`account::current_mailboxes`), or an object
+    /// that is not a valid `MAILBOX_BACKUP` or `MAILBOX_BACKUP_RETAG`, or none at all.
     NotAllowed,
-    /// The session layer refused it (a payload its parser refuses) or had no device of the
-    /// mailbox to send to; nothing was stored or sent.
-    NotSent,
+    /// No device of the mailbox has a live bound link ([`Live::backup_route`]).
+    NoLink,
+}
+
+/// M5a §6.1: a backup object that came on live link `link`, in the session of `from`'s device.
+struct BackupIn {
+    from: DevKey,
+    link: u64,
+    ctype: u8,
+    sent_ms: u64,
+    payload: zeroize::Zeroizing<Vec<u8>>,
 }
 
 /// A loaded account.
@@ -461,6 +469,18 @@ struct Live {
     /// link only. A link that goes down first takes its frames with it: they never become outbox
     /// rows, so no carrier or mailbox ever gets them.
     sync_frames: Vec<(u64, Vec<u8>)>,
+    /// M5a §6.1 (6e A): what still goes to this account's mailboxes on live bound links.
+    backups: crate::backup_send::Transfers,
+    /// Its frames after their commit, sent behind every other frame of their link.
+    low_frames: Vec<(u64, Vec<u8>)>,
+    /// M5a §6.1 (6e B), as a mailbox: the owners' posts being put together.
+    keeper: crate::backup_keep::Keeper,
+    /// What each mailbox last said that it holds (until 6e's posting keeps it).
+    backup_held: BTreeMap<[u8; 32], hp_wire::sync::MailboxBackupHeld>,
+    /// The link of the `Flow` frame the session is opening now.
+    flow_link: Option<u64>,
+    /// The node keys of contact devices with a direct internet link (`NetEvent::ContactEndpoint`).
+    contact_node: HashMap<DevKey, [u8; 32]>,
     /// M5a §5 (step 6d): the mailbox duty driver.
     duty: crate::duty::Driver,
     /// Contacts seen this iteration (a device answered, or a link bound to one): (account, met on
@@ -638,6 +658,8 @@ enum IdOp {
     /// M5a §5 (step 6d): a mailbox object (ask, answer, release) from a contact, its send time and
     /// payload; wiped on drop (an ask carries a mailbox key).
     Mailbox([u8; 32], u8, u64, zeroize::Zeroizing<Vec<u8>>),
+    /// M5a §6.1 (step 6e): a backup piece, a retag, or a mailbox's answer.
+    Backup(BackupIn),
 }
 
 pub(crate) struct Engine {
@@ -1030,6 +1052,12 @@ impl Engine {
             offers_sent: Vec::new(),
             gaps_out: Vec::new(),
             sync_frames: Vec::new(),
+            backups: Default::default(),
+            low_frames: Vec::new(),
+            keeper: Default::default(),
+            backup_held: BTreeMap::new(),
+            flow_link: None,
+            contact_node: HashMap::new(),
             duty,
             sightings: Vec::new(),
         });
@@ -1394,9 +1422,13 @@ impl Engine {
                 // M5a §4.4: an own device's node, for the repair's link trigger (not traced)
                 if let hp_net::node::NetEvent::ContactEndpoint(c) = &e
                     && let Some(live) = self.live.as_mut()
-                    && c.account == live.account.account_id
                 {
-                    live.repair.own_node(c.device_id, c.node_key, now);
+                    if c.account == live.account.account_id {
+                        live.repair.own_node(c.device_id, c.node_key, now);
+                    } else {
+                        // M5a §6.1: for the binding of a mailbox's link (`bind_mailbox_links`)
+                        live.contact_node.insert((c.account, c.device_id), c.node_key);
+                    }
                 }
                 if let hp_net::node::NetEvent::ContactEndpoint(c) = &e
                     && let Some(live) = self.live.as_mut()
@@ -1546,6 +1578,11 @@ impl Engine {
                 live.repair.link_down(id, now);
                 // M5a §4.4: a list for this link not sent yet is dropped (the next round re-sends)
                 live.sync_frames.retain(|(l, _)| *l != id);
+                // M5a §6.1: so is what still went to a mailbox on it, and an owner's unfinished
+                // post that came on it: the post starts again on the next link
+                live.backups.link_down(id);
+                live.keeper.link_down(id);
+                live.identity.retain(|op| !matches!(op, IdOp::Backup(b) if b.link == id && b.ctype != ctype::MAILBOX_BACKUP_HELD));
                 let lost = live.bound.remove(&id);
                 if lost.is_some() {
                     live.share_bound();
@@ -1566,6 +1603,12 @@ impl Engine {
                     n.send(hp_net::node::NetCmd::Stream { link: id, send, recv });
                 }
             }
+            // M5a §6.1: the last backup frames have left: the next pieces
+            LinkEvent::LowSent { id } => {
+                if live.backups.low_sent(id) {
+                    live.pump_backups(now, &mut *self.plat.rng);
+                }
+            }
             LinkEvent::Frame { id, plain } => {
                 // M4 §5: net-channel control frames go to the internet node, never to the router
                 // (the router knows only the route channel and would close the link)
@@ -1584,7 +1627,9 @@ impl Engine {
                         live.next_tag += 1;
                         let evs = live.dev.deliver(tag, env, now, &mut *self.plat.rng);
                         live.dirty = true;
+                        live.flow_link = Some(id);
                         live.session_events(evs, &self.ev, now);
+                        live.flow_link = None;
                     }
                     return;
                 }
@@ -1777,6 +1822,10 @@ impl Engine {
             live.last_repair_ms = now;
             // M5a §4.5: forwards and re-sends whose session exists
             live.forward_step(now, &mut *self.plat.rng);
+            // M5a §6.1: the links to the own mailboxes, for the backup
+            live.bind_mailbox_links(now, &mut *self.plat.rng);
+            // backup pieces that a failed commit put back
+            live.pump_backups(now, &mut *self.plat.rng);
             if live.repair_step(now, &mut *self.plat.rng, &self.ev) {
                 self.refresh_contacts();
                 self.refresh_extra_tags();
@@ -2352,6 +2401,8 @@ impl Engine {
         if let Err(e) = r {
             // the lists on a live link go with the session state they were sealed with
             live.repair.lists_released(false);
+            // backup pieces wait again (M5a §6.1): what they were sealed with is not stored
+            live.backups.committed(false);
             err(&self.ev, None, ErrorKind::Storage, &format!("commit: {e:?}"));
             // R1 (orch): a revocation's manifest step not committed: its set stays held, nothing
             // of it is sent, the next tick retries; the command is told once that it is pending
@@ -2378,6 +2429,7 @@ impl Engine {
         // ONE transaction on the relay DB: the router's store changes (M3 spec §5.2)
         if let Err(e) = live.persist_relay(now) {
             live.repair.lists_released(false);
+            live.backups.committed(false);
             err(&self.ev, None, ErrorKind::Storage, &format!("relay commit: {e:?}"));
             return;
         }
@@ -2385,6 +2437,9 @@ impl Engine {
         live.repair.lists_released(true);
         live.stats_flow += sync_frames.len() as u64;
         live.frames.extend(sync_frames);
+        let low = live.backups.committed(true);
+        live.stats_flow += low.len() as u64;
+        live.low_frames.extend(low);
         for (b, ack) in std::mem::take(&mut live.own_after) {
             let outs = live.router.step(RIn::Own { bundle: b, ack_secret: ack }, now, &mut *self.plat.rng);
             live.handle_router(outs, now, &mut *self.plat.rng);
@@ -3079,6 +3134,18 @@ fn run_publish(store: &mut Store, account: &Account) -> Option<Publish> {
 /// its own conversation.
 fn mailbox_op(own: &[u8; 32], account: &[u8; 32], ct: u8, sent_ms: u64, payload: &hp_session::ControlPayload) -> Option<IdOp> {
     (account != own && matches!(ct, ctype::MAILBOX_ASK | ctype::MAILBOX_ANSWER | ctype::MAILBOX_RELEASE)).then(|| IdOp::Mailbox(*account, ct, sent_ms, zeroize::Zeroizing::new(payload.0.to_vec())))
+}
+
+/// M5a §6.1: a backup piece, a retag, or a mailbox's answer to one, from a contact's device over a
+/// live link. They are taken only from a link: a backup never travels as bundles (orch,
+/// 7945543850), but an answer may, when the link it belongs to is gone (`link` is then 0).
+fn backup_op(own: &[u8; 32], account: &[u8; 32], device: [u8; 16], ct: u8, sent_ms: u64, payload: &hp_session::ControlPayload, link: Option<u64>) -> Option<IdOp> {
+    let link = match ct {
+        ctype::MAILBOX_BACKUP | ctype::MAILBOX_BACKUP_RETAG => link?,
+        ctype::MAILBOX_BACKUP_HELD => link.unwrap_or(0),
+        _ => return None,
+    };
+    (account != own).then(|| IdOp::Backup(BackupIn { from: (*account, device), link, ctype: ct, sent_ms, payload: zeroize::Zeroizing::new(payload.0.to_vec()) }))
 }
 
 /// What `hp-session` passed up from the own conversation as a control object (step 6a): the own
@@ -3820,6 +3887,11 @@ impl Live {
                         self.identity.push(op);
                         continue;
                     }
+                    // M5a §6.1 (step 6e): the backup's pieces and answers
+                    if let Some(op) = backup_op(&own, &account, device, ct, sent_ms, &payload, self.flow_link) {
+                        self.identity.push(op);
+                        continue;
+                    }
                     // the own manifest from an own other device (step 6a)
                     if let Some(op) = own_direct_op(&own, &account, device, ct, payload) {
                         self.identity.push(op);
@@ -3968,13 +4040,21 @@ impl Live {
     /// become `Flow` frames for that link alone (`sync_frames`, sent after the commit). Anything
     /// else of the send (a setup sent again with it) is an ordinary outbox row, as any setup.
     fn link_only(&mut self, link: u64, evs: Vec<SEv>) {
+        let own = self.account.account_id;
+        let frames = self.flow_frames(&own, evs);
+        self.sync_frames.extend(frames.into_iter().map(|pt| (link, pt)));
+    }
+
+    /// One send to a device of `peer` that goes on a live link only: its session messages and
+    /// content chunks as `Flow` frames. Anything else of it becomes an ordinary outbox row.
+    fn flow_frames(&mut self, peer: &[u8; 32], evs: Vec<SEv>) -> Vec<Vec<u8>> {
         self.dirty = true;
-        let mut rest = Vec::new();
+        let (mut frames, mut rest) = (Vec::new(), Vec::new());
         for e in evs {
             match e {
                 SEv::Emit { envelope, .. } if matches!(Envelope::decode(&envelope[..]), Ok(Envelope::Ratchet(_)) | Ok(Envelope::Chunk(_))) => {
                     if let Ok(pt) = Frame::Flow(envelope.to_vec()).encode(FrameSize::M) {
-                        self.sync_frames.push((link, pt));
+                        frames.push(pt);
                     }
                 }
                 e @ SEv::Emit { .. } => rest.push(e),
@@ -3982,9 +4062,9 @@ impl Live {
             }
         }
         if !rest.is_empty() {
-            let own = self.account.account_id;
-            self.emit_rows(&own, rest);
+            self.emit_rows(peer, rest);
         }
+        frames
     }
 
     /// What an own device's op changed in the tables, in memory (as the matching command does
@@ -4058,6 +4138,7 @@ impl Live {
     fn flush_frames(&mut self, links: Option<&ManagerHandle>, now: u64) {
         let Some(l) = links else {
             self.frames.clear();
+            self.low_frames.clear();
             return;
         };
         let burst = f64::from(hp_wire::consts::TOKEN_BURST);
@@ -4087,6 +4168,17 @@ impl Live {
                     n += 1;
                 }
             }
+        }
+        // M5a §6.1: backup frames, behind all of these
+        let mut low: BTreeMap<u64, Vec<[u8; FRAME_M_PLAIN]>> = BTreeMap::new();
+        for (link, pt) in std::mem::take(&mut self.low_frames) {
+            if let Ok(x) = <[u8; FRAME_M_PLAIN]>::try_from(pt.as_slice()) {
+                low.entry(link).or_default().push(x);
+            }
+        }
+        for (link, plains) in low {
+            n += plains.len();
+            l.send_low(link, plains);
         }
         if n > 0 {
             trace(format_args!("{n} frames to links"));
@@ -4164,24 +4256,140 @@ impl Live {
         self.backup_dirty = true;
     }
 
-    /// M5a §6.1 (the 6d/6e seam): sends one content object of type `ctype` (a `MailboxBackup`
-    /// piece or a `MailboxBackupRetag`) to the mailbox `mbox`, to every device of that contact,
-    /// as an outbox row of this iteration (it leaves with the next commit, like any send). A copy
-    /// counts as taken only once a device of the mailbox acknowledges it (orch's ruling). Only to
-    /// an active own mailbox, and only those two types ([`MailboxSendError::NotAllowed`]).
+    /// M5a §6.1 (the 6d/6e seam, issue #1, 7945099729): the live bound link a backup post for
+    /// `mbox` goes on now: the newest to any of its devices. Another number than before: what was
+    /// handed over may be lost with its link.
     #[cfg_attr(not(test), allow(dead_code, reason = "called by 6e's backup posting"))]
-    fn send_to_mailbox(&mut self, mbox: &account::OwnMailbox, ctype: u8, payload: Vec<u8>, now: u64, rng: &mut dyn CryptoRng) -> Result<(), MailboxSendError> {
-        if !matches!(ctype, ctype::MAILBOX_BACKUP | ctype::MAILBOX_BACKUP_RETAG) {
+    fn backup_route(&self, mbox: &account::OwnMailbox) -> Option<u64> {
+        self.bound.iter().rev().find(|(_, k)| k.0 == mbox.account_id).map(|(l, _)| *l)
+    }
+
+    /// M5a §6.1 (the 6d/6e seam): sends the mailbox `mbox` a whole post made at `sent_ms` (a
+    /// `MailboxBackup` per piece) or a retag of it (one `MailboxBackupRetag`), in place of what it
+    /// has not been sent yet of an earlier one. All of it goes as `Flow` frames on the live bound
+    /// link of each of its devices that has one, below every message, and nowhere else: never an
+    /// outbox row, so never a stamp nor a carrier. A link that goes down takes the rest with it:
+    /// [`Self::backup_route`] then changes, and the post is handed over again. The mailbox holds
+    /// it once it says so ([`Self::on_backup_confirmed`]).
+    #[cfg_attr(not(test), allow(dead_code, reason = "called by 6e's backup posting"))]
+    fn send_to_mailbox(&mut self, mbox: &account::OwnMailbox, sent_ms: u64, objects: &[crate::backup_send::Object], now: u64, rng: &mut dyn CryptoRng) -> Result<(), MailboxSendError> {
+        use hp_wire::sync::{MailboxBackup, MailboxBackupRetag};
+        let valid = |(ct, p): &crate::backup_send::Object| match *ct {
+            ctype::MAILBOX_BACKUP => MailboxBackup::decode(p).is_ok(),
+            ctype::MAILBOX_BACKUP_RETAG => MailboxBackupRetag::decode(p).is_ok(),
+            _ => false,
+        };
+        if objects.is_empty() || !objects.iter().all(valid) || !self.is_active_mailbox(&mbox.account_id) {
             return Err(MailboxSendError::NotAllowed);
         }
-        let active = account::current_mailboxes(&self.store).map_err(|_| MailboxSendError::NotAllowed)?;
-        if !active.iter().any(|m| m.active && m.account_id == mbox.account_id) {
-            return Err(MailboxSendError::NotAllowed);
+        // each device's newest link (two to one device are crossing dials, the older is retired)
+        let links: BTreeMap<DevKey, u64> = self.bound.iter().filter(|(_, k)| k.0 == mbox.account_id).map(|(l, k)| (*k, *l)).collect();
+        if links.is_empty() {
+            return Err(MailboxSendError::NoLink);
         }
-        if self.send_quiet(&mbox.account_id, ctype, payload, now, rng) {
-            Ok(())
+        for (dev, link) in links {
+            self.backups.start(dev, link, sent_ms, objects);
+        }
+        self.pump_backups(now, rng);
+        Ok(())
+    }
+
+    fn is_active_mailbox(&self, acc: &[u8; 32]) -> bool {
+        account::current_mailboxes(&self.store).is_ok_and(|v| v.iter().any(|m| m.active && m.account_id == *acc))
+    }
+
+    /// M5a §6.1: seals the next backup objects of every link that has room; the commit of this
+    /// iteration releases their frames.
+    fn pump_backups(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        while let Some((to, link, sent_ms, objects)) = self.backups.next() {
+            for (ct, payload) in objects {
+                let c = ContentObject { ctype: ct, sent_ms, parents: Vec::new(), payload };
+                let frames = match self.dev.send_mailbox_to(&to.0, &to.1, &c, now, rng) {
+                    Ok(evs) => self.flow_frames(&to.0, evs),
+                    Err(_) => Vec::new(),
+                };
+                if frames.is_empty() {
+                    // no session with that device: the post cannot be whole there
+                    self.backups.give_up(&to);
+                    break;
+                }
+                self.backups.frames.extend(frames.into_iter().map(|pt| (link, pt)));
+            }
+        }
+    }
+
+    /// M5a §6.1: a backup object from a contact's device. As a mailbox: a piece or a retag, and
+    /// the answer once a post is whole. As an owner: a mailbox's answer.
+    fn backup_in(&mut self, b: BackupIn, now: u64, rng: &mut dyn CryptoRng) {
+        use hp_wire::sync::{MailboxBackup, MailboxBackupHeld, MailboxBackupRetag};
+        let owner = b.from.0;
+        let mut sets = crate::backup_keep::PieceSets(&mut self.store);
+        let quota = hp_identity::mailbox_store::serving_quota(sets.0.conn(), &owner).unwrap_or(None);
+        let answer = match b.ctype {
+            ctype::MAILBOX_BACKUP => {
+                let Ok(p) = MailboxBackup::decode(&b.payload) else { return };
+                self.keeper.piece(&mut sets, b.link, (&owner, &b.from.1), b.sent_ms, p, quota, now)
+            }
+            ctype::MAILBOX_BACKUP_RETAG => {
+                let Ok(r) = MailboxBackupRetag::decode(&b.payload) else { return };
+                self.keeper.retag(&mut sets, &owner, b.sent_ms, &r, quota.is_some(), now).map(Some)
+            }
+            _ => {
+                if let Ok(h) = MailboxBackupHeld::decode(&b.payload)
+                    && self.is_active_mailbox(&owner)
+                {
+                    self.on_backup_confirmed(&owner, h.week, h.post_ms, h.count, now);
+                }
+                return;
+            }
+        };
+        let h = match answer {
+            Ok(Some(h)) => h,
+            Ok(None) => return,
+            // not known what is held now: no answer, and the post comes again on the next link
+            Err(e) => return trace(format_args!("backup of an owner: {e:?}")),
+        };
+        let Ok(payload) = h.encode() else { return };
+        let c = ContentObject { ctype: ctype::MAILBOX_BACKUP_HELD, sent_ms: now, parents: Vec::new(), payload };
+        let Ok(evs) = self.dev.send_mailbox_to(&owner, &b.from.1, &c, now, rng) else { return };
+        // on the link the post came on, while that is known to be the device's; else as a message
+        if self.bound.get(&b.link) == Some(&b.from) {
+            let frames = self.flow_frames(&owner, evs);
+            self.sync_frames.extend(frames.into_iter().map(|pt| (b.link, pt)));
         } else {
-            Err(MailboxSendError::NotSent)
+            self.emit_rows(&owner, evs);
+        }
+    }
+
+    /// M5a §6.1 (the 6d/6e seam): mailbox `from` says what it holds now: `count` pieces of the post
+    /// made at `post_ms`, under `week`; all zero when it holds none. The answer to a whole post or
+    /// a retag, a refused one too. (6e's posting takes it from here.)
+    fn on_backup_confirmed(&mut self, from: &[u8; 32], week: u32, post_ms: u64, count: u8, _now: u64) {
+        self.backup_held.insert(*from, hp_wire::sync::MailboxBackupHeld { week, post_ms, count });
+    }
+
+    /// M5a §6.1: a backup goes on a bound link only, and an existing contact's link is bound only
+    /// when one of them offers it (M4 §15.15 does so in a first contact). So this device offers
+    /// each direct internet link to a device of its mailboxes, once, in the session with that
+    /// device (orch, 7797045695 (b), 7969634348 point 1). LAN links have no binding values.
+    fn bind_mailbox_links(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        let mut offers: Vec<(DevKey, u64)> = Vec::new();
+        for (key, node) in &self.contact_node {
+            if self.bound.values().any(|k| k == key) {
+                continue;
+            }
+            let newest = self.link_node.iter().filter(|(_, n)| *n == node).map(|(l, _)| *l).max();
+            if let Some(l) = newest.filter(|l| !self.hinted.contains(&(key.0, *l, false))) {
+                offers.push((*key, l));
+            }
+        }
+        for (key, l) in offers {
+            // the one condition to widen for other contacts
+            if self.is_active_mailbox(&key.0)
+                && let Some(sid) = self.dev.active_session(&key.0, &key.1)
+            {
+                self.send_link_binding(&key.0, Some(sid), l, false, now, rng);
+            }
         }
     }
 
@@ -4436,6 +4644,7 @@ impl Live {
                 IdOp::RequestBuilt(..) => "request built".to_string(),
                 IdOp::Control(_, c, _, _) => format!("control {c:#04x}"),
                 IdOp::Mailbox(_, c, _, _) => format!("mailbox {c:#04x}"),
+                IdOp::Backup(b) => format!("backup {:#04x}", b.ctype),
             }
         ));
         match op {
@@ -4537,6 +4746,10 @@ impl Live {
             IdOp::Mailbox(acc, ct, sent_ms, payload) => {
                 let out = self.duty.on_control(&mut self.store, &self.account, self.repair.hash_key(), &acc, ct, sent_ms, &payload, now, rng);
                 self.duty_out(out, now, rng);
+                false
+            }
+            IdOp::Backup(b) => {
+                self.backup_in(b, now, rng);
                 false
             }
             IdOp::PeerAck(acc) => {
@@ -7437,10 +7650,11 @@ mod mailbox_seam_tests {
         let mbox = account::OwnMailbox { slot: 0, account_id: [0xB; 32], active: true, since_ms: T0 };
         let out = live.out.len();
         // not one of this account's mailboxes
-        let got = live.send_to_mailbox(&mbox, ctype::MAILBOX_BACKUP, vec![1, 2, 3], T0, &mut *eng.plat.rng);
+        let retag = hp_wire::sync::MailboxBackupRetag { from_week: 1, to_week: 2, piece_tags: vec![[1; 8]] }.encode().unwrap();
+        let got = live.send_to_mailbox(&mbox, T0, &[(ctype::MAILBOX_BACKUP_RETAG, retag)], T0, &mut *eng.plat.rng);
         assert_eq!(got, Err(MailboxSendError::NotAllowed));
         // and never another content type, whatever the mailbox
-        let got = live.send_to_mailbox(&mbox, ctype::TEXT, vec![1, 2, 3], T0, &mut *eng.plat.rng);
+        let got = live.send_to_mailbox(&mbox, T0, &[(ctype::TEXT, b"hi".to_vec())], T0, &mut *eng.plat.rng);
         assert_eq!(got, Err(MailboxSendError::NotAllowed));
         let live = eng.live.as_ref().unwrap();
         assert_eq!(live.out.len(), out, "nothing queued");
@@ -7449,6 +7663,11 @@ mod mailbox_seam_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// M5a §6.1 (step 6e, A and B): a backup post over a live link and the mailbox's answer, between
+/// two real engines.
+#[cfg(test)]
+mod backup_tests;
 
 /// M5a §5 (step 6d, chunk E): the engine's mailbox duty driver, over real engines' `Live`s.
 #[cfg(test)]

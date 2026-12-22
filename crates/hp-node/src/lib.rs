@@ -6,6 +6,8 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod api;
+mod backup_keep;
+mod backup_send;
 mod endpoints;
 mod duty;
 mod engine;
