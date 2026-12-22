@@ -14,12 +14,16 @@
 //! shown an equal kind 6 digest.
 //!
 //! **Bodies.** An op's body is applied to, and rebuilt from, the tables only for the kinds of
-//! [`BODY_KINDS`] so far: `ContactUpdate`, `ContactRemoved`, `Block`, `Unblock`, `MailboxExclude`
-//! and `DeviceLabel`. An op of any other kind is dropped after the sender and clock checks and
+//! [`BODY_KINDS`] so far: `ContactUpdate`, `ContactRemoved`, `Block`, `Unblock`, `MailboxExclude`,
+//! `DeviceLabel` and `BackupPosted`. An op of any other kind is dropped after the sender and clock checks and
 //! leaves **no** `sync_lww` row, as an op whose contact is missing does (§4.4, "What an op
 //! needs"), so once its body is built the repair brings it again; an entry of such a kind (from a
 //! link transfer) is compared, but its op cannot be rebuilt and is skipped, as a `sync_gone` entry
 //! is. No op bytes are stored.
+//!
+//! **Backup posts** (`BackupPosted`, §6.1; orch, 2026-12-22): `sync_lww` keeps the newest op of the
+//! newest week, as for any key, and `backup_post` the last post of each own device, since a post
+//! that loses to a higher one can still cover a change of its maker. Neither is in the digest.
 //!
 //! Nothing here logs: key hashes, keys and account ids stay out of every trace.
 
@@ -47,8 +51,15 @@ pub type Dev = [u8; DEVICE_ID_LEN];
 
 /// The kinds whose bodies the node applies and rebuilds (step 6b so far). Any other kind is
 /// dropped without a `sync_lww` row (module docs).
-pub const BODY_KINDS: [u8; 6] =
-    [sync_kind::CONTACT_UPDATE, sync_kind::CONTACT_REMOVED, sync_kind::BLOCK, sync_kind::UNBLOCK, sync_kind::MAILBOX_EXCLUDE, sync_kind::DEVICE_LABEL];
+pub const BODY_KINDS: [u8; 7] = [
+    sync_kind::CONTACT_UPDATE,
+    sync_kind::CONTACT_REMOVED,
+    sync_kind::BLOCK,
+    sync_kind::UNBLOCK,
+    sync_kind::MAILBOX_EXCLUDE,
+    sync_kind::DEVICE_LABEL,
+    sync_kind::BACKUP_POSTED,
+];
 
 // ------------------------------------------------------------------------------ the hash key
 
@@ -179,6 +190,7 @@ pub fn key_of(id: &OpId, body: &SyncBody) -> Option<Vec<u8>> {
         SyncBody::Unblock { account_id, undoes } => Some(block_key(account_id, undoes).to_vec()),
         SyncBody::MailboxExclude { account_id, .. } => Some(account_id.to_vec()),
         SyncBody::DeviceLabel { device_id, .. } => Some(device_id.to_vec()),
+        SyncBody::BackupPosted { week, .. } => Some(week.to_be_bytes().to_vec()),
         _ => None,
     }
 }
@@ -205,7 +217,7 @@ pub enum Effect {
     ContactRemoved([u8; ACCOUNT_ID_LEN]),
     /// The contact's nickname or verified flag changed.
     ContactChanged([u8; ACCOUNT_ID_LEN]),
-    /// A setting without a node-side effect (an exclusion, a device label).
+    /// A setting without a node-side effect (an exclusion, a device label, a backup post).
     Other,
 }
 
@@ -377,6 +389,53 @@ fn block_gone(tx: &Transaction<'_>, hk: &SyncHashKey, mem: &mut RepairMemory, se
     }
 }
 
+/// An own device's last post of the backup to the mailboxes, from its `BackupPosted` op (§6.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackupPost {
+    pub id: OpId,
+    /// The week whose tags the pieces were put under.
+    pub week: u32,
+    /// When the full post was made; a retag's op repeats it.
+    pub posted_ms: u64,
+}
+
+/// The last post of each own device, this one included, the highest op first.
+pub fn backup_posts(conn: &Connection) -> Result<Vec<BackupPost>> {
+    let mut st = conn.prepare("SELECT counter, device_id, week, posted_ms FROM backup_post ORDER BY counter DESC, device_id DESC")?;
+    let rows: Vec<(i64, Vec<u8>, u32, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<core::result::Result<_, _>>()?;
+    rows.into_iter().map(|(c, d, week, ms)| Ok(BackupPost { id: id_of(c, &d)?, week, posted_ms: ms.max(0) as u64 })).collect()
+}
+
+/// A `BackupPosted` op (module docs). One whose week is more than one ahead of this device's
+/// clock, or whose full post is dated after its own week, is ignored, and a row stored under a
+/// clock that ran fast goes: otherwise a device a year ahead would hold up every other device's
+/// posts for a year (orch). Of the weeks only the newest is kept.
+fn backup_posted(tx: &Transaction<'_>, id: &OpId, week: u32, posted_ms: u64, now_ms: u64) -> Result<Applied> {
+    let last = crate::backup::week_of(now_ms).saturating_add(1);
+    tx.execute("DELETE FROM sync_lww WHERE kind = ?1 AND key > ?2", params![sync_kind::BACKUP_POSTED, &last.to_be_bytes()[..]])?;
+    tx.execute("DELETE FROM backup_post WHERE week > ?1", [last])?;
+    let Ok(ms) = i64::try_from(posted_ms) else { return Ok(Applied::default()) };
+    if week > last || crate::backup::week_of(posted_ms) > week {
+        return Ok(Applied::default());
+    }
+    tx.execute(
+        "INSERT INTO backup_post (device_id, counter, week, posted_ms) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT (device_id) DO UPDATE SET counter = excluded.counter, week = excluded.week, posted_ms = excluded.posted_ms WHERE excluded.counter > counter",
+        params![&id.device_id[..], id.counter as i64, week, ms],
+    )?;
+    let key = week.to_be_bytes();
+    let newer_week = tx.query_row("SELECT 1 FROM sync_lww WHERE kind = ?1 AND key > ?2", params![sync_kind::BACKUP_POSTED, &key[..]], |_| Ok(())).optional()?.is_some();
+    let stored = !newer_week && lww_id(tx, sync_kind::BACKUP_POSTED, &key)?.is_none_or(|s| s < *id);
+    if stored {
+        tx.execute("DELETE FROM sync_lww WHERE kind = ?1", [sync_kind::BACKUP_POSTED])?;
+        tx.execute(
+            "INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (?1, ?2, ?3, ?4)",
+            params![sync_kind::BACKUP_POSTED, &key[..], id.counter as i64, &id.device_id[..]],
+        )?;
+    }
+    Ok(Applied { effect: Some(Effect::Other), stored, ..Applied::default() })
+}
+
 /// Applies `op` (§4.2, §4.4). `session` is the own device whose session it came over, `None` for
 /// an op made here. Mirrors [`crate::syncsm`]'s `apply`: the sender and the counter (the clock
 /// moves even if a later rule drops the op), the removal guard (with the send-back against
@@ -406,6 +465,9 @@ fn apply_op_in(tx: &Transaction<'_>, hk: Option<&SyncHashKey>, own: &OwnDevices,
     let Some(key) = key_of(&op.id, &op.body) else { return Ok(out) };
     if names_own(&op.body, &own.account) {
         return Ok(out);
+    }
+    if let SyncBody::BackupPosted { week, posted_ms } = op.body {
+        return backup_posted(tx, &op.id, week, posted_ms, now_ms);
     }
     // a Block or Unblock whose Unblock is gone (Q-S18); one made here is new and cannot be
     // (orch 7808489675 point 6), so a block needs no hash key
@@ -598,6 +660,12 @@ pub fn rebuild(conn: &Connection, kind: u8, key: &[u8]) -> Result<Option<SyncOp>
                 conn.query_row("SELECT label FROM own_device WHERE device_id = ?1", [key], |r| r.get(0)).optional()?.flatten()
             };
             SyncBody::DeviceLabel { device_id, label: UserText(label.unwrap_or_default().into_bytes()) }
+        }
+        sync_kind::BACKUP_POSTED => {
+            // `None` on a device linked since: the link copies the row, not the post behind it
+            let r: Option<i64> = conn.query_row("SELECT posted_ms FROM backup_post WHERE device_id = ?1 AND counter = ?2", params![&d[..], c], |r| r.get(0)).optional()?;
+            let Some(ms) = r else { return Ok(None) };
+            SyncBody::BackupPosted { week: u32::from_be_bytes(arr(key, "sync key")?), posted_ms: ms.max(0) as u64 }
         }
         _ => return Ok(None),
     };

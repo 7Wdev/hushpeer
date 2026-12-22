@@ -853,3 +853,125 @@ fn what_e_writes_with_the_linked_manifest_is_stored_with_it_or_not_at_all() {
 
     account::accept_linked_manifest_with(&mut e.store, &manifest, &n_id, &[], T0, |_| panic!("stored already")).unwrap();
 }
+
+// ------------------------------------------------------------------ BackupPosted (§6.1, step 6e)
+
+const WEEK_MS: u64 = 7 * DAY;
+
+fn posted(at: u64) -> SyncBody {
+    SyncBody::BackupPosted { week: hp_identity::backup::week_of(at), posted_ms: at }
+}
+
+/// The posts `store` knows: counter, device, week, `posted_ms`; the highest op first.
+fn posts(store: &Store) -> Vec<(u64, [u8; 16], u32, u64)> {
+    syncstore::backup_posts(store.conn()).unwrap().iter().map(|p| (p.id.counter, p.id.device_id, p.week, p.posted_ms)).collect()
+}
+
+/// The kind 19 rows of `sync_lww`: week and counter.
+fn post_rows(store: &Store) -> Vec<(u32, i64)> {
+    let mut st = store.conn().prepare("SELECT key, counter FROM sync_lww WHERE kind = 19 ORDER BY key").unwrap();
+    st.query_map([], |r| Ok((u32::from_be_bytes(r.get::<_, Vec<u8>>(0)?.try_into().unwrap()), r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// `op` from E's session, at N.
+fn at_n(p: &mut Pair, id: OpId, body: SyncBody, now: u64) -> syncstore::Answer {
+    let (own, e) = (own_n(p), p.e.account.device.device_id);
+    let op = SyncOp { id, body }.encode().unwrap();
+    syncstore::receive(&mut p.n_store, &p.hk, &own, &mut RepairMemory::default(), e, &op, None, now).unwrap()
+}
+
+#[test]
+fn a_backup_post_reaches_the_other_own_device() {
+    let mut p = linked("ss-bp", 960);
+    let (oe, e_id, n_id) = (own_e(&p), p.e.account.device.device_id, p.n.device.device_id);
+    let digest = |s: &Store, p: &Pair| syncstore::digest(s, &p.hk, &p.n.account_id).unwrap();
+    let before = digest(&p.e.store, &p);
+    let (id, a) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, posted(T0), T0).unwrap();
+    assert!(a.stored);
+    // it waits for N, and is rebuilt as it was made
+    let w = syncstore::waiting(p.e.store.conn(), &n_id).unwrap();
+    let op = w.into_iter().find(|w| w.kind == sync_kind::BACKUP_POSTED).unwrap().op.unwrap();
+    let week = hp_identity::backup::week_of(T0);
+    assert_eq!(op.id, id);
+    assert!(matches!(op.body, SyncBody::BackupPosted { week: w, posted_ms: T0 } if w == week));
+    at_n(&mut p, op.id, op.body, T0 + 5);
+    assert_eq!(posts(&p.n_store), vec![(id.counter, e_id, week, T0)]);
+    assert_eq!(posts(&p.n_store), posts(&p.e.store));
+    assert_eq!(syncstore::clock(p.n_store.conn()).unwrap().counter(), id.counter);
+    // it is not in the digest (§4.4)
+    assert!(digest(&p.e.store, &p) == before);
+    // a later post is what is known; the earlier op is not rebuilt with its time
+    p.e.store.conn().execute("UPDATE backup_post SET counter = counter + 1, posted_ms = posted_ms + 1", []).unwrap();
+    assert!(syncstore::rebuild(p.e.store.conn(), sync_kind::BACKUP_POSTED, &week.to_be_bytes()).unwrap().is_none());
+}
+
+#[test]
+fn a_post_that_loses_to_a_higher_one_is_still_known_whichever_comes_first() {
+    for n_first in [true, false] {
+        let mut p = linked(&format!("ss-bp2-{n_first}"), 964);
+        let (e_id, n_id) = (p.e.account.device.device_id, p.n.device.device_id);
+        let low = OpId { counter: 40, device_id: e_id };
+        // N's own post is op 101
+        p.n_store.conn().execute("UPDATE sync_clock SET counter = 100", []).unwrap();
+        let on = own_n(&p);
+        if !n_first {
+            at_n(&mut p, low, posted(T0), T0);
+        }
+        syncstore::make_op(&mut p.n_store, &p.hk, &on, posted(T0 + 7), T0 + 7).unwrap();
+        if n_first {
+            at_n(&mut p, low, posted(T0), T0);
+        }
+        let week = hp_identity::backup::week_of(T0);
+        assert_eq!(posts(&p.n_store), vec![(101, n_id, week, T0 + 7), (40, e_id, week, T0)]);
+        assert_eq!(post_rows(&p.n_store), vec![(week, 101)], "last writer wins for the week");
+        // an older op of E does not replace its later one
+        at_n(&mut p, OpId { counter: 39, device_id: e_id }, posted(T0 - 5), T0);
+        assert_eq!(posts(&p.n_store)[1].0, 40);
+    }
+}
+
+#[test]
+fn only_the_newest_week_is_kept_and_a_retag_keeps_the_time_of_the_full_post() {
+    let mut p = linked("ss-bp3", 968);
+    let e_id = p.e.account.device.device_id;
+    let week = hp_identity::backup::week_of(T0);
+    at_n(&mut p, OpId { counter: 10, device_id: e_id }, posted(T0), T0);
+    // the retag: the next week, the full post's time
+    let retag = SyncBody::BackupPosted { week: week + 1, posted_ms: T0 };
+    at_n(&mut p, OpId { counter: 11, device_id: e_id }, retag, T0 + WEEK_MS);
+    assert_eq!(posts(&p.n_store), vec![(11, e_id, week + 1, T0)]);
+    assert_eq!(post_rows(&p.n_store), vec![(week + 1, 11)]);
+    // a late op of the week before brings no row back
+    at_n(&mut p, OpId { counter: 12, device_id: e_id }, posted(T0 + 1), T0 + WEEK_MS);
+    assert_eq!(post_rows(&p.n_store), vec![(week + 1, 11)]);
+}
+
+#[test]
+fn a_device_whose_clock_is_a_year_ahead_holds_up_nobodys_posts() {
+    let mut p = linked("ss-bp4", 972);
+    let e_id = p.e.account.device.device_id;
+    let week = hp_identity::backup::week_of(T0);
+    let year = T0 + 52 * WEEK_MS;
+    at_n(&mut p, OpId { counter: 10, device_id: e_id }, posted(year), T0);
+    // a time after its own week, or past what the store can hold
+    for posted_ms in [year, u64::MAX] {
+        at_n(&mut p, OpId { counter: 11, device_id: e_id }, SyncBody::BackupPosted { week, posted_ms }, T0);
+    }
+    at_n(&mut p, OpId { counter: 12, device_id: e_id }, posted(T0 + 2 * WEEK_MS), T0);
+    assert!(posts(&p.n_store).is_empty() && post_rows(&p.n_store).is_empty(), "two weeks ahead is too far");
+    at_n(&mut p, OpId { counter: 13, device_id: e_id }, posted(T0 + WEEK_MS), T0);
+    assert_eq!(post_rows(&p.n_store), vec![(week + 1, 13)], "one week is the clocks' turn");
+    // on the device itself: once its clock is right, its own far row is in nobody's way
+    let oe = own_e(&p);
+    syncstore::make_op(&mut p.e.store, &p.hk, &oe, posted(year), year).unwrap();
+    let (id, a) = syncstore::make_op(&mut p.e.store, &p.hk, &oe, posted(T0), T0).unwrap();
+    assert!(a.stored);
+    assert_eq!(posts(&p.e.store), vec![(id.counter, e_id, week, T0)]);
+    assert_eq!(post_rows(&p.e.store), vec![(week, id.counter as i64)]);
+    // and another device's far post, taken while this one's clock was as far ahead, goes too
+    at_n(&mut p, OpId { counter: 14, device_id: e_id }, posted(year), year);
+    assert_eq!(posts(&p.n_store).len(), 1);
+    let on = own_n(&p);
+    let (id, _) = syncstore::make_op(&mut p.n_store, &p.hk, &on, posted(T0), T0).unwrap();
+    assert_eq!(posts(&p.n_store), vec![(id.counter, p.n.device.device_id, week, T0)]);
+}

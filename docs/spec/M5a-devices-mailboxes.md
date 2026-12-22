@@ -326,7 +326,7 @@ Sync bundles are addressed to the receiving own device's device tag and up to 3 
 | `MailboxExclude` | `account_id` | The user's exclusion list (§5.1). |
 | `MailboxDuty` | owner `account_id` | An owner this account now serves, with its key, or its release. |
 | `DeviceLabel` | `device_id` | A label of an own device. |
-| `BackupPosted` | week | The week a backup was last posted, so devices do not each post (§6.1). |
+| `BackupPosted` | week | The week a backup was last posted, so devices do not each post (§6.1). Only the newest week's op is kept, and beside it each own device's last post (`backup_post`), since one that loses to a higher op can still cover a change of its maker. An op is ignored when its week is more than one ahead of the receiver's own, or its `posted_ms` lies after its week: a device whose clock is far ahead must not hold up the others' posts. |
 | `ContactPresence` | `account_id` | ALGORITHMS §10 inputs for one contact (§5.2), merged by OR of the bits. *Provisional, for orch.* |
 
 **Single-use invites** are answered only by the device that created them; the other devices store them so they can show and revoke them. Two devices both answering one single-use invite would make two contacts out of one link. Reusable invites are answered by any device; `RequestDone` removes the request from the other devices' lanes.
@@ -1164,6 +1164,9 @@ CREATE TABLE contact_presence (      -- ALGORITHMS §10 inputs, 14 days
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE backup_state (id INTEGER PRIMARY KEY CHECK (id = 1),
   last_week INTEGER, last_post_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_post (           -- §6.1 (step 6e, in place): each own device's last BackupPosted op
+  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16), counter INTEGER NOT NULL,
+  week INTEGER NOT NULL, posted_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE restore_state (id INTEGER PRIMARY KEY CHECK (id = 1),   -- §6.3 step 1 (step 6e, in place): the search under way
   deadline_ms INTEGER NOT NULL,
   seq INTEGER, seq_device BLOB, made_week INTEGER,   -- the blob the restore stands on; all NULL: none found yet

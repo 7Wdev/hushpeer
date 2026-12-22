@@ -61,6 +61,9 @@ CREATE TABLE contact_presence (      -- ALGORITHMS §10 inputs, 14 days
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE backup_state (id INTEGER PRIMARY KEY CHECK (id = 1),
   last_week INTEGER, last_post_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_post (           -- §6.1 (step 6e, in place): each own device's last BackupPosted op
+  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16), counter INTEGER NOT NULL CHECK (counter >= 1),
+  week INTEGER NOT NULL, posted_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 -- §6.3 step 1 (step 6e, in place; orch 2026-12-22): a restore whose search for backups is under way.
 -- The row is written with the restored account and deleted in the transaction that ends the search.
 CREATE TABLE restore_state (id INTEGER PRIMARY KEY CHECK (id = 1),
