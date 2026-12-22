@@ -362,6 +362,9 @@ pub enum Effect {
     ContactAdded([u8; ACCOUNT_ID_LEN]),
     /// The contact's nickname or verified flag changed.
     ContactChanged([u8; ACCOUNT_ID_LEN]),
+    /// A prekey record of the contact's device was stored here (opkinds): the node sets up a
+    /// session with a device it can reach now (M5a §2.5 step 6, the session rule).
+    ContactPrekey([u8; ACCOUNT_ID_LEN]),
     /// An invite was stored or changed here, or got a prekey (opkinds): its tags are listened on
     /// again, and a reusable one's bundle is sealed again here ([`account::reseal_invite`]).
     InviteChanged([u8; TAG_LEN]),
@@ -665,7 +668,7 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
                          ON CONFLICT (account_id, device_id) DO UPDATE SET spk_id = excluded.spk_id, created_s = excluded.created_s, record = excluded.record",
                         params![&account_id[..], &rec.device_id[..], rec.spk_id, rec.created_at as i64, bytes],
                     )?;
-                    Some(Effect::Other)
+                    Some(Effect::ContactPrekey(*account_id))
                 }
                 _ => None,
             }
