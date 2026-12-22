@@ -318,6 +318,6 @@ fn waiting_records_go_with_the_contact_and_on_a_block() {
     let root = w.b.account.root_seed(&w.b.store, &mut w.b.vault, &mut NoAuth).unwrap();
     let hk = syncstore::ensure_hash_key(&mut w.b.store, &mut w.rng, &root).unwrap();
     let own = OwnDevices::load(&w.b.store, &w.b.account).unwrap();
-    syncstore::make_op(&mut w.b.store, &hk, &own, SyncBody::ContactRemoved { account_id: aid }, T0 + 20).unwrap();
+    syncstore::make_op(&mut w.b.store, &hk, &own, SyncBody::ContactRemoved { account_id: aid }, T0 + 20, &mut w.rng).unwrap();
     assert_eq!(waiting(&w.b.store, &aid), 0);
 }
