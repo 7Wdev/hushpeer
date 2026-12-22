@@ -361,19 +361,26 @@ struct Live {
     /// they are not queued a second time.
     queued_spk: Option<u32>,
     queued_aks: Option<u64>,
-    /// The own manifest version whose publish is in `out` (M5a §2.6): the commit that writes
-    /// those rows clears its `manifest_publish_pending` mark, and until then it is not queued a
-    /// second time.
+    /// The own manifest version whose publish is in `out` or `manifest_rows` (M5a §2.6): the
+    /// commit that writes those rows clears its `manifest_publish_pending` mark, and until then it
+    /// is not queued a second time.
     queued_manifest: Option<u64>,
     /// M5a §3.2, R1: the own device whose revoking manifest is being signed off the engine thread
     /// (one revocation at a time).
     revoking: Option<[u8; 16]>,
     /// M5a §3.2, R1: a revocation committed in this iteration: its new address key set is sent
     /// only after the commit of the manifest's sends succeeded (`aks_held`, kept while that commit
-    /// fails: each tick queues the manifest again and retries it), at the next tick
-    /// (`aks_after_revoke`), so the manifest leaves in an engine step of its own. Its
-    /// `rotation_unsent` mark sends it after a stop in between.
+    /// fails: each tick retries the commit), at the next tick (`aks_after_revoke`), so the
+    /// manifest leaves in an engine step of its own. Its `rotation_unsent` mark sends it after a
+    /// stop in between.
     aks_held: bool,
+    /// R1 (Stand-in, orch): while `aks_held`, the manifest's outbox rows (those of
+    /// `queued_manifest`), apart from `out` until a commit has written them. A failed commit keeps
+    /// them, sealed once: sealing them again at each retry moved the sessions on with every tick,
+    /// and past `MAX_SKIPPED_KEYS` lost messages a contact refused the manifest. A newer own
+    /// manifest replaces them, rows for a device forgotten meanwhile go, and a stop drops them
+    /// (the mark publishes again from the stored sessions).
+    manifest_rows: Vec<OutRow>,
     aks_after_revoke: bool,
     /// 6d: the revocation's mailbox asks (with the new mailbox keys), sent with its set at that
     /// next tick, after its `AksUpdate` op (`after_own_set`).
@@ -965,6 +972,7 @@ impl Engine {
             queued_manifest: None,
             revoking: None,
             aks_held: false,
+            manifest_rows: Vec::new(),
             aks_after_revoke: false,
             revoke_asks: Vec::new(),
             revoke_answer: None,
@@ -1608,8 +1616,10 @@ impl Engine {
         let (mut rotated, mut new_epoch, mut flood_changed, mut contacts_dropped) = (false, false, false, false);
         if let Some(live) = self.live.as_mut() {
             // M5a §3.2, R1: a revocation's new address key set, in the step after its manifest's
-            // R1 (orch): the commit of a revocation's manifest step failed: the manifest is queued
-            // again by its mark and the commit retried; the set stays held until it succeeds
+            // R1 (orch, Stand-in): the commit of a revocation's manifest step failed: its rows wait
+            // in `manifest_rows` and the commit is retried, nothing sealed again (a newer own
+            // manifest marked meanwhile is published, replacing them); the set stays held until
+            // the commit succeeds
             if live.aks_held {
                 live.publish_manifest(now, &mut *self.plat.rng);
                 live.dirty = true;
@@ -2267,13 +2277,25 @@ impl Engine {
             return;
         }
         let Some(live) = self.live.as_mut() else { return };
-        let out = std::mem::take(&mut live.out);
+        let mut sent_manifest = live.queued_manifest.take();
+        // R1: a revocation's manifest rows first, kept by a failed commit (none if a newer own
+        // manifest replaced theirs meanwhile, none for a device forgotten since)
+        let mut out = std::mem::take(&mut live.manifest_rows);
+        if live.aks_held && sent_manifest.is_some() && !manifest_unpublished(&live.store, &live.account.account_id, sent_manifest) {
+            out.clear();
+            sent_manifest = None;
+        }
+        out.retain(|r| match (&r.to_account, &r.to_device) {
+            (Some(a), Some(d)) => live.dev.active_session(a, d).is_some(),
+            _ => true,
+        });
+        let manifest_rows = out.len();
+        out.append(&mut live.out);
         let arrivals = std::mem::take(&mut live.arrivals);
         let built = std::mem::take(&mut live.built_rows);
         let purged = std::mem::take(&mut live.purged);
         let carried = std::mem::take(&mut live.carried);
         let (sent_spk, sent_aks) = (live.queued_spk.take(), live.queued_aks.take());
-        let sent_manifest = live.queued_manifest.take();
         let sync_sent = live.repair.take_sent();
         let fwd_sent = std::mem::take(&mut live.fwd_sent);
         let offers_sent = std::mem::take(&mut live.offers_sent);
@@ -2353,6 +2375,13 @@ impl Engine {
             // the lists on a live link go with the session state they were sealed with
             live.repair.lists_released(false);
             err(&self.ev, None, ErrorKind::Storage, &format!("commit: {e:?}"));
+            // R1 (Stand-in, orch): the manifest's rows wait for the retry, sealed once (unless the
+            // mark says they were written: a checkpoint can fail after the commit)
+            if live.aks_held && manifest_unpublished(&live.store, &own, sent_manifest) {
+                out.truncate(manifest_rows);
+                live.manifest_rows = out;
+                live.queued_manifest = sent_manifest;
+            }
             // R1 (orch): a revocation's manifest step not committed: its set stays held, nothing
             // of it is sent, the next tick retries; the command is told once that it is pending
             if live.aks_held
@@ -3047,6 +3076,14 @@ struct Publish {
     to: Vec<[u8; 32]>,
 }
 
+/// R1: whether the own manifest `version` is still marked as not yet published and still the
+/// current one (another own device's newer manifest replaces it).
+fn manifest_unpublished(store: &Store, own: &[u8; 32], version: Option<u64>) -> bool {
+    let Some(v) = version.and_then(|v| i64::try_from(v).ok()) else { return false };
+    let mark: Option<i64> = store.conn().query_row("SELECT version FROM manifest_publish_pending WHERE id = 1", [], |r| r.get(0)).optional().ok().flatten();
+    mark == Some(v) && account::load_manifest(store, own).ok().flatten().is_some_and(|(m, _)| i64::try_from(m.version).ok() == Some(v))
+}
+
 /// The own manifest that a link, a revocation or a restore stored with its
 /// `manifest_publish_pending` mark, while the mark names the current manifest (a stale mark is
 /// cleared, never sent): what `Live::publish_manifest` sends, at the first tick after every
@@ -3138,12 +3175,14 @@ fn own_copy_op(own: &[u8; 32], sender: &[u8; 32], obj: &ContentObject) -> Option
 
 /// A prekey record from `peer`'s fan-out (M1a §5.4), checked against `peer`'s stored manifest: a
 /// contact's, or the own one for an own other device's record (`own_copy_op`). A record naming
-/// this device is not stored: this device's prekeys are its own (`own_spk`).
-fn apply_prekey(store: &mut Store, account: &Account, peer: &[u8; 32], bytes: &[u8], now: u64) {
+/// this device is not stored: this device's prekeys are its own (`own_spk`). A record that comes
+/// before the manifest that lists its device waits for it (`account::receive_prekey`), and is
+/// checked and stored when that manifest is accepted (`IdentityEvent::PrekeysAcceptedLate`).
+fn apply_prekey(store: &mut Store, account: &Account, peer: &[u8; 32], bytes: &[u8], now: u64, rng: &mut dyn CryptoRng) {
     if *peer == account.account_id && hp_wire::PrekeyRecord::decode(bytes).is_ok_and(|r| r.device_id == account.device.device_id) {
         return;
     }
-    let _ = account::accept_prekey(store, peer, bytes, now);
+    let _ = account::receive_prekey(store, peer, bytes, now, rng);
 }
 
 /// What one run of the upkeep did.
@@ -4147,8 +4186,9 @@ impl Live {
         self.own_source(&r.aks.tag_key, now, rng);
         // §3.2: the backup is posted again
         self.backup_dirty = true;
-        self.publish_manifest(now, rng);
+        // held first: the manifest's rows wait apart until a commit has written them
         self.aks_held = true;
+        self.publish_manifest(now, rng);
         self.aks_after_revoke = true;
         // M5a §3.2 step 6, §4.3, §5.2: the new set's `AksUpdate` op and the asks with the
         // mailboxes' new keys go with the set, at the next tick after this step's commit (R1)
@@ -4284,6 +4324,9 @@ impl Live {
                 let _ = crate::forward::start(&mut self.store, n, &contacts, now);
             }
         }
+        // R1: an older manifest's rows still waiting are replaced, never sent after this one
+        self.manifest_rows.clear();
+        let first = self.out.len();
         for acc in p.to.iter().chain(std::iter::once(&own)) {
             let mid = self.send_obj(acc, ctype::MANIFEST, p.manifest.clone(), now, rng);
             if acc != &own
@@ -4294,6 +4337,10 @@ impl Live {
             for rec in &p.prekeys {
                 self.send_obj(acc, ctype::PREKEY, rec.clone(), now, rng);
             }
+        }
+        // R1: a revocation's manifest rows wait apart, so that a failed commit keeps them
+        if self.aks_held {
+            self.manifest_rows.extend(self.out.drain(first..));
         }
         // the commit of these rows clears the mark
         self.queued_manifest = Some(p.version);
@@ -4570,7 +4617,12 @@ impl Live {
                             // deletes the outbox rows of the devices it drops, and the router
                             // drops their bundles (Stand-in's review of step 5, finding 2)
                             let queued = queued_bundles(&self.store, &peer);
-                            if let Ok((decision, _)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
+                            if let Ok((decision, late)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
+                                // prekey records that came before this manifest are stored now, as
+                                // a record accepted at once would have been (M1a §5.4)
+                                if let Some(account::IdentityEvent::PrekeysAcceptedLate { devices, .. }) = &late {
+                                    trace(format_args!("{} prekey records accepted late", devices.len()));
+                                }
                                 forget_removed(&mut self.dev, &peer, &decision);
                                 if let ManifestDecision::Store { removed } = &decision {
                                     // M5a §4.4: a revoked own device is forgotten by the repair
@@ -4605,7 +4657,7 @@ impl Live {
                     }
                     ctype::PREKEY => {
                         if prekey_sender_ok(&self.store, &self.account, &peer, from) {
-                            apply_prekey(&mut self.store, &self.account, &peer, &bytes, now);
+                            apply_prekey(&mut self.store, &self.account, &peer, &bytes, now, rng);
                         }
                     }
                     ctype::ADDRESS_KEY_SET => {
@@ -5816,7 +5868,7 @@ mod own_delivery_tests {
             let sender = dev_n.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|x| x.sender_account).unwrap();
             let obj = ContentObject::decode(&content).unwrap();
             if let Some(IdOp::Control(peer, ctype::PREKEY, bytes, _)) = own_copy_op(&own, &sender, &obj) {
-                apply_prekey(&mut store_n, &n, &peer, &bytes, now);
+                apply_prekey(&mut store_n, &n, &peer, &bytes, now, &mut rng);
                 applied += 1;
             }
         }
@@ -5824,7 +5876,7 @@ mod own_delivery_tests {
         assert_eq!(spk_of(&store_n, &own, &e.device.device_id), Some(2), "N holds E's new prekey record");
 
         // a record that names N itself is not stored as an own device's record
-        apply_prekey(&mut store_n, &n, &own, &n_rec, now);
+        apply_prekey(&mut store_n, &n, &own, &n_rec, now, &mut rng);
         assert_eq!(spk_of(&store_n, &own, &n.device.device_id), None);
         // a contact's content and an own copy of anything else are no own prekey records
         let pk = ContentObject { ctype: ctype::PREKEY, sent_ms: now, parents: vec![], payload: n_rec.clone() };
@@ -7163,7 +7215,8 @@ mod publish_crash_tests {
             let live = eng.live.as_mut().unwrap();
             live.revoke_device(&keys, &r_id, now1, &mut TestRng::seeded(2)).unwrap();
             v = account::load_manifest(&live.store, &own).unwrap().unwrap().0.version;
-            assert!(!live.out.is_empty() && live.queued_manifest == Some(v), "the publish is queued");
+            // R1: a revocation's manifest rows wait apart from `out` until a commit writes them
+            assert!(!live.manifest_rows.is_empty() && live.queued_manifest == Some(v), "the publish is queued");
             assert_eq!(pending(&live.store), Some(v as i64), "the mark is committed with the manifest");
             assert!(outbox(&live.store).is_empty(), "no send is committed");
         }
@@ -7328,7 +7381,7 @@ mod own_prekey_tests {
                 && let Some(IdOp::Control(peer, ctype::PREKEY, bytes, from)) = own_direct_op(&own, &account, device, ct, payload)
                 && prekey_sender_ok(&o.store_n, &o.n, &peer, from)
             {
-                apply_prekey(&mut o.store_n, &o.n, &peer, &bytes, now);
+                apply_prekey(&mut o.store_n, &o.n, &peer, &bytes, now, &mut o.rng);
                 applied += 1;
             }
         }
@@ -7361,7 +7414,7 @@ mod own_prekey_tests {
         let payload = || hp_session::ControlPayload(zeroize::Zeroizing::new(rec.clone()));
         assert!(own_direct_op(&own, &B, BD, ctype::PREKEY, payload()).is_none());
         // a contact's prekey content is checked against the contact's manifest, never the own one
-        apply_prekey(&mut o.store_n, &o.n, &B, &rec, now);
+        apply_prekey(&mut o.store_n, &o.n, &B, &rec, now, &mut o.rng);
         assert_eq!(spk_of(&o.store_n, &own, &o.e.device.device_id), Some(1));
         // an own session whose peer device is no longer in the own manifest
         let Some(IdOp::Control(peer, _, _, _)) = own_direct_op(&own, &own, [0x77; 16], ctype::PREKEY, payload()) else { panic!() };
@@ -7796,6 +7849,12 @@ mod revoke_step_tests {
     /// The identity objects of `rows` that reach contact B's device, by content type, and the
     /// rows addressed to own device `n`.
     fn at_b(rows: &[Row], own: &[u8; 32], n: &[u8; 16], b: &mut Device, tag: &mut u64, rng: &mut TestRng, now: u64) -> (Vec<(u8, Vec<u8>)>, usize) {
+        let (got, to_n) = at_b_all(rows, own, n, b, tag, rng, now);
+        (got.into_iter().filter(|(c, _)| matches!(*c, ctype::MANIFEST | ctype::ADDRESS_KEY_SET | ctype::MAILBOX_ASK)).collect(), to_n)
+    }
+
+    /// As `at_b`, with every content object B takes, of any type (and mailbox asks).
+    fn at_b_all(rows: &[Row], own: &[u8; 32], n: &[u8; 16], b: &mut Device, tag: &mut u64, rng: &mut TestRng, now: u64) -> (Vec<(u8, Vec<u8>)>, usize) {
         let (mut got, mut to_n) = (Vec::new(), 0);
         for (env, acc, dev) in rows {
             let (acc, dev) = (acc.as_deref(), dev.as_deref());
@@ -7807,9 +7866,7 @@ mod revoke_step_tests {
                 for ev in b.deliver(*tag, env, now, rng) {
                     match ev {
                         SEv::Msg { content, .. } => {
-                            if let Ok(o) = ContentObject::decode(&content)
-                                && matches!(o.ctype, ctype::MANIFEST | ctype::ADDRESS_KEY_SET)
-                            {
+                            if let Ok(o) = ContentObject::decode(&content) {
                                 got.push((o.ctype, o.payload.clone()));
                             }
                         }
@@ -8218,20 +8275,14 @@ mod revoke_step_tests {
         }
     }
 
-    /// Orch's ruling on R1: a storage error at the commit of the revocation's manifest step (a
-    /// temporary trigger on the outbox makes every insert fail) keeps the new address key set
-    /// held. The next ticks retry the commit and send nothing while it fails; the command is told
-    /// once that the revocation is pending, and `DeviceRevoked` comes only with the commit that
-    /// queues the manifest. No address key set leaves before the manifest, never in its step.
-    /// Storage works again at the first tick after the failed step, or after `failing` more ticks.
-    fn failed_manifest_commit(name: &str, seed: u64, failing: usize) {
-        use crate::api::ErrorKind;
-        let mut w = world(name, seed);
-        let own = w.o.e.account_id;
+    /// N revoked from E, with a storage error at the commit of the manifest step (a temporary
+    /// trigger on the outbox, `rv_fail`, makes every insert fail; it stays until dropped). B's
+    /// device is back in `known` (the key rotation's refresh reloads it from the stored manifests,
+    /// and the fixture stores none for B), so that anything sent to B would reach it.
+    fn manifest_step_failed(w: &mut World, seed: u64, now: u64) -> ([std::path::PathBuf; 2], Engine, tokio::runtime::Runtime, Events) {
         let n_id = w.o.n.device.device_id;
-        let now = T0 + 60_000;
         let (dirs, vault) = (w.o.dirs.clone(), std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1))));
-        let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], Box::new(vault), now, seed);
+        let (mut eng, rt, mut mer, evr) = start(&dirs[0], Box::new(vault), now, seed);
         eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
         eng.commit_and_release();
         let end = Instant::now() + Duration::from_secs(900);
@@ -8247,28 +8298,50 @@ mod revoke_step_tests {
         eng.live.as_ref().unwrap().store.conn().execute_batch(fail).unwrap();
         // the minute's rotation check stays off: the retry is the next tick's own
         eng.live.as_mut().unwrap().rotation_checked_ms = now;
+        // the manifest step: the revocation's own transaction is stored, the commit of its sends fails
+        eng.input(signed);
+        eng.commit_and_release();
+        assert!(outbox(&eng.live.as_ref().unwrap().store).is_empty(), "nothing committed");
+        let live = eng.live.as_mut().unwrap();
+        if !live.dev.known.iter().any(|k| k.account == B) {
+            live.dev.known.push(b_known());
+        }
+        (dirs, eng, rt, evr)
+    }
+
+    /// Orch's ruling on R1: a storage error at the commit of the revocation's manifest step (a
+    /// temporary trigger on the outbox makes every insert fail) keeps the new address key set
+    /// held. The next ticks retry the commit and send nothing while it fails; the command is told
+    /// once that the revocation is pending, and `DeviceRevoked` comes only with the commit that
+    /// queues the manifest. No address key set leaves before the manifest, never in its step.
+    /// Storage works again at the first tick after the failed step, or after `failing` more ticks.
+    /// Stand-in (issue #1): the retries are only the commit; the manifest's rows are sealed once,
+    /// so B's session does not move on while the error lasts, and B takes the manifest, the set
+    /// and an ordinary message after them however long it lasted.
+    fn failed_manifest_commit(name: &str, seed: u64, failing: usize) {
+        use crate::api::ErrorKind;
+        let mut w = world(name, seed);
+        let own = w.o.e.account_id;
+        let n_id = w.o.n.device.device_id;
+        let now = T0 + 60_000;
+        let (dirs, mut eng, rt, mut evr) = manifest_step_failed(&mut w, seed, now);
         let mut evs: Vec<Event> = Vec::new();
         fn drain(evr: &mut Events, evs: &mut Vec<Event>) {
             while let Ok(e) = evr.try_recv() {
                 evs.push(e);
             }
         }
-        // the manifest step: the revocation's own transaction is stored, the commit of its sends fails
-        eng.input(signed);
-        eng.commit_and_release();
-        assert!(outbox(&eng.live.as_ref().unwrap().store).is_empty(), "nothing committed");
-        // B's device back into `known` (the key rotation's refresh reloads it from the stored
-        // manifests, and the fixture stores none for B), so that anything sent to B would reach it
-        let live = eng.live.as_mut().unwrap();
-        if !live.dev.known.iter().any(|k| k.account == B) {
-            live.dev.known.push(b_known());
-        }
+        // Stand-in (issue #1): nothing is sealed again while the commit fails; each seal moved B's
+        // session on, and past `MAX_SKIPPED_KEYS` lost messages B refused the manifest
+        let sent = |eng: &Engine| -> u32 { eng.live.as_ref().unwrap().dev.sessions.iter().filter(|s| s.peer_account == B).map(|s| s.ec.ns).sum() };
+        let sent0 = sent(&eng);
         // the commit keeps failing for a few ticks: nothing goes, the set stays held
         for _ in 0..failing {
             eng.tick(now);
             eng.commit_and_release();
             assert!(outbox(&eng.live.as_ref().unwrap().store).is_empty(), "nothing committed while the commit fails");
         }
+        assert_eq!(sent(&eng), sent0, "nothing is sealed again while the commit fails ({failing} ticks)");
         drain(&mut evr, &mut evs);
         // storage works again: the next tick's commit queues the manifest, and only the manifest
         eng.live.as_ref().unwrap().store.conn().execute_batch("DROP TRIGGER rv_fail").unwrap();
@@ -8294,6 +8367,14 @@ mod revoke_step_tests {
         assert_eq!(to_n, 0);
         assert!(!got.iter().any(|(c, _)| *c == ctype::MANIFEST), "the manifest goes once");
         assert_eq!(got.iter().filter(|(c, _)| *c == ctype::ADDRESS_KEY_SET).count(), 1, "the set goes in the step after the manifest's");
+        // and an ordinary message after them reaches B
+        let live = eng.live.as_mut().unwrap();
+        live.send_obj(&B, ctype::TEXT, b"after the revocation".to_vec(), now, &mut TestRng::seeded(seed));
+        live.dirty = true;
+        eng.commit_and_release();
+        let rows_c = outbox(&eng.live.as_ref().unwrap().store);
+        let (got, _) = at_b_all(&rows_c[rows_b.len()..], &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+        assert_eq!(got, vec![(ctype::TEXT, b"after the revocation".to_vec())], "an ordinary message reaches B after the set");
         let _ = kill(eng);
         drop(rt);
         drop(w);
@@ -8352,6 +8433,83 @@ mod revoke_step_tests {
     #[test]
     fn a_revocations_manifest_commit_that_keeps_failing_sends_nothing_until_it_succeeds() {
         failed_manifest_commit("rv-fail3", 98, 3);
+    }
+
+    /// Stand-in (issue #1): 1 200 failing ticks (five minutes) sealed the manifest and the prekey
+    /// records 1 200 times: past `MAX_SKIPPED_KEYS` lost messages B refused the manifest.
+    #[test]
+    fn a_revocations_manifest_commit_failing_for_1200_ticks_seals_the_manifest_once() {
+        failed_manifest_commit("rv-fail1200", 103, 1200);
+    }
+
+    /// R1 (orch, Stand-in): the manifest step's commit fails and its rows wait; a newer own
+    /// manifest stored meanwhile replaces them, so the older manifest never goes out after it.
+    /// Another own device's (nothing to publish here) and one this device marks to publish.
+    #[test]
+    fn a_newer_own_manifest_while_the_manifest_commit_fails_replaces_the_waiting_rows() {
+        for marked in [false, true] {
+            let mut w = world(if marked { "rv-newer-m" } else { "rv-newer" }, 104);
+            let own = w.o.e.account_id;
+            let n_id = w.o.n.device.device_id;
+            let now = T0 + 60_000;
+            let keys = w.o.e.aik(&w.o.store_e, &mut w.o.vault_e, &mut NoAuth).unwrap();
+            let (dirs, mut eng, rt, _evr) = manifest_step_failed(&mut w, 104, now);
+            let (cur, _) = account::load_manifest(&eng.live.as_ref().unwrap().store, &own).unwrap().unwrap();
+            assert!(!cur.devices.iter().any(|d| d.device_id == n_id), "control: the revoking manifest is stored");
+            let newer = hp_identity::manifest::build_manifest(&keys.aik, cur.devices.clone(), cur.revoked.clone(), cur.version, now / 1000, &mut w.o.rng).unwrap();
+            let s = &mut eng.live.as_mut().unwrap().store;
+            account::accept_manifest(s, &newer, Some(&own), now).unwrap();
+            if marked {
+                s.conn().execute("INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version", [newer_version(&newer) as i64]).unwrap();
+            }
+            s.conn().execute_batch("DROP TRIGGER rv_fail").unwrap();
+            // another device's: a commit before any tick; the marked one: the retry's tick, which
+            // publishes it
+            if marked {
+                eng.tick(now);
+            } else {
+                eng.live.as_mut().unwrap().dirty = true;
+            }
+            eng.commit_and_release();
+            eng.tick(now);
+            eng.commit_and_release();
+            let rows = outbox(&eng.live.as_ref().unwrap().store);
+            let (got, to_n) = at_b(&rows, &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+            assert_eq!(to_n, 0);
+            let manifests: Vec<u64> = got.iter().filter(|(c, _)| *c == ctype::MANIFEST).map(|(_, p)| newer_version(p)).collect();
+            assert!(!manifests.contains(&cur.version), "marked {marked}: the replaced manifest does not go: {manifests:?}");
+            assert_eq!(manifests, if marked { vec![newer_version(&newer)] } else { vec![] }, "marked {marked}");
+            let _ = kill(eng);
+            drop(rt);
+            drop(w);
+            for d in dirs {
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+    }
+
+    /// R1 (orch, Stand-in): rows that wait after the manifest step's failed commit go with a device
+    /// forgotten meanwhile (those to that device; content chunks to the account's tag stay, as
+    /// `drop_queued` leaves them).
+    #[test]
+    fn a_waiting_manifest_row_goes_with_its_device() {
+        let mut w = world("rv-forgot", 105);
+        let now = T0 + 60_000;
+        let (dirs, mut eng, rt, _evr) = manifest_step_failed(&mut w, 105, now);
+        let live = eng.live.as_mut().unwrap();
+        assert!(live.manifest_rows.iter().any(|r| r.to_account == Some(B) && r.to_device == Some(BD)), "control: rows to B's device wait");
+        live.dev.forget_device(&B, &BD);
+        live.store.conn().execute_batch("DROP TRIGGER rv_fail").unwrap();
+        live.dirty = true;
+        eng.commit_and_release();
+        let rows = outbox(&eng.live.as_ref().unwrap().store);
+        assert!(!rows.iter().any(|(_, a, d)| a.as_deref() == Some(&B[..]) && d.as_deref() == Some(&BD[..])), "nothing to the forgotten device");
+        let _ = kill(eng);
+        drop(rt);
+        drop(w);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     /// Orch (issue #1, 7928421406): the commit of the revocation's manifest step fails, the node
@@ -8658,6 +8816,123 @@ mod forward_tests {
         o.cleanup();
     }
 
+    /// B, which holds the manifest, writes to E only: the ack, at `t`. It is still forwarded to N,
+    /// as B may have written it before it applied the manifest.
+    fn ack_at(o: &mut Own, b: &mut Device, t: u64) {
+        let own = o.e.account_id;
+        let nd = o.n.device.device_id;
+        let sent = b.send_content(&own, &text(b, &own, "the ack", t), t, &mut o.rng).unwrap();
+        let got = o.deliver_e(&sent, t);
+        e_hears(o, &got, t);
+        assert_eq!(forward::watches(o.store_e.conn(), &nd).get(&(B, BD)), Some(&Some(t)), "acknowledged");
+        let fwd = drain_e(o, t);
+        assert_eq!(msgs(&o.deliver_n(&fwd, t), &B), msgs(&sent, &own), "N gets it at once");
+    }
+
+    /// Rule A: what B wrote after it got the manifest and before it applied it goes to E only. E
+    /// forwards at once for a minute after the ack.
+    #[test]
+    fn messages_written_before_the_manifest_was_applied_are_forwarded_at_once() {
+        let mut o = linked("fwd-grace", 85);
+        let own = o.e.account_id;
+        let (mut b, _) = start(&mut o, true);
+        let t = T0 + 60_000;
+        ack_at(&mut o, &mut b, t);
+        for (dt, at_once) in [(500, true), (59_999, true), (60_000, false)] {
+            let t = t + dt;
+            let sent = b.send_content(&own, &text(&b, &own, &format!("after {dt}"), t), t, &mut o.rng).unwrap();
+            let got = o.deliver_e(&sent, t);
+            e_hears(&mut o, &got, t);
+            let fwd = drain_e(&mut o, t);
+            let want = if at_once { msgs(&sent, &own) } else { vec![] };
+            assert_eq!(msgs(&o.deliver_n(&fwd, t), &B), want, "{dt} ms after the ack");
+        }
+        let kept: i64 = o.store_e.conn().query_row("SELECT count(*) FROM forward_offer", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1, "the last one waits for the next offer");
+        o.cleanup();
+    }
+
+    /// Rule A: a manifest of many bundles arrives after E's next message. B's answer to that
+    /// message descends from a manifest B does not have, so it is no ack: it is forwarded at once.
+    #[test]
+    fn an_answer_to_a_message_that_overtook_the_manifest_is_no_ack() {
+        let mut o = linked("fwd-overtaken", 80);
+        let own = o.e.account_id;
+        let nd = o.n.device.device_id;
+        let (mut b, mut tag) = start(&mut o, false);
+        let t = T0 + 1_000;
+        let first = o.dev_e.send_content(&B, &text(&o.dev_e, &B, "did you see", t), t, &mut o.rng).unwrap();
+        let first_id = msgs(&first, &B)[0];
+        assert_eq!(msgs(&to_dev(&mut b, &mut tag, &first, t, &mut o.rng), &own), vec![first_id], "B reads it without the manifest");
+        for (i, w) in ["see what", "hello?"].iter().enumerate() {
+            let t = t + 1 + i as u64;
+            let sent = b.send_content(&own, &text(&b, &own, w, t), t, &mut o.rng).unwrap();
+            assert_eq!(devices(&sent), vec![(own, o.e.device.device_id)], "B knows only E");
+            let id = msgs(&sent, &own)[0];
+            let got = o.deliver_e(&sent, t);
+            e_hears(&mut o, &got, t);
+            assert_eq!(forward::watches(o.store_e.conn(), &nd).get(&(B, BD)), Some(&None), "B has not got the manifest");
+            let fwd = drain_e(&mut o, t);
+            assert_eq!(msgs(&o.deliver_n(&fwd, t), &B), vec![id]);
+        }
+        o.cleanup();
+    }
+
+    /// Rule A: once B read something N wrote, B knows N: its next message is the ack, also when E's
+    /// next message overtook the manifest, which B's messages then never name.
+    #[test]
+    fn an_answer_to_the_new_device_is_the_ack() {
+        let mut o = linked("fwd-knows-n", 81);
+        let own = o.e.account_id;
+        let nd = o.n.device.device_id;
+        let (mut b, mut tag) = start(&mut o, false);
+        // N writes to B (a session of its own), and E holds N's message as its copy
+        b.known.push(known_of(&o.dev_n));
+        let t = T0 + 1_000;
+        let setup = o.dev_n.setup(&known_of(&b), None, t, &mut o.rng).unwrap();
+        to_dev(&mut b, &mut tag, &setup, t, &mut o.rng);
+        let sent = o.dev_n.send_content(&B, &text(&o.dev_n, &B, "from my phone", t), t, &mut o.rng).unwrap();
+        let nid = msgs(&sent, &B)[0];
+        assert_eq!(msgs(&to_dev(&mut b, &mut tag, &sent, t, &mut o.rng), &own), vec![nid]);
+        o.deliver_e(&sent, t);
+        assert!(o.dev_e.graphs[&B].nodes.contains_key(&nid), "E has N's message");
+        let back = b.send_content(&own, &text(&b, &own, "new phone?", t + 1), t + 1, &mut o.rng).unwrap();
+        let got = o.deliver_e(&back, t + 1);
+        e_hears(&mut o, &got, t + 1);
+        assert_eq!(forward::watches(o.store_e.conn(), &nd).get(&(B, BD)), Some(&Some(t + 1)));
+        o.cleanup();
+    }
+
+    /// Rule A: the routing ack of a manifest that went in one bundle is its ack. When it went as
+    /// pieces and a pointer, the pointer's ack is none.
+    #[test]
+    fn the_routing_ack_of_a_pointer_does_not_acknowledge_the_pieces() {
+        for (k, pieces) in [0u8, 3].into_iter().enumerate() {
+            let mut o = linked(&format!("fwd-pieces-{k}"), 79);
+            let nd = o.n.device.device_id;
+            start(&mut o, false);
+            let mid = [0x4D; 8];
+            forward::manifest_sent(&mut o.store_e, &B, &mid).unwrap();
+            let t = T0 + 1_000;
+            let far = (t + 7 * DAY) as i64;
+            o.store_e
+                .transaction(|tx, _| {
+                    for i in 0..=pieces {
+                        // the last one is the device's own row, a piece has no device
+                        let dev = (i == pieces).then(|| BD.to_vec());
+                        tx.execute(
+                            "INSERT INTO outbox (envelope, to_account, to_device, created_ms, conv_id, message_id, bundle_id, expiry_ms) VALUES (zeroblob(408), ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![&B[..], dev, t as i64, &conv_of(&B)[..], &mid[..], vec![i; 16], far],
+                        )?;
+                    }
+                    forward::purged(tx, &[pieces; 16], t)
+                })
+                .unwrap();
+            assert_eq!(forward::watches(o.store_e.conn(), &nd)[&(B, BD)], (pieces == 0).then_some(t), "{pieces} pieces");
+            o.cleanup();
+        }
+    }
+
     /// Required test (rule A): after B acknowledged the manifest (its message descends from it), a
     /// message that reaches only E is offered to N (`HAVE_IDS`, once a day), N asks for it
     /// (`GAP_REQUEST`) and gets it once.
@@ -8667,14 +8942,14 @@ mod forward_tests {
         let own = o.e.account_id;
         let nd = o.n.device.device_id;
         let (mut b, _) = start(&mut o, true);
+        ack_at(&mut o, &mut b, T0);
         let t = T0 + 60_000;
         // B holds the manifest but its copy to N is lost: here B writes to E only
         let sent = b.send_content(&own, &text(&b, &own, "seen it", t), t, &mut o.rng).unwrap();
         let id = msgs(&sent, &own)[0];
         let got = o.deliver_e(&sent, t);
         e_hears(&mut o, &got, t);
-        assert_eq!(forward::watches(o.store_e.conn(), &nd).get(&(B, BD)), Some(&Some(t)), "acknowledged by descent");
-        assert!(drain_e(&mut o, t).is_empty(), "after the ack nothing is forwarded at once");
+        assert!(drain_e(&mut o, t).is_empty(), "a minute after the ack nothing is forwarded at once");
         let with = |d: &[u8; 16]| *d == nd;
         let due = forward::due_offers(o.store_e.conn(), t, &with).unwrap();
         assert_eq!(due, vec![(nd, B, vec![id])]);
@@ -8924,6 +9199,7 @@ mod forward_tests {
         let mut o = linked("si-f2", 92);
         let (own, nd) = (o.e.account_id, o.n.device.device_id);
         let (mut b, _) = start(&mut o, true);
+        ack_at(&mut o, &mut b, T0);
         let t = T0 + 60_000;
         let sent = b.send_content(&own, &text(&b, &own, "only E gets this", t), t, &mut o.rng).unwrap();
         let id = msgs(&sent, &own)[0];
