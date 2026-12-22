@@ -594,10 +594,6 @@ pub(crate) struct DisplayLine {
 }
 
 impl DisplayLine {
-    pub fn new(line: &str, paragraph_rtl: bool) -> Self {
-        Self::new_in(line, 0..line.len(), paragraph_rtl, &[])
-    }
-
     /// The line `range` of `text` (which may hold several paragraphs), with `islands` (in
     /// `text`, from the composer) and the isolates `text` carries, cut to the line, so an
     /// island that a soft wrap splits stays one on both lines; plus the islands grammar and the

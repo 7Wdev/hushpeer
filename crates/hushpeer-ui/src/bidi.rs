@@ -71,6 +71,71 @@ pub fn context_fingerprint(text: &str) -> u64 {
     if mixed { prior ^ PHRASES_FINGERPRINT.load(Ordering::Relaxed) } else { prior }
 }
 
+/// A message as one line of a list, a quote or a pin (`hushpeer_core::bidi_labels::preview`), for
+/// `crate::render_preview`: laid out as its bubble in the conversation on screen.
+pub fn preview(kind: hushpeer_core::MsgKind, raw: &str) -> String {
+    preview_in(kind, raw, None, None)
+}
+
+/// [`preview`], with who sent it in front, of a message in another conversation when `prior` (that
+/// conversation's, [`prior_of`]) is given.
+pub fn preview_in(kind: hushpeer_core::MsgKind, raw: &str, sender: Option<&str>, prior: Option<f32>) -> String {
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        // The chat list asks for the same lines on every frame.
+        static PREVIEWS: std::cell::RefCell<crate::layout_cache::LayoutCache<String>> =
+            std::cell::RefCell::new(crate::layout_cache::LayoutCache::new(512));
+    }
+    let mut h = crate::layout_cache::hasher();
+    (kind as u8).hash(&mut h);
+    raw.hash(&mut h);
+    sender.hash(&mut h);
+    let here = prior.is_none();
+    let prior = prior.unwrap_or_else(conversation_prior);
+    crate::layout_cache::hash_f32(&mut h, prior);
+    if here {
+        PHRASES_FINGERPRINT.load(Ordering::Relaxed).hash(&mut h);
+    }
+    let key = h.finish();
+    if let Some(line) = PREVIEWS.with(|c| c.borrow_mut().get(key)) {
+        return line;
+    }
+    let make = |memory: Option<&PhraseMemory>| hushpeer_core::bidi_labels::preview(kind, raw, sender, prior, memory);
+    let line = if here { with_phrase_memory(make) } else { make(None) };
+    PREVIEWS.with(|c| c.borrow_mut().insert(key, line.clone()));
+    line
+}
+
+/// The direction prior of a conversation, from its last 30 text messages: +1 for each
+/// right-to-left message, -1 for each left-to-right one, averaged. It only breaks ties in
+/// messages whose own evidence is balanced, and decides messages without letters (emoji,
+/// numbers).
+pub fn prior_of(store: &hushpeer_core::ChatStore, conv: &hushpeer_core::Conversation) -> f32 {
+    use hushpeer_core::bidi_intent::DirectionSource;
+    let (mut sum, mut n) = (0.0f32, 0.0f32);
+    for m in conv.messages.iter().rev().take(60) {
+        if n >= 30.0 {
+            break;
+        }
+        let Some(text) = message_text(store, m) else { continue };
+        let intent = paragraph_intent(&text.replace('\n', " "), 0.0);
+        if intent.source != DirectionSource::Prior {
+            sum += if intent.rtl { 1.0 } else { -1.0 };
+            n += 1.0;
+        }
+    }
+    if n > 0.0 { sum / n } else { 0.0 }
+}
+
+/// What the person wrote in a text message; `None` for any other message.
+pub fn message_text<'a>(store: &'a hushpeer_core::ChatStore, m: &hushpeer_core::CompactMessage) -> Option<&'a str> {
+    let raw = store.arena.get(m.text_span());
+    match hushpeer_core::FunkyStyle::decode(m.kind(), raw) {
+        Some((_, body)) => Some(body),
+        None => (m.kind() == hushpeer_core::MsgKind::Regular).then_some(raw),
+    }
+}
+
 /// Direction of the first strong character of `s` (UAX #9 rules P2-P3), if it has one.
 pub fn first_strong_is_rtl(s: &str) -> Option<bool> {
     s.chars().find_map(strong_direction)
@@ -112,6 +177,11 @@ pub fn init_learning(path: PathBuf) {
     *PERSONAL_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
 }
 
+/// Later lessons are used in this run but no longer kept.
+pub(crate) fn stop_saving_learning() {
+    *PERSONAL_PATH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 fn save_learning(personal: &Personal) {
     let path = PERSONAL_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(path) = path {
@@ -132,6 +202,25 @@ fn save_learning(personal: &Personal) {
 pub fn composer_directions(text: &str, forced: Option<bool>, shown: &[Option<bool>]) -> Vec<bool> {
     let personal = with_personal(|p| p.clone());
     directions_with(&personal, text, forced, conversation_prior(), shown)
+}
+
+/// The direction of each paragraph of a box of its own (a search, a name) while it is written:
+/// `forced` when the person set one by hand, else the one it began in (`shown`) for as long as a
+/// letter of that direction is left, else that of its first letter. A few words are not a
+/// sentence: the message model, and the conversation on screen, would turn the box over after
+/// its second word.
+pub fn field_directions(text: &str, forced: Option<bool>, shown: &[Option<bool>]) -> Vec<bool> {
+    text.split('\n')
+        .enumerate()
+        .map(|(i, p)| {
+            let kept = shown.get(i).copied().flatten();
+            explicit_direction(p)
+                .or(forced)
+                .or_else(|| kept.filter(|rtl| p.chars().any(|c| strong_direction(c) == Some(*rtl))))
+                .or_else(|| p.chars().find_map(strong_direction))
+                .unwrap_or(false)
+        })
+        .collect()
 }
 
 fn directions_with(personal: &Personal, text: &str, forced: Option<bool>, prior: f32, shown: &[Option<bool>]) -> Vec<bool> {
@@ -295,6 +384,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_box_keeps_the_direction_it_began_in() {
+        // As the box is typed in, each direction held against the one before it.
+        let typed = |text: &str| {
+            let mut shown = Vec::new();
+            for end in text.char_indices().map(|(i, c)| i + c.len_utf8()) {
+                shown = field_directions(&text[..end], None, &shown).into_iter().map(Some).collect();
+            }
+            shown
+        };
+        assert_eq!(typed("مرحبا hello how are you"), [Some(true)]);
+        assert_eq!(typed("music ليلة موسيقى طويلة"), [Some(false)]);
+        assert_eq!(typed("2026 سهرة"), [Some(true)]);
+        // Something put in front of it does not turn it over; nothing left of it does.
+        assert_eq!(field_directions("سهرة music", None, &[Some(false)]), [false]);
+        assert_eq!(field_directions("سهرة ", None, &[Some(false)]), [true]);
+        assert_eq!(field_directions("music", Some(true), &[Some(false)]), [true]);
+    }
+
+    #[test]
     fn direction_follows_the_writer_not_the_first_letter() {
         set_conversation_prior(0.0);
         assert!(is_rtl_paragraph("שלום 2026"));
@@ -344,7 +452,8 @@ mod tests {
         assert!(paragraph_intent("the best המבורגר בעיר", 0.0).rtl);
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[true]), format!("\u{200F}{text}"));
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[false]), text);
-        assert!(paragraph_intent(text, 0.9).rtl);
+        let text = "see you there نشوفك هناك";
+        assert!(!paragraph_intent(text, 0.0).rtl && paragraph_intent(text, 0.9).rtl);
         assert_eq!(prepare_with(&mut personal, text, None, 0.9, &[true]), format!("\u{200F}{text}"));
         // An island that only this conversation's words give is written into the message.
         let mut memory = PhraseMemory::new();
@@ -379,6 +488,24 @@ mod tests {
         for id in ["en-IL", "en-PK", "az-Latn", "pa-Guru", "sd-Deva"] {
             assert_eq!(keyboard_rtl(id, ""), Some(false), "{id}");
         }
+    }
+
+    #[test]
+    fn a_preview_follows_its_own_chat() {
+        // Can be read either way: the chat it is in decides, not the one on screen.
+        let text = "see you there نشوفك هناك";
+        let first = |prior: Option<f32>| preview_in(hushpeer_core::MsgKind::Regular, text, Some("You"), prior).chars().next();
+        assert_eq!(first(Some(0.9)), Some('\u{200F}'));
+        assert_eq!(first(Some(-0.9)), Some('\u{200E}'));
+        assert_eq!(first(Some(0.9)), Some('\u{200F}'));
+        // The prior of a chat, from its messages.
+        let mut store = hushpeer_core::create_seeded_store(520.0);
+        let chat = store.create_group_chat("x", "", Vec::new());
+        for text in ["كيف حالك", "وين رايحين اليوم", "👍", "on my way"] {
+            store.append_message(chat, store.me, text, hushpeer_core::MsgKind::Regular, None, hushpeer_core::DeliveryState::Sent, true, 520.0);
+        }
+        let prior = prior_of(&store, store.conv(chat).unwrap());
+        assert!(prior > 0.0 && prior < 1.0, "{prior}");
     }
 
     #[test]

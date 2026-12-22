@@ -792,6 +792,49 @@ mod tests {
         }
     }
 
+    /// The set-ups and a revocation's manifest (R1) can wait for the same commit. Each keeps its own
+    /// rows over a failed one, for its own reason, and both are written once, the set-ups first:
+    /// the manifest is sealed in the sessions they make.
+    #[test]
+    fn set_ups_and_a_revocations_manifest_wait_for_the_same_commit() {
+        let now = 1_800_000_060_000;
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (mut eng, _, _, own, devices) = n_with_two_to_set_up(now, &rt);
+        tick_with_a_failed_commit(&mut eng, now);
+        // as a revocation leaves it: the manifest marked, its key set held
+        let live = eng.live.as_mut().unwrap();
+        let v = account::load_manifest(&live.store, &own).unwrap().unwrap().0.version;
+        live.store.conn().execute("INSERT OR REPLACE INTO manifest_publish_pending (id, version) VALUES (1, ?1)", [v as i64]).unwrap();
+        live.aks_held = true;
+        live.publish_manifest(now, &mut hp_crypto::test_rng::TestRng::seeded(5));
+        let waiting = |eng: &Engine| {
+            let l = eng.live.as_ref().unwrap();
+            let keys = |r: &[OutRow]| r.iter().map(|r| (r.to_device, r.envelope)).collect::<Vec<_>>();
+            (keys(&l.link_rows), keys(&l.manifest_rows))
+        };
+        let first = waiting(&eng);
+        assert!(!first.0.is_empty() && !first.1.is_empty(), "control: both wait");
+        for k in 1..4 {
+            // what else was in that commit is not kept with them
+            eng.live.as_mut().unwrap().send_obj(&own, ctype::PREKEY, vec![1], now, &mut hp_crypto::test_rng::TestRng::seeded(k));
+            assert!(!eng.live.as_ref().unwrap().out.is_empty(), "control: another row");
+            tick_with_a_failed_commit(&mut eng, now + k * 1_000);
+            assert!(waiting(&eng) == first, "the same rows, each kind in its place, after failure {k}");
+        }
+        eng.live.as_mut().unwrap().dirty = true;
+        eng.commit_and_release();
+        assert!(waiting(&eng) == (vec![], vec![]));
+        let live = eng.live.as_ref().unwrap();
+        assert!(!live.aks_held);
+        let (mark, sessions, rows) = set_ups(&live.store);
+        assert_eq!((mark, sessions.len(), whole_set_ups(&live.store).len()), (0, 2, 2));
+        let want: Vec<Option<Vec<u8>>> = first.0.iter().chain(&first.1).map(|(d, _)| d.map(|d| d.to_vec())).collect();
+        assert_eq!(rows.into_iter().map(|(_, d)| d).take(want.len()).collect::<Vec<_>>(), want, "the set-ups first, then the manifest");
+        assert!(devices.iter().all(|d| first.1.iter().any(|(x, _)| x.as_ref() == Some(d))), "control: the manifest goes to both");
+        let left: i64 = live.store.conn().query_row("SELECT count(*) FROM manifest_publish_pending", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
     /// A device forgotten (revoked) while its set-up waits after a failed commit gets nothing.
     #[test]
     fn a_waiting_set_up_goes_with_its_device() {

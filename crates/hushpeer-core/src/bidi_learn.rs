@@ -157,13 +157,12 @@ impl Personal {
         out
     }
 
-    /// Reads [`Personal::encode`]'s form, and those of versions 1 and 2, whose models had the first
-    /// ten and sixteen of today's weights (the others start unadjusted). Anything else is
-    /// rejected: another
-    /// length, magic or version, a wrong checksum, or a value that is not finite or out of
+    /// Reads [`Personal::encode`]'s form, and those of versions 1 to 3, whose models had the first
+    /// ten, sixteen and eighteen of today's weights (the others start unadjusted). Anything else is
+    /// rejected: another length, magic or version, a wrong checksum, or a value that is not finite or out of
     /// bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        if ![ENCODED_LEN, ENCODED_LEN_V2, ENCODED_LEN_V1].contains(&bytes.len()) {
+        if ![ENCODED_LEN, ENCODED_LEN_V3, ENCODED_LEN_V2, ENCODED_LEN_V1].contains(&bytes.len()) {
             return Err(DecodeError::Length);
         }
         let (body, crc) = bytes.split_at(bytes.len() - 4);
@@ -172,6 +171,7 @@ impl Personal {
         }
         let stored = match body.get(MAGIC.len()) {
             Some(&VERSION) => FEATURES,
+            Some(3) => FEATURES_V3,
             Some(2) => FEATURES_V2,
             Some(1) => FEATURES_V1,
             _ => return Err(DecodeError::Version),
@@ -201,11 +201,13 @@ impl Personal {
 }
 
 const MAGIC: &[u8; 6] = b"HPDIR1";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 /// The weights of a version 1 record.
 const FEATURES_V1: usize = 10;
 /// Those of a version 2 record.
 const FEATURES_V2: usize = 16;
+/// Those of a version 3 record.
+const FEATURES_V3: usize = 18;
 /// Magic, version, lessons, bias, weights, CRC-32.
 const fn encoded_len(weights: usize) -> usize {
     MAGIC.len() + 1 + 4 + 4 + 4 * weights + 4
@@ -213,6 +215,7 @@ const fn encoded_len(weights: usize) -> usize {
 pub const ENCODED_LEN: usize = encoded_len(FEATURES);
 const ENCODED_LEN_V1: usize = encoded_len(FEATURES_V1);
 const ENCODED_LEN_V2: usize = encoded_len(FEATURES_V2);
+const ENCODED_LEN_V3: usize = encoded_len(FEATURES_V3);
 
 /// Why stored learning was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,9 +261,9 @@ mod tests {
         let mut version = bytes.clone();
         version[6] = VERSION + 1;
         assert_eq!(Personal::decode(&version), Err(DecodeError::Version));
-        // Records of versions 1 and 2 keep what they learnt; their version on today's length is
+        // Records of versions 1 to 3 keep what they learnt; their version on today's length is
         // rejected.
-        for (old_version, weights) in [(1, FEATURES_V1), (2, FEATURES_V2)] {
+        for (old_version, weights) in [(1, FEATURES_V1), (2, FEATURES_V2), (3, FEATURES_V3)] {
             let mut old = bytes[..encoded_len(weights) - 4].to_vec();
             old[6] = old_version;
             old.extend_from_slice(&crate::storage::crc32(&old).to_le_bytes());
@@ -323,6 +326,7 @@ mod tests {
         let right = |set: &[(&str, bool)]| {
             set.iter().filter(|(t, rtl)| paragraph_intent_with(&q.model(), t, 0.0).rtl == *rtl).count()
         };
+        println!("{} of 30 not learnt, {} of 56 left", right(&LABELLED[..30]), right(&LABELLED[30..]));
         assert!(right(&LABELLED[..30]) <= 3, "{} not learnt", right(&LABELLED[..30]));
         assert!(right(&LABELLED[30..]) >= 54, "{} of 56 left", right(&LABELLED[30..]));
         assert!(accuracy(&q.model()) >= 0.6);

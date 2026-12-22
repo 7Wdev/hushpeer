@@ -17,7 +17,7 @@ use crate::sidebar::{render_chat_context_menu_overlay, render_sidebar};
 use crate::theme_state::{FEATURED_WORLDS, ThemeController};
 use crate::timeline::render_timeline_pane;
 use gpui::{prelude::*, *};
-use gpui_kit::base::input::{InputEvent, InputState};
+use crate::smart_input::{SmartInput, SmartInputEvent};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionScheme};
@@ -359,20 +359,20 @@ pub struct HushpeerApp {
     pub settings_scroll: ScrollHandle,
     pub mobile_in_chat: bool,
 
-    pub search_query_state: Entity<InputState>,
+    pub search_query_state: Entity<SmartInput>,
     pub in_chat_search_open: bool,
-    pub in_chat_search_state: Entity<InputState>,
+    pub in_chat_search_state: Entity<SmartInput>,
     pub search_hits: Vec<usize>,
     pub search_cursor: usize,
     pub last_search_us: u64,
 
-    pub composer_state: Entity<crate::smart_input::SmartInput>,
+    pub composer_state: Entity<SmartInput>,
     pub composer_fx: ComposerFxMode,
     pub shoutout_lang_idx: usize,
     pub media_tray_open: bool,
     pub emoji_picker_open: bool,
     pub emoji_cat_idx: usize,
-    pub emoji_search_state: Entity<InputState>,
+    pub emoji_search_state: Entity<SmartInput>,
     pub emoji_scroll: ScrollHandle,
     pub emoji_skin_tone: usize,
     pub recent_emojis: Vec<SharedString>,
@@ -445,14 +445,16 @@ pub struct HushpeerApp {
     pub style_matrix_page: Option<usize>,
     /// Preview only: a running frame-time measurement (`--preview-menu=perf-<kind>`).
     pub perf_run: Option<PerfRun>,
+    /// Preview only: nothing of this run is written to disk (`keep_nothing`).
+    keeps_nothing: bool,
     pub rendered_counter: Rc<Cell<usize>>,
     pub last_viewport_w: f32,
     pub last_viewport_h: f32,
 
     pub new_chat_dialog_open: bool,
     pub new_chat_is_group: bool,
-    pub dialog_name_state: Entity<InputState>,
-    pub dialog_desc_state: Entity<InputState>,
+    pub dialog_name_state: Entity<SmartInput>,
+    pub dialog_desc_state: Entity<SmartInput>,
     pub dialog_selected_members: Vec<UserId>,
 
     pub invite_link_dialog_open: bool,
@@ -505,64 +507,56 @@ impl HushpeerApp {
         let mut timeline_lists = HashMap::new();
         timeline_lists.insert(active_conv, timeline_list.clone());
 
-        let search_query_state = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
+        let search_query_state = cx.new(|cx| SmartInput::single_line(cx).placeholder("Search chats"));
         let in_chat_search_state =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search in conversation..."));
+            cx.new(|cx| SmartInput::single_line(cx).placeholder("Search in conversation..."));
         let composer_state = cx.new(|cx| {
-            crate::smart_input::SmartInput::new(cx)
+            SmartInput::new(cx)
                 .placeholder("Message")
                 .max_lines(6)
         });
         let emoji_search_state =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search emojis..."));
-        let dialog_name_state = cx.new(|cx| InputState::new(window, cx));
-        let dialog_desc_state = cx.new(|cx| InputState::new(window, cx));
+            cx.new(|cx| SmartInput::single_line(cx).placeholder("Search emojis..."));
+        let dialog_name_state = cx.new(SmartInput::single_line);
+        let dialog_desc_state = cx.new(SmartInput::single_line);
 
-        cx.subscribe_in(&emoji_search_state, window, |this, state, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::Change) {
-                let cur = state.read(cx).value().to_string();
-                if let std::borrow::Cow::Owned(enc) = crate::encode_emojis_for_input(&cur) {
-                    state.update(cx, |s, cx| s.set_value(enc, window, cx));
-                }
+        cx.subscribe(&emoji_search_state, |this, _, event: &SmartInputEvent, cx| {
+            if *event == SmartInputEvent::Change {
                 this.emoji_scroll.set_offset(point(px(0.0), px(0.0)));
                 cx.notify();
             }
         })
         .detach();
 
-        cx.subscribe_in(&dialog_name_state, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.submit_new_chat_dialog(window, cx);
+        cx.subscribe_in(&dialog_name_state, window, |this, _, event: &SmartInputEvent, window, cx| {
+            match event {
+                SmartInputEvent::PressEnter => this.submit_new_chat_dialog(window, cx),
+                // The field's label floats above what is written.
+                SmartInputEvent::Change => cx.notify(),
+                SmartInputEvent::Reflow => {}
             }
         })
         .detach();
 
-        cx.subscribe_in(&search_query_state, window, |_, state, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::Change) {
-                let cur = state.read(cx).value().to_string();
-                if let std::borrow::Cow::Owned(enc) = crate::encode_emojis_for_input(&cur) {
-                    state.update(cx, |s, cx| s.set_value(enc, window, cx));
-                }
+        cx.subscribe(&dialog_desc_state, |_, _, event: &SmartInputEvent, cx| {
+            if *event == SmartInputEvent::Change {
                 cx.notify();
             }
         })
         .detach();
 
-        cx.subscribe_in(
-            &in_chat_search_state,
-            window,
-            |this, state, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                    if matches!(event, InputEvent::Change) {
-                        let cur = state.read(cx).value().to_string();
-                        if let std::borrow::Cow::Owned(enc) = crate::encode_emojis_for_input(&cur) {
-                            state.update(cx, |s, cx| s.set_value(enc, window, cx));
-                        }
-                    }
-                    this.run_in_chat_search(cx);
-                }
-            },
-        )
+        cx.subscribe(&search_query_state, |_, _, event: &SmartInputEvent, cx| {
+            if *event == SmartInputEvent::Change {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe(&in_chat_search_state, |this, _, event: &SmartInputEvent, cx| {
+            if *event != SmartInputEvent::Reflow {
+                this.run_in_chat_search(cx);
+            }
+        })
         .detach();
 
         // The composer draws emoji itself (colour font, flags), so its text is stored as typed;
@@ -570,12 +564,12 @@ impl HushpeerApp {
         cx.subscribe_in(
             &composer_state,
             window,
-            |this, _state, event: &crate::smart_input::SmartInputEvent, window, cx| match event {
-                crate::smart_input::SmartInputEvent::PressEnter => {
+            |this, _state, event: &SmartInputEvent, window, cx| match event {
+                SmartInputEvent::PressEnter => {
                     this.send_current_message(window, cx);
                 }
-                crate::smart_input::SmartInputEvent::Change
-                | crate::smart_input::SmartInputEvent::Reflow => cx.notify(),
+                SmartInputEvent::Change
+                | SmartInputEvent::Reflow => cx.notify(),
             },
         )
         .detach();
@@ -676,6 +670,7 @@ impl HushpeerApp {
             composer_tool_probes: (0..4).map(|_| std::rc::Rc::default()).collect(),
             style_matrix_page: None,
             perf_run: None,
+            keeps_nothing: false,
             rendered_counter: Rc::new(Cell::new(0)),
             last_viewport_w: 1220.0,
             last_viewport_h: 800.0,
@@ -848,7 +843,7 @@ impl HushpeerApp {
                     .map_or("Someone", |u| u.name.as_str())
                     .to_string();
                 let raw = self.store.arena.get(m.text_span());
-                let snippet = hushpeer_core::summarize_message_preview(m.kind(), raw);
+                let snippet = crate::bidi::preview(m.kind(), raw);
                 self.last_reply_preview = Some((sender_name, snippet));
             }
         }
@@ -878,9 +873,9 @@ impl HushpeerApp {
             .and_then(|c| c.find_msg_index(msg_id).map(|i| &c.messages[i]))
             .map(|m| {
                 let raw = self.store.arena.get(m.text_span());
-                hushpeer_core::summarize_message_preview(m.kind(), raw)
+                crate::bidi::preview(m.kind(), raw)
             })
-            .unwrap_or_else(|| editable.clone());
+            .unwrap_or_else(|| crate::bidi::preview(hushpeer_core::MsgKind::Regular, &editable));
 
         self.reply_to = None;
         self.staged_attachments.clear();
@@ -2162,8 +2157,7 @@ impl HushpeerApp {
     }
 
     pub fn run_in_chat_search(&mut self, cx: &mut Context<Self>) {
-        let raw_q = self.in_chat_search_state.read(cx).value().to_string();
-        let query = crate::decode_emojis_from_input(&raw_q).into_owned();
+        let query = self.in_chat_search_state.read(cx).value().to_string();
         let t0 = Instant::now();
         if let Some(conv) = self.store.conv(self.active_conv) {
             self.search_hits = search_conversation(&self.store.arena, &conv.messages, &query, 500);
@@ -2366,10 +2360,8 @@ impl HushpeerApp {
     }
 
     pub fn submit_new_chat_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = crate::decode_emojis_from_input(&self.dialog_name_state.read(cx).value())
-            .into_owned();
-        let desc = crate::decode_emojis_from_input(&self.dialog_desc_state.read(cx).value())
-            .into_owned();
+        let name = self.dialog_name_state.read(cx).value().to_string();
+        let desc = self.dialog_desc_state.read(cx).value().to_string();
         let members = std::mem::take(&mut self.dialog_selected_members);
         let new_id = if self.new_chat_is_group {
             self.store.create_group_chat(&name, &desc, members)
@@ -2694,7 +2686,18 @@ impl HushpeerApp {
         cx.notify();
     }
 
+    /// Preview only: from now on this run writes neither its state nor what it learns about
+    /// writing direction. A preview fills the person's own chats with made-up names and
+    /// messages, and the saved state is filed by chat title.
+    pub fn keep_nothing(&mut self) {
+        self.keeps_nothing = true;
+        crate::bidi::stop_saving_learning();
+    }
+
     pub fn persist_now(&self) {
+        if self.keeps_nothing {
+            return;
+        }
         let _ = save_state(&self.store, self.theme.to_prefs());
     }
 
@@ -2802,7 +2805,7 @@ impl HushpeerApp {
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(on_surf_var)
-                                        .child(active_title),
+                                        .child(crate::render_name(&active_title)),
                                 ),
                         )
                     }),
@@ -2866,10 +2869,8 @@ impl HushpeerApp {
 }
 
 impl HushpeerApp {
-    /// Sets the writing-direction prior (`bidi::set_conversation_prior`) from the last 30 text
-    /// messages of the open conversation: +1 for each right-to-left message, -1 for each
-    /// left-to-right one, averaged. It only breaks ties in messages whose own evidence is
-    /// balanced, and decides messages without letters (emoji, numbers).
+    /// Sets the writing-direction prior of the open conversation (`bidi::prior_of`) and its word
+    /// pairs.
     fn refresh_direction_prior(&mut self) {
         let Some(conv) = self.store.conv(self.active_conv) else {
             return;
@@ -2879,30 +2880,15 @@ impl HushpeerApp {
             return;
         }
         self.direction_prior_key = Some(key);
-        let mut sum = 0.0f32;
-        let mut n = 0.0f32;
         // The conversation's word pairs, for phrases that come back with an insertion
         // (`bidi_islands::PhraseMemory`; in memory only).
         let mut phrases = hushpeer_core::bidi_islands::PhraseMemory::new();
-        for (i, m) in conv.messages.iter().rev().take(300).enumerate() {
-            let raw = self.store.arena.get(m.text_span());
-            let text = match hushpeer_core::FunkyStyle::decode(m.kind(), raw) {
-                Some((_, body)) => body,
-                None if m.kind() == hushpeer_core::MsgKind::Regular => raw,
-                None => continue,
-            };
-            phrases.remember(text);
-            if i >= 60 || n >= 30.0 {
-                continue;
+        for m in conv.messages.iter().rev().take(300) {
+            if let Some(text) = crate::bidi::message_text(&self.store, m) {
+                phrases.remember(text);
             }
-            let intent = hushpeer_core::bidi_intent::paragraph_intent(&text.replace('\n', " "), 0.0);
-            if intent.source == hushpeer_core::bidi_intent::DirectionSource::Prior {
-                continue;
-            }
-            sum += if intent.rtl { 1.0 } else { -1.0 };
-            n += 1.0;
         }
-        crate::bidi::set_conversation_prior(if n > 0.0 { sum / n } else { 0.0 });
+        crate::bidi::set_conversation_prior(crate::bidi::prior_of(&self.store, conv));
         crate::bidi::set_conversation_phrases(phrases);
     }
 }
