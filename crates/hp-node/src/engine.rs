@@ -3059,12 +3059,14 @@ fn own_copy_op(own: &[u8; 32], sender: &[u8; 32], obj: &ContentObject) -> Option
 
 /// A prekey record from `peer`'s fan-out (M1a §5.4), checked against `peer`'s stored manifest: a
 /// contact's, or the own one for an own other device's record (`own_copy_op`). A record naming
-/// this device is not stored: this device's prekeys are its own (`own_spk`).
-fn apply_prekey(store: &mut Store, account: &Account, peer: &[u8; 32], bytes: &[u8], now: u64) {
+/// this device is not stored: this device's prekeys are its own (`own_spk`). A record that comes
+/// before the manifest that lists its device waits for it (`account::receive_prekey`), and is
+/// checked and stored when that manifest is accepted (`IdentityEvent::PrekeysAcceptedLate`).
+fn apply_prekey(store: &mut Store, account: &Account, peer: &[u8; 32], bytes: &[u8], now: u64, rng: &mut dyn CryptoRng) {
     if *peer == account.account_id && hp_wire::PrekeyRecord::decode(bytes).is_ok_and(|r| r.device_id == account.device.device_id) {
         return;
     }
-    let _ = account::accept_prekey(store, peer, bytes, now);
+    let _ = account::receive_prekey(store, peer, bytes, now, rng);
 }
 
 /// What one run of the upkeep did.
@@ -4316,7 +4318,12 @@ impl Live {
                             // deletes the outbox rows of the devices it drops, and the router
                             // drops their bundles (Stand-in's review of step 5, finding 2)
                             let queued = queued_bundles(&self.store, &peer);
-                            if let Ok((decision, _)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
+                            if let Ok((decision, late)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
+                                // prekey records that came before this manifest are stored now, as
+                                // a record accepted at once would have been (M1a §5.4)
+                                if let Some(account::IdentityEvent::PrekeysAcceptedLate { devices, .. }) = &late {
+                                    trace(format_args!("{} prekey records accepted late", devices.len()));
+                                }
                                 forget_removed(&mut self.dev, &peer, &decision);
                                 if let ManifestDecision::Store { removed } = &decision {
                                     // M5a §4.4: a revoked own device is forgotten by the repair
@@ -4351,7 +4358,7 @@ impl Live {
                     }
                     ctype::PREKEY => {
                         if prekey_sender_ok(&self.store, &self.account, &peer, from) {
-                            apply_prekey(&mut self.store, &self.account, &peer, &bytes, now);
+                            apply_prekey(&mut self.store, &self.account, &peer, &bytes, now, rng);
                         }
                     }
                     ctype::ADDRESS_KEY_SET => {
@@ -5514,7 +5521,7 @@ mod own_delivery_tests {
             let sender = dev_n.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|x| x.sender_account).unwrap();
             let obj = ContentObject::decode(&content).unwrap();
             if let Some(IdOp::Control(peer, ctype::PREKEY, bytes, _)) = own_copy_op(&own, &sender, &obj) {
-                apply_prekey(&mut store_n, &n, &peer, &bytes, now);
+                apply_prekey(&mut store_n, &n, &peer, &bytes, now, &mut rng);
                 applied += 1;
             }
         }
@@ -5522,7 +5529,7 @@ mod own_delivery_tests {
         assert_eq!(spk_of(&store_n, &own, &e.device.device_id), Some(2), "N holds E's new prekey record");
 
         // a record that names N itself is not stored as an own device's record
-        apply_prekey(&mut store_n, &n, &own, &n_rec, now);
+        apply_prekey(&mut store_n, &n, &own, &n_rec, now, &mut rng);
         assert_eq!(spk_of(&store_n, &own, &n.device.device_id), None);
         // a contact's content and an own copy of anything else are no own prekey records
         let pk = ContentObject { ctype: ctype::PREKEY, sent_ms: now, parents: vec![], payload: n_rec.clone() };
@@ -7026,7 +7033,7 @@ mod own_prekey_tests {
                 && let Some(IdOp::Control(peer, ctype::PREKEY, bytes, from)) = own_direct_op(&own, &account, device, ct, payload)
                 && prekey_sender_ok(&o.store_n, &o.n, &peer, from)
             {
-                apply_prekey(&mut o.store_n, &o.n, &peer, &bytes, now);
+                apply_prekey(&mut o.store_n, &o.n, &peer, &bytes, now, &mut o.rng);
                 applied += 1;
             }
         }
@@ -7059,7 +7066,7 @@ mod own_prekey_tests {
         let payload = || hp_session::ControlPayload(zeroize::Zeroizing::new(rec.clone()));
         assert!(own_direct_op(&own, &B, BD, ctype::PREKEY, payload()).is_none());
         // a contact's prekey content is checked against the contact's manifest, never the own one
-        apply_prekey(&mut o.store_n, &o.n, &B, &rec, now);
+        apply_prekey(&mut o.store_n, &o.n, &B, &rec, now, &mut o.rng);
         assert_eq!(spk_of(&o.store_n, &own, &o.e.device.device_id), Some(1));
         // an own session whose peer device is no longer in the own manifest
         let Some(IdOp::Control(peer, _, _, _)) = own_direct_op(&own, &own, [0x77; 16], ctype::PREKEY, payload()) else { panic!() };
