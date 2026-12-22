@@ -172,7 +172,7 @@ fn handshake(mut sc: Scenario, k: usize) -> usize {
     let (mut from_n, mut from_e) = (DevlinkReassembly::default(), DevlinkReassembly::default());
     let steps = core::mem::take(&mut sc.steps);
     // Hello
-    let out = n.on_link_up(nl, true, now, &mut Script(VecDeque::from([sc.draw("N", "sk_N seed (X-Wing secret key)"), sc.draw("N", "nonce_N")])));
+    let out = n.on_link_up(nl, &[0xE; 32], true, true, now, &mut Script(VecDeque::from([sc.draw("N", "sk_N seed (X-Wing secret key)"), sc.draw("N", "nonce_N")])));
     let (m, frames) = messages(&mut from_n, &out);
     check(&steps[0], &m[0], &format!("{name}: Hello"));
     // Offer

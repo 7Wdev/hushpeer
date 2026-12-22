@@ -46,6 +46,12 @@ fn node_rotating(name: &str, port: u16, peers: &[u16], seed: u64, rotation: Dura
     for p in peers {
         cfg.peers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *p));
     }
+    started(cfg, seed)
+}
+
+/// Starts a node with `cfg`, its vault in memory.
+fn started(cfg: Config, seed: u64) -> Node {
+    let dir = cfg.dir.clone();
     let mut r = TestRng::seeded(seed);
     let plat = Platform {
         vault: Box::new(InMemoryVault::new(&mut r)),
@@ -296,4 +302,193 @@ fn how_much_of_the_manifest_the_contact_has() {
         println!("| {count} pieces | {held} | {has} |");
     }
     println!("and {others} other envelopes of E's for the contact");
+}
+
+/// `code` with other addresses in it (a code names up to four; the user's PC may list a VPN's or a
+/// virtual adapter's first).
+fn with_hints(code: &Secret, hints: &[SocketAddr]) -> Secret {
+    let mut c = code.with_secret(|t| hp_wire::devlink::LinkCode::from_text(t).unwrap());
+    c.hints = hints
+        .iter()
+        .map(|a| match a.ip() {
+            IpAddr::V4(ip) => hp_wire::devlink::LinkHint::V4 { addr: ip.octets(), port: a.port() },
+            IpAddr::V6(ip) => hp_wire::devlink::LinkHint::V6 { addr: ip.octets(), port: a.port() },
+        })
+        .collect();
+    Secret::new(c.to_text().unwrap().to_string())
+}
+
+fn local(port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+}
+
+/// E with an account and its code.
+fn e_with_code(name: &str, port: u16, seed: u64) -> (Node, Secret) {
+    let mut a = node(name, port, &[], seed);
+    a.tx.send(Command::CreateAccount { display_name: "Alice".into() });
+    a.wait(30, "Alice ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    a.tx.send(Command::LinkDevice);
+    let code = a.wait(30, "the code", |e| if let Event::LinkCode { code } = e { Some(code.clone()) } else { None });
+    (a, code)
+}
+
+/// N joins by `code`: the time until it shows the digits. Then the link is finished.
+fn join_by(a: &mut Node, n: &mut Node, code: Secret) -> Duration {
+    n.wait(30, "N started", |e| matches!(e, Event::Started { has_account: false, .. }).then_some(()));
+    let t = Instant::now();
+    n.tx.send(Command::JoinWithCode { code, label: "phone".into() });
+    let digits = n.wait(60, "digits on N", |e| if let Event::LinkDigits { digits } = e { Some(*digits) } else { None });
+    let took = t.elapsed();
+    a.tx.send(Command::ConfirmLink { digits, copy_history: true });
+    n.wait(60, "the account on N", |e| matches!(e, Event::LinkAccount { .. }).then_some(()));
+    n.tx.send(Command::ConfirmJoin { accept: true });
+    n.wait(60, "history on N", |e| matches!(e, Event::HistoryCopied { complete: true, .. }).then_some(()));
+    a.wait(60, "N confirmed on E", |e| matches!(e, Event::LinkDone { device: Some(_) }).then_some(()));
+    for (who, log) in [("E", &a.log), ("N", &n.log)] {
+        assert!(!log.iter().any(|e| matches!(e, Event::LinkFailed { .. } | Event::LinkCodeAttacked)), "{who}: {log:?}");
+    }
+    took
+}
+
+/// Two addresses that nobody answers at stand before E's in the code: N does not wait for them.
+#[test]
+fn dead_addresses_before_the_real_one_cost_no_wait() {
+    let (mut a, code) = e_with_code("hda", 47371, 81);
+    // bound, so that nothing answers at all, not even with an error
+    let dead: Vec<std::net::UdpSocket> = (0..2).map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
+    let mut hints: Vec<SocketAddr> = dead.iter().map(|s| s.local_addr().unwrap()).collect();
+    hints.push(local(47371));
+    let mut n = node("hdn", 47372, &[], 82);
+    let took = join_by(&mut a, &mut n, with_hints(&code, &hints));
+    eprintln!("digits after {took:?}, the third address being E's");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+/// E is reached at two of its addresses at once: one session, and the code is not taken for one
+/// that two devices know (`CodeSeenTwice`).
+#[test]
+fn two_addresses_of_one_device_make_one_session() {
+    let mut a = {
+        let dir = std::env::temp_dir().join(format!("hp-node-link-hta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::new(dir.clone());
+        cfg.discovery = false;
+        cfg.port = 47381;
+        cfg.lan = Some(["127.0.0.1", "127.0.0.2"].map(|x| hp_platform::LanIf { name: "test".into(), addr: x.parse().unwrap(), default_route: false }).to_vec());
+        cfg.rotation = Duration::from_secs(3600);
+        started(cfg, 83)
+    };
+    a.tx.send(Command::CreateAccount { display_name: "Alice".into() });
+    a.wait(30, "Alice ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    a.tx.send(Command::LinkDevice);
+    let code = a.wait(30, "the code", |e| if let Event::LinkCode { code } = e { Some(code.clone()) } else { None });
+    assert_eq!(code.with_secret(|t| hp_wire::devlink::LinkCode::from_text(t).unwrap()).hints.len(), 2, "control: both are in the code");
+    let mut n = node("htn", 47382, &[], 84);
+    join_by(&mut a, &mut n, code);
+}
+
+/// The first address belongs to another device of the network that runs the app too: it answers
+/// the link and not the code. N goes on with E's.
+#[test]
+fn another_device_at_the_first_address_does_not_end_the_link() {
+    let (mut a, code) = e_with_code("hwa", 47391, 85);
+    let mut c = node("hwc", 47392, &[], 86);
+    c.tx.send(Command::CreateAccount { display_name: "Carol".into() });
+    c.wait(30, "Carol ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    let mut n = node("hwn", 47393, &[], 87);
+    let took = join_by(&mut a, &mut n, with_hints(&code, &[local(47392), local(47391)]));
+    eprintln!("digits after {took:?}, the first address being another device's");
+    assert!(took < Duration::from_secs(13), "{took:?}");
+}
+
+/// A node as the app starts it (`hp_api::start`): `Config::new`'s own settings, so it listens on
+/// every address, uses the interfaces the PC has, finds others by mDNS and changes its LAN identity on
+/// time; and the passphrase vault. Only the port, the peers and the internet stay unset, as there.
+fn as_the_app(name: &str) -> Node {
+    let dir = std::env::temp_dir().join(format!("hp-node-link-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let plat = Platform {
+        vault: Box::new(hp_platform::PassphraseVault),
+        auth: Box::new(hp_platform::FixedAuth::new("a passphrase")),
+        power: Arc::new(SimulatedPower::full()),
+        lan_interfaces: Box::new(DefaultLanInterfaces),
+        clock: Arc::new(SystemClock),
+        rng: Box::new(hp_link::rng::OsRng),
+        net: Arc::new(hp_node::preview::OsNet),
+        internet: Arc::new(hp_node::ProductionNet),
+    };
+    let (tx, rx) = start(Config::new(dir.clone()), plat).unwrap();
+    Node { tx, rx, log: Vec::new(), dir }
+}
+
+/// Whether this machine has a LAN to test on. Says so when it has none; prints no address.
+fn has_lan(test: &str) -> bool {
+    use hp_platform::LanInterfaces;
+    let ok = DefaultLanInterfaces.list().iter().any(|i| match i.addr {
+        IpAddr::V4(a) => a.is_private(),
+        IpAddr::V6(_) => false,
+    });
+    if !ok {
+        println!("SKIPPED {test}: this machine has no LAN interface");
+    }
+    ok
+}
+
+/// With the app's own settings, over this PC's own LAN address: Alice and Bob become contacts,
+/// Alice links N with the history, and then N and Bob find each other without a restart of N.
+#[test]
+fn a_link_with_the_apps_own_settings_over_the_real_lan() {
+    if !has_lan("a_link_with_the_apps_own_settings_over_the_real_lan") {
+        return;
+    }
+    let (mut a, mut b) = (as_the_app("rla"), as_the_app("rlb"));
+    for (x, name) in [(&mut a, "Alice"), (&mut b, "Bob")] {
+        x.wait(60, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
+        x.tx.send(Command::CreateAccount { display_name: name.into() });
+        x.wait(120, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    }
+    a.tx.send(Command::CreateInvite { reusable: false });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    b.tx.send(Command::OpenInvite { link });
+    let added = |e: &Event| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None };
+    let conv_b = b.wait(180, "contact at Bob", added);
+    a.wait(180, "contact at Alice", added);
+    for k in 0..20 {
+        b.tx.send(Command::SendText { conv: conv_b, text: format!("before {k}"), reply_to: None, preview: None });
+    }
+    a.wait(120, "the last of 20 messages", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "before 19").then_some(()) } else { None });
+
+    a.tx.send(Command::LinkDevice);
+    let code = a.wait(30, "the code", |e| match e {
+        Event::LinkCode { code } => Some(Ok(code.clone())),
+        Event::Error { detail, .. } => Some(Err(detail.clone())),
+        _ => None,
+    });
+    let code = code.unwrap_or_else(|e| panic!("no code: {e}"));
+    let mut n = as_the_app("rln");
+    let took = join_by(&mut a, &mut n, code);
+    println!("digits after {:.2} s over the real LAN", took.as_secs_f64());
+    n.tx.send(Command::ListConversations);
+    let conv_n = n.wait(30, "N's conversations", |e| if let Event::Conversations(v) = e { Some(v[0].conv) } else { None });
+    n.tx.send(Command::LoadMessages { conv: conv_n, limit: 50 });
+    let items = n.wait(30, "N's messages", |e| if let Event::Messages { items, .. } = e { Some(items.clone()) } else { None });
+    for k in 0..20 {
+        assert_eq!(items.iter().filter(|i| i.text == format!("before {k}")).count(), 1, "message {k} of the history");
+    }
+    // E goes. The links N and Bob have after that (E's old ones end within 5 s of its identity
+    // change) are to each other: they found each other by mDNS
+    a.tx.send(Command::Shutdown);
+    a.wait(30, "E stopped", |e| matches!(e, Event::Stopped).then_some(()));
+    let links = |x: &mut Node| {
+        while let Some(e) = x.rx.recv_timeout(Duration::from_millis(1)) {
+            x.log.push(e);
+        }
+        x.log.iter().rev().find_map(|e| if let Event::LinkStateChanged { lan_links } = e { Some(*lan_links) } else { None }).unwrap_or(0)
+    };
+    std::thread::sleep(Duration::from_secs(12));
+    let end = Instant::now() + Duration::from_secs(40);
+    while (links(&mut n) == 0 || links(&mut b) == 0) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(links(&mut n) > 0 && links(&mut b) > 0, "N and Bob have not found each other: N has {} links, Bob {}", links(&mut n), links(&mut b));
 }

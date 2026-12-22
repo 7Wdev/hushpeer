@@ -2,7 +2,8 @@
 //! frames to and from the drivers (`crate::devlink`), their ticks, and what the drivers ask for.
 //!
 //! **Before an account exists** (a node that runs `JoinWithCode`), the link manager starts with
-//! discovery off and dials only the code's hints. Such a node answers `CHANNEL_DEVLINK` only: it
+//! discovery off, announces nothing and dials only the code's hints; discovery starts once the
+//! account is open. Such a node answers `CHANNEL_DEVLINK` only: it
 //! has no router, and every other frame is dropped, in both directions (the stand-in's point 4).
 //! While a link is under way, `CreateAccount`, `RestoreAccount` and a second `JoinWithCode` are
 //! refused (point 2). Leftover temporary directories are removed at every start without an
@@ -301,9 +302,9 @@ impl Engine {
     /// given to the router); link ups and downs go on to the router too.
     pub(super) fn devlink_link_event(&mut self, e: &LinkEvent, now: u64) -> bool {
         match e {
-            LinkEvent::Up { id, kind, dialed, .. } => {
+            LinkEvent::Up { id, peer, kind, dialed, .. } => {
                 let outs = match self.linking.n.as_mut() {
-                    Some(n) => n.on_link_up(*id, may_be_e(*kind, *dialed), now, &mut *self.plat.rng),
+                    Some(n) => n.on_link_up(*id, peer, *kind == hp_link::LinkKind::Lan, *dialed, now, &mut *self.plat.rng),
                     None => Vec::new(),
                 };
                 self.dl_outs(outs, now);
@@ -335,6 +336,10 @@ impl Engine {
                 self.dl_outs(outs, now);
                 true
             }
+            LinkEvent::DiscoveryFailed(e) => {
+                err(&self.ev, None, ErrorKind::Storage, &format!("links: {e}"));
+                true
+            }
             _ => self.live.is_none(),
         }
     }
@@ -343,7 +348,7 @@ impl Engine {
     pub(super) fn devlink_tick(&mut self, now: u64) {
         let mut outs = self.linking.e.tick(now);
         if let Some(n) = self.linking.n.as_mut() {
-            outs.extend(n.tick(now));
+            outs.extend(n.tick(now, &mut *self.plat.rng));
         }
         if let Some(live) = self.live.as_mut() {
             let own = live.account.account_id;
@@ -374,6 +379,11 @@ impl Engine {
                 DlOut::Dial(a) => {
                     if let Some(m) = self.links.as_ref() {
                         m.add_peer(a);
+                    }
+                }
+                DlOut::Close(l) => {
+                    if let Some(m) = self.links.as_ref() {
+                        m.close(l);
                     }
                 }
                 DlOut::Event(e) => {
@@ -409,6 +419,9 @@ impl Engine {
                             if let Some(m) = self.links.as_ref() {
                                 for p in &self.cfg.peers {
                                     m.add_peer(*p);
+                                }
+                                if self.cfg.discovery {
+                                    m.start_discovery();
                                 }
                             }
                             self.open_link_sessions(now);
@@ -509,22 +522,10 @@ impl Engine {
     }
 }
 
-/// Whether a link that came up may be the one N opened to E: the code's hints are LAN addresses
-/// that N dials itself.
-fn may_be_e(kind: hp_link::LinkKind, dialed: bool) -> bool {
-    dialed && kind == hp_link::LinkKind::Lan
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn n_takes_only_a_lan_link_it_dialed_for_e() {
-        assert!(may_be_e(hp_link::LinkKind::Lan, true));
-        assert!(!may_be_e(hp_link::LinkKind::Lan, false), "another device opened it");
-        assert!(!may_be_e(hp_link::LinkKind::Internet, true) && !may_be_e(hp_link::LinkKind::PeerRelay, true), "a contact's or an anchor's");
-    }
     use crate::devlink::tests::Pair;
 
     /// The stand-in's point 4: before an account exists, only `CHANNEL_DEVLINK` gets anywhere; a
@@ -1094,6 +1095,51 @@ mod lan_hold_tests {
         let code = codes(&mut rx).pop().expect("a code");
         let want: Vec<_> = [[192, 168, 4, 5], [10, 1, 2, 3]].into_iter().map(|addr| hp_wire::devlink::LinkHint::V4 { addr, port }).collect();
         assert_eq!(code.hints, want);
+    }
+
+    /// Fix 3: a device being linked announces nothing until its account is open, and then does,
+    /// without a restart. Watched by mDNS on this machine's own LAN; the port says who it is.
+    #[test]
+    fn a_new_device_is_announced_once_its_account_is_open_and_not_before() {
+        let lan_ifs = hp_platform::LanInterfaces::list(&hp_platform::DefaultLanInterfaces);
+        if lan_ifs.is_empty() {
+            println!("SKIPPED a_new_device_is_announced_once_its_account_is_open_and_not_before: this machine has no LAN interface");
+            return;
+        }
+        let rt = runtime();
+        let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+        let now = p.now;
+        let (mut eng, _rx) = n_engine("disc", now, &rt, NEVER);
+        eng.cfg.discovery = true;
+        eng.cfg.bind = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        eng.cfg.lan = Some(lan_ifs.clone());
+        let (watch, mut seen) = hp_link::mdns::Mdns::start(&lan_ifs).unwrap();
+        let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let outs = ELink::new().start(&[gone.local_addr().unwrap()], now, &mut hp_crypto::test_rng::TestRng::seeded(3)).unwrap();
+        let Some(DlOut::Event(DlEvent::Code(text))) = outs.into_iter().next() else { panic!("a code") };
+        assert!(eng.link_command(1, &Command::JoinWithCode { code: Secret::new(text.to_string()), label: "phone".into() }, now));
+        let port = lan(&eng)[0].port();
+        let mut found = |secs: u64| {
+            let end = std::time::Instant::now() + Duration::from_secs(secs);
+            while std::time::Instant::now() < end {
+                while let Ok(e) = seen.try_recv() {
+                    if matches!(&e, hp_link::mdns::MdnsEvent::Resolved { addrs, .. } if addrs.iter().any(|a| a.port() == port)) {
+                        return true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        assert!(!found(4), "announced without an account");
+        // the link's own end: the store is in place and the account opens
+        p.confirm(false);
+        let store = p.ns.take().unwrap();
+        let account = Account::load(&store).unwrap();
+        eng.dl_outs(vec![DlOut::Ready(Box::new(store), Box::new(account))], now);
+        assert!(eng.live.is_some(), "control: the account is open");
+        assert!(found(15), "not found on the LAN after the account opened");
+        watch.shutdown();
     }
 }
 
