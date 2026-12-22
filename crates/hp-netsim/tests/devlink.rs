@@ -531,22 +531,30 @@ fn what_is_written_while_the_new_device_is_off_right_after_its_link_reaches_it()
 }
 
 /// E stops while its messages still wait for a session with N: they are in its store, and go
-/// after its next start.
+/// after its next start. A message edited or deleted meanwhile does not go: N shows its edit in
+/// its place, and nothing of the deleted one.
 #[test]
 fn what_waits_for_the_new_device_outlasts_a_restart_of_the_old_one() {
     let mut s = setup("ae", Access::named("lte"), Some(BUDGET), 8_400);
     let conv_a = s.a().wait(30, "conv", |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
     let (mut n, _, _) = s.join_to_the_answer(Some(BUDGET), false);
     s.a().wait(60, "device added", |e| matches!(e, Event::DeviceAdded { .. }).then_some(()));
-    let want: Vec<String> = ["one", "two", "three"].map(String::from).to_vec();
-    for t in &want {
-        say(s.a(), conv_a, t.clone());
+    for t in ["one", "two", "to edit", "to delete"] {
+        say(s.a(), conv_a, t.into());
     }
+    let id = |a: &mut App, t: &str| a.wait(30, "the own message", |e| if let Event::MessageChanged { item, .. } = e { (item.text == t).then_some(item.id) } else { None });
+    let (edit, delete) = (id(s.a(), "to edit"), id(s.a(), "to delete"));
+    s.a().tx.send(Command::Edit { conv: conv_a, target: edit, text: "edited".into() });
+    s.a().tx.send(Command::Delete { conv: conv_a, target: delete });
+    let want: Vec<String> = ["one", "two", "edited"].map(String::from).to_vec();
     let at = s.a.take().unwrap().stop();
     let (ha, cpu) = (s.ha, Some(BUDGET));
     s.a = Some(s.again("a", ha, at, cpu));
     n.wait(60, "N's account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
     shows(&mut n, conv_a, &want, 180, "N after E's restart");
+    std::thread::sleep(Duration::from_secs(5));
+    let got = texts(&mut n, conv_a);
+    assert!(!got.iter().any(|t| t == "to edit" || t == "to delete"), "{got:?}");
     let _ = n.stop();
     s.done();
 }

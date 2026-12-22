@@ -265,6 +265,22 @@ pub fn arrive(tx: &Transaction<'_>, a: &Arrival<'_>) -> Result<Vec<Effect>, Stor
     Ok(fx)
 }
 
+/// A `DISAPPEARING` that arrives after a message that an own other device sent under it: that
+/// message has no expiry here yet and would never go, so it gets the one it has on its device
+/// (counted from sending, HLD §6.5). A message this device sent keeps what it had when it was sent.
+pub fn late_timer(tx: &Transaction<'_>, a: &Arrival<'_>, own_device: &[u8; 16]) -> Result<(), StoreError> {
+    let Ok(obj) = ContentObject::decode(a.content) else { return Ok(()) };
+    if let Ok(Content::Disappearing { seconds }) = Content::parse(&obj)
+        && seconds > 0
+    {
+        tx.execute(
+            "UPDATE message SET expires_ms = sent_ms + ?1 WHERE conv_id = ?2 AND sender_account_id = ?3 AND sender_device_id != ?4 AND sent_ms >= ?5 AND expires_ms IS NULL AND deleted = 0 AND content_type IN (1, 2, 11)",
+            params![i64::from(seconds) * 1000, &a.conv[..], &a.own_account[..], &own_device[..], obj.sent_ms as i64],
+        )?;
+    }
+    Ok(())
+}
+
 /// Applies the edits and deletes that arrived before their target `id` (held in `pending_edit`),
 /// in arrival order, and drops them. Called when the target enters: received, or copied by a
 /// device link's history (M5a §2.7, the stand-in's point 1).
@@ -649,6 +665,32 @@ mod tests {
         let mut p = [target; 8].to_vec();
         p.extend_from_slice(text.as_bytes());
         p
+    }
+
+    /// A timer that comes after messages it applies to: only what an own other device sent under
+    /// it and has no expiry yet gets one, counted from sending.
+    #[test]
+    fn a_late_timer_reaches_an_own_other_devices_messages() {
+        let hour = 3_600_000i64;
+        // `insert` writes the sender's device as zeros: another own device, then this one
+        for (this, other_device) in [([7u8; 16], true), ([0u8; 16], false)] {
+            let mut d = db(if other_device { "late-other" } else { "late-own" });
+            for (id, sender, ct, t) in [(1, ALICE, ctype::TEXT, 0), (2, ALICE, ctype::TEXT, 2_000), (3, BOB, ctype::TEXT, 3_000), (4, ALICE, ctype::TEXT, 4_000), (5, ALICE, ctype::EDIT, 5_000), (6, ALICE, ctype::TEXT, 6_000)] {
+                let p = if ct == ctype::EDIT { edit(2, "two") } else { b"text".to_vec() };
+                arrive_msg(&mut d, id, sender, obj(ct, T0 + t, p), i64::from(id));
+            }
+            d.store.conn().execute("UPDATE message SET expires_ms = 5 WHERE message_id = ?1", [&[4u8; 8][..]]).unwrap();
+            d.store.conn().execute("UPDATE message SET deleted = 1 WHERE message_id = ?1", [&[6u8; 8][..]]).unwrap();
+            let timer = |s: u32| obj(ctype::DISAPPEARING, T0 + 1_000, s.to_be_bytes().to_vec());
+            for (body, want2) in [(timer(0), None), (timer(3_600), other_device.then_some(T0 as i64 + 2_000 + hour))] {
+                d.store.transaction(|tx, _| late_timer(tx, &Arrival { conv: CONV, id: [9; 8], sender: ALICE, own_account: ALICE, content: &body, graph_pos: 0, now_ms: T0, read_receipts: true }, &this)).unwrap();
+                let got: Vec<Option<i64>> = {
+                    let mut st = d.store.conn().prepare("SELECT expires_ms FROM message ORDER BY message_id").unwrap();
+                    st.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+                };
+                assert_eq!(got, vec![None, want2, None, Some(5), None, None], "sent before it; under it; the contact's; one that has an expiry; an edit; a deleted one");
+            }
+        }
     }
 
     #[test]

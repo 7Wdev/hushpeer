@@ -223,3 +223,77 @@ fn a_link_outlasts_the_lan_identity_while_the_digits_are_typed() {
 fn a_link_outlasts_the_lan_identity_while_the_account_is_confirmed() {
     link_with_a_pause("the account is confirmed", Duration::from_secs(9), 47351, 65);
 }
+
+/// For the delivery on a LAN (issue #1, 7952089202, point 3): how much of the manifest that a
+/// link publishes a contact has some time later (`DL_SECS`, 27 by default), and what its sender
+/// still holds for it. Three nodes over loopback, each linked to the others; E and the contact write
+/// all the time. Prints a table and checks nothing. With `HP_NODE_TRACE=1` each node also prints
+/// the bundles it refuses ("token bucket").
+#[test]
+#[ignore = "a measurement, run with --ignored --nocapture"]
+fn how_much_of_the_manifest_the_contact_has() {
+    use hp_wire::session::Envelope;
+    use std::collections::BTreeMap;
+    let p = [47361u16, 47362, 47363];
+    let mut a = node("lda", p[0], &[p[1], p[2]], 71);
+    let mut b = node("ldb", p[1], &[p[0], p[2]], 72);
+    for (x, name) in [(&mut a, "Alice"), (&mut b, "Bob")] {
+        x.tx.send(Command::CreateAccount { display_name: name.into() });
+        x.wait(30, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    }
+    a.tx.send(Command::CreateInvite { reusable: false });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    b.tx.send(Command::OpenInvite { link });
+    let added = |e: &Event| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None };
+    let (ca, cb) = (a.wait(120, "contact at Alice", added), b.wait(120, "contact at Bob", added));
+    let mut n = node("ldn", p[2], &[p[0], p[1]], 73);
+    n.wait(30, "N started", |e| matches!(e, Event::Started { .. }).then_some(()));
+    a.tx.send(Command::LinkDevice);
+    let code: Secret = a.wait(30, "the code", |e| if let Event::LinkCode { code } = e { Some(code.clone()) } else { None });
+    n.tx.send(Command::JoinWithCode { code, label: "phone".into() });
+    let digits = n.wait(60, "digits", |e| if let Event::LinkDigits { digits } = e { Some(*digits) } else { None });
+    a.tx.send(Command::ConfirmLink { digits, copy_history: false });
+    n.wait(60, "the account", |e| matches!(e, Event::LinkAccount { .. }).then_some(()));
+    n.tx.send(Command::ConfirmJoin { accept: true });
+    a.wait(60, "device added", |e| matches!(e, Event::DeviceAdded { .. }).then_some(()));
+    let end = Instant::now() + Duration::from_secs(std::env::var("DL_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(27));
+    let mut k = 0;
+    while Instant::now() < end {
+        for (x, c) in [(&a, ca), (&b, cb)] {
+            x.tx.send(Command::SendText { conv: c, text: format!("m{k}"), reply_to: None, preview: None });
+        }
+        k += 1;
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    for x in [&mut a, &mut b] {
+        x.tx.send(Command::Shutdown);
+        x.wait(30, "stopped", |e| matches!(e, Event::Stopped).then_some(()));
+    }
+    let open = |x: &Node, seed| hp_store::Store::open(&x.dir, &mut InMemoryVault::new(&mut TestRng::seeded(seed)), &mut NoAuth).unwrap();
+    let (sa, sb) = (open(&a, 71), open(&b, 72));
+    let own: Vec<u8> = sa.conn().query_row("SELECT account_id FROM account", [], |r| r.get(0)).unwrap();
+    let version = |s: &hp_store::Store| -> i64 { s.conn().query_row("SELECT version FROM manifest WHERE account_id = ?1", [&own], |r| r.get(0)).unwrap() };
+    println!("the contact has the new manifest: {}", version(&sa) == version(&sb));
+    // by object (its content id): its pieces, those E still holds for the contact, those it has
+    let mut objects: BTreeMap<[u8; 16], (u16, usize, i64)> = BTreeMap::new();
+    let mut st = sa.conn().prepare("SELECT envelope FROM outbox WHERE to_account != ?1").unwrap();
+    let rows: Vec<Vec<u8>> = st.query_map([&own], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
+    let mut others = 0;
+    for e in &rows {
+        match Envelope::decode(e) {
+            Ok(Envelope::Chunk(c)) => {
+                let o = objects.entry(c.content_id).or_insert((c.count, 0, 0));
+                o.1 += 1;
+                o.2 = sb.conn().query_row("SELECT count(*) FROM held_chunk WHERE content_id = ?1", [&c.content_id[..]], |r| r.get(0)).unwrap();
+            }
+            _ => others += 1,
+        }
+    }
+    // (a piece has no ack, so E keeps its row until it expires, delivered or not)
+    println!("| object of | E still holds for the contact | the contact has of an unfinished one |");
+    println!("|---|---|---|");
+    for (count, held, has) in objects.values() {
+        println!("| {count} pieces | {held} | {has} |");
+    }
+    println!("and {others} other envelopes of E's for the contact");
+}
