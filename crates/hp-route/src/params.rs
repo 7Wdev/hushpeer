@@ -104,7 +104,9 @@ pub struct RouteParams {
     pub(crate) m5_pull_paced: bool,
     /// M5a: an own Message bundle stays with its sender when L or F hands its last copies over,
     /// with 0 copies: it goes on only straight to its recipient (D, D′), until it is
-    /// acknowledged or expires.
+    /// acknowledged or expires. When the link ends before the peer confirmed the handover, the
+    /// sender has one copy again, to hand over once more (not all: that is `m4_dd_restore_on_down`
+    /// for own bundles, 36 % more traffic in A1 for 0.2 % more delivered).
     pub(crate) m5_own_stays: bool,
     /// M4 (C2): a paused node announces `store_free_kib` = 0 in `Hello`; toward a peer at 0,
     /// senders skip L, G, R and F (D and D′ stay).

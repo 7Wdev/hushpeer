@@ -1796,7 +1796,8 @@ fn a_pull_takes_no_more_than_the_peers_bucket_and_the_rest_outlives_the_link() {
 }
 
 /// M5a: case L hands every copy of an own bundle to a neighbour of its recipient, but the bundle
-/// stays: when the handover is lost, it still goes to the recipient itself, and to nobody else.
+/// stays. When the link ends before the neighbour confirmed the handover, one copy is there to hand
+/// over again; once it is confirmed, the bundle goes only to its recipient.
 #[test]
 fn an_own_bundle_handed_over_whole_stays_until_its_recipient_has_it() {
     let mut rng = TestRng::seeded(82);
@@ -1807,28 +1808,55 @@ fn an_own_bundle_handed_over_whole_stays_until_its_recipient_has_it() {
     let up = |r: &mut Router, link: u64, now: u64, rng: &mut TestRng| {
         r.step(Input::LinkUp { link, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, now, rng);
     };
-    // C is linked to D, and tells A at its next tick (its neighbours' interests)
+    // a link to C, which tells A of its neighbour D: what A sends on it. The first frame that
+    // carries a bundle ends the link and is lost, or `arrives`, and the link lasts two minutes
+    let to_c = |a: &mut Router, c: &mut Router, link: u64, t: u64, arrives: bool, rng: &mut TestRng| {
+        up(a, link, t, rng);
+        up(c, link, t, rng);
+        let mut all = Vec::new();
+        for now in (t..t + 120_000).step_by(1_000) {
+            a.step(Input::Tick, now, rng);
+            c.step(Input::Tick, now, rng);
+            for f in pulled(c, link, now, rng).0 {
+                a.step(Input::Frame { link, plaintext: f }, now, rng);
+            }
+            // the reach filter of C comes with its first tick
+            if now == t {
+                continue;
+            }
+            let (frames, sent) = pulled(a, link, now, rng);
+            for f in frames.into_iter().filter(|_| arrives || sent.is_empty()) {
+                c.step(Input::Frame { link, plaintext: f }, now, rng);
+            }
+            all.extend(sent);
+            if !arrives && !all.is_empty() {
+                break;
+            }
+        }
+        for r in [a, c] {
+            r.step(Input::LinkDown { link }, t + 120_000, rng);
+        }
+        all
+    };
+    // C is linked to D
     up(&mut c, 5, T0, &mut rng);
     up(&mut d, 5, T0, &mut rng);
     for f in pulled(&mut d, 5, T0, &mut rng).0 {
         c.step(Input::Frame { link: 5, plaintext: f }, T0, &mut rng);
     }
-    up(&mut a, 1, T0, &mut rng);
-    up(&mut c, 1, T0, &mut rng);
-    let t = T0 + 60_000;
-    c.step(Input::Tick, t, &mut rng);
-    for f in pulled(&mut c, 1, t, &mut rng).0 {
-        a.step(Input::Frame { link: 1, plaintext: f }, t, &mut rng);
-    }
-    // the frames are lost, and the link ends
-    assert_eq!(pulled(&mut a, 1, t, &mut rng).1, vec![(id, Case::L)]);
-    a.step(Input::LinkDown { link: 1 }, t + 1_000, &mut rng);
-    assert!(a.holds(&id), "its sender keeps it");
-    // its copies are given away: no carrier gets one more
+    let min = 60_000;
+    // lost with its link: it goes again over the next one, and then no more
+    assert_eq!(to_c(&mut a, &mut c, 1, T0, false, &mut rng), vec![(id, Case::L)]);
+    assert!(a.holds(&id) && !c.holds(&id), "its sender keeps it");
+    assert_eq!(to_c(&mut a, &mut c, 2, T0 + 3 * min, true, &mut rng), vec![(id, Case::L)]);
+    assert!(a.holds(&id) && c.holds(&id));
+    assert_eq!(to_c(&mut a, &mut c, 3, T0 + 6 * min, true, &mut rng), vec![]);
+    // no carrier gets one more, its recipient does
+    let t = T0 + 9 * min;
     let mut e = node(9, vec![]);
-    let s = contact(&mut [&mut a, &mut e], 2, t + 2_000, &mut rng, &|_, _| None);
+    let s = contact(&mut [&mut a, &mut e], 4, t, &mut rng, &|_, _| None);
     assert!(s.transfers.is_empty(), "{:?}", s.transfers);
-    let s = contact(&mut [&mut a, &mut d], 3, t + 3_000, &mut rng, &|_, _| Some([9; 16]));
+    let s = contact(&mut [&mut a, &mut d], 6, t + 1_000, &mut rng, &|_, _| Some([9; 16]));
     assert_eq!(s.transfers.iter().filter(|t| t.0 == 0).map(|t| (t.1, t.2)).collect::<Vec<_>>(), vec![(id, Case::D)]);
     assert!(s.to_session.contains(&(1, id)));
 }

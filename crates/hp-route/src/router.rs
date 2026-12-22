@@ -937,7 +937,15 @@ impl Router {
                 // M4 deferred delete: the contact ended before a newer summary confirmed them
                 let (back, keep): (Vec<Handed>, Vec<Handed>) = std::mem::take(&mut self.handed).into_iter().partition(|h| h.link == link);
                 self.handed = keep;
-                let back = if self.p.m4_dd_restore_on_down { back } else { Vec::new() };
+                let back: Vec<Handed> = if self.p.m4_dd_restore_on_down {
+                    back
+                } else if self.p.m5_own_stays {
+                    // M5a: an own bundle that has no copy left gets one back
+                    let bare = |h: &Handed| self.stores.held.get(&h.id).is_some_and(|x| x.from == From::Own && x.copies == 0);
+                    back.into_iter().filter(bare).map(|h| Handed { give: 1, ..h }).collect()
+                } else {
+                    Vec::new()
+                };
                 let ids = self.restore_handed(back, &mut out);
                 let links: Vec<LinkId> = self.links.keys().copied().collect();
                 for l in links {
