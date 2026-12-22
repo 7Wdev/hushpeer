@@ -394,6 +394,7 @@ impl Engine {
         // own devices first: E is the one this device has a link to
         todo.sort_by_key(|k| (k.account != own, k.account, k.device_id));
         let n = todo.len();
+        let first = live.out.len();
         for k in todo {
             match live.dev.setup(&k, None, now, &mut *self.plat.rng) {
                 Ok(evs) => {
@@ -403,7 +404,8 @@ impl Engine {
             }
         }
         live.link_setup = false;
-        // the commit of these rows clears the mark
+        // the commit of these rows clears the mark; one that fails keeps them for the next
+        live.link_rows.extend(live.out.drain(first..));
         live.queued_link_setup = true;
         live.dirty = true;
         trace(format_args!("devlink: {n} sessions set up"));
@@ -612,5 +614,95 @@ mod tests {
         assert!(after.1.contains(&before.1[0]), "the stored one is the same session");
         let new: Vec<_> = after.2.iter().filter(|(i, _)| !before.2.iter().any(|(j, _)| i == j)).collect();
         assert!(!new.is_empty() && new.iter().all(|(_, d)| d.as_deref() == Some(&other[..])), "new rows go to the missing one only");
+    }
+    /// The devices with a whole set-up in the outbox (every fragment of it), one entry for each
+    /// set-up, sorted.
+    fn whole_set_ups(s: &Store) -> Vec<Vec<u8>> {
+        let mut st = s.conn().prepare("SELECT to_device, envelope FROM outbox WHERE to_device IS NOT NULL").unwrap();
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|x| x.unwrap()).collect();
+        /// By device and object id: how many fragments there are, and those found.
+        type Parts = std::collections::BTreeMap<(Vec<u8>, [u8; 8]), (u8, std::collections::BTreeSet<u8>)>;
+        let mut parts = Parts::new();
+        for (d, e) in rows {
+            if let Ok(hp_wire::session::Envelope::Fragment(f)) = hp_wire::session::Envelope::decode(&e) {
+                parts.entry((d, f.object_id)).or_insert((f.count, Default::default())).1.insert(f.index);
+            }
+        }
+        parts.into_iter().filter(|(_, (n, got))| usize::from(*n) == got.len()).map(|((d, _), _)| d).collect()
+    }
+
+    /// N with E and a third own device, both still to be set up: its engine, just started.
+    fn n_with_two_to_set_up(now: u64, rt: &tokio::runtime::Runtime) -> (Engine, SharedVault, PathBuf, [u8; 32], Vec<[u8; 16]>) {
+        let mut p = Pair::new(1, 10, hp_wire::consts::HISTORY_TXN_RECORDS);
+        let me = p.ea.device.device_id;
+        p.label(&me, "laptop");
+        let other = p.add_own_device(Some("tablet"));
+        p.confirm(false);
+        p.ns = None;
+        let vault = SharedVault::of(&mut p);
+        let eng = n_restarted(&p.ndir, vault.clone(), now, rt);
+        (eng, vault, p.ndir.clone(), p.ea.account_id, vec![me, other])
+    }
+
+    /// The first tick, with a storage error in the commit that writes the set-ups.
+    fn tick_with_a_failed_commit(eng: &mut Engine, now: u64) {
+        eng.live.as_ref().unwrap().store.conn().execute_batch("CREATE TEMP TRIGGER injected BEFORE INSERT ON main.outbox BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+        eng.tick(now);
+        eng.commit_and_release();
+        let s = &eng.live.as_ref().unwrap().store;
+        s.conn().execute_batch("DROP TRIGGER injected").unwrap();
+        assert_eq!(set_ups(s), (1, vec![], vec![]), "control: that commit stored nothing");
+    }
+
+    /// The commit that writes the set-ups fails (a storage error) and N goes on. Whatever comes
+    /// next (another commit, the next tick, or a restart at once), every device gets its set-up,
+    /// once: a session is never stored without it, which the next start would skip.
+    #[test]
+    fn set_ups_whose_commit_failed_are_not_lost() {
+        for next in ["a commit", "the next tick", "a restart"] {
+            let now = 1_800_000_060_000;
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let (mut eng, vault, dir, _, devices) = n_with_two_to_set_up(now, &rt);
+            tick_with_a_failed_commit(&mut eng, now);
+            match next {
+                "a commit" => {
+                    eng.live.as_mut().unwrap().dirty = true;
+                    eng.commit_and_release();
+                }
+                "the next tick" => {
+                    eng.tick(now + 1_000);
+                    eng.commit_and_release();
+                }
+                _ => {}
+            }
+            let between = (set_ups(&eng.live.as_ref().unwrap().store).1, whole_set_ups(&eng.live.as_ref().unwrap().store));
+            drop(eng);
+            let mut eng = n_restarted(&dir, vault, now + 120_000, &rt);
+            ticks(&mut eng, now + 120_000);
+            let s = &eng.live.as_ref().unwrap().store;
+            let mut want: Vec<Vec<u8>> = devices.iter().map(|d| d.to_vec()).collect();
+            want.sort();
+            assert_eq!(whole_set_ups(s), want, "after {next}: a set-up for each device, once");
+            let (mark, sessions, _) = set_ups(s);
+            assert_eq!((mark, sessions.len()), (0, 2), "after {next}");
+            let mut stored: Vec<Vec<u8>> = between.0.into_iter().map(|(_, d)| d).collect();
+            stored.sort();
+            assert_eq!(stored, between.1, "after {next}: a session was stored without its set-up");
+            assert_eq!(stored.len(), if next == "a restart" { 0 } else { 2 }, "after {next}: not only at the next start");
+        }
+    }
+
+    /// A device forgotten (revoked) while its set-up waits after a failed commit gets nothing.
+    #[test]
+    fn a_waiting_set_up_goes_with_its_device() {
+        let now = 1_800_000_060_000;
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (mut eng, _, _, own, devices) = n_with_two_to_set_up(now, &rt);
+        tick_with_a_failed_commit(&mut eng, now);
+        let live = eng.live.as_mut().unwrap();
+        live.dev.forget_device(&own, &devices[1]);
+        live.dirty = true;
+        eng.commit_and_release();
+        assert_eq!(whole_set_ups(&eng.live.as_ref().unwrap().store), vec![devices[0].to_vec()]);
     }
 }

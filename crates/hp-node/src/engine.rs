@@ -309,10 +309,15 @@ struct Live {
     /// second time.
     queued_manifest: Option<u64>,
     /// M5a §2.5 step 6: this device was linked and its session set-ups are still to be made
-    /// (`link_setup_pending`, read at start); and whether they are in `out`, so that the commit
-    /// of their rows clears the mark.
+    /// (`link_setup_pending`, read at start); and whether they are in `link_rows`, so that the
+    /// commit of their rows clears the mark.
     link_setup: bool,
     queued_link_setup: bool,
+    /// The set-ups' outbox rows, apart from `out` until a commit has written them: the sessions
+    /// stay in memory when a commit fails, and the next one stores them, so it must have these
+    /// rows too. A session stored without its set-up would be skipped at the next start, and its
+    /// device would never hear from this one.
+    link_rows: Vec<OutRow>,
     /// M4 §6.3: inviters whose request is being rebuilt for a re-send.
     resending: BTreeSet<[u8; 32]>,
     /// M4 §6.3: first requests being built off the engine thread, by inviter (one at a time per
@@ -850,6 +855,7 @@ impl Engine {
             queued_manifest: None,
             link_setup,
             queued_link_setup: false,
+            link_rows: Vec::new(),
             resending: BTreeSet::new(),
             pending_requests: BTreeMap::new(),
             request_jobs: Vec::new(),
@@ -2137,7 +2143,11 @@ impl Engine {
             return;
         }
         let Some(live) = self.live.as_mut() else { return };
-        let out = std::mem::take(&mut live.out);
+        // a new device's session set-ups first (none for a device forgotten since)
+        let mut out = std::mem::take(&mut live.link_rows);
+        out.retain(|r| matches!((&r.to_account, &r.to_device), (Some(a), Some(d)) if live.dev.active_session(a, d).is_some()));
+        let link_rows = out.len();
+        out.append(&mut live.out);
         let arrivals = std::mem::take(&mut live.arrivals);
         let built = std::mem::take(&mut live.built_rows);
         let purged = std::mem::take(&mut live.purged);
@@ -2225,6 +2235,14 @@ impl Engine {
         if let Err(e) = r {
             // the lists on a live link go with the session state they were sealed with
             live.repair.lists_released(false);
+            // the mark says whether they were written: a checkpoint can fail after the commit
+            if sent_link_setup && account::link_setup_pending(&live.store).unwrap_or(true) {
+                // the next commit (the next tick's, at the latest) writes the set-ups with their
+                // sessions
+                out.truncate(link_rows);
+                live.link_rows = out;
+                live.queued_link_setup = true;
+            }
             err(&self.ev, None, ErrorKind::Storage, &format!("commit: {e:?}"));
             return;
         }
