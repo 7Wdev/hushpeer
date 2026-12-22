@@ -8070,7 +8070,7 @@ mod revoke_step_tests {
     /// rows addressed to own device `n`.
     fn at_b(rows: &[Row], own: &[u8; 32], n: &[u8; 16], b: &mut Device, tag: &mut u64, rng: &mut TestRng, now: u64) -> (Vec<(u8, Vec<u8>)>, usize) {
         let (got, to_n) = at_b_all(rows, own, n, b, tag, rng, now);
-        (got.into_iter().filter(|(c, _)| matches!(*c, ctype::MANIFEST | ctype::ADDRESS_KEY_SET)).collect(), to_n)
+        (got.into_iter().filter(|(c, _)| matches!(*c, ctype::MANIFEST | ctype::ADDRESS_KEY_SET | ctype::MAILBOX_ASK)).collect(), to_n)
     }
 
     /// As `at_b`, with every content object B takes, of any type.
