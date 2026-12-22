@@ -7527,8 +7527,9 @@ mod duty_tests {
 #[cfg(test)]
 mod forward_tests {
     use super::own_fixture::{b_known, linked, targets, Own, B, BD, T0};
-    use super::{conv_of, out_rows, own_sender_current};
+    use super::{conv_of, out_rows, outbound, own_sender_current};
     use crate::forward;
+    use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, ENVELOPE_LEN};
     use crate::view;
     use hp_crypto::test_rng::TestRng;
     use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
@@ -7905,6 +7906,43 @@ mod forward_tests {
         assert_eq!(forward::queue_resends(&mut o.store_e, &own, &ed, &B, &conv_of(&B), &[BN], t + 3).unwrap(), 0);
         let acked: i64 = o.store_e.conn().query_row("SELECT count(*) FROM message WHERE acked = 1", [], |r| r.get(0)).unwrap();
         assert_eq!(acked, 3);
+        o.cleanup();
+    }
+
+    /// Late acks of mailbox bundles (orch's ruling, issue #1 7951587530): a bundle that carried
+    /// mailbox tags is built with the 30-day lifetime, so its purge on day 5 is still its routing
+    /// ack; its natural end on day 30 is not.
+    #[test]
+    fn a_mailbox_bundle_acknowledged_on_day_5_counts_one_that_runs_out_on_day_30_does_not() {
+        let mut o = linked("mbox-ack", 76);
+        let own = o.e.account_id;
+        let mut sent = Vec::new();
+        for (i, w) in ["early", "late"].iter().enumerate() {
+            let t = T0 + i as u64;
+            let evs = o.dev_e.send_content(&B, &text(&o.dev_e, &B, w, t), t, &mut o.rng).unwrap();
+            let id = msgs(&evs, &B)[0];
+            sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &out_rows(&B, &own, &evs).0, t, &mut o.rng, |_| Ok(())).unwrap();
+            // the rows' bundle as `build_pending` builds it: mailbox tags and the mailbox lifetime
+            let env: Vec<u8> = o.store_e.conn().query_row("SELECT envelope FROM outbox WHERE message_id = ?1 AND expiry_ms = 0 LIMIT 1", [&id[..]], |r| r.get(0)).unwrap();
+            let env = <[u8; ENVELOPE_LEN]>::try_from(env.as_slice()).unwrap();
+            let expiry = hp_route::mailbox_expiry_ms(t + BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64, &mut o.rng);
+            let b = outbound::unstamped_with(&env, [0x7A; 8], &[[0x7B; 8]], None, expiry, &mut o.rng).unwrap();
+            o.store_e.conn().execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE message_id = ?3", params![b.encode().to_vec(), &b.bundle_id()[..], &id[..]]).unwrap();
+            sent.push((id, *b.bundle_id(), expiry));
+        }
+        let purge = |s: &mut Store, bid: &[u8; 16], now: u64| {
+            s.transaction(|tx, _| {
+                forward::purged(tx, bid, now)?;
+                tx.execute("DELETE FROM outbox WHERE bundle_id = ?1", params![&bid[..]])?;
+                Ok(())
+            })
+            .unwrap();
+        };
+        let acked = |s: &Store, id: &[u8; 8]| -> i64 { s.conn().query_row("SELECT acked FROM message WHERE message_id = ?1", [&id[..]], |r| r.get(0)).unwrap() };
+        purge(&mut o.store_e, &sent[0].1, T0 + 5 * DAY);
+        assert_eq!(acked(&o.store_e, &sent[0].0), 1, "acknowledged on day 5");
+        purge(&mut o.store_e, &sent[1].1, sent[1].2);
+        assert_eq!(acked(&o.store_e, &sent[1].0), 0, "ran out on day 30: no ack");
         o.cleanup();
     }
 
