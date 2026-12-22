@@ -2822,12 +2822,14 @@ fn queued_bundles(store: &Store, account: &[u8; 32]) -> Vec<([u8; 16], [u8; 16])
         .unwrap_or_default()
 }
 
-/// Every session with `account`'s devices goes (its contact was dropped, M1a §6.9).
+/// Every session with `account`'s devices goes (its contact was dropped, M1a §6.9), and every
+/// setup of it in the hold, whose devices have no session (M5a §2.5).
 fn forget_account(dev: &mut Device, account: &[u8; 32]) {
     let devs: BTreeSet<[u8; 16]> = dev.sessions.iter().filter(|s| &s.peer_account == account).map(|s| s.peer_device).collect();
     for d in devs {
         dev.forget_device(account, &d);
     }
+    dev.forget_held_setups(account);
     // M5a §4.5 (B9): `link_contact_device` lost its rows with the contact's
     dev.link_devices.retain(|(a, _)| a != account);
 }
@@ -3878,6 +3880,8 @@ impl Live {
             }
             S::ContactRemoved(acc) => {
                 forget_account(&mut self.dev, &acc);
+                // the held setups' rows go with the next commit
+                self.dirty = true;
                 self.contacts.remove(&acc);
                 self.backup_dirty = true;
                 true
@@ -4308,7 +4312,10 @@ impl Live {
                                 Ok(Ok(())) => self.send_identity(&peer, now, rng),
                                 // the contact and its session rows are gone: its sessions go too,
                                 // or the next commit would write them back
-                                Ok(Err(_)) => forget_account(&mut self.dev, &peer),
+                                Ok(Err(_)) => {
+                                    forget_account(&mut self.dev, &peer);
+                                    self.dirty = true;
+                                }
                                 Err(_) => {}
                             }
                         } else {

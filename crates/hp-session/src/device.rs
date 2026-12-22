@@ -495,6 +495,13 @@ impl Device {
         self.known.retain(|k| !(&k.account == account && &k.device_id == device));
     }
 
+    /// Drops every held setup of `account` (M5a §2.5), for a contact that was removed. By account,
+    /// since a held setup's device has no session here by which to find it. Their fragments leave
+    /// `seen_envelope`, as for any setup that did not open; `seen_setup` keeps every one that did.
+    pub fn forget_held_setups(&mut self, account: &[u8; 32]) {
+        self.drop_held_setups(|h| &h.account == account);
+    }
+
     /// The session id this device would send in to a peer device (tests of §3.7, C5).
     pub fn active_session(&self, account: &[u8; 32], device: &[u8; 16]) -> Option<[u8; 16]> {
         self.active(account, device).map(|i| self.sessions[i].id)
