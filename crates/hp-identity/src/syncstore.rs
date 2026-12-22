@@ -285,6 +285,8 @@ fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> R
     for t in ["DELETE FROM address_key_set WHERE account_id = ?1", "DELETE FROM contact WHERE account_id = ?1"] {
         tx.execute(t, [&account[..]])?;
     }
+    // nor are its prekey records still waiting for its manifest kept (M1a §5.4)
+    crate::account::drop_waiting_prekeys(tx, &account[..])?;
     // a removed or blocked account is no mailbox (§5.2)
     tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account[..]])?;
     // nor forwarded, offered or re-sent to (§4.5, B9)
