@@ -681,7 +681,7 @@ The mobile renderer passes the surface configuration required by the locked vers
 - **6c after the merge of 2026-12-22 (orch's implementor; orch's order).** Done: `origin/main` at 95721fd (rules A and B, the L1 hold, bound links per device, first-open, the shutdown fix) merged into `orch/m5a-6c`, after the merge of f56870c (e83a739). In that merge:
   - **Held edits (`view.rs`):** main shows an edit whose message is missing in the message's place. `apply_held`, shared by a message that arrives and one the history copy brings, takes such an edit out of the view (`a_copied_message_replaces_the_edit_shown_in_its_place`).
   - **An index** in migration 8 (in place; spec §7.7), `message_stand_in` on `message (conv_id, stand_in_for)`: main's lookup scanned the whole conversation for every message that arrives, and the copy would do it for every copied one. Measured on the 10 000 × 2 KB copy, two runs each: desktop 2.74 and 2.76 s with it, 3.53 and 3.69 s without; budget phone 14.75 and 13.08 s against 20.70 and 21.36 s.
-  - **A trap found while measuring:** the query of `apply_held` on `pending_edit` must stay `prepare`, not `prepare_cached`: the cached form took 0.22 ms a call against 0.004 ms, on an empty table, and made the copy 1.8 times slower. Why is not known. Other cached queries with an `ORDER BY` (E's reactions and edges in `load_batch`) are worth checking at the next measurement.
+  - **A trap found while measuring:** the query of `apply_held` on `pending_edit` must stay `prepare`, not `prepare_cached`: the cached form took 0.22 ms a call against 0.004 ms, on an empty table, and made the copy 1.8 times slower. Why is not known. The same was found later for two queries of `load_batch` and one of `take_bodies` (below).
   - **The shutdown:** the engine also drops both link drivers before `Event::Stopped` (`Linking::stop`). A new device's store that is not in place yet is closed and deleted then, since a link does not go on after a restart; before, it stayed on disk, with the account's keys, until the next start. Test: `tests/stop.rs` `a_link_under_way_is_closed_when_the_node_reports_stopped`.
   - **E's commit point** goes through `refresh_contacts` (which opens held set-ups) and `publish_manifest` (which starts rule A's forwarding), so the L1 test `l1_the_contacts_next_message_reaches_the_new_device` (`hp-netsim`, `lte`) is no longer ignored. It passed in 10 of 10 runs in a row: Bob's message was on the new device after 1.13 to 7.02 s.
   - **Gate on the merged tree** (Windows, `hp-*` crates built from scratch, `HP_CRASH_STRIDE=10`, `hp-netsim` single-threaded): clippy clean on 17 crates; release 820 passed, 0 failed, 25 ignored, the crash test among them; privacy clean. Not run on Linux. Committed by orch (b99ba4f). `main` has one commit more since, a2a8c80 (README and pictures only), which is not in it.
@@ -721,6 +721,16 @@ The mobile renderer passes the surface configuration required by the locked vers
   | 1 000 × 20 KB | 1.21 s (1.19–1.31), 16.5 MB/s | 3.77 s (3.37–4.02), 5.3 MB/s |
 
   No slowdown since the merge: b99ba4f, c8c1ce2 and 8438a06 run in turn, 4 runs each at 2 KB, took a median of 3.05, 2.97 and 3.14 s (desktop) and 17.02, 15.52 and 17.23 s (budget phone; 14 to 18 s in each build). The budget phone's 2 KB case is no blocker: D2 is judged on the PC and the S24 at M5a's last step (orch).
+
+  **`load_batch`: two queries no longer cached (uncommitted, handed to orch).** Its reactions and parent-edge queries now use `prepare`. Time per call on the 10 000 × 2 KB copy (20 conversations, a parent edge on nearly every message), desktop, mean of 3 runs, `prepare_cached` against `prepare`:
+
+  | Query | No reactions | A reaction on every third message |
+  |---|---|---|
+  | Messages (stays cached) | 0.81 / 1.54 ms | 0.80 / 1.51 ms |
+  | Reactions | 1.21 / 0.57 ms | 1.26 / 0.57 ms |
+  | Parent edges | 1.10 / 0.46 ms | 1.14 / 0.43 ms |
+
+  The budget phone shows the same pattern. The time of the whole copy does not show it: it varies more between runs than the 0.3 s of E's query time this saves. Why the cached form is slow is not known; it is not so for every query, so measure before changing another.
 
   To do, in this order (a handover after each; the touched crates' tests and clippy are enough for each, and the full gate ran once, after point 5):
   1. The full gate from scratch, with the crash test. Then 6e's engine side against M6. **(a) and (b) not before the measurement on real phones** (orch: D2 is judged on the PC and the S24, not on the simulator's budget phone).

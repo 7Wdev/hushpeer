@@ -207,8 +207,8 @@ fn load_batch(tx: &Transaction<'_>, conv: &[u8; 16], ids: &[[u8; 8]], now_ms: u6
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    // a fixed number of placeholders, so each statement is prepared once: the run padded with
-    // its last id
+    // a fixed number of placeholders, so the cached statement is prepared once: the run padded
+    // with its last id
     let mut keys: Vec<Vec<u8>> = vec![conv.to_vec()];
     keys.extend((0..READ_AHEAD).map(|k| ids.get(k).or(ids.last()).map(|x| x.to_vec()).unwrap_or_default()));
     let m = marks(READ_AHEAD);
@@ -226,7 +226,11 @@ fn load_batch(tx: &Transaction<'_>, conv: &[u8; 16], ids: &[[u8; 8]], now_ms: u6
     let mut reactions: BTreeMap<[u8; 8], Vec<HistoryItem>> = BTreeMap::new();
     {
         let sql = format!("SELECT target, account, op, graph_pos, emoji FROM reaction WHERE conv_id = ?1 AND target IN ({m}) ORDER BY target, account, emoji");
-        let mut st = tx.prepare_cached(&sql)?;
+        // not `prepare_cached`, here and for the edges below: measured in the history copy, the
+        // cached form took twice as long a call (1.2 against 0.6 ms, 1.1 against 0.4 ms), with and
+        // without reactions in the store; the query of the messages above is faster cached
+        // (2026-12-22; `view::apply_held` met the same)
+        let mut st = tx.prepare(&sql)?;
         let it = st.query_map(params_from_iter(keys.iter()), |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)))?;
         for x in it {
             let (t, acc, op, gpos, emoji) = x?;
@@ -240,7 +244,7 @@ fn load_batch(tx: &Transaction<'_>, conv: &[u8; 16], ids: &[[u8; 8]], now_ms: u6
     let mut edges: BTreeMap<[u8; 8], Vec<HistoryItem>> = BTreeMap::new();
     {
         let sql = format!("SELECT message_id, parent_id FROM message_parent WHERE conv_id = ?1 AND message_id IN ({m}) ORDER BY message_id, parent_id");
-        let mut st = tx.prepare_cached(&sql)?;
+        let mut st = tx.prepare(&sql)?;
         let it = st.query_map(params_from_iter(keys.iter()), |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
         for x in it {
             let (mid, pid) = x?;
