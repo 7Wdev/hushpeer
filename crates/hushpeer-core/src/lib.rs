@@ -4,6 +4,7 @@ pub mod arena;
 pub mod bidi_caret;
 pub mod bidi_intent;
 pub mod bidi_islands;
+pub mod bidi_labels;
 pub mod edit_units;
 #[cfg(test)]
 mod bidi_stress;
@@ -28,7 +29,7 @@ pub use model::{
     SUPPORTED_LANGUAGES, ScriptKind, User, UserId, detect_dominant_script, format_bytes,
     script_of, scripts_in, should_auto_funky, summarize_message_preview,
 };
-pub use search::search_conversation;
+pub use search::{search_conversation, search_key};
 pub use seed::create_seeded_store;
 pub use storage::{ThemePrefs, decode_state, encode_state, load_state, save_state};
 pub use virtual_index::{PrefixHeightIndex, VisibleSlice, date_day_bucket, estimate_row_height};

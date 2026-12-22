@@ -203,6 +203,10 @@ follow them and 54 of the 56 others are still right.
 Messages are resolved per paragraph; a short or letterless paragraph inherits the message's
 overall direction, and the conversation's recent direction breaks ties, so "😂😂" or "10:30" in an Arabic chat aligns right.
 
+Names, one-line previews and labels made around a name are not messages and have rules of their
+own: `bidi_labels.rs`, described in [text-rendering.md](text-rendering.md), "Names, previews and
+labels".
+
 ### 4. Isolation for display (`isolate_line`, `display_line`)
 
 At display time only (stored text never changes), each line gets Unicode isolates:
