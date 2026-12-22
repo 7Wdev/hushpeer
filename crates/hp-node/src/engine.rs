@@ -7659,6 +7659,90 @@ mod revoke_step_tests {
         failed_manifest_commit("rv-fail3", 98, 3);
     }
 
+    /// Orch (issue #1, 7928421406): the commit of the revocation's manifest step fails, the node
+    /// restarts, and the first commit after the start fails too. Nothing has left (neither the
+    /// manifest nor the set) and both marks are still set. The next good commit sends both, in
+    /// one commit (M5a §2.6, start-up order): the manifest's rows before the set's, each once,
+    /// nothing to the revoked device; it clears both marks. Same storage error as above.
+    #[test]
+    fn a_failed_manifest_commit_then_a_failed_first_commit_after_a_restart_sends_both_at_the_next_good_commit_manifest_first() {
+        let mut w = world("rv-fail-restart", 101);
+        let own = w.o.e.account_id;
+        let n_id = w.o.n.device.device_id;
+        let now = T0 + 60_000;
+        let fail = "CREATE TEMP TRIGGER rv_fail BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'injected storage error'); END";
+        let marks = |s: &Store| -> (Option<i64>, Option<i64>) {
+            let m = s.conn().query_row("SELECT version FROM manifest_publish_pending WHERE id = 1", [], |r| r.get(0)).ok();
+            let a = s.conn().query_row("SELECT aks_version FROM rotation_unsent WHERE id = 1", [], |r| r.get(0)).ok().flatten();
+            (m, a)
+        };
+        let (dirs, vault) = (w.o.dirs.clone(), std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1))));
+        let (mut eng, rt, mut mer, _evr) = start(&dirs[0], Box::new(vault), now, 101);
+        eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
+        eng.commit_and_release();
+        let end = Instant::now() + Duration::from_secs(900);
+        let signed = loop {
+            match mer.try_recv() {
+                Ok(i @ EngineInput::RevocationSigned(..)) => break i,
+                Ok(_) => {}
+                Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => panic!("no signature: {e:?}"),
+            }
+        };
+        eng.live.as_ref().unwrap().store.conn().execute_batch(fail).unwrap();
+        // the manifest step: the revocation's own transaction is stored, the commit of its sends fails
+        eng.input(signed);
+        eng.commit_and_release();
+        let s = &eng.live.as_ref().unwrap().store;
+        assert!(outbox(s).is_empty(), "nothing committed");
+        let (m, a) = marks(s);
+        assert!(m.is_some() && a.is_some(), "both marks are set: {m:?} {a:?}");
+        let vault = kill(eng);
+        drop(rt);
+
+        // the restart: the first commit after the start fails too
+        let now2 = now + 60_000;
+        let (mut eng, rt, _mer, _evr) = start(&dirs[0], vault, now2, 102);
+        eng.live.as_ref().unwrap().store.conn().execute_batch(fail).unwrap();
+        eng.tick(now2);
+        eng.commit_and_release();
+        let s = &eng.live.as_ref().unwrap().store;
+        assert!(outbox(s).is_empty(), "nothing has left: neither the manifest nor the set");
+        assert_eq!(marks(s), (m, a), "both marks are still set");
+        // B's device back into `known`, as above, so that anything sent to B would reach it
+        let live = eng.live.as_mut().unwrap();
+        if !live.dev.known.iter().any(|k| k.account == B) {
+            live.dev.known.push(b_known());
+        }
+
+        // storage works again: the next good commit (the next minute's check) sends both
+        eng.live.as_ref().unwrap().store.conn().execute_batch("DROP TRIGGER rv_fail").unwrap();
+        let now3 = now2 + 60_000;
+        eng.tick(now3);
+        eng.commit_and_release();
+        let s = &eng.live.as_ref().unwrap().store;
+        let rows = outbox(s);
+        let (got, to_n) = at_b(&rows, &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now3);
+        assert_eq!(to_n, 0, "nothing to the revoked device");
+        let kinds: Vec<u8> = got.iter().map(|(c, _)| *c).collect();
+        assert_eq!(kinds, vec![ctype::MANIFEST, ctype::ADDRESS_KEY_SET], "the manifest's rows before the set's, each once");
+        assert_eq!(marks(s), (None, None), "the commit clears both marks");
+        // and nothing more
+        let now4 = now3 + 60_000;
+        eng.tick(now4);
+        eng.commit_and_release();
+        let rows_b = outbox(&eng.live.as_ref().unwrap().store);
+        let (got, to_n) = at_b(&rows_b[rows.len()..], &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now4);
+        assert_eq!(to_n, 0);
+        assert!(got.is_empty(), "once: {got:?}");
+        let _ = kill(eng);
+        drop(rt);
+        drop(w);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
     fn newer_version(m: &[u8]) -> u64 {
         hp_wire::Manifest::decode(m).unwrap().version
     }
