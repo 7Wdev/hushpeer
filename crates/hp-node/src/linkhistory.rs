@@ -633,6 +633,19 @@ impl Importer {
             // applied if the target reached N live; else shown in its place, as E shows it
             fx.extend(if live(tx, &conv, &target)?.is_some() { view::apply_held(tx, &conv, &target)? } else { view::show_held(tx, &conv, &target)? });
         }
+        // §4.1: the timer the chat had at the link stands in for a timer's message that is not here;
+        // where the copy brought one, that one decides, and what was written before it has none
+        let timers: Vec<(Vec<u8>, Vec<u8>)> = {
+            let mut st = tx.prepare("SELECT c.conv_id, m.message_id FROM conversation c JOIN message m ON m.conv_id = c.conv_id AND m.content_type = 8 WHERE c.timer_base_s IS NOT NULL")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        };
+        for (conv, id) in timers {
+            if let (Some(c), Some(id)) = (arr::<16>(&conv), arr::<8>(&id))
+                && self.copied.contains(&(c, id))
+            {
+                tx.execute("UPDATE conversation SET timer_base_s = NULL WHERE conv_id = ?1", [&conv])?;
+            }
+        }
         // what own devices read, and the contact's receipts, kept for messages that the copy brought
         // (§4.1): the ones kept outside any row, so not among those below
         let kept: Vec<(Vec<u8>, Vec<u8>)> = {

@@ -9519,12 +9519,14 @@ mod no_session_tests {
         for (name, rows, now, want) in [
             ("off-again", vec![(0x61u8, 3_600u32), (0x51, 0), (0x62, 0), (0x52, 0)], None, [true, false]),
             ("on-later", vec![(0x51, 0), (0x61, 3_600), (0x52, 0)], Some(3_600), [false, true]),
-            ("no-row", vec![(0x51, 0), (0x52, 0)], Some(3_600), [true, true]),
+            ("no-row", vec![(0x51, 0), (0x52, 0)], Some(60), [true, true]),
         ] {
             let mut w = W::new(&format!("read-timer-{name}"), 134);
             from_b(&mut w, &[0x51, 0x52]);
             let s = &w.live().store;
-            s.conn().execute("UPDATE conversation SET disappearing_s = ?1 WHERE conv_id = ?2", params![now, &c[..]]).unwrap();
+            // linked under a timer of an hour: it counts only where no timer's message covers one
+            let base = (name == "no-row").then_some(3_600);
+            s.conn().execute("UPDATE conversation SET disappearing_s = ?1, timer_base_s = ?2 WHERE conv_id = ?3", params![now, base, &c[..]]).unwrap();
             for (k, (id, secs)) in rows.iter().enumerate() {
                 let (pos, sent) = (k as i64 + 1, T0 as i64 + k as i64 * 1_000);
                 if *id >= 0x60 {
@@ -9849,7 +9851,7 @@ mod own_copy_tests {
     #[test]
     fn what_n_read_is_read_on_e_and_never_reported() {
         let mut w = W::new("own-reads", 126);
-        w.eng.live.as_ref().unwrap().store.conn().execute("UPDATE conversation SET disappearing_s = 3600", []).unwrap();
+        w.eng.live.as_ref().unwrap().store.conn().execute("UPDATE conversation SET disappearing_s = 3600, timer_base_s = 3600", []).unwrap();
         w.eng.live.as_mut().unwrap().read_receipts = false;
         let at = w.t + 1_000;
         let c = ContentObject { ctype: ctype::READ, sent_ms: at, parents: vec![], payload: [&[1u8][..], &BMSG].concat() };

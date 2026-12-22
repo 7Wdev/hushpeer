@@ -968,3 +968,53 @@ fn a_wrong_device_that_hangs_up_is_left_at_once() {
     p.run();
     assert_eq!(closed(&p.n.on_link_up(99, &OTHER, true, true, p.now, &mut p.rng)), vec![99]);
 }
+
+/// The chat had a timer when N was linked, and it is changed after that. A contact's message that
+/// was sent under the old one goes when it is read on N, whether N has the message that set the
+/// old timer (with the history) or only knows the timer (without), and one sent after the change
+/// goes by the new. With the history, one written before the timer stays.
+#[test]
+fn the_timer_a_chat_had_at_the_link_covers_what_was_sent_under_it() {
+    let hour = 3_600_000i64;
+    let conv = hp_session::store::conv_id(&BOB);
+    for history in [false, true] {
+        let mut p = Pair::new(2, 10, HISTORY_TXN_RECORDS);
+        // E: message 1, the timer, message 2; neither is read
+        let on = |t: u64, s: u32| ContentObject { ctype: ctype::DISAPPEARING, sent_ms: t, parents: vec![], payload: s.to_be_bytes().to_vec() }.encode().unwrap();
+        let put = |s: &Store, id: u8, t: u64, pos: i64, ct: u8, body: &[u8]| {
+            s.conn()
+                .execute(
+                    "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, 1, 0, ?8)",
+                    params![&conv[..], &[id; 8][..], &BOB[..], &[7u8; 16][..], t as i64, i64::from(ct), body, pos],
+                )
+                .unwrap();
+        };
+        p.es.conn().execute("UPDATE message SET graph_pos = 2, sent_ms = ?1 WHERE message_id = ?2", params![(T0 + 2) as i64, &2u64.to_be_bytes()[..]]).unwrap();
+        put(&p.es, 0x71, T0 + 1, 1, ctype::DISAPPEARING, &on(T0 + 1, 3_600));
+        p.es.conn().execute("UPDATE conversation SET disappearing_s = 3600", []).unwrap();
+        p.confirm(history);
+        assert!(p.n_ev.contains(&DlEvent::Linked));
+        let ns = p.ns.as_mut().unwrap();
+        // on N, live: one more under the old timer, the timer off, and one after that
+        let text = |t: u64| ContentObject { ctype: ctype::TEXT, sent_ms: t, parents: vec![], payload: b"live".to_vec() }.encode().unwrap();
+        for (id, t, pos, ct, body) in [(0x72u8, 10, 10, ctype::TEXT, text(T0 + 10)), (0x73, 20, 20, ctype::DISAPPEARING, on(T0 + 20, 0)), (0x74, 30, 30, ctype::TEXT, text(T0 + 30))] {
+            put(ns, id, T0 + t, pos, ct, &body);
+            let a = crate::view::Arrival { conv, id: [id; 8], sender: BOB, own_account: p.ea.account_id, content: &body, graph_pos: pos, now_ms: T0 + t, read_receipts: true };
+            ns.transaction(|tx, _| {
+                crate::view::arrive(tx, &a)?;
+                crate::view::settle(tx, &a, &[9; 16]).map(|_| ())
+            })
+            .unwrap();
+        }
+        let read = T0 + 1_000;
+        let expiry = |s: &mut Store, id: [u8; 8]| -> Option<i64> {
+            s.transaction(|tx, _| crate::view::read_elsewhere(tx, &conv, &p.ea.account_id, &[id], read, read).map(|_| ())).unwrap();
+            s.conn().query_row("SELECT expires_ms FROM message WHERE message_id = ?1", [&id[..]], |r| r.get(0)).unwrap()
+        };
+        let goes = Some(read as i64 + hour);
+        assert_eq!((expiry(ns, [0x72; 8]), expiry(ns, [0x74; 8])), (goes, None), "history {history}: live, under the old timer and after it");
+        if history {
+            assert_eq!((expiry(ns, 1u64.to_be_bytes()), expiry(ns, 2u64.to_be_bytes())), (None, goes), "copied, before the timer and under it");
+        }
+    }
+}

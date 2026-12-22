@@ -160,6 +160,9 @@ ALTER TABLE message ADD COLUMN edit_of BLOB CHECK (edit_of IS NULL OR length(edi
 UPDATE message SET edit_of = substr(body, 14 + 8 * (instr(x'0001020304', substr(body, 11, 1)) - 1), 8)
   WHERE substr(body, 1, 2) = x'0104' AND instr(x'0001020304', substr(body, 11, 1)) > 0
     AND length(body) >= 13 + 8 * instr(x'0001020304', substr(body, 11, 1));
+-- the chat's timer when this store was linked or restored, for messages that no timer's message here covers
+-- (§4.1); set by the import alone, gone once the history copy has brought the timer's message
+ALTER TABLE conversation ADD COLUMN timer_base_s INTEGER;
 CREATE INDEX message_timer ON message (conv_id, graph_pos) WHERE content_type = 8;   -- the DISAPPEARING rows: which timer a message was sent under (§4.1)
 CREATE INDEX message_edit_of ON message (conv_id, edit_of) WHERE edit_of IS NOT NULL;
 -- §2.5 step 6 (orch, issue #1, 7808478619 and 7808579486): a completed setup held until its

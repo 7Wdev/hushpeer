@@ -316,9 +316,7 @@ pub fn apply_kept_receipts(tx: &Transaction<'_>, conv: &[u8; 16], own: &[u8; 32]
 
 /// The contact's message `id` is read at `at`, here or on an own other device: whether it was
 /// unread until now. If it was sent under a timer, it expires that long after the reading (HLD §6.5).
-/// The timer is the one it was sent under, whatever the conversation's is by now. Only when no
-/// timer's message is here at all (a store linked without the history, or restored) is it the
-/// conversation's.
+/// The timer is the one it was sent under, whatever the conversation's is by now.
 pub fn read_message(tx: &Transaction<'_>, conv: &[u8; 16], own: &[u8; 32], id: &[u8; 8], at: i64) -> Result<bool, StoreError> {
     let n = tx.execute(
         "UPDATE message SET read_ms = ?1 WHERE conv_id = ?2 AND message_id = ?3 AND sender_account_id != ?4 AND read_ms IS NULL AND content_type IN (1, 2, 11)",
@@ -327,18 +325,7 @@ pub fn read_message(tx: &Transaction<'_>, conv: &[u8; 16], own: &[u8; 32], id: &
     if n == 0 {
         return Ok(false);
     }
-    let seconds: i64 = match timer_of(tx, conv, id)? {
-        Some((_, s)) => s,
-        None => tx
-            .query_row(
-                "SELECT disappearing_s FROM conversation WHERE conv_id = ?1 AND NOT EXISTS (SELECT 1 FROM message WHERE conv_id = ?1 AND content_type = 8)",
-                [&conv[..]],
-                |r| r.get::<_, Option<i64>>(0),
-            )
-            .optional()?
-            .flatten()
-            .unwrap_or(0),
-    };
+    let seconds = seconds_for(tx, conv, id)?;
     if seconds > 0 {
         tx.execute("UPDATE message SET expires_ms = ?1 + ?2 * 1000 WHERE conv_id = ?3 AND message_id = ?4 AND expires_ms IS NULL", params![at, seconds, &conv[..], &id[..]])?;
     }
@@ -380,6 +367,16 @@ fn timer_of(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8]) -> Result<Optio
     Ok(None)
 }
 
+/// After how many seconds message `id` disappears (0: never): by the timer it was sent under. When
+/// no timer's message here covers it, by the one the conversation had when this store was linked
+/// or restored (`conversation.timer_base_s`), whose message may not have come with it.
+fn seconds_for(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8]) -> Result<i64, StoreError> {
+    if let Some((_, s)) = timer_of(tx, conv, id)? {
+        return Ok(s);
+    }
+    Ok(tx.query_row("SELECT timer_base_s FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get::<_, Option<i64>>(0)).optional()?.flatten().unwrap_or(0))
+}
+
 /// How far back a message's ancestry is searched for a timer.
 const TIMER_ANCESTRY_MAX: usize = 512;
 
@@ -419,7 +416,8 @@ pub fn settle(tx: &Transaction<'_>, a: &Arrival<'_>, own_device: &[u8; 16]) -> R
             "UPDATE message SET delivery = max(delivery, 1) WHERE conv_id = ?1 AND message_id = ?2 AND sender_device_id != ?3",
             params![&a.conv[..], &a.id[..], &own_device[..]],
         )? > 0;
-        if elsewhere && is_shown(obj.ctype) && let Some((_, s)) = timer_of(tx, &a.conv, &a.id)? {
+        if elsewhere && is_shown(obj.ctype) {
+            let s = seconds_for(tx, &a.conv, &a.id)?;
             tx.execute(
                 "UPDATE message SET expires_ms = CASE WHEN ?1 > 0 THEN sent_ms + ?1 * 1000 END WHERE conv_id = ?2 AND message_id = ?3 AND deleted = 0",
                 params![s, &a.conv[..], &a.id[..]],
@@ -963,12 +961,15 @@ mod tests {
     }
 
     /// A conversation whose timer is known, but not the message that set it (a store that was
-    /// linked without the history, or restored): its timer covers what is read.
+    /// linked without the history, or restored): the timer it had then covers what is read, not the
+    /// one it has now. Without either, nothing expires.
     #[test]
     fn a_timer_without_its_message_covers_what_is_read() {
         let mut d = db("timer-bare");
-        d.store.conn().execute("UPDATE conversation SET disappearing_s = 3600", []).unwrap();
+        d.store.conn().execute("UPDATE conversation SET disappearing_s = 60, timer_base_s = 3600", []).unwrap();
         arrive_in_graph(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"a".to_vec()), 10, &[], &THIS);
+        arrive_in_graph(&mut d, 3, ALICE, obj(ctype::TEXT, T0 + 5, b"ours".to_vec()), 11, &[], &THIS);
+        assert_eq!(times(&d, 3).1, Some(T0 as i64 + 5 + HOUR), "an own message from another own device, from sending");
         read_at(&mut d, 1, T0 + 100);
         assert_eq!(times(&d, 1).1, Some(T0 as i64 + 100 + HOUR));
         // one that has an expiry before it is read keeps it
@@ -976,6 +977,10 @@ mod tests {
         d.store.conn().execute("UPDATE message SET expires_ms = 5 WHERE message_id = ?1", [&[2u8; 8][..]]).unwrap();
         read_at(&mut d, 2, T0 + 100);
         assert_eq!(times(&d, 2), (Some(T0 as i64 + 100), Some(5)));
+        d.store.conn().execute("UPDATE conversation SET timer_base_s = NULL", []).unwrap();
+        arrive_in_graph(&mut d, 4, BOB, obj(ctype::TEXT, T0 + 6, b"c".to_vec()), 30, &[], &THIS);
+        read_at(&mut d, 4, T0 + 100);
+        assert_eq!(times(&d, 4), (Some(T0 as i64 + 100), None));
     }
 
     /// The graph decides, not the clocks: a message that descends from the timer was sent under it

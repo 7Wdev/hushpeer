@@ -614,7 +614,8 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
                 sql.push(("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)".to_string(), vec![V::Text(k.to_string()), V::Blob(v)]));
             }
             StateItem::ConversationSetting { conv_id, peer, disappearing_s } => sql.push((
-                "INSERT INTO conversation (conv_id, kind, peer_account_id, disappearing_s) VALUES (?1, 1, ?2, ?3)".to_string(),
+                // §4.1: the message that set the timer is not here, so the timer is also the base
+                "INSERT INTO conversation (conv_id, kind, peer_account_id, disappearing_s, timer_base_s) VALUES (?1, 1, ?2, ?3, ?3)".to_string(),
                 vec![b(conv_id), b(peer), i(i64::from(*disappearing_s))],
             )),
             // held mailbox keys stay on the device that holds them (§5.2): what a mailbox holds
