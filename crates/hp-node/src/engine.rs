@@ -519,7 +519,7 @@ fn direct_row_due(links: &[u64], at: u64, bound: &BTreeMap<u64, DevKey>, lost_bo
 /// An outbox row's expiry from its `expiry_ms` column (0: the usual lifetime from its
 /// `created_ms`, the commit's time), and whether the row is of the usual lifetime (M5a §5.3: a
 /// bundle to an account then carries mailbox tags).
-fn row_expiry(expiry_ms: i64, created_ms: u64) -> (u64, bool) {
+pub(crate) fn row_expiry(expiry_ms: i64, created_ms: u64) -> (u64, bool) {
     let expiry = if expiry_ms > 0 { expiry_ms as u64 } else { created_ms + outbound::LIFETIME_MS };
     (expiry, expiry >= created_ms.saturating_add(outbound::LIFETIME_MS))
 }

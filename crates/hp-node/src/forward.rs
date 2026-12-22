@@ -115,15 +115,18 @@ pub(crate) fn manifest_sent(store: &mut Store, peer: &[u8; 32], id: &[u8; 8]) ->
 /// the row's expiry is its routing ack. It marks the message acknowledged by the conversation's
 /// account (rule B) and, for a `MANIFEST` that a watch waits on, that device's ack (rule A).
 pub(crate) fn purged(tx: &Transaction<'_>, bundle_id: &[u8; 16], now: u64) -> Result<(), StoreError> {
-    // (to_account, to_device, conv_id, message_id, expiry_ms)
-    type Row = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<i64>);
+    // (to_account, to_device, conv_id, message_id, expiry_ms, created_ms)
+    type Row = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<i64>, Option<i64>);
     let rows: Vec<Row> = {
-        let mut st = tx.prepare("SELECT to_account, to_device, conv_id, message_id, expiry_ms FROM outbox WHERE bundle_id = ?1")?;
-        st.query_map([&bundle_id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.flatten().collect()
+        let mut st = tx.prepare("SELECT to_account, to_device, conv_id, message_id, expiry_ms, created_ms FROM outbox WHERE bundle_id = ?1")?;
+        st.query_map([&bundle_id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.flatten().collect()
     };
-    for (acc, dev, conv, mid, expiry) in rows {
+    for (acc, dev, conv, mid, expiry, created) in rows {
         let (Some(acc), Some(conv), Some(mid)) = (acc, conv, mid) else { continue };
-        if (expiry.unwrap_or(0).max(0) as u64) < now.saturating_add(ack_margin_ms()) {
+        // expiry_ms 0 is the usual lifetime from created_ms (`row_expiry`); a bundle that carried
+        // mailbox tags lives longer, so this is the earlier bound: a purge counts only well before it
+        let (expiry, _) = crate::engine::row_expiry(expiry.unwrap_or(0), created.unwrap_or(0).max(0) as u64);
+        if expiry < now.saturating_add(ack_margin_ms()) {
             continue;
         }
         tx.execute("UPDATE message SET acked = 1 WHERE conv_id = ?1 AND message_id = ?2", params![&conv, &mid])?;
