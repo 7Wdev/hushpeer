@@ -397,13 +397,19 @@ pub struct BackupPost {
     pub week: u32,
     /// When the full post was made; a retag's op repeats it.
     pub posted_ms: u64,
+    /// The device's last full post: its op's counter and its time. Only a full post is dated in
+    /// its own week.
+    pub full: Option<(u64, u64)>,
 }
 
 /// The last post of each own device, this one included, the highest op first.
 pub fn backup_posts(conn: &Connection) -> Result<Vec<BackupPost>> {
-    let mut st = conn.prepare("SELECT counter, device_id, week, posted_ms FROM backup_post ORDER BY counter DESC, device_id DESC")?;
-    let rows: Vec<(i64, Vec<u8>, u32, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<core::result::Result<_, _>>()?;
-    rows.into_iter().map(|(c, d, week, ms)| Ok(BackupPost { id: id_of(c, &d)?, week, posted_ms: ms.max(0) as u64 })).collect()
+    type Row = (i64, Vec<u8>, u32, i64, Option<i64>, Option<i64>);
+    let mut st = conn.prepare("SELECT counter, device_id, week, posted_ms, full_counter, full_ms FROM backup_post ORDER BY counter DESC, device_id DESC")?;
+    let rows: Vec<Row> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<core::result::Result<_, _>>()?;
+    rows.into_iter()
+        .map(|(c, d, week, ms, fc, fm)| Ok(BackupPost { id: id_of(c, &d)?, week, posted_ms: ms.max(0) as u64, full: fc.zip(fm).map(|(c, m)| (c.max(0) as u64, m.max(0) as u64)) }))
+        .collect()
 }
 
 /// A `BackupPosted` op (module docs). One whose week is more than one ahead of this device's
@@ -423,6 +429,13 @@ fn backup_posted(tx: &Transaction<'_>, id: &OpId, week: u32, posted_ms: u64, now
          ON CONFLICT (device_id) DO UPDATE SET counter = excluded.counter, week = excluded.week, posted_ms = excluded.posted_ms WHERE excluded.counter > counter",
         params![&id.device_id[..], id.counter as i64, week, ms],
     )?;
+    if crate::backup::week_of(posted_ms) == week {
+        // a full post, also one that arrives after its device's retag of it
+        tx.execute(
+            "UPDATE backup_post SET full_counter = ?2, full_ms = ?3 WHERE device_id = ?1 AND coalesce(full_counter, 0) < ?2",
+            params![&id.device_id[..], id.counter as i64, ms],
+        )?;
+    }
     let key = week.to_be_bytes();
     let newer_week = tx.query_row("SELECT 1 FROM sync_lww WHERE kind = ?1 AND key > ?2", params![sync_kind::BACKUP_POSTED, &key[..]], |_| Ok(())).optional()?.is_some();
     let stored = !newer_week && lww_id(tx, sync_kind::BACKUP_POSTED, &key)?.is_none_or(|s| s < *id);
@@ -540,6 +553,10 @@ fn apply_op_in(tx: &Transaction<'_>, hk: Option<&SyncHashKey>, own: &OwnDevices,
         }
     }
     out.effect = apply_body(tx, own, &op.body)?;
+    if session.is_some() && op.id.device_id != own.device && crate::posting::changes_backup(kind) {
+        // §6.1: it waits for a post that covers it
+        crate::posting::heard(tx, &op.id.device_id, Some(op.id.counter), now_ms)?;
+    }
     Ok(out)
 }
 
@@ -557,15 +574,32 @@ fn make_op_in(tx: &Transaction<'_>, hk: Option<&SyncHashKey>, own: &OwnDevices, 
     if !BODY_KINDS.contains(&kind) {
         return Err(IdentityError::InvalidInput("sync op kind"));
     }
-    let mut c = clock(tx)?;
-    let id = c.next(own.device)?;
+    let id = next_id(tx, own.device)?;
     let key = key_of(&id, &body).ok_or(IdentityError::InvalidInput("sync op kind"))?;
-    put_clock(tx, &c)?;
     let applied = apply_op_in(tx, hk, own, &mut RepairMemory::default(), None, &SyncOp { id, body }, now_ms)?;
     for d in own.others() {
         tx.execute("INSERT OR IGNORE INTO sync_pending (to_device, kind, key) VALUES (?1, ?2, ?3)", params![&d[..], kind, &key])?;
     }
     Ok((id, applied))
+}
+
+/// The next op id of this device, taken from the clock.
+pub(crate) fn next_id(tx: &Transaction<'_>, device: Dev) -> Result<OpId> {
+    let mut c = clock(tx)?;
+    let id = c.next(device)?;
+    put_clock(tx, &c)?;
+    Ok(id)
+}
+
+/// An op made here under an id taken before ([`next_id`]), as [`make_op`] makes one.
+pub(crate) fn put_op(tx: &Transaction<'_>, own: &OwnDevices, id: OpId, body: SyncBody, now_ms: u64) -> Result<Applied> {
+    let kind = body.kind();
+    let key = key_of(&id, &body).ok_or(IdentityError::InvalidInput("sync op kind"))?;
+    let applied = apply_op_in(tx, None, own, &mut RepairMemory::default(), None, &SyncOp { id, body }, now_ms)?;
+    for d in own.others() {
+        tx.execute("INSERT OR IGNORE INTO sync_pending (to_device, kind, key) VALUES (?1, ?2, ?3)", params![&d[..], kind, &key])?;
+    }
+    Ok(applied)
 }
 
 /// The user blocks `blocked` here (M1a §8.5, M5a §4.2): `account::block`'s rows and the `Block`

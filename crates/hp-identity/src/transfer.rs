@@ -398,6 +398,8 @@ impl Account {
             Ok(())
         })?;
         import(store, &account, rest, linked_by, now_ms, rng)?;
+        // §6.1: it knows of no backup post yet, and waits for one
+        crate::posting::linked(store, &account, linked_by, now_ms)?;
         Ok((pending, account))
     }
 }

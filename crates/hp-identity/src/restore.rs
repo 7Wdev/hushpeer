@@ -181,7 +181,7 @@ struct Now {
 
 const SETTINGS: [&str; 4] = ["read_receipts", "link_previews", "disappear_default", "display_name"];
 
-fn setting_row(s: &Setting) -> Result<(&'static str, Vec<u8>)> {
+pub(crate) fn setting_row(s: &Setting) -> Result<(&'static str, Vec<u8>)> {
     Ok(match s {
         Setting::ReadReceipts(b) => ("read_receipts", vec![u8::from(*b)]),
         Setting::LinkPreviews(b) => ("link_previews", vec![u8::from(*b)]),

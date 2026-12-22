@@ -618,6 +618,17 @@ An unchanged backup is not posted again. Each week (`week_of`, M4 §15.8), the d
 - A mailbox that does not hold exactly that many pieces of `from_week` for the owner ignores it.
 - So that such a mailbox (one that lost its store) gets the backup back, the backup is posted in full again once `BACKUP_FULL_REPOST` (28 days) has passed since the last full post.
 
+**How a device knows what to post, and when it need not** (orch, 2026-12-22; `hp-identity::posting`).
+- **No "changed" mark.** A device keeps digests of what the last post held and compares them with its contents now, at a start and at the periodic check. That survives a stop at any point and misses no kind of change. The digests cover everything before contacts are left out for the size, in a canonical order, without the post's order, its week, or the contacts' order by activity: a chat alone never causes a post, so a mailbox does not learn when the user is active.
+- **Two digests.** What the user decides (the list above) is posted as said there. What moves by itself (a contact's new address key set, devices or name, an invite's work level and prekeys) is posted too, but alone at most once a day; it goes along with any other post. So a restore is at most about a day behind.
+- **Another own device's change** waits for that device's post. A full post covers it when it is higher, by its op, than any full post known here when the change was applied; or, when the maker's post arrived before its change, when that post was the highest known then and its counter is above the change's. A lower post does not count: a restore picks the higher one, which may lack the change. A retag covers nothing, since it moves old contents; only a full post's `posted_ms` lies in its own week, so the two can be told apart. A revoked maker's change still waits.
+- **Two posts at the same time** then end in one more: neither blob has both changes, the holder of the higher one finds the other's change not covered, and posts again with both.
+- **This device's own change** is any difference that neither a post nor another device's change explains. No other device's post covers it. An error here can only post once too often.
+- **A device just linked** waits for a post as after another device's change.
+- **A post's name** is its device and its `sent_ms`, which is above every `posted_ms` known, so its week is the week of `sent_ms`: at the turn of a week that can be the next one already.
+- **A revoked device's last post** is forgotten in the transaction that drops the device.
+- *Residual (recorded):* a third device posts without having heard a change, another one hears the change and then that post, and the third goes away before it can post again. The change counts as covered though the blob lacks it, until the next change or the repost after `BACKUP_FULL_REPOST`. Closing it would need a post to say which ops it knew.
+
 **Sealing and order, so the retag is safe** (the stand-in's review of `c8a6a22`, 2026-12-12; *provisional, for orch*). M4 put the week's tag in the associated data, which breaks two ways once pieces move to later weeks: a retagged blob would no longer open, and a mailbox given the new tags could serve an older blob (one from before a block) under every later week's tags. So for version 2:
 - **No week in the seal.** The associated data is `NET_RECOVERY_BACKUP ‖ 0x02 ‖ account_id`. The version and the account are bound, so a v2 blob can't pass as v1 or as another account's. The v1 anchor copy keeps M4's tag associated data and is never retagged.
 - **The order is inside the seal.** `AccountBackupV2` starts with `seq (8) ‖ seq_device (16) ‖ made_week (4)` (§7.4).
@@ -1162,11 +1173,23 @@ CREATE TABLE contact_presence (      -- ALGORITHMS §10 inputs, 14 days
   hours BLOB NOT NULL CHECK (length(hours) = 42), meets BLOB NOT NULL CHECK (length(meets) = 14),
   unmetered BLOB NOT NULL CHECK (length(unmetered) = 42), ring_hour INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
-CREATE TABLE backup_state (id INTEGER PRIMARY KEY CHECK (id = 1),
-  last_week INTEGER, last_post_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_state (          -- §6.1 (step 6e, in place): what the last post known here held, as digests
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  user_digest BLOB, drift_digest BLOB, pieces INTEGER,   -- 32 B, 32 B, the piece count; all NULL: linked, no post known yet
+  seen_user BLOB NOT NULL,           -- the user digest that posts and other own devices' changes explain
+  full_counter INTEGER,              -- the op of this device's last full post
+  drift_since_ms INTEGER,            -- since when drift_digest is known to differ
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_heard (          -- §6.1 (step 6e, in place): another own device's change that no post is known to cover
+  maker BLOB PRIMARY KEY CHECK (length(maker) = 16), counter INTEGER,   -- its last op; NULL: it came without one
+  heard_ms INTEGER NOT NULL,         -- when the first of it was applied here
+  known_counter INTEGER, known_device BLOB,   -- the highest full post known when the last of it was
+  ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE backup_post (           -- §6.1 (step 6e, in place): each own device's last BackupPosted op
   device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16), counter INTEGER NOT NULL,
-  week INTEGER NOT NULL, posted_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
+  week INTEGER NOT NULL, posted_ms INTEGER NOT NULL,
+  full_counter INTEGER, full_ms INTEGER,   -- its last full post
+  ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE restore_state (id INTEGER PRIMARY KEY CHECK (id = 1),   -- §6.3 step 1 (step 6e, in place): the search under way
   deadline_ms INTEGER NOT NULL,
   seq INTEGER, seq_device BLOB, made_week INTEGER,   -- the blob the restore stands on; all NULL: none found yet

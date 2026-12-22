@@ -228,6 +228,8 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
     // so do the sync ops still waiting for it (M5a §4.4; Stand-in's review of 6b, point 4), also
     // only the own account's
     tx.execute("DELETE FROM sync_pending WHERE to_device = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
+    // and its last backup post (M5a §6.1; orch): it must not stay the highest one known
+    tx.execute("DELETE FROM backup_post WHERE device_id = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
     // and its marks on the Unblock rows, which no longer wait for it (M5a §4.3, Q-S19)
     tx.execute("DELETE FROM sync_mark WHERE to_device = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
     Ok(())

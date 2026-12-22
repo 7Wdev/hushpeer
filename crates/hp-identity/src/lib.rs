@@ -14,6 +14,7 @@
 //! - [`syncrepair`]: lost sync ops: key hash, digests, lists, what to re-send, pace (M5a §4.4).
 //! - [`syncstore`]: own-device sync and the lost-op repair over the store (M5a §4.2 to §4.4).
 //! - [`names`], [`safety`]: display names and the safety code.
+//! - [`posting`]: what is known of the backup's posts: digests, other devices' changes, names (M5a §6.1).
 //! - [`restore`]: the restore from version 2 backups: the merge of a newer blob (M5a §6.1, §6.3).
 //! - [`account`]: everything above persisted through `hp-store`.
 
@@ -35,6 +36,7 @@ pub mod lanes;
 pub mod mailbox;
 pub mod manifest;
 pub mod names;
+pub mod posting;
 pub mod prekey;
 pub mod reintro;
 pub mod restore;

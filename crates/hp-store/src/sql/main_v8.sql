@@ -59,11 +59,26 @@ CREATE TABLE contact_presence (      -- ALGORITHMS §10 inputs, 14 days
   hours BLOB NOT NULL CHECK (length(hours) = 42), meets BLOB NOT NULL CHECK (length(meets) = 14),
   unmetered BLOB NOT NULL CHECK (length(unmetered) = 42), ring_hour INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
-CREATE TABLE backup_state (id INTEGER PRIMARY KEY CHECK (id = 1),
-  last_week INTEGER, last_post_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_state (          -- §6.1: what the last post known here held, as digests of the contents
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  user_digest BLOB CHECK (user_digest IS NULL OR length(user_digest) = 32),      -- what the user decides
+  drift_digest BLOB CHECK (drift_digest IS NULL OR length(drift_digest) = 32),   -- what moves by itself (contacts' sets)
+  pieces INTEGER,                          -- how many pieces it has, for a retag; the three NULL: linked, no post known yet
+  seen_user BLOB NOT NULL CHECK (length(seen_user) = 32),   -- the user digest that posts and other devices' changes explain
+  full_counter INTEGER,                    -- the op of this device's last full post
+  drift_since_ms INTEGER,                  -- since when drift_digest is known to differ
+  ver INTEGER NOT NULL DEFAULT 1,
+  CHECK ((user_digest IS NULL) = (drift_digest IS NULL) AND (user_digest IS NULL) = (pieces IS NULL)));
+CREATE TABLE backup_heard (          -- §6.1: another own device's change that no post is known to cover
+  maker BLOB PRIMARY KEY CHECK (length(maker) = 16), counter INTEGER,   -- its last op; NULL: it came without one
+  heard_ms INTEGER NOT NULL,               -- when the first of it was applied here
+  known_counter INTEGER, known_device BLOB CHECK (known_device IS NULL OR length(known_device) = 16),   -- the highest full post known then
+  ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE backup_post (           -- §6.1 (step 6e, in place): each own device's last BackupPosted op
   device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16), counter INTEGER NOT NULL CHECK (counter >= 1),
-  week INTEGER NOT NULL, posted_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
+  week INTEGER NOT NULL, posted_ms INTEGER NOT NULL,
+  full_counter INTEGER, full_ms INTEGER,   -- its last full post: a retag covers no change
+  ver INTEGER NOT NULL DEFAULT 1);
 -- §6.3 step 1 (step 6e, in place; orch 2026-12-22): a restore whose search for backups is under way.
 -- The row is written with the restored account and deleted in the transaction that ends the search.
 CREATE TABLE restore_state (id INTEGER PRIMARY KEY CHECK (id = 1),
