@@ -191,7 +191,7 @@ fn single_use_first_valid_request_wins() {
     assert_eq!(op.opened, 1, "the second request is not even decrypted");
     // manifest proves the claim: contact becomes final
     let (_, mbytes) = account::load_manifest(&r1.store, &r1.account.account_id).unwrap().unwrap();
-    assert_eq!(account::confirm_provisional(&mut inv.store, &r1.account.account_id, &mbytes, T0).unwrap(), Ok(()));
+    assert_eq!(account::confirm_provisional(&mut inv.store, &r1.account.account_id, &mbytes, T0).unwrap(), Ok(None));
     assert_eq!(account::contact_state(&inv.store, &r1.account.account_id).unwrap(), Some(false));
 }
 

@@ -306,6 +306,28 @@ fn a_device_applying_the_revocation_closes_the_removed_devices_links_and_its_own
     assert!(waiting_keys(&t.d.store, &sd).is_empty(), "nothing waits for S");
 }
 
+/// One own manifest that removes S and lists a new device whose prekey record waited for it: both
+/// are reported, the closed links and the record let in.
+#[test]
+fn an_own_manifest_that_closes_links_and_lets_a_waiting_record_in_reports_both() {
+    let mut t = trio("rl-late", 2250);
+    let own = t.e.account.account_id;
+    let (iid, _) = account::create_invite(&mut t.d.store, &t.d.account, InviteKind::SingleUse, InviteOptions::default(), T0 + 10, &mut rng()).unwrap();
+    let k = n_keys(2259);
+    let n = k.device_id;
+    let (rec, _) = create_spk(&k.dsk, n, 1, T0 / 1000, &mut rng()).unwrap();
+    let r = account::receive_prekey(&mut t.d.store, &own, &rec, T0 + 20, &mut rng()).unwrap();
+    assert_eq!(r, hp_identity::prekey::PrekeyOutcome::Waiting);
+    let (cur, _) = account::load_manifest(&t.e.store, &own).unwrap().unwrap();
+    let mut devs: Vec<_> = cur.devices.iter().filter(|d| d.device_id != t.s.dev()).cloned().collect();
+    devs.push(Account { account_id: own, aik_pub: t.keys.aik_pub.clone(), device: k, display_name: String::new() }.device_entry(4));
+    let m = build_manifest(&t.keys.aik, devs, vec![t.s.dev()], cur.version, 1, &mut rng()).unwrap();
+    match account::accept_manifest(&mut t.d.store, &m, Some(&own), T0 + 30).unwrap().1 {
+        Some(IdentityEvent::LinksClosed { revoked_invites, late_prekeys, .. }) => assert_eq!((revoked_invites, late_prekeys), (vec![iid], vec![n])),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Orch's point: a request to a link closed this way is refused on D, for both kinds.
 #[test]
 fn a_request_to_a_link_closed_by_the_revocation_is_refused() {

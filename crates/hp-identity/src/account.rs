@@ -1329,8 +1329,10 @@ pub fn decline_request(store: &mut Store, request_id: &[u8; 16], now_ms: u64) ->
 // --------------------------------------------------------------------- provisional contacts (C1)
 
 /// Checks the requester's manifest against its claim (M1a §6.9). On success the contact is final
-/// and the manifest stored; on failure contact and sessions are deleted.
-pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes: &[u8], now_ms: u64) -> Result<core::result::Result<(), IdentityEvent>> {
+/// and the manifest stored; on failure contact and sessions are deleted. `Ok(Ok(event))`: what
+/// [`accept_manifest`] reported for the manifest, so a prekey record that waited for it is told as
+/// for any contact ([`IdentityEvent::PrekeysAcceptedLate`]; orch, 7966065250).
+pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes: &[u8], now_ms: u64) -> Result<core::result::Result<Option<IdentityEvent>, IdentityEvent>> {
     let row: Option<(Vec<u8>, Vec<u8>)> = store
         .conn()
         .query_row("SELECT claimed_device_id, claimed_dik_hash FROM contact WHERE account_id = ?1 AND provisional = 1", [&claimed[..]], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -1341,7 +1343,7 @@ pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes
         Err(_) => false,
     };
     if ok {
-        accept_manifest(store, manifest_bytes, Some(claimed), now_ms)?;
+        let (_, event) = accept_manifest(store, manifest_bytes, Some(claimed), now_ms)?;
         txn(store, |tx, sealer| {
             tx.execute(
                 "UPDATE contact SET provisional = 0, provisional_until_ms = NULL, claimed_device_id = NULL, claimed_dik_hash = NULL WHERE account_id = ?1",
@@ -1350,7 +1352,7 @@ pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes
             crate::syncstore::contact_changed_in(tx, sealer, claimed, &[], now_ms)?;
             Ok(())
         })?;
-        Ok(Ok(()))
+        Ok(Ok(event))
     } else {
         drop_contact(store, claimed)?;
         Ok(Err(IdentityEvent::RequestIdentityMismatch { claimed: *claimed }))
