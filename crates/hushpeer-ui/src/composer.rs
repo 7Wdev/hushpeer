@@ -12,7 +12,7 @@ use crate::emoji_data::{
 };
 use crate::frame_pace;
 use crate::{
-    color_emoji_font_family, decode_emojis_from_input, display_flag_glyph, flag_font_family,
+    color_emoji_font_family, display_flag_glyph, flag_font_family,
     is_flag_emoji_glyph, resolve_funky_typography,
 };
 use crate::scrollbar::PrecisionScrollbar;
@@ -783,7 +783,7 @@ fn render_emoji_studio(
     let settled = reveal_t >= 0.995 && (spring_t - 1.0).abs() < 0.005;
     let cat_idx = app.emoji_cat_idx.min(categories.len().saturating_sub(1));
     let cat = &categories[cat_idx];
-    let query = decode_emojis_from_input(&app.emoji_search_state.read(cx).value()).into_owned();
+    let query = app.emoji_search_state.read(cx).value().to_string();
     let searching = !query.trim().is_empty();
     let search_results = if searching {
         search_emojis(&query)
@@ -1065,8 +1065,7 @@ fn render_emoji_studio(
             ))
         });
 
-    let mut search_field = SearchField::new(&app.emoji_search_state)
-        .id("emoji-studio-search")
+    let mut search_field = crate::smart_input::search_field("emoji-studio-search", &app.emoji_search_state, cx)
         .density(SearchFieldDensity::Dense)
         .field_style(SearchFieldStyle::Surface)
         .leading(

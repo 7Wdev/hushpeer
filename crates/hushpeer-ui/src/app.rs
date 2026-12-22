@@ -17,7 +17,7 @@ use crate::sidebar::{render_chat_context_menu_overlay, render_sidebar};
 use crate::theme_state::{FEATURED_WORLDS, ThemeController};
 use crate::timeline::render_timeline_pane;
 use gpui::{prelude::*, *};
-use gpui_kit::base::input::{InputEvent, InputState};
+use crate::smart_input::{SmartInput, SmartInputEvent};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionScheme};
@@ -359,20 +359,20 @@ pub struct HushpeerApp {
     pub settings_scroll: ScrollHandle,
     pub mobile_in_chat: bool,
 
-    pub search_query_state: Entity<InputState>,
+    pub search_query_state: Entity<SmartInput>,
     pub in_chat_search_open: bool,
-    pub in_chat_search_state: Entity<InputState>,
+    pub in_chat_search_state: Entity<SmartInput>,
     pub search_hits: Vec<usize>,
     pub search_cursor: usize,
     pub last_search_us: u64,
 
-    pub composer_state: Entity<crate::smart_input::SmartInput>,
+    pub composer_state: Entity<SmartInput>,
     pub composer_fx: ComposerFxMode,
     pub shoutout_lang_idx: usize,
     pub media_tray_open: bool,
     pub emoji_picker_open: bool,
     pub emoji_cat_idx: usize,
-    pub emoji_search_state: Entity<InputState>,
+    pub emoji_search_state: Entity<SmartInput>,
     pub emoji_scroll: ScrollHandle,
     pub emoji_skin_tone: usize,
     pub recent_emojis: Vec<SharedString>,
@@ -451,8 +451,8 @@ pub struct HushpeerApp {
 
     pub new_chat_dialog_open: bool,
     pub new_chat_is_group: bool,
-    pub dialog_name_state: Entity<InputState>,
-    pub dialog_desc_state: Entity<InputState>,
+    pub dialog_name_state: Entity<SmartInput>,
+    pub dialog_desc_state: Entity<SmartInput>,
     pub dialog_selected_members: Vec<UserId>,
 
     pub invite_link_dialog_open: bool,
@@ -505,64 +505,56 @@ impl HushpeerApp {
         let mut timeline_lists = HashMap::new();
         timeline_lists.insert(active_conv, timeline_list.clone());
 
-        let search_query_state = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
+        let search_query_state = cx.new(|cx| SmartInput::single_line(cx).placeholder("Search chats"));
         let in_chat_search_state =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search in conversation..."));
+            cx.new(|cx| SmartInput::single_line(cx).placeholder("Search in conversation..."));
         let composer_state = cx.new(|cx| {
-            crate::smart_input::SmartInput::new(cx)
+            SmartInput::new(cx)
                 .placeholder("Message")
                 .max_lines(6)
         });
         let emoji_search_state =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search emojis..."));
-        let dialog_name_state = cx.new(|cx| InputState::new(window, cx));
-        let dialog_desc_state = cx.new(|cx| InputState::new(window, cx));
+            cx.new(|cx| SmartInput::single_line(cx).placeholder("Search emojis..."));
+        let dialog_name_state = cx.new(SmartInput::single_line);
+        let dialog_desc_state = cx.new(SmartInput::single_line);
 
-        cx.subscribe_in(&emoji_search_state, window, |this, state, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::Change) {
-                let cur = state.read(cx).value().to_string();
-                if let std::borrow::Cow::Owned(enc) = crate::encode_emojis_for_input(&cur) {
-                    state.update(cx, |s, cx| s.set_value(enc, window, cx));
-                }
+        cx.subscribe(&emoji_search_state, |this, _, event: &SmartInputEvent, cx| {
+            if *event == SmartInputEvent::Change {
                 this.emoji_scroll.set_offset(point(px(0.0), px(0.0)));
                 cx.notify();
             }
         })
         .detach();
 
-        cx.subscribe_in(&dialog_name_state, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.submit_new_chat_dialog(window, cx);
+        cx.subscribe_in(&dialog_name_state, window, |this, _, event: &SmartInputEvent, window, cx| {
+            match event {
+                SmartInputEvent::PressEnter => this.submit_new_chat_dialog(window, cx),
+                // The field's label floats above what is written.
+                SmartInputEvent::Change => cx.notify(),
+                SmartInputEvent::Reflow => {}
             }
         })
         .detach();
 
-        cx.subscribe_in(&search_query_state, window, |_, state, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::Change) {
-                let cur = state.read(cx).value().to_string();
-                if let std::borrow::Cow::Owned(enc) = crate::encode_emojis_for_input(&cur) {
-                    state.update(cx, |s, cx| s.set_value(enc, window, cx));
-                }
+        cx.subscribe(&dialog_desc_state, |_, _, event: &SmartInputEvent, cx| {
+            if *event == SmartInputEvent::Change {
                 cx.notify();
             }
         })
         .detach();
 
-        cx.subscribe_in(
-            &in_chat_search_state,
-            window,
-            |this, state, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                    if matches!(event, InputEvent::Change) {
-                        let cur = state.read(cx).value().to_string();
-                        if let std::borrow::Cow::Owned(enc) = crate::encode_emojis_for_input(&cur) {
-                            state.update(cx, |s, cx| s.set_value(enc, window, cx));
-                        }
-                    }
-                    this.run_in_chat_search(cx);
-                }
-            },
-        )
+        cx.subscribe(&search_query_state, |_, _, event: &SmartInputEvent, cx| {
+            if *event == SmartInputEvent::Change {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe(&in_chat_search_state, |this, _, event: &SmartInputEvent, cx| {
+            if *event != SmartInputEvent::Reflow {
+                this.run_in_chat_search(cx);
+            }
+        })
         .detach();
 
         // The composer draws emoji itself (colour font, flags), so its text is stored as typed;
@@ -570,12 +562,12 @@ impl HushpeerApp {
         cx.subscribe_in(
             &composer_state,
             window,
-            |this, _state, event: &crate::smart_input::SmartInputEvent, window, cx| match event {
-                crate::smart_input::SmartInputEvent::PressEnter => {
+            |this, _state, event: &SmartInputEvent, window, cx| match event {
+                SmartInputEvent::PressEnter => {
                     this.send_current_message(window, cx);
                 }
-                crate::smart_input::SmartInputEvent::Change
-                | crate::smart_input::SmartInputEvent::Reflow => cx.notify(),
+                SmartInputEvent::Change
+                | SmartInputEvent::Reflow => cx.notify(),
             },
         )
         .detach();
@@ -2162,8 +2154,7 @@ impl HushpeerApp {
     }
 
     pub fn run_in_chat_search(&mut self, cx: &mut Context<Self>) {
-        let raw_q = self.in_chat_search_state.read(cx).value().to_string();
-        let query = crate::decode_emojis_from_input(&raw_q).into_owned();
+        let query = self.in_chat_search_state.read(cx).value().to_string();
         let t0 = Instant::now();
         if let Some(conv) = self.store.conv(self.active_conv) {
             self.search_hits = search_conversation(&self.store.arena, &conv.messages, &query, 500);
@@ -2366,10 +2357,8 @@ impl HushpeerApp {
     }
 
     pub fn submit_new_chat_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = crate::decode_emojis_from_input(&self.dialog_name_state.read(cx).value())
-            .into_owned();
-        let desc = crate::decode_emojis_from_input(&self.dialog_desc_state.read(cx).value())
-            .into_owned();
+        let name = self.dialog_name_state.read(cx).value().to_string();
+        let desc = self.dialog_desc_state.read(cx).value().to_string();
         let members = std::mem::take(&mut self.dialog_selected_members);
         let new_id = if self.new_chat_is_group {
             self.store.create_group_chat(&name, &desc, members)

@@ -120,9 +120,8 @@ pub fn render_new_chat_dialog(
                 .child(
                     div()
                         .w_full()
-                        .font_family(crate::flag_font_family())
                         .child(
-                            TextField::new("dialog-name-input", &app.dialog_name_state)
+                            crate::smart_input::text_field("dialog-name-input", &app.dialog_name_state, cx)
                                 .w_full()
                                 .outlined()
                                 .label(if is_group { "Group name" } else { "Contact name" })
@@ -136,9 +135,8 @@ pub fn render_new_chat_dialog(
                 .child(
                     div()
                         .w_full()
-                        .font_family(crate::flag_font_family())
                         .child(
-                            TextField::new("dialog-desc-input", &app.dialog_desc_state)
+                            crate::smart_input::text_field("dialog-desc-input", &app.dialog_desc_state, cx)
                                 .w_full()
                                 .outlined()
                                 .label(if is_group {

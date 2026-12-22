@@ -22,8 +22,7 @@ pub fn render_sidebar(
 ) -> AnyElement {
     let _span = crate::perf_spans::span("sidebar render");
     app.step_sidebar_smooth_scroll(window, cx);
-    let query = crate::decode_emojis_from_input(&app.search_query_state.read(cx).value())
-        .to_lowercase();
+    let query = app.search_query_state.read(cx).value().to_lowercase();
 
     let filtered_ids: Vec<ConvId> = app
         .store
@@ -233,8 +232,7 @@ pub fn render_sidebar(
         )
         // M3 SearchField
         .child({
-            let mut sf = SearchField::new(&app.search_query_state)
-                .id("sidebar-search")
+            let mut sf = crate::smart_input::search_field("sidebar-search", &app.search_query_state, cx)
                 .density(SearchFieldDensity::Dense)
                 .field_style(SearchFieldStyle::Tonal)
                 .leading(
@@ -270,7 +268,7 @@ pub fn render_sidebar(
                     })),
                 );
             }
-            div().w_full().font_family(crate::flag_font_family()).child(sf)
+            div().w_full().child(sf)
         })
         // Crisp 3-pill segmented filter bar with M3E gliding spring indicator
         .child({

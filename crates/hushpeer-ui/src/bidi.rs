@@ -134,6 +134,25 @@ pub fn composer_directions(text: &str, forced: Option<bool>, shown: &[Option<boo
     directions_with(&personal, text, forced, conversation_prior(), shown)
 }
 
+/// The direction of each paragraph of a box of its own (a search, a name) while it is written:
+/// `forced` when the person set one by hand, else the one it began in (`shown`) for as long as a
+/// letter of that direction is left, else that of its first letter. A few words are not a
+/// sentence: the message model, and the conversation on screen, would turn the box over after
+/// its second word.
+pub fn field_directions(text: &str, forced: Option<bool>, shown: &[Option<bool>]) -> Vec<bool> {
+    text.split('\n')
+        .enumerate()
+        .map(|(i, p)| {
+            let kept = shown.get(i).copied().flatten();
+            explicit_direction(p)
+                .or(forced)
+                .or_else(|| kept.filter(|rtl| p.chars().any(|c| strong_direction(c) == Some(*rtl))))
+                .or_else(|| p.chars().find_map(strong_direction))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
 fn directions_with(personal: &Personal, text: &str, forced: Option<bool>, prior: f32, shown: &[Option<bool>]) -> Vec<bool> {
     if let Some(rtl) = forced {
         return text.split('\n').map(|p| explicit_direction(p).unwrap_or(rtl)).collect();
@@ -295,6 +314,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_box_keeps_the_direction_it_began_in() {
+        // As the box is typed in, each direction held against the one before it.
+        let typed = |text: &str| {
+            let mut shown = Vec::new();
+            for end in text.char_indices().map(|(i, c)| i + c.len_utf8()) {
+                shown = field_directions(&text[..end], None, &shown).into_iter().map(Some).collect();
+            }
+            shown
+        };
+        assert_eq!(typed("مرحبا hello how are you"), [Some(true)]);
+        assert_eq!(typed("music ليلة موسيقى طويلة"), [Some(false)]);
+        assert_eq!(typed("2026 سهرة"), [Some(true)]);
+        // Something put in front of it does not turn it over; nothing left of it does.
+        assert_eq!(field_directions("سهرة music", None, &[Some(false)]), [false]);
+        assert_eq!(field_directions("سهرة ", None, &[Some(false)]), [true]);
+        assert_eq!(field_directions("music", Some(true), &[Some(false)]), [true]);
+    }
+
+    #[test]
     fn direction_follows_the_writer_not_the_first_letter() {
         set_conversation_prior(0.0);
         assert!(is_rtl_paragraph("שלום 2026"));
@@ -344,7 +382,8 @@ mod tests {
         assert!(paragraph_intent("the best המבורגר בעיר", 0.0).rtl);
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[true]), format!("\u{200F}{text}"));
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[false]), text);
-        assert!(paragraph_intent(text, 0.9).rtl);
+        let text = "see you there نشوفك هناك";
+        assert!(!paragraph_intent(text, 0.0).rtl && paragraph_intent(text, 0.9).rtl);
         assert_eq!(prepare_with(&mut personal, text, None, 0.9, &[true]), format!("\u{200F}{text}"));
         // An island that only this conversation's words give is written into the message.
         let mut memory = PhraseMemory::new();

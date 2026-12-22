@@ -824,10 +824,8 @@ pub fn render_timeline_pane(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .font_family(crate::flag_font_family())
                                     .child(
-                                        SearchField::new(&app.in_chat_search_state)
-                                            .id("in-chat-search")
+                                        crate::smart_input::search_field("in-chat-search", &app.in_chat_search_state, cx)
                                             .density(SearchFieldDensity::Dense)
                                             .field_style(SearchFieldStyle::Surface)
                                             .leading(

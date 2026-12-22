@@ -25,7 +25,9 @@
 //!
 //! Stored text never changes: isolates are added at display time only ([`isolate_line`]).
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::OnceLock;
 use unicode_bidi::{BidiInfo, Level};
 
 /// Direction of a strong character: `Some(true)` right to left, `Some(false)` left to right,
@@ -450,7 +452,15 @@ const LTR_CLAUSE: &[&str] = &[
     "will", "would", "can", "could", "should", "must", "let's", "lets", "gonna", "wanna", "he'll", "i'll", "we'll",
     "you'll", "she'll", "they'll", "we're", "you're", "they're", "he's", "she's", "there's", "i've", "we've", "i'd",
     "can't", "won't", "didn't", "doesn't", "isn't", "wasn't", "aren't", "said", "says", "tell", "told", "going", "got",
-    "get", "how", "why", "where", "who", "what", "because",
+    "get", "how", "why", "where", "who", "what", "because", "which", "there", "may", "might", "having", "being",
+    "wouldn't", "couldn't", "shouldn't", "haven't", "hasn't", "i'll", "you've", "they've", "what're", "who's", "where's", "how's",
+    // Verbs, most of them as they open a request or go with a pronoun.
+    "want", "need", "give", "show", "find", "make", "made", "send", "sent", "take", "took", "put", "let", "keep", "know",
+    "knew", "think", "thought", "come", "came", "coming", "go", "went", "bring", "brought", "buy", "bought", "say", "saw",
+    "seen", "ask", "asked", "tried", "try", "wait", "open", "close", "play", "start", "stop", "turn", "add", "remove", "remind", "wake", "read",
+    "write", "listen", "watch", "look", "meet", "met", "left", "feel", "hope", "wish", "looks", "seems", "wants", "needs", "makes",
+    "gets", "goes", "comes", "loves", "likes", "loved", "liked", "live", "lives", "work", "works", "worked", "using", "getting",
+    "doing", "making", "looking", "trying", "waiting", "talking",
     "je", "j'ai", "tu", "il", "elle", "nous", "vous", "suis", "est", "sont", "c'est", "ai", "avons", "va",
     "ich", "wir", "ist", "sind", "nicht", "es", "soy", "estoy", "está", "yo", "ben", "sen", "değil", "var", "yok",
 ];
@@ -463,12 +473,33 @@ const RTL_CLAUSE: &[&str] = &[
     "ليش", "ليه", "مين", "متي", "امتي", "كم", "اللي", "بدي", "بدنا", "بدك", "ابي", "ابغي", "عايز", "عايزين", "بغيت",
     "لازم", "رح", "راح", "هل", "لو", "اذا", "عشان", "علشان", "لان", "صار", "قال", "قالت", "قلت", "خلي", "خلينا", "في",
     "هذا", "هذه", "هاد", "هاي", "بس", "انه", "انو",
+    "ماذا", "اين", "الذي", "التي", "يكون", "تكون", "بيكون", "يمكن", "ممكن", "يمكنك", "يمكنني", "تقدر", "اقدر", "بقدر", "كانو",
+    "كانوا", "صارت", "صاير", "لسه", "لسا", "لدي", "لديك", "يوجد", "اعرف", "تعرف", "بعرف",
+    // Verbs, most of them as they open a request.
+    "اريد", "احتاج", "محتاج", "محتاجه", "بحتاج", "حط", "حطي", "ضع", "قل", "قول", "قولي", "افتح", "افتحي", "سكر", "اغلق", "شغل",
+    "شغلي", "طفي", "اطفي", "ارسل", "ارسلي", "ابعت", "ابعتلي", "ابعث", "اتصل", "اتصلي", "سوي", "اعمل", "شوف", "شوفي", "جيب", "جيبي",
+    "هات", "خذ", "خد", "خذي", "اعطني", "اعطيني", "عطني", "وريني", "ورني", "ارني", "خبرني", "اخبرني", "احجز", "ابحث", "دور",
+    "اضف", "احذف", "امسح", "ذكرني", "علمني", "اسمع", "اسمعني", "اشوف", "اروح", "تعال", "تعالي", "روح", "شفت", "شفنا", "رحت",
+    "رحنا", "اشتريت", "نزل", "نزلت", "وصل", "وصلت", "طلع", "طلعت", "طلعوا", "جاي", "جايه", "جايين", "رايح", "رايحين", "حبيت",
+    "احب", "بحب", "يحب", "جربت", "خلصت", "نسيت", "بعثت", "بعت", "شغال", "يشتغل", "تشتغل",
     // Persian and Urdu
     "است", "هست", "نیست", "شد", "شده", "کردم", "کرد", "دارم", "داره", "که", "رو", "را", "چرا", "کجا",
+    "کن", "کنید", "کنم", "کنی", "کنه", "بده", "بگو", "بزن", "بفرست", "برو", "بیا", "باز", "پیدا", "نشان", "بگیر", "بذار", "بگذار",
+    "ببین", "می‌خوام", "میخوام", "خواهم", "دارد", "داری", "داریم", "بود", "بودم", "باشه", "باشد", "شود", "میشه", "میتونی", "چیست",
+    "چیه", "کجاست", "چطور", "چطوره", "آیا", "چند", "رفتم", "اومد", "دیدم", "خریدم", "گرفتم", "میاد", "میرم", "هستم", "هستند",
     "ہے", "ہیں", "نہیں", "ہوں", "ہو", "تھا", "گیا", "کیا", "کہاں", "ہم", "تم", "آپ",
+    "میں", "مجھے", "نے", "تھی", "تھے", "گی", "گا", "گے", "کر", "کرو", "کریں", "کرنا", "کرتا", "کرتے", "دو", "دیں", "دے", "دیا",
+    "بتاؤ", "بتائیں", "دکھاؤ", "دکھائیں", "چلاؤ", "کھولو", "کھولیں", "بھیجو", "بھیجیں", "لگاؤ", "چاہتا", "چاہتی", "چاہیے", "رہا",
+    "رہی", "رہے", "سکتا", "سکتے", "سکتی", "کیسے", "کیسا", "کتنا", "کتنے", "کب", "کون", "آیا", "آئے", "گئی", "گئے", "جاؤ", "آؤ",
     // Hebrew
     "הוא", "היא", "אני", "אתה", "את", "אנחנו", "אתם", "הם", "הן", "לא", "יש", "אין", "היה", "הייתה", "היו", "מה", "למה",
     "איך", "איפה", "מתי", "מי", "כבר", "צריך", "רוצה", "אמר", "אמרה", "כתב", "כתבה", "בוא", "זה", "כי", "אם", "של",
+    "האם", "אפשר", "יכול", "יכולה", "תוכל", "תוכלי", "צריכה", "יהיה", "תהיה", "להיות", "אתן", "שיש", "כמה",
+    "תן", "תני", "תגיד", "תגידי", "תראה", "תראי", "תשלח", "תשלחי", "שלח", "שלחי", "תפתח", "תפתחי", "פתח", "תסגור", "תפעיל",
+    "תדליק", "תכבה", "תשים", "תשימי", "שים", "שימי", "תביא", "תביאי", "הבא", "קח", "קחי", "תבדוק", "תבדקי", "בדוק", "חפש",
+    "חפשי", "מצא", "הוסף", "הסר", "מחק", "הצג", "הראה", "נגן", "תנגן", "התחל", "הזמן", "תזמין", "תזמיני", "תזכיר", "תזכירי",
+    "תעשה", "תעשי", "תבוא", "תבואי", "בואי", "בואו", "הלך", "הלכתי", "ראיתי", "קניתי", "שלחתי", "הגיע", "הגעתי", "בא", "באה",
+    "אוהב", "אוהבת", "עובד", "עובדת", "נראה", "ראית", "שמעת",
 ];
 
 /// Verbs of saying and writing, which introduce what someone said, in whatever language they said
@@ -509,25 +540,27 @@ fn reporting(words: &[(&str, bool)]) -> f32 {
 }
 
 fn is_rtl_clause(word: &str) -> bool {
-    static NORMALISED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    static NORMALISED: OnceLock<HashSet<String>> = OnceLock::new();
     let n = normalize_rtl(word);
     NORMALISED.get_or_init(|| RTL_CLAUSE.iter().map(|f| normalize_rtl(f)).collect()).contains(&n)
 }
 
 fn is_ltr_clause(word: &str) -> bool {
     let lower = word.to_lowercase().replace('’', "'");
-    LTR_CLAUSE.contains(&lower.as_str())
+    static WORDS: OnceLock<HashSet<&str>> = OnceLock::new();
+    WORDS.get_or_init(|| LTR_CLAUSE.iter().copied().collect()).contains(lower.as_str())
 }
 
 pub(crate) fn is_rtl_function(word: &str) -> bool {
-    static NORMALISED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    static NORMALISED: OnceLock<HashSet<String>> = OnceLock::new();
     let n = normalize_rtl(word);
     NORMALISED.get_or_init(|| RTL_FUNCTION.iter().map(|f| normalize_rtl(f)).collect()).contains(&n)
 }
 
 pub(crate) fn is_ltr_function(word: &str) -> bool {
     let lower = word.to_lowercase().replace('’', "'");
-    LTR_FUNCTION.contains(&lower.as_str())
+    static WORDS: OnceLock<HashSet<&str>> = OnceLock::new();
+    WORDS.get_or_init(|| LTR_FUNCTION.iter().copied().collect()).contains(lower.as_str())
 }
 
 /// The evidence the model weighs. Every feature is in [-1, 1], positive for right to left.
@@ -539,7 +572,8 @@ pub struct Features {
     pub function_balance: f32,
     /// Difference in function words, clamped to ±3 and scaled to ±1.
     pub function_margin: f32,
-    /// Direction of the first word.
+    /// Direction of the first word, an opener that is set aside too: a person may want what
+    /// opens in English left to right, and teach it.
     pub first: f32,
     /// Direction of the last word.
     pub last: f32,
@@ -575,10 +609,23 @@ pub struct Features {
     /// LTR words that has no clause word counted as one: a foreign noun phrase, a list of names
     /// or an exclamation is one thing in the sentence, however many words it has.
     pub phrase_ratio: f32,
+    /// Where one language gives way to the other, the direction of the word in front of it when
+    /// that is a grammatical word, balanced over the message ("my صندوق", "في san francisco"):
+    /// what is brought in from another language is a thing with a name, and the preposition,
+    /// article or verb it hangs on belongs to the sentence.
+    pub governed: f32,
+    /// 1 when no word tells whose sentence it is (no clause word, [`Features::governed`] 0) and
+    /// the first word after any set phrase is right to left: "افتح angry birds" opens with its verb.
+    pub rtl_first_of_quiet: f32,
+    /// The same for a left-to-right first word ("play فيروز").
+    pub ltr_first_of_quiet: f32,
+    /// The conversation prior again, for a message no word of which tells whose sentence it is
+    /// (0 for others): there the conversation counts for more.
+    pub quiet_prior: f32,
 }
 
 /// How many features the model weighs.
-pub const FEATURES: usize = 18;
+pub const FEATURES: usize = 22;
 
 impl Features {
     pub fn as_array(&self) -> [f32; FEATURES] {
@@ -601,6 +648,10 @@ impl Features {
             self.ltr_opening,
             self.clause_balance,
             self.phrase_ratio,
+            self.governed,
+            self.rtl_first_of_quiet,
+            self.ltr_first_of_quiet,
+            self.quiet_prior,
         ]
     }
 }
@@ -634,6 +685,15 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
     if !quoted.is_empty() {
         let mut inside = quoted.iter();
         words.retain(|_| !inside.next().copied().unwrap_or(false));
+    }
+    // Nor do the openers people drop into any language ("على فكرة your package arrived", "you know
+    // what خلينا نلغيها"), when a sentence is left without them.
+    let opens = words.first().map(|w| w.1);
+    let set = set_phrase_words(&words);
+    let said = set.iter().filter(|set| !**set).count();
+    if said >= 2 && said < words.len() {
+        let mut opener = set.iter();
+        words.retain(|_| !opener.next().copied().unwrap_or(false));
     }
     let rtl_words = words.iter().filter(|w| w.1).count();
     let ltr_words = words.len() - rtl_words;
@@ -689,7 +749,7 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
 
     let features = Features {
         word_balance: (rtl_words as f32 - ltr_words as f32) / total_words,
-        first: words.first().map_or(0.0, |w| dir(w.1)),
+        first: opens.map_or(0.0, dir),
         last: words.last().map_or(0.0, |w| dir(w.1)),
         rtl_punct: f32::from(u8::from(text.chars().any(|c| RTL_PUNCT.contains(&c)))),
         rtl_prefix: f32::from(u8::from(rtl_prefix)),
@@ -726,7 +786,20 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
             }
             start = end;
         }
+        // Words in front of a change of language, as far as they are known.
+        let governs = |rtl: bool| {
+            let grammar = |i: usize| function[i] || clause[i] || (!set[i] && !rtl && is_ltr_function(words[i].0));
+            (1..words.len()).filter(|&i| words[i].1 != rtl && words[i - 1].1 == rtl && i <= known && grammar(i - 1)).count() as f32
+        };
+        let (rtl_governs, ltr_governs) = (governs(true), governs(false));
+        let governed = (rtl_governs - ltr_governs) / (rtl_governs + ltr_governs).max(1.0);
+        let silent = rtl_clause + ltr_clause == 0.0 && governed == 0.0;
+        let quiet = silent && first < known.min(words.len());
         Features {
+            governed,
+            rtl_first_of_quiet: f32::from(u8::from(quiet && opening_rtl)),
+            ltr_first_of_quiet: f32::from(u8::from(quiet && !opening_rtl)),
+            quiet_prior: if silent { features.prior } else { 0.0 },
             function_balance: (rtl_function - ltr_function) / (rtl_function + ltr_function).max(1.0),
             function_margin: (rtl_function - ltr_function).clamp(-3.0, 3.0) / 3.0,
             clause_balance: (rtl_clause - ltr_clause) / (rtl_clause + ltr_clause).max(1.0),
@@ -808,12 +881,12 @@ impl Model {
 /// Order: word balance, function balance, function margin, first word, last word, RTL
 /// punctuation, RTL prefix, Arabic-Indic digits, embedded-looking LTR words, prior, RTL set
 /// phrases, log word ratio, run balance, quotation frame, RTL opening, LTR opening, clause
-/// words, log phrase ratio.
+/// words, log phrase ratio, governed switches, RTL and LTR first word of a quiet message, prior of a quiet message.
 pub const MODEL: Model = Model {
-    bias: 0.980,
+    bias: 0.626,
     weights: [
-        0.665, 0.603, 0.451, 0.244, 1.056, 0.089, 0.021, 0.000, 0.099, 0.472, -0.261, 0.509, 0.698, 0.344,
-        0.264, -0.411, 0.645, 0.494,
+        0.723, 0.465, 0.346, 0.624, 1.015, 0.218, 0.025, 0.002, 0.291, 0.279, 0.096, 0.578, 0.646, 0.478,
+        0.375, -0.455, 1.059, 0.577, 0.665, 0.177, 0.258, 0.068,
     ],
 };
 
@@ -821,10 +894,10 @@ pub const MODEL: Model = Model {
 /// of messages (cut at and inside every word), each labelled with the direction of the whole. The
 /// conversation counts as in [`MODEL`]. Printed by the same trainer.
 pub const WRITING: Model = Model {
-    bias: 1.311,
+    bias: 0.801,
     weights: [
-        0.566, 0.350, 0.491, 0.147, 1.586, 0.559, 0.329, 0.000, 0.063, 0.472, -1.258, 0.575, 0.431, 1.821,
-        1.237, -1.460, 1.357, 0.734,
+        0.519, 0.217, 0.398, 0.217, 1.364, 0.564, 0.165, 0.009, 0.127, 0.279, -0.459, 0.628, 0.270, 1.004,
+        1.359, -1.666, 1.454, 0.511, 1.180, 0.382, 0.581, 0.068,
     ],
 };
 
@@ -899,8 +972,10 @@ pub(crate) fn paragraph_intent_by(model: &Model, writing: &Model, text: &str, pr
     }
 }
 
-/// How sure the model must be of the other direction before a line being written turns around.
-const TURN_CONFIDENCE: f32 = 0.7;
+/// How sure the two readings must be of the other direction before a line being written turns
+/// around: that of the finished message ([`MODEL`]), which the trainer makes a fifth less sure of
+/// itself (0.7 before that), and that of the unfinished one ([`WRITING`]).
+const TURN_CONFIDENCE: (f32, f32) = (0.66, 0.7);
 
 /// The direction to show a paragraph in while it is being written, given the direction it was
 /// shown in before this change (`shown`; `None` for a new paragraph).
@@ -913,8 +988,9 @@ const TURN_CONFIDENCE: f32 = 0.7;
 pub fn settled_direction(shown: Option<bool>, intent: &ParagraphIntent) -> bool {
     match (shown, intent.source) {
         (Some(shown), DirectionSource::Model) => {
-            let surely_other = |p_rtl: f32| if shown { 1.0 - p_rtl } else { p_rtl } >= TURN_CONFIDENCE;
-            if surely_other(intent.p_rtl) && surely_other(intent.p_rtl_so_far) { !shown } else { shown }
+            let other = |p_rtl: f32| if shown { 1.0 - p_rtl } else { p_rtl };
+            let (finished, so_far) = TURN_CONFIDENCE;
+            if other(intent.p_rtl) >= finished && other(intent.p_rtl_so_far) >= so_far { !shown } else { shown }
         }
         _ => intent.rtl,
     }
@@ -944,16 +1020,38 @@ const OPENING_FORMULAS: &[&str] = &[
     "thanks", "thank you", "thx", "ok", "okay", "yes", "no", "lol", "omg", "bro", "dear",
     "congrats", "congratulations", "happy birthday", "welcome", "sorry", "bonjour", "salut",
     "hola", "ciao", "merci", "gracias", "danke", "hallo",
+    // What people say before they say something, in any language: Arabic ...
+    "علي فكره", "علي فكرة", "ع فكره", "ع فكرة", "عفكره", "عفكرة", "بالمناسبه", "بالمناسبة", "بصراحه", "بصراحة", "صراحه", "صراحة",
+    "بجد", "عن جد", "عنجد", "طيب", "خلاص", "المهم", "للاسف", "بالعكس", "اكيد", "تمام", "ايوه", "ايوا", "نعم", "اوكي", "اوك", "ماشي",
+    "عادي", "لا والله", "اه والله", "اي والله", "والله العظيم", "ما في مشكله", "ما في مشكلة", "مافي مشكله", "مافي مشكلة", "ولا يهمك",
+    "من فضلك", "لو سمحت", "لو سمحتي", "الله يخليك", "رجاء", "عفوا", "اسف", "اسفه", "اسفة", "يا ريت", "ياريت", "بحبك", "بحبك كتير",
+    // ... Hebrew ...
+    "דרך אגב", "אגב", "בקיצור", "טוב", "נו", "וואלה", "תכלס", "בעצם", "האמת", "למען האמת", "לצערי", "כן", "אוקיי", "אוקי", "בסדר",
+    "יופי", "מעולה", "בבקשה", "סליחה", "אין בעיה", "ברור", "בטח", "וואו", "אוהב אותך", "אוהבת אותך", "תודה לאל", "בעזרת השם",
+    // ... Persian and Urdu ...
+    "راستی", "خب", "باشه", "آره", "ببخشید", "متاسفانه", "دستت درد نکنه", "لطفا", "ویسے", "اچھا", "ہاں", "جی", "یار", "براہ کرم", "پلیز",
+    // ... and left to right.
+    "by the way", "btw", "honestly", "to be honest", "tbh", "anyway", "anyways", "actually", "basically", "seriously", "literally",
+    "you know", "you know what", "guess what", "i mean", "i swear", "i don't know", "i dont know", "idk", "i think", "i guess",
+    "it's okay", "its okay", "it's ok", "its ok", "no problem", "no worries", "don't worry", "dont worry", "never mind", "nevermind",
+    "of course", "for sure", "fyi", "oh", "oh my god", "wow", "haha", "hahaha", "well", "please", "pls", "plz", "thanks a lot",
+    "thank you so much", "thank you very much", "thanks so much", "a big thank you", "big thanks", "good luck", "good job", "well done",
+    "i love you", "love you", "love u", "i miss you", "miss you", "see you", "see u", "see you later", "take care", "excuse me",
+    "yeah", "yep", "yup", "nope", "nah", "sure", "cool", "nice", "perfect", "great", "exactly", "wait", "listen", "look", "habibi",
+    "wallah", "wallahi", "yalla", "inshallah", "inchallah", "hamdulillah", "alhamdulillah", "mashallah", "je t'aime", "s'il te plaît",
+    "d'accord", "bien sûr", "ça va", "te quiero", "te amo", "por favor", "vale", "bitte", "genau", "tamam", "canım",
 ];
 
-/// [`OPENING_FORMULAS`] split into words, normalised once.
-fn opening_formulas() -> &'static [Vec<String>] {
-    static FORMULAS: std::sync::OnceLock<Vec<Vec<String>>> = std::sync::OnceLock::new();
+/// [`OPENING_FORMULAS`] split into words, normalised once, by their first word.
+fn opening_formulas() -> &'static HashMap<String, Vec<Vec<String>>> {
+    static FORMULAS: OnceLock<HashMap<String, Vec<Vec<String>>>> = OnceLock::new();
     FORMULAS.get_or_init(|| {
-        OPENING_FORMULAS
-            .iter()
-            .map(|f| f.split(' ').map(|w| normalize_rtl(&w.to_lowercase())).collect())
-            .collect()
+        let mut by_first: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+        for formula in OPENING_FORMULAS {
+            let words: Vec<String> = formula.split(' ').map(|w| normalize_rtl(&w.to_lowercase())).collect();
+            by_first.entry(words[0].clone()).or_default().push(words);
+        }
+        by_first
     })
 }
 
@@ -966,7 +1064,9 @@ fn set_phrase_words(words: &[(&str, bool)]) -> Vec<bool> {
     while i < normal.len() {
         let vocative = if normal[i] == "يا" { 2 } else { 0 };
         let formula = opening_formulas()
-            .iter()
+            .get(&normal[i])
+            .into_iter()
+            .flatten()
             .filter(|parts| normal[i..].len() >= parts.len() && parts.iter().zip(&normal[i..]).all(|(p, w)| p == w))
             .map(Vec::len)
             .max()
@@ -1210,6 +1310,15 @@ pub(crate) fn isolate_line_framed(text: &str, rtl: bool, digit_frames: bool) -> 
                     .is_some_and(|t| t.kind == same);
                 if continues && k > last_word + 1 {
                     end = tokens[k - 1].range.end;
+                } else if !continues && is_own_sentence(text, &tokens[..i], &words_of_phrase[i..=last_word]) {
+                    // At the end of the line it is the paragraph's, unless the phrase is a sentence
+                    // of its own: "سلام! How was your trip?" asks in English.
+                    let ends = |c: char| matches!(c, '.' | '!' | '?' | '…') || (!rtl && matches!(c, '؟' | '۔'));
+                    end = tokens[last_word + 1..]
+                        .iter()
+                        .take_while(|t| t.kind == TokenKind::Punct && text[t.range.clone()].chars().all(ends))
+                        .last()
+                        .map_or(end, |t| t.range.end);
                 }
                 spans.push((start, end, phrase_open));
                 // Skip everything inside the phrase.
@@ -1316,6 +1425,17 @@ pub(crate) fn isolate_line_framed(text: &str, rtl: bool, digit_frames: bool) -> 
     }
     out.push_str(&text[cursor..]);
     Isolated { text: out, inserts, ..Isolated::default() }
+}
+
+/// Whether an embedded phrase (`words`: which of its tokens are words) is a sentence of its own:
+/// two words or more, right after the end of the sentence `before` it.
+fn is_own_sentence(text: &str, before: &[Token], words: &[bool]) -> bool {
+    let after_a_sentence = before
+        .iter()
+        .rev()
+        .find(|t| !matches!(t.kind, TokenKind::Space | TokenKind::Emoji))
+        .is_some_and(|t| t.kind == TokenKind::Punct && text[t.range.clone()].ends_with(['.', '!', '?', '…', '؟', '۔']));
+    after_a_sentence && words.iter().filter(|word| **word).count() >= 2
 }
 
 /// Which tokens are words of a phrase of direction `opposite` (embedded in a paragraph of the
@@ -1741,6 +1861,23 @@ mod tests {
         assert_eq!(iso.text, "جرب \u{2066}v2.0\u{2069} الحين");
         // Plain text is untouched.
         assert!(isolate_line("plain words only", false).is_plain());
+    }
+
+    #[test]
+    fn a_sentence_of_its_own_keeps_its_last_mark() {
+        let phrase = |text: &str, rtl: bool| {
+            let shown = isolate_line(text, rtl).text;
+            let from = shown.rfind(['\u{2066}', '\u{2067}']).unwrap() + 3;
+            shown[from..shown.rfind('\u{2069}').unwrap()].to_string()
+        };
+        assert_eq!(phrase("سلام! How was your trip to Dubai?", true), "How was your trip to Dubai?");
+        assert_eq!(phrase("تمام 👍 شكرا. See you at 8pm!! 😂", true), "See you at 8pm!!");
+        assert_eq!(phrase("Hi John. كيف حالك؟", false), "كيف حالك؟");
+        // The mark of an Arabic sentence that ends in English words, or one Arabic typed.
+        assert_eq!(phrase("شفت ال new update?", true), "new update");
+        assert_eq!(phrase("سلام! وصل ال new update?", true), "new update");
+        assert_eq!(phrase("سلام! How was your trip؟", true), "How was your trip");
+        assert_eq!(phrase("تمام. Ok!", true), "Ok");
     }
 
     #[test]

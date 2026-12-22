@@ -208,5 +208,3 @@ three language showcase pages (`languages-pages.png`, before the bundled fonts).
   `Noto Color Emoji` run, so an emoji falls back to the first installed font that has it. With
   GNU FreeFont installed, 🔥 💥 ✨ come out as monochrome outlines and flags as boxed letters.
   Present before this work; Android has no FreeFont.
-- Other text inputs (search fields, dialogs) still use gpui-kit's `Input`: their text displays
-  correctly, but they are left-aligned and their caret follows GPUI's logical model.
