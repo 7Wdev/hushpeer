@@ -7580,7 +7580,7 @@ mod standin_probe_stop {
 #[cfg(all(test, feature = "crash-points"))]
 mod identity_pending_tests {
     use super::own_fixture::{linked, Own, T0};
-    use super::{Config, CrashAt, Engine, Platform};
+    use super::{Config, CrashAt, Engine, IdOp, Platform};
     use crate::power::{Clock, SimulatedPower};
     use hp_crypto::test_rng::TestRng;
     use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
@@ -7840,6 +7840,30 @@ mod identity_pending_tests {
         let (eng, rt) = start(&w.dirs[0], vault, now + 120_000, 3, None);
         assert_eq!(waiting(store(&eng)), 0, "each row applied and deleted");
         assert_eq!(snapshot(store(&eng)), once, "the versions decide: a second apply changes nothing");
+        drop(kill(eng, rt));
+        w.cleanup();
+    }
+
+    /// With M1a §5.4's waiting records: a contact's prekey record that comes before the manifest
+    /// that lists its device, with a stop before its op. The next start moves it from
+    /// `identity_pending` to `prekey_waiting`, where it waits for that manifest.
+    #[test]
+    fn a_record_ahead_of_its_manifest_survives_a_stop_and_waits() {
+        let (w, vault) = world("idp-ahead", 315);
+        let now = T0 + 60_000;
+        let c3 = DeviceKeys::generate(&mut TestRng::seeded(9_315), &[]);
+        let (rec, _) = create_spk(&c3.dsk, c3.device_id, 1, T0 / 1000, &mut TestRng::seeded(9_316)).unwrap();
+        let held = |s: &Store| -> i64 { s.conn().query_row("SELECT count(*) FROM prekey_waiting WHERE account_id = ?1 AND device_id = ?2", params![&w.cid[..], &c3.device_id[..]], |r| r.get(0)).unwrap() };
+        let (mut eng, rt) = start(&w.dirs[0], vault, now, 1, Some(CrashAt::BeforeIdentityOp(1)));
+        let live = eng.live.as_mut().unwrap();
+        live.identity.push(IdOp::Control(w.cid, ctype::PREKEY, zeroize::Zeroizing::new(rec), Some(w.c1)));
+        live.dirty = true;
+        eng.commit_and_release();
+        assert!(eng.crashed, "stopped before the op");
+        assert_eq!((waiting(store(&eng)), held(store(&eng))), (1, 0));
+        let vault = kill(eng, rt);
+        let (eng, rt) = start(&w.dirs[0], vault, now + 1000, 2, None);
+        assert_eq!((waiting(store(&eng)), held(store(&eng))), (0, 1), "it waits for its manifest now, once");
         drop(kill(eng, rt));
         w.cleanup();
     }
