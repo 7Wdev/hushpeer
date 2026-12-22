@@ -31,8 +31,9 @@ pub(crate) struct Linking {
     copied: BTreeSet<[u8; 32]>,
     /// Own devices revoked since the last tick: a history copy to them ends.
     pub(crate) removed: Vec<[u8; 16]>,
+    /// The link manager holds this device's LAN identity (`Engine::sync_lan_hold`).
+    lan_held: bool,
 }
-
 
 impl Linking {
     /// The node stops: both drivers go, with their sessions' keys, the state read so far, the
@@ -115,21 +116,56 @@ impl Engine {
     /// The link commands of §8, and the refusals while a link is under way. `true` when `c` was
     /// one of them.
     pub(super) fn link_command(&mut self, id: CommandId, c: &Command, now: u64) -> bool {
+        let mine = self.run_link_command(id, c, now);
+        if mine {
+            self.sync_lan_hold();
+        }
+        mine
+    }
+
+    /// M5a §2.2 (the owners' exception to `NODE_KEY_ROTATION`): the LAN identity is held while a
+    /// link is under way, on E from its code until the copy or its resume window is over, on N
+    /// from `JoinWithCode` until its copy ends. Then it changes at once. Called after every link
+    /// command and at every tick, so no way a link can end is missed.
+    fn sync_lan_hold(&mut self) {
+        let want = self.linking.e.listening() || self.linking.n.as_ref().is_some_and(NLink::active);
+        self.hold_lan(want);
+    }
+
+    fn hold_lan(&mut self, want: bool) {
+        let Some(m) = self.links.as_ref() else { return };
+        if want == self.linking.lan_held {
+            return;
+        }
+        if want {
+            m.hold_rotation();
+        } else {
+            m.release_rotation();
+        }
+        self.linking.lan_held = want;
+    }
+
+    fn run_link_command(&mut self, id: CommandId, c: &Command, now: u64) -> bool {
         let n_busy = self.linking.n.as_ref().is_some_and(NLink::active);
         match c {
             Command::CreateAccount { .. } | Command::RestoreAccount { .. } if n_busy => {
                 err(&self.ev, Some(id), ErrorKind::Busy, "a device link is under way");
             }
             Command::LinkDevice => {
-                let Some(links) = self.links.as_ref() else {
-                    err(&self.ev, Some(id), ErrorKind::NoAccount, "no account");
-                    return true;
-                };
-                if self.live.is_none() {
+                if self.live.is_none() || self.links.is_none() {
                     err(&self.ev, Some(id), ErrorKind::NoAccount, "no account");
                     return true;
                 }
-                let addrs = links.local_addrs();
+                // links in a row do not keep one identity: it changes here if the hold is still on
+                // from a link that is over, or from a code that this one replaces
+                if !self.linking.e.in_session() {
+                    self.hold_lan(false);
+                }
+                self.hold_lan(true);
+                let Some(addrs) = self.links.as_ref().and_then(ManagerHandle::current_addrs) else {
+                    err(&self.ev, Some(id), ErrorKind::Busy, "the LAN links did not answer");
+                    return true;
+                };
                 match self.linking.e.start(&addrs, now, &mut *self.plat.rng) {
                     Ok(outs) => self.dl_outs(outs, now),
                     Err(e) => err(&self.ev, Some(id), ErrorKind::Busy, &format!("{e:?}")),
@@ -145,6 +181,8 @@ impl Engine {
                     return true;
                 }
                 self.start_pre_account_links(now);
+                // before the first dial: it goes out from the endpoint that is held
+                self.hold_lan(true);
                 let (n, outs) = code.with_secret(|text| NLink::start(&self.cfg.dir, text, now));
                 self.linking.n = Some(n);
                 self.linking.label = label.clone();
@@ -296,6 +334,7 @@ impl Engine {
             }
         }
         self.dl_outs(outs, now);
+        self.sync_lan_hold();
     }
 
     fn send_devlink(&self, link: u64, body: Vec<u8>) {
@@ -722,5 +761,281 @@ mod tests {
         live.dirty = true;
         eng.commit_and_release();
         assert_eq!(whole_set_ups(&eng.live.as_ref().unwrap().store), vec![devices[0].to_vec()]);
+    }
+}
+
+/// The LAN identity while a link is under way (the owners' exception of 2026-12-22 to HLD §7.1's
+/// 15 min): the code names E's current endpoint, and a rotation closes the link the session runs
+/// on 5 s later, so the identity is held until the link is over and changes at once then.
+#[cfg(test)]
+mod lan_hold_tests {
+    use super::*;
+    use crate::devlink::tests::Pair;
+    use hp_wire::consts::{HISTORY_RESUME, HISTORY_TXN_RECORDS, LINK_CODE_LIFETIME, LINK_CONFIRM_TIMEOUT};
+
+    const NEVER: Duration = Duration::from_secs(3600);
+    const OFTEN: Duration = Duration::from_millis(300);
+
+    struct At(u64);
+    impl crate::power::Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    type Rx = mpsc::UnboundedReceiver<Event>;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+    }
+
+    fn engine(dir: &std::path::Path, vault: hp_platform::InMemoryVault, now: u64, rt: &tokio::runtime::Runtime, rotation: Duration) -> (Engine, Rx) {
+        let (me, _) = mpsc::unbounded_channel();
+        let (ev, rx) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.to_path_buf());
+        cfg.discovery = false;
+        cfg.bind = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        cfg.lan = Some(Vec::new());
+        cfg.rotation = rotation;
+        let plat = Platform {
+            vault: Box::new(vault),
+            auth: Box::new(hp_platform::NoAuth),
+            power: Arc::new(crate::power::SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(now)),
+            rng: Box::new(hp_crypto::test_rng::TestRng::seeded(7)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        (Engine::new(cfg, plat, rt.handle().clone(), me, ev), rx)
+    }
+
+    /// Where a link stands on E.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stage {
+        /// The code is shown, nobody has joined.
+        Code,
+        /// The digits are on N's screen.
+        Digits,
+        /// After the commit point: the history copy, all but N's final ack.
+        Copy,
+    }
+
+    /// E after `LinkDevice`, with a real link manager and its link at `stage`.
+    struct E {
+        eng: Engine,
+        rx: Rx,
+        now: u64,
+        link: u64,
+        /// N's final ack, at `Copy`.
+        ack: Vec<Vec<u8>>,
+        device: [u8; 16],
+    }
+
+    fn e_at(stage: Stage, rt: &tokio::runtime::Runtime, rotation: Duration) -> E {
+        let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+        match stage {
+            Stage::Code => {}
+            Stage::Digits => p.run(),
+            Stage::Copy => p.confirm_but_the_final_ack(),
+        }
+        let device = p.e_ev.iter().find_map(|e| if let DlEvent::DeviceAdded { device, .. } = e { Some(*device) } else { None }).unwrap_or_default();
+        let (now, link) = (p.now, p.up.map_or(0, |(e, _)| e));
+        let Pair { e, es, evault, lost, .. } = p;
+        let (mut eng, rx) = engine(es.dir(), evault, now, rt, rotation);
+        eng.load(es).unwrap();
+        eng.after_account();
+        assert!(eng.link_command(1, &Command::LinkDevice, now));
+        if stage != Stage::Code {
+            eng.linking.e = e;
+        }
+        E { eng, rx, now, link, ack: lost, device }
+    }
+
+    fn lan(eng: &Engine) -> Vec<std::net::SocketAddr> {
+        let a = eng.links.as_ref().unwrap().local_addrs();
+        assert_eq!(a.len(), 1);
+        a
+    }
+
+    /// Whether the identity becomes another one within a second, the engine's ticks
+    /// running at `now`.
+    fn changes(eng: &mut Engine, from: &[std::net::SocketAddr], now: u64) -> bool {
+        for _ in 0..20 {
+            eng.devlink_tick(now);
+            if lan(eng) != from {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    fn codes(rx: &mut Rx) -> Vec<hp_wire::devlink::LinkCode> {
+        let mut v = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if let Event::LinkCode { code } = e {
+                v.push(code.with_secret(|t| hp_wire::devlink::LinkCode::from_text(t).unwrap()));
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn e_keeps_its_lan_identity_while_a_link_is_under_way() {
+        let rt = runtime();
+        for stage in [Stage::Code, Stage::Digits, Stage::Copy] {
+            let mut e = e_at(stage, &rt, OFTEN);
+            let shown = codes(&mut e.rx).pop().expect("a code");
+            let a = lan(&e.eng);
+            assert_eq!(shown.hints, crate::devlink::hints_of(&a), "{stage:?}: the code names the identity that is held");
+            assert!(!changes(&mut e.eng, &a, e.now), "{stage:?}: the identity changed under the link");
+            if stage == Stage::Copy {
+                // the link is lost: N may dial the code's hints again for `HISTORY_RESUME`
+                e.eng.devlink_link_event(&LinkEvent::Down { id: e.link, reason: None }, e.now);
+                assert!(!changes(&mut e.eng, &a, e.now + 1_000), "changed in the resume window");
+            }
+            // control: with the link over, it changes again and again
+            e.eng.linking.e = ELink::new();
+            assert!(changes(&mut e.eng, &a, e.now), "{stage:?}: control");
+            let b = lan(&e.eng);
+            assert!(changes(&mut e.eng, &b, e.now), "{stage:?}: control, a second time");
+        }
+    }
+
+    /// Every way a link can end on E: the identity changes at once, not when 15 min are over.
+    #[test]
+    fn e_changes_its_lan_identity_at_once_when_the_link_is_over() {
+        let rt = runtime();
+        let ms = |d: Duration| d.as_millis() as u64;
+        type End = Box<dyn Fn(&mut E)>;
+        let after = |d: Duration| -> End { Box::new(move |e: &mut E| e.now += ms(d)) };
+        let down: fn(&mut E) = |e| {
+            e.eng.devlink_link_event(&LinkEvent::Down { id: e.link, reason: None }, e.now);
+        };
+        let cases: Vec<(&str, Stage, End)> = vec![
+            ("the code is cancelled", Stage::Code, Box::new(|e| assert!(e.eng.link_command(2, &Command::CancelLink, e.now)))),
+            ("the code runs out", Stage::Code, after(LINK_CODE_LIFETIME)),
+            ("the session is cancelled", Stage::Digits, Box::new(|e| assert!(e.eng.link_command(2, &Command::CancelLink, e.now)))),
+            (
+                "three times wrong digits",
+                Stage::Digits,
+                Box::new(|e| {
+                    for i in 0..3 {
+                        assert!(e.eng.link_command(2 + i, &Command::ConfirmLink { digits: 1_000_000 + i as u32, copy_history: false }, e.now));
+                    }
+                }),
+            ),
+            ("nobody confirms", Stage::Digits, after(LINK_CONFIRM_TIMEOUT)),
+            ("the link is lost before the commit point", Stage::Digits, Box::new(down)),
+            (
+                "the final ack",
+                Stage::Copy,
+                Box::new(|e| {
+                    for b in std::mem::take(&mut e.ack) {
+                        let plain: Box<[u8; FRAME_M_PLAIN]> = Frame::Control(b).encode(FrameSize::M).unwrap().into_boxed_slice().try_into().unwrap();
+                        assert!(e.eng.devlink_link_event(&LinkEvent::Frame { id: e.link, plain }, e.now));
+                    }
+                }),
+            ),
+            ("the new device is removed", Stage::Copy, Box::new(|e| e.eng.linking.removed.push(e.device))),
+            (
+                "the resume window ends",
+                Stage::Copy,
+                Box::new(move |e| {
+                    down(e);
+                    e.now += ms(HISTORY_RESUME);
+                }),
+            ),
+        ];
+        for (what, stage, end) in cases {
+            let mut e = e_at(stage, &rt, NEVER);
+            let a = lan(&e.eng);
+            e.eng.devlink_tick(e.now);
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(lan(&e.eng), a, "{what}: control: held");
+            end(&mut e);
+            assert!(changes(&mut e.eng, &a, e.now), "{what}: the identity did not change");
+            assert!(!e.eng.linking.e.listening(), "{what}: control: the link is over");
+            let b = lan(&e.eng);
+            assert!(!changes(&mut e.eng, &b, e.now), "{what}: once");
+        }
+    }
+
+    /// Several links in a row do not hold one identity for ever, and each code names the
+    /// identity that E has while the code is good.
+    #[test]
+    fn each_link_in_a_row_gets_its_own_lan_identity() {
+        let rt = runtime();
+        let mut e = e_at(Stage::Code, &rt, NEVER);
+        let mut seen = vec![lan(&e.eng)];
+        for k in 0..4u64 {
+            // a new code while the old one is unused, or right after a cancel (no tick between)
+            if k % 2 == 1 {
+                assert!(e.eng.link_command(10 + k, &Command::CancelLink, e.now));
+            }
+            assert!(e.eng.link_command(20 + k, &Command::LinkDevice, e.now));
+            let a = lan(&e.eng);
+            assert!(!seen.contains(&a), "link {k}: the same identity again");
+            let shown = codes(&mut e.rx).pop().expect("a code");
+            assert_eq!(shown.hints, crate::devlink::hints_of(&a), "link {k}: the code names another identity");
+            assert!(!changes(&mut e.eng, &a, e.now), "link {k}: changed after the code was shown");
+            seen.push(a);
+        }
+    }
+
+    /// A second code while a history copy runs: the copy keeps its link, so nothing changes until
+    /// both are over.
+    #[test]
+    fn a_new_code_during_a_copy_does_not_cut_the_copy() {
+        let rt = runtime();
+        let mut e = e_at(Stage::Copy, &rt, NEVER);
+        let a = lan(&e.eng);
+        assert!(e.eng.link_command(5, &Command::LinkDevice, e.now));
+        assert!(!changes(&mut e.eng, &a, e.now), "the copy's link was cut");
+        assert!(e.eng.link_command(6, &Command::CancelLink, e.now));
+        assert!(!changes(&mut e.eng, &a, e.now), "the copy still runs");
+        e.eng.linking.removed.push(e.device);
+        assert!(changes(&mut e.eng, &a, e.now), "both are over");
+    }
+
+    fn n_engine(name: &str, now: u64, rt: &tokio::runtime::Runtime, rotation: Duration) -> (Engine, Rx) {
+        let dir = std::env::temp_dir().join(format!("hp-node-hold-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        engine(&dir, hp_platform::InMemoryVault::new(&mut hp_crypto::test_rng::TestRng::seeded(5)), now, rt, rotation)
+    }
+
+    /// N holds from `JoinWithCode` until its copy ends, and changes at once then.
+    #[test]
+    fn n_keeps_its_lan_identity_until_its_copy_ends() {
+        let rt = runtime();
+        let ms = |d: Duration| d.as_millis() as u64;
+        // a code whose E is not there
+        let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let join = |eng: &mut Engine, now: u64| {
+            let outs = ELink::new().start(&[gone], now, &mut hp_crypto::test_rng::TestRng::seeded(3)).unwrap();
+            let Some(DlOut::Event(DlEvent::Code(text))) = outs.into_iter().next() else { panic!("a code") };
+            assert!(eng.link_command(1, &Command::JoinWithCode { code: Secret::new(text.to_string()), label: "phone".into() }, now));
+            assert!(eng.linking.n.as_ref().is_some_and(NLink::active));
+        };
+        for copy in [false, true] {
+            for rotation in [OFTEN, NEVER] {
+                let mut p = if copy { Pair::new(400, 2_000, 50) } else { Pair::new(1, 10, HISTORY_TXN_RECORDS) };
+                let now = p.now;
+                let (mut eng, _rx) = n_engine(&format!("n{copy}{}", rotation.as_millis()), now, &rt, rotation);
+                join(&mut eng, now);
+                if copy {
+                    p.confirm_and_lose_the_link_in_the_copy();
+                    eng.linking.n = Some(p.n);
+                }
+                let a = lan(&eng);
+                assert!(!changes(&mut eng, &a, now), "copy {copy}: changed under the link");
+                assert!(eng.linking.n.as_ref().is_some_and(NLink::active), "copy {copy}: control: under way");
+                // E stays unreachable, or the copy's resume window ends
+                let end = now + ms(HISTORY_RESUME) + 1_000;
+                assert!(changes(&mut eng, &a, end), "copy {copy}: not changed at the end");
+                assert!(!eng.linking.n.as_ref().is_some_and(NLink::active), "copy {copy}: control: over");
+            }
+        }
     }
 }

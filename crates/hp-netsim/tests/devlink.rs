@@ -38,6 +38,9 @@ fn env(k: &str, d: usize) -> usize {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
+/// No LAN identity changes within a test.
+const SLOW_ROTATION: Duration = Duration::from_secs(3600);
+
 struct App {
     tx: CommandSender,
     rx: EventReceiver,
@@ -52,13 +55,14 @@ fn vault(seed: u64) -> InMemoryVault {
     InMemoryVault::new(&mut TestRng::seeded(seed))
 }
 
-fn open(name: &str, world: &World, store: &SimDhtStore, host: HostId, seed: u64, dir: &Path, cpu: Option<SimCpu>) -> App {
+#[allow(clippy::too_many_arguments)]
+fn open(name: &str, world: &World, store: &SimDhtStore, host: HostId, seed: u64, dir: &Path, cpu: Option<SimCpu>, rotation: Duration) -> App {
     let mut cfg = Config::new(dir.to_path_buf());
     cfg.discovery = false;
     cfg.bind = std::net::IpAddr::V4(Ipv4Addr::LOCALHOST);
     cfg.label = name.to_string();
     cfg.lan = Some(Vec::new());
-    cfg.rotation = Duration::from_secs(3600);
+    cfg.rotation = rotation;
     cfg.internet = Some(InternetConfig { relay: false, pow_bits: Some(4), ..Default::default() });
     if let Some(c) = cpu {
         cfg.mobile = true;
@@ -199,9 +203,16 @@ struct Setup {
     b: App,
     conv_b: ConvId,
     tag: String,
+    /// Of Alice's devices.
+    rotation: Duration,
 }
 
 fn setup(tag: &str, access: Option<Access>, cpu_e: Option<SimCpu>, seed: u64) -> Setup {
+    setup_rotating(tag, access, cpu_e, seed, SLOW_ROTATION)
+}
+
+/// Alice's devices change their LAN identity every `rotation`.
+fn setup_rotating(tag: &str, access: Option<Access>, cpu_e: Option<SimCpu>, seed: u64, rotation: Duration) -> Setup {
     let world = World::new();
     world.set_paths(Some(PathModel::internet(seed)));
     let dht = SimDhtStore::new(&world);
@@ -215,8 +226,8 @@ fn setup(tag: &str, access: Option<Access>, cpu_e: Option<SimCpu>, seed: u64) ->
     for n in ["a", "b", "n"] {
         let _ = std::fs::remove_dir_all(d(n));
     }
-    let mut a = open(&format!("{tag}-a"), &world, &dht, ha, seed, &d("a"), cpu_e);
-    let mut b = open(&format!("{tag}-b"), &world, &dht, hb, seed + 1, &d("b"), None);
+    let mut a = open(&format!("{tag}-a"), &world, &dht, ha, seed, &d("a"), cpu_e, rotation);
+    let mut b = open(&format!("{tag}-b"), &world, &dht, hb, seed + 1, &d("b"), None, SLOW_ROTATION);
     a.account("Alice");
     b.account("Bob");
     a.tx.send(Command::CreateInvite { reusable: false });
@@ -225,7 +236,7 @@ fn setup(tag: &str, access: Option<Access>, cpu_e: Option<SimCpu>, seed: u64) ->
     let conv_b = b.wait(180, "contact at Bob", |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
     a.wait(180, "contact at Alice", |e| matches!(e, Event::ContactAdded { .. }).then_some(()));
     drop(_g);
-    Setup { world, dht, _rt: rt, a: Some(a), ha, access, expected: Vec::new(), b, conv_b, tag: tag.to_string() }
+    Setup { world, dht, _rt: rt, a: Some(a), ha, access, expected: Vec::new(), b, conv_b, tag: tag.to_string(), rotation }
 }
 
 impl Setup {
@@ -243,7 +254,7 @@ impl Setup {
         let (dir, seed) = self.a.take().expect("E runs").stop();
         let bytes = fill(&dir, seed, convs, msgs, body);
         self.expected = history(&dir, seed);
-        let mut a = open(&format!("{}-a", self.tag), &self.world, &self.dht, self.ha, seed, &dir, cpu_e);
+        let mut a = open(&format!("{}-a", self.tag), &self.world, &self.dht, self.ha, seed, &dir, cpu_e, self.rotation);
         a.wait(30, "E again", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
         self.a = Some(a);
         bytes
@@ -257,7 +268,7 @@ impl Setup {
         let host = self.world.add_host(Ipv4Addr::new(203, 0, 113, 33), None);
         self.world.set_access(host, self.access);
         let seed_n = self.a().seed + 7;
-        let mut n = open(&format!("{}-n", self.tag), &self.world, &self.dht, host, seed_n, &self.dir("n"), cpu_n);
+        let mut n = open(&format!("{}-n", self.tag), &self.world, &self.dht, host, seed_n, &self.dir("n"), cpu_n, self.rotation);
         n.wait(30, "N started", |e| matches!(e, Event::Started { has_account: false, .. }).then_some(()));
         self.a().tx.send(Command::LinkDevice);
         let code = self.a().wait(30, "code", |e| if let Event::LinkCode { code } = e { Some(code.clone()) } else { None });
@@ -407,4 +418,23 @@ fn l1_the_contacts_next_message_reaches_the_new_device() {
     println!("L1: Bob's message on N after {:.2} s", t.elapsed().as_secs_f64());
     let _ = n.stop();
     s.done();
+}
+
+/// A long history copy while the LAN identities of both devices would change every two seconds:
+/// a change closes the copy's link after 5 s, and the code's hints then name an endpoint that is
+/// gone, so the copy could not resume. Both hold theirs until the copy ends.
+#[test]
+fn a_long_copy_outlasts_the_lan_identities() {
+    let cpu = Some(BUDGET);
+    let msgs = 10_000;
+    let mut s = setup_rotating("rot", Access::named("lte"), cpu, 7_500, Duration::from_secs(2));
+    s.fill_e(20, msgs, 2_000, cpu);
+    let (n, linked, copied) = s.join(cpu, true, false);
+    let took = copied - linked;
+    println!("copied in {:.1} s", took.as_secs_f64());
+    assert!(took > Duration::from_secs(8), "control: longer than a change and the old link's 5 s: {took:?}");
+    let (ndir, nseed) = n.stop();
+    assert!(history(&ndir, nseed).len() >= msgs);
+    s.done();
+    let _ = std::fs::remove_dir_all(ndir);
 }

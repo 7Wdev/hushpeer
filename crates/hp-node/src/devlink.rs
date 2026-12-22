@@ -460,7 +460,13 @@ impl ELink {
 
     /// Whether E holds anything for `CHANNEL_DEVLINK` (a live code or a copy that may resume).
     pub fn listening(&self) -> bool {
-        self.code.is_some() || self.pre.is_some() || self.copies.iter().any(|c| !c.over)
+        self.code.is_some() || self.in_session()
+    }
+
+    /// Whether a session or a copy needs E's LAN endpoint as it is (an unused code does not: the
+    /// next `start` replaces it).
+    pub fn in_session(&self) -> bool {
+        self.pre.is_some() || self.copies.iter().any(|c| !c.over)
     }
 
     /// `LinkDevice`: a new code with E's LAN listener addresses. Refused while a session is past

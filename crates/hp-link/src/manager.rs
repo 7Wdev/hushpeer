@@ -73,6 +73,9 @@ enum Cmd {
     Attach(Box<QuicLink>, LinkKind, NodeId),
     OpenStream(LinkId, tokio::sync::oneshot::Sender<Option<(quinn::SendStream, quinn::RecvStream)>>),
     RotateNow,
+    /// `true`: hold the LAN identity; `false`: release it (see `ManagerHandle::hold_rotation`).
+    Hold(bool),
+    Addrs(std::sync::mpsc::Sender<Vec<SocketAddr>>),
     Shutdown,
 }
 
@@ -118,10 +121,29 @@ impl ManagerHandle {
     pub fn rotate_now(&self) {
         let _ = self.cmd.send(Cmd::RotateNow);
     }
+    /// M5a §2.2: the LAN identity is not changed until `release_rotation`, whatever its age. A
+    /// device link names this endpoint in its code, and its session runs on a link that a
+    /// rotation would close after `ROTATE_OVERLAP`.
+    pub fn hold_rotation(&self) {
+        let _ = self.cmd.send(Cmd::Hold(true));
+    }
+    /// Ends `hold_rotation`: the LAN identity changes at once. Nothing happens without a hold.
+    pub fn release_rotation(&self) {
+        let _ = self.cmd.send(Cmd::Hold(false));
+    }
+    /// The current endpoint's local address(es) once every command sent before this one is done
+    /// (`local_addrs` may still give the endpoint from before a release). It blocks the calling
+    /// thread, so never call it on a runtime worker. `None`: the manager stopped, or did not
+    /// answer within `ADDRS_WAIT`.
+    pub fn current_addrs(&self) -> Option<Vec<SocketAddr>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.cmd.send(Cmd::Addrs(tx)).ok()?;
+        rx.recv_timeout(ADDRS_WAIT).ok()
+    }
     pub fn shutdown(&self) {
         let _ = self.cmd.send(Cmd::Shutdown);
     }
-    /// The current endpoint's local address(es) (tests).
+    /// The current endpoint's local address(es).
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         self.local.lock().map(|v| v.clone()).unwrap_or_default()
     }
@@ -195,6 +217,10 @@ impl WriteQueue {
 /// closed (no frame queued on it is lost).
 const ROTATE_OVERLAP: Duration = Duration::from_secs(5);
 
+/// How long `ManagerHandle::current_addrs` waits for the manager's answer (it normally takes well
+/// under a millisecond).
+const ADDRS_WAIT: Duration = Duration::from_secs(2);
+
 /// Two links of one identity pair that both came up within this time are simultaneous dials,
 /// resolved by the instance tie-break. A new link to a peer whose existing link is older than this
 /// replaces it: the peer dialed again with the same identity because it lost the old link (its
@@ -263,6 +289,7 @@ impl LinkManager {
             mdns,
             internal_tx: None,
             rotated_at: Instant::now(),
+            hold: false,
             local: local.clone(),
             created_ms: now_ms,
             started: Instant::now(),
@@ -294,6 +321,8 @@ struct State {
     mdns: Option<Mdns>,
     internal_tx: Option<mpsc::UnboundedSender<Internal>>,
     rotated_at: Instant,
+    /// The LAN identity is held (`ManagerHandle::hold_rotation`).
+    hold: bool,
     local: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
     created_ms: u64,
     started: Instant,
@@ -708,6 +737,15 @@ impl State {
                         }
                     }
                     Some(Cmd::RotateNow) => self.rotate(),
+                    Some(Cmd::Hold(true)) => self.hold = true,
+                    Some(Cmd::Hold(false)) => {
+                        if std::mem::take(&mut self.hold) {
+                            self.rotate();
+                        }
+                    }
+                    Some(Cmd::Addrs(reply)) => {
+                        let _ = reply.send(self.local.lock().map(|v| v.clone()).unwrap_or_default());
+                    }
                 },
                 Some(m) = async { match &mut mdns_rx { Some(r) => r.recv().await, None => std::future::pending().await } } => match m {
                     MdnsEvent::Resolved { instance, addrs } => {
@@ -754,7 +792,7 @@ impl State {
                 },
                 _ = tick.tick() => {
                     self.release_held();
-                    if self.rotated_at.elapsed() >= self.cfg.rotation {
+                    if !self.hold && self.rotated_at.elapsed() >= self.cfg.rotation {
                         self.rotate();
                     }
                     // graceful retire of replaced links: dropping the writer's sender makes it
