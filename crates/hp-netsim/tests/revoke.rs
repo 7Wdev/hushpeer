@@ -451,6 +451,13 @@ fn family(tag: &str, seed: u64, names: &[&str]) -> Family {
         let mut c = App::start(&format!("{tag}-c{i}"), &world, &store, h, false, seed + 2 + i as u64);
         c.account(name);
         let (a, b) = befriend(&mut e, "A", &mut c, name);
+        // `ContactAdded` comes before the other side's manifest and prekey record. The offline link
+        // copies E's store, so both ends must hold them before the contact stops; without them N
+        // refuses the contact's set-up (`UnknownInitiator`). They come within a second, or never: a
+        // prekey record that overtakes its manifest is refused and lost (open, see HANDOFF).
+        let (ea, ca) = (e.account_id(), c.account_id());
+        assert!(e.until_store(10, |s| known_of(s).iter().any(|k| k.account == ca).then_some(())).is_some(), "E holds {name}'s manifest and prekey record");
+        assert!(c.until_store(10, |s| known_of(s).iter().any(|k| k.account == ea).then_some(())).is_some(), "{name} holds E's manifest and prekey record");
         at_e.push(a);
         at_c.push(b);
         stopped.push(c.stop());
@@ -471,7 +478,7 @@ fn got(a: &mut App, secs: u64, text: &str) -> bool {
 }
 
 /// Each contact writes `"{word} {i}"`; whether every one reached E (within 120 s) and N (within
-/// `n_secs` more, a quiet N waits that long only once).
+/// `n_secs` more each; a quiet N waits that long only once).
 fn contacts_write(f: &mut Family, word: &str, n_secs: u64) -> (bool, bool) {
     let (mut at_e, mut at_n) = (true, true);
     for i in 0..f.cs.len() {
@@ -480,7 +487,8 @@ fn contacts_write(f: &mut Family, word: &str, n_secs: u64) -> (bool, bool) {
         at_e &= got(&mut f.e, 120, &t);
     }
     for i in 0..f.cs.len() {
-        at_n &= got(&mut f.n, if i == 0 { n_secs } else { 5 }, &format!("{word} {i}"));
+        // after a miss N is quiet (or missed one, which fails the check anyway): no long wait again
+        at_n &= got(&mut f.n, if at_n { n_secs } else { 5 }, &format!("{word} {i}"));
     }
     (at_e, at_n)
 }
