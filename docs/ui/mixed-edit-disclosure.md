@@ -26,6 +26,11 @@ The rule recognizes Unicode decimal digits and accepts a decimal, grouping, time
 
 ### Inferring the language around a quotation
 
+> Changed on 22 December 2026 (round 13): the quotation feature is now one of the sixteen weights
+> of the direction model and is fitted together with the others, so the separate coefficient and
+> its trainer described below are gone. The sixteen evaluation cases still score 16/16. See
+> [the direction document](bidi-intent.md).
+
 The paragraph model now has a learned quotation feature. If a quotation contains words, count the surrounding RTL and LTR words and compute `q = (R − L)/(R + L)`. A quotation with no surrounding words contributes zero. An unfinished quote needs at least two surrounding words to contribute. The tokenizer distinguishes punctuation delimiters from characters inside a word or technical token. The parser recognizes double quotes, curly double quotes and guillemets, including nested pairs.
 
 The new log odds are the existing personalized log odds plus `17.8042 × q`. A nonzero quotation feature lets this score decide the paragraph even when the first two words are inside the quotation. The coefficient is fitted by minimizing mean logistic loss plus `0.001 × w² / 2` with scalar Newton updates. The original ten personal adjustments still load from existing profiles. This coefficient models a particular structural cue. The sigmoid score has no population-level confidence calibration.
@@ -66,6 +71,6 @@ The claim to investigate is the combination of the survivor-order constraint, bo
 ```sh
 cargo test --locked -p hushpeer-core -p hushpeer-ui --lib
 cargo test --locked -p hushpeer-core --release typing_everywhere_full -- --ignored --nocapture
-cargo test --locked -p hushpeer-core train_quote_residual -- --ignored --nocapture
+cargo test --locked --release -p hushpeer-core --lib train_intent_model -- --ignored --nocapture
 cargo test --locked -p gpui-pre-windows --lib direct_write::tests
 ```

@@ -864,10 +864,30 @@ fn typing_layout(
 /// [`crate::bidi_intent::display_line`] with islands: `islands` (from the composer, in `text`),
 /// the isolates `text` carries, and the islands grammar and the conversation's `memory` infer
 /// where nothing else says. Every run's level is pinned, for every text engine.
+///
+/// Embeddings and overrides the text carries (U+202A to U+202E) have no effect: nothing in
+/// Hushpeer writes them, and in a message they serve to make text read as something else
+/// ("photo_" + RLO + "gpj.exe" as "photo_exe.jpg").
 pub fn display_line_with(text: &str, rtl: bool, islands: &[Island], memory: Option<&PhraseMemory>) -> Isolated {
+    if text.contains(is_override) {
+        // Same length, invisible, no direction: every offset stays.
+        let inert = text.replace(is_override, "\u{2060}");
+        return display_line_with(&inert, rtl, islands, memory);
+    }
     let all = line_islands(text, rtl, islands, memory);
     numeric_word_layout(text, rtl, &all)
         .unwrap_or_else(|| pin_levels(text, rtl, isolate_islands(text, rtl, &all, false)))
+}
+
+/// An embedding or override control, or the one that ends them.
+fn is_override(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}')
+}
+
+/// `text` without embeddings and overrides: for names and other labels that are drawn as they
+/// are, where such a control could make a file look like another kind of file.
+pub fn without_overrides(text: &str) -> String {
+    text.replace(is_override, "")
 }
 
 /// Every island of a line: `islands`, the isolates the text carries, and those inferred where
@@ -1293,6 +1313,35 @@ pub fn inferred_islands(text: &str, rtl: bool, memory: Option<&PhraseMemory>) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overrides_in_a_message_cannot_disguise_it() {
+        for (text, rtl) in [
+            ("see \u{202E}gpj.exe", false),
+            ("photo_\u{202E}gpj.exe", false),
+            ("open \u{202E}moc.live//:sptth\u{202C} now", false),
+            ("ملف \u{202E}gpj.exe\u{202C} جديد", true),
+            ("\u{202B}hello, world\u{202C}", false),
+        ] {
+            let bare: String = text.chars().filter(|&c| !is_override(c)).collect();
+            let visible = |t: &str| {
+                let order = screen_order(t, rtl, &[], None);
+                let mut v: Vec<(usize, char)> =
+                    t.char_indices().filter(|&(_, c)| !is_override(c)).map(|(i, c)| (order[&i], c)).collect();
+                v.sort_unstable();
+                v.into_iter().map(|x| x.1).collect::<String>()
+            };
+            assert_eq!(visible(text), visible(&bare), "{text:?}");
+            // Nothing the sender wrote reaches the text engine, and offsets map back.
+            let shown = display_line_with(text, rtl, &[], None);
+            assert_eq!(shown.text.matches("gpj.exe").count(), text.matches("gpj.exe").count());
+            assert!(!shown.is_plain() || !shown.text.contains(is_override));
+            for (i, _) in text.char_indices() {
+                assert_eq!(shown.to_logical(shown.to_display(i)), i);
+            }
+        }
+        assert_eq!(without_overrides("photo_\u{202E}gpj.exe"), "photo_gpj.exe");
+    }
+
     #[test]
     fn symbols_follow_the_chosen_word_edge_without_reordering_survivors() {
         let mut fixed = 0;

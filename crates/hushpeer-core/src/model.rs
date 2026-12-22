@@ -976,7 +976,7 @@ pub enum AttachmentData {
 }
 
 fn clean_field(s: &str) -> String {
-    s.replace(['|', '\n', '\r'], " ")
+    crate::bidi_islands::without_overrides(s).replace(['|', '\n', '\r'], " ")
 }
 
 impl AttachmentData {
@@ -1054,7 +1054,7 @@ impl AttachmentData {
         match parts.next()? {
             "IMG" => {
                 let path = parts.next()?.to_string();
-                let name = parts.next()?.to_string();
+                let name = crate::bidi_islands::without_overrides(parts.next()?);
                 let size_label = parts.next().unwrap_or("Photo").to_string();
                 Some((
                     Self::Photo {
@@ -1067,7 +1067,7 @@ impl AttachmentData {
             }
             "VID" => {
                 let path = parts.next()?.to_string();
-                let name = parts.next()?.to_string();
+                let name = crate::bidi_islands::without_overrides(parts.next()?);
                 let size_label = parts.next().unwrap_or("Video").to_string();
                 let duration_sec = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(18);
                 Some((

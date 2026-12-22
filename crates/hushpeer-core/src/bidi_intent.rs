@@ -13,10 +13,12 @@
 //!    words, prefixes, punctuation) and the other only inserts words or phrases (the "matrix
 //!    language frame" of code-switching research). The paragraph direction is the matrix
 //!    language's direction. The evidence ([`Features`]) is combined by a small logistic model
-//!    ([`MODEL`]) trained by `train_intent_model` (an ignored test) on a generated corpus, and
-//!    measured against UAX #9 and the word-ratio heuristic on a hand-labelled set
-//!    (`intent_corpus.rs`).
-//! 2. **Context.** A conversation prior (the direction of recent messages) breaks ties.
+//!    ([`MODEL`]) trained by `train_intent_model` (an ignored test) on generated messages
+//!    (`intent_training.rs`), and measured against UAX #9 and the word-ratio heuristic on
+//!    hand-written ones it never saw (`intent_corpus.rs`, `intent_blind.rs`).
+//! 2. **Context.** A conversation prior (the direction of recent messages) breaks ties. While a
+//!    paragraph is being written it keeps the direction it is shown in until the model is sure
+//!    of the other one ([`settled_direction`]).
 //! 3. **Isolation.** Embedded phrases of the other direction, numbers with separators, links,
 //!    e-mail addresses, mentions, hashtags and code are wrapped in Unicode isolates
 //!    (LRI/RLI/FSI ... PDI) for display, so each stays in one piece and in its own order.
@@ -472,12 +474,28 @@ pub struct Features {
     pub ltr_embedded: f32,
     /// Conversation prior, from recent messages.
     pub prior: f32,
+    /// Share of the RTL words that belong to a set phrase (a greeting, blessing, vocative:
+    /// [`OPENING_FORMULAS`]), which people drop into any language.
+    pub rtl_set_phrases: f32,
+    /// ln((RTL words + 1) / (LTR words + 1)), clamped to ±2 and scaled to ±1.
+    pub log_ratio: f32,
+    /// (longest run of RTL words - longest run of LTR words) / the longer of the two.
+    pub run_balance: f32,
     /// Direction balance of the surrounding sentence when it contains quoted words.
     pub quote_frame: f32,
+    /// Words of the first run after any set phrase, up to three (of 3), when it is right to
+    /// left; a sentence that starts in Arabic or Hebrew is nearly always written in it.
+    pub rtl_opening: f32,
+    /// The same when that run is left to right; much weaker evidence, because English openings
+    /// ("by the way", "good luck") are common in Arabic and Hebrew messages.
+    pub ltr_opening: f32,
 }
 
+/// How many features the model weighs.
+pub const FEATURES: usize = 16;
+
 impl Features {
-    pub fn as_array(&self) -> [f32; 10] {
+    pub fn as_array(&self) -> [f32; FEATURES] {
         [
             self.word_balance,
             self.function_balance,
@@ -489,6 +507,12 @@ impl Features {
             self.rtl_digits,
             self.ltr_embedded,
             self.prior,
+            self.rtl_set_phrases,
+            self.log_ratio,
+            self.run_balance,
+            self.quote_frame,
+            self.rtl_opening,
+            self.ltr_opening,
         ]
     }
 }
@@ -516,10 +540,21 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
     // Function words are grammar only where their language has more than one word: a lone
     // foreign word ("e" typed into an Arabic sentence, Italian "and" by spelling) is an
     // embedded word, not the matrix language.
-    let rtl_function =
-        if rtl_words >= 2 { words.iter().filter(|(w, r)| *r && is_rtl_function(w)).count() } else { 0 };
+    // Nor are those of a set phrase ("إن شاء الله", "يا جماعة"): it comes whole into any language.
+    let set = set_phrase_words(&words);
+    let rtl_function = if rtl_words >= 2 {
+        words.iter().zip(&set).filter(|((w, r), set)| *r && !**set && is_rtl_function(w)).count()
+    } else {
+        0
+    };
     let ltr_function =
         if ltr_words >= 2 { words.iter().filter(|(w, r)| !*r && is_ltr_function(w)).count() } else { 0 };
+    let rtl_set = words.iter().zip(&set).filter(|((_, r), set)| *r && **set).count();
+    let (mut longest_rtl, mut longest_ltr) = (0usize, 0usize);
+    for run in words.chunk_by(|a, b| a.1 == b.1) {
+        let longest = if run[0].1 { &mut longest_rtl } else { &mut longest_ltr };
+        *longest = run.len().max(*longest);
+    }
     let total_words = (rtl_words + ltr_words).max(1) as f32;
     let total_function = (rtl_function + ltr_function) as f32;
     let dir = |rtl: bool| if rtl { 1.0 } else { -1.0 };
@@ -554,6 +589,12 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
         embedded as f32 / ltr_words as f32
     };
 
+    // The first run of words of one direction, after any set phrases.
+    let first = set.iter().position(|set| !set).unwrap_or(words.len());
+    let opening_rtl = words.get(first).is_some_and(|w| w.1);
+    let opening = words[first..].iter().zip(&set[first..]).take_while(|((_, r), set)| *r == opening_rtl && !**set).count();
+    let opening = opening.min(3) as f32 / 3.0;
+
     let features = Features {
         word_balance: (rtl_words as f32 - ltr_words as f32) / total_words,
         function_balance: if total_function > 0.0 {
@@ -569,7 +610,12 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
         rtl_digits: f32::from(u8::from(text.chars().any(is_rtl_digit))),
         ltr_embedded,
         prior: prior.clamp(-1.0, 1.0),
+        rtl_set_phrases: rtl_set as f32 / rtl_words.max(1) as f32,
+        log_ratio: ((rtl_words as f32 + 1.0) / (ltr_words as f32 + 1.0)).ln().clamp(-2.0, 2.0) / 2.0,
+        run_balance: (longest_rtl as f32 - longest_ltr as f32) / longest_rtl.max(longest_ltr).max(1) as f32,
         quote_frame: quote_frame(text, tokens),
+        rtl_opening: if opening_rtl { opening } else { 0.0 },
+        ltr_opening: if opening_rtl { 0.0 } else { opening },
     };
     Evidence { rtl_words, ltr_words, features }
 }
@@ -620,31 +666,29 @@ fn quote_frame(text: &str, tokens: &[Token]) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Model {
     pub bias: f32,
-    pub weights: [f32; 10],
+    pub weights: [f32; FEATURES],
 }
 
 impl Model {
     pub fn probability_rtl(&self, f: &Features) -> f32 {
         let x = f.as_array();
-        let z = self.bias + self.weights.iter().zip(x).map(|(w, v)| w * v).sum::<f32>()
-            + QUOTE_WEIGHT * f.quote_frame;
+        let z = self.bias + self.weights.iter().zip(x).map(|(w, v)| w * v).sum::<f32>();
         1.0 / (1.0 + (-z).exp())
     }
 }
 
-// Fitted residual on the frozen base model; older on-device adjustments retain
-// their ten original coordinates and storage format.
-const QUOTE_WEIGHT: f32 = 17.8042;
-
-/// Trained weights (`cargo test -p hushpeer-core --release -- --ignored train_intent_model
-/// --nocapture` prints them; see `intent_corpus.rs`).
+/// Trained weights: `cargo test -p hushpeer-core --release --lib train_intent_model -- --ignored
+/// --nocapture` prints them, with their accuracy (`intent_corpus.rs`, `intent_training.rs`).
 ///
-/// Fitted on 1 750 generated mixed samples (99.3 % training accuracy); 86/86 on the held-out
-/// hand-labelled set. Order: word balance, function balance, function margin, first word, last
-/// word, RTL punctuation, RTL prefix, Arabic-Indic digits, embedded-looking LTR words, prior.
+/// Order: word balance, function balance, function margin, first word, last word, RTL
+/// punctuation, RTL prefix, Arabic-Indic digits, embedded-looking LTR words, prior, RTL set
+/// phrases, log word ratio, run balance, quotation frame, RTL opening, LTR opening.
 pub const MODEL: Model = Model {
-    bias: 0.590,
-    weights: [2.234, 1.947, 1.794, 0.743, 1.511, 0.085, 0.015, 0.000, 0.720, 1.072],
+    bias: 0.692,
+    weights: [
+        1.365, 0.604, -0.255, 1.049, 1.558, 0.747, 0.003, 0.000, -0.290, 1.383, -0.809, 0.619, 1.467, 3.809, 1.099,
+        -1.208,
+    ],
 };
 
 /// Where a paragraph's direction came from.
@@ -693,29 +737,31 @@ pub fn paragraph_intent_with(model: &Model, text: &str, prior: f32) -> Paragraph
         (0, _) => ParagraphIntent { rtl: false, p_rtl: 0.0, source: DirectionSource::Uniform },
         _ => {
             let p = model.probability_rtl(&ev.features);
-            // A paragraph that opens with two words of one language is written in it: words of
-            // the other language typed into it are insertions, and do not turn it around while
-            // it is being typed. Only a clear takeover (more words of the other language, and
-            // the model sure of it) does.
-            let rtl = if ev.features.quote_frame == 0.0
-                && let Some(frame) = established_direction(text, &tokens)
-                && !other_language_took_over(&tokens, frame, p)
-            {
-                frame
-            } else {
-                p >= 0.5
-            };
+            let rtl = p >= 0.5;
             ParagraphIntent { rtl, p_rtl: p, source: DirectionSource::Model }
         }
     }
 }
 
-/// How many words of one direction a paragraph must open with to be established in it.
-const ESTABLISHING_WORDS: usize = 2;
-/// How many more words the other direction needs, and how sure the model must be of it, to take
-/// an established paragraph over.
-const TAKEOVER_MARGIN: usize = 3;
-const TAKEOVER_CONFIDENCE: f32 = 0.9;
+/// How sure the model must be of the other direction before a line being written turns around.
+const TURN_CONFIDENCE: f32 = 0.7;
+
+/// The direction to show a paragraph in while it is being written, given the direction it was
+/// shown in before this change (`shown`; `None` for a new paragraph).
+///
+/// [`paragraph_intent`] reads what is written as if it were finished. Halfway through a sentence
+/// that is a guess which the next word may take back, and a line that turns around and back
+/// while it is typed is worse than one that turns a word late. So a mixed paragraph keeps its
+/// direction until the model is clearly sure of the other one ([`TURN_CONFIDENCE`]).
+pub fn settled_direction(shown: Option<bool>, intent: &ParagraphIntent) -> bool {
+    match (shown, intent.source) {
+        (Some(shown), DirectionSource::Model) => {
+            let other = if shown { 1.0 - intent.p_rtl } else { intent.p_rtl };
+            if other >= TURN_CONFIDENCE { !shown } else { shown }
+        }
+        _ => intent.rtl,
+    }
+}
 
 /// Greetings, vocatives, blessings and thanks: set phrases that open a paragraph in any language
 /// ("يا جماعة the food is ready", "מזל טוב on your wedding", "Good morning يا جماعة، كيف الحال؟")
@@ -754,86 +800,25 @@ fn opening_formulas() -> &'static [Vec<String>] {
     })
 }
 
-/// The direction a paragraph is written in, once its opening shows it: the first
-/// [`ESTABLISHING_WORDS`] words after any opening formulas (see [`OPENING_FORMULAS`]), vocatives
-/// ("يا" and the word it calls) and leading names (two or more capitalised Latin words, "Google
-/// Drive"), when they share one direction.
-fn established_direction(text: &str, tokens: &[Token]) -> Option<bool> {
-    let words: Vec<(String, bool, bool)> = tokens
-        .iter()
-        .filter_map(|t| {
-            let w = &text[t.range.clone()];
-            match t.kind {
-                TokenKind::RtlWord => Some((normalize_rtl(w), true, false)),
-                TokenKind::LtrWord => {
-                    let capital = w.chars().next().is_some_and(char::is_uppercase);
-                    Some((w.to_lowercase().replace('’', "'"), false, capital))
-                }
-                _ => None,
-            }
-        })
-        .collect();
+/// Which of `words` (word, right to left?) are part of a set phrase of [`OPENING_FORMULAS`], or
+/// of a vocative ("يا" and the one it calls).
+fn set_phrase_words(words: &[(&str, bool)]) -> Vec<bool> {
+    let normal: Vec<String> = words.iter().map(|(w, _)| normalize_rtl(&w.to_lowercase())).collect();
+    let mut set = vec![false; words.len()];
     let mut i = 0;
-    'skip: loop {
-        // The longest opening formula at `i`.
-        let mut best = 0;
-        for parts in opening_formulas() {
-            if parts.len() > best
-                && words.len() >= i + parts.len()
-                && parts.iter().zip(&words[i..]).all(|(p, w)| *p == w.0)
-            {
-                best = parts.len();
-            }
-        }
-        if best > 0 {
-            i += best;
-            continue 'skip;
-        }
-        match words.get(i) {
-            // A vocative and the one it calls: "يا جماعة", "يا شباب", "يا حبيبي".
-            Some((w, true, _)) if w == "يا" => {
-                i += 2;
-                continue 'skip;
-            }
-            // A name of capitalised Latin words ("Google Drive", "New York") that is not a
-            // sentence: no function word in it.
-            Some((w, false, true)) if !is_ltr_function(w) => {
-                let n = words[i..]
-                    .iter()
-                    .take_while(|(w, rtl, capital)| !*rtl && *capital && !is_ltr_function(w))
-                    .count();
-                if n >= 2 {
-                    i += n;
-                    continue 'skip;
-                }
-            }
-            _ => {}
-        }
-        break;
+    while i < normal.len() {
+        let vocative = if normal[i] == "يا" { 2 } else { 0 };
+        let formula = opening_formulas()
+            .iter()
+            .filter(|parts| normal[i..].len() >= parts.len() && parts.iter().zip(&normal[i..]).all(|(p, w)| p == w))
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0);
+        let n = vocative.max(formula).min(words.len() - i);
+        set[i..i + n].fill(true);
+        i += n.max(1);
     }
-    let opening = words.get(i..i + ESTABLISHING_WORDS)?;
-    let first = opening.first()?.1;
-    opening.iter().all(|w| w.1 == first).then_some(first)
-}
-
-/// Whether the other direction has taken over a paragraph established in `frame`: it has
-/// [`TAKEOVER_MARGIN`] more words, and the model gives it at least [`TAKEOVER_CONFIDENCE`].
-fn other_language_took_over(tokens: &[Token], frame: bool, p_rtl: f32) -> bool {
-    let (mut same, mut other) = (0usize, 0usize);
-    for t in tokens {
-        let rtl = match t.kind {
-            TokenKind::RtlWord => true,
-            TokenKind::LtrWord => false,
-            _ => continue,
-        };
-        if rtl == frame {
-            same += 1;
-        } else {
-            other += 1;
-        }
-    }
-    let p_other = if frame { 1.0 - p_rtl } else { p_rtl };
-    other >= same + TAKEOVER_MARGIN && p_other >= TAKEOVER_CONFIDENCE
+    set
 }
 
 /// `text`'s tokens as the direction model reads them: a word with an insertion of the other
@@ -882,6 +867,34 @@ pub fn message_intents_with(model: &Model, text: &str, prior: f32) -> Vec<Paragr
     let whole = paragraph_intent_with(model, &text.replace('\n', " "), prior);
     let message_prior = message_prior(prior, whole.rtl);
     text.split('\n').map(|p| paragraph_intent_with(model, p, message_prior)).collect()
+}
+
+/// The direction to show each paragraph of `text` in while it is being written, given the one
+/// each was shown in before (`shown`, `None` for new paragraphs): [`message_intents_with`] made
+/// steady by [`settled_direction`].
+pub fn settled_directions(model: &Model, text: &str, prior: f32, shown: &[Option<bool>]) -> Vec<bool> {
+    message_intents_with(model, text, prior)
+        .iter()
+        .enumerate()
+        .map(|(i, intent)| settled_direction(shown.get(i).copied().flatten(), intent))
+        .collect()
+}
+
+/// Carries the directions paragraphs were shown in through an edit that starts in paragraph
+/// `edited` and leaves `count` paragraphs: those before and after the edit keep theirs, and so
+/// does the edited one; paragraphs the edit adds have none yet.
+pub fn directions_after_edit(shown: &[bool], edited: usize, count: usize) -> Vec<Option<bool>> {
+    let old = shown.len();
+    (0..count)
+        .map(|i| {
+            if i <= edited {
+                shown.get(i).copied()
+            } else {
+                // From the end, unless that is the edited paragraph or one before it.
+                (old + i).checked_sub(count).filter(|&o| o > edited).and_then(|o| shown.get(o)).copied()
+            }
+        })
+        .collect()
 }
 
 /// The prior each paragraph of a message is resolved with: the conversation's, moved towards
@@ -993,31 +1006,26 @@ pub(crate) fn isolate_line_framed(text: &str, rtl: bool, digit_frames: bool) -> 
     };
     // A number that starts the next phrase ("5 GB" inside Arabic: a quantity and its unit).
     let mut phrase_start: Option<usize> = None;
+    let words_of_phrase = phrase_words(text, &tokens, opposite);
 
     let mut i = 0;
     while i < tokens.len() {
         let t = &tokens[i];
         match t.kind {
-            k if k == opposite => {
+            _ if words_of_phrase[i] => {
                 // Extend the phrase to the last opposite word before a word of the paragraph's
                 // direction.
                 let mut last_word = i;
                 let mut j = i + 1;
                 while j < tokens.len() && tokens[j].kind != same {
-                    if tokens[j].kind == opposite {
+                    if words_of_phrase[j] {
                         last_word = j;
                     }
                     j += 1;
                 }
                 // A number right after the phrase belongs to it ("iPhone 15", "Windows 11",
                 // "Python 3.12"), as the Unicode algorithm itself would show it.
-                // Keep a numbered identifier with its LTR label ("Room 101B").
-                let numbered_id = rtl && tokens.get(last_word + 2).is_some_and(|next| {
-                    let s = &text[next.range.clone()];
-                    next.kind == TokenKind::Technical && s.starts_with(is_decimal_digit)
-                        && s.chars().all(|c| is_decimal_digit(c) || strong_direction(c) == Some(false))
-                });
-                if single_space(last_word + 1) && (lone_number(last_word + 2) || numbered_id) {
+                if single_space(last_word + 1) && lone_number(last_word + 2) {
                     last_word += 2;
                 }
                 let start = phrase_start.take().unwrap_or(t.range.start);
@@ -1087,7 +1095,7 @@ pub(crate) fn isolate_line_framed(text: &str, rtl: bool, digit_frames: bool) -> 
                 }
             }
             TokenKind::Number if rtl && lone_number(i) && single_space(i + 1)
-                && tokens.get(i + 2).is_some_and(|n| n.kind == opposite) =>
+                && words_of_phrase.get(i + 2) == Some(&true) =>
             {
                 // "5 GB", "3 iPhones": the number opens the phrase that follows it.
                 phrase_start = Some(t.range.start);
@@ -1147,6 +1155,41 @@ pub(crate) fn isolate_line_framed(text: &str, rtl: bool, digit_frames: bool) -> 
     }
     out.push_str(&text[cursor..]);
     Isolated { text: out, inserts, ..Isolated::default() }
+}
+
+/// Which tokens are words of a phrase of direction `opposite` (embedded in a paragraph of the
+/// other one): its words, and the links, file names and codes written next to them, separated by
+/// one space ("GPT-4 Turbo", "Room 101B", "send report.pdf please"). Without this, a code at
+/// either end of a phrase would be laid out as a phrase of its own, on the wrong side of the
+/// words it belongs to. Mentions and hashtags stand on their own.
+fn phrase_words(text: &str, tokens: &[Token], opposite: TokenKind) -> Vec<bool> {
+    let mut words: Vec<bool> = tokens.iter().map(|t| t.kind == opposite).collect();
+    if opposite != TokenKind::LtrWord {
+        return words;
+    }
+    let joins = |k: usize| {
+        let s = &text[tokens[k].range.clone()];
+        tokens[k].kind == TokenKind::Technical
+            && !s.starts_with(['@', '#'])
+            && !s.chars().any(|c| strong_direction(c) == Some(true))
+    };
+    let space = |k: usize| tokens[k].kind == TokenKind::Space && text[tokens[k].range.clone()] == *" ";
+    let number = |k: usize| tokens[k].kind == TokenKind::Number;
+    // Out from the words, forwards and then backwards, through any number of codes and over
+    // single numbers ("R2-D2 5 inch").
+    for k in 2..tokens.len() {
+        let near = words[k - 2] || (k >= 4 && number(k - 2) && space(k - 3) && words[k - 4]);
+        if !words[k] && near && space(k - 1) && joins(k) {
+            words[k] = true;
+        }
+    }
+    for k in (0..tokens.len().saturating_sub(2)).rev() {
+        let near = words[k + 2] || (k + 4 < words.len() && number(k + 2) && space(k + 3) && words[k + 4]);
+        if !words[k] && near && space(k + 1) && joins(k) {
+            words[k] = true;
+        }
+    }
+    words
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1652,15 +1695,23 @@ mod tests {
         assert!(!paragraph_intent("I think e la vita", 0.0).rtl);
     }
 
-    /// The direction of each word-by-word state of typing `sentence`, from its second word.
-    fn typed(sentence: &str) -> Vec<bool> {
-        let words: Vec<&str> = sentence.split(' ').collect();
-        (2..=words.len()).map(|n| paragraph_intent(&words[..n].join(" "), 0.0).rtl).collect()
+    /// The direction each paragraph is shown in while `sentence` is typed letter by letter, as
+    /// the turns it takes: the direction, and what was written when it turned to it.
+    fn typed(sentence: &str) -> Vec<(bool, &str)> {
+        let mut turns: Vec<(bool, &str)> = Vec::new();
+        for (i, c) in sentence.char_indices() {
+            let state = &sentence[..i + c.len_utf8()];
+            let shown = settled_direction(turns.last().map(|t| t.0), &paragraph_intent(state, 0.0));
+            if turns.last().is_none_or(|t| t.0 != shown) {
+                turns.push((shown, state));
+            }
+        }
+        turns
     }
 
     #[test]
-    fn an_established_paragraph_does_not_turn_while_it_is_typed() {
-        // Opened with two words of one language, every state of typing keeps that direction.
+    fn a_line_does_not_turn_back_and_forth_while_it_is_typed() {
+        // Written in the language it opens with: words of the other language never turn it.
         for (sentence, rtl) in [
             ("كتابة انجليزي eعديb hello world", true),
             ("قال لي hello how are you ثم ذهب", true),
@@ -1668,16 +1719,36 @@ mod tests {
             ("אני בדרך to the airport עכשיו", true),
             ("I wrote كتابة عربي today in class", false),
             ("Please send me الملف الجديد", false),
-            ("Hey حبيبي كيف حالك اليوم", true),
         ] {
-            let states = typed(sentence);
-            let from = if sentence.starts_with("Hey") { 1 } else { 0 };
-            assert!(states[from..].iter().all(|&r| r == rtl), "{sentence}: {states:?}");
+            let turns = typed(sentence);
+            assert!(turns.len() == 1 && turns[0].0 == rtl, "{sentence}: {turns:?}");
         }
-        // A clear takeover (three more words of the other language, the model sure) still
-        // turns it: the paragraph has become English.
-        assert!(!paragraph_intent("كتابة انجليزي hello world how are you doing today", 0.0).rtl);
-        assert!(!paragraph_intent("قال لي hello how are you doing tonight my friend", 0.0).rtl);
+        // Opened with a word of the other language: it turns once.
+        for (sentence, rtl) in [
+            ("Hey حبيبي كيف حالك اليوم", true),
+            ("the weather اليوم مرة حلو", true),
+            ("يا جماعة the food is ready", false),
+            ("שלום everyone, the meeting is at 10", false),
+        ] {
+            let turns = typed(sentence);
+            assert!(turns.len() == 2 && turns[1].0 == rtl, "{sentence}: {turns:?}");
+        }
+        // Most of it in the other language after all: it has become English.
+        assert!(!typed("قال لي hello how are you doing tonight my friend").last().unwrap().0);
+    }
+
+    #[test]
+    fn paragraphs_keep_the_direction_they_were_shown_in_through_edits() {
+        let shown = [true, false, true];
+        let some = |v: &[bool]| v.iter().map(|&d| Some(d)).collect::<Vec<_>>();
+        assert_eq!(directions_after_edit(&shown, 1, 3), some(&shown));
+        // A line break typed in the second paragraph: its second half is new.
+        assert_eq!(directions_after_edit(&shown, 1, 4), vec![Some(true), Some(false), None, Some(true)]);
+        // The last two joined, and everything replaced by one paragraph.
+        assert_eq!(directions_after_edit(&shown, 1, 2), some(&[true, false]));
+        assert_eq!(directions_after_edit(&shown, 0, 1), some(&[true]));
+        assert_eq!(directions_after_edit(&[], 0, 2), vec![None, None]);
+        assert_eq!(settled_directions(&MODEL, "hello again\nمرحبا", 0.0, &[None, None]), vec![false, true]);
     }
 
     /// What a reader sees, left to right, when an engine that follows the Unicode Bidirectional
@@ -1785,7 +1856,7 @@ mod tests {
     }
 
     #[test]
-    fn greetings_vocatives_and_names_do_not_establish_a_direction() {
+    fn greetings_vocatives_and_names_do_not_decide() {
         // The opening says nothing about the language the rest is in.
         for (text, rtl) in [
             ("يا جماعة the food is ready", false),
