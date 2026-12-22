@@ -633,52 +633,35 @@ impl Pair {
     }
 }
 
-/// The interim `linked_by` (until the `LinkedBy` record), first outcome: E is the only other
-/// device, whatever its label. N does not mark it.
+/// N knows which device linked it from the `LinkedBy` record alone (§2.5 step 3), whatever the
+/// devices are called: with one other device, with labels of their own, and with empty or equal
+/// ones, which could not link before the record existed. N marks the third device, never E.
 #[test]
-fn linked_by_with_one_other_device_is_that_device() {
-    let mut p = Pair::new(0, 10, HISTORY_TXN_RECORDS);
-    p.unblock_row();
-    p.confirm(false);
-    assert!(p.n_ev.contains(&DlEvent::Linked), "{:?}", p.n_ev);
-    assert!(p.n_marks().is_empty(), "E is not marked: N holds exactly its rows");
-}
-
-/// Second outcome: a third device, and E's label is its own alone. N marks only the other one.
-#[test]
-fn linked_by_with_a_unique_label_is_the_device_with_it() {
-    let mut p = Pair::new(0, 10, HISTORY_TXN_RECORDS);
-    let me = p.ea.device.device_id;
-    p.label(&me, "laptop");
-    let other = p.add_own_device(Some("tablet"));
-    p.unblock_row();
-    p.confirm(false);
-    assert!(p.n_ev.contains(&DlEvent::Linked), "{:?}", p.n_ev);
-    assert_eq!(p.n_marks(), vec![other.to_vec()], "the other device, not E");
-}
-
-/// Third outcome: a third device, and E's label is empty or not its own alone. N cannot tell which
-/// device linked it: `BadRecord`, nothing is published and nothing is left on N.
-#[test]
-fn linked_by_with_an_empty_or_repeated_label_aborts() {
-    for (e_label, other) in [(None, Some("tablet")), (None, None), (Some("phone 1"), Some("phone 1"))] {
+fn a_third_device_links_whatever_the_labels_are() {
+    let labels = [(None, None), (None, Some("tablet")), (Some("laptop"), None), (Some("phone 1"), Some("phone 1")), (Some("laptop"), Some("tablet"))];
+    for (e_label, other) in labels {
         let mut p = Pair::new(0, 10, HISTORY_TXN_RECORDS);
         let me = p.ea.device.device_id;
         if let Some(l) = e_label {
             p.label(&me, l);
         }
-        p.add_own_device(other);
+        let other_id = p.add_own_device(other);
+        p.unblock_row();
         p.confirm(false);
-        assert!(p.n_ev.contains(&DlEvent::Failed(Failure::Aborted(AbortReason::BadRecord))), "{e_label:?} {other:?}: {:?}", p.n_ev);
-        assert!(p.e_ev.contains(&DlEvent::Failed(Failure::Aborted(AbortReason::BadRecord))), "{:?}", p.e_ev);
-        assert_eq!((p.published, p.e_devices()), (0, 2));
-        assert!(!p.ndir.exists() && creating(&p.ndir) == 0);
+        assert!(p.n_ev.contains(&DlEvent::Linked), "{e_label:?} {other:?}: {:?}", p.n_ev);
+        assert_eq!((p.published, p.e_devices()), (1, 3), "{e_label:?} {other:?}");
+        assert_eq!(p.n_marks(), vec![other_id.to_vec()], "{e_label:?} {other:?}: the third device, not E");
     }
+    let mut p = Pair::new(0, 10, HISTORY_TXN_RECORDS);
+    p.unblock_row();
+    p.confirm(false);
+    assert!(p.n_ev.contains(&DlEvent::Linked), "{:?}", p.n_ev);
+    assert!(p.n_marks().is_empty(), "E is the only other device: N holds exactly its rows");
 }
 
 impl Pair {
     /// A link up to E's `SendingAccount`: the state is sent, `Stored` is not back yet.
-    fn until_account_sent(&mut self, copy_history: bool) {
+    pub(crate) fn until_account_sent(&mut self, copy_history: bool) {
         self.run();
         let d = self.n_ev.iter().find_map(|e| if let DlEvent::Digits(d) = e { Some(*d) } else { None }).expect("the digits");
         let out = self.e.confirm(d, copy_history, &self.es, &self.ea, &mut self.evault, &mut NoAuth, self.now);
@@ -698,18 +681,29 @@ impl Pair {
             self.on_e_out(out);
         }
     }
+
+    /// N takes the state and answers with `Stored`, which is returned and not given to E: the
+    /// message that takes E to its commit point.
+    pub(crate) fn stored_of_n(&mut self) -> Vec<Vec<u8>> {
+        self.until_account_sent(false);
+        let (_, nl) = self.up.unwrap();
+        while let Some(b) = self.to_n.pop_front() {
+            let out = self.n.on_frame(nl, &b, self.ns.as_mut(), &mut self.nvault, &mut NoAuth, self.now, &mut self.rng);
+            self.on_n_out(out);
+        }
+        assert!(self.n.stage_is_stored_sent(), "control: N stored the state");
+        self.to_e.drain(..).collect()
+    }
 }
 
 /// The stand-in's d1: while a link is under way (the state is sent, `Stored` not yet back), the
 /// user removes another own device on E. It stays removed: the manifest the link built is from
-/// before, so the commit point stores nothing and aborts. The labels tell N which device is E
-/// (the interim `linked_by`), so the link does reach the commit point.
+/// before, so the commit point stores nothing and aborts.
 #[test]
 fn a_device_removed_while_a_link_is_under_way_stays_removed() {
     let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
-    let (id, me) = (p.ea.account_id, p.ea.device.device_id);
-    p.label(&me, "laptop");
-    let r = p.add_own_device(Some("tablet"));
+    let id = p.ea.account_id;
+    let r = p.add_own_device(None);
     p.until_account_sent(false);
     let keys = p.ea.aik(&p.es, &mut p.evault, &mut NoAuth).unwrap();
     account::revoke_device(&mut p.es, &p.ea, &keys, &r, p.now, &mut p.rng).unwrap();

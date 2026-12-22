@@ -237,6 +237,49 @@ cb = DV.cross_bodies()
 for name, hx in RUST.items():
     check(f"cross vector {name}: the body equals the Rust side's", cb[name][1].hex() == hx)
 
+# LinkedBy (§7.3 kind 23, orch 2026-12-21): E's device_id, the very next record after OwnManifest
+from devlink_sm import E_DEVICE, N_DEVICE, pattern  # noqa: E402
+C_DEVICE = pattern(0x0C, 16)
+MAN = (E_DEVICE, C_DEVICE, N_DEVICE)
+R1, R2, R3 = D.record(1, bytes(32)), D.record(2, bytes(100)), D.record(3, bytes(50))
+LB = lambda d: D.record(23, d)                  # noqa: E731
+END23 = D.record(D.STATE_END, bytes(36))
+
+
+def lb_result(recs, manifest=MAN):
+    rule = D.LinkedByRule(manifest, N_DEVICE)
+    try:
+        for r in recs:
+            rule.feed(r)
+        return rule.linked_by
+    except D.Abort as a:
+        assert a.reason == D.BAD_RECORD
+        return str(a)
+
+
+check("LinkedBy is kind 23, 16 B, framed 23, ver 0x02, len", LB(E_DEVICE) == b"\x17\x02" + D.u32(16) + E_DEVICE)
+check("the writer puts LinkedBy right after OwnManifest, before the first OwnPrekey",
+      [r[0] for r in D.with_linked_by([R1, R2, R3, R3], E_DEVICE)] == [1, 2, 23, 3, 3])
+check("in place, naming E: accepted, and N learns E", lb_result([R1, R2, LB(E_DEVICE), R3, END23]) == E_DEVICE)
+check("naming the third device of the manifest: accepted", lb_result([R1, R2, LB(C_DEVICE), R3, END23]) == C_DEVICE)
+for name, recs, why in (
+        ("missing (OwnPrekey right after OwnManifest)", [R1, R2, R3, END23], "missing after OwnManifest"),
+        ("missing (the stream ends without one)", [R1, END23], "LinkedBy missing"),
+        ("twice", [R1, R2, LB(E_DEVICE), LB(E_DEVICE), R3, END23], "twice"),
+        ("in another place (after the first OwnPrekey)", [R1, R2, R3, LB(E_DEVICE), END23], "missing after OwnManifest"),
+        ("in another place (before OwnManifest)", [R1, LB(E_DEVICE), R2, R3, END23], "not right after OwnManifest"),
+        ("zero", [R1, R2, LB(bytes(16)), R3, END23], "zero"),
+        ("N's own id", [R1, R2, LB(N_DEVICE), R3, END23], "names N"),
+        ("not a device of the manifest", [R1, R2, LB(bytes([0x77]) * 16), R3, END23], "not a device of the manifest"),
+        ("of 15 B", [R1, R2, D.record(23, E_DEVICE[:15]), R3, END23], "length"),
+        ("of 17 B", [R1, R2, D.record(23, E_DEVICE + b"\x00"), R3, END23], "length")):
+    res = lb_result(recs)
+    check(f"LinkedBy {name}: BadRecord ({why})",
+          isinstance(res, str) and res.startswith("BadRecord") and why in res)
+res = lb_result([R1, R2, LB(E_DEVICE), R3, END23], manifest=(C_DEVICE, N_DEVICE))
+check("LinkedBy naming a device the manifest lacks (e.g. revoked): BadRecord",
+      isinstance(res, str) and "not a device of the manifest" in res)
+
 # resume keys never repeat the original keys
 rs = prims.derive(D.L_RESUME, bytes([9]) * 32, 32)
 k1 = D.resume_keys(rs, bytes(16), bytes(16))[0]

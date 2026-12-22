@@ -7,7 +7,9 @@
 //!   `ContactAks`, all for that contact's `account_id`) and an invite's (`Invite`, then its
 //!   `InvitePrekey`s) come together, the row first. `RootSeed`, `OwnManifest` and `SyncClock`
 //!   come once; `RootSeed` and `OwnManifest` and at least one `OwnPrekey` and `OwnAks` must be
-//!   there. No contact or invite comes twice.
+//!   there. No contact or invite comes twice. `LinkedBy` (kind 23, E's own device) comes exactly
+//!   once, the very next record after `OwnManifest`, and names a device of that manifest (orch,
+//!   issue #1, 7925413089); that it is not N is N's check ([`crate::transfer`]).
 //! - **Padding** comes just before `End`, so the stream's length (the encodings `kind ‖ ver ‖ len
 //!   ‖ body` of every record, `End` included) is a multiple of `DEVLINK_STATE_PAD_STEP`. A LAN
 //!   observer sees the size in 64 KiB steps, not the contact count. Padding is cut into records
@@ -77,6 +79,9 @@ struct Order {
     top: u8,
     seen_root: bool,
     seen_manifest: bool,
+    /// The devices of `OwnManifest`, which `LinkedBy` must name one of.
+    manifest_devices: Vec<[u8; 16]>,
+    seen_linked_by: bool,
     own_prekeys: u32,
     own_aks: u32,
     seen_clock: bool,
@@ -89,12 +94,13 @@ struct Order {
     ended: bool,
 }
 
-/// A kind's place in the table; `Padding` sits between `DeviceLabel` and `End`, and `SyncGone`
-/// (kind 22) just after `SyncLww`.
+/// A kind's place in the table; `Padding` sits between `DeviceLabel` and `End`, `SyncGone`
+/// (kind 22) just after `SyncLww`, and `LinkedBy` (kind 23) just after `OwnManifest`.
 fn rank(kind: u8) -> u16 {
     match kind {
         k::PADDING => u16::from(k::DEVICE_LABEL) * 2 + 1,
         k::SYNC_GONE => u16::from(k::SYNC_LWW) * 2 + 1,
+        k::LINKED_BY => u16::from(k::OWN_MANIFEST) * 2 + 1,
         _ => u16::from(kind) * 2,
     }
 }
@@ -153,11 +159,18 @@ impl Order {
                 }
                 self.seen_root = true;
             }
-            StateItem::OwnManifest(_) => {
+            StateItem::OwnManifest(m) => {
                 if !self.seen_root || self.seen_manifest {
                     return Err(bad());
                 }
                 self.seen_manifest = true;
+                self.manifest_devices = m.devices.iter().map(|d| d.device_id).collect();
+            }
+            StateItem::LinkedBy(d) => {
+                if self.last != k::OWN_MANIFEST || self.seen_linked_by || !self.manifest_devices.contains(d) {
+                    return Err(bad());
+                }
+                self.seen_linked_by = true;
             }
             StateItem::OwnPrekey(_) | StateItem::OwnAks(_) if !self.seen_manifest => return Err(bad()),
             StateItem::OwnPrekey(_) => self.own_prekeys += 1,
@@ -182,15 +195,19 @@ impl Order {
             }
             StateItem::Padding(_) => self.padding = true,
             StateItem::End { .. } => {
-                if !(self.seen_root && self.seen_manifest && self.own_prekeys > 0 && self.own_aks > 0) {
+                if !(self.seen_root && self.seen_manifest && self.seen_linked_by && self.own_prekeys > 0 && self.own_aks > 0) {
                     return Err(bad());
                 }
                 self.ended = true;
             }
             _ => {}
         }
+        // `LinkedBy` is the very next record after `OwnManifest`.
+        if self.last == k::OWN_MANIFEST && kind != k::LINKED_BY {
+            return Err(bad());
+        }
         // The account's own part comes before anything else.
-        if kind > k::OWN_AKS && kind != k::PADDING && !(self.seen_root && self.seen_manifest && self.own_prekeys > 0 && self.own_aks > 0) {
+        if kind > k::OWN_AKS && kind != k::PADDING && kind != k::LINKED_BY && !(self.seen_root && self.seen_manifest && self.own_prekeys > 0 && self.own_aks > 0) {
             return Err(bad());
         }
         self.last = kind;

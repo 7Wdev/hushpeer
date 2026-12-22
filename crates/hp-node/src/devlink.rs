@@ -83,39 +83,6 @@ const fn ms(d: core::time::Duration) -> u64 {
     d.as_millis() as u64
 }
 
-/// E's device id, for the import's `linked_by` (main, the Block keys: N does not mark E). Only
-/// from what the sealed session carried, never from anything unauthenticated. **Interim, for
-/// orch (2026-12-21):** nothing in the link names E's device, so it is the one device of the new
-/// manifest besides N when there is one; otherwise the one whose `DeviceLabel` equals the label
-/// in E's `AccountHello`; otherwise `None`, and the link aborts (`BadRecord`). A third device
-/// whose labels are empty or repeated cannot link until E's id travels in the link itself.
-fn linked_by(items: &[StateItem], me: &[u8; 16], e_label: &[u8]) -> Option<[u8; 16]> {
-    let others: Vec<[u8; 16]> = items
-        .iter()
-        .find_map(|i| match i {
-            StateItem::OwnManifest(m) => Some(m.devices.iter().map(|d| d.device_id).filter(|d| d != me).collect()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    if let [only] = others.as_slice() {
-        return Some(*only);
-    }
-    if e_label.is_empty() {
-        return None;
-    }
-    let by_label: Vec<[u8; 16]> = items
-        .iter()
-        .filter_map(|i| match i {
-            StateItem::DeviceLabel { device_id, label, .. } if label.0 == e_label && others.contains(device_id) => Some(*device_id),
-            _ => None,
-        })
-        .collect();
-    match by_label.as_slice() {
-        [one] => Some(*one),
-        _ => None,
-    }
-}
-
 /// A timer's base after the clock went back: never later than `now`. A wrong clock (a year
 /// ahead or behind, then right) can stretch a timer by at most its own length.
 fn clamp_base(t: &mut u64, now: u64) {
@@ -1182,8 +1149,6 @@ pub struct NLink {
     resume: Option<ResumeStart>,
     /// The session whose `resume_secret` a resume uses, kept after a drop until the copy ends.
     sess_for_resume: Option<Session>,
-    /// E's label from its sealed `AccountHello` (to tell E apart in the manifest, `linked_by`).
-    e_label: Vec<u8>,
     /// The resume window is open (since a drop, until a `ResumeOffer`): a further drop while it
     /// is, an unanswered attempt, does not start it again.
     window_open: bool,
@@ -1227,7 +1192,6 @@ impl NLink {
             conversations: 0,
             resume: None,
             sess_for_resume: None,
-            e_label: Vec::new(),
             window_open: false,
             resume_until: 0,
             redial: None,
@@ -1476,7 +1440,6 @@ impl NLink {
             }
             (NStage::AccountHello, SealedInner::AccountHello(h)) => {
                 self.stage = NStage::Answer;
-                self.e_label = h.label.clone();
                 out.push(ev(DlEvent::Account { name: padded_text(&h.name), existing_label: padded_text(&h.label), device_count: h.device_count }));
             }
             (NStage::State, SealedInner::StateRecords(recs)) => {
@@ -1523,11 +1486,7 @@ impl NLink {
             return;
         };
         let items = core::mem::take(&mut self.items);
-        let Some(linked_by) = linked_by(&items, &device.device_id, &self.e_label) else {
-            self.abort(AbortReason::BadRecord, out);
-            return;
-        };
-        match Account::create_from_link_pending(&self.dir, vault, auth, rng, now, device, &spk_record, &spk_seed, items, &linked_by) {
+        match Account::create_from_link_pending(&self.dir, vault, auth, rng, now, device, &spk_record, &spk_seed, items) {
             Ok((pending, account)) => {
                 self.account = Some(account.account_id);
                 self.pending = Some(pending);

@@ -804,14 +804,20 @@ mod lan_hold_tests {
         }
     }
 
-    type Rx = mpsc::UnboundedReceiver<Event>;
+    pub(super) type Rx = mpsc::UnboundedReceiver<Event>;
 
-    fn runtime() -> tokio::runtime::Runtime {
+    pub(super) fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
     }
 
     fn engine(dir: &std::path::Path, vault: hp_platform::InMemoryVault, now: u64, rt: &tokio::runtime::Runtime, rotation: Duration) -> (Engine, Rx) {
-        let (me, _) = mpsc::unbounded_channel();
+        let (eng, rx, _) = engine_with_inputs(dir, vault, now, rt, rotation);
+        (eng, rx)
+    }
+
+    /// Also the engine's own inputs (the results of its work off the thread).
+    pub(super) fn engine_with_inputs(dir: &std::path::Path, vault: hp_platform::InMemoryVault, now: u64, rt: &tokio::runtime::Runtime, rotation: Duration) -> (Engine, Rx, mpsc::UnboundedReceiver<EngineInput>) {
+        let (me, inputs) = mpsc::unbounded_channel();
         let (ev, rx) = mpsc::unbounded_channel();
         let mut cfg = Config::new(dir.to_path_buf());
         cfg.discovery = false;
@@ -828,7 +834,7 @@ mod lan_hold_tests {
             net: Arc::new(crate::preview::OsNet),
             internet: Arc::new(hp_net::node::ProductionNet),
         };
-        (Engine::new(cfg, plat, rt.handle().clone(), me, ev), rx)
+        (Engine::new(cfg, plat, rt.handle().clone(), me, ev), rx, inputs)
     }
 
     /// Where a link stands on E.
@@ -1081,5 +1087,174 @@ mod lan_hold_tests {
         let code = codes(&mut rx).pop().expect("a code");
         let want: Vec<_> = [[192, 168, 4, 5], [10, 1, 2, 3]].into_iter().map(|addr| hp_wire::devlink::LinkHint::V4 { addr, port }).collect();
         assert_eq!(code.hints, want);
+    }
+}
+
+/// A revocation whose manifest is being signed off the engine thread (R1) while a link reaches
+/// its commit point. Both were made from the same own manifest, so whichever commits first makes
+/// the other's stale: that one stores nothing and says so. The removed device never comes back.
+#[cfg(test)]
+mod revoke_race_tests {
+    use super::lan_hold_tests::{engine_with_inputs, runtime, Rx};
+    use super::*;
+    use crate::devlink::tests::Pair;
+    use hp_wire::consts::HISTORY_TXN_RECORDS;
+    use std::time::Instant;
+
+    struct Race {
+        eng: Engine,
+        rx: Rx,
+        inputs: mpsc::UnboundedReceiver<EngineInput>,
+        log: Vec<Event>,
+        now: u64,
+        own: [u8; 32],
+        /// The device that is removed.
+        r: [u8; 16],
+        /// The new device's `Stored`, on `link`.
+        stored: Vec<Vec<u8>>,
+        link: u64,
+    }
+
+    impl Race {
+        /// E one message before its commit point, and `RevokeDevice` for its other device just
+        /// given: the signature is under way.
+        fn new(rt: &tokio::runtime::Runtime) -> Self {
+            let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+            let r = p.add_own_device(None);
+            let stored = p.stored_of_n();
+            let (now, own, link) = (p.now, p.ea.account_id, p.up.unwrap().0);
+            let Pair { e, es, evault, .. } = p;
+            let dir = es.dir().to_path_buf();
+            let (mut eng, rx, inputs) = engine_with_inputs(&dir, evault, now, rt, Duration::from_secs(3600));
+            eng.load(es).unwrap();
+            eng.linking.e = e;
+            let mut x = Race { eng, rx, inputs, log: Vec::new(), now, own, r, stored, link };
+            x.revoke(1);
+            assert_eq!(x.eng.live.as_ref().unwrap().revoking, Some(r), "control: being signed");
+            x
+        }
+
+        fn revoke(&mut self, id: CommandId) {
+            self.eng.input(EngineInput::Command(id, Command::RevokeDevice { device: DeviceId(self.r), auth: Secret::new("passphrase".into()) }));
+            self.step();
+        }
+
+        fn step(&mut self) {
+            self.eng.commit_and_release();
+            while let Ok(e) = self.rx.try_recv() {
+                self.log.push(e);
+            }
+        }
+
+        /// The signature comes back.
+        fn signed(&mut self) {
+            let end = Instant::now() + Duration::from_secs(900);
+            loop {
+                assert!(Instant::now() < end, "no signature");
+                match self.inputs.try_recv() {
+                    Ok(i @ EngineInput::RevocationSigned(..)) => {
+                        self.eng.input(i);
+                        return self.step();
+                    }
+                    Ok(_) => {}
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        }
+
+        /// The new device's `Stored` arrives.
+        fn stored(&mut self) {
+            for b in std::mem::take(&mut self.stored) {
+                let plain: Box<[u8; FRAME_M_PLAIN]> = Frame::Control(b).encode(FrameSize::M).unwrap().into_boxed_slice().try_into().unwrap();
+                self.eng.input(EngineInput::Link(LinkEvent::Frame { id: self.link, plain }));
+            }
+            self.step();
+        }
+
+        fn ticks(&mut self) {
+            for k in 0..5 {
+                self.eng.tick(self.now + k * 1_000);
+                self.step();
+            }
+        }
+
+        fn manifest(&self) -> hp_wire::Manifest {
+            account::load_manifest(&self.eng.live.as_ref().unwrap().store, &self.own).unwrap().unwrap().0
+        }
+
+        fn lists(&self, d: &[u8; 16]) -> bool {
+            self.manifest().devices.iter().any(|x| x.device_id == *d)
+        }
+
+        fn has(&self, f: impl Fn(&Event) -> bool) -> bool {
+            self.log.iter().any(f)
+        }
+
+        fn added(&self) -> Option<[u8; 16]> {
+            self.log.iter().find_map(|e| if let Event::DeviceAdded { device, .. } = e { Some(device.0) } else { None })
+        }
+    }
+
+    #[test]
+    fn a_revocation_that_commits_first_ends_the_link() {
+        let rt = runtime();
+        let mut x = Race::new(&rt);
+        x.signed();
+        let r = x.r;
+        assert!(x.has(|e| matches!(e, Event::DeviceRevoked { device, .. } if device.0 == r)), "{:?}", x.log);
+        let after = x.manifest();
+        x.stored();
+        x.ticks();
+        assert!(x.has(|e| matches!(e, Event::LinkFailed { reason: LinkFailure::Internal })), "{:?}", x.log);
+        assert!(x.added().is_none(), "{:?}", x.log);
+        assert_eq!(x.manifest(), after, "the revocation's manifest stands");
+        assert!(!x.lists(&r) && after.revoked.contains(&r) && after.devices.len() == 1);
+        assert!(!x.eng.linking.e.busy() && x.eng.live.as_ref().unwrap().revoking.is_none(), "both are over");
+    }
+
+    #[test]
+    fn a_link_that_commits_first_makes_the_revocation_busy() {
+        let rt = runtime();
+        let mut x = Race::new(&rt);
+        x.stored();
+        let n = x.added().expect("the commit point");
+        let r = x.r;
+        assert!(x.lists(&n) && x.lists(&r), "control: linked, not removed yet");
+        let linked = x.manifest();
+        x.signed();
+        x.ticks();
+        assert!(x.has(|e| matches!(e, Event::Error { command: Some(1), kind: ErrorKind::Busy, .. })), "{:?}", x.log);
+        assert!(!x.has(|e| matches!(e, Event::DeviceRevoked { .. })), "{:?}", x.log);
+        assert_eq!(x.manifest(), linked, "nothing of the revocation is stored");
+        // the user removes it again, as told: it goes, and the new device stays
+        x.revoke(2);
+        x.signed();
+        x.ticks();
+        assert!(x.has(|e| matches!(e, Event::DeviceRevoked { device, .. } if device.0 == r)), "{:?}", x.log);
+        assert!(!x.lists(&r) && x.manifest().revoked.contains(&r) && x.lists(&n));
+        assert!(!x.has(|e| matches!(e, Event::LinkFailed { .. })), "{:?}", x.log);
+    }
+
+    /// The new device itself is removed right after it was linked, its copy still open: the copy
+    /// ends once the revocation has committed.
+    #[test]
+    fn removing_the_new_device_ends_its_copy() {
+        let rt = runtime();
+        let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+        p.confirm_but_the_final_ack();
+        let n = p.e_ev.iter().find_map(|e| if let DlEvent::DeviceAdded { device, .. } = e { Some(*device) } else { None }).unwrap();
+        let (now, own, link) = (p.now, p.ea.account_id, p.up.unwrap().0);
+        let Pair { e, es, evault, .. } = p;
+        let dir = es.dir().to_path_buf();
+        let (mut eng, rx, inputs) = engine_with_inputs(&dir, evault, now, &rt, Duration::from_secs(3600));
+        eng.load(es).unwrap();
+        eng.linking.e = e;
+        let mut x = Race { eng, rx, inputs, log: Vec::new(), now, own, r: n, stored: Vec::new(), link };
+        assert_eq!(x.eng.linking.e.links(), vec![x.link], "control: the copy is open");
+        x.revoke(1);
+        x.signed();
+        x.ticks();
+        assert!(!x.lists(&n));
+        assert!(x.eng.linking.e.links().is_empty() && !x.eng.linking.e.listening(), "the copy went on to a removed device");
     }
 }

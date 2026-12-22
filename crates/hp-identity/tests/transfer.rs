@@ -82,7 +82,7 @@ fn a_new_device_gets_the_whole_account_and_nothing_it_must_not() {
     let mut rng = TestRng::seeded(62);
     let dir = tmpdir("tf-a-n");
     let mut vault = InMemoryVault::new(&mut rng);
-    let (n_store, n_acc) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(61), &spk_record, &spk_seed, items, &e.account.device.device_id).unwrap();
+    let (n_store, n_acc) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(61), &spk_record, &spk_seed, items).unwrap();
 
     assert_eq!(n_acc.account_id, e.account.account_id);
     assert_eq!(n_acc.display_name, e.account.display_name);
@@ -134,25 +134,96 @@ fn a_wrong_root_or_a_device_not_in_the_manifest_leaves_no_store() {
     // another account's root seed
     let mut wrong = items();
     wrong[0] = StateItem::RootSeed(hp_wire::SecretKey32::from_bytes([9; 32]));
-    let r = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(71), &spk_record, &spk_seed, wrong, &e.account.device.device_id);
+    let r = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(71), &spk_record, &spk_seed, wrong);
     assert!(matches!(r, Err(IdentityError::WrongAccountId)), "{:?}", r.err());
     assert!(!dir.exists());
 
     // a device the manifest doesn't list
-    let r = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(79), &spk_record, &spk_seed, items(), &e.account.device.device_id);
+    let r = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(79), &spk_record, &spk_seed, items());
     assert!(matches!(r, Err(IdentityError::InvalidInput(_))));
     assert!(!dir.exists());
 
     // the stream must open with the root seed
-    let r = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(71), &spk_record, &spk_seed, items().into_iter().skip(1).collect(), &e.account.device.device_id);
+    let r = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(71), &spk_record, &spk_seed, items().into_iter().skip(1).collect());
     assert!(matches!(r, Err(IdentityError::InvalidInput(_))));
     assert!(!dir.exists());
-    // the linking device must be another device of the manifest (M5a §4.3, link-time marks)
-    for by in [n_keys(71).device_id, [0x42; 16]] {
-        let r = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(71), &spk_record, &spk_seed, items(), &by);
-        assert!(matches!(r, Err(IdentityError::InvalidInput(_))));
-        assert!(!dir.exists());
+}
+
+/// `LinkedBy` (kind 23; orch, issue #1, 7925413089): E names its own device right after
+/// `OwnManifest`; N takes the device that linked it from the stream. Missing, twice, in another
+/// place, zero, N's own id or an id the manifest does not list: refused as `BadRecord`, with
+/// nothing left on disk.
+#[test]
+fn linked_by_is_checked_and_a_refusal_leaves_no_store() {
+    let (mut e, manifest, spk_record, spk_seed) = setup("tf-lb", 75, 76);
+    let root = e.account.root_seed(&e.store, &mut e.vault, &mut NoAuth).unwrap();
+    let items = || export_state(&e.store, &e.account, &root, &manifest, &spk_record).unwrap();
+    let e_id = e.account.device.device_id;
+    assert!(matches!(items()[2], StateItem::LinkedBy(d) if d == e_id), "E names itself right after the manifest");
+    assert_eq!(items().iter().filter(|i| matches!(i, StateItem::LinkedBy(_))).count(), 1);
+    let mut rng = TestRng::seeded(77);
+    let dir = tmpdir("tf-lb-n");
+    let mut vault = InMemoryVault::new(&mut rng);
+    let mut cases: Vec<(&str, Vec<StateItem>)> = Vec::new();
+    let mut v = items();
+    v.remove(2);
+    cases.push(("missing", v));
+    let mut v = items();
+    v.insert(3, StateItem::LinkedBy(e_id));
+    cases.push(("twice", v));
+    let mut v = items();
+    let lb = v.remove(2);
+    v.insert(3, lb);
+    cases.push(("after an own prekey", v));
+    let mut v = items();
+    let lb = v.remove(2);
+    v.push(lb);
+    cases.push(("at the end", v));
+    for (name, d) in [("zero", [0; 16]), ("N's own id", n_keys(76).device_id), ("not in the manifest", [0x42; 16])] {
+        let mut v = items();
+        v[2] = StateItem::LinkedBy(d);
+        cases.push((name, v));
     }
+    for (name, v) in cases {
+        let r = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(76), &spk_record, &spk_seed, v);
+        assert!(matches!(r, Err(IdentityError::LinkAborted(hp_wire::devlink::AbortReason::BadRecord))), "{name}: {:?}", r.err());
+        assert!(!dir.exists(), "{name}: nothing on disk");
+    }
+    // the good stream makes the store
+    let (n_store, _) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(76), &spk_record, &spk_seed, items()).unwrap();
+    drop(n_store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The stream cut right after `LinkedBy` (E stops, or the link breaks): N's reader never reaches
+/// `End`, the items it has make no store, and E, which never got `Stored`, stores and publishes
+/// nothing.
+#[test]
+fn a_stream_cut_right_after_linked_by_leaves_nothing() {
+    let (mut e, manifest, spk_record, spk_seed) = setup("tf-cut", 80, 81);
+    let root = e.account.root_seed(&e.store, &mut e.vault, &mut NoAuth).unwrap();
+    let own = e.account.account_id;
+    let before = account::load_manifest(&e.store, &own).unwrap().unwrap().0.version;
+    let items = export_state(&e.store, &e.account, &root, &manifest, &spk_record).unwrap();
+    let mut w = StateWriter::new();
+    let recs: Vec<_> = items.iter().take(3).map(|i| w.push(i).unwrap()).collect();
+    assert_eq!(recs[2].kind, hp_wire::devlink::state_kind::LINKED_BY);
+    let mut r = StateReader::new();
+    let mut got = Vec::new();
+    for rec in &recs {
+        if let Read::Item(i) = r.push(rec).unwrap() {
+            got.push(*i);
+        }
+    }
+    assert!(!r.done(), "no End");
+    let mut rng = TestRng::seeded(82);
+    let dir = tmpdir("tf-cut-n");
+    let mut vault = InMemoryVault::new(&mut rng);
+    let res = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(81), &spk_record, &spk_seed, got);
+    assert!(res.is_err(), "the cut stream makes no store");
+    assert!(!dir.exists(), "nothing on N");
+    assert_eq!(account::load_manifest(&e.store, &own).unwrap().unwrap().0.version, before, "E stores no new manifest");
+    assert!(account::unpublished_manifest(&mut e.store, &e.account).unwrap().is_none(), "E publishes nothing");
 }
 
 /// M5a §2.5 step 4: `create_from_link_pending` commits the new store in its temporary directory
@@ -167,7 +238,7 @@ fn the_new_store_is_renamed_only_when_told_and_abandoning_leaves_nothing() {
     let mut vault = InMemoryVault::new(&mut rng);
     // abandon: no directory, no temporary one
     let dir = tmpdir("tf-p-a");
-    let (pending, _) = Account::create_from_link_pending(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(91), &spk_record, &spk_seed, items(), &e.account.device.device_id).unwrap();
+    let (pending, _) = Account::create_from_link_pending(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(91), &spk_record, &spk_seed, items()).unwrap();
     assert!(!dir.exists(), "not renamed before it is told");
     pending.abandon().unwrap();
     assert!(!dir.exists());
@@ -177,7 +248,7 @@ fn the_new_store_is_renamed_only_when_told_and_abandoning_leaves_nothing() {
     assert_eq!(temps, 0);
     // finalize: the account is there, as create_from_link makes it
     let dir = tmpdir("tf-p-f");
-    let (pending, acc) = Account::create_from_link_pending(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(91), &spk_record, &spk_seed, items(), &e.account.device.device_id).unwrap();
+    let (pending, acc) = Account::create_from_link_pending(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(91), &spk_record, &spk_seed, items()).unwrap();
     assert!(!dir.exists());
     let store = pending.finalize().unwrap();
     assert!(dir.exists());
@@ -193,11 +264,10 @@ fn the_set_up_mark_comes_and_goes_with_the_new_store() {
     let (mut e, manifest, spk_record, spk_seed) = setup("tf-m", 95, 96);
     let root = e.account.root_seed(&e.store, &mut e.vault, &mut NoAuth).unwrap();
     let items = || through_stream(&export_state(&e.store, &e.account, &root, &manifest, &spk_record).unwrap());
-    let by = e.account.device.device_id;
     let mut rng = TestRng::seeded(97);
     let mut vault = InMemoryVault::new(&mut rng);
     let dir = tmpdir("tf-m-n");
-    let (pending, _) = Account::create_from_link_pending(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(96), &spk_record, &spk_seed, items(), &by).unwrap();
+    let (pending, _) = Account::create_from_link_pending(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(96), &spk_record, &spk_seed, items()).unwrap();
     // the stop: neither renamed nor abandoned. The next start without an account cleans up
     drop(pending);
     assert!(!dir.exists(), "no store");
@@ -207,7 +277,7 @@ fn the_set_up_mark_comes_and_goes_with_the_new_store() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 
-    let (pending, _) = Account::create_from_link_pending(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(96), &spk_record, &spk_seed, items(), &by).unwrap();
+    let (pending, _) = Account::create_from_link_pending(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(96), &spk_record, &spk_seed, items()).unwrap();
     let store = pending.finalize().unwrap();
     assert!(account::link_setup_pending(&store).unwrap());
     drop(store);
