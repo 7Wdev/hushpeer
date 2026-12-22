@@ -6457,7 +6457,7 @@ mod block_op_tests {
     }
 
     /// E's engine on its stored state at `now`, without links, and its events.
-    fn start(dir: &std::path::Path, vault: Box<dyn KeyVault + Send>, now: u64) -> (Engine, tokio::runtime::Runtime, mpsc::UnboundedReceiver<Event>) {
+    pub(super) fn start(dir: &std::path::Path, vault: Box<dyn KeyVault + Send>, now: u64) -> (Engine, tokio::runtime::Runtime, mpsc::UnboundedReceiver<Event>) {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let (me, _) = mpsc::unbounded_channel();
         let (ev, evr) = mpsc::unbounded_channel();
@@ -6559,6 +6559,185 @@ mod block_op_tests {
         assert!(!account::blocked(&live.store, &X).unwrap());
         assert!(lww(&live.store, sync_kind::UNBLOCK) && pending(&live.store, &nd, sync_kind::UNBLOCK), "the Unblock op waits for N");
         assert_eq!(storage_errors(&mut evr), 0);
+        cleanup(eng, rt, dirs);
+    }
+}
+
+/// A forgotten account's held setups (M5a §2.5 step 6) go with its sessions, also those of
+/// devices there is no session with: at every way a contact goes that does not block it. The
+/// account may stay in `known` (the inviter of a join, from its bundle), so the next
+/// `open_held_setups` alone does not drop them.
+#[cfg(test)]
+mod forget_hold_tests {
+    use super::block_op_tests::start;
+    use super::own_fixture::{linked, Own, B, BD, T0};
+    use super::{ctype, run_upkeep, Engine, IdOp};
+    use crate::repair::Repair;
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
+    use hp_session::{Device, Event as SEv, Known};
+    use hp_store::sql::params;
+    use hp_store::Store;
+    use hp_wire::sync::SyncBody;
+    use hp_wire::{InviteBundle, InviteKind};
+
+    const C: [u8; 32] = [0xC; 32];
+    const HELD_B: u64 = 1_000;
+    const HELD_C: u64 = 2_000;
+
+    fn device(i: u8, account: [u8; 32]) -> Device {
+        Device::new(account, [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i + 1; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([i + 2; 32])))
+    }
+
+    fn known(d: &Device) -> Known {
+        let (spk_id, spk_pub) = d.spk_public();
+        Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
+    }
+
+    /// The finished join to `d`'s account by its invite: the bundle names `d`.
+    fn joined(s: &Store, d: &Device) {
+        let k = known(d);
+        let b = InviteBundle {
+            kind: InviteKind::SingleUse,
+            account_id: d.account,
+            aik_pub: Box::new([0; hp_wire::consts::AIK_PUBLIC_KEY_LEN]),
+            device_id: d.device_id,
+            dik_pub: Box::new(*k.dik_pub.as_bytes()),
+            prekey_id: k.spk_id,
+            prekey_created_at: T0 / 1000,
+            prekey_pub: Box::new(*k.spk_pub.as_bytes()),
+            min_work: 0,
+            name: Vec::new(),
+            mbox_count: 0,
+            mbox_first_epoch: 0,
+            mbox_tags: Box::new([[[0; 8]; 5]; 8]),
+        };
+        s.conn()
+            .execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, bundle, created_ms) VALUES (?1, x'00', zeroblob(8), 4, ?2, ?3)", params![&d.account[..], b.encode().unwrap(), T0 as i64])
+            .unwrap();
+    }
+
+    /// The setup envelopes of a new device `i` of `account`, which no manifest lists, to `to`.
+    fn setup_of(i: u8, account: [u8; 32], to: &Known, rng: &mut TestRng) -> Vec<SEv> {
+        let mut d = device(i, account);
+        d.known = vec![to.clone()];
+        d.setup(to, None, T0, rng).unwrap()
+    }
+
+    fn deliver(dev: &mut Device, tag0: u64, evs: &[SEv], now: u64, rng: &mut TestRng) -> Vec<&'static str> {
+        let mut got = Vec::new();
+        for (i, e) in evs.iter().enumerate() {
+            if let SEv::Emit { envelope, .. } = e {
+                got.extend(dev.deliver(tag0 + i as u64, envelope, now, rng));
+            }
+        }
+        got.iter().filter_map(|e| if let SEv::Recv { result, .. } = e { Some(*result) } else { None }).collect()
+    }
+
+    fn held_rows(s: &Store) -> i64 {
+        s.conn().query_row("SELECT count(*) FROM held_setup", [], |r| r.get(0)).unwrap()
+    }
+
+    fn cleanup(eng: Engine, rt: tokio::runtime::Runtime, dirs: [std::path::PathBuf; 2]) {
+        drop(eng);
+        drop(rt);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// Contact B, joined by its invite, is removed on own device N; E holds a setup of a device of
+    /// B it has no session with, and one of a device of C. B's goes with the removal, memory and
+    /// row, in the commit that follows; C's stays and opens once C's device is listed.
+    #[test]
+    fn a_contact_removed_on_an_own_device_takes_its_held_setups_and_no_other() {
+        let o = linked("fh-sync", 91);
+        let Own { dirs, vault_e, mut store_e, e, mut dev_e, mut store_n, n, mut dev_n, mut rng, .. } = o;
+        store_e.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'C', 'c', 0)", params![&C[..]]).unwrap();
+        joined(&store_e, &device(3, B));
+        joined(&store_e, &device(5, C));
+        let to_e = known(&dev_e);
+        dev_e.known.push(known(&device(5, C)));
+        let (from_b, from_c) = (setup_of(7, B, &to_e, &mut rng), setup_of(8, C, &to_e, &mut rng));
+        assert_eq!(deliver(&mut dev_e, HELD_B, &from_b, T0, &mut rng).last(), Some(&"held"));
+        assert_eq!(deliver(&mut dev_e, HELD_C, &from_c, T0, &mut rng).last(), Some(&"held"));
+        hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        let own = e.account_id;
+        drop((store_e, dev_e));
+        let now = T0 + 1_000;
+        let (mut eng, rt, _evr) = start(&dirs[0], Box::new(vault_e), now);
+        assert_eq!(eng.live.as_ref().unwrap().dev.held_setups(), 2, "both survive the start");
+        assert_eq!(held_rows(&eng.live.as_ref().unwrap().store), 2);
+
+        // N removes B; its op reaches E in their session
+        let mut rn = Repair::new(&store_n, T0);
+        rn.made(&mut store_n, &n, SyncBody::ContactRemoved { account_id: B }, now);
+        let sn = rn.step(&mut store_n, &n, &mut dev_n, now, &mut rng);
+        let ev = eng.ev.clone();
+        let live = eng.live.as_mut().unwrap();
+        for (i, x) in sn.evs.iter().enumerate() {
+            if let SEv::Emit { envelope, to } = x
+                && to.is_none_or(|t| t.account == own)
+            {
+                let out = live.dev.deliver(3_000 + i as u64, envelope, now, &mut rng);
+                live.session_events(out, &ev, now);
+            }
+        }
+        assert!(live.repair_step(now, &mut rng, &ev), "the contacts changed");
+        assert_eq!(hp_identity::account::contact_state(&live.store, &B).unwrap(), None, "B is removed on E");
+        eng.refresh_contacts();
+        assert_eq!(eng.live.as_ref().unwrap().dev.held_setups(), 1, "B's held setup went with B");
+        eng.commit_and_release();
+        let live = eng.live.as_mut().unwrap();
+        assert_eq!(held_rows(&live.store), 1, "its row too");
+
+        live.dev.known.push(known(&device(8, C)));
+        let evs = live.dev.open_held_setups(now, &mut rng);
+        assert!(evs.iter().any(|e| matches!(e, SEv::Recv { result: "ok", .. })), "C's opens");
+        assert!(live.dev.active_session(&C, &[8; 16]).is_some() && live.dev.held_setups() == 0);
+        cleanup(eng, rt, dirs);
+    }
+
+    /// A provisional contact past its lifetime (M1a §6.9): the held setup of another device of it
+    /// goes in the upkeep that drops it.
+    #[test]
+    fn a_provisional_contact_that_lapses_takes_its_held_setups() {
+        let mut o = linked("fh-prov", 92);
+        o.store_e.conn().execute("UPDATE contact SET provisional = 1, provisional_until_ms = ?1", [T0 as i64 + 1]).unwrap();
+        let to_e = known(&o.dev_e);
+        let (from_b, from_own) = (setup_of(7, B, &to_e, &mut o.rng), setup_of(9, o.e.account_id, &to_e, &mut o.rng));
+        assert_eq!(deliver(&mut o.dev_e, HELD_B, &from_b, T0, &mut o.rng).last(), Some(&"held"));
+        assert_eq!(deliver(&mut o.dev_e, HELD_C, &from_own, T0, &mut o.rng).last(), Some(&"held"));
+        let u = run_upkeep(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 2, &mut o.rng);
+        assert_eq!(u.dropped, vec![B]);
+        assert_eq!(o.dev_e.held_setups(), 1, "only the own account's is left");
+        o.cleanup();
+    }
+
+    /// A provisional contact whose manifest does not fit its claim (M1a §6.9) is dropped, and its
+    /// held setups with it.
+    #[test]
+    fn a_provisional_contact_that_is_refused_takes_its_held_setups() {
+        let o = linked("fh-claim", 93);
+        let Own { dirs, vault_e, mut store_e, mut dev_e, mut rng, .. } = o;
+        store_e
+            .conn()
+            .execute("UPDATE contact SET provisional = 1, provisional_until_ms = ?1, claimed_device_id = ?2, claimed_dik_hash = zeroblob(16)", params![T0 as i64 + 600_000, &BD[..]])
+            .unwrap();
+        let from_b = setup_of(7, B, &known(&dev_e), &mut rng);
+        assert_eq!(deliver(&mut dev_e, HELD_B, &from_b, T0, &mut rng).last(), Some(&"held"));
+        hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop((store_e, dev_e));
+        let now = T0 + 1_000;
+        let (mut eng, rt, _evr) = start(&dirs[0], Box::new(vault_e), now);
+        let ev = eng.ev.clone();
+        let live = eng.live.as_mut().unwrap();
+        assert_eq!(live.dev.held_setups(), 1);
+        live.identity_op(IdOp::Control(B, ctype::MANIFEST, zeroize::Zeroizing::new(b"not a manifest".to_vec()), Some(BD)), now, &mut rng, &ev);
+        assert_eq!(hp_identity::account::contact_state(&live.store, &B).unwrap(), None, "B is dropped");
+        assert_eq!(live.dev.held_setups(), 0, "and its held setup");
+        eng.commit_and_release();
+        assert_eq!(held_rows(&eng.live.as_ref().unwrap().store), 0, "and the row");
         cleanup(eng, rt, dirs);
     }
 }
