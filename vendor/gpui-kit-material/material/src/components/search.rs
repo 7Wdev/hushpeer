@@ -136,6 +136,8 @@ enum BarInput {
     Live(Entity<InputState>),
     /// A specimen: `(text, is_placeholder)`.
     Static(SharedString, bool),
+    /// An editor of the caller's own, and its focus (Hushpeer).
+    Around(FocusHandle, AnyElement),
 }
 
 /// The M3 search bar: a 56dp pill on surface-container-high with a leading
@@ -200,6 +202,12 @@ impl SearchField {
         placeholder: bool,
     ) -> Self {
         Self::with_input(id.into(), BarInput::Static(text.into(), placeholder))
+    }
+
+    /// A live bar around an editor of the caller's own (Hushpeer): a single line that takes the
+    /// bar's text size, line height and color. The editor paints its own placeholder and caret.
+    pub fn around(id: impl Into<ElementId>, focus: FocusHandle, editor: impl IntoElement) -> Self {
+        Self::with_input(id.into(), BarInput::Around(focus, editor.into_any_element()))
     }
 
     fn with_input(id: ElementId, input: BarInput) -> Self {
@@ -307,6 +315,7 @@ impl RenderOnce for SearchField {
         let group = SharedString::new_static("material-search-bar");
         let focus = match &self.input {
             BarInput::Live(state) => Some(state.read(cx).focus_handle(cx)),
+            BarInput::Around(focus, _) => Some(focus.clone()),
             BarInput::Static(..) => None,
         };
         let content: AnyElement = match self.input {
@@ -329,6 +338,7 @@ impl RenderOnce for SearchField {
                 cx,
             )
             .into_any_element(),
+            BarInput::Around(_, editor) => editor,
             BarInput::Static(text, placeholder) => div()
                 .overflow_hidden()
                 .whitespace_nowrap()
