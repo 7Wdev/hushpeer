@@ -336,9 +336,15 @@ fn problems(text: &str, rtl: bool, islands: &[Island]) -> Vec<String> {
         if inside_island(a) || inside_island(b) {
             continue;
         }
-        let words = |t: &Token| matches!(t.kind, TokenKind::RtlWord | TokenKind::LtrWord);
+        // Links, file names and codes next to a word are words of its phrase ("4K TV").
+        let words = |t: &Token| match t.kind {
+            TokenKind::RtlWord | TokenKind::LtrWord => true,
+            TokenKind::Technical => !text[t.range.clone()].starts_with(['@', '#']),
+            _ => false,
+        };
+        let spelled = |t: &Token| t.kind != TokenKind::Technical;
         // 2. Two words of the other direction in a row read in that direction.
-        if words(a) && words(b) && da == db && da != rtl && only_spaces(a, b) && !before(a, b, !da) {
+        if words(a) && words(b) && (spelled(a) || spelled(b)) && da == db && da != rtl && only_spaces(a, b) && !before(a, b, !da) {
             out.push(format!("phrase {:?} {:?} out of order", &text[a.range.clone()], &text[b.range.clone()]));
         }
         // A number after a word of the other direction stays with it ("iPhone 15"), unless
@@ -348,11 +354,11 @@ fn problems(text: &str, rtl: bool, islands: &[Island]) -> Vec<String> {
             let num = |j: usize| items.get(j).is_some_and(|(x, _)| x.kind == TokenKind::Number);
             !(num(k + 1) && single_space(t, items[k + 1].0)) && !(k > 0 && num(k - 1) && single_space(items[k - 1].0, t))
         };
-        if words(a) && da != rtl && b.kind == TokenKind::Number && single_space(a, b) && lone(b) && !before(a, b, !da) {
+        if words(a) && spelled(a) && da != rtl && b.kind == TokenKind::Number && single_space(a, b) && lone(b) && !before(a, b, !da) {
             out.push(format!("number {:?} left its word {:?}", &text[b.range.clone()], &text[a.range.clone()]));
         }
         // Inside Arabic or Hebrew, a number before an English word is its quantity ("5 GB").
-        if rtl && a.kind == TokenKind::Number && words(b) && !db && single_space(a, b) && lone(a) && !before(a, b, true) {
+        if rtl && a.kind == TokenKind::Number && words(b) && spelled(b) && !db && single_space(a, b) && lone(a) && !before(a, b, true) {
             out.push(format!("quantity {:?} {:?} out of order", &text[a.range.clone()], &text[b.range.clone()]));
         }
     }
@@ -408,6 +414,7 @@ const LTR_THINGS: &[&str] = &[
     "Google Meet", "AirPods Pro 2", "3 iPhones", "Chapter 7", "item #42", "x2", "4K TV", "Room 101B",
     "1,000,000", "0.5", "5°C", "\u{2212}5", "≈5", "½ kg", "5k", "10am", "+1 (555) 123-4567", "12:00–14:00",
     "Straße 5", "año 2026", "İstanbul 34", "ext. 123", "№5", "Level 3 of 10", "e.g. 2 or 3", "A/B testing",
+    "GPT-4 Turbo", "send report.pdf please", "node.js server v2.0", "iPhone15 Pro Max", "the R2-D2 toy",
     "C++ 20", "user@mail.com", "R2-D2", "Mac OS X 10.15", "Model 3 vs Model Y", "3-2-1 go",
 ];
 

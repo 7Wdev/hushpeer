@@ -12,6 +12,81 @@ use hushpeer_core::MsgKind;
 use hushpeer_ui::{HushpeerApp, ThemeController};
 use std::time::Duration;
 
+/// Preview only: names, statuses, files and messages that mix writing directions.
+fn mixed_names(app: &mut HushpeerApp) {
+    use hushpeer_core::{AttachmentData, DeliveryState};
+    let people = [
+        ("ياسمين Khalil", "في الاجتماع until 5"),
+        ("مايا (Work)", "عند Café Milano (وسط البلد)"),
+        ("إيلينا فانس", "رحلات نهاية الأسبوع 🍵"),
+        ("Marcus شين", "Busy مشغول"),
+        ("אריה כהן", "בפגישה ב-Zoom עד 17:30"),
+        ("Devon - ديفون 2", "Gym ثم البيت!"),
+        ("ليو 🎸", "بروفة at 9 PM"),
+        ("סם (Zoom)", "זמין"),
+    ];
+    let me = app.store.me;
+    for (user, (name, status)) in app.store.users.iter_mut().filter(|u| u.id != me).zip(people) {
+        user.name = name.into();
+        user.status_text = status.into();
+        user.initials = hushpeer_core::model::make_initials(name);
+    }
+    let titles = [
+        "سهرة الموسيقى (Music night) 2026",
+        "إيلينا فانس",
+        "Roadtrip رحلة العقبة!",
+        "Marcus شين",
+        "ערב סרטים (Friday)",
+        "شلة الجامعة - College crew من 2019",
+        "אריה כהן",
+        "Devon - ديفون 2",
+    ];
+    let messages = [
+        "تمام! بكرة الساعة 8 عند Café Milano وبعدها نروح السينما كلنا",
+        "Hey حبيبي كيف حالك؟ اشتقتلك كثير والله",
+        "محمد said he'll be late, start without him please",
+        "جربت iPhone 15 Pro؟",
+        "שלום everyone, the meeting moved to Thursday",
+        "",
+        "נתראה ב-8:30 (אל תאחר!)",
+        "The movie was رائع!",
+    ];
+    let wrap = app.current_wrap_width();
+    let shown = |app: &HushpeerApp| app.store.conv(app.active_conv).map_or(0, |c| c.messages.len());
+    let before = shown(app);
+    let convs: Vec<_> = app.store.convs.iter().map(|c| c.id).collect();
+    for (k, cid) in convs.into_iter().enumerate().take(titles.len()) {
+        let peer = app.store.conv_mut(cid).and_then(|c| {
+            c.title = titles[k].into();
+            match &c.kind {
+                hushpeer_core::ConvKind::Direct { peer, .. } => Some(*peer),
+                hushpeer_core::ConvKind::Group { members, .. } => members.iter().map(|m| m.0).find(|u| *u != me),
+            }
+        });
+        let sender = if k % 3 == 0 { me } else { peer.unwrap_or(me) };
+        let (kind, text) = if messages[k].is_empty() {
+            let photo = AttachmentData::Photo {
+                path: String::new(),
+                name: "إجازة (دبي) IMG_2041.jpg".into(),
+                size_label: "2.4 MB".into(),
+            };
+            photo.encode("صورة من the last day")
+        } else {
+            (MsgKind::Regular, messages[k].to_string())
+        };
+        let sent = app.store.append_message(cid, sender, &text, kind, None, DeliveryState::Read, false, wrap);
+        // In the first chat, an answer to it and a pin; in the next, a photo with a caption.
+        if let (0, Some(sent)) = (k, sent) {
+            let answer = "أكيد! I'll book the tickets";
+            let _ = app.store.append_message(cid, peer.unwrap_or(me), answer, MsgKind::Regular, Some(sent), DeliveryState::Read, false, wrap);
+            app.store.toggle_pin_message(cid, sent);
+            app.store.add_group_member(cid, "نور الدين (Work) 2");
+        }
+    }
+    app.timeline_list.splice(before..before, shown(app) - before);
+    app.timeline_list.scroll_to_end();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let smoke_test = args.iter().any(|a| a == "--smoke-test");
@@ -21,6 +96,9 @@ fn main() {
     let preview_theme = args
         .iter()
         .find_map(|a| a.strip_prefix("--preview-theme=").map(str::to_string));
+    // `--preview-names=mixed`: people, chats, files and last messages with names in Arabic, Hebrew
+    // and mixed text, together with any `--preview-menu`.
+    let mixed = args.iter().any(|a| a == "--preview-names=mixed");
     // `--window-size=WIDTHxHEIGHT`, for screenshots of long showcases.
     let window_size = args
         .iter()
@@ -48,6 +126,15 @@ fn main() {
             )
             .expect("failed to open Hushpeer desktop window");
 
+            if mixed || preview_menu.is_some() {
+                app_entity.update(cx, |app, _| app.keep_nothing());
+            }
+            if mixed {
+                app_entity.update(cx, |app, cx| {
+                    mixed_names(app);
+                    cx.notify();
+                });
+            }
             if preview_menu.is_some() || preview_theme.is_some() {
                 let win_handle = _win_handle;
                 let app_for_menu = app_entity.clone();

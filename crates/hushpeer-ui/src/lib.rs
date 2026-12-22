@@ -1072,7 +1072,55 @@ fn find_emoji_font_overrides(
 /// through the bundled flag-only COLR/CPAL font and VS16 BMP / keycap emojis through the native
 /// color emoji font (zero overhead fast-path for plain ASCII / standard text).
 pub fn render_flag_text(text: impl Into<SharedString>) -> AnyElement {
-    let text: SharedString = text.into();
+    render_text(text.into(), None)
+}
+
+/// A name (a person's, a chat's, a file's) on a line of its own, in its own direction and at the
+/// start of its place, with [`render_flag_text`]'s fonts.
+pub fn render_name(name: &str) -> AnyElement {
+    if !bidi::contains_rtl(name) {
+        return render_text(name.to_string().into(), Some(true));
+    }
+    // Every message row and list row asks for its names on every frame.
+    thread_local! {
+        static NAMES: std::cell::RefCell<layout_cache::LayoutCache<SharedString>> =
+            std::cell::RefCell::new(layout_cache::LayoutCache::new(512));
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = layout_cache::hasher();
+    name.hash(&mut h);
+    let key = h.finish();
+    let line = NAMES.with(|c| c.borrow_mut().get(key)).unwrap_or_else(|| {
+        let line = SharedString::from(hushpeer_core::bidi_labels::name_line(name));
+        NAMES.with(|c| c.borrow_mut().insert(key, line.clone()));
+        line
+    });
+    render_text(line, Some(true))
+}
+
+/// A line of the interface with names in it, put in by `hushpeer_core::bidi_labels::embed_name`.
+pub fn render_label(text: &str) -> AnyElement {
+    render_text(hushpeer_core::bidi_labels::label(text).into(), Some(true))
+}
+
+/// A notice in a conversation ("... joined the group"): one with a right-to-left name was made by
+/// `hushpeer_core::bidi_labels::label`, which starts it with its direction.
+pub fn render_notice(text: SharedString) -> AnyElement {
+    if hushpeer_core::bidi_intent::explicit_direction(&text).is_some() {
+        render_text(text, Some(true))
+    } else {
+        render_flag_text(text)
+    }
+}
+
+/// A one-line preview of a message, made by `hushpeer_core::bidi_labels::preview`: on the side
+/// its bubble's text is on.
+pub fn render_preview(line: impl Into<SharedString>) -> AnyElement {
+    render_text(line.into(), Some(false))
+}
+
+/// `line`: a line made by `bidi_labels`, and whether it stays at the start in either direction.
+fn render_text(text: SharedString, line: Option<bool>) -> AnyElement {
     let after_flags: SharedString = match map_subdivision_flags_for_display(&text) {
         Cow::Borrowed(_) => text,
         Cow::Owned(mapped) => mapped.into(),
@@ -1082,13 +1130,17 @@ pub fn render_flag_text(text: impl Into<SharedString>) -> AnyElement {
     // glyph order, so text with right-to-left letters goes through `BidiParagraph`.
     let display = after_flags;
     if bidi::contains_rtl(&display) {
-        return paragraph::bidi_paragraph(
+        let paragraph = paragraph::bidi_paragraph(
             display,
             fx_text::EmojiFonts {
                 flag: flag_font_family(),
                 color: color_emoji_font_family(),
             },
-        )
+        );
+        return match line {
+            Some(at_start) => paragraph.line(at_start),
+            None => paragraph,
+        }
         .into_any_element();
     }
     let color_emoji = color_emoji_font_family();

@@ -346,7 +346,7 @@ fn inner_rejections() {
     assert!(SealedInner::StateRecords(vec![]).encode().is_err());
     assert_eq!(kind(&[inner_type::STATE_RECORDS, 0, 0]), ErrorKind::OutOfRange(Field::DevlinkCount));
     let good = enc(SealedInner::StateRecords(vec![rec(state_kind::SETTING, vec![5; 4])]));
-    for k in [0u8, 23, 0xFE] {
+    for k in [0u8, 24, 0xFE] {
         let mut v = good.clone();
         v[3] = k;
         assert_eq!(kind(&v), ErrorKind::OutOfRange(Field::DevlinkRecordKind), "{k}");

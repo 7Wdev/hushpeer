@@ -22,3 +22,14 @@ The composer's floating toolbar folds its tools from a row into a 2 x 2 grid and
 Tests: `crates/hushpeer-ui/src/composer.rs`, `toolbar_layout_tests`
 (`a_held_tool_grows_across_its_row_and_along_its_column`); the kit's own test suite does not
 compile in this repository (its conformance reference files are not vendored).
+
+## Search bar and text field around the caller's own editor (2026-12-22)
+
+The search and name boxes use Hushpeer's editor (`crates/hushpeer-ui/src/smart_input.rs`), which
+places caret, typing and deleting in text that mixes writing directions, inside the kit's own
+search bar and text field.
+
+- `components/search.rs`: `SearchField::around(id, focus, editor)` (`BarInput::Around`).
+- `components/text_field.rs`: `TextField::around(id, focus, value, editor)` (`FieldInput::Around`).
+- The kit draws the shape, label, icons and states; the editor paints its text and caret. Existing
+  constructors and callers are unchanged.

@@ -205,6 +205,9 @@ enum FieldInput {
     Multi(Entity<TextareaState>),
     /// A specimen's fixed value, painted where the editor paints its text.
     Static(SharedString),
+    /// A single-line editor of the caller's own, its focus and its value (Hushpeer). The
+    /// element is taken when it is drawn.
+    Around(FocusHandle, SharedString, Option<AnyElement>),
 }
 
 /// An M3 text field over a Kit input state.
@@ -274,6 +277,18 @@ impl TextField {
     /// A multi-line field editing `state`; it grows with its rows.
     pub fn multi_line(id: impl Into<ElementId>, state: &Entity<TextareaState>) -> Self {
         Self::with_input(id, FieldInput::Multi(state.clone()))
+    }
+
+    /// A single-line field around an editor of the caller's own (Hushpeer), which takes the
+    /// field's text size, line height and color; `value` is what it holds now. The editor paints
+    /// its own caret, the field its label and placeholder.
+    pub fn around(
+        id: impl Into<ElementId>,
+        focus: FocusHandle,
+        value: impl Into<SharedString>,
+        editor: impl IntoElement,
+    ) -> Self {
+        Self::with_input(id, FieldInput::Around(focus, value.into(), Some(editor.into_any_element())))
     }
 
     /// A non-editable specimen showing `value` (empty for none), for boards
@@ -731,6 +746,7 @@ impl RenderOnce for TextField {
             FieldInput::Single(state) => (read_value(state, cx), Some(focus_handle(state, cx))),
             FieldInput::Multi(state) => (read_value(state, cx), Some(focus_handle(state, cx))),
             FieldInput::Static(value) => (value.clone(), None),
+            FieldInput::Around(focus, value, _) => (value.clone(), Some(focus.clone())),
         };
         let multi_line = matches!(self.input, FieldInput::Multi(_));
         let preview = self.preview;
@@ -1002,7 +1018,10 @@ impl RenderOnce for TextField {
             color(ColorRole::PRIMARY),
             crate::tokens::state::TEXT_SELECTION,
         ));
-        let editor: AnyElement = match &self.input {
+        let editor: AnyElement = match &mut self.input {
+            FieldInput::Around(_, _, editor) => {
+                editor.take().unwrap_or_else(|| div().into_any_element())
+            }
             FieldInput::Single(state) => CaretReport::around(
                 Input::new(state)
                     .appearance(false)

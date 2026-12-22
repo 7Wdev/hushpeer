@@ -281,8 +281,49 @@ pub fn insertion_island(text: &str, at: usize, inserted: &str, paragraph_rtl: bo
 /// `inserted_len` bytes; `text` is the text after it. An insertion strictly inside an island
 /// grows it, one at either end stays outside it; a deletion shrinks it. Islands left with
 /// nothing inside that reads another way (letters of the other direction, or digits) or empty
-/// are dropped.
+/// are dropped. ([`follow_edit`] keeps those that still hold the picture together.)
 pub fn adjust_islands(islands: &mut Vec<Island>, text: &str, replaced: Range<usize>, inserted_len: usize) {
+    move_islands(islands, text, replaced, inserted_len);
+    islands.retain(|i| reads_another_way(text, i));
+}
+
+/// Whether something in the island reads another way: letters of the other direction, or digits
+/// (a number typed in the island's language), a word between the digits of a number, a symbol.
+fn reads_another_way(text: &str, island: &Island) -> bool {
+    let inside = &text[island.range.clone()];
+    inside.chars().any(|c| strong_direction(c) == Some(!island.rtl) || c.is_numeric())
+        || (numeric_gap(&text[..island.range.start], &text[island.range.end..]) && inside.chars().all(word_part))
+        || crate::edit_units::graphemes(inside).any(|(_, g)| crate::edit_units::is_symbol_gesture(g))
+}
+
+/// [`adjust_islands`] for an edit in a paragraph of direction `rtl`: of the islands in it with
+/// nothing inside that reads another way, those the paragraph would look different without stay.
+/// (Text put in a gap can need its neighbours to stay the phrases they were.) Islands of other
+/// paragraphs stay as they are.
+pub fn follow_edit(
+    islands: &mut Vec<Island>, text: &str, replaced: Range<usize>, inserted_len: usize, rtl: bool, memory: Option<&PhraseMemory>,
+) {
+    let at = replaced.start;
+    move_islands(islands, text, replaced, inserted_len);
+    let (lo, hi) = paragraph_bounds(text, at);
+    let mut k = 0;
+    while k < islands.len() {
+        let here = lo <= islands[k].range.start && islands[k].range.end <= hi;
+        if here && !reads_another_way(text, &islands[k]) {
+            let picture = |islands: &[Island]| screen_order(&text[lo..hi], rtl, &local_islands(islands, lo, hi), memory);
+            let with = picture(islands);
+            let island = islands.remove(k);
+            if picture(islands) == with {
+                continue;
+            }
+            islands.insert(k, island);
+        }
+        k += 1;
+    }
+}
+
+/// Moves `islands` through an edit (see [`adjust_islands`]); those left empty are dropped.
+fn move_islands(islands: &mut Vec<Island>, text: &str, replaced: Range<usize>, inserted_len: usize) {
     let removed = replaced.len();
     let at = replaced.start;
     for island in islands.iter_mut() {
@@ -308,14 +349,6 @@ pub fn adjust_islands(islands: &mut Vec<Island>, text: &str, replaced: Range<usi
             && i.range.end <= text.len()
             && text.is_char_boundary(i.range.start)
             && text.is_char_boundary(i.range.end)
-            // Something that reads another way is still inside: letters of the other direction,
-            // or digits (a number typed in the island's language).
-            && {
-                let inside = &text[i.range.clone()];
-                inside.chars().any(|c| strong_direction(c) == Some(!i.rtl) || c.is_numeric())
-                    || (numeric_gap(&text[..i.range.start], &text[i.range.end..]) && inside.chars().all(word_part))
-                    || crate::edit_units::graphemes(inside).any(|(_, g)| crate::edit_units::is_symbol_gesture(g))
-            }
     });
 }
 
@@ -721,7 +754,7 @@ fn place_in_number(
     );
     if fits(proposed) { return None; }
     let mut base = original.to_vec();
-    adjust_islands(&mut base, after, at..at, typed.len());
+    follow_edit(&mut base, after, at..at, typed.len(), rtl.1, memory);
     if base != proposed && fits(&base) { return Some(base); }
     let inner = word.start..word.end + typed.len();
     let word_rtl = after[inner.clone()].chars().find_map(strong_direction)?;
@@ -731,6 +764,37 @@ fn place_in_number(
     anchored.retain(|i| !(inner.start <= i.range.start && i.range.end <= inner.end));
     anchored.push(Island { range: inner.clone(), rtl: word_rtl });
     (well_formed(after, &anchored).len() == anchored.len() && fits(&anchored)).then_some(anchored)
+}
+
+/// The part of a long text around `at` that decides where something typed there goes: whole
+/// words and islands, about 400 bytes each way, inside the paragraph. `None` when that is
+/// (nearly) all of the text.
+fn surroundings(text: &str, islands: &[Island], at: usize) -> Option<Range<usize>> {
+    const REACH: usize = 400;
+    let (start, end) = paragraph_bounds(text, at);
+    if text.len() <= 3 * REACH {
+        return None;
+    }
+    let back = |from: usize| text[start..from].rfind(' ').map_or(start, |i| start + i + 1);
+    let on = |from: usize| text[from..end].find(' ').map_or(end, |i| from + i);
+    let boundary = |mut i: usize| {
+        while !text.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    };
+    let mut lo = back(boundary(at.saturating_sub(REACH).max(start)));
+    let mut hi = on(boundary((at + REACH).min(end)));
+    // Out to the ends of the islands it cuts.
+    while let Some(cut) = islands.iter().find(|i| {
+        i.range.start < hi && lo < i.range.end && !(lo <= i.range.start && i.range.end <= hi)
+    }) {
+        (lo, hi) = (lo.min(cut.range.start), hi.max(cut.range.end));
+        if lo < start || hi > end {
+            return None;
+        }
+    }
+    (hi - lo < text.len()).then_some(lo..hi)
 }
 
 /// The islands after `typed` is typed at `at`, as the composer types it.
@@ -755,6 +819,19 @@ pub fn islands_after_typing(
     caret_before: bool,
     memory: Option<&PhraseMemory>,
 ) -> Vec<Island> {
+    if let Some(near) = surroundings(before, islands, at) {
+        // The rest of a long text has no say in where this goes: only what is near is laid out.
+        let (lo, hi) = (near.start, near.end);
+        let (inside, mut outside): (Vec<Island>, Vec<Island>) =
+            islands.iter().cloned().partition(|i| lo <= i.range.start && i.range.end <= hi);
+        let placed = islands_after_typing(
+            &before[near], &after[lo..hi + typed.len()], &local_islands(&inside, lo, hi), at - lo, typed, paragraph_rtl,
+            typing_rtl, caret_before, memory,
+        );
+        move_islands(&mut outside, after, at..at, typed.len());
+        outside.extend(placed.into_iter().map(|i| Island { range: i.range.start + lo..i.range.end + lo, rtl: i.rtl }));
+        return outside;
+    }
     let proposed = typing_layout(before, after, islands, at, typed, paragraph_rtl, typing_rtl, caret_before, memory);
     if numeric_insertion_word(typed)
         && let Some(word) = split_number_word(before, at)
@@ -774,7 +851,7 @@ fn typing_layout(
     let inserted = at..at + typed.len();
     let mut adjusted: Vec<Island> = islands.to_vec();
     adjusted.extend(insertion_island(before, at, typed, paragraph_rtl.0, islands));
-    adjust_islands(&mut adjusted, after, at..at, typed.len());
+    follow_edit(&mut adjusted, after, at..at, typed.len(), paragraph_rtl.1, memory);
     if typed.is_empty() || typed.contains('\n') {
         return adjusted;
     }
@@ -864,10 +941,30 @@ fn typing_layout(
 /// [`crate::bidi_intent::display_line`] with islands: `islands` (from the composer, in `text`),
 /// the isolates `text` carries, and the islands grammar and the conversation's `memory` infer
 /// where nothing else says. Every run's level is pinned, for every text engine.
+///
+/// Embeddings and overrides the text carries (U+202A to U+202E) have no effect: nothing in
+/// Hushpeer writes them, and in a message they serve to make text read as something else
+/// ("photo_" + RLO + "gpj.exe" as "photo_exe.jpg").
 pub fn display_line_with(text: &str, rtl: bool, islands: &[Island], memory: Option<&PhraseMemory>) -> Isolated {
+    if text.contains(is_override) {
+        // Same length, invisible, no direction: every offset stays.
+        let inert = text.replace(is_override, "\u{2060}");
+        return display_line_with(&inert, rtl, islands, memory);
+    }
     let all = line_islands(text, rtl, islands, memory);
     numeric_word_layout(text, rtl, &all)
         .unwrap_or_else(|| pin_levels(text, rtl, isolate_islands(text, rtl, &all, false)))
+}
+
+/// An embedding or override control, or the one that ends them.
+fn is_override(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}')
+}
+
+/// `text` without embeddings and overrides: for names and other labels that are drawn as they
+/// are, where such a control could make a file look like another kind of file.
+pub fn without_overrides(text: &str) -> String {
+    text.replace(is_override, "")
 }
 
 /// Every island of a line: `islands`, the isolates the text carries, and those inferred where
@@ -995,16 +1092,28 @@ fn isolate_islands(text: &str, rtl: bool, islands: &[Island], inside: bool) -> I
     if top.is_empty() {
         return isolate_line_framed(text, rtl, !inside);
     }
-    // Each island becomes a word of its direction of the same length, so offsets stay put.
-    let mut stand_in = String::with_capacity(text.len());
+    // Each island becomes a word of its direction of the same length, so offsets stay put. (No
+    // right-to-left letter has one byte: a one-byte island of that direction gets two, and the
+    // offsets after it are put back below.)
+    let mut stand_in = String::with_capacity(text.len() + top.len());
     let mut cursor = 0;
+    let mut longer: Vec<usize> = Vec::new();
     for island in &top {
         stand_in.push_str(&text[cursor..island.range.start]);
-        stand_in.push_str(&placeholder(island.range.len(), island.rtl));
+        let word = placeholder(island.range.len(), island.rtl);
+        if word.len() > island.range.len() {
+            longer.push(stand_in.len());
+        }
+        stand_in.push_str(&word);
         cursor = island.range.end;
     }
     stand_in.push_str(&text[cursor..]);
-    let outer = isolate_line_framed(&stand_in, rtl, !inside);
+    let mut outer = isolate_line_framed(&stand_in, rtl, !inside);
+    if !longer.is_empty() {
+        for insert in &mut outer.inserts {
+            insert.0 -= longer.iter().filter(|&&start| start < insert.0).count();
+        }
+    }
 
     let mut out = String::with_capacity(outer.text.len() + top.len() * 6);
     let mut inserts: Vec<(usize, usize, usize)> = Vec::new();
@@ -1079,11 +1188,13 @@ fn island_has_controls(text: &str, range: &Range<usize>) -> bool {
     matches!(before, Some(LRI | RLI | FSI))
 }
 
-/// A word of `len` bytes in direction `rtl` (Arabic letters of 2 and 3 bytes, or Latin letters).
+/// A word of `len` bytes in direction `rtl` (Arabic letters of 2 and 3 bytes, so at least two,
+/// or Latin letters).
 fn placeholder(len: usize, rtl: bool) -> String {
-    if !rtl || len < 2 {
+    if !rtl || len == 0 {
         return "x".repeat(len);
     }
+    let len = len.max(2);
     let threes = len % 2;
     let mut s = "\u{FE8F}".repeat(threes);
     s.push_str(&"ب".repeat((len - 3 * threes) / 2));
@@ -1293,6 +1404,35 @@ pub fn inferred_islands(text: &str, rtl: bool, memory: Option<&PhraseMemory>) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overrides_in_a_message_cannot_disguise_it() {
+        for (text, rtl) in [
+            ("see \u{202E}gpj.exe", false),
+            ("photo_\u{202E}gpj.exe", false),
+            ("open \u{202E}moc.live//:sptth\u{202C} now", false),
+            ("ملف \u{202E}gpj.exe\u{202C} جديد", true),
+            ("\u{202B}hello, world\u{202C}", false),
+        ] {
+            let bare: String = text.chars().filter(|&c| !is_override(c)).collect();
+            let visible = |t: &str| {
+                let order = screen_order(t, rtl, &[], None);
+                let mut v: Vec<(usize, char)> =
+                    t.char_indices().filter(|&(_, c)| !is_override(c)).map(|(i, c)| (order[&i], c)).collect();
+                v.sort_unstable();
+                v.into_iter().map(|x| x.1).collect::<String>()
+            };
+            assert_eq!(visible(text), visible(&bare), "{text:?}");
+            // Nothing the sender wrote reaches the text engine, and offsets map back.
+            let shown = display_line_with(text, rtl, &[], None);
+            assert_eq!(shown.text.matches("gpj.exe").count(), text.matches("gpj.exe").count());
+            assert!(!shown.is_plain() || !shown.text.contains(is_override));
+            for (i, _) in text.char_indices() {
+                assert_eq!(shown.to_logical(shown.to_display(i)), i);
+            }
+        }
+        assert_eq!(without_overrides("photo_\u{202E}gpj.exe"), "photo_gpj.exe");
+    }
+
     #[test]
     fn symbols_follow_the_chosen_word_edge_without_reordering_survivors() {
         let mut fixed = 0;

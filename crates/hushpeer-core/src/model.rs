@@ -1,6 +1,7 @@
 //! Compact 24-byte message model, Direct & Group conversations, and ChatStore.
 
 use crate::arena::{TextArena, TextSpan};
+use crate::bidi_labels::{embed_name, label};
 use crate::virtual_index::{PrefixHeightIndex, date_day_bucket};
 use std::collections::BTreeMap;
 
@@ -976,17 +977,23 @@ pub enum AttachmentData {
 }
 
 fn clean_field(s: &str) -> String {
-    s.replace(['|', '\n', '\r'], " ")
+    crate::bidi_islands::without_overrides(s).replace(['|', '\n', '\r'], " ")
 }
 
 impl AttachmentData {
     pub fn short_label(&self) -> String {
+        self.short_label_with(str::to_string)
+    }
+
+    /// [`Self::short_label`] with the file's name written by `name`.
+    pub fn short_label_with(&self, write_name: impl Fn(&str) -> String) -> String {
         match self {
-            Self::Photo { name, .. } => format!("📷 {name}"),
+            Self::Photo { name, .. } => format!("📷 {}", write_name(name)),
             Self::Video {
                 name, duration_sec, ..
             } => format!(
-                "🎬 {name} ({:01}:{:02})",
+                "🎬 {} ({:01}:{:02})",
+                write_name(name),
                 duration_sec / 60,
                 duration_sec % 60
             ),
@@ -1054,7 +1061,7 @@ impl AttachmentData {
         match parts.next()? {
             "IMG" => {
                 let path = parts.next()?.to_string();
-                let name = parts.next()?.to_string();
+                let name = crate::bidi_islands::without_overrides(parts.next()?);
                 let size_label = parts.next().unwrap_or("Photo").to_string();
                 Some((
                     Self::Photo {
@@ -1067,7 +1074,7 @@ impl AttachmentData {
             }
             "VID" => {
                 let path = parts.next()?.to_string();
-                let name = parts.next()?.to_string();
+                let name = crate::bidi_islands::without_overrides(parts.next()?);
                 let size_label = parts.next().unwrap_or("Video").to_string();
                 let duration_sec = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(18);
                 Some((
@@ -1822,9 +1829,9 @@ impl ChatStore {
             (conv.is_blocked, conv.title.clone())
         };
         let note = if now_blocked {
-            format!("You blocked {title}")
+            label(&format!("You blocked {}", embed_name(&title)))
         } else {
-            format!("You unblocked {title}")
+            label(&format!("You unblocked {}", embed_name(&title)))
         };
         let mid = self.append_message(
             conv_id,
@@ -2364,7 +2371,7 @@ impl ChatStore {
         self.append_message(
             cid,
             self.me,
-            &format!("Created group \"{clean_title}\""),
+            &label(&format!("Created group \"{}\"", embed_name(clean_title))),
             MsgKind::SystemEvent,
             None,
             DeliveryState::Read,
@@ -2398,7 +2405,7 @@ impl ChatStore {
         self.append_message(
             conv_id,
             self.me,
-            &format!("{clean} joined the group"),
+            &label(&format!("{} joined the group", embed_name(clean))),
             MsgKind::SystemEvent,
             None,
             DeliveryState::Read,
@@ -2439,14 +2446,14 @@ impl ChatStore {
         let count = added_names.len();
         if count > 0 {
             let text = match count {
-                1 => format!("You added {} to the group", added_names[0]),
-                2 => format!("You added {} and {} to the group", added_names[0], added_names[1]),
-                n => format!("You added {} and {} others to the group", added_names[0], n - 1),
+                1 => format!("You added {} to the group", embed_name(&added_names[0])),
+                2 => format!("You added {} and {} to the group", embed_name(&added_names[0]), embed_name(&added_names[1])),
+                n => format!("You added {} and {} others to the group", embed_name(&added_names[0]), n - 1),
             };
             self.append_message(
                 conv_id,
                 self.me,
-                &text,
+                &label(&text),
                 MsgKind::SystemEvent,
                 None,
                 DeliveryState::Read,
@@ -2634,15 +2641,7 @@ impl MessageReadReceipts {
     }
 }
 
+/// The letters of a name's avatar ([`crate::bidi_labels::initials`]).
 pub fn make_initials(name: &str) -> String {
-    let mut out = String::new();
-    for part in name.split_whitespace().take(2) {
-        if let Some(ch) = part.chars().next() {
-            out.push(ch.to_ascii_uppercase());
-        }
-    }
-    if out.is_empty() {
-        out.push('?');
-    }
-    out
+    crate::bidi_labels::initials(name)
 }

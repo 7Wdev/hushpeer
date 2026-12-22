@@ -1925,23 +1925,56 @@ pub struct Revocation {
 /// `keys` is the AIK, unlocked with the command's own passphrase (§3.2 step 1, §3.5). Revoking
 /// this device itself is the "leave" path of §3.4 (crypto-erase), not this function.
 ///
-/// *Provisional, for orch:* the new set's `mbox_keys` are the keys of the active (`state` 2)
-/// mailboxes in slot order; asked mailboxes (`state` 1) get a new key too and are asked again,
-/// their key going into the set only after `accept` (§5.2).
+/// This is [`revocation_base`], the signature ([`crate::manifest::revoke_device`]) and
+/// [`commit_revocation`] in a row. `hp-node` runs the signature off its engine thread (§3.2: the
+/// AIK's SLH-DSA signature is most of a revocation's time) and the other two on it.
 pub fn revoke_device(store: &mut Store, account: &Account, keys: &AccountKeys, device_id: &[u8; DEVICE_ID_LEN], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Revocation> {
-    if device_id == &account.device.device_id {
-        return Err(IdentityError::InvalidInput("revoking this device is the leave path"));
-    }
     if keys.account_id != account.account_id {
         return Err(IdentityError::WrongAccountId);
     }
-    let (cur, _) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
+    let (cur, base) = revocation_base(store, account, device_id)?;
+    // step 2: the manifest (TooManyRevoked at the 33rd)
+    let manifest = crate::manifest::revoke_device(&keys.aik, &cur, device_id, secs(now_ms), rng)?;
+    commit_revocation(store, account, device_id, &base, &manifest, now_ms, rng)
+}
+
+/// The first part of a revocation (M5a §3.2), before its signature: the current own manifest
+/// that the revoking one is made from, and the hash of its stored bytes, which
+/// [`commit_revocation`] checks again. Refuses this device itself (the "leave" path of §3.4) and a
+/// device that is not in the manifest.
+pub fn revocation_base(store: &Store, account: &Account, device_id: &[u8; DEVICE_ID_LEN]) -> Result<(Manifest, [u8; 32])> {
+    if device_id == &account.device.device_id {
+        return Err(IdentityError::InvalidInput("revoking this device is the leave path"));
+    }
+    let (cur, bytes) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
     if !cur.devices.iter().any(|d| &d.device_id == device_id) {
         return Err(IdentityError::InvalidInput("not a device of this account"));
     }
-    // step 2: the manifest (TooManyRevoked at the 33rd)
-    let manifest = crate::manifest::revoke_device(&keys.aik, &cur, device_id, secs(now_ms), rng)?;
-    let version = Manifest::decode(&manifest)?.version;
+    Ok((cur, hash(&bytes)))
+}
+
+/// The rest of a revocation (M5a §3.2 steps 2 to 5) in one transaction, with `manifest` the
+/// revoking manifest signed from the own manifest whose stored bytes hash to `base`
+/// ([`revocation_base`]). `manifest` must verify as this account's, be newer than the stored one,
+/// drop `device_id` and list it as revoked, and keep every other device; if the stored manifest
+/// changed meanwhile (an own device's newer one arrived) nothing is changed and the error is
+/// `StaleVersion` (the revocation has to be made again from the new manifest).
+///
+/// *Provisional, for orch:* the new set's `mbox_keys` are the keys of the active (`state` 2)
+/// mailboxes in slot order; asked mailboxes (`state` 1) get a new key too and are asked again,
+/// their key going into the set only after `accept` (§5.2).
+pub fn commit_revocation(store: &mut Store, account: &Account, device_id: &[u8; DEVICE_ID_LEN], base: &[u8; 32], manifest: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Revocation> {
+    let (cur, bytes) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
+    if hash(&bytes) != *base {
+        return Err(IdentityError::StaleVersion { stored: cur.version });
+    }
+    let new = verify_manifest(manifest, Some(&account.account_id))?;
+    let kept = |m: &Manifest| m.devices.iter().map(|d| d.device_id).filter(|d| d != device_id).collect::<Vec<_>>();
+    if new.version <= cur.version || new.devices.iter().any(|d| &d.device_id == device_id) || !new.revoked.contains(device_id) || kept(&new) != kept(&cur) {
+        return Err(IdentityError::InvalidInput("not a revocation of this device"));
+    }
+    let manifest = manifest.to_vec();
+    let version = new.version;
     let mhash = hash(&manifest);
 
     // step 3: the address key set, rotated at once, with new keys for every mailbox

@@ -7,6 +7,7 @@
 use crate::app::{ActiveVoiceCall, HushpeerApp};
 use crate::avatar::render_tonal_avatar;
 use crate::frame_pace;
+use hushpeer_core::bidi_labels::embed_name;
 use gpui::{prelude::*, *};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::icons::Symbol;
@@ -70,22 +71,22 @@ pub fn render_minimized_call_bar(
         if call.is_group {
             format!(
                 "Group video · {} ({}) · {}",
-                call.title,
+                embed_name(&call.title),
                 call.participants.len(),
                 timer
             )
         } else {
-            format!("Video call · {} · {}", call.title, timer)
+            format!("Video call · {} · {}", embed_name(&call.title), timer)
         }
     } else if call.is_group {
         format!(
             "Group voice · {} ({}) · {}",
-            call.title,
+            embed_name(&call.title),
             call.participants.len(),
             timer
         )
     } else {
-        format!("Voice call · {} · {}", call.title, timer)
+        format!("Voice call · {} · {}", embed_name(&call.title), timer)
     };
     let call_icon = if call.is_video {
         Symbol::VIDEOCAM
@@ -186,7 +187,7 @@ pub fn render_minimized_call_bar(
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(fg)
-                                    .child(label),
+                                    .child(crate::render_label(&label)),
                             ),
                     )
                     .child(
@@ -618,7 +619,8 @@ fn render_private_call_body(call: &ActiveVoiceCall, timer: &str) -> AnyElement {
                         .text_size(px(24.0))
                         .font_weight(FontWeight::EXTRA_BOLD)
                         .text_color(color(ColorRole::ON_SURFACE))
-                        .child(call.title.clone()),
+                        .text_center()
+                        .child(crate::render_name(&call.title)),
                 )
                 .child(
                     div()
@@ -683,7 +685,8 @@ fn render_group_call_body(call: &ActiveVoiceCall, timer: &str) -> AnyElement {
                         .text_size(px(21.5))
                         .font_weight(FontWeight::EXTRA_BOLD)
                         .text_color(color(ColorRole::ON_SURFACE))
-                        .child(call.title.clone()),
+                        .text_center()
+                        .child(crate::render_name(&call.title)),
                 )
                 .child(
                     div()
@@ -774,7 +777,7 @@ fn render_group_call_body(call: &ActiveVoiceCall, timer: &str) -> AnyElement {
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(color(ColorRole::ON_SURFACE))
-                                .child(p.name.clone()),
+                                .child(crate::render_name(&p.name)),
                         )
                         .child(
                             div()
@@ -912,7 +915,8 @@ fn render_private_video_body(call: &ActiveVoiceCall, timer: &str) -> AnyElement 
                                 .text_size(px(21.0))
                                 .font_weight(FontWeight::EXTRA_BOLD)
                                 .text_color(color(ColorRole::ON_SURFACE))
-                                .child(call.title.clone()),
+                                .text_center()
+                                .child(crate::render_name(&call.title)),
                         )
                         .child(
                             div()
@@ -1024,7 +1028,8 @@ fn render_group_video_body(call: &ActiveVoiceCall, timer: &str) -> AnyElement {
                         .text_size(px(20.5))
                         .font_weight(FontWeight::EXTRA_BOLD)
                         .text_color(color(ColorRole::ON_SURFACE))
-                        .child(call.title.clone()),
+                        .text_center()
+                        .child(crate::render_name(&call.title)),
                 )
                 .child(
                     div()
@@ -1108,7 +1113,7 @@ fn render_group_video_body(call: &ActiveVoiceCall, timer: &str) -> AnyElement {
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(gpui::white())
-                                        .child(p.name.clone()),
+                                        .child(crate::render_name(&p.name)),
                                 )
                                 .when(p.muted, |d| {
                                     d.child(

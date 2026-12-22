@@ -62,8 +62,16 @@ fn invite_tag() -> [u8; 8] {
     }
 }
 
+/// E's own device in the manifest vector (the first one it lists).
+fn e_id() -> [u8; 16] {
+    match vector("devrec_own_manifest") {
+        StateItem::OwnManifest(m) => m.devices[0].device_id,
+        _ => unreachable!(),
+    }
+}
+
 fn own() -> Vec<StateItem> {
-    vec![vector("devrec_root_seed"), vector("devrec_own_manifest"), vector("devrec_own_prekey"), vector("devrec_own_aks")]
+    vec![vector("devrec_root_seed"), vector("devrec_own_manifest"), StateItem::LinkedBy(e_id()), vector("devrec_own_prekey"), vector("devrec_own_aks")]
 }
 
 /// A full account: own part, two contacts (one with every record), a block, an invite with
@@ -184,6 +192,25 @@ fn the_writer_refuses_what_the_reader_would() {
     assert!(w.push(&contact(manifest_account())).is_err(), "contacts before blocks");
     let w = StateWriter::new();
     assert!(w.finish().is_err(), "no own part, no End");
+    let mut w = StateWriter::new();
+    w.push(&vector("devrec_root_seed")).unwrap();
+    w.push(&vector("devrec_own_manifest")).unwrap();
+    assert!(w.push(&vector("devrec_own_prekey")).is_err(), "LinkedBy right after the manifest");
+    let mut w = StateWriter::new();
+    w.push(&vector("devrec_root_seed")).unwrap();
+    w.push(&vector("devrec_own_manifest")).unwrap();
+    assert!(w.push(&StateItem::LinkedBy([0x42; 16])).is_err(), "a device of the manifest");
+}
+
+/// LinkedBy's body is 16 bytes, not zero: a 15 or 17 byte body or a zero one is refused where it
+/// stands, and the reader stays failed (M5a §7.3, orch, issue #1, 7925413089).
+#[test]
+fn the_reader_refuses_a_bad_linked_by_body() {
+    for body in [vec![0xB2; 15], vec![0xB2; 17], vec![0; 16], vec![]] {
+        let mut recs = with_end(&own());
+        recs[2] = Record { kind: hp_wire::devlink::state_kind::LINKED_BY, body: Zeroizing::new(body.clone()) };
+        assert_eq!(read(&recs), Some(2), "{} bytes", body.len());
+    }
 }
 
 #[test]
@@ -199,8 +226,31 @@ fn the_reader_refuses_order_and_group_breaks() {
     no_aks.pop();
     cases.push(("no own AKS", no_aks));
     let mut prekey_first = own();
-    prekey_first.swap(1, 2);
+    prekey_first.swap(1, 3);
     cases.push(("own prekey before the manifest", prekey_first));
+    // LinkedBy (kind 23): exactly once, the very next record after OwnManifest, a device of it
+    let mut v = own();
+    v.remove(2);
+    cases.push(("no LinkedBy", v));
+    let mut v = own();
+    v.insert(3, StateItem::LinkedBy(e_id()));
+    cases.push(("LinkedBy twice", v));
+    let mut v = own();
+    v.swap(2, 3);
+    cases.push(("LinkedBy after an own prekey", v));
+    let mut v = own();
+    v.swap(1, 2);
+    cases.push(("LinkedBy before the manifest", v));
+    let mut v = own();
+    let lb = v.remove(2);
+    v.push(lb);
+    cases.push(("LinkedBy at the end", v));
+    let mut v = own();
+    v[2] = StateItem::LinkedBy([0x42; 16]);
+    cases.push(("LinkedBy of a device not in the manifest", v));
+    let mut v = own();
+    v.truncate(3);
+    cases.push(("the stream cut right after LinkedBy", v));
     let mut v = own();
     v.extend([vector("devrec_block"), contact(a)]);
     cases.push(("contact after a block", v));
@@ -260,7 +310,7 @@ fn the_reader_checks_end() {
     let n = good.len();
     let mut wrong_count = raw(&own());
     wrong_count.push(StateItem::End { count: 3, hash: [0; 32] }.to_record().unwrap());
-    assert_eq!(read(&wrong_count), Some(4));
+    assert_eq!(read(&wrong_count), Some(5));
 
     // A flipped byte in any record before End breaks the hash.
     let mut flipped = write(&own());
