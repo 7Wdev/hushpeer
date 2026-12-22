@@ -760,6 +760,17 @@ impl Device {
         self.send_parsed(&me, c, Some(*device), now_ms, rng)
     }
 
+    /// M5a §4.5: one of the account's identity objects (`MANIFEST`, `PREKEY`, `ADDRESS_KEY_SET`)
+    /// to device `device` of `to_account` only, which had no session when the others got it.
+    /// Anything else is refused (`WrongConversation`); a device not known gets nothing.
+    pub fn send_identity_to(&mut self, to_account: &[u8; 32], device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        if !matches!(c.ctype, ctype::MANIFEST | ctype::PREKEY | ctype::ADDRESS_KEY_SET) {
+            return Err(SessionError::WrongConversation);
+        }
+        Content::parse(c)?;
+        self.send_parsed(to_account, c, Some(*device), now_ms, rng)
+    }
+
     /// Tests only: `send_content` without its `Content::parse` check, to put an object a sender
     /// refuses on the wire and test the receiver's checks.
     #[cfg(feature = "testkit")]
@@ -794,7 +805,8 @@ impl Device {
             .known
             .iter()
             .filter(|k| (&k.account == to_account || (k.account == me && !(control && !own_conv))) && k.device_id != self.device_id)
-            .filter(|k| only.is_none_or(|d| d == k.device_id))
+            // one device only: of the account it is sent to, since a contact can list any device id
+            .filter(|k| only.is_none_or(|d| d == k.device_id && &k.account == to_account))
             .map(|k| (k.account, k.device_id))
             .collect();
         recips.sort();
@@ -930,6 +942,23 @@ impl Device {
         let dm_for = |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: None, orig_device: None, forward: false, body };
         let mut ev = Vec::new();
         self.send_dms(&recips, content, &dm_for, now_ms, rng, &mut ev)?;
+        Ok(ev)
+    }
+
+    /// M5a §4.5: an own message of contact `conv_peer`'s conversation to own device `device`, which
+    /// had no session when it was sent: the copy it would have got then (`self_sync`, with
+    /// `conv_peer`, and no claim of another sender), so its id is the same. Only a message that
+    /// this device sent and the graph holds as given, and only to a current own other device.
+    pub fn copy_to_own(&mut self, device: &[u8; 16], conv_peer: &[u8; 32], content: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let (me, peer) = (self.account, *conv_peer);
+        let id = message_id(&me, &self.device_id, content);
+        let held = self.graphs.get(conv_peer).and_then(|g| g.nodes.get(&id)).is_some_and(|n| n.sender_account == me && n.sender_device == self.device_id && n.content == content);
+        if peer == me || !held || *device == self.device_id || !self.known.iter().any(|k| k.account == me && &k.device_id == device) {
+            return Err(SessionError::WrongConversation);
+        }
+        let dm_for = move |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: Some(peer), orig_device: None, forward: false, body };
+        let mut ev = Vec::new();
+        self.send_dms(&[(me, *device)], content, &dm_for, now_ms, rng, &mut ev)?;
         Ok(ev)
     }
 

@@ -1548,6 +1548,7 @@ pub(crate) fn drop_forwards(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Resu
         "DELETE FROM forward_watch WHERE account_id = ?1",
         "DELETE FROM forward_offer WHERE account_id = ?1",
         "DELETE FROM forward_out WHERE conv_account = ?1",
+        "DELETE FROM identity_due WHERE to_account = ?1",
         "DELETE FROM link_contact_device WHERE account_id = ?1",
     ] {
         tx.execute(t, [&account_id[..]])?;

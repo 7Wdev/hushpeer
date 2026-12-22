@@ -396,7 +396,7 @@ impl Engine {
                         }
                     }
                 }
-                DlOut::Publish { .. } => self.publish_link(now),
+                DlOut::Publish { prekey } => self.publish_link(&prekey, now),
                 DlOut::Ready(store, _) => {
                     match self.load(*store) {
                         Ok(()) => {
@@ -445,8 +445,8 @@ impl Engine {
 
     /// N, once its account is open (§2.5 step 6): a session with every own device (E first, over
     /// the device link as an ordinary route link) and every contact device, each by the M1b
-    /// setup with the stored prekey records. A device's later sends to N need this session: a
-    /// send to a device with no session is dropped (`NoSession`).
+    /// setup with the stored prekey records. What a device writes before its session with N is
+    /// there waits for it (`crate::forward::waiting`).
     ///
     /// Also at the first tick after a start that finds `link_setup_pending` (N stopped between the
     /// rename and the commit of these rows). A device that has a session is left alone.
@@ -492,10 +492,17 @@ impl Engine {
     /// records of every device it lists (N's included, stored in the same transaction) to every
     /// final contact and to the own other devices. A stop before its rows commit publishes again
     /// at the next start (`run_publish`).
-    fn publish_link(&mut self, now: u64) {
+    ///
+    /// The new device has this very manifest and these records from the link: it missed nothing, so
+    /// no mark is left for it (`identity_due`). `prekey` is its record.
+    fn publish_link(&mut self, prekey: &[u8], now: u64) {
         self.refresh_contacts();
         let Some(live) = self.live.as_mut() else { return };
         live.publish_manifest(now, &mut *self.plat.rng);
+        if let Ok(r) = hp_wire::PrekeyRecord::decode(prekey) {
+            let own = live.account.account_id;
+            live.id_missed.retain(|(a, d, _)| a != &own || d != &r.device_id);
+        }
         live.dirty = true;
         // the new device is an own device now: hp-net's list of devices has it (6b's repair)
         self.net_sync();
@@ -1220,6 +1227,10 @@ mod revoke_race_tests {
         let n = x.added().expect("the commit point");
         let r = x.r;
         assert!(x.lists(&n) && x.lists(&r), "control: linked, not removed yet");
+        // E has a session with neither: the third device missed the new manifest, the new one
+        // got it with its link
+        let marks = crate::forward::identity_due(x.eng.live.as_ref().unwrap().store.conn(), &|_, _| true).unwrap();
+        assert_eq!(marks, vec![(x.own, r, hp_wire::session::ctype::MANIFEST), (x.own, r, hp_wire::session::ctype::PREKEY)]);
         let linked = x.manifest();
         x.signed();
         x.ticks();

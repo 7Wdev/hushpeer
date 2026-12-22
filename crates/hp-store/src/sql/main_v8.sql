@@ -119,13 +119,21 @@ CREATE TABLE forward_offer (         -- ids got from a contact after its ack, no
   received_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (new_device, account_id, message_id));
 CREATE TABLE forward_out (           -- a content object still to go: kind 1 a forward to an own device (rule A),
-  kind INTEGER NOT NULL CHECK (kind IN (1, 2)),   -- 2 a re-send to a contact's remaining device (rule B)
+                                     -- 2 an own message to a contact's device (a re-send of rule B, or one sent while
+                                     -- there was no session with it), 3 an own message to an own device, the same
+  kind INTEGER NOT NULL CHECK (kind IN (1, 2, 3)),
   to_account BLOB NOT NULL CHECK (length(to_account) = 32),
   to_device BLOB NOT NULL CHECK (length(to_device) = 16),
   conv_account BLOB NOT NULL CHECK (length(conv_account) = 32),   -- the contact whose conversation holds it
   message_id BLOB NOT NULL CHECK (length(message_id) = 8),
   until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (kind, to_account, to_device, message_id));
+CREATE TABLE identity_due (          -- a device that had no session when one of this account's identity objects was
+                                     -- sent: it gets the current one once there is a session, never the one of then
+  to_account BLOB NOT NULL CHECK (length(to_account) = 32),
+  to_device BLOB NOT NULL CHECK (length(to_device) = 16),
+  what INTEGER NOT NULL CHECK (what IN (16, 17, 18)),   -- the content type: MANIFEST, PREKEY, ADDRESS_KEY_SET
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (to_account, to_device, what));
 CREATE TABLE link_contact_device (   -- a new device: contact devices of the manifests it got with its link, dropped since
   account_id BLOB NOT NULL CHECK (length(account_id) = 32),
   device_id BLOB NOT NULL CHECK (length(device_id) = 16),

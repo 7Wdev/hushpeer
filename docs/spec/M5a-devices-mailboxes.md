@@ -530,6 +530,14 @@ The messages that a contact sends only to the existing device while a new one is
 
 **Rule B, on a contact.** When a contact's newer manifest drops devices, this device sends its own messages in that conversation again, unchanged (same content object, same id), to each device of the new manifest: those within `BUNDLE_MAX_LIFETIME_MAILBOX` that no device of that account acknowledged (no routing ack, `message.acked`; no Delivered receipt), the newest `RULE_B_RESEND_MAX` (500), and only to a device with no outbox row for it still waiting. A message edited since is skipped, since its stored object is no longer the one sent and its id comes from its first content (`graph.rs`); its `EDIT`, an ordinary message of its own, still goes, and the new device shows it in the edited message's place (below). So does an edit replaced by a later one: only the edit in force goes. The re-sent rows name the message, so their routing ack marks it acknowledged. Receivers drop duplicates by id. No own device gets a copy, and nothing is new on the wire.
 
+**A send to a listed device with no session waits** (the stand-in, 7945506131; orch, 2026-12-22). A device that a stored manifest lists may have no session with this one yet: an own device just linked, a contact's new device, one whose prekey record is not here. What this device sends meanwhile was dropped for it (`NoSession`), and nothing brought it later. Nothing changes on the wire.
+- **Messages and receipts** (`TEXT`, `REPLY`, `TEXT_PREVIEW`, `REACTION`, `EDIT`, `DELETE`, `DISAPPEARING`, `DELIVERED`, `READ`): the id goes into `forward_out` for each such device, in the commit that stores the message, and the message goes once the session is there: to a contact's device as rule B's re-sends do (kind 2), to an own device as the copy it would have got (kind 3: `self_sync` with `conv_peer`, no `forward` and no `resend` flag, `Device::copy_to_own`). Same id, same content. If that commit fails, the message is stored and sent nowhere and does not wait either.
+- **Order:** they leave in the order they were written, so a reaction, an edit or a delete comes after its message. Only ids are stored; the text is read when the message goes, so one deleted, expired or edited meanwhile does not go, and its `DELETE` or `EDIT` does.
+- **Bounds**, as rule B's: the newest `RULE_B_RESEND_MAX` for each device, for `BUNDLE_MAX_LIFETIME_MAILBOX`. The rows go when the device leaves its account's manifest and when the contact is removed or blocked.
+- **The identity objects** (`MANIFEST`, `PREKEY`, `ADDRESS_KEY_SET`) leave a mark instead (`identity_due`: account, device, which of the three), so at most three for a device. Once there is a session the device gets the **current** one, never the one of then: first the manifest, then the prekey records of the own devices (not its own), then the key set, then the waiting messages. It goes as the message the account's other devices got when this device sent them that very object, else as a new one, whose ack rule A then waits for. A mark is set only for an own device or for a contact that is neither provisional nor blocked, and only for a device in the stored manifest. The device that a link has just added gets none: it has the manifest and the records from the link.
+- **The own address key set** never goes to an own device this way: it travels as `AksUpdate` (§4.3). *Open: nothing makes that op yet (the op kinds' step).*
+- **R1** (§3.2): while a revocation's manifest has not had its commit, nothing of this goes.
+
 **No text goes out, or stays, after its message** (HLD §6.5; orch, 2026-12-22). An `EDIT` is a message with a row of its own, and that row held the edited text after the message it edited was deleted or had disappeared. Now an edit's row keeps its text only while that edit is in force, or while it waits for its message.
 - **When a message is deleted for everyone or expires,** the row of every edit of it, whoever sent it, gets the marker (the content object of a `DELETE` naming the row's own id, as a deleted message's row has; the row keeps its id, `sent_ms` and parents), and a held copy goes from `pending_edit`.
 - **When an edit is applied,** the earlier edits of that message get the marker. The edit in force keeps its text: a device that lacks it may still need it.
@@ -1137,10 +1145,13 @@ CREATE TABLE forward_day (id INTEGER PRIMARY KEY CHECK (id = 1),   -- B7: the up
   last_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE forward_offer (new_device BLOB NOT NULL, account_id BLOB NOT NULL, message_id BLOB NOT NULL,
   received_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (new_device, account_id, message_id));
-CREATE TABLE forward_out (           -- kind 1 a forward to an own device, 2 a re-send to a contact device
-  kind INTEGER NOT NULL CHECK (kind IN (1, 2)), to_account BLOB NOT NULL, to_device BLOB NOT NULL,
+CREATE TABLE forward_out (           -- kind 1 a forward to an own device, 2 an own message to a contact device, 3 one to an own device
+  kind INTEGER NOT NULL CHECK (kind IN (1, 2, 3)), to_account BLOB NOT NULL, to_device BLOB NOT NULL,
   conv_account BLOB NOT NULL, message_id BLOB NOT NULL, until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (kind, to_account, to_device, message_id));
+CREATE TABLE identity_due (          -- a device that had no session when an identity object was sent gets the current one later
+  to_account BLOB NOT NULL, to_device BLOB NOT NULL, what INTEGER NOT NULL CHECK (what IN (16, 17, 18)),   -- the content type
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (to_account, to_device, what));
 CREATE TABLE link_contact_device (account_id BLOB NOT NULL, device_id BLOB NOT NULL, until_ms INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
 ALTER TABLE message ADD COLUMN acked INTEGER NOT NULL DEFAULT 0;   -- a routing ack from a device of the conversation's account
