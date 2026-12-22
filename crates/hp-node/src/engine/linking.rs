@@ -242,9 +242,9 @@ impl Engine {
     /// given to the router); link ups and downs go on to the router too.
     pub(super) fn devlink_link_event(&mut self, e: &LinkEvent, now: u64) -> bool {
         match e {
-            LinkEvent::Up { id, .. } => {
+            LinkEvent::Up { id, kind, dialed, .. } => {
                 let outs = match self.linking.n.as_mut() {
-                    Some(n) => n.on_link_up(*id, now, &mut *self.plat.rng),
+                    Some(n) => n.on_link_up(*id, may_be_e(*kind, *dialed), now, &mut *self.plat.rng),
                     None => Vec::new(),
                 };
                 self.dl_outs(outs, now);
@@ -329,7 +329,11 @@ impl Engine {
                     let Some(live) = self.live.as_mut() else { continue };
                     match live.store.transaction(|tx, _| Snapshot::take(tx)) {
                         Ok(snap) => queue.extend(self.linking.e.on_snapshot(copy, snap, &mut live.store, now)),
-                        Err(e) => trace(format_args!("devlink: snapshot failed: {e:?}")),
+                        Err(e) => {
+                            // the new device waits for E's first message after `Stored`
+                            trace(format_args!("devlink: snapshot failed: {e:?}"));
+                            queue.extend(self.linking.e.on_snapshot_failed(copy, &mut live.store, now));
+                        }
                     }
                 }
                 DlOut::Publish { .. } => self.publish_link(now),
@@ -437,9 +441,22 @@ impl Engine {
     }
 }
 
+/// Whether a link that came up may be the one N opened to E: the code's hints are LAN addresses
+/// that N dials itself.
+fn may_be_e(kind: hp_link::LinkKind, dialed: bool) -> bool {
+    dialed && kind == hp_link::LinkKind::Lan
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn n_takes_only_a_lan_link_it_dialed_for_e() {
+        assert!(may_be_e(hp_link::LinkKind::Lan, true));
+        assert!(!may_be_e(hp_link::LinkKind::Lan, false), "another device opened it");
+        assert!(!may_be_e(hp_link::LinkKind::Internet, true) && !may_be_e(hp_link::LinkKind::PeerRelay, true), "a contact's or an anchor's");
+    }
     use crate::devlink::tests::Pair;
 
     /// The stand-in's point 4: before an account exists, only `CHANNEL_DEVLINK` gets anywhere; a

@@ -397,6 +397,8 @@ struct ECopy {
     offered: bool,
     /// The copy is over (final ack, window passed, or a bad message): no more resumes.
     over: bool,
+    /// The snapshot failed: the copy ends with nothing in it, and E's user is told so.
+    failed: bool,
     conversations: u32,
 }
 
@@ -834,6 +836,7 @@ impl ELink {
             confirmed: false,
             offered: false,
             over: false,
+            failed: false,
             conversations: 0,
         };
         if p.copy_history {
@@ -858,6 +861,18 @@ impl ELink {
         c.conversations = snapshot.plan.len() as u32;
         c.sender = Some(HistorySender::with_txn(&snapshot.plan, self.txn_records));
         c.snapshot = Some(snapshot);
+        self.pump(i, store, now, &mut out);
+        out
+    }
+
+    /// The snapshot could not be taken: the copy is empty. `HistoryEnd(0)` goes at once, so N is
+    /// confirmed instead of waiting for E and giving up (6c, point 4a).
+    pub fn on_snapshot_failed(&mut self, copy: u64, store: &mut Store, now: u64) -> Vec<DlOut> {
+        let mut out = Vec::new();
+        let Some(i) = self.copies.iter().position(|c| c.id == copy) else { return out };
+        let c = &mut self.copies[i];
+        c.failed = true;
+        c.sender = Some(HistorySender::with_txn(&[], self.txn_records));
         self.pump(i, store, now, &mut out);
         out
     }
@@ -958,7 +973,7 @@ impl ELink {
                         }
                         c.sess = None;
                         c.link = None;
-                        out.push(ev(DlEvent::HistoryCopied { conversations: c.conversations, complete: true }));
+                        out.push(ev(DlEvent::HistoryCopied { conversations: c.conversations, complete: !c.failed }));
                         return;
                     }
                     Some(Ok(Acked::Continue)) => {}
@@ -1277,9 +1292,16 @@ impl NLink {
         self.fail(Failure::Aborted(reason), out);
     }
 
-    /// A link came up. While dialing, it is E's (a node without an account dials nothing else).
-    pub fn on_link_up(&mut self, link: LinkId, now: u64, rng: &mut dyn CryptoRng) -> Vec<DlOut> {
+    /// A link came up. `dialed`: N opened it itself, over the LAN, as it dials the code's hints. Any
+    /// other link gets nothing. Before an account that keeps the code's proof in `Hello` from a
+    /// device that opened a link to N. After it, when N dials E again to resume, the node also has
+    /// links to others (its relays, its contacts): a `ResumeHello` on one of them would wait there
+    /// for `LINK_TRANSFER_IDLE`.
+    pub fn on_link_up(&mut self, link: LinkId, dialed: bool, now: u64, rng: &mut dyn CryptoRng) -> Vec<DlOut> {
         let mut out = Vec::new();
+        if !dialed {
+            return out;
+        }
         match self.stage {
             NStage::Dialing { .. } if self.link.is_none() => {
                 let Some(code) = self.code.as_ref() else { return out };

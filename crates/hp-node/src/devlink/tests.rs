@@ -67,6 +67,8 @@ pub(crate) struct Pair {
     cut: Cut,
     /// E restarts (a fresh driver, nothing in memory) when the cut takes the link down.
     restart_e: bool,
+    /// E's snapshot fails.
+    no_snapshot: bool,
     /// N cannot reach E again after the cut.
     gone_after_cut: bool,
     /// A wrong clock at the drop: E's and N's time then, ahead by this much.
@@ -137,6 +139,7 @@ impl Pair {
             nodes: 0,
             cut: Cut::None,
             restart_e: false,
+            no_snapshot: false,
             gone_after_cut: false,
             e_skew: 0,
             n_skew: 0,
@@ -157,6 +160,10 @@ impl Pair {
                     }
                 }
                 DlOut::Event(e) => self.e_ev.push(e),
+                DlOut::WantSnapshot { copy } if self.no_snapshot => {
+                    let more = self.e.on_snapshot_failed(copy, &mut self.es, self.now);
+                    self.on_e_out(more);
+                }
                 DlOut::WantSnapshot { copy } => {
                     let snap = self.es.transaction(|tx, _| Snapshot::take(tx)).unwrap();
                     let more = self.e.on_snapshot(copy, snap, &mut self.es, self.now);
@@ -193,7 +200,7 @@ impl Pair {
         let (el, nl) = (self.next_id, self.next_id + 100);
         self.next_id += 1;
         self.up = Some((el, nl));
-        let out = self.n.on_link_up(nl, self.now, &mut self.rng);
+        let out = self.n.on_link_up(nl, true, self.now, &mut self.rng);
         self.on_n_out(out);
     }
 
@@ -746,4 +753,49 @@ fn an_error_at_the_commit_point_stores_nothing_and_aborts() {
     let aborted = DlEvent::Failed(Failure::Aborted(AbortReason::Internal));
     assert!(p.e_ev.contains(&aborted) && p.n_ev.contains(&aborted), "E {:?} N {:?}", p.e_ev, p.n_ev);
     assert!(!p.ndir.exists() && creating(&p.ndir) == 0, "nothing is left on N");
+}
+
+/// 6c, point 4a: E's snapshot fails after the commit point. E still ends the link: `HistoryEnd(0)`,
+/// so N is confirmed, renamed and linked. E's user is told that the history was not copied.
+#[test]
+fn a_failed_snapshot_still_ends_the_link() {
+    let mut p = Pair::new(5, 10, HISTORY_TXN_RECORDS);
+    p.no_snapshot = true;
+    p.confirm(true);
+    assert!(p.n_ev.contains(&DlEvent::Linked), "N waits for a confirmation: {:?}", p.n_ev);
+    assert_eq!(p.n_messages(), 0);
+    assert!(p.e_ev.iter().any(|e| matches!(e, DlEvent::LinkDone { .. })));
+    assert!(p.e_ev.contains(&DlEvent::HistoryCopied { conversations: 0, complete: false }), "{:?}", p.e_ev);
+    p.wait(ms(HISTORY_RESUME) + 2_000);
+    assert!(!p.e_ev.iter().any(|e| matches!(e, DlEvent::OfferRemove { .. })));
+    assert!(!p.n.active());
+}
+
+/// 6c, point 4b: N shows its proof only on a link it dialed itself. One that another device on the
+/// network opened to it gets nothing, and N still waits for its own dial.
+#[test]
+fn n_says_hello_only_on_a_link_it_dialed() {
+    let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+    let out = p.n.on_link_up(900, false, p.now, &mut p.rng);
+    assert!(out.is_empty(), "nothing on a link someone else opened: {out:?}");
+    assert_eq!(p.n.link(), None);
+    p.confirm(true);
+    assert!(p.n_ev.contains(&DlEvent::Linked), "{:?}", p.n_ev);
+    assert_eq!(p.n_messages(), 1);
+}
+
+/// The same after a drop: N resumes only on a link it dialed.
+#[test]
+fn n_resumes_only_on_a_link_it_dialed() {
+    let mut p = Pair::new(400, 2_000, 50);
+    p.cut = Cut::AfterHistory(4);
+    p.gone_after_cut = true;
+    p.confirm(true);
+    let out = p.n.on_link_up(900, false, p.now, &mut p.rng);
+    assert!(out.is_empty(), "{out:?}");
+    // its own next dial
+    p.reachable = true;
+    p.wait(HINT_DIAL_MS + 1_000);
+    assert!(p.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, .. })), "{:?}", p.n_ev);
+    assert_eq!(p.n_messages(), 400);
 }
