@@ -10,8 +10,7 @@
 //!   letter) and the 40 % word-ratio rule.
 
 use crate::bidi_intent::{
-    MODEL, Model, evidence, first_strong_baseline, paragraph_intent_with, tokenize,
-    word_ratio_baseline,
+    FEATURES, MODEL, Model, first_strong_baseline, mixed_features, paragraph_intent_with, word_ratio_baseline,
 };
 
 /// (message, right to left?)
@@ -194,16 +193,16 @@ const RTL_FILLERS: &[&str] = &[
 ];
 
 /// Deterministic pseudo-random numbers (xorshift).
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
-    fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
+    pub(crate) fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
         xs[(self.next() % xs.len() as u64) as usize]
     }
 }
@@ -298,23 +297,14 @@ fn intent_model_beats_baselines() {
     assert!(model > first && model > ratio);
 }
 
-#[test]
-#[ignore]
-fn train_quote_residual() {
-    // Distinct outer sentences and quote bodies from the evaluation corpus.
-    // Train only the new coefficient, including examples with mixed outer text.
-    let mut samples = Vec::new();
+/// Messages around quoted speech, straight and curly quotes and guillemets, from sentences and
+/// quotations that the quoted-speech evaluation does not contain.
+fn quoted_messages() -> Vec<(String, bool, f32)> {
+    let mut out = Vec::new();
     for (rtl, frames, bodies) in [
         (
             true,
-            &[
-                "אמרו {}",
-                "{} כך כתוב",
-                "قالت لي {}",
-                "تقول {} الآن",
-                "הודעה מ Dana {}",
-                "أرسل Sam لي {}",
-            ][..],
+            &["אמרו {}", "{} כך כתוב", "قالت لي {}", "تقول {} الآن", "הודעה מ Dana {}", "أرسل Sam لي {}"][..],
             &[
                 "this is the end of the road",
                 "we need to get back now",
@@ -324,110 +314,95 @@ fn train_quote_residual() {
         ),
         (
             false,
-            &[
-                "Remember {}",
-                "{} was his answer",
-                "Whisper {}",
-                "It says {} here",
-                "Ask רון about {}",
-                "I heard علي repeat {}",
-            ][..],
-            &[
-                "מה יש לעשות אם זה כבר נסגר",
-                "لم أكن أعرف أن هذا صحيح",
-                "הם באו אלינו ממש בזמן",
-                "كان من المفترض أن نعود معا",
-            ][..],
+            &["Remember {}", "{} was his answer", "Whisper {}", "It says {} here", "Ask רון about {}", "I heard علي repeat {}"][..],
+            &["מה יש לעשות אם זה כבר נסגר", "لم أكن أعرف أن هذا صحيح", "הם באו אלינו ממש בזמן", "كان من المفترض أن نعود معا"][..],
         ),
     ] {
         for frame in frames {
             for body in bodies {
                 for (open, close) in [("“", "”"), ("«", "»"), ("\"", "\"")] {
-                    let sentence = frame.replace("{}", &format!("{open}{body}{close}"));
-                    let tokens = crate::bidi_intent::word_tokens(&sentence);
                     for prior in [-0.6, 0.0, 0.6] {
-                        let f = evidence(&sentence, &tokens, prior).features;
-                        let base = MODEL.bias
-                            + MODEL
-                                .weights
-                                .iter()
-                                .zip(f.as_array())
-                                .map(|(w, x)| w * x)
-                                .sum::<f32>();
-                        samples.push((base, f.quote_frame, f32::from(rtl)));
+                        out.push((frame.replace("{}", &format!("{open}{body}{close}")), rtl, prior));
                     }
                 }
             }
         }
     }
-    // Convex logistic loss plus L2 penalty. Newton updates use the exact scalar Hessian.
-    let mut w = 0.0_f32;
-    for _ in 0..20 {
-        let regularizer = samples.len() as f32 * 0.001;
-        let (mut gradient, mut curvature) = (regularizer * w, regularizer);
-        for &(base, x, y) in &samples {
-            let p = 1.0 / (1.0 + (-(base + w * x)).exp());
-            gradient += (p - y) * x;
-            curvature += p * (1.0 - p) * x * x;
-        }
-        w -= (gradient / curvature).clamp(-2.0, 2.0);
-    }
-    println!(
-        "{} generated training observations; QUOTE_WEIGHT = {w:.4}",
-        samples.len()
-    );
+    out
 }
 
 #[test]
 #[ignore]
 fn train_intent_model() {
     // Mixed-direction samples only: uniform text never reaches the model.
-    let data: Vec<([f32; 10], f32)> = training_set()
-        .into_iter()
-        .filter_map(|(text, rtl, prior)| {
-            let tokens = tokenize(&text);
-            let ev = evidence(&text, &tokens, prior);
-            (ev.rtl_words > 0 && ev.ltr_words > 0)
-                .then(|| (ev.features.as_array(), if rtl { 1.0 } else { 0.0 }))
-        })
-        .collect();
-    let mut m = Model { bias: 0.0, weights: [0.0; 10] };
-    let (lr, l2, epochs) = (0.5_f32, 0.002_f32, 6000);
-    let n = data.len() as f32;
-    for _ in 0..epochs {
-        let mut gb = 0.0;
-        let mut gw = [0.0_f32; 10];
+    let mut messages = training_set();
+    messages.extend(crate::intent_training::messages(6000, 0x5EED_2026));
+    messages.extend(quoted_messages());
+    let vectors = |messages: &[(String, bool, f32)]| -> Vec<([f32; FEATURES], f32)> {
+        messages
+            .iter()
+            .filter_map(|(text, rtl, prior)| mixed_features(text, *prior).map(|f| (f.as_array(), f32::from(u8::from(*rtl)))))
+            .collect()
+    };
+    let data = vectors(&messages);
+    // Newton's method on the logistic loss with an L2 penalty (convex: one optimum).
+    let l2 = 0.003 * data.len() as f64;
+    const N: usize = FEATURES + 1;
+    let mut w = [0.0f64; N];
+    for _ in 0..30 {
+        let mut g = [0.0f64; N];
+        let mut h = [[0.0f64; N]; N];
         for (x, y) in &data {
-            let z = m.bias + m.weights.iter().zip(x).map(|(w, v)| w * v).sum::<f32>();
-            let p = 1.0 / (1.0 + (-z).exp());
-            let e = p - y;
-            gb += e;
-            for k in 0..10 {
-                gw[k] += e * x[k];
+            let row: [f64; N] = std::array::from_fn(|k| if k == FEATURES { 1.0 } else { f64::from(x[k]) });
+            let p = 1.0 / (1.0 + (-row.iter().zip(&w).map(|(a, b)| a * b).sum::<f64>()).exp());
+            for i in 0..N {
+                g[i] += (p - f64::from(*y)) * row[i];
+                for j in 0..N {
+                    h[i][j] += p * (1.0 - p) * row[i] * row[j];
+                }
             }
         }
-        m.bias -= lr * gb / n;
-        for k in 0..10 {
-            m.weights[k] -= lr * (gw[k] / n + l2 * m.weights[k]);
+        for i in 0..N {
+            // The bias is not penalised.
+            let penalty = if i == FEATURES { 1e-6 } else { l2 };
+            g[i] += penalty * w[i];
+            h[i][i] += penalty;
+        }
+        // Solve h · step = g by elimination.
+        for i in 0..N {
+            for j in i + 1..N {
+                let f = h[j][i] / h[i][i];
+                for k in i..N {
+                    h[j][k] -= f * h[i][k];
+                }
+                g[j] -= f * g[i];
+            }
+        }
+        for i in (0..N).rev() {
+            let known: f64 = (i + 1..N).map(|k| h[i][k] * g[k]).sum();
+            g[i] = (g[i] - known) / h[i][i];
+            w[i] -= g[i];
         }
     }
-    let train_acc = data
-        .iter()
-        .filter(|(x, y)| {
-            let z = m.bias + m.weights.iter().zip(x).map(|(w, v)| w * v).sum::<f32>();
-            (z >= 0.0) == (*y > 0.5)
-        })
-        .count() as f32
-        / n;
-    println!("{} mixed training samples, training accuracy {:.1} %", data.len(), train_acc * 100.0);
+    let m = Model { bias: w[FEATURES] as f32, weights: std::array::from_fn(|k| w[k] as f32) };
+    let fits = |data: &[([f32; FEATURES], f32)]| {
+        let right = data
+            .iter()
+            .filter(|(x, y)| (m.bias + m.weights.iter().zip(x).map(|(w, v)| w * v).sum::<f32>() >= 0.0) == (*y > 0.5))
+            .count();
+        100.0 * right as f32 / data.len() as f32
+    };
+    println!("{} mixed training messages, {:.1} % right", data.len(), fits(&data));
+    // The same parts, put together differently.
+    println!("newly generated messages: {:.1} % right", fits(&vectors(&crate::intent_training::messages(4000, 77))));
     println!(
         "pub const MODEL: Model = Model {{\n    bias: {:.3},\n    weights: [{}],\n}};",
         m.bias,
         m.weights.iter().map(|w| format!("{w:.3}")).collect::<Vec<_>>().join(", ")
     );
-    let held_out = LABELLED
-        .iter()
-        .filter(|(t, rtl)| paragraph_intent_with(&m, t, 0.0).rtl == *rtl)
-        .count();
-    println!("labelled (held out): {held_out}/{}", LABELLED.len());
+    for (name, set) in [("labelled", LABELLED), ("development", crate::intent_blind::DEVELOPMENT)] {
+        let miss: Vec<&str> =
+            set.iter().filter(|(t, rtl)| paragraph_intent_with(&m, t, 0.0).rtl != *rtl).map(|x| x.0).collect();
+        println!("{name}: {}/{}, misses {miss:?}", set.len() - miss.len(), set.len());
+    }
 }
