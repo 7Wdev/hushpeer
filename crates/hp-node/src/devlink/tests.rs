@@ -649,3 +649,101 @@ fn linked_by_with_an_empty_or_repeated_label_aborts() {
         assert!(!p.ndir.exists() && creating(&p.ndir) == 0);
     }
 }
+
+impl Pair {
+    /// A link up to E's `SendingAccount`: the state is sent, `Stored` is not back yet.
+    fn until_account_sent(&mut self, copy_history: bool) {
+        self.run();
+        let d = self.n_ev.iter().find_map(|e| if let DlEvent::Digits(d) = e { Some(*d) } else { None }).expect("the digits");
+        let out = self.e.confirm(d, copy_history, &self.es, &self.ea, &mut self.evault, &mut NoAuth, self.now);
+        self.on_e_out(out);
+        self.run();
+        let out = self.n.answer(true, "phone", self.now, &mut self.rng);
+        self.on_n_out(out);
+        while !self.e_ev.contains(&DlEvent::SendingAccount) {
+            let (el, nl) = self.up.unwrap();
+            if let Some(b) = self.to_n.pop_front() {
+                let out = self.n.on_frame(nl, &b, self.ns.as_mut(), &mut self.nvault, &mut NoAuth, self.now, &mut self.rng);
+                self.on_n_out(out);
+                continue;
+            }
+            let b = self.to_e.pop_front().unwrap_or_else(|| panic!("stopped: E {:?} N {:?}", self.e_ev, self.n_ev));
+            let out = self.e.on_frame(el, &b, &mut self.es, &self.ea, self.now, &mut self.rng);
+            self.on_e_out(out);
+        }
+    }
+}
+
+/// The stand-in's d1: while a link is under way (the state is sent, `Stored` not yet back), the
+/// user removes another own device on E. It stays removed: the manifest the link built is from
+/// before, so the commit point stores nothing and aborts. The labels tell N which device is E
+/// (the interim `linked_by`), so the link does reach the commit point.
+#[test]
+fn a_device_removed_while_a_link_is_under_way_stays_removed() {
+    let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+    let (id, me) = (p.ea.account_id, p.ea.device.device_id);
+    p.label(&me, "laptop");
+    let r = p.add_own_device(Some("tablet"));
+    p.until_account_sent(false);
+    let keys = p.ea.aik(&p.es, &mut p.evault, &mut NoAuth).unwrap();
+    account::revoke_device(&mut p.es, &p.ea, &keys, &r, p.now, &mut p.rng).unwrap();
+    let (m, after) = account::load_manifest(&p.es, &id).unwrap().unwrap();
+    assert!(m.revoked.contains(&r) && !m.devices.iter().any(|d| d.device_id == r), "control: removed");
+    p.run();
+    let (m, now) = account::load_manifest(&p.es, &id).unwrap().unwrap();
+    assert!(!m.devices.iter().any(|d| d.device_id == r), "the link put the removed device back");
+    assert!(m.revoked.contains(&r), "and forgot that it was removed");
+    assert!(now == after, "the revocation's manifest stands");
+    let conflicts: i64 = p.es.conn().query_row("SELECT count(*) FROM manifest_conflict", [], |x| x.get(0)).unwrap();
+    assert_eq!(conflicts, 0, "no conflict warning over the user's own change");
+    assert_eq!(p.published, 0);
+    assert!(p.e_ev.iter().any(|e| matches!(e, DlEvent::Failed(_))) && p.n_ev.iter().any(|e| matches!(e, DlEvent::Failed(_))), "E {:?} N {:?}", p.e_ev, p.n_ev);
+    assert!(!p.ndir.exists() && creating(&p.ndir) == 0, "nothing is left on N");
+}
+
+/// The commit point marks N (§4.3, Q-S19) for exactly the `Unblock` rows it did not get: one that
+/// E stored after the state was sent, not the one the state carried. Until `Stored`, E keeps of the
+/// state only its kind 6 rows (the stream starts with the root seed).
+#[test]
+fn the_commit_point_marks_n_for_the_unblock_rows_it_did_not_get() {
+    let mut p = Pair::new(0, 10, HISTORY_TXN_RECORDS);
+    p.unblock_row();
+    p.until_account_sent(false);
+    let kept = &p.e.pre.as_ref().unwrap().sent;
+    assert!(kept.len() == 1 && kept.iter().all(|i| matches!(i, StateItem::SyncLww(l) if l.kind == 6)), "{} items kept", kept.len());
+    let me = p.ea.device.device_id;
+    let late = [&[0xCD; 32][..], &3u64.to_be_bytes()[..], &me[..]].concat();
+    p.es
+        .conn()
+        .execute("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, 4, ?2, ?3)", params![&late, &me[..], &[&3u64.to_be_bytes()[..], &me[..]].concat()])
+        .unwrap();
+    p.run();
+    let device = p.e_ev.iter().find_map(|e| if let DlEvent::DeviceAdded { device, .. } = e { Some(*device) } else { None }).expect("the commit point");
+    let mut st = p.es.conn().prepare("SELECT to_device, key FROM sync_mark").unwrap();
+    let marks: Vec<(Vec<u8>, Vec<u8>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|x| x.unwrap()).collect();
+    assert_eq!(marks, vec![(device.to_vec(), late)]);
+}
+
+/// An error in the commit point's last write (N's label): nothing at all is stored, not the
+/// manifest, the publish mark, N's prekey record or its marks, and the link is aborted.
+#[test]
+fn an_error_at_the_commit_point_stores_nothing_and_aborts() {
+    let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+    let id = p.ea.account_id;
+    p.until_account_sent(false);
+    // stored after the state was sent, so the commit point would mark N for it
+    p.unblock_row();
+    let (_, before) = account::load_manifest(&p.es, &id).unwrap().unwrap();
+    let count = |p: &Pair, t: &str| -> i64 { p.es.conn().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0)).unwrap() };
+    let tables = ["manifest_publish_pending", "prekey", "own_device", "sync_mark", "manifest_conflict"];
+    let rows: Vec<i64> = tables.iter().map(|t| count(&p, t)).collect();
+    p.es.conn().execute_batch("CREATE TEMP TRIGGER injected BEFORE INSERT ON main.own_device BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+    p.run();
+    assert!(account::load_manifest(&p.es, &id).unwrap().unwrap().1 == before, "the manifest was stored");
+    assert_eq!(tables.iter().map(|t| count(&p, t)).collect::<Vec<_>>(), rows, "{tables:?}");
+    assert_eq!(p.published, 0);
+    assert!(!p.e_ev.iter().any(|e| matches!(e, DlEvent::DeviceAdded { .. })), "{:?}", p.e_ev);
+    let aborted = DlEvent::Failed(Failure::Aborted(AbortReason::Internal));
+    assert!(p.e_ev.contains(&aborted) && p.n_ev.contains(&aborted), "E {:?} N {:?}", p.e_ev, p.n_ev);
+    assert!(!p.ndir.exists() && creating(&p.ndir) == 0, "nothing is left on N");
+}

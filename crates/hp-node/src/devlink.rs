@@ -26,8 +26,9 @@
 //!    stored) and sends the whole state.
 //! 5. **The commit point** is `Stored` with the `End` hash. In one transaction E stores the new
 //!    manifest, the pending-publish row (`manifest_publish_pending`, which the next start
-//!    publishes if E stops before the publish goes out), N's prekey record and N's label. Then
-//!    [`DlOut::Publish`]. A wrong hash gets an `Abort` and nothing is stored. The code is burned.
+//!    publishes if E stops before the publish goes out), N's prekey record, N's label and N's
+//!    marks (§4.3). Then [`DlOut::Publish`]. A wrong hash gets an `Abort` and nothing is stored,
+//!    and so does an own manifest that changed since the `DeviceOffer`. The code is burned.
 //! 6. The history copy, with the resume keeper, until the final `HistoryAck` or the end of
 //!    `HISTORY_RESUME` after a drop. E's plan is fixed at the commit point (the snapshot).
 //! 7. The verdict (§2.5 step 7): any `HistoryAck`, or a message from N's device in a normal
@@ -58,6 +59,7 @@ use hp_identity::devhistory::{Acked, HistoryReceiver, HistorySender};
 use hp_identity::devlink::{on_resume_hello, plain_abort, CodeHolder, Digits, EHandshake, HelloOutcome, Joiner, Outgoing, ResumeKeeper, ResumeStart, Session};
 use hp_identity::devstate::{pack, Read, StateReader, StateWriter};
 use hp_identity::keys::{AccountKeys, DeviceKeys};
+use hp_identity::manifest::ManifestDecision;
 use hp_identity::IdentityError;
 use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::params;
@@ -66,6 +68,7 @@ use hp_wire::consts::{HISTORY_RESUME, HISTORY_TXN_RECORDS, LINK_CODE_LIFETIME, L
 use hp_wire::devlink::{msg_type, AbortReason, AccountHello, DeviceOffer, DevlinkMsg, DevlinkPart, DevlinkReassembly, JoinAnswer, LinkCode, LinkHint, SealedInner};
 use hp_wire::devrecord::StateItem;
 use hp_wire::frame::FrameSize;
+use hp_wire::sync::sync_kind;
 use hp_wire::route::PART_HEADER_LEN;
 use hp_wire::{DeviceEntry, PrekeyRecord};
 use rand_core::CryptoRng;
@@ -364,8 +367,14 @@ struct EPre {
     label_n: Vec<u8>,
     /// Built at the `DeviceOffer`, stored only at the commit point.
     manifest: Option<Vec<u8>>,
+    /// The hash of the stored manifest that `manifest` was built on: at the commit point it must
+    /// still be the stored one.
+    built_on: [u8; 32],
     prekey_n: Vec<u8>,
     device_n: [u8; 16],
+    /// Of the state sent to N, only its `Unblock` rows (kind 6): the commit point marks N for the
+    /// ones it did not get. Nothing else of the stream, which starts with the root seed, is kept.
+    sent: Vec<StateItem>,
     end_hash: [u8; 32],
 }
 
@@ -565,6 +574,8 @@ impl ELink {
                     copy_history: true,
                     label_n: Vec::new(),
                     manifest: None,
+                    built_on: [0; 32],
+                    sent: Vec::new(),
                     prekey_n: Vec::new(),
                     device_n: [0; 16],
                     end_hash: [0; 32],
@@ -713,7 +724,7 @@ impl ELink {
         if e.added_at != 0 || e.device_id == [0u8; 16] || offer.prekey.device_id != e.device_id {
             return Err(AbortReason::BadRecord);
         }
-        let Ok(Some((current, _))) = account::load_manifest(store, &account.account_id) else { return Err(AbortReason::Internal) };
+        let Ok(Some((current, current_bytes))) = account::load_manifest(store, &account.account_id) else { return Err(AbortReason::Internal) };
         if current.devices.iter().any(|d| d.device_id == e.device_id) || current.revoked.contains(&e.device_id) {
             return Err(AbortReason::BadRecord);
         }
@@ -734,15 +745,18 @@ impl ELink {
         for i in &items {
             recs.push(w.push(i).map_err(|e| reason_of(&e))?);
         }
+        // the rest is wiped here; the records are wiped as each message is sealed
+        p.sent = items.into_iter().filter(|i| matches!(i, StateItem::SyncLww(l) if l.kind == sync_kind::UNBLOCK)).collect();
         recs.extend(w.finish().map_err(|e| reason_of(&e))?);
         let Some(Ok(StateItem::End { hash, .. })) = recs.last().map(StateItem::from_record) else { return Err(AbortReason::Internal) };
         p.end_hash = hash;
         let msgs = pack(recs).map_err(|e| reason_of(&e))?;
         let Some(sess) = p.sess.as_mut() else { return Err(AbortReason::Internal) };
-        for m in &msgs {
-            send_sealed(&mut self.wires, p.link, sess, m, out)?;
+        for m in msgs {
+            send_sealed(&mut self.wires, p.link, sess, &m, out)?;
         }
         p.manifest = Some(mbytes);
+        p.built_on = hp_crypto::hash(&current_bytes);
         p.prekey_n = prekey;
         p.device_n = e.device_id;
         p.stage = EStage::Stored;
@@ -750,8 +764,8 @@ impl ELink {
         Ok(())
     }
 
-    /// The commit point (§2.5 step 5): the manifest, the pending publish, N's prekey record and
-    /// label in one transaction, then the publish and the history copy.
+    /// The commit point (§2.5 step 5): the manifest, the pending publish, N's prekey record, its
+    /// label and its marks in one transaction, then the publish and the history copy.
     fn commit(&mut self, mut p: EPre, store: &mut Store, account: &Account, now: u64, out: &mut Vec<DlOut>) {
         let Some(mbytes) = p.manifest.take() else {
             self.pre = Some(p);
@@ -763,15 +777,22 @@ impl ELink {
             self.fail_pre(AbortReason::Internal, true, out);
             return;
         };
+        // the manifest was built at the `DeviceOffer`. If the own manifest changed since (the user
+        // removed a device, or another own device's newer one arrived), storing it would undo that
+        // change: nothing is stored. No other writer can come between this and the transaction
+        // below: the store is borrowed for both
+        let unchanged = matches!(account::load_manifest(store, &account.account_id), Ok(Some((_, b))) if hp_crypto::hash(&b) == p.built_on);
+        if !unchanged {
+            self.pre = Some(p);
+            self.fail_pre(AbortReason::Internal, true, out);
+            return;
+        }
         let rec = PrekeyRecord::decode(&p.prekey_n).ok();
         let label = padded_text(&p.label_n);
         let me = account.account_id;
         let device = p.device_n;
-        let r = store.transaction(|tx, _| {
-            tx.execute(
-                "UPDATE manifest SET version = ?1, bytes = ?2, hash = ?3, received_ms = ?4 WHERE account_id = ?5",
-                params![m.version as i64, &mbytes, &hp_crypto::hash(&mbytes)[..], now as i64, &me[..]],
-            )?;
+        // one transaction: the manifest, N's marks (§4.3), and what is written here
+        let r = account::accept_linked_manifest_with(store, &mbytes, &device, &p.sent, now, |tx| {
             tx.execute("INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version", [m.version as i64])?;
             if let Some(r) = &rec {
                 tx.execute(
@@ -783,7 +804,7 @@ impl ELink {
             tx.execute("INSERT INTO own_device (device_id, label, last_seen_ms) VALUES (?1, ?2, ?3) ON CONFLICT (device_id) DO UPDATE SET label = excluded.label", params![&device[..], &label, now as i64])?;
             Ok(())
         });
-        if r.is_err() {
+        if !matches!(r, Ok((ManifestDecision::Store { .. }, _))) {
             // nothing was stored: an abort, never a publish
             self.pre = Some(p);
             self.fail_pre(AbortReason::Internal, true, out);

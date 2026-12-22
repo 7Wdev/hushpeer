@@ -815,3 +815,41 @@ fn a_new_device_gets_sync_gone_and_its_digests_match() {
         assert_eq!(d(&b).get(k), d(&av).get(k), "kind {k}");
     }
 }
+
+/// `accept_linked_manifest_with`: an error in `also` undoes everything, its own writes, the
+/// manifest and N's marks; without one, all of it is stored; and `also` does not run again for a
+/// manifest that is stored already.
+#[test]
+fn what_e_writes_with_the_linked_manifest_is_stored_with_it_or_not_at_all() {
+    let mut e = Node::new("ss-also", 990);
+    let keys = e.account.aik(&e.store, &mut e.vault, &mut NoAuth).unwrap();
+    let own = e.account.account_id;
+    let me = e.account.device.device_id;
+    let nk = n_keys(991);
+    let n_id = nk.device_id;
+    let entry = Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: nk, display_name: String::new() }.device_entry(2);
+    let (cur, before) = account::load_manifest(&e.store, &own).unwrap().unwrap();
+    let manifest = build_manifest(&keys.aik, vec![e.account.device_entry(1), entry], vec![], cur.version, 1, &mut e.rng).unwrap();
+    // a kind 6 row that N did not get
+    let key = [&X[..], &1u64.to_be_bytes()[..], &me[..]].concat();
+    e.store
+        .conn()
+        .execute("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, 2, ?2, ?3)", params![&key, &me[..], &[&1u64.to_be_bytes()[..], &me[..]].concat()])
+        .unwrap();
+    let count = |e: &Node, t: &str| -> i64 { e.store.conn().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0)).unwrap() };
+    let pending = |tx: &hp_store::sql::Transaction<'_>| tx.execute("INSERT INTO manifest_publish_pending (id, version) VALUES (1, 2)", []).map(|_| ());
+
+    let r = account::accept_linked_manifest_with(&mut e.store, &manifest, &n_id, &[], T0, |tx| {
+        pending(tx)?;
+        Err(hp_identity::IdentityError::BadSignature)
+    });
+    assert!(r.is_err());
+    assert!(account::load_manifest(&e.store, &own).unwrap().unwrap().1 == before, "the manifest was stored");
+    assert_eq!((count(&e, "manifest_publish_pending"), count(&e, "sync_mark")), (0, 0));
+
+    account::accept_linked_manifest_with(&mut e.store, &manifest, &n_id, &[], T0, |tx| Ok(pending(tx)?)).unwrap();
+    assert!(account::load_manifest(&e.store, &own).unwrap().unwrap().1 == manifest, "the manifest was not stored");
+    assert_eq!((count(&e, "manifest_publish_pending"), count(&e, "sync_mark")), (1, 1));
+
+    account::accept_linked_manifest_with(&mut e.store, &manifest, &n_id, &[], T0, |_| panic!("stored already")).unwrap();
+}
