@@ -445,6 +445,8 @@ pub struct HushpeerApp {
     pub style_matrix_page: Option<usize>,
     /// Preview only: a running frame-time measurement (`--preview-menu=perf-<kind>`).
     pub perf_run: Option<PerfRun>,
+    /// Preview only: nothing of this run is written to disk (`keep_nothing`).
+    keeps_nothing: bool,
     pub rendered_counter: Rc<Cell<usize>>,
     pub last_viewport_w: f32,
     pub last_viewport_h: f32,
@@ -668,6 +670,7 @@ impl HushpeerApp {
             composer_tool_probes: (0..4).map(|_| std::rc::Rc::default()).collect(),
             style_matrix_page: None,
             perf_run: None,
+            keeps_nothing: false,
             rendered_counter: Rc::new(Cell::new(0)),
             last_viewport_w: 1220.0,
             last_viewport_h: 800.0,
@@ -840,7 +843,7 @@ impl HushpeerApp {
                     .map_or("Someone", |u| u.name.as_str())
                     .to_string();
                 let raw = self.store.arena.get(m.text_span());
-                let snippet = hushpeer_core::summarize_message_preview(m.kind(), raw);
+                let snippet = crate::bidi::preview(m.kind(), raw);
                 self.last_reply_preview = Some((sender_name, snippet));
             }
         }
@@ -870,9 +873,9 @@ impl HushpeerApp {
             .and_then(|c| c.find_msg_index(msg_id).map(|i| &c.messages[i]))
             .map(|m| {
                 let raw = self.store.arena.get(m.text_span());
-                hushpeer_core::summarize_message_preview(m.kind(), raw)
+                crate::bidi::preview(m.kind(), raw)
             })
-            .unwrap_or_else(|| editable.clone());
+            .unwrap_or_else(|| crate::bidi::preview(hushpeer_core::MsgKind::Regular, &editable));
 
         self.reply_to = None;
         self.staged_attachments.clear();
@@ -2683,7 +2686,18 @@ impl HushpeerApp {
         cx.notify();
     }
 
+    /// Preview only: from now on this run writes neither its state nor what it learns about
+    /// writing direction. A preview fills the person's own chats with made-up names and
+    /// messages, and the saved state is filed by chat title.
+    pub fn keep_nothing(&mut self) {
+        self.keeps_nothing = true;
+        crate::bidi::stop_saving_learning();
+    }
+
     pub fn persist_now(&self) {
+        if self.keeps_nothing {
+            return;
+        }
         let _ = save_state(&self.store, self.theme.to_prefs());
     }
 
@@ -2791,7 +2805,7 @@ impl HushpeerApp {
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(on_surf_var)
-                                        .child(active_title),
+                                        .child(crate::render_name(&active_title)),
                                 ),
                         )
                     }),
@@ -2855,10 +2869,8 @@ impl HushpeerApp {
 }
 
 impl HushpeerApp {
-    /// Sets the writing-direction prior (`bidi::set_conversation_prior`) from the last 30 text
-    /// messages of the open conversation: +1 for each right-to-left message, -1 for each
-    /// left-to-right one, averaged. It only breaks ties in messages whose own evidence is
-    /// balanced, and decides messages without letters (emoji, numbers).
+    /// Sets the writing-direction prior of the open conversation (`bidi::prior_of`) and its word
+    /// pairs.
     fn refresh_direction_prior(&mut self) {
         let Some(conv) = self.store.conv(self.active_conv) else {
             return;
@@ -2868,30 +2880,15 @@ impl HushpeerApp {
             return;
         }
         self.direction_prior_key = Some(key);
-        let mut sum = 0.0f32;
-        let mut n = 0.0f32;
         // The conversation's word pairs, for phrases that come back with an insertion
         // (`bidi_islands::PhraseMemory`; in memory only).
         let mut phrases = hushpeer_core::bidi_islands::PhraseMemory::new();
-        for (i, m) in conv.messages.iter().rev().take(300).enumerate() {
-            let raw = self.store.arena.get(m.text_span());
-            let text = match hushpeer_core::FunkyStyle::decode(m.kind(), raw) {
-                Some((_, body)) => body,
-                None if m.kind() == hushpeer_core::MsgKind::Regular => raw,
-                None => continue,
-            };
-            phrases.remember(text);
-            if i >= 60 || n >= 30.0 {
-                continue;
+        for m in conv.messages.iter().rev().take(300) {
+            if let Some(text) = crate::bidi::message_text(&self.store, m) {
+                phrases.remember(text);
             }
-            let intent = hushpeer_core::bidi_intent::paragraph_intent(&text.replace('\n', " "), 0.0);
-            if intent.source == hushpeer_core::bidi_intent::DirectionSource::Prior {
-                continue;
-            }
-            sum += if intent.rtl { 1.0 } else { -1.0 };
-            n += 1.0;
         }
-        crate::bidi::set_conversation_prior(if n > 0.0 { sum / n } else { 0.0 });
+        crate::bidi::set_conversation_prior(crate::bidi::prior_of(&self.store, conv));
         crate::bidi::set_conversation_phrases(phrases);
     }
 }

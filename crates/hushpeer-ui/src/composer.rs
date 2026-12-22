@@ -25,8 +25,9 @@ use gpui_kit_material::motion::{self, MotionToken, Spring};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::{blend, color};
 use gpui_kit_material::tokens::elevation;
+use hushpeer_core::bidi_labels::embed_name;
 use hushpeer_core::{
-    ComposerFxMode, FunkyStyle, ScriptKind, detect_dominant_script, summarize_message_preview,
+    ComposerFxMode, FunkyStyle, ScriptKind, detect_dominant_script,
 };
 use std::cell::Cell;
 use std::f64::consts::{FRAC_PI_2, TAU};
@@ -105,7 +106,7 @@ pub fn render_floating_composer(
             let msg = if is_ro_guard {
                 "Read-only group — only admins and owner can send messages.".to_string()
             } else if is_blocked {
-                format!("You blocked {title}. Unblock to message again.")
+                format!("You blocked {}. Unblock to message again.", embed_name(&title))
             } else {
                 "You left this group and can no longer send messages.".to_string()
             };
@@ -175,7 +176,7 @@ pub fn render_floating_composer(
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                        .child(msg),
+                                        .child(crate::render_label(&msg)),
                                 ),
                         )
                         .when(!is_ro_guard, |bar| {
@@ -256,7 +257,7 @@ pub fn render_floating_composer(
         conv.and_then(|c| c.find_msg_index(emid).map(|idx| &c.messages[idx]))
             .map(|m| {
                 let raw = app.store.arena.get(m.text_span());
-                let snippet = summarize_message_preview(m.kind(), raw);
+                let snippet = crate::bidi::preview(m.kind(), raw);
                 let is_media = m.kind() == hushpeer_core::MsgKind::MediaAttachment;
                 (snippet, is_media)
             })
@@ -298,7 +299,7 @@ pub fn render_floating_composer(
                     .map_or("Someone", |u| u.name.as_str())
                     .to_string();
                 let raw = app.store.arena.get(m.text_span());
-                let snippet = summarize_message_preview(m.kind(), raw);
+                let snippet = crate::bidi::preview(m.kind(), raw);
                 (sender_name, snippet)
             })
     });
@@ -514,7 +515,7 @@ pub fn render_floating_composer(
                                                         .text_color(color(
                                                             ColorRole::ON_SURFACE_VARIANT,
                                                         ))
-                                                        .child(crate::render_flag_text(snippet)),
+                                                        .child(crate::render_preview(snippet)),
                                                 ),
                                         )
                                         .child(
@@ -572,7 +573,7 @@ pub fn render_floating_composer(
                                                         .text_size(px(11.5))
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(color(ColorRole::PRIMARY))
-                                                        .child(format!("Replying to {sender}")),
+                                                        .child(crate::render_label(&format!("Replying to {}", embed_name(&sender)))),
                                                 )
                                                 .child(
                                                     div()
@@ -583,7 +584,7 @@ pub fn render_floating_composer(
                                                         .text_color(color(
                                                             ColorRole::ON_SURFACE_VARIANT,
                                                         ))
-                                                        .child(crate::render_flag_text(snippet)),
+                                                        .child(crate::render_preview(snippet)),
                                                 ),
                                         )
                                         .child(
@@ -635,7 +636,7 @@ pub fn render_floating_composer(
                                                         .text_color(color(
                                                             ColorRole::ON_SECONDARY_CONTAINER,
                                                         ))
-                                                        .child(att.short_label()),
+                                                        .child(crate::render_label(&att.short_label_with(embed_name))),
                                                 )
                                                 .child({
                                                     let rid = ("rm-att", i);

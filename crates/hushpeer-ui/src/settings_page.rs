@@ -19,6 +19,7 @@ use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::{blend, color};
 use gpui_kit_material::tokens::elevation;
+use hushpeer_core::bidi_labels::{embed_name, embed_words};
 use hushpeer_core::{ComposerFxMode, ScriptKind};
 
 const SETTINGS_CATS: [(&str, &str, &str); 5] = [
@@ -486,7 +487,7 @@ pub fn render_settings_page(
                                     .text_ellipsis()
                                     .text_size(px(11.5))
                                     .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                    .child(format!("{me_handle} · {me_status}")),
+                                    .child(crate::render_label(&format!("{} · {}", embed_name(&me_handle), embed_words(&me_status)))),
                             ),
                     ),
                 prof_state,

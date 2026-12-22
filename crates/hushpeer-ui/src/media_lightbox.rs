@@ -449,7 +449,7 @@ pub fn render_media_lightbox_overlay(
                                     .text_size(px(14.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xffffff))
-                                    .child(title),
+                                    .child(crate::render_name(&title)),
                             ),
                     )
                     .child(frame_pace::bind_interactive(
