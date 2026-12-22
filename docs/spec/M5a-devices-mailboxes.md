@@ -1131,7 +1131,14 @@ CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contact
 CREATE TABLE held_setup (            -- §2.5 step 6: a setup held until its device is listed
   setup_id BLOB PRIMARY KEY CHECK (length(setup_id) = 16),
   setup_sealed BLOB NOT NULL, arrived_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE prekey_waiting (        -- M1a §5.4: a prekey record that came before its manifest
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32),
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  created_s INTEGER NOT NULL, record_sealed BLOB NOT NULL, received_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
 ```
+
+`prekey_waiting` (M1a §5.4, "A record that comes before its manifest", added in place): the sealed value is the record's bytes as received, under the row key `account_id ‖ device_id`. A row is written by `receive_prekey`, at most `MANIFEST_MAX_DEVICES` per account, and deleted in the transaction of the manifest that checks it, after `SPK_ROTATION`, with its contact, on a block, or when its device is revoked.
 
 `held_setup` (the L1 hold, added in place): the sealed value holds the claimed account and device, the setup's object id, fragment count and tag, its arrival, the account of the bound link it came on (if any) and the setup's bytes; the setup id is computed again from the bytes on load and must match the key. The row is written in the commit that takes the setup's last fragment and deleted in the commit that opens or drops it.
 
