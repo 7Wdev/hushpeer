@@ -39,6 +39,9 @@ pub enum LinkEvent {
     Interfaces(Vec<LanIf>),
     /// A new identity took over (generation).
     Rotated { generation: u32 },
+    /// The last frame queued on link `id` with `ManagerHandle::send_low` has gone to QUIC: the
+    /// next ones can be made (M5a §6.1).
+    LowSent { id: LinkId },
     /// M4 tier 5: the peer opened an extra stream on link `id` (a relayed circuit).
     Stream { id: LinkId, send: quinn::SendStream, recv: quinn::RecvStream },
 }
@@ -63,9 +66,19 @@ impl ManagerConfig {
     }
 }
 
+/// Which of a link's queued frames go first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    /// `ManagerHandle::send_urgent`.
+    Urgent,
+    Normal,
+    /// `ManagerHandle::send_low`.
+    Low,
+}
+
 enum Cmd {
-    /// A frame for a link; `true` = urgent (see `ManagerHandle::send_urgent`).
-    Send(LinkId, Box<[u8; FRAME_M_PLAIN]>, bool),
+    /// A frame for a link.
+    Send(LinkId, Box<[u8; FRAME_M_PLAIN]>, Class),
     Close(LinkId),
     AddPeer(SocketAddr),
     Attach(Box<QuicLink>, LinkKind, NodeId),
@@ -83,13 +96,19 @@ pub struct ManagerHandle {
 
 impl ManagerHandle {
     pub fn send(&self, id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]>) {
-        let _ = self.cmd.send(Cmd::Send(id, plain, false));
+        let _ = self.cmd.send(Cmd::Send(id, plain, Class::Normal));
     }
     /// As `send`, ahead of the link's queued non-urgent frames (M4 latency pass, stand-in
     /// 2026-12-03; provisional for orch): for small control messages whose delay costs latency,
     /// such as a relayed circuit's set-up. Frames of one kind keep their order.
     pub fn send_urgent(&self, id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]>) {
-        let _ = self.cmd.send(Cmd::Send(id, plain, true));
+        let _ = self.cmd.send(Cmd::Send(id, plain, Class::Urgent));
+    }
+    /// As `send`, behind every other frame queued on the link, also those queued later (M5a §6.1:
+    /// backup pieces never hold up a message). When the last one has gone, `LinkEvent::LowSent`
+    /// says so: the sender keeps the bulk to itself and queues a little at a time.
+    pub fn send_low(&self, id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]>) {
+        let _ = self.cmd.send(Cmd::Send(id, plain, Class::Low));
     }
     pub fn close(&self, id: LinkId) {
         let _ = self.cmd.send(Cmd::Close(id));
@@ -135,7 +154,7 @@ struct Entry {
     link: Arc<QuicLink>,
     generation: u32,
     peer_instance: String,
-    tx: Option<mpsc::UnboundedSender<(bool, Box<[u8; FRAME_M_PLAIN]>)>>,
+    tx: Option<mpsc::UnboundedSender<(Class, Box<[u8; FRAME_M_PLAIN]>)>>,
     /// A replacement is up: close gracefully at this time (rotation overlap).
     retire_at: Option<Instant>,
     /// A re-homing dial from the current identity is under way.
@@ -168,24 +187,30 @@ struct DupHeld {
     until: RtInstant,
 }
 
-/// A link writer's queue: urgent frames before the others, each kind in order.
+/// A link writer's queue: urgent frames before the others, low ones after them, each kind in
+/// order.
 #[derive(Default)]
 struct WriteQueue {
     urgent: std::collections::VecDeque<Box<[u8; FRAME_M_PLAIN]>>,
-    other: std::collections::VecDeque<Box<[u8; FRAME_M_PLAIN]>>,
+    normal: std::collections::VecDeque<Box<[u8; FRAME_M_PLAIN]>>,
+    low: std::collections::VecDeque<Box<[u8; FRAME_M_PLAIN]>>,
 }
 
 impl WriteQueue {
-    fn push(&mut self, urgent: bool, p: Box<[u8; FRAME_M_PLAIN]>) {
-        if urgent {
-            self.urgent.push_back(p);
-        } else {
-            self.other.push_back(p);
+    fn push(&mut self, class: Class, p: Box<[u8; FRAME_M_PLAIN]>) {
+        match class {
+            Class::Urgent => self.urgent.push_back(p),
+            Class::Normal => self.normal.push_back(p),
+            Class::Low => self.low.push_back(p),
         }
     }
 
-    fn pop(&mut self) -> Option<Box<[u8; FRAME_M_PLAIN]>> {
-        self.urgent.pop_front().or_else(|| self.other.pop_front())
+    /// The next frame, and whether it is the last low one.
+    fn pop(&mut self) -> Option<(Box<[u8; FRAME_M_PLAIN]>, bool)> {
+        if let Some(p) = self.urgent.pop_front().or_else(|| self.normal.pop_front()) {
+            return Some((p, false));
+        }
+        self.low.pop_front().map(|p| (p, self.low.is_empty()))
     }
 }
 
@@ -492,11 +517,12 @@ impl State {
         // engine kept it: a first contact stalled with its link up and nothing moving on it.
         link.prefer_mask();
         let _ = self.ev.send(LinkEvent::Up { id, peer, link_secret: link.link_secret(), rtt_ms: link.rtt_ms(), metered: self.cfg.metered, kind });
-        let (tx, mut wrx) = mpsc::unbounded_channel::<(bool, Box<[u8; FRAME_M_PLAIN]>)>();
+        let (tx, mut wrx) = mpsc::unbounded_channel::<(Class, Box<[u8; FRAME_M_PLAIN]>)>();
         // writer: urgent frames first (`WriteQueue`); QUIC buffers about one congestion window,
         // so the rest waits here. When its channel closes (graceful retire), it flushes, finishes
         // the stream and closes the link with ROTATED
         let w = link.clone();
+        let wev = self.ev.clone();
         tokio::spawn(async move {
             let mut ok = true;
             let mut q = WriteQueue::default();
@@ -504,17 +530,17 @@ impl State {
             loop {
                 while open {
                     match wrx.try_recv() {
-                        Ok((u, p)) => q.push(u, p),
+                        Ok((c, p)) => q.push(c, p),
                         Err(mpsc::error::TryRecvError::Empty) => break,
                         Err(mpsc::error::TryRecvError::Disconnected) => open = false,
                     }
                 }
-                let Some(p) = q.pop() else {
+                let Some((p, last_low)) = q.pop() else {
                     if !open {
                         break;
                     }
                     match wrx.recv().await {
-                        Some((u, p)) => q.push(u, p),
+                        Some((c, p)) => q.push(c, p),
                         None => open = false,
                     }
                     continue;
@@ -523,6 +549,9 @@ impl State {
                 if w.send_plain(&p[..]).await.is_err() {
                     ok = false;
                     break;
+                }
+                if last_low {
+                    let _ = wev.send(LinkEvent::LowSent { id });
                 }
             }
             if ok {
@@ -678,11 +707,11 @@ impl State {
                 _ = tokio::time::sleep_until(hold_end.unwrap_or_else(RtInstant::now)), if hold_end.is_some() => self.release_held(),
                 c = cmd.recv() => match c {
                     None | Some(Cmd::Shutdown) => break,
-                    Some(Cmd::Send(id, p, urgent)) => {
+                    Some(Cmd::Send(id, p, class)) => {
                         if let Some(e) = self.links.get(&id)
                             && let Some(tx) = &e.tx
                         {
-                            let _ = tx.send((urgent, p));
+                            let _ = tx.send((class, p));
                         }
                     }
                     Some(Cmd::Close(id)) => {
@@ -792,12 +821,19 @@ mod tests {
     }
 
     #[test]
-    fn urgent_frames_go_first_and_each_kind_keeps_its_order() {
+    fn urgent_frames_go_first_low_ones_last_and_each_kind_keeps_its_order() {
         let mut q = WriteQueue::default();
-        for (u, n) in [(false, 1), (false, 2), (true, 10), (false, 3), (true, 11)] {
-            q.push(u, frame(n));
+        for (c, n) in [(Class::Low, 20), (Class::Normal, 1), (Class::Normal, 2), (Class::Urgent, 10), (Class::Low, 21), (Class::Normal, 3), (Class::Urgent, 11)] {
+            q.push(c, frame(n));
         }
-        let order: Vec<u8> = std::iter::from_fn(|| q.pop()).map(|p| p[0]).collect();
-        assert_eq!(order, vec![10, 11, 1, 2, 3]);
+        let order: Vec<(u8, bool)> = std::iter::from_fn(|| q.pop()).map(|(p, l)| (p[0], l)).collect();
+        assert_eq!(order, vec![(10, false), (11, false), (1, false), (2, false), (3, false), (20, false), (21, true)]);
+        // a frame queued while low ones wait still goes before them
+        q.push(Class::Low, frame(22));
+        q.push(Class::Low, frame(23));
+        assert_eq!(q.pop().map(|(p, l)| (p[0], l)), Some((22, false)));
+        q.push(Class::Normal, frame(4));
+        assert_eq!(q.pop().map(|(p, l)| (p[0], l)), Some((4, false)));
+        assert_eq!(q.pop().map(|(p, l)| (p[0], l)), Some((23, true)));
     }
 }
