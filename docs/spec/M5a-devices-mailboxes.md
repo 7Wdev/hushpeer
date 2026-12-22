@@ -627,6 +627,14 @@ An unchanged backup is not posted again. Each week (`week_of`, M4 §15.8), the d
 - **A device just linked** waits for a post as after another device's change.
 - **A post's name** is its device and its `sent_ms`, which is above every `posted_ms` known, so its week is the week of `sent_ms`: at the turn of a week that can be the next one already.
 - **A revoked device's last post** is forgotten in the transaction that drops the device.
+- **When and by whom** (orch, 2026-12-22; `hp-node::backup_post`). k is a device's rank by `device_id` among the own devices, from 1; an account with one device waits for no rank. Never within one `KEY_ROTATION_BATCH` of the last post:
+  - this device's own change: at once;
+  - another device's change that no post covers: one `KEY_ROTATION_BATCH` after it was applied here if this device made the highest full post it knows, otherwise k + 1 of them;
+  - what moves by itself: a day after the last post, and `BACKUP_FULL_REPOST` after the last one in any case, each k batches later;
+  - the weekly retag: k batches after the turn of the week, unless a change of this device's own is about to be posted.
+- **Only with a mailbox in reach.** With no active mailbox that can be sent to now, nothing is made and no op goes out. The change stays, and what is posted later is the newest contents.
+- **One sealed blob per post,** kept (`backup_out`) until every active mailbox has confirmed it or a newer post takes its place. So a stop loses nothing, and every mailbox gets the same blob, a mailbox reached after a turn of the week under the new week's tags. What each mailbox confirmed is kept (`backup_mailbox`), and a retag starts from the week it confirmed.
+- **`BackupPosted` is made with the first mailbox's confirmation,** in the same transaction, not when the post is handed over: until then no mailbox may hold it, and the other own devices must not stand down for it. Its counter is taken before the sealing, since the blob holds it. A post that no mailbox confirmed by the turn of the week, or whose contents have changed since, is followed by a new one, also when they changed back.
 - *Residual (recorded):* a third device posts without having heard a change, another one hears the change and then that post, and the third goes away before it can post again. The change counts as covered though the blob lacks it, until the next change or the repost after `BACKUP_FULL_REPOST`. Closing it would need a post to say which ops it knew.
 
 **Sealing and order, so the retag is safe** (the stand-in's review of `c8a6a22`, 2026-12-12; *provisional, for orch*). M4 put the week's tag in the associated data, which breaks two ways once pieces move to later weeks: a retagged blob would no longer open, and a mailbox given the new tags could serve an older blob (one from before a block) under every later week's tags. So for version 2:
@@ -851,7 +859,9 @@ Step 6d (mailbox duty, §5 and §6.3 steps 2 to 6) and step 6e (backup posting, 
 | `hp-store::RelayStore` | `store_piece(owner, quota, week, index, &tag, bytes, now_ms, expires_ms) -> Result<PieceOutcome>`: the owner's bucket of kind 5 (`Recovery`, relay migration 2), the piece filed under its `piece_tag` in `item.tag`. The newest week only: a later week drops the older pieces, the same piece of the same week is replaced, an older week is `Stale`; over the quota or the cap is `Rejected` and changes nothing. One transaction. | built |
 | `hp-store::RelayStore` | `retag_pieces(owner, from_week, to_week, &[tag], expires_ms) -> Result<bool>`: moves exactly the held pieces `0..n` of `from_week` to `to_week` under the new tags and renews their hold; anything else changes nothing (§6.1). | built |
 | `hp-store::RelayStore` | `piece_by_tag(&tag, now_ms) -> Result<Option<Vec<u8>>>`: the unexpired piece under `tag` in any recovery bucket (a restorer's fetch by tag). | built |
-| `hp-node` `Live` | `on_mailboxes_changed()`: the backup is posted again (`backup_dirty`). | built |
+| `hp-node` `Live` | `on_mailboxes_changed()`: the backup's contents are looked at again. | built |
+| `hp-node` `Live` | `on_backup_confirmed(from, week, post_ms, count, now)`: mailbox `from` holds the whole post made at `post_ms`, `count` pieces under `week`. | built (6e), for 6d to call |
+| `hp-node` `backup_post::Mailboxes` | `route(&OwnMailbox) -> Option<u64>`: whether it can be sent to now, and over what (a number that changes when what was handed over may be lost: the link's id). `hand_over(&OwnMailbox, HandOver) -> bool`: a whole post (`week`, `sent_ms`, the pieces with their tags) or a retag. | the engine's `MailboxWay` has no route until 6d, so nothing is posted |
 | `hp-node` `Live` | `send_to_mailbox(&OwnMailbox, ctype, payload, now, rng) -> Result<(), MailboxSendError>`: a `MailboxBackup` or `MailboxBackupRetag` to every device of the mailbox. | stub: `MailboxSendError::NotYet`, sends nothing (6d) |
 
 Orch's rulings that go with it:
@@ -1189,6 +1199,17 @@ CREATE TABLE backup_post (           -- §6.1 (step 6e, in place): each own devi
   device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16), counter INTEGER NOT NULL,
   week INTEGER NOT NULL, posted_ms INTEGER NOT NULL,
   full_counter INTEGER, full_ms INTEGER,   -- its last full post
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_out (            -- §6.1 (step 6e, in place): the full post under way
+  id INTEGER PRIMARY KEY CHECK (id = 1), counter INTEGER NOT NULL, device_id BLOB NOT NULL,   -- its op's id
+  post_ms INTEGER NOT NULL, week INTEGER NOT NULL, user_digest BLOB NOT NULL, drift_digest BLOB NOT NULL,
+  pieces INTEGER NOT NULL, sealed BLOB NOT NULL,
+  announced INTEGER NOT NULL,        -- 1 once a mailbox confirmed it and its BackupPosted op is made
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_retag (id INTEGER PRIMARY KEY CHECK (id = 1), post_ms INTEGER NOT NULL,   -- §6.1: this device's retag under way
+  from_week INTEGER NOT NULL, to_week INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_mailbox (        -- §6.1: the post each mailbox last confirmed to this device, and its week
+  account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32), post_ms INTEGER NOT NULL, week INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE restore_state (id INTEGER PRIMARY KEY CHECK (id = 1),   -- §6.3 step 1 (step 6e, in place): the search under way
   deadline_ms INTEGER NOT NULL,

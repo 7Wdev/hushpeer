@@ -79,6 +79,20 @@ CREATE TABLE backup_post (           -- §6.1 (step 6e, in place): each own devi
   week INTEGER NOT NULL, posted_ms INTEGER NOT NULL,
   full_counter INTEGER, full_ms INTEGER,   -- its last full post: a retag covers no change
   ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_out (            -- §6.1 (step 6e, in place): the full post this device is handing to its mailboxes; the row
+  id INTEGER PRIMARY KEY CHECK (id = 1),   -- goes once every active one confirmed it, or another post took its place
+  counter INTEGER NOT NULL, device_id BLOB NOT NULL CHECK (length(device_id) = 16),   -- its op's id, which the blob holds
+  post_ms INTEGER NOT NULL, week INTEGER NOT NULL,
+  user_digest BLOB NOT NULL CHECK (length(user_digest) = 32), drift_digest BLOB NOT NULL CHECK (length(drift_digest) = 32),
+  pieces INTEGER NOT NULL, sealed BLOB NOT NULL,
+  announced INTEGER NOT NULL,              -- 1 once a mailbox confirmed it and its BackupPosted op is made
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_retag (          -- §6.1: this device's retag of the post made at post_ms, until every active mailbox confirmed it
+  id INTEGER PRIMARY KEY CHECK (id = 1), post_ms INTEGER NOT NULL,
+  from_week INTEGER NOT NULL, to_week INTEGER NOT NULL CHECK (to_week > from_week), ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_mailbox (        -- §6.1: the post each mailbox last confirmed to this device, and the week it is under
+  account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
+  post_ms INTEGER NOT NULL, week INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 -- §6.3 step 1 (step 6e, in place; orch 2026-12-22): a restore whose search for backups is under way.
 -- The row is written with the restored account and deleted in the transaction that ends the search.
 CREATE TABLE restore_state (id INTEGER PRIMARY KEY CHECK (id = 1),

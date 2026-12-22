@@ -45,7 +45,7 @@ pub struct Digests {
 }
 
 /// Whether an op of `kind` changes what the backup holds (§6.1, §6.2).
-pub(crate) fn changes_backup(kind: u8) -> bool {
+pub fn changes_backup(kind: u8) -> bool {
     use sync_kind::*;
     matches!(
         kind,

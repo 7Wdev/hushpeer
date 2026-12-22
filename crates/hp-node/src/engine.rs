@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hp_crypto::{SecretBytes, XWingPublicKey, XWingSecretKey};
+use hp_identity::posting;
 use hp_identity::account::{self, InviteOptions, RequestOutcome};
 use hp_identity::invite::{build_request_on, InviteSecrets};
 use hp_identity::manifest::ManifestDecision;
@@ -29,6 +30,7 @@ use rand_core::CryptoRng;
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
+use crate::backup_post::{HandOver, Mailboxes, Poster};
 use crate::api::{self, Command, CommandId, ConvId, ConversationItem, ErrorKind, Event, MessageId};
 use crate::outbound;
 use crate::power::{contribution, router_level, Clock, PowerState};
@@ -232,10 +234,28 @@ struct Contact {
 
 /// Why [`Live::send_to_mailbox`] sent nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code, reason = "returned by the 6d/6e seam"))]
 enum MailboxSendError {
     /// The mailbox driver is not built yet (M5a 6d).
     NotYet,
+}
+
+/// The posting's way to the mailboxes for one step ([`crate::backup_post::Mailboxes`]).
+/// **Until 6d there is none:** no mailbox has a route, so no post is made and no `BackupPosted`
+/// goes out. 6d gives each mailbox with a live bound link that link's id.
+#[derive(Default)]
+struct MailboxWay {
+    routes: BTreeMap<[u8; 32], u64>,
+    out: Vec<(account::OwnMailbox, HandOver)>,
+}
+
+impl Mailboxes for MailboxWay {
+    fn route(&self, mbox: &account::OwnMailbox) -> Option<u64> {
+        self.routes.get(&mbox.account_id).copied()
+    }
+    fn hand_over(&mut self, mbox: &account::OwnMailbox, h: HandOver) -> bool {
+        self.out.push((*mbox, h));
+        true
+    }
 }
 
 /// A loaded account.
@@ -330,6 +350,8 @@ struct Live {
     recovery: Option<hp_identity::backup::RecoveryKeys>,
     backup_week: u32,
     backup_dirty: bool,
+    /// M5a §6.1: the version 2 backup's posting to the mailboxes.
+    poster: Poster,
     restoring: Vec<[u8; 8]>,
     restore_until_ms: u64,
     /// Conversations whose graph gained messages since the last commit (graph positions are
@@ -862,6 +884,7 @@ impl Engine {
             recovery: None,
             backup_week: u32::MAX,
             backup_dirty: true,
+            poster: Poster::new(),
             restoring: Vec::new(),
             restore_until_ms: 0,
             reorder: BTreeMap::new(),
@@ -1656,7 +1679,10 @@ impl Engine {
             live.last_repair_ms = now;
             // M5a §4.5: forwards and re-sends whose session exists
             live.forward_step(now, &mut *self.plat.rng);
-            if live.repair_step(now, &mut *self.plat.rng, &self.ev) {
+            let refresh = live.repair_step(now, &mut *self.plat.rng, &self.ev);
+            // M5a §6.1: the backup's posting to the mailboxes
+            live.backup_step(now, &mut *self.plat.rng);
+            if refresh {
                 self.refresh_contacts();
                 self.refresh_extra_tags();
             }
@@ -1869,7 +1895,7 @@ impl Engine {
                 }
                 live.dev.block(peer);
                 live.dev.link_devices.retain(|(a, _)| *a != peer);
-                live.backup_dirty = true;
+                live.backup_changed();
                 live.contacts.remove(&peer);
                 keys_changed = live.rotate_keys(now, rng);
                 let _ = self.ev.send(Event::Blocked { conv, blocked: true });
@@ -1911,7 +1937,7 @@ impl Engine {
                 }
                 // the keys were rotated: talking again needs a new invite (HLD §5.6)
                 live.dev.blocked.remove(&peer);
-                live.backup_dirty = true;
+                live.backup_changed();
                 let _ = self.ev.send(Event::Blocked { conv, blocked: false });
             }
             Command::SendText { conv, text, reply_to, preview } => {
@@ -3736,6 +3762,9 @@ impl Live {
         for f in step.effects {
             refresh |= self.sync_effect(f, ev);
         }
+        if step.backup {
+            self.poster.look();
+        }
         refresh
     }
 
@@ -3773,24 +3802,24 @@ impl Live {
                 // M5a §4.5 (B9): its rows went with the op; the devices a forward may name too
                 self.dev.link_devices.retain(|(a, _)| *a != acc);
                 self.contacts.remove(&acc);
-                self.backup_dirty = true;
+                self.backup_changed();
                 let _ = ev.send(Event::Blocked { conv: ConvId(conv_of(&acc)), blocked: true });
                 true
             }
             S::Unblocked(acc) => {
                 self.dev.blocked.remove(&acc);
-                self.backup_dirty = true;
+                self.backup_changed();
                 let _ = ev.send(Event::Blocked { conv: ConvId(conv_of(&acc)), blocked: false });
                 false
             }
             S::ContactRemoved(acc) => {
                 forget_account(&mut self.dev, &acc);
                 self.contacts.remove(&acc);
-                self.backup_dirty = true;
+                self.backup_changed();
                 true
             }
             S::ContactChanged(_) => {
-                self.backup_dirty = true;
+                self.backup_changed();
                 true
             }
             S::Other => false,
@@ -3925,7 +3954,7 @@ impl Live {
         let outs = self.router.step(RIn::SetSources { own: src, duties: Vec::new() }, now, rng);
         self.handle_router(outs, now, rng);
         // §3.2: the backup is posted again
-        self.backup_dirty = true;
+        self.backup_changed();
         self.publish_manifest(now, rng);
         self.rotate_keys(now, rng);
         if !r.mailbox_asks.is_empty() {
@@ -3941,7 +3970,42 @@ impl Live {
     /// again, as for any other change of its contents.
     #[cfg_attr(not(test), allow(dead_code, reason = "called by 6d's mailbox driver"))]
     fn on_mailboxes_changed(&mut self) {
+        self.backup_changed();
+    }
+
+    /// The backup's contents changed, or may have: the version 1 copy is parked again, and the
+    /// posting to the mailboxes looks at them.
+    fn backup_changed(&mut self) {
         self.backup_dirty = true;
+        self.poster.look();
+    }
+
+    /// M5a §6.1, once a second: the backup's posting. What it hands over goes to the mailbox
+    /// driver ([`Self::send_to_mailbox`]).
+    fn backup_step(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        let mut way = MailboxWay::default();
+        if let Err(e) = self.poster.step(&mut self.store, &self.account, self.recovery.as_ref(), now, rng, &mut way) {
+            trace(format_args!("backup post: {e:?}"));
+        }
+        for (mbox, h) in way.out {
+            for (ct, payload) in crate::backup_post::payloads(&h) {
+                if let Err(e) = self.send_to_mailbox(&mbox, ct, payload, now, rng) {
+                    trace(format_args!("backup post: {e:?}"));
+                    self.poster.not_sent(&mbox.account_id);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// M5a §6.1 (the 6d/6e seam): mailbox `from` confirmed that it holds the whole post made at
+    /// `post_ms`, `count` pieces under `week`.
+    #[cfg_attr(not(test), allow(dead_code, reason = "called by 6d's mailbox driver"))]
+    fn on_backup_confirmed(&mut self, from: &[u8; 32], week: u32, post_ms: u64, count: u8, now: u64) {
+        match self.poster.confirmed(&mut self.store, &self.account, from, (week, post_ms, count), now) {
+            Ok(taken) => trace(format_args!("backup post confirmed: {taken}")),
+            Err(e) => trace(format_args!("backup post confirmation: {e:?}")),
+        }
     }
 
     /// M5a §6.1 (the 6d/6e seam): sends one content object of type `ctype` (a `MailboxBackup`
@@ -3949,10 +4013,21 @@ impl Live {
     /// A copy counts as taken only once a device of the mailbox acknowledges it (orch's ruling).
     ///
     /// **Not built yet (6d):** returns [`MailboxSendError::NotYet`]; nothing is stored or sent.
-    #[cfg_attr(not(test), allow(dead_code, reason = "called by 6e's backup posting"))]
     fn send_to_mailbox(&mut self, mbox: &account::OwnMailbox, ctype: u8, payload: Vec<u8>, now: u64, rng: &mut dyn CryptoRng) -> Result<(), MailboxSendError> {
         let _ = (mbox, ctype, payload, now, rng);
         Err(MailboxSendError::NotYet)
+    }
+
+    /// M5a §6.1: own device `maker` sent a newer own manifest, which is stored now. The change is
+    /// explained by it and waits for a post, as an op's does.
+    fn own_manifest_heard(&mut self, maker: &[u8; 16], before: &posting::Digests, now: u64) {
+        let heard = self.store.transaction_with(|tx, _| posting::heard(tx, maker, None, now));
+        if heard.is_ok()
+            && let Ok(after) = posting::digests(&self.store, &self.account)
+        {
+            let _ = posting::explained(&mut self.store, before, &after);
+        }
+        self.poster.look();
     }
 
     /// M5a §2.5 step 5, §2.6, §3.2 step 6: publishes the own manifest marked as not yet published
@@ -4067,7 +4142,7 @@ impl Live {
         }
         trace(format_args!("backup restored: {} blocked ({added} new)", b.blocked.len()));
         self.restoring.clear();
-        self.backup_dirty = true;
+        self.backup_changed();
         self.dirty = true;
         Some(b.blocked.len())
     }
@@ -4250,7 +4325,13 @@ impl Live {
                             // deletes the outbox rows of the devices it drops, and the router
                             // drops their bundles (Stand-in's review of step 5, finding 2)
                             let queued = queued_bundles(&self.store, &peer);
+                            // M5a §6.1: an own manifest is another own device's change of the
+                            // backup, which that device posts
+                            let before = from.filter(|_| peer == self.account.account_id).and_then(|d| Some((d, posting::digests(&self.store, &self.account).ok()?)));
                             if let Ok((decision, _)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
+                                if let (Some((maker, before)), ManifestDecision::Store { .. }) = (before, &decision) {
+                                    self.own_manifest_heard(&maker, &before, now);
+                                }
                                 forget_removed(&mut self.dev, &peer, &decision);
                                 if let ManifestDecision::Store { removed } = &decision {
                                     // M5a §4.4: a revoked own device is forgotten by the repair
@@ -5609,7 +5690,7 @@ mod aks_sender_tests {
 /// Two own devices of one account, linked (M5a §2.5): E with a session to N and to contact B's
 /// device, both stores holding the manifest that lists E and N and each other's prekey record.
 #[cfg(test)]
-mod own_fixture {
+pub(crate) mod own_fixture {
     use super::{known_devices, set_held_prekeys};
     use hp_crypto::test_rng::TestRng;
     use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
@@ -5623,11 +5704,11 @@ mod own_fixture {
     use hp_store::sql::params;
     use hp_store::Store;
 
-    pub(super) const T0: u64 = 1_800_000_000_000;
-    pub(super) const B: [u8; 32] = [0xB; 32];
-    pub(super) const BD: [u8; 16] = [3; 16];
+    pub(crate) const T0: u64 = 1_800_000_000_000;
+    pub(crate) const B: [u8; 32] = [0xB; 32];
+    pub(crate) const BD: [u8; 16] = [3; 16];
 
-    pub(super) struct Own {
+    pub(crate) struct Own {
         pub dirs: [std::path::PathBuf; 2],
         pub vault_e: InMemoryVault,
         pub store_e: Store,
@@ -5649,13 +5730,13 @@ mod own_fixture {
     }
 
     /// Contact B's one device, as E knows it.
-    pub(super) fn b_known() -> Known {
+    pub(crate) fn b_known() -> Known {
         let b = Device::new(B, BD, XWingSecretKey::from_seed(SecretBytes::from_array([4; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([5; 32])));
         let (spk_id, spk_pub) = b.spk_public();
         Known { account: B, device_id: BD, dik_pub: b.dik_public(), spk_id, spk_pub }
     }
 
-    pub(super) fn linked(name: &str, seed: u64) -> Own {
+    pub(crate) fn linked(name: &str, seed: u64) -> Own {
         let dirs = ["e", "n"].map(|x| {
             let d = std::env::temp_dir().join(format!("hp-node-{name}-{x}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&d);
@@ -5738,7 +5819,7 @@ mod own_fixture {
     }
 
     /// The (account, device) of each envelope of `evs` sent to one device.
-    pub(super) fn targets(evs: &[SEv]) -> Vec<([u8; 32], [u8; 16])> {
+    pub(crate) fn targets(evs: &[SEv]) -> Vec<([u8; 32], [u8; 16])> {
         evs.iter().filter_map(|e| if let SEv::Emit { to: Some(t), .. } = e { Some((t.account, t.device)) } else { None }).collect()
     }
 }
@@ -6160,6 +6241,38 @@ mod repair_tests {
         assert!(!account::blocked(&o.store_e, &X).unwrap());
         assert_eq!(syncstore::clock(o.store_e.conn()).unwrap(), clock);
         assert!(lww(&o.store_e, sync_kind::BLOCK, &X).is_none());
+        o.cleanup();
+    }
+
+    /// M5a §6.1 (orch): a repair can bring thousands of ops at once; the backup's contents are read
+    /// once before and once after the batch, not around every op, and not at all for a batch that
+    /// changes nothing of them.
+    #[test]
+    fn a_batch_of_a_thousand_ops_reads_the_backups_contents_once() {
+        use hp_identity::posting;
+        use hp_wire::sync::{OpId, SyncBody, SyncOp};
+        let mut o = linked("bp-batch", 940);
+        let e_id = o.e.device.device_id;
+        let mut r = Repair::new(&o.store_n, T0);
+        let op = |i: u64, body: SyncBody| SyncOp { id: OpId { counter: i, device_id: e_id }, body }.encode().unwrap().to_vec();
+        for i in 0..1_000u64 {
+            let mut a = [7; 32];
+            a[..8].copy_from_slice(&i.to_be_bytes());
+            r.heard(e_id, op(i + 1, SyncBody::Block { account_id: a, blocked_ms: T0, source: 1 }));
+        }
+        let step = |r: &mut Repair, o: &mut Own| r.step(&mut o.store_n, &o.n, &mut o.dev_n, T0 + 1, &mut o.rng);
+        let out = step(&mut r, &mut o);
+        assert_eq!((out.effects.len(), out.backup, r.digest_pairs), (1_000, true, 1));
+        let now = posting::digests(&o.store_n, &o.n).unwrap();
+        assert!(!posting::own_change(posting::state(o.store_n.conn()).unwrap().as_ref(), &now), "all of it is E's to post");
+        assert_eq!(posting::waiting(o.store_n.conn()).unwrap().iter().map(|w| (w.maker, w.counter)).collect::<Vec<_>>(), vec![(e_id, None)]);
+        // a label is not in the backup; a post is looked at, but changes nothing in it
+        r.heard(e_id, op(1_001, SyncBody::DeviceLabel { device_id: e_id, label: UserText(b"desk".to_vec()) }));
+        let out = step(&mut r, &mut o);
+        assert_eq!((out.backup, r.digest_pairs), (false, 1));
+        r.heard(e_id, op(1_002, SyncBody::BackupPosted { week: hp_identity::backup::week_of(T0), posted_ms: T0 }));
+        let out = step(&mut r, &mut o);
+        assert_eq!((out.backup, r.digest_pairs), (true, 1));
         o.cleanup();
     }
 }
@@ -7195,6 +7308,75 @@ mod mailbox_seam_tests {
         assert_eq!(got, Err(MailboxSendError::NotYet));
         let live = eng.live.as_ref().unwrap();
         assert_eq!(live.out.len(), out, "nothing queued");
+        drop(eng);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Until 6d no mailbox has a route: an active one gets nothing, and no own device is told of
+    /// a post. A confirmation from nowhere is not taken.
+    #[test]
+    fn without_a_driver_no_post_is_made_nor_announced() {
+        let (mut eng, rt, dir) = engine("mbox-none");
+        let live = eng.live.as_mut().unwrap();
+        let seed = live.account.root_seed(&live.store, &mut *eng.plat.vault, &mut NoAuth).unwrap();
+        live.recovery = Some(hp_identity::backup::RecoveryKeys::derive(&seed));
+        let mut rng = TestRng::seeded(93);
+        account::apply_mailbox_plan(&mut live.store, &hp_identity::mailbox::plan(&[], &[[0xB; 32]]), T0, &mut rng).unwrap();
+        live.store.conn().execute("UPDATE mailbox_own SET state = 2", []).unwrap();
+        live.on_mailboxes_changed();
+        for h in 0..4 {
+            live.backup_step(T0 + h * 3_600_000, &mut rng);
+        }
+        live.on_backup_confirmed(&[0xB; 32], 1, T0, 7, T0);
+        for t in ["backup_out", "backup_post", "backup_state", "backup_mailbox", "outbox"] {
+            let n: i64 = live.store.conn().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "{t}");
+        }
+        assert!(live.out.is_empty());
+        drop(eng);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An own manifest from another own device is that device's change: this one waits for its
+    /// post instead of making one of its own.
+    #[test]
+    fn an_own_manifest_from_another_own_device_is_its_change_to_post() {
+        let (mut eng, rt, dir) = engine("mbox-manifest");
+        let live = eng.live.as_mut().unwrap();
+        let own = live.account.account_id;
+        // another own device, listed; the contents as they are now are posted
+        let keys = live.account.aik(&live.store, &mut *eng.plat.vault, &mut NoAuth).unwrap();
+        let mut rng = TestRng::seeded(94);
+        let entry = |seed: u64, at: u64| {
+            let k = hp_identity::keys::DeviceKeys::generate(&mut TestRng::seeded(seed), &[]);
+            let id = k.device_id;
+            (Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: k, display_name: String::new() }.device_entry(at), id)
+        };
+        let (other, other_id) = entry(95, 2);
+        let me = live.account.device_entry(1);
+        let manifest = |devs: Vec<hp_wire::DeviceEntry>, live: &Live, rng: &mut TestRng| {
+            let (cur, _) = account::load_manifest(&live.store, &own).unwrap().unwrap();
+            hp_identity::manifest::build_manifest(&keys.aik, devs, vec![], cur.version, 1, rng).unwrap()
+        };
+        let m = manifest(vec![me.clone(), other.clone()], live, &mut rng);
+        account::accept_manifest(&mut live.store, &m, Some(&own), T0).unwrap();
+        let d = posting::digests(&live.store, &live.account).unwrap();
+        live.store
+            .conn()
+            .execute("INSERT INTO backup_state (id, user_digest, drift_digest, pieces, seen_user) VALUES (1, ?1, ?2, ?3, ?1)", params![&d.user[..], &d.drift[..], d.pieces])
+            .unwrap();
+        // it links a third one and sends the manifest
+        let m = manifest(vec![me, other, entry(96, 3).0], live, &mut rng);
+        let (ev, _rx) = mpsc::unbounded_channel();
+        live.identity_op(IdOp::Control(own, ctype::MANIFEST, m.clone().into(), Some(other_id)), T0 + 5, &mut rng, &ev);
+        assert_eq!(account::load_manifest(&live.store, &own).unwrap().unwrap().1, m);
+        let now = posting::digests(&live.store, &live.account).unwrap();
+        assert_ne!(now.user, d.user);
+        assert!(!posting::own_change(posting::state(live.store.conn()).unwrap().as_ref(), &now));
+        let waits = posting::waiting(live.store.conn()).unwrap();
+        assert_eq!(waits.iter().map(|w| (w.maker, w.counter)).collect::<Vec<_>>(), vec![(other_id, None)]);
         drop(eng);
         drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
