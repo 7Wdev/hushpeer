@@ -50,30 +50,47 @@ fn week_ok(week: u32, now: u64) -> bool {
     week <= week_of(now).saturating_add(1)
 }
 
-/// A held set's place in the order of posts: a greater one replaces it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Order {
+/// A post's place in the order of posts: a greater one replaces the held one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Order {
+    week: u32,
+    post_ms: u64,
+    device: Dev,
+}
+
+/// A set that a mailbox holds (orch, 7969974518; the relay store's own type once it is there).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeldSet {
     pub week: u32,
     pub post_ms: u64,
     pub device: Dev,
+    pub count: u8,
 }
 
-/// The sets a mailbox holds for its owners (C of orch's 7938602668, as in 7969634348). Whole sets
-/// only. Until the relay store has them itself, [`PieceSets`].
+impl HeldSet {
+    fn order(&self) -> Order {
+        Order { week: self.week, post_ms: self.post_ms, device: self.device }
+    }
+}
+
+/// The sets a mailbox holds for its owners: C of orch's 7938602668, with the signatures of
+/// 7969974518. Whole sets only; an expired one counts as none. Until the relay store has them
+/// itself, [`PieceSets`].
 pub(crate) trait Sets {
     /// Files the whole set of one post, `pieces` in order, in the place of the held one, if
-    /// `order` is greater than the held set's and it fits the quota and the cap. Returns whether
-    /// it did, and what is held now.
-    fn store_set(&mut self, owner: &Acc, quota: u64, order: Order, pieces: &[Piece], now: u64, expires: u64) -> Result<(bool, MailboxBackupHeld), StoreError>;
+    /// (`week`, `post_ms`, `device`) is greater than the held set's and it fits the quota and the
+    /// cap. Returns whether it did, and what is held now.
+    #[allow(clippy::too_many_arguments)]
+    fn store_set(&mut self, owner: &Acc, quota: u64, week: u32, post_ms: u64, device: &Dev, pieces: &[Piece], now: u64, expires: u64) -> Result<(bool, Option<HeldSet>), StoreError>;
     /// Moves the held set to `to_week`'s tags and renews its hold, if it is `tags.len()` pieces of
     /// the post made at `post_ms`, under `from_week`. Returns what is held now.
-    fn retag_set(&mut self, owner: &Acc, post_ms: u64, weeks: (u32, u32), tags: &[[u8; 8]], now: u64, expires: u64) -> Result<MailboxBackupHeld, StoreError>;
-    /// What is held, and its place in the order of posts.
-    fn held_set(&mut self, owner: &Acc, now: u64) -> Result<Option<(Order, u8)>, StoreError>;
+    #[allow(clippy::too_many_arguments)]
+    fn retag_set(&mut self, owner: &Acc, post_ms: u64, from_week: u32, to_week: u32, tags: &[[u8; 8]], now: u64, expires: u64) -> Result<Option<HeldSet>, StoreError>;
+    fn held_set(&mut self, owner: &Acc, now: u64) -> Result<Option<HeldSet>, StoreError>;
 }
 
-fn held(h: Option<(Order, u8)>) -> MailboxBackupHeld {
-    h.map_or(MailboxBackupHeld::NONE, |(o, count)| MailboxBackupHeld { week: o.week, post_ms: o.post_ms, count })
+fn answer(h: Option<HeldSet>) -> MailboxBackupHeld {
+    h.map_or(MailboxBackupHeld::NONE, |h| MailboxBackupHeld { week: h.week, post_ms: h.post_ms, count: h.count })
 }
 
 /// One post being put together.
@@ -126,8 +143,8 @@ impl Keeper {
         }
         let Some(u) = self.posts.remove(&link) else { return Ok(None) };
         match (u.pieces, quota) {
-            (Some(pieces), Some(quota)) => Ok(Some(sets.store_set(from.0, quota, order, &pieces, now, hold_until(order.week))?.1)),
-            _ => Ok(Some(held(sets.held_set(from.0, now)?))),
+            (Some(pieces), Some(quota)) => Ok(Some(answer(sets.store_set(from.0, quota, order.week, post_ms, from.1, &pieces, now, hold_until(order.week))?.1))),
+            _ => Ok(Some(answer(sets.held_set(from.0, now)?))),
         }
     }
 
@@ -135,9 +152,9 @@ impl Keeper {
     pub fn retag(&mut self, sets: &mut dyn Sets, owner: &Acc, post_ms: u64, r: &MailboxBackupRetag, serving: bool, now: u64) -> Result<MailboxBackupHeld, StoreError> {
         let expires = hold_until(r.to_week);
         if serving && week_ok(r.to_week, now) && expires > now {
-            return sets.retag_set(owner, post_ms, (r.from_week, r.to_week), &r.piece_tags, now, expires);
+            return Ok(answer(sets.retag_set(owner, post_ms, r.from_week, r.to_week, &r.piece_tags, now, expires)?));
         }
-        Ok(held(sets.held_set(owner, now)?))
+        Ok(answer(sets.held_set(owner, now)?))
     }
 
     /// Whether no post is being put together.
@@ -154,7 +171,7 @@ impl Keeper {
 
 /// Whether a post at `order` could take the held set's place, by what its first piece shows.
 fn may_come(sets: &mut dyn Sets, owner: &Acc, order: &Order, now: u64) -> Result<bool, StoreError> {
-    Ok(order.post_ms != 0 && week_ok(order.week, now) && week_ok(week_of(order.post_ms), now) && hold_until(order.week) > now && sets.held_set(owner, now)?.is_none_or(|(h, _)| *order > h))
+    Ok(order.post_ms != 0 && week_ok(order.week, now) && week_ok(week_of(order.post_ms), now) && hold_until(order.week) > now && sets.held_set(owner, now)?.is_none_or(|h| *order > h.order()))
 }
 
 /// [`Sets`] over the relay store's single pieces, **until its whole sets are there** (orch's C).
@@ -172,12 +189,12 @@ fn row_key(owner: &Acc) -> String {
 }
 
 impl PieceSets<'_> {
-    fn write_row(&mut self, owner: &Acc, row: Option<(Order, u8)>) -> Result<(), StoreError> {
+    fn write_row(&mut self, owner: &Acc, row: Option<HeldSet>) -> Result<(), StoreError> {
         self.0.transaction(|tx, _| {
             match row {
                 None => tx.execute("DELETE FROM settings WHERE key = ?1", [row_key(owner)])?,
-                Some((o, count)) => {
-                    let v = [&o.week.to_be_bytes()[..], &o.post_ms.to_be_bytes(), &o.device, &[count]].concat();
+                Some(h) => {
+                    let v = [&h.week.to_be_bytes()[..], &h.post_ms.to_be_bytes(), &h.device, &[h.count]].concat();
                     tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", hp_store::sql::params![row_key(owner), v])?
                 }
             };
@@ -187,57 +204,55 @@ impl PieceSets<'_> {
 }
 
 impl Sets for PieceSets<'_> {
-    fn store_set(&mut self, owner: &Acc, quota: u64, order: Order, pieces: &[Piece], now: u64, expires: u64) -> Result<(bool, MailboxBackupHeld), StoreError> {
+    fn store_set(&mut self, owner: &Acc, quota: u64, week: u32, post_ms: u64, device: &Dev, pieces: &[Piece], now: u64, expires: u64) -> Result<(bool, Option<HeldSet>), StoreError> {
         let was = self.held_set(owner, now)?;
+        let new = HeldSet { week, post_ms, device: *device, count: pieces.len() as u8 };
         // the set fits beside everything else, or it is refused before anything is dropped
         let need: u64 = pieces.iter().map(|(_, b)| b.len() as u64 + hp_wire::consts::RELAY_ITEM_OVERHEAD).sum();
         let (used, cap) = self.0.relay().totals()?;
-        if was.is_some_and(|(h, _)| order <= h) || need > quota || used.saturating_add(need) > cap {
-            return Ok((false, held(was)));
+        if was.is_some_and(|h| new.order() <= h.order()) || need > quota || used.saturating_add(need) > cap {
+            return Ok((false, was));
         }
         self.write_row(owner, None)?;
         self.0.relay().drop_bucket(hp_store::BucketKind::Recovery, owner)?;
         for (i, (tag, bytes)) in pieces.iter().enumerate() {
-            if !matches!(self.0.relay().store_piece(owner, quota, order.week, i as u8, tag, bytes, now, expires)?, PieceOutcome::Stored { .. }) {
+            if !matches!(self.0.relay().store_piece(owner, quota, week, i as u8, tag, bytes, now, expires)?, PieceOutcome::Stored { .. }) {
                 self.0.relay().drop_bucket(hp_store::BucketKind::Recovery, owner)?;
-                return Ok((false, MailboxBackupHeld::NONE));
+                return Ok((false, None));
             }
         }
-        let row = Some((order, pieces.len() as u8));
-        self.write_row(owner, row)?;
-        Ok((true, held(row)))
+        self.write_row(owner, Some(new))?;
+        Ok((true, Some(new)))
     }
 
-    fn retag_set(&mut self, owner: &Acc, post_ms: u64, (from, to): (u32, u32), tags: &[[u8; 8]], now: u64, expires: u64) -> Result<MailboxBackupHeld, StoreError> {
+    fn retag_set(&mut self, owner: &Acc, post_ms: u64, from: u32, to: u32, tags: &[[u8; 8]], now: u64, expires: u64) -> Result<Option<HeldSet>, StoreError> {
         let was = self.held_set(owner, now)?;
-        let Some((h, count)) = was.filter(|(h, n)| h.post_ms == post_ms && h.week == from && to > from && usize::from(*n) == tags.len()) else { return Ok(held(was)) };
-        let moved = self.0.relay().retag_pieces(owner, from, to, tags, expires)?;
+        let Some(h) = was.filter(|h| h.post_ms == post_ms && h.week == from && to > from && usize::from(h.count) == tags.len()) else { return Ok(was) };
         // moved already, if a stop came between the pieces and the row
-        let there = moved || matches!(tags.first(), Some(t) if self.0.relay().piece_by_tag(t, now)?.is_some());
-        if !there {
-            return Ok(held(was));
+        if !self.0.relay().retag_pieces(owner, from, to, tags, expires)? && !matches!(tags.first(), Some(t) if self.0.relay().piece_by_tag(t, now)?.is_some()) {
+            return Ok(was);
         }
-        let row = Some((Order { week: to, ..h }, count));
-        self.write_row(owner, row)?;
-        Ok(held(row))
+        let new = Some(HeldSet { week: to, ..h });
+        self.write_row(owner, new)?;
+        Ok(new)
     }
 
-    fn held_set(&mut self, owner: &Acc, now: u64) -> Result<Option<(Order, u8)>, StoreError> {
+    fn held_set(&mut self, owner: &Acc, now: u64) -> Result<Option<HeldSet>, StoreError> {
         use hp_store::sql::OptionalExtension;
         let v: Option<Vec<u8>> = self.0.conn().query_row("SELECT value FROM settings WHERE key = ?1", [row_key(owner)], |r| r.get(0)).optional()?;
         let Some(v) = v else { return Ok(None) };
-        let parse = || -> Option<(Order, u8)> {
-            let (week, rest) = v.split_first_chunk::<4>()?;
-            let (post, rest) = rest.split_first_chunk::<8>()?;
-            let (device, rest) = rest.split_first_chunk::<16>()?;
-            let [count] = rest else { return None };
-            Some((Order { week: u32::from_be_bytes(*week), post_ms: u64::from_be_bytes(*post), device: *device }, *count))
-        };
         // the pieces ran out, or went with a block: nothing is held
         if self.0.relay().bucket_empty(hp_store::BucketKind::Recovery, owner, now)? {
             self.write_row(owner, None)?;
             return Ok(None);
         }
+        let parse = || -> Option<HeldSet> {
+            let (week, rest) = v.split_first_chunk::<4>()?;
+            let (post, rest) = rest.split_first_chunk::<8>()?;
+            let (device, rest) = rest.split_first_chunk::<16>()?;
+            let [count] = rest else { return None };
+            Some(HeldSet { week: u32::from_be_bytes(*week), post_ms: u64::from_be_bytes(*post), device: *device, count: *count })
+        };
         Ok(parse())
     }
 }

@@ -293,7 +293,7 @@ enum MailboxSendError {
     /// Not one of this account's active mailboxes (`account::current_mailboxes`), or an object
     /// that is not a valid `MAILBOX_BACKUP` or `MAILBOX_BACKUP_RETAG`, or none at all.
     NotAllowed,
-    /// No device of the mailbox has a live bound link ([`Live::backup_route`]).
+    /// No device of the mailbox has a live bound link ([`Live::backup_route`]) and a session.
     NoLink,
 }
 
@@ -4327,11 +4327,12 @@ impl Live {
         if links.is_empty() {
             return Err(MailboxSendError::NoLink);
         }
-        for (dev, link) in links {
-            self.backups.start(dev, link, sent_ms, objects);
+        for (dev, link) in &links {
+            self.backups.start(*dev, *link, sent_ms, objects);
         }
         self.pump_backups(now, rng);
-        Ok(())
+        // given up at once: no session with any of these devices
+        if links.keys().any(|d| self.backups.has(d)) { Ok(()) } else { Err(MailboxSendError::NoLink) }
     }
 
     fn is_active_mailbox(&self, acc: &[u8; 32]) -> bool {

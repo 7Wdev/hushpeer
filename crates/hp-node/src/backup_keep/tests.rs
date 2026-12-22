@@ -245,7 +245,7 @@ fn a_stop_while_a_set_is_filed_never_leaves_a_mixture_that_counts() {
     sets.write_row(&OWNER, None).unwrap();
     let p = post(wk, 2, 3).remove(1);
     sets.0.relay().store_piece(&OWNER, Q, wk, 1, &p.piece_tag, &p.piece.encode().unwrap(), T0, hold_until(wk)).unwrap();
-    assert_eq!(sets.held_set(&OWNER, T0).unwrap(), None);
+    assert!(sets.held_set(&OWNER, T0).unwrap().is_none());
     assert_eq!(w.retag(T0, wk, wk + 1, 3, true, T0), MailboxBackupHeld::NONE);
     assert_eq!(w.send(1, &D1, T0 + 1, post(wk, 3, 2), T0), h(wk, T0 + 1, 2));
     assert_eq!(w.filled(wk), Some(3));

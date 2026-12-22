@@ -70,6 +70,11 @@ impl Transfers {
         Some((*to, t.link, t.sent_ms, t.window.clone()))
     }
 
+    /// Whether `to` is being sent something, or was on its present link.
+    pub fn has(&self, to: &Dev) -> bool {
+        self.by_dev.contains_key(to)
+    }
+
     /// Nothing can be sealed for `to` (no session): given up until it is handed over again.
     pub fn give_up(&mut self, to: &Dev) {
         self.by_dev.remove(to);
@@ -165,6 +170,6 @@ mod tests {
         assert_eq!((t.waiting(&M), t.waiting(&n)), (0, 9 - WINDOW));
         assert!(!t.low_sent(7) && t.low_sent(8));
         t.give_up(&n);
-        assert!(t.next().is_none());
+        assert!(t.next().is_none() && !t.has(&n));
     }
 }
