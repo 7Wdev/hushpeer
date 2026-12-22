@@ -2101,7 +2101,7 @@ impl Engine {
                     (_, Some(p)) => (ctype::TEXT_PREVIEW, p),
                     (Some(t), None) => {
                         let ex = live.excerpt(&conv.0, &t.0);
-                        let mut p = t.0.to_vec();
+                        let mut p = live.real_target(&conv.0, &t.0).to_vec();
                         p.push(ex.len() as u8);
                         p.extend_from_slice(ex.as_bytes());
                         p.extend_from_slice(text.as_bytes());
@@ -2116,7 +2116,7 @@ impl Engine {
                 if emoji.is_empty() || emoji.len() > 32 {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "emoji");
                 }
-                let mut p = target.0.to_vec();
+                let mut p = live.real_target(&conv.0, &target.0).to_vec();
                 p.push(if add { 1 } else { 2 });
                 p.push(emoji.len() as u8);
                 p.extend_from_slice(emoji.as_bytes());
@@ -2131,7 +2131,7 @@ impl Engine {
                 if text.is_empty() {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "empty text");
                 }
-                let mut p = target.0.to_vec();
+                let mut p = live.real_target(&conv.0, &target.0).to_vec();
                 p.extend_from_slice(text.as_bytes());
                 live.send_obj(&peer, ctype::EDIT, p, now, rng);
             }
@@ -2140,7 +2140,8 @@ impl Engine {
                 if !live.own_within(&conv.0, &target.0, now, false) {
                     return err(&self.ev, Some(id), ErrorKind::NotAllowed, "not own");
                 }
-                live.send_obj(&peer, ctype::DELETE, target.0.to_vec(), now, rng);
+                let t = live.real_target(&conv.0, &target.0).to_vec();
+                live.send_obj(&peer, ctype::DELETE, t, now, rng);
             }
             Command::Forward { from_conv, message, to_conv } => {
                 let Some(peer) = live.peer_of(&to_conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
@@ -3351,6 +3352,11 @@ impl Live {
             e.push(ch);
         }
         e
+    }
+
+    /// What a command on the shown message `id` names (`view::real_target`).
+    fn real_target(&self, conv: &[u8; 16], id: &[u8; 8]) -> [u8; 8] {
+        view::real_target(self.store.conn(), conv, id).unwrap_or(*id)
     }
 
     fn own_within(&self, conv: &[u8; 16], target: &[u8; 8], now: u64, window: bool) -> bool {
@@ -9648,6 +9654,62 @@ mod own_copy_tests {
         // nor in memory
         let g = &w.eng.live.as_ref().unwrap().dev.graphs[&B];
         assert!(!g.nodes.values().any(|n| n.content.windows(6).any(|x| x == b"secret")), "in the graph");
+        w.end();
+    }
+
+    /// E lacks a message that N wrote and has N's edit of it, shown in its place. What E's user does
+    /// with what is shown names the message itself, which is what the other devices have: a reaction,
+    /// a reply, an edit, and a delete, which is a delete for everyone of the message.
+    #[test]
+    fn a_command_on_an_edit_in_a_messages_place_names_the_message() {
+        let mut w = W::new("own-stand", 125);
+        let (missing, _) = w.n_writes(ctype::TEXT, b"never got here".to_vec());
+        let shown = w.say(ctype::EDIT, on(&missing, b"edited"));
+        assert_eq!(w.item(&shown).text, "edited", "control: shown in its place");
+        w.events();
+        let conv = crate::api::ConvId(conv_of(&B));
+        let target = crate::api::MessageId(shown);
+        let before = w.eng.live.as_ref().unwrap().dev.graphs[&B].nodes.len();
+        let cmds = vec![
+            crate::api::Command::React { conv, target, emoji: "+".into(), add: true },
+            crate::api::Command::SendText { conv, text: "a reply".into(), reply_to: Some(target), preview: None },
+            crate::api::Command::Edit { conv, target, text: "edited on E".into() },
+        ];
+        let sent = |w: &W| -> Vec<(u8, Vec<u8>)> {
+            let me = w.eng.live.as_ref().unwrap().dev.device_id;
+            let mut v: Vec<(u64, u8, Vec<u8>)> = w.eng.live.as_ref().unwrap().dev.graphs[&B].nodes.values().filter(|n| n.sender_device == me).map(|n| { let o = ContentObject::decode(&n.content).unwrap(); (o.sent_ms, o.ctype, o.payload.clone()) }).collect();
+            v.sort();
+            v.into_iter().map(|(_, c, p)| (c, p)).collect()
+        };
+        for (k, c) in cmds.into_iter().enumerate() {
+            let t = w.t + 1_000;
+            w.at(t);
+            w.eng.input(super::EngineInput::Command(k as u64 + 1, c));
+            w.eng.commit_and_release();
+        }
+        let v = sent(&w);
+        assert_eq!(v.iter().map(|x| x.0).collect::<Vec<_>>(), vec![ctype::REACTION, ctype::REPLY, ctype::EDIT]);
+        assert!(v.iter().all(|x| x.1[..8] == missing), "each names the message");
+        assert_eq!(w.eng.live.as_ref().unwrap().dev.graphs[&B].nodes.len(), before + 3);
+        // E's own edit is shown there now, with the reaction
+        let s = &w.eng.live.as_ref().unwrap().store;
+        let now: Vec<u8> = s.conn().query_row("SELECT message_id FROM message WHERE stand_in_for = ?1", [&missing[..]], |r| r.get(0)).unwrap();
+        let now: [u8; 8] = now.try_into().unwrap();
+        let i = w.item(&now);
+        assert_eq!((i.text.as_str(), i.reactions), ("edited on E", vec![("+".to_string(), 1, true)]));
+        assert!(w.events().iter().any(|e| matches!(e, Event::MessageChanged { item, .. } if item.id.0 == shown && !item.reactions.is_empty())), "the app is told of the reaction");
+        // the delete
+        let t = w.t + 1_000;
+        w.at(t);
+        w.eng.input(super::EngineInput::Command(9, crate::api::Command::Delete { conv, target: crate::api::MessageId(now) }));
+        w.eng.commit_and_release();
+        assert_eq!(sent(&w).last().unwrap(), &(ctype::DELETE, missing.to_vec()));
+        let left: i64 = w.eng.live.as_ref().unwrap().store.conn().query_row("SELECT count(*) FROM message WHERE stand_in_for IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "nothing is shown there any more");
+        for t in ["edited on E", "never got here"] {
+            let f: Vec<String> = w.found(t).0.into_iter().filter(|f| !f.starts_with("outbox")).collect();
+            assert!(f.is_empty(), "{t}: {f:?}");
+        }
         w.end();
     }
 

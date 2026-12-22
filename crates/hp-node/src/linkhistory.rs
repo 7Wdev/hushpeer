@@ -613,8 +613,10 @@ impl Importer {
                     // on a target N got live, or none yet (as a live reaction is kept); not on a
                     // deleted one
                     let l = live(tx, &conv, &target)?;
-                    if l != Some(false) && insert_reaction(tx, &conv, &target, &sender, add, &emoji)? && l.is_some() {
-                        fx.push(Effect::Changed { conv, id: target });
+                    if l != Some(false) && insert_reaction(tx, &conv, &target, &sender, add, &emoji)? {
+                        // the target, or an edit N already shows in its place
+                        let shown = if l.is_some() { vec![target] } else { view::shown_for(tx, &conv, &target)? };
+                        fx.extend(shown.into_iter().map(|id| Effect::Changed { conv, id }));
                     }
                 }
                 _ => {}

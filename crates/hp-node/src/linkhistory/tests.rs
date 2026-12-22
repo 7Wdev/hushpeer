@@ -1014,3 +1014,23 @@ fn an_edit_copied_after_a_later_one_applied_leaves_no_text() {
     assert_eq!(shows(&n, 0x21), Some(("third text".to_string(), true)));
     assert_eq!(view::found_in(n.conn(), "second text"), Vec::<String>::new());
 }
+
+/// Bob reacted on E to a message that neither device has; N already shows Bob's edit in its place,
+/// which came live. The copied reaction shows there, and the app is told of what it shows.
+#[test]
+fn a_copied_reaction_shows_on_the_edit_in_its_messages_place() {
+    let mut e = n_with_bob("react-e");
+    live(&mut e, &BOB, 0x71, &BOB, &react(2_000, 0x70, true));
+    let mut n = n_with_bob("react-n");
+    live(&mut n, &BOB, 0x72, &BOB, &edit(3_000, 0x70, "edited"));
+    let mut imp = Importer::new();
+    let cs = commits(&mut e, 50, 0);
+    let mut fx = Vec::new();
+    for (i, c) in cs.iter().enumerate() {
+        let last = (i + 1 == cs.len()).then_some(&FIN);
+        fx.extend(n.transaction(|tx, _| imp.import(tx, c, last)).unwrap().effects);
+    }
+    let i = crate::view::item(n.conn(), &cv(&BOB), &[0x72; 8], &ALICE).unwrap().unwrap();
+    assert_eq!((i.text.as_str(), i.reactions.len()), ("edited", 1));
+    assert!(fx.contains(&Effect::Changed { conv: cv(&BOB), id: [0x72; 8] }), "{fx:?}");
+}

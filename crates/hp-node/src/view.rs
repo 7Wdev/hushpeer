@@ -247,6 +247,7 @@ pub fn arrive(tx: &Transaction<'_>, a: &Arrival<'_>) -> Result<Vec<Effect>, Stor
                     params![&a.conv[..], &target[..], &a.sender[..], emoji, if add { 1 } else { 2 }, a.graph_pos],
                 )?;
                 fx.push(Effect::Changed { conv: a.conv, id: target });
+                fx.extend(shown_for(tx, &a.conv, &target)?.into_iter().map(|id| Effect::Changed { conv: a.conv, id }));
             }
         }
         Content::Delivered(ids) | Content::Read(ids) if !own => {
@@ -479,7 +480,8 @@ pub fn expire(tx: &Transaction<'_>, now_ms: u64) -> Result<Vec<Effect>, StoreErr
         let Ok(orig) = ContentObject::decode(&body) else { continue };
         let Some(marker) = deleted_body(&orig, &id) else { continue };
         tx.execute("UPDATE message SET body = ?1, deleted = 2 WHERE conv_id = ?2 AND message_id = ?3", params![marker, &c, &i])?;
-        tx.execute("DELETE FROM reaction WHERE conv_id = ?1 AND target = ?2", params![&c, &i])?;
+        // (of an edit shown in a message's place: those of the message)
+        tx.execute("DELETE FROM reaction WHERE conv_id = ?1 AND target IN (?2, (SELECT stand_in_for FROM message WHERE conv_id = ?1 AND message_id = ?2))", params![&c, &i])?;
         // B8: an edit shown in its target's place keeps its text nowhere once it expires
         tx.execute("DELETE FROM pending_edit WHERE conv_id = ?1 AND message_id = ?2", params![&c, &i])?;
         fx.push(Effect::Body { conv, id });
@@ -489,17 +491,33 @@ pub fn expire(tx: &Transaction<'_>, now_ms: u64) -> Result<Vec<Effect>, StoreErr
     Ok(fx)
 }
 
+/// The message that a command on the shown message `id` is about: `id` itself, or, for an edit
+/// shown in the place of a message this device lacks, that message. The other devices hold the
+/// message, and show nothing under the edit's id.
+pub fn real_target(conn: &hp_store::sql::Connection, conv: &[u8; 16], id: &[u8; 8]) -> Result<[u8; 8], StoreError> {
+    let t: Option<Option<Vec<u8>>> = conn.query_row("SELECT stand_in_for FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &id[..]], |r| r.get(0)).optional()?;
+    Ok(t.flatten().and_then(|v| v.as_slice().try_into().ok()).unwrap_or(*id))
+}
+
+/// The edits shown in the place of message `target`, which this device lacks, the last one last.
+pub fn shown_for(conn: &hp_store::sql::Connection, conv: &[u8; 16], target: &[u8; 8]) -> Result<Vec<[u8; 8]>, StoreError> {
+    let mut st = conn.prepare("SELECT message_id FROM message WHERE conv_id = ?1 AND stand_in_for = ?2 ORDER BY graph_pos, rowid")?;
+    let it = st.query_map(params![&conv[..], &target[..]], |r| r.get::<_, Vec<u8>>(0))?;
+    Ok(it.collect::<Result<Vec<_>, _>>()?.into_iter().filter_map(|v| v.as_slice().try_into().ok()).collect())
+}
+
 /// Renders one row (`None` if it is not a shown message).
 pub fn item(conn: &hp_store::sql::Connection, conv: &[u8; 16], id: &[u8; 8], own: &[u8; 32]) -> Result<Option<MessageItem>, StoreError> {
-    type R = (Vec<u8>, i64, i64, Vec<u8>, i64, i64, Option<i64>, bool);
+    type R = (Vec<u8>, i64, i64, Vec<u8>, i64, i64, Option<i64>, Option<Vec<u8>>);
     let r: Option<R> = conn
         .query_row(
-            "SELECT sender_account_id, sent_ms, content_type, body, edited, deleted, expires_ms, stand_in_for IS NOT NULL FROM message WHERE conv_id = ?1 AND message_id = ?2",
+            "SELECT sender_account_id, sent_ms, content_type, body, edited, deleted, expires_ms, stand_in_for FROM message WHERE conv_id = ?1 AND message_id = ?2",
             params![&conv[..], &id[..]],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )
         .optional()?;
-    let Some((sender, sent_ms, ct, body, edited, deleted, expires, stand_in)) = r else { return Ok(None) };
+    let Some((sender, sent_ms, ct, body, edited, deleted, expires, in_place_of)) = r else { return Ok(None) };
+    let stand_in = in_place_of.is_some();
     // B8: an edit shown in place of a message this device lacks is shown as that message, edited
     if !is_shown(ct as u8) && !stand_in {
         return Ok(None);
@@ -531,7 +549,9 @@ pub fn item(conn: &hp_store::sql::Connection, conv: &[u8; 16], id: &[u8; 8], own
             Ok(Content::Text(t)) => item.text = t,
             Ok(Content::Reply { target, excerpt, text }) => {
                 item.text = text;
-                item.reply_to = Some((MessageId(target), excerpt));
+                // of a message this device lacks: to the edit shown in its place, if there is one
+                let to = shown_for(conn, conv, &target)?.pop();
+                item.reply_to = Some((MessageId(to.unwrap_or(target)), excerpt));
             }
             Ok(Content::TextPreview { text, url, title, description }) => {
                 item.text = text;
@@ -542,7 +562,9 @@ pub fn item(conn: &hp_store::sql::Connection, conv: &[u8; 16], id: &[u8; 8], own
         }
     }
     let mut st = conn.prepare("SELECT emoji, account FROM reaction WHERE conv_id = ?1 AND target = ?2 AND op = 1 ORDER BY emoji")?;
-    let it = st.query_map(params![&conv[..], &id[..]], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+    // B8: those of the message, for an edit shown in its place
+    let of = in_place_of.unwrap_or_else(|| id.to_vec());
+    let it = st.query_map(params![&conv[..], &of], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
     for x in it {
         let (e, acc) = x?;
         let mine = acc == own[..];
@@ -691,6 +713,65 @@ mod tests {
                 assert_eq!(got, vec![None, want2, None, Some(5), None, None], "sent before it; under it; the contact's; one that has an expiry; an edit; a deleted one");
             }
         }
+    }
+
+    fn react(target: u8, add: bool, emoji: &str) -> Vec<u8> {
+        [&[target; 8][..], &[if add { 1 } else { 2 }, emoji.len() as u8], emoji.as_bytes()].concat()
+    }
+
+    fn reply(target: u8, text: &str) -> Vec<u8> {
+        [&[target; 8][..], &[3], b"old", text.as_bytes()].concat()
+    }
+
+    fn rendered(d: &Db, id: u8) -> MessageItem {
+        item(d.store.conn(), &CONV, &[id; 8], &ALICE).unwrap().expect("shown")
+    }
+
+    /// Message 1 of Bob's is not here; his edit 2 is shown in its place. What others say about
+    /// message 1 is about what is shown: reactions, before and after the edit came, and replies.
+    /// When a later edit takes its place, or the message itself comes, they stay with it.
+    #[test]
+    fn what_names_a_missing_message_shows_on_the_edit_in_its_place() {
+        let mut d = db("stand-react");
+        arrive_msg(&mut d, 10, ALICE, obj(ctype::REACTION, T0 + 1, react(1, true, "+")), 1);
+        arrive_msg(&mut d, 2, BOB, obj(ctype::EDIT, T0 + 1_000, edit(1, "edited")), 2);
+        assert_eq!(rendered(&d, 2).reactions, vec![("+".to_string(), 1, true)], "the one that came first");
+        let fx = arrive_msg(&mut d, 11, BOB, obj(ctype::REACTION, T0 + 2_000, react(1, true, "+")), 3);
+        assert!(fx.contains(&Effect::Changed { conv: CONV, id: [2; 8] }), "the app is told of what it shows: {fx:?}");
+        assert_eq!(rendered(&d, 2).reactions, vec![("+".to_string(), 2, true)]);
+        arrive_msg(&mut d, 12, BOB, obj(ctype::REPLY, T0 + 3_000, reply(1, "a reply")), 4);
+        assert_eq!(rendered(&d, 12).reply_to.map(|r| r.0 .0), Some([2; 8]), "a reply leads to what is shown");
+        // taken back
+        arrive_msg(&mut d, 13, BOB, obj(ctype::REACTION, T0 + 4_000, react(1, false, "+")), 5);
+        assert_eq!(rendered(&d, 2).reactions, vec![("+".to_string(), 1, true)]);
+        // a later edit is shown instead
+        arrive_msg(&mut d, 3, BOB, obj(ctype::EDIT, T0 + 5_000, edit(1, "edited again")), 6);
+        assert_eq!(rendered(&d, 3).reactions, vec![("+".to_string(), 1, true)]);
+        assert_eq!(rendered(&d, 12).reply_to.map(|r| r.0 .0), Some([3; 8]));
+        assert_eq!((real_target(d.store.conn(), &CONV, &[3; 8]).unwrap(), real_target(d.store.conn(), &CONV, &[12; 8]).unwrap()), ([1; 8], [12; 8]), "what a command on it names");
+        // the message itself
+        arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"old".to_vec()), 0);
+        let i = rendered(&d, 1);
+        assert_eq!((i.text.as_str(), i.reactions), ("edited again", vec![("+".to_string(), 1, true)]));
+        assert_eq!(rendered(&d, 12).reply_to.map(|r| r.0 .0), Some([1; 8]));
+        assert_eq!(real_target(d.store.conn(), &CONV, &[1; 8]).unwrap(), [1; 8]);
+    }
+
+    /// An edit shown in a message's place that expires takes the message's reactions with it.
+    #[test]
+    fn an_expired_edit_in_a_messages_place_leaves_no_reactions() {
+        let mut d = db("stand-expire");
+        d.store.conn().execute("UPDATE conversation SET disappearing_s = 60", []).unwrap();
+        arrive_msg(&mut d, 2, BOB, obj(ctype::EDIT, T0, edit(1, "edited")), 1);
+        arrive_msg(&mut d, 11, ALICE, obj(ctype::REACTION, T0 + 1, react(1, true, "+")), 2);
+        arrive_msg(&mut d, 12, ALICE, obj(ctype::REACTION, T0 + 1, react(9, true, "+")), 3);
+        d.store.transaction(|tx, _| expire(tx, T0 + 60_000).map(|_| ())).unwrap();
+        assert!(rendered(&d, 2).deleted, "control: expired");
+        let left: Vec<Vec<u8>> = {
+            let mut st = d.store.conn().prepare("SELECT target FROM reaction").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+        };
+        assert_eq!(left, vec![vec![9u8; 8]], "only the other message's");
     }
 
     #[test]
