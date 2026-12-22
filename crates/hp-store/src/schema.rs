@@ -295,12 +295,18 @@ mod tests {
         ok("INSERT INTO rotation_unsent (id, spk_id) VALUES (1, 2)").unwrap();
         assert!(ok("INSERT INTO rotation_unsent (id, aks_version) VALUES (2, 3)").is_err());
         ok("UPDATE rotation_unsent SET spk_id = NULL, aks_version = 3 WHERE id = 1").unwrap();
+        // §6.3: one restore under way; its blob's order, week and bytes come together
+        ok("INSERT INTO restore_state (id, deadline_ms) VALUES (1, 5)").unwrap();
+        assert!(ok("INSERT INTO restore_state (id, deadline_ms) VALUES (2, 5)").is_err());
+        assert!(ok("UPDATE restore_state SET seq = 3").is_err());
+        assert!(ok("UPDATE restore_state SET v1_blocks = zeroblob(35)").is_err());
+        ok("UPDATE restore_state SET seq = 3, seq_device = zeroblob(16), made_week = 9, base_sealed = x'01', v1_blocks = zeroblob(72)").unwrap();
         // §2.5 step 6: a held setup, sealed, keyed by its setup id
         ok("INSERT INTO held_setup (setup_id, setup_sealed, arrived_ms) VALUES (zeroblob(16), x'01', 5)").unwrap();
         assert!(ok("INSERT INTO held_setup (setup_id, setup_sealed, arrived_ms) VALUES (zeroblob(16), x'02', 6)").is_err());
         assert!(ok("INSERT INTO held_setup (setup_id, setup_sealed, arrived_ms) VALUES (zeroblob(15), x'01', 5)").is_err());
         assert!(ok("INSERT INTO held_setup (setup_id, arrived_ms) VALUES (x'01010101010101010101010101010101', 5)").is_err());
-        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "link_setup_pending", "backup_state", "rotation_unsent", "held_setup"] {
+        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "link_setup_pending", "backup_state", "restore_state", "rotation_unsent", "held_setup"] {
             let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
@@ -326,7 +332,7 @@ mod tests {
         let si: i64 = c.query_row("SELECT count(*) FROM pragma_table_info('message') WHERE name = 'stand_in_for' AND dflt_value IS NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(si, 1, "a message stands in for none");
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "link_contact_device", "held_setup"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "restore_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "link_contact_device", "held_setup"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }

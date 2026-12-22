@@ -142,6 +142,12 @@ fn put_clock(tx: &Transaction<'_>, c: &SyncClock) -> Result<()> {
     Ok(())
 }
 
+/// The clock moves up to `to`, if it is lower (a restore, M5a §6.1).
+pub(crate) fn raise_clock(tx: &Transaction<'_>, to: u64) -> Result<()> {
+    let c = clock(tx)?;
+    put_clock(tx, &SyncClock::new(c.counter().max(to))?)
+}
+
 fn lww_id(conn: &Connection, kind: u8, key: &[u8]) -> Result<Option<OpId>> {
     let r: Option<(i64, Vec<u8>)> = conn.query_row("SELECT counter, device_id FROM sync_lww WHERE kind = ?1 AND key = ?2", params![kind, key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     r.map(|(c, d)| id_of(c, &d)).transpose()
@@ -278,7 +284,7 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result
 }
 
 /// The rows `account::block` deletes (its stored manifest stays, as there).
-fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<()> {
+pub(crate) fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<()> {
     for t in ["DELETE FROM session WHERE peer_account_id = ?1", "DELETE FROM prekey WHERE account_id = ?1", "DELETE FROM request WHERE requester_id = ?1"] {
         tx.execute(t, [&account[..]])?;
     }

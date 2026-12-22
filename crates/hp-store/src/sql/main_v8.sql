@@ -61,6 +61,17 @@ CREATE TABLE contact_presence (      -- ALGORITHMS §10 inputs, 14 days
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE backup_state (id INTEGER PRIMARY KEY CHECK (id = 1),
   last_week INTEGER, last_post_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+-- §6.3 step 1 (step 6e, in place; orch 2026-12-22): a restore whose search for backups is under way.
+-- The row is written with the restored account and deleted in the transaction that ends the search.
+CREATE TABLE restore_state (id INTEGER PRIMARY KEY CHECK (id = 1),
+  deadline_ms INTEGER NOT NULL,            -- when the search ends
+  seq INTEGER CHECK (seq IS NULL OR seq >= 1), seq_device BLOB CHECK (seq_device IS NULL OR length(seq_device) = 16),
+  made_week INTEGER,                       -- the order and week of the blob the restore stands on; NULL: none found yet
+  base_sealed BLOB,                        -- that blob without the user's decisions, for the merge of a newer one
+  newer_sealed BLOB,                       -- a newer blob that waits for the account slot to be unlocked
+  v1_blocks BLOB NOT NULL DEFAULT x'' CHECK (length(v1_blocks) % 36 = 0),   -- blocks only a version 1 copy brought: week (4, BE) ‖ account_id
+  ver INTEGER NOT NULL DEFAULT 1,
+  CHECK ((seq IS NULL) = (seq_device IS NULL) AND (seq IS NULL) = (made_week IS NULL) AND (seq IS NULL) = (base_sealed IS NULL)));
 CREATE TABLE sync_tombstone_contact (account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
   until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contacts is not yet in the outbox

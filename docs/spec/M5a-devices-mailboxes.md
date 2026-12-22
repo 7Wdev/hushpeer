@@ -627,6 +627,7 @@ An unchanged backup is not posted again. Each week (`week_of`, M4 §15.8), the d
   - It starts from the first blob that opens.
   - A later blob with a greater `(seq, seq_device)` replaces it whole, not entry by entry, so removals and unblocks in the newer blob win too. Actions the user takes after the restore stay on top.
   - A blob found under a week earlier than its `made_week` is discarded, because only a mailbox could have moved it there.
+- **The restored device posts above the lost one** (orch, 2026-12-22). In the restore's transaction the sync clock moves to `max(seq, now_s)`, and to `now_s` at least when the search ends, found or not. So a later restore picks this device's post, also over a newer blob that this one never found. `now_s` counts at most `SYNC_COUNTER_JUMP − 1` here, so a clock far ahead cannot make ops that another device refuses. For the same reason a restored account's first address key set has version `now_s`, not 1 (M1a A2): contacts of the lost device may hold a set of it already.
 - *Residual (recorded):* a mailbox that kept an older blob can serve it, and if it is the only one that answers, the restorer cannot know of a newer one. M4 has the same limit. Five mailboxes and 14 weeks of lookback make it unlikely. A v1 anchor copy from a later week than the chosen blob's `made_week` still adds its blocks (blocks are only added, never removed, by this), so an anchor can undo a rollback of the blocklist.
 
 **What a mailbox carries** (the sealed size is the padded plaintext + 28 B):
@@ -711,7 +712,15 @@ R does not have the contacts' manifests or prekey records, and contacts do not k
 
 **The restore, step by step** (R; ALGORITHMS §15 plans each step's path):
 
-1. **Start at once.** R uses the first backup blob that opens and does not wait out `RESTORE_SEARCH_MS`. A blob found later with a greater `(seq, seq_device)` replaces it whole (§6.1); R's own changes since the restore stay on top.
+1. **Start at once.** R uses the first backup blob that opens and does not wait out `RESTORE_SEARCH_MS` (10 min). A blob found later with a greater `(seq, seq_device)` replaces it whole (§6.1); R's own changes since the restore stay on top (orch, 2026-12-22; `hp-identity::restore`):
+   - **Three states are compared:** the *base* (the blob the restore stands on), the store now, and the newer blob. What the user changed since the base wins: a block or unblock, a contact added or removed, a nickname, the verified flag, a reusable invite made, revoked or relabelled, a setting. Everything else follows the newer blob, so what it no longer holds goes. If in doubt whether the user blocked an account, the block stays. A contact the user made since the restore is not blocked by a blob.
+   - **With no base:** a user who acts before the first blob arrives (an invite accepted, a block) keeps all of it, and that blob goes in by the same rules.
+   - **The next base** is the newer blob with the user's decisions taken out, so that they still show when a third blob comes, even one that agreed with them in between.
+   - **Keys.** Every replacement makes a new own set above every set held. The blob's set is listened on for `RESTORE_BEACON_HOLD`, this device's last one as after a rotation. The mailboxes are the blob's, with new keys, but never an account that is blocked or gone; a mailbox that the newer blob dropped is released (§5.2). Of a contact's address key sets the highest stays the current one.
+   - **The manifest** changes only when the blob's `manifest_floor` is not below the current version. Only then is the AIK needed. If the user does not unlock it, nothing changes, and the blob waits in `restore_state` for the next unlock.
+   - **A version 1 copy** does not end the search. Its blocks go in only if it is from a later week than the chosen blob, never one the user undid nor of a contact the user made since. They are kept apart (`restore_state.v1_blocks`), so that a version 2 blob from the same or a later week takes out those it does not hold, unless the user made them.
+   - **R posts no backup until the search ends.** It would overwrite one it has not found yet.
+   - The search, its base and a waiting blob are in the store (`restore_state`, §7.7), so a restart does not end it. The row is written with the restored account and deleted in the transaction that ends the search.
 2. **New device.** R makes its device keys, its manifest and its prekey record. The manifest's version is above `manifest_floor`, and it carries one AIK triple signature: 0.15 s on the S24, about 0.8 s on a 2018 A53.
 3. **New address key set.** R rotates at once to version v + 1 (V4, §3.2), with a new `beacon_seed`, and sends v + 1 in each session as it forms. For `RESTORE_BEACON_HOLD` it also:
    - keeps listening on version v's tags, registered at its anchors;
@@ -826,7 +835,8 @@ Step 6d (mailbox duty, §5 and §6.3 steps 2 to 6) and step 6e (backup posting, 
 |---|---|---|
 | `hp-identity::account` | `current_mailboxes(&Store) -> Result<Vec<OwnMailbox>>`, `OwnMailbox { slot: u8, account_id: [u8; 32], active: bool, since_ms: u64 }`: the `mailbox_own` rows, asked and active, in slot order, never a blocked account's. `since_ms` is `asked_ms`; 6d's `accept` sets it to the accept's time. | built |
 | `hp-identity::account` | `begin_restore_v2(store, account, keys, &AccountBackupV2, now_ms, rng) -> Result<RestoredV2>`: the first blob that opened, a thin wrapper of `restore_v2` (a fresh store only). | built |
-| `hp-identity::account` | `replace_restore_v2(..)`, same arguments: a later blob with a greater `(seq, seq_device)` replaces the restore whole, the user's own changes since on top. | stub: `IdentityError::NotYet`, changes nothing (6e) |
+| `hp-identity::account` | `replace_restore_v2(..)`, with `Option<&AccountKeys>`: a later blob with a greater `(seq, seq_device)` replaces the restore whole, the user's own changes since on top (§6.3 step 1). Also the first blob, when the store is no longer fresh. `NeedsUnlock` without the keys when `restore::needs_manifest` says so. Its `RestoredV2` also names the mailboxes to release and the contacts that went. | built (6e) |
+| `hp-identity::restore` | `state`, `needs_manifest`, `keep_newer`, `add_v1_blocks`, `end_search`: the search under way (`restore_state`). | built (6e); called by 6e's engine side, not yet |
 | `hp-store::RelayStore` | `store_piece(owner, quota, week, index, &tag, bytes, now_ms, expires_ms) -> Result<PieceOutcome>`: the owner's bucket of kind 5 (`Recovery`, relay migration 2), the piece filed under its `piece_tag` in `item.tag`. The newest week only: a later week drops the older pieces, the same piece of the same week is replaced, an older week is `Stale`; over the quota or the cap is `Rejected` and changes nothing. One transaction. | built |
 | `hp-store::RelayStore` | `retag_pieces(owner, from_week, to_week, &[tag], expires_ms) -> Result<bool>`: moves exactly the held pieces `0..n` of `from_week` to `to_week` under the new tags and renews their hold; anything else changes nothing (§6.1). | built |
 | `hp-store::RelayStore` | `piece_by_tag(&tag, now_ms) -> Result<Option<Vec<u8>>>`: the unexpired piece under `tag` in any recovery bucket (a restorer's fetch by tag). | built |
@@ -1154,6 +1164,13 @@ CREATE TABLE contact_presence (      -- ALGORITHMS §10 inputs, 14 days
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE backup_state (id INTEGER PRIMARY KEY CHECK (id = 1),
   last_week INTEGER, last_post_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE restore_state (id INTEGER PRIMARY KEY CHECK (id = 1),   -- §6.3 step 1 (step 6e, in place): the search under way
+  deadline_ms INTEGER NOT NULL,
+  seq INTEGER, seq_device BLOB, made_week INTEGER,   -- the blob the restore stands on; all NULL: none found yet
+  base_sealed BLOB,                  -- that blob without the user's decisions, sealed with the store's sealer
+  newer_sealed BLOB,                 -- a newer blob that waits for the account slot to be unlocked
+  v1_blocks BLOB NOT NULL DEFAULT x'',   -- blocks only a version 1 copy brought: week (4, BE) ‖ account_id each
+  ver INTEGER NOT NULL DEFAULT 1);   -- and CHECKs: the lengths; seq, seq_device, made_week and base_sealed together
 CREATE TABLE sync_tombstone_contact (account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
   until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contacts is not yet in the outbox
