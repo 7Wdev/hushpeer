@@ -356,9 +356,10 @@ pub(crate) fn ready(conn: &Connection, now: u64, reachable: &dyn Fn(&[u8; 32], &
 }
 
 /// Whether the store still holds the content object of message `id` as it was sent. Not when it was
-/// deleted, has expired, or was edited or replaced since: the graph in memory keeps the first
-/// content until the next start, and that text must not go out again (HLD §6.5). A message not
-/// committed yet has no row and is as it was sent.
+/// deleted, has expired, or was edited or replaced since: its text must not go out again (HLD
+/// §6.5), and the object that stands in for it does not have its id. The store is asked, not the
+/// graph in memory, which takes the change only after the commit. A message not committed yet has
+/// no row and is as it was sent.
 fn as_sent(conn: &Connection, conv: &[u8; 32], id: &[u8; 8], sender: &[u8; 32], device: &[u8; 16]) -> bool {
     let row = conn
         .query_row("SELECT deleted, body FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&hp_session::store::conv_id(conv)[..], &id[..]], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))

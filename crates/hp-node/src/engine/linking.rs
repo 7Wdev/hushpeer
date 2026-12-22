@@ -372,7 +372,8 @@ impl Engine {
                 DlOut::Effects(fx) => {
                     // written in the import's own transaction: only their events go now, with no
                     // engine commit (which re-encodes every session) for the copy alone
-                    if let Some(live) = self.live.as_ref() {
+                    if let Some(live) = self.live.as_mut() {
+                        live.take_bodies(&fx);
                         for f in &fx {
                             live.emit_effect(f, &self.ev);
                         }

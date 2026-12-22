@@ -22,6 +22,9 @@ pub enum Effect {
     State { conv: [u8; 16], id: [u8; 8], state: Delivery },
     /// B8: a row shown in place of a message this device lacked is no longer shown.
     Removed { conv: [u8; 16], id: [u8; 8] },
+    /// The row's stored content object was replaced (an edit applied, or the marker of a deleted,
+    /// expired or replaced text): the graph in memory takes it too. No API event of its own.
+    Body { conv: [u8; 16], id: [u8; 8] },
 }
 
 /// The marker body of a deleted or expired message: a Delete content object naming the message
@@ -33,11 +36,12 @@ pub fn deleted_body(orig: &ContentObject, id: &[u8; 8]) -> Option<Vec<u8>> {
 /// Replaces the text of edit `id` (its content object `body`) by the marker: its row keeps the id
 /// and the parents, as a deleted message's does, is shown nowhere, and is held no more.
 /// `deleted`: 1 deleted or replaced, 2 expired with its message.
-fn strip_edit(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8], body: &[u8], deleted: i64) -> Result<(), StoreError> {
+fn strip_edit(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8], body: &[u8], deleted: i64, fx: &mut Vec<Effect>) -> Result<(), StoreError> {
     let Ok(o) = ContentObject::decode(body) else { return Ok(()) };
     let Some(marker) = deleted_body(&o, id) else { return Ok(()) };
     tx.prepare_cached("UPDATE message SET body = ?1, deleted = ?2, stand_in_for = NULL WHERE conv_id = ?3 AND message_id = ?4")?.execute(params![marker, deleted, &conv[..], &id[..]])?;
     tx.prepare_cached("DELETE FROM pending_edit WHERE conv_id = ?1 AND message_id = ?2")?.execute(params![&conv[..], &id[..]])?;
+    fx.push(Effect::Body { conv: *conv, id: *id });
     Ok(())
 }
 
@@ -55,10 +59,10 @@ fn edits_of(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8]) -> Result<V
 /// No text of a message outlives it, and a replaced text is not kept (HLD §6.5): the edits of
 /// `target` lose theirs, all but `keep`, the one in force. An own device or a contact's new one
 /// that lacks the message may still need that one.
-fn strip_edits(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], keep: Option<&[u8; 8]>, deleted: i64) -> Result<(), StoreError> {
+fn strip_edits(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], keep: Option<&[u8; 8]>, deleted: i64, fx: &mut Vec<Effect>) -> Result<(), StoreError> {
     for (id, body) in edits_of(tx, conv, target)? {
         if Some(&id) != keep {
-            strip_edit(tx, conv, &id, &body, deleted)?;
+            strip_edit(tx, conv, &id, &body, deleted, fx)?;
         }
     }
     Ok(())
@@ -66,10 +70,10 @@ fn strip_edits(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], keep: Op
 
 /// The same after a history copy brought edits of `target`, which is here: all of them if it is
 /// deleted or has expired; else, if there are several, those whose text is not the one it shows.
-pub fn settle_edits(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8]) -> Result<(), StoreError> {
+pub fn settle_edits(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], fx: &mut Vec<Effect>) -> Result<(), StoreError> {
     let Some(t) = row(tx, conv, target)? else { return Ok(()) };
     if t.deleted != 0 {
-        return strip_edits(tx, conv, target, None, t.deleted);
+        return strip_edits(tx, conv, target, None, t.deleted, fx);
     }
     let edits = edits_of(tx, conv, target)?;
     if edits.len() < 2 {
@@ -82,7 +86,7 @@ pub fn settle_edits(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8]) -> 
     for (id, body) in edits {
         let same = ContentObject::decode(&body).is_ok_and(|o| matches!(Content::parse(&o), Ok(Content::Edit { text, .. }) if text == shows));
         if !same {
-            strip_edit(tx, conv, &id, &body, 1)?;
+            strip_edit(tx, conv, &id, &body, 1, fx)?;
         }
     }
     Ok(())
@@ -107,7 +111,7 @@ fn row(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8]) -> Result<Option<Row
 
 /// Applies an edit to `target` if the rules allow (same sender account, within 24 h). Returns
 /// whether it applied; `None` when the target is not held (the caller holds the edit).
-fn apply_edit(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], editor: &[u8; 32], edit_sent_ms: u64, text: &str) -> Result<Option<bool>, StoreError> {
+fn apply_edit(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], editor: &[u8; 32], edit_sent_ms: u64, text: &str, fx: &mut Vec<Effect>) -> Result<Option<bool>, StoreError> {
     let Some(t) = row(tx, conv, target)? else { return Ok(None) };
     if t.sender != editor[..] || t.deleted != 0 || edit_sent_ms.saturating_sub(t.sent_ms) > EDIT_WINDOW.as_millis() as u64 {
         return Ok(Some(false));
@@ -129,11 +133,12 @@ fn apply_edit(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], editor: &
     let new = ContentObject { ctype: orig.ctype, sent_ms: orig.sent_ms, parents: orig.parents.clone(), payload };
     let Ok(bytes) = new.encode() else { return Ok(Some(false)) };
     tx.execute("UPDATE message SET body = ?1, edited = 1 WHERE conv_id = ?2 AND message_id = ?3", params![bytes, &conv[..], &target[..]])?;
+    fx.push(Effect::Body { conv: *conv, id: *target });
     Ok(Some(true))
 }
 
 /// Applies a delete for everyone: only the original sender (group admins: M5).
-fn apply_delete(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], deleter: &[u8; 32]) -> Result<Option<bool>, StoreError> {
+fn apply_delete(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], deleter: &[u8; 32], fx: &mut Vec<Effect>) -> Result<Option<bool>, StoreError> {
     let Some(t) = row(tx, conv, target)? else { return Ok(None) };
     if t.sender != deleter[..] || t.deleted != 0 {
         return Ok(Some(false));
@@ -142,7 +147,8 @@ fn apply_delete(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], deleter
     let Some(body) = deleted_body(&orig, target) else { return Ok(Some(false)) };
     tx.execute("UPDATE message SET body = ?1, deleted = 1 WHERE conv_id = ?2 AND message_id = ?3", params![body, &conv[..], &target[..]])?;
     tx.execute("DELETE FROM reaction WHERE conv_id = ?1 AND target = ?2", params![&conv[..], &target[..]])?;
-    strip_edits(tx, conv, target, None, 1)?;
+    fx.push(Effect::Body { conv: *conv, id: *target });
+    strip_edits(tx, conv, target, None, 1, fx)?;
     Ok(Some(true))
 }
 
@@ -202,13 +208,13 @@ pub fn arrive(tx: &Transaction<'_>, a: &Arrival<'_>) -> Result<Vec<Effect>, Stor
         }
         Content::Edit { target, text } => {
             tx.execute("UPDATE message SET edit_of = ?1 WHERE conv_id = ?2 AND message_id = ?3", params![&target[..], &a.conv[..], &a.id[..]])?;
-            match apply_edit(tx, &a.conv, &target, &a.sender, obj.sent_ms, &text)? {
+            match apply_edit(tx, &a.conv, &target, &a.sender, obj.sent_ms, &text, &mut fx)? {
                 Some(true) => {
-                    strip_edits(tx, &a.conv, &target, Some(&a.id), 1)?;
+                    strip_edits(tx, &a.conv, &target, Some(&a.id), 1, &mut fx)?;
                     fx.push(Effect::Changed { conv: a.conv, id: target });
                 }
                 // never to be shown: its message is deleted or expired, not its sender's, or too old
-                Some(false) => strip_edit(tx, &a.conv, &a.id, a.content, 1)?,
+                Some(false) => strip_edit(tx, &a.conv, &a.id, a.content, 1, &mut fx)?,
                 None if hold(tx, a, &target)? => {
                     // B8: shown in the target's place, unless its sender already deleted the target
                     if held_delete(tx, &a.conv, &target, &a.sender)? {
@@ -220,7 +226,7 @@ pub fn arrive(tx: &Transaction<'_>, a: &Arrival<'_>) -> Result<Vec<Effect>, Stor
                 None => {}
             }
         }
-        Content::Delete { target } => match apply_delete(tx, &a.conv, &target, &a.sender)? {
+        Content::Delete { target } => match apply_delete(tx, &a.conv, &target, &a.sender, &mut fx)? {
             Some(true) => fx.push(Effect::Changed { conv: a.conv, id: target }),
             Some(false) => {}
             // B8: its sender's edits waiting for the target can never show: they go, text and all
@@ -282,24 +288,24 @@ pub fn apply_held(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8]) -> Result
         match Content::parse(&o) {
             Ok(Content::Edit { text, .. }) => {
                 let Ok(hid) = <[u8; 8]>::try_from(hid.as_slice()) else { continue };
-                if apply_edit(tx, conv, id, &sender, o.sent_ms, &text)? == Some(true) {
+                if apply_edit(tx, conv, id, &sender, o.sent_ms, &text, &mut fx)? == Some(true) {
                     in_force = Some(hid);
                     fx.push(Effect::Changed { conv: *conv, id: *id });
                 } else {
                     refused.push((hid, body));
                 }
             }
-            Ok(Content::Delete { .. }) if apply_delete(tx, conv, id, &sender)? == Some(true) => {
+            Ok(Content::Delete { .. }) if apply_delete(tx, conv, id, &sender, &mut fx)? == Some(true) => {
                 fx.push(Effect::Changed { conv: *conv, id: *id });
             }
             _ => {}
         }
     }
     if in_force.is_some() {
-        strip_edits(tx, conv, id, in_force.as_ref(), 1)?;
+        strip_edits(tx, conv, id, in_force.as_ref(), 1, &mut fx)?;
     }
     for (hid, body) in refused {
-        strip_edit(tx, conv, &hid, &body, 1)?;
+        strip_edit(tx, conv, &hid, &body, 1, &mut fx)?;
     }
     // B8: the edits shown in its place go; the edited message, if one applied, replaces them
     fx.extend(unshow(tx, conv, id, None)?);
@@ -435,7 +441,7 @@ fn drop_edits(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], sender: &
         if o.ctype != ctype::EDIT {
             continue;
         }
-        strip_edit(tx, conv, &id, &body, 1)?;
+        strip_edit(tx, conv, &id, &body, 1, &mut fx)?;
         if shown {
             fx.push(Effect::Removed { conv: *conv, id });
         }
@@ -460,7 +466,8 @@ pub fn expire(tx: &Transaction<'_>, now_ms: u64) -> Result<Vec<Effect>, StoreErr
         tx.execute("DELETE FROM reaction WHERE conv_id = ?1 AND target = ?2", params![&c, &i])?;
         // B8: an edit shown in its target's place keeps its text nowhere once it expires
         tx.execute("DELETE FROM pending_edit WHERE conv_id = ?1 AND message_id = ?2", params![&c, &i])?;
-        strip_edits(tx, &conv, &id, None, 2)?;
+        fx.push(Effect::Body { conv, id });
+        strip_edits(tx, &conv, &id, None, 2, &mut fx)?;
         fx.push(Effect::Changed { conv, id });
     }
     Ok(fx)
@@ -595,10 +602,23 @@ mod tests {
             .unwrap();
     }
 
+    fn bodies(d: &Db) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+        let mut st = d.store.conn().prepare("SELECT message_id, body FROM message").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|x| x.unwrap()).collect()
+    }
+
+    /// Every row whose body changed since `before` is named by a `Body` effect, and no other.
+    fn bodies_named(d: &Db, before: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>, fx: &[Effect]) {
+        let changed: std::collections::BTreeSet<Vec<u8>> = bodies(d).into_iter().filter(|(i, b)| before.get(i) != Some(b)).map(|(i, _)| i).collect();
+        let named: std::collections::BTreeSet<Vec<u8>> = fx.iter().filter_map(|f| if let Effect::Body { id, .. } = f { Some(id.to_vec()) } else { None }).collect();
+        assert_eq!(changed, named, "the rows whose body changed, and those the graph is told of");
+    }
+
     /// Inserts the message row (as the session commit does), then runs the view rule.
     fn arrive_rr(d: &mut Db, id: u8, sender: [u8; 32], body: Vec<u8>, pos: i64, rr: bool) -> Vec<Effect> {
         insert(d, id, sender, &body);
         let sent = ContentObject::decode(&body).unwrap().sent_ms;
+        let before = bodies(d);
         let mut fx = Vec::new();
         d.store
             .transaction(|tx, _| {
@@ -606,6 +626,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        bodies_named(d, &before, &fx);
         fx
     }
 
@@ -660,7 +681,7 @@ mod tests {
         let mut d = db("late");
         arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"old".to_vec()), 1);
         let fx = arrive_msg(&mut d, 2, BOB, obj(ctype::EDIT, T0 + 24 * 3_600_000 + 1, edit(1, "too late")), 2);
-        assert!(fx.is_empty());
+        assert_eq!(fx, vec![Effect::Body { conv: CONV, id: [2; 8] }], "nothing shown changes: only the refused edit's own text goes");
         assert_eq!(text_of(&d, 1), ("old".into(), false, false));
     }
 
@@ -760,7 +781,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(fx, vec![Effect::Changed { conv: CONV, id: [2; 8] }]);
+        assert_eq!(fx, vec![Effect::Body { conv: CONV, id: [2; 8] }, Effect::Changed { conv: CONV, id: [2; 8] }]);
         assert!(text_of(&d, 2).2);
         assert!(!body_has(&d, b"vanishing"));
     }
@@ -843,7 +864,7 @@ mod tests {
         let mut d = db("stand-in-del");
         arrive_msg(&mut d, 2, BOB, obj(ctype::EDIT, T0 + 1000, edit(1, "fixed")), 2);
         let fx = arrive_msg(&mut d, 3, BOB, obj(ctype::DELETE, T0 + 2000, [1u8; 8].to_vec()), 3);
-        assert_eq!(fx, vec![Effect::Removed { conv: CONV, id: [2; 8] }]);
+        assert_eq!(fx, vec![Effect::Body { conv: CONV, id: [2; 8] }, Effect::Removed { conv: CONV, id: [2; 8] }]);
         assert_eq!(shown(&d, 2), None);
         assert!(!body_has(&d, b"fixed"));
         assert_eq!(held(&d), 1, "only the delete waits");
@@ -873,7 +894,15 @@ mod tests {
 
     fn expire_at(d: &mut Db, id: u8, at: u64) {
         d.store.conn().execute("UPDATE message SET expires_ms = ?1 WHERE message_id = ?2", params![at as i64, &[id; 8][..]]).unwrap();
-        d.store.transaction(|tx, _| expire(tx, at).map(|_| ())).unwrap();
+        let before = bodies(d);
+        let mut fx = Vec::new();
+        d.store
+            .transaction(|tx, _| {
+                fx = expire(tx, at)?;
+                Ok(())
+            })
+            .unwrap();
+        bodies_named(d, &before, &fx);
     }
 
     const NONE: Vec<String> = Vec::new();

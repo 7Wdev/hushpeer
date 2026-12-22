@@ -91,12 +91,35 @@ fn the_snapshot_orders_conversations_by_activity_and_messages_newest_first() {
     assert_eq!(snap.ids[0], vec![[3; 8], [2; 8], [1; 8]]);
 }
 
-/// Runs a whole copy from `e` to `n` through devhistory, with the store side on both ends.
+/// What N's graph in memory holds after an import: the content of each message, by id.
+type Mem = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
+
+fn stored(s: &Store) -> Mem {
+    let mut st = s.conn().prepare("SELECT message_id, body FROM message").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|x| x.unwrap()).collect()
+}
+
+/// As the engine does with a committed import: its nodes, then the bodies its effects name.
+fn take(mem: &mut Mem, n: &Store, out: Imported) {
+    for x in out.nodes {
+        mem.insert(x.id.to_vec(), x.node.content);
+    }
+    let now = stored(n);
+    for f in out.effects {
+        if let Effect::Body { id, .. } = f {
+            mem.insert(id.to_vec(), now[&id.to_vec()].clone());
+        }
+    }
+}
+
+/// Runs a whole copy from `e` to `n` through devhistory, with the store side on both ends. N's
+/// graph in memory holds after it what its store holds.
 fn copy(e: &mut Store, n: &mut Store, now: u64) -> Importer {
     let snap = e.transaction(|tx, _| Snapshot::take(tx)).unwrap();
     let mut tx_e = HistorySender::new(&snap.plan);
     let mut rx = HistoryReceiver::default();
     let mut imp = Importer::new();
+    let mut mem = stored(n);
     loop {
         while tx_e.wants_units() {
             let Some(u) = tx_e.next_unit() else { break };
@@ -109,9 +132,11 @@ fn copy(e: &mut Store, n: &mut Store, now: u64) -> Importer {
             _ => unreachable!(),
         };
         for c in cs {
-            n.transaction(|tx, _| imp.import(tx, &c.items, c.last.then_some(&FIN))).unwrap();
+            let out = n.transaction(|tx, _| imp.import(tx, &c.items, c.last.then_some(&FIN))).unwrap();
+            take(&mut mem, n, out);
             rx.committed(c.upto).unwrap();
             if tx_e.on_ack(c.upto).unwrap() == Acked::Done {
+                assert!(mem == stored(n), "N's graph in memory differs from its store");
                 return imp;
             }
         }
@@ -940,9 +965,12 @@ fn an_edit_copied_after_its_message_was_deleted_leaves_no_text() {
     live(&mut n, &BOB, 0x24, &BOB, &del(9_700, 0x21));
     let cs = commits(&mut e, 1, 0);
     let mut imp = Importer::new();
+    let mut mem = stored(&n);
     for c in &cs[..cs.len() - 1] {
-        n.transaction(|tx, _| imp.import(tx, c, None)).unwrap();
+        let out = n.transaction(|tx, _| imp.import(tx, c, None)).unwrap();
+        take(&mut mem, &n, out);
     }
+    assert!(mem == stored(&n), "N's graph in memory differs from its store");
     assert_eq!(n.conn().query_row("SELECT count(*) FROM message WHERE message_id = ?1", [&[0x22u8; 8][..]], |r| r.get::<_, i64>(0)).unwrap(), 1, "control: copied");
     assert_eq!(view::found_in(n.conn(), "edited text"), Vec::<String>::new());
 }
@@ -979,7 +1007,10 @@ fn an_edit_copied_after_a_later_one_applied_leaves_no_text() {
     let mut imp = Importer::new();
     n.transaction(|tx, _| imp.import(tx, &items[..cut], None)).unwrap();
     live(&mut n, &BOB, 0x23, &BOB, &edit(9_700, 0x21, "third text"));
-    n.transaction(|tx, _| imp.import(tx, &items[cut..], Some(&FIN))).unwrap();
+    let mut mem = stored(&n);
+    let out = n.transaction(|tx, _| imp.import(tx, &items[cut..], Some(&FIN))).unwrap();
+    take(&mut mem, &n, out);
+    assert!(mem == stored(&n), "N's graph in memory differs from its store");
     assert_eq!(shows(&n, 0x21), Some(("third text".to_string(), true)));
     assert_eq!(view::found_in(n.conn(), "second text"), Vec::<String>::new());
 }

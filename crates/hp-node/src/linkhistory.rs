@@ -522,7 +522,7 @@ impl Importer {
                     if let Some(t) = edits
                         && live(tx, &h.conv_id, &t)? == Some(false)
                     {
-                        view::settle_edits(tx, &h.conv_id, &t)?;
+                        view::settle_edits(tx, &h.conv_id, &t, &mut out.effects)?;
                     }
                     if !h.deleted && matches!(obj.ctype, ctype::EDIT | ctype::DELETE | ctype::REACTION) {
                         self.ops.push((h.conv_id, h.message_id, h.graph_pos as i64));
@@ -587,7 +587,7 @@ impl Importer {
                     // E has applied or refused it: its target came with the copy. N may have
                     // applied a later one, which it got live
                     if self.copied.contains(&(conv, target)) {
-                        view::settle_edits(tx, &conv, &target)?;
+                        view::settle_edits(tx, &conv, &target, &mut fx)?;
                         continue;
                     }
                     let left = match room.entry(conv) {

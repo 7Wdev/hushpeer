@@ -2232,6 +2232,8 @@ impl Engine {
         });
         live.dirty = false;
         live.repair.committed();
+        // before anything can return: what the store now holds, whether or not the commit went
+        live.take_bodies(&fx);
         if let Err(e) = r {
             // the lists on a live link go with the session state they were sealed with
             live.repair.lists_released(false);
@@ -3795,6 +3797,28 @@ impl Live {
         }
     }
 
+    /// The rows of `fx` whose stored content object was replaced: the graph in memory takes it, so
+    /// a text that is gone from the store is gone from memory too, without a restart.
+    fn take_bodies(&mut self, fx: &[Effect]) {
+        if !fx.iter().any(|f| matches!(f, Effect::Body { .. })) {
+            return;
+        }
+        // one statement in one read transaction for them all, since an expiry pass can name
+        // thousands: 6 ms for 10 000 rows, against 1 420 ms with `prepare_cached` for each
+        // (2026-12-22; `view::apply_held` met the same)
+        let Ok(tx) = self.store.conn().unchecked_transaction() else { return };
+        let Ok(mut st) = tx.prepare("SELECT c.peer_account_id, m.body FROM message m JOIN conversation c ON c.conv_id = m.conv_id WHERE m.conv_id = ?1 AND m.message_id = ?2") else { return };
+        for f in fx {
+            let Effect::Body { conv, id } = f else { continue };
+            let row = st.query_row(params![&conv[..], &id[..]], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)));
+            if let Ok((peer, body)) = row
+                && let Ok(peer) = <[u8; 32]>::try_from(peer.as_slice())
+            {
+                self.dev.replace_content(&peer, id, body);
+            }
+        }
+    }
+
     fn emit_effect(&self, f: &Effect, ev: &mpsc::UnboundedSender<Event>) {
         let own = self.account.account_id;
         match f {
@@ -3814,6 +3838,7 @@ impl Live {
             Effect::Removed { conv, id } => {
                 let _ = ev.send(Event::MessageRemoved { conv: ConvId(*conv), id: MessageId(*id) });
             }
+            Effect::Body { .. } => {}
         }
     }
 
@@ -6330,6 +6355,129 @@ mod linkonly_tests {
         drop(eng);
         drop(rt);
         drop((store_n, dev_n));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// HLD §6.5 in memory (orch, 2026-12-22): once a message's text is gone from the store, or was
+/// replaced there, the message graph the engine keeps does not hold it either. In process, through
+/// E's engine and its own commits, without links.
+#[cfg(test)]
+mod graph_text_tests {
+    use super::own_fixture::{linked, Own, B, T0};
+    use super::{conv_of, Config, Engine, Platform};
+    use crate::devlink::DlOut;
+    use crate::linkhistory::NewNode;
+    use crate::power::{Clock, SimulatedPower};
+    use hp_crypto::test_rng::TestRng;
+    use hp_platform::{KeyVault, NoAuth};
+    use hp_session::graph::Graph;
+    use hp_store::sql::params;
+    use hp_wire::session::ctype;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    struct At(u64);
+    impl Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    fn start(dir: &std::path::Path, vault: Box<dyn KeyVault + Send>, now: u64) -> (Engine, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (me, _) = mpsc::unbounded_channel();
+        let (ev, _) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.to_path_buf());
+        cfg.discovery = false;
+        let plat = Platform {
+            vault,
+            auth: Box::new(NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(now)),
+            rng: Box::new(TestRng::seeded(7)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
+        e.open_existing().unwrap();
+        (e, rt)
+    }
+
+    fn graph(eng: &Engine) -> &Graph {
+        &eng.live.as_ref().unwrap().dev.graphs[&B]
+    }
+
+    fn holds(g: &Graph, t: &str) -> bool {
+        g.nodes.values().any(|n| n.content.windows(t.len()).any(|w| w == t.as_bytes()))
+    }
+
+    #[test]
+    fn no_text_that_left_the_store_stays_in_the_graph() {
+        let Own { dirs, vault_e, mut store_e, e, mut dev_e, store_n, n, dev_n, mut rng, .. } = linked("graph-text", 99);
+        hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop((store_e, dev_e, e, store_n, n, dev_n));
+        let now = T0 + 60_000;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now);
+        let mut t = T0;
+        let mut say = |eng: &mut Engine, ct: u8, p: Vec<u8>| -> [u8; 8] {
+            t += 1_000;
+            eng.live.as_mut().unwrap().send_obj(&B, ct, p, t, &mut rng).unwrap()
+        };
+        let ed = |id: &[u8; 8], w: &str| [&id[..], w.as_bytes()].concat();
+        // deleted, expired, edited twice; and one written and deleted within one commit
+        let a = say(&mut eng, ctype::TEXT, b"text a".to_vec());
+        eng.commit_and_release();
+        say(&mut eng, ctype::EDIT, ed(&a, "text a one"));
+        let x = say(&mut eng, ctype::TEXT, b"text x".to_vec());
+        eng.commit_and_release();
+        say(&mut eng, ctype::EDIT, ed(&x, "text x one"));
+        let c = say(&mut eng, ctype::TEXT, b"text c".to_vec());
+        eng.commit_and_release();
+        say(&mut eng, ctype::EDIT, ed(&c, "text c one"));
+        eng.commit_and_release();
+        assert!(holds(graph(&eng), "text a one") && holds(graph(&eng), "text x one") && holds(graph(&eng), "text c one"), "control: in force");
+        let (ids, order) = (graph(&eng).nodes.keys().copied().collect::<Vec<_>>(), graph(&eng).order());
+        say(&mut eng, ctype::DELETE, a.to_vec());
+        say(&mut eng, ctype::EDIT, ed(&c, "text two"));
+        let d = say(&mut eng, ctype::TEXT, b"text d".to_vec());
+        say(&mut eng, ctype::DELETE, d.to_vec());
+        eng.live.as_mut().unwrap().store.conn().execute("UPDATE message SET expires_ms = ?1 WHERE conv_id = ?2 AND message_id = ?3", params![now as i64, &conv_of(&B)[..], &x[..]]).unwrap();
+        eng.commit_and_release();
+        let g = graph(&eng).clone();
+        for w in ["text a", "text x", "text c", "text d"] {
+            assert!(!holds(&g, w), "the graph still holds '{w}'");
+        }
+        assert!(holds(&g, "text two"), "the edit in force stays");
+        // nothing moved: the messages from before are there, in the order they had
+        assert!(ids.iter().all(|i| g.nodes.contains_key(i)));
+        assert_eq!(g.order().into_iter().filter(|i| ids.contains(i)).collect::<Vec<_>>(), order);
+        // and the graph is, node for node, the one the next start loads
+        let Engine { plat, .. } = eng;
+        drop(rt);
+        let (eng, rt) = start(&dirs[0], plat.vault, now + 1);
+        let r = graph(&eng);
+        assert_eq!(r.order(), g.order());
+        assert_eq!((r.gaps(), r.parents_for_new()), (g.gaps(), g.parents_for_new()));
+        assert!(*r == g, "a node differs from the one loaded");
+        // a history copy: its import hands the node as it came, then names the rows it changed
+        // since (here the copied message was deleted on this device meanwhile)
+        let mut eng = eng;
+        let o = hp_wire::session::ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: b"text copied".to_vec() };
+        let id = [0x77; 8];
+        eng.live.as_ref().unwrap().store.conn().execute(
+            "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, deleted) VALUES (?1, ?2, ?3, zeroblob(16), ?4, ?4, 1, ?5, 1, 1)",
+            params![&conv_of(&B)[..], &id[..], &B[..], T0 as i64, crate::view::deleted_body(&o, &id).unwrap()],
+        ).unwrap();
+        let node = hp_session::graph::Node { sent_ms: T0, parents: vec![], sender_account: B, sender_device: [0; 16], content: o.encode().unwrap() };
+        eng.dl_outs(vec![DlOut::Nodes(vec![NewNode { peer: B, id, node }])], now + 2);
+        assert!(holds(graph(&eng), "text copied"), "control: in the graph");
+        eng.dl_outs(vec![DlOut::Effects(vec![crate::view::Effect::Body { conv: conv_of(&B), id }])], now + 2);
+        assert!(!holds(graph(&eng), "text copied") && graph(&eng).nodes.contains_key(&id));
+        drop((eng, rt));
         for d in dirs {
             let _ = std::fs::remove_dir_all(&d);
         }

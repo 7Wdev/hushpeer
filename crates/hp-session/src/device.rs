@@ -612,6 +612,21 @@ impl Device {
         self.graphs.entry(conv).or_default().add(id, node);
     }
 
+    /// The stored content object of message `id` was replaced (its text was edited, or is gone and
+    /// a marker stands in for it): the graph takes it as `store::load` would at the next start, so
+    /// no text stays in memory longer than in the store. Records no row change. Only an object with
+    /// the same `sent_ms` and parents is taken, so the ids, the order and the gaps stay as they
+    /// are; returns whether it was.
+    pub fn replace_content(&mut self, conv: &[u8; 32], id: &[u8; 8], content: Vec<u8>) -> bool {
+        let Some(n) = self.graphs.get_mut(conv).and_then(|g| g.nodes.get_mut(id)) else { return false };
+        if !ContentObject::decode(&content).is_ok_and(|o| o.sent_ms == n.sent_ms && o.parents == n.parents) {
+            return false;
+        }
+        zeroize::Zeroize::zeroize(&mut n.content);
+        n.content = content;
+        true
+    }
+
     /// Restores a stored `seen_envelope` entry (loading; records no row change).
     pub fn restore_seen(&mut self, hash: [u8; 16], at_ms: u64) {
         self.seen_env.insert(hash, at_ms);
