@@ -3099,10 +3099,6 @@ struct Publish {
     to: Vec<[u8; 32]>,
 }
 
-/// The own manifest that a link, a revocation or a restore stored with its
-/// `manifest_publish_pending` mark, while the mark names the current manifest (a stale mark is
-/// cleared, never sent): what `Live::publish_manifest` sends, at the first tick after every
-/// start and right after a revocation.
 /// R1: whether the own manifest `version` is still marked as not yet published and still the
 /// current one (another own device's newer manifest replaces it).
 fn manifest_unpublished(store: &Store, own: &[u8; 32], version: Option<u64>) -> bool {
@@ -3111,6 +3107,10 @@ fn manifest_unpublished(store: &Store, own: &[u8; 32], version: Option<u64>) -> 
     mark == Some(v) && account::load_manifest(store, own).ok().flatten().is_some_and(|(m, _)| i64::try_from(m.version).ok() == Some(v))
 }
 
+/// The own manifest that a link, a revocation or a restore stored with its
+/// `manifest_publish_pending` mark, while the mark names the current manifest (a stale mark is
+/// cleared, never sent): what `Live::publish_manifest` sends, at the first tick after every
+/// start and right after a revocation.
 fn run_publish(store: &mut Store, account: &Account) -> Option<Publish> {
     let (version, manifest) = match account::unpublished_manifest(store, account) {
         Ok(Some(x)) => x,
