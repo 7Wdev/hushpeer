@@ -294,6 +294,39 @@ fn stand_in(tx: &Transaction<'_>, a: &Arrival<'_>, obj: &ContentObject, target: 
     Ok(fx)
 }
 
+/// B8 after a history copy (M5a §2.7), for a `target` this device still does not hold and the
+/// edits and deletes now held for it, copied or not: what is shown in its place becomes what
+/// `arrive` would have left, had they all come live. Each sender's last edit is shown, or none if
+/// that sender deleted the target. A copied row keeps the expiry it came with. The effects are
+/// `Changed`, not `New`: an old message is not announced.
+pub fn show_held(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8]) -> Result<Vec<Effect>, StoreError> {
+    let senders: Vec<Vec<u8>> = {
+        let mut st = tx.prepare(
+            "SELECT DISTINCT m.sender_account_id FROM pending_edit p JOIN message m ON m.conv_id = p.conv_id AND m.message_id = p.message_id WHERE p.conv_id = ?1 AND p.target = ?2",
+        )?;
+        let it = st.query_map(params![&conv[..], &target[..]], |r| r.get(0))?;
+        it.collect::<Result<_, _>>()?
+    };
+    let mut fx = Vec::new();
+    for s in senders {
+        let Ok(sender) = <[u8; 32]>::try_from(s.as_slice()) else { continue };
+        if held_delete(tx, conv, target, &sender)? {
+            fx.extend(drop_edits(tx, conv, target, &sender)?);
+            continue;
+        }
+        let Some((i, _, shown)) = held_from(tx, conv, target, &sender)?.into_iter().rfind(|(_, b, _)| ContentObject::decode(b).is_ok_and(|o| o.ctype == ctype::EDIT)) else { continue };
+        if shown {
+            continue;
+        }
+        fx.extend(unshow(tx, conv, target, Some(&sender))?);
+        tx.execute("UPDATE message SET stand_in_for = ?1 WHERE conv_id = ?2 AND message_id = ?3", params![&target[..], &conv[..], &i])?;
+        if let Ok(id) = <[u8; 8]>::try_from(i.as_slice()) {
+            fx.push(Effect::Changed { conv: *conv, id });
+        }
+    }
+    Ok(fx)
+}
+
 /// B8: the rows shown in place of `target` (only `sender`'s, if given) are shown no more.
 fn unshow(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], sender: Option<&[u8; 32]>) -> Result<Vec<Effect>, StoreError> {
     let ids: Vec<Vec<u8>> = {

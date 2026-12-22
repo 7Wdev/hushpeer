@@ -784,3 +784,119 @@ fn a_copied_message_replaces_the_edit_shown_in_its_place() {
     assert!(shown(&n, 0x22).is_none(), "the edit is still shown beside the message");
     assert!(shown(&n, 0x21).is_some_and(|i| i.text == "edited text" && i.edited));
 }
+
+fn edit(sent: u64, target: u8, t: &str) -> Vec<u8> {
+    ContentObject { ctype: ctype::EDIT, sent_ms: sent, parents: vec![[target; 8]], payload: [&[target; 8][..], t.as_bytes()].concat() }.encode().unwrap()
+}
+
+/// What a store shows in the conversation with Bob for row `id`: its text and whether it is edited.
+fn shows(s: &Store, id: u8) -> Option<(String, bool)> {
+    view::item(s.conn(), &cv(&BOB), &[id; 8], &ALICE).unwrap().map(|i| (i.text, i.edited))
+}
+
+fn n_with_bob(name: &str) -> Store {
+    let n = store(name);
+    contact(&n, &BOB);
+    contact(&n, &CAROL);
+    n
+}
+
+/// The stand-in's point 5: an edit of a message E does not have is shown in its place on E. After
+/// the copy N shows the same; when the message then reaches N, it takes its place back, edited.
+#[test]
+fn an_edit_shown_in_place_of_a_missing_message_is_shown_on_n_too() {
+    let mut e = e_store();
+    let mut n = n_with_bob("p5");
+    live(&mut e, &BOB, 0x22, &BOB, &edit(9_500, 0x21, "edited text"));
+    let want = Some(("edited text".to_string(), true));
+    assert_eq!(shows(&e, 0x22), want, "control: E shows it");
+    copy(&mut e, &mut n, 0);
+    assert_eq!(shows(&n, 0x22), want, "N shows what E shows");
+    live(&mut n, &BOB, 0x21, &BOB, &text(9_000, vec![], "first text"));
+    assert_eq!(shows(&n, 0x22), None, "the message is here: nothing in its place");
+    assert_eq!(shows(&n, 0x21), want);
+}
+
+/// Of several edits held for one message, N shows the one E shows, also when they arrived in the
+/// same millisecond, and the message ends with that text.
+#[test]
+fn of_several_copied_edits_n_shows_the_one_e_shows() {
+    let mut e = e_store();
+    let mut n = n_with_bob("p5-two");
+    live(&mut e, &BOB, 0x22, &BOB, &edit(9_500, 0x21, "second text"));
+    live(&mut e, &BOB, 0x23, &BOB, &edit(9_500, 0x21, "third text"));
+    let third = Some(("third text".to_string(), true));
+    assert_eq!((shows(&e, 0x22), shows(&e, 0x23)), (None, third.clone()), "control");
+    copy(&mut e, &mut n, 0);
+    assert_eq!((shows(&n, 0x22), shows(&n, 0x23)), (None, third.clone()));
+    live(&mut n, &BOB, 0x21, &BOB, &text(9_000, vec![], "first text"));
+    assert_eq!((shows(&n, 0x21), shows(&n, 0x22), shows(&n, 0x23)), (third, None, None));
+}
+
+/// A later edit that N got live stays shown over an older one the copy brings: one row, not two.
+#[test]
+fn a_later_live_edit_stays_shown_over_a_copied_one() {
+    let mut e = e_store();
+    let mut n = n_with_bob("p5-live");
+    live(&mut e, &BOB, 0x22, &BOB, &edit(9_500, 0x21, "second text"));
+    live(&mut n, &BOB, 0x23, &BOB, &edit(9_600, 0x21, "third text"));
+    copy(&mut e, &mut n, 0);
+    assert_eq!((shows(&n, 0x22), shows(&n, 0x23)), (None, Some(("third text".to_string(), true))));
+}
+
+/// The sender's delete of the missing message comes with the copy: an edit N shows in its place
+/// goes, as it does when the delete arrives live.
+#[test]
+fn a_copied_delete_takes_away_the_edit_shown_on_n() {
+    let mut e = e_store();
+    let mut n = n_with_bob("p5-del");
+    let del = ContentObject { ctype: ctype::DELETE, sent_ms: 9_700, parents: vec![[0x21; 8]], payload: vec![0x21; 8] }.encode().unwrap();
+    live(&mut e, &BOB, 0x24, &BOB, &del);
+    live(&mut n, &BOB, 0x22, &BOB, &edit(9_500, 0x21, "second text"));
+    assert!(shows(&n, 0x22).is_some(), "control");
+    copy(&mut e, &mut n, 0);
+    assert_eq!(shows(&n, 0x22), None);
+    let body: Vec<u8> = n.conn().query_row("SELECT body FROM message WHERE message_id = ?1", [&[0x22u8; 8][..]], |r| r.get(0)).unwrap();
+    assert!(!String::from_utf8_lossy(&body).contains("second text"), "nor is its text kept");
+}
+
+/// An edit goes with the message it edited. That message has disappeared on E, so N does not get
+/// it; it must not get its text by the edit either, least of all shown.
+#[test]
+fn the_edit_of_a_disappeared_message_is_not_copied() {
+    for pass in [false, true] {
+        let mut e = e_store();
+        let mut n = n_with_bob("p5-gone");
+        live(&mut e, &BOB, 0x21, &BOB, &text(9_000, vec![], "first text"));
+        live(&mut e, &BOB, 0x22, &BOB, &edit(9_500, 0x21, "edited text"));
+        e.conn().execute("UPDATE message SET expires_ms = 20000 WHERE message_id = ?1", [&[0x21u8; 8][..]]).unwrap();
+        if pass {
+            e.transaction(|tx, _| view::expire(tx, 20_000)).unwrap();
+        }
+        copy(&mut e, &mut n, 20_000);
+        let rows: i64 = n.conn().query_row("SELECT count(*) FROM message WHERE message_id IN (?1, ?2)", params![&[0x21u8; 8][..], &[0x22u8; 8][..]], |r| r.get(0)).unwrap();
+        assert_eq!((rows, shows(&n, 0x22)), (0, None), "after the expiry pass: {pass}");
+        let f = e.transaction(|tx, _| fresh(tx, &cv(&BOB), &[0x22; 8], 20_000)).unwrap();
+        assert_eq!(f, Fresh::Expired, "nor at a resume");
+    }
+}
+
+/// The message can disappear on E between its edit's turn and its own (newest first): the edit
+/// goes with the message's expiry, so on N it disappears then too.
+#[test]
+fn a_copied_edit_expires_with_its_message() {
+    let mut e = e_store();
+    let mut n = n_with_bob("p5-exp");
+    live(&mut e, &BOB, 0x21, &BOB, &text(9_000, vec![], "first text"));
+    live(&mut e, &BOB, 0x22, &BOB, &edit(9_500, 0x21, "edited text"));
+    e.conn().execute("UPDATE message SET expires_ms = 20000 WHERE message_id = ?1", [&[0x21u8; 8][..]]).unwrap();
+    // Bob's edit, at 19 999: by each of the two ways to load
+    let one = e.transaction(|tx, _| load_message(tx, &cv(&BOB), &[0x22; 8], 19_999)).unwrap().expect("sent");
+    let run = e.transaction(|tx, _| load_batch(tx, &cv(&BOB), &[[0x22; 8]], 19_999)).unwrap().remove(0).1.expect("sent");
+    assert_eq!((one.0.expires_ms, run.0.expires_ms), (Some(20_000), Some(20_000)));
+    copy(&mut e, &mut n, 19_999);
+    n.transaction(|tx, _| view::expire(tx, 20_000)).unwrap();
+    let mut st = n.conn().prepare("SELECT body FROM message").unwrap();
+    let bodies: Vec<Vec<u8>> = st.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
+    assert!(!bodies.iter().any(|b| String::from_utf8_lossy(b).contains("edited text")), "the text is still on N");
+}

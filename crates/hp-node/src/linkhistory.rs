@@ -11,6 +11,8 @@
 //!   expiry pass, `deleted = 2`), is not sent, nor its reactions or edges;
 //! - a message whose body does not decode is not sent either: N would refuse the whole copy for
 //!   it, and N's store could not load it (the stand-in's a3);
+//! - an edit expires with the message it edited: it goes with the earlier of the two expiries, and
+//!   not at all once that message has expired here (its row holds the text that was to disappear);
 //! - a deleted message (`deleted = 1`) is sent as the store's marker (a Delete content object that
 //!   keeps the parents) with the deleted flag, and its edges; it has no reactions any more;
 //! - every other message goes with its reactions and its parent edges.
@@ -33,7 +35,8 @@
 //! - holds the copied edits and deletes whose target was not copied (E held them in its own
 //!   `pending_edit`, which is not copied), and applies them at once if the target reached N live
 //!   (a2). Copied ones whose target was copied are left alone: E has applied or refused them, and
-//!   applying them again could bring back an older edit;
+//!   applying them again could bring back an older edit. If N has no target yet, the edit E shows
+//!   in its place (`message.stand_in_for`, B8) is shown on N too (`view::show_held`);
 //! - writes the copied reactions whose target was not copied, newest first, below N's own;
 //! - runs again the delivery and read receipts N got live: one that came before the copy brought
 //!   its message found no row (a5). Copied receipts are not run again: E has applied them, or
@@ -43,12 +46,14 @@
 //! restarts does not continue (the history copy is not resumed across a restart of N), so this
 //! needs no row in the store.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use hp_identity::devhistory::{ConvPlan, Fresh, HistorySender, Unit};
 use hp_session::graph::Node;
 use hp_store::sql::{params, params_from_iter, OptionalExtension, Transaction};
 use hp_store::StoreError;
+use hp_wire::consts::PENDING_EDITS_MAX;
 use hp_wire::devrecord::{HistoryItem, MessageHead, UserText};
 use hp_wire::session::{ctype, Content, ContentObject};
 
@@ -246,7 +251,7 @@ fn load_batch(tx: &Transaction<'_>, conv: &[u8; 16], ids: &[[u8; 8]], now_ms: u6
     let mut by_id: HashMap<[u8; 8], Loaded> = HashMap::new();
     for (mid, row) in rows {
         let Some(id) = arr::<8>(&mid) else { continue };
-        let Some(head) = head_of(conv, &id, row, now_ms)? else { continue };
+        let Some(head) = head_of(tx, conv, &id, row, now_ms)? else { continue };
         let r = if head.deleted { Vec::new() } else { reactions.remove(&id).unwrap_or_default() };
         let e = edges.remove(&id).unwrap_or_default();
         by_id.insert(id, (head, r, e));
@@ -256,10 +261,31 @@ fn load_batch(tx: &Transaction<'_>, conv: &[u8; 16], ids: &[[u8; 8]], now_ms: u6
 
 type MessageRow = (Vec<u8>, Vec<u8>, i64, i64, i64, Vec<u8>, i64, Option<i64>, i64, i64, Option<i64>, i64, i64);
 
+/// When the message that edit `body` edits expires, if `body` is an edit and that message is here
+/// and expires: 0 if the expiry pass has already replaced it.
+fn target_expiry(tx: &Transaction<'_>, conv: &[u8; 16], content_type: i64, body: &[u8]) -> R<Option<i64>> {
+    if content_type != i64::from(ctype::EDIT) {
+        return Ok(None);
+    }
+    let Ok(o) = ContentObject::decode(body) else { return Ok(None) };
+    let Ok(Content::Edit { target, .. }) = Content::parse(&o) else { return Ok(None) };
+    let t: Option<(i64, Option<i64>)> = tx
+        .prepare_cached("SELECT deleted, expires_ms FROM message WHERE conv_id = ?1 AND message_id = ?2")?
+        .query_row(params![&conv[..], &target[..]], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok(t.and_then(|(deleted, expires)| if deleted == 2 { Some(0) } else { expires }))
+}
+
+/// The earlier of two expiries, where `None` never expires.
+fn earlier(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    a.into_iter().chain(b).min()
+}
+
 /// A stored row as the history copy sends its head, or `None` when it is not sent (expired by the
-/// expiry pass or by `now_ms`, or a body that does not decode).
-fn head_of(conv: &[u8; 16], id: &[u8; 8], row: MessageRow, now_ms: u64) -> R<Option<MessageHead>> {
+/// expiry pass or by `now_ms`, an edit whose message has, or a body that does not decode).
+fn head_of(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8], row: MessageRow, now_ms: u64) -> R<Option<MessageHead>> {
     let (sa, sd, sent, recv, ct, body, state, expires, edited, deleted, read, delivery, gpos) = row;
+    let expires = earlier(expires, target_expiry(tx, conv, ct, &body)?);
     if deleted == 2 || expires.is_some_and(|t| t as u64 <= now_ms) {
         return Ok(None);
     }
@@ -300,7 +326,7 @@ fn load_message(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8], now_ms: u64
         })
         .optional()?;
     let Some(row) = row else { return Ok(None) };
-    let Some(head) = head_of(conv, id, row, now_ms)? else { return Ok(None) };
+    let Some(head) = head_of(tx, conv, id, row, now_ms)? else { return Ok(None) };
     // a deleted message has no reactions (apply_delete removed them); its edges stay
     let reactions = if head.deleted { Vec::new() } else { load_reactions(tx, conv, id)? };
     let edges: Vec<HistoryItem> = {
@@ -328,10 +354,17 @@ fn load_reactions(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8]) -> R<
 
 /// At a resume: what the store holds now for a kept message (`HistorySender::on_resume`).
 pub fn fresh(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8], now_ms: u64) -> R<Fresh> {
-    let row: Option<(Vec<u8>, i64, Option<i64>)> = tx
-        .prepare_cached("SELECT body, deleted, expires_ms FROM message WHERE conv_id = ?1 AND message_id = ?2")?
-        .query_row(params![&conv[..], &id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    let row: Option<(Vec<u8>, i64, Option<i64>, i64)> = tx
+        .prepare_cached("SELECT body, deleted, expires_ms, content_type FROM message WHERE conv_id = ?1 AND message_id = ?2")?
+        .query_row(params![&conv[..], &id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?;
+    let row = match row {
+        Some((body, deleted, expires, ct)) => {
+            let t = target_expiry(tx, conv, ct, &body)?;
+            Some((body, deleted, earlier(expires, t)))
+        }
+        None => None,
+    };
     Ok(match row {
         None => Fresh::Expired,
         Some((_, 2, _)) => Fresh::Expired,
@@ -376,6 +409,9 @@ pub struct Finish {
 /// A copied edit, delete or reaction, for the last commit's pass: its conversation, its id, and
 /// its position in E's graph (E's positions order E's rows among themselves).
 type Op = ([u8; 16], [u8; 8], i64);
+
+/// A copied edit or delete to hold: conversation, id, target, body, when E received it.
+type Held = ([u8; 16], [u8; 8], [u8; 8], Vec<u8>, u64);
 
 /// N's import state for one copy.
 #[derive(Default)]
@@ -521,7 +557,9 @@ impl Importer {
         // E's graph order, newest first: a reaction newer in E's graph wins over an older one
         let mut ops = core::mem::take(&mut self.ops);
         ops.sort_by_key(|o| core::cmp::Reverse(o.2));
-        let mut targets: Vec<([u8; 16], [u8; 8])> = Vec::new();
+        // the copied edits and deletes to hold, newest first; per conversation at most what fits
+        let mut held: Vec<Held> = Vec::new();
+        let mut room: HashMap<[u8; 16], u32> = HashMap::new();
         for (conv, id, _) in ops {
             if self.skipped.contains(&conv) {
                 continue;
@@ -539,10 +577,16 @@ impl Importer {
                     if self.copied.contains(&(conv, target)) {
                         continue;
                     }
-                    // held as E held it; applied below if the target reached N live
-                    view::hold_body(tx, &conv, &id, &target, &body, received.max(0) as u64)?;
-                    if !targets.contains(&(conv, target)) {
-                        targets.push((conv, target));
+                    let left = match room.entry(conv) {
+                        Entry::Occupied(e) => e.into_mut(),
+                        Entry::Vacant(v) => {
+                            let n: u32 = tx.query_row("SELECT count(*) FROM pending_edit WHERE conv_id = ?1", [&conv[..]], |r| r.get(0))?;
+                            v.insert(PENDING_EDITS_MAX.saturating_sub(n))
+                        }
+                    };
+                    if *left > 0 {
+                        *left -= 1;
+                        held.push((conv, id, target, body, received.max(0) as u64));
                     }
                 }
                 Ok(Content::Reaction { target, add, emoji }) => {
@@ -559,10 +603,16 @@ impl Importer {
                 _ => {}
             }
         }
+        // held as E held them, oldest first: of two that came in the same millisecond, the one held
+        // last applies last (`apply_held`)
+        let mut targets: BTreeSet<([u8; 16], [u8; 8])> = BTreeSet::new();
+        for (conv, id, target, body, received) in held.iter().rev() {
+            view::hold_body(tx, conv, id, target, body, *received)?;
+            targets.insert((*conv, *target));
+        }
         for (conv, target) in targets {
-            if live(tx, &conv, &target)?.is_some() {
-                fx.extend(view::apply_held(tx, &conv, &target)?);
-            }
+            // applied if the target reached N live; else shown in its place, as E shows it
+            fx.extend(if live(tx, &conv, &target)?.is_some() { view::apply_held(tx, &conv, &target)? } else { view::show_held(tx, &conv, &target)? });
         }
         // receipts N got live (not copied), which may have come before their message (a5)
         // conversation, id, sender, body
