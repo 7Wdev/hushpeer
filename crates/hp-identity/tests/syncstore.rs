@@ -96,7 +96,6 @@ fn link_full(name: &str, seed: u64, with_d: bool, before: impl FnOnce(&Store), b
     let mut rng = TestRng::seeded(seed + 3);
     let n_dir = tmpdir(&format!("{name}-n"));
     let mut vault = InMemoryVault::new(&mut rng);
-    let e_id = e.account.device.device_id;
     let (n_store, n) = Account::create_from_link(&n_dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(seed + 2), &spk_record, &spk_seed, items).unwrap();
     between(&mut e);
     account::accept_linked_manifest(&mut e.store, &manifest, &n_id, &sent, T0).unwrap();
@@ -739,7 +738,6 @@ fn link_new(e: &mut Dev3, keys: &AccountKeys, root: &SecretBytes<32>, rng: &mut 
     let sent = export_state(&e.store, &e.account, root, &manifest, &spk_record).unwrap();
     let dir = tmpdir(name);
     let mut vault = InMemoryVault::new(rng);
-    let e_id = e.id();
     let (store, account) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, rng, T0, n_keys(seed), &spk_record, &spk_seed, items).unwrap();
     account::accept_linked_manifest(&mut e.store, &manifest, &n_id, &sent, T0).unwrap();
     account::accept_prekey(&mut e.store, &own, &spk_record, T0).unwrap();
