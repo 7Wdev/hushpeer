@@ -401,14 +401,32 @@ fn what_the_user_undid_before_the_first_blob_stays_undone() {
     assert!(v1(&mut r, &[21], hp_identity::backup::week_of(NOW), NOW + 5).is_empty());
 }
 
+/// The app could not show the user that the account was blocked, so making the contact decided
+/// nothing about the block (orch). An unblock does.
 #[test]
-fn a_contact_the_user_made_since_is_not_blocked_by_a_blob() {
+fn a_blob_blocks_a_contact_the_user_made_since_unless_the_user_unblocked_it() {
     let mut r = searching("rm-made", 720);
+    // before the first blob, which blocks 20
     add(&mut r, 20, NOW);
-    for (seq, at) in [(10, NOW + 1), (11, NOW + 2)] {
-        replace(&mut r, &Says { seq, ..first() }, at);
+    let out = replace(&mut r, &first(), NOW + 1);
+    let h = holds(&r.store);
+    assert!(!h.ids().contains(&20) && h.blocks.contains(&20), "the block stays");
+    // the app can tell: the contact is named, and its account is on the blocklist
+    assert_eq!(out.dropped, vec![[20; 32]]);
+    assert!(account::blocked(&r.store, &[20; 32]).unwrap());
+    // between two blobs: 30 is blocked only by the second, 4 only no longer in it
+    add(&mut r, 30, NOW + 2);
+    let out = replace(&mut r, &Says { seq: 11, contacts: vec![1, 2, 3], blocks: vec![20, 21, 30], ..first() }, NOW + 3);
+    assert_eq!(out.dropped, vec![[4; 32], [30; 32]]);
+    assert_eq!([4, 30].map(|n| account::blocked(&r.store, &[n; 32]).unwrap()), [false, true]);
+    // now the user knows of the block, undoes it and makes the contact again: that stands
+    unblock(&mut r, 30, NOW + 4);
+    add(&mut r, 30, NOW + 4);
+    for seq in [12, 13] {
+        let out = replace(&mut r, &Says { seq, blocks: vec![20, 21, 30], ..first() }, NOW + seq);
         let h = holds(&r.store);
-        assert!(h.ids().contains(&20) && !h.blocks.contains(&20), "blob {seq}");
+        assert!(h.ids().contains(&30) && !h.blocks.contains(&30), "blob {seq}");
+        assert!(out.dropped.is_empty());
     }
 }
 
@@ -549,16 +567,19 @@ fn a_v1_copys_blocks_go_again_with_a_blob_of_its_week_but_not_the_users() {
 }
 
 #[test]
-fn a_later_v1_copy_blocks_a_restored_contact_but_not_one_the_user_made() {
+fn a_later_v1_copy_blocks_a_contact_whoever_made_it() {
     let now_week = hp_identity::backup::week_of(NOW);
     let mut r = searching("rm-v1c", 734);
     replace(&mut r, &Says { week: now_week - 1, ..first() }, NOW);
     add(&mut r, 30, NOW + 1);
-    assert_eq!(v1(&mut r, &[2, 30], now_week, NOW + 2), vec![2]);
+    // 21 is unblocked by the user and made a contact again: that is a decision about the block
+    unblock(&mut r, 21, NOW + 1);
+    add(&mut r, 21, NOW + 1);
+    assert_eq!(v1(&mut r, &[2, 30, 21], now_week, NOW + 2), vec![2, 30]);
     let h = holds(&r.store);
-    assert!(h.blocks.contains(&2) && !h.ids().contains(&2) && h.ids().contains(&30));
+    assert_eq!((h.ids(), h.blocks), (vec![1, 3, 4, 21], vec![2, 20, 30]));
     assert_eq!(h.mailboxes, vec![(0, 1)], "a blocked contact is no mailbox");
-    // the keys it holds are rotated away
+    // the keys they hold are rotated away
     assert!(account::rotation_tick(&mut r.store, &r.account, NOW + 3 + 3_600_000, &mut r.rng).unwrap().is_some());
 }
 

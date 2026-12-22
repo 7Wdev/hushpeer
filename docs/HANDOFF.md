@@ -738,7 +738,7 @@ The mobile renderer passes the surface configuration required by the locked vers
 
   To do, in this order (a handover after each; the touched crates' tests and clippy are enough for each):
   1. 6e's engine side against M6, on `orch/m5a-6e` (below, "Step 6e's engine side"). **(a) and (b) not before the measurement on real phones** (orch: D2 is judged on the PC and the S24, not on the simulator's budget phone).
-- **Step 6e's engine side (orch's implementor, branch `orch/m5a-6e` from 50d6a5c, since 2026-12-22): step 1 is done (uncommitted, handed to orch); step 2 is next.** Scope (orch): posting (§6.1, §6.2), op kind 19 `BackupPosted`, the restore lookup and the choice of blob (§6.3 step 1), `replace_restore_v2`. Not the beacon, the pull, the reintroduction or mailbox duty (6d, Cloud helper). `send_to_mailbox` stays a stub, M6 stays ignored.
+- **Step 6e's engine side (orch's implementor, branch `orch/m5a-6e` from 50d6a5c, since 2026-12-22): step 1 is done (c35df4d); step 2 is next.** Scope (orch): posting (§6.1, §6.2), op kind 19 `BackupPosted`, the restore lookup and the choice of blob (§6.3 step 1), `replace_restore_v2`. Not the beacon, the pull, the reintroduction or mailbox duty (6d, Cloud helper). `send_to_mailbox` stays a stub, M6 stays ignored.
 
   **Step 1, the restore in the store: done** (`hp-identity/src/restore.rs`; spec §6.1, §6.3 step 1, §6.4, §7.7). The rules are in the spec. In short:
   - The sync clock after a restore is `max(seq, now_s)`. On the old code it was 0, so the lost device's blob would have won the next restore (the test failed first).
@@ -749,8 +749,8 @@ The mobile renderer passes the surface configuration required by the locked vers
   - A full blob (1 150 contacts, 464 KiB) takes 34 ms as the first and 68 to 75 ms as a replacement on this PC, without a new manifest.
   - Run: `hp-identity` 256 passed, `hp-store` 26, `hp-node` 172 (5 ignored), `hp-netsim`'s phrase recovery test; clippy clean on the three crates. No full gate yet.
   - **The app does not use it yet:** the engine still restores version 1 copies only, ends its search on the first one, and leaves the `restore_state` row in place. That is step 4.
-  - *For orch, the implementor's reading:* a contact the user made after the restore stays, even if the blob blocks that account ("what the user changed wins").
-  - *Seen, not changed:* `SetSetting(DisplayName)` and a restore write the name to `settings`, but the account's name is read from `account.display_name`, so neither has an effect.
+  - Orch's ruling after it (uncommitted, handed to orch): a contact made after the restore does not undo a block that a blob or a version 1 copy brings; only an unblock does. `RestoredV2.dropped` names the contact, and the blocklist tells a blocked one from one no longer in the backup; the app has to show it (step 4).
+  - *Seen, not changed:* `SetSetting(DisplayName)` and a restore write the name to `settings`, but the account's name is read from `account.display_name`, so neither has an effect. Orch raises it with the Cloud helper, whose op kinds carry the settings. **The name the user types at the restore is the user's decision and must win over the blob's.**
 
   **Steps to come, with orch's rulings of 2026-12-22:**
   - **2. Op 19 and the posting state.** Kind 19 in `BODY_KINDS`, as a small commit of its own; the op's counter is reserved before the sealing. New columns in `backup_state` (migration 8, in place). No "changed" mark: a digest of the last post's contents is compared with the contents now, at the hourly check and at start. It covers the full contents before anything is left out, in a canonical order, without `seq`, `made_week` or the order by activity, so a chat alone never changes it. A contact's own new address key set counts too, but alone it causes at most one post a day.

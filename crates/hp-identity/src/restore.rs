@@ -349,7 +349,8 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
         b_invites = b.invites.into_iter().map(|i| (i.invite_tag, i)).collect();
     }
 
-    // -- blocks: the user's own decision first, then the blob's
+    // -- blocks: the user's own decision first, then the blob's. A contact made since decides
+    // nothing: the app could not show that the account was blocked (orch)
     let n_blocks: HashMap<Id, &BackupBlock> = n.blocks.iter().map(|b| (b.account_id, b)).collect();
     let mut all: BTreeSet<Id> = now.blocks.iter().chain(n_blocks.keys()).chain(&b_blocks).chain(v1.keys()).copied().collect();
     all.remove(&me);
@@ -362,8 +363,6 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
             Some(d) => Some(d),
             None if here && !based => Some(true),
             None if !here && based => Some(false),
-            // a contact the user made since: the account is not blocked
-            None if !here && now.contacts.contains_key(&a) && !b_contacts.contains_key(&a) => Some(false),
             None => None,
         };
         let stays = match user {
@@ -797,17 +796,16 @@ fn put_invite(tx: &Transaction<'_>, row: &InviteRow, s: &InviteSeals, now_ms: u6
 // ----------------------------------------------------------------------- the version 1 copy
 
 /// The blocks of a version 1 copy found under week `week`'s tag (§6.1, §6.3; orch): only with no
-/// version 2 blob, or one made in an earlier week. They are only added, never one the user undid,
-/// nor of a contact the user made since; each is kept recognisable (`v1_blocks`), so that a
-/// version 2 blob from the same or a later week can take it out again. A restored contact that is
-/// blocked goes, as by any block, and the keys rotate. Returns the accounts blocked now.
+/// version 2 blob, or one made in an earlier week. They are only added, never one the user undid;
+/// each is kept recognisable (`v1_blocks`), so that a version 2 blob from the same or a later week
+/// can take it out again. A contact that is blocked goes, whoever made it, as by any block, and
+/// the keys rotate. Returns the accounts blocked now.
 pub fn add_v1_blocks(store: &mut Store, account: &Account, blocks: &[Id], week: u32, now_ms: u64) -> Result<Vec<Id>> {
     let st = state(store)?.ok_or(IdentityError::InvalidInput("no restore under way"))?;
     if week > week_of(now_ms) || !v1_adds_blocks(week, st.chosen.map(|c| c.2)) {
         return Ok(Vec::new());
     }
     let now = now_of(store.conn())?;
-    let base_contacts: BTreeSet<Id> = st.base.iter().flat_map(|b| b.contacts.iter().map(|c| c.account_id)).collect();
     let base_blocks: BTreeSet<Id> = st.base.iter().flat_map(|b| b.blocks.iter().map(|c| c.account_id)).collect();
     let mut v1 = st.v1;
     let mut add: Vec<Id> = Vec::new();
@@ -823,8 +821,7 @@ pub fn add_v1_blocks(store: &mut Store, account: &Account, blocks: &[Id], week: 
             continue;
         }
         let undone = base_blocks.contains(a) || v1.contains_key(a) || decided_by_op(store.conn(), a)? == Some(false);
-        let made_since = now.contacts.contains_key(a) && !base_contacts.contains(a);
-        if undone || made_since {
+        if undone {
             continue;
         }
         v1.insert(*a, week);

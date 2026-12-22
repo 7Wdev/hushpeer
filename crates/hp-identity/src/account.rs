@@ -2075,8 +2075,8 @@ pub struct RestoredV2 {
     /// Mailboxes the store had that the backup does not: slot and account, for a
     /// `MailboxRelease` each. Their keys are held and listened on (§5.2).
     pub mailbox_releases: Vec<(u8, [u8; 32])>,
-    /// Contacts that went from the store: blocked in the backup, or no longer in it. Their
-    /// sessions are deleted.
+    /// Contacts that went from the store, for the app to name them: blocked by the backup (then
+    /// [`blocked`] says so), or no longer in it. Their sessions are deleted.
     pub dropped: Vec<[u8; 32]>,
     /// Contacts the backup left out because they did not fit.
     pub left_out: u32,
