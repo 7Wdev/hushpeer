@@ -143,3 +143,15 @@ CREATE TABLE held_setup (
   setup_id BLOB PRIMARY KEY CHECK (length(setup_id) = 16),
   setup_sealed BLOB NOT NULL, arrived_ms INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
+-- M1a §5.4 (in place; Stand-in 7949612496, orch 7949644726 and 7949743550): a peer's prekey record
+-- refused only because its account's manifest is not here yet, or does not list its device yet,
+-- kept as received and unchecked until a manifest that lists the device is stored; then checked
+-- in that manifest's transaction (stored as a `prekey` row, or deleted). The newest per (account,
+-- device) by created_at, at most MANIFEST_MAX_DEVICES per account; each goes after SPK_ROTATION,
+-- with its contact, on a block and when its device is revoked. record_sealed: the record's bytes,
+-- sealed under the device key. row_key = account_id ‖ device_id.
+CREATE TABLE prekey_waiting (
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32),
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  created_s INTEGER NOT NULL, record_sealed BLOB NOT NULL, received_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
