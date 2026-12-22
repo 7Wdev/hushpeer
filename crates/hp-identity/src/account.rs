@@ -63,6 +63,9 @@ pub enum IdentityEvent {
     ManifestConflict { account_id: [u8; 32] },
     RequestIdentityMismatch { claimed: [u8; 32] },
     InviteFlood { invite_id: i64 },
+    /// A manifest just stored lists these devices of `account_id`, whose prekey records waited for
+    /// it and passed its checks: their records are stored now ([`receive_prekey`]).
+    PrekeysAcceptedLate { account_id: [u8; 32], devices: Vec<[u8; DEVICE_ID_LEN]> },
 }
 
 impl Account {
@@ -211,6 +214,7 @@ pub fn load_manifest(store: &Store, account_id: &[u8; 32]) -> Result<Option<(Man
 
 fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &[u8; DEVICE_ID_LEN]) -> Result<()> {
     tx.execute("DELETE FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
+    tx.execute("DELETE FROM prekey_waiting WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1 AND peer_device_id = ?2", params![&account_id[..], &device_id[..]])?;
     // nothing more is sent to it: what is still queued goes too (for a stolen device, the messages
     // written just before the theft was known; Stand-in's review of step 5, finding 2)
@@ -281,7 +285,7 @@ fn accept_manifest_with(
     match &d {
         ManifestDecision::Store { removed } => {
             let h = hash(bytes);
-            txn(store, |tx, sealer| {
+            let late = txn(store, |tx, sealer| {
                 tx.execute(
                     "INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
                      ON CONFLICT (account_id) DO UPDATE SET version = excluded.version, bytes = excluded.bytes, hash = excluded.hash, received_ms = excluded.received_ms",
@@ -313,8 +317,14 @@ fn accept_manifest_with(
                         }
                     }
                 }
-                in_apply(tx, then)
+                // prekey records that waited for a manifest listing their device (M1a §5.4)
+                let late = check_waiting_prekeys(tx, sealer, &m, now_ms)?;
+                in_apply(tx, then)?;
+                Ok(late)
             })?;
+            if !late.is_empty() {
+                event = Some(IdentityEvent::PrekeysAcceptedLate { account_id: m.account_id, devices: late });
+            }
             if !removed.is_empty() {
                 store.note_key_deletion();
             }
@@ -394,6 +404,8 @@ pub fn spk_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn
     }
     let n = txn(store, |tx, _| {
         clamp_deadlines(tx, "own_spk", now_ms, ms_of(SPK_GRACE))?;
+        // peers' records that waited for their manifest for SPK_ROTATION (M1a §5.4)
+        expire_waiting_prekeys(tx, now_ms)?;
         tx.execute("DELETE FROM seen_setup WHERE until_ms > 0 AND until_ms <= ?1", [now_ms as i64])?;
         Ok(tx.execute("DELETE FROM own_spk WHERE delete_after_ms IS NOT NULL AND delete_after_ms <= ?1", [now_ms as i64])?)
     })?;
@@ -512,7 +524,9 @@ pub fn own_prekey_record(store: &Store) -> Result<Vec<u8>> {
     Ok(store.conn().query_row("SELECT record FROM own_spk ORDER BY spk_id DESC LIMIT 1", [], |r| r.get(0))?)
 }
 
-/// Accepts a peer's prekey record (M1a §5.4).
+/// Accepts a peer's prekey record (M1a §5.4) against the stored manifest: a record whose account
+/// has no stored manifest, or whose device it does not list, is refused (`UnknownDevice`). A
+/// record received in a session goes through [`receive_prekey`], which keeps such a record waiting.
 pub fn accept_prekey(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now_ms: u64) -> Result<PrekeyOutcome> {
     accept_prekey_in(store, account_id, bytes, now_ms, None)
 }
@@ -521,22 +535,151 @@ pub fn accept_prekey(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now
 pub fn accept_prekey_in(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now_ms: u64, then: InApply<'_>) -> Result<PrekeyOutcome> {
     let (m, _) = load_manifest(store, account_id)?.ok_or(IdentityError::UnknownDevice)?;
     let dev = hp_wire::PrekeyRecord::decode(bytes)?.device_id;
-    let stored: Option<i64> = store
-        .conn()
-        .query_row("SELECT created_s FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &dev[..]], |r| r.get(0))
-        .optional()?;
-    let (rec, out) = verify_prekey(bytes, &m, stored.map(|s| s as u64), secs(now_ms))?;
+    let stored = stored_prekey_created(store.conn(), account_id, &dev)?;
+    let (rec, out) = verify_prekey(bytes, &m, stored, secs(now_ms))?;
     if out == PrekeyOutcome::Store {
         txn(store, |tx, _| {
-            tx.execute(
-                "INSERT INTO prekey (account_id, device_id, spk_id, created_s, record) VALUES (?1, ?2, ?3, ?4, ?5) \
-                 ON CONFLICT (account_id, device_id) DO UPDATE SET spk_id = excluded.spk_id, created_s = excluded.created_s, record = excluded.record",
-                params![&account_id[..], &rec.device_id[..], rec.spk_id, rec.created_at as i64, bytes],
-            )?;
+            store_prekey_row(tx, account_id, &rec, bytes)?;
             in_apply(tx, then)
         })?;
     }
     Ok(out)
+}
+
+/// `created_s` of the stored prekey record of `(account_id, device_id)`, if any.
+fn stored_prekey_created(conn: &Connection, account_id: &[u8; 32], device_id: &[u8; DEVICE_ID_LEN]) -> Result<Option<u64>> {
+    let s: Option<i64> =
+        conn.query_row("SELECT created_s FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]], |r| r.get(0)).optional()?;
+    Ok(s.map(|s| s as u64))
+}
+
+/// Writes a checked prekey record as `account_id`'s record of its device.
+fn store_prekey_row(tx: &Transaction<'_>, account_id: &[u8; 32], rec: &hp_wire::PrekeyRecord, bytes: &[u8]) -> Result<()> {
+    tx.execute(
+        "INSERT INTO prekey (account_id, device_id, spk_id, created_s, record) VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT (account_id, device_id) DO UPDATE SET spk_id = excluded.spk_id, created_s = excluded.created_s, record = excluded.record",
+        params![&account_id[..], &rec.device_id[..], rec.spk_id, rec.created_at as i64, bytes],
+    )?;
+    Ok(())
+}
+
+/// A peer's prekey record received in a session with a device of its account (M1a §5.4; Stand-in
+/// 7949612496, orch 7949644726 and 7949743550). As [`accept_prekey`], except that a record refused
+/// only because the account's manifest is not here yet, or does not list the record's device yet,
+/// waits for it ([`PrekeyOutcome::Waiting`]): kept as received, sealed and unchecked in
+/// `prekey_waiting`, where nothing reads it until [`accept_manifest`] stores a manifest that lists
+/// the device and checks it then, with every check of §5.4 ([`IdentityEvent::PrekeysAcceptedLate`]).
+///
+/// - A record of a device in the held manifest's `revoked` list, or of a blocked account, never
+///   waits (`UnknownDevice`); nor does one dated more than `PREKEY_FUTURE_SKEW` ahead (`FromFuture`).
+/// - Per (account, device) only the newest record by `created_at` waits; at most
+///   `MANIFEST_MAX_DEVICES` devices of one account wait, and a further device's record is refused
+///   (`UnknownDevice`) and pushes nothing out.
+/// - A waiting record goes after `SPK_ROTATION`, with its contact, on a block and when its device
+///   is revoked.
+pub fn receive_prekey(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<PrekeyOutcome> {
+    receive_prekey_in(store, account_id, bytes, now_ms, rng, None)
+}
+
+/// As [`receive_prekey`], with `then` in the transaction that stores the record, or that keeps it
+/// waiting for its manifest.
+pub fn receive_prekey_in(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, then: InApply<'_>) -> Result<PrekeyOutcome> {
+    let rec = hp_wire::PrekeyRecord::decode(bytes)?;
+    let held = load_manifest(store, account_id)?.map(|(m, _)| m);
+    if held.as_ref().is_some_and(|m| m.devices.iter().any(|d| d.device_id == rec.device_id)) {
+        return accept_prekey_in(store, account_id, bytes, now_ms, then);
+    }
+    if held.as_ref().is_some_and(|m| m.revoked.contains(&rec.device_id)) || is_blocked(store, account_id)? {
+        return Err(IdentityError::UnknownDevice);
+    }
+    if rec.created_at > secs(now_ms).saturating_add(hp_wire::consts::PREKEY_FUTURE_SKEW.as_secs()) {
+        return Err(IdentityError::FromFuture);
+    }
+    let created = rec.created_at as i64;
+    let sealed = store.sealer().seal(rng, "prekey_waiting", "record_sealed", &waiting_row_key(account_id, &rec.device_id), bytes)?;
+    txn(store, |tx, _| {
+        expire_waiting_prekeys(tx, now_ms)?;
+        let have: Option<i64> = tx
+            .query_row("SELECT created_s FROM prekey_waiting WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &rec.device_id[..]], |r| r.get(0))
+            .optional()?;
+        match have {
+            Some(s) if created <= s => return Ok(PrekeyOutcome::Ignore),
+            Some(_) => {}
+            None => {
+                let n: i64 = tx.query_row("SELECT count(*) FROM prekey_waiting WHERE account_id = ?1", [&account_id[..]], |r| r.get(0))?;
+                if n >= i64::from(hp_wire::consts::MANIFEST_MAX_DEVICES) {
+                    return Err(IdentityError::UnknownDevice);
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO prekey_waiting (account_id, device_id, created_s, record_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT (account_id, device_id) DO UPDATE SET created_s = excluded.created_s, record_sealed = excluded.record_sealed, received_ms = excluded.received_ms",
+            params![&account_id[..], &rec.device_id[..], created, sealed, now_ms as i64],
+        )?;
+        in_apply(tx, then)?;
+        Ok(PrekeyOutcome::Waiting)
+    })
+}
+
+/// The row key of a `prekey_waiting` row: `account_id ‖ device_id`.
+fn waiting_row_key(account_id: &[u8; 32], device_id: &[u8; DEVICE_ID_LEN]) -> Vec<u8> {
+    let mut k = account_id.to_vec();
+    k.extend_from_slice(device_id);
+    k
+}
+
+/// Deletes waiting prekey records received `SPK_ROTATION` ago or more, or dated ahead of the clock
+/// by more than the skew (`due::due`: a clock that ran fast keeps nothing longer).
+fn expire_waiting_prekeys(tx: &Transaction<'_>, now_ms: u64) -> Result<()> {
+    let skew = hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64;
+    tx.execute(
+        "DELETE FROM prekey_waiting WHERE received_ms + ?1 <= ?2 OR received_ms > ?3",
+        params![ms_of(SPK_ROTATION) as i64, now_ms as i64, now_ms.saturating_add(skew) as i64],
+    )?;
+    Ok(())
+}
+
+/// Deletes every waiting prekey record of `account_id` (its contact removed, or blocked).
+pub(crate) fn drop_waiting_prekeys(tx: &Transaction<'_>, account_id: &[u8]) -> core::result::Result<(), hp_store::sql::Error> {
+    tx.execute("DELETE FROM prekey_waiting WHERE account_id = ?1", [account_id])?;
+    Ok(())
+}
+
+/// In the transaction that stores manifest `m`: checks each waiting prekey record of its account
+/// whose device `m` lists, with every check of M1a §5.4 against `m` and the stored record; one that
+/// passes and is newer is stored, and every checked one leaves `prekey_waiting`. A record of a
+/// device that `m` revokes goes; one of a device `m` neither lists nor revokes keeps waiting.
+/// Returns the devices whose records were stored.
+fn check_waiting_prekeys(tx: &Transaction<'_>, sealer: &ColumnSealer, m: &Manifest, now_ms: u64) -> Result<Vec<[u8; DEVICE_ID_LEN]>> {
+    expire_waiting_prekeys(tx, now_ms)?;
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = {
+        let mut st = tx.prepare("SELECT device_id, record_sealed FROM prekey_waiting WHERE account_id = ?1 ORDER BY device_id")?;
+        let it = st.query_map([&m.account_id[..]], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let mut late = Vec::new();
+    for (dev, sealed) in rows {
+        let dev: [u8; DEVICE_ID_LEN] = arr(&dev, "prekey_waiting.device_id")?;
+        let listed = m.devices.iter().any(|d| d.device_id == dev);
+        if !listed && !m.revoked.contains(&dev) {
+            continue;
+        }
+        tx.execute("DELETE FROM prekey_waiting WHERE account_id = ?1 AND device_id = ?2", params![&m.account_id[..], &dev[..]])?;
+        if !listed {
+            continue;
+        }
+        // a row that does not open counts as a record that fails its check: it goes
+        let Ok(bytes) = sealer.open("prekey_waiting", "record_sealed", &waiting_row_key(&m.account_id, &dev), &sealed) else { continue };
+        let stored = stored_prekey_created(tx, &m.account_id, &dev)?;
+        if let Ok((rec, PrekeyOutcome::Store)) = verify_prekey(bytes.expose_secret(), m, stored, secs(now_ms))
+            && rec.device_id == dev
+        {
+            store_prekey_row(tx, &m.account_id, &rec, bytes.expose_secret())?;
+            late.push(dev);
+        }
+    }
+    Ok(late)
 }
 
 // ------------------------------------------------------------------------------------- invites
@@ -1206,6 +1349,7 @@ fn drop_contact(store: &mut Store, account_id: &[u8; 32], then: InApply<'_>) -> 
     txn(store, |tx, _| {
         tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
         tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
+        drop_waiting_prekeys(tx, &account_id[..])?;
         tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
         tx.execute("DELETE FROM message WHERE sender_account_id = ?1", [&account_id[..]])?;
         drop_forwards(tx, account_id)?;
@@ -1579,6 +1723,7 @@ pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8
     tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&account_id[..], now_ms as i64, source])?;
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
     tx.execute("DELETE FROM prekey WHERE account_id = ?1", [&account_id[..]])?;
+    drop_waiting_prekeys(tx, &account_id[..])?;
     tx.execute("DELETE FROM request WHERE requester_id = ?1", [&account_id[..]])?;
     tx.execute("DELETE FROM address_key_set WHERE account_id = ?1", [&account_id[..]])?;
     tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
