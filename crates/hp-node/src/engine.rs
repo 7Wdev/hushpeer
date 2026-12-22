@@ -6906,7 +6906,8 @@ mod publish_crash_tests {
             let live = eng.live.as_mut().unwrap();
             live.revoke_device(&keys, &r_id, now1, &mut TestRng::seeded(2)).unwrap();
             v = account::load_manifest(&live.store, &own).unwrap().unwrap().0.version;
-            assert!(!live.out.is_empty() && live.queued_manifest == Some(v), "the publish is queued");
+            // R1: a revocation's manifest rows wait apart from `out` until a commit writes them
+            assert!(!live.manifest_rows.is_empty() && live.queued_manifest == Some(v), "the publish is queued");
             assert_eq!(pending(&live.store), Some(v as i64), "the mark is committed with the manifest");
             assert!(outbox(&live.store).is_empty(), "no send is committed");
         }
