@@ -273,7 +273,9 @@ class Device:
     def load_transfer(self, rows, gone, from_device):
         """N at the commit point: the sync_lww rows and sync_gone rows of E's state transfer.
         rows: {(kind, key): {"id", "val", "until"}}. Each kind 6 row is marked for every other
-        device in the manifest except E, whose kind 6 rows N now holds exactly ((a) plus (c))."""
+        device in the manifest except E, whose kind 6 rows N now holds exactly ((a) plus (c)).
+        from_device is the body of the stream's LinkedBy record (§7.3 kind 23), which N checks and
+        does not store; labels play no part (orch, 2026-12-21)."""
         for (kind, key), r in rows.items():
             row = {"id": r["id"], "val": r["val"], "until": r["until"]}
             if kind == K_UNBLOCK:

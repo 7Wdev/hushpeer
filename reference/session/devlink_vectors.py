@@ -12,7 +12,9 @@ import os
 
 import devlink as D
 import prims
-from devlink_sm import E, N, pattern
+from devlink_sm import E, N, pattern, E_DEVICE, N_DEVICE
+
+C_DEVICE = pattern(0x0C, 16)                  # a third own device
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.normpath(os.path.join(HERE, "..", "vectors", "m5a-devlink.kat"))
@@ -23,8 +25,10 @@ HINTS = [(4, bytes([127, 0, 0, 1]), 47001), (6, bytes(15) + b"\x01", 47001)]   #
 
 # --- synthetic content (§7.3 sizes and framing; meaning is hp-identity's) -------------------------
 
-def state_records():
+def state_records(labels=None):
+    """`labels`: the DeviceLabel rows as (device_id, label); default one row, "work laptop"."""
     r = D.record
+    labels = labels or [(pattern(20, 16), b"work laptop")]
     recs = [
         r(1, pattern(1, 32)),                         # RootSeed
         r(2, pattern(2, 16513)),                      # OwnManifest (suite 0x02, two devices: size as one, synthetic)
@@ -35,14 +39,14 @@ def state_records():
         r(17, D.u64(7)),                              # SyncClock
         # SyncLww (§7.3 row 18) and SyncGone (row 22), right after them in sorted order
         *sync_records(),
-        r(20, pattern(20, 16) + bytes([11]) + b"work laptop".ljust(32, b"\0") + D.u64(T0)),  # DeviceLabel
-    ]
+    ] + [r(20, d + bytes([len(lb)]) + lb.ljust(32, b"\0") + D.u64(T0)) for d, lb in labels]   # DeviceLabel
     return recs
 
 
 SYNC_X = pattern(0x58, 32)                    # a contact's account_id
 SYNC_DEV = pattern(0xE0, 16)                  # the own device that made the ops
 SYNC_BLOCK_KEY = SYNC_X + D.u64(5) + SYNC_DEV  # Q-S17: account_id ‖ counter ‖ device_id of the Block
+DV_UNBLOCK_KEY = SYNC_BLOCK_KEY                # the transferred kind 6 row's key (its Block's key)
 
 
 def sync_bodies():
@@ -64,10 +68,16 @@ def sync_records():
 
 def part_records(kat):
     """The §7.3 record vectors by name: record = kind (1) ‖ ver (1) ‖ len (4) ‖ body."""
-    kat.add("===== record vectors (§7.3 rows 18 and 22; Q-S17, orch 2026-12-18)", part="records")
+    kat.add("===== record vectors (§7.3 rows 18, 22 and 23; Q-S17, orch 2026-12-18 and 2026-12-21)", part="records")
     for name, (kind, body) in sync_bodies().items():
         D.check_record_body(D.record(kind, body))
         kat.add(None, name=name, record_kind=kind, body_len=len(body), record=D.record(kind, body))
+    kat.add("LinkedBy (kind 23): E's own device_id, the very next record after OwnManifest; counted in End",
+            name="devrec_linked_by", record_kind=D.REC_LINKED_BY, body_len=16, record=D.record(D.REC_LINKED_BY, E_DEVICE))
+    kat.add("an input of these vectors: the new manifest's device list, which N checks LinkedBy against. The "
+            "reference's OwnManifest body is synthetic, so the list is given here; the Rust side reads it from "
+            "the real manifest. Scenario linked_by_third_device_same_label uses E, C, N",
+            manifest_device_e=E_DEVICE, manifest_device_n=N_DEVICE, manifest_device_c=C_DEVICE)
 
 
 def pat_x(seed, n):
@@ -217,8 +227,8 @@ class Kat:
                 self.add(None, party=p.name, t_ms=now - T0, event=f"{what}{': ' + detail if detail else ''}")
 
 
-def link_code_and_parties(seed, **ekw):
-    e = E(seed, T0, HINTS, state_records=state_records(), **ekw)
+def link_code_and_parties(seed, labels=None, **ekw):
+    e = E(seed, T0, HINTS, state_records=state_records(labels), **ekw)
     return e, D.link_code_text(e.code)
 
 
@@ -426,6 +436,55 @@ def s_history_end_lost_no_history(kat):
                       "Resume { 0 }, HistoryEnd { 0 } again, final HistoryAck { 0 }", [e, n])
 
 
+def s_linked_by_third_device_same_label(kat):
+    """The stand-in's case (a): three own devices, all labelled "phone". The link works, and N marks
+    the third device C on the transferred kind 6 row, not E: LinkedBy names E, labels play no part."""
+    e, code = link_code_and_parties(660, labels=[(E_DEVICE, b"phone"), (C_DEVICE, b"phone")],
+                                    label_e=b"phone", copy_history=False)
+    n = N(661, code, T0, label_n=b"phone", manifest_devices=(E_DEVICE, C_DEVICE, N_DEVICE))
+    net = Net("linked_by_third_device_same_label", e, n)
+    handshake(net, e, n)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    net.run()
+    assert n.phase == "done" and n.renamed and e.session["phase"] == "done"
+    assert n.linked_by_rule.linked_by == E_DEVICE
+    assert n.k6_marks == [(DV_UNBLOCK_KEY, [C_DEVICE])], n.k6_marks
+    kat.scenario(net, "three own devices all labelled phone: LinkedBy names E, so N marks the third device "
+                      "(not E) on the transferred kind 6 row; the link completes", [e, n])
+
+
+def s_cut_after_linked_by(kat):
+    """The stand-in's case (b): the stream is cut right after LinkedBy (E's knob ends a message there).
+    The link drops: N ends with nothing stored, and E publishes nothing."""
+    e, code = link_code_and_parties(670, copy_history=False, split_after=D.REC_LINKED_BY)
+    n = N(671, code, T0)
+    net = Net("cut_after_linked_by", e, n)
+    handshake(net, e, n)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    while n.linked_by_rule.linked_by is None:
+        net.step()
+    assert n.phase == "wait_state" and [r[0] for r in n.state_recs] == [1, 2, D.REC_LINKED_BY]
+    net.drop("L1")
+    net.advance(10_000)
+    assert n.phase == "aborted" and not n.renamed and n.state_recs == [] and n.k6_marks is None
+    assert not e.published
+    kat.scenario(net, "the state stream cut right after LinkedBy: the link drops, N ends with nothing stored "
+                      "(temporary directory deleted), E publishes nothing", [e, n])
+
+
+def s_linked_by_names_n(kat):
+    """E (a test knob) names N in LinkedBy: N refuses the stream with BadRecord before Stored."""
+    e, code = link_code_and_parties(680, copy_history=False, linked_by=N_DEVICE)
+    n = N(681, code, T0)
+    net = Net("linked_by_names_n", e, n)
+    handshake(net, e, n)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    net.run()
+    assert n.phase == "aborted" and not n.renamed and not e.published
+    assert any(w == "abort" and d == "BadRecord" for _, w, d in n.events)
+    kat.scenario(net, "LinkedBy names N: N aborts with BadRecord, nothing stored, nothing published", [e, n])
+
+
 def s_abort_after_stored(kat):
     e, code = link_code_and_parties(640, history_records=history_records(1, 30), abort_after_stored=True)
     n = N(641, code, T0)
@@ -542,6 +601,9 @@ def main():
     s_post_publish_bad_message(kat, False)
     s_n_abort_after_renamed(kat)
     s_history_large_messages(kat)
+    s_linked_by_third_device_same_label(kat)
+    s_cut_after_linked_by(kat)
+    s_linked_by_names_n(kat)
     part_records(kat)
     part_cross(kat)
     os.makedirs(os.path.dirname(OUT), exist_ok=True)

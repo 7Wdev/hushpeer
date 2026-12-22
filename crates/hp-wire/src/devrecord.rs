@@ -570,6 +570,9 @@ pub enum StateItem {
     RootSeed(SecretKey32),
     /// The new own manifest, as signed.
     OwnManifest(Manifest),
+    /// `device_id (16, not zero)`: E's own device, the one that sends this stream (kind 23,
+    /// right after `OwnManifest`; a device link only).
+    LinkedBy([u8; DEVICE_ID_LEN]),
     /// The prekey record of one own device (6 860).
     OwnPrekey(PrekeyRecord),
     /// `listen_until_epoch (8) ‖ AddressKeySet (318) ‖ beacon_seed (32)`.
@@ -654,6 +657,7 @@ impl StateItem {
         match self {
             Self::RootSeed(_) => ROOT_SEED,
             Self::OwnManifest(_) => OWN_MANIFEST,
+            Self::LinkedBy(_) => LINKED_BY,
             Self::OwnPrekey(_) => OWN_PREKEY,
             Self::OwnAks(_) => OWN_AKS,
             Self::Contact(_) => CONTACT,
@@ -683,6 +687,7 @@ impl StateItem {
         match self {
             Self::RootSeed(_) => 32,
             Self::OwnManifest(m) | Self::ContactManifest(m) => m.encoded_len(),
+            Self::LinkedBy(_) => DEVICE_ID_LEN,
             Self::OwnPrekey(_) => PREKEY_RECORD_LEN,
             Self::OwnAks(_) => 8 + OWN_ADDRESS_KEY_SET_LEN,
             Self::Contact(_) => CONTACT_ROW_LEN,
@@ -714,6 +719,12 @@ impl StateItem {
         match self {
             Self::RootSeed(k) => v.extend_from_slice(k.expose_secret()),
             Self::OwnManifest(m) | Self::ContactManifest(m) => v.extend_from_slice(&m.encode()?),
+            Self::LinkedBy(d) => {
+                if *d == [0; DEVICE_ID_LEN] {
+                    return Err(oor(Field::Device, 0));
+                }
+                v.extend_from_slice(d);
+            }
             Self::OwnPrekey(p) => v.extend_from_slice(&p.encode()),
             Self::OwnAks(a) => {
                 v.extend_from_slice(&some_or_zero(a.listen_until_epoch).to_be_bytes());
@@ -805,6 +816,7 @@ impl StateItem {
         let item = match rec.kind {
             ROOT_SEED => Self::RootSeed(secret(r)?),
             OWN_MANIFEST => Self::OwnManifest(get_manifest(r)?),
+            LINKED_BY => Self::LinkedBy(nonzero_id(r, Field::Device)?),
             OWN_PREKEY => Self::OwnPrekey(get_prekey(r)?),
             OWN_AKS => {
                 let listen_until_epoch = opt(r.u64()?);
