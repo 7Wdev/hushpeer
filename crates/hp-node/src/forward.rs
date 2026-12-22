@@ -56,6 +56,12 @@ fn ack_margin_ms() -> u64 {
 /// How far back the ancestry of a contact's message is searched for the manifest object.
 const ANCESTRY_MAX: usize = 512;
 
+/// How long after the ack a contact device's messages are still forwarded at once (and not only
+/// offered). A contact's device names the manifest as a parent as soon as it holds the object, and
+/// applies it a moment later (it checks the signatures first): what it writes in between shows
+/// that it knew the new device, and still goes to the old ones only.
+const ACK_GRACE_MS: u64 = 60_000;
+
 pub(crate) const KIND_FORWARD: u8 = 1;
 pub(crate) const KIND_RESEND: u8 = 2;
 
@@ -169,9 +175,9 @@ fn knew(dev: &Device, conv: &[u8; 32], device: &[u8; 16], id: &[u8; 8], anc: &[u
 
 /// Rule A, on E: message `id` of contact `peer` arrived from its device `device` (the session's
 /// own peer device, not a re-send). For each new own device watched for this contact: the ack
-/// if the message shows that the device knew the new one ([`knew`]); then a forward at once (before the ack), or
-/// the id kept for the next offer (after it, within the window). A contact device that joined
-/// the contact's manifest after the start is watched from now.
+/// if the message shows that the device knew the new one ([`knew`]); then a forward at once (before
+/// the ack, and for `ACK_GRACE_MS` after it), or the id kept for the next offer (later, within the
+/// window). A contact device that joined the contact's manifest after the start is watched from now.
 pub(crate) fn on_contact_message(store: &mut Store, dev: &Device, peer: &[u8; 32], device: &[u8; 16], id: &[u8; 8], now: u64) -> Result<(), StoreError> {
     if dev.blocked.contains(peer) {
         return Ok(());
@@ -200,19 +206,20 @@ pub(crate) fn on_contact_message(store: &mut Store, dev: &Device, peer: &[u8; 32
         for (n, row) in &rows {
             // (acked, upkeep days since the ack, the manifest object)
             let (mut acked, mut seen, mmsg) = match row {
-                Some((d, m, a)) => (a.is_some(), *d, m.as_deref().and_then(arr::<8>)),
+                Some((d, m, a)) => (*a, *d, m.as_deref().and_then(arr::<8>)),
                 None => {
                     // a device the contact added since the start: watched from now
                     let mmsg: Option<Vec<u8>> = tx.query_row("SELECT manifest_msg FROM forward_watch WHERE new_device = ?1 AND account_id = ?2 LIMIT 1", params![&n[..], &peer[..]], |r| r.get(0)).optional()?.flatten();
                     tx.execute("INSERT OR IGNORE INTO forward_watch (new_device, account_id, device_id, since_ms, manifest_msg) VALUES (?1, ?2, ?3, ?4, ?5)", params![&n[..], &peer[..], &device[..], now as i64, mmsg])?;
-                    (false, 0, mmsg.as_deref().and_then(arr::<8>))
+                    (None, 0, mmsg.as_deref().and_then(arr::<8>))
                 }
             };
-            if !acked && mmsg.is_some_and(|m| knew(dev, peer, device, id, &m, n)) {
+            if acked.is_none() && mmsg.is_some_and(|m| knew(dev, peer, device, id, &m, n)) {
                 tx.execute("UPDATE forward_watch SET acked_ms = ?1, days = 0 WHERE new_device = ?2 AND account_id = ?3 AND device_id = ?4", params![now as i64, &n[..], &peer[..], &device[..]])?;
-                (acked, seen) = (true, 0);
+                (acked, seen) = (Some(now as i64), 0);
             }
-            match acked {
+            // before the ack and just after it: at once
+            match acked.is_some_and(|a| now >= (a.max(0) as u64).saturating_add(ACK_GRACE_MS)) {
                 false => {
                     tx.execute(
                         "INSERT OR IGNORE INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
