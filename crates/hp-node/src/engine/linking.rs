@@ -244,6 +244,20 @@ impl Engine {
                 }
                 trace(format_args!("devlink: {} link(s) closed on purpose", ids.len()));
             }
+            #[cfg(feature = "sim")]
+            Command::SimLan(up) => {
+                let Some(m) = self.links.as_ref() else { return true };
+                if *up {
+                    for p in &self.cfg.peers {
+                        m.add_peer(*p);
+                    }
+                } else {
+                    for id in &self.sim_lan {
+                        m.close(*id);
+                    }
+                }
+                trace(format_args!("sim: LAN {}", if *up { "up" } else { "down" }));
+            }
             Command::CancelLink => {
                 let mut outs = self.linking.e.cancel();
                 if let Some(n) = self.linking.n.as_mut() {

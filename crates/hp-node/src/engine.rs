@@ -660,6 +660,10 @@ pub(crate) struct Engine {
     ev: mpsc::UnboundedSender<Event>,
     links: Option<ManagerHandle>,
     lan_links: BTreeSet<u64>,
+    /// Tests only (`Command::SimLan`): the links among them that are LAN links (`lan_links` holds
+    /// every kind).
+    #[cfg(feature = "sim")]
+    sim_lan: BTreeSet<u64>,
     /// M4: the internet node, once started.
     net: Option<hp_net::node::NetHandle>,
     /// §15.35: the internet node was restarted once with the public hosts (a stale node cache).
@@ -784,7 +788,7 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 3], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default() }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 3], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default() }
     }
 
     /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt) and
@@ -1533,6 +1537,10 @@ impl Engine {
                     n.send(hp_net::node::NetCmd::LinkUp { id, peer });
                 }
                 self.lan_links.insert(id);
+                #[cfg(feature = "sim")]
+                if kind == hp_link::LinkKind::Lan {
+                    self.sim_lan.insert(id);
+                }
                 // M4 §15.15: internet links only (contacts see each other's addresses through
                 // presence anyway; a radio neighbour learns nothing new)
                 if kind != hp_link::LinkKind::Lan {
@@ -1575,6 +1583,8 @@ impl Engine {
                 if lost.is_some() {
                     live.share_bound();
                 }
+                #[cfg(feature = "sim")]
+                self.sim_lan.remove(&id);
                 if self.lan_links.remove(&id) {
                     let outs = live.router.step(RIn::LinkDown { link: id }, now, &mut *self.plat.rng);
                     live.handle_router(outs, now, &mut *self.plat.rng);
