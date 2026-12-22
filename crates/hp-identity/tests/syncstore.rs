@@ -1613,13 +1613,13 @@ fn three_devices_with_one_label_n_marks_only_the_third() {
         972,
         true,
         |st| {
-            st.conn()
+            st.store.conn()
                 .execute("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, 3, ?2, ?3)", params![&k[..], &[0x77u8; 16][..], &[&2u64.to_be_bytes()[..], &[0x77u8; 16][..]].concat()])
                 .unwrap();
-            let own: Vec<u8> = st.conn().query_row("SELECT account_id FROM account", [], |r| r.get(0)).unwrap();
-            let (m, _) = account::load_manifest(st, &own.try_into().unwrap()).unwrap().unwrap();
+            let own: Vec<u8> = st.store.conn().query_row("SELECT account_id FROM account", [], |r| r.get(0)).unwrap();
+            let (m, _) = account::load_manifest(&st.store, &own.try_into().unwrap()).unwrap().unwrap();
             for dev in m.devices.iter().map(|x| x.device_id).chain([n_id]) {
-                st.conn().execute("INSERT OR REPLACE INTO own_device (device_id, label) VALUES (?1, 'Phone')", [&dev[..]]).unwrap();
+                st.store.conn().execute("INSERT OR REPLACE INTO own_device (device_id, label) VALUES (?1, 'Phone')", [&dev[..]]).unwrap();
             }
         },
         |_| {},

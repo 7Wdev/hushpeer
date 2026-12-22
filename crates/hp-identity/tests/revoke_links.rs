@@ -105,7 +105,7 @@ fn trio(name: &str, seed: u64) -> Trio {
         let mut r = TestRng::seeded(ks + 1);
         let dir = tmpdir(&format!("{name}-{tag}"));
         let mut vault = InMemoryVault::new(&mut r);
-        let (store, account) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut r, T0, k, &rec, &spk_seed, items, &e.account.device.device_id).unwrap();
+        let (store, account) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut r, T0, k, &rec, &spk_seed, items).unwrap();
         Linked { store, account, dir, vault }
     };
     let d = link(seed + 2, "d");
@@ -178,7 +178,7 @@ fn revoke_s(t: &mut Trio, now: u64) -> (Vec<u8>, account::Revocation) {
 
 fn closed(ev: Option<IdentityEvent>) -> (Vec<i64>, Vec<i64>) {
     match ev {
-        Some(IdentityEvent::LinksClosed { revoked_invites, replaced_links }) => (revoked_invites, replaced_links.iter().map(|l: &ReplacedLink| l.invite_id).collect()),
+        Some(IdentityEvent::LinksClosed { revoked_invites, replaced_links, .. }) => (revoked_invites, replaced_links.iter().map(|l: &ReplacedLink| l.invite_id).collect()),
         other => panic!("no links closed: {other:?}"),
     }
 }

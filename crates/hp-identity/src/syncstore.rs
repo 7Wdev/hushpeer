@@ -477,6 +477,8 @@ fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> R
     for t in ["DELETE FROM address_key_set WHERE account_id = ?1", "DELETE FROM contact WHERE account_id = ?1"] {
         tx.execute(t, [&account[..]])?;
     }
+    // nor are its prekey records still waiting for its manifest kept (M1a §5.4)
+    crate::account::drop_waiting_prekeys(tx, &account[..])?;
     // a removed or blocked account is no mailbox (§5.2)
     tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account[..]])?;
     // nor forwarded, offered or re-sent to (§4.5, B9)
@@ -1031,8 +1033,8 @@ pub(crate) fn make_from_state_in(tx: &Transaction<'_>, sealer: &ColumnSealer, ow
 /// stored, or it became final), inside that change's transaction: once it is complete (final,
 /// with its manifest and a usable set) and no `ContactAdded` is stored for it, its `ContactAdded`
 /// and a `ContactPrekey` for each record held are made; with one stored, a `ContactPrekey` for
-/// `prekey_of` (the device whose record was just stored). Nothing on a store with no own manifest.
-pub(crate) fn contact_changed_in(tx: &Transaction<'_>, sealer: &ColumnSealer, account: &[u8; ACCOUNT_ID_LEN], prekey_of: Option<&Dev>, now_ms: u64) -> Result<()> {
+/// each of `prekeys_of` (the devices whose records were just stored). Nothing on a store with no own manifest.
+pub(crate) fn contact_changed_in(tx: &Transaction<'_>, sealer: &ColumnSealer, account: &[u8; ACCOUNT_ID_LEN], prekeys_of: &[Dev], now_ms: u64) -> Result<()> {
     let Some(own) = OwnDevices::load_here(tx)? else { return Ok(()) };
     if *account == own.account {
         return Ok(());
@@ -1047,8 +1049,10 @@ pub(crate) fn contact_changed_in(tx: &Transaction<'_>, sealer: &ColumnSealer, ac
         for d in devs {
             make_from_state_in(tx, sealer, &own, sync_kind::CONTACT_PREKEY, &[&account[..], &d[..]].concat(), now_ms)?;
         }
-    } else if let Some(d) = prekey_of {
-        make_from_state_in(tx, sealer, &own, sync_kind::CONTACT_PREKEY, &[&account[..], &d[..]].concat(), now_ms)?;
+    } else {
+        for d in prekeys_of {
+            make_from_state_in(tx, sealer, &own, sync_kind::CONTACT_PREKEY, &[&account[..], &d[..]].concat(), now_ms)?;
+        }
     }
     Ok(())
 }
