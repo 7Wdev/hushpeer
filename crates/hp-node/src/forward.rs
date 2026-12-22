@@ -128,25 +128,39 @@ pub(crate) fn purged(tx: &Transaction<'_>, bundle_id: &[u8; 16], now: u64) -> Re
         }
         tx.execute("UPDATE message SET acked = 1 WHERE conv_id = ?1 AND message_id = ?2", params![&conv, &mid])?;
         if let Some(dev) = dev {
-            tx.execute("UPDATE forward_watch SET acked_ms = ?1, days = 0 WHERE account_id = ?2 AND device_id = ?3 AND manifest_msg = ?4 AND acked_ms IS NULL", params![now as i64, &acc, &dev, &mid])?;
+            // a manifest too long for one bundle goes as pieces for every device, which nobody
+            // acknowledges, and a pointer to them for each: the pointer's ack says nothing of the
+            // pieces, so such a manifest is acknowledged by a message only (`knew`)
+            tx.execute(
+                "UPDATE forward_watch SET acked_ms = ?1, days = 0 WHERE account_id = ?2 AND device_id = ?3 AND manifest_msg = ?4 AND acked_ms IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM outbox WHERE to_account = ?2 AND message_id = ?4 AND (to_device IS NULL OR to_device = ?3) AND bundle_id IS NOT ?5)",
+                params![now as i64, &acc, &dev, &mid, &bundle_id[..]],
+            )?;
         }
     }
     Ok(())
 }
 
-/// Whether message `id` of conversation `conv` descends from message `anc` (bounded).
-fn descends(dev: &Device, conv: &[u8; 32], id: &[u8; 8], anc: &[u8; 8]) -> bool {
+/// Whether message `id` of conversation `conv` shows that its author's device `device` knew the own
+/// device `new` when it wrote: it, or an earlier message of that device it descends from, names
+/// as a parent the manifest object `anc` that lists `new`, or a message `new` wrote (bounded). A
+/// device names only messages it holds, and it reads one of `new` only over a session with it.
+/// Descent through a message of somebody else shows nothing: a manifest of many bundles arrives
+/// after this device's next message, which names it, and the contact's answer to that one
+/// descends from a manifest the contact does not have yet.
+fn knew(dev: &Device, conv: &[u8; 32], device: &[u8; 16], id: &[u8; 8], anc: &[u8; 8], new: &[u8; 16]) -> bool {
     let Some(g) = dev.graphs.get(conv) else { return false };
     let mut seen = BTreeSet::new();
-    let mut todo: Vec<[u8; 8]> = g.nodes.get(id).map(|n| n.parents.clone()).unwrap_or_default();
+    let mut todo = vec![*id];
     while let Some(p) = todo.pop() {
-        if &p == anc {
-            return true;
-        }
-        if seen.len() >= ANCESTRY_MAX || !seen.insert(p) {
+        if seen.len() > ANCESTRY_MAX || !seen.insert(p) {
             continue;
         }
         if let Some(n) = g.nodes.get(&p) {
+            let shows = |q: &[u8; 8]| q == anc || g.nodes.get(q).is_some_and(|m| m.sender_account == dev.account && &m.sender_device == new);
+            if &n.sender_account == conv && &n.sender_device == device && n.parents.iter().any(shows) {
+                return true;
+            }
             todo.extend(n.parents.iter().copied());
         }
     }
@@ -155,7 +169,7 @@ fn descends(dev: &Device, conv: &[u8; 32], id: &[u8; 8], anc: &[u8; 8]) -> bool 
 
 /// Rule A, on E: message `id` of contact `peer` arrived from its device `device` (the session's
 /// own peer device, not a re-send). For each new own device watched for this contact: the ack
-/// if the message descends from the manifest object; then a forward at once (before the ack), or
+/// if the message shows that the device knew the new one ([`knew`]); then a forward at once (before the ack), or
 /// the id kept for the next offer (after it, within the window). A contact device that joined
 /// the contact's manifest after the start is watched from now.
 pub(crate) fn on_contact_message(store: &mut Store, dev: &Device, peer: &[u8; 32], device: &[u8; 16], id: &[u8; 8], now: u64) -> Result<(), StoreError> {
@@ -194,7 +208,7 @@ pub(crate) fn on_contact_message(store: &mut Store, dev: &Device, peer: &[u8; 32
                     (false, 0, mmsg.as_deref().and_then(arr::<8>))
                 }
             };
-            if !acked && mmsg.is_some_and(|m| descends(dev, peer, id, &m)) {
+            if !acked && mmsg.is_some_and(|m| knew(dev, peer, device, id, &m, n)) {
                 tx.execute("UPDATE forward_watch SET acked_ms = ?1, days = 0 WHERE new_device = ?2 AND account_id = ?3 AND device_id = ?4", params![now as i64, &n[..], &peer[..], &device[..]])?;
                 (acked, seen) = (true, 0);
             }
