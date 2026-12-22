@@ -487,10 +487,14 @@ impl Importer {
                 HistoryItem::Message(h) => {
                     let Some(peer) = self.peer(tx, &h.conv_id)? else { continue };
                     let Ok(obj) = ContentObject::decode(&h.body.0) else { return Err(StoreError::Corrupt("history message body")) };
+                    let edits: Option<[u8; 8]> = match (obj.ctype == ctype::EDIT).then(|| Content::parse(&obj)) {
+                        Some(Ok(Content::Edit { target, .. })) => Some(target),
+                        _ => None,
+                    };
                     let n = tx
                         .prepare_cached(
-                            "INSERT OR IGNORE INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, expires_ms, edited, deleted, read_ms, delivery, graph_pos) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                            "INSERT OR IGNORE INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, expires_ms, edited, deleted, read_ms, delivery, graph_pos, edit_of) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                         )?
                         .execute(params![
                             &h.conv_id[..],
@@ -508,11 +512,18 @@ impl Importer {
                             h.read_ms.map(|t| t as i64),
                             i64::from(h.delivery),
                             h.graph_pos as i64,
+                            edits.as_ref().map(|t| &t[..]),
                         ])?;
                     if n == 0 {
                         continue; // N has it already: its own state wins
                     }
                     self.copied.insert((h.conv_id, h.message_id));
+                    // deleted or expired on N meanwhile: at once, as the copy may never end
+                    if let Some(t) = edits
+                        && live(tx, &h.conv_id, &t)? == Some(false)
+                    {
+                        view::settle_edits(tx, &h.conv_id, &t)?;
+                    }
                     if !h.deleted && matches!(obj.ctype, ctype::EDIT | ctype::DELETE | ctype::REACTION) {
                         self.ops.push((h.conv_id, h.message_id, h.graph_pos as i64));
                     }
@@ -573,8 +584,10 @@ impl Importer {
             let Ok(obj) = ContentObject::decode(&body) else { continue };
             match Content::parse(&obj) {
                 Ok(Content::Edit { target, .. } | Content::Delete { target }) => {
-                    // E has applied or refused it: its target came with the copy
+                    // E has applied or refused it: its target came with the copy. N may have
+                    // applied a later one, which it got live
                     if self.copied.contains(&(conv, target)) {
+                        view::settle_edits(tx, &conv, &target)?;
                         continue;
                     }
                     let left = match room.entry(conv) {

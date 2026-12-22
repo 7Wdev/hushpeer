@@ -7619,4 +7619,116 @@ mod forward_tests {
         let _ = std::fs::remove_dir_all(&dir);
         o.cleanup();
     }
+    /// The commit of the messages in `evs` on E, with the view's rules, as the engine does it.
+    fn e_commits(o: &mut Own, evs: &[SEv], rows: &[hp_session::store::OutRow], t: u64) {
+        let own = o.e.account_id;
+        let arrivals: Vec<([u8; 8], [u8; 32], Vec<u8>)> = msgs(evs, &B).iter().map(|i| { let n = &o.dev_e.graphs[&B].nodes[i]; (*i, n.sender_account, n.content.clone()) }).collect();
+        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, rows, t, &mut o.rng, |tx| {
+            for (i, s, c) in &arrivals {
+                view::arrive(tx, &view::Arrival { conv: conv_of(&B), id: *i, sender: *s, own_account: own, content: c, graph_pos: 0, now_ms: t, read_receipts: true })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Whether any message a device holds has `t` in its content.
+    fn holds(d: &Device, t: &str) -> bool {
+        d.graphs.values().flat_map(|g| g.nodes.values()).any(|n| n.content.windows(t.len()).any(|w| w == t.as_bytes()))
+    }
+
+    /// Rule A: B's messages wait on E to go to N (or N asks for them) when they are deleted, expire
+    /// or are edited again. Nothing that goes to N carries the text that went; the edit in force
+    /// still does.
+    #[test]
+    fn a_forward_carries_no_deleted_expired_or_replaced_text() {
+        for by_gap in [false, true] {
+            let mut o = linked(&format!("fwd-text-{by_gap}"), 97);
+            let own = o.e.account_id;
+            let nd = o.n.device.device_id;
+            let (mut b, _) = start(&mut o, false);
+            let mut t = T0 + 60_000;
+            let mut ids = Vec::new();
+            let mut say = |o: &mut Own, ct: u8, p: Vec<u8>, wait: bool| -> [u8; 8] {
+                t += 1_000;
+                let c = obj(&b, &own, ct, p, t);
+                let sent = b.send_content(&own, &c, t, &mut o.rng).unwrap();
+                let got = o.deliver_e(&sent, t);
+                e_commits(o, &got, &[], t);
+                if wait {
+                    e_hears(o, &got, t);
+                }
+                let id = msgs(&got, &B)[0];
+                ids.push(id);
+                id
+            };
+            let ed = |id: &[u8; 8], w: &str| [&id[..], w.as_bytes()].concat();
+            let a = say(&mut o, ctype::TEXT, b"text a".to_vec(), true);
+            say(&mut o, ctype::EDIT, ed(&a, "text a edited"), true);
+            let x = say(&mut o, ctype::TEXT, b"text x".to_vec(), true);
+            say(&mut o, ctype::EDIT, ed(&x, "text x edited"), true);
+            let c = say(&mut o, ctype::TEXT, b"text c".to_vec(), true);
+            say(&mut o, ctype::EDIT, ed(&c, "text c one"), true);
+            say(&mut o, ctype::EDIT, ed(&c, "text two"), true);
+            say(&mut o, ctype::DELETE, a.to_vec(), true);
+            let t = T0 + 120_000;
+            o.store_e.conn().execute("UPDATE message SET expires_ms = ?1 WHERE message_id = ?2", params![t as i64, &x[..]]).unwrap();
+            o.store_e.transaction(|tx, _| view::expire(tx, t).map(|_| ())).unwrap();
+            if by_gap {
+                o.store_e.conn().execute("DELETE FROM forward_out", []).unwrap();
+                assert!(forward::answer_gap(&mut o.store_e, &o.dev_e, &nd, true, &B, &ids, t).unwrap() > 0);
+            }
+            assert!(forward_rows(&o.store_e) > 0, "control: something waits");
+            let fwd = drain_e(&mut o, t);
+            assert_eq!(forward_rows(&o.store_e), 0, "what can never go leaves too");
+            o.deliver_n(&fwd, t);
+            for w in ["text a", "text x", "text c"] {
+                assert!(!holds(&o.dev_n, w), "gap {by_gap}: N got '{w}'");
+                assert_eq!(view::found_in(o.store_e.conn(), w), Vec::<String>::new(), "on E");
+            }
+            assert!(holds(&o.dev_n, "text two"), "the edit in force goes");
+            o.cleanup();
+        }
+    }
+
+    /// Rule B: E's own message and its edit wait to go again to B's new phone when E deletes the
+    /// message. Neither text goes. The outbox still has their first sends: ciphertext only.
+    #[test]
+    fn a_resend_carries_no_deleted_text() {
+        let mut o = linked("resend-text", 98);
+        let (own, ed) = (o.e.account_id, o.e.device.device_id);
+        let mut b = b_dev();
+        b.known = vec![known_of(&o.dev_e)];
+        let mut tag = 0;
+        // the fixture's session with B, whose setup B never got: E would send on it
+        o.dev_e.sessions.retain(|s| s.peer_account != B);
+        let setup = o.dev_e.setup(&b_known(), None, T0, &mut o.rng).unwrap();
+        to_dev(&mut b, &mut tag, &setup, T0, &mut o.rng);
+        let say = |o: &mut Own, ct: u8, p: Vec<u8>, t: u64| -> [u8; 8] {
+            let c = obj(&o.dev_e, &B, ct, p, t);
+            let evs = o.dev_e.send_content(&B, &c, t, &mut o.rng).unwrap();
+            let rows = out_rows(&B, &own, &evs, t).0;
+            e_commits(o, &evs, &rows, t);
+            msgs(&evs, &B)[0]
+        };
+        let a = say(&mut o, ctype::TEXT, b"text a".to_vec(), T0 + 1);
+        let e1 = say(&mut o, ctype::EDIT, [&a[..], b"text one"].concat(), T0 + 2);
+        let c = say(&mut o, ctype::TEXT, b"text c".to_vec(), T0 + 3);
+        // both wait for a session with the new phone
+        for id in [a, e1, c] {
+            o.store_e.conn().execute("INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (2, ?1, ?2, ?1, ?3, ?4)", params![&B[..], &BD[..], &id[..], (T0 + DAY) as i64]).unwrap();
+        }
+        say(&mut o, ctype::DELETE, a.to_vec(), T0 + 4);
+        let queued = queued_for(&o.store_e, &BD);
+        assert_eq!(forward::queue_resends(&mut o.store_e, &own, &ed, &B, &conv_of(&B), &[BN], T0 + 5).unwrap(), 2, "the other message, and the delete");
+        let re = drain_e(&mut o, T0 + 5);
+        to_dev(&mut b, &mut tag, &re, T0 + 5, &mut o.rng);
+        for w in ["text a", "text one"] {
+            assert!(!holds(&b, w), "B got '{w}' again");
+            assert_eq!(view::found_in(o.store_e.conn(), w), Vec::<String>::new(), "on E");
+        }
+        assert!(holds(&b, "text c"), "control: the other message goes");
+        assert!(queued >= 4, "the first sends still wait in the outbox: {queued}");
+        o.cleanup();
+    }
 }

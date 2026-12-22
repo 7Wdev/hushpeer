@@ -137,6 +137,14 @@ ALTER TABLE message ADD COLUMN acked INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE message ADD COLUMN stand_in_for BLOB CHECK (stand_in_for IS NULL OR length(stand_in_for) = 8);
 -- every message that arrives, or that a device link copies, looks for the edits shown in its place
 CREATE INDEX message_stand_in ON message (conv_id, stand_in_for) WHERE stand_in_for IS NOT NULL;
+-- the message an EDIT edits: when that message is deleted, expires or is edited again, the texts of
+-- its edits go with it (HLD §6.5). Filled for the edits already stored: their content object is
+-- ver, ctype 4, sent_ms (8), n parents (1), 8 n, payload length (2), then the target's id
+ALTER TABLE message ADD COLUMN edit_of BLOB CHECK (edit_of IS NULL OR length(edit_of) = 8);
+UPDATE message SET edit_of = substr(body, 14 + 8 * (instr(x'0001020304', substr(body, 11, 1)) - 1), 8)
+  WHERE substr(body, 1, 2) = x'0104' AND instr(x'0001020304', substr(body, 11, 1)) > 0
+    AND length(body) >= 13 + 8 * instr(x'0001020304', substr(body, 11, 1));
+CREATE INDEX message_edit_of ON message (conv_id, edit_of) WHERE edit_of IS NOT NULL;
 -- §2.5 step 6 (orch, issue #1, 7808478619 and 7808579486): a completed setup held until its
 -- account's manifest lists the claimed device, so the hold survives a restart. At most
 -- SETUP_HOLD_MAX rows; each goes when it opens, after HISTORY_RESUME, or when its account or

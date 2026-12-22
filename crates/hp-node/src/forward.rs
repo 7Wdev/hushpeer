@@ -355,10 +355,25 @@ pub(crate) fn ready(conn: &Connection, now: u64, reachable: &dyn Fn(&[u8; 32], &
         .collect())
 }
 
+/// Whether the store still holds the content object of message `id` as it was sent. Not when it was
+/// deleted, has expired, or was edited or replaced since: the graph in memory keeps the first
+/// content until the next start, and that text must not go out again (HLD §6.5). A message not
+/// committed yet has no row and is as it was sent.
+fn as_sent(conn: &Connection, conv: &[u8; 32], id: &[u8; 8], sender: &[u8; 32], device: &[u8; 16]) -> bool {
+    let row = conn
+        .query_row("SELECT deleted, body FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&hp_session::store::conv_id(conv)[..], &id[..]], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+        .optional();
+    match row {
+        Ok(Some((deleted, body))) => deleted == 0 && message_id(sender, device, &body) == *id,
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 /// The rows of [`ready`] (but those in `skip`, sent and not yet committed) sent through the
 /// session layer: each with its events, or `None` when it can never go (its message is no longer
-/// held, or the session layer refuses it); both leave with the next commit ([`clear`]). A row
-/// whose session is not active yet is left out and waits.
+/// held or no longer as it was sent, or the session layer refuses it); both leave with the next
+/// commit ([`clear`]). A row whose session is not active yet is left out and waits.
 pub(crate) fn send_ready(conn: &Connection, dev: &mut Device, skip: &[Out], now: u64, rng: &mut dyn rand_core::CryptoRng) -> Vec<(Out, Option<Vec<hp_session::Event>>)> {
     let own = dev.account;
     let with_session: BTreeSet<([u8; 32], [u8; 16])> = dev.sessions.iter().map(|s| (s.peer_account, s.peer_device)).collect();
@@ -368,7 +383,7 @@ pub(crate) fn send_ready(conn: &Connection, dev: &mut Device, skip: &[Out], now:
         if skip.contains(&o) {
             continue;
         }
-        let node = dev.graphs.get(&o.conv).and_then(|g| g.nodes.get(&o.id)).map(|n| (n.sender_account, n.sender_device, n.content.clone()));
+        let node = dev.graphs.get(&o.conv).and_then(|g| g.nodes.get(&o.id)).filter(|n| as_sent(conn, &o.conv, &o.id, &n.sender_account, &n.sender_device)).map(|n| (n.sender_account, n.sender_device, n.content.clone()));
         let r = match node {
             Some((sa, sd, content)) if o.kind == KIND_FORWARD && sa == o.conv && o.to_account == own => dev.forward_to(&o.to_device, &o.conv, &sd, &content, now, rng),
             Some((sa, _, content)) if o.kind == KIND_RESEND && sa == own && o.to_account == o.conv => dev.resend_to(&o.to_account, &content, &[o.to_device], now, rng),

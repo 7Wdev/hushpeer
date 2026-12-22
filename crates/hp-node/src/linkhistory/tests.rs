@@ -900,3 +900,86 @@ fn a_copied_edit_expires_with_its_message() {
     let bodies: Vec<Vec<u8>> = st.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
     assert!(!bodies.iter().any(|b| String::from_utf8_lossy(b).contains("edited text")), "the text is still on N");
 }
+
+fn del(sent: u64, target: u8) -> Vec<u8> {
+    ContentObject { ctype: ctype::DELETE, sent_ms: sent, parents: vec![[target; 8]], payload: vec![target; 8] }.encode().unwrap()
+}
+
+/// The copy carries no text of a deleted or disappeared message, by its edits either, and of an
+/// edited message only the text in force.
+#[test]
+fn the_copy_carries_no_replaced_or_deleted_text() {
+    let mut e = e_store();
+    let mut n = n_with_bob("no-text");
+    for (m, t) in [(0x21, "text a"), (0x31, "text b"), (0x41, "text c")] {
+        live(&mut e, &BOB, m, &BOB, &text(9_000, vec![], t));
+        live(&mut e, &BOB, m + 1, &BOB, &edit(9_100, m, &format!("{t} one")));
+        live(&mut e, &BOB, m + 2, &BOB, &edit(9_200, m, &format!("{t} two")));
+    }
+    live(&mut e, &BOB, 0x24, &BOB, &del(9_300, 0x21));
+    e.conn().execute("UPDATE message SET expires_ms = 20000 WHERE message_id = ?1", [&[0x31u8; 8][..]]).unwrap();
+    e.transaction(|tx, _| view::expire(tx, 20_000)).unwrap();
+    copy(&mut e, &mut n, 20_000);
+    for s in [&e, &n] {
+        for t in ["text a", "text b", "text c one"] {
+            assert_eq!(view::found_in(s.conn(), t), Vec::<String>::new(), "{t}");
+        }
+    }
+    assert_eq!(shows(&n, 0x41), Some(("text c two".to_string(), true)));
+    assert_eq!(view::found_in(n.conn(), "text c two").len(), 1, "the message's row and its edit's: one column");
+}
+
+/// The message was deleted on N, live, before the copy brings an edit of it: the edit's text does
+/// not stay, also when the copy never ends.
+#[test]
+fn an_edit_copied_after_its_message_was_deleted_leaves_no_text() {
+    let mut e = e_store();
+    let mut n = n_with_bob("late-edit");
+    live(&mut e, &BOB, 0x22, &BOB, &edit(9_500, 0x21, "edited text"));
+    live(&mut n, &BOB, 0x21, &BOB, &text(9_000, vec![], "first text"));
+    live(&mut n, &BOB, 0x24, &BOB, &del(9_700, 0x21));
+    let cs = commits(&mut e, 1, 0);
+    let mut imp = Importer::new();
+    for c in &cs[..cs.len() - 1] {
+        n.transaction(|tx, _| imp.import(tx, c, None)).unwrap();
+    }
+    assert_eq!(n.conn().query_row("SELECT count(*) FROM message WHERE message_id = ?1", [&[0x22u8; 8][..]], |r| r.get::<_, i64>(0)).unwrap(), 1, "control: copied");
+    assert_eq!(view::found_in(n.conn(), "edited text"), Vec::<String>::new());
+}
+
+/// N got a later edit live, in force when the copy brings the earlier one: the message keeps the
+/// later text and the earlier one does not stay.
+#[test]
+fn an_earlier_edit_copied_under_a_later_live_one_leaves_no_text() {
+    let mut e = e_store();
+    let mut n = n_with_bob("under");
+    live(&mut e, &BOB, 0x21, &BOB, &text(9_000, vec![], "first text"));
+    live(&mut e, &BOB, 0x22, &BOB, &edit(9_500, 0x21, "second text"));
+    live(&mut n, &BOB, 0x23, &BOB, &edit(9_600, 0x21, "third text"));
+    copy(&mut e, &mut n, 0);
+    assert_eq!(shows(&n, 0x21), Some(("third text".to_string(), true)));
+    // E's message came edited already; its row and N's own edit hold the text in force
+    assert_eq!(view::found_in(n.conn(), "second text"), Vec::<String>::new());
+    assert!(!view::found_in(n.conn(), "third text").is_empty());
+}
+
+/// E got the edit before its message, so the copy, newest first, brings the message, edited, and
+/// then the edit. A later edit reaches N live between the two: the earlier one does not stay.
+#[test]
+fn an_edit_copied_after_a_later_one_applied_leaves_no_text() {
+    let mut e = e_store();
+    let mut n = n_with_bob("between");
+    live(&mut e, &BOB, 0x22, &BOB, &edit(9_500, 0x21, "second text"));
+    live(&mut e, &BOB, 0x21, &BOB, &text(9_000, vec![], "first text"));
+    e.conn().execute("UPDATE message SET received_ms = 9600 WHERE message_id = ?1", [&[0x21u8; 8][..]]).unwrap();
+    let items: Vec<HistoryItem> = commits(&mut e, 1, 0).into_iter().flatten().collect();
+    let at = |id: u8| items.iter().position(|i| matches!(i, HistoryItem::Message(m) if m.message_id == [id; 8])).unwrap();
+    let cut = at(0x21) + 1;
+    assert!(cut <= at(0x22), "control: the message comes first");
+    let mut imp = Importer::new();
+    n.transaction(|tx, _| imp.import(tx, &items[..cut], None)).unwrap();
+    live(&mut n, &BOB, 0x23, &BOB, &edit(9_700, 0x21, "third text"));
+    n.transaction(|tx, _| imp.import(tx, &items[cut..], Some(&FIN))).unwrap();
+    assert_eq!(shows(&n, 0x21), Some(("third text".to_string(), true)));
+    assert_eq!(view::found_in(n.conn(), "second text"), Vec::<String>::new());
+}

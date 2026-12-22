@@ -30,6 +30,64 @@ pub fn deleted_body(orig: &ContentObject, id: &[u8; 8]) -> Option<Vec<u8>> {
     ContentObject { ctype: ctype::DELETE, sent_ms: orig.sent_ms, parents: orig.parents.clone(), payload: id.to_vec() }.encode().ok()
 }
 
+/// Replaces the text of edit `id` (its content object `body`) by the marker: its row keeps the id
+/// and the parents, as a deleted message's does, is shown nowhere, and is held no more.
+/// `deleted`: 1 deleted or replaced, 2 expired with its message.
+fn strip_edit(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8], body: &[u8], deleted: i64) -> Result<(), StoreError> {
+    let Ok(o) = ContentObject::decode(body) else { return Ok(()) };
+    let Some(marker) = deleted_body(&o, id) else { return Ok(()) };
+    tx.prepare_cached("UPDATE message SET body = ?1, deleted = ?2, stand_in_for = NULL WHERE conv_id = ?3 AND message_id = ?4")?.execute(params![marker, deleted, &conv[..], &id[..]])?;
+    tx.prepare_cached("DELETE FROM pending_edit WHERE conv_id = ?1 AND message_id = ?2")?.execute(params![&conv[..], &id[..]])?;
+    Ok(())
+}
+
+/// An edit's id and its content object.
+type EditRow = ([u8; 8], Vec<u8>);
+
+/// The edits of `target`, whoever sent them, that still have their text.
+fn edits_of(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8]) -> Result<Vec<EditRow>, StoreError> {
+    let mut st = tx.prepare_cached("SELECT message_id, body FROM message WHERE conv_id = ?1 AND edit_of = ?2 AND deleted = 0")?;
+    let it = st.query_map(params![&conv[..], &target[..]], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = it.collect::<Result<_, _>>()?;
+    Ok(rows.into_iter().filter_map(|(i, b)| Some((i.as_slice().try_into().ok()?, b))).collect())
+}
+
+/// No text of a message outlives it, and a replaced text is not kept (HLD §6.5): the edits of
+/// `target` lose theirs, all but `keep`, the one in force. An own device or a contact's new one
+/// that lacks the message may still need that one.
+fn strip_edits(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], keep: Option<&[u8; 8]>, deleted: i64) -> Result<(), StoreError> {
+    for (id, body) in edits_of(tx, conv, target)? {
+        if Some(&id) != keep {
+            strip_edit(tx, conv, &id, &body, deleted)?;
+        }
+    }
+    Ok(())
+}
+
+/// The same after a history copy brought edits of `target`, which is here: all of them if it is
+/// deleted or has expired; else, if there are several, those whose text is not the one it shows.
+pub fn settle_edits(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8]) -> Result<(), StoreError> {
+    let Some(t) = row(tx, conv, target)? else { return Ok(()) };
+    if t.deleted != 0 {
+        return strip_edits(tx, conv, target, None, t.deleted);
+    }
+    let edits = edits_of(tx, conv, target)?;
+    if edits.len() < 2 {
+        return Ok(());
+    }
+    let shows = match ContentObject::decode(&t.body).ok().as_ref().map(Content::parse) {
+        Some(Ok(Content::Text(s) | Content::Reply { text: s, .. } | Content::TextPreview { text: s, .. })) => s,
+        _ => return Ok(()),
+    };
+    for (id, body) in edits {
+        let same = ContentObject::decode(&body).is_ok_and(|o| matches!(Content::parse(&o), Ok(Content::Edit { text, .. }) if text == shows));
+        if !same {
+            strip_edit(tx, conv, &id, &body, 1)?;
+        }
+    }
+    Ok(())
+}
+
 struct Row {
     sender: Vec<u8>,
     sent_ms: u64,
@@ -84,6 +142,7 @@ fn apply_delete(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], deleter
     let Some(body) = deleted_body(&orig, target) else { return Ok(Some(false)) };
     tx.execute("UPDATE message SET body = ?1, deleted = 1 WHERE conv_id = ?2 AND message_id = ?3", params![body, &conv[..], &target[..]])?;
     tx.execute("DELETE FROM reaction WHERE conv_id = ?1 AND target = ?2", params![&conv[..], &target[..]])?;
+    strip_edits(tx, conv, target, None, 1)?;
     Ok(Some(true))
 }
 
@@ -141,19 +200,26 @@ pub fn arrive(tx: &Transaction<'_>, a: &Arrival<'_>) -> Result<Vec<Effect>, Stor
             fx.push(Effect::New { conv: a.conv, id: a.id, own });
             fx.extend(apply_held(tx, &a.conv, &a.id)?);
         }
-        Content::Edit { target, text } => match apply_edit(tx, &a.conv, &target, &a.sender, obj.sent_ms, &text)? {
-            Some(true) => fx.push(Effect::Changed { conv: a.conv, id: target }),
-            Some(false) => {}
-            None if hold(tx, a, &target)? => {
-                // B8: shown in the target's place, unless its sender already deleted the target
-                if held_delete(tx, &a.conv, &target, &a.sender)? {
-                    fx.extend(drop_edits(tx, &a.conv, &target, &a.sender)?);
-                } else {
-                    fx.extend(stand_in(tx, a, &obj, &target)?);
+        Content::Edit { target, text } => {
+            tx.execute("UPDATE message SET edit_of = ?1 WHERE conv_id = ?2 AND message_id = ?3", params![&target[..], &a.conv[..], &a.id[..]])?;
+            match apply_edit(tx, &a.conv, &target, &a.sender, obj.sent_ms, &text)? {
+                Some(true) => {
+                    strip_edits(tx, &a.conv, &target, Some(&a.id), 1)?;
+                    fx.push(Effect::Changed { conv: a.conv, id: target });
                 }
+                // never to be shown: its message is deleted or expired, not its sender's, or too old
+                Some(false) => strip_edit(tx, &a.conv, &a.id, a.content, 1)?,
+                None if hold(tx, a, &target)? => {
+                    // B8: shown in the target's place, unless its sender already deleted the target
+                    if held_delete(tx, &a.conv, &target, &a.sender)? {
+                        fx.extend(drop_edits(tx, &a.conv, &target, &a.sender)?);
+                    } else {
+                        fx.extend(stand_in(tx, a, &obj, &target)?);
+                    }
+                }
+                None => {}
             }
-            None => {}
-        },
+        }
         Content::Delete { target } => match apply_delete(tx, &a.conv, &target, &a.sender)? {
             Some(true) => fx.push(Effect::Changed { conv: a.conv, id: target }),
             Some(false) => {}
@@ -205,20 +271,35 @@ pub fn apply_held(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8]) -> Result
         let it = st.query_map(params![&conv[..], &id[..]], |r| Ok((r.get(0)?, r.get(1)?)))?;
         it.collect::<Result<_, _>>()?
     };
+    // the edit in force after the loop, and those that did not apply: the rest lose their text
+    // only then, since an edit still to be applied here must keep its own
+    let (mut in_force, mut refused): (Option<[u8; 8]>, Vec<EditRow>) = (None, Vec::new());
     for (hid, body) in held {
         tx.execute("DELETE FROM pending_edit WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &hid])?;
         let sender: Option<Vec<u8>> = tx.query_row("SELECT sender_account_id FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &hid], |r| r.get(0)).optional()?;
         let Some(sender) = sender.and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok()) else { continue };
         let Ok(o) = ContentObject::decode(&body) else { continue };
         match Content::parse(&o) {
-            Ok(Content::Edit { text, .. }) if apply_edit(tx, conv, id, &sender, o.sent_ms, &text)? == Some(true) => {
-                fx.push(Effect::Changed { conv: *conv, id: *id });
+            Ok(Content::Edit { text, .. }) => {
+                let Ok(hid) = <[u8; 8]>::try_from(hid.as_slice()) else { continue };
+                if apply_edit(tx, conv, id, &sender, o.sent_ms, &text)? == Some(true) {
+                    in_force = Some(hid);
+                    fx.push(Effect::Changed { conv: *conv, id: *id });
+                } else {
+                    refused.push((hid, body));
+                }
             }
             Ok(Content::Delete { .. }) if apply_delete(tx, conv, id, &sender)? == Some(true) => {
                 fx.push(Effect::Changed { conv: *conv, id: *id });
             }
             _ => {}
         }
+    }
+    if in_force.is_some() {
+        strip_edits(tx, conv, id, in_force.as_ref(), 1)?;
+    }
+    for (hid, body) in refused {
+        strip_edit(tx, conv, &hid, &body, 1)?;
     }
     // B8: the edits shown in its place go; the edited message, if one applied, replaces them
     fx.extend(unshow(tx, conv, id, None)?);
@@ -354,9 +435,7 @@ fn drop_edits(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], sender: &
         if o.ctype != ctype::EDIT {
             continue;
         }
-        let Some(marker) = deleted_body(&o, &id) else { continue };
-        tx.execute("UPDATE message SET body = ?1, deleted = 1, stand_in_for = NULL WHERE conv_id = ?2 AND message_id = ?3", params![marker, &conv[..], &i])?;
-        tx.execute("DELETE FROM pending_edit WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &i])?;
+        strip_edit(tx, conv, &id, &body, 1)?;
         if shown {
             fx.push(Effect::Removed { conv: *conv, id });
         }
@@ -364,7 +443,8 @@ fn drop_edits(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], sender: &
     Ok(fx)
 }
 
-/// Expiry pass (M3 spec §6.3): bodies of expired messages are replaced by the marker.
+/// Expiry pass (M3 spec §6.3): bodies of expired messages are replaced by the marker, and so are
+/// their edits'.
 pub fn expire(tx: &Transaction<'_>, now_ms: u64) -> Result<Vec<Effect>, StoreError> {
     let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = {
         let mut st = tx.prepare("SELECT conv_id, message_id, body FROM message WHERE expires_ms IS NOT NULL AND expires_ms <= ?1 AND deleted = 0")?;
@@ -380,6 +460,7 @@ pub fn expire(tx: &Transaction<'_>, now_ms: u64) -> Result<Vec<Effect>, StoreErr
         tx.execute("DELETE FROM reaction WHERE conv_id = ?1 AND target = ?2", params![&c, &i])?;
         // B8: an edit shown in its target's place keeps its text nowhere once it expires
         tx.execute("DELETE FROM pending_edit WHERE conv_id = ?1 AND message_id = ?2", params![&c, &i])?;
+        strip_edits(tx, &conv, &id, None, 2)?;
         fx.push(Effect::Changed { conv, id });
     }
     Ok(fx)
@@ -451,6 +532,22 @@ pub fn item(conn: &hp_store::sql::Connection, conv: &[u8; 16], id: &[u8; 8], own
         }
     }
     Ok(Some(item))
+}
+
+/// The table columns of the store that hold `needle`, whatever their type (tests).
+#[cfg(test)]
+pub(crate) fn found_in(c: &hp_store::sql::Connection, needle: &str) -> Vec<String> {
+    let names = |sql: &str| -> Vec<String> { c.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect() };
+    let mut v = Vec::new();
+    for t in names("SELECT name FROM sqlite_master WHERE type = 'table'") {
+        for col in names(&format!("SELECT name FROM pragma_table_info('{t}')")) {
+            let n: i64 = c.query_row(&format!("SELECT count(*) FROM \"{t}\" WHERE instr(CAST(\"{col}\" AS BLOB), ?1) > 0"), [needle.as_bytes()], |r| r.get(0)).unwrap();
+            if n > 0 {
+                v.push(format!("{t}.{col} x{n}"));
+            }
+        }
+    }
+    v
 }
 
 #[cfg(test)]
@@ -755,5 +852,140 @@ mod tests {
         arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"typo".to_vec()), 1);
         assert_eq!(text_of(&d, 1), (String::new(), false, true));
         assert!(!body_has(&d, b"typo"));
+    }
+    /// What the store holds of `needle`: in its columns, and as bytes in its files after a checkpoint.
+    fn left(d: &mut Db, needle: &str) -> Vec<String> {
+        let mut v = found_in(d.store.conn(), needle);
+        d.store.checkpoint(T0 + 10 * 86_400_000).unwrap();
+        for f in std::fs::read_dir(&d.dir).unwrap().flatten() {
+            let b = std::fs::read(f.path()).unwrap_or_default();
+            if b.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                v.push(f.file_name().to_string_lossy().into_owned());
+            }
+        }
+        v
+    }
+
+    fn row_of(d: &Db, id: u8) -> (ContentObject, i64) {
+        let (b, del): (Vec<u8>, i64) = d.store.conn().query_row("SELECT body, deleted FROM message WHERE message_id = ?1", [&[id; 8][..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        (ContentObject::decode(&b).unwrap(), del)
+    }
+
+    fn expire_at(d: &mut Db, id: u8, at: u64) {
+        d.store.conn().execute("UPDATE message SET expires_ms = ?1 WHERE message_id = ?2", params![at as i64, &[id; 8][..]]).unwrap();
+        d.store.transaction(|tx, _| expire(tx, at).map(|_| ())).unwrap();
+    }
+
+    const NONE: Vec<String> = Vec::new();
+
+    /// Only the edit in force keeps its text; the message's delete or expiry takes that too, and
+    /// the text of an edit its sender was not allowed to make. The rows keep their id and parents.
+    #[test]
+    fn no_text_of_an_edit_outlives_its_message() {
+        for how in ["deleted", "expired"] {
+            let mut d = db(&format!("edit-text-{how}"));
+            arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"text zero".to_vec()), 1);
+            let with_parent = ContentObject { ctype: ctype::EDIT, sent_ms: T0 + 1000, parents: vec![[1; 8]], payload: edit(1, "text one") }.encode().unwrap();
+            arrive_msg(&mut d, 2, BOB, with_parent, 2);
+            assert!(!left(&mut d, "text one").is_empty(), "control: in force, so kept");
+            arrive_msg(&mut d, 3, BOB, obj(ctype::EDIT, T0 + 2000, edit(1, "text two")), 3);
+            assert_eq!(left(&mut d, "text one"), NONE, "replaced by a later edit");
+            assert!(matches!(Content::parse(&row_of(&d, 3).0), Ok(Content::Edit { .. })), "the edit in force can still be sent again");
+            arrive_msg(&mut d, 4, ALICE, obj(ctype::EDIT, T0 + 3000, edit(1, "text three")), 4);
+            assert_eq!(text_of(&d, 1), ("text two".into(), true, false), "control: Alice may not edit it");
+            if how == "deleted" {
+                arrive_msg(&mut d, 5, BOB, obj(ctype::DELETE, T0 + 4000, [1u8; 8].to_vec()), 5);
+            } else {
+                expire_at(&mut d, 1, T0 + 5000);
+            }
+            for t in ["text zero", "text one", "text two", "text three"] {
+                assert_eq!(left(&mut d, t), NONE, "{how}: {t}");
+            }
+            assert_eq!(item(d.store.conn(), &CONV, &[2; 8], &ALICE).unwrap().map(|i| i.id), None, "an edit is not shown");
+            let (o, del) = row_of(&d, 2);
+            assert_eq!((o.sent_ms, o.parents.clone(), del != 0), (T0 + 1000, vec![[1; 8]], true));
+        }
+    }
+
+    /// An edit that comes after its message was deleted, or has expired, leaves no text either.
+    #[test]
+    fn an_edit_that_comes_too_late_leaves_no_text() {
+        for how in ["deleted", "expired"] {
+            let mut d = db(&format!("edit-late-{how}"));
+            arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"text zero".to_vec()), 1);
+            if how == "deleted" {
+                arrive_msg(&mut d, 5, BOB, obj(ctype::DELETE, T0 + 4000, [1u8; 8].to_vec()), 5);
+            } else {
+                expire_at(&mut d, 1, T0 + 5000);
+            }
+            for (id, who) in [(2, BOB), (3, ALICE)] {
+                arrive_msg(&mut d, id, who, obj(ctype::EDIT, T0 + 1000, edit(1, "text late")), 6);
+                assert_eq!(left(&mut d, "text late"), NONE, "{how}");
+            }
+        }
+    }
+
+    /// Edits held for a message: when it comes, the last one applies and keeps its text, the one
+    /// before does not; the message's delete takes the rest.
+    #[test]
+    fn held_edits_keep_only_the_text_in_force() {
+        let mut d = db("edit-held");
+        arrive_msg(&mut d, 2, BOB, obj(ctype::EDIT, T0 + 1000, edit(1, "text one")), 2);
+        arrive_msg(&mut d, 3, BOB, obj(ctype::EDIT, T0 + 2000, edit(1, "text two")), 3);
+        arrive_msg(&mut d, 4, ALICE, obj(ctype::EDIT, T0 + 2500, edit(1, "text three")), 4);
+        arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"text zero".to_vec()), 1);
+        assert_eq!(text_of(&d, 1), ("text two".into(), true, false));
+        for t in ["text zero", "text one", "text three"] {
+            assert_eq!(left(&mut d, t), NONE, "{t}");
+        }
+        let Ok(Content::Edit { text, .. }) = Content::parse(&row_of(&d, 3).0) else { panic!("the edit in force lost its text") };
+        assert_eq!(text, "text two");
+        arrive_msg(&mut d, 5, BOB, obj(ctype::DELETE, T0 + 4000, [1u8; 8].to_vec()), 5);
+        assert_eq!(left(&mut d, "text two"), NONE);
+    }
+
+    /// The only edit held for a message is not its sender's: it is refused when the message comes.
+    #[test]
+    fn a_held_edit_that_is_refused_leaves_no_text() {
+        let mut d = db("edit-held-refused");
+        arrive_msg(&mut d, 4, ALICE, obj(ctype::EDIT, T0 + 1000, edit(1, "text three")), 4);
+        assert!(!left(&mut d, "text three").is_empty(), "control: held");
+        arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"text zero".to_vec()), 1);
+        assert_eq!(text_of(&d, 1), ("text zero".into(), false, false));
+        assert_eq!(left(&mut d, "text three"), NONE);
+    }
+
+    /// The time of one expiry pass over 10 000 messages: none edited, and each edited once.
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure_expiry_of_10000() {
+        for edits in [0u64, 10_000] {
+            let mut d = db(&format!("expiry-speed-{edits}"));
+            let mut fill = |k: u64, body: &[u8]| {
+                let o = ContentObject::decode(body).unwrap();
+                d.store
+                    .transaction(|tx, _| {
+                        tx.execute(
+                            "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, 1)",
+                            params![&CONV[..], &k.to_be_bytes()[..], &BOB[..], &[0u8; 16][..], o.sent_ms as i64, i64::from(o.ctype), body],
+                        )?;
+                        arrive(tx, &Arrival { conv: CONV, id: k.to_be_bytes(), sender: BOB, own_account: ALICE, content: body, graph_pos: k as i64, now_ms: o.sent_ms, read_receipts: true })?;
+                        Ok(())
+                    })
+                    .unwrap();
+            };
+            for k in 1..=10_000u64 {
+                fill(k, &obj(ctype::TEXT, T0 + k, vec![b'm'; 200]));
+            }
+            for k in 1..=edits {
+                fill(1_000_000 + k, &obj(ctype::EDIT, T0 + 20_000 + k, [&k.to_be_bytes()[..], &[b'e'; 200][..]].concat()));
+            }
+            d.store.conn().execute("UPDATE message SET expires_ms = ?1 WHERE content_type = 1", [(T0 + 50_000) as i64]).unwrap();
+            for (what, at) in [("nothing expired", T0 + 40_000), ("all 10000 expired", T0 + 50_000), ("nothing left", T0 + 50_001)] {
+                let t = std::time::Instant::now();
+                d.store.transaction(|tx, _| expire(tx, at).map(|_| ())).unwrap();
+                println!("expiry pass, {edits} edits, {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
     }
 }

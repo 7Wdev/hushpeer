@@ -332,6 +332,38 @@ mod tests {
         }
     }
 
+    /// Migration 8 fills `edit_of` for the edits already stored, and only for them.
+    #[test]
+    fn migration_8_finds_what_stored_edits_edit() {
+        let mut c = Connection::open_in_memory().unwrap();
+        run(&mut c, &MAIN[..7]).unwrap();
+        c.execute("INSERT INTO conversation (conv_id, kind, peer_account_id) VALUES (zeroblob(16), 1, zeroblob(32))", []).unwrap();
+        // ver, ctype, sent_ms, the parents, the payload's length, the payload
+        let body = |ctype: u8, parents: usize, payload: &[u8]| -> Vec<u8> {
+            let mut v = vec![1, ctype, 0, 0, 0, 0, 0, 0, 0, 9, parents as u8];
+            v.extend((0..parents).flat_map(|p| [0xF0 + p as u8; 8]));
+            v.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            v.extend_from_slice(payload);
+            v
+        };
+        let mut rows: Vec<(u8, Vec<u8>, Option<Vec<u8>>)> = (0..5u8).map(|n| (n, body(4, usize::from(n), &[&[0xA0 + n; 8][..], b"new text"].concat()), Some(vec![0xA0 + n; 8]))).collect();
+        rows.push((5, body(1, 1, b"a plain message, long enough"), None));
+        rows.push((6, body(5, 1, &[6; 8]), None));
+        rows.push((7, vec![1, 4], None));
+        for (id, b, _) in &rows {
+            c.execute(
+                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (zeroblob(16), ?1, zeroblob(32), zeroblob(16), 9, 9, ?2, ?3, 1)",
+                rusqlite::params![&[*id; 8][..], i64::from(b[1]), b],
+            )
+            .unwrap();
+        }
+        migrate(&mut c, Db::Main).unwrap();
+        for (id, _, want) in &rows {
+            let got: Option<Vec<u8>> = c.query_row("SELECT edit_of FROM message WHERE message_id = ?1", [&[*id; 8][..]], |r| r.get(0)).unwrap();
+            assert_eq!(&got, want, "message {id}");
+        }
+    }
+
     /// Relay migration 2 (M5a): an item stored at 1 is kept, with no tag; buckets gain `ver`.
     #[test]
     fn relay_migration_2_keeps_items() {
