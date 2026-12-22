@@ -39,6 +39,9 @@ pub enum PrekeyOutcome {
     Store,
     /// Not newer, or equal: keep the stored one.
     Ignore,
+    /// Its account's manifest is not here yet, or does not list its device yet: kept unchecked
+    /// until a manifest that lists the device is stored (`account::receive_prekey`).
+    Waiting,
 }
 
 /// Verifies a peer's prekey record against its stored manifest (M1a §5.4, steps 1–5) and decides

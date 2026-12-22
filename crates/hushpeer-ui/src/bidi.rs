@@ -71,6 +71,71 @@ pub fn context_fingerprint(text: &str) -> u64 {
     if mixed { prior ^ PHRASES_FINGERPRINT.load(Ordering::Relaxed) } else { prior }
 }
 
+/// A message as one line of a list, a quote or a pin (`hushpeer_core::bidi_labels::preview`), for
+/// `crate::render_preview`: laid out as its bubble in the conversation on screen.
+pub fn preview(kind: hushpeer_core::MsgKind, raw: &str) -> String {
+    preview_in(kind, raw, None, None)
+}
+
+/// [`preview`], with who sent it in front, of a message in another conversation when `prior` (that
+/// conversation's, [`prior_of`]) is given.
+pub fn preview_in(kind: hushpeer_core::MsgKind, raw: &str, sender: Option<&str>, prior: Option<f32>) -> String {
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        // The chat list asks for the same lines on every frame.
+        static PREVIEWS: std::cell::RefCell<crate::layout_cache::LayoutCache<String>> =
+            std::cell::RefCell::new(crate::layout_cache::LayoutCache::new(512));
+    }
+    let mut h = crate::layout_cache::hasher();
+    (kind as u8).hash(&mut h);
+    raw.hash(&mut h);
+    sender.hash(&mut h);
+    let here = prior.is_none();
+    let prior = prior.unwrap_or_else(conversation_prior);
+    crate::layout_cache::hash_f32(&mut h, prior);
+    if here {
+        PHRASES_FINGERPRINT.load(Ordering::Relaxed).hash(&mut h);
+    }
+    let key = h.finish();
+    if let Some(line) = PREVIEWS.with(|c| c.borrow_mut().get(key)) {
+        return line;
+    }
+    let make = |memory: Option<&PhraseMemory>| hushpeer_core::bidi_labels::preview(kind, raw, sender, prior, memory);
+    let line = if here { with_phrase_memory(make) } else { make(None) };
+    PREVIEWS.with(|c| c.borrow_mut().insert(key, line.clone()));
+    line
+}
+
+/// The direction prior of a conversation, from its last 30 text messages: +1 for each
+/// right-to-left message, -1 for each left-to-right one, averaged. It only breaks ties in
+/// messages whose own evidence is balanced, and decides messages without letters (emoji,
+/// numbers).
+pub fn prior_of(store: &hushpeer_core::ChatStore, conv: &hushpeer_core::Conversation) -> f32 {
+    use hushpeer_core::bidi_intent::DirectionSource;
+    let (mut sum, mut n) = (0.0f32, 0.0f32);
+    for m in conv.messages.iter().rev().take(60) {
+        if n >= 30.0 {
+            break;
+        }
+        let Some(text) = message_text(store, m) else { continue };
+        let intent = paragraph_intent(&text.replace('\n', " "), 0.0);
+        if intent.source != DirectionSource::Prior {
+            sum += if intent.rtl { 1.0 } else { -1.0 };
+            n += 1.0;
+        }
+    }
+    if n > 0.0 { sum / n } else { 0.0 }
+}
+
+/// What the person wrote in a text message; `None` for any other message.
+pub fn message_text<'a>(store: &'a hushpeer_core::ChatStore, m: &hushpeer_core::CompactMessage) -> Option<&'a str> {
+    let raw = store.arena.get(m.text_span());
+    match hushpeer_core::FunkyStyle::decode(m.kind(), raw) {
+        Some((_, body)) => Some(body),
+        None => (m.kind() == hushpeer_core::MsgKind::Regular).then_some(raw),
+    }
+}
+
 /// Direction of the first strong character of `s` (UAX #9 rules P2-P3), if it has one.
 pub fn first_strong_is_rtl(s: &str) -> Option<bool> {
     s.chars().find_map(strong_direction)
@@ -110,6 +175,11 @@ pub fn init_learning(path: PathBuf) {
     let personal = std::fs::read(&path).ok().and_then(|b| Personal::decode(&b).ok()).unwrap_or_default();
     *PERSONAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(personal);
     *PERSONAL_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+}
+
+/// Later lessons are used in this run but no longer kept.
+pub(crate) fn stop_saving_learning() {
+    *PERSONAL_PATH.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn save_learning(personal: &Personal) {
@@ -418,6 +488,24 @@ mod tests {
         for id in ["en-IL", "en-PK", "az-Latn", "pa-Guru", "sd-Deva"] {
             assert_eq!(keyboard_rtl(id, ""), Some(false), "{id}");
         }
+    }
+
+    #[test]
+    fn a_preview_follows_its_own_chat() {
+        // Can be read either way: the chat it is in decides, not the one on screen.
+        let text = "see you there نشوفك هناك";
+        let first = |prior: Option<f32>| preview_in(hushpeer_core::MsgKind::Regular, text, Some("You"), prior).chars().next();
+        assert_eq!(first(Some(0.9)), Some('\u{200F}'));
+        assert_eq!(first(Some(-0.9)), Some('\u{200E}'));
+        assert_eq!(first(Some(0.9)), Some('\u{200F}'));
+        // The prior of a chat, from its messages.
+        let mut store = hushpeer_core::create_seeded_store(520.0);
+        let chat = store.create_group_chat("x", "", Vec::new());
+        for text in ["كيف حالك", "وين رايحين اليوم", "👍", "on my way"] {
+            store.append_message(chat, store.me, text, hushpeer_core::MsgKind::Regular, None, hushpeer_core::DeliveryState::Sent, true, 520.0);
+        }
+        let prior = prior_of(&store, store.conv(chat).unwrap());
+        assert!(prior > 0.0 && prior < 1.0, "{prior}");
     }
 
     #[test]

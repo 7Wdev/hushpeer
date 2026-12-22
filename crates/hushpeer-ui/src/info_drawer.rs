@@ -16,8 +16,9 @@ use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::{blend, color};
+use hushpeer_core::bidi_labels::{embed_name, embed_words};
 use hushpeer_core::{
-    AttachmentData, ConvId, ConvKind, MsgId, MuteDuration, summarize_message_preview,
+    AttachmentData, ConvId, ConvKind, MsgId, MuteDuration,
 };
 use std::path::PathBuf;
 
@@ -161,7 +162,7 @@ pub fn render_info_drawer(
         ConvKind::Direct { peer, .. } => {
             let u = app.store.user(*peer);
             let sub = u
-                .map(|u| format!("{} · {}", u.handle, u.status_text))
+                .map(|u| format!("{} · {}", embed_name(&u.handle), embed_words(&u.status_text)))
                 .unwrap_or_else(|| "Direct Message".to_string());
             (sub, u.map_or(0, |u| u.tone_slot), Vec::new())
         }
@@ -200,7 +201,7 @@ pub fn render_info_drawer(
             conv.find_msg_index(MsgId(*pid)).map(|idx| {
                 let m = &conv.messages[idx];
                 let raw = app.store.arena.get(m.text_span());
-                (idx, summarize_message_preview(m.kind(), raw))
+                (idx, crate::bidi::preview(m.kind(), raw))
             })
         })
         .collect();
@@ -499,13 +500,19 @@ pub fn render_info_drawer(
                                             .text_size(px(19.5))
                                             .font_weight(FontWeight::EXTRA_BOLD)
                                             .text_color(color(ColorRole::ON_SURFACE))
-                                            .child(title),
+                                            .text_center()
+                                            .child(crate::render_name(&title)),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.5))
                                             .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                            .child(subtitle),
+                                            // A group's description is its admins' own text.
+                                            .child(if is_group {
+                                                crate::render_flag_text(subtitle)
+                                            } else {
+                                                crate::render_label(&subtitle)
+                                            }),
                                     )
                                     .when(is_blocked || is_left || is_muted || (is_group && is_read_only), |d| {
                                         d.child(
@@ -1180,7 +1187,7 @@ pub fn render_info_drawer(
                                                                     .text_color(color(
                                                                         ColorRole::ON_SURFACE,
                                                                     ))
-                                                                    .child(name),
+                                                                    .child(crate::render_name(&name)),
                                                             )
                                                             .when(online, |d| {
                                                                 d.child(
@@ -1329,7 +1336,7 @@ pub fn render_info_drawer(
                                                         .text_size(px(12.0))
                                                         .text_color(color(ColorRole::ON_SURFACE))
                                                         .cursor_pointer()
-                                                        .child(crate::render_flag_text(snippet)),
+                                                        .child(crate::render_preview(snippet)),
                                                     im_state,
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1396,9 +1403,9 @@ pub fn render_info_drawer(
                                         })
                                         .when(!is_group, |col| {
                                             let label = if is_blocked {
-                                                format!("Unblock {title_str}")
+                                                format!("Unblock {}", embed_name(&title_str))
                                             } else {
-                                                format!("Block {title_str}")
+                                                format!("Block {}", embed_name(&title_str))
                                             };
                                             let sub = if is_blocked {
                                                 "Allow messages and calls again".to_string()
@@ -1822,7 +1829,7 @@ fn render_media_grid_tab(
             let meta = if sender.is_empty() {
                 time
             } else {
-                format!("{sender} · {time}")
+                format!("{} · {time}", embed_name(&sender))
             };
             card = card.child(
                 scrim
@@ -1848,7 +1855,7 @@ fn render_media_grid_tab(
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(0xffffff))
-                                    .child(short_name),
+                                    .child(crate::render_name(&short_name)),
                             )
                             .child(
                                 div()
@@ -1858,7 +1865,7 @@ fn render_media_grid_tab(
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(0xffffff).opacity(0.8))
-                                    .child(meta),
+                                    .child(crate::render_label(&meta)),
                             ),
                     )
                     .child(
@@ -1881,7 +1888,7 @@ fn render_media_grid_tab(
                             .text_size(px(if is_pair { 11.0 } else { 9.5 }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xffffff))
-                            .child(short_name),
+                            .child(crate::render_name(&short_name)),
                     ),
             );
         }
@@ -2044,7 +2051,7 @@ fn render_voice_list_tab(
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(color(ColorRole::ON_SURFACE))
-                                        .child(v.sender),
+                                        .child(crate::render_name(&v.sender)),
                                 )
                                 .child(
                                     div()
@@ -2201,7 +2208,7 @@ fn render_links_list_tab(
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(color(ColorRole::PRIMARY))
-                                .child(item.url),
+                                .child(crate::render_label(&embed_name(&item.url))),
                         )
                         .child(
                             div()
@@ -2210,7 +2217,7 @@ fn render_links_list_tab(
                                 .text_ellipsis()
                                 .text_size(px(10.0))
                                 .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                .child(format!("Shared by {}", item.sender)),
+                                .child(crate::render_label(&format!("Shared by {}", embed_name(&item.sender)))),
                         ),
                 )
                 .child(
@@ -2370,7 +2377,7 @@ fn info_action_row(
                             .text_size(px(13.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(title_fg)
-                            .child(title),
+                            .child(crate::render_label(&title)),
                     )
                     .child(
                         div()

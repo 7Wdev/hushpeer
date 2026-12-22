@@ -12,7 +12,7 @@ use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::{blend, color};
 use gpui_kit_material::tokens::elevation;
-use hushpeer_core::{ChatFilter, ConvId, ConvKind, MuteDuration, summarize_message_preview};
+use hushpeer_core::{ChatFilter, ConvId, ConvKind, MuteDuration};
 
 pub fn render_sidebar(
     app: &mut HushpeerApp,
@@ -22,7 +22,7 @@ pub fn render_sidebar(
 ) -> AnyElement {
     let _span = crate::perf_spans::span("sidebar render");
     app.step_sidebar_smooth_scroll(window, cx);
-    let query = app.search_query_state.read(cx).value().to_lowercase();
+    let query = hushpeer_core::search_key(app.search_query_state.read(cx).value().trim());
 
     let filtered_ids: Vec<ConvId> = app
         .store
@@ -44,7 +44,7 @@ pub fn render_sidebar(
             if query.is_empty() {
                 true
             } else {
-                c.title.to_lowercase().contains(&query)
+                hushpeer_core::search_key(&c.title).contains(&query)
             }
         })
         .map(|c| c.id)
@@ -554,6 +554,24 @@ fn section_header(label: &'static str) -> Div {
         .child(label)
 }
 
+/// `bidi::prior_of` a chat of the list, worked out again only when it gets a message.
+fn chat_prior(app: &HushpeerApp, conv: &hushpeer_core::Conversation) -> f32 {
+    use crate::layout_cache::{LayoutCache, hasher};
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        static PRIORS: std::cell::RefCell<LayoutCache<f32>> = std::cell::RefCell::new(LayoutCache::new(512));
+    }
+    let mut h = hasher();
+    (conv.id, conv.messages.len(), conv.last_message().map(|m| m.id)).hash(&mut h);
+    let key = h.finish();
+    if let Some(prior) = PRIORS.with(|c| c.borrow_mut().get(key)) {
+        return prior;
+    }
+    let prior = crate::bidi::prior_of(&app.store, conv);
+    PRIORS.with(|c| c.borrow_mut().insert(key, prior));
+    prior
+}
+
 fn render_conv_row(
     app: &HushpeerApp,
     cid: ConvId,
@@ -602,18 +620,22 @@ fn render_conv_row(
 
     let (subtitle, time_label) = if let Some(last) = conv.last_message() {
         let raw = app.store.arena.get(last.text_span());
-        let prefix = if last.is_outgoing() {
-            "You: ".to_string()
+        let sender = if last.kind() == hushpeer_core::MsgKind::SystemEvent {
+            // "You left the group" says who.
+            None
+        } else if last.is_outgoing() {
+            Some("You")
         } else if is_group {
-            app.store
-                .user(last.sender_id())
-                .map(|u| format!("{}: ", u.name.split_whitespace().next().unwrap_or(&u.name)))
-                .unwrap_or_default()
+            app.store.user(last.sender_id()).map(|u| hushpeer_core::bidi_labels::first_name(&u.name))
         } else {
-            String::new()
+            None
         };
-        let preview = summarize_message_preview(last.kind(), raw);
-        (format!("{prefix}{preview}"), format_short_time(last.timestamp_sec))
+        // As its bubble in that chat, not as a message of the chat on screen.
+        let prior = (conv.id != app.active_conv).then(|| chat_prior(app, conv));
+        (
+            crate::bidi::preview_in(last.kind(), raw, sender, prior),
+            format_short_time(last.timestamp_sec),
+        )
     } else {
         ("No messages yet".to_string(), "".to_string())
     };
@@ -766,7 +788,7 @@ fn render_conv_row(
                                     FontWeight::SEMIBOLD
                                 })
                                 .text_color(title_fg)
-                                .child(title),
+                                .child(crate::render_name(&title)),
                         )
                         .when(!time_label.is_empty(), |d| {
                             d.child(
@@ -802,7 +824,7 @@ fn render_conv_row(
                                 .text_ellipsis()
                                 .text_size(px(12.5))
                                 .text_color(sub_fg)
-                                .child(crate::render_flag_text(subtitle)),
+                                .child(crate::render_preview(subtitle)),
                         )
                         .when(is_blocked, |d| {
                             d.child(
@@ -1012,7 +1034,7 @@ pub fn render_chat_context_menu_overlay(
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(color(ColorRole::ON_SURFACE))
-                                    .child(title),
+                                    .child(crate::render_name(&title)),
                             )
                             .child(
                                 div()
