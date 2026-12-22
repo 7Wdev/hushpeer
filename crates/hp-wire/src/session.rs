@@ -6,7 +6,7 @@ use zeroize::Zeroize;
 
 use crate::codec::{Reader, Writer};
 use crate::consts::{
-    CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, OBJECT_FMT_V1, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN, RATCHET_HEADER_LEN, SUITE_V2,
+    CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, HAVE_IDS_MAX, OBJECT_FMT_V1, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN, RATCHET_HEADER_LEN, SUITE_V2,
     XWH_CIPHERTEXT_LEN, XWING_CIPHERTEXT_LEN,
 };
 use crate::error::{ErrorKind, Field, Result, WireError};
@@ -453,6 +453,10 @@ pub struct DeviceMessage {
     pub conv_peer: Option<[u8; 32]>,
     /// Present iff `resend`.
     pub orig_device: Option<[u8; 16]>,
+    /// Flags bit 2 (M5a §4.5 rule A): the body is `conv_peer`'s content, sent by its device
+    /// `orig_device`, forwarded between own devices. Valid only with `self_sync` and `resend`
+    /// (both `conv_peer` and `orig_device` present) and an Inline or Pointer body.
+    pub forward: bool,
     pub body: DmBody,
 }
 
@@ -476,8 +480,11 @@ impl DeviceMessage {
             DmBody::Setup(_) => dtype::SETUP,
             DmBody::Ephemeral(_) => dtype::EPHEMERAL,
         };
+        if self.forward && (self.conv_peer.is_none() || self.orig_device.is_none() || !matches!(self.body, DmBody::Inline(_) | DmBody::Pointer { .. })) {
+            return Err(oor(Field::Flags, 1));
+        }
         v.push(dt);
-        v.push(u8::from(self.conv_peer.is_some()) | (u8::from(self.orig_device.is_some()) << 1));
+        v.push(u8::from(self.conv_peer.is_some()) | (u8::from(self.orig_device.is_some()) << 1) | (u8::from(self.forward) << 2));
         if let Some(p) = &self.conv_peer {
             v.extend_from_slice(p);
         }
@@ -520,8 +527,13 @@ impl DeviceMessage {
         let mut r = Reader::new(input);
         let dt = r.u8()?;
         let flags = r.u8()?;
-        if flags & !3 != 0 {
+        if flags & !7 != 0 {
             return Err(WireError::new(ErrorKind::ReservedNonZero, 1));
+        }
+        // M5a §4.5: `forward` only with `self_sync` and `resend`
+        let forward = flags & 4 != 0;
+        if forward && flags & 3 != 3 {
+            return Err(oor(Field::Flags, 1));
         }
         let conv_peer = if flags & 1 != 0 { Some(*r.array::<32>()?) } else { None };
         let orig_device = if flags & 2 != 0 { Some(*r.array::<16>()?) } else { None };
@@ -570,7 +582,7 @@ impl DeviceMessage {
         if orig_device.is_some() && !matches!(body, DmBody::Inline(_) | DmBody::Pointer { .. }) {
             return Err(oor(Field::Flags, 1));
         }
-        Ok(Self { conv_peer, orig_device, body })
+        Ok(Self { conv_peer, orig_device, forward, body })
     }
 }
 
@@ -607,6 +619,10 @@ pub mod ctype {
     pub const MAILBOX_BACKUP: u8 = 0x19;
     /// M5a §6.1: `sync::MailboxBackupRetag`, the weekly retag of an unchanged backup.
     pub const MAILBOX_BACKUP_RETAG: u8 = 0x1A;
+    /// M5a §4.5 rule A: `n (1, 1..=HAVE_IDS_MAX) ‖ ids (8 B each)`, the ids of a contact's
+    /// messages that an own device holds, offered to a newly linked own device. Between own
+    /// devices only, in the contact's conversation. A control type, never shown.
+    pub const HAVE_IDS: u8 = 0x1B;
     /// Typing indicator; only inside an Ephemeral device message (M3 spec §6.2).
     pub const TYPING: u8 = 0x0A;
     /// Text with a link preview (M3 spec §6.2).
@@ -728,6 +744,8 @@ pub enum Content {
     MailboxBackup,
     /// A valid `sync::MailboxBackupRetag` (decode the payload with `MailboxBackupRetag::decode`).
     MailboxBackupRetag,
+    /// M5a §4.5: the message ids an own device offers.
+    HaveIds(Vec<[u8; 8]>),
 }
 
 fn utf8(b: &[u8], at: usize) -> Result<String> {
@@ -877,6 +895,7 @@ impl Content {
                 crate::sync::MailboxBackupRetag::decode(r.bytes(p.len())?)?;
                 Content::MailboxBackupRetag
             }
+            ctype::HAVE_IDS => Content::HaveIds(ids(&mut r, HAVE_IDS_MAX as u8)?),
             _ => return Err(WireError::new(ErrorKind::UnknownType, 1)),
         };
         r.finish()?;

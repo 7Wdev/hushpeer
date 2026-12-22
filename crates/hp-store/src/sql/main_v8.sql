@@ -105,3 +105,57 @@ CREATE TABLE identity_pending (
   payload_sealed BLOB NOT NULL,
   sends INTEGER NOT NULL DEFAULT 0 CHECK (sends BETWEEN 0 AND 7),   -- applied; waiting for the main commit: 1 the own identity to peer, 2 peer's join queue, 4 the request's acknowledgement
   ver INTEGER NOT NULL DEFAULT 1);
+-- §4.5 (step 6b, in place): messages that reach only one own device. Rule A: from its commit point,
+-- an own device forwards to a newly linked own device what each contact device sends it, until that
+-- device acknowledges the manifest naming the new one (its routing ack of the MANIFEST object, or a
+-- message of it that descends from that object); for BUNDLE_MAX_LIFETIME_MAILBOX after the ack it
+-- offers the new device the ids it got (HAVE_IDS), at most once a day per conversation.
+CREATE TABLE forward_device (        -- own devices whose forwarding started, once each
+  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16), since_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE forward_watch (         -- per new own device and contact device
+  new_device BLOB NOT NULL CHECK (length(new_device) = 16),
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32),
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  since_ms INTEGER NOT NULL,
+  manifest_msg BLOB CHECK (manifest_msg IS NULL OR length(manifest_msg) = 8),   -- the MANIFEST object sent to that contact
+  acked_ms INTEGER,                  -- NULL: forward at once; else offer ids for BUNDLE_MAX_LIFETIME_MAILBOX after the ack
+  offered_ms INTEGER NOT NULL DEFAULT 0,   -- the last HAVE_IDS for this conversation (every row of the account)
+  days INTEGER NOT NULL DEFAULT 0,   -- B7: upkeep days counted since the start, or since the ack; the window ends
+                                     -- at SYNC_TOMBSTONE (no ack) or BUNDLE_MAX_LIFETIME_MAILBOX (after it), in days
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (new_device, account_id, device_id));
+CREATE TABLE forward_day (           -- B7: the upkeep tick that last counted a day; at most one a day, none
+  id INTEGER PRIMARY KEY CHECK (id = 1),   -- while the clock reads earlier than it (it then moves back)
+  last_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE forward_offer (         -- ids got from a contact after its ack, not yet offered
+  new_device BLOB NOT NULL CHECK (length(new_device) = 16),
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32),
+  message_id BLOB NOT NULL CHECK (length(message_id) = 8),
+  received_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (new_device, account_id, message_id));
+CREATE TABLE forward_out (           -- a content object still to go: kind 1 a forward to an own device (rule A),
+  kind INTEGER NOT NULL CHECK (kind IN (1, 2)),   -- 2 a re-send to a contact's remaining device (rule B)
+  to_account BLOB NOT NULL CHECK (length(to_account) = 32),
+  to_device BLOB NOT NULL CHECK (length(to_device) = 16),
+  conv_account BLOB NOT NULL CHECK (length(conv_account) = 32),   -- the contact whose conversation holds it
+  message_id BLOB NOT NULL CHECK (length(message_id) = 8),
+  until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (kind, to_account, to_device, message_id));
+CREATE TABLE link_contact_device (   -- a new device: contact devices of the manifests it got with its link, dropped since
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32),
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
+-- Rule B: a routing ack from a device of the conversation's account (a Delivered receipt counts too)
+ALTER TABLE message ADD COLUMN acked INTEGER NOT NULL DEFAULT 0;
+-- B8 (orch, 7804437732): an EDIT whose target this device does not hold is shown in its place, as a
+-- message; the target's id, until the target arrives or a delete of it from the same sender
+ALTER TABLE message ADD COLUMN stand_in_for BLOB CHECK (stand_in_for IS NULL OR length(stand_in_for) = 8);
+-- §2.5 step 6 (orch, issue #1, 7808478619 and 7808579486): a completed setup held until its
+-- account's manifest lists the claimed device, so the hold survives a restart. At most
+-- SETUP_HOLD_MAX rows; each goes when it opens, after HISTORY_RESUME, or when its account or
+-- device goes. setup_sealed: the setup's bytes, claimed account and device, fragment object id
+-- and count, arrival and the sending link's account, sealed under the device key. row_key = setup_id.
+CREATE TABLE held_setup (
+  setup_id BLOB PRIMARY KEY CHECK (length(setup_id) = 16),
+  setup_sealed BLOB NOT NULL, arrived_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);

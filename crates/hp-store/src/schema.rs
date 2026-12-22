@@ -323,12 +323,38 @@ mod tests {
         ] {
             assert!(ok(bad).is_err(), "{bad}");
         }
-        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "backup_state", "rotation_unsent", "identity_pending"] {
+        // §2.5 step 6: a held setup, sealed, keyed by its setup id
+        ok("INSERT INTO held_setup (setup_id, setup_sealed, arrived_ms) VALUES (zeroblob(16), x'01', 5)").unwrap();
+        assert!(ok("INSERT INTO held_setup (setup_id, setup_sealed, arrived_ms) VALUES (zeroblob(16), x'02', 6)").is_err());
+        assert!(ok("INSERT INTO held_setup (setup_id, setup_sealed, arrived_ms) VALUES (zeroblob(15), x'01', 5)").is_err());
+        assert!(ok("INSERT INTO held_setup (setup_id, arrived_ms) VALUES (x'01010101010101010101010101010101', 5)").is_err());
+        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "backup_state", "rotation_unsent", "identity_pending", "held_setup"] {
             let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
+        // §4.5 (step 6b): the forwarding tables' keys and checks, and a message's ack mark
+        ok("INSERT INTO forward_watch (new_device, account_id, device_id, since_ms) VALUES (zeroblob(16), zeroblob(32), zeroblob(16), 1)").unwrap();
+        assert!(ok("INSERT INTO forward_watch (new_device, account_id, device_id, since_ms) VALUES (zeroblob(16), zeroblob(32), zeroblob(16), 2)").is_err());
+        ok("UPDATE forward_watch SET manifest_msg = zeroblob(8), acked_ms = 3").unwrap();
+        assert!(ok("UPDATE forward_watch SET manifest_msg = zeroblob(7)").is_err());
+        ok("INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (1, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(8), 9)").unwrap();
+        for bad in [
+            "INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (3, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(8), 9)",
+            "INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (1, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(8), 10)",
+            "INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (2, zeroblob(32), zeroblob(15), zeroblob(32), zeroblob(8), 9)",
+            "INSERT INTO forward_offer (new_device, account_id, message_id, received_ms) VALUES (zeroblob(16), zeroblob(32), zeroblob(9), 1)",
+            "INSERT INTO forward_device (device_id, since_ms) VALUES (zeroblob(15), 1)",
+            "INSERT INTO forward_day (id, last_ms) VALUES (2, 1)",
+            "INSERT INTO link_contact_device (account_id, device_id, until_ms) VALUES (zeroblob(31), zeroblob(16), 1)",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
+        let acked: i64 = c.query_row("SELECT count(*) FROM pragma_table_info('message') WHERE name = 'acked' AND dflt_value = '0'", [], |r| r.get(0)).unwrap();
+        assert_eq!(acked, 1, "a message starts as not acked");
+        let si: i64 = c.query_row("SELECT count(*) FROM pragma_table_info('message') WHERE name = 'stand_in_for' AND dflt_value IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(si, 1, "a message stands in for none");
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "identity_pending"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "identity_pending", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "link_contact_device", "held_setup"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
