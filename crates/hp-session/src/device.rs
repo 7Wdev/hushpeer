@@ -113,9 +113,9 @@ impl core::fmt::Debug for ControlPayload {
     }
 }
 
-/// M5a: the content types that stay out of the message graph (`SYNC` and the five mailbox types).
+/// M5a: the content types that stay out of the message graph (`SYNC` and the six mailbox types).
 pub fn is_control(ct: u8) -> bool {
-    (ctype::SYNC..=ctype::MAILBOX_BACKUP_RETAG).contains(&ct)
+    (ctype::SYNC..=ctype::MAILBOX_BACKUP_RETAG).contains(&ct) || ct == ctype::MAILBOX_BACKUP_HELD
 }
 
 /// The types the own conversation carries (M5a §4.1): a `SYNC` op, and the account's own
@@ -745,6 +745,18 @@ impl Device {
         self.send_parsed(&me, c, Some(*device), now_ms, rng)
     }
 
+    /// M5a §6.1: a mailbox object to device `device` of contact `to_account` only (backup objects
+    /// travel on that device's live link; a mailbox answers the device that posted). Anything but
+    /// a mailbox object, or the own account, is refused (`WrongConversation`); a device not known
+    /// gets nothing.
+    pub fn send_mailbox_to(&mut self, to_account: &[u8; 32], device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        if !is_control(c.ctype) || c.ctype == ctype::SYNC || *to_account == self.account {
+            return Err(SessionError::WrongConversation);
+        }
+        Content::parse(c)?;
+        self.send_parsed(to_account, c, Some(*device), now_ms, rng)
+    }
+
     /// Tests only: `send_content` without its `Content::parse` check, to put an object a sender
     /// refuses on the wire and test the receiver's checks.
     #[cfg(feature = "testkit")]
@@ -1331,8 +1343,10 @@ impl Device {
         }
         if is_control(obj.ctype) {
             // M5a §4.1: a `SYNC` only from an own device, in the own conversation; §5.2, §6.1: a
-            // mailbox object only from a contact, in its own conversation. Then its parser.
-            let ok = if obj.ctype == ctype::SYNC { own_sender && own_conv } else { !own_sender && conv == sender_account };
+            // mailbox object only from a contact, in its own conversation, and from the session's
+            // own peer device: a backup post is kept per posting device (§6.1), so a device must
+            // not name another one. Then its parser.
+            let ok = if obj.ctype == ctype::SYNC { own_sender && own_conv } else { !own_sender && conv == sender_account && from_peer };
             if ok && Content::parse(&obj).is_ok() {
                 ev.push(Event::Control { account: sender_account, device: sender_device, ctype: obj.ctype, sent_ms: obj.sent_ms, payload: ControlPayload(zeroize::Zeroizing::new(core::mem::take(&mut obj.payload))) });
             }
