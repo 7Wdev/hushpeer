@@ -382,7 +382,10 @@ impl Engine {
     /// the device link as an ordinary route link) and every contact device, each by the M1b
     /// setup with the stored prekey records. A device's later sends to N need this session: a
     /// send to a device with no session is dropped (`NoSession`).
-    fn open_link_sessions(&mut self, now: u64) {
+    ///
+    /// Also at the first tick after a start that finds `link_setup_pending` (N stopped between the
+    /// rename and the commit of these rows). A device that has a session is left alone.
+    pub(super) fn open_link_sessions(&mut self, now: u64) {
         self.refresh_contacts();
         let Some(live) = self.live.as_mut() else { return };
         let me = live.account.device.device_id;
@@ -399,6 +402,9 @@ impl Engine {
                 Err(e) => trace(format_args!("devlink: no session set up with a device: {e:?}")),
             }
         }
+        live.link_setup = false;
+        // the commit of these rows clears the mark
+        live.queued_link_setup = true;
         live.dirty = true;
         trace(format_args!("devlink: {n} sessions set up"));
     }
@@ -469,5 +475,142 @@ mod tests {
         let ids: Vec<[u8; 16]> = pub_.prekeys.iter().map(|r| hp_wire::PrekeyRecord::decode(r).unwrap().device_id).collect();
         assert!(ids.contains(&device), "N's prekey record goes with it");
         assert!(ids.contains(&p.ea.device.device_id));
+    }
+    /// N's vault, the same across its restarts.
+    #[derive(Clone)]
+    struct SharedVault(Arc<std::sync::Mutex<hp_platform::InMemoryVault>>);
+    impl SharedVault {
+        fn of(p: &mut Pair) -> Self {
+            let empty = hp_platform::InMemoryVault::new(&mut hp_crypto::test_rng::TestRng::seeded(5));
+            Self(Arc::new(std::sync::Mutex::new(std::mem::replace(&mut p.nvault, empty))))
+        }
+    }
+    impl hp_platform::KeyVault for SharedVault {
+        fn kind(&self) -> hp_platform::VaultKind {
+            self.0.lock().unwrap().kind()
+        }
+        fn wrap(&mut self, slot: hp_platform::VaultSlot, key: &hp_crypto::SecretBytes<32>, auth: &mut dyn hp_platform::UserAuth, rng: &mut dyn rand_core::CryptoRng) -> Result<Vec<u8>, hp_platform::VaultError> {
+            self.0.lock().unwrap().wrap(slot, key, auth, rng)
+        }
+        fn unwrap(&mut self, slot: hp_platform::VaultSlot, blob: &[u8], auth: &mut dyn hp_platform::UserAuth) -> Result<hp_crypto::SecretBytes<32>, hp_platform::VaultError> {
+            self.0.lock().unwrap().unwrap(slot, blob, auth)
+        }
+    }
+
+    /// N's engine on the store its link left behind, as at its next start.
+    fn n_restarted(dir: &std::path::Path, vault: SharedVault, now: u64, rt: &tokio::runtime::Runtime) -> Engine {
+        use crate::power::{Clock, SimulatedPower};
+        struct At(u64);
+        impl Clock for At {
+            fn now_ms(&self) -> u64 {
+                self.0
+            }
+        }
+        let (me, _) = mpsc::unbounded_channel();
+        let (ev, _) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.to_path_buf());
+        cfg.discovery = false;
+        let plat = Platform {
+            vault: Box::new(vault),
+            auth: Box::new(hp_platform::NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(now)),
+            rng: Box::new(hp_crypto::test_rng::TestRng::seeded(7)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        let mut eng = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
+        eng.open_existing().unwrap();
+        eng
+    }
+
+    fn ticks(eng: &mut Engine, from: u64) {
+        for k in 0..5 {
+            eng.tick(from + k * 1000);
+            eng.commit_and_release();
+        }
+    }
+
+    /// What the set-ups leave in N's store: the mark, the sessions, and the outbox rows with their
+    /// destination device.
+    type SetUps = (i64, Vec<(Vec<u8>, Vec<u8>)>, Vec<(i64, Option<Vec<u8>>)>);
+    fn set_ups(s: &Store) -> SetUps {
+        let c = s.conn();
+        let mark = c.query_row("SELECT count(*) FROM link_setup_pending", [], |r| r.get(0)).unwrap();
+        let mut a = c.prepare("SELECT session_id, peer_device_id FROM session ORDER BY session_id").unwrap();
+        let sessions = a.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|x| x.unwrap()).collect();
+        let mut b = c.prepare("SELECT out_id, to_device FROM outbox ORDER BY out_id").unwrap();
+        let rows = b.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|x| x.unwrap()).collect();
+        (mark, sessions, rows)
+    }
+
+    /// The stand-in's d2: N stops right after its store is renamed into place, before the commit
+    /// that writes its set-ups. Its next start makes them; the start after that, and one after a
+    /// stop right behind that commit, make nothing twice.
+    #[test]
+    fn a_new_device_stopped_around_its_set_ups_makes_them_once() {
+        let mut p = Pair::new(1, 10, hp_wire::consts::HISTORY_TXN_RECORDS);
+        p.confirm(false);
+        let now = 1_800_000_060_000;
+        let (own, ed, dir) = (p.ea.account_id, p.ea.device.device_id, p.ndir.clone());
+        let (mark, sessions, rows) = set_ups(p.ns.as_ref().unwrap());
+        assert_eq!((mark, sessions.len(), rows.len()), (1, 0, 0), "renamed, nothing set up, and marked");
+        p.ns = None;
+        let vault = SharedVault::of(&mut p);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut eng = n_restarted(&dir, vault.clone(), now, &rt);
+        // the first tick and its commit; then the stop
+        eng.tick(now);
+        eng.commit_and_release();
+        assert!(eng.live.as_ref().unwrap().dev.active_session(&own, &ed).is_some(), "no session with E after a restart: N can neither send nor receive");
+        let first = set_ups(&eng.live.as_ref().unwrap().store);
+        assert_eq!(first.0, 0, "the commit that writes the set-ups clears the mark");
+        assert_eq!(first.1.len(), 1);
+        assert!(!first.2.is_empty() && first.2.iter().any(|(_, d)| d.as_deref() == Some(&ed[..])), "the set-up is in the outbox");
+        drop(eng);
+        let mut eng = n_restarted(&dir, vault.clone(), now + 60_000, &rt);
+        ticks(&mut eng, now + 60_000);
+        let after = set_ups(&eng.live.as_ref().unwrap().store);
+        assert_eq!(after.1, first.1, "the same session");
+        let to_e = |r: &SetUps| r.2.iter().filter(|(i, _)| first.2.iter().any(|(j, _)| i == j)).count();
+        assert_eq!((after.0, to_e(&after)), (0, first.2.len()), "the rows wait, once");
+    }
+
+    /// A stop after some set-ups only (the mark still there, one session stored): the next start
+    /// makes the missing ones and leaves the stored one alone.
+    #[test]
+    fn a_restart_between_set_ups_makes_only_the_missing_ones() {
+        let mut p = Pair::new(1, 10, hp_wire::consts::HISTORY_TXN_RECORDS);
+        let me = p.ea.device.device_id;
+        p.label(&me, "laptop");
+        let other = p.add_own_device(Some("tablet"));
+        p.confirm(false);
+        let now = 1_800_000_060_000;
+        let (own, dir) = (p.ea.account_id, p.ndir.clone());
+        p.ns = None;
+        let vault = SharedVault::of(&mut p);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut eng = n_restarted(&dir, vault.clone(), now, &rt);
+        eng.tick(now);
+        eng.commit_and_release();
+        // as if only the first set-up had been committed: the other's session gone, the mark back
+        {
+            let s = &eng.live.as_ref().unwrap().store;
+            s.conn().execute("DELETE FROM session WHERE peer_device_id = ?1", [&other[..]]).unwrap();
+            s.conn().execute("INSERT INTO link_setup_pending (id) VALUES (1)", []).unwrap();
+        }
+        let before = set_ups(&eng.live.as_ref().unwrap().store);
+        assert_eq!(before.1.len(), 1);
+        drop(eng);
+        let mut eng = n_restarted(&dir, vault.clone(), now + 60_000, &rt);
+        eng.tick(now + 60_000);
+        eng.commit_and_release();
+        let after = set_ups(&eng.live.as_ref().unwrap().store);
+        assert!(eng.live.as_ref().unwrap().dev.active_session(&own, &other).is_some(), "the missing one is made");
+        assert_eq!((after.0, after.1.len()), (0, 2));
+        assert!(after.1.contains(&before.1[0]), "the stored one is the same session");
+        let new: Vec<_> = after.2.iter().filter(|(i, _)| !before.2.iter().any(|(j, _)| i == j)).collect();
+        assert!(!new.is_empty() && new.iter().all(|(_, d)| d.as_deref() == Some(&other[..])), "new rows go to the missing one only");
     }
 }

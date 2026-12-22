@@ -392,6 +392,9 @@ impl Account {
                 params![spk.spk_id, spk.created_at as i64, spk_record, spk_sealed],
             )?;
             tx.execute("INSERT INTO rotation_state (id) VALUES (1)", [])?;
+            // §2.5 step 6: its sessions are still to be set up. The commit that writes the
+            // set-ups clears it, so a stop before that makes them at the next start
+            tx.execute("INSERT INTO link_setup_pending (id) VALUES (1)", [])?;
             Ok(())
         })?;
         import(store, &account, rest, linked_by, now_ms, rng)?;

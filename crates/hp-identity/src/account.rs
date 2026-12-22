@@ -473,6 +473,20 @@ pub fn unpublished_manifest(store: &mut Store, account: &Account) -> Result<Opti
     Ok(None)
 }
 
+/// Whether this device was linked and its session set-ups (M5a §2.5 step 6) are not written yet.
+pub fn link_setup_pending(store: &Store) -> Result<bool> {
+    Ok(store.conn().query_row("SELECT count(*) FROM link_setup_pending", [], |r| r.get::<_, i64>(0))? > 0)
+}
+
+/// Clears the `link_setup_pending` mark, in the transaction that writes the set-ups' outbox rows.
+/// `written` false: nothing.
+pub fn clear_link_setup(tx: &Transaction<'_>, written: bool) -> core::result::Result<(), hp_store::sql::Error> {
+    if written {
+        tx.execute("DELETE FROM link_setup_pending", [])?;
+    }
+    Ok(())
+}
+
 /// Clears the `manifest_publish_pending` mark of exactly the manifest `version` that was sent, in
 /// the transaction that writes its outbox rows. A mark that a newer manifest set meanwhile stays.
 pub fn clear_published(tx: &Transaction<'_>, version: Option<u64>) -> core::result::Result<(), hp_store::sql::Error> {

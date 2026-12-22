@@ -47,10 +47,10 @@ pub(crate) struct Pair {
     pub(crate) es: Store,
     pub(crate) ea: Account,
     evault: InMemoryVault,
-    ns: Option<Store>,
-    nvault: InMemoryVault,
+    pub(crate) ns: Option<Store>,
+    pub(crate) nvault: InMemoryVault,
     rng: TestRng,
-    ndir: PathBuf,
+    pub(crate) ndir: PathBuf,
     now: u64,
     /// The link's ids on E and on N, while it is up.
     up: Option<(u64, u64)>,
@@ -569,7 +569,7 @@ fn a_message_expiring_during_the_copy_is_left_out() {
 
 impl Pair {
     /// Another own device in E's manifest, from before the link; with `label` its name on E.
-    fn add_own_device(&mut self, label: Option<&str>) -> [u8; 16] {
+    pub(crate) fn add_own_device(&mut self, label: Option<&str>) -> [u8; 16] {
         let id = self.ea.account_id;
         let keys = self.ea.aik(&self.es, &mut self.evault, &mut NoAuth).unwrap();
         let k = DeviceKeys::generate(&mut self.rng, &[]);
@@ -588,7 +588,7 @@ impl Pair {
         device
     }
 
-    fn label(&self, device: &[u8; 16], label: &str) {
+    pub(crate) fn label(&self, device: &[u8; 16], label: &str) {
         self.es.conn().execute("INSERT INTO own_device (device_id, label) VALUES (?1, ?2) ON CONFLICT (device_id) DO UPDATE SET label = excluded.label", params![&device[..], label]).unwrap();
     }
 

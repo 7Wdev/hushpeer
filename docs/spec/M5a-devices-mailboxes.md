@@ -176,6 +176,7 @@ After both confirmations:
 | Link lost after `Stored` | E has published; N has not renamed its directory until E confirms (§2.5 step 4). N resumes (§2.7), with or without history; a `ResumeOffer` confirms `Stored`. No confirmation within `HISTORY_RESUME`: N deletes its directory and reports the failure, and E, having heard nothing that confirms N (§2.5 step 7), offers its user to remove the new device. |
 | E's manifest already has 8 devices | E refuses at `DeviceOffer` with `TooManyDevices`; the user must revoke a device first. |
 | Crash of E between `Stored` and publishing | On restart E finds the stored manifest unpublished (`manifest_publish_pending`, §7.7) and publishes it. |
+| Crash of N between the rename and its session set-ups (§2.5 step 6) | On restart N finds `link_setup_pending` (§7.7), which was written with its account, and sets up a session with every own and contact device it has none with. The commit that writes the set-ups clears the mark. |
 | E's own manifest changes between `DeviceOffer` and `Stored` (the user removes a device, or another own device's newer manifest arrives) | At the commit point E finds that the stored manifest is not the one the new one was built on. It stores and publishes nothing and aborts (`Internal`): the change stands, and the user links again with a new code. |
 
 "Abort" sends `Abort { reason }` (sealed when keys exist, plain before) and closes the session; it never closes the link itself, which other traffic may use.
@@ -1090,6 +1091,8 @@ CREATE TABLE sync_mark (             -- §4.3 (in place, Q-S19): an Unblock row 
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (to_device, key));
 CREATE TABLE manifest_publish_pending (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE link_setup_pending (id INTEGER PRIMARY KEY CHECK (id = 1),   -- §2.5 step 6 (in place, orch 2026-12-21): this device was
+  ver INTEGER NOT NULL DEFAULT 1);   -- linked and its session set-ups are not in the outbox yet; written with its account, cleared by their commit
 -- step 6b (§4.5; not yet on main), in migration 8 in place: forwards to a new own device (rule A), re-sends (rule B)
 CREATE TABLE forward_device (device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16), since_ms INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);   -- own devices whose forwarding started, once each

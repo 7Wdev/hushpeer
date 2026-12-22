@@ -184,3 +184,32 @@ fn the_new_store_is_renamed_only_when_told_and_abandoning_leaves_nothing() {
     assert_eq!(Account::load(&store).unwrap().account_id, acc.account_id);
     assert_eq!(count(&store, "SELECT COUNT(*) FROM contact"), 1);
 }
+
+/// M5a §2.5 step 6: `link_setup_pending` is written with the new device's account. A device that
+/// stops before the rename leaves no store, so the mark goes with it: an account made there later
+/// has no set-ups to make. Once renamed, the store has the mark.
+#[test]
+fn the_set_up_mark_comes_and_goes_with_the_new_store() {
+    let (mut e, manifest, spk_record, spk_seed) = setup("tf-m", 95, 96);
+    let root = e.account.root_seed(&e.store, &mut e.vault, &mut NoAuth).unwrap();
+    let items = || through_stream(&export_state(&e.store, &e.account, &root, &manifest, &spk_record).unwrap());
+    let by = e.account.device.device_id;
+    let mut rng = TestRng::seeded(97);
+    let mut vault = InMemoryVault::new(&mut rng);
+    let dir = tmpdir("tf-m-n");
+    let (pending, _) = Account::create_from_link_pending(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(96), &spk_record, &spk_seed, items(), &by).unwrap();
+    // the stop: neither renamed nor abandoned. The next start without an account cleans up
+    drop(pending);
+    assert!(!dir.exists(), "no store");
+    hp_store::Store::remove_leftovers_at(&dir).unwrap();
+    let (store, _) = Account::create(&dir, &mut vault, &mut NoAuth, &mut rng, T0, "Alice").unwrap();
+    assert!(!account::link_setup_pending(&store).unwrap(), "a new account was not linked");
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (pending, _) = Account::create_from_link_pending(&dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(96), &spk_record, &spk_seed, items(), &by).unwrap();
+    let store = pending.finalize().unwrap();
+    assert!(account::link_setup_pending(&store).unwrap());
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

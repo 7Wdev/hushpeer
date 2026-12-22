@@ -308,6 +308,11 @@ struct Live {
     /// those rows clears its `manifest_publish_pending` mark, and until then it is not queued a
     /// second time.
     queued_manifest: Option<u64>,
+    /// M5a §2.5 step 6: this device was linked and its session set-ups are still to be made
+    /// (`link_setup_pending`, read at start); and whether they are in `out`, so that the commit
+    /// of their rows clears the mark.
+    link_setup: bool,
+    queued_link_setup: bool,
     /// M4 §6.3: inviters whose request is being rebuilt for a re-send.
     resending: BTreeSet<[u8; 32]>,
     /// M4 §6.3: first requests being built off the engine thread, by inviter (one at a time per
@@ -824,6 +829,7 @@ impl Engine {
         let link_previews = setting_bool(&store, "link_previews", true);
         let relay_hint = load_relay_hint(&store);
         let repair = crate::repair::Repair::new(&store, now);
+        let link_setup = account::link_setup_pending(&store).map_err(|e| format!("link set-ups: {e:?}"))?;
         self.live = Some(Live {
             store,
             account,
@@ -842,6 +848,8 @@ impl Engine {
             queued_spk: None,
             queued_aks: None,
             queued_manifest: None,
+            link_setup,
+            queued_link_setup: false,
             resending: BTreeSet::new(),
             pending_requests: BTreeMap::new(),
             request_jobs: Vec::new(),
@@ -1481,6 +1489,11 @@ impl Engine {
         self.devlink_tick(now);
         if self.live.is_none() {
             return;
+        }
+        // M5a §2.5 step 6: a new device that stopped before its session set-ups were written
+        // makes them at its first tick, before anything that needs a session
+        if self.live.as_ref().is_some_and(|l| l.link_setup) {
+            self.open_link_sessions(now);
         }
         self.policy(false);
         // M4 §6.4: a batched rotation that became due; a new tag epoch for the previous sets' tags
@@ -2131,6 +2144,7 @@ impl Engine {
         let carried = std::mem::take(&mut live.carried);
         let (sent_spk, sent_aks) = (live.queued_spk.take(), live.queued_aks.take());
         let sent_manifest = live.queued_manifest.take();
+        let sent_link_setup = std::mem::take(&mut live.queued_link_setup);
         let sync_sent = live.repair.take_sent();
         let fwd_sent = std::mem::take(&mut live.fwd_sent);
         let offers_sent = std::mem::take(&mut live.offers_sent);
@@ -2196,6 +2210,8 @@ impl Engine {
             account::clear_unsent(tx, sent_spk, sent_aks)?;
             // so is the publish of a new own manifest
             account::clear_published(tx, sent_manifest)?;
+            // and a new device's session set-ups
+            account::clear_link_setup(tx, sent_link_setup)?;
             // and the waiting sync ops that left (M5a §4.4)
             crate::repair::Repair::clear(tx, &sync_sent)?;
             // and the forwards and re-sends that left (M5a §4.5)
