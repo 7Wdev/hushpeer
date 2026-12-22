@@ -1222,6 +1222,14 @@ impl NLink {
         !matches!(self.stage, NStage::Over)
     }
 
+    /// The node stops. A link does not go on after a restart, so a store still waiting for E's
+    /// confirmation is closed and deleted now, not at the next start: it holds the account's keys.
+    pub fn stop(mut self) {
+        if let Some(p) = self.pending.take() {
+            let _ = p.abandon();
+        }
+    }
+
     fn fail(&mut self, f: Failure, out: &mut Vec<DlOut>) {
         // a leftover that cannot be removed now is removed at the next start (M1a C4)
         if let Some(p) = self.pending.take() {

@@ -131,6 +131,7 @@ fn event(e: &Event) -> Value {
         Event::MessageReceived { conv, item: i } => json!({"ev": "MessageReceived", "conv": conv.to_string(), "item": item(i)}),
         Event::MessageChanged { conv, item: i } => json!({"ev": "MessageChanged", "conv": conv.to_string(), "item": item(i)}),
         Event::MessageStateChanged { conv, id, state: s } => json!({"ev": "MessageStateChanged", "conv": conv.to_string(), "id": id.to_string(), "state": state(*s)}),
+        Event::MessageRemoved { conv, id } => json!({"ev": "MessageRemoved", "conv": conv.to_string(), "id": id.to_string()}),
         Event::Typing { conv, on } => json!({"ev": "Typing", "conv": conv.to_string(), "on": on}),
         Event::PreviewReady { url, title, description } => json!({"ev": "PreviewReady", "url": url, "title": title, "description": description}),
         Event::PreviewFailed { url, reason } => json!({"ev": "PreviewFailed", "url": url, "reason": reason}),

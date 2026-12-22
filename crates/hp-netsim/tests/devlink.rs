@@ -395,10 +395,8 @@ fn resume_after_a_drop_table() {
 }
 
 /// L1 over internet paths (one contact, `lte` phones): after the link, Bob's next message reaches
-/// both of Alice's devices. Needs 6b's rule A and the Cloud helper's set-up hold (`claude/m5a-l1-hold`):
-/// enabled when both are on this branch (orch, 2026-12-17).
+/// both of Alice's devices (6b's rule A, and the hold of N's early set-up).
 #[test]
-#[ignore = "needs 6b rule A and the set-up hold"]
 fn l1_the_contacts_next_message_reaches_the_new_device() {
     let mut s = setup("l1", Access::named("lte"), None, 7_000);
     let (mut n, _, _) = s.join(None, false, false);

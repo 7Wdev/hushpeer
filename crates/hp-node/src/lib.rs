@@ -8,6 +8,7 @@
 pub mod api;
 mod endpoints;
 mod engine;
+mod forward;
 mod gpu_gate;
 pub mod devlink;
 pub mod linkhistory;

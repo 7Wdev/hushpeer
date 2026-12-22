@@ -323,6 +323,10 @@ pub enum Event {
     /// An own message was stored (queued) or a message changed (edit, delete, reaction, expiry).
     MessageChanged { conv: ConvId, item: MessageItem },
     MessageStateChanged { conv: ConvId, id: MessageId, state: Delivery },
+    /// M5a §4.5 (B8): a message shown in place of one this device never got (an edit of it) is no
+    /// longer shown: the message itself arrived (and shows as edited, if the edit applied), or its
+    /// sender deleted it.
+    MessageRemoved { conv: ConvId, id: MessageId },
     Typing { conv: ConvId, on: bool },
     PreviewReady { url: String, title: String, description: String },
     PreviewFailed { url: String, reason: String },
@@ -364,5 +368,6 @@ pub enum Event {
     /// M5a §2.5 step 7 (E): the new device never confirmed; offer the user to remove it
     /// (`RevokeDevice`, step 6a). `confirmed: true` withdraws the offer.
     LinkUnconfirmed { device: DeviceId, confirmed: bool },
+    /// The answer to `Shutdown`, and the last event: the links and the account's databases are closed.
     Stopped,
 }

@@ -34,6 +34,17 @@ pub(crate) struct Linking {
 }
 
 
+impl Linking {
+    /// The node stops: both drivers go, with their sessions' keys, the state read so far, the
+    /// history snapshot and a new device's store that is not in place yet.
+    pub(crate) fn stop(&mut self) {
+        let old = std::mem::take(self);
+        if let Some(n) = old.n {
+            n.stop();
+        }
+    }
+}
+
 fn failure(f: Failure) -> LinkFailure {
     match f {
         Failure::Aborted(r) => match r {

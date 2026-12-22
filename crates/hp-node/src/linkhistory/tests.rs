@@ -766,3 +766,21 @@ fn a_pump_holds_one_run_at_most() {
     assert!(ahead.read > 12 * 50, "all the tails in one pump: {}", ahead.read);
     assert!(most <= READ_AHEAD, "{most} messages held");
 }
+
+/// B8 with the copy: on N an edit came before its message and is shown in its place. The copy brings
+/// the message: it is shown edited, and the edit is no longer shown beside it.
+#[test]
+fn a_copied_message_replaces_the_edit_shown_in_its_place() {
+    let mut e = e_store();
+    msg(&e, &BOB, 0x21, &BOB, 9_000, vec![]);
+    let mut n = store("n-standin");
+    contact(&n, &BOB);
+    conv(&n, &BOB);
+    let edit = ContentObject { ctype: ctype::EDIT, sent_ms: 9_500, parents: vec![[0x21; 8]], payload: [&[0x21u8; 8][..], b"edited text"].concat() }.encode().unwrap();
+    live(&mut n, &BOB, 0x22, &BOB, &edit);
+    let shown = |n: &Store, id: u8| view::item(n.conn(), &cv(&BOB), &[id; 8], &ALICE).unwrap();
+    assert!(shown(&n, 0x22).is_some_and(|i| i.text == "edited text" && i.edited), "control: shown in its place");
+    copy(&mut e, &mut n, 0);
+    assert!(shown(&n, 0x22).is_none(), "the edit is still shown beside the message");
+    assert!(shown(&n, 0x21).is_some_and(|i| i.text == "edited text" && i.edited));
+}
