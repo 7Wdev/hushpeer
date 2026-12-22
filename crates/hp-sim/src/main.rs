@@ -209,6 +209,9 @@ fn main() {
     let g_token = !args.iter().any(|a| a == "--no-f3");
     let deferred = !args.iter().any(|a| a == "--no-deferred-delete");
     let dd_down = args.iter().any(|a| a == "--dd-restore-on-down");
+    // M5a is production; the switches show the rules without it
+    let paced = !args.iter().any(|a| a == "--no-pull-paced");
+    let own_stays = !args.iter().any(|a| a == "--no-own-stays");
     let d_devonly = args.iter().any(|a| a == "--focus-dev-only");
     let d_norevisit = !args.iter().any(|a| a == "--allow-revisit");
     let sat_guard: Option<u32> = arg(&args, "--sat-guard").and_then(|s| s.parse().ok());
@@ -239,6 +242,8 @@ fn main() {
                     c.g_costs_token = g_token;
                     c.deferred_delete = deferred;
                     c.dd_restore_on_down = dd_down;
+                    c.pull_paced = paced;
+                    c.own_stays = own_stays;
                     c.diag_focus_dev_only = d_devonly;
                     c.diag_no_revisit = d_norevisit;
                     c.diag_sat_guard_pct = sat_guard;
