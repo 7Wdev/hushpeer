@@ -46,14 +46,14 @@ pub(crate) struct Pair {
     pub(crate) n: NLink,
     pub(crate) es: Store,
     pub(crate) ea: Account,
-    evault: InMemoryVault,
+    pub(crate) evault: InMemoryVault,
     pub(crate) ns: Option<Store>,
     pub(crate) nvault: InMemoryVault,
     rng: TestRng,
     pub(crate) ndir: PathBuf,
-    now: u64,
+    pub(crate) now: u64,
     /// The link's ids on E and on N, while it is up.
-    up: Option<(u64, u64)>,
+    pub(crate) up: Option<(u64, u64)>,
     next_id: u64,
     dials: usize,
     /// N reaches E when it dials (false: E has gone, or is unreachable).
@@ -78,6 +78,8 @@ pub(crate) struct Pair {
     expire_oldest: bool,
     history_in: usize,
     acks_in: usize,
+    /// N's frames that `Cut::AcksAfter` kept from E.
+    pub(crate) lost: Vec<Vec<u8>>,
 }
 
 /// E's store: Alice, with Bob as a contact and `msgs` messages from him.
@@ -146,6 +148,7 @@ impl Pair {
             expire_oldest: false,
             history_in: 0,
             acks_in: 0,
+            lost: Vec::new(),
         };
         p.on_n_out(nout);
         p
@@ -208,14 +211,29 @@ impl Pair {
         let Some((el, nl)) = self.up.take() else { return };
         self.to_e.clear();
         self.to_n.clear();
-        let out = self.e.on_link_down(el, self.now + self.e_skew);
+        let out = self.e.on_link_down(el, self.now.wrapping_add(self.e_skew));
         self.on_e_out(out);
-        let out = self.n.on_link_down(nl, self.now + self.n_skew);
+        let out = self.n.on_link_down(nl, self.now.wrapping_add(self.n_skew));
         self.on_n_out(out);
     }
 
+    /// A link without history up to its last message: N's final ack is in `lost`, not at E.
+    pub(crate) fn confirm_but_the_final_ack(&mut self) {
+        self.cut = Cut::AcksAfter(0);
+        self.confirm(false);
+        assert!(!self.lost.is_empty(), "control: N acknowledged");
+    }
+
+    /// A link cut during the history copy, with E out of reach from then on.
+    pub(crate) fn confirm_and_lose_the_link_in_the_copy(&mut self) {
+        self.cut = Cut::AfterHistory(3);
+        self.gone_after_cut = true;
+        self.confirm(true);
+        assert!(self.n.active() && self.n.link().is_none(), "control: N's copy waits for E");
+    }
+
     /// Delivers until nothing moves.
-    fn run(&mut self) {
+    pub(crate) fn run(&mut self) {
         for _ in 0..1_000_000 {
             if self.up.is_none() && self.dials > 0 {
                 self.dials = 0;
@@ -260,6 +278,7 @@ impl Pair {
                     && self.e.copies.first().is_some_and(|c| c.sender.is_some())
                 {
                     if self.acks_in >= k {
+                        self.lost.push(b);
                         continue;
                     }
                     self.acks_in += 1;

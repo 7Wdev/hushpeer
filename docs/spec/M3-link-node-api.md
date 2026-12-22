@@ -265,7 +265,7 @@ Close codes (QUIC application error codes):
   The other side dials only if no link from the lower side has arrived after `LINK_DIAL_BACKOFF` (3 s). This covers the asymmetric case where only one side's browse works (the spike's fallback).
 - **Duplicates.** If two connections between the same identity pair are nevertheless up, the one whose *client* has the lower instance string is kept. The other is closed with `DUPLICATE`.
 - **Reconnect.** After `Down` with any code other than `DUPLICATE`, `ROTATED` or `SHUTDOWN`, the manager re-dials the peer's last discovered address under the dial rule. Backoff: 1, 2, 4, 8, 16, 30 s, capped at 30 s, for as long as the instance is still announced.
-- **Rotation, every 15 min.**
+- **Rotation, every 15 min** (held while a device link is under way, then done at once: M5a §2.2).
   1. Create the new identity, endpoint and mDNS registration.
   2. For each live link, dial the peer's current address from the new endpoint. The dial rule does not apply: rotation dials always.
   3. When the new link is `Up`, close the old link with `ROTATED`.

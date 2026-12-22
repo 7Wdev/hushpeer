@@ -29,6 +29,11 @@ impl Drop for Node {
 }
 
 fn node(name: &str, port: u16, peers: &[u16], seed: u64) -> Node {
+    node_rotating(name, port, peers, seed, Duration::from_secs(3600))
+}
+
+/// A node whose LAN identity changes every `rotation`.
+fn node_rotating(name: &str, port: u16, peers: &[u16], seed: u64, rotation: Duration) -> Node {
     let dir = std::env::temp_dir().join(format!("hp-node-link-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut cfg = Config::new(dir.clone());
@@ -37,7 +42,7 @@ fn node(name: &str, port: u16, peers: &[u16], seed: u64) -> Node {
     cfg.port = port;
     cfg.label = name.to_string();
     cfg.lan = Some(Vec::new());
-    cfg.rotation = Duration::from_secs(3600);
+    cfg.rotation = rotation;
     for p in peers {
         cfg.peers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *p));
     }
@@ -169,4 +174,52 @@ fn a_leftover_temporary_directory_is_removed_at_the_next_start() {
     n.wait(30, "started", |e| matches!(e, Event::Started { has_account: false, .. }).then_some(()));
     assert!(!leftover.exists(), "removed at start");
     assert!(!dir.join(hp_store::MAIN_DB).exists());
+}
+
+/// The stand-in's table (issue #1, 7945506131): both devices' LAN identities would change every
+/// two seconds. A change closes the link the session runs on five seconds later, and the code's
+/// hints name an endpoint that is then gone: E and N hold theirs while the link is under way. The
+/// user takes `pause` at one step, long enough for a change and the end of the old link.
+fn link_with_a_pause(at: &str, pause: Duration, ports: u16, seed: u64) {
+    let every = Duration::from_secs(2);
+    let pause = |step: &str| {
+        if step == at {
+            std::thread::sleep(pause);
+        }
+    };
+    let mut a = node_rotating(&format!("ra{ports}"), ports, &[], seed, every);
+    a.tx.send(Command::CreateAccount { display_name: "Alice".into() });
+    a.wait(30, "Alice ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    let mut n = node_rotating(&format!("rn{ports}"), ports + 1, &[], seed + 1, every);
+    n.wait(30, "N started", |e| matches!(e, Event::Started { has_account: false, .. }).then_some(()));
+    a.tx.send(Command::LinkDevice);
+    let code: Secret = a.wait(30, "the code", |e| if let Event::LinkCode { code } = e { Some(code.clone()) } else { None });
+    pause("the code is shown");
+    n.tx.send(Command::JoinWithCode { code, label: "phone".into() });
+    let digits = n.wait(60, "digits on N", |e| if let Event::LinkDigits { digits } = e { Some(*digits) } else { None });
+    pause("the digits are typed");
+    a.tx.send(Command::ConfirmLink { digits, copy_history: true });
+    n.wait(60, "the account on N", |e| matches!(e, Event::LinkAccount { .. }).then_some(()));
+    pause("the account is confirmed");
+    n.tx.send(Command::ConfirmJoin { accept: true });
+    n.wait(60, "history on N", |e| matches!(e, Event::HistoryCopied { complete: true, .. }).then_some(()));
+    a.wait(60, "N confirmed on E", |e| matches!(e, Event::LinkDone { device: Some(_) }).then_some(()));
+    for (who, log) in [("E", &a.log), ("N", &n.log)] {
+        assert!(!log.iter().any(|e| matches!(e, Event::LinkFailed { .. })), "{who}, a pause while {at}: {log:?}");
+    }
+}
+
+#[test]
+fn a_link_outlasts_the_lan_identity_while_the_code_is_shown() {
+    link_with_a_pause("the code is shown", Duration::from_secs(4), 47331, 61);
+}
+
+#[test]
+fn a_link_outlasts_the_lan_identity_while_the_digits_are_typed() {
+    link_with_a_pause("the digits are typed", Duration::from_secs(9), 47341, 63);
+}
+
+#[test]
+fn a_link_outlasts_the_lan_identity_while_the_account_is_confirmed() {
+    link_with_a_pause("the account is confirmed", Duration::from_secs(9), 47351, 65);
 }
