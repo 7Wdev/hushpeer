@@ -1183,6 +1183,8 @@ ALTER TABLE message ADD COLUMN acked INTEGER NOT NULL DEFAULT 0;   -- a routing 
 ALTER TABLE message ADD COLUMN stand_in_for BLOB;   -- B8: an EDIT shown in place of its missing target (the target's id)
 CREATE INDEX message_stand_in ON message (conv_id, stand_in_for) WHERE stand_in_for IS NOT NULL;   -- looked up for every message that arrives or is copied
 ALTER TABLE message ADD COLUMN edit_of BLOB;   -- the message an EDIT edits; the migration fills it for the edits already stored
+ALTER TABLE message ADD COLUMN reply_to BLOB;   -- the message a REPLY answers; the migration fills it, and takes the copied text (M1b §9.2 before hp-wire 0.1.2) out of the replies already stored
+CREATE INDEX message_reply_to ON message (conv_id, reply_to) WHERE reply_to IS NOT NULL;   -- the replies to give the app again when a message changes
 CREATE INDEX message_edit_of ON message (conv_id, edit_of) WHERE edit_of IS NOT NULL;   -- a message's edits, when it is deleted, expires or is edited again
 CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(slot)
   slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 0 AND 4),

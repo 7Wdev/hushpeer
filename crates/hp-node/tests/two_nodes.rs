@@ -147,10 +147,10 @@ fn message_features_end_to_end() {
     a.tx.send(Command::SendText { conv: ca, text: "first".into(), reply_to: None, preview: None });
     let m1: MessageId = b.wait(60, "Bob receives first", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "first").then_some(item.id) } else { None });
     a.wait(60, "delivered receipt", |e| matches!(e, Event::MessageStateChanged { id, state: Delivery::Delivered, .. } if *id == m1).then_some(()));
-    // reply renders with its excerpt
+    // a reply renders with a quote of the reader's own copy
     b.tx.send(Command::SendText { conv: cb, text: "answer".into(), reply_to: Some(m1), preview: None });
-    let (rt, ex) = a.wait(60, "reply", |e| if let Event::MessageReceived { item, .. } = e { item.reply_to.clone() } else { None });
-    assert_eq!((rt, ex.as_str()), (m1, "first"));
+    let r = a.wait(60, "reply", |e| if let Event::MessageReceived { item, .. } = e { item.reply_to.clone() } else { None });
+    assert_eq!(r, hp_node::api::ReplyTo { id: m1, quote: hp_node::api::Quote::Text { from_me: true, text: "first".into(), edited: false } });
     // reaction
     b.tx.send(Command::React { conv: cb, target: m1, emoji: "+1".into(), add: true });
     a.wait(60, "reaction", |e| matches!(e, Event::MessageChanged { item, .. } if item.id == m1 && item.reactions.iter().any(|r| r.0 == "+1")).then_some(()));

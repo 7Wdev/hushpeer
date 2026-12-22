@@ -12,7 +12,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 mod friend;
-use hp_api::{Command, ConvId, Delivery, DeviceId, Event, MessageId, MessageItem, NodeOptions, PowerSnapshot, RequestId, Secret, Setting, SimulatedPower};
+use hp_api::{Command, ConvId, Delivery, DeviceId, Event, MessageId, MessageItem, NodeOptions, PowerSnapshot, Quote, RequestId, Secret, Setting, SimulatedPower};
 use serde_json::{json, Value};
 
 #[derive(Parser)]
@@ -100,7 +100,7 @@ fn item(i: &MessageItem) -> Value {
         "from_me": i.from_me,
         "sent_ms": i.sent_ms,
         "text": i.text,
-        "reply_to": i.reply_to.as_ref().map(|(id, ex)| json!({"id": id.to_string(), "excerpt": ex})),
+        "reply_to": i.reply_to.as_ref().map(|r| json!({"id": r.id.to_string(), "quote": quote(&r.quote)})),
         "preview": i.preview.as_ref().map(|p| json!({"url": p.url, "title": p.title, "description": p.description})),
         "edited": i.edited,
         "deleted": i.deleted,
@@ -108,6 +108,15 @@ fn item(i: &MessageItem) -> Value {
         "reactions": i.reactions.iter().map(|(e, n, m)| json!({"emoji": e, "count": n, "mine": m})).collect::<Vec<_>>(),
         "expires_ms": i.expires_ms,
     })
+}
+
+/// What this device has of the message a reply answers: its text, or why there is none.
+fn quote(q: &Quote) -> Value {
+    match q {
+        Quote::Text { from_me, text, edited } => json!({"state": "here", "from_me": from_me, "text": text, "edited": edited}),
+        Quote::Deleted => json!({"state": "deleted"}),
+        Quote::Unavailable => json!({"state": "unavailable"}),
+    }
 }
 
 fn state(d: Delivery) -> &'static str {

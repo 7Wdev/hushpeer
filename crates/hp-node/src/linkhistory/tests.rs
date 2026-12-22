@@ -1056,3 +1056,23 @@ fn receipts_kept_before_the_copy_apply_to_what_it_brings() {
     };
     assert_eq!(left, vec![vec![0x99; 8]], "the one whose message did not come");
 }
+
+/// A reply that came with the history knows what it answers: when that message is deleted on N later,
+/// the app is given the reply again, and nothing of the text is in N's store.
+#[test]
+fn a_copied_reply_follows_the_message_it_answers() {
+    let mut e = n_with_bob("reply-e");
+    let mut n = n_with_bob("reply-n");
+    live(&mut e, &BOB, 0x81, &BOB, &text(2_000, vec![], "a secret question"));
+    let reply = ContentObject { ctype: ctype::REPLY, sent_ms: 2_001, parents: vec![[0x81; 8]], payload: [&[0x81u8; 8][..], b"an answer"].concat() }.encode().unwrap();
+    live(&mut e, &BOB, 0x82, &ALICE, &reply);
+    copy(&mut e, &mut n, 0);
+    let quote = |n: &Store| crate::view::item(n.conn(), &cv(&BOB), &[0x82; 8], &ALICE).unwrap().unwrap().reply_to.unwrap().quote;
+    assert_eq!(quote(&n), crate::api::Quote::Text { from_me: false, text: "a secret question".into(), edited: false });
+    live(&mut n, &BOB, 0x83, &BOB, &del(2_002, 0x81));
+    assert_eq!(quote(&n), crate::api::Quote::Deleted);
+    assert!(crate::view::found_in(n.conn(), "secret").is_empty());
+    let mut fx = Vec::new();
+    n.transaction(|tx, _| { fx = crate::view::quotes_of(tx, &[Effect::Changed { conv: cv(&BOB), id: [0x81; 8] }])?; Ok(()) }).unwrap();
+    assert_eq!(fx, vec![Effect::Changed { conv: cv(&BOB), id: [0x82; 8] }]);
+}

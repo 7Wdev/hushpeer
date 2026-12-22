@@ -786,7 +786,7 @@ Overhead is `13 + 8 × parent_count` bytes.
 | ctype | Name | Payload | Receiver rules |
 |---|---|---|---|
 | `0x01` | Text | UTF-8 text | valid UTF-8; empty rejected |
-| `0x02` | Reply | `target 8 ‖ excerpt_len u8 (≤ 64) ‖ excerpt ‖ text` | rendered even if the target is not held |
+| `0x02` | Reply | `target 8 ‖ text` (`hp-wire` 0.1.2; the owner, 2026-12-22: no text of the target. Before: `target 8 ‖ excerpt_len u8 (≤ 64) ‖ excerpt ‖ text`) | valid UTF-8, empty text rejected; rendered even if the target is not held; the quote comes from the receiver's own copy (below) |
 | `0x03` | Reaction | `target 8 ‖ op u8 (1 add, 2 remove) ‖ emoji_len u8 (1..=32) ‖ emoji` | one reaction per (account, emoji, target); the latest in graph order wins |
 | `0x04` | Edit | `target 8 ‖ text` | the target's sender account = the editor's account; `edit.sent_ms − target.sent_ms ≤ EDIT_WINDOW` (24 h); held until the target arrives (at most `PENDING_EDITS_MAX` 1000 ⚑ per conversation, 30 d); the previous body is not kept |
 | `0x05` | Delete | `target 8` | the target's sender account = the deleter's (group admins: M8); held like an edit if the target is missing |
@@ -800,6 +800,9 @@ Overhead is `13 + 8 × parent_count` bytes.
 | `0x13` | Stale version | `version u64` | M1a §0.4 (C5): rebuild with `max + 1`. **Sent** (C8) by a device that receives a manifest for an account with a lower version than the one it stores: it answers the sending device with the stored version, at most once per day per sending device. |
 | `0x14` | Link binding | `kind u8 (0 offer, 1 answer) ‖ value 16` | M4 spec §15.15 (added by the M4 latency pass, provisional for orch): a control type, never shown; another kind or length is rejected |
 
+- **A reply carries no text of the message it answers** (the owner, 2026-12-22; HLD §6.5). Each device builds the quote from its own copy, as it is at that moment: the text (after edits), "deleted" with no text once it is deleted for everyone or has expired, or "not available" when it does not hold the message. An edit shown in a missing message's place (M5a §4.5) is quoted as that message.
+  - **What this gives:** a delete, an expiry and an edit reach every quote; a device linked later, or a later group member, gets no deleted text through a reply; and a reply cannot claim that someone wrote what they did not.
+  - **What it cannot do:** someone who has received a message can always keep a copy of it, with a modified app or a photo of the screen. Nothing sent to a device can be taken back by force.
 - Forwarding is a new Text (or media) message.
 - Typing indicators are never content; they go on live flows only (M3).
 - Media and link previews are M6.

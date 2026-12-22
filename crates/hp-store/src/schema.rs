@@ -368,6 +368,48 @@ mod tests {
         }
     }
 
+    /// Migration 8 takes the copied text out of the replies already stored (up to 64 B of the message
+    /// they answer, which may be deleted), and notes what they answer. Every length of the copy, 0 to
+    /// 4 parents, and a text long enough to need both bytes of the length.
+    #[test]
+    fn migration_8_takes_the_copied_text_out_of_stored_replies() {
+        let mut c = Connection::open_in_memory().unwrap();
+        run(&mut c, &MAIN[..7]).unwrap();
+        c.execute("INSERT INTO conversation (conv_id, kind, peer_account_id) VALUES (zeroblob(16), 1, zeroblob(32))", []).unwrap();
+        let body = |ctype: u8, parents: usize, payload: &[u8]| -> Vec<u8> {
+            let mut v = vec![1, ctype, 0, 0, 0, 0, 0, 0, 0, 9, parents as u8];
+            v.extend((0..parents).flat_map(|p| [0xF0 + p as u8; 8]));
+            v.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            v.extend_from_slice(payload);
+            v
+        };
+        // the body before, the body after, what it answers
+        type Row = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+        let mut rows: Vec<Row> = Vec::new();
+        for k in 0..=64usize {
+            let (target, parents) = ([k as u8; 8], k % 5);
+            let text = "é\0\u{1}".repeat(1 + k * 5).into_bytes();
+            let old = [&target[..], &[k as u8], &vec![b'S'; k], &text].concat();
+            rows.push((body(2, parents, &old), body(2, parents, &[&target[..], &text].concat()), Some(target.to_vec())));
+        }
+        // no reply, a marker of a deleted one, and bodies that are not a whole reply: left as they are
+        for b in [body(1, 1, b"plain, and long enough to be read"), body(5, 1, &[6; 8]), vec![1, 2], body(2, 1, &[7; 8]), body(2, 0, &[&[7u8; 8][..], &[60], b"cut"].concat())] {
+            rows.push((b.clone(), b, None));
+        }
+        for (k, (old, ..)) in rows.iter().enumerate() {
+            c.execute(
+                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (zeroblob(16), ?1, zeroblob(32), zeroblob(16), 9, 9, ?2, ?3, 1)",
+                rusqlite::params![&(k as u64).to_be_bytes()[..], i64::from(old[1]), old],
+            )
+            .unwrap();
+        }
+        migrate(&mut c, Db::Main).unwrap();
+        for (k, (_, want, target)) in rows.iter().enumerate() {
+            let got: (Vec<u8>, Option<Vec<u8>>) = c.query_row("SELECT body, reply_to FROM message WHERE message_id = ?1", [&(k as u64).to_be_bytes()[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!((&got.0, &got.1), (want, target), "row {k}");
+        }
+    }
+
     /// Relay migration 2 (M5a): an item stored at 1 is kept, with no tag; buckets gain `ver`.
     #[test]
     fn relay_migration_2_keeps_items() {

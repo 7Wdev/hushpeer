@@ -4,7 +4,7 @@
 use std::fmt;
 
 /// The API version (M3 spec §7.1): a changed field bumps it; new commands and events do not.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -245,6 +245,29 @@ pub enum Command {
     Shutdown,
 }
 
+/// What a reply answers. A reply carries only the id of that message, no text of it: the quote is
+/// made here, from this device's own copy. When that copy is edited, deleted or expires, or comes
+/// late, the reply's item is sent again (`Event::MessageChanged`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyTo {
+    /// The message as it is shown here (an edit shown in its place has its own id).
+    pub id: MessageId,
+    pub quote: Quote,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Quote {
+    /// The start of its text as it is now, after edits: at most `QUOTE_MAX` bytes.
+    Text { from_me: bool, text: String, edited: bool },
+    /// Deleted for everyone, or expired: nothing of its text is left here.
+    Deleted,
+    /// This device does not have it.
+    Unavailable,
+}
+
+/// A quote's text is cut at this many bytes, at a character's end.
+pub const QUOTE_MAX: usize = 64;
+
 /// One message as the UI shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MessageItem {
@@ -253,7 +276,8 @@ pub struct MessageItem {
     pub sent_ms: u64,
     /// The text (after edits); empty when deleted or expired.
     pub text: String,
-    pub reply_to: Option<(MessageId, String)>,
+    /// The message this one answers, as this device has it now.
+    pub reply_to: Option<ReplyTo>,
     pub preview: Option<Preview>,
     pub edited: bool,
     /// Deleted for everyone, or expired (disappearing).

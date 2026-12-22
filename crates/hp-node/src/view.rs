@@ -6,7 +6,7 @@ use hp_store::StoreError;
 use hp_wire::consts::EDIT_WINDOW;
 use hp_wire::session::{ctype, Content, ContentObject};
 
-use crate::api::{Delivery, MessageId, MessageItem, Preview};
+use crate::api::{Delivery, MessageId, MessageItem, Preview, Quote, ReplyTo, QUOTE_MAX};
 
 /// Content types shown as messages in a conversation; the others act on messages or the contact.
 pub fn is_shown(ct: u8) -> bool {
@@ -119,13 +119,7 @@ fn apply_edit(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], editor: &
     let Ok(orig) = ContentObject::decode(&t.body) else { return Ok(Some(false)) };
     let payload = match Content::parse(&orig) {
         Ok(Content::Text(_)) => text.as_bytes().to_vec(),
-        Ok(Content::Reply { target: rt, excerpt, .. }) => {
-            let mut p = rt.to_vec();
-            p.push(excerpt.len() as u8);
-            p.extend_from_slice(excerpt.as_bytes());
-            p.extend_from_slice(text.as_bytes());
-            p
-        }
+        Ok(Content::Reply { target: rt, .. }) => [&rt[..], text.as_bytes()].concat(),
         Ok(Content::TextPreview { url, title, description, .. }) => encode_preview(text, &Preview { url, title, description }),
         _ => return Ok(Some(false)),
     };
@@ -197,6 +191,9 @@ pub fn arrive(tx: &Transaction<'_>, a: &Arrival<'_>) -> Result<Vec<Effect>, Stor
     tx.execute("UPDATE message SET graph_pos = ?1 WHERE conv_id = ?2 AND message_id = ?3", params![a.graph_pos, &a.conv[..], &a.id[..]])?;
     match c {
         Content::Text(_) | Content::Reply { .. } | Content::TextPreview { .. } => {
+            if let Content::Reply { target, .. } = &c {
+                tx.execute("UPDATE message SET reply_to = ?1 WHERE conv_id = ?2 AND message_id = ?3", params![&target[..], &a.conv[..], &a.id[..]])?;
+            }
             // disappearing timer of the conversation: the sender counts from sending, a receiver
             // from reading (HLD §6.5)
             let timer: Option<i64> = tx.query_row("SELECT disappearing_s FROM conversation WHERE conv_id = ?1", [&a.conv[..]], |r| r.get(0)).optional()?.flatten();
@@ -676,6 +673,57 @@ pub fn shown_for(conn: &hp_store::sql::Connection, conv: &[u8; 16], target: &[u8
     Ok(it.collect::<Result<Vec<_>, _>>()?.into_iter().filter_map(|v| v.as_slice().try_into().ok()).collect())
 }
 
+/// The quote of message `id` as this device has it now. Its text is read here and nowhere else, so
+/// none is left in a quote once it is gone from the message.
+fn quote(conn: &hp_store::sql::Connection, conv: &[u8; 16], id: &[u8; 8], own: &[u8; 32]) -> Result<Quote, StoreError> {
+    type R = (Vec<u8>, Vec<u8>, bool, i64, bool);
+    let r: Option<R> = conn
+        .query_row("SELECT sender_account_id, body, edited != 0, deleted, stand_in_for IS NOT NULL FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &id[..]], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()?;
+    let Some((sender, body, edited, deleted, stand_in)) = r else { return Ok(Quote::Unavailable) };
+    if deleted != 0 {
+        return Ok(Quote::Deleted);
+    }
+    let text = match ContentObject::decode(&body).ok().map(|o| Content::parse(&o)) {
+        Some(Ok(Content::Text(text) | Content::Reply { text, .. } | Content::TextPreview { text, .. })) => text,
+        Some(Ok(Content::Edit { text, .. })) if stand_in => text,
+        // no message that is shown
+        _ => return Ok(Quote::Unavailable),
+    };
+    let end = text.char_indices().map(|(i, c)| i + c.len_utf8()).take_while(|e| *e <= QUOTE_MAX).last().unwrap_or(0);
+    Ok(Quote::Text { from_me: sender == own[..], text: text[..end].to_string(), edited: edited || stand_in })
+}
+
+/// The replies whose quote may be another one after the changes `fx`: the app gets their items again,
+/// so a deleted, expired or edited text leaves the quotes it shows as well.
+pub fn quotes_of(tx: &Transaction<'_>, fx: &[Effect]) -> Result<Vec<Effect>, StoreError> {
+    let mut told: std::collections::BTreeSet<([u8; 16], [u8; 8])> = std::collections::BTreeSet::new();
+    let mut changed = std::collections::BTreeSet::new();
+    for f in fx {
+        if let Effect::New { conv, id, .. } | Effect::Changed { conv, id } | Effect::Removed { conv, id } = f {
+            told.insert((*conv, *id));
+            changed.insert((*conv, *id));
+        }
+    }
+    let mut out = Vec::new();
+    for (conv, id) in changed {
+        // a reply names the message itself, not an edit shown in its place
+        let mut st = tx.prepare_cached(
+            "SELECT message_id FROM message WHERE conv_id = ?1 AND deleted = 0 AND reply_to IN (?2, (SELECT edit_of FROM message WHERE conv_id = ?1 AND message_id = ?2))",
+        )?;
+        for r in st.query_map(params![&conv[..], &id[..]], |r| r.get::<_, Vec<u8>>(0))?.collect::<Result<Vec<_>, _>>()? {
+            if let Ok(r) = <[u8; 8]>::try_from(r.as_slice())
+                && told.insert((conv, r))
+            {
+                out.push(Effect::Changed { conv, id: r });
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Renders one row (`None` if it is not a shown message).
 pub fn item(conn: &hp_store::sql::Connection, conv: &[u8; 16], id: &[u8; 8], own: &[u8; 32]) -> Result<Option<MessageItem>, StoreError> {
     type R = (Vec<u8>, i64, i64, Vec<u8>, i64, i64, Option<i64>, Option<Vec<u8>>);
@@ -717,11 +765,11 @@ pub fn item(conn: &hp_store::sql::Connection, conv: &[u8; 16], id: &[u8; 8], own
     {
         match Content::parse(&o) {
             Ok(Content::Text(t)) => item.text = t,
-            Ok(Content::Reply { target, excerpt, text }) => {
+            Ok(Content::Reply { target, text }) => {
                 item.text = text;
                 // of a message this device lacks: to the edit shown in its place, if there is one
-                let to = shown_for(conn, conv, &target)?.pop();
-                item.reply_to = Some((MessageId(to.unwrap_or(target)), excerpt));
+                let id = shown_for(conn, conv, &target)?.pop().unwrap_or(target);
+                item.reply_to = Some(ReplyTo { id: MessageId(id), quote: quote(conn, conv, &id, own)? });
             }
             Ok(Content::TextPreview { text, url, title, description }) => {
                 item.text = text;
@@ -1038,7 +1086,7 @@ mod tests {
     }
 
     fn reply(target: u8, text: &str) -> Vec<u8> {
-        [&[target; 8][..], &[3], b"old", text.as_bytes()].concat()
+        [&[target; 8][..], text.as_bytes()].concat()
     }
 
     fn rendered(d: &Db, id: u8) -> MessageItem {
@@ -1058,21 +1106,133 @@ mod tests {
         assert!(fx.contains(&Effect::Changed { conv: CONV, id: [2; 8] }), "the app is told of what it shows: {fx:?}");
         assert_eq!(rendered(&d, 2).reactions, vec![("+".to_string(), 2, true)]);
         arrive_msg(&mut d, 12, BOB, obj(ctype::REPLY, T0 + 3_000, reply(1, "a reply")), 4);
-        assert_eq!(rendered(&d, 12).reply_to.map(|r| r.0 .0), Some([2; 8]), "a reply leads to what is shown");
+        assert_eq!(rendered(&d, 12).reply_to.map(|r| r.id.0), Some([2; 8]), "a reply leads to what is shown");
         // taken back
         arrive_msg(&mut d, 13, BOB, obj(ctype::REACTION, T0 + 4_000, react(1, false, "+")), 5);
         assert_eq!(rendered(&d, 2).reactions, vec![("+".to_string(), 1, true)]);
         // a later edit is shown instead
         arrive_msg(&mut d, 3, BOB, obj(ctype::EDIT, T0 + 5_000, edit(1, "edited again")), 6);
         assert_eq!(rendered(&d, 3).reactions, vec![("+".to_string(), 1, true)]);
-        assert_eq!(rendered(&d, 12).reply_to.map(|r| r.0 .0), Some([3; 8]));
+        assert_eq!(rendered(&d, 12).reply_to.map(|r| r.id.0), Some([3; 8]));
         assert_eq!((real_target(d.store.conn(), &CONV, &[3; 8]).unwrap(), real_target(d.store.conn(), &CONV, &[12; 8]).unwrap()), ([1; 8], [12; 8]), "what a command on it names");
         // the message itself
         arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"old".to_vec()), 0);
         let i = rendered(&d, 1);
         assert_eq!((i.text.as_str(), i.reactions), ("edited again", vec![("+".to_string(), 1, true)]));
-        assert_eq!(rendered(&d, 12).reply_to.map(|r| r.0 .0), Some([1; 8]));
+        assert_eq!(rendered(&d, 12).reply_to.map(|r| r.id.0), Some([1; 8]));
         assert_eq!(real_target(d.store.conn(), &CONV, &[1; 8]).unwrap(), [1; 8]);
+    }
+
+    fn quoted(d: &Db, id: u8) -> Quote {
+        rendered(d, id).reply_to.expect("a reply").quote
+    }
+
+    fn says(from_me: bool, text: &str, edited: bool) -> Quote {
+        Quote::Text { from_me, text: text.into(), edited }
+    }
+
+    /// A quote is this device's own copy of the message as it is now: absent, there, edited, deleted.
+    /// The app gets the reply again at each change, so the quote it shows changes too.
+    #[test]
+    fn a_quote_is_what_this_device_has_of_the_message_now() {
+        let mut d = db("quote");
+        // the reply comes first
+        arrive_msg(&mut d, 5, BOB, obj(ctype::REPLY, T0 + 5_000, reply(1, "an answer")), 5);
+        assert_eq!(rendered(&d, 5).reply_to, Some(ReplyTo { id: MessageId([1; 8]), quote: Quote::Unavailable }));
+        let after = |d: &mut Db, fx: Vec<Effect>| -> Vec<u8> {
+            let mut out = Vec::new();
+            d.store.transaction(|tx, _| { out = quotes_of(tx, &fx)?; Ok(()) }).unwrap();
+            out.iter().map(|f| if let Effect::Changed { conv: CONV, id } = f { id[0] } else { panic!("{f:?}") }).collect()
+        };
+        let fx = arrive_msg(&mut d, 1, ALICE, obj(ctype::TEXT, T0, b"the question".to_vec()), 1);
+        assert_eq!((after(&mut d, fx), quoted(&d, 5)), (vec![5], says(true, "the question", false)), "it came");
+        let fx = arrive_msg(&mut d, 2, ALICE, obj(ctype::EDIT, T0 + 1_000, edit(1, "another one")), 2);
+        assert_eq!((after(&mut d, fx), quoted(&d, 5)), (vec![5], says(true, "another one", true)), "edited");
+        // a reply to the reply, and one to it all
+        arrive_msg(&mut d, 6, ALICE, obj(ctype::REPLY, T0 + 6_000, reply(5, "and so on")), 6);
+        assert_eq!(quoted(&d, 6), says(false, "an answer", false), "its text, not what it quotes");
+        let fx = arrive_msg(&mut d, 3, ALICE, obj(ctype::DELETE, T0 + 7_000, vec![1; 8]), 7);
+        assert_eq!((after(&mut d, fx), quoted(&d, 5)), (vec![5], Quote::Deleted), "deleted");
+        assert!(after(&mut d, vec![Effect::Changed { conv: CONV, id: [9; 8] }, Effect::Changed { conv: [1; 16], id: [1; 8] }]).is_empty(), "nothing answers that one, nor in another chat");
+        // expired
+        d.store.conn().execute("UPDATE message SET expires_ms = 1 WHERE message_id = ?1", [&[5u8; 8][..]]).unwrap();
+        let mut fx = Vec::new();
+        d.store.transaction(|tx, _| { fx = expire(tx, T0)?; Ok(()) }).unwrap();
+        assert_eq!((after(&mut d, fx), quoted(&d, 6)), (vec![6], Quote::Deleted), "expired");
+        // an edit shown in the place of a message that is not here
+        arrive_msg(&mut d, 21, BOB, obj(ctype::REPLY, T0 + 8_000, reply(20, "to a missing one")), 21);
+        let fx = arrive_msg(&mut d, 22, ALICE, obj(ctype::EDIT, T0 + 9_000, edit(20, "its edit")), 22);
+        assert_eq!((after(&mut d, fx), quoted(&d, 21)), (vec![21], says(true, "its edit", true)));
+        // what is not shown is not quoted
+        arrive_msg(&mut d, 24, ALICE, obj(ctype::REACTION, T0 + 9_500, react(5, true, "+")), 23);
+        arrive_msg(&mut d, 23, BOB, obj(ctype::REPLY, T0 + 10_000, reply(24, "to a reaction")), 24);
+        assert_eq!(quoted(&d, 23), Quote::Unavailable);
+    }
+
+    /// A quote is cut at a character's end.
+    #[test]
+    fn a_long_quote_is_cut_between_characters() {
+        for (text, want) in [("x".repeat(64), 64), ("x".repeat(65), 64), ("é".repeat(40), 64), (format!("x{}", "é".repeat(40)), 63), ("€".repeat(30), 63)] {
+            let mut d = db(&format!("quote-cut-{want}-{}", text.len()));
+            arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, text.clone().into_bytes()), 1);
+            arrive_msg(&mut d, 2, ALICE, obj(ctype::REPLY, T0 + 1, reply(1, "r")), 2);
+            assert_eq!(quoted(&d, 2), says(false, &text[..want], false));
+        }
+    }
+
+    /// The owner's rule: a deleted message leaves nothing in a reply, on any device. Alice's two
+    /// devices and Bob's take the same messages, in two orders; both answer Alice's message. After an
+    /// edit the first text is in no store, and after the delete, or the expiry, neither text is.
+    #[test]
+    fn a_deleted_message_leaves_nothing_in_a_reply_on_any_device() {
+        let msgs = || -> Vec<(u8, [u8; 32], Vec<u8>)> {
+            vec![
+                (1, ALICE, obj(ctype::TEXT, T0, b"first secret".to_vec())),
+                (2, BOB, obj(ctype::REPLY, T0 + 1, reply(1, "Bob answers"))),
+                (3, ALICE, obj(ctype::REPLY, T0 + 2, reply(1, "Alice answers"))),
+                (4, ALICE, obj(ctype::EDIT, T0 + 3, edit(1, "second secret"))),
+                (5, BOB, obj(ctype::REPLY, T0 + 4, reply(1, "Bob again"))),
+            ]
+        };
+        for (_, _, b) in msgs().iter().filter(|m| ContentObject::decode(&m.2).unwrap().ctype == ctype::REPLY) {
+            assert!(!b.windows(6).any(|w| w == b"secret"), "a reply on the wire");
+        }
+        for (device, order) in [("e", [0usize, 1, 2, 3, 4]), ("n", [4, 3, 2, 1, 0]), ("b", [1, 0, 4, 2, 3])] {
+            for expires in [false, true] {
+                let mut d = db(&format!("quote-gone-{device}-{expires}"));
+                for k in order {
+                    let (id, s, body) = msgs().swap_remove(k);
+                    arrive_msg(&mut d, id, s, body, k as i64);
+                }
+                assert!(found_in(d.store.conn(), "first secret").is_empty(), "{device}: the text before the edit");
+                assert!(!found_in(d.store.conn(), "second secret").is_empty(), "control");
+                assert_eq!((quoted(&d, 2), quoted(&d, 5)), (says(true, "second secret", true), says(true, "second secret", true)));
+                if expires {
+                    d.store.conn().execute("UPDATE message SET expires_ms = 1 WHERE message_id = ?1", [&[1u8; 8][..]]).unwrap();
+                    d.store.transaction(|tx, _| expire(tx, T0).map(|_| ())).unwrap();
+                } else {
+                    arrive_msg(&mut d, 6, ALICE, obj(ctype::DELETE, T0 + 5, vec![1; 8]), 6);
+                }
+                assert_eq!(found_in(d.store.conn(), "secret"), Vec::<String>::new(), "{device}, expired: {expires}");
+                for r in [2, 3, 5] {
+                    assert_eq!(quoted(&d, r), Quote::Deleted);
+                    assert!(rendered(&d, r).text.contains("answers") || rendered(&d, r).text.contains("again"), "the reply itself stays");
+                }
+            }
+        }
+    }
+
+    /// An edited reply still answers the same message, and has no text of it either.
+    #[test]
+    fn an_edited_reply_answers_the_same_message() {
+        let mut d = db("quote-edit-reply");
+        arrive_msg(&mut d, 1, ALICE, obj(ctype::TEXT, T0, b"question".to_vec()), 1);
+        arrive_msg(&mut d, 2, BOB, obj(ctype::REPLY, T0 + 1, reply(1, "yes")), 2);
+        arrive_msg(&mut d, 3, BOB, obj(ctype::EDIT, T0 + 2, edit(2, "no")), 3);
+        let i = rendered(&d, 2);
+        assert_eq!((i.text.as_str(), i.edited, i.reply_to), ("no", true, Some(ReplyTo { id: MessageId([1; 8]), quote: says(true, "question", false) })));
+        let body: Vec<u8> = d.store.conn().query_row("SELECT body FROM message WHERE message_id = ?1", [&[2u8; 8][..]], |r| r.get(0)).unwrap();
+        assert_eq!(ContentObject::decode(&body).unwrap().payload, reply(1, "no"));
     }
 
     /// An edit shown in a message's place that expires takes the message's reactions with it.

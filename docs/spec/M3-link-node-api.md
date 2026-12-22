@@ -510,7 +510,7 @@ Objects larger than a single bundle use content chunks (M1b §6.6), as for long 
 | Feature | Content type | Sender | Receiver | Test (§10.4) |
 |---|---|---|---|---|
 | Text | `0x01` | `SendText` | shown; Delivered receipt queued | covered by the chat runs |
-| Reply | `0x02` | `SendText { reply_to }`: target id, excerpt of the first 64 B at a character boundary | rendered with the excerpt even if the target is absent | reply to an absent target renders its excerpt |
+| Reply | `0x02` | `SendText { reply_to }`: the target's id and the reply's text, no text of the target (M1b §9.2, 2026-12-22) | rendered with a quote of the own copy as it is now: at most `QUOTE_MAX` (64 B, cut at a character's end); "deleted" or "not available" without text. When the target comes, changes, is deleted or expires, the reply is sent to the app again (`MessageChanged`) | a reply to an absent, present, edited, deleted and expired target; no byte of the target in the reply's object; no text of a deleted message in any store |
 | Reaction | `0x03` | `React { target, emoji, add }` | one per (account, emoji, target); the latest in graph order wins; `remove` clears it | add, re-add, remove, and concurrent add/remove from both sides converge |
 | Edit | `0x04` | `Edit { target, text }`; refused locally if the target is not ours or is older than 24 h, and `Invalid` for empty text (z1, 2026-12-16) | accepted iff same sender account and `edit.sent_ms − target.sent_ms ≤ 24 h`; body replaced, `edited = 1`, the old body not kept, nor the text of an edit replaced by a later one or not accepted (M5a §4.5, 2026-12-22); **an edit before its target** is held in `pending_edit` (max 1 000 per conversation, 30 d) and applied when the target arrives | edit arriving before its target; edit after 24 h rejected; edit by the other account rejected; the old body is absent from the DB file |
 | Delete for everyone | `0x05` | `Delete { target }`; own messages only | accepted iff the deleter's account is the target's sender (admins: M5); the body is removed and `deleted = 1` (a marker), and the texts of the message's edits go with it, as they do when it expires (M5a §4.5, 2026-12-22); held like an edit if the target is missing; the UI's first-use notice belongs to the UI | **delete by a non-sender non-admin rejected**; delete before its target; the body is gone from the DB |
@@ -558,7 +558,7 @@ The link observer sees an ordinary 1 252 B datagram.
 ### 7.1 Shape
 
 ```rust
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;   // 2: MessageItem.reply_to is ReplyTo { id, quote } (2026-12-22)
 pub fn start(config: Config, platform: Platform) -> Result<(CommandSender, EventReceiver), StartError>;
 pub struct CommandSender(..);   // Clone; send(Command) -> CommandId (u64); non-blocking
 pub struct EventReceiver(..);   // try_recv(); recv().await; blocking_recv()

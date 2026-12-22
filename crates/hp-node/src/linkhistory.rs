@@ -491,14 +491,15 @@ impl Importer {
                 HistoryItem::Message(h) => {
                     let Some(peer) = self.peer(tx, &h.conv_id)? else { continue };
                     let Ok(obj) = ContentObject::decode(&h.body.0) else { return Err(StoreError::Corrupt("history message body")) };
-                    let edits: Option<[u8; 8]> = match (obj.ctype == ctype::EDIT).then(|| Content::parse(&obj)) {
-                        Some(Ok(Content::Edit { target, .. })) => Some(target),
-                        _ => None,
+                    let (edits, replies): (Option<[u8; 8]>, Option<[u8; 8]>) = match matches!(obj.ctype, ctype::EDIT | ctype::REPLY).then(|| Content::parse(&obj)) {
+                        Some(Ok(Content::Edit { target, .. })) => (Some(target), None),
+                        Some(Ok(Content::Reply { target, .. })) => (None, Some(target)),
+                        _ => (None, None),
                     };
                     let n = tx
                         .prepare_cached(
-                            "INSERT OR IGNORE INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, expires_ms, edited, deleted, read_ms, delivery, graph_pos, edit_of) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                            "INSERT OR IGNORE INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, expires_ms, edited, deleted, read_ms, delivery, graph_pos, edit_of, reply_to) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                         )?
                         .execute(params![
                             &h.conv_id[..],
@@ -517,6 +518,7 @@ impl Importer {
                             i64::from(h.delivery),
                             h.graph_pos as i64,
                             edits.as_ref().map(|t| &t[..]),
+                            replies.as_ref().map(|t| &t[..]),
                         ])?;
                     if n == 0 {
                         continue; // N has it already: its own state wins
