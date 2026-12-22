@@ -1801,7 +1801,10 @@ fn a_pull_takes_no_more_than_the_peers_bucket_and_the_rest_outlives_the_link() {
 #[test]
 fn an_own_bundle_handed_over_whole_stays_until_its_recipient_has_it() {
     let mut rng = TestRng::seeded(82);
-    let (mut a, mut c, mut d) = (node(1, vec![]), node(3, vec![]), node(4, vec![]));
+    // off in production: it shows a neighbour who wrote the bundle
+    let mut a = Router::new(params().with_own_stays(true), T0);
+    a.step(Input::SetSources { own: TagSource { tag_key: key(1), device_id: [1; 16] }, duties: vec![] }, T0, &mut rng);
+    let (mut c, mut d) = (node(3, vec![]), node(4, vec![]));
     let x = bundle([dev_tag(4, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 5, 8, 2, T0);
     let id = *x.bundle_id();
     a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);

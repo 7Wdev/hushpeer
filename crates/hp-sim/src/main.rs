@@ -209,9 +209,9 @@ fn main() {
     let g_token = !args.iter().any(|a| a == "--no-f3");
     let deferred = !args.iter().any(|a| a == "--no-deferred-delete");
     let dd_down = args.iter().any(|a| a == "--dd-restore-on-down");
-    // M5a is production; the switches show the rules without it
+    // the paced pull is production, the switch shows the rule without it; own bundles that stay are off
     let paced = !args.iter().any(|a| a == "--no-pull-paced");
-    let own_stays = !args.iter().any(|a| a == "--no-own-stays");
+    let own_stays = args.iter().any(|a| a == "--own-stays");
     let d_devonly = args.iter().any(|a| a == "--focus-dev-only");
     let d_norevisit = !args.iter().any(|a| a == "--allow-revisit");
     let sat_guard: Option<u32> = arg(&args, "--sat-guard").and_then(|s| s.parse().ok());

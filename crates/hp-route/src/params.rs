@@ -102,7 +102,8 @@ pub struct RouteParams {
     /// have no limit). The rest stay queued here, unmarked, so a link that ends takes nothing
     /// with it that never left.
     pub(crate) m5_pull_paced: bool,
-    /// M5a: an own Message bundle stays with its sender when L or F hands its last copies over,
+    /// M5a, **off: it shows a neighbour who wrote a bundle** (orch, issue #1, 7970121457; HLD §9),
+    /// since no relay does this. An own Message bundle stays with its sender when L or F hands its last copies over,
     /// with 0 copies: it goes on only straight to its recipient (D, D′), until it is
     /// acknowledged or expires. When the link ends before the peer confirmed the handover, the
     /// sender has one copy again, to hand over once more (not all: that is `m4_dd_restore_on_down`
@@ -183,7 +184,7 @@ impl RouteParams {
             m4_dd_restore_on_down: false,
             m4_announce_full: true,
             m5_pull_paced: true,
-            m5_own_stays: true,
+            m5_own_stays: false,
             m3_f: true,
             // (h) off for M3 (orchestrator): on LAN links it broke relaying through a node that had
             // been paused (two_nodes::a_paused_relay_carries_only_its_own_traffic). M4 item.
@@ -240,7 +241,7 @@ impl RouteParams {
         self.m4_dd_restore_on_down = on;
         self
     }
-    /// Simulator only: own bundles leave their sender with L and F (before/after comparison).
+    /// Simulator only: own bundles stay with their sender after L and F (before/after comparison).
     #[cfg(feature = "sim")]
     pub fn with_own_stays(mut self, on: bool) -> Self {
         self.m5_own_stays = on;
@@ -398,6 +399,6 @@ mod tests {
         assert!(!p.m4_dd_restore_on_down, "M4: a link drop counts a handover as delivered");
         assert!(p.m4_announce_full, "M4: a paused node announces no free store");
         assert!(p.m5_pull_paced, "M5a: a pull takes no more than the peer's bucket has room for");
-        assert!(p.m5_own_stays, "M5a: an own bundle stays with its sender after L and F");
+        assert!(!p.m5_own_stays, "M5a: off, it shows a neighbour who wrote a bundle (orch, issue #1, 7970121457)");
     }
 }
