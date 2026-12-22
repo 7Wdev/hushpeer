@@ -298,3 +298,64 @@ fn own_device_content_needs_the_device_in_the_own_manifest() {
     assert_eq!(msgs(&got), 0);
     assert!(!w.n.graphs.contains_key(&B));
 }
+
+/// The ids and times of the `Event::OwnRead`s.
+fn own_reads(ev: &[Event]) -> Vec<([u8; 16], [u8; 32], u64, usize)> {
+    ev.iter().filter_map(|e| if let Event::OwnRead { device, conv, at_ms, ids } = e { Some((*device, *conv, *at_ms, ids.len())) } else { None }).collect()
+}
+
+fn read(ids: usize, parents: Vec<[u8; 8]>, sent_ms: u64) -> ContentObject {
+    let mut p = vec![ids as u8];
+    for k in 0..ids {
+        p.extend_from_slice(&[k as u8 + 1; 8]);
+    }
+    ContentObject { ctype: ctype::READ, sent_ms, parents, payload: p }
+}
+
+/// M5a §4.1: a `READ` for own devices only (receipts off) goes to them and to nobody else, enters
+/// no graph on either side, and so is never the parent of a later message, which would show the
+/// contact that something was kept from it. Inline and by pointer.
+#[test]
+fn a_read_for_own_devices_only_enters_no_graph() {
+    for n in [1, 50] {
+        let mut w = World::new();
+        let first = ContentObject { ctype: ctype::TEXT, sent_ms: 5, parents: vec![], payload: b"one".to_vec() };
+        let ev = w.e.send_content(&B, &first, 5, &mut w.re).unwrap();
+        w.to(N, &ev);
+        w.to(BD, &ev);
+        w.e.take_rows();
+        w.n.take_rows();
+        let heads = (w.e.graphs[&B].parents_for_new(), w.n.graphs[&B].parents_for_new());
+        let ev = w.e.send_own_read(&B, &read(n, vec![], 9), None, 10, &mut w.re).unwrap();
+        assert!(emits(&ev).iter().all(|(_, to)| to.is_none_or(|t| t == N)) && !emits(&ev).is_empty(), "to N alone");
+        let got = w.to(N, &ev);
+        assert_eq!((own_reads(&got), msgs(&got)), (vec![(E, B, 9, n)], 0));
+        assert_eq!((w.e.graphs[&B].parents_for_new(), w.n.graphs[&B].parents_for_new()), heads, "no later message names it");
+        for d in [&mut w.e, &mut w.n] {
+            assert!(!d.take_rows().iter().any(|r| matches!(r, hp_session::RowChange::Message { .. })), "nor is it a row, so no history copy or gap offer has it");
+        }
+    }
+}
+
+/// The receiver keeps out of the graph that one shape and no other: a `READ` with no parents, from
+/// an own device, as its own. A contact's `READ` is a message like any other, whatever its
+/// parents, and so is an own one that has parents (receipts on).
+#[test]
+fn only_an_own_devices_read_without_parents_skips_the_graph() {
+    let mut w = World::new();
+    let out = w.b.setup(&known(&w.e), None, 0, &mut w.rb).unwrap();
+    w.to(E, &out);
+    let ev = w.b.send_content(&A, &read(1, vec![], 9), 10, &mut w.rb).unwrap();
+    let got = w.to(E, &ev);
+    assert_eq!((own_reads(&got).len(), msgs(&got)), (0, 1), "a contact's");
+    let ev = w.e.send_content(&B, &read(1, vec![[7; 8]], 9), 10, &mut w.re).unwrap();
+    let got = w.to(N, &ev);
+    assert_eq!((own_reads(&got).len(), msgs(&got)), (0, 1), "an own one with parents");
+    // another type without parents
+    let ev = w.e.send_content(&B, &ContentObject { ctype: ctype::TEXT, sent_ms: 5, parents: vec![], payload: b"one".to_vec() }, 5, &mut w.re).unwrap();
+    assert_eq!(msgs(&w.to(N, &ev)), 1);
+    // what `send_own_read` takes
+    for (c, conv) in [(read(1, vec![[7; 8]], 9), B), (read(1, vec![], 9), A), (ContentObject { ctype: ctype::DELIVERED, sent_ms: 9, parents: vec![], payload: vec![1, 1, 1, 1, 1, 1, 1, 1, 1] }, B)] {
+        assert_eq!(w.e.send_own_read(&conv, &c, None, 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+    }
+}

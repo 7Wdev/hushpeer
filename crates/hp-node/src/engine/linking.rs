@@ -514,7 +514,7 @@ impl Engine {
         live.publish_manifest(now, &mut *self.plat.rng);
         if let Ok(r) = hp_wire::PrekeyRecord::decode(prekey) {
             let own = live.account.account_id;
-            live.id_missed.retain(|(a, d, _)| a != &own || d != &r.device_id);
+            live.id_missed.retain(|(a, d, ..)| a != &own || d != &r.device_id);
         }
         live.dirty = true;
         // the new device is an own device now: hp-net's list of devices has it (6b's repair)
@@ -1276,7 +1276,7 @@ mod revoke_race_tests {
         // E has a session with neither: the third device missed the new manifest, the new one
         // got it with its link
         let marks = crate::forward::identity_due(x.eng.live.as_ref().unwrap().store.conn(), &|_, _| true).unwrap();
-        assert_eq!(marks, vec![(x.own, r, hp_wire::session::ctype::MANIFEST), (x.own, r, hp_wire::session::ctype::PREKEY)]);
+        assert_eq!(marks, vec![(x.own, r, hp_wire::session::ctype::MANIFEST, 0), (x.own, r, hp_wire::session::ctype::PREKEY, 0)]);
         let linked = x.manifest();
         x.signed();
         x.ticks();

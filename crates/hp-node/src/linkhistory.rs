@@ -633,6 +633,17 @@ impl Importer {
             // applied if the target reached N live; else shown in its place, as E shows it
             fx.extend(if live(tx, &conv, &target)?.is_some() { view::apply_held(tx, &conv, &target)? } else { view::show_held(tx, &conv, &target)? });
         }
+        // what own devices read, and the contact's receipts, kept for messages that the copy brought
+        // (§4.1): the ones kept outside any row, so not among those below
+        let kept: Vec<(Vec<u8>, Vec<u8>)> = {
+            let mut st = tx.prepare("SELECT DISTINCT p.conv_id, p.target FROM pending_receipt p JOIN message m ON m.conv_id = p.conv_id AND m.message_id = p.target")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        };
+        for (conv, id) in kept {
+            if let (Some(conv), Some(id)) = (arr::<16>(&conv), arr::<8>(&id)) {
+                fx.extend(view::apply_kept_receipts(tx, &conv, &f.own_account, &id, f.read_receipts, u64::MAX)?);
+            }
+        }
         // receipts N got live (not copied), which may have come before their message (a5)
         // conversation, id, sender, body
         type Receipt = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);

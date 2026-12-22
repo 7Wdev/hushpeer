@@ -467,6 +467,8 @@ struct Live {
     /// and those served in it and not yet committed.
     id_missed: Vec<crate::forward::Due>,
     id_sent: Vec<crate::forward::Due>,
+    /// §4.1: what own other devices read, told to own devices only. Applied by the next commit.
+    own_reads: Vec<crate::forward::Reads>,
     /// The offers of ids sent this iteration (M5a §4.5); the commit records them.
     offers_sent: Vec<crate::forward::Offer>,
     /// Gap requests to own devices that answer an offer, sent at the next step with a CSPRNG.
@@ -1048,6 +1050,7 @@ impl Engine {
             waits: Vec::new(),
             id_missed: Vec::new(),
             id_sent: Vec::new(),
+            own_reads: Vec::new(),
             offers_sent: Vec::new(),
             gaps_out: Vec::new(),
             sync_frames: Vec::new(),
@@ -2159,13 +2162,13 @@ impl Engine {
             Command::MarkRead { conv, up_to } => {
                 let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
                 let ids = live.mark_read(&conv.0, &up_to.0, now);
-                if live.read_receipts && !ids.is_empty() {
-                    for chunk in ids.chunks(50) {
-                        let mut p = vec![chunk.len() as u8];
-                        for i in chunk {
-                            p.extend_from_slice(i);
-                        }
+                // §4.1: to the own other devices always, to the contact only with receipts on
+                for chunk in ids.chunks(50) {
+                    let p = ids_payload(chunk);
+                    if live.read_receipts {
                         live.send_obj(&peer, ctype::READ, p, now, rng);
+                    } else {
+                        live.send_own_read(&peer, p, None, now, now, rng);
                     }
                 }
             }
@@ -2309,7 +2312,8 @@ impl Engine {
         let waits = std::mem::take(&mut live.waits);
         let id_sent = std::mem::take(&mut live.id_sent);
         let mut id_missed = std::mem::take(&mut live.id_missed);
-        id_missed.retain(|(a, d, _)| live.identity_goes_to(a, d));
+        id_missed.retain(|(a, d, ..)| live.identity_goes_to(a, d));
+        let own_reads = std::mem::take(&mut live.own_reads);
         let offers_sent = std::mem::take(&mut live.offers_sent);
         // released only once the commit has stored the session state they were sealed with
         let sync_frames = std::mem::take(&mut live.sync_frames);
@@ -2336,7 +2340,6 @@ impl Engine {
             for a in &arrivals {
                 let v = view::Arrival { conv: a.conv, id: a.id, sender: a.sender, own_account: own, content: &a.content, graph_pos: a.graph_pos, now_ms: now, read_receipts: rr };
                 fx.extend(view::arrive(tx, &v)?);
-                view::late_timer(tx, &v, &own_device)?;
             }
             for (c, ids) in &repos {
                 let mut moved = 0;
@@ -2346,6 +2349,14 @@ impl Engine {
                 if moved > 0 {
                     trace(format_args!("graph positions: {moved} of {} from index {} rewritten", ids.len(), ids.first().map(|x| x.0).unwrap_or(-1)));
                 }
+            }
+            // by the graph's order, so after its positions are written
+            for a in &arrivals {
+                let v = view::Arrival { conv: a.conv, id: a.id, sender: a.sender, own_account: own, content: &a.content, graph_pos: a.graph_pos, now_ms: now, read_receipts: rr };
+                fx.extend(view::settle(tx, &v, &own_device)?);
+            }
+            for (peer, at, ids) in &own_reads {
+                fx.extend(view::read_elsewhere(tx, &conv_of(peer), &own, ids, *at, now)?);
             }
             for (row, b, _) in &built {
                 // a row deleted while its bundle was built (its device was dropped) stays gone,
@@ -3139,6 +3150,15 @@ fn own_sender_current(store: &Store, account: &Account, from: Option<[u8; 16]>) 
     account::load_manifest(store, &account.account_id).ok().flatten().is_some_and(|(m, _)| m.devices.iter().any(|x| x.device_id == d))
 }
 
+/// The payload of a receipt: `n ‖ ids`.
+fn ids_payload(ids: &[[u8; 8]]) -> Vec<u8> {
+    let mut p = vec![ids.len() as u8];
+    for i in ids {
+        p.extend_from_slice(i);
+    }
+    p
+}
+
 /// Whether an own manifest sent straight to this device may be applied (M1a §5.3 still decides
 /// whether it is newer): from a current own device, and still listing this device. A manifest
 /// that drops this device is the account beacon watch's to report (§3.6), never applied here.
@@ -3614,6 +3634,20 @@ impl Live {
         self.emit_rows(peer, evs, now)
     }
 
+    /// §4.1: a `READ` (`p`, its ids) of what was read here at `at`, to own other devices only: all of
+    /// them, or `only` one. In no graph and no conversation row (`Device::send_own_read`). Whether
+    /// anything went to `only`.
+    fn send_own_read(&mut self, peer: &[u8; 32], p: Vec<u8>, only: Option<[u8; 16]>, at: u64, now: u64, rng: &mut dyn CryptoRng) -> bool {
+        let c = ContentObject { ctype: ctype::READ, sent_ms: at, parents: Vec::new(), payload: p };
+        let Ok(evs) = self.dev.send_own_read(peer, &c, only, now, rng) else { return false };
+        if only.is_none() {
+            self.id_missed.extend(crate::forward::read_missed(&evs, at));
+        }
+        let went = evs.iter().any(|e| matches!(e, SEv::Emit { to: Some(_), .. }));
+        self.emit_rows(peer, evs, now);
+        went
+    }
+
     /// The session's events of a send to `peer`: its envelopes become outbox rows of this
     /// iteration, its message an arrival.
     fn emit_rows(&mut self, peer: &[u8; 32], evs: Vec<SEv>, now: u64) -> Option<[u8; 8]> {
@@ -3845,6 +3879,12 @@ impl Live {
                         self.identity.push(op);
                     }
                 }
+                SEv::OwnRead { device, conv, at_ms, ids } => {
+                    if own_sender_current(&self.store, &self.account, Some(device)) {
+                        self.own_reads.push((conv, at_ms, ids));
+                        self.dirty = true;
+                    }
+                }
                 SEv::Offer { device, conv, ctype: ct, ids } => self.offer(device, conv, ct, &ids, now),
                 SEv::Ephemeral { account, content, .. } => {
                     if let Ok(o) = ContentObject::decode(&content)
@@ -3961,8 +4001,18 @@ impl Live {
     fn identity_step(&mut self, now: u64, rng: &mut dyn CryptoRng) {
         let Ok(due) = crate::forward::identity_due(self.store.conn(), &|a, d| self.dev.active_session(a, d).is_some()) else { return };
         for x in due {
-            let (acc, dev, what) = x;
+            let (acc, dev, what, since) = x;
             if self.id_sent.contains(&x) || !self.identity_goes_to(&acc, &dev) {
+                continue;
+            }
+            if what == ctype::READ {
+                // §4.1: what was read here since the device first missed one, each at its own time
+                let Ok(reads) = crate::forward::read_since(self.store.conn(), &acc, since) else { continue };
+                let all = reads.iter().all(|(peer, at, ids)| ids.chunks(50).all(|c| self.send_own_read(peer, ids_payload(c), Some(dev), *at, now, rng)));
+                if all {
+                    self.id_sent.push(x);
+                    self.dirty = true;
+                }
                 continue;
             }
             let objects: Vec<Vec<u8>> = match what {
@@ -9032,6 +9082,7 @@ mod no_session_tests {
                     match e {
                         SEv::Msg { conv, id, content, .. } => got.push((conv, id, d.graphs[&conv].nodes[&id].sender_device, ContentObject::decode(&content).unwrap())),
                         SEv::Control { ctype, payload, .. } => controls.push((ctype, payload.0.to_vec())),
+                        SEv::OwnRead { at_ms, ids, .. } => controls.push((ctype::READ, [&at_ms.to_be_bytes()[..], &ids.concat()].concat())),
                         _ => {}
                     }
                 }
@@ -9250,7 +9301,7 @@ mod no_session_tests {
         let nd = w.nd;
         let watch = [0x11u8; 8];
         w.live().store.conn().execute("INSERT INTO forward_watch (new_device, account_id, device_id, since_ms, manifest_msg) VALUES (?1, ?2, ?3, 1, ?4)", params![&nd[..], &B[..], &BD[..], &watch[..]]).unwrap();
-        w.live().id_missed.push((B, BD, ctype::MANIFEST));
+        w.live().id_missed.push((B, BD, ctype::MANIFEST, 0));
         w.commit();
         let W { eng, rng, .. } = &mut w;
         eng.live.as_mut().unwrap().forward_step(t, rng);
@@ -9289,12 +9340,12 @@ mod no_session_tests {
         hp_identity::account::block(&mut w.live().store, &B, 1, T0 + 5_000).unwrap();
         assert!(marks(&mut w, &BD).is_empty(), "blocked");
         w.live().dev.block(B);
-        w.live().id_missed.push((B, BD, ctype::ADDRESS_KEY_SET));
+        w.live().id_missed.push((B, BD, ctype::ADDRESS_KEY_SET, 0));
         w.commit();
         assert!(marks(&mut w, &BD).is_empty(), "blocked meanwhile");
         // an own device that is revoked
         let (own, nd) = (w.own, w.nd);
-        w.live().id_missed.push((own, nd, ctype::MANIFEST));
+        w.live().id_missed.push((own, nd, ctype::MANIFEST, 0));
         w.commit();
         assert_eq!(marks(&mut w, &nd).len(), 1, "control");
         forward::forget(&mut w.live().store, &own, &nd).unwrap();
@@ -9355,6 +9406,168 @@ mod no_session_tests {
         let now = w.t;
         hp_identity::account::block(&mut w.live().store, &B, 1, now).unwrap();
         assert!(w.waiting(&nd).is_empty() && w.waiting(&BD).is_empty(), "blocked");
+        w.end();
+    }
+
+    /// Messages of B's in E's store, unread: their ids are `[k; 8]`.
+    fn from_b(w: &mut W, ks: &[u8]) {
+        let c = super::conv_of(&B);
+        let s = &w.live().store;
+        s.conn().execute("INSERT OR IGNORE INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&c[..], &B[..]]).unwrap();
+        for k in ks {
+            let body = ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: vec![*k] }.encode().unwrap();
+            s.conn()
+                .execute(
+                    "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, ?6, 1, 0, 0)",
+                    params![&c[..], &[*k; 8][..], &B[..], &BD[..], T0 as i64, body],
+                )
+                .unwrap();
+        }
+    }
+
+    fn mark_read(w: &mut W, k: u8) {
+        let conv = crate::api::ConvId(super::conv_of(&B));
+        w.eng.input(super::EngineInput::Command(1, crate::api::Command::MarkRead { conv, up_to: crate::api::MessageId([k; 8]) }));
+        w.eng.commit_and_release();
+    }
+
+    /// The outbox rows for `acc`: (row, device, length).
+    fn rows_for(w: &mut W, acc: [u8; 32]) -> Vec<(i64, Option<Vec<u8>>, i64)> {
+        let mut st = w.live().store.conn().prepare("SELECT out_id, to_device, length(envelope) FROM outbox WHERE to_account = ?1 ORDER BY out_id").unwrap();
+        st.query_map([&acc[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|x| x.unwrap()).collect()
+    }
+
+    /// What B gets of a chat, step by step: the number and lengths of the envelopes each commit
+    /// leaves for it, and in the end every object it reads. E writes, B's message is read there or
+    /// not (`read`), and E writes again.
+    fn chat(name: &str, read: bool, receipts: bool, n_session: bool) -> (Vec<Vec<i64>>, Vec<Vec<u8>>, W) {
+        let mut w = W::new(name, 131);
+        w.live().read_receipts = receipts;
+        from_b(&mut w, &[0x51]);
+        if n_session {
+            let kn = w.known_n();
+            w.session_then_step(&kn);
+        }
+        let mut objects: Vec<Vec<u8>> = w.session_then_step(&b_known()).into_iter().map(|g| g.3.encode().unwrap()).collect();
+        w.live().store.conn().execute("DELETE FROM outbox", []).unwrap();
+        let mut steps = Vec::new();
+        let mut last = 0;
+        let mut step = |w: &mut W| {
+            let r = rows_for(w, B);
+            steps.push(r.iter().filter(|x| x.0 > last).map(|x| x.2).collect());
+            last = w.live().store.conn().query_row("SELECT max(out_id) FROM outbox", [], |r| r.get::<_, Option<i64>>(0)).unwrap().unwrap_or(last);
+        };
+        w.say(ctype::TEXT, b"one".to_vec());
+        w.commit();
+        step(&mut w);
+        if read {
+            mark_read(&mut w, 0x51);
+        } else {
+            w.commit();
+        }
+        step(&mut w);
+        w.say(ctype::TEXT, b"two".to_vec());
+        w.commit();
+        step(&mut w);
+        for _ in 0..3 {
+            let t = w.t;
+            w.eng.tick(t);
+            w.eng.commit_and_release();
+            step(&mut w);
+        }
+        let envs: Vec<Vec<u8>> = {
+            let mut st = w.live().store.conn().prepare("SELECT envelope FROM outbox WHERE to_account = ?1 ORDER BY out_id").unwrap();
+            st.query_map([&B[..]], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+        };
+        for env in envs {
+            w.tag += 1;
+            let (tag, t) = (w.tag, w.t);
+            for e in w.dev_b.deliver(tag, &env, t, &mut w.rng) {
+                if let SEv::Msg { content, .. } = e {
+                    objects.push(content);
+                }
+            }
+        }
+        (steps, objects, w)
+    }
+
+    /// orch's condition: with receipts off, a contact cannot tell whether a message was read, nor
+    /// that something was kept from it. It gets the same number of envelopes, of the same lengths,
+    /// after the same steps, and byte for byte the same objects (so the same parents), whether the
+    /// user reads or not, and whether the own other device has a session or not.
+    #[test]
+    fn with_receipts_off_a_contact_gets_the_same_whether_its_message_is_read_or_not() {
+        for n_session in [true, false] {
+            let (s0, o0, w0) = chat("read-no", false, false, n_session);
+            let (s1, o1, mut w1) = chat("read-yes", true, false, n_session);
+            assert_eq!(s1, s0, "session with N: {n_session}: the envelopes after each step");
+            assert_eq!(o1, o0, "session with N: {n_session}: the objects");
+            assert!(o0.len() == 2 && s0[1].is_empty(), "control: two texts, and nothing at the step between");
+            let read: i64 = w1.live().store.conn().query_row("SELECT count(*) FROM message WHERE read_ms IS NOT NULL", [], |r| r.get(0)).unwrap();
+            assert_eq!(read, 1, "control: it was read");
+            // and with receipts on it does get one more
+            let (s2, o2, w2) = chat("read-on", true, true, n_session);
+            assert!(!s2[1].is_empty() && o2.len() == 3, "control");
+            for w in [w0, w1, w2] {
+                w.end();
+            }
+        }
+    }
+
+    /// What was read while receipts were off is never reported, not after they are turned on again,
+    /// and a `READ` with receipts on names only what was read since.
+    #[test]
+    fn what_was_read_with_receipts_off_is_never_reported() {
+        let mut w = W::new("read-toggle", 132);
+        from_b(&mut w, &[0x51, 0x52]);
+        let kn = w.known_n();
+        w.session_then_step(&kn);
+        w.session_then_step(&b_known());
+        w.live().store.conn().execute("UPDATE message SET graph_pos = 1 WHERE message_id = ?1", [&[0x52u8; 8][..]]).unwrap();
+        w.live().read_receipts = false;
+        mark_read(&mut w, 0x51);
+        w.live().read_receipts = true;
+        w.live().store.conn().execute("DELETE FROM outbox", []).unwrap();
+        mark_read(&mut w, 0x51);
+        assert!(rows_for(&mut w, B).is_empty(), "nothing new was read");
+        mark_read(&mut w, 0x52);
+        assert!(!rows_for(&mut w, B).is_empty(), "control");
+        let reads: Vec<Vec<u8>> = w.live().dev.graphs[&B].nodes.values().filter_map(|n| ContentObject::decode(&n.content).ok()).filter(|o| o.ctype == ctype::READ).map(|o| o.payload.clone()).collect();
+        assert_eq!(reads, vec![[&[1u8][..], &[0x52; 8]].concat()]);
+        w.end();
+    }
+
+    /// An own device without a session gets, once there is one, what was read here since the first
+    /// thing it missed, each at the time of its reading; over a restart too. Nothing if it missed
+    /// nothing.
+    #[test]
+    fn an_own_device_without_a_session_gets_the_read_state_later() {
+        let mut w = W::new("read-later", 133);
+        let nd = w.nd;
+        from_b(&mut w, &[0x51, 0x52, 0x53]);
+        w.live().read_receipts = false;
+        for (k, pos) in [(0x51u8, 1), (0x52, 2), (0x53, 3)] {
+            w.live().store.conn().execute("UPDATE message SET graph_pos = ?1 WHERE message_id = ?2", params![pos, &[k; 8][..]]).unwrap();
+        }
+        // read before anything was missed (it came with the link)
+        w.live().store.conn().execute("UPDATE message SET read_ms = 5 WHERE message_id = ?1", [&[0x51u8; 8][..]]).unwrap();
+        mark_read(&mut w, 0x52);
+        assert_eq!(marks(&mut w, &nd), vec![ctype::READ]);
+        assert!(w.waiting(&nd).is_empty() && marks(&mut w, &BD).is_empty(), "nothing in `forward_out`, nothing for the contact");
+        let first = w.eng.now();
+        // the engine's clock is that of its start
+        w.t += 60_000;
+        let mut w = w.restart();
+        w.live().read_receipts = false;
+        mark_read(&mut w, 0x53);
+        let second = w.eng.now();
+        assert!(second > first, "control");
+        let kn = w.known_n();
+        w.controls.clear();
+        w.session_then_step(&kn);
+        let got: Vec<Vec<u8>> = w.controls.iter().filter(|c| c.0 == ctype::READ).map(|c| c.1.clone()).collect();
+        assert_eq!(got, vec![[&first.to_be_bytes()[..], &[0x52; 8]].concat(), [&second.to_be_bytes()[..], &[0x53; 8]].concat()], "both, each at its time");
+        assert!(marks(&mut w, &nd).is_empty());
         w.end();
     }
 
@@ -9549,6 +9762,7 @@ mod own_copy_tests {
         let text = w.say(ctype::TEXT, b"hello".to_vec());
         let i = w.told(&text).expect("a text is announced");
         assert!(i.from_me && i.text == "hello" && !i.edited && !i.deleted);
+        assert_eq!(i.state, Some(crate::api::Delivery::Carried), "it has left the device that wrote it");
         // longer than one envelope: by a pointer and chunks, as a message forwarded to a chat is
         let long = "x".repeat(3_000);
         let fwd = w.say(ctype::TEXT, long.clone().into_bytes());
@@ -9593,6 +9807,37 @@ mod own_copy_tests {
         let s = &w.eng.live.as_ref().unwrap().store;
         let at: Vec<i64> = std::iter::once(&timed).chain(three.iter().map(|x| &x.0)).map(|i| s.conn().query_row("SELECT graph_pos FROM message WHERE message_id = ?1", [&i[..]], |r| r.get(0)).unwrap()).collect();
         assert!(at.is_sorted_by(|a, b| a < b), "{at:?}");
+        w.end();
+    }
+
+    /// N reads B's message with receipts off: it is read on E too, at that time, so a disappearing
+    /// one goes from E when it goes from N, and E never reports it to B, receipts on or not. Not
+    /// from a device that has left the manifest.
+    #[test]
+    fn what_n_read_is_read_on_e_and_never_reported() {
+        let mut w = W::new("own-reads", 126);
+        w.eng.live.as_ref().unwrap().store.conn().execute("UPDATE conversation SET disappearing_s = 3600", []).unwrap();
+        w.eng.live.as_mut().unwrap().read_receipts = false;
+        let at = w.t + 1_000;
+        let c = ContentObject { ctype: ctype::READ, sent_ms: at, parents: vec![], payload: [&[1u8][..], &BMSG].concat() };
+        let evs = w.dev_n.send_own_read(&B, &c, None, at, &mut w.rng).unwrap();
+        let envs: Vec<[u8; 408]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect();
+        w.at(at + 5_000);
+        w.events();
+        w.e_gets(&envs);
+        assert_eq!(w.told(&BMSG).expect("the app is told").expires_ms, Some(at + 3_600_000), "from the reading on N");
+        let nodes = w.eng.live.as_ref().unwrap().dev.graphs.get(&B).map_or(0, |g| g.nodes.values().filter(|n| ContentObject::decode(&n.content).is_ok_and(|o| o.ctype == ctype::READ)).count());
+        assert_eq!(nodes, 0, "no parent of a later message");
+        // E's user opens the chat, with receipts on by now
+        w.eng.live.as_mut().unwrap().read_receipts = true;
+        w.eng.input(super::EngineInput::Command(1, crate::api::Command::MarkRead { conv: crate::api::ConvId(conv_of(&B)), up_to: crate::api::MessageId(BMSG) }));
+        w.eng.commit_and_release();
+        let rows: i64 = w.eng.live.as_ref().unwrap().store.conn().query_row("SELECT (SELECT count(*) FROM outbox) + (SELECT count(*) FROM forward_out)", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "reported");
+        w.at(at + 3_600_000);
+        w.eng.live.as_mut().unwrap().dirty = true;
+        w.eng.commit_and_release();
+        assert!(w.found("from B").0.is_empty(), "gone from E when it goes from N");
         w.end();
     }
 
@@ -9728,6 +9973,12 @@ mod own_copy_tests {
         s.conn().execute("UPDATE manifest SET bytes = ?1 WHERE account_id = ?2", params![m.encode().unwrap(), &own[..]]).unwrap();
         w.say(ctype::DELETE, a.to_vec());
         w.say(ctype::TEXT, b"after it left".to_vec());
+        let c = ContentObject { ctype: ctype::READ, sent_ms: w.t, parents: vec![], payload: [&[1u8][..], &BMSG].concat() };
+        let evs = w.dev_n.send_own_read(&B, &c, None, w.t, &mut w.rng).unwrap();
+        let envs: Vec<[u8; 408]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect();
+        w.e_gets(&envs);
+        let read: Option<i64> = w.eng.live.as_ref().unwrap().store.conn().query_row("SELECT read_ms FROM message WHERE message_id = ?1", [&BMSG[..]], |r| r.get(0)).unwrap();
+        assert_eq!(read, None);
         assert_eq!(w.item(&a).text, "while listed");
         let told = w.events();
         assert!(!told.iter().any(|e| matches!(e, Event::MessageChanged { .. })), "{told:?}");

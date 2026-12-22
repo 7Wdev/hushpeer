@@ -87,6 +87,10 @@ pub enum Event {
     /// object's, so the node can order two objects for one key that arrive out of order (step 6d).
     /// Not a transcript record.
     Control { account: [u8; 32], device: [u8; 16], ctype: u8, sent_ms: u64, payload: ControlPayload },
+    /// M5a §4.1: messages `ids` of contact `conv`'s conversation were read on own device `device`
+    /// (the session's own peer device) at `at_ms`, told to own devices only. Never in the graph.
+    /// Not a transcript record.
+    OwnRead { device: [u8; 16], conv: [u8; 32], at_ms: u64, ids: Vec<[u8; 8]> },
     /// M5a §4.5 rule A: a `HAVE_IDS` or `GAP_REQUEST` from own device `device` (the session's
     /// own peer device) about contact `conv`'s conversation. Never in the graph. Not a transcript
     /// record.
@@ -962,6 +966,27 @@ impl Device {
         Ok(ev)
     }
 
+    /// M5a §4.1: a `READ` about contact `conv_peer`'s conversation for own other devices only (all
+    /// of them, or `only` one): what was read here while read receipts are off. It has **no
+    /// parents** and enters no graph, here or there: a later message would name it as a parent, and
+    /// the contact would see that something was kept from it. With receipts on, `READ` goes to
+    /// everyone by `send_content`, and always has parents, since what was read is in the graph.
+    pub fn send_own_read(&mut self, conv_peer: &[u8; 32], c: &ContentObject, only: Option<[u8; 16]>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let (me, peer) = (self.account, *conv_peer);
+        if c.ctype != ctype::READ || !c.parents.is_empty() || peer == me {
+            return Err(SessionError::WrongConversation);
+        }
+        Content::parse(c)?;
+        let mut recips: Vec<([u8; 32], [u8; 16])> =
+            self.known.iter().filter(|k| k.account == me && k.device_id != self.device_id && only.is_none_or(|d| d == k.device_id)).map(|k| (k.account, k.device_id)).collect();
+        recips.sort();
+        recips.dedup();
+        let dm_for = move |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: Some(peer), orig_device: None, forward: false, body };
+        let mut ev = Vec::new();
+        self.send_dms(&recips, &c.encode()?, &dm_for, now_ms, rng, &mut ev)?;
+        Ok(ev)
+    }
+
     /// M4 §15.15: content object `c` inline in session `sid` only, without the fan-out to the peer
     /// account's known devices (an inviter's link binding goes to the requester's device before
     /// its manifest, and so its device list, has arrived). Stored in the graph as `send_content`
@@ -1371,6 +1396,15 @@ impl Device {
             return;
         }
         if obj.ctype == ctype::HAVE_IDS {
+            return;
+        }
+        // M5a §4.1: what an own device read, for own devices only (`send_own_read`): the one
+        // object kept out of the graph by its shape, so the test is as narrow as it can be. A
+        // contact's `READ` is a message like any other, whatever its parents
+        if own_sender && !own_conv && from_peer && !forwarded && obj.ctype == ctype::READ && obj.parents.is_empty() {
+            if let Ok(Content::Read(ids)) = Content::parse(&obj) {
+                ev.push(Event::OwnRead { device: sender_device, conv, at_ms: obj.sent_ms, ids });
+            }
             return;
         }
         if is_control(obj.ctype) {

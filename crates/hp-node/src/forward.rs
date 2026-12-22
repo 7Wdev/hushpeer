@@ -310,8 +310,8 @@ pub(crate) fn lacking(dev: &Device, peer: &[u8; 32], ids: &[[u8; 8]]) -> Vec<[u8
     v
 }
 
-/// A mark of `identity_due`: (account, device, content type).
-pub(crate) type Due = ([u8; 32], [u8; 16], u8);
+/// A mark of `identity_due`: (account, device, content type), and for `READ` since when.
+pub(crate) type Due = ([u8; 32], [u8; 16], u8, u64);
 
 /// The devices of `peer` that had no session for an identity object of type `ct` (`evs`, the
 /// send's events). They are marked and get the object that is current once there is a session,
@@ -322,26 +322,57 @@ pub(crate) fn identity_missed(evs: &[hp_session::Event], ct: u8, peer: &[u8; 32]
     if !matches!(ct, ctype::MANIFEST | ctype::PREKEY | ctype::ADDRESS_KEY_SET) {
         return Vec::new();
     }
-    evs.iter().filter_map(|e| if let hp_session::Event::NoSession { to } = e { (to.account == *peer).then_some((to.account, to.device, ct)) } else { None }).collect()
+    evs.iter().filter_map(|e| if let hp_session::Event::NoSession { to } = e { (to.account == *peer).then_some((to.account, to.device, ct, 0)) } else { None }).collect()
+}
+
+/// §4.1: the own devices that had no session for a `READ` sent at `now` to own devices only (`evs`,
+/// the send's events). It is in no graph, so it cannot wait in `forward_out`: the device gets the
+/// read state since then once there is a session ([`read_since`]).
+pub(crate) fn read_missed(evs: &[hp_session::Event], now: u64) -> Vec<Due> {
+    evs.iter().filter_map(|e| if let hp_session::Event::NoSession { to } = e { Some((to.account, to.device, ctype::READ, now)) } else { None }).collect()
+}
+
+/// Messages read at one time: (contact, time of reading, ids).
+pub(crate) type Reads = ([u8; 32], u64, Vec<[u8; 8]>);
+
+/// What was read on this device or an own other one since `since`: by contact and time of reading,
+/// the ids of the contact's messages; the newest `RULE_B_RESEND_MAX`. Expired and deleted ones too:
+/// a disappearing message starts its timer on the other device by this.
+pub(crate) fn read_since(conn: &Connection, own: &[u8; 32], since: u64) -> Result<Vec<Reads>, StoreError> {
+    let rows: Vec<(Vec<u8>, i64, Vec<u8>)> = {
+        let mut st = conn.prepare(
+            "SELECT c.peer_account_id, m.read_ms, m.message_id FROM message m JOIN conversation c ON c.conv_id = m.conv_id \
+             WHERE m.read_ms >= ?1 AND m.sender_account_id != ?2 AND c.peer_account_id IS NOT NULL ORDER BY m.read_ms DESC, m.rowid DESC LIMIT ?3",
+        )?;
+        st.query_map(params![since as i64, &own[..], RULE_B_RESEND_MAX as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.flatten().collect()
+    };
+    let mut by: std::collections::BTreeMap<(u64, [u8; 32]), Vec<[u8; 8]>> = std::collections::BTreeMap::new();
+    for (p, at, id) in rows.into_iter().rev() {
+        if let (Some(p), Some(id)) = (arr::<32>(&p), arr::<8>(&id)) {
+            by.entry((at.max(0) as u64, p)).or_default().push(id);
+        }
+    }
+    Ok(by.into_iter().map(|((at, p), ids)| (p, at, ids)).collect())
 }
 
 /// The marks whose device `reachable` says has a session: for each device the manifest, then the
-/// prekey records, then the key set.
+/// prekey records, then the key set, then the read state.
 pub(crate) fn identity_due(conn: &Connection, reachable: &dyn Fn(&[u8; 32], &[u8; 16]) -> bool) -> Result<Vec<Due>, StoreError> {
-    let rows: Vec<(Vec<u8>, Vec<u8>, i64)> = {
-        let mut st = conn.prepare("SELECT to_account, to_device, what FROM identity_due ORDER BY to_account, to_device, what")?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.flatten().collect()
+    let rows: Vec<(Vec<u8>, Vec<u8>, i64, i64)> = {
+        let mut st = conn.prepare("SELECT to_account, to_device, what, since_ms FROM identity_due ORDER BY to_account, to_device, what = 7, what")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.flatten().collect()
     };
-    Ok(rows.into_iter().filter_map(|(a, d, w)| Some((arr(&a)?, arr(&d)?, u8::try_from(w).ok()?))).filter(|(a, d, _)| reachable(a, d)).collect())
+    Ok(rows.into_iter().filter_map(|(a, d, w, s)| Some((arr(&a)?, arr(&d)?, u8::try_from(w).ok()?, s.max(0) as u64))).filter(|(a, d, ..)| reachable(a, d)).collect())
 }
 
 /// In the commit: the marks served (`sent`) go, then the new ones (`missed`) are set.
 pub(crate) fn mark_identity(tx: &Transaction<'_>, sent: &[Due], missed: &[Due]) -> Result<(), StoreError> {
-    for (a, d, w) in sent {
+    for (a, d, w, _) in sent {
         tx.execute("DELETE FROM identity_due WHERE to_account = ?1 AND to_device = ?2 AND what = ?3", params![&a[..], &d[..], w])?;
     }
-    for (a, d, w) in missed {
-        tx.execute("INSERT OR IGNORE INTO identity_due (to_account, to_device, what) VALUES (?1, ?2, ?3)", params![&a[..], &d[..], w])?;
+    // the first one missed stays: `READ` counts from it
+    for (a, d, w, since) in missed {
+        tx.execute("INSERT OR IGNORE INTO identity_due (to_account, to_device, what, since_ms) VALUES (?1, ?2, ?3, ?4)", params![&a[..], &d[..], w, *since as i64])?;
     }
     Ok(())
 }

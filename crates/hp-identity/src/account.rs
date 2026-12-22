@@ -1553,6 +1553,9 @@ pub(crate) fn drop_forwards(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Resu
     ] {
         tx.execute(t, [&account_id[..]])?;
     }
+    // §4.1: receipts kept for messages that are not here yet (a conversation's id is the first
+    // 16 bytes of its account's hash)
+    tx.execute("DELETE FROM pending_receipt WHERE conv_id = ?1", [&hash(account_id)[..16]])?;
     Ok(())
 }
 
