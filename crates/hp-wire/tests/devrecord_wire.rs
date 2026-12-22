@@ -65,6 +65,7 @@ fn states() -> Vec<(&'static str, StateItem)> {
     vec![
         ("devrec_root_seed", StateItem::RootSeed(sk(0x01))),
         ("devrec_own_manifest", StateItem::OwnManifest(manifest_max())),
+        ("devrec_linked_by", StateItem::LinkedBy(core::array::from_fn(|i| 0xB2 + i as u8))),
         ("devrec_own_prekey", StateItem::OwnPrekey(prekey())),
         ("devrec_own_aks", StateItem::OwnAks(OwnAks { listen_until_epoch: Some(20_500), set: own_aks(2) })),
         ("devrec_contact_full", StateItem::Contact(contact(true))),
@@ -191,6 +192,7 @@ fn state_golden_and_round_trips() {
     let kinds: std::collections::BTreeSet<u8> = all.iter().map(|(_, s)| s.kind()).collect();
     let mut want: std::collections::BTreeSet<u8> = (state_kind::ROOT_SEED..=state_kind::END).collect();
     want.insert(state_kind::SYNC_GONE);
+    want.insert(state_kind::LINKED_BY);
     want.insert(state_kind::PADDING);
     assert_eq!(kinds, want, "every state kind has a vector");
     for (name, item) in all {
@@ -250,7 +252,7 @@ fn state_rejections() {
     let body = |s: StateItem| s.to_record().unwrap().body.to_vec();
     // unknown kinds
     assert_eq!(state_err(0, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
-    assert_eq!(state_err(23, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
+    assert_eq!(state_err(24, &[]), ErrorKind::OutOfRange(Field::DevlinkRecordKind));
     // contact: unknown flag, padding past the name, zeroed fields that must be zero, a zero secret
     let c = body(StateItem::Contact(contact(false)));
     let flag_at = 32 + 65 + 65;
@@ -455,6 +457,19 @@ fn state_rejections() {
     assert!(StateItem::from_record(&rec(state_kind::SYNC_GONE, v)).is_err(), "trailing byte");
     let dbg = format!("{:?}", StateItem::SyncGone(SyncGone { key_hash: [0xAB; 8], ..gone }));
     assert!(!dbg.contains("171, 171, 171"), "the key hash is not printed: {dbg}");
+    // E's own device, right after `OwnManifest` (kind 23; orch, issue #1, 7925413089):
+    // device_id (16), not zero
+    assert_eq!(state_kind::LINKED_BY, 23);
+    let lb = body(StateItem::LinkedBy(pat(7)));
+    assert_eq!(lb.as_slice(), &pat::<16>(7)[..]);
+    assert!(matches!(StateItem::from_record(&rec(state_kind::LINKED_BY, lb.clone())).unwrap(), StateItem::LinkedBy(d) if d == pat::<16>(7)));
+    assert_eq!(state_err(state_kind::LINKED_BY, &[0; 16]), ErrorKind::OutOfRange(Field::Device));
+    assert!(StateItem::LinkedBy([0; 16]).to_record().is_err());
+    assert_eq!(state_err(state_kind::LINKED_BY, &lb[..15]), ErrorKind::Truncated);
+    assert_eq!(state_err(state_kind::LINKED_BY, &[]), ErrorKind::Truncated);
+    let mut v = lb.clone();
+    v.push(0);
+    assert_eq!(state_err(state_kind::LINKED_BY, &v), ErrorKind::TrailingBytes);
     // labels, padding, the AKS inside and the conversation id
     assert!(StateItem::DeviceLabel { device_id: pat(1), label: UserText(vec![b'x'; DEVICE_LABEL_MAX + 1]), last_seen_ms: None }.to_record().is_err());
     assert_eq!(state_err(state_kind::DEVICE_LABEL, &[0; 16 + 33 + 8]), ErrorKind::OutOfRange(Field::Device));
