@@ -7805,11 +7805,17 @@ mod revoke_step_tests {
             if acc == Some(&B[..]) && dev.is_none_or(|d| d == BD) {
                 *tag += 1;
                 for ev in b.deliver(*tag, env, now, rng) {
-                    if let SEv::Msg { content, .. } = ev
-                        && let Ok(o) = ContentObject::decode(&content)
-                        && matches!(o.ctype, ctype::MANIFEST | ctype::ADDRESS_KEY_SET)
-                    {
-                        got.push((o.ctype, o.payload.clone()));
+                    match ev {
+                        SEv::Msg { content, .. } => {
+                            if let Ok(o) = ContentObject::decode(&content)
+                                && matches!(o.ctype, ctype::MANIFEST | ctype::ADDRESS_KEY_SET)
+                            {
+                                got.push((o.ctype, o.payload.clone()));
+                            }
+                        }
+                        // 6d: a mailbox ask to B (B is one of E's mailboxes)
+                        SEv::Control { ctype: ct @ ctype::MAILBOX_ASK, payload, .. } => got.push((ct, payload.0.to_vec())),
+                        _ => {}
                     }
                 }
             }
@@ -7956,6 +7962,52 @@ mod revoke_step_tests {
         assert_eq!(sets.len(), 1, "the new set reaches B in the next step");
         let set = hp_wire::AddressKeySet::decode(&sets[0].1).unwrap();
         assert_eq!(set.manifest_version, new.version, "the set names the revoking manifest");
+        let _ = kill(eng);
+        drop(rt);
+        drop(w);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// 6d with R1: a revocation makes new mailbox keys; the ask with the new key goes to the
+    /// mailbox with the new set, in the step after the manifest's, never before the manifest.
+    #[test]
+    fn a_revocations_mailbox_asks_go_with_its_new_set_after_the_manifest() {
+        let mut w = world("rv-mbox", 97);
+        let own = w.o.e.account_id;
+        let n_id = w.o.n.device.device_id;
+        let now = T0 + 60_000;
+        // B is E's active mailbox in slot 0
+        let k = w.o.store_e.sealer().seal(&mut w.o.rng, "mailbox_own", "key_sealed", &[0], &[7; 32]).unwrap();
+        w.o.store_e.conn().execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (0, ?1, ?2, 2, 5)", hp_store::sql::params![&B[..], k]).unwrap();
+        let (dirs, vault) = (w.o.dirs.clone(), std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1))));
+        let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], Box::new(vault), now, 11);
+        eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
+        eng.commit_and_release();
+        assert!(run_until(&mut eng, &mut mer, &mut evr, 900, |e| matches!(e, Event::DeviceRevoked { .. })), "revoked");
+        let rows_a = outbox(&eng.live.as_ref().unwrap().store);
+        let (got, _) = at_b(&rows_a, &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+        assert_eq!(got.iter().filter(|(c, _)| *c == ctype::MANIFEST).count(), 1, "the manifest goes first");
+        assert!(!got.iter().any(|(c, _)| matches!(*c, ctype::ADDRESS_KEY_SET | ctype::MAILBOX_ASK)), "nothing of the new set in the manifest's step");
+        let live = eng.live.as_mut().unwrap();
+        if !live.dev.known.iter().any(|kn| kn.account == B) {
+            live.dev.known.push(b_known());
+        }
+        eng.tick(now);
+        eng.commit_and_release();
+        let rows_b = outbox(&eng.live.as_ref().unwrap().store);
+        let (got, to_n) = at_b(&rows_b[rows_a.len()..], &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+        assert_eq!(to_n, 0, "N gets nothing");
+        let asks: Vec<hp_wire::sync::MailboxAsk> = got.iter().filter(|(c, _)| *c == ctype::MAILBOX_ASK).map(|(_, p)| hp_wire::sync::MailboxAsk::decode(p).unwrap()).collect();
+        assert_eq!(asks.len(), 1, "B is asked once, with the set");
+        assert_eq!(asks[0].slot, 0);
+        assert_ne!(asks[0].key.expose_secret(), &[7; 32], "a new mailbox key");
+        let sets: Vec<_> = got.iter().filter(|(c, _)| *c == ctype::ADDRESS_KEY_SET).collect();
+        assert_eq!(sets.len(), 1, "the new set in the same step");
+        let set = hp_wire::AddressKeySet::decode(&sets[0].1).unwrap();
+        assert_eq!(set.mbox_keys.len(), 1);
+        assert_eq!(set.mbox_keys[0].expose_secret(), asks[0].key.expose_secret(), "the set names the asked key");
         let _ = kill(eng);
         drop(rt);
         drop(w);
