@@ -12,7 +12,21 @@ use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::motion::{self, MotionToken};
 use gpui_kit_material::prelude::*;
 use gpui_kit_material::theme::{blend, color};
-use hushpeer_core::{ConvKind, DeliveryState, GroupRole, summarize_message_preview};
+use hushpeer_core::bidi_labels::{embed_name, embed_words};
+use hushpeer_core::{ConvKind, DeliveryState, GroupRole};
+
+/// A dialog's supporting text with names in it, as the kit draws its own (`supporting_text`
+/// takes a plain string, whose wrapping cuts a right-to-left name in its middle).
+fn supporting_line(text: &str) -> Div {
+    div()
+        .w_full()
+        .px(px(24.0))
+        .pb(px(16.0))
+        .text_size(px(14.0))
+        .line_height(px(20.0))
+        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+        .child(crate::render_label(text))
+}
 
 pub fn render_new_chat_dialog(
     app: &HushpeerApp,
@@ -120,9 +134,8 @@ pub fn render_new_chat_dialog(
                 .child(
                     div()
                         .w_full()
-                        .font_family(crate::flag_font_family())
                         .child(
-                            TextField::new("dialog-name-input", &app.dialog_name_state)
+                            crate::smart_input::text_field("dialog-name-input", &app.dialog_name_state, cx)
                                 .w_full()
                                 .outlined()
                                 .label(if is_group { "Group name" } else { "Contact name" })
@@ -136,9 +149,8 @@ pub fn render_new_chat_dialog(
                 .child(
                     div()
                         .w_full()
-                        .font_family(crate::flag_font_family())
                         .child(
-                            TextField::new("dialog-desc-input", &app.dialog_desc_state)
+                            crate::smart_input::text_field("dialog-desc-input", &app.dialog_desc_state, cx)
                                 .w_full()
                                 .outlined()
                                 .label(if is_group {
@@ -240,7 +252,7 @@ pub fn render_new_chat_dialog(
                                                     } else {
                                                         color(ColorRole::ON_SURFACE)
                                                     })
-                                                    .child(name),
+                                                    .child(crate::render_name(&name)),
                                             )
                                             .when(selected, |d| {
                                                 d.child(
@@ -369,9 +381,10 @@ pub fn render_invite_link_dialog(
         .close_button("Close invite dialog")
         .icon(gpui_kit_material::icons::Icon::from(link_sym))
         .headline("Invite via link")
-        .supporting_text(format!(
-            "Anyone on Hushpeer with this link can join \"{group_title}\"."
-        ))
+        .content(supporting_line(&format!(
+            "Anyone on Hushpeer with this link can join \"{}\".",
+            embed_name(&group_title)
+        )))
         .content(
             div()
                 .flex()
@@ -619,7 +632,7 @@ pub fn render_add_contacts_dialog(
                                                     .text_size(px(13.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(name_fg)
-                                                    .child(u.name.clone()),
+                                                    .child(crate::render_name(&u.name)),
                                             )
                                             .when(u.online, |d| {
                                                 d.child(
@@ -638,7 +651,7 @@ pub fn render_add_contacts_dialog(
                                             .text_ellipsis()
                                             .text_size(px(11.5))
                                             .text_color(sub_fg)
-                                            .child(format!("{} · {}", u.handle, u.status_text)),
+                                            .child(crate::render_label(&format!("{} · {}", embed_name(&u.handle), embed_words(&u.status_text)))),
                                     ),
                             ),
                     )
@@ -671,7 +684,7 @@ pub fn render_add_contacts_dialog(
         .close_button("Close contacts dialog")
         .icon(gpui_kit_material::icons::Icon::from(group_add_sym))
         .headline("Add from contacts")
-        .supporting_text(format!("Choose contacts to add to \"{group_title}\"."))
+        .content(supporting_line(&format!("Choose contacts to add to \"{}\".", embed_name(&group_title))))
         .content(
             div()
                 .flex()
@@ -735,7 +748,7 @@ pub fn render_forward_message_dialog(
                 .map_or("Someone", |u| u.name.as_str())
                 .to_string();
             let raw = app.store.arena.get(m.text_span());
-            let snippet = summarize_message_preview(m.kind(), raw);
+            let snippet = crate::bidi::preview(m.kind(), raw);
             Some((Some(cid), sender, snippet))
         })
         .unwrap_or_else(|| (None, String::new(), String::new()));
@@ -907,7 +920,7 @@ pub fn render_forward_message_dialog(
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(title_fg)
-                                            .child(conv.title.clone()),
+                                            .child(crate::render_name(&conv.title)),
                                     )
                                     .child(
                                         div()
@@ -916,7 +929,7 @@ pub fn render_forward_message_dialog(
                                             .text_ellipsis()
                                             .text_size(px(11.5))
                                             .text_color(sub_fg)
-                                            .child(subtitle),
+                                            .child(crate::render_label(&subtitle)),
                                     ),
                             ),
                     )
@@ -990,7 +1003,7 @@ pub fn render_forward_message_dialog(
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(color(ColorRole::PRIMARY))
-                                            .child(preview_sender),
+                                            .child(crate::render_name(&preview_sender)),
                                     )
                                     .child(
                                         div()
@@ -999,7 +1012,7 @@ pub fn render_forward_message_dialog(
                                             .text_ellipsis()
                                             .text_size(px(12.5))
                                             .text_color(color(ColorRole::ON_SURFACE))
-                                            .child(crate::render_flag_text(preview_text)),
+                                            .child(crate::render_preview(preview_text)),
                                     ),
                             ),
                     )
@@ -1057,7 +1070,12 @@ pub fn render_read_receipts_dialog(
         let m = conv.messages[idx];
         let receipts = app.store.message_read_receipts(cid, mid)?;
         let raw = app.store.arena.get(m.text_span());
-        let preview = summarize_message_preview(m.kind(), raw);
+        // The card has room for the whole message, in its own paragraphs.
+        let preview = if hushpeer_core::AttachmentData::decode(m.kind(), raw).is_some() {
+            crate::render_preview(crate::bidi::preview(m.kind(), raw))
+        } else {
+            crate::render_flag_text(hushpeer_core::summarize_message_preview(m.kind(), raw))
+        };
         let is_group = conv.is_group();
         let roles: Vec<(hushpeer_core::UserId, GroupRole)> = match &conv.kind {
             ConvKind::Group { members, .. } => members.clone(),
@@ -1081,13 +1099,13 @@ pub fn render_read_receipts_dialog(
                 .store
                 .user(*uid)
                 .map_or("Recipient", |u| u.name.as_str());
-            format!("Read by {name} at {}", format_short_time(*ts))
+            format!("Read by {} at {}", embed_name(name), format_short_time(*ts))
         } else if let Some((uid, ts)) = receipts.delivered_to.first() {
             let name = app
                 .store
                 .user(*uid)
                 .map_or("Recipient", |u| u.name.as_str());
-            format!("Delivered to {name} at {}", format_short_time(*ts))
+            format!("Delivered to {} at {}", embed_name(name), format_short_time(*ts))
         } else {
             "Sent — waiting for delivery".to_string()
         }
@@ -1186,7 +1204,7 @@ pub fn render_read_receipts_dialog(
                                                     .text_size(px(13.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(color(ColorRole::ON_SURFACE))
-                                                    .child(name),
+                                                    .child(crate::render_name(&name)),
                                             )
                                             .when(online, |d| {
                                                 d.child(
@@ -1221,7 +1239,7 @@ pub fn render_read_receipts_dialog(
                                             .text_ellipsis()
                                             .text_size(px(11.5))
                                             .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                            .child(handle),
+                                            .child(crate::render_label(&handle)),
                                     ),
                             ),
                     )
@@ -1317,7 +1335,7 @@ pub fn render_read_receipts_dialog(
                             .text_size(px(13.0))
                             .line_height(px(18.0))
                             .text_color(color(ColorRole::ON_SURFACE))
-                            .child(crate::render_flag_text(preview)),
+                            .child(preview),
                     )
                     .child(
                         div()
@@ -1477,7 +1495,7 @@ pub fn render_read_receipts_dialog(
         .close_button("Close read receipts dialog")
         .icon(gpui_kit_material::icons::Icon::from(done_all_sym))
         .headline("Read by")
-        .supporting_text(supporting)
+        .content(supporting_line(&supporting))
         .content(
             div()
                 .flex()

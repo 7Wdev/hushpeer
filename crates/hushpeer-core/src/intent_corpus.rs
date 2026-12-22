@@ -1,7 +1,8 @@
 //! Training and evaluation data for the direction model of [`crate::bidi_intent`].
 //!
 //! - [`LABELLED`]: hand-written mixed-direction messages, labelled with the direction a reader
-//!   expects (the matrix language's). Used only for evaluation, never for training.
+//!   expects (the matrix language's). Learnt from since round 14, as are the sets of
+//!   `intent_blind.rs` that may be studied; the measure of the model is that file's sealed set.
 //! - [`training_set`]: generated code-switched sentences: a matrix-language template with an
 //!   embedded word, brand, phrase, number or link of the other direction, at the start, middle
 //!   or end, and a random conversation prior.
@@ -10,8 +11,7 @@
 //!   letter) and the 40 % word-ratio rule.
 
 use crate::bidi_intent::{
-    MODEL, Model, evidence, first_strong_baseline, paragraph_intent_with, tokenize,
-    word_ratio_baseline,
+    FEATURES, Features, MODEL, Model, first_strong_baseline, mixed_evidence, mixed_features, paragraph_intent_with, word_ratio_baseline,
 };
 
 /// (message, right to left?)
@@ -194,16 +194,16 @@ const RTL_FILLERS: &[&str] = &[
 ];
 
 /// Deterministic pseudo-random numbers (xorshift).
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
-    fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
+    pub(crate) fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
         xs[(self.next() % xs.len() as u64) as usize]
     }
 }
@@ -298,23 +298,14 @@ fn intent_model_beats_baselines() {
     assert!(model > first && model > ratio);
 }
 
-#[test]
-#[ignore]
-fn train_quote_residual() {
-    // Distinct outer sentences and quote bodies from the evaluation corpus.
-    // Train only the new coefficient, including examples with mixed outer text.
-    let mut samples = Vec::new();
+/// Messages around quoted speech, straight and curly quotes and guillemets, from sentences and
+/// quotations that the quoted-speech evaluation does not contain.
+fn quoted_messages() -> Vec<(String, bool, f32)> {
+    let mut out = Vec::new();
     for (rtl, frames, bodies) in [
         (
             true,
-            &[
-                "אמרו {}",
-                "{} כך כתוב",
-                "قالت لي {}",
-                "تقول {} الآن",
-                "הודעה מ Dana {}",
-                "أرسل Sam لي {}",
-            ][..],
+            &["אמרו {}", "{} כך כתוב", "قالت لي {}", "تقول {} الآن", "הודעה מ Dana {}", "أرسل Sam لي {}"][..],
             &[
                 "this is the end of the road",
                 "we need to get back now",
@@ -324,110 +315,291 @@ fn train_quote_residual() {
         ),
         (
             false,
-            &[
-                "Remember {}",
-                "{} was his answer",
-                "Whisper {}",
-                "It says {} here",
-                "Ask רון about {}",
-                "I heard علي repeat {}",
-            ][..],
-            &[
-                "מה יש לעשות אם זה כבר נסגר",
-                "لم أكن أعرف أن هذا صحيح",
-                "הם באו אלינו ממש בזמן",
-                "كان من المفترض أن نعود معا",
-            ][..],
+            &["Remember {}", "{} was his answer", "Whisper {}", "It says {} here", "Ask רון about {}", "I heard علي repeat {}"][..],
+            &["מה יש לעשות אם זה כבר נסגר", "لم أكن أعرف أن هذا صحيح", "הם באו אלינו ממש בזמן", "كان من المفترض أن نعود معا"][..],
         ),
     ] {
         for frame in frames {
             for body in bodies {
                 for (open, close) in [("“", "”"), ("«", "»"), ("\"", "\"")] {
-                    let sentence = frame.replace("{}", &format!("{open}{body}{close}"));
-                    let tokens = crate::bidi_intent::word_tokens(&sentence);
                     for prior in [-0.6, 0.0, 0.6] {
-                        let f = evidence(&sentence, &tokens, prior).features;
-                        let base = MODEL.bias
-                            + MODEL
-                                .weights
-                                .iter()
-                                .zip(f.as_array())
-                                .map(|(w, x)| w * x)
-                                .sum::<f32>();
-                        samples.push((base, f.quote_frame, f32::from(rtl)));
+                        out.push((frame.replace("{}", &format!("{open}{body}{close}")), rtl, prior));
                     }
                 }
             }
         }
     }
-    // Convex logistic loss plus L2 penalty. Newton updates use the exact scalar Hessian.
-    let mut w = 0.0_f32;
-    for _ in 0..20 {
-        let regularizer = samples.len() as f32 * 0.001;
-        let (mut gradient, mut curvature) = (regularizer * w, regularizer);
-        for &(base, x, y) in &samples {
-            let p = 1.0 / (1.0 + (-(base + w * x)).exp());
-            gradient += (p - y) * x;
-            curvature += p * (1.0 - p) * x * x;
-        }
-        w -= (gradient / curvature).clamp(-2.0, 2.0);
-    }
-    println!(
-        "{} generated training observations; QUOTE_WEIGHT = {w:.4}",
-        samples.len()
-    );
+    out
 }
 
+/// Where [`Features::prior`] and [`Features::quiet_prior`] are in [`Features::as_array`].
+const PRIORS: [usize; 2] = [9, 21];
+
+/// A training message: its evidence, its direction (1 for right to left) and its weight.
+type Sample = ([f32; FEATURES], f32, f64);
+
+fn sample(features: Features, rtl: bool, weight: f64) -> Sample {
+    (features.as_array(), f32::from(u8::from(rtl)), weight)
+}
+
+/// Newton's method on the logistic loss with an L2 penalty (convex: one optimum).
+fn fit(data: &[Sample], l2: f64) -> Model {
+    const N: usize = FEATURES + 1;
+    let l2 = l2 * data.iter().map(|x| x.2).sum::<f64>();
+    let mut w = [0.0f64; N];
+    for _ in 0..20 {
+        let mut g = [0.0f64; N];
+        let mut h = [[0.0f64; N]; N];
+        for (x, y, weight) in data {
+            let row: [f64; N] = std::array::from_fn(|k| if k == FEATURES { 1.0 } else { f64::from(x[k]) });
+            let p = 1.0 / (1.0 + (-row.iter().zip(&w).map(|(a, b)| a * b).sum::<f64>()).exp());
+            for i in 0..N {
+                g[i] += weight * (p - f64::from(*y)) * row[i];
+                for j in 0..N {
+                    h[i][j] += weight * p * (1.0 - p) * row[i] * row[j];
+                }
+            }
+        }
+        for i in 0..N {
+            // The bias is not penalised.
+            let penalty = if i == FEATURES { 1e-6 } else { l2 };
+            g[i] += penalty * w[i];
+            h[i][i] += penalty;
+        }
+        // Solve h · step = g by elimination.
+        for i in 0..N {
+            for j in i + 1..N {
+                let f = h[j][i] / h[i][i];
+                for k in i..N {
+                    h[j][k] -= f * h[i][k];
+                }
+                g[j] -= f * g[i];
+            }
+        }
+        for i in (0..N).rev() {
+            let known: f64 = (i + 1..N).map(|k| h[i][k] * g[k]).sum();
+            g[i] = (g[i] - known) / h[i][i];
+            w[i] -= g[i];
+        }
+    }
+    Model { bias: w[FEATURES] as f32, weights: std::array::from_fn(|k| w[k] as f32) }
+}
+
+/// The beginnings of `text` as someone writes it: up to the middle of each word, its end, and the
+/// space after it.
+fn beginnings(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for word in text.split_inclusive(' ') {
+        let middle = word.char_indices().map(|(i, _)| i).nth(word.chars().count() / 2).unwrap_or(0);
+        out.extend([middle, word.trim_end().len(), word.len()].into_iter().filter_map(|n| text.get(..start + n)));
+        start += word.len();
+    }
+    out
+}
+
+/// [`sample`]s of the beginnings of a message, which together weigh `weight`. The conversation
+/// is left out: half a sentence says little, so a model told what the chat is written in would
+/// learn to go by that, and hold "Sara and Omar جايين معنا" left to right in an English chat.
+fn begun(text: &str, rtl: bool, _prior: f32, weight: f64) -> Vec<Sample> {
+    let mut all: Vec<Sample> = beginnings(text).into_iter().filter_map(|t| mixed_evidence(t, 0.0))
+        .map(|ev| sample(ev.so_far, rtl, 1.0)).collect();
+    let share = weight / all.len().max(1) as f64;
+    all.iter_mut().for_each(|s| s.2 = share);
+    all
+}
+
+/// Prints [`MODEL`] and [`WRITING`]. They learn from generated messages and, each weighing as much
+/// as forty of those, from the hand-written ones that may be studied: a model trained on
+/// generated messages alone learnt how the generator opens a sentence, and read messages by
+/// someone else worse than counting words does (88 against 96 of 100). How well they read
+/// messages they have not learnt from is measured by leaving out one tenth of the hand-written
+/// ones at a time, and by `intent_blind::SEALED`.
 #[test]
 #[ignore]
 fn train_intent_model() {
-    // Mixed-direction samples only: uniform text never reaches the model.
-    let data: Vec<([f32; 10], f32)> = training_set()
+    use crate::bidi_intent::{message_prior, paragraph_intent_by, settled_direction, strong_direction};
+    use crate::intent_blind::{DEVELOPMENT, DEVELOPMENT_14, ROUND_13};
+    const HAND_WEIGHT: f64 = 40.0;
+    const OTHERS: f64 = 14000.0;
+    // The finished reading is made this much less sure of itself, which changes none of its
+    // decisions, so that a person's corrections (`bidi_learn.rs`) still reach it.
+    const SURE: f32 = 0.8;
+    // Penalties on large weights. With a weaker one the finished reading is so sure of itself that
+    // a person's corrections no longer reach it; with a stronger one they carry it too far.
+    const FINISHED_L2: f64 = 0.005;
+    const WRITING_L2: f64 = 0.003;
+    let generated: Vec<(String, bool, f32)> = training_set()
         .into_iter()
-        .filter_map(|(text, rtl, prior)| {
-            let tokens = tokenize(&text);
-            let ev = evidence(&text, &tokens, prior);
-            (ev.rtl_words > 0 && ev.ltr_words > 0)
-                .then(|| (ev.features.as_array(), if rtl { 1.0 } else { 0.0 }))
-        })
+        .chain(crate::intent_training::messages(6000, 0x5EED_2026))
+        .chain(quoted_messages())
         .collect();
-    let mut m = Model { bias: 0.0, weights: [0.0; 10] };
-    let (lr, l2, epochs) = (0.5_f32, 0.002_f32, 6000);
-    let n = data.len() as f32;
-    for _ in 0..epochs {
-        let mut gb = 0.0;
-        let mut gw = [0.0_f32; 10];
-        for (x, y) in &data {
-            let z = m.bias + m.weights.iter().zip(x).map(|(w, v)| w * v).sum::<f32>();
-            let p = 1.0 / (1.0 + (-z).exp());
-            let e = p - y;
-            gb += e;
-            for k in 0..10 {
-                gw[k] += e * x[k];
+    let sets = [("labelled", LABELLED), ("development", DEVELOPMENT), ("round 13", ROUND_13), ("round 14", DEVELOPMENT_14)];
+    let hand: Vec<(&str, &str, bool)> = sets
+        .iter()
+        .flat_map(|(name, set)| set.iter().map(move |(t, rtl)| (*name, *t, *rtl)))
+        .filter(|(_, t, _)| mixed_features(t, 0.0).is_some())
+        .collect();
+    // The conversation is of one language, as most are, and wrong about the message often enough
+    // to be a hint only: at 15 % wrong the model followed the chat against a clear sentence.
+    let priors = |rtl: bool| {
+        let agrees = if rtl { 0.9 } else { -0.9 };
+        [(agrees, 0.45), (0.0, 0.25), (-agrees, 0.3)]
+    };
+    let whole = |t: &str, rtl: bool, prior: f32, weight: f64| {
+        // Mixed-direction messages only: uniform text never reaches the model.
+        mixed_features(t, prior).map(|f| sample(f, rtl, weight)).into_iter().collect::<Vec<_>>()
+    };
+    // The two models, learnt from all but the hand-written messages of one tenth.
+    let samples = |of: &dyn Fn(&str, bool, f32, f64) -> Vec<Sample>| {
+        let shared: Vec<Sample> = generated.iter().flat_map(|(t, rtl, prior)| of(t, *rtl, *prior, 1.0)).collect();
+        let own: Vec<Vec<Sample>> = hand
+            .iter()
+            .map(|&(_, t, rtl)| priors(rtl).into_iter().flat_map(|(p, share)| of(t, rtl, p, HAND_WEIGHT * share)).collect())
+            .collect();
+        (shared, own)
+    };
+    let (mut finished, mut writing) = (samples(&whole), samples(&begun));
+    // Text of others (`score_texts_of_others`): every set and direction weighs the same, all of it
+    // together as much as `OTHERS` generated messages.
+    if let Ok(path) = std::env::var("HUSHPEER_TRAIN") {
+        let texts = std::fs::read_to_string(path).unwrap();
+        let mut sets: std::collections::BTreeMap<(bool, &str), Vec<&str>> = Default::default();
+        for line in texts.lines() {
+            let mut parts = line.splitn(3, '\t');
+            let (Some(set), Some(rtl), Some(text)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            if mixed_features(text, 0.0).is_some() {
+                sets.entry((rtl == "1", set)).or_default().push(text);
             }
         }
-        m.bias -= lr * gb / n;
-        for k in 0..10 {
-            m.weights[k] -= lr * (gw[k] / n + l2 * m.weights[k]);
+        for (&(rtl, set), texts) in &sets {
+            let weight = OTHERS / 2.0 / sets.keys().filter(|(r, _)| *r == rtl).count() as f64;
+            for (out, of, most) in [
+                (&mut finished.0, &whole as &dyn Fn(&str, bool, f32, f64) -> Vec<Sample>, 700),
+                (&mut writing.0, &begun, 250),
+            ] {
+                let step = texts.len().div_ceil(most);
+                let texts: Vec<&&str> = texts.iter().step_by(step).collect();
+                let each = weight / texts.len() as f64;
+                out.extend(texts.iter().flat_map(|t| priors(rtl).into_iter().flat_map(|(p, share)| of(t, rtl, p, each * share))));
+            }
+            println!("learnt from {set}: {} messages", texts.len());
         }
     }
-    let train_acc = data
-        .iter()
-        .filter(|(x, y)| {
-            let z = m.bias + m.weights.iter().zip(x).map(|(w, v)| w * v).sum::<f32>();
-            (z >= 0.0) == (*y > 0.5)
-        })
-        .count() as f32
-        / n;
-    println!("{} mixed training samples, training accuracy {:.1} %", data.len(), train_acc * 100.0);
-    println!(
-        "pub const MODEL: Model = Model {{\n    bias: {:.3},\n    weights: [{}],\n}};",
-        m.bias,
-        m.weights.iter().map(|w| format!("{w:.3}")).collect::<Vec<_>>().join(", ")
-    );
-    let held_out = LABELLED
-        .iter()
-        .filter(|(t, rtl)| paragraph_intent_with(&m, t, 0.0).rtl == *rtl)
-        .count();
-    println!("labelled (held out): {held_out}/{}", LABELLED.len());
+    let without = |(shared, own): &(Vec<Sample>, Vec<Vec<Sample>>), tenth: Option<usize>, l2: f64| {
+        let mut data = shared.clone();
+        data.extend(own.iter().enumerate().filter(|(k, _)| Some(k % 10) != tenth).flat_map(|(_, s)| s));
+        fit(&data, l2)
+    };
+
+    let both = |tenth: Option<usize>| {
+        let mut m = without(&finished, tenth, FINISHED_L2);
+        m.bias *= SURE;
+        m.weights.iter_mut().for_each(|w| *w *= SURE);
+        let mut w = without(&writing, tenth, WRITING_L2);
+        // The conversation counts for as much as in a finished message.
+        PRIORS.iter().for_each(|&i| w.weights[i] = m.weights[i]);
+        (m, w)
+    };
+
+    let mut misses: Vec<(&str, &str)> = Vec::new();
+    // Written letter by letter, as the composer shows it, in a chat written in the message's own
+    // language, in one that says nothing, and in one of the other language: where the message
+    // ends, and the turns it did not need.
+    let mut typed = [("its own", 1.0f32, [0usize; 3]), ("no", 0.0, [0; 3]), ("the other", -1.0, [0; 3])];
+    let left_out: Vec<(Model, Model)> = std::thread::scope(|scope| {
+        let both = &both;
+        let fits = Vec::from_iter((0..10).map(|tenth| scope.spawn(move || both(Some(tenth)))));
+        fits.into_iter().map(|fit| fit.join().unwrap()).collect()
+    });
+    for (tenth, (m, w)) in left_out.into_iter().enumerate() {
+        for (_, &(name, text, rtl)) in hand.iter().enumerate().filter(|(k, _)| k % 10 == tenth) {
+            if paragraph_intent_by(&m, &w, text, 0.0).rtl != rtl {
+                misses.push((name, text));
+            }
+            for (_, chat, [ends, turns, turning]) in &mut typed {
+                let prior = if rtl { *chat } else { -*chat };
+                let mut shown = None;
+                let mut turned = 0usize;
+                for (i, c) in text.char_indices() {
+                    let state = &text[..i + c.len_utf8()];
+                    let prior = message_prior(prior, paragraph_intent_by(&m, &w, state, prior).rtl);
+                    let now = settled_direction(shown, &paragraph_intent_by(&m, &w, state, prior));
+                    turned += usize::from(shown.is_some_and(|s| s != now));
+                    shown = Some(now);
+                }
+                let opened = text.chars().find_map(strong_direction);
+                let needless = turned.saturating_sub(usize::from(opened != Some(rtl)));
+                *ends += usize::from(shown == Some(rtl));
+                *turns += needless;
+                *turning += usize::from(needless > 0);
+            }
+        }
+    }
+    println!("left out one tenth at a time: {}/{} right, misses {misses:?}", hand.len() - misses.len(), hand.len());
+    for (chat, _, [ends, turns, turning]) in typed {
+        println!("typed in a chat of {chat} language: {ends}/{} end right, {turns} needless turns in {turning} lines", hand.len());
+    }
+    let (m, w) = both(None);
+    for (name, set) in sets {
+        let right = set.iter().filter(|(t, rtl)| paragraph_intent_by(&m, &w, t, 0.0).rtl == *rtl).count();
+        println!("{name}, learnt from: {right}/{}", set.len());
+    }
+    if let Ok(path) = std::env::var("HUSHPEER_TEXTS") {
+        score_others(&m, &w, &path);
+    }
+    for (name, m) in [("MODEL", m), ("WRITING", w)] {
+        println!(
+            "pub const {name}: Model = Model {{\n    bias: {:.3},\n    weights: [{}],\n}};",
+            m.bias,
+            m.weights.iter().map(|w| format!("{w:.3}")).collect::<Vec<_>>().join(", ")
+        );
+    }
+}
+
+/// Scores the shared model on text that other people wrote, which is not kept here: a file named
+/// by `HUSHPEER_TEXTS` with one message a line, `set<TAB>1 or 0<TAB>text` (1: right to left).
+/// `HUSHPEER_MISSES=1` prints what is read wrong with no conversation; leave it out for a set
+/// that is only to be scored.
+#[test]
+#[ignore]
+fn score_texts_of_others() {
+    score_others(&MODEL, &crate::bidi_intent::WRITING, &std::env::var("HUSHPEER_TEXTS").expect("HUSHPEER_TEXTS"));
+}
+
+fn score_others(model: &Model, writing: &Model, path: &str) {
+    use crate::bidi_intent::{message_prior, paragraph_intent_by, settled_direction};
+    let texts = std::fs::read_to_string(path).unwrap();
+    let show = std::env::var("HUSHPEER_MISSES").is_ok();
+    // All, counting words, then read in no chat, in one of its language and in one of the other,
+    // then as typed word by word in no chat.
+    let mut sets: std::collections::BTreeMap<&str, [usize; 6]> = Default::default();
+    for line in texts.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(set), Some(rtl), Some(text)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let rtl = rtl == "1";
+        if mixed_features(text, 0.0).is_none() {
+            continue;
+        }
+        let intent = |text: &str, prior: f32| paragraph_intent_by(model, writing, text, prior);
+        let own = if rtl { 1.0 } else { -1.0 };
+        let read = |prior: f32| intent(text, prior).rtl == rtl;
+        let mut shown = None;
+        for end in text.char_indices().filter(|(_, c)| *c == ' ').map(|(i, _)| i).chain([text.len()]) {
+            let state = &text[..end];
+            let prior = message_prior(0.0, intent(state, 0.0).rtl);
+            shown = Some(settled_direction(shown, &intent(state, prior)));
+        }
+        let right = [true, word_ratio_baseline(text) == rtl, read(0.0), read(own), read(-own), shown == Some(rtl)];
+        let counts = sets.entry(set).or_default();
+        counts.iter_mut().zip(right).for_each(|(n, right)| *n += usize::from(right));
+        if show && !right[2] {
+            println!("MISS {set}: {text}");
+        }
+    }
+    println!("{:<12}{:>8}{:>12}{:>10}{:>10}{:>12}{:>8}", "set", "all", "word count", "no chat", "own chat", "other chat", "typed");
+    let total = sets.values().fold([0; 6], |a, b| std::array::from_fn(|i| a[i] + b[i]));
+    for (set, [all, ratio, none, own, other, typed]) in sets.into_iter().chain([("TOTAL", total)]) {
+        println!("{set:<12}{all:>8}{ratio:>12}{none:>10}{own:>10}{other:>12}{typed:>8}");
+    }
 }

@@ -451,7 +451,7 @@ fn every_message_is_the_references() {
         println!("{}: {n} messages", seen.last().unwrap());
         made += n;
     }
-    assert_eq!(seen.len(), 21, "{seen:?}");
+    assert_eq!(seen.len(), 24, "{seen:?}");
     assert!(made > 600, "only {made} messages compared");
 }
 
@@ -490,10 +490,14 @@ fn the_state_stream_is_packed_and_padded_alike() {
                 _ => unreachable!(),
             }).collect()
         };
-        let packed = pack(recs()).unwrap();
-        assert_eq!(packed.len(), plains.len(), "{}", sc.name);
-        for (a, b) in packed.iter().zip(&plains) {
-            assert!(a.encode().unwrap()[..] == **b, "{}: packed differently", sc.name);
+        // `cut_after_linked_by` splits E's first message right after `LinkedBy` on purpose (the
+        // link is lost there), so only its padding is compared, not its packing
+        if sc.name != "cut_after_linked_by" {
+            let packed = pack(recs()).unwrap();
+            assert_eq!(packed.len(), plains.len(), "{}", sc.name);
+            for (a, b) in packed.iter().zip(&plains) {
+                assert!(a.encode().unwrap()[..] == **b, "{}: packed differently", sc.name);
+            }
         }
         let len = |pad: bool| recs().iter().filter(|r| (r.kind == state_kind::PADDING) == pad).map(|r| DEVLINK_RECORD_HEADER_LEN + r.body.len()).sum::<usize>();
         assert_eq!((len(true) + len(false)) % DEVLINK_STATE_PAD_STEP, 0, "{}", sc.name);
