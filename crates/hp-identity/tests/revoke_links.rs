@@ -105,7 +105,7 @@ fn trio(name: &str, seed: u64) -> Trio {
         let mut r = TestRng::seeded(ks + 1);
         let dir = tmpdir(&format!("{name}-{tag}"));
         let mut vault = InMemoryVault::new(&mut r);
-        let (store, account) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut r, T0, k, &rec, &spk_seed, items).unwrap();
+        let (store, account) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut r, T0, k, &rec, &spk_seed, items, &e.account.device.device_id).unwrap();
         Linked { store, account, dir, vault }
     };
     let d = link(seed + 2, "d");

@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, VecDeque};
 use hp_crypto::{sha3_256, SecretBytes};
 use hp_identity::syncrepair::{aks_entry, build_lists, compare, kind_digest, kind_entries, lww_entry, SyncHashKey};
 use hp_identity::syncsm::{Item, Op, SyncDevice, Val};
-use hp_wire::sync::{ListEntry, ListStamp, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
+use hp_wire::sync::{block_key, ListEntry, ListStamp, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
 
 const T0: u64 = 1_766_000_000_000;
 const HOUR: u64 = 3_600_000;
@@ -102,6 +102,10 @@ fn root_seed() -> [u8; 32] {
 
 fn acct() -> [u8; 32] {
     arr(&pat(2, 32))
+}
+
+fn acc_x() -> [u8; 32] {
+    arr(&x())
 }
 
 fn x() -> Vec<u8> {
@@ -253,6 +257,8 @@ fn compare_matches_the_reference_table() {
     assert_eq!((c.resend.len() as u64, u64::from(c.more), u64::from(c.they_hold_newer)), (r.int("resend_count"), r.int("more"), r.int("peer_newer")));
 }
 
+/// Part 6 of the reference (§4.3; Q-S17): blocks 5 and 7, op 9 undoing 7 and op 10 undoing 5.
+/// Each `Block` has an `Unblock` naming it, so X is unblocked in all 24 orders.
 #[test]
 fn block_state_in_all_24_orders_matches_the_reference() {
     let recs = load();
@@ -263,7 +269,13 @@ fn block_state_in_all_24_orders_matches_the_reference() {
         .map(|r| {
             let kind = r.int("op_kind") as u8;
             let val = if kind == 6 { Val::Undoes(OpId { counter: r.int("names_counter"), device_id: arr(&r.hex("names_device")) }) } else { Val::Opaque(b"block".to_vec()) };
-            Op { kind, key: r.hex("op_key"), id: OpId { counter: r.int("op_counter"), device_id: arr(&r.hex("op_device")) }, val }
+            let id = OpId { counter: r.int("op_counter"), device_id: arr(&r.hex("op_device")) };
+            let key = match &val {
+                Val::Undoes(b) => block_key(&acc_x(), b),
+                _ => block_key(&acc_x(), &id),
+            };
+            assert_eq!(r.hex("op_key"), key, "the Block's key, or the key of the Block it names");
+            Op { kind, key: r.hex("op_key"), id, val }
         })
         .collect();
     assert_eq!(ops.len(), 4);
@@ -276,6 +288,7 @@ fn block_state_in_all_24_orders_matches_the_reference() {
             assert!(b.recv(op.id.device_id, &Item::Op(op.clone()), T0).unwrap().is_empty());
         }
         assert_eq!(u64::from(b.blocked(&x())), r.int("x_blocked"), "{}", r.text("arrival"));
+        assert!(!b.blocked(&x()), "{}", r.text("arrival"));
     }
 }
 
@@ -291,11 +304,13 @@ struct Net {
     queue: VecDeque<(Dev, Dev, Item)>,
     log: Vec<(u64, Dev, Dev, Logged)>,
     now: u64,
+    /// `(from, to, op)` -> true loses an op on its way; `None` loses nothing.
+    drop: Option<fn(Dev, Dev, &Op) -> bool>,
 }
 
 impl Net {
     fn new(devs: Vec<SyncDevice>) -> Self {
-        Self { devs, queue: VecDeque::new(), log: Vec::new(), now: T0 }
+        Self { devs, queue: VecDeque::new(), log: Vec::new(), now: T0, drop: None }
     }
 
     fn at(&mut self, d: Dev) -> &mut SyncDevice {
@@ -311,6 +326,12 @@ impl Net {
     fn run(&mut self) {
         while let Some((from, to, it)) = self.queue.pop_front() {
             let now = self.now;
+            if let (Some(lose), Item::Op(op)) = (self.drop, &it)
+                && lose(from, to, op)
+            {
+                self.log.push((now, from, to, Logged::Lost(op.clone())));
+                continue;
+            }
             let outs = if self.devs.iter().any(|x| x.device_id == to) { self.at(to).recv(from, &it, now).unwrap() } else { Vec::new() };
             self.log.push((now, from, to, Logged::Item(it)));
             self.push(to, outs);
@@ -322,7 +343,7 @@ impl Net {
         let x = self.at(dev(by));
         let op = x.make(kind, key, val, now).unwrap();
         for p in x.pending.values_mut() {
-            p.remove(&(kind, key.to_vec()));
+            p.remove(&(kind, op.key.clone()));
         }
         for n in deliver.chars() {
             self.queue.push_back((dev(by), dev(n), Item::Op(op.clone())));
@@ -379,8 +400,10 @@ impl Net {
         self.devs.iter().find(|x| x.device_id == dev(d)).unwrap().lww.get(&(kind, key.to_vec())).map(|r| r.val.clone())
     }
 
-    fn lww_id(&self, d: char, kind: u8, key: &[u8]) -> OpId {
-        self.devs.iter().find(|x| x.device_id == dev(d)).unwrap().lww[&(kind, key.to_vec())].id
+    /// The newest `Block` of X stored on `d`.
+    fn block_id(&self, d: char) -> OpId {
+        let x = self.devs.iter().find(|x| x.device_id == dev(d)).unwrap();
+        x.lww.iter().filter(|((k, key), _)| *k == 5 && key.starts_with(&acc_x())).map(|(_, r)| r.id).max().unwrap()
     }
 }
 
@@ -411,16 +434,14 @@ fn sc_lost_update(_order: u64) -> (Net, &'static str) {
 fn sc_unblock_after_revoke(order: u64) -> (Net, &'static str) {
     let mut n = Net::new(devices("ABD", "ABD"));
     n.op('D', 5, &x(), s("block (D)"), "A", "B");
-    let blk = n.lww_id('A', 5, &x());
+    let blk = n.block_id('A');
     n.op('A', 6, &x(), Val::Undoes(blk), "", "BD");
     for d in ['A', 'B'] {
-        let x = n.at(dev(d));
-        x.manifest.remove(&dev('D'));
-        x.revoked.insert(dev('D'));
+        n.at(dev(d)).revoke_device(&dev('D'));
     }
     n.link('A', 'B', order);
     assert!(!n.at(dev('B')).blocked(&x()) && !n.at(dev('A')).blocked(&x()));
-    n.queue.push_back((dev('D'), dev('B'), Item::Op(Op { kind: 5, key: x(), id: id(99, 'D'), val: s("late block (D)") })));
+    n.queue.push_back((dev('D'), dev('B'), Item::Op(Op { kind: 5, key: block_key(&acc_x(), &id(99, 'D')).to_vec(), id: id(99, 'D'), val: s("late block (D)") })));
     n.run();
     assert!(!n.at(dev('B')).blocked(&x()));
     (n, "AB")
@@ -431,7 +452,7 @@ fn sc_block_newer_than_unblock(order: u64) -> (Net, &'static str) {
     let lose5 = if order == 0 { "B" } else { "" };
     let first = if lose5.is_empty() { "CB" } else { "C" };
     n.op('A', 5, &x(), s("block (A)"), first, lose5);
-    let b5 = n.lww_id('A', 5, &x());
+    let b5 = n.block_id('A');
     n.op('A', 6, &x(), Val::Undoes(b5), first, lose5);
     n.op('C', 5, &x(), s("block (C)"), if lose5.is_empty() { "A" } else { "AB" }, if lose5.is_empty() { "B" } else { "" });
     n.link('A', 'B', 0);
@@ -547,24 +568,32 @@ fn sc_paging_and_cut(order: u64) -> (Net, &'static str) {
     (n, "AB")
 }
 
-/// §4.4, "An Unblock row stores the id it names", on the `sync_pending` path: A blocks X and
-/// unblocks it; before the `Unblock` leaves for C, B blocks X again. A's waiting `Unblock` is
-/// rebuilt naming A's `Block`, so X stays blocked on C. Order 0: C has B's `Block` first; order 1:
-/// it is lost to C and A's round re-sends it.
+/// §4.4, an `Unblock` row stores the id it names, on the `sync_pending` path: A blocks X and
+/// unblocks it; before the `Unblock` leaves for C, B blocks X again. The pending `Unblock` is
+/// rebuilt naming A's `Block`, never B's, so X stays blocked on C. Order 0: C has B's `Block` before
+/// A's link to C; order 1: B's `Block` is lost to C, and A's round re-sends it.
 fn sc_pending_unblock_target(order: u64) -> (Net, &'static str) {
     let mut n = Net::new(devices("ABC", "ABC"));
     n.op('A', 1, &x(), s("contact X"), "BC", "");
-    n.op('A', 5, &x(), s("block (A)"), "BC", "");
-    let blk_a = n.lww_id('A', 5, &x());
+    let blk_a = n.op('A', 5, &x(), s("block (A)"), "BC", "").id;
     let now = n.now;
-    let a = n.at(dev('A'));
-    let unb = a.make(6, &x(), Val::Undoes(blk_a), now).unwrap();
-    a.pending.get_mut(&dev('B')).unwrap().remove(&(6, x()));
-    n.queue.push_back((dev('A'), dev('B'), Item::Op(unb)));
+    let unb = n.at(dev('A')).make(6, &x(), Val::Undoes(blk_a), now).unwrap();
+    n.at(dev('A')).pending.get_mut(&dev('B')).unwrap().remove(&(6, unb.key.clone()));
+    n.queue.push_back((dev('A'), dev('B'), Item::Op(unb.clone())));
     n.run();
-    n.op('B', 5, &x(), s("block (B)"), if order == 0 { "AC" } else { "A" }, if order == 0 { "" } else { "C" });
-    assert!(n.at(dev('A')).pending[&dev('C')].contains(&(6, x())) && n.lww_id('A', 5, &x()).device_id == dev('B'));
+    let (to_c, lose_c) = if order == 0 { ("AC", "") } else { ("A", "C") };
+    n.op('B', 5, &x(), s("block (B)"), to_c, lose_c);
+    assert!(n.at(dev('A')).pending[&dev('C')].contains(&(6, unb.key.clone())));
+    assert_eq!(n.at(dev('A')).block_state(&x()).live().map(|b| b.device_id).collect::<Vec<_>>(), vec![dev('B')]);
     n.link('A', 'C', 0);
+    let sent: Vec<Op> = n.log.iter().filter_map(|(_, f, t, l)| match l {
+        Logged::Item(Item::Op(op)) if *f == dev('A') && *t == dev('C') => Some(op.clone()),
+        _ => None,
+    }).collect();
+    assert_eq!(sent.iter().rfind(|op| op.kind == 6).map(|op| op.val.clone()), Some(Val::Undoes(blk_a)), "the rebuilt Unblock names the stored target");
+    if order == 1 {
+        assert!(sent.iter().any(|op| op.kind == 5 && op.id.device_id == dev('B')), "A re-sends B's Block to C in the same round");
+    }
     for d in ['A', 'B', 'C'] {
         assert!(n.at(dev(d)).blocked(&x()), "{d}");
     }
@@ -578,32 +607,131 @@ fn sc_pending_unblock_target(order: u64) -> (Net, &'static str) {
     (n, "ABC")
 }
 
-/// Q-6d-3: an `AksUpdate` whose maker the current own manifest lists as revoked is refused, also
-/// with no kind 7 row stored. D made (9, 9) before it was revoked; A makes (3, 5), lost to B. Both
-/// reach B over A's session: order 0, D's first (refused, no row), order 1, A's first.
+/// Q-6d-3: an `AksUpdate` whose maker is revoked is refused, even with no kind 7 row stored. D made
+/// a set with the higher pair before its revocation; B, with no kind 7 row, gets D's op and A's
+/// over A's session. Order 0: D's first, refused, no row; order 1: A's first. B keeps A's set.
 fn sc_aks_revoked_maker(order: u64) -> (Net, &'static str) {
     let mut n = Net::new(devices("ABD", "ABD"));
     let now = n.now;
     let op_d = n.at(dev('D')).make(7, &acct(), Val::Aks { manifest_version: 9, aks_version: 9, set: pat(60, 318) }, now).unwrap();
     for d in ['A', 'B'] {
-        let x = n.at(dev(d));
-        x.manifest.remove(&dev('D'));
-        x.revoked.insert(dev('D'));
+        n.at(dev(d)).revoke_device(&dev('D'));
     }
-    let val_a = Val::Aks { manifest_version: 3, aks_version: 5, set: pat(61, 318) };
-    n.op('A', 7, &acct(), val_a.clone(), "", "B");
-    let op_a = Op { kind: 7, key: acct().to_vec(), id: n.lww_id('A', 7, &acct()), val: val_a.clone() };
-    assert_eq!(n.lww_val('B', 7, &acct()), None);
+    let op_a = n.op('A', 7, &acct(), aks(pat(61, 318)), "", "B");
+    assert!(n.lww_val('B', 7, &acct()).is_none());
     let (first, second) = if order == 0 { (op_d, op_a.clone()) } else { (op_a.clone(), op_d) };
     n.queue.push_back((dev('A'), dev('B'), Item::Op(first)));
     n.run();
-    let after_first = n.lww_val('B', 7, &acct());
-    assert_eq!(after_first, (order == 1).then(|| val_a.clone()), "order {order}: after the first");
+    let after_first = n.at(dev('B')).lww.get(&(7, acct().to_vec())).map(|r| r.id);
+    assert_eq!(after_first, (order == 1).then_some(op_a.id), "a revoked maker's set is refused with no row stored");
     n.queue.push_back((dev('A'), dev('B'), Item::Op(second)));
     n.run();
-    assert_eq!((n.lww_id('B', 7, &acct()), n.lww_val('B', 7, &acct())), (op_a.id, Some(val_a)));
+    assert_eq!(n.at(dev('B')).lww.get(&(7, acct().to_vec())).map(|r| (r.id, r.val.clone())), Some((op_a.id, op_a.val.clone())));
     n.link('A', 'B', 0);
     (n, "AB")
+}
+
+/// Q-S17: B blocks Y and unblocks it, naming its own `Block`; A blocks Y with a smaller id. A's
+/// `Block` is named by no `Unblock`, so Y ends blocked everywhere. Order 0: C has B's pair first,
+/// and A's `Block` comes by repair; order 1: C has A's `Block` first, and B's pair by repair.
+fn sc_older_block_survives(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABC", "ABC"));
+    let (c_first, c_late) = if order == 0 { ("C", "") } else { ("", "C") };
+    let blk_a = n.op('A', 5, &y(), s("block (A)"), c_late, &format!("B{c_first}")).id;
+    let blk_b = n.op('B', 5, &y(), s("block (B)"), c_first, &format!("A{c_late}")).id;
+    assert!(blk_a < blk_b, "A's Block has the smaller (counter, device_id)");
+    n.op('B', 6, &y(), Val::Undoes(blk_b), c_first, &format!("A{c_late}"));
+    assert_eq!(n.at(dev('C')).blocked(&y()), order == 1);
+    assert!(!n.at(dev('B')).blocked(&y()));
+    n.link('A', 'B', 0);
+    n.link('A', 'C', 0);
+    n.link('B', 'C', 0);
+    for d in ['A', 'B', 'C'] {
+        let x = n.at(dev(d));
+        assert!(x.blocked(&y()), "{d}");
+        assert_eq!(x.block_state(&y()).live().copied().collect::<Vec<_>>(), vec![blk_a], "{d}");
+    }
+    (n, "ABC")
+}
+
+/// Q-S19: A blocks X (B and C get it) and unblocks it; the `Unblock` is lost to both, and storing
+/// it marked it for B and for C. 91 days later the pair is past `SYNC_TOMBSTONE` but marked, so it
+/// stays whole; repair re-sends the `Unblock`, and X is unblocked everywhere. A digest from each
+/// whose kind 6 equals A's clears that peer's mark; with none left, A's pair moves to `sync_gone`.
+/// Order 0: A meets B first; order 1: C first.
+fn sc_unblock_waits_for_match(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABC", "ABC"));
+    let blk = n.op('A', 5, &x(), s("block (A)"), "BC", "").id;
+    let unb = n.op('A', 6, &x(), Val::Undoes(blk), "", "BC");
+    let marked = |n: &mut Net| -> String {
+        let a = n.at(dev('A'));
+        "ABC".chars().filter(|d| a.marks.get(&dev(*d)).is_some_and(|m| m.contains(&unb.key))).collect()
+    };
+    n.advance(91 * DAY);
+    assert!(n.lww_val('A', 6, &unb.key).is_some() && n.lww_val('A', 5, &unb.key).is_some(), "past 90 days, kept whole: marks left");
+    assert_eq!(marked(&mut n), "BC");
+    assert!(n.at(dev('B')).blocked(&x()) && n.at(dev('C')).blocked(&x()) && !n.at(dev('A')).blocked(&x()));
+    let (first, second) = if order == 0 { ('B', 'C') } else { ('C', 'B') };
+    n.link('A', first, 0);
+    n.link('A', second, 0);
+    for d in ['A', 'B', 'C'] {
+        assert!(!n.at(dev(d)).blocked(&x()), "{d}");
+    }
+    assert_eq!(marked(&mut n), "BC", "the digests before the repair did not match kind 6");
+    n.unlink('A', 'B');
+    n.unlink('A', 'C');
+    n.advance(2 * HOUR);
+    n.link('A', first, 0);
+    assert_eq!(marked(&mut n), second.to_string(), "one peer's mark cleared; the other's left");
+    n.link('A', second, 0);
+    n.advance(HOUR);
+    assert!(n.lww_val('A', 6, &unb.key).is_none() && n.lww_val('A', 5, &unb.key).is_none(), "both matched: A's pair shrinks");
+    assert!(n.lww_val('B', 6, &unb.key).is_some() && n.lww_val('C', 6, &unb.key).is_some(), "B and C keep theirs for 90 days from their own copy");
+    (n, "ABC")
+}
+
+/// Q-S20 as changed (orch, 2026-12-17): B blocks X, delivered to A and lost to C; A unblocks it,
+/// delivered to B and C. Every re-sent `Block` to C is lost too, so C holds only the `Unblock`,
+/// while every kind 6 digest matches and clears the marks. 91 days later A and B have gone pairs
+/// and C a lone gone `Unblock`. A held copy of B's `Block` then reaches C, which stores it as a
+/// gone kind 5 row and sends the `Unblock` back, so the kind 5 digests agree. Order 0: the copy
+/// comes from B; order 1: from A.
+fn sc_late_block_after_shrink(order: u64) -> (Net, &'static str) {
+    let mut n = Net::new(devices("ABC", "ABC"));
+    let held = n.op('B', 5, &x(), s("block (B)"), "A", "C");
+    n.op('A', 6, &x(), Val::Undoes(held.id), "BC", "");
+    n.drop = Some(|_, to, op| to == dev('C') && op.kind == 5);
+    n.link('A', 'C', 0);
+    n.link('B', 'C', 0);
+    n.drop = None;
+    n.link('A', 'B', 0);
+    for d in ['A', 'B', 'C'] {
+        assert!(!n.at(dev(d)).marks.values().any(|m| m.contains(&held.key)), "{d}: every kind 6 digest matched");
+    }
+    assert!(n.lww_val('C', 5, &held.key).is_none(), "C never got the Block");
+    for (a, b) in [('A', 'B'), ('A', 'C'), ('B', 'C')] {
+        n.unlink(a, b);
+    }
+    n.advance(91 * DAY);
+    let kinds = |n: &mut Net, d: char| -> Vec<u8> {
+        let mut v: Vec<u8> = n.at(dev(d)).gone.iter().map(|g| g.0).collect();
+        v.sort_unstable();
+        v
+    };
+    for d in ['A', 'B', 'C'] {
+        assert!(n.at(dev(d)).lww.is_empty(), "{d}");
+    }
+    assert_eq!((kinds(&mut n, 'A'), kinds(&mut n, 'B'), kinds(&mut n, 'C')), (vec![5, 6], vec![5, 6], vec![6]));
+    assert_ne!(n.digests('C').get(5), n.digests('A').get(5));
+    let src = if order == 0 { 'B' } else { 'A' };
+    n.queue.push_back((dev(src), dev('C'), Item::Op(held)));
+    n.run();
+    assert_eq!(kinds(&mut n, 'C'), vec![5, 6], "C keeps the late Block as a gone kind 5 row");
+    assert_eq!(n.digests('C').get(5), n.digests('A').get(5));
+    for d in ['A', 'B', 'C'] {
+        assert!(!n.at(dev(d)).blocked(&x()), "{d}");
+    }
+    (n, "ABC")
 }
 
 fn name(d: &Dev) -> String {
@@ -653,7 +781,7 @@ fn check_scenario(recs: &[Rec], scenario: &str, build: fn(u64) -> (Net, &'static
 
 type Scenario = (&'static str, fn(u64) -> (Net, &'static str));
 
-const SCENARIOS: [Scenario; 11] = [
+const SCENARIOS: [Scenario; 14] = [
     ("lost_update", sc_lost_update),
     ("unblock_after_revoke", sc_unblock_after_revoke),
     ("block_newer_than_unblock", sc_block_newer_than_unblock),
@@ -665,6 +793,9 @@ const SCENARIOS: [Scenario; 11] = [
     ("quiet_after_no_change", sc_quiet),
     ("paging_and_cut", sc_paging_and_cut),
     ("aks_revoked_maker", sc_aks_revoked_maker),
+    ("older_block_survives", sc_older_block_survives),
+    ("unblock_waits_for_match", sc_unblock_waits_for_match),
+    ("late_block_after_shrink", sc_late_block_after_shrink),
 ];
 
 #[test]
@@ -696,7 +827,7 @@ fn a_rebuilt_unblock_names_what_the_user_undid() {
         for order in [0u64, 1] {
             let mut n = Net::new(devices("ABC", "ABC"));
             n.op('A', 5, &x(), s("block (A)"), "BC", "");
-            let b5 = n.lww_id('A', 5, &x());
+            let b5 = n.block_id('A');
             // op 6 waits for C (sync_pending), or is lost on its way (repair)
             let now = n.now;
             let u = n.at(dev('A')).make(6, &x(), Val::Undoes(b5), now).unwrap();
@@ -833,4 +964,149 @@ fn a_dropped_op_still_moves_the_clock() {
     b.recv(dev('D'), &Item::Op(Op { kind: 3, key: x(), id: id(260, 'D'), val: s("from a revoked session") }), T0).unwrap();
     b.recv(dev('A'), &Item::Op(Op { kind: 3, key: x(), id: id(250 + (1 << 32) + 1, 'A'), val: s("too far") }), T0).unwrap();
     assert_eq!((&b.lww, b.clock.counter()), (&before, 250), "dropped before the counter check");
+}
+
+fn digest_item(by: Dev, counter: u64, d: SyncDigest) -> Item {
+    Item::Bytes(SyncOp { id: OpId { counter, device_id: by }, body: SyncBody::SyncDigest(d) }.encode().unwrap().to_vec())
+}
+
+fn bop(kind: u8, acc: &[u8; 32], named: OpId, id: OpId) -> Op {
+    let val = if kind == 6 { Val::Undoes(named) } else { s("block") };
+    Op { kind, key: block_key(acc, &named).to_vec(), id, val }
+}
+
+/// The reference's rule tests for Q-S17 to Q-S20 (`sync_tests.py`, orch/ref-block-keys), on
+/// `syncsm`: keys, the Cloud helper's case, one user unblock, the pair's 90 days, the marks, and a
+/// re-sent `Block` or `Unblock` of a gone pair.
+#[test]
+fn the_block_rules_match_the_references_tests() {
+    let (a, b, d) = (dev('A'), dev('B'), dev('D'));
+    let yy = acc_x();
+    let one = |me: Dev, man: &[Dev]| SyncDevice::new(me, acct(), root_seed(), man, &[]);
+    // keys
+    let mut q = one(b, &[a, b]);
+    q.recv(a, &Item::Op(Op { kind: 5, key: x(), id: id(5, 'A'), val: s("block") }), T0).unwrap();
+    assert!(!q.blocked(&x()) && q.lww.is_empty(), "a Block with a 32 B key is dropped");
+    q.recv(a, &Item::Op(Op { kind: 5, key: block_key(&yy, &id(4, 'A')).to_vec(), id: id(5, 'A'), val: s("block") }), T0).unwrap();
+    assert!(q.lww.is_empty(), "a Block whose key does not carry its own id is dropped");
+    q.recv(a, &Item::Op(Op { kind: 6, key: block_key(&yy, &id(4, 'A')).to_vec(), id: id(6, 'A'), val: Val::Undoes(id(3, 'A')) }), T0).unwrap();
+    assert!(q.lww.is_empty(), "an Unblock whose key does not carry its undoes is dropped");
+    q.recv(a, &Item::Op(Op { kind: 6, key: block_key(&yy, &id(0, 'A')).to_vec(), id: id(6, 'A'), val: Val::Undoes(id(0, 'A')) }), T0).unwrap();
+    assert!(q.lww.is_empty(), "an Unblock naming counter 0 is dropped");
+    // the Cloud helper's case: B blocks and unblocks; A blocks with a smaller id
+    q.recv(b, &Item::Op(bop(5, &yy, id(9, 'B'), id(9, 'B'))), T0).unwrap();
+    q.recv(b, &Item::Op(bop(6, &yy, id(9, 'B'), id(10, 'B'))), T0).unwrap();
+    q.recv(a, &Item::Op(bop(5, &yy, id(8, 'A'), id(8, 'A'))), T0).unwrap();
+    assert!(q.blocked(&x()), "an older Block (8, A) keeps the account blocked after (9, B) is undone");
+    assert_eq!(q.block_state(&x()).live().copied().collect::<Vec<_>>(), vec![id(8, 'A')]);
+    let mut q2 = one(b, &[a, b]);
+    q2.recv(b, &Item::Op(bop(6, &yy, id(9, 'B'), id(10, 'B'))), T0).unwrap();
+    assert!(!q2.blocked(&x()) && q2.lww.contains_key(&(6, block_key(&yy, &id(9, 'B')).to_vec())), "an Unblock before its Block");
+    q2.recv(b, &Item::Op(bop(5, &yy, id(9, 'B'), id(9, 'B'))), T0).unwrap();
+    assert!(q2.lww.contains_key(&(5, block_key(&yy, &id(9, 'B')).to_vec())) && !q2.blocked(&x()), "its Block arriving later is stored and stays undone");
+    // one user unblock: one Unblock per live Block
+    let mut u = one(a, &[a, b]);
+    u.recv(b, &Item::Op(bop(5, &yy, id(3, 'B'), id(3, 'B'))), T0).unwrap();
+    let mine = u.block(&x(), s("new block"), T0).unwrap().id;
+    let ops = u.unblock(&x(), T0).unwrap();
+    let mut want = vec![id(3, 'B'), mine];
+    want.sort_by_key(|i| block_key(&yy, i));
+    assert_eq!(ops.iter().map(|o| o.val.clone()).collect::<Vec<_>>(), want.into_iter().map(Val::Undoes).collect::<Vec<_>>());
+    assert!(!u.blocked(&x()));
+    // the pair moves to sync_gone 90 days after its Unblock, once B has matched kind 6
+    let k3 = block_key(&yy, &id(3, 'B')).to_vec();
+    let mut g = one(a, &[a, b]);
+    g.recv(b, &Item::Op(bop(5, &yy, id(3, 'B'), id(3, 'B'))), T0).unwrap();
+    g.recv(b, &Item::Op(bop(6, &yy, id(3, 'B'), id(4, 'B'))), T0).unwrap();
+    g.tick(T0 + tomb() - 1).unwrap();
+    assert!(g.lww.contains_key(&(5, k3.clone())) && g.lww.contains_key(&(6, k3.clone())), "kept until 90 days after the Unblock");
+    g.tick(T0 + tomb()).unwrap();
+    assert!(g.lww.contains_key(&(5, k3.clone())) && g.lww.contains_key(&(6, k3.clone())), "Q-S19: kept whole while B is marked");
+    let mut other = g.digests().unwrap();
+    other.digests[DIGEST_KINDS.iter().position(|&k| k == 6).unwrap()] = kind_digest(6, &[]);
+    g.recv(b, &digest_item(b, 5, other), T0 + tomb() + 1).unwrap();
+    g.tick(T0 + tomb() + 1).unwrap();
+    assert!(g.lww.contains_key(&(6, k3.clone())), "a digest from B with another kind 6 digest does not count");
+    let own = g.digests().unwrap();
+    g.recv(b, &digest_item(b, 6, own), T0 + tomb() + 2).unwrap();
+    g.tick(T0 + tomb() + 2).unwrap();
+    assert!(g.lww.is_empty() && g.gone.iter().map(|e| e.0).collect::<std::collections::BTreeSet<u8>>() == std::collections::BTreeSet::from([5, 6]), "after a matching kind 6 digest from B, both move to sync_gone");
+    // marks: one per other device, cleared by a matching kind 6 digest
+    let mut m = one(a, &[a, b, d]);
+    m.recv(b, &Item::Op(bop(6, &yy, id(3, 'B'), id(4, 'B'))), T0).unwrap();
+    let marked = |m: &SyncDevice| -> Vec<Dev> { m.marks.iter().filter(|(_, ks)| ks.contains(&k3)).map(|(d, _)| *d).collect() };
+    assert_eq!(marked(&m), vec![b, d], "a stored Unblock gets a mark for each other device");
+    m.revoke_device(&d);
+    assert_eq!(marked(&m), vec![b], "a revoked device's marks are dropped");
+    let (e5, e6) = ([0xE5; 16], [0xE6; 16]);
+    m.link_device(e5);
+    assert_eq!(marked(&m), vec![b, e5], "a newly linked device gets a mark on every kind 6 row");
+    let own = m.digests().unwrap();
+    m.recv(b, &digest_item(b, 5, own), T0 + 1).unwrap();
+    assert_eq!(marked(&m), vec![e5], "a matching kind 6 digest clears that peer's marks only");
+    m.tick(T0 + tomb()).unwrap();
+    assert!(m.lww.contains_key(&(6, k3.clone())), "90 days over with a mark left: kept whole");
+    m.link_device(e6);
+    let own = m.digests().unwrap();
+    m.recv(e5, &digest_item(e5, 6, own), T0 + 2).unwrap();
+    m.tick(T0 + tomb()).unwrap();
+    assert!(m.lww.contains_key(&(6, k3.clone())) && marked(&m) == vec![e6], "a device linked later than the match still holds a mark");
+    let own = m.digests().unwrap();
+    m.recv(e6, &digest_item(e6, 7, own), T0 + 3).unwrap();
+    m.tick(T0 + tomb()).unwrap();
+    assert!(m.lww.is_empty() && m.gone.iter().all(|e| e.0 == 6) && m.gone.len() == 1, "a lone Unblock with no mark left moves to sync_gone alone (Q-S20)");
+    // beyond the reference's tests, by its rule (Q-S17: an op of kind 5 or 6 whose pair is gone is
+    // dropped): an Unblock of a gone pair with another id is dropped, sends nothing back and
+    // leaves sync_gone as it was (before any send-back of this round)
+    let gone = g.gone.clone();
+    for u in [id(2, 'B'), id(11, 'B')] {
+        assert!(g.recv(b, &Item::Op(bop(6, &yy, id(3, 'B'), u)), T0 + tomb()).unwrap().is_empty(), "{u:?}");
+        assert_eq!(g.gone, gone, "{u:?}");
+    }
+    // a re-sent Block of a gone pair: dropped, its Unblock sent back under its stored id, once per round
+    let d5 = g.digests().unwrap();
+    let back = g.recv(b, &Item::Op(bop(5, &yy, id(3, 'B'), id(3, 'B'))), T0 + tomb()).unwrap();
+    assert!(!g.blocked(&x()) && g.digests().unwrap() == d5);
+    assert_eq!(back.len(), 1);
+    assert!(matches!(&back[0], (p, Item::Op(o)) if *p == b && (o.kind, &o.key, o.id, &o.val) == (6, &k3, id(4, 'B'), &Val::Undoes(id(3, 'B')))));
+    assert!(g.recv(b, &Item::Op(bop(5, &yy, id(3, 'B'), id(3, 'B'))), T0 + tomb()).unwrap().is_empty(), "only once per round");
+    assert!(g.recv(b, &Item::Op(bop(6, &yy, id(3, 'B'), id(4, 'B'))), T0 + tomb()).unwrap().is_empty() && g.lww.is_empty(), "a re-sent Unblock of a gone pair is dropped");
+    // Q-S20 as changed (orch, 2026-12-17): after a lone Unblock shrank, a copy of its Block is
+    // dropped as a live row, its Unblock goes back, and it is stored as a gone kind 5 row, so the
+    // kind 5 digest equals a device's that held the pair; a second copy adds nothing
+    let kinds = |m: &SyncDevice| -> Vec<u8> {
+        let mut v: Vec<u8> = m.gone.iter().map(|e| e.0).collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(kinds(&m), vec![6], "before: the lone Unblock left no kind 5 gone row");
+    let back = m.recv(b, &Item::Op(bop(5, &yy, id(3, 'B'), id(3, 'B'))), T0 + tomb()).unwrap();
+    assert_eq!(back.len(), 1);
+    assert!(!m.blocked(&x()) && m.lww.is_empty() && kinds(&m) == vec![5, 6], "a gone kind 5 row, not a live row");
+    assert_eq!(m.digests().unwrap().get(5), g.digests().unwrap().get(5), "its kind 5 digest equals a device's that held the pair");
+    let before = m.gone.clone();
+    m.recv(b, &Item::Op(bop(5, &yy, id(3, 'B'), id(3, 'B'))), T0 + tomb() + 1).unwrap();
+    assert_eq!(m.gone, before, "a second copy adds nothing");
+    // a link (orch, 2026-12-17): E adds no mark for N on its kind 6 rows; N marks every other
+    // device but E
+    let n0 = [0xE7; 16];
+    let marked = |m: &SyncDevice, key: &[u8]| -> Vec<Dev> { m.marks.iter().filter(|(_, ks)| ks.contains(key)).map(|(d, _)| *d).collect() };
+    let mut e = one(a, &[a, b]);
+    e.recv(b, &Item::Op(bop(6, &yy, id(3, 'B'), id(4, 'B'))), T0).unwrap();
+    e.link_device_here(n0);
+    assert_eq!(marked(&e, &k3), vec![b], "E, linking N, adds no mark for N on its existing kind 6 rows");
+    let mut n = one(n0, &[a, b, n0]);
+    n.load_transfer(e.lww.clone(), e.gone.clone(), a).unwrap();
+    assert_eq!(marked(&n, &k3), vec![b], "N marks every other device except E on the transferred kind 6 rows");
+    let k5 = block_key(&yy, &id(5, 'B')).to_vec();
+    e.recv(b, &Item::Op(bop(6, &yy, id(5, 'B'), id(6, 'B'))), T0 + 1).unwrap();
+    assert_eq!(marked(&e, &k5), vec![b, n0], "a kind 6 row stored after the commit point gets a mark for N as usual");
+    let mut c3 = one(b, &[a, b]);
+    c3.recv(a, &Item::Op(bop(6, &yy, id(3, 'B'), id(4, 'B'))), T0).unwrap();
+    c3.link_device(n0);
+    assert!(marked(&c3, &k3).contains(&n0), "another own device that learns of N adds a mark for N");
+}
+
+fn tomb() -> u64 {
+    hp_wire::consts::SYNC_TOMBSTONE.as_millis() as u64
 }

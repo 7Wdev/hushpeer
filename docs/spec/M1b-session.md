@@ -701,7 +701,7 @@ Every ratchet envelope has this layout; neither the content length nor the state
 | Field | Len | Rules |
 |---|---|---|
 | `dtype` | 1 | `0x01` Inline, `0x02` Pointer, `0x03` Ack, `0x04` Setup |
-| `flags` | 1 | bit 0 `self_sync`, bit 1 `resend` (answer to a gap request); others zero |
+| `flags` | 1 | bit 0 `self_sync`, bit 1 `resend` (answer to a gap request); from M5a step 6b bit 2 `forward`, only with bits 0 and 1 and an Inline or Pointer body, between own devices only (M5a §4.5); others zero |
 | `conv_peer` | 32 | present iff `self_sync`: the other account of the conversation |
 | `orig_device` | 16 | present iff `resend`: the device that originally sent the content (C6) |
 | body | rest | Inline: a content object (§9.1). Pointer: `CK 32 ‖ content_hash 32 ‖ content_len u32 ‖ count u16` (C4). Ack: empty. Setup: empty, or a content object |

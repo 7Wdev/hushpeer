@@ -60,6 +60,10 @@ fn the_key_hash_is_keyed_by_the_account_and_the_kind() {
     assert_eq!(gone_entry(sync_kind::CONTACT_REMOVED, h, id(5, A)).unwrap(), ok);
     assert!(gone_entry(sync_kind::CONTACT_ADDED, h, id(5, A)).is_err());
     assert!(gone_entry(sync_kind::INVITE_REVOKED, h, id(5, A)).is_ok());
+    // a Block with its Unblock, or a lone Unblock, shrinks too (§4.3, Q-S20)
+    assert!(gone_entry(sync_kind::BLOCK, h, id(5, A)).is_ok());
+    assert!(gone_entry(sync_kind::UNBLOCK, h, id(5, A)).is_ok());
+    assert!(gone_entry(sync_kind::CONTACT_UPDATE, h, id(5, A)).is_err());
 }
 
 #[test]

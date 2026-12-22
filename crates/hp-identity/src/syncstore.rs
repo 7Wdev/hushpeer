@@ -5,6 +5,14 @@
 //! at its key with the id stored in `sync_lww`, the entries and digests, the answers to a peer's
 //! `SyncDigest` and `SyncList`, shrinking old removals to `sync_gone`, and `sync_hash_key`.
 //!
+//! **Blocks** (§4.3; orch's ruling on the Block keys, issue #1): each `Block` is a
+//! `sync_lww` row of its own, keyed by `block_key(account, its id)`, with its `blocked_ms` and
+//! `source`; each `Unblock` is a row keyed by the `Block` it names. An account is blocked while
+//! some `Block` has no `Unblock` naming it; the `blocklist` row then shows the newest such
+//! `Block`'s values. An `Unblock` row (with its `Block`) shrinks to `sync_gone` after
+//! `SYNC_TOMBSTONE` once no `sync_mark` row is left for it, that is once every own other device has
+//! shown an equal kind 6 digest.
+//!
 //! **Bodies.** An op's body is applied to, and rebuilt from, the tables only for the kinds of
 //! [`BODY_KINDS`] so far: `ContactAdded`, `ContactPrekey`, `ContactUpdate`, `ContactRemoved`,
 //! `Block`, `Unblock`, `AksUpdate`, the invite kinds 8 to 11, `RequestDone`, `Setting`,
@@ -22,14 +30,14 @@
 //!
 //! Nothing here logs: key hashes, keys and account ids stay out of every trace.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hp_crypto::SecretBytes;
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::{BucketKind, ColumnSealer, Store};
 use hp_wire::consts::{ACCOUNT_ID_LEN, DEVICE_ID_LEN, INVITE_LIFETIME, SYNC_KEY_HASH_LEN, SYNC_TOMBSTONE, TAG_LEN};
-use hp_wire::devrecord::{InviteRow, Setting, UserText};
-use hp_wire::sync::{sync_kind, ListEntry, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
+use hp_wire::devrecord::{InviteRow, Setting, StateItem, UserText};
+use hp_wire::sync::{block_key, split_block_key, sync_kind, ListEntry, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
 use hp_wire::{Manifest, SecretKey32};
 use rand_core::CryptoRng;
 
@@ -186,26 +194,30 @@ fn lww_id(conn: &Connection, kind: u8, key: &[u8]) -> Result<Option<OpId>> {
 
 /// Block state of `account` from its stored `Block` and `Unblock` rows (§4.3).
 pub fn block_state(conn: &Connection, account: &[u8]) -> Result<BlockState> {
-    let block = lww_id(conn, sync_kind::BLOCK, account)?;
-    let u: Option<(i64, Vec<u8>, Option<Vec<u8>>)> = conn
-        .query_row("SELECT counter, device_id, undoes FROM sync_lww WHERE kind = 6 AND key = ?1", [account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?;
-    let unblock = match u {
-        Some((c, d, Some(n))) => Some((id_of(c, &d)?, undoes_of(&n)?)),
-        Some(_) => return Err(IdentityError::Corrupt("sync_lww.undoes")),
-        None => None,
-    };
-    Ok(BlockState { block, unblock })
+    let mut st = BlockState::default();
+    let mut q = conn.prepare("SELECT kind, key, counter, device_id FROM sync_lww WHERE kind IN (5, 6) AND substr(key, 1, 32) = ?1")?;
+    let rows: Vec<(u8, Vec<u8>, i64, Vec<u8>)> = q.query_map([account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<core::result::Result<_, _>>()?;
+    for (k, key, c, d) in rows {
+        let (_, named) = split_block_key(&key).ok_or(IdentityError::Corrupt("sync_lww block key"))?;
+        let id = id_of(c, &d)?;
+        if k == sync_kind::BLOCK {
+            st.on_block(id);
+        } else {
+            st.on_unblock(id, named);
+        }
+    }
+    Ok(st)
 }
 
-/// The key of an op (§4.4, the key bytes), for the kinds of [`BODY_KINDS`]. `own` is the own
-/// `account_id`, the key of an `AksUpdate`.
-pub fn key_of(body: &SyncBody, own: &[u8; ACCOUNT_ID_LEN]) -> Option<Vec<u8>> {
+/// The key of an op with id `id` (§4.4, the key bytes), for the kinds of [`BODY_KINDS`]: a
+/// `Block`'s is the `block_key` of its own id, an `Unblock`'s that of the `Block` it names. `own`
+/// is the own `account_id`, the key of an `AksUpdate`.
+pub fn key_of(id: &OpId, body: &SyncBody, own: &[u8; ACCOUNT_ID_LEN]) -> Option<Vec<u8>> {
     match body {
         SyncBody::AksUpdate(_) => Some(own.to_vec()),
-        SyncBody::ContactUpdate { account_id, .. } | SyncBody::ContactRemoved { account_id } | SyncBody::Block { account_id, .. } | SyncBody::Unblock { account_id, .. } => {
-            Some(account_id.to_vec())
-        }
+        SyncBody::ContactUpdate { account_id, .. } | SyncBody::ContactRemoved { account_id } => Some(account_id.to_vec()),
+        SyncBody::Block { account_id, .. } => Some(block_key(account_id, id).to_vec()),
+        SyncBody::Unblock { account_id, undoes } => Some(block_key(account_id, undoes).to_vec()),
         SyncBody::MailboxExclude { account_id, .. } => Some(account_id.to_vec()),
         SyncBody::ContactAdded(c) => Some(c.row.account_id.to_vec()),
         SyncBody::ContactPrekey { account_id, record } => Some([&account_id[..], &record.device_id[..]].concat()),
@@ -420,14 +432,38 @@ fn removal_body(removal: u8, owner: &[u8]) -> Option<SyncBody> {
     }
 }
 
-/// M1a §8.5 on this device for a `Block` op: no rotation of its own (the device that blocked
-/// requests it, and the new set arrives by `AksUpdate`). A blocked owner's duty ends here (§5.6);
+/// The `blocklist` row of `account` after its `Block` or `Unblock` rows changed (§4.3): while
+/// some `Block` stands, the row shows the newest such `Block`'s `blocked_ms` and `source`, the
+/// same on every device (orch's ruling, rule 5), and an account blocked just now loses its
+/// contact state (M1a §8.5, without a rotation of its own: the device that blocked requests it,
+/// and the new set arrives by `AksUpdate`). With every `Block` undone the row goes. An account
+/// with no `Block` row at all (blocked before sync ops were made) keeps its row. While a `Block`
+/// stands, a blocked owner's mailbox duty ends here (§5.6; `news.duties_changed` when one did);
 /// [`receive`] deletes its bucket after the commit.
-/// Returns whether a duty ended.
-fn block_here(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], blocked_ms: u64, source: u8) -> Result<bool> {
-    tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&account[..], blocked_ms as i64, source])?;
-    drop_contact_state(tx, account)?;
-    mailbox_store::end_duty(tx, account)
+fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], news: &mut MailboxNews) -> Result<Option<Effect>> {
+    let st = block_state(tx, account)?;
+    let was = tx.query_row("SELECT 1 FROM blocklist WHERE account_id = ?1", [&account[..]], |_| Ok(())).optional()?.is_some();
+    match st.newest_live() {
+        Some(id) => {
+            let (ms, source): (i64, u8) =
+                tx.query_row("SELECT blocked_ms, source FROM sync_lww WHERE kind = 5 AND key = ?1", [&block_key(account, &id)[..]], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            tx.execute(
+                "INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3) ON CONFLICT (account_id) DO UPDATE SET blocked_ms = excluded.blocked_ms, source = excluded.source",
+                params![&account[..], ms, source],
+            )?;
+            news.duties_changed |= mailbox_store::end_duty(tx, account)?;
+            if was {
+                return Ok(None);
+            }
+            drop_contact_state(tx, account)?;
+            Ok(Some(Effect::Blocked(*account)))
+        }
+        None if was && !st.blocks.is_empty() => {
+            tx.execute("DELETE FROM blocklist WHERE account_id = ?1", [&account[..]])?;
+            Ok(Some(Effect::Unblocked(*account)))
+        }
+        None => Ok(None),
+    }
 }
 
 /// The rows `account::block` deletes (its stored manifest stays, as there).
@@ -440,6 +476,8 @@ fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> R
     }
     // a removed or blocked account is no mailbox (§5.2)
     tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account[..]])?;
+    // nor forwarded, offered or re-sent to (§4.5, B9)
+    crate::account::drop_forwards(tx, account)?;
     Ok(())
 }
 
@@ -632,21 +670,7 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
                 _ => None,
             }
         }
-        SyncBody::Block { account_id, blocked_ms, source } => {
-            if block_state(tx, account_id)?.blocked() {
-                news.duties_changed |= block_here(tx, account_id, *blocked_ms, *source)?;
-                Some(Effect::Blocked(*account_id))
-            } else {
-                None
-            }
-        }
-        SyncBody::Unblock { account_id, .. } => {
-            if !block_state(tx, account_id)?.blocked() && tx.execute("DELETE FROM blocklist WHERE account_id = ?1", [&account_id[..]])? > 0 {
-                Some(Effect::Unblocked(*account_id))
-            } else {
-                None
-            }
-        }
+        SyncBody::Block { account_id, .. } | SyncBody::Unblock { account_id, .. } => refresh_block(tx, account_id, news)?,
         SyncBody::MailboxExclude { account_id, excluded } => {
             if *excluded {
                 tx.execute("INSERT OR IGNORE INTO mailbox_exclude (account_id) VALUES (?1)", [&account_id[..]])?;
@@ -726,6 +750,44 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
     })
 }
 
+/// A `Block` or `Unblock` from `session` whose pair is in `sync_gone` (§4.3; Q-S17, Q-S18,
+/// Q-S20), as [`crate::syncsm`]: `None` if it is not; otherwise the op is dropped, whatever its
+/// id, and what to send back comes (`Some(None)`: nothing). Only a `Block` whose `Unblock` is
+/// gone gets that `Unblock` back, under its stored id, once per round, and is kept as a gone
+/// kind 5 row if there is none (a lone `Unblock` left none); an `Unblock` changes nothing.
+fn block_gone(tx: &Transaction<'_>, hk: &SyncHashKey, mem: &mut RepairMemory, session: Dev, op: &SyncOp, account: &[u8; ACCOUNT_ID_LEN], key: &[u8]) -> Result<Option<Option<SyncOp>>> {
+    let Some((_, named)) = split_block_key(key) else { return Ok(None) };
+    let gone = |kind: u8| -> Result<Option<OpId>> {
+        let h = hk.key_hash(kind, key);
+        let mut st = tx.prepare("SELECT counter, device_id FROM sync_gone WHERE kind = ?1 AND key_hash = ?2")?;
+        let rows: Vec<(i64, Vec<u8>)> = st.query_map(params![kind, &h[..]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<core::result::Result<_, _>>()?;
+        let mut min: Option<OpId> = None;
+        for (c, d) in rows {
+            let id = id_of(c, &d)?;
+            min = Some(min.map_or(id, |m| m.min(id)));
+        }
+        Ok(min)
+    };
+    let is_block = matches!(op.body, SyncBody::Block { .. });
+    let g6 = gone(sync_kind::UNBLOCK)?;
+    let g5 = if is_block { gone(sync_kind::BLOCK)? } else { None };
+    if g6.is_none() && g5.is_none() {
+        return Ok(None);
+    }
+    if is_block && g6.is_some() && g5.is_none() {
+        // Q-S20 as changed (orch, 2026-12-17): kept as a gone kind 5 row, so the kind 5 digests
+        // agree with a device that held the pair
+        let h5 = hk.key_hash(sync_kind::BLOCK, key);
+        tx.execute("INSERT OR IGNORE INTO sync_gone (kind, key_hash, counter, device_id) VALUES (5, ?1, ?2, ?3)", params![&h5[..], op.id.counter as i64, &op.id.device_id[..]])?;
+    }
+    match g6 {
+        Some(gid) if is_block && mem.send_back_once(session, sync_kind::UNBLOCK, key) => {
+            Ok(Some(Some(SyncOp { id: gid, body: SyncBody::Unblock { undoes: named, account_id: *account } })))
+        }
+        _ => Ok(Some(None)),
+    }
+}
+
 /// Applies `op` (§4.2, §4.4). `session` is the own device whose session it came over, `None` for
 /// an op made here. Mirrors [`crate::syncsm`]'s `apply`: the sender and the counter (the clock
 /// moves even if a later rule drops the op), the removal guard (with the send-back against
@@ -787,9 +849,18 @@ fn apply_op_in(
         }
         return Ok(out);
     }
-    let Some(key) = key_of(&op.body, &own.account) else { return Ok(out) };
+    let Some(key) = key_of(&op.id, &op.body, &own.account) else { return Ok(out) };
     if names_own(&op.body, &own.account) || !body_ok(&op.body) {
         return Ok(out);
+    }
+    // a Block or Unblock whose Unblock is gone (Q-S18); one made here is new and cannot be
+    // (orch 7808489675 point 6), so a block needs no hash key
+    if let (SyncBody::Block { account_id, .. } | SyncBody::Unblock { account_id, .. }, Some(s)) = (&op.body, session) {
+        let hk = hk.ok_or(IdentityError::InvalidInput("sync hash key"))?;
+        if let Some(back) = block_gone(tx, hk, mem, s, op, account_id, &key)? {
+            out.send_back = back;
+            return Ok(out);
+        }
     }
     // a removal guards its key; one held only as sync_gone is sent back (Q-S2, Q-S3, Q-S8)
     let (rid, hit) = removal_id(tx, hk, kind, &key)?;
@@ -833,7 +904,7 @@ fn apply_op_in(
     if lww_id(tx, kind, &key)?.is_some_and(|s| s >= op.id) {
         return Ok(out);
     }
-    put_row(tx, kind, &key, op, now_ms)?;
+    put_row(tx, own, kind, &key, op, now_ms)?;
     out.stored = true;
     out.effect = apply_body(tx, own, &op.body, &mut Sealing { sealer, rng }, &mut out.mailbox, now_ms)?;
     for slot in std::mem::take(&mut out.mailbox.reassert) {
@@ -844,24 +915,36 @@ fn apply_op_in(
 
 /// Stores `op` as the newest at `(kind, key)` (its `sync_lww` row, a removal's tombstone and the
 /// `undoes` of an `Unblock`), then a removal's deletions and the orphan rule (§4.4).
-fn put_row(tx: &Transaction<'_>, kind: u8, key: &[u8], op: &SyncOp, now_ms: u64) -> Result<()> {
+fn put_row(tx: &Transaction<'_>, own: &OwnDevices, kind: u8, key: &[u8], op: &SyncOp, now_ms: u64) -> Result<()> {
     let cov = covered(kind);
-    // a removal's tombstone; a `RequestDone` is kept as long as a link is (opkinds), so a request
-    // sent again is not stored again ([`request_done`]), and then deleted ([`shrink`])
+    // a removal's tombstone, and an `Unblock`'s (Q-S19); a `RequestDone` is kept as long as a
+    // link is (opkinds), so a request sent again is not stored again ([`request_done`]), and then
+    // deleted ([`shrink`])
     let until = if kind == sync_kind::REQUEST_DONE {
         Some(now_ms.saturating_add(INVITE_LIFETIME.as_millis() as u64) as i64)
     } else {
-        (!cov.is_empty()).then(|| now_ms.saturating_add(SYNC_TOMBSTONE.as_millis() as u64) as i64)
+        (!cov.is_empty() || kind == sync_kind::UNBLOCK).then(|| now_ms.saturating_add(SYNC_TOMBSTONE.as_millis() as u64) as i64)
     };
     let undoes = match &op.body {
         SyncBody::Unblock { undoes, .. } => Some(undoes_bytes(undoes)),
         _ => None,
     };
+    let (blocked_ms, source) = match &op.body {
+        SyncBody::Block { blocked_ms, source, .. } => (Some(i64::try_from(*blocked_ms).map_err(|_| IdentityError::InvalidInput("blocked_ms"))?), Some(*source)),
+        _ => (None, None),
+    };
     tx.execute(
-        "INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms, undoes) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-         ON CONFLICT (kind, key) DO UPDATE SET counter = excluded.counter, device_id = excluded.device_id, tombstone_until_ms = excluded.tombstone_until_ms, undoes = excluded.undoes",
-        params![kind, key, op.id.counter as i64, &op.id.device_id[..], until, undoes],
+        "INSERT INTO sync_lww (kind, key, counter, device_id, tombstone_until_ms, undoes, blocked_ms, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT (kind, key) DO UPDATE SET counter = excluded.counter, device_id = excluded.device_id, tombstone_until_ms = excluded.tombstone_until_ms, undoes = excluded.undoes, \
+         blocked_ms = excluded.blocked_ms, source = excluded.source",
+        params![kind, key, op.id.counter as i64, &op.id.device_id[..], until, undoes, blocked_ms, source],
     )?;
+    if kind == sync_kind::UNBLOCK {
+        // Q-S19: every own other device must show it holds this row before it shrinks
+        for d in own.others() {
+            tx.execute("INSERT OR IGNORE INTO sync_mark (to_device, key) VALUES (?1, ?2)", params![&d[..], key])?;
+        }
+    }
     if let Some(ok) = owner_key(kind, key).filter(|_| !cov.is_empty()) {
         let mut rows: Vec<(u8, Vec<u8>, OpId)> = Vec::new();
         for k in cov {
@@ -909,19 +992,23 @@ fn remake(tx: &Transaction<'_>, own: &OwnDevices, kind: u8, key: &[u8]) -> Resul
 /// Returns the new id, `None` when nothing was made.
 pub(crate) fn make_in(tx: &Transaction<'_>, own: &OwnDevices, body: SyncBody, now_ms: u64) -> Result<Option<OpId>> {
     let kind = body.kind();
-    let key = key_of(&body, &own.account).filter(|_| BODY_KINDS.contains(&kind) && kind != sync_kind::AKS_UPDATE).ok_or(IdentityError::InvalidInput("sync op kind"))?;
+    if !BODY_KINDS.contains(&kind) || kind == sync_kind::AKS_UPDATE {
+        return Err(IdentityError::InvalidInput("sync op kind"));
+    }
     if names_own(&body, &own.account) {
         return Err(IdentityError::InvalidInput("sync op names the own account"));
     }
+    // the id first, as a `Block`'s key is made from it; the clock is kept only once the op is made
+    let mut c = clock(tx)?;
+    let id = c.next(own.device)?;
+    let key = key_of(&id, &body, &own.account).ok_or(IdentityError::InvalidInput("sync op kind"))?;
     if let (Some(head), Some(ok)) = (needs(kind), owner_key(kind, &key))
         && lww_id(tx, head, ok)?.is_none()
     {
         return Ok(None);
     }
-    let mut c = clock(tx)?;
-    let id = c.next(own.device)?;
     put_clock(tx, &c)?;
-    put_row(tx, kind, &key, &SyncOp { id, body }, now_ms)?;
+    put_row(tx, own, kind, &key, &SyncOp { id, body }, now_ms)?;
     for d in own.others() {
         tx.execute("INSERT OR IGNORE INTO sync_pending (to_device, kind, key) VALUES (?1, ?2, ?3)", params![&d[..], kind, &key])?;
     }
@@ -1190,9 +1277,12 @@ pub fn make_op(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, body: Sync
 /// guards (kinds 1 to 3, 8 to 10): a `Block` or `Unblock` is made without it.
 fn make_op_in(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, hk: Option<&SyncHashKey>, own: &OwnDevices, body: SyncBody, now_ms: u64) -> Result<(OpId, Applied)> {
     let kind = body.kind();
-    let key = key_of(&body, &own.account).filter(|_| BODY_KINDS.contains(&kind)).ok_or(IdentityError::InvalidInput("sync op kind"))?;
+    if !BODY_KINDS.contains(&kind) {
+        return Err(IdentityError::InvalidInput("sync op kind"));
+    }
     let mut c = clock(tx)?;
     let id = c.next(own.device)?;
+    let key = key_of(&id, &body, &own.account).ok_or(IdentityError::InvalidInput("sync op kind"))?;
     put_clock(tx, &c)?;
     let applied = apply_op_in(tx, sealer, rng, hk, own, &mut RepairMemory::default(), None, &SyncOp { id, body }, now_ms)?;
     for d in own.others() {
@@ -1219,17 +1309,25 @@ pub fn block_with_op(store: &mut Store, hk: Option<&SyncHashKey>, account: &Acco
     Ok(())
 }
 
-/// The user unblocks `blocked` here (M5a §4.3): the blocklist row goes and the `Unblock` naming
-/// the `Block` stored here is made, in one transaction, as [`block_with_op`]. With no `Block`
-/// stored (a block made before sync ops were made) no op goes.
-pub fn unblock_with_op(store: &mut Store, hk: Option<&SyncHashKey>, account: &Account, blocked: &[u8; ACCOUNT_ID_LEN], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
+/// The user unblocks `blocked` here (M5a §4.3): the blocklist row goes and one `Unblock` is made
+/// for each `Block` that stands here (orch's ruling, rule 2), all in one transaction, as
+/// [`block_with_op`]. With no `Block` standing (a block made before sync ops were made) no op goes.
+/// Returns the ops' effects: one `Unblocked` when a `Block` stood, none otherwise.
+pub fn unblock_with_op(store: &mut Store, hk: Option<&SyncHashKey>, account: &Account, blocked: &[u8; ACCOUNT_ID_LEN], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Effect>> {
     txn(store, |tx, sealer| {
-        crate::account::unblock_rows(tx, blocked)?;
-        if let Some(body) = unblock_body(tx, blocked)? {
+        // the ops first, while the row stands: an `Unblock` that leaves another `Block` standing
+        // then only updates the row, and the last one deletes it (no stray `Blocked` on the way)
+        let bodies = unblock_bodies(tx, blocked)?;
+        let mut effects = Vec::new();
+        if !bodies.is_empty() {
             let own = OwnDevices::load_conn(tx, account)?;
-            make_op_in(tx, sealer, rng, hk, &own, body, now_ms)?;
+            for body in bodies {
+                effects.extend(make_op_in(tx, sealer, rng, hk, &own, body, now_ms)?.1.effect);
+            }
         }
-        Ok(())
+        // a block made before sync ops were made has no `Block` row: its blocklist row goes here
+        crate::account::unblock_rows(tx, blocked)?;
+        Ok(effects)
     })
 }
 
@@ -1244,10 +1342,11 @@ pub fn next_id(store: &mut Store, own: &OwnDevices) -> Result<OpId> {
     })
 }
 
-/// The body of an `Unblock` of `account` made here (§4.3): it names the `Block` stored at that
-/// key, `None` when there is none (a block made before sync ops were made names no op).
-pub fn unblock_body(conn: &Connection, account: &[u8; ACCOUNT_ID_LEN]) -> Result<Option<SyncBody>> {
-    Ok(lww_id(conn, sync_kind::BLOCK, account)?.map(|undoes| SyncBody::Unblock { undoes, account_id: *account }))
+/// The bodies of the `Unblock`s a user's unblock of `account` makes here (§4.3): one naming each
+/// `Block` that stands, oldest first; none when none stands (a block made before sync ops were
+/// made names no op).
+pub fn unblock_bodies(conn: &Connection, account: &[u8; ACCOUNT_ID_LEN]) -> Result<Vec<SyncBody>> {
+    Ok(block_state(conn, account)?.live().map(|undoes| SyncBody::Unblock { undoes: *undoes, account_id: *account }).collect())
 }
 
 // ---------------------------------------------------------------------------------- rebuilding
@@ -1260,9 +1359,13 @@ pub fn unblock_body(conn: &Connection, account: &[u8; ACCOUNT_ID_LEN]) -> Result
 /// `mailbox_duty` row (their keys opened with the store's sealer).
 pub fn rebuild(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
     let conn = store.conn();
-    let row: Option<(i64, Vec<u8>, Option<Vec<u8>>)> =
-        conn.query_row("SELECT counter, device_id, undoes FROM sync_lww WHERE kind = ?1 AND key = ?2", params![kind, key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
-    let Some((c, d, undoes)) = row else { return Ok(None) };
+    type Row = (i64, Vec<u8>, Option<Vec<u8>>, Option<i64>, Option<u8>);
+    let row: Option<Row> = conn
+        .query_row("SELECT counter, device_id, undoes, blocked_ms, source FROM sync_lww WHERE kind = ?1 AND key = ?2", params![kind, key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()?;
+    let Some((c, d, undoes, blocked_ms, source)) = row else { return Ok(None) };
     let id = id_of(c, &d)?;
     let acc = || -> Result<[u8; ACCOUNT_ID_LEN]> { arr(key, "sync key") };
     let body = match kind {
@@ -1270,14 +1373,15 @@ pub fn rebuild(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
         sync_kind::INVITE_REVOKED => SyncBody::InviteRevoked { invite_tag: arr(key, "sync key")? },
         sync_kind::REQUEST_DONE => SyncBody::RequestDone { request_id: arr(key, "sync key")? },
         sync_kind::BLOCK => {
-            // an undone block has no blocklist row left; it is re-sent with its id alone
-            let r: Option<(i64, u8)> = conn.query_row("SELECT blocked_ms, source FROM blocklist WHERE account_id = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-            let (ms, source) = r.unwrap_or((0, 1));
-            SyncBody::Block { account_id: acc()?, blocked_ms: ms.max(0) as u64, source }
+            // its own blocked_ms and source, stored with the row (orch's ruling, rule 5)
+            let (account_id, _) = split_block_key(key).ok_or(IdentityError::Corrupt("sync_lww block key"))?;
+            let (Some(ms), Some(source)) = (blocked_ms, source) else { return Err(IdentityError::Corrupt("sync_lww block body")) };
+            SyncBody::Block { account_id, blocked_ms: ms.max(0) as u64, source }
         }
         sync_kind::UNBLOCK => {
+            let (account_id, _) = split_block_key(key).ok_or(IdentityError::Corrupt("sync_lww block key"))?;
             let n = undoes.ok_or(IdentityError::Corrupt("sync_lww.undoes"))?;
-            SyncBody::Unblock { undoes: undoes_of(&n)?, account_id: acc()? }
+            SyncBody::Unblock { undoes: undoes_of(&n)?, account_id }
         }
         sync_kind::MAILBOX_EXCLUDE => {
             let excluded = conn.query_row("SELECT 1 FROM mailbox_exclude WHERE account_id = ?1", [key], |_| Ok(())).optional()?.is_some();
@@ -1575,13 +1679,29 @@ pub fn digest_op(store: &Store, hk: &SyncHashKey, own: &OwnDevices) -> Result<Op
     Ok(Some(SyncOp { id, body: SyncBody::SyncDigest(digest(store, hk, &own.account)?) }))
 }
 
-/// Removals older than `SYNC_TOMBSTONE` shrink to `sync_gone` (§4.4): `now_ms ≥
-/// tombstone_until_ms`, on this device's own clock (Q-S14). Returns how many shrank.
+/// Rows older than `SYNC_TOMBSTONE` shrink to `sync_gone` (§4.4): `now_ms ≥ tombstone_until_ms`,
+/// on this device's own clock (Q-S14). Removals (kinds 4 and 11) always; an `Unblock` (kind 6)
+/// only once no `sync_mark` row is left for it (Q-S19), and then with the `Block` it names, if
+/// that came (a lone `Unblock` shrinks alone, Q-S20). Returns how many rows shrank.
 pub fn shrink(store: &mut Store, hk: &SyncHashKey, now_ms: u64) -> Result<usize> {
     txn(store, |tx, _| {
-        let mut st = tx.prepare("SELECT kind, key, counter, device_id FROM sync_lww WHERE tombstone_until_ms IS NOT NULL AND tombstone_until_ms <= ?1 AND kind IN (4, 11)")?;
-        let rows: Vec<(u8, Vec<u8>, i64, Vec<u8>)> = st.query_map([now_ms.min(i64::MAX as u64) as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<core::result::Result<_, _>>()?;
+        let mut st = tx.prepare(
+            "SELECT kind, key, counter, device_id FROM sync_lww WHERE tombstone_until_ms IS NOT NULL AND tombstone_until_ms <= ?1 AND kind IN (4, 6, 11) \
+             AND NOT (kind = 6 AND EXISTS (SELECT 1 FROM sync_mark m WHERE m.key = sync_lww.key))",
+        )?;
+        let mut rows: Vec<(u8, Vec<u8>, i64, Vec<u8>)> = st.query_map([now_ms.min(i64::MAX as u64) as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<core::result::Result<_, _>>()?;
         drop(st);
+        let blocks: Vec<(u8, Vec<u8>, i64, Vec<u8>)> = rows
+            .iter()
+            .filter(|(k, ..)| *k == sync_kind::UNBLOCK)
+            .map(|(_, key, ..)| {
+                let b: Option<(i64, Vec<u8>)> =
+                    tx.query_row("SELECT counter, device_id FROM sync_lww WHERE kind = 5 AND key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                Ok(b.map(|(c, d)| (sync_kind::BLOCK, key.clone(), c, d)))
+            })
+            .filter_map(Result::transpose)
+            .collect::<Result<_>>()?;
+        rows.extend(blocks);
         for (k, key, c, d) in &rows {
             let kh = hk.key_hash(*k, key);
             tx.execute("INSERT OR IGNORE INTO sync_gone (kind, key_hash, counter, device_id) VALUES (?1, ?2, ?3, ?4)", params![k, &kh[..], c, d])?;
@@ -1591,6 +1711,37 @@ pub fn shrink(store: &mut Store, hk: &SyncHashKey, now_ms: u64) -> Result<usize>
         let done = tx.execute("DELETE FROM sync_lww WHERE kind = ?1 AND tombstone_until_ms IS NOT NULL AND tombstone_until_ms <= ?2", params![sync_kind::REQUEST_DONE, now_ms.min(i64::MAX as u64) as i64])?;
         Ok(rows.len() + done)
     })
+}
+
+/// Own device `device` was linked by another own device (§2.5): it is marked for every `Unblock`
+/// row here, which it must show it holds before the row may shrink (Q-S19). In the transaction
+/// that adds it to the own manifest. On the new device itself, for each other own device but the
+/// one that linked it ([`crate::transfer`]).
+pub fn mark_linked(tx: &Transaction<'_>, device: &Dev) -> Result<()> {
+    tx.execute("INSERT OR IGNORE INTO sync_mark (to_device, key) SELECT ?1, key FROM sync_lww WHERE kind = 6", [&device[..]])?;
+    Ok(())
+}
+
+/// Own device `device` (N) was linked by this one (E), at the commit point (§2.5, §4.3; orch,
+/// 2026-12-17): N holds exactly the `Unblock` rows of `sent`, the state stream E sent it, so it is
+/// marked only on a row whose key and id are not among them (one stored or replaced here since
+/// the export).
+pub fn mark_linked_here(tx: &Transaction<'_>, device: &Dev, sent: &[StateItem]) -> Result<()> {
+    let held: BTreeSet<(&[u8], i64, &[u8])> = sent
+        .iter()
+        .filter_map(|i| match i {
+            StateItem::SyncLww(l) if l.kind == sync_kind::UNBLOCK => Some((&l.key[..], l.counter as i64, &l.device_id[..])),
+            _ => None,
+        })
+        .collect();
+    let mut st = tx.prepare("SELECT key, counter, device_id FROM sync_lww WHERE kind = 6")?;
+    let rows: Vec<(Vec<u8>, i64, Vec<u8>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<core::result::Result<_, _>>()?;
+    for (key, c, d) in rows {
+        if !held.contains(&(&key[..], c, &d[..])) {
+            tx.execute("INSERT OR IGNORE INTO sync_mark (to_device, key) VALUES (?1, ?2)", params![&device[..], &key])?;
+        }
+    }
+    Ok(())
 }
 
 // -------------------------------------------------------------------------------- the rounds
@@ -1700,6 +1851,10 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
         SyncBody::SyncDigest(theirs) => {
             mem.digest_received(peer);
             let mine = digest(store, hk, &own.account)?;
+            // Q-S19: the peer holds every Unblock row this device holds
+            if mine.get(sync_kind::UNBLOCK).is_some() && mine.get(sync_kind::UNBLOCK) == theirs.get(sync_kind::UNBLOCK) {
+                txn(store, |tx, _| Ok(tx.execute("DELETE FROM sync_mark WHERE to_device = ?1", [&peer[..]])?))?;
+            }
             for ((k, a), b) in DIGEST_KINDS.iter().zip(mine.digests.iter()).zip(theirs.digests.iter()) {
                 if a != b {
                     if *k == sync_kind::AKS_UPDATE {

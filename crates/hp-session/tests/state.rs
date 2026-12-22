@@ -50,7 +50,7 @@ fn run_n(restore: bool, count: u64) -> (Keys, Vec<[u8; 408]>) {
     let mut log = Log(vec![]);
     let (mut a, bytes) = setup::initiate(&[1; 32], &[1; 16], &a_dik, &to, None, 0, &mut ra, &mut log).unwrap();
     let mut b = setup::respond(&bytes, &bob, None, 0, &mut rb, &mut log).unwrap().session;
-    let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }.encode().unwrap();
+    let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ack }.encode().unwrap();
     let mut envs = vec![];
     let rt = |s: Session| -> Session { if restore { state::decode(&state::encode(&s)).unwrap() } else { s } };
     for i in 0..count {
@@ -105,7 +105,7 @@ fn session_state_golden_vector() {
     let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &bob.1.public_key(), dik_b: &bob.0.public_key(), psk: None, body: None };
     let (mut a, bytes) = setup::initiate(&[1; 32], &[1; 16], &a_dik, &to, None, 0, &mut ra, &mut hp_session::NoTrace).unwrap();
     let mut b = setup::respond(&bytes, &bob, None, 0, &mut rb, &mut hp_session::NoTrace).unwrap().session;
-    let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }.encode().unwrap();
+    let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ack }.encode().unwrap();
     for i in 0..6u64 {
         let (from, to, rf, rt) = if i % 2 == 1 { (&mut b, &mut a, &mut rb, &mut ra) } else { (&mut a, &mut b, &mut ra, &mut rb) };
         let e = from.encrypt(&dm, i, rf, &mut hp_session::NoTrace).unwrap();
@@ -235,7 +235,7 @@ fn a_rekey_field_outside_a_rekey_epoch_or_missing_in_one_is_refused() {
     // hqc_seed, on the keygen side
     let mut s = alice();
     let mut rng = Drbg::new(6, "A");
-    let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }.encode().unwrap();
+    let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ack }.encode().unwrap();
     s.encrypt(&dm, 1, &mut rng, &mut hp_session::NoTrace).unwrap();
     let Braid::KeysSampled { epoch, ek_vector, hek, header_enc, .. } = s.spqr.braid.snapshot() else { panic!("Alice samples her keys on the first send") };
     assert_eq!(epoch, 1);

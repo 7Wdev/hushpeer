@@ -9,6 +9,7 @@ pub mod api;
 mod endpoints;
 mod duty;
 mod engine;
+mod forward;
 mod gpu_gate;
 pub mod outbound;
 pub mod power;

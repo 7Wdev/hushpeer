@@ -92,7 +92,7 @@ pub fn commit(store: &mut Store, dev: &mut Device, out: &[[u8; ENVELOPE_LEN]], n
 }
 
 /// The commit of M3 decision 7: the bounded rest as `engine_state`; sessions, held envelopes,
-/// fragments, held chunks, pending pointers and `seen_setup` as rows, written only where they
+/// fragments, held chunks, pending pointers, `seen_setup` and held setups (M5a §2.5) as rows, written only where they
 /// changed since the last commit; graph rows; the outbox rows; and whatever `extra` writes (the
 /// node's own tables), all in one transaction.
 pub fn commit_rows(
@@ -141,6 +141,15 @@ pub fn commit_rows(
             None => None,
         });
     }
+    // M5a §2.5: held setups, sealed like key rows; immutable once held, so presence only
+    let mut hold_put: Vec<([u8; 16], Vec<u8>, u64)> = Vec::new();
+    for h in &dev.held_setups {
+        if !dev.committed.held_setups.contains(&h.setup_id) {
+            let enc = zeroize::Zeroizing::new(crate::persist::item::held_setup(h));
+            hold_put.push((h.setup_id, sealer.seal(rng, "held_setup", "setup_sealed", &h.setup_id, &enc)?, h.arrived_ms));
+        }
+    }
+    let hold_now: std::collections::BTreeSet<[u8; 16]> = dev.held_setups.iter().map(|h| h.setup_id).collect();
     let committed = &dev.committed;
     let (fragments, chunks, pointers, seen_setup) = (&dev.fragments, &dev.chunks, &dev.pointers, &dev.seen_setup);
     store.transaction(|tx, _| {
@@ -208,6 +217,12 @@ pub fn commit_rows(
         for k in committed.seen_setup.iter().filter(|k| !seen_setup.contains(*k)) {
             tx.execute("DELETE FROM seen_setup WHERE setup_id = ?1", params![&k[..]])?;
         }
+        for (id, sealed, at) in &hold_put {
+            tx.execute("INSERT OR REPLACE INTO held_setup (setup_id, setup_sealed, arrived_ms) VALUES (?1, ?2, ?3)", params![&id[..], sealed, *at as i64])?;
+        }
+        for k in committed.held_setups.iter().filter(|k| !hold_now.contains(*k)) {
+            tx.execute("DELETE FROM held_setup WHERE setup_id = ?1", params![&k[..]])?;
+        }
         for r in &rows {
             match r {
                 RowChange::Message { conv, id, node } => {
@@ -262,6 +277,7 @@ pub fn commit_rows(
     dev.committed.chunks = chunk_now;
     dev.committed.pointers = dev.pointers.keys().copied().collect();
     dev.committed.seen_setup = dev.seen_setup.clone();
+    dev.committed.held_setups = hold_now;
     store.note_key_deletion();
     store.maybe_checkpoint(now_ms)?;
     Ok(stats)
@@ -377,6 +393,22 @@ fn load_rows(store: &Store, d: &mut Device) -> Result<(), StoreError> {
             let k: [u8; 16] = arr(&row?, "seen_setup")?;
             d.seen_setup.insert(k);
             d.committed.seen_setup.insert(k);
+        }
+    }
+    {
+        // M5a §2.5: the hold survives a restart; `HISTORY_RESUME` still counts from arrival
+        let mut st = store.conn().prepare("SELECT setup_id, setup_sealed FROM held_setup ORDER BY arrived_ms, setup_id")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        for row in rows {
+            let (id, sealed) = row?;
+            let id: [u8; 16] = arr(&id, "held_setup id")?;
+            let enc = sealer.open("held_setup", "setup_sealed", &id, &sealed)?;
+            let h = crate::persist::item::held_setup_from(enc.expose_secret()).map_err(|_| StoreError::Corrupt("held setup"))?;
+            if h.setup_id != id {
+                return Err(StoreError::Corrupt("held setup id"));
+            }
+            d.held_setups.push(h);
+            d.committed.held_setups.insert(id);
         }
     }
     d.rebuild_hints();

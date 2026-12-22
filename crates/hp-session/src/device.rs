@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use hp_crypto::labels::{SESSION_CONTENT, SESSION_CONTENT_ID, SESSION_OBJECT_ID};
 use hp_crypto::{aead_open, aead_seal, derive_key, hash, SecretBytes, XWingPublicKey, XWingSecretKey, XwhPublicKey, XwhSecretKey};
 use hp_wire::consts::{
-    BUNDLE_MAX_LIFETIME, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, HELD_ENVELOPES_MAX, HINT_WINDOW, REQUEST_BODY_LEN, SETUP_RESEND,
+    BUNDLE_MAX_LIFETIME, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, HELD_ENVELOPES_MAX, HINT_WINDOW, HISTORY_RESUME, REQUEST_BODY_LEN,
+    SETUP_HOLD_MAX, SETUP_HOLD_PER_SENDER, SETUP_RESEND,
 };
 use hp_wire::session::{ctype, Content, ContentChunk, ContentObject, DeviceMessage, DmBody, Envelope, Fragment, SetupMode};
 use hp_wire::{ContactRequest, InviteKind, SecretKey32};
@@ -86,6 +87,10 @@ pub enum Event {
     /// object's, so the node can order two objects for one key that arrive out of order (step 6d).
     /// Not a transcript record.
     Control { account: [u8; 32], device: [u8; 16], ctype: u8, sent_ms: u64, payload: ControlPayload },
+    /// M5a §4.5 rule A: a `HAVE_IDS` or `GAP_REQUEST` from own device `device` (the session's
+    /// own peer device) about contact `conv`'s conversation. Never in the graph. Not a transcript
+    /// record.
+    Offer { device: [u8; 16], conv: [u8; 32], ctype: u8, ids: Vec<[u8; 8]> },
 }
 
 /// The payload of a control object: it may hold secrets (invite seeds, mailbox keys, the own
@@ -117,6 +122,12 @@ pub fn is_control(ct: u8) -> bool {
 /// `MANIFEST` and `PREKEY` records sent to own other devices (§2.5 step 5, §3.2 step 6, step 6a).
 pub fn own_conv_type(ct: u8) -> bool {
     matches!(ct, ctype::SYNC | ctype::MANIFEST | ctype::PREKEY)
+}
+
+/// M5a §4.5: the content types a contact may send that an own device forwards and that a
+/// forward may carry (text, reply, reaction, edit, delete, disappearing timer, text with preview).
+pub fn peer_may_send(ct: u8) -> bool {
+    matches!(ct, ctype::TEXT | ctype::REPLY | ctype::REACTION | ctype::EDIT | ctype::DELETE | ctype::DISAPPEARING | ctype::TEXT_PREVIEW)
 }
 
 struct Rec<'a>(&'a mut Vec<Event>);
@@ -151,6 +162,38 @@ pub(crate) struct PendingPointer {
     /// The pointer itself arrived without `orig_device`, from the session's own peer device
     /// (`Event::Msg::from_peer`; step 6a, A1).
     pub(crate) from_peer: bool,
+    /// The pointer came in a forward from an own device (M5a §4.5): the content must be of a
+    /// type a peer may send.
+    pub(crate) forwarded: bool,
+}
+
+/// A completed contact-mode setup that claims a device of a known account (a contact, or the own
+/// account) which that account's manifest does not list yet (M5a §2.5, orch's ruling on the L1
+/// race). Held sealed: only the setup's bytes and what opening it later needs. No key from it is
+/// kept and nothing is sent until the device is listed. Stored as a sealed `held_setup` row, so
+/// it survives a restart (issue #1, 7808478619 point 2).
+pub(crate) struct HeldSetup {
+    pub(crate) account: [u8; 32],
+    pub(crate) device: [u8; 16],
+    pub(crate) setup_id: [u8; 16],
+    pub(crate) setup: Vec<u8>,
+    /// The fragments it came in (object id, count), for their routing acks when it opens.
+    pub(crate) frags: ([u8; 8], u8),
+    /// The tag of the envelope that completed it.
+    pub(crate) tag: u64,
+    pub(crate) arrived_ms: u64,
+    /// The account of the bound link its last fragment came on (`deliver_from`), whose share of
+    /// the hold it takes; `None` when no bound link brought it.
+    pub(crate) via: Option<[u8; 32]>,
+}
+
+/// What `hold_setup` did with a setup.
+enum Hold {
+    Held,
+    /// Not an account to hold for (not known, or blocked): `UnknownInitiator`, as before.
+    NotKnown,
+    /// A cap is full, or its (account, device) already holds another setup: `HoldFull`.
+    Full,
 }
 
 pub struct Device {
@@ -174,6 +217,12 @@ pub struct Device {
     /// `BLAKE3(envelope)[0..16]` → time it was consumed (§6.3; purged at `tick`, Q-R3).
     pub(crate) seen_env: BTreeMap<[u8; 16], u64>,
     pub(crate) seen_setup: BTreeSet<[u8; 16]>,
+    /// Setups held until their account's manifest lists the claimed device (M5a §2.5): one per
+    /// (account, device), at most `SETUP_HOLD_MAX` in all and `SETUP_HOLD_PER_SENDER` per sending
+    /// link's account, each for at most `HISTORY_RESUME`. Rows (`held_setup`), not in the blob.
+    pub(crate) held_setups: Vec<HeldSetup>,
+    /// The account of the bound link the envelope being delivered came on (`deliver_from`).
+    pub(crate) via: Option<[u8; 32]>,
     pub(crate) hints: HashMap<[u8; 8], [u8; 16]>,
     pub(crate) held: Vec<(u64, [u8; ENVELOPE_LEN], u64)>,
     pub(crate) fragments: BTreeMap<[u8; 8], FragState>,
@@ -188,6 +237,10 @@ pub struct Device {
     /// Blocked accounts (M1a §8.5): their messages are dropped after decryption and before
     /// anything is stored.
     pub blocked: BTreeSet<[u8; 32]>,
+    /// M5a §4.5 rule A: contact devices that a forward may name besides those of the contacts'
+    /// current manifests: the devices of the manifests this device got with its link, which a
+    /// newer manifest has dropped since. Set by the driver from the store; not serialised.
+    pub link_devices: BTreeSet<([u8; 32], [u8; 16])>,
     /// Messages dropped because of the blocklist.
     pub dropped_blocked: u64,
     /// Message rows whose content did not decode at the last `store::load`, loaded without
@@ -212,6 +265,7 @@ pub(crate) struct Committed {
     pub(crate) chunks: HashMap<[u8; 16], [u8; 32]>,
     pub(crate) pointers: BTreeSet<[u8; 16]>,
     pub(crate) seen_setup: BTreeSet<[u8; 16]>,
+    pub(crate) held_setups: BTreeSet<[u8; 16]>,
 }
 
 /// A change to the row-stored part of the device (M1-review D9), taken by the driver with
@@ -299,6 +353,8 @@ impl Device {
             setups: HashMap::new(),
             seen_env: BTreeMap::new(),
             seen_setup: BTreeSet::new(),
+            held_setups: Vec::new(),
+            via: None,
             hints: HashMap::new(),
             held: Vec::new(),
             fragments: BTreeMap::new(),
@@ -308,6 +364,7 @@ impl Device {
             changed: BTreeSet::new(),
             decrypted: 0,
             blocked: BTreeSet::new(),
+            link_devices: BTreeSet::new(),
             dropped_blocked: 0,
             unreadable_rows: 0,
             rows: Vec::new(),
@@ -375,6 +432,39 @@ impl Device {
         self.held.retain(|(_, _, at)| alive(*at, held_life));
         self.fragments.retain(|_, f| alive(f.arrived_ms, held_life));
         self.chunks.retain(|_, c| alive(c.arrived_ms, held_life));
+        self.expire_held_setups(now_ms);
+    }
+
+    /// Drops the held setups older than `HISTORY_RESUME` (M5a §2.5).
+    fn expire_held_setups(&mut self, now_ms: u64) {
+        let life = HISTORY_RESUME.as_millis() as u64;
+        self.drop_held_setups(|h| now_ms.saturating_sub(h.arrived_ms) > life);
+    }
+
+    /// Drops the held setups `gone` names. None of them opened, so each one's fragments leave
+    /// `seen_envelope`: sent again, byte for byte, it completes and is judged again (issue #1,
+    /// 7808478619 point 2).
+    fn drop_held_setups(&mut self, gone: impl Fn(&HeldSetup) -> bool) {
+        let (out, keep): (Vec<HeldSetup>, Vec<HeldSetup>) = core::mem::take(&mut self.held_setups).into_iter().partition(|h| gone(h));
+        self.held_setups = keep;
+        for h in out {
+            self.unsee(0x01, &h.setup);
+        }
+    }
+
+    /// Removes the fragments of an object that completed but did not open from `seen_envelope`
+    /// (issue #1, 7808478619 point 2). `fragment` gives exactly the envelopes it came in again: a
+    /// fragment's bytes depend only on the object. Without this, a re-send of the same setup (the
+    /// sender's `SETUP_RESEND`) is a duplicate, fragment by fragment, and never completes.
+    fn unsee(&mut self, obj_type: u8, obj: &[u8]) {
+        let Ok(envs) = fragment(obj_type, obj) else { return };
+        for e in envs {
+            let mut h = [0u8; 16];
+            h.copy_from_slice(&hash(&e)[..16]);
+            if self.seen_env.remove(&h).is_some() {
+                self.rows.push(RowChange::SeenGone { hash: h });
+            }
+        }
     }
 
     /// Blocks an account: its sessions are deleted and any later message from it is dropped
@@ -384,6 +474,7 @@ impl Device {
         let gone: Vec<[u8; 16]> = self.sessions.iter().filter(|s| s.peer_account == account).map(|s| s.id).collect();
         self.sessions.retain(|s| s.peer_account != account);
         self.hints.retain(|_, v| !gone.contains(v));
+        self.drop_held_setups(|h| h.account == account);
     }
 
     /// M5a §3.2: a device revoked from its account's manifest (an own device or a contact's).
@@ -400,6 +491,7 @@ impl Device {
             self.setups.remove(id);
         }
         self.pointers.retain(|_, p| !(&p.sender_account == account && &p.sender_device == device));
+        self.drop_held_setups(|h| &h.account == account && &h.device == device);
         self.known.retain(|k| !(&k.account == account && &k.device_id == device));
     }
 
@@ -430,11 +522,78 @@ impl Device {
         ev
     }
 
+    /// Number of setups held until their account's manifest lists the claimed device (M5a §2.5).
+    pub fn held_setups(&self) -> usize {
+        self.held_setups.len()
+    }
+
+    /// M5a §2.5: after an accepted manifest changed `known`, opens each held setup whose claimed
+    /// device `known` now lists, as any setup (every check of M1b §3.4 runs: prekey, identity,
+    /// key confirmation, `seen_setup`), then retries the held envelopes, which the new sessions
+    /// may open. A held setup whose account is no longer known (dropped, blocked) goes; one whose
+    /// device is still not listed stays, until `HISTORY_RESUME` ends. One that goes without
+    /// opening leaves its fragments' `seen_envelope` entries (`drop_held_setups`). Returns the
+    /// events, as `deliver` does.
+    pub fn open_held_setups(&mut self, now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Event> {
+        self.expire_held_setups(now_ms);
+        let mut ev = Vec::new();
+        let mut opened = false;
+        for h in core::mem::take(&mut self.held_setups) {
+            if !self.holds_for(&h.account) {
+                self.unsee(0x01, &h.setup);
+                continue;
+            }
+            if !self.known.iter().any(|k| k.account == h.account && k.device_id == h.device) {
+                self.held_setups.push(h);
+                continue;
+            }
+            let mut tmp = Vec::new();
+            let r = self.on_setup(&h.setup, None, false, h.frags, h.tag, now_ms, rng, &mut tmp);
+            recv_then_msgs(&mut ev, tmp, Event::Recv { tag: h.tag, result: r });
+            if !matches!(r, "ok" | "dup") {
+                self.unsee(0x01, &h.setup);
+            }
+            opened |= r == "ok";
+        }
+        if opened {
+            self.retry_held(now_ms, rng, &mut ev, 0);
+        }
+        ev
+    }
+
+    /// A setup claiming an unlisted device of `account` may be held: the account is known (a
+    /// contact's or the own manifest, or a joiner's inviter) and not blocked.
+    fn holds_for(&self, account: &[u8; 32]) -> bool {
+        !self.blocked.contains(account) && self.known.iter().any(|k| &k.account == account)
+    }
+
+    /// Holds a setup (M5a §2.5; caps by orch, issue #1, 7808489675, 7808579486, 7808670964). A
+    /// setup already held is not held twice. One per (account, claimed device); at most
+    /// `SETUP_HOLD_MAX` in all and `SETUP_HOLD_PER_SENDER` per account of the bound link that
+    /// brought it (none counted for a setup with no known sender). When a cap is full, or the pair
+    /// already holds another setup, the new one is not held and nothing held goes: made-up claims
+    /// cannot push a real setup out, and the caller frees the new one's fragments for a re-send.
+    fn hold_setup(&mut self, h: HeldSetup) -> Hold {
+        if !self.holds_for(&h.account) {
+            return Hold::NotKnown;
+        }
+        if self.held_setups.iter().any(|x| x.setup_id == h.setup_id) {
+            return Hold::Held;
+        }
+        let pair_taken = self.held_setups.iter().any(|x| x.account == h.account && x.device == h.device);
+        let sender_full = h.via.is_some_and(|v| self.held_setups.iter().filter(|x| x.via == Some(v)).count() >= SETUP_HOLD_PER_SENDER as usize);
+        if pair_taken || sender_full || self.held_setups.len() >= SETUP_HOLD_MAX as usize {
+            return Hold::Full;
+        }
+        self.held_setups.push(h);
+        Hold::Held
+    }
+
     /// An acknowledgement (`DmBody::Ack`, M1a §6.7–§6.8) in session `sid`: the inviter's answer to
     /// an accepted request. Returns the envelope.
     pub fn send_ack(&mut self, sid: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Option<[u8; ENVELOPE_LEN]>, SessionError> {
         let Some(i) = self.sessions.iter().position(|s| s.id == *sid) else { return Ok(None) };
-        let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ack }.encode()?;
+        let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ack }.encode()?;
         let mut ev = Vec::new();
         let (env, _ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
         self.reindex(*sid);
@@ -596,7 +755,8 @@ impl Device {
     fn send_parsed(&mut self, to_account: &[u8; 32], c: &ContentObject, only: Option<[u8; 16]>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         let me = self.account;
         let own_conv = *to_account == me;
-        if if own_conv { !own_conv_type(c.ctype) } else { c.ctype == ctype::SYNC } {
+        // M5a §4.5: `HAVE_IDS` goes to one own device only (`send_offer_to`)
+        if c.ctype == ctype::HAVE_IDS || if own_conv { !own_conv_type(c.ctype) } else { c.ctype == ctype::SYNC } {
             return Err(SessionError::WrongConversation);
         }
         let control = is_control(c.ctype);
@@ -627,10 +787,19 @@ impl Device {
         let dm_for = |acc: &[u8; 32], body: DmBody| -> DeviceMessage {
             // to an own device, `self_sync = 1` with the conversation named (the own account for
             // a `SYNC`, M5a §4.1)
-            DeviceMessage { conv_peer: (*acc == me).then_some(*to_account), orig_device: None, body }
+            DeviceMessage { conv_peer: (*acc == me).then_some(*to_account), orig_device: None, forward: false, body }
         };
+        self.send_dms(&recips, &bytes, &dm_for, now_ms, rng, &mut ev)?;
+        Ok(ev)
+    }
+
+    /// The fan-out of M1b §7.2 to `recips`, sorted by (account, device): a device without an active
+    /// session gets `NoSession`; content that fits inline for every recipient goes inline, anything
+    /// else as chunks (once, for every reader) and a pointer each. `dm_for` makes each recipient's
+    /// device message around the body.
+    fn send_dms(&mut self, recips: &[([u8; 32], [u8; 16])], bytes: &[u8], dm_for: &dyn Fn(&[u8; 32], DmBody) -> DeviceMessage, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> Result<(), SessionError> {
         let mut with_session = Vec::new();
-        for (acc, dev) in &recips {
+        for (acc, dev) in recips {
             match self.active(acc, dev) {
                 Some(i) => with_session.push((*acc, *dev, self.sessions[i].id)),
                 None => ev.push(Event::NoSession { to: To { account: *acc, device: *dev } }),
@@ -662,7 +831,7 @@ impl Device {
                 chunk.sealed.copy_from_slice(&sealed);
                 ev.push(Event::Emit { envelope: Envelope::Chunk(chunk).encode()?, to: None });
             }
-            Some((ck, hash(&bytes), bytes.len() as u32, count as u16))
+            Some((ck, hash(bytes), bytes.len() as u32, count as u16))
         };
         for (acc, dev, sid) in with_session {
             let body = match &pointer {
@@ -679,11 +848,73 @@ impl Device {
                 }
                 self.sessions[i].setup_sent_ms = now_ms;
             }
-            let (env, ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
+            let (env, ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(ev))?;
             ev.push(Event::Emit { envelope: env, to: Some(To { account: acc, device: dev }) });
             ev.push(Event::Ack { tag: None, ack });
             self.reindex(sid);
         }
+        Ok(())
+    }
+
+    /// M5a §4.5 rule A: forwards `content`, a content object that contact `conv_peer`'s device
+    /// `orig_device` sent to this device, unchanged to own device `device` (flags `self_sync`,
+    /// `resend` and `forward`). Only a type a peer may send ([`peer_may_send`]) is forwarded, and
+    /// only to a current own other device; nothing enters the graph here (the message is held
+    /// already). Inline when it fits, else as chunks under the own account and a pointer.
+    pub fn forward_to(&mut self, device: &[u8; 16], conv_peer: &[u8; 32], orig_device: &[u8; 16], content: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let me = self.account;
+        let c = ContentObject::decode(content)?;
+        if *conv_peer == me || !peer_may_send(c.ctype) {
+            return Err(SessionError::WrongConversation);
+        }
+        if *device == self.device_id || !self.known.iter().any(|k| k.account == me && &k.device_id == device) {
+            return Err(SessionError::WrongConversation);
+        }
+        let (peer, orig) = (*conv_peer, *orig_device);
+        let dm_for = move |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: Some(peer), orig_device: Some(orig), forward: true, body };
+        let mut ev = Vec::new();
+        self.send_dms(&[(me, *device)], content, &dm_for, now_ms, rng, &mut ev)?;
+        Ok(ev)
+    }
+
+    /// M5a §4.5 rule A: a `HAVE_IDS` or `GAP_REQUEST` about contact `conv_peer`'s conversation to
+    /// own device `device` only (`self_sync = 1`, `conv_peer` set). Never in the graph, never to
+    /// a contact; any other type is refused (`WrongConversation`).
+    pub fn send_offer_to(&mut self, device: &[u8; 16], conv_peer: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let me = self.account;
+        if !matches!(c.ctype, ctype::HAVE_IDS | ctype::GAP_REQUEST) || *conv_peer == me {
+            return Err(SessionError::WrongConversation);
+        }
+        if *device == self.device_id || !self.known.iter().any(|k| k.account == me && &k.device_id == device) {
+            return Err(SessionError::WrongConversation);
+        }
+        Content::parse(c)?;
+        let bytes = zeroize::Zeroizing::new(c.encode()?);
+        let peer = *conv_peer;
+        let dm_for = move |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: Some(peer), orig_device: None, forward: false, body };
+        let mut ev = Vec::new();
+        self.send_dms(&[(me, *device)], &bytes, &dm_for, now_ms, rng, &mut ev)?;
+        Ok(ev)
+    }
+
+    /// M5a §4.5 rule B: sends again, unchanged, content this device sent to account `to_account`
+    /// (so its message id stays the same), to that account's `devices` only: devices of its
+    /// current manifest that did not get it. No own device gets a copy and the graph is not
+    /// touched. Refused (`WrongConversation`) for the own account or content whose message id is
+    /// not this device's own message held in that conversation.
+    pub fn resend_to(&mut self, to_account: &[u8; 32], content: &[u8], devices: &[[u8; 16]], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let me = self.account;
+        let id = message_id(&me, &self.device_id, content);
+        let held = self.graphs.get(to_account).and_then(|g| g.nodes.get(&id)).is_some_and(|n| n.sender_account == me && n.sender_device == self.device_id && n.content == content);
+        if *to_account == me || !held {
+            return Err(SessionError::WrongConversation);
+        }
+        let mut recips: Vec<([u8; 32], [u8; 16])> = self.known.iter().filter(|k| &k.account == to_account && devices.contains(&k.device_id)).map(|k| (k.account, k.device_id)).collect();
+        recips.sort();
+        recips.dedup();
+        let dm_for = |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: None, orig_device: None, forward: false, body };
+        let mut ev = Vec::new();
+        self.send_dms(&recips, content, &dm_for, now_ms, rng, &mut ev)?;
         Ok(ev)
     }
 
@@ -695,7 +926,7 @@ impl Device {
         Content::parse(c)?;
         let Some(i) = self.sessions.iter().position(|s| &s.id == sid && s.status != Status::Retired && s.ec.cks.is_some()) else { return Err(SessionError::CannotSend) };
         let bytes = c.encode()?;
-        let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Inline(zeroize::Zeroizing::new(bytes.clone())) }.encode()?;
+        let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Inline(zeroize::Zeroizing::new(bytes.clone())) }.encode()?;
         if !self.sessions[i].fits(dm.len()) {
             return Err(SessionError::TooLarge);
         }
@@ -724,7 +955,7 @@ impl Device {
             return Ok(ev);
         }
         let bytes = c.encode()?;
-        let dm = DeviceMessage { conv_peer: None, orig_device: None, body: DmBody::Ephemeral(bytes) }.encode()?;
+        let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ephemeral(bytes) }.encode()?;
         let devs: Vec<[u8; 16]> = self.known.iter().filter(|k| &k.account == to_account).map(|k| k.device_id).collect();
         for dev in devs {
             let Some(i) = self.active(to_account, &dev) else { continue };
@@ -743,7 +974,16 @@ impl Device {
     /// was consumed (decrypted, held, or stored as a fragment or chunk); one that failed may be
     /// delivered again (§6.3, build clarification).
     pub fn deliver(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Event> {
+        self.deliver_from(tag, env, now_ms, rng, None)
+    }
+
+    /// `deliver` of an envelope that came on a link bound to a contact or own device of account
+    /// `from` (M5a §2.5: a setup held from it counts against that account's share of the hold).
+    /// `None`: no bound link brought it (another node, a mailbox, the LAN before binding).
+    pub fn deliver_from(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, from: Option<[u8; 32]>) -> Vec<Event> {
+        self.via = from;
         let ev = self.deliver_inner(tag, env, now_ms, rng);
+        self.via = None;
         let consumed = ev.iter().any(|e| matches!(e, Event::Recv { tag: t, result } if *t == tag && matches!(*result, "ok" | "held")));
         if consumed {
             let mut h = [0u8; 16];
@@ -836,7 +1076,7 @@ impl Device {
             return;
         }
         let (setup_bytes, psk) = if st.obj == 0x01 {
-            (obj, None)
+            (obj.clone(), None)
         } else {
             match ContactRequest::decode(&obj) {
                 Ok(r) => {
@@ -857,22 +1097,42 @@ impl Device {
             }
         };
         let mut tmp = Vec::new();
-        let r = self.on_setup(&setup_bytes, psk.as_ref(), (f.object_id, st.count), now_ms, rng, &mut tmp);
+        let r = self.on_setup(&setup_bytes, psk.as_ref(), st.obj == 0x01, (f.object_id, st.count), tag, now_ms, rng, &mut tmp);
         recv_then_msgs(ev, tmp, Event::Recv { tag, result: r });
-        if r == "ok" {
-            self.retry_held(now_ms, rng, ev, tag);
+        match r {
+            "ok" => self.retry_held(now_ms, rng, ev, tag),
+            // held, or already opened: its fragments stay seen
+            "held" | "dup" => {}
+            // refused, or not held: the same setup sent again must complete (issue #1,
+            // 7808478619 point 2); `deliver` does not add this last fragment either
+            _ => self.unsee(st.obj, &obj),
         }
     }
 
-    fn on_setup(&mut self, setup: &[u8], psk: Option<&SecretBytes<32>>, frags: ([u8; 8], u8), now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> &'static str {
+    #[allow(clippy::too_many_arguments)]
+    fn on_setup(&mut self, setup: &[u8], psk: Option<&SecretBytes<32>>, may_hold: bool, frags: ([u8; 8], u8), tag: u64, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> &'static str {
         let sid = setup::setup_id(setup);
         if self.seen_setup.contains(&sid) || self.sessions.iter().any(|s| s.setup_id == sid) {
             return "dup";
         }
         let mut rec = Vec::new();
-        let opened = setup::respond(setup, &BKeys { d: self }, psk, now_ms, rng, &mut Rec(&mut rec));
+        let opened = setup::respond_or_claim(setup, &BKeys { d: self }, psk, now_ms, rng, &mut Rec(&mut rec));
         match opened {
-            Ok(o) => {
+            // M5a §2.5: a device of a known account that its manifest does not list yet: held
+            // sealed until a manifest lists it (`open_held_setups`), not refused
+            // (only a setup that came as a setup object, whose fragments `unsee` can name)
+            Ok(Err((account, device))) => {
+                if !may_hold {
+                    return "UnknownInitiator";
+                }
+                let h = HeldSetup { account, device, setup_id: sid, setup: setup.to_vec(), frags, tag, arrived_ms: now_ms, via: self.via };
+                match self.hold_setup(h) {
+                    Hold::Held => "held",
+                    Hold::NotKnown => "UnknownInitiator",
+                    Hold::Full => "HoldFull",
+                }
+            }
+            Ok(Ok(o)) => {
                 ev.extend(rec);
                 for i in 0..frags.1 {
                     ev.push(Event::FragmentAck { object_id: frags.0, index: i, ack: setup::fragment_ack(&o.setup_secret, i) });
@@ -982,19 +1242,31 @@ impl Device {
             return;
         }
         let (sender_device, sender_account) = match m.orig_device {
+            // M5a §4.5 rule A: a forward from an own device (`known` checked it above) carries the
+            // content of contact `conv_peer`'s device `orig_device`: only of a contact that is not
+            // blocked, and only of a device of its current manifest or of one this device got with
+            // its link. The id is then the contact's own, so a copy from the contact is a duplicate.
+            Some(d) if m.forward => {
+                let named = self.known.iter().any(|k| k.account == conv && k.device_id == d) || self.link_devices.contains(&(conv, d));
+                if !own || conv == self.account || self.blocked.contains(&conv) || !named {
+                    return;
+                }
+                (d, conv)
+            }
             Some(d) => (d, *acc), // C6: re-sent messages keep the original sender of the same account
             None => (*dev, *acc),
         };
         // M4 §15.34: from the session's own peer device, not a re-send claiming another device;
         // inline content is then `direct` too, a pointer's content only `from_peer` (step 6a, A1)
         let from_peer = m.orig_device.is_none();
+        let forwarded = m.forward;
         match m.body {
-            DmBody::Inline(c) => self.deliver_content(conv, sender_account, sender_device, c, from_peer, from_peer, ev),
-            DmBody::Setup(Some(c)) => self.deliver_content(conv, sender_account, sender_device, zeroize::Zeroizing::new(c), from_peer, from_peer, ev),
+            DmBody::Inline(c) => self.deliver_content(conv, sender_account, sender_device, c, from_peer, from_peer, forwarded, ev),
+            DmBody::Setup(Some(c)) => self.deliver_content(conv, sender_account, sender_device, zeroize::Zeroizing::new(c), from_peer, from_peer, false, ev),
             DmBody::Pointer { ck, content_hash, content_len, count } => {
                 let k = SecretBytes::from_array(*ck.expose_secret());
                 let cid = *derive_key::<16>(&SESSION_CONTENT_ID, k.expose_secret()).expose_secret();
-                self.pointers.insert(cid, PendingPointer { ck: k, content_hash, content_len, count, sender_account, sender_device, conv, from_peer });
+                self.pointers.insert(cid, PendingPointer { ck: k, content_hash, content_len, count, sender_account, sender_device, conv, from_peer, forwarded });
                 self.try_content(cid, ev);
             }
             DmBody::Ack | DmBody::Setup(None) | DmBody::Ephemeral(_) => {}
@@ -1028,18 +1300,35 @@ impl Device {
         }
         // pointer content is never `direct` (a link binding is small and always inline), but it
         // is `from_peer` when the pointer was (step 6a, A1)
-        self.deliver_content(p.conv, p.sender_account, p.sender_device, zeroize::Zeroizing::new(obj), false, p.from_peer, ev);
+        self.deliver_content(p.conv, p.sender_account, p.sender_device, zeroize::Zeroizing::new(obj), false, p.from_peer, p.forwarded, ev);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn deliver_content(&mut self, conv: [u8; 32], sender_account: [u8; 32], sender_device: [u8; 16], c: zeroize::Zeroizing<Vec<u8>>, direct: bool, from_peer: bool, ev: &mut Vec<Event>) {
+    fn deliver_content(&mut self, conv: [u8; 32], sender_account: [u8; 32], sender_device: [u8; 16], c: zeroize::Zeroizing<Vec<u8>>, direct: bool, from_peer: bool, forwarded: bool, ev: &mut Vec<Event>) {
         let Ok(mut obj) = ContentObject::decode(&c) else { return };
         // ephemeral types never enter the graph (M3 §6.2)
         if obj.ctype == ctype::TYPING {
             return;
         }
+        // M5a §4.5: a forward carries only what a peer may send
+        if forwarded && !peer_may_send(obj.ctype) {
+            return;
+        }
         let own_sender = sender_account == self.account;
         let own_conv = conv == self.account;
+        // M5a §4.5 rule A: an offer of ids or a gap request between own devices about a contact's
+        // conversation, from the session's own peer device: to the node, never in the graph. A
+        // `HAVE_IDS` from anyone else is dropped; a contact's `GAP_REQUEST` keeps the M1b path
+        // (the node answers none, §4.5).
+        if own_sender && !own_conv && matches!(obj.ctype, ctype::HAVE_IDS | ctype::GAP_REQUEST) {
+            if from_peer && let Ok(Content::HaveIds(ids) | Content::GapRequest(ids)) = Content::parse(&obj) {
+                ev.push(Event::Offer { device: sender_device, conv, ctype: obj.ctype, ids });
+            }
+            return;
+        }
+        if obj.ctype == ctype::HAVE_IDS {
+            return;
+        }
         if is_control(obj.ctype) {
             // M5a §4.1: a `SYNC` only from an own device, in the own conversation; §5.2, §6.1: a
             // mailbox object only from a contact, in its own conversation. Then its parser.

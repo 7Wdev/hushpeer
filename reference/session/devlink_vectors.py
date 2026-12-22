@@ -33,12 +33,67 @@ def state_records():
         r(12, bytes([1, 1])),                         # Setting: read receipts on
         r(12, bytes([3]) + D.u32(0)),                 # Setting: default disappearing off
         r(17, D.u64(7)),                              # SyncClock
-        # SyncLww: a Block of account X (undoes zero) and the Unblock that names it (§7.3 row 18)
-        r(18, D.encode_sync_lww(5, pattern(0x58, 32), 5, pattern(0xE0, 16), 0)),
-        r(18, D.encode_sync_lww(6, pattern(0x58, 32), 6, pattern(0xE0, 16), 0, (5, pattern(0xE0, 16)))),
+        # SyncLww (§7.3 row 18) and SyncGone (row 22), right after them in sorted order
+        *sync_records(),
         r(20, pattern(20, 16) + bytes([11]) + b"work laptop".ljust(32, b"\0") + D.u64(T0)),  # DeviceLabel
     ]
     return recs
+
+
+SYNC_X = pattern(0x58, 32)                    # a contact's account_id
+SYNC_DEV = pattern(0xE0, 16)                  # the own device that made the ops
+SYNC_BLOCK_KEY = SYNC_X + D.u64(5) + SYNC_DEV  # Q-S17: account_id ‖ counter ‖ device_id of the Block
+
+
+def sync_bodies():
+    """The four synthetic sync bodies, by vector name: a ContactPrekey row (48 B key), a Block row
+    with its own blocked_ms and source, the Unblock that names it (both 56 B keys), and one SyncGone."""
+    return {
+        "devrec_sync_lww_prekey": (18, D.encode_sync_lww(2, SYNC_X + pattern(0xD1, 16), 3, SYNC_DEV, 0)),
+        "devrec_sync_lww_block": (18, D.encode_sync_lww(5, SYNC_BLOCK_KEY, 5, SYNC_DEV, 0, None, (T0, 1))),
+        "devrec_sync_lww_unblock": (18, D.encode_sync_lww(6, SYNC_BLOCK_KEY, 6, SYNC_DEV, 0, (5, SYNC_DEV))),
+        "devrec_sync_gone": (22, D.encode_sync_gone(4, pattern(0x4B, 8), 2, SYNC_DEV)),
+    }
+
+
+def sync_records():
+    b = sync_bodies()
+    return [D.record(*b[n]) for n in ("devrec_sync_lww_prekey", "devrec_sync_lww_block", "devrec_sync_lww_unblock",
+                                      "devrec_sync_gone")] + [D.record(22, D.encode_sync_gone(6, pattern(0x6B, 8), 4, SYNC_DEV))]
+
+
+def part_records(kat):
+    """The §7.3 record vectors by name: record = kind (1) ‖ ver (1) ‖ len (4) ‖ body."""
+    kat.add("===== record vectors (§7.3 rows 18 and 22; Q-S17, orch 2026-12-18)", part="records")
+    for name, (kind, body) in sync_bodies().items():
+        D.check_record_body(D.record(kind, body))
+        kat.add(None, name=name, record_kind=kind, body_len=len(body), record=D.record(kind, body))
+
+
+def pat_x(seed, n):
+    """The Rust side's input pattern: byte i = rotl8(((i·31) + seed) mod 256, 3) XOR (i >> 8)."""
+    rot = lambda x: ((x << 3) | (x >> 5)) & 0xFF   # noqa: E731
+    return bytes(rot(((i * 31) + seed) % 256) ^ (i >> 8) for i in range(n))
+
+
+def cross_bodies():
+    """The four record vectors built from the Rust side's inputs (orch, 2026-12-18)."""
+    key = pat_x(0x41, 32) + D.u64(98) + pat_x(0x4D, 16)
+    return {
+        "devrec_sync_lww_block": (18, D.encode_sync_lww(5, key, 98, pat_x(0x4D, 16), 0, None, (1770000000013, 2))),
+        "devrec_sync_lww_unblock": (18, D.encode_sync_lww(6, key, 100, pat_x(0x4C, 16), 1770000000012,
+                                                          (98, pat_x(0x4D, 16)))),
+        "devrec_sync_gone": (22, D.encode_sync_gone(6, pat_x(0x4F, 8), 102, pat_x(0x50, 16))),
+        "devrec_sync_lww_prekey": (18, D.encode_sync_lww(2, pat_x(0x42, 48), 101, pat_x(0x4E, 16), 0)),
+    }
+
+
+def part_cross(kat):
+    kat.add("===== cross record vectors from the Rust side's inputs (pat: rotl8(((i*31)+seed) mod 256, 3) "
+            "xor (i >> 8)); bodies compared, framing ver 0x02", part="cross_records")
+    for name, (kind, body) in cross_bodies().items():
+        D.check_record_body(D.record(kind, body))
+        kat.add(None, name=name, record_kind=kind, body_len=len(body), body=body, record=D.record(kind, body))
 
 
 def history_records(n_conv=3, per_conv=400, body_len=400):
@@ -487,6 +542,8 @@ def main():
     s_post_publish_bad_message(kat, False)
     s_n_abort_after_renamed(kat)
     s_history_large_messages(kat)
+    part_records(kat)
+    part_cross(kat)
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:
         f.write("# M5a device-link vectors of the Python reference (docs/spec/M5a-devices-mailboxes.md §2, §7.2-§7.3).\n"

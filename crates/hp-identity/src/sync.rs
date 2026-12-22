@@ -5,6 +5,8 @@
 //! Every rule here only refuses or orders; none can make a device accept what M1a/M1b would
 //! refuse from the contact itself.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use hp_crypto::hash;
 use hp_wire::consts::{DEVICE_ID_LEN, SYNC_COUNTER_JUMP, SYNC_COUNTER_MAX, SYNC_TOMBSTONE};
 use hp_wire::sync::OpId;
@@ -98,42 +100,55 @@ pub fn lww_wins(stored: Option<OpId>, op: OpId) -> bool {
     stored.is_none_or(|s| op > s)
 }
 
-/// Whether one account is blocked, from its stored `Block` and `Unblock` (§4.3, block state; orch,
-/// 2026-12-16, after the Stand-in's fuzz).
+/// Whether one account is blocked, from its stored `Block` and `Unblock` rows (§4.3, block state;
+/// orch's ruling on the Block keys, 7808384432, after the S2 property test of step 8).
 ///
-/// Each of the two is the newest op of its kind by last writer wins (§4.2). The newest `Unblock`
-/// decides, and it undoes only the `Block` it names: the account is blocked when a `Block` is
-/// stored and the stored `Unblock` does not name exactly that `Block`'s id. So a `Block` newer
-/// than the one the newest `Unblock` names stands, in any order of arrival, and an `Unblock` that
-/// arrives before the `Block` it names is kept and takes effect once that `Block` is the stored
-/// one. When devices disagree this errs on the side of blocked, and all end in the same state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Each `Block` is a row of its own, keyed by its op id (`sync::block_key`), and each `Unblock`
+/// a row keyed by the `Block` it names (two `Unblock`s naming one `Block` keep the newer, by last
+/// writer wins). The account is blocked when some `Block` has no `Unblock` naming it. So a `Block`
+/// that no `Unblock` names stands, in any order of arrival: an unblock made without knowledge of
+/// a concurrent block never undoes it, and an `Unblock` that arrives before the `Block` it names
+/// is kept and takes effect when that `Block` arrives. A user's unblock names every `Block` that
+/// stands on that device (§4.3), so it undoes them all.
+///
+/// This replaces the earlier rule (one row per kind and account, the newest `Unblock` deciding),
+/// under which a concurrent block could be lost (orch, 7808489675 point 5). Blocks 5 and 7, op 9
+/// undoing 7 and op 10 undoing 5: both are undone, so the account is unblocked (intended).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlockState {
-    /// The stored `Block` op (the newest by its id).
-    pub block: Option<OpId>,
-    /// The stored `Unblock` op (the newest by its id) and the `Block` id it names
-    /// (`sync_lww.undoes`).
-    pub unblock: Option<(OpId, OpId)>,
+    /// Every stored `Block`'s op id.
+    pub blocks: BTreeSet<OpId>,
+    /// Every stored `Unblock`, by the `Block` it names: its own op id (the newest naming that one).
+    pub unblocks: BTreeMap<OpId, OpId>,
 }
 
 impl BlockState {
-    /// A `Block` op: stored if its id is above the stored one's.
+    /// A `Block` op: a row of its own.
     pub fn on_block(&mut self, id: OpId) {
-        if lww_wins(self.block, id) {
-            self.block = Some(id);
+        self.blocks.insert(id);
+    }
+
+    /// An `Unblock` op with id `id` naming the `Block` `undoes`: stored if its id is above that of
+    /// the `Unblock` stored for the same `Block`.
+    pub fn on_unblock(&mut self, id: OpId, undoes: OpId) {
+        let e = self.unblocks.entry(undoes).or_insert(id);
+        if lww_wins(Some(*e), id) {
+            *e = id;
         }
     }
 
-    /// An `Unblock` op with id `id` naming the `Block` `undoes`: stored if its id is above the
-    /// stored `Unblock`'s.
-    pub fn on_unblock(&mut self, id: OpId, undoes: OpId) {
-        if lww_wins(self.unblock.map(|u| u.0), id) {
-            self.unblock = Some((id, undoes));
-        }
+    /// The `Block`s no `Unblock` names, ascending.
+    pub fn live(&self) -> impl DoubleEndedIterator<Item = &OpId> {
+        self.blocks.iter().filter(|b| !self.unblocks.contains_key(b))
+    }
+
+    /// The newest `Block` that stands: the blocklist row shows its `blocked_ms` and `source`.
+    pub fn newest_live(&self) -> Option<OpId> {
+        self.live().next_back().copied()
     }
 
     pub fn blocked(&self) -> bool {
-        self.block.is_some_and(|b| self.unblock.is_none_or(|(_, undoes)| undoes != b))
+        self.live().next().is_some()
     }
 }
 
