@@ -12,6 +12,8 @@
 //! measured 0.75 to 1.4 s for 200 000 messages; moving it off the thread needs a second
 //! connection (reported to orch).
 
+use std::net::SocketAddr;
+
 use hp_wire::devlink::AbortReason;
 
 use super::*;
@@ -145,6 +147,24 @@ impl Engine {
         self.linking.lan_held = want;
     }
 
+    /// The addresses at which the LAN reaches the listeners `listen`. A listener on every address
+    /// (`Config::bind`'s default) is reached at each LAN interface's address of its family, the
+    /// default route's first; the interfaces are read now, since the network may have changed
+    /// since the start.
+    fn reachable_at(&self, listen: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        let mut out = Vec::new();
+        for l in listen {
+            if !l.ip().is_unspecified() {
+                out.push(l);
+                continue;
+            }
+            let mut ifs = self.cfg.lan.clone().unwrap_or_else(|| self.plat.lan_interfaces.list());
+            ifs.sort_by_key(|i| !i.default_route);
+            out.extend(ifs.iter().filter(|i| i.addr.is_ipv4() == l.is_ipv4()).map(|i| SocketAddr::new(i.addr, l.port())));
+        }
+        out
+    }
+
     fn run_link_command(&mut self, id: CommandId, c: &Command, now: u64) -> bool {
         let n_busy = self.linking.n.as_ref().is_some_and(NLink::active);
         match c {
@@ -166,6 +186,7 @@ impl Engine {
                     err(&self.ev, Some(id), ErrorKind::Busy, "the LAN links did not answer");
                     return true;
                 };
+                let addrs = self.reachable_at(addrs);
                 match self.linking.e.start(&addrs, now, &mut *self.plat.rng) {
                     Ok(outs) => self.dl_outs(outs, now),
                     Err(e) => err(&self.ev, Some(id), ErrorKind::Busy, &format!("{e:?}")),
@@ -1037,5 +1058,28 @@ mod lan_hold_tests {
                 assert!(!eng.linking.n.as_ref().is_some_and(NLink::active), "copy {copy}: control: over");
             }
         }
+    }
+
+    /// A node listens on every address (`Config::new`'s default, what the app runs with): the code
+    /// names the LAN interfaces' addresses with the listener's port, never `0.0.0.0`.
+    #[test]
+    fn a_code_names_the_lan_interfaces_when_the_node_listens_on_every_address() {
+        let rt = runtime();
+        let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+        let now = p.now;
+        p.run();
+        let (mut eng, mut rx) = engine(p.es.dir(), p.evault, now, &rt, NEVER);
+        eng.cfg.bind = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        let lan_if = |a: &str, default_route| hp_platform::LanIf { name: "test".into(), addr: a.parse().unwrap(), default_route };
+        // the default route's interface first; a public address never goes into a code (§2.1), and
+        // the listener is an IPv4 one
+        eng.cfg.lan = Some(vec![lan_if("10.1.2.3", false), lan_if("203.0.113.9", false), lan_if("fd00::7", false), lan_if("192.168.4.5", true)]);
+        eng.load(p.es).unwrap();
+        eng.after_account();
+        let port = lan(&eng)[0].port();
+        assert!(eng.link_command(1, &Command::LinkDevice, now));
+        let code = codes(&mut rx).pop().expect("a code");
+        let want: Vec<_> = [[192, 168, 4, 5], [10, 1, 2, 3]].into_iter().map(|addr| hp_wire::devlink::LinkHint::V4 { addr, port }).collect();
+        assert_eq!(code.hints, want);
     }
 }

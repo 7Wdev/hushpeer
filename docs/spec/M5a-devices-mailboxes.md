@@ -77,7 +77,7 @@ E's user starts a link (`Command::LinkDevice`, §8). E draws an ephemeral X-Wing
 | 38 | var | hints | each `family (1: 4 or 6) ‖ addr (4 or 16) ‖ port (2)` |
 
 - Text form: `hushpeer-link:` followed by base64url without padding. Parsing rejects an unknown `ver`, a count out of range, a family other than 4 or 6, a zero port, a hint that is not a LAN address (below), an IPv4 hint after an IPv6 one, a hint given twice, and trailing bytes.
-- Hints are E's local link addresses: IPv4 10/8, 172.16/12, 192.168/16, 169.254/16 and loopback 127/8; IPv6 fc00::/7 and loopback ::1. A public or CGNAT address is never put in a code. IPv6 link-local (fe80::/10) is not used: a hint carries no scope id, and such an address may be built from the interface's MAC address. Loopback lets two nodes on one machine (the simulator, tests) link; a loopback dial stays on N's machine. At most 4: IPv4 first, then IPv6.
+- Hints are E's local link addresses: IPv4 10/8, 172.16/12, 192.168/16, 169.254/16 and loopback 127/8; IPv6 fc00::/7 and loopback ::1. A public or CGNAT address is never put in a code. IPv6 link-local (fe80::/10) is not used: a hint carries no scope id, and such an address may be built from the interface's MAC address. Loopback lets two nodes on one machine (the simulator, tests) link; a loopback dial stays on N's machine. At most 4: IPv4 first, then IPv6. A listener on every address (`0.0.0.0`, the default) is named by the addresses of the LAN interfaces (M3 §3.2) of its family, the default route's first, as they are when the code is made.
 - One code is good for **one** link session (§2.4). It expires after `LINK_CODE_LIFETIME`. E keeps `sk_E` in memory only, in a zeroizing type, and wipes it when the code ends.
 
 ### 2.2 Connection
