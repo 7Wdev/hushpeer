@@ -2,7 +2,8 @@
 //! frames to and from the drivers (`crate::devlink`), their ticks, and what the drivers ask for.
 //!
 //! **Before an account exists** (a node that runs `JoinWithCode`), the link manager starts with
-//! discovery off and dials only the code's hints. Such a node answers `CHANNEL_DEVLINK` only: it
+//! discovery off, announces nothing and dials only the code's hints; discovery starts once the
+//! account is open. Such a node answers `CHANNEL_DEVLINK` only: it
 //! has no router, and every other frame is dropped, in both directions (the stand-in's point 4).
 //! While a link is under way, `CreateAccount`, `RestoreAccount` and a second `JoinWithCode` are
 //! refused (point 2). Leftover temporary directories are removed at every start without an
@@ -243,6 +244,20 @@ impl Engine {
                 }
                 trace(format_args!("devlink: {} link(s) closed on purpose", ids.len()));
             }
+            #[cfg(feature = "sim")]
+            Command::SimLan(up) => {
+                let Some(m) = self.links.as_ref() else { return true };
+                if *up {
+                    for p in &self.cfg.peers {
+                        m.add_peer(*p);
+                    }
+                } else {
+                    for id in &self.sim_lan {
+                        m.close(*id);
+                    }
+                }
+                trace(format_args!("sim: LAN {}", if *up { "up" } else { "down" }));
+            }
             Command::CancelLink => {
                 let mut outs = self.linking.e.cancel();
                 if let Some(n) = self.linking.n.as_mut() {
@@ -301,9 +316,9 @@ impl Engine {
     /// given to the router); link ups and downs go on to the router too.
     pub(super) fn devlink_link_event(&mut self, e: &LinkEvent, now: u64) -> bool {
         match e {
-            LinkEvent::Up { id, kind, dialed, .. } => {
+            LinkEvent::Up { id, peer, kind, dialed, .. } => {
                 let outs = match self.linking.n.as_mut() {
-                    Some(n) => n.on_link_up(*id, may_be_e(*kind, *dialed), now, &mut *self.plat.rng),
+                    Some(n) => n.on_link_up(*id, peer, *kind == hp_link::LinkKind::Lan, *dialed, now, &mut *self.plat.rng),
                     None => Vec::new(),
                 };
                 self.dl_outs(outs, now);
@@ -335,6 +350,10 @@ impl Engine {
                 self.dl_outs(outs, now);
                 true
             }
+            LinkEvent::DiscoveryFailed(e) => {
+                err(&self.ev, None, ErrorKind::Storage, &format!("links: {e}"));
+                true
+            }
             _ => self.live.is_none(),
         }
     }
@@ -343,7 +362,7 @@ impl Engine {
     pub(super) fn devlink_tick(&mut self, now: u64) {
         let mut outs = self.linking.e.tick(now);
         if let Some(n) = self.linking.n.as_mut() {
-            outs.extend(n.tick(now));
+            outs.extend(n.tick(now, &mut *self.plat.rng));
         }
         if let Some(live) = self.live.as_mut() {
             let own = live.account.account_id;
@@ -376,6 +395,11 @@ impl Engine {
                         m.add_peer(a);
                     }
                 }
+                DlOut::Close(l) => {
+                    if let Some(m) = self.links.as_ref() {
+                        m.close(l);
+                    }
+                }
                 DlOut::Event(e) => {
                     let copied_all = matches!(e, DlEvent::HistoryCopied { .. } | DlEvent::HistoryIncomplete);
                     if copied_all {
@@ -396,7 +420,7 @@ impl Engine {
                         }
                     }
                 }
-                DlOut::Publish { .. } => self.publish_link(now),
+                DlOut::Publish { prekey } => self.publish_link(&prekey, now),
                 DlOut::Ready(store, _) => {
                     match self.load(*store) {
                         Ok(()) => {
@@ -409,6 +433,9 @@ impl Engine {
                             if let Some(m) = self.links.as_ref() {
                                 for p in &self.cfg.peers {
                                     m.add_peer(*p);
+                                }
+                                if self.cfg.discovery {
+                                    m.start_discovery();
                                 }
                             }
                             self.open_link_sessions(now);
@@ -445,8 +472,8 @@ impl Engine {
 
     /// N, once its account is open (§2.5 step 6): a session with every own device (E first, over
     /// the device link as an ordinary route link) and every contact device, each by the M1b
-    /// setup with the stored prekey records. A device's later sends to N need this session: a
-    /// send to a device with no session is dropped (`NoSession`).
+    /// setup with the stored prekey records. What a device writes before its session with N is
+    /// there waits for it (`crate::forward::waiting`).
     ///
     /// Also at the first tick after a start that finds `link_setup_pending` (N stopped between the
     /// rename and the commit of these rows). A device that has a session is left alone.
@@ -492,32 +519,27 @@ impl Engine {
     /// records of every device it lists (N's included, stored in the same transaction) to every
     /// final contact and to the own other devices. A stop before its rows commit publishes again
     /// at the next start (`run_publish`).
-    fn publish_link(&mut self, now: u64) {
+    ///
+    /// The new device has this very manifest and these records from the link: it missed nothing, so
+    /// no mark is left for it (`identity_due`). `prekey` is its record.
+    fn publish_link(&mut self, prekey: &[u8], now: u64) {
         self.refresh_contacts();
         let Some(live) = self.live.as_mut() else { return };
         live.publish_manifest(now, &mut *self.plat.rng);
+        if let Ok(r) = hp_wire::PrekeyRecord::decode(prekey) {
+            let own = live.account.account_id;
+            live.id_missed.retain(|(a, d, ..)| a != &own || d != &r.device_id);
+        }
         live.dirty = true;
         // the new device is an own device now: hp-net's list of devices has it (6b's repair)
         self.net_sync();
     }
 }
 
-/// Whether a link that came up may be the one N opened to E: the code's hints are LAN addresses
-/// that N dials itself.
-fn may_be_e(kind: hp_link::LinkKind, dialed: bool) -> bool {
-    dialed && kind == hp_link::LinkKind::Lan
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn n_takes_only_a_lan_link_it_dialed_for_e() {
-        assert!(may_be_e(hp_link::LinkKind::Lan, true));
-        assert!(!may_be_e(hp_link::LinkKind::Lan, false), "another device opened it");
-        assert!(!may_be_e(hp_link::LinkKind::Internet, true) && !may_be_e(hp_link::LinkKind::PeerRelay, true), "a contact's or an anchor's");
-    }
     use crate::devlink::tests::Pair;
 
     /// The stand-in's point 4: before an account exists, only `CHANNEL_DEVLINK` gets anywhere; a
@@ -804,14 +826,20 @@ mod lan_hold_tests {
         }
     }
 
-    type Rx = mpsc::UnboundedReceiver<Event>;
+    pub(super) type Rx = mpsc::UnboundedReceiver<Event>;
 
-    fn runtime() -> tokio::runtime::Runtime {
+    pub(super) fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
     }
 
     fn engine(dir: &std::path::Path, vault: hp_platform::InMemoryVault, now: u64, rt: &tokio::runtime::Runtime, rotation: Duration) -> (Engine, Rx) {
-        let (me, _) = mpsc::unbounded_channel();
+        let (eng, rx, _) = engine_with_inputs(dir, vault, now, rt, rotation);
+        (eng, rx)
+    }
+
+    /// Also the engine's own inputs (the results of its work off the thread).
+    pub(super) fn engine_with_inputs(dir: &std::path::Path, vault: hp_platform::InMemoryVault, now: u64, rt: &tokio::runtime::Runtime, rotation: Duration) -> (Engine, Rx, mpsc::UnboundedReceiver<EngineInput>) {
+        let (me, inputs) = mpsc::unbounded_channel();
         let (ev, rx) = mpsc::unbounded_channel();
         let mut cfg = Config::new(dir.to_path_buf());
         cfg.discovery = false;
@@ -828,7 +856,7 @@ mod lan_hold_tests {
             net: Arc::new(crate::preview::OsNet),
             internet: Arc::new(hp_net::node::ProductionNet),
         };
-        (Engine::new(cfg, plat, rt.handle().clone(), me, ev), rx)
+        (Engine::new(cfg, plat, rt.handle().clone(), me, ev), rx, inputs)
     }
 
     /// Where a link stands on E.
@@ -1081,5 +1109,223 @@ mod lan_hold_tests {
         let code = codes(&mut rx).pop().expect("a code");
         let want: Vec<_> = [[192, 168, 4, 5], [10, 1, 2, 3]].into_iter().map(|addr| hp_wire::devlink::LinkHint::V4 { addr, port }).collect();
         assert_eq!(code.hints, want);
+    }
+
+    /// Fix 3: a device being linked announces nothing until its account is open, and then does,
+    /// without a restart. Watched by mDNS on this machine's own LAN; the port says who it is.
+    #[test]
+    fn a_new_device_is_announced_once_its_account_is_open_and_not_before() {
+        let lan_ifs = hp_platform::LanInterfaces::list(&hp_platform::DefaultLanInterfaces);
+        if lan_ifs.is_empty() {
+            println!("SKIPPED a_new_device_is_announced_once_its_account_is_open_and_not_before: this machine has no LAN interface");
+            return;
+        }
+        let rt = runtime();
+        let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+        let now = p.now;
+        let (mut eng, _rx) = n_engine("disc", now, &rt, NEVER);
+        eng.cfg.discovery = true;
+        eng.cfg.bind = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        eng.cfg.lan = Some(lan_ifs.clone());
+        let (watch, mut seen) = hp_link::mdns::Mdns::start(&lan_ifs).unwrap();
+        let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let outs = ELink::new().start(&[gone.local_addr().unwrap()], now, &mut hp_crypto::test_rng::TestRng::seeded(3)).unwrap();
+        let Some(DlOut::Event(DlEvent::Code(text))) = outs.into_iter().next() else { panic!("a code") };
+        assert!(eng.link_command(1, &Command::JoinWithCode { code: Secret::new(text.to_string()), label: "phone".into() }, now));
+        let port = lan(&eng)[0].port();
+        let mut found = |secs: u64| {
+            let end = std::time::Instant::now() + Duration::from_secs(secs);
+            while std::time::Instant::now() < end {
+                while let Ok(e) = seen.try_recv() {
+                    if matches!(&e, hp_link::mdns::MdnsEvent::Resolved { addrs, .. } if addrs.iter().any(|a| a.port() == port)) {
+                        return true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        assert!(!found(4), "announced without an account");
+        // the link's own end: the store is in place and the account opens
+        p.confirm(false);
+        let store = p.ns.take().unwrap();
+        let account = Account::load(&store).unwrap();
+        eng.dl_outs(vec![DlOut::Ready(Box::new(store), Box::new(account))], now);
+        assert!(eng.live.is_some(), "control: the account is open");
+        assert!(found(15), "not found on the LAN after the account opened");
+        watch.shutdown();
+    }
+}
+
+/// A revocation whose manifest is being signed off the engine thread (R1) while a link reaches
+/// its commit point. Both were made from the same own manifest, so whichever commits first makes
+/// the other's stale: that one stores nothing and says so. The removed device never comes back.
+#[cfg(test)]
+mod revoke_race_tests {
+    use super::lan_hold_tests::{engine_with_inputs, runtime, Rx};
+    use super::*;
+    use crate::devlink::tests::Pair;
+    use hp_wire::consts::HISTORY_TXN_RECORDS;
+    use std::time::Instant;
+
+    struct Race {
+        eng: Engine,
+        rx: Rx,
+        inputs: mpsc::UnboundedReceiver<EngineInput>,
+        log: Vec<Event>,
+        now: u64,
+        own: [u8; 32],
+        /// The device that is removed.
+        r: [u8; 16],
+        /// The new device's `Stored`, on `link`.
+        stored: Vec<Vec<u8>>,
+        link: u64,
+    }
+
+    impl Race {
+        /// E one message before its commit point, and `RevokeDevice` for its other device just
+        /// given: the signature is under way.
+        fn new(rt: &tokio::runtime::Runtime) -> Self {
+            let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+            let r = p.add_own_device(None);
+            let stored = p.stored_of_n();
+            let (now, own, link) = (p.now, p.ea.account_id, p.up.unwrap().0);
+            let Pair { e, es, evault, .. } = p;
+            let dir = es.dir().to_path_buf();
+            let (mut eng, rx, inputs) = engine_with_inputs(&dir, evault, now, rt, Duration::from_secs(3600));
+            eng.load(es).unwrap();
+            eng.linking.e = e;
+            let mut x = Race { eng, rx, inputs, log: Vec::new(), now, own, r, stored, link };
+            x.revoke(1);
+            assert_eq!(x.eng.live.as_ref().unwrap().revoking, Some(r), "control: being signed");
+            x
+        }
+
+        fn revoke(&mut self, id: CommandId) {
+            self.eng.input(EngineInput::Command(id, Command::RevokeDevice { device: DeviceId(self.r), auth: Secret::new("passphrase".into()) }));
+            self.step();
+        }
+
+        fn step(&mut self) {
+            self.eng.commit_and_release();
+            while let Ok(e) = self.rx.try_recv() {
+                self.log.push(e);
+            }
+        }
+
+        /// The signature comes back.
+        fn signed(&mut self) {
+            let end = Instant::now() + Duration::from_secs(900);
+            loop {
+                assert!(Instant::now() < end, "no signature");
+                match self.inputs.try_recv() {
+                    Ok(i @ EngineInput::RevocationSigned(..)) => {
+                        self.eng.input(i);
+                        return self.step();
+                    }
+                    Ok(_) => {}
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        }
+
+        /// The new device's `Stored` arrives.
+        fn stored(&mut self) {
+            for b in std::mem::take(&mut self.stored) {
+                let plain: Box<[u8; FRAME_M_PLAIN]> = Frame::Control(b).encode(FrameSize::M).unwrap().into_boxed_slice().try_into().unwrap();
+                self.eng.input(EngineInput::Link(LinkEvent::Frame { id: self.link, plain }));
+            }
+            self.step();
+        }
+
+        fn ticks(&mut self) {
+            for k in 0..5 {
+                self.eng.tick(self.now + k * 1_000);
+                self.step();
+            }
+        }
+
+        fn manifest(&self) -> hp_wire::Manifest {
+            account::load_manifest(&self.eng.live.as_ref().unwrap().store, &self.own).unwrap().unwrap().0
+        }
+
+        fn lists(&self, d: &[u8; 16]) -> bool {
+            self.manifest().devices.iter().any(|x| x.device_id == *d)
+        }
+
+        fn has(&self, f: impl Fn(&Event) -> bool) -> bool {
+            self.log.iter().any(f)
+        }
+
+        fn added(&self) -> Option<[u8; 16]> {
+            self.log.iter().find_map(|e| if let Event::DeviceAdded { device, .. } = e { Some(device.0) } else { None })
+        }
+    }
+
+    #[test]
+    fn a_revocation_that_commits_first_ends_the_link() {
+        let rt = runtime();
+        let mut x = Race::new(&rt);
+        x.signed();
+        let r = x.r;
+        assert!(x.has(|e| matches!(e, Event::DeviceRevoked { device, .. } if device.0 == r)), "{:?}", x.log);
+        let after = x.manifest();
+        x.stored();
+        x.ticks();
+        assert!(x.has(|e| matches!(e, Event::LinkFailed { reason: LinkFailure::Internal })), "{:?}", x.log);
+        assert!(x.added().is_none(), "{:?}", x.log);
+        assert_eq!(x.manifest(), after, "the revocation's manifest stands");
+        assert!(!x.lists(&r) && after.revoked.contains(&r) && after.devices.len() == 1);
+        assert!(!x.eng.linking.e.busy() && x.eng.live.as_ref().unwrap().revoking.is_none(), "both are over");
+    }
+
+    #[test]
+    fn a_link_that_commits_first_makes_the_revocation_busy() {
+        let rt = runtime();
+        let mut x = Race::new(&rt);
+        x.stored();
+        let n = x.added().expect("the commit point");
+        let r = x.r;
+        assert!(x.lists(&n) && x.lists(&r), "control: linked, not removed yet");
+        // E has a session with neither: the third device missed the new manifest, the new one
+        // got it with its link
+        let marks = crate::forward::identity_due(x.eng.live.as_ref().unwrap().store.conn(), &|_, _| true).unwrap();
+        assert_eq!(marks, vec![(x.own, r, hp_wire::session::ctype::MANIFEST, 0), (x.own, r, hp_wire::session::ctype::PREKEY, 0)]);
+        let linked = x.manifest();
+        x.signed();
+        x.ticks();
+        assert!(x.has(|e| matches!(e, Event::Error { command: Some(1), kind: ErrorKind::Busy, .. })), "{:?}", x.log);
+        assert!(!x.has(|e| matches!(e, Event::DeviceRevoked { .. })), "{:?}", x.log);
+        assert_eq!(x.manifest(), linked, "nothing of the revocation is stored");
+        // the user removes it again, as told: it goes, and the new device stays
+        x.revoke(2);
+        x.signed();
+        x.ticks();
+        assert!(x.has(|e| matches!(e, Event::DeviceRevoked { device, .. } if device.0 == r)), "{:?}", x.log);
+        assert!(!x.lists(&r) && x.manifest().revoked.contains(&r) && x.lists(&n));
+        assert!(!x.has(|e| matches!(e, Event::LinkFailed { .. })), "{:?}", x.log);
+    }
+
+    /// The new device itself is removed right after it was linked, its copy still open: the copy
+    /// ends once the revocation has committed.
+    #[test]
+    fn removing_the_new_device_ends_its_copy() {
+        let rt = runtime();
+        let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+        p.confirm_but_the_final_ack();
+        let n = p.e_ev.iter().find_map(|e| if let DlEvent::DeviceAdded { device, .. } = e { Some(*device) } else { None }).unwrap();
+        let (now, own, link) = (p.now, p.ea.account_id, p.up.unwrap().0);
+        let Pair { e, es, evault, .. } = p;
+        let dir = es.dir().to_path_buf();
+        let (mut eng, rx, inputs) = engine_with_inputs(&dir, evault, now, &rt, Duration::from_secs(3600));
+        eng.load(es).unwrap();
+        eng.linking.e = e;
+        let mut x = Race { eng, rx, inputs, log: Vec::new(), now, own, r: n, stored: Vec::new(), link };
+        assert_eq!(x.eng.linking.e.links(), vec![x.link], "control: the copy is open");
+        x.revoke(1);
+        x.signed();
+        x.ticks();
+        assert!(!x.lists(&n));
+        assert!(x.eng.linking.e.links().is_empty() && !x.eng.linking.e.listening(), "the copy went on to a removed device");
     }
 }

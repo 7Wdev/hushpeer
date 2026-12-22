@@ -238,6 +238,10 @@ pub enum Command {
     /// guard in `hp-cli`'s tests).
     #[cfg(feature = "sim")]
     DropDevlinkLink,
+    /// Tests only (`sim`, as above): `false` closes every LAN link, as when the Wi-Fi goes; `true`
+    /// dials the peers of `Config::peers` again. Internet links are left alone.
+    #[cfg(feature = "sim")]
+    SimLan(bool),
     Shutdown,
 }
 

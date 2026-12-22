@@ -23,12 +23,13 @@ use crate::fx_text::{
     DisplayLine, EmojiFonts, emoji_spans, font_overrides, runs_with_overrides,
     wrap_lines,
 };
+use hushpeer_core::bidi_caret::{Edited, Session};
 use hushpeer_core::edit_units::{backspace_start, graphemes, is_symbol_gesture, next_cluster, previous_cluster};
 use crate::scrollbar::PrecisionScrollbar;
 use gpui::{prelude::*, *};
 use gpui_kit_material::color::ColorRole;
 use gpui_kit_material::theme::color;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -162,7 +163,10 @@ struct Snapshot {
     selection: Range<usize>,
     reversed: bool,
     affinity: Affinity,
+    aim: Aim,
+    session: Option<Session>,
     forced_direction: Option<bool>,
+    shown_directions: Vec<bool>,
     islands: Vec<bidi::Island>,
 }
 
@@ -194,6 +198,24 @@ impl Affinity {
     fn before(self) -> bool {
         self != Affinity::After
     }
+}
+
+/// Where a caret is drawn: an offset, and the character it is drawn against.
+type DrawnCaret = (usize, Affinity);
+
+/// What the caret stands for (`hushpeer_core::bidi_caret`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Aim {
+    /// The gap on screen the person pointed at (a click, the arrow keys): what is typed appears
+    /// there, wherever in the text that puts it.
+    Gap,
+    /// The place in the text the person is writing on from (after typing, Home, End): the caret
+    /// is drawn where the next letter of the language being typed will appear.
+    Flow,
+    /// The place in the text where something was just deleted, or that an input method set: the
+    /// caret is drawn against the character it belongs to, the one Backspace or Delete removes
+    /// next.
+    Still,
 }
 
 /// One glyph cluster of a laid-out line, for caret placement and hit testing.
@@ -251,6 +273,12 @@ pub struct SmartInput {
     max_lines: usize,
     /// Which character the caret belongs to (see [`Affinity`]).
     affinity: Affinity,
+    /// What the caret stands for (see [`Aim`]).
+    aim: Aim,
+    /// What is being typed into the gap the person pointed at, until the caret moves (`hushpeer_core::bidi_caret::Session`).
+    session: Option<Session>,
+    /// The last answer of [`SmartInput::flowing_caret`], and what it was found for.
+    flowing: Cell<Option<(u64, Option<DrawnCaret>)>>,
     /// Extra widths (relative to the editor's current width) at which the line count is also
     /// measured, so the composer can choose a layout that changes the editor's width.
     width_probes: Vec<Pixels>,
@@ -259,6 +287,9 @@ pub struct SmartInput {
     emoji: EmojiFonts,
     /// The direction the person set by hand ([`ToggleDirection`]), until the text is cleared.
     forced_direction: Option<bool>,
+    /// The direction each paragraph is shown in: the model's, held steady while the paragraph is
+    /// written (`bidi::composer_directions`).
+    shown_directions: Vec<bool>,
     /// Phrases with something of the other direction typed inside them
     /// (`hushpeer_core::bidi_islands`), in `content`.
     islands: Vec<bidi::Island>,
@@ -295,6 +326,9 @@ impl SmartInput {
             scroll: ScrollHandle::new(),
             max_lines: 6,
             affinity: Affinity::Before,
+            aim: Aim::Flow,
+            session: None,
+            flowing: Cell::new(None),
             width_probes: Vec::new(),
             preferred_x: None,
             scroll_to_cursor: false,
@@ -303,6 +337,7 @@ impl SmartInput {
                 color: crate::color_emoji_font_family(),
             },
             forced_direction: None,
+            shown_directions: Vec::new(),
             islands: Vec::new(),
             typing_rtl: keyboard_direction(cx),
             _keyboard_watch: {
@@ -312,6 +347,10 @@ impl SmartInput {
                     let _ = this.update(cx, |input, cx| {
                         if rtl.is_some() {
                             input.typing_rtl = rtl;
+                            // The next letter is of the new language, wherever that one goes.
+                            if input.aim == Aim::Still {
+                                input.aim = Aim::Flow;
+                            }
                             if let Some((_, original_language)) = &mut input.composition_origin {
                                 *original_language = rtl;
                             }
@@ -428,7 +467,15 @@ impl SmartInput {
 
     /// The direction of each paragraph as shown.
     pub fn directions(&self) -> Vec<bool> {
-        bidi::composer_directions(&self.content, self.forced_direction)
+        let shown: Vec<Option<bool>> = self.shown_directions.iter().copied().map(Some).collect();
+        bidi::composer_directions(&self.content, self.forced_direction, &shown)
+    }
+
+    /// Settles the paragraphs' directions after an edit that starts in paragraph `edited`.
+    fn settle_directions(&mut self, edited: usize) {
+        let count = self.content.matches('\n').count() + 1;
+        let kept = hushpeer_core::bidi_intent::directions_after_edit(&self.shown_directions, edited, count);
+        self.shown_directions = bidi::composer_directions(&self.content, None, &kept);
     }
 
     pub fn set_value(&mut self, text: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -438,20 +485,25 @@ impl SmartInput {
         }
         self.push_undo(EditKind::Other);
         self.content = text;
+        // Another text: nothing was shown of it yet.
+        self.shown_directions = bidi::composer_directions(&self.content, None, &[]);
         self.islands.clear();
         self.selected_range = self.content.len()..self.content.len();
         self.selection_reversed = false;
         self.marked_range = None;
         self.preferred_x = None;
         self.affinity = Affinity::Before;
+        self.aim = Aim::Flow;
+        self.session = None;
         self.composition_origin = None;
         self.changed(window, cx);
     }
 
     /// Inserts `text` at the caret (replacing the selection).
     pub fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.push_undo(EditKind::Other);
         let range = self.selected_range.clone();
+        self.begin_session(&range);
+        self.push_undo(EditKind::Other);
         self.replace(range, text, window, cx);
     }
 
@@ -471,7 +523,10 @@ impl SmartInput {
                 selection: self.selected_range.clone(),
                 reversed: self.selection_reversed,
                 affinity: self.affinity,
+                aim: self.aim,
+                session: self.session.clone(),
                 forced_direction: self.forced_direction,
+                shown_directions: self.shown_directions.clone(),
                 islands: self.islands.clone(),
             });
             if self.undo_stack.len() > 200 {
@@ -482,54 +537,192 @@ impl SmartInput {
         self.last_edit = Some((now, kind));
     }
 
-    fn replace(&mut self, range: Range<usize>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.apply_edit(range, text);
+    /// Replaces `range` with `text`; returns where `text` begins (with a caret in a gap it can
+    /// go in elsewhere than at `range`, see [`Aim::Gap`]).
+    fn replace(&mut self, range: Range<usize>, text: &str, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let start = self.apply_edit(range, text);
         self.changed(window, cx);
+        start
     }
 
-    fn apply_edit(&mut self, range: Range<usize>, text: &str) {
+    /// Before `range` is replaced: when the caret is in a gap the person pointed at, what is
+    /// typed from here on until the caret moves goes there. The gap is found on the layout they
+    /// saw, so this comes before anything changes.
+    ///
+    /// A selection is not a gap: what replaces a word takes its place in the sentence, which in
+    /// the other language can be on the other side of a neighbour on screen ("GPT-4 Turbo" with
+    /// "Turbo" replaced by an Arabic word reads GPT-4 first).
+    fn begin_session(&mut self, range: &Range<usize>) {
+        if self.session.as_ref().is_some_and(|session| session.holds(range)) {
+            return;
+        }
+        self.session = None;
+        if !range.is_empty() || *range != self.selected_range || self.aim != Aim::Gap {
+            return;
+        }
+        let Some(layout) = self.layout.clone() else {
+            return;
+        };
+        self.session = bidi::with_phrase_memory(|memory| {
+            Session::at_caret(&self.caret_line(&layout, memory)?, range.start, self.affinity.before())
+        });
+    }
+
+    /// [`SmartInput::replace`] without telling anyone.
+    fn apply_edit(&mut self, range: Range<usize>, text: &str) -> usize {
         self.composition_origin = None;
         let range = self.clamp(range.start)..self.clamp(range.end);
         // The language being typed: a letter says it (else the keyboard's, or the last letter's).
         if let Some(rtl) = text.chars().rev().find_map(bidi::strong_direction) {
             self.typing_rtl = Some(rtl);
         }
-        let replaces_digits = hushpeer_core::bidi_islands::replaces_inner_digits(&self.content, &range, text);
-        if range.is_empty() || replaces_digits {
+        let paragraph = self.content[..range.start].matches('\n').count();
+        self.marked_range = None;
+        if text.is_empty() && range.is_empty() {
+            // Nothing changes (a composition was cancelled): nor does what the caret stands for.
+            self.selected_range = range.clone();
+            return range.start;
+        }
+        self.begin_session(&range);
+        self.preferred_x = None;
+        self.selection_reversed = false;
+        if let Some(edited) = self.edit_in_session(&range, paragraph, text) {
+            let at = edited.caret - text.len();
+            let pointed = edited.session.run().is_empty();
+            let (caret, before) = if pointed { edited.session.caret() } else { (edited.caret, true) };
+            self.content = edited.text;
+            self.settle_directions(paragraph);
+            self.islands = edited.islands;
+            self.session = Some(edited.session);
+            self.selected_range = caret..caret;
+            (self.aim, self.affinity) = match (pointed, before) {
+                // Nothing typed there (any more): the caret is back in the gap.
+                (true, true) => (Aim::Gap, Affinity::Before),
+                (true, false) => (Aim::Gap, Affinity::After),
+                (false, _) => (Aim::Flow, Affinity::Typed),
+            };
+            return at;
+        }
+        let session = self.session.take().and_then(|session| session.follow(&range, text.len()));
+        let at = range.start;
+        if text.is_empty() {
+            self.content.replace_range(range.clone(), "");
+            self.settle_directions(paragraph);
+            self.islands_follow(range, paragraph);
+        } else {
             // Typing: islands for insertions into phrases, numbers in the language being typed,
             // and what is typed appearing where the caret is drawn
-            // (`bidi_islands::islands_after_typing`).
-            let paragraph = self.content[..range.start].matches('\n').count();
+            // (`bidi_islands::islands_after_typing`). A selection is deleted first.
             let rtl_before = self.directions().get(paragraph).copied().unwrap_or(false);
-            let caret_before = self.affinity != Affinity::After;
-            let mut before = std::mem::take(&mut self.content);
-            if replaces_digits {
-                before.replace_range(range.clone(), "");
-                hushpeer_core::bidi_islands::adjust_islands(&mut self.islands, &before, range.clone(), 0);
+            let caret_before = !range.is_empty() || self.affinity != Affinity::After;
+            if !range.is_empty() {
+                self.content.replace_range(range.clone(), "");
+                self.islands_follow(range, paragraph);
             }
+            let before = std::mem::take(&mut self.content);
             let mut after = before.clone();
-            after.insert_str(range.start, text);
+            after.insert_str(at, text);
             self.content = after;
+            self.settle_directions(paragraph);
             let rtl_after = self.directions().get(paragraph).copied().unwrap_or(rtl_before);
             let (content, islands, typing) = (&self.content, &self.islands, self.typing_rtl);
             let next = bidi::with_phrase_memory(|memory| {
                 hushpeer_core::bidi_islands::islands_after_typing(
-                    &before, content, islands, range.start, text, (rtl_before, rtl_after), typing, caret_before, memory,
+                    &before, content, islands, at, text, (rtl_before, rtl_after), typing, caret_before, memory,
                 )
             });
             self.islands = next;
-        } else {
-            self.content.replace_range(range.clone(), text);
-            hushpeer_core::bidi_islands::adjust_islands(&mut self.islands, &self.content, range.clone(), text.len());
         }
-        let caret = range.start + text.len();
+        let caret = at + text.len();
         self.selected_range = caret..caret;
-        self.selection_reversed = false;
-        self.marked_range = None;
-        self.preferred_x = None;
         // The caret stays with the text just typed, or with the character Backspace removes
         // next, wherever the bidi layout puts it.
         self.affinity = if caret == 0 { Affinity::After } else { Affinity::Typed };
+        self.aim = if text.is_empty() { Aim::Still } else { Aim::Flow };
+        // The line turned around under the session: it goes on when the line turns back.
+        let shown = self.directions().get(paragraph).copied();
+        self.session = session.filter(|session| shown.is_some_and(|rtl| rtl != session.rtl()));
+        at
+    }
+
+    /// The islands after `removed` was deleted from paragraph number `paragraph` of the text.
+    fn islands_follow(&mut self, removed: Range<usize>, paragraph: usize) {
+        let rtl = self.directions().get(paragraph).copied().unwrap_or(false);
+        let (islands, content) = (&mut self.islands, &self.content);
+        bidi::with_phrase_memory(|memory| {
+            hushpeer_core::bidi_islands::follow_edit(islands, content, removed, 0, rtl, memory);
+        });
+    }
+
+    /// The edit of `range` in the session there is, when it is one of what was typed in it.
+    fn edit_in_session(&self, range: &Range<usize>, paragraph: usize, text: &str) -> Option<Edited> {
+        let session = self.session.as_ref()?;
+        let shown: Vec<Option<bool>> = self.shown_directions.iter().copied().map(Some).collect();
+        bidi::with_phrase_memory(|memory| {
+            session.edit(&self.content, range.clone(), text, self.typing_rtl, memory, |after| {
+                bidi::composer_directions(after, self.forced_direction, &shown).get(paragraph).copied().unwrap_or(false)
+            })
+        })
+    }
+
+    /// The displayed line the caret is on, when the layout is of the current text.
+    fn caret_line<'a>(&'a self, layout: &InputLayout, memory: Option<&'a bidi::PhraseMemory>) -> Option<bidi::Line<'a>> {
+        if layout.placeholder || layout.content != self.content {
+            return None;
+        }
+        let line = layout.lines.get(Self::line_index(layout, self.cursor(), self.affinity))?;
+        Some(bidi::Line { text: &self.content, range: line.range.clone(), rtl: line.rtl, islands: &self.islands, memory })
+    }
+
+    /// The caret of [`Aim::Flow`]: against the character next to which the next letter of the
+    /// language being typed will appear, when the line mixes directions
+    /// (`hushpeer_core::bidi_caret::landing`).
+    fn flowing_caret(&self, layout: &InputLayout) -> Option<DrawnCaret> {
+        let typing_rtl = self.typing_rtl?;
+        if self.aim != Aim::Flow || !self.selected_range.is_empty() || self.marked_range.is_some() {
+            return None;
+        }
+        let cursor = self.cursor();
+        bidi::with_phrase_memory(|memory| {
+            let line = self.caret_line(layout, memory)?;
+            let shown = &line.text[line.range.clone()];
+            if line.rtl == typing_rtl && shown.chars().filter_map(bidi::strong_direction).all(|rtl| rtl == typing_rtl) {
+                return None;
+            }
+            let key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (shown, &line.range, line.rtl, line.islands, cursor, self.affinity.before(), typing_rtl).hash(&mut h);
+                self.session.as_ref().map(Session::run).hash(&mut h);
+                bidi::context_fingerprint(shown).hash(&mut h);
+                h.finish()
+            };
+            if let Some((k, found)) = self.flowing.get()
+                && k == key
+            {
+                return found;
+            }
+            let next = self
+                .session
+                .as_ref()
+                .filter(|session| session.rtl() == line.rtl)
+                .and_then(|session| session.landing(&self.content, typing_rtl, memory))
+                .or_else(|| hushpeer_core::bidi_caret::landing(&line, cursor, self.affinity.before(), typing_rtl));
+            let found = next.and_then(|(offset, right)| {
+                // On the caret's own line: a word typed at a wrap can have moved to the next one.
+                let line = &layout.lines[Self::line_index(layout, cursor, self.affinity)];
+                let glyph = line.glyphs.iter().find(|g| g.start <= offset && offset < g.end)?;
+                // The edge of that character, as a caret that belongs to it.
+                Some(if right != glyph.rtl { (glyph.end, Affinity::Before) } else { (glyph.start, Affinity::After) })
+            });
+            self.flowing.set(Some((key, found)));
+            found
+        })
+    }
+
+    /// Where the caret is drawn now, whatever it stands for.
+    fn drawn_caret(&self, layout: &InputLayout) -> DrawnCaret {
+        self.flowing_caret(layout).unwrap_or_else(|| (self.cursor(), self.effective_affinity(layout)))
     }
 
     // Re-evaluate each revision against the same original caret and islands.
@@ -543,10 +736,14 @@ impl SmartInput {
             self.content.clone_from(&snapshot.content);
             self.islands.clone_from(&snapshot.islands);
             self.affinity = snapshot.affinity;
+            self.aim = snapshot.aim;
+            self.session.clone_from(&snapshot.session);
             self.forced_direction = snapshot.forced_direction;
+            self.shown_directions.clone_from(&snapshot.shown_directions);
             self.typing_rtl = language;
             return original;
         }
+        self.begin_session(&range);
         self.push_undo(kind);
         range
     }
@@ -580,6 +777,7 @@ impl SmartInput {
 
     fn move_to(&mut self, offset: usize, keep_x: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.last_edit = None;
+        self.session = None;
         let o = self.clamp(offset);
         // A logical move forward ends after the characters it passed, a move back before them.
         let c = self.cursor();
@@ -588,6 +786,7 @@ impl SmartInput {
         } else if o < c {
             self.affinity = Affinity::After;
         }
+        self.aim = Aim::Gap;
         self.selected_range = o..o;
         self.selection_reversed = false;
         if !keep_x {
@@ -600,6 +799,7 @@ impl SmartInput {
 
     fn select_to(&mut self, offset: usize, keep_x: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.last_edit = None;
+        self.session = None;
         let o = self.clamp(offset);
         let c = self.cursor();
         if o > c {
@@ -813,6 +1013,36 @@ impl SmartInput {
         Self::offset_on_line(layout, ix, x)
     }
 
+    /// [`SmartInput::offset_at`], and what the caret stands for there: a gap between characters,
+    /// or, in the blank space past either end of a line, that end (as Home and End).
+    fn hit(layout: &InputLayout, x: Pixels, y: Pixels) -> (DrawnCaret, Aim) {
+        if layout.lines.is_empty() || layout.placeholder {
+            return ((0, Affinity::After), Aim::Flow);
+        }
+        let ix = ((y / layout.line_height).floor().max(0.0) as usize).min(layout.lines.len() - 1);
+        Self::hit_on_line(layout, ix, x)
+    }
+
+    fn hit_on_line(layout: &InputLayout, ix: usize, x: Pixels) -> (DrawnCaret, Aim) {
+        /// A click this near the last character is still one at its edge.
+        const NEAR: Pixels = px(8.0);
+        let line = &layout.lines[ix];
+        if let (Some(first), Some(last)) = (line.glyphs.first(), line.glyphs.last()) {
+            let lx = x - line.x;
+            let past_left = lx < first.x - NEAR;
+            let past_right = lx > last.x + last.width + NEAR;
+            if past_left || past_right {
+                let end = if past_left == line.rtl {
+                    (line.range.end, Affinity::Before)
+                } else {
+                    (line.range.start, Affinity::After)
+                };
+                return (end, Aim::Flow);
+            }
+        }
+        (Self::offset_on_line(layout, ix, x), Aim::Gap)
+    }
+
     fn offset_on_line(layout: &InputLayout, ix: usize, x: Pixels) -> (usize, Affinity) {
         let line = &layout.lines[ix];
         if line.glyphs.is_empty() {
@@ -849,25 +1079,33 @@ impl SmartInput {
         };
         let ix = Self::line_index(layout, offset, self.affinity);
         let line = &layout.lines[ix];
+        if offset == self.cursor()
+            && let Some((offset, affinity)) = self.flowing_caret(layout)
+        {
+            return Self::caret_direction(layout, line, offset, affinity);
+        }
         Self::caret_direction(layout, line, offset, self.effective_affinity(layout))
     }
 
-    fn vertical_target(&mut self, down: bool) -> Option<(usize, Affinity)> {
+    fn vertical_target(&mut self, down: bool) -> Option<(DrawnCaret, Aim)> {
         let layout = self.layout.clone()?;
         let cursor = self.cursor();
         let ix = Self::line_index(&layout, cursor, self.affinity);
-        let x = self.preferred_x.unwrap_or_else(|| Self::caret_x(&layout, ix, cursor, self.effective_affinity(&layout)));
+        let x = self.preferred_x.unwrap_or_else(|| {
+            let (offset, affinity) = self.drawn_caret(&layout);
+            Self::caret_x(&layout, ix, offset, affinity)
+        });
         self.preferred_x = Some(x);
         if down {
             if ix + 1 >= layout.lines.len() {
-                return Some((self.content.len(), Affinity::Before));
+                return Some(((self.content.len(), Affinity::Before), Aim::Flow));
             }
-            Some(Self::offset_on_line(&layout, ix + 1, x))
+            Some(Self::hit_on_line(&layout, ix + 1, x))
         } else {
             if ix == 0 {
-                return Some((0, Affinity::After));
+                return Some(((0, Affinity::After), Aim::Flow));
             }
-            Some(Self::offset_on_line(&layout, ix - 1, x))
+            Some(Self::hit_on_line(&layout, ix - 1, x))
         }
     }
 
@@ -887,7 +1125,8 @@ impl SmartInput {
         if layout.content != self.content || layout.placeholder {
             return None;
         }
-        Some(Self::visual_step(layout, self.cursor(), self.effective_affinity(layout), right))
+        let (offset, affinity) = self.drawn_caret(layout);
+        Some(Self::visual_step(layout, offset, affinity, right))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -981,25 +1220,27 @@ impl SmartInput {
     }
 
     fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(t) = self.vertical_target(false) {
+        if let Some((t, aim)) = self.vertical_target(false) {
             self.place(t, true, window, cx);
+            self.aim = aim;
         }
     }
 
     fn down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(t) = self.vertical_target(true) {
+        if let Some((t, aim)) = self.vertical_target(true) {
             self.place(t, true, window, cx);
+            self.aim = aim;
         }
     }
 
     fn select_up(&mut self, _: &SelectUp, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(t) = self.vertical_target(false) {
+        if let Some((t, _)) = self.vertical_target(false) {
             self.extend(t, true, window, cx);
         }
     }
 
     fn select_down(&mut self, _: &SelectDown, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(t) = self.vertical_target(true) {
+        if let Some((t, _)) = self.vertical_target(true) {
             self.extend(t, true, window, cx);
         }
     }
@@ -1008,11 +1249,13 @@ impl SmartInput {
     fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
         let r = self.visual_line_bounds(self.cursor());
         self.place((r.start, Affinity::After), false, window, cx);
+        self.aim = Aim::Flow;
     }
 
     fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
         let r = self.visual_line_bounds(self.cursor());
         self.place((r.end, Affinity::Before), false, window, cx);
+        self.aim = Aim::Flow;
     }
 
     fn select_home(&mut self, _: &SelectHome, window: &mut Window, cx: &mut Context<Self>) {
@@ -1026,6 +1269,7 @@ impl SmartInput {
     }
 
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.session = None;
         self.selected_range = 0..self.content.len();
         self.selection_reversed = false;
         window.notify_text_selection_changed(&self.focus_handle);
@@ -1087,6 +1331,7 @@ impl SmartInput {
             }
         };
         self.forced_direction = forced;
+        self.session = None;
         self.preferred_x = None;
         self.scroll_to_cursor = true;
         window.notify_text_selection_changed(&self.focus_handle);
@@ -1120,9 +1365,23 @@ impl SmartInput {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.push_undo(EditKind::Other);
             let r = self.selected_range.clone();
-            self.replace(r, &text.replace("\r\n", "\n"), window, cx);
+            self.begin_session(&r);
+            self.push_undo(EditKind::Other);
+            // Text copied from a message can carry its phrases as invisible isolates: they
+            // become islands here, so the caret never stops at a character nobody sees.
+            // Direction marks and overrides are left behind for the same reason.
+            let text = hushpeer_core::bidi_islands::without_overrides(&text.replace("\r\n", "\n"));
+            let (text, islands) = hushpeer_core::bidi_islands::extract(&bidi::strip_direction_marks(&text).0);
+            let start = self.apply_edit(r, &text);
+            if !islands.is_empty() {
+                self.islands.extend(
+                    islands.into_iter().map(|i| bidi::Island { range: i.range.start + start..i.range.end + start, rtl: i.rtl }),
+                );
+                // The phrases came with the text: it is not placed again without them.
+                self.session = None;
+            }
+            self.changed(window, cx);
         }
     }
 
@@ -1151,7 +1410,10 @@ impl SmartInput {
         std::mem::swap(&mut self.selected_range, &mut snapshot.selection);
         std::mem::swap(&mut self.selection_reversed, &mut snapshot.reversed);
         std::mem::swap(&mut self.affinity, &mut snapshot.affinity);
+        std::mem::swap(&mut self.aim, &mut snapshot.aim);
+        std::mem::swap(&mut self.session, &mut snapshot.session);
         std::mem::swap(&mut self.forced_direction, &mut snapshot.forced_direction);
+        std::mem::swap(&mut self.shown_directions, &mut snapshot.shown_directions);
         self.last_edit = None;
         self.marked_range = None;
         self.composition_origin = None;
@@ -1185,8 +1447,9 @@ impl SmartInput {
             return;
         };
         self.last_edit = None;
+        self.session = None;
         let local = event.position - layout.origin;
-        let (offset, affinity) = Self::offset_at(&layout, local.x, local.y);
+        let ((offset, affinity), aim) = Self::hit(&layout, local.x, local.y);
         match event.click_count {
             2 => {
                 let start = self.previous_word_boundary(offset.min(self.next_boundary(offset)));
@@ -1207,6 +1470,7 @@ impl SmartInput {
                     self.extend((offset, affinity), false, window, cx);
                 } else {
                     self.place((offset, affinity), false, window, cx);
+                    self.aim = aim;
                 }
             }
         }
@@ -1225,7 +1489,7 @@ impl SmartInput {
         };
         self.last_edit = None;
         let local = event.position - layout.origin;
-        let hit = Self::offset_at(&layout, local.x, local.y);
+        let (hit, _) = Self::hit(&layout, local.x, local.y);
         self.extend(hit, false, window, cx);
     }
 
@@ -1440,8 +1704,10 @@ impl EntityInputHandler for SmartInput {
         let r = self.range_from_utf16(&range_utf16);
         if r != self.selected_range {
             self.last_edit = None;
+            self.session = None;
             self.preferred_x = None;
             self.affinity = if r.end >= self.cursor() { Affinity::Before } else { Affinity::After };
+            self.aim = Aim::Still;
         }
         self.selected_range = self.clamp(r.start)..self.clamp(r.end);
         self.selection_reversed = false;
@@ -1501,16 +1767,22 @@ impl EntityInputHandler for SmartInput {
         let range = self.clamp(range.start)..self.clamp(range.end);
         let range = self.composition_range(range, EditKind::Other);
         let original_language = self.typing_rtl;
-        self.apply_edit(range.clone(), new_text);
-        self.composition_origin = (!new_text.is_empty()).then(|| (range.clone(), original_language));
-        self.marked_range = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
-        let start16 = self.offset_to_utf16(range.start);
+        // In a gap the text can go in elsewhere than at `range`.
+        let start = self.apply_edit(range.clone(), new_text);
+        if new_text.is_empty() {
+            // The composition was cancelled: the caret is where the edit left it.
+            self.changed(window, cx);
+            return;
+        }
+        self.composition_origin = Some((range, original_language));
+        self.marked_range = Some(start..start + new_text.len());
+        let start16 = self.offset_to_utf16(start);
         let len16 = new_text.encode_utf16().count();
         self.selected_range = new_selected_range_utf16
             .map(|s| {
                 self.range_from_utf16(&(start16 + s.start.min(len16)..start16 + s.end.min(len16)))
             })
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+            .unwrap_or_else(|| start + new_text.len()..start + new_text.len());
         self.selection_reversed = false;
         // The caret stays with the text being composed.
         self.affinity = Affinity::Typed;
@@ -1532,9 +1804,9 @@ impl EntityInputHandler for SmartInput {
         // An IME candidate window for the active caret needs the same edge as
         // the painted caret, including its side of a soft wrap.
         let active = r.is_empty() && r.start == self.cursor();
-        let affinity = if active { self.effective_affinity(layout) } else { Affinity::After };
-        let ix = Self::line_index(layout, r.start, affinity);
-        let x0 = Self::caret_x(layout, ix, r.start, affinity);
+        let (offset, affinity) = if active { self.drawn_caret(layout) } else { (r.start, Affinity::After) };
+        let ix = Self::line_index(layout, offset, affinity);
+        let x0 = Self::caret_x(layout, ix, offset, affinity);
         let x1 = if r.is_empty() { x0 } else { Self::caret_x(layout, ix, r.end, Affinity::Before) };
         let y = layout.line_height * ix as f32;
         Some(Bounds::from_corners(
@@ -1975,13 +2247,13 @@ impl Element for SmartInputElement {
             return;
         };
         layout.origin = bounds.origin;
-        let (focus, selection, cursor, affinity, stale, wants_scroll, scroll) = {
+        let (focus, selection, (cursor, affinity), next_rtl, stale, wants_scroll, scroll) = {
             let input = self.input.read(cx);
             (
                 input.focus_handle.clone(),
                 input.selected_range.clone(),
-                input.cursor(),
-                input.effective_affinity(&layout),
+                input.drawn_caret(&layout),
+                input.flowing_caret(&layout).and(input.typing_rtl),
                 layout.content != input.content,
                 input.scroll_to_cursor,
                 input.scroll.clone(),
@@ -2049,11 +2321,12 @@ impl Element for SmartInputElement {
                 ink,
             ));
             // In a line that mixes directions, a small flag on top of the caret points the
-            // way the text it belongs to runs: where the next letter of that run will appear.
+            // way the next letter will run: that of the language being typed where the caret
+            // follows it, else that of the text the caret belongs to.
             if let Some(line) = layout.lines.get(ix) {
                 let mixed = line.glyphs.iter().any(|g| g.rtl) && line.glyphs.iter().any(|g| !g.rtl);
                 if mixed {
-                    let rtl = SmartInput::caret_direction(&layout, line, cursor, affinity);
+                    let rtl = next_rtl.unwrap_or_else(|| SmartInput::caret_direction(&layout, line, cursor, affinity));
                     let flag_x = if rtl { x - px(3.0) } else { x + px(2.0) };
                     window.paint_quad(fill(
                         Bounds::new(point(bounds.origin.x + flag_x, y + px(2.0)), size(px(3.0), px(2.0))),

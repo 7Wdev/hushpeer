@@ -9,20 +9,25 @@
 //!   with it, and its typing states (each prefix ending at a word) a little.
 //! - **Sent paragraphs.** Every typing state of a sent paragraph should have shown the direction
 //!   the whole paragraph got, so the composer does not show one direction while a sentence is
-//!   typed and another once it is finished. Each state is learnt a little.
+//!   typed and another once it is finished. Each state that the composer showed the other way
+//!   ([`settled_direction`]) is learnt a little; states it showed right teach nothing, so
+//!   ordinary use does not move the model.
 //!
-//! What is learnt is eleven numbers added to the shared model's bias and weights, each bounded
-//! by [`MAX_ADJUSTMENT`] and pulled back towards zero with every lesson, so no run of lessons can
+//! What is learnt is nineteen numbers added to the shared model's bias and weights, each bounded
+//! by [`MAX_ADJUSTMENT`] (and all together by [`MAX_TOTAL_ADJUSTMENT`]) and pulled back towards zero with every lesson, so no run of lessons can
 //! take the model far from the shared one. No words, text or counts of words are kept.
 //!
 //! Where the personal model and the shared one disagree on a paragraph being sent, the composer
 //! starts that paragraph with a direction mark (`bidi_intent::direction_mark`), so the receiver
 //! sees the direction the sender saw.
 
-use crate::bidi_intent::{Features, MODEL, Model, mixed_features};
+use crate::bidi_intent::{FEATURES, Features, MODEL, Model, mixed_features, paragraph_intent_with, settled_direction};
 
 /// The largest adjustment of the bias or of any weight.
 pub const MAX_ADJUSTMENT: f32 = 1.5;
+/// The largest adjustment as a whole (the length of the vector of all of them), so that many
+/// small ones cannot add up to a different model.
+const MAX_TOTAL_ADJUSTMENT: f32 = 2.0;
 /// Learning rate and step limit of a correction: it is repeated until the model gives the
 /// corrected direction at least [`CORRECTION_MARGIN`].
 const CORRECTION_RATE: f32 = 0.4;
@@ -31,6 +36,8 @@ const CORRECTION_MARGIN: f32 = 0.75;
 /// Learning rate of each typing state of a corrected or of a sent paragraph.
 const CORRECTION_STATE_RATE: f32 = 0.1;
 const SENT_STATE_RATE: f32 = 0.08;
+/// How sure the model must stay of a sent paragraph's direction after learning its states.
+const FINISHED_MARGIN: f32 = 0.6;
 /// Pull of the adjustments towards zero (the shared model) with every step.
 const DECAY: f32 = 0.002;
 /// At most this many typing states are learnt from one paragraph.
@@ -40,7 +47,7 @@ const MAX_STATES: usize = 40;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Personal {
     bias: f32,
-    weights: [f32; 10],
+    weights: [f32; FEATURES],
     /// Lessons learnt (saturating).
     lessons: u32,
 }
@@ -82,22 +89,38 @@ impl Personal {
     }
 
     /// `paragraph` was sent showing direction `rtl`. Only its typing states are learnt: the
-    /// whole paragraph got `rtl` from this model, and learning it would only confirm it.
+    /// whole paragraph got `rtl` from this model, and learning it would only confirm it. But a
+    /// lesson about half a sentence must not cost the finished one: where it did, the whole
+    /// paragraph is learnt until it reads right again.
     pub fn learn_sent(&mut self, paragraph: &str, prior: f32, rtl: bool) {
         self.learn_states(paragraph, prior, rtl, SENT_STATE_RATE, false);
+        if let Some(f) = mixed_features(paragraph, prior) {
+            for _ in 0..CORRECTION_STEPS {
+                let p = self.model().probability_rtl(&f);
+                if (if rtl { p } else { 1.0 - p }) >= FINISHED_MARGIN {
+                    break;
+                }
+                self.step(&f, rtl, SENT_STATE_RATE);
+            }
+        }
         self.lessons = self.lessons.saturating_add(1);
     }
 
-    /// Learns `rtl` for every typing state of `paragraph` that ends at a word (and for the
-    /// whole paragraph with `whole`).
+    /// Learns `rtl` for the typing states of `paragraph` that end at a word: with `whole` (a
+    /// correction) all of them and the whole paragraph, else those shown the other way.
     fn learn_states(&mut self, paragraph: &str, prior: f32, rtl: bool, rate: f32, whole: bool) {
         let ends = paragraph
             .char_indices()
             .filter(|&(i, c)| c == ' ' && i > 0)
             .map(|(i, _)| i)
             .chain(whole.then_some(paragraph.len()));
+        let mut shown = None;
         for end in ends.take(MAX_STATES) {
-            if let Some(f) = paragraph.get(..end).and_then(|state| mixed_features(state, prior)) {
+            let Some(state) = paragraph.get(..end) else { continue };
+            shown = Some(settled_direction(shown, &paragraph_intent_with(&self.model(), state, prior)));
+            if (whole || shown != Some(rtl))
+                && let Some(f) = mixed_features(state, prior)
+            {
                 self.step(&f, rtl, rate);
             }
         }
@@ -110,6 +133,12 @@ impl Personal {
         self.bias = (self.bias * keep - rate * error).clamp(-MAX_ADJUSTMENT, MAX_ADJUSTMENT);
         for (w, x) in self.weights.iter_mut().zip(f.as_array()) {
             *w = (*w * keep - rate * error * x).clamp(-MAX_ADJUSTMENT, MAX_ADJUSTMENT);
+        }
+        let total = self.weights.iter().chain([&self.bias]).map(|w| w * w).sum::<f32>().sqrt();
+        if total > MAX_TOTAL_ADJUSTMENT {
+            let scale = MAX_TOTAL_ADJUSTMENT / total;
+            self.bias *= scale;
+            self.weights.iter_mut().for_each(|w| *w *= scale);
         }
     }
 
@@ -128,18 +157,27 @@ impl Personal {
         out
     }
 
-    /// Reads [`Personal::encode`]'s form. Anything else is rejected: another length, magic or
-    /// version, a wrong checksum, or a value that is not finite or out of bounds.
+    /// Reads [`Personal::encode`]'s form, and those of versions 1 and 2, whose models had the first
+    /// ten and sixteen of today's weights (the others start unadjusted). Anything else is
+    /// rejected: another
+    /// length, magic or version, a wrong checksum, or a value that is not finite or out of
+    /// bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        if bytes.len() != ENCODED_LEN {
+        if ![ENCODED_LEN, ENCODED_LEN_V2, ENCODED_LEN_V1].contains(&bytes.len()) {
             return Err(DecodeError::Length);
         }
-        let (body, crc) = bytes.split_at(ENCODED_LEN - 4);
+        let (body, crc) = bytes.split_at(bytes.len() - 4);
         if body.get(..MAGIC.len()) != Some(&MAGIC[..]) {
             return Err(DecodeError::Magic);
         }
-        if body.get(MAGIC.len()) != Some(&VERSION) {
-            return Err(DecodeError::Version);
+        let stored = match body.get(MAGIC.len()) {
+            Some(&VERSION) => FEATURES,
+            Some(2) => FEATURES_V2,
+            Some(1) => FEATURES_V1,
+            _ => return Err(DecodeError::Version),
+        };
+        if bytes.len() != encoded_len(stored) {
+            return Err(DecodeError::Length);
         }
         if crc != crate::storage::crc32(body).to_le_bytes() {
             return Err(DecodeError::Checksum);
@@ -154,8 +192,8 @@ impl Personal {
         };
         let lessons = u32::from_le_bytes(word(0)?);
         let bias = value(1)?;
-        let mut weights = [0.0; 10];
-        for (i, w) in weights.iter_mut().enumerate() {
+        let mut weights = [0.0; FEATURES];
+        for (i, w) in weights.iter_mut().take(stored).enumerate() {
             *w = value(2 + i)?;
         }
         Ok(Self { bias, weights, lessons })
@@ -163,9 +201,18 @@ impl Personal {
 }
 
 const MAGIC: &[u8; 6] = b"HPDIR1";
-const VERSION: u8 = 1;
-/// Magic, version, lessons, bias, ten weights, CRC-32.
-pub const ENCODED_LEN: usize = 6 + 1 + 4 + 4 + 40 + 4;
+const VERSION: u8 = 3;
+/// The weights of a version 1 record.
+const FEATURES_V1: usize = 10;
+/// Those of a version 2 record.
+const FEATURES_V2: usize = 16;
+/// Magic, version, lessons, bias, weights, CRC-32.
+const fn encoded_len(weights: usize) -> usize {
+    MAGIC.len() + 1 + 4 + 4 + 4 * weights + 4
+}
+pub const ENCODED_LEN: usize = encoded_len(FEATURES);
+const ENCODED_LEN_V1: usize = encoded_len(FEATURES_V1);
+const ENCODED_LEN_V2: usize = encoded_len(FEATURES_V2);
 
 /// Why stored learning was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,7 +227,6 @@ pub enum DecodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bidi_intent::{paragraph_intent_with, MODEL};
     use crate::intent_corpus::LABELLED;
 
     fn accuracy(model: &Model) -> f32 {
@@ -210,8 +256,20 @@ mod tests {
         magic[0] ^= 1;
         assert_eq!(Personal::decode(&magic), Err(DecodeError::Magic));
         let mut version = bytes.clone();
-        version[6] = 2;
+        version[6] = VERSION + 1;
         assert_eq!(Personal::decode(&version), Err(DecodeError::Version));
+        // Records of versions 1 and 2 keep what they learnt; their version on today's length is
+        // rejected.
+        for (old_version, weights) in [(1, FEATURES_V1), (2, FEATURES_V2)] {
+            let mut old = bytes[..encoded_len(weights) - 4].to_vec();
+            old[6] = old_version;
+            old.extend_from_slice(&crate::storage::crc32(&old).to_le_bytes());
+            let mut kept = p.clone();
+            kept.weights[weights..].fill(0.0);
+            assert_eq!(Personal::decode(&old), Ok(kept));
+        }
+        version[6] = 1;
+        assert_eq!(Personal::decode(&version), Err(DecodeError::Length));
         let mut flipped = bytes.clone();
         flipped[20] ^= 0x40;
         assert_eq!(Personal::decode(&flipped), Err(DecodeError::Checksum));
@@ -260,6 +318,13 @@ mod tests {
         }
         assert!(q.bias.abs() <= MAX_ADJUSTMENT && q.weights.iter().all(|w| w.abs() <= MAX_ADJUSTMENT));
         println!("accuracy after 30 wrong corrections: {}", accuracy(&q.model()));
+        // Those messages all open in English and go on in Arabic or Hebrew, so the lessons are
+        // consistent and are followed; messages of other kinds keep their direction.
+        let right = |set: &[(&str, bool)]| {
+            set.iter().filter(|(t, rtl)| paragraph_intent_with(&q.model(), t, 0.0).rtl == *rtl).count()
+        };
+        assert!(right(&LABELLED[..30]) <= 3, "{} not learnt", right(&LABELLED[..30]));
+        assert!(right(&LABELLED[30..]) >= 54, "{} of 56 left", right(&LABELLED[30..]));
         assert!(accuracy(&q.model()) >= 0.6);
     }
 

@@ -1014,3 +1014,45 @@ fn an_edit_copied_after_a_later_one_applied_leaves_no_text() {
     assert_eq!(shows(&n, 0x21), Some(("third text".to_string(), true)));
     assert_eq!(view::found_in(n.conn(), "second text"), Vec::<String>::new());
 }
+
+/// Bob reacted on E to a message that neither device has; N already shows Bob's edit in its place,
+/// which came live. The copied reaction shows there, and the app is told of what it shows.
+#[test]
+fn a_copied_reaction_shows_on_the_edit_in_its_messages_place() {
+    let mut e = n_with_bob("react-e");
+    live(&mut e, &BOB, 0x71, &BOB, &react(2_000, 0x70, true));
+    let mut n = n_with_bob("react-n");
+    live(&mut n, &BOB, 0x72, &BOB, &edit(3_000, 0x70, "edited"));
+    let mut imp = Importer::new();
+    let cs = commits(&mut e, 50, 0);
+    let mut fx = Vec::new();
+    for (i, c) in cs.iter().enumerate() {
+        let last = (i + 1 == cs.len()).then_some(&FIN);
+        fx.extend(n.transaction(|tx, _| imp.import(tx, c, last)).unwrap().effects);
+    }
+    let i = crate::view::item(n.conn(), &cv(&BOB), &[0x72; 8], &ALICE).unwrap().unwrap();
+    assert_eq!((i.text.as_str(), i.reactions.len()), ("edited", 1));
+    assert!(fx.contains(&Effect::Changed { conv: cv(&BOB), id: [0x72; 8] }), "{fx:?}");
+}
+
+/// What an own device read, and a receipt of the contact's, that reached N before the history copy
+/// brought their messages.
+#[test]
+fn receipts_kept_before_the_copy_apply_to_what_it_brings() {
+    let mut e = e_store();
+    e.conn().execute("UPDATE message SET delivery = 0", []).unwrap();
+    let mut n = store("kept");
+    contact(&n, &BOB);
+    contact(&n, &CAROL);
+    conv(&n, &BOB);
+    n.transaction(|tx, _| crate::view::read_elsewhere(tx, &cv(&BOB), &ALICE, &[[1; 8], [0x99; 8]], 7_000, 9_000).map(|_| ())).unwrap();
+    n.conn().execute("INSERT INTO pending_receipt (conv_id, target, kind, at_ms) VALUES (?1, ?2, 2, 1)", params![&cv(&BOB)[..], &[2u8; 8][..]]).unwrap();
+    copy(&mut e, &mut n, 0);
+    let got: (Option<i64>, i64) = n.conn().query_row("SELECT (SELECT read_ms FROM message WHERE message_id = ?1), (SELECT delivery FROM message WHERE message_id = ?2)", params![&[1u8; 8][..], &[2u8; 8][..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(got, (Some(7_000), 2));
+    let left: Vec<Vec<u8>> = {
+        let mut st = n.conn().prepare("SELECT target FROM pending_receipt").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+    };
+    assert_eq!(left, vec![vec![0x99; 8]], "the one whose message did not come");
+}

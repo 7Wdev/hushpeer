@@ -41,6 +41,8 @@ pub enum LinkEvent {
     Interfaces(Vec<LanIf>),
     /// A new identity took over (generation).
     Rotated { generation: u32 },
+    /// `ManagerHandle::start_discovery` could not start mDNS.
+    DiscoveryFailed(String),
     /// M4 tier 5: the peer opened an extra stream on link `id` (a relayed circuit).
     Stream { id: LinkId, send: quinn::SendStream, recv: quinn::RecvStream },
 }
@@ -76,6 +78,7 @@ enum Cmd {
     /// `true`: hold the LAN identity; `false`: release it (see `ManagerHandle::hold_rotation`).
     Hold(bool),
     Addrs(std::sync::mpsc::Sender<Vec<SocketAddr>>),
+    Discover,
     Shutdown,
 }
 
@@ -139,6 +142,13 @@ impl ManagerHandle {
         let (tx, rx) = std::sync::mpsc::channel();
         self.cmd.send(Cmd::Addrs(tx)).ok()?;
         rx.recv_timeout(ADDRS_WAIT).ok()
+    }
+    /// Starts mDNS on a manager that was started without it (`ManagerConfig::discovery`): the
+    /// current identity is announced and others are looked for, as from the start. Nothing
+    /// happens when it runs already. A device being linked has no account and announces
+    /// nothing until its account is open (M5a §2.2).
+    pub fn start_discovery(&self) {
+        let _ = self.cmd.send(Cmd::Discover);
     }
     pub fn shutdown(&self) {
         let _ = self.cmd.send(Cmd::Shutdown);
@@ -268,9 +278,7 @@ impl LinkManager {
             *l = vec![a];
         }
         let (mdns, mdns_rx) = if cfg.discovery {
-            let (mut m, rx) = Mdns::start(&cfg.lan).map_err(|e| LinkError::Io(e.0))?;
-            let port = first.node.local_addr()?.port();
-            m.announce(&first.instance, port).map_err(|e| LinkError::Io(e.0))?;
+            let (m, rx) = discover(&cfg.lan, &first)?;
             (Some(m), Some(rx))
         } else {
             (None, None)
@@ -297,6 +305,14 @@ impl LinkManager {
         tokio::spawn(st.run(cmd_rx, mdns_rx));
         Ok((ManagerHandle { cmd: cmd_tx, local }, ev_rx))
     }
+}
+
+/// Starts mDNS on `lan` with `cur` announced.
+fn discover(lan: &[LanIf], cur: &Gen) -> Result<(Mdns, mpsc::UnboundedReceiver<MdnsEvent>), LinkError> {
+    let port = cur.node.local_addr()?.port();
+    let (mut m, rx) = Mdns::start(lan).map_err(|e| LinkError::Io(e.0))?;
+    m.announce(&cur.instance, port).map_err(|e| LinkError::Io(e.0))?;
+    Ok((m, rx))
 }
 
 fn new_gen(generation: u32, now_ms: u64, bind: SocketAddr, rng: &mut (dyn CryptoRng + Send)) -> Result<Gen, LinkError> {
@@ -741,6 +757,19 @@ impl State {
                     Some(Cmd::Hold(false)) => {
                         if std::mem::take(&mut self.hold) {
                             self.rotate();
+                        }
+                    }
+                    Some(Cmd::Discover) => {
+                        if self.mdns.is_none() {
+                            match discover(&self.cfg.lan, self.current()) {
+                                Ok((m, rx)) => {
+                                    self.mdns = Some(m);
+                                    mdns_rx = Some(rx);
+                                }
+                                Err(e) => {
+                                    let _ = self.ev.send(LinkEvent::DiscoveryFailed(e.to_string()));
+                                }
+                            }
                         }
                     }
                     Some(Cmd::Addrs(reply)) => {

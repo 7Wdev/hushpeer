@@ -96,8 +96,7 @@ fn link_full(name: &str, seed: u64, with_d: bool, before: impl FnOnce(&Store), b
     let mut rng = TestRng::seeded(seed + 3);
     let n_dir = tmpdir(&format!("{name}-n"));
     let mut vault = InMemoryVault::new(&mut rng);
-    let e_id = e.account.device.device_id;
-    let (n_store, n) = Account::create_from_link(&n_dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(seed + 2), &spk_record, &spk_seed, items, &e_id).unwrap();
+    let (n_store, n) = Account::create_from_link(&n_dir, &mut vault, &mut NoAuth, &mut rng, T0, n_keys(seed + 2), &spk_record, &spk_seed, items).unwrap();
     between(&mut e);
     account::accept_linked_manifest(&mut e.store, &manifest, &n_id, &sent, T0).unwrap();
     let hk = SyncHashKey::derive(&root);
@@ -639,6 +638,38 @@ fn link_time_marks_follow_the_commit_point() {
     assert_eq!(marks(&p.n_store, &k(8)), sorted(vec![d, ed]));
 }
 
+/// Three own devices E, D and N with the SAME label (orch, issue #1, 7925413089): N knows E by
+/// the id `LinkedBy` carries, never by a label, so the link works and N marks only D on a
+/// transferred `Unblock` row.
+#[test]
+fn three_devices_with_one_label_n_marks_only_the_third() {
+    let k = block_key(&X, &OpId { counter: 2, device_id: [0x77; 16] });
+    let n_id = n_keys(972 + 2).device_id;
+    let (p, d) = link_full(
+        "ss-link-label",
+        972,
+        true,
+        |st| {
+            st.conn()
+                .execute("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, 3, ?2, ?3)", params![&k[..], &[0x77u8; 16][..], &[&2u64.to_be_bytes()[..], &[0x77u8; 16][..]].concat()])
+                .unwrap();
+            let own: Vec<u8> = st.conn().query_row("SELECT account_id FROM account", [], |r| r.get(0)).unwrap();
+            let (m, _) = account::load_manifest(st, &own.try_into().unwrap()).unwrap().unwrap();
+            for dev in m.devices.iter().map(|x| x.device_id).chain([n_id]) {
+                st.conn().execute("INSERT OR REPLACE INTO own_device (device_id, label) VALUES (?1, 'Phone')", [&dev[..]]).unwrap();
+            }
+        },
+        |_| {},
+    );
+    let d = d.unwrap();
+    assert_eq!(p.n.device.device_id, n_id);
+    let labels: i64 = p.n_store.conn().query_row("SELECT count(*) FROM own_device WHERE label = 'Phone'", [], |r| r.get(0)).unwrap();
+    assert_eq!(labels, 3, "N got the three devices under one label");
+    let mut q = p.n_store.conn().prepare("SELECT to_device FROM sync_mark WHERE key = ?1").unwrap();
+    let marks: Vec<Vec<u8>> = q.query_map([&k[..]], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(marks, vec![d.to_vec()], "N marks D only, not E");
+}
+
 /// A `Block` row's own `blocked_ms` and `source` go in its record (§7.3 row 18; orch,
 /// 2026-12-17), so N never invents them: with b1 (ms 100, source 2) and b2 (ms 200, source 3)
 /// both standing, N holds 100 on b1 and 200 on b2 (the reviewer's case: N took the blocklist's 200
@@ -707,8 +738,7 @@ fn link_new(e: &mut Dev3, keys: &AccountKeys, root: &SecretBytes<32>, rng: &mut 
     let sent = export_state(&e.store, &e.account, root, &manifest, &spk_record).unwrap();
     let dir = tmpdir(name);
     let mut vault = InMemoryVault::new(rng);
-    let e_id = e.id();
-    let (store, account) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, rng, T0, n_keys(seed), &spk_record, &spk_seed, items, &e_id).unwrap();
+    let (store, account) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, rng, T0, n_keys(seed), &spk_record, &spk_seed, items).unwrap();
     account::accept_linked_manifest(&mut e.store, &manifest, &n_id, &sent, T0).unwrap();
     account::accept_prekey(&mut e.store, &own, &spk_record, T0).unwrap();
     for o in others.iter_mut() {

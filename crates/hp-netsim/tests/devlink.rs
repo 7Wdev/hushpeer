@@ -264,6 +264,21 @@ impl Setup {
     /// `LinkDone`, and that to its `HistoryCopied` (or `None` when `drop_mid` cuts the link
     /// first and the copy resumes; then the time to the end of the resumed copy).
     fn join(&mut self, cpu_n: Option<SimCpu>, history: bool, drop_mid: bool) -> (App, Duration, Duration) {
+        let (mut n, _, t) = self.join_to_the_answer(cpu_n, history);
+        n.wait(300, "N linked", |e| matches!(e, Event::LinkDone { device: None }).then_some(()));
+        let linked = t.elapsed();
+        if drop_mid {
+            n.tx.send(Command::DropDevlinkLink);
+        }
+        n.wait(1_200, "history copied", |e| matches!(e, Event::HistoryCopied { complete: true, .. }).then_some(()));
+        let copied = t.elapsed();
+        assert!(!n.log.iter().any(|e| matches!(e, Event::LinkFailed { .. } | Event::HistoryCopied { complete: false, .. })), "{:?}", n.log.iter().filter(|e| !matches!(e, Event::NetStage { .. })).collect::<Vec<_>>());
+        (n, linked, copied)
+    }
+
+    /// The new device up to its user's yes: E reaches its commit point next. Returns N, its host
+    /// and the time of the yes.
+    fn join_to_the_answer(&mut self, cpu_n: Option<SimCpu>, history: bool) -> (App, HostId, Instant) {
         let _g = self._rt.enter();
         let host = self.world.add_host(Ipv4Addr::new(203, 0, 113, 33), None);
         self.world.set_access(host, self.access);
@@ -278,15 +293,15 @@ impl Setup {
         n.wait(60, "account offered", |e| matches!(e, Event::LinkAccount { .. }).then_some(()));
         let t = Instant::now();
         n.tx.send(Command::ConfirmJoin { accept: true });
-        n.wait(300, "N linked", |e| matches!(e, Event::LinkDone { device: None }).then_some(()));
-        let linked = t.elapsed();
-        if drop_mid {
-            n.tx.send(Command::DropDevlinkLink);
-        }
-        n.wait(1_200, "history copied", |e| matches!(e, Event::HistoryCopied { complete: true, .. }).then_some(()));
-        let copied = t.elapsed();
-        assert!(!n.log.iter().any(|e| matches!(e, Event::LinkFailed { .. } | Event::HistoryCopied { complete: false, .. })), "{:?}", n.log.iter().filter(|e| !matches!(e, Event::NetStage { .. })).collect::<Vec<_>>());
-        (n, linked, copied)
+        (n, host, t)
+    }
+
+    /// An app of this setup started again on its store.
+    fn again(&self, name: &str, host: HostId, (dir, seed): (PathBuf, u64), cpu: Option<SimCpu>) -> App {
+        let _g = self._rt.enter();
+        let mut a = open(&format!("{}-{name}", self.tag), &self.world, &self.dht, host, seed, &dir, cpu, self.rotation);
+        a.wait(30, "the account again", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+        a
     }
 
     fn done(self) {
@@ -437,4 +452,109 @@ fn a_long_copy_outlasts_the_lan_identities() {
     assert!(history(&ndir, nseed).len() >= msgs);
     s.done();
     let _ = std::fs::remove_dir_all(ndir);
+}
+
+/// The texts an app shows in `conv`, in its order.
+fn texts(a: &mut App, conv: ConvId) -> Vec<String> {
+    a.log.retain(|e| !matches!(e, Event::Messages { .. }));
+    a.tx.send(Command::LoadMessages { conv, limit: 200 });
+    a.wait(60, "messages", |e| if let Event::Messages { items, .. } = e { Some(items.iter().map(|m| m.text.clone()).collect()) } else { None })
+}
+
+fn say(a: &App, conv: ConvId, text: String) {
+    a.tx.send(Command::SendText { conv, text, reply_to: None, preview: None });
+}
+
+/// Waits until `a` shows every text of `want` in `conv`.
+fn shows(a: &mut App, conv: ConvId, want: &[String], secs: u64, what: &str) -> Vec<String> {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let got = texts(a, conv);
+        let missing: Vec<&String> = want.iter().filter(|t| !got.contains(t)).collect();
+        if missing.is_empty() {
+            return got;
+        }
+        assert!(Instant::now() < end, "{what}: {} of {} never came: {missing:?}", missing.len(), want.len());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// The stand-in's probe (issue #1, 7945506131): both users write from the moment E lists the new
+/// device, 30 messages each, one every 200 ms. E has no session with N yet, nor has Bob; those
+/// sends were dropped for N (`NoSession`), 12 of E's 30. They wait for the session now.
+#[test]
+fn what_is_written_right_after_the_commit_point_reaches_the_new_device() {
+    for (k, history) in [(0u64, false), (1, true)] {
+        let cpu = Some(BUDGET);
+        let mut s = setup(&format!("aw{k}"), Access::named("lte"), cpu, 8_000 + k * 100);
+        let conv_a = s.a().wait(30, "conv", |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
+        let (mut n, _, _) = s.join_to_the_answer(cpu, history);
+        s.a().wait(60, "device added", |e| matches!(e, Event::DeviceAdded { .. }).then_some(()));
+        for i in 0..30 {
+            say(s.a(), conv_a, format!("e{i}"));
+            say(&s.b, s.conv_b, format!("b{i}"));
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        n.wait(300, "N linked", |e| matches!(e, Event::LinkDone { device: None }).then_some(()));
+        let want: Vec<String> = (0..30).flat_map(|i| [format!("e{i}"), format!("b{i}")]).collect();
+        let t = Instant::now();
+        let got = shows(&mut n, conv_a, &want, 180, &format!("history {history}"));
+        println!("history {history}: all {} on N {:.1} s after it was linked and they were written", want.len(), t.elapsed().as_secs_f64());
+        for w in &want {
+            assert_eq!(got.iter().filter(|t| *t == w).count(), 1, "history {history}: {w} once");
+        }
+        let _ = n.stop();
+        s.done();
+    }
+}
+
+/// N stops as soon as its account is there, before its session set-ups have reached E, and E's
+/// user writes while it is off. After N's next start everything comes.
+#[test]
+fn what_is_written_while_the_new_device_is_off_right_after_its_link_reaches_it() {
+    let mut s = setup("ao", Access::named("lte"), None, 8_300);
+    let conv_a = s.a().wait(30, "conv", |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
+    let (mut n, host, _) = s.join_to_the_answer(None, false);
+    s.a().wait(60, "device added", |e| matches!(e, Event::DeviceAdded { .. }).then_some(()));
+    say(s.a(), conv_a, "at once".into());
+    n.wait(60, "N's account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    let at = n.stop();
+    for i in 0..5 {
+        say(s.a(), conv_a, format!("off{i}"));
+    }
+    std::thread::sleep(Duration::from_secs(5));
+    let mut n = s.again("n", host, at, None);
+    let want: Vec<String> = std::iter::once("at once".to_string()).chain((0..5).map(|i| format!("off{i}"))).collect();
+    shows(&mut n, conv_a, &want, 180, "N after its restart");
+    let _ = n.stop();
+    s.done();
+}
+
+/// E stops while its messages still wait for a session with N: they are in its store, and go
+/// after its next start. A message edited or deleted meanwhile does not go: N shows its edit in
+/// its place, and nothing of the deleted one.
+#[test]
+fn what_waits_for_the_new_device_outlasts_a_restart_of_the_old_one() {
+    let mut s = setup("ae", Access::named("lte"), Some(BUDGET), 8_400);
+    let conv_a = s.a().wait(30, "conv", |e| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None });
+    let (mut n, _, _) = s.join_to_the_answer(Some(BUDGET), false);
+    s.a().wait(60, "device added", |e| matches!(e, Event::DeviceAdded { .. }).then_some(()));
+    for t in ["one", "two", "to edit", "to delete"] {
+        say(s.a(), conv_a, t.into());
+    }
+    let id = |a: &mut App, t: &str| a.wait(30, "the own message", |e| if let Event::MessageChanged { item, .. } = e { (item.text == t).then_some(item.id) } else { None });
+    let (edit, delete) = (id(s.a(), "to edit"), id(s.a(), "to delete"));
+    s.a().tx.send(Command::Edit { conv: conv_a, target: edit, text: "edited".into() });
+    s.a().tx.send(Command::Delete { conv: conv_a, target: delete });
+    let want: Vec<String> = ["one", "two", "edited"].map(String::from).to_vec();
+    let at = s.a.take().unwrap().stop();
+    let (ha, cpu) = (s.ha, Some(BUDGET));
+    s.a = Some(s.again("a", ha, at, cpu));
+    n.wait(60, "N's account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    shows(&mut n, conv_a, &want, 180, "N after E's restart");
+    std::thread::sleep(Duration::from_secs(5));
+    let got = texts(&mut n, conv_a);
+    assert!(!got.iter().any(|t| t == "to edit" || t == "to delete"), "{got:?}");
+    let _ = n.stop();
+    s.done();
 }

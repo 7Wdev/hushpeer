@@ -14,6 +14,9 @@ use super::*;
 
 const T0: u64 = 1_800_000_000_000;
 const BOB: [u8; 32] = [0xB0; 32];
+/// The node at E's end of a link, and another device's.
+const E_NODE: [u8; 32] = [0xE0; 32];
+const OTHER: [u8; 32] = [0xDD; 32];
 
 fn tmp(name: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -203,7 +206,7 @@ impl Pair {
         let (el, nl) = (self.next_id, self.next_id + 100);
         self.next_id += 1;
         self.up = Some((el, nl));
-        let out = self.n.on_link_up(nl, true, self.now, &mut self.rng);
+        let out = self.n.on_link_up(nl, &E_NODE, true, true, self.now, &mut self.rng);
         self.on_n_out(out);
     }
 
@@ -295,6 +298,16 @@ impl Pair {
     /// The user steps: digits typed on E, the join accepted on N.
     pub(crate) fn confirm(&mut self, copy_history: bool) {
         self.run();
+        self.confirm_digits(copy_history);
+    }
+
+    /// As `confirm`, for a test that has delivered N's `Accept` by hand.
+    fn confirm_from_the_digits(&mut self) {
+        self.run();
+        self.confirm_digits(true);
+    }
+
+    fn confirm_digits(&mut self, copy_history: bool) {
         let d = self.n_ev.iter().find_map(|e| if let DlEvent::Digits(d) = e { Some(*d) } else { None }).expect("N shows the digits");
         let out = self.e.confirm(d, copy_history, &self.es, &self.ea, &mut self.evault, &mut NoAuth, self.now);
         self.on_e_out(out);
@@ -311,7 +324,7 @@ impl Pair {
             self.now = (self.now + 1_000).min(end);
             let out = self.e.tick(self.now);
             self.on_e_out(out);
-            let out = self.n.tick(self.now);
+            let out = self.n.tick(self.now, &mut self.rng);
             self.on_n_out(out);
             self.run();
         }
@@ -633,52 +646,35 @@ impl Pair {
     }
 }
 
-/// The interim `linked_by` (until the `LinkedBy` record), first outcome: E is the only other
-/// device, whatever its label. N does not mark it.
+/// N knows which device linked it from the `LinkedBy` record alone (§2.5 step 3), whatever the
+/// devices are called: with one other device, with labels of their own, and with empty or equal
+/// ones, which could not link before the record existed. N marks the third device, never E.
 #[test]
-fn linked_by_with_one_other_device_is_that_device() {
-    let mut p = Pair::new(0, 10, HISTORY_TXN_RECORDS);
-    p.unblock_row();
-    p.confirm(false);
-    assert!(p.n_ev.contains(&DlEvent::Linked), "{:?}", p.n_ev);
-    assert!(p.n_marks().is_empty(), "E is not marked: N holds exactly its rows");
-}
-
-/// Second outcome: a third device, and E's label is its own alone. N marks only the other one.
-#[test]
-fn linked_by_with_a_unique_label_is_the_device_with_it() {
-    let mut p = Pair::new(0, 10, HISTORY_TXN_RECORDS);
-    let me = p.ea.device.device_id;
-    p.label(&me, "laptop");
-    let other = p.add_own_device(Some("tablet"));
-    p.unblock_row();
-    p.confirm(false);
-    assert!(p.n_ev.contains(&DlEvent::Linked), "{:?}", p.n_ev);
-    assert_eq!(p.n_marks(), vec![other.to_vec()], "the other device, not E");
-}
-
-/// Third outcome: a third device, and E's label is empty or not its own alone. N cannot tell which
-/// device linked it: `BadRecord`, nothing is published and nothing is left on N.
-#[test]
-fn linked_by_with_an_empty_or_repeated_label_aborts() {
-    for (e_label, other) in [(None, Some("tablet")), (None, None), (Some("phone 1"), Some("phone 1"))] {
+fn a_third_device_links_whatever_the_labels_are() {
+    let labels = [(None, None), (None, Some("tablet")), (Some("laptop"), None), (Some("phone 1"), Some("phone 1")), (Some("laptop"), Some("tablet"))];
+    for (e_label, other) in labels {
         let mut p = Pair::new(0, 10, HISTORY_TXN_RECORDS);
         let me = p.ea.device.device_id;
         if let Some(l) = e_label {
             p.label(&me, l);
         }
-        p.add_own_device(other);
+        let other_id = p.add_own_device(other);
+        p.unblock_row();
         p.confirm(false);
-        assert!(p.n_ev.contains(&DlEvent::Failed(Failure::Aborted(AbortReason::BadRecord))), "{e_label:?} {other:?}: {:?}", p.n_ev);
-        assert!(p.e_ev.contains(&DlEvent::Failed(Failure::Aborted(AbortReason::BadRecord))), "{:?}", p.e_ev);
-        assert_eq!((p.published, p.e_devices()), (0, 2));
-        assert!(!p.ndir.exists() && creating(&p.ndir) == 0);
+        assert!(p.n_ev.contains(&DlEvent::Linked), "{e_label:?} {other:?}: {:?}", p.n_ev);
+        assert_eq!((p.published, p.e_devices()), (1, 3), "{e_label:?} {other:?}");
+        assert_eq!(p.n_marks(), vec![other_id.to_vec()], "{e_label:?} {other:?}: the third device, not E");
     }
+    let mut p = Pair::new(0, 10, HISTORY_TXN_RECORDS);
+    p.unblock_row();
+    p.confirm(false);
+    assert!(p.n_ev.contains(&DlEvent::Linked), "{:?}", p.n_ev);
+    assert!(p.n_marks().is_empty(), "E is the only other device: N holds exactly its rows");
 }
 
 impl Pair {
     /// A link up to E's `SendingAccount`: the state is sent, `Stored` is not back yet.
-    fn until_account_sent(&mut self, copy_history: bool) {
+    pub(crate) fn until_account_sent(&mut self, copy_history: bool) {
         self.run();
         let d = self.n_ev.iter().find_map(|e| if let DlEvent::Digits(d) = e { Some(*d) } else { None }).expect("the digits");
         let out = self.e.confirm(d, copy_history, &self.es, &self.ea, &mut self.evault, &mut NoAuth, self.now);
@@ -698,18 +694,29 @@ impl Pair {
             self.on_e_out(out);
         }
     }
+
+    /// N takes the state and answers with `Stored`, which is returned and not given to E: the
+    /// message that takes E to its commit point.
+    pub(crate) fn stored_of_n(&mut self) -> Vec<Vec<u8>> {
+        self.until_account_sent(false);
+        let (_, nl) = self.up.unwrap();
+        while let Some(b) = self.to_n.pop_front() {
+            let out = self.n.on_frame(nl, &b, self.ns.as_mut(), &mut self.nvault, &mut NoAuth, self.now, &mut self.rng);
+            self.on_n_out(out);
+        }
+        assert!(self.n.stage_is_stored_sent(), "control: N stored the state");
+        self.to_e.drain(..).collect()
+    }
 }
 
 /// The stand-in's d1: while a link is under way (the state is sent, `Stored` not yet back), the
 /// user removes another own device on E. It stays removed: the manifest the link built is from
-/// before, so the commit point stores nothing and aborts. The labels tell N which device is E
-/// (the interim `linked_by`), so the link does reach the commit point.
+/// before, so the commit point stores nothing and aborts.
 #[test]
 fn a_device_removed_while_a_link_is_under_way_stays_removed() {
     let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
-    let (id, me) = (p.ea.account_id, p.ea.device.device_id);
-    p.label(&me, "laptop");
-    let r = p.add_own_device(Some("tablet"));
+    let id = p.ea.account_id;
+    let r = p.add_own_device(None);
     p.until_account_sent(false);
     let keys = p.ea.aik(&p.es, &mut p.evault, &mut NoAuth).unwrap();
     account::revoke_device(&mut p.es, &p.ea, &keys, &r, p.now, &mut p.rng).unwrap();
@@ -795,26 +802,219 @@ fn a_failed_snapshot_still_ends_the_link() {
 #[test]
 fn n_says_hello_only_on_a_link_it_dialed() {
     let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
-    let out = p.n.on_link_up(900, false, p.now, &mut p.rng);
+    let out = p.n.on_link_up(900, &OTHER, true, false, p.now, &mut p.rng);
     assert!(out.is_empty(), "nothing on a link someone else opened: {out:?}");
+    let out = p.n.on_link_up(901, &OTHER, false, true, p.now, &mut p.rng);
+    assert!(out.is_empty(), "nor on one that is not a LAN link: {out:?}");
     assert_eq!(p.n.link(), None);
     p.confirm(true);
     assert!(p.n_ev.contains(&DlEvent::Linked), "{:?}", p.n_ev);
     assert_eq!(p.n_messages(), 1);
 }
 
-/// The same after a drop: N resumes only on a link it dialed.
+/// After a drop N resumes only with E's node, which it knows since the `Offer`. With discovery on,
+/// it also dials others then, and the same dial could have gone to one of them.
 #[test]
-fn n_resumes_only_on_a_link_it_dialed() {
+fn n_resumes_only_on_a_link_to_es_node() {
     let mut p = Pair::new(400, 2_000, 50);
     p.cut = Cut::AfterHistory(4);
     p.gone_after_cut = true;
     p.confirm(true);
-    let out = p.n.on_link_up(900, false, p.now, &mut p.rng);
-    assert!(out.is_empty(), "{out:?}");
+    for (link, peer, lan, dialed) in [(900, OTHER, true, false), (901, OTHER, true, true), (902, E_NODE, false, true)] {
+        let out = p.n.on_link_up(link, &peer, lan, dialed, p.now, &mut p.rng);
+        assert!(out.is_empty(), "{link}: {out:?}");
+    }
     // its own next dial
     p.reachable = true;
     p.wait(HINT_DIAL_MS + 1_000);
     assert!(p.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, .. })), "{:?}", p.n_ev);
     assert_eq!(p.n_messages(), 400);
+}
+
+/// After a drop E may find N on the LAN and dial it before N's own dial gets through, or while N
+/// still holds the old link: N resumes on that link as well.
+#[test]
+fn n_resumes_on_a_link_that_es_node_opened() {
+    for early in [false, true] {
+        let mut p = Pair::new(400, 2_000, 50);
+        p.cut = Cut::AfterHistory(4);
+        p.gone_after_cut = true;
+        p.confirm(true);
+        let mut out = p.n.on_link_up(300, &E_NODE, true, false, p.now, &mut p.rng);
+        assert_eq!(hello_on(&out), vec![300], "early {early}");
+        let mut link = 300;
+        if early {
+            // another one comes up while N still holds that, which then drops: taken at the next
+            // tick, not at N's next dial
+            assert!(p.n.on_link_up(301, &E_NODE, true, false, p.now, &mut p.rng).is_empty());
+            p.n.on_link_down(300, p.now);
+            out = p.n.tick(p.now, &mut p.rng);
+            assert_eq!(hello_on(&out), vec![301]);
+            link = 301;
+        }
+        p.dials = 0;
+        p.up = Some((200, link));
+        p.on_n_out(out);
+        p.run();
+        assert!(p.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, .. })), "early {early}: {:?}", p.n_ev);
+        assert_eq!(p.n_messages(), 400);
+    }
+}
+
+/// N with a code of `ports`, all on this machine, and what it did at once.
+fn n_with(ports: &[u16], p: &mut Pair) -> (NLink, Vec<DlOut>) {
+    let listen: Vec<SocketAddr> = ports.iter().map(|x| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *x)).collect();
+    let out = p.e.start(&listen, p.now, &mut p.rng).unwrap();
+    let Some(DlOut::Event(DlEvent::Code(text))) = out.into_iter().next() else { panic!("a code") };
+    NLink::start(&tmp("hints"), &text, p.now)
+}
+
+fn dialed(out: &[DlOut]) -> Vec<u16> {
+    out.iter().filter_map(|o| if let DlOut::Dial(a) = o { Some(a.port()) } else { None }).collect()
+}
+
+fn closed(out: &[DlOut]) -> Vec<LinkId> {
+    out.iter().filter_map(|o| if let DlOut::Close(l) = o { Some(*l) } else { None }).collect()
+}
+
+fn hello_on(out: &[DlOut]) -> Vec<LinkId> {
+    let mut v: Vec<LinkId> = out.iter().filter_map(|o| if let DlOut::Frame { link, .. } = o { Some(*link) } else { None }).collect();
+    v.dedup();
+    v
+}
+
+/// The hints are dialed 250 ms apart, each once, and none any more once a link is up. With none
+/// up, N gives up when the last one has had its time.
+#[test]
+fn the_hints_are_dialed_250_ms_apart() {
+    let mut p = Pair::new(0, 10, HISTORY_TXN_RECORDS);
+    let (mut n, out) = n_with(&[1, 2, 3, 4], &mut p);
+    let t = p.now;
+    assert_eq!(dialed(&out), vec![1]);
+    let mut got = Vec::new();
+    for k in 1..=20u64 {
+        for port in dialed(&n.tick(t + k * 50, &mut p.rng)) {
+            got.push((k * 50, port));
+        }
+    }
+    assert_eq!(got, vec![(250, 2), (500, 3), (750, 4)]);
+    assert!(n.tick(t + 750 + HINT_DIAL_MS - 1, &mut p.rng).is_empty() && n.active(), "the last one still has time");
+    let out = n.tick(t + 750 + HINT_DIAL_MS, &mut p.rng);
+    assert!(out.iter().any(|o| matches!(o, DlOut::Event(DlEvent::Failed(Failure::Unreachable)))), "{out:?}");
+
+    let (mut n, _) = n_with(&[1, 2, 3, 4], &mut p);
+    assert_eq!(dialed(&n.tick(t + 250, &mut p.rng)), vec![2]);
+    assert_eq!(hello_on(&n.on_link_up(7, &E_NODE, true, true, t + 260, &mut p.rng)), vec![7]);
+    assert!((1..20).all(|k| dialed(&n.tick(t + 260 + k * 100, &mut p.rng)).is_empty()), "a link is up: no more dials");
+}
+
+/// The first link is another device's. It gives no `Offer`: after its time N closes it and says
+/// `Hello` on the next one that is up, with a fresh key; that one is E, and the rest are closed.
+#[test]
+fn n_goes_on_when_the_first_address_is_not_e() {
+    let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+    let (n, _) = n_with(&[1, 2, 3], &mut p);
+    p.n = n;
+    let t = p.now;
+    p.n.tick(t + 250, &mut p.rng);
+    let first = p.n.on_link_up(7, &OTHER, true, true, t + 300, &mut p.rng);
+    assert_eq!(hello_on(&first), vec![7]);
+    // two more come up meanwhile: they wait, and get nothing
+    assert!(p.n.on_link_up(108, &E_NODE, true, true, t + 400, &mut p.rng).is_empty());
+    assert!(p.n.on_link_up(109, &OTHER, true, true, t + 500, &mut p.rng).is_empty());
+    assert!(p.n.tick(t + 300 + HINT_DIAL_MS - 1, &mut p.rng).is_empty(), "the first still has time");
+    let t = t + 300 + HINT_DIAL_MS;
+    assert_eq!(closed(&p.n.tick(t, &mut p.rng)), vec![7]);
+    let next = p.n.tick(t + 250, &mut p.rng);
+    assert_eq!(hello_on(&next), vec![108]);
+    let body = |o: &[DlOut]| o.iter().find_map(|x| if let DlOut::Frame { body, .. } = x { Some(body.clone()) } else { None }).unwrap();
+    assert!(body(&first) != body(&next), "a fresh key and nonce");
+    // E answers on that link
+    p.now = t + 250;
+    p.dials = 0;
+    p.up = Some((8, 108));
+    for b in next.into_iter().filter_map(|o| if let DlOut::Frame { body, .. } = o { Some(body) } else { None }) {
+        let out = p.e.on_frame(8, &b, &mut p.es, &p.ea, p.now, &mut p.rng);
+        p.on_e_out(out);
+    }
+    let mut shut = Vec::new();
+    while let Some(b) = p.to_n.pop_front() {
+        let out = p.n.on_frame(108, &b, None, &mut p.nvault, &mut NoAuth, p.now, &mut p.rng);
+        shut.extend(closed(&out));
+        p.on_n_out(out.into_iter().filter(|o| !matches!(o, DlOut::Close(_))).collect());
+    }
+    assert_eq!(shut, vec![109], "the others are closed once E has answered");
+    p.n_ev.clear();
+    p.confirm_from_the_digits();
+    assert!(p.n_ev.contains(&DlEvent::Linked), "{:?}", p.n_ev);
+    assert_eq!(closed(&p.n.on_link_up(110, &OTHER, true, true, p.now, &mut p.rng)), Vec::<LinkId>::new(), "after the link, others' links are none of its business");
+}
+
+/// The wrong device closes the link itself, or it was the last address: N goes on at once, or
+/// ends as an unanswered code does.
+#[test]
+fn a_wrong_device_that_hangs_up_is_left_at_once() {
+    let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+    let (mut n, _) = n_with(&[1, 2], &mut p);
+    let t = p.now;
+    n.on_link_up(7, &OTHER, true, true, t + 10, &mut p.rng);
+    assert!(n.on_link_down(7, t + 20).is_empty() && n.active());
+    assert_eq!(dialed(&n.tick(t + 250, &mut p.rng)), vec![2]);
+    assert_eq!(hello_on(&n.on_link_up(8, &OTHER, true, true, t + 300, &mut p.rng)), vec![8]);
+    let out = n.tick(t + 300 + ms(LINK_OFFER_TIMEOUT), &mut p.rng);
+    assert!(out.iter().any(|o| matches!(o, DlOut::Event(DlEvent::Failed(Failure::CodeExpired)))), "{out:?}");
+    // while the digits are compared, a late link of the code's is closed
+    let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+    p.run();
+    assert_eq!(closed(&p.n.on_link_up(99, &OTHER, true, true, p.now, &mut p.rng)), vec![99]);
+}
+
+/// The chat had a timer when N was linked, and it is changed after that. A contact's message that
+/// was sent under the old one goes when it is read on N, whether N has the message that set the
+/// old timer (with the history) or only knows the timer (without), and one sent after the change
+/// goes by the new. With the history, one written before the timer stays.
+#[test]
+fn the_timer_a_chat_had_at_the_link_covers_what_was_sent_under_it() {
+    let hour = 3_600_000i64;
+    let conv = hp_session::store::conv_id(&BOB);
+    for history in [false, true] {
+        let mut p = Pair::new(2, 10, HISTORY_TXN_RECORDS);
+        // E: message 1, the timer, message 2; neither is read
+        let on = |t: u64, s: u32| ContentObject { ctype: ctype::DISAPPEARING, sent_ms: t, parents: vec![], payload: s.to_be_bytes().to_vec() }.encode().unwrap();
+        let put = |s: &Store, id: u8, t: u64, pos: i64, ct: u8, body: &[u8]| {
+            s.conn()
+                .execute(
+                    "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, 1, 0, ?8)",
+                    params![&conv[..], &[id; 8][..], &BOB[..], &[7u8; 16][..], t as i64, i64::from(ct), body, pos],
+                )
+                .unwrap();
+        };
+        p.es.conn().execute("UPDATE message SET graph_pos = 2, sent_ms = ?1 WHERE message_id = ?2", params![(T0 + 2) as i64, &2u64.to_be_bytes()[..]]).unwrap();
+        put(&p.es, 0x71, T0 + 1, 1, ctype::DISAPPEARING, &on(T0 + 1, 3_600));
+        p.es.conn().execute("UPDATE conversation SET disappearing_s = 3600", []).unwrap();
+        p.confirm(history);
+        assert!(p.n_ev.contains(&DlEvent::Linked));
+        let ns = p.ns.as_mut().unwrap();
+        // on N, live: one more under the old timer, the timer off, and one after that
+        let text = |t: u64| ContentObject { ctype: ctype::TEXT, sent_ms: t, parents: vec![], payload: b"live".to_vec() }.encode().unwrap();
+        for (id, t, pos, ct, body) in [(0x72u8, 10, 10, ctype::TEXT, text(T0 + 10)), (0x73, 20, 20, ctype::DISAPPEARING, on(T0 + 20, 0)), (0x74, 30, 30, ctype::TEXT, text(T0 + 30))] {
+            put(ns, id, T0 + t, pos, ct, &body);
+            let a = crate::view::Arrival { conv, id: [id; 8], sender: BOB, own_account: p.ea.account_id, content: &body, graph_pos: pos, now_ms: T0 + t, read_receipts: true };
+            ns.transaction(|tx, _| {
+                crate::view::arrive(tx, &a)?;
+                crate::view::settle(tx, &a, &[9; 16]).map(|_| ())
+            })
+            .unwrap();
+        }
+        let read = T0 + 1_000;
+        let expiry = |s: &mut Store, id: [u8; 8]| -> Option<i64> {
+            s.transaction(|tx, _| crate::view::read_elsewhere(tx, &conv, &p.ea.account_id, &[id], read, read).map(|_| ())).unwrap();
+            s.conn().query_row("SELECT expires_ms FROM message WHERE message_id = ?1", [&id[..]], |r| r.get(0)).unwrap()
+        };
+        let goes = Some(read as i64 + hour);
+        assert_eq!((expiry(ns, [0x72; 8]), expiry(ns, [0x74; 8])), (goes, None), "history {history}: live, under the old timer and after it");
+        if history {
+            assert_eq!((expiry(ns, 1u64.to_be_bytes()), expiry(ns, 2u64.to_be_bytes())), (None, goes), "copied, before the timer and under it");
+        }
+    }
 }

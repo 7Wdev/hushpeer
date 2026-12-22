@@ -613,8 +613,10 @@ impl Importer {
                     // on a target N got live, or none yet (as a live reaction is kept); not on a
                     // deleted one
                     let l = live(tx, &conv, &target)?;
-                    if l != Some(false) && insert_reaction(tx, &conv, &target, &sender, add, &emoji)? && l.is_some() {
-                        fx.push(Effect::Changed { conv, id: target });
+                    if l != Some(false) && insert_reaction(tx, &conv, &target, &sender, add, &emoji)? {
+                        // the target, or an edit N already shows in its place
+                        let shown = if l.is_some() { vec![target] } else { view::shown_for(tx, &conv, &target)? };
+                        fx.extend(shown.into_iter().map(|id| Effect::Changed { conv, id }));
                     }
                 }
                 _ => {}
@@ -630,6 +632,30 @@ impl Importer {
         for (conv, target) in targets {
             // applied if the target reached N live; else shown in its place, as E shows it
             fx.extend(if live(tx, &conv, &target)?.is_some() { view::apply_held(tx, &conv, &target)? } else { view::show_held(tx, &conv, &target)? });
+        }
+        // §4.1: the timer the chat had at the link stands in for a timer's message that is not here;
+        // where the copy brought one, that one decides, and what was written before it has none
+        let timers: Vec<(Vec<u8>, Vec<u8>)> = {
+            let mut st = tx.prepare("SELECT c.conv_id, m.message_id FROM conversation c JOIN message m ON m.conv_id = c.conv_id AND m.content_type = 8 WHERE c.timer_base_s IS NOT NULL")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        };
+        for (conv, id) in timers {
+            if let (Some(c), Some(id)) = (arr::<16>(&conv), arr::<8>(&id))
+                && self.copied.contains(&(c, id))
+            {
+                tx.execute("UPDATE conversation SET timer_base_s = NULL WHERE conv_id = ?1", [&conv])?;
+            }
+        }
+        // what own devices read, and the contact's receipts, kept for messages that the copy brought
+        // (§4.1): the ones kept outside any row, so not among those below
+        let kept: Vec<(Vec<u8>, Vec<u8>)> = {
+            let mut st = tx.prepare("SELECT DISTINCT p.conv_id, p.target FROM pending_receipt p JOIN message m ON m.conv_id = p.conv_id AND m.message_id = p.target")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        };
+        for (conv, id) in kept {
+            if let (Some(conv), Some(id)) = (arr::<16>(&conv), arr::<8>(&id)) {
+                fx.extend(view::apply_kept_receipts(tx, &conv, &f.own_account, &id, f.read_receipts, u64::MAX)?);
+            }
         }
         // receipts N got live (not copied), which may have come before their message (a5)
         // conversation, id, sender, body

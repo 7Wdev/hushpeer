@@ -119,13 +119,29 @@ CREATE TABLE forward_offer (         -- ids got from a contact after its ack, no
   received_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (new_device, account_id, message_id));
 CREATE TABLE forward_out (           -- a content object still to go: kind 1 a forward to an own device (rule A),
-  kind INTEGER NOT NULL CHECK (kind IN (1, 2)),   -- 2 a re-send to a contact's remaining device (rule B)
+                                     -- 2 an own message to a contact's device (a re-send of rule B, or one sent while
+                                     -- there was no session with it), 3 an own message to an own device, the same
+  kind INTEGER NOT NULL CHECK (kind IN (1, 2, 3)),
   to_account BLOB NOT NULL CHECK (length(to_account) = 32),
   to_device BLOB NOT NULL CHECK (length(to_device) = 16),
   conv_account BLOB NOT NULL CHECK (length(conv_account) = 32),   -- the contact whose conversation holds it
   message_id BLOB NOT NULL CHECK (length(message_id) = 8),
   until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (kind, to_account, to_device, message_id));
+CREATE TABLE identity_due (          -- a device that had no session when one of this account's identity objects was
+                                     -- sent: it gets the current one once there is a session, never the one of then
+  to_account BLOB NOT NULL CHECK (length(to_account) = 32),
+  to_device BLOB NOT NULL CHECK (length(to_device) = 16),
+  what INTEGER NOT NULL CHECK (what IN (7, 16, 17, 18)),   -- the content type: MANIFEST, PREKEY, ADDRESS_KEY_SET;
+                                     -- READ, own devices only: what was read here since `since_ms` (§4.1)
+  since_ms INTEGER NOT NULL DEFAULT 0,
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (to_account, to_device, what));
+CREATE TABLE pending_receipt (       -- a receipt whose message is not here yet (§4.1): kind 2 delivered and 3 read, from
+                                     -- the contact; 4 read on an own other device, at `at_ms`
+  conv_id BLOB NOT NULL CHECK (length(conv_id) = 16),
+  target BLOB NOT NULL CHECK (length(target) = 8),
+  kind INTEGER NOT NULL CHECK (kind IN (2, 3, 4)),
+  at_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (conv_id, target, kind));
 CREATE TABLE link_contact_device (   -- a new device: contact devices of the manifests it got with its link, dropped since
   account_id BLOB NOT NULL CHECK (length(account_id) = 32),
   device_id BLOB NOT NULL CHECK (length(device_id) = 16),
@@ -144,6 +160,10 @@ ALTER TABLE message ADD COLUMN edit_of BLOB CHECK (edit_of IS NULL OR length(edi
 UPDATE message SET edit_of = substr(body, 14 + 8 * (instr(x'0001020304', substr(body, 11, 1)) - 1), 8)
   WHERE substr(body, 1, 2) = x'0104' AND instr(x'0001020304', substr(body, 11, 1)) > 0
     AND length(body) >= 13 + 8 * instr(x'0001020304', substr(body, 11, 1));
+-- the chat's timer when this store was linked or restored, for messages that no timer's message here covers
+-- (§4.1); set by the import alone, gone once the history copy has brought the timer's message
+ALTER TABLE conversation ADD COLUMN timer_base_s INTEGER;
+CREATE INDEX message_timer ON message (conv_id, graph_pos) WHERE content_type = 8;   -- the DISAPPEARING rows: which timer a message was sent under (§4.1)
 CREATE INDEX message_edit_of ON message (conv_id, edit_of) WHERE edit_of IS NOT NULL;
 -- §2.5 step 6 (orch, issue #1, 7808478619 and 7808579486): a completed setup held until its
 -- account's manifest lists the claimed device, so the hold survives a restart. At most

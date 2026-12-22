@@ -44,6 +44,7 @@ fn rows<T>(store: &Store, sql: &str, f: impl FnMut(&hp_store::sql::Row<'_>) -> c
 /// outbox rows, held envelopes, fragments, request lanes, the relay store, `engine_state`.
 ///
 /// Each open invite goes out with the device that made it (`creator_device_id`, E when NULL).
+/// Right after the manifest, `LinkedBy` names E itself.
 pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32>, manifest: &[u8], new_prekey: &[u8]) -> Result<Vec<StateItem>> {
     let me = account.account_id;
     let m = Manifest::decode(manifest)?;
@@ -61,6 +62,8 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
     }
     let devices: Vec<[u8; 16]> = m.devices.iter().map(|d| d.device_id).collect();
     out.push(StateItem::OwnManifest(m));
+    // E names itself, so N knows which device not to mark (orch, issue #1, 7925413089)
+    out.push(StateItem::LinkedBy(account.device.device_id));
     for d in &devices {
         let rec = prekeys.get(d).ok_or(IdentityError::InvalidInput("no prekey record for an own device"))?;
         out.push(StateItem::OwnPrekey(PrekeyRecord::decode(rec)?));
@@ -274,6 +277,10 @@ fn hex(b: &[u8]) -> String {
 
 // ---------------------------------------------------------------------------------- N: import
 
+fn bad_record() -> IdentityError {
+    IdentityError::LinkAborted(hp_wire::devlink::AbortReason::BadRecord)
+}
+
 fn text(t: &UserText, what: &'static str) -> Result<String> {
     String::from_utf8(t.0.clone()).map_err(|_| IdentityError::Corrupt(what))
 }
@@ -285,9 +292,10 @@ impl Account {
     /// (`spk_record`, `spk_seed`) are the ones N sent in its `DeviceOffer`.
     ///
     /// The root seed must give the manifest's `account_id`, else `WrongAccountId` (`BadAccount`
-    /// on the link), and the manifest must list `device` with its keys. `linked_by` is E's
-    /// `device_id`, another device of the manifest: the transferred `Unblock` rows are marked for
-    /// every other own device but E (M5a §4.3, orch 2026-12-17).
+    /// on the link), and the manifest must list `device` with its keys. The record after the
+    /// manifest is `LinkedBy`, E's `device_id`: another device of the manifest, never this one,
+    /// else `BadRecord` (orch, issue #1, 7925413089). The transferred `Unblock` rows are marked
+    /// for every other own device but E (M5a §4.3, orch 2026-12-17); the id is not stored.
     ///
     /// Invites (§4.2): N stores every open one, so it can show and revoke it, with the device
     /// that made it. Reusable ones are answered by N too (their bundles are sealed for N);
@@ -303,9 +311,8 @@ impl Account {
         spk_record: &[u8],
         spk_seed: &SecretBytes<32>,
         items: Vec<StateItem>,
-        linked_by: &[u8; hp_wire::consts::DEVICE_ID_LEN],
     ) -> Result<(Store, Account)> {
-        let (pending, account) = Self::create_from_link_pending(dir, vault, auth, rng, now_ms, device, spk_record, spk_seed, items, linked_by)?;
+        let (pending, account) = Self::create_from_link_pending(dir, vault, auth, rng, now_ms, device, spk_record, spk_seed, items)?;
         Ok((pending.finalize()?, account))
     }
 
@@ -324,7 +331,6 @@ impl Account {
         spk_record: &[u8],
         spk_seed: &SecretBytes<32>,
         items: Vec<StateItem>,
-        linked_by: &[u8; hp_wire::consts::DEVICE_ID_LEN],
     ) -> Result<(hp_store::PendingStore, Account)> {
         // the own part first, checked before anything is written
         let mut it = items.into_iter();
@@ -345,14 +351,20 @@ impl Account {
             return Err(IdentityError::InvalidInput("this device's keys are not the manifest's"));
         }
         // E, the device that linked this one, is another device of the manifest
-        if *linked_by == account.device.device_id || !manifest.devices.iter().any(|d| d.device_id == *linked_by) {
-            return Err(IdentityError::InvalidInput("the linking device is not another device of the manifest"));
-        }
+        let linked_by = match it.next() {
+            Some(StateItem::LinkedBy(d)) if d != account.device.device_id && manifest.devices.iter().any(|x| x.device_id == d) => d,
+            _ => return Err(bad_record()),
+        };
         let spk = PrekeyRecord::decode(spk_record)?;
         if spk.device_id != account.device.device_id {
             return Err(IdentityError::InvalidInput("the prekey record is not this device's"));
         }
         let rest: Vec<StateItem> = it.collect();
+        // the own part is whole (as the reader's `End` check requires), so a stream cut short
+        // makes no store
+        if !rest.iter().any(|i| matches!(i, StateItem::OwnPrekey(_))) || !rest.iter().any(|i| matches!(i, StateItem::OwnAks(_))) {
+            return Err(bad_record());
+        }
         let name = rest
             .iter()
             .find_map(|i| match i {
@@ -397,7 +409,7 @@ impl Account {
             tx.execute("INSERT INTO link_setup_pending (id) VALUES (1)", [])?;
             Ok(())
         })?;
-        import(store, &account, rest, linked_by, now_ms, rng)?;
+        import(store, &account, rest, &linked_by, now_ms, rng)?;
         Ok((pending, account))
     }
 }
@@ -602,7 +614,8 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
                 sql.push(("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)".to_string(), vec![V::Text(k.to_string()), V::Blob(v)]));
             }
             StateItem::ConversationSetting { conv_id, peer, disappearing_s } => sql.push((
-                "INSERT INTO conversation (conv_id, kind, peer_account_id, disappearing_s) VALUES (?1, 1, ?2, ?3)".to_string(),
+                // §4.1: the message that set the timer is not here, so the timer is also the base
+                "INSERT INTO conversation (conv_id, kind, peer_account_id, disappearing_s, timer_base_s) VALUES (?1, 1, ?2, ?3, ?3)".to_string(),
                 vec![b(conv_id), b(peer), i(i64::from(*disappearing_s))],
             )),
             // held mailbox keys stay on the device that holds them (§5.2): what a mailbox holds
@@ -660,6 +673,7 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
                 sql.push(("INSERT INTO own_device (device_id, label, last_seen_ms) VALUES (?1, ?2, ?3)".to_string(), vec![b(device_id), l, on(*last_seen_ms)]));
             }
             StateItem::RootSeed(_) | StateItem::OwnManifest(_) => return Err(IdentityError::InvalidInput("own part twice")),
+            StateItem::LinkedBy(_) => return Err(bad_record()),
             StateItem::Invite(_) | StateItem::InvitePrekey { .. } | StateItem::Padding(_) | StateItem::End { .. } => {}
         }
     }
