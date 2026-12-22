@@ -96,9 +96,7 @@ async fn low_frames_go_behind_the_others_and_the_sender_hears_when_they_are_gone
     let id = next_up(&mut ae).await;
     next_up(&mut be).await;
     const N: u32 = 2_000;
-    for i in 0..N {
-        a.send_low(id, frame(i, 9));
-    }
+    a.send_low(id, (0..N).map(|i| *frame(i, 9)).collect());
     for i in 0..5 {
         a.send(id, frame(i, 1));
     }
@@ -123,12 +121,14 @@ async fn low_frames_go_behind_the_others_and_the_sender_hears_when_they_are_gone
     }
     eprintln!("{before} of {N} low frames came before the last of the others");
     assert!(before < N / 2, "the others did not wait for the low ones: {before} of {N} came first");
-    loop {
-        if let LinkEvent::LowSent { id: l } = tokio::time::timeout(Duration::from_secs(10), ae.recv()).await.expect("no LowSent").expect("closed") {
+    let mut heard = 0;
+    while let Ok(Some(e)) = tokio::time::timeout(Duration::from_millis(500), ae.recv()).await {
+        if let LinkEvent::LowSent { id: l } = e {
             assert_eq!(l, id);
-            break;
+            heard += 1;
         }
     }
+    assert_eq!(heard, 1, "once");
     a.shutdown();
     b.shutdown();
 }
