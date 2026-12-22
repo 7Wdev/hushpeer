@@ -352,6 +352,8 @@ struct Live {
     backup_dirty: bool,
     /// M5a §6.1: the version 2 backup's posting to the mailboxes.
     poster: Poster,
+    /// How many contacts can be backed up, as last seen: a change is the posting's to look at.
+    backable: i64,
     restoring: Vec<[u8; 8]>,
     restore_until_ms: u64,
     /// Conversations whose graph gained messages since the last commit (graph positions are
@@ -885,6 +887,7 @@ impl Engine {
             backup_week: u32::MAX,
             backup_dirty: true,
             poster: Poster::new(),
+            backable: -1,
             restoring: Vec::new(),
             restore_until_ms: 0,
             reorder: BTreeMap::new(),
@@ -1100,6 +1103,14 @@ impl Engine {
             }
             let announced = announced || (prov == 0 && c.tag_key.is_some());
             live.contacts.insert(acc, Contact { announced, ..c });
+        }
+        // M5a §6.1: a contact added, or its manifest or key set just arrived, or one gone
+        let backable = "SELECT count(*) FROM contact c WHERE c.provisional = 0 AND EXISTS (SELECT 1 FROM manifest m WHERE m.account_id = c.account_id) \
+             AND EXISTS (SELECT 1 FROM address_key_set a WHERE a.account_id = c.account_id)";
+        let backable: i64 = live.store.conn().query_row(backable, [], |r| r.get(0)).unwrap_or(live.backable);
+        if backable != live.backable {
+            live.backable = backable;
+            live.poster.look();
         }
         // joiners: the inviter as known from its bundle until its manifest arrives
         let joins: Vec<Vec<u8>> = {
@@ -1821,6 +1832,10 @@ impl Engine {
                         }
                         let text = link.to_link().unwrap_or_default();
                         let _ = self.ev.send(Event::InviteCreated { id: iid, link: text });
+                        // M5a §6.1: a reusable invite is in the backup, a single-use one never
+                        if reusable {
+                            live.poster.look();
+                        }
                         self.refresh_extra_tags();
                     }
                     Err(e) => err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}")),
@@ -1830,6 +1845,7 @@ impl Engine {
                 if let Err(e) = account::revoke_invite(&mut live.store, iid, now) {
                     err(&self.ev, Some(id), ErrorKind::NotFound, &format!("{e:?}"));
                 }
+                live.poster.look();
                 self.refresh_extra_tags();
             }
             Command::OpenInvite { link } => {
@@ -2086,6 +2102,7 @@ impl Engine {
                     api::Setting::DisplayName(n) => ("display_name", n.into_bytes()),
                 };
                 let _ = live.store.transaction(|tx, _| Ok(tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![k, v])?));
+                live.poster.look();
             }
             Command::ListConversations => {
                 let _ = self.ev.send(Event::Conversations(live.conversations()));
@@ -4120,6 +4137,8 @@ impl Live {
         let own = TagSource { tag_key: SecretBytes::from_array(*aks.tag_key.expose_secret()), device_id: self.account.device.device_id };
         let outs = self.router.step(RIn::SetSources { own, duties: Vec::new() }, now, rng);
         self.handle_router(outs, now, rng);
+        // M5a §6.1: the new set is in the backup
+        self.poster.look();
         self.dirty = true;
         true
     }
@@ -7337,6 +7356,56 @@ mod mailbox_seam_tests {
         drop(eng);
         drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M5a §6.1 (orch): what the user does to the backup's contents is looked at at once, not at
+    /// the next hourly check, since the app may be closed soon after.
+    #[test]
+    fn every_place_that_changes_the_backup_reports_it() {
+        let (mut eng, rt, dir) = engine("mbox-report");
+        let _g = rt.enter();
+        let mut rng = TestRng::seeded(97);
+        let looked = |eng: &mut Engine| std::mem::take(eng.live.as_mut().unwrap().poster.looks());
+        looked(&mut eng);
+        eng.refresh_contacts();
+        looked(&mut eng);
+        eng.refresh_contacts();
+        assert!(!looked(&mut eng), "nothing changed");
+        eng.command(1, Command::CreateInvite { reusable: false });
+        assert!(!looked(&mut eng), "a single-use invite is never in it");
+        eng.command(2, Command::CreateInvite { reusable: true });
+        assert!(looked(&mut eng), "a reusable invite");
+        let iid: i64 = eng.live.as_ref().unwrap().store.conn().query_row("SELECT invite_id FROM invite WHERE kind = 2", [], |r| r.get(0)).unwrap();
+        eng.command(3, Command::RevokeInvite { id: iid });
+        assert!(looked(&mut eng), "its revocation");
+        for s in [api::Setting::ReadReceipts(false), api::Setting::LinkPreviews(true), api::Setting::DisappearDefault(3_600), api::Setting::DisplayName("Eve".into())] {
+            eng.command(4, Command::SetSetting(s));
+            assert!(looked(&mut eng), "a setting");
+        }
+        // a contact: its key set first, then its manifest, which makes it one to back up
+        let cdir = dir.with_extension("c");
+        let _ = std::fs::remove_dir_all(&cdir);
+        let (cs, c) = Account::create(&cdir, &mut InMemoryVault::new(&mut rng), &mut NoAuth, &mut rng, T0, "C").unwrap();
+        let set = account::own_aks(&cs, &c).unwrap();
+        account::add_contact(&mut eng.live.as_mut().unwrap().store, &c.account_id, "C", &set, T0, &mut rng).unwrap();
+        eng.refresh_contacts();
+        assert!(!looked(&mut eng), "it cannot be backed up yet");
+        let (_, m) = account::load_manifest(&cs, &c.account_id).unwrap().unwrap();
+        account::accept_manifest(&mut eng.live.as_mut().unwrap().store, &m, Some(&c.account_id), T0).unwrap();
+        eng.refresh_contacts();
+        assert!(looked(&mut eng), "a contact");
+        // the rotation that follows a block, when it was batched
+        let live = eng.live.as_mut().unwrap();
+        live.store.conn().execute("UPDATE rotation_state SET pending_since_ms = 1", []).unwrap();
+        assert!(live.rotate_keys(T0 + 5, &mut rng));
+        assert!(looked(&mut eng), "a rotation");
+        drop(cs);
+        drop(eng);
+        drop(_g);
+        drop(rt);
+        for d in [dir, cdir] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     /// An own manifest from another own device is that device's change: this one waits for its

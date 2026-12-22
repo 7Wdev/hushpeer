@@ -193,6 +193,12 @@ impl Poster {
         self.look = true;
     }
 
+    /// Tests only: whether a look was asked for.
+    #[cfg(test)]
+    pub fn looks(&mut self) -> &mut bool {
+        &mut self.look
+    }
+
     /// What was handed over for `mbox` could not be sent after all: it is offered again.
     pub fn not_sent(&mut self, mbox: &[u8; 32]) {
         self.handed.remove(mbox);
