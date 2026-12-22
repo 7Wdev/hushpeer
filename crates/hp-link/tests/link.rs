@@ -83,8 +83,6 @@ async fn link_up_frames_in_order_and_one_size() {
     assert!(other.is_empty(), "sizes other than 1252: {other:?}");
 }
 
-/// H1 (§10.3): the masked length bytes and the pad-region bytes are uniform; chi-square per byte
-/// position over 256 bins, p > 0.001 (critical value 330.5 for 255 degrees of freedom).
 /// M5a §6.1: frames sent low arrive whole and in their own order, and never hold up the others: a
 /// frame sent after hundreds of them arrives before most. The sender hears once they are gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -133,6 +131,8 @@ async fn low_frames_go_behind_the_others_and_the_sender_hears_when_they_are_gone
     b.shutdown();
 }
 
+/// H1 (§10.3): the masked length bytes and the pad-region bytes are uniform; chi-square per byte
+/// position over 256 bins, p > 0.001 (critical value 330.5 for 255 degrees of freedom).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn masked_bytes_are_uniform() {
     let _g = SERIAL.lock().await;

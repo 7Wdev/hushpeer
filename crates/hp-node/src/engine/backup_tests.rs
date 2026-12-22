@@ -466,3 +466,48 @@ fn a_mailboxs_internet_link_is_bound_once_and_a_lan_link_never() {
     p.run(6);
     assert_eq!(p.heard(), held(wk, now, 2));
 }
+
+/// The same over real links on loopback: the frames go through the link's writer, whose
+/// `LowSent` brings each next window, and the mailbox's answer comes back.
+#[test]
+fn a_post_goes_through_the_links_writer() {
+    let mut p = pair("wire", 381);
+    let wk = week_of(T0);
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let start = |seed: u64| {
+        let mut c = hp_link::ManagerConfig::lan(Vec::new());
+        c.bind = std::net::Ipv4Addr::LOCALHOST.into();
+        c.discovery = false;
+        rt.block_on(async { hp_link::LinkManager::start(c, Box::new(TestRng::seeded(seed)), 0).unwrap() })
+    };
+    let ((a, mut ae), (b, mut be)) = (start(1), start(2));
+    p.e.e.links = Some(a.clone());
+    p.m.e.links = Some(b.clone());
+    a.add_peer(b.local_addrs()[0]);
+    let (ek, mk, rows) = (p.e.key(), p.m.key(), p.outbox());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let (mut windows, mut sent) = (0, false);
+    while p.heard() != held(wk, T0, 21) {
+        assert!(std::time::Instant::now() < end, "no answer; {windows} windows gone, {:?} pieces wait", p.e.live().backups.waiting(&mk));
+        for (n, rx, peer) in [(&mut p.e, &mut ae, mk), (&mut p.m, &mut be, ek)] {
+            while let Ok(ev) = rx.try_recv() {
+                let up = if let LinkEvent::Up { id, .. } = &ev { Some(*id) } else { None };
+                windows += usize::from(matches!(ev, LinkEvent::LowSent { .. }));
+                n.e.link(ev, T0);
+                if let Some(id) = up {
+                    n.live().bound.insert(id, peer);
+                }
+            }
+            n.e.commit_and_release();
+        }
+        if !sent && p.route().is_some() && !p.m.live().bound.is_empty() {
+            p.send(T0, &post(wk, 1, 21)).unwrap();
+            sent = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!((p.m.pieces_held(), p.outbox()), (21, rows), "no row for a carrier");
+    assert!(windows <= 21usize.div_ceil(WINDOW), "one `LowSent` per window: {windows}");
+    a.shutdown();
+    b.shutdown();
+}
