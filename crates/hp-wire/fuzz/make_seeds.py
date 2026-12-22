@@ -48,7 +48,7 @@ SEEDS = {
 }
 
 # mailbox_msg: the target reads the ctype first (M5a §7.4).
-MAILBOX_MSG_SEEDS = [("mbox_ask.hex", 0x16), ("mbox_answer_accept.hex", 0x17), ("mbox_answer_full.hex", 0x17), ("mbox_release.hex", 0x18), ("mbox_backup.hex", 0x19), ("mbox_backup_retag.hex", 0x1A)]
+MAILBOX_MSG_SEEDS = [("mbox_ask.hex", 0x16), ("mbox_answer_accept.hex", 0x17), ("mbox_answer_full.hex", 0x17), ("mbox_release.hex", 0x18), ("mbox_backup.hex", 0x19), ("mbox_backup_retag.hex", 0x1A), ("mbox_backup_held.hex", 0x1C), ("mbox_backup_held_none.hex", 0x1C)]
 
 # sync_digest, sync_list: the body alone, after the 30-byte `SyncOp` header (M5a §4.4, §7.4).
 SYNC_HEADER_LEN = 30

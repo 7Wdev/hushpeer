@@ -520,6 +520,36 @@ fn mailbox_content() {
     v[8] = 4;
     assert!(MailboxBackupRetag::decode(&v).is_err(), "count past the tags");
 
+    // the mailbox's answer to a whole post or a retag: what it holds now (§6.1)
+    let held = MailboxBackupHeld { week: 2_931, post_ms: 1_770_000_000_007, count: 73 };
+    let h = golden("mbox_backup_held", &held.encode().unwrap());
+    assert_eq!(h.len(), 13);
+    assert_eq!(MailboxBackupHeld::decode(&h).unwrap(), held);
+    let none = golden("mbox_backup_held_none", &MailboxBackupHeld::NONE.encode().unwrap());
+    assert_eq!(none, [0; 13]);
+    assert_eq!(MailboxBackupHeld::decode(&none).unwrap(), MailboxBackupHeld::NONE);
+    // a set has a time and 1 to `BACKUP_PIECES_MAX` pieces; no set has neither time nor week
+    for bad in [
+        MailboxBackupHeld { count: 0, ..held },
+        MailboxBackupHeld { count: 0, post_ms: 0, ..held },
+        MailboxBackupHeld { count: 0, week: 0, ..held },
+        MailboxBackupHeld { post_ms: 0, ..held },
+        MailboxBackupHeld { count: BACKUP_PIECES_MAX as u8 + 1, ..held },
+        MailboxBackupHeld { count: u8::MAX, ..held },
+    ] {
+        assert!(bad.encode().is_err(), "{bad:?}");
+        let mut v = bad.week.to_be_bytes().to_vec();
+        v.extend_from_slice(&bad.post_ms.to_be_bytes());
+        v.push(bad.count);
+        assert!(MailboxBackupHeld::decode(&v).is_err(), "{bad:?}");
+    }
+    let mut v = h.clone();
+    v.push(0);
+    assert!(MailboxBackupHeld::decode(&v).is_err(), "trailing byte");
+    for n in 0..h.len() {
+        assert!(MailboxBackupHeld::decode(&h[..n]).is_err(), "{n} bytes");
+    }
+
     // each rides in a content object, and the parsed content keeps no secret
     for (t, payload, want) in [
         (ctype::MAILBOX_ASK, a.clone(), Content::MailboxAsk),
@@ -527,16 +557,18 @@ fn mailbox_content() {
         (ctype::MAILBOX_RELEASE, vec![4], Content::MailboxRelease { slot: 4 }),
         (ctype::MAILBOX_BACKUP, b.clone(), Content::MailboxBackup),
         (ctype::MAILBOX_BACKUP_RETAG, t.clone(), Content::MailboxBackupRetag),
+        (ctype::MAILBOX_BACKUP_HELD, h.clone(), Content::MailboxBackupHeld(held)),
     ] {
         let c = ContentObject { ctype: t, sent_ms: 1, parents: vec![], payload };
         assert_eq!(Content::parse(&ContentObject::decode(&c.encode().unwrap()).unwrap()).unwrap(), want);
     }
     let bad = ContentObject { ctype: ctype::MAILBOX_ASK, sent_ms: 1, parents: vec![], payload: vec![9; 41] };
     assert!(ContentObject::decode(&bad.encode().unwrap()).is_err());
-    // 0x1B is `HAVE_IDS` (M5a §4.5); the next type is the first unknown one
-    let unknown = ContentObject { ctype: 0x1C, sent_ms: 1, parents: vec![], payload: vec![] };
+    // 0x1B is `HAVE_IDS` (M5a §4.5), 0x1C the mailbox's answer; the next type is the first unknown
+    let unknown = ContentObject { ctype: 0x1D, sent_ms: 1, parents: vec![], payload: vec![] };
     assert_eq!(ContentObject::decode(&unknown.encode().unwrap()).unwrap_err().kind, ErrorKind::UnknownType);
     assert_eq!((ctype::SYNC, ctype::MAILBOX_ASK, ctype::MAILBOX_ANSWER, ctype::MAILBOX_RELEASE, ctype::MAILBOX_BACKUP, ctype::MAILBOX_BACKUP_RETAG), (0x15, 0x16, 0x17, 0x18, 0x19, 0x1A));
+    assert_eq!((ctype::HAVE_IDS, ctype::MAILBOX_BACKUP_HELD), (0x1B, 0x1C));
     // the owner's 512 KiB backup (2026-12-12): 73 pieces
     assert_eq!((BACKUP_V2_MAX, BACKUP_PIECES_MAX), (512 * 1024, 73));
 }

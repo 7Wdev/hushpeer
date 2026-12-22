@@ -623,6 +623,8 @@ pub mod ctype {
     /// messages that an own device holds, offered to a newly linked own device. Between own
     /// devices only, in the contact's conversation. A control type, never shown.
     pub const HAVE_IDS: u8 = 0x1B;
+    /// M5a §6.1: `sync::MailboxBackupHeld`, a mailbox's answer to a whole backup post or a retag.
+    pub const MAILBOX_BACKUP_HELD: u8 = 0x1C;
     /// Typing indicator; only inside an Ephemeral device message (M3 spec §6.2).
     pub const TYPING: u8 = 0x0A;
     /// Text with a link preview (M3 spec §6.2).
@@ -744,6 +746,7 @@ pub enum Content {
     MailboxBackup,
     /// A valid `sync::MailboxBackupRetag` (decode the payload with `MailboxBackupRetag::decode`).
     MailboxBackupRetag,
+    MailboxBackupHeld(crate::sync::MailboxBackupHeld),
     /// M5a §4.5: the message ids an own device offers.
     HaveIds(Vec<[u8; 8]>),
 }
@@ -895,6 +898,7 @@ impl Content {
                 crate::sync::MailboxBackupRetag::decode(r.bytes(p.len())?)?;
                 Content::MailboxBackupRetag
             }
+            ctype::MAILBOX_BACKUP_HELD => Content::MailboxBackupHeld(crate::sync::MailboxBackupHeld::decode(r.bytes(p.len())?)?),
             ctype::HAVE_IDS => Content::HaveIds(ids(&mut r, HAVE_IDS_MAX as u8)?),
             _ => return Err(WireError::new(ErrorKind::UnknownType, 1)),
         };
