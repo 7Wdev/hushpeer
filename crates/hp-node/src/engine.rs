@@ -3691,7 +3691,6 @@ impl Live {
     fn mark_read(&mut self, conv: &[u8; 16], up_to: &[u8; 8], now: u64) -> Vec<[u8; 8]> {
         let own = self.account.account_id;
         let pos: i64 = self.store.conn().query_row("SELECT graph_pos FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &up_to[..]], |r| r.get(0)).unwrap_or(-1);
-        let timer: Option<i64> = self.store.conn().query_row("SELECT disappearing_s FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get(0)).ok().flatten();
         let mut ids = Vec::new();
         let r = self.store.transaction(|tx, _| {
             let rows: Vec<Vec<u8>> = {
@@ -3700,11 +3699,9 @@ impl Live {
                 it.collect::<Result<_, _>>()?
             };
             for id in rows {
-                tx.execute(
-                    "UPDATE message SET read_ms = ?1, expires_ms = CASE WHEN ?2 > 0 THEN ?1 + ?2 * 1000 ELSE expires_ms END WHERE conv_id = ?3 AND message_id = ?4",
-                    params![now as i64, timer.unwrap_or(0), &conv[..], &id],
-                )?;
-                if let Ok(i) = <[u8; 8]>::try_from(id.as_slice()) {
+                if let Ok(i) = <[u8; 8]>::try_from(id.as_slice())
+                    && view::read_message(tx, conv, &own, &i, now as i64)?
+                {
                     ids.push(i);
                 }
             }
@@ -9511,6 +9508,42 @@ mod no_session_tests {
             for w in [w0, w1, w2] {
                 w.end();
             }
+        }
+    }
+
+    /// `MarkRead` goes by the timer each message was sent under, as a reading on an own other
+    /// device does: turned on, a message, turned off, a message; and a message, turned on, a message.
+    #[test]
+    fn mark_read_goes_by_the_timer_a_message_was_sent_under() {
+        let c = super::conv_of(&B);
+        for (name, rows, now, want) in [
+            ("off-again", vec![(0x61u8, 3_600u32), (0x51, 0), (0x62, 0), (0x52, 0)], None, [true, false]),
+            ("on-later", vec![(0x51, 0), (0x61, 3_600), (0x52, 0)], Some(3_600), [false, true]),
+            ("no-row", vec![(0x51, 0), (0x52, 0)], Some(3_600), [true, true]),
+        ] {
+            let mut w = W::new(&format!("read-timer-{name}"), 134);
+            from_b(&mut w, &[0x51, 0x52]);
+            let s = &w.live().store;
+            s.conn().execute("UPDATE conversation SET disappearing_s = ?1 WHERE conv_id = ?2", params![now, &c[..]]).unwrap();
+            for (k, (id, secs)) in rows.iter().enumerate() {
+                let (pos, sent) = (k as i64 + 1, T0 as i64 + k as i64 * 1_000);
+                if *id >= 0x60 {
+                    let body = ContentObject { ctype: ctype::DISAPPEARING, sent_ms: sent as u64, parents: vec![], payload: secs.to_be_bytes().to_vec() }.encode().unwrap();
+                    s.conn()
+                        .execute(
+                            "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 8, ?6, 1, 0, ?7)",
+                            params![&c[..], &[*id; 8][..], &B[..], &BD[..], sent, body, pos],
+                        )
+                        .unwrap();
+                } else {
+                    s.conn().execute("UPDATE message SET graph_pos = ?1, sent_ms = ?2 WHERE message_id = ?3", params![pos, sent, &[*id; 8][..]]).unwrap();
+                }
+            }
+            mark_read(&mut w, 0x52);
+            let at = w.eng.now() as i64;
+            let got = [0x51u8, 0x52].map(|id| -> (Option<i64>, Option<i64>) { w.live().store.conn().query_row("SELECT read_ms, expires_ms FROM message WHERE message_id = ?1", [&[id; 8][..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() });
+            assert_eq!(got, want.map(|e| (Some(at), e.then_some(at + 3_600_000))), "{name}");
+            w.end();
         }
     }
 
