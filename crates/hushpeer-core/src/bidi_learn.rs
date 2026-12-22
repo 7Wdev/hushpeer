@@ -13,7 +13,7 @@
 //!   ([`settled_direction`]) is learnt a little; states it showed right teach nothing, so
 //!   ordinary use does not move the model.
 //!
-//! What is learnt is seventeen numbers added to the shared model's bias and weights, each bounded
+//! What is learnt is nineteen numbers added to the shared model's bias and weights, each bounded
 //! by [`MAX_ADJUSTMENT`] (and all together by [`MAX_TOTAL_ADJUSTMENT`]) and pulled back towards zero with every lesson, so no run of lessons can
 //! take the model far from the shared one. No words, text or counts of words are kept.
 //!
@@ -157,12 +157,13 @@ impl Personal {
         out
     }
 
-    /// Reads [`Personal::encode`]'s form, and that of version 1, whose model had the first ten
-    /// of today's weights (the others start unadjusted). Anything else is rejected: another
+    /// Reads [`Personal::encode`]'s form, and those of versions 1 and 2, whose models had the first
+    /// ten and sixteen of today's weights (the others start unadjusted). Anything else is
+    /// rejected: another
     /// length, magic or version, a wrong checksum, or a value that is not finite or out of
     /// bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        if bytes.len() != ENCODED_LEN && bytes.len() != ENCODED_LEN_V1 {
+        if ![ENCODED_LEN, ENCODED_LEN_V2, ENCODED_LEN_V1].contains(&bytes.len()) {
             return Err(DecodeError::Length);
         }
         let (body, crc) = bytes.split_at(bytes.len() - 4);
@@ -171,6 +172,7 @@ impl Personal {
         }
         let stored = match body.get(MAGIC.len()) {
             Some(&VERSION) => FEATURES,
+            Some(2) => FEATURES_V2,
             Some(1) => FEATURES_V1,
             _ => return Err(DecodeError::Version),
         };
@@ -199,15 +201,18 @@ impl Personal {
 }
 
 const MAGIC: &[u8; 6] = b"HPDIR1";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 /// The weights of a version 1 record.
 const FEATURES_V1: usize = 10;
+/// Those of a version 2 record.
+const FEATURES_V2: usize = 16;
 /// Magic, version, lessons, bias, weights, CRC-32.
 const fn encoded_len(weights: usize) -> usize {
     MAGIC.len() + 1 + 4 + 4 + 4 * weights + 4
 }
 pub const ENCODED_LEN: usize = encoded_len(FEATURES);
 const ENCODED_LEN_V1: usize = encoded_len(FEATURES_V1);
+const ENCODED_LEN_V2: usize = encoded_len(FEATURES_V2);
 
 /// Why stored learning was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,15 +256,18 @@ mod tests {
         magic[0] ^= 1;
         assert_eq!(Personal::decode(&magic), Err(DecodeError::Magic));
         let mut version = bytes.clone();
-        version[6] = 3;
+        version[6] = VERSION + 1;
         assert_eq!(Personal::decode(&version), Err(DecodeError::Version));
-        // A version 1 record keeps what it learnt; its version on today's length is rejected.
-        let mut old = bytes[..ENCODED_LEN_V1 - 4].to_vec();
-        old[6] = 1;
-        old.extend_from_slice(&crate::storage::crc32(&old).to_le_bytes());
-        let mut kept = p.clone();
-        kept.weights[FEATURES_V1..].fill(0.0);
-        assert_eq!(Personal::decode(&old), Ok(kept));
+        // Records of versions 1 and 2 keep what they learnt; their version on today's length is
+        // rejected.
+        for (old_version, weights) in [(1, FEATURES_V1), (2, FEATURES_V2)] {
+            let mut old = bytes[..encoded_len(weights) - 4].to_vec();
+            old[6] = old_version;
+            old.extend_from_slice(&crate::storage::crc32(&old).to_le_bytes());
+            let mut kept = p.clone();
+            kept.weights[weights..].fill(0.0);
+            assert_eq!(Personal::decode(&old), Ok(kept));
+        }
         version[6] = 1;
         assert_eq!(Personal::decode(&version), Err(DecodeError::Length));
         let mut flipped = bytes.clone();

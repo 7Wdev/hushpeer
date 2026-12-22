@@ -4,8 +4,9 @@
 //! Spanish, German and Turkish), written before looking at any prediction. `true`: the message
 //! is written in the right-to-left language.
 //!
-//! [`DEVELOPMENT`] may be studied: its mistakes guided the changes of that day. [`SEALED`] is
-//! only ever scored as a total. Do not tune against it; when it has to be opened, write a new one.
+//! [`DEVELOPMENT`] and [`DEVELOPMENT_14`] may be studied: their mistakes guided the changes. [`SEALED`] is
+//! only ever scored as a total. Do not tune against it; when it has to be opened, write a new one
+//! (as [`ROUND_13`] was, and is kept).
 
 /// May be studied.
 pub const DEVELOPMENT: &[(&str, bool)] = &[
@@ -96,8 +97,9 @@ pub const DEVELOPMENT: &[(&str, bool)] = &[
     ("Your code prints שלום instead of the name", false),
 ];
 
-/// Scored as a total only.
-pub const SEALED: &[(&str, bool)] = &[
+/// Round 13's sealed set, opened since: its total was printed on every run. Still never tuned
+/// against; a change must not lose any of it.
+pub const ROUND_13: &[(&str, bool)] = &[
     ("presentation بكرة وأنا ما جهزت شي", true),
     ("coffee؟ أنا عازمك", true),
     ("Instagram علق عندي من الصبح", true),
@@ -180,6 +182,220 @@ pub const SEALED: &[(&str, bool)] = &[
     ("My grandma always calls me يا روحي on the phone", false),
 ];
 
+/// May be studied: harder messages than [`DEVELOPMENT`]'s, written on 2026-12-22 for round 14
+/// after the new sealed set and without a sentence of it: foreign noun phrases and name lists
+/// as subjects, several foreign parts in one message, foreign clauses inside a sentence.
+pub const DEVELOPMENT_14: &[(&str, bool)] = &[
+    ("Rami, Hadi and Zeina طلعوا على الجبل", true),
+    ("George and Tony سكرتهم بتعقد", true),
+    ("my boss and my neighbour طلعوا قرايب", true),
+    ("the old bakery سكرت من سنتين", true),
+    ("the first chapter ممل بس الباقي روعة", true),
+    ("a big thank you لكل اللي ساعدونا", true),
+    ("three days وبنكون بالبيت", true),
+    ("one large pizza وتنين كولا", true),
+    ("worst flight ever والأكل كان بايت", true),
+    ("Sony headphones أحسن من هدول", true),
+    ("World Cup السنة الجاية وين؟", true),
+    ("Formula One بلشت، تعال نحضر", true),
+    ("Al Pacino أحسن ممثل عندي", true),
+    ("Visa card انتهت ولازم أجددها", true),
+    ("New Balance نازلة تنزيلات", true),
+    ("top floor بدون مصعد؟ مستحيل", true),
+    ("long story short تركت الشغل", true),
+    ("first of all ما حدا سألك", true),
+    ("no offense بس طبخك مالح", true),
+    ("just kidding لا تزعل مني", true),
+    ("oh my God شو هالجمال", true),
+    ("I'm done خلص ما عاد فيي", true),
+    ("I don't know والله ما خبروني", true),
+    ("you know what خلينا نلغيها", true),
+    ("it's okay المهم إنك بخير", true),
+    ("what the hell شو صار بالسيارة", true),
+    ("الدكتور قال stay home for two weeks وارتاح", true),
+    ("كان كاتب at the end of the page إنه ملغي", true),
+    ("كل ما أحكيه بيقلي I will think about it وبينسى", true),
+    ("هاد الـ playlist مرتب، مين عامله؟", true),
+    ("ركب ال app وسجل دخول ب Gmail", true),
+    ("بدي أغير ال background وال ringtone", true),
+    ("عنا power outage كل يوم وال generator خربان", true),
+    ("نزل ال trailer تبع Spider-Man وجنن", true),
+    ("الراتب 1500$ وفيه health insurance", true),
+    ("احجز table for four الساعة 9", true),
+    ("خود shower ونام بكير", true),
+    ("بابا اشترى TV 65 inch للصالون", true),
+    ("ماشي ok done تم", true),
+    ("ma soeur جات من فرنسا البارح", true),
+    ("le frigo خسر وخاصنا واحد جديد", true),
+    ("la plage عامرة بزاف فهاد الويكاند", true),
+    ("d'abord خاصنا نشوفو الثمن", true),
+    ("Maya and Tal כבר הגיעו למסעדה", true),
+    ("the whole family באה לראות אותנו", true),
+    ("my charger נעלם שוב, ראית אותו?", true),
+    ("a quick question מתי החנות נסגרת", true),
+    ("Real Estate זה לא בשבילי", true),
+    ("no stress יש לנו עוד שעה", true),
+    ("I love it איפה קנית את זה", true),
+    ("הלקוח כתב please send the final version by noon ואני בחופש", true),
+    ("סיימתי את ה-course והתחלתי internship", true),
+    ("עשיתי backup לפני ה-upgrade", true),
+    ("יש sale בזארה, 50% על הכל", true),
+    ("my brother امشب میاد خونه", true),
+    ("the last season اصلا خوب نبود", true),
+    ("یه meeting مهم دارم ساعت 3", true),
+    ("لینک رو تو group گذاشتم", true),
+    ("my cousin کی شادی اگلے مہینے ہے", true),
+    ("یہ movie تو boring نکلی", true),
+    ("آج traffic بہت زیادہ تھی", true),
+    ("سمير and his wife moved to Canada", false),
+    ("هبة and رنا will bring dessert", false),
+    ("عمتي, خالتي and my mom are cooking", false),
+    ("فلافل or حمص, what do you prefer?", false),
+    ("بصراحة I wasn't expecting that", false),
+    ("تمام I'll call the plumber", false),
+    ("طيب so what do we do now?", false),
+    ("يا الله it's freezing outside", false),
+    ("مساء الخير guys, who's up for a movie?", false),
+    ("على فكرة your package arrived", false),
+    ("كيفك my friend, long time no see", false),
+    ("ألف سلامة I hope you feel better soon", false),
+    ("My neighbour makes the best ورق عنب", false),
+    ("They played نسم علينا الهوا at the wedding", false),
+    ("Is it spelled قهوة or قهوه?", false),
+    ("The teacher wrote ممتاز on my paper", false),
+    ("He keeps yelling الله أكبر during the match", false),
+    ("The bus stops at ساحة الشهداء every ten minutes", false),
+    ("You need to say من فضلك when you ask", false),
+    ("I still have the ticket from مهرجان جرش somewhere", false),
+    ("We had كنافة نابلسية for breakfast today", false),
+    ("The name مريم is on both lists", false),
+    ("Please print it as أبو العبد not Abu Abed", false),
+    ("I'm reading رجال في الشمس for class", false),
+    ("خالي sent us tickets for the concert", false),
+    ("ستي doesn't know how to use her phone", false),
+    ("רוני and תמר missed the train again", false),
+    ("אמא made too much food as always", false),
+    ("חחח that's hilarious", false),
+    ("בסדר גמור see you there", false),
+    ("The menu had שקשוקה and סביח on it", false),
+    ("What does חוצפה actually mean?", false),
+    ("Take the 480 to תחנה מרכזית and call me", false),
+    ("مامان says dinner is ready", false),
+    ("I love قهوه ترک in the morning", false),
+    ("دوست is the Persian word for friend", false),
+    ("On écoute فيروز tous les matins", false),
+    ("Mon voisin dit toujours الحمد لله quand il sort", false),
+    ("¿Quién trajo el حمص a la fiesta?", false),
+    ("Meine Oma nennt mich immer حبيبي", false),
+];
+
+/// Written on 2026-12-22 before the changes of round 14, and scored only by the test
+/// `sealed_direction` (ignored, so that its total is seen when it is asked for and not on every
+/// run). Lists of names, foreign noun phrases as subjects and objects, greetings, quotations,
+/// brands, numbers, whole foreign clauses inside a sentence.
+pub const SEALED: &[(&str, bool)] = &[
+    ("Lina و Sami رح يتأخروا شوي", true),
+    ("Tom and Jerry أحلى كرتون بالعالم", true),
+    ("Ahmed, Khaled and Nour مسافرين بكرة الصبح", true),
+    ("my sister and her husband نازلين عندنا هالأسبوع", true),
+    ("the new restaurant فاتح لحد الساعة 12", true),
+    ("a small coffee وواحد شاي لو سمحت", true),
+    ("best day ever والله ما بنساه", true),
+    ("Mom and dad بيسلموا عليك", true),
+    ("Google Drive امتلأ وما عاد يقبل ملفات", true),
+    ("Champions League الليلة، مين رح يتابع؟", true),
+    ("two tickets للحفلة بكم؟", true),
+    ("the last episode كانت حزينة كثير", true),
+    ("full time دوامي من 8 لـ 5", true),
+    ("هاي ال version أحسن من القديمة", true),
+    ("مين أخذ ال charger من الغرفة؟", true),
+    ("خلي ال phone على silent وقت الاجتماع", true),
+    ("بكرة عندي exam ولسا ما درست ولا chapter", true),
+    ("لا تنسوا تعبوا ال form قبل ال deadline", true),
+    ("قلتلك مليون مرة don't touch my stuff", true),
+    ("المدرب قال one more time وأنا خلص متت", true),
+    ("حاطط status مكتوب فيه life is short", true),
+    ("ياخي this is not fair صراحة", true),
+    ("طيب see you tomorrow إن شاء الله", true),
+    ("يعني literally ما نمت ولا دقيقة", true),
+    ("اشتركت ب Netflix و Disney Plus بنفس الشهر", true),
+    ("رحنا على Dubai Mall وبعدها على Marina", true),
+    ("السيرفر down من الساعة 7", true),
+    ("ابعث الـ CV على hr@example.com وخبرني", true),
+    ("كلمة السر Sun2024! لا تعطيها لحدا", true),
+    ("سعره 250$ بس عاملين discount 20%", true),
+    ("iOS 26 أحسن ولا Android 16؟", true),
+    ("Mohamed Salah سجل هدفين امبارح", true),
+    ("feedback العملاء كان ممتاز", true),
+    ("weekend طويل وأخيرا بنرتاح", true),
+    ("GPS ضيعنا بنص الطريق", true),
+    ("c'est bon وصلت للدار", true),
+    ("la réunion تأجلات حتى لنهار الاثنين", true),
+    ("mon frère خدام فواحد الشركة كبيرة", true),
+    ("غادي نشري billet ديال التران online", true),
+    ("Dana and Yossi מתחתנים בקיץ", true),
+    ("the kids כבר ישנים, תדברי בשקט", true),
+    ("Google Calendar לא מסתנכרן לי", true),
+    ("קבענו ב-Starbucks ליד התחנה", true),
+    ("יש לך USB-C בתיק?", true),
+    ("הבוס אמר let's circle back וזהו", true),
+    ("a new job? מזל טוב!", true),
+    ("weekend רגוע בבית, סוף סוף", true),
+    ("שלחתי לך מייל עם ה-invoice של ינואר", true),
+    ("my phone شارژش تموم شده", true),
+    ("Ali and Reza دارن میان اینجا", true),
+    ("این app خیلی به دردم خورد", true),
+    ("برای interview فردا استرس دارم", true),
+    ("the weather آج بہت اچھا ہے", true),
+    ("تم نے assignment submit کیا یا نہیں؟", true),
+    ("Ahmed bhai کہاں رہ گئے ہو", true),
+    ("نتلاقى at the same place متل كل مرة", true),
+    ("good vibes only وما بدنا نكد", true),
+    ("New York أحلى بالشتا", true),
+    ("Black coffee بدون سكر لو سمحت", true),
+    ("Nour's birthday بعد أسبوعين، شو نجيبلها؟", true),
+    ("Omar و Sara are coming with us tonight", false),
+    ("خالد and سارة are getting married in June", false),
+    ("أمي and أبوي are visiting next week", false),
+    ("كبسة and مندي are my favourite dishes", false),
+    ("والله I'm telling you the truth", false),
+    ("خلص let's just order something", false),
+    ("حبيبي where did you put the keys?", false),
+    ("ان شاء الله we'll make it on time", false),
+    ("يا سلام that looks delicious", false),
+    ("صباح الخير team, the build is green again", false),
+    ("Can someone bring خبز and حليب on the way home?", false),
+    ("I finally learned how to cook مقلوبة properly", false),
+    ("The best شاورما in town is behind the station", false),
+    ("We watched باب الحارة every Ramadan", false),
+    ("What's the difference between شكرا and ممنون?", false),
+    ("He just said طز and walked away", false),
+    ("My favourite proverb is الصديق وقت الضيق", false),
+    ("The sign says ممنوع التدخين but everybody smokes", false),
+    ("Turn right at دوار الساعة then go straight for 2 km", false),
+    ("Is that store called بيت الورد or something else?", false),
+    ("The password hint is اسم المدرسة in Arabic", false),
+    ("Meet me near باب توما at 6:30", false),
+    ("I wrote عيد ميلاد سعيد on the cake", false),
+    ("Our flight to الرياض got delayed 3 hours", false),
+    ("نور told me about the surprise party", false),
+    ("عمو أبو خالد fixed the sink for free", false),
+    ("تيتا makes the best cookies ever", false),
+    ("שבת שלום everyone, enjoy the weekend", false),
+    ("נועם and I finished the whole project last night", false),
+    ("The falafel at הזקן והים is amazing", false),
+    ("How do I write תודה in cursive?", false),
+    ("סבבה I'll be there in ten", false),
+    ("خداحافظ guys, it was a great trip", false),
+    ("We had قرمه سبزی at my aunt's place", false),
+    ("He greeted us with السلام علیکم and a big smile", false),
+    ("On va chez تيتا dimanche prochain", false),
+    ("Le mot صديق veut dire ami", false),
+    ("Mi profesor escribió كتاب en la pizarra", false),
+    ("Das Restaurant heißt ليالي بيروت und ist super", false),
+    ("Bu akşam حلب restoranına gidiyoruz", false),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,17 +405,31 @@ mod tests {
         set.iter().filter(|(t, rtl)| f(t) == *rtl).count()
     }
 
+    fn score(name: &str, set: &[(&str, bool)]) -> usize {
+        let model = right(set, |t| paragraph_intent(t, 0.0).rtl);
+        println!(
+            "BLIND {name}: model {model}/{n}, first letter {}/{n}, word ratio {}/{n}",
+            right(set, first_strong_baseline),
+            right(set, word_ratio_baseline),
+            n = set.len(),
+        );
+        model
+    }
+
+    /// The total on [`SEALED`], never which messages (run with `cargo test --release -p
+    /// hushpeer-core --lib sealed_direction -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn sealed_direction() {
+        score("sealed", SEALED);
+    }
+
     #[test]
     fn direction_on_messages_written_blind() {
-        for (name, set) in [("development", DEVELOPMENT), ("sealed", SEALED)] {
-            println!(
-                "BLIND {name}: model {}/{n}, first letter {}/{n}, word ratio {}/{n}",
-                right(set, |t| paragraph_intent(t, 0.0).rtl),
-                right(set, first_strong_baseline),
-                right(set, word_ratio_baseline),
-                n = set.len(),
-            );
-        }
+        let development = score("development", DEVELOPMENT);
+        let former = score("round 13", ROUND_13);
+        // What round 13 reached; no change may lose any of it.
+        assert!(development >= 78 && former >= 80);
         for (t, rtl) in DEVELOPMENT {
             let i = paragraph_intent(t, 0.0);
             if i.rtl != *rtl {

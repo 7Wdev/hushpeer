@@ -28,7 +28,9 @@ The rule recognizes Unicode decimal digits and accepts a decimal, grouping, time
 
 > Changed on 22 December 2026 (round 13): the quotation feature is now one of the sixteen weights
 > of the direction model and is fitted together with the others, so the separate coefficient and
-> its trainer described below are gone. The sixteen evaluation cases still score 16/16. See
+> its trainer described below are gone. Since round 14 the words inside a quotation also count for
+> nothing else, and the same weight covers speech reported without quotation marks. The sixteen
+> evaluation cases still score 16/16. See
 > [the direction document](bidi-intent.md).
 
 The paragraph model now has a learned quotation feature. If a quotation contains words, count the surrounding RTL and LTR words and compute `q = (R − L)/(R + L)`. A quotation with no surrounding words contributes zero. An unfinished quote needs at least two surrounding words to contribute. The tokenizer distinguishes punctuation delimiters from characters inside a word or technical token. The parser recognizes double quotes, curly double quotes and guillemets, including nested pairs.

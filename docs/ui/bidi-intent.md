@@ -3,6 +3,8 @@
 The [December editing and model update](mixed-edit-disclosure.md) covers symbol insertion,
 grapheme editing, IME composition and undo affinity. Round 13 (2026-12-22) audited the whole
 system on messages it had not been built against; what that changed is marked "round 13" below.
+Round 14 (2026-12-22) fixed the three limits round 13 had reported: placing typed text beside
+punctuation, composing keyboards, and sentences that open with a foreign phrase.
 
 Status: built 2026-11-30 (UI session, owner request). Code: `crates/hushpeer-core/src/bidi_intent.rs`,
 corpus and trainer `crates/hushpeer-core/src/intent_corpus.rs`, display in
@@ -50,8 +52,10 @@ Features (`Features`, each in [-1, 1], positive meaning right to left):
 | embedded-looking LTR | share of LTR words that are capitalised non-function words (brands, names, acronyms) |
 | set phrases | greetings, blessings and thanks inside the message ("إن شاء الله", "thank you"): they say little about the language around them (round 13) |
 | word ratio, run balance | log of the ratio of the two word counts; balance of the numbers of separate stretches (round 13) |
-| quotation frame | the words around a quotation, not those in it |
+| reporting frame | the words around a quotation, not those in it: quoted words count for nothing else either (round 14); without quotation marks, the direction of a sentence with a verb of saying before the other language ("قال لي we need to talk", `SAYING`) |
 | opening, each way | the message opens with two words of one language after greetings, calls and names (round 13) |
+| clause words | balance of the words that make a clause: pronouns, copulas, auxiliaries, negations, question words (`LTR_CLAUSE`, `RTL_CLAUSE`; round 14) |
+| phrase ratio | the word ratio, with a stretch of Latin-script words that has no clause word counted as one: "Sara and Omar" or "my new phone" is one thing in the sentence (round 14) |
 | conversation prior | direction of the conversation's last 30 messages (`HushpeerApp::refresh_direction_prior`) |
 
 A logistic model combines them (`MODEL`). Text with letters of only one direction never reaches
@@ -66,45 +70,64 @@ direction ("eعديb") counts as one word of its outer direction, as it is displ
 **A line does not turn back and forth while it is typed** (`settled_direction`, round 13).
 `paragraph_intent` reads a text as finished. Halfway through a sentence that is a guess, so the
 composer remembers the direction each paragraph is shown in and turns it only when the model
-gives the other one at least 0.7 (`TURN_CONFIDENCE`). Typing the 167 evaluation messages letter
-by letter turns lines 100 times, of which 97 cannot be avoided (the first letter is of the other
-language); 5 messages turn twice. Without the memory: 122 turns, 13 messages twice. The price is
-that 160 of the 167 end in the labelled direction instead of 164. What was shown is what is sent:
-a paragraph the receiver would read the other way starts with a direction mark.
+gives the other one at least 0.7 (`TURN_CONFIDENCE`). Since round 14 two readings must be that
+sure: the finished one (`MODEL`), and one of unfinished text (`WRITING`), the same features with
+weights learnt from the beginnings of messages, each labelled with the direction of the whole
+message. A word the text ends in may be half a word ("he" of "hello"), so that reading does not
+take it for a grammatical one. What was shown is what is sent: a paragraph the receiver would read
+the other way starts with a direction mark.
+
+Measured on the 344 hand-written messages with both directions, typed letter by letter, each by a
+model that had not learnt from it (one tenth left out at a time), as the composer computes it:
+
+| Chat | End in the right direction | Round 13's weights | Turns not needed | Round 13's |
+|---|---|---|---|---|
+| in the message's own language | 339 | 334 | 20 | 14 |
+| in no language | 337 | 324 | 38 | 44 |
+| in the other language | 326 | 295 | 43 | 55 |
+
+(Round 13's columns: a conversation prior of ±0.9 instead of ±1 for the two chats that have a
+language.) A first version learnt the unfinished reading together with the conversation, and
+leant on it so much that an English chat held "Sara and Omar جايين معنا الليلة" left to right; the
+unit tests, with no conversation, did not show it, the running app did. The unfinished reading is
+now learnt from the text alone, and the conversation counts in it as in a finished message.
 
 Before round 13 a fixed rule did this job, for finished messages too: "the first two words set
 the direction". On new messages it overruled the model where the model was right (8 of its 12
 mistakes), so it is gone; opening words are now two features the model weighs.
 
-**Training.** `train_intent_model` (an ignored test, pure Rust, no dependencies) fits the model
-with Newton's method and L2 regularisation on generated messages only: the template sentences of
-`intent_corpus.rs`, quoted speech, and 6 000 messages built from separate clauses, greetings,
-names, nouns, subjects, reported speech and tails (`intent_training.rs`). It gets 95.9 % of them
-right, and 96.4 % of newly generated ones. Retrain with:
+**Training.** `train_intent_model` (an ignored test, pure Rust, no dependencies) fits both sets of
+weights with Newton's method and L2 regularisation. Until round 13 it learnt from generated
+messages only (the template sentences of `intent_corpus.rs`, quoted speech, and 6 000 messages
+built from clauses, greetings, names and tails, `intent_training.rs`), and learnt how the
+generator opens a sentence: on 100 new messages it did worse than counting words. Since round 14
+it learns from the hand-written messages that may be studied too, each weighing as much as 40
+generated ones. Retrain with:
 
 ```
 cargo test -p hushpeer-core --release --lib train_intent_model -- --ignored --nocapture
 ```
 
-**Evaluation.** Three hand-written sets, none used in training:
+The strength of the regularisation (0.03) was chosen among 0.003, 0.01 and 0.03, which read
+messages left out equally well (340 of 344): with weaker ones the model is so sure of itself that
+a person's corrections (section 2) no longer reach it.
 
-| Method | Labelled (86) | Development (81) | Sealed (80) |
-|---|---|---|---|
-| First strong letter (UAX #9, every OS today) | 38.4 % | 37 | 35 |
-| 40 % word ratio (as in Closure's and Android's `estimateDirection`) | 97.7 % | 80 | 77 |
-| Hushpeer before round 13 | 100 % | 69 | 73 |
-| Hushpeer now | 100 % | 78 | 80 |
+**Evaluation.** The measure is a set that was sealed: 100 messages written before any change of
+round 14, scored in total only, its mistakes never looked at.
 
-The labelled set is the old one. Its 100 % said little: the rules had been written against it,
-and on new messages the old system did worse than counting words. The other two sets
-(`intent_blind.rs`) were written before the model was changed. The development set was studied
-while improving it; the sealed set was scored in total before and once after, and its mistakes
-were never looked at. All three were written by the implementor, so they show progress, not
-accuracy in real conversations.
+| Method | Sealed (100) | Studied, one tenth left out at a time (344) |
+|---|---|---|
+| First strong letter (UAX #9, every OS today) | 50 | |
+| 40 % word ratio (as in Closure's and Android's `estimateDirection`) | 96 | 331 |
+| Hushpeer, round 13 | 88 | |
+| Hushpeer now | 97 | 340 |
 
-On paragraph direction alone, counting words is a strong rule: it is two messages better on the
-development set and three worse on the sealed one. The larger difference is in the steps below,
-which neither baseline does.
+The sealed set was scored three times: 88 with round 13's model, 96 with a first retraining that
+failed other tests (typing steadiness, quoted speech, corrections), 97 with the final one. No
+choice was made by its score. All sets were written by the implementor, so they show progress, not
+accuracy in real conversations; and on paragraph direction alone counting words stays a strong
+rule, one message behind on the sealed set. The larger difference is in the steps below, which
+neither baseline does.
 
 ### 2. Learning on the device (`bidi_learn.rs`)
 
@@ -120,12 +143,12 @@ person types is laid out with their own adjustment of it (`Personal`), learnt on
   learnt with rate 0.08. If that costs the finished message its direction (below 0.6), the
   finished message is learnt again (round 13).
 
-What is learnt is seventeen numbers added to the shared bias and weights, each bounded by ±1.5
+What is learnt is nineteen numbers added to the shared bias and weights, each bounded by ±1.5
 and all together by 2.0, and pulled back towards zero with every step (0.2 %); no words or text
 are kept. They are stored in `direction.hpdir` beside the app's state (magic `HPDIR1`, version,
 lesson count, bias, weights, CRC-32; any other length, magic, version, checksum or an
-out-of-bounds value is rejected and learning starts afresh). Version 1 records (ten weights) are
-read and keep what they learnt.
+out-of-bounds value is rejected and learning starts afresh). The version is 3 since round 14;
+records of versions 1 and 2 (ten and sixteen weights) are read and keep what they learnt.
 
 Where the person's model and the shared one disagree on a paragraph being sent, that paragraph
 starts with a direction mark, so every receiver sees the direction the sender saw. Editing a sent
@@ -134,7 +157,7 @@ give it now.
 
 Measured (`bidi_learn` tests): after three corrections of "name + Arabic" messages to right to
 left, a new one ("Omar جاب الأكل معه") follows and the labelled set stays at ≥ 95 %; ordinary use
-keeps it at 100 %. After 30 deliberately wrong corrections in a row, 29 of the 30 taught messages
+keeps it at 100 %. After 30 deliberately wrong corrections in a row, the 30 taught messages
 follow them and 54 of the 56 others are still right.
 
 ### 3. Context
@@ -302,23 +325,56 @@ characters on screen there can be two places in the text, and which one a letter
 order to appear in that gap depends on its language. So the caret stands for one of three things
 (`SmartInput::aim`):
 
-- *a gap on screen*, after a click or an arrow key. `type_in_gap` looks for the place in the
-  displayed line from which the typed text appears in that gap with nothing else moving: the
-  caret's own place first, then the nearest other. If there is none, the nearest place on the
-  other side of a space next to the gap; if none either, the phrase rules above.
-- *a place in the text*, while typing, after Home and End, and when the keyboard's language
-  changes. `landing` lays the line out with the next letter of the language being typed, and the
+- *a gap on screen*, after a click or an arrow key. `Gap::place` looks for the place in the
+  displayed line from which the typed text appears in that gap with nothing else moving: by the
+  phrase rules above at the caret's own place, then at the nearest other; then on the other side
+  of a space next to the gap, where the words still stand between spaces; then with structure
+  that says what is on screen (`Gap::arrangements`: the phrases around the gap kept as they are
+  drawn by islands, the typed text in one of them, between them or alone).
+- *a place in the text*, while typing at the end of a line, after Home and End, and when the
+  keyboard's language changes. `landing` lays the line out with the next letter of the language being typed, and the
   caret is drawn there: at the end of "عندي اليوم meeting" it stands right of "meeting" with an
   English keyboard, and moves to its left when the keyboard changes to Arabic.
 - *a deletion*: it stays with the character the next Backspace or Delete removes.
 
-Measured on 167 messages: a letter, digit or space of each language typed in every gap, clicked
-from both sides, 44 140 keystrokes, nothing left out: 97.6 % appear in the gap, 1.9 % on the other
-side of a space next to it, 0.6 % elsewhere. The remaining ones are mostly beside punctuation at a
-change of direction ("سلام! How"), where no place in the text gives that picture. Cost of a
-keystroke in a gap, release build: median 0.2 ms, worst 1.7 ms in 200 bytes of text; 0.8 and
-5.4 ms in 1 000; 2.6 and 18.8 ms in a single 4 000-byte paragraph. Drawing the caret: 0.2, 0.6
-and 2.2 ms, only when the line, the caret or the language changed.
+**Typing in a gap is one insertion until the caret moves** (`Session`, round 14). A space alone
+does not say which of the gap's places in the text it is for, the word after it does; and an
+Android keyboard or an input method replaces its word with every key. So everything typed since
+the click (the run) is placed again as a whole, against the line as it was, with every key,
+Backspace, autocorrection and revision of a composition. Text outside the run never moves, and
+Backspace to nothing gives the line back exactly. If half a word turns the line around, the run is
+kept and placed again when the line turns back. Text longer than 256 bytes, a line break, or
+moving the caret ends the session.
+
+- Punctuation goes to the word it touches: a closing mark after it, an opening bracket before it.
+- A space typed at the end of a word, or after a word typed at the beginning of one, stands between
+  the two on screen (`Gap::separates`).
+- Typing over a selection is not typing in a gap: the new word takes the selected one's place in
+  the sentence ("Turbo" replaced in "GPT-4 Turbo" still reads after "GPT-4").
+- A click more than 8 pixels past either end of a line is End or Home, not a gap.
+- An island follows the edits around it (`follow_edit`) and is dropped only when the line looks
+  the same without it.
+
+Measured on 167 messages (labelled and development), every gap clicked from both sides, nothing
+left out:
+
+| | in the gap | beside a space at the gap | elsewhere |
+|---|---|---|---|
+| one letter, digit or space of each language (44 140) | 99.0 % | 1.0 % | 0 |
+| the same, round 13 | 97.6 % | 1.9 % | 0.6 % |
+| 8 words and pairs of words, typed letter by letter (70 624) | 99.3 % | 0.7 % | 0 |
+
+Of the 176 560 letters typed after the first of a run, 244 (0.14 %, all the "y" of " yes") appear
+one space away from the drawn caret: "y" is a word too, and the phrase around the gap may take it
+in. Punctuation (12 008 cases) always appears in the gap; in 119 it is written apart from the word it
+touches there. In the real composer, in a test window (not part of the repository's tests):
+4 272 words by keys and by composition, 0 wrong, 16 turned the line around; composing gave the same
+text as typing in 336 of 336. Typing over a selected word, 207 cases: 194 keep everything else in
+its place, 7 turn the line around, in 6 a neighbour moves (five of them a bare "25", see the limits).
+
+Cost of a key in a gap, release build, in a single 4 000-byte paragraph: median at most 1.0 ms,
+worst 12.3 ms (round 13: 2.6 and 18.8 ms); drawing the caret 0.6 ms. In texts over 1 200 bytes only
+the 400 bytes on either side are laid out to decide (`surroundings`).
 
 **Islands travel with the message** (`serialize`, `extract`). On send, each island becomes a
 Unicode isolate (LRI or RLI ... PDI) around the phrase, so every reader, on any device and in
@@ -447,11 +503,17 @@ message.
 - The function-word lists cover English and the main Latin-script languages, Arabic (standard and
   colloquial), Persian, Urdu, Hebrew and Yiddish. Other right-to-left languages (Pashto, Kurdish,
   Uyghur, Dhivehi, Syriac, N'Ko) fall back to word balance.
-- All evaluation messages (247) were written by the implementor; a larger set from native
-  speakers would give a better estimate. Still wrong on the development set: "Sara and Omar جايين
-  معنا الليلة", "je t'aime يا قلبي", "the best המבורגר בעיר".
-- Text from an input method that composes (Android keyboards, Chinese, Japanese) goes in where the
-  text caret is; only committed keystrokes search for the clicked gap.
+- All evaluation messages (448) were written by the implementor; a larger set from native
+  speakers would give a better estimate. Of those that may be studied, wrong when left out of the
+  training: "je t'aime يا قلبي", "على فكرة your package arrived", "my boss and my neighbour طلعوا
+  قرايب", "you know what خلينا نلغيها".
+- A line that opens with words of one language and goes on in the other still turns once more than
+  needed in about one message in eighteen ("Dinner at مطعم البيت around 9?" turns at the Arabic
+  name and back), more often in a chat of the other language.
+- Composing keyboards were checked through the calls Android and input methods make, not on a
+  phone.
+- A bare number typed over a selected word follows the language being typed, and may join the
+  number next to it.
 - Words typed in order ("hello", then "عربي", then "world", inside Arabic), with no grammar cue
   and no earlier "hello world" in the chat, read as the sentence does: in order, nothing says
   they are one English phrase. Typing the Arabic word inside an existing "hello world" makes the

@@ -338,8 +338,10 @@ mod tests {
         // A line held in the direction it was written in goes out with a mark when the finished
         // text alone would be read the other way, or when only the conversation says so.
         let mut personal = Personal::new();
-        let text = "the best המבורגר בעיר";
+        let text = "we are done خلصنا الحمد لله";
         assert!(!paragraph_intent(text, 0.0).rtl);
+        // (A foreign opening of a Hebrew sentence is not such a case: it reads right by itself.)
+        assert!(paragraph_intent("the best המבורגר בעיר", 0.0).rtl);
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[true]), format!("\u{200F}{text}"));
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[false]), text);
         assert!(paragraph_intent(text, 0.9).rtl);

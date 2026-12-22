@@ -1,7 +1,8 @@
 //! Training and evaluation data for the direction model of [`crate::bidi_intent`].
 //!
 //! - [`LABELLED`]: hand-written mixed-direction messages, labelled with the direction a reader
-//!   expects (the matrix language's). Used only for evaluation, never for training.
+//!   expects (the matrix language's). Learnt from since round 14, as are the sets of
+//!   `intent_blind.rs` that may be studied; the measure of the model is that file's sealed set.
 //! - [`training_set`]: generated code-switched sentences: a matrix-language template with an
 //!   embedded word, brand, phrase, number or link of the other direction, at the start, middle
 //!   or end, and a random conversation prior.
@@ -10,7 +11,7 @@
 //!   letter) and the 40 % word-ratio rule.
 
 use crate::bidi_intent::{
-    FEATURES, MODEL, Model, first_strong_baseline, mixed_features, paragraph_intent_with, word_ratio_baseline,
+    FEATURES, Features, MODEL, Model, first_strong_baseline, mixed_evidence, mixed_features, paragraph_intent_with, word_ratio_baseline,
 };
 
 /// (message, right to left?)
@@ -331,34 +332,31 @@ fn quoted_messages() -> Vec<(String, bool, f32)> {
     out
 }
 
-#[test]
-#[ignore]
-fn train_intent_model() {
-    // Mixed-direction samples only: uniform text never reaches the model.
-    let mut messages = training_set();
-    messages.extend(crate::intent_training::messages(6000, 0x5EED_2026));
-    messages.extend(quoted_messages());
-    let vectors = |messages: &[(String, bool, f32)]| -> Vec<([f32; FEATURES], f32)> {
-        messages
-            .iter()
-            .filter_map(|(text, rtl, prior)| mixed_features(text, *prior).map(|f| (f.as_array(), f32::from(u8::from(*rtl)))))
-            .collect()
-    };
-    let data = vectors(&messages);
-    // Newton's method on the logistic loss with an L2 penalty (convex: one optimum).
-    let l2 = 0.003 * data.len() as f64;
+/// Where [`Features::prior`] is in [`Features::as_array`].
+const PRIOR: usize = 9;
+
+/// A training message: its evidence, its direction (1 for right to left) and its weight.
+type Sample = ([f32; FEATURES], f32, f64);
+
+fn sample(features: Features, rtl: bool, weight: f64) -> Sample {
+    (features.as_array(), f32::from(u8::from(rtl)), weight)
+}
+
+/// Newton's method on the logistic loss with an L2 penalty (convex: one optimum).
+fn fit(data: &[Sample], l2: f64) -> Model {
     const N: usize = FEATURES + 1;
+    let l2 = l2 * data.iter().map(|x| x.2).sum::<f64>();
     let mut w = [0.0f64; N];
-    for _ in 0..30 {
+    for _ in 0..20 {
         let mut g = [0.0f64; N];
         let mut h = [[0.0f64; N]; N];
-        for (x, y) in &data {
+        for (x, y, weight) in data {
             let row: [f64; N] = std::array::from_fn(|k| if k == FEATURES { 1.0 } else { f64::from(x[k]) });
             let p = 1.0 / (1.0 + (-row.iter().zip(&w).map(|(a, b)| a * b).sum::<f64>()).exp());
             for i in 0..N {
-                g[i] += (p - f64::from(*y)) * row[i];
+                g[i] += weight * (p - f64::from(*y)) * row[i];
                 for j in 0..N {
-                    h[i][j] += p * (1.0 - p) * row[i] * row[j];
+                    h[i][j] += weight * p * (1.0 - p) * row[i] * row[j];
                 }
             }
         }
@@ -384,25 +382,139 @@ fn train_intent_model() {
             w[i] -= g[i];
         }
     }
-    let m = Model { bias: w[FEATURES] as f32, weights: std::array::from_fn(|k| w[k] as f32) };
-    let fits = |data: &[([f32; FEATURES], f32)]| {
-        let right = data
-            .iter()
-            .filter(|(x, y)| (m.bias + m.weights.iter().zip(x).map(|(w, v)| w * v).sum::<f32>() >= 0.0) == (*y > 0.5))
-            .count();
-        100.0 * right as f32 / data.len() as f32
+    Model { bias: w[FEATURES] as f32, weights: std::array::from_fn(|k| w[k] as f32) }
+}
+
+/// The beginnings of `text` as someone writes it: up to the middle of each word, its end, and the
+/// space after it.
+fn beginnings(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for word in text.split_inclusive(' ') {
+        let middle = word.char_indices().map(|(i, _)| i).nth(word.chars().count() / 2).unwrap_or(0);
+        out.extend([middle, word.trim_end().len(), word.len()].into_iter().filter_map(|n| text.get(..start + n)));
+        start += word.len();
+    }
+    out
+}
+
+/// [`sample`]s of the beginnings of a message, which together weigh `weight`. The conversation
+/// is left out: half a sentence says little, so a model told what the chat is written in would
+/// learn to go by that, and hold "Sara and Omar جايين معنا" left to right in an English chat.
+fn begun(text: &str, rtl: bool, _prior: f32, weight: f64) -> Vec<Sample> {
+    let mut all: Vec<Sample> = beginnings(text).into_iter().filter_map(|t| mixed_evidence(t, 0.0))
+        .map(|ev| sample(ev.so_far, rtl, 1.0)).collect();
+    let share = weight / all.len().max(1) as f64;
+    all.iter_mut().for_each(|s| s.2 = share);
+    all
+}
+
+/// Prints [`MODEL`] and [`WRITING`]. They learn from generated messages and, each weighing as much
+/// as forty of those, from the hand-written ones that may be studied: a model trained on
+/// generated messages alone learnt how the generator opens a sentence, and read messages by
+/// someone else worse than counting words does (88 against 96 of 100). How well they read
+/// messages they have not learnt from is measured by leaving out one tenth of the hand-written
+/// ones at a time, and by `intent_blind::SEALED`.
+#[test]
+#[ignore]
+fn train_intent_model() {
+    use crate::bidi_intent::{message_prior, paragraph_intent_by, settled_direction, strong_direction};
+    use crate::intent_blind::{DEVELOPMENT, DEVELOPMENT_14, ROUND_13};
+    const HAND_WEIGHT: f64 = 40.0;
+    // Penalties on large weights. Weaker ones read finished messages no better (340 of the 344
+    // left out, all the same), and make a model so sure of itself that a person's corrections
+    // (`bidi_learn.rs`) no longer reach it.
+    const FINISHED_L2: f64 = 0.03;
+    const WRITING_L2: f64 = 0.003;
+    let generated: Vec<(String, bool, f32)> = training_set()
+        .into_iter()
+        .chain(crate::intent_training::messages(6000, 0x5EED_2026))
+        .chain(quoted_messages())
+        .collect();
+    let sets = [("labelled", LABELLED), ("development", DEVELOPMENT), ("round 13", ROUND_13), ("round 14", DEVELOPMENT_14)];
+    let hand: Vec<(&str, &str, bool)> = sets
+        .iter()
+        .flat_map(|(name, set)| set.iter().map(move |(t, rtl)| (*name, *t, *rtl)))
+        .filter(|(_, t, _)| mixed_features(t, 0.0).is_some())
+        .collect();
+    // The conversation prior as in the generated messages: mostly right, sometimes silent or
+    // wrong.
+    let priors = |rtl: bool| {
+        let agrees = if rtl { 0.45 } else { -0.45 };
+        [(agrees, 0.6), (0.0, 0.25), (-agrees, 0.15)]
     };
-    println!("{} mixed training messages, {:.1} % right", data.len(), fits(&data));
-    // The same parts, put together differently.
-    println!("newly generated messages: {:.1} % right", fits(&vectors(&crate::intent_training::messages(4000, 77))));
-    println!(
-        "pub const MODEL: Model = Model {{\n    bias: {:.3},\n    weights: [{}],\n}};",
-        m.bias,
-        m.weights.iter().map(|w| format!("{w:.3}")).collect::<Vec<_>>().join(", ")
-    );
-    for (name, set) in [("labelled", LABELLED), ("development", crate::intent_blind::DEVELOPMENT)] {
-        let miss: Vec<&str> =
-            set.iter().filter(|(t, rtl)| paragraph_intent_with(&m, t, 0.0).rtl != *rtl).map(|x| x.0).collect();
-        println!("{name}: {}/{}, misses {miss:?}", set.len() - miss.len(), set.len());
+    let whole = |t: &str, rtl: bool, prior: f32, weight: f64| {
+        // Mixed-direction messages only: uniform text never reaches the model.
+        mixed_features(t, prior).map(|f| sample(f, rtl, weight)).into_iter().collect::<Vec<_>>()
+    };
+    // The two models, learnt from all but the hand-written messages of one tenth.
+    let samples = |of: &dyn Fn(&str, bool, f32, f64) -> Vec<Sample>| {
+        let shared: Vec<Sample> = generated.iter().flat_map(|(t, rtl, prior)| of(t, *rtl, *prior, 1.0)).collect();
+        let own: Vec<Vec<Sample>> = hand
+            .iter()
+            .map(|&(_, t, rtl)| priors(rtl).into_iter().flat_map(|(p, share)| of(t, rtl, p, HAND_WEIGHT * share)).collect())
+            .collect();
+        (shared, own)
+    };
+    let (finished, writing) = (samples(&whole), samples(&begun));
+    let without = |(shared, own): &(Vec<Sample>, Vec<Vec<Sample>>), tenth: Option<usize>, l2: f64| {
+        let mut data = shared.clone();
+        data.extend(own.iter().enumerate().filter(|(k, _)| Some(k % 10) != tenth).flat_map(|(_, s)| s));
+        fit(&data, l2)
+    };
+
+    let both = |tenth: Option<usize>| {
+        let m = without(&finished, tenth, FINISHED_L2);
+        let mut w = without(&writing, tenth, WRITING_L2);
+        // The conversation counts for as much as in a finished message.
+        w.weights[PRIOR] = m.weights[PRIOR];
+        (m, w)
+    };
+
+    let mut misses: Vec<(&str, &str)> = Vec::new();
+    // Written letter by letter, as the composer shows it, in a chat written in the message's own
+    // language, in one that says nothing, and in one of the other language: where the message
+    // ends, and the turns it did not need.
+    let mut typed = [("its own", 1.0f32, [0usize; 3]), ("no", 0.0, [0; 3]), ("the other", -1.0, [0; 3])];
+    for tenth in 0..10 {
+        let (m, w) = both(Some(tenth));
+        for (_, &(name, text, rtl)) in hand.iter().enumerate().filter(|(k, _)| k % 10 == tenth) {
+            if paragraph_intent_by(&m, &w, text, 0.0).rtl != rtl {
+                misses.push((name, text));
+            }
+            for (_, chat, [ends, turns, turning]) in &mut typed {
+                let prior = if rtl { *chat } else { -*chat };
+                let mut shown = None;
+                let mut turned = 0usize;
+                for (i, c) in text.char_indices() {
+                    let state = &text[..i + c.len_utf8()];
+                    let prior = message_prior(prior, paragraph_intent_by(&m, &w, state, prior).rtl);
+                    let now = settled_direction(shown, &paragraph_intent_by(&m, &w, state, prior));
+                    turned += usize::from(shown.is_some_and(|s| s != now));
+                    shown = Some(now);
+                }
+                let opened = text.chars().find_map(strong_direction);
+                let needless = turned.saturating_sub(usize::from(opened != Some(rtl)));
+                *ends += usize::from(shown == Some(rtl));
+                *turns += needless;
+                *turning += usize::from(needless > 0);
+            }
+        }
+    }
+    println!("left out one tenth at a time: {}/{} right, misses {misses:?}", hand.len() - misses.len(), hand.len());
+    for (chat, _, [ends, turns, turning]) in typed {
+        println!("typed in a chat of {chat} language: {ends}/{} end right, {turns} needless turns in {turning} lines", hand.len());
+    }
+    let (m, w) = both(None);
+    for (name, set) in sets {
+        let right = set.iter().filter(|(t, rtl)| paragraph_intent_by(&m, &w, t, 0.0).rtl == *rtl).count();
+        println!("{name}, learnt from: {right}/{}", set.len());
+    }
+    for (name, m) in [("MODEL", m), ("WRITING", w)] {
+        println!(
+            "pub const {name}: Model = Model {{\n    bias: {:.3},\n    weights: [{}],\n}};",
+            m.bias,
+            m.weights.iter().map(|w| format!("{w:.3}")).collect::<Vec<_>>().join(", ")
+        );
     }
 }

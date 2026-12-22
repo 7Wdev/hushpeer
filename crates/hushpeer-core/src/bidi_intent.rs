@@ -440,6 +440,85 @@ pub fn normalize_rtl(word: &str) -> String {
         .collect()
 }
 
+/// Words that make a clause: pronouns, copulas, auxiliaries, negations, question words, the verbs
+/// of saying and going. In a message that mixes languages they come from the language it is
+/// written in, while nouns, names, adjectives and articles come along with any foreign phrase
+/// ("the new phone خربان": the clause is Arabic).
+const LTR_CLAUSE: &[&str] = &[
+    "is", "are", "was", "were", "be", "been", "am", "it's", "that's", "what's", "i", "i'm", "im", "you", "we", "they",
+    "he", "she", "it", "me", "him", "them", "us", "not", "don't", "dont", "do", "does", "did", "have", "has", "had",
+    "will", "would", "can", "could", "should", "must", "let's", "lets", "gonna", "wanna", "he'll", "i'll", "we'll",
+    "you'll", "she'll", "they'll", "we're", "you're", "they're", "he's", "she's", "there's", "i've", "we've", "i'd",
+    "can't", "won't", "didn't", "doesn't", "isn't", "wasn't", "aren't", "said", "says", "tell", "told", "going", "got",
+    "get", "how", "why", "where", "who", "what", "because",
+    "je", "j'ai", "tu", "il", "elle", "nous", "vous", "suis", "est", "sont", "c'est", "ai", "avons", "va",
+    "ich", "wir", "ist", "sind", "nicht", "es", "soy", "estoy", "está", "yo", "ben", "sen", "değil", "var", "yok",
+];
+
+/// [`LTR_CLAUSE`] for right-to-left languages, normalised by [`normalize_rtl`].
+const RTL_CLAUSE: &[&str] = &[
+    // Arabic
+    "هو", "هي", "انا", "انت", "انتي", "انتم", "انتو", "نحن", "احنا", "حنا", "لا", "ما", "لم", "لن", "ليس", "كان", "كانت",
+    "كنت", "كنا", "مش", "مو", "ماكو", "اكو", "عندي", "عندك", "عندنا", "ايش", "وش", "شو", "شنو", "واش", "وين", "فين", "كيف",
+    "ليش", "ليه", "مين", "متي", "امتي", "كم", "اللي", "بدي", "بدنا", "بدك", "ابي", "ابغي", "عايز", "عايزين", "بغيت",
+    "لازم", "رح", "راح", "هل", "لو", "اذا", "عشان", "علشان", "لان", "صار", "قال", "قالت", "قلت", "خلي", "خلينا", "في",
+    "هذا", "هذه", "هاد", "هاي", "بس", "انه", "انو",
+    // Persian and Urdu
+    "است", "هست", "نیست", "شد", "شده", "کردم", "کرد", "دارم", "داره", "که", "رو", "را", "چرا", "کجا",
+    "ہے", "ہیں", "نہیں", "ہوں", "ہو", "تھا", "گیا", "کیا", "کہاں", "ہم", "تم", "آپ",
+    // Hebrew
+    "הוא", "היא", "אני", "אתה", "את", "אנחנו", "אתם", "הם", "הן", "לא", "יש", "אין", "היה", "הייתה", "היו", "מה", "למה",
+    "איך", "איפה", "מתי", "מי", "כבר", "צריך", "רוצה", "אמר", "אמרה", "כתב", "כתבה", "בוא", "זה", "כי", "אם", "של",
+];
+
+/// Verbs of saying and writing, which introduce what someone said, in whatever language they said
+/// it ("قال لي we need to talk"). Right-to-left entries are normalised by [`normalize_rtl`] when
+/// compared; left-to-right ones are lower case.
+const SAYING: &[&str] = &[
+    // Arabic
+    "قال", "قالت", "قالوا", "قلت", "قلنا", "قالي", "قالتلي", "قالولي", "قلتله", "قلتلها", "قلتلهم", "يقول", "تقول", "بيقول",
+    "بتقول", "بيقولوا", "بيقلي", "بتقلي", "احكي", "حكي", "حكالي", "حكتلي", "كتب", "كتبت", "كتبلي", "كتبتلي", "يكتب",
+    "رد", "ردت", "رديت", "سال", "سالت", "سالني", "سالتني", "جاوب", "جاوبني", "ارسل", "ارسلت", "ارسلي", "بعت", "بعتلي",
+    "بعتتلي", "صرخ", "همس",
+    // Persian and Urdu
+    "گفت", "گفتم", "گفتن", "میگه", "میگفت", "نوشت", "نوشتم", "پرسید", "کہا", "بولا", "بولی", "لکھا", "پوچھا",
+    // Hebrew
+    "אמר", "אמרה", "אמרתי", "אמרו", "אומר", "אומרת", "כתב", "כתבה", "כתבתי", "כתבו", "שאל", "שאלה", "שאלו", "ענה",
+    "ענתה", "עניתי", "שלח", "שלחה", "צעק", "צעקה",
+    // Left to right
+    "said", "says", "say", "saying", "told", "tells", "wrote", "writes", "texted", "asked", "asks", "replied",
+    "answered", "shouted", "yelled", "yelling", "whispered", "quoting", "dit", "disait", "écrit", "répondu", "dijo",
+    "dice", "escribió", "sagt", "sagte", "schrieb",
+];
+
+/// The direction (1 right to left, -1 left to right) of a sentence that reports, without
+/// quotation marks, what was said in a language of the other direction: at least two words of its
+/// own direction with a verb of [`SAYING`] among the last three ("قال لي"), then at least two of
+/// the other. 0 when there is none.
+fn reporting(words: &[(&str, bool)]) -> f32 {
+    static NORMALISED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let saying = NORMALISED.get_or_init(|| SAYING.iter().map(|w| normalize_rtl(w)).collect());
+    let mut runs = words.chunk_by(|a, b| a.1 == b.1).peekable();
+    while let Some(run) = runs.next() {
+        let speech = run.len() >= 2 && runs.peek().is_some_and(|next| next.len() >= 2);
+        if speech && run.iter().rev().take(3).any(|(w, _)| saying.contains(&normalize_rtl(&w.to_lowercase()))) {
+            return if run[0].1 { 1.0 } else { -1.0 };
+        }
+    }
+    0.0
+}
+
+fn is_rtl_clause(word: &str) -> bool {
+    static NORMALISED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let n = normalize_rtl(word);
+    NORMALISED.get_or_init(|| RTL_CLAUSE.iter().map(|f| normalize_rtl(f)).collect()).contains(&n)
+}
+
+fn is_ltr_clause(word: &str) -> bool {
+    let lower = word.to_lowercase().replace('’', "'");
+    LTR_CLAUSE.contains(&lower.as_str())
+}
+
 pub(crate) fn is_rtl_function(word: &str) -> bool {
     static NORMALISED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let n = normalize_rtl(word);
@@ -481,7 +560,8 @@ pub struct Features {
     pub log_ratio: f32,
     /// (longest run of RTL words - longest run of LTR words) / the longer of the two.
     pub run_balance: f32,
-    /// Direction balance of the surrounding sentence when it contains quoted words.
+    /// Direction balance of the surrounding sentence when it contains quoted words, or its
+    /// direction when it reports speech without quotation marks ([`reporting`]).
     pub quote_frame: f32,
     /// Words of the first run after any set phrase, up to three (of 3), when it is right to
     /// left; a sentence that starts in Arabic or Hebrew is nearly always written in it.
@@ -489,10 +569,16 @@ pub struct Features {
     /// The same when that run is left to right; much weaker evidence, because English openings
     /// ("by the way", "good luck") are common in Arabic and Hebrew messages.
     pub ltr_opening: f32,
+    /// (RTL clause words - LTR clause words) / all clause words ([`LTR_CLAUSE`]).
+    pub clause_balance: f32,
+    /// ln((RTL words + 1) / (LTR words + 1)), clamped to ±2 and scaled to ±1, with every run of
+    /// LTR words that has no clause word counted as one: a foreign noun phrase, a list of names
+    /// or an exclamation is one thing in the sentence, however many words it has.
+    pub phrase_ratio: f32,
 }
 
 /// How many features the model weighs.
-pub const FEATURES: usize = 16;
+pub const FEATURES: usize = 18;
 
 impl Features {
     pub fn as_array(&self) -> [f32; FEATURES] {
@@ -513,6 +599,8 @@ impl Features {
             self.quote_frame,
             self.rtl_opening,
             self.ltr_opening,
+            self.clause_balance,
+            self.phrase_ratio,
         ]
     }
 }
@@ -523,11 +611,14 @@ pub struct Evidence {
     pub rtl_words: usize,
     pub ltr_words: usize,
     pub features: Features,
+    /// The same for a text still being written: a word that ends with the text may be the
+    /// beginning of another one ("he" of "hello"), so it is not taken for a grammatical word.
+    pub so_far: Features,
 }
 
 /// Collects the evidence for `text` (one paragraph) with the given conversation prior.
 pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
-    let words: Vec<(&str, bool)> = tokens
+    let mut words: Vec<(&str, bool)> = tokens
         .iter()
         .filter_map(|t| match t.kind {
             TokenKind::RtlWord => Some((&text[t.range.clone()], true)),
@@ -537,18 +628,20 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
         .collect();
     let rtl_words = words.iter().filter(|w| w.1).count();
     let ltr_words = words.len() - rtl_words;
+    let all = (rtl_words, ltr_words);
+    // The words of a quotation say nothing about the language of the sentence around it.
+    let quoted = quoted_words(text, tokens);
+    if !quoted.is_empty() {
+        let mut inside = quoted.iter();
+        words.retain(|_| !inside.next().copied().unwrap_or(false));
+    }
+    let rtl_words = words.iter().filter(|w| w.1).count();
+    let ltr_words = words.len() - rtl_words;
     // Function words are grammar only where their language has more than one word: a lone
     // foreign word ("e" typed into an Arabic sentence, Italian "and" by spelling) is an
     // embedded word, not the matrix language.
     // Nor are those of a set phrase ("إن شاء الله", "يا جماعة"): it comes whole into any language.
     let set = set_phrase_words(&words);
-    let rtl_function = if rtl_words >= 2 {
-        words.iter().zip(&set).filter(|((w, r), set)| *r && !**set && is_rtl_function(w)).count()
-    } else {
-        0
-    };
-    let ltr_function =
-        if ltr_words >= 2 { words.iter().filter(|(w, r)| !*r && is_ltr_function(w)).count() } else { 0 };
     let rtl_set = words.iter().zip(&set).filter(|((_, r), set)| *r && **set).count();
     let (mut longest_rtl, mut longest_ltr) = (0usize, 0usize);
     for run in words.chunk_by(|a, b| a.1 == b.1) {
@@ -556,7 +649,6 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
         *longest = run.len().max(*longest);
     }
     let total_words = (rtl_words + ltr_words).max(1) as f32;
-    let total_function = (rtl_function + ltr_function) as f32;
     let dir = |rtl: bool| if rtl { 1.0 } else { -1.0 };
 
     let rtl_prefix = tokens.windows(3).any(|w| {
@@ -597,12 +689,6 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
 
     let features = Features {
         word_balance: (rtl_words as f32 - ltr_words as f32) / total_words,
-        function_balance: if total_function > 0.0 {
-            (rtl_function as f32 - ltr_function as f32) / total_function
-        } else {
-            0.0
-        },
-        function_margin: ((rtl_function as f32 - ltr_function as f32).clamp(-3.0, 3.0)) / 3.0,
         first: words.first().map_or(0.0, |w| dir(w.1)),
         last: words.last().map_or(0.0, |w| dir(w.1)),
         rtl_punct: f32::from(u8::from(text.chars().any(|c| RTL_PUNCT.contains(&c)))),
@@ -613,22 +699,63 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
         rtl_set_phrases: rtl_set as f32 / rtl_words.max(1) as f32,
         log_ratio: ((rtl_words as f32 + 1.0) / (ltr_words as f32 + 1.0)).ln().clamp(-2.0, 2.0) / 2.0,
         run_balance: (longest_rtl as f32 - longest_ltr as f32) / longest_rtl.max(longest_ltr).max(1) as f32,
-        quote_frame: quote_frame(text, tokens),
+        quote_frame: if quoted.is_empty() { reporting(&words) } else { (rtl_words as f32 - ltr_words as f32) / total_words },
         rtl_opening: if opening_rtl { opening } else { 0.0 },
         ltr_opening: if opening_rtl { 0.0 } else { opening },
+        ..Features::default()
     };
-    Evidence { rtl_words, ltr_words, features }
+    // The evidence of grammatical words, taking the first `known` words for what they are.
+    let clause = Vec::from_iter(
+        words.iter().zip(&set).map(|((w, rtl), set)| if *rtl { !set && is_rtl_clause(w) } else { is_ltr_clause(w) }),
+    );
+    let function = Vec::from_iter(words.iter().zip(&set).map(|((w, rtl), set)| {
+        if *rtl { rtl_words >= 2 && !set && is_rtl_function(w) } else { ltr_words >= 2 && is_ltr_function(w) }
+    }));
+    let with_grammar = |known: usize| {
+        let count = |which: &[bool], rtl: bool| {
+            words.iter().zip(which).take(known).filter(|((_, r), is)| *r == rtl && **is).count() as f32
+        };
+        let (rtl_function, ltr_function) = (count(&function, true), count(&function, false));
+        let (rtl_clause, ltr_clause) = (count(&clause, true), count(&clause, false));
+        let (mut ltr_things, mut start) = (0, 0);
+        for run in words.chunk_by(|a, b| a.1 == b.1) {
+            let end = start + run.len();
+            if !run[0].1 {
+                let speaks = clause.iter().enumerate().take(end.min(known)).skip(start).any(|(_, is)| *is);
+                ltr_things += if speaks { run.len() } else { 1 };
+            }
+            start = end;
+        }
+        Features {
+            function_balance: (rtl_function - ltr_function) / (rtl_function + ltr_function).max(1.0),
+            function_margin: (rtl_function - ltr_function).clamp(-3.0, 3.0) / 3.0,
+            clause_balance: (rtl_clause - ltr_clause) / (rtl_clause + ltr_clause).max(1.0),
+            phrase_ratio: ((rtl_words as f32 + 1.0) / (ltr_things as f32 + 1.0)).ln().clamp(-2.0, 2.0) / 2.0,
+            ..features
+        }
+    };
+    let unfinished = text.ends_with(|c: char| c.is_alphanumeric() || is_combining_mark(c));
+    Evidence {
+        rtl_words: all.0,
+        ltr_words: all.1,
+        features: with_grammar(words.len()),
+        so_far: with_grammar(words.len() - usize::from(unfinished && !words.is_empty())),
+    }
 }
 
+/// Which words (in order) stand inside a quotation, when a sentence stands around it; empty when
+/// there is none. What someone else said is one thing in the sentence that reports it, in
+/// whatever language it was said.
+///
 /// Quotation delimiters in punctuation tokens count; apostrophes, Hebrew
 /// abbreviations and quotes inside technical tokens do not. A half-written quote
 /// needs two preceding words before it is evidence about the outer sentence.
-fn quote_frame(text: &str, tokens: &[Token]) -> f32 {
+fn quoted_words(text: &str, tokens: &[Token]) -> Vec<bool> {
     if !text.contains(['"', '«', '“', '‹']) {
-        return 0.0;
+        return Vec::new();
     }
     let mut closing = Vec::new();
-    let (mut left, mut right, mut quoted) = (0usize, 0usize, 0usize);
+    let mut quoted = Vec::new();
     for t in tokens {
         match t.kind {
             TokenKind::Punct => {
@@ -649,17 +776,15 @@ fn quote_frame(text: &str, tokens: &[Token]) -> f32 {
                     }
                 }
             }
-            TokenKind::RtlWord | TokenKind::LtrWord if !closing.is_empty() => quoted += 1,
-            TokenKind::RtlWord => right += 1,
-            TokenKind::LtrWord => left += 1,
+            TokenKind::RtlWord | TokenKind::LtrWord => quoted.push(!closing.is_empty()),
             _ => {}
         }
     }
-    let outer = left + right;
-    if quoted == 0 || outer == 0 || (!closing.is_empty() && outer < 2) {
-        return 0.0;
+    let outer = quoted.iter().filter(|q| !**q).count();
+    if outer == quoted.len() || outer == 0 || (!closing.is_empty() && outer < 2) {
+        return Vec::new();
     }
-    (right as f32 - left as f32) / outer as f32
+    quoted
 }
 
 /// Logistic model over [`Features`]: `p(rtl) = sigmoid(bias + weights · features)`.
@@ -682,12 +807,24 @@ impl Model {
 ///
 /// Order: word balance, function balance, function margin, first word, last word, RTL
 /// punctuation, RTL prefix, Arabic-Indic digits, embedded-looking LTR words, prior, RTL set
-/// phrases, log word ratio, run balance, quotation frame, RTL opening, LTR opening.
+/// phrases, log word ratio, run balance, quotation frame, RTL opening, LTR opening, clause
+/// words, log phrase ratio.
 pub const MODEL: Model = Model {
-    bias: 0.692,
+    bias: 0.980,
     weights: [
-        1.365, 0.604, -0.255, 1.049, 1.558, 0.747, 0.003, 0.000, -0.290, 1.383, -0.809, 0.619, 1.467, 3.809, 1.099,
-        -1.208,
+        0.665, 0.603, 0.451, 0.244, 1.056, 0.089, 0.021, 0.000, 0.099, 0.472, -0.261, 0.509, 0.698, 0.344,
+        0.264, -0.411, 0.645, 0.494,
+    ],
+};
+
+/// The same features weighed for a message that is still being written: learnt from the beginnings
+/// of messages (cut at and inside every word), each labelled with the direction of the whole. The
+/// conversation counts as in [`MODEL`]. Printed by the same trainer.
+pub const WRITING: Model = Model {
+    bias: 1.311,
+    weights: [
+        0.566, 0.350, 0.491, 0.147, 1.586, 0.559, 0.329, 0.000, 0.063, 0.472, -1.258, 0.575, 0.431, 1.821,
+        1.237, -1.460, 1.357, 0.734,
     ],
 };
 
@@ -711,7 +848,16 @@ pub struct ParagraphIntent {
     pub rtl: bool,
     /// Probability that the paragraph is right to left.
     pub p_rtl: f32,
+    /// Probability that it will be, if it is still being written ([`WRITING`]).
+    pub p_rtl_so_far: f32,
     pub source: DirectionSource,
+}
+
+impl ParagraphIntent {
+    fn certain(rtl: bool, source: DirectionSource) -> Self {
+        let p = if rtl { 1.0 } else { 0.0 };
+        Self { rtl, p_rtl: p, p_rtl_so_far: p, source }
+    }
 }
 
 /// Resolves the direction of one paragraph (no newlines) with the given conversation prior
@@ -720,9 +866,19 @@ pub fn paragraph_intent(text: &str, prior: f32) -> ParagraphIntent {
     paragraph_intent_with(&MODEL, text, prior)
 }
 
+/// [`paragraph_intent`] with the given model. What a personal model learnt on top of [`MODEL`]
+/// applies to messages being written too.
 pub fn paragraph_intent_with(model: &Model, text: &str, prior: f32) -> ParagraphIntent {
+    let writing = Model {
+        bias: WRITING.bias + model.bias - MODEL.bias,
+        weights: std::array::from_fn(|i| WRITING.weights[i] + model.weights[i] - MODEL.weights[i]),
+    };
+    paragraph_intent_by(model, &writing, text, prior)
+}
+
+pub(crate) fn paragraph_intent_by(model: &Model, writing: &Model, text: &str, prior: f32) -> ParagraphIntent {
     if let Some(rtl) = explicit_direction(text) {
-        return ParagraphIntent { rtl, p_rtl: if rtl { 1.0 } else { 0.0 }, source: DirectionSource::Explicit };
+        return ParagraphIntent::certain(rtl, DirectionSource::Explicit);
     }
     let tokens = word_tokens(text);
     let ev = evidence(text, &tokens, prior);
@@ -731,14 +887,14 @@ pub fn paragraph_intent_with(model: &Model, text: &str, prior: f32) -> Paragraph
             // A link, address or mention is an embedded object even when it is
             // the entire message. Align it with the chat when context exists.
             let rtl = if prior != 0.0 { prior > 0.0 } else { text.chars().find_map(strong_direction).unwrap_or(false) };
-            ParagraphIntent { rtl, p_rtl: if rtl { 1.0 } else { 0.0 }, source: DirectionSource::Prior }
+            ParagraphIntent::certain(rtl, DirectionSource::Prior)
         }
-        (_, 0) => ParagraphIntent { rtl: true, p_rtl: 1.0, source: DirectionSource::Uniform },
-        (0, _) => ParagraphIntent { rtl: false, p_rtl: 0.0, source: DirectionSource::Uniform },
+        (_, 0) => ParagraphIntent::certain(true, DirectionSource::Uniform),
+        (0, _) => ParagraphIntent::certain(false, DirectionSource::Uniform),
         _ => {
             let p = model.probability_rtl(&ev.features);
-            let rtl = p >= 0.5;
-            ParagraphIntent { rtl, p_rtl: p, source: DirectionSource::Model }
+            let p_rtl_so_far = writing.probability_rtl(&ev.so_far);
+            ParagraphIntent { rtl: p >= 0.5, p_rtl: p, p_rtl_so_far, source: DirectionSource::Model }
         }
     }
 }
@@ -752,12 +908,13 @@ const TURN_CONFIDENCE: f32 = 0.7;
 /// [`paragraph_intent`] reads what is written as if it were finished. Halfway through a sentence
 /// that is a guess which the next word may take back, and a line that turns around and back
 /// while it is typed is worse than one that turns a word late. So a mixed paragraph keeps its
-/// direction until the model is clearly sure of the other one ([`TURN_CONFIDENCE`]).
+/// direction until the model is clearly sure of the other one ([`TURN_CONFIDENCE`]), both if this
+/// is all of it and if more is coming ([`WRITING`]).
 pub fn settled_direction(shown: Option<bool>, intent: &ParagraphIntent) -> bool {
     match (shown, intent.source) {
         (Some(shown), DirectionSource::Model) => {
-            let other = if shown { 1.0 - intent.p_rtl } else { intent.p_rtl };
-            if other >= TURN_CONFIDENCE { !shown } else { shown }
+            let surely_other = |p_rtl: f32| if shown { 1.0 - p_rtl } else { p_rtl } >= TURN_CONFIDENCE;
+            if surely_other(intent.p_rtl) && surely_other(intent.p_rtl_so_far) { !shown } else { shown }
         }
         _ => intent.rtl,
     }
@@ -833,11 +990,15 @@ pub(crate) fn word_tokens(text: &str) -> Vec<Token> {
 /// The model's features for a paragraph whose direction the model decides (letters of both
 /// directions, no leading direction mark); `None` for any other paragraph.
 pub fn mixed_features(text: &str, prior: f32) -> Option<Features> {
+    mixed_evidence(text, prior).map(|ev| ev.features)
+}
+
+pub(crate) fn mixed_evidence(text: &str, prior: f32) -> Option<Evidence> {
     if explicit_direction(text).is_some() {
         return None;
     }
     let ev = evidence(text, &word_tokens(text), prior);
-    (ev.rtl_words > 0 && ev.ltr_words > 0).then_some(ev.features)
+    (ev.rtl_words > 0 && ev.ltr_words > 0).then_some(ev)
 }
 
 /// The direction a paragraph's leading mark gives it: RLM or ALM right to left, LRM left to
@@ -1733,8 +1894,24 @@ mod tests {
             let turns = typed(sentence);
             assert!(turns.len() == 2 && turns[1].0 == rtl, "{sentence}: {turns:?}");
         }
+        // What someone said stays part of the sentence that reports it, however long it is.
+        assert!(typed("قال لي hello how are you doing tonight my friend").last().unwrap().0);
+        // A chat in the other language does not hold a sentence that opens with its words.
+        for (sentence, rtl) in [
+            ("Sara and Omar جايين معنا الليلة", true),
+            ("my new phone خربان من امبارح", true),
+            ("سلام! How was your trip to Dubai?", false),
+            ("خالي sent us tickets for the concert", false),
+        ] {
+            let mut shown = vec![None];
+            for (i, c) in sentence.char_indices() {
+                let state = &sentence[..i + c.len_utf8()];
+                shown = settled_directions(&MODEL, state, if rtl { -1.0 } else { 1.0 }, &shown).into_iter().map(Some).collect();
+            }
+            assert_eq!(shown, [Some(rtl)], "{sentence}");
+        }
         // Most of it in the other language after all: it has become English.
-        assert!(!typed("قال لي hello how are you doing tonight my friend").last().unwrap().0);
+        assert!(!typed("يعني بصراحة I really think we should leave early tonight").last().unwrap().0);
     }
 
     #[test]
