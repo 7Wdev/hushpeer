@@ -21,10 +21,11 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 pub use hushpeer_core::bidi_intent::{Isolated, display_line, isolate_line, strong_direction};
+pub use hushpeer_core::bidi_caret::Line;
 pub use hushpeer_core::bidi_islands::{Island, PhraseMemory};
 use hushpeer_core::bidi_intent::{
-    direction_mark, explicit_direction, message_intents, message_intents_with, message_prior,
-    paragraph_intent, paragraph_intent_with,
+    ParagraphIntent, direction_mark, explicit_direction, message_intents, message_prior, paragraph_intent,
+    paragraph_intent_with, settled_directions,
 };
 use hushpeer_core::bidi_learn::Personal;
 
@@ -125,35 +126,70 @@ fn save_learning(personal: &Personal) {
     }
 }
 
-/// The direction of each paragraph of `text` as the person writing it means it: `forced` when
-/// they set one by hand, else their own model's.
-pub fn composer_directions(text: &str, forced: Option<bool>) -> Vec<bool> {
+/// The direction to show each paragraph of `text` in while the person writes it: `forced` when
+/// they set one by hand, else their own model's, held steady against the one each paragraph was
+/// shown in before (`shown`; `hushpeer_core::bidi_intent::settled_direction`).
+pub fn composer_directions(text: &str, forced: Option<bool>, shown: &[Option<bool>]) -> Vec<bool> {
     let personal = with_personal(|p| p.clone());
-    directions_with(&personal, text, forced, conversation_prior())
+    directions_with(&personal, text, forced, conversation_prior(), shown)
 }
 
-fn directions_with(personal: &Personal, text: &str, forced: Option<bool>, prior: f32) -> Vec<bool> {
+fn directions_with(personal: &Personal, text: &str, forced: Option<bool>, prior: f32, shown: &[Option<bool>]) -> Vec<bool> {
     if let Some(rtl) = forced {
         return text.split('\n').map(|p| explicit_direction(p).unwrap_or(rtl)).collect();
     }
-    message_intents_with(&personal.model(), text, prior).into_iter().map(|p| p.rtl).collect()
+    settled_directions(&personal.model(), text, prior, shown)
 }
 
-/// The text to send for what the composer shows: each paragraph whose direction the shared
-/// model would not give starts with a direction mark. Learns from it: a correction when the
-/// person set the direction by hand (`forced`), else the sent paragraphs' typing states.
-pub fn prepare_for_send(text: &str, forced: Option<bool>) -> String {
+/// `text` with its `islands` as Unicode isolates, and with those the composer showed only because
+/// of the conversation's word pairs: a receiver whose copy of the conversation differs would not
+/// find them. (Islands that grammar gives are found by every receiver.)
+pub fn with_shown_islands(text: &str, islands: &[Island], directions: &[bool]) -> String {
+    use hushpeer_core::bidi_islands::{line_islands, serialize};
+    let mut all = islands.to_vec();
+    with_phrase_memory(|memory| {
+        if memory.is_none() {
+            return;
+        }
+        let mut start = 0;
+        for (i, paragraph) in text.split('\n').enumerate() {
+            let rtl = directions.get(i).copied().unwrap_or(false);
+            let end = start + paragraph.len();
+            let own: Vec<Island> = islands
+                .iter()
+                .filter(|i| start <= i.range.start && i.range.end <= end)
+                .map(|i| Island { range: i.range.start - start..i.range.end - start, rtl: i.rtl })
+                .collect();
+            let anywhere = line_islands(paragraph, rtl, &own, None);
+            for island in line_islands(paragraph, rtl, &own, memory) {
+                if !anywhere.contains(&island) {
+                    all.push(Island { range: island.range.start + start..island.range.end + start, rtl: island.rtl });
+                }
+            }
+            start = end + 1;
+        }
+    });
+    serialize(text, &all)
+}
+
+/// The text to send for what the composer shows, its paragraphs in the directions `shown`: each
+/// whose direction the shared model would not give starts with a direction mark. Learns from it:
+/// a correction when the person set the direction by hand (`forced`), else the sent paragraphs'
+/// typing states.
+pub fn prepare_for_send(text: &str, forced: Option<bool>, shown: &[bool]) -> String {
     let prior = conversation_prior();
     with_personal(|personal| {
-        let out = prepare_with(personal, text, forced, prior);
+        let out = prepare_with(personal, text, forced, prior, shown);
         save_learning(personal);
         out
     })
 }
 
-fn prepare_with(personal: &mut Personal, text: &str, forced: Option<bool>, prior: f32) -> String {
-    let shown = directions_with(personal, text, forced, prior);
+fn prepare_with(personal: &mut Personal, text: &str, forced: Option<bool>, prior: f32, shown: &[bool]) -> String {
+    // A receiver reads the message with the prior of their own copy of the conversation, which
+    // may lack the latest messages; a direction that hangs on the prior is marked too.
     let shared = message_intents(text, prior);
+    let without_prior = message_intents(text, 0.0);
     let model = personal.model();
     let whole_rtl = match forced {
         Some(rtl) => rtl,
@@ -167,7 +203,8 @@ fn prepare_with(personal: &mut Personal, text: &str, forced: Option<bool>, prior
         }
         let rtl = shown.get(i).copied().unwrap_or(false);
         let has_letters = paragraph.chars().any(|c| strong_direction(c).is_some());
-        if has_letters && shared.get(i).is_some_and(|s| s.rtl != rtl) {
+        let differs = |v: &[ParagraphIntent]| v.get(i).is_some_and(|s| s.rtl != rtl);
+        if has_letters && (differs(&shared) || differs(&without_prior)) {
             out.push(direction_mark(rtl));
         }
         out.push_str(paragraph);
@@ -279,9 +316,9 @@ mod tests {
     fn a_forced_direction_is_sent_with_a_mark_and_comes_back_for_editing() {
         let mut personal = Personal::new();
         // Agreeing with the shared model: nothing added.
-        assert_eq!(prepare_with(&mut personal, "Hey حبيبي كيف حالك", None, 0.0), "Hey حبيبي كيف حالك");
+        assert_eq!(prepare_with(&mut personal, "Hey حبيبي كيف حالك", None, 0.0, &[true]), "Hey حبيبي كيف حالك");
         // Forced against it: the paragraph carries the direction to every receiver ...
-        let sent = prepare_with(&mut personal, "محمد said he'll be late", Some(true), 0.0);
+        let sent = prepare_with(&mut personal, "محمد said he'll be late", Some(true), 0.0, &[true]);
         assert_eq!(sent, "\u{200F}محمد said he'll be late");
         assert!(paragraph_intent(&sent, 0.0).rtl);
         // ... the correction was learnt ...
@@ -292,8 +329,30 @@ mod tests {
         assert_eq!(strip_with(&fresh, &sent, 0.0), ("محمد said he'll be late".to_string(), Some(true)));
         assert_eq!(strip_with(&fresh, "plain\ntext", 0.0), ("plain\ntext".to_string(), None));
         // A paragraph with no letters carries no mark.
-        assert_eq!(prepare_with(&mut personal, "🎉🎉", Some(true), 0.0), "🎉🎉");
-        assert_eq!(directions_with(&fresh, "a\nب", Some(false), 0.0), vec![false, false]);
+        assert_eq!(prepare_with(&mut personal, "🎉🎉", Some(true), 0.0, &[true]), "🎉🎉");
+        assert_eq!(directions_with(&fresh, "a\nب", Some(false), 0.0, &[]), vec![false, false]);
+    }
+
+    #[test]
+    fn a_message_is_sent_as_it_was_shown() {
+        // A line held in the direction it was written in goes out with a mark when the finished
+        // text alone would be read the other way, or when only the conversation says so.
+        let mut personal = Personal::new();
+        let text = "we are done خلصنا الحمد لله";
+        assert!(!paragraph_intent(text, 0.0).rtl);
+        // (A foreign opening of a Hebrew sentence is not such a case: it reads right by itself.)
+        assert!(paragraph_intent("the best המבורגר בעיר", 0.0).rtl);
+        assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[true]), format!("\u{200F}{text}"));
+        assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[false]), text);
+        assert!(paragraph_intent(text, 0.9).rtl);
+        assert_eq!(prepare_with(&mut personal, text, None, 0.9, &[true]), format!("\u{200F}{text}"));
+        // An island that only this conversation's words give is written into the message.
+        let mut memory = PhraseMemory::new();
+        memory.remember("hello world");
+        set_conversation_phrases(memory);
+        let sent = with_shown_islands("first\nكتبت hello عربي world هنا", &[], &[false, true]);
+        set_conversation_phrases(PhraseMemory::new());
+        assert_eq!(sent, "first\nكتبت \u{2066}hello عربي world\u{2069} هنا");
     }
 
     #[test]

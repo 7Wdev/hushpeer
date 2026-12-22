@@ -24,6 +24,10 @@ def pattern(tag, n):
     return bytes((tag * 31 + i) % 256 for i in range(n))
 
 
+E_DEVICE = pattern(0x0E, 16)     # E's own device_id (LinkedBy's body)
+N_DEVICE = pattern(0x0D, 16)     # N's device_id (its DeviceOffer)
+
+
 class Party:
     def __init__(self, name, seed):
         self.name = name
@@ -50,8 +54,11 @@ class E(Party):
 
     def __init__(self, seed, now, hints, account_name=b"Alice", device_count=1, label_e=b"work laptop",
                  state_records=None, history_records=None, copy_history=True, full=False,
-                 abort_after_stored=False):
+                 abort_after_stored=False, device_id=E_DEVICE, linked_by=None, split_after=None):
         super().__init__("E", seed)
+        self.device_id = device_id
+        self.linked_by = device_id if linked_by is None else linked_by   # a test knob may lie
+        self.split_after = split_after
         self.abort_after_stored = abort_after_stored
         sk_seed = self.draw("sk_E seed (X-Wing secret key)", 32)
         self.xw = prims.XWingKey(sk_seed)
@@ -320,9 +327,10 @@ class E(Party):
             if self.full:
                 raise Abort(TOO_MANY_DEVICES)
             self.event(now, "DeviceOffer accepted; manifest built, not published")
-            stream, h = pad_state_stream(self.state_records)
+            stream, h = pad_state_stream(with_linked_by(self.state_records, self.linked_by))
             s["end_hash"] = h
-            out = [(s["link"], SEALED, s["seal"].seal(DIR_EN, p, self.trace)) for p in records_messages(I_STATE, stream)]
+            out = [(s["link"], SEALED, s["seal"].seal(DIR_EN, p, self.trace))
+                   for p in records_messages(I_STATE, stream, self.split_after)]
             s["phase"] = "wait_stored"
             self.key("state End hash", h)
             return out
@@ -394,8 +402,10 @@ class N(Party):
     """The new device."""
 
     def __init__(self, seed, code_text, now, label_n=b"phone", accept=True, history_txn=HISTORY_TXN_RECORDS,
-                 tamper_accept=False):
+                 tamper_accept=False, manifest_devices=(E_DEVICE, N_DEVICE)):
         super().__init__("N", seed)
+        self.linked_by_rule = LinkedByRule(manifest_devices, N_DEVICE)
+        self.k6_marks = None             # link-time marks per transferred kind 6 row (§4.4), from LinkedBy
         self.commit, self.expires_min, self.hints = parse_link_code_text(code_text)
         self.key("commit (from the code)", self.commit)
         self.label_n, self.accept_join, self.txn = label_n, accept, history_txn
@@ -429,6 +439,7 @@ class N(Party):
             self.event(now, "N stays linked; history copy incomplete", why)
         elif self.phase in ("wait_state", "wait_confirm_stored", "dropped_unconfirmed", "wait_resume_offer"):
             self.event(now, "temporary directory deleted; the link failed", why)
+            self.state_recs, self.k6_marks = [], None
 
     def _abort(self, reason, now, out):
         if self.seal is not None:
@@ -465,6 +476,17 @@ class N(Party):
             self.resume_secret = None
         return out
 
+    def _link_time_marks(self, now):
+        """§4.4 with orch's (a) plus (c): each transferred kind 6 SyncLww row is marked for every other
+        device of the manifest except E (named by LinkedBy, which N does not store)."""
+        others = sorted(self.linked_by_rule.devices - {N_DEVICE, self.linked_by_rule.linked_by})
+        self.k6_marks = []
+        for r in self.state_recs:
+            if r[0] == REC_SYNC_LWW and r[6] == K_UNBLOCK:
+                self.k6_marks.append((r[8:8 + r[7]], others))
+        self.event(now, "link-time marks from LinkedBy", f"{len(self.k6_marks)} kind 6 rows marked for "
+                   + (", ".join(d.hex()[:8] for d in others) or "no device"))
+
     def link_dropped(self, now):
         self.received = self.stored          # records outside an acknowledged transaction are lost
         self.since_ack = 0
@@ -475,6 +497,7 @@ class N(Party):
         elif self.phase not in ("done", "aborted", "failed"):
             self.phase = "aborted"
             self.event(now, "link lost before Stored: temporary directory deleted")
+            self.state_recs, self.k6_marks = [], None
 
     def recv(self, link, mt, body, now):
         out = []
@@ -564,7 +587,7 @@ class N(Party):
                 self.event(now, "user declined on N")
                 return out
             ans = u8(I_JOIN_ANSWER) + u8(1) + u8(len(self.label_n)) + self.label_n.ljust(32, b"\0")
-            dev_id = pattern(0x0D, 16)
+            dev_id = N_DEVICE
             entry = dev_id + pattern(0x1D, 1984) + pattern(0x2D, 1216) + u64(0)    # added_at = 0
             prekey = bytes([0x02, 0x01]) + dev_id + pattern(0x3D, 6860 - 18)
             out.append((self.link, SEALED, self.seal.seal(DIR_NE, ans, self.trace)))
@@ -577,6 +600,7 @@ class N(Party):
             for r in parse_records(plain):
                 check_record_body(r)
                 self.state_order.feed(r)
+                self.linked_by_rule.feed(r)
                 self.state_recs.append(r)
                 if r[0] == STATE_END:
                     before = self.state_recs[:-1]
@@ -586,6 +610,7 @@ class N(Party):
                     if sum(len(x) for x in self.state_recs) % DEVLINK_STATE_PAD_STEP:
                         raise Abort(BAD_RECORD, "stream not a multiple of 64 KiB")
                     self.event(now, "state written to the temporary directory", f"{len(self.state_recs)} records")
+                    self._link_time_marks(now)
                     out.append((self.link, SEALED, self.seal.seal(DIR_NE, u8(I_STORED) + h, self.trace)))
                     self.phase = "wait_confirm_stored"
             return out

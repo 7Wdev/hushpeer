@@ -118,8 +118,7 @@ fn pair(name: &str, seed: u64) -> (Dev, Dev, Node) {
     let dir = tmpdir(&format!("{name}-n"));
     let mut vault = InMemoryVault::new(&mut rng);
     let nk = DeviceKeys::generate(&mut TestRng::seeded(seed + 2), &[]);
-    let e_id = e.account.device.device_id;
-    let (store, n) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, nk, &rec, &spk, items, &e_id).unwrap();
+    let (store, n) = Account::create_from_link(&dir, &mut vault, &mut NoAuth, &mut rng, T0, nk, &rec, &spk, items).unwrap();
     account::accept_linked_manifest(&mut e.store, &manifest, &n_id, &sent, T0).unwrap();
     let hk = || SyncHashKey::derive(&root);
     (Dev { node: e, hk: hk() }, Dev { node: Node { dir, vault, store, account: n, rng }, hk: hk() }, c)

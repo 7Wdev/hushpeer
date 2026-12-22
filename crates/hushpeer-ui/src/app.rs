@@ -1879,17 +1879,21 @@ impl HushpeerApp {
         {
             return;
         }
-        let (raw_buf, forced) = {
+        let (raw_buf, forced, directions) = {
             let input = self.composer_state.read(cx);
             // Phrases with an insertion typed inside them go out as Unicode isolates, so every
             // reader sees them as the writer did (`hushpeer_core::bidi_islands`).
-            let with_islands = hushpeer_core::bidi_islands::serialize(input.value(), input.islands());
-            (with_islands, input.forced_direction())
+            let directions = input.directions();
+            let with_islands = crate::bidi::with_shown_islands(input.value(), input.islands(), &directions);
+            (with_islands, input.forced_direction(), directions)
         };
         let raw = crate::decode_emojis_from_input(&raw_buf).into_owned();
         // Each paragraph goes out in the direction the composer showed it (with a direction
         // mark where the receiver's model would not give it), and the person's model learns.
-        let trimmed = crate::bidi::prepare_for_send(raw.trim(), forced);
+        let body = raw.trim_start();
+        let above = raw[..raw.len() - body.len()].matches('\n').count();
+        let trimmed =
+            crate::bidi::prepare_for_send(body.trim_end(), forced, directions.get(above..).unwrap_or(&[]));
 
         if let Some((edit_cid, edit_mid)) = self.editing_msg {
             let is_media = self

@@ -1,6 +1,7 @@
 //! Hushpeer Core — Ultra-low-RAM arena storage, O(log N) prefix-sum virtualizer, and search.
 
 pub mod arena;
+pub mod bidi_caret;
 pub mod bidi_intent;
 pub mod bidi_islands;
 pub mod edit_units;
@@ -8,7 +9,11 @@ pub mod edit_units;
 mod bidi_stress;
 pub mod bidi_learn;
 #[cfg(test)]
+mod intent_blind;
+#[cfg(test)]
 mod intent_corpus;
+#[cfg(test)]
+mod intent_training;
 pub mod model;
 pub mod search;
 pub mod seed;

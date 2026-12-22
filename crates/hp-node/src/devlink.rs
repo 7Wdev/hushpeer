@@ -83,39 +83,6 @@ const fn ms(d: core::time::Duration) -> u64 {
     d.as_millis() as u64
 }
 
-/// E's device id, for the import's `linked_by` (main, the Block keys: N does not mark E). Only
-/// from what the sealed session carried, never from anything unauthenticated. **Interim, for
-/// orch (2026-12-21):** nothing in the link names E's device, so it is the one device of the new
-/// manifest besides N when there is one; otherwise the one whose `DeviceLabel` equals the label
-/// in E's `AccountHello`; otherwise `None`, and the link aborts (`BadRecord`). A third device
-/// whose labels are empty or repeated cannot link until E's id travels in the link itself.
-fn linked_by(items: &[StateItem], me: &[u8; 16], e_label: &[u8]) -> Option<[u8; 16]> {
-    let others: Vec<[u8; 16]> = items
-        .iter()
-        .find_map(|i| match i {
-            StateItem::OwnManifest(m) => Some(m.devices.iter().map(|d| d.device_id).filter(|d| d != me).collect()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    if let [only] = others.as_slice() {
-        return Some(*only);
-    }
-    if e_label.is_empty() {
-        return None;
-    }
-    let by_label: Vec<[u8; 16]> = items
-        .iter()
-        .filter_map(|i| match i {
-            StateItem::DeviceLabel { device_id, label, .. } if label.0 == e_label && others.contains(device_id) => Some(*device_id),
-            _ => None,
-        })
-        .collect();
-    match by_label.as_slice() {
-        [one] => Some(*one),
-        _ => None,
-    }
-}
-
 /// A timer's base after the clock went back: never later than `now`. A wrong clock (a year
 /// ahead or behind, then right) can stretch a timer by at most its own length.
 fn clamp_base(t: &mut u64, now: u64) {
@@ -131,10 +98,15 @@ fn clamp_deadline(t: &mut u64, now: u64, span: u64) {
     }
 }
 
-/// N waits this long for a link to each hint before it tries the next: half of
-/// `LINK_OFFER_TIMEOUT`, which is the QUIC connect timeout and then the same again for E's answer
-/// (its doc in `consts.rs`).
+/// How long N gives a hint's dial after the last one began, and a link's other end to answer
+/// `Hello` while there is another to try: half of `LINK_OFFER_TIMEOUT`, which is the QUIC connect
+/// timeout and then the same again for E's answer (its doc in `consts.rs`).
 const HINT_DIAL_MS: u64 = ms(LINK_OFFER_TIMEOUT) / 2;
+
+/// N starts the next hint's dial this long after the last, without giving up on the earlier ones
+/// (the connection attempt delay of RFC 8305; node-local). A PC can list a VPN's or a virtual
+/// adapter's address first.
+const HINT_STAGGER_MS: u64 = 250;
 
 // ------------------------------------------------------------------------------- outputs
 
@@ -199,6 +171,8 @@ pub enum DlOut {
     Event(DlEvent),
     /// N: dial this hint.
     Dial(SocketAddr),
+    /// N: close this link: a hint's that is not E's, or not needed any more.
+    Close(LinkId),
     /// E: take [`Snapshot::take`] off the engine thread and give it to [`ELink::on_snapshot`].
     WantSnapshot { copy: u64 },
     /// E, after its commit point: send the stored manifest and N's prekey record (content
@@ -218,6 +192,7 @@ impl core::fmt::Debug for DlOut {
             Self::Frame { link, body } => write!(f, "Frame(link {link}, {} B)", body.len()),
             Self::Event(e) => write!(f, "Event({e:?})"),
             Self::Dial(_) => f.write_str("Dial(<hint>)"),
+            Self::Close(l) => write!(f, "Close(link {l})"),
             Self::WantSnapshot { copy } => write!(f, "WantSnapshot({copy})"),
             Self::Publish { .. } => f.write_str("Publish"),
             Self::Ready(..) => f.write_str("Ready"),
@@ -460,7 +435,13 @@ impl ELink {
 
     /// Whether E holds anything for `CHANNEL_DEVLINK` (a live code or a copy that may resume).
     pub fn listening(&self) -> bool {
-        self.code.is_some() || self.pre.is_some() || self.copies.iter().any(|c| !c.over)
+        self.code.is_some() || self.in_session()
+    }
+
+    /// Whether a session or a copy needs E's LAN endpoint as it is (an unused code does not: the
+    /// next `start` replaces it).
+    pub fn in_session(&self) -> bool {
+        self.pre.is_some() || self.copies.iter().any(|c| !c.over)
     }
 
     /// `LinkDevice`: a new code with E's LAN listener addresses. Refused while a session is past
@@ -1131,8 +1112,9 @@ impl ELink {
 // ------------------------------------------------------------------------------------- N
 
 enum NStage {
-    /// Dialing hint `next - 1`; the next one at `until`.
-    Dialing { next: usize, until: u64 },
+    /// Dialing the hints before `next_hint`; the next one at `until`, or giving up then if there is
+    /// none left.
+    Dialing { until: u64 },
     /// `Hello` sent; no `Offer` by `until` is `CodeExpired`.
     Offer { until: u64 },
     /// `Accept` sent.
@@ -1158,6 +1140,21 @@ pub struct NLink {
     hints: Vec<SocketAddr>,
     stage: NStage,
     link: Option<LinkId>,
+    /// The hint to dial next, when the last one was dialed, and how many links came up.
+    next_hint: usize,
+    dialed_ms: u64,
+    ups: usize,
+    /// Links to other hints that came up while one waits for its `Offer`: the next to try if it
+    /// does not answer, closed once it does.
+    spares: VecDeque<(LinkId, [u8; 32])>,
+    /// A `Hello` went out on some link.
+    asked: bool,
+    /// The node at the other end of `link`, and E's once its `Offer` is the code's. E keeps its
+    /// LAN identity until the link is over (§2.2), so a resume goes to that node only.
+    link_peer: Option<[u8; 32]>,
+    e_node: Option<[u8; 32]>,
+    /// Another link to E's node that is up beside `link`: a resume takes it at once.
+    e_other: Option<LinkId>,
     wires: HashMap<LinkId, Wire>,
     joiner: Option<Joiner>,
     sess: Option<Session>,
@@ -1176,8 +1173,6 @@ pub struct NLink {
     resume: Option<ResumeStart>,
     /// The session whose `resume_secret` a resume uses, kept after a drop until the copy ends.
     sess_for_resume: Option<Session>,
-    /// E's label from its sealed `AccountHello` (to tell E apart in the manifest, `linked_by`).
-    e_label: Vec<u8>,
     /// The resume window is open (since a drop, until a `ResumeOffer`): a further drop while it
     /// is, an unanswered attempt, does not start it again.
     window_open: bool,
@@ -1205,6 +1200,14 @@ impl NLink {
             hints: Vec::new(),
             stage: NStage::Over,
             link: None,
+            next_hint: 1,
+            dialed_ms: now,
+            ups: 0,
+            spares: VecDeque::new(),
+            asked: false,
+            link_peer: None,
+            e_node: None,
+            e_other: None,
             wires: HashMap::new(),
             joiner: None,
             sess: None,
@@ -1221,7 +1224,6 @@ impl NLink {
             conversations: 0,
             resume: None,
             sess_for_resume: None,
-            e_label: Vec::new(),
             window_open: false,
             resume_until: 0,
             redial: None,
@@ -1240,7 +1242,7 @@ impl NLink {
         }
         n.hints = code.hints.iter().map(hint_addr).collect();
         n.code = Some(code);
-        n.stage = NStage::Dialing { next: 1, until: now + HINT_DIAL_MS };
+        n.stage = NStage::Dialing { until: n.next_at(now) };
         if let Some(a) = n.hints.first() {
             out.push(DlOut::Dial(*a));
         }
@@ -1275,6 +1277,7 @@ impl NLink {
         self.joiner = None;
         self.resume = None;
         self.stage = NStage::Over;
+        out.extend(self.spares.drain(..).map(|(l, _)| DlOut::Close(l)));
         out.push(ev(DlEvent::Failed(f)));
     }
 
@@ -1292,41 +1295,88 @@ impl NLink {
         self.fail(Failure::Aborted(reason), out);
     }
 
-    /// A link came up. `dialed`: N opened it itself, over the LAN, as it dials the code's hints. Any
-    /// other link gets nothing. Before an account that keeps the code's proof in `Hello` from a
-    /// device that opened a link to N. After it, when N dials E again to resume, the node also has
-    /// links to others (its relays, its contacts): a `ResumeHello` on one of them would wait there
-    /// for `LINK_TRANSFER_IDLE`.
-    pub fn on_link_up(&mut self, link: LinkId, dialed: bool, now: u64, rng: &mut dyn CryptoRng) -> Vec<DlOut> {
+    /// When the hint after the one just dialed goes, or N gives up if that was the last.
+    fn next_at(&self, now: u64) -> u64 {
+        now + if self.next_hint < self.hints.len() { HINT_STAGGER_MS } else { HINT_DIAL_MS }
+    }
+
+    /// Whether there is another address of the code to try: a link that is up, a hint not dialed
+    /// yet, or a dial that may still succeed.
+    fn another(&self, now: u64) -> bool {
+        !self.spares.is_empty() || self.next_hint < self.hints.len() || (self.ups < self.hints.len() && now < self.dialed_ms + HINT_DIAL_MS)
+    }
+
+    /// The device on `link` is not E, or is silent: on to the next address (at the next tick).
+    fn try_next(&mut self, now: u64) {
+        if let Some(l) = self.link.take() {
+            self.wires.remove(&l);
+        }
+        self.link_peer = None;
+        self.joiner = None;
+        self.stage = NStage::Dialing { until: if self.next_hint < self.hints.len() { now } else { self.dialed_ms + HINT_DIAL_MS } };
+    }
+
+    /// `Hello` on `link`: the first that came up, or the next to try. Each gets a fresh key and
+    /// nonce; E binds its code to the first valid one it sees.
+    fn say_hello(&mut self, link: LinkId, now: u64, rng: &mut dyn CryptoRng, out: &mut Vec<DlOut>) {
+        let Some(code) = self.code.as_ref() else { return };
+        match Joiner::start(code, rng) {
+            Ok((j, hello)) => {
+                self.link = Some(link);
+                self.joiner = Some(j);
+                self.asked = true;
+                self.hello_ms = now;
+                self.last_ms = now;
+                frames(&mut self.wires, link, &hello, out);
+                self.stage = NStage::Offer { until: now + ms(LINK_OFFER_TIMEOUT) };
+            }
+            Err(_) => self.fail(Failure::Aborted(AbortReason::Internal), out),
+        }
+    }
+
+    /// `ResumeHello` on `link`, a link to E's node (§2.7): fresh keys from `resume_secret`.
+    fn say_resume(&mut self, link: LinkId, now: u64, rng: &mut dyn CryptoRng, out: &mut Vec<DlOut>) {
+        let Some(sess) = self.sess_for_resume.as_ref() else { return };
+        if let Ok((start, hello)) = sess.resume(rng) {
+            self.link = Some(link);
+            self.redial = None;
+            self.resume = Some(start);
+            self.last_ms = now;
+            self.wires.insert(link, Wire::default());
+            frames(&mut self.wires, link, &hello, out);
+        }
+    }
+
+    /// A link to the node `peer` came up. `lan`: over the LAN; `dialed`: N opened it itself.
+    ///
+    /// Until E's `Offer`, only a LAN link that N dialed counts: such a link goes to one of the
+    /// code's hints, and `Hello` holds the code's proof, so a device that opened a link to N gets
+    /// nothing. After it, N knows E's node, and nothing goes to any other: once the account is open N
+    /// also has links to others (found on the LAN, its relays), and a `ResumeHello` on one of them
+    /// would wait there for `LINK_TRANSFER_IDLE`. Who opened a link to E's node does not
+    /// matter then: after a drop, E may find N on the LAN and dial it first.
+    pub fn on_link_up(&mut self, link: LinkId, peer: &[u8; 32], lan: bool, dialed: bool, now: u64, rng: &mut dyn CryptoRng) -> Vec<DlOut> {
         let mut out = Vec::new();
-        if !dialed {
+        if !lan {
             return out;
         }
         match self.stage {
-            NStage::Dialing { .. } if self.link.is_none() => {
-                let Some(code) = self.code.as_ref() else { return out };
-                match Joiner::start(code, rng) {
-                    Ok((j, hello)) => {
-                        self.link = Some(link);
-                        self.joiner = Some(j);
-                        self.hello_ms = now;
-                        self.last_ms = now;
-                        frames(&mut self.wires, link, &hello, &mut out);
-                        self.stage = NStage::Offer { until: now + ms(LINK_OFFER_TIMEOUT) };
-                    }
-                    Err(_) => self.fail(Failure::Aborted(AbortReason::Internal), &mut out),
-                }
+            NStage::Dialing { .. } if dialed => {
+                self.ups += 1;
+                self.link_peer = Some(*peer);
+                self.say_hello(link, now, rng, &mut out);
             }
-            NStage::StoredSent | NStage::Copy if self.link.is_none() && self.redial.is_some() => {
-                // a resume (§2.7): fresh keys from resume_secret
-                let Some(sess) = self.sess_for_resume.as_ref() else { return out };
-                if let Ok((start, hello)) = sess.resume(rng) {
-                    self.link = Some(link);
-                    self.redial = None;
-                    self.resume = Some(start);
-                    self.last_ms = now;
-                    self.wires.insert(link, Wire::default());
-                    frames(&mut self.wires, link, &hello, &mut out);
+            NStage::Offer { .. } if dialed => {
+                self.ups += 1;
+                self.spares.push_back((link, *peer));
+            }
+            // a dial of the code's that came up late: before the account, N has no other links
+            NStage::Confirm | NStage::AccountHello | NStage::Answer | NStage::State if dialed => out.push(DlOut::Close(link)),
+            NStage::StoredSent | NStage::Copy if self.e_node.as_ref() == Some(peer) => {
+                if self.link.is_none() && self.redial.is_some() {
+                    self.say_resume(link, now, rng, &mut out);
+                } else {
+                    self.e_other = Some(link);
                 }
             }
             _ => {}
@@ -1416,6 +1466,9 @@ impl NLink {
                 let r = self.joiner.as_mut().map(|j| j.on_offer(ty, &body, rng));
                 match r {
                     Some(Ok(accept)) => {
+                        // the `Offer` opens the code's commitment: this is E, and the others are not
+                        self.e_node = self.link_peer;
+                        out.extend(self.spares.drain(..).map(|(l, _)| DlOut::Close(l)));
                         frames(&mut self.wires, link, &accept, &mut out);
                         self.stage = NStage::Confirm;
                     }
@@ -1470,7 +1523,6 @@ impl NLink {
             }
             (NStage::AccountHello, SealedInner::AccountHello(h)) => {
                 self.stage = NStage::Answer;
-                self.e_label = h.label.clone();
                 out.push(ev(DlEvent::Account { name: padded_text(&h.name), existing_label: padded_text(&h.label), device_count: h.device_count }));
             }
             (NStage::State, SealedInner::StateRecords(recs)) => {
@@ -1517,11 +1569,7 @@ impl NLink {
             return;
         };
         let items = core::mem::take(&mut self.items);
-        let Some(linked_by) = linked_by(&items, &device.device_id, &self.e_label) else {
-            self.abort(AbortReason::BadRecord, out);
-            return;
-        };
-        match Account::create_from_link_pending(&self.dir, vault, auth, rng, now, device, &spk_record, &spk_seed, items, &linked_by) {
+        match Account::create_from_link_pending(&self.dir, vault, auth, rng, now, device, &spk_record, &spk_seed, items) {
             Ok((pending, account)) => {
                 self.account = Some(account.account_id);
                 self.pending = Some(pending);
@@ -1653,12 +1701,20 @@ impl NLink {
     /// `link` went down.
     pub fn on_link_down(&mut self, link: LinkId, now: u64) -> Vec<DlOut> {
         let mut out = Vec::new();
+        self.spares.retain(|(l, _)| *l != link);
+        if self.e_other == Some(link) {
+            self.e_other = None;
+        }
         if self.link != Some(link) {
             return out;
         }
         self.link = None;
         self.wires.remove(&link);
-        self.drop_to_resume(now, &mut out);
+        if matches!(self.stage, NStage::Offer { .. }) && self.another(now) {
+            self.try_next(now);
+        } else {
+            self.drop_to_resume(now, &mut out);
+        }
         out
     }
 
@@ -1675,7 +1731,7 @@ impl NLink {
                     self.window_open = true;
                     self.resume_until = now + ms(HISTORY_RESUME);
                 }
-                self.redial = Some((1, now + HINT_DIAL_MS));
+                self.redial = Some((1, self.redial_at(1, now)));
                 if let Some(a) = self.hints.first() {
                     out.push(DlOut::Dial(*a));
                 }
@@ -1685,9 +1741,16 @@ impl NLink {
         }
     }
 
+    /// When a resume dials again after `n` dials: the hints one after the other, as at the start,
+    /// then the round again.
+    fn redial_at(&self, n: usize, now: u64) -> u64 {
+        now + if n.is_multiple_of(self.hints.len().max(1)) { HINT_DIAL_MS } else { HINT_STAGGER_MS }
+    }
+
     /// Timers.
-    pub fn tick(&mut self, now: u64) -> Vec<DlOut> {
+    pub fn tick(&mut self, now: u64, rng: &mut dyn CryptoRng) -> Vec<DlOut> {
         let mut out = Vec::new();
+        clamp_base(&mut self.dialed_ms, now);
         clamp_base(&mut self.hello_ms, now);
         clamp_base(&mut self.last_ms, now);
         clamp_deadline(&mut self.resume_until, now, ms(HISTORY_RESUME));
@@ -1695,22 +1758,35 @@ impl NLink {
             clamp_deadline(until, now, HINT_DIAL_MS);
         }
         match &mut self.stage {
-            NStage::Dialing { until, .. } => clamp_deadline(until, now, HINT_DIAL_MS),
+            NStage::Dialing { until } => clamp_deadline(until, now, HINT_DIAL_MS),
             NStage::Offer { until } => clamp_deadline(until, now, ms(LINK_OFFER_TIMEOUT)),
             _ => {}
         }
         match self.stage {
-            NStage::Dialing { next, until } if now >= until => {
-                if let Some(a) = self.hints.get(next) {
-                    out.push(DlOut::Dial(*a));
-                    self.stage = NStage::Dialing { next: next + 1, until: now + HINT_DIAL_MS };
-                } else {
-                    self.fail(Failure::Unreachable, &mut out);
+            NStage::Dialing { until } => {
+                if let Some((l, peer)) = self.spares.pop_front() {
+                    self.link_peer = Some(peer);
+                    self.say_hello(l, now, rng, &mut out);
+                } else if now >= until {
+                    if let Some(a) = self.hints.get(self.next_hint) {
+                        out.push(DlOut::Dial(*a));
+                        self.next_hint += 1;
+                        self.dialed_ms = now;
+                        self.stage = NStage::Dialing { until: self.next_at(now) };
+                    } else {
+                        // some device answered the link, but none the code
+                        self.fail(if self.asked { Failure::CodeExpired } else { Failure::Unreachable }, &mut out);
+                    }
                 }
             }
-            NStage::Offer { until } if now >= until => {
-                self.sess = None;
-                self.fail(Failure::CodeExpired, &mut out);
+            NStage::Offer { until } => {
+                if now >= self.hello_ms + HINT_DIAL_MS && self.another(now) {
+                    out.extend(self.link.map(DlOut::Close));
+                    self.try_next(now);
+                } else if now >= until {
+                    self.sess = None;
+                    self.fail(Failure::CodeExpired, &mut out);
+                }
             }
             NStage::Confirm | NStage::AccountHello | NStage::Answer if now >= self.hello_ms + ms(LINK_CONFIRM_TIMEOUT) => self.abort(AbortReason::Timeout, &mut out),
             NStage::State if now >= self.last_ms + ms(LINK_TRANSFER_IDLE) => self.abort(AbortReason::Timeout, &mut out),
@@ -1732,6 +1808,8 @@ impl NLink {
                             self.sess_for_resume = None;
                             self.fail(Failure::NotConfirmed, &mut out);
                         }
+                    } else if let Some(l) = self.e_other.take() {
+                        self.say_resume(l, now, rng, &mut out);
                     } else if let Some((next, until)) = self.redial
                         && now >= until
                     {
@@ -1739,7 +1817,7 @@ impl NLink {
                         if let Some(a) = self.hints.get(i) {
                             out.push(DlOut::Dial(*a));
                         }
-                        self.redial = Some((next + 1, now + HINT_DIAL_MS));
+                        self.redial = Some((next + 1, self.redial_at(next + 1, now)));
                     }
                 }
             }

@@ -87,6 +87,10 @@ pub enum Event {
     /// object's, so the node can order two objects for one key that arrive out of order (step 6d).
     /// Not a transcript record.
     Control { account: [u8; 32], device: [u8; 16], ctype: u8, sent_ms: u64, payload: ControlPayload },
+    /// M5a §4.1: messages `ids` of contact `conv`'s conversation were read on own device `device`
+    /// (the session's own peer device) at `at_ms`, told to own devices only. Never in the graph.
+    /// Not a transcript record.
+    OwnRead { device: [u8; 16], conv: [u8; 32], at_ms: u64, ids: Vec<[u8; 8]> },
     /// M5a §4.5 rule A: a `HAVE_IDS` or `GAP_REQUEST` from own device `device` (the session's
     /// own peer device) about contact `conv`'s conversation. Never in the graph. Not a transcript
     /// record.
@@ -760,6 +764,17 @@ impl Device {
         self.send_parsed(&me, c, Some(*device), now_ms, rng)
     }
 
+    /// M5a §4.5: one of the account's identity objects (`MANIFEST`, `PREKEY`, `ADDRESS_KEY_SET`)
+    /// to device `device` of `to_account` only, which had no session when the others got it.
+    /// Anything else is refused (`WrongConversation`); a device not known gets nothing.
+    pub fn send_identity_to(&mut self, to_account: &[u8; 32], device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        if !matches!(c.ctype, ctype::MANIFEST | ctype::PREKEY | ctype::ADDRESS_KEY_SET) {
+            return Err(SessionError::WrongConversation);
+        }
+        Content::parse(c)?;
+        self.send_parsed(to_account, c, Some(*device), now_ms, rng)
+    }
+
     /// Tests only: `send_content` without its `Content::parse` check, to put an object a sender
     /// refuses on the wire and test the receiver's checks.
     #[cfg(feature = "testkit")]
@@ -794,7 +809,8 @@ impl Device {
             .known
             .iter()
             .filter(|k| (&k.account == to_account || (k.account == me && !(control && !own_conv))) && k.device_id != self.device_id)
-            .filter(|k| only.is_none_or(|d| d == k.device_id))
+            // one device only: of the account it is sent to, since a contact can list any device id
+            .filter(|k| only.is_none_or(|d| d == k.device_id && &k.account == to_account))
             .map(|k| (k.account, k.device_id))
             .collect();
         recips.sort();
@@ -930,6 +946,44 @@ impl Device {
         let dm_for = |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: None, orig_device: None, forward: false, body };
         let mut ev = Vec::new();
         self.send_dms(&recips, content, &dm_for, now_ms, rng, &mut ev)?;
+        Ok(ev)
+    }
+
+    /// M5a §4.5: an own message of contact `conv_peer`'s conversation to own device `device`, which
+    /// had no session when it was sent: the copy it would have got then (`self_sync`, with
+    /// `conv_peer`, and no claim of another sender), so its id is the same. Only a message that
+    /// this device sent and the graph holds as given, and only to a current own other device.
+    pub fn copy_to_own(&mut self, device: &[u8; 16], conv_peer: &[u8; 32], content: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let (me, peer) = (self.account, *conv_peer);
+        let id = message_id(&me, &self.device_id, content);
+        let held = self.graphs.get(conv_peer).and_then(|g| g.nodes.get(&id)).is_some_and(|n| n.sender_account == me && n.sender_device == self.device_id && n.content == content);
+        if peer == me || !held || *device == self.device_id || !self.known.iter().any(|k| k.account == me && &k.device_id == device) {
+            return Err(SessionError::WrongConversation);
+        }
+        let dm_for = move |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: Some(peer), orig_device: None, forward: false, body };
+        let mut ev = Vec::new();
+        self.send_dms(&[(me, *device)], content, &dm_for, now_ms, rng, &mut ev)?;
+        Ok(ev)
+    }
+
+    /// M5a §4.1: a `READ` about contact `conv_peer`'s conversation for own other devices only (all
+    /// of them, or `only` one): what was read here while read receipts are off. It has **no
+    /// parents** and enters no graph, here or there: a later message would name it as a parent, and
+    /// the contact would see that something was kept from it. With receipts on, `READ` goes to
+    /// everyone by `send_content`, and always has parents, since what was read is in the graph.
+    pub fn send_own_read(&mut self, conv_peer: &[u8; 32], c: &ContentObject, only: Option<[u8; 16]>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let (me, peer) = (self.account, *conv_peer);
+        if c.ctype != ctype::READ || !c.parents.is_empty() || peer == me {
+            return Err(SessionError::WrongConversation);
+        }
+        Content::parse(c)?;
+        let mut recips: Vec<([u8; 32], [u8; 16])> =
+            self.known.iter().filter(|k| k.account == me && k.device_id != self.device_id && only.is_none_or(|d| d == k.device_id)).map(|k| (k.account, k.device_id)).collect();
+        recips.sort();
+        recips.dedup();
+        let dm_for = move |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: Some(peer), orig_device: None, forward: false, body };
+        let mut ev = Vec::new();
+        self.send_dms(&recips, &c.encode()?, &dm_for, now_ms, rng, &mut ev)?;
         Ok(ev)
     }
 
@@ -1342,6 +1396,15 @@ impl Device {
             return;
         }
         if obj.ctype == ctype::HAVE_IDS {
+            return;
+        }
+        // M5a §4.1: what an own device read, for own devices only (`send_own_read`): the one
+        // object kept out of the graph by its shape, so the test is as narrow as it can be. A
+        // contact's `READ` is a message like any other, whatever its parents
+        if own_sender && !own_conv && from_peer && !forwarded && obj.ctype == ctype::READ && obj.parents.is_empty() {
+            if let Ok(Content::Read(ids)) = Content::parse(&obj) {
+                ev.push(Event::OwnRead { device: sender_device, conv, at_ms: obj.sent_ms, ids });
+            }
             return;
         }
         if is_control(obj.ctype) {

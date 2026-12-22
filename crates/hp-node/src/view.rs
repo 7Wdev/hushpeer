@@ -205,6 +205,7 @@ pub fn arrive(tx: &Transaction<'_>, a: &Arrival<'_>) -> Result<Vec<Effect>, Stor
             }
             fx.push(Effect::New { conv: a.conv, id: a.id, own });
             fx.extend(apply_held(tx, &a.conv, &a.id)?);
+            fx.extend(apply_kept_receipts(tx, &a.conv, &a.own_account, &a.id, a.read_receipts, a.now_ms)?);
         }
         Content::Edit { target, text } => {
             tx.execute("UPDATE message SET edit_of = ?1 WHERE conv_id = ?2 AND message_id = ?3", params![&target[..], &a.conv[..], &a.id[..]])?;
@@ -247,6 +248,7 @@ pub fn arrive(tx: &Transaction<'_>, a: &Arrival<'_>) -> Result<Vec<Effect>, Stor
                     params![&a.conv[..], &target[..], &a.sender[..], emoji, if add { 1 } else { 2 }, a.graph_pos],
                 )?;
                 fx.push(Effect::Changed { conv: a.conv, id: target });
+                fx.extend(shown_for(tx, &a.conv, &target)?.into_iter().map(|id| Effect::Changed { conv: a.conv, id }));
             }
         }
         Content::Delivered(ids) | Content::Read(ids) if !own => {
@@ -256,11 +258,196 @@ pub fn arrive(tx: &Transaction<'_>, a: &Arrival<'_>) -> Result<Vec<Effect>, Stor
                 return Ok(fx);
             }
             fx.extend(apply_receipts(tx, &a.conv, &a.own_account, &ids, read)?);
+            for id in &ids {
+                keep_receipt(tx, &a.conv, id, if read { KEPT_READ } else { KEPT_DELIVERED }, a.now_ms)?;
+            }
         }
+        // §4.1: an own device read them, with receipts on; applied also when they are off here
+        Content::Read(ids) => fx.extend(read_elsewhere(tx, &a.conv, &a.own_account, &ids, obj.sent_ms, a.now_ms)?),
         Content::Disappearing { seconds } => {
             tx.execute("UPDATE conversation SET disappearing_s = ?1 WHERE conv_id = ?2", params![if seconds == 0 { None } else { Some(i64::from(seconds)) }, &a.conv[..]])?;
         }
         _ => {}
+    }
+    Ok(fx)
+}
+
+/// `pending_receipt.kind`: the contact's receipts, and what an own other device read.
+const KEPT_DELIVERED: i64 = 2;
+const KEPT_READ: i64 = 3;
+const KEPT_OWN_READ: i64 = 4;
+
+/// Keeps a receipt whose message `id` is not here yet (`pending_receipt`), at most
+/// `PENDING_EDITS_MAX` per conversation, the contact's and own devices' counted apart: a contact can
+/// fill its own share with ids that never come, not theirs. Nothing is kept for a message that is
+/// here.
+fn keep_receipt(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8], kind: i64, at_ms: u64) -> Result<(), StoreError> {
+    if row(tx, conv, id)?.is_some() {
+        return Ok(());
+    }
+    let n: i64 = tx.query_row("SELECT count(*) FROM pending_receipt WHERE conv_id = ?1 AND (kind = 4) = (?2 = 4)", params![&conv[..], kind], |r| r.get(0))?;
+    if n < i64::from(hp_wire::consts::PENDING_EDITS_MAX) {
+        tx.execute("INSERT OR IGNORE INTO pending_receipt (conv_id, target, kind, at_ms) VALUES (?1, ?2, ?3, ?4)", params![&conv[..], &id[..], kind, at_ms as i64])?;
+    }
+    Ok(())
+}
+
+/// The receipts kept for message `id`, which has just come (live, or with a history copy), are
+/// applied and dropped. A contact's `READ` counts only with read receipts on, as a live one.
+pub fn apply_kept_receipts(tx: &Transaction<'_>, conv: &[u8; 16], own: &[u8; 32], id: &[u8; 8], read_receipts: bool, now_ms: u64) -> Result<Vec<Effect>, StoreError> {
+    let kept: Vec<(i64, i64)> = {
+        let mut st = tx.prepare("SELECT kind, at_ms FROM pending_receipt WHERE conv_id = ?1 AND target = ?2 ORDER BY kind")?;
+        st.query_map(params![&conv[..], &id[..]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+    };
+    let mut fx = Vec::new();
+    if kept.is_empty() {
+        return Ok(fx);
+    }
+    tx.execute("DELETE FROM pending_receipt WHERE conv_id = ?1 AND target = ?2", params![&conv[..], &id[..]])?;
+    for (kind, at) in kept {
+        match kind {
+            KEPT_OWN_READ => fx.extend(read_elsewhere(tx, conv, own, &[*id], at.max(0) as u64, now_ms)?),
+            KEPT_READ if !read_receipts => {}
+            _ => fx.extend(apply_receipts(tx, conv, own, &[*id], kind == KEPT_READ)?),
+        }
+    }
+    Ok(fx)
+}
+
+/// The contact's message `id` is read at `at`, here or on an own other device: whether it was
+/// unread until now. If it was sent under a timer, it expires that long after the reading (HLD §6.5).
+/// The timer is the one it was sent under, whatever the conversation's is by now.
+pub fn read_message(tx: &Transaction<'_>, conv: &[u8; 16], own: &[u8; 32], id: &[u8; 8], at: i64) -> Result<bool, StoreError> {
+    let n = tx.execute(
+        "UPDATE message SET read_ms = ?1 WHERE conv_id = ?2 AND message_id = ?3 AND sender_account_id != ?4 AND read_ms IS NULL AND content_type IN (1, 2, 11)",
+        params![at, &conv[..], &id[..], &own[..]],
+    )?;
+    if n == 0 {
+        return Ok(false);
+    }
+    let seconds = seconds_for(tx, conv, id)?;
+    if seconds > 0 {
+        tx.execute("UPDATE message SET expires_ms = ?1 + ?2 * 1000 WHERE conv_id = ?3 AND message_id = ?4 AND expires_ms IS NULL", params![at, seconds, &conv[..], &id[..]])?;
+    }
+    Ok(true)
+}
+
+/// §4.1: an own other device read the contact's messages `ids` at `at_ms`. They are read here too, at
+/// that time (never later than now), so this device reports none of them, and one that disappears
+/// counts from then. One that is not here yet is kept for (`pending_receipt`).
+pub fn read_elsewhere(tx: &Transaction<'_>, conv: &[u8; 16], own: &[u8; 32], ids: &[[u8; 8]], at_ms: u64, now_ms: u64) -> Result<Vec<Effect>, StoreError> {
+    let at = at_ms.min(now_ms) as i64;
+    let mut fx = Vec::new();
+    for id in ids {
+        if read_message(tx, conv, own, id, at)? {
+            fx.push(Effect::Changed { conv: *conv, id: *id });
+        } else {
+            keep_receipt(tx, conv, id, KEPT_OWN_READ, at as u64)?;
+        }
+    }
+    Ok(fx)
+}
+
+/// The timer that message `id` was sent under: the last one before it in the graph's order that is
+/// an ancestor of it, or that is not later by `sent_ms` when the graph does not say. Its id and
+/// seconds (0: turned off). `None`: no timer here covers it.
+fn timer_of(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8]) -> Result<Option<([u8; 8], i64)>, StoreError> {
+    let (pos, sent): (i64, i64) = tx.query_row("SELECT graph_pos, sent_ms FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &id[..]], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    // `message_timer`, the index of these rows alone
+    let mut st = tx.prepare("SELECT message_id, sent_ms, body FROM message WHERE conv_id = ?1 AND content_type = 8 AND graph_pos < ?2 ORDER BY graph_pos DESC")?;
+    let mut rows = st.query(params![&conv[..], pos])?;
+    while let Some(r) = rows.next()? {
+        let (t, tsent, body): (Vec<u8>, i64, Vec<u8>) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let Ok(t) = <[u8; 8]>::try_from(t.as_slice()) else { continue };
+        let Some(Ok(Content::Disappearing { seconds })) = ContentObject::decode(&body).ok().map(|o| Content::parse(&o)) else { continue };
+        if sent >= tsent || descends(tx, conv, id, &t)? {
+            return Ok(Some((t, i64::from(seconds))));
+        }
+    }
+    Ok(None)
+}
+
+/// After how many seconds message `id` disappears (0: never): by the timer it was sent under. When
+/// no timer's message here covers it, by the one the conversation had when this store was linked
+/// or restored (`conversation.timer_base_s`), whose message may not have come with it.
+fn seconds_for(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8]) -> Result<i64, StoreError> {
+    if let Some((_, s)) = timer_of(tx, conv, id)? {
+        return Ok(s);
+    }
+    Ok(tx.query_row("SELECT timer_base_s FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get::<_, Option<i64>>(0)).optional()?.flatten().unwrap_or(0))
+}
+
+/// How far back a message's ancestry is searched for a timer.
+const TIMER_ANCESTRY_MAX: usize = 512;
+
+/// Whether message `id` descends from message `anc` in the stored graph.
+fn descends(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8], anc: &[u8; 8]) -> Result<bool, StoreError> {
+    let mut st = tx.prepare("SELECT parent_id FROM message_parent WHERE conv_id = ?1 AND message_id = ?2")?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut todo = vec![id.to_vec()];
+    while let Some(m) = todo.pop() {
+        for p in st.query_map(params![&conv[..], &m], |r| r.get::<_, Vec<u8>>(0))?.collect::<Result<Vec<_>, _>>()? {
+            if p[..] == anc[..] {
+                return Ok(true);
+            }
+            if seen.len() < TIMER_ANCESTRY_MAX && seen.insert(p.clone()) {
+                todo.push(p);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// After the arrivals of a commit are in and the graph's positions are written: what depends on the
+/// order that messages were sent in, not the one they came in (HLD §6.5, M5a §4.1).
+/// - **A message that an own other device wrote** has left that device, or it would not be here: it
+///   starts as Carried, not Queued, and the contact's receipts move it on. Its expiry is that of
+///   the timer it was sent under, as on the device that wrote it.
+/// - **A `DISAPPEARING` that comes late:** the conversation's timer is that of the last one in the
+///   order, so an older one does not undo a newer. Each message that was sent under the late one
+///   and has no expiry gets it: a contact's that was read, here or on an own other device, from the
+///   reading; an own other device's, from sending. If that is over, the next expiry pass takes
+///   it. An expiry that is set is never moved.
+pub fn settle(tx: &Transaction<'_>, a: &Arrival<'_>, own_device: &[u8; 16]) -> Result<Vec<Effect>, StoreError> {
+    let mut fx = Vec::new();
+    let Ok(obj) = ContentObject::decode(a.content) else { return Ok(fx) };
+    if a.sender == a.own_account {
+        let elsewhere = tx.execute(
+            "UPDATE message SET delivery = max(delivery, 1) WHERE conv_id = ?1 AND message_id = ?2 AND sender_device_id != ?3",
+            params![&a.conv[..], &a.id[..], &own_device[..]],
+        )? > 0;
+        if elsewhere && is_shown(obj.ctype) {
+            let s = seconds_for(tx, &a.conv, &a.id)?;
+            tx.execute(
+                "UPDATE message SET expires_ms = CASE WHEN ?1 > 0 THEN sent_ms + ?1 * 1000 END WHERE conv_id = ?2 AND message_id = ?3 AND deleted = 0",
+                params![s, &a.conv[..], &a.id[..]],
+            )?;
+        }
+    }
+    let Ok(Content::Disappearing { seconds }) = Content::parse(&obj) else { return Ok(fx) };
+    let last: Option<Vec<u8>> = tx.query_row("SELECT body FROM message WHERE conv_id = ?1 AND content_type = 8 ORDER BY graph_pos DESC LIMIT 1", [&a.conv[..]], |r| r.get(0)).optional()?;
+    if let Some(Ok(Content::Disappearing { seconds })) = last.and_then(|b| ContentObject::decode(&b).ok()).map(|o| Content::parse(&o)) {
+        tx.execute("UPDATE conversation SET disappearing_s = ?1 WHERE conv_id = ?2", params![(seconds > 0).then_some(i64::from(seconds)), &a.conv[..]])?;
+    }
+    if seconds == 0 {
+        return Ok(fx);
+    }
+    // what comes after it in the order and has no expiry
+    let after: Vec<Vec<u8>> = {
+        let mut st = tx.prepare(
+            "SELECT m.message_id FROM message m JOIN message t ON t.conv_id = m.conv_id AND t.message_id = ?2              WHERE m.conv_id = ?1 AND m.graph_pos > t.graph_pos AND m.expires_ms IS NULL AND m.deleted = 0 AND m.content_type IN (1, 2, 11)              AND CASE WHEN m.sender_account_id = ?3 THEN m.sender_device_id != ?4 ELSE m.read_ms IS NOT NULL END",
+        )?;
+        st.query_map(params![&a.conv[..], &a.id[..], &a.own_account[..], &own_device[..]], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+    for id in after {
+        let Ok(id) = <[u8; 8]>::try_from(id.as_slice()) else { continue };
+        if timer_of(tx, &a.conv, &id)?.is_some_and(|(t, _)| t == a.id) {
+            tx.execute(
+                "UPDATE message SET expires_ms = CASE WHEN sender_account_id = ?1 THEN sent_ms ELSE read_ms END + ?2 WHERE conv_id = ?3 AND message_id = ?4",
+                params![&a.own_account[..], i64::from(seconds) * 1000, &a.conv[..], &id[..]],
+            )?;
+            fx.push(Effect::Changed { conv: a.conv, id });
+        }
     }
     Ok(fx)
 }
@@ -463,7 +650,8 @@ pub fn expire(tx: &Transaction<'_>, now_ms: u64) -> Result<Vec<Effect>, StoreErr
         let Ok(orig) = ContentObject::decode(&body) else { continue };
         let Some(marker) = deleted_body(&orig, &id) else { continue };
         tx.execute("UPDATE message SET body = ?1, deleted = 2 WHERE conv_id = ?2 AND message_id = ?3", params![marker, &c, &i])?;
-        tx.execute("DELETE FROM reaction WHERE conv_id = ?1 AND target = ?2", params![&c, &i])?;
+        // (of an edit shown in a message's place: those of the message)
+        tx.execute("DELETE FROM reaction WHERE conv_id = ?1 AND target IN (?2, (SELECT stand_in_for FROM message WHERE conv_id = ?1 AND message_id = ?2))", params![&c, &i])?;
         // B8: an edit shown in its target's place keeps its text nowhere once it expires
         tx.execute("DELETE FROM pending_edit WHERE conv_id = ?1 AND message_id = ?2", params![&c, &i])?;
         fx.push(Effect::Body { conv, id });
@@ -473,17 +661,33 @@ pub fn expire(tx: &Transaction<'_>, now_ms: u64) -> Result<Vec<Effect>, StoreErr
     Ok(fx)
 }
 
+/// The message that a command on the shown message `id` is about: `id` itself, or, for an edit
+/// shown in the place of a message this device lacks, that message. The other devices hold the
+/// message, and show nothing under the edit's id.
+pub fn real_target(conn: &hp_store::sql::Connection, conv: &[u8; 16], id: &[u8; 8]) -> Result<[u8; 8], StoreError> {
+    let t: Option<Option<Vec<u8>>> = conn.query_row("SELECT stand_in_for FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &id[..]], |r| r.get(0)).optional()?;
+    Ok(t.flatten().and_then(|v| v.as_slice().try_into().ok()).unwrap_or(*id))
+}
+
+/// The edits shown in the place of message `target`, which this device lacks, the last one last.
+pub fn shown_for(conn: &hp_store::sql::Connection, conv: &[u8; 16], target: &[u8; 8]) -> Result<Vec<[u8; 8]>, StoreError> {
+    let mut st = conn.prepare("SELECT message_id FROM message WHERE conv_id = ?1 AND stand_in_for = ?2 ORDER BY graph_pos, rowid")?;
+    let it = st.query_map(params![&conv[..], &target[..]], |r| r.get::<_, Vec<u8>>(0))?;
+    Ok(it.collect::<Result<Vec<_>, _>>()?.into_iter().filter_map(|v| v.as_slice().try_into().ok()).collect())
+}
+
 /// Renders one row (`None` if it is not a shown message).
 pub fn item(conn: &hp_store::sql::Connection, conv: &[u8; 16], id: &[u8; 8], own: &[u8; 32]) -> Result<Option<MessageItem>, StoreError> {
-    type R = (Vec<u8>, i64, i64, Vec<u8>, i64, i64, Option<i64>, bool);
+    type R = (Vec<u8>, i64, i64, Vec<u8>, i64, i64, Option<i64>, Option<Vec<u8>>);
     let r: Option<R> = conn
         .query_row(
-            "SELECT sender_account_id, sent_ms, content_type, body, edited, deleted, expires_ms, stand_in_for IS NOT NULL FROM message WHERE conv_id = ?1 AND message_id = ?2",
+            "SELECT sender_account_id, sent_ms, content_type, body, edited, deleted, expires_ms, stand_in_for FROM message WHERE conv_id = ?1 AND message_id = ?2",
             params![&conv[..], &id[..]],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )
         .optional()?;
-    let Some((sender, sent_ms, ct, body, edited, deleted, expires, stand_in)) = r else { return Ok(None) };
+    let Some((sender, sent_ms, ct, body, edited, deleted, expires, in_place_of)) = r else { return Ok(None) };
+    let stand_in = in_place_of.is_some();
     // B8: an edit shown in place of a message this device lacks is shown as that message, edited
     if !is_shown(ct as u8) && !stand_in {
         return Ok(None);
@@ -515,7 +719,9 @@ pub fn item(conn: &hp_store::sql::Connection, conv: &[u8; 16], id: &[u8; 8], own
             Ok(Content::Text(t)) => item.text = t,
             Ok(Content::Reply { target, excerpt, text }) => {
                 item.text = text;
-                item.reply_to = Some((MessageId(target), excerpt));
+                // of a message this device lacks: to the edit shown in its place, if there is one
+                let to = shown_for(conn, conv, &target)?.pop();
+                item.reply_to = Some((MessageId(to.unwrap_or(target)), excerpt));
             }
             Ok(Content::TextPreview { text, url, title, description }) => {
                 item.text = text;
@@ -526,7 +732,9 @@ pub fn item(conn: &hp_store::sql::Connection, conv: &[u8; 16], id: &[u8; 8], own
         }
     }
     let mut st = conn.prepare("SELECT emoji, account FROM reaction WHERE conv_id = ?1 AND target = ?2 AND op = 1 ORDER BY emoji")?;
-    let it = st.query_map(params![&conv[..], &id[..]], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+    // B8: those of the message, for an edit shown in its place
+    let of = in_place_of.unwrap_or_else(|| id.to_vec());
+    let it = st.query_map(params![&conv[..], &of], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
     for x in it {
         let (e, acc) = x?;
         let mine = acc == own[..];
@@ -649,6 +857,333 @@ mod tests {
         let mut p = [target; 8].to_vec();
         p.extend_from_slice(text.as_bytes());
         p
+    }
+
+    fn timer(at: u64, seconds: u32) -> Vec<u8> {
+        obj(ctype::DISAPPEARING, at, seconds.to_be_bytes().to_vec())
+    }
+
+    /// Message `id` arrives at position `pos`, a descendant of `parents`, and the commit settles
+    /// it, on the device `this` (`insert` writes the sender's device as zeros).
+    fn arrive_in_graph(d: &mut Db, id: u8, sender: [u8; 32], body: Vec<u8>, pos: i64, parents: &[u8], this: &[u8; 16]) -> Vec<Effect> {
+        let mut fx = arrive_msg(d, id, sender, body.clone(), pos);
+        for p in parents {
+            d.store.conn().execute("INSERT INTO message_parent (conv_id, message_id, parent_id) VALUES (?1, ?2, ?3)", params![&CONV[..], &[id; 8][..], &[*p; 8][..]]).unwrap();
+        }
+        let a = Arrival { conv: CONV, id: [id; 8], sender, own_account: ALICE, content: &body, graph_pos: pos, now_ms: T0, read_receipts: true };
+        d.store.transaction(|tx, _| { fx.extend(settle(tx, &a, this)?); Ok(()) }).unwrap();
+        fx
+    }
+
+    fn read_at(d: &mut Db, id: u8, at: u64) {
+        d.store.transaction(|tx, _| read_elsewhere(tx, &CONV, &ALICE, &[[id; 8]], at, at).map(|_| ())).unwrap();
+    }
+
+    fn set_timer(d: &Db) -> Option<i64> {
+        d.store.conn().query_row("SELECT disappearing_s FROM conversation", [], |r| r.get(0)).unwrap()
+    }
+
+    const THIS: [u8; 16] = [7; 16];
+    const HOUR: i64 = 3_600_000;
+
+    /// A timer, the contact's or an own device's, that comes after messages it covers. Those sent
+    /// under it and read get their expiry from the reading, an own other device's from sending; not
+    /// one written before the timer, one not read yet, one that has an expiry, or one that this
+    /// device sent.
+    #[test]
+    fn a_late_timer_covers_what_was_sent_under_it() {
+        for sender in [BOB, ALICE] {
+            let mut d = db(if sender == BOB { "late-theirs" } else { "late-ours" });
+            arrive_in_graph(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"before".to_vec()), 10, &[], &THIS);
+            arrive_in_graph(&mut d, 2, BOB, obj(ctype::TEXT, T0 + 2_000, b"read".to_vec()), 20, &[], &THIS);
+            arrive_in_graph(&mut d, 3, BOB, obj(ctype::TEXT, T0 + 3_000, b"unread".to_vec()), 30, &[], &THIS);
+            arrive_in_graph(&mut d, 4, BOB, obj(ctype::TEXT, T0 + 4_000, b"has one".to_vec()), 40, &[], &THIS);
+            arrive_in_graph(&mut d, 5, ALICE, obj(ctype::TEXT, T0 + 5_000, b"the other device's".to_vec()), 50, &[], &THIS);
+            arrive_in_graph(&mut d, 6, ALICE, obj(ctype::TEXT, T0 + 6_000, b"this device's".to_vec()), 60, &[], &THIS);
+            d.store.conn().execute("UPDATE message SET sender_device_id = ?1 WHERE message_id = ?2", params![&THIS[..], &[6u8; 8][..]]).unwrap();
+            for id in [1, 2, 4] {
+                read_at(&mut d, id, T0 + 10_000);
+            }
+            d.store.conn().execute("UPDATE message SET expires_ms = 5 WHERE message_id = ?1", [&[4u8; 8][..]]).unwrap();
+            let fx = arrive_in_graph(&mut d, 9, sender, timer(T0 + 1_000, 3_600), 15, &[1], &THIS);
+            let got: Vec<Option<i64>> = (1..=6).map(|id| times(&d, id).1).collect();
+            let t0 = T0 as i64;
+            assert_eq!(got, vec![None, Some(t0 + 10_000 + HOUR), None, Some(5), Some(t0 + 5_000 + HOUR), None]);
+            let told: Vec<u8> = fx.iter().filter_map(|f| if let Effect::Changed { id, .. } = f { Some(id[0]) } else { None }).collect();
+            assert_eq!(told, vec![2, 5], "the app is told of those two only");
+            assert_eq!(set_timer(&d), Some(3_600));
+        }
+    }
+
+    /// Which timer covers a contact's message does not depend on the order things arrive in, nor on
+    /// when it is read: every order of a message, a timer turned on, a message, the timer turned off
+    /// and a message, read as each comes or at the end. One exception, since an expiry that is set
+    /// is never moved: a message read while the "off" before it has not come keeps the expiry of the
+    /// "on", and goes sooner than it had to.
+    #[test]
+    fn the_timer_a_message_was_sent_under_decides_in_every_order() {
+        // (id, body, position, parents): 1 before, 8 on, 2 under it, 9 off, 3 after it
+        let all = || -> Vec<(u8, Vec<u8>, i64, Vec<u8>)> {
+            vec![
+                (1, obj(ctype::TEXT, T0, b"before".to_vec()), 10, vec![]),
+                (8, timer(T0 + 1_000, 3_600), 20, vec![1]),
+                (2, obj(ctype::TEXT, T0 + 2_000, b"under it".to_vec()), 30, vec![8]),
+                (9, timer(T0 + 3_000, 0), 40, vec![2]),
+                (3, obj(ctype::TEXT, T0 + 4_000, b"after".to_vec()), 50, vec![9]),
+            ]
+        };
+        let mut orders: Vec<Vec<usize>> = vec![vec![]];
+        for k in 0..5 {
+            orders = orders.into_iter().flat_map(|o| (0..=k).map(move |at| { let mut o = o.clone(); o.insert(at, k); o })).collect();
+        }
+        assert_eq!(orders.len(), 120);
+        let read = T0 + 10_000;
+        for (n, order) in orders.iter().enumerate() {
+            // read as soon as each is there, or all at the end
+            for at_once in [true, false] {
+                let mut d = db(&format!("orders-{n}-{at_once}"));
+                for k in order {
+                    let (id, body, pos, parents) = all().swap_remove(*k);
+                    arrive_in_graph(&mut d, id, BOB, body, pos, &parents, &THIS);
+                    if at_once && id < 8 {
+                        read_at(&mut d, id, read);
+                    }
+                }
+                for id in [1, 2, 3] {
+                    read_at(&mut d, id, read);
+                }
+                let at = |id: u8| order.iter().position(|k| all()[*k].0 == id).unwrap();
+                let off_was_missing = at_once && at(9) > at(3).max(at(8));
+                let hour = Some(read as i64 + HOUR);
+                assert_eq!([1, 2, 3].map(|id| times(&d, id).1), [None, hour, hour.filter(|_| off_was_missing)], "{order:?}, read at once: {at_once}");
+            }
+        }
+    }
+
+    /// A conversation whose timer is known, but not the message that set it (a store that was
+    /// linked without the history, or restored): the timer it had then covers what is read, not the
+    /// one it has now. Without either, nothing expires.
+    #[test]
+    fn a_timer_without_its_message_covers_what_is_read() {
+        let mut d = db("timer-bare");
+        d.store.conn().execute("UPDATE conversation SET disappearing_s = 60, timer_base_s = 3600", []).unwrap();
+        arrive_in_graph(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"a".to_vec()), 10, &[], &THIS);
+        arrive_in_graph(&mut d, 3, ALICE, obj(ctype::TEXT, T0 + 5, b"ours".to_vec()), 11, &[], &THIS);
+        assert_eq!(times(&d, 3).1, Some(T0 as i64 + 5 + HOUR), "an own message from another own device, from sending");
+        read_at(&mut d, 1, T0 + 100);
+        assert_eq!(times(&d, 1).1, Some(T0 as i64 + 100 + HOUR));
+        // one that has an expiry before it is read keeps it
+        arrive_in_graph(&mut d, 2, BOB, obj(ctype::TEXT, T0 + 1, b"b".to_vec()), 20, &[], &THIS);
+        d.store.conn().execute("UPDATE message SET expires_ms = 5 WHERE message_id = ?1", [&[2u8; 8][..]]).unwrap();
+        read_at(&mut d, 2, T0 + 100);
+        assert_eq!(times(&d, 2), (Some(T0 as i64 + 100), Some(5)));
+        d.store.conn().execute("UPDATE conversation SET timer_base_s = NULL", []).unwrap();
+        arrive_in_graph(&mut d, 4, BOB, obj(ctype::TEXT, T0 + 6, b"c".to_vec()), 30, &[], &THIS);
+        read_at(&mut d, 4, T0 + 100);
+        assert_eq!(times(&d, 4), (Some(T0 as i64 + 100), None));
+    }
+
+    /// The graph decides, not the clocks: a message that descends from the timer was sent under it
+    /// though its sender's clock is behind, and one that comes before it in the graph was not though
+    /// its clock is ahead. A reading long ago: the message goes at the next pass.
+    #[test]
+    fn the_graph_says_what_was_sent_under_a_late_timer() {
+        let mut d = db("late-graph");
+        arrive_in_graph(&mut d, 1, BOB, obj(ctype::TEXT, T0 + 90_000, b"ahead, before it".to_vec()), 10, &[], &THIS);
+        arrive_in_graph(&mut d, 2, BOB, obj(ctype::TEXT, T0 - 90_000, b"between".to_vec()), 20, &[9], &THIS);
+        arrive_in_graph(&mut d, 3, BOB, obj(ctype::TEXT, T0 - 80_000, b"behind, after it".to_vec()), 30, &[2], &THIS);
+        arrive_in_graph(&mut d, 4, BOB, obj(ctype::TEXT, T0 - 70_000, b"beside it, earlier".to_vec()), 40, &[1], &THIS);
+        for id in [1, 2, 3, 4] {
+            read_at(&mut d, id, T0 + 100);
+        }
+        arrive_in_graph(&mut d, 9, BOB, timer(T0, 3_600), 15, &[1], &THIS);
+        assert_eq!((1..=4).map(|id| times(&d, id).1.is_some()).collect::<Vec<_>>(), vec![false, true, true, false]);
+        d.store.transaction(|tx, _| expire(tx, T0 + 100 + HOUR as u64).map(|_| ())).unwrap();
+        assert!(!body_has(&d, b"behind, after it") && !body_has(&d, b"between") && body_has(&d, b"beside it"));
+    }
+
+    /// Turned on, and off again; the first of the two comes last. The conversation stays without a
+    /// timer. What was sent between them goes, what was sent after both stays.
+    #[test]
+    fn an_older_timer_does_not_undo_a_newer_one() {
+        for sender in [BOB, ALICE] {
+            let mut d = db(if sender == BOB { "off-theirs" } else { "off-ours" });
+            arrive_in_graph(&mut d, 1, BOB, obj(ctype::TEXT, T0 + 2_000, b"between".to_vec()), 20, &[8], &THIS);
+            arrive_in_graph(&mut d, 9, sender, timer(T0 + 3_000, 0), 30, &[1], &THIS);
+            arrive_in_graph(&mut d, 2, BOB, obj(ctype::TEXT, T0 + 4_000, b"after both".to_vec()), 40, &[9], &THIS);
+            arrive_in_graph(&mut d, 3, ALICE, obj(ctype::TEXT, T0 + 5_000, b"ours, after both".to_vec()), 50, &[2], &THIS);
+            read_at(&mut d, 1, T0 + 10_000);
+            read_at(&mut d, 2, T0 + 10_000);
+            arrive_in_graph(&mut d, 8, sender, timer(T0 + 1_000, 3_600), 10, &[], &THIS);
+            assert_eq!(set_timer(&d), None);
+            assert_eq!((times(&d, 1).1, times(&d, 2).1, times(&d, 3).1), (Some(T0 as i64 + 10_000 + HOUR), None, None));
+            // an own message that comes late: by the timer it was sent under, not by the one now
+            arrive_in_graph(&mut d, 4, ALICE, obj(ctype::TEXT, T0 + 2_500, b"ours, between".to_vec()), 25, &[1], &THIS);
+            assert_eq!(times(&d, 4).1, Some(T0 as i64 + 2_500 + HOUR));
+        }
+    }
+
+    /// And the other way round: on now, but the own message was sent before that.
+    #[test]
+    fn an_own_message_sent_before_the_timer_has_none_here_either() {
+        let mut d = db("before-ours");
+        arrive_in_graph(&mut d, 8, BOB, timer(T0 + 1_000, 0), 10, &[], &THIS);
+        arrive_in_graph(&mut d, 9, BOB, timer(T0 + 5_000, 3_600), 30, &[8], &THIS);
+        arrive_in_graph(&mut d, 1, ALICE, obj(ctype::TEXT, T0 + 2_000, b"ours".to_vec()), 20, &[8], &THIS);
+        assert_eq!((times(&d, 1).1, set_timer(&d)), (None, Some(3_600)));
+    }
+
+    fn react(target: u8, add: bool, emoji: &str) -> Vec<u8> {
+        [&[target; 8][..], &[if add { 1 } else { 2 }, emoji.len() as u8], emoji.as_bytes()].concat()
+    }
+
+    fn reply(target: u8, text: &str) -> Vec<u8> {
+        [&[target; 8][..], &[3], b"old", text.as_bytes()].concat()
+    }
+
+    fn rendered(d: &Db, id: u8) -> MessageItem {
+        item(d.store.conn(), &CONV, &[id; 8], &ALICE).unwrap().expect("shown")
+    }
+
+    /// Message 1 of Bob's is not here; his edit 2 is shown in its place. What others say about
+    /// message 1 is about what is shown: reactions, before and after the edit came, and replies.
+    /// When a later edit takes its place, or the message itself comes, they stay with it.
+    #[test]
+    fn what_names_a_missing_message_shows_on_the_edit_in_its_place() {
+        let mut d = db("stand-react");
+        arrive_msg(&mut d, 10, ALICE, obj(ctype::REACTION, T0 + 1, react(1, true, "+")), 1);
+        arrive_msg(&mut d, 2, BOB, obj(ctype::EDIT, T0 + 1_000, edit(1, "edited")), 2);
+        assert_eq!(rendered(&d, 2).reactions, vec![("+".to_string(), 1, true)], "the one that came first");
+        let fx = arrive_msg(&mut d, 11, BOB, obj(ctype::REACTION, T0 + 2_000, react(1, true, "+")), 3);
+        assert!(fx.contains(&Effect::Changed { conv: CONV, id: [2; 8] }), "the app is told of what it shows: {fx:?}");
+        assert_eq!(rendered(&d, 2).reactions, vec![("+".to_string(), 2, true)]);
+        arrive_msg(&mut d, 12, BOB, obj(ctype::REPLY, T0 + 3_000, reply(1, "a reply")), 4);
+        assert_eq!(rendered(&d, 12).reply_to.map(|r| r.0 .0), Some([2; 8]), "a reply leads to what is shown");
+        // taken back
+        arrive_msg(&mut d, 13, BOB, obj(ctype::REACTION, T0 + 4_000, react(1, false, "+")), 5);
+        assert_eq!(rendered(&d, 2).reactions, vec![("+".to_string(), 1, true)]);
+        // a later edit is shown instead
+        arrive_msg(&mut d, 3, BOB, obj(ctype::EDIT, T0 + 5_000, edit(1, "edited again")), 6);
+        assert_eq!(rendered(&d, 3).reactions, vec![("+".to_string(), 1, true)]);
+        assert_eq!(rendered(&d, 12).reply_to.map(|r| r.0 .0), Some([3; 8]));
+        assert_eq!((real_target(d.store.conn(), &CONV, &[3; 8]).unwrap(), real_target(d.store.conn(), &CONV, &[12; 8]).unwrap()), ([1; 8], [12; 8]), "what a command on it names");
+        // the message itself
+        arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"old".to_vec()), 0);
+        let i = rendered(&d, 1);
+        assert_eq!((i.text.as_str(), i.reactions), ("edited again", vec![("+".to_string(), 1, true)]));
+        assert_eq!(rendered(&d, 12).reply_to.map(|r| r.0 .0), Some([1; 8]));
+        assert_eq!(real_target(d.store.conn(), &CONV, &[1; 8]).unwrap(), [1; 8]);
+    }
+
+    /// An edit shown in a message's place that expires takes the message's reactions with it.
+    #[test]
+    fn an_expired_edit_in_a_messages_place_leaves_no_reactions() {
+        let mut d = db("stand-expire");
+        d.store.conn().execute("UPDATE conversation SET disappearing_s = 60", []).unwrap();
+        arrive_msg(&mut d, 2, BOB, obj(ctype::EDIT, T0, edit(1, "edited")), 1);
+        arrive_msg(&mut d, 11, ALICE, obj(ctype::REACTION, T0 + 1, react(1, true, "+")), 2);
+        arrive_msg(&mut d, 12, ALICE, obj(ctype::REACTION, T0 + 1, react(9, true, "+")), 3);
+        d.store.transaction(|tx, _| expire(tx, T0 + 60_000).map(|_| ())).unwrap();
+        assert!(rendered(&d, 2).deleted, "control: expired");
+        let left: Vec<Vec<u8>> = {
+            let mut st = d.store.conn().prepare("SELECT target FROM reaction").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+        };
+        assert_eq!(left, vec![vec![9u8; 8]], "only the other message's");
+    }
+
+    fn receipt(ids: &[u8]) -> Vec<u8> {
+        let mut p = vec![ids.len() as u8];
+        for i in ids {
+            p.extend_from_slice(&[*i; 8]);
+        }
+        p
+    }
+
+    fn kept(d: &Db) -> Vec<(Vec<u8>, i64)> {
+        let mut st = d.store.conn().prepare("SELECT target, kind FROM pending_receipt ORDER BY target, kind").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|x| x.unwrap()).collect()
+    }
+
+    fn times(d: &Db, id: u8) -> (Option<i64>, Option<i64>) {
+        d.store.conn().query_row("SELECT read_ms, expires_ms FROM message WHERE message_id = ?1", [&[id; 8][..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    }
+
+    /// The contact's receipts for own messages that are not here yet are kept until they are, and
+    /// then used once. With read receipts off a `READ` is not kept, nor used if they went off since.
+    #[test]
+    fn a_receipt_that_comes_before_its_message_is_kept() {
+        let mut d = db("early-receipt");
+        arrive_msg(&mut d, 20, BOB, obj(ctype::DELIVERED, T0 + 5, receipt(&[1, 2, 3])), 5);
+        arrive_msg(&mut d, 21, BOB, obj(ctype::READ, T0 + 6, receipt(&[1, 3])), 6);
+        arrive_rr(&mut d, 22, BOB, obj(ctype::READ, T0 + 7, receipt(&[2])), 7, false);
+        assert_eq!(kept(&d), vec![(vec![1; 8], 2), (vec![1; 8], 3), (vec![2; 8], 2), (vec![3; 8], 2), (vec![3; 8], 3)]);
+        let state = |d: &Db, id: u8| item(d.store.conn(), &CONV, &[id; 8], &ALICE).unwrap().unwrap().state;
+        let fx = arrive_msg(&mut d, 1, ALICE, obj(ctype::TEXT, T0, b"a".to_vec()), 1);
+        assert_eq!(state(&d, 1), Some(Delivery::Read));
+        assert!(fx.contains(&Effect::State { conv: CONV, id: [1; 8], state: Delivery::Read }), "{fx:?}");
+        arrive_msg(&mut d, 2, ALICE, obj(ctype::TEXT, T0 + 1, b"b".to_vec()), 2);
+        assert_eq!(state(&d, 2), Some(Delivery::Delivered));
+        arrive_rr(&mut d, 3, ALICE, obj(ctype::TEXT, T0 + 2, b"c".to_vec()), 3, false);
+        assert_eq!(state(&d, 3), Some(Delivery::Delivered), "receipts went off meanwhile");
+        assert!(kept(&d).is_empty());
+        // one for a message that is here is not kept, whoever wrote it
+        arrive_msg(&mut d, 4, BOB, obj(ctype::TEXT, T0 + 3, b"d".to_vec()), 4);
+        arrive_msg(&mut d, 23, BOB, obj(ctype::DELIVERED, T0 + 8, receipt(&[1, 4])), 8);
+        assert!(kept(&d).is_empty());
+        // a contact cannot say that a message of its own was read here
+        arrive_msg(&mut d, 24, BOB, obj(ctype::READ, T0 + 9, receipt(&[4, 5])), 9);
+        arrive_msg(&mut d, 5, BOB, obj(ctype::TEXT, T0 + 4, b"e".to_vec()), 10);
+        assert_eq!((times(&d, 4).0, times(&d, 5).0), (None, None));
+    }
+
+    /// The contact fills its share of the kept receipts, and an own device's still has its own.
+    #[test]
+    fn a_contact_cannot_push_out_what_an_own_device_read() {
+        let mut d = db("receipt-bound");
+        let max = hp_wire::consts::PENDING_EDITS_MAX as usize;
+        d.store
+            .transaction(|tx, _| {
+                for k in 0..max as u64 + 20 {
+                    keep_receipt(tx, &CONV, &(k + 1_000).to_be_bytes(), KEPT_DELIVERED, 1)?;
+                }
+                read_elsewhere(tx, &CONV, &ALICE, &[[7; 8]], T0, T0).map(|_| ())
+            })
+            .unwrap();
+        let n = |k: &str| -> i64 { d.store.conn().query_row(&format!("SELECT count(*) FROM pending_receipt WHERE kind {k}"), [], |r| r.get(0)).unwrap() };
+        assert_eq!((n("< 4"), n("= 4")), (max as i64, 1));
+    }
+
+    /// What an own other device read is read here, at that time and with receipts off too: a
+    /// disappearing message counts from then. Before its message, or its timer, came as well.
+    #[test]
+    fn what_an_own_device_read_is_read_here() {
+        let hour = 3_600_000i64;
+        let mut d = db("own-read");
+        arrive_msg(&mut d, 1, BOB, obj(ctype::TEXT, T0, b"before the timer".to_vec()), 1);
+        arrive_msg(&mut d, 2, ALICE, obj(ctype::TEXT, T0 + 1, b"own".to_vec()), 2);
+        let mut fx = Vec::new();
+        d.store.transaction(|tx, _| { fx = read_elsewhere(tx, &CONV, &ALICE, &[[1; 8], [2; 8]], T0 + 100, T0 + 200)?; Ok(()) }).unwrap();
+        assert_eq!(fx, vec![Effect::Changed { conv: CONV, id: [1; 8] }], "the contact's only");
+        assert_eq!((times(&d, 1), times(&d, 2).0), ((Some(T0 as i64 + 100), None), None));
+        assert!(kept(&d).is_empty());
+        arrive_msg(&mut d, 3, BOB, timer(T0 + 1_000, 3_600), 3);
+        arrive_msg(&mut d, 4, BOB, obj(ctype::TEXT, T0 + 2_000, b"timed".to_vec()), 4);
+        // by the `READ` that everyone gets, receipts off here; its clock runs ahead
+        arrive_rr(&mut d, 5, ALICE, obj(ctype::READ, T0 + 3_000, receipt(&[4, 6])), 5, false);
+        assert_eq!(times(&d, 4), (Some(T0 as i64 + 3_000), Some(T0 as i64 + 3_000 + hour)));
+        assert_eq!(kept(&d), vec![(vec![6; 8], 4)]);
+        // (the helper's clock is the message's `sent_ms`, and a reading is never later than now)
+        arrive_msg(&mut d, 6, BOB, obj(ctype::TEXT, T0 + 3_000, b"late".to_vec()), 6);
+        assert_eq!(times(&d, 6), (Some(T0 as i64 + 3_000), Some(T0 as i64 + 3_000 + hour)), "read before it came");
+        assert!(kept(&d).is_empty());
+        // read again, later: the first time stands
+        d.store.transaction(|tx, _| read_elsewhere(tx, &CONV, &ALICE, &[[4; 8]], T0 + 9_000, T0 + 9_000).map(|_| ())).unwrap();
+        assert_eq!(times(&d, 4).0, Some(T0 as i64 + 3_000));
+        // a clock that runs ahead does not put the reading in the future
+        arrive_msg(&mut d, 7, BOB, obj(ctype::TEXT, T0 + 4_000, b"x".to_vec()), 7);
+        d.store.transaction(|tx, _| read_elsewhere(tx, &CONV, &ALICE, &[[7; 8]], T0 + 99_000, T0 + 5_000).map(|_| ())).unwrap();
+        assert_eq!(times(&d, 7).0, Some(T0 as i64 + 5_000));
     }
 
     #[test]

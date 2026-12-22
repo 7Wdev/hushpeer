@@ -253,10 +253,11 @@ def record(kind, body):
     return u8(kind) + u8(VER) + u32(len(body)) + body
 
 
-def records_messages(inner_type, recs):
+def records_messages(inner_type, recs, split_after=None):
     """Pack encoded records into `StateRecords` / `HistoryRecords` plaintexts, greedily, each at
     most DEVLINK_SEALED_PLAIN_MAX. READING (Q-M5a-5): the packing is not specified; this packs
-    records in order into as few messages as fit."""
+    records in order into as few messages as fit. `split_after` (a test knob, default None) ends
+    a message right after a record of that kind."""
     msgs, cur = [], []
     size = 3
     for r in recs:
@@ -266,6 +267,9 @@ def records_messages(inner_type, recs):
             cur, size = [], 3
         cur.append(r)
         size += len(r)
+        if split_after is not None and r[0] == split_after:
+            msgs.append(u8(inner_type) + u16(len(cur)) + b"".join(cur))
+            cur, size = [], 3
     if cur:
         msgs.append(u8(inner_type) + u16(len(cur)) + b"".join(cur))
     return msgs
@@ -291,6 +295,7 @@ def parse_records(plain):
     return out
 
 
+REC_OWN_MANIFEST, REC_OWN_PREKEY, REC_LINKED_BY = 2, 3, 23
 REC_SYNC_LWW = 18
 REC_SYNC_GONE = 22
 K_BLOCK, K_UNBLOCK = 5, 6
@@ -406,6 +411,53 @@ class StateOrder:
                 if self.gone_body is not None:
                     raise Abort(BAD_RECORD, "SyncLww after the SyncGone rows")
                 self.lww_seen = True
+        self.prev = kind
+
+
+def with_linked_by(recs, device_id):
+    """E's writer: `LinkedBy` (§7.3 kind 23, body = E's own device_id, 16 B) right after
+    `OwnManifest`, before the first `OwnPrekey` (the stream goes in the order of the table)."""
+    out, done = [], False
+    for r in recs:
+        out.append(r)
+        if r[0] == REC_OWN_MANIFEST and not done:
+            out.append(record(REC_LINKED_BY, device_id))
+            done = True
+    assert done, "a device-link state stream has an OwnManifest"
+    return out
+
+
+class LinkedByRule:
+    """N's check of `LinkedBy` (orch, 2026-12-21): exactly once, the very next record after
+    `OwnManifest`; a device of that manifest and not N. Missing, twice, elsewhere, zero, N's own id
+    or not in the manifest: BadRecord. `manifest_devices` is the new manifest's device list, an
+    input here, since the reference's OwnManifest body is synthetic (Rust reads the real one)."""
+
+    def __init__(self, manifest_devices, n_device):
+        self.devices, self.n = set(manifest_devices), n_device
+        self.prev, self.linked_by = None, None
+
+    def feed(self, rec):
+        kind = rec[0]
+        if kind == REC_LINKED_BY:
+            body = rec[6:]
+            if self.linked_by is not None:
+                raise Abort(BAD_RECORD, "LinkedBy twice")
+            if self.prev != REC_OWN_MANIFEST:
+                raise Abort(BAD_RECORD, "LinkedBy not right after OwnManifest")
+            if len(body) != 16:
+                raise Abort(BAD_RECORD, "LinkedBy length")
+            if body == bytes(16):
+                raise Abort(BAD_RECORD, "LinkedBy zero")
+            if body == self.n:
+                raise Abort(BAD_RECORD, "LinkedBy names N")
+            if body not in self.devices:
+                raise Abort(BAD_RECORD, "LinkedBy not a device of the manifest")
+            self.linked_by = body
+        elif self.prev == REC_OWN_MANIFEST:
+            raise Abort(BAD_RECORD, "LinkedBy missing after OwnManifest")
+        elif kind in (REC_OWN_PREKEY, STATE_END) and self.linked_by is None:
+            raise Abort(BAD_RECORD, "LinkedBy missing")
         self.prev = kind
 
 
