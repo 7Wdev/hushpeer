@@ -635,7 +635,7 @@ A **stranger** that carries a bundle sees 5 tags it cannot tell apart (HLD §8.4
 **When.** The backup is posted in full only when its contents change. A change is a contact added or removed, a block, an unblock, a rotation, a mailbox change, an invite created or revoked, or a setting. There is at most one post per `KEY_ROTATION_BATCH`, so posts are never more frequent than before (the stand-in, 2026-12-12).
 
 An unchanged backup is not posted again. Each week (`week_of`, M4 §15.8), the device sends each mailbox a `MailboxBackupRetag { from_week, to_week, piece_tags }` (content `0x1A`). It moves the stored pieces to the new week's `piece_tag`s, so the tags still change every week, and it renews the hold.
-- A mailbox that does not hold exactly that many pieces of `from_week` for the owner ignores it.
+- A mailbox moves its set only if it is exactly that many pieces of `from_week`, from the very post the retag names (below); otherwise it changes nothing. Either way it says what it holds.
 - So that such a mailbox (one that lost its store) gets the backup back, the backup is posted in full again once `BACKUP_FULL_REPOST` (28 days) has passed since the last full post.
 
 **Sealing and order, so the retag is safe** (the stand-in's review of `c8a6a22`, 2026-12-12; *provisional, for orch*). M4 put the week's tag in the associated data, which breaks two ways once pieces move to later weeks: a retagged blob would no longer open, and a mailbox given the new tags could serve an older blob (one from before a block) under every later week's tags. So for version 2:
@@ -667,6 +667,24 @@ One own device posts the backup:
 - to each mailbox, as pieces: the sealed blob is cut into `BackupPiece`s of at most `BACKUP_PIECE_MAX` (7 200 B, what one `BundleReply` can carry), at most `BACKUP_PIECES_MAX` (73), and each is sent as `MailboxBackup { week, piece_tag, piece }` (content `0x19`, one piece per content object) over the session. `piece_tag(week, i) = keyed_hash(derive_key(IDENTITY_BACKUP_PIECE, root_seed), week_be4 ‖ u8(i))[..8]`, a new label, so piece tags never equal the version 1 recovery tag. The mailbox keeps the newest week's pieces per owner in its owner bucket (charged to the 100 MB), each filed under its `piece_tag`, until 90 days after the week ends (`RECOVERY_BACKUP_HOLD`), and announces `IH_held` only for piece 0's tag (V10 unchanged). *Provisional, for orch.*
   *Security:* a piece is a cut of the sealed blob and unreadable alone; only the whole blob is authenticated, so a forged or missing piece makes that week fail the AEAD and the restorer skips it. The mailbox sees up to 37 tags a week instead of 1, but it already links them, because they arrive together from the owner;
 - and, if Q3 keeps the fallback, to the anchors as in M4 (the version 1 blob).
+
+**The way to a mailbox** (step 6e; orch's rulings on issue #1, 7938602668, 7945543850 and 7969634348).
+- **Over a live bound link only.** A post's pieces and a retag go as `Flow` frames on a direct internet link that is bound to a device of the mailbox (M4 §15.15), sealed for that device alone. They never become outbox rows, so they need no stamp, and no carrier and no other mailbox ever gets one.
+- **A link that drops takes the rest of the post with it.** The post is handed over again on the next link, whole, until the mailbox confirms it.
+- **Below everything else.** The link's writer sends these frames only when no other frame waits. The owner seals 4 pieces at a time (node-local), the next 4 when the last have left, so a dropped link costs a few message keys and a newer post does not wait behind an older one.
+- **The binding.** M4 binds a link in a first contact. For the backup, a device offers each direct internet link to a device of its *active own mailboxes* for binding, once per link, in the session with that device: one stamped message per link. No other contact's link is offered.
+- **`sent_ms` names the post.** Every piece's content object carries the time the post was made as its `sent_ms`, and a retag carries the time of the post it moves. `(week, post_ms, posting device)` orders the posts at the mailbox.
+
+**The mailbox's side.**
+- It puts a post together in memory, one per link, dropped with its link, at most 8 at once (node-local). Every piece's index, count and size are checked before it is kept.
+- A whole post takes the place of the held one, in one step, if it is greater in the order above and fits the quota. What a mailbox holds is never a mixture of two posts.
+- It refuses a post of an account it does not serve, one that is not greater, one whose week or time is more than a week ahead of its own clock (a device whose clock runs fast must not shut out the owner's others), one whose hold is over, one that does not fit, and one that comes while 8 others are being put together.
+- A retag moves the held set only if `post_ms`, the week and the number of pieces are those of the set. The posting device is not compared, since another own device may retag. An older set moved to a newer week would otherwise shut out a newer post that comes late.
+- **It answers every whole post and every retag, a refused one too,** with `MailboxBackupHeld { week, post_ms, count }` (content `0x1C`): the set it holds now, all zero for none. The answer goes to the posting device, on the link the post came on; as a message if that link is not bound at the mailbox. The owner takes one only from an active own mailbox. Without an answer to a refused post, the owner would send it again on every link.
+- Backup pieces and retags that come any other way than on a live link are dropped.
+
+*Security:* the mailbox learns nothing that the pieces did not show it. A lying mailbox can say that it holds a set it dropped; it could always drop one silently.
+*Residual (recorded):* LAN links are not bound (M4 §15.15), on purpose, so **a mailbox that is met only on a LAN gets no backup**. The choice of mailboxes (§5.3) should score such a contact down.
 
 The device that posts is the one that made the change; the weekly post is made by the device with the lowest `device_id` that is online that week (the `BackupPosted` sync op stops the others).
 
@@ -851,11 +869,14 @@ Step 6d (mailbox duty, §5 and §6.3 steps 2 to 6) and step 6e (backup posting, 
 | `hp-store::RelayStore` | `retag_pieces(owner, from_week, to_week, &[tag], expires_ms) -> Result<bool>`: moves exactly the held pieces `0..n` of `from_week` to `to_week` under the new tags and renews their hold; anything else changes nothing (§6.1). | built |
 | `hp-store::RelayStore` | `piece_by_tag(&tag, now_ms) -> Result<Option<Vec<u8>>>`: the unexpired piece under `tag` in any recovery bucket (a restorer's fetch by tag). | built |
 | `hp-node` `Live` | `on_mailboxes_changed()`: the backup is posted again (`backup_dirty`). | built |
-| `hp-node` `Live` | `send_to_mailbox(&OwnMailbox, ctype, payload, now, rng) -> Result<(), MailboxSendError>`: a `MailboxBackup` or `MailboxBackupRetag` to every device of the mailbox, as outbox rows that leave with the next commit. `NotAllowed`: not an active own mailbox, or another content type; `NotSent`: the session layer refused it or knows no device of the mailbox. | built (6d chunk E) |
+| `hp-node` `Live` | `backup_route(&OwnMailbox) -> Option<u64>`: the newest live link bound to a device of the mailbox. Another number than before means that what was handed over may be lost. | built (6e A) |
+| `hp-node` `Live` | `send_to_mailbox(&OwnMailbox, sent_ms, &[(ctype, payload)], now, rng) -> Result<(), MailboxSendError>`: a whole post (a `MailboxBackup` per piece) or one `MailboxBackupRetag`, on the live bound links only, in the place of what still waits of an earlier one; the same one again on the same link is not sent twice. `NotAllowed`: not an active own mailbox, or not such objects; `NoLink`: no bound link. | built (6e A) |
+| `hp-node` `Live` | `on_backup_confirmed(from, week, post_ms, count, now)`: what an active own mailbox says it holds. | built (6e B); the posting takes it over |
+| `hp-node` `backup_keep` | `Sets { store_set, retag_set, held_set }`: whole sets at the mailbox. `PieceSets` does it over `store_piece` and `retag_pieces`, with a `settings` row for which post it is, until the relay store has whole sets (6e C). | built (6e B), interim |
 
 Orch's rulings that go with it:
 - An anchor registration carries only this device's own tags, never the mailbox tags of an owner it serves (§5.4). *For 6d:* `Router::listen_tags` also lists the duties' mailbox tags, and the engine gives that list to the internet node as its tags (`SetMyTags`); 6d gives the node the own tags only.
-- A mailbox has "taken a copy" of a piece once a device of the mailbox account acknowledges it.
+- A mailbox has taken a post once it says so (`MailboxBackupHeld`, §6.1). *This replaces "once a device of the mailbox account acknowledges it": a routing ack does not say that a post was kept.*
 - A newer backup replaces the older one whole (§6.1), at the restorer and at the mailbox.
 - A BEP-44 put (the beacon) uses `seq` = the highest seen + 1.
 
@@ -972,9 +993,10 @@ The receiver checks that each message's `MessageMore` pieces follow it, in order
 | `0x16` | `MAILBOX_ASK` | `slot (1) ‖ key (32, non-zero) ‖ quota (8)`; a `quota` above `MAILBOX_QUOTA_PER_OWNER` is clamped (§5.4) | every device of the chosen contact |
 | `0x17` | `MAILBOX_ANSWER` | `slot (1) ‖ answer (1: 1 accept, 2 full)` | every device of the owner |
 | `0x18` | `MAILBOX_RELEASE` | `slot (1)` | every device of the mailbox |
-| `0x19` | `MAILBOX_BACKUP` | `week (4) ‖ piece_tag (8) ‖ len (2) ‖ BackupPiece` (§6.1) | every device of each mailbox |
-| `0x1A` | `MAILBOX_BACKUP_RETAG` | `from_week (4) ‖ to_week (4) ‖ count (1, 1..=BACKUP_PIECES_MAX) ‖ piece_tag (8) × count`, with `to_week > from_week` and distinct tags (§6.1) | every device of each mailbox |
+| `0x19` | `MAILBOX_BACKUP` | `week (4) ‖ piece_tag (8) ‖ len (2) ‖ BackupPiece` (§6.1) | a mailbox's device, on a live bound link only |
+| `0x1A` | `MAILBOX_BACKUP_RETAG` | `from_week (4) ‖ to_week (4) ‖ count (1, 1..=BACKUP_PIECES_MAX) ‖ piece_tag (8) × count`, with `to_week > from_week` and distinct tags (§6.1) | a mailbox's device, on a live bound link only |
 | `0x1B` | `HAVE_IDS` | `n (1, 1..=HAVE_IDS_MAX) ‖ ids (8 B each)` (§4.5; step 6b) | one own other device, with `self_sync = 1` and `conv_peer` set |
+| `0x1C` | `MAILBOX_BACKUP_HELD` | `week (4) ‖ post_ms (8) ‖ count (1, 0..=BACKUP_PIECES_MAX)`, `week` and `post_ms` zero exactly when `count` is (§6.1; step 6e) | the device that posted or retagged |
 
 A content payload is at most 65 535 B (u16), Pointer content included, so every body above fits one: the largest `SyncOp` is a full `SyncList` page, 63 523 B (step 6b); the largest other is a `ContactAdded` with 8 devices and two address key sets, 40 499 B (40 515 B with step 6a's set format `0x03`).
 
