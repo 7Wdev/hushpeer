@@ -1,103 +1,149 @@
 <p align="center">
-  <img src="assets/logo.png" alt="Hushpeer Logo" width="132" />
+  <img src="assets/logo.png" alt="Hushpeer logo" width="120" />
 </p>
 
 <h1 align="center">Hushpeer</h1>
 
 <p align="center">
-  <strong>Private messaging that works anywhere — with no servers in the middle.</strong><br/>
-  Fast, expressive 1:1 &amp; group chats, voice notes, photos, videos, and calls across Windows, Linux, macOS, Android, and iOS.
+  <strong>Message the people you know, with no company in between.</strong><br/>
+  Chats, groups, photos, voice notes and calls. No phone number, no email, no Hushpeer server.
 </p>
 
 <p align="center">
-  <img alt="Zero Central Servers" src="https://img.shields.io/badge/Servers-Zero%20Central%20Infrastructure-6FE3C1?style=for-the-badge&labelColor=181523" />
-  <img alt="Post-Quantum" src="https://img.shields.io/badge/Encryption-Post--Quantum%20Hybrid-C8B6FF?style=for-the-badge&labelColor=181523" />
-  <img alt="Hybrid Network" src="https://img.shields.io/badge/Network-Mesh%20%2B%20Mixnet%20%2B%20P2P%20%2B%20Tor-7DD3FC?style=for-the-badge&labelColor=181523" />
-  <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20Android%20%7C%20iOS-F6B88E?style=for-the-badge&labelColor=181523" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/app-dark.png" />
+    <img src="assets/app-light.png" alt="The Hushpeer app on a computer, with sample chats: a list of chats on the left and an open group chat on the right" width="860" />
+  </picture>
 </p>
 
----
+> **Hushpeer is still being built, so you can't install it for everyday use yet.**
+> This page describes the finished app. [Where it stands today](#where-it-stands-today) shows what already works.
+>
+> *Current Progress:* M5 / M12
 
-## Why Hushpeer?
+## Why you'll like it
 
-Most messengers still depend on company-owned servers to store your account, look up your phone number, route your messages, or log who you talk to. **Hushpeer removes the middleman completely.**
+- **We can't read your chats, because we never get them.** There is no Hushpeer server. Your messages travel between people's own devices, locked the whole way.
+- **No phone number and no email.** You add someone by scanning a code, standing next to them, or sending them an invite link. Nobody can look you up, so strangers can't fill your inbox.
+- **It works without internet.** At a packed concert, on a mountain or during an outage, phones close by pass your message along.
+- **Your friend can be offline.** The message waits, still locked, on the devices of people they know, and arrives when they're back.
+- **Locked for the long run.** Someone could copy your messages today and try to open them years from now with a quantum computer. Hushpeer's locks are designed for that too.
+- **It looks like you.** Pick from 20 colour themes and 12 message styles, and write in 73 languages, including Arabic and Hebrew.
 
-- **No servers run by us** — no account servers, no central relays, no push servers, and no company database holding your social graph.
-- **No phone number, email, or public directory** — you cannot be searched or spammed by strangers. Friends connect only via QR codes, nearby discovery, or private invite links.
-- **Works even when the internet doesn't** — nearby devices form a local Bluetooth & Wi-Fi mesh, and friends' devices automatically act as encrypted offline mailboxes so messages still arrive when someone comes back online.
-- **Built for tomorrow's privacy** — every chat, voice note, photo, video, and call is locked end-to-end with hybrid post-quantum encryption.
-- **Feels like a modern everyday messenger** — fluid animations, 20 customizable color themes, voice notes with live waveforms, zoomable photos & videos, and expressive text styles across 73 languages.
-
----
-
-*Current Progress:* M5 / M12
-
-## How Hushpeer Connects (One Unified Peer Mesh)
-
-Instead of separate modes or company-run servers, **every Hushpeer device is a peer node in one unified network**. Each hop between two devices automatically uses whichever link is available right now — and a single message can even **chain multiple link types together** on its way to your friend:
+## How your message gets there
 
 <p align="center">
-  <img src="assets/hybrid-network.svg" alt="Hushpeer Unified Peer-to-Peer Mesh, Mixnet, Direct P2P, and Tor Network Illustration" width="100%" />
+  <img src="assets/how-it-works.svg" alt="A map with four lines from your phone to your friend's phone: Nearby, Private, Direct and Backup" width="100%" />
 </p>
 
-- **Offline Radio Mesh → Internet Bridge** — Have no signal at a concert, underground, or during an outage? Your phone passes tiny fixed-size encrypted bundles over **Bluetooth LE or Wi-Fi Aware** to any nearby Hushpeer device. As soon as a carrier walks into Wi-Fi or cellular coverage, that gateway node seamlessly bridges the sealed packet onto the internet without ever knowing who sent it or what's inside.
-- **3-Hop Adaptive Onion Mixnet** — Over the internet, chats and media hop through **3 peer relay nodes** with subtle random delays (and cover traffic when plugged in on Wi-Fi) so no single relay or network observer can link who is talking to whom or when.
-- **Mutual Offline Mailboxes** — Your friends' devices automatically act as mutual encrypted mailboxes for one another (zero prompts, zero servers). Even if both you and your friend are never online at the same moment, sealed messages wait safely at their mailboxes and anchors until their device comes back online or passes nearby over Bluetooth.
-- **Direct Peer-to-Peer Fast Lane & Seamless Upgrades** — For live voice/video calls or large media transfers, devices discover each other via the public DHT and punch directly through NAT with encrypted **QUIC** — even upgrading seamlessly mid-call from a slower relayed or local path without dropping audio or video.
-- **Automatic Tor Bridge Fallback** — Whenever a strict firewall or censored network blocks direct UDP/QUIC connections, Hushpeer automatically bridges over **built-in Tor (Arti)** right back into the mesh or directly to your friend.
+You never have to choose. Hushpeer picks the line, and it can change lines on the way.
 
----
+- 🟢 **Nearby**, when you have no internet or your friend is close. Your message hops from phone to phone over Bluetooth or Wi-Fi. The first phone with internet can send it on from there.
+- 🔵 **Private**, for everyday chats and photos. Your message makes three stops on other people's devices. No single stop knows both who sent it and who it's for.
+- 🟠 **Direct**, for calls and big videos. Your two devices connect straight to each other, so it's fast. A call can move to this line while you're talking.
+- 🔴 **Backup**, when a network blocks Hushpeer. Your message goes around the block through the Tor network.
 
-## Everyday Features
+The people whose devices help along the way can't open anything. They only ever hold a sealed packet.
 
-### Chats & Groups
-- **1:1 & Group Chats (up to 250 members)** with replies, emoji reactions, message editing, delete for everyone, forwarding, pinned messages, link previews, optional read receipts, live typing indicators, and per-chat disappearing timers.
-- **Private Invite-Only Contacts** — Add people in person by scanning a mutual QR code, via nearby Bluetooth verification, or by sharing a **single-use** or **revocable reusable invite link** (which even works while you're offline).
-- **Group Controls** — Admins can update the group name and description, share or reset invite links, add or remove members, mute members, or toggle announcement-only (read-only) mode.
+## What you can do with it
 
-### Photos, Videos & Voice Notes
-- **Rich Media Sharing (up to 4 GB)** — Over slow or mesh links, photos and videos deliver a fast preview first and progressively sharpen as faster links appear.
-- **Fullscreen Zoomable Media Viewer** — Open any photo or video to zoom (`100%–400%`), pan smoothly, and scrub videos to any moment using a draggable **Material 3 Expressive wavy progress bar**.
-- **Voice Messages** — Record with a live microphone-reactive halftone waveform and frosted glass HUD, then listen back with an expressive draggable waveform and **`1× / 1.5× / 2×`** playback speed.
+- **Chat your way:** reply, react, edit, forward, delete for everyone, or let messages disappear after a while.
+- **Bring everyone:** groups of up to 250 people, with admins, invite links and an announcements-only mode.
+- **Share the moment:** photos and videos up to 4 GB. On a slow connection you see a preview first, and it sharpens as more arrives.
+- **Say it out loud:** voice notes, voice calls and video calls, also with a small group (up to 6 people by voice, 4 by video).
+- **Use all your devices:** link your phone and your computer to the same account.
+- **Get back in:** move to a new phone with a code, or recover your account with 24 words or with help from friends you trust.
 
-### Calls, Personalization & Multi-Device
-- **Private & Group Voice / Video Calls** — Low-latency peer-to-peer calls with an expandable floating mini-bar so you can keep browsing chats while talking.
-- **Expressive Design & 73 Languages** — Choose from **20 Material 3 Expressive color palettes**, smooth light/dark switching, contrast levels, a full-page Settings view, and 12 animated display text styles supporting 73 languages (including full right-to-left Arabic and Hebrew).
-- **Multi-Device & Flexible Recovery** — Link multiple devices under one account and recover safely using any combination of **QR device transfer**, a **24-word recovery phrase**, or **trusted-contact social recovery**.
+<p align="center">
+  <img src="assets/message-styles.png" alt="Messages in styles such as Vibes, Retro, Party, Glitch and Candy, shown in a light and a dark theme" width="760" />
+</p>
 
----
+## Where it stands today
 
-## Under the Hood (Brief Technical Overview)
+- **Works in our tests:** one-to-one chats over the real internet, between two homes with different providers. In five test runs, every message arrived, in order. Chats between a computer and a phone on the same Wi-Fi work too, and all of them use the post-quantum locks.
+- **Works in simulation:** messages that wait for a friend who's offline, and connections through stricter home routers.
+- **Ready to look at:** the app itself, with sample chats. It isn't connected to the network yet.
+- **Being built now:** several devices on one account, then groups.
+- **Still to come:** Bluetooth, photos and voice notes, the Private and Backup lines, calls, iPhone and Mac, account recovery, and an outside security check.
 
-Hushpeer is written in **Rust** end-to-end — both its GPU-accelerated cross-platform UI and its serverless networking & cryptography core:
+Hushpeer is planned for Windows, Linux, macOS, Android and iPhone.
 
-- **Hybrid Post-Quantum Cryptography**: Key exchange uses **X-Wing** (X25519 + ML-KEM-768), ongoing message sessions advance with a **Triple Ratchet** (Double Ratchet + Sparse Post-Quantum Ratchet), long-lived device/account manifests use hybrid **Ed25519 + ML-DSA-65** signatures, and payloads are encrypted with **ChaCha20-Poly1305 / XChaCha20-Poly1305**.
-- **Transport & Routing Stack**: Custom routing & adaptive mixing built on proven primitives (**QUIC**, public **Mainline DHT** rendezvous + NAT hole-punching, **Arti** Tor client, **RaptorQ** fountain-coded media recovery, and native BLE / Wi-Fi Aware shims). See [`HLD.md`](HLD.md) for the complete protocol design.
-- **GPU-Native Multiplatform UI**: Built with **GPUI** and **Material 3 Expressive** components (`hushpeer-ui`), backed by an arena-allocated 24-byte `CompactMessage` store (`hushpeer-core`) that scrolls 100,000+ message histories smoothly at native display refresh rates (60–360 Hz+) in just a few megabytes of RAM.
+## Good to know
 
 <details>
-<summary><strong>Workspace Layout &amp; Developer Build Commands</strong></summary>
+<summary><strong>Does my phone carry other people's messages?</strong></summary>
 
-### Key Crates
-- `crates/hushpeer-core` — Low-RAM arena store, 24-byte `CompactMessage`, `O(log N)` prefix-sum virtualizer, full-text search, bidirectional text intent engine, and binary persistence.
-- `crates/hushpeer-ui` — Shared Material 3 Expressive UI (adaptive rail/bar navigation, chats, media lightbox, voice recorder, calls, full-page settings, 20 themes).
-- `crates/hushpeer-desktop` & `crates/hushpeer-mobile` — Native runners for Windows, Linux, macOS, Android (`arm64-v8a` Vulkan), and iOS (Metal).
-- `crates/hp-crypto`, `crates/hp-wire`, `crates/hp-identity`, `crates/hp-link`, `crates/hp-net`, `crates/hp-node`, `crates/hp-api`, `crates/hp-cli` — Serverless P2P networking, post-quantum cryptography, DHT rendezvous, NAT traversal, and node runtime (see [`HLD.md`](HLD.md)).
+Yes. The network is made of everyone's devices, so each one helps a little, and there's no switch to turn that off. Everything your phone carries is locked, and you can't read it.
 
-### Quick Commands
+It looks after your battery and your data plan: passing on messages over the internet pauses below 20% battery and while you're roaming, and stays under 300 MB a day on mobile data.
+</details>
+
+<details>
+<summary><strong>What can other people still find out?</strong></summary>
+
+- During a call or a big transfer, your contact's device can see your internet address. A setting will hide it, at the cost of some speed.
+- People near you can tell that Hushpeer devices are around, but not what they're saying.
+- Someone who can watch the whole internet at once may still work out who is talking to whom, especially while the network is small.
+</details>
+
+<details>
+<summary><strong>What if I lose my phone?</strong></summary>
+
+If you have another linked device, remove the lost phone from there and carry on. If not, your 24 words or the friends you chose bring back your account and your contacts, but not your old messages. If you set up neither, the account is gone. Nobody can reset it for you, and that includes us.
+</details>
+
+<details>
+<summary><strong>Will it work the same on an iPhone?</strong></summary>
+
+Almost. Apple doesn't let apps receive messages from the internet in the background without a company's server. On an iPhone, messages that came over the internet will usually appear when you open the app.
+</details>
+
+<details>
+<summary><strong>Has anyone checked the security?</strong></summary>
+
+Not yet. An independent check is planned before the first release. Until then, please don't rely on Hushpeer for anything where a leak could hurt you.
+</details>
+
+## For developers
+
+Hushpeer is written in Rust, from the app's screens down to the network. The full design is in [`HLD.md`](HLD.md), and the current state of the work is in [`docs/HANDOFF.md`](docs/HANDOFF.md).
+
+<details>
+<summary><strong>Technology</strong></summary>
+
+- **Cryptography:** X-Wing (X25519 + ML-KEM-768) for key exchange, with HQC added for prekeys; a Triple Ratchet for messages; Ed25519 + ML-DSA-65 signatures, with SLH-DSA added for account keys; ChaCha20-Poly1305 and XChaCha20-Poly1305 for the content.
+- **Network:** our own routing and mixing on top of QUIC, the public Mainline DHT, hole punching, Arti (Tor), RaptorQ for media, Bluetooth LE and Wi-Fi Aware.
+- **App:** GPUI with Material 3 Expressive components, on top of a compact message store that scrolls through histories of 100,000 messages and more.
+</details>
+
+<details>
+<summary><strong>Where things are</strong></summary>
+
+- `crates/hushpeer-core`: message store, search, text direction and saving
+- `crates/hushpeer-ui`: the shared app screens
+- `crates/hushpeer-desktop`, `crates/hushpeer-mobile`: the Windows, Linux, macOS, Android and iOS apps
+- `crates/hp-crypto`, `hp-hqc`, `hp-wire`, `hp-identity`, `hp-session`: keys, formats, accounts and sessions
+- `crates/hp-link`, `hp-net`, `hp-route`, `hp-node`, `hp-store`: connections, routing, the node and its storage
+- `crates/hp-api`, `hp-cli`: the interface for the app, and a command-line client
+- `crates/hp-sim`, `hp-netsim`, `hp-bench`: simulators and benchmarks
+</details>
+
+<details>
+<summary><strong>Build and test</strong></summary>
+
 ```bash
-# Run core & UI unit tests
+# Unit tests for the core and the UI
 cargo test -p hushpeer-core
 cargo test -p hushpeer-ui --lib
 
-# Build & run desktop app
+# Build and run the desktop app
 cargo run --release -p hushpeer-desktop
 ```
 
-Platform helper scripts:
-- **Windows**: `.\scripts\build-windows.ps1`
-- **Linux**: `./scripts/build-linux.sh`
-- **macOS & iOS**: `./scripts/build-apple.sh`
-- **Android**: `.\scripts\build-android.ps1`
+Scripts for each platform:
 
+- **Windows:** `.\scripts\build-windows.ps1`
+- **Linux:** `./scripts/build-linux.sh`
+- **macOS and iOS:** `./scripts/build-apple.sh`
+- **Android:** `.\scripts\build-android.ps1`
 </details>
