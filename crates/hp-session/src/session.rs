@@ -3,7 +3,7 @@
 
 use hp_crypto::labels::{SESSION_ACK, SESSION_HINT};
 use hp_crypto::{aead_open, aead_seal, derive_key, SecretBytes};
-use hp_wire::consts::{ENVELOPE_LEN, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN};
+use hp_wire::consts::{ENVELOPE_LEN, MAX_SKIPPED_KEYS, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN};
 use hp_wire::session::{decode_body, encode_body, pq_type, Envelope, RatchetEnvelope, RatchetHeader};
 use rand_core::CryptoRng;
 
@@ -49,6 +49,12 @@ pub fn hint(hk: &SecretBytes<32>, n_ec: u32) -> [u8; 8] {
     *derive_key::<8>(&SESSION_HINT, &m).expose_secret()
 }
 
+/// M1b §3.7 rule 6: a sending chain this long is due for another session, unless the peer was
+/// heard in this one last. Half of what a receiver can skip, so that a chain and the one after it
+/// stay within `MAX_SKIPPED_KEYS` together: the receiver read one message of a chain before the
+/// next one started, and its post-quantum numbers run on over both.
+const CHAIN_DUE: u32 = MAX_SKIPPED_KEYS / 2;
+
 /// Pieces that fit with a device message of `dm_len` bytes (M1b §7.3).
 pub fn pieces_for(next_type: u8, dm_len: usize) -> Option<usize> {
     let free = RATCHET_BODY_LEN.checked_sub(2 + dm_len)?;
@@ -78,6 +84,19 @@ impl Session {
             ec: self.ec.snapshot(),
             spqr: self.spqr.snapshot(),
         }
+    }
+
+    /// M1b §3.7 rule 6: this sending chain has had its share of envelopes. A chain ends when the
+    /// peer answers after it read something of it, which is the only proof that it reads: an
+    /// envelope of the peer that merely opens here is none.
+    pub(crate) fn due(&self) -> bool {
+        self.ec.ns >= CHAIN_DUE
+    }
+
+    /// M1b §3.7 rule 6: one envelope more, with everything since the start of the chain before
+    /// this one lost but its first message, could be past what the peer can skip.
+    pub(crate) fn full(&self) -> bool {
+        self.ec.pn.saturating_add(self.ec.ns) >= MAX_SKIPPED_KEYS
     }
 
     /// Whether a device message of `dm_len` bytes fits inline (M1b §7.3).

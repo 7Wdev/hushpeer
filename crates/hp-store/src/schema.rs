@@ -336,6 +336,10 @@ mod tests {
         assert_eq!(q, None);
         ok("UPDATE session SET quiet_days = 0").unwrap();
         assert!(ok("UPDATE session SET quiet_days = -1").is_err());
+        // rule 6: a session took no other one's place, unless it says so
+        assert_eq!(c.query_row("SELECT renewal FROM session", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        ok("UPDATE session SET renewal = 1").unwrap();
+        assert!(ok("UPDATE session SET renewal = 2").is_err());
         ok("INSERT INTO session_day (id, last_ms) VALUES (1, 1)").unwrap();
         assert!(ok("INSERT INTO session_day (id, last_ms) VALUES (2, 1)").is_err());
         // every new table carries `ver` (§7.1)

@@ -8,7 +8,7 @@ use hp_crypto::labels::{SESSION_CONTENT, SESSION_CONTENT_ID, SESSION_OBJECT_ID};
 use hp_crypto::{aead_open, aead_seal, derive_key, hash, SecretBytes, XWingPublicKey, XWingSecretKey, XwhPublicKey, XwhSecretKey};
 use hp_wire::consts::{
     BUNDLE_MAX_LIFETIME, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, HELD_ENVELOPES_MAX, HINT_WINDOW, HISTORY_RESUME, REQUEST_BODY_LEN,
-    SESSION_RETIRE_AFTER, SETUP_HOLD_MAX, SETUP_HOLD_PER_SENDER, SETUP_RESEND, SKIPPED_KEY_LIFETIME,
+    SESSIONS_PER_PEER_DEVICE, SESSION_RETIRE_AFTER, SETUP_HOLD_MAX, SETUP_HOLD_PER_SENDER, SETUP_RESEND, SKIPPED_KEY_LIFETIME,
 };
 use hp_wire::session::{ctype, Content, ContentChunk, ContentObject, DeviceMessage, DmBody, Envelope, Fragment, SetupMode};
 use hp_wire::{ContactRequest, InviteKind, SecretKey32};
@@ -232,6 +232,10 @@ pub struct Device {
     pub(crate) quiet: BTreeMap<[u8; 16], u32>,
     /// The tick that last counted a day on `quiet` (`session_day`, one row).
     pub(crate) quiet_day_ms: Option<u64>,
+    /// M1b §3.7 rule 6: the sessions that took the place of another one with the same peer device,
+    /// at either end. Rule 4 is not for them: between one of these and another session, the one
+    /// heard in last is used. Stored in the session's row (`renewal`), not in the blob.
+    pub(crate) renewals: BTreeSet<[u8; 16]>,
     pub(crate) hints: HashMap<[u8; 8], [u8; 16]>,
     pub(crate) held: Vec<(u64, [u8; ENVELOPE_LEN], u64)>,
     pub(crate) fragments: BTreeMap<[u8; 8], FragState>,
@@ -255,6 +259,10 @@ pub struct Device {
     /// Message rows whose content did not decode at the last `store::load`, loaded without
     /// parents (z1; counted so that it is noticed). Not serialised.
     pub unreadable_rows: u64,
+    /// Tests only: no new session after a long silence (§3.7 rule 6). The scripts of §13 compare one
+    /// session with the reference up to the skip limit itself, which the rule never lets it reach.
+    #[cfg(feature = "testkit")]
+    pub no_renewal: bool,
     /// Row changes not yet taken by the driver (M1-review D9): the graph and `seen_envelope` are
     /// stored as rows, not in the `engine_state` blob. Not serialised.
     pub(crate) rows: Vec<RowChange>,
@@ -367,6 +375,7 @@ impl Device {
             via: None,
             quiet: BTreeMap::new(),
             quiet_day_ms: None,
+            renewals: BTreeSet::new(),
             hints: HashMap::new(),
             held: Vec::new(),
             fragments: BTreeMap::new(),
@@ -379,6 +388,8 @@ impl Device {
             link_devices: BTreeSet::new(),
             dropped_blocked: 0,
             unreadable_rows: 0,
+            #[cfg(feature = "testkit")]
+            no_renewal: false,
             rows: Vec::new(),
             committed: Committed::default(),
         }
@@ -487,26 +498,36 @@ impl Device {
     ///
     /// A quiet session with a *lower* id than the one in use is retired but not deleted: the peer
     /// may have heard us in both, and then sends in the lower one for good (C5). It goes when the
-    /// peer uses it, as the third session (rule 3), or with the device.
+    /// peer uses it, as the third session (rule 3), or with the device. That is only for one this
+    /// device never heard anything in: a lower one it did hear in was left for another (rule 6),
+    /// and the peer sends in the one it heard last.
     fn retire_quiet_sessions(&mut self) {
         if self.quiet.is_empty() {
             return;
         }
         let days = |d: core::time::Duration| (d.as_millis() as u64 / DAY_MS) as u32;
-        let (retire, delete) = (days(SESSION_RETIRE_AFTER), days(SKIPPED_KEY_LIFETIME));
+        let (leave, retire, delete) = (days(BUNDLE_MAX_LIFETIME), days(SESSION_RETIRE_AFTER), days(SKIPPED_KEY_LIFETIME));
         let sessions = &self.sessions;
         self.quiet.retain(|id, _| sessions.iter().any(|s| &s.id == id));
         for (id, d) in self.quiet.clone() {
+            let Some(i) = self.sessions.iter().position(|s| s.id == id) else { continue };
+            // rule 3: the one of three that is leaving
+            let s = &self.sessions[i];
+            if d > leave && s.status == Status::Retired && self.sessions.iter().filter(|o| o.peer_account == s.peer_account && o.peer_device == s.peer_device).count() > SESSIONS_PER_PEER_DEVICE as usize {
+                self.sessions.remove(i);
+                self.quiet.remove(&id);
+                self.hints.retain(|_, v| *v != id);
+                continue;
+            }
             if d <= retire {
                 continue;
             }
-            let Some(i) = self.sessions.iter().position(|s| s.id == id) else { continue };
             let Some(used) = self.active_session(&self.sessions[i].peer_account, &self.sessions[i].peer_device) else { continue };
             if used == id {
                 continue;
             }
             self.sessions[i].status = Status::Retired;
-            if d > delete && id > used {
+            if d > delete && (id > used || self.sessions[i].received_any) {
                 self.sessions.remove(i);
                 self.quiet.remove(&id);
                 self.hints.retain(|_, v| *v != id);
@@ -743,42 +764,155 @@ impl Device {
         let sid = s.id;
         let (acc, dev) = (s.peer_account, s.peer_device);
         let heard = s.received_any;
+        // rule 3: with three there already, the one that is leaving goes at once
+        let old: Vec<usize> = (0..self.sessions.len()).filter(|&i| self.sessions[i].peer_account == acc && self.sessions[i].peer_device == dev).collect();
+        if old.len() > SESSIONS_PER_PEER_DEVICE as usize
+            && let Some(i) = old.into_iter().min_by_key(|&i| self.heard_rank(i))
+        {
+            let gone = self.sessions.remove(i).id;
+            self.hints.retain(|_, v| *v != gone);
+            self.quiet.remove(&gone);
+        }
         self.sessions.push(s);
         if heard {
             self.heard_in(&sid);
         }
-        // a third session for the same peer device deletes the oldest retired (or oldest) one
-        let mut same: Vec<usize> = (0..self.sessions.len()).filter(|&i| self.sessions[i].peer_account == acc && self.sessions[i].peer_device == dev).collect();
-        if same.len() > hp_wire::consts::SESSIONS_PER_PEER_DEVICE as usize {
-            same.sort_by_key(|&i| (self.sessions[i].status != Status::Retired, self.sessions[i].created_ms, self.sessions[i].id));
-            let victim = self.sessions[same[0]].id;
-            self.sessions.retain(|s| s.id != victim);
-            self.hints.retain(|_, v| *v != victim);
-            self.quiet.remove(&victim);
-        }
+        self.renewals.retain(|id| self.sessions.iter().any(|s| &s.id == id));
+        self.limit_sessions(&acc, &dev);
         self.reindex(sid);
     }
 
-    /// The session used to send to a peer device (§3.7 rules 1 and 4, C5).
+    /// M1b §3.7 rule 3: with a third session for a peer device, one of the three is leaving. It is
+    /// retired, so nothing more is sent in it, but it still opens what is on its way, until the
+    /// tick that has counted `BUNDLE_MAX_LIFETIME` in days on it deletes it, or a fourth session
+    /// takes its place. Run whenever a session is added or a message opens, since a message in the
+    /// leaving one shows that the peer uses it, and then another one leaves.
+    ///
+    /// Leaving is the one the peer was heard in longest ago, one never heard in first; but not the
+    /// newest one it was never heard in, which it may not have got yet.
+    fn limit_sessions(&mut self, acc: &[u8; 32], dev: &[u8; 16]) {
+        let mut all: Vec<usize> = (0..self.sessions.len()).filter(|&i| &self.sessions[i].peer_account == acc && &self.sessions[i].peer_device == dev).collect();
+        if all.len() <= SESSIONS_PER_PEER_DEVICE as usize {
+            return;
+        }
+        all.sort_by_key(|&i| self.heard_rank(i));
+        let newest_unheard = all.iter().copied().rfind(|&i| !self.sessions[i].received_any);
+        if let Some(i) = all.into_iter().find(|&i| Some(i) != newest_unheard) {
+            self.sessions[i].status = Status::Retired;
+            self.quiet.entry(self.sessions[i].id).or_insert(0);
+        }
+    }
+
+    /// Orders sessions with one peer device by how lately the peer was heard in them, the last one
+    /// highest. `quiet` says which that is whatever the clock did (rule 2).
+    fn heard_rank(&self, i: usize) -> (bool, bool, u64, u64, [u8; 16]) {
+        let s = &self.sessions[i];
+        (s.received_any, !self.quiet.contains_key(&s.id), s.last_recv_ms, s.created_ms, s.id)
+    }
+
+    /// The session used to send to a peer device (§3.7 rules 1, 4 and 6, C5); one that is due for
+    /// another only if it is all there is.
     fn active(&self, acc: &[u8; 32], dev: &[u8; 16]) -> Option<usize> {
-        let cand: Vec<usize> = (0..self.sessions.len())
+        self.pick(acc, dev).map(|(i, _)| i)
+    }
+
+    /// As [`Self::active`], and whether a new session is due (rule 6): every session with the peer
+    /// device has had its share of envelopes without a sign that the peer reads them.
+    fn pick(&self, acc: &[u8; 32], dev: &[u8; 16]) -> Option<(usize, bool)> {
+        let mut cand: Vec<usize> = (0..self.sessions.len())
             .filter(|&i| {
                 let s = &self.sessions[i];
-                &s.peer_account == acc && &s.peer_device == dev && s.status != Status::Retired && (s.ec.cks.is_some())
+                &s.peer_account == acc && &s.peer_device == dev && s.status != Status::Retired && s.ec.cks.is_some()
             })
             .collect();
-        let received: Vec<usize> = cand.iter().copied().filter(|&i| self.sessions[i].received_any).collect();
-        if received.len() >= 2 {
-            return received.into_iter().min_by_key(|&i| self.sessions[i].id);
+        // a new session the peer has not answered goes on as far as the peer can skip: its first
+        // chain has none before it, and a third session makes one of the others leave
+        let unanswered = |i: usize| !self.sessions[i].received_any && self.renewals.contains(&self.sessions[i].id);
+        let fresh = |i: &usize| !self.sessions[*i].full() && (!self.sessions[*i].due() || unanswered(*i)) && !self.stale_renewal(*i);
+        // rule 1: the ones the peer was heard in first
+        if let Some(i) = self.used_of(cand.iter().copied().filter(|i| self.sessions[*i].received_any && fresh(i)).collect()) {
+            return Some((i, false));
         }
-        if let Some(&i) = received.iter().max_by_key(|&&i| (self.sessions[i].last_recv_ms, self.sessions[i].id)) {
-            return Some(i);
+        let unheard: Vec<usize> = cand.iter().copied().filter(|i| !self.sessions[*i].received_any && fresh(i)).collect();
+        // a new one, unless the peer was heard in the old one since: then it had not read the new
+        // one yet, and it can still skip as far as `full` in the old one
+        let newest = |v: &[usize]| v.iter().copied().max_by_key(|&i| (self.sessions[i].created_ms, self.sessions[i].id));
+        let quiet = |i: &usize| self.quiet.contains_key(&self.sessions[*i].id);
+        if let Some(i) = newest(&unheard.iter().copied().filter(|i| !quiet(i)).collect::<Vec<_>>()) {
+            return Some((i, false));
         }
-        cand.into_iter().max_by_key(|&i| (self.sessions[i].created_ms, self.sessions[i].id))
+        if !unheard.is_empty()
+            && let Some(i) = cand.iter().copied().find(|i| self.sessions[*i].received_any && !quiet(i) && !self.sessions[*i].full())
+        {
+            return Some((i, false));
+        }
+        if let Some(i) = newest(&unheard) {
+            return Some((i, false));
+        }
+        // all due: the last one heard in, or the newest
+        cand.sort_by_key(|&i| self.heard_rank(i));
+        cand.last().map(|&i| (i, true))
+    }
+
+    /// Of sessions the peer was heard in: the one it was heard in last, but between two that both
+    /// ends started at the same time the lower id (rule 4, C5).
+    fn used_of(&self, heard: Vec<usize>) -> Option<usize> {
+        if heard.iter().any(|&i| self.renewals.contains(&self.sessions[i].id)) {
+            return heard.into_iter().max_by_key(|&i| self.heard_rank(i));
+        }
+        heard.into_iter().min_by_key(|&i| self.sessions[i].id)
+    }
+
+    /// Rule 6: a new session the peer never answered, whose setup names an older prekey than the
+    /// peer's newest record here. The peer may have deleted that prekey, and then opens nothing in
+    /// it.
+    fn stale_renewal(&self, i: usize) -> bool {
+        let s = &self.sessions[i];
+        if s.received_any || !s.a2b || !self.renewals.contains(&s.id) {
+            return false;
+        }
+        // the kept setup: its object type, then the message, whose prekey id is bytes 3..7 (§3.3)
+        let Some(id) = self.setups.get(&s.id).and_then(|o| o.get(4..8)).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(u32::from_be_bytes) else { return false };
+        self.known.iter().any(|k| k.account == s.peer_account && k.device_id == s.peer_device && k.spk_id > id)
+    }
+
+    /// The session for the next envelope to a peer device, after a setup for a new one where that
+    /// is due (rule 6). The setup and the new session are in the same step, and so in the same
+    /// commit, as the envelope. Where no setup can be made that the peer could open, the old
+    /// session goes on.
+    fn session_for(&mut self, acc: &[u8; 32], dev: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> Option<[u8; 16]> {
+        let (i, due) = self.pick(acc, dev)?;
+        let old = self.sessions[i].id;
+        if !due {
+            return Some(old);
+        }
+        #[cfg(feature = "testkit")]
+        if self.no_renewal {
+            return Some(old);
+        }
+        // a contact request that is not accepted yet: the peer opens no other setup from here
+        if self.setups.get(&old).is_some_and(|o| o.first() != Some(&0x01)) {
+            return Some(old);
+        }
+        // no record yet (id 0), or a provisional contact, whose keys here are this device's own
+        let own = self.dik.public_key();
+        let Some(to) = self.known.iter().find(|k| &k.account == acc && &k.device_id == dev && k.spk_id != 0 && k.dik_pub != own).cloned() else { return Some(old) };
+        match self.start(&to, None, true, now_ms, rng) {
+            Ok((id, e)) => {
+                ev.extend(e);
+                Some(id)
+            }
+            Err(_) => Some(old),
+        }
     }
 
     /// `setup D_from D_to` / `invite_setup` (M1b §3.2, §13.4).
     pub fn setup(&mut self, to: &Known, invite: Option<(&SecretBytes<32>, &[u8; REQUEST_BODY_LEN])>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        self.start(to, invite, false, now_ms, rng).map(|(_, ev)| ev)
+    }
+
+    /// `setup`; `renewal`: in place of another session (rule 6). The new session's id with it.
+    fn start(&mut self, to: &Known, invite: Option<(&SecretBytes<32>, &[u8; REQUEST_BODY_LEN])>, renewal: bool, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<([u8; 16], Vec<Event>), SessionError> {
         let mut ev = Vec::new();
         let st = SetupTo {
             mode: if invite.is_some() { SetupMode::Invite } else { SetupMode::Contact },
@@ -803,9 +937,13 @@ impl Device {
             ev.push(Event::Emit { envelope: f, to: Some(To { account: to.account, device: to.device_id }) });
             ev.push(Event::FragmentAck { object_id: oid, index: i as u8, ack: setup::fragment_ack(&setup_secret, i as u8) });
         }
-        self.setups.insert(sess.id, [&[obj_type][..], &obj].concat());
+        let id = sess.id;
+        self.setups.insert(id, [&[obj_type][..], &obj].concat());
         self.add_session(sess);
-        Ok(ev)
+        if renewal {
+            self.renewals.insert(id);
+        }
+        Ok((id, ev))
     }
 
     /// `send` of a content object to an account (M1b §7.2).
@@ -890,8 +1028,8 @@ impl Device {
     fn send_dms(&mut self, recips: &[([u8; 32], [u8; 16])], bytes: &[u8], dm_for: &dyn Fn(&[u8; 32], DmBody) -> DeviceMessage, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> Result<(), SessionError> {
         let mut with_session = Vec::new();
         for (acc, dev) in recips {
-            match self.active(acc, dev) {
-                Some(i) => with_session.push((*acc, *dev, self.sessions[i].id)),
+            match self.session_for(acc, dev, now_ms, rng, ev) {
+                Some(sid) => with_session.push((*acc, *dev, sid)),
                 None => ev.push(Event::NoSession { to: To { account: *acc, device: *dev } }),
             }
         }
@@ -1048,7 +1186,8 @@ impl Device {
         let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ephemeral(bytes) }.encode()?;
         let devs: Vec<[u8; 16]> = self.known.iter().filter(|k| &k.account == to_account).map(|k| k.device_id).collect();
         for dev in devs {
-            let Some(i) = self.active(to_account, &dev) else { continue };
+            // typing starts no session (rule 6)
+            let Some((i, false)) = self.pick(to_account, &dev) else { continue };
             if self.sessions[i].status != Status::Established || !self.sessions[i].fits(dm.len()) {
                 continue;
             }
@@ -1235,9 +1374,14 @@ impl Device {
                         s.peer_account.copy_from_slice(b);
                     }
                 }
-                let (acc, dev) = (s.peer_account, s.peer_device);
+                let (acc, dev, id) = (s.peer_account, s.peer_device, s.id);
+                // rule 6: the peer started it although it was heard in another one before
+                let renewal = self.sessions.iter().any(|o| o.peer_account == acc && o.peer_device == dev && o.received_any);
                 self.decrypted += 1;
                 self.add_session(s);
+                if renewal {
+                    self.renewals.insert(id);
+                }
                 self.on_dm(&o.first_dm, &acc, &dev, ev);
                 "ok"
             }
@@ -1284,6 +1428,7 @@ impl Device {
             let (acc, dev, sid) = (s.peer_account, s.peer_device, s.id);
             self.sessions[i] = s;
             self.heard_in(&sid);
+            self.limit_sessions(&acc, &dev);
             self.decrypted += 1;
             self.reindex(sid);
             self.on_dm(&dm, &acc, &dev, ev);

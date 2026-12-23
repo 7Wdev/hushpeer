@@ -2961,9 +2961,13 @@ fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutR
             SEv::Msg { id, .. } => mid = Some(*id),
             SEv::Emit { envelope, to } => {
                 let ack = match evs.get(i + 1) {
-                    Some(SEv::Ack { tag: None, ack }) => Some(*ack),
+                    Some(SEv::Ack { tag: None, ack } | SEv::FragmentAck { ack, .. }) => Some(*ack),
                     _ => None,
                 };
+                // a setup that goes with the message (M1b §3.7 rules 5 and 6) is not a copy of it:
+                // its fragments do not name it, so a relay carrying one, or a routing ack of one,
+                // says nothing of the message
+                let setup = matches!(Envelope::decode(&envelope[..]), Ok(Envelope::Fragment(_)));
                 // the session names the account with the device: a device id alone could be
                 // claimed by any contact's manifest (Stand-in's review of step 5, finding 1)
                 let accs: Vec<[u8; 32]> = match to {
@@ -2975,11 +2979,11 @@ fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutR
                         envelope: *envelope,
                         to_account: Some(to_acc),
                         to_device: to.map(|t| t.device),
-                        kind: 0,
+                        kind: u8::from(setup),
                         conv_id: Some(conv),
                         // a copy for an own device (`self_sync`) does not name the message: a
                         // relay carrying it says nothing of the contact's copy (`Carried`)
-                        message_id: if to_acc == *own { None } else { mid },
+                        message_id: if setup || to_acc == *own { None } else { mid },
                         ack_secret: ack,
                         tag0: None,
                         expiry_ms: now + outbound::LIFETIME_MS,
@@ -3840,7 +3844,7 @@ impl Live {
                 Some(evs) => {
                     // the re-sent message keeps its id: its routing ack marks it acknowledged
                     let (mut rows, _) = out_rows(&o.conv, &own, &evs, now);
-                    for r in rows.iter_mut().filter(|r| r.to_account == Some(o.conv)) {
+                    for r in rows.iter_mut().filter(|r| r.kind == 0 && r.to_account == Some(o.conv)) {
                         r.message_id = Some(o.id);
                     }
                     self.out.extend(rows);
@@ -3884,7 +3888,8 @@ impl Live {
                         self.sync_frames.push((link, pt));
                     }
                 }
-                e @ SEv::Emit { .. } => rest.push(e),
+                // a setup's fragments, each with its routing ack
+                e @ (SEv::Emit { .. } | SEv::FragmentAck { .. }) => rest.push(e),
                 _ => {}
             }
         }
@@ -5485,6 +5490,38 @@ mod own_delivery_tests {
         let (rows, _) = out_rows(&B, &A, &evs, T0);
         assert!(rows.iter().any(|r| r.to_device.is_none()));
         assert!(rows.iter().all(|r| r.to_account == Some(B)));
+    }
+
+    /// M1b §3.7 rule 6: a message that goes in a new session after a long silence takes the setup
+    /// with it. The setup's fragments go to the device it is for, each with its own routing ack
+    /// secret, and do not name the message: a relay carrying one, or its routing ack, is no copy of
+    /// the message on its way. Sent again later (rule 5) they do not name it either.
+    #[test]
+    fn a_new_sessions_setup_goes_with_the_message_but_does_not_name_it() {
+        let mut rng = TestRng::seeded(34);
+        let (mut a1, a2, b1) = (dev(1, A), dev(2, A), dev(3, B));
+        a1.known = vec![known(&b1, B, 3), known(&a2, A, 2)];
+        for k in a1.known.clone() {
+            a1.setup(&k, None, T0, &mut rng).unwrap();
+        }
+        let mut say = |a1: &mut Device, k: u64, now: u64| {
+            let c = ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: format!("message {k}").into_bytes() };
+            out_rows(&B, &A, &a1.send_content(&B, &c, now, &mut rng).unwrap(), now)
+        };
+        let is_setup = |r: &hp_session::store::OutRow| r.envelope[1] == 3;
+        let (k, (rows, mid)) = (0..1_100).map(|k| (k, say(&mut a1, k, T0))).find(|(_, (rows, _))| rows.iter().any(is_setup)).expect("a new session");
+        assert!(k > 900, "{k}");
+        for (acc, d) in [(A, 2), (B, 3)] {
+            let of: Vec<_> = rows.iter().filter(|r| r.to_account == Some(acc) && r.to_device == Some([d; 16])).collect();
+            let (setup, text): (Vec<_>, Vec<_>) = of.into_iter().partition(|r| is_setup(r));
+            assert!(setup.len() > 1 && text.len() == 1);
+            assert!(setup.iter().all(|r| r.kind == 1 && r.ack_secret.is_some() && r.message_id.is_none()));
+            assert_eq!((text[0].kind, text[0].message_id), (0, if acc == B { mid } else { None }));
+        }
+        assert_eq!(rows.iter().map(|r| r.ack_secret).collect::<std::collections::BTreeSet<_>>().len(), rows.len(), "every row its own");
+        let (again, mid) = say(&mut a1, k + 1, T0 + 600_000);
+        assert!(again.iter().filter(|r| is_setup(r)).count() > 1);
+        assert!(again.iter().all(|r| r.message_id.is_none() || (!is_setup(r) && r.message_id == mid)));
     }
 
     fn tmp(name: &str) -> std::path::PathBuf {
@@ -8039,7 +8076,7 @@ mod forward_tests {
             let peer = if x.kind == forward::KIND_FORWARD { own } else { x.conv };
             let (mut r, _) = out_rows(&peer, &own, &e, now);
             if x.kind == forward::KIND_RESEND {
-                for r in r.iter_mut().filter(|r| r.to_account == Some(x.conv)) {
+                for r in r.iter_mut().filter(|r| r.kind == 0 && r.to_account == Some(x.conv)) {
                     r.message_id = Some(x.id);
                 }
             }

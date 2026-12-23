@@ -78,15 +78,17 @@ fn h16(b: &[u8]) -> [u8; 16] {
 }
 
 /// The session row's fields that change with the session.
-type SessionRow = ([u8; 16], [u8; 16], [u8; 32], [u8; 16], i64, Vec<u8>, u64, Option<u32>);
+type SessionRow = ([u8; 16], [u8; 16], [u8; 32], [u8; 16], i64, Vec<u8>, u64, Option<u32>, bool);
 
-/// The fingerprint of a session's row: its state and the days counted on it (M1b §3.7 rule 2).
-fn session_mark(enc: &[u8], quiet: Option<u32>) -> [u8; 32] {
+/// The fingerprint of a session's row: its state, the days counted on it and whether it took the
+/// place of another one (M1b §3.7 rules 2 and 6).
+fn session_mark(enc: &[u8], quiet: Option<u32>, renewal: bool) -> [u8; 32] {
     let mut b = zeroize::Zeroizing::new(Vec::with_capacity(enc.len() + 5));
     b.extend_from_slice(enc);
     if let Some(d) = quiet {
         b.extend_from_slice(&d.to_be_bytes());
     }
+    b.push(u8::from(renewal));
     hash(&b)
 }
 /// A pending pointer row: content id, sealed pointer, length, count, conversation, sender account, sender device.
@@ -126,11 +128,12 @@ pub fn commit_rows(
     for s in &dev.sessions {
         let enc = zeroize::Zeroizing::new(crate::state::encode(s));
         let quiet = dev.quiet.get(&s.id).copied();
-        let h = session_mark(&enc, quiet);
+        let renewal = dev.renewals.contains(&s.id);
+        let h = session_mark(&enc, quiet, renewal);
         sess_now.insert(s.id, h);
         if dev.committed.sessions.get(&s.id) != Some(&h) {
             let sealed = sealer.seal(rng, "session", "state_sealed", &s.id, &enc)?;
-            sess_put.push((s.id, s.setup_id, s.peer_account, s.peer_device, s.status as i64, sealed, s.last_recv_ms, quiet));
+            sess_put.push((s.id, s.setup_id, s.peer_account, s.peer_device, s.status as i64, sealed, s.last_recv_ms, quiet, renewal));
         }
     }
     let sess_del: Vec<[u8; 16]> = dev.committed.sessions.keys().filter(|k| !sess_now.contains_key(*k)).copied().collect();
@@ -166,10 +169,10 @@ pub fn commit_rows(
     let (fragments, chunks, pointers, seen_setup) = (&dev.fragments, &dev.chunks, &dev.pointers, &dev.seen_setup);
     store.transaction(|tx, _| {
         tx.execute("INSERT OR REPLACE INTO engine_state (id, blob_sealed, saved_ms) VALUES (1, ?1, ?2)", params![sealed_rest, now_ms as i64])?;
-        for (id, setup, pa, pd, st, sealed, lr, quiet) in &sess_put {
+        for (id, setup, pa, pd, st, sealed, lr, quiet, renewal) in &sess_put {
             tx.execute(
-                "INSERT OR REPLACE INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, last_recv_ms, updated_ms, quiet_days) VALUES (?1, ?2, ?3, ?4, ?5, 2, ?6, ?7, ?8, ?9)",
-                params![&id[..], &setup[..], &pa[..], &pd[..], st, sealed, *lr as i64, now_ms as i64, quiet.map(i64::from)],
+                "INSERT OR REPLACE INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, last_recv_ms, updated_ms, quiet_days, renewal) VALUES (?1, ?2, ?3, ?4, ?5, 2, ?6, ?7, ?8, ?9, ?10)",
+                params![&id[..], &setup[..], &pa[..], &pd[..], st, sealed, *lr as i64, now_ms as i64, quiet.map(i64::from), renewal],
             )?;
         }
         if let Some(day) = quiet_day
@@ -336,17 +339,20 @@ pub fn release(store: &mut Store) -> Result<Vec<[u8; ENVELOPE_LEN]>, StoreError>
 fn load_rows(store: &Store, d: &mut Device) -> Result<(), StoreError> {
     let sealer = store.sealer();
     {
-        let mut st = store.conn().prepare("SELECT session_id, state_sealed, quiet_days FROM session ORDER BY session_id")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Option<i64>>(2)?)))?;
+        let mut st = store.conn().prepare("SELECT session_id, state_sealed, quiet_days, renewal FROM session ORDER BY session_id")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, bool>(3)?)))?;
         for row in rows {
-            let (id, sealed, quiet) = row?;
+            let (id, sealed, quiet, renewal) = row?;
             let id: [u8; 16] = arr(&id, "session_id")?;
             let quiet = quiet.map(u32::try_from).transpose().map_err(|_| StoreError::Corrupt("session quiet_days"))?;
             let enc = sealer.open("session", "state_sealed", &id, &sealed)?;
             let s = crate::state::decode(enc.expose_secret()).map_err(|_| StoreError::Corrupt("session state"))?;
-            d.committed.sessions.insert(id, session_mark(enc.expose_secret(), quiet));
+            d.committed.sessions.insert(id, session_mark(enc.expose_secret(), quiet, renewal));
             if let Some(q) = quiet {
                 d.quiet.insert(id, q);
+            }
+            if renewal {
+                d.renewals.insert(id);
             }
             d.sessions.push(s);
         }

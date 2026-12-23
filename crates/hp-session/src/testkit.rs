@@ -244,6 +244,7 @@ pub fn run(script: &Script) -> Result<String, String> {
         })
         .collect();
     for (n, d, _) in devs.iter_mut() {
+        d.no_renewal = true;
         d.known = known.iter().filter(|(m, _)| m != n).map(|(_, k)| k.clone()).collect();
     }
     let name_of = |id: &[u8; 16]| known.iter().find(|(_, k)| &k.device_id == id).map(|(n, _)| n.clone()).unwrap_or_else(|| hex(id));

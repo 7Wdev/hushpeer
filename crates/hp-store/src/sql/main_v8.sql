@@ -162,3 +162,7 @@ ALTER TABLE session ADD COLUMN quiet_days INTEGER CHECK (quiet_days IS NULL OR q
 CREATE TABLE session_day (           -- the tick that last counted a day on quiet_days, as forward_day
   id INTEGER PRIMARY KEY CHECK (id = 1), last_ms INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
+-- M1b §3.7 rule 6 (orch, issue #1, 7976604232): 1 for a session that took the place of another one
+-- with the same peer device, started here or by the peer. The next envelope then goes in the one
+-- the peer was heard in last, not in the one with the lower id (rule 4).
+ALTER TABLE session ADD COLUMN renewal INTEGER NOT NULL DEFAULT 0 CHECK (renewal IN (0, 1));
