@@ -49,6 +49,8 @@ impl Default for AnchorQuotas {
 pub enum From {
     Own,
     Link(u64),
+    /// An anchor's hold whose sender has no link now: the sender's key (`Input::SetLinkClient`).
+    Gone(u64),
     Internet,
 }
 
@@ -108,9 +110,13 @@ pub struct Held {
     /// E2: received from a radio neighbour while this device is online; terminal on radio
     /// (oracle exchange and case D to its own recipient only).
     pub via_gateway: bool,
-    /// M4: an own bundle not yet sent on any link (since it was handed to the router). No peer
-    /// can hold it, so a summary Bloom hit for it is a false positive.
+    /// M4: not yet sent on any link since this router has it. No peer can hold such an own
+    /// bundle, so a summary Bloom hit for it is a false positive; for another's bundle (M5a) it is
+    /// one unless the peer got it elsewhere. False after a restart, but for an own bundle.
     pub unsent: bool,
+    /// M5a: an own bundle that hasn't gone out on any link in this run, and of which nothing was
+    /// written about a stranger that had it before. No `AckRequest` names it (M2 §4.4).
+    pub not_out: bool,
     /// M5a: an own bundle whose last copies went over by L or F. From then on nothing tells it
     /// from a relayed one (`acts_own`): it is decided, queued, listed and evicted as one, though it
     /// stays charged to the own store.
@@ -130,6 +136,12 @@ impl Held {
     pub fn commit(&self) -> [u8; 8] {
         self.bundle.tags()[4]
     }
+    /// Whether an `AckRequest` may name this bundle at `now_ms` (M2 §4.4): not before it could have
+    /// left this device, or a peer would hear of it before its mix delay is over, and of an own one
+    /// before anybody has it.
+    pub fn askable(&self, now_ms: u64) -> bool {
+        !self.not_out && now_ms >= self.eligible_at_ms
+    }
     /// Whether this is an own bundle that has not been handed over whole yet (M5a: after that its
     /// author treats it as any relay would).
     pub fn acts_own(&self) -> bool {
@@ -147,6 +159,11 @@ impl Held {
         }
     }
 }
+
+/// `store_free_kib` of a device whose relay store has room; 0 says that it has none, or is paused.
+/// The receiver asks nothing else, and the real number would be a mark to know a device by after
+/// its link identity has changed (M5a, issue #1, 2026-12-23).
+pub const STORE_ROOM: u32 = 1;
 
 pub const ITEM_SIZE: u64 = BUNDLE_LEN as u64 + STORE_ITEM_OVERHEAD;
 
@@ -263,14 +280,11 @@ impl Stores {
         self.used_own + self.aside.len() as u64 * ITEM_SIZE
     }
 
-    /// The free relay store, in bytes, as this device announces it. M5a: a bundle without a copy
-    /// leaves its room to any other. Own bundles count as relayed ones do, so that the number does
-    /// not change differently when an author hands its bundle on; but with room left it is never 0,
-    /// which would say "full".
-    pub fn relay_free(&self, quota: u64) -> u64 {
-        let room = (quota + self.used_bare).saturating_sub(self.used_relay + self.used_handed_on);
-        let even = (quota + self.used_bare).saturating_sub(self.used_relay + self.used_own);
-        if room >= ITEM_SIZE { even.max(1024) } else { room }
+    /// Whether the relay store takes another bundle without dropping one that has copies: a bundle
+    /// without a copy leaves its room to any other (M5a), and an own one handed on fills it as a
+    /// relay's does. How much room there is stays here ([`STORE_ROOM`]).
+    pub fn relay_has_room(&self, quota: u64) -> bool {
+        (quota + self.used_bare).saturating_sub(self.used_relay + self.used_handed_on) >= ITEM_SIZE
     }
 
     /// Changes a held bundle (its copies, `handed_on`) and keeps the indexes with it.

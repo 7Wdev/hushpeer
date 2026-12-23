@@ -340,6 +340,30 @@ fn m5_a_blocked_owners_duty_ends_and_its_bucket_is_deleted() {
     assert_eq!(on_ask(&mut m, &c, &ask(2, 1, 1), T0 + 2 * HOUR, u64::MAX, T0 + 2 * HOUR), AskOutcome::Ignored);
 }
 
+/// §5.6: the duty ends in one file and the bucket is deleted in another. A stop between the two
+/// leaves the bucket behind, and the next start deletes it.
+#[test]
+fn a_bucket_that_a_stop_left_behind_after_a_block_goes_at_the_next_start() {
+    let mut m = me("mbox-ownerless", 77);
+    let (served, released, blocked) = (acc(1), acc(2), acc(3));
+    add_contacts(&mut m, &[served, released, blocked]);
+    for (o, k) in [(served, 1), (released, 2), (blocked, 3)] {
+        assert_eq!(on_ask(&mut m, &o, &ask(0, k, MAILBOX_QUOTA_PER_OWNER), T0, u64::MAX, T0), accept(0));
+        put_item(&mut m, &o, k, 100, T0, T0 + 20 * DAY);
+    }
+    assert!(mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &released, &MailboxRelease { slot: 0 }, T0 + 1, T0 + 1, &mut m.n.rng).unwrap());
+    account::block(&mut m.n.store, &blocked, 1, T0 + 2).unwrap();
+    // as a stop between the block's commit and the bucket's deletion leaves it
+    put_item(&mut m, &blocked, 3, 100, T0, T0 + 20 * DAY);
+    let before = m.n.store.relay().kind_used(BucketKind::Mailbox).unwrap();
+
+    assert_eq!(mailbox_store::drop_ownerless_buckets(&mut m.n.store).unwrap(), 1);
+    assert_eq!(m.n.store.relay().owners(BucketKind::Mailbox).unwrap(), [served.to_vec(), released.to_vec()], "the served owner's stays, and the released one's until it holds nothing");
+    assert_eq!(m.n.store.relay().kind_used(BucketKind::Mailbox).unwrap(), before / 3 * 2);
+    m.n.store.relay().check_invariant().unwrap();
+    assert_eq!(mailbox_store::drop_ownerless_buckets(&mut m.n.store).unwrap(), 0, "once");
+}
+
 /// The same (§5.6) for a removed contact (an op of an own device) and for every other way a block
 /// gets here: the lists of a version 1 and a version 2 backup. The duty ends in the commit, the
 /// bucket is deleted, and another owner keeps both.

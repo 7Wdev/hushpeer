@@ -400,6 +400,13 @@ impl RelayStore {
         Ok(v)
     }
 
+    /// The owners that have a bucket of `kind`, ascending.
+    pub fn owners(&self, kind: BucketKind) -> Result<Vec<Vec<u8>>> {
+        let mut st = self.conn.prepare("SELECT owner FROM bucket WHERE kind = ?1 ORDER BY owner")?;
+        let it = st.query_map([kind as i64], |r| r.get(0))?;
+        Ok(it.collect::<core::result::Result<_, _>>()?)
+    }
+
     /// Deletes the bucket of `(kind, owner)` with every item it holds, and takes their bytes off
     /// the total (M5a §5.6: a blocked owner's mailbox bucket). Returns how many items went; a
     /// missing bucket changes nothing. One transaction.

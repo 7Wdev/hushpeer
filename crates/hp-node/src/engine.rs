@@ -1074,6 +1074,8 @@ impl Engine {
         // with the own bundles that a stranger had, in the order they were written: a restart must
         // not tell an author from a relay (HLD §9)
         let (again, own_after) = own_bundles(&mut store).map_err(|e| format!("own bundles: {e:?}"))?;
+        // a stop right after a block may have left the bucket of an owner no longer served (M5a §5.6)
+        hp_identity::mailbox_store::drop_ownerless_buckets(&mut store).map_err(|e| format!("mailbox buckets: {e:?}"))?;
         let carried = store.relay().carried().map_err(|e| format!("relay: {e:?}"))?;
         let mailbox = store.relay().items(BucketKind::Mailbox).map_err(|e| format!("relay: {e:?}"))?;
         let restored = carried.len() + mailbox.len() + again.len();
@@ -14758,6 +14760,26 @@ mod given_tests {
         e.live.as_mut().unwrap().dirty = true;
         e.commit_and_release();
         (e, rt)
+    }
+
+    /// M5a §5.6: what a stop right after a block left in the bucket of an owner no longer served is
+    /// gone after the next start, before it could reach the router.
+    #[test]
+    fn a_start_deletes_the_bucket_of_an_owner_that_is_no_longer_served() {
+        let Own { dirs, vault_e, mut store_e, dev_e, .. } = linked("ownerless", 96);
+        let r = store_e.relay();
+        let b = r.ensure_bucket(hp_store::BucketKind::Mailbox, &[0x77; 32], 1 << 20).unwrap();
+        r.put(b, &[7; 16], 0, T0, T0 + 86_400_000, &[7; 100], hp_store::PutPolicy::Reject).unwrap();
+        hp_session::store::commit_rows(&mut store_e, &mut { dev_e }, &[], T0, &mut TestRng::seeded(9), |_| Ok(())).unwrap();
+        drop(store_e);
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), T0 + 1);
+        let relay = eng.live.as_mut().unwrap().store.relay();
+        assert!(relay.items(hp_store::BucketKind::Mailbox).unwrap().is_empty());
+        assert_eq!(relay.kind_used(hp_store::BucketKind::Mailbox).unwrap(), 0);
+        drop((eng, rt));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     /// Link 7 from E's router to a stranger's, for `secs`: how many bundles the stranger got.
