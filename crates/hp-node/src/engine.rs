@@ -9696,7 +9696,8 @@ mod duty_tests {
                     assert!(b.tags()[1..4].iter().all(|t| !of(6, 7).contains(t) && !of(8, 7).contains(t)), "random slots");
                     assert_eq!(life, outbound::LIFETIME_MS, "{duty}: the usual lifetime, as without mailboxes");
                 } else {
-                    let other = of(if *a == v { 6 } else { 8 }, 3);
+                    // one mailbox left: its tags of the last day it lists and of the two days before (§5.3)
+                    let other = &of(if *a == v { 6 } else { 8 }, 4) - &of(if *a == v { 6 } else { 8 }, 1);
                     assert_eq!(b.tags()[1..4].iter().copied().collect::<BTreeSet<_>>(), other, "{duty}: the other mailbox takes the slots");
                     assert!(life > 20 * DAY, "{duty}: the mailbox lifetime");
                 }
