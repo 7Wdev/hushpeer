@@ -271,6 +271,41 @@ struct Link {
     diag_peer_tbf: Option<(Vec<u16>, Vec<u16>)>,
 }
 
+/// Anchor: the commits of the holds given to their clients. A hold goes over whole, so nothing here
+/// matches the client's ack afterwards, yet the sender waits for it: this node asks the client for it
+/// as for the ack of a bundle it holds. At most `ack_gossip_max`, the soonest to expire dropped.
+#[derive(Default)]
+struct Given {
+    /// By commit: the bundle's expiry, the link it went on and that link's client.
+    by_commit: BTreeMap<[u8; 8], (u32, LinkId, Option<u64>)>,
+    by_expiry: BTreeSet<(u32, [u8; 8])>,
+}
+
+impl Given {
+    fn insert(&mut self, c: [u8; 8], expiry_min: u32, link: LinkId, client: Option<u64>, max: usize) {
+        self.remove(&c);
+        self.by_commit.insert(c, (expiry_min, link, client));
+        self.by_expiry.insert((expiry_min, c));
+        while self.by_commit.len() > max && self.pop_first() {}
+    }
+    /// The bundle's expiry, if it was given.
+    fn remove(&mut self, c: &[u8; 8]) -> Option<u32> {
+        let (e, ..) = self.by_commit.remove(c)?;
+        self.by_expiry.remove(&(e, *c));
+        Some(e)
+    }
+    fn pop_first(&mut self) -> bool {
+        self.by_expiry.pop_first().is_some_and(|(_, c)| self.by_commit.remove(&c).is_some())
+    }
+    fn expire(&mut self, now_min: u32) {
+        while self.by_expiry.first().is_some_and(|(e, _)| *e <= now_min) && self.pop_first() {}
+    }
+    /// What was given on `link`, or to its client on another one.
+    fn on(&self, link: LinkId, client: Option<u64>) -> impl Iterator<Item = &[u8; 8]> {
+        self.by_commit.iter().filter(move |(_, (_, l, c))| *l == link || (client.is_some() && *c == client)).map(|(c, _)| c)
+    }
+}
+
 /// M4 deferred delete: copies handed to `link` by L, F or R, not yet confirmed by its summary.
 /// `whole` holds the sender's entry as it was when the handover took its last copies (L, F; it
 /// stays held with 0 copies, M5a) or removed it (an anchor's hold).
@@ -356,6 +391,8 @@ pub struct Router {
     /// M4 deferred delete (C2): copies handed over by L, F or R that the peer has not yet
     /// confirmed in a newer summary. Restored when it does not list them, or when the link ends.
     handed: Vec<Handed>,
+    /// Anchor: the holds given to their clients whose ack has not come.
+    anchor_given: Given,
     /// M4 §15.15: own bundles without postage → the bound links they may go out on (case D);
     /// more than one for a content chunk to an account tag (M5a, one per device of the account).
     direct: HashMap<[u8; 16], BTreeSet<LinkId>>,
@@ -427,6 +464,7 @@ impl Router {
             uplinked_ids: BTreeSet::new(),
             released: BTreeMap::new(),
             handed: Vec::new(),
+            anchor_given: Given::default(),
             direct: HashMap::new(),
             bound: BTreeSet::new(),
             parked: Vec::new(),
@@ -1244,6 +1282,7 @@ impl Router {
         let now_min = min_of(now_ms);
         self.acks.expire(now_min);
         self.gossip.expire(now_ms, self.p.gossip_life_ms);
+        self.anchor_given.expire(now_min);
         // case P by expiry (stored expiry, C3)
         let expired: Vec<[u8; 16]> = self.stores.held.iter().filter(|(_, h)| h.stored_expiry_min <= now_min).map(|(id, _)| *id).collect();
         for id in expired {
@@ -1662,6 +1701,12 @@ impl Router {
                         want.push((h.arrival_seq, c));
                     }
                 }
+                // an anchor's hold that this client has had
+                for c in self.anchor_given.on(link, self.link_client.get(&link).copied()) {
+                    if !self.acks.contains(c) && seen.insert(*c) && bloom_test(&k.salt, &b, c) {
+                        want.push((u64::MAX, *c));
+                    }
+                }
                 want.sort();
                 want.truncate(room);
                 if let Some(k) = self.links.get_mut(&link) {
@@ -1785,11 +1830,15 @@ impl Router {
         // ack is news to its author as little as to a relay: known by its secret, it went to the main
         // table and a new offer on every link, where a relay's goes to the gossip table
         let own = !self.p.m5_stays && self.own_secrets.get(&c).is_some_and(|x| *x == s);
-        if ids.is_empty() && !own {
+        // an anchor's hold that its client has: as a copy still held here, so that the ack goes on to
+        // the sender at once. From the gossip table it would be pushed only when the sender's own
+        // table changes, and on quiet standing links that is never
+        let given = self.anchor_given.remove(&c);
+        if ids.is_empty() && !own && given.is_none() {
             return false;
         }
         self.gossip.remove(&c);
-        let exp = ids.iter().filter_map(|id| self.stores.held.get(id)).map(|h| h.stored_expiry_min.max(h.bundle.expiry())).max().unwrap_or(min_of(self.now_ms) + 72 * 60);
+        let exp = ids.iter().filter_map(|id| self.stores.held.get(id)).map(|h| h.stored_expiry_min.max(h.bundle.expiry())).chain(given).max().unwrap_or(min_of(self.now_ms) + 72 * 60);
         self.acks.insert(c, s, exp, self.p.ack_table_max);
         for id in ids {
             self.stores.remove(&id);
@@ -2537,6 +2586,9 @@ impl Router {
         // acknowledged (request fragments) would otherwise fill a reserved tag until they expired,
         // and new requests would be refused while the client is online.
         let anchored = matches!(h.store, StoreKind::Anchor(_) | StoreKind::Reserved(_)) && case == Case::D;
+        if anchored {
+            self.anchor_given.insert(h.commit(), h.bundle.expiry(), link, self.link_client.get(&link).copied(), self.p.ack_gossip_max);
+        }
         // M4 deferred delete: L, F and R's given copies, and an anchor's holds handed to its client,
         // wait for the peer's next summary
         let defer = self.p.m4_deferred_delete && h.bundle.kind() != BundleKind::Symbol && (matches!(case, Case::L | Case::F | Case::R) || anchored);

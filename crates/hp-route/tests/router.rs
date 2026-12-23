@@ -1482,6 +1482,54 @@ fn two_anchors_of_one_client_do_not_pass_its_holds_to_each_other() {
     assert!(s3.to_session.iter().any(|ts| ts.0 == 1 && ts.1 == id), "the client's session has it");
 }
 
+/// Sender S, anchor or relay R and client C on standing links: how long after S wrote to C it knows
+/// that C has it, up to an hour. Nothing else is sent. `anchored`: R serves C's tag.
+fn ack_over_standing_links(anchored: bool, seed: u64) -> Option<u64> {
+    let mut rng = TestRng::seeded(seed);
+    let (mut s, mut r, mut c) = (node(1, vec![]), node(2, vec![]), node(3, vec![]));
+    let t = dev_tag(3, T0);
+    if anchored {
+        r.step(Input::SetServedTags(served(&[t])), T0, &mut rng);
+        r.step(Input::SetLinkClient { link: 1, client: Some(4) }, T0, &mut rng);
+        r.step(Input::SetLinkClient { link: 2, client: Some(1) }, T0, &mut rng);
+    }
+    let up = |link: u64| Input::LinkUp { link, frame: FrameSize::M, link_secret: [link as u8; 32], uplink: false, metered: false };
+    s.step(up(1), T0, &mut rng);
+    r.step(up(1), T0, &mut rng);
+    r.step(up(2), T0, &mut rng);
+    c.step(up(2), T0, &mut rng);
+    let secret = [9u8; 16];
+    let x = bundle([t, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), commit_of(&secret)], 5, 8, 2, T0);
+    let id = *x.bundle_id();
+    let mut own = Some(x);
+    let sent = T0 + 45_000;
+    for now in (T0..T0 + 3_645_000).step_by(500) {
+        if now >= sent && let Some(bundle) = own.take() {
+            s.step(Input::Own { bundle, ack_secret: Some(secret) }, now, &mut rng);
+        }
+        for x in [&mut s, &mut r, &mut c] {
+            x.step(Input::Tick, now, &mut rng);
+        }
+        exchange(&mut [&mut s, &mut r], 1, now, &mut rng, &[(id, secret)]);
+        exchange(&mut [&mut r, &mut c], 2, now, &mut rng, &[(id, secret)]);
+        if own.is_none() && s.knows_ack(&commit_of(&secret)) {
+            return Some((now - sent) / 1000);
+        }
+    }
+    None
+}
+
+/// The sender hears of a delivery through an anchor while all links just stay up. The anchor's hold
+/// goes over whole, so C's ack met no bundle at the anchor, went to the gossip table and started no
+/// new offer: the sender heard of it only when something else changed.
+#[test]
+fn an_ack_comes_back_through_an_anchor_on_quiet_standing_links() {
+    let (relay, anchor): (Vec<_>, Vec<_>) = (1..=5).map(|i| (ack_over_standing_links(false, i), ack_over_standing_links(true, i))).unzip();
+    eprintln!("ack back after (s): over a relay {relay:?}, over an anchor {anchor:?}");
+    assert!(relay.iter().all(|t| t.is_some_and(|t| t <= 60)), "control: over a relay {relay:?}");
+    assert!(anchor.iter().all(|t| t.is_some_and(|t| t <= 60)), "over an anchor {anchor:?}");
+}
+
 /// M4 §6.2 (acceptance item 4; orch, 2026-12-09): a relay inviter's own bundles on a private tag
 /// (its reusable invite's bundle fragments) go to its anchors only, by no case to another link,
 /// where a requester could see that the inviter itself served the bundle.
