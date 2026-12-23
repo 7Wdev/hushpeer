@@ -46,6 +46,9 @@ CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(s
   dropped INTEGER NOT NULL DEFAULT 0 CHECK (dropped IN (0, 1)),
   -- when another own device's op brought the row as it is; NULL: made here. That device publishes it.
   op_ms INTEGER,
+  -- in place (§5.2, orch 8005355588): 1: an accept has come since the newest ask, so a full answer
+  -- (another device of that contact) changes nothing. Every new ask sets it to 0.
+  accepted INTEGER NOT NULL DEFAULT 0 CHECK (accepted IN (0, 1)),
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_key_held (      -- own mailbox keys kept after a release or a rotation (§5.2). row_key = u64(id)
   id INTEGER PRIMARY KEY, key_sealed BLOB NOT NULL,
