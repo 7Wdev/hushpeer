@@ -1191,6 +1191,13 @@ CREATE TABLE session_number (        -- M1b §3.7 rules 1 and 7: per peer device
   device_id BLOB NOT NULL CHECK (length(device_id) = 16),
   highest INTEGER NOT NULL CHECK (highest >= 0), renew INTEGER NOT NULL DEFAULT 0 CHECK (renew IN (0, 1)),
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
+CREATE TABLE identity_sent (         -- M1a §5.4: own identity objects that a contact's device never said it has
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32),
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  ctype INTEGER NOT NULL CHECK (ctype IN (16, 17, 18)),
+  message_id BLOB NOT NULL CHECK (length(message_id) = 8),
+  sends INTEGER NOT NULL DEFAULT 1 CHECK (sends IN (1, 2)), shown INTEGER NOT NULL DEFAULT 0 CHECK (shown IN (0, 1)),
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id, ctype));
 ```
 
 `prekey_waiting` (M1a §5.4, "A record that comes before its manifest", added in place): the sealed value is the record's bytes as received, under the row key `account_id ‖ device_id`. A row is written by `receive_prekey`, at most `MANIFEST_MAX_DEVICES` per account, and deleted in the transaction of the manifest that checks it, after `SPK_ROTATION`, with its contact, on a block, or when its device is revoked.
@@ -1198,6 +1205,8 @@ CREATE TABLE session_number (        -- M1b §3.7 rules 1 and 7: per peer device
 `session.quiet_days` and `session_day` (M1b §3.7 rule 2, added in place; orch, 7972740741): the days counted on a session since its peer device sent its newest message in another one, `NULL` while it did not, and the tick that last counted one. Not secret: both only say when a session was last used, as `last_recv_ms` does.
 
 `session_number` (M1b §3.7 rules 1 and 7, added in place; orch, 7980649143 and 7981283274): `highest` is the greatest number of any session this device had with that peer device, `renew` says that the next envelope there goes in a new session. A row is written in the commit that adds the session, and deleted with the contact (but not while a join under way keeps a session with that device), on a block, or when the device is revoked. It isn't deleted with a session. Not secret: a number is about the time a session was started. A store without the row counts from the numbers of the sessions it holds; those made before have 0.
+
+`identity_sent` (M1a §5.4, "Until the contact has it", added in place; orch, 7980649143): the id of the newest own manifest (`ctype` 16), prekey record (17) and address key set (18) sent to a contact's device that no receipt came for; `sends` 2 once it went again, `shown` 1 once the device has shown since the last sending that it is there. Not secret: the object itself is a row of `message`.
 
 `held_setup` (the L1 hold, added in place): the sealed value holds the claimed account and device, the setup's object id, fragment count and tag, its arrival, the account of the bound link it came on (if any) and the setup's bytes; the setup id is computed again from the bytes on load and must match the key. The row is written in the commit that takes the setup's last fragment and deleted in the commit that opens or drops it.
 

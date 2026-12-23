@@ -222,6 +222,7 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
     tx.execute("DELETE FROM prekey_waiting WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1 AND peer_device_id = ?2", params![&account_id[..], &device_id[..]])?;
     tx.execute("DELETE FROM session_number WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
+    tx.execute("DELETE FROM identity_sent WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
     // nothing more is sent to it: what is still queued goes too (for a stolen device, the messages
     // written just before the theft was known; Stand-in's review of step 5, finding 2)
     tx.execute("DELETE FROM outbox WHERE to_account = ?1 AND to_device = ?2", params![&account_id[..], &device_id[..]])?;
@@ -1658,6 +1659,8 @@ pub(crate) fn drop_forwards(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Resu
         "DELETE FROM forward_offer WHERE account_id = ?1",
         "DELETE FROM forward_out WHERE conv_account = ?1",
         "DELETE FROM link_contact_device WHERE account_id = ?1",
+        // and what waits for its receipts (M1a §5.4)
+        "DELETE FROM identity_sent WHERE account_id = ?1",
     ] {
         tx.execute(t, [&account_id[..]])?;
     }

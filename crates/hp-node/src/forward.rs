@@ -142,6 +142,7 @@ pub(crate) fn purged(tx: &Transaction<'_>, bundle_id: &[u8; 16], now: u64) -> Re
                  AND NOT EXISTS (SELECT 1 FROM outbox WHERE to_account = ?2 AND message_id = ?4 AND (to_device IS NULL OR to_device = ?3) AND bundle_id IS NOT ?5)",
                 params![now as i64, &acc, &dev, &mid, &bundle_id[..]],
             )?;
+            crate::idsent::acked(tx, &acc, &dev, &mid, bundle_id)?;
         }
     }
     Ok(())

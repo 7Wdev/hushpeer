@@ -342,10 +342,22 @@ mod tests {
         for bad in ["UPDATE session_number SET renew = 2", "UPDATE session_number SET highest = -1", "UPDATE session_number SET device_id = zeroblob(15)", "UPDATE session_number SET account_id = zeroblob(31)"] {
             assert!(ok(bad).is_err(), "{bad}");
         }
+        // M1a §5.4: an identity object that no receipt came for, one per contact device and type
+        ok("INSERT INTO identity_sent (account_id, device_id, ctype, message_id) VALUES (zeroblob(32), zeroblob(16), 17, zeroblob(8))").unwrap();
+        assert_eq!(c.query_row("SELECT sends, shown FROM identity_sent", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap(), (1, 0));
+        for bad in [
+            "INSERT INTO identity_sent (account_id, device_id, ctype, message_id) VALUES (zeroblob(32), zeroblob(16), 17, x'0101010101010101')",
+            "INSERT INTO identity_sent (account_id, device_id, ctype, message_id) VALUES (zeroblob(32), zeroblob(16), 1, zeroblob(8))",
+            "UPDATE identity_sent SET sends = 3",
+            "UPDATE identity_sent SET shown = 2",
+            "UPDATE identity_sent SET message_id = zeroblob(7)",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
         ok("INSERT INTO session_day (id, last_ms) VALUES (1, 1)").unwrap();
         assert!(ok("INSERT INTO session_day (id, last_ms) VALUES (2, 1)").is_err());
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "link_contact_device", "held_setup", "prekey_waiting", "session_day", "session_number"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "link_contact_device", "held_setup", "prekey_waiting", "session_day", "session_number", "identity_sent"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }

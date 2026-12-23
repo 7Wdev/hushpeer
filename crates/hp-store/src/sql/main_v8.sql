@@ -194,3 +194,15 @@ CREATE TABLE session_number (
   device_id BLOB NOT NULL CHECK (length(device_id) = 16),
   highest INTEGER NOT NULL CHECK (highest >= 0), renew INTEGER NOT NULL DEFAULT 0 CHECK (renew IN (0, 1)),
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
+-- M1a §5.4 (orch, issue #1, 7980649143): the newest own manifest, prekey record and address key set
+-- sent to a contact's device that no receipt of that device came for. It goes again once nothing of
+-- it is left in the outbox: once by itself (sends 1), then only when the device has shown since
+-- that it is there. Goes at its receipt, with the contact, on a block and when the device is
+-- revoked. row_key = account_id ‖ device_id ‖ u8(ctype).
+CREATE TABLE identity_sent (
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32),
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  ctype INTEGER NOT NULL CHECK (ctype IN (16, 17, 18)),
+  message_id BLOB NOT NULL CHECK (length(message_id) = 8),
+  sends INTEGER NOT NULL DEFAULT 1 CHECK (sends IN (1, 2)), shown INTEGER NOT NULL DEFAULT 0 CHECK (shown IN (0, 1)),
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id, ctype));

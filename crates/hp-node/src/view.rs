@@ -206,10 +206,11 @@ pub fn arrive(tx: &Transaction<'_>, a: &Arrival<'_>) -> Result<Vec<Effect>, Stor
                 return Ok(fx);
             }
             let st = if read { Delivery::Read } else { Delivery::Delivered };
+            // the app never sees the identity objects, nor that they arrived (`idsent`)
             for id in ids {
                 let n = tx.execute(
-                    "UPDATE message SET delivery = ?1 WHERE conv_id = ?2 AND message_id = ?3 AND sender_account_id = ?4 AND delivery < ?1",
-                    params![st as i64, &a.conv[..], &id[..], &a.own_account[..]],
+                    "UPDATE message SET delivery = ?1 WHERE conv_id = ?2 AND message_id = ?3 AND sender_account_id = ?4 AND delivery < ?1 AND content_type < ?5",
+                    params![st as i64, &a.conv[..], &id[..], &a.own_account[..], ctype::MANIFEST],
                 )?;
                 if n > 0 {
                     fx.push(Effect::State { conv: a.conv, id, state: st });
