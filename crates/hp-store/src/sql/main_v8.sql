@@ -104,6 +104,10 @@ CREATE TABLE restore_state (id INTEGER PRIMARY KEY CHECK (id = 1),
   v1_blocks BLOB NOT NULL DEFAULT x'' CHECK (length(v1_blocks) % 36 = 0),   -- blocks only a version 1 copy brought: week (4, BE) ‖ account_id
   ver INTEGER NOT NULL DEFAULT 1,
   CHECK ((seq IS NULL) = (seq_device IS NULL) AND (seq IS NULL) = (made_week IS NULL) AND (seq IS NULL) = (base_sealed IS NULL)));
+CREATE TABLE restored_device (       -- §6.3 step 6: the devices of the contacts a restore's blob brought, as the blob names them; they go
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32), device_id BLOB NOT NULL CHECK (length(device_id) = 16),   -- with the contact
+  until_epoch INTEGER NOT NULL,            -- last epoch kept: RESTORE_BEACON_HOLD, as the blob's own key set
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id)) WITHOUT ROWID;
 CREATE TABLE sync_tombstone_contact (account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
   until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contacts is not yet in the outbox

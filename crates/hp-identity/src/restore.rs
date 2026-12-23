@@ -666,6 +666,13 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
                 account::prune_contact_sets(tx, sealer, &c.account_id)?;
             }
         }
+        // §6.3 step 6: the devices of the contacts this blob brings, in place of the last one's
+        tx.execute("DELETE FROM restored_device", [])?;
+        for (c, _) in contacts.iter().filter(|(_, to)| !matches!(to, ContactTo::Keep)) {
+            for d in &c.device_ids {
+                tx.execute("INSERT OR IGNORE INTO restored_device (account_id, device_id, until_epoch) VALUES (?1, ?2, ?3)", params![&c.account_id[..], &d[..], old_until as i64])?;
+            }
+        }
         for id in &revoke {
             account::revoke_invite_rows(tx, *id)?;
         }
@@ -840,4 +847,23 @@ pub fn add_v1_blocks(store: &mut Store, account: &Account, blocks: &[Id], week: 
     })?;
     store.note_key_deletion();
     Ok(add)
+}
+
+// ------------------------------------------------------------------- the contacts' devices
+
+/// The devices of contact `account_id` as the restore's blob names them (`restored_device`), for
+/// the push of §6.3 step 6: none once the contact went, its push ended
+/// ([`forget_restored_devices`]) or `RESTORE_BEACON_HOLD` passed.
+pub fn restored_devices(store: &Store, account_id: &Id) -> Result<Vec<[u8; DEVICE_ID_LEN]>> {
+    let mut st = store.conn().prepare_cached("SELECT device_id FROM restored_device WHERE account_id = ?1 ORDER BY device_id")?;
+    let rows = st.query_map([&account_id[..]], |r| r.get::<_, Vec<u8>>(0))?.collect::<core::result::Result<Vec<_>, _>>()?;
+    rows.iter().map(|d| arr(d, "restored_device.device_id")).collect()
+}
+
+/// The push to `account_id` has ended: its devices are not needed any more.
+pub fn forget_restored_devices(store: &mut Store, account_id: &Id) -> Result<()> {
+    txn(store, |tx, _| {
+        tx.execute("DELETE FROM restored_device WHERE account_id = ?1", [&account_id[..]])?;
+        Ok(())
+    })
 }

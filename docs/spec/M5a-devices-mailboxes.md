@@ -901,6 +901,7 @@ Step 6d (mailbox duty, §5 and §6.3 steps 2 to 6) and step 6e (backup posting, 
 | `hp-identity::account` | `begin_restore_v2(store, account, keys, &AccountBackupV2, now_ms, rng) -> Result<RestoredV2>`: the first blob that opened, a thin wrapper of `restore_v2` (a fresh store only). | built |
 | `hp-identity::account` | `replace_restore_v2(..)`, with `Option<&AccountKeys>`: a later blob with a greater `(seq, seq_device)` replaces the restore whole, the user's own changes since on top (§6.3 step 1). Also the first blob, when the store is no longer fresh. `NeedsUnlock` without the keys when `restore::needs_manifest` says so. Its `RestoredV2` also names the mailboxes to release and the contacts that went. | built (6e) |
 | `hp-identity::restore` | `state`, `needs_manifest`, `keep_newer`, `add_v1_blocks`, `end_search`: the search under way (`restore_state`). | built (6e); called by 6e's engine side, not yet |
+| `hp-identity::restore` | `restored_devices(&Store, &account) -> Result<Vec<[u8; 16]>>`: the devices of a contact as the restore's blob names them, for the push of §6.3 step 6 and for a contact whose beacon was not found. Only contacts that the blob brought have any; a newer blob's replace them; they go with the contact, at a block, and after `RESTORE_BEACON_HOLD`. `forget_restored_devices(&mut Store, &account)`: that contact's push has ended. | built (6e), for 6d to call |
 | `hp-store::RelayStore` | `store_piece(owner, quota, week, index, &tag, bytes, now_ms, expires_ms) -> Result<PieceOutcome>`: the owner's bucket of kind 5 (`Recovery`, relay migration 2), the piece filed under its `piece_tag` in `item.tag`. The newest week only: a later week drops the older pieces, the same piece of the same week is replaced, an older week is `Stale`; over the quota or the cap is `Rejected` and changes nothing. One transaction. | built |
 | `hp-store::RelayStore` | `retag_pieces(owner, from_week, to_week, &[tag], expires_ms) -> Result<bool>`: moves exactly the held pieces `0..n` of `from_week` to `to_week` under the new tags and renews their hold; anything else changes nothing (§6.1). | built |
 | `hp-store::RelayStore` | `piece_by_tag(&tag, now_ms) -> Result<Option<Vec<u8>>>`: the unexpired piece under `tag` in any recovery bucket (a restorer's fetch by tag). | built |
@@ -1273,6 +1274,10 @@ CREATE TABLE restore_state (id INTEGER PRIMARY KEY CHECK (id = 1),   -- §6.3 st
   newer_sealed BLOB,                 -- a newer blob that waits for the account slot to be unlocked
   v1_blocks BLOB NOT NULL DEFAULT x'',   -- blocks only a version 1 copy brought: week (4, BE) ‖ account_id each
   ver INTEGER NOT NULL DEFAULT 1);   -- and CHECKs: the lengths; seq, seq_device, made_week and base_sealed together
+CREATE TABLE restored_device (       -- §6.3 step 6 (step 6e, in place): the devices of the contacts a restore's blob brought, as the blob names them; they go
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32), device_id BLOB NOT NULL CHECK (length(device_id) = 16),   -- with the contact
+  until_epoch INTEGER NOT NULL,            -- last epoch kept: RESTORE_BEACON_HOLD, as the blob's own key set
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id)) WITHOUT ROWID;
 CREATE TABLE sync_tombstone_contact (account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
   until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contacts is not yet in the outbox

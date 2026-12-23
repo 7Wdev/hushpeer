@@ -634,3 +634,57 @@ fn a_clock_far_ahead_does_not_push_the_counter_past_what_others_take() {
     let c = syncstore::clock(r.store.conn()).unwrap().counter();
     assert_eq!(c, hp_wire::consts::SYNC_COUNTER_JUMP - 1);
 }
+
+/// The rows of `restored_device`, in the small numbers.
+fn known_devices(r: &Node) -> Vec<(u8, Vec<u8>)> {
+    let mut v: Vec<(u8, Vec<u8>)> = (1..=60u8).map(|n| (n, restore::restored_devices(&r.store, &[n; 32]).unwrap().iter().map(|d| d[0]).collect())).collect();
+    v.retain(|(_, d)| !d.is_empty());
+    let rows: i64 = r.store.conn().query_row("SELECT count(*) FROM restored_device", [], |x| x.get(0)).unwrap();
+    assert_eq!(rows as usize, v.iter().map(|(_, d)| d.len()).sum::<usize>(), "no row of anyone else");
+    v
+}
+
+/// §6.3 step 6: the devices of the contacts a blob brings are kept for the push, and are the newer
+/// blob's once there is one. A contact the user made, or one that goes, has none.
+#[test]
+fn the_contacts_devices_are_kept_with_the_blob() {
+    let one = |v: &[u8]| -> Vec<(u8, Vec<u8>)> { v.iter().map(|n| (*n, vec![*n])).collect() };
+    let mut r = searching("rm-dev", 700);
+    // made by the user since: not the blob's, whether or not the blob has it too
+    add(&mut r, 4, NOW + 1);
+    add(&mut r, 9, NOW + 1);
+    replace(&mut r, &first(), NOW + 2);
+    assert_eq!(known_devices(&r), one(&[1, 2, 3]));
+    // 2 is gone from the newer one and 3 is blocked by it; 5 is new; 1 has two other devices now
+    let mut b = blob(&second(), &mut r.rng);
+    b.contacts[0].device_ids = vec![[71; 16], [72; 16]];
+    assert_eq!(b.contacts[0].account_id, [1; 32], "control");
+    account::replace_restore_v2(&mut r.store, &r.account, None, &b, NOW + 3, &mut r.rng).unwrap();
+    assert_eq!(known_devices(&r), vec![(1, vec![71, 72]), (5, vec![5])]);
+    // a push that ended: this contact's go, the others stay
+    restore::forget_restored_devices(&mut r.store, &[1; 32]).unwrap();
+    assert_eq!(known_devices(&r), one(&[5]));
+}
+
+/// They go with the contact, at a removal and at a block by whatever way it comes, and all of them
+/// when `RESTORE_BEACON_HOLD` has passed, by the daily upkeep.
+#[test]
+fn the_contacts_devices_go_with_the_contact_and_after_the_hold() {
+    let one = |v: &[u8]| -> Vec<(u8, Vec<u8>)> { v.iter().map(|n| (*n, vec![*n])).collect() };
+    let mut r = searching("rm-dev-gone", 710);
+    replace(&mut r, &Says { contacts: vec![1, 2, 3, 4, 5, 6], ..first() }, NOW);
+    assert_eq!(known_devices(&r), one(&[1, 2, 3, 4, 5, 6]));
+    remove(&mut r, 1, NOW + 1);
+    assert_eq!(known_devices(&r), one(&[2, 3, 4, 5, 6]), "removed");
+    block(&mut r, 2, NOW + 2);
+    account::block(&mut r.store, &[3; 32], 1, NOW + 2).unwrap();
+    assert_eq!(known_devices(&r), one(&[4, 5, 6]), "blocked");
+    // by a version 1 copy of a later week
+    v1(&mut r, &[4], WEEK + 1, NOW + 7 * 86_400_000);
+    assert_eq!(known_devices(&r), one(&[5, 6]), "blocked by a version 1 copy");
+    let hold = hp_wire::consts::RESTORE_BEACON_HOLD.as_millis() as u64;
+    account::rotation_tick(&mut r.store, &r.account, NOW + hold, &mut r.rng).unwrap();
+    assert_eq!(known_devices(&r), one(&[5, 6]), "to the end of the last day");
+    account::rotation_tick(&mut r.store, &r.account, NOW + hold + 86_400_000, &mut r.rng).unwrap();
+    assert_eq!(known_devices(&r), vec![]);
+}

@@ -1562,6 +1562,8 @@ pub(crate) fn drop_forwards(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Resu
         "DELETE FROM forward_out WHERE conv_account = ?1",
         "DELETE FROM identity_due WHERE to_account = ?1",
         "DELETE FROM link_contact_device WHERE account_id = ?1",
+        // and the devices a restore knows it by (§6.3 step 6)
+        "DELETE FROM restored_device WHERE account_id = ?1",
     ] {
         tx.execute(t, [&account_id[..]])?;
     }
@@ -1693,14 +1695,16 @@ pub(crate) fn supersede_own_set(tx: &Transaction<'_>, account_id: &[u8; 32], cur
     Ok(())
 }
 
-/// Deletes old own sets past their listening (M1a §8.3) and held mailbox keys past their hold or
-/// over a cap (M5a §5.2). Returns how many went.
+/// Deletes old own sets past their listening (M1a §8.3), held mailbox keys past their hold or
+/// over a cap (M5a §5.2), and the devices a restore's blob named, after `RESTORE_BEACON_HOLD`
+/// (§6.3 step 6). Returns how many keys and sets went.
 fn delete_old_own_sets(store: &mut Store, account_id: &[u8; 32], epoch: u64) -> Result<usize> {
     txn(store, |tx, _| {
         let n = tx.execute(
             "DELETE FROM address_key_set WHERE account_id = ?1 AND listen_until_epoch IS NOT NULL AND listen_until_epoch < ?2",
             params![&account_id[..], epoch as i64],
         )?;
+        tx.execute("DELETE FROM restored_device WHERE until_epoch < ?1", [epoch as i64])?;
         Ok(n + prune_held(tx, epoch)?)
     })
 }
