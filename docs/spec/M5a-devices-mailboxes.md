@@ -567,6 +567,23 @@ Daily, and when a chosen mailbox has had no device reachable for 72 h, one own d
 
 Unchanged from HLD §8.4: a sender puts the recipient device's tag plus up to 3 of the recipient's mailbox tags (chosen per bundle) in the tag slots. Mailbox bundles get an expiry of up to `BUNDLE_MAX_LIFETIME_MAILBOX` (30 d); strangers still clamp to 72 h. The invite bundle's mailbox rows (M1a §6.3, C6) are filled from the current mailbox keys.
 
+**The strangers' clamp** (orch's ruling, 2026-12-23; `hp-route`). It is on what a device stores, never on the bundle, whose header `bundle_id` and the postage cover:
+
+| Copy | Kept until |
+|---|---|
+| relay copy (a foreign bundle carried for others, or one of an own tag that did not open) | its header expiry, at most `BUNDLE_MAX_LIFETIME` (72 h) after it arrived at this device |
+| mailbox copy | arrival + `BUNDLE_MAX_LIFETIME_MAILBOX` (30 d) |
+| an anchor's hold for a client (M4 §6.1, §6.3), and an own bundle at its author | its header expiry |
+
+- A copy that changes its place takes that place's time. A relay copy whose tag becomes served is a hold, and a relay copy again when the tag is not served any more; its 72 h always count from its arrival.
+- A restart does not extend a copy: `relay.db` holds its stored expiry, written again when it changes. A hold is persisted as a relay copy (M4), so at a start it is a relay copy, for at most 72 h from that start, until its client registers again.
+
+*Open, for orch* (nothing here is built):
+
+- **A chain of relays.** The 72 h are per device: a relay that hands a copy on in its 71st hour gives the next one 72 h of its own. HLD §8.1 calls 72 h "the maximum bundle lifetime on strangers' devices" and does not say whether it is the total. The total is bounded by the header expiry (30 d) and `hops_left` (32) only. A relay cannot read the bundle's age, only its header expiry; and one that dropped its copy after 72 h takes the bundle again if another device offers it.
+- **What the author's copy shows.** The author keeps its own bundle for the header's 30 days, so it can hold and offer it when no relay that had it as long would. A peer that sees one device hold a bundle (its summary lists it, or it hands it over) at two times more than 72 h apart can tell that it is no relay (unless it is one that dropped its copy and took another): it is the author, a mailbox, or an anchor. A mailbox or an anchor hands it only to its owner or client, so one that offers it to anyone else (cases L, F, G or R) is the author. This breaks HLD §8's origin ambiguity ("a device's own first transmission is indistinguishable from a relay transmission") for such a bundle, though not at its first transmission. One late sight proves nothing by itself, because of the chain above. No bundle is concerned until senders use the 30-day expiry (step 7); until then every header ends 72 h after the build.
+- **The smallest remedy seen.** 72 h after an own bundle was first shown on any link, its author offers it by case D only (to a neighbour whose interest filter holds one of its tags: the recipient, a mailbox or their anchor), and lists it in no other neighbour's summary. Counting from the first showing, not from the build, keeps a message written during days without any neighbour as deliverable as today. The cost: after those 72 h the author no longer spreads it through strangers.
+
 **A sender's own bundle handed to a mailbox (Q5, the owner: allowed, with the sender's identity hidden).** The owner allows a sender to hand its own bundle for an owner to a mailbox of that owner, under rules that keep the mailbox from inferring "the peer on this link is the sender". *Orch confirmed these rules and their constants on 2026-12-16: ordering and expiry only, no waiting.* They change only what the sending node does with its own bundles; nothing new is sent and no wire format changes.
 
 1. **The case (`Dm`).** A node's own bundle `x` matches a neighbour's interest filter **only** in a mailbox-tag slot, not in the recipient device's tag slot. The sender built `x`, so its router knows which slot matched. A handover to the owner's own device (its device tag matches) stays case D, as today: that device learns the sender when it decrypts anyway.

@@ -324,7 +324,8 @@ The first case that applies decides. Slots 0–3 are the routing tags.
 
 ```
 P  purge     ack_commit(x) ∈ A.acks  or  stored_expiry(x) ≤ now       → delete x
-             (stored_expiry: the header expiry, or for a mailbox copy arrival + 30 d, C3)
+             (stored_expiry: the header expiry; for a mailbox copy arrival + 30 d, C3; for a relay
+              copy at most arrival + 72 h, M5a §5.3)
 S  skip      x ∈ B.summary (Bloom test)  or  x.received_from = this link  or  now < x.eligible_at
 D  deliver   some tag ∈ B.I  and not mine(x)
                → send x with copies 1;  x.copies > 1 ? x.copies −= 1 : keep x   (F2 (7): the last copy
@@ -364,7 +365,7 @@ H  hold      otherwise
 
 `B` runs admission (§10.3), then:
 
-- if `mine(x)` matches an own device or account tag: hand the envelope to `hp-session` **whatever its header expiry** *(C3)*. If it decrypts, the ack is produced (§4.2) and `x` is not stored. If not (a false positive, or held for a later setup), `x` is stored as a carried bundle, and only while its header expiry has not passed;
+- if `mine(x)` matches an own device or account tag: hand the envelope to `hp-session` **whatever its header expiry** *(C3)*. If it decrypts, the ack is produced (§4.2) and `x` is not stored. If not (a false positive, or held for a later setup), `x` is stored as a carried bundle, and only while its header expiry has not passed (at most 72 h, M5a §5.3);
 - if `mine(x)` matches a served mailbox tag: store it in the mailbox store, with expiry `arrival + 30 d`;
 - otherwise: store it in the relay store.
 

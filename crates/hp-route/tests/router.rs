@@ -3,7 +3,7 @@
 
 use hp_crypto::test_rng::TestRng;
 use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
-use hp_route::{commit_of, Case, Input, MailboxDuty, Output, RouteEvent, RouteParams, Router, Served, TagSource};
+use hp_route::{commit_of, Case, Input, MailboxDuty, Output, PersistChange, RouteEvent, RouteParams, Router, Served, TagSource};
 use hp_route::store::ITEM_SIZE;
 use hp_route::filter::{bloom_build, bloom_test, link_salt};
 use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload, SymbolPayload};
@@ -1862,4 +1862,143 @@ fn an_own_bundle_handed_over_whole_stays_until_its_recipient_has_it() {
     let s = contact(&mut [&mut a, &mut d], 6, t + 1_000, &mut rng, &|_, _| Some([9; 16]));
     assert_eq!(s.transfers.iter().filter(|t| t.0 == 0).map(|t| (t.1, t.2)).collect::<Vec<_>>(), vec![(id, Case::D)]);
     assert!(s.to_session.contains(&(1, id)));
+}
+
+/// `bundle` with a header that expires `days` after `now` (30 for a bundle with mailbox tags).
+fn long_bundle(t: [u8; 8], seed: u8, days: u32, now: u64) -> Bundle {
+    let mut b = Bundle::new(
+        BundleKind::Msg,
+        BundleFields { priority: 2, hops_left: 32, copies: 1, expiry: (now / 60_000) as u32 + days * 24 * 60, postage_nonce: [0; 8], tags: [t, [seed; 8], [seed; 8], [seed; 8], [seed; 8]], payload: Payload::Sealed(Box::new([seed; 408])) },
+    )
+    .unwrap();
+    b.set_postage_nonce(postage_mint(b.bundle_id(), 4).unwrap());
+    b
+}
+
+const H: u64 = 3_600_000;
+
+/// The expiry this router stores for `id`, in hours after `T0`.
+fn hold_h(r: &Router, id: &[u8; 16]) -> Option<u64> {
+    r.stores().held.get(id).map(|h| (u64::from(h.stored_expiry_min) * 60_000 - T0) / H)
+}
+
+/// M5a §5.3 (HLD §8.4): a relay keeps a foreign bundle at most `BUNDLE_MAX_LIFETIME` (72 h) from
+/// its arrival, also when its header says 30 days, and drops it then. The header is unchanged, so
+/// what it passes on is the same bundle, and the next relay keeps it 72 h from its own arrival.
+/// The author's copy, a mailbox's (30 days from its arrival) and an anchor's hold keep their times.
+#[test]
+fn only_a_relay_copy_is_held_72_h() {
+    let mut rng = TestRng::seeded(72);
+    let at = T0 + H;
+    let t = rand_tag(&mut rng);
+    let x = long_bundle(t, 1, 30, T0);
+    let id = *x.bundle_id();
+    let mut own = node(1, vec![]);
+    own.step(Input::Own { bundle: x.clone(), ack_secret: None }, at, &mut rng);
+    assert_eq!(hold_h(&own, &id), Some(30 * 24), "the author's");
+    let mut anchor = node(3, vec![]);
+    anchor.step(Input::SetServedTags(served(&[t])), at, &mut rng);
+    anchor.step(Input::OracleBundle { bundle: x.clone() }, at, &mut rng);
+    assert_eq!(hold_h(&anchor, &id), Some(30 * 24), "an anchor's hold");
+    let mut mb = node(4, vec![MailboxDuty { owner_tag_key: key(9), mbox_key: key(0x70), owner_devices: vec![[9; 16]] }]);
+    let mt = tag(&key(0x70), TagKind::Mailbox, T0 / 86_400_000);
+    let y = long_bundle(mt, 2, 30, T0);
+    mb.step(Input::OracleBundle { bundle: y.clone() }, at, &mut rng);
+    assert_eq!(hold_h(&mb, y.bundle_id()), Some(30 * 24 + 1), "a mailbox's copy, from its arrival");
+
+    let mut r = node(2, vec![]);
+    r.step(Input::OracleBundle { bundle: x.clone() }, at, &mut rng);
+    assert_eq!(hold_h(&r, &id), Some(73), "a relay's");
+    // a header that ends sooner stays the limit
+    let z = long_bundle(rand_tag(&mut rng), 3, 2, T0);
+    r.step(Input::OracleBundle { bundle: z.clone() }, at, &mut rng);
+    assert_eq!(hold_h(&r, z.bundle_id()), Some(48));
+    // handed on in its 71st hour, header and id as they came
+    r.step(Input::Tick, at + 71 * H, &mut rng);
+    let kept = r.stores().held.get(&id).unwrap().bundle.clone();
+    assert_eq!((kept.expiry(), kept.bundle_id()), (x.expiry(), x.bundle_id()));
+    let mut next = node(5, vec![]);
+    next.step(Input::OracleBundle { bundle: kept }, at + 71 * H, &mut rng);
+    assert_eq!(hold_h(&next, &id), Some(72 + 72), "72 h from the arrival there");
+    let gone = r.step(Input::Tick, at + 72 * H, &mut rng);
+    assert!(!r.holds(&id));
+    assert!(gone.iter().any(|o| matches!(o, Output::Event(RouteEvent::Purged { bundle_id }) if *bundle_id == id)));
+}
+
+/// A restart does not extend a relay copy's time: the stored expiry is kept in the blob. A blob
+/// whose time is longer (a hold's, or one written before relay copies were clamped) comes back as
+/// a relay copy, 72 h from the start at most, and that is written, so the next start does not
+/// extend it either.
+#[test]
+fn a_restart_does_not_extend_a_relay_copy() {
+    let mut rng = TestRng::seeded(73);
+    let blob_of = |c: &[PersistChange]| -> Vec<u8> { c.iter().find_map(|c| if let PersistChange::Put { blob, .. } = c { Some(blob.clone()) } else { None }).expect("written") };
+    let t = rand_tag(&mut rng);
+    let x = long_bundle(t, 1, 30, T0);
+    let id = *x.bundle_id();
+    let mut r = node(2, vec![]);
+    r.step(Input::OracleBundle { bundle: x.clone() }, T0, &mut rng);
+    let c = r.persist_changes();
+    assert!(matches!(&c[..], [PersistChange::Put { expires_ms, .. }] if *expires_ms == T0 + 72 * H), "relay.db's own expiry too");
+    let blob = blob_of(&c);
+    for h in [1, 50, 71] {
+        let mut r = node(2, vec![]);
+        r.step(Input::Restore { blob: blob.clone(), mailbox: None }, T0 + h * H, &mut rng);
+        assert_eq!(hold_h(&r, &id), Some(72), "restored at hour {h}");
+        assert!(!r.persist_pending() && r.persist_changes().is_empty(), "nothing to write");
+    }
+    let mut r = node(2, vec![]);
+    r.step(Input::Restore { blob, mailbox: None }, T0 + 72 * H, &mut rng);
+    assert!(!r.holds(&id), "over");
+
+    // an anchor's hold, persisted with its own time and restored as a relay copy
+    let mut a = node(3, vec![]);
+    a.step(Input::SetServedTags(served(&[t])), T0, &mut rng);
+    a.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
+    let blob = blob_of(&a.persist_changes());
+    let mut a = node(3, vec![]);
+    a.step(Input::Restore { blob, mailbox: None }, T0 + 24 * H, &mut rng);
+    assert_eq!(hold_h(&a, &id), Some(24 + 72));
+    assert!(a.persist_pending());
+    let blob = blob_of(&a.persist_changes());
+    let mut a = node(3, vec![]);
+    a.step(Input::Restore { blob, mailbox: None }, T0 + 48 * H, &mut rng);
+    assert_eq!(hold_h(&a, &id), Some(24 + 72), "not extended by the second start");
+    // its client registers again: a hold, with a hold's time, and written so
+    a.step(Input::SetServedTags(served(&[t])), T0 + 48 * H, &mut rng);
+    assert_eq!(hold_h(&a, &id), Some(30 * 24));
+    assert!(matches!(&a.persist_changes()[..], [PersistChange::Remove { .. }, PersistChange::Put { expires_ms, .. }] if *expires_ms == T0 + 30 * 24 * H));
+}
+
+/// A copy that changes its place takes that place's time, and a relay copy's is always counted
+/// from the arrival: no move extends it.
+#[test]
+fn a_copy_that_changes_its_place_takes_that_places_time() {
+    let mut rng = TestRng::seeded(74);
+    let t = rand_tag(&mut rng);
+    let x = long_bundle(t, 1, 30, T0);
+    let id = *x.bundle_id();
+    let mut r = node(2, vec![]);
+    r.step(Input::OracleBundle { bundle: x.clone() }, T0, &mut rng);
+    for d in 0..2 {
+        r.step(Input::SetServedTags(served(&[t])), T0 + (d * 24 + 1) * H, &mut rng);
+        assert_eq!(hold_h(&r, &id), Some(30 * 24), "a hold");
+        r.step(Input::SetServedTags(vec![]), T0 + (d * 24 + 2) * H, &mut rng);
+        assert_eq!(hold_h(&r, &id), Some(72), "a relay copy again, from its arrival");
+    }
+    // held for its client past the relay's time, then no longer served: gone at the next tick
+    r.step(Input::SetServedTags(served(&[t])), T0 + 60 * H, &mut rng);
+    r.step(Input::Tick, T0 + 100 * H, &mut rng);
+    assert!(r.holds(&id));
+    r.step(Input::SetServedTags(vec![]), T0 + 101 * H, &mut rng);
+    r.step(Input::Tick, T0 + 101 * H, &mut rng);
+    assert!(!r.holds(&id));
+
+    // a bundle of this device's own tag goes to the session as it came; one that does not open is
+    // carried like any relay's copy, 72 h from its arrival
+    let y = long_bundle(dev_tag(2, T0), 5, 30, T0);
+    let out = r.step(Input::OracleBundle { bundle: y.clone() }, T0, &mut rng);
+    assert!(out.iter().any(|o| matches!(o, Output::ToSession { bundle_id, .. } if bundle_id == y.bundle_id())));
+    r.step(Input::DecryptFailed { bundle_id: *y.bundle_id() }, T0 + H, &mut rng);
+    assert_eq!(hold_h(&r, y.bundle_id()), Some(72));
 }
