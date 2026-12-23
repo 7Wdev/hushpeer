@@ -8,7 +8,7 @@ use crate::api::{Command, ConvId, DeviceId, ErrorKind, Event, Secret};
 use crate::power::{Clock, SimulatedPower};
 use hp_crypto::test_rng::TestRng;
 use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
-use hp_identity::{leave, Account};
+use hp_identity::Account;
 use hp_platform::{InMemoryVault, KeyVault, NoAuth};
 use hp_session::{Device, Event as SEv, Known};
 use hp_store::sql::params;
@@ -524,7 +524,7 @@ fn a_crash_at_any_step_of_a_leave_is_continued_or_harmless() {
             assert!(matches!(opens(&w.dirs[0], &mut *w.e.eng.plat.vault), Err(StoreError::Left)));
         } else {
             let s = w.e.store();
-            assert!(leave::leaving(s, &Account::load(s).unwrap()).unwrap(), "{point}: still leaving");
+            assert!(hp_identity::leave::leaving(s, &Account::load(s).unwrap()).unwrap(), "{point}: still leaving");
             w.e.step(NOW + 3000);
             if point != "confirmed" {
                 let new = w.e.sent();

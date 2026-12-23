@@ -170,7 +170,7 @@ fn the_manifest_waits_for_ops_forwards_and_unread_messages() {
 #[test]
 fn only_a_remaining_devices_receipt_of_this_manifest_confirms() {
     let n = entry(1);
-    let mut a = node_with("lv-rcpt", 64, &[n.clone()]);
+    let mut a = node_with("lv-rcpt", 64, std::slice::from_ref(&n));
     let me = a.account.device.device_id;
     let (_, cur) = account::load_manifest(&a.store, &a.account.account_id).unwrap().unwrap();
     assert!(!leave::is_receipt(&a.store, &a.account, &n.device_id, &leave::receipt_payload(&cur)), "not leaving");
@@ -315,7 +315,7 @@ fn a_remaining_device_takes_over_the_revocation() {
 #[test]
 fn a_leave_already_stored_is_not_taken_over_twice() {
     let e = entry(1);
-    let mut n = node_with("lv-twice", 68, &[e.clone()]);
+    let mut n = node_with("lv-twice", 68, std::slice::from_ref(&e));
     let (m, _) = without(&mut n, &e.device_id, T0 + 5);
     account::accept_manifest(&mut n.store, &m, Some(&n.account.account_id), T0 + 5).unwrap();
     let (d, _) = leave::take(&mut n.store, &n.account, &m, &e.device_id, &receipt(), T0 + 6, &mut n.rng).unwrap();
