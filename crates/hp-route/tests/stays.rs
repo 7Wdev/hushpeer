@@ -597,3 +597,35 @@ fn bundles_without_copies_survive_a_restart_as_they_were() {
         }
     }
 }
+
+/// an anchor's hold goes to its client by case D and leaves the hold. The
+/// client's link had died without a word, so nothing arrived, and it ends before any summary of the
+/// client's. On its next link the client must still get the bundle.
+fn an_anchors_hold(way: Way) -> (Vec<Case>, usize) {
+    let mut t = Net::new(vec![node(with(CopyBack::L), 1, T0), node(with(CopyBack::L), TO, T0)], T0);
+    t.r[0].step(Input::SetServedTags(vec![hp_route::Served { tag: tag_of(TO), client: 7 }]), T0, &mut t.rng[0]);
+    let b = bundle(tag_of(TO), 1, 8, T0);
+    let id = *b.bundle_id();
+    t.r[0].step(Input::OracleBundle { bundle: b }, T0, &mut t.rng[0]);
+    t.up(1, 0, 1, way);
+    t.r[0].step(Input::SetLinkClient { link: 1, client: Some(7) }, T0, &mut t.rng[0]);
+    // until the hand-over
+    for _ in 0..40 {
+        t.run(1);
+        if !t.gave(1).is_empty() {
+            break;
+        }
+    }
+    let gave = t.gave(1).into_iter().filter(|g| g.0 == id).map(|g| g.1).collect();
+    t.down(1);
+    t.up(2, 0, 1, Way::Alive);
+    t.r[0].step(Input::SetLinkClient { link: 2, client: Some(7) }, t.now, &mut t.rng[0]);
+    t.run(120);
+    (gave, t.to_session.iter().filter(|s| **s == (1, id)).count())
+}
+
+#[test]
+fn an_anchors_hold_is_not_lost_with_the_link_of_its_client() {
+    assert_eq!(an_anchors_hold(Way::Alive), (vec![Case::D], 1), "control");
+    assert_eq!(an_anchors_hold(Way::LosesBundles), (vec![Case::D], 1));
+}

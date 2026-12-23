@@ -980,7 +980,12 @@ impl Router {
                     // back meanwhile, or is gone (its ack, its expiry, a full store)
                     let bare = |h: &Handed| h.comes_back(&self.p) && self.stores.held.get(&h.id).is_some_and(|x| x.copies == 0);
                     let ids: BTreeSet<[u8; 16]> = back.iter().filter(|h| bare(h)).map(|h| h.id).collect();
-                    ids.into_iter().map(|id| Handed { link, id, give: 1, whole: None, case: Case::L }).collect()
+                    // M4 §6.1: an anchor's hold is the client's only copy here, and the anchor's
+                    // summary lists it, so nobody would bring it again: it is held again
+                    let hold = |h: &Handed| h.whole.as_ref().is_some_and(|w| matches!(w.store, StoreKind::Anchor(_) | StoreKind::Reserved(_)));
+                    let holds = back.into_iter().filter(|h| hold(h) && !self.stores.held.contains_key(&h.id));
+                    let holds: Vec<Handed> = holds.collect();
+                    ids.into_iter().map(|id| Handed { link, id, give: 1, whole: None, case: Case::L }).chain(holds).collect()
                 };
                 let ids = self.restore_handed(back, &mut out);
                 let links: Vec<LinkId> = self.links.keys().copied().collect();
