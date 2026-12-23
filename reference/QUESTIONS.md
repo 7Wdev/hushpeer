@@ -954,3 +954,5 @@ With both on, none of the 23 transcripts changes. (`sessions_attacks.py proposal
 - **a and b change nothing**: the same runs lose the same messages in all 181. In 83 and 124 the session taken had its 72 h running, so a and b take it too.
 - **Every choice among the leaving ones loses in 83 and 124:** A had sent in each of them within the last 20 h.
 - Six held cures both, and no new loss appears in the 181. The cost is one more session per peer device, with up to `SKIPPED_PER_SESSION_MAX` keys.
+
+**Ruled by orch on 2026-12-23:** `SESSIONS_HELD_MAX` = 6, with the choice as the text has it. It is now the default in `sessions.py`, and the variants a and b are gone from the code; their results are in the table above. `sessions_tests.py` checks the held maximum from the constant.

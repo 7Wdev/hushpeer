@@ -333,14 +333,15 @@ def t_held_max():
     s = Sim("held_max", 433)
     for k in s.links:
         s.links[k].delay = (1000, 2000)
-    for _ in range(7):
+    n = sessions.SESSIONS_HELD_MAX
+    for _ in range(n + 2):
         s.setup("A1", "B1")
         s.wait(MIN)
         s.flush()
     a, b = L(s, "A1"), L(s, "B1")
-    check("at most five are held at both ends", len(a) == 5 and len(b) == 5, (len(a), len(b)))
+    check(f"at most SESSIONS_HELD_MAX ({n}) are held at both ends", len(a) == n and len(b) == n, (len(a), len(b)))
     check("at B, leaving ones made room", sum(1 for e in s.events("delete-held-max") if e[0] == "B1") == 2)
-    check("at A (heard in none), the smallest went: both hold the same five",
+    check("at A (heard in none), the smallest went: both hold the same sessions",
           sorted(x.number for x in a) == sorted(x.number for x in b))
     check("both send in the greatest", s.sending("A1", "B1") == s.sending("B1", "A1"))
 
