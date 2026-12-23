@@ -70,8 +70,13 @@ pub struct Held {
     pub bundle: Bundle,
     pub copies: u8,
     pub store: StoreKind,
-    /// The header expiry, or for a mailbox copy arrival + 30 d (C3). Unix minutes.
+    /// When this copy goes, in Unix minutes: the header expiry; for a mailbox copy, arrival + 30 d
+    /// (C3); for a relay copy, `relay_until_min`.
     pub stored_expiry_min: u32,
+    /// A relay copy's time (M5a §5.3): the header expiry, at most arrival + `BUNDLE_MAX_LIFETIME`
+    /// (72 h). Set once, at the arrival, so a copy that becomes a hold and a relay copy again is
+    /// not kept longer.
+    pub relay_until_min: u32,
     pub from: From,
     pub arrival_seq: u64,
     pub eligible_at_ms: u64,
@@ -93,6 +98,16 @@ impl Held {
     }
     pub fn commit(&self) -> [u8; 8] {
         self.bundle.tags()[4]
+    }
+    /// Puts the copy in `store`, with that store's time (M5a §5.3): a relay copy's, or for an
+    /// anchor's hold the header expiry. A mailbox copy's time is set where it arrives.
+    pub fn place(&mut self, store: StoreKind) {
+        self.store = store;
+        match store {
+            StoreKind::Relay => self.stored_expiry_min = self.relay_until_min,
+            StoreKind::Anchor(_) | StoreKind::Reserved(_) | StoreKind::Own => self.stored_expiry_min = self.bundle.expiry(),
+            StoreKind::Mailbox(_) => {}
+        }
     }
 }
 
