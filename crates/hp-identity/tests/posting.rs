@@ -544,3 +544,40 @@ fn a_revoked_devices_post_goes_in_the_revocation() {
     account::accept_manifest(&mut n.node.store, &gone, Some(&n.node.account.account_id), T0 + 2 * HOUR).unwrap();
     assert_eq!(makers(&n.node.store), vec![n_id]);
 }
+
+/// A backup post of owner `n` that this device keeps as a mailbox, and whether it still does.
+fn keep_backup(s: &mut Store, n: u8, at: u64) {
+    let week = hp_identity::backup::week_of(at);
+    assert!(s.relay().store_set(&[n; 32], 1 << 20, week, at, &[n; 16], &[([n; 8], vec![n; 50])], at, at + 86_400_000).unwrap().0);
+}
+
+fn keeps_backup(s: &mut Store, n: u8, at: u64) -> bool {
+    let held = s.relay().held_set(&[n; 32], at).unwrap().is_some();
+    assert_eq!(held, s.relay().piece_by_tag(&[n; 8], at).unwrap().is_some());
+    held
+}
+
+/// M5a §5.6, §6.1 (the Cloud helper, 7969605302): the backup kept for an account goes when it is
+/// blocked: by the user here, on another own device, or by a version 1 copy found in a restore.
+/// Another owner's stays.
+#[test]
+fn a_blocked_owners_backup_is_not_kept() {
+    let (mut e, mut n, _c) = posted_pair("po-owner", 1_500);
+    for d in [&mut e, &mut n] {
+        for owner in [50, 51, 52, 60] {
+            keep_backup(&mut d.node.store, owner, T0);
+        }
+    }
+    e.block(50, T0 + 1);
+    assert!(!keeps_backup(&mut e.node.store, 50, T0 + 1), "with its op");
+    assert!(keeps_backup(&mut n.node.store, 50, T0 + 1), "control: N has not heard of it");
+    let ops = e.leave(&n.id());
+    n.hear(&e.id(), ops, T0 + 2);
+    assert!(n.blocks().contains(&50) && !keeps_backup(&mut n.node.store, 50, T0 + 2), "by another own device's op");
+    account::block(&mut e.node.store, &[51; 32], 1, T0 + 3).unwrap();
+    assert!(!keeps_backup(&mut e.node.store, 51, T0 + 3), "without an op");
+    let copy = hp_identity::backup::Backup { blocked: vec![[52; 32]], own_aks: vec![], contacts: vec![] };
+    assert_eq!(hp_identity::backup::restore_blocklist(&mut e.node.store, &copy, T0 + 4).unwrap(), 1);
+    assert!(!keeps_backup(&mut e.node.store, 52, T0 + 4), "by a version 1 copy");
+    assert!(keeps_backup(&mut e.node.store, 60, T0 + 4) && keeps_backup(&mut n.node.store, 60, T0 + 4) && keeps_backup(&mut n.node.store, 51, T0 + 4), "the others' stay");
+}

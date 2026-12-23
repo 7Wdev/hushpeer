@@ -1,7 +1,7 @@
 //! Relay store with hard quotas (HLD §13; M1a spec §3.3). Contents come in M2; this is the
 //! bucket and quota mechanism.
 
-use hp_wire::consts::RELAY_ITEM_OVERHEAD;
+use hp_wire::consts::{BACKUP_PIECES_MAX, BACKUP_PIECE_MAX, RELAY_ITEM_OVERHEAD};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::StoreError;
@@ -39,16 +39,43 @@ pub enum PutOutcome {
     Duplicate,
 }
 
-/// What [`RelayStore::store_piece`] did with one backup piece (M5a §6.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PieceOutcome {
-    /// Stored; `dropped` pieces of the owner went with it: every piece of an older week, and the
-    /// same piece of the same week stored before (a new full post replaces the old one).
-    Stored { dropped: u32 },
-    /// The owner's held pieces are of a later week: a piece of an older post is ignored.
-    Stale,
-    /// Over the owner's recovery quota or the total cap: nothing changed.
-    Rejected,
+/// The backup set a mailbox holds for an owner (M5a §6.1): the name of its post, the week whose
+/// tags it is under, and how many pieces it has. Sets are ordered by (`week`, `post_ms`,
+/// `device`); the greatest one is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HeldSet {
+    pub week: u32,
+    pub post_ms: u64,
+    /// The device that made the post.
+    pub device: [u8; 16],
+    pub count: u8,
+}
+
+/// The backup week of a time, as `hp_identity::backup::week_of` counts it.
+fn week_of(now_ms: u64) -> u64 {
+    (now_ms / 86_400_000 + 3) / 7
+}
+
+/// The owner's recovery bucket and the set in it at `now_ms`, if there is one. An expired set is
+/// none.
+fn held_in(c: &Connection, owner: &[u8], now_ms: u64) -> Result<Option<HeldSet>> {
+    type Row = (Option<i64>, Option<Vec<u8>>, Option<i64>, i64);
+    let r: Option<Row> = c
+        .query_row(
+            "SELECT b.post_ms, b.post_device, max(i.rank), count(*) FROM bucket b JOIN item i ON i.bucket_id = b.bucket_id \
+             WHERE b.kind = ?1 AND b.owner = ?2 AND i.expires_ms > ?3 GROUP BY b.bucket_id",
+            params![BucketKind::Recovery as i64, owner, now_ms as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((Some(post), Some(dev), Some(week), count)) = r else { return Ok(None) };
+    let bad = || StoreError::Corrupt("recovery bucket");
+    Ok(Some(HeldSet {
+        week: u32::try_from(week).map_err(|_| bad())?,
+        post_ms: u64::try_from(post).map_err(|_| bad())?,
+        device: dev.as_slice().try_into().map_err(|_| bad())?,
+        count: u8::try_from(count).map_err(|_| bad())?,
+    }))
 }
 
 /// A backup piece's item id: `week (4, BE) ‖ index (1) ‖ 11 zero bytes`, unique per owner bucket.
@@ -220,86 +247,89 @@ impl RelayStore {
         Ok(rejected)
     }
 
-    /// Files one piece of an owner's sealed backup (M5a §6.1) in the owner's recovery bucket
-    /// (kind 5, created with `quota` bytes if new; an existing bucket's quota is set to `quota`),
-    /// under `tag` (`piece_tag(week, index)`), until `expires_ms`. The bucket keeps the newest
-    /// week's pieces only: a piece of a later week drops every held piece of older weeks, one of
-    /// the held week replaces the same piece (a new full post), and one of an older week is
-    /// [`PieceOutcome::Stale`]. Pieces of an earlier post of the same week with an index at or
-    /// past the new post's count stay until their expiry; the restorer reads the count from
-    /// piece 0 and never asks for them. The bytes are opaque here. One transaction.
+    /// Stores one whole post of an owner's sealed backup (M5a §6.1) in the owner's recovery bucket
+    /// (kind 5, its quota set to `quota`), piece `i` under its tag, until `expires_ms`, in place of
+    /// the set held before. One transaction: a mailbox never holds a part of a post. Returns
+    /// whether it was stored, and what is held now.
+    ///
+    /// Only a set greater than the held one is stored. Refused, and nothing changes: a week more
+    /// than one ahead of this device's own (stored, it would keep every later post out), a
+    /// `post_ms` of a later week than `week`, no piece or too many, a piece too large, and more
+    /// than the quota or the total cap has room for. A held set that is itself more than one week
+    /// ahead was stored under a clock that ran fast: any set replaces it. The bytes are opaque.
     #[allow(clippy::too_many_arguments)]
-    pub fn store_piece(&mut self, owner: &[u8], quota: u64, week: u32, index: u8, tag: &[u8; 8], bytes: &[u8], now_ms: u64, expires_ms: u64) -> Result<PieceOutcome> {
+    pub fn store_set(&mut self, owner: &[u8], quota: u64, week: u32, post_ms: u64, device: &[u8; 16], pieces: &[([u8; 8], Vec<u8>)], now_ms: u64, expires_ms: u64) -> Result<(bool, Option<HeldSet>)> {
         let tx = self.conn.transaction()?;
+        let held = held_in(&tx, owner, now_ms)?;
+        let last = week_of(now_ms) + 1;
+        let count = u8::try_from(pieces.len()).ok().filter(|n| (1..=BACKUP_PIECES_MAX).contains(&usize::from(*n)));
+        let (Some(count), Ok(post)) = (count, i64::try_from(post_ms)) else { return Ok((false, held)) };
+        let set = HeldSet { week, post_ms, device: *device, count };
+        if u64::from(week) > last || week_of(post_ms) > u64::from(week) || pieces.iter().any(|(_, b)| b.is_empty() || b.len() > BACKUP_PIECE_MAX) {
+            return Ok((false, held));
+        }
+        let name = |s: &HeldSet| (s.week, s.post_ms, s.device);
+        if held.as_ref().is_some_and(|h| u64::from(h.week) <= last && name(h) >= name(&set)) {
+            return Ok((false, held));
+        }
         tx.execute(
             "INSERT INTO bucket (kind, owner, quota, used) VALUES (?1, ?2, ?3, 0) \
              ON CONFLICT (kind, owner) DO UPDATE SET quota = excluded.quota",
             params![BucketKind::Recovery as i64, owner, quota as i64],
         )?;
-        let bucket: i64 = tx.query_row("SELECT bucket_id FROM bucket WHERE kind = ?1 AND owner = ?2", params![BucketKind::Recovery as i64, owner], |r| r.get(0))?;
-        let newest: Option<i64> = tx.query_row("SELECT max(rank) FROM item WHERE bucket_id = ?1", [bucket], |r| r.get(0))?;
-        if newest.is_some_and(|w| w > i64::from(week)) {
-            return Ok(PieceOutcome::Stale);
-        }
-        let id = piece_id(week, index);
-        // every piece of an older week, and this piece of this week stored before
-        let (n, freed): (i64, i64) = tx.query_row(
-            "SELECT count(*), coalesce(sum(length(bytes) + ?1), 0) FROM item WHERE bucket_id = ?2 AND (rank < ?3 OR item_id = ?4)",
-            params![RELAY_ITEM_OVERHEAD as i64, bucket, i64::from(week), &id[..]],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let (bquota, used): (i64, i64) = tx.query_row("SELECT quota, used FROM bucket WHERE bucket_id = ?1", [bucket], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (bucket, room, freed): (i64, i64, i64) =
+            tx.query_row("SELECT bucket_id, quota, used FROM bucket WHERE kind = ?1 AND owner = ?2", params![BucketKind::Recovery as i64, owner], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         let (cap, total): (i64, i64) = tx.query_row("SELECT cap, used FROM totals WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let need = charge(bytes.len());
-        if used - freed + need > bquota || total - freed + need > cap {
-            // dropped: the bucket's creation is rolled back with it
-            return Ok(PieceOutcome::Rejected);
+        let need: i64 = pieces.iter().map(|(_, b)| charge(b.len())).sum();
+        if need > room || total - freed + need > cap {
+            // rolled back: also the bucket, if it is new
+            return Ok((false, held));
         }
-        tx.execute("DELETE FROM item WHERE bucket_id = ?1 AND (rank < ?2 OR item_id = ?3)", params![bucket, i64::from(week), &id[..]])?;
-        tx.execute(
-            "INSERT INTO item (bucket_id, item_id, rank, arrival_ms, expires_ms, bytes, tag) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![bucket, &id[..], i64::from(week), now_ms as i64, expires_ms as i64, bytes, &tag[..]],
-        )?;
-        tx.execute("UPDATE bucket SET used = ?1 WHERE bucket_id = ?2", params![used - freed + need, bucket])?;
+        tx.execute("DELETE FROM item WHERE bucket_id = ?1", [bucket])?;
+        for (i, (tag, bytes)) in pieces.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO item (bucket_id, item_id, rank, arrival_ms, expires_ms, bytes, tag) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![bucket, &piece_id(week, i as u8)[..], i64::from(week), now_ms as i64, expires_ms as i64, bytes, &tag[..]],
+            )?;
+        }
+        tx.execute("UPDATE bucket SET used = ?1, post_ms = ?2, post_device = ?3 WHERE bucket_id = ?4", params![need, post, &device[..], bucket])?;
         tx.execute("UPDATE totals SET used = ?1 WHERE id = 1", [total - freed + need])?;
         tx.commit()?;
         self.debug_check(bucket);
-        Ok(PieceOutcome::Stored { dropped: n as u32 })
+        Ok((true, Some(set)))
     }
 
-    /// The weekly retag of an unchanged backup (`MailboxBackupRetag`, M5a §6.1): moves the owner's
-    /// pieces of `from_week` to `to_week`, piece `i` under `tags[i]`, and renews their hold to
-    /// `expires_ms`. Only when the owner's recovery bucket holds exactly the pieces `0..tags.len()`,
-    /// all of `from_week`, and `to_week > from_week`; otherwise nothing changes (a mailbox that lost
-    /// its store waits for the next full post). Returns whether the pieces moved. One transaction.
-    pub fn retag_pieces(&mut self, owner: &[u8], from_week: u32, to_week: u32, tags: &[[u8; 8]], expires_ms: u64) -> Result<bool> {
-        if to_week <= from_week || tags.is_empty() || tags.len() > usize::from(u8::MAX) + 1 {
-            return Ok(false);
-        }
+    /// The weekly retag of an unchanged backup (`MailboxBackupRetag`, M5a §6.1): moves the pieces
+    /// of the post made at `post_ms` from `from_week` to `to_week`, piece `i` under `tags[i]`, and
+    /// renews their hold to `expires_ms`. Only when exactly that post is held under `from_week`,
+    /// with as many pieces as there are tags, and `to_week` is later, but not more than one ahead
+    /// of this device's own; otherwise nothing changes. Which device retags does not matter.
+    /// Returns what is held now. One transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn retag_set(&mut self, owner: &[u8], post_ms: u64, from_week: u32, to_week: u32, tags: &[[u8; 8]], now_ms: u64, expires_ms: u64) -> Result<Option<HeldSet>> {
         let tx = self.conn.transaction()?;
-        let bucket: Option<i64> = tx
-            .query_row("SELECT bucket_id FROM bucket WHERE kind = ?1 AND owner = ?2", params![BucketKind::Recovery as i64, owner], |r| r.get(0))
-            .optional()?;
-        let Some(bucket) = bucket else { return Ok(false) };
-        let held: Vec<(Vec<u8>, i64)> = {
-            let mut st = tx.prepare("SELECT item_id, rank FROM item WHERE bucket_id = ?1 ORDER BY item_id")?;
-            let it = st.query_map([bucket], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            it.collect::<core::result::Result<_, _>>()?
-        };
-        // exactly the pieces 0..n of `from_week` (item ids sort by week, then index)
-        let exact = held.len() == tags.len()
-            && held.iter().enumerate().all(|(i, (id, rank))| *rank == i64::from(from_week) && id.as_slice() == piece_id(from_week, i as u8).as_slice());
-        if !exact {
-            return Ok(false);
+        let held = held_in(&tx, owner, now_ms)?;
+        let Some(h) = held.filter(|h| (h.post_ms, h.week, usize::from(h.count)) == (post_ms, from_week, tags.len())) else { return Ok(held) };
+        if to_week <= from_week || u64::from(to_week) > week_of(now_ms) + 1 {
+            return Ok(held);
         }
+        let bucket: i64 = tx.query_row("SELECT bucket_id FROM bucket WHERE kind = ?1 AND owner = ?2", params![BucketKind::Recovery as i64, owner], |r| r.get(0))?;
         for (i, t) in tags.iter().enumerate() {
-            tx.execute(
+            let n = tx.execute(
                 "UPDATE item SET item_id = ?1, rank = ?2, tag = ?3, expires_ms = ?4 WHERE bucket_id = ?5 AND item_id = ?6",
                 params![&piece_id(to_week, i as u8)[..], i64::from(to_week), &t[..], expires_ms as i64, bucket, &piece_id(from_week, i as u8)[..]],
             )?;
+            if n != 1 {
+                return Err(StoreError::Corrupt("recovery bucket"));
+            }
         }
         tx.commit()?;
-        Ok(true)
+        Ok(Some(HeldSet { week: to_week, ..h }))
+    }
+
+    /// The backup set held for `owner` at `now_ms`, or `None`.
+    pub fn held_set(&self, owner: &[u8], now_ms: u64) -> Result<Option<HeldSet>> {
+        held_in(&self.conn, owner, now_ms)
     }
 
     /// The backup piece filed under `tag` in any owner's recovery bucket and not expired at
@@ -328,6 +358,22 @@ impl RelayStore {
             v.push((o, id, b));
         }
         Ok(v)
+    }
+
+    /// Deletes the bucket of `(kind, owner)` with every item it holds, and takes their bytes off
+    /// the total (M5a §5.6: a blocked owner's mailbox bucket). Returns how many items went; a
+    /// missing bucket changes nothing. One transaction.
+    pub fn drop_bucket(&mut self, kind: BucketKind, owner: &[u8]) -> Result<u32> {
+        let tx = self.conn.transaction()?;
+        let row: Option<(i64, i64)> = tx
+            .query_row("SELECT bucket_id, used FROM bucket WHERE kind = ?1 AND owner = ?2", params![kind as i64, owner], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((bucket, used)) = row else { return Ok(0) };
+        let n = tx.execute("DELETE FROM item WHERE bucket_id = ?1", [bucket])?;
+        tx.execute("DELETE FROM bucket WHERE bucket_id = ?1", [bucket])?;
+        tx.execute("UPDATE totals SET used = used - ?1 WHERE id = 1", [used])?;
+        tx.commit()?;
+        Ok(n as u32)
     }
 
     /// Deletes every item whose `expires_ms` has passed; returns the count.
@@ -435,12 +481,24 @@ mod apply_tests {
 }
 
 #[cfg(test)]
-mod piece_tests {
+mod set_tests {
     use super::*;
 
     const A: &[u8] = &[0xA; 32];
     const B: &[u8] = &[0xB; 32];
     const Q: u64 = 1 << 20;
+    const D1: [u8; 16] = [1; 16];
+    const D2: [u8; 16] = [2; 16];
+    const DAY: u64 = 86_400_000;
+    /// This device's own week, and a time in it.
+    const W: u32 = 2_900;
+    const NOW: u64 = at(W);
+    const HOLD: u64 = 90 * DAY;
+
+    /// A Wednesday of `week`.
+    const fn at(week: u32) -> u64 {
+        (week as u64 * 7 - 1) * DAY
+    }
 
     fn store(cap: u64) -> RelayStore {
         let mut c = Connection::open_in_memory().unwrap();
@@ -456,97 +514,165 @@ mod piece_tests {
         t
     }
 
-    fn put(r: &mut RelayStore, owner: &[u8], week: u32, i: u8, b: u8) -> PieceOutcome {
-        r.store_piece(owner, Q, week, i, &tag(owner, week, i), &[b; 100], 10, 1_000).unwrap()
+    fn tags(owner: &[u8], week: u32, n: u8) -> Vec<[u8; 8]> {
+        (0..n).map(|i| tag(owner, week, i)).collect()
     }
 
-    fn held(r: &RelayStore, owner: &[u8], week: u32, n: u8) -> Vec<Option<Vec<u8>>> {
-        (0..n).map(|i| r.piece_by_tag(&tag(owner, week, i), 20).unwrap()).collect()
+    fn pieces(owner: &[u8], week: u32, n: u8, b: u8) -> Vec<([u8; 8], Vec<u8>)> {
+        tags(owner, week, n).into_iter().map(|t| (t, vec![b; 100])).collect()
+    }
+
+    fn set(week: u32, post_ms: u64, device: [u8; 16], count: u8) -> HeldSet {
+        HeldSet { week, post_ms, device, count }
+    }
+
+    /// Stores `n` pieces of byte `b`; whether they were stored. What is held is checked against
+    /// `held_set` and against the pieces found by their tags.
+    fn put(r: &mut RelayStore, owner: &[u8], (week, post_ms, dev): (u32, u64, [u8; 16]), n: u8, b: u8) -> bool {
+        let before = r.held_set(owner, NOW).unwrap();
+        let (stored, held) = r.store_set(owner, Q, week, post_ms, &dev, &pieces(owner, week, n, b), NOW, NOW + HOLD).unwrap();
+        assert_eq!(held, r.held_set(owner, NOW).unwrap());
+        assert_eq!(held, if stored { Some(set(week, post_ms, dev, n)) } else { before });
+        r.check_invariant().unwrap();
+        stored
+    }
+
+    fn found(r: &RelayStore, owner: &[u8], week: u32, n: u8) -> Vec<Option<u8>> {
+        tags(owner, week, n).iter().map(|t| r.piece_by_tag(t, NOW).unwrap().map(|b| b[0])).collect()
     }
 
     #[test]
-    fn pieces_are_found_by_tag_in_the_owners_recovery_bucket() {
+    fn a_whole_set_is_held_and_found_by_its_tags() {
         let mut r = store(Q * 4);
-        for i in 0..3 {
-            assert_eq!(put(&mut r, A, 7, i, i), PieceOutcome::Stored { dropped: 0 });
-        }
-        assert_eq!(put(&mut r, B, 7, 0, 9), PieceOutcome::Stored { dropped: 0 });
-        assert_eq!(held(&r, A, 7, 3), vec![Some(vec![0; 100]), Some(vec![1; 100]), Some(vec![2; 100])]);
-        assert_eq!(r.piece_by_tag(&tag(B, 7, 0), 20).unwrap(), Some(vec![9; 100]));
-        assert_eq!(r.piece_by_tag(&tag(A, 7, 3), 20).unwrap(), None);
-        // expired: not served
-        assert_eq!(r.piece_by_tag(&tag(A, 7, 0), 1_000).unwrap(), None);
+        assert_eq!(r.held_set(A, NOW).unwrap(), None);
+        assert!(put(&mut r, A, (W, NOW, D1), 3, 7));
+        assert!(put(&mut r, B, (W, NOW - 5, D2), 1, 9));
+        assert_eq!(found(&r, A, W, 4), vec![Some(7), Some(7), Some(7), None]);
+        assert_eq!(found(&r, B, W, 1), vec![Some(9)]);
+        // expired: neither served nor held, and any set takes its place
+        let end = NOW + HOLD;
+        assert_eq!((r.piece_by_tag(&tag(A, W, 0), end).unwrap(), r.held_set(A, end).unwrap()), (None, None));
+        assert!(r.held_set(A, end - 1).unwrap().is_some());
+        let (stored, held) = r.store_set(A, Q, W - 3, at(W - 3), &D1, &pieces(A, W - 3, 1, 1), end, end + HOLD).unwrap();
+        assert_eq!((stored, held), (true, Some(set(W - 3, at(W - 3), D1, 1))));
         // a mailbox-owner bucket's bundles are never served as pieces
         let m = r.ensure_bucket(BucketKind::Mailbox, A, Q).unwrap();
-        r.put(m, &[1; 16], 0, 10, 1_000, &[5; 50], PutPolicy::Reject).unwrap();
-        r.conn.execute("UPDATE item SET tag = ?1 WHERE bucket_id = ?2", params![&tag(A, 7, 9)[..], m]).unwrap();
-        assert_eq!(r.piece_by_tag(&tag(A, 7, 9), 20).unwrap(), None);
+        r.put(m, &[1; 16], 0, NOW, NOW + HOLD, &[5; 50], PutPolicy::Reject).unwrap();
+        r.conn.execute("UPDATE item SET tag = ?1 WHERE bucket_id = ?2", params![&tag(A, W, 9)[..], m]).unwrap();
+        assert_eq!(r.piece_by_tag(&tag(A, W, 9), NOW).unwrap(), None);
         r.check_invariant().unwrap();
     }
 
+    /// The order is the week, then the time, then the device; an equal or lower one changes
+    /// nothing, and what is held is the answer to both.
     #[test]
-    fn only_the_newest_week_is_kept_and_a_new_post_replaces_the_old_one() {
+    fn only_a_greater_set_replaces_the_held_one_and_replaces_it_whole() {
         let mut r = store(Q * 4);
-        put(&mut r, A, 7, 0, 1);
-        put(&mut r, A, 7, 1, 1);
-        // the same week again (a new full post): the same piece is replaced
-        assert_eq!(put(&mut r, A, 7, 0, 2), PieceOutcome::Stored { dropped: 1 });
-        assert_eq!(held(&r, A, 7, 2), vec![Some(vec![2; 100]), Some(vec![1; 100])]);
-        // a later week drops every piece of the older one
-        assert_eq!(put(&mut r, A, 8, 0, 3), PieceOutcome::Stored { dropped: 2 });
-        assert_eq!(held(&r, A, 7, 2), vec![None, None]);
-        // an older post is ignored
-        assert_eq!(put(&mut r, A, 7, 1, 4), PieceOutcome::Stale);
-        assert_eq!(held(&r, A, 8, 1), vec![Some(vec![3; 100])]);
-        // another owner is untouched
-        put(&mut r, B, 5, 0, 6);
-        assert_eq!(put(&mut r, A, 9, 0, 7), PieceOutcome::Stored { dropped: 1 });
-        assert_eq!(r.piece_by_tag(&tag(B, 5, 0), 20).unwrap(), Some(vec![6; 100]));
-        r.check_invariant().unwrap();
-    }
-
-    #[test]
-    fn a_piece_over_the_quota_changes_nothing() {
-        let one = 100 + RELAY_ITEM_OVERHEAD;
-        let mut r = store(Q);
-        assert!(matches!(r.store_piece(A, 2 * one, 7, 0, &tag(A, 7, 0), &[1; 100], 10, 1_000).unwrap(), PieceOutcome::Stored { .. }));
-        assert!(matches!(r.store_piece(A, 2 * one, 7, 1, &tag(A, 7, 1), &[1; 100], 10, 1_000).unwrap(), PieceOutcome::Stored { .. }));
-        assert_eq!(r.store_piece(A, 2 * one, 7, 2, &tag(A, 7, 2), &[1; 100], 10, 1_000).unwrap(), PieceOutcome::Rejected);
-        // a later week that does not fit keeps the old week
-        assert_eq!(r.store_piece(A, 2 * one, 8, 0, &tag(A, 8, 0), &[1; 3 * 100], 10, 1_000).unwrap(), PieceOutcome::Rejected);
-        assert_eq!(held(&r, A, 7, 2), vec![Some(vec![1; 100]), Some(vec![1; 100])]);
-        // the total cap holds too
-        let mut r = store(one);
-        put(&mut r, A, 7, 0, 1);
-        assert_eq!(put(&mut r, B, 7, 0, 1), PieceOutcome::Rejected);
-        r.check_invariant().unwrap();
-    }
-
-    #[test]
-    fn a_retag_moves_exactly_the_held_pieces_and_renews_their_hold() {
-        let mut r = store(Q * 4);
-        for i in 0..3 {
-            put(&mut r, A, 7, i, i);
+        assert!(put(&mut r, A, (W - 1, at(W - 1) + 9, D2), 4, 1));
+        for lower in [(W - 1, at(W - 1) + 9, D2), (W - 1, at(W - 1) + 9, D1), (W - 1, at(W - 1) + 8, [9; 16]), (W - 2, at(W - 2) + DAY, [9; 16])] {
+            assert!(!put(&mut r, A, lower, 5, 2), "{lower:?}");
+            assert_eq!(found(&r, A, W - 1, 5), vec![Some(1), Some(1), Some(1), Some(1), None]);
         }
-        let to: Vec<[u8; 8]> = (0..3).map(|i| tag(A, 8, i)).collect();
-        // not exactly the held pieces: ignored
-        assert!(!r.retag_pieces(A, 7, 8, &to[..2], 5_000).unwrap());
-        assert!(!r.retag_pieces(A, 6, 8, &to, 5_000).unwrap());
-        assert!(!r.retag_pieces(A, 7, 7, &to, 5_000).unwrap());
-        assert!(!r.retag_pieces(B, 7, 8, &to, 5_000).unwrap());
-        assert_eq!(held(&r, A, 8, 3), vec![None, None, None]);
-        // exactly: moved, under the new tags, held longer
-        assert!(r.retag_pieces(A, 7, 8, &to, 5_000).unwrap());
-        assert_eq!(held(&r, A, 7, 3), vec![None, None, None]);
-        assert_eq!(r.piece_by_tag(&tag(A, 8, 2), 4_000).unwrap(), Some(vec![2; 100]));
-        // the moved pieces are week 8's now: a week-7 piece is stale, a week-8 one replaces
-        assert_eq!(put(&mut r, A, 7, 0, 9), PieceOutcome::Stale);
-        assert_eq!(put(&mut r, A, 8, 0, 9), PieceOutcome::Stored { dropped: 1 });
-        // a gap in the indices: ignored
+        // each part of the name alone; fewer pieces than before leave none of the old ones
+        assert!(put(&mut r, A, (W - 1, at(W - 1) + 9, [3; 16]), 3, 3));
+        assert_eq!(found(&r, A, W - 1, 4), vec![Some(3), Some(3), Some(3), None]);
+        assert!(put(&mut r, A, (W - 1, at(W - 1) + 10, D1), 2, 4));
+        assert_eq!(found(&r, A, W - 1, 3), vec![Some(4), Some(4), None]);
+        // a later week wins with an earlier time (a post that reaches this mailbox late)
+        assert!(put(&mut r, A, (W, at(W - 2), D1), 1, 5));
+        assert_eq!((found(&r, A, W - 1, 2), found(&r, A, W, 2)), (vec![None, None], vec![Some(5), None]));
+        // another owner is untouched by all of it
+        assert!(put(&mut r, B, (W - 5, at(W - 5), D1), 1, 6));
+        assert!(put(&mut r, A, (W + 1, NOW, D1), 1, 7));
+        assert_eq!(found(&r, B, W - 5, 1), vec![Some(6)]);
+    }
+
+    /// A post dated far ahead would keep every later one out.
+    #[test]
+    fn a_set_from_a_clock_that_runs_fast_is_refused_and_one_held_is_replaced() {
         let mut r = store(Q * 4);
-        put(&mut r, A, 7, 0, 0);
-        put(&mut r, A, 7, 2, 0);
-        assert!(!r.retag_pieces(A, 7, 8, &to[..2], 5_000).unwrap());
+        assert!(!put(&mut r, A, (W + 2, NOW, D1), 1, 1));
+        assert!(!put(&mut r, A, (W, at(W + 1), D1), 1, 1), "made in a later week than its tags are for");
+        assert!(!put(&mut r, A, (W, u64::MAX, D1), 1, 1));
+        assert!(!put(&mut r, A, (u32::MAX, NOW, D1), 1, 1));
+        assert!(put(&mut r, A, (W + 1, at(W + 1), D1), 1, 1), "one ahead: another time zone's Monday");
+        // this device's clock ran fast when it stored it, and is right now
+        let fast = at(W + 50);
+        let (stored, _) = r.store_set(B, Q, W + 50, fast, &D2, &pieces(B, W + 50, 2, 8), fast, fast + HOLD).unwrap();
+        assert!(stored);
+        assert!(put(&mut r, B, (W, NOW, D1), 1, 2));
+        assert_eq!(found(&r, B, W, 2), vec![Some(2), None]);
+    }
+
+    #[test]
+    fn a_set_that_does_not_fit_changes_nothing() {
+        let one = 100 + RELAY_ITEM_OVERHEAD;
+        let mut r = store(3 * one);
+        let mut add = |quota: u64, owner: &[u8], post_ms: u64, p: Vec<([u8; 8], Vec<u8>)>| {
+            let before = r.held_set(owner, NOW).unwrap();
+            let (stored, held) = r.store_set(owner, quota, W, post_ms, &D1, &p, NOW, NOW + HOLD).unwrap();
+            assert!(stored || held == before);
+            r.check_invariant().unwrap();
+            stored
+        };
+        assert!(!add(2 * one - 1, A, NOW, pieces(A, W, 2, 1)), "over the quota");
+        assert!(add(2 * one, A, NOW, pieces(A, W, 2, 1)), "exactly the quota");
+        assert!(!add(2 * one, A, NOW + 1, pieces(A, W, 3, 2)), "a newer one over the quota: the old one stays");
+        assert!(add(2 * one, A, NOW + 1, pieces(A, W, 2, 2)), "its own bytes make room");
+        assert!(!add(2 * one, B, NOW, pieces(B, W, 2, 3)), "over the total");
+        assert!(add(2 * one, B, NOW, pieces(B, W, 1, 3)));
+        // no piece, too many, an empty one, one too large
+        let mut r = store(1 << 40);
+        let mut add = |p: Vec<([u8; 8], Vec<u8>)>| r.store_set(A, 1 << 40, W, NOW, &D1, &p, NOW, NOW + HOLD).unwrap() == (false, None);
+        let many = |n: usize, len: usize| -> Vec<([u8; 8], Vec<u8>)> { (0..n).map(|i| (tag(A, W, i as u8), vec![1; len])).collect() };
+        assert!(add(vec![]) && add(many(BACKUP_PIECES_MAX + 1, 9)) && add(many(300, 9)) && add(many(2, 0)) && add(many(1, BACKUP_PIECE_MAX + 1)));
+        assert!(!add(many(BACKUP_PIECES_MAX, BACKUP_PIECE_MAX)), "control: the largest post");
+        assert_eq!(r.held_set(A, NOW).unwrap().unwrap().count as usize, BACKUP_PIECES_MAX);
+    }
+
+    #[test]
+    fn a_retag_moves_only_the_post_it_names_and_renews_its_hold() {
+        let mut r = store(Q * 4);
+        let post = at(W - 1);
+        assert!(put(&mut r, A, (W - 1, post, D1), 3, 7));
+        let was = r.held_set(A, NOW).unwrap();
+        let mut retag = |owner: &[u8], post_ms: u64, from: u32, to: u32, n: u8| r.retag_set(owner, post_ms, from, to, &tags(owner, to, n), NOW, NOW + 2 * HOLD).unwrap();
+        // another post, another week, another count, no later week, a week too far, another owner
+        for (p, from, to, n) in [(post + 1, W - 1, W, 3), (post - 1, W - 1, W, 3), (post, W - 2, W, 3), (post, W - 1, W, 2), (post, W - 1, W, 4), (post, W - 1, W, 0), (post, W - 1, W - 1, 3), (post, W - 1, W - 2, 3), (post, W - 1, W + 2, 3)] {
+            assert_eq!(retag(A, p, from, to, n), was, "{p} {from} {to} {n}");
+        }
+        assert_eq!(retag(B, post, W - 1, W, 3), None);
+        assert_eq!(retag(A, post, W - 1, W, 3), Some(set(W, post, D1, 3)), "moved: the post keeps its name");
+        assert_eq!(retag(A, post, W - 1, W, 3), Some(set(W, post, D1, 3)), "told twice: what is held is the answer");
+        assert_eq!((found(&r, A, W - 1, 3), found(&r, A, W, 3)), (vec![None; 3], vec![Some(7); 3]));
+        assert!(r.piece_by_tag(&tag(A, W, 2), NOW + 2 * HOLD - 1).unwrap().is_some(), "held longer");
+        // a newer post under the old week comes too late, one under the new week does not
+        assert!(!put(&mut r, A, (W - 1, post + 5, D2), 1, 8));
+        assert!(put(&mut r, A, (W, post + 5, D2), 1, 8));
+        // an expired set is not moved
+        let end = NOW + HOLD;
+        assert_eq!(r.retag_set(A, post + 5, W, W + 1, &tags(A, W + 1, 1), end, end + HOLD).unwrap(), None);
+        r.check_invariant().unwrap();
+    }
+
+    /// The owner's bucket is dropped with a block (M5a §5.6), and expiry leaves no set behind.
+    #[test]
+    fn a_dropped_or_expired_set_leaves_nothing() {
+        let mut r = store(Q * 4);
+        put(&mut r, A, (W, NOW, D1), 3, 1);
+        put(&mut r, B, (W, NOW, D1), 2, 2);
+        let m = r.ensure_bucket(BucketKind::Mailbox, A, Q).unwrap();
+        r.put(m, &[1; 16], 0, NOW, NOW + HOLD, &[5; 50], PutPolicy::Reject).unwrap();
+        assert_eq!(r.drop_bucket(BucketKind::Recovery, A).unwrap(), 3);
+        assert_eq!((r.held_set(A, NOW).unwrap(), found(&r, A, W, 3)), (None, vec![None; 3]));
+        assert_eq!(r.get(m, &[1; 16]).unwrap(), Some(vec![5; 50]), "the mailbox bucket is another kind");
+        assert_eq!(found(&r, B, W, 2), vec![Some(2); 2]);
+        assert_eq!(r.drop_bucket(BucketKind::Recovery, A).unwrap(), 0);
+        r.check_invariant().unwrap();
+        // a new post is taken, however old: nothing is held
+        assert!(put(&mut r, A, (W - 9, at(W - 9), D1), 1, 1));
+        assert_eq!(r.expire(NOW + HOLD).unwrap(), 4);
+        assert_eq!(r.held_set(B, NOW).unwrap(), None);
         r.check_invariant().unwrap();
     }
 }

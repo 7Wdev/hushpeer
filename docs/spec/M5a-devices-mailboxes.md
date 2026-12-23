@@ -648,7 +648,7 @@ A **stranger** that carries a bundle sees 5 tags it cannot tell apart (HLD §8.4
 
 - Per owner: 100 MB, and postage at the normal minimum for anything not from an authenticated contact session. Filling one owner's 100 MB with 22-bit postage costs about 200 000 bundles of minting (about 17 h of a phone's CPU).
 - Per device: the total cap; new owners are refused past it (`full`), existing owners keep their quota.
-- A blocked account's `MailboxAsk` is ignored, and blocking an owner releases its duty and deletes its bucket (M1a §8.5 is extended).
+- A blocked account's `MailboxAsk` is ignored, and blocking an owner releases its duty and deletes its bucket (M1a §8.5 is extended). The backup kept for it (its `Recovery` bucket, §6.1) goes too, right after the commit of the block, by whatever way the block comes: here, by an own device's op, or by a blob or a version 1 copy found in a restore.
 - Per-neighbour token buckets (ALGORITHMS §6) apply to mailbox traffic as to any other.
 
 ---
@@ -902,8 +902,9 @@ Step 6d (mailbox duty, §5 and §6.3 steps 2 to 6) and step 6e (backup posting, 
 | `hp-identity::account` | `replace_restore_v2(..)`, with `Option<&AccountKeys>`: a later blob with a greater `(seq, seq_device)` replaces the restore whole, the user's own changes since on top (§6.3 step 1). Also the first blob, when the store is no longer fresh. `NeedsUnlock` without the keys when `restore::needs_manifest` says so. Its `RestoredV2` also names the mailboxes to release and the contacts that went. | built (6e) |
 | `hp-identity::restore` | `state`, `needs_manifest`, `keep_newer`, `add_v1_blocks`, `end_search`: the search under way (`restore_state`). | built (6e); called by 6e's engine side, not yet |
 | `hp-identity::restore` | `restored_devices(&Store, &account) -> Result<Vec<[u8; 16]>>`: the devices of a contact as the restore's blob names them, for the push of §6.3 step 6 and for a contact whose beacon was not found. Only contacts that the blob brought have any; a newer blob's replace them; they go with the contact, at a block, and after `RESTORE_BEACON_HOLD`. `forget_restored_devices(&mut Store, &account)`: that contact's push has ended. | built (6e), for 6d to call |
-| `hp-store::RelayStore` | `store_piece(owner, quota, week, index, &tag, bytes, now_ms, expires_ms) -> Result<PieceOutcome>`: the owner's bucket of kind 5 (`Recovery`, relay migration 2), the piece filed under its `piece_tag` in `item.tag`. The newest week only: a later week drops the older pieces, the same piece of the same week is replaced, an older week is `Stale`; over the quota or the cap is `Rejected` and changes nothing. One transaction. | built |
-| `hp-store::RelayStore` | `retag_pieces(owner, from_week, to_week, &[tag], expires_ms) -> Result<bool>`: moves exactly the held pieces `0..n` of `from_week` to `to_week` under the new tags and renews their hold; anything else changes nothing (§6.1). | built |
+| `hp-store::RelayStore` | `store_set(owner, quota, week, post_ms, &device, &[(tag, bytes)], now_ms, expires_ms) -> Result<(bool, Option<HeldSet>)>`: one whole post, in one transaction, in place of the held one; whether it was stored, and what is held now. `HeldSet { week, post_ms, device, count }`, in the owner's bucket of kind 5 (`Recovery`). Stored only if (`week`, `post_ms`, `device`) is greater than the held set's. Refused, and nothing changes: a week more than one ahead of this device's own; a `post_ms` that lies after `week`; no piece, more than `BACKUP_PIECES_MAX`, an empty one or one over `BACKUP_PIECE_MAX`; over the quota or the total cap. A held set that is itself more than a week ahead (stored under a clock that ran fast) gives way to any. | built (6e), for the transport to call |
+| `hp-store::RelayStore` | `retag_set(owner, post_ms, from_week, to_week, &[tag], now_ms, expires_ms) -> Result<Option<HeldSet>>`: moves the held set to `to_week`'s tags and renews its hold, if it is that very post under `from_week` with as many pieces, and `to_week` is later and at most one ahead of this device's own. The device is not compared: another own device may retag. Returns what is held now. | built (6e) |
+| `hp-store::RelayStore` | `held_set(owner, now_ms) -> Result<Option<HeldSet>>`: what is held. An expired set is none, here and in the two above. | built (6e) |
 | `hp-store::RelayStore` | `piece_by_tag(&tag, now_ms) -> Result<Option<Vec<u8>>>`: the unexpired piece under `tag` in any recovery bucket (a restorer's fetch by tag). | built |
 | `hp-node` `Live` | `on_mailboxes_changed()`: the backup's contents are looked at again. | built |
 | `hp-node` `Live` | `on_backup_confirmed(from, week, post_ms, count, now)`: mailbox `from` holds the whole post made at `post_ms`, `count` pieces under `week`. | built (6e), for 6d to call |
@@ -913,7 +914,7 @@ Step 6d (mailbox duty, §5 and §6.3 steps 2 to 6) and step 6e (backup posting, 
 Orch's rulings that go with it:
 - An anchor registration carries only this device's own tags, never the mailbox tags of an owner it serves (§5.4). *For 6d:* `Router::listen_tags` also lists the duties' mailbox tags, and the engine gives that list to the internet node as its tags (`SetMyTags`); 6d gives the node the own tags only.
 - A mailbox has "taken a copy" of a piece once a device of the mailbox account acknowledges it.
-- A newer backup replaces the older one whole (§6.1), at the restorer and at the mailbox.
+- A newer backup replaces the older one whole (§6.1), at the restorer and at the mailbox. A mailbox never holds a part of a post: the pieces are put together in memory and stored in one transaction (orch, 7969634348).
 - A BEP-44 put (the beacon) uses `seq` = the highest seen + 1.
 
 Test M6 (§9.2) is written against this seam: `hp-netsim` `tests/app.rs` `m6_recovery_from_the_mailboxes`, `#[ignore]` until 6d and 6e are in.
@@ -1292,7 +1293,7 @@ CREATE TABLE held_setup (            -- §2.5 step 6: a setup held until its dev
 
 `rotation_unsent` (the upkeep, reviewer's point B4, added in place): `spk_tick` and `rotation_tick` set the new prekey's id or set's version in the rotation's own transaction, and the commit that writes the notices' `outbox` rows clears exactly that value. While a value is set, the upkeep sends the record or set again to every final contact, so a stop between the two commits loses nothing. A value that no longer names the newest prekey or the current own set (a newer rotation, a revocation or a restore came since) is never sent and is cleared.
 
-**Relay store, migration 2:** `ALTER TABLE item ADD COLUMN tag BLOB` (the tag an owner bucket's item was accepted for, to re-derive, and to answer `IH_held` for a recovery tag only, V10), bucket kind `5` = a recovery backup held for an owner, and `ALTER TABLE bucket ADD COLUMN ver INTEGER NOT NULL DEFAULT 1`.
+**Relay store, migration 2** (step 6e, in place: `bucket.post_ms` and `bucket.post_device`, when the post that a `Recovery` bucket holds was made and by which device; its week is its items' `rank`): `ALTER TABLE item ADD COLUMN tag BLOB` (the tag an owner bucket's item was accepted for, to re-derive, and to answer `IH_held` for a recovery tag only, V10), bucket kind `5` = a recovery backup held for an owner, and `ALTER TABLE bucket ADD COLUMN ver INTEGER NOT NULL DEFAULT 1`.
 
 Both migrations are additive. A store at migration 7 opens and migrates; a store at 8 is refused by an M4c build (`TooNew`), as for every migration.
 

@@ -693,6 +693,9 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
         }
         Ok(())
     })?;
+    for (a, ..) in &block {
+        account::drop_backup_of(store, a)?;
+    }
     store.note_key_deletion();
     store.checkpoint(now_ms)?;
     Ok(RestoredV2 {
@@ -845,6 +848,9 @@ pub fn add_v1_blocks(store: &mut Store, account: &Account, blocks: &[Id], week: 
         tx.execute("UPDATE restore_state SET v1_blocks = ?1 WHERE id = 1", [v1_bytes(&v1)])?;
         Ok(())
     })?;
+    for a in &add {
+        account::drop_backup_of(store, a)?;
+    }
     store.note_key_deletion();
     Ok(add)
 }

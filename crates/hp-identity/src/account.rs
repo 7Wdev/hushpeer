@@ -1573,14 +1573,24 @@ pub(crate) fn drop_forwards(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Resu
     Ok(())
 }
 
+/// This device keeps no backup for a blocked account (M5a §5.6, §6.1): the caller of each block
+/// deletes it right after the commit that writes the block (the relay store is another database;
+/// after a stop in between the pieces go when their hold ends).
+pub(crate) fn drop_backup_of(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
+    store.relay().drop_bucket(hp_store::BucketKind::Recovery, account_id)?;
+    Ok(())
+}
+
 /// Blocks an account (M1a §8.5).
 pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
     txn(store, |tx, _| block_rows(tx, account_id, source, now_ms))?;
+    drop_backup_of(store, account_id)?;
     store.note_key_deletion();
     Ok(())
 }
 
 /// [`block`]'s rows, in the caller's transaction (with its sync op: `syncstore::block_with_op`).
+/// The caller calls [`drop_backup_of`] after the commit.
 pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
     tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&account_id[..], now_ms as i64, source])?;
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;

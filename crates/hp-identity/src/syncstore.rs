@@ -614,6 +614,7 @@ pub fn block_with_op(store: &mut Store, hk: Option<&SyncHashKey>, account: &Acco
         make_op_in(tx, hk, &own, SyncBody::Block { account_id: *blocked, blocked_ms: now_ms, source }, now_ms)?;
         Ok(())
     })?;
+    crate::account::drop_backup_of(store, blocked)?;
     store.note_key_deletion();
     Ok(())
 }
@@ -936,6 +937,9 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
         let a = txn(store, |tx, _| apply_op(tx, hk, own, mem, Some(peer), &op, now_ms))?;
         ans.send.extend(a.send_back);
         ans.effects.extend(a.effect);
+        if let Some(Effect::Blocked(acc)) = &a.effect {
+            crate::account::drop_backup_of(store, acc)?;
+        }
         if matches!(a.effect, Some(Effect::Blocked(_) | Effect::ContactRemoved(_))) {
             store.note_key_deletion();
         }

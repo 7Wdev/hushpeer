@@ -558,13 +558,17 @@ impl PieceCollector {
 /// Restores the blocklist of a backup (M4 §6.6). Accounts already listed keep their entry;
 /// returns how many were added. The address key set and contacts wait for M5.
 pub fn restore_blocklist(store: &mut Store, b: &Backup, now_ms: u64) -> Result<usize> {
-    store.transaction_with(|tx, _| {
+    let added = store.transaction_with(|tx, _| {
         let mut added = 0;
         for a in &b.blocked {
             added += tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, 1)", params![&a[..], now_ms as i64])?;
         }
-        Ok(added)
-    })
+        Ok::<_, IdentityError>(added)
+    })?;
+    for a in &b.blocked {
+        crate::account::drop_backup_of(store, a)?;
+    }
+    Ok(added)
 }
 
 #[cfg(test)]

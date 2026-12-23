@@ -688,3 +688,32 @@ fn the_contacts_devices_go_with_the_contact_and_after_the_hold() {
     account::rotation_tick(&mut r.store, &r.account, NOW + hold + 86_400_000, &mut r.rng).unwrap();
     assert_eq!(known_devices(&r), vec![]);
 }
+
+/// A backup post of owner `n` that this device keeps as a mailbox, and whether it still does.
+fn keep_backup(s: &mut Store, n: u8, at: u64) {
+    let week = hp_identity::backup::week_of(at);
+    assert!(s.relay().store_set(&[n; 32], 1 << 20, week, at, &[n; 16], &[([n; 8], vec![n; 50])], at, at + 86_400_000).unwrap().0);
+}
+
+fn keeps_backup(s: &mut Store, n: u8, at: u64) -> bool {
+    let held = s.relay().held_set(&[n; 32], at).unwrap().is_some();
+    assert_eq!(held, s.relay().piece_by_tag(&[n; 8], at).unwrap().is_some());
+    held
+}
+
+/// A restored device may serve owners already when a blob, or a version 1 copy, blocks one of them:
+/// that one's backup goes, the others' stay.
+#[test]
+fn a_blob_that_blocks_an_owner_ends_the_keeping_of_its_backup() {
+    let mut r = searching("rm-owner", 780);
+    for owner in [20, 30, 50, 60] {
+        keep_backup(&mut r.store, owner, NOW);
+    }
+    let now_week = hp_identity::backup::week_of(NOW);
+    replace(&mut r, &Says { week: now_week - 1, ..first() }, NOW + 1);
+    assert!(holds(&r.store).blocks.contains(&20) && !keeps_backup(&mut r.store, 20, NOW + 1), "by the blob");
+    add(&mut r, 30, NOW + 2);
+    assert_eq!(v1(&mut r, &[30, 50], now_week, NOW + 3), vec![30, 50]);
+    assert!(!keeps_backup(&mut r.store, 30, NOW + 3) && !keeps_backup(&mut r.store, 50, NOW + 3), "by a later version 1 copy, a contact or not");
+    assert!(keeps_backup(&mut r.store, 60, NOW + 3));
+}
