@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hp_crypto::SecretBytes;
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
-use hp_store::{BucketKind, ColumnSealer, Store};
+use hp_store::{ColumnSealer, Store};
 use hp_wire::consts::{ACCOUNT_ID_LEN, DEVICE_ID_LEN, INVITE_LIFETIME, SYNC_KEY_HASH_LEN, SYNC_TOMBSTONE, TAG_LEN};
 use hp_wire::devrecord::{InviteRow, Setting, StateItem, UserText};
 use hp_wire::sync::{block_key, split_block_key, sync_kind, ListEntry, OpId, SyncBody, SyncDigest, SyncOp, DIGEST_KINDS};
@@ -1353,7 +1353,7 @@ pub fn make_op(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, body: Sync
 
 /// [`make_op`] in the caller's transaction. The hash key is needed only for a kind a removal
 /// guards (kinds 1 to 3, 8 to 10): a `Block` or `Unblock` is made without it.
-fn make_op_in(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, hk: Option<&SyncHashKey>, own: &OwnDevices, body: SyncBody, now_ms: u64) -> Result<(OpId, Applied)> {
+pub(crate) fn make_op_in(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, hk: Option<&SyncHashKey>, own: &OwnDevices, body: SyncBody, now_ms: u64) -> Result<(OpId, Applied)> {
     let kind = body.kind();
     if !BODY_KINDS.contains(&kind) {
         return Err(IdentityError::InvalidInput("sync op kind"));
@@ -1382,7 +1382,7 @@ pub fn block_with_op(store: &mut Store, hk: Option<&SyncHashKey>, account: &Acco
         make_op_in(tx, sealer, rng, hk, &own, SyncBody::Block { account_id: *blocked, blocked_ms: now_ms, source }, now_ms)?;
         Ok(())
     })?;
-    store.relay().drop_bucket(BucketKind::Mailbox, blocked)?;
+    mailbox_store::drop_owner_bucket(store, blocked);
     store.note_key_deletion();
     Ok(())
 }
@@ -1941,7 +1941,7 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
         ans.confirm = a.aks != AksHeard::Nothing;
         ans.caught_up = matches!(a.aks, AksHeard::Same { caught_up: true });
         if let Some(Effect::Blocked(acc) | Effect::ContactRemoved(acc)) = a.effect {
-            store.relay().drop_bucket(BucketKind::Mailbox, &acc)?;
+            mailbox_store::drop_owner_bucket(store, &acc);
         }
         // a superseded or lost own set, a released mailbox key moved: sealed keys were deleted
         if ans.caught_up || matches!(a.effect, Some(Effect::Blocked(_) | Effect::ContactRemoved(_) | Effect::AksChanged | Effect::MailboxesChanged)) {

@@ -129,14 +129,25 @@ pub struct Again {
     pub what: OwnRef,
 }
 
-/// What goes again now, in the order it was sent, at most `limit`: nothing but a new session to a
-/// device that is behind the own set (`aks_lag`), since nothing else reaches it.
-pub fn due(conn: &Connection, now_ms: u64, limit: usize) -> Result<Vec<Again>> {
-    let mut st = conn.prepare_cached(
-        "SELECT id, to_device, own_ref FROM own_again WHERE until_ms >= ?1 AND (own_ref = ?2 OR to_device NOT IN (SELECT device_id FROM own_aks_lag)) ORDER BY id LIMIT ?3",
-    )?;
-    let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = st.query_map(params![now_ms.min(i64::MAX as u64) as i64, OwnRef::Setup.encode(), limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<core::result::Result<_, _>>()?;
-    Ok(rows.into_iter().filter_map(|(id, d, r)| Some(Again { id, device: d.as_slice().try_into().ok()?, what: OwnRef::decode(&r)? })).collect())
+/// What goes again now, each device's in the order it was sent, at most `limit`: nothing but a new
+/// session to a device that is behind the own set (`aks_lag`), since nothing else reaches it, nor to
+/// one that `session` says there is none with. So a device whose rows wait takes no other's place.
+pub fn due(conn: &Connection, now_ms: u64, session: impl Fn(&Dev) -> bool, limit: usize) -> Result<Vec<Again>> {
+    let now = now_ms.min(i64::MAX as u64) as i64;
+    let devices: Vec<(Vec<u8>, bool)> = {
+        let mut st = conn.prepare_cached("SELECT DISTINCT to_device, to_device IN (SELECT device_id FROM own_aks_lag) FROM own_again ORDER BY to_device")?;
+        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let mut st = conn.prepare_cached("SELECT id, own_ref FROM own_again WHERE to_device = ?1 AND until_ms >= ?2 AND (?3 OR own_ref = ?4) ORDER BY id LIMIT ?5")?;
+    let mut out = Vec::new();
+    for (d, behind) in devices {
+        let Ok(device) = Dev::try_from(d.as_slice()) else { continue };
+        let all = !behind && session(&device);
+        let rows: Vec<(i64, Vec<u8>)> = st.query_map(params![d, now, all, OwnRef::Setup.encode(), (limit - out.len()) as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<core::result::Result<_, _>>()?;
+        out.extend(rows.into_iter().filter_map(|(id, r)| Some(Again { id, device, what: OwnRef::decode(&r)? })));
+    }
+    Ok(out)
 }
 
 /// In the commit that writes their outbox rows: what went (or can never go) leaves.

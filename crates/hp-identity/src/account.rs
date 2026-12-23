@@ -6,7 +6,7 @@ use std::path::Path;
 use hp_crypto::{hash, mnemonic_from_seed, seed_from_mnemonic, AikPublicKey, Mnemonic, SecretBytes, XwhSecretKey};
 use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
-use hp_store::{open_value, seal_value, BucketKind, ColumnSealer, Store};
+use hp_store::{open_value, seal_value, ColumnSealer, Store};
 use hp_wire::consts::{
     AKS_HELD_KEYS_MAX, DEVICE_ID_LEN, KEY_ROTATION_BATCH, MAILBOXES_MAX, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
     REUSABLE_PREKEY_ROTATION, RESTORE_BEACON_HOLD, SPK_GRACE, SPK_ROTATION, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
@@ -1477,7 +1477,7 @@ fn drop_contact(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
         drop_forwards(tx, account_id)?;
         Ok(())
     })?;
-    store.relay().drop_bucket(BucketKind::Mailbox, account_id)?;
+    crate::mailbox_store::drop_owner_bucket(store, account_id);
     store.note_key_deletion();
     Ok(())
 }
@@ -1917,7 +1917,7 @@ pub(crate) fn drop_contact_sessions(tx: &Transaction<'_>, account_id: &[u8; 32])
 /// held, is deleted (M5a §5.6).
 pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
     txn(store, |tx, _| block_rows(tx, account_id, source, now_ms))?;
-    store.relay().drop_bucket(BucketKind::Mailbox, account_id)?;
+    crate::mailbox_store::drop_owner_bucket(store, account_id);
     store.note_key_deletion();
     Ok(())
 }
@@ -2092,46 +2092,35 @@ pub fn held_mailbox_keys(store: &Store, epoch: u64) -> Result<HeldMailboxKeys> {
 /// the `MailboxAsk`s to send (to every device of that contact); the caller also sends each released
 /// mailbox its `MailboxRelease`.
 pub fn apply_mailbox_plan(store: &mut Store, plan: &crate::mailbox::SlotPlan, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<([u8; 32], hp_wire::sync::MailboxAsk)>> {
+    txn(store, |tx, sealer| apply_mailbox_plan_tx(tx, sealer, plan, now_ms, rng))
+}
+
+/// [`apply_mailbox_plan`] in the caller's transaction, with the ops that tell the own other devices.
+pub(crate) fn apply_mailbox_plan_tx(tx: &Transaction<'_>, sealer: &ColumnSealer, plan: &crate::mailbox::SlotPlan, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<([u8; 32], hp_wire::sync::MailboxAsk)>> {
     let epoch = aks::tag_epoch(now_ms);
-    let mut released = Vec::with_capacity(plan.release.len());
-    let mut next = next_held_id(store)?;
+    let until = aks::release_until(epoch);
+    let mut next = next_held_id_tx(tx)?;
     for (slot, acc) in &plan.release {
-        let row: Option<Vec<u8>> = store
-            .conn()
-            .query_row("SELECT key_sealed FROM mailbox_own WHERE slot = ?1 AND account_id = ?2", params![slot, &acc[..]], |r| r.get(0))
-            .optional()?;
+        let row: Option<Vec<u8>> = tx.query_row("SELECT key_sealed FROM mailbox_own WHERE slot = ?1 AND account_id = ?2", params![slot, &acc[..]], |r| r.get(0)).optional()?;
         let Some(sealed) = row else { return Err(IdentityError::InvalidInput("released mailbox not in its slot")) };
-        let key = store.sealer().open_array::<32>("mailbox_own", "key_sealed", &[*slot], &sealed)?;
-        released.push((*slot, seal_held(store, &mut next, key.expose_secret(), rng)?));
+        let key = sealer.open_array::<32>("mailbox_own", "key_sealed", &[*slot], &sealed)?;
+        hold_tx(tx, sealer, rng, &mut next, key.expose_secret(), HELD_LISTEN, Some(until), until, epoch)?;
+        tx.execute("DELETE FROM mailbox_own WHERE slot = ?1", [slot])?;
     }
     let mut asks = Vec::with_capacity(plan.ask.len());
-    let mut seals = Vec::with_capacity(plan.ask.len());
     for (slot, acc) in &plan.ask {
         if u32::from(*slot) >= MAILBOXES_MAX {
             return Err(IdentityError::InvalidInput("mailbox slot"));
         }
-        if is_blocked(store, acc)? {
+        if tx.query_row("SELECT 1 FROM blocklist WHERE account_id = ?1", [&acc[..]], |_| Ok(())).optional()?.is_some() {
             continue;
         }
         let key = new_key32(rng);
-        seals.push((*slot, *acc, store.sealer().seal(rng, "mailbox_own", "key_sealed", &[*slot], key.expose_secret())?));
+        let sealed = sealer.seal(rng, "mailbox_own", "key_sealed", &[*slot], key.expose_secret())?;
+        tx.execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, 1, ?4)", params![slot, &acc[..], sealed, now_ms as i64])?;
         asks.push((*acc, hp_wire::sync::MailboxAsk { slot: *slot, key, quota: MAILBOX_QUOTA_PER_OWNER }));
     }
-    let until = aks::release_until(epoch);
-    txn(store, |tx, _| {
-        for (slot, h) in &released {
-            insert_held(tx, h, HELD_LISTEN, Some(until), until, epoch)?;
-            tx.execute("DELETE FROM mailbox_own WHERE slot = ?1", [slot])?;
-        }
-        for (slot, acc, sealed) in &seals {
-            tx.execute(
-                "INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, 1, ?4)",
-                params![slot, &acc[..], sealed, now_ms as i64],
-            )?;
-        }
-        prune_held(tx, epoch)?;
-        Ok(())
-    })?;
+    prune_held(tx, epoch)?;
     Ok(asks)
 }
 
@@ -3185,7 +3174,7 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
     })?;
     // a blocked owner is not served (M5a §5.6)
     for b in &backup.blocks {
-        store.relay().drop_bucket(BucketKind::Mailbox, &b.account_id)?;
+        crate::mailbox_store::drop_owner_bucket(store, &b.account_id);
     }
     store.checkpoint(now_ms)?;
     Ok(RestoredV2 { manifest, old_aks_version: v, old_listen_until_epoch: old_until, aks: new.set, contacts: order, mailbox_asks, left_out: backup.left_out })

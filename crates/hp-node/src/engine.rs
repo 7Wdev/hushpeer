@@ -4777,7 +4777,8 @@ impl Live {
     /// session yet waits.
     fn send_again(&mut self, now: u64, rng: &mut dyn CryptoRng) {
         let own = self.account.account_id;
-        let Ok(due) = hp_identity::own_again::due(self.store.conn(), now, self.again_sent.len() + AGAIN_PER_STEP) else { return };
+        let session = |d: &[u8; 16]| self.dev.active_session(&own, d).is_some();
+        let Ok(due) = hp_identity::own_again::due(self.store.conn(), now, session, self.again_sent.len() + AGAIN_PER_STEP) else { return };
         for a in due {
             if self.again_sent.contains(&a.id) {
                 continue;
@@ -6502,6 +6503,39 @@ mod binding_step_tests {
         let due = |row: i64| direct_row_due(&live.direct_rows[&row].0, live.direct_rows[&row].1, &live.bound, &live.lost_bound, NOW);
         assert!(!due(-1) && !due(-2) && due(-3));
         end(w, eng, rt);
+    }
+
+    /// M5a §5.6: a block is carried out though the bucket of the blocked owner can't be deleted at
+    /// that moment (`relay.db` takes no write). It is stored by then, and the app was told that it had
+    /// failed: the contact stayed in memory, and its messages went on being opened until a restart.
+    #[test]
+    fn a_block_counts_though_the_owners_bucket_cannot_be_deleted_now() {
+        use hp_identity::syncstore::{self, OwnDevices};
+        let (w, mut eng, rt, _mer, c, _, _) = two_devices("bd-bucket", 68);
+        let full = |s: &mut hp_store::Store, owner: &[u8; 32]| {
+            s.relay().ensure_bucket(hp_store::BucketKind::Mailbox, owner, 1 << 20).unwrap();
+            s.relay().fail_writes_for_test(true).unwrap();
+        };
+        full(&mut eng.live.as_mut().unwrap().store, &c);
+        eng.input(EngineInput::Command(1, Command::Block { conv: ConvId(conv_of(&c)) }));
+        let live = eng.live.as_mut().unwrap();
+        assert!(account::blocked(&live.store, &c).unwrap(), "stored");
+        assert!(live.dev.blocked.contains(&c) && !live.contacts.contains_key(&c), "and carried out");
+        live.store.relay().fail_writes_for_test(false).unwrap();
+        end(w, eng, rt);
+        // the same at an own device that hears of the block
+        let mut o = super::own_fixture::linked("bd-bucket-n", 69);
+        syncstore::block_with_op(&mut o.store_e, None, &o.e, &B, 1, T0 + 10, &mut o.rng).unwrap();
+        full(&mut o.store_n, &B);
+        let hk = syncstore::hash_key(&o.store_n).unwrap().unwrap();
+        let on = OwnDevices::load(&o.store_n, &o.n).unwrap();
+        let mut fx = Vec::new();
+        for w in syncstore::waiting(&o.store_e, &o.n.device.device_id).unwrap() {
+            let op = w.op.expect("rebuilt").encode().unwrap();
+            fx.extend(syncstore::receive(&mut o.store_n, &hk, &on, &mut hp_identity::syncrepair::RepairMemory::default(), o.e.device.device_id, &op, None, T0 + 20, &mut o.rng).unwrap().effects);
+        }
+        assert!(fx.contains(&SyncEffect::Blocked(B)), "the engine hears of it: {fx:?}");
+        o.cleanup();
     }
 
     /// A block, and a contact's removal by an own other device's op: every link of the account
@@ -8677,7 +8711,7 @@ mod linkonly_tests {
         };
         let reseal = |s: &mut Store| {
             s.transaction_with(|tx, _| hp_identity::own_again::reseal(tx, &own, &nd, super::KIND_AKS_UPDATE, false, T0)).unwrap();
-            hp_identity::own_again::due(s.conn(), T0, 10).unwrap().into_iter().map(|a| a.what).collect::<Vec<_>>()
+            hp_identity::own_again::due(s.conn(), T0, |_| true, 10).unwrap().into_iter().map(|a| a.what).collect::<Vec<_>>()
         };
         let one = OwnRef::Message { conv: B, id: hp_session::graph::message_id(&own, &e.device.device_id, &c.encode().unwrap()) };
         more(&store_e, hp_wire::consts::MAX_SKIPPED_KEYS as usize / 2);

@@ -750,6 +750,61 @@ fn a_released_mailbox_is_released_on_the_other_device() {
     assert!(mailbox_store::candidates(&p.n_store, &ChoiceMemory::default(), t + 5000).unwrap().is_empty(), "excluded on N too");
 }
 
+/// The choice's rows and the ops that tell the own other devices are one commit. With the rows alone,
+/// a stop in between would leave the own devices apart for good: no digest shows a row without an op.
+#[test]
+fn a_choice_and_an_ask_are_stored_with_their_ops_or_not_at_all() {
+    let mut p = linked_bc("ss-choice-one", 1035);
+    let oe = own_e(&p);
+    let t = T0 + 30 * HOUR;
+    let fail = |s: &Store, table: &str| s.conn().execute_batch(&format!("CREATE TEMP TRIGGER injected BEFORE INSERT ON main.{table} BEGIN SELECT RAISE(ABORT, 'injected'); END")).unwrap();
+    let mend = |s: &Store| s.conn().execute_batch("DROP TRIGGER temp.injected").unwrap();
+    choose_on(&mut p.e.store, &oe, &p.hk, &B, t, 1);
+    deliver(&mut p, true, t + 1000);
+    let (before, keys) = (mailboxes(&p.e.store), listen_keys(&p.e.store));
+    assert_eq!(before.len(), 1);
+    mailbox_store::set_excluded(&mut p.e.store, &p.hk, &oe, &B, true, t + 2000, &mut rng()).unwrap();
+    deliver(&mut p, true, t + 2500);
+    let choose = |s: &mut Store, now: u64| mailbox_store::choose_now(s, &p.hk, &oe, &mut ChoiceMemory::default(), now, &mut TestRng::seeded(3));
+    fail(&p.e.store, "sync_pending");
+    assert!(choose(&mut p.e.store, t + 3000).is_err());
+    assert_eq!((mailboxes(&p.e.store), listen_keys(&p.e.store)), (before, keys), "nothing is released without its op");
+    mend(&p.e.store);
+    assert_eq!(choose(&mut p.e.store, t + 4000).unwrap().releases, vec![(B, 0)]);
+    deliver(&mut p, true, t + 5000);
+    assert!(mailboxes(&p.n_store).is_empty(), "and N hears of it");
+    // the served side: the duty with its op and its quota
+    let a = MailboxAsk { slot: 1, key: hp_wire::SecretKey32::from_bytes([7; 32]), quota: 1 << 20 };
+    p.e.store.conn().execute_batch("CREATE TEMP TRIGGER injected BEFORE UPDATE OF quota ON main.mailbox_duty BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+    assert!(mailbox_store::on_ask(&mut p.e.store, &p.hk, &oe, &C, &a, t + 6000, u64::MAX, t + 6000, &mut rng()).is_err());
+    assert!(mailbox_store::duties(&p.e.store).unwrap().is_empty(), "no duty with another quota than the one asked for");
+    mend(&p.e.store);
+    mailbox_store::on_ask(&mut p.e.store, &p.hk, &oe, &C, &a, t + 7000, u64::MAX, t + 7000, &mut rng()).unwrap();
+    assert_eq!(mailbox_store::duties(&p.e.store).unwrap()[0].quota, 1 << 20);
+}
+
+/// M5a §4.3: what goes again to an own device waits for a session with it. However much of that there
+/// is, it holds up no other device, nor the setup of that session itself.
+#[test]
+fn what_waits_for_one_own_device_holds_up_no_other() {
+    use hp_identity::own_again::{due, OwnRef};
+    let p = linked("ss-again", 1036);
+    let (d1, d2) = ([1u8; 16], [2u8; 16]);
+    let put = |d: &[u8; 16], r: &OwnRef| p.e.store.conn().execute("INSERT INTO own_again (to_device, own_ref, until_ms) VALUES (?1, ?2, ?3)", params![&d[..], r.encode(), (T0 + DAY) as i64]).unwrap();
+    let msg = |i: u64| OwnRef::Message { conv: B, id: i.to_be_bytes() };
+    for i in 0..100 {
+        put(&d1, &msg(i));
+    }
+    put(&d1, &OwnRef::Setup);
+    put(&d2, &OwnRef::Setup);
+    put(&d2, &msg(7));
+    let got = |with: &[[u8; 16]], limit| due(p.e.store.conn(), T0, |d| with.contains(d), limit).unwrap().into_iter().map(|a| (a.device, a.what)).collect::<Vec<_>>();
+    assert_eq!(got(&[d2], 64), vec![(d1, OwnRef::Setup), (d2, OwnRef::Setup), (d2, msg(7))]);
+    assert_eq!(got(&[], 64), vec![(d1, OwnRef::Setup), (d2, OwnRef::Setup)]);
+    let all = got(&[d1, d2], 64);
+    assert_eq!((all.len(), &all[0], &all[63]), (64, &(d1, msg(0)), &(d1, msg(63))), "in the order it was sent, and no more at once");
+}
+
 #[test]
 fn presence_rings_from_another_device_are_merged_and_not_stored_as_ops() {
     let mut p = linked("ss-presence", 1040);

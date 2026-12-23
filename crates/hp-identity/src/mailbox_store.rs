@@ -213,6 +213,14 @@ fn put_duty(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, d: MailboxDut
     Ok(())
 }
 
+/// Deletes `owner`'s bucket, after the commit that ended its duty (a block, a removal, a release that
+/// holds nothing). An error is not the caller's: what was decided stands in the main store, and a
+/// block that reported one would not be carried out. The router's own changes take the bundles out
+/// of `relay.db` too, and a start deletes a bucket whose owner has no duty (§5.6).
+pub(crate) fn drop_owner_bucket(store: &mut Store, owner: &Acc) {
+    let _ = store.relay().drop_bucket(BucketKind::Mailbox, owner);
+}
+
 /// What [`on_ask`] decided.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AskOutcome {
@@ -253,9 +261,12 @@ pub fn on_ask(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc
         }
     }
     let d = MailboxDuty { owner: *owner, key: copy_key(&ask.key), slot: ask.slot, accepted_ms: sent, last_owner_seen_ms: now_ms, state: SERVING };
-    put_duty(store, hk, own, d, now_ms, rng)?;
-    // orch Q-6d-2: the asked quota, clamped, kept here only (the kind 17 body has no room for it)
-    txn(store, |tx, _| Ok(tx.execute("UPDATE mailbox_duty SET quota = ?2 WHERE owner = ?1", params![&owner[..], quota as i64])?))?;
+    txn(store, |tx, sealer| {
+        syncstore::make_op_in(tx, sealer, rng, Some(hk), own, SyncBody::MailboxDuty(d), now_ms)?;
+        // orch Q-6d-2: the asked quota, clamped, kept here only (the kind 17 body has no room for it)
+        tx.execute("UPDATE mailbox_duty SET quota = ?2 WHERE owner = ?1", params![&owner[..], quota as i64])?;
+        Ok(())
+    })?;
     Ok(accept)
 }
 
@@ -305,7 +316,7 @@ pub fn duty_tick(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, now_ms: 
             }
         } else if store.relay().bucket_empty(BucketKind::Mailbox, &d.owner, now_ms)? {
             txn(store, |tx, _| Ok(tx.execute("DELETE FROM mailbox_duty WHERE owner = ?1 AND state = ?2", params![&d.owner[..], RELEASED])?))?;
-            store.relay().drop_bucket(BucketKind::Mailbox, &d.owner)?;
+            drop_owner_bucket(store, &d.owner);
             changed = true;
         }
     }
@@ -495,7 +506,8 @@ pub struct ChoiceOutcome {
 /// full; the candidates are scored and picked ([`mailbox::choose`]); the plan
 /// ([`mailbox::plan`]) is applied ([`account::apply_mailbox_plan`]: a released key is held and
 /// listened on, a new mailbox gets a fresh key); each changed slot gets a `MailboxChoice` op for
-/// the own other devices. The new keys reach the address key set only after `accept`
+/// the own other devices, in one transaction with the rows: a row without its op would show in no
+/// digest, and the own devices would disagree for good. The new keys reach the address key set only after `accept`
 /// ([`on_answer`], [`account::mailbox_update_tick`]).
 pub fn choose_now(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut ChoiceMemory, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<ChoiceOutcome> {
     mem.prune(now_ms);
@@ -508,17 +520,17 @@ pub fn choose_now(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &m
     let picked = mailbox::choose(&candidates(store, mem, now_ms)?);
     let cur: Vec<(u8, Acc)> = current.iter().map(|m| (m.slot, m.account_id)).collect();
     let plan = mailbox::plan(&cur, &picked);
-    let asks = account::apply_mailbox_plan(store, &plan, now_ms, rng)?;
-    for (slot, _) in &plan.release {
-        syncstore::make_op(store, hk, own, SyncBody::MailboxChoice(released_mailbox_choice(*slot)?), now_ms, rng)?;
-    }
-    for (acc, ask) in &asks {
-        let row = MailboxOwn { slot: ask.slot, account_id: *acc, key: copy_key(&ask.key), state: ASKED, asked_ms: now_ms, listen_until_epoch: None };
-        syncstore::make_op(store, hk, own, SyncBody::MailboxChoice(row), now_ms, rng)?;
-    }
-    txn(store, |tx, _| {
+    let asks = txn(store, |tx, sealer| {
+        let asks = account::apply_mailbox_plan_tx(tx, sealer, &plan, now_ms, rng)?;
+        for (slot, _) in &plan.release {
+            syncstore::make_op_in(tx, sealer, rng, Some(hk), own, SyncBody::MailboxChoice(released_mailbox_choice(*slot)?), now_ms)?;
+        }
+        for (acc, ask) in &asks {
+            let row = MailboxOwn { slot: ask.slot, account_id: *acc, key: copy_key(&ask.key), state: ASKED, asked_ms: now_ms, listen_until_epoch: None };
+            syncstore::make_op_in(tx, sealer, rng, Some(hk), own, SyncBody::MailboxChoice(row), now_ms)?;
+        }
         tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![SETTING_CHOICE, &now_ms.to_be_bytes()[..]])?;
-        Ok(())
+        Ok(asks)
     })?;
     Ok(ChoiceOutcome { asks, releases: plan.release.iter().map(|(slot, acc)| (*acc, *slot)).collect() })
 }
