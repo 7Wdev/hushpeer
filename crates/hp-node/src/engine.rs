@@ -476,6 +476,9 @@ struct Live {
     /// §4.1: what each own device was sent of what was read here with receipts off, on the link that
     /// is up; its mark goes once that link has proven itself.
     read_sent: BTreeMap<[u8; 16], crate::forward::ReadSent>,
+    /// What the user read here: conversation, messages, when. Written by the commit that has the
+    /// `READ`'s rows, or the own devices' marks.
+    read_here: Vec<([u8; 16], Vec<[u8; 8]>, u64)>,
     id_sent: Vec<crate::forward::Due>,
     /// §4.1: what own other devices read, told to own devices only. Applied by the next commit.
     own_reads: Vec<crate::forward::Reads>,
@@ -1065,6 +1068,7 @@ impl Engine {
             waits: Vec::new(),
             id_missed: Vec::new(),
             read_sent: BTreeMap::new(),
+            read_here: Vec::new(),
             id_sent: Vec::new(),
             own_reads: Vec::new(),
             offers_sent: Vec::new(),
@@ -2185,18 +2189,26 @@ impl Engine {
             }
             Command::MarkRead { conv, up_to } => {
                 let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
-                let ids = live.mark_read(&conv.0, &up_to.0, now);
+                let ids = live.unread_up_to(&conv.0, &up_to.0);
+                if ids.is_empty() {
+                    return;
+                }
+                live.read_here.push((conv.0, ids.clone(), now));
                 // §4.1: to the own other devices always, to the contact only with receipts on
                 if live.read_receipts {
                     for chunk in ids.chunks(50) {
                         live.send_obj(&peer, ctype::READ, ids_payload(chunk), now, rng);
                     }
-                } else if !ids.is_empty() {
+                } else {
                     // over a direct link to each own device, once there is one: a bundle that leaves
                     // at the moment of reading is a hint to the neighbour who carries it, and that
                     // may be the contact (the stand-in, 7970252755)
                     live.own_read(now);
                 }
+                // the reading and what tells the others of it, in one transaction: a stop between
+                // the two would lose the report for good. At once, so that the next command finds
+                // the messages read
+                self.commit_and_release();
             }
             Command::SetTyping { conv, on } => {
                 let Some(peer) = live.peer_of(&conv.0) else { return };
@@ -2354,6 +2366,8 @@ impl Engine {
         let mut id_missed = std::mem::take(&mut live.id_missed);
         id_missed.retain(|(a, d, ..)| live.identity_goes_to(a, d));
         let own_reads = std::mem::take(&mut live.own_reads);
+        // if this commit fails, they stay unread: the `READ` that names them goes nowhere either
+        let read_here = std::mem::take(&mut live.read_here);
         let offers_sent = std::mem::take(&mut live.offers_sent);
         // released only once the commit has stored the session state they were sealed with
         let sync_frames = std::mem::take(&mut live.sync_frames);
@@ -2384,6 +2398,9 @@ impl Engine {
         }
         let mut gone_rows: Vec<i64> = Vec::new();
         let r = sstore::commit_rows(&mut live.store, &mut live.dev, &out, now, &mut *self.plat.rng, |tx| {
+            for (conv, ids, at) in &read_here {
+                view::read_messages(tx, conv, &own, ids, *at as i64)?;
+            }
             for a in &arrivals {
                 let v = view::Arrival { conv: a.conv, id: a.id, sender: a.sender, own_account: own, content: &a.content, graph_pos: a.graph_pos, now_ms: now, read_receipts: rr };
                 fx.extend(view::arrive(tx, &v)?);
@@ -2454,6 +2471,8 @@ impl Engine {
             live.repair.lists_released(false);
             // sent again or not, these devices missed them
             live.id_missed = id_missed;
+            // what an own device read is not said twice: the next commit writes it
+            live.own_reads = own_reads;
             // nor did any frame leave
             live.read_sent.clear();
             // the mark says whether they were written: a checkpoint can fail after the commit
@@ -3798,24 +3817,16 @@ impl Live {
         }
     }
 
-    fn mark_read(&mut self, conv: &[u8; 16], up_to: &[u8; 8], now: u64) -> Vec<[u8; 8]> {
+    /// The contact's messages of a conversation that are unread, up to message `up_to` in its order.
+    fn unread_up_to(&self, conv: &[u8; 16], up_to: &[u8; 8]) -> Vec<[u8; 8]> {
         let own = self.account.account_id;
-        let pos: i64 = self.store.conn().query_row("SELECT graph_pos FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &up_to[..]], |r| r.get(0)).unwrap_or(-1);
-        let mut ids = Vec::new();
-        let r = self.store.transaction(|tx, _| {
-            let rows: Vec<Vec<u8>> = {
-                let mut st = tx.prepare("SELECT message_id FROM message WHERE conv_id = ?1 AND sender_account_id != ?2 AND read_ms IS NULL AND graph_pos <= ?3 AND content_type IN (1, 2, 11)")?;
-                let it = st.query_map(params![&conv[..], &own[..], pos], |r| r.get(0))?;
-                it.collect::<Result<_, _>>()?
-            };
-            let rows: Vec<[u8; 8]> = rows.iter().filter_map(|r| r.as_slice().try_into().ok()).collect();
-            ids = view::read_messages(tx, conv, &own, &rows, now as i64)?;
-            Ok(())
-        });
-        if r.is_err() {
-            return Vec::new();
-        }
-        ids
+        let read = || -> Result<Vec<Vec<u8>>, hp_store::sql::Error> {
+            let c = self.store.conn();
+            let pos: i64 = c.query_row("SELECT graph_pos FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &up_to[..]], |r| r.get(0))?;
+            let mut st = c.prepare("SELECT message_id FROM message WHERE conv_id = ?1 AND sender_account_id != ?2 AND read_ms IS NULL AND graph_pos <= ?3 AND content_type IN (1, 2, 11)")?;
+            st.query_map(params![&conv[..], &own[..], pos], |r| r.get(0))?.collect()
+        };
+        read().unwrap_or_default().iter().filter_map(|i| i.as_slice().try_into().ok()).collect()
     }
 
     /// Router outputs: frames go out after the commit; bundles for us go to the session layer.
@@ -4117,11 +4128,19 @@ impl Live {
                     let Ok(Some((m, bytes))) = account::load_manifest(&self.store, &self.account.account_id) else { continue };
                     match what {
                         ctype::MANIFEST => vec![bytes],
-                        _ => own_prekeys(&self.store, &self.account, &m).into_iter().filter(|(d, _)| d != &dev).map(|(_, r)| r).collect(),
+                        _ => {
+                            let v = own_prekeys(&self.store, &self.account, &m);
+                            // this device's own is always there: if it cannot be read now, later
+                            if !v.iter().any(|(d, _)| d == &self.account.device.device_id) {
+                                continue;
+                            }
+                            v.into_iter().filter(|(d, _)| d != &dev).map(|(_, r)| r).collect()
+                        }
                     }
                 }
             };
-            if objects.into_iter().all(|o| self.identity_to_device(&acc, &dev, what, o, now, rng)) {
+            // nothing could be read, so nothing was sent: the mark stays
+            if !objects.is_empty() && objects.into_iter().all(|o| self.identity_to_device(&acc, &dev, what, o, now, rng)) {
                 self.id_sent.push(x);
                 self.dirty = true;
             }
@@ -9954,6 +9973,70 @@ mod no_session_tests {
         w.end();
     }
 
+    fn read_ms(w: &mut W, k: u8) -> Option<i64> {
+        w.live().store.conn().query_row("SELECT read_ms FROM message WHERE message_id = ?1", [&[k; 8][..]], |r| r.get(0)).unwrap()
+    }
+
+    /// The stand-in's point 3 (7970252755): the reading and what tells the others are written
+    /// together. With receipts on that is the `READ`, for the contact and the own device; with
+    /// receipts off the own device's mark. When that commit fails neither is there, so the next
+    /// `MarkRead` does both; and right after the command, whatever stops the app, both are.
+    #[test]
+    fn a_reading_is_stored_together_with_what_reports_it() {
+        for receipts in [true, false] {
+            let mut w = W::new(&format!("read-one-{receipts}"), 143);
+            let nd = w.nd;
+            from_b(&mut w, &[0x51]);
+            let kn = w.known_n();
+            w.session_then_step(&kn);
+            w.session_then_step(&b_known());
+            w.live().read_receipts = receipts;
+            let reported = |w: &mut W| -> bool {
+                let rows = rows_for(w, B).len();
+                if receipts { rows > 0 } else { rows == 0 && marks(w, &nd) == vec![ctype::READ] }
+            };
+            w.live().store.conn().execute("DELETE FROM outbox", []).unwrap();
+            assert!(!reported(&mut w) && read_ms(&mut w, 0x51).is_none(), "control");
+            let table = if receipts { "outbox" } else { "identity_due" };
+            w.live().store.conn().execute_batch(&format!("CREATE TEMP TRIGGER injected BEFORE INSERT ON main.{table} BEGIN SELECT RAISE(ABORT, 'injected'); END")).unwrap();
+            mark_read(&mut w, 0x51);
+            assert!(!reported(&mut w) && read_ms(&mut w, 0x51).is_none(), "receipts {receipts}: a failed commit leaves it unread");
+            w.live().store.conn().execute_batch("DROP TRIGGER injected").unwrap();
+            w.commit();
+            assert!(read_ms(&mut w, 0x51).is_none(), "receipts {receipts}: and so does the next, for its report went with that one");
+            // the command alone, and then the app is gone
+            let conv = crate::api::ConvId(super::conv_of(&B));
+            w.eng.input(super::EngineInput::Command(1, crate::api::Command::MarkRead { conv, up_to: crate::api::MessageId([0x51; 8]) }));
+            let mut w = w.restart();
+            w.live().read_receipts = receipts;
+            assert!(reported(&mut w) && read_ms(&mut w, 0x51).is_some(), "receipts {receipts}: both, over a stop right after it");
+            w.end();
+        }
+    }
+
+    /// A mark goes only when something was sent for it: when this account's key set, or this
+    /// device's prekey record, cannot be read for a moment, the mark stays and is served later.
+    #[test]
+    fn a_mark_stays_while_what_it_stands_for_cannot_be_read() {
+        for (what, table) in [(ctype::ADDRESS_KEY_SET, "address_key_set"), (ctype::PREKEY, "own_spk")] {
+            let mut w = W::new(&format!("mark-empty-{what}"), 144);
+            b_manifest(&w.live().store);
+            w.live().id_missed.push((B, BD, what, 0));
+            w.commit();
+            assert_eq!(marks(&mut w, &BD), vec![what], "control");
+            w.live().store.conn().execute_batch(&format!("CREATE TEMP TABLE aside AS SELECT * FROM {table}; DELETE FROM {table}")).unwrap();
+            w.session_then_step(&b_known());
+            assert_eq!(marks(&mut w, &BD), vec![what], "{table}: nothing was sent");
+            w.live().store.conn().execute_batch(&format!("INSERT INTO {table} SELECT * FROM aside; DROP TABLE aside")).unwrap();
+            let t = w.t;
+            w.live().forward_step(t, &mut TestRng::seeded(5));
+            assert!(!w.live().out.is_empty(), "sent now");
+            w.commit();
+            assert!(marks(&mut w, &BD).is_empty());
+            w.end();
+        }
+    }
+
     /// A commit that fails releases no `Flow` frame, so what they said goes again.
     #[test]
     fn reads_whose_commit_failed_go_again() {
@@ -10261,6 +10344,28 @@ mod own_copy_tests {
         w.eng.live.as_mut().unwrap().dirty = true;
         w.eng.commit_and_release();
         assert!(w.found("from B").0.is_empty(), "gone from E when it goes from N");
+        w.end();
+    }
+
+    /// What N read comes in a commit that fails. N does not say it again on this link, so the next
+    /// commit writes it.
+    #[test]
+    fn what_n_read_is_not_lost_with_a_failed_commit() {
+        let mut w = W::new("own-reads-fail", 128);
+        let ed = w.eng.live.as_ref().unwrap().dev.device_id;
+        let at = w.t + 1_000;
+        let c = ContentObject { ctype: ctype::READ, sent_ms: at, parents: vec![], payload: [&[1u8][..], &BMSG].concat() };
+        let evs = w.dev_n.send_own_read(&B, &c, &ed, at, &mut w.rng).unwrap();
+        let envs: Vec<[u8; 408]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect();
+        w.at(at + 5_000);
+        let read = |w: &W| -> Option<i64> { w.eng.live.as_ref().unwrap().store.conn().query_row("SELECT read_ms FROM message WHERE message_id = ?1", [&BMSG[..]], |r| r.get(0)).unwrap() };
+        w.eng.live.as_ref().unwrap().store.conn().execute_batch("CREATE TEMP TRIGGER injected BEFORE UPDATE OF read_ms ON main.message BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+        w.e_gets(&envs);
+        assert_eq!(read(&w), None, "control");
+        w.eng.live.as_ref().unwrap().store.conn().execute_batch("DROP TRIGGER injected").unwrap();
+        w.eng.live.as_mut().unwrap().dirty = true;
+        w.eng.commit_and_release();
+        assert_eq!(read(&w), Some(at as i64));
         w.end();
     }
 
