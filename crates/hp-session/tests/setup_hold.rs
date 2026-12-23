@@ -488,3 +488,74 @@ fn a_setup_held_before_a_restart_opens_after_it() {
     store::commit(&mut st, &mut w.b, &[], T0 + 61_000, &mut rng).unwrap();
     assert_eq!(held_rows(&st), 0);
 }
+
+// ---- a forgotten contact (reviewer, issue #1, 7831185767 and 7924602360) ----
+
+/// A is removed: its held setups go, of devices there is no session with too, with their rows;
+/// C's stays and opens. A's setup sent again is judged as any new one: refused while A is not
+/// known, opened once if A is a contact again and lists the device, never a second time.
+#[test]
+fn a_forgotten_accounts_held_setups_go_and_another_accounts_stay() {
+    let (mut st, mut rng) = bob_store("forget");
+    let mut w = World::new();
+    w.b.known.push(known(&dev(40, C)));
+    let mut n = dev(3, A);
+    n.known = vec![known(&w.b)];
+    let setup = n.setup(&known(&w.b), None, T0, &mut Drbg::new(3, "N")).unwrap();
+    w.deliver(&setup, T0);
+    start(&mut w, 4, A, T0);
+    let (c, _, _) = start(&mut w, 41, C, T0);
+    assert_eq!(w.b.held_setups(), 3);
+    store::commit(&mut st, &mut w.b, &[], T0 + 1000, &mut rng).unwrap();
+    assert_eq!(held_rows(&st), 3);
+
+    w.b.forget_held_setups(&A);
+    w.b.known.retain(|k| k.account != A);
+    assert_eq!(w.b.held_setups(), 1);
+    store::commit(&mut st, &mut w.b, &[], T0 + 2000, &mut rng).unwrap();
+    assert_eq!(held_rows(&st), 1);
+    let seen: i64 = st.conn().query_row("SELECT count(*) FROM seen_envelope", [], |r| r.get(0)).unwrap();
+    assert_eq!(seen as usize, w.b.seen_envelopes(), "the rows follow the memory");
+
+    // sent again after the removal: a stranger's setup
+    let again = results(&w.deliver(&setup, T0 + 3000));
+    assert_eq!(again.last(), Some(&"UnknownInitiator"), "{again:?}");
+    assert_eq!((w.b.held_setups(), w.sessions_with(&n)), (1, 0));
+    // A is a contact again, with the device listed: it opens, once
+    w.b.known.push(known(&n));
+    assert!(results(&w.deliver(&setup, T0 + 4000)).contains(&"ok"));
+    let replay = results(&w.deliver(&setup, T0 + 5000));
+    assert!(replay.iter().all(|r| *r == "dup"), "{replay:?}");
+    assert_eq!(w.sessions_with(&n), 1);
+
+    w.b.known.push(known(&c));
+    let ev = w.b.open_held_setups(T0 + 6000, &mut w.rb);
+    assert!(results(&ev).contains(&"ok"), "{:?}", results(&ev));
+    assert_eq!(w.sessions_with(&c), 1);
+}
+
+/// Forgetting never touches a setup that opened: its replay stays a duplicate, though the
+/// session it made is gone, whether the setup came straight or through the hold.
+#[test]
+fn a_setup_that_opened_before_its_account_was_forgotten_does_not_open_again() {
+    for through_hold in [false, true] {
+        let mut w = World::new();
+        let mut n = dev(3, A);
+        n.known = vec![known(&w.b)];
+        let setup = n.setup(&known(&w.b), None, T0, &mut Drbg::new(3, "N")).unwrap();
+        if through_hold {
+            w.deliver(&setup, T0);
+            assert_eq!(w.b.held_setups(), 1);
+        }
+        w.b.known.push(known(&n));
+        let ev = if through_hold { w.b.open_held_setups(T0 + 1000, &mut w.rb) } else { w.deliver(&setup, T0) };
+        assert!(results(&ev).contains(&"ok"));
+        w.b.forget_held_setups(&A);
+        w.b.forget_device(&A, &n.device_id);
+        assert_eq!(w.sessions_with(&n), 0);
+        w.b.known.push(known(&n));
+        let replay = results(&w.deliver(&setup, T0 + 2000));
+        assert!(!replay.is_empty() && replay.iter().all(|r| *r == "dup"), "{replay:?}");
+        assert_eq!((w.sessions_with(&n), w.b.held_setups()), (0, 0));
+    }
+}

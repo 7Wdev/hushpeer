@@ -40,7 +40,12 @@ pub(crate) fn copy32(k: &SecretBytes<32>) -> SecretBytes<32> {
     SecretBytes::from_array(*k.expose_secret())
 }
 fn dik_hash(dik_pub: &[u8]) -> [u8; 16] {
-    let h = hash(dik_pub);
+    hash16(dik_pub)
+}
+
+/// The first 16 bytes of `BLAKE3(b)`.
+fn hash16(b: &[u8]) -> [u8; 16] {
+    let h = hash(b);
     let mut o = [0u8; 16];
     o.copy_from_slice(&h[..16]);
     o
@@ -1293,7 +1298,8 @@ pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes
 
 fn drop_contact(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
     txn(store, |tx, _| {
-        tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
+        drop_contact_sessions(tx, account_id)?;
+        drop_finished_join(tx, account_id)?;
         tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
         drop_waiting_prekeys(tx, &account_id[..])?;
         tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
@@ -1657,6 +1663,30 @@ pub(crate) fn drop_forwards(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Resu
     Ok(())
 }
 
+/// The finished join (`joining` state 4) by an invite of an account that is removed or blocked
+/// goes with it, in the same transaction: the row keeps the inviter's bundle, which names a device
+/// this device would still take setups from, and the sealed link. A join under way (a new invite
+/// opened meanwhile) stays.
+pub(crate) fn drop_finished_join(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    tx.execute("DELETE FROM joining WHERE inviter_account = ?1 AND state = 4", [&account_id[..]])?;
+    Ok(())
+}
+
+/// The `setup_id` (M1b §3.6) of the session that the request of a join under way with
+/// `account_id` made: the inviter answers in it, so a contact's removal leaves it.
+pub fn join_setup_id(conn: &Connection, account_id: &[u8; 32]) -> Result<Option<[u8; 16]>> {
+    let setup: Option<Vec<u8>> =
+        conn.query_row("SELECT setup FROM joining WHERE inviter_account = ?1 AND state IN (2, 3) AND setup IS NOT NULL", [&account_id[..]], |r| r.get(0)).optional()?;
+    Ok(setup.map(|s| hash16(&s)))
+}
+
+/// Deletes the sessions with a removed contact, but not that of a join under way.
+pub(crate) fn drop_contact_sessions(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    let keep = join_setup_id(tx, account_id)?;
+    tx.execute("DELETE FROM session WHERE peer_account_id = ?1 AND setup_id IS NOT ?2", params![&account_id[..], keep.as_ref().map(|k| &k[..])])?;
+    Ok(())
+}
+
 /// Blocks an account (M1a §8.5).
 pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
     txn(store, |tx, _| block_rows(tx, account_id, source, now_ms))?;
@@ -1676,6 +1706,7 @@ pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8
     // a blocked account is no mailbox: its slot is freed and it is never asked again (§5.2)
     tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
     drop_forwards(tx, account_id)?;
+    drop_finished_join(tx, account_id)?;
     tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
     Ok(())
 }
