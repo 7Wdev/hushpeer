@@ -6,8 +6,9 @@
 //! `choice_due` says so; its `MailboxAsk`s and `MailboxRelease`s go to every device of each contact
 //! (the session layer sends a mailbox object to every device of the peer account). An answer goes
 //! to `on_answer`; an accepted key reaches the address key set by `account::mailbox_update_tick`,
-//! whose new set gets its `AksUpdate` op (kind 7). A rotation, a revocation or a restore makes new
-//! mailbox keys: their `AksUpdate`, a `MailboxChoice` op (kind 15) per asked slot, and the asks.
+//! whose new set gets its `AksUpdate` op (kind 7). A rotation or a revocation makes new mailbox
+//! keys: their `AksUpdate`, a `MailboxChoice` op (kind 15) per asked slot, and the asks. All of
+//! these are owed by marks in the store until they are made or sent (`account::SetOwed`).
 //! Contacts are seen (`record_seen`, at most once an hour each) when one of their devices answers or
 //! a link binds to it, and met (`record_met`) when that link is a LAN link (V8); the rings go to the
 //! own other devices once a day (`presence_ops`, kind 20, not stored).
@@ -181,8 +182,8 @@ impl Driver {
             out.choice(c);
         }
         // an accepted or released mailbox reaches the address key set (V6, batched)
+        // its `AksUpdate` op is owed by the set's mark (`Live::after_own_set`, in the same check)
         if let Ok(Some(_)) = account::mailbox_update_tick(store, account, now, rng) {
-            own_set_op(store, account, hk, &own, now, rng);
             out.mailboxes = true;
         }
         // the presence rings, once a day, to the own other devices
@@ -196,26 +197,43 @@ impl Driver {
         out
     }
 
-    /// A new own address key set made here with new mailbox keys (a rotation, a revocation, a
-    /// restore): its `AksUpdate` op (kind 7), a `MailboxChoice` op (kind 15) for each slot asked
-    /// again, and the `MailboxAsk`s to the mailboxes.
-    pub fn after_set(&mut self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, asks: Vec<(Acc, MailboxAsk)>, now: u64, rng: &mut dyn CryptoRng) -> Out {
+    /// The `MailboxAsk`s that a set with new mailbox keys owes ([`account::SetOwed`]): one for each
+    /// mailbox asked or active now, with the key its row holds now. `None` when they cannot be read.
+    pub fn owed_asks(&self, store: &Store) -> Option<Out> {
         let mut out = Out::default();
-        if let Some(hk) = hk
-            && let Ok(own) = OwnDevices::load(store, account)
-        {
-            own_set_op(store, account, hk, &own, now, rng);
-            for (_, a) in &asks {
-                if let Ok(Some(body)) = syncstore::body_now(store, sync_kind::MAILBOX_CHOICE, &[a.slot]) {
-                    let _ = syncstore::make_op(store, hk, &own, body, now, rng);
-                }
-            }
-        }
-        out.mailboxes = !asks.is_empty();
-        for (acc, a) in &asks {
+        for (acc, a) in &account::mailbox_asks_now(store).ok()? {
             out.ask(*acc, a);
+            out.mailboxes = true;
         }
-        out
+        Some(out)
+    }
+
+    /// Makes the sync ops that an own set made here still owes ([`account::SetOwed`]): its
+    /// `AksUpdate` (kind 7), and with new mailbox keys a `MailboxChoice` (kind 15) for each slot
+    /// asked or active. Each is stored by its own transaction and waits for every own other device
+    /// from then on; a stop before the marks are cleared makes them again, saying the same. An op
+    /// that cannot be made now (no sync hash key yet) stays owed. Whether any was made.
+    pub fn owed_ops(&self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, now: u64, rng: &mut dyn CryptoRng) -> bool {
+        let Ok(owed) = account::set_owed(store) else { return false };
+        if owed.aks_op.is_none() && owed.mailbox_ops.is_none() {
+            return false;
+        }
+        let (Some(hk), Ok(own)) = (hk, OwnDevices::load(store, account)) else { return false };
+        let mut op = |store: &mut Store, kind: u8, key: &[u8]| -> bool {
+            syncstore::body_now(store, kind, key).ok().flatten().is_some_and(|body| syncstore::make_op(store, hk, &own, body, now, rng).is_ok())
+        };
+        let mut done = account::SetOwed::default();
+        if owed.aks_op.is_some() && op(store, sync_kind::AKS_UPDATE, &account.account_id) {
+            done.aks_op = owed.aks_op;
+        }
+        if owed.mailbox_ops.is_some()
+            && let Ok(rows) = account::current_mailboxes(store)
+            && rows.iter().all(|m| op(store, sync_kind::MAILBOX_CHOICE, &[m.slot]))
+        {
+            done.mailbox_ops = owed.mailbox_ops;
+        }
+        let _ = store.transaction(|tx, _| Ok(account::clear_owed(tx, &done)?));
+        done != account::SetOwed::default()
     }
 
     /// A mailbox object (`MailboxAsk`, `MailboxAnswer`, `MailboxRelease`) from contact `from`, sent
@@ -273,13 +291,6 @@ impl Driver {
         {
             let _ = mailbox_store::owner_seen(store, hk, &own, acc, now, rng);
         }
-    }
-}
-
-/// The `AksUpdate` op (kind 7) for the own set that stands here, just made.
-fn own_set_op(store: &mut Store, account: &Account, hk: &SyncHashKey, own: &OwnDevices, now: u64, rng: &mut dyn CryptoRng) {
-    if let Ok(Some(body)) = syncstore::body_now(store, sync_kind::AKS_UPDATE, &account.account_id) {
-        let _ = syncstore::make_op(store, hk, own, body, now, rng);
     }
 }
 
