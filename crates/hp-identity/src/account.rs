@@ -215,7 +215,11 @@ pub(crate) fn aks_row_key_from(account_id: &[u8; 32], version: u64, from: Option
 
 /// The stored manifest of `account_id`.
 pub fn load_manifest(store: &Store, account_id: &[u8; 32]) -> Result<Option<(Manifest, Vec<u8>)>> {
-    let b: Option<Vec<u8>> = store.conn().query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
+    load_manifest_in(store.conn(), account_id)
+}
+
+pub(crate) fn load_manifest_in(conn: &Connection, account_id: &[u8; 32]) -> Result<Option<(Manifest, Vec<u8>)>> {
+    let b: Option<Vec<u8>> = conn.query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
     match b {
         None => Ok(None),
         Some(b) => Ok(Some((Manifest::decode(&b)?, b))),
@@ -242,6 +246,110 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
     // and its marks on the Unblock rows, which no longer wait for it (M5a §4.3, Q-S19)
     tx.execute("DELETE FROM sync_mark WHERE to_device = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
     Ok(())
+}
+
+/// Stores manifest `m` (`bytes`, already verified) over `old`, as `Store { removed }` decided
+/// (M1a §5.3), with what follows for any account: the state of each removed device goes, and the
+/// prekey records that waited for a manifest listing their device are checked (M1a §5.4). For a
+/// contact (`contact`), its sets that waited on a newer manifest than the one held until now go
+/// when this one does not list their sender, also those its version reaches: the version only
+/// makes a set usable once its sender is still listed (step 6a); the rest of the waiting sets that
+/// it reaches become usable. Returns the devices whose records were stored.
+fn store_manifest_in(tx: &Transaction<'_>, sealer: &ColumnSealer, m: &Manifest, bytes: &[u8], old: Option<&Manifest>, removed: &[[u8; DEVICE_ID_LEN]], contact: bool, now_ms: u64) -> Result<Vec<[u8; DEVICE_ID_LEN]>> {
+    tx.execute(
+        "INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT (account_id) DO UPDATE SET version = excluded.version, bytes = excluded.bytes, hash = excluded.hash, received_ms = excluded.received_ms",
+        params![&m.account_id[..], m.version as i64, bytes, &hash(bytes)[..], now_ms as i64],
+    )?;
+    for dev in removed {
+        delete_device_state(tx, &m.account_id, dev)?;
+    }
+    let late = check_waiting_prekeys(tx, sealer, m, now_ms)?;
+    if contact {
+        if let Some(old) = old {
+            drop_unlisted_waiting(tx, &m.account_id, old.version, &m.devices)?;
+        }
+        prune_contact_sets(tx, sealer, &m.account_id)?;
+    }
+    Ok(late)
+}
+
+/// Another manifest of the same version (Q8): the stored one stays, this one is kept as evidence.
+fn note_conflict_in(tx: &Transaction<'_>, m: &Manifest, bytes: &[u8], now_ms: u64) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO manifest_conflict (account_id, version, bytes, received_ms) VALUES (?1, ?2, ?3, ?4)",
+        params![&m.account_id[..], m.version as i64, bytes, now_ms as i64],
+    )?;
+    Ok(())
+}
+
+/// What a contact's `ContactAdded` from an own device took from what this device had of that
+/// contact (M5a §4.2, opkinds; the lead's review, 8005459154), for the node, which holds the same
+/// in memory: sessions, rows not yet in the outbox, bundles in the router.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContactNews {
+    pub account: [u8; 32],
+    /// A provisional contact stood here whose claim (M1a §6.9) the contact's manifest does not
+    /// bear out: an impostor's. All it had here is gone, and the contact stands as a new one.
+    pub impostor: bool,
+    /// A provisional contact stood here whose claim the manifest proves: it is final now, as after
+    /// [`confirm_provisional`].
+    pub confirmed: bool,
+    /// The contact's devices that the manifest dropped.
+    pub removed: Vec<[u8; DEVICE_ID_LEN]>,
+    /// The bundles built for the devices that went, whose outbox rows are deleted.
+    pub bundles: Vec<[u8; 16]>,
+}
+
+/// The bundles built for `account_id`'s devices (`devices` `None`: all of them).
+fn bundles_for(tx: &Transaction<'_>, account_id: &[u8; 32], devices: Option<&[[u8; DEVICE_ID_LEN]]>) -> Result<Vec<[u8; 16]>> {
+    let mut st = tx.prepare("SELECT to_device, bundle_id FROM outbox WHERE to_account = ?1 AND bundle_id IS NOT NULL")?;
+    let rows: Vec<(Option<Vec<u8>>, Vec<u8>)> = st.query_map([&account_id[..]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<core::result::Result<_, _>>()?;
+    let named = |d: &Option<Vec<u8>>| devices.is_none_or(|ds| ds.iter().any(|x| d.as_deref() == Some(&x[..])));
+    rows.iter().filter(|(d, _)| named(d)).map(|(_, b)| arr(b, "outbox.bundle_id")).collect()
+}
+
+/// The manifest inside a `ContactAdded` (M5a §4.2), in the op's transaction: it goes through the
+/// same steps as one from the contact itself ([`accept_manifest`]), since the contact's own copy
+/// is only a duplicate afterwards. An older one, or one that revives a revoked device, changes
+/// nothing: the one here stands. A contact still provisional here is checked against the manifest
+/// that stands then, as [`confirm_provisional`] does. The caller stores the contact's row.
+pub(crate) fn take_added_manifest_in(tx: &Transaction<'_>, sealer: &ColumnSealer, m: &Manifest, bytes: &[u8], now_ms: u64) -> Result<(ContactNews, Vec<[u8; DEVICE_ID_LEN]>)> {
+    let acc = m.account_id;
+    let mut news = ContactNews { account: acc, ..Default::default() };
+    let stored = load_manifest_in(tx, &acc)?;
+    let decision = match decide(stored.as_ref().map(|(m, b)| (m, b.as_slice())), m, bytes) {
+        Ok(d) => Some(d),
+        Err(IdentityError::StaleVersion { .. } | IdentityError::RevivedDevice) => None,
+        Err(e) => return Err(e),
+    };
+    let stands = match (&decision, &stored) {
+        (Some(ManifestDecision::Store { .. }), _) | (_, None) => m,
+        (_, Some((old, _))) => old,
+    };
+    let claim: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = tx
+        .query_row("SELECT claimed_device_id, claimed_dik_hash FROM contact WHERE account_id = ?1 AND provisional = 1", [&acc[..]], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    if let Some((dev, dh)) = claim {
+        // a provisional contact with no claim on record proves nothing
+        if claim_listed(stands, dev.as_deref().unwrap_or(&[]), dh.as_deref().unwrap_or(&[])) {
+            news.confirmed = true;
+        } else {
+            news.impostor = true;
+            news.bundles = drop_contact_in(tx, &acc)?;
+        }
+    }
+    let mut late = Vec::new();
+    match &decision {
+        Some(ManifestDecision::Store { removed }) => {
+            news.bundles.extend(bundles_for(tx, &acc, Some(removed))?);
+            late = store_manifest_in(tx, sealer, m, bytes, stored.as_ref().map(|(m, _)| m), removed, true, now_ms)?;
+            news.removed.clone_from(removed);
+        }
+        Some(ManifestDecision::Conflict) => note_conflict_in(tx, m, bytes, now_ms)?,
+        Some(ManifestDecision::Duplicate) | None => {}
+    }
+    Ok((news, late))
 }
 
 /// Verifies and accepts a received (or own) manifest (M1a §5.2, §5.3).
@@ -292,28 +400,11 @@ fn accept_manifest_in(
     let mut event = None;
     match &d {
         ManifestDecision::Store { removed } => {
-            let h = hash(bytes);
             let (late, closed) = txn(store, |tx, sealer| {
-                tx.execute(
-                    "INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
-                     ON CONFLICT (account_id) DO UPDATE SET version = excluded.version, bytes = excluded.bytes, hash = excluded.hash, received_ms = excluded.received_ms",
-                    params![&m.account_id[..], m.version as i64, bytes, &h[..], now_ms as i64],
-                )?;
-                for dev in removed {
-                    delete_device_state(tx, &m.account_id, dev)?;
-                }
-                // a contact's sets that waited on a newer manifest than the one held until now go
-                // when this manifest does not list their sender, also those its version reaches:
-                // the version only makes a set usable once its sender is still listed (step 6a);
-                // the rest of the waiting sets that it reaches become usable
                 let own: Option<Vec<u8>> = tx.query_row("SELECT account_id FROM account WHERE id = 1", [], |r| r.get(0)).optional()?;
-                // prekey records that waited for a manifest listing their device (M1a §5.4)
-                let late = check_waiting_prekeys(tx, sealer, &m, now_ms)?;
-                if own.as_deref() != Some(&m.account_id[..]) {
-                    if let Some((old, _)) = &stored {
-                        drop_unlisted_waiting(tx, &m.account_id, old.version, &m.devices)?;
-                    }
-                    prune_contact_sets(tx, sealer, &m.account_id)?;
+                let contact = own.as_deref() != Some(&m.account_id[..]);
+                let late = store_manifest_in(tx, sealer, &m, bytes, stored.as_ref().map(|(m, _)| m), removed, contact, now_ms)?;
+                if contact {
                     also(tx)?;
                     // M5a §4.1 (opkinds): a contact complete now goes to the own other devices, and
                     // so do the records that waited, as records accepted at once would have
@@ -352,13 +443,7 @@ fn accept_manifest_in(
         }
         ManifestDecision::Duplicate => {}
         ManifestDecision::Conflict => {
-            txn(store, |tx, _| {
-                tx.execute(
-                    "INSERT OR IGNORE INTO manifest_conflict (account_id, version, bytes, received_ms) VALUES (?1, ?2, ?3, ?4)",
-                    params![&m.account_id[..], m.version as i64, bytes, now_ms as i64],
-                )?;
-                Ok(())
-            })?;
+            txn(store, |tx, _| note_conflict_in(tx, &m, bytes, now_ms))?;
             event = Some(IdentityEvent::ManifestConflict { account_id: m.account_id });
         }
     }
@@ -1227,6 +1312,12 @@ pub fn process_request(store: &mut Store, account: &Account, request: &[u8], ope
     }
     let name = normalize_name(&body.name);
     let dh = dik_hash(&opened.dik_pub[..]);
+    // nor one whose claim the manifest here contradicts: its session would stand under that
+    // account, and nothing checks the claim again once the contact is final (§6.9). Dropped before
+    // anything of it is stored, so a single-use invite stays open.
+    if claim_false(store.conn(), &body.requester_id, &opened.device_id, &dh)? {
+        return Ok((Dropped("the claimed account's manifest contradicts the claim"), None));
+    }
     // 7. single-use: first valid wins
     if req.kind == InviteKind::SingleUse {
         let sid = txn(store, |tx, seal| {
@@ -1411,12 +1502,22 @@ pub fn accept_request(store: &mut Store, request_id: &[u8; 16], now_ms: u64, rng
     let u = unpack_request(packed.expose_secret())?;
     let requester: [u8; 32] = arr(&requester, "requester_id")?;
     let sid = txn(store, |tx, seal| {
+        // the manifest here may be newer than the request (it came from the contact itself, or in
+        // an own device's `ContactAdded`): a claim it contradicts makes no session (§6.9)
+        if claim_false(tx, &requester, &u.device_id, &dik_hash(&u.dik_pub))? {
+            tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])?;
+            return Ok(None);
+        }
         let sid = create_provisional(tx, seal, rng, &requester, &name, invite_id, &u.device_id, &u.dik_pub, u.ids, &u.session_state, now_ms)?;
         tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])?;
         // M5a §4.2: it leaves the other own devices' lanes (opkinds)
         crate::syncstore::request_done_in(tx, request_id, now_ms)?;
-        Ok(sid)
+        Ok(Some(sid))
     })?;
+    let Some(sid) = sid else {
+        store.note_key_deletion();
+        return Err(IdentityError::InvalidInput("the claimed account's manifest contradicts the request"));
+    };
     Ok((requester, sid, u.session_state))
 }
 
@@ -1434,6 +1535,18 @@ pub fn decline_request(store: &mut Store, request_id: &[u8; 16], now_ms: u64) ->
 
 // --------------------------------------------------------------------- provisional contacts (C1)
 
+/// Whether `m` lists the claimed device with the claimed DIK (M1a §6.9, step 2).
+fn claim_listed(m: &Manifest, device: &[u8], dik: &[u8]) -> bool {
+    m.devices.iter().any(|d| d.device_id[..] == *device && dik_hash(&d.dik_pub[..])[..] == *dik)
+}
+
+/// Whether the manifest held for `account_id` shows that a claim to be its device is false: it
+/// lists that device with another DIK, or revokes it. A device it does not know may be new.
+fn claim_false(conn: &Connection, account_id: &[u8; 32], device: &[u8; DEVICE_ID_LEN], dik: &[u8; 16]) -> Result<bool> {
+    let Some((m, _)) = load_manifest_in(conn, account_id)? else { return Ok(false) };
+    Ok(m.revoked.contains(device) || (m.devices.iter().any(|d| d.device_id == *device) && !claim_listed(&m, device, dik)))
+}
+
 /// Checks the requester's manifest against its claim (M1a §6.9). On success the contact is final
 /// and the manifest stored; on failure contact and sessions are deleted. `Ok(Ok(event))`: what
 /// [`accept_manifest`] reported for the manifest, so a prekey record that waited for it is told as
@@ -1445,7 +1558,7 @@ pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes
         .optional()?;
     let Some((dev, dh)) = row else { return Err(IdentityError::Corrupt("no provisional contact")) };
     let ok = match verify_manifest(manifest_bytes, Some(claimed)) {
-        Ok(m) => m.devices.iter().any(|d| d.device_id[..] == dev[..] && dik_hash(&d.dik_pub[..])[..] == dh[..]),
+        Ok(m) => claim_listed(&m, &dev, &dh),
         Err(_) => false,
     };
     if ok {
@@ -1465,18 +1578,32 @@ pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes
     }
 }
 
+/// Deletes a provisional contact with all it had here, its messages too: nothing proved its claim
+/// (M1a §6.9). What is still queued for it goes too, as for a dropped device, unless a join by an
+/// invite of that account is under way, whose rows go to the same account. Returns the bundles
+/// built of the rows that went. The caller deletes its mailbox bucket after the commit.
+fn drop_contact_in(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<Vec<[u8; 16]>> {
+    drop_contact_sessions(tx, account_id)?;
+    drop_finished_join(tx, account_id)?;
+    tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
+    drop_waiting_prekeys(tx, &account_id[..])?;
+    tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM message WHERE sender_account_id = ?1", [&account_id[..]])?;
+    crate::mailbox_store::end_duty(tx, account_id)?;
+    drop_forwards(tx, account_id)?;
+    let joining: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM joining WHERE inviter_account = ?1 AND state < 4)", [&account_id[..]], |r| r.get(0))?;
+    if joining {
+        return Ok(Vec::new());
+    }
+    let bundles = bundles_for(tx, account_id, None)?;
+    tx.execute("DELETE FROM outbox WHERE to_account = ?1", [&account_id[..]])?;
+    // and the reply tag its request named: nothing for this account goes there any more
+    tx.execute("DELETE FROM contact_route WHERE account_id = ?1", [&account_id[..]])?;
+    Ok(bundles)
+}
+
 fn drop_contact(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
-    txn(store, |tx, _| {
-        drop_contact_sessions(tx, account_id)?;
-        drop_finished_join(tx, account_id)?;
-        tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
-        drop_waiting_prekeys(tx, &account_id[..])?;
-        tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
-        tx.execute("DELETE FROM message WHERE sender_account_id = ?1", [&account_id[..]])?;
-        crate::mailbox_store::end_duty(tx, account_id)?;
-        drop_forwards(tx, account_id)?;
-        Ok(())
-    })?;
+    txn(store, |tx, _| drop_contact_in(tx, account_id))?;
     crate::mailbox_store::drop_owner_bucket(store, account_id);
     store.note_key_deletion();
     Ok(())

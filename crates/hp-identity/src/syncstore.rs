@@ -41,7 +41,7 @@ use hp_wire::sync::{block_key, split_block_key, sync_kind, ListEntry, OpId, Sync
 use hp_wire::{Manifest, SecretKey32};
 use rand_core::CryptoRng;
 
-use crate::account::{self, arr, current_aks, txn, Account};
+use crate::account::{self, arr, current_aks, txn, Account, ContactNews};
 use crate::aks_lag;
 use crate::error::{IdentityError, Result};
 use crate::mailbox_store::{self, MailboxNews};
@@ -402,6 +402,8 @@ pub struct Applied {
     pub stored: bool,
     /// What a mailbox op changed (kinds 15, 17), for the node.
     pub mailbox: MailboxNews,
+    /// What a `ContactAdded` took from what this device had of that contact, for the node.
+    pub contact: Option<ContactNews>,
     pub(crate) aks: AksHeard,
 }
 
@@ -517,19 +519,14 @@ fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> R
     Ok(())
 }
 
-/// A `ContactAdded` here (§4.2): the contact's manifest if newer than the one held, its row (a new
+/// A `ContactAdded` here (§4.2): the contact's manifest through the steps of any manifest, with the
+/// check of a contact still provisional here ([`account::take_added_manifest_in`]); its row (a new
 /// contact takes the row's nickname and verified flag; one held keeps its own, which kind 3
 /// decides), and its sets as a link brings them, with no sending device. `origin_invite_tag`
 /// names the invite as this device stores it, if it does.
-fn put_contact(tx: &Transaction<'_>, sealing: &mut Sealing<'_>, c: &hp_wire::sync::ContactAdded, now_ms: u64) -> Result<()> {
+fn put_contact(tx: &Transaction<'_>, sealing: &mut Sealing<'_>, c: &hp_wire::sync::ContactAdded, now_ms: u64) -> Result<ContactNews> {
     let acc = c.row.account_id;
-    let mb = c.manifest.encode()?;
-    tx.execute(
-        "INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
-         ON CONFLICT (account_id) DO UPDATE SET version = excluded.version, bytes = excluded.bytes, hash = excluded.hash, received_ms = excluded.received_ms \
-         WHERE excluded.version > manifest.version",
-        params![&acc[..], c.manifest.version as i64, &mb, &hp_crypto::hash(&mb)[..], now_ms as i64],
-    )?;
+    let (news, late) = account::take_added_manifest_in(tx, sealing.sealer, &c.manifest, &c.manifest.encode()?, now_ms)?;
     let name = normalize_name(&c.row.display_name.0);
     let nick = (!c.row.nickname.0.is_empty()).then(|| normalize_name(&c.row.nickname.0));
     let origin: Option<i64> = match c.row.origin_invite_tag {
@@ -562,7 +559,11 @@ fn put_contact(tx: &Transaction<'_>, sealing: &mut Sealing<'_>, c: &hp_wire::syn
             params![&acc[..], v, mv, set.effective_epoch as i64, i64::from(set.intro_key.is_some()), sealed, now_ms as i64],
         )?;
     }
-    account::prune_contact_sets(tx, sealing.sealer, &acc)
+    account::prune_contact_sets(tx, sealing.sealer, &acc)?;
+    // a prekey record that waited here for this manifest goes to the own other devices, as one
+    // that came late in any other way (§4.1); this op's own row is stored already
+    contact_changed_in(tx, sealing.sealer, &acc, &late, now_ms)?;
+    Ok(news)
 }
 
 /// Kinds 8 and 9 (opkinds): stores the invite `r`, as the link transfer does (a new local id, its
@@ -659,7 +660,7 @@ fn aks_wins_here(tx: &Transaction<'_>, sealer: &ColumnSealer, own: &OwnDevices, 
 
 /// The body's effect on the tables, once its `sync_lww` row is stored. `sealing` seals the key
 /// that a `MailboxChoice` or a `MailboxDuty` carries; `by_peer`: another own device made the op.
-fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: bool, sealing: &mut Sealing<'_>, news: &mut MailboxNews, now_ms: u64) -> Result<Option<Effect>> {
+fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: bool, sealing: &mut Sealing<'_>, news: &mut MailboxNews, contact: &mut Option<ContactNews>, now_ms: u64) -> Result<Option<Effect>> {
     Ok(match body {
         SyncBody::ContactUpdate { account_id, nickname, verified } => {
             let nick = (!nickname.0.is_empty()).then(|| normalize_name(&nickname.0));
@@ -692,7 +693,10 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: 
             if block_state(tx, &c.row.account_id)?.blocked() {
                 return Ok(None);
             }
-            put_contact(tx, sealing, c, now_ms)?;
+            let n = put_contact(tx, sealing, c, now_ms)?;
+            // a dropped impostor may have been given a mailbox here (§5.6)
+            news.duties_changed |= n.impostor;
+            *contact = Some(n);
             Some(Effect::ContactAdded(c.row.account_id))
         }
         SyncBody::ContactPrekey { account_id, record } => {
@@ -982,7 +986,7 @@ fn apply_op_in(
     }
     put_row(tx, own, kind, &key, op, now_ms)?;
     out.stored = true;
-    out.effect = apply_body(tx, own, &op.body, op.id.device_id != own.device, &mut Sealing { sealer, rng }, &mut out.mailbox, now_ms)?;
+    out.effect = apply_body(tx, own, &op.body, op.id.device_id != own.device, &mut Sealing { sealer, rng }, &mut out.mailbox, &mut out.contact, now_ms)?;
     for slot in std::mem::take(&mut out.mailbox.reassert) {
         remake(tx, own, sync_kind::MAILBOX_CHOICE, &[slot])?;
     }
@@ -1916,6 +1920,8 @@ pub struct Answer {
     pub effects: Vec<Effect>,
     /// What a mailbox op changed (kinds 15, 17), for the node.
     pub mailbox: MailboxNews,
+    /// What a `ContactAdded` took from what this device had of that contact, for the node.
+    pub contact: Option<ContactNews>,
     /// It sent the own address key set that stands here now, or will once its manifest is here
     /// ([`aks_waits`]): then it wants to be shown that this device holds it, by a digest
     /// (`aks_lag`; orch, 7972913017).
@@ -1940,11 +1946,17 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
         ans.mailbox = a.mailbox;
         ans.confirm = a.aks != AksHeard::Nothing;
         ans.caught_up = matches!(a.aks, AksHeard::Same { caught_up: true });
+        let impostor = a.contact.as_ref().is_some_and(|c| c.impostor);
+        let sessions_gone = impostor || a.contact.as_ref().is_some_and(|c| !c.removed.is_empty());
+        ans.contact = a.contact;
         if let Some(Effect::Blocked(acc) | Effect::ContactRemoved(acc)) = a.effect {
             mailbox_store::drop_owner_bucket(store, &acc);
         }
+        if let Some(c) = ans.contact.as_ref().filter(|c| c.impostor) {
+            mailbox_store::drop_owner_bucket(store, &c.account);
+        }
         // a superseded or lost own set, a released mailbox key moved: sealed keys were deleted
-        if ans.caught_up || matches!(a.effect, Some(Effect::Blocked(_) | Effect::ContactRemoved(_) | Effect::AksChanged | Effect::MailboxesChanged)) {
+        if sessions_gone || ans.caught_up || matches!(a.effect, Some(Effect::Blocked(_) | Effect::ContactRemoved(_) | Effect::AksChanged | Effect::MailboxesChanged)) {
             store.note_key_deletion();
         }
         return Ok(ans);

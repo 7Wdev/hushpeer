@@ -3303,11 +3303,9 @@ fn open_link(store: &Store, sealed: &[u8]) -> Option<Invite> {
 /// M5a §3.2: the devices a newer manifest of `account` dropped (a contact's or the own one) leave
 /// the session layer as `accept_manifest` deletes their rows: sessions, hints, held setups,
 /// pending pointers and `known`.
-fn forget_removed(dev: &mut Device, account: &[u8; 32], decision: &ManifestDecision) {
-    if let ManifestDecision::Store { removed } = decision {
-        for d in removed {
-            dev.forget_device(account, d);
-        }
+fn forget_removed(dev: &mut Device, account: &[u8; 32], removed: &[[u8; 16]]) {
+    for d in removed {
+        dev.forget_device(account, d);
     }
 }
 
@@ -3334,6 +3332,15 @@ fn forget_account(store: &Store, dev: &mut Device, account: &[u8; 32]) {
     dev.forget_account(account, join.as_ref());
     // M5a §4.5 (B9): `link_contact_device` lost its rows with the contact's
     dev.link_devices.retain(|(a, _)| a != account);
+}
+
+/// [`forget_account`] for a provisional contact whose claim nothing proved: its messages are
+/// deleted, so they leave the conversation's graph too, where a later message would name them.
+fn forget_impostor(store: &Store, dev: &mut Device, account: &[u8; 32]) {
+    forget_account(store, dev, account);
+    if let Some(g) = dev.graphs.get_mut(account) {
+        g.nodes.retain(|_, n| &n.sender_account != account);
+    }
 }
 
 /// The device's signed prekeys from the store (M1a §5.4): the newest, and every earlier one whose
@@ -3710,7 +3717,7 @@ fn run_upkeep(store: &mut Store, account: &Account, dev: &mut Device, now: u64, 
     match account::provisional_tick(store, now) {
         Ok(ids) => {
             for acc in &ids {
-                forget_account(store, dev, acc);
+                forget_impostor(store, dev, acc);
             }
             u.dropped = ids;
         }
@@ -4939,6 +4946,11 @@ impl Live {
         for n in step.mailbox {
             duty.news(n);
         }
+        // what an own device's `ContactAdded` took from a contact this device had already: before
+        // the session rule below, and before the next commit, which would write its sessions back
+        for n in step.contacts {
+            self.contact_news(n, now, rng);
+        }
         // M5a §2.5 step 6 (the session rule): a contact or a contact's record an own device's op
         // gave here
         let mut set_up: Vec<[u8; 32]> = Vec::new();
@@ -4975,6 +4987,73 @@ impl Live {
         }
         self.rebuild_own(now, rng);
         refresh
+    }
+
+    /// The contact's manifest came inside an own device's `ContactAdded` (M5a §4.2): what this run
+    /// holds follows the store, as after the contact's own manifest ([`Self::identity_op`]).
+    fn contact_news(&mut self, n: account::ContactNews, now: u64, rng: &mut dyn CryptoRng) {
+        if n.impostor {
+            self.impostor_gone(&n.account, n.bundles, now, rng);
+        } else {
+            self.contact_devices_gone(&n.account, &n.removed, n.bundles, now, rng);
+        }
+        if n.confirmed {
+            self.send_identity(&n.account, now, rng);
+        }
+        self.owner_changed(&n.account, now, rng);
+    }
+
+    /// A provisional contact whose claim its manifest does not bear out is gone from the store
+    /// (M1a §6.9): its sessions, messages and queued rows go here too, or the next commit would
+    /// write them back. The contact itself may stand anew (M5a §4.2). Not what is on its way to
+    /// the account by a join under way, which the store keeps too.
+    fn impostor_gone(&mut self, account: &[u8; 32], bundles: Vec<[u8; 16]>, now: u64, rng: &mut dyn CryptoRng) {
+        trace(format_args!("a provisional contact's manifest does not prove its claim: dropped"));
+        forget_impostor(&self.store, &mut self.dev, account);
+        if !self.joins_under_way().iter().any(|(a, _)| a == account) {
+            self.out.retain(|r| r.to_account.as_ref() != Some(account));
+            self.setup_rows.retain(|r| r.to_account.as_ref() != Some(account));
+        }
+        let outs = self.router.step(RIn::DropDuty(*account), now, rng);
+        self.handle_router(outs, now, rng);
+        self.drop_bundles(bundles, now, rng);
+        self.dirty = true;
+    }
+
+    /// A manifest of `account` that the store took dropped its devices `removed`: their sessions,
+    /// rows not yet in the outbox and `bundles` (the own ones built for them) go here too.
+    fn contact_devices_gone(&mut self, account: &[u8; 32], removed: &[[u8; 16]], bundles: Vec<[u8; 16]>, now: u64, rng: &mut dyn CryptoRng) {
+        forget_removed(&mut self.dev, account, removed);
+        let own = self.account.account_id;
+        if *account == own {
+            // M5a §4.4: a revoked own device is forgotten by the repair
+            for d in removed {
+                self.repair.forget(d);
+                let _ = crate::forward::forget(&mut self.store, &own, d);
+            }
+        } else if !removed.is_empty() {
+            // M5a §4.5 rule B: what no device of the contact acknowledged goes again to the
+            // devices it keeps; on a new device, a forward may still name the dropped ones
+            let own_device = self.account.device.device_id;
+            let _ = crate::forward::dropped(&mut self.store, account, removed);
+            let remaining: Vec<[u8; 16]> = known_from_manifest(&self.store, account).iter().map(|k| k.device_id).collect();
+            let _ = crate::forward::queue_resends(&mut self.store, &own, &own_device, account, &conv_of(account), &remaining, now);
+            let added = crate::forward::own_added_ms(&self.store, &own, &own_device);
+            let _ = crate::forward::note_dropped(&mut self.store, added, account, removed, now);
+            self.dev.link_devices = crate::forward::link_devices(self.store.conn(), now);
+        }
+        // rows an identity op earlier in this batch queued for them, not yet in the outbox
+        // (Stand-in, issue #1, upkeep point 6)
+        drop_queued(&mut self.out, account, removed);
+        drop_queued(&mut self.setup_rows, account, removed);
+        self.drop_bundles(bundles, now, rng);
+    }
+
+    fn drop_bundles(&mut self, bundles: Vec<[u8; 16]>, now: u64, rng: &mut dyn CryptoRng) {
+        if !bundles.is_empty() {
+            let outs = self.router.step(RIn::DropOwn(bundles), now, rng);
+            self.handle_router(outs, now, rng);
+        }
     }
 
     /// M5a §2.5 step 6 (the session rule): the setups of [`contact_setups`] become outbox rows of
@@ -5105,9 +5184,6 @@ impl Live {
         rest
     }
 
-    /// What an own device's op changed in the tables, in memory (as the matching command does
-    /// here, but without rotating keys: the device that made the op rotates them, and the new set
-    /// comes by its own op).
     /// The settings read again from the store (one changed here or on another own device): read
     /// receipts, link previews and the account's name.
     fn reload_settings(&mut self) {
@@ -5118,6 +5194,9 @@ impl Live {
         }
     }
 
+    /// What an own device's op changed in the tables, in memory (as the matching command does
+    /// here, but without rotating keys: the device that made the op rotates them, and the new set
+    /// comes by its own op).
     fn sync_effect(&mut self, f: hp_identity::syncstore::Effect, ev: &mpsc::UnboundedSender<Event>, rng: &mut dyn CryptoRng) -> bool {
         use hp_identity::syncstore::Effect as S;
         match f {
@@ -5818,6 +5897,10 @@ impl Live {
                             trace(format_args!("own manifest not applied: its sender is not a current own device, or it drops this device"));
                             return false;
                         }
+                        // the own bundles already built for each device: the store deletes the
+                        // outbox rows of the devices that go, and the router drops their bundles
+                        // (Stand-in's review of step 5, finding 2)
+                        let queued = queued_bundles(&self.store, &peer);
                         if account::contact_state(&self.store, &peer).ok().flatten() == Some(true) {
                             match account::confirm_provisional(&mut self.store, &peer, &bytes, now) {
                                 Ok(Ok(late)) => {
@@ -5825,19 +5908,11 @@ impl Live {
                                     self.owner_changed(&peer, now, rng);
                                     self.late_prekeys(&late, now, rng);
                                 }
-                                // the contact and its session rows are gone: its sessions go too,
-                                // or the next commit would write them back
-                                Ok(Err(_)) => {
-                                    forget_account(&self.store, &mut self.dev, &peer);
-                                    self.dirty = true;
-                                }
+                                // the contact and its session rows are gone
+                                Ok(Err(_)) => self.impostor_gone(&peer, queued.into_iter().map(|(_, b)| b).collect(), now, rng),
                                 Err(_) => {}
                             }
                         } else {
-                            // the own bundles already built for each device: `accept_manifest`
-                            // deletes the outbox rows of the devices it drops, and the router
-                            // drops their bundles (Stand-in's review of step 5, finding 2)
-                            let queued = queued_bundles(&self.store, &peer);
                             let own_set = |live: &Live| (peer == live.account.account_id).then(|| account::own_aks(&live.store, &live.account).ok()).flatten();
                             let stood = own_set(self);
                             if let Ok((decision, ev)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
@@ -5849,35 +5924,9 @@ impl Live {
                                     trace(format_args!("own manifest: {} single-use and {} reusable links closed, {} prekey records accepted late", revoked_invites.len(), replaced_links.len(), late_prekeys.len()));
                                     self.backup_dirty = true;
                                 }
-                                forget_removed(&mut self.dev, &peer, &decision);
                                 if let ManifestDecision::Store { removed } = &decision {
-                                    // M5a §4.4: a revoked own device is forgotten by the repair
-                                    let own = self.account.account_id;
-                                    if peer == own {
-                                        for d in removed {
-                                            self.repair.forget(d);
-                                            let _ = crate::forward::forget(&mut self.store, &own, d);
-                                        }
-                                    } else if !removed.is_empty() {
-                                        // M5a §4.5 rule B: what no device of the contact
-                                        // acknowledged goes again to the devices it keeps; on a
-                                        // new device, a forward may still name the dropped ones
-                                        let own_device = self.account.device.device_id;
-                                        let _ = crate::forward::dropped(&mut self.store, &peer, removed);
-                                        let remaining: Vec<[u8; 16]> = known_from_manifest(&self.store, &peer).iter().map(|k| k.device_id).collect();
-                                        let _ = crate::forward::queue_resends(&mut self.store, &own, &own_device, &peer, &conv_of(&peer), &remaining, now);
-                                        let added = crate::forward::own_added_ms(&self.store, &own, &own_device);
-                                        let _ = crate::forward::note_dropped(&mut self.store, added, &peer, removed, now);
-                                        self.dev.link_devices = crate::forward::link_devices(self.store.conn(), now);
-                                    }
-                                    // rows an identity op earlier in this batch queued for them,
-                                    // not yet in the outbox (Stand-in, issue #1, upkeep point 6)
-                                    drop_queued(&mut self.out, &peer, removed);
                                     let ids: Vec<[u8; 16]> = queued.iter().filter(|(d, _)| removed.contains(d)).map(|(_, b)| *b).collect();
-                                    if !ids.is_empty() {
-                                        let outs = self.router.step(RIn::DropOwn(ids), now, rng);
-                                        self.handle_router(outs, now, rng);
-                                    }
+                                    self.contact_devices_gone(&peer, removed, ids, now, rng);
                                     // an own set that waited for this manifest stands now (step
                                     // 8): the router listens on it, as when one is received
                                     if let (Some(was), Some(set)) = (stood, own_set(self))
@@ -6954,7 +7003,8 @@ mod revoked_device_tests {
         let d = decide(Some((&m1, &b1)), &m2, &b2).unwrap();
         assert!(matches!(&d, ManifestDecision::Store { removed } if removed == &vec![X]));
         store.conn().execute("UPDATE manifest SET version = 2, bytes = ?2 WHERE account_id = ?1", params![&B[..], &b2]).unwrap();
-        forget_removed(&mut a, &B, &d);
+        let ManifestDecision::Store { removed } = &d else { panic!("{d:?}") };
+        forget_removed(&mut a, &B, removed);
         a.known = known_devices(&store, &A, &a);
         assert!(!a.sessions.iter().any(|s| s.peer_device == X), "X's sessions are deleted, not retired");
         assert_eq!(recipients(&mut a, &mut rng), vec![BD]);
@@ -11459,7 +11509,8 @@ mod revoke_step_tests {
         // B takes it as the engine does (M1a §5.3, `forget_removed`) and refuses N from then on
         let new = hp_identity::manifest::verify_manifest(manifests[0], Some(&own)).unwrap();
         let d = hp_identity::manifest::decide(Some((&old, &old_bytes)), &new, manifests[0]).unwrap();
-        forget_removed(&mut w.dev_b, &own, &d);
+        let super::ManifestDecision::Store { removed } = &d else { panic!("{d:?}") };
+        forget_removed(&mut w.dev_b, &own, removed);
         assert!(w.dev_b.active_session(&own, &n_id).is_none(), "B dropped N's session");
         assert!(!n_writes(&mut w, "after", now), "B refuses N's message after the manifest");
 
