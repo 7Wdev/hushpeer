@@ -35,11 +35,16 @@ class Link:
 
 
 class Sim:
+    RULE6 = "v1"     # the default for every Sim; sessions_compare.py runs the scenarios under both
+    INSTANCES = []   # every Sim made since the last reset (sessions_compare.py counts their setups)
+
     def __init__(self, name, seed, devices=("A1", "B1"), renew=True, now=1_764_000_000_000, net_seed=None,
-                 orders=False):
+                 orders=False, rule6=None):
         self.name = name
         self.t = now
-        self.h = harness.Harness(text="", renew=renew, orders=orders)
+        self.rule6 = rule6 or Sim.RULE6
+        Sim.INSTANCES.append(self)
+        self.h = harness.Harness(text="", renew=renew, orders=orders, rule6=self.rule6)
         self.lines = []
         self.rng = random.Random(seed if net_seed is None else net_seed)
         self.devs = list(devices)
@@ -53,6 +58,8 @@ class Sim:
         self._line(f"name {name}")
         self._line(f"seed {seed}")
         self._line(f"now {now}")
+        if renew:
+            self._line("rule6 on" if self.rule6 == "v1" else "rule6 v2")
         for d in devices:
             a, did, dik, spk_id, spk = DEVICES[d]
             self._line(f"device {d} account {ACC[a].hex()} device_id {did.hex()} dik_seed {dik.hex()} "
@@ -132,6 +139,12 @@ class Sim:
 
     def prekey(self, dev, spk_id, seed_byte):
         self._line(f"{self.t} prekey {dev} spk_id {spk_id} spk_seed {(bytes([seed_byte]) * 32).hex()}")
+
+    def forget(self, dev):
+        self._line(f"{self.t} forget {dev}")
+
+    def clock(self, dev, offset_ms):
+        self._line(f"{self.t} clock {dev} offset_ms {offset_ms}")
 
     def prekey_delete(self, dev, spk_id):
         self._line(f"{self.t} prekey_delete {dev} spk_id {spk_id}")

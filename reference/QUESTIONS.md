@@ -607,3 +607,74 @@ Still open:
 #### Q-SES-17. Two renewals in lockstep
 - With "heard last", two ends that always write at the same moment swap sessions every round and don't converge. Rule 4's lower id would converge.
 - Harmless alone, but it keeps both sessions in use, which is what Q-SES-3 needs.
+
+## M1b §3.7 rule 6, second version (orch's proposal of 2026-12-23; tried, not spec)
+
+`sessions.py` (`*_v2`) and `harness.py` build the proposal beside rule 6 as written, behind `Harness(rule6="v2")` or the script header `rule6 v2`:
+1. a number per session;
+2. the greatest (number, id) is in use;
+3. due at `PN + Ns ≥ 1 000`, and at `Ns ≥ 2 000` while unanswered;
+4. the setup goes again after 10 min or 250 envelopes while unanswered;
+5. the smallest of three leaves, and a fourth deletes the smallest of all four;
+6. a newer prekey starts a new session.
+
+The number reaches the receiver through a side table keyed by `setup_id`, so F's bytes are unchanged; if the rule stands, the spec places the number in F first. Two runners use it:
+- `session/sessions_compare.py` runs every scenario of `sessions_tests.py` under both versions.
+- `session/sessions_v2.py` holds the attacks below.
+
+Orch's rulings, the same day:
+- Q-SES-5 (a leaving session's own count from 0), 6, 7, 9, 13 and 14 stand as the reference chose.
+- Q-SES-15: a header line `rule6 on`, plus records for retire, leave, delete and renew (the format is not yet given).
+- 8, 10, 11, 12 and 17 fall away if the number decides, and 16 falls away with rule 4.
+
+### What v2 closes
+All the losses below go to 0 under v2:
+
+| Case | v1 lost | v2 lost |
+|---|---|---|
+| Q-SES-1, with one more message 11 min later | 51 | 0 |
+| Q-SES-2 | 5 | 0 |
+| Q-SES-2 under 30% loss (`finding_loss_chat`) | 147 | 0 |
+| Q-SES-3 | 2 000 | 0 |
+| Q-SES-4 | 501 | 0 |
+| Lockstep | 378 | 0 |
+
+In lockstep, v2 changes sessions once in 300 rounds, against 29 times for v1.
+
+Two further cases lose nothing:
+- **A late setup with a smaller number:** it becomes the third session and the smallest leaves, so its envelopes open within the 72 h.
+- **Rule 2 without the lower-id exception:** after a simultaneous start with one setup lost, both ends keep one session and agree after 35 days, nothing lost, with A's session the greater or the smaller. Both ends order the same numbers, and the end that started the greatest session re-sends its setup until it is answered.
+
+**The other scenarios of `sessions_tests.py` under v2** (`sessions_compare.py both`) lose nothing.
+- The checks that fail under v2 are v1's own expectations: C5's lower id, a leaving session chosen again, the lower-id exception, and `due` counting `Ns` alone (one envelope earlier with `PN` = 1).
+- One check, B who writes but gets nothing, shows 20 envelopes held at its end, because the run stops within 100 s of the link healing. One more message 11 min later brings the re-sent setup: 0 lost, and both ends in one session.
+- After a simultaneous start, v2 retires the smaller session on the 8th counted day and deletes it on the 31st, at both ends.
+
+### What v2 opens
+
+#### Q-SES-V2-1. A session superseded before its setup got through
+- B's renewal had its setup lost, and its next 20 envelopes were held at A.
+- A's renewal, with a greater number, reached B before B's next re-send. B moved to A's session, so B's own was no longer in use, and its re-sends stopped.
+- **Reproduced** (`superseded_before_answered`): 20 of 20 delivered envelopes were lost.
+- This is the shape of Q-SES-2, triggered by a newer session instead of by going back.
+- A rule that would close it: the setup of each own session that is unanswered and carried envelopes goes again, with the messages of the one in use, until it is answered or leaves.
+
+#### Q-SES-V2-2. A peer that forgot its sessions, with a clock behind its old one
+- B forgets its sessions and starts again with `max(0 + 1, now)`.
+- **Correct clock:** the new number is the greatest; they agree at once and nothing is lost.
+- **B's clock was a year ahead when the old sessions were made, or B's clock is set back 30 days:** the new number is smaller than the old session's. A stays in the old session, which B no longer holds.
+  - 999 envelopes A→B were lost, until A's renewal at `PN + Ns` = 1 000 (with A's number, the old one + 1).
+  - Meanwhile B re-sent its setup 102 times, because its session was in use and unanswered.
+- A rule that would close it: the setup also carries the highest number the sender knew with this device (0 after a forget). A receiver that holds a greater session then knows the peer forgot it, and takes the new session as the one in use.
+
+#### Q-SES-V2-3. The cost of "due at PN + Ns ≥ 1 000"
+- A chain that ended after 600 leaves only 400 for the next one.
+- In 10 bursts of 600, each answered once, v2 made 5 renewals (6 setup copies, about 1.6% more traffic, three sessions held). v1 made none, and neither lost anything.
+- B who only reads costs the same under both versions: 52 setup copies for 4 000 envelopes sent 10 s apart. The 10 min re-send comes before 250 envelopes then.
+
+### Readings that v2 still needs
+- **Q-SES-V2-4.** "The highest number known with this peer device": the reference keeps it per peer device, also after that device's sessions are deleted, and counts the peer's numbers too. Where is it stored, so that it holds over a restart?
+- **Q-SES-V2-5.** "Unanswered" means nothing opened from the peer in the session. So a session opened from the peer's setup is answered at once, by its F. The re-send applies to a first session too, not only to renewals. The 250 count is of envelopes sent in that session since its setup last went, and the envelope that goes with a copy counts as the first.
+- **Q-SES-V2-6.** Rule 2's count in v2 still starts by arrival: "its peer device sends a newer message in another one". The session in use may count, while the peer still sends in a smaller one, but it is never retired.
+- **Q-SES-V2-7.** In v2 the leaving session stays leaving when a message opens in it, because the smallest leaves.
+- **Q-SES-V2-8.** Equal numbers are decided by the id, as the proposal says. Two renewals made in the same second are common.

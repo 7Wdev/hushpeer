@@ -46,6 +46,8 @@ Everything else is written here from its specification:
 | `sessions.py` | which session a device sends in, and when one goes: rules 1–6 (`renew`, retire, leave, delete), the day count | M1b §3.7 |
 | `sessions_sim.py` | runs the harness line by line under a network model (loss, delay, links down); every run is also an M1 script | M1b §3.7, §13.2 |
 | `sessions_tests.py` | the scenarios of §3.7 (below) | M1b §3.7, §5.9 |
+| `sessions_compare.py` | runs those scenarios under rule 6 as written (v1) and orch's second version (v2), side by side | M1b §3.7 |
+| `sessions_v2.py` | attacks on v2: a peer that forgot its sessions, a late setup, a superseded one, rule 2 without the lower-id exception, lockstep, cost | M1b §3.7 |
 | `kat.py` | known-answer checks (below) | — |
 | `run_all.py` | runs every script in `docs/spec/m1-scripts/` | — |
 | `vectors/` | external vectors, extracted unmodified (see below) | — |
@@ -234,3 +236,15 @@ From the spec text of `claude/m1b-long-silence` `1235dba`:
 - **Findings** `finding_*`: they assert the losses of Q-SES-1 to Q-SES-4 as the rules stand (`finding_loss_chat`: 30% loss with one-way bursts, Q-SES-2), so each fails once a rule closes its loss.
 
 The readings are in `../QUESTIONS.md`, Q-SES-1 to Q-SES-17.
+
+### Rule 6, second version (orch's proposal, 2026-12-23; not spec)
+
+`Harness(rule6="v2")`, or the script header `rule6 v2`, builds the proposal (`*_v2` in `sessions.py`). The header `rule6 on` is rule 6 as written.
+
+The session number reaches the receiver through `Harness.setup_num`, a side table keyed by `setup_id`. F's bytes are unchanged until the spec places the number in it.
+
+Two more verbs exist for `sessions_sim.py` only:
+- `<t> forget <D>`: D loses its sessions and what it knew of them;
+- `<t> clock <D> offset_ms <int>`: D's clock, which only the numbers use.
+
+The results are in `../QUESTIONS.md`, Q-SES-V2-1 to Q-SES-V2-8.

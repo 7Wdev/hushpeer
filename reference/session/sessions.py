@@ -108,20 +108,23 @@ def set_leaving(L, events, who):
         events.append((who, "leave", c.session_id.hex()))
 
 
-def opened(s, L, events, who):
+def opened(s, L, events, who, v2=False):
     """A message opened in s (rule 2: it is active and its count ends; the others start one;
-    rule 3: the leaving one is chosen again)."""
+    rule 3: the leaving one is chosen again; in v2 the smallest stays the leaving one)."""
     s.quiet_days = None
-    if s.status != "established":
+    if s.status != "established" and not (v2 and s.leaving):
         if s.status == "retired":
             events.append((who, "established-again", s.session_id.hex()))
         s.status = "established"
-    if s.leaving:
+    if s.leaving and not v2:
         s.leaving = False
     for x in L:
         if x is not s and x.quiet_days is None:
             x.quiet_days = 0
-    set_leaving(L, events, who)
+    if v2:
+        set_leaving_v2(L, events, who)
+    else:
+        set_leaving(L, events, who)
 
 
 def count_day(dev, now):
@@ -144,7 +147,7 @@ def exempt(s, snd):
     return snd is not None and s.session_id < snd.session_id and not heard(s)
 
 
-def tick(dev, groups, now, events):
+def tick(dev, groups, now, events, v2=False):
     """Rule 2 and rule 3's deletion. groups: peer -> list of sessions. Returns sessions to delete."""
     counted = count_day(dev, now)
     gone = []
@@ -155,17 +158,64 @@ def tick(dev, groups, now, events):
                     s.quiet_days += 1
                 if s.leaving:
                     s.leave_days += 1
-        snd = send_session(L)
+        snd = send_session_v2(L) if v2 else send_session(L)
+        lower_exempt = KNOBS["v2_lower_exempt"] if v2 else True
         for s in L:
             if s is snd:
                 continue
             if s.leaving and s.leave_days >= KNOBS["leave_delete_at"]:
                 gone.append(s)
                 events.append((dev.name, "delete-left", s.session_id.hex()))
-            elif s.quiet_days is not None and s.quiet_days >= KNOBS["delete_at"] and not exempt(s, snd):
+            elif s.quiet_days is not None and s.quiet_days >= KNOBS["delete_at"] \
+                    and not (lower_exempt and exempt(s, snd)):
                 gone.append(s)
                 events.append((dev.name, "delete-quiet", s.session_id.hex()))
             elif s.quiet_days is not None and s.quiet_days >= KNOBS["retire_at"] and s.status != "retired":
                 s.status = "retired"
                 events.append((dev.name, "retire", s.session_id.hex()))
     return gone
+
+
+# --- rule 6, second version (orch's proposal of 2026-12-23; not spec) ---------------------------
+#
+# 1. Each session has a number, max(highest number known with this peer device + 1, now in s),
+#    carried in the setup (here through Harness.setup_num, a side table: F's bytes are unchanged).
+# 2. In use: the greatest (number, id); never by arrival, no going back; rule 4 falls away.
+# 3. Due at PN + Ns >= 1 000; while never answered, at Ns >= 2 000.
+# 4. The setup goes again with a message while the session in use is unanswered: SETUP_RESEND
+#    after the last time, or after V2_RESEND_ENVELOPES envelopes, whichever is first.
+# 5. Three sessions: the smallest (number, id) leaves (its own count from 0); a fourth deletes the
+#    smallest at once.
+# 6. A newer prekey while the session in use was never answered: a new session.
+
+V2_DUE = 1000
+V2_UNANSWERED_DUE = 2000
+V2_RESEND_ENVELOPES = 250
+KNOBS["v2_lower_exempt"] = False   # rule 2 with numbers: no exception for a lower id
+
+
+def key_v2(s):
+    return (s.num, s.session_id)
+
+
+def send_session_v2(L):
+    cands = [s for s in L if not s.leaving]
+    return max(cands, key=key_v2) if cands else None
+
+
+def due_v2(s):
+    ec = s.st.ec
+    if not heard(s):
+        return ec["Ns"] >= V2_UNANSWERED_DUE
+    return ec["PN"] + ec["Ns"] >= V2_DUE
+
+
+def set_leaving_v2(L, events, who):
+    if len(L) < 3:
+        return
+    c = min(L, key=key_v2)
+    if not c.leaving:
+        c.leaving = True
+        c.leave_days = 0
+        c.status = "retired"
+        events.append((who, "leave", c.session_id.hex()))
