@@ -456,6 +456,8 @@ struct Live {
     /// link only. A link that goes down first takes its frames with it: they never become outbox
     /// rows, so no carrier or mailbox ever gets them.
     sync_frames: Vec<(u64, Vec<u8>)>,
+    /// M3 §6.7: how many `Flow` frames that no session opens each link may still bring.
+    flow_limit: crate::flow::FlowLimit,
 }
 
 /// M4 §15.15: an own bundle sent without postage on a bound link is stamped (and then routed as
@@ -463,6 +465,27 @@ struct Live {
 /// Content chunks are never acknowledged, so they are always stamped after it: the same work as
 /// before, done after the contact instead of before it.
 const STAMP_LATER_MS: u64 = 20_000;
+
+/// The session messages and content chunks of one send as `Flow` frames, and what is neither. The
+/// message goes before the chunks it names: a receiver takes a chunk in a `Flow` frame only when
+/// it knows the message (`Device::deliver_flow`).
+fn flow_frames(evs: Vec<SEv>) -> (Vec<Vec<u8>>, Vec<SEv>) {
+    let (mut frames, mut chunks, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    for e in evs {
+        let SEv::Emit { envelope, .. } = &e else { continue };
+        let to = match Envelope::decode(&envelope[..]) {
+            Ok(Envelope::Ratchet(_)) => &mut frames,
+            Ok(Envelope::Chunk(_)) => &mut chunks,
+            _ => {
+                rest.push(e);
+                continue;
+            }
+        };
+        to.extend(Frame::Flow(envelope.to_vec()).encode(FrameSize::M).ok());
+    }
+    frames.append(&mut chunks);
+    (frames, rest)
+}
 
 /// M4 §15.16: the link for a bundle built without postage for `link`, which was bound to `acc`
 /// when its build job started. If that link has gone down since and `acc` has another bound link
@@ -1020,6 +1043,7 @@ impl Engine {
             offers_sent: Vec::new(),
             gaps_out: Vec::new(),
             sync_frames: Vec::new(),
+            flow_limit: Default::default(),
         });
         self.refresh_contacts();
         self.refresh_extra_tags();
@@ -1529,6 +1553,7 @@ impl Engine {
                     n.send(hp_net::node::NetCmd::LinkDown { id });
                 }
                 live.pace.remove(&id);
+                live.flow_limit.link_down(id);
                 live.link_bind.remove(&id);
                 live.link_node.remove(&id);
                 live.repair.link_down(id, now);
@@ -1565,14 +1590,27 @@ impl Engine {
                     }
                     return;
                 }
-                // typing travels in Flow frames on the link, outside the router (V6)
+                // typing and the repair's lists travel in Flow frames on the link, outside the
+                // router (V6, M5a §4.4). No postage and no token came with one, and any node can
+                // send it: only what a session opens now is taken (`deliver_flow`), and frames
+                // that none opens are limited
                 if let Ok(Frame::Flow(body)) = Frame::decode(FrameSize::M, &plain[..]) {
-                    if let Some(env) = body.get(..ENVELOPE_LEN) {
+                    let proven = live.bound.contains_key(&id) || live.repair.is_own_link(id);
+                    if let Some(env) = body.get(..ENVELOPE_LEN)
+                        && live.flow_limit.open(id, proven, now)
+                    {
                         let tag = live.next_tag;
                         live.next_tag += 1;
-                        let evs = live.dev.deliver(tag, env, now, &mut *self.plat.rng);
-                        live.dirty = true;
-                        live.session_events(evs, &self.ev, now);
+                        let evs = live.dev.deliver_flow(tag, env, now, &mut *self.plat.rng);
+                        match evs.iter().find_map(|e| if let SEv::Recv { result, .. } = e { Some(*result) } else { None }) {
+                            Some("ok" | "held") => {
+                                live.dirty = true;
+                                live.session_events(evs, &self.ev, now);
+                            }
+                            Some("undecryptable") => live.flow_limit.missed(id, proven, now),
+                            // nothing changed: nothing to commit
+                            _ => {}
+                        }
                     }
                     return;
                 }
@@ -3906,18 +3944,8 @@ impl Live {
     /// else of the send (a setup sent again with it) is an ordinary outbox row, as any setup.
     fn link_only(&mut self, link: u64, evs: Vec<SEv>, now: u64) {
         self.dirty = true;
-        let mut rest = Vec::new();
-        for e in evs {
-            match e {
-                SEv::Emit { envelope, .. } if matches!(Envelope::decode(&envelope[..]), Ok(Envelope::Ratchet(_)) | Ok(Envelope::Chunk(_))) => {
-                    if let Ok(pt) = Frame::Flow(envelope.to_vec()).encode(FrameSize::M) {
-                        self.sync_frames.push((link, pt));
-                    }
-                }
-                e @ SEv::Emit { .. } => rest.push(e),
-                _ => {}
-            }
-        }
+        let (frames, rest) = flow_frames(evs);
+        self.sync_frames.extend(frames.into_iter().map(|pt| (link, pt)));
         if !rest.is_empty() {
             let own = self.account.account_id;
             self.emit_rows(&own, rest, now);
@@ -6426,7 +6454,7 @@ mod linkonly_tests {
         let mut got = Vec::new();
         for (i, (_, pt)) in frames.iter().enumerate() {
             let Ok(Frame::Flow(env)) = Frame::decode(FrameSize::M, pt) else { panic!("a Flow frame") };
-            got.extend(dev_n.deliver(now * 1000 + 500 + i as u64, &env, now, rng));
+            got.extend(dev_n.deliver_flow(now * 1000 + 500 + i as u64, &env[..hp_wire::consts::ENVELOPE_LEN], now, rng));
         }
         hear_n(rn, own, got)
     }
@@ -6451,6 +6479,63 @@ mod linkonly_tests {
     fn digest(s: &Store, own: &[u8; 32]) -> hp_wire::sync::SyncDigest {
         let hk = syncstore::hash_key(s).unwrap().unwrap();
         syncstore::digest(s, &hk, own).unwrap()
+    }
+
+    /// M3 §6.7: `Flow` frames that no session opens change nothing on the device, not even a
+    /// commit, and past the limit the link's are not read any more; another link's are.
+    #[test]
+    fn frames_that_no_session_opens_change_nothing_and_are_limited() {
+        let o = linked("lo-junk", 79);
+        let Own { dirs, vault_e, mut store_e, e, mut dev_e, mut store_n, n, mut dev_n, mut rng, .. } = o;
+        let (own, ed) = (e.account_id, e.device.device_id);
+        store_n.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET counter = max(counter, 1)", []).unwrap();
+        hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop((store_e, dev_e));
+        let now = T0 + 60_000;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now);
+        up(&mut eng, 7, now);
+        up(&mut eng, 8, now);
+        eng.commit_and_release();
+        // N's digest for E: one envelope that E's session opens
+        let mut rn = Repair::new(&store_n, T0);
+        rn.own_node(ed, NODE_E, now);
+        rn.link_up(8, NODE_E, now);
+        let good: Vec<Vec<u8>> = rn
+            .step(&mut store_n, &n, &mut dev_n, now, &mut rng)
+            .evs
+            .into_iter()
+            .filter_map(|x| if let SEv::Emit { envelope, to } = x { to.is_some_and(|t| t.account == own).then(|| envelope.to_vec()) } else { None })
+            .filter(|x| matches!(hp_wire::session::Envelope::decode(x), Ok(hp_wire::session::Envelope::Ratchet(_))))
+            .collect();
+        let flow = |eng: &mut Engine, link: u64, env: &[u8], now: u64| {
+            let pt = Frame::Flow(env.to_vec()).encode(FrameSize::M).unwrap();
+            eng.link(LinkEvent::Frame { id: link, plain: Box::new(pt.try_into().unwrap()) }, now);
+        };
+        let before = eng.live.as_ref().unwrap().dev.save();
+        let mut junk = good[0].clone();
+        for i in 0..200u32 {
+            junk[100..104].copy_from_slice(&i.to_be_bytes());
+            flow(&mut eng, 7, &junk, now);
+        }
+        let live = eng.live.as_ref().unwrap();
+        assert!(!live.dirty, "nothing to commit");
+        assert_eq!(live.dev.save(), before);
+        assert!(!live.flow_limit.open(7, false, now), "past the limit");
+        // a good frame on link 7 is not read now, and is not used up: link 8 brings it
+        flow(&mut eng, 7, &good[0], now);
+        assert!(!eng.live.as_ref().unwrap().dirty);
+        flow(&mut eng, 8, &good[0], now);
+        let live = eng.live.as_ref().unwrap();
+        assert!(live.dirty);
+        assert_ne!(live.dev.save(), before);
+        // link 7 is read again after a while, and it is still up
+        assert!(live.flow_limit.open(7, false, now + 1_000) && eng.lan_links.contains(&7));
+        drop(eng);
+        drop(rt);
+        drop((store_n, dev_n));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     #[test]
@@ -6501,8 +6586,12 @@ mod linkonly_tests {
         for _ in 0..8 {
             let sn = rn.step(&mut store_n, &n, &mut dev_n, now, &mut rng);
             to_e(&mut eng, &sn.evs, now);
-            for (_, evs) in &sn.link {
-                to_e(&mut eng, evs, now);
+            for (l, evs) in sn.link {
+                let (frames, rest) = super::flow_frames(evs);
+                to_e(&mut eng, &rest, now);
+                for pt in frames {
+                    eng.link(LinkEvent::Frame { id: l, plain: Box::new(pt.try_into().unwrap()) }, now);
+                }
             }
             eng.live.as_mut().unwrap().repair_step(now, &mut *eng.plat.rng, &ev);
             by_bundle += rows_to_n(&mut eng, &mut dev_n, &mut rn, &mut rng, now);
