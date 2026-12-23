@@ -481,8 +481,9 @@ fn the_one_the_peer_was_heard_in_stays_when_a_new_one_needs_room() {
 }
 
 /// A session that the peer has forgotten makes no other one leave: what was heard in it says nothing
-/// of the others. B's first setup X comes after its second, F, and in between A started two that B
-/// never got: with F out of the count, none of the three is below one that B was heard in.
+/// of the others. A started three that B never got, and B's second setup F comes, then its first, X.
+/// F makes one of the three leave; but X makes F the forgotten one, and none of the other three is
+/// below one that B was heard in then.
 #[test]
 fn a_forgotten_session_makes_no_other_leave() {
     let mut s = Sim::new(13);
@@ -491,7 +492,7 @@ fn a_forgotten_session_makes_no_other_leave() {
     s.setup(1);
     s.link[1] = FAST;
     let x = s.active(1);
-    for _ in 0..2 {
+    for _ in 0..3 {
         s.wait(SEC);
         s.setup(0);
     }
@@ -501,9 +502,9 @@ fn a_forgotten_session_makes_no_other_leave() {
     s.wait(MIN);
     s.wait(HOUR);
     let of = |id| s.dev[0].sessions.iter().find(|y| y.id == id).map(|y| (y.leaving, y.forgotten));
-    assert_eq!(s.dev[0].sessions.len(), 4);
     assert_eq!((of(f), of(x)), (Some((Some(0), true)), Some((None, false))));
-    s.check("X, F and two that never arrived");
+    assert_eq!((s.dev[0].sessions.len(), s.dev[0].sessions.iter().filter(|y| y.leaving.is_none()).count()), (5, 3));
+    s.check("X, F and three that never arrived");
 }
 
 /// The setup of a new session arrives in part, and the rest only after the 72 h that parts are kept:
