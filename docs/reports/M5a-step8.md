@@ -12,9 +12,9 @@ Everything ran on Linux in release builds unless a row says otherwise. The tests
 | # | What | Where | State | Test (ignored until its gap is fixed) |
 |---|---|---|---|---|
 | 1 | **After a block or any other key rotation, the other own device gets nothing more** from the device that rotated: not the block, not the new keys | `main`, 6c and 6d (run); 6e and the op kinds have the same code (read) | cause known; ruled, being built on 6d | `a_block_and_the_new_keys_reach_the_other_own_device` |
-| 2 | **Own content longer than one bundle never reaches the other own device**: a long sent message, and the new key set itself | the same | **fixed on `claude/m5a-step8-fixes`**, see "The fixes of A, B and D" | `a_long_message_reaches_the_other_own_device` |
-| 3 | **An identity is minted piece by piece although the link was bound meanwhile**: 17 to 33 s on an old phone instead of 1 to 4 s | `main` since `6137974` (Dec 17), a regression | **fixed on `claude/m5a-step8-fixes`**, see "The fixes of A, B and D" | `an_identitys_pieces_go_without_postage_once_the_link_is_bound` |
-| 4 | **The late stamps of one contact slow the next contact request** ("the second single-use join never completes") | `main`, by M4 §15.15 decision 2 | **fixed on `claude/m5a-step8-fixes`**, see "The fixes of A, B and D" | `late_stamps_do_not_slow_the_next_contact_request` |
+| 2 | **Own content longer than one bundle never reaches the other own device**: a long sent message, and the new key set itself | the same | **fixed on `claude/m5a-step8-d`**, see "The fixes of A, B and D" | `a_long_message_reaches_the_other_own_device` |
+| 3 | **An identity is minted piece by piece although the link was bound meanwhile**: 17 to 33 s on an old phone instead of 1 to 4 s | `main` since `6137974` (Dec 17), a regression | **fixed, on `main`**, see "The fixes of A, B and D" | `an_identitys_pieces_go_without_postage_once_the_link_is_bound` |
+| 4 | **The late stamps of one contact slow the next contact request** ("the second single-use join never completes") | `main`, by M4 §15.15 decision 2 | **fixed, on `main`**, see "The fixes of A, B and D" | `late_stamps_do_not_slow_the_next_contact_request` |
 | 5 | S1: own messages sent on E are not shown on N, and a read on N is not applied on E | `main`; **passes on `orch/m5a-6c`** | needs 6c | `s1_…` |
 | 6 | S2: does not converge | `main`, 6c, 6d | needs 1 and 2 above, 6d (`AksUpdate`) and the op kinds (invite, setting) | `s2_…` |
 | 7 | R3: E can't leave (`RevokeDevice` of itself answers `NotYet`), so its sealed rows stay | `main`, 6c | needs the leave of M5a §3.3 | `r3_…` |
@@ -25,7 +25,7 @@ Everything ran on Linux in release builds unless a row says otherwise. The tests
 
 ## The fixes of A, B and D
 
-On `claude/m5a-step8-fixes`, one commit each, as ruled. No wire format, no §17 constant and no receiver's check changes. The three tests are no longer ignored.
+A and B are on `main`, D is on `claude/m5a-step8-d`, as ruled. No wire format, no §17 constant and no receiver's check changes. The three tests are no longer ignored.
 
 | | Before (`main`) | With the fix |
 |---|---|---|

@@ -1,7 +1,8 @@
 #![no_main]
 //! Feeds arbitrary 408 B envelopes to a device that holds two established sessions (two devices
 //! of the peer account, M1b §15). Any input must be handled without a panic,
-//! and the session must still decrypt the next real message afterwards.
+//! and the session must still decrypt the next real message afterwards. As the envelope of a
+//! `Flow` frame (M3 §6.7), one that is not taken must leave the device as it was.
 
 use std::sync::OnceLock;
 
@@ -57,14 +58,21 @@ fn fixture() -> &'static Fixture {
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let f = fixture();
     let _ = &f.a_state;
-    let mut b = Device::load(&f.b_state, XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([!2; 32]))).unwrap();
-    b.known = vec![known(&dev(1)), known(&dev_of(1, 3))];
+    let load = || {
+        let mut b = Device::load(&f.b_state, XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([!2; 32]))).unwrap();
+        b.known = vec![known(&dev(1)), known(&dev_of(1, 3))];
+        b
+    };
+    let (mut b, mut c) = (load(), load());
+    let untouched = c.save();
     let mut rng = Drbg::new(2, "fuzz");
     for (i, chunk) in data.chunks(408).enumerate() {
         let mut e = [0u8; 408];
         e[..chunk.len()].copy_from_slice(chunk);
         let _ = b.deliver(10 + i as u64, &e, 10 + i as u64, &mut rng);
         b.tick(10 + i as u64);
+        let ev = c.deliver_flow(10 + i as u64, &e, 10 + i as u64, &mut rng);
+        assert!(ev.iter().any(|x| matches!(x, Event::Recv { result, .. } if matches!(*result, "ok" | "held"))) || c.save() == untouched, "a frame that was not taken left something");
     }
     // the real next message still decrypts (fuzzed input changed nothing it should not)
     let before = b.decrypted;
