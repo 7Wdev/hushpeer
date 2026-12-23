@@ -1,6 +1,6 @@
 # M5a step 8: the mailbox acceptance tests M1, M2 and M9 (spec §9.2)
 
-Cloud helper (step 8 tests), 2026-12-23, branch `claude/m5a-step8-mailbox-tests` on 6d (`7c37ec6`, which has `main` up to `d60cfd8` and R1). Linux, release builds. Tests and `hp-sim` code only; no product code, wire format, constant or check is changed. It waits for 6d to be on `main`. It replaces the draft of 2026-12-17 on `claude/wip-m5a-step8-mb` (debug builds, M9 scaled down). The other half of step 8 is in `M5a-step8.md`, on `claude/m5a-step8-tests`.
+Cloud helper (step 8 tests), 2026-12-23, branch `claude/m5a-step8-mailbox-tests` on 6d (`7c37ec6`, which has `main` up to `d60cfd8` and R1). Linux, release builds. Tests and `hp-sim` code only; no product code, wire format, constant or check is changed. On `main` since 6d is there (`90d1399`); the tests ran again on it, see "M1 and M2". It replaces the draft of 2026-12-17 on `claude/wip-m5a-step8-mb` (debug builds, M9 scaled down). The other half of step 8 is in `M5a-step8.md`, on `claude/m5a-step8-tests`.
 
 ## Failures, misses and NOT MEASURED first
 
@@ -23,6 +23,15 @@ The setup: an anchor R1; the owner O, its mailbox M and three senders S1–S3, e
 | M1 | 2 | 203 | 200 of 200 | 200 (met) | 5.04 / 16.01 / 17.27 s | 0 | (not checked) |
 | M2 | 1 | 203 | 200 of 200 | 200 (met) | 2.03 / 13.36 / 17.51 s | 0 | nothing announced for the owner's mailbox tags |
 | M2 | 2 | 201 | 200 of 200 | 200 (met) | 4.82 / 16.56 / 17.84 s | 0 | the same; R2 carried none of them |
+
+**Again on `main` (`90d1399`: 6d with C, the anchor round and variant C of the tags), 2026-12-23, Linux, release, one run each:**
+
+| Test | Mailbox held before the return | Received | Within 60 s | Time after the return (p50 / p95 / max) | Shown twice |
+|---|---|---|---|---|---|
+| M1 | 200 | 200 of 200 | 200 (met) | 0.36 / 8.82 / 10.07 s | 0 |
+| M2 | 203 | 200 of 200 | 200 (met) | 3.20 / 14.78 / 17.68 s | 0 |
+
+Since every holder keeps a bundle until its ack, the relays still carried copies when O returned: R1 all 203 in both tests, R2 139 in M2. So the times say how fast O gets everything, not how fast the mailbox alone is; that the mailbox had every message is checked before O returns.
 
 "Mailbox held" counts the bundles in the owner's bucket; a few of them are not messages. V10 looks for an `IH_held` or `IH_tag` of any mailbox tag of the owner, epochs now − 4 to now + 4.
 

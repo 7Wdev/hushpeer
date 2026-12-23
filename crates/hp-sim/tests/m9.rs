@@ -1,5 +1,5 @@
 //! M5a §9.2 M9 (a measurement, not a gate): the counters of a short run are consistent. The
-//! measurement itself is `hp-sim m9` (see `docs/reports/M5a-step8.md`).
+//! measurement itself is `hp-sim m9` (see `docs/reports/M5a-step8-mailbox.md`).
 
 use hp_sim::sim::{Config, Sim};
 
