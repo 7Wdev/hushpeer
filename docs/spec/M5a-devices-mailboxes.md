@@ -1104,6 +1104,8 @@ CREATE TABLE forward_out (           -- kind 1 a forward to an own device, 2 a r
   PRIMARY KEY (kind, to_account, to_device, message_id));
 CREATE TABLE link_contact_device (account_id BLOB NOT NULL, device_id BLOB NOT NULL, until_ms INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
+-- in place (orch, issue #1, 7977809607): outbox is rebuilt as it was, with out_id INTEGER PRIMARY KEY AUTOINCREMENT,
+-- so that a row's number, by which the engine names it in memory, is never given twice
 ALTER TABLE message ADD COLUMN acked INTEGER NOT NULL DEFAULT 0;   -- a routing ack from a device of the conversation's account
 ALTER TABLE message ADD COLUMN stand_in_for BLOB;   -- B8: an EDIT shown in place of its missing target (the target's id)
 CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(slot)
