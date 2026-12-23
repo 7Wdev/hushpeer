@@ -106,6 +106,25 @@ async fn link_up_frames_in_order_and_one_size() {
     assert!(other.is_empty(), "sizes other than 1252: {other:?}");
 }
 
+/// `LinkEvent::Up` says which side dialed (M5a: N's `Hello` goes only on a link N dialed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_says_which_side_dialed() {
+    let _g = SERIAL.lock().await;
+    let (a, mut ae) = LinkManager::start(cfg(), Box::new(TestRng::seeded(21)), 0).unwrap();
+    let (b, mut be) = LinkManager::start(cfg(), Box::new(TestRng::seeded(22)), 0).unwrap();
+    a.add_peer(b.local_addrs()[0]);
+    for (rx, want) in [(&mut ae, true), (&mut be, false)] {
+        loop {
+            if let LinkEvent::Up { dialed, .. } = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("timeout waiting for Up").expect("closed") {
+                assert_eq!(dialed, want);
+                break;
+            }
+        }
+    }
+    a.shutdown();
+    b.shutdown();
+}
+
 /// H1 (§10.3): the masked length bytes and the pad-region bytes are uniform; chi-square per byte
 /// position over 256 bins, p > 0.001 (critical value 330.5 for 255 degrees of freedom).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -693,4 +712,51 @@ async fn a_peer_back_from_the_same_address_links_while_the_old_link_is_registere
     assert_eq!(s2.peer(), second.identity.node_id());
     assert_eq!(c2.link_secret(), s2.link_secret(), "one connection");
     drop(s1);
+}
+
+/// M5a §2.2 (the owners, 2026-12-22): while a device link is under way the LAN identity is held,
+/// whatever its age; the release changes it at once, and `current_addrs`, asked after the
+/// release, answers with the new endpoint. After that it changes on time again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_identity_does_not_rotate_until_its_release() {
+    let _g = SERIAL.lock().await;
+    let mut c = cfg();
+    c.rotation = Duration::from_millis(500);
+    let (a, _ae) = LinkManager::start(c, Box::new(TestRng::seeded(71)), 0).unwrap();
+    let ask = |h: &hp_link::ManagerHandle| {
+        let h = h.clone();
+        tokio::task::spawn_blocking(move || h.current_addrs().expect("the manager answers"))
+    };
+    a.hold_rotation();
+    let held = ask(&a).await.unwrap();
+    assert_eq!(held.len(), 1);
+    tokio::time::sleep(Duration::from_millis(1_800)).await;
+    assert_eq!(a.local_addrs(), held, "it rotated while held");
+    // released and held again at once: one change, and the answer is the new endpoint
+    a.release_rotation();
+    a.hold_rotation();
+    let next = ask(&a).await.unwrap();
+    assert_ne!(next, held, "the release did not change it");
+    tokio::time::sleep(Duration::from_millis(1_800)).await;
+    assert_eq!(a.local_addrs(), next, "it rotated while held again");
+    a.release_rotation();
+    let third = ask(&a).await.unwrap();
+    assert_ne!(third, next);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_ne!(a.local_addrs(), third, "released: it changes on time again");
+    a.shutdown();
+}
+
+/// A release without a hold changes nothing, and a manager that has stopped gives no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_without_a_hold_does_nothing() {
+    let _g = SERIAL.lock().await;
+    let (a, mut ae) = LinkManager::start(cfg(), Box::new(TestRng::seeded(72)), 0).unwrap();
+    let before = a.local_addrs();
+    a.release_rotation();
+    let h = a.clone();
+    assert_eq!(tokio::task::spawn_blocking(move || h.current_addrs()).await.unwrap(), Some(before));
+    a.shutdown();
+    while ae.recv().await.is_some() {}
+    assert_eq!(tokio::task::spawn_blocking(move || a.current_addrs()).await.unwrap(), None);
 }

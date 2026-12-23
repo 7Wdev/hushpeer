@@ -13,6 +13,9 @@ use hp_node::power::{Clock, SimulatedPower, SystemClock};
 use hp_node::{start, CommandSender, Config, EventReceiver, InternetConfig, Platform, SimCpu};
 use hp_netsim::{Access, Filtering, HostId, Mapping, NatCfg, PathModel, SimDhtStore, SimNetFactory, World};
 use hp_platform::{DefaultLanInterfaces, InMemoryVault, NoAuth};
+use hp_identity::backup::RecoveryKeys;
+use hp_store::Store;
+use hp_wire::backup::BackupPiece;
 
 pub struct App {
     pub tx: CommandSender,
@@ -1243,4 +1246,245 @@ fn latency_relink_with_anchors() {
         eprintln!("[latency] re-link with anchors run {i}: {:.2} s ({l})", from_start[i]);
     }
     report("re-link to a known contact (cone NATs, anchored at a relay)", &from_start, "p50 ≤ 1 s, p95 ≤ 3 s");
+}
+
+// ------------------------------------------------------------------------------------------------
+// M5a §9.2 M6, recovery from the mailboxes. Written before 6d (mailbox duty) and 6e (backup
+// posting and the restore lookup) against their agreed seam (issue #1, comment 7797045695; spec
+// §6.4): `hp_identity::account::current_mailboxes`, the relay store's `store_piece`,
+// `retag_pieces` and `piece_by_tag`, and the restore of a version 2 blob. Run with
+//   cargo test -p hp-netsim --test app m6_ -- --ignored --nocapture --test-threads 1
+
+impl App {
+    /// The vault this engine was started with (`open` draws it from the same seed).
+    fn vault(seed: u64) -> InMemoryVault {
+        InMemoryVault::new(&mut TestRng::seeded(seed))
+    }
+
+    /// Opens this engine's store beside the running engine (the databases are in WAL mode, and
+    /// the test only reads) and runs `f` on it; the store is closed again at once.
+    fn peek<T>(&self, f: impl FnOnce(&mut Store) -> T) -> T {
+        let mut s = Store::open(&self.dir, &mut Self::vault(self.seed), &mut NoAuth).expect("peek: open the store");
+        f(&mut s)
+    }
+
+    /// Polls [`peek`](Self::peek) every 2 s until `f` gives a value.
+    fn until_store<T>(&mut self, secs: u64, what: &str, mut f: impl FnMut(&mut Store) -> Option<T>) -> T {
+        let end = Instant::now() + Duration::from_secs(secs);
+        loop {
+            if let Some(t) = self.peek(&mut f) {
+                return t;
+            }
+            assert!(Instant::now() < end, "timeout waiting for {what}");
+            // keep the event log moving, so `wait` later sees what came meanwhile
+            while let Some(e) = self.rx.recv_timeout(Duration::from_millis(100)) {
+                self.log.push(e);
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    /// The display name's conversation at this engine, from `ContactAdded`.
+    fn conv_named(&mut self, secs: u64, name: &str) -> ConvId {
+        self.wait(secs, &format!("contact {name}"), |e| match e {
+            Event::ContactAdded { conv, display_name } if display_name == name => Some(*conv),
+            _ => None,
+        })
+    }
+}
+
+impl Stopped {
+    /// As [`App::peek`], on a stopped engine's store.
+    fn peek<T>(&self, f: impl FnOnce(&mut Store) -> T) -> T {
+        let mut s = Store::open(&self.dir, &mut App::vault(self.seed), &mut NoAuth).expect("peek: open the store");
+        f(&mut s)
+    }
+}
+
+/// The pieces of the account's backup a mailbox holds under `week`'s piece tags, joined in order,
+/// if it holds all of them (piece 0 gives the count, M5a §6.3).
+fn held_backup(s: &mut Store, keys: &RecoveryKeys, week: u32, now_ms: u64) -> Option<(u8, Vec<u8>)> {
+    let p0 = s.relay().piece_by_tag(&keys.piece_tag(week, 0), now_ms).ok()??;
+    let count = BackupPiece::decode(&p0).ok()?.count;
+    let mut sealed = Vec::new();
+    for i in 0..count {
+        let p = s.relay().piece_by_tag(&keys.piece_tag(week, i), now_ms).ok()??;
+        let p = BackupPiece::decode(&p).ok()?;
+        if p.index != i || p.count != count {
+            return None;
+        }
+        sealed.extend_from_slice(&p.data);
+    }
+    Some((count, sealed))
+}
+
+/// HLD §16 M5 / M5a §9.2 **M6**: A has 3 mailboxes and posts its backup; every anchor restarts
+/// (losing its cache); A's device is deleted; A restores from its 24 words. Pass: the backup is
+/// found at a mailbox (p50 ≤ 30 s ⚑ in the sim; one run here, the runs for the p50 are step 8's);
+/// blocklist, contacts and own address key set restored; by the beacon and the push (§6.3), a
+/// conversation with each contact works again.
+#[test]
+#[ignore = "M5a 6d/6e: needs mailbox duty and backup posting"]
+fn m6_recovery_from_the_mailboxes() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr1 = world.add_host(Ipv4Addr::new(203, 0, 113, 210), None);
+    let hr2 = world.add_host(Ipv4Addr::new(203, 0, 113, 211), None);
+    let nat = |last: u8| behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, last));
+    let (ha, hb, hc, hd, he, ha2) = (nat(51), nat(52), nat(53), nat(54), nat(55), nat(56));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    // two public relays: the anchors of every device here
+    let mut r1 = App::start("m6-r1", &world, &store, hr1, true, 9);
+    let mut r2 = App::start("m6-r2", &world, &store, hr2, true, 10);
+    let mut a = App::start("m6-a", &world, &store, ha, false, 1);
+    let mut b = App::start("m6-b", &world, &store, hb, false, 2);
+    let mut c = App::start("m6-c", &world, &store, hc, false, 3);
+    let mut d = App::start("m6-d", &world, &store, hd, false, 5);
+    let mut e = App::start("m6-e", &world, &store, he, false, 6);
+    for (n, name) in [(&mut r1, "R1"), (&mut r2, "R2"), (&mut a, "A"), (&mut b, "B"), (&mut c, "C"), (&mut d, "D"), (&mut e, "E")] {
+        n.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
+        n.tx.send(Command::CreateAccount { display_name: name.into() });
+        n.wait(60, "account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    }
+    a.wait(120, "A registered at an anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:")).then_some(()));
+
+    // 1. A makes contacts B, C and D (its mailboxes to be) and E, and blocks E: the blocklist the
+    //    restore must bring back. The conversations at B, C and D are kept for step 8.
+    let mut at_peer = Vec::new();
+    for (peer, name) in [(&mut b, "B"), (&mut c, "C"), (&mut d, "D"), (&mut e, "E")] {
+        a.log.clear();
+        a.tx.send(Command::CreateInvite { reusable: false });
+        let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+        peer.tx.send(Command::OpenInvite { link });
+        let conv_at_peer = peer.conv_named(120, "A");
+        let conv_at_a = a.conv_named(60, name);
+        at_peer.push((name, conv_at_peer, conv_at_a));
+    }
+    let ae = at_peer.iter().find(|(n, _, _)| *n == "E").map(|(_, _, c)| *c).unwrap();
+    a.tx.send(Command::Block { conv: ae });
+    a.wait(10, "the block", |e| matches!(e, Event::Blocked { blocked: true, .. }).then_some(()));
+    drop(e);
+    a.tx.send(Command::ShowPhrase);
+    let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
+    let keys = RecoveryKeys::derive(&words.with_words(hp_crypto::bip39::seed_from_mnemonic).expect("the phrase"));
+    let a_id = a.peek(|s| hp_identity::Account::load(s).expect("A's account").account_id);
+    let contact_ids = |s: &mut Store| -> Vec<[u8; 32]> {
+        let mut st = s.conn().prepare("SELECT account_id FROM contact ORDER BY account_id").unwrap();
+        st.query_map([], |r| r.get::<_, Vec<u8>>(0)).unwrap().map(|v| <[u8; 32]>::try_from(v.unwrap().as_slice()).unwrap()).collect()
+    };
+    let b_id = b.peek(|s| hp_identity::Account::load(s).unwrap().account_id);
+    let c_id = c.peek(|s| hp_identity::Account::load(s).unwrap().account_id);
+    let d_id = d.peek(|s| hp_identity::Account::load(s).unwrap().account_id);
+    let mut bcd = vec![b_id, c_id, d_id];
+    bcd.sort();
+
+    // 2. A chooses its mailboxes (6d, §5.2). The choice runs at the first tick after a start and
+    //    then daily, so A is restarted now that its contacts are final; of its three candidates
+    //    (E is blocked) it picks all three, asks each (`MailboxAsk`), and each accepts
+    //    (`MailboxAnswer`): three active rows, one per contact. *If 6d also chooses at once while
+    //    slots are free, the restart is harmless.*
+    let mut a = App::reopen(a.stop());
+    a.wait(30, "A started again", |e| matches!(e, Event::Started { .. }).then_some(()));
+    let chosen = a.until_store(300, "A's three mailboxes, accepted", |s| {
+        let m = hp_identity::account::current_mailboxes(s).ok()?;
+        (m.len() == 3 && m.iter().all(|x| x.active)).then_some(m)
+    });
+    let mut chosen_ids: Vec<[u8; 32]> = chosen.iter().map(|m| m.account_id).collect();
+    chosen_ids.sort();
+    assert_eq!(chosen_ids, bcd, "B, C and D are A's mailboxes, never the blocked E");
+
+    // 3. A posts its backup (6e, §6.1): the change of mailboxes marks it (`on_mailboxes_changed`),
+    //    and one full post goes to each mailbox as `MailboxBackup` pieces (`send_to_mailbox`). Each
+    //    mailbox files them in A's recovery bucket (`store_piece`, kind 5) under this week's piece
+    //    tags. *If the week turns during the run, the post is under the new week's tags.*
+    let week = || hp_identity::backup::week_of(SystemClock.now_ms());
+    let mut held = Vec::new();
+    for (m, name) in [(&mut b, "B"), (&mut c, "C"), (&mut d, "D")] {
+        let (count, sealed) = m.until_store(300, &format!("A's backup at mailbox {name}"), |s| {
+            let w = week();
+            held_backup(s, &keys, w, SystemClock.now_ms()).or_else(|| held_backup(s, &keys, w.saturating_sub(1), SystemClock.now_ms()))
+        });
+        // the pieces join to a version 2 blob that opens with A's backup key, at any mailbox
+        let plain = keys.open_v2(&a_id, &sealed).unwrap_or_else(|| panic!("the blob at {name} opens"));
+        let blob = hp_wire::backup::AccountBackupV2::decode(&plain).expect("a version 2 backup");
+        assert_eq!(blob.blocks.len(), 1, "E's block is in it");
+        assert_eq!(blob.mailboxes.len(), 3);
+        eprintln!("[m6] mailbox {name} holds A's backup: {count} pieces, {} contacts", blob.contacts.len());
+        held.push(count);
+    }
+
+    // 4. A's device is lost: its own address key set version is noted for step 7, then its data
+    //    goes. (A goes before the anchors restart, so that it cannot park its version 1 copy and
+    //    its manifest object at them again: only the mailboxes hold a backup from here on.)
+    let saved = a.stop();
+    let old_aks = saved.peek(|s| {
+        let acc = hp_identity::Account::load(s).unwrap();
+        hp_identity::account::own_aks(s, &acc).unwrap().aks_version
+    });
+    let _ = std::fs::remove_dir_all(&saved.dir);
+    drop(saved);
+
+    // 5. Every anchor restarts and loses its cache: a fresh relay on the same host (its anchor
+    //    holds are in memory, and its store goes with its data directory). B, C and D anchor at
+    //    them again; their relay stores, which hold the pieces, stay.
+    drop(r1);
+    drop(r2);
+    let mut r1 = App::start("m6-r1", &world, &store, hr1, true, 19);
+    let mut r2 = App::start("m6-r2", &world, &store, hr2, true, 20);
+    for n in [&mut r1, &mut r2] {
+        n.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
+        n.tx.send(Command::CreateAccount { display_name: "R".into() });
+        n.wait(60, "account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    }
+
+    // 6. A restores from its 24 words on a new device A2 (6e, §6.3 step 1): it looks up 14 weeks
+    //    of piece-0 tags (`IH_held` at the DHT, `FetchBundle` on every link), a mailbox serves
+    //    each piece (`piece_by_tag`), and the first blob that opens is restored at once
+    //    (`begin_restore_v2`). The clock starts at the end of the phrase entry.
+    let mut a2 = App::start("m6-a2", &world, &store, ha2, false, 4);
+    a2.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
+    let t = Instant::now();
+    a2.tx.send(Command::RestoreAccount { words, display_name: "A".into() });
+    a2.wait(60, "account restored", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    let blocked = a2.wait(180, "the backup found at a mailbox and restored", |e| if let Event::BackupRestored { blocked } = e { Some(*blocked) } else { None });
+    let found = t.elapsed().as_secs_f64();
+    report("M6: the backup found at a mailbox, from the end of the phrase entry", &[found], "p50 ≤ 30 s");
+    assert!(percentile(&[found], 0.5) <= 30.0, "M6: the backup found within 30 s (p50)");
+
+    // 7. What the version 2 blob restores: the blocklist (E), the contacts (B, C and D; E is
+    //    blocked), and the own address key set with the mailbox assignments: a new set above
+    //    the lost device's, and the same three mailboxes in their slots.
+    assert_eq!(blocked, 1, "E is blocked again on the restored device");
+    a2.log.clear();
+    a2.tx.send(Command::ListConversations);
+    let mut names = a2.wait(30, "the conversations", |e| if let Event::Conversations(v) = e { Some(v.iter().map(|c| c.display_name.clone()).collect::<Vec<_>>()) } else { None });
+    names.sort();
+    assert_eq!(names, vec!["B", "C", "D"], "the contacts are back");
+    let (new_aks, mboxes, contacts) = a2.peek(|s| {
+        let acc = hp_identity::Account::load(s).unwrap();
+        (hp_identity::account::own_aks(s, &acc).unwrap().aks_version, hp_identity::account::current_mailboxes(s).unwrap(), contact_ids(s))
+    });
+    assert!(new_aks > old_aks, "a new own set above the restored one (§6.3 step 3)");
+    assert_eq!(contacts, bcd);
+    let mut slots: Vec<(u8, [u8; 32])> = mboxes.iter().map(|m| (m.slot, m.account_id)).collect();
+    slots.sort();
+    let mut before: Vec<(u8, [u8; 32])> = chosen.iter().map(|m| (m.slot, m.account_id)).collect();
+    before.sort();
+    assert_eq!(slots, before, "the mailbox assignments are back, each in its slot");
+
+    // 8. A conversation with each contact works again (§6.3 steps 4 to 6): A2 publishes its
+    //    beacon and manifest object, pulls each contact's, and pushes to the devices it reaches;
+    //    each contact accepts A2's new manifest, so a message goes both ways.
+    for (peer, name) in [(&mut b, "B"), (&mut c, "C"), (&mut d, "D")] {
+        let (_, conv_at_peer, conv_at_a) = *at_peer.iter().find(|(n, _, _)| *n == name).unwrap();
+        // a conversation's id is the contact's account (`conv_of`), so A2's is A's
+        let to_peer = format!("restored A to {name}");
+        a2.tx.send(Command::SendText { conv: conv_at_a, text: to_peer.clone(), reply_to: None, preview: None });
+        peer.wait(300, &format!("A2's message at {name}"), |e| matches!(e, Event::MessageReceived { item, .. } if item.text == to_peer).then_some(()));
+        let to_a = format!("{name} to restored A");
+        peer.tx.send(Command::SendText { conv: conv_at_peer, text: to_a.clone(), reply_to: None, preview: None });
+        a2.wait(300, &format!("{name}'s message at A2"), |e| matches!(e, Event::MessageReceived { conv, item } if *conv == conv_at_a && item.text == to_a).then_some(()));
+    }
+    eprintln!("[m6] held at the mailboxes: {held:?} pieces; restore {found:.2} s");
 }

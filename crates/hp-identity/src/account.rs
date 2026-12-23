@@ -237,7 +237,7 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
 
 /// Verifies and accepts a received (or own) manifest (M1a §5.2, §5.3).
 pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 32]>, now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
-    accept_manifest_in(store, bytes, expected, None, now_ms)
+    accept_manifest_in(store, bytes, expected, None, now_ms, |_| Ok(()))
 }
 
 /// E at a link's commit point (M5a §2.5 step 5): accepts the new own manifest, which adds
@@ -246,12 +246,27 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
 /// rows then, so E adds no mark for N on them; a row stored or replaced here since the export is
 /// marked). Refused if the manifest is not the own account's or does not list N.
 pub fn accept_linked_manifest(store: &mut Store, bytes: &[u8], linked: &[u8; DEVICE_ID_LEN], sent: &[StateItem], now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
+    accept_linked_manifest_with(store, bytes, linked, sent, now_ms, |_| Ok(()))
+}
+
+/// [`accept_linked_manifest`], with `also` in the same transaction: what else E's commit point
+/// writes (the publish mark, N's prekey record and label), so a stop never leaves one without the
+/// other. `also` runs only when the manifest is stored ([`ManifestDecision::Store`]); its error
+/// undoes everything.
+pub fn accept_linked_manifest_with(
+    store: &mut Store,
+    bytes: &[u8],
+    linked: &[u8; DEVICE_ID_LEN],
+    sent: &[StateItem],
+    now_ms: u64,
+    also: impl FnOnce(&Transaction<'_>) -> Result<()>,
+) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
     let own: Vec<u8> = store.conn().query_row("SELECT account_id FROM account WHERE id = 1", [], |r| r.get(0))?;
     let own: [u8; 32] = arr(&own, "account_id")?;
     if !verify_manifest(bytes, Some(&own))?.devices.iter().any(|d| d.device_id == *linked) {
         return Err(IdentityError::InvalidInput("the manifest does not list the linked device"));
     }
-    accept_manifest_in(store, bytes, Some(&own), Some((linked, sent)), now_ms)
+    accept_manifest_in(store, bytes, Some(&own), Some((linked, sent)), now_ms, also)
 }
 
 fn accept_manifest_in(
@@ -260,6 +275,7 @@ fn accept_manifest_in(
     expected: Option<&[u8; 32]>,
     linked: Option<(&[u8; DEVICE_ID_LEN], &[StateItem])>,
     now_ms: u64,
+    also: impl FnOnce(&Transaction<'_>) -> Result<()>,
 ) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
     let m = verify_manifest(bytes, expected)?;
     let stored = load_manifest(store, &m.account_id)?;
@@ -300,6 +316,7 @@ fn accept_manifest_in(
                         }
                     }
                 }
+                also(tx)?;
                 // prekey records that waited for a manifest listing their device (M1a §5.4)
                 check_waiting_prekeys(tx, sealer, &m, now_ms)
             })?;
@@ -470,6 +487,20 @@ pub fn unpublished_manifest(store: &mut Store, account: &Account) -> Result<Opti
     }
     txn(store, |tx, _| Ok(tx.execute("DELETE FROM manifest_publish_pending WHERE id = 1 AND version = ?1", [mark])?))?;
     Ok(None)
+}
+
+/// Whether this device was linked and its session set-ups (M5a §2.5 step 6) are not written yet.
+pub fn link_setup_pending(store: &Store) -> Result<bool> {
+    Ok(store.conn().query_row("SELECT count(*) FROM link_setup_pending", [], |r| r.get::<_, i64>(0))? > 0)
+}
+
+/// Clears the `link_setup_pending` mark, in the transaction that writes the set-ups' outbox rows.
+/// `written` false: nothing.
+pub fn clear_link_setup(tx: &Transaction<'_>, written: bool) -> core::result::Result<(), hp_store::sql::Error> {
+    if written {
+        tx.execute("DELETE FROM link_setup_pending", [])?;
+    }
+    Ok(())
 }
 
 /// Clears the `manifest_publish_pending` mark of exactly the manifest `version` that was sent, in
@@ -1656,10 +1687,14 @@ pub(crate) fn drop_forwards(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Resu
         "DELETE FROM forward_watch WHERE account_id = ?1",
         "DELETE FROM forward_offer WHERE account_id = ?1",
         "DELETE FROM forward_out WHERE conv_account = ?1",
+        "DELETE FROM identity_due WHERE to_account = ?1",
         "DELETE FROM link_contact_device WHERE account_id = ?1",
     ] {
         tx.execute(t, [&account_id[..]])?;
     }
+    // §4.1: receipts kept for messages that are not here yet (a conversation's id is the first
+    // 16 bytes of its account's hash)
+    tx.execute("DELETE FROM pending_receipt WHERE conv_id = ?1", [&hash(account_id)[..16]])?;
     Ok(())
 }
 
@@ -1943,6 +1978,36 @@ pub fn apply_mailbox_plan(store: &mut Store, plan: &crate::mailbox::SlotPlan, no
         Ok(())
     })?;
     Ok(asks)
+}
+
+/// One of this account's own mailboxes (`mailbox_own`, M5a §5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnMailbox {
+    pub slot: u8,
+    /// The contact account that is (or is asked to be) the mailbox.
+    pub account_id: [u8; 32],
+    /// Accepted (state 2); `false` while it is only asked (state 1).
+    pub active: bool,
+    /// The row's `asked_ms`: when it was asked, or asked again with a new key (rotation,
+    /// revocation, restore). *For 6d:* the `accept` that makes a row active sets it to the time
+    /// of the accept.
+    pub since_ms: u64,
+}
+
+/// This account's mailboxes now, asked and active, in slot order; a blocked account's row is
+/// never listed (its row is deleted by the block). A read, for the backup posting (6e) and the
+/// sender's choice of mailbox tags (6d).
+pub fn current_mailboxes(store: &Store) -> Result<Vec<OwnMailbox>> {
+    let rows: Vec<(u8, Vec<u8>, u8, i64)> = {
+        let mut st = store.conn().prepare(
+            "SELECT slot, account_id, state, asked_ms FROM mailbox_own WHERE state IN (1, 2) AND account_id NOT IN (SELECT account_id FROM blocklist) ORDER BY slot",
+        )?;
+        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    rows.into_iter()
+        .map(|(slot, acc, state, since)| Ok(OwnMailbox { slot, account_id: arr(&acc, "account_id")?, active: state == 2, since_ms: u64::try_from(since).unwrap_or(0) }))
+        .collect()
 }
 
 /// The asked (1) and active (2) mailboxes, in slot order, of accounts not blocked.
@@ -2528,6 +2593,24 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
     })?;
     store.checkpoint(now_ms)?;
     Ok(RestoredV2 { manifest, old_aks_version: v, old_listen_until_epoch: old_until, aks: new.set, contacts: order, mailbox_asks, left_out: backup.left_out })
+}
+
+/// M5a §6.3 step 1, the first version 2 blob that opened: the restore starts from it at once.
+/// A thin wrapper of [`restore_v2`] (a fresh store only), so that 6e's restore calls one name for
+/// the start and [`replace_restore_v2`] for a later, newer blob.
+pub fn begin_restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, backup: &hp_wire::backup::AccountBackupV2, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<RestoredV2> {
+    restore_v2(store, account, keys, backup, now_ms, rng)
+}
+
+/// M5a §6.1, §6.3 step 1: a blob found later with a greater `(seq, seq_device)` replaces the one
+/// the restore started from, whole, not entry by entry (removals and unblocks in it win too); the
+/// user's own changes since the restore stay on top.
+///
+/// **Not built yet (6e):** returns [`IdentityError::NotYet`] and changes nothing. The caller
+/// keeps the restore it began; `backup::V2Restore` already decides which blob wins.
+pub fn replace_restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, backup: &hp_wire::backup::AccountBackupV2, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<RestoredV2> {
+    let _ = (store, account, keys, backup, now_ms, rng);
+    Err(IdentityError::NotYet("replace_restore_v2 (M5a 6e)"))
 }
 
 /// Same-name check of M1a §9.3: the contact (or own account) whose name or nickname has the same
