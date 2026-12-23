@@ -357,9 +357,30 @@ fn problems(text: &str, rtl: bool, islands: &[Island]) -> Vec<String> {
         if words(a) && spelled(a) && da != rtl && b.kind == TokenKind::Number && single_space(a, b) && lone(b) && !before(a, b, !da) {
             out.push(format!("number {:?} left its word {:?}", &text[b.range.clone()], &text[a.range.clone()]));
         }
-        // Inside Arabic or Hebrew, a number before an English word is its quantity ("5 GB").
-        if rtl && a.kind == TokenKind::Number && words(b) && spelled(b) && !db && single_space(a, b) && lone(a) && !before(a, b, true) {
-            out.push(format!("quantity {:?} {:?} out of order", &text[a.range.clone()], &text[b.range.clone()]));
+        // Inside Arabic or Hebrew, a number before an English word is its quantity ("5 GB"); a time is
+        // not, and stays with the words before it ("בשעה 10:30 Zoom"), but for "10:30 PM".
+        if rtl && a.kind == TokenKind::Number && words(b) && spelled(b) && !db && single_space(a, b) && lone(a) {
+            let half_of_day = ["am", "pm"].contains(&text[b.range.clone()].to_lowercase().as_str());
+            let quantity = !text[a.range.clone()].contains(':') || half_of_day;
+            if !before(a, b, quantity) {
+                out.push(format!("quantity or time {:?} {:?} out of order", &text[a.range.clone()], &text[b.range.clone()]));
+            }
+        }
+        // A number joined to a word of the other direction by a hyphen is drawn with it ("ב-10").
+        let between = &text[a.range.end..b.range.start];
+        let free = text[..a.range.start].chars().next_back().is_none_or(char::is_whitespace);
+        if words(a) && spelled(a) && da != rtl && free && b.kind == TokenKind::Number && between == "-" && !before(a, b, !da) {
+            out.push(format!("number {:?} left its word {:?}", &text[b.range.clone()], &text[a.range.clone()]));
+        }
+        // Where the line goes on in its own direction, its commas and closing quotes are on the
+        // far side of what they follow.
+        if db == rtl {
+            for (k, c) in between.char_indices().take_while(|c| !c.1.is_whitespace()) {
+                let beyond = |m: usize| span(&a.range).iter().all(|&w| if rtl { m < w } else { m > w });
+                if matches!(c, ',' | ';' | '"' | '»' | '،') && !rank(a.range.end + k).is_some_and(beyond) {
+                    out.push(format!("{c:?} after {:?} is on its other side", &text[a.range.clone()]));
+                }
+            }
         }
     }
 
@@ -392,6 +413,7 @@ fn problems(text: &str, rtl: bool, islands: &[Island]) -> Vec<String> {
 }
 
 const RTL_FRAMES: &[&str] = &[
+    "אכלתי {}, והלכתי", "השיר \"{}\" יפה", "קראתי את \"{}\", ואז הלכתי", "شفت {}. وبعدين رحت",
     "اشتريت {} أمس", "{} هو الأفضل", "قال لي إن {} وصل اليوم", "عندي {}", "دفعت 50$ مقابل {} يا جماعة",
     "الاجتماع {} في المكتب", "קניתי {} אתמול", "{} זה הכי טוב", "יש לי {} בבית", "من {} را خریدم",
     "میں نے {} خریدا", "شو رأيك ب {}؟", "الموعد {} إن شاء الله", "سعر {} صار ٢٠٠ ريال",
@@ -401,6 +423,7 @@ const RTL_FRAMES: &[&str] = &[
 
 const LTR_FRAMES: &[&str] =
     &[
+        "I saw {}, then left", "He wrote \"{}\" and left",
         "I bought {} yesterday", "{} is the best", "Meet me at {} tomorrow", "J'ai acheté {} hier", "The word {} means hello",
         "Total: {} only", "Ich habe {} gekauft", "Compré {} en 2026", "Bugün {} aldım", "({}) is important", "He said «{}» and left",
         "🔥 {} 🔥", "Room 12, {}, floor 3",
@@ -419,6 +442,7 @@ const LTR_THINGS: &[&str] = &[
 ];
 
 const RTL_THINGS: &[&str] = &[
+    "ל-20 איש", "الفصل 3-5", "الساعة-10:30",
     "مرحبا بالعالم", "الساعة ٨ مساءً", "١٠٠ ريال", "٣:٤٥", "٢٠٢٦/١٢/٠١", "שלום עולם", "ב-10:30",
     "۱۲۳ تومان", "٥٠٪", "@محمد", "#يلا", "سورة 5", "الفصل ٣", "شارع 15", "-٥ درجات",
     "١٢٫٥ كيلو", "۱۴۰۲/۰۸/۱۵", "٣:٤٥ م", "ال 5 الأوائل", "طابق ٣ من ١٠", "ج.م 500", "عمارة ١٢ شقة ٤",
@@ -588,6 +612,46 @@ fn reads_on(text: &str, rtl: bool, islands: &[Island], word: std::ops::Range<usi
     let contiguous = n.windows(2).all(|x| x[1] == x[0] + 1);
     let (lo, hi) = (w.iter().min().copied().unwrap_or(0), w.iter().max().copied().unwrap_or(0));
     contiguous && if word_rtl { n.last().is_some_and(|&x| x + 1 == lo) } else { n.first().is_some_and(|&x| x == hi + 1) }
+}
+
+/// Each line of the corpus typed letter by letter at its end, as the composer does it, reads as it
+/// does when it arrives finished: typing in order says nothing the line does not say itself.
+#[test]
+fn a_line_typed_in_order_reads_as_the_finished_line() {
+    let mut failures = Vec::new();
+    let mut lines = 0;
+    for (frames, things, rtl) in [(RTL_FRAMES, LTR_THINGS, true), (LTR_FRAMES, RTL_THINGS, false)] {
+        for line in frames.iter().flat_map(|f| things.iter().map(|t| f.replace("{}", t))) {
+            lines += 1;
+            let (mut text, mut islands, mut language) = (String::new(), Vec::new(), rtl);
+            for c in line.chars() {
+                language = strong_direction(c).unwrap_or(language);
+                let at = text.len();
+                type_with(&mut text, &mut islands, at, c.encode_utf8(&mut [0; 4]), rtl, language);
+            }
+            // As it is drawn in the box, and as the receiver gets it, with its islands in the text.
+            let sent = crate::bidi_islands::serialize(&text, &islands);
+            let received = screen_order(&sent, rtl, &[], None);
+            let mut letters: Vec<usize> =
+                sent.char_indices().filter(|c| !matches!(c.1, '\u{2066}'..='\u{2069}')).filter_map(|c| received.get(&c.0).copied()).collect();
+            let finished = screen_order(&text, rtl, &[], None);
+            let mut expected: Vec<usize> = text.char_indices().filter_map(|c| finished.get(&c.0).copied()).collect();
+            for ranks in [&mut letters, &mut expected] {
+                let mut sorted = ranks.clone();
+                sorted.sort_unstable();
+                ranks.iter_mut().for_each(|r| *r = sorted.partition_point(|x| x < r));
+            }
+            if screen_order(&text, rtl, &islands, None) != finished || letters != expected {
+                let islands: Vec<_> = islands.iter().map(|i| (i.rtl, &text[i.range.clone()])).collect();
+                failures.push(format!("[{}] {text}: {islands:?}", if rtl { "R" } else { "L" }));
+            }
+        }
+    }
+    for f in failures.iter().take(60) {
+        println!("{f}");
+    }
+    println!("{lines} lines typed in order, {} read another way", failures.len());
+    assert!(failures.is_empty());
 }
 
 #[test]

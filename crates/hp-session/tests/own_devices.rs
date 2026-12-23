@@ -4,7 +4,7 @@
 use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known, SessionError};
-use hp_wire::session::{ctype, ContentObject};
+use hp_wire::session::{ctype, ContentObject, Envelope};
 
 const A: [u8; 32] = [0xA; 32];
 const B: [u8; 32] = [0xB; 32];
@@ -43,6 +43,14 @@ fn sync_block() -> ContentObject {
 /// Emitted envelopes with their recipient.
 fn emits(ev: &[Event]) -> Vec<([u8; 408], Option<[u8; 16]>)> {
     ev.iter().filter_map(|e| if let Event::Emit { envelope, to } = e { Some((*envelope, to.map(|t| t.device))) } else { None }).collect()
+}
+
+/// An emitted envelope with its recipient.
+type Sent = ([u8; 408], Option<[u8; 16]>);
+
+/// [`emits`], the content chunks apart from the rest.
+fn chunks(ev: &[Event]) -> (Vec<Sent>, Vec<Sent>) {
+    emits(ev).into_iter().partition(|(env, _)| matches!(Envelope::decode(env), Ok(Envelope::Chunk(_))))
 }
 
 /// (account, device, content type, payload) of each `Event::Control`.
@@ -150,13 +158,89 @@ fn a_large_sync_goes_by_pointer_to_own_devices() {
     let c = obj(ctype::SYNC, unhex(include_str!("../../hp-wire/tests/vectors/sync_contact_added.hex")));
     assert!(c.payload.len() > 40_000);
     let ev = w.e.send_content(&A, &c, 10, &mut w.re).unwrap();
-    assert!(emits(&ev).iter().any(|(_, to)| to.is_none()), "chunks");
+    let (chunks, rest) = chunks(&ev);
+    assert!(!chunks.is_empty() && chunks.iter().chain(&rest).all(|(_, to)| *to == Some(N)), "chunks, for N alone");
     let got = w.to(N, &ev);
     let ctl = controls(&got);
     assert_eq!(ctl.len(), 1);
     assert_eq!((ctl[0].0, ctl[0].1, ctl[0].2), (&A, &E, ctype::SYNC));
     assert_eq!(ctl[0].3, c.payload);
     assert!(!w.n.graphs.contains_key(&A));
+}
+
+/// Orch, issue #1, 7975901764: a chunk shows its `content_id`, so equal chunks under two tags would
+/// show a carrier that the tags belong together. The contact's devices share theirs (they go on
+/// the contact's one account tag). Each own device gets the content sealed under a key of its
+/// own, naming it as the receiver: a message, a `SYNC` to every own device and a forward to two of
+/// them have no `content_id` and no ciphertext in common, and everybody reads the content.
+#[test]
+fn no_two_receivers_tags_ever_carry_the_same_chunk() {
+    const M: [u8; 16] = [4; 16];
+    let mut w = World::new();
+    let mut m = dev(4, A);
+    m.known = vec![known(&w.e), known(&w.n), known(&w.b)];
+    let mut rm = Drbg::new(1, "M");
+    let km = known(&m);
+    w.e.known.push(km.clone());
+    let s = w.e.setup(&km, None, 0, &mut w.re).unwrap();
+    // delivers to M what is for it, or for everyone
+    let mut to_m = |ev: &[Event]| -> Vec<Event> {
+        let mut out = Vec::new();
+        for (env, to) in emits(ev) {
+            if to.is_none_or(|t| t == M) {
+                out.extend(m.deliver(0, &env, 10, &mut rm));
+            }
+        }
+        out
+    };
+    assert_eq!(results(&to_m(&s)).last(), Some(&"ok"));
+
+    // of each receiver: its chunks' content ids and ciphertexts
+    type Seen = std::collections::BTreeMap<Option<[u8; 16]>, (std::collections::BTreeSet<[u8; 16]>, std::collections::BTreeSet<Vec<u8>>)>;
+    let seen = |ev: &[Event]| -> Seen {
+        let mut by = Seen::new();
+        for (env, to) in chunks(ev).0 {
+            let Ok(Envelope::Chunk(c)) = Envelope::decode(&env) else { panic!() };
+            let e = by.entry(to).or_default();
+            e.0.insert(c.content_id);
+            assert!(e.1.insert(c.sealed.to_vec()), "one chunk once");
+        }
+        by
+    };
+    let apart = |by: &Seen| {
+        let all: Vec<_> = by.values().collect();
+        for (i, a) in all.iter().enumerate() {
+            assert_eq!(a.0.len(), 1, "one content id for each receiver");
+            for b in &all[i + 1..] {
+                assert!(a.0.is_disjoint(&b.0) && a.1.is_disjoint(&b.1), "nothing in common");
+            }
+        }
+    };
+
+    // a message to B, and its copies
+    let long = obj(ctype::TEXT, vec![b'x'; 2_000]);
+    let ev = w.e.send_content(&B, &long, 10, &mut w.re).unwrap();
+    let by = seen(&ev);
+    assert_eq!(by.keys().copied().collect::<Vec<_>>(), vec![None, Some(N), Some(M)], "B's account, and each own device");
+    assert!(by.values().all(|v| v.1.len() == by[&None].1.len()));
+    apart(&by);
+    assert_eq!((msgs(&w.to(BD, &ev)), msgs(&w.to(N, &ev)), msgs(&to_m(&ev))), (1, 1, 1), "all three read it");
+
+    // the own address key set to both own devices (kind 7, longer than one bundle)
+    let set = obj(ctype::SYNC, unhex(include_str!("../../hp-wire/tests/vectors/sync_aks_update.hex")));
+    let ev = w.e.send_content(&A, &set, 11, &mut w.re).unwrap();
+    let by = seen(&ev);
+    assert_eq!(by.keys().copied().collect::<Vec<_>>(), vec![Some(N), Some(M)], "own devices only");
+    apart(&by);
+    assert_eq!((controls(&w.to(N, &ev)).len(), controls(&to_m(&ev)).len()), (1, 1));
+
+    // one forward to each of them (M5a §4.5)
+    let content = long.encode().unwrap();
+    let mut ev = w.e.forward_to(&N, &B, &BD, &content, 12, &mut w.re).unwrap();
+    ev.extend(w.e.forward_to(&M, &B, &BD, &content, 12, &mut w.re).unwrap());
+    let by = seen(&ev);
+    assert_eq!(by.keys().copied().collect::<Vec<_>>(), vec![Some(N), Some(M)]);
+    apart(&by);
 }
 
 #[test]
@@ -181,7 +265,7 @@ fn own_manifest_and_prekey_records_reach_own_devices_only_and_never_a_graph() {
         let c = obj(ct, vec![ct; len]);
         let ev = w.e.send_content(&A, &c, 10, &mut w.re).unwrap();
         assert_eq!(msgs(&ev), 0, "the sender keeps no message");
-        assert!(emits(&ev).iter().all(|(_, to)| to.is_none() || *to == Some(N)), "only the own other device");
+        assert!(emits(&ev).iter().all(|(_, to)| *to == Some(N)), "only the own other device");
         let got = w.to(N, &ev);
         assert_eq!(controls(&got), vec![(&A, &E, ct, c.payload.clone())]);
         assert_eq!(msgs(&got), 0);
@@ -337,4 +421,69 @@ fn own_device_content_needs_the_device_in_the_own_manifest() {
     let got = w.to(N, &ev);
     assert_eq!(msgs(&got), 0);
     assert!(!w.n.graphs.contains_key(&B));
+}
+
+/// The ids and times of the `Event::OwnRead`s.
+fn own_reads(ev: &[Event]) -> Vec<([u8; 16], [u8; 32], u64, usize)> {
+    ev.iter().filter_map(|e| if let Event::OwnRead { device, conv, at_ms, ids } = e { Some((*device, *conv, *at_ms, ids.len())) } else { None }).collect()
+}
+
+fn read(ids: usize, parents: Vec<[u8; 8]>, sent_ms: u64) -> ContentObject {
+    let mut p = vec![ids as u8];
+    for k in 0..ids {
+        p.extend_from_slice(&[k as u8 + 1; 8]);
+    }
+    ContentObject { ctype: ctype::READ, sent_ms, parents, payload: p }
+}
+
+/// M5a §4.1: a `READ` for own devices only (receipts off) goes to them and to nobody else, enters
+/// no graph on either side, and so is never the parent of a later message, which would show the
+/// contact that something was kept from it. Inline and by pointer.
+#[test]
+fn a_read_for_own_devices_only_enters_no_graph() {
+    for n in [1, 50] {
+        let mut w = World::new();
+        let first = ContentObject { ctype: ctype::TEXT, sent_ms: 5, parents: vec![], payload: b"one".to_vec() };
+        let ev = w.e.send_content(&B, &first, 5, &mut w.re).unwrap();
+        w.to(N, &ev);
+        w.to(BD, &ev);
+        w.e.take_rows();
+        w.n.take_rows();
+        let heads = (w.e.graphs[&B].parents_for_new(), w.n.graphs[&B].parents_for_new());
+        let ev = w.e.send_own_read(&B, &read(n, vec![], 9), &N, 10, &mut w.re).unwrap();
+        assert!(emits(&ev).iter().all(|(_, to)| to.is_none_or(|t| t == N)) && !emits(&ev).is_empty(), "to N alone");
+        let got = w.to(N, &ev);
+        assert_eq!((own_reads(&got), msgs(&got)), (vec![(E, B, 9, n)], 0));
+        assert_eq!((w.e.graphs[&B].parents_for_new(), w.n.graphs[&B].parents_for_new()), heads, "no later message names it");
+        for d in [&mut w.e, &mut w.n] {
+            assert!(!d.take_rows().iter().any(|r| matches!(r, hp_session::RowChange::Message { .. })), "nor is it a row, so no history copy or gap offer has it");
+        }
+    }
+}
+
+/// The receiver keeps out of the graph that one shape and no other: a `READ` with no parents, from
+/// an own device, as its own. A contact's `READ` is a message like any other, whatever its
+/// parents, and so is an own one that has parents (receipts on).
+#[test]
+fn only_an_own_devices_read_without_parents_skips_the_graph() {
+    let mut w = World::new();
+    let out = w.b.setup(&known(&w.e), None, 0, &mut w.rb).unwrap();
+    w.to(E, &out);
+    let ev = w.b.send_content(&A, &read(1, vec![], 9), 10, &mut w.rb).unwrap();
+    let got = w.to(E, &ev);
+    assert_eq!((own_reads(&got).len(), msgs(&got)), (0, 1), "a contact's");
+    let ev = w.e.send_content(&B, &read(1, vec![[7; 8]], 9), 10, &mut w.re).unwrap();
+    let got = w.to(N, &ev);
+    assert_eq!((own_reads(&got).len(), msgs(&got)), (0, 1), "an own one with parents");
+    // another type without parents
+    let ev = w.e.send_content(&B, &ContentObject { ctype: ctype::TEXT, sent_ms: 5, parents: vec![], payload: b"one".to_vec() }, 5, &mut w.re).unwrap();
+    assert_eq!(msgs(&w.to(N, &ev)), 1);
+    // what `send_own_read` takes
+    for (c, conv) in [(read(1, vec![[7; 8]], 9), B), (read(1, vec![], 9), A), (ContentObject { ctype: ctype::DELIVERED, sent_ms: 9, parents: vec![], payload: vec![1, 1, 1, 1, 1, 1, 1, 1, 1] }, B)] {
+        assert_eq!(w.e.send_own_read(&conv, &c, &N, 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+    }
+    // to an own other device only
+    for d in [E, BD, [0x77; 16]] {
+        assert_eq!(w.e.send_own_read(&B, &read(1, vec![], 9), &d, 10, &mut w.re).err(), Some(SessionError::WrongConversation), "{d:?}");
+    }
 }

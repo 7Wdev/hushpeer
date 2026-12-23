@@ -32,7 +32,10 @@ pub type LinkId = u64;
 /// What the node receives.
 #[derive(Debug)]
 pub enum LinkEvent {
-    Up { id: LinkId, peer: NodeId, link_secret: [u8; 32], rtt_ms: u32, metered: bool, kind: LinkKind },
+    /// `dialed`: this end opened the link (its other end accepted it). Both ends agree on which of
+    /// them did, so it names their two roles on the link. (M5a: a new
+    /// device shows its proof only on a link it dialed.)
+    Up { id: LinkId, peer: NodeId, link_secret: [u8; 32], rtt_ms: u32, metered: bool, kind: LinkKind, dialed: bool },
     Frame { id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]> },
     Down { id: LinkId, reason: Option<CloseReason> },
     /// The LAN interfaces chosen at start (K2); names and families only are logged by callers.
@@ -42,6 +45,8 @@ pub enum LinkEvent {
     /// The last frame queued on link `id` with `ManagerHandle::send_low` has gone to QUIC: the
     /// next ones can be made (M5a §6.1).
     LowSent { id: LinkId },
+    /// `ManagerHandle::start_discovery` could not start mDNS.
+    DiscoveryFailed(String),
     /// M4 tier 5: the peer opened an extra stream on link `id` (a relayed circuit).
     Stream { id: LinkId, send: quinn::SendStream, recv: quinn::RecvStream },
 }
@@ -82,6 +87,10 @@ enum Cmd {
     Attach(Box<QuicLink>, LinkKind, NodeId),
     OpenStream(LinkId, tokio::sync::oneshot::Sender<Option<(quinn::SendStream, quinn::RecvStream)>>),
     RotateNow,
+    /// `true`: hold the LAN identity; `false`: release it (see `ManagerHandle::hold_rotation`).
+    Hold(bool),
+    Addrs(std::sync::mpsc::Sender<Vec<SocketAddr>>),
+    Discover,
     Shutdown,
 }
 
@@ -134,10 +143,36 @@ impl ManagerHandle {
     pub fn rotate_now(&self) {
         let _ = self.cmd.send(Cmd::RotateNow);
     }
+    /// M5a §2.2: the LAN identity is not changed until `release_rotation`, whatever its age. A
+    /// device link names this endpoint in its code, and its session runs on a link that a
+    /// rotation would close after `ROTATE_OVERLAP`.
+    pub fn hold_rotation(&self) {
+        let _ = self.cmd.send(Cmd::Hold(true));
+    }
+    /// Ends `hold_rotation`: the LAN identity changes at once. Nothing happens without a hold.
+    pub fn release_rotation(&self) {
+        let _ = self.cmd.send(Cmd::Hold(false));
+    }
+    /// The current endpoint's local address(es) once every command sent before this one is done
+    /// (`local_addrs` may still give the endpoint from before a release). It blocks the calling
+    /// thread, so never call it on a runtime worker. `None`: the manager stopped, or did not
+    /// answer within `ADDRS_WAIT`.
+    pub fn current_addrs(&self) -> Option<Vec<SocketAddr>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.cmd.send(Cmd::Addrs(tx)).ok()?;
+        rx.recv_timeout(ADDRS_WAIT).ok()
+    }
+    /// Starts mDNS on a manager that was started without it (`ManagerConfig::discovery`): the
+    /// current identity is announced and others are looked for, as from the start. Nothing
+    /// happens when it runs already. A device being linked has no account and announces
+    /// nothing until its account is open (M5a §2.2).
+    pub fn start_discovery(&self) {
+        let _ = self.cmd.send(Cmd::Discover);
+    }
     pub fn shutdown(&self) {
         let _ = self.cmd.send(Cmd::Shutdown);
     }
-    /// The current endpoint's local address(es) (tests).
+    /// The current endpoint's local address(es).
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         self.local.lock().map(|v| v.clone()).unwrap_or_default()
     }
@@ -217,6 +252,10 @@ impl WriteQueue {
 /// closed (no frame queued on it is lost).
 const ROTATE_OVERLAP: Duration = Duration::from_secs(5);
 
+/// How long `ManagerHandle::current_addrs` waits for the manager's answer (it normally takes well
+/// under a millisecond).
+const ADDRS_WAIT: Duration = Duration::from_secs(2);
+
 /// Two links of one identity pair that both came up within this time are simultaneous dials,
 /// resolved by the instance tie-break. A new link to a peer whose existing link is older than this
 /// replaces it: the peer dialed again with the same identity because it lost the old link (its
@@ -264,9 +303,7 @@ impl LinkManager {
             *l = vec![a];
         }
         let (mdns, mdns_rx) = if cfg.discovery {
-            let (mut m, rx) = Mdns::start(&cfg.lan).map_err(|e| LinkError::Io(e.0))?;
-            let port = first.node.local_addr()?.port();
-            m.announce(&first.instance, port).map_err(|e| LinkError::Io(e.0))?;
+            let (m, rx) = discover(&cfg.lan, &first)?;
             (Some(m), Some(rx))
         } else {
             (None, None)
@@ -285,6 +322,7 @@ impl LinkManager {
             mdns,
             internal_tx: None,
             rotated_at: Instant::now(),
+            hold: false,
             local: local.clone(),
             created_ms: now_ms,
             started: Instant::now(),
@@ -292,6 +330,14 @@ impl LinkManager {
         tokio::spawn(st.run(cmd_rx, mdns_rx));
         Ok((ManagerHandle { cmd: cmd_tx, local }, ev_rx))
     }
+}
+
+/// Starts mDNS on `lan` with `cur` announced.
+fn discover(lan: &[LanIf], cur: &Gen) -> Result<(Mdns, mpsc::UnboundedReceiver<MdnsEvent>), LinkError> {
+    let port = cur.node.local_addr()?.port();
+    let (mut m, rx) = Mdns::start(lan).map_err(|e| LinkError::Io(e.0))?;
+    m.announce(&cur.instance, port).map_err(|e| LinkError::Io(e.0))?;
+    Ok((m, rx))
 }
 
 fn new_gen(generation: u32, now_ms: u64, bind: SocketAddr, rng: &mut (dyn CryptoRng + Send)) -> Result<Gen, LinkError> {
@@ -316,6 +362,8 @@ struct State {
     mdns: Option<Mdns>,
     internal_tx: Option<mpsc::UnboundedSender<Internal>>,
     rotated_at: Instant,
+    /// The LAN identity is held (`ManagerHandle::hold_rotation`).
+    hold: bool,
     local: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
     created_ms: u64,
     started: Instant,
@@ -515,7 +563,7 @@ impl State {
         // the next part of the route message for a gap (M2 §6.1) and dropped the link, while the
         // engine kept it: a first contact stalled with its link up and nothing moving on it.
         link.prefer_mask();
-        let _ = self.ev.send(LinkEvent::Up { id, peer, link_secret: link.link_secret(), rtt_ms: link.rtt_ms(), metered: self.cfg.metered, kind });
+        let _ = self.ev.send(LinkEvent::Up { id, peer, link_secret: link.link_secret(), rtt_ms: link.rtt_ms(), metered: self.cfg.metered, kind, dialed: link.is_client });
         let (tx, mut wrx) = mpsc::unbounded_channel::<ToWriter>();
         // writer: urgent frames first (`WriteQueue`); QUIC buffers about one congestion window,
         // so the rest waits here. When its channel closes (graceful retire), it flushes, finishes
@@ -734,6 +782,28 @@ impl State {
                         }
                     }
                     Some(Cmd::RotateNow) => self.rotate(),
+                    Some(Cmd::Hold(true)) => self.hold = true,
+                    Some(Cmd::Hold(false)) => {
+                        if std::mem::take(&mut self.hold) {
+                            self.rotate();
+                        }
+                    }
+                    Some(Cmd::Discover) => {
+                        if self.mdns.is_none() {
+                            match discover(&self.cfg.lan, self.current()) {
+                                Ok((m, rx)) => {
+                                    self.mdns = Some(m);
+                                    mdns_rx = Some(rx);
+                                }
+                                Err(e) => {
+                                    let _ = self.ev.send(LinkEvent::DiscoveryFailed(e.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    Some(Cmd::Addrs(reply)) => {
+                        let _ = reply.send(self.local.lock().map(|v| v.clone()).unwrap_or_default());
+                    }
                 },
                 Some(m) = async { match &mut mdns_rx { Some(r) => r.recv().await, None => std::future::pending().await } } => match m {
                     MdnsEvent::Resolved { instance, addrs } => {
@@ -780,7 +850,7 @@ impl State {
                 },
                 _ = tick.tick() => {
                     self.release_held();
-                    if self.rotated_at.elapsed() >= self.cfg.rotation {
+                    if !self.hold && self.rotated_at.elapsed() >= self.cfg.rotation {
                         self.rotate();
                     }
                     // graceful retire of replaced links: dropping the writer's sender makes it

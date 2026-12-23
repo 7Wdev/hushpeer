@@ -11,11 +11,12 @@ use common::*;
 use hp_crypto::test_rng::TestRng;
 use hp_identity::account;
 use hp_identity::mailbox_store::{self, AnswerOutcome, AskOutcome, ChoiceMemory};
-use hp_identity::syncrepair::SyncHashKey;
-use hp_identity::syncstore::{self, OwnDevices};
+use hp_identity::syncrepair::{RepairMemory, SyncHashKey};
+use hp_identity::syncstore::{self, Effect, OwnDevices};
 use hp_store::{BucketKind, PutPolicy};
 use hp_wire::consts::{MAILBOXES_MAX, MAILBOX_QUOTA_PER_OWNER};
-use hp_wire::sync::{MailboxAnswer, MailboxAsk, MailboxRelease};
+use hp_wire::sync::{MailboxAnswer, MailboxAsk, MailboxRelease, OpId, SyncBody, SyncOp};
+use hp_wire::devrecord::MailboxDuty;
 use hp_wire::SecretKey32;
 
 const HOUR: u64 = 3_600_000;
@@ -241,6 +242,45 @@ fn a_release_from_an_owner_whose_clock_is_ahead_still_counts() {
     assert!(mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 1 }, T0 + DAY + 5, T0 + 10, &mut m.n.rng).unwrap());
 }
 
+/// §5.4, "Clocks", one own device of the owner ahead by an hour, the mailbox's clock right. Its ask
+/// counts from its arrival, so a release that another own device made after the ask, but before the
+/// ask arrived, is ignored: the duty goes on while the owner is seen, and ends when it is idle. Its
+/// release counts from its arrival too, so one that comes after a newer ask ends that duty; the
+/// owner's next ask takes it up again.
+#[test]
+fn one_own_device_with_a_fast_clock_can_only_lose_a_release_or_a_duty_until_the_next_ask() {
+    let c = acc(0xC1);
+    let release = |m: &mut Me, sent: u64, at: u64| mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 1 }, sent, at, &mut m.n.rng).unwrap();
+    // the fast device asks at T0; the ask comes at T0 + 10 s, the other device's release of T0 + 5 s after it
+    let mut m = me("mbs-fast-ask", 181);
+    add_contacts(&mut m, &[c]);
+    assert_eq!(on_ask(&mut m, &c, &ask(1, 1, 1), T0 + HOUR, u64::MAX, T0 + 10_000), accept(1));
+    assert!(!release(&mut m, T0 + 5_000, T0 + 20_000), "ignored");
+    // seen now and then, the owner is served for as long as that goes on
+    for d in 1..=7 {
+        let t = T0 + d * 20 * DAY;
+        mailbox_store::owner_seen(&mut m.n.store, &m.hk, &m.own, &c, t, &mut m.n.rng).unwrap();
+        mailbox_store::duty_tick(&mut m.n.store, &m.hk, &m.own, t + 1, &mut m.n.rng).unwrap();
+        assert!(mailbox_store::duties(&m.n.store).unwrap()[0].serving, "day {}", 20 * d);
+    }
+    // and released once it is idle; a release made after the ask came ends it at once
+    mailbox_store::duty_tick(&mut m.n.store, &m.hk, &m.own, T0 + 200 * DAY, &mut m.n.rng).unwrap();
+    assert!(!mailbox_store::duties(&m.n.store).unwrap()[0].serving);
+    let mut m = me("mbs-fast-ask-2", 182);
+    add_contacts(&mut m, &[c]);
+    on_ask(&mut m, &c, &ask(1, 1, 1), T0 + HOUR, u64::MAX, T0 + 10_000);
+    assert!(release(&mut m, T0 + 10_001, T0 + 20_000));
+
+    // the fast device releases at T0, and the other asks again at T0 + 60 s: the release comes last
+    let mut m = me("mbs-fast-release", 183);
+    add_contacts(&mut m, &[c]);
+    on_ask(&mut m, &c, &ask(1, 1, 1), T0 - DAY, u64::MAX, T0 - DAY);
+    assert_eq!(on_ask(&mut m, &c, &ask(1, 2, 1), T0 + 60_000, u64::MAX, T0 + 70_000), accept(1));
+    assert!(release(&mut m, T0 + HOUR, T0 + 80_000), "within the clock difference it ends the newer duty");
+    assert_eq!(on_ask(&mut m, &c, &ask(1, 3, 1), T0 + 90_000, u64::MAX, T0 + 95_000), accept(1));
+    assert!(mailbox_store::duties(&m.n.store).unwrap()[0].serving, "taken up again by the next ask");
+}
+
 #[test]
 fn an_owner_unseen_for_sixty_days_is_released_and_a_sighting_is_synced_once_a_day() {
     let mut m = me("mbs-idle", 150);
@@ -298,6 +338,45 @@ fn m5_a_blocked_owners_duty_ends_and_its_bucket_is_deleted() {
     m.n.store.relay().check_invariant().unwrap();
     // a later ask from c is not answered
     assert_eq!(on_ask(&mut m, &c, &ask(2, 1, 1), T0 + 2 * HOUR, u64::MAX, T0 + 2 * HOUR), AskOutcome::Ignored);
+}
+
+/// The same (§5.6) for a removed contact (an op of an own device) and for every other way a block
+/// gets here: the lists of a version 1 and a version 2 backup. The duty ends in the commit, the
+/// bucket is deleted, and another owner keeps both.
+#[test]
+fn m5_a_removal_and_a_restored_block_end_the_duty_and_delete_the_bucket() {
+    let mut m = me("mbs-m5-rest", 171);
+    let (c, d, e) = (acc(0xC2), acc(0xD2), acc(0xE2));
+    add_contacts(&mut m, &[c, d, e]);
+    let other = [0x5E; 16];
+    m.own.current.push(other);
+    for (i, x) in [c, d, e].iter().enumerate() {
+        assert_eq!(on_ask(&mut m, x, &ask(i as u8, i as u8 + 1, MAILBOX_QUOTA_PER_OWNER), T0, u64::MAX, T0), accept(i as u8));
+        put_item(&mut m, x, i as u8 + 1, 500, T0, T0 + 30 * DAY);
+    }
+    let left = |m: &mut Me| -> (Vec<Acc>, usize) {
+        m.n.store.relay().check_invariant().unwrap();
+        (mailbox_store::duties(&m.n.store).unwrap().iter().map(|x| x.owner).collect(), m.n.store.relay().items(BucketKind::Mailbox).unwrap().len())
+    };
+    let hear = |m: &mut Me, n: u64, body: SyncBody| {
+        let op = SyncOp { id: OpId { counter: n, device_id: other }, body };
+        syncstore::receive(&mut m.n.store, &m.hk, &m.own, &mut RepairMemory::default(), other, &op.encode().unwrap(), None, T0 + HOUR, &mut m.n.rng).unwrap()
+    };
+    let a = hear(&mut m, 90, SyncBody::ContactRemoved { account_id: c });
+    assert_eq!(a.effects, vec![Effect::ContactRemoved(c)]);
+    assert!(a.mailbox.duties_changed);
+    assert_eq!(left(&mut m), (vec![d, e], 2), "the removed contact's");
+    // an own device that had not heard of the removal still made a duty op
+    let late = MailboxDuty { owner: c, key: key(1), slot: 0, accepted_ms: T0, last_owner_seen_ms: T0 + HOUR, state: 1 };
+    assert!(!hear(&mut m, 91, SyncBody::MailboxDuty(late)).mailbox.duties_changed);
+    assert_eq!(left(&mut m), (vec![d, e], 2), "a removed contact is not served again");
+    let b = hp_identity::backup::Backup { blocked: vec![d], own_aks: vec![], contacts: vec![] };
+    hp_identity::backup::restore_blocklist(&mut m.n.store, &b, T0 + 2 * HOUR).unwrap();
+    assert_eq!(left(&mut m), (vec![e], 1), "blocked by a restored list");
+    // a contact again: served again
+    add_contacts(&mut m, &[c]);
+    assert_eq!(on_ask(&mut m, &c, &ask(0, 1, MAILBOX_QUOTA_PER_OWNER), T0 + 3 * HOUR, u64::MAX, T0 + 3 * HOUR), accept(0));
+    assert_eq!(left(&mut m).0, vec![c, e]);
 }
 
 // ======================================================================================= owner side

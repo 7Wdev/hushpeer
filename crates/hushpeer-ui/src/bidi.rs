@@ -200,8 +200,44 @@ fn save_learning(personal: &Personal) {
 /// they set one by hand, else their own model's, held steady against the one each paragraph was
 /// shown in before (`shown`; `hushpeer_core::bidi_intent::settled_direction`).
 pub fn composer_directions(text: &str, forced: Option<bool>, shown: &[Option<bool>]) -> Vec<bool> {
+    // The composer asks several times in every frame, for the same text until the next key.
+    struct Read {
+        text: String,
+        forced: Option<bool>,
+        shown: Vec<Option<bool>>,
+        prior: f32,
+        personal: Personal,
+        directions: Vec<bool>,
+    }
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<Read>> = const { std::cell::RefCell::new(None) };
+    }
     let personal = with_personal(|p| p.clone());
-    directions_with(&personal, text, forced, conversation_prior(), shown)
+    let prior = conversation_prior();
+    LAST.with_borrow_mut(|last| {
+        if let Some(l) = last
+            && l.text == text
+            && l.forced == forced
+            && l.shown == shown
+            && l.prior == prior
+            && l.personal == personal
+        {
+            return l.directions.clone();
+        }
+        let directions = directions_with(&personal, text, forced, prior, shown);
+        *last = Some(Read { text: text.to_string(), forced, shown: shown.to_vec(), prior, personal, directions: directions.clone() });
+        directions
+    })
+}
+
+/// True when a paragraph of `text` has letters of both directions, so that the direction it is
+/// written in changes the order of its words.
+pub fn has_two_directions(text: &str) -> bool {
+    !text.is_ascii()
+        && text.split('\n').any(|p| {
+            let has = |rtl: bool| p.chars().any(|c| c.is_alphanumeric() && strong_direction(c) == Some(rtl));
+            has(true) && has(false)
+        })
 }
 
 /// The direction of each paragraph of a box of its own (a search, a name) while it is written:
@@ -452,7 +488,7 @@ mod tests {
         assert!(paragraph_intent("the best המבורגר בעיר", 0.0).rtl);
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[true]), format!("\u{200F}{text}"));
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[false]), text);
-        let text = "see you there نشوفك هناك";
+        let text = "اليوم local events";
         assert!(!paragraph_intent(text, 0.0).rtl && paragraph_intent(text, 0.9).rtl);
         assert_eq!(prepare_with(&mut personal, text, None, 0.9, &[true]), format!("\u{200F}{text}"));
         // An island that only this conversation's words give is written into the message.
@@ -491,9 +527,30 @@ mod tests {
     }
 
     #[test]
+    fn a_direction_is_offered_only_where_there_is_one_to_choose() {
+        for text in ["hello مرحبا", "one\nmeeting بكرة", "Yasmin خليل"] {
+            assert!(has_two_directions(text), "{text}");
+        }
+        // One language, or a paragraph of each: turning them would change nothing.
+        for text in ["", "hello", "café 7", "مرحبا 7!", "hello\nمرحبا", "🎉 ok"] {
+            assert!(!has_two_directions(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_composer_reads_again_when_anything_it_hangs_on_changes() {
+        let text = "hello there مرحبا";
+        for _ in 0..2 {
+            assert_eq!(composer_directions(text, None, &[]), vec![false]);
+            assert_eq!(composer_directions(text, Some(true), &[]), vec![true]);
+            assert_eq!(composer_directions("مرحبا يا صديقي there", None, &[]), vec![true]);
+        }
+    }
+
+    #[test]
     fn a_preview_follows_its_own_chat() {
         // Can be read either way: the chat it is in decides, not the one on screen.
-        let text = "see you there نشوفك هناك";
+        let text = "اليوم local events";
         let first = |prior: Option<f32>| preview_in(hushpeer_core::MsgKind::Regular, text, Some("You"), prior).chars().next();
         assert_eq!(first(Some(0.9)), Some('\u{200F}'));
         assert_eq!(first(Some(-0.9)), Some('\u{200E}'));

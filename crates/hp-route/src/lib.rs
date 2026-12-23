@@ -8,5 +8,5 @@ pub mod params;
 pub mod router;
 pub mod store;
 
-pub use params::RouteParams;
+pub use params::{CopyBack, RouteParams};
 pub use router::{commit_of, mailbox_expiry_ms, Case, Contribution, Input, LinkId, MailboxAnswer, MailboxDuty, Output, PersistChange, RouteEvent, Router, Served, TagSource};

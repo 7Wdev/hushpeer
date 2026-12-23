@@ -28,7 +28,8 @@ use hushpeer_core::edit_units::{backspace_start, graphemes, is_symbol_gesture, n
 use crate::scrollbar::PrecisionScrollbar;
 use gpui::{prelude::*, *};
 use gpui_kit_material::color::ColorRole;
-use gpui_kit_material::components::{SearchField, TextField};
+use gpui_kit_material::components::{ButtonSize, IconButton, IconButtonVariant, SearchField, TextField};
+use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::theme::color;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -1515,8 +1516,23 @@ impl SmartInput {
         self.erase_word(false, window, cx);
     }
 
-    /// Automatic → the other direction than the one shown at the caret → automatic.
+    /// What [`direction_button`] shows: the direction at the caret, and whether the person set
+    /// it. `None` while there is nothing to choose, in a text of one direction.
+    pub fn direction_choice(&self) -> Option<(bool, bool)> {
+        if self.forced_direction.is_none() && !bidi::has_two_directions(&self.content) {
+            return None;
+        }
+        let paragraph = self.content[..self.cursor()].matches('\n').count();
+        let shown = self.directions().get(paragraph).copied();
+        Some((shown.or(self.forced_direction).unwrap_or(false), self.forced_direction.is_some()))
+    }
+
     fn toggle_direction(&mut self, _: &ToggleDirection, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_direction(window, cx);
+    }
+
+    /// Automatic → the other direction than the one shown at the caret → automatic.
+    pub fn switch_direction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let forced = match self.forced_direction {
             Some(_) => None,
             None => {
@@ -2151,10 +2167,43 @@ pub fn search_field(id: impl Into<ElementId>, input: &Entity<SmartInput>, cx: &A
     SearchField::around(id, input.read(cx).focus_handle.clone(), input.clone())
 }
 
-/// The Material text field around a single-line `input`.
+/// The Material text field around a single-line `input`, with a [`direction_button`] at its end
+/// while there is a direction to choose.
 pub fn text_field(id: impl Into<ElementId>, input: &Entity<SmartInput>, cx: &App) -> TextField {
     let state = input.read(cx);
-    TextField::around(id, state.focus_handle.clone(), state.content.clone(), input.clone())
+    let id = id.into();
+    let field = TextField::around(id.clone(), state.focus_handle.clone(), state.content.clone(), input.clone());
+    match direction_button((id, "direction"), input, cx) {
+        Some(button) => field.trailing_icon(button),
+        None => field,
+    }
+}
+
+/// Changes the direction `input` is written in, for a finger or a mouse (the keyboard has
+/// [`ToggleDirection`]). It shows the present direction, filled when the person set it, and is
+/// there only while the text has words of both directions or a direction set by hand.
+pub fn direction_button(id: impl Into<ElementId>, input: &Entity<SmartInput>, cx: &App) -> Option<IconButton> {
+    let (rtl, by_hand) = input.read(cx).direction_choice()?;
+    let (name, label) = match (rtl, by_hand) {
+        (true, false) => ("format_textdirection_r_to_l", "Written from right to left. Change direction"),
+        (false, false) => ("format_textdirection_l_to_r", "Written from left to right. Change direction"),
+        (true, true) => ("format_textdirection_r_to_l", "Written from right to left, by you. Back to automatic"),
+        (false, true) => ("format_textdirection_l_to_r", "Written from left to right, by you. Back to automatic"),
+    };
+    let input = input.clone();
+    let button = IconButton::new(id, Symbol::named(name)?, label)
+        .button_size(ButtonSize::ExtraSmall)
+        .variant(if by_hand { IconButtonVariant::Tonal } else { IconButtonVariant::Standard })
+        // Tab goes from field to field.
+        .tab_stop(false)
+        .on_click(move |_, window, cx| {
+            input.update(cx, |input, cx| {
+                input.switch_direction(window, cx);
+                // Keep writing; on a phone the keyboard stays up.
+                input.focus(window, cx);
+            });
+        });
+    Some(button)
 }
 
 /// Lays out the editor's text: the same line breaking, direction and isolation as a chat
