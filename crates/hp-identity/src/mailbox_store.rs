@@ -256,9 +256,9 @@ pub fn on_ask(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc
 /// keeps what it holds until expiry. A release naming another slot changes nothing (the owner
 /// asked this account again for a new slot since), and so does one not sent after the ask held
 /// (`sent_ms`, never later than `now_ms`, against `accepted_ms`): bundles do not arrive in order.
-/// One of the same ms as the ask loses to it: a duty kept for nothing ends when the owner is idle,
-/// one ended by mistake loses the owner's bundles, and the owner still counts on it. Returns whether
-/// the duty was released.
+/// One of the same ms as the ask loses to it: a duty kept for nothing costs a little space (until
+/// the owner is idle, or its next release), one ended by mistake loses the owner's bundles, and the
+/// owner still counts on it. Returns whether the duty was released.
 #[allow(clippy::too_many_arguments)]
 pub fn on_release(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, rel: &MailboxRelease, sent_ms: u64, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
     let Some(mut d) = duty_row(store.conn(), store.sealer(), owner)? else { return Ok(false) };
