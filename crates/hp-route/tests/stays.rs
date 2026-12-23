@@ -35,6 +35,10 @@ fn with(back: CopyBack) -> RouteParams {
 fn node(p: RouteParams, i: u8, now: u64) -> Router {
     let mut r = Router::new(p, now);
     r.step(Input::SetSources { own: TagSource { tag_key: key(i), device_id: [i; 16] }, duties: vec![] }, now, &mut TestRng::seeded(u64::from(i)));
+    if i == TO {
+        // a device listens on its tags of 4 days, its mailboxes for 31: this one for as long as it takes
+        r.step(Input::SetExtraTags(vec![tag_of(TO)]), now, &mut TestRng::seeded(u64::from(i)));
+    }
     r
 }
 
@@ -48,6 +52,11 @@ fn bundle(to: [u8; 8], seed: u8, copies: u8, now: u64) -> Bundle {
 
 /// `bundle` with a priority; seed 1 is `x`.
 fn urgent(to: [u8; 8], seed: u8, copies: u8, priority: u8, now: u64) -> Bundle {
+    lasting(to, seed, copies, priority, 3, now)
+}
+
+/// `urgent` with a header that expires `days` after `now` (30 for a bundle with mailbox tags).
+fn lasting(to: [u8; 8], seed: u8, copies: u8, priority: u8, days: u32, now: u64) -> Bundle {
     let mut rng = TestRng::seeded(1_000 + u64::from(seed));
     let mut tags = [to; 5];
     for t in &mut tags[1..4] {
@@ -56,7 +65,7 @@ fn urgent(to: [u8; 8], seed: u8, copies: u8, priority: u8, now: u64) -> Bundle {
     tags[4] = if seed == 1 { commit_of(&SECRET) } else { [seed; 8] };
     let mut b = Bundle::new(
         BundleKind::Msg,
-        BundleFields { priority, hops_left: 31, copies, expiry: (now / MIN) as u32 + 72 * 60, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new([seed; 408])) },
+        BundleFields { priority, hops_left: 31, copies, expiry: (now / MIN) as u32 + days * 24 * 60, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new([seed; 408])) },
     )
     .unwrap();
     b.set_postage_nonce(postage_mint(b.bundle_id(), 4).unwrap());
@@ -97,6 +106,8 @@ struct Net {
     seen: Vec<(u64, LinkId, Vec<u8>)>,
     given: Vec<(usize, LinkId, [u8; 16], Case)>,
     to_session: Vec<(usize, [u8; 16])>,
+    /// What router 0 told its driver: a bundle given to a stranger for the first time, and when.
+    first: Vec<([u8; 16], u64)>,
     /// Whether a device that gets `x` acknowledges it.
     acks: bool,
 }
@@ -104,7 +115,7 @@ struct Net {
 impl Net {
     fn new(r: Vec<Router>, now: u64) -> Self {
         let rng = (0..r.len()).map(|i| TestRng::seeded(500 + i as u64)).collect();
-        Self { r, rng, links: BTreeMap::new(), now, seen: vec![], given: vec![], to_session: vec![], acks: false }
+        Self { r, rng, links: BTreeMap::new(), now, seen: vec![], given: vec![], to_session: vec![], first: vec![], acks: false }
     }
     fn up(&mut self, l: LinkId, a: usize, b: usize, way: Way) {
         for i in [a, b] {
@@ -170,6 +181,7 @@ impl Net {
                     }
                 }
                 Output::Event(RouteEvent::Transfer { bundle_id, case, .. }) => self.given.push((from, l, bundle_id, case)),
+                Output::Event(RouteEvent::Given { bundle_id, at_ms }) if from == 0 => self.first.push((bundle_id, at_ms)),
                 _ => {}
             }
         }
@@ -633,5 +645,319 @@ fn bundles_without_copies_survive_a_restart_as_they_were() {
             t.run(5);
             assert_eq!(t.gave(12), vec![(id, Case::D)]);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// An author's own 72 h (orch, 2026-12-23; M5a §5.3): a relay drops its copy 72 h after it arrived,
+// so 72 h after its author first gave a bundle to a stranger the author shows no more of it than
+// that relay would, and still gives it to its recipient or a mailbox of it.
+
+const H: u64 = 60 * MIN;
+
+/// `x` with a header of 30 days.
+fn long_x(copies: u8) -> Bundle {
+    lasting(tag_of(TO), 1, copies, 2, 30, T0)
+}
+
+/// One holder of a 30-day `x`, its author or a relay, that gave it on by `case` half a minute in, up
+/// to and past its 72 h. From `Told::since` on, `x` is the only thing that can differ, and:
+/// - strangers look in the last hour and right after;
+/// - at `at_end`, a link that is up when the 72 h end, to a stranger or to a neighbour of the
+///   recipient, goes on for minutes;
+/// - `back`: a relay that got `x` later gives it to the holder, which carries it as anyone would
+///   (it lists it, hands it on, keeps it over 6 h) for 72 h more;
+/// - `ack`: its ack goes round.
+fn told_past_72_h(author: bool, case: Case, back: bool, ack: bool) -> Told {
+    // 8 relayed bundles at most, so that the free store in `Hello` tells what is dropped
+    let p = params().with_quotas(50 << 20, 8 * ITEM_SIZE, 100 << 20, 1 << 30);
+    let fresh = |i: u8, now: u64| node(params(), i, now);
+    let mut t = Net::new(vec![node(p, 1, T0), fresh(2, T0), fresh(TO, T0), fresh(5, T0)], T0);
+    let x = long_x(if case == Case::F { 1 } else { 8 });
+    let id = *x.bundle_id();
+    give(&mut t.r[0], author, x, T0, &mut TestRng::seeded(3));
+    if case != Case::R {
+        t.up(9, 1, 2, Way::Alive);
+        t.run(30);
+    } else {
+        t.run(30);
+    }
+    if case == Case::F {
+        t.down(9);
+    }
+    t.up(10, 0, 1, Way::Alive);
+    t.run(20);
+    assert_eq!(t.gave(10), vec![(id, case)]);
+    t.run(50);
+    t.down(10);
+    if case != Case::F {
+        t.links.remove(&9);
+    }
+    let mut held = vec![t.r[0].holds(&id)];
+    t.steps(71 * 6, 10 * 60);
+    let since = t.seen.len();
+    // C's own copy went with its 72 h; it forgets what it listed
+    let look = |t: &mut Net, l: LinkId, i: usize, who: u8, secs: u64| {
+        let now = t.now;
+        t.restart(i, fresh(who, now));
+        t.up(l, 0, i, Way::Alive);
+        t.run(secs);
+        t.down(l);
+    };
+    look(&mut t, 30, 3, 5, 35);
+    held.push(t.listed(30, &id)[0]);
+    // the 72 h end with a stranger here, and a neighbour of the recipient
+    t.steps((T0 + 72 * H - t.now) / MIN - 3, 60);
+    let now = t.now;
+    t.restart(3, fresh(5, now));
+    t.restart(1, fresh(2, now));
+    t.restart(2, fresh(TO, now));
+    t.up(31, 0, 3, Way::Alive);
+    t.up(32, 0, 1, Way::Alive);
+    t.up(33, 1, 2, Way::Alive);
+    t.run(5 * 60);
+    held.push(t.r[0].holds(&id));
+    held.push(*t.listed(31, &id).last().unwrap());
+    for l in [31, 32, 33] {
+        t.down(l);
+    }
+    look(&mut t, 34, 3, 5, 35);
+    held.push(t.listed(34, &id).iter().any(|l| *l));
+    if back {
+        t.steps(7 * 6, 10 * 60);
+        // a relay that got `x` on the third day sprays it to the holder
+        let now = t.now;
+        let mut b = long_x(4);
+        b.set_hops_left(20);
+        t.restart(3, fresh(5, now));
+        t.r[3].step(Input::OracleBundle { bundle: b }, now, &mut TestRng::seeded(4));
+        t.run(3);
+        t.up(35, 0, 3, Way::Alive);
+        t.run(65);
+        t.down(35);
+        held.push(t.r[0].holds(&id));
+        look(&mut t, 36, 1, 2, 65);
+        t.steps(7 * 6, 10 * 60);
+        look(&mut t, 37, 3, 5, 65);
+        // the recipient too: it gets it from any holder now
+        look(&mut t, 38, 2, TO, 35);
+        t.steps(72 * 6, 10 * 60);
+        held.push(t.r[0].holds(&id));
+        look(&mut t, 39, 3, 5, 35);
+    }
+    if ack {
+        let now = t.now;
+        t.restart(1, fresh(2, now));
+        t.r[1].step(Input::OracleBundle { bundle: long_x(1) }, now, &mut TestRng::seeded(6));
+        t.r[1].step(Input::OracleAck { ack_secret: SECRET }, now, &mut TestRng::seeded(6));
+        t.up(40, 0, 1, Way::Alive);
+        t.run(35);
+        t.down(40);
+        look(&mut t, 41, 3, 5, 35);
+    }
+    Told { since, seen: t.seen, given: t.given.into_iter().filter(|g| g.0 == 0).collect(), held }
+}
+
+/// Past the 72 h too, frame for frame the same, with a header of 30 days: handed over by L, by F, or
+/// half of it by R; given back by another relay, and acknowledged.
+#[test]
+fn past_72_h_an_author_shows_no_more_than_a_relay_whose_72_h_ended() {
+    std::thread::scope(|sc| {
+        for case in [Case::L, Case::F, Case::R] {
+            for (back, ack) in [(false, true), (true, false), (true, true)] {
+                sc.spawn(move || {
+                    let name = format!("{case:?}, back {back}, ack {ack}");
+                    let (a, r) = (told_past_72_h(true, case, back, ack), told_past_72_h(false, case, back, ack));
+                    alike(&name, &a, &r);
+                    // R's last copies went to C, by L, minutes before the end: a relay lists a bundle for
+                    // 6 h after it gave it away, and so does the author
+                    let late = case == Case::R;
+                    assert_eq!(a.held[..5], [true, true, false, late, late], "{name}: listed for 72 h, and no longer");
+                    if back {
+                        assert_eq!(a.held[5..], [true, false], "{name}: carried again, for 72 h");
+                    }
+                });
+            }
+        }
+    });
+}
+
+/// What the author still does after its 72 h: it gives the bundle to its recipient, on a link that
+/// was there or a new one, until the ack or the header's end. Nobody else gets it or hears of it,
+/// and a paused author gives it to nobody.
+#[test]
+fn past_72_h_the_author_still_gives_it_to_its_recipient() {
+    for case in [Case::L, Case::R] {
+        let mut t = Net::new(vec![node(params(), 1, T0), node(params(), 2, T0), node(params(), TO, T0)], T0);
+        let x = long_x(8);
+        let id = *x.bundle_id();
+        t.r[0].step(Input::Own { bundle: x, ack_secret: Some(SECRET) }, T0, &mut TestRng::seeded(3));
+        if case == Case::L {
+            t.up(9, 1, 2, Way::Alive);
+        }
+        t.run(25);
+        t.up(10, 0, 1, Way::Alive);
+        t.run(70);
+        t.down(10);
+        assert_eq!(t.gave(10), vec![(id, case)]);
+        if case == Case::L {
+            t.down(9);
+        }
+        t.steps(20 * 24, 60 * 60);
+        assert!(!t.r[0].holds(&id) && t.r[0].keeps_for_recipient(&id));
+        assert!(t.r[0].own_unlinked_tags().is_empty(), "nor does it look for the recipient");
+        let visit = |t: &mut Net, l: LinkId, i: usize, who: u8| {
+            let now = t.now;
+            t.restart(i, node(params(), who, now));
+            t.up(l, 0, i, Way::Alive);
+            t.run(40);
+        };
+        visit(&mut t, 11, 1, 5);
+        assert!(t.gave(11).is_empty() && t.listed(11, &id) == vec![false; 2], "{:?} {:?}", t.gave(11), t.listed(11, &id));
+        t.to_session.clear();
+        for (l, c, n) in [(12, Contribution::Paused, 0), (13, Contribution::Full, 1)] {
+            let now = t.now;
+            t.r[0].step(Input::SetContribution(c), now, &mut TestRng::seeded(4));
+            t.acks = l == 13;
+            visit(&mut t, l, 2, TO);
+            assert_eq!(t.gave(l), vec![(id, Case::D); n]);
+            assert_eq!(t.to_session, vec![(2, id); n]);
+            assert!(t.listed(l, &id).iter().all(|x| !x));
+            if l == 12 {
+                t.down(l);
+            }
+        }
+        assert!(!t.r[0].keeps_for_recipient(&id), "its ack ends it");
+    }
+}
+
+/// The author learns of the ack or the header's end of a bundle past its 72 h, as `Purged`, and can
+/// drop it; an own store that is full drops the oldest such bundle first.
+#[test]
+fn a_bundle_past_its_72_h_ends_with_its_ack_its_header_or_a_full_store() {
+    let aside = |p: RouteParams| {
+        let mut t = Net::new(vec![node(p, 1, T0), node(params(), 2, T0)], T0);
+        let x = long_x(8);
+        let id = *x.bundle_id();
+        t.r[0].step(Input::Own { bundle: x, ack_secret: Some(SECRET) }, T0, &mut TestRng::seeded(3));
+        t.up(10, 0, 1, Way::Alive);
+        t.run(70);
+        t.down(10);
+        t.steps(73, 60 * 60);
+        assert!(t.r[0].keeps_for_recipient(&id));
+        (t, id)
+    };
+    let purged = |out: &[Output], id: [u8; 16]| out.iter().any(|o| matches!(o, Output::Event(RouteEvent::Purged { bundle_id }) if *bundle_id == id));
+    let (mut t, id) = aside(params());
+    let now = t.now;
+    let out = t.r[0].step(Input::OracleAck { ack_secret: SECRET }, now, &mut TestRng::seeded(4));
+    assert!(purged(&out, id) && !t.r[0].keeps_for_recipient(&id), "its ack");
+    let (mut t, id) = aside(params());
+    let out = t.r[0].step(Input::Tick, T0 + 30 * 24 * H - 1, &mut TestRng::seeded(4));
+    assert!(!purged(&out, id) && t.r[0].keeps_for_recipient(&id));
+    let out = t.r[0].step(Input::Tick, T0 + 30 * 24 * H, &mut TestRng::seeded(4));
+    assert!(purged(&out, id) && !t.r[0].keeps_for_recipient(&id), "its header");
+    let (mut t, id) = aside(params());
+    let now = t.now;
+    let out = t.r[0].step(Input::DropOwn(vec![id]), now, &mut TestRng::seeded(4));
+    assert!(purged(&out, id) && !t.r[0].keeps_for_recipient(&id), "dropped");
+    let (mut t, id) = aside(params().with_quotas(2 * ITEM_SIZE, 200 << 20, 100 << 20, 1 << 30));
+    let now = t.now;
+    for (s, kept) in [(20u8, true), (21, false)] {
+        let b = stranger(s, now);
+        t.r[0].step(Input::Own { bundle: b.clone(), ack_secret: None }, now, &mut TestRng::seeded(5));
+        assert!(t.r[0].holds(b.bundle_id()));
+        assert_eq!(t.r[0].keeps_for_recipient(&id), kept);
+    }
+}
+
+/// When the 72 h begin: at the first hand-over that is not to the recipient or a mailbox (D), not at
+/// the build, and a later one does not move them. The router says so once (`Given`), so that the
+/// time outlives a restart; a header that ends within 72 h needs none.
+#[test]
+fn an_authors_72_h_begin_when_it_first_gives_the_bundle_to_a_stranger() {
+    let mut t = Net::new(vec![node(params(), 1, T0), node(params(), 2, T0), node(params(), TO, T0)], T0);
+    let x = long_x(8);
+    let id = *x.bundle_id();
+    t.r[0].step(Input::Own { bundle: x, ack_secret: Some(SECRET) }, T0, &mut TestRng::seeded(3));
+    // four days without anyone, then a mailbox or the recipient (D)
+    t.steps(4 * 24, 60 * 60);
+    t.up(10, 0, 2, Way::Alive);
+    t.run(35);
+    t.down(10);
+    t.steps(4 * 24, 60 * 60);
+    assert_eq!((t.gave(10), t.r[0].holds(&id), t.first.len()), (vec![(id, Case::D)], true, 0));
+    // then a stranger, and another two days on
+    let short = stranger(2, t.now);
+    let now = t.now;
+    t.r[0].step(Input::Own { bundle: short, ack_secret: None }, now, &mut TestRng::seeded(4));
+    t.up(11, 0, 1, Way::Alive);
+    t.run(35);
+    t.down(11);
+    let first = t.first.clone();
+    assert_eq!(first.iter().map(|f| f.0).collect::<Vec<_>>(), vec![id]);
+    assert!(first[0].1 > now && first[0].1 <= t.now);
+    t.steps(48, 60 * 60);
+    let now = t.now;
+    t.restart(1, node(params(), 5, now));
+    t.up(12, 0, 1, Way::Alive);
+    t.run(35);
+    t.down(12);
+    assert_eq!(t.gave(12).iter().filter(|g| g.0 == id).count(), 1, "{:?}", t.gave(12));
+    assert_eq!(t.first, first);
+    let mut rng = TestRng::seeded(4);
+    let end = (first[0].1 + 72 * H) / MIN * MIN;
+    t.r[0].step(Input::Tick, end - 1, &mut rng);
+    assert!(t.r[0].holds(&id));
+    t.r[0].step(Input::Tick, end, &mut rng);
+    assert!(!t.r[0].holds(&id) && t.r[0].keeps_for_recipient(&id));
+}
+
+/// After a restart the 72 h go on: the driver gives the bundle with the time of its first
+/// hand-over. Within them it is an own bundle again, with all its copies (as before); past them it is
+/// for its recipient alone from the first moment. A relayed copy of it that the relay store brought
+/// back stays what it is.
+#[test]
+fn a_restart_does_not_begin_an_authors_72_h_again() {
+    let x = long_x(8);
+    let id = *x.bundle_id();
+    let given_ms = T0 + 5 * H;
+    for (hours, held) in [(76, true), (77, false), (10 * 24, false)] {
+        let now = T0 + hours * H;
+        let mut t = Net::new(vec![node(params(), 1, now), node(params(), 5, now), node(params(), TO, now)], now);
+        t.r[0].step(Input::OwnAgain { bundle: x.clone(), ack_secret: Some(SECRET), given_ms }, now, &mut TestRng::seeded(3));
+        assert_eq!((t.r[0].holds(&id), t.r[0].keeps_for_recipient(&id)), (held, !held), "hour {hours}");
+        t.up(11, 0, 1, Way::Alive);
+        t.run(35);
+        assert_eq!(t.gave(11).len(), usize::from(held));
+        assert_eq!(t.listed(11, &id)[0], held);
+        assert!(t.first.is_empty(), "the time is known");
+        t.down(11);
+        t.steps(60, 60);
+        assert!(!t.r[0].holds(&id));
+        t.up(12, 0, 2, Way::Alive);
+        t.run(5);
+        assert_eq!(t.gave(12), vec![(id, Case::D)], "hour {hours}");
+    }
+    // over: the end of the header, as for any own bundle
+    let now = T0 + 30 * 24 * H;
+    let mut r = node(params(), 1, now);
+    r.step(Input::OwnAgain { bundle: x.clone(), ack_secret: None, given_ms }, now, &mut TestRng::seeded(3));
+    let out = r.step(Input::Tick, now, &mut TestRng::seeded(3));
+    assert!(out.iter().any(|o| matches!(o, Output::Event(RouteEvent::Purged { bundle_id }) if *bundle_id == id)));
+
+    // the relay store had a copy that came back from a neighbour
+    let mut r = node(params(), 5, T0 + 70 * H);
+    r.step(Input::OracleBundle { bundle: x.clone() }, T0 + 70 * H, &mut TestRng::seeded(3));
+    let Some(PersistChange::Put { blob, .. }) = r.persist_changes().into_iter().next() else { panic!("written") };
+    for (hours, relayed) in [(71, false), (80, true)] {
+        let now = T0 + hours * H;
+        let mut r = node(params(), 1, now);
+        r.step(Input::Restore { blob: blob.clone(), mailbox: None }, now, &mut TestRng::seeded(3));
+        r.step(Input::OwnAgain { bundle: x.clone(), ack_secret: None, given_ms }, now, &mut TestRng::seeded(3));
+        let s = r.stores();
+        assert_eq!(s.used_relay, if relayed { ITEM_SIZE } else { 0 }, "hour {hours}: held once");
+        assert_eq!(s.used_own, if relayed { 0 } else { ITEM_SIZE });
+        assert_eq!(r.keeps_for_recipient(&id), relayed);
     }
 }

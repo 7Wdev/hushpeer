@@ -74,11 +74,12 @@ pub struct Held {
     pub copies: u8,
     pub store: StoreKind,
     /// When this copy goes, in Unix minutes: the header expiry; for a mailbox copy, arrival + 30 d
-    /// (C3); for a relay copy, `relay_until_min`.
+    /// (C3); for a relay copy, and for an own bundle once given to a stranger, `relay_until_min`.
     pub stored_expiry_min: u32,
     /// A relay copy's time (M5a §5.3): the header expiry, at most arrival + `BUNDLE_MAX_LIFETIME`
     /// (72 h). Set once, at the arrival, so a copy that becomes a hold and a relay copy again is
-    /// not kept longer.
+    /// not kept longer. For an own bundle: the header expiry, at most 72 h after it first went to a
+    /// stranger; then it is kept aside (`Stores::aside`).
     pub relay_until_min: u32,
     pub from: From,
     pub arrival_seq: u64,
@@ -160,6 +161,10 @@ pub enum Admit {
 #[derive(Debug, Default)]
 pub struct Stores {
     pub held: BTreeMap<[u8; 16], Held>,
+    /// M5a §5.3: own bundles more than 72 h after they first went to a stranger. They count as
+    /// gone wherever `held` does (summary, free store, duplicates, acks) and are kept for case D
+    /// alone, until the ack or the header expiry. Charged to the own store.
+    pub aside: BTreeMap<[u8; 16], Held>,
     by_commit: BTreeMap<[u8; 8], BTreeSet<[u8; 16]>>,
     /// The relay store in eviction order, with the own bundles handed on (`Held::handed_on`).
     relay_keys: BTreeSet<(EvictKey, [u8; 16])>,
@@ -195,6 +200,32 @@ impl Stores {
     }
     pub fn ids_with_commit(&self, c: &[u8; 8]) -> Vec<[u8; 16]> {
         self.by_commit.get(c).map(|s| s.iter().copied().collect()).unwrap_or_default()
+    }
+
+    /// Puts an own bundle aside: without a copy, no longer acting as an own one, to its header expiry.
+    pub fn set_aside(&mut self, id: [u8; 16], mut h: Held) {
+        h.copies = 0;
+        h.handed_on = true;
+        h.stored_expiry_min = h.bundle.expiry();
+        self.aside.insert(id, h);
+    }
+
+    /// What this node has of `id` to send: the held copy, else the one kept aside.
+    pub fn kept(&self, id: &[u8; 16]) -> Option<&Held> {
+        self.held.get(id).or_else(|| self.aside.get(id))
+    }
+
+    /// All of them.
+    pub fn kept_all(&self) -> impl Iterator<Item = (&[u8; 16], &Held)> {
+        self.held.iter().chain(self.aside.iter().filter(|(id, _)| !self.held.contains_key(*id)))
+    }
+
+    pub fn aside_with_commit(&self, c: &[u8; 8]) -> Vec<[u8; 16]> {
+        self.aside.iter().filter(|(_, h)| h.commit() == *c).map(|(id, _)| *id).collect()
+    }
+
+    fn own_bytes(&self) -> u64 {
+        self.used_own + self.aside.len() as u64 * ITEM_SIZE
     }
 
     /// The free relay store, in bytes, as this device announces it. M5a: a bundle without a copy
@@ -311,7 +342,13 @@ impl Stores {
         let key = h.key();
         match h.store {
             StoreKind::Own => {
-                while self.used_own + ITEM_SIZE > q.own {
+                while self.own_bytes() + ITEM_SIZE > q.own {
+                    // M5a §5.3: one past its 72 h first, the oldest
+                    if let Some(old) = self.aside.iter().min_by_key(|(_, h)| h.arrival_seq).map(|(id, _)| *id) {
+                        self.aside.remove(&old);
+                        evicted.push(old);
+                        continue;
+                    }
                     // M5a: before, a bundle handed over whole was gone; now it makes room
                     let bare = self.relay_keys.iter().take_while(|(k, _)| !k.has_copies).map(|(_, x)| *x).find(|x| self.held.get(x).is_some_and(|b| b.store == StoreKind::Own));
                     let Some(lid) = bare else { return Admit::Refused("own store full") };
@@ -406,7 +443,7 @@ impl Stores {
 
     /// `used ≤ quota` for every store (check 7), and for an anchor's holds (M4 §6.1, §6.3).
     pub fn within(&self, q: &Quotas) -> bool {
-        self.used_own <= q.own
+        self.own_bytes() <= q.own
             && self.used_relay <= q.relay
             && self.used_mailbox_total <= q.mailbox_total
             && self.used_mailbox.values().all(|&u| u <= q.mailbox_owner)
