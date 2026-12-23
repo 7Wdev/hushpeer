@@ -40,7 +40,12 @@ pub(crate) fn copy32(k: &SecretBytes<32>) -> SecretBytes<32> {
     SecretBytes::from_array(*k.expose_secret())
 }
 fn dik_hash(dik_pub: &[u8]) -> [u8; 16] {
-    let h = hash(dik_pub);
+    hash16(dik_pub)
+}
+
+/// The first 16 bytes of `BLAKE3(b)`.
+fn hash16(b: &[u8]) -> [u8; 16] {
+    let h = hash(b);
     let mut o = [0u8; 16];
     o.copy_from_slice(&h[..16]);
     o
@@ -1324,7 +1329,8 @@ pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes
 
 fn drop_contact(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
     txn(store, |tx, _| {
-        tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
+        drop_contact_sessions(tx, account_id)?;
+        drop_finished_join(tx, account_id)?;
         tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
         drop_waiting_prekeys(tx, &account_id[..])?;
         tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
@@ -1692,6 +1698,75 @@ pub(crate) fn drop_forwards(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Resu
     Ok(())
 }
 
+/// The finished join (`joining` state 4) by an invite of an account that is removed or blocked
+/// goes with it, in the same transaction: the row keeps the inviter's bundle, which names a device
+/// this device would still take setups from, and the sealed link. A join under way (a new invite
+/// opened meanwhile) stays at a removal; a block ends it ([`end_join`]).
+pub(crate) fn drop_finished_join(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    tx.execute("DELETE FROM joining WHERE inviter_account = ?1 AND state = 4", [&account_id[..]])?;
+    Ok(())
+}
+
+/// What a join under way with an account has on its way out, for the driver to drop with it
+/// ([`block`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JoinOut {
+    /// The invite's tag, to which the request's fragments and the first messages go; `None` before
+    /// the request.
+    pub tag: Option<[u8; 8]>,
+    /// The bundles built of its outbox rows.
+    pub bundles: Vec<[u8; 16]>,
+}
+
+/// The outbox rows of a join under way with account `?1`: its request's fragments (kind 2, to the
+/// invite's tag; they name no account) and everything addressed to the inviter.
+const JOIN_ROWS: &str = "(to_account = ?1 OR (kind = 2 AND tag0 = (SELECT tag FROM contact_route WHERE account_id = ?1)))";
+
+/// Every join under way (states 1 to 3), by its inviter, with what it has on its way out. Read
+/// before a step that may block an inviter: the block deletes the rows.
+pub fn joins_under_way(conn: &Connection) -> Result<Vec<([u8; 32], JoinOut)>> {
+    let mut st = conn.prepare("SELECT j.inviter_account, r.tag FROM joining j LEFT JOIN contact_route r ON r.account_id = j.inviter_account WHERE j.state < 4")?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<core::result::Result<Vec<(Vec<u8>, Option<Vec<u8>>)>, _>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (acc, tag) in rows {
+        let acc = arr(&acc, "inviter_account")?;
+        let tag = tag.map(|t| arr(&t, "tag")).transpose()?;
+        let mut st = conn.prepare(&format!("SELECT bundle_id FROM outbox WHERE bundle_id IS NOT NULL AND {JOIN_ROWS}"))?;
+        let ids = st.query_map([&acc[..]], |r| r.get(0))?.collect::<core::result::Result<Vec<Vec<u8>>, _>>()?;
+        let bundles = ids.iter().map(|b| arr(b, "bundle_id")).collect::<Result<_>>()?;
+        out.push((acc, JoinOut { tag, bundles }));
+    }
+    Ok(out)
+}
+
+/// A block ends a join under way by an invite of the account (orch's ruling, 2026-12-23), in the
+/// block's own transaction: its row, the outbox rows of its request and to the inviter, the first
+/// messages waiting (M4 §15.21) and the route to the invite's tag. Joining later takes a new invite.
+pub(crate) fn end_join(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    if tx.execute("DELETE FROM joining WHERE inviter_account = ?1 AND state < 4", [&account_id[..]])? == 0 {
+        return Ok(());
+    }
+    tx.execute(&format!("DELETE FROM outbox WHERE {JOIN_ROWS}"), [&account_id[..]])?;
+    tx.execute("DELETE FROM join_queue WHERE inviter_account = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM contact_route WHERE account_id = ?1", [&account_id[..]])?;
+    Ok(())
+}
+
+/// The `setup_id` (M1b §3.6) of the session that the request of a join under way with
+/// `account_id` made: the inviter answers in it, so a contact's removal leaves it.
+pub fn join_setup_id(conn: &Connection, account_id: &[u8; 32]) -> Result<Option<[u8; 16]>> {
+    let setup: Option<Vec<u8>> =
+        conn.query_row("SELECT setup FROM joining WHERE inviter_account = ?1 AND state IN (2, 3) AND setup IS NOT NULL", [&account_id[..]], |r| r.get(0)).optional()?;
+    Ok(setup.map(|s| hash16(&s)))
+}
+
+/// Deletes the sessions with a removed contact, but not that of a join under way.
+pub(crate) fn drop_contact_sessions(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    let keep = join_setup_id(tx, account_id)?;
+    tx.execute("DELETE FROM session WHERE peer_account_id = ?1 AND setup_id IS NOT ?2", params![&account_id[..], keep.as_ref().map(|k| &k[..])])?;
+    Ok(())
+}
+
 /// Blocks an account (M1a §8.5).
 pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
     txn(store, |tx, _| block_rows(tx, account_id, source, now_ms))?;
@@ -1711,6 +1786,8 @@ pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8
     // a blocked account is no mailbox: its slot is freed and it is never asked again (§5.2)
     tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
     drop_forwards(tx, account_id)?;
+    drop_finished_join(tx, account_id)?;
+    end_join(tx, account_id)?;
     tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
     Ok(())
 }

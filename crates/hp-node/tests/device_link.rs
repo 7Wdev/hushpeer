@@ -161,7 +161,6 @@ fn a_new_device_joins_by_code_with_history() {
 /// helper's set-up hold in `hp-session` (N's set-up can reach Bob before the manifest listing N,
 /// and is refused there as `UnknownInitiator`). Enabled when both land (orch, 2026-12-17).
 #[test]
-#[ignore = "needs 6b rule A and the set-up hold"]
 fn l1_the_contacts_next_message_reaches_the_new_device() {
     join(true, 47311, 41);
 }
