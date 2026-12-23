@@ -113,6 +113,10 @@ pub enum CrashAt {
     BeforeRelayCommit(u32),
     /// On the n-th `BundlesBuilt` input, before it is applied (rows stay with no bundle).
     BeforeBuilt(u32),
+    /// M5a step 6d: before the n-th main commit whose step sends an own address key set: the
+    /// transaction that made the set (a rotation's, a revocation's, a mailbox update's) is durable,
+    /// the rows of its sends are not.
+    BeforeSetCommit(u32),
 }
 
 impl Config {
@@ -666,7 +670,7 @@ pub(crate) struct Engine {
     foreground: bool,
     live: Option<Live>,
     /// Crash-point counters (main commits, relay commits, BundlesBuilt) and the stop flag.
-    crash_n: [u32; 3],
+    crash_n: [u32; 4],
     crashed: bool,
     /// Engine time spent in iterations, µs (benchmarks).
     busy_us: u64,
@@ -780,11 +784,11 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 3], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 4], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO }
     }
 
-    /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt) and
-    /// says whether the test asked to die here. Always false without `crash-points`.
+    /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt, 3 before
+    /// the main commit of an own set's sends) and says whether the test asked to die here. Always false without `crash-points`.
     fn crash_here(&mut self, kind: usize) -> bool {
         self.crash_n[kind] += 1;
         #[cfg(feature = "crash-points")]
@@ -794,6 +798,7 @@ impl Engine {
                 Some(CrashAt::MainCommit(k)) => kind == 0 && n == k,
                 Some(CrashAt::BeforeRelayCommit(k)) => kind == 1 && n == k,
                 Some(CrashAt::BeforeBuilt(k)) => kind == 2 && n == k,
+                Some(CrashAt::BeforeSetCommit(k)) => kind == 3 && n == k,
                 None => false,
             };
             if hit {
@@ -2289,6 +2294,9 @@ impl Engine {
             if let Some(live) = self.live.as_mut() {
                 live.flush_frames(self.links.as_ref(), now);
             }
+            return;
+        }
+        if self.live.as_ref().is_some_and(|l| l.queued_aks.is_some()) && self.crash_here(3) {
             return;
         }
         let Some(live) = self.live.as_mut() else { return };
@@ -8498,6 +8506,70 @@ mod revoke_step_tests {
         assert!(tick_at_b(&mut w, &mut eng, now3).is_empty(), "nothing more after another start");
         assert_eq!(key_ops(&eng.live.as_ref().unwrap().store, &c_id), ops, "no op made again");
         end(w, eng, rt);
+    }
+
+    /// The crash points around a new set's step: a revocation's (right after the commit of its
+    /// manifest, and right before the commit of its set step) and an ordinary rotation's (right
+    /// before the commit of its rows). The next start sends the set and the ask with the new
+    /// mailbox key, once, and makes the kind 7 and kind 15 ops, once; the manifest's rows were
+    /// committed before all of it, or, for the rotation, there is none.
+    #[cfg(feature = "crash-points")]
+    #[test]
+    fn a_crash_around_the_set_step_loses_no_set_ask_or_op() {
+        use super::CrashAt;
+        for (i, point) in ["after the manifest", "before the set step's commit", "a rotation"].into_iter().enumerate() {
+            let seed = 150 + 5 * i as u64;
+            let now = T0 + 60_000;
+            let mut w = world(&format!("rv-ask-crash-{i}"), seed);
+            let (own, n_id) = (w.o.e.account_id, w.o.n.device.device_id);
+            let c_id = mailbox_and_third_device(&mut w);
+            if i == 2 {
+                w.o.store_e.conn().execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = ?1 WHERE id = 1", [now as i64]).unwrap();
+            }
+            let vault = std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1)));
+            let (mut eng, rt, mut mer, mut evr) = start(&w.o.dirs[0], Box::new(vault), now, seed + 1);
+            if i < 2 {
+                eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
+                eng.commit_and_release();
+                if i == 0 {
+                    eng.cfg.crash = Some(CrashAt::MainCommit(eng.crash_n[0] + 1));
+                }
+                assert!(run_until(&mut eng, &mut mer, &mut evr, 900, |e| matches!(e, Event::DeviceRevoked { .. })), "revoked");
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while i == 0 && !eng.crashed && Instant::now() < deadline {
+                    let _ = run_until(&mut eng, &mut mer, &mut evr, 1, |_| false);
+                }
+            }
+            if i > 0 {
+                know_b(&mut eng);
+                assert_eq!(eng.crash_n[3], 0, "{point}: no set was sent before");
+                eng.cfg.crash = Some(CrashAt::BeforeSetCommit(1));
+                eng.tick(now);
+                eng.commit_and_release();
+            }
+            assert!(eng.crashed, "{point}: stopped at the point");
+            let rows = outbox(&eng.live.as_ref().unwrap().store);
+            let (got, to_n) = at_b(&rows, &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+            assert_eq!(got.iter().map(|(c, _)| *c).collect::<Vec<_>>(), if i < 2 { vec![ctype::MANIFEST] } else { vec![] }, "{point}: committed before it");
+            assert_eq!(to_n, 0, "{point}: N gets nothing");
+            let vault = kill(eng);
+            drop(rt);
+            let now2 = now + 60_000;
+            let (mut eng, rt, _mer, _evr) = start(&w.o.dirs[0], vault, now2, seed + 2);
+            let key = set_then_ask(&tick_at_b(&mut w, &mut eng, now2));
+            let ops = ops_with(&eng.live.as_ref().unwrap().store, &c_id, &key);
+            assert_eq!(account::set_owed(&eng.live.as_ref().unwrap().store).unwrap(), account::SetOwed::default(), "{point}: nothing owed any more");
+            // and nothing again at the next check, or after another start
+            know_b(&mut eng);
+            assert!(tick_at_b(&mut w, &mut eng, now2 + 60_000).is_empty(), "{point}: once");
+            let vault = kill(eng);
+            drop(rt);
+            let now3 = now2 + 120_000;
+            let (mut eng, rt, _mer, _evr) = start(&w.o.dirs[0], vault, now3, seed + 3);
+            assert!(tick_at_b(&mut w, &mut eng, now3).is_empty(), "{point}: nothing after another start");
+            assert_eq!(key_ops(&eng.live.as_ref().unwrap().store, &c_id), ops, "{point}: no op made again");
+            end(w, eng, rt);
+        }
     }
 
     /// Bug B without a stop: the commit of the set step fails once. The next minute's check sends

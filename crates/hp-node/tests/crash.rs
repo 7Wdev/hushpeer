@@ -3,6 +3,9 @@
 //! 20 messages A → C, stops one node dead at one persist point (as a kill would), restarts it, and
 //! checks that C holds every message exactly once and in send order, and A each own message once.
 //!
+//! M5a step 6d: C is also A's mailbox; A is stopped between a rotation's commit and the commit of
+//! its sends, and after the restart A, its address key set at C and C's duty name the same keys.
+//!
 //! Run: `cargo test -p hp-node --release --features crash-points --test crash -- --nocapture`
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -17,6 +20,9 @@ use hp_platform::{DefaultLanInterfaces, FixedAuth, PassphraseVault};
 
 const N: usize = 20;
 const PORTS: [u16; 3] = [47201, 47202, 47203];
+const PASS: &str = "crash test passphrase";
+/// One test at a time: they share the ports and the directories.
+static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Node {
     tx: CommandSender,
@@ -74,7 +80,7 @@ fn node(dir: &Path, i: usize, crash: Option<CrashAt>) -> Node {
     cfg.crash = crash;
     let plat = Platform {
         vault: Box::new(PassphraseVault),
-        auth: Box::new(FixedAuth::new("crash test passphrase")),
+        auth: Box::new(FixedAuth::new(PASS)),
         power: Arc::new(SimulatedPower::full()),
         lan_interfaces: Box::new(DefaultLanInterfaces),
         clock: Arc::new(SystemClock),
@@ -186,6 +192,7 @@ fn case(k: usize, who: usize, at: CrashAt, ca: ConvId, cc: ConvId) -> (String, b
 
 #[test]
 fn crash_points_through_the_engine() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
     let (ca, cc) = setup();
     let mut cases: Vec<(usize, CrashAt)> = Vec::new();
     for k in 1..=4 {
@@ -209,4 +216,69 @@ fn crash_points_through_the_engine() {
     }
     let _ = std::fs::remove_dir_all(base());
     assert!(all, "a crash case failed (see the lines above)");
+}
+
+fn open(dir: &Path) -> hp_store::Store {
+    hp_store::Store::open(dir, &mut PassphraseVault, &mut FixedAuth::new(PASS)).expect("the store opens")
+}
+
+/// The mailbox keys of A's rows, in slot order.
+fn own_keys(a: &hp_store::Store) -> Vec<[u8; 32]> {
+    hp_identity::account::mailbox_asks_now(a).unwrap().iter().map(|(_, k)| *k.key.expose_secret()).collect()
+}
+
+/// The keys under which C serves (its only contact is A).
+fn duty_keys(c: &hp_store::Store) -> Vec<[u8; 32]> {
+    hp_identity::mailbox_store::duties(c).unwrap().iter().filter(|d| d.serving).map(|d| *d.key.expose_secret()).collect()
+}
+
+/// M5a step 6d (`CrashAt::BeforeSetCommit`): A's keys rotate, and A dies after the rotation's own
+/// transaction and before the commit that sends its set and asks. The restart sends both: C holds
+/// A's new set, and serves A under the mailbox key that the set names.
+#[test]
+fn a_crash_between_a_rotation_and_its_sends_leaves_the_mailbox_with_the_new_key() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = setup();
+    let dirs: Vec<PathBuf> = (0..3).map(|i| base().join(format!("snap{i}"))).collect();
+    let run = |crash: Option<CrashAt>| -> Vec<Node> { (0..3).map(|i| node(&dirs[i], i, if i == 0 { crash } else { None })).collect() };
+    // C becomes A's mailbox: the choice is due at once instead of a day after A's first start
+    let mut before = Vec::new();
+    for _ in 0..4 {
+        open(&dirs[0]).conn().execute("DELETE FROM settings WHERE key = 'mailbox_choice_ms'", []).unwrap();
+        let n = run(None);
+        std::thread::sleep(Duration::from_secs(20));
+        n.into_iter().for_each(Node::stop);
+        before = own_keys(&open(&dirs[0]));
+        if !before.is_empty() && duty_keys(&open(&dirs[2])) == before {
+            break;
+        }
+    }
+    assert_eq!(before.len(), 1, "control: C is A's mailbox");
+    assert_eq!(duty_keys(&open(&dirs[2])), before, "control: C serves A");
+    open(&dirs[0]).conn().execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = 1 WHERE id = 1", []).unwrap();
+
+    let mut n = run(Some(CrashAt::BeforeSetCommit(1)));
+    n[0].must(60, "the crash point", |e| matches!(e, Event::Error { detail, .. } if detail.starts_with("crash point")).then_some(()));
+    drop(n.remove(0));
+    std::thread::sleep(Duration::from_secs(1));
+    {
+        let a = open(&dirs[0]);
+        assert_ne!(own_keys(&a), before, "the rotation is durable");
+        assert_ne!(hp_identity::account::set_owed(&a).unwrap(), hp_identity::account::SetOwed::default(), "and its asks are owed");
+    }
+    n.insert(0, node(&dirs[0], 0, None));
+    std::thread::sleep(Duration::from_secs(30));
+    n.into_iter().for_each(Node::stop);
+
+    let (a, c) = (open(&dirs[0]), open(&dirs[2]));
+    let id: Vec<u8> = c.conn().query_row("SELECT account_id FROM contact", [], |r| r.get(0)).unwrap();
+    let id: [u8; 32] = id.try_into().unwrap();
+    let own = hp_identity::account::current_aks(&a, &id).unwrap().expect("A's own set");
+    let at_c = hp_identity::account::current_aks(&c, &id).unwrap().expect("A's set at C");
+    assert_eq!(at_c.aks_version, own.aks_version, "C has the new set");
+    let named: Vec<[u8; 32]> = own.mbox_keys.iter().map(|k| *k.expose_secret()).collect();
+    assert_eq!(own_keys(&a), named, "the set names the new key");
+    assert_eq!(duty_keys(&c), named, "and C serves A under it");
+    assert_eq!(hp_identity::account::set_owed(&a).unwrap().mailbox_asks, None, "the asks are sent");
+    let _ = std::fs::remove_dir_all(base());
 }
