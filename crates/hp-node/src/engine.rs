@@ -5052,11 +5052,15 @@ mod binding_step_tests {
         assert_eq!(kinds, vec![0, 1], "the two ends of a link offer different values");
     }
 
+    /// The world, E's engine with its runtime and inputs, contact C with its two devices, and the
+    /// manifest that drops the second.
+    type TwoDevices = (World, Engine, tokio::runtime::Runtime, Inputs, [u8; 32], [[u8; 16]; 2], Vec<u8>);
+
     /// A final contact C with two devices, as E stores it, their manifest without the second one,
     /// and E's started engine with a bound link to each: 7 to the first, 8 to the second. A link
     /// of the second was lost (9), and C got E's value of link 10. Of three rows sent without
     /// postage one is a chunk for both devices, and one for each device alone.
-    fn two_devices(name: &str, seed: u64) -> (World, Engine, tokio::runtime::Runtime, Inputs, [u8; 32], [[u8; 16]; 2], Vec<u8>) {
+    fn two_devices(name: &str, seed: u64) -> TwoDevices {
         let mut w = world(name, seed);
         let mut rng = TestRng::seeded(seed + 1);
         let keys = AccountKeys::derive(&SecretBytes::from_array([0xC; 32]));

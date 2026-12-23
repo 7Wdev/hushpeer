@@ -730,6 +730,7 @@ pub enum Content {
     Prekey(Vec<u8>),
     AddressKeySet(Vec<u8>),
     StaleVersion(u64),
+    /// `answer`: kind 1, from the end that accepted the link.
     LinkBinding { answer: bool, value: [u8; 16] },
     Typing(bool),
     TextPreview { text: String, url: String, title: String, description: String },
