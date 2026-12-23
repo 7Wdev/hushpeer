@@ -461,7 +461,9 @@ impl Device {
             s.spqr.skipped.retain(|_, (_, t)| alive(*t, life));
             let (re, se) = (s.spqr.receiving_epoch, s.spqr.sending_epoch);
             for (e, c) in s.spqr.chains.iter_mut() {
-                if *e != re
+                // only an unsealed chain (§5.9), one of an epoch before the receiving one. A
+                // later one has no message yet, and the peer's next one may need it
+                if *e < re
                     && *e != se
                     && let Some(r) = &c.recv
                     && !alive(r.last_used_ms, life)
