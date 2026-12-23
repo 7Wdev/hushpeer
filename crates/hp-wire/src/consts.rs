@@ -333,6 +333,9 @@ pub const REFUSED_MAX: u32 = 60;
 pub const REFUSED_BATCH: Duration = Duration::from_millis(200);
 /// Bundle ids in a summary vector (M2 §3.6).
 pub const SUMMARY_MAX: u32 = 2_000;
+/// On a new link, how long a bundle that was there before the link waits for the peer's first summary
+/// (ALGORITHMS §4.4). An implementation constant, not HLD §17.
+pub const FIRST_SUMMARY_WAIT: Duration = secs(2);
 /// How long a released bundle_id stays listed in the summary vector, seconds (M2 scale answer G1).
 pub const SUMMARY_RELEASED_S: u64 = 6 * 3600;
 /// Bloom filters of ack offers and summary vectors (M2 §3.6).

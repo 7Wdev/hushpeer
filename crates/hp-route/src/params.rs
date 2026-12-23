@@ -123,6 +123,9 @@ pub struct RouteParams {
     /// the peer's next summary, so after F too nearly every hand-over left a copy at both ends, and
     /// A1 at 30 % online was over its limit of traffic (M4-net §14.1).
     pub(crate) m5_copy_back: CopyBack,
+    /// M5a (orch, issue #1): on a new link, contact step 4 keeps what was there before the link until
+    /// the peer's first summary has come, at most `FIRST_SUMMARY_WAIT`.
+    pub(crate) m5_first_summary: bool,
     /// M4 (C2): a paused node announces `store_free_kib` = 0 in `Hello`; toward a peer at 0,
     /// senders skip L, G, R and F (D and D′ stay).
     pub(crate) m4_announce_full: bool,
@@ -201,6 +204,7 @@ impl RouteParams {
             m5_pull_paced: true,
             m5_stays: true,
             m5_copy_back: CopyBack::L,
+            m5_first_summary: true,
             m3_f: true,
             // (h) off for M3 (orchestrator): on LAN links it broke relaying through a node that had
             // been paused (two_nodes::a_paused_relay_carries_only_its_own_traffic). M4 item.
@@ -263,6 +267,13 @@ impl RouteParams {
     pub fn with_stays(mut self, on: bool, copy_back: CopyBack) -> Self {
         self.m5_stays = on;
         self.m5_copy_back = copy_back;
+        self
+    }
+    /// Simulator only: contact step 4 does not wait for the peer's first summary (before/after
+    /// comparison).
+    #[cfg(feature = "sim")]
+    pub fn with_first_summary(mut self, on: bool) -> Self {
+        self.m5_first_summary = on;
         self
     }
     /// Simulator only: pulls not limited by the peer's token bucket (before/after comparison).
@@ -411,6 +422,7 @@ mod tests {
         assert!(p.m4_refusal_signal, "M4 §7.1 refusal signal on");
         assert!(p.m4_unsent_skips_summary, "M4: unsent own bundles skip the summary Bloom test");
         assert!(p.m4c_late_own_first, "M4c decision 5: a late own bundle goes ahead of the plan's spray copies");
+        assert!(p.m5_first_summary, "M5a: a new link waits for the peer's first summary");
         assert!(p.m4_step4_reads_summary, "M4: contact step 4 skips what the peer's summary lists");
         assert_eq!(p.m4_summary_race_ms, 2_000, "M4 §15.33: a bundle sent within 2 s of a summary that misses it keeps its mark");
         assert!(p.m4_deferred_delete, "M4: deferred delete of handed-over copies");

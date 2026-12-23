@@ -91,8 +91,9 @@ pub struct Held {
     /// E2: received from a radio neighbour while this device is online; terminal on radio
     /// (oracle exchange and case D to its own recipient only).
     pub via_gateway: bool,
-    /// M4: an own bundle not yet sent on any link (since it was handed to the router). No peer
-    /// can hold it, so a summary Bloom hit for it is a false positive.
+    /// M4: not yet sent on any link since this router has it. No peer can hold such an own
+    /// bundle, so a summary Bloom hit for it is a false positive; for another's bundle (M5a) it is
+    /// one unless the peer got it elsewhere. False after a restart, but for an own bundle.
     pub unsent: bool,
     /// M5a: an own bundle whose last copies went over by L or F. From then on nothing tells it
     /// from a relayed one (`acts_own`): it is decided, queued, listed and evicted as one, though it

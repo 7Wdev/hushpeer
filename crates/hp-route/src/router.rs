@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use hp_crypto::{hash, postage_bits, tag, SecretBytes, TagKind};
 use hp_wire::route::{split, Bloom, Hello, Reassembly, RouteMsg, RoutePart};
 use hp_wire::{Bundle, BundleKind, Frame, FrameSize};
-use hp_wire::consts::{REFUSED_BATCH, REFUSED_MAX};
+use hp_wire::consts::{FIRST_SUMMARY_WAIT, REFUSED_BATCH, REFUSED_MAX};
 use rand_core::CryptoRng;
 
 use crate::filter::{bloom_build, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
@@ -222,6 +222,11 @@ struct Link {
     seq: u16,
     reasm: Reassembly,
     d_queue: VecDeque<[u8; 16]>,
+    /// When the link came up.
+    up_ms: u64,
+    /// M5a: what contact step 4 has for the peer that was there before the link, until the peer's
+    /// first summary has come or `FIRST_SUMMARY_WAIT` is over (`first_waits`, `end_first_wait`).
+    first_wait: VecDeque<[u8; 16]>,
     own_q: VecDeque<([u8; 16], Case)>,
     oth_q: VecDeque<([u8; 16], Case)>,
     /// M4c decision 5: the own case-R bundles of this link's last plan (spray copies). An own
@@ -359,6 +364,9 @@ pub struct Router {
     /// M4 §15.15: own bundles without postage → the bound links they may go out on (case D);
     /// more than one for a content chunk to an account tag (M5a, one per device of the account).
     direct: HashMap<[u8; 16], BTreeSet<LinkId>>,
+    /// M5a: how long a bundle has waited for the first summary of links that ended before it came, so
+    /// that links which keep ending early do not hold it for ever.
+    waited: BTreeMap<[u8; 16], u64>,
     /// M4 §15.15: see `Input::SetBoundLinks`.
     bound: BTreeSet<LinkId>,
     /// M4 §15.15: bundles for this device without postage that arrived on a link not (yet) bound:
@@ -428,6 +436,7 @@ impl Router {
             released: BTreeMap::new(),
             handed: Vec::new(),
             direct: HashMap::new(),
+            waited: BTreeMap::new(),
             bound: BTreeSet::new(),
             parked: Vec::new(),
             unstamped: BTreeSet::new(),
@@ -646,7 +655,7 @@ impl Router {
 
     /// Queued transfers on a link: (contact-step-4 D queue, own plan, others' plan). Diagnostics.
     pub fn queued(&self, link: LinkId) -> (usize, usize, usize) {
-        self.links.get(&link).map(|k| (k.d_queue.len(), k.own_q.len(), k.oth_q.len())).unwrap_or_default()
+        self.links.get(&link).map(|k| (k.d_queue.len() + k.first_wait.len(), k.own_q.len(), k.oth_q.len())).unwrap_or_default()
     }
 
     /// How many held bundles have a sending case on `link` now, and how many own ones are held.
@@ -996,7 +1005,7 @@ impl Router {
             }
             Input::LinkDown { link } => {
                 self.link_client.remove(&link);
-                self.links.remove(&link);
+                self.drop_link(link, now_ms);
                 self.plan_needed.remove(&link);
                 self.bound.remove(&link);
                 self.parked.retain(|(l, _, _)| *l != link);
@@ -1167,6 +1176,10 @@ impl Router {
             let held = &self.stores.held;
             self.direct.retain(|id, _| held.contains_key(id));
         }
+        if !self.waited.is_empty() {
+            let stores = &self.stores;
+            self.waited.retain(|id, _| stores.kept(id).is_some());
+        }
         // M4 §7.1: pending refusals, at most every REFUSED_BATCH per link
         let batch = REFUSED_BATCH.as_millis() as u64;
         let due: Vec<LinkId> = self.links.iter().filter(|(_, k)| !k.refused_out.is_empty() && now_ms >= k.refused_sent_ms + batch).map(|(l, _)| *l).collect();
@@ -1306,6 +1319,8 @@ impl Router {
             seq: 0,
             reasm: Reassembly::default(),
             d_queue: VecDeque::new(),
+            up_ms: now_ms,
+            first_wait: VecDeque::new(),
             own_q: VecDeque::new(),
             planned_r: BTreeSet::new(),
             oth_q: VecDeque::new(),
@@ -1511,7 +1526,7 @@ impl Router {
                     _ => {
                         // M4 §15.16: reported, so that the link is closed; before, the router
                         // forgot it silently and the node kept a link nothing was sent on
-                        if self.links.remove(&link).is_some() {
+                        if self.drop_link(link, now_ms) {
                             out.push(Output::Event(RouteEvent::LinkFailed { link }));
                         }
                         return;
@@ -1533,12 +1548,16 @@ impl Router {
                 self.handed = keep;
                 self.restore_handed(back, out);
                 // M4 §7.1: re-offer exactly these once the pacer has tokens
+                let mut sent = Vec::new();
                 if let Some(k) = self.links.get_mut(&link) {
-                    for id in &ids {
-                        k.sent_since.remove(id);
-                    }
+                    sent.extend(ids.iter().copied().filter(|id| k.sent_since.remove(id).is_some()));
                 }
-                self.requeue(link, ids);
+                // M5a: before the peer's first summary too, for the peer says it lacks them
+                if self.p.m5_first_summary && self.links.get(&link).is_some_and(|k| k.peer.summary.is_none()) {
+                    self.queue_first(link, &sent, true);
+                } else {
+                    self.requeue(link, ids);
+                }
             }
             RouteMsg::Hello(h) => {
                 if let Some(k) = self.links.get_mut(&link) {
@@ -1564,8 +1583,11 @@ impl Router {
                     }
                 }
                 d.sort();
+                let ids = d.into_iter().map(|(_, _, id)| id);
+                let (wait, go): (VecDeque<[u8; 16]>, VecDeque<[u8; 16]>) = ids.partition(|id| self.first_waits(link, id));
                 if let Some(k) = self.links.get_mut(&link) {
-                    k.d_queue = d.into_iter().map(|(_, _, id)| id).collect();
+                    k.d_queue = go;
+                    k.first_wait = wait;
                 }
                 self.queue_summary(link, now_ms);
             }
@@ -1873,6 +1895,7 @@ impl Router {
                     continue;
                 }
                 w.copies = h.give;
+                w.unsent = false;
                 // M4 §6.1: where it belongs now (its tag may have become served, or no longer be)
                 if matches!(w.store, StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_)) && !self.cloaked.contains(&h.id) {
                     w.place(self.anchor_kind(&w.bundle).unwrap_or(StoreKind::Relay));
@@ -1892,6 +1915,9 @@ impl Router {
     }
 
     fn requeue(&mut self, link: LinkId, ids: Vec<[u8; 16]>) {
+        if self.p.m5_first_summary && self.links.get(&link).is_some_and(|k| k.peer.summary.is_none()) {
+            return self.queue_first(link, &ids, false);
+        }
         for id in ids {
             let why = self.stores.kept(&id).map(|h| (self.decide_why(&id, h, link, false), h.acts_own()));
             if let Some((Err(true), _)) = why
@@ -1921,10 +1947,76 @@ impl Router {
         }
     }
 
+    /// M5a: whether `id` still waits for `link`'s first summary. A bundle that was there before the
+    /// link may have gone to this peer on an earlier one (after a rotation or a crossing dial, link
+    /// identities do not show that it is the same device); sent again, it costs airtime and the
+    /// peer's tokens, which the bundles it lacks then wait for. So it waits for the summary, at most
+    /// `FIRST_SUMMARY_WAIT` of link time, counted over the links that ended early. One that became
+    /// sendable since the link came up goes at once: it cannot have gone to the peer before.
+    ///
+    /// Only the bundle's age and the link's decide, the same for an own and a relayed one, and never
+    /// whether it was sent before: a peer that keeps its summary back learns no more than a
+    /// peer that sends one, which bundles came while the link was up.
+    fn first_waits(&self, link: LinkId, id: &[u8; 16]) -> bool {
+        let Some(k) = self.links.get(&link) else { return false };
+        self.p.m5_first_summary
+            && k.peer.summary.is_none()
+            && self.stores.kept(id).is_some_and(|h| h.eligible_at_ms < k.up_ms)
+            && self.now_ms.saturating_sub(k.up_ms) + self.waited.get(id).copied().unwrap_or(0) < FIRST_SUMMARY_WAIT.as_millis() as u64
+    }
+
+    /// Before the peer's first summary: puts those of `ids` that go by contact step 4 (D, D′) in its
+    /// queue, or with the ones that wait. The other cases come with the plan. `lacks`: the peer
+    /// said that it does not have them (`Refused`).
+    fn queue_first(&mut self, link: LinkId, ids: &[[u8; 16]], lacks: bool) {
+        for id in ids {
+            if self.stores.kept(id).and_then(|h| self.decide(id, h, link, true)).is_none() {
+                continue;
+            }
+            let wait = !lacks && self.first_waits(link, id);
+            if let Some(k) = self.links.get_mut(&link)
+                && !k.d_queue.contains(id)
+                && !k.first_wait.contains(id)
+            {
+                if wait { k.first_wait.push_back(*id) } else { k.d_queue.push_back(*id) }
+            }
+        }
+    }
+
+    /// Moves what need not wait any longer to the contact-step-4 queue, ahead of what is there. Every
+    /// pull asks, and the driver pulls after every tick, so no timer is needed.
+    fn end_first_wait(&mut self, link: LinkId) {
+        let Some(k) = self.links.get_mut(&link).filter(|k| !k.first_wait.is_empty()) else { return };
+        let all = std::mem::take(&mut k.first_wait);
+        let (wait, mut go): (VecDeque<[u8; 16]>, VecDeque<[u8; 16]>) = all.into_iter().partition(|id| self.first_waits(link, id));
+        if let Some(k) = self.links.get_mut(&link) {
+            go.append(&mut k.d_queue);
+            k.d_queue = go;
+            k.first_wait = wait;
+        }
+    }
+
+    /// Forgets `link`; whether it was known. What still waited for its first summary has used up
+    /// that much of its wait.
+    fn drop_link(&mut self, link: LinkId, now_ms: u64) -> bool {
+        let Some(k) = self.links.remove(&link) else { return false };
+        if k.peer.summary.is_none() {
+            for id in k.first_wait {
+                *self.waited.entry(id).or_default() += now_ms.saturating_sub(k.up_ms);
+            }
+        }
+        true
+    }
+
     /// (b), (f): decides `id` alone on every link that has a plan and appends it to that link's
     /// own or others queue, so it goes out without waiting for the next re-evaluation.
     fn queue_now(&mut self, id: [u8; 16], own: bool) {
-        let links: Vec<LinkId> = self.links.iter().filter(|(_, k)| k.peer.summary.is_some()).map(|(l, _)| *l).collect();
+        let (links, first): (Vec<LinkId>, Vec<LinkId>) = self.links.keys().partition(|l| self.links.get(l).is_some_and(|k| k.peer.summary.is_some()));
+        if self.p.m5_first_summary {
+            for l in first {
+                self.queue_first(l, &[id], false);
+            }
+        }
         for l in links {
             let why = self.stores.kept(&id).map(|h| self.decide_why(&id, h, l, false));
             if why == Some(Err(true))
@@ -2033,7 +2125,7 @@ impl Router {
         // carried by any relay at most 72 h, whatever the header says; a hold, a mailbox's copy and
         // what goes to the session set their own time below
         let relay_until_min = self.relay_until(&b, now_ms);
-        let mut h = Held { copies: b.copies(), store: StoreKind::Relay, stored_expiry_min: relay_until_min, relay_until_min, from, arrival_seq: seq, eligible_at_ms: now_ms + delay, uplinked: false, postage_bits: pb as u8, handed: BTreeSet::new(), via_gateway: listed && mine.is_none(), unsent: false, handed_on: false, bundle: b };
+        let mut h = Held { copies: b.copies(), store: StoreKind::Relay, stored_expiry_min: relay_until_min, relay_until_min, from, arrival_seq: seq, eligible_at_ms: now_ms + delay, uplinked: false, postage_bits: pb as u8, handed: BTreeSet::new(), via_gateway: listed && mine.is_none(), unsent: true, handed_on: false, bundle: b };
         match mine {
             Some(Mine::OwnDevice) | Some(Mine::OwnAccount) => {
                 // C3: to the session whatever the header expiry; stored only if it fails
@@ -2134,7 +2226,7 @@ impl Router {
         let in_summary = in_summary && !(h.acts_own() && h.eligible_at_ms > k.peer.summary_ms);
         // M4: an own bundle never sent on any link cannot be in any peer's summary (the M3 rule
         // above misses a summary that arrives in the same engine iteration: equal times)
-        let in_summary = in_summary && !(self.p.m4_unsent_skips_summary && h.unsent);
+        let in_summary = in_summary && !(self.p.m4_unsent_skips_summary && h.unsent && h.acts_own());
         // (d') the same for a foreign bundle that arrived after the summary: its eligible time is
         // its arrival plus at most the mix delay, so this bound proves arrival after the summary
         // (at most one duplicate send if the peer had it by another path)
@@ -2157,6 +2249,10 @@ impl Router {
         // At most one duplicate, as (d'). Carried and sprayed bundles keep the bound (no extra
         // duplicates among carriers).
         let in_summary = in_summary && !(self.p.m3_dprime && !h.acts_own() && for_peer && h.eligible_at_ms > k.peer.summary_ms);
+        // M5a: and one this router has never sent on any link, own or not (D and D′ only). Before
+        // `first_waits`, contact step 4 sent it ahead of the summary; now that it comes after it, a
+        // false positive must not hold it for 30 s. At most one duplicate, as before
+        let in_summary = in_summary && !(self.p.m5_first_summary && h.unsent && (for_peer || d_only));
         // M4 §15.21: an anchor's hold not yet sent on this link is not held back by the summary
         // (see `anchor_sent`); at most one duplicate, which the client refuses
         let in_summary = in_summary && !(matches!(h.store, StoreKind::Anchor(_) | StoreKind::Reserved(_)) && for_peer && !k.anchor_sent.contains(id));
@@ -2393,6 +2489,7 @@ impl Router {
         if self.plan_needed.remove(&link) {
             self.build_plan(link, rng);
         }
+        self.end_first_wait(link);
         let mut sent = 0;
         // M4 §6.1: anchor holds that wait for the peer's tokens, with the queue each came from
         // (0: contact step 4, 1: own, 2: others), put back in order when this pull ends
@@ -2513,6 +2610,7 @@ impl Router {
                 k.anchor_sent.insert(*id);
             }
         }
+        self.waited.remove(id);
         self.links.get(&link)?;
         let mut b = h.bundle.clone();
         let copies = h.copies;
