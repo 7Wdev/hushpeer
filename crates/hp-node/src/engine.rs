@@ -6812,7 +6812,8 @@ mod publish_tests {
         let to_b = o.dev_e.send_content(&B, &obj(ctype::MANIFEST, p.manifest.clone()), T0, &mut o.rng).unwrap();
         assert!(targets(&to_b).contains(&(B, BD)));
         let to_own = o.dev_e.send_content(&own, &obj(ctype::MANIFEST, p.manifest.clone()), T0, &mut o.rng).unwrap();
-        assert_eq!(targets(&to_own), vec![(own, o.n.device.device_id)], "the own other device only, never this one");
+        // its chunks carry its name too
+        assert!(!targets(&to_own).is_empty() && targets(&to_own).iter().all(|t| *t == (own, o.n.device.device_id)), "the own other device only, never this one");
         let mut applied = 0;
         for ev in o.deliver_n(&to_own, T0) {
             assert!(!matches!(ev, SEv::Msg { .. }), "nothing enters a graph");
@@ -7176,7 +7177,7 @@ mod revoke_tests {
         let to_own = o.dev_e.send_content(&own, &obj(ctype::MANIFEST, p.manifest.clone()), now, &mut o.rng).unwrap();
         let set_b = o.dev_e.send_content(&B, &obj(ctype::ADDRESS_KEY_SET, set.encode().unwrap().to_vec()), now, &mut o.rng).unwrap();
         assert!(targets(&to_b).contains(&(B, BD)) && targets(&set_b).contains(&(B, BD)), "B gets both");
-        assert_eq!(targets(&to_own), vec![(own, n_id)], "the remaining own device gets the manifest");
+        assert!(!targets(&to_own).is_empty() && targets(&to_own).iter().all(|t| *t == (own, n_id)), "the remaining own device gets the manifest");
         for evs in [&to_b, &to_own, &set_b] {
             assert!(!targets(evs).iter().any(|(_, d)| *d == r_id), "R gets nothing");
         }
