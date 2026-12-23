@@ -116,12 +116,12 @@ pub struct RouteParams {
     pub(crate) m5_pull_paced: bool,
     /// M5a (orch, issue #1): a bundle whose last copies go over by L or F stays with its holder,
     /// whoever that is, with 0 copies: only case D still sends it, until it is acknowledged or
-    /// expires. The same for the author and for every relay (HLD §9, origin ambiguity). **Off until
-    /// orch rules:** with the copy that comes back, A1 at 30 % online is over its limit of traffic
-    /// (M4-net §14.1).
+    /// expires. The same for the author and for every relay (HLD §9, origin ambiguity).
     pub(crate) m5_stays: bool,
     /// M5a: when the link ends before the peer confirmed that hand-over, the holder has one copy
-    /// again (not all: that is `m4_dd_restore_on_down`). `L`: after case L only.
+    /// again (not all: that is `m4_dd_restore_on_down`). After L only: most radio contacts end before
+    /// the peer's next summary, so after F too nearly every hand-over left a copy at both ends, and
+    /// A1 at 30 % online was over its limit of traffic (M4-net §14.1).
     pub(crate) m5_copy_back: CopyBack,
     /// M4 (C2): a paused node announces `store_free_kib` = 0 in `Hello`; toward a peer at 0,
     /// senders skip L, G, R and F (D and D′ stay).
@@ -199,8 +199,8 @@ impl RouteParams {
             m4_dd_restore_on_down: false,
             m4_announce_full: true,
             m5_pull_paced: true,
-            m5_stays: false,
-            m5_copy_back: CopyBack::Both,
+            m5_stays: true,
+            m5_copy_back: CopyBack::L,
             m3_f: true,
             // (h) off for M3 (orchestrator): on LAN links it broke relaying through a node that had
             // been paused (two_nodes::a_paused_relay_carries_only_its_own_traffic). M4 item.
@@ -417,6 +417,7 @@ mod tests {
         assert!(!p.m4_dd_restore_on_down, "M4: a link drop counts a handover as delivered");
         assert!(p.m4_announce_full, "M4: a paused node announces no free store");
         assert!(p.m5_pull_paced, "M5a: a pull takes no more than the peer's bucket has room for");
-        assert!(!p.m5_stays, "M5a: a bundle handed over whole stays with its holder: off until orch rules on A1");
+        assert!(p.m5_stays, "M5a: a bundle handed over whole by L or F stays with its holder for its recipient (orch, 2026-12-23)");
+        assert_eq!(p.m5_copy_back, CopyBack::L, "M5a: a copy comes back after L only: after F too, A1 at 30 % online takes 28.0 tx a message, over its limit of 27");
     }
 }

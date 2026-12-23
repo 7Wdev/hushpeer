@@ -79,8 +79,8 @@ pub struct Config {
     /// M4 C2 deferred delete (production on); off for the before/after comparison.
     pub deferred_delete: bool,
     pub dd_restore_on_down: bool,
-    /// M5a: pulls limited by the peer's bucket (production on); bundles that stay with their holder after L and F,
-    /// and after which of them a copy comes back when the link ends too early (off).
+    /// M5a: pulls limited by the peer's bucket (production on); bundles that stay with their holder after L and F
+    /// (production on), and after which of them a copy comes back when the link ends too early (production: L).
     pub pull_paced: bool,
     pub stays: bool,
     pub copy_back: CopyBack,
@@ -99,7 +99,7 @@ pub struct Config {
 
 impl Config {
     pub fn a1(seed: u64, roam: f64, online: f64, mode: LinkMode, acks: AckRule) -> Self {
-        Self { pull_paced: true, stays: false, copy_back: CopyBack::Both, seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false, diag_focus_dev_only: false, diag_no_revisit: true, diag_sat_guard_pct: None, m3_off: 0, m3_h_m_only: true, deferred_delete: true, dd_restore_on_down: false }
+        Self { pull_paced: true, stays: true, copy_back: CopyBack::L, seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false, diag_focus_dev_only: false, diag_no_revisit: true, diag_sat_guard_pct: None, m3_off: 0, m3_h_m_only: true, deferred_delete: true, dd_restore_on_down: false }
     }
 }
 

@@ -15,12 +15,12 @@ fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
 }
 
-/// `--copy-back never|l|both`, with `--stays`.
+/// `--copy-back never|l|both` (production: `l`).
 fn copy_back(args: &[String]) -> CopyBack {
     match arg(args, "--copy-back") {
         Some("never") => CopyBack::Never,
-        Some("l") => CopyBack::L,
-        _ => CopyBack::Both,
+        Some("both") => CopyBack::Both,
+        _ => CopyBack::L,
     }
 }
 
@@ -174,7 +174,7 @@ fn main() {
         c.relay_quota = Some(64 * 544);
         c.symbols_per_step = 20;
         c.wire_tap = false;
-        c.stays = args.iter().any(|a| a == "--stays");
+        c.stays = !args.iter().any(|a| a == "--no-stays");
         c.copy_back = copy_back(&args);
         let t = Instant::now();
         let m = Sim::new(c).run();
@@ -221,11 +221,11 @@ fn main() {
     let g_token = !args.iter().any(|a| a == "--no-f3");
     let deferred = !args.iter().any(|a| a == "--no-deferred-delete");
     let dd_down = args.iter().any(|a| a == "--dd-restore-on-down");
-    // the paced pull is production, the switch shows the rule without it. `--stays`: bundles stay
-    // with their holder after L and F, and a copy comes back when the link ends too early
-    // (`--copy-back never|l|both`); off in production
+    // the paced pull is production, the switch shows the rule without it. So is that bundles stay
+    // with their holder after L and F (`--no-stays`), and that a copy comes back when the link ends
+    // too early, after L only (`--copy-back never|l|both`)
     let paced = !args.iter().any(|a| a == "--no-pull-paced");
-    let stays = args.iter().any(|a| a == "--stays");
+    let stays = !args.iter().any(|a| a == "--no-stays");
     let copy_back = copy_back(&args);
     let d_devonly = args.iter().any(|a| a == "--focus-dev-only");
     let d_norevisit = !args.iter().any(|a| a == "--allow-revisit");
@@ -269,7 +269,7 @@ fn main() {
                     let hs: Vec<_> = seeds.iter().map(|&s| sc.spawn(move || run(s))).collect();
                     hs.into_iter().map(|h| h.join().expect("seed thread")).collect()
                 });
-                let name = (if m3_off != 0 { format!("[M3 off: {m3_off_s}] ") } else { String::new() }) + if !h_m_only { "[(h) on all links] " } else { "" } + &format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" } + if d_tbf { ", DIAG spike sketch" } else { "" } + if d_exact { ", DIAG exact summary" } else { "" } + if !d_keep { ", DIAG drop last (old D rule)" } else { "" } + if !g_token { ", without F3" } else { "" } + if !deferred { ", without deferred delete" } else { "" } + if dd_down { ", DD: restore on drop" } else { "" } + if stays { match copy_back { CopyBack::Never => ", M5a stays, no copy back", CopyBack::L => ", M5a stays, copy back after L", CopyBack::Both => ", M5a stays, copy back after L and F" } } else { "" } + if d_devonly { ", DIAG (d) device tag" } else { "" } + if !d_norevisit { ", without G1 (revisits allowed)" } else { "" } + &sat_guard.map(|g| format!(", DIAG guard {g}%")).unwrap_or_default();
+                let name = (if m3_off != 0 { format!("[M3 off: {m3_off_s}] ") } else { String::new() }) + if !h_m_only { "[(h) on all links] " } else { "" } + &format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" } + if d_tbf { ", DIAG spike sketch" } else { "" } + if d_exact { ", DIAG exact summary" } else { "" } + if !d_keep { ", DIAG drop last (old D rule)" } else { "" } + if !g_token { ", without F3" } else { "" } + if !deferred { ", without deferred delete" } else { "" } + if dd_down { ", DD: restore on drop" } else { "" } + if !stays { ", without M5a stays" } else { match copy_back { CopyBack::Never => ", no copy back", CopyBack::L => "", CopyBack::Both => ", copy back after L and F" } } + if d_devonly { ", DIAG (d) device tag" } else { "" } + if !d_norevisit { ", without G1 (revisits allowed)" } else { "" } + &sat_guard.map(|g| format!(", DIAG guard {g}%")).unwrap_or_default();
                 line(&name, &ms, t.elapsed().as_secs_f64());
                 for (s, m) in seeds.iter().zip(&ms) {
                     let cases: Vec<String> = m.tx_by_case.iter().map(|(k, v)| format!("{k} {:.2}", *v as f64 / m.msgs as f64)).collect();

@@ -23,9 +23,9 @@ fn key(i: u8) -> SecretBytes<32> {
     SecretBytes::from_array([i; 32])
 }
 
-/// The rule under test, off in production until orch rules on its traffic in A1.
+/// The production rule: one copy back after L only. The rest of the enum is for the simulator.
 fn params() -> RouteParams {
-    with(CopyBack::Both)
+    RouteParams::production().with_min_postage(4, 4)
 }
 
 fn with(back: CopyBack) -> RouteParams {
@@ -235,39 +235,57 @@ fn a_bundle_a_neighbour_spends_on_a_dead_link_still_reaches_its_recipient() {
 
 /// What the neighbours of router 0 see of it, and what it did with `x`, from its first hand-over.
 struct Told {
+    /// When the frames compared begin.
+    since: usize,
     seen: Vec<(u64, LinkId, Vec<u8>)>,
     given: Vec<(usize, LinkId, [u8; 16], Case)>,
     held: Vec<bool>,
 }
 
 /// One holder of `x`, its author or a relay, under a neighbour that tries everything to tell:
-/// - C (a neighbour of the recipient) takes `x` by L on a link that ends early (`first`), then on
-///   one that lasts;
+/// - C takes `x` whole, by L (it is a neighbour of the recipient) or by F (it met the recipient a
+///   moment ago), on a link that ends early (`first`), then on one that lasts;
 /// - then a stranger looks at what is offered and listed;
 /// - a spy claims the recipient's tags on a link, drops what it gets and comes back, also while the
 ///   holder is paused;
 /// - all again after 7 h, more than `SUMMARY_RELEASED_S`;
 /// - with `fill`, the relay store (6 bundles) then overflows, one bundle at a time;
 /// - last, the recipient acknowledges `x`.
-fn told(author: bool, back: CopyBack, first: Way, fill: bool) -> Told {
+fn told(author: bool, case: Case, back: CopyBack, first: Way, fill: bool) -> Told {
     let quota = if fill { 6 * ITEM_SIZE } else { 200 << 20 };
     let p = with(back).with_quotas(50 << 20, quota, 100 << 20, 1 << 30);
     let fresh = |i: u8, now: u64| node(params(), i, now);
     let mut t = Net::new(vec![node(p, 1, T0), fresh(2, T0), fresh(TO, T0), fresh(5, T0)], T0);
-    let x = bundle(tag_of(TO), 1, 8, T0);
+    // F takes a bundle's last copy, L all of them
+    let x = bundle(tag_of(TO), 1, if case == Case::F { 1 } else { 8 }, T0);
     let id = *x.bundle_id();
     give(&mut t.r[0], author, x, T0, &mut TestRng::seeded(3));
-    for s in 2..4u8 {
-        t.r[0].step(Input::OracleBundle { bundle: stranger(s, T0) }, T0, &mut TestRng::seeded(4));
+    // others' bundles beside it. Until its hand-over an own bundle may go ahead of them (ALGORITHMS
+    // §4.3, the own queue; M4-net §14.1 "Not closed"): by L it goes first in any case (its class),
+    // by F last, so there they come once `x` has gone
+    let others = |t: &mut Net| {
+        for s in 2..4u8 {
+            let now = t.now;
+            t.r[0].step(Input::OracleBundle { bundle: stranger(s, T0) }, now, &mut TestRng::seeded(4));
+        }
+    };
+    if case != Case::F {
+        others(&mut t);
     }
     t.up(9, 1, 2, Way::Alive);
     t.run(30);
+    if case == Case::F {
+        t.down(9);
+    }
     let mut held = Vec::new();
     // the link that ends early
     t.up(10, 0, 1, first);
     t.run(3);
     t.down(10);
-    assert_eq!(t.gave(10).iter().filter(|g| g.0 == id).count(), 1, "{:?}", t.gave(10));
+    assert_eq!(t.gave(10).iter().filter(|g| g.0 == id).map(|g| g.1).collect::<Vec<_>>(), vec![case], "{:?}", t.gave(10));
+    if case == Case::F {
+        others(&mut t);
+    }
     held.push(t.r[0].holds(&id));
     // an author no longer looks for the recipient
     held.push(t.r[0].own_unlinked_tags().is_empty());
@@ -315,7 +333,9 @@ fn told(author: bool, back: CopyBack, first: Way, fill: bool) -> Told {
             }
         }
     }
-    // C hands the ack on
+    // C hands the ack on (it takes one only for a bundle it holds, and F's may have been lost)
+    let copy = bundle(tag_of(TO), 1, 1, T0);
+    t.r[1].step(Input::OracleBundle { bundle: copy }, t.now, &mut TestRng::seeded(6));
     t.r[1].step(Input::OracleAck { ack_secret: SECRET }, t.now, &mut TestRng::seeded(6));
     t.up(90, 0, 1, Way::Alive);
     t.run(35);
@@ -323,7 +343,7 @@ fn told(author: bool, back: CopyBack, first: Way, fill: bool) -> Told {
     held.push(t.r[0].holds(&id));
     t.up(91, 0, 3, Way::Alive);
     t.run(35);
-    Told { seen: t.seen, given: t.given.into_iter().filter(|g| g.0 == 0).collect(), held }
+    Told { since: 0, seen: t.seen, given: t.given.into_iter().filter(|g| g.0 == 0).collect(), held }
 }
 
 fn what(pt: &[u8]) -> String {
@@ -334,23 +354,41 @@ fn what(pt: &[u8]) -> String {
     }
 }
 
-/// Frame for frame, the same: every hello, summary, offer and bundle, at the same time.
+/// Compares, frame for frame, what the neighbours of an author and of a relay see.
+fn alike(name: &str, a: &Told, r: &Told) {
+    assert_eq!(a.held, r.held, "{name}");
+    assert_eq!(a.given, r.given, "{name}");
+    for (x, y) in a.seen.iter().skip(a.since).zip(r.seen.iter().skip(r.since)) {
+        assert!(x == y, "{name}: at {} s on link {}: {} against {} s on link {}: {}", (x.0 - T0) / 1000, x.1, what(&x.2), (y.0 - T0) / 1000, y.1, what(&y.2));
+    }
+    assert_eq!(a.seen.len() - a.since, r.seen.len() - r.since, "{name}");
+}
+
+/// Frame for frame, the same: every hello, summary, offer and bundle, at the same time. By L and
+/// by F, with the production rule (one copy back after L only) and with the simulator's others.
 #[test]
 fn an_author_does_nothing_a_relay_in_its_place_would_not_do() {
-    for first in [Way::Alive, Way::LosesBundles] {
-        for (back, fill) in [(CopyBack::Both, false), (CopyBack::Both, true), (CopyBack::Never, true)] {
-            let (a, r) = (told(true, back, first, fill), told(false, back, first, fill));
-            assert_eq!(a.held, r.held, "fill {fill}");
-            assert_eq!(a.given, r.given, "fill {fill}");
-            for (x, y) in a.seen.iter().zip(&r.seen) {
-                assert!(x == y, "fill {fill}: at {} s on link {}: {} against {} s on link {}: {}", (x.0 - T0) / 1000, x.1, what(&x.2), (y.0 - T0) / 1000, y.1, what(&y.2));
+    std::thread::scope(|sc| {
+        for case in [Case::L, Case::F] {
+            for first in [Way::Alive, Way::LosesBundles] {
+                for (back, fill) in [(CopyBack::L, false), (CopyBack::L, true), (CopyBack::Both, true), (CopyBack::Never, true)] {
+                    sc.spawn(move || {
+                        let name = format!("{case:?}, copy back {back:?}, fill {fill}");
+                        let (a, r) = (told(true, case, back, first, fill), told(false, case, back, first, fill));
+                        alike(&name, &a, &r);
+                        // and it does stay, for the recipient alone, until the store needs its place or its ack
+                        assert!(a.held[..5].iter().all(|h| *h), "{name}: {:?}", a.held);
+                        assert_eq!(a.held.last(), Some(&false), "its ack ends it");
+                        // F's copy is not given back in production: C had it, or it is lost
+                        let again = a.given.iter().filter(|g| g.1 == 11 && g.2 == *bundle(tag_of(TO), 1, 1, T0).bundle_id()).count();
+                        let lost = first == Way::LosesBundles;
+                        let back = back == CopyBack::Both || (back == CopyBack::L && case == Case::L);
+                        assert_eq!(again, usize::from(lost && back), "{name}");
+                    });
+                }
             }
-            assert_eq!(a.seen.len(), r.seen.len(), "fill {fill}");
-            // and it does stay, for the recipient alone, until the store needs its place or its ack
-            assert!(a.held[..5].iter().all(|h| *h), "{:?}", a.held);
-            assert_eq!(a.held.last(), Some(&false), "its ack ends it");
         }
-    }
+    });
 }
 
 /// The parts of the rule: kept with 0 copies and listed for longer than 6 h, straight to the

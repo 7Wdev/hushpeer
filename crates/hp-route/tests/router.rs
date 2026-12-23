@@ -3,7 +3,7 @@
 
 use hp_crypto::test_rng::TestRng;
 use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
-use hp_route::{commit_of, Case, CopyBack, Input, MailboxDuty, Output, PersistChange, RouteEvent, RouteParams, Router, Served, TagSource};
+use hp_route::{commit_of, Case, Input, MailboxDuty, Output, PersistChange, RouteEvent, RouteParams, Router, Served, TagSource};
 use hp_route::store::ITEM_SIZE;
 use hp_route::filter::{bloom_build, bloom_test, link_salt};
 use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload, SymbolPayload};
@@ -1801,8 +1801,7 @@ fn a_pull_takes_no_more_than_the_peers_bucket_and_the_rest_outlives_the_link() {
 #[test]
 fn an_own_bundle_handed_over_whole_stays_until_its_recipient_has_it() {
     let mut rng = TestRng::seeded(82);
-    // off in production (M5a, `m5_stays`)
-    let mut a = Router::new(params().with_stays(true, CopyBack::Both), T0);
+    let mut a = Router::new(params(), T0);
     a.step(Input::SetSources { own: TagSource { tag_key: key(1), device_id: [1; 16] }, duties: vec![] }, T0, &mut rng);
     let (mut c, mut d) = (node(3, vec![]), node(4, vec![]));
     let x = bundle([dev_tag(4, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 5, 8, 2, T0);
