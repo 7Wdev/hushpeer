@@ -6417,7 +6417,7 @@ mod linkonly_tests {
     }
 
     fn up(eng: &mut Engine, id: u64, now: u64) {
-        eng.link(LinkEvent::Up { id, peer: NODE_N, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind: LinkKind::Lan }, now);
+        eng.link(LinkEvent::Up { id, peer: NODE_N, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind: LinkKind::Lan, dialed: true }, now);
     }
 
     /// The `SyncList`s among the own `SYNC`s of `got`; the `SYNC`s go to N's repair.
