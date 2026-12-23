@@ -71,8 +71,8 @@ fn all_scripts() {
     println!("all {} transcripts match docs/spec/m1-scripts/transcripts.sha256", sums.lines().count());
 }
 
-/// The scripts of `m1-scripts/s37`, by the reference implementation: the difficult cases of §3.7. Their
-/// sums are compared once both sides have made theirs on their own (issue #1, 7996104328).
+/// The scripts of `m1-scripts/s37`, by the reference implementation: the difficult cases of §3.7. Both
+/// sides made the sums on their own, and they were equal (issue #1, 7996104328, 8005091972).
 #[test]
 fn scripts_of_sessions_with_numbers() {
     let dir = scripts_dir().join("s37");
@@ -101,5 +101,6 @@ fn scripts_of_sessions_with_numbers() {
     });
     let mut sums = sums;
     sums.sort_by(|a, b| a[64..].cmp(&b[64..]));
-    println!("{}", sums.join("\n"));
+    let want = std::fs::read_to_string(dir.join("transcripts.sha256")).unwrap();
+    assert_eq!(sums, want.lines().collect::<Vec<_>>());
 }

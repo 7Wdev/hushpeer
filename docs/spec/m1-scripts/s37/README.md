@@ -20,4 +20,4 @@ They use four lines that §13.2 doesn't have:
 | `both_renew_1s`, `both_renew_30min`, `both_renew_2h` | both ends renew at once, with three fixed delays |
 | `exact_limit` | the last envelope that still opens |
 
-The sums of the transcripts are added when both implementations have made them, each without the other's.
+`transcripts.sha256` has the sums of the transcripts. Both implementations made them without the other's, and they were equal (issue #1, 8005091972).

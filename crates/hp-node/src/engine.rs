@@ -542,9 +542,8 @@ const KIND_SETUP: u8 = 1;
 enum SetupPlace {
     /// On its way under the tag that the device listens on now: the same bytes may go again.
     SameTag,
-    /// The device has it: nothing of it is left in the outbox.
-    Arrived,
-    /// It went under another tag, or its time is over: these bytes never go again.
+    /// It went under another tag, or nothing of it is left in the outbox: these bytes never go again.
+    /// (A setup that arrived isn't kept, and so isn't asked about: `setups_acked`.)
     OtherTag,
 }
 /// How many things go again to own devices in one iteration (`send_again`): sealing a month of
@@ -2558,6 +2557,10 @@ impl Engine {
         let arrivals = std::mem::take(&mut live.arrivals);
         let built = std::mem::take(&mut live.built_rows);
         let purged = std::mem::take(&mut live.purged);
+        // while their rows are here: which setups to own devices have arrived (`own_setups`)
+        for object in crate::forward::setups_acked(&live.store, &live.account.account_id, KIND_SETUP, &purged, now) {
+            live.dev.setup_arrived(&object);
+        }
         let carried = std::mem::take(&mut live.carried);
         let (sent_spk, sent_aks) = (live.queued_spk.take(), live.queued_aks.take());
         let sent_asks = account::SetOwed { mailbox_asks: live.queued_asks.take(), ..Default::default() };
@@ -4668,11 +4671,6 @@ impl Live {
                             self.emit_setup(&d, evs, now);
                         }
                     }
-                    // the device has it: its last routing ack took the last row
-                    SetupPlace::Arrived => {
-                        self.dev.drop_setup(&s.session);
-                        self.dirty = true;
-                    }
                     SetupPlace::OtherTag => late.push(s),
                 }
             }
@@ -4726,18 +4724,20 @@ impl Live {
     fn setup_place(&self, d: &[u8; 16], s: &hp_session::device::OwnSetupDue, now: u64) -> SetupPlace {
         let own = self.account.account_id;
         let same_day = outbound::epoch_of(s.made_ms) == outbound::epoch_of(now);
-        let bundles: Vec<Option<Vec<u8>>> = self
+        type Row = (Option<Vec<u8>>, Option<Vec<u8>>);
+        let rows: Vec<Row> = self
             .store
             .conn()
-            .prepare("SELECT bundle FROM outbox WHERE to_account = ?1 AND to_device = ?2 AND kind = ?3 AND envelope = ?4")
-            .and_then(|mut st| st.query_map(params![&own[..], &d[..], KIND_SETUP, &s.piece[..]], |r| r.get(0)).map(|it| it.flatten().collect()))
+            .prepare("SELECT bundle, tag0 FROM outbox WHERE to_account = ?1 AND to_device = ?2 AND kind = ?3 AND envelope = ?4")
+            .and_then(|mut st| st.query_map(params![&own[..], &d[..], KIND_SETUP, &s.piece[..]], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()))
             .unwrap_or_default();
-        if bundles.is_empty() {
-            return if same_day { SetupPlace::Arrived } else { SetupPlace::OtherTag };
-        }
-        let tag = self.own_tag(d, now);
-        let went: Vec<_> = bundles.iter().flatten().filter_map(|b| Bundle::decode(b).ok()).map(|b| b.tags()[0]).collect();
-        if same_day && went.iter().all(|t| Some(*t) == tag) { SetupPlace::SameTag } else { SetupPlace::OtherTag }
+        let tag = self.own_tag(d, now).map(|t| t.to_vec());
+        // a row that isn't built yet goes under its stored tag, or else under the one of today
+        let same = |(bundle, stored): &Row| match bundle.as_deref().and_then(|b| Bundle::decode(b).ok()) {
+            Some(b) => Some(b.tags()[0].to_vec()) == tag,
+            None => stored.is_none() || *stored == tag,
+        };
+        if same_day && !rows.is_empty() && rows.iter().all(same) { SetupPlace::SameTag } else { SetupPlace::OtherTag }
     }
 
     /// The device tag that own device `d` listens on: by the key it last confirmed when it is behind
@@ -14067,17 +14067,62 @@ mod no_session_tests {
         w.end();
     }
 
-    /// M5a §4.1: a setup whose routing acks took its rows has arrived. It never goes again, even if N
-    /// never writes in its session.
+    /// M5a §4.1: one routing ack of a setup's fragment shows that it was opened. It never goes again,
+    /// even if N never writes in its session, and the session goes on.
     #[test]
     fn a_setup_that_an_own_device_has_does_not_go_again() {
         let mut w = unanswered("own-copy-acked", 152, None);
-        w.live().store.conn().execute("DELETE FROM outbox WHERE kind = 1", []).unwrap();
-        w.tick_and_step(SETUP_RESEND_MS);
-        assert!(w.setups_for_n().is_empty());
         let (own, nd) = (w.own, w.nd);
+        let used = w.live().dev.active_session(&own, &nd);
+        let one: Vec<u8> = w.live().store.conn().query_row("SELECT bundle_id FROM outbox WHERE kind = 1 ORDER BY out_id LIMIT 1 OFFSET 4", [], |r| r.get(0)).unwrap();
+        w.live().purged = vec![one.try_into().unwrap()];
+        w.commit();
+        w.tick_and_step(SETUP_RESEND_MS);
+        assert_eq!(w.setups_for_n().len(), 18);
         assert!(w.live().dev.own_setups_due(&nd, u64::MAX / 2).is_empty(), "nor later");
-        assert!(w.live().dev.unanswered(&nd) && w.live().dev.active_session(&own, &nd).is_some(), "control: the same session goes on");
+        assert!(w.live().dev.unanswered(&nd) && w.live().dev.active_session(&own, &nd) == used);
+        w.end();
+    }
+
+    /// Rows go in other ways than by an ack too: an expiry, or a message that is sealed anew. That
+    /// doesn't show that N has the setup, so what waits goes in a new session.
+    #[test]
+    fn a_setup_whose_rows_are_gone_without_an_ack_has_not_arrived() {
+        for (seed, by_expiry) in [(158, false), (159, true)] {
+            let mut w = unanswered("own-copy-gone", seed, None);
+            let old = w.setups_for_n();
+            if by_expiry {
+                // purged at the end of its time: no ack
+                w.live().store.conn().execute("UPDATE outbox SET created_ms = 1, expiry_ms = 2, bundle = NULL WHERE kind = 1", []).unwrap();
+                let ids: Vec<Vec<u8>> = {
+                    let mut st = w.live().store.conn().prepare("SELECT bundle_id FROM outbox WHERE kind = 1").unwrap();
+                    st.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+                };
+                w.live().purged = ids.into_iter().map(|x| x.try_into().unwrap()).collect();
+                w.commit();
+            } else {
+                w.live().store.conn().execute("DELETE FROM outbox WHERE kind = 1", []).unwrap();
+            }
+            assert!(w.setups_for_n().is_empty());
+            w.tick_and_step(SETUP_RESEND_MS);
+            let new = w.setups_for_n();
+            assert!(new.len() == 19 && new.iter().all(|x| !old.contains(x)), "{by_expiry}");
+            assert_eq!(w.n_reads(), vec![b"first".to_vec()]);
+            w.end();
+        }
+    }
+
+    /// A setup that waits to be built for a device behind the own set has the tag that the device
+    /// knows. Once it holds the set, the same bytes never go under the new one.
+    #[test]
+    fn a_setup_under_a_known_key_stays_with_it() {
+        let mut w = unanswered("own-bound-tag", 160, None);
+        let old = w.setups_for_n();
+        w.live().store.conn().execute("UPDATE outbox SET bundle = NULL, bundle_id = NULL, tag0 = x'EEEEEEEEEEEEEEEE' WHERE kind = 1", []).unwrap();
+        w.tick_and_step(SETUP_RESEND_MS);
+        let new = w.setups_for_n();
+        assert!(new.len() == 19 && new.iter().all(|x| !old.contains(x)));
+        assert_eq!(w.n_reads(), vec![b"first".to_vec()]);
         w.end();
     }
 

@@ -1341,10 +1341,16 @@ impl Device {
         Ok(ev)
     }
 
-    /// The kept setup of session `sid` never goes again: it arrived, or its bytes may not go under
-    /// the tag its device has now.
+    /// The kept setup of session `sid` never goes again: its bytes may not go under the tag that its
+    /// device has now.
     pub fn drop_setup(&mut self, sid: &[u8; 16]) {
         self.setups.remove(sid);
+    }
+
+    /// The setup with this object id was opened, by a routing ack of one of its fragments: it need
+    /// not go again.
+    pub fn setup_arrived(&mut self, object: &[u8; 8]) {
+        self.setups.retain(|_, o| o.get(1..).is_none_or(|b| object_id(b) != *object));
     }
 
     /// Whether this device has opened nothing of own device `device` in the session it sends in.
