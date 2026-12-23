@@ -901,6 +901,8 @@ The 16 quotation cases and 56 symbol insertions are constructed regression cases
     - The app build profile (z + thin LTO), with binary sizes measured then (owner, via orch, 2026-12-09).
     - The lost-GPU residue in wgpu 30.0.2's `poll` (`panic = "unwind"`, or the GPU minter in its own process; M4c spec §8).
 
+23. **An ordinary relay pays one ack offer on every link for each ack of a bundle it holds** (Cloud helper, step 8, 2026-12-23; orch: worth doing, with the work on public relays). An ack that matches a held bundle goes into the main ack table, and a change there renews the offer on every link. Measured where an anchor did the same (`hp-route`, `busy_anchor`: 80 links, 600 messages in 10 min): 45 360 offers, 75 for each message, against 240 without. An anchor's holds no longer do it: the ack goes to the link the bundle came on, and to the gossip table. For relays, A1 has to show first that acks still get around when only the two ends of the path hear of them.
+
 ## Setting up on another machine
 
 - `git pull` on `main`. Rust stable (edition 2024; `rust-toolchain` is not pinned, 1.100 was used) and nightly.
