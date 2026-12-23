@@ -359,7 +359,7 @@ H  hold      otherwise
 
 ### 7.3 Case D first
 
-- On the peer's `Interest`, D (and D') transfers are queued at once, ahead of the summary vector (contact step 4). They therefore skip only on `received_from` and `eligible_at`; the summary vector is not yet known.
+- On the peer's `Interest`, D (and D') transfers are queued at once, ahead of the summary vector (contact step 4). They therefore skip only on `received_from` and `eligible_at`; the summary vector is not yet known. *(M5a, ALGORITHMS §4.4: those that were there before the link wait for the peer's first summary, at most `FIRST_SUMMARY_WAIT`.)*
 - A duplicate at `B` is refused by admission, and the frame still counts as a transmission.
 
 ### 7.4 After receiving a bundle
