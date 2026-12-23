@@ -400,9 +400,9 @@ pub(crate) fn mark_identity(tx: &Transaction<'_>, sent: &[Due], missed: &[Due]) 
     for (a, d, w, _) in sent {
         tx.execute("DELETE FROM identity_due WHERE to_account = ?1 AND to_device = ?2 AND what = ?3", params![&a[..], &d[..], w])?;
     }
-    // the first one missed stays: `READ` counts from it
+    // the earliest stays: `READ` counts from it, and after a clock was set back that is not the first
     for (a, d, w, since) in missed {
-        tx.execute("INSERT OR IGNORE INTO identity_due (to_account, to_device, what, since_ms) VALUES (?1, ?2, ?3, ?4)", params![&a[..], &d[..], w, *since as i64])?;
+        tx.execute("INSERT INTO identity_due (to_account, to_device, what, since_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO UPDATE SET since_ms = min(since_ms, excluded.since_ms)", params![&a[..], &d[..], w, *since as i64])?;
     }
     Ok(())
 }

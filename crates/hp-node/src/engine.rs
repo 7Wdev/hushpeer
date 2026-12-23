@@ -10155,6 +10155,29 @@ mod no_session_tests {
         }
     }
 
+    /// Review (op kinds helper): two messages are read while N has no link, the second after the
+    /// clock was set back an hour. Both are told to N, and only then does the mark go.
+    #[test]
+    fn what_is_read_after_the_clock_was_set_back_goes_too() {
+        let mut w = W::new("read-back", 145);
+        from_b(&mut w, &[0x51, 0x52]);
+        w.live().store.conn().execute("UPDATE message SET graph_pos = 1 WHERE message_id = ?1", [&[0x52u8; 8][..]]).unwrap();
+        w.live().read_receipts = false;
+        let kn = w.known_n();
+        w.session_then_step(&kn);
+        n_answers(&mut w);
+        mark_read(&mut w, 0x51);
+        let back = w.eng.now() - 3_600_000;
+        w.eng.plat.clock = std::sync::Arc::new(At(back));
+        mark_read(&mut w, 0x52);
+        assert!(read_ms(&mut w, 0x51) > read_ms(&mut w, 0x52) && read_ms(&mut w, 0x52).is_some(), "control: both are read here");
+        link_to_n(&mut w, 6);
+        let mut ids: Vec<[u8; 8]> = reads_on_links(&mut w).into_iter().flat_map(|r| r.2).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![[0x51; 8], [0x52; 8]]);
+        w.end();
+    }
+
     /// A commit that fails releases no `Flow` frame, so what they said goes again.
     #[test]
     fn reads_whose_commit_failed_go_again() {

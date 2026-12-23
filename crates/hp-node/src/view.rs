@@ -563,18 +563,19 @@ fn settle_late(tx: &Transaction<'_>, conv: &[u8; 16], first: i64, own: &[u8; 32]
     let early: Option<i64> =
         tx.query_row(&format!("SELECT min(sent_ms) FROM message WHERE conv_id = ?3 AND graph_pos >= ?4 AND {MAY_EXPIRE}"), params![&own[..], &own_device[..], &conv[..], first], |r| r.get(0))?;
     let Some(early) = early else { return Ok(()) };
-    // a timer that came or changed its place, or one that covers a message through what came. Any
-    // other covered it before, by its time
-    let from: Option<i64> = tx.query_row(
-        "SELECT min(graph_pos) FROM message WHERE conv_id = ?1 AND content_type = 8 AND (graph_pos >= ?2 OR min(sent_ms, received_ms) > ?3)",
-        params![&conv[..], first, early],
-        |r| r.get(0),
-    )?;
-    let Some(from) = from else { return Ok(()) };
+    // what covers them all by its time, or was set when this store was linked: under it is what no
+    // later timer covers. A timer that stood before a message only by its time can have moved behind it
+    let before = timer_by_time(tx, conv, first, early)?;
+    let otherwise = match before {
+        Some(t) => t.seconds,
+        None => tx.query_row("SELECT timer_base_s FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get::<_, Option<i64>>(0)).optional()?.flatten().unwrap_or(0),
+    };
+    let from = before.map_or(i64::MIN, |t| t.pos);
     let mut under: Vec<([u8; 8], i64)> = Vec::new();
     each_timer(tx, conv, from, i64::MAX, |id, t| {
-        if let Some(t) = t.filter(|t| t.seconds > 0) {
-            under.push((id, t.seconds));
+        let s = t.map_or(otherwise, |t| t.seconds);
+        if s > 0 {
+            under.push((id, s));
         }
     })?;
     let mut st = tx.prepare(&format!("UPDATE message SET expires_ms = CASE WHEN sender_account_id = ?1 THEN sent_ms ELSE read_ms END + ?3 WHERE conv_id = ?4 AND message_id = ?5 AND {MAY_EXPIRE}"))?;
@@ -1331,6 +1332,53 @@ mod tests {
             // far above what it takes, far below what it took: a machine at its limit passes
             assert!(took.iter().all(|t| t.as_secs() < 15), "{took:?}");
         }
+    }
+
+    /// Review (op kinds helper): a timer that turned the disappearing off stood before X only by its
+    /// time. A late message that it descends from moves it behind X, so X is under the earlier one.
+    #[test]
+    fn a_timer_that_moves_behind_a_read_message_no_longer_covers_it() {
+        use hp_session::graph::{Graph, Node};
+        let id = |k: u64| k.to_be_bytes();
+        // T: 1 h. V: off, a child of P. X: text. P: from a device with a fast clock.
+        let all = [(1u64, ctype::DISAPPEARING, 3_600u32.to_be_bytes().to_vec(), 0u64, vec![]), (2, ctype::DISAPPEARING, vec![0; 4], 10_000, vec![4u64]), (3, ctype::TEXT, b"x".to_vec(), 20_000, vec![1]), (4, ctype::TEXT, b"p".to_vec(), 50_000, vec![1])];
+        let run = |name: &str, order: &[usize], read_after: usize| -> Option<i64> {
+            let mut d = db(name);
+            let (mut graph, mut last): (Graph, Vec<[u8; 8]>) = (Graph::default(), vec![]);
+            for (n, i) in order.iter().enumerate() {
+                let (k, ct, payload, at, parents) = &all[*i];
+                let parents: Vec<[u8; 8]> = parents.iter().map(|p| id(*p)).collect();
+                let body = ContentObject { ctype: *ct, sent_ms: T0 + at, parents: parents.clone(), payload: payload.clone() }.encode().unwrap();
+                graph.add(id(*k), Node { sent_ms: T0 + at, parents: parents.clone(), sender_account: BOB, sender_device: [0; 16], content: body.clone() });
+                let now = graph.order();
+                let first = last.iter().zip(&now).take_while(|(a, b)| a == b).count();
+                last = now.clone();
+                d.store
+                    .transaction(|tx, _| {
+                        tx.execute(
+                            "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 0)",
+                            params![&CONV[..], &id(*k)[..], &BOB[..], &[0u8; 16][..], (T0 + at) as i64, (T0 + 60_000) as i64, i64::from(*ct), &body],
+                        )?;
+                        for p in &parents {
+                            tx.execute("INSERT INTO message_parent (conv_id, message_id, parent_id) VALUES (?1, ?2, ?3)", params![&CONV[..], &id(*k)[..], &p[..]])?;
+                        }
+                        for (pos, m) in now.iter().enumerate() {
+                            tx.execute("UPDATE message SET graph_pos = ?1 WHERE message_id = ?2", params![pos as i64, &m[..]])?;
+                        }
+                        let a = Arrival { conv: CONV, id: id(*k), sender: BOB, own_account: ALICE, content: &body, graph_pos: 0, now_ms: T0 + 60_000, read_receipts: true };
+                        settle(tx, std::slice::from_ref(&a), &THIS, &[(CONV, first as i64)].into()).map(|_| ())?;
+                        if n == read_after {
+                            read_messages(tx, &CONV, &ALICE, &[id(3)], (T0 + 70_000) as i64)?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            d.store.conn().query_row("SELECT expires_ms FROM message WHERE message_id = ?1", [&id(3)[..]], |r| r.get(0)).unwrap()
+        };
+        let hour = Some((T0 + 70_000 + 3_600_000) as i64);
+        assert_eq!(run("moved-all", &[0, 1, 2, 3], 3), hour, "read when all are there");
+        assert_eq!(run("moved-late", &[0, 1, 2, 3], 2), hour, "read before P came");
     }
 
     /// The same messages in different orders (orch): the graph, its order and the first position that
