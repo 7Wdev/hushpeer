@@ -2664,16 +2664,27 @@ impl Engine {
     /// Outbox rows without a bundle: compute the address, mint postage off the engine thread.
     fn build_pending(&mut self, now: u64) {
         let Some(live) = self.live.as_mut() else { return };
-        type R = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64);
+        type R = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64, bool);
+        // M1a §5.4: the own identity that goes to a contact's device again (`again`) comes last
         let rows: Vec<R> = {
-            let Ok(mut st) = live.store.conn().prepare("SELECT out_id, envelope, to_account, to_device, tag0, ack_secret_sealed, expiry_ms, created_ms FROM outbox WHERE bundle IS NULL ORDER BY out_id") else { return };
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+            let sql = "SELECT o.out_id, o.envelope, o.to_account, o.to_device, o.tag0, o.ack_secret_sealed, o.expiry_ms, o.created_ms, \
+                       EXISTS (SELECT 1 FROM identity_sent s WHERE s.message_id = o.message_id AND s.account_id = o.to_account AND s.sends > 1) AS again \
+                       FROM outbox o WHERE o.bundle IS NULL ORDER BY again, o.out_id";
+            let Ok(mut st) = live.store.conn().prepare(sql) else { return };
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))).map(|it| it.flatten().collect()).unwrap_or_default()
         };
+        // one bundle of it at a time, and only while nothing else is built or waits for postage. The
+        // next one comes with the commit that stores this one
+        let mut free = live.building.is_empty() && live.stamping.is_empty() && live.late.idle();
         let mut jobs = Vec::new();
         let mut bindings = std::collections::BTreeSet::new();
-        for (row, env, to_acc, to_dev, tag0, ack, expiry, created) in rows {
+        for (row, env, to_acc, to_dev, tag0, ack, expiry, created, again) in rows {
             if live.building.contains(&row) {
                 continue;
+            }
+            free &= jobs.is_empty();
+            if again && !free {
+                break;
             }
             let Ok(env) = <[u8; ENVELOPE_LEN]>::try_from(env.as_slice()) else { continue };
             let tag0 = match tag0.and_then(|t| <[u8; 8]>::try_from(t.as_slice()).ok()) {
@@ -10386,6 +10397,7 @@ mod identity_receipt_tests {
         /// The outbox rows end with their lifetime.
         fn expired(&mut self) {
             self.live().store.conn().execute("DELETE FROM outbox", []).unwrap();
+            self.eng.live.as_mut().unwrap().building.clear();
         }
 
         /// The upkeep's look at what is due, the re-sends of the same step, and the commit.
@@ -10395,6 +10407,24 @@ mod identity_receipt_tests {
             live.forward_step(T, &mut self.rng);
             self.eng.commit_and_release();
             n
+        }
+
+        /// The rows whose bundles are being built, by the id of their object.
+        fn building(&self) -> Vec<Option<[u8; 8]>> {
+            let c = self.live().store.conn();
+            self.live().building.iter().filter_map(|r| c.query_row("SELECT message_id FROM outbox WHERE out_id = ?1", [r], |r| r.get::<_, Option<Vec<u8>>>(0)).ok()).map(|m| m.map(|m| m.try_into().unwrap())).collect()
+        }
+
+        /// All that is being built comes back from the worker, and is committed.
+        fn built(&mut self) {
+            let rows: Vec<i64> = self.live().building.iter().copied().collect();
+            let out = rows.iter().map(|r| {
+                let b = crate::outbound::unstamped(&[*r as u8; hp_wire::consts::ENVELOPE_LEN], [9; 8], None, T + DAY, &mut self.rng).unwrap();
+                (*r, b, vec![])
+            });
+            let out = out.collect();
+            self.eng.input(super::EngineInput::Built(out));
+            self.eng.commit_and_release();
         }
 
         /// E's prekey rotates and its new record goes out: the object's id.
@@ -10436,6 +10466,56 @@ mod identity_receipt_tests {
         assert!(!std::iter::from_fn(|| x.evr.try_recv().ok()).any(|e| matches!(e, crate::api::Event::MessageStateChanged { .. })), "the app hears nothing of it");
         x.expired();
         assert_eq!(x.upkeep(), 0, "and it goes no more");
+        x.end();
+    }
+
+    /// What goes again goes after everything else: one bundle at a time, none while a message is
+    /// being built, waits for its postage or is stamped late. The first sending goes at once.
+    #[test]
+    fn a_second_sending_gives_way_to_messages() {
+        let mut x = Pair::new("idr-after", 107);
+        let id = x.rotated();
+        assert_eq!(x.building(), vec![Some(id); 20], "the first time as anything else");
+        x.expired();
+        assert_eq!(x.upkeep(), 1);
+        assert_eq!((x.queued().len(), x.building()), (20, vec![Some(id)]));
+        // a message comes in between: both are built, and nothing more of the record
+        let peer = x.p.account;
+        let live = x.eng.live.as_mut().unwrap();
+        let text = live.send_obj(&peer, ctype::TEXT, b"hello".to_vec(), T, &mut x.rng).unwrap();
+        x.eng.commit_and_release();
+        let mut now = x.building();
+        now.sort_by_key(|m| *m == Some(text));
+        assert_eq!(now, vec![Some(id), Some(text)]);
+        // the first of the two is done
+        let live = x.eng.live.as_mut().unwrap();
+        let first = *live.building.first().unwrap();
+        live.building.remove(&first);
+        live.store.conn().execute("UPDATE outbox SET bundle = x'00' WHERE out_id = ?1", [first]).unwrap();
+        live.dirty = true;
+        x.eng.commit_and_release();
+        assert_eq!(x.building(), vec![Some(text)], "nothing beside the message");
+        // a late stamp and a first postage hold it back too
+        x.eng.live.as_mut().unwrap().stamping.insert(-1);
+        x.built();
+        assert_eq!(x.building(), vec![]);
+        let live = x.eng.live.as_mut().unwrap();
+        live.stamping.clear();
+        let first = live.late.first_postage(1);
+        live.dirty = true;
+        x.eng.commit_and_release();
+        assert_eq!(x.building(), vec![]);
+        drop(first);
+        // then the rest, one by one
+        for left in (1..20).rev() {
+            x.eng.live.as_mut().unwrap().dirty = true;
+            x.eng.commit_and_release();
+            assert_eq!(x.building(), vec![Some(id)], "{left} left");
+            // its worker's postage, that this test does not wait for
+            x.eng.live.as_mut().unwrap().late = std::sync::Arc::default();
+            x.built();
+            x.eng.live.as_mut().unwrap().late = std::sync::Arc::default();
+        }
         x.end();
     }
 
