@@ -3128,41 +3128,49 @@ impl Engine {
 /// bundle came on.
 type BindingIn = ([u8; 32], [u8; 16], bool, [u8; 16], Option<u64>);
 
-/// M4 §15.15: the two binding values of an internet link, `derive_key(ROUTE_LINK_BINDING,
-/// link_secret ‖ kind)[..16]`, which only its two ends can compute. The kind is the sending end's
-/// role on the link: 0 for the end that dialed it, 1 for the end that accepted it. An end only
-/// ever sends its own value, to whatever contact, and only the other end's binds the link: a value
-/// that comes back to the end that sent it proves nothing about who sent it back.
-#[derive(Clone, Copy)]
+/// M4 §15.15: what binds an internet link, from its secret, which only its two ends have: for each
+/// end a key, `derive_key(ROUTE_LINK_BINDING, link_secret ‖ kind)`, the kind being that end's role
+/// (0 for the end that dialed, 1 for the end that accepted). A device's binding value is
+/// `keyed_hash(key, account_id ‖ device_id)[..16]` with its own end's key and its own ids, and only
+/// the other end's binds the link. So a value is worth something only from the device that made it:
+/// one that comes back to the end that sent it proves nothing, nor does one that a contact of both
+/// ends got from one and passes on to the other as its own.
 struct BindValues {
     dialed: bool,
-    own: [u8; 16],
-    other: [u8; 16],
+    own: SecretBytes<32>,
+    other: SecretBytes<32>,
 }
 
 impl BindValues {
     fn of(link_secret: &[u8; 32], dialed: bool) -> Self {
-        let v = |accepted: bool| -> [u8; 16] {
+        let key = |accepted: bool| {
             let mut m = zeroize::Zeroizing::new([0u8; 33]);
             m[..32].copy_from_slice(link_secret);
             m[32] = u8::from(accepted);
-            *hp_crypto::derive_key::<16>(&hp_crypto::labels::ROUTE_LINK_BINDING, &m[..]).expose_secret()
+            hp_crypto::derive_key::<32>(&hp_crypto::labels::ROUTE_LINK_BINDING, &m[..])
         };
-        Self { dialed, own: v(!dialed), other: v(dialed) }
+        Self { dialed, own: key(!dialed), other: key(dialed) }
     }
 
-    /// The payload of this end's `LINK_BINDING`: its kind and value.
-    fn payload(&self) -> Vec<u8> {
-        [&[u8::from(!self.dialed)][..], &self.own[..]].concat()
+    fn value(key: &SecretBytes<32>, (account, device): &DevKey) -> [u8; 16] {
+        let h = hp_crypto::keyed_hash(key, &[&account[..], &device[..]].concat());
+        let mut v = [0u8; 16];
+        v.copy_from_slice(&h[..16]);
+        v
+    }
+
+    /// The payload of this end's `LINK_BINDING`, sent by device `me`: its kind and value.
+    fn payload(&self, me: &DevKey) -> Vec<u8> {
+        [&[u8::from(!self.dialed)][..], &Self::value(&self.own, me)[..]].concat()
     }
 }
 
-/// M4 §15.15, §15.34: the link whose other end's binding value `value` is (`accepted`: its kind is
-/// 1), compared in constant time. Only this device and the link's other end can compute that value
-/// (it comes from the link secret), and this device never sends it, so a forged or unknown value,
-/// and one of this device's own that was sent back, matches none.
-fn binding_link(link_bind: &HashMap<u64, BindValues>, accepted: bool, value: &[u8; 16]) -> Option<u64> {
-    link_bind.iter().find(|(_, v)| v.dialed == accepted && bool::from(v.other.ct_eq(value))).map(|(l, _)| *l)
+/// M4 §15.15, §15.34: the link whose other end's binding value `value` is, if that end is device
+/// `from`, whose session brought it (`accepted`: its kind is 1), compared in constant time. Only the
+/// link's two ends can compute that value, so a forged or unknown value matches none; nor does one
+/// of this device's own that was sent back, nor another device's that `from` passes on.
+fn binding_link(link_bind: &HashMap<u64, BindValues>, accepted: bool, value: &[u8; 16], from: &DevKey) -> Option<u64> {
+    link_bind.iter().find(|(_, v)| v.dialed == accepted && bool::from(BindValues::value(&v.other, from).ct_eq(value))).map(|(l, _)| *l)
 }
 
 /// M4 §15.15: the tier-5 hint from the settings table: `account (32) ‖ device (16) ‖ until_ms
@@ -3963,13 +3971,14 @@ impl Live {
     /// known), else to the contact's devices. Always stamped: the receiver has no bound link to
     /// take it on until it has read one.
     fn send_link_binding(&mut self, peer: &[u8; 32], sid: Option<[u8; 16]>, l: u64, now: u64, rng: &mut dyn CryptoRng) {
-        let Some(values) = self.link_bind.get(&l).copied() else { return };
+        let me = (self.account.account_id, self.account.device.device_id);
+        let Some(payload) = self.link_bind.get(&l).map(|v| v.payload(&me)) else { return };
         // own devices prove a link by their pair key (M5a §4.6)
         if self.hinted.contains(&(*peer, l)) || *peer == self.account.account_id {
             return;
         }
         let parents = self.dev.graphs.get(peer).map(|g| g.parents_for_new()).unwrap_or_default();
-        let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: now, parents, payload: values.payload() };
+        let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: now, parents, payload };
         let evs = match sid {
             Some(s) => self.dev.send_in_session(&s, &c, now, rng),
             None => self.dev.send_content(peer, &c, now, rng),
@@ -4013,8 +4022,8 @@ impl Live {
         }
         let mut changed = Vec::new();
         for (peer, dev, accepted, value, arrived) in ins {
-            let hit = binding_link(&self.link_bind, accepted, &value);
             let key = (peer, dev);
+            let hit = binding_link(&self.link_bind, accepted, &value, &key);
             if peer == self.account.account_id || !self.may_be_bound(&key) {
                 continue;
             }
@@ -6122,43 +6131,52 @@ mod order_tests {
 
 #[cfg(test)]
 mod binding_tests {
-    use super::{binding_link, BindValues};
+    use super::{binding_link, BindValues, DevKey};
     use std::collections::HashMap;
 
-    /// §15.34: only a binding value derived from a link's secret matches that link; a forged or
-    /// unknown value matches none, nor does a value presented under the other kind, nor this end's
-    /// own value, under either kind.
-    #[test]
-    fn a_forged_or_unknown_binding_matches_no_link() {
-        let mut lb: HashMap<u64, BindValues> = HashMap::new();
-        // link 7 was accepted here (its other end dialed: kind 0), link 8 dialed (kind 1)
-        lb.insert(7, BindValues { dialed: false, own: [2; 16], other: [1; 16] });
-        lb.insert(8, BindValues { dialed: true, own: [3; 16], other: [4; 16] });
-        assert_eq!(binding_link(&lb, false, &[1; 16]), Some(7), "the dialing end's value of link 7");
-        assert_eq!(binding_link(&lb, true, &[4; 16]), Some(8), "the accepting end's value of link 8");
-        assert_eq!(binding_link(&lb, false, &[9; 16]), None, "a forged value");
-        assert_eq!(binding_link(&lb, true, &[1; 16]), None, "a value presented under the other kind");
-        for own in [[2; 16], [3; 16]] {
-            assert_eq!(binding_link(&lb, false, &own), None, "this end's own value");
-            assert_eq!(binding_link(&lb, true, &own), None, "this end's own value");
-        }
-        assert_eq!(binding_link(&HashMap::new(), false, &[1; 16]), None, "no link at all");
+    const A: DevKey = ([1; 32], [1; 16]);
+    const B: DevKey = ([2; 32], [2; 16]);
+    /// A contact of both.
+    const M: DevKey = ([3; 32], [3; 16]);
+
+    fn sent(v: &BindValues, me: &DevKey) -> (bool, [u8; 16]) {
+        let p = v.payload(me);
+        (p[0] == 1, p[1..].try_into().unwrap())
     }
 
-    /// The two ends of a link derive the same pair of values with the roles swapped: what one
-    /// sends is what the other takes.
+    /// The two ends of a link derive the same pair of keys with the roles swapped: what one sends is
+    /// what the other takes, from that device alone.
     #[test]
     fn each_end_takes_what_the_other_sends() {
-        let (d, a) = (BindValues::of(&[5; 32], true), BindValues::of(&[5; 32], false));
-        assert_eq!((d.own, d.other), (a.other, a.own));
-        assert_ne!(d.own, d.other);
-        assert_eq!((d.payload()[0], a.payload()[0]), (0, 1));
-        for (sender, taker) in [(d, a), (a, d)] {
-            let p = sender.payload();
-            let v: [u8; 16] = p[1..].try_into().unwrap();
-            assert_eq!(binding_link(&HashMap::from([(1, taker)]), p[0] == 1, &v), Some(1));
-            assert_eq!(binding_link(&HashMap::from([(1, sender)]), p[0] == 1, &v), None);
+        for (a_dialed, kinds) in [(true, (false, true)), (false, (true, false))] {
+            let (a, b) = (BindValues::of(&[5; 32], a_dialed), BindValues::of(&[5; 32], !a_dialed));
+            let ((ka, va), (kb, vb)) = (sent(&a, &A), sent(&b, &B));
+            assert_eq!((ka, kb), kinds);
+            assert_ne!(va, vb);
+            let at_a = HashMap::from([(1, a), (2, BindValues::of(&[6; 32], a_dialed))]);
+            let at_b = HashMap::from([(1, b), (2, BindValues::of(&[7; 32], !a_dialed))]);
+            assert_eq!(binding_link(&at_b, ka, &va, &A), Some(1));
+            assert_eq!(binding_link(&at_a, kb, &vb, &B), Some(1));
+            // sent back to the end that made it, or under the other kind
+            assert_eq!(binding_link(&at_a, ka, &va, &B), None);
+            assert_eq!(binding_link(&at_a, kb, &va, &B), None);
+            assert_eq!(binding_link(&at_b, kb, &va, &A), None);
+            // M got A's value inside its own session with A, and passes it to B as its own; and
+            // another device of A's account does the same
+            for x in [M, (A.0, [9; 16]), (M.0, A.1)] {
+                assert_eq!(binding_link(&at_b, ka, &va, &x), None);
+            }
         }
+    }
+
+    /// §15.34: a forged or unknown value matches no link.
+    #[test]
+    fn a_forged_or_unknown_binding_matches_no_link() {
+        let at_b = HashMap::from([(1, BindValues::of(&[5; 32], false))]);
+        for v in [[0u8; 16], [9; 16]] {
+            assert!([true, false].iter().all(|k| binding_link(&at_b, *k, &v, &A).is_none()));
+        }
+        assert_eq!(binding_link(&HashMap::new(), false, &[1; 16], &A), None, "no link at all");
     }
 }
 
@@ -6187,12 +6205,24 @@ mod binding_step_tests {
     const NODE: [u8; 32] = [0x77; 32];
     const NOW: u64 = T0 + 60_000;
 
-    /// The value of `kind` for link `l`, as its ends compute it (`up` gives it the secret `[l; 32]`).
-    fn value(l: u64, kind: u8) -> Vec<u8> {
+    /// The value of `kind` for link `l` from device `who`, as the spec has it (`up` gives the link
+    /// the secret `[l; 32]`).
+    fn value_of(l: u64, kind: u8, who: &DevKey) -> Vec<u8> {
         let mut m = [l as u8; 33];
         m[32] = kind;
-        let v = *hp_crypto::derive_key::<16>(&hp_crypto::labels::ROUTE_LINK_BINDING, &m).expose_secret();
-        [&[kind][..], &v[..]].concat()
+        let k = hp_crypto::derive_key::<32>(&hp_crypto::labels::ROUTE_LINK_BINDING, &m);
+        let v = hp_crypto::keyed_hash(&k, &[&who.0[..], &who.1[..]].concat());
+        [&[kind][..], &v[..16]].concat()
+    }
+
+    /// B's.
+    fn value(l: u64, kind: u8) -> Vec<u8> {
+        value_of(l, kind, &(B, BD))
+    }
+
+    /// E's.
+    fn value_e(w: &World, l: u64, kind: u8) -> Vec<u8> {
+        value_of(l, kind, &(w.o.e.account_id, w.o.e.device.device_id))
     }
 
     fn up(eng: &mut Engine, id: u64, dialed: bool) {
@@ -6270,7 +6300,7 @@ mod binding_step_tests {
             let sent = at_b(&mut w, &mut eng);
             assert_eq!(sent.len(), 1, "E sends its value of link 7");
             let kind = sent[0][0];
-            assert_eq!(sent[0], value(7, kind));
+            assert_eq!(sent[0], value_e(&w, 7, kind));
             for _ in 0..2 {
                 from_b(&mut w, &mut eng, sent[0].clone(), 7);
                 assert_eq!(bound(&eng), vec![], "E's own value binds nothing (E dialed: {dialed})");
@@ -6283,6 +6313,24 @@ mod binding_step_tests {
             from_b(&mut w, &mut eng, value(7, 1 - kind), 7);
             assert_eq!(bound(&eng), vec![(7, (B, BD))], "the honest other end binds it (E dialed: {dialed})");
             assert!(eng.live.as_ref().unwrap().router.is_bound(7));
+            end(w, eng, rt);
+        }
+    }
+
+    /// Link 7's other end is device X, a contact of E and of B, or another device of B's account. X
+    /// sent B its value of that link (a device offers a contact the link its message came on), and B
+    /// passes it to E in its own session: it binds nothing, since B isn't at that end. Before, E took
+    /// the link for B's, and sent B's messages to X without postage.
+    #[test]
+    fn a_value_that_another_device_made_binds_nothing() {
+        for (seed, dialed) in [(65, true), (66, false)] {
+            let (mut w, mut eng, rt, _mer) = first_contact(&format!("bd-passed-{dialed}"), seed, dialed);
+            for x in [([0x58; 32], [0x59; 16]), (B, [0x5A; 16]), ([0x58; 32], BD)] {
+                from_b(&mut w, &mut eng, value_of(7, u8::from(dialed), &x), 7);
+                assert_eq!(bound(&eng), vec![], "E dialed: {dialed}");
+            }
+            from_b(&mut w, &mut eng, value(7, u8::from(dialed)), 7);
+            assert_eq!(bound(&eng), vec![(7, (B, BD))], "control: B's own");
             end(w, eng, rt);
         }
     }
@@ -6309,7 +6357,7 @@ mod binding_step_tests {
             from_b(&mut w, &mut eng, value(8, u8::from(dialed)), 8);
             assert_eq!(bound(&eng), vec![(7, (B, BD)), (8, (B, BD))]);
             let own_kind = u8::from(!dialed);
-            assert_eq!(at_b(&mut w, &mut eng), vec![value(8, own_kind)], "the answer is E's own value");
+            assert_eq!(at_b(&mut w, &mut eng), vec![value_e(&w, 8, own_kind)], "the answer is E's own value");
             from_b(&mut w, &mut eng, value(8, u8::from(dialed)), 8);
             assert_eq!(at_b(&mut w, &mut eng), Vec::<Vec<u8>>::new(), "once");
             end(w, eng, rt);
@@ -10749,6 +10797,11 @@ mod duty_tests {
         }
     }
 
+    /// `who`'s value of a link that this device dialed and `who` accepted.
+    fn theirs(link: u64, who: DevKey) -> [u8; 16] {
+        BindValues::value(&BindValues::of(&[link as u8; 32], true).other, &who)
+    }
+
     /// Orch's condition (M5a §5.4): a contact of the owner claims the tags of the owner's device on a
     /// link and takes an account-tag bundle: it stays on offer to the device itself. The device's
     /// link, bound to it in a session (`apply_bindings`), is what the router records a hand-over
@@ -10775,8 +10828,8 @@ mod duty_tests {
         assert!(meets(&mut m, id, &k, dev, 902, T0 + 6 * DAY + 10_000), "and leaves it on offer");
         let bind = |m: &mut Eng, link: u64, now: u64| {
             let live = m.e.live.as_mut().unwrap();
-            live.link_bind.insert(link, BindValues { dialed: true, own: [link as u8; 16], other: [link as u8 ^ 0xFF; 16] });
-            live.bindings_in.push((owner, dev, true, [link as u8 ^ 0xFF; 16], None));
+            live.link_bind.insert(link, BindValues::of(&[link as u8; 32], true));
+            live.bindings_in.push((owner, dev, true, theirs(link, (owner, dev)), None));
             live.apply_bindings(now, &mut *m.e.plat.rng);
             assert_eq!(live.bound.get(&link), Some(&(owner, dev)), "control: bound");
         };
@@ -10796,8 +10849,8 @@ mod duty_tests {
         m.e.refresh_contacts();
         let (owner, dev) = (b.id(), device_id(&b));
         let live = m.e.live.as_mut().unwrap();
-        live.link_bind.insert(905, BindValues { dialed: true, own: [5; 16], other: [6; 16] });
-        live.bindings_in.push((owner, dev, true, [6; 16], None));
+        live.link_bind.insert(905, BindValues::of(&[0x89; 32], true));
+        live.bindings_in.push((owner, dev, true, theirs(905, (owner, dev)), None));
         live.apply_bindings(T0 + 1, &mut TestRng::seeded(1));
         assert_eq!(live.router.link_device(905), Some((owner, dev)), "control: proven");
         live.dev.known.retain(|k| k.account != owner);
