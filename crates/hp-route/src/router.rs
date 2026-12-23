@@ -766,7 +766,7 @@ impl Router {
                 "not yet eligible"
             } else if k.peer.summary.as_ref().is_some_and(|s| bloom_test(&k.salt, s, id)) {
                 "in peer summary"
-            } else if self.mine_held(id, &h.bundle).is_some() {
+            } else if self.mine_held(id, h).is_some() {
                 "mine"
             } else if k.peer.interest.is_none() {
                 "no peer interest"
@@ -908,8 +908,15 @@ impl Router {
     }
 
     /// `mine_of` for a held bundle: a cloaked one is foreign until handed over a private link.
-    fn mine_held(&self, id: &[u8; 16], b: &Bundle) -> Option<Mine> {
-        if self.cloaked.contains(id) { None } else { self.mine_of(b) }
+    /// And one with a served owner's mailbox tag is a mailbox's only in an owner's bucket (M5a
+    /// §5.4): this device's own bundles, and copies it carried before the duty, go on as any do.
+    /// Otherwise a mailbox could not send to its owner, nor to anyone whose mailbox key a contact
+    /// gave it as its own.
+    fn mine_held(&self, id: &[u8; 16], h: &Held) -> Option<Mine> {
+        if self.cloaked.contains(id) {
+            return None;
+        }
+        self.mine_of(&h.bundle).filter(|m| *m != Mine::Mailbox || matches!(h.store, StoreKind::Mailbox(_)))
     }
 
     fn mine_of(&self, b: &Bundle) -> Option<Mine> {
@@ -2186,7 +2193,7 @@ impl Router {
         // (at most one duplicate send if the peer had it by another path)
         let in_summary = in_summary && !(self.p.m3_dprime && h.from != From::Own && h.eligible_at_ms > k.peer.summary_ms + self.p.mix_delay_max_ms);
         let tags: Vec<[u8; 8]> = h.bundle.tags()[..4].to_vec();
-        let mine = self.mine_held(id, &h.bundle);
+        let mine = self.mine_held(id, h);
         let (period, pi) = k.peer.interest.as_ref().map(|(p, f)| (*p, Some(f))).unwrap_or((0, None));
         let peer_i = |ts: &[[u8; 8]]| -> bool {
             let Some(f) = pi else { return false };
@@ -2741,7 +2748,7 @@ impl Router {
                     }
                 }
                 _ => {
-                    if self.mine_held(&id, &h.bundle).is_some() {
+                    if self.mine_held(&id, h).is_some() {
                         continue;
                     }
                     let tags = h.bundle.tags();

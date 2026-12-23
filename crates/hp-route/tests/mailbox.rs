@@ -716,3 +716,22 @@ fn the_owners_bucket_is_what_it_would_be_without_the_copying_contact() {
         }
     }
 }
+
+/// A device's own bundle for O goes to O's device although the sender is O's mailbox too, or
+/// serves a contact that gave it O's mailbox key: only a copy in an owner's bucket is one of the
+/// mailbox's. The same for a copy carried since before the duty.
+#[test]
+fn a_mailbox_sends_its_own_and_its_carried_bundles_for_the_owner() {
+    for d in [|| duty(O, 5, MAILBOX_QUOTA_PER_OWNER), || copied_mbox(A_IDS[0], 0)] {
+        let mut rng = TestRng::seeded(27);
+        let mut m = node(7, vec![]);
+        let (x, y) = (to_owner(1, &mut rng, T0), to_owner(2, &mut rng, T0));
+        let (ix, iy) = (*x.bundle_id(), *y.bundle_id());
+        m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+        m.step(Input::SetDuties(vec![d()]), T0, &mut rng);
+        m.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+        let seen = sent_by_0(&contact(&mut [&mut m, &mut device(5, 5)], 1, T0 + 5_000, &mut rng));
+        assert!(seen.contains(&(ix, Case::D)), "its own bundle: {seen:?}");
+        assert!(seen.contains(&(iy, Case::D)), "the carried one: {seen:?}");
+    }
+}
