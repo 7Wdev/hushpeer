@@ -711,11 +711,11 @@ fn revoke(a: &mut App, dev: [u8; 16]) -> Result<(), String> {
 // R3
 
 /// M5a §9.1 **R3**, the move to a new phone: N is linked, then E leaves (`RevokeDevice` of
-/// itself, §3.3). Contacts then reach N only, and E's sealed columns are gone. Leave answers
-/// `NotYet` in the engine today, so the move is then finished from N (`RevokeDevice { E }`, §3.3's
-/// other way) to check the rest.
+/// itself, §3.4). Contacts then reach N only, and E's sealed columns are gone: E reports `Left`,
+/// and its store has no key to open any more. If E's leave fails, the move is finished from N
+/// (`RevokeDevice { E }`, §3.4's other way) to check the rest.
 #[test]
-#[ignore = "needs the leave of M5a §3.3: RevokeDevice of this device answers NotYet"]
+#[ignore = "the leave is built (M5a §3.4), this test not yet run with it"]
 fn r3_move_to_a_new_phone_e_leaves_and_contacts_reach_n_only() {
     const TARGET: f64 = 60.0;
     let _h = heavy();
@@ -746,9 +746,11 @@ fn r3_move_to_a_new_phone_e_leaves_and_contacts_reach_n_only() {
     let to_e = got(&mut f.e, 10, "after the move");
     m.check(to_n, "R3: B reaches N after the move");
     m.check(!to_e, "R3: B no longer reaches E");
-    // §3.3 step 3: the leaving device deletes its sealed columns
-    let sealed = f.e.peek(|s| s.conn().query_row("SELECT (SELECT COUNT(*) FROM session) + (SELECT COUNT(*) FROM address_key_set)", [], |r| r.get::<_, i64>(0)).unwrap_or(-1));
-    m.check(left.is_ok() && sealed == 0, format!("R3: E's sealed columns are gone after it left: {sealed} session and address key set rows remain"));
+    // §3.4 steps 2 to 4: the leaving device destroys its keys and deletes its sealed columns, then
+    // reports it. (`f.e.forget` above may have dropped the event: the store tells as well)
+    let left_now = matches!(Store::open(&f.e.dir, &mut vault(f.e.seed), &mut NoAuth), Err(hp_store::StoreError::Left));
+    eprintln!("[r3] E's vault holds no key: {left_now}, {:.1} s after the command's answer", secs(t0.elapsed()));
+    m.check(left.is_ok() && left_now, "R3: E's keys and sealed columns are gone after it left");
     drop((f.r, f.cs));
     m.assert_none("R3");
 }
