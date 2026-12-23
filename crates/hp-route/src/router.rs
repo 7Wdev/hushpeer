@@ -709,10 +709,11 @@ impl Router {
     }
 
     /// M5a §5.4: the quota of a served owner's bucket (`min(asked, MAILBOX_QUOTA_PER_OWNER)`), or
-    /// `None` if this device does not serve it.
+    /// `None` if this device does not serve it. An asked quota that holds nothing leaves the bucket
+    /// what it has (`MailboxDuty::takes`): `MAILBOX_QUOTA_PER_OWNER`, so its rows in `relay.db` stay.
     pub fn mailbox_quota(&self, owner: &[u8; 32]) -> Option<u64> {
         let q = self.quotas();
-        self.duties.iter().find(|d| d.owner == *owner).map(|d| d.quota.min(q.mailbox_owner))
+        self.duties.iter().any(|d| d.owner == *owner).then(|| self.stores.mailbox_quota(owner, &q))
     }
 
     /// M5a §5.4: the answer to `MailboxAsk { quota }` from `owner` (the caller has already

@@ -823,7 +823,7 @@ fn an_owner_with_quota_0_matches_nothing() {
         m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
         m.step(Input::SetDuties(vec![duty(O, 5, quota)]), T0, &mut rng);
         assert!(in_box(&m, &iy, &O) && m.stores().within(&m.quotas()), "kept");
-        assert_eq!(m.mailbox_quota(&O), Some(quota));
+        assert_eq!(m.mailbox_quota(&O), Some(MAILBOX_QUOTA_PER_OWNER), "the bucket's rows stay in relay.db");
         assert_eq!(handed_to(&mut m, &mut device(5, 5), 1, T0 + 5_000, &mut rng), vec![iy]);
         // and restored after a start, before and after the duties
         let put = m.persist_changes().into_iter().find_map(|c| if let PersistChange::Put { blob, mailbox, .. } = c { Some((blob, mailbox)) } else { None }).expect("its row");
