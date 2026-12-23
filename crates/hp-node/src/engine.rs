@@ -1299,12 +1299,19 @@ impl Engine {
     /// Router extra tags (M3 §5.6): own open invites' invite tags; joiners' LAN bundle and reply tags;
     /// M4 §6.4: the device and account tags of previous own address key sets still in their
     /// listening period (`AKS_OLD_LISTEN`), for contacts that have not yet switched.
+    /// M5a §5.2: and the held own mailbox keys, apart from them: only to recognise what a mailbox
+    /// hands over under them, never advertised.
     fn refresh_extra_tags(&mut self) {
         let Some(live) = self.live.as_mut() else { return };
         let mut tags = Vec::new();
         let now_ms = self.plat.clock.now_ms();
         live.extra_epoch = outbound::epoch_of(now_ms);
         tags.extend(live.old_own_tags(now_ms));
+        if let Ok(held) = account::held_mailbox_keys(&live.store, live.extra_epoch) {
+            let keys = held.recognise.iter().map(|k| SecretBytes::from_array(*k.expose_secret())).collect();
+            let outs = live.router.step(RIn::SetHeldMailboxKeys(keys), now_ms, &mut *self.plat.rng);
+            live.handle_router(outs, now_ms, &mut *self.plat.rng);
+        }
         if let Ok(inv) = account::open_invites(&live.store) {
             for (_, t, _, _) in inv {
                 tags.push(t);
@@ -5453,7 +5460,7 @@ mod anchor_tag_tests {
         let mut rng = TestRng::seeded(3);
         let mut r = Router::new(RouteParams::production(), T0);
         let mbox_key = SecretBytes::from_array([0x55; 32]);
-        let duty = MailboxDuty { owner: [0x0A; 32], quota: MAILBOX_QUOTA_PER_OWNER, owner_tag_key: SecretBytes::from_array([5; 32]), mbox_key: SecretBytes::from_array([0x55; 32]), owner_devices: vec![[5; 16]], serving: true };
+        let duty = MailboxDuty { owner: [0x0A; 32], quota: MAILBOX_QUOTA_PER_OWNER, owner_tag_key: SecretBytes::from_array([5; 32]), prev_tag_keys: vec![], mbox_key: SecretBytes::from_array([0x55; 32]), owner_devices: vec![[5; 16]], serving: true };
         r.step(Input::SetSources { own: TagSource { tag_key: SecretBytes::from_array([7; 32]), device_id: [7; 16] }, duties: vec![duty] }, T0, &mut rng);
         let e = T0 / 86_400_000;
         // orch Q-6d-1: the filter has the current epoch's mailbox tag and the next three's
@@ -7724,6 +7731,11 @@ mod duty_tests {
     /// key of [`serving`], built at `T0`) to that device when it comes six days later: past the
     /// epochs of its interest filter, so by the duty alone (case D').
     fn handed_over(m: &mut Eng, k: &SecretKey32, dev: [u8; 16], seed: u8) -> bool {
+        handed_over_to(m, k, k, dev, seed)
+    }
+
+    /// [`handed_over`] to a device whose own set has the tag key `has`.
+    fn handed_over_to(m: &mut Eng, k: &SecretKey32, has: &SecretKey32, dev: [u8; 16], seed: u8) -> bool {
         use hp_crypto::{postage_mint, tag, TagKind};
         use hp_wire::{BundleFields, BundleKind, Payload};
         const DAY: u64 = 86_400_000;
@@ -7743,7 +7755,7 @@ mod duty_tests {
         assert!(mbox.holds(&id), "control: stored for the owner");
         let now = T0 + 6 * DAY;
         let mut owner = Router::new(RouteParams::production(), now);
-        owner.step(RIn::SetSources { own: TagSource { tag_key: key(k.expose_secret()), device_id: dev }, duties: vec![] }, now, &mut rng);
+        owner.step(RIn::SetSources { own: TagSource { tag_key: key(has.expose_secret()), device_id: dev }, duties: vec![] }, now, &mut rng);
         let link = 900 + u64::from(seed);
         mbox.step(RIn::Tick, now, &mut rng);
         for r in [&mut *mbox, &mut owner] {
@@ -7810,6 +7822,72 @@ mod duty_tests {
         let set = rotated(&mut b);
         control(&mut m, &b.id(), ctype::ADDRESS_KEY_SET, set.encode().unwrap().to_vec(), dev, T0 + 1);
         assert!(handed_over(&mut m, &set.tag_key, dev, 2), "handed over under the owner's new set");
+    }
+
+    /// What a mailbox holds under the owner's previous set goes to the owner's devices: to one with
+    /// the new set (its old one no longer listened on), and to one that missed the rotation. One
+    /// that claims the old set's tags gets nothing made under the new one.
+    #[test]
+    fn what_is_held_under_the_owners_previous_set_is_handed_over() {
+        let (mut m, mut b) = served_owner("duty-prev", 127);
+        let (dev, old) = (device_id(&b), b.set());
+        let set = rotated(&mut b);
+        control(&mut m, &b.id(), ctype::ADDRESS_KEY_SET, set.encode().unwrap().to_vec(), dev, T0 + 1);
+        assert!(handed_over_to(&mut m, &old.tag_key, &set.tag_key, dev, 1), "to a device with the new set");
+        assert!(handed_over_to(&mut m, &old.tag_key, &old.tag_key, dev, 2), "to one that missed the rotation");
+        assert!(!handed_over_to(&mut m, &set.tag_key, &old.tag_key, dev, 3), "nothing of the new set for the old one's tags");
+        // after a start too: the duties are built from the stored sets
+        m.e.live.as_mut().unwrap().set_duties(T0 + 2, &mut TestRng::seeded(1));
+        assert!(handed_over_to(&mut m, &old.tag_key, &set.tag_key, dev, 4));
+    }
+
+    /// The owner's end (M5a §5.2): after a rotation the account's old mailbox keys are held, and a
+    /// bundle under one goes to the session, also once the old set itself is deleted (its
+    /// listening ended) and the keys are only held; they are in no interest filter. When their
+    /// hold ends they are gone from the router and the store.
+    #[test]
+    fn an_own_device_takes_what_a_mailbox_held_under_its_old_keys() {
+        const DAY: u64 = 86_400_000;
+        let mut b = engine("duty-held", 129);
+        {
+            // a set with a mailbox key, as after an accept
+            let live = b.e.live.as_mut().unwrap();
+            let k = live.store.sealer().seal(&mut TestRng::seeded(1), "mailbox_own", "key_sealed", &[0], &[9; 32]).unwrap();
+            live.store.conn().execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (0, ?1, ?2, 2, 5)", params![&[3u8; 32][..], k]).unwrap();
+            account::mailbox_update_tick(&mut live.store, &live.account, T0, &mut TestRng::seeded(2)).unwrap().expect("the key is in the set");
+        }
+        assert_eq!(b.set().mbox_keys[0].expose_secret(), &[9; 32]);
+        rotated(&mut b);
+        let opens = |b: &mut Eng, seed: u8, now: u64| -> bool {
+            use hp_crypto::{postage_mint, tag, TagKind};
+            use hp_wire::{BundleFields, BundleKind, Payload};
+            // to an own device, but under a set this device no longer has: slot 0 tells nothing
+            let tags = [[seed; 8], tag(&SecretBytes::from_array([9; 32]), TagKind::Mailbox, T0 / DAY), [seed ^ 0x55; 8], [seed ^ 0xAA; 8], [seed ^ 0x33; 8]];
+            let mut x = Bundle::new(
+                BundleKind::Msg,
+                BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: ((T0 + 60 * DAY) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new([seed; 408])) },
+            )
+            .unwrap();
+            x.set_postage_nonce(postage_mint(x.bundle_id(), POSTAGE_BITS_MSG).unwrap());
+            let live = b.e.live.as_mut().unwrap();
+            live.router.step(RIn::OracleBundle { bundle: x }, now, &mut TestRng::seeded(3)).iter().any(|o| matches!(o, ROut::ToSession { .. }))
+        };
+        let at = |b: &mut Eng, now: u64| {
+            b.e.plat.clock = Arc::new(At(now));
+            let live = b.e.live.as_mut().unwrap();
+            account::rotation_tick(&mut live.store, &live.account, now, &mut TestRng::seeded(4)).unwrap();
+            b.e.refresh_extra_tags();
+        };
+        at(&mut b, T0);
+        let mbox: Vec<[u8; 8]> = (0..4).map(|i| hp_crypto::tag(&SecretBytes::from_array([9; 32]), hp_crypto::TagKind::Mailbox, T0 / DAY + i)).collect();
+        assert!(b.e.live.as_ref().unwrap().router.listen_tags().iter().all(|t| !mbox.contains(t)), "never advertised");
+        assert!(opens(&mut b, 1, T0), "right after the rotation");
+        at(&mut b, T0 + 20 * DAY);
+        assert!(opens(&mut b, 2, T0 + 20 * DAY), "after its old set is gone");
+        at(&mut b, T0 + 40 * DAY);
+        let live = b.e.live.as_ref().unwrap();
+        assert_eq!(live.store.conn().query_row("SELECT count(*) FROM mailbox_key_held", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "deleted at the end of their hold");
+        assert!(!opens(&mut b, 3, T0 + 40 * DAY));
     }
 
     /// The same for a manifest that adds a device of the served owner.

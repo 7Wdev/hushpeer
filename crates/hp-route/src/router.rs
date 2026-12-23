@@ -1,7 +1,7 @@
 //! The router state machine (spec §4, §6–§11): contact procedure, forwarding, transmit order,
 //! mix-like delay, stores and acks. Pure: time and randomness are arguments.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use hp_crypto::{hash, postage_bits, tag, SecretBytes, TagKind};
 use hp_wire::route::{split, Bloom, Hello, Reassembly, RouteMsg, RoutePart};
@@ -126,6 +126,11 @@ pub enum Input {
     SetDuties(Vec<MailboxDuty>),
     /// M5a §5.6 (test M5): a blocked owner: its duty ends and its bucket is deleted.
     DropDuty([u8; 32]),
+    /// M5a §5.2: this account's own mailbox keys that are no longer in its current set, held for
+    /// what mailboxes still have under them (`mailbox_key_held`). A bundle with a mailbox tag of
+    /// one that reaches this device goes to the session. They are advertised nowhere (interest
+    /// filter, anchors), and nobody is asked for them. Replaces the set; the old keys are wiped.
+    SetHeldMailboxKeys(Vec<SecretBytes<32>>),
     /// Fixed tags this device also listens for, beyond its own and its duties' (M3 §5.6: an
     /// inviter's invite tag; a joiner's LAN invite-bundle tag and reply tag). Replaces the set.
     SetExtraTags(Vec<[u8; 8]>),
@@ -366,6 +371,10 @@ pub struct Router {
     /// Current-epoch owner device tags: (owner, device) → its tag under each of the owner's tag
     /// keys, the current key's first.
     duty_cur: BTreeMap<OwnerDevice, Vec<[u8; 8]>>,
+    /// M5a §5.2: the held own mailbox keys, and their tags for the epochs in which a mailbox could
+    /// have taken a bundle it still holds (as `duty_mbox`).
+    held_keys: Vec<SecretBytes<32>>,
+    held_tags: HashSet<[u8; 8]>,
     tags_epoch: u64,
     period: u64,
     interest: BitFilter,
@@ -430,6 +439,8 @@ impl Router {
             duties: Vec::new(),
             mine: HashMap::new(),
             duty_mbox: HashMap::new(),
+            held_keys: Vec::new(),
+            held_tags: HashSet::new(),
             duty_dev: HashMap::new(),
             extra: Vec::new(),
             served: BTreeMap::new(),
@@ -595,8 +606,22 @@ impl Router {
         for t in &self.extra {
             self.mine.entry(*t).or_insert(Mine::OwnDevice);
         }
+        self.build_held_tags(e);
         self.period = u64::MAX;
         self.mine.iter().filter(|(t, m)| own(m) && !before.contains(*t)).map(|(t, _)| *t).collect()
+    }
+
+    /// The tags of the held own mailbox keys at epoch `e` (`held_tags`).
+    fn build_held_tags(&mut self, e: u64) {
+        let (back, ahead) = (self.p.hold_epochs - 1, self.p.listen_epochs - 1);
+        self.held_tags = self.held_keys.iter().flat_map(|k| (e.saturating_sub(back)..=e.saturating_add(ahead)).map(move |ep| tag(k, TagKind::Mailbox, ep))).collect();
+    }
+
+    /// M5a §5.2: a bundle under a held own mailbox key, none of whose tags is this device's now: it
+    /// was made for the account under a set that is gone. Which device it is for is no longer
+    /// told, so the session tries it; one it cannot open is carried on as any relay's.
+    fn under_held_key(&self, b: &Bundle) -> bool {
+        b.tags()[..4].iter().any(|t| self.held_tags.contains(t))
     }
 
     /// A foreign bundle held before its tag became this device's goes to the session, as it would
@@ -1073,6 +1098,10 @@ impl Router {
                 }
                 self.tags_epoch = u64::MAX;
                 self.tick(now_ms, &mut out);
+            }
+            Input::SetHeldMailboxKeys(keys) => {
+                self.held_keys = keys;
+                self.build_held_tags(epoch_of(now_ms));
             }
             Input::SetExtraTags(tags) => {
                 // only a change rebuilds the tags and the interest filter: an unchanged set sent
@@ -2102,14 +2131,15 @@ impl Router {
         if self.acks.contains(&b.tags()[4]) || self.gossip.contains(&b.tags()[4]) {
             return refuse(out, "acked");
         }
-        if self.contribution == Contribution::Paused && self.mine_of(&b).is_none() {
+        let held_key = self.mine_of(&b).is_none() && self.under_held_key(&b);
+        if self.contribution == Contribution::Paused && !held_key && self.mine_of(&b).is_none() {
             return refuse(out, "paused");
         }
         out.push(Output::Event(RouteEvent::Received { bundle_id: id, link }));
         let now_min = min_of(now_ms);
         // M4 §6.2: an own bundle on a private tag from a non-private link is carried, not taken
         let cloak = link.is_some_and(|l| !self.private_links.contains(&l)) && self.private.contains(&b.tags()[0]) && self.mine_of(&b).is_some();
-        let mine = if cloak { None } else { self.mine_of(&b) };
+        let mine = if cloak { None } else { self.mine_of(&b).or(held_key.then_some(Mine::OwnAccount)) };
         let seq = self.stores.next_seq();
         let delay = self.p.mix_delay_min_ms + u64::from(rng.next_u32()) % (self.p.mix_delay_max_ms - self.p.mix_delay_min_ms + 1);
         let from = match link {

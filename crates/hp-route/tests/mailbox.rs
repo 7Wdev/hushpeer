@@ -999,3 +999,47 @@ fn what_a_mailbox_holds_under_the_owners_previous_tag_key_is_handed_over() {
     assert_eq!(other, want, "the account's bundles to its other device");
     assert!(old_ids.iter().chain(&new_ids).all(|id| in_box(&m, id, &O)), "kept until acked");
 }
+
+/// The other end: a device of O whose old set is gone (its listening ended) still has the old
+/// set's mailbox keys, and takes a bundle under one to the session. They are not in its interest
+/// filter nor among its tags at the anchors, and a bundle the session cannot open (another device's
+/// of O) is carried on like any other.
+#[test]
+fn a_held_mailbox_key_recognises_what_a_mailbox_hands_over() {
+    let mut rng = TestRng::seeded(51);
+    let t = T0 + 12 * DAY;
+    let dev = |held: Vec<SecretBytes<32>>| {
+        let mut r = Router::new(params(), t);
+        let mut rng = TestRng::seeded(61);
+        r.step(Input::SetSources { own: TagSource { tag_key: key(6), device_id: [5; 16] }, duties: vec![] }, t, &mut rng);
+        r.step(Input::SetHeldMailboxKeys(held), t, &mut rng);
+        r
+    };
+    let mut d5 = dev(vec![key(77), key(55)]);
+    let plain = dev(vec![]);
+    assert!(d5.interest() == plain.interest() && d5.listen_tags() == plain.listen_tags(), "never advertised");
+    let session = |r: &mut Router, b: &Bundle, rng: &mut TestRng| r.step(Input::OracleBundle { bundle: b.clone() }, t, rng).iter().any(|o| matches!(o, Output::ToSession { .. }));
+    // built up to 30 epochs ago, or a later slot's tag of the epoch after next
+    for (seed, at) in [(1, t - 30 * DAY), (2, T0), (3, t + 2 * DAY)] {
+        let b = under(5, false, seed, &mut rng, at);
+        assert!(session(&mut d5, &b, &mut rng), "to the session: {seed}");
+    }
+    let b = under(5, false, 4, &mut rng, T0 + 10 * DAY);
+    let id = *b.bundle_id();
+    assert!(!session(&mut dev(vec![]), &b, &mut rng), "control: not without the key");
+    assert!(session(&mut d5, &b, &mut rng));
+    d5.step(Input::DecryptFailed { bundle_id: id }, t, &mut rng);
+    assert_eq!(d5.stores().held.get(&id).map(|h| h.store), Some(StoreKind::Relay), "another device's: carried");
+    let mut stranger = Router::new(params(), t);
+    stranger.step(Input::SetSources { own: TagSource { tag_key: key(9), device_id: [9; 16] }, duties: vec![] }, t, &mut rng);
+    d5.step(Input::Tick, t + 5_000, &mut rng);
+    let seen = contact(&mut [&mut d5, &mut stranger], 1, t + 5_000, &mut rng);
+    assert_eq!(sent_by_0(&seen), vec![(id, Case::R)], "and goes on");
+    // under none of the keys once they are gone (their hold ended)
+    d5.step(Input::SetHeldMailboxKeys(vec![]), t, &mut rng);
+    assert!(!session(&mut d5, &under(5, false, 6, &mut rng, T0), &mut rng));
+    // paused, it still takes its own
+    let mut d5 = dev(vec![key(55)]);
+    d5.step(Input::SetContribution(hp_route::Contribution::Paused), t, &mut rng);
+    assert!(session(&mut d5, &under(5, false, 7, &mut rng, T0), &mut rng));
+}

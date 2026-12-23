@@ -38,6 +38,7 @@ use hp_wire::session::ctype;
 use hp_wire::sync::{sync_kind, MailboxAnswer, MailboxAsk, MailboxRelease, SyncOp};
 use hp_wire::SecretKey32;
 use rand_core::CryptoRng;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 type Acc = [u8; 32];
@@ -301,18 +302,24 @@ pub(crate) fn serves(store: &Store, owner: &Acc) -> bool {
 }
 
 /// The router's duties (orch Q-6d-5: always the whole set): every served owner, serving or
-/// released, with its bucket's quota, its current tag key and the devices of its manifest. An
-/// owner whose address key set is not known here is left out (it cannot be handed over to).
+/// released, with its bucket's quota, its current tag key and the devices of its manifest, and the
+/// tag key of its previous set while that is stored (the newest two are, M1a §8.3): only to hand
+/// over what its bucket holds under it. An owner whose address key set is not known here is left
+/// out (it cannot be handed over to).
 pub(crate) fn router_duties(store: &Store) -> Vec<hp_route::MailboxDuty> {
     let Ok(duties) = mailbox_store::duties(store) else { return Vec::new() };
     let mut out = Vec::with_capacity(duties.len());
     for d in duties {
-        let Ok(Some(set)) = account::current_aks(store, &d.owner) else { continue };
+        let Ok(sets) = account::usable_aks(store, &d.owner, 2) else { continue };
+        let Some((set, older)) = sets.split_first() else { continue };
+        // a mailbox update keeps the tag key (V6)
+        let prev = older.iter().filter(|s| !bool::from(s.tag_key.expose_secret()[..].ct_eq(&set.tag_key.expose_secret()[..])));
         let devices = account::load_manifest(store, &d.owner).ok().flatten().map(|(m, _)| m.devices.iter().map(|x| x.device_id).collect()).unwrap_or_default();
         out.push(hp_route::MailboxDuty {
             owner: d.owner,
             quota: d.quota,
             owner_tag_key: SecretBytes::from_array(*set.tag_key.expose_secret()),
+            prev_tag_keys: prev.map(|s| SecretBytes::from_array(*s.tag_key.expose_secret())).collect(),
             mbox_key: SecretBytes::from_array(*d.key.expose_secret()),
             owner_devices: devices,
             serving: d.serving,
