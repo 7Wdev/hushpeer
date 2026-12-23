@@ -395,16 +395,15 @@ struct Live {
     /// first index where it changed).
     last_order: HashMap<[u8; 32], Vec<[u8; 8]>>,
     /// M4 §15.15 ("send first, stamp later"; provisional for orch): each internet link's binding
-    /// values, offer and answer, `derive_key(ROUTE_LINK_BINDING, link_secret ‖ kind)[..16]`, which
-    /// only its two ends can compute.
-    link_bind: HashMap<u64, ([u8; 16], [u8; 16])>,
+    /// values, this end's and the other end's.
+    link_bind: HashMap<u64, BindValues>,
     /// Links authenticated as a contact's device: the contact named, inside the end-to-end
     /// session, a binding value of this link. Link → (contact account, device), the device of the
     /// session the binding came in (issue #1, 7808489675: kept per device, so a row to one device
     /// of a contact never goes without postage on another device's link).
     bound: BTreeMap<u64, DevKey>,
-    /// Link bindings this device sent: (contact, link, answer?).
-    hinted: BTreeSet<([u8; 32], u64, bool)>,
+    /// Link bindings this device sent: (contact, link), this end's value of that link.
+    hinted: BTreeSet<([u8; 32], u64)>,
     /// Envelopes (`h16`) whose bundles are always stamped: the link bindings themselves.
     must_stamp: BTreeSet<[u8; 16]>,
     /// Own bundles sent without postage: outbox row → (bound links, when built). One link for a
@@ -1510,7 +1509,7 @@ impl Engine {
     fn link(&mut self, e: LinkEvent, now: u64) {
         let Some(live) = self.live.as_mut() else { return };
         match e {
-            LinkEvent::Up { id, link_secret, metered, kind, peer, .. } => {
+            LinkEvent::Up { id, link_secret, metered, kind, peer, dialed, .. } => {
                 if kind != hp_link::LinkKind::Lan
                     && let Some(n) = &self.net
                 {
@@ -1523,13 +1522,7 @@ impl Engine {
                 // M4 §15.15: internet links only (contacts see each other's addresses through
                 // presence anyway; a radio neighbour learns nothing new)
                 if kind != hp_link::LinkKind::Lan {
-                    let v = |k: u8| -> [u8; 16] {
-                        let mut m = [0u8; 33];
-                        m[..32].copy_from_slice(&link_secret);
-                        m[32] = k;
-                        *hp_crypto::derive_key::<16>(&hp_crypto::labels::ROUTE_LINK_BINDING, &m).expose_secret()
-                    };
-                    live.link_bind.insert(id, (v(0), v(1)));
+                    live.link_bind.insert(id, BindValues::of(&link_secret, dialed));
                     live.link_node.insert(id, peer);
                 }
                 let outs = live.router.step(RIn::LinkUp { link: id, frame: FrameSize::M, link_secret, uplink: false, metered }, now, &mut *self.plat.rng);
@@ -1555,6 +1548,7 @@ impl Engine {
                 live.pace.remove(&id);
                 live.flow_limit.link_down(id);
                 live.link_bind.remove(&id);
+                live.hinted.retain(|(_, l)| *l != id);
                 live.link_node.remove(&id);
                 live.repair.link_down(id, now);
                 // M5a §4.4: a list for this link not sent yet is dropped (the next round re-sends)
@@ -2758,14 +2752,45 @@ impl Engine {
 }
 
 /// A link binding received in a session (M4 §15.15): the contact, its device (both from the
-/// session that opened it), whether it is an answer, the value, and the link the bundle came on.
+/// session that opened it), its kind (1: from a link's accepting end), the value, and the link the
+/// bundle came on.
 type BindingIn = ([u8; 32], [u8; 16], bool, [u8; 16], Option<u64>);
 
-/// M4 §15.15, §15.34: the link whose binding value `value` is (`answer`: its answer value, else its
-/// offer value), compared in constant time. Only this device and the link's other end can compute
-/// those values (they come from the link secret), so a forged or unknown value matches none.
-fn binding_link(link_bind: &HashMap<u64, ([u8; 16], [u8; 16])>, answer: bool, value: &[u8; 16]) -> Option<u64> {
-    link_bind.iter().find(|(_, (o, a))| bool::from(if answer { a.ct_eq(value) } else { o.ct_eq(value) })).map(|(l, _)| *l)
+/// M4 §15.15: the two binding values of an internet link, `derive_key(ROUTE_LINK_BINDING,
+/// link_secret ‖ kind)[..16]`, which only its two ends can compute. The kind is the sending end's
+/// role on the link: 0 for the end that dialed it, 1 for the end that accepted it. An end only
+/// ever sends its own value, to whatever contact, and only the other end's binds the link: a value
+/// that comes back to the end that sent it proves nothing about who sent it back.
+#[derive(Clone, Copy)]
+struct BindValues {
+    dialed: bool,
+    own: [u8; 16],
+    other: [u8; 16],
+}
+
+impl BindValues {
+    fn of(link_secret: &[u8; 32], dialed: bool) -> Self {
+        let v = |accepted: bool| -> [u8; 16] {
+            let mut m = zeroize::Zeroizing::new([0u8; 33]);
+            m[..32].copy_from_slice(link_secret);
+            m[32] = u8::from(accepted);
+            *hp_crypto::derive_key::<16>(&hp_crypto::labels::ROUTE_LINK_BINDING, &m[..]).expose_secret()
+        };
+        Self { dialed, own: v(!dialed), other: v(dialed) }
+    }
+
+    /// The payload of this end's `LINK_BINDING`: its kind and value.
+    fn payload(&self) -> Vec<u8> {
+        [&[u8::from(!self.dialed)][..], &self.own[..]].concat()
+    }
+}
+
+/// M4 §15.15, §15.34: the link whose other end's binding value `value` is (`accepted`: its kind is
+/// 1), compared in constant time. Only this device and the link's other end can compute that value
+/// (it comes from the link secret), and this device never sends it, so a forged or unknown value,
+/// and one of this device's own that was sent back, matches none.
+fn binding_link(link_bind: &HashMap<u64, BindValues>, accepted: bool, value: &[u8; 16]) -> Option<u64> {
+    link_bind.iter().find(|(_, v)| v.dialed == accepted && bool::from(v.other.ct_eq(value))).map(|(l, _)| *l)
 }
 
 /// M4 §15.15: the tier-5 hint from the settings table: `account (32) ‖ device (16) ‖ until_ms
@@ -3367,18 +3392,17 @@ impl Live {
         address_of(&self.store, &self.account, &self.contacts, acc, dev, now)
     }
 
-    /// M4 §15.15: sends `peer` the offer or the answer value of link `l` (once per contact, link
-    /// and kind; internet links only), in session `sid` if given (an inviter's, before the
-    /// requester's manifest is known), else to the contact's devices. Always stamped: the receiver
-    /// has no bound link to take it on until it has read one.
-    fn send_link_binding(&mut self, peer: &[u8; 32], sid: Option<[u8; 16]>, l: u64, answer: bool, now: u64, rng: &mut dyn CryptoRng) {
-        let Some((offer, ans)) = self.link_bind.get(&l).copied() else { return };
-        if self.hinted.contains(&(*peer, l, answer)) {
+    /// M4 §15.15: sends `peer` this end's value of link `l` (once per contact and link; internet
+    /// links only), in session `sid` if given (an inviter's, before the requester's manifest is
+    /// known), else to the contact's devices. Always stamped: the receiver has no bound link to
+    /// take it on until it has read one.
+    fn send_link_binding(&mut self, peer: &[u8; 32], sid: Option<[u8; 16]>, l: u64, now: u64, rng: &mut dyn CryptoRng) {
+        let Some(values) = self.link_bind.get(&l).copied() else { return };
+        if self.hinted.contains(&(*peer, l)) {
             return;
         }
         let parents = self.dev.graphs.get(peer).map(|g| g.parents_for_new()).unwrap_or_default();
-        let value = if answer { ans } else { offer };
-        let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: now, parents, payload: [&[u8::from(answer)][..], &value[..]].concat() };
+        let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: now, parents, payload: values.payload() };
         let evs = match sid {
             Some(s) => self.dev.send_in_session(&s, &c, now, rng),
             None => self.dev.send_content(peer, &c, now, rng),
@@ -3389,7 +3413,7 @@ impl Live {
             Err(SessionError::Malformed) => return self.refused.push((ctype::LINK_BINDING, SessionError::Malformed)),
             Err(_) => return,
         };
-        self.hinted.insert((*peer, l, answer));
+        self.hinted.insert((*peer, l));
         let first = self.out.len();
         self.emit_rows(peer, evs, now);
         let n = self.out.len() - first;
@@ -3407,23 +3431,22 @@ impl Live {
             || c.query_row("SELECT 1 FROM contact WHERE account_id = ?1 AND provisional != 0", [&peer[..]], |_| Ok(())).is_ok()
     }
 
-    /// M4 §15.15: the link bindings received this iteration. A contact that names a binding value
-    /// of one of this device's links holds that link's secret, so it is that link's other end (the
-    /// session authenticated the contact). An offer that matches is answered with the same link's
-    /// answer value (which the offer did not reveal): in a first contact always, otherwise once,
-    /// when the offer newly binds the link (M4 §15.16: the contact offered it because bundles it
-    /// sent without postage wait on it). An offer that matches no link (it came through a relay,
-    /// or that link closed) is met with an offer of the link the contact's message came on, when
-    /// this device wants a binding to the contact itself.
+    /// M4 §15.15: the link bindings received this iteration. A contact that names the other end's
+    /// value of one of this device's links has it from that link's other end, which holds the
+    /// link's secret, so it is that end (the session authenticated the contact). It is answered
+    /// with this end's value of the link, once, unless that went already (both ends may offer a
+    /// link at once): the contact offered it because it wants the binding too (M4 §15.16: bundles
+    /// it sent without postage wait on it). A value that matches no link (it came through a relay,
+    /// that link closed, or it is this device's own, sent back) is met with this end's value of the
+    /// link the contact's message came on, when this device wants a binding to the contact itself.
     fn apply_bindings(&mut self, now: u64, rng: &mut dyn CryptoRng) {
         let ins = std::mem::take(&mut self.bindings_in);
         if ins.is_empty() {
             return;
         }
         let mut changed = Vec::new();
-        for (peer, dev, answer, value, arrived) in ins {
-            let hit = binding_link(&self.link_bind, answer, &value);
-            let mut fresh = false;
+        for (peer, dev, accepted, value, arrived) in ins {
+            let hit = binding_link(&self.link_bind, accepted, &value);
             let key = (peer, dev);
             if let Some(l) = hit
                 && self.bound.insert(l, key) != Some(key)
@@ -3432,17 +3455,13 @@ impl Live {
                     self.node_of.insert(key, n);
                 }
                 changed.push(key);
-                fresh = true;
                 // §15.34: the internet node matches the link to this contact device at once
                 self.contact_bound.push((l, peer, dev));
-                trace(format_args!("link bound to a contact ({})", if answer { "answer" } else { "offer" }));
-            }
-            if answer {
-                continue;
+                trace(format_args!("link bound to a contact ({} the link)", if accepted { "it accepted" } else { "it dialed" }));
             }
             match (hit, arrived) {
-                (Some(l), _) if fresh || self.in_first_contact(&peer) => self.send_link_binding(&peer, None, l, true, now, rng),
-                (None, Some(a)) if self.wants_rebind(&key) => self.send_link_binding(&peer, None, a, false, now, rng),
+                (Some(l), _) => self.send_link_binding(&peer, None, l, now, rng),
+                (None, Some(a)) if self.wants_rebind(&key) => self.send_link_binding(&peer, None, a, now, rng),
                 _ => {}
             }
         }
@@ -3487,7 +3506,7 @@ impl Live {
             return;
         }
         for l in cands {
-            self.send_link_binding(&key.0, None, l, false, now, rng);
+            self.send_link_binding(&key.0, None, l, now, rng);
         }
     }
 
@@ -3498,7 +3517,7 @@ impl Live {
         let keys: BTreeSet<DevKey> = self.lost_bound.values().map(|(k, _)| *k).filter(|k| self.node_of.get(k) == Some(&n) && !self.bound.values().any(|b| b == k)).collect();
         for k in keys {
             if self.wants_rebind(&k) {
-                self.send_link_binding(&k.0, None, l, false, now, rng);
+                self.send_link_binding(&k.0, None, l, now, rng);
             }
         }
     }
@@ -4328,7 +4347,7 @@ impl Live {
                             // M4 §15.15: the binding of the link the request came on, ahead of the
                             // ack, so the joiner knows it before it sends its identity
                             if let Some(l) = req_link {
-                                self.send_link_binding(&requester_id, Some(session_id), l, false, now, rng);
+                                self.send_link_binding(&requester_id, Some(session_id), l, now, rng);
                             }
                             if let Ok(env) = <[u8; ENVELOPE_LEN]>::try_from(ack.as_slice()) {
                                 let mut r = OutRow::bare(env);
@@ -4764,21 +4783,185 @@ mod order_tests {
 
 #[cfg(test)]
 mod binding_tests {
-    use super::binding_link;
+    use super::{binding_link, BindValues};
     use std::collections::HashMap;
 
     /// §15.34: only a binding value derived from a link's secret matches that link; a forged or
-    /// unknown value matches none, nor does an offer value presented as an answer.
+    /// unknown value matches none, nor does a value presented under the other kind, nor this end's
+    /// own value, under either kind.
     #[test]
     fn a_forged_or_unknown_binding_matches_no_link() {
-        let mut lb: HashMap<u64, ([u8; 16], [u8; 16])> = HashMap::new();
-        lb.insert(7, ([1; 16], [2; 16]));
-        lb.insert(8, ([3; 16], [4; 16]));
-        assert_eq!(binding_link(&lb, false, &[1; 16]), Some(7), "the offer of link 7");
-        assert_eq!(binding_link(&lb, true, &[4; 16]), Some(8), "the answer of link 8");
+        let mut lb: HashMap<u64, BindValues> = HashMap::new();
+        // link 7 was accepted here (its other end dialed: kind 0), link 8 dialed (kind 1)
+        lb.insert(7, BindValues { dialed: false, own: [2; 16], other: [1; 16] });
+        lb.insert(8, BindValues { dialed: true, own: [3; 16], other: [4; 16] });
+        assert_eq!(binding_link(&lb, false, &[1; 16]), Some(7), "the dialing end's value of link 7");
+        assert_eq!(binding_link(&lb, true, &[4; 16]), Some(8), "the accepting end's value of link 8");
         assert_eq!(binding_link(&lb, false, &[9; 16]), None, "a forged value");
-        assert_eq!(binding_link(&lb, true, &[1; 16]), None, "an offer value presented as an answer");
+        assert_eq!(binding_link(&lb, true, &[1; 16]), None, "a value presented under the other kind");
+        for own in [[2; 16], [3; 16]] {
+            assert_eq!(binding_link(&lb, false, &own), None, "this end's own value");
+            assert_eq!(binding_link(&lb, true, &own), None, "this end's own value");
+        }
         assert_eq!(binding_link(&HashMap::new(), false, &[1; 16]), None, "no link at all");
+    }
+
+    /// The two ends of a link derive the same pair of values with the roles swapped: what one
+    /// sends is what the other takes.
+    #[test]
+    fn each_end_takes_what_the_other_sends() {
+        let (d, a) = (BindValues::of(&[5; 32], true), BindValues::of(&[5; 32], false));
+        assert_eq!((d.own, d.other), (a.other, a.own));
+        assert_ne!(d.own, d.other);
+        assert_eq!((d.payload()[0], a.payload()[0]), (0, 1));
+        for (sender, taker) in [(d, a), (a, d)] {
+            let p = sender.payload();
+            let v: [u8; 16] = p[1..].try_into().unwrap();
+            assert_eq!(binding_link(&HashMap::from([(1, taker)]), p[0] == 1, &v), Some(1));
+            assert_eq!(binding_link(&HashMap::from([(1, sender)]), p[0] == 1, &v), None);
+        }
+    }
+}
+
+/// M4 §15.15: the link bindings as the engine takes and sends them, on the state of
+/// `revoke_step_tests::world`: E's engine with a session to contact B.
+#[cfg(test)]
+mod binding_step_tests {
+    use super::own_fixture::{B, BD, T0};
+    use super::revoke_step_tests::{at_b_all, outbox, start, world, Inputs, World};
+    use super::{Engine, DevKey};
+    use hp_crypto::test_rng::TestRng;
+    use hp_link::{LinkEvent, LinkKind};
+    use hp_session::Event as SEv;
+    use hp_store::sql::params;
+    use hp_wire::session::{ctype, ContentObject};
+
+    const NODE: [u8; 32] = [0x77; 32];
+    const NOW: u64 = T0 + 60_000;
+
+    /// The value of `kind` for link `l`, as its ends compute it (`up` gives it the secret `[l; 32]`).
+    fn value(l: u64, kind: u8) -> Vec<u8> {
+        let mut m = [l as u8; 33];
+        m[32] = kind;
+        let v = *hp_crypto::derive_key::<16>(&hp_crypto::labels::ROUTE_LINK_BINDING, &m).expose_secret();
+        [&[kind][..], &v[..]].concat()
+    }
+
+    fn up(eng: &mut Engine, id: u64, dialed: bool) {
+        eng.link(LinkEvent::Up { id, peer: NODE, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind: LinkKind::Internet, dialed }, NOW);
+    }
+
+    /// E in a first contact with B (provisional), started, with internet link 7 up.
+    fn first_contact(name: &str, seed: u64, dialed: bool) -> (World, Engine, tokio::runtime::Runtime, Inputs) {
+        let mut w = world(name, seed);
+        w.o.store_e.conn().execute("UPDATE contact SET provisional = 1, provisional_until_ms = ?2 WHERE account_id = ?1", params![&B[..], (NOW + 86_400_000) as i64]).unwrap();
+        let vault = std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1)));
+        let (mut eng, rt, mer, _) = start(&w.o.dirs[0], Box::new(vault), NOW, 3);
+        up(&mut eng, 7, dialed);
+        (w, eng, rt, mer)
+    }
+
+    /// B's device sends E a link binding `payload`; its bundle came on link `on`. One step.
+    fn from_b(w: &mut World, eng: &mut Engine, payload: Vec<u8>, on: u64) {
+        let (own, ed) = (w.o.e.account_id, w.o.e.device.device_id);
+        let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: NOW, parents: vec![], payload };
+        let evs = w.dev_b.send_content(&own, &c, NOW, &mut w.o.rng).unwrap();
+        let ev = eng.ev.clone();
+        let live = eng.live.as_mut().unwrap();
+        for e in &evs {
+            if let SEv::Emit { envelope, to } = e
+                && to.is_none_or(|t| t.account == own && t.device == ed)
+            {
+                let tag = live.next_tag;
+                live.next_tag += 1;
+                let out = live.dev.deliver(tag, envelope, NOW, &mut *eng.plat.rng);
+                live.deliver_link = Some(on);
+                live.session_events(out, &ev, NOW);
+                live.deliver_link = None;
+            }
+        }
+        live.dirty = true;
+        eng.commit_and_release();
+    }
+
+    /// The link bindings E sent that B had not read yet.
+    fn at_b(w: &mut World, eng: &mut Engine) -> Vec<Vec<u8>> {
+        // a second step commits what the first one's bindings queued
+        eng.live.as_mut().unwrap().dirty = true;
+        eng.commit_and_release();
+        let rows = outbox(&eng.live.as_ref().unwrap().store);
+        let (own, n) = (w.o.e.account_id, w.o.n.device.device_id);
+        let (got, _) = at_b_all(&rows, &own, &n, &mut w.dev_b, &mut w.tag, &mut w.o.rng, NOW);
+        got.into_iter().filter(|(c, _)| *c == ctype::LINK_BINDING).map(|(_, p)| p).collect()
+    }
+
+    fn bound(eng: &Engine) -> Vec<(u64, DevKey)> {
+        eng.live.as_ref().unwrap().bound.iter().map(|(l, k)| (*l, *k)).collect()
+    }
+
+    fn end(w: World, eng: Engine, rt: tokio::runtime::Runtime) {
+        drop(eng);
+        drop(rt);
+        w.o.cleanup();
+    }
+
+    /// A contact (or a requester) that is not at the other end of link 7 sends E's own value back:
+    /// it binds nothing, however often it is sent, and E never gives away the value that would.
+    /// The end that does hold the link's secret still binds it, whichever end dialed.
+    #[test]
+    fn a_binding_value_sent_back_binds_nothing() {
+        for (seed, dialed) in [(61, true), (62, false)] {
+            let (mut w, mut eng, rt, _mer) = first_contact(&format!("bd-echo-{dialed}"), seed, dialed);
+            // B names a link E does not have: E offers the link that message came on
+            from_b(&mut w, &mut eng, value(200, 0), 7);
+            let sent = at_b(&mut w, &mut eng);
+            assert_eq!(sent.len(), 1, "E sends its value of link 7");
+            let kind = sent[0][0];
+            assert_eq!(sent[0], value(7, kind));
+            for _ in 0..2 {
+                from_b(&mut w, &mut eng, sent[0].clone(), 7);
+                assert_eq!(bound(&eng), vec![], "E's own value binds nothing (E dialed: {dialed})");
+                assert!(!eng.live.as_ref().unwrap().router.is_bound(7), "and the link's token bucket stays");
+            }
+            for p in at_b(&mut w, &mut eng) {
+                assert_eq!(p, sent[0], "E never sends the other end's value");
+            }
+            // the other value, which only the link's other end can compute
+            from_b(&mut w, &mut eng, value(7, 1 - kind), 7);
+            assert_eq!(bound(&eng), vec![(7, (B, BD))], "the honest other end binds it (E dialed: {dialed})");
+            assert!(eng.live.as_ref().unwrap().router.is_bound(7));
+            end(w, eng, rt);
+        }
+    }
+
+    /// Both ends offer the same link at once: each has sent its value before the other's comes.
+    /// The two values differ by the ends' roles, so both ends bind. Without a value of its own on
+    /// the way, an end answers the other's once.
+    #[test]
+    fn both_ends_may_offer_a_link_at_once() {
+        let mut kinds = Vec::new();
+        for (seed, dialed) in [(63, true), (64, false)] {
+            let (mut w, mut eng, rt, _mer) = first_contact(&format!("bd-both-{dialed}"), seed, dialed);
+            eng.live.as_mut().unwrap().node_of.insert((B, BD), NODE);
+            eng.live.as_mut().unwrap().rebind(&(B, BD), NOW, &mut TestRng::seeded(5));
+            let sent = at_b(&mut w, &mut eng);
+            assert_eq!(sent.len(), 1, "E offers link 7");
+            kinds.push(sent[0][0]);
+            // the other end offered it at the same time, not having read E's
+            from_b(&mut w, &mut eng, value(7, u8::from(dialed)), 7);
+            assert_eq!(bound(&eng), vec![(7, (B, BD))], "bound by the other end's own offer (E dialed: {dialed})");
+            assert_eq!(at_b(&mut w, &mut eng), Vec::<Vec<u8>>::new(), "nothing more to send: E's value is out");
+            // a replacement link that the other end offers first: E binds it and answers once
+            up(&mut eng, 8, dialed);
+            from_b(&mut w, &mut eng, value(8, u8::from(dialed)), 8);
+            assert_eq!(bound(&eng), vec![(7, (B, BD)), (8, (B, BD))]);
+            let own_kind = u8::from(!dialed);
+            assert_eq!(at_b(&mut w, &mut eng), vec![value(8, own_kind)], "the answer is E's own value");
+            from_b(&mut w, &mut eng, value(8, u8::from(dialed)), 8);
+            assert_eq!(at_b(&mut w, &mut eng), Vec::<Vec<u8>>::new(), "once");
+            end(w, eng, rt);
+        }
+        assert_eq!(kinds, vec![0, 1], "the two ends of a link offer different values");
     }
 }
 
@@ -7294,19 +7477,19 @@ mod revoke_step_tests {
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
 
-    struct At(u64);
+    pub(super) struct At(u64);
     impl Clock for At {
         fn now_ms(&self) -> u64 {
             self.0
         }
     }
 
-    type Inputs = mpsc::UnboundedReceiver<EngineInput>;
-    type Events = mpsc::UnboundedReceiver<Event>;
+    pub(super) type Inputs = mpsc::UnboundedReceiver<EngineInput>;
+    pub(super) type Events = mpsc::UnboundedReceiver<Event>;
 
     /// E's engine on its stored state at `now`, without links (as `publish_crash_tests`), with
     /// its own inputs (the off-thread work's results) and its events.
-    fn start(dir: &std::path::Path, vault: Box<dyn KeyVault + Send>, now: u64, seed: u64) -> (Engine, tokio::runtime::Runtime, Inputs, Events) {
+    pub(super) fn start(dir: &std::path::Path, vault: Box<dyn KeyVault + Send>, now: u64, seed: u64) -> (Engine, tokio::runtime::Runtime, Inputs, Events) {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let (me, mer) = mpsc::unbounded_channel();
         let (ev, evr) = mpsc::unbounded_channel();
@@ -7334,9 +7517,9 @@ mod revoke_step_tests {
         plat.vault
     }
 
-    type Row = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+    pub(super) type Row = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 
-    fn outbox(s: &Store) -> Vec<Row> {
+    pub(super) fn outbox(s: &Store) -> Vec<Row> {
         let mut st = s.conn().prepare("SELECT envelope, to_account, to_device FROM outbox ORDER BY out_id").unwrap();
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().flatten().collect()
     }
@@ -7349,7 +7532,7 @@ mod revoke_step_tests {
     }
 
     /// As `at_b`, with every content object B takes, of any type.
-    fn at_b_all(rows: &[Row], own: &[u8; 32], n: &[u8; 16], b: &mut Device, tag: &mut u64, rng: &mut TestRng, now: u64) -> (Vec<(u8, Vec<u8>)>, usize) {
+    pub(super) fn at_b_all(rows: &[Row], own: &[u8; 32], n: &[u8; 16], b: &mut Device, tag: &mut u64, rng: &mut TestRng, now: u64) -> (Vec<(u8, Vec<u8>)>, usize) {
         let (mut got, mut to_n) = (Vec::new(), 0);
         for (env, acc, dev) in rows {
             let (acc, dev) = (acc.as_deref(), dev.as_deref());
@@ -7393,13 +7576,13 @@ mod revoke_step_tests {
     }
 
     /// E's engine with sessions to contact B and own device N; B with sessions to E and to N.
-    struct World {
-        o: Own,
-        dev_b: Device,
-        tag: u64,
+    pub(super) struct World {
+        pub o: Own,
+        pub dev_b: Device,
+        pub tag: u64,
     }
 
-    fn world(name: &str, seed: u64) -> World {
+    pub(super) fn world(name: &str, seed: u64) -> World {
         let mut o = linked(name, seed);
         let own = o.e.account_id;
         let (e_id, n_id) = (o.e.device.device_id, o.n.device.device_id);

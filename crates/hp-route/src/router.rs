@@ -425,6 +425,11 @@ impl Router {
         self.parked.iter().filter(|(l, _, _)| *l == link).count()
     }
 
+    /// M4 §15.15: whether `link` counts as bound (`Input::SetBoundLinks`).
+    pub fn is_bound(&self, link: LinkId) -> bool {
+        self.bound.contains(&link)
+    }
+
     pub fn params(&self) -> &RouteParams {
         &self.p
     }
