@@ -595,6 +595,7 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
    - A new flag would have been a wire change, because the flags byte rejects reserved bits.
    - This closes the residual above, except for bundles handed over before the peer's new `Hello` arrives; deferred delete covers those while the link lasts.
    - It tells neighbours no more than refusals already do.
+   - Any other device says 1, however much room it has (M2 §0.2 R2, since 2026-12-23), so `Hello` is the same for every device in an hour, but for "full or paused". Its other fields are fixed today: `uplink` 0, `metered` 0, `battery` 3, and `frame` is the link's. **Whoever fills one of them later** gives a neighbour something to know a device by.
    - Router tests: `a_paused_peer_is_offered_nothing_foreign`, and `copies_refused_by_a_paused_peer_come_back_at_its_next_summary` (which switches the announcement off to test deferred delete alone).
 4. **Final measurements, rules 1–3 together (production values):**
    - A1 BtDevice: 98.2% / 28.9 tx, 99.2% / 30.6, 99.6% / 24.7. Gates pass; the simulator has no paused nodes, so rule 3 does not change A1.

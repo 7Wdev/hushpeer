@@ -125,6 +125,11 @@ impl Held {
     }
 }
 
+/// `store_free_kib` of a device whose relay store has room; 0 says that it has none, or is paused.
+/// The receiver asks nothing else, and the real number would be a mark to know a device by after
+/// its link identity has changed (M5a, issue #1, 2026-12-23).
+pub const STORE_ROOM: u32 = 1;
+
 pub const ITEM_SIZE: u64 = BUNDLE_LEN as u64 + STORE_ITEM_OVERHEAD;
 
 /// N7 eviction key on a reserved invite tag (M4 §6.3), lowest evicted first: fewest postage bits,
@@ -228,14 +233,11 @@ impl Stores {
         self.used_own + self.aside.len() as u64 * ITEM_SIZE
     }
 
-    /// The free relay store, in bytes, as this device announces it. M5a: a bundle without a copy
-    /// leaves its room to any other. Own bundles count as relayed ones do, so that the number does
-    /// not change differently when an author hands its bundle on; but with room left it is never 0,
-    /// which would say "full".
-    pub fn relay_free(&self, quota: u64) -> u64 {
-        let room = (quota + self.used_bare).saturating_sub(self.used_relay + self.used_handed_on);
-        let even = (quota + self.used_bare).saturating_sub(self.used_relay + self.used_own);
-        if room >= ITEM_SIZE { even.max(1024) } else { room }
+    /// Whether the relay store takes another bundle without dropping one that has copies: a bundle
+    /// without a copy leaves its room to any other (M5a), and an own one handed on fills it as a
+    /// relay's does. How much room there is stays here ([`STORE_ROOM`]).
+    pub fn relay_has_room(&self, quota: u64) -> bool {
+        (quota + self.used_bare).saturating_sub(self.used_relay + self.used_handed_on) >= ITEM_SIZE
     }
 
     /// Changes a held bundle (its copies, `handed_on`) and keeps the indexes with it.

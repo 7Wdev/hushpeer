@@ -11,7 +11,7 @@ use rand_core::CryptoRng;
 
 use crate::filter::{bloom_build, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
 use crate::params::{CopyBack, RouteParams};
-use crate::store::{Admit, AckTable, AnchorQuotas, From, GossipTable, Held, Quotas, StoreKind, Stores};
+use crate::store::{Admit, AckTable, AnchorQuotas, From, GossipTable, Held, Quotas, StoreKind, Stores, STORE_ROOM};
 
 pub type LinkId = u64;
 
@@ -1352,17 +1352,14 @@ impl Router {
     // ------------------------------------------------------------------------ messages
 
     /// `Hello` on `link`. M4 (C2): a paused node announces `store_free_kib` = 0, since it takes
-    /// no foreign copies; senders then use only D and D′ toward it.
+    /// no foreign copies; senders then use only D and D′ toward it. So does a full one; any other
+    /// says [`STORE_ROOM`], whatever it holds: nothing in `Hello` tells one device from another.
     fn queue_hello(&mut self, link: LinkId, now_ms: u64) {
         let Some(k) = self.links.get(&link) else { return };
         let (up, met, frame) = (k.uplink, k.metered, k.frame);
-        let free = if self.p.m4_announce_full && self.contribution == Contribution::Paused {
-            0
-        } else {
-            let q = self.p.relay_quota;
-            (if self.p.m5_stays { self.stores.relay_free(q) } else { q.saturating_sub(self.stores.used_relay) }) / 1024
-        };
-        self.queue_msg(link, RouteMsg::Hello(Hello { period: period_of(now_ms), frame_m: frame == FrameSize::M, uplink: up, metered: met, battery: 3, store_free_kib: free.min(u64::from(u32::MAX)) as u32 }));
+        let paused = self.p.m4_announce_full && self.contribution == Contribution::Paused;
+        let store_free_kib = if !paused && self.stores.relay_has_room(self.p.relay_quota) { STORE_ROOM } else { 0 };
+        self.queue_msg(link, RouteMsg::Hello(Hello { period: period_of(now_ms), frame_m: frame == FrameSize::M, uplink: up, metered: met, battery: 3, store_free_kib }));
     }
 
     /// M4 §7.1: names `id` to the sender on `link` in its next `Refused` (sent when `REFUSED_MAX`

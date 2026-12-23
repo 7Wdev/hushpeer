@@ -19,7 +19,7 @@ Items marked ⚑ are choices made here where those documents are silent; each ne
 ### 0.2 Readings
 
 - **R1** is replaced by C1: chunks carry the recipient account's **account tag** (§3.1, §5.3).
-- **R2, "Hello caps".** `store free` is sent in KiB, saturating at `u32::MAX`.
+- **R2, "Hello caps".** `store free` is one of two values: 0, no foreign bundles (the relay store is full, or the device is paused, M4 §14.1 point 3), or 1, there is room. The field was the free KiB until 2026-12-23. The receiver only asks whether it is 0, and the number was a mark: a neighbour could know a device by it after its link identity had changed.
 
 ### 0.3 Questions (⚑) for the orchestrator
 
@@ -263,7 +263,7 @@ The exchange repeats on a standing link when the ack table gained entries (§6.6
 
 | `msg_type` | Name | Layout | Notes |
 |---|---|---|---|
-| `0x01` | `Hello` | `ver u8 = 1 ‖ period u64 ‖ frame u8 (0 S, 1 M) ‖ flags u8 (bit 0 uplink, bit 1 metered; others zero) ‖ battery u8 (0 unknown, 1 low, 2 mid, 3 high) ‖ store_free_kib u32` | 16 B |
+| `0x01` | `Hello` | `ver u8 = 1 ‖ period u64 ‖ frame u8 (0 S, 1 M) ‖ flags u8 (bit 0 uplink, bit 1 metered; others zero) ‖ battery u8 (0 unknown, 1 low, 2 mid, 3 high) ‖ store_free_kib u32 (0 no foreign bundles, else room; sent: 0 or 1)` | 16 B |
 | `0x02` | `AckOffer` | `n u16 ‖ m_bits u32 ‖ bitmap (m_bits / 8)` | §4.4; `n ≤ ACK_OFFER_MAX` |
 | `0x03` | `AckRequest` | `n u16 ‖ n × commit (8)` | `n ≤ ACK_REQUESTS_MAX` |
 | `0x04` | `AckReply` | `n u16 ‖ n × secret (16)` | `n ≤ ACK_REQUESTS_MAX` |
