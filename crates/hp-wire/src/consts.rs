@@ -94,6 +94,16 @@ pub const HEARD_BUCKET: Duration = secs(30 * MIN);
 pub const HEARD_BUCKET_COUNT: u32 = 4;
 /// Heard-sketch buckets that count as recent (ALGORITHMS §2).
 pub const HEARD_BUCKET_USEFUL: u32 = 2;
+/// Fill above which a heard-sketch bucket is treated as unknown, percent (ALGORITHMS §2).
+pub const HEARD_SATURATION: u8 = 35;
+/// Most bits set in an interest filter; one with more counts as not sent (ALGORITHMS §1). 25 % of
+/// 2^15: a bundle's 4 tags match such a filter by chance in 1.6 % of cases.
+pub const INTEREST_BITS_MAX: u32 = 8_192;
+/// Most bits that the filters of one link may set together within one salt period.
+pub const INTEREST_BITS_PERIOD_MAX: u32 = 2 * INTEREST_BITS_MAX;
+/// Most tags a device puts into its interest filter (ALGORITHMS §1): its own first, then those of the
+/// owners it is a mailbox for, then those of its anchor clients.
+pub const LISTEN_TAGS_MAX: u32 = 2_000;
 /// Focus margin in buckets (ALGORITHMS §4.2).
 pub const FOCUS_MARGIN: u32 = 0;
 /// Fill above which a reachability filter is treated as unknown, percent (ALGORITHMS §5).
@@ -540,6 +550,8 @@ pub const RELAY_POW_BITS: u32 = 11;
 pub const RELAY_ANNOUNCE: Duration = secs(20 * MIN);
 /// M4 §5: the net channel's message format version (first byte of every net message).
 pub const NET_VERSION: u8 = 2;
+/// M4 §6.1: tags an anchor serves for one client. Two key sets, own and old, with 20 invites are 64.
+pub const ANCHOR_CLIENT_TAGS_MAX: u32 = 64;
 /// M4 §8: tags per `Register` / `Registered` / `Unregister` message.
 pub const REGISTER_MAX: u32 = 20;
 /// M4 §8: largest sealed invite bundle carried by `CacheBundle` / `BundleReply`. 7 200 since M4c

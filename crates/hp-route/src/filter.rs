@@ -167,14 +167,13 @@ pub fn recency(buckets: &[(u64, BitFilter)], tags: &[[u8; 8]]) -> usize {
 }
 
 /// `recency`, with a bucket whose fill exceeds `guard.0` percent, measured folded to `2^guard.1`
-/// bits (the size sent on the link), treated as unknown (G2 (h) diagnostic).
+/// bits (the size sent on the link), treated as unknown (G2 (h); production `HEARD_SATURATION`): a
+/// bucket with every bit set would claim that its owner has just met everybody.
 pub fn recency_guarded(buckets: &[(u64, BitFilter)], tags: &[[u8; 8]], guard: Option<(u32, u8)>) -> usize {
     for (k, (period, f)) in buckets.iter().enumerate() {
-        if guard.is_some_and(|(g, b)| f.fill_pct_at(b) > g) {
-            continue;
-        }
         let salt = salt_key(*period);
-        if tags.iter().any(|t| f.contains(&positions_with(&salt, t))) {
+        // the fill is counted only for a bucket that would decide
+        if tags.iter().any(|t| f.contains(&positions_with(&salt, t))) && guard.is_none_or(|(g, b)| f.fill_pct_at(b) <= g) {
             return k;
         }
     }
