@@ -57,7 +57,7 @@ impl Node {
     }
     fn up(&mut self, id: u64, peer: [u8; 32], kind: LinkKind) {
         let now = self.e.now();
-        self.e.link(LinkEvent::Up { id, peer, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind, dialed: true }, now);
+        self.e.link(LinkEvent::Up { id, peer, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind, dialed: self.node < peer }, now);
     }
     fn down(&mut self, id: u64) {
         let now = self.e.now();
