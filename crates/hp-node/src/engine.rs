@@ -4137,7 +4137,7 @@ impl Live {
 
     /// What was dropped for own devices (`own_again`), as far as it can go now: each thing sealed
     /// anew for its device, in the order it first went. What can never go (its message is held no
-    /// more, its contact is blocked) leaves with the next commit, as what went does. What has no
+    /// more; a forward of a contact that is blocked now) leaves with the next commit, as what went does. What has no
     /// session yet waits.
     fn send_again(&mut self, now: u64, rng: &mut dyn CryptoRng) {
         let own = self.account.account_id;
@@ -4158,7 +4158,8 @@ impl Live {
                     self.dirty = true;
                     continue;
                 }
-                OwnRef::Message { conv, id } => node(conv, id).filter(|_| !self.dev.blocked.contains(conv)).map(|(_, _, c)| self.dev.copy_to(&a.device, conv, &c, now, rng)),
+                // also of a contact blocked since: the own history is the same on every own device
+                OwnRef::Message { conv, id } => node(conv, id).map(|(_, _, c)| self.dev.copy_to(&a.device, conv, &c, now, rng)),
                 OwnRef::Forward { conv, id } => node(conv, id).filter(|(s, ..)| s == conv && !self.dev.blocked.contains(conv)).map(|(_, d, c)| self.dev.forward_to(&a.device, conv, &d, &c, now, rng)),
                 OwnRef::Ids { ctype, conv, ids } => Some(self.dev.send_offer_to(&a.device, conv, &crate::forward::offer_object(*ctype, ids, now), now, rng)),
                 OwnRef::Records => own_records(&self.store, &self.account).map(|recs| {
@@ -7246,8 +7247,11 @@ mod linkonly_tests {
         let new = SecretBytes::from_array(*key(&store_n).expose_secret());
         assert_eq!(live.address(&own, Some(nd), now), Some(device_tag(&new, &nd, now)), "a tag N listens on");
 
-        // sealed anew
+        // sealed anew, also when E has blocked B meanwhile: they are the account's own messages
         live.out.clear();
+        if !stop {
+            live.dev.block(B);
+        }
         live.forward_step(now, &mut *eng.plat.rng);
         let msgs = rows_for(live, &nd);
         live.repair_step(now, &mut *eng.plat.rng, &ev);
