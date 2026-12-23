@@ -12637,6 +12637,11 @@ mod identity_receipt_tests {
         x.expired();
         assert_eq!(x.upkeep(), 1);
         assert_eq!((x.queued().len(), x.building()), (20, vec![id]));
+        // minted, but not yet back from the worker
+        x.no_worker();
+        x.eng.live.as_mut().unwrap().dirty = true;
+        x.eng.commit_and_release();
+        assert_eq!(x.building(), vec![id]);
         // a message comes in between: both are built, and nothing more of the record
         let peer = x.p.account;
         let live = x.eng.live.as_mut().unwrap();
@@ -12686,6 +12691,16 @@ mod identity_receipt_tests {
             x.expired();
             assert_eq!(x.upkeep(), 0, "gone for good, as far as E knows");
         }
+        // another object goes a second time by itself, and doesn't take this one along
+        let peer = x.p.account;
+        let live = x.eng.live.as_mut().unwrap();
+        let set = live.send_obj(&peer, ctype::ADDRESS_KEY_SET, vec![1; 900], T, &mut x.rng).unwrap();
+        x.eng.commit_and_release();
+        x.expired();
+        assert_eq!(x.upkeep(), 1);
+        assert_eq!(x.waiting(), vec![(ctype::PREKEY, id, 2, false), (ctype::ADDRESS_KEY_SET, set, 2, false)]);
+        x.receipt(set);
+        x.live().store.conn().execute("UPDATE identity_sent SET shown = 0", []).unwrap();
         for _ in 0..2 {
             x.p_says(ctype::TEXT, b"back".to_vec());
             assert_eq!(x.waiting(), vec![(ctype::PREKEY, id, 2, true)]);
