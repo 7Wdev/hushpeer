@@ -546,6 +546,10 @@ pub fn on_answer(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mu
     if row.state == ACTIVE {
         return Ok(AnswerOutcome::Unchanged);
     }
+    // an answer to an ask whose key a newer own set dropped (§4.3): the slot's new key comes by op
+    if account::mailbox_dropped(store.conn(), answer.slot)? {
+        return Ok(AnswerOutcome::Ignored);
+    }
     let active = MailboxOwn { state: ACTIVE, asked_ms: now_ms, ..row };
     syncstore::make_op(store, hk, own, SyncBody::MailboxChoice(active), now_ms, rng)?;
     Ok(AnswerOutcome::Accepted)
@@ -590,11 +594,11 @@ fn stands(a_ms: u64, a: &Acc, b_ms: u64, b: &Acc) -> bool {
     a_ms > b_ms || (a_ms == b_ms && a < b)
 }
 
-fn write_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &MailboxOwn) -> Result<()> {
+fn write_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &MailboxOwn, dropped: bool, op_ms: Option<u64>) -> Result<()> {
     let sealed = s.sealer.seal(&mut *s.rng, "mailbox_own", "key_sealed", &[m.slot], m.key.expose_secret())?;
     tx.execute(
-        "INSERT OR REPLACE INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![m.slot, &m.account_id[..], sealed, m.state, m.asked_ms as i64],
+        "INSERT OR REPLACE INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms, dropped, op_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![m.slot, &m.account_id[..], sealed, m.state, m.asked_ms as i64, i64::from(dropped), op_ms.map(|t| t as i64)],
     )?;
     Ok(())
 }
@@ -605,8 +609,10 @@ fn ask_of(m: &MailboxOwn) -> MailboxAsk {
 
 /// A `MailboxChoice` op that won by last writer wins (§4.4, §5.2; module docs for the rules). A
 /// released slot's body moves the slot's key to a held listen row. A row for a blocked account is
-/// not stored.
-pub(crate) fn apply_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &MailboxOwn, now_ms: u64) -> Result<MailboxNews> {
+/// not stored. A key that a newer own set dropped (an op that came late, §4.3) is stored with that
+/// mark, and its mailbox is not asked to serve under it. `by_peer`: another own device made the op,
+/// and publishes what it changes ([`account::mailbox_update`]).
+pub(crate) fn apply_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &MailboxOwn, by_peer: bool, now_ms: u64) -> Result<MailboxNews> {
     let epoch = aks::tag_epoch(now_ms);
     let mut news = MailboxNews::default();
     if m.state == 3 {
@@ -622,19 +628,23 @@ pub(crate) fn apply_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &Mailbo
     if blocked(tx, &m.account_id)? {
         return Ok(news);
     }
-    match slot_row(tx, s.sealer, m.slot)? {
+    let prior = slot_row(tx, s.sealer, m.slot)?;
+    let was_dropped = account::mailbox_dropped(tx, m.slot)?;
+    let dropped = (was_dropped && prior.as_ref().is_some_and(|r| same_key(&r.key, &m.key))) || account::is_held(tx, s.sealer, m.key.expose_secret())?;
+    match prior {
         Some(r) if r.account_id != m.account_id => {
-            if !stands(m.asked_ms, &m.account_id, r.asked_ms, &r.account_id) {
+            // a row with a dropped key is made again nowhere
+            if !was_dropped && !stands(m.asked_ms, &m.account_id, r.asked_ms, &r.account_id) {
                 news.reassert.push(m.slot);
                 return Ok(news);
             }
             account::release_slot(tx, s.sealer, &mut *s.rng, m.slot, epoch)?;
             news.release.push((r.account_id, m.slot));
         }
-        Some(r) if !same_key(&r.key, &m.key) => news.ask.push((m.account_id, ask_of(m))),
+        Some(r) if !dropped && !same_key(&r.key, &m.key) => news.ask.push((m.account_id, ask_of(m))),
         _ => {}
     }
-    write_choice(tx, s, m)?;
+    write_choice(tx, s, m, dropped, by_peer.then_some(now_ms))?;
     news.mailboxes_changed = true;
     // one account in two slots: the older ask's row goes
     let other: Option<u8> = tx
@@ -650,7 +660,9 @@ pub(crate) fn apply_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &Mailbo
             news.reassert.push(m.slot);
         }
         news.ask.retain(|(a, _)| a != &kept.account_id);
-        news.ask.push((kept.account_id, ask_of(kept)));
+        if !account::mailbox_dropped(tx, kept.slot)? {
+            news.ask.push((kept.account_id, ask_of(kept)));
+        }
     }
     Ok(news)
 }

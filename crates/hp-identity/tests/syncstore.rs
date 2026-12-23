@@ -33,6 +33,7 @@ struct Pair {
     e: Node,
     n_store: Store,
     n: Account,
+    n_vault: InMemoryVault,
     n_dir: std::path::PathBuf,
     hk: SyncHashKey,
 }
@@ -109,7 +110,7 @@ fn link_full(name: &str, seed: u64, with_d: bool, before: impl FnOnce(&Store), b
     between(&mut e);
     account::accept_linked_manifest(&mut e.store, &manifest, &n_id, &sent, T0).unwrap();
     let hk = SyncHashKey::derive(&root);
-    (Pair { e, n_store, n, n_dir, hk }, d)
+    (Pair { e, n_store, n, n_vault: vault, n_dir, hk }, d)
 }
 
 fn own_e(p: &Pair) -> OwnDevices {
@@ -1370,4 +1371,264 @@ fn a_new_device_gets_sync_gone_and_its_digests_match() {
         assert_eq!(d(&c).get(k), d(&av).get(k), "kind {k}");
         assert_eq!(d(&b).get(k), d(&av).get(k), "kind {k}");
     }
+}
+
+// ---------------------------------- a mailbox key that a newer own set dropped (orch, 6d, M5a §4.3)
+
+/// Contact accounts that are mailboxes.
+const M1: [u8; 32] = [0xA1; 32];
+const M2: [u8; 32] = [0xA2; 32];
+const M3: [u8; 32] = [0xA3; 32];
+
+/// An active own mailbox row, as an accept on this device leaves it.
+fn accepted(store: &Store, slot: u8, acc: &[u8; 32], key: u8) {
+    let sealed = store.sealer().seal(&mut rng(), "mailbox_own", "key_sealed", &[slot], &[key; 32]).unwrap();
+    store.conn().execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, 2, 5)", params![slot, &acc[..], sealed]).unwrap();
+}
+
+/// The mailbox keys of the own set that stands, sorted.
+fn set_keys(store: &Store, acc: &Account) -> Vec<[u8; 32]> {
+    let mut v: Vec<[u8; 32]> = account::own_aks(store, acc).unwrap().mbox_keys.iter().map(|k| *k.expose_secret()).collect();
+    v.sort_unstable();
+    v
+}
+
+/// The keys of the own mailbox rows, in slot order.
+fn row_keys(store: &Store) -> Vec<[u8; 32]> {
+    let mut st = store.conn().prepare("SELECT slot, key_sealed FROM mailbox_own ORDER BY slot").unwrap();
+    let rows: Vec<(u8, Vec<u8>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+    rows.iter().map(|(slot, k)| *store.sealer().open_array::<32>("mailbox_own", "key_sealed", &[*slot], k).unwrap().expose_secret()).collect()
+}
+
+fn n_tick(p: &mut Pair, now: u64) -> Option<account::Rotation> {
+    account::mailbox_update_tick(&mut p.n_store, &p.n, now, &mut rng()).unwrap()
+}
+
+fn e_tick(p: &mut Pair, now: u64) -> Option<account::Rotation> {
+    account::mailbox_update_tick(&mut p.e.store, &p.e.account, now, &mut rng()).unwrap()
+}
+
+/// E's or N's op of `(kind, key)` as it stands goes to the other device.
+fn give(p: &mut Pair, from_e: bool, kind: u8, key: &[u8], now: u64) {
+    let (oe, on) = (own_e(p), own_n(p));
+    let (store, own, vs, vo) = if from_e { (&mut p.e.store, &oe, &mut p.n_store, &on) } else { (&mut p.n_store, &on, &mut p.e.store, &oe) };
+    let body = syncstore::body_now(store, kind, key).unwrap().expect("a body");
+    syncstore::make_op(store, &p.hk, own, body, now, &mut rng()).unwrap();
+    let op = syncstore::rebuild(store, kind, key).unwrap().unwrap();
+    syncstore::receive(vs, &p.hk, vo, &mut RepairMemory::default(), own.device, &op_bytes(&op), None, now, &mut rng()).unwrap();
+}
+
+/// E and N with the mailboxes M1 and M2 under the keys 1 and 2, in the own set and in both stores.
+fn with_mailboxes(name: &str, seed: u64, with_d: bool) -> (Pair, Option<[u8; 16]>) {
+    let (mut p, d) = link_full(name, seed, with_d, |_| {}, |_| {});
+    accepted(&p.e.store, 0, &M1, 1);
+    accepted(&p.e.store, 1, &M2, 2);
+    e_tick(&mut p, T0 + HOUR).expect("published");
+    let own = own_e(&p).account;
+    give(&mut p, true, sync_kind::AKS_UPDATE, &own, T0 + HOUR + 1);
+    give(&mut p, true, sync_kind::MAILBOX_CHOICE, &[0], T0 + HOUR + 2);
+    give(&mut p, true, sync_kind::MAILBOX_CHOICE, &[1], T0 + HOUR + 3);
+    assert_eq!(set_keys(&p.n_store, &p.n), vec![[1; 32], [2; 32]]);
+    assert_eq!(row_keys(&p.n_store), vec![[1; 32], [2; 32]]);
+    assert!(n_tick(&mut p, T0 + 3 * HOUR).is_none(), "nothing to do");
+    (p, d)
+}
+
+fn restart_n(p: &mut Pair) {
+    p.n_store = Store::open(&p.n_dir, &mut p.n_vault, &mut NoAuth).unwrap();
+}
+
+/// Orch (6d, high): E blocks a contact, or revokes a device, and rotates: new mailbox keys. N gets
+/// the new set and the `MailboxChoice` ops with the new keys in either order, with a stop of N in
+/// between. N once took "my rows' keys are not the set's" for a change made here and published a
+/// newer set with the OLD keys, which the blocked contact or the revoked device knows. No set N
+/// makes has a key that E's set dropped, and a mailbox accepted on N meanwhile is still published.
+#[test]
+fn an_own_device_never_publishes_mailbox_keys_that_a_newer_own_set_dropped() {
+    for (i, (revoke, set_first)) in [(false, true), (false, false), (true, true), (true, false)].into_iter().enumerate() {
+        let case = format!("revoke {revoke}, set first {set_first}");
+        let (mut p, d) = with_mailboxes(&format!("ss-drop-{i}"), 1300 + 10 * i as u64, revoke);
+        let own = own_e(&p).account;
+        let t = T0 + 2 * DAY;
+        if revoke {
+            let keys = p.e.account.aik(&p.e.store, &mut p.e.vault, &mut NoAuth).unwrap();
+            let r = account::revoke_device(&mut p.e.store, &p.e.account, &keys, &d.unwrap(), t, &mut p.e.rng).unwrap();
+            account::accept_manifest(&mut p.n_store, &r.manifest, Some(&own), t).unwrap();
+        } else {
+            account::block(&mut p.e.store, &X, 1, t).unwrap();
+            account::rotation_tick(&mut p.e.store, &p.e.account, t, &mut p.e.rng).unwrap().expect("rotates");
+        }
+        let new = set_keys(&p.e.store, &p.e.account);
+        assert!(new.len() == 2 && !new.contains(&[1; 32]) && !new.contains(&[2; 32]));
+        let with9 = |ks: &[[u8; 32]]| {
+            let mut v = ks.to_vec();
+            v.push([9; 32]);
+            v.sort_unstable();
+            v
+        };
+        if set_first {
+            give(&mut p, true, sync_kind::AKS_UPDATE, &own, t + 10);
+            assert!(n_tick(&mut p, t + 20).is_none(), "{case}: N's old rows are no news");
+            restart_n(&mut p);
+            assert!(n_tick(&mut p, t + 30).is_none(), "{case}: nor after a stop");
+            assert_eq!(set_keys(&p.n_store, &p.n), new);
+            // a mailbox accepted on N, its other rows still old
+            accepted(&p.n_store, 2, &M3, 9);
+            n_tick(&mut p, t + 40).unwrap_or_else(|| panic!("{case}: M3 is published"));
+            assert_eq!(set_keys(&p.n_store, &p.n), with9(&new), "{case}: E's new keys and M3's");
+            restart_n(&mut p);
+            for slot in [0u8, 1] {
+                give(&mut p, true, sync_kind::MAILBOX_CHOICE, &[slot], t + 50 + u64::from(slot));
+                assert!(n_tick(&mut p, t + 60).is_none(), "{case}");
+            }
+        } else {
+            for slot in [0u8, 1] {
+                give(&mut p, true, sync_kind::MAILBOX_CHOICE, &[slot], t + 10 + u64::from(slot));
+                assert!(n_tick(&mut p, t + 20).is_none(), "{case}: E's set with the new key is on its way");
+            }
+            accepted(&p.n_store, 2, &M3, 9);
+            restart_n(&mut p);
+            assert!(n_tick(&mut p, t + 30).is_none(), "{case}: no set of N's before E's");
+            give(&mut p, true, sync_kind::AKS_UPDATE, &own, t + 40);
+            assert_eq!(set_keys(&p.n_store, &p.n), new);
+            n_tick(&mut p, t + 50).unwrap_or_else(|| panic!("{case}: M3 is published"));
+            assert_eq!(set_keys(&p.n_store, &p.n), with9(&new), "{case}");
+        }
+        // N's set and M3's row reach E: both devices stand on it, and neither has anything to do
+        give(&mut p, false, sync_kind::AKS_UPDATE, &own, t + 100);
+        give(&mut p, false, sync_kind::MAILBOX_CHOICE, &[2], t + 101);
+        assert_eq!(set_keys(&p.e.store, &p.e.account), with9(&new), "{case}");
+        assert_eq!(row_keys(&p.e.store), row_keys(&p.n_store), "{case}");
+        for now in [t + 200, t + 3 * HOUR, t + 40 * DAY] {
+            assert!(e_tick(&mut p, now).is_none() && n_tick(&mut p, now).is_none(), "{case}: quiet at {now}");
+        }
+        for (st, acc) in [(&p.e.store, &p.e.account), (&p.n_store, &p.n)] {
+            let pending: Option<i64> = st.conn().query_row("SELECT pending_since_ms FROM rotation_state WHERE id = 1", [], |r| r.get(0)).unwrap();
+            assert!(pending.is_none(), "{case}: no rotation for nothing on {:?}", acc.device.device_id);
+        }
+    }
+}
+
+/// The ops with the new keys never come. The old keys stay out of every set and out of every op and
+/// ask, also once they are no longer held (the mark is in the row). An own device that does not run
+/// the choice leaves it at that. The one that does gives the mailboxes new keys an hour after the
+/// set came, asks them and publishes the keys; the set's keys without a row go.
+#[test]
+fn a_row_whose_new_key_never_comes_gets_one_from_the_device_that_runs_the_choice() {
+    let (mut p, _) = with_mailboxes("ss-drop-late", 1350, false);
+    let own = own_e(&p).account;
+    let t = T0 + 2 * DAY;
+    account::block(&mut p.e.store, &X, 1, t).unwrap();
+    account::rotation_tick(&mut p.e.store, &p.e.account, t, &mut p.e.rng).unwrap().expect("rotates");
+    let new = set_keys(&p.e.store, &p.e.account);
+    give(&mut p, true, sync_kind::AKS_UPDATE, &own, t + 10);
+    assert!(account::mailbox_asks_now(&p.n_store).unwrap().is_empty(), "no ask with an old key");
+    assert!(account::mailbox_op_slots(&p.n_store).unwrap().is_empty() && stored(&p.n_store, sync_kind::MAILBOX_CHOICE, &[0]).is_none(), "nor an op");
+    for now in [t + HOUR / 2, t + 2 * HOUR, t + 90 * DAY] {
+        account::rotation_tick(&mut p.n_store, &p.n, now, &mut rng()).unwrap();
+        assert!(account::mailbox_update(&mut p.n_store, &p.n, false, now, &mut rng()).unwrap().is_none(), "at {now}");
+        restart_n(&mut p);
+    }
+    let held: i64 = p.n_store.conn().query_row("SELECT count(*) FROM mailbox_key_held", [], |r| r.get(0)).unwrap();
+    assert_eq!(held, 0, "control: the old keys are held no more");
+    let r = n_tick(&mut p, t + 90 * DAY + 1).expect("the device that runs the choice");
+    let keys = set_keys(&p.n_store, &p.n);
+    assert_eq!(keys.len(), 2);
+    assert!(keys.iter().all(|k| *k != [1; 32] && *k != [2; 32] && !new.contains(k)), "new keys");
+    let mut asked: Vec<([u8; 32], [u8; 32])> = r.mailbox_asks.iter().map(|(a, k)| (*a, *k.key.expose_secret())).collect();
+    asked.sort_unstable();
+    let rows = row_keys(&p.n_store);
+    assert_eq!(asked, vec![(M1, rows[0]), (M2, rows[1])], "each mailbox is asked with its row's key");
+    let owed = account::set_owed(&p.n_store).unwrap();
+    assert!(owed.aks_op.is_some() && owed.mailbox_ops.is_some() && owed.mailbox_asks.is_some(), "owed as after a rotation");
+    assert_eq!(account::mailbox_op_slots(&p.n_store).unwrap(), vec![0, 1]);
+    assert!(n_tick(&mut p, t + 91 * DAY).is_none());
+}
+
+/// N publishes a mailbox that it accepted while E blocks a contact and rotates. E's set wins. The
+/// contact E blocked may have N's set, so its key 9 is one that a newer set dropped, on E too
+/// although E never stood on N's set: it is not published again. An hour later the mailbox gets a
+/// new key.
+#[test]
+fn a_key_of_an_own_set_that_lost_is_not_published_again() {
+    let (mut p, _) = with_mailboxes("ss-drop-lost", 1360, false);
+    let own = own_e(&p).account;
+    let t = T0 + 2 * DAY;
+    accepted(&p.n_store, 2, &M3, 9);
+    n_tick(&mut p, t).expect("published on N");
+    account::block(&mut p.e.store, &X, 1, t + 5_000).unwrap();
+    account::rotation_tick(&mut p.e.store, &p.e.account, t + 5_000, &mut p.e.rng).unwrap().expect("rotates");
+    let new = set_keys(&p.e.store, &p.e.account);
+    give(&mut p, false, sync_kind::AKS_UPDATE, &own, t + 6_000);
+    assert_eq!(set_keys(&p.e.store, &p.e.account), new, "control: N's set lost");
+    give(&mut p, false, sync_kind::MAILBOX_CHOICE, &[2], t + 6_001);
+    for now in [t + 7_000, t + 5_000 + HOUR - 1] {
+        assert!(e_tick(&mut p, now).is_none(), "key 9 at {now}");
+    }
+    let r = e_tick(&mut p, t + 6_001 + HOUR).expect("a new key for M3");
+    assert_eq!(r.mailbox_asks.iter().map(|(a, _)| *a).collect::<Vec<_>>(), vec![M3]);
+    let keys = set_keys(&p.e.store, &p.e.account);
+    assert!(keys.len() == 3 && new.iter().all(|k| keys.contains(k)) && !keys.contains(&[9; 32]));
+}
+
+/// The other way round: N, which does not know of E's rotation yet, makes a newer set with the
+/// old tag key and the old mailbox keys, and it wins by its version. E, which knows them as
+/// dropped, rotates again: the contact it blocked does not keep the account's tags.
+#[test]
+fn a_set_made_without_knowledge_of_a_rotation_makes_the_device_that_knows_it_rotate_again() {
+    let (mut p, _) = with_mailboxes("ss-drop-undo", 1370, false);
+    let own = own_e(&p).account;
+    let t = T0 + 2 * DAY;
+    account::block(&mut p.e.store, &X, 1, t).unwrap();
+    account::rotation_tick(&mut p.e.store, &p.e.account, t, &mut p.e.rng).unwrap().expect("rotates");
+    accepted(&p.n_store, 2, &M3, 9);
+    let undo = n_tick(&mut p, t + 5_000).expect("N knows nothing of it").aks;
+    give(&mut p, false, sync_kind::AKS_UPDATE, &own, t + 6_000);
+    let now = account::own_aks(&p.e.store, &p.e.account).unwrap();
+    assert_eq!(now.aks_version, undo.aks_version, "control: N's set won");
+    assert!(e_tick(&mut p, t + 7_000).is_none(), "folded into the rotation");
+    let r = account::rotation_tick(&mut p.e.store, &p.e.account, t + HOUR, &mut p.e.rng).unwrap().expect("rotates again, batched");
+    assert!(r.aks.tag_key.expose_secret() != undo.tag_key.expose_secret());
+    let keys = set_keys(&p.e.store, &p.e.account);
+    assert!([1u8, 2, 9].iter().all(|k| !keys.contains(&[*k; 32])));
+    // and N takes that one, with no rotation of its own
+    give(&mut p, true, sync_kind::AKS_UPDATE, &own, t + HOUR + 1);
+    assert_eq!(set_keys(&p.n_store, &p.n), keys);
+    assert!(account::rotation_tick(&mut p.n_store, &p.n, t + 3 * HOUR, &mut rng()).unwrap().is_none());
+}
+
+/// E blocks a contact that is a mailbox; its `Block` op reaches N before the set. N makes no set of
+/// its own (it would carry the old tag key and could win over E's). If E's set does not come within
+/// an hour, the device that runs the choice takes the blocked contact's key out. A removed contact's
+/// key goes at once: no rotation comes with that.
+#[test]
+fn a_block_from_another_device_waits_for_its_set_and_a_removal_does_not() {
+    let (mut p, _) = with_mailboxes("ss-drop-block", 1380, false);
+    let t = T0 + 2 * DAY;
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let op = SyncOp { id: OpId { counter: 50, device_id: oe.device }, body: SyncBody::Block { account_id: M1, blocked_ms: t, source: 1 } };
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op), None, t + 10, &mut rng()).unwrap();
+    assert_eq!(row_keys(&p.n_store), vec![[2; 32]], "control: M1 is no mailbox any more");
+    assert!(n_tick(&mut p, t + 20).is_none(), "E's set is on its way");
+    n_tick(&mut p, t + HOUR).expect("it did not come");
+    assert_eq!(set_keys(&p.n_store, &p.n), vec![[2; 32]]);
+    // M2 is removed on E
+    let op = SyncOp { id: OpId { counter: 60, device_id: oe.device }, body: SyncBody::ContactRemoved { account_id: M2 } };
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op), None, t + 2 * HOUR, &mut rng()).unwrap();
+    n_tick(&mut p, t + 2 * HOUR + 1).expect("released");
+    assert!(set_keys(&p.n_store, &p.n).is_empty());
+}
+
+/// A device linked while E has a row whose key is in no set of its own cannot tell a mailbox E has
+/// just accepted from a key that a set dropped (the held keys stay on E): it publishes neither. E
+/// publishes the former.
+#[test]
+fn a_newly_linked_device_publishes_no_row_that_is_not_in_the_set() {
+    let mut p = linked_with("ss-drop-link", 1390, |st| accepted(st, 0, &M1, 1));
+    let own = own_e(&p).account;
+    assert!(n_tick(&mut p, T0 + 60_000).is_none());
+    e_tick(&mut p, T0 + 60_000).expect("E's own accept");
+    give(&mut p, true, sync_kind::AKS_UPDATE, &own, T0 + 61_000);
+    assert!(n_tick(&mut p, T0 + 62_000).is_none() && n_tick(&mut p, T0 + DAY).is_none());
+    assert_eq!(set_keys(&p.n_store, &p.n), vec![[1; 32]]);
 }

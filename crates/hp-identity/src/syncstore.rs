@@ -373,8 +373,8 @@ fn aks_wins_here(tx: &Transaction<'_>, sealer: &ColumnSealer, own: &OwnDevices, 
 }
 
 /// The body's effect on the tables, once its `sync_lww` row is stored. `sealing` seals the key
-/// that a `MailboxChoice` or a `MailboxDuty` carries.
-fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: &mut Sealing<'_>, news: &mut MailboxNews, now_ms: u64) -> Result<Option<Effect>> {
+/// that a `MailboxChoice` or a `MailboxDuty` carries; `by_peer`: another own device made the op.
+fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: bool, sealing: &mut Sealing<'_>, news: &mut MailboxNews, now_ms: u64) -> Result<Option<Effect>> {
     Ok(match body {
         SyncBody::ContactUpdate { account_id, nickname, verified } => {
             let nick = (!nickname.0.is_empty()).then(|| normalize_name(&nickname.0));
@@ -385,6 +385,12 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
             (n > 0).then_some(Effect::ContactChanged(*account_id))
         }
         SyncBody::ContactRemoved { account_id } => {
+            // a removed mailbox is a released one: its key is held, so the next own set drops it
+            let slot: Option<u8> = tx.query_row("SELECT slot FROM mailbox_own WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
+            if let Some(slot) = slot {
+                account::release_slot(tx, sealing.sealer, &mut *sealing.rng, slot, crate::aks::tag_epoch(now_ms))?;
+                news.mailboxes_changed = true;
+            }
             drop_contact_state(tx, account_id)?;
             Some(Effect::ContactRemoved(*account_id))
         }
@@ -398,7 +404,7 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
             Some(Effect::Other)
         }
         SyncBody::MailboxChoice(m) => {
-            *news = mailbox_store::apply_choice(tx, sealing, m, now_ms)?;
+            *news = mailbox_store::apply_choice(tx, sealing, m, by_peer, now_ms)?;
             Some(if news.mailboxes_changed { Effect::MailboxesChanged } else { Effect::Other })
         }
         SyncBody::MailboxDuty(d) => {
@@ -554,6 +560,7 @@ fn apply_op_in(
         }
         // one made here stands: it was just made, above every pair stored (as in `syncsm`)
         if session.is_some() && !aks_wins_here(tx, sealer, own, s, &op.id.device_id)? {
+            account::hold_lost_set_tx(tx, sealer, rng, &own.account, s, now_ms)?;
             return Ok(out);
         }
         let changed = session.is_some() && account::put_own_set_tx(tx, sealer, rng, &own.account, s, now_ms)?;
@@ -610,7 +617,7 @@ fn apply_op_in(
             }
         }
     }
-    out.effect = apply_body(tx, own, &op.body, &mut Sealing { sealer, rng }, &mut out.mailbox, now_ms)?;
+    out.effect = apply_body(tx, own, &op.body, op.id.device_id != own.device, &mut Sealing { sealer, rng }, &mut out.mailbox, now_ms)?;
     for slot in std::mem::take(&mut out.mailbox.reassert) {
         remake(tx, own, sync_kind::MAILBOX_CHOICE, &[slot])?;
     }
@@ -789,8 +796,8 @@ pub fn rebuild(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
 /// The body of an op of step 6d's kinds, built from the state at `key` now (§4.2, §4.4): for
 /// [`make_op`] when that state changes here, and for re-sending. `None` when the state is gone.
 /// - `AksUpdate` (key: the own `account_id`): the own set that stands, with its `beacon_seed`.
-/// - `MailboxChoice` (key: the slot): the `mailbox_own` row (`listen_until_epoch` 0); a slot with
-///   no row is the released row: state 3, the account, the key, `asked_ms` and
+/// - `MailboxChoice` (key: the slot): the `mailbox_own` row (`listen_until_epoch` 0), `None` while
+///   its key is one that a newer own set dropped; a slot with no row is the released row: state 3, the account, the key, `asked_ms` and
 ///   `listen_until_epoch` all zeros (§4.4, "A released mailbox").
 /// - `MailboxDuty` (key: the owner): the `mailbox_duty` row.
 pub fn body_now(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncBody>> {
@@ -803,6 +810,11 @@ pub fn body_now(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncBody>>
         }
         sync_kind::MAILBOX_CHOICE => {
             let [slot] = *key else { return Err(IdentityError::Corrupt("sync key")) };
+            // a key that a newer own set dropped leaves no more (§4.3): the slot's next key has a
+            // newer op
+            if account::mailbox_dropped(conn, slot)? {
+                return Ok(None);
+            }
             Some(SyncBody::MailboxChoice(mailbox_store::choice_row(conn, sealer, slot)?))
         }
         sync_kind::MAILBOX_DUTY => mailbox_store::duty_row(conn, sealer, &arr(key, "sync key")?)?.map(SyncBody::MailboxDuty),

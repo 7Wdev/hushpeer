@@ -185,7 +185,8 @@ impl Driver {
         }
         // an accepted or released mailbox reaches the address key set (V6, batched)
         // its `AksUpdate` op is owed by the set's mark (`Live::after_own_set`, in the same check)
-        if let Ok(Some(_)) = account::mailbox_update_tick(store, account, now, rng) {
+        let chooser = self.chooser(&own, now);
+        if let Ok(Some(_)) = account::mailbox_update(store, account, chooser, now, rng) {
             out.mailboxes = true;
         }
         // the presence rings, once a day, to the own other devices
@@ -229,8 +230,8 @@ impl Driver {
             done.aks_op = owed.aks_op;
         }
         if owed.mailbox_ops.is_some()
-            && let Ok(rows) = account::current_mailboxes(store)
-            && rows.iter().all(|m| op(store, sync_kind::MAILBOX_CHOICE, &[m.slot]))
+            && let Ok(slots) = account::mailbox_op_slots(store)
+            && slots.iter().all(|slot| op(store, sync_kind::MAILBOX_CHOICE, &[*slot]))
         {
             done.mailbox_ops = owed.mailbox_ops;
         }
