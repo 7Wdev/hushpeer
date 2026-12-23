@@ -912,11 +912,18 @@ impl Router {
     /// §5.4): this device's own bundles, and copies it carried before the duty, go on as any do.
     /// Otherwise a mailbox could not send to its owner, nor to anyone whose mailbox key a contact
     /// gave it as its own.
+    /// One in a bucket is the mailbox's whatever its tags say today: its owner may have asked
+    /// again with a new mailbox key, or released this mailbox. It goes to the owner's devices by
+    /// D′ only. By the other cases it would leave the bucket with the first neighbour that claims
+    /// one of its tags (every contact of the owner can).
     fn mine_held(&self, id: &[u8; 16], h: &Held) -> Option<Mine> {
         if self.cloaked.contains(id) {
             return None;
         }
-        self.mine_of(&h.bundle).filter(|m| *m != Mine::Mailbox || matches!(h.store, StoreKind::Mailbox(_)))
+        if matches!(h.store, StoreKind::Mailbox(_)) {
+            return Some(Mine::Mailbox);
+        }
+        self.mine_of(&h.bundle).filter(|m| *m != Mine::Mailbox)
     }
 
     fn mine_of(&self, b: &Bundle) -> Option<Mine> {
@@ -1566,7 +1573,7 @@ impl Router {
         }
         let Some(k) = self.links.get(&link) else { return };
         let b = bloom_build(&k.salt, ids.iter().map(|(_, id)| &id[..]));
-        let want = self.stores.held.iter().any(|(_, h)| h.copies == 1 && self.mine_of(&h.bundle).is_none());
+        let want = self.stores.held.iter().any(|(id, h)| h.copies == 1 && self.mine_held(id, h).is_none());
         if let Some(k) = self.links.get_mut(&link) {
             k.last_reeval = now_ms;
             k.wanted_sketch = want;

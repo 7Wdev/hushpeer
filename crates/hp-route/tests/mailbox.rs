@@ -756,3 +756,43 @@ fn an_account_bundle_goes_once_to_each_device_in_any_order() {
         }
     }
 }
+
+// ------------------------------------------- what a bucket holds goes by D' only (review of 6d)
+
+/// The duty of O once its keys changed: a new mailbox key (its next ask), the same devices.
+fn new_mbox() -> MailboxDuty {
+    MailboxDuty { mbox_key: key(56), ..duty(O, 5, MAILBOX_QUOTA_PER_OWNER) }
+}
+
+/// What O's bucket holds under a mailbox key that is no longer taken (O's next ask, a release) is
+/// still O's: a neighbour gets no spray copies of it, and one that claims O's tags on a link takes
+/// nothing out of the bucket. The bucket copy once went on as any relay's (R halved its copies, D
+/// and L deleted it), so any contact of O could empty O's share.
+#[test]
+fn a_bucket_copy_under_an_old_mailbox_key_is_not_carried_away() {
+    let released = MailboxDuty { serving: false, ..duty(O, 5, MAILBOX_QUOTA_PER_OWNER) };
+    for (i, later) in [new_mbox(), released].into_iter().enumerate() {
+        let mut rng = TestRng::seeded(30 + i as u64);
+        let mut m = mailbox();
+        let (x, y) = (to_owner(1, &mut rng, T0), bundle([dev_tag(5, T0), mbox_tag(5, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 2, 1, 2, T0));
+        let ids = [*x.bundle_id(), *y.bundle_id()];
+        for b in [x, y] {
+            m.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+        }
+        m.step(Input::SetDuties(vec![later]), T0, &mut rng);
+        let seen = contact(&mut [&mut m, &mut node(9, vec![])], 1, T0 + 5_000, &mut rng);
+        assert!(sent_by_0(&seen).is_empty(), "nothing to a stranger: {seen:?}");
+        // A claims O's mailbox tags (another mailbox of O would, too), then O's device tags
+        let mut claims = node(9, vec![]);
+        claims.step(Input::SetExtraTags(vec![mbox_tag(5, T0)]), T0, &mut rng);
+        let seen = contact(&mut [&mut m, &mut claims], 2, T0 + 10_000, &mut rng);
+        assert!(sent_by_0(&seen).is_empty(), "nothing by the mailbox tag alone: {seen:?}");
+        let _ = contact(&mut [&mut m, &mut device(5, 5)], 3, T0 + 15_000, &mut rng);
+        for id in &ids {
+            assert!(in_box(&m, id, &O), "still in O's bucket after A took a copy");
+            assert_eq!(m.stores().held[id].copies, if *id == ids[0] { 8 } else { 1 });
+        }
+        let got = handed_to(&mut m, &mut device(5, 5), 4, T0 + 20_000, &mut rng);
+        assert!(ids.iter().all(|id| got.contains(id)), "and O's device gets both: {got:?}");
+    }
+}
