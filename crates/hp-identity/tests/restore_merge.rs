@@ -701,19 +701,33 @@ fn keeps_backup(s: &mut Store, n: u8, at: u64) -> bool {
     held
 }
 
+/// A join by an invite of account `n`, under way.
+fn put_join(s: &Store, n: u8) {
+    s.conn().execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, created_ms) VALUES (?1, x'00', zeroblob(8), 2, 0)", [&[n; 32][..]]).unwrap();
+}
+
+fn joins(s: &Store) -> Vec<u8> {
+    let mut st = s.conn().prepare("SELECT inviter_account FROM joining ORDER BY inviter_account").unwrap();
+    st.query_map([], |r| Ok(r.get::<_, Vec<u8>>(0)?[0])).unwrap().map(Result::unwrap).collect()
+}
+
 /// A restored device may serve owners already when a blob, or a version 1 copy, blocks one of them:
-/// that one's backup goes, the others' stay.
+/// that one's backup goes, the others' stay. The same for a join under way by an invite of the
+/// account (§2.5).
 #[test]
 fn a_blob_that_blocks_an_owner_ends_the_keeping_of_its_backup() {
     let mut r = searching("rm-owner", 780);
     for owner in [20, 30, 50, 60] {
         keep_backup(&mut r.store, owner, NOW);
+        put_join(&r.store, owner);
     }
     let now_week = hp_identity::backup::week_of(NOW);
     replace(&mut r, &Says { week: now_week - 1, ..first() }, NOW + 1);
     assert!(holds(&r.store).blocks.contains(&20) && !keeps_backup(&mut r.store, 20, NOW + 1), "by the blob");
+    assert_eq!(joins(&r.store), vec![30, 50, 60]);
     add(&mut r, 30, NOW + 2);
     assert_eq!(v1(&mut r, &[30, 50], now_week, NOW + 3), vec![30, 50]);
     assert!(!keeps_backup(&mut r.store, 30, NOW + 3) && !keeps_backup(&mut r.store, 50, NOW + 3), "by a later version 1 copy, a contact or not");
     assert!(keeps_backup(&mut r.store, 60, NOW + 3));
+    assert_eq!(joins(&r.store), vec![60]);
 }

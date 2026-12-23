@@ -193,6 +193,29 @@ CREATE TABLE link_contact_device (   -- a new device: contact devices of the man
   account_id BLOB NOT NULL CHECK (length(account_id) = 32),
   device_id BLOB NOT NULL CHECK (length(device_id) = 16),
   until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
+-- A number of an outbox row is never given twice (in place; orch, 7977809607): the engine names a row
+-- by it in memory while its bundle is built, sent and stamped. Without AUTOINCREMENT the next row
+-- took the number of a deleted highest one, and with it the deleted row's late bundle. The table is
+-- as migrations 1 and 2 left it otherwise.
+CREATE TABLE outbox_v8 (
+  out_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+  envelope   BLOB NOT NULL CHECK (length(envelope) = 408),
+  to_account BLOB,
+  to_device  BLOB,
+  created_ms INTEGER NOT NULL,
+  bundle     BLOB CHECK (bundle IS NULL OR length(bundle) = 480),
+  bundle_id  BLOB,
+  ack_secret_sealed BLOB,
+  expiry_ms  INTEGER,
+  conv_id    BLOB,
+  message_id BLOB,
+  kind       INTEGER NOT NULL DEFAULT 0,   -- as in migration 2
+  tag0       BLOB);
+INSERT INTO outbox_v8 (out_id, envelope, to_account, to_device, created_ms, bundle, bundle_id, ack_secret_sealed, expiry_ms, conv_id, message_id, kind, tag0)
+  SELECT out_id, envelope, to_account, to_device, created_ms, bundle, bundle_id, ack_secret_sealed, expiry_ms, conv_id, message_id, kind, tag0 FROM outbox ORDER BY out_id;
+DROP TABLE outbox;
+ALTER TABLE outbox_v8 RENAME TO outbox;
+CREATE INDEX outbox_bundle ON outbox (bundle_id);
 -- Rule B: a routing ack from a device of the conversation's account (a Delivered receipt counts too)
 ALTER TABLE message ADD COLUMN acked INTEGER NOT NULL DEFAULT 0;
 -- B8 (orch, 7804437732): an EDIT whose target this device does not hold is shown in its place, as a
@@ -220,4 +243,24 @@ CREATE INDEX message_edit_of ON message (conv_id, edit_of) WHERE edit_of IS NOT 
 CREATE TABLE held_setup (
   setup_id BLOB PRIMARY KEY CHECK (length(setup_id) = 16),
   setup_sealed BLOB NOT NULL, arrived_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);
+-- M1a §5.4 (in place; Stand-in 7949612496, orch 7949644726 and 7949743550): a peer's prekey record
+-- refused only because its account's manifest is not here yet, or does not list its device yet,
+-- kept as received and unchecked until a manifest that lists the device is stored; then checked
+-- in that manifest's transaction (stored as a `prekey` row, or deleted). The newest per (account,
+-- device) by created_at, at most MANIFEST_MAX_DEVICES per account; each goes after SPK_ROTATION,
+-- with its contact, on a block and when its device is revoked. record_sealed: the record's bytes,
+-- sealed under the device key. row_key = account_id ‖ device_id.
+CREATE TABLE prekey_waiting (
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32),
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  created_s INTEGER NOT NULL, record_sealed BLOB NOT NULL, received_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
+-- M1b §3.7 rule 2 (orch, issue #1, 7972740741): the days counted since the peer device sent its
+-- newest message in another session, at most one a day; NULL while no other session with that
+-- device got a newer one. The session is retired after SESSION_RETIRE_AFTER and deleted after
+-- SKIPPED_KEY_LIFETIME, in these days.
+ALTER TABLE session ADD COLUMN quiet_days INTEGER CHECK (quiet_days IS NULL OR quiet_days >= 0);
+CREATE TABLE session_day (           -- the tick that last counted a day on quiet_days, as forward_day
+  id INTEGER PRIMARY KEY CHECK (id = 1), last_ms INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);

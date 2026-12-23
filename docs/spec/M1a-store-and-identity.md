@@ -583,6 +583,12 @@ After a restore, a new manifest that omits all old devices makes contacts drop t
   4. `spk_pub` decodes, else `BadKey`.
   5. `created_at ≤ now_s + 600` (10 min clock skew) ⚑, else `FromFuture`.
   6. Stored only if `created_at` is greater than the stored record's. Equal `created_at` with different bytes keeps the stored one.
+- **A record that comes before its manifest** (in place, M5a; Stand-in's report on the project issue, 7949612496; ruling of orch, 7949644726 and 7949743550, and the Stand-in, 7949714111). `send_identity` sends `MANIFEST`, `PREKEY` and `ADDRESS_KEY_SET` as three objects, and the prekey record can complete first; dropped at step 2, the next one came only with the contact's next rotation. A record received in a session (`receive_prekey(bytes, now_ms)`, which `hp-node` calls for every `PREKEY` it takes; `accept_prekey` stays the check above) that step 2 refuses **only** because the account's manifest is not stored yet, or does not list `device_id` yet, waits instead:
+  - *What waits:* such a record only. A record of a device in the stored manifest's `revoked` list, or of a blocked account, never waits (`UnknownDevice`); nor does one whose `created_at` is more than `PREKEY_FUTURE_SKEW` ahead (`FromFuture`, as step 5).
+  - *From whom:* as before, `hp-node` takes a `PREKEY` only from a session with a device of that account (for the own account, a device of the current own manifest, or an own device's copy).
+  - *How:* kept as received, sealed under the device key, unchecked, in `prekey_waiting` (M5a §7.7); nothing reads it before its check. Per (account, device) only the newest by `created_at` waits (an older or equal one is `Ignore`); at most `MANIFEST_MAX_DEVICES` devices of one account wait, and a further device's record is refused (`UnknownDevice`) and pushes nothing out.
+  - *How long:* `SPK_ROTATION` from its arrival (the upkeep's `spk_tick` deletes it; so does any later step that reads the table); it also goes with its contact (removal, by sync too), on a block, and when its device is revoked.
+  - *When a manifest is stored* (§5.3 `Store`), in the same transaction: each waiting record of that account whose device the manifest lists is checked with steps 3 to 6 against it; one that passes and is newer is stored, and every checked one is deleted. One whose device the manifest revokes is deleted; one whose device it neither lists nor revokes keeps waiting. `accept_manifest` reports the devices whose records were stored as `IdentityEvent::PrekeysAcceptedLate { account_id, devices }`, so `hp-node` can set up sessions with them as with a record accepted at once (the session-setup rule itself is built on its own branch).
 - Acceptance (identity, brief item 4) over simulated time:
   - rotation at 7 d;
   - setup with the previous SPK accepted until 14 d and rejected after;
@@ -798,6 +804,8 @@ The inviter keeps the manifest of a provisional contact in the session state's p
 
 **Expiry**: `provisional_tick(now_ms)` deletes provisional contacts whose `provisional_until_ms` has passed, as in the fail case.
 
+**A finished join goes with its contact** (orch's ruling, 2026-12-23). When a contact is removed (the two cases above, an own device's `ContactRemoved` (M5a §4.2), and a block, §8.5), the `joining` row of a finished join (state 4) by that account's invite is deleted in the same transaction. The row holds the inviter's bundle, from which the device it names would stay known here, so that a later setup from it would open a session; and the sealed link. Being a contact again takes a new invite. A join under way (states 1 to 3: a new invite of that account opened meanwhile) stays, and so does the session its request made (the one whose `setup_id` is the stored setup's), because the inviter answers in it; every other session with the account goes. That is the rule for a removal only: **a block ends a join under way too** (orch's ruling, 2026-12-23; §8.5).
+
 **Tests**:
 
 - A requester claiming another account's id with valid tokens (it shares a contact with the inviter) reaches *Known*. Its manifest then fails step 1 or 2; the contact and session are deleted and nothing is stored in a conversation.
@@ -934,13 +942,13 @@ In one transaction:
 
 1. Insert into `blocklist`.
 2. Delete every session, skipped key and prekey record of that account's devices.
-3. Delete its pending requests, and its contact row if any (its manifest is kept, to recognise its devices).
+3. Delete its pending requests, and its contact row if any (its manifest is kept, to recognise its devices), and the join by its invite, finished or under way (§6.9). With a join under way go what it had on its way out: its request's fragments and the rows to the inviter in `outbox`, the first messages waiting in `join_queue` (M4 §15.21) and the `contact_route` to the invite's tag. The driver drops the same from memory (the request being built or re-built, rows not in the outbox yet, the router's bundles). Joining later takes a new invite.
 4. Request a rotation (§8.2).
 
 After that:
 
 - **Incoming messages**: in the receive pipeline (M1b), after decryption and before anything is stored or shown, a message whose session peer or sender account is blocked is dropped. Sessions are deleted at block time, so this path matters only for envelopes that open with a session created later, for example a new invite.
-- **Unblocking** removes the row only.
+- **Unblocking** removes the row only. Nothing of the account is known here then, so its devices' setups are refused: talking again takes a new invite (HLD §5.6).
 
 **Acceptance (brief item 8)**:
 

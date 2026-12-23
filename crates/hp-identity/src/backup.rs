@@ -562,6 +562,7 @@ pub fn restore_blocklist(store: &mut Store, b: &Backup, now_ms: u64) -> Result<u
         let mut added = 0;
         for a in &b.blocked {
             added += tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, 1)", params![&a[..], now_ms as i64])?;
+            crate::account::end_join(tx, a)?;
         }
         Ok::<_, IdentityError>(added)
     })?;

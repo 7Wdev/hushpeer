@@ -606,6 +606,7 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
         )?;
         // the accounts that go, before anything new is written
         for a in &dropped {
+            tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&a[..]])?;
             syncstore::drop_contact_state(tx, a)?;
         }
         for a in &unblock {
@@ -613,6 +614,8 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
         }
         for (a, ms, source) in &block {
             tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&a[..], ms, source])?;
+            // a block ends a join under way too (M5a §2.5)
+            account::end_join(tx, a)?;
         }
         // own sets
         if unsent {
@@ -843,6 +846,7 @@ pub fn add_v1_blocks(store: &mut Store, account: &Account, blocks: &[Id], week: 
                 account::block_rows(tx, a, 1, now_ms)?;
             } else {
                 tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, 1)", params![&a[..], now_ms as i64])?;
+                account::end_join(tx, a)?;
             }
         }
         tx.execute("UPDATE restore_state SET v1_blocks = ?1 WHERE id = 1", [v1_bytes(&v1)])?;

@@ -230,14 +230,20 @@ impl Repair {
         self.links.get(d).is_some_and(|l| !l.is_empty())
     }
 
+    /// Whether `link` goes to an own device.
+    pub fn is_own_link(&self, link: u64) -> bool {
+        self.links.values().any(|l| l.contains_key(&link))
+    }
+
     /// When the live link to `d` came up (the earliest still up).
     fn up_since(&self, d: &Dev) -> Option<u64> {
         self.links.get(d).and_then(|l| l.values().min().copied())
     }
 
-    /// The live link to `d` a list goes on: the newest (two links to one device are crossing
-    /// dials, and the older is the one retired).
-    fn list_link(&self, d: &Dev) -> Option<u64> {
+    /// The live link to `d` a list goes on, and what was read with receipts off (§4.1): the newest
+    /// (two links to one device are crossing dials, and the older is the one retired). Only a link
+    /// whose node is known as that device's by its signed presence ([`Self::own_node`]).
+    pub fn list_link(&self, d: &Dev) -> Option<u64> {
         self.links.get(d).and_then(|l| l.iter().max_by_key(|(id, at)| (**at, **id)).map(|(id, _)| *id))
     }
 

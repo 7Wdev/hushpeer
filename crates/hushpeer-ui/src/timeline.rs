@@ -24,9 +24,10 @@ use gpui_kit_material::prelude::*;
 use gpui_kit_material::shapes::{MaterialShape, ShapeKind, morph_path};
 use gpui_kit_material::theme::{blend, color};
 use gpui_kit_material::tokens::elevation;
+use hushpeer_core::bidi_labels::{embed_name, embed_words};
 use hushpeer_core::{
     AttachmentData, ChainPos, ConvId, ConvKind, DeliveryState, MsgId, MsgKind, REACTION_EMOJIS,
-    date_day_bucket, summarize_message_preview,
+    date_day_bucket,
 };
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -104,7 +105,7 @@ pub fn render_timeline_pane(
                 if *typing {
                     let info = u.map(|u| (u.initials.clone(), u.tone_slot, u.name.clone()));
                     (
-                        u.map_or_else(|| "Typing...".into(), |u| format!("{} is typing...", u.name)),
+                        u.map_or_else(|| "Typing...".into(), |u| format!("{} is typing...", embed_name(&u.name))),
                         true,
                         info,
                     )
@@ -114,7 +115,7 @@ pub fn render_timeline_pane(
                             if u.online {
                                 "Online · End-to-end encrypted".to_string()
                             } else {
-                                u.status_text.clone()
+                                embed_words(&u.status_text)
                             }
                         })
                         .unwrap_or_default();
@@ -132,7 +133,7 @@ pub fn render_timeline_pane(
                 if let Some(first_typer) = typing_users.first().and_then(|uid| app.store.user(*uid))
                 {
                     (
-                        format!("{} is typing...", first_typer.name),
+                        format!("{} is typing...", embed_name(&first_typer.name)),
                         true,
                         Some((
                             first_typer.initials.clone(),
@@ -176,7 +177,7 @@ pub fn render_timeline_pane(
         conv.find_msg_index(MsgId(*pid)).map(|idx| {
             let m = &conv.messages[idx];
             let raw = app.store.arena.get(m.text_span());
-            (idx, summarize_message_preview(m.kind(), raw))
+            (idx, crate::bidi::preview(m.kind(), raw))
         })
     });
 
@@ -682,7 +683,7 @@ pub fn render_timeline_pane(
                                 .text_size(px(if narrow_hdr { 17.5 } else { 20.5 }))
                                 .font_weight(FontWeight::EXTRA_BOLD)
                                 .text_color(color(ColorRole::ON_SURFACE))
-                                .child(title),
+                                .child(crate::render_name(&title)),
                         )
                         .child(
                             div()
@@ -701,7 +702,7 @@ pub fn render_timeline_pane(
                                 } else {
                                     color(ColorRole::ON_SURFACE_VARIANT).opacity(0.78)
                                 })
-                                .child(typing_text),
+                                .child(crate::render_label(&typing_text)),
                         )
                         .with_animation(
                             ("hdr-swap", switch_seq),
@@ -824,10 +825,8 @@ pub fn render_timeline_pane(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .font_family(crate::flag_font_family())
                                     .child(
-                                        SearchField::new(&app.in_chat_search_state)
-                                            .id("in-chat-search")
+                                        crate::smart_input::search_field("in-chat-search", &app.in_chat_search_state, cx)
                                             .density(SearchFieldDensity::Dense)
                                             .field_style(SearchFieldStyle::Surface)
                                             .leading(
@@ -953,7 +952,7 @@ pub fn render_timeline_pane(
                                                 .text_size(px(12.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(pin_fg)
-                                                .child(crate::render_flag_text(pin_text)),
+                                                .child(crate::render_preview(pin_text)),
                                         )
                                         .when(pin_count > 1, |d| {
                                             d.child(
@@ -1635,10 +1634,7 @@ fn render_message_item(
         let sender_user = app.store.user(msg.sender_id());
         let sender_name: SharedString = sender_user
             .map(|u| {
-                u.name
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or(&u.name)
+                hushpeer_core::bidi_labels::first_name(&u.name)
                     .to_string()
                     .into()
             })
@@ -1657,7 +1653,7 @@ fn render_message_item(
                     .map_or("User", |u| u.name.as_str())
                     .to_string();
                 let r_raw = app.store.arena.get(rm.text_span());
-                let rtxt = summarize_message_preview(rm.kind(), r_raw);
+                let rtxt = crate::bidi::preview(rm.kind(), r_raw);
                 (ridx, rwho, rtxt)
             })
         });
@@ -1818,7 +1814,7 @@ fn render_message_item(
                         .bg(color(ColorRole::SURFACE_CONTAINER))
                         .text_size(px(11.5))
                         .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                        .child(crate::render_flag_text(cached_text)),
+                        .child(crate::render_notice(cached_text)),
                 ),
         );
         return maybe_animate_entrance(row, msg.id, false, should_animate_enter);
@@ -1948,7 +1944,7 @@ fn render_message_item(
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                        .child(sender_name.clone()),
+                        .child(crate::render_name(&sender_name)),
                 )
             })
             .when_some(reply_snippet, |d, (ridx, rwho, rtxt)| {
@@ -2417,7 +2413,7 @@ fn render_message_item(
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(who_col)
-                                                .child(rwho),
+                                                .child(crate::render_name(&rwho)),
                                         ),
                                 )
                                 .child(
@@ -2427,7 +2423,7 @@ fn render_message_item(
                                         .text_ellipsis()
                                         .text_size(px(12.0))
                                         .text_color(bubble_text_fg.opacity(0.84))
-                                        .child(crate::render_flag_text(rtxt)),
+                                        .child(crate::render_preview(rtxt)),
                                 ),
                         ),
                     q_state,
@@ -2547,7 +2543,7 @@ fn render_message_item(
                     .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                    .child(sender_name),
+                    .child(crate::render_name(&sender_name)),
             )
         })
         .child(bubble_row)
@@ -2699,17 +2695,23 @@ fn maybe_animate_entrance(
     .into_any_element()
 }
 
+/// A photo's or video's file name as its title: without the extension, its underscores as
+/// spaces. So are the hyphens of a name without spaces ("beach-day"), but not one in a date or a
+/// range: "2024-05-12" as three numbers would run backwards in a right-to-left title.
 pub(crate) fn clean_media_title(raw_name: &str) -> String {
-    let base = raw_name
-        .rsplit_once('.')
-        .map_or(raw_name, |(stem, _)| stem);
-    let cleaned = base.replace(['_', '-'], " ");
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        raw_name.to_string()
-    } else {
-        trimmed.to_string()
+    let is_extension = |e: &str| {
+        (2..=5).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric()) && e.bytes().any(|b| b.is_ascii_alphabetic())
+    };
+    let base = raw_name.rsplit_once('.').filter(|(_, e)| is_extension(e)).map_or(raw_name, |(stem, _)| stem);
+    let one_word = !base.trim().contains(char::is_whitespace);
+    let mut title = String::with_capacity(base.len());
+    let mut rest = base.chars().peekable();
+    while let Some(c) = rest.next() {
+        let in_number = title.ends_with(char::is_numeric) && rest.peek().is_some_and(|c| c.is_numeric());
+        title.push(if c == '_' || (c == '-' && one_word && !in_number) { ' ' } else { c });
     }
+    let title = title.trim();
+    if title.is_empty() { raw_name.to_string() } else { title.to_string() }
 }
 
 /// Exact vertical `(top_y, bot_y)` interior bounds at horizontal offset `lx` inside
@@ -3622,7 +3624,7 @@ fn render_attachment_body(
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xffffff))
-                                    .child(title)
+                                    .child(crate::render_name(&title))
                                     .into_any_element()
                             } else {
                                 div().flex_1().into_any_element()
@@ -3924,7 +3926,7 @@ fn render_attachment_body(
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0xffffff))
-                                                .child(title),
+                                                .child(crate::render_name(&title)),
                                         )
                                         .children(embedded_meta),
                                 )
@@ -4559,7 +4561,7 @@ fn render_reply_pill(
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(color(ColorRole::PRIMARY))
-                                    .child(rwho),
+                                    .child(crate::render_name(&rwho)),
                             ),
                     )
                     .child(
@@ -4569,7 +4571,7 @@ fn render_reply_pill(
                             .text_ellipsis()
                             .text_size(px(11.5))
                             .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                            .child(crate::render_flag_text(rtxt)),
+                            .child(crate::render_preview(rtxt)),
                     ),
             ),
         im_state,
@@ -4762,5 +4764,28 @@ fn format_day_pill(ts_sec: u32) -> SharedString {
     } else {
         let days_ago = today_bucket - bucket;
         format!("{days_ago}d ago").into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_media_title;
+
+    #[test]
+    fn a_file_name_makes_a_title() {
+        for (file, title) in [
+            ("beach-day_2.jpg", "beach day 2"),
+            ("غروب_الشمس.jpeg", "غروب الشمس"),
+            // A date stays one thing, and so do the hyphens of a name with spaces.
+            ("رحلة-2024-05-12.mp4", "رحلة 2024-05-12"),
+            ("رحلة 2024-05-12 (Jean-Luc).mp4", "رحلة 2024-05-12 (Jean-Luc)"),
+            // What follows the last dot is not always an extension.
+            ("Trip to St. Moritz", "Trip to St. Moritz"),
+            ("الإصدار 2.0", "الإصدار 2.0"),
+            ("__.jpg", "__.jpg"),
+            ("", ""),
+        ] {
+            assert_eq!(clean_media_title(file), title);
+        }
     }
 }

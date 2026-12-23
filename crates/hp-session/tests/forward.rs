@@ -137,7 +137,8 @@ fn a_long_message_is_forwarded_by_pointer() {
     let c = text(&"x".repeat(3000), 100);
     let (_, bytes) = w.b_writes(&c);
     let fwd = w.e.forward_to(&N, &B, &BD, &bytes, 20, &mut w.re).unwrap();
-    assert!(emits(&fwd).iter().any(|e| e.1.is_none()), "chunks for every reader");
+    let to = emits(&fwd);
+    assert!(to.len() > 2 && to.iter().all(|e| e.1 == Some(N)), "its chunks, for N alone (orch, issue #1, 7975901764)");
     let got = w.to(N, &fwd);
     assert_eq!(msgs(&got), vec![(B, message_id(&B, &BD, &bytes), bytes)]);
 }

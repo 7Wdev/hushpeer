@@ -51,6 +51,9 @@ the sent message.
   direction mark when needed, and right-aligns lines of an RTL paragraph. It honours
   `whitespace_nowrap`, `text_ellipsis` and `line_clamp`. `render_flag_text` uses it whenever the
   text contains an RTL letter, and GPUI's `StyledText` otherwise.
+- `crates/hushpeer-core/src/bidi_labels.rs` (round 16): people's text inside the interface's own
+  lines, see "Names, previews and labels" below. In the UI: `render_name`, `render_label`,
+  `render_notice` and `render_preview` (`lib.rs`), `bidi::preview` and `bidi::preview_in`.
 - `crates/hushpeer-ui/src/fx_text.rs`, `FxText`: the element behind every styled message. It
   shapes once and paints each effect layer glyph by glyph. Emoji take part in every layer: real
   colour in the face layer, a rounded silhouette (or round halo for glows) in the layer's colour
@@ -64,6 +67,56 @@ the sent message.
   then macOS/iOS, then Linux/Android (Noto) names; the first installed wins.
 - `crates/hushpeer-core/src/model.rs`: `ScriptKind` (33 scripts), `script_of`, `scripts_in`,
   `detect_dominant_script`, `SUPPORTED_LANGUAGES` (73 languages with a shoutout each, tested).
+
+## Names, previews and labels
+
+A bubble holds one text by one writer. A line of the chat list holds several: who wrote it, a
+file's name, the message. Joined as plain text they were read as one text, and with Arabic or
+Hebrew in them they came out wrong on every platform:
+
+| Line | Before | Now |
+|---|---|---|
+| "إيلينا: محمد said he'll be late" | محمد first, then إيلينا | the sender first, then the message |
+| "You: جربت iPhone 15 Pro؟" | an English line because of "You" | right to left, as its bubble |
+| "ياسمين Khalil is typing..." | right to left, "..." in front | English, the name whole inside it |
+| "Group voice · سهرة (Music night) 2026 (6) · 00:21" | "2026 (6)" away from the name | the name whole |
+| a preview of another chat | judged by the chat on screen | judged by its own chat |
+
+`bidi_labels` lays out each part on its own, in an isolate of its own direction:
+
+- **A name** (person, chat, file) takes the direction of its first letter, like the box it was
+  written in, or that of the direction mark in front of it, kept since round 17 when the box showed
+  the other one (`name_as_written`). It never turns with the conversation. In a list it stays at the left, beside its
+  avatar, in either direction (`render_name`); cut short, its "…" is at its end, on the left of a
+  right-to-left name.
+- **A label** is a sentence of the interface, in English, with names put in by `embed_name` and
+  other words of a person by `embed_words` (`render_label`). Notices in a chat ("... joined the
+  group") are stored that way when a name needs it; older ones are drawn as before.
+- **A preview** (chat list, quote, pin, the banner over the composer) takes its message's
+  direction with its own conversation's prior; the paragraphs of a message follow one another,
+  each in its own direction.
+
+The lines carry their whole layout as isolates, and `laid_out` draws exactly that, with every
+level pinned (`display_line` would look for phrases again and move the colon behind a name). They
+are for display only: copying, editing and sending use the message itself. **New code that shows a
+name must use these functions, not `.child(name)`;** the kit's plain-string places (a dialog's
+supporting text) cut wrapped names in the middle, so `dialogs.rs` draws those lines itself.
+
+Short forms: `first_name` keeps names whole ("عبد الرحمن", "أبو عبد الله", "نور الدين",
+"Dr. Sara", not "عبد", "أبو", "نور", "Dr."), and `initials` takes letters only ("مايا (Work)" is
+"م", it was "م("), with two Arabic letters kept from joining into a word. A photo's or video's
+title is its file name without the extension (`clean_media_title`): a date in it keeps its hyphens,
+since "2024 05 12" as three numbers runs backwards in a right-to-left title.
+
+**Search** (`hushpeer_core::search_key`, chat list and messages) finds a word however it is
+spelled: with or without hamza, vowel points and tatweel, ة or ه, ى or ي, the Persian and Urdu
+letters, and digits of either script. 60 000 mixed messages take 5 to 9 ms (an Arabic or
+Hebrew word took about 26 ms before).
+
+To see all of it: `--preview-names=mixed`, with any `--preview-menu` (`lightbox-photo` and
+`lightbox-video` for the full-screen viewer) or none. A run with either
+option writes nothing to disk (`HushpeerApp::keep_nothing`): the prototype files messages, pins
+and mutes by chat title, so a renamed chat would have lost them.
 
 ## Bundled styled-text fonts
 
@@ -208,5 +261,3 @@ three language showcase pages (`languages-pages.png`, before the bundled fonts).
   `Noto Color Emoji` run, so an emoji falls back to the first installed font that has it. With
   GNU FreeFont installed, 🔥 💥 ✨ come out as monochrome outlines and flags as boxed letters.
   Present before this work; Android has no FreeFont.
-- Other text inputs (search fields, dialogs) still use gpui-kit's `Input`: their text displays
-  correctly, but they are left-aligned and their caret follows GPUI's logical model.

@@ -7,8 +7,9 @@
 //! one a letter must go to in order to appear in that gap depends on its language. So there are
 //! two kinds of caret:
 //!
-//! - **A gap** the person pointed at (a click, an arrow key). [`type_in_gap`] finds the place in
-//!   the text where what is typed appears in that gap, with everything else staying where it is.
+//! - **A gap** the person pointed at (a click, an arrow key). [`Gap::place`] finds the place in
+//!   the text where what is typed appears in that gap, with everything else staying where it is,
+//!   and [`erase`] what Backspace and Delete remove there: the characters on either side of it.
 //! - **A place in the text** the person is writing on from (after typing, End, switching the
 //!   keyboard's language). [`landing`] says where the next letter of a language will appear, and
 //!   the caret is drawn there.
@@ -132,6 +133,8 @@ pub struct Gap {
     /// The caret's place in the text, and whether it belonged to the character before it.
     at: usize,
     before: bool,
+    /// The gap is a word's that was selected: what is typed takes its place in the sentence.
+    replaces: bool,
 }
 
 /// How an insertion is tried at a place in the text.
@@ -185,7 +188,49 @@ impl Gap {
             rank,
             at,
             before,
+            replaces: false,
         })
+    }
+
+    /// The gap that `selected`, a stretch of the line that stands together on screen, leaves when
+    /// it is typed over: the rest stays as it stood around it. `islands` are those of the text
+    /// without it.
+    pub fn over(line: &Line, selected: &Range<usize>, islands: Vec<Island>) -> Option<Gap> {
+        if selected.is_empty() || selected.start < line.range.start || selected.end > line.range.end || *selected == line.range {
+            return None;
+        }
+        let order = line.order();
+        let ranks: Vec<usize> = selected.clone().filter_map(|o| order.get(&o).copied()).collect();
+        let (rank, last) = (*ranks.iter().min()?, *ranks.iter().max()?);
+        if last + 1 - rank != ranks.len() {
+            return None;
+        }
+        let rest = order.iter().filter(|(o, _)| !selected.contains(o)).map(|(&o, &r)| {
+            (if o < selected.start { o } else { o - selected.len() }, if r < rank { r } else { r - ranks.len() })
+        });
+        Some(Gap {
+            order: rest.collect(),
+            text: format!("{}{}", &line.text[..selected.start], &line.text[selected.end..]),
+            range: line.range.start..line.range.end - selected.len(),
+            rtl: line.rtl,
+            islands,
+            rank,
+            at: selected.start,
+            before: true,
+            replaces: true,
+        })
+    }
+
+    /// [`Gap::place`] for what is typed over a selection: at its place in the text, wherever the
+    /// sentence puts that on screen ("Turbo" of "GPT-4 Turbo" replaced by an Arabic word reads
+    /// after "GPT-4"), as long as nothing else moves; else, by structure, where the selection was.
+    fn replace(&self, run: &str, typing_rtl: Option<bool>, memory: Option<&PhraseMemory>, direction: impl Fn(&str) -> bool) -> Option<Placed> {
+        let core = 0..run.len();
+        [By::Rules { before: true }, By::Rules { before: false }, By::Structure]
+            .into_iter()
+            .filter_map(|by| self.attempt(run, &core, self.at, by, false, typing_rtl, memory))
+            .find(|(_, after, _)| direction(after) == self.rtl)
+            .map(|(_, _, placed)| placed)
     }
 
     fn line<'a>(&self, after: &'a str, inserted: usize, islands: &'a [Island], memory: Option<&'a PhraseMemory>) -> Line<'a> {
@@ -315,8 +360,11 @@ impl Gap {
             found
         };
         let around = phrase(&|r| r.start < at && at < r.end);
-        let left = phrase(&|r| r.end == at);
-        let right = phrase(&|r| r.start == at);
+        // One space away counts: the word typed there may be what the phrase's last mark hangs on
+        // ("سلام! |How was your trip?").
+        let space = |k: usize| slice.as_bytes().get(k) == Some(&b' ');
+        let left = phrase(&|r| r.end == at).or_else(|| phrase(&|r| r.end + 1 == at && space(r.end)));
+        let right = phrase(&|r| r.start == at).or_else(|| phrase(&|r| r.start == at + 1 && space(at)));
 
         let moved = self.moved_islands(place, length);
         let mut sets: Vec<Vec<Island>> = Vec::new();
@@ -472,6 +520,9 @@ impl Gap {
         if run.is_empty() || run.len() > LONGEST || run.contains('\n') {
             return None;
         }
+        if self.replaces {
+            return self.replace(run, typing_rtl, memory, direction);
+        }
         let core = run.len() - run.trim_start().len()..run.trim_end().len();
         if !run.trim().is_empty() {
             return self.search(run, core, typing_rtl, memory, &|after, _| direction(after) == self.rtl);
@@ -541,6 +592,8 @@ pub struct Session {
     gap: Rc<Gap>,
     /// Where the run is in the text (empty before the first key).
     run: Range<usize>,
+    /// What was selected when the first key was pressed, in the text with it.
+    over: Option<Range<usize>>,
 }
 
 /// The text after an edit in a [`Session`].
@@ -557,7 +610,19 @@ impl Session {
     /// Typing starts where the caret at `at` stands, drawn against the character before it
     /// (`before`) or after it.
     pub fn at_caret(line: &Line, at: usize, before: bool) -> Option<Session> {
-        Some(Session { gap: Rc::new(Gap::at_caret(line, at, before)?), run: at..at })
+        Some(Session { gap: Rc::new(Gap::at_caret(line, at, before)?), run: at..at, over: None })
+    }
+
+    /// Typing starts over the selection `selected` ([`Gap::over`]); the first edit is one of the
+    /// empty run at its start.
+    pub fn over_selection(line: &Line, selected: &Range<usize>, islands: Vec<Island>) -> Option<Session> {
+        let run = selected.start..selected.start;
+        Some(Session { gap: Rc::new(Gap::over(line, selected, islands)?), run, over: Some(selected.clone()) })
+    }
+
+    /// Whether this is typing over the selection `selected` that has not begun.
+    pub fn starts_over(&self, selected: &Range<usize>) -> bool {
+        self.over.as_ref() == Some(selected) && self.run.is_empty()
     }
 
     /// Where the run is in the text.
@@ -586,7 +651,7 @@ impl Session {
     /// rest of it undo. Once it is back in the direction it had, [`Session::edit`] goes on.
     pub fn follow(&self, range: &Range<usize>, length: usize) -> Option<Session> {
         self.holds(range)
-            .then(|| Session { gap: self.gap.clone(), run: self.run.start..self.run.end - range.len() + length })
+            .then(|| Session { gap: self.gap.clone(), run: self.run.start..self.run.end - range.len() + length, over: None })
     }
 
     /// Replaces `range` of `text` (the text with the run) with `typed`. `None` when that is not
@@ -605,7 +670,7 @@ impl Session {
                 text: self.gap.text.clone(),
                 islands: self.gap.islands.clone(),
                 caret: at,
-                session: Session { gap: self.gap.clone(), run: at..at },
+                session: Session { gap: self.gap.clone(), run: at..at, over: None },
             });
         }
         let placed = self.gap.place(&run, typing_rtl, memory, direction)?;
@@ -613,7 +678,7 @@ impl Session {
             text: with_inserted(&self.gap.text, placed.at, &run),
             islands: placed.islands,
             caret: placed.at + range.start - self.run.start + typed.len(),
-            session: Session { gap: self.gap.clone(), run: placed.at..placed.at + run.len() },
+            session: Session { gap: self.gap.clone(), run: placed.at..placed.at + run.len(), over: None },
         })
     }
 
@@ -660,6 +725,98 @@ pub fn landing(line: &Line, at: usize, before: bool, typing_rtl: bool) -> Option
         Some(left) => Some((left, true)),
         None => character(gap).map(|right| (right, false)),
     }
+}
+
+/// What Backspace or Delete removes at a caret in a gap ([`erase`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Erase {
+    /// The place in the text the key removes from: back from there (`back`), or on from there.
+    pub from: usize,
+    pub back: bool,
+    /// The caret afterwards, in the text as it was: against the character on the other side of
+    /// the gap, which stays, or at the end of the line against the one next to what goes. The
+    /// offset, and whether it is the character before it. `None` when there is neither: the caret
+    /// is where the text was removed.
+    pub stays: Option<(usize, bool)>,
+    /// The side of the gap Backspace removes from (`true`: the right), for the next press.
+    pub side: bool,
+}
+
+/// What Backspace (`backspace`) or Delete removes with the caret at `at` in a gap the person
+/// pointed at: a character next to the caret on screen, never one at the other end of a word.
+///
+/// Backspace removes what ends at the gap, Delete what is on the other side. In a run of one
+/// direction that is what every editor does. Where two directions meet it is not:
+///
+/// - "hello|" with an Arabic word ending on the other side: both end there, and Backspace takes
+///   the one the caret belongs to, the one clicked (or `last`, just typed);
+/// - "|hello" with an Arabic word beginning on the other side: neither does, and what stands
+///   before "hello" in the text is on its far side. Backspace goes the way it goes in the
+///   language being typed: to the left in English, to the right in Arabic.
+///
+/// A key pressed again goes on the same way (`side`, from [`Erase::side`]) while it could go
+/// either way. At the end of the line, past an embedded word, Backspace removes the last
+/// character of the text, as after End: the caret looks the same.
+pub fn erase(
+    line: &Line, at: usize, before: bool, backspace: bool, typing_rtl: Option<bool>, side: Option<bool>, last: Option<usize>,
+) -> Option<Erase> {
+    let slice = line.slice();
+    let islands = line.local_islands();
+    let start = line.range.start;
+    let spot = caret_spot(slice, line.rtl, &islands, line.memory, at.checked_sub(start)?, before)?;
+    let order = screen_order(slice, line.rtl, &islands, line.memory);
+    let ranks = slice[spot.anchor.clone()].char_indices().filter_map(|(i, _)| order.get(&(spot.anchor.start + i)).copied());
+    let gap = if spot.right { ranks.max()? + 1 } else { ranks.min()? };
+    let display = display_line_with(slice, line.rtl, &islands, line.memory);
+    // The character with a rank, whole, and whether it reads right to left.
+    let character = |rank: usize| {
+        let offset = order.iter().find(|(_, r)| **r == rank).map(|(&o, _)| o)?;
+        let (from, cluster) = crate::edit_units::graphemes(slice).take_while(|(i, _)| *i <= offset).last()?;
+        let rtl = display.level_at(from).map_or(line.rtl, |l| l % 2 == 1);
+        Some((start + from..start + from + cluster.len(), rtl))
+    };
+    let left = gap.checked_sub(1).and_then(character);
+    let right = character(gap);
+    // Past the ends of the line the paragraph goes on, in its direction.
+    let left_ends = left.as_ref().map_or(!line.rtl, |c| !c.1);
+    let right_ends = right.as_ref().map_or(line.rtl, |c| c.1);
+    let at_end = if line.rtl { left.is_none() } else { right.is_none() };
+    let holds = |c: &Option<(Range<usize>, bool)>, offset: usize| c.as_ref().is_some_and(|c| c.0.contains(&offset));
+    let typed_side = last.and_then(|o| if holds(&right, o) { Some(true) } else { holds(&left, o).then_some(false) });
+    let (side, end) = match (typed_side, left_ends, right_ends) {
+        (Some(side), ..) => (side, false),
+        (None, true, false) => (false, false),
+        (None, false, true) => (true, false),
+        // The caret belongs to the character on the left when it is on that one's right edge.
+        (None, true, true) => (side.unwrap_or(!spot.right), false),
+        (None, false, false) if at_end => (line.rtl, true),
+        (None, false, false) => (side.or(typing_rtl).unwrap_or(line.rtl), false),
+    };
+    let (gone, other, gone_right) = if side == backspace { (&right, &left, true) } else { (&left, &right, false) };
+    let (from, back) = match gone {
+        _ if backspace && end => (line.range.end, true),
+        Some((c, rtl)) if *rtl == gone_right => (c.end, true),
+        Some((c, _)) => (c.start, false),
+        // Nothing on that side: the end of the line, or its beginning.
+        None if gone_right == line.rtl => (line.range.start, backspace),
+        None => (line.range.end, backspace),
+    };
+    // The edge of `c` at the gap, when it is on the right of it or on the left.
+    let edge = |c: &(Range<usize>, bool), right: bool| if c.1 == right { (c.0.end, true) } else { (c.0.start, false) };
+    let removes = |c: &(Range<usize>, bool)| if back { c.0.end == from } else { c.0.start == from };
+    let stays = match (other, gone) {
+        (Some(c), _) if !removes(c) => Some(edge(c, !gone_right)),
+        (_, Some(c)) if !removes(c) => Some(edge(c, gone_right)),
+        // A vowel or an accent goes before its letter: the letter is still there.
+        (_, Some(c)) if back && backspace && crate::edit_units::backspace_start(line.text, from) > c.0.start => None,
+        (_, Some(c)) => {
+            let ranks = c.0.clone().filter_map(|o| order.get(&(o.checked_sub(start)?)).copied());
+            let beyond = if gone_right { ranks.max().map(|r| r + 1) } else { ranks.min().and_then(|r| r.checked_sub(1)) };
+            beyond.and_then(character).map(|c| edge(&c, gone_right))
+        }
+        _ => None,
+    };
+    Some(Erase { from, back, stays, side })
 }
 
 #[cfg(test)]
@@ -1033,5 +1190,208 @@ mod tests {
         }
         let e = now.1.edit(&now.0, now.1.run(), "", Some(true), None, |_| true).unwrap();
         assert_eq!((e.text.as_str(), e.caret, e.session.caret()), (text, at, start.caret()));
+    }
+
+    /// The text after a key, its caret, what the key did and what it removed.
+    type Pressed = (String, (usize, bool), Erase, Range<usize>);
+
+    /// One press of a deleting key at a gap: the text and the caret after it, and what it did.
+    fn press(text: &str, rtl: bool, (at, before): (usize, bool), backspace: bool, language: bool, side: Option<bool>) -> Option<Pressed> {
+        use crate::edit_units::{next_cluster, previous_cluster};
+        let e = erase(&line(text, rtl, &[]), at, before, backspace, Some(language), side, None)?;
+        let range = if e.back { previous_cluster(text, e.from)..e.from } else { e.from..next_cluster(text, e.from) };
+        let (offset, before) = e.stays.unwrap_or((range.start, e.back));
+        let offset = if offset >= range.end { offset - range.len() } else { offset };
+        Some((format!("{}{}", &text[..range.start], &text[range.end..]), (offset, before && offset > 0), e, range))
+    }
+
+    #[test]
+    fn deleting_at_a_gap_removes_what_touches_the_caret() {
+        // Every gap of the messages, from both sides, in both languages: each key removes a
+        // character next to the caret, the two keys not the same one, and the caret stays
+        // against what is on its other side.
+        let step = if cfg!(debug_assertions) { 20 } else { 1 };
+        let (mut presses, mut at_the_end) = (0, 0);
+        for &(text, rtl) in DEVELOPMENT.iter().chain(LABELLED).step_by(step) {
+            let places: Vec<usize> = crate::edit_units::graphemes(text).map(|(i, _)| i).chain([text.len()]).collect();
+            for (at, before, language) in places.iter().flat_map(|&at| [(at, true, true), (at, true, false), (at, false, true), (at, false, false)]) {
+                let shown = line(text, rtl, &[]);
+                let order = shown.order();
+                let Some(gap) = shown.gap(&order, at, before) else { continue };
+                // The gap in front of the paragraph's end: nothing on that side.
+                let end = if rtl { gap == 0 } else { gap == order.len() };
+                let start = if rtl { gap == order.len() } else { gap == 0 };
+                let ranks = |r: &Range<usize>| {
+                    let v: Vec<usize> = r.clone().filter_map(|o| order.get(&o).copied()).collect();
+                    (v.iter().min().copied().unwrap_or(0), v.iter().max().map_or(0, |m| m + 1))
+                };
+                let mut gone = Vec::new();
+                for backspace in [true, false] {
+                    let (after, caret, _, range) = press(text, rtl, (at, before), backspace, language, None).unwrap();
+                    if range.is_empty() {
+                        assert!(if backspace { start } else { end }, "{text:?} {at} {before}: nothing removed");
+                        continue;
+                    }
+                    presses += 1;
+                    let (from, to) = ranks(&range);
+                    let touches = from == gap || to == gap;
+                    let by_the_text = (backspace && end && range.end == text.len()) || (!backspace && start && range.start == 0);
+                    assert!(touches || by_the_text, "{text:?} {at} {before} backspace {backspace}: removed {:?}", &text[range.clone()]);
+                    at_the_end += usize::from(!touches);
+                    gone.push(range.clone());
+                    // What was on the other side is there still, unless the line reads otherwise
+                    // without the character (a number that joins another phrase).
+                    let now = line(&after, rtl, &[]);
+                    let after_order = now.order();
+                    let kept = |o: usize| if o < range.start { o } else { o + range.len() };
+                    let mut old: Vec<(usize, usize)> = order.iter().filter(|(o, _)| !range.contains(o)).map(|(&o, &r)| (r, o)).collect();
+                    let mut new: Vec<(usize, usize)> = after_order.iter().map(|(&o, &r)| (r, kept(o))).collect();
+                    old.sort_unstable();
+                    new.sort_unstable();
+                    if old.iter().map(|x| x.1).eq(new.iter().map(|x| x.1)) && !after.is_empty() {
+                        let expected = if touches { from } else if end == rtl { 0 } else { after_order.len() };
+                        let drawn = now.gap(&after_order, caret.0, caret.1);
+                        assert_eq!(drawn, Some(expected), "{text:?} {at} {before} backspace {backspace}: the caret moved");
+                    }
+                }
+                assert!(gone.len() < 2 || gone[0] != gone[1] || text[gone[0].clone()].len() == text.len(), "{text:?} {at} {before}");
+            }
+        }
+        println!("{presses} presses, {at_the_end} at the end of the line");
+        assert!(at_the_end * 50 < presses, "{at_the_end} of {presses}");
+    }
+
+    #[test]
+    fn deleting_goes_on_the_way_it_began() {
+        let hold = |text: &str, rtl: bool, caret: (usize, bool), backspace: bool, language: bool, times: usize| {
+            let mut now = (text.to_string(), caret, None);
+            for _ in 0..times {
+                let (after, caret, e, _) = press(&now.0, rtl, now.1, backspace, language, now.2).unwrap();
+                now = (after, caret, Some(e.side));
+            }
+            now.0
+        };
+        let text = "عندي meeting بكرة";
+        let meeting = "عندي ".len();
+        // On the left edge of "meeting": Backspace goes right in Arabic, left in English.
+        assert_eq!(hold(text, true, (meeting, false), true, true, 7), "عندي  بكرة");
+        assert_eq!(hold(text, true, (meeting, false), true, false, 5), "عندي meeting");
+        // From inside the word it goes on to the left past its beginning, also in Arabic.
+        assert_eq!(hold(text, true, (meeting + 2, true), true, true, 7), "عندي eting");
+        // On its right edge: the side that was clicked.
+        assert_eq!(hold(text, true, (meeting + 7, true), true, true, 3), "عندي meet بكرة");
+        assert_eq!(hold(text, true, (meeting, true), true, false, 3), "عنmeeting بكرة");
+        // Delete is the other way around.
+        assert_eq!(hold(text, true, (meeting, false), false, false, 7), "عندي  بكرة");
+        assert_eq!(hold(text, true, (meeting, false), false, true, 5), "عندي meeting");
+        // The end of the line is the end of the text.
+        let text = "عندي اليوم meeting";
+        assert_eq!(hold(text, true, ("عندي اليوم ".len(), false), true, true, 3), "عندي اليوم meet");
+    }
+
+    /// Every word of the messages selected and typed over, letter by letter: the new one takes its
+    /// place in the sentence, and nothing else changes places on screen.
+    #[test]
+    fn typing_over_a_selection_takes_its_place() {
+        let step = if cfg!(debug_assertions) { 40 } else { 1 };
+        let (mut all, mut apart, mut elsewhere) = (0, 0, 0);
+        for &(text, rtl) in DEVELOPMENT.iter().chain(LABELLED).step_by(step) {
+            let mut start = 0;
+            for word in text.split(' ') {
+                let selected = start..start + word.len();
+                start = selected.end + 1;
+                if selected.is_empty() || selected.len() == text.len() {
+                    continue;
+                }
+                for typed in ["نعم", "yes", "25"] {
+                    all += 1;
+                    let Some(over) = Session::over_selection(&line(text, rtl, &[]), &selected, Vec::new()) else {
+                        apart += 1;
+                        continue;
+                    };
+                    assert!(over.starts_over(&selected));
+                    let rest = over.gap.order.clone();
+                    let language = typed.chars().find_map(strong_direction).or(Some(rtl));
+                    let (mut now, mut islands, mut session) = (over.gap.text.clone(), Vec::new(), over);
+                    for c in typed.chars() {
+                        let end = session.run().end;
+                        let e = session.edit(&now, end..end, &c.to_string(), language, None, |_| rtl);
+                        let e = e.unwrap_or_else(|| panic!("no place for {typed:?} over {word:?} in {text:?}"));
+                        (now, islands, session) = (e.text, e.islands, e.session);
+                    }
+                    let run = session.run();
+                    elsewhere += usize::from(run.start != selected.start);
+                    let order = screen_order(&now, rtl, &islands, None);
+                    let screen = |ranks: Vec<(usize, usize)>| {
+                        let mut ranks: Vec<_> = ranks.into_iter().filter(|(_, o)| !text_at(&session.gap.text, *o).is_whitespace()).collect();
+                        ranks.sort_unstable();
+                        ranks.into_iter().map(|(_, o)| o).collect::<Vec<_>>()
+                    };
+                    let stays = screen(rest.iter().map(|(&o, &r)| (r, o)).collect());
+                    let after = order.iter().filter(|(o, _)| !run.contains(o));
+                    let after = screen(after.map(|(&o, &r)| (r, if o < run.start { o } else { o - run.len() })).collect());
+                    assert_eq!(after, stays, "{typed:?} over {word:?} in {text:?}: {now:?}");
+                }
+            }
+        }
+        println!("{all} words typed over, {apart} in pieces on screen, {elsewhere} written elsewhere");
+        assert!(all > 0 && apart * 50 < all && elsewhere * 50 < all, "{apart}, {elsewhere} of {all}");
+    }
+
+    /// A word typed between two sentences leaves the second one its question mark.
+    #[test]
+    fn a_word_typed_before_a_sentence_leaves_its_mark() {
+        let text = "سلام! How was your trip to Dubai?";
+        let was = seen(text, true, &[]);
+        assert!(was.starts_with("How was your trip to Dubai? "), "{was}");
+        for (at, before) in [(9, true), (9, false), (10, true)] {
+            for (word, shown, rtl) in [("نعم", "معن", true), ("yes", "yes", false)] {
+                let gap = Gap::at_caret(&line(text, true, &[]), at, before).unwrap();
+                let placed = gap.place(word, Some(rtl), None, |_| true).unwrap();
+                let now = with_inserted(text, placed.at, word);
+                let mut expected: Vec<char> = was.chars().collect();
+                expected.splice(gap.rank..gap.rank, shown.chars());
+                let expected: String = expected.into_iter().collect();
+                assert_eq!(seen(&now, true, &placed.islands).replace(' ', ""), expected.replace(' ', ""), "{word} at {at}");
+            }
+        }
+    }
+
+    /// A bare number typed over a word stands where the word stood, also next to other numbers,
+    /// whichever language is being typed.
+    #[test]
+    fn a_number_typed_over_a_word_does_not_join_its_neighbour() {
+        let messages = [
+            ("الساعة 3 العصر", true), ("رقم 12 شارع 7", true), ("room 12 floor 3", false), ("شفت iPhone 15 جديد", true),
+            ("بين 10 و 20 شخص", true), ("عندي meeting 5 بكرة", true), ("الرقم 055 1234 صحيح", true), ("בין 10 ל 20 איש", true),
+            ("I need 3 تفاح 5", false), ("اشتري 2 كيلو 3 علب", true), ("GPT 4 احسن من GPT 3", true),
+        ];
+        for (text, rtl) in messages {
+            let mut start = 0;
+            for word in text.split(' ') {
+                let selected = start..start + word.len();
+                start = selected.end + 1;
+                if word.starts_with(|c: char| c.is_ascii_digit()) {
+                    continue;
+                }
+                let rank = line(text, rtl, &[]).order().iter().filter(|(o, _)| selected.contains(o)).map(|(_, r)| *r).min().unwrap();
+                let mut expected: Vec<char> = seen(text, rtl, &[]).chars().collect();
+                expected.splice(rank..rank + word.chars().count(), "88".chars());
+                for language in [true, false] {
+                    let mut session = Session::over_selection(&line(text, rtl, &[]), &selected, Vec::new()).unwrap();
+                    let (mut now, mut islands) = (session.gap.text.clone(), Vec::new());
+                    for digit in ["8", "8"] {
+                        let end = session.run().end;
+                        let e = session.edit(&now, end..end, digit, Some(language), None, |_| rtl).unwrap();
+                        (now, islands, session) = (e.text, e.islands, e.session);
+                    }
+                    assert_eq!(seen(&now, rtl, &islands), expected.iter().collect::<String>(), "over {word:?} in {text:?}");
+                }
+            }
+        }
+    }
+
+    fn text_at(text: &str, offset: usize) -> char {
+        text[offset..].chars().next().unwrap()
     }
 }

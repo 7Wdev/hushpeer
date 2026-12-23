@@ -61,6 +61,12 @@ fn ack_margin_ms() -> u64 {
 /// How far back the ancestry of a contact's message is searched for the manifest object.
 const ANCESTRY_MAX: usize = 512;
 
+/// How long after the ack a contact device's messages are still forwarded at once (and not only
+/// offered). A contact's device names the manifest as a parent as soon as it holds the object, and
+/// applies it a moment later (it checks the signatures first): what it writes in between shows
+/// that it knew the new device, and still goes to the old ones only.
+const ACK_GRACE_MS: u64 = 60_000;
+
 pub(crate) const KIND_FORWARD: u8 = 1;
 /// An own message to a contact's device: a re-send of rule B, or a send that had no session.
 pub(crate) const KIND_RESEND: u8 = 2;
@@ -136,25 +142,39 @@ pub(crate) fn purged(tx: &Transaction<'_>, bundle_id: &[u8; 16], now: u64) -> Re
         }
         tx.execute("UPDATE message SET acked = 1 WHERE conv_id = ?1 AND message_id = ?2", params![&conv, &mid])?;
         if let Some(dev) = dev {
-            tx.execute("UPDATE forward_watch SET acked_ms = ?1, days = 0 WHERE account_id = ?2 AND device_id = ?3 AND manifest_msg = ?4 AND acked_ms IS NULL", params![now as i64, &acc, &dev, &mid])?;
+            // a manifest too long for one bundle goes as pieces for every device, which nobody
+            // acknowledges, and a pointer to them for each: the pointer's ack says nothing of the
+            // pieces, so such a manifest is acknowledged by a message only (`knew`)
+            tx.execute(
+                "UPDATE forward_watch SET acked_ms = ?1, days = 0 WHERE account_id = ?2 AND device_id = ?3 AND manifest_msg = ?4 AND acked_ms IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM outbox WHERE to_account = ?2 AND message_id = ?4 AND (to_device IS NULL OR to_device = ?3) AND bundle_id IS NOT ?5)",
+                params![now as i64, &acc, &dev, &mid, &bundle_id[..]],
+            )?;
         }
     }
     Ok(())
 }
 
-/// Whether message `id` of conversation `conv` descends from message `anc` (bounded).
-fn descends(dev: &Device, conv: &[u8; 32], id: &[u8; 8], anc: &[u8; 8]) -> bool {
+/// Whether message `id` of conversation `conv` shows that its author's device `device` knew the own
+/// device `new` when it wrote: it, or an earlier message of that device it descends from, names
+/// as a parent the manifest object `anc` that lists `new`, or a message `new` wrote (bounded). A
+/// device names only messages it holds, and it reads one of `new` only over a session with it.
+/// Descent through a message of somebody else shows nothing: a manifest of many bundles arrives
+/// after this device's next message, which names it, and the contact's answer to that one
+/// descends from a manifest the contact does not have yet.
+fn knew(dev: &Device, conv: &[u8; 32], device: &[u8; 16], id: &[u8; 8], anc: &[u8; 8], new: &[u8; 16]) -> bool {
     let Some(g) = dev.graphs.get(conv) else { return false };
     let mut seen = BTreeSet::new();
-    let mut todo: Vec<[u8; 8]> = g.nodes.get(id).map(|n| n.parents.clone()).unwrap_or_default();
+    let mut todo = vec![*id];
     while let Some(p) = todo.pop() {
-        if &p == anc {
-            return true;
-        }
-        if seen.len() >= ANCESTRY_MAX || !seen.insert(p) {
+        if seen.len() > ANCESTRY_MAX || !seen.insert(p) {
             continue;
         }
         if let Some(n) = g.nodes.get(&p) {
+            let shows = |q: &[u8; 8]| q == anc || g.nodes.get(q).is_some_and(|m| m.sender_account == dev.account && &m.sender_device == new);
+            if &n.sender_account == conv && &n.sender_device == device && n.parents.iter().any(shows) {
+                return true;
+            }
             todo.extend(n.parents.iter().copied());
         }
     }
@@ -163,9 +183,9 @@ fn descends(dev: &Device, conv: &[u8; 32], id: &[u8; 8], anc: &[u8; 8]) -> bool 
 
 /// Rule A, on E: message `id` of contact `peer` arrived from its device `device` (the session's
 /// own peer device, not a re-send). For each new own device watched for this contact: the ack
-/// if the message descends from the manifest object; then a forward at once (before the ack), or
-/// the id kept for the next offer (after it, within the window). A contact device that joined
-/// the contact's manifest after the start is watched from now.
+/// if the message shows that the device knew the new one ([`knew`]); then a forward at once (before
+/// the ack, and for `ACK_GRACE_MS` after it), or the id kept for the next offer (later, within the
+/// window). A contact device that joined the contact's manifest after the start is watched from now.
 pub(crate) fn on_contact_message(store: &mut Store, dev: &Device, peer: &[u8; 32], device: &[u8; 16], id: &[u8; 8], now: u64) -> Result<(), StoreError> {
     if dev.blocked.contains(peer) {
         return Ok(());
@@ -194,19 +214,20 @@ pub(crate) fn on_contact_message(store: &mut Store, dev: &Device, peer: &[u8; 32
         for (n, row) in &rows {
             // (acked, upkeep days since the ack, the manifest object)
             let (mut acked, mut seen, mmsg) = match row {
-                Some((d, m, a)) => (a.is_some(), *d, m.as_deref().and_then(arr::<8>)),
+                Some((d, m, a)) => (*a, *d, m.as_deref().and_then(arr::<8>)),
                 None => {
                     // a device the contact added since the start: watched from now
                     let mmsg: Option<Vec<u8>> = tx.query_row("SELECT manifest_msg FROM forward_watch WHERE new_device = ?1 AND account_id = ?2 LIMIT 1", params![&n[..], &peer[..]], |r| r.get(0)).optional()?.flatten();
                     tx.execute("INSERT OR IGNORE INTO forward_watch (new_device, account_id, device_id, since_ms, manifest_msg) VALUES (?1, ?2, ?3, ?4, ?5)", params![&n[..], &peer[..], &device[..], now as i64, mmsg])?;
-                    (false, 0, mmsg.as_deref().and_then(arr::<8>))
+                    (None, 0, mmsg.as_deref().and_then(arr::<8>))
                 }
             };
-            if !acked && mmsg.is_some_and(|m| descends(dev, peer, id, &m)) {
+            if acked.is_none() && mmsg.is_some_and(|m| knew(dev, peer, device, id, &m, n)) {
                 tx.execute("UPDATE forward_watch SET acked_ms = ?1, days = 0 WHERE new_device = ?2 AND account_id = ?3 AND device_id = ?4", params![now as i64, &n[..], &peer[..], &device[..]])?;
-                (acked, seen) = (true, 0);
+                (acked, seen) = (Some(now as i64), 0);
             }
-            match acked {
+            // before the ack and just after it: at once
+            match acked.is_some_and(|a| now >= (a.max(0) as u64).saturating_add(ACK_GRACE_MS)) {
                 false => {
                     tx.execute(
                         "INSERT OR IGNORE INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -325,34 +346,50 @@ pub(crate) fn identity_missed(evs: &[hp_session::Event], ct: u8, peer: &[u8; 32]
     evs.iter().filter_map(|e| if let hp_session::Event::NoSession { to } = e { (to.account == *peer).then_some((to.account, to.device, ct, 0)) } else { None }).collect()
 }
 
-/// §4.1: the own devices that had no session for a `READ` sent at `now` to own devices only (`evs`,
-/// the send's events). It is in no graph, so it cannot wait in `forward_out`: the device gets the
-/// read state since then once there is a session ([`read_since`]).
-pub(crate) fn read_missed(evs: &[hp_session::Event], now: u64) -> Vec<Due> {
-    evs.iter().filter_map(|e| if let hp_session::Event::NoSession { to } = e { Some((to.account, to.device, ctype::READ, now)) } else { None }).collect()
+/// §4.1: the own other `devices` are to learn what is read here at `now`, with receipts off. Each
+/// gets the read state since then ([`read_since`]) over a direct link to it, once there is one.
+pub(crate) fn read_due(own: &[u8; 32], devices: &[[u8; 16]], now: u64) -> Vec<Due> {
+    devices.iter().map(|d| (*own, *d, ctype::READ, now)).collect()
+}
+
+/// What an own device was sent of the read state, on which link (`Live::read_step`).
+pub(crate) struct ReadSent {
+    pub link: u64,
+    /// When the last of it went.
+    pub at_ms: u64,
+    pub ids: std::collections::BTreeSet<[u8; 8]>,
+    /// Something may be left to send, or have been read since.
+    pub look: bool,
 }
 
 /// Messages read at one time: (contact, time of reading, ids).
 pub(crate) type Reads = ([u8; 32], u64, Vec<[u8; 8]>);
 
-/// What was read on this device or an own other one since `since`: by contact and time of reading,
-/// the ids of the contact's messages; the newest `RULE_B_RESEND_MAX`. Expired and deleted ones too:
-/// a disappearing message starts its timer on the other device by this.
-pub(crate) fn read_since(conn: &Connection, own: &[u8; 32], since: u64) -> Result<Vec<Reads>, StoreError> {
-    let rows: Vec<(Vec<u8>, i64, Vec<u8>)> = {
-        let mut st = conn.prepare(
-            "SELECT c.peer_account_id, m.read_ms, m.message_id FROM message m JOIN conversation c ON c.conv_id = m.conv_id \
-             WHERE m.read_ms >= ?1 AND m.sender_account_id != ?2 AND c.peer_account_id IS NOT NULL ORDER BY m.read_ms DESC, m.rowid DESC LIMIT ?3",
-        )?;
-        st.query_map(params![since as i64, &own[..], RULE_B_RESEND_MAX as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.flatten().collect()
-    };
+/// What was read on this device or an own other one since `since`, but not `sent`: by contact and
+/// time of reading, the ids of the contact's messages, the earliest first. At most
+/// `RULE_B_RESEND_MAX` of them, and whether there are more. Expired and deleted ones too: a
+/// disappearing message starts its timer on the other device by this.
+pub(crate) fn read_since(conn: &Connection, own: &[u8; 32], since: u64, sent: &std::collections::BTreeSet<[u8; 8]>) -> Result<(Vec<Reads>, bool), StoreError> {
     let mut by: std::collections::BTreeMap<(u64, [u8; 32]), Vec<[u8; 8]>> = std::collections::BTreeMap::new();
-    for (p, at, id) in rows.into_iter().rev() {
-        if let (Some(p), Some(id)) = (arr::<32>(&p), arr::<8>(&id)) {
-            by.entry((at.max(0) as u64, p)).or_default().push(id);
+    let mut st = conn.prepare(
+        "SELECT c.peer_account_id, m.read_ms, m.message_id FROM message m JOIN conversation c ON c.conv_id = m.conv_id \
+         WHERE m.read_ms >= ?1 AND m.sender_account_id != ?2 AND c.peer_account_id IS NOT NULL ORDER BY m.read_ms, m.rowid",
+    )?;
+    let mut rows = st.query(params![since as i64, &own[..]])?;
+    let (mut n, mut more) = (0, false);
+    while let Some(r) = rows.next()? {
+        let (Some(p), at, Some(id)) = (arr::<32>(&r.get::<_, Vec<u8>>(0)?), r.get::<_, i64>(1)?, arr::<8>(&r.get::<_, Vec<u8>>(2)?)) else { continue };
+        if sent.contains(&id) {
+            continue;
         }
+        if n == RULE_B_RESEND_MAX {
+            more = true;
+            break;
+        }
+        n += 1;
+        by.entry((at.max(0) as u64, p)).or_default().push(id);
     }
-    Ok(by.into_iter().map(|((at, p), ids)| (p, at, ids)).collect())
+    Ok((by.into_iter().map(|((at, p), ids)| (p, at, ids)).collect(), more))
 }
 
 /// The marks whose device `reachable` says has a session: for each device the manifest, then the
@@ -370,9 +407,9 @@ pub(crate) fn mark_identity(tx: &Transaction<'_>, sent: &[Due], missed: &[Due]) 
     for (a, d, w, _) in sent {
         tx.execute("DELETE FROM identity_due WHERE to_account = ?1 AND to_device = ?2 AND what = ?3", params![&a[..], &d[..], w])?;
     }
-    // the first one missed stays: `READ` counts from it
+    // the earliest stays: `READ` counts from it, and after a clock was set back that is not the first
     for (a, d, w, since) in missed {
-        tx.execute("INSERT OR IGNORE INTO identity_due (to_account, to_device, what, since_ms) VALUES (?1, ?2, ?3, ?4)", params![&a[..], &d[..], w, *since as i64])?;
+        tx.execute("INSERT INTO identity_due (to_account, to_device, what, since_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO UPDATE SET since_ms = min(since_ms, excluded.since_ms)", params![&a[..], &d[..], w, *since as i64])?;
     }
     Ok(())
 }

@@ -248,7 +248,6 @@ fn a_contact_over_both_kinds_of_link_and_each_goes_in_turn() {
 /// Alice's two devices are on one LAN, Bob is on the internet. With N's own internet on, and with it
 /// cut off so that only E carries for it: what Bob, E and N write is on all three devices.
 #[test]
-#[ignore = "open, reported to orch 2026-12-22: with N's internet cut, messages between N and the others are now and then not there after 2 min (docs/HANDOFF.md)"]
 fn own_devices_on_the_lan_with_the_contact_on_the_internet() {
     let _h = HEAVY.lock().unwrap_or_else(|p| p.into_inner());
     let net = Net::new(9_200);

@@ -32,8 +32,9 @@ pub type LinkId = u64;
 /// What the node receives.
 #[derive(Debug)]
 pub enum LinkEvent {
-    /// `dialed`: this side opened the link (M5a: a new device shows its proof only on a link it
-    /// dialed).
+    /// `dialed`: this end opened the link (its other end accepted it). Both ends agree on which of
+    /// them did, so it names their two roles on the link. (M5a: a new
+    /// device shows its proof only on a link it dialed.)
     Up { id: LinkId, peer: NodeId, link_secret: [u8; 32], rtt_ms: u32, metered: bool, kind: LinkKind, dialed: bool },
     Frame { id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]> },
     Down { id: LinkId, reason: Option<CloseReason> },

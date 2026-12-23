@@ -161,7 +161,6 @@ fn a_new_device_joins_by_code_with_history() {
 /// helper's set-up hold in `hp-session` (N's set-up can reach Bob before the manifest listing N,
 /// and is refused there as `UnknownInitiator`). Enabled when both land (orch, 2026-12-17).
 #[test]
-#[ignore = "needs 6b rule A and the set-up hold"]
 fn l1_the_contacts_next_message_reaches_the_new_device() {
     join(true, 47311, 41);
 }
@@ -456,7 +455,14 @@ fn a_link_with_the_apps_own_settings_over_the_real_lan() {
     for k in 0..20 {
         b.tx.send(Command::SendText { conv: conv_b, text: format!("before {k}"), reply_to: None, preview: None });
     }
-    a.wait(120, "the last of 20 messages", |e| if let Event::MessageReceived { item, .. } = e { (item.text == "before 19").then_some(()) } else { None });
+    // all of them: one can come later than the last
+    let mut came = std::collections::BTreeSet::new();
+    a.wait(120, "all 20 messages", |e| {
+        if let Event::MessageReceived { item, .. } = e {
+            came.insert(item.text.clone());
+        }
+        (came.len() == 20).then_some(())
+    });
 
     a.tx.send(Command::LinkDevice);
     let code = a.wait(30, "the code", |e| match e {

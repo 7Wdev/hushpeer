@@ -228,7 +228,7 @@ fn content_object_vector_and_parse() {
     assert!(Content::parse(&bad_utf8).is_err());
 }
 
-/// M4 §15.15: a link binding is a kind (0 offer, 1 answer) and 16 bytes.
+/// M4 §15.15: a link binding is a kind (0 from the end that dialed the link, 1 from the one that accepted it) and 16 bytes.
 #[test]
 fn link_binding_round_trip_and_length() {
     for kind in [0u8, 1] {

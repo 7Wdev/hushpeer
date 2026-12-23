@@ -557,6 +557,16 @@ fn keeps_backup(s: &mut Store, n: u8, at: u64) -> bool {
     held
 }
 
+/// A join by an invite of account `n`, under way.
+fn put_join(s: &Store, n: u8) {
+    s.conn().execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, created_ms) VALUES (?1, x'00', zeroblob(8), 2, 0)", [&[n; 32][..]]).unwrap();
+}
+
+fn joins(s: &Store) -> Vec<u8> {
+    let mut st = s.conn().prepare("SELECT inviter_account FROM joining ORDER BY inviter_account").unwrap();
+    st.query_map([], |r| Ok(r.get::<_, Vec<u8>>(0)?[0])).unwrap().map(Result::unwrap).collect()
+}
+
 /// M5a §5.6, §6.1 (the Cloud helper, 7969605302): the backup kept for an account goes when it is
 /// blocked: by the user here, on another own device, or by a version 1 copy found in a restore.
 /// Another owner's stays.
@@ -576,9 +586,12 @@ fn a_blocked_owners_backup_is_not_kept() {
     assert!(n.blocks().contains(&50) && !keeps_backup(&mut n.node.store, 50, T0 + 2), "by another own device's op");
     account::block(&mut e.node.store, &[51; 32], 1, T0 + 3).unwrap();
     assert!(!keeps_backup(&mut e.node.store, 51, T0 + 3), "without an op");
+    put_join(&e.node.store, 52);
+    put_join(&e.node.store, 60);
     let copy = hp_identity::backup::Backup { blocked: vec![[52; 32]], own_aks: vec![], contacts: vec![] };
     assert_eq!(hp_identity::backup::restore_blocklist(&mut e.node.store, &copy, T0 + 4).unwrap(), 1);
     assert!(!keeps_backup(&mut e.node.store, 52, T0 + 4), "by a version 1 copy");
+    assert_eq!(joins(&e.node.store), vec![60], "and the join under way with it");
     assert!(keeps_backup(&mut e.node.store, 60, T0 + 4) && keeps_backup(&mut n.node.store, 60, T0 + 4) && keeps_backup(&mut n.node.store, 51, T0 + 4), "the others' stay");
 }
 
