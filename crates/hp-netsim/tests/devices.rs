@@ -979,6 +979,90 @@ fn built_to(s: &Store, acc: &[u8; 32]) -> Vec<(i64, bool)> {
     rows.into_iter().map(|(i, b)| (i, *hp_wire::Bundle::decode(&b).expect("a stored bundle").postage_nonce() != [0; 8])).collect()
 }
 
+/// How many messages wait for pieces in this store.
+fn waits(s: &mut Store) -> i64 {
+    s.conn().query_row("SELECT COUNT(*) FROM pending_content", [], |r| r.get::<_, i64>(0)).unwrap()
+}
+
+/// A contact's long message, whose pieces travel once for all devices under the account tag, with
+/// both own devices at one anchor: whether each has it whole.
+fn contacts_long_message(tag: &str, seed: u64) -> (bool, bool) {
+    let mut f = family(tag, seed, &["B"]);
+    let (at_e, at_n) = contacts_write(&mut f, "before", 120);
+    assert!(at_e && at_n, "both own devices hear the contact");
+    let text = "a long message ".repeat(300);
+    let t = Instant::now();
+    f.cs[0].tx.send(Command::SendText { conv: f.at_c[0], text: text.clone(), reply_to: None, preview: None });
+    let e = got(&mut f.e, 90, &text);
+    let te = secs(t.elapsed());
+    let n = got(&mut f.n, 90, &text);
+    let (we, wn) = (f.e.peek(waits), f.n.peek(waits));
+    eprintln!("[{tag}] a contact's {} bytes: whole at E {e} after {te:.1} s, at N {n} after {:.1} s; waiting for pieces: E {we}, N {wn}", text.len(), secs(t.elapsed()));
+    (e, n)
+}
+
+/// Everybody is online.
+#[test]
+fn a_contacts_long_message_reaches_both_own_devices_at_one_anchor() {
+    let _h = heavy();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    assert_eq!(contacts_long_message("cl", 180), (true, true));
+}
+
+/// One own device is off while the contact writes, and the contact is off when it comes back: only
+/// the anchor and the other own device have the pieces then. `away_served`: the device that is away
+/// is the one the anchor serves the account's tags for; otherwise the one it refused them.
+fn contacts_long_message_while_one_is_away(tag: &str, seed: u64, away_served: bool) {
+    let mut f = family(tag, seed, &["B"]);
+    let refused = |a: &App| a.log.iter().any(|e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered {") && !stage.contains("refused: 0")));
+    let (at_e, at_n) = contacts_write(&mut f, "before", 120);
+    assert!(at_e && at_n, "both own devices hear the contact");
+    // both are clients of the anchor once it has refused one of them the tags they share
+    let end = Instant::now() + Duration::from_secs(90);
+    while !refused(&f.e) && !refused(&f.n) && Instant::now() < end {
+        for a in [&mut f.e, &mut f.n] {
+            a.try_wait(1, &mut |_: &Event| None::<()>);
+        }
+    }
+    let (re, rn) = (refused(&f.e), refused(&f.n));
+    assert!(re != rn, "inconclusive: the anchor refused E {re}, N {rn}");
+    let Family { r, e, n, mut cs, at_c, .. } = f;
+    let (away, mut here) = if rn == away_served { (e, n) } else { (n, e) };
+    let name = away.name.clone();
+    let away = away.stop();
+    let text = "a long message ".repeat(300);
+    cs[0].tx.send(Command::SendText { conv: at_c[0], text: text.clone(), reply_to: None, preview: None });
+    assert!(got(&mut here, 60, &text), "the other one has it whole");
+    std::thread::sleep(Duration::from_secs(10));
+    let b = cs.remove(0).stop();
+    let t = Instant::now();
+    let mut back = App::reopen(away);
+    let whole = got(&mut back, 150, &text);
+    eprintln!("[{tag}] {name} (served {away_served}) is back: the contact's {} bytes whole {whole} after {:.1} s; waiting for pieces: {}", text.len(), secs(t.elapsed()), back.peek(waits));
+    drop((r, here, b));
+    assert!(whole, "the device that was away gets the pieces too");
+}
+
+#[test]
+fn a_contacts_long_message_waits_at_the_anchor_for_the_device_it_serves() {
+    let _h = heavy();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    contacts_long_message_while_one_is_away("cs", 190, true);
+}
+
+/// **Known gap:** an anchor holds a bundle on a tag for one client only, and the own account tag is
+/// one that every own device registers. The device that was refused it never gets the pieces.
+#[test]
+#[ignore = "known gap: an anchor serves the account tag for one own device only (M4 §6.1)"]
+fn a_contacts_long_message_waits_at_the_anchor_for_the_other_own_device_too() {
+    let _h = heavy();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    contacts_long_message_while_one_is_away("co", 200, false);
+}
+
 /// Why a second join was slow. B's identity goes to A as pieces without postage on their bound
 /// link (M4 §15.15, decision 2). Nobody acknowledges a piece, so 20 s later B mints the postage of
 /// all of them, although A has them all. That ran beside the minting of whatever B sent next, on
