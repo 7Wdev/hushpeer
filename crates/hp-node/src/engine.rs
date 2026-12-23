@@ -485,6 +485,8 @@ struct Live {
     /// Contacts seen this iteration (a device answered, or a link bound to one): (account, met on
     /// a LAN link, over an internet link). Recorded after the commit (`Driver::seen`).
     sightings: Vec<([u8; 32], bool, bool)>,
+    /// M3 §6.7: how many `Flow` frames that no session opens each link may still bring.
+    flow_limit: crate::flow::FlowLimit,
 }
 
 /// The `outbox.kind` of the newest `AksUpdate` to an own device that is behind the own address key
@@ -502,6 +504,27 @@ const AGAIN_PER_STEP: usize = 64;
 /// Content chunks are never acknowledged, so they are always stamped after it: the same work as
 /// before, done after the contact instead of before it.
 const STAMP_LATER_MS: u64 = 20_000;
+
+/// The session messages and content chunks of one send as `Flow` frames, and what is neither. The
+/// message goes before the chunks it names: a receiver takes a chunk in a `Flow` frame only when
+/// it knows the message (`Device::deliver_flow`).
+fn flow_frames(evs: Vec<SEv>) -> (Vec<Vec<u8>>, Vec<SEv>) {
+    let (mut frames, mut chunks, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    for e in evs {
+        let SEv::Emit { envelope, .. } = &e else { continue };
+        let to = match Envelope::decode(&envelope[..]) {
+            Ok(Envelope::Ratchet(_)) => &mut frames,
+            Ok(Envelope::Chunk(_)) => &mut chunks,
+            _ => {
+                rest.push(e);
+                continue;
+            }
+        };
+        to.extend(Frame::Flow(envelope.to_vec()).encode(FrameSize::M).ok());
+    }
+    frames.append(&mut chunks);
+    (frames, rest)
+}
 
 /// M4 §15.16: the link for a bundle built without postage for `link`, which was bound to `acc`
 /// when its build job started. If that link has gone down since and `acc` has another bound link
@@ -1080,6 +1103,7 @@ impl Engine {
             sync_frames: Vec::new(),
             duty,
             sightings: Vec::new(),
+            flow_limit: Default::default(),
         });
         self.refresh_contacts();
         self.refresh_extra_tags();
@@ -1602,6 +1626,7 @@ impl Engine {
                     n.send(hp_net::node::NetCmd::LinkDown { id });
                 }
                 live.pace.remove(&id);
+                live.flow_limit.link_down(id);
                 live.link_bind.remove(&id);
                 live.link_node.remove(&id);
                 live.repair.link_down(id, now);
@@ -1638,14 +1663,27 @@ impl Engine {
                     }
                     return;
                 }
-                // typing travels in Flow frames on the link, outside the router (V6)
+                // typing and the repair's lists travel in Flow frames on the link, outside the
+                // router (V6, M5a §4.4). No postage and no token came with one, and any node can
+                // send it: only what a session opens now is taken (`deliver_flow`), and frames
+                // that none opens are limited
                 if let Ok(Frame::Flow(body)) = Frame::decode(FrameSize::M, &plain[..]) {
-                    if let Some(env) = body.get(..ENVELOPE_LEN) {
+                    let proven = live.bound.contains_key(&id) || live.repair.is_own_link(id);
+                    if let Some(env) = body.get(..ENVELOPE_LEN)
+                        && live.flow_limit.open(id, proven, now)
+                    {
                         let tag = live.next_tag;
                         live.next_tag += 1;
-                        let evs = live.dev.deliver(tag, env, now, &mut *self.plat.rng);
-                        live.dirty = true;
-                        live.session_events(evs, &self.ev, now);
+                        let evs = live.dev.deliver_flow(tag, env, now, &mut *self.plat.rng);
+                        match evs.iter().find_map(|e| if let SEv::Recv { result, .. } = e { Some(*result) } else { None }) {
+                            Some("ok" | "held") => {
+                                live.dirty = true;
+                                live.session_events(evs, &self.ev, now);
+                            }
+                            Some("undecryptable") => live.flow_limit.missed(id, proven, now),
+                            // nothing changed: nothing to commit
+                            _ => {}
+                        }
                     }
                     return;
                 }
@@ -2395,10 +2433,13 @@ impl Engine {
             }
             for (row, b, _) in &built {
                 // a row deleted while its bundle was built (its device was dropped) stays gone,
-                // and its bundle is not released; nor is it another row's that has got the number
-                // since (SQLite gives a deleted highest `out_id` again): that one is built next
-                let hp_wire::Payload::Sealed(env) = b.payload() else { continue };
-                if tx.execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE out_id = ?3 AND envelope = ?4", params![b.encode().to_vec(), &b.bundle_id()[..], row, &env[..]])? == 0 {
+                // and its bundle is not released; nor is it another row's (a row's number is never
+                // given twice, `main_v8.sql`; the envelope says so by itself)
+                let stored = match b.payload() {
+                    hp_wire::Payload::Sealed(env) => tx.execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE out_id = ?3 AND envelope = ?4", params![b.encode().to_vec(), &b.bundle_id()[..], row, &env[..]])?,
+                    _ => 0,
+                };
+                if stored == 0 {
                     gone_rows.push(*row);
                 }
             }
@@ -4338,18 +4379,8 @@ impl Live {
     /// The session messages and content chunks of `evs` as `Flow` frames for `link` alone; returns
     /// what else the send holds to go out.
     fn flow_only(&mut self, link: u64, evs: Vec<SEv>) -> Vec<SEv> {
-        let mut rest = Vec::new();
-        for e in evs {
-            match e {
-                SEv::Emit { envelope, .. } if matches!(Envelope::decode(&envelope[..]), Ok(Envelope::Ratchet(_)) | Ok(Envelope::Chunk(_))) => {
-                    if let Ok(pt) = Frame::Flow(envelope.to_vec()).encode(FrameSize::M) {
-                        self.sync_frames.push((link, pt));
-                    }
-                }
-                e @ SEv::Emit { .. } => rest.push(e),
-                _ => {}
-            }
-        }
+        let (frames, rest) = flow_frames(evs);
+        self.sync_frames.extend(frames.into_iter().map(|pt| (link, pt)));
         rest
     }
 
@@ -7105,7 +7136,7 @@ mod linkonly_tests {
         let mut got = Vec::new();
         for (i, (_, pt)) in frames.iter().enumerate() {
             let Ok(Frame::Flow(env)) = Frame::decode(FrameSize::M, pt) else { panic!("a Flow frame") };
-            got.extend(dev_n.deliver(now * 1000 + 500 + i as u64, &env, now, rng));
+            got.extend(dev_n.deliver_flow(now * 1000 + 500 + i as u64, &env[..hp_wire::consts::ENVELOPE_LEN], now, rng));
         }
         hear_n(rn, own, got)
     }
@@ -7289,6 +7320,63 @@ mod linkonly_tests {
         }
     }
 
+    /// M3 §6.7: `Flow` frames that no session opens change nothing on the device, not even a
+    /// commit, and past the limit the link's are not read any more; another link's are.
+    #[test]
+    fn frames_that_no_session_opens_change_nothing_and_are_limited() {
+        let o = linked("lo-junk", 79);
+        let Own { dirs, vault_e, mut store_e, e, mut dev_e, mut store_n, n, mut dev_n, mut rng, .. } = o;
+        let (own, ed) = (e.account_id, e.device.device_id);
+        store_n.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET counter = max(counter, 1)", []).unwrap();
+        hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop((store_e, dev_e));
+        let now = T0 + 60_000;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now);
+        up(&mut eng, 7, now);
+        up(&mut eng, 8, now);
+        eng.commit_and_release();
+        // N's digest for E: one envelope that E's session opens
+        let mut rn = Repair::new(&store_n, T0);
+        rn.own_node(ed, NODE_E, now);
+        rn.link_up(8, NODE_E, now);
+        let good: Vec<Vec<u8>> = rn
+            .step(&mut store_n, &n, &mut dev_n, false, now, &mut rng)
+            .evs
+            .into_iter()
+            .filter_map(|x| if let SEv::Emit { envelope, to } = x { to.is_some_and(|t| t.account == own).then(|| envelope.to_vec()) } else { None })
+            .filter(|x| matches!(hp_wire::session::Envelope::decode(x), Ok(hp_wire::session::Envelope::Ratchet(_))))
+            .collect();
+        let flow = |eng: &mut Engine, link: u64, env: &[u8], now: u64| {
+            let pt = Frame::Flow(env.to_vec()).encode(FrameSize::M).unwrap();
+            eng.link(LinkEvent::Frame { id: link, plain: Box::new(pt.try_into().unwrap()) }, now);
+        };
+        let before = eng.live.as_ref().unwrap().dev.save();
+        let mut junk = good[0].clone();
+        for i in 0..200u32 {
+            junk[100..104].copy_from_slice(&i.to_be_bytes());
+            flow(&mut eng, 7, &junk, now);
+        }
+        let live = eng.live.as_ref().unwrap();
+        assert!(!live.dirty, "nothing to commit");
+        assert_eq!(live.dev.save(), before);
+        assert!(!live.flow_limit.open(7, false, now), "past the limit");
+        // a good frame on link 7 is not read now, and is not used up: link 8 brings it
+        flow(&mut eng, 7, &good[0], now);
+        assert!(!eng.live.as_ref().unwrap().dirty);
+        flow(&mut eng, 8, &good[0], now);
+        let live = eng.live.as_ref().unwrap();
+        assert!(live.dirty);
+        assert_ne!(live.dev.save(), before);
+        // link 7 is read again after a while, and it is still up
+        assert!(live.flow_limit.open(7, false, now + 1_000) && eng.lan_links.contains(&7));
+        drop(eng);
+        drop(rt);
+        drop((store_n, dev_n));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
     /// A setup to own device N that is due again (M1b §3.7 rule 5): the same bytes on the day it
     /// first went, nothing later while its bundles are on their way, and then a new session with
     /// what still waits sealed anew. N reads everything with either session's setup.
@@ -7462,8 +7550,12 @@ mod linkonly_tests {
         for _ in 0..8 {
             let sn = rn.step(&mut store_n, &n, &mut dev_n, false, now, &mut rng);
             to_e(&mut eng, &sn.evs, now);
-            for (_, evs) in &sn.link {
-                to_e(&mut eng, evs, now);
+            for (l, evs) in sn.link {
+                let (frames, rest) = super::flow_frames(evs);
+                to_e(&mut eng, &rest, now);
+                for pt in frames {
+                    eng.link(LinkEvent::Frame { id: l, plain: Box::new(pt.try_into().unwrap()) }, now);
+                }
             }
             eng.live.as_mut().unwrap().repair_step(now, &mut *eng.plat.rng, &ev);
             by_bundle += rows_to_n(&mut eng, &mut dev_n, &mut rn, &mut rng, now);
@@ -9595,46 +9687,56 @@ mod revoke_step_tests {
         end(w, eng, rt);
     }
 
-    /// The number of a deleted outbox row is given to the next new one when it was the highest.
-    /// N is revoked while the bundle for its row is being built, and the first piece of the
-    /// revoking manifest takes that number: the late bundle is neither stored in the new row, which
-    /// would never be sent (the contact's manifest never completes), nor sent to the revoked
-    /// device, and the new row is built with its own envelope (`revoke`'s lost manifest,
-    /// 2026-12-23).
-    #[test]
-    fn a_bundle_that_was_being_built_for_a_deleted_row_is_not_taken_by_the_row_that_got_its_number() {
-        let mut w = world("rv-row", 96);
+    /// N is revoked while three of its outbox rows are at work: the bundle of the highest is being
+    /// built, one is being stamped, one went without postage on a link. Nothing that comes back
+    /// for them touches the revoking manifest's rows, which come next, or reaches N. `again`: with
+    /// the numbers given again, as SQLite does without `AUTOINCREMENT` (then the manifest's first
+    /// piece was stored with N's late bundle and never sent: `revoke`'s lost manifest, 2026-12-23).
+    fn revoked_with_rows_at_work(name: &str, seed: u64, again: bool) {
+        let mut w = world(name, seed);
         let own = w.o.e.account_id;
         let n_id = w.o.n.device.device_id;
         let now = T0 + 60_000;
         let (dirs, vault) = (w.o.dirs.clone(), std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1))));
-        let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], Box::new(vault), now, 11);
+        let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], Box::new(vault), now, seed);
         type R = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
         let rows = |eng: &Engine| -> Vec<R> {
             let mut st = eng.live.as_ref().unwrap().store.conn().prepare("SELECT out_id, envelope, to_account, to_device, bundle FROM outbox ORDER BY out_id").unwrap();
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().map(|r| r.unwrap()).collect()
         };
+        if again {
+            let sql = "CREATE TEMP TRIGGER again AFTER DELETE ON outbox BEGIN UPDATE main.sqlite_sequence SET seq = (SELECT ifnull(max(out_id), 0) FROM main.outbox) WHERE name = 'outbox'; END";
+            eng.live.as_ref().unwrap().store.conn().execute_batch(sql).unwrap();
+        }
 
-        // a message to N alone is queued, and its bundle is being built
+        // three messages to N alone are queued, and their bundles are being built
         let live = eng.live.as_mut().unwrap();
         hp_identity::syncstore::block_with_op(&mut live.store, None, &live.account, &[9; 32], 1, now, &mut *eng.plat.rng).unwrap();
         let op = hp_identity::syncstore::waiting(&live.store, &n_id).unwrap().remove(0).op.unwrap();
-        let evs = live.dev.send_sync_to(&n_id, &ContentObject { ctype: ctype::SYNC, sent_ms: now, parents: vec![], payload: op.encode().unwrap().to_vec() }, now, &mut *eng.plat.rng).unwrap();
-        live.out.extend(super::out_rows(&own, &own, &evs).0);
+        for _ in 0..3 {
+            let evs = live.dev.send_sync_to(&n_id, &ContentObject { ctype: ctype::SYNC, sent_ms: now, parents: vec![], payload: op.encode().unwrap().to_vec() }, now, &mut *eng.plat.rng).unwrap();
+            live.out.extend(super::out_rows(&own, &own, &evs).0);
+        }
         live.dirty = true;
         eng.commit_and_release();
         let queued = rows(&eng);
-        let (row, env) = (queued.last().unwrap().0, queued.last().unwrap().1.clone());
-        assert_eq!(queued.last().unwrap().3.as_deref(), Some(&n_id[..]));
-        assert!(eng.live.as_ref().unwrap().building.contains(&row));
+        assert!(queued.len() >= 3 && queued.iter().all(|r| r.3.as_deref() == Some(&n_id[..])));
+        let ids: Vec<i64> = queued.iter().map(|r| r.0).collect();
+        let last = *ids.last().unwrap();
+        // the first is in the late stamps' queue, the second went on a link, the others are
+        // still being built
+        let live = eng.live.as_mut().unwrap();
+        assert!(ids.iter().all(|r| live.building.contains(r)));
+        live.stamping.insert(ids[0]);
+        live.direct_rows.insert(ids[1], (vec![77], now));
 
-        // N is revoked before the worker hands that bundle in
+        // N is revoked before the worker hands the bundles in
         eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
         eng.commit_and_release();
         let mut late = Vec::new();
         let end = Instant::now() + Duration::from_secs(900);
         let mut revoked = false;
-        while !(revoked && late.iter().any(|(r, _, _)| *r == row)) {
+        while !(revoked && ids.iter().all(|i| late.iter().any(|(r, _, _)| r == i))) {
             assert!(Instant::now() < end, "revoked: {revoked}");
             match mer.try_recv() {
                 Ok(EngineInput::Tick) => {}
@@ -9650,20 +9752,33 @@ mod revoke_step_tests {
             }
         }
         let after = rows(&eng);
-        let taken = after.iter().find(|r| r.0 == row).expect("the number is used again");
-        assert!(taken.2.as_deref() == Some(&B[..]) && taken.1 != env && taken.4.is_none(), "by a piece of the manifest for B");
-        assert!(after.iter().all(|r| r.3.as_deref() != Some(&n_id[..])), "N's rows went with it");
+        assert!(after.len() > ids.len() && after.iter().all(|r| r.2.as_deref() == Some(&B[..]) && r.4.is_none()), "N's rows went, the manifest's for B wait to be built");
+        if again {
+            assert!(ids.iter().all(|i| after.iter().any(|r| r.0 == *i)), "control: the numbers are given again");
+        } else {
+            assert!(after.iter().all(|r| r.0 > last), "no number is given again");
+        }
 
-        // the late bundle comes in (the fixture knows no address of B: a fixed tag stands for it)
+        // the late bundles come in, and the late stamp (the fixture knows no address of B: a fixed
+        // tag stands for it)
         eng.live.as_ref().unwrap().store.conn().execute("UPDATE outbox SET tag0 = ?1", [&[0xB; 8][..]]).unwrap();
         let old: Vec<[u8; 16]> = late.iter().map(|(_, b, _)| *b.bundle_id()).collect();
         eng.input(EngineInput::Built(late));
         eng.commit_and_release();
         let live = eng.live.as_ref().unwrap();
         assert!(old.iter().all(|id| !live.router.holds(id)), "nothing more goes to the revoked device");
-        assert!(rows(&eng).iter().find(|r| r.0 == row).unwrap().4.is_none(), "the new row still waits for its own bundle");
+        assert!(rows(&eng).iter().all(|r| r.4.is_none()), "every new row still waits for its own bundle");
+        // a row that has got the number of one being stamped keeps its turn (a lost link makes
+        // it due)
+        let live = eng.live.as_mut().unwrap();
+        live.direct_rows.insert(ids[0], (vec![77], 0));
+        eng.stamp_later(now);
+        assert!(eng.live.as_ref().unwrap().direct_rows.contains_key(&ids[0]), "its turn is not lost");
+        eng.input(EngineInput::Stamped(ids[0], old[0], [1; 8]));
+        eng.commit_and_release();
+        assert!(eng.live.as_ref().unwrap().stamping.is_empty());
 
-        // and every piece of the manifest is built with its own envelope
+        // every piece of the manifest is built with its own envelope
         while rows(&eng).iter().any(|r| r.4.is_none()) {
             assert!(Instant::now() < end);
             match mer.try_recv() {
@@ -9675,28 +9790,36 @@ mod revoke_step_tests {
                 Err(_) => std::thread::sleep(Duration::from_millis(20)),
             }
         }
-        for (r, env, _, _, bundle) in rows(&eng) {
+        let built = rows(&eng);
+        assert_eq!(built.iter().map(|r| (r.0, &r.1)).collect::<Vec<_>>(), after.iter().map(|r| (r.0, &r.1)).collect::<Vec<_>>());
+        for (r, env, _, _, bundle) in built {
             let b = hp_wire::Bundle::decode(&bundle.unwrap()).unwrap();
             assert!(matches!(b.payload(), hp_wire::Payload::Sealed(p) if p[..] == env[..]), "row {r}");
             assert!(eng.live.as_ref().unwrap().router.holds(b.bundle_id()), "row {r} is with the router");
         }
-
-        // the same for postage minted later: while the deleted row's is being minted, the new one
-        // keeps its turn (a lost link makes both due)
-        let live = eng.live.as_mut().unwrap();
-        live.stamping.insert(row);
-        live.direct_rows.insert(row, (vec![77], 0));
+        let live = eng.live.as_ref().unwrap();
+        assert!(live.building.is_empty(), "nothing waits for a deleted row's build");
+        // what was remembered of the deleted rows goes at the next look, and changes nothing
+        eng.live.as_mut().unwrap().direct_rows.values_mut().for_each(|(_, at)| *at = 0);
         eng.stamp_later(now);
-        assert!(eng.live.as_ref().unwrap().direct_rows.contains_key(&row), "its turn is not lost");
-        eng.live.as_mut().unwrap().stamping.remove(&row);
-        eng.stamp_later(now);
-        assert!(!eng.live.as_ref().unwrap().direct_rows.contains_key(&row));
+        let live = eng.live.as_ref().unwrap();
+        assert!(live.direct_rows.is_empty() && live.stamping.is_empty());
         let _ = kill(eng);
         drop(rt);
         drop(w);
         for d in dirs {
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    #[test]
+    fn a_revoked_devices_rows_at_work_leave_the_manifests_rows_alone() {
+        revoked_with_rows_at_work("rv-row", 96, false);
+    }
+
+    #[test]
+    fn a_late_bundle_is_not_stored_in_another_row_that_got_its_number() {
+        revoked_with_rows_at_work("rv-row-again", 98, true);
     }
 
     /// The set step's tick also runs a rotation that became due meanwhile (a `Block` in the

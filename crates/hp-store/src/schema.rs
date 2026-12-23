@@ -354,6 +354,67 @@ mod tests {
         }
     }
 
+    /// Migration 8 rebuilds the outbox so that no row number is given twice: every column, check
+    /// and index of the table that migrations 1 to 7 made is still there, its rows are the same,
+    /// and a deleted highest row's number doesn't come back.
+    #[test]
+    fn migration_8_keeps_the_outbox_and_gives_no_row_number_twice() {
+        type Col = (String, String, bool, Option<String>, i64);
+        let cols = |c: &Connection| -> Vec<Col> {
+            let mut st = c.prepare("SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info('outbox') ORDER BY cid").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().map(|r| r.unwrap()).collect()
+        };
+        // name and columns of each index
+        let indexes = |c: &Connection| -> Vec<(String, bool, String)> {
+            let mut st = c.prepare("SELECT l.name, l.\"unique\", (SELECT group_concat(name) FROM pragma_index_info(l.name)) FROM pragma_index_list('outbox') l ORDER BY l.name").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect()
+        };
+        let checks = |c: &Connection| -> usize {
+            let sql: String = c.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'outbox'", [], |r| r.get(0)).unwrap();
+            sql.matches("CHECK").count()
+        };
+        let rows = |c: &Connection, names: &[String]| -> Vec<Vec<rusqlite::types::Value>> {
+            let mut st = c.prepare(&format!("SELECT {} FROM outbox ORDER BY out_id", names.join(", "))).unwrap();
+            let n = names.len();
+            st.query_map([], |r| (0..n).map(|i| r.get(i)).collect()).unwrap().map(|r| r.unwrap()).collect()
+        };
+        let insert = |c: &Connection| c.execute("INSERT INTO outbox (envelope, created_ms) VALUES (zeroblob(408), 5)", []).map(|_| c.last_insert_rowid());
+
+        let mut c = Connection::open_in_memory().unwrap();
+        run(&mut c, &MAIN[..7]).unwrap();
+        let (old_cols, old_indexes, old_checks) = (cols(&c), indexes(&c), checks(&c));
+        assert_eq!((old_cols.len(), old_indexes.len()), (13, 1));
+        // a row with every column set, one with only what must be set, and a gap before the last
+        c.execute(
+            "INSERT INTO outbox (out_id, envelope, to_account, to_device, created_ms, bundle, bundle_id, ack_secret_sealed, expiry_ms, conv_id, message_id, kind, tag0) \
+             VALUES (3, randomblob(408), randomblob(32), randomblob(16), 7, randomblob(480), randomblob(16), randomblob(60), 8, randomblob(16), randomblob(8), 2, randomblob(8))",
+            [],
+        )
+        .unwrap();
+        assert_eq!(insert(&c).unwrap(), 4);
+        c.execute("INSERT INTO outbox (out_id, envelope, created_ms) VALUES (9, zeroblob(408), 5)", []).unwrap();
+        // the old table gives a deleted highest row's number again
+        assert_eq!(insert(&c).unwrap(), 10);
+        c.execute("DELETE FROM outbox WHERE out_id = 10", []).unwrap();
+        assert_eq!(insert(&c).unwrap(), 10);
+        let names: Vec<String> = old_cols.iter().map(|x| x.0.clone()).collect();
+        let before = rows(&c, &names);
+
+        assert_eq!(migrate(&mut c, Db::Main).unwrap(), MAIN_SCHEMA_VERSION);
+        let new_cols = cols(&c);
+        assert!(old_cols.iter().all(|x| new_cols.contains(x)), "{old_cols:?} {new_cols:?}");
+        assert!(indexes(&c).iter().filter(|x| old_indexes.contains(x)).count() == old_indexes.len());
+        assert!(checks(&c) >= old_checks);
+        assert_eq!(rows(&c, &names), before);
+        assert!(c.execute("INSERT INTO outbox (envelope, created_ms) VALUES (zeroblob(407), 5)", []).is_err());
+        assert!(c.execute("INSERT INTO outbox (envelope, created_ms, bundle) VALUES (zeroblob(408), 5, zeroblob(479))", []).is_err());
+
+        c.execute("DELETE FROM outbox WHERE out_id >= 9", []).unwrap();
+        assert_eq!(insert(&c).unwrap(), 11);
+        c.execute("DELETE FROM outbox", []).unwrap();
+        assert_eq!(insert(&c).unwrap(), 12, "also when none is left");
+    }
+
     /// Relay migration 2 (M5a): an item stored at 1 is kept, with no tag; buckets gain `ver`.
     #[test]
     fn relay_migration_2_keeps_items() {
