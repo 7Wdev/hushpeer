@@ -2712,11 +2712,16 @@ impl Engine {
             let ack = ack.and_then(|s| live.store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &s).ok()).and_then(|v| <[u8; 16]>::try_from(v.expose_secret()).ok());
             // M5a §5.3 (HLD §8.4): a bundle to an account, of the usual lifetime, carries up to 3
             // of its mailbox tags in slots 1 to 3 and the mailbox lifetime, less the expiry jitter
-            // (rule 5). A row of a shorter lifetime, or addressed to a stored tag, carries none.
+            // (rule 5). A row of a shorter lifetime, or addressed to a stored tag, carries none;
+            // nor does any row carry a tag of a mailbox key that this account serves.
             let created_ms = created.max(0) as u64;
             let (expiry, usual) = row_expiry(expiry, created_ms);
             let mbox = match to_acc_id {
-                Some(a) if addressed && usual => account::current_aks(&live.store, &a).ok().flatten().map(|set| crate::duty::mailbox_tags(&set.mbox_keys, now, &mut *self.plat.rng)).unwrap_or_default(),
+                Some(a) if addressed && usual => account::current_aks(&live.store, &a)
+                    .ok()
+                    .flatten()
+                    .map(|set| crate::duty::mailbox_tags(&crate::duty::not_served(&live.store, set.mbox_keys), now, &mut *self.plat.rng))
+                    .unwrap_or_default(),
                 _ => Vec::new(),
             };
             let expiry = if mbox.is_empty() { expiry } else { hp_route::mailbox_expiry_ms(created_ms.saturating_add(BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64), &mut *self.plat.rng) };
@@ -7955,6 +7960,75 @@ mod duty_tests {
         let live = b.e.live.as_mut().unwrap();
         live.store.conn().execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = ?1 WHERE id = 1", [T0 as i64]).unwrap();
         account::rotation_tick(&mut live.store, &live.account, T0, &mut *b.e.plat.rng).unwrap().expect("rotated").aks
+    }
+
+    /// The bundles `m` builds for one row to each of `to`, minted as `build_pending` mints them.
+    fn built(m: &mut Eng, to: &[[u8; 32]]) -> Vec<Bundle> {
+        let (me, mut from_worker) = mpsc::unbounded_channel();
+        m.e.me = me;
+        m.e.refresh_contacts();
+        let live = m.e.live.as_ref().unwrap();
+        for (i, a) in to.iter().enumerate() {
+            let env = vec![i as u8 + 1; ENVELOPE_LEN];
+            live.store.conn().execute("INSERT INTO outbox (envelope, to_account, to_device, created_ms, kind, expiry_ms) VALUES (?1, ?2, ?3, ?4, 0, 0)", params![env, &a[..], &[7u8; 16][..], T0 as i64]).unwrap();
+        }
+        m.e.build_pending(T0);
+        let mut out = Vec::new();
+        while out.len() < to.len() {
+            let Some(EngineInput::Built(v)) = from_worker.blocking_recv() else { panic!("the worker stopped") };
+            out.extend(v);
+        }
+        out.sort_by_key(|(row, _, _)| *row);
+        out.into_iter().map(|(_, b, _)| b).collect()
+    }
+
+    /// Orch's condition (M5a §5.3): a mailbox lists the mailbox tags of the owner it serves in its
+    /// interest filter, so a bundle of its own under one of them shows whoever gets it that this
+    /// device wrote it. No own bundle carries a tag that the filter lists now or lists in one of
+    /// the next 3 epochs: not one to the served owner, and not one to a third contact whose set has
+    /// that key (a contact may give this mailbox any key as its own). The owner's other mailbox
+    /// takes all the slots; a contact with no other mailbox gets a bundle as one without mailboxes
+    /// has, with the usual lifetime. The same for a duty that is released or whose quota holds
+    /// nothing, though the filter lists nothing for it.
+    #[test]
+    fn no_own_bundle_carries_a_mailbox_tag_that_this_device_serves() {
+        const DAY: u64 = 86_400_000;
+        let keys = |ks: &[u8]| ks.iter().map(|k| SecretKey32::from_bytes([*k; 32])).collect::<Vec<_>>();
+        for (i, duty) in ["serving", "quota 0", "released"].into_iter().enumerate() {
+            let i = i as u64;
+            let mut m = engine(&format!("own-tags-{i}"), 161 + i);
+            let (v, w, x) = ([0x71u8; 32], [0x72; 32], [0x73; 32]);
+            for (c, ks) in [(&v, &[5u8, 6][..]), (&w, &[5]), (&x, &[8])] {
+                let mut set = m.set();
+                set.tag_key = SecretKey32::from_bytes([c[0] ^ 0xFF; 32]);
+                set.mbox_keys = keys(ks);
+                m.add(c, &set);
+            }
+            m.mailbox(&v, ctype::MAILBOX_ASK, ask(0, 5, if duty == "quota 0" { 0 } else { 1 << 20 }), T0);
+            if duty == "released" {
+                m.mailbox(&v, ctype::MAILBOX_RELEASE, hp_wire::sync::MailboxRelease { slot: 0 }.encode().unwrap().to_vec(), T0 + 1);
+            }
+            let duties = mailbox_store::duties(&m.e.live.as_ref().unwrap().store).unwrap();
+            assert_eq!(duties.iter().map(|d| d.serving).collect::<Vec<_>>(), [duty != "released"], "control: {duty}");
+            // what the filter lists today and in the next 3 epochs
+            let of = |k: u8, n: u64| (0..n).map(|e| hp_crypto::tag(&SecretBytes::from_array([k; 32]), hp_crypto::TagKind::Mailbox, T0 / DAY + e)).collect::<BTreeSet<[u8; 8]>>();
+            let served = of(5, 7);
+            assert!(m.e.live.as_ref().unwrap().router.duty_tags().iter().all(|t| served.contains(t)));
+            assert_eq!(m.duty_tags(), if duty == "serving" { 4 } else { 0 });
+            let to: Vec<[u8; 32]> = [v, w, x].into_iter().cycle().take(6).collect();
+            for (b, a) in built(&mut m, &to).iter().zip(&to) {
+                assert!(b.tags().iter().all(|t| !served.contains(t)), "{duty}: a tag this device's own filter lists");
+                let life = u64::from(b.expiry()) * 60_000 - T0;
+                if *a == w {
+                    assert!(b.tags()[1..4].iter().all(|t| !of(6, 7).contains(t) && !of(8, 7).contains(t)), "random slots");
+                    assert_eq!(life, outbound::LIFETIME_MS, "{duty}: the usual lifetime, as without mailboxes");
+                } else {
+                    let other = of(if *a == v { 6 } else { 8 }, 3);
+                    assert_eq!(b.tags()[1..4].iter().copied().collect::<BTreeSet<_>>(), other, "{duty}: the other mailbox takes the slots");
+                    assert!(life > 20 * DAY, "{duty}: the mailbox lifetime");
+                }
+            }
+        }
     }
 
     /// The review of 6d (bug A): a served owner's new address key set gives the router the duty

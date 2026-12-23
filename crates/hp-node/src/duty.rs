@@ -20,7 +20,8 @@
 //! it takes nothing new and still hands over what it holds).
 //!
 //! **Sender side.** [`mailbox_tags`]: slots 1 to 3 of a bundle for an account with mailboxes hold
-//! mailbox tags of up to 3 of its mailboxes, of the build epoch and the next two.
+//! mailbox tags of up to 3 of its mailboxes, of the build epoch and the next two; never of a
+//! mailbox key that this account itself serves ([`not_served`]).
 //!
 //! Nothing here logs: account ids, keys and tags stay out of every trace.
 
@@ -326,6 +327,25 @@ pub(crate) fn router_duties(store: &Store) -> Vec<hp_route::MailboxDuty> {
         });
     }
     out
+}
+
+/// The mailbox keys of a recipient's set that an own bundle may carry tags of (M5a §5.3, orch's
+/// condition): `keys` less every key this account serves an owner under. This device's interest
+/// filter lists those owners' mailbox tags, so whoever holds one of its own bundles under such a tag
+/// (the owner's devices apart) could tell that this device wrote it.
+///
+/// Every duty row counts, whoever its owner is: a contact may give this mailbox the key of another
+/// one as its own. So does a released duty, and one whose quota holds nothing. The filter no longer
+/// lists them, but a neighbour may have kept a filter that did, an own other device may still list
+/// them, and no copy is lost: this account takes nothing more under such a key. Duties that cannot be read
+/// leave no key at all. The keys are compared in constant time.
+pub(crate) fn not_served(store: &Store, keys: Vec<SecretKey32>) -> Vec<SecretKey32> {
+    if keys.is_empty() {
+        return keys;
+    }
+    let Ok(duties) = mailbox_store::duties(store) else { return Vec::new() };
+    let served = |k: &SecretKey32| bool::from(duties.iter().fold(subtle::Choice::from(0), |hit, d| hit | d.key.expose_secret()[..].ct_eq(&k.expose_secret()[..])));
+    keys.into_iter().filter(|k| !served(k)).collect()
 }
 
 /// M5a §5.3 (HLD §8.4, D5): the mailbox tags for slots 1 to 3 of a bundle built now for an account
