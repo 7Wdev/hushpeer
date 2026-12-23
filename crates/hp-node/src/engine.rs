@@ -4372,11 +4372,18 @@ impl Live {
             .and_then(|s: Vec<u8>| self.store.sealer().open("session", "state_sealed", &session_id, &s).ok().map(|v| v.expose_secret().to_vec()));
         let reply = account::origin_invite(&self.store, &requester_id).ok().flatten().and_then(|iid| account::invite_tags(&self.store, iid).ok()).map(|t| t.1);
         let (Some(state), Some(reply)) = (state, reply) else { return };
-        if !self.dev.sessions.iter().any(|s| s.id == session_id)
-            && let Ok(mut s) = hp_session::state::decode(&state)
-        {
-            s.peer_account = requester_id;
-            self.dev.insert_session(s);
+        // the acceptance stored the session's state without its account (invite mode: the requester
+        // is a claim inside the request; only the row's column names it). After a stop the start
+        // has loaded it like that: left so, nothing could be sent to the requester, what it sends
+        // would belong to no account, and the next commit would write the row without it
+        let loaded = self.dev.sessions.iter_mut().find(|s| s.id == session_id).map(|s| s.peer_account = requester_id).is_some();
+        let opened = !loaded
+            && hp_session::state::decode(&state).is_ok_and(|mut s| {
+                s.peer_account = requester_id;
+                self.dev.insert_session(s);
+                true
+            });
+        if loaded || opened {
             // M4 §15.21: first messages that came before the request open now
             let held = self.dev.retry_held_now(now, rng);
             self.pending_session(held, now);
@@ -8088,6 +8095,14 @@ mod identity_pending_tests {
         let (eng, rt) = start(&w.dirs[0], vault, now + 3000, 4, None);
         let st = account::contact_state(store(&eng), &jid).unwrap();
         assert_eq!(waiting(store(&eng)), 0);
+        // the session the request opened is J's, in memory and in its row: E can send to J on it,
+        // and what J sends on it is J's
+        let dev = &eng.live.as_ref().unwrap().dev;
+        let with_j: Vec<_> = dev.sessions.iter().filter(|s| s.peer_account == jid).collect();
+        assert_eq!(with_j.len(), 1, "stop {stop}: E's session with J");
+        assert_eq!(dev.active_session(&jid, &with_j[0].peer_device), Some(with_j[0].id), "stop {stop}: E can send to J");
+        let nobodys: i64 = store(&eng).conn().query_row("SELECT count(*) FROM session WHERE peer_account_id = zeroblob(32)", [], |r| r.get(0)).unwrap();
+        assert_eq!(nobodys, 0, "stop {stop}: no session row without its account");
         drop(kill(eng, rt));
         w.cleanup();
         (st, a, b)
