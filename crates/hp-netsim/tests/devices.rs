@@ -1010,25 +1010,31 @@ fn a_contacts_long_message_reaches_both_own_devices_at_one_anchor() {
     assert_eq!(contacts_long_message("cl", 180), (true, true));
 }
 
-/// One own device is off while the contact writes, and the contact is off when it comes back: only
-/// the anchor and the other own device have the pieces then. `away_served`: the device that is away
-/// is the one the anchor serves the account's tags for; otherwise the one it refused them.
-fn contacts_long_message_while_one_is_away(tag: &str, seed: u64, away_served: bool) {
+/// One own device (`e`: the first, E) is off while the contact writes, and the contact is off when it
+/// comes back: only the anchor and the other own device have the pieces then. The anchor serves the
+/// account's tags for both and holds the pieces for each (M4 §6.1; before, for one of them only).
+fn contacts_long_message_while_one_is_away(tag: &str, seed: u64, e_away: bool) {
     let mut f = family(tag, seed, &["B"]);
-    let refused = |a: &App| a.log.iter().any(|e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered {") && !stage.contains("refused: 0")));
+    // whether an anchor serves this device its tags. The fixture copies E's store, so N has the invite
+    // that B joined by too, and an invite's tag has one client: one of them is refused that one
+    let served = |a: &App| {
+        a.log.iter().any(|e| {
+            let Event::NetStage { stage } = e else { return false };
+            let n: Vec<u32> = stage.strip_prefix("Registered {").map(|s| s.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+            matches!(n[..], [ok, refused] if ok > 1 && refused <= 1)
+        })
+    };
     let (at_e, at_n) = contacts_write(&mut f, "before", 120);
     assert!(at_e && at_n, "both own devices hear the contact");
-    // both are clients of the anchor once it has refused one of them the tags they share
     let end = Instant::now() + Duration::from_secs(90);
-    while !refused(&f.e) && !refused(&f.n) && Instant::now() < end {
+    while !(served(&f.e) && served(&f.n)) && Instant::now() < end {
         for a in [&mut f.e, &mut f.n] {
             a.try_wait(1, &mut |_: &Event| None::<()>);
         }
     }
-    let (re, rn) = (refused(&f.e), refused(&f.n));
-    assert!(re != rn, "inconclusive: the anchor refused E {re}, N {rn}");
+    assert!(served(&f.e) && served(&f.n), "control: both are clients of the anchor");
     let Family { r, e, n, mut cs, at_c, .. } = f;
-    let (away, mut here) = if rn == away_served { (e, n) } else { (n, e) };
+    let (away, mut here) = if e_away { (e, n) } else { (n, e) };
     let name = away.name.clone();
     let away = away.stop();
     let text = "a long message ".repeat(300);
@@ -1039,23 +1045,21 @@ fn contacts_long_message_while_one_is_away(tag: &str, seed: u64, away_served: bo
     let t = Instant::now();
     let mut back = App::reopen(away);
     let whole = got(&mut back, 150, &text);
-    eprintln!("[{tag}] {name} (served {away_served}) is back: the contact's {} bytes whole {whole} after {:.1} s; waiting for pieces: {}", text.len(), secs(t.elapsed()), back.peek(waits));
+    eprintln!("[{tag}] {name} is back: the contact's {} bytes whole {whole} after {:.1} s; waiting for pieces: {}", text.len(), secs(t.elapsed()), back.peek(waits));
+    if t.elapsed() > Duration::from_secs(8) { for (e, at) in back.log.iter().zip(&back.at) { eprintln!("DIAG {:.2} {e:?}", secs(at.duration_since(t))); } }
     drop((r, here, b));
     assert!(whole, "the device that was away gets the pieces too");
 }
 
 #[test]
-fn a_contacts_long_message_waits_at_the_anchor_for_the_device_it_serves() {
+fn a_contacts_long_message_waits_at_the_anchor_for_one_own_device() {
     let _h = heavy();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
     contacts_long_message_while_one_is_away("cs", 190, true);
 }
 
-/// **Known gap:** an anchor holds a bundle on a tag for one client only, and the own account tag is
-/// one that every own device registers. The device that was refused it never gets the pieces.
 #[test]
-#[ignore = "known gap: an anchor serves the account tag for one own device only (M4 §6.1)"]
 fn a_contacts_long_message_waits_at_the_anchor_for_the_other_own_device_too() {
     let _h = heavy();
     let rt = tokio::runtime::Runtime::new().unwrap();

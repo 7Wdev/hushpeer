@@ -13,9 +13,10 @@ pub enum StoreKind {
     /// Mailbox duty for owner index `o` (index into the router's duties).
     Mailbox(usize),
     Relay,
-    /// M4 §6.1, §6.3 (orch's review, finding 3): held by an anchor for its client `c` on one of
-    /// the client's served tags, within `ANCHOR_HOLD_QUOTA` per client, outside the relay quota.
-    /// Forwarded by case D only, so relay pressure cannot evict it and no carry case gives it away.
+    /// M4 §6.1, §6.3 (orch's review, finding 3): held by an anchor on a tag that clients of it
+    /// registered, and charged to one of them, `c`, within `ANCHOR_HOLD_QUOTA` per client, outside
+    /// the relay quota. It goes to each client of its tags (M5a). Forwarded by case D only, so relay
+    /// pressure cannot evict it and no carry case gives it away.
     Anchor(u64),
     /// M4 §6.3: held by an anchor on the reserved invite tag `t` (a request for a cached invite),
     /// within `INVITE_TAG_QUOTA` per tag with N7's eviction, separate from the client's quota (HLD
@@ -46,11 +47,21 @@ pub enum From {
     Internet,
 }
 
+/// Who has had an anchor's hold (`Held::had`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Who {
+    /// A client, by its key (`Served::client`).
+    Client(u64),
+    /// The device at the other end of a link whose key is not known (radio, LAN).
+    Link(u64),
+}
+
 /// Eviction key, lowest evicted first (spec §10.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EvictKey {
     /// M5a: whether the holder still has a copy to give. A bundle without one (handed over whole,
-    /// kept for its recipient alone) goes before every other.
+    /// kept for its recipient alone) goes before every other, and so does an anchor's hold that a
+    /// client has had.
     pub has_copies: bool,
     pub rank: u8,
     pub postage_bits: u8,
@@ -101,11 +112,14 @@ pub struct Held {
     /// M5a: when this own bundle first went to a stranger (any case but D and D′). From then on
     /// `relay.db` keeps what it would keep of it at a relay (`Router::persist_changes`).
     pub given_ms: Option<u64>,
+    /// M5a, M4 §6.1: an anchor's hold: the clients that have it (their summary listed it). It stays
+    /// for the others until its ack or its expiry, and makes room first.
+    pub had: BTreeSet<Who>,
 }
 
 impl Held {
     pub fn key(&self) -> EvictKey {
-        EvictKey { has_copies: self.copies > 0, rank: rank(&self.bundle), postage_bits: self.postage_bits, expiry_hour: self.stored_expiry_min / 60, arrival_seq: self.arrival_seq }
+        EvictKey { has_copies: self.copies > 0 && self.had.is_empty(), rank: rank(&self.bundle), postage_bits: self.postage_bits, expiry_hour: self.stored_expiry_min / 60, arrival_seq: self.arrival_seq }
     }
     pub fn commit(&self) -> [u8; 8] {
         self.bundle.tags()[4]
@@ -132,16 +146,17 @@ pub const ITEM_SIZE: u64 = BUNDLE_LEN as u64 + STORE_ITEM_OVERHEAD;
 
 /// N7 eviction key on a reserved invite tag (M4 §6.3), lowest evicted first: fewest postage bits,
 /// then the oldest arrival. An anchor cannot see request work (the bundles are sealed), only
-/// postage.
+/// postage. Before all of them, those that the client has had (M5a).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TagKey {
+    pub fresh: bool,
     pub postage_bits: u8,
     pub arrival_seq: u64,
 }
 
 impl Held {
     pub fn tag_key(&self) -> TagKey {
-        TagKey { postage_bits: self.postage_bits, arrival_seq: self.arrival_seq }
+        TagKey { fresh: self.had.is_empty(), postage_bits: self.postage_bits, arrival_seq: self.arrival_seq }
     }
 }
 

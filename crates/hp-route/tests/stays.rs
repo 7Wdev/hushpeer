@@ -1171,7 +1171,7 @@ fn a_restart_does_not_begin_an_authors_72_h_again() {
     }
 }
 
-/// An anchor's hold goes to its client by case D and leaves the hold. The
+/// An anchor's hold goes to its client by case D. The
 /// client's link had died without a word, so nothing arrived, and it ends before any summary of the
 /// client's. On its next link the client must still get the bundle.
 fn an_anchors_hold(way: Way, stops: bool) -> (Vec<Case>, usize) {
@@ -1202,7 +1202,12 @@ fn an_anchors_hold(way: Way, stops: bool) -> (Vec<Case>, usize) {
     t.up(2, 0, 1, Way::Alive);
     t.r[0].step(Input::SetLinkClient { link: 2, client: Some(7) }, t.now, &mut t.rng[0]);
     t.run(120);
-    assert!(t.disk[0].rows.is_empty(), "the client has confirmed it: its row is gone");
+    // the client has confirmed it: held on, for its other devices, and after a start not to be spread
+    assert_eq!(t.disk[0].rows[&id].2[1], 0, "no copy");
+    t.up(3, 0, 1, Way::Alive);
+    t.r[0].step(Input::SetLinkClient { link: 3, client: Some(7) }, t.now, &mut t.rng[0]);
+    t.run(120);
+    assert!(t.gave(3).is_empty(), "and it goes to the same client once");
     (gave, t.to_session.iter().filter(|s| **s == (1, id)).count())
 }
 
@@ -1210,7 +1215,7 @@ fn an_anchors_hold(way: Way, stops: bool) -> (Vec<Case>, usize) {
 fn an_anchors_hold_is_not_lost_with_the_link_of_its_client() {
     assert_eq!(an_anchors_hold(Way::Alive, false), (vec![Case::D], 1), "control");
     assert_eq!(an_anchors_hold(Way::LosesBundles, false), (vec![Case::D], 1));
-    // nor with the anchor: the row stays until the client has confirmed it
+    // nor with the anchor: the row has its copy until the client has confirmed it
     assert_eq!(an_anchors_hold(Way::LosesBundles, true), (vec![Case::D], 1));
 }
 

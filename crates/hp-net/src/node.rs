@@ -713,6 +713,67 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
     Ok(NetHandle { tx })
 }
 
+/// Anchor: a client of a served tag.
+struct Client {
+    key: NodeId,
+    /// When its registration ends (Unix ms).
+    until: u64,
+    /// Registered as an invite's or a backup's tag (`REG_RESERVED_INVITE_TAG`), or with a bundle.
+    reserved: bool,
+}
+
+/// Anchor: the clients of a served tag, the last to register last. Own devices share their account's
+/// tags, and a contact can register them too: it knows them. A reserved tag has one client: only
+/// the inviter hears of its requests.
+#[derive(Default)]
+struct Clients(Vec<Client>);
+
+impl Clients {
+    fn others<'a>(&'a self, k: &'a NodeId) -> impl Iterator<Item = &'a Client> {
+        self.0.iter().filter(move |c| c.key != *k)
+    }
+    fn get(&self, k: &NodeId) -> Option<&Client> {
+        self.0.iter().find(|c| c.key == *k)
+    }
+    /// Whether any went.
+    fn retain(&mut self, f: impl Fn(&Client) -> bool) -> bool {
+        let n = self.0.len();
+        self.0.retain(f);
+        self.0.len() != n
+    }
+    /// Whether `k` may have the tag: for itself (`reserved`), or beside its other clients. The first
+    /// asks for a tag that nobody else has, but for a client that left with it (a device restarts
+    /// with a new node key). `cached`: a bundle is held on the tag.
+    fn free(&self, k: &NodeId, reserved: bool, cached: bool, linked: &std::collections::HashSet<NodeId>) -> Free {
+        if !reserved && !cached && self.others(k).all(|c| !c.reserved) {
+            return Free::Beside;
+        }
+        if self.others(k).any(|c| linked.contains(&c.key) || (reserved && !c.reserved)) { Free::No } else { Free::Alone }
+    }
+    /// A client that is linked always gets a place, so nobody can keep another out. Of those that are
+    /// not, the tag remembers as many as an account has devices; the first to register go first. A
+    /// device that comes back registers again and gets what is held, on the list or not.
+    fn register(&mut self, new: Client, linked: &std::collections::HashSet<NodeId>) {
+        let k = new.key;
+        self.0.retain(|c| c.key != k);
+        self.0.push(new);
+        let gone = |c: &Client| c.key != k && !linked.contains(&c.key);
+        let mut away = self.0.iter().filter(|c| gone(c)).count();
+        self.0.retain(|c| {
+            let goes = away > hp_wire::consts::MANIFEST_MAX_DEVICES as usize && gone(c);
+            away -= usize::from(goes);
+            !goes
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Free {
+    No,
+    Beside,
+    Alone,
+}
+
 struct Actor<D: DhtApi> {
     cfg: NetConfig,
     dht: D,
@@ -809,8 +870,8 @@ struct Actor<D: DhtApi> {
     dht_sought: HashMap<[u8; 32], (u64, u64)>,
     /// Anchor: cached invite bundles by invite tag → (the inviter's `node_key`, hold until, bundle).
     cached: HashMap<[u8; 8], (NodeId, u64, Vec<u8>)>,
-    /// Anchor: served tags → (the client's `node_key`, hold until, Unix ms).
-    served: HashMap<[u8; 8], (NodeId, u64)>,
+    /// Anchor: served tags → their clients, the last one to register last.
+    served: HashMap<[u8; 8], Clients>,
     served_announced_ms: u64,
     /// M4 §15.28: the invite punch.
     ip: InvitePunchState,
@@ -1078,7 +1139,7 @@ impl<D: DhtApi> Actor<D> {
                         // anchor: a client gone means its served tags are now held: announce
                         // IH_held at the next tick (§6.1)
                         if let Some(n) = self.netlinks.get(&id)
-                            && self.served.values().any(|(k, _)| *k == n.peer)
+                            && self.served.values().any(|c| c.get(&n.peer).is_some())
                         {
                             self.served_announced_ms = 0;
                         }
@@ -1571,16 +1632,23 @@ impl<D: DhtApi> Actor<D> {
                 let mut reply = Vec::new();
                 let linked: std::collections::HashSet<NodeId> = self.netlinks.values().map(|n| n.peer).collect();
                 for i in &items {
-                    // a tag served for another client that is linked now is not taken over; one
-                    // whose client left is: a device restarts with a new internet node key, and
-                    // its holds (anchor store, case D only) must follow it to the new key
-                    let free = self.served.get(&i.tag).is_none_or(|(k, _)| *k == peer || !linked.contains(k));
-                    if free
-                        && self.served.get(&i.tag).is_some_and(|(k, _)| *k != peer)
-                        && let Some((k, _, _)) = self.cached.get_mut(&i.tag)
-                    {
-                        *k = peer;
+                    // M5a: a tag has every client that registers it, but a reserved one only its
+                    // inviter: it is not taken over while that client is linked, and is once it left,
+                    // with its bundle
+                    let reserved = i.flags & REG_RESERVED_INVITE_TAG != 0;
+                    let free = self.served.entry(i.tag).or_default().free(&peer, reserved, self.cached.contains_key(&i.tag), &linked);
+                    if free == Free::Alone {
+                        self.served.remove(&i.tag);
+                        if reserved {
+                            if let Some((k, _, _)) = self.cached.get_mut(&i.tag) {
+                                *k = peer;
+                            }
+                        } else if self.cached.get(&i.tag).is_some_and(|(k, _, _)| *k != peer) {
+                            self.cached.remove(&i.tag);
+                            self.reserved_changed();
+                        }
                     }
+                    let free = free != Free::No;
                     // §6.6: a client may ask a longer hold for a tag whose bundle follows (its
                     // account-state backup), up to RECOVERY_BACKUP_HOLD
                     let until = if i.flags & REG_INVITE_BUNDLE_FOLLOWS != 0 && i.hold_until_min != 0 {
@@ -1589,7 +1657,7 @@ impl<D: DhtApi> Actor<D> {
                         default_until
                     };
                     if free {
-                        self.served.insert(i.tag, (peer, until));
+                        self.served.entry(i.tag).or_default().register(Client { key: peer, until, reserved }, &linked);
                     }
                     reply.push(RegisteredItem { tag: i.tag, status: if free { RegStatus::Ok } else { RegStatus::Refused }, hold_until_min: (until / 60_000) as u32 });
                 }
@@ -1599,9 +1667,14 @@ impl<D: DhtApi> Actor<D> {
                 return;
             }
             NetMsg::Unregister(tags) => {
-                let before = self.served.len();
-                self.served.retain(|t, (k, _)| !(tags.contains(t) && *k == peer));
-                if self.served.len() != before {
+                let mut gone = false;
+                self.served.retain(|t, c| {
+                    if tags.contains(t) {
+                        gone |= c.retain(|x| x.key != peer);
+                    }
+                    !c.0.is_empty()
+                });
+                if gone {
                     let _ = self.events.send(NetEvent::ServedTags(self.served_tags()));
                 }
                 return;
@@ -1609,7 +1682,9 @@ impl<D: DhtApi> Actor<D> {
             NetMsg::CacheBundle { invite_tag, bundle } => {
                 // anchor: hold an invite bundle for its inviter (reserved hold, §6.2); the tag is
                 // served for the inviter, so requests sent to it are held here too
-                if self.relay.is_none() || self.served.get(&invite_tag).is_some_and(|(k, _)| *k != peer) {
+                let linked: std::collections::HashSet<NodeId> = self.netlinks.values().map(|n| n.peer).collect();
+                let cached = self.cached.contains_key(&invite_tag);
+                if self.relay.is_none() || self.served.get(&invite_tag).is_some_and(|c| c.free(&peer, true, cached, &linked) == Free::No) {
                     return;
                 }
                 let used: usize = self.cached.iter().filter(|(t, (k, _, _))| *k == peer && **t != invite_tag).map(|(_, (_, _, b))| b.len()).sum();
@@ -1617,10 +1692,10 @@ impl<D: DhtApi> Actor<D> {
                     return;
                 }
                 // the reserved hold, or the longer one the client registered for a backup (§6.6)
-                let registered = self.served.get(&invite_tag).filter(|(k, _)| *k == peer).map(|(_, u)| *u).unwrap_or(0);
+                let registered = self.served.get(&invite_tag).and_then(|c| c.get(&peer)).map_or(0, |c| c.until);
                 let until = (now_ms() + hp_wire::consts::ANCHOR_HOLD_MAX_RESERVED.as_millis() as u64).max(registered);
                 let reserved_new = self.cached.insert(invite_tag, (peer, until, bundle)).is_none();
-                let fresh = self.served.insert(invite_tag, (peer, until)).is_none();
+                let fresh = self.served.insert(invite_tag, Clients(vec![Client { key: peer, until, reserved: true }])).is_none_or(|c| c.get(&peer).is_none());
                 self.served_announced_ms = 0;
                 if fresh {
                     let _ = self.events.send(NetEvent::ServedTags(self.served_tags()));
@@ -2095,12 +2170,13 @@ impl<D: DhtApi> Actor<D> {
         // a relay registers only its reusable invites' tags
         let tags: Vec<[u8; 8]> = if self.relay.is_some() { self.invite_cache.iter().filter(|(_, _, r)| *r).map(|(t, _, _)| *t).collect() } else { self.my_tags.clone() };
         for chunk in tags.chunks(hp_wire::consts::REGISTER_MAX as usize) {
-            let items = chunk.iter().map(|t| RegisterItem { tag: *t, hold_until_min: 0, flags: 0 }).collect();
+            let reserved = |t: &[u8; 8]| self.invite_cache.iter().any(|(x, _, _)| x == t);
+            let items = chunk.iter().map(|t| RegisterItem { tag: *t, hold_until_min: 0, flags: if reserved(t) { REG_RESERVED_INVITE_TAG } else { 0 } }).collect();
             self.send_net(link, NetMsg::Register(items));
         }
     }
 
-    /// Anchor: announces `IH_tag` for tags whose client is linked and `IH_held` for the others
+    /// Anchor: announces `IH_tag` for tags with a linked client and `IH_held` for those with another
     /// (every `RELAY_ANNOUNCE` and after a registration); drops expired holds.
     /// Client: collects from holders (`IH_held` of its tags) every `COLLECT_EVERY`.
     fn tick_tags(&mut self, now: u64) {
@@ -2128,11 +2204,14 @@ impl<D: DhtApi> Actor<D> {
             });
         }
         if self.relay.is_some() {
-            let before = self.served.len();
+            let mut expired = false;
             let cached_before = self.cached.len();
-            self.served.retain(|_, (_, until)| *until > now);
+            self.served.retain(|_, c| {
+                expired |= c.retain(|x| x.until > now);
+                !c.0.is_empty()
+            });
             self.cached.retain(|_, (_, until, _)| *until > now);
-            if self.served.len() != before {
+            if expired {
                 let _ = self.events.send(NetEvent::ServedTags(self.served_tags()));
             }
             if self.cached.len() != cached_before {
@@ -2141,7 +2220,17 @@ impl<D: DhtApi> Actor<D> {
             if !self.served.is_empty() && now >= self.served_announced_ms + RELAY_ANNOUNCE.as_millis() as u64 {
                 self.served_announced_ms = now;
                 let linked: std::collections::HashSet<NodeId> = self.netlinks.values().map(|n| n.peer).collect();
-                let ihs: Vec<[u8; 20]> = self.served.iter().map(|(t, (client, _))| if linked.contains(client) { tagdir::tag_infohash(t) } else { tagdir::held_infohash(t) }).collect();
+                // both, if some of a tag's clients are linked and some are not: a sender finds the
+                // anchor by the first, and a client that comes back finds what is held by the other
+                let ihs: Vec<[u8; 20]> = self
+                    .served
+                    .iter()
+                    .flat_map(|(t, c)| {
+                        let here = c.0.iter().any(|x| linked.contains(&x.key)).then(|| tagdir::tag_infohash(t));
+                        let away = c.0.iter().any(|x| !linked.contains(&x.key)).then(|| tagdir::held_infohash(t));
+                        here.into_iter().chain(away)
+                    })
+                    .collect();
                 let dht = self.dht.clone();
                 let port = self.mapped;
                 tokio::spawn(async move {
@@ -2223,15 +2312,16 @@ impl<D: DhtApi> Actor<D> {
         let _ = self.events.send(NetEvent::ReservedTags(Tags(self.cached.keys().copied().collect())));
     }
 
-    /// Anchor: the served tags with their clients' keys (M4 §6.1).
+    /// Anchor: the served tags with the key of each of their clients (M4 §6.1).
     fn served_tags(&self) -> Served {
         Served(
             self.served
                 .iter()
-                .map(|(t, (k, _))| {
+                .flat_map(|(t, c)| c.0.iter().map(|x| (*t, x.key)))
+                .map(|(t, k)| {
                     let mut c = [0u8; 8];
                     c.copy_from_slice(&k[..8]);
-                    (*t, u64::from_be_bytes(c))
+                    (t, u64::from_be_bytes(c))
                 })
                 .collect(),
         )
@@ -2789,6 +2879,60 @@ impl<D: DhtApi> Actor<D> {
         });
     }
 
+}
+
+#[cfg(test)]
+mod clients_tests {
+    use super::{Client, Clients, Free, NodeId};
+    use std::collections::HashSet;
+
+    fn key(i: u8) -> NodeId {
+        [i; 32]
+    }
+
+    /// M4 §6.1 (M5a): nobody can keep a client out of a tag. Everyone who is linked has a place, however
+    /// many a contact brings; of those who left, 8 are remembered, the first to register goes first.
+    #[test]
+    fn a_linked_client_always_gets_a_place() {
+        let mut c = Clients::default();
+        let mut linked: HashSet<NodeId> = (1..=50).map(key).collect();
+        for i in 1..=50 {
+            assert_eq!(c.free(&key(i), false, false, &linked), Free::Beside);
+            c.register(Client { key: key(i), until: 1, reserved: false }, &linked);
+        }
+        assert_eq!(c.0.len(), 50);
+        // 30 of them leave; the owner's device is one of 21 linked then
+        linked.retain(|k| k[0] > 30);
+        linked.insert(key(100));
+        c.register(Client { key: key(100), until: 1, reserved: false }, &linked);
+        let left: Vec<u8> = c.0.iter().map(|x| x.key[0]).collect();
+        assert_eq!(left, (23..=50).chain([100]).collect::<Vec<u8>>());
+        // to register again is not a second place
+        c.register(Client { key: key(23), until: 2, reserved: false }, &linked);
+        assert_eq!((c.0.len(), c.get(&key(23)).map(|x| x.until)), (29, Some(2)));
+    }
+
+    /// An invite's tag has one client, taken over only once that one left; and nobody can make a
+    /// device's tag an invite's, not even while the device is away.
+    #[test]
+    fn a_reserved_tag_has_one_client_and_a_devices_tag_does_not_become_one() {
+        let all: HashSet<NodeId> = [key(1), key(2)].into();
+        let only2: HashSet<NodeId> = [key(2)].into();
+        let with = |reserved| Clients(vec![Client { key: key(1), until: 1, reserved }]);
+        assert_eq!(Clients::default().free(&key(2), true, false, &all), Free::Alone);
+        // key 1 has it as an invite's
+        for reserved in [false, true] {
+            assert_eq!(with(true).free(&key(2), reserved, true, &all), Free::No);
+            assert_eq!(with(true).free(&key(2), reserved, false, &all), Free::No, "before its bundle is there too");
+            assert_eq!(with(true).free(&key(2), reserved, true, &only2), Free::Alone);
+        }
+        assert_eq!(with(true).free(&key(1), true, true, &all), Free::Alone, "its own again");
+        // key 1 is a device
+        assert_eq!(with(false).free(&key(2), false, false, &all), Free::Beside);
+        for linked in [&all, &only2] {
+            assert_eq!(with(false).free(&key(2), true, false, linked), Free::No);
+        }
+    }
 }
 
 #[cfg(test)]

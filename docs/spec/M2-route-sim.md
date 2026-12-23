@@ -437,7 +437,8 @@ For every pending transfer:
 ### 10.2 Eviction key, lowest evicted first (⚑ Q12)
 
 ```
-( has_copies,                M5a: a bundle with 0 copies goes first (M4 §14.1)
+( has_copies,                M5a: a bundle with 0 copies goes first (M4 §14.1), and an anchor's hold
+                             that a client has had (M4 §6.1; on a reserved tag's quota the same)
   rank,                      symbol: 7 − priority (0..7);  other kinds: 15 − priority (8..15)
   postage_bits,
   remaining_hours,           floor((expiry_min − now_min) / 60), saturating at 0
