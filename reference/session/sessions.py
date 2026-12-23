@@ -48,11 +48,18 @@ KNOBS = {
     "carried_includes_this": True,
     # Q-SES-F-4 (orch's ruling): rule 4 "has passed" is >=.
     "time_at_least": True,
-    # Proposals for L1 and L2 (orch, after 3065c7b; not yet text), measured in sessions_attacks.py:
-    # a copy also goes by itself, at a tick, when its time has come, if the session carried an
-    # envelope in the last 72 h; and an incomplete object's 72 h count from its last new fragment.
-    "copy_by_itself": False,
-    "object_age_from_last_new": False,
+    # L1 and L2 (orch's rulings after 3065c7b; not yet text): a copy also goes by itself, at the
+    # first tick at or after its time (Q-SES-F-14), if the session carried an envelope in the last
+    # 72 h; and an incomplete object's 72 h count from its last new fragment.
+    "copy_by_itself": True,
+    "object_age_from_last_new": True,
+    # L6 (orch's proposal after 4th commit; measured): which session SESSIONS_HELD_MAX takes.
+    # "text": the smallest leaving one, else the smallest but not the greatest heard in.
+    # "a": a forgotten one whose 72 h haven't begun doesn't count as leaving; 1. the smallest
+    #      leaving one whose 72 h run; 2. else the smallest of the others, never the greatest heard
+    #      in nor the one in use before the new one.
+    # "b": as "a", but in 2. forgotten ones whose 72 h haven't begun go last.
+    "held_max": "text",
 }
 
 
@@ -115,13 +122,23 @@ def rule3(L, events, who):
 def held_max_victim(L):
     """Rule 3: SESSIONS_HELD_MAX are held and a new one comes: the smallest leaving one goes at
     once, else the smallest, but not the greatest one the peer was heard in (Q-SES-F-5: of those
-    held, the new one not counted)."""
-    leaving = [x for x in L if x.leaving]
-    if leaving:
-        return min(leaving, key=key)
+    held, the new one not counted). KNOBS["held_max"] "a" and "b": orch's proposals for L6."""
+    mode = KNOBS["held_max"]
     h = [x for x in L if heard(x)]
     g = max(h, key=key) if h else None
-    return min((x for x in L if x is not g), key=key)
+    if mode == "text":
+        leaving = [x for x in L if x.leaving]
+        if leaving:
+            return min(leaving, key=key)
+        return min((x for x in L if x is not g), key=key)
+    running = [x for x in L if x.leaving and leave_counts(x, L)]
+    if running:
+        return min(running, key=key)
+    u = in_use(L)          # the one in use before the new one takes over
+    rest = [x for x in L if x is not g and x is not u]
+    if mode == "b":
+        return min(rest, key=lambda x: (x.forgotten and x.leaving and not leave_counts(x, L), key(x)))
+    return min(rest, key=key)
 
 
 def rule7(L, new, known, events, who):

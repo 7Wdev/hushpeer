@@ -935,9 +935,22 @@ With both on, none of the 23 transcripts changes. (`sessions_attacks.py proposal
 - Run 124 (3): L5.
 - **Run 83 (5) is new, and comes from ruling F-1, not from the proposals.** With rule 3 before rule 7 it loses nothing (it lost 1 with the proposals off as well, sent in a session that was forgotten).
 
-#### Q-SES-F-L6. `SESSIONS_HELD_MAX` takes a forgotten session at once, before its 72 h have begun
-(Random run 83, after F-1.)
-- At 24.28 h, A's late setup makes B find its own renewal 1c44 forgotten. 1c44 starts to leave, but under the review its 72 h don't begin: A is heard in no greater session that it hasn't forgotten.
-- At 34.87 h, B's next renewal (rule 7) is the sixth session. "Of the smallest leaving one" is 1c44, and it is deleted at once.
-- A sent 5 envelopes in 1c44 at 16 to 19 h. With delays up to 20 h, they arrive at 35 to 38 h: **5 lost**.
-- **Two rules disagree here.** The review keeps a forgotten session whose 72 h haven't begun, because the peer may still send in it, while the held maximum takes it first, because it is leaving.
+#### Q-SES-F-L6. Random run 83: L5 again, not a forgotten session taken too early (corrected)
+- **The first account was wrong.** It said 1c44's 72 h hadn't begun. In fact de61, the peer's setup that made 1c44 forgotten at 24.28 h, is greater, heard and not forgotten, so 1c44's 72 h began at once.
+- At 34.87 h, B's sixth session takes the smallest leaving one, 1c44. It has been leaving for 10.5 h, and no tick has counted on it yet.
+- A sent 5 envelopes in 1c44 at 16 to 19 h. With delays up to 20 h, they arrive at 35 to 38 h and are lost. This is the same loss as run 124: a session deleted at once while envelopes in it are still on their way.
+- **Why it appears only with rule 7 before rule 3 (F-1):** the order changes which sessions are leaving at that moment.
+
+**Orch's proposal** for the choice under `SESSIONS_HELD_MAX`: a forgotten session whose 72 h haven't begun doesn't count as leaving; take the smallest leaving one whose 72 h run, else the smallest of the others, never the greatest heard in, nor the one in use before the new one. **Variant b:** in that second step, forgotten ones whose 72 h haven't begun go last. `KNOBS["held_max"]` is "text", "a" or "b". 181 random runs, with every ruling so far and both rules for L1 and L2:
+
+| Choice | Runs losing outside a forgotten session | Messages lost, all runs |
+|---|---|---|
+| text | 3 (83: 5, 99: 1, 124: 3) | 1 173 |
+| a | 3, the same | 1 173 |
+| b | 3, the same | 1 173 |
+| text, but the leaving one heard in longest ago | 83 and 124 still lose | — |
+| **text, `SESSIONS_HELD_MAX` = 6** | **1 (99, whose sender forgot)** | **1 166** |
+
+- **a and b change nothing**: the same runs lose the same messages in all 181. In 83 and 124 the session taken had its 72 h running, so a and b take it too.
+- **Every choice among the leaving ones loses in 83 and 124:** A had sent in each of them within the last 20 h.
+- Six held cures both, and no new loss appears in the 181. The cost is one more session per peer device, with up to `SKIPPED_PER_SESSION_MAX` keys.
