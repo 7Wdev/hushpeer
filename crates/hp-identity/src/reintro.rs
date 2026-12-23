@@ -281,12 +281,17 @@ pub struct HelloRate {
 impl HelloRate {
     /// True when this hello may be checked; it is then counted.
     pub fn allow(&mut self, now_ms: u64) -> bool {
+        self.allow_at(LINK_HELLO_RATE, now_ms)
+    }
+
+    /// The same with another limit: at most `per_second` a second.
+    pub fn allow_at(&mut self, per_second: u32, now_ms: u64) -> bool {
         let s = now_ms / 1000;
         if s != self.second {
             self.second = s;
             self.count = 0;
         }
-        if self.count >= LINK_HELLO_RATE {
+        if self.count >= per_second {
             return false;
         }
         self.count += 1;
