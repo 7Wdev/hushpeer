@@ -290,6 +290,7 @@ Rules:
    - **After a copy,** with an envelope or by itself, `k` becomes the first step above it whose number of envelopes isn't reached yet, and the time starts again.
    - A clock read earlier than the last copy starts the time again at that reading. The time of the last copy is stored with the session, so it holds over a restart.
    - Copies that go with an envelope go just before it, the session with the smallest number first.
+   - **Not to an own device:** there the node decides whether the same bytes may go, since they must not go under another tag than before (M5a §4.1; orch, issue #1, 7976020374). This text gives only the time.
    - The setup inside a contact request isn't covered in the product: the request has a schedule of its own (M4 §6.3, §15.7).
    - **Why it doubles.** At 30 % loss a setup of 19 fragments almost never gets through whole at once, but each copy fills gaps. A burst of 256, 512 or 1 000 envelopes completes the setup in 96, 99 and 99 % of runs.
 5. **After a long silence, a new session.** A receiver refuses an envelope whose number is more than `MAX_SKIPPED_KEYS` past the last one it read (§5.2, §5.6), and then every later one, for good. So the next envelope goes in a new session once `PN + Ns ≥ MAX_SKIPPED_KEYS` in the one in use, answered or not.
@@ -1002,7 +1003,7 @@ script <name> seed <u64>
 - **No automatic traffic.** The harness sends only what script lines ask for, plus the setups that §3.7 asks for (rules 4 to 7). No receipts, gap requests, acknowledgements or identity content.
 - **`setup D_from D_to`**: `D_from` runs §3.2 in contact mode against `D_to`'s SPK and DIK, with `F` carrying a `Setup` device message with the number, `known` and no content. The setup message is emitted as its fragments, in index order. The session is `initiated`.
 - **`invite_setup`**: the same in invite mode, with the given `psk` and request `body`. The contact request (M1a §6.4, kind single-use, `work_level 0`, `work_nonce 0`, `postage_nonce 0`, invite tag = 8 zero bytes) is fragmented with `obj = 0x02`. The receiving device processes it with §3.4 directly: no postage check, no lanes, no provisional contact.
-- **`send`**: the content object is a Text with `sent_ms = t_ms` and parents per §8 from the sender's graph. The sender records `MSG` for it, then follows §7.2. First, for each recipient in the order of §7.2 step 3, a new session if one is due (§3.7 rules 5 to 7), with the records of `setup`. Then a pointer's `ck` and chunks. Then, for each recipient again: the copies of setups that are due (§3.7 rule 4), smallest number first, and the recipient's ratchet envelope.
+- **`send`**: the content object is a Text with `sent_ms = t_ms` and parents per §8 from the sender's graph. The sender records `MSG` for it, then follows §7.2. First, for each recipient in the order of §7.2 step 3, a new session if one is due (§3.7 rules 5 to 7), with the records of `setup`. Then a pointer's `ck` and chunks. Then, for each recipient again: the copies of setups that are due (§3.7 rule 4), smallest number first, but none to an own device, and the recipient's ratchet envelope.
 - **`deliver`**, in this order:
   1. a duplicate (`seen_envelope`) → `RECV dup`;
   2. a fragment → stored; `RECV held` until the object completes, then the object is processed and the last fragment's `RECV` carries the result;

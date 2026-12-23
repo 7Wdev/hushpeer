@@ -94,6 +94,16 @@ pub const HEARD_BUCKET: Duration = secs(30 * MIN);
 pub const HEARD_BUCKET_COUNT: u32 = 4;
 /// Heard-sketch buckets that count as recent (ALGORITHMS §2).
 pub const HEARD_BUCKET_USEFUL: u32 = 2;
+/// Fill above which a heard-sketch bucket is treated as unknown, percent (ALGORITHMS §2).
+pub const HEARD_SATURATION: u8 = 35;
+/// Most bits set in an interest filter; one with more counts as not sent (ALGORITHMS §1). 25 % of
+/// 2^15: a bundle's 4 tags match such a filter by chance in 1.6 % of cases.
+pub const INTEREST_BITS_MAX: u32 = 8_192;
+/// Most bits that the filters of one link may set together within one salt period.
+pub const INTEREST_BITS_PERIOD_MAX: u32 = 2 * INTEREST_BITS_MAX;
+/// Most tags a device puts into its interest filter (ALGORITHMS §1): its own first, then those of the
+/// owners it is a mailbox for, then those of its anchor clients.
+pub const LISTEN_TAGS_MAX: u32 = 2_000;
 /// Focus margin in buckets (ALGORITHMS §4.2).
 pub const FOCUS_MARGIN: u32 = 0;
 /// Fill above which a reachability filter is treated as unknown, percent (ALGORITHMS §5).
@@ -548,6 +558,8 @@ pub const RELAY_POW_BITS: u32 = 11;
 pub const RELAY_ANNOUNCE: Duration = secs(20 * MIN);
 /// M4 §5: the net channel's message format version (first byte of every net message).
 pub const NET_VERSION: u8 = 2;
+/// M4 §6.1: tags an anchor serves for one client. Two key sets, own and old, with 20 invites are 64.
+pub const ANCHOR_CLIENT_TAGS_MAX: u32 = 64;
 /// M4 §8: tags per `Register` / `Registered` / `Unregister` message.
 pub const REGISTER_MAX: u32 = 20;
 /// M4 §8: largest sealed invite bundle carried by `CacheBundle` / `BundleReply`. 7 200 since M4c
@@ -746,6 +758,23 @@ pub const MBOX_HANDOVER_SKIP: u32 = 4;
 /// A bundle with mailbox tags gets its expiry shortened by a uniform draw up to this
 /// (M5a §5.3 rule 5).
 pub const MBOX_EXPIRY_JITTER: Duration = secs(6 * HOUR);
+/// The owner's mailbox choice runs this often (M5a §5.2: daily; implementation constant).
+pub const MAILBOX_CHOICE_EVERY: Duration = secs(DAY);
+/// A `MailboxAsk` with no answer for this long counts as `full` (M5a §5.2).
+pub const MAILBOX_ANSWER_WAIT: Duration = secs(72 * HOUR);
+/// A contact with no device seen for this long is not chosen, and a chosen mailbox is replaced
+/// (M5a §5.2, ALGORITHMS §10: "silent for 72 h").
+pub const MAILBOX_UNREACHABLE: Duration = secs(72 * HOUR);
+/// A contact that answered `full`, or did not answer in `MAILBOX_ANSWER_WAIT`, is not chosen again
+/// for this long (M5a §5.2: "for that day"; implementation constant).
+pub const MAILBOX_FULL_FOR: Duration = secs(DAY);
+/// A device serving an owner makes a `MailboxDuty` op with the owner's newest sighting at most
+/// this often, so that the other own devices do not release the owner as idle (M5a §5.4;
+/// implementation constant).
+pub const MAILBOX_SEEN_SYNC_EVERY: Duration = secs(DAY);
+/// How often the platform's free disk is read for the mailbox storage's cap (M5a §5.4: never more
+/// than `MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT` of it; implementation constant).
+pub const MAILBOX_FREE_DISK_EVERY: Duration = secs(HOUR);
 /// `ver` of every message on `CHANNEL_REINTRO` (M5a §6.3, §7.4).
 pub const REINTRO_LINK_VERSION: u8 = 0x01;
 /// `nonce_R` and `nonce_C` of the reintroduction handshake.

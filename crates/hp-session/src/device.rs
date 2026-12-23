@@ -209,6 +209,18 @@ pub(crate) struct Numbers {
     pub(crate) renew: bool,
 }
 
+/// A setup to an own device whose copy is due ([`Device::own_setups_due`]).
+pub struct OwnSetupDue {
+    /// Its session.
+    pub session: [u8; 16],
+    /// When it was made and first went.
+    pub made_ms: u64,
+    /// The session is the one this device sends in.
+    pub in_use: bool,
+    /// Its first fragment, to find it in the outbox.
+    pub piece: [u8; ENVELOPE_LEN],
+}
+
 pub struct Device {
     pub account: [u8; 32],
     pub device_id: [u8; 16],
@@ -225,6 +237,11 @@ pub struct Device {
     pub psk: HashMap<u32, SecretBytes<32>>,
     pub known: Vec<Known>,
     pub sessions: Vec<Session>,
+    /// Own devices with a setup whose copy is due (§3.7 rule 4). In memory: the next send or tick
+    /// marks one again. The node sends the same bytes again only under the tag they went under, and
+    /// starts a new session otherwise (M5a §4.1): no bytes a carrier can read ever go under two tags
+    /// (orch, issue #1, 7976020374).
+    pub setup_due: BTreeSet<[u8; 16]>,
     /// Setup bytes of sessions this device initiated, for re-sends (§3.7 rule 4).
     pub(crate) setups: HashMap<[u8; 16], Vec<u8>>,
     /// `BLAKE3(envelope)[0..16]` → time it was consumed (§6.3; purged at `tick`, Q-R3).
@@ -418,6 +435,7 @@ impl Device {
             psk: HashMap::new(),
             known: Vec::new(),
             sessions: Vec::new(),
+            setup_due: BTreeSet::new(),
             setups: HashMap::new(),
             seen_env: BTreeMap::new(),
             seen_setup: BTreeSet::new(),
@@ -727,7 +745,7 @@ impl Device {
     /// with that device may still go again (rule 4).
     pub fn sends_no_setup(&self, account: &[u8; 32], device: &[u8; 16]) -> bool {
         self.active(account, device).is_some_and(|i| self.sessions[i].status == Status::Established && !self.new_session_due(i))
-            && !self.sessions_with(account, device).iter().any(|&i| self.sessions[i].wants_copies())
+            && !self.sessions_with(account, device).iter().any(|&i| self.sessions[i].wants_copies() && self.setups.contains_key(&self.sessions[i].id))
     }
 
     /// The days counted on a session since its peer device sent its newest message in another one
@@ -1057,7 +1075,7 @@ impl Device {
         for i in all {
             let s = &mut self.sessions[i];
             let here = &s.id == used;
-            if !s.copy_due(here, now_ms) {
+            if !s.copy_due(here, now_ms) || self.leave_to_the_node(i) {
                 continue;
             }
             if self.push_copy(i, ev)? {
@@ -1074,11 +1092,22 @@ impl Device {
         all.sort_by_key(|&i| (self.sessions[i].peer_account, self.sessions[i].peer_device, self.sessions[i].rank()));
         let mut ev = Vec::new();
         for i in all {
-            if self.sessions[i].copy_due_alone(now_ms) && self.push_copy(i, &mut ev) == Ok(true) {
+            if self.sessions[i].copy_due_alone(now_ms) && !self.leave_to_the_node(i) && self.push_copy(i, &mut ev) == Ok(true) {
                 self.sessions[i].copied(false, now_ms);
             }
         }
         ev
+    }
+
+    /// A copy is due in session `i`. For an own device the node decides ([`Self::setup_due`]), and
+    /// this notes it; `false` for a contact's device.
+    fn leave_to_the_node(&mut self, i: usize) -> bool {
+        let s = &self.sessions[i];
+        let own = s.peer_account == self.account;
+        if own && self.setups.contains_key(&s.id) {
+            self.setup_due.insert(s.peer_device);
+        }
+        own
     }
 
     /// The kept setup of session `i`, byte for byte as it went first; `false` if none is kept.
@@ -1158,8 +1187,9 @@ impl Device {
     }
 
     /// M5a §4.5: one of the account's identity objects (`MANIFEST`, `PREKEY`, `ADDRESS_KEY_SET`)
-    /// to device `device` of `to_account` only, which had no session when the others got it.
-    /// Anything else is refused (`WrongConversation`); a device not known gets nothing.
+    /// to device `device` of `to_account` only, which had no session when the others got it; or (§4.3,
+    /// step 8) to an own device that is behind the own address key set and needs the manifest a newer
+    /// set names, or gets again what was sealed under an older set. Anything else is refused (`WrongConversation`); a device not known gets nothing.
     pub fn send_identity_to(&mut self, to_account: &[u8; 32], device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         if !matches!(c.ctype, ctype::MANIFEST | ctype::PREKEY | ctype::ADDRESS_KEY_SET) {
             return Err(SessionError::WrongConversation);
@@ -1265,6 +1295,60 @@ impl Device {
         Ok(())
     }
 
+    /// The setups to own device `device` whose copy is due (M1b §3.7 rule 4), the session with the
+    /// smallest number first. The caller makes sure that the same bytes go only under the tag they
+    /// went under before (M5a §4.1).
+    pub fn own_setups_due(&mut self, device: &[u8; 16], now_ms: u64) -> Vec<OwnSetupDue> {
+        let me = self.account;
+        let used = self.active(&me, device);
+        let mut all = self.sessions_with(&me, device);
+        all.sort_by_key(|&i| self.sessions[i].rank());
+        let mut due = Vec::new();
+        for i in all {
+            if self.sessions[i].copy_due(false, now_ms)
+                && let Some((t, obj)) = self.setups.get(&self.sessions[i].id).and_then(|o| o.split_first())
+                && let Some(piece) = fragment(*t, obj).ok().and_then(|f| f.into_iter().next())
+            {
+                let s = &self.sessions[i];
+                due.push(OwnSetupDue { session: s.id, made_ms: s.created_ms, in_use: Some(i) == used, piece });
+            }
+        }
+        due
+    }
+
+    /// The setup of session `sid` with an own device again, the same bytes.
+    pub fn resend_setup(&mut self, sid: &[u8; 16], now_ms: u64) -> Result<Vec<Event>, SessionError> {
+        let mut ev = Vec::new();
+        if let Some(i) = self.sessions.iter().position(|s| &s.id == sid)
+            && self.push_copy(i, &mut ev)?
+        {
+            self.sessions[i].copied(false, now_ms);
+        }
+        Ok(ev)
+    }
+
+    /// The kept setup of session `sid` never goes again: it arrived, or its bytes may not go under
+    /// the tag its device has now.
+    pub fn drop_setup(&mut self, sid: &[u8; 16]) {
+        self.setups.remove(sid);
+    }
+
+    /// Whether this device has opened nothing of own device `device` in the session it sends in.
+    pub fn unanswered(&self, device: &[u8; 16]) -> bool {
+        self.active(&self.account, device).is_some_and(|i| self.sessions[i].unanswered())
+    }
+
+    /// Nothing more is sent in the sessions with own device `device`; what it still sends in them
+    /// opens. Their setups never go again. For a session whose receiver could not follow what comes
+    /// next (M5a §4.3).
+    pub fn retire_sessions(&mut self, device: &[u8; 16]) {
+        let me = self.account;
+        for s in self.sessions.iter_mut().filter(|s| s.peer_account == me && &s.peer_device == device) {
+            s.status = Status::Retired;
+            self.setups.remove(&s.id);
+        }
+    }
+
     /// M5a §4.5 rule A: forwards `content`, a content object that contact `conv_peer`'s device
     /// `orig_device` sent to this device, unchanged to own device `device` (flags `self_sync`,
     /// `resend` and `forward`). Only a type a peer may send ([`peer_may_send`]) is forwarded, and
@@ -1328,7 +1412,8 @@ impl Device {
     }
 
     /// M5a §4.5: an own message of contact `conv_peer`'s conversation to own device `device`, which
-    /// had no session when it was sent: the copy it would have got then (`self_sync`, with
+    /// had no session when it was sent, or was sent one sealed under an own set it has left (§4.3,
+    /// step 8): the copy it would have got then (`self_sync`, with
     /// `conv_peer`, and no claim of another sender), so its id is the same. Only a message that
     /// this device sent and the graph holds as given, and only to a current own other device.
     pub fn copy_to_own(&mut self, device: &[u8; 16], conv_peer: &[u8; 32], content: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {

@@ -62,11 +62,28 @@ fn piece_id(week: u32, index: u8) -> [u8; 16] {
 /// A stored item: (bucket owner, item id, bytes).
 pub type RelayItem = (Vec<u8>, [u8; 16], Vec<u8>);
 
+/// A carried bundle: (when it was written, item id, bytes).
+pub type CarriedItem = (u64, [u8; 16], Vec<u8>);
+
 /// One change of [`RelayStore::apply`].
 #[derive(Clone, Copy, Debug)]
 pub enum RelayOp<'a> {
     Put { bucket: i64, item_id: &'a [u8; 16], rank: i64, arrival_ms: u64, expires_ms: u64, bytes: &'a [u8] },
     Remove { bucket: i64, item_id: &'a [u8; 16] },
+    PutOwn(OwnRow),
+    RemoveOwn { item_id: &'a [u8; 16] },
+}
+
+/// What is kept of an own bundle that a stranger had (relay migration 2, table `own`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnRow {
+    pub item_id: [u8; 16],
+    pub written_ms: u64,
+    pub given_ms: u64,
+    pub copies: u8,
+    pub handed_on: bool,
+    /// 0 held, 1 for its recipient alone, 2 dropped by a full store.
+    pub place: u8,
 }
 
 /// The relay store. Owns its connection (`relay.db`, `synchronous = NORMAL`).
@@ -214,10 +231,51 @@ impl RelayStore {
                     tx.execute("UPDATE bucket SET used = used - ?1 WHERE bucket_id = ?2", params![c, bucket])?;
                     tx.execute("UPDATE totals SET used = used - ?1 WHERE id = 1", [c])?;
                 }
+                RelayOp::PutOwn(r) => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO own (item_id, written_ms, given_ms, copies, handed_on, place) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![&r.item_id[..], r.written_ms as i64, r.given_ms as i64, r.copies, r.handed_on, r.place],
+                    )?;
+                }
+                RelayOp::RemoveOwn { item_id } => {
+                    tx.execute("DELETE FROM own WHERE item_id = ?1", [&item_id[..]])?;
+                }
             }
         }
         tx.commit()?;
         Ok(rejected)
+    }
+
+    /// Tests only: every write fails while `on`, as with a full disk.
+    #[cfg(feature = "insecure-plain-for-tests")]
+    pub fn fail_writes_for_test(&self, on: bool) -> Result<()> {
+        Ok(self.conn.pragma_update(None, "query_only", on)?)
+    }
+
+    /// The rows of `own`, oldest first (restore).
+    pub fn own_rows(&self) -> Result<Vec<OwnRow>> {
+        let mut st = self.conn.prepare("SELECT item_id, written_ms, given_ms, copies, handed_on, place FROM own ORDER BY written_ms, item_id")?;
+        let it = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
+        let mut v = Vec::new();
+        for row in it {
+            let (id, written_ms, given_ms, copies, handed_on, place) = row?;
+            let Ok(item_id) = <[u8; 16]>::try_from(id.as_slice()) else { return Err(StoreError::Corrupt("own bundle id")) };
+            v.push(OwnRow { item_id, written_ms: written_ms as u64, given_ms: given_ms as u64, copies, handed_on, place });
+        }
+        Ok(v)
+    }
+
+    /// The carried bundles with the time each was written, oldest first (restore).
+    pub fn carried(&self) -> Result<Vec<CarriedItem>> {
+        let mut st = self.conn.prepare("SELECT i.arrival_ms, i.item_id, i.bytes FROM item i JOIN bucket b ON b.bucket_id = i.bucket_id WHERE b.kind = ?1 ORDER BY i.arrival_ms, i.item_id")?;
+        let it = st.query_map([BucketKind::Carried as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?)))?;
+        let mut v = Vec::new();
+        for row in it {
+            let (at, id, b) = row?;
+            let Ok(id) = <[u8; 16]>::try_from(id.as_slice()) else { return Err(StoreError::Corrupt("relay item id")) };
+            v.push((at as u64, id, b));
+        }
+        Ok(v)
     }
 
     /// Files one piece of an owner's sealed backup (M5a §6.1) in the owner's recovery bucket
@@ -330,6 +388,40 @@ impl RelayStore {
         Ok(v)
     }
 
+    /// Deletes the bucket of `(kind, owner)` with every item it holds, and takes their bytes off
+    /// the total (M5a §5.6: a blocked owner's mailbox bucket). Returns how many items went; a
+    /// missing bucket changes nothing. One transaction.
+    pub fn drop_bucket(&mut self, kind: BucketKind, owner: &[u8]) -> Result<u32> {
+        let tx = self.conn.transaction()?;
+        let row: Option<(i64, i64)> = tx
+            .query_row("SELECT bucket_id, used FROM bucket WHERE kind = ?1 AND owner = ?2", params![kind as i64, owner], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((bucket, used)) = row else { return Ok(0) };
+        let n = tx.execute("DELETE FROM item WHERE bucket_id = ?1", [bucket])?;
+        tx.execute("DELETE FROM bucket WHERE bucket_id = ?1", [bucket])?;
+        tx.execute("UPDATE totals SET used = used - ?1 WHERE id = 1", [used])?;
+        tx.commit()?;
+        Ok(n as u32)
+    }
+
+    /// Bytes charged to all buckets of `kind` (M5a §5.4: the mailbox storage against its total
+    /// cap).
+    pub fn kind_used(&self, kind: BucketKind) -> Result<u64> {
+        let u: i64 = self.conn.query_row("SELECT coalesce(sum(used), 0) FROM bucket WHERE kind = ?1", [kind as i64], |r| r.get(0))?;
+        Ok(u.max(0) as u64)
+    }
+
+    /// Whether the bucket of `(kind, owner)` holds no item unexpired at `now_ms` (true for a
+    /// missing bucket).
+    pub fn bucket_empty(&self, kind: BucketKind, owner: &[u8], now_ms: u64) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT count(*) FROM item i JOIN bucket b ON b.bucket_id = i.bucket_id WHERE b.kind = ?1 AND b.owner = ?2 AND i.expires_ms > ?3",
+            params![kind as i64, owner, now_ms as i64],
+            |r| r.get(0),
+        )?;
+        Ok(n == 0)
+    }
+
     /// Deletes every item whose `expires_ms` has passed; returns the count.
     pub fn expire(&mut self, now_ms: u64) -> Result<u32> {
         let tx = self.conn.transaction()?;
@@ -430,6 +522,15 @@ mod apply_tests {
         assert_eq!(r.apply(&[ops[0], RelayOp::Remove { bucket: b, item_id: &ids[1] }, RelayOp::Remove { bucket: b, item_id: &ids[3] }]).unwrap(), 0);
         let left: Vec<[u8; 16]> = r.items(BucketKind::Carried).unwrap().into_iter().map(|x| x.1).collect();
         assert_eq!(left, vec![ids[0], ids[2]]);
+        r.check_invariant().unwrap();
+        // an own bundle's row (M5a): no quota, the newest wins, oldest first
+        let own = |k: u8, written_ms| OwnRow { item_id: [k; 16], written_ms, given_ms: 5, copies: k, handed_on: k == 1, place: k };
+        let put = |k, at| RelayOp::PutOwn(own(k, at));
+        r.apply(&[put(1, 9), put(2, 8), put(0, 7), put(2, 10)]).unwrap();
+        assert_eq!(r.own_rows().unwrap(), vec![own(0, 7), own(1, 9), own(2, 10)]);
+        r.apply(&[RelayOp::RemoveOwn { item_id: &[1; 16] }, RelayOp::RemoveOwn { item_id: &[8; 16] }]).unwrap();
+        assert_eq!(r.own_rows().unwrap(), vec![own(0, 7), own(2, 10)]);
+        assert_eq!(r.carried().unwrap(), vec![(1, ids[0], blob.to_vec()), (1, ids[2], blob.to_vec())]);
         r.check_invariant().unwrap();
     }
 }
@@ -548,5 +649,46 @@ mod piece_tests {
         put(&mut r, A, 7, 2, 0);
         assert!(!r.retag_pieces(A, 7, 8, &to[..2], 5_000).unwrap());
         r.check_invariant().unwrap();
+    }
+
+    /// M5a §5.6: blocking an owner deletes its mailbox bucket, with what it held, and the totals
+    /// follow; another owner's bucket and an owner's recovery bucket stay.
+    #[test]
+    fn dropping_an_owners_bucket_deletes_its_items_and_frees_the_total() {
+        let mut r = store(Q * 4);
+        let a = r.ensure_bucket(BucketKind::Mailbox, A, Q).unwrap();
+        let b = r.ensure_bucket(BucketKind::Mailbox, B, Q).unwrap();
+        for i in 0..3u8 {
+            r.put(a, &[i; 16], 0, 10, 1_000, &[i; 100], PutPolicy::Reject).unwrap();
+        }
+        r.put(b, &[9; 16], 0, 10, 1_000, &[9; 50], PutPolicy::Reject).unwrap();
+        put(&mut r, A, 7, 0, 1);
+        let before = r.totals().unwrap().0;
+        assert_eq!(r.kind_used(BucketKind::Mailbox).unwrap(), 3 * (100 + RELAY_ITEM_OVERHEAD) + 50 + RELAY_ITEM_OVERHEAD);
+        assert_eq!(r.drop_bucket(BucketKind::Mailbox, A).unwrap(), 3);
+        assert_eq!(r.totals().unwrap().0, before - 3 * (100 + RELAY_ITEM_OVERHEAD));
+        assert_eq!(r.kind_used(BucketKind::Mailbox).unwrap(), 50 + RELAY_ITEM_OVERHEAD);
+        assert_eq!(r.get(a, &[0; 16]).unwrap(), None);
+        assert_eq!(r.get(b, &[9; 16]).unwrap(), Some(vec![9; 50]));
+        assert_eq!(r.piece_by_tag(&tag(A, 7, 0), 20).unwrap(), Some(vec![1; 100]), "the recovery bucket is another kind");
+        let n: i64 = r.conn.query_row("SELECT count(*) FROM bucket WHERE kind = ?1 AND owner = ?2", params![BucketKind::Mailbox as i64, A], |x| x.get(0)).unwrap();
+        assert_eq!(n, 0, "the bucket row is gone too");
+        // a missing bucket: nothing to drop
+        assert_eq!(r.drop_bucket(BucketKind::Mailbox, A).unwrap(), 0);
+        assert_eq!(r.kind_used(BucketKind::Hold).unwrap(), 0);
+        r.check_invariant().unwrap();
+    }
+
+    /// M5a §5.6: whether an owner's mailbox bucket holds anything unexpired (a released duty is
+    /// forgotten once it holds nothing).
+    #[test]
+    fn an_owners_bucket_is_empty_once_its_items_expire() {
+        let mut r = store(Q * 4);
+        assert!(r.bucket_empty(BucketKind::Mailbox, A, 0).unwrap(), "no bucket");
+        let a = r.ensure_bucket(BucketKind::Mailbox, A, Q).unwrap();
+        assert!(r.bucket_empty(BucketKind::Mailbox, A, 0).unwrap());
+        r.put(a, &[1; 16], 0, 10, 1_000, &[1; 100], PutPolicy::Reject).unwrap();
+        assert!(!r.bucket_empty(BucketKind::Mailbox, A, 999).unwrap());
+        assert!(r.bucket_empty(BucketKind::Mailbox, A, 1_000).unwrap(), "expired at its expiry");
     }
 }
