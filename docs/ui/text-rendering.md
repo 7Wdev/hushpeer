@@ -85,7 +85,8 @@ Hebrew in them they came out wrong on every platform:
 `bidi_labels` lays out each part on its own, in an isolate of its own direction:
 
 - **A name** (person, chat, file) takes the direction of its first letter, like the box it was
-  written in, and never turns with the conversation. In a list it stays at the left, beside its
+  written in, or that of the direction mark in front of it, kept since round 17 when the box showed
+  the other one (`name_as_written`). It never turns with the conversation. In a list it stays at the left, beside its
   avatar, in either direction (`render_name`); cut short, its "…" is at its end, on the left of a
   right-to-left name.
 - **A label** is a sentence of the interface, in English, with names put in by `embed_name` and
@@ -103,14 +104,17 @@ supporting text) cut wrapped names in the middle, so `dialogs.rs` draws those li
 
 Short forms: `first_name` keeps names whole ("عبد الرحمن", "أبو عبد الله", "نور الدين",
 "Dr. Sara", not "عبد", "أبو", "نور", "Dr."), and `initials` takes letters only ("مايا (Work)" is
-"م", it was "م("), with two Arabic letters kept from joining into a word.
+"م", it was "م("), with two Arabic letters kept from joining into a word. A photo's or video's
+title is its file name without the extension (`clean_media_title`): a date in it keeps its hyphens,
+since "2024 05 12" as three numbers runs backwards in a right-to-left title.
 
 **Search** (`hushpeer_core::search_key`, chat list and messages) finds a word however it is
 spelled: with or without hamza, vowel points and tatweel, ة or ه, ى or ي, the Persian and Urdu
 letters, and digits of either script. 60 000 mixed messages take 5 to 9 ms (an Arabic or
 Hebrew word took about 26 ms before).
 
-To see all of it: `--preview-names=mixed`, with any `--preview-menu` or none. A run with either
+To see all of it: `--preview-names=mixed`, with any `--preview-menu` (`lightbox-photo` and
+`lightbox-video` for the full-screen viewer) or none. A run with either
 option writes nothing to disk (`HushpeerApp::keep_nothing`): the prototype files messages, pins
 and mutes by chat title, so a renamed chat would have lost them.
 

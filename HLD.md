@@ -379,7 +379,7 @@ Every item below is a typed message inside the ratchet (or the group sender-key 
 | Delivered receipt | Always sent. It is the end-to-end receipt the sender sees; carriers and mailboxes purge copies by the separate routing ack of §8.4, which the recipient device emits for each bundle it decrypts. |
 | Read receipt | On by default; a user can turn it off, and then also stops seeing others' read state. In groups, shown as a count with a per-member list. |
 | Typing indicator | Sent only when a live flow to the peer exists; never as a bundle. Follows the read-receipt setting. |
-| Disappearing messages | Off by default. Any party in a 1:1 chat, or an admin in a group, sets a timer from 1 hour to 4 weeks with a control message; the timer starts at read time on receivers and send time on the sender. Users can set a personal default for new chats. Best-effort in the same sense as delete. |
+| Disappearing messages | Off by default. Any party in a 1:1 chat, or an admin in a group, sets a timer from 1 hour to 4 weeks with a control message; the timer starts at read time on receivers and send time on the sender. The timer that a message was sent under decides, whatever the chat's timer is when it arrives or is read. Users can set a personal default for new chats. Best-effort in the same sense as delete. |
 | Link preview | **Built by the sending device** (owner decision). When the user enters a link, the sender's app fetches the page's title, description and one image, shows the preview in the composer where the user can remove it, and sends it inside the encrypted message: title and description as text, the image as a PRM L1 object (§11). Until PRM exists (M7) the image is omitted and only title and description are sent (M3). A device that receives a message MUST NOT make any network request because of its content; it renders only what the message carries. Fetch rules on the sender: HTTPS only; no cookies, no scripts, generic user agent; at most 1 MB and 5 s; the target and every redirect must resolve to a public address (never loopback, private or link-local), so a pasted link cannot pull local-network content into a message. On by default; a setting turns it off. The website sees the sender's IP address, as it would if the sender opened the link. |
 
 ---
@@ -398,7 +398,7 @@ trait Link: Send + Sync {
 }
 ```
 
-- **Node identity.** Each device uses a short-lived X25519 `node_key`, rotated every 15 minutes on radio links (together with the Bluetooth address) and every 24 hours on internet links. Link-level identity never reveals the account.
+- **Node identity.** Each device uses a short-lived X25519 `node_key`, rotated every 15 minutes on radio links (together with the Bluetooth address) and every 24 hours on internet links. Link-level identity never reveals the account. **One exception (the owners, 2026-12-22; M5a spec §2.2):** while a device link (§5.4) is under way, both devices keep their LAN identity until the link is over, however long that takes, and change it at once then: a change closes the link the session runs on, and the code names the old endpoint.
 - **HLink handshake** (non-QUIC links): a 3-message Noise-XX-shaped exchange with hybrid forward secrecy: `→ e, xwing_pk` / `← e, ee, xwing_ct, s, es` / `→ s, se`. Message 1 is 1248 B (three Bluetooth frames), paid once per link. A resumption ticket (PSK, valid 24 h) skips the KEM on reconnect.
 - **Node identity pair** (M3): the `node_key` is a pair, an X25519 key (HLink) and an Ed25519 key, generated and rotated together. Neither is ever linked to the account.
 - **QUIC links** use TLS 1.3 with the `X25519MLKEM768` hybrid group only (rustls + aws-lc-rs) and the node's Ed25519 key as an RFC 7250 raw public key on both ends. There is no certificate, no exporter signature and no SNI.
@@ -534,7 +534,7 @@ Epoch = 24 hours. Only holders of the relevant key (A's contacts; a group's memb
 
 The algorithms and their measurements are in `docs/ALGORITHMS.md` §1, §2 and §5; this is the summary.
 
-- After link setup each side sends an **interest filter**: a Bloom filter of 32 768 bits, 4 positions per tag, containing every tag it listens for: its own, those of contacts it serves as mailbox, its groups'. Positions are derived with a public salt that changes every hour, so filters can be combined across neighbours but cannot be compared across hours. It is sent as a compressed position list, about 390 B.
+- After link setup each side sends an **interest filter**: a Bloom filter of 32 768 bits, 4 positions per tag, containing every tag it listens for: its own, those of contacts it serves as mailbox, its groups'. Positions are derived with a public salt that changes every hour, so filters can be combined across neighbours but cannot be compared across hours. It is sent as a compressed position list, about 390 B. One with more than a quarter of its bits set counts as none, because it would match nearly every bundle.
 - Each node keeps a **heard sketch**: four Bloom filters, one per half hour, each the union of the interest filters of the devices it met in that half hour. A carrier uses a neighbour's sketch to ask "were you recently near a device that listens for tag T?" without either side learning who that device is. This is the steering signal that replaces cleartext encounter histories. Knowledge is first-hand only; sketches are never merged from neighbours.
 - For live paths, each node also tells its neighbours the union of its current neighbours' interest filters, which gives a **live horizon of 2 links**.
 - Limit: because the salt is public and hourly, a node that connects to the same device twice within one hour can recognise it by its filter, even though the device's link identity rotated in between.
@@ -758,7 +758,7 @@ T3: with independent carriers, coded delivery needs 1.03–1.06× the file size 
 | Malicious mesh relay or mailbox | Cannot read, forge or attribute bundles. Can drop them (countered by multi-copy and multiple mailboxes), can learn which neighbour accepts a given tag for one epoch, can track a tag it has seen for up to 4 days, and can recognise a device it connects to twice within one hour by its interest filter. A carrier can look up which relay serves a bundle's tags (not the recipient's own address). Can tell a ratchet message from a session-setup fragment or a content chunk, and a multi-bundle object's size to 370 B (M1; M2 revisits). |
 | Malicious internet relay / anchor | Sees its clients' IPs and opaque tags; one hop of a circuit. Guard + exit collusion links sender and recipient. |
 | DHT observer | Sees IPs publishing and fetching opaque rotating keys. Can enumerate relay IPs (public by design). Cannot enumerate users or the social graph without `addr_key`s. |
-| A contact | Can learn your IP when a direct flow is used (unless "hide my IP"), can see your presence and can address you; can be cut off by rotating `tag_key`/`addr_key`. |
+| A contact | Can learn your IP when a direct flow is used (unless "hide my IP"), can see your presence and can address you. Can register your address tags at your anchor, since it knows them (M4 §6.1): it then gets copies of the sealed bundles that reach you there, which it cannot open, and sees how many come and when; you still get all of them. Can be cut off by rotating `tag_key`/`addr_key`. |
 | Holder of a reusable invite link | Cannot learn the inviter's IP, show the inviter any content, or flood the *Known* lane. Can delay unknown requesters on that link while the inviter is offline, at a compute cost that grows with every genuine retry; ends on revocation. |
 | A contact who sends a link to a site they control | Learns nothing: a receiving device never makes a network request because of message content (§6.5). The receiver contacts the site only by choosing to open the link. |
 | Blocked account | Loses the ability to address, locate or call the user after key rotation. Still receives the user's messages in shared groups. Can return only as a new, unknown account through a fresh invite. |
@@ -868,7 +868,7 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `FILTER_BITS` / `FILTER_HASHES` | 32 768 / 4 | `FILTER_SALT_PERIOD` | 1 h |
 | `HEARD_BITS` (every link, unfolded; M2 G3) | 32 768 | `HEARD_BUCKET` / count / useful | 30 min / 4 / 2 |
 | `FOCUS_MARGIN` | 0 buckets | `REACH_SATURATION` | 50% fill |
-| `NODE_KEY_ROTATION` | 15 min radio and LAN, 24 h internet | `HLINK_TICKET_LIFETIME` | 24 h |
+| `NODE_KEY_ROTATION` | 15 min radio and LAN (the LAN one is held while a device link is under way, §7.1), 24 h internet | `HLINK_TICKET_LIFETIME` | 24 h |
 | `POSTAGE_BITS_MSG` / `_SYMBOL` | 22 / 16 | `RELAY_STORE_DEFAULT` | 200 MB |
 | `MAILBOXES_MAX` / per bundle | 5 / 3 | `MAILBOX_QUOTA_PER_OWNER` | 100 MB |
 | `MAILBOX_TOTAL_CAP` | 1 GB phone, 4 GB desktop, never above 10% of free disk | `ATTACHMENT_MAX` | 4 GB (images and video only) |

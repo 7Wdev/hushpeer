@@ -9,6 +9,7 @@ pub mod edit_units;
 #[cfg(test)]
 mod bidi_stress;
 pub mod bidi_learn;
+mod bidi_verbs;
 #[cfg(test)]
 mod intent_blind;
 #[cfg(test)]

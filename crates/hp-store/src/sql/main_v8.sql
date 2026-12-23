@@ -34,17 +34,39 @@ CREATE TABLE sync_mark (             -- §4.3 (in place, orch 7808670964, Q-S19)
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (to_device, key));
 CREATE TABLE manifest_publish_pending (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE link_setup_pending (id INTEGER PRIMARY KEY CHECK (id = 1),   -- §2.5 step 6 (in place, orch 2026-12-21): this device was
+  ver INTEGER NOT NULL DEFAULT 1);   -- linked and its session set-ups are not in the outbox yet; written with its account, cleared by their commit
 CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(slot)
   slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 0 AND 4),
   account_id BLOB NOT NULL CHECK (length(account_id) = 32),
   key_sealed BLOB NOT NULL, state INTEGER NOT NULL CHECK (state IN (1, 2)),   -- 1 asked, 2 active (a released key moves to mailbox_key_held)
-  asked_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
+  asked_ms INTEGER NOT NULL,
+  -- step 6d, in place (§4.3): 1: an own set had this key and a newer one dropped it; no own set gets
+  -- it again, and no op or ask carries it. Goes with the key.
+  dropped INTEGER NOT NULL DEFAULT 0 CHECK (dropped IN (0, 1)),
+  -- when another own device's op brought the row as it is; NULL: made here. That device publishes it.
+  op_ms INTEGER,
+  ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_key_held (      -- own mailbox keys kept after a release or a rotation (§5.2). row_key = u64(id)
   id INTEGER PRIMARY KEY, key_sealed BLOB NOT NULL,
   mode INTEGER NOT NULL CHECK (mode IN (1, 2)),   -- 1 listen (a released mailbox's key), 2 recognise only
   listen_until_epoch INTEGER,                     -- mode 1: last epoch in the interest filter
   hold_until_epoch INTEGER NOT NULL,              -- last epoch kept
   since_epoch INTEGER NOT NULL);                  -- when it took its mode; at a cap the oldest goes
+CREATE TABLE own_aks_lag (           -- own devices that have not shown yet that they hold the own set that stands
+  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),   -- (§4.3; orch, 7972913017). row_key = device_id
+  tag_key_sealed BLOB NOT NULL,      -- the tag key of the set it last confirmed: only AksUpdate (and the manifest a newer set needs) goes under it
+  manifest_version INTEGER NOT NULL, -- the own manifest that set names
+  sent_ms INTEGER,                   -- when the newest AksUpdate last went to it
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE own_rebuild (           -- own devices known to hold the own set that stands, with rows built under an older one
+  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),   -- (§4.3; orch, 7973979922): sent again, then the mark goes
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE own_again (             -- §4.3 (orch, 7976020374): what was dropped with its outbox rows and goes again, sealed anew
+  id INTEGER PRIMARY KEY,            -- in the order it was sent
+  to_device BLOB NOT NULL CHECK (length(to_device) = 16),
+  own_ref BLOB NOT NULL,             -- as in outbox: a reference, never content
+  until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1, UNIQUE (to_device, own_ref));
 CREATE TABLE mailbox_exclude (account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_duty (          -- owners this account serves. row_key = owner account_id
@@ -66,6 +88,10 @@ CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contact
   id INTEGER PRIMARY KEY CHECK (id = 1),   -- set in the rotation's transaction, cleared in the commit
   spk_id INTEGER,                          -- that writes the outbox rows; while set, the upkeep sends again
   aks_version INTEGER,
+  -- step 6d, in place: what the own set of that version still owes (NULL: nothing), made in the
+  -- rotation's transaction too: its AksUpdate op, the MailboxChoice ops of its new mailbox keys,
+  -- and the MailboxAsks with them (cleared in the commit that writes their outbox rows)
+  aks_op INTEGER, mailbox_ops INTEGER, mailbox_asks INTEGER,
   ver INTEGER NOT NULL DEFAULT 1);
 -- Step 6a (orch's ruling 1, 2026-12-16): sets rank by (manifest_version, aks_version). A contact's
 -- set that names a newer manifest than the contact holds waits for it, kept with the device that
@@ -118,22 +144,76 @@ CREATE TABLE forward_offer (         -- ids got from a contact after its ack, no
   received_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (new_device, account_id, message_id));
 CREATE TABLE forward_out (           -- a content object still to go: kind 1 a forward to an own device (rule A),
-  kind INTEGER NOT NULL CHECK (kind IN (1, 2)),   -- 2 a re-send to a contact's remaining device (rule B)
+                                     -- 2 an own message to a contact's device (a re-send of rule B, or one sent while
+                                     -- there was no session with it), 3 an own message to an own device, the same
+  kind INTEGER NOT NULL CHECK (kind IN (1, 2, 3)),
   to_account BLOB NOT NULL CHECK (length(to_account) = 32),
   to_device BLOB NOT NULL CHECK (length(to_device) = 16),
   conv_account BLOB NOT NULL CHECK (length(conv_account) = 32),   -- the contact whose conversation holds it
   message_id BLOB NOT NULL CHECK (length(message_id) = 8),
   until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (kind, to_account, to_device, message_id));
+CREATE TABLE identity_due (          -- a device that had no session when one of this account's identity objects was
+                                     -- sent: it gets the current one once there is a session, never the one of then
+  to_account BLOB NOT NULL CHECK (length(to_account) = 32),
+  to_device BLOB NOT NULL CHECK (length(to_device) = 16),
+  what INTEGER NOT NULL CHECK (what IN (7, 16, 17, 18)),   -- the content type: MANIFEST, PREKEY, ADDRESS_KEY_SET;
+                                     -- READ, own devices only: what was read here since `since_ms` (§4.1)
+  since_ms INTEGER NOT NULL DEFAULT 0,
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (to_account, to_device, what));
+CREATE TABLE pending_receipt (       -- a receipt whose message is not here yet (§4.1): kind 2 delivered and 3 read, from
+                                     -- the contact; 4 read on an own other device, at `at_ms`
+  conv_id BLOB NOT NULL CHECK (length(conv_id) = 16),
+  target BLOB NOT NULL CHECK (length(target) = 8),
+  kind INTEGER NOT NULL CHECK (kind IN (2, 3, 4)),
+  at_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (conv_id, target, kind));
 CREATE TABLE link_contact_device (   -- a new device: contact devices of the manifests it got with its link, dropped since
   account_id BLOB NOT NULL CHECK (length(account_id) = 32),
   device_id BLOB NOT NULL CHECK (length(device_id) = 16),
   until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
+-- A number of an outbox row is never given twice (in place; orch, 7977809607): the engine names a row
+-- by it in memory while its bundle is built, sent and stamped. Without AUTOINCREMENT the next row
+-- took the number of a deleted highest one, and with it the deleted row's late bundle. The table is
+-- as migrations 1 and 2 left it otherwise, with own_ref.
+CREATE TABLE outbox_v8 (
+  out_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+  envelope   BLOB NOT NULL CHECK (length(envelope) = 408),
+  to_account BLOB,
+  to_device  BLOB,
+  created_ms INTEGER NOT NULL,
+  bundle     BLOB CHECK (bundle IS NULL OR length(bundle) = 480),
+  bundle_id  BLOB,
+  ack_secret_sealed BLOB,
+  expiry_ms  INTEGER,
+  conv_id    BLOB,
+  message_id BLOB,
+  kind       INTEGER NOT NULL DEFAULT 0,   -- as in migration 2
+  tag0       BLOB,
+  own_ref    BLOB);   -- step 8: a row for an own other device: what its send carries (§4.3)
+INSERT INTO outbox_v8 (out_id, envelope, to_account, to_device, created_ms, bundle, bundle_id, ack_secret_sealed, expiry_ms, conv_id, message_id, kind, tag0)
+  SELECT out_id, envelope, to_account, to_device, created_ms, bundle, bundle_id, ack_secret_sealed, expiry_ms, conv_id, message_id, kind, tag0 FROM outbox ORDER BY out_id;
+DROP TABLE outbox;
+ALTER TABLE outbox_v8 RENAME TO outbox;
+CREATE INDEX outbox_bundle ON outbox (bundle_id);
 -- Rule B: a routing ack from a device of the conversation's account (a Delivered receipt counts too)
 ALTER TABLE message ADD COLUMN acked INTEGER NOT NULL DEFAULT 0;
 -- B8 (orch, 7804437732): an EDIT whose target this device does not hold is shown in its place, as a
 -- message; the target's id, until the target arrives or a delete of it from the same sender
 ALTER TABLE message ADD COLUMN stand_in_for BLOB CHECK (stand_in_for IS NULL OR length(stand_in_for) = 8);
+-- every message that arrives, or that a device link copies, looks for the edits shown in its place
+CREATE INDEX message_stand_in ON message (conv_id, stand_in_for) WHERE stand_in_for IS NOT NULL;
+-- the message an EDIT edits: when that message is deleted, expires or is edited again, the texts of
+-- its edits go with it (HLD §6.5). Filled for the edits already stored: their content object is
+-- ver, ctype 4, sent_ms (8), n parents (1), 8 n, payload length (2), then the target's id
+ALTER TABLE message ADD COLUMN edit_of BLOB CHECK (edit_of IS NULL OR length(edit_of) = 8);
+UPDATE message SET edit_of = substr(body, 14 + 8 * (instr(x'0001020304', substr(body, 11, 1)) - 1), 8)
+  WHERE substr(body, 1, 2) = x'0104' AND instr(x'0001020304', substr(body, 11, 1)) > 0
+    AND length(body) >= 13 + 8 * instr(x'0001020304', substr(body, 11, 1));
+-- the chat's timer when this store was linked or restored, for messages that no timer's message here covers
+-- (§4.1); set by the import alone, gone once the history copy has brought the timer's message
+ALTER TABLE conversation ADD COLUMN timer_base_s INTEGER;
+CREATE INDEX message_timer ON message (conv_id, graph_pos) WHERE content_type = 8;   -- the DISAPPEARING rows: which timer a message was sent under (§4.1)
+CREATE INDEX message_edit_of ON message (conv_id, edit_of) WHERE edit_of IS NOT NULL;
 -- §2.5 step 6 (orch, issue #1, 7808478619 and 7808579486): a completed setup held until its
 -- account's manifest lists the claimed device, so the hold survives a restart. At most
 -- SETUP_HOLD_MAX rows; each goes when it opens, after HISTORY_RESUME, or when its account or
@@ -142,4 +222,24 @@ ALTER TABLE message ADD COLUMN stand_in_for BLOB CHECK (stand_in_for IS NULL OR 
 CREATE TABLE held_setup (
   setup_id BLOB PRIMARY KEY CHECK (length(setup_id) = 16),
   setup_sealed BLOB NOT NULL, arrived_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);
+-- M1a §5.4 (in place; Stand-in 7949612496, orch 7949644726 and 7949743550): a peer's prekey record
+-- refused only because its account's manifest is not here yet, or does not list its device yet,
+-- kept as received and unchecked until a manifest that lists the device is stored; then checked
+-- in that manifest's transaction (stored as a `prekey` row, or deleted). The newest per (account,
+-- device) by created_at, at most MANIFEST_MAX_DEVICES per account; each goes after SPK_ROTATION,
+-- with its contact, on a block and when its device is revoked. record_sealed: the record's bytes,
+-- sealed under the device key. row_key = account_id ‖ device_id.
+CREATE TABLE prekey_waiting (
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32),
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  created_s INTEGER NOT NULL, record_sealed BLOB NOT NULL, received_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
+-- M1b §3.7 rule 2 (orch, issue #1, 7972740741): the days counted since the peer device sent its
+-- newest message in another session, at most one a day; NULL while no other session with that
+-- device got a newer one. The session is retired after SESSION_RETIRE_AFTER and deleted after
+-- SKIPPED_KEY_LIFETIME, in these days.
+ALTER TABLE session ADD COLUMN quiet_days INTEGER CHECK (quiet_days IS NULL OR quiet_days >= 0);
+CREATE TABLE session_day (           -- the tick that last counted a day on quiet_days, as forward_day
+  id INTEGER PRIMARY KEY CHECK (id = 1), last_ms INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);

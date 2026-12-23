@@ -57,7 +57,7 @@ Features (`Features`, each in [-1, 1], positive meaning right to left):
 | word ratio, run balance | log of the ratio of the two word counts; balance of the numbers of separate stretches (round 13) |
 | reporting frame | the words around a quotation, not those in it: quoted words count for nothing else either (round 14); without quotation marks, the direction of a sentence with a verb of saying before the other language ("قال لي we need to talk", `SAYING`) |
 | opening, each way | the message opens with two words of one language after greetings, calls and names (round 13) |
-| clause words | balance of the words that make a clause: pronouns, copulas, auxiliaries, negations, question words (`LTR_CLAUSE`, `RTL_CLAUSE`; round 14), and common verbs (round 15) |
+| clause words | balance of the words that make a clause: pronouns, copulas, auxiliaries, negations, question words (`LTR_CLAUSE`, `RTL_CLAUSE`; round 14), common verbs (round 15), and any Arabic, Hebrew or Persian verb with a common root, known by its form (`bidi_verbs.rs`; round 17) |
 | phrase ratio | the word ratio, with a stretch of Latin-script words that has no clause word counted as one: "Sara and Omar" or "my new phone" is one thing in the sentence (round 14) |
 | governed | where one language gives way to the other, the direction of the word in front when it is a grammatical word ("my صندوق", "في san francisco"): what is brought in from another language is a thing with a name, and the word it hangs on belongs to the sentence (round 15) |
 | first word of a quiet message, each way | the first word, when no word tells whose sentence it is: "افتح angry birds", "play فيروز" (round 15) |
@@ -67,6 +67,19 @@ Features (`Features`, each in [-1, 1], positive meaning right to left):
 What people say before they say something ("على فكرة", "by the way", "דרך אגב", "راستی") and
 greetings are set phrases (`OPENING_FORMULAS`): when at least two other words are left, the word
 counts are taken without them.
+
+**Verbs by their form** (`bidi_verbs::is_verb`, round 17). In a message that mixes languages the
+verb belongs to the language it is written in, but Arabic, Hebrew and Persian write who does it,
+when and to whom in the verb itself, so no list holds it: "سكرتهم" is سكر + ت + هم, "بتعقد" is
+بت + عقد, "ושכחנו" is ו + שכח + נו. The word is taken apart and looked up among about 650
+stems of common verbs. Many roots are nouns too ("شغلي": "my work" or "turn on"), so an ending or a
+beginning that nouns take as well is not enough. A test holds it to about 750 everyday nouns, names,
+numbers and adjectives, none of which it may take for a verb (the few that look like one are named in
+`OTHER_WORDS`).
+
+**Brackets** (round 17). While a message is being written, words in ( ) or [ ] count for nothing,
+as those of a quotation do: "Eitan (Hebrew: איתן הבר) is here" no longer turns over inside the
+bracket. A finished message still counts them: titles such as "Red (טיילור סוויפט)" read better so.
 
 A logistic model combines them (`MODEL`). Text with letters of only one direction never reaches
 the model; text with no letters takes the conversation prior; a paragraph that starts with a
@@ -95,6 +108,19 @@ model that had not learnt from it (one tenth left out at a time), as the compose
 | in the message's own language | 338 | 339 | 18 | 20 |
 | in no language | 335 | 337 | 20 | 38 |
 | in the other language | 331 | 326 | 28 | 43 |
+
+Round 17 counted the same thing on all text that may be studied (12 339 messages: the 344, 201 new
+ones and other people's), old and new model side by side. This is not a left-out measure: both
+models had learnt from the 344, and the new one from the 201 as well.
+
+| Chat | Turns not needed, round 16 | Round 17 | End in the right direction, round 16 | Round 17 |
+|---|---|---|---|---|
+| in the message's own language | 560 | 527 | 12 106 | 12 100 |
+| in no language | 703 | 608 | 12 065 | 12 060 |
+| in the other language | 744 | 619 | 12 012 | 12 022 |
+
+Nearly all of the gain is in the Wikipedia sentences, from the brackets (61 to 29, 141 to 44,
+156 to 49 turns); short requests stay where they were (477 to 476, 538 to 536, 550 to 538).
 
 Until round 15 the trainer took a conversation to be wrong about a message 15 times in 100, at
 half the strength the app gives it, so a chat in the other language outvoted clear sentences. It
@@ -146,10 +172,11 @@ learn on the device.
 |---|---|---|
 | 40 % word ratio (as in Closure's and Android's `estimateDirection`) | 15 238 (90.5 %) | 10 758 (91.2 %) |
 | Round 14, no conversation | 15 587 (92.6 %) | 11 013 (93.4 %) |
-| **Now, no conversation** | **16 296 (96.8 %)** | 11 486 (97.4 %) |
-| Now, in a chat of the message's language | 16 440 (97.7 %); round 14: 16 064 | 11 545 |
-| Now, in a chat of the other language | 16 139 (95.9 %); round 14: 14 904 | 11 354 |
-| Now, typed letter by letter | 16 414 (97.5 %); round 14: 16 010 | 11 533 |
+| Round 15, no conversation | 16 296 (96.8 %) | 11 486 (97.4 %) |
+| **Now (round 17), no conversation** | **16 301 (96.9 %)** | 11 481 (97.3 %) |
+| Now, in a chat of the message's language | 16 459 (97.8 %); round 15: 16 440; round 14: 16 064 | 11 545 |
+| Now, in a chat of the other language | 16 156 (96.0 %); round 15: 16 139; round 14: 14 904 | 11 366 |
+| Now, typed letter by letter | 16 411 (97.5 %); round 15: 16 414; round 14: 16 010 | 11 529 |
 
 The sealed text was scored once with each model. On the implementor's own messages:
 
@@ -159,20 +186,37 @@ The sealed text was scored once with each model. On the implementor's own messag
 | 40 % word ratio | 96 | 331 |
 | Round 13 | 88 | |
 | Round 14 | 97 | 340 |
-| Now | 95 | 341 |
+| Round 15 | 95 | 341 |
+| Now (round 17) | 95 | 541 of 545 (201 more messages) |
 
-So the new model is two messages behind on that small set and 709 ahead on the large one. No
+So round 15's model was two messages behind round 14's on that small set and 709 ahead on the large
+one; round 17's is level with it on both. No
 choice was made by either sealed score. The 341 flatters: some opening phrases were added after
 reading the studied messages that were wrong. Neither measure is a chat between people: requests
-to an assistant are short commands, Wikipedia is formal prose, and the 444 others were written by
+to an assistant are short commands, Wikipedia is formal prose, and the 645 others were written by
 the implementor.
+
+**What round 17 tried** (`ROUND_17` in `intent_blind.rs`). 201 new chat messages, with verbs in every
+person and tense, were labelled before any model read them: round 16's model read 194 right, the
+same with the verb forms and brackets 197. They have been learnt from since. A change had to help on *kinds* of text
+it had not learnt from (the 344 without learning from them, Wikipedia without Wikipedia, requests
+without requests, generated messages without those). The verb forms and brackets did, a little: 337 to
+338 of 344, 942 to 943 of 951, 10 423 to 10 435 of 10 843, 7 959 to 7 966 of 8 163. By that rule
+these were left out:
+
+- a table of learnt words and word parts: 288 studied mistakes became 186, but on unseen kinds it
+  gained 3 messages of the 344 and lost 5 of 951, 17 of 10 843 and 54 of 8 163: it had learnt the
+  vocabulary of voice assistants;
+- more verb forms in the lists of English, French, Spanish, German, Turkish and Urdu: 10 more
+  studied messages right, but 8 fewer on unseen kinds and one more of the 201 wrong;
+- taking no notice of a word of one or two letters until it grows: fewer turns, but later ones.
 
 ### 2. Learning on the device (`bidi_learn.rs`)
 
 The shared model is the same on every device, so a message reads the same everywhere. What the
 person types is laid out with their own adjustment of it (`Personal`), learnt on their device:
 
-- **Corrections.** Ctrl+Shift+D (⌘⇧D on macOS) turns what is being written to the other
+- **Corrections.** Ctrl+Shift+D (⌘⇧D on macOS), or the direction button (section 5), turns what is being written to the other
   direction, and pressed again returns to automatic. When such a message is sent, each paragraph
   is learnt until the model agrees with it (probability at least 0.75, at most 25 steps of rate
   0.4) and its typing states a little (rate 0.1).
@@ -216,11 +260,16 @@ At display time only (stored text never changes), each line gets Unicode isolate
 - in a right-to-left paragraph, numbers with separators, and runs of numbers separated by single
   spaces (phone numbers): LRI ... PDI;
 - embedded phrases of the other direction, from the first to the last word of a run without a
-  word of the paragraph's direction, with their inner spaces and punctuation; punctuation attached
-  to the phrase's last word stays with it when the sentence continues, and stays the sentence's
-  own at the paragraph end, unless the phrase is a sentence of its own (`is_own_sentence`, round
-  15: two words or more after the end of the sentence before it): "سلام! How was your trip?" keeps
-  its question mark after "trip" in a right-to-left line; brackets and Arabic/Hebrew punctuation always stay outside.
+  word of the paragraph's direction, with their inner spaces and punctuation;
+- **marks written after such a phrase** (`phrase_end`, round 17) are the line's, as in plain Unicode:
+  the comma of "אכלתי pizza, והלכתי" is on the far side of "pizza", where the line goes on, and a
+  closing quote or bracket is opposite the one that opened it. The phrase keeps only what is its own:
+  - the end of a sentence of its own (`is_own_sentence`: two words or more, after the end of a
+    sentence, after a colon, or at the start of a line that goes on): "سلام! How was your trip?";
+  - every mark before the closing quote or bracket when the phrase fills it: "How are you?" in quotes;
+  - a quote or bracket that opened inside it: "Service Platform (SDP)";
+  - the dot of an abbreviation ("p.m.", "Dr."), and the signs of "C++", "C#", "Disney+";
+  - in a left-to-right line, Arabic and Hebrew marks: "كيفك؟";
 
 - **words with an insertion of the other direction** (`framed_words`): a word (no spaces)
   whose first and last letters or digits share a direction, with letters of the other direction
@@ -236,7 +285,32 @@ At display time only (stored text never changes), each line gets Unicode isolate
   inside English), as the Unicode algorithm itself would join them; inside Arabic or Hebrew, a
   number right before an English word joins it as a quantity and its unit ("5 GB", "100 km",
   "3 iPhones"), which plain Unicode shows as "GB 5". Numbers in a run separated by single spaces
-  (phone numbers) are never split.
+  (phone numbers) are never split. A number joined to its word, by a hyphen or by nothing, is drawn
+  with it (`joined_number`, round 17: "ב-10:30" and "ل-20" inside English, "CO₂" inside Arabic), and
+  one with separators keeps its order inside a right-to-left phrase ("الفصل 3-5"). A time is not a
+  quantity: in "בשעה 10:30 Zoom" it stays beside "בשעה", but "10:30 PM" is one. An equation without
+  spaces and in Latin digits is one number ("2+2=4", which Unicode draws as "4=2+2").
+
+**Compared with plain Unicode** (round 17). Until round 17 marks after a phrase stayed with it
+whenever the line went on, which drew the comma before "pizza" and both quotes of "Hello" on one side,
+and moved the mark to the other side as soon as the next word was typed. No test looked for it; it
+was found by comparing 12 374 studied lines with what the Unicode algorithm alone does, and reading
+every kind of difference: 234 lines differed, now 151, of which 107 are "p.m." and other abbreviations
+and the rest quantities, formulas and names of catalogues. Typed letter by letter, 505 of 921 marks
+after a phrase changed sides once the line went on; now 235, of which 231 are marks inside the phrase
+("Hello, how are you", "p. m."), which only the next word can tell. A line costs the same (15 to 16 us). The checks of
+`bidi_stress.rs` now ask for all of this in 11 874 lines; round 16's code fails them 624 times. One of
+its checks asked for "10:30 AirPods" as a quantity; it now asks for the time beside its own word.
+
+**Typed in order, a line reads as when it arrives** (round 17,
+`a_line_typed_in_order_reads_as_the_finished_line`). Each of 2 229 lines is typed letter by letter at its
+end. In round 16's code 94 of them ended in another order than the finished line: a comma or full stop
+typed after "COVID-19" or "v2.0" was taken for the decimal mark of a number to come, and bound to the
+word for good. A mark now joins a number only when a digit follows it; 0 of 2 229 differ, in the box and
+in the message as it is received (`serialize`). Of the 12 374 studied lines 12 differ (24 before), all
+chemical formulas or catalogue numbers. The running app showed this, not the tests: the first version of
+the rule for "ב-10:30" was right for the finished line and drew "30:10" while it was typed, and "2+2=4"
+was right in the box and scrambled in the bubble.
 
 Checked with the `unicode-bidi` crate (the bidi engine of cosmic-text) on: the in-word insertion,
 the number insertion, versions, quantities, phone numbers, "iOS 18 beta", "hello 123 world" and
@@ -523,6 +597,19 @@ text slides under the box to keep the caret in view, Enter is the box's own. A b
 direction it began in while a letter of that direction is left (`bidi::field_directions`): a few
 words are not a sentence, and the message model turned a search over after its second word.
 
+**The direction button** (`direction_button`, round 17) does for a finger or a mouse what
+Ctrl+Shift+D does for the keyboard. It shows the direction the line is written in (¶ with an
+arrow), stands in the composer beside the emoji button (above it once the tools fold) and at the end
+of the dialog's name and description boxes, and is there only while a paragraph has letters of both
+directions or a direction was set by hand. A press turns the text over and fills the button; the
+next returns to automatic. The box keeps the focus, so a phone's keyboard stays up. The search
+boxes do not have it: what is searched for is the same in either direction.
+
+**A name keeps the direction its box shows** (`bidi_labels::name_as_written`, round 17), whether set
+by hand or kept from its first letter after a word was put in front: when that differs from what
+the finished name would get by itself, it is stored with a direction mark in front. Initials, first
+names, the handle made from a name and searches ignore the mark.
+
 **Direction flag**: in a line that mixes directions, a small flag on top of the caret points
 the way the next letter runs: that of the language being typed while writing on, else that of
 the text the caret belongs to.
@@ -571,8 +658,11 @@ message.
   speakers who mix languages would give a better estimate. Of other people's text about 1 message
   in 30 is still read the wrong way, and about 1 in 25 in a chat of the other language.
 - Of the studied messages, wrong when left out of the training: "je t'aime يا قلبي" (which can be
-  read either way), "George and Tony سكرتهم بتعقد", "my boss and my neighbour طلعوا قرايب": a
-  subject in English and what is said of it in Arabic, with no word the model knows.
+  read either way), "المدير بدو everything ready by Sunday", "صارلي ساعة waiting for the bus" and
+  "لو سمحت send me the location": a short beginning in Arabic and the rest in English.
+- Verb forms are known for common verbs of Arabic (standard and Levantine, Gulf and Egyptian
+  beginnings and endings), Hebrew and Persian; Urdu has a list of words only. A verb without an
+  ending or beginning of its own ("شغل") is taken for a noun.
 - A line that opens with words of one language and goes on in the other still turns once more than
   needed in about one message in thirty ("Dinner at مطعم البيت around 9?" turns at the Arabic
   name and back), more often in a chat of the other language.
@@ -586,11 +676,12 @@ message.
   without Hushpeer's pinning) show the default order there.
 - The grammar lists (`LTR_CONTINUING`, `RTL_CONTINUING`) cover English, the main Latin-script
   languages, Arabic, Persian and Hebrew.
+- A one-word exclamation gives its mark to the line ("Thanks! תודה" draws the "!" on the left of
+  "Thanks"), as plain Unicode does; abbreviations are a short list (`is_abbreviated`).
 - A number after an English name inside Arabic always joins the name ("John 3 مرات" shows
   "John 3"), as plain Unicode does; it cannot be told apart from "iPhone 15".
 - The opening formulas are a hand-made list (Arabic, Hebrew, Persian, Urdu, English and a few
   European greetings and openers); an unlisted one counts as ordinary words.
-- On touch devices there is no direction shortcut yet, so the person's model learns only from
-  sent messages there.
+- The direction button was tried on Linux with a mouse, not on a phone.
 - When the platform reports a keyboard layout change, the caret after trailing spaces follows
   the new typing direction. Unknown layouts fall back to the most recently typed letter.

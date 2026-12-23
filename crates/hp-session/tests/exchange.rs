@@ -131,7 +131,8 @@ impl Net {
         self.t += 1;
         let c = ContentObject { ctype: ctype::TEXT, sent_ms: self.t, parents, payload: text };
         let ev = self.devs[from].send_content(&to_acc, &c, self.t, &mut self.rngs[from]).unwrap();
-        let recips: Vec<usize> = (0..4).filter(|&j| j != from).collect();
+        // the shared chunks are the peer's: an own device gets its own, named (orch, 7975901764)
+        let recips: Vec<usize> = (0..4).filter(|&j| self.devs[j].account == to_acc).collect();
         self.queue(&ev, &recips);
     }
 }

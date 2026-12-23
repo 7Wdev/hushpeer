@@ -265,7 +265,7 @@ Close codes (QUIC application error codes):
   The other side dials only if no link from the lower side has arrived after `LINK_DIAL_BACKOFF` (3 s). This covers the asymmetric case where only one side's browse works (the spike's fallback).
 - **Duplicates.** If two connections between the same identity pair are nevertheless up, the one whose *client* has the lower instance string is kept. The other is closed with `DUPLICATE`.
 - **Reconnect.** After `Down` with any code other than `DUPLICATE`, `ROTATED` or `SHUTDOWN`, the manager re-dials the peer's last discovered address under the dial rule. Backoff: 1, 2, 4, 8, 16, 30 s, capped at 30 s, for as long as the instance is still announced.
-- **Rotation, every 15 min.**
+- **Rotation, every 15 min** (held while a device link is under way, then done at once: M5a §2.2).
   1. Create the new identity, endpoint and mDNS registration.
   2. For each live link, dial the peer's current address from the new endpoint. The dial rule does not apply: rotation dials always.
   3. When the new link is `Up`, close the old link with `ROTATED`.
@@ -344,17 +344,18 @@ loop:
   for input in inputs: step the relevant machine(s), collecting outputs
   ONE transaction on the main DB: session rows, graph rows, message states, reactions, outbox
       (new envelopes + bundle bytes built in the previous iteration), settings; then commit
-  ONE transaction on the relay DB: Persist outputs of the router
-  after both commits: release: send router frames to links; hand new outbox bundles to the router (Own);
-      emit API events
+  hand new outbox bundles to the router (Own); emit API events; pull the links' frames from the router
+  ONE transaction on the relay DB: Persist outputs of the router (M5a: with what is left of own bundles)
+  then send the frames to links
   post-commit work (no I/O on the engine task): postage minting for new envelopes on a blocking pool → its
       result returns as an EngineInput (BundlesBuilt)
 ```
 
 - **Receiving.** A burst of incoming bundles is processed in one iteration. Routing acks (`AckProduced`) reach the router only after the commit (M1b §11).
+- **The relay transaction comes before the frames** (M5a §5.3, 2026-12-23), also when an iteration had nothing to commit on the main DB, and at the tick. What a neighbour has seen of a bundle, a stop must not undo. If it fails, its frames wait for the next one, and no more are pulled meanwhile (`Engine::store_and_flush`).
 - **Crash recovery.**
   - Rows committed with `bundle IS NULL` are rebuilt at start. The new bundle has a new `bundle_id` and postage, but the same envelope, and receivers drop duplicates by envelope hash.
-  - Rows with a bundle are re-fed to the router as `Own`.
+  - Rows with a bundle are re-fed to the router as `Own`; since M5a as `OwnAgain`, with what `relay.db` kept of them once a stranger had them.
   - The relay DB is re-fed as `Restore`.
 
 ### 5.3 Sending and the outbox (V9)
@@ -392,7 +393,7 @@ The builder is one pure function, `hp_node::outbound::build(envelope, dest, now,
   - `Ack` / `FragmentAck` → router `AckProduced`.
   - Fragments of a contact request → `hp-identity::process_request` → `ContactRequest` event.
   - Invite bundle (to a joiner) → `open_link_bundle` → the joiner sends its request.
-- **Ephemeral.** A `Flow` frame on a link → `Device::deliver` → `Ephemeral` → a typing event. It is never routed.
+- **Ephemeral.** A `Flow` frame on a link → `Device::deliver_flow` (§6.7) → `Ephemeral` → a typing event. It is never routed.
 
 ### 5.6 Identity, tags and invites on the LAN
 
@@ -512,8 +513,8 @@ Objects larger than a single bundle use content chunks (M1b §6.6), as for long 
 | Text | `0x01` | `SendText` | shown; Delivered receipt queued | covered by the chat runs |
 | Reply | `0x02` | `SendText { reply_to }`: target id, excerpt of the first 64 B at a character boundary | rendered with the excerpt even if the target is absent | reply to an absent target renders its excerpt |
 | Reaction | `0x03` | `React { target, emoji, add }` | one per (account, emoji, target); the latest in graph order wins; `remove` clears it | add, re-add, remove, and concurrent add/remove from both sides converge |
-| Edit | `0x04` | `Edit { target, text }`; refused locally if the target is not ours or is older than 24 h, and `Invalid` for empty text (z1, 2026-12-16) | accepted iff same sender account and `edit.sent_ms − target.sent_ms ≤ 24 h`; body replaced, `edited = 1`, the old body not kept; **an edit before its target** is held in `pending_edit` (max 1 000 per conversation, 30 d) and applied when the target arrives | edit arriving before its target; edit after 24 h rejected; edit by the other account rejected; the old body is absent from the DB file |
-| Delete for everyone | `0x05` | `Delete { target }`; own messages only | accepted iff the deleter's account is the target's sender (admins: M5); the body is removed and `deleted = 1` (a marker); held like an edit if the target is missing; the UI's first-use notice belongs to the UI | **delete by a non-sender non-admin rejected**; delete before its target; the body is gone from the DB |
+| Edit | `0x04` | `Edit { target, text }`; refused locally if the target is not ours or is older than 24 h, and `Invalid` for empty text (z1, 2026-12-16) | accepted iff same sender account and `edit.sent_ms − target.sent_ms ≤ 24 h`; body replaced, `edited = 1`, the old body not kept, nor the text of an edit replaced by a later one or not accepted (M5a §4.5, 2026-12-22); **an edit before its target** is held in `pending_edit` (max 1 000 per conversation, 30 d) and applied when the target arrives | edit arriving before its target; edit after 24 h rejected; edit by the other account rejected; the old body is absent from the DB file |
+| Delete for everyone | `0x05` | `Delete { target }`; own messages only | accepted iff the deleter's account is the target's sender (admins: M5); the body is removed and `deleted = 1` (a marker), and the texts of the message's edits go with it, as they do when it expires (M5a §4.5, 2026-12-22); held like an edit if the target is missing; the UI's first-use notice belongs to the UI | **delete by a non-sender non-admin rejected**; delete before its target; the body is gone from the DB |
 | Forward | new `0x01` / `0x0B` | `Forward { message, to_conv }`: a new content object with the text (and preview), new `sent_ms`, the parents of the target conversation, no reference to the original | an ordinary new message | **shares no identifier**: neither the 8 B `message_id`, the content hash, the content-object bytes, any envelope byte string of 8 B or more, nor any bundle tag or `bundle_id` of the forward equals or contains one of the original's |
 | Delivered receipt | `0x06` | always: batched per conversation, at most 50 ids, sent `RECEIPT_BATCH` (1 s) after the first unacknowledged arrival | the sender's message goes to `delivered` | delivered state reaches the sender |
 | Read receipt | `0x07` | `MarkRead { conv, up_to }`, sent only if the own setting `read_receipts` is on (default on) | applied only if the own setting is on | **reciprocal**: with own receipts off, none are sent (the tap of the content sees none) and received ones are ignored (no `read` state appears) |
@@ -547,7 +548,14 @@ UI order is `Graph::order` (M1b §8); a held edit or delete changes nothing unti
 2. With no link, it drops the indicator.
 3. Otherwise `Device::send_ephemeral` makes one ratchet envelope per peer device whose tag matched, and each goes out as a `Flow` frame (body: the 408 B envelope plus zeros) on the matched link. The session commit happens in the same iteration, since the chain advances; there is no outbox row.
 
-The receiver handles `Flow` frames outside the router: `Device::deliver` → `Ephemeral` → `Typing` event.
+The receiver handles `Flow` frames outside the router: `Device::deliver_flow` → `Ephemeral` → `Typing` event.
+
+**What a `Flow` frame may do** (orch, issue #1, 7972946599). No postage and no token comes with one, and any node with a link can send it. Before, its envelope was delivered as a paid bundle's is, so a neighbour could fill the 64 fragment objects, the 1 000 held envelopes and the 1 000 held chunks for nothing, and keep the engine busy. Now nothing of a `Flow` frame is ever held for later:
+- A fragment (a setup, a contact request, an invite bundle) is never taken.
+- A ratchet envelope is taken only if a session opens it at once. One that no session opens leaves no trace, so the same envelope still arrives as a bundle.
+- A content chunk is taken only if a message that a session opened has named its content, and only if it opens under that message's key. So it does not matter what link it comes on, and a forged chunk can't spoil the content. The sender puts the message before its chunks.
+- *Limit (node-local):* a frame that no session opens costs a try with every session (3.4 µs each). Each link may bring 32 of them at once and 4 a second after that. The links that are not proven (bound to a contact's device, or to an own device) may bring 128 at once and 8 a second together, since a node can come back on a new link. Past that, a link's `Flow` frames are dropped unread until there is room again; the link and its bundles stay. An honest neighbour sends at most 14 in 5 s: typing in a chat with an account of 8 devices.
+- *Residual:* a neighbour that keeps using up the shared part hides typing from contacts whose links are not proven, as on a LAN. Nothing else is lost.
 
 The link observer sees an ordinary 1 252 B datagram.
 
@@ -854,7 +862,7 @@ Clarifications made while building. None changes a byte layout.
      - with (d) and (e): 6.0, 6.2, 5.9, 5.0, 6.7, 5.0, 7.3, 6.1, 5.9 and 7.0 s; 26–40 duplicates refused per run, no token refusals.
 5. **The node answers the router for every delivered bundle:** `AckProduced` with or without an ack secret when the envelope was consumed, `DecryptFailed` otherwise.
 6. **Pacing and minting.**
-   - Bundle frames are paced per link to the receiver's token bucket (`TOKEN_BURST`, `TOKEN_RATE_M`); control frames are not.
+   - Bundle frames are paced per link to the receiver's token bucket (`TOKEN_BURST`, `TOKEN_RATE_M`); control frames are not. Since 2026-12-22 the router itself hands out no more bundles than that bucket has room for (M4 "Tried and reverted", `m5_pull_paced`), so a bundle waits where it survives its link.
    - Postage (22 bits) is minted in one blocking task per bundle, about 0.1–0.4 s each.
    - Loopback first contact: about 7.5 s, against 152 s before.
 7. **Link-preview fetcher (§5.9, Q1, Q2).**
@@ -887,6 +895,7 @@ Clarifications made while building. None changes a byte layout.
 15. **Relay persistence (§5.2), built after checkpoint 2.**
     - `Router::persist_changes()`: the non-own held bundles diffed at commit against what was last persisted (a deviation from per-mutation `Output::Persist`; same information). Blob `0x01 ‖ copies ‖ from_internet ‖ stored_expiry_min (u32) ‖ bundle (480 B)`; buckets `Carried` and `Mailbox` (owner index, u64 BE).
     - `RelayStore::apply` (one transaction; over-quota puts are skipped and counted) and `items`; `Input::Restore` at start. Test `a_carried_bundle_survives_the_relays_restart`.
+    - M5a: `PersistChange::Own` (table `own`), `Router::persist_failed`, and the transaction before the frames (§5.2).
 16. **Crash points (§10.7).** Feature `crash-points`: `Config::crash = CrashAt::{MainCommit(n), BeforeRelayCommit(n), BeforeBuilt(n)}` stops the engine dead. `tests/crash.rs`: chain A–B–C, 20 cases. C holds exactly A's committed messages, once each, in order, in every case.
 17. **Setup pruning (benchmark finding).** `Device.setups` (each own setup message, about 2.8 KB, kept for re-sending) were never removed, so the `engine_state` rest grew per contact. `Device::prune_setups` keeps a setup only while its session is `Initiated`; it runs in `tick` and before each commit. With 50 established sessions the rest is 77 B, as for an empty device (`tests/state_size.rs`).
 18. **Link manager:** on a fresh mDNS `Resolved` for a peer whose dials failed, the redial backoff restarts (attempts 0, dial at once by the dial rule). Not on every announcement, which would keep postponing the higher instance's dial.

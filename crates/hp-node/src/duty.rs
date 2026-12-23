@@ -6,8 +6,9 @@
 //! `choice_due` says so; its `MailboxAsk`s and `MailboxRelease`s go to every device of each contact
 //! (the session layer sends a mailbox object to every device of the peer account). An answer goes
 //! to `on_answer`; an accepted key reaches the address key set by `account::mailbox_update_tick`,
-//! whose new set gets its `AksUpdate` op (kind 7). A rotation, a revocation or a restore makes new
-//! mailbox keys: their `AksUpdate`, a `MailboxChoice` op (kind 15) per asked slot, and the asks.
+//! whose new set gets its `AksUpdate` op (kind 7). A rotation or a revocation makes new mailbox
+//! keys: their `AksUpdate`, a `MailboxChoice` op (kind 15) per asked slot, and the asks. All of
+//! these are owed by marks in the store until they are made or sent (`account::SetOwed`).
 //! Contacts are seen (`record_seen`, at most once an hour each) when one of their devices answers or
 //! a link binds to it, and met (`record_met`) when that link is a LAN link (V8); the rings go to the
 //! own other devices once a day (`presence_ops`, kind 20, not stored).
@@ -19,7 +20,8 @@
 //! it takes nothing new and still hands over what it holds).
 //!
 //! **Sender side.** [`mailbox_tags`]: slots 1 to 3 of a bundle for an account with mailboxes hold
-//! mailbox tags of up to 3 of its mailboxes, of the build epoch and the next two.
+//! mailbox tags of up to 3 of its mailboxes, the first of each of build epoch + 3; never of a
+//! mailbox key that this account itself serves ([`not_served`]).
 //!
 //! Nothing here logs: account ids, keys and tags stay out of every trace.
 
@@ -32,11 +34,12 @@ use hp_identity::syncrepair::SyncHashKey;
 use hp_identity::syncstore::{self, OwnDevices};
 use hp_identity::{account, mailbox, Account};
 use hp_store::Store;
-use hp_wire::consts::{MAILBOX_CHOICE_EVERY, MAILBOX_FREE_DISK_EVERY};
+use hp_wire::consts::{MAILBOX_CHOICE_EVERY, MAILBOX_FREE_DISK_EVERY, TAG_LISTEN_EPOCHS};
 use hp_wire::session::ctype;
 use hp_wire::sync::{sync_kind, MailboxAnswer, MailboxAsk, MailboxRelease, SyncOp};
 use hp_wire::SecretKey32;
 use rand_core::CryptoRng;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 type Acc = [u8; 32];
@@ -181,8 +184,9 @@ impl Driver {
             out.choice(c);
         }
         // an accepted or released mailbox reaches the address key set (V6, batched)
-        if let Ok(Some(_)) = account::mailbox_update_tick(store, account, now, rng) {
-            own_set_op(store, account, hk, &own, now, rng);
+        // its `AksUpdate` op is owed by the set's mark (`Live::after_own_set`, in the same check)
+        let chooser = self.chooser(&own, now);
+        if let Ok(Some(_)) = account::mailbox_update(store, account, chooser, now, rng) {
             out.mailboxes = true;
         }
         // the presence rings, once a day, to the own other devices
@@ -196,26 +200,43 @@ impl Driver {
         out
     }
 
-    /// A new own address key set made here with new mailbox keys (a rotation, a revocation, a
-    /// restore): its `AksUpdate` op (kind 7), a `MailboxChoice` op (kind 15) for each slot asked
-    /// again, and the `MailboxAsk`s to the mailboxes.
-    pub fn after_set(&mut self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, asks: Vec<(Acc, MailboxAsk)>, now: u64, rng: &mut dyn CryptoRng) -> Out {
+    /// The `MailboxAsk`s that a set with new mailbox keys owes ([`account::SetOwed`]): one for each
+    /// mailbox asked or active now, with the key its row holds now. `None` when they cannot be read.
+    pub fn owed_asks(&self, store: &Store) -> Option<Out> {
         let mut out = Out::default();
-        if let Some(hk) = hk
-            && let Ok(own) = OwnDevices::load(store, account)
-        {
-            own_set_op(store, account, hk, &own, now, rng);
-            for (_, a) in &asks {
-                if let Ok(Some(body)) = syncstore::body_now(store, sync_kind::MAILBOX_CHOICE, &[a.slot]) {
-                    let _ = syncstore::make_op(store, hk, &own, body, now, rng);
-                }
-            }
-        }
-        out.mailboxes = !asks.is_empty();
-        for (acc, a) in &asks {
+        for (acc, a) in &account::mailbox_asks_now(store).ok()? {
             out.ask(*acc, a);
+            out.mailboxes = true;
         }
-        out
+        Some(out)
+    }
+
+    /// Makes the sync ops that an own set made here still owes ([`account::SetOwed`]): its
+    /// `AksUpdate` (kind 7), and with new mailbox keys a `MailboxChoice` (kind 15) for each slot
+    /// asked or active. Each is stored by its own transaction and waits for every own other device
+    /// from then on; a stop before the marks are cleared makes them again, saying the same. An op
+    /// that cannot be made now (no sync hash key yet) stays owed. Whether any was made.
+    pub fn owed_ops(&self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, now: u64, rng: &mut dyn CryptoRng) -> bool {
+        let Ok(owed) = account::set_owed(store) else { return false };
+        if owed.aks_op.is_none() && owed.mailbox_ops.is_none() {
+            return false;
+        }
+        let (Some(hk), Ok(own)) = (hk, OwnDevices::load(store, account)) else { return false };
+        let mut op = |store: &mut Store, kind: u8, key: &[u8]| -> bool {
+            syncstore::body_now(store, kind, key).ok().flatten().is_some_and(|body| syncstore::make_op(store, hk, &own, body, now, rng).is_ok())
+        };
+        let mut done = account::SetOwed::default();
+        if owed.aks_op.is_some() && op(store, sync_kind::AKS_UPDATE, &account.account_id) {
+            done.aks_op = owed.aks_op;
+        }
+        if owed.mailbox_ops.is_some()
+            && let Ok(slots) = account::mailbox_op_slots(store)
+            && slots.iter().all(|slot| op(store, sync_kind::MAILBOX_CHOICE, &[*slot]))
+        {
+            done.mailbox_ops = owed.mailbox_ops;
+        }
+        let _ = store.transaction(|tx, _| Ok(account::clear_owed(tx, &done)?));
+        done != account::SetOwed::default()
     }
 
     /// A mailbox object (`MailboxAsk`, `MailboxAnswer`, `MailboxRelease`) from contact `from`, sent
@@ -243,7 +264,7 @@ impl Driver {
             }
             ctype::MAILBOX_RELEASE => {
                 let Ok(r) = MailboxRelease::decode(payload) else { return out };
-                out.duties |= mailbox_store::on_release(store, hk, &own, from, &r, now, rng).unwrap_or(false);
+                out.duties |= mailbox_store::on_release(store, hk, &own, from, &r, sent_ms, now, rng).unwrap_or(false);
             }
             _ => {}
         }
@@ -276,26 +297,31 @@ impl Driver {
     }
 }
 
-/// The `AksUpdate` op (kind 7) for the own set that stands here, just made.
-fn own_set_op(store: &mut Store, account: &Account, hk: &SyncHashKey, own: &OwnDevices, now: u64, rng: &mut dyn CryptoRng) {
-    if let Ok(Some(body)) = syncstore::body_now(store, sync_kind::AKS_UPDATE, &account.account_id) {
-        let _ = syncstore::make_op(store, hk, own, body, now, rng);
-    }
+/// Whether this account serves `owner`, or still holds what it stored for it (a released duty): a
+/// new address key set or manifest of such an owner changes the router's duty for it (§5.4).
+pub(crate) fn serves(store: &Store, owner: &Acc) -> bool {
+    mailbox_store::duty_row(store.conn(), store.sealer(), owner).ok().flatten().is_some()
 }
 
 /// The router's duties (orch Q-6d-5: always the whole set): every served owner, serving or
-/// released, with its bucket's quota, its current tag key and the devices of its manifest. An
-/// owner whose address key set is not known here is left out (it cannot be handed over to).
+/// released, with its bucket's quota, its current tag key and the devices of its manifest, and the
+/// tag key of its previous set while that is stored (the newest two are, M1a §8.3): only to hand
+/// over what its bucket holds under it. An owner whose address key set is not known here is left
+/// out (it cannot be handed over to).
 pub(crate) fn router_duties(store: &Store) -> Vec<hp_route::MailboxDuty> {
     let Ok(duties) = mailbox_store::duties(store) else { return Vec::new() };
     let mut out = Vec::with_capacity(duties.len());
     for d in duties {
-        let Ok(Some(set)) = account::current_aks(store, &d.owner) else { continue };
+        let Ok(sets) = account::usable_aks(store, &d.owner, 2) else { continue };
+        let Some((set, older)) = sets.split_first() else { continue };
+        // a mailbox update keeps the tag key (V6)
+        let prev = older.iter().filter(|s| !bool::from(s.tag_key.expose_secret()[..].ct_eq(&set.tag_key.expose_secret()[..])));
         let devices = account::load_manifest(store, &d.owner).ok().flatten().map(|(m, _)| m.devices.iter().map(|x| x.device_id).collect()).unwrap_or_default();
         out.push(hp_route::MailboxDuty {
             owner: d.owner,
             quota: d.quota,
             owner_tag_key: SecretBytes::from_array(*set.tag_key.expose_secret()),
+            prev_tag_keys: prev.map(|s| SecretBytes::from_array(*s.tag_key.expose_secret())).collect(),
             mbox_key: SecretBytes::from_array(*d.key.expose_secret()),
             owner_devices: devices,
             serving: d.serving,
@@ -304,11 +330,34 @@ pub(crate) fn router_duties(store: &Store) -> Vec<hp_route::MailboxDuty> {
     out
 }
 
+/// The mailbox keys of a recipient's set that an own bundle may carry tags of (M5a §5.3, orch's
+/// condition): `keys` less every key this account serves an owner under. This device's interest
+/// filter lists those owners' mailbox tags, so whoever holds one of its own bundles under such a tag
+/// (the owner's devices apart) could tell that this device wrote it.
+///
+/// Every duty row counts, whoever its owner is: a contact may give this mailbox the key of another
+/// one as its own. So does a released duty, and one whose quota holds nothing. The filter no longer
+/// lists them, but a neighbour may have kept a filter that did, an own other device may still list
+/// them, and no copy is lost: this account takes nothing more under such a key. Duties that cannot be read
+/// leave no key at all. The keys are compared in constant time.
+pub(crate) fn not_served(store: &Store, keys: Vec<SecretKey32>) -> Vec<SecretKey32> {
+    if keys.is_empty() {
+        return keys;
+    }
+    let Ok(duties) = mailbox_store::duties(store) else { return Vec::new() };
+    let served = |k: &SecretKey32| bool::from(duties.iter().fold(subtle::Choice::from(0), |hit, d| hit | d.key.expose_secret()[..].ct_eq(&k.expose_secret()[..])));
+    keys.into_iter().filter(|k| !served(k)).collect()
+}
+
 /// M5a §5.3 (HLD §8.4, D5): the mailbox tags for slots 1 to 3 of a bundle built now for an account
-/// whose current set has the mailbox keys `keys`: up to 3 of its mailboxes, drawn per bundle, the
-/// first under the build epoch's tag and the next under the next two epochs' (a mailbox listens
-/// for the current epoch and the next 3, and accepts back to `MAILBOX_HOLD_EPOCHS`). With fewer
-/// than 3 mailboxes, they take the slots again in turn. Empty when it has none.
+/// whose current set has the mailbox keys `keys`: up to 3 of its mailboxes, drawn per bundle. The
+/// first tag of each is of build epoch + 3, the last day that a mailbox lists now (it lists the
+/// current epoch and the next 3, and accepts back to `MAILBOX_HOLD_EPOCHS`): so each of them can
+/// be found on the build day and the 3 days after it, and the tag is recognisable for no more than
+/// the 4 days of HLD §14 (Q-6d-1, variant C). With fewer than 3 mailboxes, they take the spare
+/// slots again in turn, under build epoch + 2 and then + 1: no two slots are ever equal, which
+/// would show anyone who carries the bundle how many mailboxes its recipient has. Empty when it
+/// has none.
 pub(crate) fn mailbox_tags(keys: &[SecretKey32], now: u64, rng: &mut dyn CryptoRng) -> Vec<[u8; 8]> {
     if keys.is_empty() {
         return Vec::new();
@@ -320,12 +369,12 @@ pub(crate) fn mailbox_tags(keys: &[SecretKey32], now: u64, rng: &mut dyn CryptoR
         let j = i + (rng.next_u64() % (idx.len() - i) as u64) as usize;
         idx.swap(i, j);
     }
-    let e = crate::outbound::epoch_of(now);
+    let last = crate::outbound::epoch_of(now) + u64::from(TAG_LISTEN_EPOCHS) - 1;
     (0..3u64)
         .filter_map(|k| {
             let i = *idx.get(k as usize % n)?;
             let key = keys.get(i)?;
-            Some(tag(&SecretBytes::from_array(*key.expose_secret()), TagKind::Mailbox, e + k))
+            Some(tag(&SecretBytes::from_array(*key.expose_secret()), TagKind::Mailbox, last - k / n as u64))
         })
         .collect()
 }
@@ -346,27 +395,38 @@ mod tests {
         tag(&SecretBytes::from_array([i + 1; 32]), TagKind::Mailbox, epoch)
     }
 
-    /// §5.3: three distinct mailboxes when there are 5, under the build epoch and the next two.
-    #[test]
-    fn three_of_five_mailboxes_under_this_epoch_and_the_next_two() {
-        let mut rng = TestRng::seeded(1);
-        let e = T0 / DAY;
-        let mut picked = std::collections::BTreeSet::new();
-        for _ in 0..50 {
-            let t = mailbox_tags(&keys(5), T0, &mut rng);
-            assert_eq!(t.len(), 3);
-            let who: Vec<u8> = t.iter().enumerate().map(|(k, x)| (0..5).find(|i| mtag(*i, e + k as u64) == *x).expect("a mailbox tag of epoch e + k")).collect();
-            assert!(who[0] != who[1] && who[1] != who[2] && who[0] != who[2], "distinct: {who:?}");
-            picked.extend(who);
-        }
-        assert_eq!(picked.len(), 5, "every mailbox is drawn over 50 bundles");
+    /// Which mailbox and which epoch each slot's tag is of (0 to 5 days after the build).
+    fn slots(n: u8, seed: u64) -> Vec<(u8, u64)> {
+        let t = mailbox_tags(&keys(n), T0, &mut TestRng::seeded(seed));
+        assert_eq!(t.len(), 3, "{n} mailboxes fill the three slots");
+        assert!(t[0] != t[1] && t[1] != t[2] && t[0] != t[2], "{n} mailboxes: no two slots are equal");
+        t.iter().map(|x| (0..n).flat_map(|i| (0..6).map(move |d| (i, d))).find(|(i, d)| mtag(*i, T0 / DAY + d) == *x).expect("a mailbox tag")).collect()
     }
 
+    /// §5.3 (Q-6d-1, variant C): the first tag of each mailbox is of build epoch + 3, the last day
+    /// that a mailbox lists; spare slots repeat them under build epoch + 2, then + 1.
     #[test]
-    fn one_mailbox_takes_every_slot_and_none_takes_none() {
-        let mut rng = TestRng::seeded(2);
-        let e = T0 / DAY;
-        assert_eq!(mailbox_tags(&keys(1), T0, &mut rng), vec![mtag(0, e), mtag(0, e + 1), mtag(0, e + 2)]);
-        assert!(mailbox_tags(&[], T0, &mut rng).is_empty());
+    fn each_mailboxs_first_tag_is_of_the_last_day_it_lists() {
+        for (n, days) in [(1, [3, 2, 1]), (2, [3, 3, 2]), (3, [3, 3, 3]), (5, [3, 3, 3])] {
+            let mut picked = std::collections::BTreeSet::new();
+            for seed in 0..50 {
+                let s = slots(n, seed);
+                assert_eq!(s.iter().map(|x| x.1).collect::<Vec<_>>(), days, "{n} mailboxes");
+                let who: std::collections::BTreeSet<u8> = s.iter().map(|x| x.0).collect();
+                assert_eq!(who.len(), usize::from(n.min(3)), "{n} mailboxes: as many as there are slots for");
+                picked.extend(who);
+            }
+            assert_eq!(picked.len(), usize::from(n), "every mailbox is drawn over 50 bundles");
+        }
+        assert!(mailbox_tags(&[], T0, &mut TestRng::seeded(2)).is_empty(), "none has none");
+    }
+
+    /// §5.3: with a right clock, every tag is one that a mailbox lists on the day of the build,
+    /// the last days of `TAG_LISTEN_EPOCHS`.
+    #[test]
+    fn every_tag_is_listed_on_the_day_of_the_build() {
+        for n in 1..=5 {
+            assert!(slots(n, 7).iter().all(|(_, d)| *d < u64::from(TAG_LISTEN_EPOCHS)));
+        }
     }
 }

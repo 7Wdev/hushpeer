@@ -41,6 +41,7 @@ use hp_wire::{Manifest, SecretKey32};
 use rand_core::CryptoRng;
 
 use crate::account::{self, arr, current_aks, txn, Account};
+use crate::aks_lag;
 use crate::error::{IdentityError, Result};
 use crate::mailbox_store::{self, MailboxNews};
 use crate::names::{normalize_name, skeleton};
@@ -268,6 +269,29 @@ pub struct Applied {
     pub stored: bool,
     /// What a mailbox op changed (kinds 15, 17), for the node.
     pub mailbox: MailboxNews,
+    pub(crate) aks: AksHeard,
+}
+
+/// What an own device's `AksUpdate` shows of that device (`aks_lag`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) enum AksHeard {
+    /// No `AksUpdate`, or one with another set than the one that stands here after it.
+    #[default]
+    Nothing,
+    /// It holds the set that stands here (`caught_up`: it was behind until now).
+    Same { caught_up: bool },
+    /// It sent a set that will stand here once the own manifest it names arrives.
+    Waiting,
+}
+
+/// Whether an own set stored here waits for the own manifest it names (step 6a): the set that
+/// stands is an older one until then.
+pub fn aks_waits(conn: &Connection, own: &[u8; ACCOUNT_ID_LEN]) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM address_key_set WHERE account_id = ?1 AND from_device IS NULL AND manifest_version > (SELECT version FROM manifest WHERE account_id = ?1))",
+        [&own[..]],
+        |r| r.get(0),
+    )?)
 }
 
 /// A guarding removal's id, and the `sync_gone` row's `(kind, id)` if that is it.
@@ -325,7 +349,11 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], news: &mu
             if was {
                 return Ok(None);
             }
+            // every session, and a join under way with all it has: nothing is taken from a blocked
+            // account and nothing goes to it
+            tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account[..]])?;
             drop_contact_state(tx, account)?;
+            crate::account::end_join(tx, account)?;
             Ok(Some(Effect::Blocked(*account)))
         }
         None if was && !st.blocks.is_empty() => {
@@ -336,18 +364,23 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], news: &mu
     }
 }
 
-/// The rows `account::block` deletes (its stored manifest stays, as there).
+/// The rows `account::block` deletes but the sessions, which the caller does (its stored manifest
+/// stays, as there).
 fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<()> {
-    for t in ["DELETE FROM session WHERE peer_account_id = ?1", "DELETE FROM prekey WHERE account_id = ?1", "DELETE FROM request WHERE requester_id = ?1"] {
+    for t in ["DELETE FROM prekey WHERE account_id = ?1", "DELETE FROM request WHERE requester_id = ?1"] {
         tx.execute(t, [&account[..]])?;
     }
     for t in ["DELETE FROM address_key_set WHERE account_id = ?1", "DELETE FROM contact WHERE account_id = ?1"] {
         tx.execute(t, [&account[..]])?;
     }
+    // nor are its prekey records still waiting for its manifest kept (M1a §5.4)
+    crate::account::drop_waiting_prekeys(tx, &account[..])?;
     // a removed or blocked account is no mailbox (§5.2)
     tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account[..]])?;
     // nor forwarded, offered or re-sent to (§4.5, B9)
     crate::account::drop_forwards(tx, account)?;
+    // and the finished join by its invite: only a new one lets it be a contact again (§2.5)
+    crate::account::drop_finished_join(tx, account)?;
     Ok(())
 }
 
@@ -371,8 +404,8 @@ fn aks_wins_here(tx: &Transaction<'_>, sealer: &ColumnSealer, own: &OwnDevices, 
 }
 
 /// The body's effect on the tables, once its `sync_lww` row is stored. `sealing` seals the key
-/// that a `MailboxChoice` or a `MailboxDuty` carries.
-fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: &mut Sealing<'_>, news: &mut MailboxNews, now_ms: u64) -> Result<Option<Effect>> {
+/// that a `MailboxChoice` or a `MailboxDuty` carries; `by_peer`: another own device made the op.
+fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: bool, sealing: &mut Sealing<'_>, news: &mut MailboxNews, now_ms: u64) -> Result<Option<Effect>> {
     Ok(match body {
         SyncBody::ContactUpdate { account_id, nickname, verified } => {
             let nick = (!nickname.0.is_empty()).then(|| normalize_name(&nickname.0));
@@ -383,7 +416,16 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
             (n > 0).then_some(Effect::ContactChanged(*account_id))
         }
         SyncBody::ContactRemoved { account_id } => {
+            // a removed mailbox is a released one: its key is held, so the next own set drops it
+            let slot: Option<u8> = tx.query_row("SELECT slot FROM mailbox_own WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
+            if let Some(slot) = slot {
+                account::release_slot(tx, sealing.sealer, &mut *sealing.rng, slot, crate::aks::tag_epoch(now_ms))?;
+                news.mailboxes_changed = true;
+            }
+            crate::account::drop_contact_sessions(tx, account_id)?;
             drop_contact_state(tx, account_id)?;
+            // nor is a removed contact served (§5.6); `receive` deletes its bucket after the commit
+            news.duties_changed |= mailbox_store::end_duty(tx, account_id)?;
             Some(Effect::ContactRemoved(*account_id))
         }
         SyncBody::Block { account_id, .. } | SyncBody::Unblock { account_id, .. } => refresh_block(tx, account_id, news)?,
@@ -396,7 +438,7 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
             Some(Effect::Other)
         }
         SyncBody::MailboxChoice(m) => {
-            *news = mailbox_store::apply_choice(tx, sealing, m, now_ms)?;
+            *news = mailbox_store::apply_choice(tx, sealing, m, by_peer, now_ms)?;
             Some(if news.mailboxes_changed { Effect::MailboxesChanged } else { Effect::Other })
         }
         SyncBody::MailboxDuty(d) => {
@@ -551,10 +593,35 @@ fn apply_op_in(
             return Ok(out);
         }
         // one made here stands: it was just made, above every pair stored (as in `syncsm`)
-        if session.is_some() && !aks_wins_here(tx, sealer, own, s, &op.id.device_id)? {
+        let cur = if session.is_some() { account::current_aks_tx(tx, sealer, &own.account)? } else { None };
+        if let Some(peer) = session
+            && !aks_wins_here(tx, sealer, own, s, &op.id.device_id)?
+        {
+            account::hold_lost_set_tx(tx, sealer, rng, &own.account, s, now_ms)?;
+            // what the sender knows (`aks_lag`): this very set, or one that gives way to it
+            let holds = match &cur {
+                Some(c) => bool::from(subtle::ConstantTimeEq::ct_eq(&c.encode()?[..], &s.set.encode()?[..])),
+                None => false,
+            };
+            if holds {
+                out.aks = AksHeard::Same { caught_up: aks_lag::confirmed(tx, &peer)? };
+            } else {
+                aks_lag::knows(tx, sealer, rng, &peer, &s.set)?;
+            }
             return Ok(out);
         }
         let changed = session.is_some() && account::put_own_set_tx(tx, sealer, rng, &own.account, s, now_ms)?;
+        if let (Some(peer), Some(c)) = (session, &cur) {
+            // the sender holds the set that stands now; the others may know only the one before
+            let caught_up = aks_lag::confirmed(tx, &peer)?;
+            if changed {
+                let rest: Vec<Dev> = own.others().into_iter().filter(|d| *d != peer).collect();
+                aks_lag::replaced(tx, sealer, rng, &rest, c, &s.set)?;
+                aks_lag::moved(tx, &peer, c, &s.set)?;
+            }
+            // after a revocation the set stands only once the manifest it names is here
+            out.aks = if aks_waits(tx, &own.account)? { AksHeard::Waiting } else { AksHeard::Same { caught_up } };
+        }
         tx.execute(
             "INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (?1, ?2, ?3, ?4) \
              ON CONFLICT (kind, key) DO UPDATE SET counter = excluded.counter, device_id = excluded.device_id, tombstone_until_ms = NULL, undoes = NULL",
@@ -608,7 +675,7 @@ fn apply_op_in(
             }
         }
     }
-    out.effect = apply_body(tx, own, &op.body, &mut Sealing { sealer, rng }, &mut out.mailbox, now_ms)?;
+    out.effect = apply_body(tx, own, &op.body, op.id.device_id != own.device, &mut Sealing { sealer, rng }, &mut out.mailbox, now_ms)?;
     for slot in std::mem::take(&mut out.mailbox.reassert) {
         remake(tx, own, sync_kind::MAILBOX_CHOICE, &[slot])?;
     }
@@ -787,8 +854,8 @@ pub fn rebuild(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
 /// The body of an op of step 6d's kinds, built from the state at `key` now (§4.2, §4.4): for
 /// [`make_op`] when that state changes here, and for re-sending. `None` when the state is gone.
 /// - `AksUpdate` (key: the own `account_id`): the own set that stands, with its `beacon_seed`.
-/// - `MailboxChoice` (key: the slot): the `mailbox_own` row (`listen_until_epoch` 0); a slot with
-///   no row is the released row: state 3, the account, the key, `asked_ms` and
+/// - `MailboxChoice` (key: the slot): the `mailbox_own` row (`listen_until_epoch` 0), `None` while
+///   its key is one that a newer own set dropped; a slot with no row is the released row: state 3, the account, the key, `asked_ms` and
 ///   `listen_until_epoch` all zeros (§4.4, "A released mailbox").
 /// - `MailboxDuty` (key: the owner): the `mailbox_duty` row.
 pub fn body_now(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncBody>> {
@@ -801,6 +868,11 @@ pub fn body_now(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncBody>>
         }
         sync_kind::MAILBOX_CHOICE => {
             let [slot] = *key else { return Err(IdentityError::Corrupt("sync key")) };
+            // a key that a newer own set dropped leaves no more (§4.3): the slot's next key has a
+            // newer op
+            if account::mailbox_dropped(conn, slot)? {
+                return Ok(None);
+            }
             Some(SyncBody::MailboxChoice(mailbox_store::choice_row(conn, sealer, slot)?))
         }
         sync_kind::MAILBOX_DUTY => mailbox_store::duty_row(conn, sealer, &arr(key, "sync key")?)?.map(SyncBody::MailboxDuty),
@@ -973,10 +1045,35 @@ fn header(store: &Store, own: &OwnDevices, body: SyncBody) -> Result<Option<Sync
     Ok(repair_op_id(&clock(store.conn())?, own.device).map(|id| SyncOp { id, body }))
 }
 
+/// The `AksUpdate` to send to an own device that is behind (`aks_lag`): the own set that stands,
+/// with the id of its op, and the version of the manifest it names. `None` while a newer set waits
+/// here for its manifest: a revocation made it, and the devices listed here may still count the
+/// revoked one, which must never get the new keys.
+pub fn aks_op(store: &Store, account: &Account) -> Result<Option<(SyncOp, u64)>> {
+    let own = account.account_id;
+    if aks_waits(store.conn(), &own)? {
+        return Ok(None);
+    }
+    let Some(op) = rebuild(store, sync_kind::AKS_UPDATE, &own)? else { return Ok(None) };
+    let mv = match &op.body {
+        SyncBody::AksUpdate(s) => s.set.manifest_version,
+        _ => return Err(IdentityError::Corrupt("sync op: not an own set")),
+    };
+    Ok(Some((op, mv)))
+}
+
 /// Q-S11: a side that sees kind 7 differ re-sends its own set once in that round: the stored
 /// `AksUpdate`, with its id and the set that stands (Q-S15).
-fn resend_aks(store: &Store, own: &OwnDevices, mem: &mut RepairMemory, peer: Dev) -> Result<Vec<SyncOp>> {
-    if lww_id(store.conn(), sync_kind::AKS_UPDATE, &own.account)?.is_none() || !mem.aks_once(peer) {
+/// `pair`: the two digests, when a digest showed it ([`RepairMemory::aks_differs`]).
+fn resend_aks(store: &Store, own: &OwnDevices, mem: &mut RepairMemory, peer: Dev, pair: Option<([u8; 16], [u8; 16])>) -> Result<Vec<SyncOp>> {
+    if lww_id(store.conn(), sync_kind::AKS_UPDATE, &own.account)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let go = match pair {
+        Some((a, b)) => mem.aks_differs(peer, a, b),
+        None => mem.aks_once(peer),
+    };
+    if !go {
         return Ok(Vec::new());
     }
     Ok(rebuild(store, sync_kind::AKS_UPDATE, &own.account)?.into_iter().collect())
@@ -1004,7 +1101,7 @@ fn compare_list(store: &Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut Rep
     let mut out = Vec::new();
     for e in &c.resend {
         match src.get(&e.to_bytes()) {
-            Some(Some(_)) if kind == sync_kind::AKS_UPDATE => out.extend(resend_aks(store, own, mem, peer)?),
+            Some(Some(_)) if kind == sync_kind::AKS_UPDATE => out.extend(resend_aks(store, own, mem, peer, None)?),
             Some(Some(key)) => out.extend(rebuild(store, kind, key)?),
             // a sync_gone entry keeps no key: skipped (the send-back covers it)
             _ => {}
@@ -1027,6 +1124,12 @@ pub struct Answer {
     pub effects: Vec<Effect>,
     /// What a mailbox op changed (kinds 15, 17), for the node.
     pub mailbox: MailboxNews,
+    /// It sent the own address key set that stands here now, or will once its manifest is here
+    /// ([`aks_waits`]): then it wants to be shown that this device holds it, by a digest
+    /// (`aks_lag`; orch, 7972913017).
+    pub confirm: bool,
+    /// It was behind the own set and is not any more: what waited for it can go.
+    pub caught_up: bool,
 }
 
 /// A `SYNC` payload from own device `peer` (the session's device): an op of kinds 1 to 20 is
@@ -1043,11 +1146,13 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
         ans.send.extend(a.send_back);
         ans.effects.extend(a.effect);
         ans.mailbox = a.mailbox;
-        if let Some(Effect::Blocked(acc)) = a.effect {
+        ans.confirm = a.aks != AksHeard::Nothing;
+        ans.caught_up = matches!(a.aks, AksHeard::Same { caught_up: true });
+        if let Some(Effect::Blocked(acc) | Effect::ContactRemoved(acc)) = a.effect {
             store.relay().drop_bucket(BucketKind::Mailbox, &acc)?;
         }
         // a superseded or lost own set, a released mailbox key moved: sealed keys were deleted
-        if matches!(a.effect, Some(Effect::Blocked(_) | Effect::ContactRemoved(_) | Effect::AksChanged | Effect::MailboxesChanged)) {
+        if ans.caught_up || matches!(a.effect, Some(Effect::Blocked(_) | Effect::ContactRemoved(_) | Effect::AksChanged | Effect::MailboxesChanged)) {
             store.note_key_deletion();
         }
         return Ok(ans);
@@ -1070,6 +1175,14 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
         SyncBody::SyncDigest(theirs) => {
             mem.digest_received(peer);
             let mine = digest(store, hk, &own.account)?;
+            // the peer holds the own set that stands here: no old key is needed for it any more
+            if mine.get(sync_kind::AKS_UPDATE) == theirs.get(sync_kind::AKS_UPDATE)
+                && lww_id(store.conn(), sync_kind::AKS_UPDATE, &own.account)?.is_some()
+                && txn(store, |tx, _| aks_lag::confirmed(tx, &peer))?
+            {
+                ans.caught_up = true;
+                store.note_key_deletion();
+            }
             // Q-S19: the peer holds every Unblock row this device holds
             if mine.get(sync_kind::UNBLOCK).is_some() && mine.get(sync_kind::UNBLOCK) == theirs.get(sync_kind::UNBLOCK) {
                 txn(store, |tx, _| Ok(tx.execute("DELETE FROM sync_mark WHERE to_device = ?1", [&peer[..]])?))?;
@@ -1077,7 +1190,7 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
             for ((k, a), b) in DIGEST_KINDS.iter().zip(mine.digests.iter()).zip(theirs.digests.iter()) {
                 if a != b {
                     if *k == sync_kind::AKS_UPDATE {
-                        ans.send.extend(resend_aks(store, own, mem, peer)?);
+                        ans.send.extend(resend_aks(store, own, mem, peer, Some((*a, *b)))?);
                     }
                     ans.send.extend(send_list(store, hk, own, mem, peer, *k, (*a, *b), route, now_ms)?);
                 }

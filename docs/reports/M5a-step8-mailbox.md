@@ -28,7 +28,7 @@ The setup: an anchor R1; the owner O, its mailbox M and three senders S1–S3, e
 
 ## M9 (`hp-sim`)
 
-`hp-sim m9 [--devices N] [--days D] [--msgs-per-day K] [--steps S]`, built on the spike's mobility model (communities, LAN meetings, Bluetooth budgets, 10 s steps) with real `hp-route` routers. Each message names up to 3 mailboxes of its recipient. Slot k holds mailbox k's tag at the build epoch + k − 1, and the expiry has the mailbox jitter (`mailbox_expiry_ms`). A receipt counts when a chosen mailbox first receives a message. It is first-hand when the link peer is the message's sender. Each guesser's precision is the share of its guesses that are first-hand. The base rate is the share of all receipts that are first-hand. Tests: `crates/hp-sim/tests/m9.rs`.
+`hp-sim m9 [--devices N] [--days D] [--msgs-per-day K] [--steps S]`, built on the spike's mobility model (communities, LAN meetings, Bluetooth budgets, 10 s steps) with real `hp-route` routers. Each message names up to 3 mailboxes of its recipient. Slot k holds mailbox k's tag at the build epoch + k − 1 (the numbers below were measured with this; the simulator has variant C's tag days since), and the expiry has the mailbox jitter (`mailbox_expiry_ms`). A receipt counts when a chosen mailbox first receives a message. It is first-hand when the link peer is the message's sender. Each guesser's precision is the share of its guesses that are first-hand. The base rate is the share of all receipts that are first-hand. Tests: `crates/hp-sim/tests/m9.rs`.
 
 Seed 1, 200 devices, 400 messages a day:
 

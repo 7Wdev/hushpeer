@@ -419,7 +419,7 @@ fn begun(text: &str, rtl: bool, _prior: f32, weight: f64) -> Vec<Sample> {
 #[ignore]
 fn train_intent_model() {
     use crate::bidi_intent::{message_prior, paragraph_intent_by, settled_direction, strong_direction};
-    use crate::intent_blind::{DEVELOPMENT, DEVELOPMENT_14, ROUND_13};
+    use crate::intent_blind::{DEVELOPMENT, DEVELOPMENT_14, ROUND_13, ROUND_17};
     const HAND_WEIGHT: f64 = 40.0;
     const OTHERS: f64 = 14000.0;
     // The finished reading is made this much less sure of itself, which changes none of its
@@ -434,7 +434,7 @@ fn train_intent_model() {
         .chain(crate::intent_training::messages(6000, 0x5EED_2026))
         .chain(quoted_messages())
         .collect();
-    let sets = [("labelled", LABELLED), ("development", DEVELOPMENT), ("round 13", ROUND_13), ("round 14", DEVELOPMENT_14)];
+    let sets = [("labelled", LABELLED), ("development", DEVELOPMENT), ("round 13", ROUND_13), ("round 14", DEVELOPMENT_14), ("round 17", ROUND_17)];
     let hand: Vec<(&str, &str, bool)> = sets
         .iter()
         .flat_map(|(name, set)| set.iter().map(move |(t, rtl)| (*name, *t, *rtl)))

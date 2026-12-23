@@ -9,10 +9,29 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use hp_route::CopyBack;
+use hp_wire::consts::HEARD_SATURATION;
 use hp_sim::sim::{AckRule, Config, LinkMode, Metrics, Sim};
 
 fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
+}
+
+/// `--sat-guard N` or `--sat-guard off`: another guard of the heard sketch than production's.
+fn sketch_guard(args: &[String]) -> Option<u32> {
+    match arg(args, "--sat-guard") {
+        None => Some(u32::from(HEARD_SATURATION)),
+        Some(s) => s.parse().ok(),
+    }
+}
+
+/// `--copy-back never|l|both` (production: `l`).
+fn copy_back(args: &[String]) -> CopyBack {
+    match arg(args, "--copy-back") {
+        Some("never") => CopyBack::Never,
+        Some("both") => CopyBack::Both,
+        _ => CopyBack::L,
+    }
 }
 
 fn hex(b: &[u8]) -> String {
@@ -80,10 +99,8 @@ fn main() {
         c.diag_focus_fresh = args.iter().any(|a| a == "--focus-fresh");
         c.diag_focus_dev_only = args.iter().any(|a| a == "--focus-dev-only");
         c.diag_no_revisit = !args.iter().any(|a| a == "--allow-revisit");
-        c.diag_sat_guard_pct = arg(&args, "--sat-guard").and_then(|s| s.parse().ok());
-        if c.diag_sat_guard_pct.is_some() {
-            println!("    DIAG G2: saturation guard {:?} %", c.diag_sat_guard_pct);
-        }
+        c.sketch_guard_pct = sketch_guard(&args);
+        println!("    saturation guard {:?} %", c.sketch_guard_pct);
         if c.diag_focus_margin != 0 || c.diag_focus_fresh || c.diag_focus_dev_only || c.diag_no_revisit {
             println!("    DIAG focus margin {} only-fresh {} device-tag-only (d) {} no-revisit (G1) {}", c.diag_focus_margin, c.diag_focus_fresh, c.diag_focus_dev_only, c.diag_no_revisit);
         }
@@ -165,6 +182,8 @@ fn main() {
         c.relay_quota = Some(64 * 544);
         c.symbols_per_step = 20;
         c.wire_tap = false;
+        c.stays = !args.iter().any(|a| a == "--no-stays");
+        c.copy_back = copy_back(&args);
         let t = Instant::now();
         let m = Sim::new(c).run();
         line("check 4: relay quota 64 bundles, 20 symbol bundles per step", std::slice::from_ref(&m), t.elapsed().as_secs_f64());
@@ -234,9 +253,15 @@ fn main() {
     let g_token = !args.iter().any(|a| a == "--no-f3");
     let deferred = !args.iter().any(|a| a == "--no-deferred-delete");
     let dd_down = args.iter().any(|a| a == "--dd-restore-on-down");
+    // the paced pull is production, the switch shows the rule without it. So is that bundles stay
+    // with their holder after L and F (`--no-stays`), and that a copy comes back when the link ends
+    // too early, after L only (`--copy-back never|l|both`)
+    let paced = !args.iter().any(|a| a == "--no-pull-paced");
+    let stays = !args.iter().any(|a| a == "--no-stays");
+    let copy_back = copy_back(&args);
     let d_devonly = args.iter().any(|a| a == "--focus-dev-only");
     let d_norevisit = !args.iter().any(|a| a == "--allow-revisit");
-    let sat_guard: Option<u32> = arg(&args, "--sat-guard").and_then(|s| s.parse().ok());
+    let sat_guard = sketch_guard(&args);
     println!(
         "{:<52} {:>7} {:>7} {:>7} {:>6} {:>8} {:>7} {:>6} {:>6} {:>6} {:>5} {:>6}",
         "scenario", "deliv", "med min", "tx/msg", "fp/msg", "B/cont", "p95 B", "fill", "tokref", "quota", "tap", "time"
@@ -264,16 +289,19 @@ fn main() {
                     c.g_costs_token = g_token;
                     c.deferred_delete = deferred;
                     c.dd_restore_on_down = dd_down;
+                    c.pull_paced = paced;
+                    c.stays = stays;
+                    c.copy_back = copy_back;
                     c.diag_focus_dev_only = d_devonly;
                     c.diag_no_revisit = d_norevisit;
-                    c.diag_sat_guard_pct = sat_guard;
+                    c.sketch_guard_pct = sat_guard;
                     Sim::new(c).run()
                 };
                 let ms: Vec<Metrics> = std::thread::scope(|sc| {
                     let hs: Vec<_> = seeds.iter().map(|&s| sc.spawn(move || run(s))).collect();
                     hs.into_iter().map(|h| h.join().expect("seed thread")).collect()
                 });
-                let name = (if m3_off != 0 { format!("[M3 off: {m3_off_s}] ") } else { String::new() }) + if !h_m_only { "[(h) on all links] " } else { "" } + &format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" } + if d_tbf { ", DIAG spike sketch" } else { "" } + if d_exact { ", DIAG exact summary" } else { "" } + if !d_keep { ", DIAG drop last (old D rule)" } else { "" } + if !g_token { ", without F3" } else { "" } + if !deferred { ", without deferred delete" } else { "" } + if dd_down { ", DD: restore on drop" } else { "" } + if d_devonly { ", DIAG (d) device tag" } else { "" } + if !d_norevisit { ", without G1 (revisits allowed)" } else { "" } + &sat_guard.map(|g| format!(", DIAG guard {g}%")).unwrap_or_default();
+                let name = (if m3_off != 0 { format!("[M3 off: {m3_off_s}] ") } else { String::new() }) + if !h_m_only { "[(h) on all links] " } else { "" } + &format!("{}{:.0}% online, {:?}, {:?} acks{}", if easy { "easy 15% roam, " } else { "" }, online * 100.0, mode, acks, if skew_min > 0 { format!(", clocks ±{skew_min} min") } else { String::new() }) + if relearn { ", DIAG relearn" } else { "" } + if d_useful { ", DIAG b<=2" } else { "" } + if d_reeval { ", DIAG reeval 10s" } else { "" } + if d_nomix { ", DIAG no mix" } else { "" } + if d_back { ", DIAG focus back" } else { "" } + if d_noacct { ", DIAG no acct tag in I" } else { "" } + if d_tbf { ", DIAG spike sketch" } else { "" } + if d_exact { ", DIAG exact summary" } else { "" } + if !d_keep { ", DIAG drop last (old D rule)" } else { "" } + if !g_token { ", without F3" } else { "" } + if !deferred { ", without deferred delete" } else { "" } + if dd_down { ", DD: restore on drop" } else { "" } + if !stays { ", without M5a stays" } else { match copy_back { CopyBack::Never => ", no copy back", CopyBack::L => "", CopyBack::Both => ", copy back after L and F" } } + if d_devonly { ", DIAG (d) device tag" } else { "" } + if !d_norevisit { ", without G1 (revisits allowed)" } else { "" } + &match sat_guard { Some(g) if g == u32::from(HEARD_SATURATION) => String::new(), Some(g) => format!(", DIAG guard {g}%"), None => ", without the sketch guard".into() };
                 line(&name, &ms, t.elapsed().as_secs_f64());
                 for (s, m) in seeds.iter().zip(&ms) {
                     let cases: Vec<String> = m.tx_by_case.iter().map(|(k, v)| format!("{k} {:.2}", *v as f64 / m.msgs as f64)).collect();
@@ -296,6 +324,16 @@ fn main() {
                     );
                     let u = m.undelivered_diag;
                     println!("    seed {s}: undelivered {} (held by someone {}, by a chosen mailbox {}, holders {})  acks pushed {}  board posts {} lookups {} hits {}  sketch fill {:.1}%  peak held {} held+parked {} parked {}", u.0, u.1, u.2, u.3, m.acks_pushed, m.board_posts, m.board_lookups, m.board_hits, m.sketch_fill.0 / m.sketch_fill.1.max(1) as f64, m.peak_held, m.peak_held_parked, m.peak_parked);
+                    let n = m.store_samples.max(1) as f64;
+                    println!(
+                        "    seed {s}: bundles in the own and relay stores, per device: mean {:.1} max {}  of them without a copy: mean {:.1} max {}  summary bytes {}  bytes in all {}",
+                        m.store_sum as f64 / n,
+                        m.store_max,
+                        m.store_given_sum as f64 / n,
+                        m.store_given_max,
+                        m.bytes_by_type.get("summary").copied().unwrap_or(0),
+                        m.contact_bytes.iter().sum::<u64>()
+                    );
                     for h in m.tap_hits.iter().take(3) {
                         println!("    TAP: {h}");
                     }

@@ -5,10 +5,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use hp_crypto::labels::{SIM_KEY, SIM_LINK, SIM_RNG};
 use hp_crypto::{derive_key, postage_mint, tag, CounterAead, SecretBytes, TagKind, XWingSecretKey, XwhSecretKey};
-use hp_route::{commit_of, mailbox_expiry_ms, Case, Input, LinkId, MailboxDuty, Output, RouteEvent, RouteParams, Router, TagSource};
+use hp_route::{commit_of, mailbox_expiry_ms, Case, CopyBack, Input, LinkId, MailboxDuty, Output, RouteEvent, RouteParams, Router, TagSource};
+use hp_route::store::StoreKind;
 use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, MAILBOX_HOLD_EPOCHS, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP, TAG_LISTEN_EPOCHS};
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known};
+use hp_wire::consts::HEARD_SATURATION;
 use hp_wire::route::RoutePart;
 use hp_wire::session::{ctype, ContentObject};
 use hp_wire::{Bundle, BundleFields, BundleKind, Frame, FrameSize, Payload};
@@ -81,6 +83,11 @@ pub struct Config {
     /// M4 C2 deferred delete (production on); off for the before/after comparison.
     pub deferred_delete: bool,
     pub dd_restore_on_down: bool,
+    /// M5a: pulls limited by the peer's bucket (production on); bundles that stay with their holder after L and F
+    /// (production on), and after which of them a copy comes back when the link ends too early (production: L).
+    pub pull_paced: bool,
+    pub stays: bool,
+    pub copy_back: CopyBack,
     /// Check-6 diagnostics: focus margin (production 0) and focus only at recency 0.
     pub diag_focus_margin: usize,
     pub diag_focus_fresh: bool,
@@ -90,10 +97,10 @@ pub struct Config {
     /// Check-6 diagnostics (d) focus on the device tag only, (g) no revisits.
     pub diag_focus_dev_only: bool,
     pub diag_no_revisit: bool,
-    /// G2 diagnostics: (h) sketch saturation guard, percent; (i) heard-sketch bits on M links.
-    pub diag_sat_guard_pct: Option<u32>,
+    /// G2 (h): the sketch's saturation guard, percent (production since M5a); `None`: off.
+    pub sketch_guard_pct: Option<u32>,
     /// M5a §9.2 M9: senders build as M5a §5.3 says (slots 1–3 hold the tags of up to 3 of the
-    /// recipient's mailboxes, of the build epoch and the next two; a 30-day lifetime less the
+    /// recipient's mailboxes, the first of each of the last day it lists; a 30-day lifetime less the
     /// expiry jitter), and the run measures what a mailbox can guess of the sender ([`M9`]).
     pub m5a: bool,
 }
@@ -117,7 +124,7 @@ impl Config {
     }
 
     pub fn a1(seed: u64, roam: f64, online: f64, mode: LinkMode, acks: AckRule) -> Self {
-        Self { seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false, diag_focus_dev_only: false, diag_no_revisit: true, diag_sat_guard_pct: None, m5a: false, m3_off: 0, m3_h_m_only: true, deferred_delete: true, dd_restore_on_down: false }
+        Self { pull_paced: true, stays: true, copy_back: CopyBack::L, seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false, diag_focus_dev_only: false, diag_no_revisit: true, sketch_guard_pct: Some(u32::from(HEARD_SATURATION)), m5a: false, m3_off: 0, m3_h_m_only: true, deferred_delete: true, dd_restore_on_down: false }
     }
 }
 
@@ -162,6 +169,13 @@ pub struct Metrics {
     pub peak_held: usize,
     pub peak_held_parked: usize,
     pub peak_parked: usize,
+    /// M5a: bundles in each node's own and relay stores at the hourly samples: their sum, how many
+    /// of them had no copy left, the samples, and the most on one node (all, without a copy).
+    pub store_sum: u64,
+    pub store_given_sum: u64,
+    pub store_samples: u64,
+    pub store_max: usize,
+    pub store_given_max: usize,
     /// Check 4: evictions of message and symbol bundles, and message evictions while the node
     /// held a symbol bundle (must be 0).
     pub evicted_msgs: u64,
@@ -307,6 +321,13 @@ fn sim_key(seed: u64, node: usize, name: &str) -> [u8; 32] {
     *derive_key::<32>(&SIM_KEY, &m).expose_secret()
 }
 
+/// The epoch of the mailbox tag in slot `k` (from 0) of a bundle built in `build` for a recipient
+/// with `n` mailboxes (M5a §5.3; Q-6d-1, variant C; as `mailbox_tags` in hp-node): the first of each
+/// mailbox is of the last day that it lists, and the slots left over repeat them under the days before.
+fn mbox_tag_epoch(build: u64, k: usize, n: usize) -> u64 {
+    build + u64::from(TAG_LISTEN_EPOCHS) - 1 - (k / n) as u64
+}
+
 fn mbox_key(seed: u64, owner: usize, i: usize) -> [u8; 32] {
     sim_key(seed, owner, &format!("mbox/{i}"))
 }
@@ -438,11 +459,11 @@ impl Sim {
             .collect();
         // routers with their duties
         let mut params = RouteParams::production().with_min_postage(SIM_MIN_POSTAGE, SIM_MIN_POSTAGE);
-        params = params.with_relearn_standing(cfg.relearn_standing).with_no_account_in_filter(cfg.diag_no_account_filter).with_f2(cfg.diag_tbf, cfg.diag_exact, cfg.diag_keep_last).with_g_costs_token(cfg.g_costs_token).with_m3(cfg.m3_off & 1 == 0, cfg.m3_off & 2 == 0, cfg.m3_off & 4 == 0, cfg.m3_off & 8 == 0).with_m3_h_m_only(cfg.m3_h_m_only).with_deferred_delete(cfg.deferred_delete).with_dd_restore_on_down(cfg.dd_restore_on_down);
+        params = params.with_relearn_standing(cfg.relearn_standing).with_no_account_in_filter(cfg.diag_no_account_filter).with_f2(cfg.diag_tbf, cfg.diag_exact, cfg.diag_keep_last).with_g_costs_token(cfg.g_costs_token).with_m3(cfg.m3_off & 1 == 0, cfg.m3_off & 2 == 0, cfg.m3_off & 4 == 0, cfg.m3_off & 8 == 0).with_m3_h_m_only(cfg.m3_h_m_only).with_deferred_delete(cfg.deferred_delete).with_dd_restore_on_down(cfg.dd_restore_on_down).with_pull_paced(cfg.pull_paced).with_stays(cfg.stays, cfg.copy_back);
         if cfg.diag_focus_margin != 0 || cfg.diag_focus_fresh {
             params = params.with_focus_diag(cfg.diag_focus_margin, cfg.diag_focus_fresh);
         }
-        params = params.with_scale_diag(cfg.diag_focus_dev_only, cfg.diag_no_revisit).with_sketch_diag(cfg.diag_sat_guard_pct);
+        params = params.with_scale_diag(cfg.diag_focus_dev_only, cfg.diag_no_revisit).with_sketch_diag(cfg.sketch_guard_pct);
         if cfg.diag_useful3 || cfg.diag_reeval10 || cfg.diag_no_mix || cfg.diag_focus_back {
             params = params.with_diag(if cfg.diag_useful3 { 3 } else { 2 }, if cfg.diag_reeval10 { 10_000 } else { 30_000 }, if cfg.diag_no_mix { (0, 0) } else { (200, 2000) }, cfg.diag_focus_back);
         }
@@ -454,7 +475,7 @@ impl Sim {
             let mut r = Router::new(params.clone(), now);
             let duties: Vec<MailboxDuty> = (0..n)
                 .filter_map(|o| setup.mboxes[o].iter().position(|&m| m == i).map(|k| (o, k)))
-                .map(|(o, k)| MailboxDuty { owner: owner_id(o), quota: hp_wire::consts::MAILBOX_QUOTA_PER_OWNER, owner_tag_key: SecretBytes::from_array(ident[o].tag_key), mbox_key: SecretBytes::from_array(mbox_key(cfg.seed, o, k)), owner_devices: vec![ident[o].device], serving: true })
+                .map(|(o, k)| MailboxDuty { owner: owner_id(o), quota: hp_wire::consts::MAILBOX_QUOTA_PER_OWNER, owner_tag_key: SecretBytes::from_array(ident[o].tag_key), prev_tag_keys: vec![], mbox_key: SecretBytes::from_array(mbox_key(cfg.seed, o, k)), owner_devices: vec![ident[o].device], serving: true })
                 .collect();
             r.step(Input::SetSources { own: TagSource { tag_key: SecretBytes::from_array(ident[i].tag_key), device_id: ident[i].device }, duties }, now, &mut node.rng);
             node.router = Some(r);
@@ -550,8 +571,8 @@ impl Sim {
         tags[0] = tag(&SecretBytes::from_array(self.ident[m.dst].tag_key), TagKind::Device(&self.ident[m.dst].device), epoch);
         let mut expiry = (now / 60_000) as u32 + 72 * 60;
         if self.cfg.m5a {
-            // M5a §5.3 (step 6d chunk E): slot k holds the tag of mailbox (k − 1) mod n of the
-            // build epoch + k − 1; the lifetime is 30 days less the jitter (rule 5)
+            // M5a §5.3: the tags as `mbox_tag_epoch` says; the lifetime is 30 days less the jitter
+            // (rule 5)
             self.m9_epoch[j] = epoch;
             for (k, slot) in tags.iter_mut().enumerate().skip(1).take(3) {
                 if m.mb.is_empty() {
@@ -560,7 +581,7 @@ impl Sim {
                 }
                 let mbn = m.mb[(k - 1) % m.mb.len()];
                 let i = self.setup.mboxes[m.dst].iter().position(|&x| x == mbn).unwrap_or(0);
-                *slot = tag(&SecretBytes::from_array(mbox_key(self.cfg.seed, m.dst, i)), TagKind::Mailbox, epoch + k as u64 - 1);
+                *slot = tag(&SecretBytes::from_array(mbox_key(self.cfg.seed, m.dst, i)), TagKind::Mailbox, mbox_tag_epoch(epoch, k - 1, m.mb.len()));
             }
             if !m.mb.is_empty() {
                 let e = mailbox_expiry_ms(now + BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64, &mut self.nodes[m.src].rng);
@@ -800,7 +821,7 @@ impl Sim {
                 continue;
             }
             let eb = self.m9_epoch[j];
-            let eps: Vec<u64> = (0..3usize).filter(|k| m.mb[k % m.mb.len()] == y).map(|k| eb + k as u64).collect();
+            let eps: Vec<u64> = (0..3usize).filter(|k| m.mb[k % m.mb.len()] == y).map(|k| mbox_tag_epoch(eb, k, m.mb.len())).collect();
             if eps.iter().any(|&e| e >= cur && e < cur + listen) {
                 adv += 1;
             } else if eps.iter().any(|&e| e + hold > cur && e < cur + listen) {
@@ -939,6 +960,13 @@ impl Sim {
                         self.metrics.peak_held = self.metrics.peak_held.max(h);
                         self.metrics.peak_held_parked = self.metrics.peak_held_parked.max(h + p);
                         self.metrics.peak_parked = self.metrics.peak_parked.max(p);
+                        let relayed = r.stores().held.values().filter(|h| matches!(h.store, StoreKind::Own | StoreKind::Relay));
+                        let (all, given) = relayed.fold((0usize, 0usize), |(a, g), h| (a + 1, g + usize::from(h.copies == 0)));
+                        self.metrics.store_sum += all as u64;
+                        self.metrics.store_given_sum += given as u64;
+                        self.metrics.store_samples += 1;
+                        self.metrics.store_max = self.metrics.store_max.max(all);
+                        self.metrics.store_given_max = self.metrics.store_given_max.max(given);
                     }
                 }
             }

@@ -324,7 +324,9 @@ The first case that applies decides. Slots 0–3 are the routing tags.
 
 ```
 P  purge     ack_commit(x) ∈ A.acks  or  stored_expiry(x) ≤ now       → delete x
-             (stored_expiry: the header expiry, or for a mailbox copy arrival + 30 d, C3)
+             (stored_expiry: the header expiry; for a mailbox copy arrival + 30 d, C3; for a relay
+              copy at most arrival + 72 h, M5a §5.3; an own bundle leaves the store 72 h after it first
+              went to a stranger, and is kept aside for case D alone, M5a §5.3)
 S  skip      x ∈ B.summary (Bloom test)  or  x.received_from = this link  or  now < x.eligible_at
 D  deliver   some tag ∈ B.I  and not mine(x)
                → send x with copies 1;  x.copies > 1 ? x.copies −= 1 : keep x   (F2 (7): the last copy
@@ -336,7 +338,7 @@ D' mailbox   A holds x as mailbox for owner o, and (§7.6, C2):
                  B.I contains the current device tag of some device d of o, and (bundle_id, d) not yet handed
                  → send x with copies 1; record (bundle_id, d)
 L  live      some tag ∈ B.R1, B.R1 not saturated (fill ≤ REACH_SATURATION), and not mine(x)
-               → send x with all copies;  delete x
+               → send x with all copies;  keep x with 0 copies (M4 §14.1, M5a: for case D alone)
 G  gateway   B.uplink, no tag of x matched D or L on any current neighbour of A,
              (B unmetered or no unmetered uplink neighbour is connected), A has not G'd this
              bundle_id before (E2: once per carrier, not per copy), not mine(x)
@@ -346,7 +348,7 @@ R  spray     x.copies > 1  and not mine(x)
                → give = floor(x.copies / 2);  send x with copies = give;  x.copies −= give
 F  focus     x.copies = 1  and not mine(x)
                a = min over tags of recency(A.H, tag);  b = the same in B's sketch
-               b ≤ 1  and  b + FOCUS_MARGIN < a  → send x with copies 1;  delete x
+               b ≤ 1  and  b + FOCUS_MARGIN < a  → send x with copies 1;  keep x with 0 copies (as L)
 H  hold      otherwise
 ```
 
@@ -364,7 +366,7 @@ H  hold      otherwise
 
 `B` runs admission (§10.3), then:
 
-- if `mine(x)` matches an own device or account tag: hand the envelope to `hp-session` **whatever its header expiry** *(C3)*. If it decrypts, the ack is produced (§4.2) and `x` is not stored. If not (a false positive, or held for a later setup), `x` is stored as a carried bundle, and only while its header expiry has not passed;
+- if `mine(x)` matches an own device or account tag: hand the envelope to `hp-session` **whatever its header expiry** *(C3)*. If it decrypts, the ack is produced (§4.2) and `x` is not stored. If not (a false positive, or held for a later setup), `x` is stored as a carried bundle, and only while its header expiry has not passed (at most 72 h, M5a §5.3);
 - if `mine(x)` matches a served mailbox tag: store it in the mailbox store, with expiry `arrival + 30 d`;
 - otherwise: store it in the relay store.
 
@@ -425,7 +427,7 @@ For every pending transfer:
 
 | Store | Holds | Quota | Eviction |
 |---|---|---|---|
-| own | bundles this node originated | `OWN_STORE_MAX` 50 MB ⚑ | never evicted; expire only (a full own store refuses new own bundles) |
+| own | bundles this node originated | `OWN_STORE_MAX` 50 MB ⚑ | never evicted; expire only (a full own store refuses new own bundles). M5a: one handed over whole counts against the relay quota too and is evicted there; a full own store drops one past its 72 h, then one with 0 copies, for a new one (M4 §14.1, M5a §5.3) |
 | mailbox | bundles held for served owners | `MAILBOX_QUOTA_PER_OWNER` per owner, `MAILBOX_TOTAL_CAP_PHONE` total | per owner by §10.2 key |
 | relay | everything else | `RELAY_STORE_DEFAULT` | §10.2 key |
 
@@ -435,13 +437,15 @@ For every pending transfer:
 ### 10.2 Eviction key, lowest evicted first (⚑ Q12)
 
 ```
-( rank,                      symbol: 7 − priority (0..7);  other kinds: 15 − priority (8..15)
+( has_copies,                M5a: a bundle with 0 copies goes first (M4 §14.1), and an anchor's hold
+                             that a client has had (M4 §6.1; on a reserved tag's quota the same)
+  rank,                      symbol: 7 − priority (0..7);  other kinds: 15 − priority (8..15)
   postage_bits,
   remaining_hours,           floor((expiry_min − now_min) / 60), saturating at 0
   arrival_seq )
 ```
 
-- Message bundles therefore always rank above symbol bundles, whatever their postage (check 4).
+- Message bundles with a copy left therefore always rank above symbol bundles, whatever their postage (check 4). One with 0 copies does not (ALGORITHMS §6, the exception).
 
 ### 10.3 Admission of a received bundle
 
