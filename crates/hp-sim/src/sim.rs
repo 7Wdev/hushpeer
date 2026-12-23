@@ -9,6 +9,7 @@ use hp_route::{commit_of, Case, CopyBack, Input, LinkId, MailboxDuty, Output, Ro
 use hp_route::store::StoreKind;
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known};
+use hp_wire::consts::HEARD_SATURATION;
 use hp_wire::route::RoutePart;
 use hp_wire::session::{ctype, ContentObject};
 use hp_wire::{Bundle, BundleFields, BundleKind, Frame, FrameSize, Payload};
@@ -93,13 +94,13 @@ pub struct Config {
     /// Check-6 diagnostics (d) focus on the device tag only, (g) no revisits.
     pub diag_focus_dev_only: bool,
     pub diag_no_revisit: bool,
-    /// G2 diagnostics: (h) sketch saturation guard, percent; (i) heard-sketch bits on M links.
-    pub diag_sat_guard_pct: Option<u32>,
+    /// G2 (h): the sketch's saturation guard, percent (production since M5a); `None`: off.
+    pub sketch_guard_pct: Option<u32>,
 }
 
 impl Config {
     pub fn a1(seed: u64, roam: f64, online: f64, mode: LinkMode, acks: AckRule) -> Self {
-        Self { pull_paced: true, stays: true, copy_back: CopyBack::L, seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false, diag_focus_dev_only: false, diag_no_revisit: true, diag_sat_guard_pct: None, m3_off: 0, m3_h_m_only: true, deferred_delete: true, dd_restore_on_down: false }
+        Self { pull_paced: true, stays: true, copy_back: CopyBack::L, seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false, diag_focus_dev_only: false, diag_no_revisit: true, sketch_guard_pct: Some(u32::from(HEARD_SATURATION)), m3_off: 0, m3_h_m_only: true, deferred_delete: true, dd_restore_on_down: false }
     }
 }
 
@@ -362,7 +363,7 @@ impl Sim {
         if cfg.diag_focus_margin != 0 || cfg.diag_focus_fresh {
             params = params.with_focus_diag(cfg.diag_focus_margin, cfg.diag_focus_fresh);
         }
-        params = params.with_scale_diag(cfg.diag_focus_dev_only, cfg.diag_no_revisit).with_sketch_diag(cfg.diag_sat_guard_pct);
+        params = params.with_scale_diag(cfg.diag_focus_dev_only, cfg.diag_no_revisit).with_sketch_diag(cfg.sketch_guard_pct);
         if cfg.diag_useful3 || cfg.diag_reeval10 || cfg.diag_no_mix || cfg.diag_focus_back {
             params = params.with_diag(if cfg.diag_useful3 { 3 } else { 2 }, if cfg.diag_reeval10 { 10_000 } else { 30_000 }, if cfg.diag_no_mix { (0, 0) } else { (200, 2000) }, cfg.diag_focus_back);
         }
