@@ -407,10 +407,71 @@ fn latest_not_ahead_s(now_ms: u64) -> i64 {
     secs(now_ms.saturating_add(hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64)) as i64
 }
 
-/// Marks own key `col` (`spk_id` or `aks_version`) of `rotation_unsent` as rotated and not yet sent.
+/// Marks own key `col` (`spk_id` or `aks_version`) of `rotation_unsent` as rotated and not yet sent
+/// (or one of the set's owed parts, [`mark_set_unsent`]).
 fn mark_unsent(tx: &Transaction<'_>, col: &str, v: i64) -> Result<()> {
     tx.execute(&format!("INSERT INTO rotation_unsent (id, {col}) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET {col} = excluded.{col}"), [v])?;
     Ok(())
+}
+
+/// Marks the own set `v`, made here, as not yet sent, with what it owes besides (M5a §3.2, §5.2;
+/// [`SetOwed`]): its `AksUpdate` op, and with `new_keys` (every asked or active mailbox got a new
+/// key) the mailboxes' `MailboxChoice` ops and `MailboxAsk`s. An older set's part that is still
+/// owed stays owed when `v` does not owe it.
+fn mark_set_unsent(tx: &Transaction<'_>, v: i64, new_keys: bool) -> Result<()> {
+    mark_unsent(tx, "aks_version", v)?;
+    mark_unsent(tx, "aks_op", v)?;
+    if new_keys {
+        mark_unsent(tx, "mailbox_ops", v)?;
+        mark_unsent(tx, "mailbox_asks", v)?;
+    }
+    Ok(())
+}
+
+/// What an own set made here still owes after its transaction (`rotation_unsent`, step 6d): each
+/// part names the set version it is owed for, `None` when it is not owed. The parts are built from
+/// the rows that stand when they are made, never kept as bodies, so a stop or a failed commit at
+/// any point loses none of them, and a part made twice says the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SetOwed {
+    /// The `AksUpdate` op (kind 7) is not made yet.
+    pub aks_op: Option<i64>,
+    /// The `MailboxChoice` ops (kind 15) of the new mailbox keys are not made yet.
+    pub mailbox_ops: Option<i64>,
+    /// The `MailboxAsk`s with the new mailbox keys ([`mailbox_asks_now`]) are not in the outbox yet.
+    pub mailbox_asks: Option<i64>,
+}
+
+/// What an own set made here still owes ([`SetOwed`]).
+pub fn set_owed(store: &Store) -> Result<SetOwed> {
+    Ok(store
+        .conn()
+        .query_row("SELECT aks_op, mailbox_ops, mailbox_asks FROM rotation_unsent WHERE id = 1", [], |r| Ok(SetOwed { aks_op: r.get(0)?, mailbox_ops: r.get(1)?, mailbox_asks: r.get(2)? }))
+        .optional()?
+        .unwrap_or_default())
+}
+
+/// Clears exactly the parts `done` (their versions), in the transaction that makes them durable or
+/// right after it. A part that a newer set owes meanwhile stays.
+pub fn clear_owed(tx: &Transaction<'_>, done: &SetOwed) -> core::result::Result<(), hp_store::sql::Error> {
+    for (col, v) in [("aks_op", done.aks_op), ("mailbox_ops", done.mailbox_ops), ("mailbox_asks", done.mailbox_asks)] {
+        if let Some(v) = v {
+            tx.execute(&format!("UPDATE rotation_unsent SET {col} = NULL WHERE id = 1 AND {col} = ?1"), [v])?;
+        }
+    }
+    Ok(())
+}
+
+/// The `MailboxAsk` for every asked or active mailbox (slot order, blocked accounts left out) with
+/// the key its row holds now: what a set with new mailbox keys owes the mailboxes ([`SetOwed`]).
+pub fn mailbox_asks_now(store: &Store) -> Result<Vec<([u8; 32], hp_wire::sync::MailboxAsk)>> {
+    let mut out = Vec::new();
+    for (slot, acc, _) in mailbox_rows(store)? {
+        let sealed: Vec<u8> = store.conn().query_row("SELECT key_sealed FROM mailbox_own WHERE slot = ?1", [slot], |r| r.get(0))?;
+        let key = store.sealer().open_array::<32>("mailbox_own", "key_sealed", &[slot], &sealed)?;
+        out.push((acc, hp_wire::sync::MailboxAsk { slot, key: hp_wire::SecretKey32::from_bytes(*key.expose_secret()), quota: MAILBOX_QUOTA_PER_OWNER }));
+    }
+    Ok(out)
 }
 
 /// The id and record of the own prekey that a rotation marked as not yet sent, if it is still the
@@ -1966,7 +2027,7 @@ pub fn mailbox_update_tick(store: &mut Store, account: &Account, now_ms: u64, rn
             params![&account.account_id[..], new.set.aks_version as i64, new.set.manifest_version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), sealed, now_ms as i64],
         )?;
         tx.execute("UPDATE rotation_state SET last_rotation_ms = ?1 WHERE id = 1", [now_ms as i64])?;
-        mark_unsent(tx, "aks_version", new.set.aks_version as i64)?;
+        mark_set_unsent(tx, new.set.aks_version as i64, false)?;
         Ok(())
     })?;
     Ok(Some(Rotation { aks: new.set, notify, mailbox_asks: Vec::new() }))
@@ -2110,7 +2171,9 @@ pub(crate) fn put_own_set_tx(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &
     }
     if changed {
         prune_held(tx, epoch)?;
-        tx.execute("UPDATE rotation_unsent SET aks_version = NULL WHERE id = 1", [])?;
+        // the set that stands came with its own op; the asks and ops of new mailbox keys made
+        // here stay owed (§5.2: a mailbox holds the key the owner keeps)
+        tx.execute("UPDATE rotation_unsent SET aks_version = NULL, aks_op = NULL WHERE id = 1", [])?;
     }
     Ok(changed)
 }
@@ -2219,7 +2282,7 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
         )?;
         store_mailbox_keys(tx, &mbox_seals, now_ms)?;
         // sent from `unsent_aks` until the commit of its outbox rows clears the mark
-        mark_unsent(tx, "aks_version", new.set.aks_version as i64)?;
+        mark_set_unsent(tx, new.set.aks_version as i64, !mbox_seals.is_empty())?;
         Ok(())
     })?;
     Ok(Some(Rotation { aks: new.set, notify, mailbox_asks }))
@@ -2377,7 +2440,7 @@ pub fn commit_revocation(store: &mut Store, account: &Account, device_id: &[u8; 
         tx.execute("UPDATE rotation_state SET last_rotation_ms = ?1, pending_since_ms = NULL WHERE id = 1", [now_ms as i64])?;
         // the new set is sent by the B4 path (`unsent_aks`), as a rotation's: a stop before the
         // commit of its sends must not leave the contacts on the set the revoked device knows
-        mark_unsent(tx, "aks_version", new.set.aks_version as i64)?;
+        mark_set_unsent(tx, new.set.aks_version as i64, !mbox_seals.is_empty())?;
         store_mailbox_keys(tx, &mbox_seals, now_ms)?;
         for (id, ..) in &open {
             tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [id])?;

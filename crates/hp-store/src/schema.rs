@@ -295,6 +295,10 @@ mod tests {
         ok("INSERT INTO rotation_unsent (id, spk_id) VALUES (1, 2)").unwrap();
         assert!(ok("INSERT INTO rotation_unsent (id, aks_version) VALUES (2, 3)").is_err());
         ok("UPDATE rotation_unsent SET spk_id = NULL, aks_version = 3 WHERE id = 1").unwrap();
+        // step 6d: what the set still owes (its sync ops, its mailbox asks), nothing by default
+        let owed: i64 = c.query_row("SELECT count(*) FROM rotation_unsent WHERE aks_op IS NULL AND mailbox_ops IS NULL AND mailbox_asks IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(owed, 1);
+        ok("UPDATE rotation_unsent SET aks_op = 3, mailbox_ops = 3, mailbox_asks = 3 WHERE id = 1").unwrap();
         // §2.5 step 6: a held setup, sealed, keyed by its setup id
         ok("INSERT INTO held_setup (setup_id, setup_sealed, arrived_ms) VALUES (zeroblob(16), x'01', 5)").unwrap();
         assert!(ok("INSERT INTO held_setup (setup_id, setup_sealed, arrived_ms) VALUES (zeroblob(16), x'02', 6)").is_err());

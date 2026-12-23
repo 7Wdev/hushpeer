@@ -200,15 +200,45 @@ fn a_release_for_the_held_slot_stops_the_duty_and_a_new_ask_takes_it_up() {
     let c = acc(0xC1);
     add_contacts(&mut m, &[c]);
     on_ask(&mut m, &c, &ask(1, 1, 1), T0, u64::MAX, T0);
-    assert!(!mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 2 }, T0 + 1, &mut m.n.rng).unwrap());
+    assert!(!mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 2 }, T0 + 1, T0 + 1, &mut m.n.rng).unwrap());
     assert!(mailbox_store::duties(&m.n.store).unwrap()[0].serving);
-    assert!(mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 1 }, T0 + 2, &mut m.n.rng).unwrap());
+    assert!(mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 1 }, T0 + 2, T0 + 2, &mut m.n.rng).unwrap());
     assert!(!mailbox_store::duties(&m.n.store).unwrap()[0].serving, "released, kept until its bucket is empty");
-    assert!(!mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 1 }, T0 + 3, &mut m.n.rng).unwrap());
+    assert!(!mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 1 }, T0 + 3, T0 + 3, &mut m.n.rng).unwrap());
     // even at the cap: a released owner is a new one
     assert_eq!(on_ask(&mut m, &c, &ask(1, 2, 1), T0 + 4, 0, T0 + 4), full(1));
     assert_eq!(on_ask(&mut m, &c, &ask(1, 2, 1), T0 + 4, u64::MAX, T0 + 4), accept(1));
     assert!(mailbox_store::duties(&m.n.store).unwrap()[0].serving);
+}
+
+/// A release that arrives after a newer ask (sent before it: a bundle that waited in a mailbox)
+/// leaves the newer duty alone, and so does one of the same ms: a duty kept for nothing costs a
+/// little space, one ended by mistake loses the owner's bundles. One sent after the ask ends it.
+#[test]
+fn a_late_release_does_not_end_a_newer_duty() {
+    let c = acc(0xC1);
+    // (the release's sent_ms, whether it ends the duty of the ask sent at T0 + 200)
+    for (i, (sent, ends)) in [(T0 + 100, false), (T0 + 199, false), (T0 + 200, false), (T0 + 201, true), (T0 + 9 * DAY, true)].into_iter().enumerate() {
+        let mut m = me(&format!("mbs-late-{i}"), 170 + i as u64);
+        add_contacts(&mut m, &[c]);
+        assert_eq!(on_ask(&mut m, &c, &ask(1, 1, 1), T0, u64::MAX, T0), accept(1));
+        assert_eq!(on_ask(&mut m, &c, &ask(1, 2, 1), T0 + 200, u64::MAX, T0 + 300), accept(1));
+        let at = clock(&m);
+        assert_eq!(mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 1 }, sent, T0 + 400, &mut m.n.rng).unwrap(), ends, "sent at {sent}");
+        assert_eq!(mailbox_store::duties(&m.n.store).unwrap()[0].serving, !ends);
+        assert_eq!(clock(&m) != at, ends, "an op only for a release that counts");
+    }
+}
+
+/// The owner's clock ahead of the mailbox's: the ask counts as sent when it arrived, and so does
+/// a release sent after it, which still ends the duty.
+#[test]
+fn a_release_from_an_owner_whose_clock_is_ahead_still_counts() {
+    let mut m = me("mbs-ahead", 180);
+    let c = acc(0xC1);
+    add_contacts(&mut m, &[c]);
+    on_ask(&mut m, &c, &ask(1, 1, 1), T0 + DAY, u64::MAX, T0);
+    assert!(mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 1 }, T0 + DAY + 5, T0 + 10, &mut m.n.rng).unwrap());
 }
 
 #[test]
@@ -237,7 +267,7 @@ fn a_released_duty_is_forgotten_once_its_bucket_holds_nothing() {
     on_ask(&mut m, &c, &ask(0, 1, 1), T0, u64::MAX, T0);
     put_item(&mut m, &c, 1, 100, T0, T0 + 10 * DAY);
     assert!(!mailbox_store::duty_tick(&mut m.n.store, &m.hk, &m.own, T0 + 20 * DAY, &mut m.n.rng).unwrap(), "serving: kept");
-    mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 0 }, T0 + DAY, &mut m.n.rng).unwrap();
+    mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 0 }, T0 + DAY, T0 + DAY, &mut m.n.rng).unwrap();
     assert!(!mailbox_store::duty_tick(&mut m.n.store, &m.hk, &m.own, T0 + 2 * DAY, &mut m.n.rng).unwrap(), "its bundle is still held");
     assert_eq!(mailbox_store::duties(&m.n.store).unwrap().len(), 1);
     assert!(mailbox_store::duty_tick(&mut m.n.store, &m.hk, &m.own, T0 + 10 * DAY, &mut m.n.rng).unwrap());
