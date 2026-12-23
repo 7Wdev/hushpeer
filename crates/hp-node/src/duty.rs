@@ -243,7 +243,7 @@ impl Driver {
             }
             ctype::MAILBOX_RELEASE => {
                 let Ok(r) = MailboxRelease::decode(payload) else { return out };
-                out.duties |= mailbox_store::on_release(store, hk, &own, from, &r, now, rng).unwrap_or(false);
+                out.duties |= mailbox_store::on_release(store, hk, &own, from, &r, sent_ms, now, rng).unwrap_or(false);
             }
             _ => {}
         }
