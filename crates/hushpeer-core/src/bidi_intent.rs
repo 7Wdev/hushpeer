@@ -246,10 +246,17 @@ fn is_technical(core: &str) -> bool {
 /// True for a chunk that is a number with separators or units.
 fn is_number_like(core: &str) -> bool {
     let mut digits = 0;
-    for c in core.chars() {
+    let mut chars = core.chars().peekable();
+    let mut last = ' ';
+    while let Some(c) = chars.next() {
+        // "2+2=4" is one thing, written left to right (in Arabic-Indic digits, right to left).
+        let relation = matches!(c, '=' | '≈' | '≠' | '÷')
+            && last.is_ascii_digit()
+            && chars.peek().is_none_or(|c| c.is_ascii_digit() || matches!(c, '-' | '+'));
+        last = c;
         if is_any_digit(c) {
             digits += 1;
-        } else if !matches!(
+        } else if !relation && !matches!(
             c,
             '.' | ',' | ':' | '/' | '-' | '+' | '%' | '٪' | '×' | '$' | '€' | '£' | '₪' | '¥' | '#'
                 | '(' | ')' | '٫' | '٬' | '–' | '°' | '*'
@@ -432,14 +439,50 @@ const RTL_PUNCT: &[char] = &['؟', '،', '؛', '۔', '٪', '٫', '٬', '״', '׳
 /// Normalises a right-to-left word for lookup: removes marks and tatweel, unifies alef forms,
 /// final yeh and teh marbuta variants.
 pub fn normalize_rtl(word: &str) -> String {
-    word.chars()
-        .filter(|&c| !is_combining_mark(c) && c != '\u{0640}')
-        .map(|c| match c {
-            'أ' | 'إ' | 'آ' | 'ٱ' => 'ا',
-            'ى' => 'ي',
-            _ => c,
-        })
-        .collect()
+    // Never longer than the word: every letter put for another one is as long.
+    let mut out = String::with_capacity(word.len());
+    for c in word.chars() {
+        match c {
+            'أ' | 'إ' | 'آ' | 'ٱ' => out.push('ا'),
+            'ى' => out.push('ي'),
+            '\u{0640}' => {}
+            c if c.is_ascii() || !is_combining_mark(c) => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// What a word is by itself: one that makes a clause (or a verb by its form), a function word.
+#[derive(Clone, Copy)]
+struct Grammar {
+    clause: bool,
+    function: bool,
+}
+
+/// The [`Grammar`] of `word` in its own language. A line being written is read again with every
+/// letter, and its words are the same but for one: they are remembered, in memory only.
+fn grammar_of(word: &str, rtl: bool) -> Grammar {
+    const REMEMBERED: usize = 4096;
+    thread_local! {
+        static WORDS: std::cell::RefCell<[HashMap<String, Grammar>; 2]> = std::cell::RefCell::default();
+    }
+    WORDS.with_borrow_mut(|words| {
+        let words = &mut words[usize::from(rtl)];
+        if let Some(known) = words.get(word) {
+            return *known;
+        }
+        let grammar = if rtl {
+            Grammar { clause: is_rtl_clause(word), function: is_rtl_function(word) }
+        } else {
+            Grammar { clause: is_ltr_clause(word), function: is_ltr_function(word) }
+        };
+        if words.len() >= REMEMBERED {
+            words.clear();
+        }
+        words.insert(word.to_string(), grammar);
+        grammar
+    })
 }
 
 /// Words that make a clause: pronouns, copulas, auxiliaries, negations, question words, the verbs
@@ -542,7 +585,7 @@ fn reporting(words: &[(&str, bool)]) -> f32 {
 fn is_rtl_clause(word: &str) -> bool {
     static NORMALISED: OnceLock<HashSet<String>> = OnceLock::new();
     let n = normalize_rtl(word);
-    NORMALISED.get_or_init(|| RTL_CLAUSE.iter().map(|f| normalize_rtl(f)).collect()).contains(&n)
+    NORMALISED.get_or_init(|| RTL_CLAUSE.iter().map(|f| normalize_rtl(f)).collect()).contains(&n) || crate::bidi_verbs::is_verb(&n)
 }
 
 fn is_ltr_clause(word: &str) -> bool {
@@ -669,7 +712,7 @@ pub struct Evidence {
 
 /// Collects the evidence for `text` (one paragraph) with the given conversation prior.
 pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
-    let mut words: Vec<(&str, bool)> = tokens
+    let words: Vec<(&str, bool)> = tokens
         .iter()
         .filter_map(|t| match t.kind {
             TokenKind::RtlWord => Some((&text[t.range.clone()], true)),
@@ -679,13 +722,32 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
         .collect();
     let rtl_words = words.iter().filter(|w| w.1).count();
     let ltr_words = words.len() - rtl_words;
-    let all = (rtl_words, ltr_words);
-    // The words of a quotation say nothing about the language of the sentence around it.
+    let aside = bracketed_words(text, tokens);
     let quoted = quoted_words(text, tokens);
-    if !quoted.is_empty() {
-        let mut inside = quoted.iter();
-        words.retain(|_| !inside.next().copied().unwrap_or(false));
-    }
+    let features = weigh(text, tokens, &words, &[], &quoted, prior, words.len());
+    // The word being written may be the beginning of another one.
+    let last = words.last().filter(|_| text.ends_with(|c: char| c.is_alphanumeric() || is_combining_mark(c)));
+    let known = words.len() - usize::from(last.is_some());
+    let so_far = if known == words.len() && aside.is_empty() { features } else { weigh(text, tokens, &words, &aside, &quoted, prior, known) };
+    Evidence { rtl_words, ltr_words, features, so_far }
+}
+
+/// The features of `words`, the first `known` of which are taken for what they are.
+fn weigh(
+    text: &str,
+    tokens: &[Token],
+    words: &[(&str, bool)],
+    aside: &[bool],
+    quoted: &[bool],
+    prior: f32,
+    known: usize,
+) -> Features {
+    // The words of a quotation say nothing about the language of the sentence around it, nor do
+    // those in brackets.
+    let is = |of: &[bool], i: usize| of.get(i).copied().unwrap_or(false);
+    let counts = Vec::from_iter((0..words.len()).filter(|&i| !is(aside, i) && !is(quoted, i)));
+    let unknown = counts.iter().filter(|&&i| i >= known).count();
+    let mut words = Vec::from_iter(counts.iter().map(|&i| words[i]));
     // Nor do the openers people drop into any language ("على فكرة your package arrived", "you know
     // what خلينا نلغيها"), when a sentence is left without them.
     let opens = words.first().map(|w| w.1);
@@ -697,6 +759,7 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
     }
     let rtl_words = words.iter().filter(|w| w.1).count();
     let ltr_words = words.len() - rtl_words;
+    let known = words.len().saturating_sub(unknown);
     // Function words are grammar only where their language has more than one word: a lone
     // foreign word ("e" typed into an Arabic sentence, Italian "and" by spelling) is an
     // embedded word, not the matrix language.
@@ -734,7 +797,7 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
                 !*r && {
                     let mut cs = w.chars();
                     let first_upper = cs.next().is_some_and(|c| c.is_uppercase());
-                    first_upper && !is_ltr_function(w)
+                    first_upper && !grammar_of(w, false).function
                 }
             })
             .count();
@@ -765,13 +828,12 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
         ..Features::default()
     };
     // The evidence of grammatical words, taking the first `known` words for what they are.
-    let clause = Vec::from_iter(
-        words.iter().zip(&set).map(|((w, rtl), set)| if *rtl { !set && is_rtl_clause(w) } else { is_ltr_clause(w) }),
-    );
-    let function = Vec::from_iter(words.iter().zip(&set).map(|((w, rtl), set)| {
-        if *rtl { rtl_words >= 2 && !set && is_rtl_function(w) } else { ltr_words >= 2 && is_ltr_function(w) }
+    let known_as = Vec::from_iter(words.iter().map(|&(w, rtl)| grammar_of(w, rtl)));
+    let clause = Vec::from_iter(words.iter().zip(&set).zip(&known_as).map(|(((_, rtl), set), g)| g.clause && !(*rtl && *set)));
+    let function = Vec::from_iter(words.iter().zip(&set).zip(&known_as).map(|(((_, rtl), set), g)| {
+        g.function && if *rtl { rtl_words >= 2 && !set } else { ltr_words >= 2 }
     }));
-    let with_grammar = |known: usize| {
+    {
         let count = |which: &[bool], rtl: bool| {
             words.iter().zip(which).take(known).filter(|((_, r), is)| *r == rtl && **is).count() as f32
         };
@@ -788,7 +850,7 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
         }
         // Words in front of a change of language, as far as they are known.
         let governs = |rtl: bool| {
-            let grammar = |i: usize| function[i] || clause[i] || (!set[i] && !rtl && is_ltr_function(words[i].0));
+            let grammar = |i: usize| function[i] || clause[i] || (!set[i] && !rtl && known_as[i].function);
             (1..words.len()).filter(|&i| words[i].1 != rtl && words[i - 1].1 == rtl && i <= known && grammar(i - 1)).count() as f32
         };
         let (rtl_governs, ltr_governs) = (governs(true), governs(false));
@@ -806,14 +868,36 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
             phrase_ratio: ((rtl_words as f32 + 1.0) / (ltr_things as f32 + 1.0)).ln().clamp(-2.0, 2.0) / 2.0,
             ..features
         }
-    };
-    let unfinished = text.ends_with(|c: char| c.is_alphanumeric() || is_combining_mark(c));
-    Evidence {
-        rtl_words: all.0,
-        ltr_words: all.1,
-        features: with_grammar(words.len()),
-        so_far: with_grammar(words.len() - usize::from(unfinished && !words.is_empty())),
     }
+}
+
+/// Which words (in order) stand in brackets, when a sentence stands around them; empty when there
+/// are none: "Eitan (Hebrew: איתן הבר) is here", "شفته (the new one) امبارح". An open bracket
+/// needs two words before it, and one after a colon or the like is a face ":(".
+fn bracketed_words(text: &str, tokens: &[Token]) -> Vec<bool> {
+    if !text.contains(['(', '[']) {
+        return Vec::new();
+    }
+    let mut open = Vec::new();
+    let mut inside = Vec::new();
+    for t in tokens {
+        match t.kind {
+            TokenKind::Punct => {
+                for (i, c) in text[t.range.clone()].char_indices() {
+                    match c {
+                        '(' | '[' if !text[..t.range.start + i].ends_with([':', ';', '=', '-', '\'']) => open.push(c),
+                        ')' if open.last() == Some(&'(') => drop(open.pop()),
+                        ']' if open.last() == Some(&'[') => drop(open.pop()),
+                        _ => {}
+                    }
+                }
+            }
+            TokenKind::RtlWord | TokenKind::LtrWord => inside.push(!open.is_empty()),
+            _ => {}
+        }
+    }
+    let outer = inside.iter().filter(|inside| !**inside).count();
+    if outer == inside.len() || outer == 0 || (!open.is_empty() && outer < 2) { Vec::new() } else { inside }
 }
 
 /// Which words (in order) stand inside a quotation, when a sentence stands around it; empty when
@@ -883,10 +967,10 @@ impl Model {
 /// phrases, log word ratio, run balance, quotation frame, RTL opening, LTR opening, clause
 /// words, log phrase ratio, governed switches, RTL and LTR first word of a quiet message, prior of a quiet message.
 pub const MODEL: Model = Model {
-    bias: 0.626,
+    bias: 0.680,
     weights: [
-        0.723, 0.465, 0.346, 0.624, 1.015, 0.218, 0.025, 0.002, 0.291, 0.279, 0.096, 0.578, 0.646, 0.478,
-        0.375, -0.455, 1.059, 0.577, 0.665, 0.177, 0.258, 0.068,
+        0.675, 0.401, 0.351, 0.572, 0.962, 0.180, 0.015, 0.001, 0.277, 0.263, 0.077, 0.537, 0.625, 0.417,
+        0.334, -0.419, 1.196, 0.509, 0.726, 0.110, 0.092, 0.057,
     ],
 };
 
@@ -894,10 +978,10 @@ pub const MODEL: Model = Model {
 /// of messages (cut at and inside every word), each labelled with the direction of the whole. The
 /// conversation counts as in [`MODEL`]. Printed by the same trainer.
 pub const WRITING: Model = Model {
-    bias: 0.801,
+    bias: 0.865,
     weights: [
-        0.519, 0.217, 0.398, 0.217, 1.364, 0.564, 0.165, 0.009, 0.127, 0.279, -0.459, 0.628, 0.270, 1.004,
-        1.359, -1.666, 1.454, 0.511, 1.180, 0.382, 0.581, 0.068,
+        0.420, 0.179, 0.431, 0.057, 1.369, 0.442, 0.194, 0.008, 0.199, 0.263, -0.508, 0.507, 0.164, 0.916,
+        1.233, -1.713, 1.689, 0.500, 1.336, 0.290, 0.467, 0.057,
     ],
 };
 
@@ -1039,7 +1123,7 @@ const OPENING_FORMULAS: &[&str] = &[
     "i love you", "love you", "love u", "i miss you", "miss you", "see you", "see u", "see you later", "take care", "excuse me",
     "yeah", "yep", "yup", "nope", "nah", "sure", "cool", "nice", "perfect", "great", "exactly", "wait", "listen", "look", "habibi",
     "wallah", "wallahi", "yalla", "inshallah", "inchallah", "hamdulillah", "alhamdulillah", "mashallah", "je t'aime", "s'il te plaît",
-    "d'accord", "bien sûr", "ça va", "te quiero", "te amo", "por favor", "vale", "bitte", "genau", "tamam", "canım",
+    "d'accord", "bien sûr", "ça va", "on y va", "c'est bon", "allez", "te quiero", "te amo", "por favor", "vale", "bitte", "genau", "tamam", "canım",
 ];
 
 /// [`OPENING_FORMULAS`] split into words, normalised once, by their first word.
@@ -1058,7 +1142,7 @@ fn opening_formulas() -> &'static HashMap<String, Vec<Vec<String>>> {
 /// Which of `words` (word, right to left?) are part of a set phrase of [`OPENING_FORMULAS`], or
 /// of a vocative ("يا" and the one it calls).
 fn set_phrase_words(words: &[(&str, bool)]) -> Vec<bool> {
-    let normal: Vec<String> = words.iter().map(|(w, _)| normalize_rtl(&w.to_lowercase())).collect();
+    let normal: Vec<String> = words.iter().map(|(w, rtl)| if *rtl { normalize_rtl(w) } else { normalize_rtl(&w.to_lowercase()) }).collect();
     let mut set = vec![false; words.len()];
     let mut i = 0;
     while i < normal.len() {
@@ -1238,9 +1322,8 @@ impl Isolated {
 ///   versions) are isolated left to right, a run of numbers separated by single spaces as one;
 /// - phrases of the other direction (from the first to the last word of a run without a word of
 ///   the paragraph's direction) are isolated in their own direction, with their inner spaces and
-///   punctuation, so "Hello, how are you" inside Arabic keeps its order. Punctuation attached to
-///   the phrase's last word stays with it when the sentence continues after it; at the end of
-///   the paragraph it stays the sentence's own.
+///   punctuation, so "Hello, how are you" inside Arabic keeps its order. Punctuation after the
+///   phrase's last word is the line's, but for what belongs to the phrase itself ([`phrase_end`]).
 pub fn isolate_line(text: &str, rtl: bool) -> Isolated {
     isolate_line_framed(text, rtl, true)
 }
@@ -1268,6 +1351,14 @@ pub(crate) fn isolate_line_framed(text: &str, rtl: bool, digit_frames: bool) -> 
     // A number that starts the next phrase ("5 GB" inside Arabic: a quantity and its unit).
     let mut phrase_start: Option<usize> = None;
     let words_of_phrase = phrase_words(text, &tokens, opposite);
+    // A time belongs to the words before it ("ב-10:30 Zoom"), unless it says which half of the day.
+    let is_quantity = |k: usize, unit: usize| {
+        !text[tokens[k].range.clone()].contains(':')
+            || tokens.get(unit).is_some_and(|t| {
+                let unit = text[t.range.clone()].to_ascii_lowercase();
+                matches!(unit.trim_end_matches('.'), "a" | "p" | "am" | "pm" | "a.m" | "p.m" | "gmt" | "utc")
+            })
+    };
 
     let mut i = 0;
     while i < tokens.len() {
@@ -1289,38 +1380,26 @@ pub(crate) fn isolate_line_framed(text: &str, rtl: bool, digit_frames: bool) -> 
                 if single_space(last_word + 1) && lone_number(last_word + 2) {
                     last_word += 2;
                 }
-                let start = phrase_start.take().unwrap_or(t.range.start);
-                let mut end = tokens[last_word].range.end;
-                // Attached punctuation, kept inside when the sentence continues.
-                let mut k = last_word + 1;
-                while k < tokens.len() && tokens[k].kind == TokenKind::Punct {
-                    let p = &text[tokens[k].range.clone()];
-                    // Brackets stay outside (they mirror with the paragraph); Arabic and Hebrew
-                    // punctuation belongs to the right-to-left sentence ("على Zoom، والرابط").
-                    if p.chars().all(|c| matches!(c, '(' | '[' | '{' | ')' | ']' | '}'))
-                        || p.chars().any(|c| RTL_PUNCT.contains(&c))
-                    {
-                        break;
-                    }
-                    k += 1;
+                // So does one joined to its last word: "ב-10:30" inside English, "CO₂" inside Arabic.
+                else if let Some(k) = joined_number(text, &tokens, last_word).filter(|&k| lone_number(k)) {
+                    last_word = k;
                 }
-                let continues = tokens[k..]
+                let start = phrase_start.take().unwrap_or(t.range.start);
+                let word_end = tokens[last_word].range.end;
+                let after = tokens[last_word + 1..].iter().take_while(|t| t.kind == TokenKind::Punct).count();
+                let stop = tokens[last_word + after].range.end;
+                let continues = tokens[last_word + after + 1..]
                     .iter()
                     .find(|t| t.kind != TokenKind::Space)
                     .is_some_and(|t| t.kind == same);
-                if continues && k > last_word + 1 {
-                    end = tokens[k - 1].range.end;
-                } else if !continues && is_own_sentence(text, &tokens[..i], &words_of_phrase[i..=last_word]) {
-                    // At the end of the line it is the paragraph's, unless the phrase is a sentence
-                    // of its own: "سلام! How was your trip?" asks in English.
-                    let ends = |c: char| matches!(c, '.' | '!' | '?' | '…') || (!rtl && matches!(c, '؟' | '۔'));
-                    end = tokens[last_word + 1..]
-                        .iter()
-                        .take_while(|t| t.kind == TokenKind::Punct && text[t.range.clone()].chars().all(ends))
-                        .last()
-                        .map_or(end, |t| t.range.end);
-                }
+                let own_sentence = is_own_sentence(text, &tokens[..i], &words_of_phrase[i..=last_word], continues);
+                let end = phrase_end(text, start..word_end, stop, rtl, own_sentence);
                 spans.push((start, end, phrase_open));
+                // Numbers with separators keep their order inside a right-to-left phrase too:
+                // "الفصل 3-5" would read "5-3".
+                if !rtl {
+                    number_runs(text, &tokens[i..], end, &mut spans);
+                }
                 // Skip everything inside the phrase.
                 while i < tokens.len() && tokens[i].range.start < end {
                     i += 1;
@@ -1365,26 +1444,15 @@ pub(crate) fn isolate_line_framed(text: &str, rtl: bool, digit_frames: bool) -> 
                 }
             }
             TokenKind::Number if rtl && lone_number(i) && single_space(i + 1)
-                && words_of_phrase.get(i + 2) == Some(&true) =>
+                && words_of_phrase.get(i + 2) == Some(&true)
+                && is_quantity(i, i + 2) =>
             {
                 // "5 GB", "3 iPhones": the number opens the phrase that follows it.
                 phrase_start = Some(t.range.start);
             }
             TokenKind::Number if rtl => {
-                // Join numbers separated by single spaces or dashes: "+972 50 123 4567".
-                let mut j = i;
-                while j + 2 < tokens.len()
-                    && tokens[j + 1].kind == TokenKind::Space
-                    && text[tokens[j + 1].range.clone()] == *" "
-                    && tokens[j + 2].kind == TokenKind::Number
-                {
-                    j += 2;
-                }
-                let s = &text[t.range.start..tokens[j].range.end];
-                if j > i || s.chars().any(|c| !is_any_digit(c)) {
-                    spans.push((t.range.start, tokens[j].range.end, LRI));
-                }
-                i = j + 1;
+                let j = i + number_run(text, &tokens[i..], &mut spans);
+                i = j;
                 continue;
             }
             _ => {}
@@ -1427,15 +1495,129 @@ pub(crate) fn isolate_line_framed(text: &str, rtl: bool, digit_frames: bool) -> 
     Isolated { text: out, inserts, ..Isolated::default() }
 }
 
-/// Whether an embedded phrase (`words`: which of its tokens are words) is a sentence of its own:
-/// two words or more, right after the end of the sentence `before` it.
-fn is_own_sentence(text: &str, before: &[Token], words: &[bool]) -> bool {
-    let after_a_sentence = before
+/// Isolates the number `tokens` begin with, together with those after it that are separated by
+/// single spaces ("+972 50 123 4567"), when its parts could change places. Returns how many tokens
+/// it takes.
+fn number_run(text: &str, tokens: &[Token], spans: &mut Vec<(usize, usize, &'static str)>) -> usize {
+    let mut last = 0;
+    while last + 2 < tokens.len()
+        && tokens[last + 1].kind == TokenKind::Space
+        && text[tokens[last + 1].range.clone()] == *" "
+        && tokens[last + 2].kind == TokenKind::Number
+    {
+        last += 2;
+    }
+    let run = tokens[0].range.start..tokens[last].range.end;
+    if last > 0 || text[run.clone()].chars().any(|c| !is_any_digit(c)) {
+        spans.push((run.start, run.end, LRI));
+    }
+    last + 1
+}
+
+/// [`number_run`] for every number of a phrase, which ends at `end`.
+fn number_runs(text: &str, tokens: &[Token], end: usize, spans: &mut Vec<(usize, usize, &'static str)>) {
+    let tokens = &tokens[..tokens.iter().take_while(|t| t.range.end <= end).count()];
+    let mut k = 0;
+    while k < tokens.len() {
+        k += if tokens[k].kind == TokenKind::Number { number_run(text, &tokens[k..], spans) } else { 1 };
+    }
+}
+
+/// The number written against the word `tokens[word]`, with nothing between them or a hyphen and a
+/// currency sign: "ב8", "ל-20", "כ-₪20", "CO₂".
+///
+/// Not after a word that is itself written against something: an Arabic word typed into a phone
+/// number divides it ("12عربي3-4567"), and does not take the rest.
+fn joined_number(text: &str, tokens: &[Token], word: usize) -> Option<usize> {
+    if text[..tokens[word].range.start].chars().next_back().is_some_and(|c| !c.is_whitespace() && !is_opening(c)) {
+        return None;
+    }
+    let between = tokens[word + 1..].iter().take_while(|t| t.kind == TokenKind::Punct).count();
+    let number = word + 1 + between;
+    let joins = |c: char| matches!(c, '-' | '\u{2010}' | '\u{2011}' | '–' | '־' | '₪' | '$' | '€' | '£');
+    (tokens.get(number)?.kind == TokenKind::Number
+        && text[tokens[word].range.end..tokens[number].range.start].chars().all(joins))
+    .then_some(number)
+}
+
+/// Whether an embedded phrase (`words`: which of its tokens are words) is a sentence of its own: two
+/// words or more, right after the end of the sentence `before` it or a colon, or at the start of a
+/// line that goes on after it (`continues`).
+fn is_own_sentence(text: &str, before: &[Token], words: &[bool], continues: bool) -> bool {
+    let starts = match before.iter().rev().find(|t| !matches!(t.kind, TokenKind::Space | TokenKind::Emoji)) {
+        Some(t) => t.kind == TokenKind::Punct && text[t.range.clone()].ends_with(['.', '!', '?', '…', '؟', '۔', ':']),
+        None => continues,
+    };
+    starts && words.iter().filter(|word| **word).count() >= 2
+}
+
+/// Where the embedded phrase `text[phrase]` ends, with those of the marks written against it (up to
+/// `stop`) that are its own and not the line's: the line's commas and full stops stay on the far
+/// side of a foreign word, where the line goes on ("אכלתי pizza, והלכתי").
+fn phrase_end(text: &str, phrase: Range<usize>, stop: usize, rtl: bool, own_sentence: bool) -> usize {
+    let ends_sentence = |c: char| matches!(c, '.' | '!' | '?' | '…');
+    // A phrase that fills its quotes or brackets has the marks before the closing one.
+    let holder = text[..phrase.start].chars().next_back().and_then(closing_of);
+    let fills = holder.is_some_and(|closing| {
+        text[phrase.end..stop].trim_start_matches(|c| ends_sentence(c) || c == ',').starts_with(closing)
+    });
+    let mut end = phrase.end;
+    for c in text[phrase.end..stop].chars() {
+        let inside = &text[phrase.start..end];
+        let its_own = match c {
+            ')' | ']' | '}' | '"' | '”' | '»' | '\'' | '’' => closes(inside, c),
+            // "C++", "C#", "Disney+".
+            '+' | '#' | '™' | '®' | '©' => true,
+            '.' if is_abbreviated(inside) => true,
+            ',' => fills,
+            c if ends_sentence(c) => own_sentence || fills,
+            // "كيفك؟" inside English; in a right-to-left line they are the line's.
+            c => !rtl && RTL_PUNCT.contains(&c),
+        };
+        if !its_own {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    end
+}
+
+fn closing_of(opening: char) -> Option<char> {
+    Some(match opening {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '"' => '"',
+        '\'' => '\'',
+        '“' | '„' => '”',
+        '‘' => '’',
+        '«' => '»',
+        _ => return None,
+    })
+}
+
+/// Whether `mark` closes one that was opened in `inside`.
+fn closes(inside: &str, mark: char) -> bool {
+    let count = |wanted: char| inside.chars().filter(|&c| c == wanted).count();
+    let opened: usize = "([{“„‘«".chars().filter(|&c| closing_of(c) == Some(mark)).map(count).sum();
+    // Straight quotes open and close alike; an apostrophe stands between letters.
+    match mark {
+        '"' => count('"') % 2 == 1,
+        '\'' => inside.starts_with('\'') || inside.contains(" '"),
+        _ => opened > count(mark),
+    }
+}
+
+/// Whether a dot after `inside` is that of an abbreviation: "Dr.", "p.m.", "etc."
+fn is_abbreviated(inside: &str) -> bool {
+    let word = inside.rsplit(|c: char| !c.is_alphabetic()).next().unwrap_or("");
+    if word.chars().count() == 1 {
+        // "p. m", "U.S": a letter after a letter with a dot.
+        return inside[..inside.len() - word.len()].trim_end().ends_with('.');
+    }
+    ["dr", "mr", "mrs", "ms", "prof", "inc", "ltd", "corp", "jr", "sr", "vs", "etc"]
         .iter()
-        .rev()
-        .find(|t| !matches!(t.kind, TokenKind::Space | TokenKind::Emoji))
-        .is_some_and(|t| t.kind == TokenKind::Punct && text[t.range.clone()].ends_with(['.', '!', '?', '…', '؟', '۔']));
-    after_a_sentence && words.iter().filter(|word| **word).count() >= 2
+        .any(|known| word.eq_ignore_ascii_case(known))
 }
 
 /// Which tokens are words of a phrase of direction `opposite` (embedded in a paragraph of the
@@ -1984,6 +2166,62 @@ mod tests {
     }
 
     #[test]
+    fn punctuation_after_a_foreign_phrase_belongs_to_the_line() {
+        // What divides the sentence around the phrase stays the sentence's, as in plain Unicode.
+        assert_eq!(shown("אכלתי pizza, והלכתי", true), "אכלתי <L>pizza</>, והלכתי");
+        assert_eq!(shown("كلت pizza. وبعدين رحت", true), "كلت <L>pizza</>. وبعدين رحت");
+        assert_eq!(shown("I ate فلافل, then left", false), "I ate <R>فلافل</>, then left");
+        assert_eq!(shown("Thanks! תודה רבה", true), "<L>Thanks</>! תודה רבה");
+        // The mark that ends a sentence of its own is that sentence's.
+        assert_eq!(shown("How are you? أنا بخير", true), "<L>How are you?</> أنا بخير");
+        assert_eq!(shown("قال: see you there! وراح", true), "قال: <L>see you there!</> وراح");
+        assert_eq!(shown("he asked كيفك؟ and left", false), "he asked <R>كيفك؟</> and left");
+        // So is the dot of an abbreviation, and the signs of a name.
+        assert_eq!(shown("بكرا 3 p.m. عند سامي", true), "بكرا <L>3 p.m.</> عند سامي");
+        assert_eq!(shown("شفت Dr. محمد", true), "شفت <L>Dr.</> محمد");
+        assert_eq!(shown("بتعلم C++", true), "بتعلم <L>C++</>");
+    }
+
+    #[test]
+    fn quotes_and_brackets_stay_around_what_they_hold() {
+        assert_eq!(shown("השיר \"Hello\" יפה", true), "השיר \"<L>Hello</>\" יפה");
+        assert_eq!(shown("הסרט \"Night Court\", ואז", true), "הסרט \"<L>Night Court</>\", ואז");
+        assert_eq!(shown("سألني \"How are you?\" ورحت", true), "سألني \"<L>How are you?</>\" ورحت");
+        assert_eq!(shown("(see you soon!) قال", true), "(<L>see you soon!</>) قال");
+        // One that opens inside the phrase closes inside it.
+        assert_eq!(shown("خدمة Service Platform (SDP) جديدة", true), "خدمة <L>Service Platform (SDP)</> جديدة");
+        assert_eq!(shown("שמעתי What More (Remix)", true), "שמעתי <L>What More (Remix)</>");
+        assert_eq!(shown("قال the \"new\" one", true), "قال <L>the \"new\" one</>");
+        assert_eq!(shown("he said كلمة (سر) ok", false), "he said <R>كلمة (سر)</> ok");
+    }
+
+    #[test]
+    fn a_number_joined_to_a_word_is_drawn_with_it() {
+        for word in ["ב-10:30", "ל-20", "ב־10:30", "כ-₪20", "ב8", "الساعة-10:30"] {
+            let drawn = shown(&format!("meet {word} ok"), false).replace("<L>", "").replacen("</> ok", " ok", 1);
+            assert_eq!(drawn.replace("</>", ""), format!("meet <R>{word} ok"));
+        }
+        assert_eq!(shown("read الفصل 3-5 today", false), "read <R>الفصل <L>3-5</></> today");
+        assert_eq!(shown("فيه CO₂ كثير", true), "فيه <L>CO₂</> كثير");
+        assert_eq!(shown("from חיפה - 5 ok", false), "from <R>חיפה</> - 5 ok");
+        // A time is no quantity: it belongs to the words before it.
+        assert_eq!(shown("הפגישה ב-10:30 Zoom", true), "הפגישה ב-<L>10:30</> <L>Zoom</>");
+        assert_eq!(shown("الاجتماع الساعة 10:30 Zoom meeting", true), "الاجتماع الساعة <L>10:30</> <L>Zoom meeting</>");
+        assert_eq!(shown("نلتقي 10:30 PM على Zoom", true), "نلتقي <L>10:30 PM</> على <L>Zoom</>");
+    }
+
+    #[test]
+    fn a_conjugated_verb_tells_whose_sentence_it_is() {
+        for text in ["the wifi password غيرته", "my boss and my neighbour طلعوا قرايب", "George and Tony سكرتهم بتعقد", "the last episode נרדמתי באמצע"] {
+            assert!(paragraph_intent(text, 0.0).rtl, "{text}");
+        }
+        // A noun does not, though it has the root of one.
+        for text in ["I like صورتي in this one", "what a good فكرة that was", "my فندق has no pool"] {
+            assert!(!paragraph_intent(text, 0.0).rtl, "{text}");
+        }
+    }
+
+    #[test]
     fn a_lone_foreign_word_never_flips_a_paragraph() {
         // Typing "eb" (and an Arabic word inside it) into an Arabic sentence, letter by letter.
         for text in ["كتابة انجليزي e", "كتابة انجليزي eb", "كتابة انجليزي eع", "كتابة انجليزي eعديb"] {
@@ -2017,6 +2255,9 @@ mod tests {
             ("אני בדרך to the airport עכשיו", true),
             ("I wrote كتابة عربي today in class", false),
             ("Please send me الملف الجديد", false),
+            // What stands in brackets is not the sentence, closed or not.
+            ("Our neighbour (Arabic: أمل سعد غريب) is a writer", false),
+            ("رحنا على المطعم (the new one next to the bank) وكان حلو", true),
         ] {
             let turns = typed(sentence);
             assert!(turns.len() == 1 && turns[0].0 == rtl, "{sentence}: {turns:?}");

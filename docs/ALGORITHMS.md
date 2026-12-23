@@ -119,7 +119,7 @@ When a link comes up (after the handshake of HLD §7.1), both sides run the same
 
 | Step | Sent | Typical size |
 |---|---|---|
-| 1 | `Hello{period, caps: frame size, uplink, metered, battery class, store free}` | 16 B |
+| 1 | `Hello{period, caps: frame size, uplink, metered, battery class, store free: yes or no}` | 16 B |
 | 2 | Ack offer: a Bloom filter of the `ack_commit`s this node holds acks for, newest first within the budget (10 bits each; M5a: it fills its frame, M2 §3.6). The peer tests the commits of the bundles it carries and asks for the matches; this node sends those 16 B `ack_secret`s; the peer hashes each against the bundle before purging. How much it may ask for, and of what: M2 §4.4. Every contact is a first contact: link identities rotate, so there is no "since last seen". | ≤ 0.5 KB + 16 B per match |
 | 3 | Interest filter `I` | 0.4 KB |
 | 4 | Bundles the peer's `I` matches (case D below), ordered by priority, then oldest first; those that were there before the link wait for the peer's first step 5 (§4.4) | — |

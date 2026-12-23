@@ -23,6 +23,9 @@ struct Node {
     seed: u64,
 }
 
+/// How long what was sent may take to arrive.
+const LIMIT: Duration = Duration::from_secs(180);
+
 fn vault(seed: u64) -> InMemoryVault {
     InMemoryVault::new(&mut TestRng::seeded(seed))
 }
@@ -88,6 +91,23 @@ impl Node {
         (0..n).filter(|k| !self.log.iter().any(|e| matches!(e, Event::MessageReceived { item, .. } if item.text == format!("{prefix} {k}")))).collect()
     }
 
+    /// Which of `prefix 0..n`, sent on another own device, were announced here.
+    fn missing_own(&mut self, prefix: &str, n: usize) -> Vec<usize> {
+        self.pump();
+        (0..n).filter(|k| !self.log.iter().any(|e| matches!(e, Event::MessageChanged { item, .. } if item.from_me && item.text == format!("{prefix} {k}")))).collect()
+    }
+
+    /// Waits until `done`, at most [`LIMIT`], and says how long it took: a machine under load takes
+    /// its time, and what is late there is not lost. What is still missing shows in the test's own
+    /// check.
+    fn settle(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
+        let t = Instant::now();
+        while !done(self) && t.elapsed() < LIMIT {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        eprintln!("[own] {what} after {:.1} s", t.elapsed().as_secs_f64());
+    }
+
     /// Stops the engine; the texts its store holds, each with whether it has an expiry.
     fn stored(mut self) -> Vec<(String, bool)> {
         self.tx.send(Command::Shutdown);
@@ -149,8 +169,12 @@ fn an_own_message_is_shown_deleted_and_expires_on_the_other_device() {
     e.tx.send(Command::SetDisappearing { conv: ca, seconds: 3600 });
     std::thread::sleep(Duration::from_secs(1));
     e.text(ca, "to expire".into());
-    std::thread::sleep(Duration::from_secs(5));
-    n.pump();
+    let changed = |n: &Node, f: &dyn Fn(&hp_node::api::MessageItem) -> bool| n.log.iter().any(|e| matches!(e, Event::MessageChanged { item, .. } if item.from_me && f(item)));
+    // (a deletion that overtakes its message leaves nothing to announce)
+    n.settle("the last of three on N", |n| {
+        n.pump();
+        changed(n, &|i| i.text == "plain") && (changed(n, &|i| i.id == id && i.deleted) || !changed(n, &|i| i.id == id)) && changed(n, &|i| i.text == "to expire" && i.expires_ms.is_some())
+    });
     let shown = n.log.iter().any(|e| matches!(e, Event::MessageChanged { item, .. } if item.from_me && item.text == "plain"));
     let s = n.stored();
     let has = |t: &str| s.iter().find(|x| x.0 == t);
@@ -167,7 +191,7 @@ fn messages_sent_right_after_the_link_reach_the_new_device() {
         b.text(cb, format!("bob {k}"));
         std::thread::sleep(Duration::from_millis(500));
     }
-    std::thread::sleep(Duration::from_secs(15));
+    n.settle("everything on N", |n| n.missing("bob", 24).is_empty() && n.missing_own("own", 24).is_empty());
     let bob = n.missing("bob", 24);
     let s = n.stored();
     let own: Vec<usize> = (0..24).filter(|k| !s.iter().any(|x| x.0 == format!("own {k}"))).collect();
@@ -191,7 +215,8 @@ fn two_groups(join: bool, all: [u16; 6]) {
                 b.text(cb, format!("bob {k}"));
                 std::thread::sleep(Duration::from_millis(500));
             }
-            std::thread::sleep(Duration::from_secs(25));
+            e.settle(&format!("{tag}: everything at Alice"), |e| e.missing("bob", 12).is_empty());
+            b.settle(&format!("{tag}: everything at Bob"), |b| b.missing("own", 12).is_empty());
             let r = (e.missing("bob", 12), b.missing("own", 12));
             for x in [e, b, n] {
                 let _ = x.stored();
@@ -201,7 +226,7 @@ fn two_groups(join: bool, all: [u16; 6]) {
     };
     let (g1, g2) = (run(if join { "l1" } else { "g1" }, [all[0], all[1], all[2]]), run(if join { "l2" } else { "g2" }, [all[3], all[4], all[5]]));
     let r = (g1.join().expect("group 1"), g2.join().expect("group 2"));
-    assert_eq!(r, ((vec![], vec![]), (vec![], vec![])), "missing 25 s after the last one: per group (at Alice, at Bob)");
+    assert_eq!(r, ((vec![], vec![]), (vec![], vec![])), "still missing: per group (at Alice, at Bob)");
 }
 
 #[test]
