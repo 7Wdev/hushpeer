@@ -804,7 +804,7 @@ The inviter keeps the manifest of a provisional contact in the session state's p
 
 **Expiry**: `provisional_tick(now_ms)` deletes provisional contacts whose `provisional_until_ms` has passed, as in the fail case.
 
-**A finished join goes with its contact** (orch's ruling, 2026-12-23). When a contact is removed (the two cases above, an own device's `ContactRemoved` (M5a §4.2), and a block, §8.5), the `joining` row of a finished join (state 4) by that account's invite is deleted in the same transaction. The row holds the inviter's bundle, from which the device it names would stay known here, so that a later setup from it would open a session; and the sealed link. Being a contact again takes a new invite. A join under way (states 1 to 3: a new invite of that account opened meanwhile) stays, and so does the session its request made (the one whose `setup_id` is the stored setup's), because the inviter answers in it; every other session with the account goes. A block leaves such a join's row but no session.
+**A finished join goes with its contact** (orch's ruling, 2026-12-23). When a contact is removed (the two cases above, an own device's `ContactRemoved` (M5a §4.2), and a block, §8.5), the `joining` row of a finished join (state 4) by that account's invite is deleted in the same transaction. The row holds the inviter's bundle, from which the device it names would stay known here, so that a later setup from it would open a session; and the sealed link. Being a contact again takes a new invite. A join under way (states 1 to 3: a new invite of that account opened meanwhile) stays, and so does the session its request made (the one whose `setup_id` is the stored setup's), because the inviter answers in it; every other session with the account goes. That is the rule for a removal only: **a block ends a join under way too** (orch's ruling, 2026-12-23; §8.5).
 
 **Tests**:
 
@@ -942,7 +942,7 @@ In one transaction:
 
 1. Insert into `blocklist`.
 2. Delete every session, skipped key and prekey record of that account's devices.
-3. Delete its pending requests, and its contact row if any (its manifest is kept, to recognise its devices), and the finished join by its invite (§6.9).
+3. Delete its pending requests, and its contact row if any (its manifest is kept, to recognise its devices), and the join by its invite, finished or under way (§6.9). With a join under way go what it had on its way out: its request's fragments and the rows to the inviter in `outbox`, the first messages waiting in `join_queue` (M4 §15.21) and the `contact_route` to the invite's tag. The driver drops the same from memory (the request being built or re-built, rows not in the outbox yet, the router's bundles). Joining later takes a new invite.
 4. Request a rotation (§8.2).
 
 After that:
