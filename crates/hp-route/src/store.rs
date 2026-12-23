@@ -435,9 +435,12 @@ impl Stores {
             }
             StoreKind::Mailbox(o) => {
                 let quota = self.mailbox_quota(&o, q);
+                // M5a §5.4: a cap that has shrunk below what is held drops none of it. A new bundle
+                // takes one place, and the total does not grow
+                let total = q.mailbox_total.max(self.used_mailbox_total);
                 loop {
                     let over_owner = self.used_mailbox.get(&o).copied().unwrap_or(0) + ITEM_SIZE > quota;
-                    let over_total = self.used_mailbox_total + ITEM_SIZE > q.mailbox_total;
+                    let over_total = self.used_mailbox_total + ITEM_SIZE > total;
                     if !over_owner && !over_total {
                         break;
                     }
@@ -625,7 +628,8 @@ impl Stores {
         Ok(())
     }
 
-    /// `used ≤ quota` for every store (check 7), and for an anchor's holds (M4 §6.1, §6.3).
+    /// `used ≤ quota` for every store (check 7), and for an anchor's holds (M4 §6.1, §6.3). Not for
+    /// the mailboxes' total while a cap that has shrunk is below it (`Input::SetMailboxCap`).
     pub fn within(&self, q: &Quotas) -> bool {
         self.own_bytes() <= q.own
             && self.used_relay <= q.relay

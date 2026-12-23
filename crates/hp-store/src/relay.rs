@@ -102,6 +102,18 @@ impl RelayStore {
         Ok(Self { conn })
     }
 
+    /// The total cap now.
+    pub fn cap(&self) -> Result<u64> {
+        let c: i64 = self.conn.query_row("SELECT cap FROM totals WHERE id = 1", [], |r| r.get(0))?;
+        Ok(c.max(0) as u64)
+    }
+
+    /// Sets the total cap. Nothing is deleted: a cap below what is stored only refuses new items.
+    pub fn set_cap(&mut self, cap: u64) -> Result<()> {
+        self.conn.execute("UPDATE totals SET cap = ?1 WHERE id = 1", [i64::try_from(cap).unwrap_or(i64::MAX)])?;
+        Ok(())
+    }
+
     /// The bucket for `(kind, owner)`, created with `quota` bytes if new. An existing bucket's
     /// quota is updated to `quota`.
     pub fn ensure_bucket(&mut self, kind: BucketKind, owner: &[u8], quota: u64) -> Result<i64> {
@@ -690,5 +702,22 @@ mod piece_tests {
         r.put(a, &[1; 16], 0, 10, 1_000, &[1; 100], PutPolicy::Reject).unwrap();
         assert!(!r.bucket_empty(BucketKind::Mailbox, A, 999).unwrap());
         assert!(r.bucket_empty(BucketKind::Mailbox, A, 1_000).unwrap(), "expired at its expiry");
+    }
+
+    /// A cap set later: a larger one lets more in, one below what is stored deletes nothing and
+    /// only refuses.
+    #[test]
+    fn a_cap_set_later_deletes_nothing() {
+        let mut r = store(1000);
+        let b = r.ensure_bucket(BucketKind::Mailbox, A, 1 << 20).unwrap();
+        let put = |r: &mut RelayStore, i: u8| r.apply(&[RelayOp::Put { bucket: b, item_id: &[i; 16], rank: 0, arrival_ms: 1, expires_ms: 9, bytes: &[0; 436] }]).unwrap();
+        assert_eq!((put(&mut r, 1), put(&mut r, 2), put(&mut r, 3)), (0, 0, 1), "two of 500 B fit");
+        r.set_cap(1500).unwrap();
+        assert_eq!((put(&mut r, 3), put(&mut r, 4)), (0, 1));
+        r.set_cap(100).unwrap();
+        assert_eq!((r.cap().unwrap(), r.kind_used(BucketKind::Mailbox).unwrap()), (100, 1500));
+        assert_eq!(put(&mut r, 4), 1);
+        r.set_cap(1500).unwrap();
+        r.check_invariant().unwrap();
     }
 }
