@@ -762,8 +762,9 @@ fn told_over_a_stop(author: bool, case: Case, stop: Option<(usize, Stop)>, behin
     let own = if author { vec![x.clone()] } else { vec![] };
     give(&mut t.r[0], author, x, T0, &mut TestRng::seeded(3));
     // until its hand-over an own bundle goes ahead of others' of its class (ALGORITHMS §4.3), so
-    // there are others beside it only by L, whose class is its own. With a transaction lost, the
-    // hand-over may be forgotten, by the author as by the relay
+    // there are others beside it only by L, whose class is its own. With a transaction lost,
+    // both have forgotten the hand-over, and an author's bundle goes ahead of relayed ones until its
+    // hand-over (M4 §14.1, "Not closed by it")
     if case == Case::L && !behind {
         for s in 2..4u8 {
             t.r[0].step(Input::OracleBundle { bundle: stranger(s, T0) }, T0, &mut TestRng::seeded(4));
