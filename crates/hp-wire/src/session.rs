@@ -490,6 +490,10 @@ impl DeviceMessage {
         if self.forward && (self.conv_peer.is_none() || self.orig_device.is_none() || !matches!(self.body, DmBody::Inline(_) | DmBody::Pointer { .. })) {
             return Err(oor(Field::Flags, 1));
         }
+        // a setup without content is about no conversation (M1b §3.4 step 7)
+        if self.conv_peer.is_some() && matches!(self.body, DmBody::Setup { content: None, .. }) {
+            return Err(oor(Field::Flags, 1));
+        }
         v.push(dt);
         v.push(u8::from(self.conv_peer.is_some()) | (u8::from(self.orig_device.is_some()) << 1) | (u8::from(self.forward) << 2));
         if let Some(p) = &self.conv_peer {
@@ -596,6 +600,9 @@ impl DeviceMessage {
         };
         r.finish()?;
         if orig_device.is_some() && !matches!(body, DmBody::Inline(_) | DmBody::Pointer { .. }) {
+            return Err(oor(Field::Flags, 1));
+        }
+        if conv_peer.is_some() && matches!(body, DmBody::Setup { content: None, .. }) {
             return Err(oor(Field::Flags, 1));
         }
         Ok(Self { conv_peer, orig_device, forward, body })

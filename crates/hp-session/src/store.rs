@@ -313,11 +313,12 @@ pub fn commit_rows(
 }
 
 /// The driver's tick (D10): runs `Device::tick`, commits what it purged, and so also runs a
-/// checkpoint that the 1 s limit held back, now that at least 1 s has passed.
-pub fn tick(store: &mut Store, dev: &mut Device, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<(), StoreError> {
-    dev.tick(now_ms);
+/// checkpoint that the 1 s limit held back, now that at least 1 s has passed. Returns what
+/// `Device::tick` does.
+pub fn tick(store: &mut Store, dev: &mut Device, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<crate::Event>, StoreError> {
+    let evs = dev.tick(now_ms);
     commit(store, dev, &[], now_ms, rng)?;
-    Ok(())
+    Ok(evs)
 }
 
 /// The app goes to the background (D10): checkpoint at once, whatever the limit.

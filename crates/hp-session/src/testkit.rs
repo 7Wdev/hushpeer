@@ -149,6 +149,8 @@ pub struct Script {
     pub name: String,
     pub seed: u64,
     pub now: u64,
+    /// `rule5 off`: M1b §3.7 rule 5 is not applied (`skip_limit` tests the limit itself).
+    pub rule5: bool,
     pub devices: Vec<ScriptDevice>,
     /// `(1-based file line, t_ms, op)`.
     pub ops: Vec<(usize, u64, Op)>,
@@ -159,6 +161,7 @@ impl Script {
         let mut name = String::new();
         let mut seed = None;
         let mut now = 0;
+        let mut rule5 = true;
         let mut devices = Vec::new();
         let mut ops = Vec::new();
         let mut header = false;
@@ -185,6 +188,7 @@ impl Script {
                     now = w.get(1).ok_or_else(|| err("now"))?.parse::<u64>().map_err(|_| err("now"))?;
                     last_t = now;
                 }
+                "rule5" if w == ["rule5", "off"] && last_t != 0 && devices.is_empty() && ops.is_empty() => rule5 = false,
                 "device" => {
                     if w.len() != 12 || w[2] != "account" || w[4] != "device_id" || w[6] != "dik_seed" || w[8] != "spk_id" || w[10] != "spk_seed" {
                         return Err(err("device line"));
@@ -222,7 +226,7 @@ impl Script {
                 }
             }
         }
-        Ok(Script { name, seed: seed.ok_or("missing seed")?, now, devices, ops })
+        Ok(Script { name, seed: seed.ok_or("missing seed")?, now, rule5, devices, ops })
     }
 }
 
@@ -244,7 +248,7 @@ pub fn run(script: &Script) -> Result<String, String> {
         })
         .collect();
     for (n, d, _) in devs.iter_mut() {
-        d.no_renewal = true;
+        d.no_renewal = !script.rule5;
         d.known = known.iter().filter(|(m, _)| m != n).map(|(_, k)| k.clone()).collect();
     }
     let name_of = |id: &[u8; 16]| known.iter().find(|(_, k)| &k.device_id == id).map(|(n, _)| n.clone()).unwrap_or_else(|| hex(id));
@@ -309,7 +313,8 @@ pub fn run(script: &Script) -> Result<String, String> {
             Op::Drop { .. } => {}
             Op::Tick { device } => {
                 let i = idx(&devs, device)?;
-                devs[i].1.tick(*t);
+                let evs = devs[i].1.tick(*t);
+                write(&mut out, device, evs, &mut envs);
             }
         }
         // ORDER records, devices in script order (§13.4); hashed (§13.3, M1-review D4)

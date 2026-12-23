@@ -108,7 +108,8 @@ impl Two {
     }
     fn tick(&mut self) {
         for i in 0..2 {
-            self.dev[i].tick(self.now);
+            let copies = self.dev[i].tick(self.now);
+            self.post(i, copies);
         }
     }
     fn lost(&self, to: usize) -> usize {

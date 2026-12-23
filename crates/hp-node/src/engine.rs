@@ -1903,7 +1903,8 @@ impl Engine {
         let Some(live) = self.live.as_mut() else { return };
         // the driver tick of M1 D10 (purges, held-back checkpoint), once per second
         if now / 1000 != live.last_policy_ms / 1000 {
-            live.dev.tick(now);
+            let copies = live.dev.tick(now);
+            live.emit_copies(&copies, now);
             live.dirty = true;
         }
     }
@@ -4016,6 +4017,18 @@ impl Live {
         let (rows, mid) = out_rows(peer, &self.account.account_id, &evs, now);
         self.out.extend(rows);
         mid
+    }
+
+    /// M1b §3.7 rule 4: the copies of setups that a tick sends by themselves, to contacts' devices
+    /// and own ones.
+    fn emit_copies(&mut self, evs: &[SEv], now: u64) {
+        let own = self.account.account_id;
+        let account = |e: &SEv| if let SEv::Emit { to: Some(t), .. } = e { Some(t.account) } else { None };
+        for evs in evs.chunk_by(|a, b| account(a) == account(b)) {
+            if let Some(peer) = evs.first().and_then(account) {
+                self.out.extend(out_rows(&peer, &own, evs, now).0);
+            }
+        }
     }
 
     fn send_typing(&mut self, peer: &[u8; 32], on: bool, now: u64, rng: &mut dyn CryptoRng, links: &ManagerHandle) {
@@ -11307,6 +11320,36 @@ mod no_session_tests {
     fn rows_for(w: &mut W, acc: [u8; 32]) -> Vec<(i64, Option<Vec<u8>>, i64)> {
         let mut st = w.live().store.conn().prepare("SELECT out_id, to_device, length(envelope) FROM outbox WHERE to_account = ?1 ORDER BY out_id").unwrap();
         st.query_map([&acc[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|x| x.unwrap()).collect()
+    }
+
+    /// M1b §3.7 rule 4: E writes to B, whose device never answers, and then nothing more. A copy of
+    /// the setup goes with a tick once its time has come, to B's device and to N, naming no message.
+    #[test]
+    fn a_setup_goes_again_by_itself() {
+        let mut w = W::new("copy-alone", 151);
+        let nd = w.nd;
+        let kn = w.known_n();
+        w.session_then_step(&kn);
+        w.session_then_step(&b_known());
+        w.say(ctype::TEXT, b"hello".to_vec());
+        w.commit();
+        w.live().store.conn().execute("DELETE FROM outbox", []).unwrap();
+        let count = |w: &mut W| -> Vec<(Vec<u8>, i64, i64)> {
+            let mut st = w.live().store.conn().prepare("SELECT to_device, kind, count(*) FROM outbox WHERE message_id IS NULL GROUP BY to_device, kind ORDER BY to_device = ?1").unwrap();
+            st.query_map([&nd[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|x| x.unwrap()).collect()
+        };
+        let tick = |w: &mut W, ms: u64| {
+            w.t += ms;
+            let t = w.t;
+            w.live().last_policy_ms = 0;
+            w.eng.tick(t);
+            w.commit();
+        };
+        tick(&mut w, 1_000);
+        assert_eq!(count(&mut w), vec![], "not yet");
+        tick(&mut w, hp_wire::consts::SETUP_RESEND.as_millis() as u64);
+        assert_eq!(count(&mut w), vec![(BD.to_vec(), 1, 19), (nd.to_vec(), 1, 19)]);
+        w.end();
     }
 
     /// What B gets of a chat, step by step: the number and lengths of the envelopes each commit

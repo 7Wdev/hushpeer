@@ -230,8 +230,8 @@ Alice is the initiating device; Bob is the responding device.
    - invite mode: from `I`.
 5. Compute `dh1 = X25519(XW.x25519_sk(SPK_B), EK_A)` and `dh2 = X25519(XW.x25519_sk(SPK_B), XW.x25519_pub(DIK_A_pub))`, then `TH`, `S`, `session_ad`.
 6. `RatchetInitBobHE(SKec, bob_dh_key_pair = SPK_B's X25519 half, HK_A, NHK_B)` (A4), `SPQR.InitBob(SKscka)`, `Braid.InitBob()`.
-7. **Key confirmation**: decrypt `F` as a ratchet message (§5.7). Failure → drop everything, no state kept. Its device message must be a valid `Setup` (§7.1), with the session's number and `known`; anything else → `Malformed`, and nothing is kept either.
-8. Success: the session exists in state **established**, with the number from `F`; §3.7 rules 1, 3 and 7 are applied, then `F`'s content, if any, is processed (§7).
+7. **Key confirmation**: decrypt `F` as a ratchet message (§5.7). Failure → drop everything, no state kept. Its device message must be a valid `Setup` (§7.1), with the session's number and `known`; anything else → `Malformed`, and nothing is kept either. So is a `Setup` with the flag `resend` or `forward`, or with `self_sync` but no content.
+8. Success: the session exists in state **established**, with the number from `F`; §3.7 rules 1, 7 and 3 are applied, in this order (so a session that the peer has forgotten makes no other one leave), then `F`'s content, if any, is processed (§7).
    - In invite mode, the opened setup goes to M1a's request pipeline (`OpenedSetup`: `device_id`, `dik_pub`, `body`, the serialised state, and as `ack` the next outgoing ratchet message produced for an `Ack` device message).
 
 The `SetupOpener` of M1a is exactly steps 1–8 for invite mode.
@@ -274,21 +274,22 @@ Rules:
    - **A simultaneous start needs no rule of its own.** Both ends hold both sessions, and both take the greater one. Until both setups have arrived each may send in its own, and either opens.
    - **A number far ahead** (up to 2⁶² − 1) is accepted, and isn't compared with this device's clock. Only a crafted setup has one, and it ends its sender's own chat after a few more sessions.
 2. **Receiving works in every session held.** A session that isn't used any more is retired after `SESSION_RETIRE_AFTER` (7 d ⚑) without a message in it, and deleted after `SKIPPED_KEY_LIFETIME` (30 d). *(orch, 7972740741.)*
-   - **Which session.** Days count on a session from the moment a message of its peer device opens in another one, and stop when a message opens in it. The session in use is never retired or deleted, whatever was counted on it, so neither is the only one.
+   - **Which session.** Days count on a session from the moment a message of its peer device opens in another one, and stop when a message opens in it. The `F` of a new session is such a message. The session in use is never retired or deleted, whatever was counted on it, so neither is the only one.
    - **Days are counted**, at most one a day, as in M5a §4.5 (B7), not read from a stored date: at the first tick a day after the one that last counted; a clock read earlier than that tick moves it back and counts nothing. So a clock that jumps ahead counts one day, and a device that was off counts one when it starts. The very first tick only sets the time. The first day counted may be a part of one, so a session is retired on the 8th and deleted on the 31st. The count is in the session's row (`quiet_days`) and the last counting tick in `session_day` (M5a §7.7), so both hold over a restart.
    - **A retired session still receives.** A message that opens in it within the 30 days makes it established again and ends its count. A leaving one stays retired.
    - **Deletion** removes the session's row, which holds its whole ratchet state with every skipped key (§5.10), in the transaction of the tick that ends it. A stop before that commit keeps all of it, and the next tick deletes it.
-3. **Leaving.** Normally at most `SESSIONS_PER_PEER_DEVICE` (2 ⚑) sessions with a peer device aren't leaving, and at most `SESSIONS_HELD_MAX` (5 ⚑) are held in all.
+3. **Leaving.** Normally at most `SESSIONS_PER_PEER_DEVICE` (2 ⚑) sessions with a peer device aren't leaving, and at most `SESSIONS_HELD_MAX` (6 ⚑) are held in all.
    - **What it means.** A leaving session is retired, so nothing more is sent in it, but it still opens what is on its way. It is deleted once `BUNDLE_MAX_LIFETIME` (72 h) is over, in the days of rule 2, on a count of its own that starts at 0: at the 4th tick that counts. A message that opens in it doesn't stop that.
-   - **When.** Whenever a session is added or a message opens, if more than `SESSIONS_PER_PEER_DEVICE` aren't leaving: the smallest of those that are below a session the peer was heard in starts to leave. If there is none, all of them stay: the peer hasn't shown yet that it has a greater one. Only one starts to leave at a time.
+   - **When.** Whenever a session is added or a message opens, if more than `SESSIONS_PER_PEER_DEVICE` aren't leaving: the smallest of those that are below a session the peer was heard in starts to leave; that one may itself be retired or leaving. If there is none, all of them stay: the peer hasn't shown yet that it has a greater one. Only one starts to leave at a time.
    - **Never the session in use;** and a session the peer has forgotten (rule 7) makes no other one leave.
-   - **When `SESSIONS_HELD_MAX` are held,** a new session takes the place of one of them at once. Of the smallest leaving one if there is one; otherwise of the smallest, but not of the greatest one that the peer was heard in. The new one always stays.
-   - **Why five.** A session deleted at once takes with it what is still on its way. In 181 random runs over two to four days (loss up to 40 %, delays up to 20 h, extra setups, a peer that forgets), messages that had arrived were lost in 20 runs with at most three sessions held, in 8 with four and in 3 with five. The clearest case: an old session, the one in use, and a setup of the peer that comes late. The one in use then looks forgotten, and the renewal would delete it at once while the peer still sends in it.
-4. **The setup goes again.** The setup of *every* session this device started that is unanswered and has carried an envelope after `F` goes again, also while it is leaving, but not once rule 2 has retired it: the same fragments byte for byte, with an envelope to that peer device in whichever session. *Every* one: the peer may have moved on to a greater session of its own before this one's setup got through, and what was sent in this one would be lost.
-   - **When.** Each session has a step `k`, 0 at first. A copy goes once the session has carried `32 · 2ᵏ` envelopes, the one about to go included, or once `SETUP_RESEND · 2ᵏ` (10, 20, 40 … min ⚑), at most a day, has passed since the setup last went. So: with its 32nd, 64th, 128th … envelope, or by time.
-   - **After a copy,** `k` becomes the first step above it whose number of envelopes isn't reached yet, and the time starts again.
-   - A clock read earlier than the last copy starts the time again at that reading.
-   - The copies go just before the envelope, the session with the smallest number first.
+   - **When `SESSIONS_HELD_MAX` are held,** a new session takes the place of one of them at once. Of the smallest leaving one if there is one; otherwise of the smallest, but not of the greatest one that the peer was heard in. Both are looked for among those held, not counting the new one, which always stays.
+   - **Why six.** A session deleted at once takes with it what is still on its way. In 181 random runs over two to four days (loss up to 40 %, delays up to 20 h, extra setups, a peer that forgets), messages that had arrived were lost in 20 runs with at most three sessions held, in 8 with four, in 3 with five and in 1 with six; there the sender itself had forgotten the session. In the runs with five, the peer had sent in every leaving session within the last 20 hours, so no choice among them helps *(orch, 7991839082)*. The clearest case: an old session, the one in use, and a setup of the peer that comes late. The one in use then looks forgotten, and the renewal would delete it at once while the peer still sends in it.
+4. **The setup goes again.** The setup of *every* session this device started that is unanswered and has carried an envelope after `F` goes again, also while it is leaving, but not once rule 2 has retired it: the same fragments byte for byte, with an envelope to that peer device in whichever session, or by itself. *Every* one: the peer may have moved on to a greater session of its own before this one's setup got through, and what was sent in this one would be lost.
+   - **When.** Each session has a step `k`, 0 at first. A copy goes once the session has carried `32 · 2ᵏ` envelopes, the one about to go included, or once `SETUP_RESEND · 2ᵏ` (10, 20, 40 … min ⚑), at most a day, has passed (≥) since the setup last went. So: with its 32nd, 64th, 128th … envelope, or by time.
+   - **By itself** *(orch, 7990432337)*: a copy whose time has come goes at the next `session_tick`, without an envelope, if the session has carried an envelope in the last `BUNDLE_MAX_LIFETIME` (72 h, ≤). Otherwise a user who writes once and then waits would lose everything with one lost setup, since the peer keeps envelopes it can't open for 72 h only. After that nothing is left to open, and the next copy goes with the next envelope. So a peer that's gone gets at most 9 copies in the 3 days after the last envelope. They go at the end of the tick, after everything that it deletes: by peer (`account_id`, `device_id`), and for each the session with the smallest number first. A clock read earlier than that last envelope starts the 72 h again at that reading.
+   - **After a copy,** with an envelope or by itself, `k` becomes the first step above it whose number of envelopes isn't reached yet, and the time starts again.
+   - A clock read earlier than the last copy starts the time again at that reading. The time of the last copy is stored with the session, so it holds over a restart.
+   - Copies that go with an envelope go just before it, the session with the smallest number first.
    - The setup inside a contact request isn't covered in the product: the request has a schedule of its own (M4 §6.3, §15.7).
    - **Why it doubles.** At 30 % loss a setup of 19 fragments almost never gets through whole at once, but each copy fills gaps. A burst of 256, 512 or 1 000 envelopes completes the setup in 96, 99 and 99 % of runs.
 5. **After a long silence, a new session.** A receiver refuses an envelope whose number is more than `MAX_SKIPPED_KEYS` past the last one it read (§5.2, §5.6), and then every later one, for good. So the next envelope goes in a new session once `PN + Ns ≥ MAX_SKIPPED_KEYS` in the one in use, answered or not.
@@ -296,11 +297,11 @@ Rules:
    - **A message of the peer that merely opens is no proof** that it reads: a peer that writes but gets nothing never ends the chain.
 6. **A newer prekey, a new session.** While the session in use is unanswered, a newer prekey record of the peer device makes the next envelope go in a new session. The peer may have been on but out of reach, and have deleted the prekey that the setup names.
 7. **A peer that forgot.** A device can lose its sessions: by removing and adding a contact again, by a block and an unblock, or by a new contact request. Its next setup then says so.
-   - **How it shows.** A setup arrives whose `known` is below the number of a session held here that the peer started or was heard in. The peer knew that number once, so it has *forgotten* that session. (A session that the peer never answered shows nothing.)
+   - **How it shows.** A setup arrives whose `known` is below the number of a session held here (not the arriving one) that the peer started or was heard in. The peer knew that number once, so it has *forgotten* that session. (A session that the peer never answered shows nothing.)
    - **What happens.** Each such session starts to leave at once, however many are held, and nothing more is sent in it. This device also **renews**: its next envelope to that peer device goes in a new session, with the next number and its own `known`. Both ends then use that one.
    - **Why the renewal.** A setup of the peer that arrives late looks the same: it was made before the peer knew the others. The peer then goes on sending in the greatest one, which is leaving here. The renewal brings both ends together before that one goes; without it, 100 to 157 messages that had arrived were lost each time.
-   - The renewal is still owed after a restart (`session_number.renew`, M5a §7.7), until this device has started a session with that peer device.
-   - **When its 72 h begin:** once the peer was heard in a greater session that it hasn't forgotten; until then no day counts on it (rule 3). The peer may still send in it, and the renewal may not get through for days. If that never happens, it goes by rule 2, after 30 days without a message in it. *(Stand-in's review, 2026-12-23: with the count from the start, a peer that got nothing from this device for five days lost everything it wrote after that.)*
+   - The renewal is still owed after a restart (`session_number.renew`, M5a §7.7), until this device has started a session with that peer device. While none can be started, since the number can't grow (rule 1), it stays owed, and the greatest session that isn't retired is used.
+   - **When its 72 h begin:** once the peer was heard in a greater session that it hasn't forgotten; until then no day counts on it (rule 3); each tick that counts a day looks whether that is so. The peer may still send in it, and the renewal may not get through for days. If that never happens, it goes by rule 2, after 30 days without a message in it. *(Stand-in's review, 2026-12-23: with the count from the start, a peer that got nothing from this device for five days lost everything it wrote after that.)*
 
 **How a new session starts under rules 5, 6 and 7.** The next envelope to that peer device, a contact's or an own one, takes the setup with it, in the same commit. The setup's fragments go first, then a pointer's chunks, then the envelopes (§7.2).
 
@@ -308,7 +309,7 @@ Rules:
 - **No setup that nobody could open.** With no prekey record yet, for a provisional contact, and before a contact request is accepted, the old session goes on.
 - An ephemeral object starts no session, and isn't sent while one is due.
 
-**What can still be lost.** A peer that never answers costs one setup every 2 000 envelopes, with its copies. The session the peer was heard in and the four newest are kept, so up to 8 000 unanswered envelopes nothing goes. With the next new session, the peer loses what it had not read yet of the smallest one never answered. If the peer deleted the prekey that a setup names, the envelopes sent in that session are lost. And when more than `SESSIONS_HELD_MAX` sessions come up between two devices while envelopes are still on their way, what comes in the one that made room no longer opens. That is what the 3 of the 181 runs with five sessions lost: 28, 60 and 327 messages, sent up to 20 hours earlier in sessions that a sixth had replaced, both devices having started several within a day.
+**What can still be lost.** A peer that never answers costs one setup every 2 000 envelopes, with its copies. The session the peer was heard in and the five newest are kept, so up to 10 000 unanswered envelopes nothing goes. With the next new session, the peer loses what it had not read yet of the smallest one never answered. If the peer deleted the prekey that a setup names, the envelopes sent in that session are lost. And when more than `SESSIONS_HELD_MAX` sessions come up between two devices while envelopes are still on their way, what comes in the one that made room no longer opens. That is what 3 of the 181 random runs lost with five sessions, sent up to 20 hours earlier in sessions that a sixth had replaced; with six it is 1 run. A carrier that drops every fragment on purpose, which it can tell by the envelope's type, keeps every setup out.
 
 ---
 
@@ -708,7 +709,7 @@ Every ratchet envelope has this layout; neither the content length nor the state
 - When all `count` are present, the object is reassembled, cut to `total_len`, and `object_id` is checked. It is then handed to §3.4 (`obj = 0x01`) or to M1a §6.5 (`obj = 0x02`).
 - A completed object's fragments are deleted, whatever the result *(Q-R4)*.
 - **Setup replay** *(Q-R5)*: the `seen_setup` check (§3.6) comes right after the setup message is decoded. A replay writes only `RECV <last fragment ref> dup`, and that fragment is not added to `seen_envelope`.
-- Incomplete objects are dropped by `session_tick` when `now − arrived > BUNDLE_MAX_LIFETIME` (72 h), `arrived` being the first fragment's arrival; there is no lazy check *(Q-R3)*. Their fragments leave `seen_envelope` in the same step: a copy of the setup sent later (§3.7 rule 4) has the same bytes, and must be able to complete *(build correction, 2026-12-23)*. At most `FRAGMENT_OBJECTS_MAX` (64 ⚑) are pending. A fragment, a held envelope (§6.5) or a chunk (§6.6) that finds no room is not kept and not marked as seen (`HoldFull`), so the same bytes can come again: marked, a setup that came while the 64 were taken could never complete, not by any of its copies *(orch, issue #1, 7989174512)*.
+- Incomplete objects are dropped by `session_tick` when `now − arrived > BUNDLE_MAX_LIFETIME` (72 h), `arrived` being the first fragment's arrival; there is no lazy check *(Q-R3)*. Their fragments leave `seen_envelope` in the same step: a copy of the setup sent later (§3.7 rule 4) has the same bytes, and must be able to complete *(build correction, 2026-12-23)*. At most `FRAGMENT_OBJECTS_MAX` (64 ⚑) are pending; a fragment of one that is pending always finds room. A fragment, a held envelope (§6.5) or a chunk (§6.6) that finds no room is not kept and not marked as seen (`HoldFull`), so the same bytes can come again: marked, a setup that came while the 64 were taken could never complete, not by any of its copies *(orch, issue #1, 7989174512)*.
 
 ### 6.5 Envelopes that match no session
 
@@ -730,6 +731,7 @@ Every ratchet envelope has this layout; neither the content length nor the state
 | 22 | 386 | `AEAD(K_c, nonce = 8 zero bytes ‖ u32(index), ad = bytes 0..22, 370 B of data)` |
 
 - Each chunk carries 370 B of the content object.
+- A chunk whose pointer is here already always finds room, if its `index` is below the pointer's `count`. The limit below is for chunks that come first.
 - Chunks arriving before their pointer are held under the §6.5 limits: at most `HELD_ENVELOPES_MAX` chunks per device, and a content id's chunks are deleted by `session_tick` when `now − (first chunk's arrival) > 72 h` *(Q-R3)*.
 
 ---
@@ -944,6 +946,7 @@ hushpeer-m1-script 1
 name <ascii>
 seed <u64>
 now <ms>                                   # start time
+rule5 off                                  # optional, here only: §3.7 rule 5 is not applied
 device <D> account <hex32> device_id <hex16> dik_seed <hex32> spk_id <u32> spk_seed <hex32>
 ...                                        # one line per device; devices sharing an account id form an account
 <t_ms> setup <D_from> <D_to>               # contact-mode setup (§3)
@@ -954,8 +957,9 @@ device <D> account <hex32> device_id <hex16> dik_seed <hex32> spk_id <u32> spk_s
 <t_ms> tick <D>                            # session_tick (expiry, §5.9)
 ```
 
-- `<ref>` is the 0-based number of an envelope in the order envelopes were emitted by `setup`, `invite_setup` and `send` lines. Fragments, chunks and ratchet messages are numbered alike.
+- `<ref>` is the 0-based number of an envelope in the order envelopes were emitted by `setup`, `invite_setup`, `send` and `tick` lines (a tick emits the copies of §3.7 rule 4). Fragments, chunks and ratchet messages are numbered alike.
 - A `deliver` may name the same `<ref>` twice (duplication) and in any order (reordering).
+- Every script runs with all rules, but for one with the line `rule5 off`: `skip_limit` tests the limit itself, which rule 5 never lets a device reach.
 - The script contains no randomness. Loss, reordering and duplication are chosen by whoever writes it.
 - `t_ms` is nondecreasing; a script that breaks this is invalid (C8). `now` is the time before the first line.
 - **Harness knowledge (C8).** Every device knows every device listed in the script as a verified contact: its account, device id and DIK public key (from `dik_seed`), and its SPK (from `spk_id`, `spk_seed`). There are no manifests and no prekey records in scripts, and no identity content is sent.
@@ -968,7 +972,7 @@ hushpeer-m1-transcript 1
 script <name> seed <u64>
 <line> <D> EMIT <ref> <envelope hex>                 # every envelope, at emission
 <line> <D> KEY <name> <hex>                          # checkpoint, see below
-<line> <D> RECV <ref> <result>                       # result: ok | dup | held | undecryptable | <reason code of §3.5>
+<line> <D> RECV <ref> <result>                       # result: ok | dup | held | undecryptable | HoldFull (§6.3) | <reason code of §3.5>
 <line> <D> NOSESSION <D_to>                          # C8
 <line> <D> MSG <message_id hex> <content object hex> # every content object delivered to the graph
 <line> <D> ORDER <conv peer hex> <count> <h>         # after each script line that changed the order (D4)
@@ -1047,7 +1051,7 @@ script <name> seed <u64>
 | `FRAGMENT_DATA_LEN` | 393 B | §6.4 |
 | `CONTENT_CHUNK_DATA_LEN` | 370 B | §6.6 |
 | `SESSIONS_PER_PEER_DEVICE` | 2 that aren't leaving, normally | §3.7 rule 3 |
-| `SESSIONS_HELD_MAX` | 5, the leaving ones included (implementation constant) | §3.7 rule 3 |
+| `SESSIONS_HELD_MAX` | 6, the leaving ones included (implementation constant) | §3.7 rule 3 |
 | `SESSION_RETIRE_AFTER` | 7 d | §3.7 |
 | `SETUP_RESEND` | 10 min, doubling up to 1 d | §3.7 rule 4 |
 | `SETUP_RESEND_ENVELOPES` | 32, doubling | §3.7 rule 4 |

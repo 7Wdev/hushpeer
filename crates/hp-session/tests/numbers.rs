@@ -11,7 +11,7 @@ use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::session::Status;
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known};
-use hp_wire::consts::{MAX_SKIPPED_KEYS, SESSIONS_HELD_MAX, SESSION_NUMBER_LIMIT};
+use hp_wire::consts::{MAX_SKIPPED_KEYS, SESSIONS_HELD_MAX, SESSION_NUMBER_LIMIT, SETUP_RESEND};
 use hp_wire::session::{ctype, ContentObject};
 use rand_core::Rng;
 
@@ -31,6 +31,7 @@ struct Link {
 }
 
 const FAST: Link = Link { up: true, delay: (SEC, 2 * SEC), loss: 0 };
+const DOWN: Link = Link { up: false, ..FAST };
 
 /// Two devices, 0 and 1, and the link between them.
 struct Sim {
@@ -142,7 +143,8 @@ impl Sim {
     fn tick(&mut self) {
         for i in 0..2 {
             let t = self.at(i);
-            self.dev[i].tick(t);
+            let ev = self.dev[i].tick(t);
+            self.post(i, ev, None);
         }
     }
     /// Messages each way, `gap` apart.
@@ -474,17 +476,18 @@ fn the_one_the_peer_was_heard_in_stays_when_a_new_one_needs_room() {
     let heard = s.active(0);
     s.link[0].up = false;
     let mut made = Vec::new();
-    for _ in 0..7 {
+    let n = SESSIONS_HELD_MAX as usize;
+    for _ in 0..n + 2 {
         s.wait(SEC);
         s.setup(0);
         made.push(s.active(0));
     }
     let held: BTreeSet<_> = s.dev[0].sessions.iter().map(|x| x.id).collect();
-    assert_eq!(held, made[3..].iter().copied().chain([heard]).collect());
+    assert_eq!(held, made[made.len() - (n - 1)..].iter().copied().chain([heard]).collect());
     s.say(1);
     s.wait(MIN);
     assert_eq!(s.lost(0), 0);
-    s.check("seven in a row");
+    s.check("many in a row");
 }
 
 /// A session that the peer has forgotten makes no other one leave: what was heard in it says nothing
@@ -590,10 +593,65 @@ fn the_last_number() {
     assert_eq!((s.active(0), s.lost(1)), (used, 0));
 }
 
+/// Rule 4: a user writes a few times, the setup is lost, and nothing more is written. A copy goes
+/// by itself at the first tick at or after its time, and all of it opens.
+#[test]
+fn a_lost_setup_goes_again_without_another_message() {
+    let mut s = Sim::new(31);
+    s.link[0] = DOWN;
+    s.setup(0);
+    s.link = [FAST; 2];
+    for _ in 0..10 {
+        s.say(0);
+    }
+    s.wait(SETUP_RESEND.as_millis() as u64 - 1);
+    s.tick();
+    s.wait(1);
+    assert_eq!((s.setups[0], s.opened[1].len()), (1, 0), "not before its time");
+    s.tick();
+    s.wait(MIN);
+    assert_eq!((s.setups[0], s.opened[1].len()), (2, 10));
+}
+
+/// A peer that is gone gets nine copies in the three days after the last envelope, at doubling
+/// distances, and then none; also when the clock is set back meanwhile. The next envelope takes one
+/// along again.
+#[test]
+fn the_copies_that_go_by_themselves_end() {
+    for back in [0, 20 * DAY as i64] {
+        let mut s = Sim::new(32);
+        s.setup(0);
+        s.link[0] = DOWN;
+        s.say(0);
+        let mut copies = Vec::new();
+        for m in 1..10 * 24 * 60 {
+            if m == 5 {
+                s.clock[0] -= back;
+            }
+            s.wait(MIN);
+            let t = s.at(0);
+            let frags = s.dev[0].tick(t).iter().filter(|e| matches!(e, Event::Emit { .. })).count();
+            assert!(frags == 0 || frags == 19, "a whole copy");
+            if frags > 0 {
+                copies.push(m);
+            }
+        }
+        let late = if back > 0 { 5 } else { 0 };
+        assert_eq!(copies, [10, 30, 70, 150, 310, 630, 1_270, 2_550, 3_990].map(|m| m + late), "minutes after the envelope");
+        let before = s.setups[0];
+        s.link[0] = FAST;
+        s.say(0);
+        assert_eq!(s.setups[0], before + 1);
+        s.wait(MIN);
+        assert_eq!(s.lost(1), 0);
+    }
+}
+
 /// Chance: everything above at once. Losses, delays up to a day, long runs, lost clocks, a contact
 /// that forgets, extra setups, days without a message.
 #[test]
 fn chance() {
+    let mut alone = 0;
     for seed in 0..24 {
         let mut s = Sim::started(100 + seed);
         let mut forgot = false;
@@ -643,5 +701,7 @@ fn chance() {
             }
         }
         s.check(&format!("seed {seed}"));
+        alone += s.alone;
     }
+    assert!(alone > 24 * 500, "messages without a setup are the rule: {alone}");
 }

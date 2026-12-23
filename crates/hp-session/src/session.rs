@@ -3,7 +3,7 @@
 
 use hp_crypto::labels::{SESSION_ACK, SESSION_HINT};
 use hp_crypto::{aead_open, aead_seal, derive_key, SecretBytes};
-use hp_wire::consts::{ENVELOPE_LEN, MAX_SKIPPED_KEYS, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN, SETUP_RESEND, SETUP_RESEND_ENVELOPES};
+use hp_wire::consts::{BUNDLE_MAX_LIFETIME, ENVELOPE_LEN, MAX_SKIPPED_KEYS, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN, SETUP_RESEND, SETUP_RESEND_ENVELOPES};
 use hp_wire::session::{decode_body, encode_body, pq_type, Envelope, RatchetEnvelope, RatchetHeader};
 use rand_core::CryptoRng;
 
@@ -146,6 +146,17 @@ impl Session {
         self.setup_sent_ms = self.setup_sent_ms.min(now_ms);
         let wait = (SETUP_RESEND.as_millis() as u64).checked_shl(u32::from(self.step)).map_or(DAY_MS, |w| w.min(DAY_MS));
         carried >= copy_at(self.step) || now_ms - self.setup_sent_ms >= wait
+    }
+
+    /// M1b §3.7 rule 4: whether a copy goes by itself at a tick. Only while the peer may still hold
+    /// an envelope that needs it: one was sent in the last `BUNDLE_MAX_LIFETIME`.
+    pub(crate) fn copy_due_alone(&mut self, now_ms: u64) -> bool {
+        if !self.copy_due(false, now_ms) {
+            return false;
+        }
+        // a clock read earlier than that envelope starts the time again
+        self.last_send_ms = self.last_send_ms.min(now_ms);
+        now_ms - self.last_send_ms <= BUNDLE_MAX_LIFETIME.as_millis() as u64
     }
 
     /// A copy of the setup goes: the next one comes at the first step whose number of envelopes
