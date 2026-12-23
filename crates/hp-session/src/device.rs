@@ -533,7 +533,10 @@ impl Device {
         match self.quiet_day_ms {
             Some(last) if now_ms >= last && now_ms - last < DAY_MS => return,
             Some(last) if now_ms >= last => {
-                for d in self.quiet.values_mut().chain(self.sessions.iter_mut().filter_map(|s| s.leaving.as_mut())) {
+                // a session the peer seems to have forgotten may be the one it still sends in, until
+                // it was heard in a greater one: no day counts on its leaving before
+                let waits: Vec<[u8; 16]> = self.sessions.iter().filter(|s| s.forgotten && !self.superseded(s)).map(|s| s.id).collect();
+                for d in self.quiet.values_mut().chain(self.sessions.iter_mut().filter(|s| !waits.contains(&s.id)).filter_map(|s| s.leaving.as_mut())) {
                     *d = d.saturating_add(1);
                 }
             }
@@ -546,7 +549,8 @@ impl Device {
     /// counted on it, and deleted after `SKIPPED_KEY_LIFETIME` in days (more than, since the first
     /// day counted may have been a part of one). Never the session this device sends in to that
     /// peer device, and so never the only one. Rule 3: one that is leaving goes once
-    /// `BUNDLE_MAX_LIFETIME` was counted on its own count.
+    /// `BUNDLE_MAX_LIFETIME` was counted on its own count, and one that the peer has forgotten also by
+    /// the days of rule 2, since its own count may never start.
     fn retire_quiet_sessions(&mut self) {
         let days = |d: core::time::Duration| (d.as_millis() as u64 / DAY_MS) as u32;
         let (leave, retire, delete) = (days(BUNDLE_MAX_LIFETIME), days(SESSION_RETIRE_AFTER), days(SKIPPED_KEY_LIFETIME));
@@ -556,7 +560,7 @@ impl Device {
             let Some(i) = self.sessions.iter().position(|s| s.id == id) else { continue };
             let s = &self.sessions[i];
             if let Some(d) = s.leaving {
-                if d > leave {
+                if d > leave || self.quiet.get(&id).is_some_and(|q| *q > delete) {
                     self.remove_session(&id);
                 }
                 continue;
@@ -571,6 +575,11 @@ impl Device {
                 self.sessions[i].status = Status::Retired;
             }
         }
+    }
+
+    /// The peer was heard in a greater session, one that it hasn't forgotten.
+    fn superseded(&self, s: &Session) -> bool {
+        self.sessions.iter().any(|o| o.peer_account == s.peer_account && o.peer_device == s.peer_device && o.received_any && !o.forgotten && o.rank() > s.rank())
     }
 
     /// Deletes a session, with what belongs to it alone.
@@ -1371,10 +1380,13 @@ impl Device {
         match e {
             Envelope::Fragment(f) => self.on_fragment(tag, f, now_ms, rng, &mut ev),
             Envelope::Chunk(c) => {
-                // held under the §6.5 limits (§6.6): at most HELD_ENVELOPES_MAX chunks, 72 h (tick)
-                if self.held_chunks() < HELD_ENVELOPES_MAX as usize {
-                    self.chunks.entry(c.content_id).or_insert_with(|| HeldChunks { arrived_ms: now_ms, parts: BTreeMap::new() }).parts.entry(c.index).or_insert(c.sealed);
+                // held under the §6.5 limits (§6.6): at most HELD_ENVELOPES_MAX chunks, 72 h (tick).
+                // One that finds no room isn't seen either, so it can come again
+                if self.held_chunks() >= HELD_ENVELOPES_MAX as usize {
+                    ev.push(Event::Recv { tag, result: "HoldFull" });
+                    return ev;
                 }
+                self.chunks.entry(c.content_id).or_insert_with(|| HeldChunks { arrived_ms: now_ms, parts: BTreeMap::new() }).parts.entry(c.index).or_insert(c.sealed);
                 ev.push(Event::Recv { tag, result: "held" });
                 self.try_content(c.content_id, &mut ev);
             }
@@ -1390,10 +1402,11 @@ impl Device {
                     Err(_) if !hold => ev.push(Event::Recv { tag, result: "undecryptable" }),
                     Err(_) => {
                         // no session opened it: hold (§6.5)
-                        if self.held.len() < HELD_ENVELOPES_MAX as usize {
+                        let room = self.held.len() < HELD_ENVELOPES_MAX as usize;
+                        if room {
                             self.held.push((tag, a, now_ms));
                         }
-                        ev.push(Event::Recv { tag, result: "held" })
+                        ev.push(Event::Recv { tag, result: if room { "held" } else { "HoldFull" } })
                     }
                 }
             }
@@ -1403,7 +1416,8 @@ impl Device {
 
     fn on_fragment(&mut self, tag: u64, f: Fragment, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) {
         if !self.fragments.contains_key(&f.object_id) && self.fragments.len() >= FRAGMENT_OBJECTS_MAX as usize {
-            ev.push(Event::Recv { tag, result: "held" });
+            // not kept, so not seen: a copy that comes later has the same bytes
+            ev.push(Event::Recv { tag, result: "HoldFull" });
             return;
         }
         let st = self.fragments.entry(f.object_id).or_insert(FragState { obj: f.obj, count: f.count, total_len: f.total_len, parts: BTreeMap::new(), arrived_ms: now_ms, last_tag: tag });
