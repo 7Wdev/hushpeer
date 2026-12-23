@@ -12,7 +12,8 @@
 //! **Rows built before (`own_rebuild`).** What was built for an own device while it held another
 //! set may name tags it stopped listening on long ago (a device away for longer than
 //! `AKS_OLD_LISTEN` wrote messages under the set it knew). So once a device is known to hold the
-//! set that stands, what it has not acknowledged is built again under that set (orch, 7973979922).
+//! set that stands, what it has not acknowledged goes again under that set (orch, 7973979922),
+//! never as the same envelopes but sealed anew ([`crate::own_again`]; orch, 7976020374).
 //!
 //! A row is written in the transaction that replaces the set, and goes with the confirmation, or
 //! in the transaction that revokes the device. So an old key is stored here only while a listed own
@@ -26,6 +27,7 @@ use rand_core::CryptoRng;
 
 use crate::account::txn;
 use crate::error::{IdentityError, Result};
+use crate::own_again::Dropped;
 
 type Dev = [u8; DEVICE_ID_LEN];
 
@@ -83,20 +85,15 @@ fn mark_rebuild(tx: &Transaction<'_>, device: &Dev) -> Result<()> {
     Ok(())
 }
 
-/// What [`rebuild`] took back.
-#[derive(Default)]
-pub struct Rebuilt {
-    /// The outbox rows to build again, those not built yet included (one may be building now).
-    pub rows: Vec<i64>,
-    /// The bundles dropped.
-    pub bundles: Vec<[u8; 16]>,
-}
-
-/// The outbox rows for the own devices marked in `own_rebuild` lose their bundles, and the marks
-/// go. Not for a device that is behind again, nor while a set waits for its manifest: then the
-/// set that stands is still the old one. A row under a stored tag (`tag0`) stays as it is.
-pub fn rebuild(store: &mut Store, own: &[u8; ACCOUNT_ID_LEN]) -> Result<Rebuilt> {
-    let mut out = Rebuilt::default();
+/// The outbox rows for the own devices marked in `own_rebuild`, and the marks go. Where any of them
+/// is built, that is under a set the device may have left: all its rows are dropped, and what they
+/// carried goes again, sealed anew ([`crate::own_again::reseal`]; the rows of one send show that
+/// they belong together, so none of them may go on under the new set). Where none is built,
+/// nobody has seen any, and they stay to be built (returned in `rows` too: one may be building).
+/// Not for a device that is behind again, nor while a set waits for its manifest: then the set
+/// that stands is still the old one. `keep`: the kind of the rows of an `AksUpdate`.
+pub fn rebuild(store: &mut Store, own: &[u8; ACCOUNT_ID_LEN], keep: u8, now_ms: u64) -> Result<Dropped> {
+    let mut out = Dropped::default();
     let due: Vec<Vec<u8>> = {
         let mut st = store.conn().prepare_cached("SELECT device_id FROM own_rebuild WHERE device_id NOT IN (SELECT device_id FROM own_aks_lag)")?;
         let it = st.query_map([], |r| r.get(0))?;
@@ -107,18 +104,27 @@ pub fn rebuild(store: &mut Store, own: &[u8; ACCOUNT_ID_LEN]) -> Result<Rebuilt>
     }
     txn(store, |tx, _| {
         for d in &due {
-            let mut st = tx.prepare("SELECT out_id, bundle_id FROM outbox WHERE to_account = ?1 AND to_device = ?2 AND tag0 IS NULL ORDER BY out_id")?;
-            let rows: Vec<(i64, Option<Vec<u8>>)> = st.query_map(params![&own[..], d], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<core::result::Result<_, _>>()?;
-            for (row, b) in rows {
-                out.rows.push(row);
-                out.bundles.extend(b.and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok()));
-            }
-            tx.execute("UPDATE outbox SET bundle = NULL, bundle_id = NULL WHERE to_account = ?1 AND to_device = ?2 AND tag0 IS NULL AND bundle IS NOT NULL", params![&own[..], d])?;
             tx.execute("DELETE FROM own_rebuild WHERE device_id = ?1", [d])?;
+            let Ok(d) = Dev::try_from(d.as_slice()) else { continue };
+            let built = tx.query_row("SELECT 1 FROM outbox WHERE to_account = ?1 AND to_device = ?2 AND kind != ?3 AND bundle IS NOT NULL LIMIT 1", params![&own[..], &d[..], keep], |_| Ok(())).optional()?.is_some();
+            if built {
+                let x = crate::own_again::reseal(tx, own, &d, keep, false, now_ms)?;
+                out.rows.extend(x.rows);
+                out.bundles.extend(x.bundles);
+            } else {
+                let mut st = tx.prepare("SELECT out_id FROM outbox WHERE to_account = ?1 AND to_device = ?2 AND kind != ?3")?;
+                out.rows.extend(st.query_map(params![&own[..], &d[..], keep], |r| r.get::<_, i64>(0))?.collect::<core::result::Result<Vec<_>, _>>()?);
+            }
         }
         Ok(())
     })?;
     Ok(out)
+}
+
+/// The newest `AksUpdate` goes to `device` as if it never had: its session is replaced.
+pub fn send_anew(tx: &Transaction<'_>, device: &Dev) -> Result<()> {
+    tx.execute("UPDATE own_aks_lag SET sent_ms = NULL WHERE device_id = ?1", [&device[..]])?;
+    Ok(())
 }
 
 /// `device`, still behind, sent an own set that did not win here: it knows that one, which is newer

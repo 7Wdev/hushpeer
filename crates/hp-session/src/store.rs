@@ -52,11 +52,14 @@ pub struct OutRow {
     /// The tag to address when it is not the destination device's (invites, requests).
     pub tag0: Option<[u8; 8]>,
     pub expiry_ms: u64,
+    /// For an own other device: what the send carries, so that it can be sealed anew
+    /// (`hp_identity::own_again::OwnRef`; M5a §4.3).
+    pub own_ref: Option<Vec<u8>>,
 }
 
 impl OutRow {
     pub fn bare(envelope: [u8; ENVELOPE_LEN]) -> Self {
-        Self { envelope, to_account: None, to_device: None, kind: 0, conv_id: None, message_id: None, ack_secret: None, tag0: None, expiry_ms: 0 }
+        Self { envelope, to_account: None, to_device: None, kind: 0, conv_id: None, message_id: None, ack_secret: None, tag0: None, expiry_ms: 0, own_ref: None }
     }
 }
 
@@ -249,7 +252,7 @@ pub fn commit_rows(
         }
         for (o, sealed) in out.iter().zip(&out_sealed) {
             tx.execute(
-                "INSERT INTO outbox (envelope, to_account, to_device, created_ms, kind, conv_id, message_id, ack_secret_sealed, tag0, expiry_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO outbox (envelope, to_account, to_device, created_ms, kind, conv_id, message_id, ack_secret_sealed, tag0, expiry_ms, own_ref) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     &o.envelope[..],
                     o.to_account.as_ref().map(|a| a.to_vec()),
@@ -260,7 +263,8 @@ pub fn commit_rows(
                     o.message_id.as_ref().map(|a| a.to_vec()),
                     sealed,
                     o.tag0.as_ref().map(|a| a.to_vec()),
-                    o.expiry_ms as i64
+                    o.expiry_ms as i64,
+                    o.own_ref.as_deref()
                 ],
             )?;
         }

@@ -269,7 +269,7 @@ Rules:
 2. **Receiving** in a session makes it active. The other one becomes retired after `SESSION_RETIRE_AFTER` (7 d ⚑) without a message in it, and is deleted after `SKIPPED_KEY_LIFETIME` (30 d).
 3. **A third session** for the same peer device deletes the oldest retired one.
 4. **Simultaneous start**: both devices hold two sessions, and every message stays decryptable in either. **Convergence (C5):** once a device has decrypted at least one message in each of two sessions with the same peer device, it sends only in the one with the lower `session_id` (byte-string order), whatever rule 1 says. The other one retires by rule 2. Both devices reach that condition, so they converge.
-5. **Resend**: while a session is initiated, Alice re-sends the same setup fragments with an outgoing message when at least `SETUP_RESEND` (10 min ⚑) has passed since the last time, until her first decryption in that session.
+5. **Resend**: while a session is initiated, Alice re-sends the same setup fragments with an outgoing message when at least `SETUP_RESEND` (10 min ⚑) has passed since the last time, until her first decryption in that session. **Not to an own device:** there the node decides, because the same bytes may not go under a later tag (M5a §4.1; orch, issue #1, 7976020374).
 
 ---
 
@@ -722,10 +722,11 @@ Every ratchet envelope has this layout; neither the content length nor the state
    - send each chunk once as a content-chunk envelope (§6.6);
    - each recipient gets a Pointer device message.
 
-   An extra device costs one 408 B envelope (HLD §6.3).
+   The devices of the peer account share one `CK` and its chunks. **Each own other device gets a `CK` and chunks of its own** (orch's ruling, issue #1, 7975901764): its chunks go under its own tag, and a chunk shows its `content_id`, so the same chunk under two tags would show a carrier that they belong together (M5a §4.1).
+
+   An extra device of the peer costs one 408 B envelope (HLD §6.3); an own one also its chunks.
 3. **Order of operations** (fixed for the transcript):
-   - draw `CK` if needed;
-   - chunk envelopes in index order;
+   - if chunks are needed, for each `CK` in the order of the first recipient that reads it: draw `CK`, then its chunk envelopes in index order;
    - then one ratchet message per recipient, recipients ordered by `(account_id, device_id)` ascending.
 4. A receiver of a Pointer collects the chunks, opens each, concatenates, cuts to `content_len`, and checks `content_hash`. A mismatch drops the message.
 
@@ -950,7 +951,7 @@ script <name> seed <u64>
 - **No automatic traffic.** The harness sends only what script lines ask for, plus setup re-sends (§3.7 rule 5). No receipts, gap requests, acknowledgements or identity content.
 - **`setup D_from D_to`**: `D_from` runs §3.2 in contact mode against `D_to`'s SPK and DIK, with `F` carrying a `Setup` device message with no content. The setup message is emitted as its fragments, in index order. The session is `initiated`.
 - **`invite_setup`**: the same in invite mode, with the given `psk` and request `body`. The contact request (M1a §6.4, kind single-use, `work_level 0`, `work_nonce 0`, `postage_nonce 0`, invite tag = 8 zero bytes) is fragmented with `obj = 0x02`. The receiving device processes it with §3.4 directly: no postage check, no lanes, no provisional contact.
-- **`send`**: the content object is a Text with `sent_ms = t_ms` and parents per §8 from the sender's graph. The sender records `MSG` for it, then follows §7.2. For each recipient in the order of §7.2 step 3: if that session is `initiated` and at least `SETUP_RESEND` has passed since the setup was last emitted, the setup fragments are emitted again first. Then comes the recipient's ratchet envelope.
+- **`send`**: the content object is a Text with `sent_ms = t_ms` and parents per §8 from the sender's graph. The sender records `MSG` for it, then follows §7.2. For each recipient in the order of §7.2 step 3: if that session is `initiated` to a device of another account, and at least `SETUP_RESEND` has passed since the setup was last emitted, the setup fragments are emitted again first. Then comes the recipient's ratchet envelope.
 - **`deliver`**, in this order:
   1. a duplicate (`seen_envelope`) → `RECV dup`;
   2. a fragment → stored; `RECV held` until the object completes, then the object is processed and the last fragment's `RECV` carries the result;
@@ -980,7 +981,7 @@ script <name> seed <u64>
   4. `pq_epoch_<e>` (if `ReceivePieces` produced a key);
   5. `RECV`;
   6. `MSG` (if the device message carried content). *(D2: confirmed; this order holds for every delivery, including held envelopes retried after a setup and the receiver's side of a setup.)*
-- **Pointer** (sender): `ck` comes before the chunk envelopes' `EMIT`s.
+- **Pointer** (sender): each `ck` comes before its own chunk envelopes' `EMIT`s.
 
 ### 13.6 Acceptance (HLD §16 row M1)
 

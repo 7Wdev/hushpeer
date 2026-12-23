@@ -52,8 +52,14 @@ CREATE TABLE own_aks_lag (           -- own devices that have not shown yet that
   sent_ms INTEGER,                   -- when the newest AksUpdate last went to it
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE own_rebuild (           -- own devices known to hold the own set that stands, with rows built under an older one
-  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),   -- (§4.3; orch, 7973979922): built again, then the mark goes
+  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),   -- (§4.3; orch, 7973979922): sent again, then the mark goes
   ver INTEGER NOT NULL DEFAULT 1);
+ALTER TABLE outbox ADD COLUMN own_ref BLOB;   -- a row for an own other device: what its send carries (§4.3)
+CREATE TABLE own_again (             -- §4.3 (orch, 7976020374): what was dropped with its outbox rows and goes again, sealed anew
+  id INTEGER PRIMARY KEY,            -- in the order it was sent
+  to_device BLOB NOT NULL CHECK (length(to_device) = 16),
+  own_ref BLOB NOT NULL,             -- as in outbox: a reference, never content
+  until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1, UNIQUE (to_device, own_ref));
 CREATE TABLE mailbox_exclude (account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_duty (          -- owners this account serves. row_key = owner account_id

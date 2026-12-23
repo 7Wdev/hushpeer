@@ -457,6 +457,7 @@ pub(crate) fn expire(store: &mut Store, now: u64) -> Result<(), StoreError> {
         tx.execute("DELETE FROM forward_offer WHERE NOT EXISTS (SELECT 1 FROM forward_watch w WHERE w.new_device = forward_offer.new_device AND w.account_id = forward_offer.account_id)", [])?;
         tx.execute("DELETE FROM link_contact_device WHERE until_ms < ?1", [now])?;
         tx.execute("DELETE FROM forward_out WHERE until_ms < ?1", [now])?;
+        hp_identity::own_again::expire(tx, now.max(0) as u64)?;
         Ok(())
     })
 }

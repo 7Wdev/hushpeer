@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use hp_identity::own_again::OwnRef;
 use hp_identity::aks_lag::{self, Lag};
 use hp_identity::due;
 use hp_identity::syncrepair::{digest_after_pending, list_route, ListRoute, RepairMemory, SyncHashKey};
@@ -60,6 +61,8 @@ pub(crate) struct Sent {
 pub(crate) struct Step {
     /// Sends that become outbox rows (bundles: carried, or held for a mailbox, like any).
     pub evs: Vec<SEv>,
+    /// What each of them carries, with the end of its events in `evs`.
+    pub refs: Vec<(usize, OwnRef)>,
     /// §4.4: the `SyncList`s on a live link, each send's events with that link. They go as `Flow`
     /// frames on that link only, after the commit, and are dropped if it goes down first: never
     /// an outbox row, so never offered to a carrier nor held for a mailbox. The next round sends
@@ -73,6 +76,38 @@ pub(crate) struct Step {
     pub aks: Vec<AksOut>,
     /// An own device confirmed the own set: the rows that waited for it can be built.
     pub caught_up: bool,
+}
+
+impl Step {
+    fn bundle(&mut self, what: OwnRef, evs: Vec<SEv>) {
+        if !evs.is_empty() {
+            self.evs.extend(evs);
+            self.refs.push((self.evs.len(), what));
+        }
+    }
+
+    /// `evs`, one send at a time, each with what it carries.
+    pub fn sends(&mut self) -> Vec<(OwnRef, Vec<SEv>)> {
+        let mut evs = std::mem::take(&mut self.evs).into_iter();
+        let mut at = 0;
+        let refs = std::mem::take(&mut self.refs);
+        refs.into_iter()
+            .map(|(end, what)| {
+                let n = end - at;
+                at = end;
+                (what, evs.by_ref().take(n).collect())
+            })
+            .collect()
+    }
+}
+
+/// What a send of `op` carries: the op at its key, or a digest or list of the repair, which has
+/// none (a new round takes its place).
+pub(crate) fn op_ref(op: &SyncOp, own: &[u8; 32]) -> OwnRef {
+    match syncstore::key_of(&op.id, &op.body, own) {
+        Some(key) => OwnRef::Op { kind: op.body.kind(), key },
+        None => OwnRef::Round,
+    }
 }
 
 /// One send of the newest `AksUpdate` to an own device that is behind the own set.
@@ -130,7 +165,7 @@ impl AksSends {
             let mut evs = Vec::new();
             if names > lag.manifest_version {
                 let Ok(Some((_, bytes))) = account::load_manifest(store, &account.account_id) else { continue };
-                let Ok(m) = dev.send_manifest_to(d, &ContentObject { ctype: ctype::MANIFEST, sent_ms: now, parents: Vec::new(), payload: bytes }, now, rng) else { continue };
+                let Ok(m) = dev.send_record_to(d, &ContentObject { ctype: ctype::MANIFEST, sent_ms: now, parents: Vec::new(), payload: bytes }, now, rng) else { continue };
                 evs = m;
             }
             let Some(update) = Repair::send(dev, d, &op, now, rng) else { continue };
@@ -348,6 +383,12 @@ impl Repair {
         list_route(self.linked(d), self.link_gone.get(d).copied().unwrap_or(self.started_ms), now)
     }
 
+    /// A digest or list to own device `d` was dropped before it got there: the round starts anew.
+    pub fn round_again(&mut self, d: &Dev, now: u64) {
+        self.mem.forget(d);
+        self.wanted.entry(*d).or_insert(now);
+    }
+
     /// A revoked own device is forgotten.
     pub fn forget(&mut self, d: &Dev) {
         self.mem.forget(d);
@@ -484,7 +525,7 @@ impl Repair {
                         self.held.push((l, peer, kind));
                         out.link.push((l, evs));
                     }
-                    (Some(evs), None) => out.evs.extend(evs),
+                    (Some(evs), None) => out.bundle(op_ref(op, &own.account), evs),
                     // not sent: its stop is lifted, as for one dropped with its link
                     (None, Some((_, kind))) => self.mem.list_not_sent(peer, kind),
                     (None, None) => {}
@@ -496,7 +537,7 @@ impl Repair {
         if !self.confirm.is_empty() && !syncstore::aks_waits(store.conn(), &own.account).unwrap_or(true) {
             for d in std::mem::take(&mut self.confirm) {
                 if others.contains(&d) {
-                    out.evs.extend(Self::digest(store, hk, &own, dev, &d, now, rng));
+                    out.bundle(OwnRef::Round, Self::digest(store, hk, &own, dev, &d, now, rng));
                 }
             }
         }
@@ -518,7 +559,7 @@ impl Repair {
             for x in w {
                 if let Some(op) = &x.op {
                     match Self::send(dev, d, op, now, rng) {
-                        Some(evs) => out.evs.extend(evs),
+                        Some(evs) => out.bundle(op_ref(op, &own.account), evs),
                         // not sent: its row stays for the next drain
                         None => continue,
                     }
@@ -543,7 +584,7 @@ impl Repair {
             }
             self.wanted.remove(&d);
             if self.mem.start_digest(d, now) {
-                out.evs.extend(Self::digest(store, hk, &own, dev, &d, now, rng));
+                out.bundle(OwnRef::Round, Self::digest(store, hk, &own, dev, &d, now, rng));
             }
         }
         // a digest held back by the pace, or due after a cut, when the hour ends (with a link up)
@@ -552,7 +593,7 @@ impl Repair {
             if behind.contains_key(&d) {
                 self.wanted.entry(d).or_insert(now);
             } else if others.contains(&d) && dev.active_session(&own.account, &d).is_some() && self.mem.start_digest(d, now) {
-                out.evs.extend(Self::digest(store, hk, &own, dev, &d, now, rng));
+                out.bundle(OwnRef::Round, Self::digest(store, hk, &own, dev, &d, now, rng));
             }
         }
         out

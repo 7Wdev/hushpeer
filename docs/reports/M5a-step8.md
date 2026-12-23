@@ -35,7 +35,7 @@ On `claude/m5a-step8-fixes`, one commit each, as ruled. No wire format, no §17 
 
 - **A** is a small queue of its own (`crates/hp-node/src/late.rs`) with one worker. A late stamp waits while a bundle that was never sent, or a contact request's own proof, is being minted, and at most 60 s from the moment it is due. Including the request's own proof goes a little further than the ruling's words; it is the first part of what the user waits for.
 - **B** asks the rule of build time again just before each minting: every listed device of the account has a bound link. The list is the one of the moment the bundle was queued.
-- **D** makes one row per chunk and own device, in `out_rows`. A revoked own device's chunk rows are now deleted with its other rows, because they name it.
+- **D**, as ruled again on 2026-12-23 (issue #1, 7975901764): each own device gets chunks sealed for it alone, under a `ck` of its own (`hp-session`, `send_dms`). The first version put the same chunks under the tags of several devices, and a chunk shows its `content_id`, so a carrier could have linked those tags. A revoked own device's chunk rows are deleted with its other rows, because they name it.
 - What the tests check changed in two places. The late-stamp test also counts pieces whose row is gone after they were stamped, and allows two that had begun before. The long-message test looks for the whole message in the other device's store, no longer for a moment in which it waits.
 
 ## The fix of C, on 6d
@@ -44,18 +44,23 @@ On `claude/m5a-own-aks`, from 6d `cb2c242` with A, B and D merged in. The narrow
 
 - **Per own device, what it last confirmed** (`own_aks_lag`, `hp-identity::aks_lag`). Only the newest `AksUpdate` goes under that key, daily and whenever a link to the device comes up; on a link known to go to it, as `Flow` frames without any tag. Everything else for it waits in the outbox, unbuilt.
 - **The confirmation** is its `SyncDigest` with the same kind 7 digest. A device that takes an `AksUpdate` answers with one at once.
-- **What was written under an old set** is built again once the other side is known to hold the new one (`own_rebuild`).
+- **What was written under an old set** goes again once the other side is known to hold the new one (`own_rebuild`), **sealed anew, never as the same envelopes** (`own_ref`, `own_again`, `hp-identity::own_again`). The first version built the same envelopes under the new tag. That was a leak I found before it was pushed: a carrier that has both sees the old and the new tag on equal bytes, and a blocked contact, who knows the old key, would know the new tag by it (issue #1, 7975986665; orch, 7976020374).
+- **A setup to an own device that is due again** goes as the same bytes only on the day it first went; later a new session starts, with what still waits sealed anew in it (`Live::own_setups`). For contacts it's an open point, see below.
 - **After a revocation the manifest goes with the update.** This goes further than the ruling's words ("only the `AksUpdate`") and is orch's to confirm. A set that names a newer manifest can't stand without it, so the device could never confirm, and the manifest itself would wait for the confirmation.
 - **Who is behind is no longer guessed from `AKS_OLD_LISTEN`:** a device away for months still gets the update.
 
 | Test | What it shows |
 |---|---|
 | `hp-node` `own_lag_tests` (7) | away for longer than the old set's listening, with a restart; two rotations before the return; both devices rotate at once (at most 3 sends in all); a live link, and its loss; a revocation meanwhile; a late copy of an older set; a device that never takes the set (once more for its answer, then daily) |
-| `hp-node` `linkonly_tests::what_a_device_wrote_while_it_was_away_…` (2) | bundles in the outbox, in the router and still being built go again, also over a stop |
+| `hp-node` `linkonly_tests::what_a_device_wrote_while_it_was_away_…` (2) | bundles in the outbox, in the router and still being built go again, also over a stop; no envelope, `content_id` or setup piece from under the old tag is under the new one; old and new copies in either order give each message once |
+| `hp-node` `linkonly_tests::a_setup_goes_again_under_its_tag_or_not_at_all` | the same bytes on the first day, nothing while they are on their way, then a new session with everything in it |
+| `hp-node` `linkonly_tests::so_many_dropped_messages_…` | more than half of `MAX_SKIPPED_KEYS` dropped: a new session |
 | `devices.rs` `a_block_and_the_new_keys_reach_the_other_own_device` | full engines: the block and the set on N after 17.6 s (never before) |
 | `devices.rs` `a_device_that_was_away_gets_the_new_keys_and_what_it_wrote_arrives` | full engines, N off, E no longer listening on the old set: both directions 22 to 37 s after E's return, 7 runs |
 
 **Residuals** (also in the spec): until the confirmation, whoever knows the old tag key can recognise and swallow the daily bundle; two devices that both rotated while apart for longer than `AKS_OLD_LISTEN` need a direct link or a third own device; a restore (6e) has to write the lag rows itself. Own devices don't look each other up over the internet yet; whoever builds that needs the old `addr_key` beside the old tag key, since a device that is behind publishes its presence under it.
+
+**Open, for contacts** (orch, 7976020374; before the first release): a setup that a contact's device doesn't answer goes again every 10 minutes with a send, as the same 19 pieces, under the tag of that day. A carrier that sees them on several days knows that those tags belong to one receiver, for as long as the setup stays unanswered. By reading, nothing else for contacts goes under a second tag: a bundle that was built keeps its tags when the contact's keys rotate or the day changes, an expired one is deleted and not built again, and a re-send after a contact's device change (rule B) is sealed anew. One small case is left: the pieces of one content or setup are built one after another, so a send at midnight UTC can have pieces under the tags of both days.
 
 ## The slow second join (rows 3 and 4)
 
@@ -118,8 +123,8 @@ Security, for orch: the old tags are known to the contacts, the blocked one incl
 - `a_long_message_reaches_the_other_own_device`, 4 500 bytes: the contact gets the message; N has the pointer after 3.0 s (`main`) and 1.5 s (6c), and the pieces never.
 - It also hits the new key set, because an `AksUpdate` is longer than one bundle. So C alone does not repair a block: both are needed.
 
-**Proposal D:** in `out_rows`, a piece for own devices becomes one row for each own device that got the pointer, under that device's tag. Trial on 6d: every piece after 3.3 s. With C: the block after 3.1 s and the new key set after 4.2 s.
-Security: no new information. The pointer already goes to the same device under the same tag. The other way, letting the router send bundles on its own account tag, needs no extra copies but shows a neighbour who wrote them, because the neighbour knows whose filter lists that tag. I advise against it.
+**Proposal D (changed since, see "The fixes of A, B and D"):** in `out_rows`, a piece for own devices becomes one row for each own device that got the pointer, under that device's tag. Trial on 6d: every piece after 3.3 s. With C: the block after 3.1 s and the new key set after 4.2 s.
+Security: ~~no new information~~ this was wrong: the same piece under several tags links them. The pointer already goes to the same device under the same tag. The other way, letting the router send bundles on its own account tag, needs no extra copies but shows a neighbour who wrote them, because the neighbour knows whose filter lists that tag. I advise against it.
 Cost: one copy per own device (at most 7).
 
 ## S1: a sent message, its state and its read reach both own devices

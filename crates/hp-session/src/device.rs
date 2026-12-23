@@ -212,6 +212,11 @@ pub struct Device {
     pub psk: HashMap<u32, SecretBytes<32>>,
     pub known: Vec<Known>,
     pub sessions: Vec<Session>,
+    /// Own devices whose setup is due again (`SETUP_RESEND`) because this device sends to them and
+    /// they have not answered yet. In memory: the next send marks one again. The node sends the
+    /// same bytes again only under the tag they went under, and starts a new session otherwise
+    /// (M5a §4.3): no bytes a carrier can read ever go under two tags (orch, issue #1, 7976020374).
+    pub setup_due: BTreeSet<[u8; 16]>,
     /// Setup bytes of sessions this device initiated, for re-sends (§3.7 rule 5).
     pub(crate) setups: HashMap<[u8; 16], Vec<u8>>,
     /// `BLAKE3(envelope)[0..16]` → time it was consumed (§6.3; purged at `tick`, Q-R3).
@@ -338,6 +343,35 @@ impl SetupKeysB for BKeys<'_> {
     }
 }
 
+/// What a pointer says of content sealed as chunks (M1b §7).
+struct Pointer {
+    ck: SecretBytes<32>,
+    content_hash: [u8; 32],
+    content_len: u32,
+    count: u16,
+}
+
+/// Seals `bytes` as chunks under a new `ck` (M1b §7) and emits them to `to`, or with `None` for
+/// every device of the peer account.
+fn seal_chunks(bytes: &[u8], to: Option<To>, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> Result<Pointer, SessionError> {
+    let ck = SecretBytes::<32>::random(rng);
+    ev.push(Event::Key("ck".into(), ck.expose_secret().to_vec()));
+    let k_c: SecretBytes<32> = derive_key(&SESSION_CONTENT, ck.expose_secret());
+    let cid = *derive_key::<16>(&SESSION_CONTENT_ID, ck.expose_secret()).expose_secret();
+    let count = u16::try_from(bytes.len().div_ceil(CONTENT_CHUNK_DATA_LEN)).map_err(|_| SessionError::TooLarge)?;
+    for (i, part) in bytes.chunks(CONTENT_CHUNK_DATA_LEN).enumerate() {
+        let mut data = zeroize::Zeroizing::new(vec![0u8; CONTENT_CHUNK_DATA_LEN]);
+        data[..part.len()].copy_from_slice(part);
+        let mut chunk = ContentChunk { content_id: cid, index: i as u16, count, sealed: Box::new([0u8; CONTENT_CHUNK_DATA_LEN + 16]) };
+        let mut nonce = [0u8; 12];
+        nonce[8..].copy_from_slice(&(i as u32).to_be_bytes());
+        let sealed = aead_seal(&k_c, &nonce, &chunk.aad(), &data);
+        chunk.sealed.copy_from_slice(&sealed);
+        ev.push(Event::Emit { envelope: Envelope::Chunk(chunk).encode()?, to });
+    }
+    Ok(Pointer { ck, content_hash: hash(bytes), content_len: bytes.len() as u32, count })
+}
+
 impl Device {
     pub fn new(account: [u8; 32], device_id: [u8; 16], dik: XWingSecretKey, spk_id: u32, spk: XwhSecretKey) -> Self {
         Self {
@@ -350,6 +384,7 @@ impl Device {
             psk: HashMap::new(),
             known: Vec::new(),
             sessions: Vec::new(),
+            setup_due: BTreeSet::new(),
             setups: HashMap::new(),
             seen_env: BTreeMap::new(),
             seen_setup: BTreeSet::new(),
@@ -745,10 +780,11 @@ impl Device {
         self.send_parsed(&me, c, Some(*device), now_ms, rng)
     }
 
-    /// M5a §4.3 (step 8): the own `MANIFEST` to own device `device` only, one that is behind the own
-    /// address key set and needs the manifest a newer set names. Any other type is refused.
-    pub fn send_manifest_to(&mut self, device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
-        if c.ctype != ctype::MANIFEST {
+    /// M5a §4.3 (step 8): the own `MANIFEST` or a `PREKEY` record of its devices to own device
+    /// `device` only: one that is behind the own address key set and needs the manifest a newer set
+    /// names, or one that gets again what was sealed under an older set. Any other type is refused.
+    pub fn send_record_to(&mut self, device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        if !matches!(c.ctype, ctype::MANIFEST | ctype::PREKEY) {
             return Err(SessionError::WrongConversation);
         }
         Content::parse(c)?;
@@ -806,9 +842,14 @@ impl Device {
 
     /// The fan-out of M1b §7.2 to `recips`, sorted by (account, device): a device without an active
     /// session gets `NoSession`; content that fits inline for every recipient goes inline, anything
-    /// else as chunks (once, for every reader) and a pointer each. `dm_for` makes each recipient's
-    /// device message around the body.
+    /// else as chunks and a pointer each. The chunks are sealed once for all devices of the peer
+    /// (`to = None`: they go on its account tag), and **once more, under a key of its own, for each
+    /// own other device** (`to` names it: they go on its device tag; orch, issue #1, 7975901764).
+    /// A chunk shows its `content_id` to whoever carries it, so equal chunks under two tags would
+    /// show that the tags belong together. `dm_for` makes each recipient's device message around
+    /// the body.
     fn send_dms(&mut self, recips: &[([u8; 32], [u8; 16])], bytes: &[u8], dm_for: &dyn Fn(&[u8; 32], DmBody) -> DeviceMessage, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> Result<(), SessionError> {
+        let me = self.account;
         let mut with_session = Vec::new();
         for (acc, dev) in recips {
             match self.active(acc, dev) {
@@ -820,44 +861,36 @@ impl Device {
             let dm_len = dm_for(acc, DmBody::Inline(zeroize::Zeroizing::new(bytes.to_vec()))).encode().map(|v| v.len()).unwrap_or(usize::MAX);
             self.sessions.iter().find(|s| s.id == *sid).is_some_and(|s| s.fits(dm_len))
         });
-        let pointer = if inline_fits || with_session.is_empty() {
-            None
-        } else {
-            let ck = SecretBytes::<32>::random(rng);
-            ev.push(Event::Key("ck".into(), ck.expose_secret().to_vec()));
-            let k_c: SecretBytes<32> = derive_key(&SESSION_CONTENT, ck.expose_secret());
-            let cid = *derive_key::<16>(&SESSION_CONTENT_ID, ck.expose_secret()).expose_secret();
-            let count = bytes.len().div_ceil(CONTENT_CHUNK_DATA_LEN);
-            if count > u16::MAX as usize {
-                return Err(SessionError::TooLarge);
+        // who reads the same chunks: the devices of one peer account, or one own device
+        let readers = |acc: &[u8; 32], dev: &[u8; 16]| (*acc, (*acc == me).then_some(*dev));
+        let mut pointers: BTreeMap<([u8; 32], Option<[u8; 16]>), Pointer> = BTreeMap::new();
+        if !inline_fits {
+            for (acc, dev, _) in &with_session {
+                let r = readers(acc, dev);
+                if let std::collections::btree_map::Entry::Vacant(e) = pointers.entry(r) {
+                    e.insert(seal_chunks(bytes, r.1.map(|d| To { account: *acc, device: d }), rng, ev)?);
+                }
             }
-            for i in 0..count {
-                let mut data = vec![0u8; CONTENT_CHUNK_DATA_LEN];
-                let end = ((i + 1) * CONTENT_CHUNK_DATA_LEN).min(bytes.len());
-                data[..end - i * CONTENT_CHUNK_DATA_LEN].copy_from_slice(&bytes[i * CONTENT_CHUNK_DATA_LEN..end]);
-                let mut chunk = ContentChunk { content_id: cid, index: i as u16, count: count as u16, sealed: Box::new([0u8; CONTENT_CHUNK_DATA_LEN + 16]) };
-                let mut nonce = [0u8; 12];
-                nonce[8..].copy_from_slice(&(i as u32).to_be_bytes());
-                let sealed = aead_seal(&k_c, &nonce, &chunk.aad(), &data);
-                chunk.sealed.copy_from_slice(&sealed);
-                ev.push(Event::Emit { envelope: Envelope::Chunk(chunk).encode()?, to: None });
-            }
-            Some((ck, hash(bytes), bytes.len() as u32, count as u16))
-        };
+        }
         for (acc, dev, sid) in with_session {
-            let body = match &pointer {
+            let body = match pointers.get(&readers(&acc, &dev)) {
                 None => DmBody::Inline(zeroize::Zeroizing::new(bytes.to_vec())),
-                Some((ck, h, len, count)) => DmBody::Pointer { ck: SecretKey32::from_bytes(*ck.expose_secret()), content_hash: *h, content_len: *len, count: *count },
+                Some(p) => DmBody::Pointer { ck: SecretKey32::from_bytes(*p.ck.expose_secret()), content_hash: p.content_hash, content_len: p.content_len, count: p.count },
             };
             let dm = dm_for(&acc, body).encode()?;
             let Some(i) = self.sessions.iter().position(|s| s.id == sid) else { continue };
             if self.sessions[i].status == Status::Initiated && now_ms >= self.sessions[i].setup_sent_ms.saturating_add(SETUP_RESEND.as_millis() as u64) {
-                if let Some(obj) = self.setups.get(&sid) {
+                if acc == me {
+                    // the same bytes may not go under a later tag: the node decides ([`Self::setup_due`])
+                    self.setup_due.insert(dev);
+                } else if let Some(obj) = self.setups.get(&sid) {
                     for f in fragment(obj[0], &obj[1..])? {
                         ev.push(Event::Emit { envelope: f, to: Some(To { account: acc, device: dev }) });
                     }
                 }
-                self.sessions[i].setup_sent_ms = now_ms;
+                if acc != me {
+                    self.sessions[i].setup_sent_ms = now_ms;
+                }
             }
             let (env, ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(ev))?;
             ev.push(Event::Emit { envelope: env, to: Some(To { account: acc, device: dev }) });
@@ -867,11 +900,60 @@ impl Device {
         Ok(())
     }
 
+    /// When the session this device sends in to own device `device` was set up, while that device
+    /// has not answered it (`None`: it has, or there is no session).
+    pub fn unanswered_setup(&self, device: &[u8; 16]) -> Option<u64> {
+        let s = &self.sessions[self.active(&self.account, device)?];
+        (s.status == Status::Initiated).then_some(s.created_ms)
+    }
+
+    /// The unanswered setup of that session again, the same bytes (M1b §3.7 rule 5). The caller
+    /// makes sure that they go under the tag they went under before.
+    pub fn resend_setup(&mut self, device: &[u8; 16], now_ms: u64) -> Result<Vec<Event>, SessionError> {
+        let me = self.account;
+        let mut ev = Vec::new();
+        let Some(i) = self.active(&me, device).filter(|&i| self.sessions[i].status == Status::Initiated) else { return Ok(ev) };
+        if let Some(obj) = self.setups.get(&self.sessions[i].id) {
+            for f in fragment(obj[0], &obj[1..])? {
+                ev.push(Event::Emit { envelope: f, to: Some(To { account: me, device: *device }) });
+            }
+        }
+        self.sessions[i].setup_sent_ms = now_ms;
+        Ok(ev)
+    }
+
+    /// Nothing more is sent in the sessions with own device `device`; what it still sends in them
+    /// opens. For a session whose receiver could not follow what comes next (M5a §4.3).
+    pub fn retire_sessions(&mut self, device: &[u8; 16]) {
+        let me = self.account;
+        for s in self.sessions.iter_mut().filter(|s| s.peer_account == me && &s.peer_device == device) {
+            s.status = Status::Retired;
+        }
+    }
+
+    /// M5a §4.3 (step 8): `content`, a message this device sent to contact `conv_peer`, again to
+    /// own device `device` only, sealed anew. Its id stays the same, so a device that has it takes
+    /// no second one. Nothing enters the graph. Refused (`WrongConversation`) for content that is
+    /// not this device's own message held in that conversation, or for no current own other device.
+    pub fn copy_to(&mut self, device: &[u8; 16], conv_peer: &[u8; 32], content: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let me = self.account;
+        let id = message_id(&me, &self.device_id, content);
+        let held = self.graphs.get(conv_peer).and_then(|g| g.nodes.get(&id)).is_some_and(|n| n.sender_account == me && n.sender_device == self.device_id && n.content == content);
+        if *conv_peer == me || !held || *device == self.device_id || !self.known.iter().any(|k| k.account == me && &k.device_id == device) {
+            return Err(SessionError::WrongConversation);
+        }
+        let peer = *conv_peer;
+        let dm_for = move |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: Some(peer), orig_device: None, forward: false, body };
+        let mut ev = Vec::new();
+        self.send_dms(&[(me, *device)], content, &dm_for, now_ms, rng, &mut ev)?;
+        Ok(ev)
+    }
+
     /// M5a §4.5 rule A: forwards `content`, a content object that contact `conv_peer`'s device
     /// `orig_device` sent to this device, unchanged to own device `device` (flags `self_sync`,
     /// `resend` and `forward`). Only a type a peer may send ([`peer_may_send`]) is forwarded, and
     /// only to a current own other device; nothing enters the graph here (the message is held
-    /// already). Inline when it fits, else as chunks under the own account and a pointer.
+    /// already). Inline when it fits, else as chunks for that device and a pointer.
     pub fn forward_to(&mut self, device: &[u8; 16], conv_peer: &[u8; 32], orig_device: &[u8; 16], content: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         let me = self.account;
         let c = ContentObject::decode(content)?;

@@ -36,6 +36,7 @@ pub mod mailbox;
 pub mod mailbox_store;
 pub mod manifest;
 pub mod names;
+pub mod own_again;
 pub mod prekey;
 pub mod reintro;
 pub mod safety;
