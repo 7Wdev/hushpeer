@@ -330,8 +330,16 @@ mod tests {
         assert_eq!(acked, 1, "a message starts as not acked");
         let si: i64 = c.query_row("SELECT count(*) FROM pragma_table_info('message') WHERE name = 'stand_in_for' AND dflt_value IS NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(si, 1, "a message stands in for none");
+        // M1b §3.7 rule 2: the days counted on a session, none at first, and the tick that counted
+        ok("INSERT INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, updated_ms) VALUES (zeroblob(16), zeroblob(16), zeroblob(32), zeroblob(16), 2, 2, x'01', 1)").unwrap();
+        let q: Option<i64> = c.query_row("SELECT quiet_days FROM session", [], |r| r.get(0)).unwrap();
+        assert_eq!(q, None);
+        ok("UPDATE session SET quiet_days = 0").unwrap();
+        assert!(ok("UPDATE session SET quiet_days = -1").is_err());
+        ok("INSERT INTO session_day (id, last_ms) VALUES (1, 1)").unwrap();
+        assert!(ok("INSERT INTO session_day (id, last_ms) VALUES (2, 1)").is_err());
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "link_contact_device", "held_setup", "prekey_waiting"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "link_contact_device", "held_setup", "prekey_waiting", "session_day"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
