@@ -418,6 +418,28 @@ fn copies_a_peer_refused_come_back_whole() {
     }
 }
 
+/// A dropped own bundle does not come back with a refusal of its last copies.
+#[test]
+fn a_dropped_own_bundle_does_not_come_back_when_refused() {
+    for stays in [false, true] {
+        let p = RouteParams::production().with_min_postage(4, 4).with_stays(stays, CopyBack::Both);
+        let mut t = Net::new(vec![node(p.clone(), 1, T0), node(p.clone(), 2, T0), node(p, TO, T0)], T0);
+        let x = bundle(tag_of(TO), 1, 8, T0);
+        let id = *x.bundle_id();
+        give(&mut t.r[0], true, x, T0, &mut TestRng::seeded(3));
+        t.up(9, 1, 2, Way::Alive);
+        t.run(25);
+        t.up(10, 0, 1, Way::Alive);
+        while t.gave(10).is_empty() {
+            t.run(1);
+        }
+        let now = t.now;
+        t.r[0].step(Input::DropOwn(vec![id]), now, &mut TestRng::seeded(7));
+        refuse(&mut t, 10, id);
+        assert!(!t.r[0].holds(&id), "stays {stays}");
+    }
+}
+
 /// Router 1 names `id` to router 0 as refused.
 fn refuse(t: &mut Net, l: LinkId, id: [u8; 16]) {
     for p in split(&RouteMsg::Refused(vec![id]), seq_of(t, l), FrameSize::M.cap()).unwrap() {

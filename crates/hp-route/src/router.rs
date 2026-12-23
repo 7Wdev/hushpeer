@@ -931,6 +931,7 @@ impl Router {
             Input::DropOwn(ids) => {
                 for id in ids {
                     self.direct.remove(&id);
+                    self.handed.retain(|h| h.id != id);
                     if self.stores.held.get(&id).is_some_and(|h| h.from == From::Own) {
                         self.stores.remove(&id);
                         out.push(Output::Event(RouteEvent::Purged { bundle_id: id }));
