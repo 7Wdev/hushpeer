@@ -6542,7 +6542,7 @@ mod linkonly_tests {
             junk[100..104].copy_from_slice(&i.to_be_bytes());
             flow(&mut eng, 7, &junk, now);
         }
-        let live = eng.live.as_ref().unwrap();
+        let live = eng.live.as_mut().unwrap();
         assert!(!live.dirty, "nothing to commit");
         assert_eq!(live.dev.save(), before);
         assert!(!live.flow_limit.open(7, false, now), "past the limit");
@@ -6550,7 +6550,7 @@ mod linkonly_tests {
         flow(&mut eng, 7, &good[0], now);
         assert!(!eng.live.as_ref().unwrap().dirty);
         flow(&mut eng, 8, &good[0], now);
-        let live = eng.live.as_ref().unwrap();
+        let live = eng.live.as_mut().unwrap();
         assert!(live.dirty);
         assert_ne!(live.dev.save(), before);
         // link 7 is read again after a while, and it is still up
