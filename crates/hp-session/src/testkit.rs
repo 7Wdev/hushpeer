@@ -1,6 +1,7 @@
 //! M1b §13: the deterministic generator, the script format and the transcript writer. Test and
 //! harness code only (feature `testkit`).
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use core::convert::Infallible;
@@ -142,6 +143,14 @@ pub enum Op {
     Deliver { r: u64, to: String },
     Drop { r: u64 },
     Tick { device: String },
+    /// A newer prekey record of the device, which every device has at once; it keeps the older ones.
+    Prekey { device: String, id: u32, seed: [u8; 32] },
+    /// The device deletes the secret of that prekey.
+    PrekeyDelete { device: String, id: u32 },
+    /// The device loses its sessions and their numbers (`Device::forget_sessions`).
+    Forget { device: String },
+    /// The clock from which the device takes a session's number is this far off from here on.
+    Clock { device: String, offset_ms: i64 },
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +229,10 @@ impl Script {
                         (Some("deliver"), 4) => Op::Deliver { r: w[2].parse().map_err(|_| err("ref"))?, to: w[3].into() },
                         (Some("drop"), 3) => Op::Drop { r: w[2].parse().map_err(|_| err("ref"))? },
                         (Some("tick"), 3) => Op::Tick { device: w[2].into() },
+                        (Some("prekey"), 7) if w[3] == "spk_id" && w[5] == "spk_seed" => Op::Prekey { device: w[2].into(), id: w[4].parse().map_err(|_| err("spk_id"))?, seed: arr(w[6]).map_err(|e| err(&e))? },
+                        (Some("prekey_delete"), 5) if w[3] == "spk_id" => Op::PrekeyDelete { device: w[2].into(), id: w[4].parse().map_err(|_| err("spk_id"))? },
+                        (Some("forget"), 3) => Op::Forget { device: w[2].into() },
+                        (Some("clock"), 5) if w[3] == "offset_ms" => Op::Clock { device: w[2].into(), offset_ms: w[4].parse().map_err(|_| err("offset_ms"))? },
                         _ => return Err(err("unknown directive")),
                     };
                     ops.push((line_no, t, op));
@@ -254,6 +267,7 @@ pub fn run(script: &Script) -> Result<String, String> {
     let name_of = |id: &[u8; 16]| known.iter().find(|(_, k)| &k.device_id == id).map(|(n, _)| n.clone()).unwrap_or_else(|| hex(id));
     let idx = |devs: &Vec<(String, Device, Drbg)>, n: &str| devs.iter().position(|(m, _, _)| m == n).ok_or_else(|| format!("unknown device {n}"));
     let mut envs: Vec<[u8; ENVELOPE_LEN]> = Vec::new();
+    let mut prekeys: Vec<BTreeMap<u32, [u8; 32]>> = script.devices.iter().map(|d| BTreeMap::from([(d.spk_id, d.spk_seed)])).collect();
     for (line, t, op) in &script.ops {
         let write = |out: &mut String, name: &str, evs: Vec<Event>, envs: &mut Vec<[u8; ENVELOPE_LEN]>| {
             for e in evs {
@@ -315,6 +329,30 @@ pub fn run(script: &Script) -> Result<String, String> {
                 let i = idx(&devs, device)?;
                 let evs = devs[i].1.tick(*t);
                 write(&mut out, device, evs, &mut envs);
+            }
+            Op::Prekey { device, id, .. } | Op::PrekeyDelete { device, id } => {
+                let i = idx(&devs, device)?;
+                let own = &mut prekeys[i];
+                if let Op::Prekey { seed, .. } = op {
+                    own.insert(*id, *seed);
+                } else if own.remove(id).is_none() {
+                    return Err(format!("line {line}: no prekey {id}"));
+                }
+                let mut all: Vec<_> = own.iter().map(|(id, seed)| (*id, XwhSecretKey::from_seed(SecretBytes::from_array(*seed)))).collect();
+                let newest = all.pop().ok_or_else(|| format!("line {line}: the last prekey"))?;
+                devs[i].1.set_prekeys(newest, all);
+                let (me, (spk_id, spk_pub)) = (devs[i].1.device_id, devs[i].1.spk_public());
+                for k in devs.iter_mut().flat_map(|(_, d, _)| d.known.iter_mut()).filter(|k| k.device_id == me) {
+                    (k.spk_id, k.spk_pub) = (spk_id, spk_pub.clone());
+                }
+            }
+            Op::Forget { device } => {
+                let i = idx(&devs, device)?;
+                devs[i].1.forget_sessions();
+            }
+            Op::Clock { device, offset_ms } => {
+                let i = idx(&devs, device)?;
+                devs[i].1.number_clock_ms = *offset_ms;
             }
         }
         // ORDER records, devices in script order (§13.4); hashed (§13.3, M1-review D4)

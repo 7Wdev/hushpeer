@@ -309,7 +309,7 @@ Rules:
 - **No setup that nobody could open.** With no prekey record yet, for a provisional contact, and before a contact request is accepted, the old session goes on.
 - An ephemeral object starts no session, and isn't sent while one is due.
 
-**What can still be lost.** A peer that never answers costs one setup every 2 000 envelopes, with its copies. The session the peer was heard in and the five newest are kept, so up to 10 000 unanswered envelopes nothing goes. With the next new session, the peer loses what it had not read yet of the smallest one never answered. If the peer deleted the prekey that a setup names, the envelopes sent in that session are lost. And when more than `SESSIONS_HELD_MAX` sessions come up between two devices while envelopes are still on their way, what comes in the one that made room no longer opens. That is what 3 of the 181 random runs lost with five sessions, sent up to 20 hours earlier in sessions that a sixth had replaced; with six it is 1 run. A carrier that drops every fragment on purpose, which it can tell by the envelope's type, keeps every setup out.
+**What can still be lost.** A peer that never answers costs one setup every 2 000 envelopes, with its copies. The session the peer was heard in and the five newest are kept, so up to 10 000 unanswered envelopes nothing goes. With the next new session, the peer loses what it had not read yet of the smallest one never answered. If the peer deleted the prekey that a setup names, the envelopes sent in that session are lost. And when more than `SESSIONS_HELD_MAX` sessions come up between two devices while envelopes are still on their way, what comes in the one that made room no longer opens. That is what 3 of the 181 random runs lost with five sessions, sent up to 20 hours earlier in sessions that a sixth had replaced; with six it is 1 run. With six held and none of them leaving, a setup that shows one of them as forgotten starts that one's leaving (rule 7) and then takes its place at once (rule 3), so what the peer sent in it is lost too; that took no message in those runs. A carrier that drops every fragment on purpose, which it can tell by the envelope's type, keeps every setup out.
 
 ---
 
@@ -955,6 +955,11 @@ device <D> account <hex32> device_id <hex16> dik_seed <hex32> spk_id <u32> spk_s
 <t_ms> deliver <ref> <D_to>                # hand envelope number <ref> to a device
 <t_ms> drop <ref>                          # (documentation only; a dropped envelope is simply never delivered)
 <t_ms> tick <D>                            # session_tick (expiry, §5.9)
+# only in the scripts of m1-scripts/s37 (its README says more):
+<t_ms> prekey <D> spk_id <u32> spk_seed <hex32>   # a newer prekey of D, which every device knows at once; D keeps the older ones
+<t_ms> prekey_delete <D> spk_id <u32>      # D deletes the secret of that prekey
+<t_ms> forget <D>                          # D loses its sessions, `session_number` and a renewal it owes (§3.7 rule 7), nothing else
+<t_ms> clock <D> offset_ms <int>           # from here on, the clock behind D's session numbers (§3.7 rule 1) is this far off
 ```
 
 - `<ref>` is the 0-based number of an envelope in the order envelopes were emitted by `setup`, `invite_setup`, `send` and `tick` lines (a tick emits the copies of §3.7 rule 4). Fragments, chunks and ratchet messages are numbered alike.

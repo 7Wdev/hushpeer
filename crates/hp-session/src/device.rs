@@ -272,6 +272,10 @@ pub struct Device {
     /// `rule5 off` tests the skip limit itself, which the rule never lets a session reach.
     #[cfg(feature = "testkit")]
     pub no_renewal: bool,
+    /// Tests only: how far the clock is off that a new session's number comes from (§3.7 rule 1),
+    /// in ms. Everything else keeps to the time it is given.
+    #[cfg(feature = "testkit")]
+    pub number_clock_ms: i64,
     /// Row changes not yet taken by the driver (M1-review D9): the graph and `seen_envelope` are
     /// stored as rows, not in the `engine_state` blob. Not serialised.
     pub(crate) rows: Vec<RowChange>,
@@ -436,6 +440,8 @@ impl Device {
             unreadable_rows: 0,
             #[cfg(feature = "testkit")]
             no_renewal: false,
+            #[cfg(feature = "testkit")]
+            number_clock_ms: 0,
             rows: Vec::new(),
             committed: Committed::default(),
         }
@@ -642,6 +648,16 @@ impl Device {
         self.numbers.retain(|(a, _), _| *a != account);
         self.hints.retain(|_, v| !gone.contains(v));
         self.drop_held_setups(|h| h.account == account);
+    }
+
+    /// Tests only: every session and what is known of the peers' numbers goes, as when each contact is
+    /// removed and added again. What waits for a session, and what was seen, stays.
+    #[cfg(feature = "testkit")]
+    pub fn forget_sessions(&mut self) {
+        for id in self.sessions.iter().map(|s| s.id).collect::<Vec<_>>() {
+            self.remove_session(&id);
+        }
+        self.numbers.clear();
     }
 
     /// M5a §3.2: a device revoked from its account's manifest (an own device or a contact's).
@@ -973,6 +989,8 @@ impl Device {
     /// The number of the next session with a peer device, and the highest one known with it before
     /// (§3.7 rule 1); `None` when there is none left (a crafted setup had one just below the limit).
     pub fn next_number(&self, acc: &[u8; 32], dev: &[u8; 16], now_ms: u64) -> Option<(u64, u64)> {
+        #[cfg(feature = "testkit")]
+        let now_ms = now_ms.saturating_add_signed(self.number_clock_ms);
         let known = self.numbers.get(&(*acc, *dev)).map_or(0, |n| n.highest);
         let number = known.saturating_add(1).max(now_ms / 1000);
         (number < SESSION_NUMBER_LIMIT).then_some((number, known))
