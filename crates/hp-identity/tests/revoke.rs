@@ -95,6 +95,18 @@ fn revocation_replaces_keys_links_and_sessions_in_one_go() {
     // stop before the commit of its sends still gets it to every contact
     assert_eq!(count(&a, "SELECT aks_version FROM rotation_unsent WHERE id = 1"), r.aks.aks_version as i64);
     assert_eq!(account::unsent_aks(&mut a.store, &a.account).unwrap().map(|s| s.aks_version), Some(r.aks.aks_version));
+    // step 6d: so are its `AksUpdate` op, the mailboxes' `MailboxChoice` ops and their asks, built
+    // again from the rows with the same new keys; clearing another version's mark leaves them
+    let v = Some(r.aks.aks_version as i64);
+    let owed = account::SetOwed { aks_op: v, mailbox_ops: v, mailbox_asks: v };
+    assert_eq!(account::set_owed(&a.store).unwrap(), owed);
+    let asks = |x: &[([u8; 32], hp_wire::sync::MailboxAsk)]| -> Vec<([u8; 32], u8, [u8; 32], u64)> { x.iter().map(|(acc, k)| (*acc, k.slot, *k.key.expose_secret(), k.quota)).collect() };
+    assert_eq!(asks(&account::mailbox_asks_now(&a.store).unwrap()), asks(&r.mailbox_asks));
+    let other = v.map(|v| v - 1);
+    a.store.transaction(|tx, _| Ok(account::clear_owed(tx, &account::SetOwed { aks_op: other, mailbox_ops: other, mailbox_asks: other })?)).unwrap();
+    assert_eq!(account::set_owed(&a.store).unwrap(), owed);
+    a.store.transaction(|tx, _| Ok(account::clear_owed(tx, &account::SetOwed { mailbox_asks: v, ..Default::default() })?)).unwrap();
+    assert_eq!(account::set_owed(&a.store).unwrap(), account::SetOwed { mailbox_asks: None, ..owed });
     // the address key set: rotated at once, one mailbox key per active slot, the old set listened on
     assert_eq!(r.aks.aks_version, hp_identity::aks::next_version(old.aks_version, now).unwrap(), "max(v + 1, now_s)");
     assert_eq!(account::own_aks(&a.store, &a.account).unwrap().aks_version, r.aks.aks_version);
