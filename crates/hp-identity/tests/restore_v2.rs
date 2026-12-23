@@ -180,3 +180,51 @@ fn a_restore_needs_a_fresh_store_and_a_sound_backup_and_changes_nothing_when_ref
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
+
+/// The 6d/6e seam (issue #1, 7797045695): `current_mailboxes` reads the own mailboxes, asked and
+/// active, in slot order, without a blocked account's; `begin_restore_v2` is the restore of the
+/// first blob that opened.
+#[test]
+fn current_mailboxes_lists_the_restored_ones_in_slot_order() {
+    let mut r = Node::new("r2-mb", 66);
+    let keys = r.account.aik(&r.store, &mut r.vault, &mut NoAuth).unwrap();
+    assert!(account::current_mailboxes(&r.store).unwrap().is_empty());
+    let b = backup(1, &mut r.rng);
+    let now = T0 + 7_000;
+    let out = account::begin_restore_v2(&mut r.store, &r.account, &keys, &b, now, &mut r.rng).unwrap();
+    assert_eq!(out.mailbox_asks.len(), 2);
+    let got = account::current_mailboxes(&r.store).unwrap();
+    assert_eq!(
+        got,
+        vec![
+            account::OwnMailbox { slot: 1, account_id: [31; 32], active: true, since_ms: now },
+            account::OwnMailbox { slot: 3, account_id: [33; 32], active: false, since_ms: now },
+        ]
+    );
+    // a newly asked mailbox is listed as asked, in its slot
+    let p = hp_identity::mailbox::plan(&[(1, [31; 32]), (3, [33; 32])], &[[31; 32], [33; 32], [34; 32]]);
+    account::apply_mailbox_plan(&mut r.store, &p, now + 1, &mut r.rng).unwrap();
+    let got = account::current_mailboxes(&r.store).unwrap();
+    assert_eq!(got.iter().map(|m| (m.slot, m.account_id[0], m.active)).collect::<Vec<_>>(), vec![(0, 34, false), (1, 31, true), (3, 33, false)]);
+    // a blocked account is never listed
+    account::block(&mut r.store, &[31; 32], 1, now + 2).unwrap();
+    assert_eq!(account::current_mailboxes(&r.store).unwrap().iter().map(|m| m.slot).collect::<Vec<_>>(), vec![0, 3]);
+}
+
+/// `replace_restore_v2` (a later blob with a greater `(seq, seq_device)`, §6.1) is 6e's: until it
+/// is built it says so and changes nothing.
+#[test]
+fn replacing_a_restore_is_not_yet_built_and_changes_nothing() {
+    let mut r = Node::new("r2-rp", 67);
+    let keys = r.account.aik(&r.store, &mut r.vault, &mut NoAuth).unwrap();
+    let b = backup(1, &mut r.rng);
+    account::begin_restore_v2(&mut r.store, &r.account, &keys, &b, T0, &mut r.rng).unwrap();
+    let before = (count(&r, "SELECT count(*) FROM contact"), count(&r, "SELECT count(*) FROM blocklist"), count(&r, "SELECT count(*) FROM mailbox_own"));
+    let mut newer = backup(1, &mut r.rng);
+    newer.seq += 1;
+    newer.contacts.pop();
+    newer.blocks.clear();
+    assert!(matches!(account::replace_restore_v2(&mut r.store, &r.account, &keys, &newer, T0 + 1, &mut r.rng), Err(IdentityError::NotYet(_))));
+    let after = (count(&r, "SELECT count(*) FROM contact"), count(&r, "SELECT count(*) FROM blocklist"), count(&r, "SELECT count(*) FROM mailbox_own"));
+    assert_eq!(before, after);
+}
