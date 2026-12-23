@@ -25,6 +25,8 @@
 //!
 //! Stored text never changes: isolates are added at display time only ([`isolate_line`]).
 
+use crate::bidi_phrases::{PhraseWord, another_word, gives_order, loose_words, phrase_word, title_words};
+use crate::bidi_reader::read_text;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -453,16 +455,18 @@ pub fn normalize_rtl(word: &str) -> String {
     out
 }
 
-/// What a word is by itself: one that makes a clause (or a verb by its form), a function word.
+/// What a word is by itself: one that makes a clause (or a verb by its form), a function word,
+/// and what it can be in a phrase.
 #[derive(Clone, Copy)]
-struct Grammar {
-    clause: bool,
-    function: bool,
+pub(crate) struct Grammar {
+    pub(crate) clause: bool,
+    pub(crate) function: bool,
+    pub(crate) phrase: PhraseWord,
 }
 
 /// The [`Grammar`] of `word` in its own language. A line being written is read again with every
 /// letter, and its words are the same but for one: they are remembered, in memory only.
-fn grammar_of(word: &str, rtl: bool) -> Grammar {
+pub(crate) fn grammar_of(word: &str, rtl: bool) -> Grammar {
     const REMEMBERED: usize = 4096;
     thread_local! {
         static WORDS: std::cell::RefCell<[HashMap<String, Grammar>; 2]> = std::cell::RefCell::default();
@@ -473,9 +477,9 @@ fn grammar_of(word: &str, rtl: bool) -> Grammar {
             return *known;
         }
         let grammar = if rtl {
-            Grammar { clause: is_rtl_clause(word), function: is_rtl_function(word) }
+            Grammar { clause: is_rtl_clause(word), function: is_rtl_function(word), phrase: phrase_word(word, true) }
         } else {
-            Grammar { clause: is_ltr_clause(word), function: is_ltr_function(word) }
+            Grammar { clause: is_ltr_clause(word), function: is_ltr_function(word), phrase: phrase_word(word, false) }
         };
         if words.len() >= REMEMBERED {
             words.clear();
@@ -566,20 +570,38 @@ const SAYING: &[&str] = &[
 ];
 
 /// The direction (1 right to left, -1 left to right) of a sentence that reports, without
-/// quotation marks, what was said in a language of the other direction: at least two words of its
-/// own direction with a verb of [`SAYING`] among the last three ("قال لي"), then at least two of
-/// the other. 0 when there is none.
-fn reporting(words: &[(&str, bool)]) -> f32 {
-    static NORMALISED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let saying = NORMALISED.get_or_init(|| SAYING.iter().map(|w| normalize_rtl(w)).collect());
+/// quotation marks, what was said in a language of the other direction, and which words those are:
+/// words of its own direction with a verb of [`SAYING`] among the last three ("قال لي"), then at
+/// least two of the other; or a sentence of the other joined on with "that". 0 when there is none.
+pub(crate) fn reporting(words: &[(&str, bool)]) -> (f32, Range<usize>) {
     let mut runs = words.chunk_by(|a, b| a.1 == b.1).peekable();
+    let mut said = 0;
     while let Some(run) = runs.next() {
-        let speech = run.len() >= 2 && runs.peek().is_some_and(|next| next.len() >= 2);
-        if speech && run.iter().rev().take(3).any(|(w, _)| saying.contains(&normalize_rtl(&w.to_lowercase()))) {
-            return if run[0].1 { 1.0 } else { -1.0 };
+        said += run.len();
+        let what = said..said + runs.peek().map_or(0, |next| next.len());
+        let speech = runs.peek().is_some_and(|next| next.len() >= 2);
+        if speech && run.iter().rev().take(3).any(|(w, _)| is_saying(w)) {
+            return (if run[0].1 { 1.0 } else { -1.0 }, what);
+        }
+        // "المشكلة انه my boss is away": the clause belongs to the word that joins it on.
+        const JOINING: &[&str] = &[
+            "انه", "انو", "ان", "انها", "انك", "بانه", "لانه", "لان", "لانو", "عشان", "علشان", "כי", "ש", "שה", "که", "چون",
+            "کہ", "کیونکہ", "that", "because", "cuz", "since",
+        ];
+        static JOIN: OnceLock<HashSet<String>> = OnceLock::new();
+        let joins = JOIN.get_or_init(|| JOINING.iter().map(|w| normalize_rtl(w)).collect());
+        let clause = run.len() >= 2 && runs.peek().is_some_and(|next| next.len() >= 3);
+        if clause && run.last().is_some_and(|(w, _)| joins.contains(&normalize_rtl(&w.to_lowercase()))) {
+            return (if run[0].1 { 1.0 } else { -1.0 }, what);
         }
     }
-    0.0
+    (0.0, 0..0)
+}
+
+/// True for a verb of [`SAYING`].
+pub(crate) fn is_saying(word: &str) -> bool {
+    static NORMALISED: OnceLock<HashSet<String>> = OnceLock::new();
+    NORMALISED.get_or_init(|| SAYING.iter().map(|w| normalize_rtl(w)).collect()).contains(&normalize_rtl(&word.to_lowercase()))
 }
 
 fn is_rtl_clause(word: &str) -> bool {
@@ -665,10 +687,19 @@ pub struct Features {
     /// The conversation prior again, for a message no word of which tells whose sentence it is
     /// (0 for others): there the conversation counts for more.
     pub quiet_prior: f32,
+    /// 1 when the first word after any set phrase is a left-to-right verb that gives an order and
+    /// no right-to-left word makes a clause: "delete الصورة", "call ابو محمد".
+    pub ltr_order: f32,
+    /// What the reader makes of the words ([`crate::bidi_reader`]): its score, ±[`READER_SURE`]
+    /// at most, scaled to ±1.
+    pub reader: f32,
 }
 
+/// A score of the reader beyond which it cannot be surer.
+pub const READER_SURE: f32 = 8.0;
+
 /// How many features the model weighs.
-pub const FEATURES: usize = 22;
+pub const FEATURES: usize = 24;
 
 impl Features {
     pub fn as_array(&self) -> [f32; FEATURES] {
@@ -695,6 +726,8 @@ impl Features {
             self.rtl_first_of_quiet,
             self.ltr_first_of_quiet,
             self.quiet_prior,
+            self.ltr_order,
+            self.reader,
         ]
     }
 }
@@ -724,15 +757,33 @@ pub fn evidence(text: &str, tokens: &[Token], prior: f32) -> Evidence {
     let ltr_words = words.len() - rtl_words;
     let aside = bracketed_words(text, tokens);
     let quoted = quoted_words(text, tokens);
-    let features = weigh(text, tokens, &words, &[], &quoted, prior, words.len());
+    let read = if rtl_words == 0 || ltr_words == 0 { [0.0; 2] } else { read_text(text, tokens) };
+    let [reader, reader_so_far] = read.map(|score| (score / READER_SURE).clamp(-1.0, 1.0));
+    let features = weigh(text, tokens, &words, &[], &quoted, prior, words.len(), false);
     // The word being written may be the beginning of another one.
     let last = words.last().filter(|_| text.ends_with(|c: char| c.is_alphanumeric() || is_combining_mark(c)));
     let known = words.len() - usize::from(last.is_some());
-    let so_far = if known == words.len() && aside.is_empty() { features } else { weigh(text, tokens, &words, &aside, &quoted, prior, known) };
+    // Nor may the phrase it stands in be finished.
+    let unfinished = words.len() - known;
+    let growing = loose_words(&words, Some(unfinished)).last() != loose_words(&words, None).last();
+    let so_far = if unfinished == 0 && aside.is_empty() && !growing {
+        features
+    } else {
+        weigh(text, tokens, &words, &aside, &quoted, prior, known, true)
+    };
+    let features = Features { reader, ..features };
+    let so_far = Features { reader: reader_so_far, ..so_far };
     Evidence { rtl_words, ltr_words, features, so_far }
 }
 
-/// The features of `words`, the first `known` of which are taken for what they are.
+#[doc(hidden)]
+pub fn reader_words(text: &str, writing: bool) -> Vec<crate::bidi_reader::Word> {
+    crate::bidi_reader::describe(text, &tokenize(text), writing)
+}
+
+/// The features of `words`, the first `known` of which are taken for what they are; more may come
+/// while the text is being written (`writing`).
+#[allow(clippy::too_many_arguments)]
 fn weigh(
     text: &str,
     tokens: &[Token],
@@ -741,6 +792,7 @@ fn weigh(
     quoted: &[bool],
     prior: f32,
     known: usize,
+    writing: bool,
 ) -> Features {
     // The words of a quotation say nothing about the language of the sentence around it, nor do
     // those in brackets.
@@ -756,6 +808,18 @@ fn weigh(
     if said >= 2 && said < words.len() {
         let mut opener = set.iter();
         words.retain(|_| !opener.next().copied().unwrap_or(false));
+    }
+    // Nor do times, dates and amounts ("العرس on the 25th of May"), when anything else is left.
+    let mut loose = loose_words(&words, writing.then_some(unknown));
+    // A right-to-left one is all there is of a sentence when what is left is a foreign thing and
+    // no sentence of its own: "meeting بكرا", "lunch اليوم؟", beside "pick me up الساعة ٨".
+    let left = Vec::from_iter(words.iter().zip(&loose).filter(|(_, loose)| !**loose).map(|(w, _)| *w));
+    if !left.iter().any(|&(w, rtl)| rtl || grammar_of(w, false).clause) && !gives_order(&left) {
+        loose.iter_mut().zip(&words).for_each(|(loose, w)| *loose &= !w.1);
+    }
+    if loose.contains(&false) {
+        let mut loose = loose.iter();
+        words.retain(|_| !loose.next().copied().unwrap_or(false));
     }
     let rtl_words = words.iter().filter(|w| w.1).count();
     let ltr_words = words.len() - rtl_words;
@@ -788,13 +852,15 @@ fn weigh(
             && matches!(c.kind, TokenKind::LtrWord | TokenKind::Number | TokenKind::Technical)
     }) || text.contains("الـ");
 
+    let titles = title_words(&words);
     let ltr_embedded = if ltr_words == 0 {
         0.0
     } else {
         let embedded = words
             .iter()
-            .filter(|(w, r)| {
-                !*r && {
+            .zip(&titles)
+            .filter(|((w, r), title)| {
+                **title || !*r && {
                     let mut cs = w.chars();
                     let first_upper = cs.next().is_some_and(|c| c.is_uppercase());
                     first_upper && !grammar_of(w, false).function
@@ -810,6 +876,7 @@ fn weigh(
     let opening = words[first..].iter().zip(&set[first..]).take_while(|((_, r), set)| *r == opening_rtl && !**set).count();
     let opening = opening.min(3) as f32 / 3.0;
 
+    let (reports, reported) = if quoted.is_empty() { reporting(&words) } else { (0.0, 0..0) };
     let features = Features {
         word_balance: (rtl_words as f32 - ltr_words as f32) / total_words,
         first: opens.map_or(0.0, dir),
@@ -822,14 +889,30 @@ fn weigh(
         rtl_set_phrases: rtl_set as f32 / rtl_words.max(1) as f32,
         log_ratio: ((rtl_words as f32 + 1.0) / (ltr_words as f32 + 1.0)).ln().clamp(-2.0, 2.0) / 2.0,
         run_balance: (longest_rtl as f32 - longest_ltr as f32) / longest_rtl.max(longest_ltr).max(1) as f32,
-        quote_frame: if quoted.is_empty() { reporting(&words) } else { (rtl_words as f32 - ltr_words as f32) / total_words },
+        quote_frame: if quoted.is_empty() { reports } else { (rtl_words as f32 - ltr_words as f32) / total_words },
         rtl_opening: if opening_rtl { opening } else { 0.0 },
         ltr_opening: if opening_rtl { 0.0 } else { opening },
         ..Features::default()
     };
     // The evidence of grammatical words, taking the first `known` words for what they are.
-    let known_as = Vec::from_iter(words.iter().map(|&(w, rtl)| grammar_of(w, rtl)));
-    let clause = Vec::from_iter(words.iter().zip(&set).zip(&known_as).map(|(((_, rtl), set), g)| g.clause && !(*rtl && *set)));
+    let known_as = Vec::from_iter(words.iter().enumerate().map(|(i, &(w, rtl))| {
+        let g = grammar_of(w, rtl);
+        // What is reported has a grammar of its own.
+        // "there" begins a sentence before other words ("there is", "there are"); at the end it is a place.
+        let place = !rtl && w.eq_ignore_ascii_case("there") && words.get(i + 1).is_none_or(|next| next.1);
+        if titles[i] || reported.contains(&i) || another_word(&words, i) || place {
+            Grammar { clause: false, function: false, ..g }
+        } else {
+            g
+        }
+    }));
+    let mut clause = Vec::from_iter(words.iter().zip(&set).zip(&known_as).map(|(((_, rtl), set), g)| g.clause && !(*rtl && *set)));
+    // An order at the beginning is the verb of its sentence, unless there is another.
+    let speaks_rtl = words.iter().zip(&clause).take(known).any(|(w, is)| w.1 && *is);
+    let order = !speaks_rtl && gives_order(&words[first..known.max(first).min(words.len())]);
+    if order {
+        clause[first] = true;
+    }
     let function = Vec::from_iter(words.iter().zip(&set).zip(&known_as).map(|(((_, rtl), set), g)| {
         g.function && if *rtl { rtl_words >= 2 && !set } else { ltr_words >= 2 }
     }));
@@ -862,6 +945,7 @@ fn weigh(
             rtl_first_of_quiet: f32::from(u8::from(quiet && opening_rtl)),
             ltr_first_of_quiet: f32::from(u8::from(quiet && !opening_rtl)),
             quiet_prior: if silent { features.prior } else { 0.0 },
+            ltr_order: f32::from(u8::from(order)),
             function_balance: (rtl_function - ltr_function) / (rtl_function + ltr_function).max(1.0),
             function_margin: (rtl_function - ltr_function).clamp(-3.0, 3.0) / 3.0,
             clause_balance: (rtl_clause - ltr_clause) / (rtl_clause + ltr_clause).max(1.0),
@@ -874,7 +958,7 @@ fn weigh(
 /// Which words (in order) stand in brackets, when a sentence stands around them; empty when there
 /// are none: "Eitan (Hebrew: איתן הבר) is here", "شفته (the new one) امبارح". An open bracket
 /// needs two words before it, and one after a colon or the like is a face ":(".
-fn bracketed_words(text: &str, tokens: &[Token]) -> Vec<bool> {
+pub(crate) fn bracketed_words(text: &str, tokens: &[Token]) -> Vec<bool> {
     if !text.contains(['(', '[']) {
         return Vec::new();
     }
@@ -907,7 +991,7 @@ fn bracketed_words(text: &str, tokens: &[Token]) -> Vec<bool> {
 /// Quotation delimiters in punctuation tokens count; apostrophes, Hebrew
 /// abbreviations and quotes inside technical tokens do not. A half-written quote
 /// needs two preceding words before it is evidence about the outer sentence.
-fn quoted_words(text: &str, tokens: &[Token]) -> Vec<bool> {
+pub(crate) fn quoted_words(text: &str, tokens: &[Token]) -> Vec<bool> {
     if !text.contains(['"', '«', '“', '‹']) {
         return Vec::new();
     }
@@ -967,10 +1051,10 @@ impl Model {
 /// phrases, log word ratio, run balance, quotation frame, RTL opening, LTR opening, clause
 /// words, log phrase ratio, governed switches, RTL and LTR first word of a quiet message, prior of a quiet message.
 pub const MODEL: Model = Model {
-    bias: 0.680,
+    bias: 0.382,
     weights: [
-        0.675, 0.401, 0.351, 0.572, 0.962, 0.180, 0.015, 0.001, 0.277, 0.263, 0.077, 0.537, 0.625, 0.417,
-        0.334, -0.419, 1.196, 0.509, 0.726, 0.110, 0.092, 0.057,
+        0.352, 0.039, 0.319, 0.473, 0.572, 0.336, 0.017, 0.001, 0.377, 0.161, 0.255, 0.547, 0.274, 0.389,
+        0.126, -0.330, 0.906, 0.354, 0.669, 0.269, 0.112, 0.021, -0.179, 1.520,
     ],
 };
 
@@ -978,10 +1062,10 @@ pub const MODEL: Model = Model {
 /// of messages (cut at and inside every word), each labelled with the direction of the whole. The
 /// conversation counts as in [`MODEL`]. Printed by the same trainer.
 pub const WRITING: Model = Model {
-    bias: 0.865,
+    bias: 0.720,
     weights: [
-        0.420, 0.179, 0.431, 0.057, 1.369, 0.442, 0.194, 0.008, 0.199, 0.263, -0.508, 0.507, 0.164, 0.916,
-        1.233, -1.713, 1.689, 0.500, 1.336, 0.290, 0.467, 0.057,
+        -1.138, 0.255, 0.695, 0.206, 1.511, 1.545, 0.720, 0.018, 0.575, 0.161, -0.844, 2.073, -0.149, 1.689,
+        1.675, -2.369, 2.223, 0.593, 1.298, 0.877, 0.721, 0.021, -0.734, 4.000,
     ],
 };
 
@@ -1051,14 +1135,59 @@ pub(crate) fn paragraph_intent_by(model: &Model, writing: &Model, text: &str, pr
         _ => {
             let p = model.probability_rtl(&ev.features);
             let p_rtl_so_far = writing.probability_rtl(&ev.so_far);
+            let p_rtl_so_far = if only_greetings_yet(text, &tokens) { 0.5 } else { p_rtl_so_far };
             ParagraphIntent { rtl: p >= 0.5, p_rtl: p, p_rtl_so_far, source: DirectionSource::Model }
         }
     }
 }
 
+/// True while a text that is being written says nothing of its direction yet, so that the line stays
+/// as it began:
+///
+/// - after a left-to-right beginning, while all that is written from right to left is set phrases,
+///   or may become one: "Good night حبيبتي" goes on "... sleep well" as often as "... نامي منيح";
+/// - after a right-to-left greeting, while there is one left-to-right word that is no word of
+///   grammar, or may still become one: "مرحبا meeting" goes on "... بكرا" or "... is tomorrow".
+fn only_greetings_yet(text: &str, tokens: &[Token]) -> bool {
+    let words = Vec::from_iter(tokens.iter().filter_map(|t| match t.kind {
+        TokenKind::RtlWord => Some((&text[t.range.clone()], true)),
+        TokenKind::LtrWord => Some((&text[t.range.clone()], false)),
+        _ => None,
+    }));
+    let Some(&(_, begins_rtl)) = words.first() else { return false };
+    let set = set_phrase_words(&words);
+    let growing = text.ends_with(|c: char| c.is_alphanumeric() || is_combining_mark(c));
+    if begins_rtl {
+        let mut left = words.iter().zip(&set).filter(|(_, set)| !**set).map(|(w, _)| *w);
+        let (true, Some((word, false)), None) = (set[0], left.next(), left.next()) else { return false };
+        let grammar = grammar_of(word, false);
+        return growing || !(grammar.clause || grammar.function);
+    }
+    // The words at the end that are no set phrase as they stand.
+    let from = set.iter().zip(&words).rposition(|(set, w)| *set || !w.1).map_or(0, |i| i + 1);
+    let mut end = words[from..].iter().map(|w| normalize_rtl(w.0)).collect::<Vec<_>>().join(" ");
+    if !growing {
+        end.push(' ');
+    }
+    (from == words.len() || begins_opening_formula(&end))
+        && words[..from].iter().zip(&set).all(|(w, set)| !w.1 || *set)
+}
+
+/// True when a set phrase of [`OPENING_FORMULAS`] begins with `letters` ([`normalize_rtl`]ised).
+fn begins_opening_formula(letters: &str) -> bool {
+    static FORMULAS: OnceLock<Vec<String>> = OnceLock::new();
+    let formulas = FORMULAS.get_or_init(|| {
+        let mut all = Vec::from_iter(OPENING_FORMULAS.iter().map(|f| normalize_rtl(f)));
+        all.sort_unstable();
+        all
+    });
+    let at = formulas.partition_point(|f| f.as_str() < letters);
+    formulas.get(at).is_some_and(|f| f.starts_with(letters))
+}
+
 /// How sure the two readings must be of the other direction before a line being written turns
-/// around: that of the finished message ([`MODEL`]), which the trainer makes a fifth less sure of
-/// itself (0.7 before that), and that of the unfinished one ([`WRITING`]).
+/// around: that of the finished message ([`MODEL`]), which the trainer makes less sure of
+/// itself (`SURE`), and that of the unfinished one ([`WRITING`]).
 const TURN_CONFIDENCE: (f32, f32) = (0.66, 0.7);
 
 /// The direction to show a paragraph in while it is being written, given the direction it was
@@ -1141,7 +1270,7 @@ fn opening_formulas() -> &'static HashMap<String, Vec<Vec<String>>> {
 
 /// Which of `words` (word, right to left?) are part of a set phrase of [`OPENING_FORMULAS`], or
 /// of a vocative ("يا" and the one it calls).
-fn set_phrase_words(words: &[(&str, bool)]) -> Vec<bool> {
+pub(crate) fn set_phrase_words(words: &[(&str, bool)]) -> Vec<bool> {
     let normal: Vec<String> = words.iter().map(|(w, rtl)| if *rtl { normalize_rtl(w) } else { normalize_rtl(&w.to_lowercase()) }).collect();
     let mut set = vec![false; words.len()];
     let mut i = 0;
@@ -1214,15 +1343,57 @@ pub fn message_intents_with(model: &Model, text: &str, prior: f32) -> Vec<Paragr
     text.split('\n').map(|p| paragraph_intent_with(model, p, message_prior)).collect()
 }
 
+/// What is known of the next letter while a text is being written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NextLetter {
+    /// The paragraph the caret is in.
+    pub paragraph: usize,
+    /// The direction of the language being typed.
+    pub rtl: bool,
+    /// The keyboard says so, not only the last letter typed.
+    pub sure: bool,
+}
+
 /// The direction to show each paragraph of `text` in while it is being written, given the one
 /// each was shown in before (`shown`, `None` for new paragraphs): [`message_intents_with`] made
 /// steady by [`settled_direction`].
-pub fn settled_directions(model: &Model, text: &str, prior: f32, shown: &[Option<bool>]) -> Vec<bool> {
+///
+/// A paragraph without a word yet (empty, "7", "(", a link) says nothing itself. The one with the
+/// caret takes the side its first word will begin on (`next`), so that the caret does not jump
+/// across the box with that word. The others stay as they were when the keyboard is known.
+pub fn settled_directions(
+    model: &Model,
+    text: &str,
+    prior: f32,
+    shown: &[Option<bool>],
+    next: Option<NextLetter>,
+) -> Vec<bool> {
     message_intents_with(model, text, prior)
         .iter()
         .enumerate()
-        .map(|(i, intent)| settled_direction(shown.get(i).copied().flatten(), intent))
+        .map(|(i, intent)| {
+            let shown = shown.get(i).copied().flatten();
+            match next {
+                Some(next) if intent.source == DirectionSource::Prior => {
+                    if next.paragraph == i { next.rtl } else { shown.filter(|_| next.sure).unwrap_or(intent.rtl) }
+                }
+                _ => settled_direction(shown, intent),
+            }
+        })
         .collect()
+}
+
+/// True when `text` is seen in another order in a right-to-left paragraph than in a
+/// left-to-right one ("12:30 - 14:00", but not a phone number).
+pub fn reads_two_ways(text: &str) -> bool {
+    let seen = |rtl| {
+        let order = crate::bidi_islands::screen_order(text, rtl, &[], None);
+        let mut units: Vec<(usize, &str)> =
+            crate::edit_units::graphemes(text).filter_map(|(i, g)| Some((*order.get(&i)?, g))).collect();
+        units.sort_unstable();
+        units.into_iter().map(|u| u.1).collect::<Vec<_>>()
+    };
+    seen(true) != seen(false)
 }
 
 /// Carries the directions paragraphs were shown in through an edit that starts in paragraph
@@ -1971,12 +2142,47 @@ mod tests {
     }
 
     #[test]
+    fn greetings_do_not_turn_the_line_being_written() {
+        let typed = |text: &str| {
+            let mut shown = None;
+            let ends = text.char_indices().map(|(i, _)| i).skip(1).chain([text.len()]);
+            Vec::from_iter(ends.map(|end| {
+                shown = Some(settled_direction(shown, &paragraph_intent(&text[..end], 0.0)));
+                shown == Some(true)
+            }))
+        };
+        for text in ["مرحبا meeting بكرا", "שלום meeting מחר בעשר", "يا جماعة meeting بكرا الساعة تسعة"] {
+            assert!(typed(text).into_iter().all(|rtl| rtl), "{text}");
+        }
+        for text in [
+            "Good night حبيبتي, sleep well and see you tomorrow",
+            "Happy birthday يا قمر! See you tonight",
+            "Happy Eid! عيد مبارك to all of you",
+            "Dün babam ما شاء الله dedi",
+        ] {
+            assert!(!typed(text).into_iter().any(|rtl| rtl), "{text}");
+        }
+        for (text, turns_at) in [("hello اليوم عندي شغل", "hello الي"), ("ok يلا نروح", "ok يلا نر"), ("hey حبيبي كيف حالك", "hey حبيبي ك")] {
+            let shown = typed(text);
+            assert_eq!(shown.iter().position(|rtl| *rtl), Some(turns_at.chars().count() - 1), "{text}");
+            assert!(shown.iter().skip(turns_at.chars().count()).all(|rtl| *rtl), "{text}");
+        }
+        // It turns with the first word that says more, and only then.
+        for (text, turns_at) in [("مرحبا meeting is tomorrow", "مرحبا meeting i"), ("مرحبا how are you", "مرحبا how ")] {
+            let shown = typed(text);
+            let first = shown.iter().position(|rtl| !rtl).expect(text);
+            assert_eq!(first, turns_at.chars().count() - 1, "{text}");
+            assert!(shown[first..].iter().all(|rtl| !rtl), "{text}");
+        }
+    }
+
+    #[test]
     fn quotations_need_a_surrounding_sentence() {
         for s in [
             "6\" מסך with HDMI",
             "הוא צה\"ל officer",
             "«the train just left»",
-            "said “הוא בדרך",
+            "note “הוא בדרך",
         ] {
             assert_eq!(evidence(s, &word_tokens(s), 0.0).features.quote_frame, 0.0, "{s}");
         }
@@ -2284,7 +2490,7 @@ mod tests {
             let mut shown = vec![None];
             for (i, c) in sentence.char_indices() {
                 let state = &sentence[..i + c.len_utf8()];
-                shown = settled_directions(&MODEL, state, if rtl { -1.0 } else { 1.0 }, &shown).into_iter().map(Some).collect();
+                shown = settled_directions(&MODEL, state, if rtl { -1.0 } else { 1.0 }, &shown, None).into_iter().map(Some).collect();
             }
             assert_eq!(shown, [Some(rtl)], "{sentence}");
         }
@@ -2303,7 +2509,7 @@ mod tests {
         assert_eq!(directions_after_edit(&shown, 1, 2), some(&[true, false]));
         assert_eq!(directions_after_edit(&shown, 0, 1), some(&[true]));
         assert_eq!(directions_after_edit(&[], 0, 2), vec![None, None]);
-        assert_eq!(settled_directions(&MODEL, "hello again\nمرحبا", 0.0, &[None, None]), vec![false, true]);
+        assert_eq!(settled_directions(&MODEL, "hello again\nمرحبا", 0.0, &[None, None], None), vec![false, true]);
     }
 
     /// What a reader sees, left to right, when an engine that follows the Unicode Bidirectional
@@ -2376,6 +2582,38 @@ mod tests {
         }
         println!("{lines} lines read the same pinned and isolated");
         assert!(lines > 900, "{lines}");
+    }
+
+    #[test]
+    fn a_paragraph_without_a_word_takes_the_side_of_the_language_being_typed() {
+        let at = |paragraph, rtl, sure| Some(NextLetter { paragraph, rtl, sure });
+        for text in ["", "7", "(", "12:30 ", "1. ", "@", "👍 "] {
+            for rtl in [true, false] {
+                for prior in [-1.0, 0.0, 1.0] {
+                    assert_eq!(settled_directions(&MODEL, text, prior, &[Some(!rtl)], at(0, rtl, true)), [rtl], "{text:?}");
+                }
+            }
+        }
+        // A word says it itself, whatever the keyboard.
+        assert_eq!(settled_directions(&MODEL, "مرحبا", 0.0, &[None], at(0, false, true)), [true]);
+        assert_eq!(settled_directions(&MODEL, "hello", 0.0, &[None], at(0, true, true)), [false]);
+        // A new line of an English message, begun with the Arabic keyboard; the lines the caret
+        // left stay where they were.
+        assert_eq!(settled_directions(&MODEL, "hello there\n", 0.0, &[Some(false), None], at(1, true, true)), [false, true]);
+        assert_eq!(settled_directions(&MODEL, "7\n", 0.0, &[Some(true), None], at(1, true, true)), [true, true]);
+        // Without a keyboard that says its language they go with the message, as before.
+        assert_eq!(settled_directions(&MODEL, "1)\nمرحبا", 0.0, &[Some(false), None], at(1, true, false)), [true, true]);
+        assert_eq!(settled_directions(&MODEL, "7", 1.0, &[None], None), [true]);
+    }
+
+    #[test]
+    fn a_phone_number_reads_one_way_and_a_span_of_time_two() {
+        for text in ["", "7", "+962 79 555 1234", "555-1234", "1/2/2026", "2+2=4", "10-20", "🎉🎉", "👨‍👩‍👧"] {
+            assert!(!reads_two_ways(text), "{text:?}");
+        }
+        for text in ["12:30 - 14:00", "(3) 7", "@sam @lee", "👍🎉"] {
+            assert!(reads_two_ways(text), "{text:?}");
+        }
     }
 
     #[test]
