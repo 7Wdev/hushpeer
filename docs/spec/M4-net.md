@@ -1105,11 +1105,11 @@ A temporary local experiment with minting removed altogether (0-bit stamps accep
 **Decision 2: "send first, stamp later" on links bound to a contact.** HLD §8.4 says that bundles arriving over an authenticated contact session need no postage. This decision builds that exemption.
 
 *How a link is bound.*
-- Each end of an internet link derives two values from the link's secret: `derive_key(ROUTE_LINK_BINDING, link_secret ‖ kind)[..16]`, with kind 0 for the offer and kind 1 for the answer. Only the link's two ends can compute them. LAN links are not bound.
+- Each end of an internet link derives two values from the link's secret: `derive_key(ROUTE_LINK_BINDING, link_secret ‖ kind)[..16]`, with the kind of the end that sends it: 0 for the end that dialed the link, 1 for the end that accepted it (until 2026-12-23: 0 for an offer, 1 for its answer; see the addendum "a value sent back"). Only the link's two ends can compute them. LAN links are not bound.
 - A device sends one of these values to a contact inside the end-to-end session, as a new control content type `0x14` `LINK_BINDING` (payload `kind (1) ‖ value (16)`; never shown). This is a wire addition inside `ContentObject` version `0x01`. As with M3 Q7, nothing has shipped, so there is no version bump (accepted by orch at review, §15.25). It has the golden vectors `content_link_offer` and `content_link_answer`, and the content fuzz target covers it.
-- The receiver compares the value with its own links' values in constant time. A matching offer binds that link and is answered with the same link's answer value. The offer did not reveal that value, so the answer proves the same link and not just any link. A matching answer binds the link.
-- An offer that matches no link (it came through a relay, or that link closed) is met with an offer of the link the contact's message came on.
-- Bindings are sent only while the contact is in a first contact: a join not yet done, or a provisional contact. Each (contact, link, kind) is sent once, and binding messages are always stamped.
+- An end sends only its own value of a link, to whatever contact, and the receiver compares what it gets only with the other end's values of its links, in constant time. A match binds that link, and is answered with this end's value of the link unless that went already.
+- A value that matches no link (it came through a relay, that link closed, or it is this device's own) is met with this end's value of the link the contact's message came on.
+- Bindings are sent only while the contact is in a first contact: a join not yet done, or a provisional contact. Each (contact, link) is sent once, and binding messages are always stamped.
 - The inviter sends its offer, for the link the request came on, in the session it has just accepted, before its acknowledgement. So the joiner can bind before it builds its identity.
 
 *Sender.*
@@ -1147,6 +1147,25 @@ Now, when a bound link goes down:
 Router test: `a_direct_bundle_moves_to_the_replacement_of_its_bound_link`.
 
 **Addendum (M5a, orch's ruling on issue #1, 2026-12-17): a bound link belongs to one device of the contact.** A contact with several devices has a bound link per device. `hp-node` keys `bound`, `lost_bound`, the mint workers' `bound_share` and `node_of` by (account, device), so everything above that says "the same contact" reads "the same device of the contact". A ratchet row for one device skips postage only on the link bound to that device. A content chunk goes to every device of the account: it is built once and goes without postage on each bound link of the account (router `Input::OwnDirect` given once per link; the router keeps the set of links and sends it by case D on each), and it is stamped at once when a device listed for the account has no bound link, or later when one of its links is lost for good. Before, a message to a contact's second device waited `STAMP_LATER_MS` (20 s) whenever the first device's link was the bound one. The same keying holds for own devices, but an own device has no bound link yet: link bindings are sent only in a first contact, and `LINK_BINDING` is not an own-conversation type (M5a §4.1), so own-device rows are still stamped. Router test: `an_unstamped_bundle_given_two_bound_links_goes_on_both_and_no_other`; `hp-node` unit tests in `direct_link_tests`.
+
+**Addendum (M5a step 8, orch's rulings on issue #1, 7972913017, 2026-12-23): when the postage is minted.** Neither point changes what is minted or what a receiver checks.
+- *A late stamp gives way.* The postage of a bundle that already went without it waits while any bundle that was never sent is still being minted (a contact request's own proof counts too), but at most `LATE_STAMP_WAIT` = 60 s from the moment it is due (not an HLD §17 constant), so a device that keeps sending still stamps in the end. Late stamps are minted by one worker, in the order they came due. Before, the about 65 chunks of an identity, which the contact had long had, were stamped beside the next contact request, and it took 15 to 17 s instead of 2 to 8. Code: `hp-node`'s `late`; tests there, and `late_stamps_do_not_slow_the_next_contact_request` (`hp-netsim`).
+- *A chunk may still switch.* §15.16 lets a bundle that waits for its minting go without postage once its contact has a bound link. With links per device this had come to cover only rows to one device. It now covers a chunk too, once **every** listed device of the account has a bound link: the rule it is built by, asked again just before the minting. With one device missing it is minted, as before. An old phone's identity, queued just before its link was bound, took 17 to 33 s and now takes 2 to 5. Tests: `a_waiting_chunk_goes_without_postage_once_every_listed_device_has_a_bound_link` (`hp-node`), `an_identitys_pieces_go_without_postage_once_the_link_is_bound` (`hp-netsim`).
+
+**Addendum (2026-12-23): a value sent back binds nothing.** Until now kind 0 was "an offer" and kind 1 "an answer", and an end took either of its own link's two values. The value a device offered was the very one that the link's other end would have offered. So when a request came through a neighbour, the requester got the value of the neighbour's link and could send it back: that link then counted as the requester's, skipped the token bucket, got the requester's bundles without postage, and was the requester's for `hp-net` too (§15.34). Now the kind names the sender's role on the link (`LinkEvent::Up::dialed`; the two ends of a QUIC connection agree on which of them opened it). An end never sends the other end's value, and it accepts only that one.
+- **The wire is unchanged:** payload, kinds, derivation and golden vectors are the same. New is which end sends which kind. Between a build from before this rule and one from after it, a link is bound only where the kinds happen to fit; otherwise it is not bound, and everything goes with postage.
+- **Both ends offering at once** binds on both sides, because their values differ. With offers and answers alone, the other end's own offer could not be told from this end's offer sent back.
+- **Residual, for orch:** the value names the link, not the two accounts. A contact R of both ends of a link can hand one end's value to the other in its own session, and that end then binds the link to R. For this, one end must be in a first contact with R through that link (or want to bind one to R again), so that it sends R its value, and the other must have R as a contact; as an end answers a binding with its own value, R can then bind the first end too. Closing it means putting the sender's account and device into the derivation, which changes the value on the wire (not the layout).
+
+**Addendum (2026-12-23): a binding ends with its device.** A link's binding used to end only when the link went down. It now also ends in the step in which its device stops standing: a manifest of its account no longer lists it, its account is blocked or removed, or its first contact lapses or fails its check. `hp-node` (`drop_stale_bindings`, run twice in each step: before any frame of the step goes out, and after its identity work) takes the link out of `bound`, `lost_bound`, `bound_share` and `node_of` and gives the router the new set (`Input::SetBoundLinks`).
+- The link stays up as a stranger's: the token bucket applies, and bundles without postage are neither sent on it nor taken from it. No replacement is awaited or offered.
+- What was sent without postage for that device alone is due as when the link is lost for good (a dropped device's rows are gone, so nothing is minted for them). A chunk that also goes to other devices of the account waits for those alone.
+- The values sent to an account that does not stand any more are forgotten, so a later first contact sends them again.
+- A binding that comes in the same step binds nothing and is not answered.
+
+**Addendum (2026-12-23): fragments are always stamped.** The receiver refuses a fragment without postage on a bound link too ("Receiver" above). The sender now keeps the same rule: a setup's fragments to a device whose link is bound, or gets bound while they wait for their mint, are stamped, and they do not ask for a replacement link. Before, they went without postage, were refused, and the setup waited `STAMP_LATER_MS`.
+
+Tests: `hp-node` `binding_step_tests` and `binding_tests`; `hp-link` `one_end_of_a_link_dialed_it_and_the_other_did_not`.
 
 **Decision 5: big.LITTLE needs no change.** `postage_mint_parallel` already shares one search between its threads by work stealing, so a slow core takes fewer chunks. The old-phone model's thread count and slowdown were fitted to the whole SoC's multi-core speed (§15.14).
 
@@ -2254,15 +2273,15 @@ HLD §5 (link framing): "An M frame carries two bundles". The wire has `Frame::B
 
 **Security** (orch's condition: matched only when the binding verifies under an existing session with that contact; nothing unauthenticated, no new trust):
 - A binding counts only if both hold:
-  - its value is one this device derived from that link's secret (offer or answer, compared in constant time), which only the link's two ends hold;
+  - its value is the other end's, derived by this device from that link's secret (compared in constant time; since 2026-12-23 never this device's own value, §15.15), which only the link's two ends hold;
   - it arrived in a message the session with that contact decrypted, whose sender and device come from the session's own graph.
 - These are the checks §15.15 already used to send bundles without postage; this adds no new trust.
-- A forged or unknown value matches no link, an offer value presented as an answer matches nothing, and a binding for a device that is not a contact device here, or on a link that is down, is ignored.
+- A forged or unknown value matches no link, a value presented under the other kind matches nothing, and a binding for a device that is not a contact device here, or on a link that is down, is ignored.
 - The node key used is the link's own, authenticated by its handshake.
 - Nothing here is taken from the network unauthenticated.
 
 **Tests:**
-- `hp-node` `binding_tests`: a forged or unknown value, or an offer value presented as an answer, matches no link.
+- `hp-node` `binding_tests`: a forged or unknown value, a value presented under the other kind, or this end's own value matches no link.
 - `hp-net` `relink_tests`: a binding for an unknown device, another device of the contact, or a link that is down matches nothing.
 
 **Measured** (the Phase 3 harness, both roles on one PC, 10 messages): the owner's contact linked **0.11 s** after accepting the link, before its first presence lookup had found the friend (26.3 s). Without the change it waited for that lookup: 1.7–2.9 s on one PC, and about 15 s in both real runs.
