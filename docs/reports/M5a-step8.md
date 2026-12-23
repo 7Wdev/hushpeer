@@ -19,7 +19,9 @@ Everything ran on Linux in release builds unless a row says otherwise. The tests
 | 6 | S2: does not converge | `main`, 6c, 6d | needs 1 and 2 above, 6d (`AksUpdate`) and the op kinds (invite, setting) | `s2_…` |
 | 7 | R3: E can't leave (`RevokeDevice` of itself answers `NotYet`), so its sealed rows stay | `main`, 6c | needs the leave of M5a §3.3 | `r3_…` |
 
-**Not measured:** S2 with 6d and the op kinds together (the op-kinds branch was not on this `main` yet); any real device; Windows.
+**Not measured:** any real device; Windows.
+
+**Ruled by orch on 2026-12-23 (issue #1, 7972913017):** A (with a bound of 60 s per bundle), B and D are built as proposed, on a branch of their own from `main`. C is built in the narrow form, tied to the set that the other device last confirmed and not to `AKS_OLD_LISTEN`, on 6d.
 
 ## The slow second join (rows 3 and 4)
 
@@ -99,7 +101,8 @@ Cost: one copy per own device (at most 7).
 
 - The scenario: B is blocked on both. Then E and N are apart: E unblocks B, blocks C and unblocks C, revokes an invite and changes a setting, while N blocks C and changes another setting. Then both are online. B must end up unblocked, and C blocked, because N's block is concurrent with E's unblock.
 - An engine refuses to block a contact that is blocked already, so "N blocks B a second time" and a contact's nickname are left to the property test.
-- On `main` and 6d it does not converge, because of C and D: E's first block, which is only the setup, already never reaches N. With both trial fixes on 6d, N shows the block after 2.0 s and both devices agree after 10.9 s, except on the invite and the setting, which need the op kinds.
+- On `main` and 6d it does not converge, because of C and D: E's first block, which is only the setup, already never reaches N.
+- **On the op kinds (`f6179d5`, with 6d) and the trial fixes of C and D it passes, 5 runs of 5:** every change is the same on both devices 4.3 to 11.2 s after their return (target 60 s). Without the trial fixes the same tree fails at the setup.
 - The property half (random orders, duplicates) is `hp-identity`'s `sync_s2.rs` and is not part of this branch.
 
 ## R3: the move to a new phone
