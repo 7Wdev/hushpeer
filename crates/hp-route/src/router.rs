@@ -10,7 +10,7 @@ use hp_wire::consts::{REFUSED_BATCH, REFUSED_MAX};
 use rand_core::CryptoRng;
 
 use crate::filter::{bloom_build, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
-use crate::params::RouteParams;
+use crate::params::{CopyBack, RouteParams};
 use crate::store::{Admit, AckTable, AnchorQuotas, From, GossipTable, Held, Quotas, StoreKind, Stores};
 
 pub type LinkId = u64;
@@ -263,12 +263,27 @@ struct Link {
 }
 
 /// M4 deferred delete: copies handed to `link` by L, F or R, not yet confirmed by its summary.
-/// `whole` holds the sender's entry when the handover removed it (L, F).
+/// `whole` holds the sender's entry as it was when the handover took its last copies (L, F; it
+/// stays held with 0 copies, M5a) or removed it (an anchor's hold).
 struct Handed {
     link: LinkId,
     id: [u8; 16],
     give: u8,
     whole: Option<Held>,
+    case: Case,
+}
+
+impl Handed {
+    /// M5a: whether these were the holder's last copies, of which one comes back when the link ends
+    /// before the peer confirmed them.
+    fn comes_back(&self, p: &RouteParams) -> bool {
+        p.m5_stays
+            && match p.m5_copy_back {
+                CopyBack::Never => false,
+                CopyBack::L => self.case == Case::L,
+                CopyBack::Both => matches!(self.case, Case::L | Case::F),
+            }
+    }
 }
 
 pub struct Router {
@@ -438,7 +453,8 @@ impl Router {
         &self.acks
     }
     /// Fill of the heard sketch's current bucket, percent.
-    /// Held bundles and parked handed-over bundles (whole L/F copies), for occupancy metrics.
+    /// Held bundles and the copies kept of handed-over ones until their hand-over is confirmed (L, F,
+    /// an anchor's holds), for occupancy metrics.
     pub fn occupancy(&self) -> (usize, usize) {
         (self.stores.held.len(), self.handed.iter().filter(|h| h.whole.is_some()).count())
     }
@@ -593,8 +609,9 @@ impl Router {
     /// Links whose peer's interest filter holds any of `tags` (M3 §6.7: a direct link to a device).
     /// M4 §6.1, sender: the first tag of each held own bundle that no current link's interest
     /// covers (its recipient is not on a link): the internet node looks up its anchor or holder.
+    /// Not one handed over whole (M5a): no relay looks up a recipient.
     pub fn own_unlinked_tags(&self) -> Vec<[u8; 8]> {
-        let mut v: Vec<[u8; 8]> = self.stores.held.values().filter(|h| h.from == From::Own).map(|h| h.bundle.tags()[0]).collect();
+        let mut v: Vec<[u8; 8]> = self.stores.held.values().filter(|h| h.acts_own()).map(|h| h.bundle.tags()[0]).collect();
         v.sort();
         v.dedup();
         v.retain(|t| self.links_for_tags(&[*t]).is_empty());
@@ -671,17 +688,20 @@ impl Router {
     /// The changes to the persisted relay store since the last call (M3 spec §5.2: the driver
     /// writes them in one relay transaction per iteration). Every held bundle except own ones
     /// (those live in the outbox) is persisted; a change of copies or store is a remove and a
-    /// put. Blob: `0x01 ‖ copies ‖ from_internet ‖ stored_expiry_min (u32 BE) ‖ bundle (480 B)`.
+    /// put. A stop ends every link, so a bundle without a copy whose hand-over is not confirmed yet
+    /// is written with the copy it would have back then (M5a). Blob: `0x01 ‖ copies ‖ from_internet ‖ stored_expiry_min (u32 BE) ‖ bundle (480 B)`.
     pub fn persist_changes(&mut self) -> Vec<PersistChange> {
         let mut v = Vec::new();
+        let open = self.unconfirmed();
+        let copies = |id: &[u8; 16], h: &Held| if h.copies == 0 && open.contains(id) { 1 } else { h.copies };
         let now: BTreeMap<[u8; 16], (u8, Option<usize>)> = self
             .stores
             .held
             .iter()
             .filter_map(|(id, h)| match h.store {
                 StoreKind::Own => None,
-                StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_) => Some((*id, (h.copies, None))),
-                StoreKind::Mailbox(o) => Some((*id, (h.copies, Some(o)))),
+                StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_) => Some((*id, (copies(id, h), None))),
+                StoreKind::Mailbox(o) => Some((*id, (copies(id, h), Some(o)))),
             })
             .collect();
         for (id, (c, m)) in &self.persisted {
@@ -695,7 +715,7 @@ impl Router {
             {
                 let mut blob = Vec::with_capacity(7 + 480);
                 blob.push(1);
-                blob.push(h.copies);
+                blob.push(*c);
                 blob.push(u8::from(h.from == From::Internet));
                 blob.extend_from_slice(&h.stored_expiry_min.to_be_bytes());
                 blob.extend_from_slice(&h.bundle.encode()[..]);
@@ -709,6 +729,7 @@ impl Router {
     /// Whether `persist_changes` would return anything (cheap check of the held set).
     pub fn persist_pending(&self) -> bool {
         let mut n = 0;
+        let open = self.unconfirmed();
         for (id, h) in &self.stores.held {
             let m = match h.store {
                 StoreKind::Own => continue,
@@ -716,11 +737,18 @@ impl Router {
                 StoreKind::Mailbox(o) => Some(o),
             };
             n += 1;
-            if self.persisted.get(id) != Some(&(h.copies, m)) {
+            let copies = if h.copies == 0 && open.contains(id) { 1 } else { h.copies };
+            if self.persisted.get(id) != Some(&(copies, m)) {
                 return true;
             }
         }
         n != self.persisted.len()
+    }
+
+    /// M5a: bundles whose last copies went over by L or F on a link that is still up, to a peer
+    /// that has not confirmed them: the ones a link's end gives one copy back to.
+    fn unconfirmed(&self) -> BTreeSet<[u8; 16]> {
+        self.handed.iter().filter(|h| h.comes_back(&self.p)).map(|h| h.id).collect()
     }
 
     fn restore(&mut self, blob: &[u8], mailbox: Option<usize>, now_ms: u64) {
@@ -739,13 +767,18 @@ impl Router {
         let pb = postage_bits(b.bundle_id(), b.postage_nonce()) as u8;
         // a restored bundle came over no current link
         let from = if *internet == 1 { From::Internet } else { From::Link(u64::MAX) };
-        let h = Held { copies: *copies, store, stored_expiry_min, from, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, unsent: false, bundle: b };
+        let h = Held { copies: *copies, store, stored_expiry_min, from, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, unsent: false, handed_on: false, bundle: b };
         let copies = h.copies;
         let q = self.quotas();
         let mut ev = Vec::new();
         if let Admit::Stored = self.stores.admit(id, h, &q, &mut ev) {
             let m = if let StoreKind::Mailbox(o) = store { Some(o) } else { None };
             self.persisted.insert(id, (copies, m));
+            // M5a: without a copy it is listed with the bundles given away; when it went is not
+            // written down
+            if copies == 0 && self.p.summary_released {
+                self.released.insert(id, now_ms);
+            }
         }
     }
 
@@ -824,6 +857,8 @@ impl Router {
             let mut back = h.clone();
             let mut h = h;
             h.store = want;
+            // M5a: a relay's bundle without a copy becomes its client's: it is held for it now
+            h.copies = h.copies.max(1);
             let mut ev = Vec::new();
             if let Admit::Refused(_) = self.stores.admit(id, h, &q, &mut ev) {
                 // its old place was just freed
@@ -939,12 +974,12 @@ impl Router {
                 self.handed = keep;
                 let back: Vec<Handed> = if self.p.m4_dd_restore_on_down {
                     back
-                } else if self.p.m5_own_stays {
-                    // M5a: an own bundle that has no copy left gets one back
-                    let bare = |h: &Handed| self.stores.held.get(&h.id).is_some_and(|x| x.from == From::Own && x.copies == 0);
-                    back.into_iter().filter(bare).map(|h| Handed { give: 1, ..h }).collect()
                 } else {
-                    Vec::new()
+                    // M5a: a bundle whose last copies went over has one again, unless it got some
+                    // back meanwhile, or is gone (its ack, its expiry, a full store)
+                    let bare = |h: &Handed| h.comes_back(&self.p) && self.stores.held.get(&h.id).is_some_and(|x| x.copies == 0);
+                    let ids: BTreeSet<[u8; 16]> = back.iter().filter(|h| bare(h)).map(|h| h.id).collect();
+                    ids.into_iter().map(|id| Handed { link, id, give: 1, whole: None, case: Case::L }).collect()
                 };
                 let ids = self.restore_handed(back, &mut out);
                 let links: Vec<LinkId> = self.links.keys().copied().collect();
@@ -1267,7 +1302,8 @@ impl Router {
         let free = if self.p.m4_announce_full && self.contribution == Contribution::Paused {
             0
         } else {
-            self.p.relay_quota.saturating_sub(self.stores.used_relay) / 1024
+            let q = self.p.relay_quota;
+            (if self.p.m5_stays { self.stores.relay_free(q) } else { q.saturating_sub(self.stores.used_relay) }) / 1024
         };
         self.queue_msg(link, RouteMsg::Hello(Hello { period: period_of(now_ms), frame_m: frame == FrameSize::M, uplink: up, metered: met, battery: 3, store_free_kib: free.min(u64::from(u32::MAX)) as u32 }));
     }
@@ -1364,13 +1400,19 @@ impl Router {
         // M4 §6.2: cloaked bundles are left out of the summary for a private link, so the anchor,
         // which has them from the sender too, hands them over (and they are released then)
         let hide = self.private_links.contains(&link);
-        let mut ids: Vec<(u64, [u8; 16])> = self.stores.held.iter().filter(|(id, h)| h.bundle.kind() != BundleKind::Symbol && !(hide && self.cloaked.contains(*id))).map(|(id, h)| (h.arrival_seq, *id)).collect();
+        let hidden = |id: &[u8; 16]| hide && self.cloaked.contains(id);
+        // M5a: a bundle without a copy is listed with the ones given away (`released`), after
+        // those this node still carries: it takes no place from them
+        let given = |id: &[u8; 16], h: &Held| h.copies == 0 && self.released.contains_key(id);
+        let mut ids: Vec<(u64, [u8; 16])> = self.stores.held.iter().filter(|(id, h)| h.bundle.kind() != BundleKind::Symbol && !hidden(id) && !given(id, h)).map(|(id, h)| (h.arrival_seq, *id)).collect();
         ids.sort_by(|a, b| b.cmp(a));
         ids.truncate(self.p.summary_max);
         if self.p.summary_released {
             let cut = now_ms.saturating_sub(self.p.summary_released_ms);
-            self.released.retain(|_, t| *t >= cut);
-            let mut rel: Vec<(u64, [u8; 16])> = self.released.iter().map(|(id, t)| (*t, *id)).collect();
+            let held = &self.stores.held;
+            self.released.retain(|id, t| *t >= cut || held.get(id).is_some_and(|h| h.copies == 0));
+            let cloaked = &self.cloaked;
+            let mut rel: Vec<(u64, [u8; 16])> = self.released.iter().filter(|(id, _)| !(hide && cloaked.contains(*id))).map(|(id, t)| (*t, *id)).collect();
             // bundles delivered to this node's session and not yet answered count as held
             rel.extend(self.pending_session.keys().map(|id| (u64::MAX, *id)));
             rel.sort_by(|a, b| b.cmp(a));
@@ -1657,7 +1699,10 @@ impl Router {
     fn verify_ack(&mut self, s: [u8; 16], out: &mut Vec<Output>) -> bool {
         let c = commit_of(&s);
         let ids = self.stores.ids_with_commit(&c);
-        let own = self.own_secrets.get(&c).is_some_and(|x| *x == s);
+        // M5a: only a full store takes an own bundle away before its ack or expiry, and then its
+        // ack is news to its author as little as to a relay: known by its secret, it went to the main
+        // table and a new offer on every link, where a relay's goes to the gossip table
+        let own = !self.p.m5_stays && self.own_secrets.get(&c).is_some_and(|x| *x == s);
         if ids.is_empty() && !own {
             return false;
         }
@@ -1708,7 +1753,7 @@ impl Router {
         }
         let seq = self.stores.next_seq();
         let pb = postage_bits(b.bundle_id(), b.postage_nonce()) as u8;
-        let h = Held { copies: b.copies(), store: StoreKind::Own, stored_expiry_min: b.expiry(), from: From::Own, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, unsent: true, bundle: b };
+        let h = Held { copies: b.copies(), store: StoreKind::Own, stored_expiry_min: b.expiry(), from: From::Own, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, unsent: true, handed_on: false, bundle: b };
         let q = self.quotas();
         let mut ev = Vec::new();
         let _ = self.stores.admit(id, h, &q, &mut ev);
@@ -1725,8 +1770,16 @@ impl Router {
     fn restore_handed(&mut self, back: Vec<Handed>, out: &mut Vec<Output>) -> Vec<[u8; 16]> {
         let mut ids = Vec::new();
         for h in back {
-            if let Some(x) = self.stores.held.get_mut(&h.id) {
-                x.copies = x.copies.saturating_add(h.give);
+            if self.stores.contains(&h.id) {
+                let was = h.whole.as_ref().map(|w| w.handed_on);
+                self.stores.change(&h.id, |x| {
+                    x.copies = x.copies.saturating_add(h.give);
+                    // the peer has none of it: as before the hand-over
+                    if let Some(was) = was {
+                        x.handed_on = was;
+                    }
+                });
+                self.released.remove(&h.id);
                 ids.push(h.id);
             } else if let Some(mut w) = h.whole {
                 if self.acks.contains(&w.commit()) || self.gossip.contains(&w.commit()) || w.stored_expiry_min <= min_of(self.now_ms) {
@@ -1753,7 +1806,7 @@ impl Router {
 
     fn requeue(&mut self, link: LinkId, ids: Vec<[u8; 16]>) {
         for id in ids {
-            let why = self.stores.held.get(&id).map(|h| (self.decide_why(&id, h, link, false), h.from == From::Own));
+            let why = self.stores.held.get(&id).map(|h| (self.decide_why(&id, h, link, false), h.acts_own()));
             if let Some((Err(true), _)) = why
                 && let Some(k) = self.links.get_mut(&link)
             {
@@ -1890,7 +1943,7 @@ impl Router {
         // receiver cannot tell case G from the others on the wire, so every such bundle is.
         // F1: a bundle is terminal only if the sender listed it in GatewayIds before sending it
         let listed = link.and_then(|l| self.links.get_mut(&l)).is_some_and(|k| k.gateway_in.remove(&id));
-        let mut h = Held { copies: b.copies(), store: StoreKind::Relay, stored_expiry_min: b.expiry(), from, arrival_seq: seq, eligible_at_ms: now_ms + delay, uplinked: false, postage_bits: pb as u8, handed: BTreeSet::new(), via_gateway: listed && mine.is_none(), unsent: false, bundle: b };
+        let mut h = Held { copies: b.copies(), store: StoreKind::Relay, stored_expiry_min: b.expiry(), from, arrival_seq: seq, eligible_at_ms: now_ms + delay, uplinked: false, postage_bits: pb as u8, handed: BTreeSet::new(), via_gateway: listed && mine.is_none(), unsent: false, handed_on: false, bundle: b };
         match mine {
             Some(Mine::OwnDevice) | Some(Mine::OwnAccount) => {
                 // C3: to the session whatever the header expiry; stored only if it fails
@@ -1973,7 +2026,7 @@ impl Router {
             return Err(false);
         }
         // Paused contribution: own traffic only (M3 §5.8)
-        if self.contribution == Contribution::Paused && h.from != From::Own {
+        if self.contribution == Contribution::Paused && !h.acts_own() {
             return Err(false);
         }
         // received over this link: no case applies, except F under the E4 diagnostic
@@ -1988,14 +2041,14 @@ impl Router {
         // M3: an own bundle created after the peer's summary arrived cannot be in it; a Bloom hit
         // is then a false positive (about 1 % per item), which would hold the bundle back until the
         // next re-evaluation (30 s)
-        let in_summary = in_summary && !(h.from == From::Own && h.eligible_at_ms > k.peer.summary_ms);
+        let in_summary = in_summary && !(h.acts_own() && h.eligible_at_ms > k.peer.summary_ms);
         // M4: an own bundle never sent on any link cannot be in any peer's summary (the M3 rule
         // above misses a summary that arrives in the same engine iteration: equal times)
         let in_summary = in_summary && !(self.p.m4_unsent_skips_summary && h.unsent);
         // (d') the same for a foreign bundle that arrived after the summary: its eligible time is
         // its arrival plus at most the mix delay, so this bound proves arrival after the summary
         // (at most one duplicate send if the peer had it by another path)
-        let in_summary = in_summary && !(self.p.m3_dprime && h.from != From::Own && h.eligible_at_ms > k.peer.summary_ms + self.p.mix_delay_max_ms);
+        let in_summary = in_summary && !(self.p.m3_dprime && !h.acts_own() && h.eligible_at_ms > k.peer.summary_ms + self.p.mix_delay_max_ms);
         let tags: Vec<[u8; 8]> = h.bundle.tags()[..4].to_vec();
         let mine = self.mine_held(id, &h.bundle);
         let (period, pi) = k.peer.interest.as_ref().map(|(p, f)| (*p, Some(f))).unwrap_or((0, None));
@@ -2013,7 +2066,7 @@ impl Router {
         // held it, and a relayed first contact waited 37-66 s for one of its 13 request fragments.
         // At most one duplicate, as (d'). Carried and sprayed bundles keep the bound (no extra
         // duplicates among carriers).
-        let in_summary = in_summary && !(self.p.m3_dprime && h.from != From::Own && for_peer && h.eligible_at_ms > k.peer.summary_ms);
+        let in_summary = in_summary && !(self.p.m3_dprime && !h.acts_own() && for_peer && h.eligible_at_ms > k.peer.summary_ms);
         // M4 §15.21: an anchor's hold not yet sent on this link is not held back by the summary
         // (see `anchor_sent`); at most one duplicate, which the client refuses
         let in_summary = in_summary && !(matches!(h.store, StoreKind::Anchor(_) | StoreKind::Reserved(_)) && for_peer && !k.anchor_sent.contains(id));
@@ -2075,7 +2128,7 @@ impl Router {
         // M4 (C2): a peer announcing no free store (paused, or full) takes no foreign copies:
         // only D and D′ (above) go to it
         let peer_full = self.p.m4_announce_full && k.peer.hello.as_ref().is_some_and(|hh| hh.store_free_kib == 0);
-        // M5a: an own bundle whose copies are all handed over goes straight to its recipient only
+        // M5a: a bundle whose copies are all handed over goes straight to its recipient only
         if h.copies == 0 {
             return Err(false);
         }
@@ -2217,7 +2270,7 @@ impl Router {
                 }
                 Err(false) => continue,
             };
-            let o = h.from == From::Own;
+            let o = h.acts_own();
             let key = (c.class(), order(h), u8::from(!o), -i16::from(h.postage_bits), h.bundle.expiry(), rng.next_u64());
             if o {
                 own.push((key, *id, c));
@@ -2388,13 +2441,14 @@ impl Router {
         // M4 deferred delete: L, F and R's given copies, and an anchor's holds handed to its client,
         // wait for the peer's next summary
         let defer = self.p.m4_deferred_delete && h.bundle.kind() != BundleKind::Symbol && (matches!(case, Case::L | Case::F | Case::R) || anchored);
-        // M5a: L and F take an own bundle's copies, not the bundle: its sender is the only one that
-        // knows it must arrive, and a handover can still be lost (the link ends before the peer's
-        // next summary, or the peer hands it on over a second link to this device)
-        let stays = self.p.m5_own_stays && h.from == From::Own && h.bundle.kind() != BundleKind::Symbol;
+        // M5a: L and F take the copies, not the bundle. A hand-over can be lost (the link ends before
+        // the peer's next summary, or the peer spends the copies on a link that is dead), and what
+        // this node gave away nobody hands back, since its summary lists it. The same for the
+        // bundle's author and for any relay: if only the author kept it, a neighbour could tell
+        let stays = self.p.m5_stays && matches!(case, Case::L | Case::F) && h.bundle.kind() != BundleKind::Symbol;
         if defer {
-            let whole = ((matches!(case, Case::L | Case::F) && !stays) || anchored).then(|| h.clone());
-            self.handed.push(Handed { link, id: *id, give: give.max(1), whole });
+            let whole = (matches!(case, Case::L | Case::F) || anchored).then(|| h.clone());
+            self.handed.push(Handed { link, id: *id, give: give.max(1), whole, case });
         }
         if anchored && let Some(k) = self.links.get_mut(&link) {
             k.anchor_back.remove(id);
@@ -2425,7 +2479,7 @@ impl Router {
                         }
                     }
                 }
-                Case::L | Case::F if stays => h.copies = 0,
+                Case::L | Case::F if stays => {}
                 Case::L | Case::F => delete = true,
                 Case::G => {
                     h.uplinked = true;
@@ -2439,11 +2493,17 @@ impl Router {
         if case == Case::G {
             self.uplinked_ids.insert(*id);
         }
+        if stays {
+            self.stores.change(id, |h| {
+                h.copies = 0;
+                h.handed_on = h.from == From::Own;
+            });
+        }
         if delete {
             self.stores.remove(id);
-            if self.p.summary_released {
-                self.released.insert(*id, self.now_ms);
-            }
+        }
+        if (delete || stays) && self.p.summary_released {
+            self.released.insert(*id, self.now_ms);
         }
         out.push(Output::Event(RouteEvent::Transfer { bundle_id: *id, case, link, hops_left: hops, focus }));
         // M4 §6.2: a cloaked own bundle handed over a private link (to this device's anchor)

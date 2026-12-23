@@ -1,0 +1,577 @@
+//! M5a (orch, issue #1): a bundle handed over whole (cases L and F) stays with its holder, and the
+//! author of a bundle does nothing a relay in its place would not do (HLD §9, origin ambiguity).
+
+use std::collections::BTreeMap;
+
+use hp_crypto::test_rng::TestRng;
+use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
+use hp_route::filter::{bloom_test, link_salt};
+use hp_route::store::ITEM_SIZE;
+use hp_route::{commit_of, Case, Contribution, CopyBack, Input, LinkId, Output, PersistChange, RouteEvent, RouteParams, Router, TagSource};
+use hp_wire::route::{split, Reassembly, RouteMsg, RoutePart};
+use hp_wire::{Bundle, BundleFields, BundleKind, Frame, FrameSize, Payload};
+use rand_core::Rng;
+
+const T0: u64 = 1_764_000_000_000;
+const MIN: u64 = 60_000;
+/// The ack secret of the bundle `x` under test.
+const SECRET: [u8; 16] = [9; 16];
+/// The device `x` is for.
+const TO: u8 = 4;
+
+fn key(i: u8) -> SecretBytes<32> {
+    SecretBytes::from_array([i; 32])
+}
+
+/// The rule under test, off in production until orch rules on its traffic in A1.
+fn params() -> RouteParams {
+    with(CopyBack::Both)
+}
+
+fn with(back: CopyBack) -> RouteParams {
+    RouteParams::production().with_min_postage(4, 4).with_stays(true, back)
+}
+
+fn node(p: RouteParams, i: u8, now: u64) -> Router {
+    let mut r = Router::new(p, now);
+    r.step(Input::SetSources { own: TagSource { tag_key: key(i), device_id: [i; 16] }, duties: vec![] }, now, &mut TestRng::seeded(u64::from(i)));
+    r
+}
+
+fn tag_of(i: u8) -> [u8; 8] {
+    tag(&key(i), TagKind::Device(&[i; 16]), T0 / 86_400_000)
+}
+
+fn bundle(to: [u8; 8], seed: u8, copies: u8, now: u64) -> Bundle {
+    urgent(to, seed, copies, 2, now)
+}
+
+/// `bundle` with a priority; seed 1 is `x`.
+fn urgent(to: [u8; 8], seed: u8, copies: u8, priority: u8, now: u64) -> Bundle {
+    let mut rng = TestRng::seeded(1_000 + u64::from(seed));
+    let mut tags = [to; 5];
+    for t in &mut tags[1..4] {
+        rng.fill_bytes(t);
+    }
+    tags[4] = if seed == 1 { commit_of(&SECRET) } else { [seed; 8] };
+    let mut b = Bundle::new(
+        BundleKind::Msg,
+        BundleFields { priority, hops_left: 31, copies, expiry: (now / MIN) as u32 + 72 * 60, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new([seed; 408])) },
+    )
+    .unwrap();
+    b.set_postage_nonce(postage_mint(b.bundle_id(), 4).unwrap());
+    b
+}
+
+/// A bundle for nobody here.
+fn stranger(seed: u8, now: u64) -> Bundle {
+    bundle([0x80 | seed; 8], seed, 8, now)
+}
+
+/// Gives `r` the bundle as its author or as a relay that got it over the internet.
+fn give(r: &mut Router, author: bool, b: Bundle, now: u64, rng: &mut TestRng) {
+    if author {
+        r.step(Input::Own { bundle: b, ack_secret: Some(SECRET) }, now, rng);
+    } else {
+        r.step(Input::OracleBundle { bundle: b }, now, rng);
+    }
+}
+
+/// How a link carries frames.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Alive,
+    /// Both ends think it is up, and nothing arrives (an internet that went away without a word).
+    Dead,
+    /// The first frame of end `a` that carries a bundle is lost, and all after it.
+    LosesBundles,
+}
+
+struct Net {
+    r: Vec<Router>,
+    rng: Vec<TestRng>,
+    /// link: (a, b, way).
+    links: BTreeMap<LinkId, (usize, usize, Way)>,
+    now: u64,
+    /// Every frame router 0 sent: (time, link, plaintext).
+    seen: Vec<(u64, LinkId, Vec<u8>)>,
+    given: Vec<(usize, LinkId, [u8; 16], Case)>,
+    to_session: Vec<(usize, [u8; 16])>,
+    /// Whether a device that gets `x` acknowledges it.
+    acks: bool,
+}
+
+impl Net {
+    fn new(r: Vec<Router>, now: u64) -> Self {
+        let rng = (0..r.len()).map(|i| TestRng::seeded(500 + i as u64)).collect();
+        Self { r, rng, links: BTreeMap::new(), now, seen: vec![], given: vec![], to_session: vec![], acks: false }
+    }
+    fn up(&mut self, l: LinkId, a: usize, b: usize, way: Way) {
+        for i in [a, b] {
+            self.r[i].step(Input::LinkUp { link: l, frame: FrameSize::M, link_secret: [l as u8; 32], uplink: false, metered: false }, self.now, &mut self.rng[i]);
+        }
+        self.links.insert(l, (a, b, way));
+    }
+    fn down(&mut self, l: LinkId) {
+        let (a, b, _) = self.links.remove(&l).unwrap();
+        for i in [a, b] {
+            self.r[i].step(Input::LinkDown { link: l }, self.now, &mut self.rng[i]);
+        }
+    }
+    /// Runs for `secs`, a second at a time.
+    fn run(&mut self, secs: u64) {
+        self.steps(secs, 1);
+    }
+    /// Runs for `n` steps of `secs`.
+    fn steps(&mut self, n: u64, secs: u64) {
+        for _ in 0..n {
+            self.now += secs * 1_000;
+            for i in 0..self.r.len() {
+                self.r[i].step(Input::Tick, self.now, &mut self.rng[i]);
+            }
+            let links: Vec<(LinkId, usize, usize)> = self.links.iter().map(|(l, (a, b, _))| (*l, *a, *b)).collect();
+            loop {
+                let mut any = false;
+                for &(l, a, b) in &links {
+                    any |= self.pull(l, a, b);
+                    any |= self.pull(l, b, a);
+                }
+                if !any {
+                    break;
+                }
+            }
+        }
+    }
+    fn pull(&mut self, l: LinkId, from: usize, to: usize) -> bool {
+        let mut any = false;
+        for o in self.r[from].step(Input::Pull { link: l, max_frames: 1_000 }, self.now, &mut self.rng[from]) {
+            match o {
+                Output::Frame { plaintext, .. } => {
+                    any = true;
+                    if from == 0 {
+                        self.seen.push((self.now, l, plaintext.clone()));
+                    }
+                    let way = self.links[&l].2;
+                    let carries = matches!(Frame::decode(FrameSize::M, &plaintext), Ok(Frame::Bundles(..)));
+                    if way == Way::LosesBundles && carries && from == self.links[&l].0 {
+                        self.links.get_mut(&l).unwrap().2 = Way::Dead;
+                        continue;
+                    }
+                    if way == Way::Dead {
+                        continue;
+                    }
+                    for b in self.r[to].step(Input::Frame { link: l, plaintext }, self.now, &mut self.rng[to]) {
+                        if let Output::ToSession { bundle_id, .. } = b {
+                            self.to_session.push((to, bundle_id));
+                            if self.acks {
+                                self.r[to].step(Input::AckProduced { bundle_id, ack_secret: Some(SECRET) }, self.now, &mut self.rng[to]);
+                            }
+                        }
+                    }
+                }
+                Output::Event(RouteEvent::Transfer { bundle_id, case, .. }) => self.given.push((from, l, bundle_id, case)),
+                _ => {}
+            }
+        }
+        any
+    }
+    /// What router 0 gave on link `l`.
+    fn gave(&self, l: LinkId) -> Vec<([u8; 16], Case)> {
+        self.given.iter().filter(|g| g.0 == 0 && g.1 == l).map(|g| (g.2, g.3)).collect()
+    }
+    /// Whether each summary router 0 sent on `l` lists `id`.
+    fn listed(&self, l: LinkId, id: &[u8; 16]) -> Vec<bool> {
+        let mut re = Reassembly::default();
+        let salt = link_salt(&[l as u8; 32]);
+        let mut v = Vec::new();
+        for (_, k, pt) in &self.seen {
+            if *k == l
+                && let Ok(Frame::Control(body)) = Frame::decode(FrameSize::M, pt)
+                && let Ok(Some(RouteMsg::Summary(b))) = re.push(RoutePart::decode(&body).unwrap())
+            {
+                v.push(bloom_test(&salt, &b, id));
+            }
+        }
+        v
+    }
+    fn restart(&mut self, i: usize, r: Router) {
+        self.r[i] = r;
+    }
+}
+
+/// The loss of 2026-12-22 (docs/HANDOFF.md, "Messages lost on a LAN"): E gives a message for N to
+/// Bob, N's neighbour, by case L. N's internet has died without a word, so Bob spends copies on a
+/// dead link, and can give none back: E's summary lists what it gave away. When E and N meet on
+/// their LAN, E still has the message.
+#[test]
+fn a_bundle_a_neighbour_spends_on_a_dead_link_still_reaches_its_recipient() {
+    let before = RouteParams::production().with_min_postage(4, 4).with_stays(false, CopyBack::Never);
+    let rules = [(before, false), (with(CopyBack::Never), true), (with(CopyBack::L), true), (with(CopyBack::Both), true)];
+    for (author, (p, arrives)) in [true, false].into_iter().flat_map(|a| rules.clone().map(|r| (a, r))) {
+        let mut t = Net::new(vec![node(p.clone(), 1, T0), node(p.clone(), 2, T0), node(p, TO, T0)], T0);
+        t.up(1, 0, 1, Way::Alive);
+        t.up(2, 1, 2, Way::Alive);
+        t.run(25);
+        t.links.get_mut(&2).unwrap().2 = Way::Dead;
+        let x = bundle(tag_of(TO), 1, 8, t.now);
+        let id = *x.bundle_id();
+        let now = t.now;
+        give(&mut t.r[0], author, x, now, &mut TestRng::seeded(3));
+        // Bob's next summary confirms the hand-over
+        t.run(70);
+        assert_eq!(t.gave(1), vec![(id, Case::L)], "E gives every copy to Bob, once");
+        assert!(t.given.iter().any(|g| g.0 == 1 && g.1 == 2 && g.2 == id), "Bob sends it into the dead link");
+        assert!(t.to_session.is_empty());
+        t.up(3, 0, 2, Way::Alive);
+        t.run(5);
+        if !arrives {
+            assert!(t.to_session.is_empty() && t.gave(3).is_empty(), "before: E deleted it, and it is lost");
+            continue;
+        }
+        assert_eq!(t.to_session, vec![(2, id)], "author {author}: E gives it to N itself");
+        assert_eq!(t.gave(3), vec![(id, Case::D)]);
+    }
+}
+
+/// What the neighbours of router 0 see of it, and what it did with `x`, from its first hand-over.
+struct Told {
+    seen: Vec<(u64, LinkId, Vec<u8>)>,
+    given: Vec<(usize, LinkId, [u8; 16], Case)>,
+    held: Vec<bool>,
+}
+
+/// One holder of `x`, its author or a relay, under a neighbour that tries everything to tell:
+/// - C (a neighbour of the recipient) takes `x` by L on a link that ends early (`first`), then on
+///   one that lasts;
+/// - then a stranger looks at what is offered and listed;
+/// - a spy claims the recipient's tags on a link, drops what it gets and comes back, also while the
+///   holder is paused;
+/// - all again after 7 h, more than `SUMMARY_RELEASED_S`;
+/// - with `fill`, the relay store (6 bundles) then overflows, one bundle at a time;
+/// - last, the recipient acknowledges `x`.
+fn told(author: bool, back: CopyBack, first: Way, fill: bool) -> Told {
+    let quota = if fill { 6 * ITEM_SIZE } else { 200 << 20 };
+    let p = with(back).with_quotas(50 << 20, quota, 100 << 20, 1 << 30);
+    let fresh = |i: u8, now: u64| node(params(), i, now);
+    let mut t = Net::new(vec![node(p, 1, T0), fresh(2, T0), fresh(TO, T0), fresh(5, T0)], T0);
+    let x = bundle(tag_of(TO), 1, 8, T0);
+    let id = *x.bundle_id();
+    give(&mut t.r[0], author, x, T0, &mut TestRng::seeded(3));
+    for s in 2..4u8 {
+        t.r[0].step(Input::OracleBundle { bundle: stranger(s, T0) }, T0, &mut TestRng::seeded(4));
+    }
+    t.up(9, 1, 2, Way::Alive);
+    t.run(30);
+    let mut held = Vec::new();
+    // the link that ends early
+    t.up(10, 0, 1, first);
+    t.run(3);
+    t.down(10);
+    assert_eq!(t.gave(10).iter().filter(|g| g.0 == id).count(), 1, "{:?}", t.gave(10));
+    held.push(t.r[0].holds(&id));
+    // an author no longer looks for the recipient
+    held.push(t.r[0].own_unlinked_tags().is_empty());
+    // more to carry, some of it for the same device and more urgent: the order `x` goes in counts
+    for (s, prio) in [(5u8, 0), (6, 2), (7, 3)] {
+        let now = t.now;
+        t.r[0].step(Input::OracleBundle { bundle: urgent(tag_of(TO), s, 8, prio, now) }, now, &mut TestRng::seeded(4));
+    }
+    // the next one lasts long enough for C's summary
+    t.run(20);
+    t.up(11, 0, 1, Way::Alive);
+    t.run(70);
+    held.push(t.r[0].holds(&id));
+    t.down(11);
+    for (round, wait) in [(0u64, 1), (1, 7 * 60)] {
+        t.steps(wait, 60);
+        let l = 20 + round * 10;
+        t.up(l, 0, 3, Way::Alive);
+        t.run(65);
+        t.down(l);
+        // the spy, three times, forgetting in between; the first time the holder is paused
+        for k in 1..4 {
+            let now = t.now;
+            let c = if k == 1 { Contribution::Paused } else { Contribution::Full };
+            t.r[0].step(Input::SetContribution(c), now, &mut TestRng::seeded(4));
+            t.restart(2, fresh(TO, now));
+            t.up(l + k, 0, 2, Way::Alive);
+            t.run(35);
+            t.down(l + k);
+        }
+        held.push(t.r[0].holds(&id));
+    }
+    if fill {
+        for s in 10..20u8 {
+            let now = t.now;
+            t.r[0].step(Input::OracleBundle { bundle: stranger(s, now) }, now, &mut TestRng::seeded(5));
+            held.push(t.r[0].holds(&id));
+            let l = 100 + 2 * u64::from(s);
+            for (l, i) in [(l, 3), (l + 1, 2)] {
+                let now = t.now;
+                t.restart(i, fresh(if i == 2 { TO } else { 5 }, now));
+                t.up(l, 0, i, Way::Alive);
+                t.run(3);
+                t.down(l);
+            }
+        }
+    }
+    // C hands the ack on
+    t.r[1].step(Input::OracleAck { ack_secret: SECRET }, t.now, &mut TestRng::seeded(6));
+    t.up(90, 0, 1, Way::Alive);
+    t.run(35);
+    t.down(90);
+    held.push(t.r[0].holds(&id));
+    t.up(91, 0, 3, Way::Alive);
+    t.run(35);
+    Told { seen: t.seen, given: t.given.into_iter().filter(|g| g.0 == 0).collect(), held }
+}
+
+fn what(pt: &[u8]) -> String {
+    match Frame::decode(FrameSize::M, pt) {
+        Ok(Frame::Control(b)) => RoutePart::decode(&b).map_or("a bad part".into(), |p| format!("message type {} (part {} of {}, {} B)", p.msg_type, p.part, p.parts, p.data.len())),
+        Ok(Frame::Bundles(..)) => "bundles".into(),
+        _ => "another frame".into(),
+    }
+}
+
+/// Frame for frame, the same: every hello, summary, offer and bundle, at the same time.
+#[test]
+fn an_author_does_nothing_a_relay_in_its_place_would_not_do() {
+    for first in [Way::Alive, Way::LosesBundles] {
+        for (back, fill) in [(CopyBack::Both, false), (CopyBack::Both, true), (CopyBack::Never, true)] {
+            let (a, r) = (told(true, back, first, fill), told(false, back, first, fill));
+            assert_eq!(a.held, r.held, "fill {fill}");
+            assert_eq!(a.given, r.given, "fill {fill}");
+            for (x, y) in a.seen.iter().zip(&r.seen) {
+                assert!(x == y, "fill {fill}: at {} s on link {}: {} against {} s on link {}: {}", (x.0 - T0) / 1000, x.1, what(&x.2), (y.0 - T0) / 1000, y.1, what(&y.2));
+            }
+            assert_eq!(a.seen.len(), r.seen.len(), "fill {fill}");
+            // and it does stay, for the recipient alone, until the store needs its place or its ack
+            assert!(a.held[..5].iter().all(|h| *h), "{:?}", a.held);
+            assert_eq!(a.held.last(), Some(&false), "its ack ends it");
+        }
+    }
+}
+
+/// The parts of the rule: kept with 0 copies and listed for longer than 6 h, straight to the
+/// recipient only, one copy back when the link ends before the hand-over was confirmed.
+#[test]
+fn a_bundle_handed_over_whole_stays_for_its_recipient() {
+    for author in [true, false] {
+        for first in [Way::Alive, Way::LosesBundles] {
+            let mut t = Net::new(vec![node(params(), 1, T0), node(params(), 2, T0), node(params(), TO, T0), node(params(), 5, T0)], T0);
+            let x = bundle(tag_of(TO), 1, 8, T0);
+            let id = *x.bundle_id();
+            give(&mut t.r[0], author, x, T0, &mut TestRng::seeded(3));
+            t.up(9, 1, 2, Way::Alive);
+            t.run(25);
+            let copies = |t: &Net| t.r[0].stores().held.get(&id).map(|h| h.copies);
+            t.up(10, 0, 1, first);
+            t.run(3);
+            assert_eq!((t.gave(10), copies(&t)), (vec![(id, Case::L)], Some(0)));
+            t.down(10);
+            assert_eq!(copies(&t), Some(1), "not confirmed: one copy is back");
+            // confirmed: C had it already, or takes this one
+            t.up(11, 0, 1, Way::Alive);
+            t.run(70);
+            assert_eq!(t.gave(11).len(), usize::from(first == Way::LosesBundles));
+            if first == Way::LosesBundles {
+                t.down(11);
+                assert_eq!(copies(&t), Some(0), "confirmed: nothing comes back");
+                t.steps(7 * 60, 60);
+                t.up(12, 0, 3, Way::Alive);
+                t.run(40);
+                assert!(t.gave(12).is_empty(), "no carrier gets it: {:?}", t.gave(12));
+                assert!(t.listed(12, &id).iter().all(|l| *l) && !t.listed(12, &id).is_empty(), "listed as long as it is held");
+            }
+            // C never saw N's ack; N gets it from the holder
+            t.to_session.clear();
+            let now = t.now;
+            t.restart(2, node(params(), TO, now));
+            t.acks = true;
+            t.up(13, 0, 2, Way::Alive);
+            t.run(40);
+            assert_eq!(t.gave(13), vec![(id, Case::D)]);
+            assert_eq!(t.to_session, vec![(2, id)]);
+        }
+    }
+}
+
+/// A peer that names the bundle as refused does not have it: every copy is back at once, and goes
+/// again as before.
+#[test]
+fn copies_a_peer_refused_come_back_whole() {
+    for author in [true, false] {
+        let mut t = Net::new(vec![node(params(), 1, T0), node(params(), 2, T0), node(params(), TO, T0)], T0);
+        let x = bundle(tag_of(TO), 1, 8, T0);
+        let id = *x.bundle_id();
+        give(&mut t.r[0], author, x, T0, &mut TestRng::seeded(3));
+        t.up(9, 1, 2, Way::Alive);
+        t.run(25);
+        t.up(10, 0, 1, Way::Alive);
+        while t.gave(10).is_empty() {
+            t.run(1);
+        }
+        assert_eq!(t.r[0].stores().held[&id].copies, 0);
+        refuse(&mut t, 10, id);
+        assert_eq!(t.r[0].stores().held[&id].copies, 8, "author {author}");
+    }
+}
+
+/// Router 1 names `id` to router 0 as refused.
+fn refuse(t: &mut Net, l: LinkId, id: [u8; 16]) {
+    for p in split(&RouteMsg::Refused(vec![id]), seq_of(t, l), FrameSize::M.cap()).unwrap() {
+        let plaintext = Frame::Control(p.encode().unwrap()).encode(FrameSize::M).unwrap();
+        let now = t.now;
+        t.r[0].step(Input::Frame { link: l, plaintext }, now, &mut TestRng::seeded(7));
+    }
+}
+
+/// The next route message number of router 1 on `l`.
+fn seq_of(t: &mut Net, l: LinkId) -> u16 {
+    // a message of its own, thrown away, tells it
+    let now = t.now + 30_000;
+    t.r[1].step(Input::Tick, now, &mut TestRng::seeded(8));
+    for o in t.r[1].step(Input::Pull { link: l, max_frames: 100 }, now, &mut TestRng::seeded(8)) {
+        if let Output::Frame { plaintext, .. } = o
+            && let Ok(Frame::Control(body)) = Frame::decode(FrameSize::M, &plaintext)
+        {
+            return RoutePart::decode(&body).unwrap().msg_seq;
+        }
+    }
+    panic!("router 1 has nothing to say");
+}
+
+/// A holder with `x` (all copies handed over and confirmed) among bundles it still has copies of.
+fn holder(p: RouteParams, author: bool, others: &[Bundle]) -> (Net, [u8; 16]) {
+    let mut t = Net::new(vec![node(p, 1, T0), node(params(), 2, T0), node(params(), TO, T0)], T0);
+    let x = bundle(tag_of(TO), 1, 8, T0);
+    let id = *x.bundle_id();
+    give(&mut t.r[0], author, x, T0, &mut TestRng::seeded(3));
+    t.up(9, 1, 2, Way::Alive);
+    t.run(25);
+    t.up(10, 0, 1, Way::Alive);
+    t.run(70);
+    t.down(10);
+    assert_eq!(t.r[0].stores().held[&id].copies, 0);
+    for b in others {
+        let now = t.now;
+        t.r[0].step(Input::OracleBundle { bundle: b.clone() }, now, &mut TestRng::seeded(5));
+    }
+    (t, id)
+}
+
+/// A bundle without a copy is the first a full store drops, whatever its priority and postage,
+/// and it counts as free store in `Hello`.
+#[test]
+fn a_bundle_without_a_copy_is_evicted_before_any_with_copies() {
+    let p = params().with_quotas(50 << 20, 4 * ITEM_SIZE, 100 << 20, 1 << 30);
+    for author in [true, false] {
+        // symbol bundles are the lowest of all otherwise
+        let others: Vec<Bundle> = (10..13u8).map(|s| symbol(s, T0)).collect();
+        let (mut t, id) = holder(p.clone(), author, &others);
+        assert!(t.r[0].holds(&id) && others.iter().all(|b| t.r[0].holds(b.bundle_id())));
+        let more = symbol(13, T0);
+        let now = t.now;
+        let out = t.r[0].step(Input::OracleBundle { bundle: more.clone() }, now, &mut TestRng::seeded(5));
+        assert!(!t.r[0].holds(&id), "author {author}: it goes first");
+        assert!(out.iter().any(|o| matches!(o, Output::Event(RouteEvent::Evicted { bundle_id }) if *bundle_id == id)));
+        assert!(others.iter().chain([&more]).all(|b| t.r[0].holds(b.bundle_id())));
+        // still listed, as a bundle given away was before: nobody brings it back at once
+        t.up(12, 0, 1, Way::Alive);
+        t.run(2);
+        assert_eq!(t.listed(12, &id), vec![true]);
+    }
+}
+
+fn symbol(seed: u8, now: u64) -> Bundle {
+    let p = hp_wire::SymbolPayload { object_id: [seed; 16], symbol_index: 0, symbol: [seed; 320], mac: [seed; 12] };
+    let mut b = Bundle::new(
+        BundleKind::Symbol,
+        BundleFields { priority: 7, hops_left: 31, copies: 1, expiry: (now / MIN) as u32 + 72 * 60, postage_nonce: [0; 8], tags: [[seed; 8]; 5], payload: Payload::Symbol(Box::new(p)) },
+    )
+    .unwrap();
+    b.set_postage_nonce(postage_mint(b.bundle_id(), 4).unwrap());
+    b
+}
+
+/// A full store of bundles without copies still has room, and says so: a peer that reads "no free
+/// store" offers it nothing to carry.
+#[test]
+fn a_store_full_of_bundles_without_copies_announces_room() {
+    let p = params().with_quotas(50 << 20, ITEM_SIZE, 100 << 20, 1 << 30);
+    for author in [true, false] {
+        let (mut t, id) = holder(p.clone(), author, &[]);
+        assert!(t.r[0].holds(&id));
+        t.up(12, 0, 1, Way::Alive);
+        t.run(1);
+        let mut re = Reassembly::default();
+        let free = t.seen.iter().filter(|s| s.1 == 12).find_map(|(_, _, pt)| match Frame::decode(FrameSize::M, pt) {
+            Ok(Frame::Control(body)) => match re.push(RoutePart::decode(&body).unwrap()) {
+                Ok(Some(RouteMsg::Hello(h))) => Some(h.store_free_kib),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_ne!(free, Some(0), "author {author}");
+        assert!(free.is_some());
+    }
+}
+
+/// An own store full of bundles handed over takes a new own bundle, and the oldest of them goes.
+#[test]
+fn an_own_bundle_without_a_copy_makes_room_for_a_new_one() {
+    let p = params().with_quotas(2 * ITEM_SIZE, 200 << 20, 100 << 20, 1 << 30);
+    let (mut t, id) = holder(p, true, &[]);
+    let now = t.now;
+    let new: Vec<Bundle> = (20..23u8).map(|s| stranger(s, now)).collect();
+    for b in &new {
+        t.r[0].step(Input::Own { bundle: b.clone(), ack_secret: None }, now, &mut TestRng::seeded(5));
+    }
+    let held: Vec<bool> = new.iter().map(|b| t.r[0].holds(b.bundle_id())).collect();
+    assert!(!t.r[0].holds(&id));
+    assert_eq!(held, vec![true, true, false], "one with copies is never dropped");
+}
+
+/// The relay store on disk: a relay's bundle without a copy comes back as it was; a hand-over the
+/// peer had not confirmed counts as one whose link ended, as it did. An own bundle is never there
+/// (the outbox has it).
+#[test]
+fn bundles_without_copies_survive_a_restart_as_they_were() {
+    for confirmed in [true, false] {
+        for author in [true, false] {
+            let mut t = Net::new(vec![node(params(), 1, T0), node(params(), 2, T0), node(params(), TO, T0), node(params(), 5, T0)], T0);
+            let x = bundle(tag_of(TO), 1, 8, T0);
+            let id = *x.bundle_id();
+            give(&mut t.r[0], author, x, T0, &mut TestRng::seeded(3));
+            t.up(9, 1, 2, Way::Alive);
+            t.run(25);
+            t.up(10, 0, 1, Way::Alive);
+            t.run(if confirmed { 70 } else { 3 });
+            assert_eq!(t.r[0].stores().held[&id].copies, 0);
+            let puts: Vec<(Option<usize>, Vec<u8>)> = t.r[0]
+                .persist_changes()
+                .into_iter()
+                .filter_map(|c| match c {
+                    PersistChange::Put { mailbox, blob, .. } => Some((mailbox, blob)),
+                    PersistChange::Remove { .. } => None,
+                })
+                .collect();
+            assert!(!t.r[0].persist_pending());
+            assert_eq!(puts.len(), usize::from(!author));
+            let Some((mailbox, blob)) = puts.into_iter().next() else { continue };
+            let now = t.now;
+            let mut r = node(params(), 1, now);
+            r.step(Input::Restore { blob, mailbox }, now, &mut TestRng::seeded(6));
+            assert!(!r.persist_pending(), "nothing to write again");
+            assert_eq!(r.stores().held[&id].copies, u8::from(!confirmed));
+            let mut t = Net::new(vec![r, node(params(), 5, now), node(params(), TO, now)], now);
+            t.up(11, 0, 1, Way::Alive);
+            t.run(5);
+            assert!(t.gave(11).is_empty() && t.listed(11, &id) == vec![true]);
+            t.up(12, 0, 2, Way::Alive);
+            t.run(5);
+            assert_eq!(t.gave(12), vec![(id, Case::D)]);
+        }
+    }
+}
