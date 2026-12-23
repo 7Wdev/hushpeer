@@ -13,5 +13,5 @@ CREATE TABLE own (
   given_ms    INTEGER NOT NULL,     -- when it first went to a stranger
   copies      INTEGER NOT NULL,
   handed_on   INTEGER NOT NULL,     -- 1: its last copies went over
-  place       INTEGER NOT NULL      -- 0 held, 1 for its recipient alone, 2 dropped by a full store
+  place       INTEGER NOT NULL      -- 0 held, 1 for its recipient alone, 2 dropped by a full store, 3 shown only (no stranger had it; the other columns are 0)
 );

@@ -604,8 +604,9 @@ pub mod ctype {
     pub const ADDRESS_KEY_SET: u8 = 0x12;
     pub const STALE_VERSION: u8 = 0x13;
     /// M4 §15.15: a link binding, `kind (1) ‖ value (16)`: kind 0 comes from the end that dialed
-    /// the link (`value = derive_key(ROUTE_LINK_BINDING, link_secret ‖ 0x00)[..16]`), kind 1 from
-    /// the end that accepted it (`… ‖ 0x01`). A control type, never shown.
+    /// the link, kind 1 from the end that accepted it; `value = keyed_hash(derive_key(
+    /// ROUTE_LINK_BINDING, link_secret ‖ kind), account_id ‖ device_id)[..16]` with the sending
+    /// device's ids. A control type, never shown.
     pub const LINK_BINDING: u8 = 0x14;
     /// M5a §4.1: one `sync::SyncOp`, to own other devices only. A control type, never shown.
     pub const SYNC: u8 = 0x15;
@@ -623,6 +624,11 @@ pub mod ctype {
     /// messages that an own device holds, offered to a newly linked own device. Between own
     /// devices only, in the contact's conversation. A control type, never shown.
     pub const HAVE_IDS: u8 = 0x1B;
+    /// M5a §4.6: `pair::PairKeyMsg`, the key by which two own devices prove a link to each other, or
+    /// its confirmation. From one own device to the other, in the own conversation; never a sync
+    /// op, which would reach the third device. A control type, never shown. (`0x1C` is
+    /// `MAILBOX_BACKUP_HELD`, step 6e.)
+    pub const PAIR_KEY: u8 = 0x1D;
     /// Typing indicator; only inside an Ephemeral device message (M3 spec §6.2).
     pub const TYPING: u8 = 0x0A;
     /// Text with a link preview (M3 spec §6.2).
@@ -634,8 +640,8 @@ pub const PREVIEW_URL_MAX: usize = 2048;
 pub const PREVIEW_TITLE_MAX: usize = 200;
 pub const PREVIEW_DESC_MAX: usize = 500;
 
-/// Content object (§9.1). The payload is wiped on drop, because `SYNC`, `MAILBOX_ASK` and
-/// `MAILBOX_BACKUP` payloads carry keys (M5a §7.4), and `Debug` prints only its length.
+/// Content object (§9.1). The payload is wiped on drop, because `SYNC`, `MAILBOX_ASK`,
+/// `MAILBOX_BACKUP` and `PAIR_KEY` payloads carry keys (M5a §7.4), and `Debug` prints only its length.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ContentObject {
     pub ctype: u8,
@@ -747,6 +753,9 @@ pub enum Content {
     MailboxBackupRetag,
     /// M5a §4.5: the message ids an own device offers.
     HaveIds(Vec<[u8; 8]>),
+    /// A valid `pair::PairKeyMsg` (it may hold the key; decode the payload with
+    /// `PairKeyMsg::decode`).
+    PairKey,
 }
 
 fn utf8(b: &[u8], at: usize) -> Result<String> {
@@ -897,6 +906,10 @@ impl Content {
                 Content::MailboxBackupRetag
             }
             ctype::HAVE_IDS => Content::HaveIds(ids(&mut r, HAVE_IDS_MAX as u8)?),
+            ctype::PAIR_KEY => {
+                crate::pair::PairKeyMsg::decode(r.bytes(p.len())?)?;
+                Content::PairKey
+            }
             _ => return Err(WireError::new(ErrorKind::UnknownType, 1)),
         };
         r.finish()?;

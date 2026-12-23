@@ -116,6 +116,9 @@ pub enum Input {
     /// postage is taken only from one of them, and they bypass the per-neighbour token bucket
     /// (ALGORITHMS §6, M2 §10.4). Replaces the set.
     SetBoundLinks(Vec<LinkId>),
+    /// M5a §4.6: those of the bound links that the token bucket stays on, against floods (the links
+    /// proven to be to an own device by its pair key). Replaces the set.
+    SetBucketed(Vec<LinkId>),
     /// M5a §5.4: the bound links with the contact device each is proven to be to, as (link, account,
     /// device): inside an end-to-end session with that device it showed that it holds the link's
     /// secret. A D′ hand-over of an account-tag bundle is recorded for such a device only: a tag in
@@ -216,6 +219,10 @@ pub enum OwnPlace {
     Aside,
     /// A full store dropped it, as it does a relay's: only its ack or its header's end is awaited.
     Dropped,
+    /// Held, and no stranger had it, but a frame that left this device has shown it (a summary,
+    /// say): it is never built again (§5.3, "Built again when nobody has seen it"). Nothing else of
+    /// the row counts, and it is as new otherwise.
+    Shown,
 }
 
 #[derive(Debug)]
@@ -411,6 +418,9 @@ impl Handed {
 /// Rows of the persisted relay store: (id, mailbox owner) → (copies, stored expiry in minutes).
 type PersistedRows = BTreeMap<([u8; 16], Option<[u8; 32]>), (u8, u32)>;
 /// `Router::persisted` and `Router::persisted_own`.
+/// What is kept of an own bundle that was only shown.
+const SHOWN: OwnKept = OwnKept { given_ms: 0, copies: 0, handed_on: false, place: OwnPlace::Shown };
+
 type Persisted = (PersistedRows, BTreeMap<[u8; 16], OwnKept>);
 
 pub struct Router {
@@ -504,6 +514,8 @@ pub struct Router {
     pad: [u8; 16],
     /// M4 §15.15: see `Input::SetBoundLinks`.
     bound: BTreeSet<LinkId>,
+    /// M5a §4.6: the bound links that keep the token bucket (`Input::SetBucketed`).
+    bucketed: BTreeSet<LinkId>,
     /// M5a §5.4: see `Input::SetLinkDevices`.
     link_dev: BTreeMap<LinkId, OwnerDevice>,
     /// M4 §15.15: bundles for this device without postage that arrived on a link not (yet) bound:
@@ -512,6 +524,10 @@ pub struct Router {
     parked: Vec<(LinkId, u64, Bundle)>,
     /// M4 §15.15: bundles without postage handed to the session; a failure drops them.
     unstamped: BTreeSet<[u8; 16]>,
+    /// M5a §5.3: own bundles that nothing which left this device has shown: not handed over by any
+    /// case, not listed in a summary, not named in `GatewayIds`, their commitment in no
+    /// `AckRequest`. What leaves the set is written (`OwnPlace::Shown`) before the frame goes out.
+    unseen: BTreeSet<[u8; 16]>,
 }
 
 /// A number of things allowed at once, refilled over an hour.
@@ -630,10 +646,29 @@ impl Router {
             waited: BTreeMap::new(),
             pad: [0; 16],
             bound: BTreeSet::new(),
+            bucketed: BTreeSet::new(),
             link_dev: BTreeMap::new(),
             parked: Vec::new(),
             unstamped: BTreeSet::new(),
+            unseen: BTreeSet::new(),
         }
+    }
+
+    /// M5a §5.3: the own bundles that nobody can have seen, those with postage, the oldest first.
+    pub fn unseen_own(&self) -> Vec<[u8; 16]> {
+        let mut v: Vec<(u64, [u8; 16])> = self.unseen.iter().filter(|id| !self.direct.contains_key(*id)).filter_map(|id| self.stores.held.get(id).filter(|h| h.store == StoreKind::Own).map(|h| (h.arrival_seq, *id))).collect();
+        v.sort_unstable();
+        v.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// M5a §5.3: takes an own bundle back, to be built again with the tags of the day. Only one that
+    /// nobody can have seen; `false`, and nothing changes, for any other.
+    pub fn take_back(&mut self, id: &[u8; 16]) -> bool {
+        if self.direct.contains_key(id) || !self.stores.held.get(id).is_some_and(|h| h.store == StoreKind::Own) || !self.unseen.remove(id) {
+            return false;
+        }
+        self.stores.remove(id);
+        true
     }
 
     /// M4 §15.15: whether `id` is an own bundle still without postage.
@@ -659,6 +694,11 @@ impl Router {
     /// M4 §15.15: whether `link` counts as bound (`Input::SetBoundLinks`).
     pub fn is_bound(&self, link: LinkId) -> bool {
         self.bound.contains(&link)
+    }
+
+    /// Whether `link` bypasses the token bucket: a bound link that isn't `bucketed`.
+    fn no_bucket(&self, link: LinkId) -> bool {
+        self.bound.contains(&link) && !self.bucketed.contains(&link)
     }
 
     pub fn params(&self) -> &RouteParams {
@@ -1169,7 +1209,13 @@ impl Router {
         let held = self.stores.held.iter().filter(|(_, h)| h.store == StoreKind::Own).map(|(id, h)| (id, h, OwnPlace::Held));
         let aside = self.stores.aside.iter().map(|(id, h)| (id, h, OwnPlace::Aside));
         let mut own: BTreeMap<[u8; 16], OwnKept> =
-            held.chain(aside).filter_map(|(id, h, place)| h.given_ms.map(|given_ms| (*id, OwnKept { given_ms, copies: left(open, id, h), handed_on: h.handed_on, place }))).collect();
+            held.chain(aside)
+                .filter_map(|(id, h, place)| match h.given_ms {
+                    Some(given_ms) => Some((*id, OwnKept { given_ms, copies: left(open, id, h), handed_on: h.handed_on, place })),
+                    // one without postage is for its one link alone and is built again at a start anyway
+                    None => (!self.unseen.contains(id) && !self.direct.contains_key(id)).then_some((*id, SHOWN)),
+                })
+                .collect();
         own.extend(self.stores.dropped.iter().map(|(id, (_, given_ms, _))| (*id, OwnKept { given_ms: *given_ms, copies: 0, handed_on: true, place: OwnPlace::Dropped })));
         own
     }
@@ -1582,6 +1628,7 @@ impl Router {
                 self.drop_link(link, now_ms);
                 self.plan_needed.remove(&link);
                 self.bound.remove(&link);
+                self.bucketed.remove(&link);
                 self.link_dev.remove(&link);
                 self.parked.retain(|(l, _, _)| *l != link);
                 // M4 deferred delete: the contact ended before a newer summary confirmed them
@@ -1649,6 +1696,7 @@ impl Router {
                     }
                 }
             }
+            Input::SetBucketed(links) => self.bucketed = links.into_iter().collect(),
             Input::SetBoundLinks(links) => {
                 self.bound = links.into_iter().collect();
                 let (go, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parked).into_iter().partition(|(l, _, _)| self.bound.contains(l));
@@ -1856,6 +1904,7 @@ impl Router {
             }
             out.push(Output::Event(RouteEvent::Purged { bundle_id: id }));
         }
+        self.unseen.retain(|id| self.stores.held.contains_key(id));
         let ended: Vec<[u8; 16]> = self.stores.aside.iter().filter(|(_, h)| h.stored_expiry_min <= now_min).map(|(id, _)| *id).collect();
         for id in ended {
             self.stores.aside.remove(&id);
@@ -2100,6 +2149,10 @@ impl Router {
             ids.extend((0..pad as u64).map(|i| (0, [0xFF - i as u8; 16])));
             bloom_build(&k.salt, ids.iter().map(|(_, id)| &id[..]))
         };
+        // M5a §5.3: what it lists is shown now, and isn't built again
+        for (_, id) in &ids {
+            self.unseen.remove(id);
+        }
         let want = self.stores.held.iter().any(|(id, h)| h.copies == 1 && self.mine_held(id, h).is_none());
         if let Some(k) = self.links.get_mut(&link) {
             k.last_reeval = now_ms;
@@ -2455,6 +2508,12 @@ impl Router {
         // in no order that says which were known
         known.sort_unstable();
         if !known.is_empty() {
+            // M5a §5.3: only what is really named counts as shown, not what the draw left out
+            if !self.unseen.is_empty() {
+                for id in known.iter().flat_map(|c| self.stores.ids_with_commit(c)).collect::<Vec<_>>() {
+                    self.unseen.remove(&id);
+                }
+            }
             out.push(Output::Event(RouteEvent::AckRequests { n: known.len() }));
             self.queue_msg(link, RouteMsg::AckRequest(known));
         }
@@ -2561,7 +2620,10 @@ impl Router {
         }
         if let Some(k) = kept {
             self.persisted_own.insert(id, k);
+        } else {
+            self.unseen.insert(id);
         }
+        let kept = kept.filter(|k| k.place != OwnPlace::Shown);
         // written with a clock that was ahead: from now, as a relay's copy (`restore`), and it is
         // written again, so that the next start does not begin it anew
         let kept = kept.map(|k| OwnKept { given_ms: k.given_ms.min(now_ms), ..k });
@@ -2807,7 +2869,7 @@ impl Router {
         // M4 §15.15: a link authenticated as a contact's device bypasses the bucket (ALGORITHMS §6)
         let bound = link.is_some_and(|l| self.bound.contains(&l));
         if let Some(l) = link
-            && !bound
+            && !self.no_bucket(l)
             && !self.take_token(l, now_ms)
         {
             // M4 §7.1: name it to the sender, so it re-offers exactly this one
@@ -3236,6 +3298,9 @@ impl Router {
         // F1: list the planned case-G bundles before they go
         let gs: Vec<[u8; 16]> = own.iter().chain(oth.iter()).filter(|x| x.2 == Case::G).map(|x| x.1).filter(|id| !self.links.get(&link).is_some_and(|k| k.announced.contains(id))).collect();
         for chunk in gs.chunks(hp_wire::consts::GATEWAY_IDS_MAX as usize) {
+            for id in chunk {
+                self.unseen.remove(id);
+            }
             if let Some(k) = self.links.get_mut(&link) {
                 k.announced.extend(chunk.iter().copied());
             }
@@ -3311,7 +3376,7 @@ impl Router {
             // lost when the link ended first: after every rotation of the LAN identity, and with
             // L, which hands every copy over, for good. Two tokens when two bundles wait, since
             // an M frame carries both. A bound link's receiver takes no tokens (M4 §15.15).
-            if self.p.m5_pull_paced && !self.bound.contains(&link) {
+            if self.p.m5_pull_paced && !self.no_bucket(link) {
                 let waiting = self.links.get(&link).map_or(0, |k| k.d_queue.len() + k.own_q.len() + k.oth_q.len());
                 let need = if half.is_none() && frame == FrameSize::M && waiting >= 2 { 2000 } else { 1000 };
                 if self.peer_tokens(link, now_ms) < need {
@@ -3355,6 +3420,7 @@ impl Router {
             }
             let need_announce = self.stores.held.get(&id).is_some_and(|h| self.decide(&id, h, link, d_only) == Some(Case::G)) && !self.links.get(&link).is_some_and(|k| k.announced.contains(&id));
             if need_announce {
+                self.unseen.remove(&id);
                 if let Some(a) = half.take() {
                     sent += push_bundles(out, link, frame, a, None);
                 }
@@ -3378,7 +3444,7 @@ impl Router {
                 }
                 // every bundle takes one of the peer's tokens, but on a bound link
                 self.peer_tokens(link, now_ms);
-                if !self.bound.contains(&link)
+                if !self.no_bucket(link)
                     && let Some(k) = self.links.get_mut(&link)
                 {
                     k.peer_tokens_milli = k.peer_tokens_milli.saturating_sub(1000);
@@ -3408,6 +3474,7 @@ impl Router {
         let _ = now_ms;
         let h = self.stores.kept(id)?;
         let case = self.decide(id, h, link, d_only)?;
+        self.unseen.remove(id);
         if !matches!(case, Case::D | Case::Dm | Case::Dp) {
             self.first_given(id);
         }
