@@ -1013,20 +1013,36 @@ fn late_stamps_do_not_slow_the_next_contact_request() {
     let request = |s: &Store| -> (i64, i64) { s.conn().query_row("SELECT COUNT(*), COUNT(bundle) FROM outbox WHERE kind = 2 AND out_id > ?1", [last], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
     let queued = b.until_store(120, |s| (request(s).0 > 0).then(|| stamped(s))).expect("B's request to C is queued");
     let t_req = Instant::now();
-    let built = b.until_store(600, |s| (request(s).0 == request(s).1).then(|| stamped(s))).expect("B's request to C is minted");
+    // how many late stamps the store had each time a fragment was still missing. (Not when the last
+    // one is seen: that look comes 50 to 150 ms after it, and by then the late stamps go on as they
+    // should, one in 20 ms on a PC.) Both numbers are read in one transaction
+    let mut looks = Vec::new();
+    b.until_store(600, |s| {
+        s.conn().execute_batch("BEGIN").unwrap();
+        let (all, built) = request(s);
+        let late = stamped(s);
+        s.conn().execute_batch("COMMIT").unwrap();
+        if built < all {
+            looks.push(late);
+        }
+        (built == all).then_some(())
+    })
+    .expect("B's request to C is minted");
+    let built = looks.last().copied().unwrap_or(queued);
     let mint = secs(t_req.elapsed());
     b.conv_named(600, "C");
     c.conv_named(120, "B");
     eprintln!(
-        "[ls] first contact {first:.1} s; second {:.1} s; its request's postage {mint:.1} s; {} pieces sent before, stamped late: {before} when C's link was opened, {queued} when the request was queued, {built} when it was minted",
+        "[ls] first contact {first:.1} s; second {:.1} s; its request's postage {mint:.1} s; {} pieces sent before, stamped late: {before} when C's link was opened, {queued} when the request was queued, {built} at the last of {} looks before it was minted",
         secs(t.elapsed()),
-        sent.len()
+        sent.len(),
+        looks.len()
     );
     drop((r, a, c));
     assert!(queued < sent.len(), "inconclusive: every late stamp was done before the request was queued");
-    // at most two that began before: one minted but not in the store yet when the request was seen
-    // queued, and one begun between the request's own proof and its fragments' (without the wait: 21
-    // and 41 here)
+    assert!(looks.len() > 1, "inconclusive: the request was minted between two looks");
+    // at most two that began before: minted, but not in the store yet when the request was seen
+    // queued (without the wait: 21 and 41 here)
     assert!(built <= queued + 2, "{} late stamps of pieces A already has were minted while the request to C waited for its postage", built - queued);
 }
 
