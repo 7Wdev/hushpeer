@@ -759,11 +759,22 @@ fn the_numbers_and_what_is_owed_hold_over_a_restart() {
         disk.restart(&mut a);
     }
     assert_eq!(is(&a, old), None);
-    // the contact goes: so does the number
-    a.dev.block(peer);
-    assert_eq!(a.dev.highest_number(&peer, &peer_dev), 0);
+    // the contact goes, and its numbers with it, but not that of the device that a join under way
+    // has its session with
+    let join = a.dev.sessions.iter().find(|s| s.id == used).unwrap().setup_id;
+    let number = a.dev.highest_number(&peer, &peer_dev);
+    a.dev.set_highest_number(&peer, &[9; 16], 7);
+    a.dev.forget_account(&peer, Some(&join));
+    assert_eq!((a.dev.highest_number(&peer, &peer_dev), a.dev.highest_number(&peer, &[9; 16])), (number, 0));
     disk.commit(&mut a, T0 + 5 * DAY);
+    assert_eq!(rows(&disk), vec![(number as i64, 0)]);
+    a.dev.forget_account(&peer, None);
+    assert_eq!(a.dev.highest_number(&peer, &peer_dev), 0);
+    disk.commit(&mut a, T0 + 5 * DAY + 1);
     assert_eq!(rows(&disk), vec![]);
+    a.dev.set_highest_number(&peer, &peer_dev, 7);
+    a.dev.block(peer);
+    assert_eq!(a.dev.highest_number(&peer, &peer_dev), 0, "with a block too");
 }
 
 /// `F` holds a valid `Setup` or the setup is refused, with nothing kept; and a `Setup` in any later
