@@ -13,6 +13,8 @@ mod flow;
 mod forward;
 mod gpu_gate;
 mod late;
+pub mod devlink;
+pub mod linkhistory;
 pub mod outbound;
 pub mod power;
 pub mod preview;

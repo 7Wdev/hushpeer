@@ -81,7 +81,17 @@ fn h16(b: &[u8]) -> [u8; 16] {
 }
 
 /// The session row's fields that change with the session.
-type SessionRow = ([u8; 16], [u8; 16], [u8; 32], [u8; 16], i64, Vec<u8>, u64);
+type SessionRow = ([u8; 16], [u8; 16], [u8; 32], [u8; 16], i64, Vec<u8>, u64, Option<u32>);
+
+/// The fingerprint of a session's row: its state and the days counted on it (M1b §3.7 rule 2).
+fn session_mark(enc: &[u8], quiet: Option<u32>) -> [u8; 32] {
+    let mut b = zeroize::Zeroizing::new(Vec::with_capacity(enc.len() + 5));
+    b.extend_from_slice(enc);
+    if let Some(d) = quiet {
+        b.extend_from_slice(&d.to_be_bytes());
+    }
+    hash(&b)
+}
 /// A pending pointer row: content id, sealed pointer, length, count, conversation, sender account, sender device.
 type PointerRow = ([u8; 16], Vec<u8>, u32, u16, [u8; 32], [u8; 32], [u8; 16]);
 
@@ -118,11 +128,12 @@ pub fn commit_rows(
     let mut sess_now = std::collections::HashMap::new();
     for s in &dev.sessions {
         let enc = zeroize::Zeroizing::new(crate::state::encode(s));
-        let h = hash(&enc);
+        let quiet = dev.quiet.get(&s.id).copied();
+        let h = session_mark(&enc, quiet);
         sess_now.insert(s.id, h);
         if dev.committed.sessions.get(&s.id) != Some(&h) {
             let sealed = sealer.seal(rng, "session", "state_sealed", &s.id, &enc)?;
-            sess_put.push((s.id, s.setup_id, s.peer_account, s.peer_device, s.status as i64, sealed, s.last_recv_ms));
+            sess_put.push((s.id, s.setup_id, s.peer_account, s.peer_device, s.status as i64, sealed, s.last_recv_ms, quiet));
         }
     }
     let sess_del: Vec<[u8; 16]> = dev.committed.sessions.keys().filter(|k| !sess_now.contains_key(*k)).copied().collect();
@@ -154,14 +165,20 @@ pub fn commit_rows(
     }
     let hold_now: std::collections::BTreeSet<[u8; 16]> = dev.held_setups.iter().map(|h| h.setup_id).collect();
     let committed = &dev.committed;
+    let quiet_day = dev.quiet_day_ms;
     let (fragments, chunks, pointers, seen_setup) = (&dev.fragments, &dev.chunks, &dev.pointers, &dev.seen_setup);
     store.transaction(|tx, _| {
         tx.execute("INSERT OR REPLACE INTO engine_state (id, blob_sealed, saved_ms) VALUES (1, ?1, ?2)", params![sealed_rest, now_ms as i64])?;
-        for (id, setup, pa, pd, st, sealed, lr) in &sess_put {
+        for (id, setup, pa, pd, st, sealed, lr, quiet) in &sess_put {
             tx.execute(
-                "INSERT OR REPLACE INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, last_recv_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5, 2, ?6, ?7, ?8)",
-                params![&id[..], &setup[..], &pa[..], &pd[..], st, sealed, *lr as i64, now_ms as i64],
+                "INSERT OR REPLACE INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, last_recv_ms, updated_ms, quiet_days) VALUES (?1, ?2, ?3, ?4, ?5, 2, ?6, ?7, ?8, ?9)",
+                params![&id[..], &setup[..], &pa[..], &pd[..], st, sealed, *lr as i64, now_ms as i64, quiet.map(i64::from)],
             )?;
+        }
+        if let Some(day) = quiet_day
+            && committed.quiet_day_ms != quiet_day
+        {
+            tx.execute("INSERT OR REPLACE INTO session_day (id, last_ms) VALUES (1, ?1)", [day as i64])?;
         }
         for id in &sess_del {
             tx.execute("DELETE FROM session WHERE session_id = ?1", params![&id[..]])?;
@@ -276,6 +293,7 @@ pub fn commit_rows(
     stats.sessions_deleted = sess_del.len();
     stats.items_written = ptr_put.len();
     dev.committed.sessions = sess_now;
+    dev.committed.quiet_day_ms = quiet_day;
     dev.committed.held = held_now.keys().copied().collect();
     dev.committed.fragments = frag_now;
     dev.committed.chunks = chunk_now;
@@ -322,16 +340,27 @@ pub fn release(store: &mut Store) -> Result<Vec<[u8; ENVELOPE_LEN]>, StoreError>
 fn load_rows(store: &Store, d: &mut Device) -> Result<(), StoreError> {
     let sealer = store.sealer();
     {
-        let mut st = store.conn().prepare("SELECT session_id, state_sealed FROM session ORDER BY session_id")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut st = store.conn().prepare("SELECT session_id, state_sealed, quiet_days FROM session ORDER BY session_id")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Option<i64>>(2)?)))?;
         for row in rows {
-            let (id, sealed) = row?;
+            let (id, sealed, quiet) = row?;
             let id: [u8; 16] = arr(&id, "session_id")?;
+            let quiet = quiet.map(u32::try_from).transpose().map_err(|_| StoreError::Corrupt("session quiet_days"))?;
             let enc = sealer.open("session", "state_sealed", &id, &sealed)?;
             let s = crate::state::decode(enc.expose_secret()).map_err(|_| StoreError::Corrupt("session state"))?;
-            d.committed.sessions.insert(id, hash(enc.expose_secret()));
+            d.committed.sessions.insert(id, session_mark(enc.expose_secret(), quiet));
+            if let Some(q) = quiet {
+                d.quiet.insert(id, q);
+            }
             d.sessions.push(s);
         }
+        // M1b §3.7 rule 2: days go on counting after a restart
+        d.quiet_day_ms = match store.conn().query_row("SELECT last_ms FROM session_day WHERE id = 1", [], |r| r.get::<_, i64>(0)) {
+            Ok(t) => Some(t as u64),
+            Err(hp_store::sql::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+        d.committed.quiet_day_ms = d.quiet_day_ms;
     }
     {
         let mut st = store.conn().prepare("SELECT hash, envelope, arrived_ms, tag FROM held_envelope ORDER BY arrived_ms, rowid")?;

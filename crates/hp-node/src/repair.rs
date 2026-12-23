@@ -165,7 +165,7 @@ impl AksSends {
             let mut evs = Vec::new();
             if names > lag.manifest_version {
                 let Ok(Some((_, bytes))) = account::load_manifest(store, &account.account_id) else { continue };
-                let Ok(m) = dev.send_record_to(d, &ContentObject { ctype: ctype::MANIFEST, sent_ms: now, parents: Vec::new(), payload: bytes }, now, rng) else { continue };
+                let Ok(m) = dev.send_identity_to(&account.account_id, d, &ContentObject { ctype: ctype::MANIFEST, sent_ms: now, parents: Vec::new(), payload: bytes }, now, rng) else { continue };
                 evs = m;
             }
             let Some(update) = Repair::send(dev, d, &op, now, rng) else { continue };
@@ -368,9 +368,10 @@ impl Repair {
         self.links.get(d).and_then(|l| l.values().min().copied())
     }
 
-    /// The live link to `d` a list goes on: the newest (two links to one device are crossing
-    /// dials, and the older is the one retired).
-    fn list_link(&self, d: &Dev) -> Option<u64> {
+    /// The live link to `d` a list goes on, and what was read with receipts off (§4.1): the newest
+    /// (two links to one device are crossing dials, and the older is the one retired). Only a link
+    /// whose node is known as that device's by its signed presence ([`Self::own_node`]).
+    pub fn list_link(&self, d: &Dev) -> Option<u64> {
         self.links.get(d).and_then(|l| l.iter().max_by_key(|(id, at)| (**at, **id)).map(|(id, _)| *id))
     }
 

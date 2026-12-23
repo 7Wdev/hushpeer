@@ -25,6 +25,7 @@ pub mod aks;
 pub mod aks_lag;
 pub mod backup;
 pub mod beacon;
+pub mod devhistory;
 pub mod devlink;
 pub mod devstate;
 pub mod due;

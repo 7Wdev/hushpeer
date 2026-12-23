@@ -11,11 +11,12 @@ use common::*;
 use hp_crypto::test_rng::TestRng;
 use hp_identity::account;
 use hp_identity::mailbox_store::{self, AnswerOutcome, AskOutcome, ChoiceMemory};
-use hp_identity::syncrepair::SyncHashKey;
-use hp_identity::syncstore::{self, OwnDevices};
+use hp_identity::syncrepair::{RepairMemory, SyncHashKey};
+use hp_identity::syncstore::{self, Effect, OwnDevices};
 use hp_store::{BucketKind, PutPolicy};
 use hp_wire::consts::{MAILBOXES_MAX, MAILBOX_QUOTA_PER_OWNER};
-use hp_wire::sync::{MailboxAnswer, MailboxAsk, MailboxRelease};
+use hp_wire::sync::{MailboxAnswer, MailboxAsk, MailboxRelease, OpId, SyncBody, SyncOp};
+use hp_wire::devrecord::MailboxDuty;
 use hp_wire::SecretKey32;
 
 const HOUR: u64 = 3_600_000;
@@ -337,6 +338,45 @@ fn m5_a_blocked_owners_duty_ends_and_its_bucket_is_deleted() {
     m.n.store.relay().check_invariant().unwrap();
     // a later ask from c is not answered
     assert_eq!(on_ask(&mut m, &c, &ask(2, 1, 1), T0 + 2 * HOUR, u64::MAX, T0 + 2 * HOUR), AskOutcome::Ignored);
+}
+
+/// The same (§5.6) for a removed contact (an op of an own device) and for every other way a block
+/// gets here: the lists of a version 1 and a version 2 backup. The duty ends in the commit, the
+/// bucket is deleted, and another owner keeps both.
+#[test]
+fn m5_a_removal_and_a_restored_block_end_the_duty_and_delete_the_bucket() {
+    let mut m = me("mbs-m5-rest", 171);
+    let (c, d, e) = (acc(0xC2), acc(0xD2), acc(0xE2));
+    add_contacts(&mut m, &[c, d, e]);
+    let other = [0x5E; 16];
+    m.own.current.push(other);
+    for (i, x) in [c, d, e].iter().enumerate() {
+        assert_eq!(on_ask(&mut m, x, &ask(i as u8, i as u8 + 1, MAILBOX_QUOTA_PER_OWNER), T0, u64::MAX, T0), accept(i as u8));
+        put_item(&mut m, x, i as u8 + 1, 500, T0, T0 + 30 * DAY);
+    }
+    let left = |m: &mut Me| -> (Vec<Acc>, usize) {
+        m.n.store.relay().check_invariant().unwrap();
+        (mailbox_store::duties(&m.n.store).unwrap().iter().map(|x| x.owner).collect(), m.n.store.relay().items(BucketKind::Mailbox).unwrap().len())
+    };
+    let hear = |m: &mut Me, n: u64, body: SyncBody| {
+        let op = SyncOp { id: OpId { counter: n, device_id: other }, body };
+        syncstore::receive(&mut m.n.store, &m.hk, &m.own, &mut RepairMemory::default(), other, &op.encode().unwrap(), None, T0 + HOUR, &mut m.n.rng).unwrap()
+    };
+    let a = hear(&mut m, 90, SyncBody::ContactRemoved { account_id: c });
+    assert_eq!(a.effects, vec![Effect::ContactRemoved(c)]);
+    assert!(a.mailbox.duties_changed);
+    assert_eq!(left(&mut m), (vec![d, e], 2), "the removed contact's");
+    // an own device that had not heard of the removal still made a duty op
+    let late = MailboxDuty { owner: c, key: key(1), slot: 0, accepted_ms: T0, last_owner_seen_ms: T0 + HOUR, state: 1 };
+    assert!(!hear(&mut m, 91, SyncBody::MailboxDuty(late)).mailbox.duties_changed);
+    assert_eq!(left(&mut m), (vec![d, e], 2), "a removed contact is not served again");
+    let b = hp_identity::backup::Backup { blocked: vec![d], own_aks: vec![], contacts: vec![] };
+    hp_identity::backup::restore_blocklist(&mut m.n.store, &b, T0 + 2 * HOUR).unwrap();
+    assert_eq!(left(&mut m), (vec![e], 1), "blocked by a restored list");
+    // a contact again: served again
+    add_contacts(&mut m, &[c]);
+    assert_eq!(on_ask(&mut m, &c, &ask(0, 1, MAILBOX_QUOTA_PER_OWNER), T0 + 3 * HOUR, u64::MAX, T0 + 3 * HOUR), accept(0));
+    assert_eq!(left(&mut m).0, vec![c, e]);
 }
 
 // ======================================================================================= owner side

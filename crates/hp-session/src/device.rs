@@ -8,7 +8,7 @@ use hp_crypto::labels::{SESSION_CONTENT, SESSION_CONTENT_ID, SESSION_OBJECT_ID};
 use hp_crypto::{aead_open, aead_seal, derive_key, hash, SecretBytes, XWingPublicKey, XWingSecretKey, XwhPublicKey, XwhSecretKey};
 use hp_wire::consts::{
     BUNDLE_MAX_LIFETIME, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, HELD_ENVELOPES_MAX, HINT_WINDOW, HISTORY_RESUME, REQUEST_BODY_LEN,
-    SETUP_HOLD_MAX, SETUP_HOLD_PER_SENDER, SETUP_RESEND,
+    SESSION_RETIRE_AFTER, SETUP_HOLD_MAX, SETUP_HOLD_PER_SENDER, SETUP_RESEND, SKIPPED_KEY_LIFETIME,
 };
 use hp_wire::session::{ctype, Content, ContentChunk, ContentObject, DeviceMessage, DmBody, Envelope, Fragment, SetupMode};
 use hp_wire::{ContactRequest, InviteKind, SecretKey32};
@@ -19,6 +19,9 @@ use crate::error::{SessionError, Trace};
 use crate::graph::{message_id, Graph, Node};
 use crate::session::{hint, Session, Status};
 use crate::setup::{self, SetupKeysB, SetupTo};
+
+/// One day, in ms: at most one a day is counted on a quiet session (M1b §3.7 rule 2).
+const DAY_MS: u64 = 86_400_000;
 
 /// A device known to this one (the M1 harness's verified contact list, C8; in the product, from
 /// verified manifests and prekey records).
@@ -87,6 +90,10 @@ pub enum Event {
     /// object's, so the node can order two objects for one key that arrive out of order (step 6d).
     /// Not a transcript record.
     Control { account: [u8; 32], device: [u8; 16], ctype: u8, sent_ms: u64, payload: ControlPayload },
+    /// M5a §4.1: messages `ids` of contact `conv`'s conversation were read on own device `device`
+    /// (the session's own peer device) at `at_ms`, told to own devices only. Never in the graph.
+    /// Not a transcript record.
+    OwnRead { device: [u8; 16], conv: [u8; 32], at_ms: u64, ids: Vec<[u8; 8]> },
     /// M5a §4.5 rule A: a `HAVE_IDS` or `GAP_REQUEST` from own device `device` (the session's
     /// own peer device) about contact `conv`'s conversation. Never in the graph. Not a transcript
     /// record.
@@ -228,6 +235,12 @@ pub struct Device {
     pub(crate) held_setups: Vec<HeldSetup>,
     /// The account of the bound link the envelope being delivered came on (`deliver_from`).
     pub(crate) via: Option<[u8; 32]>,
+    /// M1b §3.7 rule 2: the sessions whose peer device sent its newest message in another session,
+    /// with the days counted since ([`Device::count_quiet_day`]). A session leaves it when a
+    /// message comes in it. Stored in the session's row (`quiet_days`), not in the blob.
+    pub(crate) quiet: BTreeMap<[u8; 16], u32>,
+    /// The tick that last counted a day on `quiet` (`session_day`, one row).
+    pub(crate) quiet_day_ms: Option<u64>,
     pub(crate) hints: HashMap<[u8; 8], [u8; 16]>,
     pub(crate) held: Vec<(u64, [u8; ENVELOPE_LEN], u64)>,
     pub(crate) fragments: BTreeMap<[u8; 8], FragState>,
@@ -265,6 +278,7 @@ pub struct Device {
 #[cfg_attr(not(feature = "store"), allow(dead_code))]
 pub(crate) struct Committed {
     pub(crate) sessions: HashMap<[u8; 16], [u8; 32]>,
+    pub(crate) quiet_day_ms: Option<u64>,
     pub(crate) held: BTreeSet<[u8; 16]>,
     pub(crate) fragments: HashMap<[u8; 8], [u8; 32]>,
     pub(crate) chunks: HashMap<[u8; 16], [u8; 32]>,
@@ -397,6 +411,8 @@ impl Device {
             seen_setup: BTreeSet::new(),
             held_setups: Vec::new(),
             via: None,
+            quiet: BTreeMap::new(),
+            quiet_day_ms: None,
             hints: HashMap::new(),
             held: Vec::new(),
             fragments: BTreeMap::new(),
@@ -444,6 +460,8 @@ impl Device {
     }
 
     pub fn tick(&mut self, now_ms: u64) {
+        self.count_quiet_day(now_ms);
+        self.retire_quiet_sessions();
         self.prune_setups();
         let life = hp_wire::consts::SKIPPED_KEY_LIFETIME.as_millis() as u64;
         let alive = |t: u64, limit: u64| now_ms.saturating_sub(t) <= limit;
@@ -453,7 +471,9 @@ impl Device {
             s.spqr.skipped.retain(|_, (_, t)| alive(*t, life));
             let (re, se) = (s.spqr.receiving_epoch, s.spqr.sending_epoch);
             for (e, c) in s.spqr.chains.iter_mut() {
-                if *e != re
+                // only an unsealed chain (§5.9), one of an epoch before the receiving one. A
+                // later one has no message yet, and the peer's next one may need it
+                if *e < re
                     && *e != se
                     && let Some(r) = &c.recv
                     && !alive(r.last_used_ms, life)
@@ -475,6 +495,69 @@ impl Device {
         self.fragments.retain(|_, f| alive(f.arrived_ms, held_life));
         self.chunks.retain(|_, c| alive(c.arrived_ms, held_life));
         self.expire_held_setups(now_ms);
+    }
+
+    /// A message was decrypted in session `sid` (M1b §3.7 rule 2): its peer device uses it, so no
+    /// day counts on it any more, and from now on days count on the device's other sessions.
+    fn heard_in(&mut self, sid: &[u8; 16]) {
+        self.quiet.remove(sid);
+        let Some(s) = self.sessions.iter().find(|s| &s.id == sid) else { return };
+        let (acc, dev) = (s.peer_account, s.peer_device);
+        for o in self.sessions.iter().filter(|o| &o.id != sid && o.peer_account == acc && o.peer_device == dev) {
+            self.quiet.entry(o.id).or_insert(0);
+        }
+    }
+
+    /// Counts a day on every quiet session, at most one a day, as the forwarding windows of M5a
+    /// §4.5 do: at the first tick a day after the one that last counted; a clock read earlier than
+    /// that tick moves it back and counts nothing. So a clock that jumps ahead counts one day, and
+    /// a device that was off counts one when it starts.
+    fn count_quiet_day(&mut self, now_ms: u64) {
+        match self.quiet_day_ms {
+            Some(last) if now_ms >= last && now_ms - last < DAY_MS => return,
+            Some(last) if now_ms >= last => {
+                for d in self.quiet.values_mut() {
+                    *d = d.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+        self.quiet_day_ms = Some(now_ms);
+    }
+
+    /// M1b §3.7 rule 2: a session is retired once more than `SESSION_RETIRE_AFTER` in days was
+    /// counted on it, and deleted after `SKIPPED_KEY_LIFETIME` in days (more than, since the first
+    /// day counted may have been a part of one). Never the session this device sends in to that
+    /// peer device, and so never the only one: `quiet` holds a session only while the peer's
+    /// newest message came in another one, which is then in use on both ends.
+    ///
+    /// A quiet session with a *lower* id than the one in use is retired but not deleted: the peer
+    /// may have heard us in both, and then sends in the lower one for good (C5). It goes when the
+    /// peer uses it, as the third session (rule 3), or with the device.
+    fn retire_quiet_sessions(&mut self) {
+        if self.quiet.is_empty() {
+            return;
+        }
+        let days = |d: core::time::Duration| (d.as_millis() as u64 / DAY_MS) as u32;
+        let (retire, delete) = (days(SESSION_RETIRE_AFTER), days(SKIPPED_KEY_LIFETIME));
+        let sessions = &self.sessions;
+        self.quiet.retain(|id, _| sessions.iter().any(|s| &s.id == id));
+        for (id, d) in self.quiet.clone() {
+            if d <= retire {
+                continue;
+            }
+            let Some(i) = self.sessions.iter().position(|s| s.id == id) else { continue };
+            let Some(used) = self.active_session(&self.sessions[i].peer_account, &self.sessions[i].peer_device) else { continue };
+            if used == id {
+                continue;
+            }
+            self.sessions[i].status = Status::Retired;
+            if d > delete && id > used {
+                self.sessions.remove(i);
+                self.quiet.remove(&id);
+                self.hints.retain(|_, v| *v != id);
+            }
+        }
     }
 
     /// Drops the held setups older than `HISTORY_RESUME` (M5a §2.5).
@@ -537,9 +620,44 @@ impl Device {
         self.known.retain(|k| !(&k.account == account && &k.device_id == device));
     }
 
+    /// A contact that was removed (M1a §6.9, M5a §4.2): every session with `account` goes but the
+    /// one whose setup is `keep` (a join under way by a new invite of it), and so do its pending
+    /// pointers, every held setup of it ([`Self::forget_held_setups`]) and its place in `known`,
+    /// where the caller puts the inviter of such a join back from the store.
+    pub fn forget_account(&mut self, account: &[u8; 32], keep: Option<&[u8; 16]>) {
+        let gone: Vec<[u8; 16]> = self.sessions.iter().filter(|s| &s.peer_account == account && Some(&s.setup_id) != keep).map(|s| s.id).collect();
+        self.sessions.retain(|s| !gone.contains(&s.id));
+        self.hints.retain(|_, v| !gone.contains(v));
+        for id in &gone {
+            self.setups.remove(id);
+        }
+        self.pointers.retain(|_, p| &p.sender_account != account);
+        self.forget_held_setups(account);
+        self.known.retain(|k| &k.account != account);
+    }
+
+    /// Drops every held setup of `account` (M5a §2.5), for a contact that was removed. By account,
+    /// since a held setup's device has no session here by which to find it. Their fragments leave
+    /// `seen_envelope`, as for any setup that did not open; `seen_setup` keeps every one that did.
+    pub fn forget_held_setups(&mut self, account: &[u8; 32]) {
+        self.drop_held_setups(|h| &h.account == account);
+    }
+
     /// The session id this device would send in to a peer device (tests of §3.7, C5).
     pub fn active_session(&self, account: &[u8; 32], device: &[u8; 16]) -> Option<[u8; 16]> {
         self.active(account, device).map(|i| self.sessions[i].id)
+    }
+
+    /// Whether the session this device would send in to a peer device is established: nothing of its
+    /// setup goes out again with a message.
+    pub fn session_established(&self, account: &[u8; 32], device: &[u8; 16]) -> bool {
+        self.active(account, device).is_some_and(|i| self.sessions[i].status == Status::Established)
+    }
+
+    /// The days counted on a session since its peer device sent its newest message in another one
+    /// (M1b §3.7 rule 2); `None` while it did not. For tests and tools.
+    pub fn quiet_days(&self, sid: &[u8; 16]) -> Option<u32> {
+        self.quiet.get(sid).copied()
     }
 
     /// Rebuilds the hint index of every session (after loading).
@@ -654,6 +772,21 @@ impl Device {
         self.graphs.entry(conv).or_default().add(id, node);
     }
 
+    /// The stored content object of message `id` was replaced (its text was edited, or is gone and
+    /// a marker stands in for it): the graph takes it as `store::load` would at the next start, so
+    /// no text stays in memory longer than in the store. Records no row change. Only an object with
+    /// the same `sent_ms` and parents is taken, so the ids, the order and the gaps stay as they
+    /// are; returns whether it was.
+    pub fn replace_content(&mut self, conv: &[u8; 32], id: &[u8; 8], content: Vec<u8>) -> bool {
+        let Some(n) = self.graphs.get_mut(conv).and_then(|g| g.nodes.get_mut(id)) else { return false };
+        if !ContentObject::decode(&content).is_ok_and(|o| o.sent_ms == n.sent_ms && o.parents == n.parents) {
+            return false;
+        }
+        zeroize::Zeroize::zeroize(&mut n.content);
+        n.content = content;
+        true
+    }
+
     /// Restores a stored `seen_envelope` entry (loading; records no row change).
     pub fn restore_seen(&mut self, hash: [u8; 16], at_ms: u64) {
         self.seen_env.insert(hash, at_ms);
@@ -699,7 +832,11 @@ impl Device {
     fn add_session(&mut self, s: Session) {
         let sid = s.id;
         let (acc, dev) = (s.peer_account, s.peer_device);
+        let heard = s.received_any;
         self.sessions.push(s);
+        if heard {
+            self.heard_in(&sid);
+        }
         // a third session for the same peer device deletes the oldest retired (or oldest) one
         let mut same: Vec<usize> = (0..self.sessions.len()).filter(|&i| self.sessions[i].peer_account == acc && self.sessions[i].peer_device == dev).collect();
         if same.len() > hp_wire::consts::SESSIONS_PER_PEER_DEVICE as usize {
@@ -707,6 +844,7 @@ impl Device {
             let victim = self.sessions[same[0]].id;
             self.sessions.retain(|s| s.id != victim);
             self.hints.retain(|_, v| *v != victim);
+            self.quiet.remove(&victim);
         }
         self.reindex(sid);
     }
@@ -787,16 +925,16 @@ impl Device {
         self.send_parsed(&me, c, Some(*device), now_ms, rng)
     }
 
-    /// M5a §4.3 (step 8): the own `MANIFEST` or a `PREKEY` record of its devices to own device
-    /// `device` only: one that is behind the own address key set and needs the manifest a newer set
-    /// names, or one that gets again what was sealed under an older set. Any other type is refused.
-    pub fn send_record_to(&mut self, device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
-        if !matches!(c.ctype, ctype::MANIFEST | ctype::PREKEY) {
+    /// M5a §4.5: one of the account's identity objects (`MANIFEST`, `PREKEY`, `ADDRESS_KEY_SET`)
+    /// to device `device` of `to_account` only, which had no session when the others got it; or (§4.3,
+    /// step 8) to an own device that is behind the own address key set and needs the manifest a newer
+    /// set names, or gets again what was sealed under an older set. Anything else is refused (`WrongConversation`); a device not known gets nothing.
+    pub fn send_identity_to(&mut self, to_account: &[u8; 32], device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        if !matches!(c.ctype, ctype::MANIFEST | ctype::PREKEY | ctype::ADDRESS_KEY_SET) {
             return Err(SessionError::WrongConversation);
         }
         Content::parse(c)?;
-        let me = self.account;
-        self.send_parsed(&me, c, Some(*device), now_ms, rng)
+        self.send_parsed(to_account, c, Some(*device), now_ms, rng)
     }
 
     /// Tests only: `send_content` without its `Content::parse` check, to put an object a sender
@@ -833,7 +971,8 @@ impl Device {
             .known
             .iter()
             .filter(|k| (&k.account == to_account || (k.account == me && !(control && !own_conv))) && k.device_id != self.device_id)
-            .filter(|k| only.is_none_or(|d| d == k.device_id))
+            // one device only: of the account it is sent to, since a contact can list any device id
+            .filter(|k| only.is_none_or(|d| d == k.device_id && &k.account == to_account))
             .map(|k| (k.account, k.device_id))
             .collect();
         recips.sort();
@@ -938,24 +1077,6 @@ impl Device {
         }
     }
 
-    /// M5a §4.3 (step 8): `content`, a message this device sent to contact `conv_peer`, again to
-    /// own device `device` only, sealed anew. Its id stays the same, so a device that has it takes
-    /// no second one. Nothing enters the graph. Refused (`WrongConversation`) for content that is
-    /// not this device's own message held in that conversation, or for no current own other device.
-    pub fn copy_to(&mut self, device: &[u8; 16], conv_peer: &[u8; 32], content: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
-        let me = self.account;
-        let id = message_id(&me, &self.device_id, content);
-        let held = self.graphs.get(conv_peer).and_then(|g| g.nodes.get(&id)).is_some_and(|n| n.sender_account == me && n.sender_device == self.device_id && n.content == content);
-        if *conv_peer == me || !held || *device == self.device_id || !self.known.iter().any(|k| k.account == me && &k.device_id == device) {
-            return Err(SessionError::WrongConversation);
-        }
-        let peer = *conv_peer;
-        let dm_for = move |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: Some(peer), orig_device: None, forward: false, body };
-        let mut ev = Vec::new();
-        self.send_dms(&[(me, *device)], content, &dm_for, now_ms, rng, &mut ev)?;
-        Ok(ev)
-    }
-
     /// M5a §4.5 rule A: forwards `content`, a content object that contact `conv_peer`'s device
     /// `orig_device` sent to this device, unchanged to own device `device` (flags `self_sync`,
     /// `resend` and `forward`). Only a type a peer may send ([`peer_may_send`]) is forwarded, and
@@ -1015,6 +1136,44 @@ impl Device {
         let dm_for = |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: None, orig_device: None, forward: false, body };
         let mut ev = Vec::new();
         self.send_dms(&recips, content, &dm_for, now_ms, rng, &mut ev)?;
+        Ok(ev)
+    }
+
+    /// M5a §4.5: an own message of contact `conv_peer`'s conversation to own device `device`, which
+    /// had no session when it was sent, or was sent one sealed under an own set it has left (§4.3,
+    /// step 8): the copy it would have got then (`self_sync`, with
+    /// `conv_peer`, and no claim of another sender), so its id is the same. Only a message that
+    /// this device sent and the graph holds as given, and only to a current own other device.
+    pub fn copy_to_own(&mut self, device: &[u8; 16], conv_peer: &[u8; 32], content: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let (me, peer) = (self.account, *conv_peer);
+        let id = message_id(&me, &self.device_id, content);
+        let held = self.graphs.get(conv_peer).and_then(|g| g.nodes.get(&id)).is_some_and(|n| n.sender_account == me && n.sender_device == self.device_id && n.content == content);
+        if peer == me || !held || *device == self.device_id || !self.known.iter().any(|k| k.account == me && &k.device_id == device) {
+            return Err(SessionError::WrongConversation);
+        }
+        let dm_for = move |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: Some(peer), orig_device: None, forward: false, body };
+        let mut ev = Vec::new();
+        self.send_dms(&[(me, *device)], content, &dm_for, now_ms, rng, &mut ev)?;
+        Ok(ev)
+    }
+
+    /// M5a §4.1: a `READ` about contact `conv_peer`'s conversation for own other device `device`
+    /// only: what was read here while read receipts are off. It has **no
+    /// parents** and enters no graph, here or there: a later message would name it as a parent, and
+    /// the contact would see that something was kept from it. With receipts on, `READ` goes to
+    /// everyone by `send_content`, and always has parents, since what was read is in the graph.
+    pub fn send_own_read(&mut self, conv_peer: &[u8; 32], c: &ContentObject, device: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let (me, peer) = (self.account, *conv_peer);
+        if c.ctype != ctype::READ || !c.parents.is_empty() || peer == me {
+            return Err(SessionError::WrongConversation);
+        }
+        Content::parse(c)?;
+        if *device == self.device_id || !self.known.iter().any(|k| k.account == me && &k.device_id == device) {
+            return Err(SessionError::WrongConversation);
+        }
+        let dm_for = move |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: Some(peer), orig_device: None, forward: false, body };
+        let mut ev = Vec::new();
+        self.send_dms(&[(me, *device)], &c.encode()?, &dm_for, now_ms, rng, &mut ev)?;
         Ok(ev)
     }
 
@@ -1333,6 +1492,7 @@ impl Device {
             ev.push(Event::Ack { tag: Some(tag), ack });
             let (acc, dev, sid) = (s.peer_account, s.peer_device, s.id);
             self.sessions[i] = s;
+            self.heard_in(&sid);
             self.decrypted += 1;
             self.reindex(sid);
             self.on_dm(&dm, &acc, &dev, ev);
@@ -1465,6 +1625,15 @@ impl Device {
             return;
         }
         if obj.ctype == ctype::HAVE_IDS {
+            return;
+        }
+        // M5a §4.1: what an own device read, for own devices only (`send_own_read`): the one
+        // object kept out of the graph by its shape, so the test is as narrow as it can be. A
+        // contact's `READ` is a message like any other, whatever its parents
+        if own_sender && !own_conv && from_peer && !forwarded && obj.ctype == ctype::READ && obj.parents.is_empty() {
+            if let Ok(Content::Read(ids)) = Content::parse(&obj) {
+                ev.push(Event::OwnRead { device: sender_device, conv, at_ms: obj.sent_ms, ids });
+            }
             return;
         }
         if is_control(obj.ctype) {

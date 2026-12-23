@@ -33,8 +33,12 @@ const REST_PER_S: f64 = 8.0;
 /// How many more frames may miss, and when that was.
 type Left = (f64, u64);
 
-fn left(l: Option<&Left>, (max, per_s): (f64, f64), now: u64) -> f64 {
-    l.map_or(max, |(n, at)| (n + now.saturating_sub(*at) as f64 * per_s / 1000.0).min(max))
+fn left(l: Option<&mut Left>, (max, per_s): (f64, f64), now: u64) -> f64 {
+    l.map_or(max, |(n, at)| {
+        // a clock that was set back: the time from now on counts, not first the time up to `at`
+        *at = now.min(*at);
+        (*n + (now - *at) as f64 * per_s / 1000.0).min(max)
+    })
 }
 
 #[derive(Default)]
@@ -47,16 +51,16 @@ pub(crate) struct FlowLimit {
 impl FlowLimit {
     /// Whether a `Flow` frame of `link` is read now. `proven`: the link is bound to a contact's
     /// device, or goes to an own one.
-    pub fn open(&self, link: u64, proven: bool, now: u64) -> bool {
-        left(self.links.get(&link), (LINK, LINK_PER_S), now) >= 1.0 && (proven || left(self.rest.as_ref(), (REST, REST_PER_S), now) >= 1.0)
+    pub fn open(&mut self, link: u64, proven: bool, now: u64) -> bool {
+        left(self.links.get_mut(&link), (LINK, LINK_PER_S), now) >= 1.0 && (proven || left(self.rest.as_mut(), (REST, REST_PER_S), now) >= 1.0)
     }
 
     /// A frame of `link` was tried, and no session opened it.
     pub fn missed(&mut self, link: u64, proven: bool, now: u64) {
-        let n = left(self.links.get(&link), (LINK, LINK_PER_S), now) - 1.0;
+        let n = left(self.links.get_mut(&link), (LINK, LINK_PER_S), now) - 1.0;
         self.links.insert(link, (n, now));
         if !proven {
-            self.rest = Some((left(self.rest.as_ref(), (REST, REST_PER_S), now) - 1.0, now));
+            self.rest = Some((left(self.rest.as_mut(), (REST, REST_PER_S), now) - 1.0, now));
         }
     }
 
@@ -87,8 +91,10 @@ mod tests {
         assert!(f.open(8, true, 1_000) && f.open(9, false, 1_000));
         assert!(!f.open(7, true, 1_249) && f.open(7, true, 1_250), "one more after a quarter of a second");
         assert_eq!(misses(&mut f, 7, true, 2_000), 4);
-        // a clock that is set back gives nothing
+        // a clock that is set back gives nothing at once, and does not hold the next try back
         assert!(!f.open(7, true, 500));
+        assert!(!f.open(7, true, 749) && f.open(7, true, 750));
+        f.missed(7, true, 750);
         // an hour earns no more than the first moment
         assert_eq!(misses(&mut f, 7, true, 3_600_000), 32);
         f.link_down(7);

@@ -20,7 +20,7 @@
 //! it takes nothing new and still hands over what it holds).
 //!
 //! **Sender side.** [`mailbox_tags`]: slots 1 to 3 of a bundle for an account with mailboxes hold
-//! mailbox tags of up to 3 of its mailboxes, of the build epoch and the next two; never of a
+//! mailbox tags of up to 3 of its mailboxes, the first of each of build epoch + 3; never of a
 //! mailbox key that this account itself serves ([`not_served`]).
 //!
 //! Nothing here logs: account ids, keys and tags stay out of every trace.
@@ -34,7 +34,7 @@ use hp_identity::syncrepair::SyncHashKey;
 use hp_identity::syncstore::{self, OwnDevices};
 use hp_identity::{account, mailbox, Account};
 use hp_store::Store;
-use hp_wire::consts::{MAILBOX_CHOICE_EVERY, MAILBOX_FREE_DISK_EVERY};
+use hp_wire::consts::{MAILBOX_CHOICE_EVERY, MAILBOX_FREE_DISK_EVERY, TAG_LISTEN_EPOCHS};
 use hp_wire::session::ctype;
 use hp_wire::sync::{sync_kind, MailboxAnswer, MailboxAsk, MailboxRelease, SyncOp};
 use hp_wire::SecretKey32;
@@ -350,10 +350,14 @@ pub(crate) fn not_served(store: &Store, keys: Vec<SecretKey32>) -> Vec<SecretKey
 }
 
 /// M5a §5.3 (HLD §8.4, D5): the mailbox tags for slots 1 to 3 of a bundle built now for an account
-/// whose current set has the mailbox keys `keys`: up to 3 of its mailboxes, drawn per bundle, the
-/// first under the build epoch's tag and the next under the next two epochs' (a mailbox listens
-/// for the current epoch and the next 3, and accepts back to `MAILBOX_HOLD_EPOCHS`). With fewer
-/// than 3 mailboxes, they take the slots again in turn. Empty when it has none.
+/// whose current set has the mailbox keys `keys`: up to 3 of its mailboxes, drawn per bundle. The
+/// first tag of each is of build epoch + 3, the last day that a mailbox lists now (it lists the
+/// current epoch and the next 3, and accepts back to `MAILBOX_HOLD_EPOCHS`): so each of them can
+/// be found on the build day and the 3 days after it, and the tag is recognisable for no more than
+/// the 4 days of HLD §14 (Q-6d-1, variant C). With fewer than 3 mailboxes, they take the spare
+/// slots again in turn, under build epoch + 2 and then + 1: no two slots are ever equal, which
+/// would show anyone who carries the bundle how many mailboxes its recipient has. Empty when it
+/// has none.
 pub(crate) fn mailbox_tags(keys: &[SecretKey32], now: u64, rng: &mut dyn CryptoRng) -> Vec<[u8; 8]> {
     if keys.is_empty() {
         return Vec::new();
@@ -365,12 +369,12 @@ pub(crate) fn mailbox_tags(keys: &[SecretKey32], now: u64, rng: &mut dyn CryptoR
         let j = i + (rng.next_u64() % (idx.len() - i) as u64) as usize;
         idx.swap(i, j);
     }
-    let e = crate::outbound::epoch_of(now);
+    let last = crate::outbound::epoch_of(now) + u64::from(TAG_LISTEN_EPOCHS) - 1;
     (0..3u64)
         .filter_map(|k| {
             let i = *idx.get(k as usize % n)?;
             let key = keys.get(i)?;
-            Some(tag(&SecretBytes::from_array(*key.expose_secret()), TagKind::Mailbox, e + k))
+            Some(tag(&SecretBytes::from_array(*key.expose_secret()), TagKind::Mailbox, last - k / n as u64))
         })
         .collect()
 }
@@ -391,27 +395,38 @@ mod tests {
         tag(&SecretBytes::from_array([i + 1; 32]), TagKind::Mailbox, epoch)
     }
 
-    /// §5.3: three distinct mailboxes when there are 5, under the build epoch and the next two.
-    #[test]
-    fn three_of_five_mailboxes_under_this_epoch_and_the_next_two() {
-        let mut rng = TestRng::seeded(1);
-        let e = T0 / DAY;
-        let mut picked = std::collections::BTreeSet::new();
-        for _ in 0..50 {
-            let t = mailbox_tags(&keys(5), T0, &mut rng);
-            assert_eq!(t.len(), 3);
-            let who: Vec<u8> = t.iter().enumerate().map(|(k, x)| (0..5).find(|i| mtag(*i, e + k as u64) == *x).expect("a mailbox tag of epoch e + k")).collect();
-            assert!(who[0] != who[1] && who[1] != who[2] && who[0] != who[2], "distinct: {who:?}");
-            picked.extend(who);
-        }
-        assert_eq!(picked.len(), 5, "every mailbox is drawn over 50 bundles");
+    /// Which mailbox and which epoch each slot's tag is of (0 to 5 days after the build).
+    fn slots(n: u8, seed: u64) -> Vec<(u8, u64)> {
+        let t = mailbox_tags(&keys(n), T0, &mut TestRng::seeded(seed));
+        assert_eq!(t.len(), 3, "{n} mailboxes fill the three slots");
+        assert!(t[0] != t[1] && t[1] != t[2] && t[0] != t[2], "{n} mailboxes: no two slots are equal");
+        t.iter().map(|x| (0..n).flat_map(|i| (0..6).map(move |d| (i, d))).find(|(i, d)| mtag(*i, T0 / DAY + d) == *x).expect("a mailbox tag")).collect()
     }
 
+    /// §5.3 (Q-6d-1, variant C): the first tag of each mailbox is of build epoch + 3, the last day
+    /// that a mailbox lists; spare slots repeat them under build epoch + 2, then + 1.
     #[test]
-    fn one_mailbox_takes_every_slot_and_none_takes_none() {
-        let mut rng = TestRng::seeded(2);
-        let e = T0 / DAY;
-        assert_eq!(mailbox_tags(&keys(1), T0, &mut rng), vec![mtag(0, e), mtag(0, e + 1), mtag(0, e + 2)]);
-        assert!(mailbox_tags(&[], T0, &mut rng).is_empty());
+    fn each_mailboxs_first_tag_is_of_the_last_day_it_lists() {
+        for (n, days) in [(1, [3, 2, 1]), (2, [3, 3, 2]), (3, [3, 3, 3]), (5, [3, 3, 3])] {
+            let mut picked = std::collections::BTreeSet::new();
+            for seed in 0..50 {
+                let s = slots(n, seed);
+                assert_eq!(s.iter().map(|x| x.1).collect::<Vec<_>>(), days, "{n} mailboxes");
+                let who: std::collections::BTreeSet<u8> = s.iter().map(|x| x.0).collect();
+                assert_eq!(who.len(), usize::from(n.min(3)), "{n} mailboxes: as many as there are slots for");
+                picked.extend(who);
+            }
+            assert_eq!(picked.len(), usize::from(n), "every mailbox is drawn over 50 bundles");
+        }
+        assert!(mailbox_tags(&[], T0, &mut TestRng::seeded(2)).is_empty(), "none has none");
+    }
+
+    /// §5.3: with a right clock, every tag is one that a mailbox lists on the day of the build,
+    /// the last days of `TAG_LISTEN_EPOCHS`.
+    #[test]
+    fn every_tag_is_listed_on_the_day_of_the_build() {
+        for n in 1..=5 {
+            assert!(slots(n, 7).iter().all(|(_, d)| *d < u64::from(TAG_LISTEN_EPOCHS)));
+        }
     }
 }

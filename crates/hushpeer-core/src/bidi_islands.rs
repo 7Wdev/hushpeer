@@ -472,6 +472,11 @@ pub fn typed_number_island(
         .iter()
         .filter(|i| i.rtl == typing_rtl && i.range.start <= a && i.range.end >= anchor_end && i.range.end <= number_end)
         .min_by_key(|i| i.range.start);
+    // A mark is part of a number only once a digit follows: the comma typed after "COVID-19" or the
+    // colon after "ב-10" is the line's until then.
+    if existing.is_none() && !typed_text.chars().any(char::is_numeric) {
+        return None;
+    }
     let start = match existing {
         Some(i) => i.range.start,
         None => text[lo..a]
