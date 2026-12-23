@@ -241,6 +241,45 @@ fn a_release_from_an_owner_whose_clock_is_ahead_still_counts() {
     assert!(mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 1 }, T0 + DAY + 5, T0 + 10, &mut m.n.rng).unwrap());
 }
 
+/// §5.4, "Clocks", one own device of the owner ahead by an hour, the mailbox's clock right. Its ask
+/// counts from its arrival, so a release that another own device made after the ask, but before the
+/// ask arrived, is ignored: the duty goes on while the owner is seen, and ends when it is idle. Its
+/// release counts from its arrival too, so one that comes after a newer ask ends that duty; the
+/// owner's next ask takes it up again.
+#[test]
+fn one_own_device_with_a_fast_clock_can_only_lose_a_release_or_a_duty_until_the_next_ask() {
+    let c = acc(0xC1);
+    let release = |m: &mut Me, sent: u64, at: u64| mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 1 }, sent, at, &mut m.n.rng).unwrap();
+    // the fast device asks at T0; the ask comes at T0 + 10 s, the other device's release of T0 + 5 s after it
+    let mut m = me("mbs-fast-ask", 181);
+    add_contacts(&mut m, &[c]);
+    assert_eq!(on_ask(&mut m, &c, &ask(1, 1, 1), T0 + HOUR, u64::MAX, T0 + 10_000), accept(1));
+    assert!(!release(&mut m, T0 + 5_000, T0 + 20_000), "ignored");
+    // seen now and then, the owner is served for as long as that goes on
+    for d in 1..=7 {
+        let t = T0 + d * 20 * DAY;
+        mailbox_store::owner_seen(&mut m.n.store, &m.hk, &m.own, &c, t, &mut m.n.rng).unwrap();
+        mailbox_store::duty_tick(&mut m.n.store, &m.hk, &m.own, t + 1, &mut m.n.rng).unwrap();
+        assert!(mailbox_store::duties(&m.n.store).unwrap()[0].serving, "day {}", 20 * d);
+    }
+    // and released once it is idle; a release made after the ask came ends it at once
+    mailbox_store::duty_tick(&mut m.n.store, &m.hk, &m.own, T0 + 200 * DAY, &mut m.n.rng).unwrap();
+    assert!(!mailbox_store::duties(&m.n.store).unwrap()[0].serving);
+    let mut m = me("mbs-fast-ask-2", 182);
+    add_contacts(&mut m, &[c]);
+    on_ask(&mut m, &c, &ask(1, 1, 1), T0 + HOUR, u64::MAX, T0 + 10_000);
+    assert!(release(&mut m, T0 + 10_001, T0 + 20_000));
+
+    // the fast device releases at T0, and the other asks again at T0 + 60 s: the release comes last
+    let mut m = me("mbs-fast-release", 183);
+    add_contacts(&mut m, &[c]);
+    on_ask(&mut m, &c, &ask(1, 1, 1), T0 - DAY, u64::MAX, T0 - DAY);
+    assert_eq!(on_ask(&mut m, &c, &ask(1, 2, 1), T0 + 60_000, u64::MAX, T0 + 70_000), accept(1));
+    assert!(release(&mut m, T0 + HOUR, T0 + 80_000), "within the clock difference it ends the newer duty");
+    assert_eq!(on_ask(&mut m, &c, &ask(1, 3, 1), T0 + 90_000, u64::MAX, T0 + 95_000), accept(1));
+    assert!(mailbox_store::duties(&m.n.store).unwrap()[0].serving, "taken up again by the next ask");
+}
+
 #[test]
 fn an_owner_unseen_for_sixty_days_is_released_and_a_sighting_is_synced_once_a_day() {
     let mut m = me("mbs-idle", 150);

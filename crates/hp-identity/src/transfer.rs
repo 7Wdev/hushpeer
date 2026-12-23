@@ -654,10 +654,14 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
             StateItem::Invite(_) | StateItem::InvitePrekey { .. } | StateItem::Padding(_) | StateItem::End { .. } => {}
         }
     }
-    txn(store, |tx, _| {
+    txn(store, |tx, sealer| {
         for (q, args) in &sql {
             tx.execute(q, hp_store::sql::params_from_iter(args.iter()))?;
         }
+        // the old mailbox keys stay on the device that holds them, and its rows' marks are not in
+        // the records: a row's key that is not in the set may be one that a newer set dropped, so
+        // this device publishes none of those (§4.3); the set of the device that may tells it
+        crate::account::mark_dropped_tx(tx, sealer, &account.account_id, true)?;
         for d in &others {
             crate::syncstore::mark_linked(tx, d)?;
         }

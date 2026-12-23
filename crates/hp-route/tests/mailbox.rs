@@ -23,7 +23,7 @@ fn key(i: u8) -> SecretBytes<32> {
 }
 
 fn duty(owner: [u8; 32], i: u8, quota: u64) -> MailboxDuty {
-    MailboxDuty { owner, quota, owner_tag_key: key(i), mbox_key: key(i.wrapping_add(50)), owner_devices: vec![[i; 16], [i.wrapping_add(1); 16]], serving: true }
+    MailboxDuty { owner, quota, owner_tag_key: key(i), prev_tag_keys: vec![], mbox_key: key(i.wrapping_add(50)), owner_devices: vec![[i; 16], [i.wrapping_add(1); 16]], serving: true }
 }
 
 fn node_with(i: u8, p: RouteParams, duties: Vec<MailboxDuty>) -> Router {
@@ -736,8 +736,8 @@ fn a_mailbox_sends_its_own_and_its_carried_bundles_for_the_owner() {
     }
 }
 
-/// An account-tag bundle handed to one of O's devices is recorded for that device, whichever
-/// comes first: each device gets it once.
+/// An account-tag bundle handed to one of O's devices, on a link proven to be to it, is recorded for
+/// that device, whichever comes first: each device gets it once.
 #[test]
 fn an_account_bundle_goes_once_to_each_device_in_any_order() {
     for order in [[5u8, 6], [6, 5]] {
@@ -746,6 +746,7 @@ fn an_account_bundle_goes_once_to_each_device_in_any_order() {
         let y = account_bundle(2, &mut rng, T0);
         let id = *y.bundle_id();
         m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+        proven(&mut m, &[(1, O, order[0]), (2, O, order[1]), (3, O, order[0]), (4, O, order[1])], T0, &mut rng);
         for (k, dev) in order.into_iter().enumerate() {
             let got = handed_to(&mut m, &mut device(5, dev), 1 + k as u64, T0 + 5_000 * (1 + k as u64), &mut rng);
             assert_eq!(got, vec![id], "device {dev} of {order:?}");
@@ -755,4 +756,431 @@ fn an_account_bundle_goes_once_to_each_device_in_any_order() {
             assert!(got.is_empty(), "not again to device {dev} of {order:?}");
         }
     }
+}
+
+// ------------------------------- a claim of a device's tag is no hand-over to it (orch, 6d)
+
+/// A contact X of O has O's tag key and device ids, so it can put the tags of O's device in its
+/// interest filter. It gets a copy of an account-tag bundle, as before, but that counts for nothing:
+/// the device itself still gets the bundle later, and so does O's other device.
+#[test]
+fn a_claim_of_a_devices_tag_does_not_count_as_a_hand_over_to_it() {
+    let mut rng = TestRng::seeded(70);
+    let mut m = mailbox();
+    let y = account_bundle(2, &mut rng, T0);
+    let id = *y.bundle_id();
+    m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+    for (k, dev) in [5u8, 6].into_iter().enumerate() {
+        let k = k as u64;
+        assert_eq!(handed_to(&mut m, &mut device(5, dev), 1 + k, T0 + 5_000 * (1 + k), &mut rng), vec![id], "X as device {dev}");
+    }
+    for (k, dev) in [5u8, 6].into_iter().enumerate() {
+        let k = k as u64;
+        assert_eq!(handed_to(&mut m, &mut device(5, dev), 3 + k, T0 + 5_000 * (3 + k), &mut rng), vec![id], "the real device {dev}, later");
+    }
+}
+
+/// The links M has proven to be to a contact's device: (link, account, device id).
+fn proven(m: &mut Router, links: &[(u64, [u8; 32], u8)], now: u64, rng: &mut TestRng) {
+    m.step(Input::SetLinkDevices(links.iter().map(|(l, a, d)| (*l, *a, [*d; 16])).collect()), now, rng);
+}
+
+/// On a link proven to be to one of O's devices the hand-over is recorded for that device and no
+/// other. Proven to be to another account's device, or to a device that is not O's, it is only a
+/// claim: nothing is recorded. And a link proven to be to device 6 takes nothing by claiming the
+/// tags of device 5.
+#[test]
+fn a_hand_over_counts_only_on_a_link_proven_to_be_that_devices() {
+    let mut rng = TestRng::seeded(71);
+    let mut m = mailbox();
+    let y = account_bundle(2, &mut rng, T0);
+    let id = *y.bundle_id();
+    m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+    let mut l = 0;
+    let mut meet = |m: &mut Router, claims: u8, is: Option<([u8; 32], u8)>, rng: &mut TestRng| {
+        l += 1;
+        let now = T0 + 5_000 * l;
+        proven(m, &is.map(|(a, d)| (l, a, d)).into_iter().collect::<Vec<_>>(), now, rng);
+        handed_to(m, &mut device(5, claims), l, now, rng)
+    };
+    assert_eq!(meet(&mut m, 5, Some(([9; 32], 9)), &mut rng), vec![id], "X, known as X, claims device 5");
+    assert_eq!(meet(&mut m, 5, Some(([9; 32], 5)), &mut rng), vec![id], "X with device 5's id");
+    assert_eq!(meet(&mut m, 5, Some((O, 8)), &mut rng), vec![id], "a device O's manifest does not list");
+    assert!(meet(&mut m, 5, Some((O, 6)), &mut rng).is_empty(), "device 6 is not device 5");
+    assert_eq!(meet(&mut m, 5, Some((O, 5)), &mut rng), vec![id], "device 5 itself");
+    assert!(meet(&mut m, 5, Some((O, 5)), &mut rng).is_empty(), "once");
+    assert!(meet(&mut m, 5, None, &mut rng).is_empty(), "nor to a later claim: it has the bundle");
+    assert_eq!(meet(&mut m, 6, None, &mut rng), vec![id], "device 6, not known yet");
+    assert_eq!(meet(&mut m, 6, Some((O, 6)), &mut rng), vec![id], "device 6, known");
+    assert!(meet(&mut m, 6, Some((O, 6)), &mut rng).is_empty(), "once");
+}
+
+/// A link is proven only after both ends have talked, when the bundle has gone already: the
+/// hand-over on that link then counts for the device it proves to be. One that the peer refused
+/// does not.
+#[test]
+fn a_link_proven_after_the_hand_over_records_it() {
+    let mut rng = TestRng::seeded(72);
+    let mut m = mailbox();
+    let y = account_bundle(2, &mut rng, T0);
+    let id = *y.bundle_id();
+    m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+    let mut d = device(5, 5);
+    up(&mut [&mut m, &mut d], 1, T0 + 5_000, &mut rng);
+    let seen = settle(&mut [&mut m, &mut d], 1, T0 + 5_000, &mut rng);
+    assert_eq!(sent_by_0(&seen), vec![(id, Case::Dp)]);
+    proven(&mut m, &[(1, O, 5)], T0 + 5_000, &mut rng);
+    for r in [&mut m, &mut d] {
+        r.step(Input::LinkDown { link: 1 }, T0 + 6_000, &mut rng);
+    }
+    assert!(handed_to(&mut m, &mut device(5, 5), 2, T0 + 10_000, &mut rng).is_empty(), "recorded for device 5");
+    assert_eq!(handed_to(&mut m, &mut device(5, 6), 3, T0 + 15_000, &mut rng), vec![id], "not for device 6");
+}
+
+/// A peer that claims a device's tag on one link and never lists the bundle in its summaries gets
+/// it once on that link; one that refuses it each time gets it a few times, not for ever. A new link
+/// starts again.
+#[test]
+fn an_account_bundle_is_not_offered_again_and_again_on_one_link() {
+    use hp_wire::route::RouteMsg;
+    for refuses in [false, true] {
+        let mut rng = TestRng::seeded(73);
+        let mut m = mailbox();
+        let y = account_bundle(2, &mut rng, T0);
+        let id = *y.bundle_id();
+        m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+        for link in [1u64, 2] {
+            let t = T0 + link * 1_000_000;
+            let mut d = device(5, 5);
+            d.step(Input::Tick, t, &mut rng);
+            let nothing = || RouteMsg::Summary(hp_route::filter::bloom_build(&hp_route::filter::link_salt(&[7; 32]), std::iter::empty::<&[u8]>()));
+            m.step(Input::LinkUp { link, frame: FrameSize::S, link_secret: [7; 32], uplink: false, metered: false }, t, &mut rng);
+            let (mut seq, mut n) = (0, 0);
+            for i in 0..12u64 {
+                let now = t + i * 20_000;
+                let mut msgs = if i == 0 { vec![RouteMsg::Interest { period: t / 3_600_000, set: d.interest().to_set() }] } else { vec![] };
+                if refuses && i > 0 {
+                    msgs.push(RouteMsg::Refused(vec![id]));
+                }
+                msgs.push(nothing());
+                for msg in msgs {
+                    for p in hp_wire::route::split(&msg, seq, FrameSize::S.cap()).unwrap() {
+                        let pt = hp_wire::Frame::Control(p.encode().unwrap()).encode(FrameSize::S).unwrap();
+                        m.step(Input::Frame { link, plaintext: pt }, now, &mut rng);
+                    }
+                    seq += 1;
+                }
+                m.step(Input::Tick, now, &mut rng);
+                let out = m.step(Input::Pull { link, max_frames: 100 }, now, &mut rng);
+                n += out.iter().filter(|o| matches!(o, Output::Event(RouteEvent::Transfer { bundle_id, case: Case::Dp, .. }) if *bundle_id == id)).count();
+            }
+            assert_eq!(n, if refuses { 4 } else { 1 }, "link {link}, refuses {refuses}");
+            m.step(Input::LinkDown { link }, t + 500_000, &mut rng);
+        }
+    }
+}
+
+/// The record names the device, not its place in O's manifest: when O drops the device listed
+/// first, one that moves up into the place of a device that has the bundle still gets it.
+#[test]
+fn a_hand_over_stays_with_its_device_when_the_owners_manifest_changes() {
+    let mut rng = TestRng::seeded(74);
+    let with = |ds: &[u8]| MailboxDuty { owner_devices: ds.iter().map(|d| [*d; 16]).collect(), ..duty(O, 5, MAILBOX_QUOTA_PER_OWNER) };
+    let mut m = node(7, vec![with(&[5, 6, 8])]);
+    let y = account_bundle(2, &mut rng, T0);
+    let id = *y.bundle_id();
+    m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+    proven(&mut m, &[(1, O, 6)], T0, &mut rng);
+    assert_eq!(handed_to(&mut m, &mut device(5, 6), 1, T0 + 5_000, &mut rng), vec![id]);
+    m.step(Input::SetDuties(vec![with(&[6, 8])]), T0 + 6_000, &mut rng);
+    proven(&mut m, &[(2, O, 8), (3, O, 6)], T0 + 6_000, &mut rng);
+    assert_eq!(handed_to(&mut m, &mut device(5, 8), 2, T0 + 10_000, &mut rng), vec![id], "device 8 still gets it");
+    assert!(handed_to(&mut m, &mut device(5, 6), 3, T0 + 15_000, &mut rng).is_empty(), "device 6 has it");
+}
+
+// ------------------------------------------- what a bucket holds goes by D' only (review of 6d)
+
+/// The duty of O once its keys changed: a new mailbox key (its next ask), the same devices.
+fn new_mbox() -> MailboxDuty {
+    MailboxDuty { mbox_key: key(56), ..duty(O, 5, MAILBOX_QUOTA_PER_OWNER) }
+}
+
+/// What O's bucket holds under a mailbox key that is no longer taken (O's next ask, a release) is
+/// still O's: a neighbour gets no spray copies of it, and one that claims O's tags on a link takes
+/// nothing out of the bucket. The bucket copy once went on as any relay's (R halved its copies, D
+/// and L deleted it), so any contact of O could empty O's share.
+#[test]
+fn a_bucket_copy_under_an_old_mailbox_key_is_not_carried_away() {
+    let released = MailboxDuty { serving: false, ..duty(O, 5, MAILBOX_QUOTA_PER_OWNER) };
+    for (i, later) in [new_mbox(), released].into_iter().enumerate() {
+        let mut rng = TestRng::seeded(30 + i as u64);
+        let mut m = mailbox();
+        let (x, y) = (to_owner(1, &mut rng, T0), bundle([dev_tag(5, T0), mbox_tag(5, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 2, 1, 2, T0));
+        let ids = [*x.bundle_id(), *y.bundle_id()];
+        for b in [x, y] {
+            m.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+        }
+        m.step(Input::SetDuties(vec![later]), T0, &mut rng);
+        let seen = contact(&mut [&mut m, &mut node(9, vec![])], 1, T0 + 5_000, &mut rng);
+        assert!(sent_by_0(&seen).is_empty(), "nothing to a stranger: {seen:?}");
+        // A claims O's mailbox tags (another mailbox of O would, too), then O's device tags
+        let mut claims = node(9, vec![]);
+        claims.step(Input::SetExtraTags(vec![mbox_tag(5, T0)]), T0, &mut rng);
+        let seen = contact(&mut [&mut m, &mut claims], 2, T0 + 10_000, &mut rng);
+        assert!(sent_by_0(&seen).is_empty(), "nothing by the mailbox tag alone: {seen:?}");
+        let _ = contact(&mut [&mut m, &mut device(5, 5)], 3, T0 + 15_000, &mut rng);
+        for id in &ids {
+            assert!(in_box(&m, id, &O), "still in O's bucket after A took a copy");
+            assert_eq!(m.stores().held[id].copies, if *id == ids[0] { 8 } else { 1 });
+        }
+        let got = handed_to(&mut m, &mut device(5, 5), 4, T0 + 20_000, &mut rng);
+        assert!(ids.iter().all(|id| got.contains(id)), "and O's device gets both: {got:?}");
+    }
+}
+
+// ------------------------------------------------------------- an owner with quota 0
+
+/// Orch's condition: a serving duty whose quota holds nothing matches nothing. Its tags are not
+/// advertised, and a bundle with them is carried on as any relay's. What the bucket holds is kept
+/// and handed over, as for a released duty.
+#[test]
+fn an_owner_with_quota_0_matches_nothing() {
+    for quota in [0, ITEM_SIZE - 1] {
+        let mut rng = TestRng::seeded(33);
+        let mut m = node(7, vec![duty(O, 5, quota)]);
+        assert!(m.duty_tags().is_empty(), "not advertised");
+        assert!(m.interest() == node(7, vec![]).interest(), "nor in the interest filter");
+        let x = to_owner(1, &mut rng, T0);
+        let ix = *x.bundle_id();
+        m.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
+        assert_eq!(m.stores().held.get(&ix).map(|h| h.store), Some(StoreKind::Relay), "carried as any relay's");
+        let seen = contact(&mut [&mut m, &mut node(9, vec![])], 1, T0 + 5_000, &mut rng);
+        assert_eq!(sent_by_0(&seen), vec![(ix, Case::R)], "and sprayed on");
+
+        // it held something before the quota went to 0: kept and handed over
+        let mut m = mailbox();
+        let y = to_owner(2, &mut rng, T0);
+        let iy = *y.bundle_id();
+        m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+        m.step(Input::SetDuties(vec![duty(O, 5, quota)]), T0, &mut rng);
+        assert!(in_box(&m, &iy, &O) && m.stores().within(&m.quotas()), "kept");
+        assert_eq!(m.mailbox_quota(&O), Some(MAILBOX_QUOTA_PER_OWNER), "the bucket's rows stay in relay.db");
+        assert_eq!(handed_to(&mut m, &mut device(5, 5), 1, T0 + 5_000, &mut rng), vec![iy]);
+        // and restored after a start, before and after the duties
+        let put = m.persist_changes().into_iter().find_map(|c| if let PersistChange::Put { blob, mailbox, .. } = c { Some((blob, mailbox)) } else { None }).expect("its row");
+        let mut m = node(7, vec![]);
+        m.step(Input::Restore { blob: put.0, mailbox: put.1 }, T0, &mut rng);
+        m.step(Input::SetDuties(vec![duty(O, 5, quota)]), T0, &mut rng);
+        assert_eq!(handed_to(&mut m, &mut device(5, 5), 2, T0 + 10_000, &mut rng), vec![iy], "after a start too");
+    }
+}
+
+// ------------------------------------------------- A can neither fill nor empty V's share
+
+/// A and O gave M the same keys. The ids in O's bucket after `act`, and what O's device gets.
+fn shared_run(a: Option<([u8; 32], u64)>, items: u64, act: &dyn Fn(&mut Router, &mut TestRng)) -> (Vec<[u8; 16]>, Vec<[u8; 16]>) {
+    let mut rng = TestRng::seeded(40);
+    let dv = duty(O, 5, items * ITEM_SIZE);
+    let mut m = node(7, a.map(|(a, q)| copied_all(a, q)).into_iter().chain([dv]).collect());
+    act(&mut m, &mut rng);
+    let mut held = m.stores().mailbox_ids(&O);
+    held.sort_unstable();
+    let mut got = handed_to(&mut m, &mut device(5, 5), 50, T0 + 100_000, &mut TestRng::seeded(41));
+    got.sort_unstable();
+    (held, got)
+}
+
+/// O's share is the same with and without A, whatever A does with its own duty: its quota full
+/// (or 0), its release, its block, its devices collecting everything, its flood evicting from
+/// both buckets under each owner's own quota.
+#[test]
+fn a_copying_contact_neither_fills_nor_empties_the_owners_share() {
+    let fill = |m: &mut Router, rng: &mut TestRng, n: u8| {
+        for i in 0..n {
+            let b = to_owner(i, rng, T0);
+            m.step(Input::OracleBundle { bundle: b }, T0, rng);
+        }
+    };
+    let set = |d: Vec<MailboxDuty>| Input::SetDuties(d);
+    for a in A_IDS {
+        for quota in [0, ITEM_SIZE, 3 * ITEM_SIZE, MAILBOX_QUOTA_PER_OWNER] {
+            let da = || copied_all(a, quota);
+            let dv = || duty(O, 5, 6 * ITEM_SIZE);
+            // (what A does after 4 or 9 bundles came: O's quota is 6)
+            type Act<'a> = Box<dyn Fn(&mut Router, &mut TestRng) + 'a>;
+            let acts: Vec<(&str, u8, Act<'_>)> = vec![
+                ("nothing", 4, Box::new(|_, _| {})),
+                ("an eviction", 9, Box::new(|_, _| {})),
+                ("a release", 4, Box::new(|m, r| drop(m.step(set(vec![MailboxDuty { serving: false, ..da() }, dv()]), T0, r)))),
+                ("its duty forgotten", 4, Box::new(|m, r| drop(m.step(set(vec![dv()]), T0, r)))),
+                ("a block", 4, Box::new(|m, r| drop(m.step(Input::DropDuty(a), T0, r)))),
+                ("a quota of nothing", 4, Box::new(|m, r| drop(m.step(set(vec![MailboxDuty { quota: 0, ..da() }, dv()]), T0, r)))),
+                ("a new key", 4, Box::new(|m, r| drop(m.step(set(vec![MailboxDuty { mbox_key: key(77), ..da() }, dv()]), T0, r)))),
+                ("its devices collect", 4, Box::new(|m, r| {
+                    for l in 1..4 {
+                        let _ = contact(&mut [&mut *m, &mut device(5, 5)], l, T0 + 5_000 * l, r);
+                        let _ = contact(&mut [&mut *m, &mut device(5, 6)], 10 + l, T0 + 5_000 * l + 2_000, r);
+                    }
+                })),
+            ];
+            for (what, n, act) in &acts {
+                let alone = shared_run(None, 6, &|m, r| fill(m, r, *n));
+                let with = shared_run(Some((a, quota)), 6, &|m, r| {
+                    fill(m, r, *n);
+                    act(m, r);
+                    assert!(m.stores().within(&m.quotas()), "{what}");
+                });
+                assert_eq!(alone.0.len(), usize::from(*n).min(6), "control");
+                assert_eq!(alone.0, alone.1, "control: all handed over");
+                assert_eq!(with.0, alone.0, "{what}, A's quota {quota}");
+                // a bundle O's quota evicts can still be in A's bucket: O's device gets it too
+                let more = if *what == "an eviction" { 3 } else { 0 };
+                assert!(alone.1.iter().all(|id| with.1.contains(id)) && with.1.len() <= alone.1.len() + more, "{what}, A's quota {quota}");
+            }
+        }
+    }
+}
+
+/// §5.4, what A learns: with O's tag key and device ids in its own set, A's duty gives A's
+/// devices nothing more than a device that lists O's device tags in its interest filter gets from
+/// O's duty alone, without any duty of A. A device that lists only tags of its own (its account id's
+/// key, another device id) gets nothing.
+#[test]
+fn a_copying_contact_gets_no_more_than_by_claiming_the_owners_tags() {
+    for a in A_IDS {
+        let run = |duties: Vec<MailboxDuty>, dev: u8| -> Vec<[u8; 16]> {
+            let mut rng = TestRng::seeded(42);
+            let mut m = node(7, duties);
+            for i in 0..3u8 {
+                let (x, y) = (to_owner(i, &mut rng, T0), account_bundle(100 + i, &mut rng, T0));
+                m.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
+                m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+            }
+            let mut got = handed_to(&mut m, &mut device(5, dev), 1, T0 + 5_000, &mut rng);
+            got.sort_unstable();
+            got
+        };
+        let dv = || duty(O, 5, MAILBOX_QUOTA_PER_OWNER);
+        for dev in [5, 6] {
+            let claimed = run(vec![dv()], dev);
+            assert_eq!(claimed.len(), if dev == 5 { 6 } else { 3 }, "control: slot 0's device, or the account's");
+            assert_eq!(run(vec![copied_all(a, MAILBOX_QUOTA_PER_OWNER), dv()], dev), claimed, "the same by A's duty");
+        }
+        assert!(run(vec![dv()], 9).is_empty(), "a device id that is not O's");
+        // A's own device 9 in A's manifest, with O's tag key: the account's bundles come to it by
+        // A's duty under its own tag, the ones that a claim of O's device tag gets
+        let own_dev = || MailboxDuty { owner_devices: vec![[9; 16]], ..copied_all(a, MAILBOX_QUOTA_PER_OWNER) };
+        let by_claim = run(vec![dv()], 6);
+        assert_eq!(run(vec![own_dev(), dv()], 9), by_claim, "the account's bundles, no device's");
+    }
+}
+
+// ------------------------------------------- the owner's previous tag key (review of 6d, held keys)
+
+/// O after a rotation: tag key 6 (its previous one 5), a new mailbox key, the same devices.
+fn rotated_duty() -> MailboxDuty {
+    MailboxDuty { owner_tag_key: key(6), prev_tag_keys: vec![key(5)], mbox_key: key(56), ..duty(O, 5, MAILBOX_QUOTA_PER_OWNER) }
+}
+
+/// A bundle for O's device 5 or its account, built under O's set `k` (tag key 5 or 6), with that
+/// set's mailbox tag.
+fn under(k: u8, account: bool, seed: u8, rng: &mut TestRng, now: u64) -> Bundle {
+    let e = now / DAY;
+    let slot0 = if account { tag(&key(k), TagKind::Account, e) } else { tag(&key(k), TagKind::Device(&[5; 16]), e) };
+    let m = tag(&key(if k == 5 { 55 } else { 56 }), TagKind::Mailbox, e);
+    bundle([slot0, m, rand_tag(rng), rand_tag(rng), rand_tag(rng)], seed, 4, 2, now)
+}
+
+/// O's keys rotate while its mailbox M holds bundles under the old ones. A device of O that has the
+/// new set collects them, however long after (its old set is no longer listened on), and so does
+/// one that missed the rotation and still lists the old set's tags. A device that only knows the
+/// old set (a contact blocked since could claim it) gets nothing under the new one.
+#[test]
+fn what_a_mailbox_holds_under_the_owners_previous_tag_key_is_handed_over() {
+    let mut rng = TestRng::seeded(50);
+    let mut m = mailbox();
+    let old = [under(5, false, 1, &mut rng, T0), under(5, true, 2, &mut rng, T0)];
+    let old_ids: Vec<[u8; 16]> = old.iter().map(|b| *b.bundle_id()).collect();
+    for b in old {
+        m.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+    }
+    // two days later O rotated, and new bundles came under the new set
+    let t = T0 + 2 * DAY;
+    m.step(Input::SetDuties(vec![rotated_duty()]), t, &mut rng);
+    let new = [under(6, false, 3, &mut rng, t), under(6, true, 4, &mut rng, t)];
+    let new_ids: Vec<[u8; 16]> = new.iter().map(|b| *b.bundle_id()).collect();
+    for b in new {
+        m.step(Input::OracleBundle { bundle: b }, t, &mut rng);
+    }
+    // old keys are for what is held: nothing new is taken under them
+    let late = under(5, false, 5, &mut rng, t);
+    let il = *late.bundle_id();
+    m.step(Input::OracleBundle { bundle: late }, t, &mut rng);
+    assert!(!in_box(&m, &il, &O), "nothing new under the old mailbox key");
+
+    // ten days after: the old set's listening (4 epochs) is long over
+    let t = T0 + 12 * DAY;
+    m.step(Input::Tick, t, &mut rng);
+    let at = |k: u8, dev: u8| {
+        let mut r = Router::new(params(), t);
+        r.step(Input::SetSources { own: TagSource { tag_key: key(k), device_id: [dev; 16] }, duties: vec![] }, t, &mut TestRng::seeded(60 + u64::from(k + dev)));
+        r
+    };
+    let missed = handed_to(&mut m, &mut at(5, 5), 1, t + 5_000, &mut rng);
+    assert!(old_ids.iter().all(|id| missed.contains(id)), "to a device that missed the rotation: {missed:?}");
+    assert!(new_ids.iter().all(|id| !missed.contains(id)), "nothing of the new set for a claim of the old one");
+    // the account's bundle was handed to device 5 (recorded); the other goes until it is acked
+    let has_new = handed_to(&mut m, &mut at(6, 5), 2, t + 10_000, &mut rng);
+    assert!(has_new.contains(&old_ids[0]) && new_ids.iter().all(|id| has_new.contains(id)), "to a device with the new set: {has_new:?}");
+    let other = handed_to(&mut m, &mut at(6, 6), 3, t + 15_000, &mut rng);
+    let mut want = vec![old_ids[1], new_ids[1]];
+    want.sort_unstable();
+    let mut other = other;
+    other.sort_unstable();
+    assert_eq!(other, want, "the account's bundles to its other device");
+    assert!(old_ids.iter().chain(&new_ids).all(|id| in_box(&m, id, &O)), "kept until acked");
+}
+
+/// The other end: a device of O whose old set is gone (its listening ended) still has the old
+/// set's mailbox keys, and takes a bundle under one to the session. They are not in its interest
+/// filter nor among its tags at the anchors, and a bundle the session cannot open (another device's
+/// of O) is carried on like any other.
+#[test]
+fn a_held_mailbox_key_recognises_what_a_mailbox_hands_over() {
+    let mut rng = TestRng::seeded(51);
+    let t = T0 + 12 * DAY;
+    let dev = |held: Vec<SecretBytes<32>>| {
+        let mut r = Router::new(params(), t);
+        let mut rng = TestRng::seeded(61);
+        r.step(Input::SetSources { own: TagSource { tag_key: key(6), device_id: [5; 16] }, duties: vec![] }, t, &mut rng);
+        r.step(Input::SetHeldMailboxKeys(held), t, &mut rng);
+        r
+    };
+    let mut d5 = dev(vec![key(77), key(55)]);
+    let plain = dev(vec![]);
+    assert!(d5.interest() == plain.interest() && d5.listen_tags() == plain.listen_tags(), "never advertised");
+    let session = |r: &mut Router, b: &Bundle, rng: &mut TestRng| r.step(Input::OracleBundle { bundle: b.clone() }, t, rng).iter().any(|o| matches!(o, Output::ToSession { .. }));
+    // built up to 30 epochs ago, or a later slot's tag of the epoch after next
+    for (seed, at) in [(1, t - 30 * DAY), (2, T0), (3, t + 2 * DAY)] {
+        let b = under(5, false, seed, &mut rng, at);
+        assert!(session(&mut d5, &b, &mut rng), "to the session: {seed}");
+    }
+    let b = under(5, false, 4, &mut rng, T0 + 10 * DAY);
+    let id = *b.bundle_id();
+    assert!(!session(&mut dev(vec![]), &b, &mut rng), "control: not without the key");
+    assert!(session(&mut d5, &b, &mut rng));
+    d5.step(Input::DecryptFailed { bundle_id: id }, t, &mut rng);
+    assert_eq!(d5.stores().held.get(&id).map(|h| h.store), Some(StoreKind::Relay), "another device's: carried");
+    let mut stranger = Router::new(params(), t);
+    stranger.step(Input::SetSources { own: TagSource { tag_key: key(9), device_id: [9; 16] }, duties: vec![] }, t, &mut rng);
+    d5.step(Input::Tick, t + 5_000, &mut rng);
+    let seen = contact(&mut [&mut d5, &mut stranger], 1, t + 5_000, &mut rng);
+    assert_eq!(sent_by_0(&seen), vec![(id, Case::R)], "and goes on");
+    // under none of the keys once they are gone (their hold ended)
+    d5.step(Input::SetHeldMailboxKeys(vec![]), t, &mut rng);
+    assert!(!session(&mut d5, &under(5, false, 6, &mut rng, T0), &mut rng));
+    // paused, it still takes its own
+    let mut d5 = dev(vec![key(55)]);
+    d5.step(Input::SetContribution(hp_route::Contribution::Paused), t, &mut rng);
+    assert!(session(&mut d5, &under(5, false, 7, &mut rng, T0), &mut rng));
 }
