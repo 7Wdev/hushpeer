@@ -314,22 +314,37 @@ pub fn apply_kept_receipts(tx: &Transaction<'_>, conv: &[u8; 16], own: &[u8; 32]
     Ok(fx)
 }
 
-/// The contact's message `id` is read at `at`, here or on an own other device: whether it was
-/// unread until now. If it was sent under a timer, it expires that long after the reading (HLD §6.5).
-/// The timer is the one it was sent under, whatever the conversation's is by now.
-pub fn read_message(tx: &Transaction<'_>, conv: &[u8; 16], own: &[u8; 32], id: &[u8; 8], at: i64) -> Result<bool, StoreError> {
+/// Sets the reading of the contact's message `id`, if it has none: whether it did.
+fn mark_read_row(tx: &Transaction<'_>, conv: &[u8; 16], own: &[u8; 32], id: &[u8; 8], at: i64) -> Result<bool, StoreError> {
     let n = tx.execute(
         "UPDATE message SET read_ms = ?1 WHERE conv_id = ?2 AND message_id = ?3 AND sender_account_id != ?4 AND read_ms IS NULL AND content_type IN (1, 2, 11)",
         params![at, &conv[..], &id[..], &own[..]],
     )?;
-    if n == 0 {
-        return Ok(false);
-    }
-    let seconds = seconds_for(tx, conv, id)?;
+    Ok(n > 0)
+}
+
+/// Message `id`, read at `at`, goes `seconds` later (0: it stays). An expiry that is set is kept.
+fn expire_after(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8], at: i64, seconds: i64) -> Result<(), StoreError> {
     if seconds > 0 {
         tx.execute("UPDATE message SET expires_ms = ?1 + ?2 * 1000 WHERE conv_id = ?3 AND message_id = ?4 AND expires_ms IS NULL", params![at, seconds, &conv[..], &id[..]])?;
     }
-    Ok(true)
+    Ok(())
+}
+
+/// The contact's messages `ids` are read at `at`, here or on an own other device: those of them that
+/// were unread until now. One that was sent under a timer expires that long after the reading (HLD
+/// §6.5). The timer is the one it was sent under, whatever the conversation's is by now.
+pub fn read_messages(tx: &Transaction<'_>, conv: &[u8; 16], own: &[u8; 32], ids: &[[u8; 8]], at: i64) -> Result<Vec<[u8; 8]>, StoreError> {
+    let mut read = Vec::new();
+    for id in ids {
+        if mark_read_row(tx, conv, own, id, at)? {
+            read.push(*id);
+        }
+    }
+    for (id, seconds) in read.iter().zip(seconds_for(tx, conv, &read)?) {
+        expire_after(tx, conv, id, at, seconds)?;
+    }
+    Ok(read)
 }
 
 /// §4.1: an own other device read the contact's messages `ids` at `at_ms`. They are read here too, at
@@ -338,8 +353,9 @@ pub fn read_message(tx: &Transaction<'_>, conv: &[u8; 16], own: &[u8; 32], id: &
 pub fn read_elsewhere(tx: &Transaction<'_>, conv: &[u8; 16], own: &[u8; 32], ids: &[[u8; 8]], at_ms: u64, now_ms: u64) -> Result<Vec<Effect>, StoreError> {
     let at = at_ms.min(now_ms) as i64;
     let mut fx = Vec::new();
+    let read: std::collections::BTreeSet<[u8; 8]> = read_messages(tx, conv, own, ids, at)?.into_iter().collect();
     for id in ids {
-        if read_message(tx, conv, own, id, at)? {
+        if read.contains(id) {
             fx.push(Effect::Changed { conv: *conv, id: *id });
         } else {
             keep_receipt(tx, conv, id, KEPT_OWN_READ, at as u64)?;
@@ -348,54 +364,130 @@ pub fn read_elsewhere(tx: &Transaction<'_>, conv: &[u8; 16], own: &[u8; 32], ids
     Ok(fx)
 }
 
-/// The timer that message `id` was sent under: the last one before it in the graph's order that is
-/// an ancestor of it, or that is not later by `sent_ms` when the graph does not say. Its id and
-/// seconds (0: turned off). `None`: no timer here covers it.
-fn timer_of(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8]) -> Result<Option<([u8; 8], i64)>, StoreError> {
-    let (pos, sent): (i64, i64) = tx.query_row("SELECT graph_pos, sent_ms FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &id[..]], |r| Ok((r.get(0)?, r.get(1)?)))?;
+/// A `DISAPPEARING` of a conversation: the seconds it sets (0: turned off), and the time it counts
+/// from. That is `sent_ms`, but never later than it was received here: a sender whose clock runs
+/// ahead cannot date a timer into the future, past the messages that follow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Timer {
+    id: [u8; 8],
+    pos: i64,
+    from_ms: i64,
+    seconds: i64,
+}
+
+impl Timer {
+    /// `None` for a row that is no timer (its body does not say one).
+    fn of(id: &[u8], pos: i64, sent: i64, received: i64, body: &[u8]) -> Option<Self> {
+        let Ok(Content::Disappearing { seconds }) = Content::parse(&ContentObject::decode(body).ok()?) else { return None };
+        Some(Self { id: id.try_into().ok()?, pos, from_ms: sent.min(received), seconds: i64::from(seconds) })
+    }
+}
+
+fn place(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8]) -> Result<(i64, i64), StoreError> {
+    Ok(tx.query_row("SELECT graph_pos, sent_ms FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &id[..]], |r| Ok((r.get(0)?, r.get(1)?)))?)
+}
+
+/// The last timer before position `pos` that counts from no later than `sent`: by the time alone,
+/// it covers whatever is there and was sent then.
+fn timer_by_time(tx: &Transaction<'_>, conv: &[u8; 16], pos: i64, sent: i64) -> Result<Option<Timer>, StoreError> {
     // `message_timer`, the index of these rows alone
-    let mut st = tx.prepare("SELECT message_id, sent_ms, body FROM message WHERE conv_id = ?1 AND content_type = 8 AND graph_pos < ?2 ORDER BY graph_pos DESC")?;
-    let mut rows = st.query(params![&conv[..], pos])?;
+    let mut st = tx.prepare(
+        "SELECT message_id, graph_pos, sent_ms, received_ms, body FROM message \
+         WHERE conv_id = ?1 AND content_type = 8 AND graph_pos < ?2 AND min(sent_ms, received_ms) <= ?3 ORDER BY graph_pos DESC",
+    )?;
+    let mut rows = st.query(params![&conv[..], pos, sent])?;
     while let Some(r) = rows.next()? {
-        let (t, tsent, body): (Vec<u8>, i64, Vec<u8>) = (r.get(0)?, r.get(1)?, r.get(2)?);
-        let Ok(t) = <[u8; 8]>::try_from(t.as_slice()) else { continue };
-        let Some(Ok(Content::Disappearing { seconds })) = ContentObject::decode(&body).ok().map(|o| Content::parse(&o)) else { continue };
-        if sent >= tsent || descends(tx, conv, id, &t)? {
-            return Ok(Some((t, i64::from(seconds))));
+        if let Some(t) = Timer::of(&r.get::<_, Vec<u8>>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, &r.get::<_, Vec<u8>>(4)?) {
+            return Ok(Some(t));
         }
     }
     Ok(None)
 }
 
-/// After how many seconds message `id` disappears (0: never): by the timer it was sent under. When
-/// no timer's message here covers it, by the one the conversation had when this store was linked
-/// or restored (`conversation.timer_base_s`), whose message may not have come with it.
-fn seconds_for(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8]) -> Result<i64, StoreError> {
-    if let Some((_, s)) = timer_of(tx, conv, id)? {
-        return Ok(s);
-    }
-    Ok(tx.query_row("SELECT timer_base_s FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get::<_, Option<i64>>(0)).optional()?.flatten().unwrap_or(0))
-}
-
-/// How far back a message's ancestry is searched for a timer.
-const TIMER_ANCESTRY_MAX: usize = 512;
-
-/// Whether message `id` descends from message `anc` in the stored graph.
-fn descends(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8], anc: &[u8; 8]) -> Result<bool, StoreError> {
-    let mut st = tx.prepare("SELECT parent_id FROM message_parent WHERE conv_id = ?1 AND message_id = ?2")?;
-    let mut seen = std::collections::BTreeSet::new();
-    let mut todo = vec![id.to_vec()];
-    while let Some(m) = todo.pop() {
-        for p in st.query_map(params![&conv[..], &m], |r| r.get::<_, Vec<u8>>(0))?.collect::<Result<Vec<_>, _>>()? {
-            if p[..] == anc[..] {
-                return Ok(true);
-            }
-            if seen.len() < TIMER_ANCESTRY_MAX && seen.insert(p.clone()) {
-                todo.push(p);
+/// **Which timer a message was sent under:** the last one before it in the graph's order that is an
+/// ancestor of it, or that counts from no later than the message was sent when the graph does not
+/// say. `each` gets every message from position `from` to `to` with its timer, among those from
+/// `from` on (`None`: none of them). One pass in the graph's order, whether for one message or for
+/// all: so it does not matter which came first, the message or the timer, and the time grows with
+/// the messages, however many timers a contact puts among them.
+fn each_timer(tx: &Transaction<'_>, conv: &[u8; 16], from: i64, to: i64, mut each: impl FnMut([u8; 8], Option<&Timer>)) -> Result<(), StoreError> {
+    use std::collections::HashMap;
+    let mut parents: HashMap<[u8; 8], Vec<[u8; 8]>> = HashMap::new();
+    {
+        let mut st = tx.prepare(
+            "SELECT p.message_id, p.parent_id FROM message m CROSS JOIN message_parent p ON p.conv_id = m.conv_id AND p.message_id = m.message_id \
+             WHERE m.conv_id = ?1 AND m.graph_pos >= ?2 AND m.graph_pos <= ?3",
+        )?;
+        for r in st.query_map(params![&conv[..], from, to], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))? {
+            let (m, p) = r?;
+            if let (Ok(m), Ok(p)) = (m.as_slice().try_into(), p.as_slice().try_into()) {
+                parents.entry(m).or_default().push(p);
             }
         }
     }
-    Ok(false)
+    let mut st = tx.prepare(
+        "SELECT message_id, graph_pos, sent_ms, received_ms, CASE WHEN content_type = 8 THEN body END FROM message \
+         WHERE conv_id = ?1 AND graph_pos >= ?2 AND graph_pos <= ?3 ORDER BY graph_pos, content_type = 8",
+    )?;
+    let mut rows = st.query(params![&conv[..], from, to])?;
+    let mut timers: Vec<Timer> = Vec::new();
+    // for each message the last timer (its place in `timers`) that is the message or an ancestor
+    let mut last: HashMap<[u8; 8], usize> = HashMap::new();
+    // the timers that no later one covers for: each counts from later than the one before it, so
+    // the last that is not later than a message is found by halving
+    let mut open: Vec<usize> = Vec::new();
+    while let Some(r) = rows.next()? {
+        let Ok(id) = <[u8; 8]>::try_from(r.get::<_, Vec<u8>>(0)?.as_slice()) else { continue };
+        let (pos, sent, received): (i64, i64, i64) = (r.get(1)?, r.get(2)?, r.get(3)?);
+        let by_graph = parents.get(&id).and_then(|ps| ps.iter().filter_map(|p| last.get(p)).max()).copied();
+        let n = open.partition_point(|i| timers.get(*i).is_some_and(|t| t.from_ms <= sent));
+        let by_time = n.checked_sub(1).and_then(|k| open.get(k)).copied();
+        let mine = by_graph.max(by_time);
+        each(id, mine.and_then(|i| timers.get(i)));
+        let own = r.get::<_, Option<Vec<u8>>>(4)?.and_then(|b| Timer::of(&id, pos, sent, received, &b));
+        if let Some(t) = own {
+            while open.last().and_then(|i| timers.get(*i)).is_some_and(|o| o.from_ms >= t.from_ms) {
+                open.pop();
+            }
+            open.push(timers.len());
+            last.insert(id, timers.len());
+            timers.push(t);
+        } else if let Some(i) = by_graph {
+            last.insert(id, i);
+        }
+    }
+    Ok(())
+}
+
+/// After how many seconds each of the messages `ids` disappears (0: never): by the timer it was sent
+/// under ([`each_timer`]). When no timer's message here covers it, by the one the conversation had
+/// when this store was linked or restored (`conversation.timer_base_s`), whose message may not have
+/// come with it.
+fn seconds_for(tx: &Transaction<'_>, conv: &[u8; 16], ids: &[[u8; 8]]) -> Result<Vec<i64>, StoreError> {
+    let mut places = Vec::with_capacity(ids.len());
+    for id in ids {
+        places.push(place(tx, conv, id)?);
+    }
+    let (Some(first), Some(end), Some(early)) = (places.iter().map(|p| p.0).min(), places.iter().map(|p| p.0).max(), places.iter().map(|p| p.1).min()) else { return Ok(Vec::new()) };
+    // the last timer that covers all of them by its time: none before it matters, and mostly there
+    // is none after it either
+    let b = timer_by_time(tx, conv, first, early)?;
+    let otherwise = match b {
+        Some(t) => t.seconds,
+        None => tx.query_row("SELECT timer_base_s FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get::<_, Option<i64>>(0)).optional()?.flatten().unwrap_or(0),
+    };
+    let after = b.map_or(i64::MIN, |t| t.pos);
+    let from: Option<i64> =
+        tx.query_row("SELECT min(graph_pos) FROM message WHERE conv_id = ?1 AND content_type = 8 AND graph_pos > ?2 AND graph_pos < ?3", params![&conv[..], after, end], |r| r.get(0))?;
+    let mut found: std::collections::HashMap<[u8; 8], i64> = ids.iter().map(|id| (*id, otherwise)).collect();
+    if let Some(from) = from {
+        each_timer(tx, conv, from, end, |id, t| {
+            if let (Some(s), Some(t)) = (found.get_mut(&id), t) {
+                *s = t.seconds;
+            }
+        })?;
+    }
+    Ok(ids.iter().map(|id| found.get(id).copied().unwrap_or(otherwise)).collect())
 }
 
 /// After the arrivals of a commit are in and the graph's positions are written: what depends on the
@@ -408,48 +500,90 @@ fn descends(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8], anc: &[u8; 8]) 
 ///   and has no expiry gets it: a contact's that was read, here or on an own other device, from the
 ///   reading; an own other device's, from sending. If that is over, the next expiry pass takes
 ///   it. An expiry that is set is never moved.
-pub fn settle(tx: &Transaction<'_>, a: &Arrival<'_>, own_device: &[u8; 16]) -> Result<Vec<Effect>, StoreError> {
+/// - **Any message that comes late** can be the link by which one that is here descends from a timer.
+///   That one gets its expiry then, in the same way.
+///
+/// `late`: the conversations where a message is here that comes after one of `arrivals`, and the
+/// first position that changed there.
+pub fn settle(tx: &Transaction<'_>, arrivals: &[Arrival<'_>], own_device: &[u8; 16], late: &std::collections::BTreeMap<[u8; 16], i64>) -> Result<Vec<Effect>, StoreError> {
     let mut fx = Vec::new();
-    let Ok(obj) = ContentObject::decode(a.content) else { return Ok(fx) };
-    if a.sender == a.own_account {
-        let elsewhere = tx.execute(
-            "UPDATE message SET delivery = max(delivery, 1) WHERE conv_id = ?1 AND message_id = ?2 AND sender_device_id != ?3",
-            params![&a.conv[..], &a.id[..], &own_device[..]],
-        )? > 0;
-        if elsewhere && is_shown(obj.ctype) {
-            let s = seconds_for(tx, &a.conv, &a.id)?;
-            tx.execute(
-                "UPDATE message SET expires_ms = CASE WHEN ?1 > 0 THEN sent_ms + ?1 * 1000 END WHERE conv_id = ?2 AND message_id = ?3 AND deleted = 0",
-                params![s, &a.conv[..], &a.id[..]],
-            )?;
+    let mut convs: std::collections::BTreeMap<[u8; 16], Came> = std::collections::BTreeMap::new();
+    for a in arrivals {
+        let Ok(obj) = ContentObject::decode(a.content) else { continue };
+        let c = convs.entry(a.conv).or_default();
+        c.timer |= matches!(Content::parse(&obj), Ok(Content::Disappearing { .. }));
+        if a.sender == a.own_account {
+            let elsewhere = tx.execute(
+                "UPDATE message SET delivery = max(delivery, 1) WHERE conv_id = ?1 AND message_id = ?2 AND sender_device_id != ?3",
+                params![&a.conv[..], &a.id[..], &own_device[..]],
+            )? > 0;
+            if elsewhere && is_shown(obj.ctype) {
+                c.own.push(a.id);
+            }
         }
     }
-    let Ok(Content::Disappearing { seconds }) = Content::parse(&obj) else { return Ok(fx) };
-    let last: Option<Vec<u8>> = tx.query_row("SELECT body FROM message WHERE conv_id = ?1 AND content_type = 8 ORDER BY graph_pos DESC LIMIT 1", [&a.conv[..]], |r| r.get(0)).optional()?;
-    if let Some(Ok(Content::Disappearing { seconds })) = last.and_then(|b| ContentObject::decode(&b).ok()).map(|o| Content::parse(&o)) {
-        tx.execute("UPDATE conversation SET disappearing_s = ?1 WHERE conv_id = ?2", params![(seconds > 0).then_some(i64::from(seconds)), &a.conv[..]])?;
-    }
-    if seconds == 0 {
-        return Ok(fx);
-    }
-    // what comes after it in the order and has no expiry
-    let after: Vec<Vec<u8>> = {
-        let mut st = tx.prepare(
-            "SELECT m.message_id FROM message m JOIN message t ON t.conv_id = m.conv_id AND t.message_id = ?2              WHERE m.conv_id = ?1 AND m.graph_pos > t.graph_pos AND m.expires_ms IS NULL AND m.deleted = 0 AND m.content_type IN (1, 2, 11)              AND CASE WHEN m.sender_account_id = ?3 THEN m.sender_device_id != ?4 ELSE m.read_ms IS NOT NULL END",
-        )?;
-        st.query_map(params![&a.conv[..], &a.id[..], &a.own_account[..], &own_device[..]], |r| r.get(0))?.collect::<Result<_, _>>()?
-    };
-    for id in after {
-        let Ok(id) = <[u8; 8]>::try_from(id.as_slice()) else { continue };
-        if timer_of(tx, &a.conv, &id)?.is_some_and(|(t, _)| t == a.id) {
+    let Some(own) = arrivals.first().map(|a| a.own_account) else { return Ok(fx) };
+    for (conv, c) in &convs {
+        for (id, s) in c.own.iter().zip(seconds_for(tx, conv, &c.own)?) {
             tx.execute(
-                "UPDATE message SET expires_ms = CASE WHEN sender_account_id = ?1 THEN sent_ms ELSE read_ms END + ?2 WHERE conv_id = ?3 AND message_id = ?4",
-                params![&a.own_account[..], i64::from(seconds) * 1000, &a.conv[..], &id[..]],
+                "UPDATE message SET expires_ms = CASE WHEN ?1 > 0 THEN sent_ms + ?1 * 1000 END WHERE conv_id = ?2 AND message_id = ?3 AND deleted = 0",
+                params![s, &conv[..], &id[..]],
             )?;
-            fx.push(Effect::Changed { conv: a.conv, id });
+        }
+        if c.timer {
+            let last: Option<Vec<u8>> = tx.query_row("SELECT body FROM message WHERE conv_id = ?1 AND content_type = 8 ORDER BY graph_pos DESC LIMIT 1", [&conv[..]], |r| r.get(0)).optional()?;
+            if let Some(Ok(Content::Disappearing { seconds })) = last.and_then(|b| ContentObject::decode(&b).ok()).map(|o| Content::parse(&o)) {
+                tx.execute("UPDATE conversation SET disappearing_s = ?1 WHERE conv_id = ?2", params![(seconds > 0).then_some(i64::from(seconds)), &conv[..]])?;
+            }
+        }
+        if let Some(first) = late.get(conv) {
+            settle_late(tx, conv, *first, &own, own_device, &mut fx)?;
         }
     }
     Ok(fx)
+}
+
+/// What came of one conversation in a commit.
+#[derive(Default)]
+struct Came {
+    /// Shown messages that an own other device wrote.
+    own: Vec<[u8; 8]>,
+    /// A `DISAPPEARING` is among them.
+    timer: bool,
+}
+
+/// A message without an expiry that has one coming if it was sent under a timer: a contact's that
+/// was read, or an own one from another own device (`?1` the own account, `?2` this device).
+const MAY_EXPIRE: &str = "expires_ms IS NULL AND deleted = 0 AND content_type IN (1, 2, 11) AND CASE WHEN sender_account_id = ?1 THEN sender_device_id != ?2 ELSE read_ms IS NOT NULL END";
+
+/// Something came that others follow which are here; the order is another one from position `first`
+/// on. One pass, however many timers came: this runs in the commit.
+fn settle_late(tx: &Transaction<'_>, conv: &[u8; 16], first: i64, own: &[u8; 32], own_device: &[u8; 16], fx: &mut Vec<Effect>) -> Result<(), StoreError> {
+    // what may get an expiry now, from the earliest sent
+    let early: Option<i64> =
+        tx.query_row(&format!("SELECT min(sent_ms) FROM message WHERE conv_id = ?3 AND graph_pos >= ?4 AND {MAY_EXPIRE}"), params![&own[..], &own_device[..], &conv[..], first], |r| r.get(0))?;
+    let Some(early) = early else { return Ok(()) };
+    // a timer that came or changed its place, or one that covers a message through what came. Any
+    // other covered it before, by its time
+    let from: Option<i64> = tx.query_row(
+        "SELECT min(graph_pos) FROM message WHERE conv_id = ?1 AND content_type = 8 AND (graph_pos >= ?2 OR min(sent_ms, received_ms) > ?3)",
+        params![&conv[..], first, early],
+        |r| r.get(0),
+    )?;
+    let Some(from) = from else { return Ok(()) };
+    let mut under: Vec<([u8; 8], i64)> = Vec::new();
+    each_timer(tx, conv, from, i64::MAX, |id, t| {
+        if let Some(t) = t.filter(|t| t.seconds > 0) {
+            under.push((id, t.seconds));
+        }
+    })?;
+    let mut st = tx.prepare(&format!("UPDATE message SET expires_ms = CASE WHEN sender_account_id = ?1 THEN sent_ms ELSE read_ms END + ?3 WHERE conv_id = ?4 AND message_id = ?5 AND {MAY_EXPIRE}"))?;
+    for (id, seconds) in under {
+        if st.execute(params![&own[..], &own_device[..], seconds * 1000, &conv[..], &id[..]])? > 0 {
+            fx.push(Effect::Changed { conv: *conv, id });
+        }
+    }
+    Ok(())
 }
 
 /// Applies the edits and deletes that arrived before their target `id` (held in `pending_edit`),
@@ -871,7 +1005,7 @@ mod tests {
             d.store.conn().execute("INSERT INTO message_parent (conv_id, message_id, parent_id) VALUES (?1, ?2, ?3)", params![&CONV[..], &[id; 8][..], &[*p; 8][..]]).unwrap();
         }
         let a = Arrival { conv: CONV, id: [id; 8], sender, own_account: ALICE, content: &body, graph_pos: pos, now_ms: T0, read_receipts: true };
-        d.store.transaction(|tx, _| { fx.extend(settle(tx, &a, this)?); Ok(()) }).unwrap();
+        d.store.transaction(|tx, _| { fx.extend(settle(tx, std::slice::from_ref(&a), this, &[(CONV, pos)].into())?); Ok(()) }).unwrap();
         fx
     }
 
@@ -1000,6 +1134,356 @@ mod tests {
         assert_eq!((1..=4).map(|id| times(&d, id).1.is_some()).collect::<Vec<_>>(), vec![false, true, true, false]);
         d.store.transaction(|tx, _| expire(tx, T0 + 100 + HOUR as u64).map(|_| ())).unwrap();
         assert!(!body_has(&d, b"behind, after it") && !body_has(&d, b"between") && body_has(&d, b"beside it"));
+    }
+
+    /// The rule as it was looked up before, message by message: a walk of the ancestors for each
+    /// timer, here with no limit. With the time a timer counts from as it is now.
+    fn timer_by_many_walks(tx: &Transaction<'_>, id: &[u8; 8]) -> Option<[u8; 8]> {
+        let (pos, sent) = place(tx, &CONV, id).unwrap();
+        let descends = |anc: &[u8; 8]| -> bool {
+            let mut st = tx.prepare("SELECT parent_id FROM message_parent WHERE conv_id = ?1 AND message_id = ?2").unwrap();
+            let (mut seen, mut todo) = (std::collections::BTreeSet::new(), vec![id.to_vec()]);
+            while let Some(m) = todo.pop() {
+                for p in st.query_map(params![&CONV[..], &m], |r| r.get::<_, Vec<u8>>(0)).unwrap().map(|x| x.unwrap()).collect::<Vec<_>>() {
+                    if p[..] == anc[..] {
+                        return true;
+                    }
+                    if seen.insert(p.clone()) {
+                        todo.push(p);
+                    }
+                }
+            }
+            false
+        };
+        let mut st = tx.prepare("SELECT message_id, sent_ms, received_ms, body FROM message WHERE conv_id = ?1 AND content_type = 8 AND graph_pos < ?2 ORDER BY graph_pos DESC").unwrap();
+        type R = (Vec<u8>, i64, i64, Vec<u8>);
+        let rows: Vec<R> = st.query_map(params![&CONV[..], pos], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|x| x.unwrap()).collect();
+        rows.into_iter().filter_map(|(t, s, r, b)| Some((<[u8; 8]>::try_from(t.as_slice()).unwrap(), s.min(r), ContentObject::decode(&b).ok().filter(|o| matches!(Content::parse(o), Ok(Content::Disappearing { .. })))?))).find(|(t, from, _)| sent >= *from || descends(t)).map(|x| x.0)
+    }
+
+    /// A message: id, body, when it was received, position, parents.
+    type Msg = (u64, Vec<u8>, u64, i64, Vec<u64>);
+
+    /// Writes messages as rows only, all the contact's.
+    fn rows(d: &mut Db, all: &[Msg]) {
+        d.store
+            .transaction(|tx, _| {
+                for (id, body, received, pos, parents) in all {
+                    let o = ContentObject::decode(body).unwrap();
+                    tx.execute(
+                        "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)",
+                        params![&CONV[..], &id.to_be_bytes()[..], &BOB[..], &[0u8; 16][..], o.sent_ms as i64, *received as i64, i64::from(o.ctype), body, pos],
+                    )?;
+                    for p in parents {
+                        tx.execute("INSERT INTO message_parent (conv_id, message_id, parent_id) VALUES (?1, ?2, ?3)", params![&CONV[..], &id.to_be_bytes()[..], &p.to_be_bytes()[..]])?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// One pass and a walk for each timer say the same, on random graphs: messages and
+    /// timers with clocks that run ahead and behind, up to four parents each, and rows that look
+    /// like timers and are none. Also when several messages are read together.
+    #[test]
+    fn one_pass_finds_the_timers_that_a_walk_for_each_found() {
+        let mut r = TestRng::seeded(77);
+        let mut n = move |below: u64| rand_core::Rng::next_u64(&mut r) % below;
+        let (mut by_graph, mut by_time, mut none) = (0, 0, 0);
+        for g in 0..60 {
+            let mut d = db(&format!("timer-random-{g}"));
+            d.store.conn().execute("UPDATE conversation SET timer_base_s = 77", []).unwrap();
+            let len = 2 + n(40);
+            let mut all = Vec::new();
+            for k in 0..len {
+                let at = (T0 + k * 1_000).saturating_add_signed([0, 0, 0, 30_000, -30_000, 9_000_000][n(6) as usize]);
+                let body = match n(5) {
+                    0 | 1 => timer(at, 3_600 * (k as u32 + 1)),
+                    _ => obj(ctype::TEXT, at, b"x".to_vec()),
+                };
+                let mut parents: Vec<u64> = (0..n(5)).filter(|_| k > 0).map(|_| n(k)).collect();
+                parents.sort_unstable();
+                parents.dedup();
+                all.push((k, body, T0 + k * 1_000 + n(20_000), k as i64 * 10, parents));
+            }
+            rows(&mut d, &all);
+            // a row that looks like a timer and is none
+            d.store.conn().execute("UPDATE message SET content_type = 8 WHERE message_id = ?1 AND content_type = 1", [&n(len).to_be_bytes()[..]]).unwrap();
+            d.store
+                .transaction(|tx, _| {
+                    let want: Vec<Option<[u8; 8]>> = (0..len).map(|k| timer_by_many_walks(tx, &k.to_be_bytes())).collect();
+                    let mut pass = Vec::new();
+                    each_timer(tx, &CONV, 0, i64::MAX, |_, t| pass.push(t.map(|t| t.id)))?;
+                    assert_eq!(pass, want, "graph {g}: one pass");
+                    for (k, w) in want.iter().enumerate() {
+                        let (_, sent) = place(tx, &CONV, &(k as u64).to_be_bytes())?;
+                        match timer_by_time(tx, &CONV, k as i64 * 10, sent)?.map(|t| t.id) {
+                            _ if w.is_none() => none += 1,
+                            t if t == *w => by_time += 1,
+                            _ => by_graph += 1,
+                        }
+                    }
+                    // read together: some of them, in any order
+                    for _ in 0..4 {
+                        let ids: Vec<u64> = (0..len).filter(|_| n(3) == 0).collect();
+                        let got = seconds_for(tx, &CONV, &ids.iter().map(|k| k.to_be_bytes()).collect::<Vec<_>>())?;
+                        let one: Vec<i64> = ids.iter().map(|k| want[*k as usize].map_or(77, |t| 3_600 * (u64::from_be_bytes(t) as i64 + 1))).collect();
+                        assert_eq!(got, one, "graph {g}: {ids:?} read together");
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(by_graph > 50 && by_time > 200 && none > 50, "control: {by_graph} by the graph, {by_time} by time, {none} by none");
+    }
+
+    /// Review of 6c (Stand-in, issue #1, 7970252755): a contact whose clock is far ahead sends many
+    /// timers early in the chat. One reading and one more late timer must stay cheap much later,
+    /// whatever the number of timers (orch, 7970274729). Alone on a PC, in release, 200 timers and
+    /// 2 000 messages take 3 ms and 8 ms (86.5 s before). Judged by the growth with the timers, the
+    /// best of three each: a gate runs tests side by side, where the same work takes 100 times as long.
+    #[test]
+    fn many_timers_ahead_of_time_do_not_slow_a_chat_down() {
+        let mut few: Option<[std::time::Duration; 2]> = None;
+        for (timers, msgs) in [(1usize, 1_000usize), (50, 1_000), (200, 1_000), (200, 2_000)] {
+            let mut d = db(&format!("probe-{timers}-{msgs}"));
+            let far = T0 + 10 * 365 * 86_400_000;
+            let id = |k: usize| (k as u64 + 1).to_be_bytes();
+            d.store.transaction(|tx, _| {
+                for k in 0..timers + msgs {
+                    let body = if k < timers { timer(far + k as u64, 3_600) } else { obj(ctype::TEXT, T0 + k as u64, b"x".to_vec()) };
+                    let o = ContentObject::decode(&body).unwrap();
+                    tx.execute("INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, zeroblob(16), ?4, ?4, ?5, ?6, 1, 0, ?7)",
+                        params![&CONV[..], &id(k)[..], &BOB[..], o.sent_ms as i64, i64::from(o.ctype), body, k as i64 + 10])?;
+                    if k > 0 {
+                        tx.execute("INSERT INTO message_parent (conv_id, message_id, parent_id) VALUES (?1, ?2, ?3)", params![&CONV[..], &id(k)[..], &id(k - 1)[..]])?;
+                    }
+                }
+                Ok(())
+            }).unwrap();
+            let mut best = [std::time::Duration::MAX; 2];
+            let body = timer(T0 - 1, 3_600);
+            let late = [0xEEu8; 8];
+            for _ in 0..3 {
+                d.store.conn().execute("UPDATE message SET read_ms = NULL, expires_ms = NULL", []).unwrap();
+                d.store.conn().execute("DELETE FROM message WHERE message_id = ?1", [&late[..]]).unwrap();
+                let t = std::time::Instant::now();
+                d.store.transaction(|tx, _| read_messages(tx, &CONV, &ALICE, &[id(timers + msgs - 1)], T0 as i64 + 9_000_000).map(|_| ())).unwrap();
+                best[0] = best[0].min(t.elapsed());
+                // all of them were read long ago, without an expiry
+                d.store.conn().execute("UPDATE message SET read_ms = 5 WHERE content_type = 1", []).unwrap();
+                d.store.conn().execute("INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, zeroblob(16), ?4, ?4, 8, ?5, 1, 0, 1)",
+                    params![&CONV[..], &late[..], &BOB[..], T0 as i64 - 1, body]).unwrap();
+                let a = Arrival { conv: CONV, id: late, sender: BOB, own_account: ALICE, content: &body, graph_pos: 1, now_ms: T0, read_receipts: true };
+                let t = std::time::Instant::now();
+                d.store.transaction(|tx, _| settle(tx, std::slice::from_ref(&a), &THIS, &[(CONV, 1)].into()).map(|_| ())).unwrap();
+                best[1] = best[1].min(t.elapsed());
+            }
+            println!("{timers} timers, {msgs} messages: one reading {:?}, one late timer {:?}", best[0], best[1]);
+            let few = few.get_or_insert(best);
+            for (now, one) in best.iter().zip(few.iter()) {
+                // twice the messages are at most twice the time; the old way was 90 and 430 times
+                assert!(*now < *one * 12 + std::time::Duration::from_millis(50), "{timers} timers, {msgs} messages: {now:?}, with one timer and 1 000 messages {one:?}");
+            }
+        }
+    }
+
+    /// The same with more timers, all read together, and messages dated before every timer, so that only the
+    /// graph can tell: a contact sends `timers` with a clock far ahead, then a
+    /// long chat, and then one more timer that lands before them all. Its time grows with the
+    /// messages, not with messages times timers: 86.5 s before, for 200 and 2 000. The contact can
+    /// date its messages early too, so no message is later than any timer by its time.
+    #[test]
+    fn a_contacts_timers_cannot_hold_up_a_commit() {
+        for (timers, texts) in [(1u64, 1_000u64), (200, 1_000), (200, 2_000), (2_000, 2_000)] {
+            let mut d = db(&format!("timer-flood-{timers}-{texts}"));
+            let mut all = vec![(0, obj(ctype::TEXT, T0, b"first".to_vec()), T0, 0, vec![])];
+            for k in 1..=timers + texts {
+                let body = if k <= timers { timer(T0 + 1_000_000_000 + k, 3_600) } else { obj(ctype::TEXT, T0 - 5, b"x".to_vec()) };
+                all.push((k, body, T0 + k, k as i64 * 10, vec![k - 1]));
+            }
+            let late = timers + texts + 1;
+            all.push((late, timer(T0 - 100, 7_200), T0 + late, 5, vec![0]));
+            rows(&mut d, &all);
+            let ids: Vec<[u8; 8]> = (timers + 1..=timers + texts).map(|k| k.to_be_bytes()).collect();
+            let mut took = Vec::new();
+            d.store
+                .transaction(|tx, _| {
+                    let t = std::time::Instant::now();
+                    seconds_for(tx, &CONV, &ids[ids.len() - 1..])?;
+                    took.push(t.elapsed());
+                    let t = std::time::Instant::now();
+                    assert_eq!(read_messages(tx, &CONV, &ALICE, &ids, 9)?.len(), ids.len());
+                    took.push(t.elapsed());
+                    let n: i64 = tx.query_row("SELECT count(*) FROM message WHERE expires_ms = 9 + 3600000", [], |r| r.get(0))?;
+                    assert_eq!(n as u64, texts, "all under the last of the timers");
+                    tx.execute("UPDATE message SET expires_ms = NULL", [])?;
+                    let t = std::time::Instant::now();
+                    let mut fx = Vec::new();
+                    settle_late(tx, &CONV, 5, &ALICE, &THIS, &mut fx)?;
+                    took.push(t.elapsed());
+                    assert_eq!(fx.len() as u64, texts, "each is under the last of the timers, and gets it");
+                    Ok(())
+                })
+                .unwrap();
+            println!("{timers} timers ahead, {texts} messages: one reading {:?}, all read {:?}, one late timer {:?}", took[0], took[1], took[2]);
+            // far above what it takes, far below what it took: a machine at its limit passes
+            assert!(took.iter().all(|t| t.as_secs() < 15), "{took:?}");
+        }
+    }
+
+    /// The same messages in different orders (orch): the graph, its order and the first position that
+    /// changed are the engine's own, and every message is read as it comes, or all at the end. Read
+    /// at the end, each has the same expiry in every order: that of the timer it was sent under. Read
+    /// as they come, it has that one, or one it got from a timer that covered it when it was read
+    /// (an expiry that is set is never moved); it never stays when it should go.
+    #[test]
+    fn in_whatever_order_messages_come_they_expire_the_same() {
+        use hp_session::graph::{Graph, Node};
+        let mut r = TestRng::seeded(78);
+        let mut n = move |below: u64| rand_core::Rng::next_u64(&mut r) % below;
+        let (mut moved, mut linked) = (0, 0);
+        for g in 0..40 {
+            let len = 3 + n(12);
+            let id = |k: u64| (k + 1).to_be_bytes();
+            let all: Vec<(Vec<u8>, i64)> = (0..len)
+                .map(|k| {
+                    let at = (T0 + k * 1_000).saturating_add_signed([0, 0, 0, 30_000, -30_000, 9_000_000][n(6) as usize]);
+                    let mut parents: Vec<[u8; 8]> = (0..n(4)).filter(|_| k > 0).map(|_| id(k - 1 - n(k.min(4)))).collect();
+                    parents.sort_unstable();
+                    parents.dedup();
+                    let (ctype, payload) = match n(5) {
+                        0 => (ctype::DISAPPEARING, (3_600 * (k as u32 + 1)).to_be_bytes().to_vec()),
+                        1 => (ctype::DISAPPEARING, vec![0; 4]),
+                        _ => (ctype::TEXT, b"x".to_vec()),
+                    };
+                    (ContentObject { ctype, sent_ms: at, parents, payload }.encode().unwrap(), (at.min(T0 + k * 1_000 + n(20_000))) as i64)
+                })
+                .collect();
+            let mut want: Option<Vec<Option<i64>>> = None;
+            for o in 0..10 {
+                let at_once = o % 2 == 1;
+                let mut order: Vec<u64> = (0..len).collect();
+                for i in (1..order.len()).rev() {
+                    order.swap(i, n(i as u64 + 1) as usize);
+                }
+                let mut d = db(&format!("timer-orders-{g}-{o}"));
+                let (mut graph, mut last): (Graph, Option<Vec<[u8; 8]>>) = (Graph::default(), None);
+                // what each message was seen under when it was read
+                let mut seen: std::collections::BTreeMap<u64, i64> = std::collections::BTreeMap::new();
+                for k in &order {
+                    let (body, received) = &all[*k as usize];
+                    let c = ContentObject::decode(body).unwrap();
+                    graph.add(id(*k), Node { sent_ms: c.sent_ms, parents: c.parents.clone(), sender_account: BOB, sender_device: [0; 16], content: body.clone() });
+                    let now = graph.order();
+                    let first = crate::engine::first_changed(last.as_deref(), &now);
+                    let is_last = now.last() == Some(&id(*k));
+                    last = Some(now.clone());
+                    d.store
+                        .transaction(|tx, _| {
+                            tx.execute(
+                                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (?1, ?2, ?3, zeroblob(16), ?4, ?5, ?6, ?7, 1)",
+                                params![&CONV[..], &id(*k)[..], &BOB[..], c.sent_ms as i64, received, i64::from(c.ctype), body],
+                            )?;
+                            for p in &c.parents {
+                                tx.execute("INSERT INTO message_parent (conv_id, message_id, parent_id) VALUES (?1, ?2, ?3)", params![&CONV[..], &id(*k)[..], &p[..]])?;
+                            }
+                            for (pos, i) in now.iter().enumerate() {
+                                tx.execute("UPDATE message SET graph_pos = ?1 WHERE message_id = ?2", params![pos as i64, &i[..]])?;
+                            }
+                            let a = Arrival { conv: CONV, id: id(*k), sender: BOB, own_account: ALICE, content: body, graph_pos: 0, now_ms: T0, read_receipts: true };
+                            let late = if is_last { Default::default() } else { [(CONV, first as i64)].into() };
+                            settle(tx, &[a], &THIS, &late)?;
+                            if at_once && c.ctype == ctype::TEXT {
+                                read_messages(tx, &CONV, &ALICE, &[id(*k)], 5)?;
+                                seen.insert(*k, seconds_for(tx, &CONV, &[id(*k)])?[0]);
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                let (mut got, mut rule) = (Vec::new(), Vec::new());
+                d.store
+                    .transaction(|tx, _| {
+                        let texts: Vec<u64> = (0..len).filter(|k| ContentObject::decode(&all[*k as usize].0).unwrap().ctype == ctype::TEXT).collect();
+                        if !at_once {
+                            read_messages(tx, &CONV, &ALICE, &texts.iter().map(|k| id(*k)).collect::<Vec<_>>(), 5)?;
+                        }
+                        for k in &texts {
+                            got.push(tx.query_row("SELECT expires_ms FROM message WHERE message_id = ?1", [&id(*k)[..]], |r| r.get::<_, Option<i64>>(0))?);
+                            let s = timer_by_many_walks(tx, &id(*k)).map_or(0, |t| {
+                                let b = &all[(u64::from_be_bytes(t) - 1) as usize].0;
+                                if let Ok(Content::Disappearing { seconds }) = Content::parse(&ContentObject::decode(b).unwrap()) { i64::from(seconds) } else { 0 }
+                            });
+                            rule.push((s > 0).then_some(5 + s * 1_000));
+                        }
+                        for ((k, g1), r1) in texts.iter().zip(&got).zip(&rule) {
+                            let then = seen.get(k).copied().unwrap_or(0);
+                            if g1 != r1 {
+                                assert!(at_once && g1.is_some(), "graph {g}, order {order:?}: message {k} has {g1:?}, not {r1:?}");
+                                moved += 1;
+                            } else if at_once && r1.is_some() && then == 0 {
+                                linked += 1;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(want.get_or_insert_with(|| rule.clone()), &rule, "control: the rule itself does not depend on the order");
+            }
+        }
+        assert!(moved > 5 && linked > 20, "control: {moved} kept an earlier timer's expiry, {linked} got theirs from what came later");
+    }
+
+    /// A message that comes late can be the link: 4 was read, dated before the timer 8 that stands
+    /// before it, and nothing here said that it follows 8. Then 2 comes, which follows 8 and which
+    /// 4 follows. Until then 4 would have stayed for good.
+    #[test]
+    fn a_message_that_comes_late_links_another_to_its_timer() {
+        let mut d = db("timer-link");
+        arrive_in_graph(&mut d, 8, BOB, timer(T0 + 10_000, 3_600), 10, &[], &THIS);
+        arrive_in_graph(&mut d, 3, BOB, obj(ctype::TEXT, T0 + 20_000, b"beside it".to_vec()), 30, &[], &THIS);
+        arrive_in_graph(&mut d, 4, BOB, obj(ctype::TEXT, T0 + 5_000, b"after both".to_vec()), 40, &[2, 3], &THIS);
+        read_at(&mut d, 4, T0 + 50_000);
+        assert_eq!(times(&d, 4).1, None, "control: nothing says so yet");
+        let fx = arrive_in_graph(&mut d, 2, BOB, obj(ctype::TEXT, T0 + 15_000, b"the link".to_vec()), 20, &[8], &THIS);
+        assert_eq!(times(&d, 4).1, Some(T0 as i64 + 50_000 + HOUR));
+        assert!(fx.contains(&Effect::Changed { conv: CONV, id: [4; 8] }), "the app is told");
+        assert_eq!((times(&d, 2).1, times(&d, 3).1), (None, None), "not read yet");
+    }
+
+    /// While a history copy runs, a copied row can have the position of one that came live. A timer
+    /// counts for what stands after it only, whichever of the two rows was written first.
+    #[test]
+    fn a_timer_at_the_same_position_covers_nothing() {
+        for timer_first in [true, false] {
+            let mut d = db(&format!("timer-tie-{timer_first}"));
+            let mut both = vec![(8, timer(T0, 3_600), T0, 10, vec![]), (1, obj(ctype::TEXT, T0 + 5, b"x".to_vec()), T0 + 5, 10, vec![])];
+            if !timer_first {
+                both.reverse();
+            }
+            both.push((2, obj(ctype::TEXT, T0 + 6, b"y".to_vec()), T0 + 6, 11, vec![]));
+            both.push((0, timer(T0 + 900, 0), T0 + 900, 9, vec![]));
+            rows(&mut d, &both);
+            let ids = [1u64, 2].map(u64::to_be_bytes);
+            d.store.transaction(|tx, _| { assert_eq!(seconds_for(tx, &CONV, &ids)?, vec![0, 3_600]); Ok(()) }).unwrap();
+        }
+    }
+
+    /// A timer counts from its receiving at the latest: one dated a year ahead covers what is sent
+    /// after it came though the graph does not say so, and nothing that was sent before.
+    #[test]
+    fn a_timer_dated_ahead_counts_from_its_receiving() {
+        let mut d = db("timer-ahead");
+        let year = 31_536_000_000;
+        rows(&mut d, &[
+            (1, obj(ctype::TEXT, T0 + 900, b"before it came".to_vec()), T0 + 5_000, 30, vec![]),
+            (2, obj(ctype::TEXT, T0 + 1_000, b"after it came".to_vec()), T0 + 5_000, 40, vec![]),
+            (8, timer(T0 + year, 3_600), T0 + 1_000, 20, vec![]),
+        ]);
+        let ids = [1u64, 2].map(u64::to_be_bytes);
+        d.store.transaction(|tx, _| { assert_eq!(seconds_for(tx, &CONV, &ids)?, vec![0, 3_600]); Ok(()) }).unwrap();
     }
 
     /// Turned on, and off again; the first of the two comes last. The conversation stays without a

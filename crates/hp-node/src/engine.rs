@@ -2359,6 +2359,8 @@ impl Engine {
         // delivery), so every position from the first arrival's on is rewritten
         type Repos = Vec<([u8; 16], Vec<(i64, [u8; 8])>)>;
         let mut repos: Repos = Vec::new();
+        // where a message is here that comes after one that came: from which position on
+        let mut late: BTreeMap<[u8; 16], i64> = BTreeMap::new();
         for (conv, ids) in std::mem::take(&mut live.reorder) {
             let Some(g) = live.dev.graphs.get(&conv) else { continue };
             let order = g.order();
@@ -2367,7 +2369,12 @@ impl Engine {
             let _ = &ids;
             let first = first_changed(live.last_order.get(&conv).map(|v| v.as_slice()), &order);
             live.last_order.insert(conv, order.clone());
-            repos.push((conv_of(&conv), order.into_iter().enumerate().skip(first).map(|(i, id)| (i as i64, id)).collect()));
+            let c = conv_of(&conv);
+            let came: BTreeSet<[u8; 8]> = arrivals.iter().filter(|a| a.conv == c).map(|a| a.id).collect();
+            if !order.iter().rev().take(came.len()).all(|id| came.contains(id)) {
+                late.insert(c, first as i64);
+            }
+            repos.push((c, order.into_iter().enumerate().skip(first).map(|(i, id)| (i as i64, id)).collect()));
         }
         let mut gone_rows: Vec<i64> = Vec::new();
         let r = sstore::commit_rows(&mut live.store, &mut live.dev, &out, now, &mut *self.plat.rng, |tx| {
@@ -2385,10 +2392,9 @@ impl Engine {
                 }
             }
             // by the graph's order, so after its positions are written
-            for a in &arrivals {
-                let v = view::Arrival { conv: a.conv, id: a.id, sender: a.sender, own_account: own, content: &a.content, graph_pos: a.graph_pos, now_ms: now, read_receipts: rr };
-                fx.extend(view::settle(tx, &v, &own_device)?);
-            }
+            let came: Vec<view::Arrival<'_>> =
+                arrivals.iter().map(|a| view::Arrival { conv: a.conv, id: a.id, sender: a.sender, own_account: own, content: &a.content, graph_pos: a.graph_pos, now_ms: now, read_receipts: rr }).collect();
+            fx.extend(view::settle(tx, &came, &own_device, &late)?);
             for (peer, at, ids) in &own_reads {
                 fx.extend(view::read_elsewhere(tx, &conv_of(peer), &own, ids, *at, now)?);
             }
@@ -3750,13 +3756,8 @@ impl Live {
                 let it = st.query_map(params![&conv[..], &own[..], pos], |r| r.get(0))?;
                 it.collect::<Result<_, _>>()?
             };
-            for id in rows {
-                if let Ok(i) = <[u8; 8]>::try_from(id.as_slice())
-                    && view::read_message(tx, conv, &own, &i, now as i64)?
-                {
-                    ids.push(i);
-                }
-            }
+            let rows: Vec<[u8; 8]> = rows.iter().filter_map(|r| r.as_slice().try_into().ok()).collect();
+            ids = view::read_messages(tx, conv, &own, &rows, now as i64)?;
             Ok(())
         });
         if r.is_err() {

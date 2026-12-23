@@ -1002,7 +1002,7 @@ fn the_timer_a_chat_had_at_the_link_covers_what_was_sent_under_it() {
             let a = crate::view::Arrival { conv, id: [id; 8], sender: BOB, own_account: p.ea.account_id, content: &body, graph_pos: pos, now_ms: T0 + t, read_receipts: true };
             ns.transaction(|tx, _| {
                 crate::view::arrive(tx, &a)?;
-                crate::view::settle(tx, &a, &[9; 16]).map(|_| ())
+                crate::view::settle(tx, std::slice::from_ref(&a), &[9; 16], &Default::default()).map(|_| ())
             })
             .unwrap();
         }

@@ -1056,3 +1056,33 @@ fn receipts_kept_before_the_copy_apply_to_what_it_brings() {
     };
     assert_eq!(left, vec![vec![0x99; 8]], "the one whose message did not come");
 }
+
+/// A timer counts from its receiving at the latest, and on a new device that is when the device it
+/// was copied from received it, not when the copy came: a message dated after that is under it on
+/// both, and one dated before it on neither.
+#[test]
+fn a_copied_timer_counts_from_when_it_was_first_received() {
+    let mut e = store("timer-e");
+    let mut n = store("timer-n");
+    for s in [&e, &n] {
+        contact(s, &BOB);
+        conv(s, &BOB);
+    }
+    msg(&e, &BOB, 1, &BOB, 5_000, vec![]); // sent at 1 001, stands after the timer
+    msg(&e, &BOB, 9, &BOB, 5_000, vec![]); // sent at 1 009
+    let year = 31_536_000_000u64;
+    let on = ContentObject { ctype: ctype::DISAPPEARING, sent_ms: year, parents: vec![], payload: 3_600u32.to_be_bytes().to_vec() }.encode().unwrap();
+    e.conn()
+        .execute(
+            "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, 1005, 8, ?6, 1, 2, 0)",
+            params![&cv(&BOB)[..], &[8u8; 8][..], &BOB[..], &[7u8; 16][..], year as i64, on],
+        )
+        .unwrap();
+    copy(&mut e, &mut n, 1_000_000);
+    for s in [&mut e, &mut n] {
+        s.transaction(|tx, _| crate::view::read_messages(tx, &cv(&BOB), &ALICE, &[[1; 8], [9; 8]], 2_000_000).map(|r| assert_eq!(r.len(), 2))).unwrap();
+        let mut st = s.conn().prepare("SELECT expires_ms FROM message WHERE content_type = 1 ORDER BY message_id").unwrap();
+        let got: Vec<Option<i64>> = st.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
+        assert_eq!(got, vec![None, Some(2_000_000 + 3_600_000)]);
+    }
+}
