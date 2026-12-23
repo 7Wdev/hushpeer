@@ -785,8 +785,11 @@ pub const PAIR_KEYS_HELD: usize = 2;
 pub const PAIR_TRIES: usize = PAIR_KEYS_HELD * (MANIFEST_MAX_DEVICES as usize - 1);
 /// A pair key is replaced after this long, so that a copied one heals (as `SPK_ROTATION`).
 pub const PAIR_KEY_ROTATION: Duration = secs(7 * DAY);
-/// The maker of a pair key repeats its message this often until it is confirmed.
+/// The maker of a pair key sends its message again after this long until it is confirmed. The wait
+/// doubles with each time, up to `PAIR_KEY_REPEAT_MAX`, while nothing comes from that device.
 pub const PAIR_KEY_REPEAT: Duration = secs(DAY);
+/// The longest wait between two messages of a key that is not confirmed.
+pub const PAIR_KEY_REPEAT_MAX: Duration = secs(8 * DAY);
 /// Every device sends a pair frame on every link when it comes up, then this often.
 pub const PAIR_FRAME_EVERY: Duration = secs(15 * MIN);
 /// Pair frames checked per second per link; the rest are counted, not checked.

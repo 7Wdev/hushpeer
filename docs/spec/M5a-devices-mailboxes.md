@@ -661,7 +661,7 @@ A malformed frame closes the link. At most `PAIR_CHECK_RATE` (4) a second are ch
 A proof never opens content: what comes over the link has to open in the session, as on any link. `LINK_BINDING` is not sent to own devices any more, and one from an own device is ignored.
 
 **The keys.** One key for each pair of own devices, 32 random bytes, made by the one with the lower `device_id`. It goes to the other inside their session, as content type `PAIR_KEY` (`0x1D`, §7.4), in the own conversation, straight from that device; it is never a sync op, since those reach the third device too.
-1. The maker stores the key and the message's outbox rows in one commit, and sends the message again once a day (`PAIR_KEY_REPEAT`) until it is confirmed.
+1. The maker stores the key and the message's outbox rows in one commit, and sends the message again until it is confirmed: after a day (`PAIR_KEY_REPEAT`), then after two, four and eight, and every eight days from there (`PAIR_KEY_REPEAT_MAX`), so that a device that is off for a month costs 5 messages with their minting, not 30. As soon as anything comes from that device the wait is a day again, counted from the last message: it goes at once if that is longer ago. A message that was dropped with old envelopes goes again now, and changes no wait (orch, issue #1, 7996796099).
 2. The other end stores the key and its confirmation's rows in one commit. It takes only a key made later than those it holds, and keeps two (`PAIR_KEYS_HELD`). The same key again is confirmed again.
 3. The maker's slots are under the newest confirmed key (the very first at once), the other end's under its newest. Both accept both. A slot that fits under the new key confirms it too, and the older one goes.
 4. Every `PAIR_KEY_ROTATION` (7 days) the maker makes a new one, once the last is confirmed. An unconfirmed key is never replaced, so two devices that are apart for weeks still share one.
@@ -1334,7 +1334,8 @@ None of the HLD §17 constants changes. New ones: the owner decided those marked
 | `PAIR_KEYS_HELD` | 2 keys for each own other device (§4.6) | implementation (orch, 2026-12-23) |
 | `PAIR_TRIES` | 14 = 2 × 7 keyed hashes for each frame checked (§4.6) | implementation (follows) |
 | `PAIR_KEY_ROTATION` | 7 days (§4.6) | implementation (orch, 2026-12-23) |
-| `PAIR_KEY_REPEAT` | 1 day: a key not confirmed yet is sent again (§4.6) | implementation (orch, 2026-12-23) |
+| `PAIR_KEY_REPEAT` | 1 day: a key not confirmed yet is sent again (§4.6); the wait doubles while nothing comes from that device | implementation (orch, 2026-12-23) |
+| `PAIR_KEY_REPEAT_MAX` | 8 days: the longest such wait (§4.6) | implementation (orch, 2026-12-23) |
 | `PAIR_FRAME_EVERY` | 15 min (§4.6) | implementation (orch, 2026-12-23) |
 | `PAIR_CHECK_RATE` | 4 pair frames checked a second on a link (§4.6) | implementation (orch, 2026-12-23) |
 | `DEVICE_LABEL_MAX` | 32 B | implementation |

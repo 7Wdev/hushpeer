@@ -35,7 +35,7 @@ pub(crate) struct Pairing {
     known: Option<Vec<[u8; 16]>>,
     /// When the keys were last looked after ([`pair::upkeep`]).
     checked_ms: u64,
-    /// When the messages of keys not confirmed yet go again (`PAIR_KEY_REPEAT`).
+    /// The next daily run: a key made under a clock that ran fast is replaced only then.
     daily_ms: Option<u64>,
     /// Tests only: the frames of an engine with neither an account nor links.
     #[cfg(test)]
@@ -187,6 +187,13 @@ impl Engine {
                 Err(e) => trace(format_args!("pair key not taken: {e:?}")),
             }
         }
+        // a device that was off is there again: a key that waits for it goes daily from here on
+        for d in std::mem::take(&mut live.pair_from) {
+            if let Some(c) = ring.back(&d) {
+                live.pair_changes.push(c);
+                live.dirty = true;
+            }
+        }
         // as the sync ops: nothing to an own device before an own manifest that waits (R1)
         let again = live.pair_again;
         let due = changed || again || now >= self.pairing.checked_ms.saturating_add(ROTATION_CHECK_MS) || now < self.pairing.checked_ms;
@@ -197,13 +204,13 @@ impl Engine {
         live.pair_again = false;
         let every = PAIR_KEY_REPEAT.as_millis() as u64;
         let at = *self.pairing.daily_ms.get_or_insert_with(|| crate::repair::setting_u64(&live.store, SETTING_DAILY).unwrap_or(0));
-        let daily = again || hp_identity::due::reached(at, every, now);
+        let daily = hp_identity::due::reached(at, every, now);
         if daily {
             let next = now.saturating_add(every);
             self.pairing.daily_ms = Some(next);
             crate::repair::set_setting_u64(&mut live.store, SETTING_DAILY, next);
         }
-        let steps = pair::upkeep(&live.store, ring, |d| live.dev.active_session(&own, d).is_some(), daily, now, rng);
+        let steps = pair::upkeep(&live.store, ring, |d| live.dev.active_session(&own, d).is_some(), daily, again, now, rng);
         match steps {
             Ok(steps) => steps.into_iter().for_each(|s| live.pair_send(s, now, rng)),
             Err(e) => trace(format_args!("pair keys not looked after: {e:?}")),
@@ -537,6 +544,40 @@ mod tests {
         let sent = w.run(20);
         assert_eq!(sent.map(|s| s.iter().filter(|p| is_pair(p)).count()), [1, 1]);
         assert_eq!(w.proven(7), [true, true]);
+        w.end();
+    }
+
+    /// A key's message is lost while the other device is off, and the wait for the next one doubles.
+    /// Then something comes from that device: the key goes to it again within a minute or two.
+    #[test]
+    fn a_device_that_comes_back_gets_its_key_at_once() {
+        let mut w = Two::new("pair-back", 215);
+        for s in &mut w.s {
+            s.eng.commit_and_release();
+        }
+        let maker = usize::from(w.dev(0) > w.dev(1));
+        let tries = |w: &mut Two| w.live(maker).store.conn().query_row("SELECT tries FROM own_pair_key", [], |r| r.get::<_, i64>(0)).unwrap();
+        let day = 86_400_000;
+        for (wait, want) in [(day, 1), (day, 1), (day, 2), (day, 2)] {
+            w.wait(wait);
+            w.s[maker].eng.commit_and_release();
+            w.live(maker).store.conn().execute("DELETE FROM outbox", []).unwrap();
+            assert_eq!(tries(&mut w), want);
+        }
+        // the other end's digest, or anything else
+        let now = w.now();
+        let Engine { live, plat, .. } = &mut w.s[1 - maker].eng;
+        let l = live.as_mut().unwrap();
+        l.repair.made(&mut l.store, &l.account, SyncBody::Block { account_id: X, blocked_ms: now, source: 1 }, now, &mut *plat.rng);
+        l.dirty = true;
+        w.s[1 - maker].eng.commit_and_release();
+        w.run(2);
+        w.post();
+        w.wait(ROTATION_CHECK_MS);
+        w.s[maker].eng.commit_and_release();
+        w.post();
+        assert_eq!(w.keys(1 - maker).len(), 1, "it has the key");
+        assert_eq!(w.keys(maker)[0].1, 1, "and has confirmed it");
         w.end();
     }
 

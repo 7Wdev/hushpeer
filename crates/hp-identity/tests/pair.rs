@@ -18,7 +18,8 @@ use hp_store::Store;
 use hp_wire::pair::{PairFrame, PairKeyMsg};
 use hp_wire::SecretKey32;
 
-const DAY: u64 = 86_400_000;
+const HOUR: u64 = 3_600_000;
+const DAY: u64 = 24 * HOUR;
 const WEEK: u64 = 7 * DAY;
 const S: [u8; 32] = [0x51; 32];
 
@@ -38,7 +39,7 @@ impl Side {
     }
     fn upkeep(&mut self, daily: bool, now: u64) -> Vec<Step> {
         let ring = self.ring();
-        pair::upkeep(&self.store, &ring, |_| true, daily, now, &mut self.rng).unwrap()
+        pair::upkeep(&self.store, &ring, |_| true, daily, false, now, &mut self.rng).unwrap()
     }
     fn commit(&mut self, change: Option<Change>) -> bool {
         let c: Vec<Change> = change.into_iter().collect();
@@ -196,32 +197,70 @@ fn a_key_changes_after_seven_days_and_the_old_one_goes_when_the_new_one_is_confi
     assert!(!w.m.upkeep(false, n1 + WEEK).is_empty());
 }
 
-/// An unconfirmed key is repeated daily, always the same one, and never replaced, so two devices
-/// that are apart for months still share the last one both have.
+/// An unconfirmed key is always the same one and never replaced, so two devices that are apart for
+/// months still share the last one both have. Its message goes again after 1, 2, 4 and 8 days, and
+/// then every 8, while nothing comes from the other end: 5 times in a month, not 30. Once something
+/// does, the waits begin again, and it goes at once if the last one was over a day ago.
 #[test]
-fn an_unconfirmed_key_is_repeated_daily_and_never_replaced() {
+fn an_unconfirmed_key_is_repeated_less_and_less_often_and_never_replaced() {
     let mut w = two("pk-apart", 7020);
-    let mid = w.m.id();
+    let (mid, tid) = (w.m.id(), w.t.id());
     w.change(T0);
     let s = w.m.upkeep(false, T0 + WEEK).remove(0);
     let first = s.msg.as_ref().unwrap().encode().unwrap();
     w.m.commit(s.change);
+    assert!(w.m.ring().back(&tid).is_none(), "a day apart as it is");
+    let mut went = Vec::new();
     let mut last = None;
-    for d in 1..60 {
-        let now = T0 + WEEK + d * DAY;
-        assert!(w.m.upkeep(false, now).is_empty(), "between the daily runs nothing goes");
-        let mut r = w.m.upkeep(true, now);
-        assert_eq!(r.len(), 1);
-        let r = r.remove(0);
-        assert!(r.change.is_none());
-        assert_eq!(r.msg.as_ref().unwrap().encode().unwrap()[..], first[..], "the same key");
-        assert_eq!(w.link(true, now), (true, true), "by the old one");
-        last = r.msg;
+    for h in 1..57 * 24 {
+        let now = T0 + WEEK + h * HOUR;
+        for r in w.m.upkeep(h % 24 == 5, now) {
+            assert_eq!(r.msg.as_ref().unwrap().encode().unwrap()[..], first[..], "the same key");
+            w.m.commit(r.change);
+            went.push(h as f64 / 24.0);
+            last = r.msg;
+        }
+        if h % 24 == 0 {
+            assert_eq!(w.link(true, now), (true, true), "by the old one");
+        }
+    }
+    assert_eq!(went, [1.0, 3.0, 7.0, 15.0, 23.0, 31.0, 39.0, 47.0, 55.0]);
+    // something came from it on day 57
+    let back = w.m.ring().back(&tid);
+    assert!(back.is_some());
+    w.m.commit(back);
+    assert!(w.m.ring().back(&tid).is_none(), "once");
+    for (d, n) in [(57, 1), (57, 0), (58, 0), (59, 1)] {
+        let r = w.m.upkeep(false, T0 + WEEK + d * DAY);
+        assert_eq!(r.len(), n, "day {d}");
+        for r in r {
+            w.m.commit(r.change);
+        }
     }
     let a = w.t.receive(&mid, &last.unwrap()).unwrap();
     w.t.commit(a.change);
+    assert!(w.t.ring().back(&mid).is_none(), "nothing to repeat at the end that makes none");
     assert_eq!(w.link(true, T0 + 70 * DAY), (true, true));
     assert_eq!(w.m.keys(), vec![(T0 + WEEK, true)], "the other end's slot confirmed it");
+    assert!(w.m.ring().back(&tid).is_none(), "nor for a key that is confirmed");
+}
+
+/// A key's message that was dropped goes again now, whatever the wait, and the waits stay as they
+/// were. A time of the last one from a clock that ran fast doesn't stop it.
+#[test]
+fn a_dropped_message_goes_again_now_and_a_fast_clock_stops_none() {
+    let mut w = two("pk-again", 7025);
+    let s = w.m.upkeep(false, T0).remove(0);
+    w.m.commit(s.change);
+    let ring = w.m.ring();
+    let mut r = pair::upkeep(&w.m.store, &ring, |_| true, false, true, T0 + 1, &mut w.m.rng).unwrap();
+    assert!(matches!(r[..], [Step { msg: Some(PairKeyMsg::Give { .. }), change: Some(Change::Sent { tries: 0, .. }), .. }]));
+    w.m.commit(r.remove(0).change);
+    assert!(w.m.upkeep(false, T0 + DAY).is_empty(), "a day after that one");
+    assert_eq!(w.m.upkeep(false, T0 + DAY + 1).len(), 1);
+    // the clock ran a year ahead when it last went
+    w.m.store.conn().execute("UPDATE own_pair_key SET sent_ms = sent_ms + ?1, tries = 40", [365 * DAY as i64]).unwrap();
+    assert_eq!(w.m.upkeep(false, T0 + 2 * DAY).len(), 1);
 }
 
 /// A stop, or a lost message, at every point of a change: before and after each commit. The daily

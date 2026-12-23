@@ -247,10 +247,13 @@ CREATE TABLE session_day (           -- the tick that last counted a day on quie
 -- other device, by which two own devices prove a link to each other. The newest and, until that is
 -- confirmed, the one before it (PAIR_KEYS_HELD). made_ms names the key; the device with the lower id
 -- makes it. confirmed: the other end has shown that it holds the key. key_sealed: 32 B under the
--- device key. Never in a backup or a device link's transfer; deleted in the commit that takes a
--- manifest without the device. row_key = device_id ‖ u64(made_ms).
+-- device key. sent_ms: when the maker last sent it; tries: how often it was sent again since
+-- anything came from that device (PAIR_KEY_REPEAT). Never in a backup or a device link's transfer;
+-- deleted in the commit that takes a manifest without the device.
+-- row_key = device_id ‖ u64(made_ms).
 CREATE TABLE own_pair_key (
   device_id BLOB NOT NULL CHECK (length(device_id) = 16),
   made_ms INTEGER NOT NULL, key_sealed BLOB NOT NULL,
   confirmed INTEGER NOT NULL CHECK (confirmed IN (0, 1)),
+  sent_ms INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0 CHECK (tries >= 0),
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (device_id, made_ms));

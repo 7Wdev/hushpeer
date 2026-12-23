@@ -24,7 +24,7 @@
 use hp_crypto::{derive_key, keyed_hash, labels, SecretBytes};
 use hp_store::sql::{params, OptionalExtension, Transaction};
 use hp_store::Store;
-use hp_wire::consts::{DEVICE_ID_LEN, MANIFEST_MAX_DEVICES, PAIR_CHECK_RATE, PAIR_FRAME_EVERY, PAIR_KEYS_HELD, PAIR_KEY_ROTATION, PAIR_SLOTS, PAIR_SLOT_LEN, PAIR_TRIES};
+use hp_wire::consts::{DEVICE_ID_LEN, MANIFEST_MAX_DEVICES, PAIR_CHECK_RATE, PAIR_FRAME_EVERY, PAIR_KEYS_HELD, PAIR_KEY_REPEAT, PAIR_KEY_REPEAT_MAX, PAIR_KEY_ROTATION, PAIR_SLOTS, PAIR_SLOT_LEN, PAIR_TRIES};
 use hp_wire::pair::{PairFrame, PairKeyMsg};
 use hp_wire::{ErrorKind, Field, Manifest, SecretKey32, WireError};
 use rand_core::CryptoRng;
@@ -84,6 +84,18 @@ struct Held {
     made_ms: u64,
     key: SecretBytes<32>,
     confirmed: bool,
+    /// The maker's: when the key last went, and how often again since anything came from `device`.
+    sent_ms: u64,
+    tries: u32,
+}
+
+impl Held {
+    /// Whether the key's message is due again: `PAIR_KEY_REPEAT` after the last, and twice as long
+    /// each time that nothing came from the device since, up to `PAIR_KEY_REPEAT_MAX`.
+    fn again(&self, now_ms: u64) -> bool {
+        let (first, max) = (PAIR_KEY_REPEAT.as_millis() as u64, PAIR_KEY_REPEAT_MAX.as_millis() as u64);
+        due::due(self.sent_ms, first.saturating_mul(1 << self.tries.min(32)).min(max), now_ms)
+    }
 }
 
 /// A received slot that fitted: the own device it comes from, and the key it is under.
@@ -130,17 +142,17 @@ impl PairRing {
         ring.me = account.device.device_id;
         let (m, _) = crate::account::load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
         ring.others = others_of(&m, &ring.me);
-        let mut st = store.conn().prepare("SELECT device_id, made_ms, key_sealed, confirmed FROM own_pair_key ORDER BY device_id, made_ms DESC")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, i64>(3)?)))?;
+        let mut st = store.conn().prepare("SELECT device_id, made_ms, key_sealed, confirmed, sent_ms, tries FROM own_pair_key ORDER BY device_id, made_ms DESC")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?)))?;
         for row in rows {
-            let (d, made, sealed, confirmed) = row?;
+            let (d, made, sealed, confirmed, sent, tries) = row?;
             let device: Dev = arr(&d, "own_pair_key.device_id")?;
             let made_ms = u64::try_from(made).map_err(|_| IdentityError::Corrupt("own_pair_key.made_ms"))?;
             if !ring.others.contains(&device) || ring.of(&device).count() >= PAIR_KEYS_HELD {
                 continue;
             }
             let key = store.sealer().open_array::<32>(TABLE, COLUMN, &row_key(&device, made_ms), &sealed)?;
-            ring.held.push(Held { device, made_ms, key, confirmed: confirmed == 1 });
+            ring.held.push(Held { device, made_ms, key, confirmed: confirmed == 1, sent_ms: u64::try_from(sent).unwrap_or(0), tries: u32::try_from(tries).unwrap_or(u32::MAX) });
         }
         Ok(ring)
     }
@@ -223,6 +235,13 @@ impl PairRing {
     pub fn heard(&self, hit: &Hit) -> Option<Change> {
         let news = self.of(&hit.device).any(|h| (h.made_ms == hit.made_ms && !h.confirmed) || h.made_ms < hit.made_ms);
         news.then_some(Change::Confirmed { device: hit.device, made_ms: hit.made_ms })
+    }
+
+    /// Something came from own device `d`, so it is there: the message of a key that it hasn't
+    /// confirmed goes again after `PAIR_KEY_REPEAT` from here on. `None` when it does already.
+    pub fn back(&self, d: &Dev) -> Option<Change> {
+        let h = self.of(d).next()?;
+        (self.makes(d) && !h.confirmed && h.tries > 0).then_some(Change::Sent { device: *d, made_ms: h.made_ms, sent_ms: h.sent_ms, tries: 0 })
     }
 }
 
@@ -337,8 +356,11 @@ fn row_key(device: &Dev, made_ms: u64) -> [u8; DEVICE_ID_LEN + 8] {
 
 /// What [`commit`] writes, in the transaction that writes the rows of the message it goes with.
 pub enum Change {
-    /// A new key with `device`, made here or received, sealed.
-    Stored { device: Dev, made_ms: u64, sealed: Vec<u8> },
+    /// A new key with `device`, made here or received, sealed. `sent_ms`: when it went, if made here.
+    Stored { device: Dev, made_ms: u64, sealed: Vec<u8>, sent_ms: u64 },
+    /// The key's message went again at `sent_ms`, for the `tries`th time since anything came from
+    /// `device`.
+    Sent { device: Dev, made_ms: u64, sent_ms: u64, tries: u32 },
     /// `device` has shown that it holds this key.
     Confirmed { device: Dev, made_ms: u64 },
 }
@@ -347,6 +369,7 @@ impl core::fmt::Debug for Change {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Stored { .. } => "Stored(..)",
+            Self::Sent { .. } => "Sent(..)",
             Self::Confirmed { .. } => "Confirmed(..)",
         })
     }
@@ -366,12 +389,14 @@ fn give(h: &Held) -> PairKeyMsg {
 
 /// This device's part as the maker, for each own other device that `reach` says a message can go
 /// to: the first key at once, a new one `PAIR_KEY_ROTATION` after the last was made, once that one
-/// is confirmed, and, when `daily`, the message of an unconfirmed key again. An unconfirmed key is
-/// never replaced, so two devices that are apart for weeks still share one.
+/// is confirmed, and the message of an unconfirmed key again: a day after it last went, then two
+/// days, four and eight, while nothing comes from that device ([`PairRing::back`]), or now when
+/// `again` (its message was dropped). An unconfirmed key is never replaced, so two devices that are
+/// apart for weeks still share one.
 ///
 /// A key made under a clock that ran fast is replaced now, but only when `daily`: the next one's
 /// time has to be later still, so it would be due at once again.
-pub fn upkeep(store: &Store, ring: &PairRing, reach: impl Fn(&Dev) -> bool, daily: bool, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Step>> {
+pub fn upkeep(store: &Store, ring: &PairRing, reach: impl Fn(&Dev) -> bool, daily: bool, again: bool, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Step>> {
     let mut out = Vec::new();
     for d in ring.others.iter().filter(|d| ring.makes(d) && reach(d)) {
         let newest = ring.of(d).next();
@@ -379,8 +404,9 @@ pub fn upkeep(store: &Store, ring: &PairRing, reach: impl Fn(&Dev) -> bool, dail
             None => true,
             Some(h) if h.confirmed => (daily || !due::ahead(h.made_ms, now_ms)) && due::due(h.made_ms, PAIR_KEY_ROTATION.as_millis() as u64, now_ms),
             Some(h) => {
-                if daily {
-                    out.push(Step { to: *d, msg: Some(give(h)), change: None });
+                if again || h.again(now_ms) {
+                    let tries = if again { h.tries } else { h.tries.saturating_add(1) };
+                    out.push(Step { to: *d, msg: Some(give(h)), change: Some(Change::Sent { device: *d, made_ms: h.made_ms, sent_ms: now_ms, tries }) });
                 }
                 false
             }
@@ -392,9 +418,9 @@ pub fn upkeep(store: &Store, ring: &PairRing, reach: impl Fn(&Dev) -> bool, dail
             if i64::try_from(made_ms).is_err() {
                 continue;
             }
-            let h = Held { device: *d, made_ms, key: SecretBytes::random(rng), confirmed: false };
+            let h = Held { device: *d, made_ms, key: SecretBytes::random(rng), confirmed: false, sent_ms: now_ms, tries: 0 };
             let sealed = store.sealer().seal(rng, TABLE, COLUMN, &row_key(d, made_ms), h.key.expose_secret())?;
-            out.push(Step { to: *d, msg: Some(give(&h)), change: Some(Change::Stored { device: *d, made_ms, sealed }) });
+            out.push(Step { to: *d, msg: Some(give(&h)), change: Some(Change::Stored { device: *d, made_ms, sealed, sent_ms: now_ms }) });
         }
     }
     Ok(out)
@@ -418,7 +444,7 @@ pub fn receive(store: &Store, ring: &PairRing, from: &Dev, payload: &[u8], rng: 
                 if bool::from(h.key.expose_secret().ct_eq(key.expose_secret())) { confirm(None) } else { None }
             } else if ring.of(from).next().is_none_or(|h| made_ms > h.made_ms) {
                 let sealed = store.sealer().seal(rng, TABLE, COLUMN, &row_key(from, made_ms), key.expose_secret())?;
-                confirm(Some(Change::Stored { device: *from, made_ms, sealed }))
+                confirm(Some(Change::Stored { device: *from, made_ms, sealed, sent_ms: 0 }))
             } else {
                 None
             }
@@ -449,17 +475,21 @@ pub fn commit(tx: &Transaction<'_>, changes: &[Change]) -> core::result::Result<
     let mut deleted = 0;
     for c in changes {
         match c {
-            Change::Stored { device, made_ms, sealed } => {
+            Change::Stored { device, made_ms, sealed, sent_ms } => {
                 let newest: Option<i64> = tx.query_row("SELECT max(made_ms) FROM own_pair_key WHERE device_id = ?1", [&device[..]], |r| r.get(0))?;
                 let made = i64::try_from(*made_ms).unwrap_or(0);
                 if !others.contains(device) || made <= newest.unwrap_or(0) {
                     continue;
                 }
-                tx.execute("INSERT INTO own_pair_key (device_id, made_ms, key_sealed, confirmed) VALUES (?1, ?2, ?3, 0)", params![&device[..], made, sealed])?;
+                tx.execute("INSERT INTO own_pair_key (device_id, made_ms, key_sealed, confirmed, sent_ms) VALUES (?1, ?2, ?3, 0, ?4)", params![&device[..], made, sealed, i64::try_from(*sent_ms).unwrap_or(0)])?;
                 deleted += tx.execute(
                     "DELETE FROM own_pair_key WHERE device_id = ?1 AND made_ms NOT IN (SELECT made_ms FROM own_pair_key WHERE device_id = ?1 ORDER BY made_ms DESC LIMIT ?2)",
                     params![&device[..], PAIR_KEYS_HELD as i64],
                 )?;
+            }
+            Change::Sent { device, made_ms, sent_ms, tries } => {
+                let ms = |t: &u64| i64::try_from(*t).unwrap_or(0);
+                tx.execute("UPDATE own_pair_key SET sent_ms = ?3, tries = ?4 WHERE device_id = ?1 AND made_ms = ?2 AND confirmed = 0", params![&device[..], ms(made_ms), ms(sent_ms), i64::from(*tries)])?;
             }
             Change::Confirmed { device, made_ms } => {
                 let made = i64::try_from(*made_ms).unwrap_or(0);
@@ -507,7 +537,7 @@ mod tests {
         for d in r.others.clone() {
             let (lo, hi) = (me.min(d[0]), me.max(d[0]));
             for k in (0..keys as u8).rev() {
-                r.held.push(Held { device: d, made_ms: 5 + u64::from(k), key: SecretBytes::from_array([lo.wrapping_mul(16).wrapping_add(hi) ^ (k << 7); 32]), confirmed: k == 0 });
+                r.held.push(Held { device: d, made_ms: 5 + u64::from(k), key: SecretBytes::from_array([lo.wrapping_mul(16).wrapping_add(hi) ^ (k << 7); 32]), confirmed: k == 0, sent_ms: 0, tries: 0 });
             }
         }
         r

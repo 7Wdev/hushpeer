@@ -525,8 +525,10 @@ struct Live {
     sync_frames: Vec<(u64, Vec<u8>)>,
     /// M5a §4.6: the `PAIR_KEY`s own devices sent, for `Engine::pair_step`.
     pair_in: Vec<([u8; 16], hp_session::ControlPayload)>,
+    /// The own other devices that something came from in this step.
+    pair_from: BTreeSet<[u8; 16]>,
     /// What changes in `own_pair_key` with this step's commit. A failed commit drops it with the
-    /// message it goes with; the daily repeat brings both again.
+    /// message it goes with; the repeat brings both again.
     pair_changes: Vec<hp_identity::pair::Change>,
     /// `own_pair_key` changed: the ring is loaded again before the next step's commit.
     pair_reload: bool,
@@ -1211,6 +1213,7 @@ impl Engine {
             gaps_out: Vec::new(),
             sync_frames: Vec::new(),
             pair_in: Vec::new(),
+            pair_from: BTreeSet::new(),
             pair_changes: Vec::new(),
             pair_reload: false,
             pair_again: false,
@@ -4482,6 +4485,12 @@ impl Live {
     fn session_events(&mut self, evs: Vec<SEv>, api_ev: &mpsc::UnboundedSender<Event>, now: u64) {
         let own = self.account.account_id;
         for e in evs {
+            // M5a §4.6: an own device that something came from (it acknowledges messages too)
+            if let SEv::PeerAck { account, device } | SEv::Control { account, device, .. } | SEv::Ephemeral { account, device, .. } = &e
+                && *account == own
+            {
+                self.pair_from.insert(*device);
+            }
             match e {
                 SEv::Msg { conv, id, content, direct, from_peer } => {
                     let Ok(obj) = ContentObject::decode(&content) else { continue };
@@ -6166,6 +6175,19 @@ mod binding_tests {
             for x in [M, (A.0, [9; 16]), (M.0, A.1)] {
                 assert_eq!(binding_link(&at_b, ka, &va, &x), None);
             }
+        }
+    }
+
+    /// The values as the spec's vector has them (§15.15), computed apart from this code.
+    #[test]
+    fn the_value_is_as_written() {
+        let secret: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let me: DevKey = ([0xA1; 32], [0xD1; 16]);
+        for (dialed, want) in [
+            (true, [0xC1, 0xA1, 0x4D, 0xCA, 0xC9, 0xC7, 0xA1, 0xBC, 0x00, 0x97, 0xE0, 0x46, 0x46, 0x94, 0xBE, 0xF9]),
+            (false, [0xC1, 0xE9, 0x41, 0xC8, 0xC2, 0xDB, 0x9E, 0x33, 0xDD, 0x72, 0xB3, 0x9B, 0xD7, 0x8B, 0xFD, 0xBC]),
+        ] {
+            assert_eq!(sent(&BindValues::of(&secret, dialed), &me), (!dialed, want));
         }
     }
 

@@ -29,6 +29,7 @@ fn constants() {
     assert_eq!(PAIR_KEY_ROTATION, SPK_ROTATION);
     assert_eq!(PAIR_FRAME_EVERY.as_secs(), 15 * 60);
     assert_eq!(PAIR_KEY_REPEAT.as_secs(), 86_400);
+    assert_eq!(PAIR_KEY_REPEAT_MAX, 8 * PAIR_KEY_REPEAT);
     assert_eq!(PAIR_CHECK_RATE, 4);
 }
 
