@@ -1996,16 +1996,21 @@ impl Engine {
             // rotates (batched, at most one per KEY_ROTATION_BATCH) and goes to every remaining
             // contact; presence follows the new addr_key and the old tags lapse after AKS_OLD_LISTEN
             Command::Block { conv } => {
-                let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
+                // the inviter of a join under way too, known here by its join alone
+                let Some(peer) = live.peer_of(&conv.0).or_else(|| live.joining_inviter(&conv.0).map(|(a, _)| a)) else {
+                    return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation");
+                };
                 if peer == live.account.account_id {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "own account");
                 }
+                let join = live.joins_under_way();
                 // M5a §4.2: the own other devices block it too, by the op made in the block's own
                 // transaction (Stand-in's review of 6b, point 3)
                 if let Err(e) = hp_identity::syncstore::block_with_op(&mut live.store, live.repair.key(), &live.account, &peer, BLOCK_SOURCE_CONTACT, now) {
                     return err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}"));
                 }
                 live.dev.block(peer);
+                live.end_join(&peer, &join, now, rng);
                 live.dev.link_devices.retain(|(a, _)| *a != peer);
                 live.backup_dirty = true;
                 live.contacts.remove(&peer);
@@ -2048,7 +2053,10 @@ impl Engine {
                 Err(e) => err(&self.ev, Some(id), ErrorKind::NotAllowed, &format!("{e:?}")),
             },
             Command::Unblock { conv } => {
-                let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
+                // the inviter of a join that the block ended may have left nothing but the block
+                let Some(peer) = live.peer_of(&conv.0).or_else(|| live.dev.blocked.iter().find(|a| conv_of(a) == conv.0).copied()) else {
+                    return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation");
+                };
                 // M5a §4.3: the Unblock names the Block stored here (with none, none goes), made
                 // in the unblock's own transaction (Stand-in's review of 6b, point 3)
                 if let Err(e) = hp_identity::syncstore::unblock_with_op(&mut live.store, live.repair.key(), &live.account, &peer, now) {
@@ -3933,6 +3941,7 @@ impl Live {
     /// own device's op changed here reaches the session layer and the app. `true` when the
     /// contacts changed.
     fn repair_step(&mut self, now: u64, rng: &mut dyn CryptoRng, ev: &mpsc::UnboundedSender<Event>) -> bool {
+        let joins = self.joins_under_way();
         let step = self.repair.step(&mut self.store, &self.account, &mut self.dev, now, rng);
         let own = self.account.account_id;
         if !step.evs.is_empty() {
@@ -3943,6 +3952,9 @@ impl Live {
         }
         let mut refresh = false;
         for f in step.effects {
+            if let hp_identity::syncstore::Effect::Blocked(acc) = &f {
+                self.end_join(acc, &joins, now, rng);
+            }
             refresh |= self.sync_effect(f, ev);
         }
         refresh
@@ -4509,6 +4521,32 @@ impl Live {
 
     /// The joiner's request (M1a §6.4–§6.6): a real setup in invite mode, sent as fragments to the
     /// invite tag.
+    /// The joins under way and what each has on its way out, before a step that may block an
+    /// inviter (`end_join`).
+    fn joins_under_way(&self) -> Vec<([u8; 32], account::JoinOut)> {
+        account::joins_under_way(self.store.conn()).unwrap_or_else(|e| {
+            trace(format_args!("joins under way: {e:?}"));
+            Vec::new()
+        })
+    }
+
+    /// A block of `inviter`, whose rows are gone (`account::end_join`), ends its join here too
+    /// (orch's ruling, 2026-12-23): the first request being built (the build's result finds nothing
+    /// and is dropped) or re-built, its rows of this step that are not in the outbox yet, and its
+    /// bundles in the router. `joins` is what `joins_under_way` said before the block.
+    fn end_join(&mut self, inviter: &[u8; 32], joins: &[([u8; 32], account::JoinOut)], now: u64, rng: &mut dyn CryptoRng) {
+        let Some((_, join)) = joins.iter().find(|(a, _)| a == inviter) else { return };
+        self.pending_requests.remove(inviter);
+        self.request_jobs.retain(|j| j.inviter != *inviter);
+        self.resending.remove(inviter);
+        self.out.retain(|r| r.to_account.as_ref() != Some(inviter) && !(r.kind == 2 && r.tag0.is_some() && r.tag0 == join.tag));
+        if !join.bundles.is_empty() {
+            let outs = self.router.step(RIn::DropOwn(join.bundles.clone()), now, rng);
+            self.handle_router(outs, now, rng);
+        }
+        trace(format_args!("a join under way ended with a block of its inviter"));
+    }
+
     /// M4 §15.21: the inviter of a join under way whose conversation is `conv`, with the join's
     /// state (1 waiting for the bundle, 2 request sent, 3 acknowledged).
     fn joining_inviter(&self, conv: &[u8; 16]) -> Option<([u8; 32], i64)> {
@@ -4719,7 +4757,10 @@ impl Live {
         let Some(secret) = self.request_secret(&inviter) else { return };
         let ls: Option<Vec<u8>> = self.store.conn().query_row("SELECT link_sealed FROM joining WHERE inviter_account = ?1", [&inviter[..]], |r| r.get(0)).ok();
         let Some(link) = ls.and_then(|ls| open_link(&self.store, &ls)) else { return };
-        if state != Some(2) {
+        // built for this join: one that ended (a block) can have been followed by a new one meanwhile
+        let setup: Option<Vec<u8>> = self.store.conn().query_row("SELECT setup FROM joining WHERE inviter_account = ?1", [&inviter[..]], |r| r.get(0)).ok().flatten();
+        let ours = hp_wire::ContactRequest::decode(req).is_ok_and(|r| setup.is_some_and(|s| s == r.setup));
+        if state != Some(2) || !ours {
             return;
         }
         let sec = InviteSecrets::derive(&SecretBytes::from_array(*link.seed.expose_secret()));
@@ -6976,9 +7017,15 @@ mod forget_hold_tests {
         repair: Repair,
     }
 
-    /// N's removal of `acc` reaches E's engine in their session, and E follows, as in a step.
     fn removed_on_n(eng: &mut Engine, n: &mut OnN, acc: [u8; 32], now: u64, rng: &mut TestRng) {
-        n.repair.made(&mut n.store, &n.account, SyncBody::ContactRemoved { account_id: acc }, now);
+        op_on_n(eng, n, SyncBody::ContactRemoved { account_id: acc }, now, rng);
+    }
+
+    /// N's op `body` (a removal, a block, an unblock) reaches E's engine in their session, and E
+    /// follows, as in a step.
+    fn op_on_n(eng: &mut Engine, n: &mut OnN, body: SyncBody, now: u64, rng: &mut TestRng) {
+        let changed = !matches!(body, SyncBody::Unblock { .. });
+        n.repair.made(&mut n.store, &n.account, body, now);
         let st = n.repair.step(&mut n.store, &n.account, &mut n.dev, now, rng);
         // as the commit does: the op left
         let sent = n.repair.take_sent();
@@ -6996,7 +7043,7 @@ mod forget_hold_tests {
                 live.session_events(out, &ev, now);
             }
         }
-        assert!(live.repair_step(now, rng, &ev), "the contacts changed");
+        assert_eq!(live.repair_step(now, rng, &ev), changed, "whether the contacts changed");
         eng.refresh_contacts();
         eng.refresh_extra_tags();
         eng.commit_and_release();
@@ -7118,6 +7165,137 @@ mod forget_hold_tests {
         drop((store_p, vault_p));
         let _ = std::fs::remove_dir_all(&dir_p);
         cleanup(eng, rt, dirs);
+    }
+
+    /// A join under way ends with a block of the inviter (orch's ruling, 2026-12-23), made here or
+    /// on own device N: at every stage nothing of it is left, in the store, in memory or in the
+    /// router, so nothing more goes to the inviter, no result of its request's build brings it
+    /// back, and the first messages queued for it are never sent. Once unblocked, a new invite is
+    /// joined as any other.
+    #[test]
+    fn a_block_ends_a_join_under_way_and_a_new_invite_joins_again() {
+        for (seed, by_op) in [(96, false), (97, true)] {
+            let o = linked(&format!("fh-endjoin-{by_op}"), seed);
+            let Own { dirs, vault_e, mut store_e, mut dev_e, store_n, n, dev_n, mut rng, .. } = o;
+            hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+            drop((store_e, dev_e));
+            let dir_p = std::env::temp_dir().join(format!("hp-node-fh-endjoin-{by_op}-p-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir_p);
+            let mut vault_p = InMemoryVault::new(&mut rng);
+            let (mut store_p, p) = Account::create(&dir_p, &mut vault_p, &mut NoAuth, &mut rng, T0, "P").unwrap();
+            let (pa, pd) = (p.account_id, p.device.device_id);
+            let conv = ConvId(super::conv_of(&pa));
+            let now = T0 + 1_000;
+            let (mut eng, rt, _evr) = start(&dirs[0], Box::new(vault_e), now);
+            let mut n = OnN { repair: Repair::new(&store_n, T0), store: store_n, account: n, dev: dev_n };
+            let ev = eng.ev.clone();
+
+            // the invite is opened and a first message written; `stage` 1: its bundle opened, the
+            // request being built; 2: the request queued in this step; 3: its bundles in the router
+            for stage in 0..4u64 {
+                let at = now + 10 * stage;
+                let (link, sealed) = invite_of(&mut store_p, &p, &mut rng);
+                eng.command(1, Command::OpenInvite { link: link.to_link().unwrap() });
+                eng.command(2, Command::SendText { conv, text: "hi".into(), reply_to: None, preview: None });
+                let live = eng.live.as_mut().unwrap();
+                let queued: i64 = live.store.conn().query_row("SELECT count(*) FROM join_queue", [], |r| r.get(0)).unwrap();
+                assert_eq!((join_state(&live.store, &pa), queued), (Some(1), 1), "stage {stage}");
+                let mut job = None;
+                if stage >= 1 {
+                    live.identity_op(IdOp::Bundle(sealed), at, &mut rng, &ev);
+                    assert_eq!((live.pending_requests.len(), live.request_jobs.len()), (1, 1));
+                    job = live.request_jobs.first().map(|j| {
+                        let (req, _) = hp_identity::invite::build_request_on(j.kind, j.invite_tag, j.work, j.setup.clone(), 1).unwrap();
+                        (j.build, req)
+                    });
+                }
+                if stage >= 2 {
+                    let (build, req) = job.take().unwrap();
+                    live.request_jobs.clear();
+                    assert!(live.identity_op(IdOp::RequestBuilt(pa, build, Some(req)), at, &mut rng, &ev));
+                    live.resending.insert(pa);
+                    assert_eq!(join_state(&live.store, &pa), Some(2));
+                    eng.refresh_contacts();
+                    let live = eng.live.as_mut().unwrap();
+                    live.flush_join_queues(at, &mut rng);
+                    assert!(live.out.iter().any(|r| r.kind == 2) && live.out.iter().any(|r| r.to_account == Some(pa)), "the request and the first message");
+                }
+                if stage == 3 {
+                    eng.commit_and_release();
+                    let rows: Vec<(i64, Vec<u8>, Option<Vec<u8>>)> = {
+                        let c = eng.live.as_ref().unwrap().store.conn();
+                        let mut st = c.prepare("SELECT out_id, envelope, tag0 FROM outbox WHERE kind = 2 OR to_account = ?1").unwrap();
+                        st.query_map([&pa[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|x| x.unwrap()).collect()
+                    };
+                    let built: Vec<_> = rows
+                        .into_iter()
+                        .map(|(row, env, tag)| {
+                            let tag = tag.and_then(|t| t.try_into().ok()).unwrap_or([1; 8]);
+                            (row, crate::outbound::unstamped(&env.try_into().unwrap(), tag, None, at + 86_400_000, &mut rng).unwrap(), Vec::new())
+                        })
+                        .collect();
+                    let k = built.len();
+                    assert!(k > 1);
+                    eng.input(super::EngineInput::Built(built));
+                    eng.commit_and_release();
+                    assert_eq!(eng.live.as_ref().unwrap().router.sendable(0).1, k, "the router holds them");
+                }
+
+                if by_op {
+                    op_on_n(&mut eng, &mut n, SyncBody::Block { account_id: pa, blocked_ms: at, source: 1 }, at, &mut rng);
+                } else {
+                    eng.command(3, Command::Block { conv });
+                    eng.commit_and_release();
+                }
+                let live = eng.live.as_mut().unwrap();
+                assert!(account::blocked(&live.store, &pa).unwrap(), "stage {stage}, by an op: {by_op}");
+                assert_eq!(join_state(&live.store, &pa), None, "stage {stage}: the join ended");
+                for q in ["SELECT count(*) FROM join_queue", "SELECT count(*) FROM contact_route", "SELECT count(*) FROM outbox WHERE kind = 2"] {
+                    assert_eq!(live.store.conn().query_row(q, [], |r| r.get::<_, i64>(0)).unwrap(), 0, "stage {stage}: {q}");
+                }
+                let to_p: i64 = live.store.conn().query_row("SELECT count(*) FROM outbox WHERE to_account = ?1", [&pa[..]], |r| r.get(0)).unwrap();
+                assert_eq!(to_p, 0, "stage {stage}");
+                assert!(live.pending_requests.is_empty() && live.request_jobs.is_empty() && live.resending.is_empty(), "stage {stage}");
+                assert_eq!(live.router.sendable(0).1, 0, "stage {stage}: nothing for P in the router");
+                assert!(live.dev.active_session(&pa, &pd).is_none() && !live.contacts.contains_key(&pa));
+                // the request's build ends after the block
+                if let Some((build, req)) = job {
+                    assert!(!live.identity_op(IdOp::RequestBuilt(pa, build, Some(req)), at, &mut rng, &ev));
+                }
+                live.flush_join_queues(at, &mut rng);
+                assert!(!live.out.iter().any(|r| r.to_account == Some(pa) || r.kind == 2), "stage {stage}: nothing more goes to P");
+                assert!(!lists(&eng, &pa));
+
+                if by_op {
+                    let undo = hp_identity::syncstore::unblock_bodies(n.store.conn(), &pa).unwrap();
+                    for body in undo {
+                        op_on_n(&mut eng, &mut n, body, at + 1, &mut rng);
+                    }
+                } else {
+                    eng.command(4, Command::Unblock { conv });
+                }
+                let live = eng.live.as_ref().unwrap();
+                assert!(!account::blocked(&live.store, &pa).unwrap() && !live.dev.blocked.contains(&pa), "stage {stage}: unblocked");
+                assert_eq!(join_state(&live.store, &pa), None, "an unblock does not bring the join back");
+            }
+
+            // a new invite is joined to its end
+            let (link, sealed) = invite_of(&mut store_p, &p, &mut rng);
+            eng.command(1, Command::OpenInvite { link: link.to_link().unwrap() });
+            let live = eng.live.as_mut().unwrap();
+            live.identity_op(IdOp::Bundle(sealed), now + 90, &mut rng, &ev);
+            let j = live.request_jobs.pop().unwrap();
+            let (req, _) = hp_identity::invite::build_request_on(j.kind, j.invite_tag, j.work, j.setup, 1).unwrap();
+            assert!(live.identity_op(IdOp::RequestBuilt(pa, j.build, Some(req)), now + 90, &mut rng, &ev));
+            assert!(live.dev.active_session(&pa, &pd).is_some());
+            let aks = account::own_aks(&store_p, &p).unwrap().encode().unwrap().to_vec();
+            live.identity_op(IdOp::Control(pa, ctype::ADDRESS_KEY_SET, zeroize::Zeroizing::new(aks), Some(pd)), now + 91, &mut rng, &ev);
+            assert_eq!(join_state(&live.store, &pa), Some(4));
+            assert_eq!(account::contact_state(&live.store, &pa).unwrap(), Some(false), "P is a contact");
+            drop((store_p, vault_p));
+            let _ = std::fs::remove_dir_all(&dir_p);
+            cleanup(eng, rt, dirs);
+        }
     }
 
     /// A blocked inviter's finished join goes too, so once unblocked a setup from its device

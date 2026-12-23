@@ -266,9 +266,11 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result
             if was {
                 return Ok(None);
             }
-            // every session, a join's under way too: nothing is taken from a blocked account
+            // every session, and a join under way with all it has: nothing is taken from a blocked
+            // account and nothing goes to it
             tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account[..]])?;
             drop_contact_state(tx, account)?;
+            crate::account::end_join(tx, account)?;
             Ok(Some(Effect::Blocked(*account)))
         }
         None if was && !st.blocks.is_empty() => {

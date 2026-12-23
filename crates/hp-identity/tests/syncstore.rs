@@ -876,9 +876,9 @@ fn sessions(s: &Store) -> Vec<u8> {
     st.query_map([], |r| Ok(r.get::<_, Vec<u8>>(0)?[0])).unwrap().map(|x| x.unwrap()).collect()
 }
 
-/// At every way a contact goes, its finished join goes in the same transaction and a join under
-/// way stays. A removal leaves that join's session, the only one the inviter answers in, and no
-/// other; a block leaves none.
+/// At every way a contact goes, its finished join goes in the same transaction. A removal leaves a
+/// join under way, with its session, the only one the inviter answers in, and no other; a block
+/// ends it too (orch's ruling, 2026-12-23) and leaves no session.
 #[test]
 fn a_finished_join_goes_with_its_contact_and_one_under_way_stays() {
     // an own device's ContactRemoved, and one made here
@@ -896,13 +896,13 @@ fn a_finished_join_goes_with_its_contact_and_one_under_way_stays() {
     for acc in [X, Y] {
         syncstore::make_op(&mut p.n_store, &p.hk, &on, block(acc), T0 + 20).unwrap();
     }
-    assert_eq!((join_states(&p.n_store), sessions(&p.n_store)), (vec![(Y[0], 2)], vec![]));
+    assert_eq!((join_states(&p.n_store), sessions(&p.n_store)), (vec![], vec![]));
     let mut a = Node::new("ss-join-b", 970);
     put_joins(&a.store);
     for acc in [X, Y] {
         account::block(&mut a.store, &acc, 1, T0).unwrap();
     }
-    assert_eq!((join_states(&a.store), sessions(&a.store)), (vec![(Y[0], 2)], vec![]));
+    assert_eq!((join_states(&a.store), sessions(&a.store)), (vec![], vec![]));
 
     // a provisional contact that lapses (X, Y) and one whose manifest does not fit its claim
     let mut a = Node::new("ss-join-p", 980);
@@ -924,4 +924,44 @@ fn a_finished_join_goes_with_its_contact_and_one_under_way_stays() {
     provisional(&a.store, &X);
     assert!(account::confirm_provisional(&mut a.store, &X, b"not a manifest", T0).unwrap().is_err());
     assert_eq!(join_states(&a.store), vec![(Y[0], 2)]);
+}
+
+/// A block ends a join under way with the account (orch's ruling, 2026-12-23): its row goes in the
+/// block's transaction, and with it what the join had queued: its request's fragments, the rows
+/// addressed to the inviter, the first messages waiting and the route to the invite tag. Another
+/// join's stay. The same here and by a `Block` from an own other device.
+#[test]
+fn a_block_ends_a_join_under_way_with_what_it_had_queued() {
+    let queued = |s: &Store, acc: &[u8; 32], state: i64| {
+        let tag = [acc[0]; 8];
+        let c = s.conn();
+        c.execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, created_ms) VALUES (?1, x'00', zeroblob(8), ?2, 0)", params![&acc[..], state]).unwrap();
+        c.execute("INSERT INTO contact_route (account_id, tag, until_ms) VALUES (?1, ?2, 1)", params![&acc[..], &tag[..]]).unwrap();
+        c.execute("INSERT INTO join_queue (inviter_account, content_type, payload, created_ms) VALUES (?1, 1, x'68', 0)", params![&acc[..]]).unwrap();
+        // a request fragment to the invite tag, and a session row to the inviter
+        c.execute("INSERT INTO outbox (envelope, created_ms, kind, tag0) VALUES (zeroblob(408), 0, 2, ?1)", params![&tag[..]]).unwrap();
+        c.execute("INSERT INTO outbox (envelope, created_ms, kind, to_account) VALUES (zeroblob(408), 0, 0, ?1)", params![&acc[..]]).unwrap();
+    };
+    let left = |s: &Store| {
+        let n = |t: &str| s.conn().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        (n("joining"), n("contact_route"), n("join_queue"), n("outbox"))
+    };
+    for (i, state) in [1, 2, 3].into_iter().enumerate() {
+        let i = i as u64;
+        let mut a = Node::new(&format!("ss-endjoin-{state}"), 1000 + i);
+        queued(&a.store, &X, state);
+        queued(&a.store, &Y, state);
+        account::block(&mut a.store, &Y, 1, T0).unwrap();
+        assert_eq!((join_states(&a.store), left(&a.store)), (vec![(X[0], state)], (1, 1, 1, 2)), "a block here, state {state}");
+    }
+    let mut p = linked("ss-endjoin-op", 1010);
+    let before = left(&p.n_store).3;
+    queued(&p.n_store, &X, 2);
+    queued(&p.n_store, &Y, 2);
+    let on = own_n(&p);
+    syncstore::make_op(&mut p.n_store, &p.hk, &on, block(Y), T0 + 20).unwrap();
+    assert_eq!((join_states(&p.n_store), left(&p.n_store)), (vec![(X[0], 2)], (1, 1, 1, 2 + before)), "a block by an op");
+    // a removal is not a block: a new invite under way stays with all it has
+    syncstore::make_op(&mut p.n_store, &p.hk, &on, SyncBody::ContactRemoved { account_id: X }, T0 + 30).unwrap();
+    assert_eq!(left(&p.n_store), (1, 1, 1, 2 + before));
 }
