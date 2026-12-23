@@ -417,8 +417,9 @@ pub struct Router {
     mine: HashMap<[u8; 8], Mine>,
     /// M5a §5.4: the serving owners' mailbox tags, tag → owners. Here and in the next two, a tag has
     /// more than one owner only when a contact gave this mailbox the keys of another one: the keys
-    /// are known to every contact of their owner, so no owner may win over another.
-    duty_mbox: HashMap<[u8; 8], Vec<[u8; 32]>>,
+    /// are known to every contact of their owner, so no owner may win over another. With the epoch
+    /// of the tag.
+    duty_mbox: HashMap<[u8; 8], (u64, Vec<[u8; 32]>)>,
     /// Owner device tags, 31 epochs: tag → (owner, device) and which of the owner's tag
     /// keys made it (0: the current one, then `MailboxDuty::prev_tag_keys`).
     duty_dev: HashMap<[u8; 8], Vec<(OwnerDevice, usize)>>,
@@ -653,15 +654,15 @@ impl Router {
         for d in &self.duties {
             let o = d.owner;
             // M5a §5.4 (orch Q-6d-1): a serving duty accepts a bundle under any of the owner's
-            // mailbox tags from `hold − 1` epochs back to the next `listen − 1` (a sender's slots
-            // 1 to 3 hold the build epoch and the next two), whether or not the interest filter
+            // mailbox tags from `hold − 1` epochs back to the next `listen − 1` (a sender's first
+            // tag of each mailbox is of the last of them), whether or not the interest filter
             // advertises it; a released one, or one whose quota holds nothing, accepts none and
             // only hands over what it holds
             if d.takes() {
                 for ep in e.saturating_sub(hold - 1)..=e.saturating_add(self.p.listen_epochs - 1) {
                     let t = tag(&d.mbox_key, TagKind::Mailbox, ep);
                     self.mine.entry(t).or_insert(Mine::Mailbox);
-                    self.duty_mbox.entry(t).or_default().push(o);
+                    self.duty_mbox.entry(t).or_insert((ep, Vec::new())).1.push(o);
                 }
             }
             let devices: BTreeSet<[u8; 16]> = d.owner_devices.iter().copied().collect();
@@ -741,6 +742,74 @@ impl Router {
         }
     }
 
+    /// The day a relay or mailbox copy came: its time in that store less the store's hold, so that
+    /// a restart does not change it. (A relay copy whose header ends within the 72 h seems to have
+    /// come sooner than it did.)
+    fn came_epoch(&self, h: &Held) -> u64 {
+        let (until, hold) = if matches!(h.store, StoreKind::Mailbox(_)) { (h.stored_expiry_min, self.p.mailbox_hold_ms) } else { (h.relay_until_min, self.p.relay_hold_ms) };
+        epoch_of((u64::from(until) * 60_000).saturating_sub(hold))
+    }
+
+    /// M5a §5.4: a bundle that came before one of its mailbox tags was valid here (the first tag is
+    /// of the last day a mailbox lists, so a sender whose clock is ahead, by minutes near midnight,
+    /// makes one of the day after) goes into the owners' buckets once the tag is valid, as if it
+    /// came now: the same owners, quotas and time. Before, it stayed a relay's copy, which goes
+    /// after 72 h. One in another owner's bucket already joins theirs. What the buckets refuse
+    /// stays where it was. Not a copy carried since before the duty: its tag was valid when it
+    /// came, so it goes on as any does (`mine_held`).
+    fn take_newly_theirs(&mut self, out: &mut Vec<Output>) {
+        if self.duty_mbox.is_empty() {
+            return;
+        }
+        let ids: Vec<([u8; 16], BTreeSet<[u8; 32]>)> = self
+            .stores
+            .held
+            .iter()
+            .filter(|(id, h)| h.from != From::Own && !self.cloaked.contains(*id))
+            .filter_map(|(id, h)| {
+                let last = self.came_epoch(h).saturating_add(self.p.listen_epochs - 1);
+                let early: BTreeSet<[u8; 32]> = h.bundle.tags()[..4].iter().filter_map(|t| self.duty_mbox.get(t)).filter(|(ep, _)| *ep > last).flat_map(|(_, o)| o).copied().collect();
+                match h.store {
+                    StoreKind::Relay if !early.is_empty() && self.mine_of(&h.bundle) == Some(Mine::Mailbox) => Some((*id, self.mailbox_owners_of(&h.bundle))),
+                    StoreKind::Mailbox(_) if !early.iter().all(|o| self.stores.in_mailbox(id, o)) => Some((*id, early)),
+                    _ => None,
+                }
+            })
+            .collect();
+        let q = self.quotas();
+        for (id, owners) in ids {
+            // an earlier one of these may have taken its place
+            let Some(h) = self.stores.held.get(&id).cloned() else { continue };
+            let eligible = h.eligible_at_ms;
+            let mut ev = Vec::new();
+            let taken = if h.store == StoreKind::Relay {
+                self.stores.remove(&id);
+                let mut m = h.clone();
+                m.stored_expiry_min = min_of(self.now_ms + self.p.mailbox_hold_ms);
+                // one without a copy is held for the owner now (as `rehome`)
+                m.copies = m.copies.max(1);
+                let taken = matches!(self.stores.admit_mailbox(id, m, &owners, &q, &mut ev), Admit::Stored);
+                if taken {
+                    // a bucket's copy: what a neighbour did not take of the relay's gives none back
+                    self.handed.retain(|x| x.id != id);
+                    self.released.remove(&id);
+                } else {
+                    // its old place was just freed
+                    let _ = self.stores.admit(id, h, &q, &mut ev);
+                }
+                taken
+            } else {
+                owners.iter().fold(false, |any, o| (!self.stores.in_mailbox(&id, o) && self.stores.join_mailbox(&id, o, &q, &mut ev)) || any)
+            };
+            if taken && self.p.m3_f {
+                self.arrived.push((eligible, id));
+            }
+            for e in ev {
+                out.push(Output::Event(RouteEvent::Evicted { bundle_id: e }));
+            }
+        }
+    }
+
     /// The exact current tags this device listens for on links (spec §3.1): its own
     /// (`own_listen_tags`) and its duties' (`duty_tags`). The interest filter, and the simulator's
     /// oracle registry. Not for anchors: they get `own_listen_tags` only (M5a §5.4).
@@ -769,7 +838,8 @@ impl Router {
 
     /// M5a §5.4: the mailbox tags of the owners this device serves, for the current epoch and
     /// the next `TAG_LISTEN_EPOCHS − 1` (orch Q-6d-1: 4 epochs, so the filter keeps its 48-tag
-    /// size; a sender puts the build epoch and the next two in slots 1 to 3). They are in the
+    /// size; a sender's first tag of each mailbox is of the build epoch + 3, so that a mailbox lists
+    /// it on every day of the bundle's first four). They are in the
     /// interest filter on links only, never registered at anchors. A duty that takes nothing has none. The
     /// filter only advertises: a bundle under an older tag within the hold is still accepted.
     pub fn duty_tags(&self) -> Vec<[u8; 8]> {
@@ -1087,7 +1157,7 @@ impl Router {
     /// of them: a sender's slots may hold tags of several mailboxes of its recipient, and a
     /// contact of the recipient can have given this mailbox any of their keys as its own.
     fn mailbox_owners_of(&self, b: &Bundle) -> BTreeSet<[u8; 32]> {
-        b.tags()[..4].iter().filter_map(|t| self.duty_mbox.get(t)).flatten().copied().collect()
+        b.tags()[..4].iter().filter_map(|t| self.duty_mbox.get(t)).flat_map(|(_, o)| o).copied().collect()
     }
 
     /// M5a §5.4 (D′, C2): the owner devices that mailbox bundle `id` may go to, with the current
@@ -1493,8 +1563,12 @@ impl Router {
     }
 
     fn tick(&mut self, now_ms: u64, out: &mut Vec<Output>) {
+        let before = self.tags_epoch;
         let new = self.refresh_tags(now_ms);
         self.take_newly_mine(&new, out);
+        if self.tags_epoch != before {
+            self.take_newly_theirs(out);
+        }
         // M4c A6: one that waited `PARK_MS` is named to its sender, so it offers it again
         let (keep, over): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parked).into_iter().partition(|(_, at, _)| now_ms < at + PARK_MS);
         self.parked = keep;
