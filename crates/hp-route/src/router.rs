@@ -238,6 +238,8 @@ struct Link {
     /// never get it.
     anchor_sent: BTreeSet<[u8; 16]>,
     last_reeval: u64,
+    /// Summaries sent on this link (`queue_summary` changes their size with it).
+    summaries: u8,
     last_reach: u64,
     reach_sent: Option<BitFilter>,
     interest_period: u64,
@@ -1270,6 +1272,7 @@ impl Router {
             tokens_at: now_ms,
             peer_tokens_milli: u64::from(self.p.token_burst) * 1000,
             peer_tokens_at: now_ms,
+            summaries: 0,
             anchor_back: BTreeSet::new(),
             anchor_sent: BTreeSet::new(),
             last_reeval: now_ms,
@@ -1426,10 +1429,18 @@ impl Router {
             ids.extend(rel.into_iter().take(room));
         }
         let Some(k) = self.links.get(&link) else { return };
+        // One item in about 120 seems to be listed and is not, and with the link's fixed salt it
+        // stayed so while the list did not change: a bundle that a neighbour holds for this device
+        // was not offered for as long as the link lasted. So the size of the filter changes from
+        // one summary to the next (0 to 3 items that are no bundle), and with it every position.
+        let pad = if ids.is_empty() { 0 } else { usize::from(k.summaries % 4) };
+        ids.truncate(self.p.summary_max.saturating_sub(pad));
+        ids.extend((0..pad as u64).map(|i| (0, [0xFF - i as u8; 16])));
         let b = bloom_build(&k.salt, ids.iter().map(|(_, id)| &id[..]));
         let want = self.stores.held.iter().any(|(_, h)| h.copies == 1 && self.mine_of(&h.bundle).is_none());
         if let Some(k) = self.links.get_mut(&link) {
             k.last_reeval = now_ms;
+            k.summaries = k.summaries.wrapping_add(1);
             k.wanted_sketch = want;
             k.plan_pending = true;
         }

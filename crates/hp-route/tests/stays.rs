@@ -629,3 +629,41 @@ fn an_anchors_hold_is_not_lost_with_the_link_of_its_client() {
     assert_eq!(an_anchors_hold(Way::Alive), (vec![Case::D], 1), "control");
     assert_eq!(an_anchors_hold(Way::LosesBundles), (vec![Case::D], 1));
 }
+
+/// a relay has held X for a device since before their link came up. The
+/// device's summary seems to list X (a Bloom false positive, about 0.8 % for each bundle) and says the
+/// same every time while nothing else reaches it.
+#[test]
+fn a_bundle_for_the_peer_is_not_held_back_for_good_by_a_false_positive() {
+    let mut t = Net::new(vec![node(with(CopyBack::L), 1, T0), node(with(CopyBack::L), TO, T0)], T0);
+    let ys: Vec<Bundle> = (60..67).map(|s| bundle(tag_of(TO), s, 8, T0)).collect();
+    let ids: Vec<[u8; 16]> = ys.iter().map(|y| *y.bundle_id()).collect();
+    for y in ys {
+        t.r[1].step(Input::OracleBundle { bundle: y }, T0, &mut t.rng[1]);
+    }
+    let salt = link_salt(&[1; 32]);
+    let s = hp_route::filter::bloom_build(&salt, ids.iter().map(|i| &i[..]));
+    let mut rng = TestRng::seeded(77);
+    let x = (0..20_000u32)
+        .map(|_| {
+            let mut tags = [tag_of(TO); 5];
+            for t in &mut tags[1..] {
+                rng.fill_bytes(t);
+            }
+            let f = BundleFields { priority: 2, hops_left: 31, copies: 8, expiry: (T0 / MIN) as u32 + 72 * 60, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new([1; 408])) };
+            Bundle::new(BundleKind::Msg, f).unwrap()
+        })
+        .find(|x| bloom_test(&salt, &s, x.bundle_id()));
+    let mut x = x.expect("a false positive");
+    x.set_postage_nonce(postage_mint(x.bundle_id(), 4).unwrap());
+    let id = *x.bundle_id();
+    t.r[0].step(Input::OracleBundle { bundle: x }, T0, &mut t.rng[0]);
+    t.run(60);
+    t.up(1, 0, 1, Way::Alive);
+    let up = t.now;
+    while t.now < up + 3_600_000 && !t.to_session.contains(&(1, id)) {
+        t.run(1);
+    }
+    assert!(t.to_session.contains(&(1, id)), "not delivered in an hour on a standing link");
+    assert!(t.now - up < 120_000, "{} s", (t.now - up) / 1000);
+}
