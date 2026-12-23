@@ -2060,7 +2060,10 @@ impl Engine {
                 let _ = self.ev.send(Event::Blocked { conv, blocked: false });
             }
             Command::SendText { conv, text, reply_to, preview } => {
-                let Some(peer) = live.peer_of(&conv.0) else {
+                // an inviter who was a contact before still has its conversation here: with the new
+                // join waiting for its bundle and no session left, a first message like any other
+                let waits = |p: &[u8; 32]| live.joining_inviter(&conv.0).is_some_and(|(_, state)| state == 1) && !live.dev.sessions.iter().any(|s| s.peer_account == *p);
+                let Some(peer) = live.peer_of(&conv.0).filter(|p| !waits(p)) else {
                     // M4 §15.21: a first message to an inviter whose join is under way
                     if text.is_empty() {
                         return err(&self.ev, Some(id), ErrorKind::Invalid, "empty text");
@@ -7086,6 +7089,32 @@ mod forget_hold_tests {
         eng.refresh_contacts();
         let evs = setup_from(&p, &to_e, now + 5, &mut rng);
         assert_eq!(deliver(&mut eng.live.as_mut().unwrap().dev, 5_200, &evs, now + 5, &mut rng).last(), Some(&"ok"));
+        drop((store_p, vault_p));
+        let _ = std::fs::remove_dir_all(&dir_p);
+        cleanup(eng, rt, dirs);
+    }
+
+    /// A first message to an inviter who was a contact before (its conversation is still here) waits
+    /// for the join as any first message does. It used to be stored as sent with no session to
+    /// send it in, and was lost.
+    #[test]
+    fn a_first_message_to_a_former_contact_waits_for_the_new_join() {
+        let o = linked("fh-former", 98);
+        let Own { dirs, vault_e, store_e, dev_e, mut rng, .. } = o;
+        let dir_p = std::env::temp_dir().join(format!("hp-node-fh-former-p-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_p);
+        let mut vault_p = InMemoryVault::new(&mut rng);
+        let (mut store_p, p) = Account::create(&dir_p, &mut vault_p, &mut NoAuth, &mut rng, T0, "P").unwrap();
+        let conv = ConvId(super::conv_of(&p.account_id));
+        store_e.conn().execute("INSERT INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&conv.0[..], &p.account_id[..]]).unwrap();
+        drop((store_e, dev_e));
+        let (mut eng, rt, _evr) = start(&dirs[0], Box::new(vault_e), T0 + 1_000);
+        let (link, _) = invite_of(&mut store_p, &p, &mut rng);
+        eng.command(1, Command::OpenInvite { link: link.to_link().unwrap() });
+        eng.command(2, Command::SendText { conv, text: "hi again".into(), reply_to: None, preview: None });
+        let live = eng.live.as_ref().unwrap();
+        assert_eq!(live.store.conn().query_row("SELECT count(*) FROM join_queue", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "it waits for the join");
+        assert!(live.arrivals.is_empty(), "and is not stored as sent");
         drop((store_p, vault_p));
         let _ = std::fs::remove_dir_all(&dir_p);
         cleanup(eng, rt, dirs);
