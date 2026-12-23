@@ -7,7 +7,7 @@ use hp_crypto::test_rng::TestRng;
 use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
 use hp_route::filter::{bloom_test, link_salt};
 use hp_route::store::ITEM_SIZE;
-use hp_route::{commit_of, Case, Contribution, CopyBack, Input, LinkId, Output, PersistChange, RouteEvent, RouteParams, Router, TagSource};
+use hp_route::{commit_of, Case, Contribution, CopyBack, Input, LinkId, Output, OwnKept, OwnPlace, PersistChange, RouteEvent, RouteParams, Router, TagSource};
 use hp_wire::route::{split, Reassembly, RouteMsg, RoutePart};
 use hp_wire::{Bundle, BundleFields, BundleKind, Frame, FrameSize, Payload};
 use rand_core::Rng;
@@ -96,6 +96,25 @@ enum Way {
     LosesBundles,
 }
 
+/// What the relay store holds: when each row was written, a relay's (mailbox, blob) or what is kept of
+/// an own bundle.
+#[derive(Clone, Default)]
+struct Disk {
+    rows: BTreeMap<[u8; 16], (u64, Option<usize>, Vec<u8>)>,
+    own: BTreeMap<[u8; 16], (u64, OwnKept)>,
+}
+
+/// Where in a pull a device stops dead.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Stop {
+    /// Before the changes are written.
+    Before,
+    /// After that, before the frames leave.
+    Written,
+    /// After the frames left.
+    After,
+}
+
 struct Net {
     r: Vec<Router>,
     rng: Vec<TestRng>,
@@ -106,8 +125,12 @@ struct Net {
     seen: Vec<(u64, LinkId, Vec<u8>)>,
     given: Vec<(usize, LinkId, [u8; 16], Case)>,
     to_session: Vec<(usize, [u8; 16])>,
-    /// What router 0 told its driver: a bundle given to a stranger for the first time, and when.
-    first: Vec<([u8; 16], u64)>,
+    /// The relay store of router 0, and as it was before its last transaction. Written before the
+    /// frames of a pull leave, as the driver does.
+    disk: [Disk; 2],
+    /// Router 0 stops at its n-th pull that gives frames.
+    stop: Option<(usize, Stop)>,
+    pulls: usize,
     /// Whether a device that gets `x` acknowledges it.
     acks: bool,
 }
@@ -115,7 +138,7 @@ struct Net {
 impl Net {
     fn new(r: Vec<Router>, now: u64) -> Self {
         let rng = (0..r.len()).map(|i| TestRng::seeded(500 + i as u64)).collect();
-        Self { r, rng, links: BTreeMap::new(), now, seen: vec![], given: vec![], to_session: vec![], first: vec![], acks: false }
+        Self { r, rng, links: BTreeMap::new(), now, seen: vec![], given: vec![], to_session: vec![], disk: Default::default(), stop: None, pulls: 0, acks: false }
     }
     fn up(&mut self, l: LinkId, a: usize, b: usize, way: Way) {
         for i in [a, b] {
@@ -140,6 +163,7 @@ impl Net {
             for i in 0..self.r.len() {
                 self.r[i].step(Input::Tick, self.now, &mut self.rng[i]);
             }
+            self.write();
             let links: Vec<(LinkId, usize, usize)> = self.links.iter().map(|(l, (a, b, _))| (*l, *a, *b)).collect();
             loop {
                 let mut any = false;
@@ -153,9 +177,86 @@ impl Net {
             }
         }
     }
+    /// The driver's transaction on router 0's relay store.
+    fn write(&mut self) {
+        let changes = self.r[0].persist_changes();
+        if changes.is_empty() {
+            return;
+        }
+        self.disk[1] = self.disk[0].clone();
+        let d = &mut self.disk[0];
+        for c in changes {
+            match c {
+                PersistChange::Put { id, mailbox, blob, .. } => drop(d.rows.insert(id, (self.now, mailbox, blob))),
+                PersistChange::Remove { id, .. } => drop(d.rows.remove(&id)),
+                PersistChange::Own { id, kept: Some(k) } => drop(d.own.insert(id, (self.now, k))),
+                PersistChange::Own { id, kept: None } => drop(d.own.remove(&id)),
+            }
+        }
+    }
+    /// Router 0 stops dead: its links end.
+    fn die(&mut self) {
+        self.stop = None;
+        let links: Vec<(LinkId, usize)> = self.links.iter().filter(|(_, l)| l.0 == 0).map(|(l, x)| (*l, x.1)).collect();
+        for (l, to) in links {
+            self.links.remove(&l);
+            self.r[to].step(Input::LinkDown { link: l }, self.now, &mut self.rng[to]);
+        }
+    }
+    /// Router 0 starts again with `p`, on `disk`, as the driver does: the rows of the relay store and
+    /// the own bundles in the order they were written, then the own bundles it knows nothing of.
+    fn start_again(&mut self, p: RouteParams, disk: Disk, own: &[Bundle]) {
+        let now = self.now;
+        let mut r = node(p, 1, now);
+        let mut rng = TestRng::seeded(6);
+        enum Row {
+            Relayed(Option<usize>, Vec<u8>),
+            Own(Bundle, OwnKept),
+        }
+        let mut rows: Vec<(u64, [u8; 16], Row)> = disk.rows.iter().map(|(id, (at, m, b))| (*at, *id, Row::Relayed(*m, b.clone()))).collect();
+        let mut new = Vec::new();
+        for b in own {
+            match disk.own.get(b.bundle_id()) {
+                Some((at, k)) => rows.push((*at, *b.bundle_id(), Row::Own(b.clone(), *k))),
+                None => new.push(b.clone()),
+            }
+        }
+        rows.sort_by_key(|r| (r.0, r.1));
+        for (_, _, row) in rows {
+            match row {
+                Row::Relayed(mailbox, blob) => r.step(Input::Restore { blob, mailbox }, now, &mut rng),
+                Row::Own(bundle, k) => r.step(Input::OwnAgain { bundle, ack_secret: Some(SECRET), kept: Some(k) }, now, &mut rng),
+            };
+        }
+        for bundle in new {
+            r.step(Input::OwnAgain { bundle, ack_secret: Some(SECRET), kept: None }, now, &mut rng);
+        }
+        self.disk = [disk.clone(), disk];
+        self.r[0] = r;
+    }
     fn pull(&mut self, l: LinkId, from: usize, to: usize) -> bool {
+        if !self.links.contains_key(&l) {
+            return false;
+        }
         let mut any = false;
-        for o in self.r[from].step(Input::Pull { link: l, max_frames: 1_000 }, self.now, &mut self.rng[from]) {
+        let outs = self.r[from].step(Input::Pull { link: l, max_frames: 1_000 }, self.now, &mut self.rng[from]);
+        let mut stop = None;
+        if from == 0 {
+            if outs.iter().any(|o| matches!(o, Output::Frame { .. })) {
+                self.pulls += 1;
+                stop = self.stop.filter(|(n, _)| *n == self.pulls).map(|(_, s)| s);
+            }
+            if stop == Some(Stop::Before) {
+                self.die();
+                return false;
+            }
+            self.write();
+            if stop == Some(Stop::Written) {
+                self.die();
+                return false;
+            }
+        }
+        for o in outs {
             match o {
                 Output::Frame { plaintext, .. } => {
                     any = true;
@@ -181,9 +282,11 @@ impl Net {
                     }
                 }
                 Output::Event(RouteEvent::Transfer { bundle_id, case, .. }) => self.given.push((from, l, bundle_id, case)),
-                Output::Event(RouteEvent::Given { bundle_id, at_ms }) if from == 0 => self.first.push((bundle_id, at_ms)),
                 _ => {}
             }
+        }
+        if stop.is_some() {
+            self.die();
         }
         any
     }
@@ -252,6 +355,13 @@ struct Told {
     seen: Vec<(u64, LinkId, Vec<u8>)>,
     given: Vec<(usize, LinkId, [u8; 16], Case)>,
     held: Vec<bool>,
+}
+
+impl Told {
+    /// Each hand-over as link, first byte of the id, case.
+    fn brief(&self) -> Vec<(LinkId, u8, Case)> {
+        self.given.iter().map(|g| (g.1, g.2[0], g.3)).collect()
+    }
 }
 
 /// One holder of `x`, its author or a relay, under a neighbour that tries everything to tell:
@@ -369,7 +479,7 @@ fn what(pt: &[u8]) -> String {
 /// Compares, frame for frame, what the neighbours of an author and of a relay see.
 fn alike(name: &str, a: &Told, r: &Told) {
     assert_eq!(a.held, r.held, "{name}");
-    assert_eq!(a.given, r.given, "{name}");
+    assert!(a.given == r.given, "{name}: {:?} against {:?}", a.brief(), r.brief());
     for (x, y) in a.seen.iter().skip(a.since).zip(r.seen.iter().skip(r.since)) {
         assert!(x == y, "{name}: at {} s on link {}: {} against {} s on link {}: {}", (x.0 - T0) / 1000, x.1, what(&x.2), (y.0 - T0) / 1000, y.1, what(&y.2));
     }
@@ -615,26 +725,18 @@ fn bundles_without_copies_survive_a_restart_as_they_were() {
             let mut t = Net::new(vec![node(params(), 1, T0), node(params(), 2, T0), node(params(), TO, T0), node(params(), 5, T0)], T0);
             let x = bundle(tag_of(TO), 1, 8, T0);
             let id = *x.bundle_id();
-            give(&mut t.r[0], author, x, T0, &mut TestRng::seeded(3));
+            give(&mut t.r[0], author, x.clone(), T0, &mut TestRng::seeded(3));
             t.up(9, 1, 2, Way::Alive);
             t.run(25);
             t.up(10, 0, 1, Way::Alive);
             t.run(if confirmed { 70 } else { 3 });
             assert_eq!(t.r[0].stores().held[&id].copies, 0);
-            let puts: Vec<(Option<usize>, Vec<u8>)> = t.r[0]
-                .persist_changes()
-                .into_iter()
-                .filter_map(|c| match c {
-                    PersistChange::Put { mailbox, blob, .. } => Some((mailbox, blob)),
-                    PersistChange::Remove { .. } => None,
-                })
-                .collect();
             assert!(!t.r[0].persist_pending());
-            assert_eq!(puts.len(), usize::from(!author));
-            let Some((mailbox, blob)) = puts.into_iter().next() else { continue };
+            let disk = t.disk[0].clone();
+            assert_eq!((disk.rows.len(), disk.own.len()), if author { (0, 1) } else { (1, 0) });
             let now = t.now;
-            let mut r = node(params(), 1, now);
-            r.step(Input::Restore { blob, mailbox }, now, &mut TestRng::seeded(6));
+            t.start_again(params(), disk, if author { std::slice::from_ref(&x) } else { &[] });
+            let r = t.r.remove(0);
             assert!(!r.persist_pending(), "nothing to write again");
             assert_eq!(r.stores().held[&id].copies, u8::from(!confirmed));
             let mut t = Net::new(vec![r, node(params(), 5, now), node(params(), TO, now)], now);
@@ -646,6 +748,112 @@ fn bundles_without_copies_survive_a_restart_as_they_were() {
             assert_eq!(t.gave(12), vec![(id, Case::D)]);
         }
     }
+}
+
+/// A holder of `x` that stops dead at one step of its hand-over and starts again, then once more an
+/// hour later: what its neighbours see. `behind`: the relay store has lost its last transaction, as
+/// it may in a power cut. The second value: how many steps there are.
+fn told_over_a_stop(author: bool, case: Case, stop: Option<(usize, Stop)>, behind: bool, fill: bool) -> (Told, usize) {
+    let p = || params().with_quotas(50 << 20, if fill { 6 * ITEM_SIZE } else { 200 << 20 }, 100 << 20, 1 << 30);
+    let fresh = |i: u8, now: u64| node(params(), i, now);
+    let mut t = Net::new(vec![node(p(), 1, T0), fresh(2, T0), fresh(TO, T0), fresh(5, T0)], T0);
+    let x = bundle(tag_of(TO), 1, if case == Case::F { 1 } else { 8 }, T0);
+    let id = *x.bundle_id();
+    let own = if author { vec![x.clone()] } else { vec![] };
+    give(&mut t.r[0], author, x, T0, &mut TestRng::seeded(3));
+    // until its hand-over an own bundle goes ahead of others' of its class (ALGORITHMS §4.3), so
+    // there are others beside it only by L, whose class is its own. With a transaction lost, the
+    // hand-over may be forgotten, by the author as by the relay
+    if case == Case::L && !behind {
+        for s in 2..4u8 {
+            t.r[0].step(Input::OracleBundle { bundle: stranger(s, T0) }, T0, &mut TestRng::seeded(4));
+        }
+    }
+    if case != Case::R {
+        t.up(9, 1, 2, Way::Alive);
+    }
+    t.run(30);
+    if case == Case::F {
+        t.down(9);
+    }
+    // the hand-over; what was written before it is safe
+    t.disk[1] = t.disk[0].clone();
+    t.pulls = 0;
+    t.stop = stop;
+    t.up(10, 0, 1, Way::Alive);
+    t.run(40);
+    t.stop = None;
+    let steps = t.pulls;
+    if t.links.contains_key(&10) {
+        t.down(10);
+    }
+    let mut held = Vec::new();
+    for round in 0..2u64 {
+        let disk = t.disk[usize::from(behind && round == 0)].clone();
+        t.start_again(p(), disk, &own);
+        t.run(3);
+        held.push(t.r[0].holds(&id));
+        // C again, a stranger, a neighbour of the recipient, the recipient itself
+        let now = t.now;
+        t.restart(3, fresh(5, now));
+        let l = 20 + round * 10;
+        for (k, i) in [(0, 1), (1, 3), (2, 2)] {
+            t.up(l + k, 0, i, Way::Alive);
+            t.run(40);
+            t.down(l + k);
+        }
+        let now = t.now;
+        t.restart(1, fresh(2, now));
+        t.restart(2, fresh(TO, now));
+        t.up(l + 4, 1, 2, Way::Alive);
+        t.run(25);
+        t.up(l + 5, 0, 1, Way::Alive);
+        t.run(40);
+        t.down(l + 5);
+        t.links.remove(&(l + 4));
+        if fill {
+            for s in 10..18u8 {
+                let now = t.now;
+                t.r[0].step(Input::OracleBundle { bundle: stranger(s + 10 * round as u8, now) }, now, &mut TestRng::seeded(5));
+                t.run(3);
+            }
+            held.push(t.r[0].holds(&id));
+        }
+        t.steps(60, 60);
+    }
+    t.up(90, 0, 3, Way::Alive);
+    t.run(35);
+    (Told { since: 0, seen: t.seen, given: t.given.into_iter().filter(|g| g.0 == 0).collect(), held }, steps)
+}
+
+/// HLD §9 over a restart (orch, 2026-12-23): stopped at any step of a hand-over, before its rows are
+/// written, after that or after the frames left, and started again, an author does what a relay does
+/// that stopped there. Also when the relay store lost its last transaction.
+#[test]
+fn an_author_that_stops_at_any_step_comes_back_as_a_relay_does() {
+    std::thread::scope(|sc| {
+        for case in [Case::L, Case::R, Case::F] {
+            for fill in [false, true] {
+                sc.spawn(move || {
+                    let (_, steps) = told_over_a_stop(false, case, None, false, fill);
+                    assert!(steps >= 3, "{steps}");
+                    let mut gave = 0;
+                    for n in 1..=steps + 1 {
+                        for stop in [Stop::Before, Stop::Written, Stop::After] {
+                            for behind in [false, true] {
+                                let name = format!("{case:?}, fill {fill}, stop {stop:?} at step {n} of {steps}, behind {behind}");
+                                let tell = |author| told_over_a_stop(author, case, Some((n, stop)), behind, fill).0;
+                                let (a, r) = (tell(true), tell(false));
+                                gave += a.given.iter().filter(|g| g.1 == 10).count();
+                                alike(&name, &a, &r);
+                            }
+                        }
+                    }
+                    assert!(gave > 0);
+                });
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -886,7 +1094,7 @@ fn an_authors_72_h_begin_when_it_first_gives_the_bundle_to_a_stranger() {
     t.run(35);
     t.down(10);
     t.steps(4 * 24, 60 * 60);
-    assert_eq!((t.gave(10), t.r[0].holds(&id), t.first.len()), (vec![(id, Case::D)], true, 0));
+    assert_eq!((t.gave(10), t.r[0].holds(&id), t.disk[0].own.len()), (vec![(id, Case::D)], true, 0));
     // then a stranger, and another two days on
     let short = stranger(2, t.now);
     let now = t.now;
@@ -894,9 +1102,8 @@ fn an_authors_72_h_begin_when_it_first_gives_the_bundle_to_a_stranger() {
     t.up(11, 0, 1, Way::Alive);
     t.run(35);
     t.down(11);
-    let first = t.first.clone();
-    assert_eq!(first.iter().map(|f| f.0).collect::<Vec<_>>(), vec![id]);
-    assert!(first[0].1 > now && first[0].1 <= t.now);
+    let first = t.disk[0].own[&id].1.given_ms;
+    assert!(t.disk[0].own.len() == 2 && first > now && first <= t.now);
     t.steps(48, 60 * 60);
     let now = t.now;
     t.restart(1, node(params(), 5, now));
@@ -904,9 +1111,9 @@ fn an_authors_72_h_begin_when_it_first_gives_the_bundle_to_a_stranger() {
     t.run(35);
     t.down(12);
     assert_eq!(t.gave(12).iter().filter(|g| g.0 == id).count(), 1, "{:?}", t.gave(12));
-    assert_eq!(t.first, first);
+    assert_eq!(t.disk[0].own[&id].1.given_ms, first);
     let mut rng = TestRng::seeded(4);
-    let end = (first[0].1 + 72 * H) / MIN * MIN;
+    let end = (first + 72 * H) / MIN * MIN;
     t.r[0].step(Input::Tick, end - 1, &mut rng);
     assert!(t.r[0].holds(&id));
     t.r[0].step(Input::Tick, end, &mut rng);
@@ -922,16 +1129,17 @@ fn a_restart_does_not_begin_an_authors_72_h_again() {
     let x = long_x(8);
     let id = *x.bundle_id();
     let given_ms = T0 + 5 * H;
+    let kept = OwnKept { given_ms, copies: 4, handed_on: false, place: OwnPlace::Held };
     for (hours, held) in [(76, true), (77, false), (10 * 24, false)] {
         let now = T0 + hours * H;
         let mut t = Net::new(vec![node(params(), 1, now), node(params(), 5, now), node(params(), TO, now)], now);
-        t.r[0].step(Input::OwnAgain { bundle: x.clone(), ack_secret: Some(SECRET), given_ms }, now, &mut TestRng::seeded(3));
+        t.r[0].step(Input::OwnAgain { bundle: x.clone(), ack_secret: Some(SECRET), kept: Some(kept) }, now, &mut TestRng::seeded(3));
         assert_eq!((t.r[0].holds(&id), t.r[0].keeps_for_recipient(&id)), (held, !held), "hour {hours}");
         t.up(11, 0, 1, Way::Alive);
         t.run(35);
         assert_eq!(t.gave(11).len(), usize::from(held));
         assert_eq!(t.listed(11, &id)[0], held);
-        assert!(t.first.is_empty(), "the time is known");
+        assert!(t.disk[0].own.get(&id).is_none_or(|k| k.1.given_ms == given_ms), "the time is known");
         t.down(11);
         t.steps(60, 60);
         assert!(!t.r[0].holds(&id));
@@ -942,7 +1150,7 @@ fn a_restart_does_not_begin_an_authors_72_h_again() {
     // over: the end of the header, as for any own bundle
     let now = T0 + 30 * 24 * H;
     let mut r = node(params(), 1, now);
-    r.step(Input::OwnAgain { bundle: x.clone(), ack_secret: None, given_ms }, now, &mut TestRng::seeded(3));
+    r.step(Input::OwnAgain { bundle: x.clone(), ack_secret: None, kept: Some(kept) }, now, &mut TestRng::seeded(3));
     let out = r.step(Input::Tick, now, &mut TestRng::seeded(3));
     assert!(out.iter().any(|o| matches!(o, Output::Event(RouteEvent::Purged { bundle_id }) if *bundle_id == id)));
 
@@ -954,7 +1162,7 @@ fn a_restart_does_not_begin_an_authors_72_h_again() {
         let now = T0 + hours * H;
         let mut r = node(params(), 1, now);
         r.step(Input::Restore { blob: blob.clone(), mailbox: None }, now, &mut TestRng::seeded(3));
-        r.step(Input::OwnAgain { bundle: x.clone(), ack_secret: None, given_ms }, now, &mut TestRng::seeded(3));
+        r.step(Input::OwnAgain { bundle: x.clone(), ack_secret: None, kept: Some(kept) }, now, &mut TestRng::seeded(3));
         let s = r.stores();
         assert_eq!(s.used_relay, if relayed { ITEM_SIZE } else { 0 }, "hour {hours}: held once");
         assert_eq!(s.used_own, if relayed { 0 } else { ITEM_SIZE });
@@ -965,7 +1173,7 @@ fn a_restart_does_not_begin_an_authors_72_h_again() {
 /// An anchor's hold goes to its client by case D and leaves the hold. The
 /// client's link had died without a word, so nothing arrived, and it ends before any summary of the
 /// client's. On its next link the client must still get the bundle.
-fn an_anchors_hold(way: Way) -> (Vec<Case>, usize) {
+fn an_anchors_hold(way: Way, stops: bool) -> (Vec<Case>, usize) {
     let mut t = Net::new(vec![node(with(CopyBack::L), 1, T0), node(with(CopyBack::L), TO, T0)], T0);
     t.r[0].step(Input::SetServedTags(vec![hp_route::Served { tag: tag_of(TO), client: 7 }]), T0, &mut t.rng[0]);
     let b = bundle(tag_of(TO), 1, 8, T0);
@@ -981,17 +1189,28 @@ fn an_anchors_hold(way: Way) -> (Vec<Case>, usize) {
         }
     }
     let gave = t.gave(1).into_iter().filter(|g| g.0 == id).map(|g| g.1).collect();
-    t.down(1);
+    if stops {
+        // the anchor itself stops then
+        t.die();
+        let disk = t.disk[0].clone();
+        t.start_again(with(CopyBack::L), disk, &[]);
+        t.r[0].step(Input::SetServedTags(vec![hp_route::Served { tag: tag_of(TO), client: 7 }]), t.now, &mut t.rng[0]);
+    } else {
+        t.down(1);
+    }
     t.up(2, 0, 1, Way::Alive);
     t.r[0].step(Input::SetLinkClient { link: 2, client: Some(7) }, t.now, &mut t.rng[0]);
     t.run(120);
+    assert!(t.disk[0].rows.is_empty(), "the client has confirmed it: its row is gone");
     (gave, t.to_session.iter().filter(|s| **s == (1, id)).count())
 }
 
 #[test]
 fn an_anchors_hold_is_not_lost_with_the_link_of_its_client() {
-    assert_eq!(an_anchors_hold(Way::Alive), (vec![Case::D], 1), "control");
-    assert_eq!(an_anchors_hold(Way::LosesBundles), (vec![Case::D], 1));
+    assert_eq!(an_anchors_hold(Way::Alive, false), (vec![Case::D], 1), "control");
+    assert_eq!(an_anchors_hold(Way::LosesBundles, false), (vec![Case::D], 1));
+    // nor with the anchor: the row stays until the client has confirmed it
+    assert_eq!(an_anchors_hold(Way::LosesBundles, true), (vec![Case::D], 1));
 }
 
 /// a relay has held X for a device since before their link came up. The

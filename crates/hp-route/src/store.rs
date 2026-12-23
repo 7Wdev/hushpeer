@@ -98,6 +98,9 @@ pub struct Held {
     /// from a relayed one (`acts_own`): it is decided, queued, listed and evicted as one, though it
     /// stays charged to the own store.
     pub handed_on: bool,
+    /// M5a: when this own bundle first went to a stranger (any case but D and D′). From then on
+    /// `relay.db` keeps what it would keep of it at a relay (`Router::persist_changes`).
+    pub given_ms: Option<u64>,
 }
 
 impl Held {
@@ -165,6 +168,9 @@ pub struct Stores {
     /// gone wherever `held` does (summary, free store, duplicates, acks) and are kept for case D
     /// alone, until the ack or the header expiry. Charged to the own store.
     pub aside: BTreeMap<[u8; 16], Held>,
+    /// M5a: own bundles that went to a stranger and that a full store dropped: their commitment,
+    /// when they were given and when their header ends. A restart does not bring them back.
+    pub dropped: BTreeMap<[u8; 16], ([u8; 8], u64, u32)>,
     by_commit: BTreeMap<[u8; 8], BTreeSet<[u8; 16]>>,
     /// The relay store in eviction order, with the own bundles handed on (`Held::handed_on`).
     relay_keys: BTreeSet<(EvictKey, [u8; 16])>,
@@ -337,6 +343,15 @@ impl Stores {
         Some(h)
     }
 
+    /// A full store dropped `h`: remembered if it is an own bundle that a stranger has seen.
+    fn note_dropped(&mut self, id: &[u8; 16], h: Option<Held>) {
+        if let Some(h) = h.filter(|h| h.from == From::Own)
+            && let Some(t) = h.given_ms
+        {
+            self.dropped.insert(*id, (h.commit(), t, h.bundle.expiry()));
+        }
+    }
+
     /// Admission with eviction (spec §10.3, the store part). Returns the evicted ids.
     pub fn admit(&mut self, id: [u8; 16], h: Held, q: &Quotas, evicted: &mut Vec<[u8; 16]>) -> Admit {
         let key = h.key();
@@ -345,14 +360,16 @@ impl Stores {
                 while self.own_bytes() + ITEM_SIZE > q.own {
                     // M5a §5.3: one past its 72 h first, the oldest
                     if let Some(old) = self.aside.iter().min_by_key(|(_, h)| h.arrival_seq).map(|(id, _)| *id) {
-                        self.aside.remove(&old);
+                        let h = self.aside.remove(&old);
+                        self.note_dropped(&old, h);
                         evicted.push(old);
                         continue;
                     }
                     // M5a: before, a bundle handed over whole was gone; now it makes room
                     let bare = self.relay_keys.iter().take_while(|(k, _)| !k.has_copies).map(|(_, x)| *x).find(|x| self.held.get(x).is_some_and(|b| b.store == StoreKind::Own));
                     let Some(lid) = bare else { return Admit::Refused("own store full") };
-                    self.remove(&lid);
+                    let gone = self.remove(&lid);
+                    self.note_dropped(&lid, gone);
                     evicted.push(lid);
                 }
             }
@@ -362,7 +379,8 @@ impl Stores {
                     if key < lk {
                         return Admit::Refused("lower than every stored bundle");
                     }
-                    self.remove(&lid);
+                    let gone = self.remove(&lid);
+                    self.note_dropped(&lid, gone);
                     evicted.push(lid);
                 }
             }
@@ -382,7 +400,8 @@ impl Stores {
                     if key < lk {
                         return Admit::Refused("lower than every stored bundle");
                     }
-                    self.remove(&lid);
+                    let gone = self.remove(&lid);
+                    self.note_dropped(&lid, gone);
                     evicted.push(lid);
                 }
             }
@@ -392,7 +411,8 @@ impl Stores {
                     if key < lk {
                         return Admit::Refused("lower than every stored bundle");
                     }
-                    self.remove(&lid);
+                    let gone = self.remove(&lid);
+                    self.note_dropped(&lid, gone);
                     evicted.push(lid);
                 }
             }
@@ -401,6 +421,9 @@ impl Stores {
                     return Admit::Refused(r);
                 }
             }
+        }
+        if h.store == StoreKind::Own {
+            self.dropped.remove(&id);
         }
         self.index(id, &h);
         self.held.insert(id, h);
