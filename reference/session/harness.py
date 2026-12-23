@@ -8,6 +8,7 @@ import sys
 
 import prims
 import ratchet
+import sessions
 from prims import u8, u16, u32, u64
 
 SESSION_SETUP = "hushpeer/v1/session/setup"
@@ -44,6 +45,13 @@ class Session:
         self.st = ratchet.RatchetState()
         self.setup_frags = None  # Alice: the fragment envelopes of the setup, for re-sending
         self.setup_last_emit_ms = None
+        # M1b §3.7 rules 2, 3, 6 (sessions.py)
+        self.mine = False
+        self.renewal = False
+        self.quiet_days = None
+        self.leaving = False
+        self.leave_days = 0
+        self.spk_gen = None
 
 
 class Device:
@@ -54,6 +62,9 @@ class Device:
         self.dik = prims.XWingKey(dik_seed)
         self.spk_id = spk_id
         self.spk = prims.XWHKey(spk_seed)       # M4c: the signed prekey is an XWH key
+        self.spks = {spk_id: self.spk}          # every prekey held (a `prekey` line adds a newer one)
+        self.spk_gen = 0                        # how many newer prekeys came after the first
+        self.session_day = None                 # M5a §7.7 session_day.last_ms (M1b §3.7 rule 2)
         self.rng = prims.Drbg(seed, name)
         self.sessions = []
         self.seq = 0
@@ -156,8 +167,15 @@ def fragment(obj_type, obj):
 # --- the harness ----------------------------------------------------------------------------
 
 class Harness:
-    def __init__(self, path):
-        self.lines = open(path, encoding="utf-8").read().split("\n")
+    def __init__(self, path=None, renew=False, text=None, orders=True):
+        if text is None:
+            text = open(path, encoding="utf-8").read()
+        self.lines = text.split("\n")
+        self.renew = renew          # M1b §3.7 rule 6 (the scripts of §13 so far run without it)
+        self.events = []            # (device, what, session id): not part of the transcript
+        self.ref_to = {}            # ref -> recipient device name (fragments, ratchet envelopes)
+        self.last_line = 0
+        self.orders = orders        # False: no ORDER or FINAL records (long runs of sessions_sim.py only)
         self.out = []
         self.refs = []
         self.devices = {}
@@ -175,10 +193,12 @@ class Harness:
         for name, val in recs:
             self.rec(dev, "KEY", name, val.hex())
 
-    def emit(self, dev, env):
+    def emit(self, dev, env, to=None):
         assert len(env) == 408
         ref = len(self.refs)
         self.refs.append(env)
+        if to is not None:
+            self.ref_to[ref] = to.name
         self.rec(dev, "EMIT", ref, env.hex())
         return ref
 
@@ -190,67 +210,87 @@ class Harness:
         return None
 
     def run(self):
-        last_line = 0
         for i, raw in enumerate(self.lines, start=1):
-            self.line = i
-            line = raw.split("#", 1)[0].strip()
-            if not line:
-                continue
-            w = line.split()
-            if w[0] == "hushpeer-m1-script":
-                assert w[1] == "1"
-                continue
-            if w[0] == "name":
-                self.name = w[1]
-                continue
-            if w[0] == "seed":
-                self.seed = int(w[1])
-                continue
-            if w[0] == "now":
-                self.now = int(w[1])
-                continue
-            if w[0] == "device":
-                kv = dict(zip(w[2::2], w[3::2]))
-                d = Device(w[1], bytes.fromhex(kv["account"]), bytes.fromhex(kv["device_id"]),
-                           bytes.fromhex(kv["dik_seed"]), int(kv["spk_id"]), bytes.fromhex(kv["spk_seed"]), self.seed)
-                self.devices[d.name] = d
-                self.order_names.append(d.name)
-                continue
-            last_line = i
-            t = int(w[0])
-            assert t >= self.now, "t_ms must be nondecreasing"
-            self.now = t
-            before = self.snapshot_orders()
-            verb = w[1]
-            if verb == "setup":
-                self.do_setup(self.devices[w[2]], self.devices[w[3]], invite=None)
-            elif verb == "invite_setup":
-                kv = dict(zip(w[4::2], w[5::2]))
-                self.do_setup(self.devices[w[2]], self.devices[w[3]],
-                              invite=(bytes.fromhex(kv["psk"]), bytes.fromhex(kv["body"])))
-            elif verb == "send":
-                assert w[4] == "text"
-                self.do_send(self.devices[w[2]], bytes.fromhex(w[3]), bytes.fromhex(w[5]))
-            elif verb == "deliver":
-                self.do_deliver(int(w[2]), self.devices[w[3]])
-            elif verb == "drop":
-                pass
-            elif verb == "tick":
-                self.do_tick(self.devices[w[2]])
-            else:
-                raise ValueError(f"line {i}: unknown verb {verb}")
-            self.write_orders(before)
+            self.feed(i, raw)
+        return self.finish()
+
+    def finish(self):
         # M1-review D4: after the last script line, the full order of every conversation
-        self.line = last_line
-        for n in self.order_names:
+        self.line = self.last_line
+        for n in (self.order_names if self.orders else []):
             d = self.devices[n]
             for conv in sorted(d.graph):
                 self.rec(d, "FINAL", conv.hex(), *[m.hex() for m in d.graph[conv].order()])
         return ["hushpeer-m1-transcript 1", f"script {self.name} seed {self.seed}"] + self.out
 
+    def feed(self, i, raw):
+        self.line = i
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            return
+        w = line.split()
+        if w[0] == "hushpeer-m1-script":
+            assert w[1] == "1"
+            return
+        if w[0] == "name":
+            self.name = w[1]
+            return
+        if w[0] == "seed":
+            self.seed = int(w[1])
+            return
+        if w[0] == "now":
+            self.now = int(w[1])
+            return
+        if w[0] == "device":
+            kv = dict(zip(w[2::2], w[3::2]))
+            d = Device(w[1], bytes.fromhex(kv["account"]), bytes.fromhex(kv["device_id"]),
+                       bytes.fromhex(kv["dik_seed"]), int(kv["spk_id"]), bytes.fromhex(kv["spk_seed"]), self.seed)
+            self.devices[d.name] = d
+            self.order_names.append(d.name)
+            return
+        self.last_line = i
+        t = int(w[0])
+        assert t >= self.now, "t_ms must be nondecreasing"
+        self.now = t
+        before = self.snapshot_orders()
+        verb = w[1]
+        if verb == "setup":
+            self.do_setup(self.devices[w[2]], self.devices[w[3]], invite=None)
+        elif verb == "invite_setup":
+            kv = dict(zip(w[4::2], w[5::2]))
+            self.do_setup(self.devices[w[2]], self.devices[w[3]],
+                          invite=(bytes.fromhex(kv["psk"]), bytes.fromhex(kv["body"])))
+        elif verb == "send":
+            assert w[4] == "text"
+            self.do_send(self.devices[w[2]], bytes.fromhex(w[3]), bytes.fromhex(w[5]))
+        elif verb == "deliver":
+            self.do_deliver(int(w[2]), self.devices[w[3]])
+        elif verb == "drop":
+            pass
+        elif verb == "tick":
+            self.do_tick(self.devices[w[2]])
+        elif verb == "prekey":
+            # reference proposal (Q-SES-15): <t> prekey <D> spk_id <u32> spk_seed <hex32>; a newer
+            # prekey record of D, known to every device at once (C8); D keeps the older ones
+            kv = dict(zip(w[3::2], w[4::2]))
+            D = self.devices[w[2]]
+            D.spk_id = int(kv["spk_id"])
+            D.spk = prims.XWHKey(bytes.fromhex(kv["spk_seed"]))
+            D.spks[D.spk_id] = D.spk
+            D.spk_gen += 1
+        elif verb == "prekey_delete":
+            # reference proposal (Q-SES-15): <t> prekey_delete <D> spk_id <u32>
+            D = self.devices[w[2]]
+            D.spks.pop(int(w[4]), None)
+        else:
+            raise ValueError(f"line {i}: unknown verb {verb}")
+        self.write_orders(before)
+
     # ORDER records -------------------------------------------------------------------------
     def snapshot_orders(self):
         snap = {}
+        if not self.orders:
+            return snap
         for n in self.order_names:
             d = self.devices[n]
             for conv, g in d.graph.items():
@@ -258,6 +298,8 @@ class Harness:
         return snap
 
     def write_orders(self, before):
+        if not self.orders:
+            return
         for n in self.order_names:
             d = self.devices[n]
             for conv in sorted(d.graph):
@@ -267,7 +309,7 @@ class Harness:
                     self.rec(d, "ORDER", conv.hex(), len(order), prims.blake3(b"".join(order))[:16].hex())
 
     # setup (M1b §3.2, §3.3) ----------------------------------------------------------------
-    def do_setup(self, A, B, invite):
+    def do_setup(self, A, B, invite, renewal=False):
         mode = 0x02 if invite else 0x01
         psk = invite[0] if invite else b""
         if invite:
@@ -317,20 +359,31 @@ class Harness:
         else:
             frags = fragment(0x01, setup)
         for f in frags:
-            self.emit(A, f)
+            self.emit(A, f, B)
         s = Session(session_id, setup_id, (B.account, B.device_id), "initiated", A.next_seq())
         s.st = sess_state
         s.setup_frags = frags
         s.setup_last_emit_ms = self.now
+        s.mine = True
+        s.renewal = renewal
+        s.spk_gen = B.spk_gen
         self.add_session(A, s)
+        if renewal:
+            self.events.append((A.name, "renew", session_id.hex()))
+        return s
+
+    def peer_sessions(self, dev, peer):
+        return [x for x in dev.sessions if x.peer == peer]
 
     def add_session(self, dev, s):
-        same = [x for x in dev.sessions if x.peer == s.peer]
-        if len(same) >= SESSIONS_PER_PEER_DEVICE:
-            retired = [x for x in same if x.status == "retired"]
-            victim = min(retired or same, key=lambda x: x.created_seq)
-            dev.sessions.remove(victim)
+        """M1b §3.7 rule 3: a third session makes one leave; a fourth deletes the leaving one."""
+        same = self.peer_sessions(dev, s.peer)
+        if len(same) >= SESSIONS_PER_PEER_DEVICE + 1:
+            victims = [x for x in same if x.leaving] or [sessions.leave_choice(same)]
+            dev.sessions.remove(victims[0])
+            self.events.append((dev.name, "delete-fourth", victims[0].session_id.hex()))
         dev.sessions.append(s)
+        sessions.set_leaving(self.peer_sessions(dev, s.peer), self.events, dev.name)
 
     def open_setup(self, B, setup):
         """M1b §3.4. Returns (result, records, session or None, dm)."""
@@ -345,7 +398,8 @@ class Harness:
         setup_id = prims.blake3(setup)[:16]
         if setup_id in B.seen_setup:
             return "dup", [], None, None
-        if spk_id != B.spk_id:
+        spk = B.spks.get(spk_id)
+        if spk is None:
             return "NoPrekey", [], None, None
         EK_A = setup[7:39]
         ct_s = setup[39:39 + CT_S_LEN]                       # 39..5592
@@ -354,9 +408,9 @@ class Harness:
         E = setup[6712:6712 + elen]
         F = setup[6712 + elen:]
         assert len(F) == 408
-        ss_s = prims.xwh_decaps(B.spk, ct_s)                  # M4c step 2
+        ss_s = prims.xwh_decaps(spk, ct_s)                    # M4c step 2
         ss_d = prims.xw_decaps(B.dik, ct_d)
-        TH1 = prims.blake3(b"hushpeer/v1/session/th1" + u8(mode) + u32(spk_id) + EK_A + ct_s + ct_d + B.spk.pk + B.dik.pk)
+        TH1 = prims.blake3(b"hushpeer/v1/session/th1" + u8(mode) + u32(spk_id) + EK_A + ct_s + ct_d + spk.pk + B.dik.pk)
         lb = SESSION_SETUP_ID.encode()
         psk = b""
         if mode == 2:
@@ -380,8 +434,8 @@ class Harness:
             A = self.device_by_id(acc, dev_id)
             assert A is not None and A.dik.pk == DIK_A_pub
         try:
-            dh1 = prims.x25519(B.spk.sk_x, EK_A)
-            dh2 = prims.x25519(B.spk.sk_x, prims.xw_x25519_pub(DIK_A_pub))
+            dh1 = prims.x25519(spk.sk_x, EK_A)
+            dh2 = prims.x25519(spk.sk_x, prims.xw_x25519_pub(DIK_A_pub))
         except prims.NonContributory:
             return "NonContributory", [], None, None
         TH = prims.blake3(b"hushpeer/v1/session/th" + TH1 + E + DIK_A_pub)
@@ -391,7 +445,7 @@ class Harness:
         session_id = prims.blake3(b"hushpeer/v1/session/sid" + setup_id)[:16]
         s = Session(session_id, setup_id, (acc, dev_id), "established", 0)
         s.st.session_ad = TH
-        ratchet.init_bob(s.st, SKec, SKscka, {"s": B.spk.sk_x, "pub": B.spk.pk_x}, HK_A, NHK_B, self.now)
+        ratchet.init_bob(s.st, SKec, SKscka, {"s": spk.sk_x, "pub": spk.pk_x}, HK_A, NHK_B, self.now)
         # key confirmation: F as a ratchet message of this session only
         if F[0] != 1 or F[1] != 1:
             return "KeyConfirmationFailed", [], None, None
@@ -412,15 +466,19 @@ class Harness:
 
     # sending (M1b §7.2) --------------------------------------------------------------------
     def active_session(self, D, peer):
-        same = [s for s in D.sessions if s.peer == peer and s.status != "retired"]
-        if not same:
-            return None
-        decrypted = [s for s in same if s.last_dec_seq is not None]
-        if len(decrypted) >= 2:
-            return min(decrypted, key=lambda s: s.session_id)  # C5
-        if decrypted:
-            return max(decrypted, key=lambda s: s.last_dec_seq)
-        return max(same, key=lambda s: s.created_seq)
+        return sessions.send_session(self.peer_sessions(D, peer))
+
+    def session_for_send(self, D, r):
+        """Rule 6: a due session, or a never answered one whose peer has a newer prekey, goes on in a
+        new session whose setup is emitted here, before the content's chunks and envelopes (Q-SES-13)."""
+        s = self.active_session(D, (r.account, r.device_id))
+        if not self.renew or s is None:
+            return s
+        L = self.peer_sessions(D, s.peer)
+        newer_prekey = s.mine and not sessions.heard(s) and s.spk_gen is not None and r.spk_gen > s.spk_gen
+        if sessions.due(s, L) or newer_prekey:
+            s = self.do_setup(D, r, invite=None, renewal=True)
+        return s
 
     def do_send(self, D, account, text):
         conv = account
@@ -435,7 +493,7 @@ class Harness:
         recips.sort(key=lambda d: (d.account, d.device_id))
         plan = []
         for r in recips:
-            s = self.active_session(D, (r.account, r.device_id))
+            s = self.session_for_send(D, r)
             plan.append((r, s))
 
         def inline_dm(r):
@@ -461,7 +519,7 @@ class Harness:
                 continue
             if s.status == "initiated" and self.now - s.setup_last_emit_ms >= SETUP_RESEND:
                 for f in s.setup_frags:
-                    self.emit(D, f)
+                    self.emit(D, f, r)
                 s.setup_last_emit_ms = self.now
             own = r.account == D.account
             flags = b"\x01" + account if own else b"\x00"
@@ -471,7 +529,7 @@ class Harness:
             recs = []
             env = ratchet.encrypt(s.st, dm, n, D.rng, self.now, recs)
             self.keys(D, recs)
-            self.emit(D, env)
+            self.emit(D, env, r)
 
     # receiving -----------------------------------------------------------------------------
     def do_deliver(self, ref, D):
@@ -539,7 +597,10 @@ class Harness:
             self.rec(D, "RECV", ref, result)
             return
         D.seen_envelope[h] = self.now
+        # rule 6: a renewal also at a receiver that had already heard the sender in another session
+        s.renewal = any(sessions.heard(x) for x in self.peer_sessions(D, s.peer))
         self.add_session(D, s)
+        sessions.opened(s, self.peer_sessions(D, s.peer), self.events, D.name)
         self.rec(D, "RECV", ref, "ok")
         self.process_dm(D, s, dm)
         # retry held ratchet envelopes against the new session, in arrival order
@@ -563,8 +624,7 @@ class Harness:
         s.st = new_st
         s.last_dec_seq = D.next_seq()
         s.last_recv_ms = self.now
-        if s.status == "initiated":
-            s.status = "established"
+        sessions.opened(s, self.peer_sessions(D, s.peer), self.events, D.name)
 
     def deliver_ratchet(self, ref, D, env, h):
         sessions = sorted(D.sessions, key=lambda s: -s.last_recv_ms)
@@ -667,6 +727,11 @@ class Harness:
         now = self.now
         for s in D.sessions:
             ratchet.tick(s.st, now)
+        groups = {}
+        for s in D.sessions:
+            groups.setdefault(s.peer, []).append(s)
+        for s in sessions.tick(D, groups, now, self.events):
+            D.sessions.remove(s)
         D.seen_envelope = {h: t for h, t in D.seen_envelope.items() if now - t <= SEEN_ENVELOPE_LIFETIME}
         D.fragments = {k: v for k, v in D.fragments.items() if now - v["arrived_ms"] <= BUNDLE_MAX_LIFETIME}
         D.held = [x for x in D.held if now - x[2] <= BUNDLE_MAX_LIFETIME]

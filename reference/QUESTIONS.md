@@ -487,3 +487,123 @@ The `device_id` of a kind 7 entry is the `AksUpdate` op's `device_id`. A re-sent
 - So a round of A's and one of B's that overlap on one link can each re-send once.
 - A digest held back by the pace starts no round.
 
+
+## M1b §3.7: which session a device sends in, and when one goes (2026-12-23)
+
+The reference builds rules 2, 3 and 6 and the §5.9 correction from the spec text on `claude/m1b-long-silence` (`1235dba`) only: `session/sessions.py`, wired into `session/harness.py`. The scenarios are in `session/sessions_tests.py`, and the driver behind them is `session/sessions_sim.py`. Each knob in `sessions.py` names its question below. The 23 scripts of §13 still give the agreed transcripts with rules 2 and 3 on. With rule 6 on as well, only `skip_limit` changes, which matches the Cloud helper's `Device::no_renewal`.
+
+**§5.9.** Nothing changes in the reference: `ratchet.tick` already deleted only the unsealed chains, those before `receiving_epoch`. A rest of 40 days at 40 points of the key exchange (epochs up to 8), with and without daily ticks, loses nothing (`rest_weeks`).
+
+### Losses and sides that never agree again (found by the scenarios; not settled)
+
+#### Q-SES-1. A chain after a long first one can be dead in the post-quantum ratchet
+- "Until its first answer, it goes on as far as the peer can skip (`PN + Ns = MAX_SKIPPED_KEYS`)": so a session this device started can run its first chain to 2 000.
+- When the answer comes, the next chain starts with `PN` = 2 000, and by the rule it is due only at `Ns` = 1 000.
+- The peer may have read only the first message of the long chain (`F`, in the setup). Its post-quantum numbers run on over both chains, so it then opens only `pq_n ≤ last + 2 001`: the next chain's first two envelopes.
+- If those two are lost, no later envelope of that chain opens, until the renewal 1 000 envelopes later.
+- **Reproduced** (`first_answer_after_long_chain`): the setup is delivered; 1 999 envelopes are lost; B answers; A's next 2 envelopes are lost. Then 50 are delivered, and all 50 are `undecryptable`.
+- The same holds for the old session gone back to (Q-SES-12), and for any chain that grew past 1 000 under the `PN + Ns` cap and is then followed by a normal one.
+- A rule that would close it, not built: due when `Ns ≥ 1 000` **or** `PN + Ns ≥ 2 000`.
+
+#### Q-SES-2. Going back to the old session loses what was sent in the new one, if its setup was lost
+- A renewal's setup is lost, and the envelopes sent after it reach the peer and are held there (§6.5).
+- The peer answers in the old session, so this device goes back ("an answer in the old session").
+- Rule 5 re-sends a setup only with a message in that session, so the new one's setup never goes again. The held envelopes are dropped after 72 h.
+- **Reproduced** (`renewal_setup_lost_then_back`): 5 delivered, 0 opened.
+- The newer-prekey case loses the same way, besides the loss the spec accepts.
+- **Under plain loss it is routine** (`finding_loss_chat`). At 30% loss a setup of 19 fragments almost never gets through at once, and the peer answers in the old session before the next re-send.
+  - Both ends renewed in one-way bursts, both went back, and both renewals stayed `initiated`.
+  - All 147 delivered envelopes sent in them were held and then lost.
+  - A fix would need the new session's setup to go again while it is unanswered, for example with the messages of the old one.
+
+#### Q-SES-3. Both ends renew at once, and a late message makes a fourth session delete the one in use
+**Reproduced** (`both_renew_lockstep_delayed`, deterministic: fixed delays, so it can be a §13 script):
+1. A and B each write 1 100 envelopes with a 2 h delay, so each renews before reading the other's setup, and each holds three sessions (old O, its own N, the peer's).
+2. Writing in lockstep with a 30 s delay, each sends in the session it heard the peer in last. They swap between the two new sessions every round, and the leaving one swaps with them (Q-SES-17).
+3. A late envelope of O arrives. By "heard last" each end goes back to O, and O is due (`Ns` = 1 000). B renews again, and that fourth session deletes at once the session that is leaving at B, which A had just been sending in. A does the same when B's setup arrives.
+4. Later late envelopes are heard in the session each end deleted, so each end sends where the other no longer has a session.
+5. Result: 1 000 delivered messages lost each way, until each side's next renewal 1 000 envelopes later.
+
+With random delays (1.5–2.5 h, then 5–90 s), 16 seeds lose nothing. So it needs equal timing at both ends, but nothing in the rules prevents it.
+
+It breaks the text's claim, "the session that the peer sends in is never the one that goes", in two ways:
+- "heard last" counts arrival, so a late message counts as current;
+- a fourth session deletes at once.
+
+#### Q-SES-4. 1 000 held envelopes against a renewal that carries up to 2 000 before its answer
+- §6.5 holds at most 1 000 envelopes per device, and a lost setup fragment goes again only after `SETUP_RESEND`.
+- At 3 envelopes a second, 1 500 envelopes arrive before the re-send, and the oldest 500 are dropped.
+- **Reproduced** (`held_overflow_at_renewal`): 501 delivered, not opened.
+- Before rule 6 this needed a first setup at that rate. Now it can happen at every 1 000th or 2 000th envelope.
+- "Nothing is lost that arrives within three days of a third setup" assumes the setup arrives first.
+
+#### Q-SES-5. How a leaving session counts its 72 h, which has no column
+- M5a §7.7 adds only `quiet_days` and `renewal`.
+- **Reference does:** a leaving session has its own count, from 0 when it starts to leave, and is deleted at the 4th tick that counts.
+- If a reader reuses `quiet_days`, a session that was already counting goes at the next tick that counts, not three days later. Example, B who only reads: O has counted since N1's setup came, and leaves when N2's comes.
+- Late envelopes of O are then lost, against "nothing is lost that arrives within three days of a third setup".
+- Also: is "leaving" recomputed after a restart (rule 3's choice is a function of the rows), or stored?
+
+### Readings the reference had to choose
+
+#### Q-SES-6. Which counted day retires, deletes, and ends a leaving one
+- **Reference does:** retire at `quiet_days ≥ 8`, delete at `≥ 31`, and a leaving one at its 4th counted day, from "retired on the 8th and deleted on the 31st" and "at the 4th tick that counts".
+- Confirm that `SESSION_RETIRE_AFTER` (7 d) means 8 counted days, not 7.
+
+#### Q-SES-7. The first tick, with no `session_day` row
+- **Reference does:** it only sets `last_ms` and counts nothing.
+- The other reading counts a day at once.
+- **Reference does:** the row is per device and moves at every tick, also when no session counts.
+
+#### Q-SES-8. "Its peer device sends a newer message in another one"
+- **Reference does:** a message that opens, in arrival order. A late message in X stops X's count and starts Y's.
+- A receiver can't see the peer's send order across sessions. If "newer" means send order, say how it is known. It decides Q-SES-3.
+
+#### Q-SES-9. A count on the session this device sends in
+- **Reference does:** the count goes on, and only the checks skip that session ("whatever was counted on it").
+- So once it is no longer the one in use, it may be retired or deleted at the next tick at once.
+
+#### Q-SES-10. Which one leaves
+- **Reference does:** sessions never heard in come first, oldest created first; then those heard in, longest ago first. The newest by creation, of all three, is never chosen.
+- Other reading: "the newest of these" is the newest of those never heard in only.
+- Ties in `last_recv_ms` (the same millisecond) need a rule. The reference orders by its own event counter.
+
+#### Q-SES-11. How a new own session is used under "the one it heard the peer in last"
+- **Reference does:** a session this device started counts as heard at its creation. Without that, the session heard last would be the old one, and a renewal would never be sent in.
+
+#### Q-SES-12. Back in the old session: the cap, and what comes after it
+- **Reference does:** `PN + Ns ≥ 2 000` caps O as long as a newer own session that was never answered exists, in any status.
+- Other readings: only until that session is retired (day 8), or a cap that stays on O.
+- **Reference does:** when O reaches the cap, a new session is made (a third).
+- Other reading: go back to the unanswered one, which can still run to 2 000.
+
+#### Q-SES-13. A renewal in the transcript
+- **Reference does:** `F` carries an empty `Setup` device message, and the content goes in its own envelope in the new session. §3.2 step 12 would also allow the content in `F`.
+- **Reference does:** the order is:
+  - the sender's `MSG`;
+  - then, for each recipient in §7.2 order, whether its session is due; if so, the setup's `KEY` records and the fragments' `EMIT`;
+  - then a pointer's `ck` and chunks;
+  - then the envelopes.
+
+  The random draws follow the same order.
+
+#### Q-SES-14. "A new session that was never answered is replaced"
+- **Reference does:** this applies to any never-answered session this device started, a first one too. The replacement is a renewal, and the old one leaves by rule 3.
+- Other readings: renewals only; or the old one is deleted at once.
+
+#### Q-SES-15. Scripts: how §13 says these rules
+§13.2 has none of these, so the reference proposes:
+- `<t> prekey <D> spk_id <u32> spk_seed <hex32>`: a newer prekey record, known to every device at once (C8). The device keeps its older prekeys.
+- `<t> prekey_delete <D> spk_id <u32>`.
+
+Still open:
+- How does a script switch rule 6 on? The reference's switch is `Harness(renew=True)`.
+- §13.3 has no record for retire, leave, delete or renew. Their effects show only later, as `EMIT` of a setup or as `RECV` results.
+
+#### Q-SES-16. The receiver's renewal flag after a simultaneous start
+- If B's setup reaches A after A heard B in A's own session, A marks B's session a renewal, and B doesn't.
+- Built as written. Both tested seeds converge on one session, and the other is retired and deleted.
+
+#### Q-SES-17. Two renewals in lockstep
+- With "heard last", two ends that always write at the same moment swap sessions every round and don't converge. Rule 4's lower id would converge.
+- Harmless alone, but it keeps both sessions in use, which is what Q-SES-3 needs.

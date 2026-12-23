@@ -43,6 +43,9 @@ Everything else is written here from its specification:
 | `braid.py` | ML-KEM Braid without the authenticator, receiving epoch `msg.epoch − 1` | M1b §5.5 |
 | `ratchet.py` | KDFs, Double Ratchet HE, SPQR with PN cleanup, Triple Ratchet envelope encrypt/decrypt, expiry | M1b §5.1–§5.9, §6.2 |
 | `harness.py` | setup (both modes), fragments, chunks, fan-out, device messages, graph, sessions per peer (C5), script runner and transcript writer | M1b §3, §6–§9, §13 |
+| `sessions.py` | which session a device sends in, and when one goes: rules 1–6 (`renew`, retire, leave, delete), the day count | M1b §3.7 |
+| `sessions_sim.py` | runs the harness line by line under a network model (loss, delay, links down); every run is also an M1 script | M1b §3.7, §13.2 |
+| `sessions_tests.py` | the scenarios of §3.7 (below) | M1b §3.7, §5.9 |
 | `kat.py` | known-answer checks (below) | — |
 | `run_all.py` | runs every script in `docs/spec/m1-scripts/` | — |
 | `vectors/` | external vectors, extracted unmodified (see below) | — |
@@ -206,3 +209,28 @@ From `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (§4.4, §7.4–§7.7) and 
   - block state in all 24 arrival orders: blocks 5 and 7, Unblock 9 naming 7, Unblock 10 naming 5; under Q-S17 both are undone and X ends unblocked;
   - fourteen scenarios, each in both arrival orders: `lost_update`, `unblock_after_revoke`, `block_newer_than_unblock`, `aks_tie`, `pending_unblock_target`, `orphan_update`, `aks_tie_one_side`, `off_91_days`, `quiet_after_no_change`, `paging_and_cut`, `aks_revoked_maker` (a revoked device's set is refused with no kind 7 row stored, Q-6d-3), `older_block_survives` (an older Block keeps the account blocked after a newer one is undone, Q-S17), `unblock_waits_for_match` (a pair past 90 days stays whole while a mark is left: one per other own device, cleared by a matching kind 6 digest, Q-S19), `late_block_after_shrink` (a held copy of a Block reaches a device whose Unblock is gone and becomes a gone kind 5 row, Q-S20).
 - **Ops of kinds 1–20** appear in the vectors as kind, key and id, not body bytes (Q-S6).
+
+## M1b §3.7: sessions per peer device (added 2026-12-23)
+
+From the spec text of `claude/m1b-long-silence` `1235dba`:
+- `sessions.py` holds the rules, and `harness.py` calls it.
+- Rules 2 and 3 are always on. The 23 scripts of §13 still give the agreed transcripts.
+- Rule 6 is on with `Harness(renew=True)`, and `sessions_sim.py` turns it on by default. With rule 6 on, `skip_limit` is the only old script that changes.
+- The reference proposes two verbs, `prekey` and `prekey_delete` (Q-SES-15).
+- `Harness(orders=False)` leaves out `ORDER` and `FINAL`. Use it only for the long runs of `sessions_tests.py`, where hashing the order at every line would take most of the time.
+
+`python sessions_tests.py [name ...]`:
+- **Rule 2:** the day count, with a clock a year ahead and a clock read earlier; after a simultaneous start, the unused session retired on the 8th counted day and deleted on the 31st at both ends; a late message in a retired session; the only session after 45 days; a lower session never heard in is kept while a higher one goes.
+- **Rule 3:** the third session leaves and goes at the 4th counted tick; the leaving one is chosen again after a message in it; a fourth session deletes the leaving one.
+- **Rule 6:**
+  - due at 1 000;
+  - B only reads: setups at 1 000 and 3 000, also with 20% loss;
+  - B writes but gets nothing;
+  - an answer in the old session, back up to `PN + Ns` = 2 000;
+  - a newer prekey;
+  - both ends renewing, with random delays;
+  - delays of up to 2 days;
+  - 40 days of rest at 20 points of the key exchange (§5.9).
+- **Findings** `finding_*`: they assert the losses of Q-SES-1 to Q-SES-4 as the rules stand (`finding_loss_chat`: 30% loss with one-way bursts, Q-SES-2), so each fails once a rule closes its loss.
+
+The readings are in `../QUESTIONS.md`, Q-SES-1 to Q-SES-17.
