@@ -2360,8 +2360,11 @@ impl HushpeerApp {
     }
 
     pub fn submit_new_chat_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.dialog_name_state.read(cx).value().to_string();
-        let desc = self.dialog_desc_state.read(cx).value().to_string();
+        // Kept in the direction the box shows, set by hand or not.
+        use hushpeer_core::bidi_labels::{name_as_written, words_as_written};
+        let shown = |field: &Entity<SmartInput>| field.read(cx).directions().first().copied().unwrap_or(false);
+        let name = name_as_written(self.dialog_name_state.read(cx).value(), shown(&self.dialog_name_state));
+        let desc = words_as_written(self.dialog_desc_state.read(cx).value(), shown(&self.dialog_desc_state));
         let members = std::mem::take(&mut self.dialog_selected_members);
         let new_id = if self.new_chat_is_group {
             self.store.create_group_chat(&name, &desc, members)

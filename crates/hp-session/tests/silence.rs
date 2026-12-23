@@ -751,6 +751,11 @@ fn the_numbers_and_what_is_owed_hold_over_a_restart() {
     assert_eq!(rows(&disk), vec![((T0 / 1000) as i64 + 1, 0)]);
     disk.restart(&mut a);
     assert!(!setups(&a.say(2, 2, T0 + 301)), "one new session, once");
+    // b answers in the new one: from here the days of the forgotten one count (rule 7)
+    a.dev.tick(T0 + 302);
+    let e = b.say(1, 1, T0 + 303);
+    assert_eq!((a.hear(&e, T0 + 303), is(&a, old)), (1, Some((true, Some(0)))));
+    disk.commit(&mut a, T0 + 303);
     // the leaving one goes by its own count, over restarts
     for d in 0..=4 {
         assert_eq!(is(&a, old), Some((true, Some((d as u32).saturating_sub(1)))), "day {d}");
