@@ -608,6 +608,12 @@ fn links_to_all(bound: &BTreeMap<DevKey, u64>, devs: &[DevKey]) -> Vec<u64> {
     links
 }
 
+/// M4 §15.15: whether `env` is a fragment (of a setup, a contact request or an invite bundle). The
+/// receiver takes no fragment without postage, on a bound link neither, so it is always stamped.
+fn is_fragment(env: &[u8]) -> bool {
+    matches!(Envelope::decode(env), Ok(Envelope::Fragment(_)))
+}
+
 /// M4 §15.15: whether an own bundle sent without postage on `links` at `at` is stamped now: when
 /// `STAMP_LATER_MS` has passed, or when one of its links went down and its wait for a replacement
 /// (`REBIND_MS`) is over (that link's device then needs the stamped copy).
@@ -2643,10 +2649,11 @@ impl Engine {
             if stamp {
                 bindings.insert(row);
             }
-            // the contact, for a row that may go without postage (link bindings never do), and
-            // the links it goes on: its device's own bound link, or each listed device's for a
-            // chunk to the account tag (issue #1, 7808489675)
-            let acc = if stamp { None } else { to_acc.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok()) };
+            // the contact, for a row that may go without postage (link bindings and fragments
+            // never do, also when the link gets bound while they wait for their mint), and the
+            // links it goes on: its device's own bound link, or each listed device's for a chunk
+            // to the account tag (issue #1, 7808489675)
+            let acc = if stamp || is_fragment(&env) { None } else { to_acc.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok()) };
             let to_dev = to_dev.as_deref().and_then(|d| <[u8; 16]>::try_from(d).ok());
             let me = live.account.device.device_id;
             let direct: Vec<(u64, DevKey)> = match acc {
@@ -3608,11 +3615,11 @@ impl Live {
         self.direct_rows.values().any(|(ls, _)| ls.iter().any(lost)) || self.building_direct.values().any(|ls| ls.iter().any(|(l, _)| lost(l))) || self.in_first_contact(acc) || self.unbuilt_to(acc)
     }
 
-    /// Whether the outbox has rows to `acc` without a bundle yet, other than link bindings (which
-    /// are always stamped).
+    /// Whether the outbox has rows to `acc` without a bundle yet, other than link bindings and
+    /// fragments (which are always stamped).
     fn unbuilt_to(&self, acc: &[u8; 32]) -> bool {
         let Ok(mut st) = self.store.conn().prepare("SELECT envelope FROM outbox WHERE bundle IS NULL AND to_account = ?1") else { return false };
-        st.query_map([&acc[..]], |r| r.get::<_, Vec<u8>>(0)).map(|it| it.flatten().any(|e| !self.must_stamp.contains(&h16(&e)))).unwrap_or(false)
+        st.query_map([&acc[..]], |r| r.get::<_, Vec<u8>>(0)).map(|it| it.flatten().any(|e| !self.must_stamp.contains(&h16(&e)) && !is_fragment(&e))).unwrap_or(false)
     }
 
     /// Publishes `bound` to the build jobs (`bound_share`), by contact device.
@@ -4905,9 +4912,12 @@ mod binding_step_tests {
     use hp_identity::syncstore::Effect as SyncEffect;
     use hp_identity::{account, Account};
     use hp_link::{LinkEvent, LinkKind};
+    use hp_session::store::OutRow;
     use hp_session::Event as SEv;
     use hp_store::sql::params;
-    use hp_wire::session::{ctype, ContentObject};
+    use hp_wire::consts::{POSTAGE_BITS_MSG, RATCHET_BODY_LEN, RATCHET_HEADER_LEN};
+    use hp_wire::session::{ctype, ContentObject, Envelope, RatchetEnvelope};
+    use hp_wire::Payload;
 
     const NODE: [u8; 32] = [0x77; 32];
     const NOW: u64 = T0 + 60_000;
@@ -5165,6 +5175,57 @@ mod binding_step_tests {
         end(w, eng, rt);
     }
 
+
+    /// A setup's fragments are stamped, whether the device's link was bound when their build job
+    /// started or got bound while it ran: the receiver refuses a fragment without postage, so the
+    /// setup waited `STAMP_LATER_MS`. A session message to the device still goes without postage.
+    #[test]
+    fn setup_fragments_are_stamped_on_a_bound_link() {
+        for meanwhile in [false, true] {
+            let (w, mut eng, rt, mut mer, c, ids, _) = two_devices(&format!("bd-frag-{meanwhile}"), 70 + u64::from(meanwhile));
+            while mer.try_recv().is_ok() {}
+            let live = eng.live.as_mut().unwrap();
+            live.direct_rows.clear();
+            if meanwhile {
+                // the job sees a link that was bound after it started
+                live.bound.clear();
+            }
+            assert_eq!(live.bound_share.lock().unwrap().get(&(c, ids[0])), Some(&7));
+            let mut envs = hp_session::device::fragment(0x01, &[7; 400]).unwrap();
+            let frags = envs.len();
+            let ratchet = RatchetEnvelope { hint: [3; 8], c_h: [4; RATCHET_HEADER_LEN + 16], c_b: Box::new([5; RATCHET_BODY_LEN + 16]) };
+            envs.push(Envelope::Ratchet(ratchet).encode().unwrap());
+            for e in envs {
+                let mut r = OutRow::bare(e);
+                (r.to_account, r.to_device, r.tag0) = (Some(c), Some(ids[0]), Some([6; 8]));
+                live.out.push(r);
+            }
+            eng.commit_and_release();
+            let (mut stamped, mut direct) = (0, 0);
+            while stamped + direct < frags + 1 {
+                let Some(EngineInput::Built(v)) = rt.block_on(mer.recv()) else { continue };
+                for (_, b, links) in v {
+                    let Payload::Sealed(env) = b.payload() else { panic!("a sealed payload") };
+                    if matches!(Envelope::decode(&env[..]), Ok(Envelope::Fragment(_))) {
+                        assert_eq!(links, Vec::<u64>::new(), "a fragment goes as any own bundle (bound meanwhile: {meanwhile})");
+                        assert!(hp_crypto::postage_bits(b.bundle_id(), b.postage_nonce()) >= u32::from(POSTAGE_BITS_MSG), "with its postage");
+                        stamped += 1;
+                    } else {
+                        assert_eq!(links, vec![7], "a session message without postage, on the bound link");
+                        direct += 1;
+                    }
+                }
+            }
+            assert_eq!((stamped, direct), (frags, 1));
+            // rows still without a stored bundle: the message asks for a replacement of a lost
+            // link, the fragments alone do not
+            let live = eng.live.as_ref().unwrap();
+            assert!(live.unbuilt_to(&c));
+            live.store.conn().execute("DELETE FROM outbox WHERE out_id = (SELECT max(out_id) FROM outbox)", []).unwrap();
+            assert!(!live.unbuilt_to(&c));
+            end(w, eng, rt);
+        }
+    }
 }
 
 #[cfg(test)]
