@@ -37,17 +37,22 @@ DELETE_AT = SKIPPED_KEY_LIFETIME_DAYS + 1      # "and deleted on the 31st"
 LEAVE_DELETE_AT = BUNDLE_MAX_LIFETIME_DAYS + 1  # "at the 4th tick that counts"
 
 KNOBS = {
-    # Q-SES-F-1: §3.4 step 8 applies "rules 1, 3 and 7" in that order; rule 7's forgotten sessions
-    # are then not yet known when rule 3 picks one to leave. True: 7 before 3.
-    "rule7_before_rule3": False,
-    # Q-SES-F-2: rule 3 "below a session the peer was heard in": True counts a leaving or retired
-    # one the peer was heard in too (heard is what happened, not the state).
+    # Q-SES-F-1 (orch's ruling): at F, rule 7 before rule 3, so that a forgotten session makes no
+    # other one leave. False: the order "1, 3 and 7" as first written.
+    "rule7_before_rule3": True,
+    # Q-SES-F-2 (orch's ruling): rule 3 "below a session the peer was heard in" counts a leaving or
+    # retired one the peer was heard in too.
     "heard_includes_retired": True,
-    # Q-SES-F-3: rule 4 "has carried an envelope after F": True counts the envelope about to go
-    # (as the 32 · 2^k count does).
+    # Q-SES-F-3 (orch's ruling): rule 4 "has carried an envelope after F" counts the envelope about
+    # to go.
     "carried_includes_this": True,
-    # Q-SES-F-4: rule 4 "has passed": True is >=, False is >.
+    # Q-SES-F-4 (orch's ruling): rule 4 "has passed" is >=.
     "time_at_least": True,
+    # Proposals for L1 and L2 (orch, after 3065c7b; not yet text), measured in sessions_attacks.py:
+    # a copy also goes by itself, at a tick, when its time has come, if the session carried an
+    # envelope in the last 72 h; and an incomplete object's 72 h count from its last new fragment.
+    "copy_by_itself": False,
+    "object_age_from_last_new": False,
 }
 
 

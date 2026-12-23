@@ -130,7 +130,11 @@ class Sim:
 
     def tick(self, dev=None):
         for d in ([dev] if dev else self.devs):
+            n0 = len(self.h.refs)
             self._line(f"{self.t} tick {d}")
+            for ref in range(n0, len(self.h.refs)):     # copies that go by themselves (a proposal)
+                self.emitter[ref] = d
+                self.route(ref, d, self.h.ref_to[ref])
 
     def prekey(self, dev, spk_id, seed_byte):
         self._line(f"{self.t} prekey {dev} spk_id {spk_id} spk_seed {(bytes([seed_byte]) * 32).hex()}")

@@ -216,7 +216,8 @@ From `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (§4.4, §7.4–§7.7) and 
 
 From the spec text only: `claude/m1b-long-silence` `66c37f1` (§3.7 rules 1–7, §6.4, §7.1, §7.3, §13.4; M5a §7.7) and its review on `claude/review-long-silence` `ce16955` (rule 7's 72 h, `HoldFull` in §6.4). The earlier versions of the rules (v1 of `1235dba`, orch's v2 and v3) are gone from the code; their findings stay in `../QUESTIONS.md`.
 
-- The rules are always on, in every script: there is no header line for them any more.
+- The rules are always on, in every script, except that a header line `rule5 off` switches off rule 5 (orch's ruling, for `skip_limit`).
+- Two proposals of orch's, for losses L1 and L2, are knobs that are off until the text comes: `copy_by_itself` (a copy goes at a tick) and `object_age_from_last_new` (`../QUESTIONS.md`).
 - `F` carries `0x04 ‖ 0x00 ‖ number u64 ‖ known u64` (§7.1), so 8 post-quantum pieces. A Setup outside `F` is dropped.
 - §6.4: an incomplete object dropped by the tick takes its fragments out of `seen_envelope`; a fragment of a 65th object, a 1 001st held envelope or chunk is `HoldFull`, not kept and not marked as seen.
 - 22 of the 23 scripts give the sums of `claude/m1b-long-silence`; `skip_limit` gives another one (`../QUESTIONS.md`, Q-SES-F-0).

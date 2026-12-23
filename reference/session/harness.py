@@ -54,7 +54,8 @@ class Session:
         self.forgotten = False       # rule 7
         self.carried = 0             # rule 4: envelopes carried after F
         self.step = 0                # rule 4: k
-        self.copy_ms = None          # rule 4: when the setup last went
+        self.copy_ms = None          # rule 4: when the setup last went (orch: stored with the session)
+        self.last_carried_ms = None  # proposal for L1: when it last carried an envelope
         self.spk_gen = None          # rule 6: which prekey record of the peer its setup named
 
 
@@ -209,6 +210,7 @@ class Harness:
         if text is None:
             text = open(path, encoding="utf-8").read()
         self.lines = text.split("\n")
+        self.rule5 = True           # orch's ruling: a header line `rule5 off` (skip_limit only)
         self.events = []            # (device, what, session id): not part of the transcript
         self.ref_to = {}            # ref -> recipient device name (fragments, ratchet envelopes)
         self.ref_session = {}       # ref -> session id of a ratchet envelope (sessions_sim only)
@@ -276,6 +278,10 @@ class Harness:
             return
         if w[0] == "seed":
             self.seed = int(w[1])
+            return
+        if w[0] == "rule5":
+            assert w[1] == "off"
+            self.rule5 = False
             return
         if w[0] == "now":
             self.now = int(w[1])
@@ -539,7 +545,7 @@ class Harness:
         why = None
         if peer in D.renew:
             why = "rule7"
-        elif s is not None and sessions.due(s):
+        elif self.rule5 and s is not None and sessions.due(s):
             why = "rule5"
         elif s is not None and sessions.unanswered(s) and s.spk_gen is not None and r.spk_gen > s.spk_gen:
             why = "rule6"
@@ -600,6 +606,7 @@ class Harness:
                     sessions.after_copy(x, this, self.now)
                     self.events.append((D.name, "copy", x.session_id.hex()))
             s.carried += 1
+            s.last_carried_ms = self.now
             own = r.account == D.account
             flags = b"\x01" + account if own else b"\x00"
             dm = (b"\x01" + flags + c) if inline else (b"\x02" + flags + ptr[reader(r)])
@@ -652,6 +659,8 @@ class Harness:
             if fo["data"][idx] != data:
                 self.rec(D, "RECV", ref, "Malformed")
                 return
+        if idx not in fo["data"]:
+            fo["last_new_ms"] = self.now
         fo["data"][idx] = data
         if len(fo["data"]) < count:
             D.seen_envelope[h] = self.now
@@ -750,7 +759,8 @@ class Harness:
         if count < 1 or idx >= count:
             self.rec(D, "RECV", ref, "Malformed")
             return
-        if sum(len(v) for v in D.chunks.values()) >= HELD_ENVELOPES_MAX:
+        if content_id not in D.pending_ptr and sum(len(v) for v in D.chunks.values()) >= HELD_ENVELOPES_MAX:
+            # orch's ruling (Q-SES-F-12): a chunk whose pointer is already here always finds room
             self.rec(D, "RECV", ref, "HoldFull")   # §6.4, §6.6: not kept, not marked as seen
             return
         D.chunks.setdefault(content_id, {}).setdefault(idx, (env, self.now))
@@ -828,9 +838,26 @@ class Harness:
         g.add(mid, c, info["sent_ms"], info["parents"])
         self.rec(D, "MSG", mid.hex(), c.hex())
 
+    def copies_by_itself(self, D):
+        """Proposal for L1: at a tick, the copies whose time has come, of sessions that carried an
+        envelope in the last 72 h; peer devices in (account, device_id) order, smallest number first."""
+        peers = sorted({x.peer for x in D.sessions})
+        for peer in peers:
+            r = self.device_by_id(*peer)
+            for x in sorted(self.peer_sessions(D, peer), key=sessions.key):
+                if (sessions.wants_copy(x, False) and x.last_carried_ms is not None
+                        and self.now - x.last_carried_ms <= BUNDLE_MAX_LIFETIME
+                        and sessions.copy_due(x, False, self.now)):
+                    for f in x.setup_frags:
+                        self.emit(D, f, r)
+                    sessions.after_copy(x, False, self.now)
+                    self.events.append((D.name, "copy", x.session_id.hex(), "by-itself"))
+
     # expiry (M1b §5.9, §6.3-§6.5) ----------------------------------------------------------
     def do_tick(self, D):
         now = self.now
+        if sessions.KNOBS["copy_by_itself"]:
+            self.copies_by_itself(D)
         for s in D.sessions:
             ratchet.tick(s.st, now)
         groups = {}
@@ -839,7 +866,8 @@ class Harness:
         for s in sessions.tick(D, groups, now, self.events):
             D.sessions.remove(s)
         D.seen_envelope = {h: t for h, t in D.seen_envelope.items() if now - t <= SEEN_ENVELOPE_LIFETIME}
-        for k in [k for k, v in D.fragments.items() if now - v["arrived_ms"] > BUNDLE_MAX_LIFETIME]:
+        age = "last_new_ms" if sessions.KNOBS["object_age_from_last_new"] else "arrived_ms"
+        for k in [k for k, v in D.fragments.items() if now - v[age] > BUNDLE_MAX_LIFETIME]:
             # §6.4 (build correction, 2026-12-23): their fragments leave seen_envelope in the same step
             for fh in D.fragments.pop(k)["hashes"]:
                 D.seen_envelope.pop(fh, None)

@@ -876,3 +876,68 @@ The reference builds §3.7 rules 1 to 7 from the text alone. The sources are `cl
 - **Q-SES-F-13. "A message of its peer device opens in another one"** (rule 2): is F, when the peer starts a new session, such a message?
   - **Reference does:** yes. The older sessions then start their count.
 - **Cost, not a loss.** After a simultaneous start, the smaller session's starter never hears the peer in it. Its setup therefore goes again, the time step doubling to a day, until rule 2 retires it after 8 counted days, although the peer holds it already. That is about 7 copies of 19 fragments.
+
+### Orch's rulings on the above (2026-12-23, after `3065c7b`)
+- **Readings:**
+  - F-1: rule 7 before rule 3.
+  - F-2: a retired or leaving session counts.
+  - F-3: the envelope about to go counts.
+  - F-4: `≥`.
+  - F-5, F-6, F-8, F-10 and F-13: as built.
+  - F-7: checked at each tick.
+  - F-9: the reference's verbs are fine, with `forget` as it is now.
+  - F-11: the time of the last copy is stored with the session.
+  - F-12: a chunk whose pointer is already here always finds room.
+- **Built:** the knobs of `sessions.py` follow the rulings, and `harness.py` gives a chunk room when its pointer is there.
+- **`skip_limit`** gets a header line `rule5 off`. The reference reads it now; every other script runs with all rules on.
+  - The header line moves every record's line number, so the sum on `claude/m1b-long-silence` can't match the new script.
+  - Without the line and with rule 5 off, the reference gives that sum exactly.
+- **Losses:**
+  - L1 and L2 get a rule each (below, tried as proposals).
+  - L3 gets a share per link, on a branch of its own.
+  - L4 and L5 are recorded.
+
+### The proposals for L1 and L2, measured (`KNOBS["copy_by_itself"]`, `KNOBS["object_age_from_last_new"]`; off until the text comes)
+What each proposal does, as built:
+- **L1:** at a tick, a copy goes by itself once its time has come (`SETUP_RESEND · 2ᵏ`, at most a day), if the session carried an envelope in the last 72 h. Peer devices go in `(account, device_id)` order, the smallest number first.
+- **L2:** an incomplete object's 72 h count from its last new fragment, rather than from its first.
+
+With both on, none of the 23 transcripts changes. (`sessions_attacks.py proposals`, `gone_for_good`, `proposals_random`.)
+
+| Case | Off | On |
+|---|---|---|
+| L1: A writes again 4 days after a lost renewal setup | 10 lost | **0** |
+| L1: A writes again after 11 min | 0 | 0 |
+| L2: B writes every 8 h (seeds 700, 701) | 0, 8 lost | 0, **1** |
+| L2: B writes every 24 h | 3, 3 lost | **2, 3** |
+| L3: 64 objects never completed | 39 lost | 39 |
+
+**L2 stays.**
+- At 70 % loss, a 19-fragment setup needs about 10 copies. With the time step capped at a day, that is about 10 days, and B's own daily message already carries one copy a day.
+- With the new count, the object at A does gather its fragments over those days.
+- B's envelopes, though, wait only 72 h at A: they are lost before the setup completes.
+
+**The cost** of L1's rule: B is gone for good from the start, A writes a burst and then nothing for 10 days.
+
+| A's burst | Sessions | Copies with the burst | After it, ticks every day / hour / 10 min |
+|---|---|---|---|
+| 1 | 1 | 0 | 3 / 9 / 9 |
+| 300 | 1 | 4 | 3 / 5 / 5 |
+| 2 100 | 2 | 8 | 5 / 10 / 10 |
+| 8 100 | 5 | 26 | 11 / 19 / 19 |
+
+- The last copy goes 64 to 72 h after the last envelope, then none. So one message to a peer that is gone costs up to 9 setups, 171 fragments, over 3 days.
+- **Q-SES-F-14.** "When its time has come": at a tick, or at that moment? The product has a timer, the harness only ticks.
+  - **Reference does:** at a tick. How many copies go depends on how often ticks come.
+
+**The random runs** (181) with both proposals on, and the rulings above: 3 runs lose something outside a forgotten session.
+- Run 99 (1): its sender forgot the session.
+- Run 124 (3): L5.
+- **Run 83 (5) is new, and comes from ruling F-1, not from the proposals.** With rule 3 before rule 7 it loses nothing (it lost 1 with the proposals off as well, sent in a session that was forgotten).
+
+#### Q-SES-F-L6. `SESSIONS_HELD_MAX` takes a forgotten session at once, before its 72 h have begun
+(Random run 83, after F-1.)
+- At 24.28 h, A's late setup makes B find its own renewal 1c44 forgotten. 1c44 starts to leave, but under the review its 72 h don't begin: A is heard in no greater session that it hasn't forgotten.
+- At 34.87 h, B's next renewal (rule 7) is the sixth session. "Of the smallest leaving one" is 1c44, and it is deleted at once.
+- A sent 5 envelopes in 1c44 at 16 to 19 h. With delays up to 20 h, they arrive at 35 to 38 h: **5 lost**.
+- **Two rules disagree here.** The review keeps a forgotten session whose 72 h haven't begun, because the peer may still send in it, while the held maximum takes it first, because it is leaving.

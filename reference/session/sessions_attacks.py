@@ -480,5 +480,67 @@ def main():
         print(f"  ({time.time() - t0:.1f} s)", flush=True)
 
 
+
+# --- orch's proposals for L1 and L2 (after 3065c7b): measured on and off ------------------------
+
+def _knobs(on):
+    sessions.KNOBS["copy_by_itself"] = sessions.KNOBS["object_age_from_last_new"] = on
+
+
+def gone_for_good():
+    """The cost: B is gone for good from the start (A's setup is never answered). A writes a burst,
+    then nothing for 10 days, ticking every `tick`. How many copies go, and when the last one?"""
+    for burst in (1, 300, 2100, 8100):
+        for tick in (DAY, HOUR, 10 * MIN):
+            row = []
+            for on in (False, True):
+                _knobs(on)
+                s = Sim("gone", 720)
+                s.links[("A1", "B1")].up = False
+                s.links[("B1", "A1")].up = False
+                s.setup("A1", "B1")
+                for _ in range(burst):
+                    s.wait(1_000)
+                    s.send("A1", "B")
+                t_end = s.t
+                last = t_end
+                n0 = len(s.events("copy"))
+                for _ in range(10 * DAY // tick):
+                    s.wait(tick)
+                    c = len(s.events("copy"))
+                    s.tick()
+                    if len(s.events("copy")) > c:
+                        last = s.t
+                after = len(s.events("copy")) - n0
+                row.append(f"{'on ' if on else 'off'}: {n0} with the burst, {after} after it "
+                           f"(the last {(last - t_end) / HOUR:.0f} h after), {len(L(s))} sessions")
+            print(f"  burst of {burst}, tick every {tick // MIN} min: " + "; ".join(row))
+    _knobs(False)
+
+
+def L(s, dev="A1"):
+    return s.h.devices[dev].sessions
+
+
+def proposals():
+    """L1's and L2's cases, and the random runs, with the proposals off and on."""
+    for on in (False, True):
+        _knobs(on)
+        print(f" -- proposals {'on' if on else 'off'}")
+        q_ses_2()
+        only_reads_lossy_late()
+        objects_never_completed()
+    _knobs(False)
+
+
+def proposals_random(n=181):
+    _knobs(True)
+    random_runs(n)
+    _knobs(False)
+
+
+TESTS += [gone_for_good, proposals, proposals_random]
+
+
 if __name__ == "__main__":
     main()
