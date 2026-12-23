@@ -1,12 +1,14 @@
 """Writes the cases of M1b §3.7 as §13 scripts, for the Rust side, with their transcripts' sums.
 
-Usage: python sessions_scripts.py <scripts dir> <transcripts dir> [name ...]
-(the reference uses ../m1b-37-scripts and ../transcripts/m1b-37; git ignores the second)
+Usage: python sessions_scripts.py [--out <scripts dir>] [--tdir <transcripts dir>] [name ...]
+Defaults: docs/spec/m1-scripts/s37 (committed; orch's README there names the four verbs) and
+reference/transcripts/m1b-37 (git-ignored).
 
 Each case is a run of sessions_sim.py; its script is what the run fed the harness, line by line.
 The transcript is then made from the script file alone, by a fresh Harness (with ORDER and FINAL
-records, which the run leaves out). Writes <name>.hps and transcripts.sha256 (sha256sum
-format) into the scripts dir, and <name>.hpt into the transcripts dir: transcripts are for
+records, which the run leaves out). Writes <name>.hps into the scripts dir, and <name>.hpt and
+transcripts.sha256 (sha256sum format) into the transcripts dir. The sums stay out of the scripts
+dir: the Rust side makes its own first, and orch compares (2026-12-23). Transcripts are for
 comparing, not for committing (§13.6, D5).
 
 Four cases use verbs §13.2 doesn't have (QUESTIONS.md Q-SES-F-9): `forget`, `clock` (v2_2_*) and
@@ -310,12 +312,22 @@ CASES = [q_ses_1, q_ses_2, q_ses_3, q_ses_4, v2_1, v2_2, late_first_setup, only_
 
 
 def main():
-    out, tdir = sys.argv[1], sys.argv[2]
-    want = set(sys.argv[3:])
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = os.path.normpath(os.path.join(here, "..", "..", "docs", "spec", "m1-scripts", "s37"))
+    tdir = os.path.normpath(os.path.join(here, "..", "transcripts", "m1b-37"))
+    args, want = sys.argv[1:], set()
+    while args:
+        a = args.pop(0)
+        if a == "--out":
+            out = args.pop(0)
+        elif a == "--tdir":
+            tdir = args.pop(0)
+        else:
+            want.add(a)
     os.makedirs(out, exist_ok=True)
     os.makedirs(tdir, exist_ok=True)
     sums = {}
-    sp = os.path.join(out, "transcripts.sha256")
+    sp = os.path.join(tdir, "transcripts.sha256")
     if os.path.exists(sp):
         for line in open(sp, encoding="utf-8"):
             if line.strip():

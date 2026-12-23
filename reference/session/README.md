@@ -231,4 +231,4 @@ From the spec text only: `claude/m1b-long-silence` `66c37f1` (§3.7 rules 1–7,
 
 `python sessions_attacks.py [name ...]`: measurements, below in `../QUESTIONS.md`.
 
-`python sessions_scripts.py ../m1b-37-scripts ../transcripts/m1b-37 [name ...]`: the §13 scripts of those cases and `transcripts.sha256` go into `reference/m1b-37-scripts/`, and the transcripts into the git-ignored `reference/transcripts/m1b-37/`. They are for the Rust side to run and compare by sum.
+`python sessions_scripts.py [--out DIR] [--tdir DIR] [name ...]`: the §13 scripts of those cases go into `docs/spec/m1-scripts/s37/` (committed, with orch's README for the four verbs), the transcripts and their `transcripts.sha256` into the git-ignored `reference/transcripts/m1b-37/`. The sums are not committed: the Rust side makes its own first, and orch compares them with these.

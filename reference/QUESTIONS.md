@@ -778,7 +778,7 @@ The reference builds §3.7 rules 1 to 7 from the text alone. The sources are `cl
   - If A writes again 11 min later, that envelope carries a copy: 0 lost, and the ends agree.
   - If A writes again only after 4 days (ticks daily), the copy comes after B's tick has deleted the held envelopes (72 h): **10 lost**.
 - Nothing else sends the setup again: §13.4 has no automatic traffic. In the product, a receipt of B's answer would carry the copy, but only with receipts on.
-- **The same in V2-1's script** (`m1b-37-scripts/v2_1.hps`): B's renewal, superseded by A's. B writes 3 times within 6 min, too soon for a copy by time, then nothing for 4 days: **20 lost** B→A. The attack (`sessions_attacks.py v2_1`) writes every 11 min, and loses nothing.
+- **The same in V2-1's script** (`docs/spec/m1-scripts/s37/v2_1.hps`): B's renewal, superseded by A's. B writes 3 times within 6 min, too soon for a copy by time, then nothing for 4 days: **20 lost** B→A. The attack (`sessions_attacks.py v2_1`) writes every 11 min, and loses nothing.
 
 #### Q-SES-F-L2. A device that mostly reads, behind loss, loses what it writes after a late setup
 (`only_reads_lossy_late`, orch's case of the review.)
