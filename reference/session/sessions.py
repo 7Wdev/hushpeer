@@ -294,8 +294,8 @@ def start_leaving(x, events, who, why="leave"):
 
 
 KNOBS["v3_forgotten_leaves"] = True   # orch: a forgotten session leaves (72 h); False: rule 2 only
-KNOBS["v3_renew_on_forget"] = False  # True: a device that finds a session forgotten renews at once
-KNOBS["v3_guard_in_use"] = False      # True: the session in use never starts to leave, and a
+KNOBS["v3_renew_on_forget"] = True   # orch, fix C: a device that finds a session forgotten renews at once
+KNOBS["v3_guard_in_use"] = True       # orch, the guard: the session in use never starts to leave, and a
                                       # forgotten session's number makes none leave
 
 

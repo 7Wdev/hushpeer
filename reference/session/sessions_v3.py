@@ -298,7 +298,7 @@ def late_first_after_left():
         s.flush()
         ev = [(e[0], e[1]) for e in s.events()]
         summary(s, f"{label}: X's late copy after X left A; events {ev}")
-    sessions.KNOBS["v3_forgotten_leaves"], sessions.KNOBS["v3_renew_on_forget"] = True, False
+    sessions.KNOBS["v3_forgotten_leaves"], sessions.KNOBS["v3_renew_on_forget"] = True, True
 
 
 def false_forget_fixes(seeds=(643, 644, 646, 648)):
@@ -310,7 +310,7 @@ def false_forget_fixes(seeds=(643, 644, 646, 648)):
         sessions.KNOBS["v3_forgotten_leaves"], sessions.KNOBS["v3_renew_on_forget"] = leaves, renew
         print(f"  -- {label}")
         late_first_by_resend(seeds=seeds)
-    sessions.KNOBS["v3_forgotten_leaves"], sessions.KNOBS["v3_renew_on_forget"] = True, False
+    sessions.KNOBS["v3_forgotten_leaves"], sessions.KNOBS["v3_renew_on_forget"] = True, True
 
 
 TESTS = [late_first_after_left, false_forget_fixes, renew_twice_while_off, exact_limit, both_ways_in_flight, late_first_setup, late_first_by_resend,

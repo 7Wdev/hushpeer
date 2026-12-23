@@ -703,6 +703,8 @@ The rule as built:
 - **V2-2 under v3**, for all three clocks: 0 lost, and the ends agree.
 
 ### Q-SES-V3-1. The late first setup: orch's reasoning does not hold, because the forgotten session leaves
+**Ruled by orch on 2026-12-23:** fix C with the guard. These are now the defaults of `sessions.KNOBS`. V3-2: no limit against the clock, since only a crafted number does harm, and only to its crafter's own chat. V3-3, V3-4 and V3-5 stand as the reference reads them.
+
 The reasoning was: A still holds X, so nothing is lost, and the ends agree at A's next renewal. That needs B to keep Y, the session it now believes forgotten. But Y leaves at B and is gone after 72 h. A goes on sending in Y, its greatest session, until its renewal at 2 000.
 - **Deterministic** (`late_first_setup`): A's setup X arrives 2 h late, after A answered in B's Y. With daily ticks, 100 of 208 envelopes A→B are lost, and the loss goes on until A's renewal. Without ticks nothing is lost, but the ends disagree.
 - **Rule 3 makes such setups on its own** (`late_first_by_resend`): a simultaneous start at 30% loss, a message every 10 min, a tick a day, 8 days.
