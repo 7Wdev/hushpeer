@@ -7,8 +7,9 @@
 //!
 //! **A proof makes the link a bound link** to that own device, as `LINK_BINDING` does for a
 //! contact's (M4 §15.15): rows to it go without postage, on that link alone. What differs: the
-//! token bucket stays on it, against floods; the own key set goes first, as `Flow` frames, so that
-//! two devices whose sets both changed while they were apart know each other's tags; and the
+//! token bucket stays on it, against floods; the own key set goes first to a device
+//! that is behind it, as `Flow` frames, so that two devices whose sets both changed while they were
+//! apart know each other's tags; and the
 //! digest waits a random time, so that nobody nearby sees which frame fitted. A proof never opens
 //! content: what comes over the link has to open in the session, as on any link.
 
@@ -187,14 +188,16 @@ impl Engine {
             }
         }
         // as the sync ops: nothing to an own device before an own manifest that waits (R1)
-        let due = changed || now >= self.pairing.checked_ms.saturating_add(ROTATION_CHECK_MS) || now < self.pairing.checked_ms;
+        let again = live.pair_again;
+        let due = changed || again || now >= self.pairing.checked_ms.saturating_add(ROTATION_CHECK_MS) || now < self.pairing.checked_ms;
         if ring.others().is_empty() || !due || live.aks_held || live.manifest_not_queued() {
             return;
         }
         self.pairing.checked_ms = now;
+        live.pair_again = false;
         let every = PAIR_KEY_REPEAT.as_millis() as u64;
         let at = *self.pairing.daily_ms.get_or_insert_with(|| crate::repair::setting_u64(&live.store, SETTING_DAILY).unwrap_or(0));
-        let daily = hp_identity::due::reached(at, every, now);
+        let daily = again || hp_identity::due::reached(at, every, now);
         if daily {
             let next = now.saturating_add(every);
             self.pairing.daily_ms = Some(next);
@@ -216,10 +219,7 @@ impl Live {
             let Ok(payload) = m.encode() else { return };
             let c = ContentObject { ctype: ctype::PAIR_KEY, sent_ms: now, parents: Vec::new(), payload: payload.to_vec() };
             match self.dev.send_pair_key_to(&s.to, &c, now, rng) {
-                Ok(evs) => {
-                    let own = self.account.account_id;
-                    self.emit_rows(&own, evs);
-                }
+                Ok(evs) => self.emit_own(evs, &OwnRef::PairKey),
                 Err(e) => return trace(format_args!("pair key not sent: {e:?}")),
             }
         }
