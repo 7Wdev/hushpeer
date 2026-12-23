@@ -6,8 +6,8 @@ use zeroize::Zeroize;
 
 use crate::codec::{Reader, Writer};
 use crate::consts::{
-    CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, HAVE_IDS_MAX, OBJECT_FMT_V1, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN, RATCHET_HEADER_LEN, SUITE_V2,
-    XWH_CIPHERTEXT_LEN, XWING_CIPHERTEXT_LEN,
+    CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, HAVE_IDS_MAX, OBJECT_FMT_V1, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN, RATCHET_HEADER_LEN, SESSION_NUMBER_LIMIT,
+    SUITE_V2, XWH_CIPHERTEXT_LEN, XWING_CIPHERTEXT_LEN,
 };
 use crate::error::{ErrorKind, Field, Result, WireError};
 use crate::identity::SecretKey32;
@@ -440,10 +440,17 @@ pub enum DmBody {
     Inline(zeroize::Zeroizing<Vec<u8>>),
     Pointer { ck: SecretKey32, content_hash: [u8; 32], content_len: u32, count: u16 },
     Ack,
-    /// Empty, or a content object.
-    Setup(Option<Vec<u8>>),
+    /// `F`'s message (M1b §3.7 rule 1): the session's number, the highest number its sender knew with
+    /// this peer device before, and nothing or a content object.
+    Setup { number: u64, known: u64, content: Option<Vec<u8>> },
     /// One content object of an ephemeral type (Typing); M3 V6.
     Ephemeral(Vec<u8>),
+}
+
+/// M1b §7.1: `1 <= number < 2^62`, and `known` is below it (its sender chose a greater number than
+/// every one it knew).
+fn valid_number(number: u64, known: u64) -> bool {
+    number < SESSION_NUMBER_LIMIT && known < number
 }
 
 /// Device message (§7.1, C4, C6).
@@ -468,7 +475,7 @@ impl DeviceMessage {
             DmBody::Inline(c) => c.len(),
             DmBody::Pointer { .. } => 32 + 32 + 4 + 2,
             DmBody::Ack => 0,
-            DmBody::Setup(c) => c.as_ref().map_or(0, |c| c.len()),
+            DmBody::Setup { content, .. } => 8 + 8 + content.as_ref().map_or(0, |c| c.len()),
             DmBody::Ephemeral(c) => c.len(),
         };
         let len = 2 + if self.conv_peer.is_some() { 32 } else { 0 } + if self.orig_device.is_some() { 16 } else { 0 } + body_len;
@@ -477,7 +484,7 @@ impl DeviceMessage {
             DmBody::Inline(_) => dtype::INLINE,
             DmBody::Pointer { .. } => dtype::POINTER,
             DmBody::Ack => dtype::ACK,
-            DmBody::Setup(_) => dtype::SETUP,
+            DmBody::Setup { .. } => dtype::SETUP,
             DmBody::Ephemeral(_) => dtype::EPHEMERAL,
         };
         if self.forward && (self.conv_peer.is_none() || self.orig_device.is_none() || !matches!(self.body, DmBody::Inline(_) | DmBody::Pointer { .. })) {
@@ -508,8 +515,13 @@ impl DeviceMessage {
                 v.extend_from_slice(&count.to_be_bytes());
             }
             DmBody::Ack => {}
-            DmBody::Setup(c) => {
-                if let Some(c) = c {
+            DmBody::Setup { number, known, content } => {
+                if !valid_number(*number, *known) {
+                    return Err(oor(Field::SessionNumber, v.len()));
+                }
+                v.extend_from_slice(&number.to_be_bytes());
+                v.extend_from_slice(&known.to_be_bytes());
+                if let Some(c) = content {
                     v.extend_from_slice(c)
                 }
             }
@@ -561,11 +573,15 @@ impl DeviceMessage {
             }
             dtype::ACK => DmBody::Ack,
             dtype::SETUP => {
+                let (number, known) = (r.u64()?, r.u64()?);
+                if !valid_number(number, known) {
+                    return Err(oor(Field::SessionNumber, at));
+                }
                 let rest = r.bytes(r.remaining())?;
                 if !rest.is_empty() {
                     ContentObject::decode(rest)?;
                 }
-                DmBody::Setup(if rest.is_empty() { None } else { Some(rest.to_vec()) })
+                DmBody::Setup { number, known, content: if rest.is_empty() { None } else { Some(rest.to_vec()) } }
             }
             dtype::EPHEMERAL => {
                 let rest = r.bytes(r.remaining())?;

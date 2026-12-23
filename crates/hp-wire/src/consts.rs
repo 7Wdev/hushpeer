@@ -296,8 +296,14 @@ pub const CONTENT_CHUNK_DATA_LEN: usize = 370;
 pub const SESSIONS_PER_PEER_DEVICE: u32 = 2;
 /// A session without a message for this long retires (M1b §3.7).
 pub const SESSION_RETIRE_AFTER: Duration = secs(7 * DAY);
-/// Minimum spacing of setup re-sends while a session is initiated (M1b §3.7).
+/// The first copy of an unanswered session's setup goes after this long; the time doubles with each
+/// copy, up to a day (M1b §3.7 rule 4).
 pub const SETUP_RESEND: Duration = secs(10 * MIN);
+/// The first copy goes with this envelope of the session, if that is sooner; the number doubles
+/// with each copy (M1b §3.7 rule 4).
+pub const SETUP_RESEND_ENVELOPES: u32 = 32;
+/// A session's number is below this (M1b §3.7 rule 1, §7.1): 2^62.
+pub const SESSION_NUMBER_LIMIT: u64 = 1 << 62;
 /// Delay before a gap request (M1b §8).
 pub const GAP_REQUEST_DELAY: Duration = secs(60);
 /// Edits and deletes held per conversation while their target is missing (M1b §9.2).

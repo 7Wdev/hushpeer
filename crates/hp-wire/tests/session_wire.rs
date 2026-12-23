@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use hp_wire::consts::*;
 use hp_wire::session::*;
-use hp_wire::{ErrorKind, SecretKey32};
+use hp_wire::{ErrorKind, Field, SecretKey32};
 
 fn setup(mode: SetupMode) -> SetupMessage {
     SetupMessage { mode, prekey_id: 7, ek_a: pat(1), ct_s: boxed(2), ct_d: boxed(3), e: (0..mode.e_len()).map(|i| (i * 7 + 4) as u8).collect(), f: boxed(5) }
@@ -134,8 +134,8 @@ fn device_message_vectors() {
         ("dm_inline", DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Inline(zeroize::Zeroizing::new(content().encode().unwrap())) }),
         ("dm_pointer", DeviceMessage { conv_peer: Some(pat(30)), orig_device: Some(pat(31)), forward: false, body: DmBody::Pointer { ck: SecretKey32::from_bytes(pat(32)), content_hash: pat(33), content_len: 1000, count: 3 } }),
         ("dm_ack", DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ack }),
-        ("dm_setup_empty", DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Setup(None) }),
-        ("dm_setup_content", DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Setup(Some(content().encode().unwrap())) }),
+        ("dm_setup_empty", DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Setup { number: 1_764_000_001, known: 1_764_000_000, content: None } }),
+        ("dm_setup_content", DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Setup { number: 1, known: 0, content: Some(content().encode().unwrap()) } }),
         // M5a §4.5 rule A: a contact's content forwarded between own devices (flags 0x07)
         ("dm_forward_inline", DeviceMessage { conv_peer: Some(pat(30)), orig_device: Some(pat(31)), forward: true, body: DmBody::Inline(zeroize::Zeroizing::new(content().encode().unwrap())) }),
         ("dm_forward_pointer", DeviceMessage { conv_peer: Some(pat(30)), orig_device: Some(pat(31)), forward: true, body: DmBody::Pointer { ck: SecretKey32::from_bytes(pat(32)), content_hash: pat(33), content_len: 1000, count: 3 } }),
@@ -154,6 +154,28 @@ fn device_message_vectors() {
     assert_eq!(p.encode().unwrap().len(), 72);
 }
 
+/// M1b §7.1: a session's number is 1 to 2^62 - 1, and `known` is below it.
+#[test]
+fn setup_numbers_and_their_limits() {
+    let dm = |number, known| DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Setup { number, known, content: None } };
+    let wire = |number: u64, known: u64| [&[0x04u8, 0][..], &number.to_be_bytes(), &known.to_be_bytes()].concat();
+    let max = SESSION_NUMBER_LIMIT - 1;
+    for (n, k) in [(1, 0), (2, 1), (max, 0), (max, max - 1)] {
+        let b = dm(n, k).encode().unwrap();
+        assert_eq!((b.len(), &b[..]), (18, &wire(n, k)[..]));
+        let DmBody::Setup { number, known, content: None } = DeviceMessage::decode(&b).unwrap().body else { panic!() };
+        assert_eq!((number, known), (n, k));
+    }
+    for (n, k) in [(0, 0), (1, 1), (5, 6), (max + 1, 0), (u64::MAX, 0), (u64::MAX, u64::MAX), (1, u64::MAX)] {
+        assert!(dm(n, k).encode().is_err(), "{n} {k}");
+        assert_eq!(DeviceMessage::decode(&wire(n, k)).unwrap_err().kind, ErrorKind::OutOfRange(Field::SessionNumber), "{n} {k}");
+    }
+    // the old empty body, and a cut one
+    for len in 2..18 {
+        assert!(DeviceMessage::decode(&wire(2, 1)[..len]).is_err(), "{len} B");
+    }
+}
+
 /// M5a §4.5 rule A: flags bit 2 `forward` is valid only with bits 0 (`self_sync`) and 1
 /// (`resend`), and only on an Inline or Pointer body; bits 3 to 7 stay reserved.
 #[test]
@@ -166,7 +188,7 @@ fn forward_flag_needs_both_other_flags_and_a_content_body() {
     for (cp, od) in [(None, None), (Some(pat(30)), None), (None, Some(pat(31)))] {
         assert!(DeviceMessage { conv_peer: cp, orig_device: od, forward: true, body: inline() }.encode().is_err(), "forward without both flags is not encoded");
     }
-    for body in [DmBody::Ack, DmBody::Setup(None), DmBody::Setup(Some(content().encode().unwrap()))] {
+    for body in [DmBody::Ack, DmBody::Setup { number: 1, known: 0, content: None }, DmBody::Setup { number: 1, known: 0, content: Some(content().encode().unwrap()) }] {
         assert!(DeviceMessage { conv_peer: Some(pat(30)), orig_device: Some(pat(31)), forward: true, body }.encode().is_err());
     }
     // flags 0x04, 0x05 and 0x06 on the wire: refused
