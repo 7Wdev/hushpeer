@@ -3039,7 +3039,7 @@ fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutR
                     Some(SEv::Ack { tag: None, ack } | SEv::FragmentAck { ack, .. }) => Some(*ack),
                     _ => None,
                 };
-                // a setup that goes with the message (M1b §3.7 rules 5 and 6) is not a copy of it:
+                // a setup that goes with the message (M1b §3.7 rules 4 to 7) is not a copy of it:
                 // its fragments do not name it, so a relay carrying one, or a routing ack of one,
                 // says nothing of the message
                 let setup = matches!(Envelope::decode(&envelope[..]), Ok(Envelope::Fragment(_)));
@@ -5593,8 +5593,9 @@ mod own_delivery_tests {
             out_rows(&B, &A, &a1.send_content(&B, &c, now, &mut rng).unwrap(), now)
         };
         let is_setup = |r: &hp_session::store::OutRow| r.envelope[1] == 3;
-        let (k, (rows, mid)) = (0..1_100).map(|k| (k, say(&mut a1, k, T0))).find(|(_, (rows, _))| rows.iter().any(is_setup)).expect("a new session");
-        assert!(k > 900, "{k}");
+        // the copies of an unanswered session's setup (rule 4) have no ack secret, a new one's has
+        let (k, (rows, mid)) = (0..2_100).map(|k| (k, say(&mut a1, k, T0))).find(|(_, (rows, _))| rows.iter().any(|r| is_setup(r) && r.ack_secret.is_some())).expect("a new session");
+        assert!(k > 1_900, "{k}");
         for (acc, d) in [(A, 2), (B, 3)] {
             let of: Vec<_> = rows.iter().filter(|r| r.to_account == Some(acc) && r.to_device == Some([d; 16])).collect();
             let (setup, text): (Vec<_>, Vec<_>) = of.into_iter().partition(|r| is_setup(r));

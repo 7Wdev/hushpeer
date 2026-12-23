@@ -429,7 +429,7 @@ fn three_sessions_while_the_peer_is_off() {
 
 /// A session of the peer's own that comes late, while an old one, the one in use and a new one are
 /// held: the one that the peer seems to have forgotten, and still sends in, isn't the one that goes
-/// (370 messages were lost with three sessions at most, the leaving one first).
+/// (322 messages were lost in one run with three sessions at most, the leaving one first).
 #[test]
 fn the_forgotten_session_stays_while_the_peer_sends_in_it() {
     let mut s = Sim::started(11);
