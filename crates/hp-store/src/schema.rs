@@ -330,8 +330,17 @@ mod tests {
         assert_eq!(acked, 1, "a message starts as not acked");
         let si: i64 = c.query_row("SELECT count(*) FROM pragma_table_info('message') WHERE name = 'stand_in_for' AND dflt_value IS NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(si, 1, "a message stands in for none");
+        // §4.3 (step 8): an own device behind the own address key set, one row each, with a key
+        ok("INSERT INTO own_aks_lag (device_id, tag_key_sealed, manifest_version) VALUES (zeroblob(16), x'01', 1)").unwrap();
+        assert!(ok("INSERT INTO own_aks_lag (device_id, tag_key_sealed, manifest_version) VALUES (zeroblob(16), x'02', 1)").is_err());
+        assert!(ok("INSERT INTO own_aks_lag (device_id, tag_key_sealed, manifest_version) VALUES (zeroblob(15), x'01', 1)").is_err());
+        assert!(ok("INSERT INTO own_aks_lag (device_id, manifest_version) VALUES (x'01010101010101010101010101010101', 1)").is_err());
+        // and one with rows to build again, one mark each
+        ok("INSERT INTO own_rebuild (device_id) VALUES (zeroblob(16))").unwrap();
+        assert!(ok("INSERT INTO own_rebuild (device_id) VALUES (zeroblob(16))").is_err());
+        assert!(ok("INSERT INTO own_rebuild (device_id) VALUES (zeroblob(15))").is_err());
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "link_contact_device", "held_setup", "prekey_waiting"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "mailbox_own", "own_aks_lag", "own_rebuild", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "link_contact_device", "held_setup", "prekey_waiting"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }

@@ -22,6 +22,7 @@
 
 pub mod account;
 pub mod aks;
+pub mod aks_lag;
 pub mod backup;
 pub mod beacon;
 pub mod devlink;

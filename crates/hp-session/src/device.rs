@@ -745,6 +745,17 @@ impl Device {
         self.send_parsed(&me, c, Some(*device), now_ms, rng)
     }
 
+    /// M5a §4.3 (step 8): the own `MANIFEST` to own device `device` only, one that is behind the own
+    /// address key set and needs the manifest a newer set names. Any other type is refused.
+    pub fn send_manifest_to(&mut self, device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        if c.ctype != ctype::MANIFEST {
+            return Err(SessionError::WrongConversation);
+        }
+        Content::parse(c)?;
+        let me = self.account;
+        self.send_parsed(&me, c, Some(*device), now_ms, rng)
+    }
+
     /// Tests only: `send_content` without its `Content::parse` check, to put an object a sender
     /// refuses on the wire and test the receiver's checks.
     #[cfg(feature = "testkit")]

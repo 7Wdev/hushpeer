@@ -45,6 +45,15 @@ CREATE TABLE mailbox_key_held (      -- own mailbox keys kept after a release or
   listen_until_epoch INTEGER,                     -- mode 1: last epoch in the interest filter
   hold_until_epoch INTEGER NOT NULL,              -- last epoch kept
   since_epoch INTEGER NOT NULL);                  -- when it took its mode; at a cap the oldest goes
+CREATE TABLE own_aks_lag (           -- own devices that have not shown yet that they hold the own set that stands
+  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),   -- (§4.3; orch, 7972913017). row_key = device_id
+  tag_key_sealed BLOB NOT NULL,      -- the tag key of the set it last confirmed: only AksUpdate (and the manifest a newer set needs) goes under it
+  manifest_version INTEGER NOT NULL, -- the own manifest that set names
+  sent_ms INTEGER,                   -- when the newest AksUpdate last went to it
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE own_rebuild (           -- own devices known to hold the own set that stands, with rows built under an older one
+  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),   -- (§4.3; orch, 7973979922): built again, then the mark goes
+  ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_exclude (account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_duty (          -- owners this account serves. row_key = owner account_id
