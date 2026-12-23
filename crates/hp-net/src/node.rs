@@ -708,7 +708,7 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: std::collections::HashSet::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() };
+    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: HashMap::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -819,8 +819,9 @@ struct Actor<D: DhtApi> {
     /// Relay addresses with a dial in flight, from the anchor search or `send_to_anchor` (latency
     /// pass: two concurrent dials to one relay made two links with the same client, which the two
     /// ends could resolve differently, losing both links and the punch or circuit request queued
-    /// for the relay).
-    relay_dialing: std::collections::HashSet<SocketAddrV4>,
+    /// for the relay), and whether the anchor search wants the address: a dial of `send_to_anchor` to
+    /// a relay that the search finds too becomes the anchor's link, as a holder's does.
+    relay_dialing: HashMap<SocketAddrV4, bool>,
     /// The relay address of each `waiting` entry.
     waiting_addr: HashMap<NodeId, SocketAddrV4>,
     /// Net messages waiting for a link to a `node_key` (an anchor being dialed).
@@ -1315,7 +1316,9 @@ impl<D: DhtApi> Actor<D> {
                         }
                     }
                     Internal::RelayDialed(peer, addr) => {
-                        self.anchor_pending.insert(peer, (addr, now_ms() + HELLO_WAIT.as_millis() as u64));
+                        if self.relay_dialing.get(&addr).is_some_and(|wanted| *wanted) {
+                            self.anchor_pending.insert(peer, (addr, now_ms() + HELLO_WAIT.as_millis() as u64));
+                        }
                     }
                     Internal::HolderDialDone(addr, peer) => {
                         let wanted = self.holder_dialing.remove(&addr).unwrap_or(false);
@@ -1920,18 +1923,22 @@ impl<D: DhtApi> Actor<D> {
     /// Dials relay candidates (any key; the hello is checked on arrival).
     fn dial_relays(&mut self, v: Vec<SocketAddrV4>) {
         // a holder dial to the same address is under way: it becomes the relay candidate when it
-        // connects (`HolderDialDone`), instead of a second connection (§15.15)
+        // connects (`HolderDialDone`), instead of a second connection (§15.15). So does a dial for a
+        // message to a contact's anchor (M4 §15.15): the search would otherwise have found nothing to dial,
+        // and the device had no anchor until the next one, 30 s later
         for a in &v {
-            if let Some(w) = self.holder_dialing.get_mut(a) {
-                *w = true;
+            for dialing in [&mut self.holder_dialing, &mut self.relay_dialing] {
+                if let Some(w) = dialing.get_mut(a) {
+                    *w = true;
+                }
             }
         }
-        let busy: Vec<SocketAddrV4> = self.anchors.iter().map(|a| a.addr).chain(self.anchor_pending.values().map(|(a, _)| *a)).chain(self.relay_dialing.iter().copied()).chain(self.holder_dialing.keys().copied()).collect();
-        let wanted = self.holder_dialing.values().filter(|w| **w).count();
+        let busy: Vec<SocketAddrV4> = self.anchors.iter().map(|a| a.addr).chain(self.anchor_pending.values().map(|(a, _)| *a)).chain(self.relay_dialing.keys().copied()).chain(self.holder_dialing.keys().copied()).collect();
+        let wanted = self.holder_dialing.values().chain(self.relay_dialing.values()).filter(|w| **w).count();
         let room = usize::from(ANCHORS_MAX).saturating_sub(self.anchors.len() + self.anchor_pending.len() + wanted);
         let picked: Vec<SocketAddrV4> = v.into_iter().filter(|a| !self.is_self(*a) && !busy.contains(a)).take(room).collect();
         for addr in picked {
-            self.relay_dialing.insert(addr);
+            self.relay_dialing.insert(addr, true);
             let quic = self.quic.clone();
             let links = self.links.clone();
             let itx = self.itx.clone();
@@ -2354,7 +2361,7 @@ impl<D: DhtApi> Actor<D> {
         let linked: Vec<SocketAddr> = self.remote_of.iter().filter(|(k, _)| self.netlinks.values().any(|n| n.peer == **k)).map(|(_, a)| *a).collect();
         // nor addresses already being dialed as a relay or anchor: a second connection to the same
         // peer at start-up is a duplicate, and what was sent on the one closed was lost (§15.15)
-        let busy: Vec<SocketAddrV4> = self.anchors.iter().map(|a| a.addr).chain(self.anchor_pending.values().map(|(a, _)| *a)).chain(self.relay_dialing.iter().copied()).chain(self.holder_dialing.keys().copied()).collect();
+        let busy: Vec<SocketAddrV4> = self.anchors.iter().map(|a| a.addr).chain(self.anchor_pending.values().map(|(a, _)| *a)).chain(self.relay_dialing.keys().copied()).chain(self.holder_dialing.keys().copied()).collect();
         for a in v {
             if self.is_self(a) || linked.contains(&SocketAddr::V4(a)) || busy.contains(&a) {
                 continue;
@@ -2666,9 +2673,10 @@ impl<D: DhtApi> Actor<D> {
         self.waiting_addr.insert(a.node_key, v4);
         // a dial to that relay is already under way (the anchor search, or a tag-holder dial):
         // the message waits for its link (flushed on LinkUp of the relay's node_key)
-        if self.holder_dialing.contains_key(&v4) || !self.relay_dialing.insert(v4) {
+        if self.holder_dialing.contains_key(&v4) || self.relay_dialing.contains_key(&v4) {
             return;
         }
+        self.relay_dialing.insert(v4, false);
         let addr = SocketAddr::V4(v4);
         let expect = a.node_key;
         let quic = self.quic.clone();
@@ -2680,6 +2688,7 @@ impl<D: DhtApi> Actor<D> {
             if let Ok(Ok(l)) = tokio::time::timeout(Duration::from_secs(10), quic.connect(addr)).await
                 && *l.peer() == expect
             {
+                let _ = itx.send(Internal::RelayDialed(expect, v4));
                 let _ = itx.send(Internal::Remote(*l.peer(), l.remote()));
                 links.attach(l, LinkKind::Internet, own);
                 ok = true;

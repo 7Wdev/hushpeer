@@ -1046,9 +1046,16 @@ fn contacts_long_message_while_one_is_away(tag: &str, seed: u64, e_away: bool) {
     let mut back = App::reopen(away);
     let whole = got(&mut back, 150, &text);
     eprintln!("[{tag}] {name} is back: the contact's {} bytes whole {whole} after {:.1} s; waiting for pieces: {}", text.len(), secs(t.elapsed()), back.peek(waits));
-    if t.elapsed() > Duration::from_secs(8) { for (e, at) in back.log.iter().zip(&back.at) { eprintln!("DIAG {:.2} {e:?}", secs(at.duration_since(t))); } }
     drop((r, here, b));
     assert!(whole, "the device that was away gets the pieces too");
+    // its first search finds the relay, which it is dialing already for a message to the contact's
+    // anchor: that link is its anchor's too, not only the one of the next search 30 s later (M4 §15.15)
+    let searches = back.log.iter().map_while(|e| match e {
+        Event::NetStage { stage } if stage.starts_with("Anchored") => None,
+        Event::NetStage { stage } => Some(usize::from(stage.starts_with("RelaysFound { n: 1 }"))),
+        _ => Some(0),
+    });
+    assert_eq!(searches.sum::<usize>(), 1, "it has its anchor from the first search");
 }
 
 #[test]
