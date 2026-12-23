@@ -912,7 +912,7 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `PQ_UNSEALED_CHAINS_MAX` | 8 | `HINT_WINDOW` | 32 |
 | `HELD_ENVELOPES_MAX` | 1000 per device, 72 h | `FRAGMENT_OBJECTS_MAX` | 64 |
 | `FRAGMENT_DATA_LEN` | 393 B | `CONTENT_CHUNK_DATA_LEN` | 370 B |
-| `SESSIONS_PER_PEER_DEVICE` | 2 not leaving; 5 held in all (`SESSIONS_HELD_MAX`, implementation) | `SESSION_RETIRE_AFTER` | 7 d |
+| `SESSIONS_PER_PEER_DEVICE` | 2 not leaving; 6 held in all (`SESSIONS_HELD_MAX`, implementation) | `SESSION_RETIRE_AFTER` | 7 d |
 | `SETUP_RESEND` | 10 min | `GAP_REQUEST_DELAY` | 60 s |
 | `PENDING_EDITS_MAX` | 1000 per conversation | `PQ_PIECE_LEN` / `PQ_PIECES_MAX` | 32 B / 9 per message |
 | `MAILBOX_HOLD_EPOCHS` | 31 (own and served tags recognised) | `ACK_SECRET_LEN` / `ACK_COMMIT_LEN` | 16 B / 8 B |
