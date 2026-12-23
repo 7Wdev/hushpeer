@@ -98,6 +98,17 @@ pub struct RouteParams {
     /// Variant under measurement: a link that ends before the confirming summary restores the
     /// handed copies (orch's rule) or counts them as delivered (the M3 behaviour).
     pub(crate) m4_dd_restore_on_down: bool,
+    /// M5a: a pull takes no more bundles than the peer's token bucket has room for (bound links
+    /// have no limit). The rest stay queued here, unmarked, so a link that ends takes nothing
+    /// with it that never left.
+    pub(crate) m5_pull_paced: bool,
+    /// M5a, **off: it shows a neighbour who wrote a bundle** (orch, issue #1, 7970121457; HLD §9),
+    /// since no relay does this. An own Message bundle stays with its sender when L or F hands its last copies over,
+    /// with 0 copies: it goes on only straight to its recipient (D, D′), until it is
+    /// acknowledged or expires. When the link ends before the peer confirmed the handover, the
+    /// sender has one copy again, to hand over once more (not all: that is `m4_dd_restore_on_down`
+    /// for own bundles, 36 % more traffic in A1 for 0.2 % more delivered).
+    pub(crate) m5_own_stays: bool,
     /// M4 (C2): a paused node announces `store_free_kib` = 0 in `Hello`; toward a peer at 0,
     /// senders skip L, G, R and F (D and D′ stay).
     pub(crate) m4_announce_full: bool,
@@ -172,6 +183,8 @@ impl RouteParams {
             // orch (C2): a link drop counts as delivered; "restore on drop" gave 99.7% at 1.9x tx
             m4_dd_restore_on_down: false,
             m4_announce_full: true,
+            m5_pull_paced: true,
+            m5_own_stays: false,
             m3_f: true,
             // (h) off for M3 (orchestrator): on LAN links it broke relaying through a node that had
             // been paused (two_nodes::a_paused_relay_carries_only_its_own_traffic). M4 item.
@@ -226,6 +239,18 @@ impl RouteParams {
     #[cfg(feature = "sim")]
     pub fn with_dd_restore_on_down(mut self, on: bool) -> Self {
         self.m4_dd_restore_on_down = on;
+        self
+    }
+    /// Simulator only: own bundles stay with their sender after L and F (before/after comparison).
+    #[cfg(feature = "sim")]
+    pub fn with_own_stays(mut self, on: bool) -> Self {
+        self.m5_own_stays = on;
+        self
+    }
+    /// Simulator only: pulls not limited by the peer's token bucket (before/after comparison).
+    #[cfg(feature = "sim")]
+    pub fn with_pull_paced(mut self, on: bool) -> Self {
+        self.m5_pull_paced = on;
         self
     }
     /// Simulator only: the M4 refusal signal off (before/after comparison).
@@ -373,5 +398,7 @@ mod tests {
         assert!(p.m4_deferred_delete, "M4: deferred delete of handed-over copies");
         assert!(!p.m4_dd_restore_on_down, "M4: a link drop counts a handover as delivered");
         assert!(p.m4_announce_full, "M4: a paused node announces no free store");
+        assert!(p.m5_pull_paced, "M5a: a pull takes no more than the peer's bucket has room for");
+        assert!(!p.m5_own_stays, "M5a: off, it shows a neighbour who wrote a bundle (orch, issue #1, 7970121457)");
     }
 }

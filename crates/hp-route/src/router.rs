@@ -937,7 +937,15 @@ impl Router {
                 // M4 deferred delete: the contact ended before a newer summary confirmed them
                 let (back, keep): (Vec<Handed>, Vec<Handed>) = std::mem::take(&mut self.handed).into_iter().partition(|h| h.link == link);
                 self.handed = keep;
-                let back = if self.p.m4_dd_restore_on_down { back } else { Vec::new() };
+                let back: Vec<Handed> = if self.p.m4_dd_restore_on_down {
+                    back
+                } else if self.p.m5_own_stays {
+                    // M5a: an own bundle that has no copy left gets one back
+                    let bare = |h: &Handed| self.stores.held.get(&h.id).is_some_and(|x| x.from == From::Own && x.copies == 0);
+                    back.into_iter().filter(bare).map(|h| Handed { give: 1, ..h }).collect()
+                } else {
+                    Vec::new()
+                };
                 let ids = self.restore_handed(back, &mut out);
                 let links: Vec<LinkId> = self.links.keys().copied().collect();
                 for l in links {
@@ -2067,6 +2075,10 @@ impl Router {
         // M4 (C2): a peer announcing no free store (paused, or full) takes no foreign copies:
         // only D and D′ (above) go to it
         let peer_full = self.p.m4_announce_full && k.peer.hello.as_ref().is_some_and(|hh| hh.store_free_kib == 0);
+        // M5a: an own bundle whose copies are all handed over goes straight to its recipient only
+        if h.copies == 0 {
+            return Err(false);
+        }
         if d_only || mine.is_some() || h.bundle.hops_left() == 0 || h.via_gateway || peer_full {
             return Err(false);
         }
@@ -2261,6 +2273,18 @@ impl Router {
                 }
                 continue;
             }
+            // M5a: only what the peer's bucket has room for. A bundle taken here counts as sent
+            // (its mark, its copies), so one that then waited for tokens behind the router was
+            // lost when the link ended first: after every rotation of the LAN identity, and with
+            // L, which hands every copy over, for good. Two tokens when two bundles wait, since
+            // an M frame carries both. A bound link's receiver takes no tokens (M4 §15.15).
+            if self.p.m5_pull_paced && !self.bound.contains(&link) {
+                let waiting = self.links.get(&link).map_or(0, |k| k.d_queue.len() + k.own_q.len() + k.oth_q.len());
+                let need = if half.is_none() && frame == FrameSize::M && waiting >= 2 { 2000 } else { 1000 };
+                if self.peer_tokens(link, now_ms) < need {
+                    break;
+                }
+            }
             // contact step 4, then the plan with own/others alternation
             let next = {
                 let Some(k) = self.links.get_mut(&link) else { return };
@@ -2304,9 +2328,11 @@ impl Router {
                     None if frame == FrameSize::M => half = Some(b),
                     None => sent += push_bundles(out, link, frame, b, None),
                 }
-                // every bundle takes one of the peer's tokens
+                // every bundle takes one of the peer's tokens, but on a bound link
                 self.peer_tokens(link, now_ms);
-                if let Some(k) = self.links.get_mut(&link) {
+                if !self.bound.contains(&link)
+                    && let Some(k) = self.links.get_mut(&link)
+                {
                     k.peer_tokens_milli = k.peer_tokens_milli.saturating_sub(1000);
                 }
             }
@@ -2362,8 +2388,12 @@ impl Router {
         // M4 deferred delete: L, F and R's given copies, and an anchor's holds handed to its client,
         // wait for the peer's next summary
         let defer = self.p.m4_deferred_delete && h.bundle.kind() != BundleKind::Symbol && (matches!(case, Case::L | Case::F | Case::R) || anchored);
+        // M5a: L and F take an own bundle's copies, not the bundle: its sender is the only one that
+        // knows it must arrive, and a handover can still be lost (the link ends before the peer's
+        // next summary, or the peer hands it on over a second link to this device)
+        let stays = self.p.m5_own_stays && h.from == From::Own && h.bundle.kind() != BundleKind::Symbol;
         if defer {
-            let whole = (matches!(case, Case::L | Case::F) || anchored).then(|| h.clone());
+            let whole = ((matches!(case, Case::L | Case::F) && !stays) || anchored).then(|| h.clone());
             self.handed.push(Handed { link, id: *id, give: give.max(1), whole });
         }
         if anchored && let Some(k) = self.links.get_mut(&link) {
@@ -2395,6 +2425,7 @@ impl Router {
                         }
                     }
                 }
+                Case::L | Case::F if stays => h.copies = 0,
                 Case::L | Case::F => delete = true,
                 Case::G => {
                     h.uplinked = true;

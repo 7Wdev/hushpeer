@@ -461,7 +461,8 @@ fn a_copy_received_by_an_online_device_is_terminal_on_radio() {
 /// Returns how many of 100 bundles reached B within 25 s.
 fn refusal_run(signal: bool) -> usize {
     let mut rng = TestRng::seeded(7);
-    let p = || RouteParams::production().with_min_postage(4, 4).with_refusal_signal(signal);
+    // pulls not limited (M5a), so that B refuses: its bucket and A's estimate can still differ
+    let p = || RouteParams::production().with_min_postage(4, 4).with_refusal_signal(signal).with_pull_paced(false);
     let mut a = Router::new(p(), T0);
     let mut b = Router::new(p(), T0);
     a.step(Input::SetSources { own: TagSource { tag_key: key(1), device_id: [1; 16] }, duties: vec![] }, T0, &mut rng);
@@ -1635,7 +1636,8 @@ fn pairing_keeps_each_announcement_before_its_bundle() {
 /// (as a message goes to the device its setup went to): it must not be taken before that one.
 fn late_message_wait(late_first: bool, same_tag: bool) -> u64 {
     let mut rng = TestRng::seeded(61);
-    let p = params().with_late_own_first(late_first);
+    // pulls not limited (M5a): the scenario needs copies that C refused
+    let p = params().with_late_own_first(late_first).with_pull_paced(false);
     let mk = |i: u8, rng: &mut TestRng| {
         let mut r = Router::new(p.clone(), T0);
         r.step(Input::SetSources { own: TagSource { tag_key: key(i), device_id: [i; 16] }, duties: vec![] }, T0, rng);
@@ -1724,4 +1726,140 @@ fn dropped_own_bundles_are_never_offered() {
     let s = contact(&mut [&mut a, &mut b], 1, T0, &mut rng, &|_, _| None);
     assert!(s.transfers.iter().all(|t| t.1 != id), "never offered");
     assert!(s.transfers.iter().any(|t| t.1 == kid), "the other own bundle still goes");
+}
+
+type Given = ([u8; 16], Case);
+
+/// M5a: the frames of one pull on `link`, and the bundles sent with them.
+fn pulled(r: &mut Router, link: u64, now: u64, rng: &mut TestRng) -> (Vec<Vec<u8>>, Vec<Given>) {
+    let (mut f, mut t) = (Vec::new(), Vec::new());
+    for o in r.step(Input::Pull { link, max_frames: 1000 }, now, rng) {
+        match o {
+            Output::Frame { plaintext, .. } => f.push(plaintext.to_vec()),
+            Output::Event(RouteEvent::Transfer { bundle_id, case, .. }) => t.push((bundle_id, case)),
+            _ => {}
+        }
+    }
+    (f, t)
+}
+
+/// M5a: a pull takes only what the peer's token bucket has room for, then what its rate allows.
+/// What a link did not take is still there when the link ends, and goes over the next one.
+#[test]
+fn a_pull_takes_no_more_than_the_peers_bucket_and_the_rest_outlives_the_link() {
+    let mut rng = TestRng::seeded(81);
+    let (mut a, mut b) = (node(1, vec![]), node(2, vec![]));
+    let mut ids = std::collections::BTreeSet::new();
+    for i in 0..100u8 {
+        let x = bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], i, 8, 2, T0);
+        ids.insert(*x.bundle_id());
+        a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    }
+    let up = |r: &mut Router, link: u64, now: u64, rng: &mut TestRng| {
+        r.step(Input::LinkUp { link, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, now, rng);
+    };
+    up(&mut a, 1, T0, &mut rng);
+    up(&mut b, 1, T0, &mut rng);
+    for f in pulled(&mut b, 1, T0, &mut rng).0 {
+        a.step(Input::Frame { link: 1, plaintext: f }, T0, &mut rng);
+    }
+    // the frames of link 1 never reach B
+    let first = pulled(&mut a, 1, T0, &mut rng).1;
+    assert_eq!(first.len(), 64, "B's burst");
+    assert!(pulled(&mut a, 1, T0, &mut rng).1.is_empty(), "nothing until its bucket fills again");
+    assert_eq!(pulled(&mut a, 1, T0 + 1_000, &mut rng).1.len(), 8, "B's rate");
+    // B gets only what link 2 carries, and refuses none of it: its bucket is a new one there
+    let t = T0 + 2_000;
+    for r in [&mut a, &mut b] {
+        r.step(Input::LinkDown { link: 1 }, t, &mut rng);
+        up(r, 2, t, &mut rng);
+    }
+    let mut now = t;
+    while now < t + 10_000 {
+        for f in pulled(&mut b, 2, now, &mut rng).0 {
+            a.step(Input::Frame { link: 2, plaintext: f }, now, &mut rng);
+        }
+        for f in pulled(&mut a, 2, now, &mut rng).0 {
+            for o in b.step(Input::Frame { link: 2, plaintext: f }, now, &mut rng) {
+                match o {
+                    Output::ToSession { bundle_id, .. } => {
+                        ids.remove(&bundle_id);
+                    }
+                    Output::Event(RouteEvent::Refused { reason, .. }) => panic!("refused: {reason}"),
+                    _ => {}
+                }
+            }
+        }
+        now += 250;
+    }
+    assert!(ids.is_empty(), "{} never arrived", ids.len());
+}
+
+/// M5a: case L hands every copy of an own bundle to a neighbour of its recipient, but the bundle
+/// stays. When the link ends before the neighbour confirmed the handover, one copy is there to hand
+/// over again; once it is confirmed, the bundle goes only to its recipient.
+#[test]
+fn an_own_bundle_handed_over_whole_stays_until_its_recipient_has_it() {
+    let mut rng = TestRng::seeded(82);
+    // off in production: it shows a neighbour who wrote the bundle
+    let mut a = Router::new(params().with_own_stays(true), T0);
+    a.step(Input::SetSources { own: TagSource { tag_key: key(1), device_id: [1; 16] }, duties: vec![] }, T0, &mut rng);
+    let (mut c, mut d) = (node(3, vec![]), node(4, vec![]));
+    let x = bundle([dev_tag(4, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 5, 8, 2, T0);
+    let id = *x.bundle_id();
+    a.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+    let up = |r: &mut Router, link: u64, now: u64, rng: &mut TestRng| {
+        r.step(Input::LinkUp { link, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, now, rng);
+    };
+    // a link to C, which tells A of its neighbour D: what A sends on it. The first frame that
+    // carries a bundle ends the link and is lost, or `arrives`, and the link lasts two minutes
+    let to_c = |a: &mut Router, c: &mut Router, link: u64, t: u64, arrives: bool, rng: &mut TestRng| {
+        up(a, link, t, rng);
+        up(c, link, t, rng);
+        let mut all = Vec::new();
+        for now in (t..t + 120_000).step_by(1_000) {
+            a.step(Input::Tick, now, rng);
+            c.step(Input::Tick, now, rng);
+            for f in pulled(c, link, now, rng).0 {
+                a.step(Input::Frame { link, plaintext: f }, now, rng);
+            }
+            // the reach filter of C comes with its first tick
+            if now == t {
+                continue;
+            }
+            let (frames, sent) = pulled(a, link, now, rng);
+            for f in frames.into_iter().filter(|_| arrives || sent.is_empty()) {
+                c.step(Input::Frame { link, plaintext: f }, now, rng);
+            }
+            all.extend(sent);
+            if !arrives && !all.is_empty() {
+                break;
+            }
+        }
+        for r in [a, c] {
+            r.step(Input::LinkDown { link }, t + 120_000, rng);
+        }
+        all
+    };
+    // C is linked to D
+    up(&mut c, 5, T0, &mut rng);
+    up(&mut d, 5, T0, &mut rng);
+    for f in pulled(&mut d, 5, T0, &mut rng).0 {
+        c.step(Input::Frame { link: 5, plaintext: f }, T0, &mut rng);
+    }
+    let min = 60_000;
+    // lost with its link: it goes again over the next one, and then no more
+    assert_eq!(to_c(&mut a, &mut c, 1, T0, false, &mut rng), vec![(id, Case::L)]);
+    assert!(a.holds(&id) && !c.holds(&id), "its sender keeps it");
+    assert_eq!(to_c(&mut a, &mut c, 2, T0 + 3 * min, true, &mut rng), vec![(id, Case::L)]);
+    assert!(a.holds(&id) && c.holds(&id));
+    assert_eq!(to_c(&mut a, &mut c, 3, T0 + 6 * min, true, &mut rng), vec![]);
+    // no carrier gets one more, its recipient does
+    let t = T0 + 9 * min;
+    let mut e = node(9, vec![]);
+    let s = contact(&mut [&mut a, &mut e], 4, t, &mut rng, &|_, _| None);
+    assert!(s.transfers.is_empty(), "{:?}", s.transfers);
+    let s = contact(&mut [&mut a, &mut d], 6, t + 1_000, &mut rng, &|_, _| Some([9; 16]));
+    assert_eq!(s.transfers.iter().filter(|t| t.0 == 0).map(|t| (t.1, t.2)).collect::<Vec<_>>(), vec![(id, Case::D)]);
+    assert!(s.to_session.contains(&(1, id)));
 }
