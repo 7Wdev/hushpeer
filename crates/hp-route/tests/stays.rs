@@ -100,7 +100,7 @@ enum Way {
 /// an own bundle.
 #[derive(Clone, Default)]
 struct Disk {
-    rows: BTreeMap<[u8; 16], (u64, Option<usize>, Vec<u8>)>,
+    rows: BTreeMap<[u8; 16], (u64, Option<[u8; 32]>, Vec<u8>)>,
     own: BTreeMap<[u8; 16], (u64, OwnKept)>,
 }
 
@@ -210,7 +210,7 @@ impl Net {
         let mut r = node(p, 1, now);
         let mut rng = TestRng::seeded(6);
         enum Row {
-            Relayed(Option<usize>, Vec<u8>),
+            Relayed(Option<[u8; 32]>, Vec<u8>),
             Own(Bundle, OwnKept),
         }
         let mut rows: Vec<(u64, [u8; 16], Row)> = disk.rows.iter().map(|(id, (at, m, b))| (*at, *id, Row::Relayed(*m, b.clone()))).collect();

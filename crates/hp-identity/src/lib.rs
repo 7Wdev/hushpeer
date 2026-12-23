@@ -10,6 +10,7 @@
 //! - [`devlink`]: the device-link handshake, digits, sealed channel and resume (M5a §2, §7.2).
 //! - [`devstate`]: the account-state stream's order, padding and `End` check (M5a §2.5, §7.3).
 //! - [`mailbox`]: the owner's mailbox choice: presence rings, score, pick, slots (M5a §5.2).
+//! - [`mailbox_store`]: mailbox duty and the owner's choice over the store (M5a §5.1 to §5.6).
 //! - [`sync`]: own-device sync rules: clock, sender, last writer wins, block against unblock (M5a §4.2).
 //! - [`syncrepair`]: lost sync ops: key hash, digests, lists, what to re-send, pace (M5a §4.4).
 //! - [`syncstore`]: own-device sync and the lost-op repair over the store (M5a §4.2 to §4.4).
@@ -32,6 +33,7 @@ pub mod invite;
 pub mod keys;
 pub mod lanes;
 pub mod mailbox;
+pub mod mailbox_store;
 pub mod manifest;
 pub mod names;
 pub mod prekey;

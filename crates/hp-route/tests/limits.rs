@@ -213,7 +213,7 @@ fn an_anchor_with_too_many_tags_still_sends_a_filter_that_counts() {
     let mut rng = TestRng::seeded(5);
     let mut r = Router::new(RouteParams::production().with_min_postage(4, 4), T0);
     let own = TagSource { tag_key: SecretBytes::from_array([1; 32]), device_id: [1; 16] };
-    let duty = MailboxDuty { owner_tag_key: SecretBytes::from_array([4; 32]), mbox_key: SecretBytes::from_array([3; 32]), owner_devices: vec![] };
+    let duty = MailboxDuty { owner: [9; 32], quota: hp_wire::consts::MAILBOX_QUOTA_PER_OWNER, prev_tag_keys: vec![], serving: true, owner_tag_key: SecretBytes::from_array([4; 32]), mbox_key: SecretBytes::from_array([3; 32]), owner_devices: vec![] };
     r.step(Input::SetSources { own, duties: vec![duty] }, T0, &mut rng);
     r.step(Input::SetExtraTags(vec![[0x61; 8]]), T0, &mut rng);
     let day = T0 / 86_400_000;

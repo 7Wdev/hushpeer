@@ -40,7 +40,13 @@ CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(s
   slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 0 AND 4),
   account_id BLOB NOT NULL CHECK (length(account_id) = 32),
   key_sealed BLOB NOT NULL, state INTEGER NOT NULL CHECK (state IN (1, 2)),   -- 1 asked, 2 active (a released key moves to mailbox_key_held)
-  asked_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
+  asked_ms INTEGER NOT NULL,
+  -- step 6d, in place (§4.3): 1: an own set had this key and a newer one dropped it; no own set gets
+  -- it again, and no op or ask carries it. Goes with the key.
+  dropped INTEGER NOT NULL DEFAULT 0 CHECK (dropped IN (0, 1)),
+  -- when another own device's op brought the row as it is; NULL: made here. That device publishes it.
+  op_ms INTEGER,
+  ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_key_held (      -- own mailbox keys kept after a release or a rotation (§5.2). row_key = u64(id)
   id INTEGER PRIMARY KEY, key_sealed BLOB NOT NULL,
   mode INTEGER NOT NULL CHECK (mode IN (1, 2)),   -- 1 listen (a released mailbox's key), 2 recognise only
@@ -53,6 +59,7 @@ CREATE TABLE mailbox_duty (          -- owners this account serves. row_key = ow
   owner BLOB PRIMARY KEY CHECK (length(owner) = 32),
   key_sealed BLOB NOT NULL, slot INTEGER NOT NULL, accepted_ms INTEGER NOT NULL,
   last_owner_seen_ms INTEGER NOT NULL, state INTEGER NOT NULL,   -- 1 serving, 2 released
+  quota INTEGER NOT NULL DEFAULT 104857600,   -- step 6d (Q-6d-2), in place: min(asked, MAILBOX_QUOTA_PER_OWNER); not synced
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE contact_presence (      -- ALGORITHMS §10 inputs, 14 days
   account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
@@ -67,6 +74,10 @@ CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contact
   id INTEGER PRIMARY KEY CHECK (id = 1),   -- set in the rotation's transaction, cleared in the commit
   spk_id INTEGER,                          -- that writes the outbox rows; while set, the upkeep sends again
   aks_version INTEGER,
+  -- step 6d, in place: what the own set of that version still owes (NULL: nothing), made in the
+  -- rotation's transaction too: its AksUpdate op, the MailboxChoice ops of its new mailbox keys,
+  -- and the MailboxAsks with them (cleared in the commit that writes their outbox rows)
+  aks_op INTEGER, mailbox_ops INTEGER, mailbox_asks INTEGER,
   ver INTEGER NOT NULL DEFAULT 1);
 -- Step 6a (orch's ruling 1, 2026-12-16): sets rank by (manifest_version, aks_version). A contact's
 -- set that names a newer manifest than the contact holds waits for it, kept with the device that

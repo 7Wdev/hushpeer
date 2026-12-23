@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use hp_identity::due;
 use hp_identity::syncrepair::{digest_after_pending, list_route, ListRoute, RepairMemory, SyncHashKey};
+use hp_identity::mailbox_store::MailboxNews;
 use hp_identity::syncstore::{self, Dev, Effect, OwnDevices};
 use hp_identity::Account;
 use hp_session::{Device, Event as SEv};
@@ -59,6 +60,9 @@ pub(crate) struct Step {
     /// the list again.
     pub link: Vec<(u64, Vec<SEv>)>,
     pub effects: Vec<Effect>,
+    /// What own devices' mailbox ops changed here (kinds 15 and 17, `Answer::mailbox`), for the
+    /// duty driver: releases and asks to send, the duties and the mailboxes changed.
+    pub mailbox: Vec<MailboxNews>,
 }
 
 /// The repair's state for one loaded account.
@@ -131,6 +135,11 @@ impl Repair {
 
     pub fn has_key(&self) -> bool {
         self.hk.is_some()
+    }
+
+    /// The sync hash key, for the ops the mailbox duty driver makes (M5a step 6d).
+    pub fn hash_key(&self) -> Option<&SyncHashKey> {
+        self.hk.as_ref()
     }
 
     pub fn set_key(&mut self, hk: SyncHashKey) {
@@ -266,9 +275,9 @@ impl Repair {
     /// Tests only: an op made here (§4.2), applied and waiting for every own other device. The
     /// engine makes a command's op in the command's own transaction (`syncstore::block_with_op`).
     #[cfg(test)]
-    pub fn made(&mut self, store: &mut Store, account: &Account, body: SyncBody, now: u64) {
+    pub fn made(&mut self, store: &mut Store, account: &Account, body: SyncBody, now: u64, rng: &mut dyn CryptoRng) {
         let own = OwnDevices::load(store, account).unwrap();
-        syncstore::make_op(store, self.hk.as_ref().unwrap(), &own, body, now).unwrap();
+        syncstore::make_op(store, self.hk.as_ref().unwrap(), &own, body, now, rng).unwrap();
     }
 
     /// The waiting ops that left in this iteration: the commit that writes their outbox rows
@@ -340,8 +349,9 @@ impl Repair {
         // what own devices sent
         for (peer, payload) in std::mem::take(&mut self.inbox) {
             let route = self.route(&peer, now);
-            let Ok(a) = syncstore::receive(store, hk, &own, &mut self.mem, peer, &payload, route, now) else { continue };
+            let Ok(a) = syncstore::receive(store, hk, &own, &mut self.mem, peer, &payload, route, now, rng) else { continue };
             out.effects.extend(a.effects);
+            out.mailbox.push(a.mailbox);
             for op in &a.send {
                 // a list on the live-link route goes on that link only, never as a bundle (orch:
                 // the seven-day path is the only way a list reaches a mailbox); with no link to
@@ -373,7 +383,7 @@ impl Repair {
             if self.draining.contains(d) || dev.active_session(&own.account, d).is_none() {
                 continue;
             }
-            let Ok(w) = syncstore::waiting(store.conn(), d) else { continue };
+            let Ok(w) = syncstore::waiting(store, d) else { continue };
             if w.is_empty() {
                 continue;
             }

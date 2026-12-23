@@ -240,6 +240,13 @@ fn mbox_key(seed: u64, owner: usize, i: usize) -> [u8; 32] {
     sim_key(seed, owner, &format!("mbox/{i}"))
 }
 
+/// The owner's account id as the router keys its mailbox bucket (M5a §5.4): the node index.
+fn owner_id(owner: usize) -> [u8; 32] {
+    let mut a = [0u8; 32];
+    a[..8].copy_from_slice(&(owner as u64).to_be_bytes());
+    a
+}
+
 fn rng_for(seed: u64, name: &str) -> Drbg {
     // DERIVE(SIM_RNG, u64(seed) ‖ name) keys the testkit DRBG; the DRBG's own derivation takes
     // the seed and a name, so the name carries the SIM_RNG domain.
@@ -368,7 +375,7 @@ impl Sim {
             let mut r = Router::new(params.clone(), now);
             let duties: Vec<MailboxDuty> = (0..n)
                 .filter_map(|o| setup.mboxes[o].iter().position(|&m| m == i).map(|k| (o, k)))
-                .map(|(o, k)| MailboxDuty { owner_tag_key: SecretBytes::from_array(ident[o].tag_key), mbox_key: SecretBytes::from_array(mbox_key(cfg.seed, o, k)), owner_devices: vec![ident[o].device] })
+                .map(|(o, k)| MailboxDuty { owner: owner_id(o), quota: hp_wire::consts::MAILBOX_QUOTA_PER_OWNER, owner_tag_key: SecretBytes::from_array(ident[o].tag_key), prev_tag_keys: vec![], mbox_key: SecretBytes::from_array(mbox_key(cfg.seed, o, k)), owner_devices: vec![ident[o].device], serving: true })
                 .collect();
             r.step(Input::SetSources { own: TagSource { tag_key: SecretBytes::from_array(ident[i].tag_key), device_id: ident[i].device }, duties }, now, &mut node.rng);
             node.router = Some(r);

@@ -1,17 +1,17 @@
 //! The router state machine (spec §4, §6–§11): contact procedure, forwarding, transmit order,
 //! mix-like delay, stores and acks. Pure: time and randomness are arguments.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use hp_crypto::{hash, postage_bits, tag, SecretBytes, TagKind};
 use hp_wire::route::{split, Bloom, Hello, Reassembly, RouteMsg, RoutePart};
 use hp_wire::{Bundle, BundleKind, Frame, FrameSize};
-use hp_wire::consts::{INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, REFUSED_BATCH, REFUSED_MAX};
+use hp_wire::consts::{INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP, REFUSED_BATCH, REFUSED_MAX};
 use rand_core::CryptoRng;
 
 use crate::filter::{bloom_build, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
 use crate::params::{CopyBack, RouteParams};
-use crate::store::{Admit, AckTable, AnchorQuotas, From, GossipTable, Held, Quotas, StoreKind, Stores, Who};
+use crate::store::{Admit, AckTable, AnchorQuotas, From, GossipTable, Held, OwnerDevice, Quotas, StoreKind, Stores, Who, ITEM_SIZE};
 
 pub type LinkId = u64;
 
@@ -25,6 +25,9 @@ pub type OracleLookup<'a> = dyn FnMut(&[u8; 8], &[u8; 16]) -> Vec<u32> + 'a;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Case {
     D,
+    /// M5a §5.3 (Q5): an own bundle that matches the peer only in a mailbox-tag slot, handed to
+    /// that mailbox. Transferred as D; queued as if carried.
+    Dm,
     Dp,
     L,
     G,
@@ -35,7 +38,7 @@ pub enum Case {
 impl Case {
     fn class(self) -> u8 {
         match self {
-            Case::D | Case::Dp => 0,
+            Case::D | Case::Dm | Case::Dp => 0,
             Case::L => 1,
             Case::G => 2,
             Case::R => 3,
@@ -50,11 +53,34 @@ pub struct TagSource {
     pub device_id: [u8; 16],
 }
 
-/// A served owner (spec §7.6). Holds secrets, so it is neither `Clone` nor `Debug`.
+/// A served owner (spec §7.6; M5a §5.4). Holds secrets, so it is neither `Clone` nor `Debug`.
 pub struct MailboxDuty {
+    /// The owner's account id: its bucket's key (kind 3 in `relay.db`).
+    pub owner: [u8; 32],
+    /// The quota the owner asked for (`MailboxAsk`), in bytes. The router keeps
+    /// `min(quota, MAILBOX_QUOTA_PER_OWNER)`: a larger one is clamped, never honoured.
+    pub quota: u64,
+    /// The tag key of the owner's current address key set.
     pub owner_tag_key: SecretBytes<32>,
+    /// The tag keys of the owner's earlier sets that are still stored, the newest first (M5a §5.4):
+    /// only to hand over what the bucket holds under them, never to take anything new.
+    pub prev_tag_keys: Vec<SecretBytes<32>>,
     pub mbox_key: SecretBytes<32>,
     pub owner_devices: Vec<[u8; 16]>,
+    /// `false` once released (M5a §5.4 "Release"): its mailbox tags are neither advertised nor
+    /// accepted, so no new bundle comes for the owner; what its bucket holds is still handed over
+    /// to the owner's devices until acked or expired.
+    pub serving: bool,
+}
+
+impl MailboxDuty {
+    /// M5a §5.4 (orch): whether the duty takes new bundles. A quota that holds no bundle (0 most of
+    /// all) matches nothing: the router would take each one from its sender only to refuse it,
+    /// where a relay carries it on, and any contact could make it do so with the mailbox key of an
+    /// owner it does not serve. Such a duty is as a released one: it keeps what it holds.
+    fn takes(&self) -> bool {
+        self.serving && self.quota >= ITEM_SIZE
+    }
 }
 
 /// (h) How long a bundle sent on a link is not offered there again without a newer summary
@@ -90,6 +116,12 @@ pub enum Input {
     /// postage is taken only from one of them, and they bypass the per-neighbour token bucket
     /// (ALGORITHMS §6, M2 §10.4). Replaces the set.
     SetBoundLinks(Vec<LinkId>),
+    /// M5a §5.4: the bound links with the contact device each is proven to be to, as (link, account,
+    /// device): inside an end-to-end session with that device it showed that it holds the link's
+    /// secret. A D′ hand-over of an account-tag bundle is recorded for such a device only: a tag in
+    /// an interest filter is a claim that every contact of the owner can make. A link not listed is
+    /// to nobody known. Replaces the set.
+    SetLinkDevices(Vec<(LinkId, [u8; 32], [u8; 16])>),
     /// M4 §15.15: link `from` went down and `to` is now bound to the same contact device (a
     /// replacement link, e.g. after crossing dials): own direct bundles of `from` go on `to`.
     Repoint { from: LinkId, to: LinkId },
@@ -97,6 +129,18 @@ pub enum Input {
     AckProduced { bundle_id: [u8; 16], ack_secret: Option<[u8; 16]> },
     DecryptFailed { bundle_id: [u8; 16] },
     SetSources { own: TagSource, duties: Vec<MailboxDuty> },
+    /// M5a §5.4: the owners this device serves (replaces the set; an owner listed twice counts
+    /// once). Each quota is clamped; a bucket over its new quota is trimmed (lowest first). An
+    /// owner left out is no longer listened for; what it holds stays in its bucket until acked or
+    /// expired (release; its handover needs the duty, see `DropDuty` for a block).
+    SetDuties(Vec<MailboxDuty>),
+    /// M5a §5.6 (test M5): a blocked owner: its duty ends and its bucket is deleted.
+    DropDuty([u8; 32]),
+    /// M5a §5.2: this account's own mailbox keys that are no longer in its current set, held for
+    /// what mailboxes still have under them (`mailbox_key_held`). A bundle with a mailbox tag of
+    /// one that reaches this device goes to the session. They are advertised nowhere (interest
+    /// filter, anchors), and nobody is asked for them. Replaces the set; the old keys are wiped.
+    SetHeldMailboxKeys(Vec<SecretBytes<32>>),
     /// Fixed tags this device also listens for, beyond its own and its duties' (M3 §5.6: an
     /// inviter's invite tag; a joiner's LAN invite-bundle tag and reply tag). Replaces the set.
     SetExtraTags(Vec<[u8; 8]>),
@@ -136,16 +180,16 @@ pub enum Input {
     /// The recipient's ack for a bundle this device handed over through the oracle.
     OracleAck { ack_secret: [u8; 16] },
     /// A bundle of the persisted relay store, at start (M3 spec §5.2). `mailbox` is the owner
-    /// index of a mailbox copy; an index without a current duty restores as a relay copy.
-    Restore { blob: Vec<u8>, mailbox: Option<usize> },
+    /// (account id) of a mailbox copy.
+    Restore { blob: Vec<u8>, mailbox: Option<[u8; 32]> },
 }
 
 /// One change of the persisted relay store (M3 spec §5.2), from [`Router::persist_changes`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PersistChange {
     /// Store `blob` (see [`Router::persist_changes`]) under `id`; `mailbox` as for `Restore`.
-    Put { id: [u8; 16], mailbox: Option<usize>, expires_ms: u64, blob: Vec<u8> },
-    Remove { id: [u8; 16], mailbox: Option<usize> },
+    Put { id: [u8; 16], mailbox: Option<[u8; 32]>, expires_ms: u64, blob: Vec<u8> },
+    Remove { id: [u8; 16], mailbox: Option<[u8; 32]> },
     /// M5a: what to keep of an own bundle that went to a stranger, for `Input::OwnAgain`; `None` when
     /// the bundle has ended.
     Own { id: [u8; 16], kept: Option<OwnKept> },
@@ -205,7 +249,17 @@ pub enum RouteEvent {
 enum Mine {
     OwnDevice,
     OwnAccount,
-    Mailbox(usize),
+    /// A mailbox tag of a served owner (`Router::mailbox_owners_of` tells whose).
+    Mailbox,
+}
+
+/// M5a §5.4: the answer to a `MailboxAsk` (`MailboxAnswer` content, §7.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailboxAnswer {
+    /// Served, with this quota (`min(asked, MAILBOX_QUOTA_PER_OWNER)`).
+    Accept { quota: u64 },
+    /// The device's mailbox storage is at its total cap.
+    Full,
 }
 
 /// M4 §6.1: a tag an anchor serves, and the client it serves it for (an opaque key the caller
@@ -254,6 +308,11 @@ struct Link {
     /// M4c decision 5: the own case-R bundles of this link's last plan (spray copies). An own
     /// bundle queued later goes ahead of them (`place_own`).
     planned_r: BTreeSet<[u8; 16]>,
+    /// M5a §5.3 rule 2: case-`Dm` bundles waiting for their place in `oth_q`, drawn at the next
+    /// pull (`place_dm`).
+    dm_wait: Vec<[u8; 16]>,
+    /// M5a §5.3 rule 3: bundles sent on this link since it came up.
+    bundles_sent: u32,
     next_own: bool,
     requests: usize,
     tokens_milli: u64,
@@ -290,11 +349,34 @@ struct Link {
     /// M4 §7.1: bundles refused on this link for want of tokens, to be named in `Refused`.
     refused_out: Vec<[u8; 16]>,
     refused_sent_ms: u64,
+    /// M5a §5.4: account-tag bundles of served owners sent by D′ on this link. Each is offered once
+    /// here (`DP_OFFERS_MAX`), whatever the peer's summaries say. Only of held bundles: the rest
+    /// goes at the peer's next summary.
+    dp_offers: BTreeMap<[u8; 16], DpOffer>,
     gateway_in: BTreeSet<[u8; 16]>,
     /// F2 diagnostics: the peer's exact held ids, and its timestamped sketch (cur, prev).
     diag_peer_ids: Option<std::collections::HashSet<[u8; 16]>>,
     diag_peer_tbf: Option<(Vec<u16>, Vec<u16>)>,
 }
+
+/// See `Link::dp_offers`.
+#[derive(Clone, Copy, Default)]
+struct DpOffer {
+    /// Times sent on this link.
+    sent: u8,
+    /// The peer named the last one in `Refused`: it may be sent again.
+    refused: bool,
+}
+
+impl DpOffer {
+    fn again(self) -> bool {
+        self.refused && self.sent < DP_OFFERS_MAX
+    }
+}
+
+/// M5a §5.4: how often an account-tag bundle goes by D′ on one link when the peer refuses it each
+/// time (an honest one does so for want of tokens). An implementation constant of the router.
+const DP_OFFERS_MAX: u8 = 4;
 
 /// M4 deferred delete: copies handed to `link` by L, F or R, not yet confirmed by its summary.
 /// `whole` holds the sender's entry as it was when the handover took its last copies (L, F; it
@@ -320,8 +402,10 @@ impl Handed {
     }
 }
 
+/// Rows of the persisted relay store: (id, mailbox owner) → (copies, stored expiry in minutes).
+type PersistedRows = BTreeMap<([u8; 16], Option<[u8; 32]>), (u8, u32)>;
 /// `Router::persisted` and `Router::persisted_own`.
-type Persisted = (BTreeMap<[u8; 16], (u8, Option<usize>, u32)>, BTreeMap<[u8; 16], OwnKept>);
+type Persisted = (PersistedRows, BTreeMap<[u8; 16], OwnKept>);
 
 pub struct Router {
     p: RouteParams,
@@ -353,8 +437,9 @@ pub struct Router {
     shared: BTreeSet<[u8; 8]>,
     /// (f) Foreign bundles stored and not yet decided: (eligible at, id).
     arrived: Vec<(u64, [u8; 16])>,
-    /// What the relay store last persisted: id → (copies, mailbox owner, stored expiry).
-    persisted: BTreeMap<[u8; 16], (u8, Option<usize>, u32)>,
+    /// What the relay store last persisted: (id, mailbox owner) → (copies, stored expiry). A bundle
+    /// in the buckets of several owners has a row for each (M5a §5.4).
+    persisted: PersistedRows,
     /// The same for own bundles that went to a stranger.
     persisted_own: BTreeMap<[u8; 16], OwnKept>,
     /// Both as they were before the last `persist_changes`, for `persist_failed`.
@@ -362,12 +447,23 @@ pub struct Router {
     contribution: Contribution,
     duties: Vec<MailboxDuty>,
     mine: HashMap<[u8; 8], Mine>,
-    /// Owner device tags, 31 epochs: tag → (duty, device index).
-    duty_dev: HashMap<[u8; 8], (usize, usize)>,
-    /// Owner account tags, 31 epochs: tag → duty.
-    duty_acct: HashMap<[u8; 8], usize>,
-    /// Current-epoch owner device tags: (duty, device) → tag.
-    duty_cur: BTreeMap<(usize, usize), [u8; 8]>,
+    /// M5a §5.4: the serving owners' mailbox tags, tag → owners. Here and in the next two, a tag has
+    /// more than one owner only when a contact gave this mailbox the keys of another one: the keys
+    /// are known to every contact of their owner, so no owner may win over another. With the epoch
+    /// of the tag.
+    duty_mbox: HashMap<[u8; 8], (u64, Vec<[u8; 32]>)>,
+    /// Owner device tags, 31 epochs: tag → (owner, device) and which of the owner's tag
+    /// keys made it (0: the current one, then `MailboxDuty::prev_tag_keys`).
+    duty_dev: HashMap<[u8; 8], Vec<(OwnerDevice, usize)>>,
+    /// Owner account tags, 31 epochs: tag → owners, with the tag key as in `duty_dev`.
+    duty_acct: HashMap<[u8; 8], Vec<([u8; 32], usize)>>,
+    /// Current-epoch owner device tags: (owner, device) → its tag under each of the owner's tag
+    /// keys, the current key's first.
+    duty_cur: BTreeMap<OwnerDevice, Vec<[u8; 8]>>,
+    /// M5a §5.2: the held own mailbox keys, and their tags for the epochs in which a mailbox could
+    /// have taken a bundle it still holds (as `duty_mbox`).
+    held_keys: Vec<SecretBytes<32>>,
+    held_tags: HashSet<[u8; 8]>,
     tags_epoch: u64,
     period: u64,
     interest: BitFilter,
@@ -394,6 +490,8 @@ pub struct Router {
     direct: HashMap<[u8; 16], BTreeSet<LinkId>>,
     /// M4 §15.15: see `Input::SetBoundLinks`.
     bound: BTreeSet<LinkId>,
+    /// M5a §5.4: see `Input::SetLinkDevices`.
+    link_dev: BTreeMap<LinkId, OwnerDevice>,
     /// M4 §15.15: bundles for this device without postage that arrived on a link not (yet) bound:
     /// (link, arrival, bundle). The contact's link binding may be in the same frame or the one
     /// before, still with the session; at most `PARK_MAX` per link for `PARK_MS`, then dropped.
@@ -441,6 +539,9 @@ impl Router {
             own: None,
             duties: Vec::new(),
             mine: HashMap::new(),
+            duty_mbox: HashMap::new(),
+            held_keys: Vec::new(),
+            held_tags: HashSet::new(),
             duty_dev: HashMap::new(),
             extra: Vec::new(),
             served: BTreeMap::new(),
@@ -474,6 +575,7 @@ impl Router {
             handed: Vec::new(),
             direct: HashMap::new(),
             bound: BTreeSet::new(),
+            link_dev: BTreeMap::new(),
             parked: Vec::new(),
             unstamped: BTreeSet::new(),
         }
@@ -492,6 +594,11 @@ impl Router {
     /// M4 §15.19: bundles without postage waiting for `link`'s binding (`parked`).
     pub fn parked(&self, link: LinkId) -> usize {
         self.parked.iter().filter(|(l, _, _)| *l == link).count()
+    }
+
+    /// M5a §5.4: the device `link` is proven to be to (`Input::SetLinkDevices`).
+    pub fn link_device(&self, link: LinkId) -> Option<([u8; 32], [u8; 16])> {
+        self.link_dev.get(&link).copied()
     }
 
     /// M4 §15.15: whether `link` counts as bound (`Input::SetBoundLinks`).
@@ -576,6 +683,7 @@ impl Router {
         let before: BTreeSet<[u8; 8]> = self.mine.iter().filter(|(_, m)| own(m)).map(|(t, _)| *t).collect();
         self.tags_epoch = e;
         self.mine.clear();
+        self.duty_mbox.clear();
         self.duty_dev.clear();
         self.duty_acct.clear();
         self.duty_cur.clear();
@@ -587,24 +695,53 @@ impl Router {
                 self.mine.insert(tag(&own.tag_key, TagKind::Account, ep), Mine::OwnAccount);
             }
         }
-        for (o, d) in self.duties.iter().enumerate() {
-            for k in 0..hold {
-                let ep = e.saturating_sub(k);
-                self.mine.entry(tag(&d.mbox_key, TagKind::Mailbox, ep)).or_insert(Mine::Mailbox(o));
-                self.duty_acct.insert(tag(&d.owner_tag_key, TagKind::Account, ep), o);
-                for (i, dev) in d.owner_devices.iter().enumerate() {
-                    self.duty_dev.insert(tag(&d.owner_tag_key, TagKind::Device(dev), ep), (o, i));
+        for d in &self.duties {
+            let o = d.owner;
+            // M5a §5.4 (orch Q-6d-1): a serving duty accepts a bundle under any of the owner's
+            // mailbox tags from `hold − 1` epochs back to the next `listen − 1` (a sender's first
+            // tag of each mailbox is of the last of them), whether or not the interest filter
+            // advertises it; a released one, or one whose quota holds nothing, accepts none and
+            // only hands over what it holds
+            if d.takes() {
+                for ep in e.saturating_sub(hold - 1)..=e.saturating_add(self.p.listen_epochs - 1) {
+                    let t = tag(&d.mbox_key, TagKind::Mailbox, ep);
+                    self.mine.entry(t).or_insert(Mine::Mailbox);
+                    self.duty_mbox.entry(t).or_insert((ep, Vec::new())).1.push(o);
                 }
             }
-            for (i, dev) in d.owner_devices.iter().enumerate() {
-                self.duty_cur.insert((o, i), tag(&d.owner_tag_key, TagKind::Device(dev), e));
+            let devices: BTreeSet<[u8; 16]> = d.owner_devices.iter().copied().collect();
+            for (n, key) in core::iter::once(&d.owner_tag_key).chain(&d.prev_tag_keys).enumerate() {
+                for k in 0..hold {
+                    let ep = e.saturating_sub(k);
+                    self.duty_acct.entry(tag(key, TagKind::Account, ep)).or_default().push((o, n));
+                    for dev in &devices {
+                        self.duty_dev.entry(tag(key, TagKind::Device(dev), ep)).or_default().push(((o, *dev), n));
+                    }
+                }
+                for dev in &devices {
+                    self.duty_cur.entry((o, *dev)).or_default().push(tag(key, TagKind::Device(dev), e));
+                }
             }
         }
         for t in &self.extra {
             self.mine.entry(*t).or_insert(Mine::OwnDevice);
         }
+        self.build_held_tags(e);
         self.period = u64::MAX;
         self.mine.iter().filter(|(t, m)| own(m) && !before.contains(*t)).map(|(t, _)| *t).collect()
+    }
+
+    /// The tags of the held own mailbox keys at epoch `e` (`held_tags`).
+    fn build_held_tags(&mut self, e: u64) {
+        let (back, ahead) = (self.p.hold_epochs - 1, self.p.listen_epochs - 1);
+        self.held_tags = self.held_keys.iter().flat_map(|k| (e.saturating_sub(back)..=e.saturating_add(ahead)).map(move |ep| tag(k, TagKind::Mailbox, ep))).collect();
+    }
+
+    /// M5a §5.2: a bundle under a held own mailbox key, none of whose tags is this device's now: it
+    /// was made for the account under a set that is gone. Which device it is for is no longer
+    /// told, so the session tries it; one it cannot open is carried on as any relay's.
+    fn under_held_key(&self, b: &Bundle) -> bool {
+        b.tags()[..4].iter().any(|t| self.held_tags.contains(t))
     }
 
     /// A foreign bundle held before its tag became this device's goes to the session, as it would
@@ -649,15 +786,91 @@ impl Router {
         }
     }
 
-    /// The exact current tags this device listens for (spec §3.1), for the oracle registry.
+    /// The day a relay or mailbox copy came: its time in that store less the store's hold, so that
+    /// a restart does not change it. (A relay copy whose header ends within the 72 h seems to have
+    /// come sooner than it did.)
+    fn came_epoch(&self, h: &Held) -> u64 {
+        let (until, hold) = if matches!(h.store, StoreKind::Mailbox(_)) { (h.stored_expiry_min, self.p.mailbox_hold_ms) } else { (h.relay_until_min, self.p.relay_hold_ms) };
+        epoch_of((u64::from(until) * 60_000).saturating_sub(hold))
+    }
+
+    /// M5a §5.4: a bundle that came before one of its mailbox tags was valid here (the first tag is
+    /// of the last day a mailbox lists, so a sender whose clock is ahead, by minutes near midnight,
+    /// makes one of the day after) goes into the owners' buckets once the tag is valid, as if it
+    /// came now: the same owners, quotas and time. Before, it stayed a relay's copy, which goes
+    /// after 72 h. One in another owner's bucket already joins theirs. What the buckets refuse
+    /// stays where it was. Not a copy carried since before the duty: its tag was valid when it
+    /// came, so it goes on as any does (`mine_held`).
+    fn take_newly_theirs(&mut self, out: &mut Vec<Output>) {
+        if self.duty_mbox.is_empty() {
+            return;
+        }
+        let ids: Vec<([u8; 16], BTreeSet<[u8; 32]>)> = self
+            .stores
+            .held
+            .iter()
+            .filter(|(id, h)| h.from != From::Own && !self.cloaked.contains(*id))
+            .filter_map(|(id, h)| {
+                let last = self.came_epoch(h).saturating_add(self.p.listen_epochs - 1);
+                let early: BTreeSet<[u8; 32]> = h.bundle.tags()[..4].iter().filter_map(|t| self.duty_mbox.get(t)).filter(|(ep, _)| *ep > last).flat_map(|(_, o)| o).copied().collect();
+                match h.store {
+                    StoreKind::Relay if !early.is_empty() && self.mine_of(&h.bundle) == Some(Mine::Mailbox) => Some((*id, self.mailbox_owners_of(&h.bundle))),
+                    StoreKind::Mailbox(_) if !early.iter().all(|o| self.stores.in_mailbox(id, o)) => Some((*id, early)),
+                    _ => None,
+                }
+            })
+            .collect();
+        let q = self.quotas();
+        for (id, owners) in ids {
+            // an earlier one of these may have taken its place
+            let Some(h) = self.stores.held.get(&id).cloned() else { continue };
+            let eligible = h.eligible_at_ms;
+            let mut ev = Vec::new();
+            let taken = if h.store == StoreKind::Relay {
+                self.stores.remove(&id);
+                let mut m = h.clone();
+                m.stored_expiry_min = min_of(self.now_ms + self.p.mailbox_hold_ms);
+                // one without a copy is held for the owner now (as `rehome`)
+                m.copies = m.copies.max(1);
+                let taken = matches!(self.stores.admit_mailbox(id, m, &owners, &q, &mut ev), Admit::Stored);
+                if taken {
+                    // a bucket's copy: what a neighbour did not take of the relay's gives none back
+                    self.handed.retain(|x| x.id != id);
+                    self.released.remove(&id);
+                } else {
+                    // its old place was just freed
+                    let _ = self.stores.admit(id, h, &q, &mut ev);
+                }
+                taken
+            } else {
+                let mut joined = false;
+                for o in &owners {
+                    joined |= !self.stores.in_mailbox(&id, o) && self.stores.join_mailbox(&id, o, &q, &mut ev);
+                }
+                joined
+            };
+            if taken && self.p.m3_f {
+                self.arrived.push((eligible, id));
+            }
+            for e in ev {
+                out.push(Output::Event(RouteEvent::Evicted { bundle_id: e }));
+            }
+        }
+    }
+
+    /// The exact current tags this device listens for on links (spec §3.1): its own
+    /// (`own_listen_tags`) and its duties' (`duty_tags`). The interest filter, and the simulator's
+    /// oracle registry. Not for anchors: they get `own_listen_tags` only (M5a §5.4).
     pub fn listen_tags(&self) -> Vec<[u8; 8]> {
-        let (mut v, duties) = self.listen_tags_apart();
-        v.extend(duties);
+        let mut v = self.own_listen_tags();
+        v.extend(self.duty_tags());
         v
     }
 
-    /// The device's own tags, and those of the owners it is a mailbox for.
-    fn listen_tags_apart(&self) -> (Vec<[u8; 8]>, Vec<[u8; 8]>) {
+    /// M5a §5.4 (orch, §6.4): this device's own current tags (device and account tags, and the
+    /// extra tags): the ones registered at its anchors (`SetMyTags`). Never a duty's mailbox tag:
+    /// a mailbox's anchor would learn whose mailbox it is, and announce it in the DHT (V10).
+    pub fn own_listen_tags(&self) -> Vec<[u8; 8]> {
         let e = self.tags_epoch;
         let mut v = Vec::new();
         if let Some(own) = &self.own {
@@ -668,8 +881,62 @@ impl Router {
             }
         }
         v.extend_from_slice(&self.extra);
-        let epochs = 0..self.p.listen_epochs;
-        (v, self.duties.iter().flat_map(|d| epochs.clone().map(|k| tag(&d.mbox_key, TagKind::Mailbox, e.saturating_sub(k)))).collect())
+        v
+    }
+
+    /// M5a §5.4: the mailbox tags of the owners this device serves, for the current epoch and
+    /// the next `TAG_LISTEN_EPOCHS − 1` (orch Q-6d-1: 4 epochs, so the filter keeps its 48-tag
+    /// size; a sender's first tag of each mailbox is of the build epoch + 3, so that a mailbox lists
+    /// it on every day of the bundle's first four). They are in the
+    /// interest filter on links only, never registered at anchors. A duty that takes nothing has none. The
+    /// filter only advertises: a bundle under an older tag within the hold is still accepted.
+    pub fn duty_tags(&self) -> Vec<[u8; 8]> {
+        let e = self.tags_epoch;
+        let mut v = Vec::new();
+        for d in self.duties.iter().filter(|d| d.takes()) {
+            for k in 0..self.p.listen_epochs {
+                v.push(tag(&d.mbox_key, TagKind::Mailbox, e.saturating_add(k)));
+            }
+        }
+        v
+    }
+
+    /// M5a §5.4: the quota of a served owner's bucket (`min(asked, MAILBOX_QUOTA_PER_OWNER)`), or
+    /// `None` if this device does not serve it. An asked quota that holds nothing leaves the bucket
+    /// what it has (`MailboxDuty::takes`): `MAILBOX_QUOTA_PER_OWNER`, so its rows in `relay.db` stay.
+    pub fn mailbox_quota(&self, owner: &[u8; 32]) -> Option<u64> {
+        let q = self.quotas();
+        self.duties.iter().any(|d| d.owner == *owner).then(|| self.stores.mailbox_quota(owner, &q))
+    }
+
+    /// M5a §5.4: the answer to `MailboxAsk { quota }` from `owner` (the caller has already
+    /// refused a blocked or provisional contact). An owner already served keeps its place; a new
+    /// one is refused (`Full`) once the mailbox storage is at its total cap. The quota is
+    /// `min(quota, MAILBOX_QUOTA_PER_OWNER)`: a larger ask is clamped, never honoured. Changes
+    /// nothing: the duty is set with `SetDuties`.
+    pub fn mailbox_ask(&self, owner: &[u8; 32], quota: u64) -> MailboxAnswer {
+        let q = self.quotas();
+        let served = self.duties.iter().any(|d| d.owner == *owner);
+        if !served && self.stores.used_mailbox_total + ITEM_SIZE > q.mailbox_total {
+            return MailboxAnswer::Full;
+        }
+        MailboxAnswer::Accept { quota: quota.min(q.mailbox_owner) }
+    }
+
+    /// M5a §5.4: replaces the duties (an owner listed twice counts once), with each owner's quota
+    /// clamped, and trims a bucket that is over its new quota. A quota that holds nothing trims
+    /// nothing: that duty takes no more bundles and keeps those it has (`MailboxDuty::takes`).
+    fn set_duties(&mut self, duties: Vec<MailboxDuty>, out: &mut Vec<Output>) {
+        let mut seen = BTreeSet::new();
+        self.duties = duties.into_iter().filter(|d| seen.insert(d.owner)).collect();
+        let q = self.quotas();
+        self.stores.mailbox_quotas = self.duties.iter().filter(|d| d.quota >= ITEM_SIZE).map(|d| (d.owner, d.quota.min(q.mailbox_owner))).collect();
+        let owners: Vec<[u8; 32]> = self.duties.iter().map(|d| d.owner).collect();
+        for o in owners {
+            for id in self.stores.trim_mailbox(&o, &q) {
+                out.push(Output::Event(RouteEvent::Evicted { bundle_id: id }));
+            }
+        }
     }
 
     /// Links whose peer's interest filter holds any of `tags` (M3 §6.7: a direct link to a device).
@@ -699,7 +966,7 @@ impl Router {
 
     /// Queued transfers on a link: (contact-step-4 D queue, own plan, others' plan). Diagnostics.
     pub fn queued(&self, link: LinkId) -> (usize, usize, usize) {
-        self.links.get(&link).map(|k| (k.d_queue.len(), k.own_q.len(), k.oth_q.len())).unwrap_or_default()
+        self.links.get(&link).map(|k| (k.d_queue.len(), k.own_q.len(), k.oth_q.len() + k.dm_wait.len())).unwrap_or_default()
     }
 
     /// How many held bundles have a sending case on `link` now, and how many own ones are held.
@@ -739,7 +1006,7 @@ impl Router {
                 "not yet eligible"
             } else if k.peer.summary.as_ref().is_some_and(|s| bloom_test(&k.salt, s, id)) {
                 "in peer summary"
-            } else if self.mine_held(id, &h.bundle).is_some() {
+            } else if self.mine_held(id, h).is_some() {
                 "mine"
             } else if k.peer.interest.is_none() {
                 "no peer interest"
@@ -764,13 +1031,13 @@ impl Router {
     pub fn persist_changes(&mut self) -> Vec<PersistChange> {
         let mut v = Vec::new();
         let (now, own) = self.to_persist();
-        for (id, p) in &self.persisted {
-            if now.get(id) != Some(p) {
-                v.push(PersistChange::Remove { id: *id, mailbox: p.1 });
+        for ((id, m), p) in &self.persisted {
+            if now.get(&(*id, *m)) != Some(p) {
+                v.push(PersistChange::Remove { id: *id, mailbox: *m });
             }
         }
-        for (id, p) in &now {
-            if self.persisted.get(id) != Some(p)
+        for ((id, m), p) in &now {
+            if self.persisted.get(&(*id, *m)) != Some(p)
                 && let Some(h) = self.stores.held.get(id)
             {
                 let mut blob = Vec::with_capacity(7 + 480);
@@ -779,7 +1046,7 @@ impl Router {
                 blob.push(u8::from(h.from == From::Internet));
                 blob.extend_from_slice(&h.stored_expiry_min.to_be_bytes());
                 blob.extend_from_slice(&h.bundle.encode()[..]);
-                v.push(PersistChange::Put { id: *id, mailbox: p.1, expires_ms: u64::from(h.stored_expiry_min) * 60_000, blob });
+                v.push(PersistChange::Put { id: *id, mailbox: *m, expires_ms: u64::from(h.stored_expiry_min) * 60_000, blob });
             }
         }
         for id in self.persisted_own.keys().filter(|id| !own.contains_key(*id)) {
@@ -792,6 +1059,17 @@ impl Router {
         }
         self.persisted_before = Some((std::mem::replace(&mut self.persisted, now), std::mem::replace(&mut self.persisted_own, own)));
         v
+    }
+
+    /// The persisted rows of a held bundle, by mailbox owner: none for an own one, one (`None`) for
+    /// a relay copy, and one for each owner whose bucket has a mailbox copy, so that the end of one
+    /// owner's duty deletes no other owner's row (M5a §5.4).
+    fn persist_rows(&self, id: &[u8; 16], h: &Held) -> Vec<Option<[u8; 32]>> {
+        match h.store {
+            StoreKind::Own => Vec::new(),
+            StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_) => vec![None],
+            StoreKind::Mailbox(_) => self.stores.mailbox_owners(id).map(Some).collect(),
+        }
     }
 
     /// The last `persist_changes` could not be written: they come again with the next.
@@ -807,14 +1085,12 @@ impl Router {
         let open = self.unconfirmed();
         let mut n = 0;
         for (id, h) in &self.stores.held {
-            let m = match h.store {
-                StoreKind::Own => continue,
-                StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_) => None,
-                StoreKind::Mailbox(o) => Some(o),
-            };
-            n += 1;
-            if self.persisted.get(id) != Some(&(left(&open, id, h), m, h.stored_expiry_min)) {
-                return true;
+            let copies = left(&open, id, h);
+            for m in self.persist_rows(id, h) {
+                n += 1;
+                if self.persisted.get(&(*id, m)) != Some(&(copies, h.stored_expiry_min)) {
+                    return true;
+                }
             }
         }
         n != self.persisted.len() || self.own_to_persist(&open) != self.persisted_own
@@ -823,15 +1099,11 @@ impl Router {
     /// What the relay store should hold now.
     fn to_persist(&self) -> Persisted {
         let open = self.unconfirmed();
-        let now: BTreeMap<[u8; 16], (u8, Option<usize>, u32)> = self
+        let now: PersistedRows = self
             .stores
             .held
             .iter()
-            .filter_map(|(id, h)| match h.store {
-                StoreKind::Own => None,
-                StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_) => Some((*id, (left(&open, id, h), None, h.stored_expiry_min))),
-                StoreKind::Mailbox(o) => Some((*id, (left(&open, id, h), Some(o), h.stored_expiry_min))),
-            })
+            .flat_map(|(id, h)| self.persist_rows(id, h).into_iter().map(|m| ((*id, m), (left(&open, id, h), h.stored_expiry_min))))
             .collect();
         (now, self.own_to_persist(&open))
     }
@@ -857,7 +1129,7 @@ impl Router {
         b.expiry().min(min_of(now_ms + self.p.relay_hold_ms))
     }
 
-    fn restore(&mut self, blob: &[u8], mailbox: Option<usize>, now_ms: u64) {
+    fn restore(&mut self, blob: &[u8], mailbox: Option<[u8; 32]>, now_ms: u64) {
         let [1, copies, internet, e0, e1, e2, e3, rest @ ..] = blob else { return };
         let Ok(b) = Bundle::decode(rest) else { return };
         let written_min = u32::from_be_bytes([*e0, *e1, *e2, *e3]);
@@ -865,9 +1137,21 @@ impl Router {
             return;
         }
         let id = *b.bundle_id();
+        // M5a §5.4: the row of a second owner of a bundle restored already
+        if let Some(o) = mailbox
+            && let Some(copies) = self.stores.held.get(&id).filter(|h| matches!(h.store, StoreKind::Mailbox(_))).map(|h| h.copies)
+        {
+            let q = self.quotas();
+            if self.stores.join_mailbox(&id, &o, &q, &mut Vec::new()) {
+                self.persisted.insert((id, mailbox), (copies, written_min));
+            }
+            return;
+        }
+        // M5a §5.4: a mailbox copy goes back to its owner's bucket, also before the duties are
+        // set (the engine restores first); `SetDuties` then trims it to the owner's quota
         let store = match mailbox {
-            Some(o) if o < self.duties.len() => StoreKind::Mailbox(o),
-            _ => StoreKind::Relay,
+            Some(o) => StoreKind::Mailbox(o),
+            None => StoreKind::Relay,
         };
         let seq = self.stores.next_seq();
         let pb = postage_bits(b.bundle_id(), b.postage_nonce()) as u8;
@@ -887,8 +1171,7 @@ impl Router {
         let q = self.quotas();
         let mut ev = Vec::new();
         if let Admit::Stored = self.stores.admit(id, h, &q, &mut ev) {
-            let m = if let StoreKind::Mailbox(o) = store { Some(o) } else { None };
-            self.persisted.insert(id, (copies, m, written_min));
+            self.persisted.insert((id, mailbox), (copies, written_min));
             // M5a: without a copy it is listed with the bundles given away; when it went is not
             // written down
             if copies == 0 && self.p.summary_released {
@@ -904,7 +1187,7 @@ impl Router {
     fn rebuild_interest(&mut self, period: u64) {
         // M5a: at most `LISTEN_TAGS_MAX`, so that a neighbour takes the filter: the own tags first,
         // then the owners', then the anchor clients' (an anchor refuses those that find no room)
-        let (mut tags, duties) = self.listen_tags_apart();
+        let (mut tags, duties) = (self.own_listen_tags(), self.duty_tags());
         let room = |n: usize| if self.p.interest_limits { (LISTEN_TAGS_MAX as usize).saturating_sub(self.private.len() + n) } else { usize::MAX };
         tags.extend(duties.into_iter().chain(self.served.keys().copied()).take(room(tags.len())));
         if self.p.diag_no_account_in_filter
@@ -934,12 +1217,97 @@ impl Router {
     }
 
     /// `mine_of` for a held bundle: a cloaked one is foreign until handed over a private link.
-    fn mine_held(&self, id: &[u8; 16], b: &Bundle) -> Option<Mine> {
-        if self.cloaked.contains(id) { None } else { self.mine_of(b) }
+    /// And one with a served owner's mailbox tag is a mailbox's only in an owner's bucket (M5a
+    /// §5.4): this device's own bundles, and copies it carried before the duty, go on as any do.
+    /// Otherwise a mailbox could not send to its owner, nor to anyone whose mailbox key a contact
+    /// gave it as its own.
+    /// One in a bucket is the mailbox's whatever its tags say today: its owner may have asked
+    /// again with a new mailbox key, or released this mailbox. It goes to the owner's devices by
+    /// D′ only. By the other cases it would leave the bucket with the first neighbour that claims
+    /// one of its tags (every contact of the owner can).
+    fn mine_held(&self, id: &[u8; 16], h: &Held) -> Option<Mine> {
+        if self.cloaked.contains(id) {
+            return None;
+        }
+        if matches!(h.store, StoreKind::Mailbox(_)) {
+            return Some(Mine::Mailbox);
+        }
+        self.mine_of(&h.bundle).filter(|m| *m != Mine::Mailbox)
     }
 
     fn mine_of(&self, b: &Bundle) -> Option<Mine> {
         b.tags()[..4].iter().find_map(|t| self.mine.get(t).copied())
+    }
+
+    /// M5a §5.4: the serving owners one of whose mailbox tags is in the bundle's slots 0 to 3. All
+    /// of them: a sender's slots may hold tags of several mailboxes of its recipient, and a
+    /// contact of the recipient can have given this mailbox any of their keys as its own.
+    fn mailbox_owners_of(&self, b: &Bundle) -> BTreeSet<[u8; 32]> {
+        b.tags()[..4].iter().filter_map(|t| self.duty_mbox.get(t)).flat_map(|(_, o)| o).copied().collect()
+    }
+
+    /// M5a §5.4 (D′, C2): the owner devices that mailbox bundle `id` may go to, with the current
+    /// tags of each that count as its claim. Only devices of an owner whose bucket has it: the
+    /// device its slot 0 names, or for an account tag every device it was not handed to yet.
+    ///
+    /// The owner's tag key may have changed since the bundle was made, and a device of the owner
+    /// may have missed the change: its tag counts under the key the bundle was made with and under
+    /// every newer one, never under an older one. So whoever knows only an old key (a contact
+    /// blocked since) gets nothing made under a new one.
+    fn duty_targets(&self, id: &[u8; 16], h: &Held) -> Vec<(OwnerDevice, &[[u8; 8]])> {
+        let slot0 = h.bundle.tags()[0];
+        fn claims(tags: &[[u8; 8]], key: usize) -> &[[u8; 8]] {
+            tags.get(..=key).unwrap_or(tags)
+        }
+        let mut v = Vec::new();
+        for (d, key) in self.duty_dev.get(&slot0).into_iter().flatten() {
+            if self.stores.in_mailbox(id, &d.0)
+                && let Some(cur) = self.duty_cur.get(d)
+            {
+                v.push((*d, claims(cur, *key)));
+            }
+        }
+        for (o, key) in self.duty_acct.get(&slot0).into_iter().flatten() {
+            if self.stores.in_mailbox(id, o) {
+                v.extend(self.duty_cur.range((*o, [0; 16])..=(*o, [0xFF; 16])).filter(|(d, _)| !h.handed.contains(*d)).map(|(d, cur)| (*d, claims(cur, *key))));
+            }
+        }
+        v
+    }
+
+    /// Whether `slot0` is an owner's account tag: a bundle for several devices, whose hand-overs by
+    /// D′ are told apart by device (`Held::handed`). One with a device's tag stays on offer to that
+    /// device until it is acked or expires.
+    fn for_account(&self, slot0: &[u8; 8]) -> bool {
+        !self.duty_dev.contains_key(slot0) && self.duty_acct.contains_key(slot0)
+    }
+
+    /// The owner device that `link` is proven to be to (`Input::SetLinkDevices`), if bundle `id` is
+    /// in that owner's bucket and the device is one of that duty's.
+    fn proven_owner(&self, link: LinkId, id: &[u8; 16]) -> Option<OwnerDevice> {
+        self.link_dev.get(&link).copied().filter(|d| self.duty_cur.contains_key(d) && self.stores.in_mailbox(id, &d.0))
+    }
+
+    /// M5a §5.4 (D′, C2): whether mailbox bundle `id` may go by D′ to the peer on `link`: `claims`
+    /// tells whether the peer's interest filter has one of these tags.
+    ///
+    /// A bundle for the owner's account goes to each of its devices once. Which device a link is to
+    /// is known only for a proven one: there it goes unless it was handed to that device already,
+    /// and the hand-over is recorded. Any other peer only claims the tags, as every contact of the
+    /// owner can: it is offered the bundle once on this link and nothing is recorded, so the
+    /// device itself still gets it, whatever others took before.
+    fn dp_applies(&self, id: &[u8; 16], h: &Held, k: &Link, link: LinkId, claims: impl Fn(&[[u8; 8]]) -> bool) -> bool {
+        let targets = self.duty_targets(id, h);
+        if !self.for_account(&h.bundle.tags()[0]) {
+            return targets.iter().any(|(_, cur)| claims(cur));
+        }
+        if k.dp_offers.get(id).is_some_and(|o| !o.again()) {
+            return false;
+        }
+        match self.proven_owner(link, id) {
+            Some(d) => targets.iter().any(|(t, cur)| *t == d && claims(cur)),
+            None => targets.iter().any(|(_, cur)| claims(cur)),
+        }
     }
 
     /// M4 §6.1, §6.3 (anchor): where a foreign bundle on a served tag is held: on a reserved tag
@@ -1023,9 +1391,30 @@ impl Router {
             Input::Tick => self.tick(now_ms, &mut out),
             Input::SetSources { own, duties } => {
                 self.own = Some(own);
-                self.duties = duties;
+                self.set_duties(duties, &mut out);
                 self.tags_epoch = u64::MAX;
                 self.tick(now_ms, &mut out);
+            }
+            Input::SetDuties(duties) => {
+                self.set_duties(duties, &mut out);
+                self.tags_epoch = u64::MAX;
+                self.tick(now_ms, &mut out);
+            }
+            Input::DropDuty(owner) => {
+                self.duties.retain(|d| d.owner != owner);
+                self.stores.mailbox_quotas.remove(&owner);
+                for id in self.stores.mailbox_ids(&owner) {
+                    // one that is in another owner's bucket too stays there
+                    if self.stores.remove_from_mailbox(&id, &owner) {
+                        out.push(Output::Event(RouteEvent::Purged { bundle_id: id }));
+                    }
+                }
+                self.tags_epoch = u64::MAX;
+                self.tick(now_ms, &mut out);
+            }
+            Input::SetHeldMailboxKeys(keys) => {
+                self.held_keys = keys;
+                self.build_held_tags(epoch_of(now_ms));
             }
             Input::SetExtraTags(tags) => {
                 // only a change rebuilds the tags and the interest filter: an unchanged set sent
@@ -1116,6 +1505,7 @@ impl Router {
                 self.links.remove(&link);
                 self.plan_needed.remove(&link);
                 self.bound.remove(&link);
+                self.link_dev.remove(&link);
                 self.parked.retain(|(l, _, _)| *l != link);
                 // M4 deferred delete: the contact ended before a newer summary confirmed them
                 let (back, keep): (Vec<Handed>, Vec<Handed>) = std::mem::take(&mut self.handed).into_iter().partition(|h| h.link == link);
@@ -1198,6 +1588,21 @@ impl Router {
                     }
                 }
             }
+            Input::SetLinkDevices(links) => {
+                let before = std::mem::replace(&mut self.link_dev, links.into_iter().map(|(l, a, d)| (l, (a, d))).collect());
+                // what went on a link before it was proven went to the same device
+                let mut took: Vec<([u8; 16], OwnerDevice)> = Vec::new();
+                for (l, d) in self.link_dev.iter().filter(|(l, d)| before.get(l) != Some(d)) {
+                    if let Some(k) = self.links.get(l) {
+                        took.extend(k.dp_offers.iter().filter(|(id, o)| !o.refused && self.proven_owner(*l, id).is_some()).map(|(id, _)| (*id, *d)));
+                    }
+                }
+                for (id, d) in took {
+                    if let Some(h) = self.stores.held.get_mut(&id) {
+                        h.handed.insert(d);
+                    }
+                }
+            }
             Input::Repoint { from, to } => {
                 if from != to && self.bound.contains(&to) {
                     let ids: Vec<[u8; 16]> = self.direct.iter().filter(|(_, l)| l.contains(&from)).map(|(id, _)| *id).collect();
@@ -1266,8 +1671,12 @@ impl Router {
     }
 
     fn tick(&mut self, now_ms: u64, out: &mut Vec<Output>) {
+        let before = self.tags_epoch;
         let new = self.refresh_tags(now_ms);
         self.take_newly_mine(&new, out);
+        if self.tags_epoch != before {
+            self.take_newly_theirs(out);
+        }
         // M4c A6: one that waited `PARK_MS` is named to its sender, so it offers it again
         let (keep, over): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parked).into_iter().partition(|(_, at, _)| now_ms < at + PARK_MS);
         self.parked = keep;
@@ -1425,6 +1834,8 @@ impl Router {
             d_queue: VecDeque::new(),
             own_q: VecDeque::new(),
             planned_r: BTreeSet::new(),
+            dm_wait: Vec::new(),
+            bundles_sent: 0,
             oth_q: VecDeque::new(),
             next_own: true,
             requests: 0,
@@ -1447,6 +1858,7 @@ impl Router {
             summary_held: BTreeSet::new(),
             refused_out: Vec::new(),
             refused_sent_ms: 0,
+            dp_offers: BTreeMap::new(),
             gateway_in: BTreeSet::new(),
             diag_peer_ids: None,
             diag_peer_tbf: None,
@@ -1597,7 +2009,7 @@ impl Router {
         ids.truncate(self.p.summary_max.saturating_sub(pad));
         ids.extend((0..pad as u64).map(|i| (0, [0xFF - i as u8; 16])));
         let b = bloom_build(&k.salt, ids.iter().map(|(_, id)| &id[..]));
-        let want = self.stores.held.iter().any(|(_, h)| h.copies == 1 && self.mine_of(&h.bundle).is_none());
+        let want = self.stores.held.iter().any(|(id, h)| h.copies == 1 && self.mine_held(id, h).is_none());
         if let Some(k) = self.links.get_mut(&link) {
             k.last_reeval = now_ms;
             k.summaries = k.summaries.wrapping_add(1);
@@ -1653,6 +2065,13 @@ impl Router {
                 if let Some(k) = self.links.get_mut(&link) {
                     for id in &ids {
                         k.sent_since.remove(id);
+                        // M5a §5.4: nor did it take an account's mailbox bundle
+                        if let Some(o) = k.dp_offers.get_mut(id) {
+                            o.refused = true;
+                            if let (Some(d), Some(h)) = (self.link_dev.get(&link), self.stores.held.get_mut(id)) {
+                                h.handed.remove(d);
+                            }
+                        }
                     }
                 }
                 self.requeue(link, ids);
@@ -1709,6 +2128,9 @@ impl Router {
                     }
                 }
                 let restored = self.restore_handed(back, out);
+                if let Some(k) = self.links.get_mut(&link) {
+                    k.dp_offers.retain(|id, _| self.stores.held.contains_key(id));
+                }
                 let mut was_sent = Vec::new();
                 let race_ms = self.p.m4_summary_race_ms;
                 if let Some(k) = self.links.get_mut(&link) {
@@ -1904,6 +2326,7 @@ impl Router {
             k.own_q.clear();
             k.planned_r.clear();
             k.oth_q.clear();
+            k.dm_wait.clear();
             k.next_own = true;
         }
         if ready {
@@ -2127,8 +2550,11 @@ impl Router {
             if let Some((c, own)) = c
                 && let Some(k) = self.links.get_mut(&link)
                 && !k.own_q.iter().chain(k.oth_q.iter()).any(|(x, _)| *x == id)
+                && !k.dm_wait.contains(&id)
             {
-                if own {
+                if c == Case::Dm {
+                    k.dm_wait.push(id);
+                } else if own {
                     // M4c decision 5: a refused spray copy of the plan goes back at the end, as
                     // before; any other own bundle is placed by `place_own`
                     if late_first && !k.planned_r.contains(&id) {
@@ -2160,8 +2586,12 @@ impl Router {
             if let Some(c) = case
                 && let Some(k) = self.links.get_mut(&l)
                 && !k.own_q.iter().chain(k.oth_q.iter()).any(|(x, _)| *x == id)
+                && !k.dm_wait.contains(&id)
             {
-                if own {
+                if c == Case::Dm {
+                    // M5a §5.3 rule 2: queued as if carried, never by `place_own`
+                    k.dm_wait.push(id);
+                } else if own {
                     if late_first {
                         place_own(k, id, c, held);
                     } else {
@@ -2234,14 +2664,15 @@ impl Router {
         if self.acks.contains(&b.tags()[4]) || self.gossip.contains(&b.tags()[4]) {
             return refuse(out, "acked");
         }
-        if self.contribution == Contribution::Paused && self.mine_of(&b).is_none() {
+        let held_key = self.mine_of(&b).is_none() && self.under_held_key(&b);
+        if self.contribution == Contribution::Paused && !held_key && self.mine_of(&b).is_none() {
             return refuse(out, "paused");
         }
         out.push(Output::Event(RouteEvent::Received { bundle_id: id, link }));
         let now_min = min_of(now_ms);
         // M4 §6.2: an own bundle on a private tag from a non-private link is carried, not taken
         let cloak = link.is_some_and(|l| !self.private_links.contains(&l)) && self.private.contains(&b.tags()[0]) && self.mine_of(&b).is_some();
-        let mine = if cloak { None } else { self.mine_of(&b) };
+        let mine = if cloak { None } else { self.mine_of(&b).or(held_key.then_some(Mine::OwnAccount)) };
         let seq = self.stores.next_seq();
         let delay = self.p.mix_delay_min_ms + u64::from(rng.next_u32()) % (self.p.mix_delay_max_ms - self.p.mix_delay_min_ms + 1);
         let from = match link {
@@ -2256,6 +2687,7 @@ impl Router {
         // what goes to the session set their own time below
         let relay_until_min = self.relay_until(&b, now_ms);
         let mut h = Held { copies: b.copies(), store: StoreKind::Relay, stored_expiry_min: relay_until_min, relay_until_min, from, arrival_seq: seq, eligible_at_ms: now_ms + delay, uplinked: false, postage_bits: pb as u8, handed: BTreeSet::new(), via_gateway: listed && mine.is_none(), unsent: false, handed_on: false, given_ms: None, had: BTreeSet::new(), bundle: b };
+        let mut owners = BTreeSet::new();
         match mine {
             Some(Mine::OwnDevice) | Some(Mine::OwnAccount) => {
                 // C3: to the session whatever the header expiry; stored only if it fails
@@ -2271,8 +2703,8 @@ impl Router {
                 out.push(Output::ToSession { envelope: env, bundle_id: id, hops_left });
                 return;
             }
-            Some(Mine::Mailbox(o)) => {
-                h.store = StoreKind::Mailbox(o);
+            Some(Mine::Mailbox) => {
+                owners = self.mailbox_owners_of(&h.bundle);
                 h.stored_expiry_min = min_of(now_ms + self.p.mailbox_hold_ms);
             }
             None => {
@@ -2288,7 +2720,7 @@ impl Router {
         let q = self.quotas();
         let mut ev = Vec::new();
         let eligible = h.eligible_at_ms;
-        let admitted = self.stores.admit(id, h, &q, &mut ev);
+        let admitted = if mine == Some(Mine::Mailbox) { self.stores.admit_mailbox(id, h, &owners, &q, &mut ev) } else { self.stores.admit(id, h, &q, &mut ev) };
         if cloak && matches!(admitted, Admit::Stored) {
             self.cloaked.insert(id);
         }
@@ -2362,7 +2794,7 @@ impl Router {
         // (at most one duplicate send if the peer had it by another path)
         let in_summary = in_summary && !(self.p.m3_dprime && !h.acts_own() && h.eligible_at_ms > k.peer.summary_ms + self.p.mix_delay_max_ms);
         let tags: Vec<[u8; 8]> = h.bundle.tags()[..4].to_vec();
-        let mine = self.mine_held(id, &h.bundle);
+        let mine = self.mine_held(id, h);
         let (period, pi) = k.peer.interest.as_ref().map(|(p, f)| (*p, Some(f))).unwrap_or((0, None));
         let peer_i = |ts: &[[u8; 8]]| -> bool {
             let Some(f) = pi else { return false };
@@ -2370,6 +2802,9 @@ impl Router {
             ts.iter().any(|t| f.contains(&positions_with(&salt, t)))
         };
         let for_peer = mine.is_none() && peer_i(&tags) && !from_here;
+        // M5a §5.3 rule 1 (Q5): an own bundle the peer takes only in a mailbox-tag slot (slots
+        // 1–3), not in the recipient's tag (slot 0): the peer is a mailbox of the recipient
+        let dm = for_peer && h.from == From::Own && !peer_i(&tags[..1]);
         // M4 §15.15: for a bundle addressed to the peer (case D), (d') asks only whether the bundle
         // was still in its mix delay when the summary arrived (its eligible time is later), as (d)
         // does for own bundles: this router could not have sent it before that summary. The bound
@@ -2412,6 +2847,11 @@ impl Router {
         {
             return Err(false);
         }
+        if for_peer && dm {
+            // M5a §5.3 rule 2: not in contact step 4 (it goes in the plan's carried half); and a
+            // bundle without postage goes only to its contact's device (slot 0)
+            return if d_only || direct.is_some() { Err(false) } else { Ok(Case::Dm) };
+        }
         if for_peer {
             return Ok(Case::D);
         }
@@ -2424,19 +2864,8 @@ impl Router {
             return Err(false);
         }
         // D' (C2)
-        if let StoreKind::Mailbox(o) = h.store {
-            let slot0 = h.bundle.tags()[0];
-            if let Some(&(oo, dev)) = self.duty_dev.get(&slot0) {
-                if oo == o && let Some(cur) = self.duty_cur.get(&(o, dev)) && peer_i(&[*cur]) {
-                    return Ok(Case::Dp);
-                }
-            } else if self.duty_acct.get(&slot0) == Some(&o) {
-                for ((oo, dev), cur) in self.duty_cur.range((o, 0)..(o + 1, 0)) {
-                    if *oo == o && !h.handed.contains(dev) && peer_i(&[*cur]) {
-                        return Ok(Case::Dp);
-                    }
-                }
-            }
+        if matches!(h.store, StoreKind::Mailbox(_)) && self.dp_applies(id, h, k, link, peer_i) {
+            return Ok(Case::Dp);
         }
         // M4 (C2): a peer announcing no free store (paused, or full) takes no foreign copies:
         // only D and D′ (above) go to it
@@ -2574,6 +3003,7 @@ impl Router {
         let mut own: Vec<(SortKey, [u8; 16], Case)> = Vec::new();
         let mut oth = Vec::new();
         let mut held_back = BTreeSet::new();
+        let mut dm = Vec::new();
         for (id, h) in self.stores.kept_all() {
             let c = match self.decide_why(id, h, link, false) {
                 Ok(c) => c,
@@ -2583,6 +3013,11 @@ impl Router {
                 }
                 Err(false) => continue,
             };
+            // M5a §5.3 rule 2: placed among the carried bundles at the pull (`place_dm`)
+            if c == Case::Dm {
+                dm.push(*id);
+                continue;
+            }
             let o = h.acts_own();
             let key = (c.class(), order(h), u8::from(!o), -i16::from(h.postage_bits), h.bundle.expiry(), rng.next_u64());
             if o {
@@ -2606,7 +3041,29 @@ impl Router {
             k.planned_r = own.iter().filter(|x| x.2 == Case::R).map(|x| x.1).collect();
             k.own_q = own.into_iter().map(|(_, id, c)| (id, c)).collect();
             k.oth_q = oth.into_iter().map(|(_, id, c)| (id, c)).collect();
+            k.dm_wait = dm;
             k.next_own = true;
+        }
+    }
+
+    /// M5a §5.3 rule 2 (Q5): each waiting case-`Dm` bundle of `link` goes in the carried half
+    /// (`oth_q`) at a random place among the carried bundles of its class (D's), drawn from the
+    /// router's `Rng`: before any one of them or after the last. With none, it goes where its
+    /// class would be, before the first carried bundle of a later class.
+    fn place_dm(&mut self, link: LinkId, rng: &mut dyn CryptoRng) {
+        let Some(k) = self.links.get_mut(&link) else { return };
+        for id in std::mem::take(&mut k.dm_wait) {
+            let class = Case::Dm.class();
+            let same: Vec<usize> = k.oth_q.iter().enumerate().filter(|(_, (_, c))| c.class() == class).map(|(i, _)| i).collect();
+            let at = match same.last() {
+                Some(&last) => {
+                    let n = same.len() as u64 + 1;
+                    let r = (rng.next_u64() % n) as usize;
+                    same.get(r).copied().unwrap_or(last + 1)
+                }
+                None => k.oth_q.iter().position(|(_, c)| c.class() > class).unwrap_or(k.oth_q.len()),
+            };
+            k.oth_q.insert(at, (id, Case::Dm));
         }
     }
 
@@ -2616,7 +3073,11 @@ impl Router {
         if self.plan_needed.remove(&link) {
             self.build_plan(link, rng);
         }
+        self.place_dm(link, rng);
         let mut sent = 0;
+        // M5a §5.3 rule 3: case-`Dm` bundles set aside while the link is in its first
+        // `MBOX_HANDOVER_SKIP` bundles and others are queued, put back first when this pull ends
+        let mut held_dm: VecDeque<[u8; 16]> = VecDeque::new();
         // M4 §6.1: anchor holds that wait for the peer's tokens, with the queue each came from
         // (0: contact step 4, 1: own, 2: others), put back in order when this pull ends
         let mut wait: Vec<(u8, [u8; 16], Case)> = Vec::new();
@@ -2654,13 +3115,25 @@ impl Router {
             // contact step 4, then the plan with own/others alternation
             let next = {
                 let Some(k) = self.links.get_mut(&link) else { return };
-                if let Some(id) = k.d_queue.pop_front() {
+                // M5a §5.3 rule 3: never among the first bundles of a busy link, and at once
+                // when nothing else is queued (no waiting is added)
+                let early = k.bundles_sent < MBOX_HANDOVER_SKIP;
+                let others = !k.d_queue.is_empty() || !k.own_q.is_empty() || k.oth_q.iter().any(|(_, c)| *c != Case::Dm);
+                if !held_dm.is_empty() && (!early || !others) {
+                    held_dm.pop_front().map(|id| (id, false, 2, Case::Dm))
+                } else if let Some(id) = k.d_queue.pop_front() {
                     Some((id, true, 0, Case::D))
                 } else {
                     let pick_own = k.next_own && !k.own_q.is_empty() || k.oth_q.is_empty();
                     let item = if pick_own { k.own_q.pop_front() } else { k.oth_q.pop_front() };
-                    if item.is_some() {
-                        k.next_own = !pick_own;
+                    match item {
+                        Some((id, Case::Dm)) if early && (!k.d_queue.is_empty() || !k.own_q.is_empty() || k.oth_q.iter().any(|(_, c)| *c != Case::Dm)) => {
+                            // set aside; the carried turn is not used up
+                            held_dm.push_back(id);
+                            continue;
+                        }
+                        Some(_) => k.next_own = !pick_own,
+                        None => {}
                     }
                     item.map(|(id, c)| (id, false, if pick_own { 1 } else { 2 }, c))
                 }
@@ -2689,6 +3162,9 @@ impl Router {
                 }
             }
             if let Some(b) = self.send_bundle(link, &id, d_only, now_ms, out) {
+                if let Some(k) = self.links.get_mut(&link) {
+                    k.bundles_sent = k.bundles_sent.saturating_add(1);
+                }
                 match half.take() {
                     Some(a) => sent += push_bundles(out, link, frame, a, Some(b)),
                     None if frame == FrameSize::M => half = Some(b),
@@ -2707,6 +3183,9 @@ impl Router {
             push_bundles(out, link, frame, a, None);
         }
         if let Some(k) = self.links.get_mut(&link) {
+            for id in held_dm.into_iter().rev() {
+                k.oth_q.push_front((id, Case::Dm));
+            }
             for (q, id, c) in wait.into_iter().rev() {
                 match q {
                     0 => k.d_queue.push_front(id),
@@ -2723,15 +3202,22 @@ impl Router {
         let _ = now_ms;
         let h = self.stores.kept(id)?;
         let case = self.decide(id, h, link, d_only)?;
-        if !matches!(case, Case::D | Case::Dp) {
+        if !matches!(case, Case::D | Case::Dm | Case::Dp) {
             self.first_given(id);
         }
         let h = self.stores.kept(id)?;
+        // a non-acked bundle: record the owner device it went to, if the link proves which that is
+        let account = case == Case::Dp && self.for_account(&h.bundle.tags()[0]);
+        let handed = if account { self.proven_owner(link, id) } else { None };
         let cloaked_copy = (self.cloaked.contains(id) && self.private_links.contains(&link)).then(|| h.clone());
         let focus = if case == Case::F { self.focus_info(h, link) } else { None };
         let anchored_hold = matches!(h.store, StoreKind::Anchor(_) | StoreKind::Reserved(_));
         if let Some(k) = self.links.get_mut(&link) {
             k.sent_since.insert(*id, self.now_ms);
+            if account {
+                let o = k.dp_offers.entry(*id).or_default();
+                *o = DpOffer { sent: o.sent.saturating_add(1), refused: false };
+            }
             if anchored_hold {
                 k.anchor_sent.insert(*id);
             }
@@ -2740,7 +3226,7 @@ impl Router {
         let mut b = h.bundle.clone();
         let copies = h.copies;
         let give = match case {
-            Case::D | Case::Dp | Case::G | Case::F => 1,
+            Case::D | Case::Dm | Case::Dp | Case::G | Case::F => 1,
             Case::L => copies,
             Case::R => copies / 2,
         };
@@ -2769,7 +3255,7 @@ impl Router {
         if let Some(h) = self.stores.held.get_mut(id) {
             h.unsent = false;
             match case {
-                Case::D => {
+                Case::D | Case::Dm => {
                     if anchored {
                         // stays
                     } else if h.copies > 1 {
@@ -2778,20 +3264,7 @@ impl Router {
                         delete = true;
                     }
                 }
-                Case::Dp => {
-                    let slot0 = h.bundle.tags()[0];
-                    if !self.duty_dev.contains_key(&slot0) {
-                        // a non-acked bundle: record the owner device it went to
-                        if let StoreKind::Mailbox(o) = h.store {
-                            for ((oo, dev), _cur) in self.duty_cur.range((o, 0)..(o + 1, 0)) {
-                                if *oo == o && !h.handed.contains(dev) {
-                                    h.handed.insert(*dev);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+                Case::Dp => h.handed.extend(handed),
                 Case::L | Case::F if stays => {}
                 Case::L | Case::F => delete = true,
                 Case::G => {
@@ -2885,35 +3358,30 @@ impl Router {
                 continue;
             }
             match h.store {
-                StoreKind::Mailbox(o) => {
-                    let slot0 = h.bundle.tags()[0];
-                    if let Some(&(oo, dev)) = self.duty_dev.get(&slot0) {
-                        if oo == o && let Some(cur) = self.duty_cur.get(&(o, dev)) {
-                            for t in lookup(cur, &id) {
-                                out.push((t, b.clone()));
-                            }
+                StoreKind::Mailbox(_) => {
+                    // the lookup is exact (the simulator's registry), so each target is the device;
+                    // but not when two owners have the same tag key: one of them copied it
+                    let tag0 = h.bundle.tags()[0];
+                    let record = self.for_account(&tag0) && self.duty_acct.get(&tag0).is_some_and(|o| o.len() == 1);
+                    // two owners with the same keys have the same current tags: one hand-over each
+                    let mut done = BTreeSet::new();
+                    let to: Vec<(OwnerDevice, Vec<[u8; 8]>)> = self.duty_targets(&id, h).into_iter().map(|(d, cur)| (d, cur.to_vec())).collect();
+                    for (d, cur) in to {
+                        // and a device is online under one of its tags
+                        let Some(targets) = cur.iter().filter(|t| done.insert(**t)).map(|t| lookup(t, &id)).find(|x| !x.is_empty()) else { continue };
+                        if record
+                            && !targets.is_empty()
+                            && let Some(hh) = self.stores.held.get_mut(&id)
+                        {
+                            hh.handed.insert(d);
                         }
-                    } else if self.duty_acct.get(&slot0) == Some(&o) {
-                        let devs: Vec<(usize, [u8; 8])> = self.duty_cur.range((o, 0)..(o + 1, 0)).map(|((_, d), t)| (*d, *t)).collect();
-                        let handed = h.handed.clone();
-                        for (d, t) in devs {
-                            if handed.contains(&d) {
-                                continue;
-                            }
-                            let targets = lookup(&t, &id);
-                            if !targets.is_empty()
-                                && let Some(hh) = self.stores.held.get_mut(&id)
-                            {
-                                hh.handed.insert(d);
-                            }
-                            for tt in targets {
-                                out.push((tt, b.clone()));
-                            }
+                        for t in targets {
+                            out.push((t, b.clone()));
                         }
                     }
                 }
                 _ => {
-                    if self.mine_held(&id, &h.bundle).is_some() {
+                    if self.mine_held(&id, h).is_some() {
                         continue;
                     }
                     let tags = h.bundle.tags();
@@ -3014,6 +3482,15 @@ fn place_own(k: &mut Link, id: [u8; 16], c: Case, held: &BTreeMap<[u8; 16], Held
 fn order(h: &Held) -> u8 {
     let reserved = matches!(h.store, StoreKind::Reserved(_));
     h.bundle.priority() + if reserved { hp_wire::consts::BUNDLE_PRIORITY_MAX + 1 } else { 0 }
+}
+
+/// M5a §5.3 rule 5 (Q5): the expiry of a bundle that carries mailbox tags, `expiry_ms` (its
+/// making time plus its lifetime) less a jitter drawn uniformly from 0 to `MBOX_EXPIRY_JITTER`;
+/// the bundle's minute is then `expiry / 60 000` as for any bundle. A fresh bundle's expiry does
+/// not show its making time to the minute; nothing waits for it.
+pub fn mailbox_expiry_ms(expiry_ms: u64, rng: &mut dyn CryptoRng) -> u64 {
+    let j = MBOX_EXPIRY_JITTER.as_millis() as u64;
+    expiry_ms.saturating_sub(rng.next_u64() % (j + 1))
 }
 
 pub fn commit_of(secret: &[u8; 16]) -> [u8; 8] {

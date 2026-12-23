@@ -8,6 +8,7 @@ use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
 use hp_route::{commit_of, Case, Input, MailboxDuty, Output, PersistChange, RouteEvent, RouteParams, Router, Served, TagSource};
 use hp_route::store::ITEM_SIZE;
 use hp_route::filter::{bloom_build, bloom_test, link_salt};
+use hp_wire::consts::MAILBOX_QUOTA_PER_OWNER;
 use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload, SymbolPayload};
 
 const T0: u64 = 1_764_000_000_000;
@@ -250,7 +251,7 @@ fn own_and_relay_alternate_starting_with_own() {
 fn mailbox_hands_per_device_bundles_only_to_the_addressed_device() {
     let mut rng = TestRng::seeded(6);
     // owner account 5 with devices 5 and 6 (same tag_key 5); mailbox node 7 serves it
-    let duty = MailboxDuty { owner_tag_key: key(5), mbox_key: SecretBytes::from_array([55; 32]), owner_devices: vec![[5; 16], [6; 16]] };
+    let duty = MailboxDuty { owner: [5; 32], quota: MAILBOX_QUOTA_PER_OWNER, owner_tag_key: key(5), prev_tag_keys: vec![], mbox_key: SecretBytes::from_array([55; 32]), owner_devices: vec![[5; 16], [6; 16]], serving: true };
     let mut mbox = node(7, vec![duty]);
     let mbox_tag = tag(&SecretBytes::from_array([55; 32]), TagKind::Mailbox, T0 / 86_400_000);
     let to5 = tag(&key(5), TagKind::Device(&[5; 16]), T0 / 86_400_000);
@@ -274,7 +275,7 @@ fn mailbox_hands_per_device_bundles_only_to_the_addressed_device() {
 #[test]
 fn interest_filter_size() {
     let mut rng = TestRng::seeded(7);
-    let duties: Vec<MailboxDuty> = (0..10u8).map(|i| MailboxDuty { owner_tag_key: key(100 + i), mbox_key: key(200 + i), owner_devices: vec![[100 + i; 16]] }).collect();
+    let duties: Vec<MailboxDuty> = (0..10u8).map(|i| MailboxDuty { owner: [100 + i; 32], quota: MAILBOX_QUOTA_PER_OWNER, owner_tag_key: key(100 + i), prev_tag_keys: vec![], mbox_key: key(200 + i), owner_devices: vec![[100 + i; 16]], serving: true }).collect();
     let r = {
         let mut r = Router::new(params(), T0);
         r.step(Input::SetSources { own: TagSource { tag_key: key(1), device_id: [1; 16] }, duties }, T0, &mut rng);
@@ -1193,14 +1194,20 @@ fn an_unstamped_bundle_goes_only_by_case_d_on_its_bound_link() {
 /// M5a (orch, issue #1, 7808489675): a content chunk goes to the account tag, which every
 /// device of the account listens on. Sent without postage, it goes on each bound link of the
 /// account's devices (one `OwnDirect` per link), by D on each, and on no other link.
+/// Merged with 6d: B and D are two devices of one account and the chunk's slot 0 is its account
+/// tag, as the engine builds it; slots 1 to 3 are mailbox tags there (M5a §5.3), so a second
+/// device's tag in slot 1 would make it a mailbox's bundle (rule 2: none without postage).
 #[test]
 fn an_unstamped_bundle_given_two_bound_links_goes_on_both_and_no_other() {
     let mut rng = TestRng::seeded(44);
-    let (mut a, mut b, mut d) = (node(1, vec![]), node(2, vec![]), node(3, vec![]));
+    let (mut a, mut b) = (node(1, vec![]), node(2, vec![]));
+    let mut d = Router::new(params(), T0);
+    d.step(Input::SetSources { own: TagSource { tag_key: key(2), device_id: [3; 16] }, duties: vec![] }, T0, &mut TestRng::seeded(3));
+    let acct = tag(&key(2), TagKind::Account, T0 / 86_400_000);
     let mut c = node(4, vec![]);
-    c.step(Input::SetServedTags(served(&[dev_tag(2, T0), dev_tag(3, T0)])), T0, &mut rng);
+    c.step(Input::SetServedTags(served(&[acct])), T0, &mut rng);
     // one bundle that both B (link 1) and D (link 2) take as their own
-    let x = unstamp(bundle([dev_tag(2, T0), dev_tag(3, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 44, 8, 2, T0));
+    let x = unstamp(bundle([acct, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 44, 8, 2, T0));
     let id = *x.bundle_id();
     a.step(Input::SetBoundLinks(vec![1, 2]), T0, &mut rng);
     a.step(Input::OwnDirect { bundle: x.clone(), ack_secret: None, link: 1 }, T0, &mut rng);
@@ -2237,7 +2244,7 @@ fn only_a_relay_copy_is_held_72_h() {
     anchor.step(Input::SetServedTags(served(&[t])), at, &mut rng);
     anchor.step(Input::OracleBundle { bundle: x.clone() }, at, &mut rng);
     assert_eq!(hold_h(&anchor, &id), Some(30 * 24), "an anchor's hold");
-    let mut mb = node(4, vec![MailboxDuty { owner_tag_key: key(9), mbox_key: key(0x70), owner_devices: vec![[9; 16]] }]);
+    let mut mb = node(4, vec![MailboxDuty { owner: [9; 32], quota: 1 << 20, owner_tag_key: key(9), prev_tag_keys: vec![], mbox_key: key(0x70), owner_devices: vec![[9; 16]], serving: true }]);
     let mt = tag(&key(0x70), TagKind::Mailbox, T0 / 86_400_000);
     let y = long_bundle(mt, 2, 30, T0);
     mb.step(Input::OracleBundle { bundle: y.clone() }, at, &mut rng);

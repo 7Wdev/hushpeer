@@ -22,7 +22,7 @@ use hp_session::store::{self as sstore, OutRow};
 use hp_session::{Device, Event as SEv, Known, NoTrace, SessionError};
 use hp_store::sql::{params, OptionalExtension};
 use hp_store::{BucketKind, OwnRow, RelayOp, Store};
-use hp_wire::consts::{ENVELOPE_LEN, FRAME_M_PLAIN, LINK_IDLE_TIMEOUT, LINK_KEEPALIVE, POSTAGE_BITS_MSG, RECEIPT_BATCH, TYPING_RESEND, TYPING_TIMEOUT};
+use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, ENVELOPE_LEN, FRAME_M_PLAIN, LINK_IDLE_TIMEOUT, LINK_KEEPALIVE, POSTAGE_BITS_MSG, RECEIPT_BATCH, TYPING_RESEND, TYPING_TIMEOUT};
 use hp_wire::session::{ctype, ContentObject, Envelope, SetupMode};
 use hp_wire::{AddressKeySet, Bundle, Frame, FrameSize, Invite, InviteKind, RequestBody};
 use rand_core::CryptoRng;
@@ -116,6 +116,10 @@ pub enum CrashAt {
     BeforeRelayCommit(u32),
     /// On the n-th `BundlesBuilt` input, before it is applied (rows stay with no bundle).
     BeforeBuilt(u32),
+    /// M5a step 6d: before the n-th main commit whose step sends an own address key set: the
+    /// transaction that made the set (a rotation's, a revocation's, a mailbox update's) is durable,
+    /// the rows of its sends are not.
+    BeforeSetCommit(u32),
 }
 
 impl Config {
@@ -293,8 +297,12 @@ struct Contact {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code, reason = "returned by the 6d/6e seam"))]
 enum MailboxSendError {
-    /// The mailbox driver is not built yet (M5a 6d).
-    NotYet,
+    /// Not one of this account's active mailboxes (`account::current_mailboxes`), or a content
+    /// type other than `MAILBOX_BACKUP` and `MAILBOX_BACKUP_RETAG`.
+    NotAllowed,
+    /// The session layer refused it (a payload its parser refuses) or had no device of the
+    /// mailbox to send to; nothing was stored or sent.
+    NotSent,
 }
 
 /// A loaded account.
@@ -369,6 +377,12 @@ struct Live {
     /// they are not queued a second time.
     queued_spk: Option<u32>,
     queued_aks: Option<u64>,
+    /// 6d: the set version whose `MailboxAsk`s are in `out` (`rotation_unsent.mailbox_asks`), as
+    /// the two above.
+    queued_asks: Option<i64>,
+    /// 6d: sync ops of an own set wait for an own manifest not yet published (`own_set_ops`):
+    /// tried again at each tick.
+    set_ops_wait: bool,
     /// The own manifest version whose publish is in `out` or `manifest_rows` (M5a §2.6): the
     /// commit that writes those rows clears its `manifest_publish_pending` mark, and until then it
     /// is not queued a second time.
@@ -502,6 +516,11 @@ struct Live {
     /// link only. A link that goes down first takes its frames with it: they never become outbox
     /// rows, so no carrier or mailbox ever gets them.
     sync_frames: Vec<(u64, Vec<u8>)>,
+    /// M5a §5 (step 6d): the mailbox duty driver.
+    duty: crate::duty::Driver,
+    /// Contacts seen this iteration (a device answered, or a link bound to one): (account, met on
+    /// a LAN link, over an internet link). Recorded after the commit (`Driver::seen`).
+    sightings: Vec<([u8; 32], bool, bool)>,
     /// M3 §6.7: how many `Flow` frames that no session opens each link may still bring.
     flow_limit: crate::flow::FlowLimit,
 }
@@ -680,6 +699,14 @@ fn direct_row_due(links: &[u64], at: u64, bound: &BTreeMap<u64, DevKey>, lost_bo
     now >= at + STAMP_LATER_MS || links.iter().any(|l| !bound.contains_key(l) && !waiting(l))
 }
 
+/// An outbox row's expiry from its `expiry_ms` column (0: the usual lifetime from its
+/// `created_ms`, the commit's time), and whether the row is of the usual lifetime (M5a §5.3: a
+/// bundle to an account then carries mailbox tags).
+pub(crate) fn row_expiry(expiry_ms: i64, created_ms: u64) -> (u64, bool) {
+    let expiry = if expiry_ms > 0 { expiry_ms as u64 } else { created_ms + outbound::LIFETIME_MS };
+    (expiry, expiry >= created_ms.saturating_add(outbound::LIFETIME_MS))
+}
+
 /// M4 §15.15: how long the direct rows of a bound link that went down wait for a replacement link
 /// to the same device to be bound (crossing dials retire the older of two links 5 s after the
 /// newer came up, `hp-link` `ROTATE_OVERLAP`) before they are stamped instead.
@@ -717,6 +744,9 @@ enum IdOp {
     Control([u8; 32], u8, zeroize::Zeroizing<Vec<u8>>, Option<[u8; 16]>),
     /// M4 §6.3: a first request built off the engine thread (`EngineInput::FirstRequestBuilt`).
     RequestBuilt([u8; 32], u64, Option<Vec<u8>>),
+    /// M5a §5 (step 6d): a mailbox object (ask, answer, release) from a contact, its send time and
+    /// payload; wiped on drop (an ask carries a mailbox key).
+    Mailbox([u8; 32], u8, u64, zeroize::Zeroizing<Vec<u8>>),
 }
 
 pub(crate) struct Engine {
@@ -739,7 +769,7 @@ pub(crate) struct Engine {
     foreground: bool,
     live: Option<Live>,
     /// Crash-point counters (main commits, relay commits, BundlesBuilt) and the stop flag.
-    crash_n: [u32; 3],
+    crash_n: [u32; 4],
     crashed: bool,
     /// Engine time spent in iterations, µs (benchmarks).
     busy_us: u64,
@@ -855,11 +885,11 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 3], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default() }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 4], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default() }
     }
 
-    /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt) and
-    /// says whether the test asked to die here. Always false without `crash-points`.
+    /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt, 3 before
+    /// the main commit of an own set's sends) and says whether the test asked to die here. Always false without `crash-points`.
     fn crash_here(&mut self, kind: usize) -> bool {
         self.crash_n[kind] += 1;
         #[cfg(feature = "crash-points")]
@@ -869,6 +899,7 @@ impl Engine {
                 Some(CrashAt::MainCommit(k)) => kind == 0 && n == k,
                 Some(CrashAt::BeforeRelayCommit(k)) => kind == 1 && n == k,
                 Some(CrashAt::BeforeBuilt(k)) => kind == 2 && n == k,
+                Some(CrashAt::BeforeSetCommit(k)) => kind == 3 && n == k,
                 None => false,
             };
             if hit {
@@ -1028,12 +1059,16 @@ impl Engine {
             router.step(row, now, &mut *self.plat.rng);
         }
         for (owner, _, blob) in mailbox {
-            let o = <[u8; 8]>::try_from(owner.as_slice()).ok().map(|b| u64::from_be_bytes(b) as usize);
-            router.step(RIn::Restore { blob, mailbox: o }, now, &mut *self.plat.rng);
+            // M5a §5.4: a mailbox bucket's owner is the served account's id
+            let Ok(o) = <[u8; 32]>::try_from(owner.as_slice()) else { continue };
+            router.step(RIn::Restore { blob, mailbox: Some(o) }, now, &mut *self.plat.rng);
         }
         if restored > 0 {
             trace(format_args!("{restored} bundles restored"));
         }
+        // M5a §5.4: the duties after the restore (their buckets' bundles stay; the quotas trim them)
+        router.step(RIn::SetDuties(crate::duty::router_duties(&store)), now, &mut *self.plat.rng);
+        let duty = crate::duty::Driver::new(&store, if self.cfg.mobile { hp_wire::consts::MAILBOX_TOTAL_CAP_PHONE } else { hp_wire::consts::MAILBOX_TOTAL_CAP_DESKTOP });
         let read_receipts = setting_bool(&store, "read_receipts", true);
         let link_previews = setting_bool(&store, "link_previews", true);
         let relay_hint = load_relay_hint(&store);
@@ -1056,6 +1091,8 @@ impl Engine {
             rotation_checked_ms: 0,
             queued_spk: None,
             queued_aks: None,
+            queued_asks: None,
+            set_ops_wait: false,
             queued_manifest: None,
             link_setup,
             queued_link_setup: false,
@@ -1138,6 +1175,8 @@ impl Engine {
             offers_sent: Vec::new(),
             gaps_out: Vec::new(),
             sync_frames: Vec::new(),
+            duty,
+            sightings: Vec::new(),
             flow_limit: Default::default(),
         });
         self.refresh_contacts();
@@ -1378,12 +1417,19 @@ impl Engine {
     /// Router extra tags (M3 §5.6): own open invites' invite tags; joiners' LAN bundle and reply tags;
     /// M4 §6.4: the device and account tags of previous own address key sets still in their
     /// listening period (`AKS_OLD_LISTEN`), for contacts that have not yet switched.
+    /// M5a §5.2: and the held own mailbox keys, apart from them: only to recognise what a mailbox
+    /// hands over under them, never advertised.
     fn refresh_extra_tags(&mut self) {
         let Some(live) = self.live.as_mut() else { return };
         let mut tags = Vec::new();
         let now_ms = self.plat.clock.now_ms();
         live.extra_epoch = outbound::epoch_of(now_ms);
         tags.extend(live.old_own_tags(now_ms));
+        if let Ok(held) = account::held_mailbox_keys(&live.store, live.extra_epoch) {
+            let keys = held.recognise.iter().map(|k| SecretBytes::from_array(*k.expose_secret())).collect();
+            let outs = live.router.step(RIn::SetHeldMailboxKeys(keys), now_ms, &mut *self.plat.rng);
+            live.handle_router(outs, now_ms, &mut *self.plat.rng);
+        }
         if let Ok(inv) = account::open_invites(&live.store) {
             for (_, t, _, _) in inv {
                 tags.push(t);
@@ -1526,7 +1572,7 @@ impl Engine {
                     && let Some(live) = self.live.as_mut()
                 {
                     // M4 §6.6: a restored account's backup, else an invite bundle
-                    if let Some(n) = live.try_restore(&s.0, now) {
+                    if let Some(n) = live.try_restore(&s.0, now, &mut *self.plat.rng) {
                         let _ = self.ev.send(Event::BackupRestored { blocked: n as u32 });
                     } else {
                         live.identity.push(IdOp::Bundle(s.0.clone()));
@@ -1739,6 +1785,9 @@ impl Engine {
                 live.aks_after_revoke = false;
                 rotated |= live.rotate_keys(now, &mut *self.plat.rng);
             }
+            if live.set_ops_wait {
+                live.own_set_ops(now, &mut *self.plat.rng);
+            }
             // M4 §15.21: first messages still queued go as soon as they can
             live.flush_join_queues(now, &mut *self.plat.rng);
             if now >= live.rotation_checked_ms.saturating_add(ROTATION_CHECK_MS) {
@@ -1747,6 +1796,15 @@ impl Engine {
                 // commit point or a revocation and the commit of its sends) goes first, at the
                 // first tick after start: the address key set and prekey records sent below name it
                 live.publish_manifest(now, &mut *self.plat.rng);
+                // M5a §5 (step 6d): the mailbox duties' timers, the choice and the mailbox update,
+                // before the rotation so that an updated set goes out with this check. Not while
+                // an own manifest waits for its commit (a revocation's set is held, or the start
+                // after one): a failed commit would drop the asks and releases for good, and an op
+                // of a new set would leave before the manifest. They run at a later check
+                if !live.aks_held && !manifest_waits(&live.store, &live.account.account_id) {
+                    let power = &self.plat.power;
+                    live.duty_tick(|| power.free_disk_bytes(), now, &mut *self.plat.rng);
+                }
                 rotated |= live.rotate_keys(now, &mut *self.plat.rng);
                 // M5a §4.5 rule A: the offers of ids that are due, and the windows that ended
                 live.forward_offers(now, &mut *self.plat.rng);
@@ -1801,7 +1859,7 @@ impl Engine {
         {
             live.last_net_tags_ms = now;
             live.net_tags_now = false;
-            let mine = live.router.listen_tags();
+            let mine = anchor_tags(&live.router);
             if mine != live.net_tags {
                 live.net_tags = mine.clone();
                 n.send(hp_net::node::NetCmd::SetMyTags(hp_net::tagdir::Tags(mine)));
@@ -2101,7 +2159,7 @@ impl Engine {
                 let join = live.joins_under_way();
                 // M5a §4.2: the own other devices block it too, by the op made in the block's own
                 // transaction (Stand-in's review of 6b, point 3)
-                if let Err(e) = hp_identity::syncstore::block_with_op(&mut live.store, live.repair.key(), &live.account, &peer, BLOCK_SOURCE_CONTACT, now) {
+                if let Err(e) = hp_identity::syncstore::block_with_op(&mut live.store, live.repair.key(), &live.account, &peer, BLOCK_SOURCE_CONTACT, now, rng) {
                     return err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}"));
                 }
                 live.dev.block(peer);
@@ -2109,6 +2167,9 @@ impl Engine {
                 live.dev.link_devices.retain(|(a, _)| *a != peer);
                 live.backup_dirty = true;
                 live.contacts.remove(&peer);
+                // M5a §5.6 (test M5): a blocked owner's duty and bucket go from the router too
+                let outs = live.router.step(RIn::DropDuty(peer), now, rng);
+                live.handle_router(outs, now, rng);
                 live.rotate_keys(now, rng);
                 // also when the keys do not rotate now (batched): the account leaves `known`, which
                 // is rebuilt from the store, before it can be unblocked, and its join's reply tag
@@ -2154,7 +2215,7 @@ impl Engine {
                 };
                 // M5a §4.3: the Unblock names the Block stored here (with none, none goes), made
                 // in the unblock's own transaction (Stand-in's review of 6b, point 3)
-                if let Err(e) = hp_identity::syncstore::unblock_with_op(&mut live.store, live.repair.key(), &live.account, &peer, now) {
+                if let Err(e) = hp_identity::syncstore::unblock_with_op(&mut live.store, live.repair.key(), &live.account, &peer, now, rng) {
                     return err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}"));
                 }
                 // the keys were rotated: talking again needs a new invite (HLD §5.6)
@@ -2425,6 +2486,9 @@ impl Engine {
             self.store_and_flush(now);
             return;
         }
+        if self.live.as_ref().is_some_and(|l| l.queued_aks.is_some()) && self.crash_here(3) {
+            return;
+        }
         let Some(live) = self.live.as_mut() else { return };
         // a new device's session set-ups first (none for a device forgotten since)
         let mut out = std::mem::take(&mut live.link_rows);
@@ -2451,6 +2515,7 @@ impl Engine {
         let purged = std::mem::take(&mut live.purged);
         let carried = std::mem::take(&mut live.carried);
         let (sent_spk, sent_aks) = (live.queued_spk.take(), live.queued_aks.take());
+        let sent_asks = account::SetOwed { mailbox_asks: live.queued_asks.take(), ..Default::default() };
         let sent_link_setup = std::mem::take(&mut live.queued_link_setup);
         let sync_sent = live.repair.take_sent();
         let fwd_sent = std::mem::take(&mut live.fwd_sent);
@@ -2546,6 +2611,7 @@ impl Engine {
             fx.extend(view::expire(tx, now)?);
             // the rotated keys' notices are in the outbox now: the upkeep stops sending them
             account::clear_unsent(tx, sent_spk, sent_aks)?;
+            account::clear_owed(tx, &sent_asks)?;
             // so is the publish of a new own manifest
             account::clear_published(tx, sent_manifest)?;
             // and a new device's session set-ups
@@ -2690,6 +2756,8 @@ impl Engine {
         }
         // M5a §4.4: the own devices' `SYNC`s heard, the waiting ops, the digests
         refresh |= live.repair_step(now, &mut *self.plat.rng, &self.ev);
+        // M5a §5.3: the contacts seen in this iteration (their presence rings, the served owners)
+        live.record_sightings(self.plat.power.snapshot().metered, now, &mut *self.plat.rng);
         if refresh {
             self.refresh_contacts();
             self.refresh_extra_tags();
@@ -2830,13 +2898,29 @@ impl Engine {
                 continue;
             }
             let Ok(env) = <[u8; ENVELOPE_LEN]>::try_from(env.as_slice()) else { continue };
+            let to_acc_id = to_acc.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok());
+            let addressed = tag0.is_none();
             let tag0 = match tag0.and_then(|t| <[u8; 8]>::try_from(t.as_slice()).ok()) {
                 Some(t) => Some(t),
                 None => to_acc.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok()).and_then(|a| live.address(&a, to_dev.as_deref().and_then(|d| <[u8; 16]>::try_from(d).ok()), now)),
             };
             let Some(tag0) = tag0 else { continue };
             let ack = ack.and_then(|s| live.store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &s).ok()).and_then(|v| <[u8; 16]>::try_from(v.expose_secret()).ok());
-            let expiry = if expiry > 0 { expiry as u64 } else { created as u64 + outbound::LIFETIME_MS };
+            // M5a §5.3 (HLD §8.4): a bundle to an account, of the usual lifetime, carries up to 3
+            // of its mailbox tags in slots 1 to 3 and the mailbox lifetime, less the expiry jitter
+            // (rule 5). A row of a shorter lifetime, or addressed to a stored tag, carries none;
+            // nor does any row carry a tag of a mailbox key that this account serves.
+            let created_ms = created.max(0) as u64;
+            let (expiry, usual) = row_expiry(expiry, created_ms);
+            let mbox = match to_acc_id {
+                Some(a) if addressed && usual => account::current_aks(&live.store, &a)
+                    .ok()
+                    .flatten()
+                    .map(|set| crate::duty::mailbox_tags(&crate::duty::not_served(&live.store, set.mbox_keys), now, &mut *self.plat.rng))
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let expiry = if mbox.is_empty() { expiry } else { hp_route::mailbox_expiry_ms(created_ms.saturating_add(BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64), &mut *self.plat.rng) };
             // M4 §15.15: to a contact with a bound link, without postage, on that link only (the
             // link bindings themselves are always stamped)
             let stamp = live.must_stamp.remove(&h16(&env));
@@ -2872,7 +2956,7 @@ impl Engine {
                 (None, _) => Vec::new(),
             };
             live.building.insert(row);
-            jobs.push((row, env, tag0, ack, expiry, direct, keys));
+            jobs.push((row, env, tag0, mbox, ack, expiry, direct, keys));
         }
         // a request's fragments are in `jobs` once the step that queued them has committed: until
         // then its own postage counts as still being minted
@@ -2892,7 +2976,7 @@ impl Engine {
         // the bundles that could not wait came only with their stamp, 20 s on (25-29 s first
         // contacts). The cost is the binding's one mint before the identity goes. Only the order
         // changes: every bundle is checked, and stamped or not, as before.
-        jobs.sort_by_key(|j| (!bindings.contains(&j.0), j.5.is_empty()));
+        jobs.sort_by_key(|j| (!bindings.contains(&j.0), j.6.is_empty()));
         // postage is CPU-bound (about 0.3 s per bundle on one core at 22 bits, and random: a
         // geometric number of tries). M4 latency pass (stand-in 2026-12-03; provisional for orch):
         // the burst is minted in outbox order with every core on one bundle at a time, each bundle
@@ -2913,7 +2997,7 @@ impl Engine {
             // fragments are one such burst. Each nonce is still `postage_mint`'s, checked with the
             // `blake3` crate; nothing is minted before the outbox row exists; the burst's helper
             // stream ends when the burst is dropped at the end of this task.
-            let mut jobs: Vec<_> = jobs.into_iter().map(|(row, env, tag0, ack, expiry, direct, keys)| (row, outbound::unstamped(&env, tag0, ack.as_ref(), expiry, &mut rng), direct, keys)).collect();
+            let mut jobs: Vec<_> = jobs.into_iter().map(|(row, env, tag0, mbox, ack, expiry, direct, keys)| (row, outbound::unstamped_with(&env, tag0, &mbox, ack.as_ref(), expiry, &mut rng), direct, keys)).collect();
             let bound_now = |keys: &[DevKey]| share.lock().map(|m| links_to_all(&m, keys)).unwrap_or_default();
             let mut burst = hp_crypto::PostageBurst::new(POSTAGE_BITS_MSG, threads).ok();
             for k in 0..jobs.len() {
@@ -3207,6 +3291,7 @@ struct KeySetUpkeep {
 /// `AKS_OLD_LISTEN` unable to reach the account.
 fn run_rotation(store: &mut Store, account: &Account, now: u64, rng: &mut dyn CryptoRng) -> KeySetUpkeep {
     let rotated = match account::rotation_tick(store, account, now, rng) {
+        // its `MailboxAsk`s are owed by its mark (`Live::after_own_set`)
         Ok(r) => r.map(|r| r.aks),
         Err(e) => {
             trace(format_args!("rotation: {e:?}"));
@@ -3301,7 +3386,7 @@ fn own_bundles(store: &mut Store) -> Result<(Vec<RestoredRow>, Vec<OwnUnseen>), 
 /// on that one too, so its router would keep the bundle as its own mail, and a bundle on it that
 /// comes from the account's own device would show a neighbour its author (issue #1, 7972878992,
 /// cause D; rulings 7972913017 and 7975901764).
-fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutRow>, Option<[u8; 8]>) {
+fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv]) -> (Vec<OutRow>, Option<[u8; 8]>) {
     let conv = conv_of(peer);
     let mut mid = None;
     let mut rows = Vec::new();
@@ -3331,7 +3416,11 @@ fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutR
                     message_id: if to_acc == *own { None } else { mid },
                     ack_secret: ack,
                     tag0: None,
-                    expiry_ms: now + outbound::LIFETIME_MS,
+                    // 0: the usual lifetime from the row's `created_ms` (`row_expiry`).
+                    // `now + LIFETIME_MS` here was earlier than `created_ms + LIFETIME_MS`
+                    // whenever the commit came a millisecond after the send, and the row then
+                    // counted as of a shorter lifetime: no mailbox tag (M5a step 8, M1, M2)
+                    expiry_ms: 0,
                 });
             }
             _ => {}
@@ -3360,6 +3449,13 @@ fn manifest_unpublished(store: &Store, own: &[u8; 32], version: Option<u64>) -> 
     mark == Some(v) && account::load_manifest(store, own).ok().flatten().is_some_and(|(m, _)| i64::try_from(m.version).ok() == Some(v))
 }
 
+/// Whether the current own manifest is still marked as not yet published: no commit has written
+/// its rows. Nothing of a set it goes before may leave by itself until then (M5a §3.2, R1).
+fn manifest_waits(store: &Store, own: &[u8; 32]) -> bool {
+    let mark: Option<i64> = store.conn().query_row("SELECT version FROM manifest_publish_pending WHERE id = 1", [], |r| r.get(0)).optional().ok().flatten();
+    manifest_unpublished(store, own, mark.and_then(|v| u64::try_from(v).ok()))
+}
+
 /// The own manifest that a link, a revocation or a restore stored with its
 /// `manifest_publish_pending` mark, while the mark names the current manifest (a stale mark is
 /// cleared, never sent): what `Live::publish_manifest` sends, at the first tick after every
@@ -3375,6 +3471,13 @@ fn run_publish(store: &mut Store, account: &Account) -> Option<Publish> {
     };
     let prekeys = hp_wire::manifest::Manifest::decode(&manifest).map(|m| own_prekeys(store, account, &m).into_iter().map(|(_, r)| r).collect()).unwrap_or_default();
     Some(Publish { version, manifest, prekeys, to: final_contacts(store) })
+}
+
+/// M5a §5 (step 6d): a mailbox ask, answer or release from a contact (never the own account: the
+/// own devices share the mailboxes by sync ops). The session layer took it only from a contact, in
+/// its own conversation.
+fn mailbox_op(own: &[u8; 32], account: &[u8; 32], ct: u8, sent_ms: u64, payload: &hp_session::ControlPayload) -> Option<IdOp> {
+    (account != own && matches!(ct, ctype::MAILBOX_ASK | ctype::MAILBOX_ANSWER | ctype::MAILBOX_RELEASE)).then(|| IdOp::Mailbox(*account, ct, sent_ms, zeroize::Zeroizing::new(payload.0.to_vec())))
 }
 
 /// The current prekey records of the devices that the own manifest `m` lists, this one's included.
@@ -3582,9 +3685,17 @@ fn known_from_manifest(store: &Store, acc: &[u8; 32]) -> Vec<Known> {
     v
 }
 
+/// M4 §6.1, M5a §5.4 (orch, §6.4): the tags the internet node registers at this device's
+/// anchors (`SetMyTags`). Only this device's own: registering the mailbox tags of an owner it
+/// serves would tell its anchor whose mailbox it is, and the anchor would announce `IH_tag` or
+/// `IH_held` for them (V10). Those tags are in the interest filter on links only.
+fn anchor_tags(router: &Router) -> Vec<[u8; 8]> {
+    router.own_listen_tags()
+}
+
 impl Live {
     /// Writes the router's relay-store changes in one relay transaction (M3 spec §5.2). Buckets:
-    /// `Carried` for relay copies, `Mailbox` with the owner index (u64 BE) for mailbox copies.
+    /// `Carried` for relay copies, `Mailbox` with the owner's account id for mailbox copies (M5a §5.4).
     fn router_has_changes(&self) -> bool {
         self.router.persist_pending() || self.own_ended.iter().any(|id| !self.in_outbox(id))
     }
@@ -3622,7 +3733,7 @@ impl Live {
         let item = 7 + 480 + hp_wire::consts::RELAY_ITEM_OVERHEAD;
         let relay = self.store.relay();
         let carried = relay.ensure_bucket(BucketKind::Carried, b"", (q.relay / 480 + 1) * item)?;
-        let mut buckets: HashMap<Option<usize>, i64> = HashMap::new();
+        let mut buckets: HashMap<Option<[u8; 32]>, i64> = HashMap::new();
         buckets.insert(None, carried);
         for c in changes {
             let m = match c {
@@ -3632,7 +3743,9 @@ impl Live {
             if let Some(o) = m
                 && !buckets.contains_key(&m)
             {
-                let b = relay.ensure_bucket(BucketKind::Mailbox, &(o as u64).to_be_bytes(), (q.mailbox_owner / 480 + 1) * item)?;
+                // M5a §5.4: the owner's bucket, under its account id, with the owner's quota
+                let quota = self.router.mailbox_quota(&o).unwrap_or(q.mailbox_owner);
+                let b = relay.ensure_bucket(BucketKind::Mailbox, &o, (quota / 480 + 1) * item)?;
                 buckets.insert(m, b);
             }
         }
@@ -3727,7 +3840,7 @@ impl Live {
         };
         self.hinted.insert((*peer, l));
         let first = self.out.len();
-        self.emit_rows(peer, evs, now);
+        self.emit_rows(peer, evs);
         let n = self.out.len() - first;
         for r in &self.out[first..] {
             self.must_stamp.insert(h16(&r.envelope));
@@ -3770,6 +3883,9 @@ impl Live {
                     self.node_of.insert(key, n);
                 }
                 changed.push(key);
+                // M5a §5.3 (V8): a LAN link bound to a contact device is a meeting
+                let internet = self.link_node.contains_key(&l);
+                self.sightings.push((peer, !internet, internet));
                 // §15.34: the internet node matches the link to this contact device at once
                 self.contact_bound.push((l, peer, dev));
                 trace(format_args!("link bound to a contact ({} the link)", if accepted { "it accepted" } else { "it dialed" }));
@@ -3782,8 +3898,7 @@ impl Live {
         }
         if !changed.is_empty() {
             self.share_bound();
-            let outs = self.router.step(RIn::SetBoundLinks(self.bound.keys().copied().collect()), now, rng);
-            self.handle_router(outs, now, rng);
+            self.router_bound(now, rng);
             let mut accs = BTreeSet::new();
             for key in changed {
                 self.repoint(&key, now, rng);
@@ -3853,8 +3968,7 @@ impl Live {
             }
         }
         self.share_bound();
-        let outs = self.router.step(RIn::SetBoundLinks(self.bound.keys().copied().collect()), now, rng);
-        self.handle_router(outs, now, rng);
+        self.router_bound(now, rng);
         trace(format_args!("{} contact devices are gone: their links are not bound any more", gone.len()));
     }
 
@@ -3925,6 +4039,16 @@ impl Live {
         }
     }
 
+    /// The router's copy of the bound links, as [`Self::share_bound`] for the internet node: which
+    /// device each one is to, for the mailbox hand-overs (M5a §5.4), and which take bundles without
+    /// postage. Both change together, also when a binding ends: a hand-over to a device that is no
+    /// contact's any more proves nothing.
+    fn router_bound(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        let mut outs = self.router.step(RIn::SetLinkDevices(self.bound.iter().map(|(l, (a, d))| (*l, *a, *d)).collect()), now, rng);
+        outs.extend(self.router.step(RIn::SetBoundLinks(self.bound.keys().copied().collect()), now, rng));
+        self.handle_router(outs, now, rng);
+    }
+
     /// M4 §15.15: the tier-5 hint. A relayed link to a contact device sets it for
     /// `RELAY_HINT_MS`; a direct one clears it. Returns whether the set of hinted devices changed.
     fn set_relay_hint(&mut self, key: ([u8; 32], [u8; 16]), relayed: bool, now: u64) -> bool {
@@ -3993,7 +4117,7 @@ impl Live {
         };
         self.waits.extend(crate::forward::waiting(&evs, &self.account.account_id, peer));
         self.id_missed.extend(crate::forward::identity_missed(&evs, ct, peer));
-        self.emit_rows(peer, evs, now)
+        self.emit_rows(peer, evs)
     }
 
     /// §4.1: something was read here at `now` with receipts off. Each own other device gets a mark
@@ -4040,7 +4164,7 @@ impl Live {
                             s.look = true;
                             continue;
                         };
-                        self.link_only(link, evs, now);
+                        self.link_only(link, evs);
                         s.ids.extend(ids);
                         s.at_ms = now;
                     }
@@ -4059,7 +4183,7 @@ impl Live {
 
     /// The session's events of a send to `peer`: its envelopes become outbox rows of this
     /// iteration, its message an arrival.
-    fn emit_rows(&mut self, peer: &[u8; 32], evs: Vec<SEv>, now: u64) -> Option<[u8; 8]> {
+    fn emit_rows(&mut self, peer: &[u8; 32], evs: Vec<SEv>) -> Option<[u8; 8]> {
         self.dirty = true;
         let conv = conv_of(peer);
         for e in &evs {
@@ -4068,7 +4192,7 @@ impl Live {
                 self.arrivals.push(Arrived { conv, id: *id, sender: self.account.account_id, graph_pos: pos, content: content.clone() });
             }
         }
-        let (rows, mid) = out_rows(peer, &self.account.account_id, &evs, now);
+        let (rows, mid) = out_rows(peer, &self.account.account_id, &evs);
         self.out.extend(rows);
         mid
     }
@@ -4190,6 +4314,9 @@ impl Live {
                     let Ok(obj) = ContentObject::decode(&content) else { continue };
                     let sender = self.dev.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|n| n.sender_account).unwrap_or(conv);
                     let sender_dev = self.dev.graphs.get(&conv).and_then(|g| g.nodes.get(&id)).map(|n| n.sender_device);
+                    if sender != own {
+                        self.sighting(sender);
+                    }
                     if sender == own {
                         // an own other device's copy: only its prekey record is applied here
                         if let Some(op) = own_copy_op(&own, &sender, &obj) {
@@ -4256,18 +4383,32 @@ impl Live {
                 }
                 SEv::ContactRequest { request } => self.identity.push(IdOp::Request(request, self.deliver_link)),
                 SEv::InviteBundle { sealed } => self.identity.push(IdOp::Bundle(sealed)),
-                SEv::PeerAck { account, .. } => self.identity.push(IdOp::PeerAck(account)),
-                SEv::Control { account, device, ctype: ct, payload, .. } => {
+                SEv::PeerAck { account, .. } => {
+                    if account != own {
+                        self.sighting(account);
+                    }
+                    self.identity.push(IdOp::PeerAck(account));
+                }
+                SEv::Control { account, device, ctype: ct, sent_ms, payload } => {
                     // M5a §4.1, §4.4: a `SYNC` from an own other device goes to the repair (applied
                     // after the commit); from anyone else it is dropped
                     if ct == ctype::SYNC {
                         if let Some((d, p)) = own_sync(&own, &account, device, &payload) {
+                            // M5a §5.2: the choice's chooser counts the own devices heard from
+                            self.duty.heard_from(d, now);
                             self.repair.heard(d, p);
                         }
                         continue;
                     }
-                    // the own manifest from an own other device (step 6a); the mailbox types are
-                    // 6d's
+                    if account != own {
+                        self.sighting(account);
+                    }
+                    // M5a §5 (step 6d): a contact's mailbox object goes to the duty driver
+                    if let Some(op) = mailbox_op(&own, &account, ct, sent_ms, &payload) {
+                        self.identity.push(op);
+                        continue;
+                    }
+                    // the own manifest from an own other device (step 6a)
                     if let Some(op) = own_direct_op(&own, &account, device, ct, payload) {
                         self.identity.push(op);
                     }
@@ -4327,7 +4468,7 @@ impl Live {
         for (device, conv, ids) in std::mem::take(&mut self.gaps_out) {
             let c = crate::forward::offer_object(ctype::GAP_REQUEST, &ids, now);
             if let Ok(evs) = self.dev.send_offer_to(&device, &conv, &c, now, rng) {
-                self.emit_rows(&own, evs, now);
+                self.emit_rows(&own, evs);
             }
         }
     }
@@ -4343,7 +4484,7 @@ impl Live {
             if let Ok(evs) = self.dev.send_offer_to(&n, &peer, &c, now, rng)
                 && evs.iter().any(|e| matches!(e, SEv::Emit { to: Some(_), .. }))
             {
-                self.emit_rows(&own, evs, now);
+                self.emit_rows(&own, evs);
                 self.offers_sent.push((n, peer, ids));
             }
         }
@@ -4363,11 +4504,11 @@ impl Live {
         for (o, evs) in crate::forward::send_ready(self.store.conn(), &mut self.dev, &self.fwd_sent, now, rng) {
             match evs {
                 Some(evs) if o.kind == crate::forward::KIND_FORWARD => {
-                    self.emit_rows(&own, evs, now);
+                    self.emit_rows(&own, evs);
                 }
                 Some(evs) => {
                     // the re-sent message keeps its id: its routing ack marks it acknowledged
-                    let (mut rows, _) = out_rows(&o.conv, &own, &evs, now);
+                    let (mut rows, _) = out_rows(&o.conv, &own, &evs);
                     for r in rows.iter_mut().filter(|r| r.to_account == Some(o.conv)) {
                         r.message_id = Some(o.id);
                     }
@@ -4442,7 +4583,7 @@ impl Live {
         let went = |evs: &[SEv]| evs.iter().any(|e| matches!(e, SEv::Emit { to: Some(_), .. }));
         if let Some((id, content)) = sent {
             let Ok(evs) = self.dev.resend_to(acc, &content, &[*dev], now, rng) else { return false };
-            let (mut rows, _) = out_rows(acc, &own, &evs, now);
+            let (mut rows, _) = out_rows(acc, &own, &evs);
             for r in rows.iter_mut() {
                 r.message_id = Some(id);
             }
@@ -4453,7 +4594,7 @@ impl Live {
         let c = ContentObject { ctype: ct, sent_ms: now, parents, payload };
         let Ok(evs) = self.dev.send_identity_to(acc, dev, &c, now, rng) else { return false };
         let ok = went(&evs);
-        let mid = self.emit_rows(acc, evs, now);
+        let mid = self.emit_rows(acc, evs);
         if ct == ctype::MANIFEST
             && acc != &own
             && let Some(m) = mid
@@ -4466,22 +4607,51 @@ impl Live {
     /// M5a §4.4: the repair's work (`Repair::step`): its `SYNC`s become outbox rows, and what an
     /// own device's op changed here reaches the session layer and the app. `true` when the
     /// contacts changed.
+    ///
+    /// Not while an own manifest waits to be queued (`manifest_not_queued`): a revocation's new set
+    /// must not reach an own device before the manifest (R1's order). What was heard waits too.
     fn repair_step(&mut self, now: u64, rng: &mut dyn CryptoRng, ev: &mpsc::UnboundedSender<Event>) -> bool {
+        if self.manifest_not_queued() {
+            return false;
+        }
         let joins = self.joins_under_way();
         let step = self.repair.step(&mut self.store, &self.account, &mut self.dev, now, rng);
         let own = self.account.account_id;
         if !step.evs.is_empty() {
-            self.emit_rows(&own, step.evs, now);
+            self.emit_rows(&own, step.evs);
         }
         for (link, evs) in step.link {
-            self.link_only(link, evs, now);
+            self.link_only(link, evs);
         }
         let mut refresh = false;
+        let mut aks = false;
+        // M5a §5 (step 6d): what own devices' mailbox ops changed here, for the duty driver
+        let mut duty = crate::duty::Out::default();
+        for n in step.mailbox {
+            duty.news(n);
+        }
         for f in step.effects {
+            aks |= f == hp_identity::syncstore::Effect::AksChanged;
+            duty.duties |= matches!(f, hp_identity::syncstore::Effect::DutyChanged(_));
+            // M5a §5.6 (test M5): the duty and bucket of an owner that was blocked or removed go
+            // from the router too (the store's went with the op)
+            if let hp_identity::syncstore::Effect::Blocked(acc) | hp_identity::syncstore::Effect::ContactRemoved(acc) = &f {
+                let outs = self.router.step(RIn::DropDuty(*acc), now, rng);
+                self.handle_router(outs, now, rng);
+            }
             if let hp_identity::syncstore::Effect::Blocked(acc) = &f {
                 self.end_join(acc, &joins, now, rng);
             }
             refresh |= self.sync_effect(f, ev);
+        }
+        // the duties first: a received set below gives the router the same whole set
+        self.duty_out(duty, now, rng);
+        // another own device's address key set stands here now (M5a §4.3): the router listens on
+        // it, as after a rotation made here; the old set's tags stay (the extra tags, refreshed)
+        if aks && let Ok(set) = account::own_aks(&self.store, &self.account) {
+            self.own_source(&set.tag_key, now, rng);
+            self.dirty = true;
+            refresh = true;
         }
         refresh
     }
@@ -4489,13 +4659,13 @@ impl Live {
     /// M5a §4.4: one send of a `SyncList` on a live link: its session messages and content chunks
     /// become `Flow` frames for that link alone (`sync_frames`, sent after the commit). Anything
     /// else of the send (a setup sent again with it) is an ordinary outbox row, as any setup.
-    fn link_only(&mut self, link: u64, evs: Vec<SEv>, now: u64) {
+    fn link_only(&mut self, link: u64, evs: Vec<SEv>) {
         self.dirty = true;
         let (frames, rest) = flow_frames(evs);
         self.sync_frames.extend(frames.into_iter().map(|pt| (link, pt)));
         if !rest.is_empty() {
             let own = self.account.account_id;
-            self.emit_rows(&own, rest, now);
+            self.emit_rows(&own, rest);
         }
     }
 
@@ -4532,6 +4702,17 @@ impl Live {
                 self.backup_dirty = true;
                 true
             }
+            // the router's sources follow in `repair_step`
+            S::AksChanged => {
+                self.backup_dirty = true;
+                false
+            }
+            S::MailboxesChanged => {
+                self.on_mailboxes_changed();
+                false
+            }
+            // serving an owner: the router gets the whole duty set again (`repair_step`)
+            S::DutyChanged(_) => false,
             S::Other => false,
         }
     }
@@ -4684,19 +4865,16 @@ impl Live {
             self.handle_router(outs, now, rng);
         }
         // the router listens on the new set at once; the old one's tags stay for `AKS_OLD_LISTEN`
-        let src = TagSource { tag_key: SecretBytes::from_array(*r.aks.tag_key.expose_secret()), device_id: self.account.device.device_id };
-        let outs = self.router.step(RIn::SetSources { own: src, duties: Vec::new() }, now, rng);
-        self.handle_router(outs, now, rng);
+        self.own_source(&r.aks.tag_key, now, rng);
         // §3.2: the backup is posted again
         self.backup_dirty = true;
         // held first: the manifest's rows wait apart until a commit has written them
         self.aks_held = true;
         self.publish_manifest(now, rng);
+        // M5a §3.2 step 6, §4.3, §5.2: the new set's `AksUpdate` op and the asks with the
+        // mailboxes' new keys go with the set, at the next tick after this step's commit (R1),
+        // by the marks of the revocation's own transaction (`after_own_set`)
         self.aks_after_revoke = true;
-        if !r.mailbox_asks.is_empty() {
-            // *Provisional, for orch:* the mailboxes' new keys go with 6d (as `rotate_keys`'s)
-            trace(format_args!("revocation: {} mailbox asks wait for 6d", r.mailbox_asks.len()));
-        }
         self.dirty = true;
         Ok(())
     }
@@ -4704,20 +4882,147 @@ impl Live {
     /// M5a §5.2, §6.1 (the 6d/6e seam, issue #1, 7797045695): this account's mailboxes changed
     /// (one accepted, released or replaced, or a new key after a rotation): the backup is posted
     /// again, as for any other change of its contents.
-    #[cfg_attr(not(test), allow(dead_code, reason = "called by 6d's mailbox driver"))]
     fn on_mailboxes_changed(&mut self) {
         self.backup_dirty = true;
     }
 
     /// M5a §6.1 (the 6d/6e seam): sends one content object of type `ctype` (a `MailboxBackup`
-    /// piece or a `MailboxBackupRetag`) to the mailbox `mbox`, to every device of that contact.
-    /// A copy counts as taken only once a device of the mailbox acknowledges it (orch's ruling).
-    ///
-    /// **Not built yet (6d):** returns [`MailboxSendError::NotYet`]; nothing is stored or sent.
+    /// piece or a `MailboxBackupRetag`) to the mailbox `mbox`, to every device of that contact,
+    /// as an outbox row of this iteration (it leaves with the next commit, like any send). A copy
+    /// counts as taken only once a device of the mailbox acknowledges it (orch's ruling). Only to
+    /// an active own mailbox, and only those two types ([`MailboxSendError::NotAllowed`]).
     #[cfg_attr(not(test), allow(dead_code, reason = "called by 6e's backup posting"))]
     fn send_to_mailbox(&mut self, mbox: &account::OwnMailbox, ctype: u8, payload: Vec<u8>, now: u64, rng: &mut dyn CryptoRng) -> Result<(), MailboxSendError> {
-        let _ = (mbox, ctype, payload, now, rng);
-        Err(MailboxSendError::NotYet)
+        if !matches!(ctype, ctype::MAILBOX_BACKUP | ctype::MAILBOX_BACKUP_RETAG) {
+            return Err(MailboxSendError::NotAllowed);
+        }
+        let active = account::current_mailboxes(&self.store).map_err(|_| MailboxSendError::NotAllowed)?;
+        if !active.iter().any(|m| m.active && m.account_id == mbox.account_id) {
+            return Err(MailboxSendError::NotAllowed);
+        }
+        if self.send_quiet(&mbox.account_id, ctype, payload, now, rng) {
+            Ok(())
+        } else {
+            Err(MailboxSendError::NotSent)
+        }
+    }
+
+    /// Sends a mailbox object to every device of `peer` (the session layer's rule for mailbox
+    /// types), without reporting a refusal to the app: a contact with no device known is not the
+    /// user's error. Whether any envelope was queued.
+    fn send_quiet(&mut self, peer: &[u8; 32], ct: u8, payload: Vec<u8>, now: u64, rng: &mut dyn CryptoRng) -> bool {
+        let c = ContentObject { ctype: ct, sent_ms: now, parents: Vec::new(), payload };
+        match self.dev.send_content(peer, &c, now, rng) {
+            Ok(evs) => {
+                let any = evs.iter().any(|e| matches!(e, SEv::Emit { .. }));
+                self.emit_rows(peer, evs);
+                any
+            }
+            Err(e) => {
+                trace(format_args!("mailbox send refused: content type {ct:#04x}, {e:?}"));
+                false
+            }
+        }
+    }
+
+    /// A new own address key set stands here (made here or received, M5a §4.3): the router listens
+    /// on its tag key. `SetSources` replaces the duties too, so it gets the whole duty set again
+    /// (orch Q-6d-5): a set received from another own device once dropped every duty's tags.
+    fn own_source(&mut self, tag_key: &hp_wire::SecretKey32, now: u64, rng: &mut dyn CryptoRng) {
+        let own = TagSource { tag_key: SecretBytes::from_array(*tag_key.expose_secret()), device_id: self.account.device.device_id };
+        let outs = self.router.step(RIn::SetSources { own, duties: crate::duty::router_duties(&self.store) }, now, rng);
+        self.handle_router(outs, now, rng);
+    }
+
+    /// M5a §5.4 (orch Q-6d-5): the router gets the whole duty set, serving and released.
+    fn set_duties(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        let outs = self.router.step(RIn::SetDuties(crate::duty::router_duties(&self.store)), now, rng);
+        self.handle_router(outs, now, rng);
+        self.dirty = true;
+    }
+
+    /// Carries out what the duty driver decided: the mailbox objects to the contacts, the presence
+    /// ops to the own other devices, the router's duties, the backup mark.
+    fn duty_out(&mut self, out: crate::duty::Out, now: u64, rng: &mut dyn CryptoRng) {
+        for snd in out.sends {
+            self.send_quiet(&snd.to, snd.ctype, snd.payload.to_vec(), now, rng);
+        }
+        let own = self.account.account_id;
+        for op in out.own_sync {
+            if let Ok(p) = op.encode() {
+                self.send_quiet(&own, ctype::SYNC, p.to_vec(), now, rng);
+            }
+        }
+        if out.duties {
+            self.set_duties(now, rng);
+        }
+        if out.mailboxes {
+            self.on_mailboxes_changed();
+        }
+    }
+
+    /// The duty driver's timers (with the rotation check).
+    fn duty_tick(&mut self, free_disk: impl FnOnce() -> Option<u64>, now: u64, rng: &mut dyn CryptoRng) {
+        let out = self.duty.tick(&mut self.store, &self.account, self.repair.hash_key(), free_disk, now, rng);
+        self.duty_out(out, now, rng);
+    }
+
+    /// What an own set made here still owes (a rotation, a revocation, a mailbox update; M5a §3.2
+    /// step 6, §5.2, §4.3), by the marks of its transaction (`account::SetOwed`): the asks to the
+    /// mailboxes with their new keys, in the step that sends the set, whose commit clears their
+    /// mark; and its sync ops. Built from the stored rows, so a stop or a failed commit before that
+    /// loses none: the next check, or the first one after a start, makes them again.
+    fn after_own_set(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        let owed = account::set_owed(&self.store).unwrap_or_default();
+        if owed.mailbox_asks.is_some()
+            && self.queued_asks != owed.mailbox_asks
+            && let Some(out) = self.duty.owed_asks(&self.store)
+        {
+            self.duty_out(out, now, rng);
+            // the commit of these rows clears the mark
+            self.queued_asks = owed.mailbox_asks;
+            self.dirty = true;
+        }
+        self.own_set_ops(now, rng);
+    }
+
+    /// An own manifest is marked as not yet published and its rows are not in this step either
+    /// (after a start before the first check, or after a failed commit of a step that had them).
+    /// Until they are, no sync op leaves: what is queued after them is in their commit, behind them.
+    fn manifest_not_queued(&self) -> bool {
+        self.queued_manifest.is_none() && manifest_waits(&self.store, &self.account.account_id)
+    }
+
+    /// The sync ops an own set made here still owes. They are stored at once and leave by
+    /// themselves (`repair_step`), so never before an own manifest that waits (R1's order): they
+    /// are not made while a revocation's set is held, nor before the manifest is queued.
+    fn own_set_ops(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        self.set_ops_wait = self.aks_held || self.manifest_not_queued();
+        if !self.set_ops_wait && self.duty.owed_ops(&mut self.store, &self.account, self.repair.hash_key(), now, rng) {
+            self.dirty = true;
+        }
+    }
+
+    /// M5a §5.4: a new address key set or manifest of `acc` was taken: if this account serves it
+    /// (or still holds what it stored for it), the router gets the duties with its new tag key and
+    /// devices, or it would never hand over what comes under them. No router step for anyone else.
+    fn owner_changed(&mut self, acc: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
+        if crate::duty::serves(&self.store, acc) {
+            self.set_duties(now, rng);
+        }
+    }
+
+    /// Contact `acc` was heard from in this iteration (over the link that delivered it, if any).
+    fn sighting(&mut self, acc: [u8; 32]) {
+        let internet = self.deliver_link.is_some_and(|l| self.link_node.contains_key(&l));
+        self.sightings.push((acc, false, internet));
+    }
+
+    /// The contacts seen in this iteration (after the commit).
+    fn record_sightings(&mut self, metered: bool, now: u64, rng: &mut dyn CryptoRng) {
+        for (acc, met, internet) in std::mem::take(&mut self.sightings) {
+            self.duty.seen(&mut self.store, &self.account, self.repair.hash_key(), &acc, internet && !metered, met, now, rng);
+        }
     }
 
     /// M5a §2.5 step 5, §2.6, §3.2 step 6: publishes the own manifest marked as not yet published
@@ -4802,6 +5107,9 @@ impl Live {
         if self.aks_held {
             return false;
         }
+        // nor before an own manifest not yet published (after a start): its rows go first in the
+        // same commit
+        self.publish_manifest(now, rng);
         let k = run_rotation(&mut self.store, &self.account, now, rng);
         // a set made now, or one made before a stop and never sent (its mark is still set)
         if let Some((set, to)) = &k.unsent
@@ -4817,18 +5125,20 @@ impl Live {
             self.dirty = true;
             trace(format_args!("rotation: address key set v{} sent to {} contacts", set.aks_version, to.len()));
         }
-        let Some(aks) = k.rotated else { return false };
-        let own = TagSource { tag_key: SecretBytes::from_array(*aks.tag_key.expose_secret()), device_id: self.account.device.device_id };
-        let outs = self.router.step(RIn::SetSources { own, duties: Vec::new() }, now, rng);
-        self.handle_router(outs, now, rng);
-        self.dirty = true;
-        true
+        if let Some(aks) = &k.rotated {
+            self.own_source(&aks.tag_key, now, rng);
+            self.dirty = true;
+        }
+        // M5a §4.3, §5.2: the new set's sync op, and the mailboxes asked again with their new keys
+        // (also those of a set made before a stop or a failed commit)
+        self.after_own_set(now, rng);
+        k.rotated.is_some()
     }
 
     /// M4 §6.6: `sealed` opened as this account's backup on one of the tags being looked up:
     /// its blocklist is restored (and the sessions' blocklist follows). The number of blocked
     /// accounts in it, or `None` if it is not the backup.
-    fn try_restore(&mut self, sealed: &[u8], now: u64) -> Option<usize> {
+    fn try_restore(&mut self, sealed: &[u8], now: u64, rng: &mut dyn CryptoRng) -> Option<usize> {
         if self.restoring.is_empty() {
             return None;
         }
@@ -4840,6 +5150,9 @@ impl Live {
         let added = hp_identity::backup::restore_blocklist(&mut self.store, &b, now).ok()?;
         for a in &b.blocked {
             self.dev.block(*a);
+            // M5a §5.6: a blocked owner's duty and bucket go from the router too
+            let outs = self.router.step(RIn::DropDuty(*a), now, rng);
+            self.handle_router(outs, now, rng);
         }
         trace(format_args!("backup restored: {} blocked ({added} new)", b.blocked.len()));
         self.restoring.clear();
@@ -4897,6 +5210,7 @@ impl Live {
                 IdOp::PeerAck(_) => "peer ack".to_string(),
                 IdOp::RequestBuilt(..) => "request built".to_string(),
                 IdOp::Control(_, c, _, _) => format!("control {c:#04x}"),
+                IdOp::Mailbox(_, c, _, _) => format!("mailbox {c:#04x}"),
             }
         ));
         match op {
@@ -4995,6 +5309,11 @@ impl Live {
                 false
             }
             IdOp::RequestBuilt(inviter, build, req) => self.finish_request(inviter, build, req, now, rng),
+            IdOp::Mailbox(acc, ct, sent_ms, payload) => {
+                let out = self.duty.on_control(&mut self.store, &self.account, self.repair.hash_key(), &acc, ct, sent_ms, &payload, now, rng);
+                self.duty_out(out, now, rng);
+                false
+            }
             IdOp::PeerAck(acc) => {
                 let st: Option<i64> = self.store.conn().query_row("SELECT state FROM joining WHERE inviter_account = ?1", [&acc[..]], |r| r.get(0)).ok();
                 if st == Some(2) {
@@ -5015,7 +5334,10 @@ impl Live {
                         }
                         if account::contact_state(&self.store, &peer).ok().flatten() == Some(true) {
                             match account::confirm_provisional(&mut self.store, &peer, &bytes, now) {
-                                Ok(Ok(())) => self.send_identity(&peer, now, rng),
+                                Ok(Ok(())) => {
+                                    self.send_identity(&peer, now, rng);
+                                    self.owner_changed(&peer, now, rng);
+                                }
                                 // the contact and its session rows are gone: its sessions go too,
                                 // or the next commit would write them back
                                 Ok(Err(_)) => {
@@ -5064,6 +5386,8 @@ impl Live {
                                         let outs = self.router.step(RIn::DropOwn(ids), now, rng);
                                         self.handle_router(outs, now, rng);
                                     }
+                                    // a set that waited for this manifest is current now too
+                                    self.owner_changed(&peer, now, rng);
                                 }
                             }
                         }
@@ -5086,6 +5410,10 @@ impl Live {
                             if matches!(r, Ok(account::AksOutcome::Dropped)) {
                                 trace(format_args!("address key set dropped: it waits on a newer manifest and its sender is not known"));
                                 return true;
+                            }
+                            // (one that waits for its manifest counts once that comes)
+                            if matches!(r, Ok(account::AksOutcome::Stored)) {
+                                self.owner_changed(&peer, now, rng);
                             }
                             let _ = self.store.transaction(|tx, _| {
                                 tx.execute("UPDATE joining SET state = 4 WHERE inviter_account = ?1", [&peer[..]])?;
@@ -6183,6 +6511,37 @@ mod standin_probe {
 }
 
 #[cfg(test)]
+mod anchor_tag_tests {
+    use super::anchor_tags;
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{tag, SecretBytes, TagKind};
+    use hp_route::router::tag_positions;
+    use hp_route::{Input, MailboxDuty, RouteParams, Router, TagSource};
+    use hp_wire::consts::MAILBOX_QUOTA_PER_OWNER;
+
+    const T0: u64 = 1_800_000_000_000;
+
+    /// M5a §5.4, V10 (orch's ruling, §6.4): a device serving an owner never gives the internet
+    /// node that owner's mailbox tags to register at its anchors (so no anchor announces `IH_tag`
+    /// or `IH_held` for them), while its interest filter on links has them.
+    #[test]
+    fn a_mailbox_registers_only_its_own_tags_at_its_anchors() {
+        let mut rng = TestRng::seeded(3);
+        let mut r = Router::new(RouteParams::production(), T0);
+        let mbox_key = SecretBytes::from_array([0x55; 32]);
+        let duty = MailboxDuty { owner: [0x0A; 32], quota: MAILBOX_QUOTA_PER_OWNER, owner_tag_key: SecretBytes::from_array([5; 32]), prev_tag_keys: vec![], mbox_key: SecretBytes::from_array([0x55; 32]), owner_devices: vec![[5; 16]], serving: true };
+        r.step(Input::SetSources { own: TagSource { tag_key: SecretBytes::from_array([7; 32]), device_id: [7; 16] }, duties: vec![duty] }, T0, &mut rng);
+        let e = T0 / 86_400_000;
+        // orch Q-6d-1: the filter has the current epoch's mailbox tag and the next three's
+        let mbox: Vec<[u8; 8]> = (0..4).map(|k| tag(&mbox_key, TagKind::Mailbox, e + k)).collect();
+        let anchors = anchor_tags(&r);
+        assert!(anchors.contains(&tag(&SecretBytes::from_array([7; 32]), TagKind::Device(&[7; 16]), e)), "its own tags are registered");
+        assert!((e - 30..=e + 3).all(|k| !anchors.contains(&tag(&mbox_key, TagKind::Mailbox, k))), "no mailbox tag of the owner goes to the anchors");
+        assert!(mbox.iter().all(|t| r.interest().contains(&tag_positions(t, T0))), "the link interest filter has them");
+    }
+}
+
+#[cfg(test)]
 mod upkeep_tests {
     use super::{drop_queued, run_upkeep, set_held_prekeys};
     use hp_session::store::OutRow;
@@ -6441,7 +6800,7 @@ mod standin_probe2 {
 
 #[cfg(test)]
 mod own_delivery_tests {
-    use super::{address_of, apply_prekey, conv_of, known_devices, out_rows, own_copy_op, run_upkeep, set_held_prekeys, BTreeSet, Contact, Envelope, IdOp};
+    use super::{address_of, apply_prekey, conv_of, known_devices, out_rows, outbound, own_copy_op, row_expiry, run_upkeep, set_held_prekeys, BTreeSet, Contact, Envelope, IdOp};
     use hp_identity::keys::DeviceKeys;
     use hp_identity::manifest::build_manifest;
     use hp_identity::prekey::create_spk;
@@ -6515,12 +6874,29 @@ mod own_delivery_tests {
     #[test]
     fn a_send_has_one_row_per_device_and_only_the_contacts_name_the_message() {
         let evs = send_to_b(10);
-        let (rows, mid) = out_rows(&B, &A, &evs, T0);
+        let (rows, mid) = out_rows(&B, &A, &evs);
         let ratchet: Vec<_> = rows.iter().filter(|r| r.to_device.is_some()).map(|r| (r.to_account.unwrap()[0], r.to_device.unwrap()[0], r.message_id)).collect();
         assert!(ratchet.contains(&(0xB, 3, mid)), "{ratchet:?}");
         assert!(ratchet.contains(&(0xA, 2, None)), "{ratchet:?}");
         assert!(mid.is_some());
         assert!(rows.iter().all(|r| r.conv_id == Some(conv_of(&B))));
+    }
+
+    /// M5a step 8 (tests M1 and M2): a send's rows are of the usual lifetime, so `build_pending`
+    /// puts the contact's mailbox tags in them, also when the commit (the rows' `created_ms`)
+    /// comes a moment after the send. They carried none whenever it came a millisecond later.
+    #[test]
+    fn a_sends_rows_keep_the_usual_lifetime_when_committed_a_moment_later() {
+        let evs = send_to_b(10);
+        let (rows, _) = out_rows(&B, &A, &evs);
+        assert!(!rows.is_empty());
+        for r in &rows {
+            assert!(row_expiry(r.expiry_ms as i64, T0).1, "committed at once");
+            assert!(row_expiry(r.expiry_ms as i64, T0 + 5).1, "committed 5 ms later");
+            assert_eq!(row_expiry(r.expiry_ms as i64, T0 + 5).0, T0 + 5 + outbound::LIFETIME_MS);
+        }
+        // a row of a shorter lifetime carries none
+        assert!(!row_expiry((T0 + 3_600_000) as i64, T0).1);
     }
 
     /// Step 6 (Stand-in, issue #1): a long message's chunks went only to the contact's account
@@ -6531,7 +6907,7 @@ mod own_delivery_tests {
     #[test]
     fn a_long_messages_chunks_go_to_the_contact_and_to_own_devices() {
         let evs = send_to_b(2_000);
-        let (rows, mid) = out_rows(&B, &A, &evs, T0);
+        let (rows, mid) = out_rows(&B, &A, &evs);
         let is_chunk = |e: &[u8; hp_wire::consts::ENVELOPE_LEN]| matches!(Envelope::decode(e), Ok(Envelope::Chunk(_)));
         let sent = |dev: Option<[u8; 16]>| -> Vec<_> { evs.iter().filter_map(|e| if let SEv::Emit { envelope, to } = e { (is_chunk(envelope) && to.map(|t| t.device) == dev).then_some(*envelope) } else { None }).collect() };
         for (acc, device) in [(A, Some([2; 16])), (B, None)] {
@@ -6550,7 +6926,7 @@ mod own_delivery_tests {
     #[test]
     fn a_chunk_has_one_row_and_none_is_under_the_own_account_tag() {
         let emit = |to: Option<([u8; 32], u8)>| SEv::Emit { envelope: [0xEE; hp_wire::consts::ENVELOPE_LEN], to: to.map(|(account, i)| hp_session::To { account, device: [i; 16] }) };
-        let to = |peer: &[u8; 32], v: &[SEv]| -> Vec<([u8; 32], Option<[u8; 16]>)> { out_rows(peer, &A, v, T0).0.iter().map(|r| (r.to_account.unwrap(), r.to_device)).collect() };
+        let to = |peer: &[u8; 32], v: &[SEv]| -> Vec<([u8; 32], Option<[u8; 16]>)> { out_rows(peer, &A, v).0.iter().map(|r| (r.to_account.unwrap(), r.to_device)).collect() };
         let evs = [emit(None), emit(Some((A, 2))), emit(Some((A, 4)))];
         assert_eq!(to(&B, &evs), vec![(B, None), (A, Some([2; 16])), (A, Some([4; 16]))]);
         assert_eq!(to(&A, &evs), vec![(A, Some([2; 16])), (A, Some([4; 16]))], "the own conversation");
@@ -6565,7 +6941,7 @@ mod own_delivery_tests {
         a1.known = vec![known(&b1, B, 3)];
         a1.setup(&a1.known[0].clone(), None, T0, &mut rng).unwrap();
         let evs = a1.send_content(&B, &ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: vec![b'x'; 2_000] }, T0, &mut rng).unwrap();
-        let (rows, _) = out_rows(&B, &A, &evs, T0);
+        let (rows, _) = out_rows(&B, &A, &evs);
         assert!(rows.iter().any(|r| r.to_device.is_none()));
         assert!(rows.iter().all(|r| r.to_account == Some(B)));
     }
@@ -6635,7 +7011,7 @@ mod own_delivery_tests {
         assert_eq!(to, vec![B]);
         // as `Live::upkeep` sends it (`send_obj`)
         let evs = dev_e.send_content(&B, &ContentObject { ctype: ctype::PREKEY, sent_ms: now, parents: vec![], payload: rec }, now, &mut rng).unwrap();
-        let (rows, _) = out_rows(&B, &own, &evs, now);
+        let (rows, _) = out_rows(&B, &own, &evs);
         let mut got = Vec::new();
         for r in rows.iter().filter(|r| r.to_account == Some(own)) {
             assert!(r.to_device.is_none() || r.to_device == Some(n.device.device_id));
@@ -7080,8 +7456,8 @@ mod repair_tests {
         both_know_b(&mut o);
         let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
         assert!(re.has_key() && rn.has_key(), "linking gave N the hash key");
-        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: true }, T0 + 1);
-        re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 2, source: 1 }, T0 + 2);
+        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: true }, T0 + 1, &mut o.rng);
+        re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 2, source: 1 }, T0 + 2, &mut o.rng);
         assert_eq!((nickname(&o.store_e).as_deref(), account::blocked(&o.store_e, &X).unwrap()), (Some("Bee"), true));
         assert_eq!(pending(&o.store_e, &nd), 2);
         // both leave E with the next step, and are lost on the way
@@ -7116,16 +7492,16 @@ mod repair_tests {
         let mut o = linked("rp-unblock", 72);
         let own = o.e.account_id;
         let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
-        re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 1, source: 1 }, T0 + 1);
+        re.made(&mut o.store_e, &o.e, SyncBody::Block { account_id: X, blocked_ms: T0 + 1, source: 1 }, T0 + 1, &mut o.rng);
         let (b1, _) = lww(&o.store_e, sync_kind::BLOCK, &X).unwrap();
         let body = syncstore::unblock_bodies(o.store_e.conn(), &X).unwrap().pop().unwrap();
-        re.made(&mut o.store_e, &o.e, body, T0 + 2);
+        re.made(&mut o.store_e, &o.e, body, T0 + 2, &mut o.rng);
         let (u1, undoes) = lww(&o.store_e, sync_kind::UNBLOCK, &X).unwrap();
         assert_eq!(undoes.as_deref(), Some(&[&b1.counter.to_be_bytes()[..], &b1.device_id[..]].concat()[..]));
         assert!(!account::blocked(&o.store_e, &X).unwrap());
         // N blocks X again, and its op reaches E before E's waiting ops leave
         o.store_n.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET counter = excluded.counter", [u1.counter as i64]).unwrap();
-        rn.made(&mut o.store_n, &o.n, SyncBody::Block { account_id: X, blocked_ms: T0 + 3, source: 1 }, T0 + 3);
+        rn.made(&mut o.store_n, &o.n, SyncBody::Block { account_id: X, blocked_ms: T0 + 3, source: 1 }, T0 + 3, &mut o.rng);
         let (b2, _) = lww(&o.store_n, sync_kind::BLOCK, &X).unwrap();
         assert!(b2 > u1);
         let sn = rn.step(&mut o.store_n, &o.n, &mut o.dev_n, T0 + 4, &mut o.rng);
@@ -7157,7 +7533,7 @@ mod repair_tests {
         let own = o.e.account_id;
         both_know_b(&mut o);
         let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
-        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: false }, T0 + 1);
+        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: false }, T0 + 1, &mut o.rng);
         re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 2, &mut o.rng);
         commit(&mut o.store_e, &mut re);
         // a day on: the two digests cross, and nothing else goes
@@ -7182,7 +7558,7 @@ mod repair_tests {
         let (own, ed, nd) = (o.e.account_id, o.e.device.device_id, o.n.device.device_id);
         both_know_b(&mut o);
         let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
-        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: true }, T0 + 1);
+        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: true }, T0 + 1, &mut o.rng);
         // the op leaves and is lost on the way
         re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 2, &mut o.rng);
         commit(&mut o.store_e, &mut re);
@@ -7266,7 +7642,7 @@ mod repair_tests {
         let (own, ed, nd) = (o.e.account_id, o.e.device.device_id, o.n.device.device_id);
         both_know_b(&mut o);
         let (mut re, mut rn) = (Repair::new(&o.store_e, T0), Repair::new(&o.store_n, T0));
-        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: false }, T0 + 1);
+        re.made(&mut o.store_e, &o.e, SyncBody::ContactUpdate { account_id: B, nickname: UserText(b"Bee".to_vec()), verified: false }, T0 + 1, &mut o.rng);
         re.step(&mut o.store_e, &o.e, &mut o.dev_e, T0 + 2, &mut o.rng);
         commit(&mut o.store_e, &mut re);
         // a link to N comes up and goes down while E's clock runs a year fast
@@ -7550,7 +7926,7 @@ mod linkonly_tests {
         let Own { dirs, vault_e, mut store_e, e, mut dev_e, mut store_n, n, mut dev_n, mut rng, .. } = o;
         let (own, ed, nd) = (e.account_id, e.device.device_id, n.device.device_id);
         // E blocked X and the op was lost on the way to N: their block digests differ
-        Repair::new(&store_e, T0).made(&mut store_e, &e, SyncBody::Block { account_id: X, blocked_ms: T0, source: 1 }, T0);
+        Repair::new(&store_e, T0).made(&mut store_e, &e, SyncBody::Block { account_id: X, blocked_ms: T0, source: 1 }, T0, &mut rng);
         store_e.conn().execute("DELETE FROM sync_pending", []).unwrap();
         store_n.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET counter = max(counter, 1)", []).unwrap();
         hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
@@ -7994,7 +8370,7 @@ mod forget_hold_tests {
 
         // N removes B; its op reaches E in their session
         let mut rn = Repair::new(&store_n, T0);
-        rn.made(&mut store_n, &n, SyncBody::ContactRemoved { account_id: B }, now);
+        rn.made(&mut store_n, &n, SyncBody::ContactRemoved { account_id: B }, now, &mut rng);
         let sn = rn.step(&mut store_n, &n, &mut dev_n, now, &mut rng);
         let ev = eng.ev.clone();
         let live = eng.live.as_mut().unwrap();
@@ -8099,7 +8475,7 @@ mod forget_hold_tests {
     /// follows, as in a step.
     fn op_on_n(eng: &mut Engine, n: &mut OnN, body: SyncBody, now: u64, rng: &mut TestRng) {
         let changed = !matches!(body, SyncBody::Unblock { .. });
-        n.repair.made(&mut n.store, &n.account, body, now);
+        n.repair.made(&mut n.store, &n.account, body, now, rng);
         let st = n.repair.step(&mut n.store, &n.account, &mut n.dev, now, rng);
         // as the commit does: the op left
         let sent = n.repair.take_sent();
@@ -8986,6 +9362,660 @@ mod own_prekey_tests {
     }
 }
 
+/// M5a §5 (step 6d, chunk E): the engine's mailbox duty driver, over real engines' `Live`s.
+#[cfg(test)]
+mod duty_tests {
+    use super::*;
+    use crate::power::SimulatedPower;
+    use hp_crypto::test_rng::TestRng;
+    use hp_identity::mailbox_store;
+    use hp_platform::{InMemoryVault, NoAuth};
+    use hp_wire::sync::{MailboxAnswer, MailboxAsk};
+    use hp_wire::SecretKey32;
+
+    const T0: u64 = 1_800_000_000_000;
+    const HOUR: u64 = 3_600_000;
+
+    struct At(u64);
+    impl Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    struct Eng {
+        e: Engine,
+        _rt: tokio::runtime::Runtime,
+        dir: PathBuf,
+        ev: mpsc::UnboundedSender<Event>,
+        _evr: mpsc::UnboundedReceiver<Event>,
+    }
+
+    impl Drop for Eng {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Eng {
+        fn id(&self) -> [u8; 32] {
+            self.e.live.as_ref().unwrap().account.account_id
+        }
+        fn set(&self) -> AddressKeySet {
+            let live = self.e.live.as_ref().unwrap();
+            account::own_aks(&live.store, &live.account).unwrap()
+        }
+        fn add(&mut self, id: &[u8; 32], set: &AddressKeySet) {
+            let live = self.e.live.as_mut().unwrap();
+            account::add_contact(&mut live.store, id, "C", set, T0, &mut *self.e.plat.rng).unwrap();
+        }
+        /// A mailbox object from contact `from` through the engine's own path (`IdOp::Mailbox`).
+        fn mailbox(&mut self, from: &[u8; 32], ct: u8, payload: Vec<u8>, now: u64) {
+            let live = self.e.live.as_mut().unwrap();
+            live.identity_op(IdOp::Mailbox(*from, ct, now, zeroize::Zeroizing::new(payload)), now, &mut *self.e.plat.rng, &self.ev);
+        }
+        /// The driver's decision for one mailbox object, as data.
+        fn on_control(&mut self, from: &[u8; 32], ct: u8, payload: &[u8], now: u64) -> crate::duty::Out {
+            let live = self.e.live.as_mut().unwrap();
+            live.duty.on_control(&mut live.store, &live.account, live.repair.hash_key(), from, ct, now, payload, now, &mut *self.e.plat.rng)
+        }
+        fn duty_tags(&self) -> usize {
+            self.e.live.as_ref().unwrap().router.duty_tags().len()
+        }
+    }
+
+    fn engine(name: &str, seed: u64) -> Eng {
+        let dir = std::env::temp_dir().join(format!("hp-node-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rng = TestRng::seeded(seed);
+        let mut vault = InMemoryVault::new(&mut rng);
+        drop(Account::create(&dir, &mut vault, &mut NoAuth, &mut rng, T0, "E").unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (me, _) = mpsc::unbounded_channel();
+        let (ev, evr) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.clone());
+        cfg.discovery = false;
+        let plat = Platform {
+            vault: Box::new(vault),
+            auth: Box::new(NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(T0)),
+            rng: Box::new(TestRng::seeded(seed + 1)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev.clone());
+        e.open_existing().unwrap();
+        Eng { e, _rt: rt, dir, ev, _evr: evr }
+    }
+
+    fn ask(slot: u8, k: u8, quota: u64) -> Vec<u8> {
+        MailboxAsk { slot, key: SecretKey32::from_bytes([k; 32]), quota }.encode().unwrap().to_vec()
+    }
+
+    /// `m` serves owner `b` (a contact) under mailbox key `[5; 32]`.
+    fn serving(name: &str, seed: u64) -> (Eng, [u8; 32]) {
+        let mut m = engine(name, seed);
+        let b = engine(&format!("{name}-b"), seed + 10);
+        let (bid, bset) = (b.id(), b.set());
+        m.add(&bid, &bset);
+        m.mailbox(&bid, ctype::MAILBOX_ASK, ask(0, 5, 1 << 20), T0);
+        (m, bid)
+    }
+
+    /// Orch Q-6d-5: a contact's ask is answered and its duty reaches the router (the current
+    /// epoch's mailbox tag and the next three's, Q-6d-1); a new own address key set (received
+    /// from another own device, or made here) gives the router its sources and the whole duty set
+    /// again. `SetSources` once passed no duties, so a received set dropped every duty's tags.
+    #[test]
+    fn a_new_own_set_keeps_the_whole_duty_set_in_the_router() {
+        let (mut m, _) = serving("duty-set", 101);
+        assert_eq!(m.duty_tags(), 4, "the duty is in the router");
+        let set = m.set();
+        let live = m.e.live.as_mut().unwrap();
+        live.own_source(&set.tag_key, T0 + 1_000, &mut *m.e.plat.rng);
+        assert_eq!(m.duty_tags(), 4, "still served after a new own set");
+    }
+
+    /// Only a contact's ask, answer or release goes to the driver: never the own account's (the
+    /// own devices share the mailboxes by sync ops), never another content type.
+    #[test]
+    fn only_a_contacts_mailbox_object_goes_to_the_driver() {
+        let (own, b) = ([1u8; 32], [2u8; 32]);
+        let p = hp_session::ControlPayload(zeroize::Zeroizing::new(ask(0, 5, 1)));
+        assert!(mailbox_op(&own, &own, ctype::MAILBOX_ASK, T0, &p).is_none());
+        assert!(mailbox_op(&own, &b, ctype::TEXT, T0, &p).is_none());
+        assert!(mailbox_op(&own, &b, ctype::MAILBOX_BACKUP, T0, &p).is_none(), "a backup piece is 6e's");
+        for ct in [ctype::MAILBOX_ASK, ctype::MAILBOX_ANSWER, ctype::MAILBOX_RELEASE] {
+            assert!(matches!(mailbox_op(&own, &b, ct, T0, &p), Some(IdOp::Mailbox(a, c, T0, _)) if a == b && c == ct));
+        }
+    }
+
+    /// M5a §5.6 (engine part): a contact that another own device removed is not served any more,
+    /// nor is one that a restored list of blocked accounts names. The router lets go of it at once.
+    #[test]
+    fn a_removed_owner_and_one_blocked_by_a_restored_list_are_dropped_by_the_router() {
+        use hp_wire::sync::{OpId, SyncBody, SyncOp};
+        let (mut m, b) = serving("duty-removed", 109);
+        assert_eq!(m.duty_tags(), 4);
+        let live = m.e.live.as_mut().unwrap();
+        // an own other device, in the own manifest
+        let d2 = hp_identity::keys::DeviceKeys::generate(&mut TestRng::seeded(9), &[]);
+        let id2 = d2.device_id;
+        let keys = live.account.aik(&live.store, &mut *m.e.plat.vault, &mut NoAuth).unwrap();
+        let (cur, _) = account::load_manifest(&live.store, &live.account.account_id).unwrap().unwrap();
+        let mut devs = cur.devices.clone();
+        devs.push(Account { account_id: live.account.account_id, aik_pub: keys.aik_pub.clone(), device: d2, display_name: String::new() }.device_entry(2));
+        let m2 = hp_identity::manifest::build_manifest(&keys.aik, devs, vec![], cur.version, T0 / 1000, &mut TestRng::seeded(10)).unwrap();
+        live.store.conn().execute("UPDATE manifest SET version = version + 1, bytes = ?1, hash = ?2 WHERE account_id = ?3", params![m2, &hp_crypto::hash(&m2)[..], &live.account.account_id[..]]).unwrap();
+        let op = SyncOp { id: OpId { counter: 90, device_id: id2 }, body: SyncBody::ContactRemoved { account_id: b } };
+        live.repair.heard(id2, op.encode().unwrap().to_vec());
+        live.repair_step(T0 + 1, &mut TestRng::seeded(1), &m.e.ev);
+        assert_eq!(m.duty_tags(), 0, "the removed contact's");
+
+        let (mut m, b) = serving("duty-restored", 113);
+        assert_eq!(m.duty_tags(), 4);
+        let live = m.e.live.as_mut().unwrap();
+        let keys = hp_identity::backup::RecoveryKeys::derive(&SecretBytes::from_array([7; 32]));
+        let list = hp_identity::backup::Backup { blocked: vec![b], own_aks: vec![], contacts: vec![] }.encode().0;
+        let tag = [3; 8];
+        let sealed = keys.seal(&tag, &list, &mut TestRng::seeded(2));
+        live.recovery = Some(keys);
+        live.restoring = vec![tag];
+        assert_eq!(live.try_restore(&sealed, T0 + 1, &mut TestRng::seeded(3)), Some(1));
+        assert_eq!(m.duty_tags(), 0, "the blocked account's");
+    }
+
+    /// Test M5 (engine part): blocking a served owner drops its duty from the router.
+    #[test]
+    fn blocking_a_served_owner_drops_its_duty() {
+        let (mut m, b) = serving("duty-block", 103);
+        m.e.refresh_contacts();
+        assert_eq!(m.duty_tags(), 4);
+        m.e.command(1, Command::Block { conv: ConvId(conv_of(&b)) });
+        assert_eq!(m.duty_tags(), 0, "no tag of the blocked owner is advertised");
+        assert!(mailbox_store::duties(&m.e.live.as_ref().unwrap().store).unwrap().is_empty());
+    }
+
+    /// A content object of `peer`'s device `from` through the engine's own path (`IdOp::Control`).
+    fn control(m: &mut Eng, peer: &[u8; 32], ct: u8, bytes: Vec<u8>, from: [u8; 16], now: u64) {
+        let live = m.e.live.as_mut().unwrap();
+        live.identity_op(IdOp::Control(*peer, ct, zeroize::Zeroizing::new(bytes), Some(from)), now, &mut *m.e.plat.rng, &m.ev);
+    }
+
+    /// Whether `m` hands a bundle for the owner's device `dev` (under tag key `k` and the mailbox
+    /// key of [`serving`], built at `T0`) to that device when it comes six days later: past the
+    /// epochs of its interest filter, so by the duty alone (case D').
+    fn handed_over(m: &mut Eng, k: &SecretKey32, dev: [u8; 16], seed: u8) -> bool {
+        handed_over_to(m, k, k, dev, seed)
+    }
+
+    /// [`handed_over`] to a device whose own set has the tag key `has`.
+    fn handed_over_to(m: &mut Eng, k: &SecretKey32, has: &SecretKey32, dev: [u8; 16], seed: u8) -> bool {
+        use hp_crypto::{postage_mint, tag, TagKind};
+        use hp_wire::{BundleFields, BundleKind, Payload};
+        const DAY: u64 = 86_400_000;
+        let key = |b: &[u8; 32]| SecretBytes::from_array(*b);
+        let e = T0 / DAY;
+        let tags = [tag(&key(k.expose_secret()), TagKind::Device(&dev), e), tag(&key(&[5; 32]), TagKind::Mailbox, e), [seed; 8], [seed ^ 0x55; 8], [seed ^ 0xAA; 8]];
+        let mut b = Bundle::new(
+            BundleKind::Msg,
+            BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: ((T0 + 20 * DAY) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new([seed; 408])) },
+        )
+        .unwrap();
+        b.set_postage_nonce(postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
+        let id = *b.bundle_id();
+        let mut rng = TestRng::seeded(u64::from(seed));
+        let mbox = &mut m.e.live.as_mut().unwrap().router;
+        mbox.step(RIn::OracleBundle { bundle: b }, T0, &mut rng);
+        assert!(mbox.holds(&id), "control: stored for the owner");
+        meets(m, id, has, dev, 900 + u64::from(seed), T0 + 6 * DAY)
+    }
+
+    /// Whether `m` hands bundle `id` on `link` to a peer that listens as device `dev` under the tag
+    /// key `has`.
+    fn meets(m: &mut Eng, id: [u8; 16], has: &SecretKey32, dev: [u8; 16], link: u64, now: u64) -> bool {
+        let key = |b: &[u8; 32]| SecretBytes::from_array(*b);
+        let mut rng = TestRng::seeded(link);
+        let mbox = &mut m.e.live.as_mut().unwrap().router;
+        let mut owner = Router::new(RouteParams::production(), now);
+        owner.step(RIn::SetSources { own: TagSource { tag_key: key(has.expose_secret()), device_id: dev }, duties: vec![] }, now, &mut rng);
+        mbox.step(RIn::Tick, now, &mut rng);
+        for r in [&mut *mbox, &mut owner] {
+            r.step(RIn::LinkUp { link, frame: FrameSize::S, link_secret: [7; 32], uplink: false, metered: false }, now, &mut rng);
+        }
+        let mut handed = false;
+        for _ in 0..300 {
+            let mut any = false;
+            for side in [true, false] {
+                let (a, b) = if side { (&mut *mbox, &mut owner) } else { (&mut owner, &mut *mbox) };
+                for o in a.step(RIn::Pull { link, max_frames: 1000 }, now, &mut rng) {
+                    match o {
+                        ROut::Frame { plaintext, .. } => {
+                            any = true;
+                            b.step(RIn::Frame { link, plaintext }, now, &mut rng);
+                        }
+                        ROut::Event(RouteEvent::Transfer { bundle_id, .. }) => handed |= side && bundle_id == id,
+                        _ => {}
+                    }
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+        mbox.step(RIn::LinkDown { link }, now, &mut rng);
+        handed
+    }
+
+    /// A mailbox engine and the owner engine it serves, whose manifest it holds.
+    fn served_owner(name: &str, seed: u64) -> (Eng, Eng) {
+        let mut m = engine(name, seed);
+        let b = engine(&format!("{name}-o"), seed + 10);
+        m.add(&b.id(), &b.set());
+        let (dev, bytes) = (device_id(&b), manifest(&b));
+        control(&mut m, &b.id(), ctype::MANIFEST, bytes, dev, T0);
+        m.mailbox(&b.id(), ctype::MAILBOX_ASK, ask(0, 5, 1 << 20), T0);
+        (m, b)
+    }
+
+    fn device_id(b: &Eng) -> [u8; 16] {
+        b.e.live.as_ref().unwrap().account.device.device_id
+    }
+
+    fn manifest(b: &Eng) -> Vec<u8> {
+        account::load_manifest(&b.e.live.as_ref().unwrap().store, &b.id()).unwrap().unwrap().1
+    }
+
+    /// `b`'s address key set after a rotation.
+    fn rotated(b: &mut Eng) -> AddressKeySet {
+        let live = b.e.live.as_mut().unwrap();
+        live.store.conn().execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = ?1 WHERE id = 1", [T0 as i64]).unwrap();
+        account::rotation_tick(&mut live.store, &live.account, T0, &mut *b.e.plat.rng).unwrap().expect("rotated").aks
+    }
+
+    /// The bundles `m` builds for one row to each of `to`, minted as `build_pending` mints them.
+    fn built(m: &mut Eng, to: &[[u8; 32]]) -> Vec<Bundle> {
+        let (me, mut from_worker) = mpsc::unbounded_channel();
+        m.e.me = me;
+        m.e.refresh_contacts();
+        let live = m.e.live.as_ref().unwrap();
+        for (i, a) in to.iter().enumerate() {
+            let env = vec![i as u8 + 1; ENVELOPE_LEN];
+            live.store.conn().execute("INSERT INTO outbox (envelope, to_account, to_device, created_ms, kind, expiry_ms) VALUES (?1, ?2, ?3, ?4, 0, 0)", params![env, &a[..], &[7u8; 16][..], T0 as i64]).unwrap();
+        }
+        m.e.build_pending(T0);
+        let mut out = Vec::new();
+        while out.len() < to.len() {
+            let Some(EngineInput::Built(v)) = from_worker.blocking_recv() else { panic!("the worker stopped") };
+            out.extend(v);
+        }
+        out.sort_by_key(|(row, _, _)| *row);
+        out.into_iter().map(|(_, b, _)| b).collect()
+    }
+
+    /// Orch's condition (M5a §5.3): a mailbox lists the mailbox tags of the owner it serves in its
+    /// interest filter, so a bundle of its own under one of them shows whoever gets it that this
+    /// device wrote it. No own bundle carries a tag that the filter lists now or lists in one of
+    /// the next 3 epochs: not one to the served owner, and not one to a third contact whose set has
+    /// that key (a contact may give this mailbox any key as its own). The owner's other mailbox
+    /// takes all the slots; a contact with no other mailbox gets a bundle as one without mailboxes
+    /// has, with the usual lifetime. The same for a duty that is released or whose quota holds
+    /// nothing, though the filter lists nothing for it.
+    #[test]
+    fn no_own_bundle_carries_a_mailbox_tag_that_this_device_serves() {
+        const DAY: u64 = 86_400_000;
+        let keys = |ks: &[u8]| ks.iter().map(|k| SecretKey32::from_bytes([*k; 32])).collect::<Vec<_>>();
+        for (i, duty) in ["serving", "quota 0", "released"].into_iter().enumerate() {
+            let i = i as u64;
+            let mut m = engine(&format!("own-tags-{i}"), 161 + i);
+            let (v, w, x) = ([0x71u8; 32], [0x72; 32], [0x73; 32]);
+            for (c, ks) in [(&v, &[5u8, 6][..]), (&w, &[5]), (&x, &[8])] {
+                let mut set = m.set();
+                set.tag_key = SecretKey32::from_bytes([c[0] ^ 0xFF; 32]);
+                set.mbox_keys = keys(ks);
+                m.add(c, &set);
+            }
+            m.mailbox(&v, ctype::MAILBOX_ASK, ask(0, 5, if duty == "quota 0" { 0 } else { 1 << 20 }), T0);
+            if duty == "released" {
+                m.mailbox(&v, ctype::MAILBOX_RELEASE, hp_wire::sync::MailboxRelease { slot: 0 }.encode().unwrap().to_vec(), T0 + 1);
+            }
+            let duties = mailbox_store::duties(&m.e.live.as_ref().unwrap().store).unwrap();
+            assert_eq!(duties.iter().map(|d| d.serving).collect::<Vec<_>>(), [duty != "released"], "control: {duty}");
+            // what the filter lists today and in the next 3 epochs
+            let of = |k: u8, n: u64| (0..n).map(|e| hp_crypto::tag(&SecretBytes::from_array([k; 32]), hp_crypto::TagKind::Mailbox, T0 / DAY + e)).collect::<BTreeSet<[u8; 8]>>();
+            let served = of(5, 7);
+            assert!(m.e.live.as_ref().unwrap().router.duty_tags().iter().all(|t| served.contains(t)));
+            assert_eq!(m.duty_tags(), if duty == "serving" { 4 } else { 0 });
+            let to: Vec<[u8; 32]> = [v, w, x].into_iter().cycle().take(6).collect();
+            for (b, a) in built(&mut m, &to).iter().zip(&to) {
+                assert!(b.tags().iter().all(|t| !served.contains(t)), "{duty}: a tag this device's own filter lists");
+                let life = u64::from(b.expiry()) * 60_000 - T0;
+                if *a == w {
+                    assert!(b.tags()[1..4].iter().all(|t| !of(6, 7).contains(t) && !of(8, 7).contains(t)), "random slots");
+                    assert_eq!(life, outbound::LIFETIME_MS, "{duty}: the usual lifetime, as without mailboxes");
+                } else {
+                    let other = of(if *a == v { 6 } else { 8 }, 3);
+                    assert_eq!(b.tags()[1..4].iter().copied().collect::<BTreeSet<_>>(), other, "{duty}: the other mailbox takes the slots");
+                    assert!(life > 20 * DAY, "{duty}: the mailbox lifetime");
+                }
+            }
+        }
+    }
+
+    /// Orch's condition (M5a §5.4): a contact of the owner claims the tags of the owner's device on a
+    /// link and takes an account-tag bundle: it stays on offer to the device itself. The device's
+    /// link, bound to it in a session (`apply_bindings`), is what the router records a hand-over
+    /// on; after that link went down and came back, the device is not given it again.
+    #[test]
+    fn a_hand_over_counts_only_on_the_owner_devices_bound_link() {
+        use hp_crypto::{postage_mint, tag, TagKind};
+        use hp_wire::{BundleFields, BundleKind, Payload};
+        const DAY: u64 = 86_400_000;
+        let (mut m, b) = served_owner("duty-proof", 131);
+        m.e.refresh_contacts();
+        let (dev, k, owner) = (device_id(&b), b.set().tag_key, b.id());
+        let key = |b: &[u8; 32]| SecretBytes::from_array(*b);
+        let tags = [tag(&key(k.expose_secret()), TagKind::Account, T0 / DAY), tag(&key(&[5; 32]), TagKind::Mailbox, T0 / DAY), [1; 8], [2; 8], [3; 8]];
+        let mut x = Bundle::new(
+            BundleKind::Msg,
+            BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: ((T0 + 20 * DAY) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new([4; 408])) },
+        )
+        .unwrap();
+        x.set_postage_nonce(postage_mint(x.bundle_id(), POSTAGE_BITS_MSG).unwrap());
+        let id = *x.bundle_id();
+        m.e.live.as_mut().unwrap().router.step(RIn::OracleBundle { bundle: x }, T0, &mut TestRng::seeded(1));
+        assert!(meets(&mut m, id, &k, dev, 901, T0 + 6 * DAY + 1_000), "control: a claim gets a copy");
+        assert!(meets(&mut m, id, &k, dev, 902, T0 + 6 * DAY + 10_000), "and leaves it on offer");
+        let bind = |m: &mut Eng, link: u64, now: u64| {
+            let live = m.e.live.as_mut().unwrap();
+            live.link_bind.insert(link, BindValues { dialed: true, own: [link as u8; 16], other: [link as u8 ^ 0xFF; 16] });
+            live.bindings_in.push((owner, dev, true, [link as u8 ^ 0xFF; 16], None));
+            live.apply_bindings(now, &mut *m.e.plat.rng);
+            assert_eq!(live.bound.get(&link), Some(&(owner, dev)), "control: bound");
+        };
+        bind(&mut m, 903, T0 + 6 * DAY + 20_000);
+        assert!(meets(&mut m, id, &k, dev, 903, T0 + 6 * DAY + 20_000), "the device itself still gets it");
+        m.e.live.as_mut().unwrap().bound.remove(&903);
+        bind(&mut m, 904, T0 + 6 * DAY + 30_000);
+        assert!(!meets(&mut m, id, &k, dev, 904, T0 + 6 * DAY + 30_000), "once");
+    }
+
+    /// A binding that ends (its device was revoked, or its contact is gone) ends for the mailbox
+    /// hand-overs too: the router once kept the device as proven on that link (merge of 6d with the
+    /// end of bindings).
+    #[test]
+    fn a_link_whose_binding_ended_is_no_proven_owners_link() {
+        let (mut m, b) = served_owner("duty-unbound", 131);
+        m.e.refresh_contacts();
+        let (owner, dev) = (b.id(), device_id(&b));
+        let live = m.e.live.as_mut().unwrap();
+        live.link_bind.insert(905, BindValues { dialed: true, own: [5; 16], other: [6; 16] });
+        live.bindings_in.push((owner, dev, true, [6; 16], None));
+        live.apply_bindings(T0 + 1, &mut TestRng::seeded(1));
+        assert_eq!(live.router.link_device(905), Some((owner, dev)), "control: proven");
+        live.dev.known.retain(|k| k.account != owner);
+        live.drop_stale_bindings(T0 + 2, &mut TestRng::seeded(2));
+        assert_eq!((live.bound.get(&905), live.router.link_device(905), live.router.is_bound(905)), (None, None, false));
+    }
+
+    /// The review of 6d (bug A): a served owner's new address key set gives the router the duty
+    /// with its new tag key at once, so what is stored for the owner under the new device tags is
+    /// handed over. It once waited for another duty change or a restart.
+    #[test]
+    fn a_served_owners_new_set_reaches_the_router_and_its_bundles_are_handed_over() {
+        let (mut m, mut b) = served_owner("duty-rotate", 121);
+        let (dev, old) = (device_id(&b), b.set());
+        assert!(handed_over(&mut m, &old.tag_key, dev, 1), "control: handed over under the set of the ask");
+        let set = rotated(&mut b);
+        control(&mut m, &b.id(), ctype::ADDRESS_KEY_SET, set.encode().unwrap().to_vec(), dev, T0 + 1);
+        assert!(handed_over(&mut m, &set.tag_key, dev, 2), "handed over under the owner's new set");
+    }
+
+    /// What a mailbox holds under the owner's previous set goes to the owner's devices: to one with
+    /// the new set (its old one no longer listened on), and to one that missed the rotation. One
+    /// that claims the old set's tags gets nothing made under the new one.
+    #[test]
+    fn what_is_held_under_the_owners_previous_set_is_handed_over() {
+        let (mut m, mut b) = served_owner("duty-prev", 127);
+        let (dev, old) = (device_id(&b), b.set());
+        let set = rotated(&mut b);
+        control(&mut m, &b.id(), ctype::ADDRESS_KEY_SET, set.encode().unwrap().to_vec(), dev, T0 + 1);
+        assert!(handed_over_to(&mut m, &old.tag_key, &set.tag_key, dev, 1), "to a device with the new set");
+        assert!(handed_over_to(&mut m, &old.tag_key, &old.tag_key, dev, 2), "to one that missed the rotation");
+        assert!(!handed_over_to(&mut m, &set.tag_key, &old.tag_key, dev, 3), "nothing of the new set for the old one's tags");
+        // after a start too: the duties are built from the stored sets
+        m.e.live.as_mut().unwrap().set_duties(T0 + 2, &mut TestRng::seeded(1));
+        assert!(handed_over_to(&mut m, &old.tag_key, &set.tag_key, dev, 4));
+    }
+
+    /// The owner's end (M5a §5.2): after a rotation the account's old mailbox keys are held, and a
+    /// bundle under one goes to the session, also once the old set itself is deleted (its
+    /// listening ended) and the keys are only held; they are in no interest filter. When their
+    /// hold ends they are gone from the router and the store.
+    #[test]
+    fn an_own_device_takes_what_a_mailbox_held_under_its_old_keys() {
+        const DAY: u64 = 86_400_000;
+        let mut b = engine("duty-held", 129);
+        {
+            // a set with a mailbox key, as after an accept
+            let live = b.e.live.as_mut().unwrap();
+            let k = live.store.sealer().seal(&mut TestRng::seeded(1), "mailbox_own", "key_sealed", &[0], &[9; 32]).unwrap();
+            live.store.conn().execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (0, ?1, ?2, 2, 5)", params![&[3u8; 32][..], k]).unwrap();
+            account::mailbox_update_tick(&mut live.store, &live.account, T0, &mut TestRng::seeded(2)).unwrap().expect("the key is in the set");
+        }
+        assert_eq!(b.set().mbox_keys[0].expose_secret(), &[9; 32]);
+        rotated(&mut b);
+        let opens = |b: &mut Eng, seed: u8, now: u64| -> bool {
+            use hp_crypto::{postage_mint, tag, TagKind};
+            use hp_wire::{BundleFields, BundleKind, Payload};
+            // to an own device, but under a set this device no longer has: slot 0 tells nothing
+            let tags = [[seed; 8], tag(&SecretBytes::from_array([9; 32]), TagKind::Mailbox, T0 / DAY), [seed ^ 0x55; 8], [seed ^ 0xAA; 8], [seed ^ 0x33; 8]];
+            let mut x = Bundle::new(
+                BundleKind::Msg,
+                BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: ((T0 + 60 * DAY) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new([seed; 408])) },
+            )
+            .unwrap();
+            x.set_postage_nonce(postage_mint(x.bundle_id(), POSTAGE_BITS_MSG).unwrap());
+            let live = b.e.live.as_mut().unwrap();
+            live.router.step(RIn::OracleBundle { bundle: x }, now, &mut TestRng::seeded(3)).iter().any(|o| matches!(o, ROut::ToSession { .. }))
+        };
+        let at = |b: &mut Eng, now: u64| {
+            b.e.plat.clock = Arc::new(At(now));
+            let live = b.e.live.as_mut().unwrap();
+            account::rotation_tick(&mut live.store, &live.account, now, &mut TestRng::seeded(4)).unwrap();
+            b.e.refresh_extra_tags();
+        };
+        at(&mut b, T0);
+        let mbox: Vec<[u8; 8]> = (0..4).map(|i| hp_crypto::tag(&SecretBytes::from_array([9; 32]), hp_crypto::TagKind::Mailbox, T0 / DAY + i)).collect();
+        assert!(b.e.live.as_ref().unwrap().router.listen_tags().iter().all(|t| !mbox.contains(t)), "never advertised");
+        assert!(opens(&mut b, 1, T0), "right after the rotation");
+        at(&mut b, T0 + 20 * DAY);
+        assert!(opens(&mut b, 2, T0 + 20 * DAY), "after its old set is gone");
+        at(&mut b, T0 + 40 * DAY);
+        let live = b.e.live.as_ref().unwrap();
+        assert_eq!(live.store.conn().query_row("SELECT count(*) FROM mailbox_key_held", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "deleted at the end of their hold");
+        assert!(!opens(&mut b, 3, T0 + 40 * DAY));
+    }
+
+    /// The same for a manifest that adds a device of the served owner.
+    #[test]
+    fn a_served_owners_new_device_gets_what_its_mailbox_holds() {
+        let (mut m, mut b) = served_owner("duty-link", 123);
+        let set = b.set();
+        let d2 = hp_identity::keys::DeviceKeys::generate(&mut TestRng::seeded(9), &[]);
+        let id2 = d2.device_id;
+        let live = b.e.live.as_ref().unwrap();
+        let keys = live.account.aik(&live.store, &mut *b.e.plat.vault, &mut NoAuth).unwrap();
+        let (cur, _) = account::load_manifest(&live.store, &live.account.account_id).unwrap().unwrap();
+        let mut devs = cur.devices.clone();
+        devs.push(Account { account_id: live.account.account_id, aik_pub: keys.aik_pub.clone(), device: d2, display_name: String::new() }.device_entry(2));
+        let m2 = hp_identity::manifest::build_manifest(&keys.aik, devs, vec![], cur.version, T0 / 1000, &mut TestRng::seeded(10)).unwrap();
+        control(&mut m, &b.id(), ctype::MANIFEST, m2, device_id(&b), T0 + 1);
+        assert!(handed_over(&mut m, &set.tag_key, id2, 3), "handed over to the owner's new device");
+    }
+
+    /// Only a served owner's set or manifest sets the duties again: another contact's causes no
+    /// router step (the router's duties, emptied by hand here, stay empty).
+    #[test]
+    fn a_contact_that_is_not_served_sets_no_duties() {
+        let (mut m, mut b) = served_owner("duty-other", 125);
+        let mut c = engine("duty-other-c", 145);
+        m.add(&c.id(), &c.set());
+        m.e.live.as_mut().unwrap().router.step(RIn::SetDuties(vec![]), T0, &mut TestRng::seeded(1));
+        assert_eq!(m.duty_tags(), 0);
+        let (cd, cm) = (device_id(&c), manifest(&c));
+        control(&mut m, &c.id(), ctype::MANIFEST, cm, cd, T0 + 1);
+        let set = rotated(&mut c);
+        control(&mut m, &c.id(), ctype::ADDRESS_KEY_SET, set.encode().unwrap().to_vec(), cd, T0 + 2);
+        assert_eq!(account::current_aks(&m.e.live.as_ref().unwrap().store, &c.id()).unwrap().unwrap().aks_version, set.aks_version, "control: the set is taken");
+        assert_eq!(m.duty_tags(), 0, "no SetDuties for a contact that is not served");
+        let (bd, set) = (device_id(&b), rotated(&mut b));
+        control(&mut m, &b.id(), ctype::ADDRESS_KEY_SET, set.encode().unwrap().to_vec(), bd, T0 + 3);
+        assert_eq!(m.duty_tags(), 4, "the served owner's set does");
+    }
+
+    /// Whether a command or a setting turns mailbox duty off. Every variant is listed (the match
+    /// has no wildcard), so a new one cannot be added without being classed here (D17).
+    fn turns_duty_off(c: &Command) -> bool {
+        match c {
+            Command::SetSetting(s) => match s {
+                api::Setting::ReadReceipts(_) | api::Setting::LinkPreviews(_) | api::Setting::DisappearDefault(_) | api::Setting::DisplayName(_) => false,
+            },
+            // M5 ends the duty for the one blocked owner, never the duty itself
+            Command::Block { .. } => false,
+            Command::CreateAccount { .. }
+            | Command::RestoreAccount { .. }
+            | Command::ShowPhrase
+            | Command::CreateInvite { .. }
+            | Command::RevokeInvite { .. }
+            | Command::OpenInvite { .. }
+            | Command::AnswerRequest { .. }
+            | Command::Unblock { .. }
+            | Command::SendText { .. }
+            | Command::React { .. }
+            | Command::Edit { .. }
+            | Command::Delete { .. }
+            | Command::Forward { .. }
+            | Command::MarkRead { .. }
+            | Command::SetTyping { .. }
+            | Command::SetDisappearing { .. }
+            | Command::FetchPreview { .. }
+            | Command::ListConversations
+            | Command::LoadMessages { .. }
+            | Command::RevokeDevice { .. }
+            | Command::LinkDevice
+            | Command::JoinWithCode { .. }
+            | Command::ConfirmJoin { .. }
+            | Command::ConfirmLink { .. }
+            | Command::CancelLink
+            | Command::Stats
+            | Command::Foreground(_)
+            | Command::Shutdown => false,
+            #[cfg(feature = "sim")]
+            Command::DropDevlinkLink | Command::SimLan(_) => false,
+        }
+    }
+
+    /// Test M7 (D17): no setting or command turns duty off. Every `Setting` (and the foreground
+    /// switch) is applied to a device serving an owner; its duty and tags stay.
+    #[test]
+    fn m7_no_setting_or_command_turns_duty_off() {
+        let settings = vec![
+            api::Setting::ReadReceipts(false),
+            api::Setting::LinkPreviews(false),
+            api::Setting::DisappearDefault(3_600),
+            api::Setting::DisplayName("E2".into()),
+        ];
+        let mut cmds: Vec<Command> = settings.into_iter().map(Command::SetSetting).collect();
+        cmds.extend([Command::Foreground(false), Command::Foreground(true), Command::Stats, Command::ListConversations]);
+        assert!(cmds.iter().all(|c| !turns_duty_off(c)));
+        let (mut m, b) = serving("duty-m7", 105);
+        for (i, c) in cmds.into_iter().enumerate() {
+            m.e.command(i as u64 + 1, c);
+            assert_eq!(m.duty_tags(), 4, "command {i}");
+        }
+        let ds = mailbox_store::duties(&m.e.live.as_ref().unwrap().store).unwrap();
+        assert_eq!((ds.len(), ds[0].owner, ds[0].serving), (1, b, true));
+    }
+
+    /// Test M3 (driver part; the 100 000 random bundles over 8 owners are `hp-route`'s
+    /// `m3_quotas_hold_over_100000_random_bundles_and_a_ninth_owner_is_full`): a mailbox serving 8
+    /// owners at its total cap keeps the relay-store invariant and answers a ninth owner `full`;
+    /// that owner's own driver takes another contact for the slot. Each served owner's bucket has
+    /// the quota it asked for, clamped (Q-6d-2).
+    #[test]
+    fn m3_a_ninth_owner_past_the_cap_is_answered_full_and_takes_another_contact() {
+        let mut m = engine("duty-m3", 107);
+        let mut o = engine("duty-m3-o", 117);
+        let (mid, mset, oid, oset) = (m.id(), m.set(), o.id(), o.set());
+        let owners: Vec<[u8; 32]> = (0..8u8).map(|i| [0x10 + i; 32]).collect();
+        for w in &owners {
+            m.add(w, &oset);
+        }
+        m.add(&oid, &oset);
+        for (i, w) in owners.iter().enumerate() {
+            let out = m.on_control(w, ctype::MAILBOX_ASK, &ask(i as u8 % 5, 0x40 + i as u8, (i as u64 + 1) << 20), T0);
+            assert!(out.duties, "owner {i} taken");
+            let a = MailboxAnswer::decode(&out.sends[0].payload).unwrap();
+            assert!(a.accept);
+        }
+        // the owners' bundles fill the mailbox storage to its cap
+        let live = m.e.live.as_mut().unwrap();
+        let ds = mailbox_store::duties(&live.store).unwrap();
+        assert_eq!(ds.len(), 8);
+        let r = live.store.relay();
+        for (i, d) in ds.iter().enumerate() {
+            assert_eq!(d.quota, (owners.iter().position(|w| *w == d.owner).unwrap() as u64 + 1) << 20, "the asked quota");
+            let b = r.ensure_bucket(BucketKind::Mailbox, &d.owner, d.quota).unwrap();
+            r.put(b, &[i as u8; 16], 0, T0, T0 + 30 * 24 * HOUR, &vec![0u8; 4_000], hp_store::PutPolicy::Reject).unwrap();
+        }
+        r.check_invariant().unwrap();
+        let used = r.kind_used(BucketKind::Mailbox).unwrap();
+        // the total cap: 10 % of the free disk, read at the driver's first tick (`free_disk_bytes`)
+        live.duty = crate::duty::Driver::new(&live.store, u64::MAX);
+        live.duty.tick(&mut live.store, &live.account, live.repair.hash_key(), || Some(used * 10), T0, &mut *m.e.plat.rng);
+        assert_eq!(live.duty.cap(), used);
+        // the owner: six contacts seen over the last day, the mailbox the most
+        let now_h = T0 / HOUR + 100;
+        let now = now_h * HOUR;
+        let others: Vec<[u8; 32]> = (1..6u8).map(|i| [0x60 + i; 32]).collect();
+        o.add(&mid, &mset);
+        for c in &others {
+            o.add(c, &mset);
+        }
+        let ids: Vec<[u8; 32]> = std::iter::once(mid).chain(others.iter().copied()).collect();
+        {
+            let live = o.e.live.as_mut().unwrap();
+            for h in now_h - 23..=now_h {
+                for (i, id) in ids.iter().enumerate() {
+                    mailbox_store::record_seen(&mut live.store, id, h * HOUR, (h % 24) >= i as u64 * 3).unwrap();
+                }
+            }
+        }
+        let live = o.e.live.as_mut().unwrap();
+        let out = live.duty.tick(&mut live.store, &live.account, live.repair.hash_key(), || None, now, &mut *o.e.plat.rng);
+        let asks: Vec<&crate::duty::Send> = out.sends.iter().filter(|s| s.ctype == ctype::MAILBOX_ASK).collect();
+        assert_eq!(asks.len(), 5, "five mailboxes asked");
+        assert!(!asks.iter().any(|s| s.to == others[4]), "the sixth contact is not asked");
+        let to_m = asks.iter().find(|s| s.to == mid).expect("the mailbox is asked").payload.to_vec();
+        let slot = MailboxAsk::decode(&to_m).unwrap().slot;
+        // past its cap, the mailbox answers the ninth owner `full`
+        let out = m.on_control(&oid, ctype::MAILBOX_ASK, &to_m, now);
+        assert!(!out.duties);
+        assert_eq!((out.sends.len(), out.sends[0].to, out.sends[0].ctype), (1, oid, ctype::MAILBOX_ANSWER));
+        let full = out.sends[0].payload.to_vec();
+        assert_eq!(MailboxAnswer::decode(&full).unwrap(), MailboxAnswer { slot, accept: false });
+        assert_eq!(mailbox_store::duties(&m.e.live.as_ref().unwrap().store).unwrap().len(), 8);
+        m.e.live.as_mut().unwrap().store.relay().check_invariant().unwrap();
+        // the owner takes another contact for that slot
+        let out = o.on_control(&mid, ctype::MAILBOX_ANSWER, &full, now + 1);
+        let again: Vec<(&[u8; 32], u8)> = out.sends.iter().filter(|s| s.ctype == ctype::MAILBOX_ASK).map(|s| (&s.to, MailboxAsk::decode(&s.payload).unwrap().slot)).collect();
+        assert_eq!(again, vec![(&others[4], slot)]);
+    }
+}
+
 /// M5a R1 (orch and the Stand-in's ruling): `RevokeDevice` leaves the engine answering at once
 /// (the AIK signature is made off its thread); the revoking manifest is committed and sent in an
 /// engine step of its own, and the new address key set in the next one; a contact that takes the
@@ -9059,10 +10089,10 @@ mod revoke_step_tests {
     /// rows addressed to own device `n`.
     fn at_b(rows: &[Row], own: &[u8; 32], n: &[u8; 16], b: &mut Device, tag: &mut u64, rng: &mut TestRng, now: u64) -> (Vec<(u8, Vec<u8>)>, usize) {
         let (got, to_n) = at_b_all(rows, own, n, b, tag, rng, now);
-        (got.into_iter().filter(|(c, _)| matches!(*c, ctype::MANIFEST | ctype::ADDRESS_KEY_SET)).collect(), to_n)
+        (got.into_iter().filter(|(c, _)| matches!(*c, ctype::MANIFEST | ctype::ADDRESS_KEY_SET | ctype::MAILBOX_ASK)).collect(), to_n)
     }
 
-    /// As `at_b`, with every content object B takes, of any type.
+    /// As `at_b`, with every content object B takes, of any type (and mailbox asks).
     pub(super) fn at_b_all(rows: &[Row], own: &[u8; 32], n: &[u8; 16], b: &mut Device, tag: &mut u64, rng: &mut TestRng, now: u64) -> (Vec<(u8, Vec<u8>)>, usize) {
         let (mut got, mut to_n) = (Vec::new(), 0);
         for (env, acc, dev) in rows {
@@ -9073,10 +10103,15 @@ mod revoke_step_tests {
             if acc == Some(&B[..]) && dev.is_none_or(|d| d == BD) {
                 *tag += 1;
                 for ev in b.deliver(*tag, env, now, rng) {
-                    if let SEv::Msg { content, .. } = ev
-                        && let Ok(o) = ContentObject::decode(&content)
-                    {
-                        got.push((o.ctype, o.payload.clone()));
+                    match ev {
+                        SEv::Msg { content, .. } => {
+                            if let Ok(o) = ContentObject::decode(&content) {
+                                got.push((o.ctype, o.payload.clone()));
+                            }
+                        }
+                        // 6d: a mailbox ask to B (B is one of E's mailboxes)
+                        SEv::Control { ctype: ct @ ctype::MAILBOX_ASK, payload, .. } => got.push((ct, payload.0.to_vec())),
+                        _ => {}
                     }
                 }
             }
@@ -9231,6 +10266,424 @@ mod revoke_step_tests {
         }
     }
 
+    /// 6d with R1: a revocation makes new mailbox keys; the ask with the new key goes to the
+    /// mailbox with the new set, in the step after the manifest's, never before the manifest.
+    #[test]
+    fn a_revocations_mailbox_asks_go_with_its_new_set_after_the_manifest() {
+        let mut w = world("rv-mbox", 97);
+        let own = w.o.e.account_id;
+        let n_id = w.o.n.device.device_id;
+        let now = T0 + 60_000;
+        // B is E's active mailbox in slot 0
+        let k = w.o.store_e.sealer().seal(&mut w.o.rng, "mailbox_own", "key_sealed", &[0], &[7; 32]).unwrap();
+        w.o.store_e.conn().execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (0, ?1, ?2, 2, 5)", hp_store::sql::params![&B[..], k]).unwrap();
+        let (dirs, vault) = (w.o.dirs.clone(), std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1))));
+        let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], Box::new(vault), now, 11);
+        eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
+        eng.commit_and_release();
+        assert!(run_until(&mut eng, &mut mer, &mut evr, 900, |e| matches!(e, Event::DeviceRevoked { .. })), "revoked");
+        let rows_a = outbox(&eng.live.as_ref().unwrap().store);
+        let (got, _) = at_b(&rows_a, &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+        assert_eq!(got.iter().filter(|(c, _)| *c == ctype::MANIFEST).count(), 1, "the manifest goes first");
+        assert!(!got.iter().any(|(c, _)| matches!(*c, ctype::ADDRESS_KEY_SET | ctype::MAILBOX_ASK)), "nothing of the new set in the manifest's step");
+        let live = eng.live.as_mut().unwrap();
+        if !live.dev.known.iter().any(|kn| kn.account == B) {
+            live.dev.known.push(b_known());
+        }
+        eng.tick(now);
+        eng.commit_and_release();
+        let rows_b = outbox(&eng.live.as_ref().unwrap().store);
+        let (got, to_n) = at_b(&rows_b[rows_a.len()..], &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+        assert_eq!(to_n, 0, "N gets nothing");
+        let asks: Vec<hp_wire::sync::MailboxAsk> = got.iter().filter(|(c, _)| *c == ctype::MAILBOX_ASK).map(|(_, p)| hp_wire::sync::MailboxAsk::decode(p).unwrap()).collect();
+        assert_eq!(asks.len(), 1, "B is asked once, with the set");
+        assert_eq!(asks[0].slot, 0);
+        assert_ne!(asks[0].key.expose_secret(), &[7; 32], "a new mailbox key");
+        let sets: Vec<_> = got.iter().filter(|(c, _)| *c == ctype::ADDRESS_KEY_SET).collect();
+        assert_eq!(sets.len(), 1, "the new set in the same step");
+        let set = hp_wire::AddressKeySet::decode(&sets[0].1).unwrap();
+        assert_eq!(set.mbox_keys.len(), 1);
+        assert_eq!(set.mbox_keys[0].expose_secret(), asks[0].key.expose_secret(), "the set names the asked key");
+        let _ = kill(eng);
+        drop(rt);
+        drop(w);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    const FAIL: &str = "CREATE TEMP TRIGGER rv_fail BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'injected storage error'); END";
+
+    /// B is E's active mailbox in slot 0 (key `[7; 32]`), and E has a third own device, whose id
+    /// this returns. E has no prekey of it, so the sync ops made for it stay in `sync_pending`.
+    fn mailbox_and_third_device(w: &mut World) -> [u8; 16] {
+        let own = w.o.e.account_id;
+        let k = w.o.store_e.sealer().seal(&mut w.o.rng, "mailbox_own", "key_sealed", &[0], &[7; 32]).unwrap();
+        w.o.store_e.conn().execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (0, ?1, ?2, 2, 5)", hp_store::sql::params![&B[..], k]).unwrap();
+        // B is seen all along, so the choice has no reason to release it
+        for h in 0..24 {
+            hp_identity::mailbox_store::record_seen(&mut w.o.store_e, &B, T0 - h * 3_600_000, true).unwrap();
+        }
+        w.o.store_e.conn().execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('mailbox_choice_ms', ?1)", [&T0.to_be_bytes()[..]]).unwrap();
+        let keys = w.o.e.aik(&w.o.store_e, &mut w.o.vault_e, &mut NoAuth).unwrap();
+        let dk = hp_identity::keys::DeviceKeys::generate(&mut TestRng::seeded(171), &[]);
+        let id = dk.device_id;
+        let entry = hp_identity::Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: dk, display_name: String::new() }.device_entry(3);
+        let (cur, _) = account::load_manifest(&w.o.store_e, &own).unwrap().unwrap();
+        let mut devs = cur.devices.clone();
+        devs.push(entry);
+        let m = hp_identity::manifest::build_manifest(&keys.aik, devs, vec![], cur.version, 1, &mut w.o.rng).unwrap();
+        account::accept_manifest(&mut w.o.store_e, &m, Some(&own), T0).unwrap();
+        id
+    }
+
+    /// B's device back into `known` (a key rotation's refresh reloads it from the stored
+    /// manifests, and the fixture stores none for B), so that what is sent to B reaches it.
+    fn know_b(eng: &mut Engine) {
+        let live = eng.live.as_mut().unwrap();
+        if !live.dev.known.iter().any(|k| k.account == B) {
+            live.dev.known.push(b_known());
+        }
+    }
+
+    /// The waiting sync ops for own device `d` of the own set and the mailbox slots: (kind, the
+    /// first mailbox key in it, the op id's counter).
+    fn key_ops(s: &Store, d: &[u8; 16]) -> Vec<(u8, [u8; 32], u64)> {
+        use hp_wire::sync::SyncBody;
+        let mut v = Vec::new();
+        for w in hp_identity::syncstore::waiting(s, d).unwrap() {
+            let (Some(id), Some(op)) = (w.id, w.op) else { continue };
+            match op.body {
+                SyncBody::AksUpdate(a) => v.push((w.kind, *a.set.mbox_keys[0].expose_secret(), id.counter)),
+                SyncBody::MailboxChoice(c) => v.push((w.kind, *c.key.expose_secret(), id.counter)),
+                _ => {}
+            }
+        }
+        v
+    }
+
+    /// `got` holds exactly the set and then one ask, for slot 0 with the set's own (new) key,
+    /// which it returns.
+    fn set_then_ask(got: &[(u8, Vec<u8>)]) -> [u8; 32] {
+        let kinds: Vec<u8> = got.iter().map(|(c, _)| *c).collect();
+        assert_eq!(kinds, vec![ctype::ADDRESS_KEY_SET, ctype::MAILBOX_ASK], "the new set, then its ask, each once");
+        let set = hp_wire::AddressKeySet::decode(&got[0].1).unwrap();
+        let ask = hp_wire::sync::MailboxAsk::decode(&got[1].1).unwrap();
+        assert_eq!((set.mbox_keys.len(), ask.slot), (1, 0));
+        let k = *ask.key.expose_secret();
+        assert_ne!(k, [7; 32], "a new mailbox key");
+        assert_eq!(set.mbox_keys[0].expose_secret(), &k, "the set names the asked key");
+        k
+    }
+
+    /// The two kinds of op, with the new key, wait for the third own device.
+    fn ops_with(s: &Store, d: &[u8; 16], key: &[u8; 32]) -> Vec<(u8, [u8; 32], u64)> {
+        use hp_wire::sync::sync_kind::{AKS_UPDATE, MAILBOX_CHOICE};
+        let ops = key_ops(s, d);
+        let kinds: Vec<(u8, bool)> = ops.iter().map(|(k, x, _)| (*k, x == key)).collect();
+        assert_eq!(kinds, vec![(AKS_UPDATE, true), (MAILBOX_CHOICE, true)], "the kind 7 op and the kind 15 op, with the new key");
+        ops
+    }
+
+    fn end(w: World, eng: Engine, rt: tokio::runtime::Runtime) {
+        let dirs = w.o.dirs.clone();
+        let _ = kill(eng);
+        drop(rt);
+        drop(w);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// One tick at `now` and its commit; what of it reaches B, in order. Nothing goes to N once it
+    /// is revoked.
+    fn tick_at_b(w: &mut World, eng: &mut Engine, now: u64) -> Vec<(u8, Vec<u8>)> {
+        let (own, n_id) = (w.o.e.account_id, w.o.n.device.device_id);
+        let before = outbox(&eng.live.as_ref().unwrap().store).len();
+        eng.tick(now);
+        eng.commit_and_release();
+        let s = &eng.live.as_ref().unwrap().store;
+        let rows = outbox(s);
+        let (got, to_n) = at_b(&rows[before..], &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+        let listed = account::load_manifest(s, &own).unwrap().unwrap().0.devices.iter().any(|d| d.device_id == n_id);
+        assert!(listed || to_n == 0, "N gets nothing");
+        got
+    }
+
+    /// N revoked from E, whose mailbox is B and whose third own device is returned: the manifest's
+    /// step is committed (B has the manifest and nothing else) and nothing of the new set was made.
+    fn revoked_with_a_mailbox(name: &str, seed: u64, now: u64) -> (World, Engine, tokio::runtime::Runtime, [u8; 16]) {
+        let mut w = world(name, seed);
+        let own = w.o.e.account_id;
+        let n_id = w.o.n.device.device_id;
+        let c_id = mailbox_and_third_device(&mut w);
+        let vault = std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1)));
+        let (mut eng, rt, mut mer, mut evr) = start(&w.o.dirs[0], Box::new(vault), now, seed);
+        eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
+        eng.commit_and_release();
+        assert!(run_until(&mut eng, &mut mer, &mut evr, 900, |e| matches!(e, Event::DeviceRevoked { .. })), "revoked");
+        let s = &eng.live.as_ref().unwrap().store;
+        let (got, _) = at_b(&outbox(s), &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+        assert_eq!(got.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![ctype::MANIFEST], "only the manifest");
+        assert!(key_ops(s, &c_id).is_empty(), "no op of the new set before the manifest's commit");
+        know_b(&mut eng);
+        (w, eng, rt, c_id)
+    }
+
+    /// The review of 6d (bug B): a stop between the commit of a revocation's manifest and its set
+    /// step. The next start sends the set, the ask with the new mailbox key and the ops for the own
+    /// other devices, each once. The asks and the ops once lived only in memory: contacts then used
+    /// mailbox keys that no mailbox got, and the other own devices kept the ones N knows.
+    #[test]
+    fn a_stop_before_the_set_step_still_sends_the_asks_and_the_ops_after_a_restart() {
+        let now = T0 + 60_000;
+        let (mut w, eng, rt, c_id) = revoked_with_a_mailbox("rv-ask-stop", 131, now);
+        let vault = kill(eng);
+        drop(rt);
+        let now2 = now + 60_000;
+        let (mut eng, rt, _mer, _evr) = start(&w.o.dirs[0], vault, now2, 132);
+        let key = set_then_ask(&tick_at_b(&mut w, &mut eng, now2));
+        let ops = ops_with(&eng.live.as_ref().unwrap().store, &c_id, &key);
+        // and once only: at the next minute's check, and after another start
+        know_b(&mut eng);
+        assert!(tick_at_b(&mut w, &mut eng, now2 + 60_000).is_empty());
+        let vault = kill(eng);
+        drop(rt);
+        let now3 = now2 + 120_000;
+        let (mut eng, rt, _mer, _evr) = start(&w.o.dirs[0], vault, now3, 133);
+        assert!(tick_at_b(&mut w, &mut eng, now3).is_empty(), "nothing more after another start");
+        assert_eq!(key_ops(&eng.live.as_ref().unwrap().store, &c_id), ops, "no op made again");
+        end(w, eng, rt);
+    }
+
+    /// The crash points around a new set's step: a revocation's (right after the commit of its
+    /// manifest, and right before the commit of its set step) and an ordinary rotation's (right
+    /// before the commit of its rows). The next start sends the set and the ask with the new
+    /// mailbox key, once, and makes the kind 7 and kind 15 ops, once; the manifest's rows were
+    /// committed before all of it, or, for the rotation, there is none.
+    #[cfg(feature = "crash-points")]
+    #[test]
+    fn a_crash_around_the_set_step_loses_no_set_ask_or_op() {
+        use super::CrashAt;
+        for (i, point) in ["after the manifest", "before the set step's commit", "a rotation"].into_iter().enumerate() {
+            let seed = 150 + 5 * i as u64;
+            let now = T0 + 60_000;
+            let mut w = world(&format!("rv-ask-crash-{i}"), seed);
+            let (own, n_id) = (w.o.e.account_id, w.o.n.device.device_id);
+            let c_id = mailbox_and_third_device(&mut w);
+            if i == 2 {
+                w.o.store_e.conn().execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = ?1 WHERE id = 1", [now as i64]).unwrap();
+            }
+            let vault = std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1)));
+            let (mut eng, rt, mut mer, mut evr) = start(&w.o.dirs[0], Box::new(vault), now, seed + 1);
+            if i < 2 {
+                eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
+                eng.commit_and_release();
+                if i == 0 {
+                    eng.cfg.crash = Some(CrashAt::MainCommit(eng.crash_n[0] + 1));
+                }
+                assert!(run_until(&mut eng, &mut mer, &mut evr, 900, |e| matches!(e, Event::DeviceRevoked { .. })), "revoked");
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while i == 0 && !eng.crashed && Instant::now() < deadline {
+                    let _ = run_until(&mut eng, &mut mer, &mut evr, 1, |_| false);
+                }
+            }
+            if i > 0 {
+                know_b(&mut eng);
+                assert_eq!(eng.crash_n[3], 0, "{point}: no set was sent before");
+                eng.cfg.crash = Some(CrashAt::BeforeSetCommit(1));
+                eng.tick(now);
+                eng.commit_and_release();
+            }
+            assert!(eng.crashed, "{point}: stopped at the point");
+            let rows = outbox(&eng.live.as_ref().unwrap().store);
+            let (got, to_n) = at_b(&rows, &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+            assert_eq!(got.iter().map(|(c, _)| *c).collect::<Vec<_>>(), if i < 2 { vec![ctype::MANIFEST] } else { vec![] }, "{point}: committed before it");
+            assert_eq!(to_n, 0, "{point}: N gets nothing");
+            let vault = kill(eng);
+            drop(rt);
+            let now2 = now + 60_000;
+            let (mut eng, rt, _mer, _evr) = start(&w.o.dirs[0], vault, now2, seed + 2);
+            let key = set_then_ask(&tick_at_b(&mut w, &mut eng, now2));
+            let ops = ops_with(&eng.live.as_ref().unwrap().store, &c_id, &key);
+            assert_eq!(account::set_owed(&eng.live.as_ref().unwrap().store).unwrap(), account::SetOwed::default(), "{point}: nothing owed any more");
+            // and nothing again at the next check, or after another start
+            know_b(&mut eng);
+            assert!(tick_at_b(&mut w, &mut eng, now2 + 60_000).is_empty(), "{point}: once");
+            let vault = kill(eng);
+            drop(rt);
+            let now3 = now2 + 120_000;
+            let (mut eng, rt, _mer, _evr) = start(&w.o.dirs[0], vault, now3, seed + 3);
+            assert!(tick_at_b(&mut w, &mut eng, now3).is_empty(), "{point}: nothing after another start");
+            assert_eq!(key_ops(&eng.live.as_ref().unwrap().store, &c_id), ops, "{point}: no op made again");
+            end(w, eng, rt);
+        }
+    }
+
+    /// Bug B without a stop: the commit of the set step fails once. The next minute's check sends
+    /// the set and the ask again; the ops, stored in their own transactions, are not made twice.
+    #[test]
+    fn a_failed_commit_of_the_set_step_sends_the_asks_again() {
+        let now = T0 + 60_000;
+        let (mut w, mut eng, rt, c_id) = revoked_with_a_mailbox("rv-ask-fail", 134, now);
+        eng.live.as_ref().unwrap().store.conn().execute_batch(FAIL).unwrap();
+        assert!(tick_at_b(&mut w, &mut eng, now).is_empty(), "nothing goes with the failed commit");
+        let before = key_ops(&eng.live.as_ref().unwrap().store, &c_id);
+        eng.live.as_ref().unwrap().store.conn().execute_batch("DROP TRIGGER rv_fail").unwrap();
+        know_b(&mut eng);
+        let key = set_then_ask(&tick_at_b(&mut w, &mut eng, now + 60_000));
+        let ops = ops_with(&eng.live.as_ref().unwrap().store, &c_id, &key);
+        assert_eq!(ops, before, "the ops of the failed step stand, not made again");
+        know_b(&mut eng);
+        assert!(tick_at_b(&mut w, &mut eng, now + 120_000).is_empty(), "once");
+        end(w, eng, rt);
+    }
+
+    /// Bug B for an ordinary rotation: a stop after the rotation and before the commit of its
+    /// sends. The next start asks the mailbox with the new key.
+    #[test]
+    fn a_stop_before_an_ordinary_rotations_commit_still_sends_its_asks_after_a_restart() {
+        let mut w = world("rot-ask-stop", 135);
+        let c_id = mailbox_and_third_device(&mut w);
+        let now = T0 + 60_000;
+        w.o.store_e.conn().execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = ?1 WHERE id = 1", [now as i64]).unwrap();
+        let vault = std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1)));
+        let (mut eng, rt, _mer, _evr) = start(&w.o.dirs[0], Box::new(vault), now, 136);
+        eng.tick(now);
+        let s = &eng.live.as_ref().unwrap().store;
+        let pending: Option<i64> = s.conn().query_row("SELECT pending_since_ms FROM rotation_state WHERE id = 1", [], |r| r.get(0)).unwrap();
+        assert!(pending.is_none(), "control: the rotation ran");
+        assert!(outbox(s).is_empty(), "the stop comes before the commit");
+        let vault = kill(eng);
+        drop(rt);
+        let now2 = now + 60_000;
+        let (mut eng, rt, _mer, _evr) = start(&w.o.dirs[0], vault, now2, 137);
+        let key = set_then_ask(&tick_at_b(&mut w, &mut eng, now2));
+        let _ = ops_with(&eng.live.as_ref().unwrap().store, &c_id, &key);
+        know_b(&mut eng);
+        assert!(tick_at_b(&mut w, &mut eng, now2 + 60_000).is_empty(), "once");
+        end(w, eng, rt);
+    }
+
+    /// A mailbox update (an accepted mailbox's key goes into the set) changes no mailbox key: its
+    /// set goes with its kind 7 op, also after a stop before the commit, and asks no mailbox.
+    #[test]
+    fn a_mailbox_updates_op_goes_after_a_stop_and_it_asks_no_mailbox() {
+        let mut w = world("upd-op-stop", 144);
+        let c_id = mailbox_and_third_device(&mut w);
+        let now = T0 + 60_000;
+        let vault = std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1)));
+        let (mut eng, rt, _mer, _evr) = start(&w.o.dirs[0], Box::new(vault), now, 145);
+        // the update's own transaction, then the stop: before its op, before its sends
+        let live = eng.live.as_mut().unwrap();
+        account::mailbox_update_tick(&mut live.store, &live.account, now, &mut TestRng::seeded(2)).unwrap().expect("a mailbox update");
+        assert!(key_ops(&live.store, &c_id).is_empty());
+        let vault = kill(eng);
+        drop(rt);
+        let (mut eng, rt, _mer, _evr) = start(&w.o.dirs[0], vault, now + 60_000, 146);
+        let got = tick_at_b(&mut w, &mut eng, now + 60_000);
+        assert_eq!(got.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![ctype::ADDRESS_KEY_SET], "the set, no ask");
+        let ops = key_ops(&eng.live.as_ref().unwrap().store, &c_id);
+        assert_eq!(ops.iter().map(|(k, x, _)| (*k, *x)).collect::<Vec<_>>(), vec![(hp_wire::sync::sync_kind::AKS_UPDATE, [7; 32])]);
+        know_b(&mut eng);
+        assert!(tick_at_b(&mut w, &mut eng, now + 120_000).is_empty(), "once");
+        assert_eq!(key_ops(&eng.live.as_ref().unwrap().store, &c_id), ops, "no op made again");
+        end(w, eng, rt);
+    }
+
+    /// The good case has no duplicates: after a revocation the set, one ask and one op of each
+    /// kind, and nothing more at the next checks or after a start.
+    #[test]
+    fn a_revocation_that_goes_well_asks_once_and_makes_each_op_once() {
+        let now = T0 + 60_000;
+        let (mut w, mut eng, rt, c_id) = revoked_with_a_mailbox("rv-ask-good", 138, now);
+        let key = set_then_ask(&tick_at_b(&mut w, &mut eng, now));
+        let ops = ops_with(&eng.live.as_ref().unwrap().store, &c_id, &key);
+        for i in 1..4 {
+            know_b(&mut eng);
+            assert!(tick_at_b(&mut w, &mut eng, now + i * 60_000).is_empty(), "check {i}");
+        }
+        let vault = kill(eng);
+        drop(rt);
+        let now2 = now + 300_000;
+        let (mut eng, rt, _mer, _evr) = start(&w.o.dirs[0], vault, now2, 139);
+        assert!(tick_at_b(&mut w, &mut eng, now2).is_empty(), "nothing more after a start");
+        assert_eq!(key_ops(&eng.live.as_ref().unwrap().store, &c_id), ops, "no op made again");
+        end(w, eng, rt);
+    }
+
+    /// The order rule after a stop with neither the manifest nor the set sent: both go in one
+    /// commit, the manifest first, the ask last. The ops (stored at once, they leave by themselves)
+    /// go to the third own device, reachable here, in that commit or later, never in one before it,
+    /// however often it fails.
+    #[test]
+    fn after_a_stop_with_nothing_sent_no_op_leaves_before_the_manifest() {
+        let mut w = world("rv-ask-both", 140);
+        let c_id = mailbox_and_third_device(&mut w);
+        let c_dsk = hp_identity::keys::DeviceKeys::generate(&mut TestRng::seeded(171), &[]).dsk;
+        let (c_rec, _) = hp_identity::prekey::create_spk(&c_dsk, c_id, 1, T0 / 1000, &mut w.o.rng).unwrap();
+        let own = w.o.e.account_id;
+        account::accept_prekey(&mut w.o.store_e, &own, &c_rec, T0).unwrap();
+        let to_c = super::known_from_manifest(&w.o.store_e, &own).into_iter().find(|k| k.device_id == c_id).expect("the third device is known");
+        w.o.dev_e.setup(&to_c, None, T0, &mut w.o.rng).unwrap();
+        hp_session::store::commit_rows(&mut w.o.store_e, &mut w.o.dev_e, &[], T0, &mut w.o.rng, |_| Ok(())).unwrap();
+        let now = T0 + 60_000;
+        let (_dirs, eng, rt, _evr) = manifest_step_failed(&mut w, 140, now);
+        assert!(key_ops(&eng.live.as_ref().unwrap().store, &c_id).is_empty(), "nothing while the set is held");
+        let vault = kill(eng);
+        drop(rt);
+        let now2 = now + 60_000;
+        let (mut eng, rt, _mer, _evr) = start(&w.o.dirs[0], vault, now2, 141);
+        eng.live.as_ref().unwrap().store.conn().execute_batch(FAIL).unwrap();
+        assert!(tick_at_b(&mut w, &mut eng, now2).is_empty());
+        assert!(tick_at_b(&mut w, &mut eng, now2 + 1_000).is_empty());
+        assert!(outbox(&eng.live.as_ref().unwrap().store).is_empty());
+        eng.live.as_ref().unwrap().store.conn().execute_batch("DROP TRIGGER rv_fail").unwrap();
+        // storage works again: until the manifest goes, nothing of the set goes by itself
+        know_b(&mut eng);
+        for s in 2..5 {
+            eng.live.as_mut().unwrap().dirty = true;
+            assert!(tick_at_b(&mut w, &mut eng, now2 + s * 1_000).is_empty(), "the next minute's check sends both");
+            assert!(outbox(&eng.live.as_ref().unwrap().store).is_empty(), "no op to the third device before the manifest");
+        }
+        let got = tick_at_b(&mut w, &mut eng, now2 + 60_000);
+        assert_eq!(got[0].0, ctype::MANIFEST, "the manifest first");
+        let _ = set_then_ask(&got[1..]);
+        for s in 61..64 {
+            assert!(tick_at_b(&mut w, &mut eng, now2 + s * 1_000).is_empty());
+        }
+        let s = &eng.live.as_ref().unwrap().store;
+        assert_eq!(account::set_owed(s).unwrap(), account::SetOwed::default(), "nothing is owed any more");
+        assert!(key_ops(s, &c_id).is_empty(), "the ops have gone to the third device");
+        let kinds: Vec<u8> = s.conn().prepare("SELECT DISTINCT kind FROM sync_lww WHERE kind IN (7, 15) ORDER BY kind").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        assert_eq!(kinds, vec![7, 15], "control: they were made");
+        end(w, eng, rt);
+    }
+
+    /// While a revocation's set is held, the mailbox duty timers wait: the choice is due and its
+    /// asks and releases would be lost with the failed commit. It runs at a later check.
+    #[test]
+    fn the_mailbox_choice_waits_while_a_revocations_set_is_held() {
+        let mut w = world("rv-ask-held", 142);
+        let _ = mailbox_and_third_device(&mut w);
+        let now = T0 + 60_000;
+        // the choice is due; B, seen all along, is the only contact: a run only writes its time
+        w.o.store_e.conn().execute("DELETE FROM settings WHERE key = 'mailbox_choice_ms'", []).unwrap();
+        let (_dirs, mut eng, rt, _evr) = manifest_step_failed(&mut w, 142, now);
+        let ran = |eng: &Engine| -> bool { eng.live.as_ref().unwrap().store.conn().query_row("SELECT count(*) FROM settings WHERE key = 'mailbox_choice_ms'", [], |r| r.get::<_, i64>(0)).unwrap() > 0 };
+        eng.live.as_mut().unwrap().rotation_checked_ms = 0;
+        assert!(tick_at_b(&mut w, &mut eng, now).is_empty());
+        assert!(!ran(&eng), "the choice waits while the set is held");
+        eng.live.as_ref().unwrap().store.conn().execute_batch("DROP TRIGGER rv_fail").unwrap();
+        know_b(&mut eng);
+        assert_eq!(tick_at_b(&mut w, &mut eng, now + 1_000).iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![ctype::MANIFEST]);
+        know_b(&mut eng);
+        let _ = set_then_ask(&tick_at_b(&mut w, &mut eng, now + 2_000));
+        let _ = tick_at_b(&mut w, &mut eng, now + 60_000);
+        assert!(ran(&eng), "and runs at a later check");
+        end(w, eng, rt);
+    }
+
     /// N is revoked while three of its outbox rows are at work: the bundle of the highest is being
     /// built, one is being stamped, one went without postage on a link. Nothing that comes back
     /// for them touches the revoking manifest's rows, which come next, or reaches N. `again`: with
@@ -9255,11 +10708,11 @@ mod revoke_step_tests {
 
         // three messages to N alone are queued, and their bundles are being built
         let live = eng.live.as_mut().unwrap();
-        hp_identity::syncstore::block_with_op(&mut live.store, None, &live.account, &[9; 32], 1, now).unwrap();
-        let op = hp_identity::syncstore::waiting(live.store.conn(), &n_id).unwrap().remove(0).op.unwrap();
+        hp_identity::syncstore::block_with_op(&mut live.store, None, &live.account, &[9; 32], 1, now, &mut TestRng::seeded(1)).unwrap();
+        let op = hp_identity::syncstore::waiting(&live.store, &n_id).unwrap().remove(0).op.unwrap();
         for _ in 0..3 {
             let evs = live.dev.send_sync_to(&n_id, &ContentObject { ctype: ctype::SYNC, sent_ms: now, parents: vec![], payload: op.encode().unwrap().to_vec() }, now, &mut *eng.plat.rng).unwrap();
-            live.out.extend(super::out_rows(&own, &own, &evs, now).0);
+            live.out.extend(super::out_rows(&own, &own, &evs).0);
         }
         live.dirty = true;
         eng.commit_and_release();
@@ -9916,7 +11369,7 @@ mod revoke_step_tests {
 }
 
 /// The 6d/6e seam of `Live` (issue #1, 7797045695): a change of the mailboxes marks the backup to
-/// post again; a send to a mailbox is not built yet and sends nothing.
+/// post again; a send to a mailbox goes only to an active own mailbox, and only as a backup type.
 #[cfg(test)]
 mod mailbox_seam_tests {
     use super::*;
@@ -9960,7 +11413,7 @@ mod mailbox_seam_tests {
     }
 
     #[test]
-    fn a_change_of_the_mailboxes_marks_the_backup_and_a_mailbox_send_is_not_yet_built() {
+    fn a_change_of_the_mailboxes_marks_the_backup_and_a_send_goes_only_to_an_active_own_mailbox() {
         let (mut eng, rt, dir) = engine("mbox-seam");
         let live = eng.live.as_mut().unwrap();
         live.backup_dirty = false;
@@ -9968,8 +11421,12 @@ mod mailbox_seam_tests {
         assert!(live.backup_dirty, "the backup is posted again");
         let mbox = account::OwnMailbox { slot: 0, account_id: [0xB; 32], active: true, since_ms: T0 };
         let out = live.out.len();
+        // not one of this account's mailboxes
         let got = live.send_to_mailbox(&mbox, ctype::MAILBOX_BACKUP, vec![1, 2, 3], T0, &mut *eng.plat.rng);
-        assert_eq!(got, Err(MailboxSendError::NotYet));
+        assert_eq!(got, Err(MailboxSendError::NotAllowed));
+        // and never another content type, whatever the mailbox
+        let got = live.send_to_mailbox(&mbox, ctype::TEXT, vec![1, 2, 3], T0, &mut *eng.plat.rng);
+        assert_eq!(got, Err(MailboxSendError::NotAllowed));
         let live = eng.live.as_ref().unwrap();
         assert_eq!(live.out.len(), out, "nothing queued");
         drop(eng);
@@ -9984,8 +11441,9 @@ mod mailbox_seam_tests {
 #[cfg(test)]
 mod forward_tests {
     use super::own_fixture::{b_known, linked, targets, Own, B, BD, T0};
-    use super::{conv_of, out_rows, own_sender_current};
+    use super::{conv_of, out_rows, outbound, own_sender_current};
     use crate::forward;
+    use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, ENVELOPE_LEN};
     use crate::view;
     use hp_crypto::test_rng::TestRng;
     use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
@@ -10087,7 +11545,7 @@ mod forward_tests {
         for (x, e) in sent {
             let Some(e) = e else { continue };
             let peer = if x.kind == forward::KIND_FORWARD { own } else { x.conv };
-            let (mut r, _) = out_rows(&peer, &own, &e, now);
+            let (mut r, _) = out_rows(&peer, &own, &e);
             if x.kind == forward::KIND_RESEND {
                 for r in r.iter_mut().filter(|r| r.to_account == Some(x.conv)) {
                     r.message_id = Some(x.id);
@@ -10445,7 +11903,7 @@ mod forward_tests {
             let t = T0 + i as u64;
             let evs = o.dev_e.send_content(&B, &text(&o.dev_e, &B, w, t), t, &mut o.rng).unwrap();
             ids.push(msgs(&evs, &B)[0]);
-            rows.extend(out_rows(&B, &own, &evs, t).0);
+            rows.extend(out_rows(&B, &own, &evs).0);
         }
         sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &rows, T0 + 2, &mut o.rng, |_| Ok(())).unwrap();
         assert_eq!(queued_for(&o.store_e, &BD), 2, "queued for the old phone");
@@ -10458,7 +11916,7 @@ mod forward_tests {
         ids.push(msgs(&evs, &B)[0]);
         assert!(targets(&evs).contains(&(B, BN)) && targets(&evs).contains(&(B, BD)));
         at_bn.extend(to_dev(&mut bn, &mut tag, &evs, t, &mut o.rng));
-        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &out_rows(&B, &own, &evs, t).0, t, &mut o.rng, |_| Ok(())).unwrap();
+        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &out_rows(&B, &own, &evs).0, t, &mut o.rng, |_| Ok(())).unwrap();
         ack_all(&mut o.store_e, &BN, t + 1);
         // B's next manifest drops the old phone: its rows go (`accept_manifest`), its sessions too
         let t = T0 + DAY;
@@ -10479,6 +11937,43 @@ mod forward_tests {
         assert_eq!(forward::queue_resends(&mut o.store_e, &own, &ed, &B, &conv_of(&B), &[BN], t + 3).unwrap(), 0);
         let acked: i64 = o.store_e.conn().query_row("SELECT count(*) FROM message WHERE acked = 1", [], |r| r.get(0)).unwrap();
         assert_eq!(acked, 3);
+        o.cleanup();
+    }
+
+    /// Late acks of mailbox bundles (orch's ruling, issue #1 7951587530): a bundle that carried
+    /// mailbox tags is built with the 30-day lifetime, so its purge on day 5 is still its routing
+    /// ack; its natural end on day 30 is not.
+    #[test]
+    fn a_mailbox_bundle_acknowledged_on_day_5_counts_one_that_runs_out_on_day_30_does_not() {
+        let mut o = linked("mbox-ack", 76);
+        let own = o.e.account_id;
+        let mut sent = Vec::new();
+        for (i, w) in ["early", "late"].iter().enumerate() {
+            let t = T0 + i as u64;
+            let evs = o.dev_e.send_content(&B, &text(&o.dev_e, &B, w, t), t, &mut o.rng).unwrap();
+            let id = msgs(&evs, &B)[0];
+            sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &out_rows(&B, &own, &evs).0, t, &mut o.rng, |_| Ok(())).unwrap();
+            // the rows' bundle as `build_pending` builds it: mailbox tags and the mailbox lifetime
+            let env: Vec<u8> = o.store_e.conn().query_row("SELECT envelope FROM outbox WHERE message_id = ?1 AND expiry_ms = 0 LIMIT 1", [&id[..]], |r| r.get(0)).unwrap();
+            let env = <[u8; ENVELOPE_LEN]>::try_from(env.as_slice()).unwrap();
+            let expiry = hp_route::mailbox_expiry_ms(t + BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64, &mut o.rng);
+            let b = outbound::unstamped_with(&env, [0x7A; 8], &[[0x7B; 8]], None, expiry, &mut o.rng).unwrap();
+            o.store_e.conn().execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE message_id = ?3", params![b.encode().to_vec(), &b.bundle_id()[..], &id[..]]).unwrap();
+            sent.push((id, *b.bundle_id(), expiry));
+        }
+        let purge = |s: &mut Store, bid: &[u8; 16], now: u64| {
+            s.transaction(|tx, _| {
+                forward::purged(tx, bid, now)?;
+                tx.execute("DELETE FROM outbox WHERE bundle_id = ?1", params![&bid[..]])?;
+                Ok(())
+            })
+            .unwrap();
+        };
+        let acked = |s: &Store, id: &[u8; 8]| -> i64 { s.conn().query_row("SELECT acked FROM message WHERE message_id = ?1", [&id[..]], |r| r.get(0)).unwrap() };
+        purge(&mut o.store_e, &sent[0].1, T0 + 5 * DAY);
+        assert_eq!(acked(&o.store_e, &sent[0].0), 1, "acknowledged on day 5");
+        purge(&mut o.store_e, &sent[1].1, sent[1].2);
+        assert_eq!(acked(&o.store_e, &sent[1].0), 0, "ran out on day 30: no ack");
         o.cleanup();
     }
 
@@ -10600,7 +12095,7 @@ mod forward_tests {
         let mut o = linked("si-f5", 95);
         let (own, ed) = (o.e.account_id, o.e.device.device_id);
         let evs = o.dev_e.send_content(&B, &text(&o.dev_e, &B, "one", T0), T0, &mut o.rng).unwrap();
-        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &out_rows(&B, &own, &evs, T0).0, T0, &mut o.rng, |_| Ok(())).unwrap();
+        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &out_rows(&B, &own, &evs).0, T0, &mut o.rng, |_| Ok(())).unwrap();
         o.store_e.conn().execute("DELETE FROM outbox", []).unwrap();
         assert_eq!(forward::queue_resends(&mut o.store_e, &own, &ed, &B, &conv_of(&B), &[BN], T0 + 1).unwrap(), 1);
         account::block(&mut o.store_e, &B, 1, T0 + 2).unwrap();
@@ -10619,14 +12114,14 @@ mod forward_tests {
         let mut tag = 0;
         let evs = o.dev_e.send_content(&B, &text(&o.dev_e, &B, "helo", T0), T0, &mut o.rng).unwrap();
         let id = msgs(&evs, &B)[0];
-        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &out_rows(&B, &own, &evs, T0).0, T0, &mut o.rng, |_| Ok(())).unwrap();
+        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &out_rows(&B, &own, &evs).0, T0, &mut o.rng, |_| Ok(())).unwrap();
         let mut p = id.to_vec();
         p.extend_from_slice(b"hello");
         let ev2 = o.dev_e.send_content(&B, &obj(&o.dev_e, &B, ctype::EDIT, p, T0 + 1000), T0 + 1000, &mut o.rng).unwrap();
         let eid = msgs(&ev2, &B)[0];
         let content = o.dev_e.graphs[&B].nodes[&eid].content.clone();
         let a = view::Arrival { conv: conv_of(&B), id: eid, sender: own, own_account: own, content: &content, graph_pos: 1, now_ms: T0 + 1000, read_receipts: true };
-        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &out_rows(&B, &own, &ev2, T0 + 1000).0, T0 + 1000, &mut o.rng, |tx| view::arrive(tx, &a).map(|_| ())).unwrap();
+        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, &out_rows(&B, &own, &ev2).0, T0 + 1000, &mut o.rng, |tx| view::arrive(tx, &a).map(|_| ())).unwrap();
         // B's newer manifest: the old phone goes, the new one comes
         let t = T0 + DAY;
         o.store_e.conn().execute("DELETE FROM outbox WHERE to_account = ?1", params![&B[..]]).unwrap();
@@ -10750,7 +12245,7 @@ mod forward_tests {
         let say = |o: &mut Own, ct: u8, p: Vec<u8>, t: u64| -> [u8; 8] {
             let c = obj(&o.dev_e, &B, ct, p, t);
             let evs = o.dev_e.send_content(&B, &c, t, &mut o.rng).unwrap();
-            let rows = out_rows(&B, &own, &evs, t).0;
+            let rows = out_rows(&B, &own, &evs).0;
             e_commits(o, &evs, &rows, t);
             msgs(&evs, &B)[0]
         };
@@ -10910,7 +12405,7 @@ mod no_session_tests {
             let (t, W { eng, rng, dev_n, dev_b, tag, own, controls, .. }) = (self.t, &mut *self);
             let live = eng.live.as_mut().unwrap();
             let evs = live.dev.setup(k, None, t, rng).unwrap();
-            live.emit_rows(&k.account, evs, t);
+            live.emit_rows(&k.account, evs);
             live.forward_step(t, rng);
             eng.commit_and_release();
             let rows: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
@@ -11130,7 +12625,7 @@ mod no_session_tests {
         let W { eng, rng, .. } = &mut w;
         let live = eng.live.as_mut().unwrap();
         let evs = live.dev.setup(&b_known(), None, t, rng).unwrap();
-        live.emit_rows(&B, evs, t);
+        live.emit_rows(&B, evs);
         let rows = live.out.len();
         live.forward_step(t, rng);
         assert_eq!(live.out.len(), rows, "held");
