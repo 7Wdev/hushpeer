@@ -308,7 +308,11 @@ struct Live {
     acks_after: Vec<([u8; 16], [u8; 16])>,
     /// Delivered bundles without an ack secret: (bundle, consumed?).
     no_ack_after: Vec<([u8; 16], bool)>,
-    own_after: Vec<(Bundle, Option<[u8; 16]>)>,
+    /// Own bundles of an earlier run: (bundle, ack secret, when it first went to a stranger).
+    own_after: Vec<(Bundle, Option<[u8; 16]>, Option<u64>)>,
+    /// M5a §5.3: own bundles that go to a stranger for the first time, and when; written to their
+    /// outbox rows before the frame that carries them leaves (`store_given`).
+    given: Vec<([u8; 16], u64)>,
     built_rows: Vec<(i64, Bundle, Vec<u64>)>,
     purged: Vec<[u8; 16]>,
     carried: Vec<[u8; 16]>,
@@ -1019,6 +1023,7 @@ impl Engine {
             acks_after: Vec::new(),
             no_ack_after: Vec::new(),
             own_after: Vec::new(),
+            given: Vec::new(),
             built_rows: Vec::new(),
             purged: Vec::new(),
             carried: Vec::new(),
@@ -1161,25 +1166,8 @@ impl Engine {
                 }
             });
         }
-        // own bundles: re-feed the committed ones, build the rest (crash recovery, §5.2)
         if let Some(live) = self.live.as_mut() {
-            type Row = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
-            let rows: Vec<Row> = {
-                let Ok(mut st) = live.store.conn().prepare("SELECT out_id, envelope, bundle, ack_secret_sealed FROM outbox WHERE bundle IS NOT NULL") else { return };
-                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|it| it.flatten().collect()).unwrap_or_default()
-            };
-            for (row, env, b, ack) in rows {
-                let Some(b) = b.and_then(|b| Bundle::decode(&b).ok()) else { continue };
-                // M4 §15.15: a bundle sent without postage on a link of the previous run is built
-                // again (stamped: no link is bound at a start)
-                if hp_crypto::postage_bits(b.bundle_id(), b.postage_nonce()) < u32::from(POSTAGE_BITS_MSG) {
-                    let _ = live.store.conn().execute("UPDATE outbox SET bundle = NULL, bundle_id = NULL WHERE out_id = ?1", [row]);
-                    continue;
-                }
-                let ack = ack.and_then(|s| live.store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &s).ok()).and_then(|v| <[u8; 16]>::try_from(v.expose_secret()).ok());
-                live.own_after.push((b, ack));
-            }
-            live.dirty = true;
+            live.own_bundles_again();
         }
         self.policy(true);
     }
@@ -2430,8 +2418,12 @@ impl Engine {
         live.repair.lists_released(true);
         live.stats_flow += sync_frames.len() as u64;
         live.frames.extend(sync_frames);
-        for (b, ack) in std::mem::take(&mut live.own_after) {
-            let outs = live.router.step(RIn::Own { bundle: b, ack_secret: ack }, now, &mut *self.plat.rng);
+        for (b, ack, given) in std::mem::take(&mut live.own_after) {
+            let own = match given {
+                Some(given_ms) => RIn::OwnAgain { bundle: b, ack_secret: ack, given_ms },
+                None => RIn::Own { bundle: b, ack_secret: ack },
+            };
+            let outs = live.router.step(own, now, &mut *self.plat.rng);
             live.handle_router(outs, now, &mut *self.plat.rng);
         }
         if !built.is_empty() {
@@ -2645,7 +2637,7 @@ impl Engine {
             };
             let Some(tag0) = tag0 else { continue };
             let ack = ack.and_then(|s| live.store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &s).ok()).and_then(|v| <[u8; 16]>::try_from(v.expose_secret()).ok());
-            let expiry = if expiry > 0 { expiry as u64 } else { created as u64 + outbound::LIFETIME_MS };
+            let expiry = if expiry > 0 { expiry as u64 } else { created.unsigned_abs() + outbound::LIFETIME_MS };
             // M4 §15.15: to a contact with a bound link, without postage, on that link only (the
             // link bindings themselves are always stamped)
             let stamp = live.must_stamp.remove(&h16(&env));
@@ -3738,6 +3730,7 @@ impl Live {
                     }
                 }
                 ROut::Event(RouteEvent::Purged { bundle_id }) => self.purged.push(bundle_id),
+                ROut::Event(RouteEvent::Given { bundle_id, at_ms }) => self.given.push((bundle_id, at_ms)),
                 ROut::Event(RouteEvent::Received { bundle_id, link: Some(l) }) => {
                     if self.recv_link.len() > 4096 {
                         self.recv_link.clear();
@@ -4020,7 +4013,52 @@ impl Live {
         }
     }
 
+    /// M5a §5.3: when an own bundle first went to a stranger, in its outbox row's `created_ms`, below
+    /// 0 to tell it from the time the row was made (of no use once the bundle is built). Before the
+    /// frames go, so that after a stop its 72 h go on and do not begin again. A failed write is tried
+    /// again with the next frames.
+    fn store_given(&mut self) {
+        if self.given.is_empty() {
+            return;
+        }
+        let given = std::mem::take(&mut self.given);
+        let r = self.store.transaction(|tx, _| {
+            for (id, at) in &given {
+                tx.execute("UPDATE outbox SET created_ms = ?1 WHERE bundle_id = ?2 AND created_ms >= 0", params![-(*at as i64), &id[..]])?;
+            }
+            Ok(())
+        });
+        if let Err(e) = r {
+            trace(format_args!("the first hand-over of {} bundles not stored: {e:?}", given.len()));
+            self.given = given;
+        }
+    }
+
+    /// Own bundles: the committed ones go to the router again with the next commit, the rest are
+    /// built (crash recovery, §5.2).
+    fn own_bundles_again(&mut self) {
+        type Row = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, i64);
+        let rows: Vec<Row> = {
+            let Ok(mut st) = self.store.conn().prepare("SELECT out_id, envelope, bundle, ack_secret_sealed, created_ms FROM outbox WHERE bundle IS NOT NULL") else { return };
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+        };
+        for (row, env, b, ack, created) in rows {
+            let Some(b) = b.and_then(|b| Bundle::decode(&b).ok()) else { continue };
+            // M4 §15.15: a bundle sent without postage on a link of the previous run is built
+            // again (stamped: no link is bound at a start)
+            if hp_crypto::postage_bits(b.bundle_id(), b.postage_nonce()) < u32::from(POSTAGE_BITS_MSG) {
+                let _ = self.store.conn().execute("UPDATE outbox SET bundle = NULL, bundle_id = NULL WHERE out_id = ?1", [row]);
+                continue;
+            }
+            let ack = ack.and_then(|s| self.store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &s).ok()).and_then(|v| <[u8; 16]>::try_from(v.expose_secret()).ok());
+            // M5a §5.3: a time below 0 is when the bundle first went to a stranger (`store_given`)
+            self.own_after.push((b, ack, (created < 0).then(|| created.unsigned_abs())));
+        }
+        self.dirty = true;
+    }
+
     fn flush_frames(&mut self, links: Option<&ManagerHandle>, now: u64) {
+        self.store_given();
         let Some(l) = links else {
             self.frames.clear();
             return;
@@ -9270,5 +9308,151 @@ mod forward_tests {
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
         o.cleanup();
+    }
+}
+
+/// M5a §5.3: the 72 h of an own bundle, from its first hand-over to a stranger, over a restart.
+#[cfg(test)]
+mod given_tests {
+    use super::own_fixture::{linked, Own, B, T0};
+    use super::{params, Config, Engine, Platform, RIn, ROut};
+    use crate::power::{Clock, SimulatedPower};
+    use hp_crypto::test_rng::TestRng;
+    use hp_platform::{KeyVault, NoAuth};
+    use hp_route::{RouteParams, Router, TagSource};
+    use hp_wire::consts::POSTAGE_BITS_MSG;
+    use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    const HOUR: u64 = 3_600_000;
+
+    struct At(u64);
+    impl Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    /// E's engine on its stored state at `now`, without links, the first commit done.
+    fn start(dir: &std::path::Path, vault: Box<dyn KeyVault + Send>, now: u64) -> (Engine, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (me, _) = mpsc::unbounded_channel();
+        let (ev, _) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.to_path_buf());
+        cfg.discovery = false;
+        let plat = Platform {
+            vault,
+            auth: Box::new(NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(now)),
+            rng: Box::new(TestRng::seeded(7)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
+        e.open_existing().unwrap();
+        // as `after_account` does, without its links
+        e.live.as_mut().unwrap().own_bundles_again();
+        e.commit_and_release();
+        (e, rt)
+    }
+
+    /// Link 7 from E's router to a stranger's, for `secs`: how many bundles the stranger got. The
+    /// rows are read before the engine would send the frames.
+    fn meet(eng: &mut Engine, now: u64, secs: u64) -> usize {
+        let mut rng = TestRng::seeded(8);
+        let mut s = Router::new(RouteParams::production(), now);
+        s.step(RIn::SetSources { own: TagSource { tag_key: hp_crypto::SecretBytes::from_array([0x51; 32]), device_id: [0x52; 16] }, duties: vec![] }, now, &mut rng);
+        let up = || RIn::LinkUp { link: 7, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false };
+        s.step(up(), now, &mut rng);
+        let live = eng.live.as_mut().unwrap();
+        live.router.step(up(), now, &mut rng);
+        let mut got = 0;
+        for k in 0..secs {
+            let now = now + k * 1_000;
+            s.step(RIn::Tick, now, &mut rng);
+            let outs = live.router.step(RIn::Tick, now, &mut rng);
+            live.handle_router(outs, now, &mut rng);
+            for _ in 0..4 {
+                let outs = live.router.step(RIn::Pull { link: 7, max_frames: 64 }, now, &mut rng);
+                live.handle_router(outs, now, &mut rng);
+                for (_, plaintext) in std::mem::take(&mut live.frames) {
+                    let before = s.stores().held.len();
+                    s.step(RIn::Frame { link: 7, plaintext }, now, &mut rng);
+                    got += s.stores().held.len() - before;
+                }
+                for o in s.step(RIn::Pull { link: 7, max_frames: 64 }, now, &mut rng) {
+                    if let ROut::Frame { plaintext, .. } = o {
+                        let outs = live.router.step(RIn::Frame { link: 7, plaintext }, now, &mut rng);
+                        live.handle_router(outs, now, &mut rng);
+                    }
+                }
+            }
+            live.flush_frames(None, now);
+        }
+        got
+    }
+
+    fn created(eng: &Engine, id: &[u8; 16]) -> i64 {
+        eng.live.as_ref().unwrap().store.conn().query_row("SELECT created_ms FROM outbox WHERE bundle_id = ?1", [&id[..]], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn the_72_h_of_an_own_bundle_go_on_after_a_restart() {
+        let o = linked("given-72h", 91);
+        let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
+        let mut rng = TestRng::seeded(9);
+        // two built rows: a header of 30 days, and one that ends 72 h after its build
+        let ids: Vec<[u8; 16]> = [30u32, 3]
+            .into_iter()
+            .map(|days| {
+                let k = days as u8;
+                let mut b = Bundle::new(
+                    BundleKind::Msg,
+                    BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: (T0 / 60_000) as u32 + days * 24 * 60, postage_nonce: [0; 8], tags: [[k; 8]; 5], payload: Payload::Sealed(Box::new([k; 408])) },
+                )
+                .unwrap();
+                b.set_postage_nonce(hp_crypto::postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
+                store_e
+                    .transaction(|tx, _| {
+                        Ok(tx.execute(
+                            "INSERT INTO outbox (envelope, to_account, created_ms, bundle, bundle_id, expiry_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![vec![k; 408], &B[..], T0 as i64, b.encode().to_vec(), &b.bundle_id()[..], i64::from(b.expiry()) * 60_000],
+                        )?)
+                    })
+                    .unwrap();
+                *b.bundle_id()
+            })
+            .collect();
+        hp_session::store::commit_rows(&mut store_e, &mut { dev_e }, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop(store_e);
+
+        let first = T0 + 10 * HOUR;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), first);
+        assert_eq!(created(&eng, &ids[0]), T0 as i64, "not given yet");
+        assert!(meet(&mut eng, first, 40) >= 2);
+        let at = -created(&eng, &ids[0]);
+        assert!((first as i64..first as i64 + 40_000).contains(&at), "{at}");
+        assert_eq!(created(&eng, &ids[1]), T0 as i64, "its header ends within 72 h: nothing to keep");
+        let Engine { plat, .. } = eng;
+        drop(rt);
+
+        // a restart does not begin them again
+        let (mut eng, rt) = start(&dirs[0], plat.vault, first + 71 * HOUR);
+        assert!(eng.live.as_ref().unwrap().router.holds(&ids[0]));
+        meet(&mut eng, first + 71 * HOUR, 40);
+        assert_eq!(-created(&eng, &ids[0]), at, "nor does a second hand-over");
+        let Engine { plat, .. } = eng;
+        drop(rt);
+        let (mut eng, rt) = start(&dirs[0], plat.vault, first + 73 * HOUR);
+        let r = &eng.live.as_ref().unwrap().router;
+        assert!(!r.holds(&ids[0]) && r.keeps_for_recipient(&ids[0]));
+        assert_eq!(meet(&mut eng, first + 73 * HOUR, 40), 0);
+        drop((eng, rt));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

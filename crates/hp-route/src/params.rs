@@ -3,6 +3,16 @@
 
 use hp_wire::consts::*;
 
+/// M5a: after which cases a link that ends too early gives one copy back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyBack {
+    Never,
+    /// L: the peer was a neighbour of the recipient.
+    L,
+    /// L and F.
+    Both,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteParams {
     pub(crate) min_postage_msg: u8,
@@ -104,13 +114,15 @@ pub struct RouteParams {
     /// have no limit). The rest stay queued here, unmarked, so a link that ends takes nothing
     /// with it that never left.
     pub(crate) m5_pull_paced: bool,
-    /// M5a, **off: it shows a neighbour who wrote a bundle** (orch, issue #1, 7970121457; HLD §9),
-    /// since no relay does this. An own Message bundle stays with its sender when L or F hands its last copies over,
-    /// with 0 copies: it goes on only straight to its recipient (D, D′), until it is
-    /// acknowledged or expires. When the link ends before the peer confirmed the handover, the
-    /// sender has one copy again, to hand over once more (not all: that is `m4_dd_restore_on_down`
-    /// for own bundles, 36 % more traffic in A1 for 0.2 % more delivered).
-    pub(crate) m5_own_stays: bool,
+    /// M5a (orch, issue #1): a bundle whose last copies go over by L or F stays with its holder,
+    /// whoever that is, with 0 copies: only case D still sends it, until it is acknowledged or
+    /// expires. The same for the author and for every relay (HLD §9, origin ambiguity).
+    pub(crate) m5_stays: bool,
+    /// M5a: when the link ends before the peer confirmed that hand-over, the holder has one copy
+    /// again (not all: that is `m4_dd_restore_on_down`). After L only: most radio contacts end before
+    /// the peer's next summary, so after F too nearly every hand-over left a copy at both ends, and
+    /// A1 at 30 % online was over its limit of traffic (M4-net §14.1).
+    pub(crate) m5_copy_back: CopyBack,
     /// M4 (C2): a paused node announces `store_free_kib` = 0 in `Hello`; toward a peer at 0,
     /// senders skip L, G, R and F (D and D′ stay).
     pub(crate) m4_announce_full: bool,
@@ -187,7 +199,8 @@ impl RouteParams {
             m4_dd_restore_on_down: false,
             m4_announce_full: true,
             m5_pull_paced: true,
-            m5_own_stays: false,
+            m5_stays: true,
+            m5_copy_back: CopyBack::L,
             m3_f: true,
             // (h) off for M3 (orchestrator): on LAN links it broke relaying through a node that had
             // been paused (two_nodes::a_paused_relay_carries_only_its_own_traffic). M4 item.
@@ -244,10 +257,12 @@ impl RouteParams {
         self.m4_dd_restore_on_down = on;
         self
     }
-    /// Simulator only: own bundles stay with their sender after L and F (before/after comparison).
+    /// Simulator only: bundles stay with their holder after L and F, and one copy comes back when
+    /// the link ends too early (before/after comparison).
     #[cfg(feature = "sim")]
-    pub fn with_own_stays(mut self, on: bool) -> Self {
-        self.m5_own_stays = on;
+    pub fn with_stays(mut self, on: bool, copy_back: CopyBack) -> Self {
+        self.m5_stays = on;
+        self.m5_copy_back = copy_back;
         self
     }
     /// Simulator only: pulls not limited by the peer's token bucket (before/after comparison).
@@ -402,6 +417,7 @@ mod tests {
         assert!(!p.m4_dd_restore_on_down, "M4: a link drop counts a handover as delivered");
         assert!(p.m4_announce_full, "M4: a paused node announces no free store");
         assert!(p.m5_pull_paced, "M5a: a pull takes no more than the peer's bucket has room for");
-        assert!(!p.m5_own_stays, "M5a: off, it shows a neighbour who wrote a bundle (orch, issue #1, 7970121457)");
+        assert!(p.m5_stays, "M5a: a bundle handed over whole by L or F stays with its holder for its recipient (orch, 2026-12-23)");
+        assert_eq!(p.m5_copy_back, CopyBack::L, "M5a: a copy comes back after L only: after F too, A1 at 30 % online takes 28.0 tx a message, over its limit of 27");
     }
 }
