@@ -722,10 +722,11 @@ Every ratchet envelope has this layout; neither the content length nor the state
    - send each chunk once as a content-chunk envelope (§6.6);
    - each recipient gets a Pointer device message.
 
-   An extra device costs one 408 B envelope (HLD §6.3).
+   The devices of the peer account share one `CK` and its chunks. **Each own other device gets a `CK` and chunks of its own** (orch's ruling, issue #1, 7975901764): its chunks go under its own tag, and a chunk shows its `content_id`, so the same chunk under two tags would show a carrier that they belong together (M5a §4.1).
+
+   An extra device of the peer costs one 408 B envelope (HLD §6.3); an own one also its chunks.
 3. **Order of operations** (fixed for the transcript):
-   - draw `CK` if needed;
-   - chunk envelopes in index order;
+   - if chunks are needed, for each `CK` in the order of the first recipient that reads it: draw `CK`, then its chunk envelopes in index order;
    - then one ratchet message per recipient, recipients ordered by `(account_id, device_id)` ascending.
 4. A receiver of a Pointer collects the chunks, opens each, concatenates, cuts to `content_len`, and checks `content_hash`. A mismatch drops the message.
 
@@ -980,7 +981,7 @@ script <name> seed <u64>
   4. `pq_epoch_<e>` (if `ReceivePieces` produced a key);
   5. `RECV`;
   6. `MSG` (if the device message carried content). *(D2: confirmed; this order holds for every delivery, including held envelopes retried after a setup and the receiver's side of a setup.)*
-- **Pointer** (sender): `ck` comes before the chunk envelopes' `EMIT`s.
+- **Pointer** (sender): each `ck` comes before its own chunk envelopes' `EMIT`s.
 
 ### 13.6 Acceptance (HLD §16 row M1)
 

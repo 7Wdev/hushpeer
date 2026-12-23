@@ -2971,19 +2971,14 @@ fn address_of(store: &Store, account: &Account, contacts: &BTreeMap<[u8; 32], Co
 }
 
 /// The outbox rows of a send to `peer` (its session events, `emit_rows`): one per envelope, to
-/// the device the session names, and the id of the message sent, if any. An envelope for every
-/// recipient (a content chunk, `to = None`) goes to the account tag of each account that got a
-/// device envelope in this send, the peer and, for a `self_sync` copy, the own account (M5a
-/// §4.1): one row each, since a bundle carries one recipient tag and never both accounts' tags.
+/// the device the session names, and the id of the message sent, if any. A content chunk for every
+/// device of the peer (`to = None`) goes on the peer's account tag. Those for an own other device
+/// name it and go on its device tag (M5a §4.1), never on the own account tag: this device listens
+/// on that one too, so its router would keep the bundle as its own mail, and a bundle on it that
+/// comes from the account's own device would show a neighbour its author (issue #1, 7972878992,
+/// cause D; rulings 7972913017 and 7975901764).
 fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutRow>, Option<[u8; 8]>) {
     let conv = conv_of(peer);
-    // the accounts whose devices got the pointer (only the peer and the own account can be)
-    let mut readers: Vec<[u8; 32]> = Vec::new();
-    for acc in [*peer, *own] {
-        if !readers.contains(&acc) && evs.iter().any(|e| matches!(e, SEv::Emit { to: Some(t), .. } if t.account == acc)) {
-            readers.push(acc);
-        }
-    }
     let mut mid = None;
     let mut rows = Vec::new();
     for (i, e) in evs.iter().enumerate() {
@@ -2996,25 +2991,24 @@ fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv], now: u64) -> (Vec<OutR
                 };
                 // the session names the account with the device: a device id alone could be
                 // claimed by any contact's manifest (Stand-in's review of step 5, finding 1)
-                let accs: Vec<[u8; 32]> = match to {
-                    Some(t) => vec![t.account],
-                    None => readers.clone(),
+                let (to_acc, to_device) = match to {
+                    Some(t) => (t.account, Some(t.device)),
+                    None if peer != own => (*peer, None),
+                    None => continue,
                 };
-                for to_acc in accs {
-                    rows.push(OutRow {
-                        envelope: *envelope,
-                        to_account: Some(to_acc),
-                        to_device: to.map(|t| t.device),
-                        kind: 0,
-                        conv_id: Some(conv),
-                        // a copy for an own device (`self_sync`) does not name the message: a
-                        // relay carrying it says nothing of the contact's copy (`Carried`)
-                        message_id: if to_acc == *own { None } else { mid },
-                        ack_secret: ack,
-                        tag0: None,
-                        expiry_ms: now + outbound::LIFETIME_MS,
-                    });
-                }
+                rows.push(OutRow {
+                    envelope: *envelope,
+                    to_account: Some(to_acc),
+                    to_device,
+                    kind: 0,
+                    conv_id: Some(conv),
+                    // a copy for an own device (`self_sync`) does not name the message: a
+                    // relay carrying it says nothing of the contact's copy (`Carried`)
+                    message_id: if to_acc == *own { None } else { mid },
+                    ack_secret: ack,
+                    tag0: None,
+                    expiry_ms: now + outbound::LIFETIME_MS,
+                });
             }
             _ => {}
         }
@@ -5418,7 +5412,7 @@ mod standin_probe2 {
 
 #[cfg(test)]
 mod own_delivery_tests {
-    use super::{address_of, apply_prekey, conv_of, known_devices, out_rows, own_copy_op, run_upkeep, set_held_prekeys, Contact, IdOp};
+    use super::{address_of, apply_prekey, conv_of, known_devices, out_rows, own_copy_op, run_upkeep, set_held_prekeys, BTreeSet, Contact, Envelope, IdOp};
     use hp_identity::keys::DeviceKeys;
     use hp_identity::manifest::build_manifest;
     use hp_identity::prekey::create_spk;
@@ -5501,25 +5495,36 @@ mod own_delivery_tests {
     }
 
     /// Step 6 (Stand-in, issue #1): a long message's chunks went only to the contact's account
-    /// tag, so an own device got the pointer but never the content. Each chunk now goes once to
-    /// the contact's account and once to the own account, as separate rows (one tag per bundle:
-    /// a bundle never carries both accounts' tags); the own copy does not name the message.
+    /// tag, so an own device got the pointer but never the content. Now the contact's go once to
+    /// its account tag, and the own device's, sealed for it alone, to its device tag (on the own
+    /// account tag the router kept them as this device's mail). No envelope is in two rows, so no
+    /// carrier sees one under two tags (orch, 7975901764); the own copy does not name the message.
     #[test]
     fn a_long_messages_chunks_go_to_the_contact_and_to_own_devices() {
         let evs = send_to_b(2_000);
         let (rows, mid) = out_rows(&B, &A, &evs, T0);
-        let chunks: Vec<_> = rows.iter().filter(|r| r.to_device.is_none()).collect();
-        let n = evs.iter().filter(|e| matches!(e, SEv::Emit { to: None, .. })).count();
-        assert!(n > 1, "the message goes by pointer and chunks");
-        assert_eq!(chunks.len(), 2 * n);
-        for acc in [A, B] {
-            let mine: Vec<_> = chunks.iter().filter(|r| r.to_account == Some(acc)).collect();
-            assert_eq!(mine.len(), n, "every chunk once to account {:x}", acc[0]);
-            assert!(mine.iter().all(|r| r.message_id == if acc == B { mid } else { None }));
+        let is_chunk = |e: &[u8; hp_wire::consts::ENVELOPE_LEN]| matches!(Envelope::decode(e), Ok(Envelope::Chunk(_)));
+        let sent = |dev: Option<[u8; 16]>| -> Vec<_> { evs.iter().filter_map(|e| if let SEv::Emit { envelope, to } = e { (is_chunk(envelope) && to.map(|t| t.device) == dev).then_some(*envelope) } else { None }).collect() };
+        for (acc, device) in [(A, Some([2; 16])), (B, None)] {
+            let mine: Vec<_> = rows.iter().filter(|r| is_chunk(&r.envelope) && r.to_account == Some(acc)).collect();
+            assert!(mine.len() > 1, "the message goes by pointer and chunks");
+            assert_eq!(mine.iter().map(|r| r.envelope).collect::<Vec<_>>(), sent(device), "every chunk once, in order, to account {:x}", acc[0]);
+            assert!(mine.iter().all(|r| r.to_device == device && r.message_id == if acc == B { mid } else { None }));
         }
-        let to_b: Vec<_> = chunks.iter().filter(|r| r.to_account == Some(B)).map(|r| r.envelope).collect();
-        let to_a: Vec<_> = chunks.iter().filter(|r| r.to_account == Some(A)).map(|r| r.envelope).collect();
-        assert_eq!(to_a, to_b, "the same chunks");
+        let all: BTreeSet<_> = rows.iter().map(|r| r.envelope).collect();
+        assert_eq!(all.len(), rows.len(), "no envelope goes under two tags");
+    }
+
+    /// A chunk that names an own device has one row, under that device's tag. One for every
+    /// device of the peer has one row, under the peer's account tag. None is ever under the own
+    /// account tag, also in the own conversation, where the peer is the own account.
+    #[test]
+    fn a_chunk_has_one_row_and_none_is_under_the_own_account_tag() {
+        let emit = |to: Option<([u8; 32], u8)>| SEv::Emit { envelope: [0xEE; hp_wire::consts::ENVELOPE_LEN], to: to.map(|(account, i)| hp_session::To { account, device: [i; 16] }) };
+        let to = |peer: &[u8; 32], v: &[SEv]| -> Vec<([u8; 32], Option<[u8; 16]>)> { out_rows(peer, &A, v, T0).0.iter().map(|r| (r.to_account.unwrap(), r.to_device)).collect() };
+        let evs = [emit(None), emit(Some((A, 2))), emit(Some((A, 4)))];
+        assert_eq!(to(&B, &evs), vec![(B, None), (A, Some([2; 16])), (A, Some([4; 16]))]);
+        assert_eq!(to(&A, &evs), vec![(A, Some([2; 16])), (A, Some([4; 16]))], "the own conversation");
     }
 
     /// Chunks go only to accounts that got a pointer: with no own other device in the fan-out,
