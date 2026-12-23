@@ -268,8 +268,8 @@ pub struct Device {
     /// Message rows whose content did not decode at the last `store::load`, loaded without
     /// parents (z1; counted so that it is noticed). Not serialised.
     pub unreadable_rows: u64,
-    /// Tests only: no new session after a long silence (§3.7 rule 5). The scripts of §13 compare one
-    /// session with the reference up to the skip limit itself, which the rule never lets it reach.
+    /// Tests only: no new session after a long silence (§3.7 rule 5). A script of §13 with
+    /// `rule5 off` tests the skip limit itself, which the rule never lets a session reach.
     #[cfg(feature = "testkit")]
     pub no_renewal: bool,
     /// Row changes not yet taken by the driver (M1-review D9): the graph and `seen_envelope` are
@@ -470,7 +470,9 @@ impl Device {
         self.setups.retain(|sid, _| sessions.iter().any(|s| s.id == *sid && s.wants_copies()));
     }
 
-    pub fn tick(&mut self, now_ms: u64) {
+    /// The driver's tick: counts days, deletes what has run out, and returns the copies of setups
+    /// that go by themselves (M1b §3.7 rule 4), for the caller to send.
+    pub fn tick(&mut self, now_ms: u64) -> Vec<Event> {
         self.count_quiet_day(now_ms);
         self.retire_quiet_sessions();
         self.prune_setups();
@@ -516,6 +518,7 @@ impl Device {
         }
         self.chunks.retain(|_, c| alive(c.arrived_ms, held_life));
         self.expire_held_setups(now_ms);
+        self.copies_alone(now_ms)
     }
 
     /// A message was decrypted in session `sid` (M1b §3.7 rule 2): its peer device uses it, so no
@@ -980,7 +983,11 @@ impl Device {
     /// (rule 7).
     fn new_session_due(&self, i: usize) -> bool {
         let s = &self.sessions[i];
-        s.due() || self.stale_prekey(i) || self.numbers.get(&(s.peer_account, s.peer_device)).is_some_and(|n| n.renew)
+        #[cfg(feature = "testkit")]
+        let long = s.due() && !self.no_renewal;
+        #[cfg(not(feature = "testkit"))]
+        let long = s.due();
+        long || self.stale_prekey(i) || self.numbers.get(&(s.peer_account, s.peer_device)).is_some_and(|n| n.renew)
     }
 
     /// Rule 6: the peer never answered in session `i`, and its setup names an older prekey than the
@@ -1004,10 +1011,6 @@ impl Device {
         let i = self.active(acc, dev)?;
         let old = self.sessions[i].id;
         if !self.new_session_due(i) {
-            return Some(old);
-        }
-        #[cfg(feature = "testkit")]
-        if self.no_renewal {
             return Some(old);
         }
         // a contact request that is not accepted yet: the peer opens no other setup from here
@@ -1039,13 +1042,34 @@ impl Device {
             if !s.copy_due(here, now_ms) {
                 continue;
             }
-            let Some((obj_type, obj)) = self.setups.get(&s.id).and_then(|o| o.split_first()) else { continue };
-            for f in fragment(*obj_type, obj)? {
-                ev.push(Event::Emit { envelope: f, to: Some(To { account: *acc, device: *dev }) });
+            if self.push_copy(i, ev)? {
+                self.sessions[i].copied(here, now_ms);
             }
-            s.copied(here, now_ms);
         }
         Ok(())
+    }
+
+    /// Rule 4: the copies whose time has come and that no envelope takes along, by peer device, the
+    /// session with the smallest number first.
+    fn copies_alone(&mut self, now_ms: u64) -> Vec<Event> {
+        let mut all: Vec<usize> = (0..self.sessions.len()).collect();
+        all.sort_by_key(|&i| (self.sessions[i].peer_account, self.sessions[i].peer_device, self.sessions[i].rank()));
+        let mut ev = Vec::new();
+        for i in all {
+            if self.sessions[i].copy_due_alone(now_ms) && self.push_copy(i, &mut ev) == Ok(true) {
+                self.sessions[i].copied(false, now_ms);
+            }
+        }
+        ev
+    }
+
+    /// The kept setup of session `i`, byte for byte as it went first; `false` if none is kept.
+    fn push_copy(&self, i: usize, ev: &mut Vec<Event>) -> Result<bool, SessionError> {
+        let s = &self.sessions[i];
+        let Some((obj_type, obj)) = self.setups.get(&s.id).and_then(|o| o.split_first()) else { return Ok(false) };
+        let to = To { account: s.peer_account, device: s.peer_device };
+        ev.extend(fragment(*obj_type, obj)?.into_iter().map(|envelope| Event::Emit { envelope, to: Some(to) }));
+        Ok(true)
     }
 
     /// `setup D_from D_to` / `invite_setup` (M1b §3.2, §13.4).
@@ -1457,8 +1481,10 @@ impl Device {
             Envelope::Fragment(f) => self.on_fragment(tag, f, now_ms, rng, &mut ev),
             Envelope::Chunk(c) => {
                 // held under the §6.5 limits (§6.6): at most HELD_ENVELOPES_MAX chunks, 72 h (tick).
-                // One that finds no room isn't seen either, so it can come again
-                if self.held_chunks() >= HELD_ENVELOPES_MAX as usize {
+                // One that finds no room isn't seen either, so it can come again. One of a pointer
+                // that is here always finds room
+                let wanted = self.pointers.get(&c.content_id).is_some_and(|p| c.index < p.count);
+                if !wanted && self.held_chunks() >= HELD_ENVELOPES_MAX as usize {
                     ev.push(Event::Recv { tag, result: "HoldFull" });
                     return ev;
                 }

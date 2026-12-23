@@ -266,3 +266,20 @@ fn link_binding_round_trip_and_length() {
         assert!(Content::parse(&bad).is_err(), "{p:?}");
     }
 }
+
+/// M1b §3.4 step 7: a `Setup` never answers a gap request or forwards, and it names a conversation
+/// only with a content object in it.
+#[test]
+fn a_setup_names_a_conversation_only_with_content() {
+    let setup = |conv_peer, orig_device, full: bool| DeviceMessage { conv_peer, orig_device, forward: false, body: DmBody::Setup { number: 1, known: 0, content: full.then(|| content().encode().unwrap()) } };
+    let own = setup(Some(pat(30)), None, true).encode().unwrap();
+    assert!(DeviceMessage::decode(&own).unwrap().conv_peer == Some(pat(30)));
+    assert!(setup(Some(pat(30)), None, false).encode().is_err());
+    // type, flags, `conv_peer`, number and `known`, and then nothing
+    assert!(DeviceMessage::decode(&own[..2 + 32 + 16]).is_err());
+    assert!(DeviceMessage::decode(&setup(None, None, false).encode().unwrap()).is_ok());
+    let mut resend = setup(None, None, true).encode().unwrap().to_vec();
+    resend[1] = 0x02;
+    resend.splice(2..2, pat::<16>(31));
+    assert!(DeviceMessage::decode(&resend).is_err());
+}

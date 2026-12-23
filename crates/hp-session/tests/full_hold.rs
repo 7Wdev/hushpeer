@@ -107,8 +107,27 @@ fn content_that_found_no_room_opens_when_it_comes_again() {
     let msg = w.text(2_000);
     let (chunks, pointer): (Vec<Env>, Vec<Env>) = msg.iter().partition(|e| matches!(Envelope::decode(*e), Ok(Envelope::Chunk(_))));
     w.fill(&chunks[0], HELD_ENVELOPES_MAX);
+    assert_eq!(w.hears(&chunks, 2), (all(chunks.len(), "HoldFull"), 0), "their pointer is not here");
     assert_eq!(w.hears(&pointer, 2), (vec!["ok"], 0));
-    assert_eq!(w.hears(&chunks, 2), (all(chunks.len(), "HoldFull"), 0));
     w.b.tick(LATER - 5);
     assert_eq!(w.hears(&chunks, LATER - 5), (all(chunks.len(), "held"), 1));
+}
+
+/// A chunk whose pointer is here finds room though the hold is full, but only one that the pointer
+/// asks for: its content id travels in the clear, so anybody could send others for it.
+#[test]
+fn a_chunk_of_a_pointer_that_is_here_finds_room() {
+    let mut w = W::new(4);
+    let setup = w.setup();
+    w.hears(&setup, 1);
+    let msg = w.text(2_000);
+    let (chunks, pointer): (Vec<Env>, Vec<Env>) = msg.iter().partition(|e| matches!(Envelope::decode(*e), Ok(Envelope::Chunk(_))));
+    w.fill(&chunks[0], HELD_ENVELOPES_MAX);
+    assert_eq!(w.hears(&pointer, 2), (vec!["ok"], 0));
+    let mut forged = chunks[0];
+    // index and count (M1b §6.6): the first index that the pointer does not have
+    forged[18..22].copy_from_slice(&[0, chunks.len() as u8, 0xFF, 0xFF]);
+    assert!(Envelope::decode(&forged).is_ok());
+    assert_eq!(w.hears(&[forged], 2), (vec!["HoldFull"], 0));
+    assert_eq!(w.hears(&chunks, 2), (all(chunks.len(), "held"), 1));
 }
