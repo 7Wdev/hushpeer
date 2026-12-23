@@ -11,7 +11,7 @@ Everything ran on Linux in release builds unless a row says otherwise. The tests
 
 | # | What | Where | State | Test (ignored until its gap is fixed) |
 |---|---|---|---|---|
-| 1 | **After a block or any other key rotation, the other own device gets nothing more** from the device that rotated: not the block, not the new keys | `main`, 6c and 6d (run); 6e and the op kinds have the same code (read) | cause known; ruled, being built on 6d | `a_block_and_the_new_keys_reach_the_other_own_device` |
+| 1 | **After a block or any other key rotation, the other own device gets nothing more** from the device that rotated: not the block, not the new keys | `main`, 6c and 6d (run); 6e and the op kinds have the same code (read) | **fixed on `claude/m5a-own-aks`** (on 6d), see "The fix of C, on 6d" | `a_block_and_the_new_keys_reach_the_other_own_device` |
 | 2 | **Own content longer than one bundle never reaches the other own device**: a long sent message, and the new key set itself | the same | **fixed on `claude/m5a-step8-fixes`**, see "The fixes of A, B and D" | `a_long_message_reaches_the_other_own_device` |
 | 3 | **An identity is minted piece by piece although the link was bound meanwhile**: 17 to 33 s on an old phone instead of 1 to 4 s | `main` since `6137974` (Dec 17), a regression | **fixed on `claude/m5a-step8-fixes`**, see "The fixes of A, B and D" | `an_identitys_pieces_go_without_postage_once_the_link_is_bound` |
 | 4 | **The late stamps of one contact slow the next contact request** ("the second single-use join never completes") | `main`, by M4 §15.15 decision 2 | **fixed on `claude/m5a-step8-fixes`**, see "The fixes of A, B and D" | `late_stamps_do_not_slow_the_next_contact_request` |
@@ -37,6 +37,25 @@ On `claude/m5a-step8-fixes`, one commit each, as ruled. No wire format, no §17 
 - **B** asks the rule of build time again just before each minting: every listed device of the account has a bound link. The list is the one of the moment the bundle was queued.
 - **D** makes one row per chunk and own device, in `out_rows`. A revoked own device's chunk rows are now deleted with its other rows, because they name it.
 - What the tests check changed in two places. The late-stamp test also counts pieces whose row is gone after they were stamped, and allows two that had begun before. The long-message test looks for the whole message in the other device's store, no longer for a moment in which it waits.
+
+## The fix of C, on 6d
+
+On `claude/m5a-own-aks`, from 6d `cb2c242` with A, B and D merged in. The narrow form orch chose (issue #1, 7972913017, with the four additions of 7973979922). The rules are in the spec, M5a §4.3, "How a new set reaches the other own devices".
+
+- **Per own device, what it last confirmed** (`own_aks_lag`, `hp-identity::aks_lag`). Only the newest `AksUpdate` goes under that key, daily and whenever a link to the device comes up; on a link known to go to it, as `Flow` frames without any tag. Everything else for it waits in the outbox, unbuilt.
+- **The confirmation** is its `SyncDigest` with the same kind 7 digest. A device that takes an `AksUpdate` answers with one at once.
+- **What was written under an old set** is built again once the other side is known to hold the new one (`own_rebuild`).
+- **After a revocation the manifest goes with the update.** This goes further than the ruling's words ("only the `AksUpdate`") and is orch's to confirm. A set that names a newer manifest can't stand without it, so the device could never confirm, and the manifest itself would wait for the confirmation.
+- **Who is behind is no longer guessed from `AKS_OLD_LISTEN`:** a device away for months still gets the update.
+
+| Test | What it shows |
+|---|---|
+| `hp-node` `own_lag_tests` (7) | away for longer than the old set's listening, with a restart; two rotations before the return; both devices rotate at once (at most 3 sends in all); a live link, and its loss; a revocation meanwhile; a late copy of an older set; a device that never takes the set (once more for its answer, then daily) |
+| `hp-node` `linkonly_tests::what_a_device_wrote_while_it_was_away_…` (2) | bundles in the outbox, in the router and still being built go again, also over a stop |
+| `devices.rs` `a_block_and_the_new_keys_reach_the_other_own_device` | full engines: the block and the set on N after 17.6 s (never before) |
+| `devices.rs` `a_device_that_was_away_gets_the_new_keys_and_what_it_wrote_arrives` | full engines, N off, E no longer listening on the old set: both directions 22 to 37 s after E's return, 7 runs |
+
+**Residuals** (also in the spec): until the confirmation, whoever knows the old tag key can recognise and swallow the daily bundle; two devices that both rotated while apart for longer than `AKS_OLD_LISTEN` need a direct link or a third own device; a restore (6e) has to write the lag rows itself. Own devices don't look each other up over the internet yet; whoever builds that needs the old `addr_key` beside the old tag key, since a device that is behind publishes its presence under it.
 
 ## The slow second join (rows 3 and 4)
 

@@ -768,6 +768,12 @@ fn sync_state(a: &App) -> String {
     })
 }
 
+/// The outbox rows by kind, whether they go to a device, and whether their bundle is built.
+fn outbox(s: &mut Store) -> Vec<(i64, bool, bool, i64)> {
+    let mut st = s.conn().prepare("SELECT kind, to_device IS NOT NULL, bundle IS NOT NULL, COUNT(*) FROM outbox GROUP BY 1, 2, 3").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect()
+}
+
 /// The own keys and the own other devices: a block on E rotates E's address key set (M4 §6.4). N
 /// listens on the tags of the set it holds, so what E sent it under the new set's tags never
 /// arrived, 6d's `AksUpdate` with that set included, and E reached N no more. Now the newest
@@ -823,7 +829,13 @@ fn a_device_that_was_away_gets_the_new_keys_and_what_it_wrote_arrives() {
     let old = peek_dir(&n.dir, n.seed, version);
     let new = e.until_store(10, |s| Some(version(s)).filter(|v| *v != old)).expect("the block rotates E's keys");
     // C has E's new keys, or it could not carry anything for E
-    assert!(cs[1].until_store(60, |s| account::current_aks(s, &own).unwrap().is_some_and(|a| a.aks_version == new).then_some(())).is_some(), "C has E's new set");
+    if cs[1].until_store(60, |s| account::current_aks(s, &own).unwrap().is_some_and(|a| a.aks_version == new).then_some(())).is_none() {
+        let held = |s: &mut Store| -> (Vec<(i64, i64)>, u64) {
+            let v = s.conn().prepare("SELECT manifest_version, aks_version FROM address_key_set WHERE account_id = ?1").unwrap().query_map([&own[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
+            (v, account::load_manifest(s, &own).unwrap().unwrap().0.version)
+        };
+        panic!("C has E's new set v{new}: E's sets and manifest at C {:?}, at E {:?}; E's outbox {:?}", cs[1].peek(held), e.peek(held), e.peek(outbox));
+    }
     // four epochs later, as far as E is concerned: it listens on the new set only
     let e = e.stop();
     let gone = peek_dir(&e.dir, e.seed, |s| s.conn().execute("UPDATE address_key_set SET listen_until_epoch = 0 WHERE account_id = ?1 AND aks_version < ?2", params![&own[..], new as i64]).unwrap());
@@ -833,7 +845,16 @@ fn a_device_that_was_away_gets_the_new_keys_and_what_it_wrote_arrives() {
     let texts = ["from away 1", "from away 2"];
     for t in texts {
         n.tx.send(Command::SendText { conv: at_e[1], text: t.into(), reply_to: None, preview: None });
-        assert!(got(&mut cs[1], 120, t), "C hears N");
+        if !got(&mut cs[1], 60, t) {
+            let mut errs = Vec::new();
+            n.try_wait(1, &mut |e: &Event| -> Option<()> {
+                if matches!(e, Event::Error { .. }) {
+                    errs.push(format!("{e:?}"));
+                }
+                None
+            });
+            panic!("C hears N: N's errors {errs:?}, its outbox {:?}; {}", n.peek(outbox), sync_state(&n));
+        }
     }
     let built = n.until_store(60, |s| Some(built_to(s, &own).len()).filter(|k| *k >= texts.len()));
     assert!(built.is_some(), "N built its copies for E");
