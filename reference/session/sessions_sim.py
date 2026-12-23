@@ -32,19 +32,14 @@ DEVICES = {   # as docs/spec/m1-scripts/gen.py
 class Link:
     def __init__(self, loss=0.0, delay=(1, 1), up=True):
         self.loss, self.delay, self.up = loss, delay, up
+        self.frag_up = True      # False: every fragment on this link is lost, the rest goes
 
 
 class Sim:
-    RULE6 = "v1"     # the default for every Sim; sessions_compare.py runs the scenarios under both
-    INSTANCES = []   # every Sim made since the last reset (sessions_compare.py counts their setups)
-
-    def __init__(self, name, seed, devices=("A1", "B1"), renew=True, now=1_764_000_000_000, net_seed=None,
-                 orders=False, rule6=None):
+    def __init__(self, name, seed, devices=("A1", "B1"), now=1_764_000_000_000, net_seed=None, orders=False):
         self.name = name
         self.t = now
-        self.rule6 = rule6 or Sim.RULE6
-        Sim.INSTANCES.append(self)
-        self.h = harness.Harness(text="", renew=renew, orders=orders, rule6=self.rule6)
+        self.h = harness.Harness(text="", orders=orders)
         self.lines = []
         self.rng = random.Random(seed if net_seed is None else net_seed)
         self.devs = list(devices)
@@ -58,8 +53,6 @@ class Sim:
         self._line(f"name {name}")
         self._line(f"seed {seed}")
         self._line(f"now {now}")
-        if renew:
-            self._line("rule6 on" if self.rule6 == "v1" else f"rule6 {self.rule6}")
         for d in devices:
             a, did, dik, spk_id, spk = DEVICES[d]
             self._line(f"device {d} account {ACC[a].hex()} device_id {did.hex()} dik_seed {dik.hex()} "
@@ -92,6 +85,8 @@ class Sim:
     def route(self, ref, frm, to, delay=None):
         ln = self.links[(frm, to)]
         if not ln.up or self.rng.random() < ln.loss:
+            return
+        if not ln.frag_up and self.h.refs[ref][1] == 3:
             return
         lo, hi = ln.delay
         d = self.rng.randint(lo, hi)
@@ -198,8 +193,8 @@ class Sim:
 
     def sessions_of(self, dev):
         D = self.h.devices[dev]
-        return [(s.session_id.hex()[:8], s.status, "L" if s.leaving else "", s.quiet_days,
-                 "r" if s.renewal else "", s.st.ec["Ns"], s.st.ec["PN"]) for s in D.sessions]
+        return [(s.session_id.hex()[:8], s.number, s.status, "L" if s.leaving else "", "F" if s.forgotten else "",
+                 s.quiet_days, s.st.ec["Ns"], s.st.ec["PN"]) for s in D.sessions]
 
     def sending(self, dev, peer):
         D = self.h.devices[dev]

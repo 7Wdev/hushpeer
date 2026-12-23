@@ -42,13 +42,12 @@ Everything else is written here from its specification:
 | `rs.py` | Reed-Solomon pieces over GF(2¹⁶), poly `0x1100B` (`x` is a generator) | M1b §5.4 |
 | `braid.py` | ML-KEM Braid without the authenticator, receiving epoch `msg.epoch − 1` | M1b §5.5 |
 | `ratchet.py` | KDFs, Double Ratchet HE, SPQR with PN cleanup, Triple Ratchet envelope encrypt/decrypt, expiry | M1b §5.1–§5.9, §6.2 |
-| `harness.py` | setup (both modes), fragments, chunks, fan-out, device messages, graph, sessions per peer (C5), script runner and transcript writer | M1b §3, §6–§9, §13 |
-| `sessions.py` | which session a device sends in, and when one goes: rules 1–6 (`renew`, retire, leave, delete), the day count | M1b §3.7 |
-| `sessions_sim.py` | runs the harness line by line under a network model (loss, delay, links down); every run is also an M1 script | M1b §3.7, §13.2 |
-| `sessions_tests.py` | the scenarios of §3.7 (below) | M1b §3.7, §5.9 |
-| `sessions_compare.py` | runs those scenarios under rule 6 as written (v1) and orch's second version (v2), side by side | M1b §3.7 |
-| `sessions_v3.py` | attacks on v3, the rule after the Rust side's review | M1b §3.7 |
-| `sessions_v2.py` | attacks on v2: a peer that forgot its sessions, a late setup, a superseded one, rule 2 without the lower-id exception, lockstep, cost | M1b §3.7 |
+| `harness.py` | setup (both modes), fragments, chunks, fan-out, device messages, graph, sessions per peer (§3.7), script runner and transcript writer | M1b §3, §6–§9, §13 |
+| `sessions.py` | which session is used, and when one takes the place of another: rules 1–7 (numbers, retire, leave, setup copies, renew, forgotten), the day count | M1b §3.7 |
+| `sessions_sim.py` | runs the harness line by line under a network model (loss, delay, links down, fragments lost); every run is also an M1 script | M1b §3.7, §13.2 |
+| `sessions_tests.py` | checks of §3.7 as written (below) | M1b §3.7, §6.4, §7.1 |
+| `sessions_attacks.py` | the cases that lost messages under earlier versions of the rules, the late first setup, random runs; measurements | M1b §3.7 |
+| `sessions_scripts.py` | writes those cases as §13 scripts, with their transcripts' sums | M1b §3.7, §13 |
 | `kat.py` | known-answer checks (below) | — |
 | `run_all.py` | runs every script in `docs/spec/m1-scripts/` | — |
 | `vectors/` | external vectors, extracted unmodified (see below) | — |
@@ -213,55 +212,20 @@ From `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (§4.4, §7.4–§7.7) and 
   - fourteen scenarios, each in both arrival orders: `lost_update`, `unblock_after_revoke`, `block_newer_than_unblock`, `aks_tie`, `pending_unblock_target`, `orphan_update`, `aks_tie_one_side`, `off_91_days`, `quiet_after_no_change`, `paging_and_cut`, `aks_revoked_maker` (a revoked device's set is refused with no kind 7 row stored, Q-6d-3), `older_block_survives` (an older Block keeps the account blocked after a newer one is undone, Q-S17), `unblock_waits_for_match` (a pair past 90 days stays whole while a mark is left: one per other own device, cleared by a matching kind 6 digest, Q-S19), `late_block_after_shrink` (a held copy of a Block reaches a device whose Unblock is gone and becomes a gone kind 5 row, Q-S20).
 - **Ops of kinds 1–20** appear in the vectors as kind, key and id, not body bytes (Q-S6).
 
-## M1b §3.7: sessions per peer device (added 2026-12-23)
+## M1b §3.7: which session is used (rewritten 2026-12-23)
 
-From the spec text of `claude/m1b-long-silence` `1235dba`:
-- `sessions.py` holds the rules, and `harness.py` calls it.
-- Rules 2 and 3 are always on. The 23 scripts of §13 still give the agreed transcripts.
-- Rule 6 is on with `Harness(renew=True)`, and `sessions_sim.py` turns it on by default. With rule 6 on, `skip_limit` is the only old script that changes.
-- The reference proposes two verbs, `prekey` and `prekey_delete` (Q-SES-15).
-- `Harness(orders=False)` leaves out `ORDER` and `FINAL`. Use it only for the long runs of `sessions_tests.py`, where hashing the order at every line would take most of the time.
+From the spec text only: `claude/m1b-long-silence` `66c37f1` (§3.7 rules 1–7, §6.4, §7.1, §7.3, §13.4; M5a §7.7) and its review on `claude/review-long-silence` `ce16955` (rule 7's 72 h, `HoldFull` in §6.4). The earlier versions of the rules (v1 of `1235dba`, orch's v2 and v3) are gone from the code; their findings stay in `../QUESTIONS.md`.
 
-`python sessions_tests.py [name ...]`:
-- **Rule 2:** the day count, with a clock a year ahead and a clock read earlier; after a simultaneous start, the unused session retired on the 8th counted day and deleted on the 31st at both ends; a late message in a retired session; the only session after 45 days; a lower session never heard in is kept while a higher one goes.
-- **Rule 3:** the third session leaves and goes at the 4th counted tick; the leaving one is chosen again after a message in it; a fourth session deletes the leaving one.
-- **Rule 6:**
-  - due at 1 000;
-  - B only reads: setups at 1 000 and 3 000, also with 20% loss;
-  - B writes but gets nothing;
-  - an answer in the old session, back up to `PN + Ns` = 2 000;
-  - a newer prekey;
-  - both ends renewing, with random delays;
-  - delays of up to 2 days;
-  - 40 days of rest at 20 points of the key exchange (§5.9).
-- **Findings** `finding_*`: they assert the losses of Q-SES-1 to Q-SES-4 as the rules stand (`finding_loss_chat`: 30% loss with one-way bursts, Q-SES-2), so each fails once a rule closes its loss.
+- The rules are always on, in every script: there is no header line for them any more.
+- `F` carries `0x04 ‖ 0x00 ‖ number u64 ‖ known u64` (§7.1), so 8 post-quantum pieces. A Setup outside `F` is dropped.
+- §6.4: an incomplete object dropped by the tick takes its fragments out of `seen_envelope`; a fragment of a 65th object, a 1 001st held envelope or chunk is `HoldFull`, not kept and not marked as seen.
+- 22 of the 23 scripts give the sums of `claude/m1b-long-silence`; `skip_limit` gives another one (`../QUESTIONS.md`, Q-SES-F-0).
+- Verbs for `sessions_sim.py`, not in §13.2 (Q-SES-F-9): `<t> prekey <D> spk_id <u32> spk_seed <hex32>`, `<t> prekey_delete <D> spk_id <u32>`, `<t> forget <D>` (D loses its sessions and `session_number`), `<t> clock <D> offset_ms <int>` (D's clock, for the numbers only).
+- `Harness(orders=False)` leaves out `ORDER` and `FINAL`, for long simulator runs only.
+- Readings the text leaves open are knobs in `sessions.KNOBS`, named after their question (Q-SES-F-*).
 
-The readings are in `../QUESTIONS.md`, Q-SES-1 to Q-SES-17.
+`python sessions_tests.py [name ...]`: numbers and `known`, the Setup's validity, 2⁶²; retire on the 8th counted day and delete on the 31st, a late message in a retired session, the only session after 45 days, the day count; the third session leaving, a leaving one staying retired, five held, the session in use never leaving; copies by count (32, 64, 128, 256) and by time (10, 20, 40 … min, up to a day), copies of every unanswered session, none after rule 2; due at `PN + Ns` = 2 000 for B who only reads and B who writes but gets nothing; the exact limit (1 998 missing opens); a newer prekey; a forgotten session; the late first setup; a dropped object's fragments; 30 % loss, delays up to 6 h, both renewing at once with fixed delays, six weeks of rest.
 
-### Rule 6, second version (orch's proposal, 2026-12-23; not spec)
+`python sessions_attacks.py [name ...]`: measurements, below in `../QUESTIONS.md`.
 
-`Harness(rule6="v2")`, or the script header `rule6 v2`, builds the proposal (`*_v2` in `sessions.py`). The header `rule6 on` is rule 6 as written.
-
-The session number reaches the receiver through `Harness.setup_num`, a side table keyed by `setup_id`. F's bytes are unchanged until the spec places the number in it.
-
-Two more verbs exist for `sessions_sim.py` only:
-- `<t> forget <D>`: D loses its sessions and what it knew of them;
-- `<t> clock <D> offset_ms <int>`: D's clock, which only the numbers use.
-
-The results are in `../QUESTIONS.md`, Q-SES-V2-1 to Q-SES-V2-8.
-
-### Rule 6 as stated after the Rust side's review ("v3", 2026-12-23; not yet spec)
-
-`Harness(rule6="v3")`, or the header `rule6 v3`, builds it (`*_v3` in `sessions.py`).
-
-`known` reaches the receiver through `Harness.setup_known`, as the number does. A number of 2⁶² or more is `Malformed`.
-
-`sessions_v3.py` holds the attacks:
-- A renews three times while B is off;
-- the exact skip limit, for both ratchets;
-- many envelopes on their way in both directions;
-- the late first setup, deterministic, made by setup copies under loss, and after its session left;
-- V2-1 and V2-2 again;
-- the 2⁶² limit.
-
-The fixes for Q-SES-V3-1 are knobs: `v3_forgotten_leaves`, `v3_renew_on_forget` and `v3_guard_in_use`. The results are in `../QUESTIONS.md`, Q-SES-V3-1 to Q-SES-V3-5.
+`python sessions_scripts.py ../m1b-37-scripts ../transcripts/m1b-37 [name ...]`: the §13 scripts of those cases and `transcripts.sha256` go into `reference/m1b-37-scripts/`, and the transcripts into the git-ignored `reference/transcripts/m1b-37/`. They are for the Rust side to run and compare by sum.

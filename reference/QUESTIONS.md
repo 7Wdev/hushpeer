@@ -750,3 +750,129 @@ Fixes tried, on all the cases above and V2-2:
   - A fourth takes a leaving one first. "The newest" is the new one.
   - A message that opens in a leaving session doesn't stop it leaving.
 - **Q-SES-V3-5. "Started or answered in"** means started by the peer, or a message from the peer opened in it. A session this device started that the peer never answered is never marked forgotten.
+
+## M1b §3.7 as written (`66c37f1`, with the review `ce16955`; 2026-12-23)
+
+The reference builds §3.7 rules 1 to 7 from the text alone. The sources are `claude/m1b-long-silence` `66c37f1` (§3.7, §6.4, §7.1, §7.3, §13.4; M5a §7.7) and its review on `claude/review-long-silence` `ce16955`, which changes when a forgotten session's 72 h begin and adds `HoldFull`.
+- The code is `session/sessions.py`, wired into `session/harness.py`.
+- v1, v2 and v3 are gone from the code (orch). Their findings stay above.
+- The checks are in `session/sessions_tests.py` (0 failures).
+- The measurements are in `session/sessions_attacks.py`.
+- The §13 scripts of the cases are written by `session/sessions_scripts.py`.
+- Each reading the text leaves open is a knob in `sessions.KNOBS`, named after its question below.
+
+### Q-SES-F-0. `skip_limit`: the sum on `claude/m1b-long-silence` is a transcript without rule 5
+- **22 of the 23 scripts** give the sums on `claude/m1b-long-silence`.
+  - These include the four scripts where rule 4 sends copies: `burst_reversed` (2), `one_sided_burst` (3), `setup_resend` (1) and `skipped_expiry` (1).
+  - So F's layout, the numbers and the copies agree with the patched harness that made the sums.
+- **`skip_limit` differs.**
+  - With rule 5 switched off in the reference, its transcript gives exactly the sum on the branch.
+  - With rule 5 on, the difference begins at **script line 2026**. That is A1's 1 999th `send` after the setup: F and 1 999 envelopes make `PN + Ns` = 2 000, so §3.7 rule 5 and §13.4 ("plus the setups that §3.7 asks for (rules 4 to 7)") send that envelope in a new session.
+- **The review** (`ce16955`) changes none of the 23 transcripts: no script fills a hold, and no script forgets a session.
+
+### Losses that remain (measured; not settled)
+
+#### Q-SES-F-L1. Copies go only with an envelope, and the held envelopes go after 72 h
+(`sessions_attacks.py q_ses_2`, the case of Q-SES-2.)
+- A renews; its setup and the 3 envelopes after it are lost, and the next 5 envelopes arrive and are held at B. B answers in the old session, and A sends 5 more in the new one.
+  - If A writes again 11 min later, that envelope carries a copy: 0 lost, and the ends agree.
+  - If A writes again only after 4 days (ticks daily), the copy comes after B's tick has deleted the held envelopes (72 h): **10 lost**.
+- Nothing else sends the setup again: §13.4 has no automatic traffic. In the product, a receipt of B's answer would carry the copy, but only with receipts on.
+- **The same in V2-1's script** (`m1b-37-scripts/v2_1.hps`): B's renewal, superseded by A's. B writes 3 times within 6 min, too soon for a copy by time, then nothing for 4 days: **20 lost** B→A. The attack (`sessions_attacks.py v2_1`) writes every 11 min, and loses nothing.
+
+#### Q-SES-F-L2. A device that mostly reads, behind loss, loses what it writes after a late setup
+(`only_reads_lossy_late`, orch's case of the review.)
+- Y, B's session, is in use at both ends. A's first setup X reaches B late, with `known` = 0, so Y is forgotten at B and B renews with its next envelope.
+- Loss from B to A is 70 %. A writes every 10 min, with a tick a day, for 10 days.
+
+  | B writes every | Seed | B→A delivered | Opened | Lost | Ends agree after 10 days |
+  |---|---|---|---|---|---|
+  | 8 h | 700 | 9 | 9 | 0 | yes |
+  | 8 h | 701 | 8 | 0 | **8** | no |
+  | 24 h | 700 | 3 | 0 | **3** | no |
+  | 24 h | 701 | 3 | 0 | **3** | no |
+  | never | both | 0 | 0 | 0 | no |
+
+- **A→B loses nothing** (1 444 of 1 444). The review keeps Y at B: its 72 h don't begin, since A is heard in no greater session that it hasn't forgotten.
+- **Why B's messages are lost:**
+  - B's renewal Z gets its copies only with B's own envelopes, and the time step doubles up to a day.
+  - At 30 % delivery, a 19-fragment setup needs many copies. A drops the incomplete object 72 h after its first fragment, and with it the fragments gathered so far.
+  - B's envelopes in Z wait at A for at most 72 h.
+- Before the renewal, B's messages went in Y and 30 % of them opened. Rule 7 says nothing more is sent in Y, so B is cut off from A until Z gets through.
+
+#### Q-SES-F-L3. 64 objects that are never completed block every setup to that device for 72 h
+(`objects_never_completed`, orch's case of the review.)
+- B1 holds 64 incomplete objects; here they are 64 setups of A2, each without its last fragment.
+- A1 then starts a session and sends 40 envelopes in 80 min. Its setup and every copy are `HoldFull`.
+- After 72 h, B's tick drops the 64 objects, and in the same tick A1's held envelopes, which arrived minutes after them.
+- A1's next copy then completes the session: **39 of 44 lost**.
+- **Who can do this:** anyone who can hand B envelopes, a carrier included. Fragments are not authenticated before the object completes, so `FRAGMENT_OBJECTS_MAX` can't be counted per sender.
+- `HoldFull` lets the same bytes come again, but only setups come again. Ratchet envelopes are never sent twice.
+
+#### Q-SES-F-L4. Every fragment lost for a long time
+(`q_ses_4_copies_lost`.) If every fragment from A to B is lost while A sends 4 200 envelopes (11 copies, two renewals), 1 203 envelopes are `HoldFull`, beyond `HELD_ENVELOPES_MAX`, and lost.
+- Only a selective loss does this. A carrier can do it, since the type byte (offset 1) is in the clear.
+
+#### Q-SES-F-L5. The five: random runs
+(`random_runs`, 181 runs.) Each run lasts 2 to 4 days, with a tick a day.
+- **Links:** each direction has its own loss (0 to 40 %) and its own delay (1 s up to 30 s, 1 h, 6 h or 20 h).
+- **Extra setups and forgets:** 0.2 % of messages are followed by an extra setup, and 0.05 % by a forget and a new setup.
+- **The end of a run:** a day of loss-free chat, one message each way every 15 min, then a tick, so that copies already due get through.
+- **Results:**
+  - 40 runs lose something.
+  - In 39 of them, every lost message was sent in a session that one end had forgotten. A device that forgets can't open what is still on its way in its old sessions, and a sender that forgets stops sending its copies.
+  - **One run (124) loses 3 messages to the rules:**
+    - A1→B1 has delays up to 20 h and no loss; B1→A1 has 40 % loss and delays up to 1 h.
+    - Within 15 h there are four extra setups (A once, B three times) and one renewal of rule 7.
+    - At 33.55 h, B's sixth session takes the place of the smallest leaving one at once. That session started to leave only 5.6 h earlier.
+    - A sent 3 envelopes in it at 15 to 18.7 h. They arrive at 34.1 to 34.7 h and are lost.
+  - This is the case the text names under "Why five". A session deleted at once, rather than after its 72 h, loses what is on its way.
+- **An earlier version of the `forget` verb** also dropped held envelopes and fragments, but kept `seen_envelope`. Later copies of a setup were then taken as duplicates, and the setup could never complete (runs 20, 93, 168). The verb now drops only the sessions and `session_number` (Q-SES-F-9).
+
+### What holds (0 lost)
+- **Q-SES-1:** a first chain of 2 000, then 50 more and one 11 min later.
+- **Q-SES-3:** both renew in lockstep with a 2 h delay, then a 30 s one. The sessions in use changed once.
+- **Q-SES-4:** the renewal's setup lost, then 1 500 more envelopes; the copies at 32 … 1 024 get through.
+- **V2-1:** a superseded renewal.
+- **V2-2:** a peer that forgot, with its clock right, a year ahead before, or set back 30 days.
+- **The late first setup**, deterministic, with and without ticks.
+- **A simultaneous start at 30 % loss** over 8 days (10 seeds; two of them have a forgotten session and a renewal), and X's late copy after X left A.
+- **`sessions_tests.py`:** 30 % loss, delays of 1 min to 6 h, both renewing at once with fixed delays of 1 s, 30 min and 2 h, six weeks of rest, B who only reads, B who writes but gets nothing.
+- **The exact limit:** the last envelope before a renewal comes with 1 998 missing (`PN` = 1 000, `Ns` = 1 000) and opens.
+
+### Readings the text leaves open
+- **Q-SES-F-1. Rules 3 and 7 at F.** §3.4 step 8 applies "rules 1, 3 and 7" in that order.
+  - Under rule 3 first, a session that rule 7 is about to find forgotten still counts as "a session the peer was heard in", and can make another one leave. That goes against "a session the peer has forgotten (rule 7) makes no other one leave".
+  - Example: A's own unanswered S1 (5), S2 heard (10), and the peer's new S3 (20) with `known` 3. Rule 3 first makes S1 leave as well as S2; rule 7 first keeps S1.
+  - **Reference does:** the order as written. `KNOBS["rule7_before_rule3"]`.
+- **Q-SES-F-2. "Below a session the peer was heard in"** (rule 3): does a retired or leaving session the peer was heard in count?
+  - **Reference does:** yes. Heard is what happened, not the state.
+- **Q-SES-F-3. "Has carried an envelope after F"** (rule 4): does the envelope about to go count, as it does for `32 · 2ᵏ`?
+  - **Reference does:** yes.
+  - It decides whether a setup line more than 10 min old gets its copy with the first envelope or the second. The 23 transcripts are the same either way.
+- **Q-SES-F-4. "Has passed"** (rule 4): `≥` or `>`.
+  - **Reference does:** `≥`, as the old `SETUP_RESEND` ("at least"). The 23 transcripts don't decide it.
+- **Q-SES-F-5. "Not of the greatest one that the peer was heard in"** (`SESSIONS_HELD_MAX`): of the five held, or with the new one counted? A session the peer started is heard at once, by F.
+  - **Reference does:** of the five held.
+- **Q-SES-F-6. Flags of a Setup** (§7.1).
+  - **Reference does:** rejects bit 1 (`resend`) and bit 2. Accepts `self_sync` only with content, from an own device.
+  - "A Setup without content … needs neither" can also mean that either value is allowed.
+- **Q-SES-F-7. When a forgotten session's 72 h begin** (review): "once the peer was heard in a greater session that it hasn't forgotten".
+  - **Reference does:** checks this at every tick that counts. The state (§5.10, version `0x03`) has no mark that they began.
+  - The two readings differ if that greater session is itself forgotten later: latched, the count goes on; checked at each tick, it stops.
+- **Q-SES-F-8. Rule 7 and the setup that arrives.** "a session held here" includes, read literally, the new session itself, whose `known` is always below its number.
+  - **Reference does:** leaves it out.
+- **Q-SES-F-9. Verbs.** §13.2 has no line for a newer prekey, a peer that forgets, or a device's clock.
+  - The scripts of `newer_prekey` and `v2_2_*` use the reference's verbs: `prekey`, `prekey_delete`, `forget` and `clock` (`session/README.md`).
+  - What `forget` drops is the reference's reading of "removing and adding a contact again": the sessions and `session_number` (M5a §7.7). It keeps held envelopes, pending fragments, `seen_envelope` and `seen_setup`, since none of them is a contact's.
+  - If `seen_setup` went too, a later copy of an old setup would make the forgotten session again.
+- **Q-SES-F-10. 2⁶² with a renewal owed.** "no session is started and the old one goes on". After rule 7, though, the old ones are forgotten and leaving: nothing more is sent in them.
+  - **Reference does:** the renewal stays owed, and the device sends in the greatest session that isn't retired, if any; otherwise `NOSESSION`.
+- **Q-SES-F-11. The time of the last copy** isn't in the state of §5.10 (`carried` and `step` are). After a restart, from when does the time count?
+- **Q-SES-F-12. `HoldFull`.**
+  - **Reference does:**
+    - a fragment of an object already pending always finds room; only a 65th object is refused;
+    - a chunk is refused once 1 000 chunks are held, over all content ids, even one that would complete a pointer already there.
+- **Q-SES-F-13. "A message of its peer device opens in another one"** (rule 2): is F, when the peer starts a new session, such a message?
+  - **Reference does:** yes. The older sessions then start their count.
+- **Cost, not a loss.** After a simultaneous start, the smaller session's starter never hears the peer in it. Its setup therefore goes again, the time step doubling to a day, until rule 2 retires it after 8 counted days, although the peer holds it already. That is about 7 copies of 19 fragments.

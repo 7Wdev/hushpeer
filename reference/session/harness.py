@@ -19,13 +19,12 @@ SESSION_MESSAGE_ID = "hushpeer/v1/session/message-id"
 SESSION_OBJECT_ID = "hushpeer/v1/session/object-id"
 
 DAY = 24 * 3600 * 1000
-SETUP_RESEND = 10 * 60 * 1000
 SEEN_ENVELOPE_LIFETIME = 30 * DAY
 BUNDLE_MAX_LIFETIME = 72 * 3600 * 1000
 HELD_ENVELOPES_MAX = 1000
+FRAGMENT_OBJECTS_MAX = 64
 FRAGMENT_DATA_LEN = 393
 CONTENT_CHUNK_DATA_LEN = 370
-SESSIONS_PER_PEER_DEVICE = 2
 
 SUITE = 0x02                 # M4c spec D4: suite 0x02 (XWH prekeys, AIK triple signature)
 CONTACT_SETUP_LEN = 7184     # M4c: S7 §9.3
@@ -44,20 +43,19 @@ class Session:
         self.last_recv_ms = 0
         self.st = ratchet.RatchetState()
         self.setup_frags = None  # Alice: the fragment envelopes of the setup, for re-sending
-        self.setup_last_emit_ms = None
-        # M1b §3.7 rules 2, 3, 6 (sessions.py)
+        # M1b §3.7 (sessions.py)
         self.mine = False
-        self.renewal = False
-        self.quiet_days = None
-        self.leaving = False
+        self.number = 0              # rule 1, from F
+        self.known = 0               # rule 7, from F
+        self.quiet_days = None       # rule 2
+        self.rule2_retired = False
+        self.leaving = False         # rule 3
         self.leave_days = 0
-        self.spk_gen = None
-        self.num = 0                 # rule 6 v2: the session's number
-        self.forgotten = False       # v3: the peer has forgotten it (`known`)
-        self.carried = 0             # v3: envelopes sent in it (not F)
-        self.resend_k = 0            # v3: which copy of the setup comes next
-        self.setup_first_ms = None   # v3: when the setup first went
-        self.since_setup = 0         # rule 6 v2: envelopes sent since its setup last went
+        self.forgotten = False       # rule 7
+        self.carried = 0             # rule 4: envelopes carried after F
+        self.step = 0                # rule 4: k
+        self.copy_ms = None          # rule 4: when the setup last went
+        self.spk_gen = None          # rule 6: which prekey record of the peer its setup named
 
 
 class Device:
@@ -71,9 +69,9 @@ class Device:
         self.spks = {spk_id: self.spk}          # every prekey held (a `prekey` line adds a newer one)
         self.spk_gen = 0                        # how many newer prekeys came after the first
         self.session_day = None                 # M5a §7.7 session_day.last_ms (M1b §3.7 rule 2)
-        self.max_num = {}                       # rule 6 v2: peer -> highest session number known
-        self.clock_off = 0                      # rule 6 v2: this device's clock minus the script's
-        self.renew_next = set()                 # v3 knob: peers whose next envelope renews
+        self.highest = {}                       # M5a §7.7 session_number.highest, per peer device
+        self.renew = set()                      # M5a §7.7 session_number.renew (rule 7)
+        self.clock_off = 0                      # sessions_sim only: this device's clock minus the script's
         self.rng = prims.Drbg(seed, name)
         self.sessions = []
         self.seq = 0
@@ -159,6 +157,37 @@ class Conversation:
         return [m for m in self.order() if m not in has_child][-4:]
 
 
+# --- the Setup device message (M1b §7.1) -------------------------------------------------------
+
+def parse_setup_dm(dm, own):
+    """F's device message: `0x04 ‖ flags ‖ [conv_peer 32] ‖ number u64 ‖ known u64 ‖ [content]`.
+    Returns (number, known, content) with content None, c, or (conv_peer, c) from an own device;
+    None if it is not a valid Setup."""
+    if len(dm) < 2 or dm[0] != 0x04 or dm[1] & ~0x01:
+        return None   # bits 1 (resend) and 2 (forward) have no meaning for a Setup (Q-SES-F-6)
+    off, conv_peer = 2, None
+    if dm[1] & 1:
+        if len(dm) < 34:
+            return None
+        conv_peer, off = dm[2:34], 34
+    if len(dm) < off + 16:
+        return None
+    number = int.from_bytes(dm[off:off + 8], "big")
+    known = int.from_bytes(dm[off + 8:off + 16], "big")
+    if not (1 <= number < sessions.SESSION_NUMBER_LIMIT) or not known < number:
+        return None
+    rest = dm[off + 16:]
+    if not rest:
+        return (number, known, None) if conv_peer is None else None
+    try:
+        parse_content(rest)
+    except ValueError:
+        return None
+    if own != (conv_peer is not None):
+        return None   # §7.4: content from an own device needs self_sync = 1, from a contact 0
+    return number, known, (rest if conv_peer is None else (conv_peer, rest))
+
+
 # --- fragments (M1b §6.4) -------------------------------------------------------------------
 
 def fragment(obj_type, obj):
@@ -176,17 +205,14 @@ def fragment(obj_type, obj):
 # --- the harness ----------------------------------------------------------------------------
 
 class Harness:
-    def __init__(self, path=None, renew=False, text=None, orders=True, rule6="v1"):
+    def __init__(self, path=None, text=None, orders=True):
         if text is None:
             text = open(path, encoding="utf-8").read()
         self.lines = text.split("\n")
-        self.renew = renew          # M1b §3.7 rule 6 (the scripts of §13 so far run without it)
-        self.v2 = rule6 in ("v2", "v3")   # orch's second version of rule 6 (sessions.py)
-        self.v3 = rule6 == "v3"           # as stated after the Rust side's review
-        self.setup_num = {}         # v2: setup_id -> number (stands for the number sealed in F)
-        self.setup_known = {}       # v3: setup_id -> known (likewise)
         self.events = []            # (device, what, session id): not part of the transcript
         self.ref_to = {}            # ref -> recipient device name (fragments, ratchet envelopes)
+        self.ref_session = {}       # ref -> session id of a ratchet envelope (sessions_sim only)
+        self.forgotten_ids = {}     # device name -> session ids lost by `forget` (sessions_sim only)
         self.last_line = 0
         self.orders = orders        # False: no ORDER or FINAL records (long runs of sessions_sim.py only)
         self.out = []
@@ -254,13 +280,6 @@ class Harness:
         if w[0] == "now":
             self.now = int(w[1])
             return
-        if w[0] == "rule6":
-            # orch's ruling on Q-SES-15: a header line `rule6 on`; `rule6 v2` is the proposal's
-            assert w[1] in ("on", "v2", "v3")
-            self.renew = True
-            self.v2 = w[1] in ("v2", "v3")
-            self.v3 = w[1] == "v3"
-            return
         if w[0] == "device":
             kv = dict(zip(w[2::2], w[3::2]))
             d = Device(w[1], bytes.fromhex(kv["account"]), bytes.fromhex(kv["device_id"]),
@@ -299,11 +318,14 @@ class Harness:
             D.spks[D.spk_id] = D.spk
             D.spk_gen += 1
         elif verb == "forget":
-            # sessions_sim only: <t> forget <D>; D lost every session and what it knew of them
+            # sessions_sim only: <t> forget <D>; D loses its sessions and session_number (M5a §7.7), as
+            # when a contact is removed and added again. Held envelopes, fragments, seen_envelope and
+            # seen_setup aren't a contact's, so they stay (Q-SES-F-9)
             D = self.devices[w[2]]
-            D.sessions, D.max_num, D.held, D.fragments, D.seen_setup = [], {}, [], {}, set()
+            self.forgotten_ids.setdefault(D.name, set()).update(x.session_id for x in D.sessions)
+            D.sessions, D.highest, D.renew = [], {}, set()
         elif verb == "clock":
-            # sessions_sim only: <t> clock <D> offset_ms <int>; D's clock for v2 numbers
+            # sessions_sim only: <t> clock <D> offset_ms <int>; D's clock for session numbers
             self.devices[w[2]].clock_off = int(w[4])
         elif verb == "prekey_delete":
             # reference proposal (Q-SES-15): <t> prekey_delete <D> spk_id <u32>
@@ -336,7 +358,15 @@ class Harness:
                     self.rec(d, "ORDER", conv.hex(), len(order), prims.blake3(b"".join(order))[:16].hex())
 
     # setup (M1b §3.2, §3.3) ----------------------------------------------------------------
-    def do_setup(self, A, B, invite, renewal=False):
+    def do_setup(self, A, B, invite, why="setup"):
+        """M1b §3.2; the number and `known` of §3.7 rule 1 go in F. None: the number would be 2^62
+        or more, so no session is started (nothing is drawn or emitted)."""
+        peer = (B.account, B.device_id)
+        known = A.highest.get(peer, 0)
+        number = sessions.next_number(known, (self.now + A.clock_off) // 1000)
+        if number is None:
+            self.events.append((A.name, "number-limit", peer[1].hex()))
+            return None
         mode = 0x02 if invite else 0x01
         psk = invite[0] if invite else b""
         if invite:
@@ -371,8 +401,8 @@ class Harness:
         sess_state = ratchet.RatchetState()
         sess_state.session_ad = TH
         ratchet.init_alice(sess_state, SKec, SKscka, prims.xw_x25519_pub(SPK_B), HK_A, NHK_B, rng, self.now, recs)
-        # F: a Setup device message with no content
-        dm = b"\x04\x00"
+        # F: a Setup device message, `number u64 ‖ known u64` and no content (§7.1)
+        dm = b"\x04\x00" + u64(number) + u64(known)
         n = ratchet.pieces_for(sess_state, len(dm))
         F = ratchet.encrypt(sess_state, dm, n, rng, self.now, recs)
         setup = (u8(SUITE) + u8(1) + u8(mode) + u32(spk_id) + EK_A + ct_s + ct_d + E + F)
@@ -387,62 +417,32 @@ class Harness:
             frags = fragment(0x01, setup)
         for f in frags:
             self.emit(A, f, B)
-        s = Session(session_id, setup_id, (B.account, B.device_id), "initiated", A.next_seq())
+        s = Session(session_id, setup_id, peer, "initiated", A.next_seq())
         s.st = sess_state
         s.setup_frags = frags
-        s.setup_last_emit_ms = self.now
+        s.copy_ms = self.now
         s.mine = True
-        s.renewal = renewal
         s.spk_gen = B.spk_gen
-        peer = (B.account, B.device_id)
-        known = A.max_num.get(peer, 0)
-        s.num = max(known + 1, (self.now + A.clock_off) // 1000)
-        A.max_num[peer] = s.num
-        self.setup_num[setup_id] = s.num
-        self.setup_known[setup_id] = known
-        s.setup_first_ms = self.now
+        s.number, s.known = number, known
+        A.highest[peer] = number
+        A.renew.discard(peer)
         self.add_session(A, s)
-        if renewal:
-            self.events.append((A.name, "renew", session_id.hex()))
+        sessions.rule3(self.peer_sessions(A, peer), self.events, A.name)
+        if why != "setup":
+            self.events.append((A.name, "renew", session_id.hex(), why))
         return s
-
-    @property
-    def mode6(self):
-        """What sessions.py is told: False (v1), True (v2) or "v3"."""
-        return "v3" if self.v3 else self.v2
 
     def peer_sessions(self, dev, peer):
         return [x for x in dev.sessions if x.peer == peer]
 
     def add_session(self, dev, s):
-        """M1b §3.7 rule 3: a third session makes one leave; a fourth deletes the leaving one."""
+        """M1b §3.7 rule 3: with SESSIONS_HELD_MAX held, the new one takes the place of one at once."""
         same = self.peer_sessions(dev, s.peer)
-        if self.v3:
-            if len(same) >= SESSIONS_PER_PEER_DEVICE + 1:
-                v = sessions.fourth_victim_v3(same, s)
-                if v is not s:
-                    dev.sessions.remove(v)
-                self.events.append((dev.name, "delete-fourth", v.session_id.hex()))
-                if v is s:
-                    return
-            dev.sessions.append(s)
-            sessions.set_leaving_v3(self.peer_sessions(dev, s.peer), self.events, dev.name)
-            return
-        if self.v2:
-            # the smallest of all four goes at once, the new one too if it is the smallest (a late setup)
-            dev.sessions.append(s)
-            if len(same) >= SESSIONS_PER_PEER_DEVICE + 1:
-                v = min(same + [s], key=sessions.key_v2)
-                dev.sessions.remove(v)
-                self.events.append((dev.name, "delete-fourth", v.session_id.hex()))
-            sessions.set_leaving_v2(self.peer_sessions(dev, s.peer), self.events, dev.name)
-            return
-        if len(same) >= SESSIONS_PER_PEER_DEVICE + 1:
-            victims = [x for x in same if x.leaving] or [sessions.leave_choice(same)]
-            dev.sessions.remove(victims[0])
-            self.events.append((dev.name, "delete-fourth", victims[0].session_id.hex()))
+        if len(same) >= sessions.SESSIONS_HELD_MAX:
+            v = sessions.held_max_victim(same)
+            dev.sessions.remove(v)
+            self.events.append((dev.name, "delete-held-max", v.session_id.hex()))
         dev.sessions.append(s)
-        sessions.set_leaving(self.peer_sessions(dev, s.peer), self.events, dev.name)
 
     def open_setup(self, B, setup):
         """M1b §3.4. Returns (result, records, session or None, dm)."""
@@ -516,35 +516,37 @@ class Harness:
             new_st, dm, frecs = ratchet.decrypt(s.st, kind, hk, H, F, B.rng, self.now)
         except ratchet.DecryptFail:
             return "KeyConfirmationFailed", [], None, None
+        setup_dm = parse_setup_dm(dm, acc == B.account)
+        if setup_dm is None:
+            return "Malformed", [], None, None   # §3.4 step 7: nothing is kept
+        s.number, s.known, content = setup_dm
         s.st = new_st
         s.created_seq = B.next_seq()
         s.last_dec_seq = B.next_seq()
         s.last_recv_ms = self.now
         B.seen_setup.add(setup_id)
-        return "ok", recs + frecs, s, dm
+        return "ok", recs + frecs, s, content
 
     # sending (M1b §7.2) --------------------------------------------------------------------
     def active_session(self, D, peer):
-        if self.v3:
-            return sessions.send_session_v3(self.peer_sessions(D, peer))
-        if self.v2:
-            return sessions.send_session_v2(self.peer_sessions(D, peer))
-        return sessions.send_session(self.peer_sessions(D, peer))
+        return sessions.in_use(self.peer_sessions(D, peer))
 
     def session_for_send(self, D, r):
-        """Rule 6: a due session, or a never answered one whose peer has a newer prekey, goes on in a
-        new session whose setup is emitted here, before the content's chunks and envelopes (Q-SES-13)."""
-        s = self.active_session(D, (r.account, r.device_id))
-        if not self.renew or s is None:
-            return s
-        L = self.peer_sessions(D, s.peer)
-        newer_prekey = s.mine and not sessions.heard(s) and s.spk_gen is not None and r.spk_gen > s.spk_gen
-        due = sessions.due_v3(s) if self.v3 else sessions.due_v2(s) if self.v2 else sessions.due(s, L)
-        if self.v3 and s.peer in D.renew_next:
-            D.renew_next.discard(s.peer)
-            due = True
-        if due or newer_prekey:
-            s = self.do_setup(D, r, invite=None, renewal=True)
+        """Rules 5, 6 and 7: the next envelope goes in a new session, whose setup is emitted here,
+        before a pointer's chunks and the envelopes (§13.4)."""
+        peer = (r.account, r.device_id)
+        s = self.active_session(D, peer)
+        why = None
+        if peer in D.renew:
+            why = "rule7"
+        elif s is not None and sessions.due(s):
+            why = "rule5"
+        elif s is not None and sessions.unanswered(s) and s.spk_gen is not None and r.spk_gen > s.spk_gen:
+            why = "rule6"
+        if why is not None:
+            n = self.do_setup(D, r, invite=None, why=why)
+            if n is not None:
+                return self.active_session(D, peer)
         return s
 
     def do_send(self, D, account, text):
@@ -589,29 +591,15 @@ class Harness:
             if s is None:
                 self.rec(D, "NOSESSION", r.name)
                 continue
-            if self.v3:
-                # every own session that is unanswered, carried envelopes and isn't leaving, each by
-                # its own count; the one in use carries this envelope
-                s.carried += 1
-                for x in sorted(self.peer_sessions(D, s.peer), key=lambda x: x.created_seq):
-                    if sessions.wants_resend_v3(x) and sessions.resend_due_v3(x, self.now):
-                        for f in x.setup_frags:
-                            self.emit(D, f, r)
-                        x.setup_last_emit_ms = self.now
-                        sessions.resend_after_v3(x, self.now)
-                again = False
-            elif self.v2:
-                again = (s.mine and not sessions.heard(s) and s.setup_frags is not None
-                         and (self.now - s.setup_last_emit_ms >= SETUP_RESEND
-                              or s.since_setup >= sessions.V2_RESEND_ENVELOPES))
-            else:
-                again = s.status == "initiated" and self.now - s.setup_last_emit_ms >= SETUP_RESEND
-            if again:
-                for f in s.setup_frags:
-                    self.emit(D, f, r)
-                s.setup_last_emit_ms = self.now
-                s.since_setup = 0
-            s.since_setup += 1
+            # rule 4: the copies of every setup that is due, smallest number first
+            for x in sorted(self.peer_sessions(D, s.peer), key=sessions.key):
+                this = x is s
+                if sessions.wants_copy(x, this) and sessions.copy_due(x, this, self.now):
+                    for f in x.setup_frags:
+                        self.emit(D, f, r)
+                    sessions.after_copy(x, this, self.now)
+                    self.events.append((D.name, "copy", x.session_id.hex()))
+            s.carried += 1
             own = r.account == D.account
             flags = b"\x01" + account if own else b"\x00"
             dm = (b"\x01" + flags + c) if inline else (b"\x02" + flags + ptr[reader(r)])
@@ -620,7 +608,7 @@ class Harness:
             recs = []
             env = ratchet.encrypt(s.st, dm, n, D.rng, self.now, recs)
             self.keys(D, recs)
-            self.emit(D, env, r)
+            self.ref_session[self.emit(D, env, r)] = s.session_id
 
     # receiving -----------------------------------------------------------------------------
     def do_deliver(self, ref, D):
@@ -652,7 +640,11 @@ class Harness:
             if any(data[used:]):
                 self.rec(D, "RECV", ref, "Malformed")
                 return
-        fo = D.fragments.setdefault(oid, {"obj": obj, "count": count, "total_len": total, "data": {}, "arrived_ms": self.now})
+        if oid not in D.fragments and len(D.fragments) >= FRAGMENT_OBJECTS_MAX:
+            self.rec(D, "RECV", ref, "HoldFull")   # §6.4: not kept, not marked as seen
+            return
+        fo = D.fragments.setdefault(oid, {"obj": obj, "count": count, "total_len": total, "data": {}, "arrived_ms": self.now,
+                                          "hashes": []})
         if fo["obj"] != obj or fo["count"] != count or fo["total_len"] != total:
             self.rec(D, "RECV", ref, "Malformed")
             return
@@ -663,6 +655,7 @@ class Harness:
         fo["data"][idx] = data
         if len(fo["data"]) < count:
             D.seen_envelope[h] = self.now
+            fo["hashes"].append(h)
             self.rec(D, "RECV", ref, "held")
             return
         whole = b"".join(fo["data"][i] for i in range(count))[:total]
@@ -682,34 +675,27 @@ class Harness:
                 self.rec(D, "RECV", ref, "Malformed")
                 return
             setup = whole[30:]
-        result, recs, s, dm = self.open_setup(D, setup)
+        result, recs, s, content = self.open_setup(D, setup)
         self.keys(D, recs)
         if result != "ok":
             self.rec(D, "RECV", ref, result)
             return
         D.seen_envelope[h] = self.now
-        # rule 6: a renewal also at a receiver that had already heard the sender in another session
-        s.renewal = any(sessions.heard(x) for x in self.peer_sessions(D, s.peer))
-        s.num = self.setup_num.get(s.setup_id, 0)
-        if self.v3:
-            if s.num >= sessions.NUM_LIMIT:
-                self.rec(D, "RECV", ref, "Malformed")
-                return
-            known = self.setup_known.get(s.setup_id, 0)
-            for x in self.peer_sessions(D, s.peer):
-                if x.num > known and (not x.mine or sessions.heard(x)) and not x.forgotten:
-                    x.forgotten = True
-                    self.events.append((D.name, "forgotten", x.session_id.hex()))
-                    if sessions.KNOBS["v3_renew_on_forget"]:
-                        D.renew_next.add(s.peer)
-        D.max_num[s.peer] = max(D.max_num.get(s.peer, 0), s.num)
+        # §3.4 step 8: §3.7 rules 1, 3 and 7, then F's content
+        D.highest[s.peer] = max(D.highest.get(s.peer, 0), s.number)
         self.add_session(D, s)
-        if s not in D.sessions:
-            self.rec(D, "RECV", ref, "ok")
-            return
-        sessions.opened(s, self.peer_sessions(D, s.peer), self.events, D.name, self.mode6)
+        L = self.peer_sessions(D, s.peer)
+        if sessions.KNOBS["rule7_before_rule3"]:
+            forgot = sessions.rule7(L, s, s.known, self.events, D.name)
+            sessions.opened(s, L, self.events, D.name)
+        else:
+            sessions.opened(s, L, self.events, D.name)
+            forgot = sessions.rule7(L, s, s.known, self.events, D.name)
+        if forgot:
+            D.renew.add(s.peer)
         self.rec(D, "RECV", ref, "ok")
-        self.process_dm(D, s, dm)
+        if content:
+            self.content_dm(D, s, content)
         # retry held ratchet envelopes against the new session, in arrival order
         for item in list(D.held):
             href, henv, _ = item
@@ -731,7 +717,7 @@ class Harness:
         s.st = new_st
         s.last_dec_seq = D.next_seq()
         s.last_recv_ms = self.now
-        sessions.opened(s, self.peer_sessions(D, s.peer), self.events, D.name, self.mode6)
+        sessions.opened(s, self.peer_sessions(D, s.peer), self.events, D.name)
 
     def deliver_ratchet(self, ref, D, env, h):
         sessions = sorted(D.sessions, key=lambda s: -s.last_recv_ms)
@@ -752,7 +738,9 @@ class Harness:
             self.process_dm(D, s, dm)
             return
         if len(D.held) >= HELD_ENVELOPES_MAX:
-            D.held.pop(0)
+            # §6.4 (orch, 7989174512): no room, not kept and not marked as seen
+            self.rec(D, "RECV", ref, "HoldFull")
+            return
         D.held.append((ref, env, self.now))
         D.seen_envelope[h] = self.now
         self.rec(D, "RECV", ref, "held")
@@ -761,6 +749,9 @@ class Harness:
         content_id, idx, count = env[2:18], int.from_bytes(env[18:20], "big"), int.from_bytes(env[20:22], "big")
         if count < 1 or idx >= count:
             self.rec(D, "RECV", ref, "Malformed")
+            return
+        if sum(len(v) for v in D.chunks.values()) >= HELD_ENVELOPES_MAX:
+            self.rec(D, "RECV", ref, "HoldFull")   # §6.4, §6.6: not kept, not marked as seen
             return
         D.chunks.setdefault(content_id, {}).setdefault(idx, (env, self.now))
         D.seen_envelope[h] = self.now
@@ -801,15 +792,15 @@ class Harness:
             off += 16  # orig_device; not used by the harness (no gap requests)
         body = dm[off:]
         pa, pd = s.peer
-        if dtype == 3 or (dtype == 4 and not body):
-            return  # Ack, or a Setup with no content: nothing for the graph
+        if dtype in (3, 4):
+            return  # Ack; a Setup is valid only in F (§7.1): in a later message it is dropped
         if pa != D.account:
             assert not (flags & 1)
             conv = pa
         else:
             assert flags & 1
             conv = conv_peer
-        if dtype in (1, 4):
+        if dtype == 1:
             parse_content(body)
             self.deliver_content(D, (pa, pd), conv, body)
         elif dtype == 2:
@@ -819,6 +810,14 @@ class Harness:
             D.pending_ptr[content_id] = {"CK": CK, "content_hash": chash, "content_len": clen, "count": count,
                                          "sender": (pa, pd), "conv": conv, "arrived_ms": self.now}
             self.try_pointer(D, content_id)
+
+    def content_dm(self, D, s, c):
+        """F's content (§3.4 step 8, §7.4): the content of a Setup follows the rule of Inline."""
+        pa, pd = s.peer
+        conv = pa
+        if pa == D.account:
+            conv, c = c
+        self.deliver_content(D, (pa, pd), conv, c)
 
     def deliver_content(self, D, sender, conv, c):
         info = parse_content(c)
@@ -837,10 +836,13 @@ class Harness:
         groups = {}
         for s in D.sessions:
             groups.setdefault(s.peer, []).append(s)
-        for s in sessions.tick(D, groups, now, self.events, self.mode6):
+        for s in sessions.tick(D, groups, now, self.events):
             D.sessions.remove(s)
         D.seen_envelope = {h: t for h, t in D.seen_envelope.items() if now - t <= SEEN_ENVELOPE_LIFETIME}
-        D.fragments = {k: v for k, v in D.fragments.items() if now - v["arrived_ms"] <= BUNDLE_MAX_LIFETIME}
+        for k in [k for k, v in D.fragments.items() if now - v["arrived_ms"] > BUNDLE_MAX_LIFETIME]:
+            # §6.4 (build correction, 2026-12-23): their fragments leave seen_envelope in the same step
+            for fh in D.fragments.pop(k)["hashes"]:
+                D.seen_envelope.pop(fh, None)
         D.held = [x for x in D.held if now - x[2] <= BUNDLE_MAX_LIFETIME]
         for cid in list(D.chunks):
             D.chunks[cid] = {i: v for i, v in D.chunks[cid].items() if now - v[1] <= BUNDLE_MAX_LIFETIME}
