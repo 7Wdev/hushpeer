@@ -777,6 +777,23 @@ fn the_numbers_and_what_is_owed_hold_over_a_restart() {
     assert_eq!(a.dev.highest_number(&peer, &peer_dev), 0, "with a block too");
 }
 
+/// A session the peer has forgotten isn't sent in, although it has the greatest number and no new
+/// one can be made: the peer's prekey isn't here. What goes in the peer's own new one is read.
+#[test]
+fn a_forgotten_session_is_not_used_when_no_new_one_can_be_made() {
+    let (mut a, mut b, old) = pair(5, true);
+    b.dev.block([1; 32]);
+    b.dev.blocked.clear();
+    let ev = b.dev.setup(&a.known(), None, T0 - 10 * DAY, &mut b.rng).unwrap();
+    a.hear(&for_device(&ev, 1), T0 + 200);
+    assert!(a.dev.sessions.iter().any(|s| s.id == old && s.forgotten));
+    a.dev.known.iter_mut().for_each(|k| k.spk_id = 0);
+    let e = a.say(2, 2, T0 + 300);
+    assert!(!setups(&e));
+    assert_ne!(a.active(2, 2), old);
+    assert_eq!(b.hear(&e, T0 + 300), 1);
+}
+
 /// `F` holds a valid `Setup` or the setup is refused, with nothing kept; and a `Setup` in any later
 /// message is dropped, whatever it carries (§3.4 step 7, §7.1).
 #[test]
