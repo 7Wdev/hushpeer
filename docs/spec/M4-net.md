@@ -553,7 +553,7 @@ The test is `hp-node` `two_nodes::a_paused_relay_carries_only_its_own_traffic`; 
 1. **Unsent own bundles skip the summary Bloom** (`m4_unsent_skips_summary`, accepted by orch, pinned on).
    - The M3 rule "an own bundle created after the peer's summary skips its Bloom test" compares `eligible_at > summary_at`. A summary that arrives in the same engine iteration as a batch of own bundles has an equal time, so the rule missed it.
    - One bundle hit a false positive (about 1%) and waited for the next summary (54 s).
-   - Rule: an own bundle that has not yet been sent on any link (`Held::unsent`) skips every summary Bloom test, because no peer can hold it. This is exact (0 false positives for this case), needs no wire change, and costs no bytes.
+   - Rule: an own bundle that has not yet been sent on any link (`Held::unsent`) skips every summary Bloom test, because no peer can hold it. This is exact (0 false positives for this case), needs no wire change, and costs no bytes. **Since M5a (2026-12-23) for D and D′ only** (ALGORITHMS §4.4, "A stranger's summary counts for own bundles too"): a peer that claimed everything got exactly the bundles this device wrote.
    - After a restart, an own bundle that a peer already holds may be offered once more; the peer refuses it as a duplicate.
 2. **Deferred delete of handed-over copies** (`m4_deferred_delete`).
    - **The problem:** L and F hand all copies to the peer and delete the sender's entry; R gives half. A paused peer refuses every foreign bundle ("paused") and says nothing, so an L or F handover to it destroyed the bundle (an invite fragment in the failing run), and R's given copies were lost.

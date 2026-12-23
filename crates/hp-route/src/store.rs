@@ -104,8 +104,9 @@ pub struct Held {
     /// E2: received from a radio neighbour while this device is online; terminal on radio
     /// (oracle exchange and case D to its own recipient only).
     pub via_gateway: bool,
-    /// M4: an own bundle not yet sent on any link (since it was handed to the router). No peer
-    /// can hold it, so a summary Bloom hit for it is a false positive.
+    /// M4: not yet sent on any link since this router has it. No peer can hold such an own
+    /// bundle, so a summary Bloom hit for it is a false positive; for another's bundle (M5a) it is
+    /// one unless the peer got it elsewhere. False after a restart, but for an own bundle.
     pub unsent: bool,
     /// M5a: an own bundle that hasn't gone out on any link in this run, and of which nothing was
     /// written about a stranger that had it before. No `AckRequest` names it (M2 §4.4).
