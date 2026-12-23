@@ -1315,7 +1315,7 @@ fn an_own_bundle_is_taken_back_only_while_nobody_can_have_seen_it() {
     // over a restart
     let disk = t.disk[0].clone();
     assert_eq!(disk.own[&id].1.place, OwnPlace::Shown);
-    t.start_again(params(), disk, &[x.clone()]);
+    t.start_again(params(), disk, std::slice::from_ref(&x));
     assert!(t.r[0].unseen_own().is_empty() && !t.r[0].take_back(&id));
     let h = &t.r[0].stores().held[&id];
     assert_eq!((h.copies, h.given_ms), (1, None), "no copy is gone, and its 72 h have not begun");

@@ -267,6 +267,8 @@ struct LinkState {
     id: LinkId,
     keys: [CounterAead; 2],
     bytes: u64,
+    /// The step it came up in.
+    since: usize,
 }
 
 /// The wire tap (spec §12.11).
@@ -711,7 +713,7 @@ impl Sim {
                 let key = *derive_key::<32>(&SIM_LINK, &m).expose_secret();
                 let k1 = CounterAead::new(SecretBytes::from_array(key));
                 let k2 = CounterAead::new(derive_key::<32>(&SIM_LINK, &[&m[..], b"/ba"].concat()));
-                self.links.insert((a, b), LinkState { id, keys: [k1, k2], bytes: 0 });
+                self.links.insert((a, b), LinkState { id, keys: [k1, k2], bytes: 0, since: t });
                 self.metrics.contacts += 1;
                 for x in [a as usize, b as usize] {
                     let now = self.node_now(x, step_ms);
@@ -720,6 +722,18 @@ impl Sim {
                     if let Some(r) = node.router.as_mut() {
                         r.step(Input::LinkUp { link: id, frame: fsize, link_secret: key, uplink: up, metered: false }, now, &mut node.rng);
                     }
+                }
+            }
+            // M5a §4.6: each end's pair frame, when the link comes up and every 15 minutes. Its slots are
+            // the node's matter, not the router's, so only its size counts here
+            let every = (hp_wire::consts::PAIR_FRAME_EVERY.as_secs() / STEP_S) as usize;
+            let pair_bytes = 2 * (fsize.plain_len() as u64 + 16);
+            for k in &pairs {
+                if let Some(ls) = self.links.get_mut(k)
+                    && (t - ls.since).is_multiple_of(every)
+                {
+                    ls.bytes += pair_bytes;
+                    *self.metrics.bytes_by_type.entry("pair".into()).or_default() += pair_bytes;
                 }
             }
             prev = now_set;
@@ -837,7 +851,7 @@ impl Sim {
                     r.step(Input::LinkUp { link: 0xD0D0, frame: FrameSize::S, link_secret: [1; 32], uplink: false, metered: false }, now, &mut node.rng);
                 }
             }
-            self.links.insert((a as u16, b as u16), LinkState { id: 0xD0D0, keys: [CounterAead::new(SecretBytes::from_array([1; 32])), CounterAead::new(SecretBytes::from_array([2; 32]))], bytes: 0 });
+            self.links.insert((a as u16, b as u16), LinkState { id: 0xD0D0, keys: [CounterAead::new(SecretBytes::from_array([1; 32])), CounterAead::new(SecretBytes::from_array([2; 32]))], bytes: 0, since: 0 });
             let mut ol = vec![u64::MAX; self.nodes.len()];
             let mut il = vec![u64::MAX; self.nodes.len()];
             let before = self.metrics.tx_by_case.get("Dp").copied().unwrap_or(0);
