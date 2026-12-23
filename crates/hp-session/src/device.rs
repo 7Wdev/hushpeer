@@ -288,6 +288,13 @@ fn recv_then_msgs(ev: &mut Vec<Event>, tmp: Vec<Event>, recv: Event) {
     ev.extend(msgs);
 }
 
+/// The data of `c`, if it is the chunk its place says under content key `k_c` (§7.3).
+fn open_chunk(k_c: &SecretBytes<32>, c: &ContentChunk) -> Option<Vec<u8>> {
+    let mut nonce = [0u8; 12];
+    nonce[8..].copy_from_slice(&u32::from(c.index).to_be_bytes());
+    aead_open(k_c, &nonce, &c.aad(), &c.sealed[..]).ok()
+}
+
 fn object_id(obj: &[u8]) -> [u8; 8] {
     *derive_key::<8>(&SESSION_OBJECT_ID, obj).expose_secret()
 }
@@ -994,8 +1001,15 @@ impl Device {
     /// `None`: no bound link brought it (another node, a mailbox, the LAN before binding).
     pub fn deliver_from(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, from: Option<[u8; 32]>) -> Vec<Event> {
         self.via = from;
-        let ev = self.deliver_inner(tag, env, now_ms, rng);
+        let ev = self.deliver_marked(tag, env, now_ms, rng, true);
         self.via = None;
+        ev
+    }
+
+    /// Delivers `env`, and marks it as seen if it was consumed. `hold`: a ratchet envelope that no
+    /// session opens is held (§6.5).
+    fn deliver_marked(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, hold: bool) -> Vec<Event> {
+        let ev = self.deliver_inner(tag, env, now_ms, rng, hold);
         let consumed = ev.iter().any(|e| matches!(e, Event::Recv { tag: t, result } if *t == tag && matches!(*result, "ok" | "held")));
         if consumed {
             let mut h = [0u8; 16];
@@ -1008,7 +1022,40 @@ impl Device {
         ev
     }
 
-    fn deliver_inner(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Event> {
+    /// `deliver` of the envelope of a `Flow` frame (M3 §6.7). Such a frame passed no router, so it
+    /// brought no postage and took no token, from whatever node the link goes to. So nothing of it
+    /// is ever held for later, and it can take no room that a paid envelope needs:
+    /// - a fragment (a setup, a contact request, an invite bundle) is `refused`;
+    /// - a ratchet envelope is taken only if a session opens it now;
+    /// - a chunk only if a message that a session opened has announced it (its pointer waits) and
+    ///   it opens under that message's key now. The sender sends the pointer first.
+    ///
+    /// The result is `undecryptable` when keys were tried and none fitted: the caller limits those
+    /// per link. `refused` cost a lookup at most.
+    pub fn deliver_flow(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Event> {
+        let refused = |result| vec![Event::Recv { tag, result }];
+        match Envelope::decode(env) {
+            Err(_) => refused("Malformed"),
+            Ok(Envelope::Fragment(_)) => refused("refused"),
+            Ok(Envelope::Chunk(c)) => {
+                let Some(p) = self.pointers.get(&c.content_id) else { return refused("refused") };
+                if c.count != p.count || c.index >= p.count || self.held_chunks() >= HELD_ENVELOPES_MAX as usize {
+                    return refused("refused");
+                }
+                if open_chunk(&derive_key(&SESSION_CONTENT, p.ck.expose_secret()), &c).is_none() {
+                    return refused("undecryptable");
+                }
+                self.deliver_marked(tag, env, now_ms, rng, false)
+            }
+            Ok(Envelope::Ratchet(_)) => self.deliver_marked(tag, env, now_ms, rng, false),
+        }
+    }
+
+    fn held_chunks(&self) -> usize {
+        self.chunks.values().map(|h| h.parts.len()).sum()
+    }
+
+    fn deliver_inner(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, hold: bool) -> Vec<Event> {
         let mut ev = Vec::new();
         let mut h = [0u8; 16];
         h.copy_from_slice(&hash(env)[..16]);
@@ -1024,8 +1071,7 @@ impl Device {
             Envelope::Fragment(f) => self.on_fragment(tag, f, now_ms, rng, &mut ev),
             Envelope::Chunk(c) => {
                 // held under the §6.5 limits (§6.6): at most HELD_ENVELOPES_MAX chunks, 72 h (tick)
-                let held: usize = self.chunks.values().map(|h| h.parts.len()).sum();
-                if held < HELD_ENVELOPES_MAX as usize {
+                if self.held_chunks() < HELD_ENVELOPES_MAX as usize {
                     self.chunks.entry(c.content_id).or_insert_with(|| HeldChunks { arrived_ms: now_ms, parts: BTreeMap::new() }).parts.entry(c.index).or_insert(c.sealed);
                 }
                 ev.push(Event::Recv { tag, result: "held" });
@@ -1040,6 +1086,7 @@ impl Device {
                     Err(SessionError::Undecryptable) | Err(SessionError::SkipLimit) | Err(SessionError::Braid(_)) | Err(SessionError::NonContributory) | Err(SessionError::Malformed) => {
                         ev.push(Event::Recv { tag, result: "undecryptable" })
                     }
+                    Err(_) if !hold => ev.push(Event::Recv { tag, result: "undecryptable" }),
                     Err(_) => {
                         // no session opened it: hold (§6.5)
                         if self.held.len() < HELD_ENVELOPES_MAX as usize {
@@ -1296,9 +1343,7 @@ impl Device {
         for i in 0..p.count {
             let Some(sealed) = parts.get(&i) else { return };
             let chunk = ContentChunk { content_id: cid, index: i, count: p.count, sealed: sealed.clone() };
-            let mut nonce = [0u8; 12];
-            nonce[8..].copy_from_slice(&u32::from(i).to_be_bytes());
-            let Ok(d) = aead_open(&k_c, &nonce, &chunk.aad(), &sealed[..]) else {
+            let Some(d) = open_chunk(&k_c, &chunk) else {
                 self.pointers.remove(&cid);
                 return;
             };

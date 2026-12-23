@@ -231,6 +231,11 @@ impl Repair {
         self.links.get(d).is_some_and(|l| !l.is_empty())
     }
 
+    /// Whether `link` goes to an own device.
+    pub fn is_own_link(&self, link: u64) -> bool {
+        self.links.values().any(|l| l.contains_key(&link))
+    }
+
     /// When the live link to `d` came up (the earliest still up).
     fn up_since(&self, d: &Dev) -> Option<u64> {
         self.links.get(d).and_then(|l| l.values().min().copied())
