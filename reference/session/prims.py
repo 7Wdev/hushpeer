@@ -78,6 +78,12 @@ def blake3(x):
     return _blake3.blake3(x).digest()
 
 
+def keyed_hash(key, data, L=32):
+    """BLAKE3 keyed mode, 32-byte key."""
+    assert len(key) == 32
+    return _blake3.blake3(data, key=key).digest(length=L)
+
+
 def derive(label, material, L):
     """BLAKE3 derive-key mode, context = label (M0 §2.8)."""
     return _blake3.blake3(material, derive_key_context=label).digest(length=L)

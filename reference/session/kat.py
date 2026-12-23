@@ -119,6 +119,9 @@ def rfc():
     # BLAKE3 derive_key, official test_vectors.json, input_len 0
     dk = prims.derive("BLAKE3 2019-12-27 16:29:52 test vectors context", b"", 32)
     check("BLAKE3 derive_key(empty)", dk == b("2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d"))
+    # BLAKE3 keyed_hash, official test_vectors.json, input_len 0
+    kh = prims.keyed_hash(b"whats the Elvish word for friend", b"")
+    check("BLAKE3 keyed_hash(empty)", kh == b("92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26"))
 
 
 def rs_selfcheck():
