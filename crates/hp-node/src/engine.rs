@@ -12575,11 +12575,11 @@ mod identity_receipt_tests {
         /// All that is being built comes back from the worker, and is committed.
         fn built(&mut self) {
             let rows: Vec<i64> = self.live().building.iter().copied().collect();
-            let out = rows.iter().map(|r| {
-                let b = crate::outbound::unstamped(&[*r as u8; hp_wire::consts::ENVELOPE_LEN], [9; 8], None, T + DAY, &mut self.rng).unwrap();
-                (*r, b, vec![])
-            });
-            let out = out.collect();
+            let mut out = Vec::new();
+            for r in rows {
+                let env: Vec<u8> = self.live().store.conn().query_row("SELECT envelope FROM outbox WHERE out_id = ?1", [r], |r| r.get(0)).unwrap();
+                out.push((r, crate::outbound::unstamped(&env.try_into().unwrap(), [9; 8], None, T + DAY, &mut self.rng).unwrap(), vec![]));
+            }
             self.no_worker();
             self.eng.input(super::EngineInput::Built(out));
             self.eng.commit_and_release();
