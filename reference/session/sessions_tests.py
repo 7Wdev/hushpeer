@@ -538,6 +538,55 @@ def t_newer_prekey():
 
 # --- rule 7 -------------------------------------------------------------------------------------
 
+def t_held_max_after_rule7():
+    """§3.4 step 8 (3839767): rules 1, 7 and 3, in this order. A holds B's session Y (heard, the
+    smallest) and five of its own that B never got (none is below a heard one, so none leaves).
+    B forgets and sets up Z: rule 7 makes Y leave first, so Y is the one that makes room."""
+    s = Sim("held_max_after_rule7", 447)
+    for k in s.links:
+        s.links[k].delay = (1000, 2000)
+    s.setup("B1", "A1")
+    s.wait(MIN)
+    s.flush()
+    y = L(s, "A1")[0]
+    s.links[("A1", "B1")].up = False
+    for _ in range(sessions.SESSIONS_HELD_MAX - 1):
+        s.setup("A1", "B1")
+        s.wait(MIN)
+    check("A holds SESSIONS_HELD_MAX, none leaving",
+          len(L(s, "A1")) == sessions.SESSIONS_HELD_MAX and not any(x.leaving for x in L(s, "A1")))
+    s.forget("B1")
+    s.setup("B1", "A1")
+    s.wait(MIN)
+    s.flush()
+    gone = [e[2] for e in s.events("delete-held-max") if e[0] == "A1"]
+    check("the forgotten Y made room, not the smallest of A's own", gone == [y.session_id.hex()], gone)
+    check("A's five and the new one stay", len(L(s, "A1")) == sessions.SESSIONS_HELD_MAX)
+
+
+def t_chunk_room_by_count():
+    """§6.6 (3839767): with HELD_ENVELOPES_MAX chunks held, a chunk whose pointer is here finds
+    room only if its index is below the pointer's count."""
+    s = Sim("chunk_room", 448)
+    h, D = s.h, s.h.devices["B1"]
+    h.line = 1
+    for i in range(harness.HELD_ENVELOPES_MAX):
+        D.chunks[i.to_bytes(16, "big")] = {0: (b"", s.t)}
+    cid = b"\xcc" * 16
+    D.pending_ptr[cid] = {"CK": bytes(32), "content_hash": bytes(32), "content_len": 740, "count": 2,
+                          "sender": None, "conv": None, "arrived_ms": s.t}
+
+    def chunk(idx, count):
+        env = b"\x01\x02" + cid + idx.to_bytes(2, "big") + count.to_bytes(2, "big") + bytes(386)
+        h.refs.append(env)
+        h.do_deliver(len(h.refs) - 1, D)
+        return h.out[-1].split()[-1]
+
+    check("index below the pointer's count: held", chunk(1, 4) == "held")
+    check("index at or past the pointer's count: HoldFull", chunk(2, 4) == "HoldFull")
+    check("  and not marked as seen", chunk(2, 4) == "HoldFull")
+
+
 def t_forgotten():
     s = start("forgotten", 439, delay=(1000, 2000))
     s.flush()

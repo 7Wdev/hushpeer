@@ -214,18 +214,20 @@ From `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (§4.4, §7.4–§7.7) and 
 
 ## M1b §3.7: which session is used (rewritten 2026-12-23)
 
-From the spec text only: `claude/m1b-long-silence` `66c37f1` (§3.7 rules 1–7, §6.4, §7.1, §7.3, §13.4; M5a §7.7) and its review on `claude/review-long-silence` `ce16955` (rule 7's 72 h, `HoldFull` in §6.4). The earlier versions of the rules (v1 of `1235dba`, orch's v2 and v3) are gone from the code; their findings stay in `../QUESTIONS.md`.
+From the spec text only: `claude/m1b-long-silence` `66c37f1` (§3.7 rules 1–7, §6.4, §7.1, §7.3, §13.4; M5a §7.7), its review on `claude/review-long-silence` `ce16955` (rule 7's 72 h, `HoldFull` in §6.4), and the final text `3839767` (a copy by itself, six held, the readings settled). The earlier versions of the rules (v1 of `1235dba`, orch's v2 and v3) are gone from the code; their findings stay in `../QUESTIONS.md`.
 
-- The rules are always on, in every script, except that a header line `rule5 off` switches off rule 5 (orch's ruling, for `skip_limit`).
-- Two proposals of orch's, for losses L1 and L2, are knobs that are off until the text comes: `copy_by_itself` (a copy goes at a tick) and `object_age_from_last_new` (`../QUESTIONS.md`).
-- `F` carries `0x04 ‖ 0x00 ‖ number u64 ‖ known u64` (§7.1), so 8 post-quantum pieces. A Setup outside `F` is dropped.
-- §6.4: an incomplete object dropped by the tick takes its fragments out of `seen_envelope`; a fragment of a 65th object, a 1 001st held envelope or chunk is `HoldFull`, not kept and not marked as seen.
-- 22 of the 23 scripts give the sums of `claude/m1b-long-silence`; `skip_limit` gives another one (`../QUESTIONS.md`, Q-SES-F-0).
+- The rules are always on, in every script, except that the header line `rule5 off`, right after `now`, switches off rule 5 (§13.2, for `skip_limit` only).
+- Rule 4 by itself: at the end of a tick, after all it deletes, a copy whose time has come goes if its session carried an envelope in the last 72 h; by peer (`account_id`, `device_id`), the smallest number first. Its envelopes are numbered as `<ref>` like any other.
+- At `F`, rules 1, 7 and 3 in that order (§3.4 step 8): the held maximum, being rule 3's, comes after rule 7.
+- `object_age_from_last_new` is a knob, off: `3839767` counts an incomplete object's 72 h from its first fragment.
+- `F` carries `0x04 ‖ 0x00 ‖ number u64 ‖ known u64` (§7.1), so 8 post-quantum pieces. A Setup outside `F` is dropped; one with `resend` or `forward`, or `self_sync` with no content, is `Malformed`.
+- §6.4: an incomplete object dropped by the tick takes its fragments out of `seen_envelope`; a fragment of a 65th object, a 1 001st held envelope or chunk is `HoldFull`, not kept and not marked as seen. A chunk whose pointer is here finds room if its `index` is below the pointer's `count` (§6.6).
+- 22 of the 23 scripts give the sums of `3839767`; `skip_limit`, run with `rule5 off` as §13.2 says, gives another one (`../QUESTIONS.md`, Q-SES-F-0).
 - Verbs for `sessions_sim.py`, not in §13.2 (Q-SES-F-9): `<t> prekey <D> spk_id <u32> spk_seed <hex32>`, `<t> prekey_delete <D> spk_id <u32>`, `<t> forget <D>` (D loses its sessions and `session_number`), `<t> clock <D> offset_ms <int>` (D's clock, for the numbers only).
 - `Harness(orders=False)` leaves out `ORDER` and `FINAL`, for long simulator runs only.
 - Readings the text leaves open are knobs in `sessions.KNOBS`, named after their question (Q-SES-F-*).
 
-`python sessions_tests.py [name ...]`: numbers and `known`, the Setup's validity, 2⁶²; retire on the 8th counted day and delete on the 31st, a late message in a retired session, the only session after 45 days, the day count; the third session leaving, a leaving one staying retired, `SESSIONS_HELD_MAX` (6) held, the session in use never leaving; copies by count (32, 64, 128, 256) and by time (10, 20, 40 … min, up to a day), copies of every unanswered session, none after rule 2; due at `PN + Ns` = 2 000 for B who only reads and B who writes but gets nothing; the exact limit (1 998 missing opens); a newer prekey; a forgotten session; the late first setup; a dropped object's fragments; 30 % loss, delays up to 6 h, both renewing at once with fixed delays, six weeks of rest.
+`python sessions_tests.py [name ...]`: numbers and `known`, the Setup's validity, 2⁶²; retire on the 8th counted day and delete on the 31st, a late message in a retired session, the only session after 45 days, the day count; the third session leaving, a leaving one staying retired, `SESSIONS_HELD_MAX` (6) held, the session in use never leaving; copies by count (32, 64, 128, 256) and by time (10, 20, 40 … min, up to a day), copies of every unanswered session, none after rule 2; due at `PN + Ns` = 2 000 for B who only reads and B who writes but gets nothing; the exact limit (1 998 missing opens); a newer prekey; a forgotten session; the late first setup; a dropped object's fragments; 30 % loss, delays up to 6 h, both renewing at once with fixed delays, six weeks of rest; the held maximum after rule 7; a chunk's room by its pointer's `count`.
 
 `python sessions_attacks.py [name ...]`: measurements, below in `../QUESTIONS.md`.
 

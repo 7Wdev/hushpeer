@@ -956,3 +956,27 @@ With both on, none of the 23 transcripts changes. (`sessions_attacks.py proposal
 - Six held cures both, and no new loss appears in the 181. The cost is one more session per peer device, with up to `SKIPPED_PER_SESSION_MAX` keys.
 
 **Ruled by orch on 2026-12-23:** `SESSIONS_HELD_MAX` = 6, with the choice as the text has it. It is now the default in `sessions.py`, and the variants a and b are gone from the code; their results are in the table above. `sessions_tests.py` checks the held maximum from the constant.
+
+## M1b §3.7, the final text (`3839767`, 2026-12-23)
+
+Built from the text's differences to `ce16955`. `sessions_tests.py`: 0 failures. My 16 scripts give the same sums as before this build (`q_ses_2` and `v2_1` differ from the copies last written into `m1b-37-scripts/`, but those were older than the committed code, which gives today's sums too).
+
+**What the build changed**
+- Rule 4 by itself: the copies go at the **end** of the tick, after everything it deletes; by peer (`account_id`, `device_id`), the smallest number first. A clock read earlier than the last envelope starts the 72 h again at that reading.
+- §6.6: a chunk whose pointer is here finds room only if its `index` is below the pointer's `count`.
+- §6.4: an incomplete object's 72 h count from its **first** fragment again (`object_age_from_last_new` off; it comes later with the share per link).
+- §3.4 step 8: rules 1, 7 and 3 in that order, so the held maximum (rule 3's) now comes **after** rule 7: `KNOBS["held_max_after_rule7"]` (Q-SES-F-15).
+
+**Already as built:** a `tick` line's copies numbered as `<ref>`; `HoldFull` as a `RECV` result; `rule5 off`; a `Setup` with `resend` or `forward`, or `self_sync` without content, is `Malformed`; a fragment of a pending object always finds room; "below a session the peer was heard in" counts retired and leaving ones; the held choice among those held without the new one; the renewal still owed, with the greatest session that isn't retired used, while no number can be had; F counting as the message that starts the others' days.
+
+### Q-SES-F-0, again. `skip_limit`: the branch's script lacks the line
+- §13.2 says `skip_limit` carries `rule5 off`, right after `now`. `docs/spec/m1-scripts/skip_limit.hps` on `3839767` doesn't have it, and the sum there (`6092e38d…`) is still that of the script without the line, run with rule 5 off.
+- With the line, every line number moves by one: `3d1befa0…`. The other 22 sums are those on `3839767`.
+
+### Q-SES-F-15. The held maximum after rule 7: a session that rule 7 has just made leave makes room first
+- **What the text says:** §3.4 step 8 applies rules 1, 7 and 3 "in this order". The held maximum is under rule 3, and takes "the smallest leaving one if there is one".
+- **Consequence:** a session that this very `F` shows forgotten is leaving by then, so it can be the one deleted at once. Before, the new session took its place first, and the forgotten one only started its 72 h.
+- **Test:** `t_held_max_after_rule7`. A holds B's session Y, heard, the smallest, and five of its own that B never got, so none is leaving. B forgets and sets up anew. Y goes at once; with the old order the smallest of A's own went. The test fails with the old order.
+- **When it matters:** only with six held, none leaving but the forgotten one. In a late first setup the session that looks forgotten is the one the peer still sends in. Its envelopes still on their way would be lost; older leaving ones go first, though, so it needs that no other one is leaving.
+- **Measured:** the 181 random runs give exactly the same per-run losses as the six-held row of the table above: 1 run outside a forgotten session (99, 1 message, its sender forgot), 1 166 in all, with the object-age switch on or off. Run 99 alone was also run with `held_max_after_rule7` off and with the old tick order: the same 76 lost (75 in a forgotten session).
+- **Reference does:** the text.

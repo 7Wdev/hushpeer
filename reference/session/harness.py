@@ -690,14 +690,20 @@ class Harness:
             self.rec(D, "RECV", ref, result)
             return
         D.seen_envelope[h] = self.now
-        # §3.4 step 8: §3.7 rules 1, 3 and 7, then F's content
+        # §3.4 step 8 (3839767): §3.7 rules 1, 7 and 3, in this order, then F's content. The held
+        # maximum is rule 3's, so a session that rule 7 has just made leave is the first to make room.
         D.highest[s.peer] = max(D.highest.get(s.peer, 0), s.number)
-        self.add_session(D, s)
-        L = self.peer_sessions(D, s.peer)
         if sessions.KNOBS["rule7_before_rule3"]:
-            forgot = sessions.rule7(L, s, s.known, self.events, D.name)
-            sessions.opened(s, L, self.events, D.name)
+            if not sessions.KNOBS["held_max_after_rule7"]:
+                self.add_session(D, s)
+            forgot = sessions.rule7([x for x in self.peer_sessions(D, s.peer) if x is not s], s, s.known,
+                                    self.events, D.name)
+            if sessions.KNOBS["held_max_after_rule7"]:
+                self.add_session(D, s)
+            sessions.opened(s, self.peer_sessions(D, s.peer), self.events, D.name)
         else:
+            self.add_session(D, s)
+            L = self.peer_sessions(D, s.peer)
             sessions.opened(s, L, self.events, D.name)
             forgot = sessions.rule7(L, s, s.known, self.events, D.name)
         if forgot:
@@ -759,8 +765,11 @@ class Harness:
         if count < 1 or idx >= count:
             self.rec(D, "RECV", ref, "Malformed")
             return
-        if content_id not in D.pending_ptr and sum(len(v) for v in D.chunks.values()) >= HELD_ENVELOPES_MAX:
-            # orch's ruling (Q-SES-F-12): a chunk whose pointer is already here always finds room
+        p = D.pending_ptr.get(content_id)
+        if (not (p is not None and idx < p["count"])
+                and sum(len(v) for v in D.chunks.values()) >= HELD_ENVELOPES_MAX):
+            # §6.6 (3839767): a chunk whose pointer is here already always finds room, if its
+            # index is below the pointer's count
             self.rec(D, "RECV", ref, "HoldFull")   # §6.4, §6.6: not kept, not marked as seen
             return
         D.chunks.setdefault(content_id, {}).setdefault(idx, (env, self.now))
@@ -839,8 +848,12 @@ class Harness:
         self.rec(D, "MSG", mid.hex(), c.hex())
 
     def copies_by_itself(self, D):
-        """Proposal for L1: at a tick, the copies whose time has come, of sessions that carried an
-        envelope in the last 72 h; peer devices in (account, device_id) order, smallest number first."""
+        """§3.7 rule 4, by itself (3839767): at a tick, the copies whose time has come, of sessions
+        that carried an envelope in the last 72 h (<=); by peer (account_id, device_id), and for each
+        the smallest number first."""
+        for x in D.sessions:
+            if x.last_carried_ms is not None and self.now < x.last_carried_ms:
+                x.last_carried_ms = self.now   # a clock read earlier starts the 72 h again
         peers = sorted({x.peer for x in D.sessions})
         for peer in peers:
             r = self.device_by_id(*peer)
@@ -856,8 +869,6 @@ class Harness:
     # expiry (M1b §5.9, §6.3-§6.5) ----------------------------------------------------------
     def do_tick(self, D):
         now = self.now
-        if sessions.KNOBS["copy_by_itself"]:
-            self.copies_by_itself(D)
         for s in D.sessions:
             ratchet.tick(s.st, now)
         groups = {}
@@ -876,6 +887,10 @@ class Harness:
             D.chunks[cid] = {i: v for i, v in D.chunks[cid].items() if now - v[1] <= BUNDLE_MAX_LIFETIME}
             if not D.chunks[cid]:
                 del D.chunks[cid]
+        # §3.7 rule 4 (3839767): the copies by themselves go at the end of the tick, after
+        # everything that it deletes
+        if sessions.KNOBS["copy_by_itself"]:
+            self.copies_by_itself(D)
 
 
 def main():

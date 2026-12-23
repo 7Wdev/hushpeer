@@ -132,7 +132,7 @@ class Sim:
         for d in ([dev] if dev else self.devs):
             n0 = len(self.h.refs)
             self._line(f"{self.t} tick {d}")
-            for ref in range(n0, len(self.h.refs)):     # copies that go by themselves (a proposal)
+            for ref in range(n0, len(self.h.refs)):     # §3.7 rule 4: copies that go by themselves
                 self.emitter[ref] = d
                 self.route(ref, d, self.h.ref_to[ref])
 

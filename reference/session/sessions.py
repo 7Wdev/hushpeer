@@ -1,8 +1,8 @@
 """M1b §3.7: which session is used, and when one takes the place of another (rules 1-7).
 
 Written from the spec text only: `claude/m1b-long-silence` 66c37f1 (M1b §3.7, §6.4, §7.1, §7.3,
-§13.4; M5a §7.7) and its review on `claude/review-long-silence` ce16955 (rule 7's 72 h, and
-HoldFull in §6.4). The earlier versions of this file (the rules of 1235dba, and orch's proposals
+§13.4; M5a §7.7), its review on `claude/review-long-silence` ce16955 (rule 7's 72 h, and
+HoldFull in §6.4), and the final text 3839767 (a copy by itself, six held, the readings settled). The earlier versions of this file (the rules of 1235dba, and orch's proposals
 v2 and v3) are gone; their findings are in reference/QUESTIONS.md (Q-SES-*, -V2-*, -V3-*).
 
 Where the text leaves two readings, the one built here is a knob, named after its question in
@@ -40,6 +40,10 @@ KNOBS = {
     # Q-SES-F-1 (orch's ruling): at F, rule 7 before rule 3, so that a forgotten session makes no
     # other one leave. False: the order "1, 3 and 7" as first written.
     "rule7_before_rule3": True,
+    # Q-SES-F-15 (3839767, §3.4 step 8 "rules 1, 7 and 3, in this order"): the held maximum, rule
+    # 3's, comes after rule 7, so a session rule 7 has just made leave can be the one that makes
+    # room. False: the new session takes its place first, as built before 3839767.
+    "held_max_after_rule7": True,
     # Q-SES-F-2 (orch's ruling): rule 3 "below a session the peer was heard in" counts a leaving or
     # retired one the peer was heard in too.
     "heard_includes_retired": True,
@@ -48,11 +52,12 @@ KNOBS = {
     "carried_includes_this": True,
     # Q-SES-F-4 (orch's ruling): rule 4 "has passed" is >=.
     "time_at_least": True,
-    # L1 and L2 (orch's rulings after 3065c7b; not yet text): a copy also goes by itself, at the
-    # first tick at or after its time (Q-SES-F-14), if the session carried an envelope in the last
-    # 72 h; and an incomplete object's 72 h count from its last new fragment.
+    # L1 (text since 3839767, rule 4 "by itself"): a copy also goes by itself, at the end of the
+    # first tick at or after its time, if the session carried an envelope in the last 72 h.
     "copy_by_itself": True,
-    "object_age_from_last_new": True,
+    # L2 (orch's proposal; not in 3839767, to come with the share per link): an incomplete
+    # object's 72 h count from its last new fragment. Off: §6.4 counts from the first.
+    "object_age_from_last_new": False,
 }
 
 
