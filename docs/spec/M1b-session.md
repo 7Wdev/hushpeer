@@ -870,7 +870,7 @@ Overhead is `13 + 8 × parent_count` bytes.
   - drop `hint_cur`, `hint_next` and their indexes;
   - add `setup_id BLOB NOT NULL UNIQUE`, `status INTEGER NOT NULL`, `last_recv_ms INTEGER NOT NULL DEFAULT 0`.
 - `outbox`: replace `bundle_id` / `bytes CHECK 480` with:
-  - `out_id INTEGER PRIMARY KEY`;
+  - `out_id INTEGER PRIMARY KEY` (with `AUTOINCREMENT` since main migration 8, M5a §7.7: a number is never given twice);
   - `envelope BLOB NOT NULL CHECK (length(envelope) = 408)`;
   - `to_account BLOB`, `to_device BLOB`;
   - `created_ms INTEGER NOT NULL`.

@@ -2342,10 +2342,13 @@ impl Engine {
             }
             for (row, b, _) in &built {
                 // a row deleted while its bundle was built (its device was dropped) stays gone,
-                // and its bundle is not released; nor is it another row's that has got the number
-                // since (SQLite gives a deleted highest `out_id` again): that one is built next
-                let hp_wire::Payload::Sealed(env) = b.payload() else { continue };
-                if tx.execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE out_id = ?3 AND envelope = ?4", params![b.encode().to_vec(), &b.bundle_id()[..], row, &env[..]])? == 0 {
+                // and its bundle is not released; nor is it another row's (a row's number is never
+                // given twice, `main_v8.sql`; the envelope says so by itself)
+                let stored = match b.payload() {
+                    hp_wire::Payload::Sealed(env) => tx.execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE out_id = ?3 AND envelope = ?4", params![b.encode().to_vec(), &b.bundle_id()[..], row, &env[..]])?,
+                    _ => 0,
+                };
+                if stored == 0 {
                     gone_rows.push(*row);
                 }
             }
@@ -7529,46 +7532,56 @@ mod revoke_step_tests {
         }
     }
 
-    /// The number of a deleted outbox row is given to the next new one when it was the highest.
-    /// N is revoked while the bundle for its row is being built, and the first piece of the
-    /// revoking manifest takes that number: the late bundle is neither stored in the new row, which
-    /// would never be sent (the contact's manifest never completes), nor sent to the revoked
-    /// device, and the new row is built with its own envelope (`revoke`'s lost manifest,
-    /// 2026-12-23).
-    #[test]
-    fn a_bundle_that_was_being_built_for_a_deleted_row_is_not_taken_by_the_row_that_got_its_number() {
-        let mut w = world("rv-row", 96);
+    /// N is revoked while three of its outbox rows are at work: the bundle of the highest is being
+    /// built, one is being stamped, one went without postage on a link. Nothing that comes back
+    /// for them touches the revoking manifest's rows, which come next, or reaches N. `again`: with
+    /// the numbers given again, as SQLite does without `AUTOINCREMENT` (then the manifest's first
+    /// piece was stored with N's late bundle and never sent: `revoke`'s lost manifest, 2026-12-23).
+    fn revoked_with_rows_at_work(name: &str, seed: u64, again: bool) {
+        let mut w = world(name, seed);
         let own = w.o.e.account_id;
         let n_id = w.o.n.device.device_id;
         let now = T0 + 60_000;
         let (dirs, vault) = (w.o.dirs.clone(), std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1))));
-        let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], Box::new(vault), now, 11);
+        let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], Box::new(vault), now, seed);
         type R = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
         let rows = |eng: &Engine| -> Vec<R> {
             let mut st = eng.live.as_ref().unwrap().store.conn().prepare("SELECT out_id, envelope, to_account, to_device, bundle FROM outbox ORDER BY out_id").unwrap();
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().map(|r| r.unwrap()).collect()
         };
+        if again {
+            let sql = "CREATE TEMP TRIGGER again AFTER DELETE ON outbox BEGIN UPDATE main.sqlite_sequence SET seq = (SELECT ifnull(max(out_id), 0) FROM main.outbox) WHERE name = 'outbox'; END";
+            eng.live.as_ref().unwrap().store.conn().execute_batch(sql).unwrap();
+        }
 
-        // a message to N alone is queued, and its bundle is being built
+        // three messages to N alone are queued, and their bundles are being built
         let live = eng.live.as_mut().unwrap();
         hp_identity::syncstore::block_with_op(&mut live.store, None, &live.account, &[9; 32], 1, now).unwrap();
         let op = hp_identity::syncstore::waiting(live.store.conn(), &n_id).unwrap().remove(0).op.unwrap();
-        let evs = live.dev.send_sync_to(&n_id, &ContentObject { ctype: ctype::SYNC, sent_ms: now, parents: vec![], payload: op.encode().unwrap().to_vec() }, now, &mut *eng.plat.rng).unwrap();
-        live.out.extend(super::out_rows(&own, &own, &evs, now).0);
+        for _ in 0..3 {
+            let evs = live.dev.send_sync_to(&n_id, &ContentObject { ctype: ctype::SYNC, sent_ms: now, parents: vec![], payload: op.encode().unwrap().to_vec() }, now, &mut *eng.plat.rng).unwrap();
+            live.out.extend(super::out_rows(&own, &own, &evs, now).0);
+        }
         live.dirty = true;
         eng.commit_and_release();
         let queued = rows(&eng);
-        let (row, env) = (queued.last().unwrap().0, queued.last().unwrap().1.clone());
-        assert_eq!(queued.last().unwrap().3.as_deref(), Some(&n_id[..]));
-        assert!(eng.live.as_ref().unwrap().building.contains(&row));
+        assert!(queued.len() >= 3 && queued.iter().all(|r| r.3.as_deref() == Some(&n_id[..])));
+        let ids: Vec<i64> = queued.iter().map(|r| r.0).collect();
+        let last = *ids.last().unwrap();
+        // the first is in the late stamps' queue, the second went on a link, the others are
+        // still being built
+        let live = eng.live.as_mut().unwrap();
+        assert!(ids.iter().all(|r| live.building.contains(r)));
+        live.stamping.insert(ids[0]);
+        live.direct_rows.insert(ids[1], (vec![77], now));
 
-        // N is revoked before the worker hands that bundle in
+        // N is revoked before the worker hands the bundles in
         eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
         eng.commit_and_release();
         let mut late = Vec::new();
         let end = Instant::now() + Duration::from_secs(900);
         let mut revoked = false;
-        while !(revoked && late.iter().any(|(r, _, _)| *r == row)) {
+        while !(revoked && ids.iter().all(|i| late.iter().any(|(r, _, _)| r == i))) {
             assert!(Instant::now() < end, "revoked: {revoked}");
             match mer.try_recv() {
                 Ok(EngineInput::Tick) => {}
@@ -7584,20 +7597,33 @@ mod revoke_step_tests {
             }
         }
         let after = rows(&eng);
-        let taken = after.iter().find(|r| r.0 == row).expect("the number is used again");
-        assert!(taken.2.as_deref() == Some(&B[..]) && taken.1 != env && taken.4.is_none(), "by a piece of the manifest for B");
-        assert!(after.iter().all(|r| r.3.as_deref() != Some(&n_id[..])), "N's rows went with it");
+        assert!(after.len() > ids.len() && after.iter().all(|r| r.2.as_deref() == Some(&B[..]) && r.4.is_none()), "N's rows went, the manifest's for B wait to be built");
+        if again {
+            assert!(ids.iter().all(|i| after.iter().any(|r| r.0 == *i)), "control: the numbers are given again");
+        } else {
+            assert!(after.iter().all(|r| r.0 > last), "no number is given again");
+        }
 
-        // the late bundle comes in (the fixture knows no address of B: a fixed tag stands for it)
+        // the late bundles come in, and the late stamp (the fixture knows no address of B: a fixed
+        // tag stands for it)
         eng.live.as_ref().unwrap().store.conn().execute("UPDATE outbox SET tag0 = ?1", [&[0xB; 8][..]]).unwrap();
         let old: Vec<[u8; 16]> = late.iter().map(|(_, b, _)| *b.bundle_id()).collect();
         eng.input(EngineInput::Built(late));
         eng.commit_and_release();
         let live = eng.live.as_ref().unwrap();
         assert!(old.iter().all(|id| !live.router.holds(id)), "nothing more goes to the revoked device");
-        assert!(rows(&eng).iter().find(|r| r.0 == row).unwrap().4.is_none(), "the new row still waits for its own bundle");
+        assert!(rows(&eng).iter().all(|r| r.4.is_none()), "every new row still waits for its own bundle");
+        // a row that has got the number of one being stamped keeps its turn (a lost link makes
+        // it due)
+        let live = eng.live.as_mut().unwrap();
+        live.direct_rows.insert(ids[0], (vec![77], 0));
+        eng.stamp_later(now);
+        assert!(eng.live.as_ref().unwrap().direct_rows.contains_key(&ids[0]), "its turn is not lost");
+        eng.input(EngineInput::Stamped(ids[0], old[0], [1; 8]));
+        eng.commit_and_release();
+        assert!(eng.live.as_ref().unwrap().stamping.is_empty());
 
-        // and every piece of the manifest is built with its own envelope
+        // every piece of the manifest is built with its own envelope
         while rows(&eng).iter().any(|r| r.4.is_none()) {
             assert!(Instant::now() < end);
             match mer.try_recv() {
@@ -7609,28 +7635,36 @@ mod revoke_step_tests {
                 Err(_) => std::thread::sleep(Duration::from_millis(20)),
             }
         }
-        for (r, env, _, _, bundle) in rows(&eng) {
+        let built = rows(&eng);
+        assert_eq!(built.iter().map(|r| (r.0, &r.1)).collect::<Vec<_>>(), after.iter().map(|r| (r.0, &r.1)).collect::<Vec<_>>());
+        for (r, env, _, _, bundle) in built {
             let b = hp_wire::Bundle::decode(&bundle.unwrap()).unwrap();
             assert!(matches!(b.payload(), hp_wire::Payload::Sealed(p) if p[..] == env[..]), "row {r}");
             assert!(eng.live.as_ref().unwrap().router.holds(b.bundle_id()), "row {r} is with the router");
         }
-
-        // the same for postage minted later: while the deleted row's is being minted, the new one
-        // keeps its turn (a lost link makes both due)
-        let live = eng.live.as_mut().unwrap();
-        live.stamping.insert(row);
-        live.direct_rows.insert(row, (vec![77], 0));
+        let live = eng.live.as_ref().unwrap();
+        assert!(live.building.is_empty(), "nothing waits for a deleted row's build");
+        // what was remembered of the deleted rows goes at the next look, and changes nothing
+        eng.live.as_mut().unwrap().direct_rows.values_mut().for_each(|(_, at)| *at = 0);
         eng.stamp_later(now);
-        assert!(eng.live.as_ref().unwrap().direct_rows.contains_key(&row), "its turn is not lost");
-        eng.live.as_mut().unwrap().stamping.remove(&row);
-        eng.stamp_later(now);
-        assert!(!eng.live.as_ref().unwrap().direct_rows.contains_key(&row));
+        let live = eng.live.as_ref().unwrap();
+        assert!(live.direct_rows.is_empty() && live.stamping.is_empty());
         let _ = kill(eng);
         drop(rt);
         drop(w);
         for d in dirs {
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    #[test]
+    fn a_revoked_devices_rows_at_work_leave_the_manifests_rows_alone() {
+        revoked_with_rows_at_work("rv-row", 96, false);
+    }
+
+    #[test]
+    fn a_late_bundle_is_not_stored_in_another_row_that_got_its_number() {
+        revoked_with_rows_at_work("rv-row-again", 98, true);
     }
 
     /// The set step's tick also runs a rotation that became due meanwhile (a `Block` in the
