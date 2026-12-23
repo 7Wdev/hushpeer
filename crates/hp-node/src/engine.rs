@@ -36,6 +36,7 @@ use crate::power::{contribution, router_level, Clock, PowerState};
 use crate::view::{self, Effect};
 
 mod linking;
+mod pairing;
 
 /// Node configuration.
 pub struct Config {
@@ -516,6 +517,16 @@ struct Live {
     /// link only. A link that goes down first takes its frames with it: they never become outbox
     /// rows, so no carrier or mailbox ever gets them.
     sync_frames: Vec<(u64, Vec<u8>)>,
+    /// M5a §4.6: the `PAIR_KEY`s own devices sent, for `Engine::pair_step`.
+    pair_in: Vec<([u8; 16], hp_session::ControlPayload)>,
+    /// What changes in `own_pair_key` with this step's commit. A failed commit drops it with the
+    /// message it goes with; the daily repeat brings both again.
+    pair_changes: Vec<hp_identity::pair::Change>,
+    /// `own_pair_key` changed: the ring is loaded again before the next step's commit.
+    pair_reload: bool,
+    /// Tests only: the frames that would have gone to the links, of an engine without links.
+    #[cfg(test)]
+    tap: Vec<(u64, Vec<u8>)>,
     /// M5a §5 (step 6d): the mailbox duty driver.
     duty: crate::duty::Driver,
     /// Contacts seen this iteration (a device answered, or a link bound to one): (account, met on
@@ -780,6 +791,7 @@ pub(crate) struct Engine {
     sim_slept: std::time::Duration,
     /// M5a step 6c: device linking (`engine/linking.rs`).
     linking: linking::Linking,
+    pairing: pairing::Pairing,
 }
 
 /// Stage trace for debugging (`HP_NODE_TRACE=1`): stages and counts only, never keys, tags,
@@ -885,7 +897,7 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 4], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default() }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 4], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default() }
     }
 
     /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt, 3 before
@@ -1175,6 +1187,11 @@ impl Engine {
             offers_sent: Vec::new(),
             gaps_out: Vec::new(),
             sync_frames: Vec::new(),
+            pair_in: Vec::new(),
+            pair_changes: Vec::new(),
+            pair_reload: false,
+            #[cfg(test)]
+            tap: Vec::new(),
             duty,
             sightings: Vec::new(),
             flow_limit: Default::default(),
@@ -1634,6 +1651,9 @@ impl Engine {
     }
 
     fn link(&mut self, e: LinkEvent, now: u64) {
+        if self.pair_link_event(&e, now) {
+            return;
+        }
         if self.devlink_link_event(&e, now) {
             return;
         }
@@ -1760,6 +1780,7 @@ impl Engine {
 
     fn tick(&mut self, now: u64) {
         self.devlink_tick(now);
+        self.pair_tick(now);
         if self.live.is_none() {
             return;
         }
@@ -2465,6 +2486,7 @@ impl Engine {
 
     fn commit_and_release(&mut self) {
         let now = self.now();
+        self.pair_step(now);
         // M4 §15.15: a link bound to a device that a command, an op or the upkeep of this step
         // dropped is a stranger's from here on, before any frame of the step goes out
         if let Some(live) = self.live.as_mut() {
@@ -2556,6 +2578,8 @@ impl Engine {
             repos.push((c, order.into_iter().enumerate().skip(first).map(|(i, id)| (i as i64, id)).collect()));
         }
         let mut gone_rows: Vec<i64> = Vec::new();
+        let pair_changes = std::mem::take(&mut live.pair_changes);
+        let mut pair_gone = false;
         let r = sstore::commit_rows(&mut live.store, &mut live.dev, &out, now, &mut *self.plat.rng, |tx| {
             for (conv, ids, at) in &read_here {
                 view::read_messages(tx, conv, &own, ids, *at as i64)?;
@@ -2624,10 +2648,16 @@ impl Engine {
             crate::forward::queue(tx, &waits, now)?;
             crate::forward::mark_identity(tx, &id_sent, &id_missed)?;
             crate::forward::offered(tx, &offers_sent, now)?;
+            // and the pair keys their messages carry (M5a §4.6)
+            pair_gone = hp_identity::pair::commit(tx, &pair_changes)?;
             let _ = own;
             Ok(())
         });
         live.dirty = false;
+        live.pair_reload |= !pair_changes.is_empty();
+        if pair_gone && r.is_ok() {
+            live.store.note_key_deletion();
+        }
         live.repair.committed();
         // before anything can return: what the store now holds, whether or not the commit went
         live.take_bodies(&fx);
@@ -3823,7 +3853,8 @@ impl Live {
     /// take it on until it has read one.
     fn send_link_binding(&mut self, peer: &[u8; 32], sid: Option<[u8; 16]>, l: u64, now: u64, rng: &mut dyn CryptoRng) {
         let Some(values) = self.link_bind.get(&l).copied() else { return };
-        if self.hinted.contains(&(*peer, l)) {
+        // own devices prove a link by their pair key (M5a §4.6)
+        if self.hinted.contains(&(*peer, l)) || *peer == self.account.account_id {
             return;
         }
         let parents = self.dev.graphs.get(peer).map(|g| g.parents_for_new()).unwrap_or_default();
@@ -3873,7 +3904,7 @@ impl Live {
         for (peer, dev, accepted, value, arrived) in ins {
             let hit = binding_link(&self.link_bind, accepted, &value);
             let key = (peer, dev);
-            if !self.may_be_bound(&key) {
+            if peer == self.account.account_id || !self.may_be_bound(&key) {
                 continue;
             }
             if let Some(l) = hit
@@ -4044,7 +4075,10 @@ impl Live {
     /// postage. Both change together, also when a binding ends: a hand-over to a device that is no
     /// contact's any more proves nothing.
     fn router_bound(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        let own = self.account.account_id;
         let mut outs = self.router.step(RIn::SetLinkDevices(self.bound.iter().map(|(l, (a, d))| (*l, *a, *d)).collect()), now, rng);
+        // M5a §4.6: a link proven to be to an own device keeps the token bucket
+        outs.extend(self.router.step(RIn::SetBucketed(self.bound.iter().filter(|(_, k)| k.0 == own).map(|(l, _)| *l).collect()), now, rng));
         outs.extend(self.router.step(RIn::SetBoundLinks(self.bound.keys().copied().collect()), now, rng));
         self.handle_router(outs, now, rng);
     }
@@ -4392,6 +4426,15 @@ impl Live {
                 SEv::Control { account, device, ctype: ct, sent_ms, payload } => {
                     // M5a §4.1, §4.4: a `SYNC` from an own other device goes to the repair (applied
                     // after the commit); from anyone else it is dropped
+                    // M5a §4.6: a pair key's message, from an own other device alone (the session
+                    // layer takes no other): before this step's commit
+                    if ct == ctype::PAIR_KEY {
+                        if account == own {
+                            self.pair_in.push((device, payload));
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
                     if ct == ctype::SYNC {
                         if let Some((d, p)) = own_sync(&own, &account, device, &payload) {
                             // M5a §5.2: the choice's chooser counts the own devices heard from
@@ -4777,12 +4820,15 @@ impl Live {
     /// Only from `Engine::store_and_flush`.
     fn flush_frames(&mut self, links: Option<&ManagerHandle>, now: u64) {
         let Some(l) = links else {
+            #[cfg(test)]
+            self.tap.append(&mut self.frames);
             self.frames.clear();
             return;
         };
         let burst = f64::from(hp_wire::consts::TOKEN_BURST);
         let rate = f64::from(hp_wire::consts::TOKEN_RATE_M);
         let mut n = 0;
+        let own = self.account.account_id;
         for (link, pt) in std::mem::take(&mut self.frames) {
             let p = self.pace.entry(link).or_insert(Pace { tokens: burst, at_ms: now, queue: Default::default() });
             p.queue.push_back(pt);
@@ -4790,8 +4836,9 @@ impl Live {
         for (link, p) in self.pace.iter_mut() {
             p.tokens = (p.tokens + now.saturating_sub(p.at_ms) as f64 * rate / 1000.0).min(burst);
             p.at_ms = now;
-            // M4 §15.15: a bound link's receiver takes no tokens from it
-            let free = self.bound.contains_key(link);
+            // M4 §15.15: a bound link's receiver takes no tokens from it, but an own device's
+            // does (M5a §4.6)
+            let free = self.bound.get(link).is_some_and(|k| k.0 != own);
             while let Some(front) = p.queue.front() {
                 let bundles = match Frame::decode(FrameSize::M, front) {
                     Ok(Frame::Bundles(_, b)) if !free => 1.0 + f64::from(u8::from(b.is_some())),
@@ -7207,6 +7254,7 @@ mod own_fixture {
     pub(super) struct Own {
         pub dirs: [std::path::PathBuf; 2],
         pub vault_e: InMemoryVault,
+        pub vault_n: InMemoryVault,
         pub store_e: Store,
         pub e: Account,
         pub dev_e: Device,
@@ -7261,7 +7309,7 @@ mod own_fixture {
         dev_e.known.push(b_known());
         let mut dev_n = device_of(&store_n, &n);
         dev_n.known = known_devices(&store_n, &own, &dev_n);
-        let mut o = Own { dirs, vault_e, store_e, e, dev_e, store_n, n, dev_n, n_rec, rng, tag: 0 };
+        let mut o = Own { dirs, vault_e, vault_n, store_e, e, dev_e, store_n, n, dev_n, n_rec, rng, tag: 0 };
         for k in o.dev_e.known.clone() {
             if k.device_id == o.e.device.device_id {
                 continue;

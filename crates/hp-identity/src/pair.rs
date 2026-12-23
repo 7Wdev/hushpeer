@@ -472,6 +472,18 @@ pub fn commit(tx: &Transaction<'_>, changes: &[Change]) -> core::result::Result<
     Ok(deleted > 0)
 }
 
+/// Deletes the keys of every device that own manifest `m` does not list, and all of them when it
+/// does not list this one. In the transaction that stores the manifest.
+pub(crate) fn drop_unlisted(tx: &Transaction<'_>, m: &Manifest) -> Result<()> {
+    let me: Option<Vec<u8>> = tx.query_row("SELECT device_id FROM device_self WHERE id = 1", [], |r| r.get(0)).optional()?;
+    let others = me.and_then(|v| Dev::try_from(v.as_slice()).ok()).map(|me| others_of(m, &me)).unwrap_or_default();
+    let held: Vec<Vec<u8>> = tx.prepare("SELECT DISTINCT device_id FROM own_pair_key")?.query_map([], |r| r.get(0))?.collect::<core::result::Result<_, _>>()?;
+    for d in held.iter().filter(|d| !others.iter().any(|o| o[..] == d[..])) {
+        tx.execute("DELETE FROM own_pair_key WHERE device_id = ?1", [d])?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

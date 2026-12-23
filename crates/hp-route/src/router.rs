@@ -116,6 +116,9 @@ pub enum Input {
     /// postage is taken only from one of them, and they bypass the per-neighbour token bucket
     /// (ALGORITHMS §6, M2 §10.4). Replaces the set.
     SetBoundLinks(Vec<LinkId>),
+    /// M5a §4.6: those of the bound links that the token bucket stays on, against floods (the links
+    /// proven to be to an own device by its pair key). Replaces the set.
+    SetBucketed(Vec<LinkId>),
     /// M5a §5.4: the bound links with the contact device each is proven to be to, as (link, account,
     /// device): inside an end-to-end session with that device it showed that it holds the link's
     /// secret. A D′ hand-over of an account-tag bundle is recorded for such a device only: a tag in
@@ -490,6 +493,8 @@ pub struct Router {
     direct: HashMap<[u8; 16], BTreeSet<LinkId>>,
     /// M4 §15.15: see `Input::SetBoundLinks`.
     bound: BTreeSet<LinkId>,
+    /// M5a §4.6: the bound links that keep the token bucket (`Input::SetBucketed`).
+    bucketed: BTreeSet<LinkId>,
     /// M5a §5.4: see `Input::SetLinkDevices`.
     link_dev: BTreeMap<LinkId, OwnerDevice>,
     /// M4 §15.15: bundles for this device without postage that arrived on a link not (yet) bound:
@@ -575,6 +580,7 @@ impl Router {
             handed: Vec::new(),
             direct: HashMap::new(),
             bound: BTreeSet::new(),
+            bucketed: BTreeSet::new(),
             link_dev: BTreeMap::new(),
             parked: Vec::new(),
             unstamped: BTreeSet::new(),
@@ -604,6 +610,11 @@ impl Router {
     /// M4 §15.15: whether `link` counts as bound (`Input::SetBoundLinks`).
     pub fn is_bound(&self, link: LinkId) -> bool {
         self.bound.contains(&link)
+    }
+
+    /// Whether `link` bypasses the token bucket: a bound link that isn't `bucketed`.
+    fn no_bucket(&self, link: LinkId) -> bool {
+        self.bound.contains(&link) && !self.bucketed.contains(&link)
     }
 
     pub fn params(&self) -> &RouteParams {
@@ -1505,6 +1516,7 @@ impl Router {
                 self.links.remove(&link);
                 self.plan_needed.remove(&link);
                 self.bound.remove(&link);
+                self.bucketed.remove(&link);
                 self.link_dev.remove(&link);
                 self.parked.retain(|(l, _, _)| *l != link);
                 // M4 deferred delete: the contact ended before a newer summary confirmed them
@@ -1572,6 +1584,7 @@ impl Router {
                     }
                 }
             }
+            Input::SetBucketed(links) => self.bucketed = links.into_iter().collect(),
             Input::SetBoundLinks(links) => {
                 self.bound = links.into_iter().collect();
                 let (go, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parked).into_iter().partition(|(l, _, _)| self.bound.contains(l));
@@ -2610,7 +2623,7 @@ impl Router {
         // M4 §15.15: a link authenticated as a contact's device bypasses the bucket (ALGORITHMS §6)
         let bound = link.is_some_and(|l| self.bound.contains(&l));
         if let Some(l) = link
-            && !bound
+            && !self.no_bucket(l)
             && !self.take_token(l, now_ms)
         {
             // M4 §7.1: name it to the sender, so it re-offers exactly this one
@@ -3105,7 +3118,7 @@ impl Router {
             // lost when the link ended first: after every rotation of the LAN identity, and with
             // L, which hands every copy over, for good. Two tokens when two bundles wait, since
             // an M frame carries both. A bound link's receiver takes no tokens (M4 §15.15).
-            if self.p.m5_pull_paced && !self.bound.contains(&link) {
+            if self.p.m5_pull_paced && !self.no_bucket(link) {
                 let waiting = self.links.get(&link).map_or(0, |k| k.d_queue.len() + k.own_q.len() + k.oth_q.len());
                 let need = if half.is_none() && frame == FrameSize::M && waiting >= 2 { 2000 } else { 1000 };
                 if self.peer_tokens(link, now_ms) < need {
@@ -3172,7 +3185,7 @@ impl Router {
                 }
                 // every bundle takes one of the peer's tokens, but on a bound link
                 self.peer_tokens(link, now_ms);
-                if !self.bound.contains(&link)
+                if !self.no_bucket(link)
                     && let Some(k) = self.links.get_mut(&link)
                 {
                     k.peer_tokens_milli = k.peer_tokens_milli.saturating_sub(1000);

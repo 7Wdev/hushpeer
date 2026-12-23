@@ -33,6 +33,8 @@ const SHRINK_EVERY_MS: u64 = 60 * 60_000;
 /// Settings rows (`settings` table): when this device was last running, and when the daily
 /// digest is next due. Both survive a restart; the rest of the repair's memory does not.
 const SETTING_ALIVE: &str = "sync_alive_ms";
+/// The longest wait of a digest after a pair-key proof (M5a §4.6).
+pub(crate) const PROOF_WAIT_MAX_MS: u64 = 30_000;
 const SETTING_DAILY: &str = "sync_daily_ms";
 
 fn ms(d: std::time::Duration) -> u64 {
@@ -91,17 +93,19 @@ pub(crate) struct Repair {
     /// The lists in [`Step::link`] not released yet: (link, own device, kind). A list whose link
     /// goes down first never leaves, so its stop is lifted ([`RepairMemory::list_not_sent`]).
     held: Vec<(u64, Dev, u8)>,
+    /// Links just proven to be to an own device (M5a §4.6): the own key set goes on each first.
+    key_first: Vec<(Dev, u64)>,
     alive_ms: u64,
     daily_ms: u64,
     shrink_ms: u64,
 }
 
-fn setting_u64(store: &Store, key: &str) -> Option<u64> {
+pub(crate) fn setting_u64(store: &Store, key: &str) -> Option<u64> {
     let v: Vec<u8> = store.conn().query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).ok()?;
     Some(u64::from_be_bytes(v.as_slice().try_into().ok()?))
 }
 
-fn set_setting_u64(store: &mut Store, key: &str, v: u64) {
+pub(crate) fn set_setting_u64(store: &mut Store, key: &str, v: u64) {
     let _ = store.transaction(|tx, _| Ok(tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", hp_store::sql::params![key, &v.to_be_bytes()[..]])?));
 }
 
@@ -127,6 +131,7 @@ impl Repair {
             sent: Vec::new(),
             draining: BTreeSet::new(),
             held: Vec::new(),
+            key_first: Vec::new(),
             alive_ms: alive.unwrap_or(0),
             daily_ms: daily,
             shrink_ms: 0,
@@ -181,6 +186,26 @@ impl Repair {
         }
     }
 
+    /// M5a §4.6: live link `link` is proven to be to own device `d`, on a LAN too. It counts as any
+    /// link to that device, but its digest waits until `digest_ms`; the own key set goes on it at
+    /// once ([`Self::step`]).
+    pub fn own_link(&mut self, d: Dev, link: u64, now: u64, digest_ms: u64) {
+        let had = self.wanted.contains_key(&d);
+        self.up(d, link, now);
+        if !had && let Some(t) = self.wanted.get_mut(&d) {
+            *t = digest_ms;
+        }
+        self.key_first.push((d, link));
+    }
+
+    /// The proof of `link`, which stays up, ended. A link to a node known as that device's by its
+    /// presence ([`Self::own_node`]) still counts.
+    pub fn own_link_ended(&mut self, link: u64, now: u64) {
+        if !self.link_node.get(&link).is_some_and(|n| self.node_dev.contains_key(n)) {
+            self.drop_link(link, now);
+        }
+    }
+
     /// "A link to that device comes up" (§4.4): the first live link to it is the trigger, a
     /// second one beside it is not. The digest goes once its pending ops have gone.
     fn up(&mut self, d: Dev, link: u64, now: u64) {
@@ -197,6 +222,11 @@ impl Repair {
 
     pub fn link_down(&mut self, link: u64, now: u64) {
         self.link_node.remove(&link);
+        self.drop_link(link, now);
+    }
+
+    fn drop_link(&mut self, link: u64, now: u64) {
+        self.key_first.retain(|(_, l)| *l != link);
         let mut gone = None;
         for (d, l) in self.links.iter_mut() {
             if l.remove(&link).is_some() && l.is_empty() {
@@ -269,6 +299,7 @@ impl Repair {
         self.link_gone.remove(d);
         self.wanted.remove(d);
         self.held.retain(|(_, x, _)| x != d);
+        self.key_first.retain(|(x, _)| x != d);
         self.node_dev.retain(|_, v| v != d);
     }
 
@@ -378,6 +409,17 @@ impl Repair {
                 }
             }
         }
+        // M5a §4.6: the own key set that stands, first and on the proven link alone: with both
+        // ends' sets changed while they were apart, neither has a tag that the other listens on.
+        // A session not established would send its setup again, as a bundle: that way is slower
+        for (d, link) in std::mem::take(&mut self.key_first) {
+            if dev.session_established(&own.account, &d)
+                && let Ok(Some(op)) = syncstore::rebuild(store, hp_wire::sync::sync_kind::AKS_UPDATE, &own.account)
+                && let Some(evs) = Self::send(dev, &d, &op, now, rng)
+            {
+                out.link.push((link, evs));
+            }
+        }
         // the waiting ops, to each own device a session can reach
         for d in &others {
             if self.draining.contains(d) || dev.active_session(&own.account, d).is_none() {
@@ -404,6 +446,10 @@ impl Repair {
         for (d, since) in wanted {
             if !others.contains(&d) {
                 self.wanted.remove(&d);
+                continue;
+            }
+            // the wait after a proof (§4.6), bounded in case the clock is set back meanwhile
+            if since > now && since - now <= PROOF_WAIT_MAX_MS {
                 continue;
             }
             if dev.active_session(&own.account, &d).is_none() {
