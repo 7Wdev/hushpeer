@@ -377,6 +377,9 @@ impl Handed {
     }
 }
 
+/// Rows of the persisted relay store: (id, mailbox owner) → (copies, stored expiry in minutes).
+type PersistedRows = BTreeMap<([u8; 16], Option<[u8; 32]>), (u8, u32)>;
+
 pub struct Router {
     p: RouteParams,
     stores: Stores,
@@ -408,7 +411,7 @@ pub struct Router {
     arrived: Vec<(u64, [u8; 16])>,
     /// What the relay store last persisted: (id, mailbox owner) → (copies, stored expiry). A bundle
     /// in the buckets of several owners has a row for each (M5a §5.4).
-    persisted: BTreeMap<([u8; 16], Option<[u8; 32]>), (u8, u32)>,
+    persisted: PersistedRows,
     contribution: Contribution,
     duties: Vec<MailboxDuty>,
     mine: HashMap<[u8; 8], Mine>,
@@ -906,7 +909,7 @@ impl Router {
         let mut v = Vec::new();
         let open = self.unconfirmed();
         let copies = |id: &[u8; 16], h: &Held| if h.copies == 0 && open.contains(id) { 1 } else { h.copies };
-        let now: BTreeMap<([u8; 16], Option<[u8; 32]>), (u8, u32)> = self
+        let now: PersistedRows = self
             .stores
             .held
             .iter()
