@@ -177,3 +177,11 @@ CREATE TABLE prekey_waiting (
   device_id BLOB NOT NULL CHECK (length(device_id) = 16),
   created_s INTEGER NOT NULL, record_sealed BLOB NOT NULL, received_ms INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
+-- M1b §3.7 rule 2 (orch, issue #1, 7972740741): the days counted since the peer device sent its
+-- newest message in another session, at most one a day; NULL while no other session with that
+-- device got a newer one. The session is retired after SESSION_RETIRE_AFTER and deleted after
+-- SKIPPED_KEY_LIFETIME, in these days.
+ALTER TABLE session ADD COLUMN quiet_days INTEGER CHECK (quiet_days IS NULL OR quiet_days >= 0);
+CREATE TABLE session_day (           -- the tick that last counted a day on quiet_days, as forward_day
+  id INTEGER PRIMARY KEY CHECK (id = 1), last_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);
