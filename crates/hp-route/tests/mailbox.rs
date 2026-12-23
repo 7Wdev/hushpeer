@@ -796,3 +796,40 @@ fn a_bucket_copy_under_an_old_mailbox_key_is_not_carried_away() {
         assert!(ids.iter().all(|id| got.contains(id)), "and O's device gets both: {got:?}");
     }
 }
+
+// ------------------------------------------------------------- an owner with quota 0
+
+/// Orch's condition: a serving duty whose quota holds nothing matches nothing. Its tags are not
+/// advertised, and a bundle with them is carried on as any relay's. What the bucket holds is kept
+/// and handed over, as for a released duty.
+#[test]
+fn an_owner_with_quota_0_matches_nothing() {
+    for quota in [0, ITEM_SIZE - 1] {
+        let mut rng = TestRng::seeded(33);
+        let mut m = node(7, vec![duty(O, 5, quota)]);
+        assert!(m.duty_tags().is_empty(), "not advertised");
+        assert!(m.interest() == node(7, vec![]).interest(), "nor in the interest filter");
+        let x = to_owner(1, &mut rng, T0);
+        let ix = *x.bundle_id();
+        m.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
+        assert_eq!(m.stores().held.get(&ix).map(|h| h.store), Some(StoreKind::Relay), "carried as any relay's");
+        let seen = contact(&mut [&mut m, &mut node(9, vec![])], 1, T0 + 5_000, &mut rng);
+        assert_eq!(sent_by_0(&seen), vec![(ix, Case::R)], "and sprayed on");
+
+        // it held something before the quota went to 0: kept and handed over
+        let mut m = mailbox();
+        let y = to_owner(2, &mut rng, T0);
+        let iy = *y.bundle_id();
+        m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+        m.step(Input::SetDuties(vec![duty(O, 5, quota)]), T0, &mut rng);
+        assert!(in_box(&m, &iy, &O) && m.stores().within(&m.quotas()), "kept");
+        assert_eq!(m.mailbox_quota(&O), Some(quota));
+        assert_eq!(handed_to(&mut m, &mut device(5, 5), 1, T0 + 5_000, &mut rng), vec![iy]);
+        // and restored after a start, before and after the duties
+        let put = m.persist_changes().into_iter().find_map(|c| if let PersistChange::Put { blob, mailbox, .. } = c { Some((blob, mailbox)) } else { None }).expect("its row");
+        let mut m = node(7, vec![]);
+        m.step(Input::Restore { blob: put.0, mailbox: put.1 }, T0, &mut rng);
+        m.step(Input::SetDuties(vec![duty(O, 5, quota)]), T0, &mut rng);
+        assert_eq!(handed_to(&mut m, &mut device(5, 5), 2, T0 + 10_000, &mut rng), vec![iy], "after a start too");
+    }
+}

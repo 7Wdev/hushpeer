@@ -69,6 +69,16 @@ pub struct MailboxDuty {
     pub serving: bool,
 }
 
+impl MailboxDuty {
+    /// M5a §5.4 (orch): whether the duty takes new bundles. A quota that holds no bundle (0 most of
+    /// all) matches nothing: the router would take each one from its sender only to refuse it,
+    /// where a relay carries it on, and any contact could make it do so with the mailbox key of an
+    /// owner it does not serve. Such a duty is as a released one: it keeps what it holds.
+    fn takes(&self) -> bool {
+        self.serving && self.quota >= ITEM_SIZE
+    }
+}
+
 /// (h) How long a bundle sent on a link is not offered there again without a newer summary
 /// (orchestrator decision; an implementation constant of the as-built router, not HLD §17).
 const SENT_SINCE_EXPIRY_MS: u64 = 5_000;
@@ -554,8 +564,9 @@ impl Router {
             // M5a §5.4 (orch Q-6d-1): a serving duty accepts a bundle under any of the owner's
             // mailbox tags from `hold − 1` epochs back to the next `listen − 1` (a sender's slots
             // 1 to 3 hold the build epoch and the next two), whether or not the interest filter
-            // advertises it; a released one accepts none and only hands over what it holds
-            if d.serving {
+            // advertises it; a released one, or one whose quota holds nothing, accepts none and
+            // only hands over what it holds
+            if d.takes() {
                 for ep in e.saturating_sub(hold - 1)..=e.saturating_add(self.p.listen_epochs - 1) {
                     let t = tag(&d.mbox_key, TagKind::Mailbox, ep);
                     self.mine.entry(t).or_insert(Mine::Mailbox);
@@ -651,12 +662,12 @@ impl Router {
     /// M5a §5.4: the mailbox tags of the owners this device serves, for the current epoch and
     /// the next `TAG_LISTEN_EPOCHS − 1` (orch Q-6d-1: 4 epochs, so the filter keeps its 48-tag
     /// size; a sender puts the build epoch and the next two in slots 1 to 3). They are in the
-    /// interest filter on links only, never registered at anchors. A released duty has none. The
+    /// interest filter on links only, never registered at anchors. A duty that takes nothing has none. The
     /// filter only advertises: a bundle under an older tag within the hold is still accepted.
     pub fn duty_tags(&self) -> Vec<[u8; 8]> {
         let e = self.tags_epoch;
         let mut v = Vec::new();
-        for d in self.duties.iter().filter(|d| d.serving) {
+        for d in self.duties.iter().filter(|d| d.takes()) {
             for k in 0..self.p.listen_epochs {
                 v.push(tag(&d.mbox_key, TagKind::Mailbox, e.saturating_add(k)));
             }
@@ -668,7 +679,7 @@ impl Router {
     /// `None` if this device does not serve it.
     pub fn mailbox_quota(&self, owner: &[u8; 32]) -> Option<u64> {
         let q = self.quotas();
-        self.duties.iter().any(|d| d.owner == *owner).then(|| self.stores.mailbox_quota(owner, &q))
+        self.duties.iter().find(|d| d.owner == *owner).map(|d| d.quota.min(q.mailbox_owner))
     }
 
     /// M5a §5.4: the answer to `MailboxAsk { quota }` from `owner` (the caller has already
@@ -686,12 +697,13 @@ impl Router {
     }
 
     /// M5a §5.4: replaces the duties (an owner listed twice counts once), with each owner's quota
-    /// clamped, and trims a bucket that is over its new quota.
+    /// clamped, and trims a bucket that is over its new quota. A quota that holds nothing trims
+    /// nothing: that duty takes no more bundles and keeps those it has (`MailboxDuty::takes`).
     fn set_duties(&mut self, duties: Vec<MailboxDuty>, out: &mut Vec<Output>) {
         let mut seen = BTreeSet::new();
         self.duties = duties.into_iter().filter(|d| seen.insert(d.owner)).collect();
         let q = self.quotas();
-        self.stores.mailbox_quotas = self.duties.iter().map(|d| (d.owner, d.quota.min(q.mailbox_owner))).collect();
+        self.stores.mailbox_quotas = self.duties.iter().filter(|d| d.quota >= ITEM_SIZE).map(|d| (d.owner, d.quota.min(q.mailbox_owner))).collect();
         let owners: Vec<[u8; 32]> = self.duties.iter().map(|d| d.owner).collect();
         for o in owners {
             for id in self.stores.trim_mailbox(&o, &q) {
