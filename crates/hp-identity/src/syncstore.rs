@@ -41,6 +41,7 @@ use hp_wire::{Manifest, SecretKey32};
 use rand_core::CryptoRng;
 
 use crate::account::{self, arr, current_aks, txn, Account};
+use crate::aks_lag;
 use crate::error::{IdentityError, Result};
 use crate::mailbox_store::{self, MailboxNews};
 use crate::names::{normalize_name, skeleton};
@@ -268,6 +269,29 @@ pub struct Applied {
     pub stored: bool,
     /// What a mailbox op changed (kinds 15, 17), for the node.
     pub mailbox: MailboxNews,
+    pub(crate) aks: AksHeard,
+}
+
+/// What an own device's `AksUpdate` shows of that device (`aks_lag`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) enum AksHeard {
+    /// No `AksUpdate`, or one with another set than the one that stands here after it.
+    #[default]
+    Nothing,
+    /// It holds the set that stands here (`caught_up`: it was behind until now).
+    Same { caught_up: bool },
+    /// It sent a set that will stand here once the own manifest it names arrives.
+    Waiting,
+}
+
+/// Whether an own set stored here waits for the own manifest it names (step 6a): the set that
+/// stands is an older one until then.
+pub fn aks_waits(conn: &Connection, own: &[u8; ACCOUNT_ID_LEN]) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM address_key_set WHERE account_id = ?1 AND from_device IS NULL AND manifest_version > (SELECT version FROM manifest WHERE account_id = ?1))",
+        [&own[..]],
+        |r| r.get(0),
+    )?)
 }
 
 /// A guarding removal's id, and the `sync_gone` row's `(kind, id)` if that is it.
@@ -569,11 +593,35 @@ fn apply_op_in(
             return Ok(out);
         }
         // one made here stands: it was just made, above every pair stored (as in `syncsm`)
-        if session.is_some() && !aks_wins_here(tx, sealer, own, s, &op.id.device_id)? {
+        let cur = if session.is_some() { account::current_aks_tx(tx, sealer, &own.account)? } else { None };
+        if let Some(peer) = session
+            && !aks_wins_here(tx, sealer, own, s, &op.id.device_id)?
+        {
             account::hold_lost_set_tx(tx, sealer, rng, &own.account, s, now_ms)?;
+            // what the sender knows (`aks_lag`): this very set, or one that gives way to it
+            let holds = match &cur {
+                Some(c) => bool::from(subtle::ConstantTimeEq::ct_eq(&c.encode()?[..], &s.set.encode()?[..])),
+                None => false,
+            };
+            if holds {
+                out.aks = AksHeard::Same { caught_up: aks_lag::confirmed(tx, &peer)? };
+            } else {
+                aks_lag::knows(tx, sealer, rng, &peer, &s.set)?;
+            }
             return Ok(out);
         }
         let changed = session.is_some() && account::put_own_set_tx(tx, sealer, rng, &own.account, s, now_ms)?;
+        if let (Some(peer), Some(c)) = (session, &cur) {
+            // the sender holds the set that stands now; the others may know only the one before
+            let caught_up = aks_lag::confirmed(tx, &peer)?;
+            if changed {
+                let rest: Vec<Dev> = own.others().into_iter().filter(|d| *d != peer).collect();
+                aks_lag::replaced(tx, sealer, rng, &rest, c, &s.set)?;
+                aks_lag::moved(tx, &peer, c, &s.set)?;
+            }
+            // after a revocation the set stands only once the manifest it names is here
+            out.aks = if aks_waits(tx, &own.account)? { AksHeard::Waiting } else { AksHeard::Same { caught_up } };
+        }
         tx.execute(
             "INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (?1, ?2, ?3, ?4) \
              ON CONFLICT (kind, key) DO UPDATE SET counter = excluded.counter, device_id = excluded.device_id, tombstone_until_ms = NULL, undoes = NULL",
@@ -997,10 +1045,35 @@ fn header(store: &Store, own: &OwnDevices, body: SyncBody) -> Result<Option<Sync
     Ok(repair_op_id(&clock(store.conn())?, own.device).map(|id| SyncOp { id, body }))
 }
 
+/// The `AksUpdate` to send to an own device that is behind (`aks_lag`): the own set that stands,
+/// with the id of its op, and the version of the manifest it names. `None` while a newer set waits
+/// here for its manifest: a revocation made it, and the devices listed here may still count the
+/// revoked one, which must never get the new keys.
+pub fn aks_op(store: &Store, account: &Account) -> Result<Option<(SyncOp, u64)>> {
+    let own = account.account_id;
+    if aks_waits(store.conn(), &own)? {
+        return Ok(None);
+    }
+    let Some(op) = rebuild(store, sync_kind::AKS_UPDATE, &own)? else { return Ok(None) };
+    let mv = match &op.body {
+        SyncBody::AksUpdate(s) => s.set.manifest_version,
+        _ => return Err(IdentityError::Corrupt("sync op: not an own set")),
+    };
+    Ok(Some((op, mv)))
+}
+
 /// Q-S11: a side that sees kind 7 differ re-sends its own set once in that round: the stored
 /// `AksUpdate`, with its id and the set that stands (Q-S15).
-fn resend_aks(store: &Store, own: &OwnDevices, mem: &mut RepairMemory, peer: Dev) -> Result<Vec<SyncOp>> {
-    if lww_id(store.conn(), sync_kind::AKS_UPDATE, &own.account)?.is_none() || !mem.aks_once(peer) {
+/// `pair`: the two digests, when a digest showed it ([`RepairMemory::aks_differs`]).
+fn resend_aks(store: &Store, own: &OwnDevices, mem: &mut RepairMemory, peer: Dev, pair: Option<([u8; 16], [u8; 16])>) -> Result<Vec<SyncOp>> {
+    if lww_id(store.conn(), sync_kind::AKS_UPDATE, &own.account)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let go = match pair {
+        Some((a, b)) => mem.aks_differs(peer, a, b),
+        None => mem.aks_once(peer),
+    };
+    if !go {
         return Ok(Vec::new());
     }
     Ok(rebuild(store, sync_kind::AKS_UPDATE, &own.account)?.into_iter().collect())
@@ -1028,7 +1101,7 @@ fn compare_list(store: &Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut Rep
     let mut out = Vec::new();
     for e in &c.resend {
         match src.get(&e.to_bytes()) {
-            Some(Some(_)) if kind == sync_kind::AKS_UPDATE => out.extend(resend_aks(store, own, mem, peer)?),
+            Some(Some(_)) if kind == sync_kind::AKS_UPDATE => out.extend(resend_aks(store, own, mem, peer, None)?),
             Some(Some(key)) => out.extend(rebuild(store, kind, key)?),
             // a sync_gone entry keeps no key: skipped (the send-back covers it)
             _ => {}
@@ -1051,6 +1124,12 @@ pub struct Answer {
     pub effects: Vec<Effect>,
     /// What a mailbox op changed (kinds 15, 17), for the node.
     pub mailbox: MailboxNews,
+    /// It sent the own address key set that stands here now, or will once its manifest is here
+    /// ([`aks_waits`]): then it wants to be shown that this device holds it, by a digest
+    /// (`aks_lag`; orch, 7972913017).
+    pub confirm: bool,
+    /// It was behind the own set and is not any more: what waited for it can go.
+    pub caught_up: bool,
 }
 
 /// A `SYNC` payload from own device `peer` (the session's device): an op of kinds 1 to 20 is
@@ -1067,11 +1146,13 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
         ans.send.extend(a.send_back);
         ans.effects.extend(a.effect);
         ans.mailbox = a.mailbox;
+        ans.confirm = a.aks != AksHeard::Nothing;
+        ans.caught_up = matches!(a.aks, AksHeard::Same { caught_up: true });
         if let Some(Effect::Blocked(acc) | Effect::ContactRemoved(acc)) = a.effect {
             store.relay().drop_bucket(BucketKind::Mailbox, &acc)?;
         }
         // a superseded or lost own set, a released mailbox key moved: sealed keys were deleted
-        if matches!(a.effect, Some(Effect::Blocked(_) | Effect::ContactRemoved(_) | Effect::AksChanged | Effect::MailboxesChanged)) {
+        if ans.caught_up || matches!(a.effect, Some(Effect::Blocked(_) | Effect::ContactRemoved(_) | Effect::AksChanged | Effect::MailboxesChanged)) {
             store.note_key_deletion();
         }
         return Ok(ans);
@@ -1094,6 +1175,14 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
         SyncBody::SyncDigest(theirs) => {
             mem.digest_received(peer);
             let mine = digest(store, hk, &own.account)?;
+            // the peer holds the own set that stands here: no old key is needed for it any more
+            if mine.get(sync_kind::AKS_UPDATE) == theirs.get(sync_kind::AKS_UPDATE)
+                && lww_id(store.conn(), sync_kind::AKS_UPDATE, &own.account)?.is_some()
+                && txn(store, |tx, _| aks_lag::confirmed(tx, &peer))?
+            {
+                ans.caught_up = true;
+                store.note_key_deletion();
+            }
             // Q-S19: the peer holds every Unblock row this device holds
             if mine.get(sync_kind::UNBLOCK).is_some() && mine.get(sync_kind::UNBLOCK) == theirs.get(sync_kind::UNBLOCK) {
                 txn(store, |tx, _| Ok(tx.execute("DELETE FROM sync_mark WHERE to_device = ?1", [&peer[..]])?))?;
@@ -1101,7 +1190,7 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
             for ((k, a), b) in DIGEST_KINDS.iter().zip(mine.digests.iter()).zip(theirs.digests.iter()) {
                 if a != b {
                     if *k == sync_kind::AKS_UPDATE {
-                        ans.send.extend(resend_aks(store, own, mem, peer)?);
+                        ans.send.extend(resend_aks(store, own, mem, peer, Some((*a, *b)))?);
                     }
                     ans.send.extend(send_list(store, hk, own, mem, peer, *k, (*a, *b), route, now_ms)?);
                 }

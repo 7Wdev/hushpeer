@@ -767,12 +767,18 @@ fn sync_state(a: &App) -> String {
     })
 }
 
-/// The own keys and the own other devices: a block on E rotates E's address key set (M4 §6.4), and
-/// what E then sends to N carries tags of the new set. N listens on the tags of the set it holds,
-/// and learns the new one only by a bundle with those same new tags (6d's `AksUpdate`): neither
-/// the block nor the set arrives, and E reaches N no more. The same holds for every rotation.
+/// The outbox rows by kind, whether they go to a device, and whether their bundle is built.
+fn outbox(s: &mut Store) -> Vec<(i64, bool, bool, i64)> {
+    let mut st = s.conn().prepare("SELECT kind, to_device IS NOT NULL, bundle IS NOT NULL, COUNT(*) FROM outbox GROUP BY 1, 2, 3").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect()
+}
+
+/// The own keys and the own other devices: a block on E rotates E's address key set (M4 §6.4). N
+/// listens on the tags of the set it holds, so what E sent it under the new set's tags never
+/// arrived, 6d's `AksUpdate` with that set included, and E reached N no more. Now the newest
+/// `AksUpdate` goes under the key N knows, and the rest once N has shown that it holds the new set
+/// (M5a §4.3, step 8).
 #[test]
-#[ignore = "known gap: after a key rotation an own device sends to the others under keys they do not have yet (found by S2; proposal on issue #1)"]
 fn a_block_and_the_new_keys_reach_the_other_own_device() {
     let _h = heavy();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -799,6 +805,73 @@ fn a_block_and_the_new_keys_reach_the_other_own_device() {
     m.check(set_on_n.is_some(), "E's new address key set reaches N");
     drop((f.r, f.n, f.cs));
     m.assert_none("a block and the new keys");
+}
+
+/// The same with N off for longer than E listens on its old set (M4 §6.4): N comes back, knows only
+/// that set and writes to a contact before it has heard anything. The block and the new set still
+/// reach N, and N's messages reach E, although N built them for E under tags E has left.
+#[test]
+fn a_device_that_was_away_gets_the_new_keys_and_what_it_wrote_arrives() {
+    let _h = heavy();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut f = family("aw", 160, &["B", "C"]);
+    let b = f.cs[0].account_id();
+    let own = f.e.account_id();
+    let (at_e, at_n) = contacts_write(&mut f, "before", 120);
+    assert!(at_e && at_n, "both own devices hear the contacts");
+    let Family { r, mut e, n, mut cs, at_e, .. } = f;
+    let n = n.stop();
+    e.tx.send(Command::Block { conv: at_e[0] });
+    e.wait(30, "B blocked on E", |e| matches!(e, Event::Blocked { blocked: true, .. }).then_some(()));
+    let version = |s: &mut Store| account::own_aks(s, &Account::load(s).unwrap()).unwrap().aks_version;
+    let old = peek_dir(&n.dir, n.seed, version);
+    let new = e.until_store(10, |s| Some(version(s)).filter(|v| *v != old)).expect("the block rotates E's keys");
+    // C has E's new keys, or it could not carry anything for E
+    if cs[1].until_store(60, |s| account::current_aks(s, &own).unwrap().is_some_and(|a| a.aks_version == new).then_some(())).is_none() {
+        let held = |s: &mut Store| -> (Vec<(i64, i64)>, u64) {
+            let v = s.conn().prepare("SELECT manifest_version, aks_version FROM address_key_set WHERE account_id = ?1").unwrap().query_map([&own[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
+            (v, account::load_manifest(s, &own).unwrap().unwrap().0.version)
+        };
+        panic!("C has E's new set v{new}: E's sets and manifest at C {:?}, at E {:?}; E's outbox {:?}", cs[1].peek(held), e.peek(held), e.peek(outbox));
+    }
+    // four epochs later, as far as E is concerned: it listens on the new set only
+    let e = e.stop();
+    let gone = peek_dir(&e.dir, e.seed, |s| s.conn().execute("UPDATE address_key_set SET listen_until_epoch = 0 WHERE account_id = ?1 AND aks_version < ?2", params![&own[..], new as i64]).unwrap());
+    assert!(gone > 0, "E had kept its old set for the listening period");
+    // N alone: it writes to C, and builds the copies for E under the set it knows
+    let mut n = App::reopen(n);
+    let texts = ["from away 1", "from away 2"];
+    for t in texts {
+        n.tx.send(Command::SendText { conv: at_e[1], text: t.into(), reply_to: None, preview: None });
+        if !got(&mut cs[1], 60, t) {
+            let mut errs = Vec::new();
+            n.try_wait(1, &mut |e: &Event| -> Option<()> {
+                if matches!(e, Event::Error { .. }) {
+                    errs.push(format!("{e:?}"));
+                }
+                None
+            });
+            panic!("C hears N: N's errors {errs:?}, its outbox {:?}; {}", n.peek(outbox), sync_state(&n));
+        }
+    }
+    let built = n.until_store(60, |s| Some(built_to(s, &own).len()).filter(|k| *k >= texts.len()));
+    assert!(built.is_some(), "N built its copies for E");
+    assert_eq!(n.peek(version), old, "N has heard nothing yet");
+    let mut e = App::reopen(e);
+    let t = Instant::now();
+    let on_n = n.until_store(90, |s| (blocked_at(s, &b) && version(s) == new).then_some(())).map(|_| secs(t.elapsed()));
+    let held = |s: &mut Store| -> i64 { texts.iter().map(|t| s.conn().query_row("SELECT COUNT(*) FROM message WHERE INSTR(body, ?1) > 0", [t.as_bytes()], |r| r.get::<_, i64>(0)).unwrap()).sum() };
+    let at_e = e.until_store(90, |s| (held(s) == texts.len() as i64).then_some(())).map(|_| secs(t.elapsed()));
+    eprintln!("[aw] after E's return: the block and the set on N {on_n:?} s, N's messages on E {at_e:?} s");
+    if on_n.is_none() || at_e.is_none() {
+        eprintln!("[aw] E: {}, {} of the messages; N: {}", sync_state(&e), e.peek(held), sync_state(&n));
+    }
+    let mut m = Misses::default();
+    m.check(on_n.is_some(), "E's block and new address key set reach N");
+    m.check(at_e.is_some(), "what N wrote while it was away reaches E");
+    drop((r, e, n, cs));
+    m.assert_none("a device that was away");
 }
 
 /// A content object longer than one bundle goes to the own other devices as a pointer to each and

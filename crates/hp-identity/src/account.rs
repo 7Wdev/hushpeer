@@ -227,6 +227,10 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
     // an own device's label and last sight go with it (M5a §3.2), and only the own account's: a
     // contact knows our device ids from our manifest and could list and drop one of them
     tx.execute("DELETE FROM own_device WHERE device_id = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
+    // and the old key kept for it, if it was behind the own address key set (`aks_lag`)
+    tx.execute("DELETE FROM own_aks_lag WHERE device_id = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
+    tx.execute("DELETE FROM own_rebuild WHERE device_id = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
+    tx.execute("DELETE FROM own_again WHERE to_device = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
     // so do the sync ops still waiting for it (M5a §4.4; Stand-in's review of 6b, point 4), also
     // only the own account's
     tx.execute("DELETE FROM sync_pending WHERE to_device = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
@@ -1946,6 +1950,11 @@ fn seal_old_set_keys(store: &Store, cur: &AddressKeySet, next: &mut i64, rng: &m
     cur.mbox_keys.iter().map(|k| seal_held(store, next, k.expose_secret(), rng)).collect()
 }
 
+/// The own other devices that manifest `m` lists.
+fn other_devices(m: &Manifest, account: &Account) -> Vec<[u8; DEVICE_ID_LEN]> {
+    m.devices.iter().map(|d| d.device_id).filter(|d| *d != account.device.device_id).collect()
+}
+
 /// Marks the own set `cur` as superseded at `epoch`: listened on through `listen_until` and then
 /// deleted (M1a §8.3). Its mailbox keys (`held`, from [`seal_old_set_keys`]) are held recognise
 /// only, never listened on, until `hold_until`: mailboxes keep what arrived under them for
@@ -2598,11 +2607,12 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
         let v: Vec<Vec<u8>> = it.collect::<core::result::Result<_, _>>()?;
         v.iter().map(|b| arr(b, "account_id")).collect::<Result<_>>()?
     };
-    txn(store, |tx, _| {
+    txn(store, |tx, sealer| {
         // only a block asks for a rotation through the store (`block`), so this one shortens the
         // listening on released keys (§5.2)
         shorten_listening(tx, epoch)?;
         supersede_own_set(tx, &account.account_id, &cur, &held, epoch)?;
+        crate::aks_lag::replaced(tx, sealer, rng, &other_devices(&manifest, account), &cur, &new.set)?;
         tx.execute(
             "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![&account.account_id[..], new.set.aks_version as i64, new.set.manifest_version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), sealed, now_ms as i64],
@@ -2708,6 +2718,7 @@ pub fn commit_revocation(store: &mut Store, account: &Account, device_id: &[u8; 
     }
     let manifest = manifest.to_vec();
     let version = new.version;
+    let staying = other_devices(&new, account);
     let mhash = hash(&manifest);
 
     // step 3: the address key set, rotated at once, with new keys for every mailbox
@@ -2748,7 +2759,7 @@ pub fn commit_revocation(store: &mut Store, account: &Account, device_id: &[u8; 
     }
 
     // steps 2 to 5 in one transaction
-    txn(store, |tx, _| {
+    txn(store, |tx, sealer| {
         tx.execute(
             "UPDATE manifest SET version = ?1, bytes = ?2, hash = ?3, received_ms = ?4 WHERE account_id = ?5",
             params![version as i64, manifest, &mhash[..], now_ms as i64, &account.account_id[..]],
@@ -2760,6 +2771,8 @@ pub fn commit_revocation(store: &mut Store, account: &Account, device_id: &[u8; 
         // the revoked device knows the released keys: their listening is shortened (§5.2)
         shorten_listening(tx, epoch)?;
         supersede_own_set(tx, &account.account_id, &old, &held, epoch)?;
+        // the devices that stay; the revoked one's row, if it had one, goes with its state below
+        crate::aks_lag::replaced(tx, sealer, rng, &staying, &old, &new.set)?;
         tx.execute(
             "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![&account.account_id[..], new.set.aks_version as i64, new.set.manifest_version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), aks_sealed, now_ms as i64],
