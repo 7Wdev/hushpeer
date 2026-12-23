@@ -735,3 +735,24 @@ fn a_mailbox_sends_its_own_and_its_carried_bundles_for_the_owner() {
         assert!(seen.contains(&(iy, Case::D)), "the carried one: {seen:?}");
     }
 }
+
+/// An account-tag bundle handed to one of O's devices is recorded for that device, whichever
+/// comes first: each device gets it once.
+#[test]
+fn an_account_bundle_goes_once_to_each_device_in_any_order() {
+    for order in [[5u8, 6], [6, 5]] {
+        let mut rng = TestRng::seeded(28);
+        let mut m = mailbox();
+        let y = account_bundle(2, &mut rng, T0);
+        let id = *y.bundle_id();
+        m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+        for (k, dev) in order.into_iter().enumerate() {
+            let got = handed_to(&mut m, &mut device(5, dev), 1 + k as u64, T0 + 5_000 * (1 + k as u64), &mut rng);
+            assert_eq!(got, vec![id], "device {dev} of {order:?}");
+        }
+        for (k, dev) in order.into_iter().enumerate() {
+            let got = handed_to(&mut m, &mut device(5, dev), 3 + k as u64, T0 + 5_000 * (3 + k as u64), &mut rng);
+            assert!(got.is_empty(), "not again to device {dev} of {order:?}");
+        }
+    }
+}

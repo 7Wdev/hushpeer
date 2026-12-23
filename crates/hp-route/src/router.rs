@@ -2601,7 +2601,12 @@ impl Router {
         let h = self.stores.held.get(id)?;
         let case = self.decide(id, h, link, d_only)?;
         // a non-acked bundle: record the owner device it went to
-        let handed = (case == Case::Dp && self.records_hand_over(&h.bundle.tags()[0])).then(|| self.duty_targets(id, h).first().map(|t| t.0)).flatten();
+        let handed = if case == Case::Dp && self.records_hand_over(&h.bundle.tags()[0]) {
+            let interest = self.links.get(&link).and_then(|k| k.peer.interest.as_ref()).map(|(p, f)| (salt_key(*p), f));
+            interest.and_then(|(salt, f)| self.duty_targets(id, h).into_iter().find(|(_, cur)| f.contains(&positions_with(&salt, cur))).map(|(d, _)| d))
+        } else {
+            None
+        };
         let cloaked_copy = (self.cloaked.contains(id) && self.private_links.contains(&link)).then(|| h.clone());
         let focus = if case == Case::F { self.focus_info(h, link) } else { None };
         let anchored_hold = matches!(h.store, StoreKind::Anchor(_) | StoreKind::Reserved(_));
