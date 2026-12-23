@@ -935,8 +935,9 @@ fn s2_concurrent_changes_on_two_offline_devices_converge_and_a_concurrent_block_
 // ------------------------------------------------------------------------------------------------
 // A second single-use join (issue #1, 7808314509, 7808337845 point 6)
 
-/// Relay R, and A, B and C, each behind its own NAT, with accounts.
-fn three(tag: &str, seed: u64) -> (App, App, App, App) {
+/// Relay R, and A, B and C, each behind its own NAT, with accounts. B is the phone `b_cpu`, or this
+/// machine.
+fn three(tag: &str, seed: u64, b_cpu: Option<SimCpu>) -> (App, App, App, App) {
     let world = World::new();
     let store = SimDhtStore::new(&world);
     let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 99), None);
@@ -944,7 +945,11 @@ fn three(tag: &str, seed: u64) -> (App, App, App, App) {
     r.account("R");
     let dev = |i: u8, name: &str| {
         let h = behind(&world, Ipv4Addr::new(192, 0, 2, 90 + i));
-        let mut a = App::start(&format!("{tag}-{}", name.to_lowercase()), &world, &store, h, false, seed + u64::from(i), None);
+        let (tag, seed) = (format!("{tag}-{}", name.to_lowercase()), seed + u64::from(i));
+        let mut a = match b_cpu {
+            Some(cpu) if name == "B" => App::start_on(&tag, &world, &store, h, seed, cpu),
+            _ => App::start(&tag, &world, &store, h, false, seed, None),
+        };
         a.account(name);
         a
     };
@@ -960,7 +965,7 @@ fn a_second_single_use_join_completes() {
     let _h = heavy();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
-    let (r, mut a, mut b, mut c) = three("sj", 110);
+    let (r, mut a, mut b, mut c) = three("sj", 110, None);
     let t = Instant::now();
     befriend(&mut a, "A", &mut b, "B");
     eprintln!("[sj] first contact after {:.1} s", secs(t.elapsed()));
@@ -991,7 +996,10 @@ fn late_stamps_do_not_slow_the_next_contact_request() {
     let _h = heavy();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
-    let (r, mut a, mut b, mut c) = three("ls", 120);
+    // B is the budget phone of `app.rs`: a fast PC mints the whole request within 0.2 s, between two
+    // looks at the store, and then the test can't tell
+    let budget = SimCpu { mint_threads: 4, slowdown: 6.4, mint_slowdown: 10.1, gpu_mint_rate: 32e6 };
+    let (r, mut a, mut b, mut c) = three("ls", 120, Some(budget));
     let t = Instant::now();
     befriend(&mut a, "A", &mut b, "B");
     let first = secs(t.elapsed());
