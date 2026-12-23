@@ -2246,3 +2246,80 @@ fn a_block_ends_a_join_under_way_with_what_it_had_queued() {
     syncstore::make_op(&mut p.n_store, &p.hk, &on, SyncBody::ContactRemoved { account_id: X }, T0 + 30, &mut rng()).unwrap();
     assert_eq!(left(&p.n_store), (1, 1, 1, 2 + before));
 }
+
+// ------------------------------------------------ review of the op kinds (lead, 2026-12-23)
+
+/// D's manifest number `n` with a second device, or (`dropped`) with that device revoked.
+fn manifest_with(d: &mut Node, second: u64, dropped: bool, n: u64) -> Vec<u8> {
+    let keys = d.account.aik(&d.store, &mut d.vault, &mut NoAuth).unwrap();
+    let mut devs = vec![d.account.device_entry(1)];
+    let device = n_keys(second);
+    let id = device.device_id;
+    if !dropped {
+        devs.push(Account { account_id: d.account.account_id, aik_pub: keys.aik_pub.clone(), device, display_name: String::new() }.device_entry(1));
+    }
+    build_manifest(&keys.aik, devs, if dropped { vec![id] } else { vec![] }, T0 / 1000 + n, 1, &mut d.rng).unwrap()
+}
+
+fn put_session(s: &Store, acc: &[u8; 32], dev: &[u8; 16]) {
+    s.conn()
+        .execute(
+            "INSERT INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, updated_ms) VALUES (randomblob(16), randomblob(16), ?1, ?2, 1, 1, x'01', 5)",
+            params![&acc[..], &dev[..]],
+        )
+        .unwrap();
+}
+
+fn sessions_with(s: &Store, acc: &[u8; 32], dev: &[u8; 16]) -> i64 {
+    s.conn().query_row("SELECT count(*) FROM session WHERE peer_account_id = ?1 AND peer_device_id = ?2", params![&acc[..], &dev[..]], |r| r.get(0)).unwrap()
+}
+
+/// D revoked its second device. E, which has D's new manifest, removes D and adds it again; N was
+/// off and holds the old manifest, with a session with the revoked device. N gets the new manifest
+/// inside the `ContactAdded`: what it had of the revoked device has to go, as with any manifest,
+/// since the same manifest from D itself is only a duplicate then.
+#[test]
+fn lead_1_a_manifest_that_comes_in_a_contact_added_drops_the_devices_it_revokes() {
+    let mut p = linked("ld-1", 2100);
+    let mut d = Node::new("ld-1-d", 2105);
+    let did = d.account.account_id;
+    let second = n_keys(2106).device_id;
+    let (m1, m2) = (manifest_with(&mut d, 2106, false, 0), manifest_with(&mut d, 2106, true, 10));
+    let set = account::own_aks(&d.store, &d.account).unwrap();
+    account::accept_manifest(&mut p.e.store, &m1, Some(&did), T0 + 5).unwrap();
+    account::add_contact(&mut p.e.store, &did, "Dee", &set, T0 + 5, &mut rng()).unwrap();
+    drain(&mut p, T0 + 10);
+    assert_eq!(account::load_manifest(&p.n_store, &did).unwrap().unwrap().1, m1, "control: N has the first manifest");
+    put_session(&p.n_store, &did, &second);
+    syncstore::remove_contact_with_op(&mut p.e.store, &p.e.account, &did, T0 + 20, &mut rng()).unwrap();
+    account::accept_manifest(&mut p.e.store, &m2, Some(&did), T0 + 30).unwrap();
+    account::add_contact(&mut p.e.store, &did, "Dee", &set, T0 + 30, &mut rng()).unwrap();
+    drain(&mut p, T0 + 40);
+    assert_eq!(account::load_manifest(&p.n_store, &did).unwrap().unwrap().1, m2, "control: N has the second one");
+    let (dec, _) = account::accept_manifest(&mut p.n_store, &m2, Some(&did), T0 + 50).unwrap();
+    assert!(matches!(dec, hp_identity::manifest::ManifestDecision::Duplicate), "control: D's own message of it changes nothing");
+    assert_eq!(sessions_with(&p.n_store, &did, &second), 0, "the session with the revoked device goes");
+}
+
+/// N accepted a request that claims to be D (M1a §6.9): the contact is provisional until D's
+/// manifest shows that the claimed device is D's. It isn't: the DIK is another one. Then E adds the
+/// real D, and N gets the `ContactAdded`. The claimed device's session must go as it does when the
+/// manifest itself fails the claim, or N writes to the impostor as D.
+#[test]
+fn lead_2_a_contact_added_checks_the_claim_of_a_provisional_contact() {
+    let mut p = linked("ld-2", 2110);
+    let d = Node::new("ld-2-d", 2115);
+    let (did, dev) = (d.account.account_id, d.account.device.device_id);
+    p.n_store
+        .conn()
+        .execute(
+            "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, added_ms) VALUES (?1, 'Dee', 'dee', 0, 1, ?2, ?3, zeroblob(32), 5)",
+            params![&did[..], (T0 + 7 * DAY) as i64, &dev[..]],
+        )
+        .unwrap();
+    put_session(&p.n_store, &did, &dev);
+    full_contact(&mut p.e.store, &d, T0 + 10, 1);
+    drain(&mut p, T0 + 20);
+    assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), Some(false), "control: D is a contact on N");
+    assert_eq!(sessions_with(&p.n_store, &did, &dev), 0, "the impostor's session goes");
+}
