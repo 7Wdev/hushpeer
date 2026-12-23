@@ -219,6 +219,10 @@ pub enum OwnPlace {
     Aside,
     /// A full store dropped it, as it does a relay's: only its ack or its header's end is awaited.
     Dropped,
+    /// Held, and no stranger had it, but a frame that left this device has shown it (a summary,
+    /// say): it is never built again (§5.3, "Built again when nobody has seen it"). Nothing else of
+    /// the row counts, and it is as new otherwise.
+    Shown,
 }
 
 #[derive(Debug)]
@@ -408,6 +412,9 @@ impl Handed {
 /// Rows of the persisted relay store: (id, mailbox owner) → (copies, stored expiry in minutes).
 type PersistedRows = BTreeMap<([u8; 16], Option<[u8; 32]>), (u8, u32)>;
 /// `Router::persisted` and `Router::persisted_own`.
+/// What is kept of an own bundle that was only shown.
+const SHOWN: OwnKept = OwnKept { given_ms: 0, copies: 0, handed_on: false, place: OwnPlace::Shown };
+
 type Persisted = (PersistedRows, BTreeMap<[u8; 16], OwnKept>);
 
 pub struct Router {
@@ -503,6 +510,10 @@ pub struct Router {
     parked: Vec<(LinkId, u64, Bundle)>,
     /// M4 §15.15: bundles without postage handed to the session; a failure drops them.
     unstamped: BTreeSet<[u8; 16]>,
+    /// M5a §5.3: own bundles that nothing which left this device has shown: not handed over by any
+    /// case, not listed in a summary, not named in `GatewayIds`, their commitment in no
+    /// `AckRequest`. What leaves the set is written (`OwnPlace::Shown`) before the frame goes out.
+    unseen: BTreeSet<[u8; 16]>,
 }
 
 /// M4 §15.15: how long, and how many per link, unstamped bundles wait for their link's binding.
@@ -584,7 +595,25 @@ impl Router {
             link_dev: BTreeMap::new(),
             parked: Vec::new(),
             unstamped: BTreeSet::new(),
+            unseen: BTreeSet::new(),
         }
+    }
+
+    /// M5a §5.3: the own bundles that nobody can have seen, those with postage, the oldest first.
+    pub fn unseen_own(&self) -> Vec<[u8; 16]> {
+        let mut v: Vec<(u64, [u8; 16])> = self.unseen.iter().filter(|id| !self.direct.contains_key(*id)).filter_map(|id| self.stores.held.get(id).filter(|h| h.store == StoreKind::Own).map(|h| (h.arrival_seq, *id))).collect();
+        v.sort_unstable();
+        v.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// M5a §5.3: takes an own bundle back, to be built again with the tags of the day. Only one that
+    /// nobody can have seen; `false`, and nothing changes, for any other.
+    pub fn take_back(&mut self, id: &[u8; 16]) -> bool {
+        if self.direct.contains_key(id) || !self.stores.held.get(id).is_some_and(|h| h.store == StoreKind::Own) || !self.unseen.remove(id) {
+            return false;
+        }
+        self.stores.remove(id);
+        true
     }
 
     /// M4 §15.15: whether `id` is an own bundle still without postage.
@@ -1123,7 +1152,13 @@ impl Router {
         let held = self.stores.held.iter().filter(|(_, h)| h.store == StoreKind::Own).map(|(id, h)| (id, h, OwnPlace::Held));
         let aside = self.stores.aside.iter().map(|(id, h)| (id, h, OwnPlace::Aside));
         let mut own: BTreeMap<[u8; 16], OwnKept> =
-            held.chain(aside).filter_map(|(id, h, place)| h.given_ms.map(|given_ms| (*id, OwnKept { given_ms, copies: left(open, id, h), handed_on: h.handed_on, place }))).collect();
+            held.chain(aside)
+                .filter_map(|(id, h, place)| match h.given_ms {
+                    Some(given_ms) => Some((*id, OwnKept { given_ms, copies: left(open, id, h), handed_on: h.handed_on, place })),
+                    // one without postage is for its one link alone and is built again at a start anyway
+                    None => (!self.unseen.contains(id) && !self.direct.contains_key(id)).then_some((*id, SHOWN)),
+                })
+                .collect();
         own.extend(self.stores.dropped.iter().map(|(id, (_, given_ms, _))| (*id, OwnKept { given_ms: *given_ms, copies: 0, handed_on: true, place: OwnPlace::Dropped })));
         own
     }
@@ -1788,6 +1823,7 @@ impl Router {
             }
             out.push(Output::Event(RouteEvent::Purged { bundle_id: id }));
         }
+        self.unseen.retain(|id| self.stores.held.contains_key(id));
         let ended: Vec<[u8; 16]> = self.stores.aside.iter().filter(|(_, h)| h.stored_expiry_min <= now_min).map(|(id, _)| *id).collect();
         for id in ended {
             self.stores.aside.remove(&id);
@@ -2022,6 +2058,9 @@ impl Router {
         ids.truncate(self.p.summary_max.saturating_sub(pad));
         ids.extend((0..pad as u64).map(|i| (0, [0xFF - i as u8; 16])));
         let b = bloom_build(&k.salt, ids.iter().map(|(_, id)| &id[..]));
+        for (_, id) in &ids {
+            self.unseen.remove(id);
+        }
         let want = self.stores.held.iter().any(|(id, h)| h.copies == 1 && self.mine_held(id, h).is_none());
         if let Some(k) = self.links.get_mut(&link) {
             k.last_reeval = now_ms;
@@ -2207,6 +2246,12 @@ impl Router {
                 }
                 want.sort();
                 want.truncate(room);
+                if !self.unseen.is_empty() {
+                    let named: Vec<[u8; 16]> = want.iter().flat_map(|(_, c)| self.stores.ids_with_commit(c)).collect();
+                    named.iter().for_each(|id| {
+                        self.unseen.remove(id);
+                    });
+                }
                 if let Some(k) = self.links.get_mut(&link) {
                     k.peer.ack_offer = Some(b);
                     k.requests += want.len();
@@ -2448,7 +2493,10 @@ impl Router {
         }
         if let Some(k) = kept {
             self.persisted_own.insert(id, k);
+        } else {
+            self.unseen.insert(id);
         }
+        let kept = kept.filter(|k| k.place != OwnPlace::Shown);
         // written with a clock that was ahead: from now, as a relay's copy (`restore`), and it is
         // written again, so that the next start does not begin it anew
         let kept = kept.map(|k| OwnKept { given_ms: k.given_ms.min(now_ms), ..k });
@@ -3044,6 +3092,9 @@ impl Router {
         // F1: list the planned case-G bundles before they go
         let gs: Vec<[u8; 16]> = own.iter().chain(oth.iter()).filter(|x| x.2 == Case::G).map(|x| x.1).filter(|id| !self.links.get(&link).is_some_and(|k| k.announced.contains(id))).collect();
         for chunk in gs.chunks(hp_wire::consts::GATEWAY_IDS_MAX as usize) {
+            for id in chunk {
+                self.unseen.remove(id);
+            }
             if let Some(k) = self.links.get_mut(&link) {
                 k.announced.extend(chunk.iter().copied());
             }
@@ -3162,6 +3213,7 @@ impl Router {
             }
             let need_announce = self.stores.held.get(&id).is_some_and(|h| self.decide(&id, h, link, d_only) == Some(Case::G)) && !self.links.get(&link).is_some_and(|k| k.announced.contains(&id));
             if need_announce {
+                self.unseen.remove(&id);
                 if let Some(a) = half.take() {
                     sent += push_bundles(out, link, frame, a, None);
                 }
@@ -3215,6 +3267,7 @@ impl Router {
         let _ = now_ms;
         let h = self.stores.kept(id)?;
         let case = self.decide(id, h, link, d_only)?;
+        self.unseen.remove(id);
         if !matches!(case, Case::D | Case::Dm | Case::Dp) {
             self.first_given(id);
         }

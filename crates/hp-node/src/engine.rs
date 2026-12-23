@@ -1679,6 +1679,7 @@ impl Engine {
                     live.link_bind.insert(id, BindValues::of(&link_secret, dialed));
                     live.link_node.insert(id, peer);
                 }
+                live.rebuild_unseen(now);
                 let outs = live.router.step(RIn::LinkUp { link: id, frame: FrameSize::M, link_secret, uplink: false, metered }, now, &mut *self.plat.rng);
                 live.handle_router(outs, now, &mut *self.plat.rng);
                 // M4 §6.1: an anchor gives its holds for a client on that client's link only; the
@@ -3394,6 +3395,7 @@ fn own_bundles(store: &mut Store) -> Result<(Vec<RestoredRow>, Vec<OwnUnseen>), 
                 let place = match k.place {
                     0 => OwnPlace::Held,
                     1 => OwnPlace::Aside,
+                    3 => OwnPlace::Shown,
                     _ => OwnPlace::Dropped,
                 };
                 let kept = Some(OwnKept { given_ms: k.given_ms, copies: k.copies, handed_on: k.handed_on, place });
@@ -3796,6 +3798,7 @@ impl Live {
                         OwnPlace::Held => 0,
                         OwnPlace::Aside => 1,
                         OwnPlace::Dropped => 2,
+                        OwnPlace::Shown => 3,
                     },
                 })),
                 PersistChange::Own { kept: None, .. } => None,
@@ -3845,6 +3848,52 @@ impl Live {
     /// The tag to address a device (or its account, for chunks): `address_of`.
     fn address(&self, acc: &[u8; 32], dev: Option<[u8; 16]>, now: u64) -> Option<[u8; 8]> {
         address_of(&self.store, &self.account, &self.contacts, acc, dev, now)
+    }
+
+    /// M5a §5.3 (orch, issue #1, 7994988137): before a link comes up, each own bundle that nobody can
+    /// have seen and whose day is over is taken back, and its row is built again as any new one: with
+    /// the tags, the expiry and the postage of today. A mailbox lists a bundle's first tag on the
+    /// bundle's first four days, so one written long before its author met anybody came to no
+    /// mailbox. One that a frame has shown stays as it is, also after a stop and when the link ended
+    /// at once (`Router::unseen_own`): the same envelope under two bundles would link their tags.
+    ///
+    /// Not one addressed by a stored tag, whose tags have no day. A row of a shorter lifetime keeps
+    /// its own end.
+    fn rebuild_unseen(&mut self, now: u64) {
+        let today = outbound::epoch_of(now);
+        let mut rows: Vec<([u8; 16], i64, i64)> = Vec::new();
+        for id in self.router.unseen_own() {
+            let r: Option<(i64, i64, i64)> = self
+                .store
+                .conn()
+                .query_row("SELECT out_id, expiry_ms, created_ms FROM outbox WHERE bundle_id = ?1 AND bundle IS NOT NULL AND tag0 IS NULL AND to_account IS NOT NULL", [&id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .ok();
+            let Some((row, expiry, created)) = r else { continue };
+            let created = created.max(0) as u64;
+            if outbound::epoch_of(created) >= today {
+                continue;
+            }
+            // 0: the usual lifetime from `created_ms`
+            rows.push((id, row, if row_expiry(expiry, created).1 { 0 } else { expiry }));
+        }
+        if rows.is_empty() {
+            return;
+        }
+        let r = self.store.transaction(|tx, _| {
+            for (_, row, expiry) in &rows {
+                tx.execute("UPDATE outbox SET bundle = NULL, bundle_id = NULL, created_ms = ?1, expiry_ms = ?2 WHERE out_id = ?3", params![now as i64, expiry, row])?;
+            }
+            Ok(())
+        });
+        // not written: they go as they are
+        if let Err(e) = r {
+            return trace(format_args!("bundles not built again: {e:?}"));
+        }
+        for (id, ..) in &rows {
+            self.router.take_back(id);
+        }
+        self.dirty = true;
+        trace(format_args!("{} bundles that nobody has seen are built again", rows.len()));
     }
 
     /// M4 §15.15: sends `peer` this end's value of link `l` (once per contact and link; internet
@@ -13892,6 +13941,72 @@ mod given_tests {
         let r = &eng.live.as_ref().unwrap().router;
         assert!(!r.holds(&ids[0]) && r.keeps_for_recipient(&ids[0]));
         assert_eq!(meet(&mut eng, first + 73 * HOUR, 40), 0);
+        drop((eng, rt));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// M5a §5.3: what nobody has seen by the next day is built again before a link comes up, with
+    /// that day's tags, expiry and postage, in the same row; what a frame has shown stays as it is,
+    /// also over a restart. A row that is addressed by a stored tag, and today's, stay too.
+    #[test]
+    fn a_bundle_that_nobody_has_seen_is_built_again_the_next_day() {
+        let o = linked("late-build", 94);
+        let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
+        let mut rng = TestRng::seeded(9);
+        let ids = queue(&mut store_e, &[30, 30, 3]);
+        // the second row has a stored tag; the third a shorter lifetime than the usual
+        let end = (T0 + 60 * HOUR) as i64;
+        store_e.conn().execute("UPDATE outbox SET expiry_ms = ?1 WHERE bundle_id = ?2", params![end, &ids[2][..]]).unwrap();
+        store_e.conn().execute("UPDATE outbox SET tag0 = zeroblob(8) WHERE bundle_id = ?1", [&ids[1][..]]).unwrap();
+        hp_session::store::commit_rows(&mut store_e, &mut { dev_e }, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop(store_e);
+        type R = (Option<Vec<u8>>, i64, i64, Vec<u8>);
+        let rows = |eng: &Engine| -> Vec<R> {
+            let c = eng.live.as_ref().unwrap().store.conn();
+            let mut st = c.prepare("SELECT bundle_id, created_ms, expiry_ms, envelope FROM outbox ORDER BY out_id").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|x| x.unwrap()).collect()
+        };
+        let up = |eng: &mut Engine, id: u64, now: u64| eng.link(hp_link::LinkEvent::Up { id, peer: [9; 32], link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind: hp_link::LinkKind::Lan, dialed: true }, now);
+
+        // the same day: nothing is built again
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), T0 + 1);
+        let before = rows(&eng);
+        up(&mut eng, 5, T0 + 1);
+        assert_eq!(rows(&eng), before);
+        // the second day, on another link: neither end has sent a summary yet
+        let now = T0 + 2 * 24 * HOUR;
+        up(&mut eng, 6, now);
+        let after = rows(&eng);
+        assert_eq!((after[0].0.is_none(), after[1].0.is_none(), after[2].0.is_none()), (true, false, true), "to be built, and the tag's row stays");
+        assert_eq!((after[0].1, after[0].2), (now as i64, 0), "the usual lifetime, from today");
+        assert_eq!((after[2].1, after[2].2), (now as i64, end), "its own end stays");
+        assert!(after.iter().zip(&before).all(|(a, b)| a.3 == b.3), "the same envelopes");
+        let r = &eng.live.as_ref().unwrap().router;
+        assert!(!r.holds(&ids[0]) && r.holds(&ids[1]) && !r.holds(&ids[2]));
+        let Engine { plat, .. } = eng;
+        drop(rt);
+        for d in &dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        drop(plat);
+
+        // the same, but a stranger has been shown the first ones on the day they were made
+        let o = linked("late-shown", 95);
+        let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
+        let ids = queue(&mut store_e, &[30, 30]);
+        hp_session::store::commit_rows(&mut store_e, &mut { dev_e }, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop(store_e);
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), T0 + 1);
+        meet(&mut eng, T0 + 1, 40);
+        assert!(ids.iter().all(|id| kept(&mut eng, id).is_some()), "written");
+        let Engine { plat, .. } = eng;
+        drop(rt);
+        let (mut eng, rt) = start(&dirs[0], plat.vault, now);
+        let before = rows(&eng);
+        up(&mut eng, 6, now);
+        assert_eq!(rows(&eng), before, "as they are");
         drop((eng, rt));
         for d in dirs {
             let _ = std::fs::remove_dir_all(d);
