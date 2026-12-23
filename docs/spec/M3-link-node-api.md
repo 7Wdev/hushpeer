@@ -855,7 +855,7 @@ Clarifications made while building. None changes a byte layout.
      - with (d) and (e): 6.0, 6.2, 5.9, 5.0, 6.7, 5.0, 7.3, 6.1, 5.9 and 7.0 s; 26–40 duplicates refused per run, no token refusals.
 5. **The node answers the router for every delivered bundle:** `AckProduced` with or without an ack secret when the envelope was consumed, `DecryptFailed` otherwise.
 6. **Pacing and minting.**
-   - Bundle frames are paced per link to the receiver's token bucket (`TOKEN_BURST`, `TOKEN_RATE_M`); control frames are not.
+   - Bundle frames are paced per link to the receiver's token bucket (`TOKEN_BURST`, `TOKEN_RATE_M`); control frames are not. Since 2026-12-22 the router itself hands out no more bundles than that bucket has room for (M4 "Tried and reverted", `m5_pull_paced`), so a bundle waits where it survives its link.
    - Postage (22 bits) is minted in one blocking task per bundle, about 0.1–0.4 s each.
    - Loopback first contact: about 7.5 s, against 152 s before.
 7. **Link-preview fetcher (§5.9, Q1, Q2).**
