@@ -216,6 +216,7 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
     tx.execute("DELETE FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
     tx.execute("DELETE FROM prekey_waiting WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1 AND peer_device_id = ?2", params![&account_id[..], &device_id[..]])?;
+    tx.execute("DELETE FROM session_number WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
     // nothing more is sent to it: what is still queued goes too (for a stolen device, the messages
     // written just before the theft was known; Stand-in's review of step 5, finding 2)
     tx.execute("DELETE FROM outbox WHERE to_account = ?1 AND to_device = ?2", params![&account_id[..], &device_id[..]])?;
@@ -1294,6 +1295,7 @@ pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes
 fn drop_contact(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
     txn(store, |tx, _| {
         tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
+        tx.execute("DELETE FROM session_number WHERE account_id = ?1", [&account_id[..]])?;
         tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
         drop_waiting_prekeys(tx, &account_id[..])?;
         tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
@@ -1668,6 +1670,7 @@ pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) 
 pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
     tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&account_id[..], now_ms as i64, source])?;
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM session_number WHERE account_id = ?1", [&account_id[..]])?;
     tx.execute("DELETE FROM prekey WHERE account_id = ?1", [&account_id[..]])?;
     drop_waiting_prekeys(tx, &account_id[..])?;
     tx.execute("DELETE FROM request WHERE requester_id = ?1", [&account_id[..]])?;

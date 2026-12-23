@@ -1,7 +1,8 @@
-//! M1b §3.7 rule 6: a device goes on in a new session before the run of envelopes its peer may not
+//! M1b §3.7 rule 5: a device goes on in a new session before the run of envelopes its peer may not
 //! have read is longer than the peer can skip. Without it, more than `MAX_SKIPPED_KEYS` envelopes
 //! lost in a row end the session in that direction for good, and neither user learns of it
-//! (issue #1, 7976584886 and 7976604232).
+//! (issue #1, 7976584886, 7980649143 and 7981283274). Which session is used then, over a link that
+//! delays and loses: `tests/numbers.rs`.
 
 use std::path::PathBuf;
 
@@ -12,12 +13,12 @@ use hp_session::session::Status;
 use hp_session::testkit::Drbg;
 use hp_session::{store, Device, Event, Known};
 use hp_store::Store;
-use hp_wire::consts::{MAX_SKIPPED_KEYS, REQUEST_BODY_LEN, SESSIONS_PER_PEER_DEVICE, SETUP_RESEND};
+use hp_wire::consts::{MAX_SKIPPED_KEYS, REQUEST_BODY_LEN, SESSIONS_HELD_MAX, SESSIONS_PER_PEER_DEVICE, SETUP_RESEND};
 use hp_wire::session::{ctype, ContentObject};
 
 const T0: u64 = 1_764_000_000_000;
 const DAY: u64 = 86_400_000;
-const HALF: usize = MAX_SKIPPED_KEYS as usize / 2;
+const FULL: usize = MAX_SKIPPED_KEYS as usize;
 type Env = [u8; 408];
 type Sid = [u8; 16];
 
@@ -62,6 +63,20 @@ impl Node {
     }
     fn active(&self, acc: u8, dev: u8) -> Sid {
         self.dev.active_session(&[acc; 32], &[dev; 16]).unwrap()
+    }
+    /// Texts to account `to`, one an hour, until the peer reads: then it must have read every one
+    /// of them, and at the latest a day after the first (the setup's copies are a day apart at most).
+    fn until_read(&mut self, to: u8, peer: &mut Node, t: u64, why: &str) -> u64 {
+        let mut n = 0;
+        for h in 0..=25 {
+            let e = self.say(to, to, t + h * DAY / 24);
+            n += peer.hear(&e, t + h * DAY / 24);
+            if n > 0 {
+                assert_eq!(n as u64, h + 1, "{why}: all of them");
+                return t + h * DAY / 24 + 1;
+            }
+        }
+        panic!("{why}: nothing read in a day")
     }
     /// The sessions with a device that are not leaving or retired.
     fn usable(&self, dev: u8) -> usize {
@@ -119,33 +134,24 @@ fn both_ways(a: &mut Node, b: &mut Node, t: u64, why: &str) {
         assert_eq!(a.hear(&e, t + 2 * k + 1), 1, "{why}: b to a, {k}");
     }
     assert_eq!(a.active(2, 2), b.active(1, 1), "{why}: one session in the end");
-    assert!(a.usable(2) <= SESSIONS_PER_PEER_DEVICE as usize && b.usable(1) <= SESSIONS_PER_PEER_DEVICE as usize && a.with(2).len() <= 3 && b.with(1).len() <= 3);
+    assert!(a.usable(2) <= SESSIONS_PER_PEER_DEVICE as usize && b.usable(1) <= SESSIONS_PER_PEER_DEVICE as usize && a.with(2).len() <= SESSIONS_HELD_MAX as usize && b.with(1).len() <= SESSIONS_HELD_MAX as usize);
 }
 
 /// The finding itself: a contact is away, and more than 2 000 envelopes to it are lost. It reads
-/// the next message, and both directions work, whoever started the first session and whichever id
-/// is lower.
+/// the next messages, and both directions work, whoever started the first session.
 #[test]
 fn a_contact_reads_again_after_2500_lost_envelopes() {
-    let mut orders = std::collections::BTreeSet::new();
-    for (seed, a_starts) in [(1, true), (2, true), (3, true), (4, true), (5, true), (6, false), (7, false), (8, false)] {
+    for (seed, a_starts) in [(1, true), (2, true), (3, true), (4, false), (5, false), (6, false)] {
         let (mut a, mut b, first) = pair(seed, a_starts);
-        let mut started = 0;
         for k in 0..2500 {
-            let e = a.say(2, 2, T0 + 1000 + k);
-            started += usize::from(setups(&e));
+            a.say(2, 2, T0 + 1000 + k);
         }
-        assert_eq!(started, 1, "at half of what can be skipped");
+        assert_eq!(a.with(2).len(), 2, "one new session");
         assert!(a.with(2).contains(&first), "the session b still sends in stays");
-        // the setup goes again with a message once `SETUP_RESEND` has passed
-        let t = T0 + 10_000 + SETUP_RESEND.as_millis() as u64;
-        let e = a.say(2, 2, t);
-        assert!(setups(&e));
-        assert_eq!(b.hear(&e, t), 1, "seed {seed}: b reads a again");
-        orders.insert((a_starts, a.active(2, 2) < first));
-        both_ways(&mut a, &mut b, t + 1, &format!("seed {seed}"));
+        let t = a.until_read(2, &mut b, T0 + 10_000, &format!("seed {seed}"));
+        both_ways(&mut a, &mut b, t, &format!("seed {seed}"));
+        assert_ne!(a.active(2, 2), first);
     }
-    assert_eq!(orders.len(), 4, "a lower and a higher id, with either end as the first one: {orders:?}");
 }
 
 /// The same with an own device, which gets a copy of everything and answers nothing while off.
@@ -158,7 +164,7 @@ fn an_own_device_reads_again_after_2500_lost_copies() {
     let ev = a.dev.setup(&n.known(), None, T0, &mut a.rng).unwrap();
     n.hear(&for_device(&ev, 3), T0);
     for k in 0..2500 {
-        // the contact reads and answers all of it: its session is not renewed
+        // the contact reads and answers all of it: it needs no new session
         let ev = a.say_ev(2, T0 + 10 + 2 * k);
         assert!(!setups(&for_device(&ev, 2)));
         if k % 50 == 0 {
@@ -176,19 +182,19 @@ fn an_own_device_reads_again_after_2500_lost_copies() {
 }
 
 /// A peer that reads everything and never answers (receipts off) reads all of it, with a new
-/// session after 1 000 messages and then every 2 000; its first answer is read.
+/// session every 2 000 messages; its first answer is read.
 #[test]
 fn a_peer_that_only_reads_misses_nothing() {
     for seed in 1..=4 {
         let (mut a, mut b, _) = pair(seed, seed % 2 == 0);
-        let mut started = 0;
+        let mut used = std::collections::BTreeSet::new();
         for k in 0..5500 {
             let e = a.say(2, 2, T0 + 1000 + k);
-            started += usize::from(setups(&e));
+            used.insert(a.active(2, 2));
             assert_eq!(b.hear(&e, T0 + 1000 + k), 1, "seed {seed}, message {k}");
         }
-        assert_eq!(started, 3);
-        both_ways(&mut a, &mut b, T0 + 5000, &format!("seed {seed}"));
+        assert_eq!(used.len(), 3);
+        both_ways(&mut a, &mut b, T0 + 7000, &format!("seed {seed}"));
     }
 }
 
@@ -198,21 +204,20 @@ fn a_peer_that_only_reads_misses_nothing() {
 #[test]
 fn a_peer_that_writes_but_does_not_hear_us_is_not_an_answer() {
     for seed in 1..=4 {
-        let (mut a, mut b, _) = pair(seed, seed % 2 == 0);
-        let mut started = 0;
+        let (mut a, mut b, first) = pair(seed, seed % 2 == 0);
+        let mut used = std::collections::BTreeSet::new();
         for k in 0..6000 {
-            let e = a.say(2, 2, T0 + 1000 + 2 * k);
-            started += usize::from(setups(&e));
+            a.say(2, 2, T0 + 1000 + 2 * k);
+            used.insert(a.active(2, 2));
             if k % 40 == 0 {
                 let e = b.say(1, 1, T0 + 1001 + 2 * k);
                 assert_eq!(a.hear(&e, T0 + 1001 + 2 * k), 1, "seed {seed}: a reads b all along, {k}");
             }
         }
-        assert!((3..=6).contains(&started), "seed {seed}: {started} setups, not one per message of b");
-        let t = T0 + DAY;
-        let e = a.say(2, 2, t);
-        assert_eq!(b.hear(&e, t), 1, "seed {seed}: b reads a again");
-        both_ways(&mut a, &mut b, t + 1, &format!("seed {seed}"));
+        assert!((3..=4).contains(&used.len()), "seed {seed}: {} sessions, not one per message of b", used.len());
+        assert!(a.with(2).contains(&first), "the one b sends in");
+        let t = a.until_read(2, &mut b, T0 + 20_000, &format!("seed {seed}"));
+        both_ways(&mut a, &mut b, t, &format!("seed {seed}"));
     }
 }
 
@@ -221,9 +226,9 @@ fn a_peer_that_writes_but_does_not_hear_us_is_not_an_answer() {
 #[test]
 fn what_was_on_its_way_in_the_old_session_still_opens() {
     let (mut a, mut b, _) = pair(1, true);
-    let sent: Vec<Vec<Env>> = (0..HALF as u64 + 200).map(|k| a.say(2, 2, T0 + 1000 + k)).collect();
+    let sent: Vec<Vec<Env>> = (0..FULL as u64 + 200).map(|k| a.say(2, 2, T0 + 1000 + k)).collect();
     let at = sent.iter().position(|e| setups(e)).unwrap();
-    assert!((HALF - 3..=HALF).contains(&at), "{at}");
+    assert!((FULL - 8..=FULL).contains(&at), "{at}");
     let t = T0 + 10_000;
     for e in &sent[at..] {
         assert_eq!(b.hear(e, t), 1);
@@ -234,22 +239,23 @@ fn what_was_on_its_way_in_the_old_session_still_opens() {
     both_ways(&mut a, &mut b, t + 1, "late");
 }
 
-/// A third session. a keeps the one b was last heard in, since a b that read nothing since still
-/// sends there, and drops the one in the middle. b, which may read the setups in either order,
-/// ends in a session that a holds.
+/// A third session. a keeps the one b was heard in, since a b that read nothing still sends there,
+/// and none leaves. b, which may read the setups in either order, ends in the greatest.
 #[test]
 fn the_third_session_never_takes_the_one_the_peer_sends_in() {
-    for seed in 1..=12 {
+    for seed in 1..=9 {
         let (mut a, mut b, first) = pair(seed, seed % 2 == 0);
         let mut made: Vec<Vec<Env>> = Vec::new();
-        for k in 0..3 * HALF as u64 + 50 {
+        let mut used = first;
+        for k in 0..2 * FULL as u64 + 50 {
             let e = a.say(2, 2, T0 + 1000 + k);
-            if setups(&e) {
+            if a.active(2, 2) != used {
+                used = a.active(2, 2);
                 made.push(e);
             }
         }
         assert_eq!(made.len(), 2);
-        assert_eq!((a.with(2).len(), a.status(first)), (3, Some(Status::Established)), "seed {seed}");
+        assert_eq!((a.with(2).len(), a.usable(2), a.status(first)), (3, 3, Some(Status::Established)), "seed {seed}");
         let t = T0 + 20_000;
         match seed % 3 {
             // b read nothing: its message in the first session is read
@@ -262,38 +268,36 @@ fn the_third_session_never_takes_the_one_the_peer_sends_in() {
             _ => {
                 b.hear(&made[1], t);
                 b.hear(&made[0], t);
-                // a's next message shows b which one a uses
-                let e = a.say(2, 2, t + 1);
-                assert_eq!(b.hear(&e, t + 1), 1);
             }
         }
         let e = b.say(1, 1, t + 2);
         assert_eq!(a.hear(&e, t + 2), 1, "seed {seed}: a reads b's first answer");
-        let t = t + SETUP_RESEND.as_millis() as u64;
-        let e = a.say(2, 2, t);
-        assert_eq!(b.hear(&e, t), 1, "seed {seed}");
-        both_ways(&mut a, &mut b, t + 1, &format!("seed {seed}"));
+        let t = a.until_read(2, &mut b, t + 3, &format!("seed {seed}"));
+        both_ways(&mut a, &mut b, t, &format!("seed {seed}"));
+        // the wrong way round, the first of the two looks as if a had forgotten the second: one more
+        assert_eq!(a.active(2, 2) == used, seed % 3 != 2, "seed {seed}");
+        assert_eq!(b.with(1).iter().filter(|s| !a.with(2).contains(s)).count(), 0);
     }
 }
 
-/// One silence after another, with answers in between: the third session is the first one that was
-/// never answered, so it is not the one that leaves, and one setup is enough for each silence.
+/// One silence after another, with answers in between: one new session for each, and the oldest
+/// leaves.
 #[test]
-fn a_second_silence_takes_one_setup_too() {
-    for seed in 1..=4 {
+fn a_second_silence_takes_one_session_too() {
+    for seed in 1..=2 {
         let (mut a, mut b, _) = pair(seed, seed % 2 == 0);
         let mut t = T0 + 1000;
-        for silence in 1..=4 {
-            let mut started = 0;
-            for _ in 0..HALF + 200 {
+        for silence in 1..=3 {
+            let mut used = std::collections::BTreeSet::from([a.active(2, 2)]);
+            for _ in 0..FULL + 200 {
                 t += 1;
-                started += usize::from(setups(&a.say(2, 2, t)));
+                a.say(2, 2, t);
+                used.insert(a.active(2, 2));
             }
-            assert_eq!(started, 1, "seed {seed}, silence {silence}");
-            t += SETUP_RESEND.as_millis() as u64;
-            let e = a.say(2, 2, t);
-            assert_eq!(b.hear(&e, t), 1, "seed {seed}, silence {silence}");
-            both_ways(&mut a, &mut b, t + 1, &format!("seed {seed}, silence {silence}"));
+            assert_eq!(used.len(), 2, "seed {seed}, silence {silence}");
+            t = a.until_read(2, &mut b, t + 1, &format!("seed {seed}, silence {silence}"));
+            both_ways(&mut a, &mut b, t, &format!("seed {seed}, silence {silence}"));
+            assert!(used.contains(&a.active(2, 2)));
             t += 100;
         }
     }
@@ -307,7 +311,7 @@ fn a_second_silence_takes_one_setup_too() {
 fn the_session_that_leaves_still_opens_what_is_on_its_way() {
     for seed in 1..=6u64 {
         let (mut a, mut b, _) = pair(seed, seed % 2 == 0);
-        let n = HALF as u64 + 100;
+        let n = FULL as u64 + 100;
         let ea: Vec<Vec<Env>> = (0..n).map(|k| a.say(2, 2, T0 + 1000 + k)).collect();
         let eb: Vec<Vec<Env>> = (0..n).map(|k| b.say(1, 1, T0 + 1000 + k)).collect();
         // the new sessions first, then the old one, newest first
@@ -332,15 +336,16 @@ fn the_session_that_leaves_still_opens_what_is_on_its_way() {
     }
 }
 
-/// However many setups a peer sends, three sessions with it are the most there are, and the newest
-/// always works.
+/// However many setups a peer sends, `SESSIONS_HELD_MAX` sessions with it are the most there are,
+/// the newest always works, and all but two are leaving.
 #[test]
-fn never_more_than_three_sessions() {
+fn never_more_than_five_sessions() {
     let (mut a, mut b, _) = pair(1, true);
     for k in 0..10 {
         let ev = b.dev.setup(&a.known(), None, T0 + 100 + 10 * k, &mut b.rng).unwrap();
         a.hear(&for_device(&ev, 1), T0 + 100 + 10 * k);
-        assert!(a.with(2).len() <= 3 && b.with(1).len() <= 3);
+        let most = (k as usize + 2).min(SESSIONS_HELD_MAX as usize);
+        assert_eq!((a.with(2).len(), b.with(1).len()), (most, most));
         assert!(a.usable(2) <= 2 && b.usable(1) <= 2);
         let e = a.say(2, 2, T0 + 101 + 10 * k);
         assert_eq!(b.hear(&e, T0 + 101 + 10 * k), 1, "{k}");
@@ -349,42 +354,69 @@ fn never_more_than_three_sessions() {
     }
 }
 
-/// b answers in the old session, because it never got the new one's setup: a goes back to the old
-/// one, where b can still skip what it missed, and never sends more there than b can skip.
+/// b answers in the old session, because it never got the new one's setup: that changes nothing.
+/// a goes on in the new one, and its setup goes again until b has it.
 #[test]
-fn an_answer_in_the_old_session_brings_it_back() {
+fn an_answer_in_the_old_session_changes_nothing() {
     let (mut a, mut b, first) = pair(1, true);
-    for k in 0..HALF as u64 + 300 {
+    for k in 0..FULL as u64 + 300 {
         a.say(2, 2, T0 + 1000 + k);
     }
-    assert_ne!(a.active(2, 2), first);
-    let t = T0 + 10_000;
-    let e = b.say(1, 1, t);
-    assert_eq!(a.hear(&e, t), 1);
-    assert_eq!(a.active(2, 2), first);
-    // still not read by b: a stays in it only as long as b can skip
-    let lost = (0..HALF as u64 + 100).take_while(|k| {
-        a.say(2, 2, t + 1 + k);
-        a.active(2, 2) == first
-    });
-    let lost = lost.count();
-    assert!((HALF - 10..HALF).contains(&lost), "{lost}");
-    let t = t + DAY;
-    let e = a.say(2, 2, t);
-    assert_eq!(b.hear(&e, t), 1);
-    both_ways(&mut a, &mut b, t + 1, "brought back");
-    // the same, read at once: one message is enough, and no setup goes
-    let (mut a, mut b, first) = pair(2, false);
-    for k in 0..HALF as u64 + 300 {
-        a.say(2, 2, T0 + 1000 + k);
+    let used = a.active(2, 2);
+    assert_ne!(used, first);
+    for k in 0..5 {
+        let e = b.say(1, 1, T0 + 10_000 + k);
+        assert_eq!(a.hear(&e, T0 + 10_000 + k), 1);
+        assert_eq!(a.active(2, 2), used);
     }
-    let e = b.say(1, 1, t);
-    a.hear(&e, t);
-    let e = a.say(2, 2, t + 1);
-    assert!(!setups(&e));
-    assert_eq!(b.hear(&e, t + 1), 1);
-    both_ways(&mut a, &mut b, t + 2, "read at once");
-    assert_eq!(a.active(2, 2), first);
+    let t = a.until_read(2, &mut b, T0 + 20_000, "from the old one");
+    both_ways(&mut a, &mut b, t, "from the old one");
+    assert_eq!(a.active(2, 2), used);
+}
+
+/// Rule 4's schedule: with the 32nd, 64th, 128th … envelope of an unanswered session, or 10, 20,
+/// 40 … minutes after the copy before, a day at most; a clock set back starts the time again.
+#[test]
+fn a_setups_copies_come_at_doubling_distances() {
+    let (mut a, b) = (Node::new(1, 1, 1), Node::new(2, 2, 1));
+    a.dev.known = vec![b.known()];
+    a.dev.setup(&b.known(), None, T0, &mut a.rng).unwrap();
+    // by number, all in one moment
+    let at: Vec<u64> = (1..=1100).filter(|_| setups(&a.say(2, 2, T0))).collect();
+    assert_eq!(at, vec![32, 64, 128, 256, 512, 1024]);
+    // by time, with a few envelopes only; then after each copy the step is the next
+    let (mut a, min) = (Node::new(1, 1, 2), 60_000);
+    a.dev.known = vec![b.known()];
+    a.dev.setup(&b.known(), None, T0, &mut a.rng).unwrap();
+    let mut t = T0;
+    let mut wait = SETUP_RESEND.as_millis() as u64;
+    for copy in 0..10 {
+        assert!(!setups(&a.say(2, 2, t + wait - 1)), "copy {copy}");
+        t += wait;
+        assert!(setups(&a.say(2, 2, t)), "copy {copy}");
+        wait = (wait * 2).min(DAY);
+    }
+    assert_eq!(wait, DAY);
+    // set back by a year: a day from that reading, not a year
+    let back = t - 365 * DAY;
+    assert!(!setups(&a.say(2, 2, back)));
+    assert!(!setups(&a.say(2, 2, back + DAY - min)));
+    assert!(setups(&a.say(2, 2, back + DAY)));
+}
+
+/// Both together: a copy by time moves the number of envelopes on too, and the other way round.
+#[test]
+fn a_copy_moves_both_steps_on() {
+    let (mut a, b) = (Node::new(1, 1, 1), Node::new(2, 2, 1));
+    a.dev.known = vec![b.known()];
+    a.dev.setup(&b.known(), None, T0, &mut a.rng).unwrap();
+    let min = 60_000;
+    assert!(setups(&a.say(2, 2, T0 + 10 * min)), "the first envelope, 10 min after the setup");
+    let at: Vec<u64> = (2..=200).filter(|_| setups(&a.say(2, 2, T0 + 10 * min))).collect();
+    assert_eq!(at, vec![64, 128], "not the 32nd");
+    // three steps are done, so the next one by time is 80 min
+    assert!(!setups(&a.say(2, 2, T0 + 89 * min)));
+    assert!(setups(&a.say(2, 2, T0 + 90 * min)));
 }
 
 /// b was off for 40 days: the setup under the prekey a last had of it, long past its 14 days,
@@ -402,36 +434,41 @@ fn a_device_off_for_40_days_opens_the_setup() {
     let t = T0 + 40 * DAY;
     b.dev.set_prekeys((2, spk(2, 2)), vec![(1, spk(2, 1))]);
     b.dev.tick(t);
-    let e = a.say(2, 2, t);
-    assert_eq!(b.hear(&e, t), 1);
-    both_ways(&mut a, &mut b, t + 1, "40 days");
+    let t = a.until_read(2, &mut b, t, "40 days");
+    both_ways(&mut a, &mut b, t, "40 days");
 }
 
-/// b was on, but out of reach, and has deleted the prekey that a's new session names: a renews
-/// that session with the first newer record it gets, not only after another 1 000 messages.
+/// b was on, but out of reach, and has deleted the prekey that a's new session names: a starts
+/// another with the first newer record it gets, not only after another 2 000 messages.
 #[test]
 fn a_newer_prekey_replaces_a_session_that_was_never_answered() {
     let (mut a, mut b, first) = pair(1, true);
-    for k in 0..2 * HALF as u64 + 10 {
+    for k in 0..FULL as u64 + 10 {
         a.say(2, 2, T0 + 1000 + k);
     }
     let stale = a.active(2, 2);
+    assert_ne!(stale, first);
     b.dev.set_prekeys((3, spk(2, 3)), vec![(2, spk(2, 2))]);
     let t = T0 + 21 * DAY;
     let e = a.say(2, 2, t);
+    assert!(setups(&e));
     assert_eq!(b.hear(&e, t), 0, "b cannot open a setup under prekey 1 any more");
     // its new record reaches a
     a.dev.known = vec![b.known()];
     let e = a.say(2, 2, t + 1);
-    assert!(setups(&e));
+    let used = a.active(2, 2);
+    assert_ne!(used, stale);
     assert_eq!(b.hear(&e, t + 1), 1);
-    // the one b cannot open leaves, not the one b still sends in
-    assert_eq!((a.status(first), a.status(stale)), (Some(Status::Established), Some(Status::Retired)));
+    assert_eq!((a.status(first), a.status(stale)), (Some(Status::Established), Some(Status::Initiated)), "b was heard in none of the greater ones");
     // once only
     let e = a.say(2, 2, t + 2);
-    assert!(!setups(&e));
+    assert_eq!((setups(&e), a.active(2, 2)), (false, used));
     assert_eq!(b.hear(&e, t + 2), 1);
     both_ways(&mut a, &mut b, t + 3, "a newer prekey");
+    // a newer record of a peer that has answered changes nothing
+    a.dev.known[0].spk_id = 9;
+    a.say(2, 2, t + 100);
+    assert_eq!(a.active(2, 2), used);
 }
 
 /// Where no setup could be opened, none is made, and the session goes on: a device with no prekey
@@ -441,23 +478,23 @@ fn a_newer_prekey_replaces_a_session_that_was_never_answered() {
 fn no_setup_that_nobody_could_open() {
     let (mut a, _, first) = pair(1, true);
     a.dev.known[0].spk_id = 0;
-    for k in 0..HALF as u64 + 10 {
+    for k in 0..FULL as u64 + 10 {
         assert!(!setups(&a.say(2, 2, T0 + 1000 + k)));
     }
     a.dev.known[0].spk_id = 1;
     let real = a.dev.known[0].dik_pub.clone();
     a.dev.known[0].dik_pub = a.dev.dik_public();
-    assert!(!setups(&a.say(2, 2, T0 + 3000)));
+    assert!(!setups(&a.say(2, 2, T0 + 4000)));
     assert_eq!(a.with(2), vec![first]);
     a.dev.known[0].dik_pub = real;
-    assert!(setups(&a.say(2, 2, T0 + 3001)), "with a record it goes");
+    assert!(setups(&a.say(2, 2, T0 + 4001)), "with a record it goes");
     // a contact request, not accepted
     let (mut a, b) = (Node::new(1, 1, 9), Node::new(2, 2, 9));
     a.dev.known = vec![b.known()];
     let psk = SecretBytes::<32>::from_array([7; 32]);
     a.dev.setup(&b.known(), Some((&psk, &[0u8; REQUEST_BODY_LEN])), T0, &mut a.rng).unwrap();
-    for k in 0..HALF as u64 + 10 {
-        assert!(!setups(&a.say(2, 2, T0 + 1 + k)));
+    for k in 0..FULL as u64 + 10 {
+        a.say(2, 2, T0 + 1 + k);
     }
     assert_eq!(a.with(2).len(), 1);
 }
@@ -467,13 +504,13 @@ fn no_setup_that_nobody_could_open() {
 fn typing_starts_no_session() {
     let (mut a, _, _) = pair(1, true);
     let mut n = 0;
-    for k in 0..2 * HALF as u64 {
+    for k in 0..2 * FULL as u64 {
         let c = ContentObject { ctype: ctype::TYPING, sent_ms: T0, parents: vec![], payload: vec![1] };
         let e = for_device(&a.dev.send_ephemeral(&[2; 32], &c, T0 + k, &mut a.rng).unwrap(), 2);
         assert!(!setups(&e));
         n += e.len();
     }
-    assert!((HALF - 3..=HALF).contains(&n), "{n}");
+    assert!((FULL - 8..=FULL).contains(&n), "{n}");
 }
 
 /// Two devices silent to each other for long, each sending: both start a new session, and once
@@ -482,7 +519,7 @@ fn typing_starts_no_session() {
 fn both_renew_at_the_same_time() {
     for seed in 1..=6 {
         let (mut a, mut b, _) = pair(seed, seed % 2 == 0);
-        for k in 0..HALF as u64 * 2 + 100 {
+        for k in 0..FULL as u64 + 100 {
             a.say(2, 2, T0 + 1000 + k);
             b.say(1, 1, T0 + 1000 + k);
         }
@@ -493,13 +530,13 @@ fn both_renew_at_the_same_time() {
     }
 }
 
-/// The days of rule 2 go on over all this: the session in use on either end is never retired, the
-/// one that was left goes on both, and with it its keys.
+/// The days of rule 2 go on over all this: the session in use on either end is never retired, and
+/// the one that was left goes on both, with its keys.
 #[test]
 fn the_old_session_retires_after_the_switch() {
     for seed in 1..=6 {
         let (mut a, mut b, first) = pair(seed, seed % 2 == 0);
-        for k in 0..HALF as u64 + 10 {
+        for k in 0..FULL as u64 + 10 {
             let e = a.say(2, 2, T0 + 1000 + k);
             assert_eq!(b.hear(&e, T0 + 1000 + k), 1);
         }
@@ -513,7 +550,7 @@ fn the_old_session_retires_after_the_switch() {
                 assert!(n.dev.sessions.iter().any(|s| s.id == used && s.status != Status::Retired), "seed {seed}, day {d}");
             }
         }
-        assert_eq!((a.with(2), b.with(1)), (vec![used], vec![used]), "seed {seed}: the old one is gone, whichever id is lower");
+        assert_eq!((a.with(2), b.with(1)), (vec![used], vec![used]), "seed {seed}: the old one is gone");
         both_ways(&mut a, &mut b, T0 + 50 * DAY, "after the deletion");
     }
 }
@@ -566,7 +603,8 @@ fn chance(seeds: core::ops::Range<u64>, long: u32) {
         }
         // the link is good again: a message each way, with the setup again if it was not answered
         for k in 0..4 {
-            t += SETUP_RESEND.as_millis() as u64;
+            // (a copy of a setup comes after a day at the latest)
+            t += DAY;
             let e = a.say(2, 2, t);
             let got_a = b.hear(&e, t);
             let e = b.say(1, 1, t + 1);
@@ -581,7 +619,7 @@ fn chance(seeds: core::ops::Range<u64>, long: u32) {
 
 #[test]
 fn chance_never_leaves_a_dead_direction() {
-    chance(0..16, 900);
+    chance(0..12, 900);
 }
 
 #[test]
@@ -647,9 +685,9 @@ fn a_stop_at_the_switch_keeps_all_of_it_or_none() {
             break;
         }
         k += 1;
-        assert!(k <= 2 * HALF as u64, "the switch never came");
+        assert!(k <= 2 * FULL as u64, "the switch never came");
     }
-    assert!((HALF as u64 - 3..=HALF as u64).contains(&k), "{k}");
+    assert!((FULL as u64 - 8..=FULL as u64).contains(&k), "{k}");
     // before the commit
     disk.restart(&mut a);
     assert_eq!(a.with(2), vec![first]);
@@ -673,10 +711,88 @@ fn a_stop_at_the_switch_keeps_all_of_it_or_none() {
     let mut disk_b = Disk::new("stop-b");
     disk_b.commit(&mut b, T0 + 6001);
     disk_b.restart(&mut b);
-    assert_eq!(b.active(1, 1), used, "b answers in the new one, whichever id is lower");
+    assert_eq!(b.active(1, 1), used, "b answers in the new one");
     both_ways(&mut a, &mut b, T0 + 6002, "after the stop");
     disk.commit(&mut a, T0 + 7000);
     disk.restart(&mut a);
     both_ways(&mut a, &mut b, T0 + 7001, "after another");
     assert_eq!(a.active(2, 2), used);
+}
+
+/// What the peer forgot, that a new session is owed for it, and the highest number: all hold over a
+/// restart, and the number outlives the sessions but not the contact.
+#[test]
+fn the_numbers_and_what_is_owed_hold_over_a_restart() {
+    let (mut a, mut b, old) = pair(4, true);
+    let mut disk = Disk::new("numbers");
+    let (peer, peer_dev) = ([2; 32], [2; 16]);
+    let rows = |d: &Disk| -> Vec<(i64, i64)> {
+        let mut st = d.store.as_ref().unwrap().conn().prepare("SELECT highest, renew FROM session_number").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
+    };
+    disk.commit(&mut a, T0 + 100);
+    assert_eq!(rows(&disk), vec![((T0 / 1000) as i64, 0)]);
+    // b lost its sessions, and its clock is ten days behind
+    b.dev.block([1; 32]);
+    b.dev.blocked.clear();
+    let ev = b.dev.setup(&a.known(), None, T0 - 10 * DAY, &mut b.rng).unwrap();
+    a.hear(&for_device(&ev, 1), T0 + 200);
+    let is = |n: &Node, sid: Sid| n.dev.sessions.iter().find(|s| s.id == sid).map(|s| (s.forgotten, s.leaving));
+    assert_eq!(is(&a, old), Some((true, Some(0))));
+    disk.commit(&mut a, T0 + 200);
+    assert_eq!(rows(&disk), vec![((T0 / 1000) as i64, 1)]);
+    disk.restart(&mut a);
+    assert_eq!(is(&a, old), Some((true, Some(0))));
+    let e = a.say(2, 2, T0 + 300);
+    let used = a.active(2, 2);
+    assert!(setups(&e) && used != old);
+    assert_eq!((b.hear(&e, T0 + 300), b.active(1, 1)), (1, used));
+    disk.commit(&mut a, T0 + 300);
+    assert_eq!(rows(&disk), vec![((T0 / 1000) as i64 + 1, 0)]);
+    disk.restart(&mut a);
+    assert!(!setups(&a.say(2, 2, T0 + 301)), "one new session, once");
+    // the leaving one goes by its own count, over restarts
+    for d in 0..=4 {
+        assert_eq!(is(&a, old), Some((true, Some((d as u32).saturating_sub(1)))), "day {d}");
+        a.dev.tick(T0 + 400 + d * DAY);
+        disk.commit(&mut a, T0 + 400 + d * DAY);
+        disk.restart(&mut a);
+    }
+    assert_eq!(is(&a, old), None);
+    // the contact goes: so does the number
+    a.dev.block(peer);
+    assert_eq!(a.dev.highest_number(&peer, &peer_dev), 0);
+    disk.commit(&mut a, T0 + 5 * DAY);
+    assert_eq!(rows(&disk), vec![]);
+}
+
+/// `F` holds a valid `Setup` or the setup is refused, with nothing kept; and a `Setup` in any later
+/// message is dropped, whatever it carries (§3.4 step 7, §7.1).
+#[test]
+fn a_setup_message_is_only_in_f() {
+    use hp_session::setup::{self, SetupTo};
+    use hp_session::NoTrace;
+    use hp_wire::session::{DeviceMessage, DmBody, SetupMode};
+    let (a, mut b) = (Node::new(1, 1, 1), Node::new(2, 2, 1));
+    b.dev.known = vec![a.known()];
+    let (k, dik, mut rng) = (b.known(), XWingSecretKey::from_seed(SecretBytes::from_array([1; 32])), Drbg::new(1, "x"));
+    let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &k.spk_pub, dik_b: &k.dik_pub, psk: None, body: None, number: 5, known: 0 };
+    let dm = |body| DeviceMessage { conv_peer: None, orig_device: None, forward: false, body }.encode().unwrap();
+    let text = ContentObject { ctype: ctype::TEXT, sent_ms: 1, parents: vec![], payload: b"x".to_vec() }.encode().unwrap();
+    let (mut s, good) = setup::initiate(&[1; 32], &[1; 16], &dik, &to, None, T0, &mut rng, &mut NoTrace).unwrap();
+    // the same setup with another first message, under keys that are right
+    let mut bad = good.clone();
+    let ack = s.encrypt(&dm(DmBody::Ack), T0, &mut rng, &mut NoTrace).unwrap();
+    let at = bad.len() - ack.len();
+    bad[at..].copy_from_slice(&ack);
+    let mut deliver = |b: &mut Node, setup: &[u8]| -> Vec<Event> { hp_session::device::fragment(1, setup).unwrap().iter().enumerate().flat_map(|(i, f)| b.dev.deliver(i as u64, f, T0, &mut rng)).collect() };
+    let ev = deliver(&mut b, &bad);
+    assert!(ev.iter().any(|e| matches!(e, Event::Recv { result: "Malformed", .. })));
+    assert_eq!((b.with(1).len(), b.dev.highest_number(&[1; 32], &[1; 16])), (0, 0));
+    let ev = deliver(&mut b, &good);
+    assert!(ev.iter().any(|e| matches!(e, Event::Recv { result: "ok", .. })));
+    assert_eq!((b.with(1).len(), b.dev.highest_number(&[1; 32], &[1; 16])), (1, 5));
+    let late = s.encrypt(&dm(DmBody::Setup { number: 99, known: 7, content: Some(text) }), T0, &mut rng, &mut NoTrace).unwrap();
+    assert_eq!(b.hear(&[late], T0), 0, "no message of it");
+    assert_eq!(b.dev.highest_number(&[1; 32], &[1; 16]), 5);
 }

@@ -2931,6 +2931,7 @@ fn forget_account(dev: &mut Device, account: &[u8; 32]) {
     for d in devs {
         dev.forget_device(account, &d);
     }
+    dev.forget_numbers(account);
     // M5a §4.5 (B9): `link_contact_device` lost its rows with the contact's
     dev.link_devices.retain(|(a, _)| a != account);
 }
@@ -4590,7 +4591,8 @@ impl Live {
         let Ok(body) = body.encode(link.kind) else { return };
         let Ok(body_arr) = <[u8; hp_wire::consts::REQUEST_BODY_LEN]>::try_from(body.as_slice()) else { return };
         let (Ok(spk), Ok(dik_b)) = (hp_crypto::XwhPublicKey::from_bytes(&b.prekey_pub), XWingPublicKey::from_bytes(&b.dik_pub)) else { return };
-        let to = SetupTo { mode: SetupMode::Invite, peer_account: link.account_id, peer_device: b.device_id, spk_id: b.prekey_id, spk: &spk, dik_b: &dik_b, psk: Some(&sec.psk), body: Some(&body_arr) };
+        let Some((number, known)) = self.dev.next_number(&link.account_id, &b.device_id, now) else { return };
+        let to = SetupTo { mode: SetupMode::Invite, peer_account: link.account_id, peer_device: b.device_id, spk_id: b.prekey_id, spk: &spk, dik_b: &dik_b, psk: Some(&sec.psk), body: Some(&body_arr), number, known };
         let Ok(keys) = Account::load(&self.store) else { return };
         let Ok((sess, setup_bytes, setup_secret)) = setup::initiate_full(&self.account.account_id, &self.account.device.device_id, &keys.device.dik, &to, None, now, rng, &mut NoTrace) else { return };
         let w = if reusable { b.min_work } else { 0 };
@@ -5574,10 +5576,10 @@ mod own_delivery_tests {
         assert!(rows.iter().all(|r| r.to_account == Some(B)));
     }
 
-    /// M1b §3.7 rule 6: a message that goes in a new session after a long silence takes the setup
+    /// M1b §3.7 rule 5: a message that goes in a new session after a long silence takes the setup
     /// with it. The setup's fragments go to the device it is for, each with its own routing ack
     /// secret, and do not name the message: a relay carrying one, or its routing ack, is no copy of
-    /// the message on its way. Sent again later (rule 5) they do not name it either.
+    /// the message on its way. Sent again later (rule 4) they do not name it either.
     #[test]
     fn a_new_sessions_setup_goes_with_the_message_but_does_not_name_it() {
         let mut rng = TestRng::seeded(34);

@@ -292,8 +292,10 @@ pub const FRAGMENT_OBJECTS_MAX: u32 = 64;
 pub const FRAGMENT_DATA_LEN: usize = 393;
 /// Data bytes per content chunk (M1b §6.6).
 pub const CONTENT_CHUNK_DATA_LEN: usize = 370;
-/// Sessions kept per peer device (M1b §3.7).
+/// Sessions with a peer device that aren't leaving, normally (M1b §3.7 rule 3).
 pub const SESSIONS_PER_PEER_DEVICE: u32 = 2;
+/// Sessions with a peer device at the most, the leaving ones included (M1b §3.7 rule 3).
+pub const SESSIONS_HELD_MAX: u32 = 5;
 /// A session without a message for this long retires (M1b §3.7).
 pub const SESSION_RETIRE_AFTER: Duration = secs(7 * DAY);
 /// The first copy of an unanswered session's setup goes after this long; the time doubles with each

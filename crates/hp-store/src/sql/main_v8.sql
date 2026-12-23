@@ -162,7 +162,12 @@ ALTER TABLE session ADD COLUMN quiet_days INTEGER CHECK (quiet_days IS NULL OR q
 CREATE TABLE session_day (           -- the tick that last counted a day on quiet_days, as forward_day
   id INTEGER PRIMARY KEY CHECK (id = 1), last_ms INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
--- M1b §3.7 rule 6 (orch, issue #1, 7976604232): 1 for a session that took the place of another one
--- with the same peer device, started here or by the peer. The next envelope then goes in the one
--- the peer was heard in last, not in the one with the lower id (rule 4).
-ALTER TABLE session ADD COLUMN renewal INTEGER NOT NULL DEFAULT 0 CHECK (renewal IN (0, 1));
+-- M1b §3.7 rules 1 and 7 (orch, issue #1, 7980649143 and 7981283274), per peer device: the highest
+-- number of any session with it, and whether the next envelope there goes in a new session, since
+-- the peer has forgotten one. Outlives the sessions; goes with the contact, on a block and when the
+-- device is revoked. row_key = account_id ‖ device_id.
+CREATE TABLE session_number (
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32),
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  highest INTEGER NOT NULL CHECK (highest >= 0), renew INTEGER NOT NULL DEFAULT 0 CHECK (renew IN (0, 1)),
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));

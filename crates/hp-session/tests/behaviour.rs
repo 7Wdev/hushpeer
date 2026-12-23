@@ -30,7 +30,7 @@ fn text(t: u64) -> ContentObject {
 }
 
 #[test]
-fn simultaneous_start_converges_on_the_lower_session_id() {
+fn simultaneous_start_converges_on_the_greater_session_id() {
     let mut a = dev(1, 0xA);
     let mut b = dev(2, 0xB);
     a.known = vec![known(&b)];
@@ -45,8 +45,10 @@ fn simultaneous_start_converges_on_the_lower_session_id() {
         a.deliver(100 + i as u64, f, 1, &mut ra);
     }
     assert_eq!(a.sessions.len(), 2);
-    let lower = a.sessions.iter().map(|s| s.id).min().unwrap();
-    // both keep replying; both must settle on the lower id and every message is delivered once
+    // both started in the same second, so the numbers are equal and the id decides (M1b §3.7 rule 1)
+    assert_eq!(a.sessions[0].number, a.sessions[1].number);
+    let greater = a.sessions.iter().map(|s| s.id).max().unwrap();
+    // both keep replying; both settle on the greater id and every message is delivered once
     let mut t = 10;
     for _ in 0..30 {
         t += 1;
@@ -58,8 +60,8 @@ fn simultaneous_start_converges_on_the_lower_session_id() {
             a.deliver(t, &e, t, &mut ra);
         }
     }
-    assert_eq!(a.active_session(&[0xB; 32], &[2; 16]), Some(lower));
-    assert_eq!(b.active_session(&[0xA; 32], &[1; 16]), Some(lower));
+    assert_eq!(a.active_session(&[0xB; 32], &[2; 16]), Some(greater));
+    assert_eq!(b.active_session(&[0xA; 32], &[1; 16]), Some(greater));
     assert_eq!(a.graphs[&[0xB; 32]].order(), b.graphs[&[0xA; 32]].order());
     assert_eq!(a.graphs[&[0xB; 32]].nodes.len(), 60);
 }

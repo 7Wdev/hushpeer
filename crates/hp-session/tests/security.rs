@@ -43,7 +43,7 @@ fn pair(seed: u64) -> (Session, Session, Drbg, Drbg) {
     let mut rb = Drbg::new(seed, "B");
     let a_dik = XWingSecretKey::from_seed(SecretBytes::from_array([1; 32]));
     let bob = Bob { dik: XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), spk: XwhSecretKey::from_seed(SecretBytes::from_array([3; 32])), a_dik: a_dik.public_key() };
-    let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &bob.spk.public_key(), dik_b: &bob.dik.public_key(), psk: None, body: None };
+    let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &bob.spk.public_key(), dik_b: &bob.dik.public_key(), psk: None, body: None, number: 1, known: 0 };
     let (a, bytes) = setup::initiate(&[1; 32], &[1; 16], &a_dik, &to, None, 0, &mut ra, &mut NoTrace).unwrap();
     let b = setup::respond(&bytes, &bob, None, 0, &mut rb, &mut NoTrace).unwrap().session;
     (a, b, ra, rb)

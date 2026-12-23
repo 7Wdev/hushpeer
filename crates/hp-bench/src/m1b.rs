@@ -76,7 +76,7 @@ pub fn run(base: &Path) {
     let bob = Bob { dik: XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), spk: XwhSecretKey::from_seed(SecretBytes::from_array([3; 32])), a_dik: a_dik.public_key() };
     let spk_pub = bob.spk.public_key();
     let dik_pub = bob.dik.public_key();
-    let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &spk_pub, dik_b: &dik_pub, psk: None, body: None };
+    let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &spk_pub, dik_b: &dik_pub, psk: None, body: None, number: 1, known: 0 };
 
     // ---- setup, both sides
     let mut last_setup = Vec::new();

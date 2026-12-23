@@ -78,17 +78,15 @@ fn h16(b: &[u8]) -> [u8; 16] {
 }
 
 /// The session row's fields that change with the session.
-type SessionRow = ([u8; 16], [u8; 16], [u8; 32], [u8; 16], i64, Vec<u8>, u64, Option<u32>, bool);
+type SessionRow = ([u8; 16], [u8; 16], [u8; 32], [u8; 16], i64, Vec<u8>, u64, Option<u32>);
 
-/// The fingerprint of a session's row: its state, the days counted on it and whether it took the
-/// place of another one (M1b §3.7 rules 2 and 6).
-fn session_mark(enc: &[u8], quiet: Option<u32>, renewal: bool) -> [u8; 32] {
-    let mut b = zeroize::Zeroizing::new(Vec::with_capacity(enc.len() + 5));
+/// The fingerprint of a session's row: its state and the days counted on it (M1b §3.7 rule 2).
+fn session_mark(enc: &[u8], quiet: Option<u32>) -> [u8; 32] {
+    let mut b = zeroize::Zeroizing::new(Vec::with_capacity(enc.len() + 4));
     b.extend_from_slice(enc);
     if let Some(d) = quiet {
         b.extend_from_slice(&d.to_be_bytes());
     }
-    b.push(u8::from(renewal));
     hash(&b)
 }
 /// A pending pointer row: content id, sealed pointer, length, count, conversation, sender account, sender device.
@@ -128,12 +126,11 @@ pub fn commit_rows(
     for s in &dev.sessions {
         let enc = zeroize::Zeroizing::new(crate::state::encode(s));
         let quiet = dev.quiet.get(&s.id).copied();
-        let renewal = dev.renewals.contains(&s.id);
-        let h = session_mark(&enc, quiet, renewal);
+        let h = session_mark(&enc, quiet);
         sess_now.insert(s.id, h);
         if dev.committed.sessions.get(&s.id) != Some(&h) {
             let sealed = sealer.seal(rng, "session", "state_sealed", &s.id, &enc)?;
-            sess_put.push((s.id, s.setup_id, s.peer_account, s.peer_device, s.status as i64, sealed, s.last_recv_ms, quiet, renewal));
+            sess_put.push((s.id, s.setup_id, s.peer_account, s.peer_device, s.status as i64, sealed, s.last_recv_ms, quiet));
         }
     }
     let sess_del: Vec<[u8; 16]> = dev.committed.sessions.keys().filter(|k| !sess_now.contains_key(*k)).copied().collect();
@@ -166,19 +163,29 @@ pub fn commit_rows(
     let hold_now: std::collections::BTreeSet<[u8; 16]> = dev.held_setups.iter().map(|h| h.setup_id).collect();
     let committed = &dev.committed;
     let quiet_day = dev.quiet_day_ms;
+    let numbers = &dev.numbers;
     let (fragments, chunks, pointers, seen_setup) = (&dev.fragments, &dev.chunks, &dev.pointers, &dev.seen_setup);
     store.transaction(|tx, _| {
         tx.execute("INSERT OR REPLACE INTO engine_state (id, blob_sealed, saved_ms) VALUES (1, ?1, ?2)", params![sealed_rest, now_ms as i64])?;
-        for (id, setup, pa, pd, st, sealed, lr, quiet, renewal) in &sess_put {
+        for (id, setup, pa, pd, st, sealed, lr, quiet) in &sess_put {
             tx.execute(
-                "INSERT OR REPLACE INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, last_recv_ms, updated_ms, quiet_days, renewal) VALUES (?1, ?2, ?3, ?4, ?5, 2, ?6, ?7, ?8, ?9, ?10)",
-                params![&id[..], &setup[..], &pa[..], &pd[..], st, sealed, *lr as i64, now_ms as i64, quiet.map(i64::from), renewal],
+                "INSERT OR REPLACE INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, last_recv_ms, updated_ms, quiet_days) VALUES (?1, ?2, ?3, ?4, ?5, 3, ?6, ?7, ?8, ?9)",
+                params![&id[..], &setup[..], &pa[..], &pd[..], st, sealed, *lr as i64, now_ms as i64, quiet.map(i64::from)],
             )?;
         }
         if let Some(day) = quiet_day
             && committed.quiet_day_ms != quiet_day
         {
             tx.execute("INSERT OR REPLACE INTO session_day (id, last_ms) VALUES (1, ?1)", [day as i64])?;
+        }
+        // M1b §3.7 rules 1 and 7
+        for ((acc, d), n) in numbers {
+            if committed.numbers.get(&(*acc, *d)) != Some(n) {
+                tx.execute("INSERT OR REPLACE INTO session_number (account_id, device_id, highest, renew) VALUES (?1, ?2, ?3, ?4)", params![&acc[..], &d[..], n.highest as i64, n.renew])?;
+            }
+        }
+        for (acc, d) in committed.numbers.keys().filter(|k| !numbers.contains_key(*k)) {
+            tx.execute("DELETE FROM session_number WHERE account_id = ?1 AND device_id = ?2", params![&acc[..], &d[..]])?;
         }
         for id in &sess_del {
             tx.execute("DELETE FROM session WHERE session_id = ?1", params![&id[..]])?;
@@ -293,6 +300,7 @@ pub fn commit_rows(
     stats.items_written = ptr_put.len();
     dev.committed.sessions = sess_now;
     dev.committed.quiet_day_ms = quiet_day;
+    dev.committed.numbers = dev.numbers.clone();
     dev.committed.held = held_now.keys().copied().collect();
     dev.committed.fragments = frag_now;
     dev.committed.chunks = chunk_now;
@@ -339,20 +347,17 @@ pub fn release(store: &mut Store) -> Result<Vec<[u8; ENVELOPE_LEN]>, StoreError>
 fn load_rows(store: &Store, d: &mut Device) -> Result<(), StoreError> {
     let sealer = store.sealer();
     {
-        let mut st = store.conn().prepare("SELECT session_id, state_sealed, quiet_days, renewal FROM session ORDER BY session_id")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, bool>(3)?)))?;
+        let mut st = store.conn().prepare("SELECT session_id, state_sealed, quiet_days FROM session ORDER BY session_id")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Option<i64>>(2)?)))?;
         for row in rows {
-            let (id, sealed, quiet, renewal) = row?;
+            let (id, sealed, quiet) = row?;
             let id: [u8; 16] = arr(&id, "session_id")?;
             let quiet = quiet.map(u32::try_from).transpose().map_err(|_| StoreError::Corrupt("session quiet_days"))?;
             let enc = sealer.open("session", "state_sealed", &id, &sealed)?;
             let s = crate::state::decode(enc.expose_secret()).map_err(|_| StoreError::Corrupt("session state"))?;
-            d.committed.sessions.insert(id, session_mark(enc.expose_secret(), quiet, renewal));
+            d.committed.sessions.insert(id, session_mark(enc.expose_secret(), quiet));
             if let Some(q) = quiet {
                 d.quiet.insert(id, q);
-            }
-            if renewal {
-                d.renewals.insert(id);
             }
             d.sessions.push(s);
         }
@@ -363,6 +368,20 @@ fn load_rows(store: &Store, d: &mut Device) -> Result<(), StoreError> {
             Err(e) => return Err(e.into()),
         };
         d.committed.quiet_day_ms = d.quiet_day_ms;
+        // M1b §3.7 rules 1 and 7
+        let mut st = store.conn().prepare("SELECT account_id, device_id, highest, renew FROM session_number")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?)))?;
+        for row in rows {
+            let (acc, dev, highest, renew) = row?;
+            let highest = u64::try_from(highest).map_err(|_| StoreError::Corrupt("session_number highest"))?;
+            d.numbers.insert((arr(&acc, "session_number account")?, arr(&dev, "session_number device")?), crate::device::Numbers { highest, renew });
+        }
+        d.committed.numbers = d.numbers.clone();
+        // a session that `hp-identity` stored with an accepted request brought its number with it
+        for s in &d.sessions {
+            let n = d.numbers.entry((s.peer_account, s.peer_device)).or_default();
+            n.highest = n.highest.max(s.number);
+        }
     }
     {
         let mut st = store.conn().prepare("SELECT hash, envelope, arrived_ms, tag FROM held_envelope ORDER BY arrived_ms, rowid")?;
