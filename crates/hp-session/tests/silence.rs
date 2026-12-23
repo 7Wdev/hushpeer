@@ -276,6 +276,29 @@ fn the_third_session_never_takes_the_one_the_peer_sends_in() {
     }
 }
 
+/// One silence after another, with answers in between: the third session is the first one that was
+/// never answered, so it is not the one that leaves, and one setup is enough for each silence.
+#[test]
+fn a_second_silence_takes_one_setup_too() {
+    for seed in 1..=4 {
+        let (mut a, mut b, _) = pair(seed, seed % 2 == 0);
+        let mut t = T0 + 1000;
+        for silence in 1..=4 {
+            let mut started = 0;
+            for _ in 0..HALF + 200 {
+                t += 1;
+                started += usize::from(setups(&a.say(2, 2, t)));
+            }
+            assert_eq!(started, 1, "seed {seed}, silence {silence}");
+            t += SETUP_RESEND.as_millis() as u64;
+            let e = a.say(2, 2, t);
+            assert_eq!(b.hear(&e, t), 1, "seed {seed}, silence {silence}");
+            both_ways(&mut a, &mut b, t + 1, &format!("seed {seed}, silence {silence}"));
+            t += 100;
+        }
+    }
+}
+
 /// Both wrote for long and both renewed: a third session at each end, while messages of the old one
 /// are still on their way. The one that leaves takes nothing with it: every message opens, in
 /// whatever order the old and the new ones come. It is deleted after `BUNDLE_MAX_LIFETIME`, in days
