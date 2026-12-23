@@ -96,6 +96,10 @@ const EARLY_STREAMS_PER_LINK: usize = 4;
 /// Interval of the target's punch datagrams during `PUNCH_WINDOW`.
 const PUNCH_EVERY: Duration = Duration::from_millis(200);
 
+/// A client registers again at an anchor that refused some of its tags after this long, then after
+/// twice the time before, at most `REGISTER_AGAIN_MAX_MS` (not HLD §17 constants).
+const REGISTER_AGAIN_MS: u64 = 5_000;
+const REGISTER_AGAIN_MAX_MS: u64 = 600_000;
 /// `invite_knock` announcements are renewed this often (DHT peers keep them about 30 min).
 const INVITE_REANNOUNCE: Duration = Duration::from_secs(5 * 60);
 /// §15.31 (e): a contact device that answered a dial with another node key (it restarted) is
@@ -704,7 +708,7 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: std::collections::HashSet::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() };
+    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: std::collections::HashSet::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -742,6 +746,9 @@ struct Actor<D: DhtApi> {
     relay_announced_ms: u64,
     netlinks: HashMap<LinkId, NetLink>,
     anchors: Vec<AnchorLink>,
+    /// Anchors that refused some of the tags: when they are asked again (0: asked, no answer yet)
+    /// and the wait after that.
+    register_again: BTreeMap<LinkId, (u64, u64)>,
     /// Dialed relay candidates awaiting their hello: link `node_key` → (address, deadline).
     anchor_pending: HashMap<NodeId, (SocketAddrV4, u64)>,
     anchor_search_ms: u64,
@@ -1656,6 +1663,14 @@ impl<D: DhtApi> Actor<D> {
             }
             NetMsg::Registered(items) => {
                 let ok = items.iter().filter(|i| i.status == RegStatus::Ok).count();
+                // a device that comes back within its old link's idle timeout finds its tags taken
+                // by the node key it had before; they are free once the anchor sees that link gone
+                let (due, wait) = self.register_again.get(&link).copied().unwrap_or((0, REGISTER_AGAIN_MS));
+                if due == 0 && ok < items.len() && self.anchors.iter().any(|a| a.link == link) {
+                    self.register_again.insert(link, (now_ms() + wait, (wait * 2).min(REGISTER_AGAIN_MAX_MS)));
+                } else if due == 0 {
+                    self.register_again.remove(&link);
+                }
                 let _ = self.events.send(NetEvent::Registered { ok, refused: items.len() - ok });
                 return;
             }
@@ -2089,6 +2104,18 @@ impl<D: DhtApi> Actor<D> {
     /// (every `RELAY_ANNOUNCE` and after a registration); drops expired holds.
     /// Client: collects from holders (`IH_held` of its tags) every `COLLECT_EVERY`.
     fn tick_tags(&mut self, now: u64) {
+        // client: once more at an anchor that refused some of its tags
+        let anchors: Vec<LinkId> = self.anchors.iter().map(|a| a.link).collect();
+        self.register_again.retain(|l, _| anchors.contains(l));
+        for l in anchors {
+            if let Some((due, _)) = self.register_again.get_mut(&l)
+                && *due != 0
+                && *due <= now
+            {
+                *due = 0;
+                self.register(l);
+            }
+        }
         // inviter: the single-use bundles' DHT items, republished while online (§6.2)
         if !self.invite_dht.is_empty() && (self.invite_dht_ms == 0 || now >= self.invite_dht_ms + PRESENCE_REPUBLISH.as_millis() as u64) {
             self.invite_dht_ms = now;
