@@ -66,6 +66,10 @@ CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contact
   id INTEGER PRIMARY KEY CHECK (id = 1),   -- set in the rotation's transaction, cleared in the commit
   spk_id INTEGER,                          -- that writes the outbox rows; while set, the upkeep sends again
   aks_version INTEGER,
+  -- step 6d, in place: what the own set of that version still owes (NULL: nothing), made in the
+  -- rotation's transaction too: its AksUpdate op, the MailboxChoice ops of its new mailbox keys,
+  -- and the MailboxAsks with them (cleared in the commit that writes their outbox rows)
+  aks_op INTEGER, mailbox_ops INTEGER, mailbox_asks INTEGER,
   ver INTEGER NOT NULL DEFAULT 1);
 -- Step 6a (orch's ruling 1, 2026-12-16): sets rank by (manifest_version, aks_version). A contact's
 -- set that names a newer manifest than the contact holds waits for it, kept with the device that

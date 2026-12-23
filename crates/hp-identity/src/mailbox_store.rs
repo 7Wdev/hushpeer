@@ -18,7 +18,8 @@
 //! **Decisions the spec left open** (recorded in M5a §5.2 and §5.4):
 //! - A duty's `accepted_ms` is the `sent_ms` of the ask it accepted, never later than the
 //!   mailbox's clock. An ask from an owner already served replaces the key and the slot only if
-//!   its `sent_ms` (so bounded) is not older, so a late copy of an older ask changes nothing.
+//!   its `sent_ms` (so bounded) is not older, so a late copy of an older ask changes nothing. A
+//!   release ends the duty only if its `sent_ms` (so bounded) is later than `accepted_ms`.
 //! - The mailbox storage is at its cap when the bytes of every owner bucket reach
 //!   [`total_cap`]: the platform's cap, and never more than 10 % of the free disk the platform
 //!   reports (read every `MAILBOX_FREE_DISK_EVERY` by the caller).
@@ -263,10 +264,15 @@ pub fn on_ask(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc
 
 /// A `MailboxRelease` from `owner` (§5.4): the duty for that slot stops taking new bundles and
 /// keeps what it holds until expiry. A release naming another slot changes nothing (the owner
-/// asked this account again for a new slot since). Returns whether the duty was released.
-pub fn on_release(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, rel: &MailboxRelease, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
+/// asked this account again for a new slot since), and so does one not sent after the ask held
+/// (`sent_ms`, never later than `now_ms`, against `accepted_ms`): bundles do not arrive in order.
+/// One of the same ms as the ask loses to it: a duty kept for nothing ends when the owner is idle,
+/// one ended by mistake loses the owner's bundles, and the owner still counts on it. Returns whether
+/// the duty was released.
+#[allow(clippy::too_many_arguments)]
+pub fn on_release(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, rel: &MailboxRelease, sent_ms: u64, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
     let Some(mut d) = duty_row(store.conn(), store.sealer(), owner)? else { return Ok(false) };
-    if d.state != SERVING || d.slot != rel.slot {
+    if d.state != SERVING || d.slot != rel.slot || sent_ms.min(now_ms) <= d.accepted_ms {
         return Ok(false);
     }
     d.state = RELEASED;
