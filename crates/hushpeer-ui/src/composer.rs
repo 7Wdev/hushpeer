@@ -2180,8 +2180,15 @@ fn render_normal_floating_toolbar(
     let chip_len = upright_chip_length(chip_label, window);
     // The pill's padding and border, a little air under its rounded top, the chip, the gap and
     // the emoji button.
-    let upright_h = 8.0 + 2.0 + 6.0 + chip_len + UPRIGHT_CHIP_GAP + EMOJI_BUTTON;
-    let target_h = pill_h.max(tools_h).max(if has_style && rows > 1 { upright_h } else { 0.0 });
+    // Between the two, while there is a direction to choose, its button.
+    let has_direction = app.composer_state.read(cx).direction_choice().is_some();
+    let upright_h = 8.0
+        + 2.0
+        + 6.0
+        + if has_style { chip_len + UPRIGHT_CHIP_GAP } else { 0.0 }
+        + if has_direction { DIRECTION_BUTTON + UPRIGHT_CHIP_GAP } else { 0.0 }
+        + EMOJI_BUTTON;
+    let target_h = pill_h.max(tools_h).max(if rows > 1 { upright_h } else { 0.0 });
 
     let tool_motion = Transition::new(TOOL_SPRING.duration()).ease(TOOL_SPRING.ease());
     let pill_w = transition("composer-pill-w", pill_target_w(cols), tool_motion.clone(), window, cx);
@@ -2275,6 +2282,31 @@ fn render_normal_floating_toolbar(
         cx,
     );
     let inline_t = (1.0 - float_t).clamp(0.0, 1.0);
+    let direction_t = transition(
+        "composer-direction-in",
+        if has_direction { 1.0f32 } else { 0.0 },
+        Transition::new(BAR_SPRING.duration()).ease(BAR_SPRING.ease()),
+        window,
+        cx,
+    )
+    .max(0.0);
+    // Beside the emoji button in one row, above it once the tools fold; it moves from one place
+    // to the other as the style chip does.
+    let direction_at = |id: &'static str, t: f32, upright: bool, cx: &App| {
+        let extent = px((DIRECTION_BUTTON + if upright { UPRIGHT_CHIP_GAP } else { 0.0 }) * t);
+        div()
+            .flex()
+            .flex_shrink_0()
+            .justify_center()
+            .overflow_hidden()
+            .opacity(t.min(1.0))
+            .map(|d| if upright { d.h(extent).items_start() } else { d.w(extent).items_center() })
+            .children(crate::smart_input::direction_button(id, &app.composer_state, cx))
+    };
+    let inline_direction = (direction_t * inline_t > 0.001)
+        .then(|| direction_at("composer-direction", direction_t * inline_t, false, cx));
+    let upright_direction = (direction_t * float_t > 0.001)
+        .then(|| direction_at("composer-direction-upright", direction_t * float_t, true, cx));
     // Clicking the active style chip clears forced styling (returning to default Auto/unstyled
     // so the chip disappears); the sparkle toolbar button remains dedicated to cycling styles.
     fn clear_style(cx: &mut Context<HushpeerApp>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
@@ -2400,6 +2432,7 @@ fn render_normal_floating_toolbar(
                 .justify_end()
                 .items_center()
                 .when(has_style && float_t > 0.001, |d| d.child(upright_chip))
+                .children(upright_direction)
                 .child(
                     div()
                         .flex()
@@ -2416,6 +2449,7 @@ fn render_normal_floating_toolbar(
                                     .child(inline_chip),
                             )
                         })
+                        .children(inline_direction)
                         .child(emoji_btn),
                 ),
         );
@@ -2469,13 +2503,15 @@ fn render_normal_floating_toolbar(
         .into_any_element()
 }
 
-/// The style chip's text size, the upright chip's width, its gap to the emoji button, its
-/// padding at each end of the label, and the emoji button's size.
+/// The style chip's text size, the upright chip's width, the gap below what stands above the
+/// emoji button, the chip's padding at each end of its label, and the emoji button's size.
 const CHIP_TEXT: f32 = 11.0;
 const UPRIGHT_CHIP_W: f32 = 22.0;
 const UPRIGHT_CHIP_GAP: f32 = 4.0;
 const UPRIGHT_CHIP_PAD: f32 = 10.0;
 const EMOJI_BUTTON: f32 = 40.0;
+/// The button for the writing direction (`smart_input::direction_button`).
+const DIRECTION_BUTTON: f32 = 32.0;
 
 /// The upright chip's length: its label's width in the chip's bold text, plus padding.
 fn upright_chip_length(label: &'static str, window: &mut Window) -> f32 {

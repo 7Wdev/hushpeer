@@ -2251,7 +2251,7 @@ impl ChatStore {
             name.trim()
         };
         let clean_handle = if handle.trim().is_empty() {
-            format!("@{}", clean_name.to_lowercase().replace(' ', "_"))
+            format!("@{}", clean_name.trim_start_matches(['\u{200E}', '\u{200F}', '\u{061C}']).to_lowercase().replace(' ', "_"))
         } else {
             handle.trim().to_string()
         };
