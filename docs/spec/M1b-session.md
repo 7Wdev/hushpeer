@@ -61,7 +61,7 @@ All 20 transcripts are byte-identical between the two implementations (2026-11-2
 | Q2 | `n` visible in the envelope | Replaced by C1: the pieces travel in the encrypted body, and `n` is inside the encrypted header. Every ratchet envelope has the same layout (§6.2). |
 | Q3 | Envelope type in clear | Accepted for M1; listed in HLD §14 (the relay sees the envelope type, and for content chunks the object size to 370 B). M2 revisits it. |
 | Q4 | First-stage key | Approved: X-Wing secrets and `invite_psk` only; both DH outputs enter only the setup KDF. |
-| Q5 | Simultaneous start | Approved with C5: the lower `session_id` wins once both sessions have received (§3.7). |
+| Q5 | Simultaneous start | Approved with C5: the lower `session_id` wins once both sessions have received. *Replaced 2026-12-23:* the greater number wins (§3.7 rule 1). |
 | Q6 | Envelopes, not bundles, in the M1 harness | Approved. |
 | Q7 | New limits | Approved, except `SETUP_REPLAY_WINDOW` (dropped, C3). |
 | R1–R6 | Readings of Signal's text | Accepted; R2 with `pq_epoch ≥ 1` (C1), R3 with C7. |
@@ -197,7 +197,7 @@ Alice is the initiating device; Bob is the responding device.
 9. `S = KDF_M0(SESSION_SETUP, ikm = dh1 ‖ ss_s ‖ ss_d ‖ dh2 ‖ psk, info = TH, 128)`. Then `SKec = S[0..32]`, `SKscka = S[32..64]`, `HK_A = S[64..96]`, `NHK_B = S[96..128]` (A2).
 10. `session_ad = TH` (32 B), the AD of every ratchet message (DR §3.4, §7.1).
 11. `RatchetInitAliceHE(SKec, bob_dh_public = XW.x25519_pub(SPK_B), shared_hka = HK_A, shared_nhkb = NHK_B)` (DR §4.4; its `GENERATE_DH` draws 32). Then `SPQR.InitAlice(SKscka)` (§5.6) and `Braid.InitAlice()` (§5.5).
-12. Alice's **first ratchet message** (§5.7, §6.2) is encrypted at once. It carries a `Setup` device message (§7.1), whose content is empty unless the user already wrote something. Its 408 B envelope `F` becomes part of the setup.
+12. Alice's **first ratchet message** (§5.7, §6.2) is encrypted at once. It carries a `Setup` device message (§7.1): the session's number, `known` (§3.7 rule 1), and a content object if the user already wrote something. Its 408 B envelope `F` becomes part of the setup.
 13. Alice now holds the session in state **initiated** (§3.7). `ek`, `ss_s`, `ss_d`, `K1`, `dh1`, `dh2` and `S` are wiped.
 
 ### 3.3 Setup message layout (`hp-wire` type `SetupMessage`, key-carrying object)
@@ -230,8 +230,8 @@ Alice is the initiating device; Bob is the responding device.
    - invite mode: from `I`.
 5. Compute `dh1 = X25519(XW.x25519_sk(SPK_B), EK_A)` and `dh2 = X25519(XW.x25519_sk(SPK_B), XW.x25519_pub(DIK_A_pub))`, then `TH`, `S`, `session_ad`.
 6. `RatchetInitBobHE(SKec, bob_dh_key_pair = SPK_B's X25519 half, HK_A, NHK_B)` (A4), `SPQR.InitBob(SKscka)`, `Braid.InitBob()`.
-7. **Key confirmation**: decrypt `F` as a ratchet message (§5.7). Failure → drop everything, no state kept.
-8. Success: the session exists in state **established**, and `F`'s device message is processed (§7).
+7. **Key confirmation**: decrypt `F` as a ratchet message (§5.7). Failure → drop everything, no state kept. Its device message must be a valid `Setup` (§7.1), with the session's number and `known`; anything else → `Malformed`, and nothing is kept either.
+8. Success: the session exists in state **established**, with the number from `F`; §3.7 rules 1, 3 and 7 are applied, then `F`'s content, if any, is processed (§7).
    - In invite mode, the opened setup goes to M1a's request pipeline (`OpenedSetup`: `device_id`, `dik_pub`, `body`, the serialised state, and as `ack` the next outgoing ratchet message produced for an `Ack` device message).
 
 The `SetupOpener` of M1a is exactly steps 1–8 for invite mode.
@@ -240,7 +240,7 @@ The `SetupOpener` of M1a is exactly steps 1–8 for invite mode.
 
 | Case | Reason code |
 |---|---|
-| malformed | `Malformed` |
+| malformed, or `F` holds no valid `Setup` (§3.4 step 7) | `Malformed` |
 | unknown or deleted prekey | `NoPrekey` |
 | `E` does not open | `BadIdentityBlock` |
 | initiator manifest missing (contact mode; held, §6.5) | `UnknownInitiator` |
@@ -255,39 +255,58 @@ The `SetupOpener` of M1a is exactly steps 1–8 for invite mode.
 - A setup whose `setup_id` is in `seen_setup` is ignored (result `dup`). Bob keeps `seen_setup(setup_id, until_ms)` until the prekey the setup named is deleted, plus `PREKEY_FUTURE_SKEW` (C3). After that the setup fails with `NoPrekey` anyway.
 - A replayed setup therefore neither creates a second session nor rewinds one.
 
-### 3.7 Simultaneous start and the active session (Q5)
+### 3.7 Which session is used, and when one takes the place of another (Q5)
 
-A device keeps at most `SESSIONS_PER_PEER_DEVICE` (2 ⚑) sessions per peer device. Each has a state:
+*(Rewritten 2026-12-23: orch, issue #1, 7980633669, 7980649143, 7981283274. Before, a device sent in the session it was heard in last, and in the lower `session_id` after a simultaneous start (C5). That lost messages once a session could take the place of another one.)*
 
-- **initiated**: Alice, before any reply;
-- **established**;
-- **retired**: receive-only.
+Two devices can hold several sessions with each other. Each session has a **state**:
+
+- **initiated**: this device started it and has opened nothing of the peer in it: it is *unanswered*;
+- **established**: something of the peer was opened in it: the peer was *heard* in it. A session the peer started is so at once, by `F`;
+- **retired**: receive-only (rule 2), and then **leaving** if rule 3 or 7 says so.
 
 Rules:
 
-1. **Sending** uses the peer's **active** session: the one in which a message was most recently decrypted, or, if none has received yet, the one most recently created. Rule 6 says when neither is used any more.
-2. **Receiving** in a session makes it active. The other one becomes retired after `SESSION_RETIRE_AFTER` (7 d ⚑) without a message in it, and is deleted after `SKIPPED_KEY_LIFETIME` (30 d). *(Built 2026-12-23; orch, issue #1, 7972740741.)*
-   - **Which session.** Days count on a session from the moment its peer device sends a newer message in another one, and stop when a message comes in it. The session this device sends in is never retired or deleted, whatever was counted on it, so neither is the only one.
-   - **Days are counted**, at most one a day, as in M5a §4.5 (B7), not read from a stored date: at the first tick a day after the one that last counted; a clock read earlier than that tick moves it back and counts nothing. So a clock that jumps ahead counts one day, and a device that was off counts one when it starts. The first day counted may be a part of one, so a session is retired on the 8th and deleted on the 31st. The count is in the session's row (`quiet_days`) and the last counting tick in `session_day` (M5a §7.7), so both hold over a restart.
-   - **A retired session still receives.** A message that opens in it within the 30 days makes it established again and ends its count; rules 1 and 4 then choose which one sends.
+1. **Every session has a number, and the greatest one is used.**
+   - **The number.** The device that starts a session gives it `max(highest + 1, now in seconds)`, where `highest` is the greatest number of any session it had or has with this peer device, started here or by the peer; 0 for none. It is a `u64`, travels in `F` (§7.1) and never changes. If it would be 2⁶² or more, no session is started and the old one goes on.
+   - **`highest` is stored** per peer device (`session_number`, M5a §7.7). It outlives the sessions, but not the contact: it goes when the contact is removed or blocked, or the device is revoked.
+   - **In use** is the session with the greatest (`number`, `session_id`) of those that aren't retired; the id, as a byte string, decides only between equal numbers. A device sends in that one alone. What arrives, and in which order, never changes it, so both ends choose the same one as soon as both hold it.
+   - **A simultaneous start needs no rule of its own.** Both ends hold both sessions, and both take the greater one. Until both setups have arrived each may send in its own, and either opens.
+   - **A number far ahead** (up to 2⁶² − 1) is accepted, and isn't compared with this device's clock. Only a crafted setup has one, and it ends its sender's own chat after a few more sessions.
+2. **Receiving works in every session held.** A session that isn't used any more is retired after `SESSION_RETIRE_AFTER` (7 d ⚑) without a message in it, and deleted after `SKIPPED_KEY_LIFETIME` (30 d). *(orch, 7972740741.)*
+   - **Which session.** Days count on a session from the moment a message of its peer device opens in another one, and stop when a message opens in it. The session in use is never retired or deleted, whatever was counted on it, so neither is the only one.
+   - **Days are counted**, at most one a day, as in M5a §4.5 (B7), not read from a stored date: at the first tick a day after the one that last counted; a clock read earlier than that tick moves it back and counts nothing. So a clock that jumps ahead counts one day, and a device that was off counts one when it starts. The very first tick only sets the time. The first day counted may be a part of one, so a session is retired on the 8th and deleted on the 31st. The count is in the session's row (`quiet_days`) and the last counting tick in `session_day` (M5a §7.7), so both hold over a restart.
+   - **A retired session still receives.** A message that opens in it within the 30 days makes it established again and ends its count. A leaving one stays retired.
    - **Deletion** removes the session's row, which holds its whole ratchet state with every skipped key (§5.10), in the transaction of the tick that ends it. A stop before that commit keeps all of it, and the next tick deletes it.
-   - **A session with a lower id than the one in use is retired, not deleted.** It is one this device started and never heard an answer in. The peer may have heard both and then sends in the lower one for good (rule 4); without it, every later message from that peer would be lost. It leaves when the peer uses it, as the third session (rule 3), or with the device. A lower one that this device *did* hear in was left for another by rule 6, and is deleted as any other.
-3. **A third session** for the same peer device makes one of the three *leave*. *(Made precise 2026-12-23 with rule 6; before, it deleted the oldest retired one, or the oldest, at once.)*
-   - **What leaving means.** The session is retired, so nothing more is sent in it, but it still opens what is on its way. It is deleted once `BUNDLE_MAX_LIFETIME` (72 h) is over, in the days of rule 2 (at the 4th tick that counts), or at once by a fourth session. So there are never more than two sessions to send in, and never more than three.
-   - **Why not at once.** With two sessions in use, both ends can start a new one before either reads the other's (rule 6). Each then holds three, while messages of the first one are still on their way. Deleting one at once lost 38 of 10 000 messages in the exchange test.
-   - **Which one.** The one the peer was heard in longest ago, and before those one it was never heard in; but not the newest of these, which it may not have got yet. It is chosen again whenever a message opens: one that opens in the leaving session shows that the peer uses it, and then another one leaves. So the session that the peer sends in is never the one that goes.
-4. **Simultaneous start**: both devices hold two sessions, and every message stays decryptable in either. **Convergence (C5):** once a device has decrypted at least one message in each of two sessions with the same peer device, it sends only in the one with the lower `session_id` (byte-string order), whatever rule 1 says. The other one retires by rule 2. Both devices reach that condition, so they converge. This is for two sessions that both ends started at the same time; where one took the place of the other, rule 6 chooses.
-5. **Resend**: while a session is initiated, Alice re-sends the same setup fragments with an outgoing message when at least `SETUP_RESEND` (10 min ⚑) has passed since the last time, until her first decryption in that session.
-6. **A new session after a long silence.** *(Built 2026-12-23; orch, issue #1, 7976604232.)* A receiver refuses an envelope whose number is more than `MAX_SKIPPED_KEYS` past the last one it read (§5.2, §5.6), and then every later one, for good. So a device doesn't let a run of envelopes that the peer may not have read grow that long: it goes on in a new session.
-   - **When.** A session is *due* once its classical sending chain holds `MAX_SKIPPED_KEYS / 2` envelopes (`Ns`). A chain ends only when a message of the peer brings a new ratchet key, and the peer makes one only after it read something of that chain. This is the only proof that the peer reads. A message of the peer that merely opens is none: a peer that writes, but gets nothing, never ends the chain.
-   - **Why half.** The peer read at least one message of a chain before the next chain starts, and its post-quantum numbers run on over both. Two chains of a half each stay within what it can skip, whatever got lost.
-   - **What happens.** The next envelope to that peer device, a contact's or an own one, takes a setup with it and goes in the new session, in the same commit. The setup uses the newest prekey record held, also one that ran out: a device that was off all that time still opens it (M1a §5.4). An ephemeral object starts no session and isn't sent in one that is due.
-   - **No setup that nobody could open.** With no prekey record yet, for a provisional contact, and before a contact request is accepted, the old session goes on.
-   - **Which one is used then.** The later session is a *renewal*, at both ends: at the sender, and at a receiver that had already heard the sender in another session when the setup came (`session.renewal`, M5a §7.7). With a renewal in play, a device sends in the session it heard the peer in last, whichever id is lower. With rule 4's lower id, the peer's answers could stay in the old session, and the new one would never be answered: its setup would go again every `SETUP_RESEND`, and after another run a third session would follow, in a chat where both write.
-   - **An answer in the old session.** If the peer is heard in the old session and not yet in the new one, it had not read the new one's setup. This device then goes back to the old session, up to `PN + Ns = MAX_SKIPPED_KEYS`, which the peer can still skip.
-   - **A newer prekey.** A new session that was never answered is replaced at the next envelope once a newer prekey record of the peer is here. The peer may have been on but out of reach, and have deleted the prekey that the setup names.
-   - **How long the new one lasts.** Until its first answer, it goes on as far as the peer can skip (`PN + Ns = MAX_SKIPPED_KEYS`): its first chain has none before it, and a third session costs one of the others. So a peer that never answers costs one setup after 1 000 envelopes and one after every 2 000 from then on.
-   - **What is lost, and when.** Every session's part is short enough to open late, and three sessions are kept while messages can be on their way. So with up to 5 000 envelopes unanswered nothing is lost that arrives within three days of a third setup. Past that, the peer loses what it had not read yet of the session that goes. If the peer deleted the prekey that a new session's setup names, the envelopes sent in that session until its newer record arrives are lost.
+3. **Leaving.** At most three sessions with a peer device are held, and normally at most `SESSIONS_PER_PEER_DEVICE` (2 ⚑) that aren't leaving.
+   - **What it means.** A leaving session is retired, so nothing more is sent in it, but it still opens what is on its way. It is deleted once `BUNDLE_MAX_LIFETIME` (72 h) is over, in the days of rule 2, on a count of its own that starts at 0: at the 4th tick that counts. A message that opens in it doesn't stop that.
+   - **When.** Whenever a session is added or a message opens, if three are held that aren't leaving: the smallest of those that are below a session the peer was heard in starts to leave. If there is none, all three stay: the peer hasn't shown yet that it has a greater one. Only one starts to leave at a time.
+   - **Never the session in use;** and a session the peer has forgotten (rule 7) makes no other one leave.
+   - **A fourth session** takes the place of one at once: of the smallest leaving one if there is one; otherwise of the smallest of the three held, but not of the greatest one the peer was heard in. The new one always stays.
+4. **The setup goes again.** The setup of *every* session this device started that is unanswered, has carried an envelope after `F` and isn't retired goes again, the same fragments byte for byte, with an envelope to that peer device in whichever session. *Every* one: the peer may have moved on to a greater session of its own before this one's setup got through, and what was sent in this one would be lost.
+   - **When.** Each session has a step `k`, 0 at first. A copy goes once the session has carried `32 · 2ᵏ` envelopes, the one about to go included, or once `SETUP_RESEND · 2ᵏ` (10, 20, 40 … min ⚑), at most a day, has passed since the setup last went. So: with its 32nd, 64th, 128th … envelope, or by time.
+   - **After a copy,** `k` becomes the first step above it whose number of envelopes isn't reached yet, and the time starts again.
+   - A clock read earlier than the last copy starts the time again at that reading.
+   - The copies go just before the envelope, the session with the smallest number first.
+   - The setup inside a contact request isn't covered in the product: the request has a schedule of its own (M4 §6.3, §15.7).
+   - **Why it doubles.** At 30 % loss a setup of 19 fragments almost never gets through whole at once, but each copy fills gaps. A burst of 256, 512 or 1 000 envelopes completes the setup in 96, 99 and 99 % of runs.
+5. **After a long silence, a new session.** A receiver refuses an envelope whose number is more than `MAX_SKIPPED_KEYS` past the last one it read (§5.2, §5.6), and then every later one, for good. So the next envelope goes in a new session once `PN + Ns ≥ MAX_SKIPPED_KEYS` in the one in use, answered or not.
+   - **Why this is enough.** A chain ends only when a message of the peer brings a new ratchet key, and the peer makes one only after it read something of that chain. So it read at least the first message of the chain before this one, and at most `MAX_SKIPPED_KEYS − 2` envelopes can be missing when the next one comes. The post-quantum numbers may run on over both chains, and the same bound holds for them.
+   - **A message of the peer that merely opens is no proof** that it reads: a peer that writes but gets nothing never ends the chain.
+6. **A newer prekey, a new session.** While the session in use is unanswered, a newer prekey record of the peer device makes the next envelope go in a new session. The peer may have been on but out of reach, and have deleted the prekey that the setup names.
+7. **A peer that forgot.** A device can lose its sessions: by removing and adding a contact again, by a block and an unblock, or by a new contact request. Its next setup then says so.
+   - **How it shows.** A setup arrives whose `known` is below the number of a session held here that the peer started or was heard in. The peer knew that number once, so it has *forgotten* that session. (A session that the peer never answered shows nothing.)
+   - **What happens.** Each such session starts to leave at once, however many are held, and nothing more is sent in it. This device also **renews**: its next envelope to that peer device goes in a new session, with the next number and its own `known`. Both ends then use that one.
+   - **Why the renewal.** A setup of the peer that arrives late looks the same: it was made before the peer knew the others. The peer then goes on sending in the greatest one, which is leaving here. The renewal brings both ends together before that one goes; without it, 100 to 157 messages that had arrived were lost each time.
+   - The renewal is still owed after a restart (`session_number.renew`, M5a §7.7), until this device has started a session with that peer device.
+
+**How a new session starts under rules 5, 6 and 7.** The next envelope to that peer device, a contact's or an own one, takes the setup with it, in the same commit. The setup's fragments go first, then a pointer's chunks, then the envelopes (§7.2).
+
+- It uses the newest prekey record held, also one that ran out: a device that was off all that time still opens it (M1a §5.4).
+- **No setup that nobody could open.** With no prekey record yet, for a provisional contact, and before a contact request is accepted, the old session goes on.
+- An ephemeral object starts no session, and isn't sent while one is due.
+
+**What can still be lost.** A peer that never answers costs one setup every 2 000 envelopes, with its copies. The session the peer was heard in and the two newest are kept, so up to 4 000 unanswered envelopes nothing goes. With the next new session, the peer loses what it had not read yet of the smallest one never answered. If the peer deleted the prekey that a setup names, the envelopes sent in that session are lost.
 
 ---
 
@@ -620,7 +639,7 @@ Version byte `0x01`, then fields in this order:
   - an encoder as `L u16 ‖ data L ‖ next u16`;
   - a decoder as `L u16 ‖ count u16 ‖ count × (index u16 ‖ piece 32)`.
 
-`optN` is `0x00`, or `0x01 ‖ N bytes`. *As built (D8):* the classical and post-quantum skipped keys follow the chains inside the blob (`count u32`, then each key with its `stored_ms`), instead of rows of `skipped_key`. The exact layout is `crates/hp-session/src/state.rs`, version `0x01`, with the golden vector `crates/hp-session/tests/vectors/session_state.hex`.
+`optN` is `0x00`, or `0x01 ‖ N bytes`. *As built (D8):* the classical and post-quantum skipped keys follow the chains inside the blob (`count u32`, then each key with its `stored_ms`), instead of rows of `skipped_key`. From version `0x03` *(§3.7, 2026-12-23)* the session's own fields end with `number u64`, `known u64` (its setup's), `carried u32`, `step u8`, `leaving` (`0x00`, or `0x01 ‖ days u32`) and `forgotten u8`; a `0x02` state is read with all of them 0. The exact layout is `crates/hp-session/src/state.rs`, with the golden vector `crates/hp-session/tests/vectors/session_state.hex`.
 
 The serialisation is local to one implementation: the reference never persists. Its golden vector and its fuzz target are Rust-only.
 
@@ -722,9 +741,11 @@ Every ratchet envelope has this layout; neither the content length nor the state
 | `flags` | 1 | bit 0 `self_sync`, bit 1 `resend` (answer to a gap request); from M5a step 6b bit 2 `forward`, only with bits 0 and 1 and an Inline or Pointer body, between own devices only (M5a §4.5); others zero |
 | `conv_peer` | 32 | present iff `self_sync`: the other account of the conversation |
 | `orig_device` | 16 | present iff `resend`: the device that originally sent the content (C6) |
-| body | rest | Inline: a content object (§9.1). Pointer: `CK 32 ‖ content_hash 32 ‖ content_len u32 ‖ count u16` (C4). Ack: empty. Setup: empty, or a content object |
+| body | rest | Inline: a content object (§9.1). Pointer: `CK 32 ‖ content_hash 32 ‖ content_len u32 ‖ count u16` (C4). Ack: empty. Setup: `number u64 ‖ known u64`, then nothing or a content object |
 
-- An Inline body, and a non-empty Setup body, is exactly one content object that decodes under §9.1 and §9.2. Anything else, including trailing bytes after it, rejects the device message *(build correction, see the M1 report)*.
+- An Inline body, and what follows `known` in a Setup body if anything does, is exactly one content object that decodes under §9.1 and §9.2. Anything else, including trailing bytes after it, rejects the device message *(build correction, see the M1 report)*.
+- **Setup** *(2026-12-23; §3.7)*: `number` is the session's number and `known` the highest number that its sender knew with this peer device before, 0 for none. `1 ≤ number < 2⁶²` and `known < number`; anything else rejects the device message. A Setup is valid only in `F`: in any later message it is dropped, whatever it carries.
+  - `F`'s device message is 18 B without content, so it carries 8 post-quantum pieces, not 9 (§7.3).
 - `content_hash = BLAKE3(content object)`.
 - `content_id = DERIVE(SESSION_CONTENT_ID, CK, 16)`, derived by both sides from `CK` and never sent in the Pointer. It is not a function of the content, so a known file cannot be recognised by its chunks (C4).
 - Field order when both flags are set: `dtype ‖ flags ‖ conv_peer ‖ orig_device ‖ body`.
@@ -761,7 +782,7 @@ The sender evaluates the Braid's next type before choosing Inline or Pointer.
 - An Inline or Pointer device message from a session with peer `(account, device)`:
   - comes from the peer account if `account` ≠ own; then `self_sync` must be 0, and the conversation is the 1:1 conversation with `account`;
   - or from an own device if `account` = own; then `self_sync` must be 1, and the conversation is the one with `conv_peer`.
-- A non-empty Setup body follows the same rule as Inline: from an own device it needs `self_sync = 1`. An empty Setup body (`F` between own devices) and an Ack carry nothing and need neither *(Q-R10.2)*.
+- The content of a Setup follows the same rule as Inline: from an own device it needs `self_sync = 1`. A Setup without content (`F` between own devices) and an Ack need neither *(Q-R10.2)*.
 - The content goes to the graph (§8). The blocklist check of M1a §8.5 comes before anything is stored.
 
 ---
@@ -965,10 +986,10 @@ script <name> seed <u64>
 
 ### 13.4 Harness behaviour *(C8 detail)*
 
-- **No automatic traffic.** The harness sends only what script lines ask for, plus setup re-sends (§3.7 rule 5). No receipts, gap requests, acknowledgements or identity content.
-- **`setup D_from D_to`**: `D_from` runs §3.2 in contact mode against `D_to`'s SPK and DIK, with `F` carrying a `Setup` device message with no content. The setup message is emitted as its fragments, in index order. The session is `initiated`.
+- **No automatic traffic.** The harness sends only what script lines ask for, plus the setups that §3.7 asks for (rules 4 to 7). No receipts, gap requests, acknowledgements or identity content.
+- **`setup D_from D_to`**: `D_from` runs §3.2 in contact mode against `D_to`'s SPK and DIK, with `F` carrying a `Setup` device message with the number, `known` and no content. The setup message is emitted as its fragments, in index order. The session is `initiated`.
 - **`invite_setup`**: the same in invite mode, with the given `psk` and request `body`. The contact request (M1a §6.4, kind single-use, `work_level 0`, `work_nonce 0`, `postage_nonce 0`, invite tag = 8 zero bytes) is fragmented with `obj = 0x02`. The receiving device processes it with §3.4 directly: no postage check, no lanes, no provisional contact.
-- **`send`**: the content object is a Text with `sent_ms = t_ms` and parents per §8 from the sender's graph. The sender records `MSG` for it, then follows §7.2. For each recipient in the order of §7.2 step 3: if that session is `initiated` and at least `SETUP_RESEND` has passed since the setup was last emitted, the setup fragments are emitted again first. Then comes the recipient's ratchet envelope.
+- **`send`**: the content object is a Text with `sent_ms = t_ms` and parents per §8 from the sender's graph. The sender records `MSG` for it, then follows §7.2. First, for each recipient in the order of §7.2 step 3, a new session if one is due (§3.7 rules 5 to 7), with the records of `setup`. Then a pointer's `ck` and chunks. Then, for each recipient again: the copies of setups that are due (§3.7 rule 4), smallest number first, and the recipient's ratchet envelope.
 - **`deliver`**, in this order:
   1. a duplicate (`seen_envelope`) → `RECV dup`;
   2. a fragment → stored; `RECV held` until the object completes, then the object is processed and the last fragment's `RECV` carries the result;
@@ -1023,7 +1044,7 @@ script <name> seed <u64>
 | `CONTENT_CHUNK_DATA_LEN` | 370 B | §6.6 |
 | `SESSIONS_PER_PEER_DEVICE` | 2 | §3.7 |
 | `SESSION_RETIRE_AFTER` | 7 d | §3.7 |
-| `SETUP_RESEND` | 10 min | §3.7 |
+| `SETUP_RESEND` | 10 min, doubling up to 1 d | §3.7 rule 4 |
 | `GAP_REQUEST_DELAY` | 60 s | §8 |
 | `PENDING_EDITS_MAX` | 1000 per conversation | §9.2 |
 | `PQ_PIECE_LEN` | 32 B | A6 |
@@ -1044,8 +1065,8 @@ The agreed Rust/Python transcripts (§13) are the main vectors.
 **Property tests** (brief items 1–2):
 
 - **Exchange test**: 10 000 messages, 5 seeds.
-- **Simultaneous start (C5)**: both devices start a session at once and keep replying; both converge on the lower `session_id` and every message is decrypted once.
-- **Retiring (§3.7 rule 2)**, `tests/retire.rs`, on a real store: after a simultaneous start the unused session is retired and then deleted on both devices, with a restart every day, and a late message in it opens and makes it active again; the only session stays; a clock that jumps a year ahead counts one day; a stop before or in the deleting commit keeps the whole session; the lower session stays while the peer may choose it.
+- **Simultaneous start (C5)**: both devices start a session at once and keep replying; both converge on the one with the greater number, or the greater `session_id` if the numbers are equal, and every message is decrypted once.
+- **Retiring (§3.7 rule 2)**, `tests/retire.rs`, on a real store: after a simultaneous start the unused session is retired and then deleted on both devices, with a restart every day, and a late message in it opens and makes it active again; the only session stays; a clock that jumps a year ahead counts one day; a stop before or in the deleting commit keeps the whole session.
 - **Forward secrecy and post-compromise security**, stated as windows:
   - classical: one round trip after the compromise; two if the compromise is before the responder's first reply *(D6)*. Bob's first sending chain starts from his signed prekey, so a state stolen before Bob's first reply still opens that chain. The test asserts `(2, 1)` (messages to Bob, round trips) from any later point and at most `(3, 2)` at setup;
   - post-quantum: after the Braid completes one epoch, which is at least 2 + 36 + 30 + 4 piece-messages across both directions at one piece per message, fewer with more pieces. The test reports the measured messages and round trips for both ratchets.

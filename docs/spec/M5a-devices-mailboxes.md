@@ -1147,14 +1147,18 @@ CREATE TABLE prekey_waiting (        -- M1a §5.4: a prekey record that came bef
 ALTER TABLE session ADD COLUMN quiet_days INTEGER CHECK (quiet_days IS NULL OR quiet_days >= 0);   -- M1b §3.7 rule 2
 CREATE TABLE session_day (id INTEGER PRIMARY KEY CHECK (id = 1),   -- the tick that last counted a day on quiet_days
   last_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
-ALTER TABLE session ADD COLUMN renewal INTEGER NOT NULL DEFAULT 0 CHECK (renewal IN (0, 1));   -- M1b §3.7 rule 6
+CREATE TABLE session_number (        -- M1b §3.7 rules 1 and 7: per peer device
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32),
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  highest INTEGER NOT NULL CHECK (highest >= 0), renew INTEGER NOT NULL DEFAULT 0 CHECK (renew IN (0, 1)),
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
 ```
 
 `prekey_waiting` (M1a §5.4, "A record that comes before its manifest", added in place): the sealed value is the record's bytes as received, under the row key `account_id ‖ device_id`. A row is written by `receive_prekey`, at most `MANIFEST_MAX_DEVICES` per account, and deleted in the transaction of the manifest that checks it, after `SPK_ROTATION`, with its contact, on a block, or when its device is revoked.
 
 `session.quiet_days` and `session_day` (M1b §3.7 rule 2, added in place; orch, 7972740741): the days counted on a session since its peer device sent its newest message in another one, `NULL` while it did not, and the tick that last counted one. Not secret: both only say when a session was last used, as `last_recv_ms` does.
 
-`session.renewal` (M1b §3.7 rule 6, added in place; orch, 7976604232): 1 for a session that took the place of another one with the same peer device. Not secret, as `quiet_days`.
+`session_number` (M1b §3.7 rules 1 and 7, added in place; orch, 7980649143 and 7981283274): `highest` is the greatest number of any session this device had with that peer device, `renew` says that the next envelope there goes in a new session. A row is written in the commit that adds the session, and deleted with the contact, on a block, or when the device is revoked. It isn't deleted with a session. Not secret: a number is about the time a session was started. A store without the row counts from the numbers of the sessions it holds; those made before have 0.
 
 `held_setup` (the L1 hold, added in place): the sealed value holds the claimed account and device, the setup's object id, fragment count and tag, its arrival, the account of the bound link it came on (if any) and the setup's bytes; the setup id is computed again from the bytes on load and must match the key. The row is written in the commit that takes the setup's last fragment and deleted in the commit that opens or drops it.
 
