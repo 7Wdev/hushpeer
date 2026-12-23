@@ -4292,6 +4292,15 @@ impl Live {
         self.duty_out(out, now, rng);
     }
 
+    /// M5a §5.4: a new address key set or manifest of `acc` was taken: if this account serves it
+    /// (or still holds what it stored for it), the router gets the duties with its new tag key and
+    /// devices, or it would never hand over what comes under them. No router step for anyone else.
+    fn owner_changed(&mut self, acc: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
+        if crate::duty::serves(&self.store, acc) {
+            self.set_duties(now, rng);
+        }
+    }
+
     /// Contact `acc` was heard from in this iteration (over the link that delivered it, if any).
     fn sighting(&mut self, acc: [u8; 32]) {
         let internet = self.deliver_link.is_some_and(|l| self.link_node.contains_key(&l));
@@ -4606,7 +4615,10 @@ impl Live {
                         }
                         if account::contact_state(&self.store, &peer).ok().flatten() == Some(true) {
                             match account::confirm_provisional(&mut self.store, &peer, &bytes, now) {
-                                Ok(Ok(())) => self.send_identity(&peer, now, rng),
+                                Ok(Ok(())) => {
+                                    self.send_identity(&peer, now, rng);
+                                    self.owner_changed(&peer, now, rng);
+                                }
                                 // the contact and its session rows are gone: its sessions go too,
                                 // or the next commit would write them back
                                 Ok(Err(_)) => forget_account(&mut self.dev, &peer),
@@ -4651,6 +4663,8 @@ impl Live {
                                         let outs = self.router.step(RIn::DropOwn(ids), now, rng);
                                         self.handle_router(outs, now, rng);
                                     }
+                                    // a set that waited for this manifest is current now too
+                                    self.owner_changed(&peer, now, rng);
                                 }
                             }
                         }
@@ -4673,6 +4687,10 @@ impl Live {
                             if matches!(r, Ok(account::AksOutcome::Dropped)) {
                                 trace(format_args!("address key set dropped: it waits on a newer manifest and its sender is not known"));
                                 return true;
+                            }
+                            // (one that waits for its manifest counts once that comes)
+                            if matches!(r, Ok(account::AksOutcome::Stored)) {
+                                self.owner_changed(&peer, now, rng);
                             }
                             let _ = self.store.transaction(|tx, _| {
                                 tx.execute("UPDATE joining SET state = 4 WHERE inviter_account = ?1", [&peer[..]])?;
@@ -7642,6 +7660,141 @@ mod duty_tests {
         m.e.command(1, Command::Block { conv: ConvId(conv_of(&b)) });
         assert_eq!(m.duty_tags(), 0, "no tag of the blocked owner is advertised");
         assert!(mailbox_store::duties(&m.e.live.as_ref().unwrap().store).unwrap().is_empty());
+    }
+
+    /// A content object of `peer`'s device `from` through the engine's own path (`IdOp::Control`).
+    fn control(m: &mut Eng, peer: &[u8; 32], ct: u8, bytes: Vec<u8>, from: [u8; 16], now: u64) {
+        let live = m.e.live.as_mut().unwrap();
+        live.identity_op(IdOp::Control(*peer, ct, zeroize::Zeroizing::new(bytes), Some(from)), now, &mut *m.e.plat.rng, &m.ev);
+    }
+
+    /// Whether `m` hands a bundle for the owner's device `dev` (under tag key `k` and the mailbox
+    /// key of [`serving`], built at `T0`) to that device when it comes six days later: past the
+    /// epochs of its interest filter, so by the duty alone (case D').
+    fn handed_over(m: &mut Eng, k: &SecretKey32, dev: [u8; 16], seed: u8) -> bool {
+        use hp_crypto::{postage_mint, tag, TagKind};
+        use hp_wire::{BundleFields, BundleKind, Payload};
+        const DAY: u64 = 86_400_000;
+        let key = |b: &[u8; 32]| SecretBytes::from_array(*b);
+        let e = T0 / DAY;
+        let tags = [tag(&key(k.expose_secret()), TagKind::Device(&dev), e), tag(&key(&[5; 32]), TagKind::Mailbox, e), [seed; 8], [seed ^ 0x55; 8], [seed ^ 0xAA; 8]];
+        let mut b = Bundle::new(
+            BundleKind::Msg,
+            BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: ((T0 + 20 * DAY) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new([seed; 408])) },
+        )
+        .unwrap();
+        b.set_postage_nonce(postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
+        let id = *b.bundle_id();
+        let mut rng = TestRng::seeded(u64::from(seed));
+        let mbox = &mut m.e.live.as_mut().unwrap().router;
+        mbox.step(RIn::OracleBundle { bundle: b }, T0, &mut rng);
+        assert!(mbox.holds(&id), "control: stored for the owner");
+        let now = T0 + 6 * DAY;
+        let mut owner = Router::new(RouteParams::production(), now);
+        owner.step(RIn::SetSources { own: TagSource { tag_key: key(k.expose_secret()), device_id: dev }, duties: vec![] }, now, &mut rng);
+        let link = 900 + u64::from(seed);
+        mbox.step(RIn::Tick, now, &mut rng);
+        for r in [&mut *mbox, &mut owner] {
+            r.step(RIn::LinkUp { link, frame: FrameSize::S, link_secret: [7; 32], uplink: false, metered: false }, now, &mut rng);
+        }
+        let mut handed = false;
+        for _ in 0..300 {
+            let mut any = false;
+            for side in [true, false] {
+                let (a, b) = if side { (&mut *mbox, &mut owner) } else { (&mut owner, &mut *mbox) };
+                for o in a.step(RIn::Pull { link, max_frames: 1000 }, now, &mut rng) {
+                    match o {
+                        ROut::Frame { plaintext, .. } => {
+                            any = true;
+                            b.step(RIn::Frame { link, plaintext }, now, &mut rng);
+                        }
+                        ROut::Event(RouteEvent::Transfer { bundle_id, .. }) => handed |= side && bundle_id == id,
+                        _ => {}
+                    }
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+        mbox.step(RIn::LinkDown { link }, now, &mut rng);
+        handed
+    }
+
+    /// A mailbox engine and the owner engine it serves, whose manifest it holds.
+    fn served_owner(name: &str, seed: u64) -> (Eng, Eng) {
+        let mut m = engine(name, seed);
+        let b = engine(&format!("{name}-o"), seed + 10);
+        m.add(&b.id(), &b.set());
+        let (dev, bytes) = (device_id(&b), manifest(&b));
+        control(&mut m, &b.id(), ctype::MANIFEST, bytes, dev, T0);
+        m.mailbox(&b.id(), ctype::MAILBOX_ASK, ask(0, 5, 1 << 20), T0);
+        (m, b)
+    }
+
+    fn device_id(b: &Eng) -> [u8; 16] {
+        b.e.live.as_ref().unwrap().account.device.device_id
+    }
+
+    fn manifest(b: &Eng) -> Vec<u8> {
+        account::load_manifest(&b.e.live.as_ref().unwrap().store, &b.id()).unwrap().unwrap().1
+    }
+
+    /// `b`'s address key set after a rotation.
+    fn rotated(b: &mut Eng) -> AddressKeySet {
+        let live = b.e.live.as_mut().unwrap();
+        live.store.conn().execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = ?1 WHERE id = 1", [T0 as i64]).unwrap();
+        account::rotation_tick(&mut live.store, &live.account, T0, &mut *b.e.plat.rng).unwrap().expect("rotated").aks
+    }
+
+    /// The review of 6d (bug A): a served owner's new address key set gives the router the duty
+    /// with its new tag key at once, so what is stored for the owner under the new device tags is
+    /// handed over. It once waited for another duty change or a restart.
+    #[test]
+    fn a_served_owners_new_set_reaches_the_router_and_its_bundles_are_handed_over() {
+        let (mut m, mut b) = served_owner("duty-rotate", 121);
+        let (dev, old) = (device_id(&b), b.set());
+        assert!(handed_over(&mut m, &old.tag_key, dev, 1), "control: handed over under the set of the ask");
+        let set = rotated(&mut b);
+        control(&mut m, &b.id(), ctype::ADDRESS_KEY_SET, set.encode().unwrap().to_vec(), dev, T0 + 1);
+        assert!(handed_over(&mut m, &set.tag_key, dev, 2), "handed over under the owner's new set");
+    }
+
+    /// The same for a manifest that adds a device of the served owner.
+    #[test]
+    fn a_served_owners_new_device_gets_what_its_mailbox_holds() {
+        let (mut m, mut b) = served_owner("duty-link", 123);
+        let set = b.set();
+        let d2 = hp_identity::keys::DeviceKeys::generate(&mut TestRng::seeded(9), &[]);
+        let id2 = d2.device_id;
+        let live = b.e.live.as_ref().unwrap();
+        let keys = live.account.aik(&live.store, &mut *b.e.plat.vault, &mut NoAuth).unwrap();
+        let (cur, _) = account::load_manifest(&live.store, &live.account.account_id).unwrap().unwrap();
+        let mut devs = cur.devices.clone();
+        devs.push(Account { account_id: live.account.account_id, aik_pub: keys.aik_pub.clone(), device: d2, display_name: String::new() }.device_entry(2));
+        let m2 = hp_identity::manifest::build_manifest(&keys.aik, devs, vec![], cur.version, T0 / 1000, &mut TestRng::seeded(10)).unwrap();
+        control(&mut m, &b.id(), ctype::MANIFEST, m2, device_id(&b), T0 + 1);
+        assert!(handed_over(&mut m, &set.tag_key, id2, 3), "handed over to the owner's new device");
+    }
+
+    /// Only a served owner's set or manifest sets the duties again: another contact's causes no
+    /// router step (the router's duties, emptied by hand here, stay empty).
+    #[test]
+    fn a_contact_that_is_not_served_sets_no_duties() {
+        let (mut m, mut b) = served_owner("duty-other", 125);
+        let mut c = engine("duty-other-c", 145);
+        m.add(&c.id(), &c.set());
+        m.e.live.as_mut().unwrap().router.step(RIn::SetDuties(vec![]), T0, &mut TestRng::seeded(1));
+        assert_eq!(m.duty_tags(), 0);
+        let (cd, cm) = (device_id(&c), manifest(&c));
+        control(&mut m, &c.id(), ctype::MANIFEST, cm, cd, T0 + 1);
+        let set = rotated(&mut c);
+        control(&mut m, &c.id(), ctype::ADDRESS_KEY_SET, set.encode().unwrap().to_vec(), cd, T0 + 2);
+        assert_eq!(account::current_aks(&m.e.live.as_ref().unwrap().store, &c.id()).unwrap().unwrap().aks_version, set.aks_version, "control: the set is taken");
+        assert_eq!(m.duty_tags(), 0, "no SetDuties for a contact that is not served");
+        let (bd, set) = (device_id(&b), rotated(&mut b));
+        control(&mut m, &b.id(), ctype::ADDRESS_KEY_SET, set.encode().unwrap().to_vec(), bd, T0 + 3);
+        assert_eq!(m.duty_tags(), 4, "the served owner's set does");
     }
 
     /// Whether a command or a setting turns mailbox duty off. Every variant is listed (the match

@@ -283,6 +283,12 @@ fn own_set_op(store: &mut Store, account: &Account, hk: &SyncHashKey, own: &OwnD
     }
 }
 
+/// Whether this account serves `owner`, or still holds what it stored for it (a released duty): a
+/// new address key set or manifest of such an owner changes the router's duty for it (§5.4).
+pub(crate) fn serves(store: &Store, owner: &Acc) -> bool {
+    mailbox_store::duty_row(store.conn(), store.sealer(), owner).ok().flatten().is_some()
+}
+
 /// The router's duties (orch Q-6d-5: always the whole set): every served owner, serving or
 /// released, with its bucket's quota, its current tag key and the devices of its manifest. An
 /// owner whose address key set is not known here is left out (it cannot be handed over to).
