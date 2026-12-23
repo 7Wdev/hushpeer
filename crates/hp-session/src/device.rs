@@ -219,6 +219,11 @@ pub struct Device {
     pub psk: HashMap<u32, SecretBytes<32>>,
     pub known: Vec<Known>,
     pub sessions: Vec<Session>,
+    /// Own devices whose setup is due again (`SETUP_RESEND`) because this device sends to them and
+    /// they have not answered yet. In memory: the next send marks one again. The node sends the
+    /// same bytes again only under the tag they went under, and starts a new session otherwise
+    /// (M5a §4.3): no bytes a carrier can read ever go under two tags (orch, issue #1, 7976020374).
+    pub setup_due: BTreeSet<[u8; 16]>,
     /// Setup bytes of sessions this device initiated, for re-sends (§3.7 rule 5).
     pub(crate) setups: HashMap<[u8; 16], Vec<u8>>,
     /// `BLAKE3(envelope)[0..16]` → time it was consumed (§6.3; purged at `tick`, Q-R3).
@@ -400,6 +405,7 @@ impl Device {
             psk: HashMap::new(),
             known: Vec::new(),
             sessions: Vec::new(),
+            setup_due: BTreeSet::new(),
             setups: HashMap::new(),
             seen_env: BTreeMap::new(),
             seen_setup: BTreeSet::new(),
@@ -920,8 +926,9 @@ impl Device {
     }
 
     /// M5a §4.5: one of the account's identity objects (`MANIFEST`, `PREKEY`, `ADDRESS_KEY_SET`)
-    /// to device `device` of `to_account` only, which had no session when the others got it.
-    /// Anything else is refused (`WrongConversation`); a device not known gets nothing.
+    /// to device `device` of `to_account` only, which had no session when the others got it; or (§4.3,
+    /// step 8) to an own device that is behind the own address key set and needs the manifest a newer
+    /// set names, or gets again what was sealed under an older set. Anything else is refused (`WrongConversation`); a device not known gets nothing.
     pub fn send_identity_to(&mut self, to_account: &[u8; 32], device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         if !matches!(c.ctype, ctype::MANIFEST | ctype::PREKEY | ctype::ADDRESS_KEY_SET) {
             return Err(SessionError::WrongConversation);
@@ -1019,12 +1026,17 @@ impl Device {
             let dm = dm_for(&acc, body).encode()?;
             let Some(i) = self.sessions.iter().position(|s| s.id == sid) else { continue };
             if self.sessions[i].status == Status::Initiated && now_ms >= self.sessions[i].setup_sent_ms.saturating_add(SETUP_RESEND.as_millis() as u64) {
-                if let Some(obj) = self.setups.get(&sid) {
+                if acc == me {
+                    // the same bytes may not go under a later tag: the node decides ([`Self::setup_due`])
+                    self.setup_due.insert(dev);
+                } else if let Some(obj) = self.setups.get(&sid) {
                     for f in fragment(obj[0], &obj[1..])? {
                         ev.push(Event::Emit { envelope: f, to: Some(To { account: acc, device: dev }) });
                     }
                 }
-                self.sessions[i].setup_sent_ms = now_ms;
+                if acc != me {
+                    self.sessions[i].setup_sent_ms = now_ms;
+                }
             }
             let (env, ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(ev))?;
             ev.push(Event::Emit { envelope: env, to: Some(To { account: acc, device: dev }) });
@@ -1032,6 +1044,37 @@ impl Device {
             self.reindex(sid);
         }
         Ok(())
+    }
+
+    /// When the session this device sends in to own device `device` was set up, while that device
+    /// has not answered it (`None`: it has, or there is no session).
+    pub fn unanswered_setup(&self, device: &[u8; 16]) -> Option<u64> {
+        let s = &self.sessions[self.active(&self.account, device)?];
+        (s.status == Status::Initiated).then_some(s.created_ms)
+    }
+
+    /// The unanswered setup of that session again, the same bytes (M1b §3.7 rule 5). The caller
+    /// makes sure that they go under the tag they went under before.
+    pub fn resend_setup(&mut self, device: &[u8; 16], now_ms: u64) -> Result<Vec<Event>, SessionError> {
+        let me = self.account;
+        let mut ev = Vec::new();
+        let Some(i) = self.active(&me, device).filter(|&i| self.sessions[i].status == Status::Initiated) else { return Ok(ev) };
+        if let Some(obj) = self.setups.get(&self.sessions[i].id) {
+            for f in fragment(obj[0], &obj[1..])? {
+                ev.push(Event::Emit { envelope: f, to: Some(To { account: me, device: *device }) });
+            }
+        }
+        self.sessions[i].setup_sent_ms = now_ms;
+        Ok(ev)
+    }
+
+    /// Nothing more is sent in the sessions with own device `device`; what it still sends in them
+    /// opens. For a session whose receiver could not follow what comes next (M5a §4.3).
+    pub fn retire_sessions(&mut self, device: &[u8; 16]) {
+        let me = self.account;
+        for s in self.sessions.iter_mut().filter(|s| s.peer_account == me && &s.peer_device == device) {
+            s.status = Status::Retired;
+        }
     }
 
     /// M5a §4.5 rule A: forwards `content`, a content object that contact `conv_peer`'s device
@@ -1097,7 +1140,8 @@ impl Device {
     }
 
     /// M5a §4.5: an own message of contact `conv_peer`'s conversation to own device `device`, which
-    /// had no session when it was sent: the copy it would have got then (`self_sync`, with
+    /// had no session when it was sent, or was sent one sealed under an own set it has left (§4.3,
+    /// step 8): the copy it would have got then (`self_sync`, with
     /// `conv_peer`, and no claim of another sender), so its id is the same. Only a message that
     /// this device sent and the graph holds as given, and only to a current own other device.
     pub fn copy_to_own(&mut self, device: &[u8; 16], conv_peer: &[u8; 32], content: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {

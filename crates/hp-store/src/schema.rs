@@ -338,6 +338,19 @@ mod tests {
         assert_eq!(acked, 1, "a message starts as not acked");
         let si: i64 = c.query_row("SELECT count(*) FROM pragma_table_info('message') WHERE name = 'stand_in_for' AND dflt_value IS NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(si, 1, "a message stands in for none");
+        // §4.3 (step 8): an own device behind the own address key set, one row each, with a key
+        ok("INSERT INTO own_aks_lag (device_id, tag_key_sealed, manifest_version) VALUES (zeroblob(16), x'01', 1)").unwrap();
+        assert!(ok("INSERT INTO own_aks_lag (device_id, tag_key_sealed, manifest_version) VALUES (zeroblob(16), x'02', 1)").is_err());
+        assert!(ok("INSERT INTO own_aks_lag (device_id, tag_key_sealed, manifest_version) VALUES (zeroblob(15), x'01', 1)").is_err());
+        assert!(ok("INSERT INTO own_aks_lag (device_id, manifest_version) VALUES (x'01010101010101010101010101010101', 1)").is_err());
+        // and one with rows to build again, one mark each
+        ok("INSERT INTO own_rebuild (device_id) VALUES (zeroblob(16))").unwrap();
+        assert!(ok("INSERT INTO own_rebuild (device_id) VALUES (zeroblob(16))").is_err());
+        assert!(ok("INSERT INTO own_rebuild (device_id) VALUES (zeroblob(15))").is_err());
+        // and what goes to it again, each thing once
+        ok("INSERT INTO own_again (to_device, own_ref, until_ms) VALUES (zeroblob(16), x'01', 9)").unwrap();
+        assert!(ok("INSERT INTO own_again (to_device, own_ref, until_ms) VALUES (zeroblob(16), x'01', 9)").is_err());
+        assert!(ok("INSERT INTO own_again (to_device, own_ref, until_ms) VALUES (zeroblob(15), x'01', 9)").is_err());
         // M1b §3.7 rule 2: the days counted on a session, none at first, and the tick that counted
         ok("INSERT INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, updated_ms) VALUES (zeroblob(16), zeroblob(16), zeroblob(32), zeroblob(16), 2, 2, x'01', 1)").unwrap();
         let q: Option<i64> = c.query_row("SELECT quiet_days FROM session", [], |r| r.get(0)).unwrap();
@@ -347,7 +360,7 @@ mod tests {
         ok("INSERT INTO session_day (id, last_ms) VALUES (1, 1)").unwrap();
         assert!(ok("INSERT INTO session_day (id, last_ms) VALUES (2, 1)").is_err());
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "identity_due", "pending_receipt", "link_contact_device", "held_setup", "prekey_waiting", "session_day"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "own_aks_lag", "own_rebuild", "own_again", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "identity_due", "pending_receipt", "link_contact_device", "held_setup", "prekey_waiting", "session_day"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
