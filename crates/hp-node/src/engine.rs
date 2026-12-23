@@ -15,13 +15,13 @@ use hp_identity::manifest::ManifestDecision;
 use hp_identity::Account;
 use hp_link::{LinkEvent, LinkManager, ManagerConfig, ManagerHandle};
 use hp_platform::{KeyVault, LanIf, UserAuth};
-use hp_route::{Input as RIn, Output as ROut, PersistChange, RouteEvent, Router, RouteParams, TagSource};
+use hp_route::{Input as RIn, Output as ROut, OwnKept, OwnPlace, PersistChange, RouteEvent, Router, RouteParams, TagSource};
 use hp_session::opener::InviteOpener;
 use hp_session::setup::{self, SetupTo};
 use hp_session::store::{self as sstore, OutRow};
 use hp_session::{Device, Event as SEv, Known, NoTrace, SessionError};
 use hp_store::sql::{params, OptionalExtension};
-use hp_store::{BucketKind, RelayOp, Store};
+use hp_store::{BucketKind, OwnRow, RelayOp, Store};
 use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, ENVELOPE_LEN, FRAME_M_PLAIN, LINK_IDLE_TIMEOUT, LINK_KEEPALIVE, POSTAGE_BITS_MSG, RECEIPT_BATCH, TYPING_RESEND, TYPING_TIMEOUT};
 use hp_wire::session::{ctype, ContentObject, Envelope, SetupMode};
 use hp_wire::{AddressKeySet, Bundle, Frame, FrameSize, Invite, InviteKind, RequestBody};
@@ -329,11 +329,13 @@ struct Live {
     acks_after: Vec<([u8; 16], [u8; 16])>,
     /// Delivered bundles without an ack secret: (bundle, consumed?).
     no_ack_after: Vec<([u8; 16], bool)>,
-    /// Own bundles of an earlier run: (bundle, ack secret, when it first went to a stranger).
-    own_after: Vec<(Bundle, Option<[u8; 16]>, Option<u64>)>,
-    /// M5a §5.3: own bundles that go to a stranger for the first time, and when; written to their
-    /// outbox rows before the frame that carries them leaves (`store_given`).
-    given: Vec<([u8; 16], u64)>,
+    /// Own bundles of an earlier run that no stranger had, as far as `relay.db` knows.
+    own_after: Vec<OwnUnseen>,
+    /// The last relay commit failed: the frames that go with it wait (`Engine::store_and_flush`).
+    relay_behind: bool,
+    /// Own bundles that have ended in the router. The row of each in `relay.db` goes once the outbox
+    /// row has gone (`write_relay`).
+    own_ended: BTreeSet<[u8; 16]>,
     built_rows: Vec<(i64, Bundle, Vec<u64>)>,
     purged: Vec<[u8; 16]>,
     carried: Vec<[u8; 16]>,
@@ -1053,11 +1055,17 @@ impl Engine {
         router.step(RIn::SetSources { own: TagSource { tag_key: SecretBytes::from_array(*aks.tag_key.expose_secret()), device_id: account.device.device_id }, duties: Vec::new() }, self.plat.clock.now_ms(), &mut *self.plat.rng);
         // the persisted relay store back into the router (M3 spec §5.2)
         let now = self.plat.clock.now_ms();
-        let carried = store.relay().items(BucketKind::Carried).map_err(|e| format!("relay: {e:?}"))?;
+        // with the own bundles that a stranger had, in the order they were written: a restart must
+        // not tell an author from a relay (HLD §9)
+        let (again, own_after) = own_bundles(&mut store).map_err(|e| format!("own bundles: {e:?}"))?;
+        let carried = store.relay().carried().map_err(|e| format!("relay: {e:?}"))?;
         let mailbox = store.relay().items(BucketKind::Mailbox).map_err(|e| format!("relay: {e:?}"))?;
-        let restored = carried.len() + mailbox.len();
-        for (_, _, blob) in carried {
-            router.step(RIn::Restore { blob, mailbox: None }, now, &mut *self.plat.rng);
+        let restored = carried.len() + mailbox.len() + again.len();
+        let mut rows: Vec<RestoredRow> = carried.into_iter().map(|(at, id, blob)| (at, id, RIn::Restore { blob, mailbox: None })).collect();
+        rows.extend(again);
+        rows.sort_by_key(|r| (r.0, r.1));
+        for (_, _, row) in rows {
+            router.step(row, now, &mut *self.plat.rng);
         }
         for (owner, _, blob) in mailbox {
             // M5a §5.4: a mailbox bucket's owner is the served account's id
@@ -1065,7 +1073,7 @@ impl Engine {
             router.step(RIn::Restore { blob, mailbox: Some(o) }, now, &mut *self.plat.rng);
         }
         if restored > 0 {
-            trace(format_args!("{restored} relay bundles restored"));
+            trace(format_args!("{restored} bundles restored"));
         }
         // M5a §5.4: the duties after the restore (their buckets' bundles stay; the quotas trim them)
         router.step(RIn::SetDuties(crate::duty::router_duties(&store)), now, &mut *self.plat.rng);
@@ -1149,8 +1157,9 @@ impl Engine {
             pace: HashMap::new(),
             acks_after: Vec::new(),
             no_ack_after: Vec::new(),
-            own_after: Vec::new(),
-            given: Vec::new(),
+            own_after,
+            relay_behind: false,
+            own_ended: BTreeSet::new(),
             built_rows: Vec::new(),
             purged: Vec::new(),
             carried: Vec::new(),
@@ -1301,8 +1310,9 @@ impl Engine {
                 }
             });
         }
+        // the own bundles of `own_after` go to the router with the first commit (§5.2)
         if let Some(live) = self.live.as_mut() {
-            live.own_bundles_again();
+            live.dirty = true;
         }
         self.policy(true);
     }
@@ -1925,14 +1935,13 @@ impl Engine {
                 trace(format_args!("link {l}: queues {:?}, sendable {:?}, not sendable {c:?}", live.router.queued(*l), live.router.sendable(*l)));
             }
         }
-        for l in self.lan_links.iter().copied().collect::<Vec<_>>() {
-            let outs = live.router.step(RIn::Pull { link: l, max_frames: 64 }, now, &mut *self.plat.rng);
-            live.handle_router(outs, now, &mut *self.plat.rng);
-        }
+        live.pull_links(&self.lan_links, now, &mut *self.plat.rng);
         // tests only: the work so far at the simulated device's speed, before frames go
         self.sim_catch_up();
+        if !self.store_and_flush(now) {
+            return;
+        }
         let Some(live) = self.live.as_mut() else { return };
-        live.flush_frames(self.links.as_ref(), now);
         // delivered receipts, batched (RECEIPT_BATCH)
         let due: Vec<[u8; 32]> = live.receipts.iter().filter(|(_, (t, _))| now >= t + RECEIPT_BATCH.as_millis() as u64).map(|(k, _)| *k).collect();
         for peer in due {
@@ -2457,6 +2466,35 @@ impl Engine {
         }
     }
 
+    /// ONE transaction on the relay DB with the router's store changes (M3 spec §5.2), then the
+    /// frames. In this order: what a neighbour has seen of a bundle, a stop must not make undone.
+    /// Otherwise an author would come back with copies it gave away, or a relay would and the author
+    /// not, and that tells them apart (HLD §9). If the transaction fails, the frames wait for the next
+    /// one. `false`: the engine stopped here (a crash point).
+    fn store_and_flush(&mut self, now: u64) -> bool {
+        if self.live.as_ref().is_some_and(|l| l.router_has_changes()) {
+            if self.crash_here(1) {
+                return false;
+            }
+            if let Some(live) = self.live.as_mut() {
+                let was_behind = live.relay_behind;
+                if let Err(e) = live.persist_relay(now) {
+                    // told once, not at each new try
+                    if !was_behind {
+                        err(&self.ev, None, ErrorKind::Storage, &format!("relay commit: {e:?}"));
+                    }
+                    return true;
+                }
+            }
+        }
+        if let Some(live) = self.live.as_mut() {
+            // also when what could not be written is gone by itself (its ack came): nothing waits
+            live.relay_behind = false;
+            live.flush_frames(self.links.as_ref(), now);
+        }
+        true
+    }
+
     fn commit_and_release(&mut self) {
         let now = self.now();
         // M4 §15.15: a link bound to a device that a command, an op or the upkeep of this step
@@ -2472,25 +2510,12 @@ impl Engine {
             // (a new link's `Hello` and `Interest`, a `Summary` answering the peer's, the bundles
             // they unblock) changed nothing to commit, so it was not pulled: each step of a new
             // link's opening exchange waited up to 250 ms. The router's store changes are
-            // committed first, as on the full path below.
-            let pending = self.live.as_ref().is_some_and(|l| l.router_has_changes());
-            if pending && self.crash_here(1) {
-                return;
-            }
+            // committed before the frames leave, as on the full path below.
             if let Some(live) = self.live.as_mut() {
-                if pending && let Err(e) = live.persist_relay(now) {
-                    err(&self.ev, None, ErrorKind::Storage, &format!("relay commit: {e:?}"));
-                    return;
-                }
-                for l in self.lan_links.iter().copied().collect::<Vec<_>>() {
-                    let outs = live.router.step(RIn::Pull { link: l, max_frames: 64 }, now, &mut *self.plat.rng);
-                    live.handle_router(outs, now, &mut *self.plat.rng);
-                }
+                live.pull_links(&self.lan_links, now, &mut *self.plat.rng);
             }
             self.sim_catch_up();
-            if let Some(live) = self.live.as_mut() {
-                live.flush_frames(self.links.as_ref(), now);
-            }
+            self.store_and_flush(now);
             return;
         }
         if self.live.as_ref().is_some_and(|l| l.queued_aks.is_some()) && self.crash_here(3) {
@@ -2651,6 +2676,8 @@ impl Engine {
             live.id_missed = id_missed;
             // what an own device read is not said twice: the next commit writes it
             live.own_reads = own_reads;
+            // these bundles are over: the next commit deletes their rows
+            live.purged = purged;
             // nor did any frame leave
             live.read_sent.clear();
             // the mark says whether they were written: a checkpoint can fail after the commit
@@ -2692,27 +2719,12 @@ impl Engine {
             return;
         }
         let Some(live) = self.live.as_mut() else { return };
-        if live.router_has_changes() && self.crash_here(1) {
-            return;
-        }
-        let Some(live) = self.live.as_mut() else { return };
-        // ONE transaction on the relay DB: the router's store changes (M3 spec §5.2)
-        if let Err(e) = live.persist_relay(now) {
-            live.repair.lists_released(false);
-            live.read_sent.clear();
-            err(&self.ev, None, ErrorKind::Storage, &format!("relay commit: {e:?}"));
-            return;
-        }
         // release
         live.repair.lists_released(true);
         live.stats_flow += sync_frames.len() as u64;
         live.frames.extend(sync_frames);
-        for (b, ack, given) in std::mem::take(&mut live.own_after) {
-            let own = match given {
-                Some(given_ms) => RIn::OwnAgain { bundle: b, ack_secret: ack, given_ms },
-                None => RIn::Own { bundle: b, ack_secret: ack },
-            };
-            let outs = live.router.step(own, now, &mut *self.plat.rng);
+        for (bundle, ack_secret) in std::mem::take(&mut live.own_after) {
+            let outs = live.router.step(RIn::OwnAgain { bundle, ack_secret, kept: None }, now, &mut *self.plat.rng);
             live.handle_router(outs, now, &mut *self.plat.rng);
         }
         if !built.is_empty() {
@@ -2765,11 +2777,11 @@ impl Engine {
         for f in fx {
             live.emit_effect(&f, &self.ev);
         }
-        for l in self.lan_links.iter().copied().collect::<Vec<_>>() {
-            let outs = live.router.step(RIn::Pull { link: l, max_frames: 64 }, now, &mut *self.plat.rng);
-            live.handle_router(outs, now, &mut *self.plat.rng);
+        live.pull_links(&self.lan_links, now, &mut *self.plat.rng);
+        if !self.store_and_flush(now) {
+            return;
         }
-        live.flush_frames(self.links.as_ref(), now);
+        let Some(live) = self.live.as_mut() else { return };
         // identity work (its own transactions), then bundles to build
         live.apply_bindings(now, &mut *self.plat.rng);
         // §15.34: a link that a session-authenticated binding bound to a contact device is that
@@ -3364,6 +3376,51 @@ fn address_of(store: &Store, account: &Account, contacts: &BTreeMap<[u8; 32], Co
     }
 }
 
+/// A row of `relay.db` at a start: when it was written, its bundle, the router's input.
+type RestoredRow = (u64, [u8; 16], RIn);
+/// An own bundle and its ack secret.
+type OwnUnseen = (Bundle, Option<[u8; 16]>);
+
+/// The own bundles of the runs before this one (crash recovery, §5.2): those a stranger had, each
+/// with the time its row in `relay.db` was written and what goes to the router, and the rest. A
+/// relay row whose bundle the outbox no longer has is deleted.
+fn own_bundles(store: &mut Store) -> Result<(Vec<RestoredRow>, Vec<OwnUnseen>), hp_store::StoreError> {
+    type Row = (i64, Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+    let rows: Vec<Row> = {
+        let mut st = store.conn().prepare("SELECT out_id, envelope, bundle, ack_secret_sealed FROM outbox WHERE bundle IS NOT NULL ORDER BY out_id")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?
+    };
+    let mut kept: BTreeMap<[u8; 16], OwnRow> = store.relay().own_rows()?.into_iter().map(|r| (r.item_id, r)).collect();
+    let (mut again, mut new) = (Vec::new(), Vec::new());
+    for (row, env, b, ack) in rows {
+        let Ok(bundle) = Bundle::decode(&b) else { continue };
+        // M4 §15.15: a bundle sent without postage on a link of the previous run is built
+        // again (stamped: no link is bound at a start)
+        if hp_crypto::postage_bits(bundle.bundle_id(), bundle.postage_nonce()) < u32::from(POSTAGE_BITS_MSG) {
+            store.conn().execute("UPDATE outbox SET bundle = NULL, bundle_id = NULL WHERE out_id = ?1", [row])?;
+            continue;
+        }
+        let ack_secret = ack.and_then(|s| store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &s).ok()).and_then(|v| <[u8; 16]>::try_from(v.expose_secret()).ok());
+        match kept.remove(bundle.bundle_id()) {
+            Some(k) => {
+                let place = match k.place {
+                    0 => OwnPlace::Held,
+                    1 => OwnPlace::Aside,
+                    _ => OwnPlace::Dropped,
+                };
+                let kept = Some(OwnKept { given_ms: k.given_ms, copies: k.copies, handed_on: k.handed_on, place });
+                again.push((k.written_ms, k.item_id, RIn::OwnAgain { bundle, ack_secret, kept }));
+            }
+            None => new.push((bundle, ack_secret)),
+        }
+    }
+    let gone: Vec<RelayOp<'_>> = kept.keys().map(|item_id| RelayOp::RemoveOwn { item_id }).collect();
+    if !gone.is_empty() {
+        store.relay().apply(&gone)?;
+    }
+    Ok((again, new))
+}
+
 /// The outbox rows of a send to `peer` (its session events, `emit_rows`): one per envelope, to
 /// the device the session names, and the id of the message sent, if any. A content chunk for every
 /// device of the peer (`to = None`) goes on the peer's account tag. Those for an own other device
@@ -3757,23 +3814,48 @@ impl Live {
     /// Writes the router's relay-store changes in one relay transaction (M3 spec §5.2). Buckets:
     /// `Carried` for relay copies, `Mailbox` with the owner's account id for mailbox copies (M5a §5.4).
     fn router_has_changes(&self) -> bool {
-        self.router.persist_pending()
+        self.router.persist_pending() || self.own_ended.iter().any(|id| !self.in_outbox(id))
     }
 
+    /// Whether the outbox has a row for this bundle. A store that cannot say counts as yes.
+    fn in_outbox(&self, bundle_id: &[u8; 16]) -> bool {
+        self.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM outbox WHERE bundle_id = ?1)", [&bundle_id[..]], |r| r.get(0)).unwrap_or(true)
+    }
+
+    /// The router's store changes, in one relay transaction (M3 spec §5.2). If it fails they wait for
+    /// the next one.
     fn persist_relay(&mut self, now: u64) -> Result<(), hp_store::StoreError> {
         let changes = self.router.persist_changes();
-        if changes.is_empty() {
-            return Ok(());
+        // Of an own bundle that has ended, the row here goes after the one in the outbox: a stop
+        // between the two would bring its author back as if no stranger had had it (M5a §5.3)
+        for c in &changes {
+            if let PersistChange::Own { id, kept } = c {
+                if kept.is_none() { self.own_ended.insert(*id) } else { self.own_ended.remove(id) };
+            }
         }
+        let gone: Vec<[u8; 16]> = self.own_ended.iter().filter(|id| !self.in_outbox(id)).copied().collect();
+        let r = self.write_relay(&changes, &gone, now);
+        if r.is_ok() {
+            self.own_ended.retain(|id| !gone.contains(id));
+        }
+        self.relay_behind = r.is_err();
+        if self.relay_behind {
+            self.router.persist_failed();
+        }
+        r
+    }
+
+    fn write_relay(&mut self, changes: &[PersistChange], gone: &[[u8; 16]], now: u64) -> Result<(), hp_store::StoreError> {
         let q = self.router.quotas();
         let item = 7 + 480 + hp_wire::consts::RELAY_ITEM_OVERHEAD;
         let relay = self.store.relay();
         let carried = relay.ensure_bucket(BucketKind::Carried, b"", (q.relay / 480 + 1) * item)?;
         let mut buckets: HashMap<Option<[u8; 32]>, i64> = HashMap::new();
         buckets.insert(None, carried);
-        for c in &changes {
+        for c in changes {
             let m = match c {
                 PersistChange::Put { mailbox, .. } | PersistChange::Remove { mailbox, .. } => *mailbox,
+                PersistChange::Own { .. } => None,
             };
             if let Some(o) = m
                 && !buckets.contains_key(&m)
@@ -3791,7 +3873,21 @@ impl Live {
                     Some(RelayOp::Put { bucket: *buckets.get(mailbox)?, item_id: id, rank: 0, arrival_ms: now, expires_ms: *expires_ms, bytes: blob })
                 }
                 PersistChange::Remove { id, mailbox } => Some(RelayOp::Remove { bucket: *buckets.get(mailbox)?, item_id: id }),
+                PersistChange::Own { id, kept: Some(k) } => Some(RelayOp::PutOwn(OwnRow {
+                    item_id: *id,
+                    written_ms: now,
+                    given_ms: k.given_ms,
+                    copies: k.copies,
+                    handed_on: k.handed_on,
+                    place: match k.place {
+                        OwnPlace::Held => 0,
+                        OwnPlace::Aside => 1,
+                        OwnPlace::Dropped => 2,
+                    },
+                })),
+                PersistChange::Own { kept: None, .. } => None,
             })
+            .chain(gone.iter().map(|item_id| RelayOp::RemoveOwn { item_id }))
             .collect();
         let rejected = relay.apply(&ops)?;
         if rejected > 0 {
@@ -4309,7 +4405,6 @@ impl Live {
                     }
                 }
                 ROut::Event(RouteEvent::Purged { bundle_id }) => self.purged.push(bundle_id),
-                ROut::Event(RouteEvent::Given { bundle_id, at_ms }) => self.given.push((bundle_id, at_ms)),
                 ROut::Event(RouteEvent::Received { bundle_id, link: Some(l) }) => {
                     if self.recv_link.len() > 4096 {
                         self.recv_link.clear();
@@ -4873,52 +4968,20 @@ impl Live {
         }
     }
 
-    /// M5a §5.3: when an own bundle first went to a stranger, in its outbox row's `created_ms`, below
-    /// 0 to tell it from the time the row was made (of no use once the bundle is built). Before the
-    /// frames go, so that after a stop its 72 h go on and do not begin again. A failed write is tried
-    /// again with the next frames.
-    fn store_given(&mut self) {
-        if self.given.is_empty() {
+    /// The router's frames for these links. None while frames wait for a relay commit that failed:
+    /// they must not pile up.
+    fn pull_links(&mut self, links: &BTreeSet<u64>, now: u64, rng: &mut dyn CryptoRng) {
+        if self.relay_behind {
             return;
         }
-        let given = std::mem::take(&mut self.given);
-        let r = self.store.transaction(|tx, _| {
-            for (id, at) in &given {
-                tx.execute("UPDATE outbox SET created_ms = ?1 WHERE bundle_id = ?2 AND created_ms >= 0", params![-(*at as i64), &id[..]])?;
-            }
-            Ok(())
-        });
-        if let Err(e) = r {
-            trace(format_args!("the first hand-over of {} bundles not stored: {e:?}", given.len()));
-            self.given = given;
+        for link in links {
+            let outs = self.router.step(RIn::Pull { link: *link, max_frames: 64 }, now, rng);
+            self.handle_router(outs, now, rng);
         }
     }
 
-    /// Own bundles: the committed ones go to the router again with the next commit, the rest are
-    /// built (crash recovery, §5.2).
-    fn own_bundles_again(&mut self) {
-        type Row = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, i64);
-        let rows: Vec<Row> = {
-            let Ok(mut st) = self.store.conn().prepare("SELECT out_id, envelope, bundle, ack_secret_sealed, created_ms FROM outbox WHERE bundle IS NOT NULL") else { return };
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map(|it| it.flatten().collect()).unwrap_or_default()
-        };
-        for (row, env, b, ack, created) in rows {
-            let Some(b) = b.and_then(|b| Bundle::decode(&b).ok()) else { continue };
-            // M4 §15.15: a bundle sent without postage on a link of the previous run is built
-            // again (stamped: no link is bound at a start)
-            if hp_crypto::postage_bits(b.bundle_id(), b.postage_nonce()) < u32::from(POSTAGE_BITS_MSG) {
-                let _ = self.store.conn().execute("UPDATE outbox SET bundle = NULL, bundle_id = NULL WHERE out_id = ?1", [row]);
-                continue;
-            }
-            let ack = ack.and_then(|s| self.store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &s).ok()).and_then(|v| <[u8; 16]>::try_from(v.expose_secret()).ok());
-            // M5a §5.3: a time below 0 is when the bundle first went to a stranger (`store_given`)
-            self.own_after.push((b, ack, (created < 0).then(|| created.unsigned_abs())));
-        }
-        self.dirty = true;
-    }
-
+    /// Only from `Engine::store_and_flush`.
     fn flush_frames(&mut self, links: Option<&ManagerHandle>, now: u64) {
-        self.store_given();
         let Some(l) = links else {
             self.frames.clear();
             return;
@@ -8806,6 +8869,10 @@ mod forget_hold_tests {
         assert!(late.open() > 0, "the request's own proof is being made");
         let fragments = |eng: &Engine| -> (i64, i64) { eng.live.as_ref().unwrap().store.conn().query_row("SELECT count(*), count(bundle) FROM outbox WHERE kind = 2", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
         let end = std::time::Instant::now() + std::time::Duration::from_secs(900);
+        // held back; or every fragment has its postage: it is stored, in the step under way (`built`),
+        // in line for the engine, or the last one just about to be. (A fast PC mints all of them
+        // before the engine has stored the first few.) What is open is read before what is in line
+        let held = |inputs: &tokio::sync::mpsc::UnboundedReceiver<super::EngineInput>, last: (i64, i64), built: i64| late.open() > 0 || last.0 > 0 && last.1 + built + inputs.len() as i64 + 1 >= last.0;
         let (mut proof, mut last) = (false, (0, 0));
         while last.0 == 0 || last.0 > last.1 {
             assert!(std::time::Instant::now() < end, "proof {proof}, fragments {last:?}");
@@ -8816,13 +8883,13 @@ mod forget_hold_tests {
             proof |= matches!(i, super::EngineInput::FirstRequestBuilt(..));
             // until the last fragment has its postage, the late stamps wait: before and after each
             // step of the engine
-            let minted = matches!(&i, super::EngineInput::Built(_)) && last.1 + 1 >= last.0;
-            assert!(minted || late.open() > 0, "before a step: proof {proof}, fragments {last:?}");
+            let built = i64::from(matches!(&i, super::EngineInput::Built(_)));
+            assert!(held(&inputs, last, built), "before a step: proof {proof}, fragments {last:?}");
             eng.input(i);
-            assert!(minted || late.open() > 0, "in a step: proof {proof}, fragments {last:?}");
+            assert!(held(&inputs, last, built), "in a step: proof {proof}, fragments {last:?}");
             eng.commit_and_release();
             last = fragments(&eng);
-            assert!(last.0 > 0 && last.1 + 1 >= last.0 || late.open() > 0, "after a step: proof {proof}, fragments {last:?}");
+            assert!(held(&inputs, last, 0), "after a step: proof {proof}, fragments {last:?}, {} in line", inputs.len());
         }
         assert!(proof && last.0 > 1);
         // and no longer than that
@@ -13910,7 +13977,7 @@ mod own_copy_tests {
 #[cfg(test)]
 mod given_tests {
     use super::own_fixture::{linked, Own, B, T0};
-    use super::{params, Config, Engine, Platform, RIn, ROut};
+    use super::{params, Config, Engine, OwnRow, Platform, RIn, ROut, RelayOp, Store};
     use crate::power::{Clock, SimulatedPower};
     use hp_crypto::test_rng::TestRng;
     use hp_platform::{KeyVault, NoAuth};
@@ -13949,31 +14016,33 @@ mod given_tests {
         let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
         e.open_existing().unwrap();
         // as `after_account` does, without its links
-        e.live.as_mut().unwrap().own_bundles_again();
+        e.live.as_mut().unwrap().dirty = true;
         e.commit_and_release();
         (e, rt)
     }
 
-    /// Link 7 from E's router to a stranger's, for `secs`: how many bundles the stranger got. The
-    /// rows are read before the engine would send the frames.
+    /// Link 7 from E's router to a stranger's, for `secs`: how many bundles the stranger got.
     fn meet(eng: &mut Engine, now: u64, secs: u64) -> usize {
         let mut rng = TestRng::seeded(8);
         let mut s = Router::new(RouteParams::production(), now);
         s.step(RIn::SetSources { own: TagSource { tag_key: hp_crypto::SecretBytes::from_array([0x51; 32]), device_id: [0x52; 16] }, duties: vec![] }, now, &mut rng);
         let up = || RIn::LinkUp { link: 7, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false };
         s.step(up(), now, &mut rng);
-        let live = eng.live.as_mut().unwrap();
-        live.router.step(up(), now, &mut rng);
+        eng.live.as_mut().unwrap().router.step(up(), now, &mut rng);
         let mut got = 0;
         for k in 0..secs {
             let now = now + k * 1_000;
             s.step(RIn::Tick, now, &mut rng);
+            let live = eng.live.as_mut().unwrap();
             let outs = live.router.step(RIn::Tick, now, &mut rng);
             live.handle_router(outs, now, &mut rng);
             for _ in 0..4 {
-                let outs = live.router.step(RIn::Pull { link: 7, max_frames: 64 }, now, &mut rng);
-                live.handle_router(outs, now, &mut rng);
-                for (_, plaintext) in std::mem::take(&mut live.frames) {
+                let live = eng.live.as_mut().unwrap();
+                live.pull_links(&[7].into(), now, &mut rng);
+                let frames = live.frames.clone();
+                eng.store_and_flush(now);
+                let live = eng.live.as_mut().unwrap();
+                for (_, plaintext) in frames {
                     let before = s.stores().held.len();
                     s.step(RIn::Frame { link: 7, plaintext }, now, &mut rng);
                     got += s.stores().held.len() - before;
@@ -13985,32 +14054,28 @@ mod given_tests {
                     }
                 }
             }
-            live.flush_frames(None, now);
         }
         got
     }
 
-    fn created(eng: &Engine, id: &[u8; 16]) -> i64 {
-        eng.live.as_ref().unwrap().store.conn().query_row("SELECT created_ms FROM outbox WHERE bundle_id = ?1", [&id[..]], |r| r.get(0)).unwrap()
+    /// What `relay.db` has of an own bundle.
+    fn kept(eng: &mut Engine, id: &[u8; 16]) -> Option<OwnRow> {
+        eng.live.as_mut().unwrap().store.relay().own_rows().unwrap().into_iter().find(|r| r.item_id == *id)
     }
 
-    #[test]
-    fn the_72_h_of_an_own_bundle_go_on_after_a_restart() {
-        let o = linked("given-72h", 91);
-        let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
-        let mut rng = TestRng::seeded(9);
-        // two built rows: a header of 30 days, and one that ends 72 h after its build
-        let ids: Vec<[u8; 16]> = [30u32, 3]
-            .into_iter()
-            .map(|days| {
-                let k = days as u8;
+    /// Own bundles in the outbox, each with a header of so many days.
+    fn queue(store: &mut Store, days: &[u32]) -> Vec<[u8; 16]> {
+        days.iter()
+            .enumerate()
+            .map(|(k, days)| {
+                let k = k as u8 + 1;
                 let mut b = Bundle::new(
                     BundleKind::Msg,
                     BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: (T0 / 60_000) as u32 + days * 24 * 60, postage_nonce: [0; 8], tags: [[k; 8]; 5], payload: Payload::Sealed(Box::new([k; 408])) },
                 )
                 .unwrap();
                 b.set_postage_nonce(hp_crypto::postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
-                store_e
+                store
                     .transaction(|tx, _| {
                         Ok(tx.execute(
                             "INSERT INTO outbox (envelope, to_account, created_ms, bundle, bundle_id, expiry_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -14020,25 +14085,40 @@ mod given_tests {
                     .unwrap();
                 *b.bundle_id()
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn the_72_h_of_an_own_bundle_go_on_after_a_restart() {
+        let o = linked("given-72h", 91);
+        let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
+        let mut rng = TestRng::seeded(9);
+        // two built rows: a header of 30 days, and one that ends 72 h after its build
+        let ids = queue(&mut store_e, &[30, 3]);
         hp_session::store::commit_rows(&mut store_e, &mut { dev_e }, &[], T0, &mut rng, |_| Ok(())).unwrap();
         drop(store_e);
 
         let first = T0 + 10 * HOUR;
         let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), first);
-        assert_eq!(created(&eng, &ids[0]), T0 as i64, "not given yet");
+        assert_eq!(kept(&mut eng, &ids[0]), None, "not given yet");
         assert!(meet(&mut eng, first, 40) >= 2);
-        let at = -created(&eng, &ids[0]);
-        assert!((first as i64..first as i64 + 40_000).contains(&at), "{at}");
-        assert_eq!(created(&eng, &ids[1]), T0 as i64, "its header ends within 72 h: nothing to keep");
+        let row = kept(&mut eng, &ids[0]).unwrap();
+        assert!((first..first + 40_000).contains(&row.given_ms), "{row:?}");
+        assert!(row.copies < 8, "{row:?}");
+        assert!(kept(&mut eng, &ids[1]).is_some());
+        // a row whose bundle left the outbox (the power went before the relay commit)
+        let gone = OwnRow { item_id: [0xEE; 16], ..row };
+        eng.live.as_mut().unwrap().store.relay().apply(&[RelayOp::PutOwn(gone)]).unwrap();
         let Engine { plat, .. } = eng;
         drop(rt);
 
-        // a restart does not begin them again
+        // a restart does not begin them again, nor give the copies back
         let (mut eng, rt) = start(&dirs[0], plat.vault, first + 71 * HOUR);
         assert!(eng.live.as_ref().unwrap().router.holds(&ids[0]));
+        assert_eq!(kept(&mut eng, &gone.item_id), None);
+        assert_eq!(eng.live.as_ref().unwrap().router.stores().held[&ids[0]].copies, row.copies);
         meet(&mut eng, first + 71 * HOUR, 40);
-        assert_eq!(-created(&eng, &ids[0]), at, "nor does a second hand-over");
+        assert_eq!(kept(&mut eng, &ids[0]).unwrap().given_ms, row.given_ms, "nor does a second hand-over");
         let Engine { plat, .. } = eng;
         drop(rt);
         let (mut eng, rt) = start(&dirs[0], plat.vault, first + 73 * HOUR);
@@ -14049,6 +14129,221 @@ mod given_tests {
         for d in dirs {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// M5a §5.3: a hand-over is in `relay.db` before its frame leaves; if it cannot be written the
+    /// frames wait, no more are taken from the router, and they leave with the next commit.
+    #[test]
+    fn a_hand_over_is_written_before_its_frame_leaves() {
+        let o = linked("given-first", 92);
+        let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
+        let mut rng = TestRng::seeded(9);
+        let ids = queue(&mut store_e, &[30]);
+        hp_session::store::commit_rows(&mut store_e, &mut { dev_e }, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop(store_e);
+        let now = T0 + HOUR;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now);
+        let broken = |eng: &mut Engine, on: bool| eng.live.as_mut().unwrap().store.relay().fail_writes_for_test(on).unwrap();
+        broken(&mut eng, true);
+        // the stranger's router asks and answers as in `meet`, only this side's store fails
+        let mut s = Router::new(RouteParams::production(), now);
+        let up = || RIn::LinkUp { link: 7, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false };
+        s.step(up(), now, &mut rng);
+        eng.live.as_mut().unwrap().router.step(up(), now, &mut rng);
+        let mut seen = 0;
+        let mut waits = None;
+        for k in 0..40u64 {
+            let now = now + k * 1_000;
+            s.step(RIn::Tick, now, &mut rng);
+            for o in s.step(RIn::Pull { link: 7, max_frames: 64 }, now, &mut rng) {
+                if let ROut::Frame { plaintext, .. } = o {
+                    let outs = eng.live.as_mut().unwrap().router.step(RIn::Frame { link: 7, plaintext }, now, &mut rng);
+                    eng.live.as_mut().unwrap().handle_router(outs, now, &mut rng);
+                }
+            }
+            let live = eng.live.as_mut().unwrap();
+            let outs = live.router.step(RIn::Tick, now, &mut rng);
+            live.handle_router(outs, now, &mut rng);
+            live.pull_links(&[7].into(), now, &mut rng);
+            let frames = live.frames.clone();
+            eng.store_and_flush(now);
+            let live = eng.live.as_mut().unwrap();
+            if live.relay_behind {
+                assert_eq!(live.frames, frames, "they wait");
+                assert_eq!(*waits.get_or_insert(frames.len()), frames.len(), "and do not pile up");
+                continue;
+            }
+            seen += frames.len();
+            for (_, plaintext) in frames {
+                s.step(RIn::Frame { link: 7, plaintext }, now, &mut rng);
+            }
+        }
+        assert!(seen > 0, "the frames before the hand-over went");
+        assert!(waits.is_some_and(|n| n > 0) && !s.stores().held.contains_key(&ids[0]));
+        broken(&mut eng, false);
+        eng.store_and_flush(now + 41_000);
+        let live = eng.live.as_ref().unwrap();
+        assert!(!live.relay_behind && live.frames.is_empty());
+        assert!(kept(&mut eng, &ids[0]).is_some());
+        drop((eng, rt));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+
+    /// The change that could not be written is undone by itself (its ack came), and the
+    /// disk works again: the links must be served again.
+    #[test]
+    fn links_are_served_again_once_what_could_not_be_written_is_gone() {
+        let o = linked("behind", 93);
+        let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
+        let mut rng = TestRng::seeded(9);
+        hp_session::store::commit_rows(&mut store_e, &mut { dev_e }, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop(store_e);
+        let now = T0 + HOUR;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now);
+        eng.store_and_flush(now);
+        eng.live.as_mut().unwrap().store.relay().fail_writes_for_test(true).unwrap();
+        // a foreign bundle arrives and cannot be written
+        let secret = [3u8; 16];
+        let mut b = Bundle::new(
+            BundleKind::Msg,
+            BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: (now / 60_000) as u32 + 24 * 60, postage_nonce: [0; 8], tags: [[1; 8], [2; 8], [3; 8], [4; 8], hp_route::commit_of(&secret)], payload: Payload::Sealed(Box::new([5; 408])) },
+        )
+        .unwrap();
+        b.set_postage_nonce(hp_crypto::postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
+        let live = eng.live.as_mut().unwrap();
+        let outs = live.router.step(RIn::OracleBundle { bundle: b }, now, &mut rng);
+        live.handle_router(outs, now, &mut rng);
+        eng.store_and_flush(now);
+        assert!(eng.live.as_ref().unwrap().relay_behind);
+        // its ack
+        let live = eng.live.as_mut().unwrap();
+        let outs = live.router.step(RIn::OracleAck { ack_secret: secret }, now, &mut rng);
+        live.handle_router(outs, now, &mut rng);
+        // the disk works again
+        live.store.relay().fail_writes_for_test(false).unwrap();
+        eng.commit_and_release();
+        // a new link, an hour of ticks
+        eng.live.as_mut().unwrap().router.step(RIn::LinkUp { link: 7, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, now, &mut rng);
+        let mut n = 0;
+        for k in 0..3_600u64 {
+            let at = now + k * 1_000;
+            let live = eng.live.as_mut().unwrap();
+            let outs = live.router.step(RIn::Tick, at, &mut rng);
+            live.handle_router(outs, at, &mut rng);
+            live.pull_links(&[7].into(), at, &mut rng);
+            n += live.frames.len();
+            eng.store_and_flush(at);
+        }
+        let behind = eng.live.as_ref().unwrap().relay_behind;
+        drop((eng, rt));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        assert!(n > 0 && !behind, "{n} frames in an hour, relay_behind {behind}");
+    }
+
+    /// M5a §5.3: an own bundle's row in `relay.db` goes after its row in the outbox. The other way
+    /// round, a stop in between brings its author back as new. `failed`: the main commit with the
+    /// ack failed; else a tick comes between the ack and the main commit. Returns the row left in
+    /// `relay.db`, the bundle's copies before the stop, and those after the next start.
+    fn acked_then_stopped(failed: bool) -> (Option<OwnRow>, u8, Option<u8>) {
+        let o = linked(if failed { "ack-failed" } else { "ack-batch" }, 94);
+        let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
+        let mut rng = TestRng::seeded(9);
+        let secret = [6u8; 16];
+        let mut b = Bundle::new(
+            BundleKind::Msg,
+            BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: (T0 / 60_000) as u32 + 3 * 24 * 60, postage_nonce: [0; 8], tags: [[1; 8], [1; 8], [1; 8], [1; 8], hp_route::commit_of(&secret)], payload: Payload::Sealed(Box::new([1; 408])) },
+        )
+        .unwrap();
+        b.set_postage_nonce(hp_crypto::postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
+        let id = *b.bundle_id();
+        store_e
+            .transaction(|tx, _| {
+                Ok(tx.execute(
+                    "INSERT INTO outbox (envelope, to_account, created_ms, bundle, bundle_id, expiry_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![&[1u8; 408][..], &B[..], T0 as i64, b.encode().to_vec(), &id[..], i64::from(b.expiry()) * 60_000],
+                )?)
+            })
+            .unwrap();
+        hp_session::store::commit_rows(&mut store_e, &mut { dev_e }, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop(store_e);
+        let now = T0 + HOUR;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now);
+        assert!(meet(&mut eng, now, 40) >= 1);
+        let before = kept(&mut eng, &id).unwrap().copies;
+        let at = now + 41_000;
+        let live = eng.live.as_mut().unwrap();
+        let outs = live.router.step(RIn::OracleAck { ack_secret: secret }, at, &mut rng);
+        live.handle_router(outs, at, &mut rng);
+        assert_eq!(live.purged, vec![id]);
+        if failed {
+            let sql = |e: &Engine, s: &str| e.live.as_ref().unwrap().store.conn().execute_batch(s).unwrap();
+            sql(&eng, "CREATE TEMP TRIGGER full BEFORE DELETE ON main.outbox BEGIN SELECT RAISE(ABORT, 'full'); END;");
+            eng.commit_and_release();
+            sql(&eng, "DROP TRIGGER full;");
+            eng.commit_and_release();
+        }
+        eng.tick(at);
+        if failed {
+            eng.commit_and_release();
+        }
+        let own_row = kept(&mut eng, &id);
+        // the engine stops here
+        let Engine { plat, .. } = eng;
+        drop(rt);
+        let (eng, rt) = start(&dirs[0], plat.vault, at + 1_000);
+        let after = eng.live.as_ref().unwrap().router.stores().held.get(&id).map(|h| h.copies);
+        drop((eng, rt));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        (own_row, before, after)
+    }
+
+    #[test]
+    fn an_ack_whose_commit_failed_does_not_give_the_copies_back() {
+        let (row, before, after) = acked_then_stopped(true);
+        assert!(after.is_none_or(|a| a == before), "relay row {row:?}, copies before {before}, after the start {after:?}");
+    }
+
+    #[test]
+    fn a_stop_right_after_an_ack_does_not_give_the_copies_back() {
+        let (row, before, after) = acked_then_stopped(false);
+        assert!(after.is_none_or(|a| a == before), "relay row {row:?}, copies before {before}, after the start {after:?}");
+    }
+
+    /// One storage error of `relay.db` is told once, not at every tick.
+    #[test]
+    fn a_relay_store_that_fails_is_told_once() {
+        let o = linked("told-once", 95);
+        let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
+        let mut rng = TestRng::seeded(9);
+        let ids = queue(&mut store_e, &[3]);
+        hp_session::store::commit_rows(&mut store_e, &mut { dev_e }, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop(store_e);
+        let now = T0 + HOUR;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now);
+        let (ev, mut got) = mpsc::unbounded_channel();
+        eng.ev = ev;
+        eng.live.as_mut().unwrap().store.relay().fail_writes_for_test(true).unwrap();
+        meet(&mut eng, now, 40);
+        for _ in 0..240 {
+            eng.store_and_flush(now + 41_000);
+        }
+        let mut n = 0;
+        while got.try_recv().is_ok() {
+            n += 1;
+        }
+        let _ = ids;
+        drop((eng, rt));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        assert!(n <= 1, "{n} events in a minute of ticks");
     }
 }
 
