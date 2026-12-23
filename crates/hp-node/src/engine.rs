@@ -30,6 +30,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
 use crate::api::{self, Command, CommandId, ConvId, ConversationItem, ErrorKind, Event, MessageId};
+use crate::late::LateStamps;
 use crate::outbound;
 use crate::power::{contribution, router_level, Clock, PowerState};
 use crate::view::{self, Effect};
@@ -444,6 +445,8 @@ struct Live {
     relay_hint: RelayHints,
     /// Rows whose postage is being minted later.
     stamping: BTreeSet<i64>,
+    /// Their queue, which gives way to bundles that were never sent (`late`).
+    late: Arc<LateStamps>,
     /// Link bindings received this iteration.
     bindings_in: Vec<BindingIn>,
     /// §15.34: links newly bound to a contact device this iteration, for the internet node.
@@ -583,6 +586,20 @@ fn direct_links_for(bound: &BTreeMap<u64, DevKey>, lost_bound: &HashMap<u64, (De
             Some(l) => links.push(l),
             None => return Vec::new(),
         }
+    }
+    links.sort_unstable();
+    links.dedup();
+    links
+}
+
+/// M4 §15.16 (the stall fix): the links a bundle still waiting for its postage goes on without it,
+/// once each of `devs` has a bound link: the one device of its row, or, for a content chunk, every
+/// listed device of the account (the rule of [`direct_links_for`], asked again before the minting;
+/// issue #1, 7972878992, cause B, and orch's ruling 7972913017). None while one has no bound link.
+fn links_to_all(bound: &BTreeMap<DevKey, u64>, devs: &[DevKey]) -> Vec<u64> {
+    let mut links: Vec<u64> = devs.iter().map_while(|d| bound.get(d).copied()).collect();
+    if links.len() != devs.len() {
+        return Vec::new();
     }
     links.sort_unstable();
     links.dedup();
@@ -998,6 +1015,7 @@ impl Engine {
             bound_share: Arc::default(),
             relay_hint,
             stamping: BTreeSet::new(),
+            late: Arc::default(),
             bindings_in: Vec::new(),
             contact_bound: Vec::new(),
             deliver_link: None,
@@ -2547,7 +2565,9 @@ impl Engine {
         let sim = self.cfg.sim_cpu;
         for j in jobs {
             let me = self.me.clone();
+            let first = live.late.first_postage(1);
             self.rt.spawn_blocking(move || {
+                let _first = first;
                 let t = std::time::Instant::now();
                 let built = build_request_on(j.kind, j.invite_tag, j.work, j.setup, threads).ok().map(|(req, _)| req);
                 if let (Some(c), Some(req)) = (sim, built.as_ref())
@@ -2562,7 +2582,8 @@ impl Engine {
 
     /// M4 §15.15: own bundles sent without postage whose bound link went down, or that were not
     /// acknowledged within `STAMP_LATER_MS`: their postage is minted off the engine thread, in
-    /// row order, and they are then routed as any own bundle.
+    /// row order, and they are then routed as any own bundle. They give way to bundles that were
+    /// never sent (`LateStamps`).
     fn stamp_later(&mut self, now: u64) {
         let Some(live) = self.live.as_mut() else { return };
         if live.direct_rows.is_empty() {
@@ -2588,8 +2609,9 @@ impl Engine {
         let sim = self.cfg.sim_cpu;
         let threads = sim.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |c| c.mint_threads.max(1));
         let me = self.me.clone();
+        let Some(worker) = live.late.push(jobs, std::time::Instant::now()) else { return };
         self.rt.spawn_blocking(move || {
-            for (row, id) in jobs {
+            for (row, id) in worker {
                 let t = std::time::Instant::now();
                 let Ok(nonce) = hp_crypto::postage_mint_parallel(&id, POSTAGE_BITS_MSG, threads) else { continue };
                 if let Some(c) = sim {
@@ -2661,10 +2683,15 @@ impl Engine {
                 live.building_direct.insert(row, direct.clone());
             }
             let direct: Vec<u64> = direct.into_iter().map(|(l, _)| l).collect();
-            // the device a row to one device may still go without postage to (the stall fix)
-            let key = acc.zip(to_dev);
+            // the devices that each need a bound link for the row to still go without postage (the
+            // stall fix): the row's own, or for a chunk every listed one of the account
+            let keys: Vec<DevKey> = match (acc, to_dev) {
+                (Some(a), Some(d)) => vec![(a, d)],
+                (Some(a), None) => live.dev.known.iter().filter(|k| k.account == a && k.device_id != me).map(|k| (a, k.device_id)).collect(),
+                (None, _) => Vec::new(),
+            };
             live.building.insert(row);
-            jobs.push((row, env, tag0, mbox, ack, expiry, direct, key));
+            jobs.push((row, env, tag0, mbox, ack, expiry, direct, keys));
         }
         if jobs.is_empty() {
             return;
@@ -2692,6 +2719,7 @@ impl Engine {
         let threads = sim.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |c| c.mint_threads.max(1));
         let me = self.me.clone();
         let share = live.bound_share.clone();
+        let mut first = live.late.first_postage(jobs.len());
         self.rt.spawn_blocking(move || {
             let mut rng = hp_link::rng::OsRng;
             // M4c speed-up g+j (the stand-in's plan, 2026-12-12; the owner's acceptance): every
@@ -2701,18 +2729,19 @@ impl Engine {
             // fragments are one such burst. Each nonce is still `postage_mint`'s, checked with the
             // `blake3` crate; nothing is minted before the outbox row exists; the burst's helper
             // stream ends when the burst is dropped at the end of this task.
-            let mut jobs: Vec<_> = jobs.into_iter().map(|(row, env, tag0, mbox, ack, expiry, direct, key)| (row, outbound::unstamped_with(&env, tag0, &mbox, ack.as_ref(), expiry, &mut rng), direct, key)).collect();
-            let bound_now = |key: &Option<DevKey>| key.and_then(|k| share.lock().ok().and_then(|m| m.get(&k).copied()));
+            let mut jobs: Vec<_> = jobs.into_iter().map(|(row, env, tag0, mbox, ack, expiry, direct, keys)| (row, outbound::unstamped_with(&env, tag0, &mbox, ack.as_ref(), expiry, &mut rng), direct, keys)).collect();
+            let bound_now = |keys: &[DevKey]| share.lock().map(|m| links_to_all(&m, keys)).unwrap_or_default();
             let mut burst = hp_crypto::PostageBurst::new(POSTAGE_BITS_MSG, threads).ok();
             for k in 0..jobs.len() {
-                let (row, b, mut direct, key) = (jobs[k].0, jobs[k].1.take(), std::mem::take(&mut jobs[k].2), jobs[k].3);
+                let (row, b, mut direct) = (jobs[k].0, jobs[k].1.take(), std::mem::take(&mut jobs[k].2));
                 // M4 §15.16 (the stall fix): a contact device that got a bound link while this job
-                // minted the bundles before this one gets this one without postage, on that link
-                if direct.is_empty()
-                    && let Some(l) = bound_now(&key)
-                {
-                    trace(format_args!("a bundle to be minted goes without postage: its contact has a bound link now"));
-                    direct.push(l);
+                // minted the bundles before this one gets this one without postage, on that link;
+                // a chunk goes so once every listed device of the account has a bound link
+                if direct.is_empty() {
+                    direct = bound_now(&jobs[k].3);
+                    if !direct.is_empty() {
+                        trace(format_args!("a bundle to be minted goes without postage: its contact has a bound link now"));
+                    }
                 }
                 let t = std::time::Instant::now();
                 let out: Vec<(i64, Bundle, Vec<u64>)> = b
@@ -2721,7 +2750,7 @@ impl Engine {
                             (true, Some(burst)) => {
                                 // the next bundle to be stamped, as far as known now (one that
                                 // goes without postage after all only costs the helper's start)
-                                let next = jobs[k + 1..].iter().find(|j| j.1.is_some() && j.2.is_empty() && bound_now(&j.3).is_none()).and_then(|j| j.1.as_ref()).map(|b| *b.bundle_id());
+                                let next = jobs[k + 1..].iter().find(|j| j.1.is_some() && j.2.is_empty() && bound_now(&j.3).is_empty()).and_then(|j| j.1.as_ref()).map(|b| *b.bundle_id());
                                 burst.mint(b.bundle_id(), next.as_ref())
                             }
                             (true, None) => hp_crypto::postage_mint_parallel(b.bundle_id(), POSTAGE_BITS_MSG, threads).ok()?,
@@ -2743,6 +2772,7 @@ impl Engine {
                     };
                     std::thread::sleep(extra);
                 }
+                first.one_done();
                 if me.send(EngineInput::Built(out)).is_err() {
                     return;
                 }
@@ -2984,7 +3014,7 @@ fn run_rotation(store: &mut Store, account: &Account, now: u64, rng: &mut dyn Cr
 
 /// The tag to address a contact's device (or its account, for chunks), or its interim route tag.
 /// This account's own other devices are addressed under the own current address key set (M5a
-/// §4.1): their device tag, and the own account tag for chunks. A contact's key never addresses an
+/// §4.1): their device tag, for chunks too (`out_rows`). A contact's key never addresses an
 /// own device, nor the own key a contact's, and this device is never addressed.
 fn address_of(store: &Store, account: &Account, contacts: &BTreeMap<[u8; 32], Contact>, acc: &[u8; 32], dev: Option<[u8; 16]>, now: u64) -> Option<[u8; 8]> {
     if *acc == account.account_id {
@@ -3010,16 +3040,22 @@ fn address_of(store: &Store, account: &Account, contacts: &BTreeMap<[u8; 32], Co
 
 /// The outbox rows of a send to `peer` (its session events, `emit_rows`): one per envelope, to
 /// the device the session names, and the id of the message sent, if any. An envelope for every
-/// recipient (a content chunk, `to = None`) goes to the account tag of each account that got a
-/// device envelope in this send, the peer and, for a `self_sync` copy, the own account (M5a
-/// §4.1): one row each, since a bundle carries one recipient tag and never both accounts' tags.
+/// recipient (a content chunk, `to = None`) goes once to the peer's account tag, if one of its
+/// devices got a device envelope in this send, and once to each own other device that got one (a
+/// `self_sync` copy, M5a §4.1), under that device's tag: one row each, since a bundle carries one
+/// recipient tag. Never to the own account tag: this device listens on it too, so its router would
+/// keep the bundle as its own mail, and a bundle on that tag that comes from the account's own
+/// device would show a neighbour its author (issue #1, 7972878992, cause D; ruling 7972913017).
 fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv]) -> (Vec<OutRow>, Option<[u8; 8]>) {
     let conv = conv_of(peer);
-    // the accounts whose devices got the pointer (only the peer and the own account can be)
-    let mut readers: Vec<[u8; 32]> = Vec::new();
-    for acc in [*peer, *own] {
-        if !readers.contains(&acc) && evs.iter().any(|e| matches!(e, SEv::Emit { to: Some(t), .. } if t.account == acc)) {
-            readers.push(acc);
+    // where a chunk goes: only the peer's and the own devices can have got the pointer
+    let mut readers: Vec<([u8; 32], Option<[u8; 16]>)> = Vec::new();
+    for e in evs {
+        if let SEv::Emit { to: Some(t), .. } = e {
+            let r = (t.account, (t.account == *own).then_some(t.device));
+            if (t.account == *peer || t.account == *own) && !readers.contains(&r) {
+                readers.push(r);
+            }
         }
     }
     let mut mid = None;
@@ -3034,15 +3070,15 @@ fn out_rows(peer: &[u8; 32], own: &[u8; 32], evs: &[SEv]) -> (Vec<OutRow>, Optio
                 };
                 // the session names the account with the device: a device id alone could be
                 // claimed by any contact's manifest (Stand-in's review of step 5, finding 1)
-                let accs: Vec<[u8; 32]> = match to {
-                    Some(t) => vec![t.account],
+                let dests = match to {
+                    Some(t) => vec![(t.account, Some(t.device))],
                     None => readers.clone(),
                 };
-                for to_acc in accs {
+                for (to_acc, to_device) in dests {
                     rows.push(OutRow {
                         envelope: *envelope,
                         to_account: Some(to_acc),
-                        to_device: to.map(|t| t.device),
+                        to_device,
                         kind: 0,
                         conv_id: Some(conv),
                         // a copy for an own device (`self_sync`) does not name the message: a
@@ -4980,7 +5016,7 @@ mod binding_tests {
 
 #[cfg(test)]
 mod direct_link_tests {
-    use super::{direct_link_for, direct_link_now, direct_links_for, direct_row_due, DevKey, REBIND_MS, STAMP_LATER_MS};
+    use super::{direct_link_for, direct_link_now, direct_links_for, direct_row_due, links_to_all, DevKey, REBIND_MS, STAMP_LATER_MS};
     use std::collections::{BTreeMap, HashMap};
 
     const E: [u8; 16] = [0xE; 16];
@@ -5075,6 +5111,25 @@ mod direct_link_tests {
         lost.insert(8, ((a, N), 1_000));
         assert_eq!(direct_links_for(&bound, &lost, &a, None, &[E, N], 1_500), vec![7, 8]);
         assert_eq!(direct_links_for(&bound, &lost, &a, None, &[E, N], 1_000 + REBIND_MS), Vec::<u64>::new());
+    }
+
+    /// M4 §15.16: a bundle that waits for its postage goes without it once its device has a bound
+    /// link; a chunk once every listed device has one. Before, only the rows to one device did, so
+    /// an identity queued just before its link was bound was minted chunk by chunk.
+    #[test]
+    fn a_waiting_chunk_goes_without_postage_once_every_listed_device_has_a_bound_link() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let mut bound: BTreeMap<DevKey, u64> = BTreeMap::new();
+        bound.insert((b, N), 3);
+        assert_eq!(links_to_all(&bound, &[(a, E)]), Vec::<u64>::new());
+        assert_eq!(links_to_all(&bound, &[(a, E), (a, N)]), Vec::<u64>::new());
+        bound.insert((a, E), 9);
+        assert_eq!(links_to_all(&bound, &[(a, E)]), vec![9]);
+        assert_eq!(links_to_all(&bound, &[(a, E), (a, N)]), Vec::<u64>::new(), "N has none yet: minted, in either order");
+        assert_eq!(links_to_all(&bound, &[(a, N), (a, E)]), Vec::<u64>::new());
+        bound.insert((a, N), 8);
+        assert_eq!(links_to_all(&bound, &[(a, E), (a, N)]), vec![8, 9]);
+        assert_eq!(links_to_all(&bound, &[]), Vec::<u64>::new(), "no listed device: minted");
     }
 
     /// Orch's ruling 3 (7808337845; 7808489675): an own device's rows on a live link bound to
@@ -5697,7 +5752,7 @@ mod own_delivery_tests {
 
     /// Step 6 (Stand-in, issue #1): `address()` found tags only for contacts, so a row for an own
     /// device never left. An own other device is addressed under the account's own current
-    /// address key set (its device tag; the own account tag for chunks), this device never, and
+    /// address key set (its device tag, for chunks too: `out_rows`), this device never, and
     /// a contact still under its own set only.
     #[test]
     fn own_other_devices_are_addressed_under_the_own_current_set() {
@@ -5755,24 +5810,41 @@ mod own_delivery_tests {
 
     /// Step 6 (Stand-in, issue #1): a long message's chunks went only to the contact's account
     /// tag, so an own device got the pointer but never the content. Each chunk now goes once to
-    /// the contact's account and once to the own account, as separate rows (one tag per bundle:
-    /// a bundle never carries both accounts' tags); the own copy does not name the message.
+    /// the contact's account and once to each own device, under that device's tag, as separate rows
+    /// (one tag per bundle: a bundle never carries both accounts' tags); the own copy does not name
+    /// the message. (On the own account tag, as before, the router kept it as this device's mail.)
     #[test]
     fn a_long_messages_chunks_go_to_the_contact_and_to_own_devices() {
         let evs = send_to_b(2_000);
         let (rows, mid) = out_rows(&B, &A, &evs);
-        let chunks: Vec<_> = rows.iter().filter(|r| r.to_device.is_none()).collect();
-        let n = evs.iter().filter(|e| matches!(e, SEv::Emit { to: None, .. })).count();
-        assert!(n > 1, "the message goes by pointer and chunks");
-        assert_eq!(chunks.len(), 2 * n);
-        for acc in [A, B] {
+        let sent: Vec<_> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, to: None } = e { Some(*envelope) } else { None }).collect();
+        assert!(sent.len() > 1, "the message goes by pointer and chunks");
+        let chunks: Vec<_> = rows.iter().filter(|r| sent.contains(&r.envelope)).collect();
+        assert_eq!(chunks.len(), 2 * sent.len());
+        for (acc, device) in [(A, Some([2; 16])), (B, None)] {
             let mine: Vec<_> = chunks.iter().filter(|r| r.to_account == Some(acc)).collect();
-            assert_eq!(mine.len(), n, "every chunk once to account {:x}", acc[0]);
-            assert!(mine.iter().all(|r| r.message_id == if acc == B { mid } else { None }));
+            assert_eq!(mine.iter().map(|r| r.envelope).collect::<Vec<_>>(), sent, "every chunk once, in order, to account {:x}", acc[0]);
+            assert!(mine.iter().all(|r| r.to_device == device && r.message_id == if acc == B { mid } else { None }));
         }
-        let to_b: Vec<_> = chunks.iter().filter(|r| r.to_account == Some(B)).map(|r| r.envelope).collect();
-        let to_a: Vec<_> = chunks.iter().filter(|r| r.to_account == Some(A)).map(|r| r.envelope).collect();
-        assert_eq!(to_a, to_b, "the same chunks");
+    }
+
+    /// A chunk has one row for each own device that got an envelope of the send, however many it
+    /// got (a setup and the pointer), and none under the own account tag, also in the own
+    /// conversation, where the peer is the own account. An own device that got nothing gets no
+    /// chunk either (a resend to one device).
+    #[test]
+    fn a_chunk_goes_once_to_each_own_device_that_got_the_pointer() {
+        let emit = |fill: u8, to| SEv::Emit { envelope: [fill; hp_wire::consts::ENVELOPE_LEN], to };
+        let evs = |tos: &[([u8; 32], u8)]| -> Vec<SEv> {
+            let mut v: Vec<SEv> = tos.iter().map(|(account, i)| emit(1, Some(hp_session::To { account: *account, device: [*i; 16] }))).collect();
+            v.push(emit(0xEE, None));
+            v
+        };
+        let chunk = |peer: &[u8; 32], v: &[SEv]| -> Vec<([u8; 32], Option<[u8; 16]>)> { out_rows(peer, &A, v).0.iter().filter(|r| r.envelope[0] == 0xEE).map(|r| (r.to_account.unwrap(), r.to_device)).collect() };
+        let sent = evs(&[(B, 3), (A, 2), (A, 2), (A, 4)]);
+        assert_eq!(chunk(&B, &sent), vec![(B, None), (A, Some([2; 16])), (A, Some([4; 16]))]);
+        assert_eq!(chunk(&A, &evs(&[(A, 2), (A, 4)])), vec![(A, Some([2; 16])), (A, Some([4; 16]))], "the own conversation");
+        assert_eq!(chunk(&B, &evs(&[(A, 4)])), vec![(A, Some([4; 16]))], "one own device only");
     }
 
     /// Chunks go only to accounts that got a pointer: with no own other device in the fan-out,
@@ -5807,7 +5879,7 @@ mod own_delivery_tests {
     /// Step 6 groundwork (the upkeep's "not done": own devices did not get the new prekey
     /// record). E rotates its signed prekey in the upkeep and sends the record to its contact B;
     /// the fan-out's copy for E's own other device N (`self_sync`) goes by pointer and chunks
-    /// under the own tags, and N stores E's new record, checked against the own manifest. A
+    /// under N's device tag, and N stores E's new record, checked against the own manifest. A
     /// record naming N itself, and anything from a contact, is not taken this way.
     #[test]
     fn a_rotated_prekey_record_reaches_the_own_other_device() {
@@ -5857,7 +5929,7 @@ mod own_delivery_tests {
         let (rows, _) = out_rows(&B, &own, &evs);
         let mut got = Vec::new();
         for r in rows.iter().filter(|r| r.to_account == Some(own)) {
-            assert!(r.to_device.is_none() || r.to_device == Some(n.device.device_id));
+            assert_eq!(r.to_device, Some(n.device.device_id), "the pointer and every chunk under N's own tag");
             tag += 1;
             got.extend(dev_n.deliver(tag, &r.envelope, now, &mut rng));
         }
