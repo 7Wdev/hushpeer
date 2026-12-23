@@ -2248,6 +2248,11 @@ impl Engine {
 
     fn commit_and_release(&mut self) {
         let now = self.now();
+        // M4 §15.15: a link bound to a device that a command, an op or the upkeep of this step
+        // dropped is a stranger's from here on, before any frame of the step goes out
+        if let Some(live) = self.live.as_mut() {
+            live.drop_stale_bindings(now, &mut *self.plat.rng);
+        }
         let idle = self.live.as_ref().is_some_and(|live| !live.dirty && live.out.is_empty() && live.arrivals.is_empty() && live.built_rows.is_empty() && live.purged.is_empty() && live.carried.is_empty());
         if idle {
             // M4 §15.18 (stand-in 2026-12-08; provisional for orch): what a router step queued in
@@ -2493,6 +2498,11 @@ impl Engine {
         if refresh {
             self.refresh_contacts();
             self.refresh_extra_tags();
+        }
+        // M4 §15.15: the devices that the identity work of this step dropped (a manifest, a
+        // contact that failed its check, an own other device's op), before anything is built
+        if let Some(live) = self.live.as_mut() {
+            live.drop_stale_bindings(now, &mut *self.plat.rng);
         }
         self.start_request_builds();
         self.build_pending(now);
@@ -3448,6 +3458,9 @@ impl Live {
         for (peer, dev, accepted, value, arrived) in ins {
             let hit = binding_link(&self.link_bind, accepted, &value);
             let key = (peer, dev);
+            if !self.may_be_bound(&key) {
+                continue;
+            }
             if let Some(l) = hit
                 && self.bound.insert(l, key) != Some(key)
             {
@@ -3487,6 +3500,60 @@ impl Live {
                 }
             }
         }
+    }
+
+    /// M4 §15.15: whether device `key` may hold a bound link: its account is not blocked, and the
+    /// device is one this device sends to (`known`: the account's manifest lists it, or it is the
+    /// other device of a first contact).
+    fn may_be_bound(&self, key: &DevKey) -> bool {
+        if self.dev.blocked.contains(&key.0) {
+            return false;
+        }
+        let mut listed = self.dev.known.iter().filter(|k| k.account == key.0).peekable();
+        if listed.peek().is_some() { listed.any(|k| k.device_id == key.1) } else { self.in_first_contact(&key.0) }
+    }
+
+    /// M4 §15.15: a binding stands only while its device does. A device that its account's
+    /// manifest dropped, and every device of an account that was blocked or removed or whose
+    /// first contact lapsed, loses its bound link in the step that dropped it: the link stays up
+    /// as a stranger's, so the token bucket applies to it, nothing goes on it without postage and
+    /// nothing without postage is taken from it. No replacement is awaited or offered. What was
+    /// sent without postage for that device alone is due as when its link is lost for good; a
+    /// chunk that goes to other devices of the account too now waits for them alone. The values
+    /// sent to such an account are forgotten, so that a later first contact sends them again.
+    ///
+    /// Called where a step's changes are complete (twice in `commit_and_release`), not at each
+    /// place that drops a device, so none of them can be forgotten.
+    fn drop_stale_bindings(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        if !self.hinted.is_empty() {
+            let accs: BTreeSet<[u8; 32]> = self.hinted.iter().map(|(a, _)| *a).collect();
+            let gone: BTreeSet<[u8; 32]> = accs.into_iter().filter(|a| self.dev.blocked.contains(a) || (!self.dev.known.iter().any(|k| k.account == *a) && !self.in_first_contact(a))).collect();
+            self.hinted.retain(|(a, _)| !gone.contains(a));
+        }
+        let keys: BTreeSet<DevKey> = self.bound.values().chain(self.lost_bound.values().map(|(k, _)| k)).chain(self.node_of.keys()).copied().collect();
+        let gone: BTreeSet<DevKey> = keys.into_iter().filter(|k| !self.may_be_bound(k)).collect();
+        if gone.is_empty() {
+            return;
+        }
+        let links: BTreeSet<u64> = self.bound.iter().filter(|(_, k)| gone.contains(*k)).map(|(l, _)| *l).chain(self.lost_bound.iter().filter(|(_, (k, _))| gone.contains(k)).map(|(l, _)| *l)).collect();
+        self.bound.retain(|_, k| !gone.contains(k));
+        self.lost_bound.retain(|_, (k, _)| !gone.contains(k));
+        self.node_of.retain(|k, _| !gone.contains(k));
+        self.hinted.retain(|(a, l)| !(links.contains(l) && gone.iter().any(|k| k.0 == *a)));
+        for (ls, _) in self.direct_rows.values_mut() {
+            if ls.iter().any(|l| !links.contains(l)) {
+                ls.retain(|l| !links.contains(l));
+            }
+        }
+        for ls in self.building_direct.values_mut() {
+            if ls.iter().any(|(_, k)| !gone.contains(k)) {
+                ls.retain(|(_, k)| !gone.contains(k));
+            }
+        }
+        self.share_bound();
+        let outs = self.router.step(RIn::SetBoundLinks(self.bound.keys().copied().collect()), now, rng);
+        self.handle_router(outs, now, rng);
+        trace(format_args!("{} contact devices are gone: their links are not bound any more", gone.len()));
     }
 
     /// M4 §15.15: a bound link of contact `acc` went down. Its direct rows go to another bound
@@ -4829,8 +4896,14 @@ mod binding_tests {
 mod binding_step_tests {
     use super::own_fixture::{B, BD, T0};
     use super::revoke_step_tests::{at_b_all, outbox, start, world, Inputs, World};
-    use super::{Engine, DevKey};
+    use super::{conv_of, direct_row_due, DevKey, Engine, EngineInput, IdOp};
+    use crate::api::{Command, ConvId};
     use hp_crypto::test_rng::TestRng;
+    use hp_crypto::SecretBytes;
+    use hp_identity::keys::{AccountKeys, DeviceKeys};
+    use hp_identity::manifest::build_manifest;
+    use hp_identity::syncstore::Effect as SyncEffect;
+    use hp_identity::{account, Account};
     use hp_link::{LinkEvent, LinkKind};
     use hp_session::Event as SEv;
     use hp_store::sql::params;
@@ -4863,6 +4936,12 @@ mod binding_step_tests {
 
     /// B's device sends E a link binding `payload`; its bundle came on link `on`. One step.
     fn from_b(w: &mut World, eng: &mut Engine, payload: Vec<u8>, on: u64) {
+        hear_b(w, eng, payload, on);
+        eng.commit_and_release();
+    }
+
+    /// `from_b` without the end of the step.
+    fn hear_b(w: &mut World, eng: &mut Engine, payload: Vec<u8>, on: u64) {
         let (own, ed) = (w.o.e.account_id, w.o.e.device.device_id);
         let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: NOW, parents: vec![], payload };
         let evs = w.dev_b.send_content(&own, &c, NOW, &mut w.o.rng).unwrap();
@@ -4881,7 +4960,6 @@ mod binding_step_tests {
             }
         }
         live.dirty = true;
-        eng.commit_and_release();
     }
 
     /// The link bindings E sent that B had not read yet.
@@ -4963,6 +5041,130 @@ mod binding_step_tests {
         }
         assert_eq!(kinds, vec![0, 1], "the two ends of a link offer different values");
     }
+
+    /// A final contact C with two devices, as E stores it, their manifest without the second one,
+    /// and E's started engine with a bound link to each: 7 to the first, 8 to the second. A link
+    /// of the second was lost (9), and C got E's value of link 10. Of three rows sent without
+    /// postage one is a chunk for both devices, and one for each device alone.
+    fn two_devices(name: &str, seed: u64) -> (World, Engine, tokio::runtime::Runtime, Inputs, [u8; 32], [[u8; 16]; 2], Vec<u8>) {
+        let mut w = world(name, seed);
+        let mut rng = TestRng::seeded(seed + 1);
+        let keys = AccountKeys::derive(&SecretBytes::from_array([0xC; 32]));
+        let c = keys.account_id;
+        let devs = [1, 2].map(|k| {
+            let device = DeviceKeys::generate(&mut TestRng::seeded(seed + 10 + k), &[]);
+            Account { account_id: c, aik_pub: keys.aik_pub.clone(), device, display_name: String::new() }.device_entry(k)
+        });
+        let ids = [devs[0].device_id, devs[1].device_id];
+        let m1 = build_manifest(&keys.aik, devs.to_vec(), vec![], 0, 1, &mut rng).unwrap();
+        let v1 = hp_wire::manifest::Manifest::decode(&m1).unwrap().version;
+        let m2 = build_manifest(&keys.aik, vec![devs[0].clone()], vec![ids[1]], v1, 2, &mut rng).unwrap();
+        w.o.store_e.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'C', 'c', 0)", params![&c[..]]).unwrap();
+        account::accept_manifest(&mut w.o.store_e, &m1, Some(&c), T0).unwrap();
+        let vault = std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1)));
+        let (mut eng, rt, mer, _) = start(&w.o.dirs[0], Box::new(vault), NOW, 3);
+        eng.refresh_contacts();
+        for l in [7, 8, 10] {
+            up(&mut eng, l, true);
+        }
+        let live = eng.live.as_mut().unwrap();
+        live.bound.insert(7, (c, ids[0]));
+        live.bound.insert(8, (c, ids[1]));
+        live.node_of.insert((c, ids[1]), NODE);
+        live.lost_bound.insert(9, ((c, ids[1]), NOW));
+        live.hinted.insert((c, 10));
+        live.direct_rows.insert(-1, (vec![7, 8], NOW));
+        live.direct_rows.insert(-2, (vec![7], NOW));
+        live.direct_rows.insert(-3, (vec![8], NOW));
+        live.share_bound();
+        live.router.step(super::RIn::SetBoundLinks(vec![7, 8]), NOW, &mut rng);
+        live.dirty = true;
+        eng.commit_and_release();
+        assert_eq!(bound(&eng), vec![(7, (c, ids[0])), (8, (c, ids[1]))], "both stand while the manifest lists both devices");
+        (w, eng, rt, mer, c, ids, m2)
+    }
+
+    /// Everywhere a binding is kept: the engine, the build jobs' copy and the router.
+    fn unbound(eng: &Engine, l: u64, key: DevKey) {
+        let live = eng.live.as_ref().unwrap();
+        assert!(!live.bound.contains_key(&l), "link {l} is not bound any more");
+        assert!(!live.router.is_bound(l), "its token bucket applies again");
+        assert!(!live.bound_share.lock().unwrap().contains_key(&key), "no build job sends on it without postage");
+        assert!(!live.lost_bound.values().any(|(k, _)| *k == key), "no replacement is awaited");
+        assert!(!live.node_of.contains_key(&key), "and none will be offered");
+        assert!(live.link_bind.contains_key(&l), "the link itself stays up");
+    }
+
+    /// M5a §3.2: a contact's newer manifest drops a device: in that step its link is a stranger's
+    /// again. The other device's link stays bound, and a chunk for both waits for the device kept
+    /// alone; the row for the dropped device is due as when its link goes down for good.
+    #[test]
+    fn a_device_dropped_by_its_accounts_manifest_loses_its_bound_link() {
+        let (w, mut eng, rt, _mer, c, ids, m2) = two_devices("bd-manifest", 65);
+        let live = eng.live.as_mut().unwrap();
+        live.identity.push(IdOp::Control(c, ctype::MANIFEST, zeroize::Zeroizing::new(m2), None));
+        live.dirty = true;
+        eng.commit_and_release();
+        unbound(&eng, 8, (c, ids[1]));
+        assert_eq!(bound(&eng), vec![(7, (c, ids[0]))], "the device it keeps stays bound");
+        let live = eng.live.as_ref().unwrap();
+        assert!(live.router.is_bound(7));
+        assert_eq!(live.direct_rows[&-1].0, vec![7], "a chunk for both is now for the one");
+        let due = |row: i64| direct_row_due(&live.direct_rows[&row].0, live.direct_rows[&row].1, &live.bound, &live.lost_bound, NOW);
+        assert!(!due(-1) && !due(-2) && due(-3));
+        end(w, eng, rt);
+    }
+
+    /// A block, and a contact's removal by an own other device's op: every link of the account
+    /// loses its binding in that step, and the offers that went to it are forgotten, so a later
+    /// first contact with it starts afresh.
+    #[test]
+    fn a_blocked_or_removed_contact_loses_its_bound_links() {
+        for (k, name) in ["bd-block", "bd-removed"].into_iter().enumerate() {
+            let (w, mut eng, rt, _mer, c, ids, _) = two_devices(name, 66 + k as u64);
+            if k == 0 {
+                eng.input(EngineInput::Command(1, Command::Block { conv: ConvId(conv_of(&c)) }));
+            } else {
+                let ev = eng.ev.clone();
+                let live = eng.live.as_mut().unwrap();
+                for t in ["contact", "manifest"] {
+                    live.store.conn().execute(&format!("DELETE FROM {t} WHERE account_id = ?1"), params![&c[..]]).unwrap();
+                }
+                assert!(live.sync_effect(SyncEffect::ContactRemoved(c), &ev));
+                eng.refresh_contacts();
+            }
+            eng.commit_and_release();
+            for (l, d) in [(7, ids[0]), (8, ids[1])] {
+                unbound(&eng, l, (c, d));
+            }
+            assert!(eng.live.as_ref().unwrap().hinted.is_empty(), "the pending offers are forgotten");
+            end(w, eng, rt);
+        }
+    }
+
+    /// M1a §6.9: a provisional contact that lapses goes the same way, and a binding that came in
+    /// the step in which its contact was blocked binds nothing and is not answered.
+    #[test]
+    fn a_lapsed_contact_and_a_late_binding_bind_nothing() {
+        let (mut w, mut eng, rt, _mer) = first_contact("bd-lapsed", 68, true);
+        from_b(&mut w, &mut eng, value(7, 1), 7);
+        assert_eq!(bound(&eng), vec![(7, (B, BD))]);
+        eng.live.as_ref().unwrap().store.conn().execute("UPDATE contact SET provisional_until_ms = ?1", params![NOW as i64]).unwrap();
+        eng.tick(NOW);
+        eng.commit_and_release();
+        unbound(&eng, 7, (B, BD));
+        assert!(eng.live.as_ref().unwrap().hinted.is_empty());
+        end(w, eng, rt);
+
+        let (mut w, mut eng, rt, _mer) = first_contact("bd-late", 69, true);
+        hear_b(&mut w, &mut eng, value(7, 1), 7);
+        eng.input(EngineInput::Command(1, Command::Block { conv: ConvId(conv_of(&B)) }));
+        eng.commit_and_release();
+        unbound(&eng, 7, (B, BD));
+        assert!(eng.live.as_ref().unwrap().contact_bound.is_empty() && eng.live.as_ref().unwrap().hinted.is_empty());
+        end(w, eng, rt);
+    }
+
 }
 
 #[cfg(test)]
