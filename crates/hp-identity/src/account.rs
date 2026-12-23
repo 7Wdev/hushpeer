@@ -232,7 +232,7 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
 
 /// Verifies and accepts a received (or own) manifest (M1a §5.2, §5.3).
 pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 32]>, now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
-    accept_manifest_in(store, bytes, expected, None, now_ms)
+    accept_manifest_in(store, bytes, expected, Cause::Received, now_ms)
 }
 
 /// E at a link's commit point (M5a §2.5 step 5): accepts the new own manifest, which adds
@@ -246,14 +246,25 @@ pub fn accept_linked_manifest(store: &mut Store, bytes: &[u8], linked: &[u8; DEV
     if !verify_manifest(bytes, Some(&own))?.devices.iter().any(|d| d.device_id == *linked) {
         return Err(IdentityError::InvalidInput("the manifest does not list the linked device"));
     }
-    accept_manifest_in(store, bytes, Some(&own), Some((linked, sent)), now_ms)
+    accept_manifest_in(store, bytes, Some(&own), Cause::Linked(linked, sent), now_ms)
 }
 
-fn accept_manifest_in(
+/// Why a manifest is accepted: what its transaction does besides storing it.
+#[derive(Clone, Copy)]
+pub(crate) enum Cause<'a> {
+    /// Received, or made here.
+    Received,
+    /// E's own manifest that lists the device it links, and the state it sent that device.
+    Linked(&'a [u8; DEVICE_ID_LEN], &'a [StateItem]),
+    /// The own manifest by which own device `.0` leaves (M5a §3.4), taken from that device.
+    Leave(&'a [u8; DEVICE_ID_LEN], &'a crate::leave::SealedReceipt),
+}
+
+pub(crate) fn accept_manifest_in(
     store: &mut Store,
     bytes: &[u8],
     expected: Option<&[u8; 32]>,
-    linked: Option<(&[u8; DEVICE_ID_LEN], &[StateItem])>,
+    cause: Cause<'_>,
     now_ms: u64,
 ) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
     let m = verify_manifest(bytes, expected)?;
@@ -287,13 +298,16 @@ fn accept_manifest_in(
                     // before one shrinks (M5a §4.3, Q-S19)
                     let me: Option<Vec<u8>> = tx.query_row("SELECT device_id FROM device_self WHERE id = 1", [], |r| r.get(0)).optional()?;
                     for d in m.devices.iter().filter(|d| !old.devices.iter().any(|o| o.device_id == d.device_id)) {
-                        match linked {
+                        match cause {
                             _ if me.as_deref() == Some(&d.device_id[..]) => {}
                             // E, linking N: N holds the rows it got (orch, 2026-12-17)
-                            Some((n, sent)) if *n == d.device_id => crate::syncstore::mark_linked_here(tx, n, sent)?,
+                            Cause::Linked(n, sent) if *n == d.device_id => crate::syncstore::mark_linked_here(tx, n, sent)?,
                             _ => crate::syncstore::mark_linked(tx, &d.device_id)?,
                         }
                     }
+                }
+                if let Cause::Leave(leaver, receipt) = cause {
+                    crate::leave::take_over(tx, m.version, leaver, receipt, now_ms)?;
                 }
                 // prekey records that waited for a manifest listing their device (M1a §5.4)
                 check_waiting_prekeys(tx, sealer, &m, now_ms)
@@ -2585,17 +2599,8 @@ pub fn revocation_base(store: &Store, account: &Account, device_id: &[u8; DEVICE
 /// mailboxes in slot order; asked mailboxes (`state` 1) get a new key too and are asked again,
 /// their key going into the set only after `accept` (§5.2).
 pub fn commit_revocation(store: &mut Store, account: &Account, device_id: &[u8; DEVICE_ID_LEN], base: &[u8; 32], manifest: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Revocation> {
-    let (cur, bytes) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
-    if hash(&bytes) != *base {
-        return Err(IdentityError::StaleVersion { stored: cur.version });
-    }
-    let new = verify_manifest(manifest, Some(&account.account_id))?;
-    let kept = |m: &Manifest| m.devices.iter().map(|d| d.device_id).filter(|d| d != device_id).collect::<Vec<_>>();
-    if new.version <= cur.version || new.devices.iter().any(|d| &d.device_id == device_id) || !new.revoked.contains(device_id) || kept(&new) != kept(&cur) {
-        return Err(IdentityError::InvalidInput("not a revocation of this device"));
-    }
+    let version = check_revocation(store, account, device_id, base, manifest)?;
     let manifest = manifest.to_vec();
-    let version = new.version;
     let mhash = hash(&manifest);
 
     // step 3: the address key set, rotated at once, with new keys for every mailbox
@@ -2669,6 +2674,22 @@ pub fn commit_revocation(store: &mut Store, account: &Account, device_id: &[u8; 
     store.note_key_deletion();
     store.checkpoint(now_ms)?;
     Ok(Revocation { manifest, aks: new.set, notify, mailbox_asks, revoked_invites, replaced_links })
+}
+
+/// That `manifest` is the revocation of `device_id` made from the own manifest whose stored bytes
+/// hash to `base`, and that this one still stands ([`commit_revocation`], and the leave of §3.4).
+/// Returns its version.
+pub(crate) fn check_revocation(store: &Store, account: &Account, device_id: &[u8; DEVICE_ID_LEN], base: &[u8; 32], manifest: &[u8]) -> Result<u64> {
+    let (cur, bytes) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
+    if hash(&bytes) != *base {
+        return Err(IdentityError::StaleVersion { stored: cur.version });
+    }
+    let new = verify_manifest(manifest, Some(&account.account_id))?;
+    let kept = |m: &Manifest| m.devices.iter().map(|d| d.device_id).filter(|d| d != device_id).collect::<Vec<_>>();
+    if new.version <= cur.version || new.devices.iter().any(|d| &d.device_id == device_id) || !new.revoked.contains(device_id) || kept(&new) != kept(&cur) {
+        return Err(IdentityError::InvalidInput("not a revocation of this device"));
+    }
+    Ok(new.version)
 }
 
 // ------------------------------------------------------------------------------ restore, v2
