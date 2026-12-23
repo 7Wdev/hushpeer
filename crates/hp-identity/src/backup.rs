@@ -341,16 +341,23 @@ pub fn contents(store: &Store, account: &Account) -> Result<Backup> {
     Ok(Backup { blocked, own_aks, contacts })
 }
 
-/// Restores the blocklist of a backup (M4 §6.6). Accounts already listed keep their entry;
+/// Restores the blocklist of a backup (M4 §6.6). Accounts already listed keep their entry; the
+/// mailbox duty for each blocked account ends (M5a §5.6), and the caller tells the router;
 /// returns how many were added. The address key set and contacts wait for M5.
 pub fn restore_blocklist(store: &mut Store, b: &Backup, now_ms: u64) -> Result<usize> {
-    store.transaction_with(|tx, _| {
+    let added = store.transaction_with(|tx, _| {
         let mut added = 0;
         for a in &b.blocked {
             added += tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, 1)", params![&a[..], now_ms as i64])?;
+            crate::mailbox_store::end_duty(tx, a)?;
         }
-        Ok(added)
-    })
+        Ok::<_, IdentityError>(added)
+    })?;
+    // a blocked owner is not served (M5a §5.6)
+    for a in &b.blocked {
+        store.relay().drop_bucket(hp_store::BucketKind::Mailbox, a)?;
+    }
+    Ok(added)
 }
 
 #[cfg(test)]

@@ -1501,7 +1501,7 @@ impl Engine {
                     && let Some(live) = self.live.as_mut()
                 {
                     // M4 §6.6: a restored account's backup, else an invite bundle
-                    if let Some(n) = live.try_restore(&s.0, now) {
+                    if let Some(n) = live.try_restore(&s.0, now, &mut *self.plat.rng) {
                         let _ = self.ev.send(Event::BackupRestored { blocked: n as u32 });
                     } else {
                         live.identity.push(IdOp::Bundle(s.0.clone()));
@@ -4091,9 +4091,9 @@ impl Live {
         for f in step.effects {
             aks |= f == hp_identity::syncstore::Effect::AksChanged;
             duty.duties |= matches!(f, hp_identity::syncstore::Effect::DutyChanged(_));
-            // M5a §5.6 (test M5): a blocked owner's duty and bucket go from the router too (the
-            // store's went with the block)
-            if let hp_identity::syncstore::Effect::Blocked(acc) = f {
+            // M5a §5.6 (test M5): the duty and bucket of an owner that was blocked or removed go
+            // from the router too (the store's went with the op)
+            if let hp_identity::syncstore::Effect::Blocked(acc) | hp_identity::syncstore::Effect::ContactRemoved(acc) = f {
                 let outs = self.router.step(RIn::DropDuty(acc), now, rng);
                 self.handle_router(outs, now, rng);
             }
@@ -4554,7 +4554,7 @@ impl Live {
     /// M4 §6.6: `sealed` opened as this account's backup on one of the tags being looked up:
     /// its blocklist is restored (and the sessions' blocklist follows). The number of blocked
     /// accounts in it, or `None` if it is not the backup.
-    fn try_restore(&mut self, sealed: &[u8], now: u64) -> Option<usize> {
+    fn try_restore(&mut self, sealed: &[u8], now: u64, rng: &mut dyn CryptoRng) -> Option<usize> {
         if self.restoring.is_empty() {
             return None;
         }
@@ -4566,6 +4566,9 @@ impl Live {
         let added = hp_identity::backup::restore_blocklist(&mut self.store, &b, now).ok()?;
         for a in &b.blocked {
             self.dev.block(*a);
+            // M5a §5.6: a blocked owner's duty and bucket go from the router too
+            let outs = self.router.step(RIn::DropDuty(*a), now, rng);
+            self.handle_router(outs, now, rng);
         }
         trace(format_args!("backup restored: {} blocked ({added} new)", b.blocked.len()));
         self.restoring.clear();
@@ -7861,6 +7864,41 @@ mod duty_tests {
         for ct in [ctype::MAILBOX_ASK, ctype::MAILBOX_ANSWER, ctype::MAILBOX_RELEASE] {
             assert!(matches!(mailbox_op(&own, &b, ct, T0, &p), Some(IdOp::Mailbox(a, c, T0, _)) if a == b && c == ct));
         }
+    }
+
+    /// M5a §5.6 (engine part): a contact that another own device removed is not served any more,
+    /// nor is one that a restored list of blocked accounts names. The router lets go of it at once.
+    #[test]
+    fn a_removed_owner_and_one_blocked_by_a_restored_list_are_dropped_by_the_router() {
+        use hp_wire::sync::{OpId, SyncBody, SyncOp};
+        let (mut m, b) = serving("duty-removed", 109);
+        assert_eq!(m.duty_tags(), 4);
+        let live = m.e.live.as_mut().unwrap();
+        // an own other device, in the own manifest
+        let d2 = hp_identity::keys::DeviceKeys::generate(&mut TestRng::seeded(9), &[]);
+        let id2 = d2.device_id;
+        let keys = live.account.aik(&live.store, &mut *m.e.plat.vault, &mut NoAuth).unwrap();
+        let (cur, _) = account::load_manifest(&live.store, &live.account.account_id).unwrap().unwrap();
+        let mut devs = cur.devices.clone();
+        devs.push(Account { account_id: live.account.account_id, aik_pub: keys.aik_pub.clone(), device: d2, display_name: String::new() }.device_entry(2));
+        let m2 = hp_identity::manifest::build_manifest(&keys.aik, devs, vec![], cur.version, T0 / 1000, &mut TestRng::seeded(10)).unwrap();
+        live.store.conn().execute("UPDATE manifest SET version = version + 1, bytes = ?1, hash = ?2 WHERE account_id = ?3", params![m2, &hp_crypto::hash(&m2)[..], &live.account.account_id[..]]).unwrap();
+        let op = SyncOp { id: OpId { counter: 90, device_id: id2 }, body: SyncBody::ContactRemoved { account_id: b } };
+        live.repair.heard(id2, op.encode().unwrap().to_vec());
+        live.repair_step(T0 + 1, &mut TestRng::seeded(1), &m.e.ev);
+        assert_eq!(m.duty_tags(), 0, "the removed contact's");
+
+        let (mut m, b) = serving("duty-restored", 113);
+        assert_eq!(m.duty_tags(), 4);
+        let live = m.e.live.as_mut().unwrap();
+        let keys = hp_identity::backup::RecoveryKeys::derive(&SecretBytes::from_array([7; 32]));
+        let list = hp_identity::backup::Backup { blocked: vec![b], own_aks: vec![], contacts: vec![] }.encode().0;
+        let tag = [3; 8];
+        let sealed = keys.seal(&tag, &list, &mut TestRng::seeded(2));
+        live.recovery = Some(keys);
+        live.restoring = vec![tag];
+        assert_eq!(live.try_restore(&sealed, T0 + 1, &mut TestRng::seeded(3)), Some(1));
+        assert_eq!(m.duty_tags(), 0, "the blocked account's");
     }
 
     /// Test M5 (engine part): blocking a served owner drops its duty from the router.

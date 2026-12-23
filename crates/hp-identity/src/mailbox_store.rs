@@ -82,6 +82,12 @@ fn blocked(conn: &Connection, acc: &Acc) -> Result<bool> {
 }
 
 /// A final contact (not provisional) that is not blocked: who may ask, and who may be chosen.
+/// Whether a `ContactRemoved` for `acc` stands here and it has not become a contact again.
+fn removed(conn: &Connection, acc: &Acc) -> Result<bool> {
+    let q = "SELECT 1 FROM sync_lww WHERE kind = ?1 AND key = ?2 AND NOT EXISTS (SELECT 1 FROM contact WHERE account_id = ?2)";
+    Ok(conn.query_row(q, params![hp_wire::sync::sync_kind::CONTACT_REMOVED, &acc[..]], |_| Ok(())).optional()?.is_some())
+}
+
 fn final_contact(conn: &Connection, acc: &Acc) -> Result<bool> {
     let p: Option<i64> = conn.query_row("SELECT provisional FROM contact WHERE account_id = ?1", [&acc[..]], |r| r.get(0)).optional()?;
     Ok(p == Some(0) && !blocked(conn, acc)?)
@@ -174,18 +180,19 @@ fn duty_quota(conn: &Connection, owner: &Acc) -> Result<u64> {
     Ok(q.map_or(MAILBOX_QUOTA_PER_OWNER, |q| (q.max(0) as u64).min(MAILBOX_QUOTA_PER_OWNER)))
 }
 
-/// Ends the duty for `owner` (a block, §5.6). The caller deletes its bucket after the commit.
-/// Returns whether there was one.
+/// Ends the duty for `owner`, blocked or no longer a contact (§5.6). The caller deletes its bucket
+/// after the commit. Returns whether there was one.
 pub(crate) fn end_duty(tx: &Transaction<'_>, owner: &Acc) -> Result<bool> {
     Ok(tx.execute("DELETE FROM mailbox_duty WHERE owner = ?1", [&owner[..]])? > 0)
 }
 
 /// A `MailboxDuty` op (§4.2): the row by last writer wins, except that the owner's last sighting
 /// is the later of the two, so that no own device releases an owner another one still sees. A
-/// blocked owner is never served.
+/// blocked owner is never served, nor one that was removed: an own device that had not heard of
+/// the removal yet can still make such an op. An owner that is no contact here *yet* is.
 pub(crate) fn apply_duty(tx: &Transaction<'_>, s: &mut Sealing<'_>, d: &MailboxDuty) -> Result<MailboxNews> {
     let mut news = MailboxNews::default();
-    if blocked(tx, &d.owner)? {
+    if blocked(tx, &d.owner)? || removed(tx, &d.owner)? {
         return Ok(news);
     }
     let seen: Option<i64> = tx.query_row("SELECT last_owner_seen_ms FROM mailbox_duty WHERE owner = ?1", [&d.owner[..]], |r| r.get(0)).optional()?;

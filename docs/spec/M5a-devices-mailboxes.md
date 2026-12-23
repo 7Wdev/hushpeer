@@ -653,7 +653,8 @@ On `MailboxAsk` from a contact (not blocked, not provisional):
     - *Its release counts too late.* If it arrives after an ask that another own device made later, but by less than the clock difference, it ends the newer duty. The mailbox keeps what it holds and takes nothing new. The owner still names it in its set and is not told: the daily choice asks no mailbox that is kept. The owner's next ask, at its next rotation at the latest, takes the duty up again; until then its other mailboxes hold the bundles.
     - A clock that is behind only makes its own objects lose to newer ones: an ask or release of it that is older than the duty changes nothing.
     - *Open, for orch:* asking the active mailboxes again with the same key at each daily choice would end the second case within a day (the same slot, key and quota is answered with no new op). It needs no wire change; it costs one object per mailbox device a day.
-  - A block of the owner, made here or synced (`Block`), deletes the duty and the owner's bucket at once (test M5).
+  - A block of the owner deletes the duty and the owner's bucket at once (test M5), however it gets here: made here, synced (`Block`), or in a restored list (version 1 `restore_blocklist`, version 2 `restore_v2`). A device linked by copy starts with no duty.
+  - **Removing the contact does the same** (`ContactRemoved`; orch's ruling, 2026-12-23): nothing is kept for somebody who is no contact any more. Its app sees the mailbox as silent and chooses another after `MAILBOX_UNREACHABLE`. A `MailboxDuty` op for a removed owner that arrives later, from an own device that had not heard of the removal, starts no duty. An owner that becomes a contact again is served from its next ask.
 
 ### 5.5 What a mailbox learns
 
@@ -677,7 +678,7 @@ A **stranger** that carries a bundle sees 5 tags it cannot tell apart (HLD §8.4
 
 - Per owner: 100 MB, and postage at the normal minimum for anything not from an authenticated contact session. Filling one owner's 100 MB with 22-bit postage costs about 200 000 bundles of minting (about 17 h of a phone's CPU).
 - Per device: the total cap; new owners are refused past it (`full`), existing owners keep their quota.
-- A blocked account's `MailboxAsk` is ignored, and blocking an owner releases its duty and deletes its bucket (M1a §8.5 is extended).
+- A blocked account's `MailboxAsk` is ignored, and blocking or removing an owner ends its duty and deletes its bucket (M1a §8.5 is extended).
 - Per-neighbour token buckets (ALGORITHMS §6) apply to mailbox traffic as to any other.
 
 ---

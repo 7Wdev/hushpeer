@@ -1363,9 +1363,11 @@ fn drop_contact(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
         drop_waiting_prekeys(tx, &account_id[..])?;
         tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
         tx.execute("DELETE FROM message WHERE sender_account_id = ?1", [&account_id[..]])?;
+        crate::mailbox_store::end_duty(tx, account_id)?;
         drop_forwards(tx, account_id)?;
         Ok(())
     })?;
+    store.relay().drop_bucket(BucketKind::Mailbox, account_id)?;
     store.note_key_deletion();
     Ok(())
 }
@@ -2937,6 +2939,7 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
         }
         for b in &backup.blocks {
             tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&b.account_id[..], b.blocked_ms as i64, b.source])?;
+            crate::mailbox_store::end_duty(tx, &b.account_id)?;
         }
         for c in &contacts {
             let n = tx.execute(
@@ -2977,6 +2980,10 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
         }
         Ok(())
     })?;
+    // a blocked owner is not served (M5a §5.6)
+    for b in &backup.blocks {
+        store.relay().drop_bucket(BucketKind::Mailbox, &b.account_id)?;
+    }
     store.checkpoint(now_ms)?;
     Ok(RestoredV2 { manifest, old_aks_version: v, old_listen_until_epoch: old_until, aks: new.set, contacts: order, mailbox_asks, left_out: backup.left_out })
 }

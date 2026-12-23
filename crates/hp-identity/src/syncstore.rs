@@ -392,6 +392,8 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: 
                 news.mailboxes_changed = true;
             }
             drop_contact_state(tx, account_id)?;
+            // nor is a removed contact served (§5.6); `receive` deletes its bucket after the commit
+            news.duties_changed |= mailbox_store::end_duty(tx, account_id)?;
             Some(Effect::ContactRemoved(*account_id))
         }
         SyncBody::Block { account_id, .. } | SyncBody::Unblock { account_id, .. } => refresh_block(tx, account_id, news)?,
@@ -1057,7 +1059,7 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
         ans.send.extend(a.send_back);
         ans.effects.extend(a.effect);
         ans.mailbox = a.mailbox;
-        if let Some(Effect::Blocked(acc)) = a.effect {
+        if let Some(Effect::Blocked(acc) | Effect::ContactRemoved(acc)) = a.effect {
             store.relay().drop_bucket(BucketKind::Mailbox, &acc)?;
         }
         // a superseded or lost own set, a released mailbox key moved: sealed keys were deleted
