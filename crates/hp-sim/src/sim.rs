@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use hp_crypto::labels::{SIM_KEY, SIM_LINK, SIM_RNG};
 use hp_crypto::{derive_key, postage_mint, tag, CounterAead, SecretBytes, TagKind, XWingSecretKey, XwhSecretKey};
-use hp_route::{commit_of, Case, Input, LinkId, MailboxDuty, Output, RouteEvent, RouteParams, Router, TagSource};
+use hp_route::{commit_of, Case, CopyBack, Input, LinkId, MailboxDuty, Output, RouteEvent, RouteParams, Router, TagSource};
+use hp_route::store::StoreKind;
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known};
 use hp_wire::route::RoutePart;
@@ -78,6 +79,11 @@ pub struct Config {
     /// M4 C2 deferred delete (production on); off for the before/after comparison.
     pub deferred_delete: bool,
     pub dd_restore_on_down: bool,
+    /// M5a: pulls limited by the peer's bucket (production on); bundles that stay with their holder after L and F
+    /// (production on), and after which of them a copy comes back when the link ends too early (production: L).
+    pub pull_paced: bool,
+    pub stays: bool,
+    pub copy_back: CopyBack,
     /// Check-6 diagnostics: focus margin (production 0) and focus only at recency 0.
     pub diag_focus_margin: usize,
     pub diag_focus_fresh: bool,
@@ -93,7 +99,7 @@ pub struct Config {
 
 impl Config {
     pub fn a1(seed: u64, roam: f64, online: f64, mode: LinkMode, acks: AckRule) -> Self {
-        Self { seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false, diag_focus_dev_only: false, diag_no_revisit: true, diag_sat_guard_pct: None, m3_off: 0, m3_h_m_only: true, deferred_delete: true, dd_restore_on_down: false }
+        Self { pull_paced: true, stays: true, copy_back: CopyBack::L, seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false, diag_focus_dev_only: false, diag_no_revisit: true, diag_sat_guard_pct: None, m3_off: 0, m3_h_m_only: true, deferred_delete: true, dd_restore_on_down: false }
     }
 }
 
@@ -138,6 +144,13 @@ pub struct Metrics {
     pub peak_held: usize,
     pub peak_held_parked: usize,
     pub peak_parked: usize,
+    /// M5a: bundles in each node's own and relay stores at the hourly samples: their sum, how many
+    /// of them had no copy left, the samples, and the most on one node (all, without a copy).
+    pub store_sum: u64,
+    pub store_given_sum: u64,
+    pub store_samples: u64,
+    pub store_max: usize,
+    pub store_given_max: usize,
     /// Check 4: evictions of message and symbol bundles, and message evictions while the node
     /// held a symbol bundle (must be 0).
     pub evicted_msgs: u64,
@@ -338,7 +351,7 @@ impl Sim {
             .collect();
         // routers with their duties
         let mut params = RouteParams::production().with_min_postage(SIM_MIN_POSTAGE, SIM_MIN_POSTAGE);
-        params = params.with_relearn_standing(cfg.relearn_standing).with_no_account_in_filter(cfg.diag_no_account_filter).with_f2(cfg.diag_tbf, cfg.diag_exact, cfg.diag_keep_last).with_g_costs_token(cfg.g_costs_token).with_m3(cfg.m3_off & 1 == 0, cfg.m3_off & 2 == 0, cfg.m3_off & 4 == 0, cfg.m3_off & 8 == 0).with_m3_h_m_only(cfg.m3_h_m_only).with_deferred_delete(cfg.deferred_delete).with_dd_restore_on_down(cfg.dd_restore_on_down);
+        params = params.with_relearn_standing(cfg.relearn_standing).with_no_account_in_filter(cfg.diag_no_account_filter).with_f2(cfg.diag_tbf, cfg.diag_exact, cfg.diag_keep_last).with_g_costs_token(cfg.g_costs_token).with_m3(cfg.m3_off & 1 == 0, cfg.m3_off & 2 == 0, cfg.m3_off & 4 == 0, cfg.m3_off & 8 == 0).with_m3_h_m_only(cfg.m3_h_m_only).with_deferred_delete(cfg.deferred_delete).with_dd_restore_on_down(cfg.dd_restore_on_down).with_pull_paced(cfg.pull_paced).with_stays(cfg.stays, cfg.copy_back);
         if cfg.diag_focus_margin != 0 || cfg.diag_focus_fresh {
             params = params.with_focus_diag(cfg.diag_focus_margin, cfg.diag_focus_fresh);
         }
@@ -728,6 +741,13 @@ impl Sim {
                         self.metrics.peak_held = self.metrics.peak_held.max(h);
                         self.metrics.peak_held_parked = self.metrics.peak_held_parked.max(h + p);
                         self.metrics.peak_parked = self.metrics.peak_parked.max(p);
+                        let relayed = r.stores().held.values().filter(|h| matches!(h.store, StoreKind::Own | StoreKind::Relay));
+                        let (all, given) = relayed.fold((0usize, 0usize), |(a, g), h| (a + 1, g + usize::from(h.copies == 0)));
+                        self.metrics.store_sum += all as u64;
+                        self.metrics.store_given_sum += given as u64;
+                        self.metrics.store_samples += 1;
+                        self.metrics.store_max = self.metrics.store_max.max(all);
+                        self.metrics.store_given_max = self.metrics.store_given_max.max(given);
                     }
                 }
             }

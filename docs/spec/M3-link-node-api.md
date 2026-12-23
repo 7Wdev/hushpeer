@@ -392,7 +392,7 @@ The builder is one pure function, `hp_node::outbound::build(envelope, dest, now,
   - `Ack` / `FragmentAck` → router `AckProduced`.
   - Fragments of a contact request → `hp-identity::process_request` → `ContactRequest` event.
   - Invite bundle (to a joiner) → `open_link_bundle` → the joiner sends its request.
-- **Ephemeral.** A `Flow` frame on a link → `Device::deliver` → `Ephemeral` → a typing event. It is never routed.
+- **Ephemeral.** A `Flow` frame on a link → `Device::deliver_flow` (§6.7) → `Ephemeral` → a typing event. It is never routed.
 
 ### 5.6 Identity, tags and invites on the LAN
 
@@ -547,7 +547,14 @@ UI order is `Graph::order` (M1b §8); a held edit or delete changes nothing unti
 2. With no link, it drops the indicator.
 3. Otherwise `Device::send_ephemeral` makes one ratchet envelope per peer device whose tag matched, and each goes out as a `Flow` frame (body: the 408 B envelope plus zeros) on the matched link. The session commit happens in the same iteration, since the chain advances; there is no outbox row.
 
-The receiver handles `Flow` frames outside the router: `Device::deliver` → `Ephemeral` → `Typing` event.
+The receiver handles `Flow` frames outside the router: `Device::deliver_flow` → `Ephemeral` → `Typing` event.
+
+**What a `Flow` frame may do** (orch, issue #1, 7972946599). No postage and no token comes with one, and any node with a link can send it. Before, its envelope was delivered as a paid bundle's is, so a neighbour could fill the 64 fragment objects, the 1 000 held envelopes and the 1 000 held chunks for nothing, and keep the engine busy. Now nothing of a `Flow` frame is ever held for later:
+- A fragment (a setup, a contact request, an invite bundle) is never taken.
+- A ratchet envelope is taken only if a session opens it at once. One that no session opens leaves no trace, so the same envelope still arrives as a bundle.
+- A content chunk is taken only if a message that a session opened has named its content, and only if it opens under that message's key. So it does not matter what link it comes on, and a forged chunk can't spoil the content. The sender puts the message before its chunks.
+- *Limit (node-local):* a frame that no session opens costs a try with every session (3.4 µs each). Each link may bring 32 of them at once and 4 a second after that. The links that are not proven (bound to a contact's device, or to an own device) may bring 128 at once and 8 a second together, since a node can come back on a new link. Past that, a link's `Flow` frames are dropped unread until there is room again; the link and its bundles stay. An honest neighbour sends at most 14 in 5 s: typing in a chat with an account of 8 devices.
+- *Residual:* a neighbour that keeps using up the shared part hides typing from contacts whose links are not proven, as on a LAN. Nothing else is lost.
 
 The link observer sees an ordinary 1 252 B datagram.
 
@@ -854,7 +861,7 @@ Clarifications made while building. None changes a byte layout.
      - with (d) and (e): 6.0, 6.2, 5.9, 5.0, 6.7, 5.0, 7.3, 6.1, 5.9 and 7.0 s; 26–40 duplicates refused per run, no token refusals.
 5. **The node answers the router for every delivered bundle:** `AckProduced` with or without an ack secret when the envelope was consumed, `DecryptFailed` otherwise.
 6. **Pacing and minting.**
-   - Bundle frames are paced per link to the receiver's token bucket (`TOKEN_BURST`, `TOKEN_RATE_M`); control frames are not.
+   - Bundle frames are paced per link to the receiver's token bucket (`TOKEN_BURST`, `TOKEN_RATE_M`); control frames are not. Since 2026-12-22 the router itself hands out no more bundles than that bucket has room for (M4 "Tried and reverted", `m5_pull_paced`), so a bundle waits where it survives its link.
    - Postage (22 bits) is minted in one blocking task per bundle, about 0.1–0.4 s each.
    - Loopback first contact: about 7.5 s, against 152 s before.
 7. **Link-preview fetcher (§5.9, Q1, Q2).**
