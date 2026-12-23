@@ -326,7 +326,7 @@ fn a_read_for_own_devices_only_enters_no_graph() {
         w.e.take_rows();
         w.n.take_rows();
         let heads = (w.e.graphs[&B].parents_for_new(), w.n.graphs[&B].parents_for_new());
-        let ev = w.e.send_own_read(&B, &read(n, vec![], 9), None, 10, &mut w.re).unwrap();
+        let ev = w.e.send_own_read(&B, &read(n, vec![], 9), &N, 10, &mut w.re).unwrap();
         assert!(emits(&ev).iter().all(|(_, to)| to.is_none_or(|t| t == N)) && !emits(&ev).is_empty(), "to N alone");
         let got = w.to(N, &ev);
         assert_eq!((own_reads(&got), msgs(&got)), (vec![(E, B, 9, n)], 0));
@@ -356,6 +356,10 @@ fn only_an_own_devices_read_without_parents_skips_the_graph() {
     assert_eq!(msgs(&w.to(N, &ev)), 1);
     // what `send_own_read` takes
     for (c, conv) in [(read(1, vec![[7; 8]], 9), B), (read(1, vec![], 9), A), (ContentObject { ctype: ctype::DELIVERED, sent_ms: 9, parents: vec![], payload: vec![1, 1, 1, 1, 1, 1, 1, 1, 1] }, B)] {
-        assert_eq!(w.e.send_own_read(&conv, &c, None, 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+        assert_eq!(w.e.send_own_read(&conv, &c, &N, 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+    }
+    // to an own other device only
+    for d in [E, BD, [0x77; 16]] {
+        assert_eq!(w.e.send_own_read(&B, &read(1, vec![], 9), &d, 10, &mut w.re).err(), Some(SessionError::WrongConversation), "{d:?}");
     }
 }

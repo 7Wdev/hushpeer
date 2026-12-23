@@ -325,11 +325,20 @@ pub(crate) fn identity_missed(evs: &[hp_session::Event], ct: u8, peer: &[u8; 32]
     evs.iter().filter_map(|e| if let hp_session::Event::NoSession { to } = e { (to.account == *peer).then_some((to.account, to.device, ct, 0)) } else { None }).collect()
 }
 
-/// §4.1: the own devices that had no session for a `READ` sent at `now` to own devices only (`evs`,
-/// the send's events). It is in no graph, so it cannot wait in `forward_out`: the device gets the
-/// read state since then once there is a session ([`read_since`]).
-pub(crate) fn read_missed(evs: &[hp_session::Event], now: u64) -> Vec<Due> {
-    evs.iter().filter_map(|e| if let hp_session::Event::NoSession { to } = e { Some((to.account, to.device, ctype::READ, now)) } else { None }).collect()
+/// §4.1: the own other `devices` are to learn what is read here at `now`, with receipts off. Each
+/// gets the read state since then ([`read_since`]) over a direct link to it, once there is one.
+pub(crate) fn read_due(own: &[u8; 32], devices: &[[u8; 16]], now: u64) -> Vec<Due> {
+    devices.iter().map(|d| (*own, *d, ctype::READ, now)).collect()
+}
+
+/// What an own device was sent of the read state, on which link (`Live::read_step`).
+pub(crate) struct ReadSent {
+    pub link: u64,
+    /// When the last of it went.
+    pub at_ms: u64,
+    pub ids: std::collections::BTreeSet<[u8; 8]>,
+    /// Something may have been read since.
+    pub look: bool,
 }
 
 /// Messages read at one time: (contact, time of reading, ids).

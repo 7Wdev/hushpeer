@@ -504,6 +504,12 @@ impl Device {
         self.active(account, device).map(|i| self.sessions[i].id)
     }
 
+    /// Whether the session this device would send in to a peer device is established: nothing of its
+    /// setup goes out again with a message.
+    pub fn session_established(&self, account: &[u8; 32], device: &[u8; 16]) -> bool {
+        self.active(account, device).is_some_and(|i| self.sessions[i].status == Status::Established)
+    }
+
     /// Rebuilds the hint index of every session (after loading).
     pub(crate) fn rebuild_hints(&mut self) {
         let ids: Vec<[u8; 16]> = self.sessions.iter().map(|s| s.id).collect();
@@ -966,24 +972,23 @@ impl Device {
         Ok(ev)
     }
 
-    /// M5a §4.1: a `READ` about contact `conv_peer`'s conversation for own other devices only (all
-    /// of them, or `only` one): what was read here while read receipts are off. It has **no
+    /// M5a §4.1: a `READ` about contact `conv_peer`'s conversation for own other device `device`
+    /// only: what was read here while read receipts are off. It has **no
     /// parents** and enters no graph, here or there: a later message would name it as a parent, and
     /// the contact would see that something was kept from it. With receipts on, `READ` goes to
     /// everyone by `send_content`, and always has parents, since what was read is in the graph.
-    pub fn send_own_read(&mut self, conv_peer: &[u8; 32], c: &ContentObject, only: Option<[u8; 16]>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+    pub fn send_own_read(&mut self, conv_peer: &[u8; 32], c: &ContentObject, device: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         let (me, peer) = (self.account, *conv_peer);
         if c.ctype != ctype::READ || !c.parents.is_empty() || peer == me {
             return Err(SessionError::WrongConversation);
         }
         Content::parse(c)?;
-        let mut recips: Vec<([u8; 32], [u8; 16])> =
-            self.known.iter().filter(|k| k.account == me && k.device_id != self.device_id && only.is_none_or(|d| d == k.device_id)).map(|k| (k.account, k.device_id)).collect();
-        recips.sort();
-        recips.dedup();
+        if *device == self.device_id || !self.known.iter().any(|k| k.account == me && &k.device_id == device) {
+            return Err(SessionError::WrongConversation);
+        }
         let dm_for = move |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: Some(peer), orig_device: None, forward: false, body };
         let mut ev = Vec::new();
-        self.send_dms(&recips, &c.encode()?, &dm_for, now_ms, rng, &mut ev)?;
+        self.send_dms(&[(me, *device)], &c.encode()?, &dm_for, now_ms, rng, &mut ev)?;
         Ok(ev)
     }
 
