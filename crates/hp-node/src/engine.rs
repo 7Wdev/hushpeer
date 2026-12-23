@@ -10136,7 +10136,7 @@ mod publish_tests {
 #[cfg(all(test, feature = "crash-points"))]
 mod publish_crash_tests {
     use super::own_fixture::{b_known, linked, Own, B, BD, T0};
-    use super::{Config, CrashAt, Engine, Platform};
+    use super::{Config, CrashAt, Engine, Platform, KIND_AKS_UPDATE};
     use crate::power::{Clock, SimulatedPower};
     use hp_crypto::test_rng::TestRng;
     use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
@@ -10196,26 +10196,29 @@ mod publish_crash_tests {
         s.conn().query_row("SELECT version FROM manifest_publish_pending WHERE id = 1", [], |r| r.get(0)).ok()
     }
 
-    type Row = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+    /// Envelope, account, device, kind, and whether it has a tag of its own (`tag0`).
+    type Row = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, u8, bool);
 
     fn outbox(s: &Store) -> Vec<Row> {
-        let mut st = s.conn().prepare("SELECT envelope, to_account, to_device FROM outbox ORDER BY out_id").unwrap();
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().flatten().collect()
+        let mut st = s.conn().prepare("SELECT envelope, to_account, to_device, kind, tag0 IS NOT NULL FROM outbox ORDER BY out_id").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().map(|x| x.unwrap()).collect()
     }
 
     /// The MANIFEST and PREKEY objects that reached each recipient: `b` (contact B's device) as
     /// messages of its conversation with E, `n` (own device N) as own-conversation control
     /// objects. A chunk row names the reader account only (`out_rows`: one row per account).
+    /// `n_aks`: what reached N by the rows of an `AksUpdate`, its `SYNC` op included.
     #[derive(Default)]
     struct Got {
         b: Vec<(u8, Vec<u8>)>,
         n: Vec<(u8, Vec<u8>)>,
+        n_aks: Vec<(u8, Vec<u8>)>,
         to_r: usize,
     }
 
     fn deliver(rows: &[Row], (own, n_id, r_id): ([u8; 32], [u8; 16], [u8; 16]), b: &mut Device, n: &mut Device, rng: &mut TestRng, now: u64) -> Got {
         let mut g = Got::default();
-        for (i, (env, acc, dev)) in rows.iter().enumerate() {
+        for (i, (env, acc, dev, kind, _)) in rows.iter().enumerate() {
             let tag = i as u64 + 1;
             let (acc, dev) = (acc.as_deref(), dev.as_deref());
             if acc == Some(&own[..]) && dev == Some(&r_id[..]) {
@@ -10235,9 +10238,12 @@ mod publish_crash_tests {
                 for ev in n.deliver(tag, env, now, rng) {
                     if let SEv::Control { account, ctype: ct, payload, .. } = ev
                         && account == own
-                        && matches!(ct, ctype::MANIFEST | ctype::PREKEY)
                     {
-                        g.n.push((ct, payload.0.to_vec()));
+                        if *kind == KIND_AKS_UPDATE {
+                            g.n_aks.push((ct, payload.0.to_vec()));
+                        } else if matches!(ct, ctype::MANIFEST | ctype::PREKEY) {
+                            g.n.push((ct, payload.0.to_vec()));
+                        }
                     }
                 }
             }
@@ -10329,6 +10335,9 @@ mod publish_crash_tests {
         let rows = {
             let live = eng.live.as_ref().unwrap();
             assert_eq!(pending(&live.store), None, "the commit that writes the rows clears the mark");
+            // N is behind the set that the revocation made (§4.3)
+            let behind: Vec<[u8; 16]> = hp_identity::aks_lag::lagging(&live.store).unwrap().iter().map(|l| l.device).collect();
+            assert_eq!(behind, [n_id]);
             outbox(&live.store)
         };
         vault = kill(eng);
@@ -10336,6 +10345,19 @@ mod publish_crash_tests {
         let got = deliver(&rows, (own, n_id, r_id), &mut dev_b, &mut dev_n, &mut rng, now2);
         one_publish(&got.b, v, e_id, n_id, r_id, "contact B");
         one_publish(&got.n, v, e_id, n_id, r_id, "own device N");
+        // §4.3: the new set goes to N under the key N last confirmed, once, and the manifest it
+        // names goes before it, since the set can't stand at N without that. The publish's own rows
+        // for N have no tag, so `build_pending` leaves them out until N has confirmed the set
+        assert_eq!(got.n_aks.iter().map(|(c, _)| *c).collect::<Vec<_>>(), [ctype::MANIFEST, ctype::SYNC], "own device N: the manifest, then the set");
+        let m = hp_wire::manifest::Manifest::decode(&got.n_aks[0].1).unwrap();
+        assert_eq!(m.version, v, "the revoking manifest");
+        assert!(!m.devices.iter().any(|d| d.device_id == r_id));
+        for (_, acc, dev, kind, tagged) in &rows {
+            assert_eq!(*tagged, *kind == KIND_AKS_UPDATE, "only the set's rows have a tag of their own");
+            if acc.as_deref() == Some(&own[..]) {
+                assert_eq!(dev.as_deref(), Some(&n_id[..]), "each row for an own device names it: N's wait");
+            }
+        }
         assert_eq!(got.to_r, 0, "the revoked device gets nothing");
 
         // start 3, after a crash right after the commit of rows and mark (one transaction):
