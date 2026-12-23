@@ -308,7 +308,7 @@ Rules:
 - **No setup that nobody could open.** With no prekey record yet, for a provisional contact, and before a contact request is accepted, the old session goes on.
 - An ephemeral object starts no session, and isn't sent while one is due.
 
-**What can still be lost.** A peer that never answers costs one setup every 2 000 envelopes, with its copies. The session the peer was heard in and the four newest are kept, so up to 8 000 unanswered envelopes nothing goes. With the next new session, the peer loses what it had not read yet of the smallest one never answered. If the peer deleted the prekey that a setup names, the envelopes sent in that session are lost.
+**What can still be lost.** A peer that never answers costs one setup every 2 000 envelopes, with its copies. The session the peer was heard in and the four newest are kept, so up to 8 000 unanswered envelopes nothing goes. With the next new session, the peer loses what it had not read yet of the smallest one never answered. If the peer deleted the prekey that a setup names, the envelopes sent in that session are lost. And when more than `SESSIONS_HELD_MAX` sessions come up between two devices while envelopes are still on their way, what comes in the one that made room no longer opens. That is what the 3 of the 181 runs with five sessions lost: 28, 60 and 327 messages, sent up to 20 hours earlier in sessions that a sixth had replaced, both devices having started several within a day.
 
 ---
 
@@ -689,7 +689,7 @@ Every ratchet envelope has this layout; neither the content length nor the state
   2. then trial decryption of the header with every session's candidate keys (§5.3), sessions in order of `last_recv_ms`, newest first.
 
   The first key that opens the header wins. HLD §6.3 measures 2 µs per attempt.
-- **Duplicates.** Before any of this, an envelope whose `BLAKE3(envelope)[0..16]` is in `seen_envelope` is dropped (`dup`). An envelope enters `seen_envelope` only once it was consumed: decrypted (`ok`), or stored as held, a fragment or a chunk (`held`). One that failed (`undecryptable`, a reason code) is not recorded and may be delivered again, for example after the skip limit has moved (build clarification, 2026-11-29). Each entry stores the time it was added. `session_tick` deletes entries with `now − added > 30 d`; there is no lazy check *(Q-R3)*. An envelope delivered again after its entry was purged is processed as new.
+- **Duplicates.** Before any of this, an envelope whose `BLAKE3(envelope)[0..16]` is in `seen_envelope` is dropped (`dup`). An envelope enters `seen_envelope` only once it was consumed: decrypted (`ok`), or stored as held, a fragment or a chunk (`held`). One that failed (`undecryptable`, a reason code) is not recorded and may be delivered again, for example after the skip limit has moved (build clarification, 2026-11-29). Nor is one that would have been held but was dropped, since its limit was reached (`HoldFull`; §6.4–§6.6): it can come again when there is room. Each entry stores the time it was added. `session_tick` deletes entries with `now − added > 30 d`; there is no lazy check *(Q-R3)*. An envelope delivered again after its entry was purged is processed as new.
 
 ### 6.4 Fragments (setup messages and contact requests)
 
@@ -714,6 +714,7 @@ Every ratchet envelope has this layout; neither the content length nor the state
 
 - A ratchet envelope that no session opens is **held**: at most `HELD_ENVELOPES_MAX` (1000 ⚑) per device, at most 72 h (deleted by `session_tick`, Q-R3). It may belong to a session whose setup is still in flight (§3.7: Alice sends at once).
 - After each new session is established, held envelopes are retried against it, in arrival order.
+- An envelope beyond the limit is dropped (`HoldFull`) and doesn't count as seen (§6.3).
 - A setup held as `UnknownInitiator` (contact mode, the initiator's manifest not yet known) is retried when a manifest arrives, under the same limits.
 - Nothing about a failed or held envelope is reported to anyone.
 
@@ -1046,7 +1047,7 @@ script <name> seed <u64>
 | `FRAGMENT_DATA_LEN` | 393 B | §6.4 |
 | `CONTENT_CHUNK_DATA_LEN` | 370 B | §6.6 |
 | `SESSIONS_PER_PEER_DEVICE` | 2 that aren't leaving, normally | §3.7 rule 3 |
-| `SESSIONS_HELD_MAX` | 5, the leaving ones included | §3.7 rule 3 |
+| `SESSIONS_HELD_MAX` | 5, the leaving ones included (implementation constant) | §3.7 rule 3 |
 | `SESSION_RETIRE_AFTER` | 7 d | §3.7 |
 | `SETUP_RESEND` | 10 min, doubling up to 1 d | §3.7 rule 4 |
 | `SETUP_RESEND_ENVELOPES` | 32, doubling | §3.7 rule 4 |
