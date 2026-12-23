@@ -413,6 +413,7 @@ fn load_rows(store: &Store, d: &mut Device) -> Result<(), StoreError> {
                 parts: Default::default(),
                 arrived_ms: at as u64,
                 last_tag: last as u64,
+                from: Default::default(),
             });
             f.parts.insert(idx as u8, Box::new(arr(&data, "fragment data")?));
         }

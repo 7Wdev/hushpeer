@@ -298,6 +298,9 @@ pub const HINT_WINDOW: u32 = 32;
 pub const HELD_ENVELOPES_MAX: u32 = 1000;
 /// Incomplete fragmented objects pending per device (M1b §6.4).
 pub const FRAGMENT_OBJECTS_MAX: u32 = 64;
+/// Of those, at most from the devices of one account over bound links, and from each other link
+/// (M1b §6.4; orch, issue #1, 7995989137). Implementation.
+pub const FRAGMENT_OBJECTS_PER_LINK: u32 = 16;
 /// Data bytes per fragment (M1b §6.4).
 pub const FRAGMENT_DATA_LEN: usize = 393;
 /// Data bytes per content chunk (M1b §6.6).

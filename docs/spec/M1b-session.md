@@ -710,7 +710,18 @@ Every ratchet envelope has this layout; neither the content length nor the state
 - When all `count` are present, the object is reassembled, cut to `total_len`, and `object_id` is checked. It is then handed to §3.4 (`obj = 0x01`) or to M1a §6.5 (`obj = 0x02`).
 - A completed object's fragments are deleted, whatever the result *(Q-R4)*.
 - **Setup replay** *(Q-R5)*: the `seen_setup` check (§3.6) comes right after the setup message is decoded. A replay writes only `RECV <last fragment ref> dup`, and that fragment is not added to `seen_envelope`.
-- Incomplete objects are dropped by `session_tick` when `now − arrived > BUNDLE_MAX_LIFETIME` (72 h), `arrived` being the first fragment's arrival; there is no lazy check *(Q-R3)*. Their fragments leave `seen_envelope` in the same step: a copy of the setup sent later (§3.7 rule 4) has the same bytes, and must be able to complete *(build correction, 2026-12-23)*. At most `FRAGMENT_OBJECTS_MAX` (64 ⚑) are pending; a fragment of one that is pending always finds room. A fragment, a held envelope (§6.5) or a chunk (§6.6) that finds no room is not kept and not marked as seen (`HoldFull`), so the same bytes can come again: marked, a setup that came while the 64 were taken could never complete, not by any of its copies *(orch, issue #1, 7989174512)*.
+- **An object whose `object_id` doesn't fit** had a made-up fragment among its own. It is dropped, and its fragments leave `seen_envelope`, so a copy can complete.
+- Incomplete objects are dropped by `session_tick` when `now − arrived > BUNDLE_MAX_LIFETIME` (72 h), `arrived` being the arrival of the last *new* fragment (one that is here already isn't new), so copies add up *(orch, 7990432337)*; there is no lazy check *(Q-R3)*. Their fragments leave `seen_envelope` in the same step: a copy of the setup sent later (§3.7 rule 4) has the same bytes, and must be able to complete *(build correction, 2026-12-23)*.
+- **Pending objects have shares** *(orch, issue #1, 7995989137; how one is chosen: proposed, for orch)*. At most `FRAGMENT_OBJECTS_MAX` (64 ⚑) are pending, and at most `FRAGMENT_OBJECTS_PER_LINK` (16) of them from one *bringer*: the account of a bound link (M4 §15.15), or else the link. A fragment of a pending object always finds room.
+  - **Whose an object is:** the bringer's of its last new fragment. But one that came over a bound link stays that account's when a link that isn't bound brings more of it, and a full share takes over nothing. It isn't stored: after a restart an object is nobody's, and counts as a stranger's.
+  - **A new object from a bringer whose share is full** takes the place of one of its own.
+  - **A new object while all 64 are taken** takes the place of one that didn't come over a bound link. If there is none, it finds no room.
+  - **Which one goes is drawn,** with the weight `720720 / min(n, 16)` for an object of `n` fragments: 8 random bytes, as a big-endian number modulo the sum of the weights, count off the objects in the order of their ids.
+  - **What goes** leaves `seen_envelope` with all its fragments.
+  - **Why drawn.** With "the fewest fragments first", somebody on the same relay keeps 15 objects of 18 fragments there, and from then on each single first fragment pushes out a setup that waits for its last pieces. By time alone, 16 single fragments do. Drawn, a setup is hit by chance only, and the further along it is, the less often.
+  - **What it costs to keep one setup out** (19 fragments, with its copies, 30 % loss, the attacker on the same relay without loss; in bundles with postage). Before the shares: 64 bundles in 72 h, less than one an hour, for every setup over any link. With the fewest first: 270 bundles once, then 8 an hour for 9 setups in 10. Drawn: 270 once and then 8 an hour stop 1 setup in 20; 9 in 10 take about 260 an hour, since the attacker's objects are hit too and have to be built again. None of it touches what comes over another link, unless all 64 are taken, and what came over a bound one never goes for a stranger's.
+  - **What stays open:** a relay that wants to can always just not carry a setup.
+- A fragment, a held envelope (§6.5) or a chunk (§6.6) that finds no room is not kept and not marked as seen (`HoldFull`), so the same bytes can come again: marked, a setup that came while the 64 were taken could never complete, not by any of its copies *(orch, issue #1, 7989174512)*.
 
 ### 6.5 Envelopes that match no session
 
@@ -1054,6 +1065,7 @@ script <name> seed <u64>
 | `HINT_WINDOW` | 32 | §6.3 |
 | `HELD_ENVELOPES_MAX` | 1000 per device, 72 h | §6.5 |
 | `FRAGMENT_OBJECTS_MAX` | 64 | §6.4 |
+| `FRAGMENT_OBJECTS_PER_LINK` | 16, implementation | §6.4 |
 | `FRAGMENT_DATA_LEN` | 393 B | §6.4 |
 | `CONTENT_CHUNK_DATA_LEN` | 370 B | §6.6 |
 | `SESSIONS_PER_PEER_DEVICE` | 2 that aren't leaving, normally | §3.7 rule 3 |

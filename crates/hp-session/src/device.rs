@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use hp_crypto::labels::{SESSION_CONTENT, SESSION_CONTENT_ID, SESSION_OBJECT_ID};
 use hp_crypto::{aead_open, aead_seal, derive_key, hash, SecretBytes, XWingPublicKey, XWingSecretKey, XwhPublicKey, XwhSecretKey};
 use hp_wire::consts::{
-    BUNDLE_MAX_LIFETIME, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, HELD_ENVELOPES_MAX, HINT_WINDOW, HISTORY_RESUME, REQUEST_BODY_LEN,
+    BUNDLE_MAX_LIFETIME, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, FRAGMENT_OBJECTS_PER_LINK, HELD_ENVELOPES_MAX, HINT_WINDOW, HISTORY_RESUME, REQUEST_BODY_LEN,
     SESSIONS_HELD_MAX, SESSIONS_PER_PEER_DEVICE, SESSION_RETIRE_AFTER, SETUP_HOLD_MAX, SETUP_HOLD_PER_SENDER, SKIPPED_KEY_LIFETIME, SESSION_NUMBER_LIMIT,
 };
 use hp_wire::session::{ctype, Content, ContentChunk, ContentObject, DeviceMessage, DmBody, Envelope, Fragment, SetupMode};
@@ -146,8 +146,27 @@ pub(crate) struct FragState {
     pub(crate) count: u8,
     pub(crate) total_len: u16,
     pub(crate) parts: BTreeMap<u8, Box<[u8; FRAGMENT_DATA_LEN]>>,
+    /// When its last new fragment came.
     pub(crate) arrived_ms: u64,
     pub(crate) last_tag: u64,
+    /// Whose share of the pending objects it takes (M1b §6.4). Not stored.
+    pub(crate) from: Bringer,
+}
+
+/// Who brought an envelope (M1b §6.4): the account of the bound link it came on, or else that link.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Bringer {
+    Account([u8; 32]),
+    Link(u64),
+    /// Not known: before the last restart, or the caller doesn't say.
+    #[default]
+    Unknown,
+}
+
+impl Bringer {
+    fn bound(&self) -> bool {
+        matches!(self, Bringer::Account(_))
+    }
 }
 
 pub(crate) struct HeldChunks {
@@ -251,8 +270,8 @@ pub struct Device {
     /// (account, device), at most `SETUP_HOLD_MAX` in all and `SETUP_HOLD_PER_SENDER` per sending
     /// link's account, each for at most `HISTORY_RESUME`. Rows (`held_setup`), not in the blob.
     pub(crate) held_setups: Vec<HeldSetup>,
-    /// The account of the bound link the envelope being delivered came on (`deliver_from`).
-    pub(crate) via: Option<[u8; 32]>,
+    /// Who brought the envelope being delivered (`deliver_on`).
+    pub(crate) via: Bringer,
     /// M1b §3.7 rule 2: the sessions whose peer device sent its newest message in another session,
     /// with the days counted since ([`Device::count_quiet_day`]). A session leaves it when a
     /// message comes in it. Stored in the session's row (`quiet_days`), not in the blob.
@@ -440,7 +459,7 @@ impl Device {
             seen_env: BTreeMap::new(),
             seen_setup: BTreeSet::new(),
             held_setups: Vec::new(),
-            via: None,
+            via: Bringer::Unknown,
             quiet: BTreeMap::new(),
             quiet_day_ms: None,
             numbers: BTreeMap::new(),
@@ -533,12 +552,7 @@ impl Device {
         // byte for byte the same, would be a duplicate and never complete either
         let old: Vec<[u8; 8]> = self.fragments.iter().filter(|(_, f)| !alive(f.arrived_ms, held_life)).map(|(k, _)| *k).collect();
         for k in old {
-            let Some(f) = self.fragments.remove(&k) else { continue };
-            for (index, data) in f.parts {
-                if let Ok(e) = Envelope::Fragment(Fragment { obj: f.obj, object_id: k, index, count: f.count, total_len: f.total_len, data }).encode() {
-                    self.unsee_envelope(&e);
-                }
-            }
+            self.drop_pending(&k);
         }
         self.chunks.retain(|_, c| alive(c.arrived_ms, held_life));
         self.expire_held_setups(now_ms);
@@ -1513,9 +1527,16 @@ impl Device {
     /// `from` (M5a §2.5: a setup held from it counts against that account's share of the hold).
     /// `None`: no bound link brought it (another node, a mailbox, the LAN before binding).
     pub fn deliver_from(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, from: Option<[u8; 32]>) -> Vec<Event> {
+        self.deliver_on(tag, env, now_ms, rng, from.map_or(Bringer::Unknown, Bringer::Account))
+    }
+
+    /// `deliver` of an envelope with who brought it: the account of a bound link, as in
+    /// [`Self::deliver_from`], or the link. A pending object takes its share of the pending ones from
+    /// that account or link (M1b §6.4).
+    pub fn deliver_on(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, from: Bringer) -> Vec<Event> {
         self.via = from;
         let ev = self.deliver_marked(tag, env, now_ms, rng, true);
-        self.via = None;
+        self.via = Bringer::Unknown;
         ev
     }
 
@@ -1620,12 +1641,14 @@ impl Device {
     }
 
     fn on_fragment(&mut self, tag: u64, f: Fragment, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) {
-        if !self.fragments.contains_key(&f.object_id) && self.fragments.len() >= FRAGMENT_OBJECTS_MAX as usize {
+        let from = self.via;
+        if !self.fragments.contains_key(&f.object_id) && !self.room_for_pending(from, rng) {
             // not kept, so not seen: a copy that comes later has the same bytes
             ev.push(Event::Recv { tag, result: "HoldFull" });
             return;
         }
-        let st = self.fragments.entry(f.object_id).or_insert(FragState { obj: f.obj, count: f.count, total_len: f.total_len, parts: BTreeMap::new(), arrived_ms: now_ms, last_tag: tag });
+        let share_full = self.share_full(from);
+        let st = self.fragments.entry(f.object_id).or_insert(FragState { obj: f.obj, count: f.count, total_len: f.total_len, parts: BTreeMap::new(), arrived_ms: now_ms, last_tag: tag, from });
         if st.obj != f.obj || st.count != f.count || st.total_len != f.total_len {
             ev.push(Event::Recv { tag, result: "Malformed" });
             return;
@@ -1636,7 +1659,14 @@ impl Device {
             ev.push(Event::Recv { tag, result: "Malformed" });
             return;
         }
-        st.parts.insert(f.index, f.data);
+        if st.parts.insert(f.index, f.data).is_none() {
+            st.arrived_ms = now_ms;
+            // whoever brings the next piece takes it over, but no link from an account: what a
+            // contact's device brought keeps its place whoever else brings pieces of it
+            if from != st.from && !share_full && (from.bound() || !st.from.bound()) {
+                st.from = from;
+            }
+        }
         st.last_tag = tag;
         if st.parts.len() < usize::from(st.count) {
             ev.push(Event::Recv { tag, result: "held" });
@@ -1646,6 +1676,8 @@ impl Device {
         let mut obj: Vec<u8> = st.parts.values().flat_map(|p| p.iter().copied()).collect();
         obj.truncate(usize::from(st.total_len));
         if object_id(&obj) != f.object_id {
+            // one of its pieces was made up: the others may come again and complete it
+            self.unsee_pending(&f.object_id, st);
             ev.push(Event::Recv { tag, result: "Malformed" });
             return;
         }
@@ -1688,6 +1720,62 @@ impl Device {
         }
     }
 
+    /// The pending objects, and how many fragments of each are here (statistics and tests).
+    pub fn pending_objects(&self) -> Vec<([u8; 8], usize)> {
+        self.fragments.iter().map(|(id, f)| (*id, f.parts.len())).collect()
+    }
+
+    /// M1b §6.4: whether `from` has as many pending objects as one account or link may.
+    fn share_full(&self, from: Bringer) -> bool {
+        from != Bringer::Unknown && self.fragments.values().filter(|f| f.from == from).count() >= FRAGMENT_OBJECTS_PER_LINK as usize
+    }
+
+    /// M1b §6.4: makes room for one more pending object that `from` brings; `false` if there is none.
+    /// With the share of `from` full, one of its own goes. With all places taken, one that no bound
+    /// link brought. Which one is drawn, and one with twice the fragments is half as likely, up to
+    /// 16 of them. Any fixed order can be used: whoever keeps 15 objects that rank above a setup
+    /// under way pushes it out with one bundle at a time.
+    fn room_for_pending(&mut self, from: Bringer, rng: &mut dyn CryptoRng) -> bool {
+        let own = self.share_full(from);
+        if !own && self.fragments.len() < FRAGMENT_OBJECTS_MAX as usize {
+            return true;
+        }
+        let may_go = |f: &FragState| if own { f.from == from } else { !f.from.bound() };
+        // 720 720 is a multiple of 1 to 16
+        let weights: Vec<([u8; 8], u64)> = self.fragments.iter().filter(|(_, f)| may_go(f)).map(|(id, f)| (*id, 720_720 / (f.parts.len() as u64).clamp(1, 16))).collect();
+        let sum: u64 = weights.iter().map(|(_, w)| w).sum();
+        if sum == 0 {
+            return false;
+        }
+        let mut b = [0u8; 8];
+        rng.fill_bytes(&mut b);
+        let mut x = u64::from_be_bytes(b) % sum;
+        for (id, w) in weights {
+            if x < w {
+                self.drop_pending(&id);
+                return true;
+            }
+            x -= w;
+        }
+        false
+    }
+
+    /// A pending object goes. Its fragments leave `seen_envelope`: a copy has the same bytes, and
+    /// must be able to complete.
+    fn drop_pending(&mut self, id: &[u8; 8]) {
+        if let Some(f) = self.fragments.remove(id) {
+            self.unsee_pending(id, f);
+        }
+    }
+
+    fn unsee_pending(&mut self, id: &[u8; 8], f: FragState) {
+        for (index, data) in f.parts {
+            if let Ok(e) = Envelope::Fragment(Fragment { obj: f.obj, object_id: *id, index, count: f.count, total_len: f.total_len, data }).encode() {
+                self.unsee_envelope(&e);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn on_setup(&mut self, setup: &[u8], psk: Option<&SecretBytes<32>>, may_hold: bool, frags: ([u8; 8], u8), tag: u64, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> &'static str {
         let sid = setup::setup_id(setup);
@@ -1704,7 +1792,7 @@ impl Device {
                 if !may_hold {
                     return "UnknownInitiator";
                 }
-                let h = HeldSetup { account, device, setup_id: sid, setup: setup.to_vec(), frags, tag, arrived_ms: now_ms, via: self.via };
+                let h = HeldSetup { account, device, setup_id: sid, setup: setup.to_vec(), frags, tag, arrived_ms: now_ms, via: if let Bringer::Account(a) = self.via { Some(a) } else { None } };
                 match self.hold_setup(h) {
                     Hold::Held => "held",
                     Hold::NotKnown => "UnknownInitiator",

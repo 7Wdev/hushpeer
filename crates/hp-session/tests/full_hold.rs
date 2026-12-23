@@ -3,8 +3,8 @@
 
 use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::testkit::Drbg;
-use hp_session::{Device, Event, Known};
-use hp_wire::consts::{BUNDLE_MAX_LIFETIME, FRAGMENT_OBJECTS_MAX, HELD_ENVELOPES_MAX};
+use hp_session::{Bringer, Device, Event, Known};
+use hp_wire::consts::{BUNDLE_MAX_LIFETIME, FRAGMENT_OBJECTS_MAX, FRAGMENT_OBJECTS_PER_LINK, HELD_ENVELOPES_MAX};
 use hp_wire::session::{ctype, ContentObject, Envelope};
 
 const B: [u8; 32] = [0xB; 32];
@@ -68,6 +68,18 @@ impl W {
             assert_eq!(self.hears(&[e], 1).0, ["held"], "{i}");
         }
     }
+    /// All places for pending objects taken by contacts' devices over bound links, whose objects
+    /// give way to nobody else's (M1b §6.4).
+    fn fill_pending(&mut self, like: &Env) {
+        for i in 0..FRAGMENT_OBJECTS_MAX {
+            let mut e = *like;
+            e[3..7].copy_from_slice(&(i + 1).to_be_bytes());
+            self.tag += 1;
+            let from = Bringer::Account([0xC0 + (i / FRAGMENT_OBJECTS_PER_LINK) as u8; 32]);
+            let ev = self.b.deliver_on(self.tag, &e, 1, &mut self.rb, from);
+            assert!(matches!(ev[..], [Event::Recv { result: "held", .. }]), "{i}");
+        }
+    }
 }
 
 fn all(n: usize, r: &'static str) -> Vec<&'static str> {
@@ -78,7 +90,7 @@ fn all(n: usize, r: &'static str) -> Vec<&'static str> {
 fn a_setup_that_found_no_room_opens_when_it_comes_again() {
     let mut w = W::new(1);
     let setup = w.setup();
-    w.fill(&setup[0], FRAGMENT_OBJECTS_MAX);
+    w.fill_pending(&setup[0]);
     let seen = w.b.seen_envelopes();
     assert_eq!(w.hears(&setup, 2).0, all(setup.len(), "HoldFull"));
     assert_eq!(w.b.seen_envelopes(), seen);

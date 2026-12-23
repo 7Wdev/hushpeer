@@ -20,7 +20,7 @@ use hp_route::{Input as RIn, Output as ROut, OwnKept, OwnPlace, PersistChange, R
 use hp_session::opener::InviteOpener;
 use hp_session::setup::{self, SetupTo};
 use hp_session::store::{self as sstore, OutRow};
-use hp_session::{Device, Event as SEv, Known, NoTrace, SessionError};
+use hp_session::{Bringer, Device, Event as SEv, Known, NoTrace, SessionError};
 use hp_store::sql::{params, OptionalExtension};
 use hp_store::{BucketKind, OwnRow, RelayOp, Store};
 use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, ENVELOPE_LEN, FRAME_M_PLAIN, LINK_IDLE_TIMEOUT, LINK_KEEPALIVE, POSTAGE_BITS_MSG, RECEIPT_BATCH, TYPING_RESEND, TYPING_TIMEOUT};
@@ -4380,9 +4380,10 @@ impl Live {
                     }
                     // M5a §2.5 (orch, 7808670964): a setup held from this bundle counts against the
                     // share of the account of the bound link it came on; none when no bound link
-                    // brought it (another node's, a mailbox's)
-                    let via = rl.and_then(|l| self.bound.get(&l).map(|k| k.0));
-                    let evs = self.dev.deliver_from(tag, &envelope[..], now, rng, via);
+                    // brought it (another node's, a mailbox's). A setup's pieces take their share of
+                    // the pending objects from that account, or from the link (M1b §6.4)
+                    let from = rl.map_or(Bringer::Unknown, |l| self.bound.get(&l).map_or(Bringer::Link(l), |k| Bringer::Account(k.0)));
+                    let evs = self.dev.deliver_on(tag, &envelope[..], now, rng, from);
                     self.dirty = true;
                     // answer the router for every delivered bundle (after the commit): consumed
                     // ones with their ack secret (or none: chunks, fragments), failed ones are kept
@@ -14022,6 +14023,48 @@ mod no_session_tests {
         w.built_for_n(other);
         assert_eq!(w.setups_for_n().len(), 19, "control");
         w
+    }
+
+    /// M1b §6.4: the engine tells the session layer which link brought a setup's fragment, and which
+    /// account a bound link belongs to. Whatever comes over one link, a setup over another one gets
+    /// through, and what a contact's device brought stays.
+    #[test]
+    fn a_flood_of_fragments_over_one_link_keeps_no_setup_out() {
+        use hp_wire::session::{Envelope, Fragment};
+        let mut w = W::new("frag-shares", 157);
+        let ke = w.dev_b.known[0].clone();
+        let t = w.t;
+        let s: Vec<_> = w.dev_b.setup(&ke, None, t, &mut w.rng).unwrap().into_iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(envelope) } else { None }).collect();
+        let brings = |w: &mut W, link: u64, envelope: [u8; hp_wire::consts::ENVELOPE_LEN]| {
+            w.tag += 1;
+            let mut bundle_id = [0u8; 16];
+            bundle_id[..8].copy_from_slice(&w.tag.to_be_bytes());
+            let W { eng, rng, .. } = &mut *w;
+            let live = eng.live.as_mut().unwrap();
+            live.recv_link.insert(bundle_id, link);
+            live.handle_router(vec![super::ROut::ToSession { envelope: Box::new(envelope), bundle_id, hops_left: 8 }], t, rng);
+        };
+        let made_up = |n: u64| {
+            let f = Fragment { obj: 1, object_id: n.to_be_bytes(), index: 0, count: 2, total_len: 500, data: Box::new([1; hp_wire::consts::FRAGMENT_DATA_LEN]) };
+            Envelope::Fragment(f).encode().unwrap()
+        };
+        w.live().bound.insert(9, (B, BD));
+        for e in &s[..3] {
+            brings(&mut w, 9, *e);
+        }
+        for n in 1..=1_000 {
+            brings(&mut w, 7, made_up(n));
+        }
+        assert_eq!(w.live().dev.pending_objects().len(), 1 + hp_wire::consts::FRAGMENT_OBJECTS_PER_LINK as usize);
+        for n in 1_001..=2_000 {
+            brings(&mut w, 100 + n % 10, made_up(n));
+        }
+        assert_eq!(w.live().dev.pending_objects().len(), hp_wire::consts::FRAGMENT_OBJECTS_MAX as usize);
+        for e in &s[3..] {
+            brings(&mut w, 8, *e);
+        }
+        assert!(w.live().dev.active_session(&B, &BD).is_some());
+        w.end();
     }
 
     /// M5a §4.1: a setup whose routing acks took its rows has arrived. It never goes again, even if N
