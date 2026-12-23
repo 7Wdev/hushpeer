@@ -6,11 +6,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use hp_wire::consts::{ANCHOR_HOLD_QUOTA, BUNDLE_LEN, INVITE_TAG_QUOTA, STORE_ITEM_OVERHEAD};
 use hp_wire::{Bundle, BundleKind};
 
+/// A device of a mailbox owner: (the owner's account id, the device's index in its duty).
+pub type OwnerDevice = ([u8; 32], usize);
+
 /// Where a bundle is charged (spec §10.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StoreKind {
     Own,
-    /// Mailbox duty for the owner account `o` (M5a §5.4: its bucket, kind 3 in `relay.db`).
+    /// Mailbox duty for the owner account `o` (M5a §5.4: its bucket, kind 3 in `relay.db`). A
+    /// bundle can be in the buckets of several owners (`Stores::mailbox_owners`); `o` is one.
     Mailbox([u8; 32]),
     Relay,
     /// M4 §6.1, §6.3 (orch's review, finding 3): held by an anchor for its client `c` on one of
@@ -77,8 +81,8 @@ pub struct Held {
     pub eligible_at_ms: u64,
     pub uplinked: bool,
     pub postage_bits: u8,
-    /// Owner devices a non-acked bundle was handed to by D' (C2).
-    pub handed: BTreeSet<usize>,
+    /// Owner devices a non-acked bundle was handed to by D' (C2): (owner, device index).
+    pub handed: BTreeSet<OwnerDevice>,
     /// E2: received from a radio neighbour while this device is online; terminal on radio
     /// (oracle exchange and case D to its own recipient only).
     pub via_gateway: bool,
@@ -140,10 +144,14 @@ pub struct Stores {
     /// M4 §6.1: `Anchor` holds by client, in eviction order (spec §10.2, as the relay store).
     anchor_keys: BTreeMap<u64, BTreeSet<(EvictKey, [u8; 16])>>,
     mailbox_keys: BTreeMap<[u8; 32], BTreeSet<(EvictKey, [u8; 16])>>,
+    /// M5a §5.4: for a bundle in the buckets of several owners, the owners besides the one in its
+    /// `StoreKind::Mailbox`. No entry for a bundle in one bucket.
+    mailbox_shared: BTreeMap<[u8; 16], BTreeSet<[u8; 32]>>,
     pub used_own: u64,
     pub used_relay: u64,
     /// Bytes per mailbox owner (M5a §5.4); an owner holding nothing has no entry.
     pub used_mailbox: BTreeMap<[u8; 32], u64>,
+    /// Bytes of all mailbox bundles: one in several owners' buckets is held, and counted, once.
     pub used_mailbox_total: u64,
     /// M5a §5.4: each served owner's quota, `min(asked, Quotas::mailbox_owner)` (the router sets
     /// them from its duties). An owner without one has `Quotas::mailbox_owner`.
@@ -176,9 +184,8 @@ impl Stores {
                 self.relay_keys.insert((h.key(), id));
             }
             StoreKind::Mailbox(o) => {
-                *self.used_mailbox.entry(o).or_default() += ITEM_SIZE;
                 self.used_mailbox_total += ITEM_SIZE;
-                self.mailbox_keys.entry(o).or_default().insert((h.key(), id));
+                self.charge_owner(&o, h.key(), id);
             }
             StoreKind::Anchor(c) => {
                 *self.used_anchor.entry(c).or_default() += ITEM_SIZE;
@@ -190,6 +197,29 @@ impl Stores {
         }
     }
 
+    /// Puts bundle `id` in the bucket of mailbox owner `o` (not the total).
+    fn charge_owner(&mut self, o: &[u8; 32], key: EvictKey, id: [u8; 16]) {
+        *self.used_mailbox.entry(*o).or_default() += ITEM_SIZE;
+        self.mailbox_keys.entry(*o).or_default().insert((key, id));
+    }
+
+    /// Takes bundle `id` out of the bucket of mailbox owner `o` (not the total).
+    fn uncharge_owner(&mut self, o: &[u8; 32], key: EvictKey, id: &[u8; 16]) {
+        if let Some(u) = self.used_mailbox.get_mut(o) {
+            *u -= ITEM_SIZE;
+            if *u == 0 {
+                self.used_mailbox.remove(o);
+            }
+        }
+        if let Some(k) = self.mailbox_keys.get_mut(o) {
+            k.remove(&(key, *id));
+            if k.is_empty() {
+                self.mailbox_keys.remove(o);
+            }
+        }
+    }
+
+    /// Removes a bundle from the store: from every bucket that holds it.
     pub fn remove(&mut self, id: &[u8; 16]) -> Option<Held> {
         let h = self.held.remove(id)?;
         if let Some(s) = self.by_commit.get_mut(&h.commit()) {
@@ -205,18 +235,10 @@ impl Stores {
                 self.relay_keys.remove(&(h.key(), *id));
             }
             StoreKind::Mailbox(o) => {
-                if let Some(u) = self.used_mailbox.get_mut(&o) {
-                    *u -= ITEM_SIZE;
-                    if *u == 0 {
-                        self.used_mailbox.remove(&o);
-                    }
-                }
                 self.used_mailbox_total -= ITEM_SIZE;
-                if let Some(k) = self.mailbox_keys.get_mut(&o) {
-                    k.remove(&(h.key(), *id));
-                    if k.is_empty() {
-                        self.mailbox_keys.remove(&o);
-                    }
+                self.uncharge_owner(&o, h.key(), id);
+                for x in self.mailbox_shared.remove(id).unwrap_or_default() {
+                    self.uncharge_owner(&x, h.key(), id);
                 }
             }
             StoreKind::Anchor(c) => {
@@ -281,8 +303,12 @@ impl Stores {
                     if key < lk {
                         return Admit::Refused("lower than every stored bundle");
                     }
-                    self.remove(&lid);
-                    evicted.push(lid);
+                    // over the owner's quota, only its bucket gives the bundle up; over the total
+                    // cap, every bucket does
+                    let gone = if over_owner { self.remove_from_mailbox(&lid, &o) } else { self.remove(&lid).is_some() };
+                    if gone {
+                        evicted.push(lid);
+                    }
                 }
             }
             StoreKind::Anchor(c) => {
@@ -306,20 +332,98 @@ impl Stores {
         Admit::Stored
     }
 
+    /// M5a §5.4: admits a bundle that matches the mailbox tags of `owners`: into the bucket of each
+    /// that takes it under its own quota, as if the others were not served. It is held once, and
+    /// refused only if every one of them refuses it (the first reason is returned).
+    pub fn admit_mailbox(&mut self, id: [u8; 16], mut h: Held, owners: &BTreeSet<[u8; 32]>, q: &Quotas, evicted: &mut Vec<[u8; 16]>) -> Admit {
+        let mut why = None;
+        for o in owners {
+            if self.held.contains_key(&id) {
+                self.join_mailbox(&id, o, q, evicted);
+                continue;
+            }
+            h.store = StoreKind::Mailbox(*o);
+            if let Admit::Refused(r) = self.admit(id, h.clone(), q, evicted) {
+                why.get_or_insert(r);
+            }
+        }
+        if self.held.contains_key(&id) { Admit::Stored } else { Admit::Refused(why.unwrap_or("mailbox quota")) }
+    }
+
+    /// M5a §5.4: puts mailbox bundle `id`, already held, in the bucket of `o` too, if it fits there
+    /// (the owner's quota with its eviction; the total already counts the bundle). Returns whether
+    /// it is in that bucket.
+    pub fn join_mailbox(&mut self, id: &[u8; 16], o: &[u8; 32], q: &Quotas, evicted: &mut Vec<[u8; 16]>) -> bool {
+        if self.in_mailbox(id, o) {
+            return true;
+        }
+        let Some(h) = self.held.get(id) else { return false };
+        if !matches!(h.store, StoreKind::Mailbox(_)) {
+            return false;
+        }
+        let key = h.key();
+        let quota = self.mailbox_quota(o, q);
+        while self.used_mailbox.get(o).copied().unwrap_or(0) + ITEM_SIZE > quota {
+            let Some((lk, lid)) = self.mailbox_keys.get(o).and_then(|k| k.iter().next().copied()) else { return false };
+            if key < lk {
+                return false;
+            }
+            if self.remove_from_mailbox(&lid, o) {
+                evicted.push(lid);
+            }
+        }
+        self.charge_owner(o, key, *id);
+        self.mailbox_shared.entry(*id).or_default().insert(*o);
+        true
+    }
+
+    /// M5a §5.4: takes bundle `id` out of the bucket of `o`. It stays held while another owner's
+    /// bucket has it; returns whether it is gone.
+    pub fn remove_from_mailbox(&mut self, id: &[u8; 16], o: &[u8; 32]) -> bool {
+        if !self.in_mailbox(id, o) {
+            return false;
+        }
+        let Some(others) = self.mailbox_shared.get_mut(id) else { return self.remove(id).is_some() };
+        let Some(h) = self.held.get_mut(id) else { return false };
+        if !others.remove(o)
+            && let Some(next) = others.pop_first()
+        {
+            h.store = StoreKind::Mailbox(next);
+        }
+        let key = h.key();
+        if others.is_empty() {
+            self.mailbox_shared.remove(id);
+        }
+        self.uncharge_owner(o, key, id);
+        false
+    }
+
+    /// The mailbox owners in whose buckets bundle `id` is (empty if it is no mailbox bundle).
+    pub fn mailbox_owners(&self, id: &[u8; 16]) -> impl Iterator<Item = [u8; 32]> + '_ {
+        let first = self.held.get(id).and_then(|h| if let StoreKind::Mailbox(o) = h.store { Some(o) } else { None });
+        first.into_iter().chain(self.mailbox_shared.get(id).into_iter().flatten().copied())
+    }
+
+    /// Whether bundle `id` is in the bucket of mailbox owner `o`.
+    pub fn in_mailbox(&self, id: &[u8; 16], o: &[u8; 32]) -> bool {
+        self.mailbox_owners(id).any(|x| x == *o)
+    }
+
     /// M5a §5.4: the quota of the mailbox owner `o`, never above `q.mailbox_owner`.
     pub fn mailbox_quota(&self, o: &[u8; 32], q: &Quotas) -> u64 {
         self.mailbox_quotas.get(o).map_or(q.mailbox_owner, |x| (*x).min(q.mailbox_owner))
     }
 
     /// M5a §5.4: evicts the owner's lowest bundles until its bucket is within its quota (after the
-    /// quota was lowered). Returns the evicted ids.
+    /// quota was lowered). Returns the evicted ids: those no other owner's bucket has.
     pub fn trim_mailbox(&mut self, o: &[u8; 32], q: &Quotas) -> Vec<[u8; 16]> {
         let quota = self.mailbox_quota(o, q);
         let mut ev = Vec::new();
         while self.used_mailbox.get(o).copied().unwrap_or(0) > quota {
             let Some(&(_, lid)) = self.mailbox_keys.get(o).and_then(|k| k.iter().next()) else { break };
-            self.remove(&lid);
-            ev.push(lid);
+            if self.remove_from_mailbox(&lid, o) {
+                ev.push(lid);
+            }
         }
         ev
     }
