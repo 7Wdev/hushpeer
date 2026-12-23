@@ -50,6 +50,8 @@ pub struct RouteParams {
     pub(crate) listen_epochs: u64,
     pub(crate) hold_epochs: u64,
     pub(crate) mailbox_hold_ms: u64,
+    /// The longest a relay keeps a foreign bundle, from its arrival (M5a §5.3).
+    pub(crate) relay_hold_ms: u64,
     /// Diagnostic, simulator only (off in production): at each heard-sketch rotation, re-learn
     /// the interest filters of neighbours still connected into the new bucket.
     pub(crate) relearn_standing: bool,
@@ -171,6 +173,7 @@ impl RouteParams {
             listen_epochs: u64::from(TAG_LISTEN_EPOCHS),
             hold_epochs: u64::from(MAILBOX_HOLD_EPOCHS),
             mailbox_hold_ms: BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64,
+            relay_hold_ms: BUNDLE_MAX_LIFETIME.as_millis() as u64,
             relearn_standing: false,
             ack_push_max: ACK_PUSH_MAX as usize,
             ack_gossip_max: ACK_GOSSIP_MAX as usize,
@@ -395,7 +398,7 @@ mod tests {
         assert_eq!((p.mix_delay_min_ms, p.mix_delay_max_ms), (200, 2000));
         assert_eq!((p.reevaluate_ms, p.reach_min_interval_ms, p.sketch_cache_ms), (30_000, 20_000, 300_000));
         assert_eq!((p.listen_epochs, p.hold_epochs), (4, 31));
-        assert_eq!(p.mailbox_hold_ms, 30 * 86_400_000);
+        assert_eq!((p.mailbox_hold_ms, p.relay_hold_ms), (30 * 86_400_000, 72 * 3_600_000));
         assert!(!p.relearn_standing && !p.focus_no_received_skip);
         assert!(p.diag_keep_last && !p.diag_tbf && !p.diag_exact_summary, "case D keeps the last copy (F2 (7))");
         assert!(p.g_costs_token, "case G costs a spray token (F3)");

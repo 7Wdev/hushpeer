@@ -315,8 +315,8 @@ pub struct Router {
     shared: BTreeSet<[u8; 8]>,
     /// (f) Foreign bundles stored and not yet decided: (eligible at, id).
     arrived: Vec<(u64, [u8; 16])>,
-    /// What the relay store last persisted: id → (copies, mailbox owner).
-    persisted: BTreeMap<[u8; 16], (u8, Option<usize>)>,
+    /// What the relay store last persisted: id → (copies, mailbox owner, stored expiry).
+    persisted: BTreeMap<[u8; 16], (u8, Option<usize>, u32)>,
     contribution: Contribution,
     duties: Vec<MailboxDuty>,
     mine: HashMap<[u8; 8], Mine>,
@@ -575,7 +575,7 @@ impl Router {
             }
             let Some(mut h) = self.stores.held.get(&id).cloned() else { continue };
             self.stores.remove(&id);
-            h.store = StoreKind::Relay;
+            h.place(StoreKind::Relay);
             let mut env = Box::new([0u8; 408]);
             if let hp_wire::Payload::Sealed(p) = h.bundle.payload() {
                 env.copy_from_slice(&p[..]);
@@ -687,39 +687,39 @@ impl Router {
 
     /// The changes to the persisted relay store since the last call (M3 spec §5.2: the driver
     /// writes them in one relay transaction per iteration). Every held bundle except own ones
-    /// (those live in the outbox) is persisted; a change of copies or store is a remove and a
-    /// put. A stop ends every link, so a bundle without a copy whose hand-over is not confirmed yet
+    /// (those live in the outbox) is persisted; a change of copies, store or time is a remove and
+    /// a put. A stop ends every link, so a bundle without a copy whose hand-over is not confirmed yet
     /// is written with the copy it would have back then (M5a). Blob: `0x01 ‖ copies ‖ from_internet ‖ stored_expiry_min (u32 BE) ‖ bundle (480 B)`.
     pub fn persist_changes(&mut self) -> Vec<PersistChange> {
         let mut v = Vec::new();
         let open = self.unconfirmed();
         let copies = |id: &[u8; 16], h: &Held| if h.copies == 0 && open.contains(id) { 1 } else { h.copies };
-        let now: BTreeMap<[u8; 16], (u8, Option<usize>)> = self
+        let now: BTreeMap<[u8; 16], (u8, Option<usize>, u32)> = self
             .stores
             .held
             .iter()
             .filter_map(|(id, h)| match h.store {
                 StoreKind::Own => None,
-                StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_) => Some((*id, (copies(id, h), None))),
-                StoreKind::Mailbox(o) => Some((*id, (copies(id, h), Some(o)))),
+                StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_) => Some((*id, (copies(id, h), None, h.stored_expiry_min))),
+                StoreKind::Mailbox(o) => Some((*id, (copies(id, h), Some(o), h.stored_expiry_min))),
             })
             .collect();
-        for (id, (c, m)) in &self.persisted {
-            if now.get(id) != Some(&(*c, *m)) {
-                v.push(PersistChange::Remove { id: *id, mailbox: *m });
+        for (id, p) in &self.persisted {
+            if now.get(id) != Some(p) {
+                v.push(PersistChange::Remove { id: *id, mailbox: p.1 });
             }
         }
-        for (id, (c, m)) in &now {
-            if self.persisted.get(id) != Some(&(*c, *m))
+        for (id, p) in &now {
+            if self.persisted.get(id) != Some(p)
                 && let Some(h) = self.stores.held.get(id)
             {
                 let mut blob = Vec::with_capacity(7 + 480);
                 blob.push(1);
-                blob.push(*c);
+                blob.push(p.0);
                 blob.push(u8::from(h.from == From::Internet));
                 blob.extend_from_slice(&h.stored_expiry_min.to_be_bytes());
                 blob.extend_from_slice(&h.bundle.encode()[..]);
-                v.push(PersistChange::Put { id: *id, mailbox: *m, expires_ms: u64::from(h.stored_expiry_min) * 60_000, blob });
+                v.push(PersistChange::Put { id: *id, mailbox: p.1, expires_ms: u64::from(h.stored_expiry_min) * 60_000, blob });
             }
         }
         self.persisted = now;
@@ -738,7 +738,7 @@ impl Router {
             };
             n += 1;
             let copies = if h.copies == 0 && open.contains(id) { 1 } else { h.copies };
-            if self.persisted.get(id) != Some(&(copies, m)) {
+            if self.persisted.get(id) != Some(&(copies, m, h.stored_expiry_min)) {
                 return true;
             }
         }
@@ -751,11 +751,17 @@ impl Router {
         self.handed.iter().filter(|h| h.comes_back(&self.p)).map(|h| h.id).collect()
     }
 
+    /// How long a relay keeps a foreign bundle that arrives at `now_ms` (M5a §5.3): until its header
+    /// expiry, at most `BUNDLE_MAX_LIFETIME`. The header is never changed: `bundle_id` covers it.
+    fn relay_until(&self, b: &Bundle, now_ms: u64) -> u32 {
+        b.expiry().min(min_of(now_ms + self.p.relay_hold_ms))
+    }
+
     fn restore(&mut self, blob: &[u8], mailbox: Option<usize>, now_ms: u64) {
         let [1, copies, internet, e0, e1, e2, e3, rest @ ..] = blob else { return };
         let Ok(b) = Bundle::decode(rest) else { return };
-        let stored_expiry_min = u32::from_be_bytes([*e0, *e1, *e2, *e3]);
-        if stored_expiry_min <= min_of(now_ms) {
+        let written_min = u32::from_be_bytes([*e0, *e1, *e2, *e3]);
+        if written_min <= min_of(now_ms) {
             return;
         }
         let id = *b.bundle_id();
@@ -767,13 +773,22 @@ impl Router {
         let pb = postage_bits(b.bundle_id(), b.postage_nonce()) as u8;
         // a restored bundle came over no current link
         let from = if *internet == 1 { From::Internet } else { From::Link(u64::MAX) };
-        let h = Held { copies: *copies, store, stored_expiry_min, from, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, unsent: false, handed_on: false, bundle: b };
+        // M5a §5.3: a relay copy's time is the one written (never longer: a restart does not extend
+        // it). A longer one was written for a hold, or by a mailbox whose duty is not here: a relay
+        // copy now, for at most 72 h from this start. Its new time is written again
+        // (`persisted` keeps the old one), so the next start does not extend it either
+        let relay_until_min = written_min.min(self.relay_until(&b, now_ms));
+        let stored_expiry_min = if store == StoreKind::Relay { relay_until_min } else { written_min };
+        if stored_expiry_min <= min_of(now_ms) {
+            return;
+        }
+        let h = Held { copies: *copies, store, stored_expiry_min, relay_until_min, from, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, unsent: false, handed_on: false, bundle: b };
         let copies = h.copies;
         let q = self.quotas();
         let mut ev = Vec::new();
         if let Admit::Stored = self.stores.admit(id, h, &q, &mut ev) {
             let m = if let StoreKind::Mailbox(o) = store { Some(o) } else { None };
-            self.persisted.insert(id, (copies, m));
+            self.persisted.insert(id, (copies, m, written_min));
             // M5a: without a copy it is listed with the bundles given away; when it went is not
             // written down
             if copies == 0 && self.p.summary_released {
@@ -856,16 +871,15 @@ impl Router {
             let Some(h) = self.stores.remove(&id) else { continue };
             let mut back = h.clone();
             let mut h = h;
-            h.store = want;
+            h.place(want);
             // M5a: a relay's bundle without a copy becomes its client's: it is held for it now
             h.copies = h.copies.max(1);
             let mut ev = Vec::new();
             if let Admit::Refused(_) = self.stores.admit(id, h, &q, &mut ev) {
                 // its old place was just freed
-                back.store = match back.store {
-                    StoreKind::Reserved(t) if !self.reserved.contains(&t) => StoreKind::Relay,
-                    s => s,
-                };
+                if matches!(back.store, StoreKind::Reserved(t) if !self.reserved.contains(&t)) {
+                    back.place(StoreKind::Relay);
+                }
                 if let Admit::Refused(_) = self.stores.admit(id, back, &q, &mut ev) {
                     ev.push(id);
                 }
@@ -1070,7 +1084,7 @@ impl Router {
                 if let Some(mut h) = self.pending_session.remove(&bundle_id) {
                     // (g) a bundle for several recipients stays to be carried for the others
                     if ack_secret.is_none() && self.shared.contains(&h.bundle.tags()[0]) && h.bundle.expiry() > min_of(now_ms) {
-                        h.store = StoreKind::Relay;
+                        h.place(StoreKind::Relay);
                         let q = self.quotas();
                         let mut ev = Vec::new();
                         let _ = self.stores.admit(bundle_id, h, &q, &mut ev);
@@ -1754,7 +1768,7 @@ impl Router {
         }
         let seq = self.stores.next_seq();
         let pb = postage_bits(b.bundle_id(), b.postage_nonce()) as u8;
-        let h = Held { copies: b.copies(), store: StoreKind::Own, stored_expiry_min: b.expiry(), from: From::Own, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, unsent: true, handed_on: false, bundle: b };
+        let h = Held { copies: b.copies(), store: StoreKind::Own, stored_expiry_min: b.expiry(), relay_until_min: b.expiry(), from: From::Own, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, unsent: true, handed_on: false, bundle: b };
         let q = self.quotas();
         let mut ev = Vec::new();
         let _ = self.stores.admit(id, h, &q, &mut ev);
@@ -1789,7 +1803,7 @@ impl Router {
                 w.copies = h.give;
                 // M4 §6.1: where it belongs now (its tag may have become served, or no longer be)
                 if matches!(w.store, StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_)) && !self.cloaked.contains(&h.id) {
-                    w.store = self.anchor_kind(&w.bundle).unwrap_or(StoreKind::Relay);
+                    w.place(self.anchor_kind(&w.bundle).unwrap_or(StoreKind::Relay));
                 }
                 self.released.remove(&h.id);
                 let q = self.quotas();
@@ -1944,7 +1958,10 @@ impl Router {
         // receiver cannot tell case G from the others on the wire, so every such bundle is.
         // F1: a bundle is terminal only if the sender listed it in GatewayIds before sending it
         let listed = link.and_then(|l| self.links.get_mut(&l)).is_some_and(|k| k.gateway_in.remove(&id));
-        let mut h = Held { copies: b.copies(), store: StoreKind::Relay, stored_expiry_min: b.expiry(), from, arrival_seq: seq, eligible_at_ms: now_ms + delay, uplinked: false, postage_bits: pb as u8, handed: BTreeSet::new(), via_gateway: listed && mine.is_none(), unsent: false, handed_on: false, bundle: b };
+        // carried by any relay at most 72 h, whatever the header says; a hold, a mailbox's copy and
+        // what goes to the session set their own time below
+        let relay_until_min = self.relay_until(&b, now_ms);
+        let mut h = Held { copies: b.copies(), store: StoreKind::Relay, stored_expiry_min: relay_until_min, relay_until_min, from, arrival_seq: seq, eligible_at_ms: now_ms + delay, uplinked: false, postage_bits: pb as u8, handed: BTreeSet::new(), via_gateway: listed && mine.is_none(), unsent: false, handed_on: false, bundle: b };
         match mine {
             Some(Mine::OwnDevice) | Some(Mine::OwnAccount) => {
                 // C3: to the session whatever the header expiry; stored only if it fails
@@ -1970,7 +1987,7 @@ impl Router {
                 }
                 // M4 §6.1, §6.3 (anchor): held for its client, apart from the relay store
                 if !cloak && let Some(k) = self.anchor_kind(&h.bundle) {
-                    h.store = k;
+                    h.place(k);
                 }
             }
         }
@@ -2526,7 +2543,7 @@ impl Router {
             self.stores.remove(id);
         }
         let Some(mut h) = held.or(copy) else { return };
-        h.store = StoreKind::Relay;
+        h.place(StoreKind::Relay);
         let mut env = Box::new([0u8; 408]);
         if let hp_wire::Payload::Sealed(p) = h.bundle.payload() {
             env.copy_from_slice(&p[..]);
