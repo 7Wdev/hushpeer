@@ -189,6 +189,34 @@ fn own_manifest_and_prekey_records_reach_own_devices_only_and_never_a_graph() {
     assert!(!w.e.graphs.contains_key(&A) && !w.n.graphs.contains_key(&A), "no own-conversation graph");
 }
 
+/// M5a §3.4: the receipt of a leave's manifest is a `DELIVERED` in the own conversation, to the
+/// one own device that left: a control object from the session's own peer device, in no graph, and
+/// shown to nobody. A contact's `DELIVERED` stays in its own conversation, and nothing but a
+/// `DELIVERED` goes this way.
+#[test]
+fn a_leave_receipt_reaches_the_one_own_device_and_never_a_graph() {
+    let mut w = World::new();
+    w.n.known.push(known(&dev(4, A)));
+    let hello = w.e.send_content(&A, &sync_block(), 9, &mut w.re).unwrap();
+    let _ = w.to(N, &hello);
+    let c = obj(ctype::DELIVERED, [&[1u8][..], &[7; 8][..]].concat());
+    let ev = w.n.send_own_receipt(&E, &c, 10, &mut w.rn).unwrap();
+    assert_eq!(emits(&ev).iter().map(|(_, to)| *to).collect::<Vec<_>>(), vec![Some(E)], "one envelope, to E alone");
+    let got = w.to(E, &ev);
+    assert_eq!(controls(&got), vec![(&A, &N, ctype::DELIVERED, c.payload.clone())]);
+    assert_eq!((msgs(&ev), msgs(&got)), (0, 0));
+    assert!(!w.e.graphs.contains_key(&A) && !w.n.graphs.contains_key(&A), "no own-conversation graph");
+    for ct in [ctype::MANIFEST, ctype::SYNC, ctype::TEXT] {
+        assert_eq!(w.n.send_own_receipt(&E, &obj(ct, vec![1; 9]), 10, &mut w.rn).err(), Some(SessionError::WrongConversation));
+    }
+    // a contact's receipt is no own control object
+    let hi = obj(ctype::TEXT, b"hi".to_vec());
+    let ev = w.e.send_content(&B, &hi, 10, &mut w.re).unwrap();
+    let _ = w.to(BD, &ev);
+    let ev = w.b.send_content(&A, &c, 11, &mut w.rb).unwrap();
+    assert!(controls(&w.to(E, &ev)).is_empty());
+}
+
 /// A contact's prekey record sent to the account is the contact's, in its own conversation: it
 /// never comes up as an own record.
 #[test]

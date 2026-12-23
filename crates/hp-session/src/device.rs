@@ -119,9 +119,10 @@ pub fn is_control(ct: u8) -> bool {
 }
 
 /// The types the own conversation carries (M5a §4.1): a `SYNC` op, and the account's own
-/// `MANIFEST` and `PREKEY` records sent to own other devices (§2.5 step 5, §3.2 step 6, step 6a).
+/// `MANIFEST` and `PREKEY` records sent to own other devices (§2.5 step 5, §3.2 step 6, step 6a),
+/// and the `DELIVERED` that answers a leaving device's manifest (§3.4, `send_own_receipt`).
 pub fn own_conv_type(ct: u8) -> bool {
-    matches!(ct, ctype::SYNC | ctype::MANIFEST | ctype::PREKEY)
+    matches!(ct, ctype::SYNC | ctype::MANIFEST | ctype::PREKEY | ctype::DELIVERED)
 }
 
 /// M5a §4.5: the content types a contact may send that an own device forwards and that a
@@ -745,6 +746,18 @@ impl Device {
     /// refused (`WrongConversation`); a device not known gets nothing.
     pub fn send_sync_to(&mut self, device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         if c.ctype != ctype::SYNC {
+            return Err(SessionError::WrongConversation);
+        }
+        Content::parse(c)?;
+        let me = self.account;
+        self.send_parsed(&me, c, Some(*device), now_ms, rng)
+    }
+
+    /// M5a §3.4: a `DELIVERED` to own device `device` only, in the own conversation: this device
+    /// has stored the manifest by which `device` leaves the account. Anything but a `DELIVERED` is
+    /// refused (`WrongConversation`); a device not known, or with no session, gets nothing.
+    pub fn send_own_receipt(&mut self, device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        if c.ctype != ctype::DELIVERED {
             return Err(SessionError::WrongConversation);
         }
         Content::parse(c)?;
