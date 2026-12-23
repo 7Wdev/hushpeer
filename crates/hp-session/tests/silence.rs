@@ -829,3 +829,24 @@ fn a_setup_message_is_only_in_f() {
     assert_eq!(b.hear(&[late], T0), 0, "no message of it");
     assert_eq!(b.dev.highest_number(&[1; 32], &[1; 16]), 5);
 }
+
+/// Rule 4: the copies that go by themselves leave by peer (account, device), whatever the order in
+/// which the sessions were started, and only to that device.
+#[test]
+fn copies_by_themselves_go_by_peer() {
+    let mut a = Node::new(1, 1, 77);
+    let peers: Vec<Known> = [(4, 4), (3, 6), (3, 5)].map(|(acc, d)| Node::new(acc, d, 77).known()).to_vec();
+    a.dev.known = peers.clone();
+    for k in &peers {
+        a.dev.setup(k, None, T0, &mut a.rng).unwrap();
+    }
+    for acc in [4, 3] {
+        a.say_ev(acc, T0);
+    }
+    let resend = SETUP_RESEND.as_millis() as u64;
+    assert!(a.dev.tick(T0 + resend - 1).is_empty());
+    let mut to: Vec<([u8; 32], [u8; 16])> = a.dev.tick(T0 + resend).iter().map(|e| if let Event::Emit { envelope, to: Some(t) } = e { (frag(envelope), (t.account, t.device)) } else { panic!() }).map(|(f, t)| if f { t } else { panic!() }).collect();
+    assert_eq!(to.len(), 3 * 19);
+    to.dedup();
+    assert_eq!(to, [([3; 32], [5; 16]), ([3; 32], [6; 16]), ([4; 32], [4; 16])]);
+}
