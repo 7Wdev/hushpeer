@@ -1536,8 +1536,9 @@ fn on_tag(k: u8, t: [u8; 8], rng: &mut TestRng) -> Router {
 }
 
 /// M5a, M4 §6.1: own devices share their account's tags, on which a contact's long message travels
-/// once for all of them. An anchor that serves both holds it for each: whoever is there gets it,
-/// once, and whoever comes later gets it too. It stays until it expires, for a device with a new key.
+/// once for all of them, and a `ReintroNotice` too (M5a §6.3: the same tags, no ack). An anchor that
+/// serves both holds it for each: whoever is there gets it, once, and whoever comes later gets it
+/// too. It stays until it expires, for a device with a new key.
 #[test]
 fn an_anchors_hold_goes_to_every_client_of_its_tag_once() {
     let mut rng = TestRng::seeded(61);

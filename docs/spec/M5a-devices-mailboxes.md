@@ -814,7 +814,7 @@ A probe made without the secret matches nothing, so C's silence tells the prober
 **The notice.** A `ReintroNotice` (§7.4) is one bundle per contact. It keeps `Reintroduce`'s associated data (suite, version, the sender's `account_id` and the recipient's) and a random nonce. A replayed notice can only point at a manifest no newer than one the contact already holds, so the higher version wins and the replay does nothing.
 - It is sealed under `derive_key(REINTRODUCE, reintro_secret)`.
 - It carries the `ObjectRef`, the manifest version and up to 3 anchors.
-- It is addressed like a content chunk (M2 C1): slot 0 is the contact's account tag, and slots 1 to 3 are its mailbox tags. So every device of the contact, and its mailboxes, get the same bundle (§0 V11).
+- It is addressed like a content chunk (M2 C1): slot 0 is the contact's account tag, and slots 1 to 3 are its mailbox tags. So every device of the contact, and its mailboxes, get the same bundle (§0 V11). Slot 4 is random and nobody acknowledges it, as with a chunk (M2 §4.2): the ack of the device that has it first would end it at the anchor and at every relay before the others had it (M4 §6.1).
 - It is minted with the burst path (M4c speed-ups g and j, on the GPU where there is one), in backup order (most active first), as soon as that contact's race ends with a device unreached.
 - A contact device that opens it first tries R's devices (ALGORITHMS §9; on a link, it waits for R's hello for `LINK_OFFER_TIMEOUT`). Otherwise it fetches the object from the anchors, checks it, accepts it, and sets up an M1b session to R the usual way. That setup is the contact's work, not R's.
 - The notice carries the object's location itself, so an old phone that hides the beacon cannot hide the notice.
