@@ -237,7 +237,7 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
 
 /// Verifies and accepts a received (or own) manifest (M1a §5.2, §5.3).
 pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 32]>, now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
-    accept_manifest_in(store, bytes, expected, None, now_ms)
+    accept_manifest_in(store, bytes, expected, None, now_ms, |_| Ok(()))
 }
 
 /// E at a link's commit point (M5a §2.5 step 5): accepts the new own manifest, which adds
@@ -246,12 +246,27 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
 /// rows then, so E adds no mark for N on them; a row stored or replaced here since the export is
 /// marked). Refused if the manifest is not the own account's or does not list N.
 pub fn accept_linked_manifest(store: &mut Store, bytes: &[u8], linked: &[u8; DEVICE_ID_LEN], sent: &[StateItem], now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
+    accept_linked_manifest_with(store, bytes, linked, sent, now_ms, |_| Ok(()))
+}
+
+/// [`accept_linked_manifest`], with `also` in the same transaction: what else E's commit point
+/// writes (the publish mark, N's prekey record and label), so a stop never leaves one without the
+/// other. `also` runs only when the manifest is stored ([`ManifestDecision::Store`]); its error
+/// undoes everything.
+pub fn accept_linked_manifest_with(
+    store: &mut Store,
+    bytes: &[u8],
+    linked: &[u8; DEVICE_ID_LEN],
+    sent: &[StateItem],
+    now_ms: u64,
+    also: impl FnOnce(&Transaction<'_>) -> Result<()>,
+) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
     let own: Vec<u8> = store.conn().query_row("SELECT account_id FROM account WHERE id = 1", [], |r| r.get(0))?;
     let own: [u8; 32] = arr(&own, "account_id")?;
     if !verify_manifest(bytes, Some(&own))?.devices.iter().any(|d| d.device_id == *linked) {
         return Err(IdentityError::InvalidInput("the manifest does not list the linked device"));
     }
-    accept_manifest_in(store, bytes, Some(&own), Some((linked, sent)), now_ms)
+    accept_manifest_in(store, bytes, Some(&own), Some((linked, sent)), now_ms, also)
 }
 
 fn accept_manifest_in(
@@ -260,6 +275,7 @@ fn accept_manifest_in(
     expected: Option<&[u8; 32]>,
     linked: Option<(&[u8; DEVICE_ID_LEN], &[StateItem])>,
     now_ms: u64,
+    also: impl FnOnce(&Transaction<'_>) -> Result<()>,
 ) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
     let m = verify_manifest(bytes, expected)?;
     let stored = load_manifest(store, &m.account_id)?;
@@ -300,6 +316,7 @@ fn accept_manifest_in(
                         }
                     }
                 }
+                also(tx)?;
                 // prekey records that waited for a manifest listing their device (M1a §5.4)
                 check_waiting_prekeys(tx, sealer, &m, now_ms)
             })?;
@@ -535,6 +552,20 @@ pub fn unpublished_manifest(store: &mut Store, account: &Account) -> Result<Opti
     }
     txn(store, |tx, _| Ok(tx.execute("DELETE FROM manifest_publish_pending WHERE id = 1 AND version = ?1", [mark])?))?;
     Ok(None)
+}
+
+/// Whether this device was linked and its session set-ups (M5a §2.5 step 6) are not written yet.
+pub fn link_setup_pending(store: &Store) -> Result<bool> {
+    Ok(store.conn().query_row("SELECT count(*) FROM link_setup_pending", [], |r| r.get::<_, i64>(0))? > 0)
+}
+
+/// Clears the `link_setup_pending` mark, in the transaction that writes the set-ups' outbox rows.
+/// `written` false: nothing.
+pub fn clear_link_setup(tx: &Transaction<'_>, written: bool) -> core::result::Result<(), hp_store::sql::Error> {
+    if written {
+        tx.execute("DELETE FROM link_setup_pending", [])?;
+    }
+    Ok(())
 }
 
 /// Clears the `manifest_publish_pending` mark of exactly the manifest `version` that was sent, in
@@ -1723,10 +1754,14 @@ pub(crate) fn drop_forwards(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Resu
         "DELETE FROM forward_watch WHERE account_id = ?1",
         "DELETE FROM forward_offer WHERE account_id = ?1",
         "DELETE FROM forward_out WHERE conv_account = ?1",
+        "DELETE FROM identity_due WHERE to_account = ?1",
         "DELETE FROM link_contact_device WHERE account_id = ?1",
     ] {
         tx.execute(t, [&account_id[..]])?;
     }
+    // §4.1: receipts kept for messages that are not here yet (a conversation's id is the first
+    // 16 bytes of its account's hash)
+    tx.execute("DELETE FROM pending_receipt WHERE conv_id = ?1", [&hash(account_id)[..16]])?;
     Ok(())
 }
 

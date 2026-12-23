@@ -22,7 +22,7 @@ use hp_session::store::{self as sstore, OutRow};
 use hp_session::{Device, Event as SEv, Known, NoTrace, SessionError};
 use hp_store::sql::{params, OptionalExtension};
 use hp_store::{BucketKind, RelayOp, Store};
-use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, ENVELOPE_LEN, FRAME_M_PLAIN, POSTAGE_BITS_MSG, RECEIPT_BATCH, TYPING_RESEND, TYPING_TIMEOUT};
+use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, ENVELOPE_LEN, FRAME_M_PLAIN, LINK_IDLE_TIMEOUT, LINK_KEEPALIVE, POSTAGE_BITS_MSG, RECEIPT_BATCH, TYPING_RESEND, TYPING_TIMEOUT};
 use hp_wire::session::{ctype, ContentObject, Envelope, SetupMode};
 use hp_wire::{AddressKeySet, Bundle, Frame, FrameSize, Invite, InviteKind, RequestBody};
 use rand_core::CryptoRng;
@@ -34,6 +34,8 @@ use crate::late::LateStamps;
 use crate::outbound;
 use crate::power::{contribution, router_level, Clock, PowerState};
 use crate::view::{self, Effect};
+
+mod linking;
 
 /// Node configuration.
 pub struct Config {
@@ -317,6 +319,9 @@ struct Live {
     /// was stored or sent. `Engine::input` reports them as `Event::Error` (z1).
     refused: Vec<(u8, SessionError)>,
     extra_fx: Vec<Effect>,
+    /// M5a §2.5 step 7: own devices a normal-session message came from this iteration (E's
+    /// verdict on a new device).
+    own_seen: Vec<[u8; 16]>,
     frames: Vec<(u64, Vec<u8>)>,
     /// Sender-side pacing per link (M3): bundle frames wait for the tokens the receiver's bucket
     /// grants (TOKEN_BURST, TOKEN_RATE_M), so none is refused; control frames pass at once.
@@ -380,6 +385,16 @@ struct Live {
     /// commit that writes those rows clears its `manifest_publish_pending` mark, and until then it
     /// is not queued a second time.
     queued_manifest: Option<u64>,
+    /// M5a §2.5 step 6: this device was linked and its session set-ups are still to be made
+    /// (`link_setup_pending`, read at start); and whether they are in `link_rows`, so that the
+    /// commit of their rows clears the mark.
+    link_setup: bool,
+    queued_link_setup: bool,
+    /// The set-ups' outbox rows, apart from `out` until a commit has written them: the sessions
+    /// stay in memory when a commit fails, and the next one stores them, so it must have these
+    /// rows too. A session stored without its set-up would be skipped at the next start, and its
+    /// device would never hear from this one.
+    link_rows: Vec<OutRow>,
     /// M5a §3.2, R1: the own device whose revoking manifest is being signed off the engine thread
     /// (one revocation at a time).
     revoking: Option<[u8; 16]>,
@@ -475,6 +490,21 @@ struct Live {
     /// M5a §4.5 (step 6b): the `forward_out` rows sent this iteration; the commit that writes
     /// their outbox rows clears them.
     fwd_sent: Vec<crate::forward::Out>,
+    /// M5a §4.5: messages sent in this iteration that a listed device had no session for; the
+    /// commit that stores them puts them in `forward_out`.
+    waits: Vec<crate::forward::Out>,
+    /// The same for this account's identity objects: marks (`identity_due`) set in this iteration,
+    /// and those served in it and not yet committed.
+    id_missed: Vec<crate::forward::Due>,
+    /// §4.1: what each own device was sent of what was read here with receipts off, on the link that
+    /// is up; its mark goes once that link has proven itself.
+    read_sent: BTreeMap<[u8; 16], crate::forward::ReadSent>,
+    /// What the user read here: conversation, messages, when. Written by the commit that has the
+    /// `READ`'s rows, or the own devices' marks.
+    read_here: Vec<([u8; 16], Vec<[u8; 8]>, u64)>,
+    id_sent: Vec<crate::forward::Due>,
+    /// §4.1: what own other devices read, told to own devices only. Applied by the next commit.
+    own_reads: Vec<crate::forward::Reads>,
     /// The offers of ids sent this iteration (M5a §4.5); the commit records them.
     offers_sent: Vec<crate::forward::Offer>,
     /// Gap requests to own devices that answer an offer, sent at the next step with a CSPRNG.
@@ -560,7 +590,18 @@ fn contact_devices(live: &Live) -> Vec<hp_net::node::ContactDevice> {
             devs.push(hp_net::node::ContactDevice { account: *acc, device_id: d.device_id, a: vk.ed25519(), addr_key: SecretBytes::from_array(*aks.addr_key.expose_secret()) });
         }
     }
-    trace(format_args!("net: contacts announced {n_ann}, with address keys {n_aks}, with manifest {n_man}; devices {}", devs.len()));
+    // M5a 6c (orch, for 6b's repair trigger): the own other devices too, from the own manifest
+    // with the own address key set, so a link to one of them counts as a link coming up
+    let own = live.account.account_id;
+    let mut n_own = 0;
+    if let (Ok(aks), Ok(Some((m, _)))) = (account::own_aks(&live.store, &live.account), account::load_manifest(&live.store, &own)) {
+        for d in m.devices.iter().filter(|d| d.device_id != live.account.device.device_id) {
+            let Ok(vk) = hp_crypto::HybridVerifyingKey::from_bytes(&d.dsk_pub) else { continue };
+            devs.push(hp_net::node::ContactDevice { account: own, device_id: d.device_id, a: vk.ed25519(), addr_key: SecretBytes::from_array(*aks.addr_key.expose_secret()) });
+            n_own += 1;
+        }
+    }
+    trace(format_args!("net: contacts announced {n_ann}, with address keys {n_aks}, with manifest {n_man}; devices {} ({n_own} own)", devs.len()));
     devs
 }
 
@@ -714,6 +755,10 @@ pub(crate) struct Engine {
     ev: mpsc::UnboundedSender<Event>,
     links: Option<ManagerHandle>,
     lan_links: BTreeSet<u64>,
+    /// Tests only (`Command::SimLan`): the links among them that are LAN links (`lan_links` holds
+    /// every kind).
+    #[cfg(feature = "sim")]
+    sim_lan: BTreeSet<u64>,
     /// M4: the internet node, once started.
     net: Option<hp_net::node::NetHandle>,
     /// §15.35: the internet node was restarted once with the public hosts (a stale node cache).
@@ -731,6 +776,8 @@ pub(crate) struct Engine {
     sim_t0: Option<std::time::Instant>,
     sim_done: std::time::Duration,
     sim_slept: std::time::Duration,
+    /// M5a step 6c: device linking (`engine/linking.rs`).
+    linking: linking::Linking,
 }
 
 /// Stage trace for debugging (`HP_NODE_TRACE=1`): stages and counts only, never keys, tags,
@@ -836,7 +883,7 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 4], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 4], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default() }
     }
 
     /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt, 3 before
@@ -872,6 +919,10 @@ impl Engine {
     /// The engine thread: start, then process inputs until `Shutdown`.
     pub(crate) fn run(mut self, mut rx: mpsc::UnboundedReceiver<EngineInput>) {
         let has = self.cfg.dir.join(hp_store::MAIN_DB).exists();
+        // M5a 6c, the stand-in's point 1: a link's temporary directory left by a stop
+        if !has && let Err(e) = Store::remove_leftovers_at(&self.cfg.dir) {
+            trace(format_args!("leftovers not removed: {e:?}"));
+        }
         if has && let Err(e) = self.open_existing() {
             err(&self.ev, None, ErrorKind::Storage, &e);
         }
@@ -952,6 +1003,8 @@ impl Engine {
             let now = self.plat.clock.now_ms();
             let _ = sstore::background(&mut live.store, now);
         }
+        // and a device link under way: its session keys, and the store a new device is making
+        self.linking.stop();
         let _ = self.ev.send(Event::Stopped);
     }
 
@@ -1012,6 +1065,7 @@ impl Engine {
         let link_previews = setting_bool(&store, "link_previews", true);
         let relay_hint = load_relay_hint(&store);
         let repair = crate::repair::Repair::new(&store, now);
+        let link_setup = account::link_setup_pending(&store).map_err(|e| format!("link set-ups: {e:?}"))?;
         self.live = Some(Live {
             store,
             account,
@@ -1032,6 +1086,9 @@ impl Engine {
             queued_asks: None,
             set_ops_wait: false,
             queued_manifest: None,
+            link_setup,
+            queued_link_setup: false,
+            link_rows: Vec::new(),
             revoking: None,
             aks_held: false,
             manifest_rows: Vec::new(),
@@ -1072,6 +1129,7 @@ impl Engine {
             arrivals: Vec::new(),
             refused: Vec::new(),
             extra_fx: Vec::new(),
+            own_seen: Vec::new(),
             frames: Vec::new(),
             pace: HashMap::new(),
             acks_after: Vec::new(),
@@ -1099,6 +1157,12 @@ impl Engine {
             repair,
             last_repair_ms: 0,
             fwd_sent: Vec::new(),
+            waits: Vec::new(),
+            id_missed: Vec::new(),
+            read_sent: BTreeMap::new(),
+            read_here: Vec::new(),
+            id_sent: Vec::new(),
+            own_reads: Vec::new(),
             offers_sent: Vec::new(),
             gaps_out: Vec::new(),
             sync_frames: Vec::new(),
@@ -1560,6 +1624,9 @@ impl Engine {
     }
 
     fn link(&mut self, e: LinkEvent, now: u64) {
+        if self.devlink_link_event(&e, now) {
+            return;
+        }
         let Some(live) = self.live.as_mut() else { return };
         match e {
             LinkEvent::Up { id, link_secret, metered, kind, peer, dialed, .. } => {
@@ -1572,6 +1639,10 @@ impl Engine {
                     n.send(hp_net::node::NetCmd::LinkUp { id, peer });
                 }
                 self.lan_links.insert(id);
+                #[cfg(feature = "sim")]
+                if kind == hp_link::LinkKind::Lan {
+                    self.sim_lan.insert(id);
+                }
                 // M4 §15.15: internet links only (contacts see each other's addresses through
                 // presence anyway; a radio neighbour learns nothing new)
                 if kind != hp_link::LinkKind::Lan {
@@ -1610,6 +1681,8 @@ impl Engine {
                 if lost.is_some() {
                     live.share_bound();
                 }
+                #[cfg(feature = "sim")]
+                self.sim_lan.remove(&id);
                 if self.lan_links.remove(&id) {
                     let outs = live.router.step(RIn::LinkDown { link: id }, now, &mut *self.plat.rng);
                     live.handle_router(outs, now, &mut *self.plat.rng);
@@ -1676,6 +1749,15 @@ impl Engine {
     }
 
     fn tick(&mut self, now: u64) {
+        self.devlink_tick(now);
+        if self.live.is_none() {
+            return;
+        }
+        // M5a §2.5 step 6: a new device that stopped before its session set-ups were written
+        // makes them at its first tick, before anything that needs a session
+        if self.live.as_ref().is_some_and(|l| l.link_setup) {
+            self.open_link_sessions(now);
+        }
         self.policy(false);
         // M4 §6.4: a batched rotation that became due; a new tag epoch for the previous sets' tags
         let (mut rotated, mut new_epoch, mut flood_changed, mut contacts_dropped) = (false, false, false, false);
@@ -1904,6 +1986,9 @@ impl Engine {
         if let Command::Foreground(on) = c {
             self.foreground = on;
             self.net_poll();
+            return;
+        }
+        if self.link_command(id, &c, now) {
             return;
         }
         if let Command::CreateAccount { display_name } = &c {
@@ -2172,7 +2257,7 @@ impl Engine {
                     (_, Some(p)) => (ctype::TEXT_PREVIEW, p),
                     (Some(t), None) => {
                         let ex = live.excerpt(&conv.0, &t.0);
-                        let mut p = t.0.to_vec();
+                        let mut p = live.real_target(&conv.0, &t.0).to_vec();
                         p.push(ex.len() as u8);
                         p.extend_from_slice(ex.as_bytes());
                         p.extend_from_slice(text.as_bytes());
@@ -2187,7 +2272,7 @@ impl Engine {
                 if emoji.is_empty() || emoji.len() > 32 {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "emoji");
                 }
-                let mut p = target.0.to_vec();
+                let mut p = live.real_target(&conv.0, &target.0).to_vec();
                 p.push(if add { 1 } else { 2 });
                 p.push(emoji.len() as u8);
                 p.extend_from_slice(emoji.as_bytes());
@@ -2202,7 +2287,7 @@ impl Engine {
                 if text.is_empty() {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "empty text");
                 }
-                let mut p = target.0.to_vec();
+                let mut p = live.real_target(&conv.0, &target.0).to_vec();
                 p.extend_from_slice(text.as_bytes());
                 live.send_obj(&peer, ctype::EDIT, p, now, rng);
             }
@@ -2211,7 +2296,8 @@ impl Engine {
                 if !live.own_within(&conv.0, &target.0, now, false) {
                     return err(&self.ev, Some(id), ErrorKind::NotAllowed, "not own");
                 }
-                live.send_obj(&peer, ctype::DELETE, target.0.to_vec(), now, rng);
+                let t = live.real_target(&conv.0, &target.0).to_vec();
+                live.send_obj(&peer, ctype::DELETE, t, now, rng);
             }
             Command::Forward { from_conv, message, to_conv } => {
                 let Some(peer) = live.peer_of(&to_conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
@@ -2228,16 +2314,26 @@ impl Engine {
             }
             Command::MarkRead { conv, up_to } => {
                 let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
-                let ids = live.mark_read(&conv.0, &up_to.0, now);
-                if live.read_receipts && !ids.is_empty() {
-                    for chunk in ids.chunks(50) {
-                        let mut p = vec![chunk.len() as u8];
-                        for i in chunk {
-                            p.extend_from_slice(i);
-                        }
-                        live.send_obj(&peer, ctype::READ, p, now, rng);
-                    }
+                let ids = live.unread_up_to(&conv.0, &up_to.0);
+                if ids.is_empty() {
+                    return;
                 }
+                live.read_here.push((conv.0, ids.clone(), now));
+                // §4.1: to the own other devices always, to the contact only with receipts on
+                if live.read_receipts {
+                    for chunk in ids.chunks(50) {
+                        live.send_obj(&peer, ctype::READ, ids_payload(chunk), now, rng);
+                    }
+                } else {
+                    // over a direct link to each own device, once there is one: a bundle that leaves
+                    // at the moment of reading is a hint to the neighbour who carries it, and that
+                    // may be the contact (the stand-in, 7970252755)
+                    live.own_read(now);
+                }
+                // the reading and what tells the others of it, in one transaction: a stop between
+                // the two would lose the report for good. At once, so that the next command finds
+                // the messages read
+                self.commit_and_release();
             }
             Command::SetTyping { conv, on } => {
                 let Some(peer) = live.peer_of(&conv.0) else { return };
@@ -2369,19 +2465,25 @@ impl Engine {
             return;
         }
         let Some(live) = self.live.as_mut() else { return };
+        // a new device's session set-ups first (none for a device forgotten since)
+        let mut out = std::mem::take(&mut live.link_rows);
+        out.retain(|r| matches!((&r.to_account, &r.to_device), (Some(a), Some(d)) if live.dev.active_session(a, d).is_some()));
+        let link_rows = out.len();
         let mut sent_manifest = live.queued_manifest.take();
-        // R1: a revocation's manifest rows first, kept by a failed commit (none if a newer own
+        // R1: a revocation's manifest rows next, kept by a failed commit (none if a newer own
         // manifest replaced theirs meanwhile, none for a device forgotten since)
-        let mut out = std::mem::take(&mut live.manifest_rows);
+        let mut rows = std::mem::take(&mut live.manifest_rows);
         if live.aks_held && sent_manifest.is_some() && !manifest_unpublished(&live.store, &live.account.account_id, sent_manifest) {
-            out.clear();
+            rows.clear();
             sent_manifest = None;
         }
-        out.retain(|r| match (&r.to_account, &r.to_device) {
+        rows.retain(|r| match (&r.to_account, &r.to_device) {
             (Some(a), Some(d)) => live.dev.active_session(a, d).is_some(),
             _ => true,
         });
-        let manifest_rows = out.len();
+        out.append(&mut rows);
+        // these come first in `out`: a commit that fails keeps them, each kind for its own reason
+        let kept_rows = out.len();
         out.append(&mut live.out);
         let arrivals = std::mem::take(&mut live.arrivals);
         let built = std::mem::take(&mut live.built_rows);
@@ -2389,18 +2491,30 @@ impl Engine {
         let carried = std::mem::take(&mut live.carried);
         let (sent_spk, sent_aks) = (live.queued_spk.take(), live.queued_aks.take());
         let sent_asks = account::SetOwed { mailbox_asks: live.queued_asks.take(), ..Default::default() };
+        let sent_link_setup = std::mem::take(&mut live.queued_link_setup);
         let sync_sent = live.repair.take_sent();
         let fwd_sent = std::mem::take(&mut live.fwd_sent);
+        // if this commit fails, its messages are stored and sent nowhere, so they do not wait either
+        let waits = std::mem::take(&mut live.waits);
+        let id_sent = std::mem::take(&mut live.id_sent);
+        let mut id_missed = std::mem::take(&mut live.id_missed);
+        id_missed.retain(|(a, d, ..)| live.identity_goes_to(a, d));
+        let own_reads = std::mem::take(&mut live.own_reads);
+        // if this commit fails, they stay unread: the `READ` that names them goes nowhere either
+        let read_here = std::mem::take(&mut live.read_here);
         let offers_sent = std::mem::take(&mut live.offers_sent);
         // released only once the commit has stored the session state they were sealed with
         let sync_frames = std::mem::take(&mut live.sync_frames);
         let mut fx: Vec<Effect> = std::mem::take(&mut live.extra_fx);
         let own = live.account.account_id;
+        let own_device = live.account.device.device_id;
         let rr = live.read_receipts;
         // graph positions: an arrival can land before messages stored earlier (out-of-order
         // delivery), so every position from the first arrival's on is rewritten
         type Repos = Vec<([u8; 16], Vec<(i64, [u8; 8])>)>;
         let mut repos: Repos = Vec::new();
+        // where a message is here that comes after one that came: from which position on
+        let mut late: BTreeMap<[u8; 16], i64> = BTreeMap::new();
         for (conv, ids) in std::mem::take(&mut live.reorder) {
             let Some(g) = live.dev.graphs.get(&conv) else { continue };
             let order = g.order();
@@ -2409,10 +2523,18 @@ impl Engine {
             let _ = &ids;
             let first = first_changed(live.last_order.get(&conv).map(|v| v.as_slice()), &order);
             live.last_order.insert(conv, order.clone());
-            repos.push((conv_of(&conv), order.into_iter().enumerate().skip(first).map(|(i, id)| (i as i64, id)).collect()));
+            let c = conv_of(&conv);
+            let came: BTreeSet<[u8; 8]> = arrivals.iter().filter(|a| a.conv == c).map(|a| a.id).collect();
+            if !order.iter().rev().take(came.len()).all(|id| came.contains(id)) {
+                late.insert(c, first as i64);
+            }
+            repos.push((c, order.into_iter().enumerate().skip(first).map(|(i, id)| (i as i64, id)).collect()));
         }
         let mut gone_rows: Vec<i64> = Vec::new();
         let r = sstore::commit_rows(&mut live.store, &mut live.dev, &out, now, &mut *self.plat.rng, |tx| {
+            for (conv, ids, at) in &read_here {
+                view::read_messages(tx, conv, &own, ids, *at as i64)?;
+            }
             for a in &arrivals {
                 let v = view::Arrival { conv: a.conv, id: a.id, sender: a.sender, own_account: own, content: &a.content, graph_pos: a.graph_pos, now_ms: now, read_receipts: rr };
                 fx.extend(view::arrive(tx, &v)?);
@@ -2425,6 +2547,13 @@ impl Engine {
                 if moved > 0 {
                     trace(format_args!("graph positions: {moved} of {} from index {} rewritten", ids.len(), ids.first().map(|x| x.0).unwrap_or(-1)));
                 }
+            }
+            // by the graph's order, so after its positions are written
+            let came: Vec<view::Arrival<'_>> =
+                arrivals.iter().map(|a| view::Arrival { conv: a.conv, id: a.id, sender: a.sender, own_account: own, content: &a.content, graph_pos: a.graph_pos, now_ms: now, read_receipts: rr }).collect();
+            fx.extend(view::settle(tx, &came, &own_device, &late)?);
+            for (peer, at, ids) in &own_reads {
+                fx.extend(view::read_elsewhere(tx, &conv_of(peer), &own, ids, *at, now)?);
             }
             for (row, b, _) in &built {
                 // a row deleted while its bundle was built (its device was dropped) stays gone,
@@ -2460,27 +2589,49 @@ impl Engine {
             account::clear_owed(tx, &sent_asks)?;
             // so is the publish of a new own manifest
             account::clear_published(tx, sent_manifest)?;
+            // and a new device's session set-ups
+            account::clear_link_setup(tx, sent_link_setup)?;
             // and the waiting sync ops that left (M5a §4.4)
             crate::repair::Repair::clear(tx, &sync_sent)?;
             // and the forwards and re-sends that left (M5a §4.5)
             crate::forward::clear(tx, &fwd_sent)?;
+            // and what a device without a session is still to get
+            crate::forward::queue(tx, &waits, now)?;
+            crate::forward::mark_identity(tx, &id_sent, &id_missed)?;
             crate::forward::offered(tx, &offers_sent, now)?;
             let _ = own;
             Ok(())
         });
         live.dirty = false;
         live.repair.committed();
+        // before anything can return: what the store now holds, whether or not the commit went
+        live.take_bodies(&fx);
         if let Err(e) = r {
             // the lists on a live link go with the session state they were sealed with
             live.repair.lists_released(false);
-            err(&self.ev, None, ErrorKind::Storage, &format!("commit: {e:?}"));
-            // R1 (Stand-in, orch): the manifest's rows wait for the retry, sealed once (unless the
-            // mark says they were written: a checkpoint can fail after the commit)
-            if live.aks_held && manifest_unpublished(&live.store, &own, sent_manifest) {
-                out.truncate(manifest_rows);
-                live.manifest_rows = out;
+            // sent again or not, these devices missed them
+            live.id_missed = id_missed;
+            // what an own device read is not said twice: the next commit writes it
+            live.own_reads = own_reads;
+            // nor did any frame leave
+            live.read_sent.clear();
+            // the mark says whether they were written: a checkpoint can fail after the commit
+            let keep_setups = sent_link_setup && account::link_setup_pending(&live.store).unwrap_or(true);
+            // R1 (Stand-in, orch): the manifest's rows wait for the retry, sealed once
+            let keep_manifest = live.aks_held && manifest_unpublished(&live.store, &own, sent_manifest);
+            out.truncate(kept_rows);
+            let manifest_rows = out.split_off(link_rows.min(out.len()));
+            if keep_setups {
+                // the next commit (the next tick's, at the latest) writes the set-ups with their
+                // sessions
+                live.link_rows = out;
+                live.queued_link_setup = true;
+            }
+            if keep_manifest {
+                live.manifest_rows = manifest_rows;
                 live.queued_manifest = sent_manifest;
             }
+            err(&self.ev, None, ErrorKind::Storage, &format!("commit: {e:?}"));
             // R1 (orch): a revocation's manifest step not committed: its set stays held, nothing
             // of it is sent, the next tick retries; the command is told once that it is pending
             if live.aks_held
@@ -2506,6 +2657,7 @@ impl Engine {
         // ONE transaction on the relay DB: the router's store changes (M3 spec §5.2)
         if let Err(e) = live.persist_relay(now) {
             live.repair.lists_released(false);
+            live.read_sent.clear();
             err(&self.ev, None, ErrorKind::Storage, &format!("relay commit: {e:?}"));
             return;
         }
@@ -2633,6 +2785,8 @@ impl Engine {
             Ok(()) => {
                 // answered by the commit that queues the manifest (R1)
                 live.revoke_answer = Some((Some(id), s.device));
+                // M5a 6c: a history copy to that device ends (`devlink_tick`)
+                self.linking.removed.push(s.device);
                 self.after_key_rotation();
                 let _ = self.me.send(EngineInput::Tick);
             }
@@ -3258,17 +3412,7 @@ fn run_publish(store: &mut Store, account: &Account) -> Option<Publish> {
             return None;
         }
     };
-    let mut prekeys = Vec::new();
-    if let Ok(m) = hp_wire::manifest::Manifest::decode(&manifest) {
-        for d in &m.devices {
-            let rec: Option<Vec<u8>> = if d.device_id == account.device.device_id {
-                account::own_prekey_record(store).ok()
-            } else {
-                store.conn().query_row("SELECT record FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&account.account_id[..], &d.device_id[..]], |r| r.get(0)).ok()
-            };
-            prekeys.extend(rec);
-        }
-    }
+    let prekeys = hp_wire::manifest::Manifest::decode(&manifest).map(|m| own_prekeys(store, account, &m).into_iter().map(|(_, r)| r).collect()).unwrap_or_default();
     Some(Publish { version, manifest, prekeys, to: final_contacts(store) })
 }
 
@@ -3277,6 +3421,20 @@ fn run_publish(store: &mut Store, account: &Account) -> Option<Publish> {
 /// its own conversation.
 fn mailbox_op(own: &[u8; 32], account: &[u8; 32], ct: u8, sent_ms: u64, payload: &hp_session::ControlPayload) -> Option<IdOp> {
     (account != own && matches!(ct, ctype::MAILBOX_ASK | ctype::MAILBOX_ANSWER | ctype::MAILBOX_RELEASE)).then(|| IdOp::Mailbox(*account, ct, sent_ms, zeroize::Zeroizing::new(payload.0.to_vec())))
+}
+
+/// The current prekey records of the devices that the own manifest `m` lists, this one's included.
+fn own_prekeys(store: &Store, account: &Account, m: &hp_wire::manifest::Manifest) -> Vec<([u8; 16], Vec<u8>)> {
+    let mut v = Vec::new();
+    for d in &m.devices {
+        let rec: Option<Vec<u8>> = if d.device_id == account.device.device_id {
+            account::own_prekey_record(store).ok()
+        } else {
+            store.conn().query_row("SELECT record FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&account.account_id[..], &d.device_id[..]], |r| r.get(0)).ok()
+        };
+        v.extend(rec.map(|r| (d.device_id, r)));
+    }
+    v
 }
 
 /// What `hp-session` passed up from the own conversation as a control object (step 6a): the own
@@ -3306,6 +3464,15 @@ fn prekey_sender_ok(store: &Store, account: &Account, peer: &[u8; 32], from: Opt
 fn own_sender_current(store: &Store, account: &Account, from: Option<[u8; 16]>) -> bool {
     let Some(d) = from else { return false };
     account::load_manifest(store, &account.account_id).ok().flatten().is_some_and(|(m, _)| m.devices.iter().any(|x| x.device_id == d))
+}
+
+/// The payload of a receipt: `n ‖ ids`.
+fn ids_payload(ids: &[[u8; 8]]) -> Vec<u8> {
+    let mut p = vec![ids.len() as u8];
+    for i in ids {
+        p.extend_from_slice(i);
+    }
+    p
 }
 
 /// Whether an own manifest sent straight to this device may be applied (M1a §5.3 still decides
@@ -3533,6 +3700,11 @@ impl Live {
             e.push(ch);
         }
         e
+    }
+
+    /// What a command on the shown message `id` names (`view::real_target`).
+    fn real_target(&self, conv: &[u8; 16], id: &[u8; 8]) -> [u8; 8] {
+        view::real_target(self.store.conn(), conv, id).unwrap_or(*id)
     }
 
     fn own_within(&self, conv: &[u8; 16], target: &[u8; 8], now: u64, window: bool) -> bool {
@@ -3847,7 +4019,70 @@ impl Live {
                 return None;
             }
         };
+        self.waits.extend(crate::forward::waiting(&evs, &self.account.account_id, peer));
+        self.id_missed.extend(crate::forward::identity_missed(&evs, ct, peer));
         self.emit_rows(peer, evs)
+    }
+
+    /// §4.1: something was read here at `now` with receipts off. Each own other device gets a mark
+    /// for it, and what was read since goes to it over a direct link ([`Self::read_step`]).
+    fn own_read(&mut self, now: u64) {
+        let (own, me) = (self.account.account_id, self.account.device.device_id);
+        let devices: Vec<[u8; 16]> =
+            account::load_manifest(&self.store, &own).ok().flatten().map(|(m, _)| m.devices.iter().map(|d| d.device_id).filter(|d| d != &me).collect()).unwrap_or_default();
+        self.id_missed.extend(crate::forward::read_due(&own, &devices, now));
+        for s in self.read_sent.values_mut() {
+            s.look = true;
+        }
+        self.dirty = true;
+    }
+
+    /// §4.1: an own device (its mark `x`) gets what was read here with receipts off since it first
+    /// missed one, each at its own time: as `Flow` frames on a direct link that is known to be to
+    /// that device, never as a bundle. Whoever carried one would see it leave at the moment of
+    /// reading, and that can be the contact. With no such link the mark waits.
+    ///
+    /// Nobody confirms a frame, and one can be lost with its link. So the mark goes once the link has
+    /// stood for as long as a dead one can (`LINK_IDLE_TIMEOUT`, and a `LINK_KEEPALIVE` more); on
+    /// another link all of it goes again, which changes nothing at a device that has it.
+    fn read_step(&mut self, x: crate::forward::Due, now: u64, rng: &mut dyn CryptoRng) {
+        let (own, dev, _, since) = x;
+        // a session that is not established would send its setup again, as a bundle
+        let Some(link) = self.repair.list_link(&dev).filter(|_| self.dev.session_established(&own, &dev)) else { return };
+        let mut s = match self.read_sent.remove(&dev) {
+            Some(s) if s.link == link => s,
+            _ => crate::forward::ReadSent { link, at_ms: now, ids: BTreeSet::new(), look: true },
+        };
+        if self.pace.get(&link).is_some_and(|p| !p.queue.is_empty()) {
+            // what was sealed for this link waits for its turn: neither more of it, nor is any of
+            // it proven to have gone
+            s.at_ms = now;
+        } else if s.look {
+            // the earliest first, in parts, each once the last one has left
+            if let Ok((reads, more)) = crate::forward::read_since(self.store.conn(), &own, since, &s.ids) {
+                s.look = more;
+                for (peer, at, ids) in reads {
+                    for ids in ids.chunks(50) {
+                        let c = ContentObject { ctype: ctype::READ, sent_ms: at, parents: Vec::new(), payload: ids_payload(ids) };
+                        let Ok(evs) = self.dev.send_own_read(&peer, &c, &dev, now, rng) else {
+                            s.look = true;
+                            continue;
+                        };
+                        self.link_only(link, evs);
+                        s.ids.extend(ids);
+                        s.at_ms = now;
+                    }
+                }
+            }
+        } else if now < s.at_ms {
+            // the clock was set back
+            s.at_ms = now;
+        } else if now - s.at_ms >= (LINK_IDLE_TIMEOUT + LINK_KEEPALIVE).as_millis() as u64 {
+            self.id_sent.push(x);
+            self.dirty = true;
+            return;
+        }
+        self.read_sent.insert(dev, s);
     }
 
     /// The session's events of a send to `peer`: its envelopes become outbox rows of this
@@ -3890,32 +4125,16 @@ impl Live {
         }
     }
 
-    fn mark_read(&mut self, conv: &[u8; 16], up_to: &[u8; 8], now: u64) -> Vec<[u8; 8]> {
+    /// The contact's messages of a conversation that are unread, up to message `up_to` in its order.
+    fn unread_up_to(&self, conv: &[u8; 16], up_to: &[u8; 8]) -> Vec<[u8; 8]> {
         let own = self.account.account_id;
-        let pos: i64 = self.store.conn().query_row("SELECT graph_pos FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &up_to[..]], |r| r.get(0)).unwrap_or(-1);
-        let timer: Option<i64> = self.store.conn().query_row("SELECT disappearing_s FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get(0)).ok().flatten();
-        let mut ids = Vec::new();
-        let r = self.store.transaction(|tx, _| {
-            let rows: Vec<Vec<u8>> = {
-                let mut st = tx.prepare("SELECT message_id FROM message WHERE conv_id = ?1 AND sender_account_id != ?2 AND read_ms IS NULL AND graph_pos <= ?3 AND content_type IN (1, 2, 11)")?;
-                let it = st.query_map(params![&conv[..], &own[..], pos], |r| r.get(0))?;
-                it.collect::<Result<_, _>>()?
-            };
-            for id in rows {
-                tx.execute(
-                    "UPDATE message SET read_ms = ?1, expires_ms = CASE WHEN ?2 > 0 THEN ?1 + ?2 * 1000 ELSE expires_ms END WHERE conv_id = ?3 AND message_id = ?4",
-                    params![now as i64, timer.unwrap_or(0), &conv[..], &id],
-                )?;
-                if let Ok(i) = <[u8; 8]>::try_from(id.as_slice()) {
-                    ids.push(i);
-                }
-            }
-            Ok(())
-        });
-        if r.is_err() {
-            return Vec::new();
-        }
-        ids
+        let read = || -> Result<Vec<Vec<u8>>, hp_store::sql::Error> {
+            let c = self.store.conn();
+            let pos: i64 = c.query_row("SELECT graph_pos FROM message WHERE conv_id = ?1 AND message_id = ?2", params![&conv[..], &up_to[..]], |r| r.get(0))?;
+            let mut st = c.prepare("SELECT message_id FROM message WHERE conv_id = ?1 AND sender_account_id != ?2 AND read_ms IS NULL AND graph_pos <= ?3 AND content_type IN (1, 2, 11)")?;
+            st.query_map(params![&conv[..], &own[..], pos], |r| r.get(0))?.collect()
+        };
+        read().unwrap_or_default().iter().filter_map(|i| i.as_slice().try_into().ok()).collect()
     }
 
     /// Router outputs: frames go out after the commit; bundles for us go to the session layer.
@@ -4008,6 +4227,20 @@ impl Live {
                         if let Some(op) = own_copy_op(&own, &sender, &obj) {
                             self.identity.push(op);
                         }
+                        if let Some(d) = sender_dev
+                            && d != self.account.device.device_id
+                        {
+                            self.own_seen.push(d);
+                            // §4.1: a message of the conversation is applied here as on the device
+                            // that wrote it (`view::arrive` knows the own account): shown, edited,
+                            // deleted, timed. Only from a session with a current own device; no
+                            // receipt, no forward, and never a binding or an identity object
+                            if from_peer && obj.ctype < ctype::MANIFEST && own_sender_current(&self.store, &self.account, sender_dev) {
+                                let pos = self.dev.graphs.get(&conv).map(|g| g.order().iter().position(|x| *x == id).unwrap_or(0) as i64).unwrap_or(0);
+                                self.reorder.entry(conv).or_default().push(id);
+                                self.arrivals.push(Arrived { conv: conv_of(&conv), id, sender, graph_pos: pos, content });
+                            }
+                        }
                         continue;
                     }
                     let c = conv_of(&conv);
@@ -4085,6 +4318,12 @@ impl Live {
                         self.identity.push(op);
                     }
                 }
+                SEv::OwnRead { device, conv, at_ms, ids } => {
+                    if own_sender_current(&self.store, &self.account, Some(device)) {
+                        self.own_reads.push((conv, at_ms, ids));
+                        self.dirty = true;
+                    }
+                }
                 SEv::Offer { device, conv, ctype: ct, ids } => self.offer(device, conv, ct, &ids, now),
                 SEv::Ephemeral { account, content, .. } => {
                     if let Ok(o) = ContentObject::decode(&content)
@@ -4160,7 +4399,12 @@ impl Live {
     /// message is no longer held, or that the session layer refuses, can never go and leaves with
     /// the next commit, as the rows sent do.
     fn forward_step(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        // M5a §3.2, R1: a revocation's manifest leaves in an engine step of its own
+        if self.aks_held {
+            return;
+        }
         self.send_gaps(now, rng);
+        self.identity_step(now, rng);
         let own = self.account.account_id;
         for (o, evs) in crate::forward::send_ready(self.store.conn(), &mut self.dev, &self.fwd_sent, now, rng) {
             match evs {
@@ -4180,6 +4424,89 @@ impl Live {
             self.fwd_sent.push(o);
             self.dirty = true;
         }
+    }
+
+    /// Whether device `d` of `acc` may get this account's identity objects: an own device, or one of
+    /// a contact that is neither blocked nor provisional; listed in its account's stored manifest.
+    fn identity_goes_to(&self, acc: &[u8; 32], d: &[u8; 16]) -> bool {
+        let own = acc == &self.account.account_id;
+        (own || (!self.dev.blocked.contains(acc) && matches!(account::contact_state(&self.store, acc), Ok(Some(false)))))
+            && account::load_manifest(&self.store, acc).ok().flatten().is_some_and(|(m, _)| m.devices.iter().any(|x| &x.device_id == d))
+    }
+
+    /// M5a §4.5: a device that had no session when this account's manifest, prekey records or
+    /// address key set were sent (its mark in `identity_due`) gets the current ones, now that it
+    /// has one: before the messages that waited for it. The marks go with the commit.
+    fn identity_step(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        let Ok(due) = crate::forward::identity_due(self.store.conn(), &|a, d| self.dev.active_session(a, d).is_some()) else { return };
+        for x in due {
+            let (acc, dev, what, _) = x;
+            if self.id_sent.contains(&x) || !self.identity_goes_to(&acc, &dev) {
+                continue;
+            }
+            if what == ctype::READ {
+                self.read_step(x, now, rng);
+                continue;
+            }
+            let objects: Vec<Vec<u8>> = match what {
+                ctype::ADDRESS_KEY_SET => account::own_aks(&self.store, &self.account).ok().and_then(|s| s.encode().ok()).map(|b| b.to_vec()).into_iter().collect(),
+                _ => {
+                    let Ok(Some((m, bytes))) = account::load_manifest(&self.store, &self.account.account_id) else { continue };
+                    match what {
+                        ctype::MANIFEST => vec![bytes],
+                        _ => {
+                            let v = own_prekeys(&self.store, &self.account, &m);
+                            // this device's own is always there: if it cannot be read now, later
+                            if !v.iter().any(|(d, _)| d == &self.account.device.device_id) {
+                                continue;
+                            }
+                            v.into_iter().filter(|(d, _)| d != &dev).map(|(_, r)| r).collect()
+                        }
+                    }
+                }
+            };
+            // nothing could be read, so nothing was sent: the mark stays
+            if !objects.is_empty() && objects.into_iter().all(|o| self.identity_to_device(&acc, &dev, what, o, now, rng)) {
+                self.id_sent.push(x);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Sends one identity object to one device of `acc`: the message the account's other devices
+    /// got, when it was this device that sent them this very object (so the conversation's graph
+    /// is the same on all of them), else a new one. `false`: nothing went.
+    fn identity_to_device(&mut self, acc: &[u8; 32], dev: &[u8; 16], ct: u8, payload: Vec<u8>, now: u64, rng: &mut dyn CryptoRng) -> bool {
+        let (own, me) = (self.account.account_id, self.account.device.device_id);
+        let sent = self.dev.graphs.get(acc).and_then(|g| {
+            g.nodes
+                .iter()
+                .filter(|(_, n)| n.sender_account == own && n.sender_device == me && ContentObject::decode(&n.content).is_ok_and(|o| o.ctype == ct && o.payload == payload))
+                .max_by_key(|(_, n)| n.sent_ms)
+                .map(|(id, n)| (*id, n.content.clone()))
+        });
+        let went = |evs: &[SEv]| evs.iter().any(|e| matches!(e, SEv::Emit { to: Some(_), .. }));
+        if let Some((id, content)) = sent {
+            let Ok(evs) = self.dev.resend_to(acc, &content, &[*dev], now, rng) else { return false };
+            let (mut rows, _) = out_rows(acc, &own, &evs);
+            for r in rows.iter_mut() {
+                r.message_id = Some(id);
+            }
+            self.out.extend(rows);
+            return went(&evs);
+        }
+        let parents = if acc == &own { Vec::new() } else { self.dev.graphs.get(acc).map(|g| g.parents_for_new()).unwrap_or_default() };
+        let c = ContentObject { ctype: ct, sent_ms: now, parents, payload };
+        let Ok(evs) = self.dev.send_identity_to(acc, dev, &c, now, rng) else { return false };
+        let ok = went(&evs);
+        let mid = self.emit_rows(acc, evs);
+        if ct == ctype::MANIFEST
+            && acc != &own
+            && let Some(m) = mid
+        {
+            let _ = crate::forward::manifest_sent_to(&mut self.store, acc, dev, &m);
+        }
+        ok
     }
 
     /// M5a §4.4: the repair's work (`Repair::step`): its `SYNC`s become outbox rows, and what an
@@ -4295,6 +4622,28 @@ impl Live {
         }
     }
 
+    /// The rows of `fx` whose stored content object was replaced: the graph in memory takes it, so
+    /// a text that is gone from the store is gone from memory too, without a restart.
+    fn take_bodies(&mut self, fx: &[Effect]) {
+        if !fx.iter().any(|f| matches!(f, Effect::Body { .. })) {
+            return;
+        }
+        // one statement in one read transaction for them all, since an expiry pass can name
+        // thousands: 6 ms for 10 000 rows, against 1 420 ms with `prepare_cached` for each
+        // (2026-12-22; `view::apply_held` met the same)
+        let Ok(tx) = self.store.conn().unchecked_transaction() else { return };
+        let Ok(mut st) = tx.prepare("SELECT c.peer_account_id, m.body FROM message m JOIN conversation c ON c.conv_id = m.conv_id WHERE m.conv_id = ?1 AND m.message_id = ?2") else { return };
+        for f in fx {
+            let Effect::Body { conv, id } = f else { continue };
+            let row = st.query_row(params![&conv[..], &id[..]], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)));
+            if let Ok((peer, body)) = row
+                && let Ok(peer) = <[u8; 32]>::try_from(peer.as_slice())
+            {
+                self.dev.replace_content(&peer, id, body);
+            }
+        }
+    }
+
     fn emit_effect(&self, f: &Effect, ev: &mpsc::UnboundedSender<Event>) {
         let own = self.account.account_id;
         match f {
@@ -4314,6 +4663,7 @@ impl Live {
             Effect::Removed { conv, id } => {
                 let _ = ev.send(Event::MessageRemoved { conv: ConvId(*conv), id: MessageId(*id) });
             }
+            Effect::Body { .. } => {}
         }
     }
 
@@ -4444,6 +4794,7 @@ impl Live {
         self.dev.forget_device(&own, device);
         self.repair.forget(device);
         let _ = crate::forward::forget(&mut self.store, &own, device);
+        self.read_sent.remove(device);
         drop_queued(&mut self.out, &own, &[*device]);
         let ids: Vec<[u8; 16]> = queued.iter().filter(|(d, _)| d == device).map(|(_, b)| *b).collect();
         if !ids.is_empty() {
@@ -4957,6 +5308,7 @@ impl Live {
                                         // acknowledged goes again to the devices it keeps; on a
                                         // new device, a forward may still name the dropped ones
                                         let own_device = self.account.device.device_id;
+                                        let _ = crate::forward::dropped(&mut self.store, &peer, removed);
                                         let remaining: Vec<[u8; 16]> = known_from_manifest(&self.store, &peer).iter().map(|k| k.device_id).collect();
                                         let _ = crate::forward::queue_resends(&mut self.store, &own, &own_device, &peer, &conv_of(&peer), &remaining, now);
                                         let added = crate::forward::own_added_ms(&self.store, &own, &own_device);
@@ -7584,6 +7936,129 @@ mod linkonly_tests {
     }
 }
 
+/// HLD §6.5 in memory (orch, 2026-12-22): once a message's text is gone from the store, or was
+/// replaced there, the message graph the engine keeps does not hold it either. In process, through
+/// E's engine and its own commits, without links.
+#[cfg(test)]
+mod graph_text_tests {
+    use super::own_fixture::{linked, Own, B, T0};
+    use super::{conv_of, Config, Engine, Platform};
+    use crate::devlink::DlOut;
+    use crate::linkhistory::NewNode;
+    use crate::power::{Clock, SimulatedPower};
+    use hp_crypto::test_rng::TestRng;
+    use hp_platform::{KeyVault, NoAuth};
+    use hp_session::graph::Graph;
+    use hp_store::sql::params;
+    use hp_wire::session::ctype;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    struct At(u64);
+    impl Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    fn start(dir: &std::path::Path, vault: Box<dyn KeyVault + Send>, now: u64) -> (Engine, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (me, _) = mpsc::unbounded_channel();
+        let (ev, _) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.to_path_buf());
+        cfg.discovery = false;
+        let plat = Platform {
+            vault,
+            auth: Box::new(NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(now)),
+            rng: Box::new(TestRng::seeded(7)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
+        e.open_existing().unwrap();
+        (e, rt)
+    }
+
+    fn graph(eng: &Engine) -> &Graph {
+        &eng.live.as_ref().unwrap().dev.graphs[&B]
+    }
+
+    fn holds(g: &Graph, t: &str) -> bool {
+        g.nodes.values().any(|n| n.content.windows(t.len()).any(|w| w == t.as_bytes()))
+    }
+
+    #[test]
+    fn no_text_that_left_the_store_stays_in_the_graph() {
+        let Own { dirs, vault_e, mut store_e, e, mut dev_e, store_n, n, dev_n, mut rng, .. } = linked("graph-text", 99);
+        hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop((store_e, dev_e, e, store_n, n, dev_n));
+        let now = T0 + 60_000;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now);
+        let mut t = T0;
+        let mut say = |eng: &mut Engine, ct: u8, p: Vec<u8>| -> [u8; 8] {
+            t += 1_000;
+            eng.live.as_mut().unwrap().send_obj(&B, ct, p, t, &mut rng).unwrap()
+        };
+        let ed = |id: &[u8; 8], w: &str| [&id[..], w.as_bytes()].concat();
+        // deleted, expired, edited twice; and one written and deleted within one commit
+        let a = say(&mut eng, ctype::TEXT, b"text a".to_vec());
+        eng.commit_and_release();
+        say(&mut eng, ctype::EDIT, ed(&a, "text a one"));
+        let x = say(&mut eng, ctype::TEXT, b"text x".to_vec());
+        eng.commit_and_release();
+        say(&mut eng, ctype::EDIT, ed(&x, "text x one"));
+        let c = say(&mut eng, ctype::TEXT, b"text c".to_vec());
+        eng.commit_and_release();
+        say(&mut eng, ctype::EDIT, ed(&c, "text c one"));
+        eng.commit_and_release();
+        assert!(holds(graph(&eng), "text a one") && holds(graph(&eng), "text x one") && holds(graph(&eng), "text c one"), "control: in force");
+        let (ids, order) = (graph(&eng).nodes.keys().copied().collect::<Vec<_>>(), graph(&eng).order());
+        say(&mut eng, ctype::DELETE, a.to_vec());
+        say(&mut eng, ctype::EDIT, ed(&c, "text two"));
+        let d = say(&mut eng, ctype::TEXT, b"text d".to_vec());
+        say(&mut eng, ctype::DELETE, d.to_vec());
+        eng.live.as_mut().unwrap().store.conn().execute("UPDATE message SET expires_ms = ?1 WHERE conv_id = ?2 AND message_id = ?3", params![now as i64, &conv_of(&B)[..], &x[..]]).unwrap();
+        eng.commit_and_release();
+        let g = graph(&eng).clone();
+        for w in ["text a", "text x", "text c", "text d"] {
+            assert!(!holds(&g, w), "the graph still holds '{w}'");
+        }
+        assert!(holds(&g, "text two"), "the edit in force stays");
+        // nothing moved: the messages from before are there, in the order they had
+        assert!(ids.iter().all(|i| g.nodes.contains_key(i)));
+        assert_eq!(g.order().into_iter().filter(|i| ids.contains(i)).collect::<Vec<_>>(), order);
+        // and the graph is, node for node, the one the next start loads
+        let Engine { plat, .. } = eng;
+        drop(rt);
+        let (eng, rt) = start(&dirs[0], plat.vault, now + 1);
+        let r = graph(&eng);
+        assert_eq!(r.order(), g.order());
+        assert_eq!((r.gaps(), r.parents_for_new()), (g.gaps(), g.parents_for_new()));
+        assert!(*r == g, "a node differs from the one loaded");
+        // a history copy: its import hands the node as it came, then names the rows it changed
+        // since (here the copied message was deleted on this device meanwhile)
+        let mut eng = eng;
+        let o = hp_wire::session::ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: b"text copied".to_vec() };
+        let id = [0x77; 8];
+        eng.live.as_ref().unwrap().store.conn().execute(
+            "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, deleted) VALUES (?1, ?2, ?3, zeroblob(16), ?4, ?4, 1, ?5, 1, 1)",
+            params![&conv_of(&B)[..], &id[..], &B[..], T0 as i64, crate::view::deleted_body(&o, &id).unwrap()],
+        ).unwrap();
+        let node = hp_session::graph::Node { sent_ms: T0, parents: vec![], sender_account: B, sender_device: [0; 16], content: o.encode().unwrap() };
+        eng.dl_outs(vec![DlOut::Nodes(vec![NewNode { peer: B, id, node }])], now + 2);
+        assert!(holds(graph(&eng), "text copied"), "control: in the graph");
+        eng.dl_outs(vec![DlOut::Effects(vec![crate::view::Effect::Body { conv: conv_of(&B), id }])], now + 2);
+        assert!(!holds(graph(&eng), "text copied") && graph(&eng).nodes.contains_key(&id));
+        drop((eng, rt));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
 /// Stand-in's review of 6b, point 3: a block (or unblock) and its sync op are one transaction, so
 /// no stop between them leaves a block the own other devices never learn of; a failure to make
 /// the op is reported and changes nothing. An account whose hash key is not made yet still makes
@@ -8820,73 +9295,6 @@ mod own_prekey_tests {
     }
 }
 
-/// The 6d/6e seam of `Live` (issue #1, 7797045695): a change of the mailboxes marks the backup to
-/// post again; a send to a mailbox goes only to an active own mailbox, and only as a backup type.
-#[cfg(test)]
-mod mailbox_seam_tests {
-    use super::*;
-    use crate::power::SimulatedPower;
-    use hp_crypto::test_rng::TestRng;
-    use hp_platform::{InMemoryVault, NoAuth};
-
-    const T0: u64 = 1_800_000_000_000;
-
-    struct At(u64);
-    impl Clock for At {
-        fn now_ms(&self) -> u64 {
-            self.0
-        }
-    }
-
-    fn engine(name: &str) -> (Engine, tokio::runtime::Runtime, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("hp-node-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut rng = TestRng::seeded(91);
-        let mut vault = InMemoryVault::new(&mut rng);
-        drop(Account::create(&dir, &mut vault, &mut NoAuth, &mut rng, T0, "E").unwrap());
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let (me, _) = mpsc::unbounded_channel();
-        let (ev, _) = mpsc::unbounded_channel();
-        let mut cfg = Config::new(dir.clone());
-        cfg.discovery = false;
-        let plat = Platform {
-            vault: Box::new(vault),
-            auth: Box::new(NoAuth),
-            power: Arc::new(SimulatedPower::full()),
-            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
-            clock: Arc::new(At(T0)),
-            rng: Box::new(TestRng::seeded(92)),
-            net: Arc::new(crate::preview::OsNet),
-            internet: Arc::new(hp_net::node::ProductionNet),
-        };
-        let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
-        e.open_existing().unwrap();
-        (e, rt, dir)
-    }
-
-    #[test]
-    fn a_change_of_the_mailboxes_marks_the_backup_and_a_send_goes_only_to_an_active_own_mailbox() {
-        let (mut eng, rt, dir) = engine("mbox-seam");
-        let live = eng.live.as_mut().unwrap();
-        live.backup_dirty = false;
-        live.on_mailboxes_changed();
-        assert!(live.backup_dirty, "the backup is posted again");
-        let mbox = account::OwnMailbox { slot: 0, account_id: [0xB; 32], active: true, since_ms: T0 };
-        let out = live.out.len();
-        // not one of this account's mailboxes
-        let got = live.send_to_mailbox(&mbox, ctype::MAILBOX_BACKUP, vec![1, 2, 3], T0, &mut *eng.plat.rng);
-        assert_eq!(got, Err(MailboxSendError::NotAllowed));
-        // and never another content type, whatever the mailbox
-        let got = live.send_to_mailbox(&mbox, ctype::TEXT, vec![1, 2, 3], T0, &mut *eng.plat.rng);
-        assert_eq!(got, Err(MailboxSendError::NotAllowed));
-        let live = eng.live.as_ref().unwrap();
-        assert_eq!(live.out.len(), out, "nothing queued");
-        drop(eng);
-        drop(rt);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// M5a §5 (step 6d, chunk E): the engine's mailbox duty driver, over real engines' `Live`s.
 #[cfg(test)]
 mod duty_tests {
@@ -9430,9 +9838,16 @@ mod duty_tests {
             | Command::ListConversations
             | Command::LoadMessages { .. }
             | Command::RevokeDevice { .. }
+            | Command::LinkDevice
+            | Command::JoinWithCode { .. }
+            | Command::ConfirmJoin { .. }
+            | Command::ConfirmLink { .. }
+            | Command::CancelLink
             | Command::Stats
             | Command::Foreground(_)
             | Command::Shutdown => false,
+            #[cfg(feature = "sim")]
+            Command::DropDevlinkLink | Command::SimLan(_) => false,
         }
     }
 
@@ -10886,6 +11301,73 @@ mod revoke_step_tests {
     }
 }
 
+/// The 6d/6e seam of `Live` (issue #1, 7797045695): a change of the mailboxes marks the backup to
+/// post again; a send to a mailbox goes only to an active own mailbox, and only as a backup type.
+#[cfg(test)]
+mod mailbox_seam_tests {
+    use super::*;
+    use crate::power::SimulatedPower;
+    use hp_crypto::test_rng::TestRng;
+    use hp_platform::{InMemoryVault, NoAuth};
+
+    const T0: u64 = 1_800_000_000_000;
+
+    struct At(u64);
+    impl Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    fn engine(name: &str) -> (Engine, tokio::runtime::Runtime, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("hp-node-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rng = TestRng::seeded(91);
+        let mut vault = InMemoryVault::new(&mut rng);
+        drop(Account::create(&dir, &mut vault, &mut NoAuth, &mut rng, T0, "E").unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (me, _) = mpsc::unbounded_channel();
+        let (ev, _) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.clone());
+        cfg.discovery = false;
+        let plat = Platform {
+            vault: Box::new(vault),
+            auth: Box::new(NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(T0)),
+            rng: Box::new(TestRng::seeded(92)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
+        e.open_existing().unwrap();
+        (e, rt, dir)
+    }
+
+    #[test]
+    fn a_change_of_the_mailboxes_marks_the_backup_and_a_send_goes_only_to_an_active_own_mailbox() {
+        let (mut eng, rt, dir) = engine("mbox-seam");
+        let live = eng.live.as_mut().unwrap();
+        live.backup_dirty = false;
+        live.on_mailboxes_changed();
+        assert!(live.backup_dirty, "the backup is posted again");
+        let mbox = account::OwnMailbox { slot: 0, account_id: [0xB; 32], active: true, since_ms: T0 };
+        let out = live.out.len();
+        // not one of this account's mailboxes
+        let got = live.send_to_mailbox(&mbox, ctype::MAILBOX_BACKUP, vec![1, 2, 3], T0, &mut *eng.plat.rng);
+        assert_eq!(got, Err(MailboxSendError::NotAllowed));
+        // and never another content type, whatever the mailbox
+        let got = live.send_to_mailbox(&mbox, ctype::TEXT, vec![1, 2, 3], T0, &mut *eng.plat.rng);
+        assert_eq!(got, Err(MailboxSendError::NotAllowed));
+        let live = eng.live.as_ref().unwrap();
+        assert_eq!(live.out.len(), out, "nothing queued");
+        drop(eng);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// M5a §4.5 (step 6b): rule A between an existing device E and a new own device N, and rule B on
 /// a contact, as the engine runs them (`Live::session_events`, `offer`, `forward_step`,
 /// `forward_offers`), with real sessions.
@@ -11607,6 +12089,1543 @@ mod forward_tests {
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
         o.cleanup();
+    }
+    /// The commit of the messages in `evs` on E, with the view's rules, as the engine does it.
+    fn e_commits(o: &mut Own, evs: &[SEv], rows: &[hp_session::store::OutRow], t: u64) {
+        let own = o.e.account_id;
+        let arrivals: Vec<([u8; 8], [u8; 32], Vec<u8>)> = msgs(evs, &B).iter().map(|i| { let n = &o.dev_e.graphs[&B].nodes[i]; (*i, n.sender_account, n.content.clone()) }).collect();
+        sstore::commit_rows(&mut o.store_e, &mut o.dev_e, rows, t, &mut o.rng, |tx| {
+            for (i, s, c) in &arrivals {
+                view::arrive(tx, &view::Arrival { conv: conv_of(&B), id: *i, sender: *s, own_account: own, content: c, graph_pos: 0, now_ms: t, read_receipts: true })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Whether any message a device holds has `t` in its content.
+    fn holds(d: &Device, t: &str) -> bool {
+        d.graphs.values().flat_map(|g| g.nodes.values()).any(|n| n.content.windows(t.len()).any(|w| w == t.as_bytes()))
+    }
+
+    /// Rule A: B's messages wait on E to go to N (or N asks for them) when they are deleted, expire
+    /// or are edited again. Nothing that goes to N carries the text that went; the edit in force
+    /// still does.
+    #[test]
+    fn a_forward_carries_no_deleted_expired_or_replaced_text() {
+        for by_gap in [false, true] {
+            let mut o = linked(&format!("fwd-text-{by_gap}"), 97);
+            let own = o.e.account_id;
+            let nd = o.n.device.device_id;
+            let (mut b, _) = start(&mut o, false);
+            let mut t = T0 + 60_000;
+            let mut ids = Vec::new();
+            let mut say = |o: &mut Own, ct: u8, p: Vec<u8>, wait: bool| -> [u8; 8] {
+                t += 1_000;
+                let c = obj(&b, &own, ct, p, t);
+                let sent = b.send_content(&own, &c, t, &mut o.rng).unwrap();
+                let got = o.deliver_e(&sent, t);
+                e_commits(o, &got, &[], t);
+                if wait {
+                    e_hears(o, &got, t);
+                }
+                let id = msgs(&got, &B)[0];
+                ids.push(id);
+                id
+            };
+            let ed = |id: &[u8; 8], w: &str| [&id[..], w.as_bytes()].concat();
+            let a = say(&mut o, ctype::TEXT, b"text a".to_vec(), true);
+            say(&mut o, ctype::EDIT, ed(&a, "text a edited"), true);
+            let x = say(&mut o, ctype::TEXT, b"text x".to_vec(), true);
+            say(&mut o, ctype::EDIT, ed(&x, "text x edited"), true);
+            let c = say(&mut o, ctype::TEXT, b"text c".to_vec(), true);
+            say(&mut o, ctype::EDIT, ed(&c, "text c one"), true);
+            say(&mut o, ctype::EDIT, ed(&c, "text two"), true);
+            say(&mut o, ctype::DELETE, a.to_vec(), true);
+            let t = T0 + 120_000;
+            o.store_e.conn().execute("UPDATE message SET expires_ms = ?1 WHERE message_id = ?2", params![t as i64, &x[..]]).unwrap();
+            o.store_e.transaction(|tx, _| view::expire(tx, t).map(|_| ())).unwrap();
+            if by_gap {
+                o.store_e.conn().execute("DELETE FROM forward_out", []).unwrap();
+                assert!(forward::answer_gap(&mut o.store_e, &o.dev_e, &nd, true, &B, &ids, t).unwrap() > 0);
+            }
+            assert!(forward_rows(&o.store_e) > 0, "control: something waits");
+            let fwd = drain_e(&mut o, t);
+            assert_eq!(forward_rows(&o.store_e), 0, "what can never go leaves too");
+            o.deliver_n(&fwd, t);
+            for w in ["text a", "text x", "text c"] {
+                assert!(!holds(&o.dev_n, w), "gap {by_gap}: N got '{w}'");
+                assert_eq!(view::found_in(o.store_e.conn(), w), Vec::<String>::new(), "on E");
+            }
+            assert!(holds(&o.dev_n, "text two"), "the edit in force goes");
+            o.cleanup();
+        }
+    }
+
+    /// Rule B: E's own message and its edit wait to go again to B's new phone when E deletes the
+    /// message. Neither text goes. The outbox still has their first sends: ciphertext only.
+    #[test]
+    fn a_resend_carries_no_deleted_text() {
+        let mut o = linked("resend-text", 98);
+        let (own, ed) = (o.e.account_id, o.e.device.device_id);
+        let mut b = b_dev();
+        b.known = vec![known_of(&o.dev_e)];
+        let mut tag = 0;
+        // the fixture's session with B, whose setup B never got: E would send on it
+        o.dev_e.sessions.retain(|s| s.peer_account != B);
+        let setup = o.dev_e.setup(&b_known(), None, T0, &mut o.rng).unwrap();
+        to_dev(&mut b, &mut tag, &setup, T0, &mut o.rng);
+        let say = |o: &mut Own, ct: u8, p: Vec<u8>, t: u64| -> [u8; 8] {
+            let c = obj(&o.dev_e, &B, ct, p, t);
+            let evs = o.dev_e.send_content(&B, &c, t, &mut o.rng).unwrap();
+            let rows = out_rows(&B, &own, &evs).0;
+            e_commits(o, &evs, &rows, t);
+            msgs(&evs, &B)[0]
+        };
+        let a = say(&mut o, ctype::TEXT, b"text a".to_vec(), T0 + 1);
+        let e1 = say(&mut o, ctype::EDIT, [&a[..], b"text one"].concat(), T0 + 2);
+        let c = say(&mut o, ctype::TEXT, b"text c".to_vec(), T0 + 3);
+        // both wait for a session with the new phone
+        for id in [a, e1, c] {
+            o.store_e.conn().execute("INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (2, ?1, ?2, ?1, ?3, ?4)", params![&B[..], &BD[..], &id[..], (T0 + DAY) as i64]).unwrap();
+        }
+        say(&mut o, ctype::DELETE, a.to_vec(), T0 + 4);
+        let queued = queued_for(&o.store_e, &BD);
+        assert_eq!(forward::queue_resends(&mut o.store_e, &own, &ed, &B, &conv_of(&B), &[BN], T0 + 5).unwrap(), 2, "the other message, and the delete");
+        let re = drain_e(&mut o, T0 + 5);
+        to_dev(&mut b, &mut tag, &re, T0 + 5, &mut o.rng);
+        for w in ["text a", "text one"] {
+            assert!(!holds(&b, w), "B got '{w}' again");
+            assert_eq!(view::found_in(o.store_e.conn(), w), Vec::<String>::new(), "on E");
+        }
+        assert!(holds(&b, "text c"), "control: the other message goes");
+        assert!(queued >= 4, "the first sends still wait in the outbox: {queued}");
+        o.cleanup();
+    }
+}
+
+/// A send to a device that a manifest lists but that this one has no session with (the
+/// stand-in, 7945506131): it waits in `forward_out` and goes once the session is there.
+#[cfg(test)]
+mod no_session_tests {
+    use super::own_fixture::{b_known, linked, Own, B, BD, T0};
+    use super::{Config, Engine, Platform};
+    use crate::api::Event;
+    use crate::forward;
+    use crate::power::{Clock, SimulatedPower};
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
+    use hp_identity::account;
+    use hp_platform::{KeyVault, NoAuth};
+    use hp_session::{Device, Event as SEv, Known};
+    use hp_store::sql::params;
+    use hp_store::Store;
+    use hp_wire::manifest::{DeviceEntry, Manifest};
+    use hp_wire::consts::RULE_B_RESEND_MAX;
+    use hp_wire::session::{ctype, ContentObject};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    struct At(u64);
+    impl Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    /// E's engine on its stored state, without links; contact B's device as E knows it (the
+    /// fixture stores no manifest of B's).
+    fn start(dir: &std::path::Path, vault: Box<dyn KeyVault + Send>, now: u64) -> (Engine, tokio::runtime::Runtime, mpsc::UnboundedReceiver<Event>) {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (me, _) = mpsc::unbounded_channel();
+        let (ev, evr) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.to_path_buf());
+        cfg.discovery = false;
+        let plat = Platform {
+            vault,
+            auth: Box::new(NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(now)),
+            rng: Box::new(TestRng::seeded(8)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
+        e.open_existing().unwrap();
+        e.refresh_contacts();
+        e.live.as_mut().unwrap().dev.known.push(b_known());
+        (e, rt, evr)
+    }
+
+    struct W {
+        eng: Engine,
+        rt: tokio::runtime::Runtime,
+        evr: mpsc::UnboundedReceiver<Event>,
+        dirs: [std::path::PathBuf; 2],
+        own: [u8; 32],
+        nd: [u8; 16],
+        dev_n: Device,
+        dev_b: Device,
+        rng: TestRng,
+        tag: u64,
+        t: u64,
+        /// The own manifest and prekey records N read in the own conversation.
+        controls: Vec<(u8, Vec<u8>)>,
+    }
+
+    /// A message a device read: (conversation, id, the sender's device, object).
+    type Read = ([u8; 32], [u8; 8], [u8; 16], ContentObject);
+
+    impl W {
+        /// E knows its own device N and contact B's device, with a session with neither.
+        fn new(name: &str, seed: u64) -> W {
+            let Own { dirs, vault_e, mut store_e, e, mut dev_e, n, mut dev_n, mut rng, .. } = linked(name, seed);
+            let (own, nd) = (e.account_id, n.device.device_id);
+            dev_e.forget_device(&own, &nd);
+            dev_e.forget_device(&B, &BD);
+            let known = dev_n.known.clone();
+            dev_n.forget_device(&own, &e.device.device_id);
+            dev_n.known = known;
+            hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+            store_e.conn().execute("DELETE FROM outbox", []).unwrap();
+            drop((store_e, dev_e));
+            let (eng, rt, evr) = start(&dirs[0], Box::new(vault_e), T0 + 10);
+            let dev_b = Device::new(B, BD, XWingSecretKey::from_seed(SecretBytes::from_array([4; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([5; 32])));
+            let mut w = W { eng, rt, evr, dirs, own, nd, dev_n, dev_b, rng, tag: 1_000, t: T0 + 1_000, controls: Vec::new() };
+            let d = &w.live().dev;
+            assert!(d.known.iter().any(|k| k.device_id == nd) && d.active_session(&own, &nd).is_none() && d.active_session(&B, &BD).is_none(), "control: listed, no session");
+            // B knows E by its keys, as a contact does
+            let (spk_id, spk_pub) = d.spk_public();
+            let e = Known { account: own, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub };
+            w.dev_b.known = vec![e];
+            w
+        }
+
+        fn live(&mut self) -> &mut super::Live {
+            self.eng.live.as_mut().unwrap()
+        }
+
+        fn say(&mut self, ct: u8, p: Vec<u8>) -> [u8; 8] {
+            self.t += 1_000;
+            let (t, W { eng, rng, .. }) = (self.t, self);
+            eng.live.as_mut().unwrap().send_obj(&B, ct, p, t, rng).unwrap()
+        }
+
+        fn commit(&mut self) {
+            self.eng.live.as_mut().unwrap().dirty = true;
+            self.eng.commit_and_release();
+        }
+
+        fn restart(self) -> W {
+            let W { eng, rt, evr, dirs, own, nd, dev_n, dev_b, rng, tag, t, controls } = self;
+            let Engine { plat, .. } = eng;
+            drop((rt, evr));
+            let (eng, rt, evr) = start(&dirs[0], plat.vault, t);
+            W { eng, rt, evr, dirs, own, nd, dev_n, dev_b, rng, tag, t, controls }
+        }
+
+        /// The ids waiting for `device`, in their order.
+        fn waiting(&mut self, device: &[u8; 16]) -> Vec<[u8; 8]> {
+            let mut st = self.eng.live.as_ref().unwrap().store.conn().prepare("SELECT message_id FROM forward_out WHERE to_device = ?1 ORDER BY rowid").unwrap();
+            st.query_map([&device[..]], |r| r.get::<_, Vec<u8>>(0)).unwrap().map(|x| x.unwrap().try_into().unwrap()).collect()
+        }
+
+        /// E sets up a session with `k`, then the engine's step sends what waits. What `device`
+        /// reads of it: (conversation, id, sender's device, object).
+        fn session_then_step(&mut self, k: &Known) -> Vec<Read> {
+            self.t += 1_000;
+            let (t, W { eng, rng, dev_n, dev_b, tag, own, controls, .. }) = (self.t, &mut *self);
+            let live = eng.live.as_mut().unwrap();
+            let evs = live.dev.setup(k, None, t, rng).unwrap();
+            live.emit_rows(&k.account, evs);
+            live.forward_step(t, rng);
+            eng.commit_and_release();
+            let rows: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
+                let mut st = eng.live.as_ref().unwrap().store.conn().prepare("SELECT envelope, to_device FROM outbox WHERE to_account = ?1 ORDER BY out_id").unwrap();
+                st.query_map([&k.account[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|x| x.unwrap()).collect()
+            };
+            let d = if k.account == *own { dev_n } else { dev_b };
+            let mut got = Vec::new();
+            for (env, to) in rows {
+                if to.is_some_and(|x| x[..] != k.device_id[..]) {
+                    continue;
+                }
+                *tag += 1;
+                for e in d.deliver(*tag, &env, t, rng) {
+                    match e {
+                        SEv::Msg { conv, id, content, .. } => got.push((conv, id, d.graphs[&conv].nodes[&id].sender_device, ContentObject::decode(&content).unwrap())),
+                        SEv::Control { ctype, payload, .. } => controls.push((ctype, payload.0.to_vec())),
+                        SEv::OwnRead { at_ms, ids, .. } => controls.push((ctype::READ, [&at_ms.to_be_bytes()[..], &ids.concat()].concat())),
+                        _ => {}
+                    }
+                }
+            }
+            got
+        }
+
+        fn known_n(&mut self) -> Known {
+            let (own, nd) = (self.own, self.nd);
+            self.live().dev.known.iter().find(|k| k.account == own && k.device_id == nd).cloned().unwrap()
+        }
+
+        fn end(self) {
+            let W { eng, rt, dirs, .. } = self;
+            drop(eng);
+            drop(rt);
+            for d in dirs {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+
+    fn ed(id: &[u8; 8], w: &str) -> Vec<u8> {
+        [&id[..], w.as_bytes()].concat()
+    }
+
+    /// Messages, a reaction, a receipt, an edit and a delete, each with its message still
+    /// waiting, and a restart in between. Both devices get them in the order they were written,
+    /// with their ids; a text that was edited or deleted meanwhile does not go, its edit and its
+    /// delete do.
+    #[test]
+    fn what_was_written_without_a_session_goes_in_order_once_there_is_one() {
+        let mut w = W::new("nosess-order", 101);
+        let (nd, me) = (w.nd, w.live().dev.device_id);
+        let one = w.say(ctype::TEXT, b"one".to_vec());
+        w.commit();
+        let like = w.say(ctype::REACTION, [&one[..], &[1, 1, b'+']].concat());
+        let two = w.say(ctype::TEXT, b"two".to_vec());
+        w.commit();
+        let edit = w.say(ctype::EDIT, ed(&two, "two, edited"));
+        let three = w.say(ctype::TEXT, b"three".to_vec());
+        w.commit();
+        let del = w.say(ctype::DELETE, three.to_vec());
+        let read = w.say(ctype::READ, [&[1u8][..], &one[..]].concat());
+        w.commit();
+        // more, so that no other order (the ids', say) is theirs by chance
+        let more: Vec<[u8; 8]> = (0..12).map(|k| w.say(ctype::TEXT, format!("more {k}").into_bytes())).collect();
+        w.commit();
+        assert!(!more.is_sorted(), "control");
+        let all: Vec<[u8; 8]> = [one, like, two, edit, three, del, read].into_iter().chain(more.iter().copied()).collect();
+        assert_eq!(w.waiting(&nd), all);
+        assert_eq!(w.waiting(&BD), all);
+        let mut w = w.restart();
+        assert_eq!(w.waiting(&nd), all, "a stop loses nothing");
+
+        let kn = w.known_n();
+        for (k, device) in [(kn, nd), (b_known(), BD)] {
+            let got = w.session_then_step(&k);
+            let ids: Vec<[u8; 8]> = got.iter().map(|g| g.1).collect();
+            let want: Vec<[u8; 8]> = [one, like, edit, del, read].into_iter().chain(more.iter().copied()).collect();
+            assert_eq!(ids, want, "{device:?}");
+            let conv = if device == nd { B } else { w.own };
+            assert!(got.iter().all(|g| g.0 == conv && g.2 == me), "in the conversation, from this device");
+            assert!(!got.iter().any(|g| g.3.payload == b"two" || g.3.payload == b"three"), "a text that is gone went out");
+            assert!(w.waiting(&device).is_empty(), "each once");
+            if device == nd {
+                assert_eq!(w.waiting(&BD), all, "B still waits");
+            }
+        }
+        // the rows to the contact name the message, so its routing ack counts; the own copy's do not
+        let named = |w: &mut W, acc: [u8; 32]| -> i64 { w.live().store.conn().query_row("SELECT count(DISTINCT message_id) FROM outbox WHERE to_account = ?1", [&acc[..]], |r| r.get(0)).unwrap() };
+        let own = w.own;
+        assert_eq!((named(&mut w, B), named(&mut w, own)), (17, 0));
+        // with a session nothing waits any more
+        w.say(ctype::TEXT, b"four".to_vec());
+        w.commit();
+        assert!(w.waiting(&nd).is_empty() && w.waiting(&BD).is_empty());
+        w.end();
+    }
+
+    /// The marks for `device`, in the order they are served in.
+    fn marks(w: &mut W, device: &[u8; 16]) -> Vec<u8> {
+        forward::identity_due(w.live().store.conn(), &|_, d| d == device).unwrap().into_iter().map(|x| x.2).collect()
+    }
+
+    /// The identity objects among what a device read, in order.
+    fn objects(got: &[Read]) -> Vec<(u8, Vec<u8>)> {
+        got.iter().filter(|g| g.3.ctype >= ctype::MANIFEST && g.3.ctype <= ctype::ADDRESS_KEY_SET).map(|g| (g.3.ctype, g.3.payload.clone())).collect()
+    }
+
+    /// Contact B's manifest, listing `BD`, in E's store (E took it when B became a contact).
+    fn b_manifest(s: &Store) {
+        let devices = vec![DeviceEntry { device_id: BD, dsk_pub: Box::new([0; hp_wire::consts::HYBRID_PUBLIC_KEY_LEN]), dik_pub: Box::new([0; hp_wire::consts::XWING_PUBLIC_KEY_LEN]), added_at: 1 }];
+        let m = Manifest { account_id: B, aik_pub: Box::new([0; hp_wire::consts::AIK_PUBLIC_KEY_LEN]), version: 1, devices, revoked: vec![], sig_aik: Box::new([0; hp_wire::consts::AIK_SIGNATURE_LEN]) }.encode().unwrap();
+        s.conn().execute("INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, 1, ?2, ?3, 0)", params![&B[..], &m, &[0u8; 32][..]]).unwrap();
+    }
+
+    /// A rotation of the own address key set now, as after a block; the new set.
+    fn rotate(w: &mut W) -> Vec<u8> {
+        w.live().store.conn().execute("UPDATE rotation_state SET last_rotation_ms = 0, pending_since_ms = 1", []).unwrap();
+        let now = w.eng.now();
+        let W { eng, rng, .. } = &mut *w;
+        assert!(eng.live.as_mut().unwrap().rotate_keys(now, rng), "control: rotated");
+        w.commit();
+        let live = w.live();
+        account::own_aks(&live.store, &live.account).unwrap().encode().unwrap().to_vec()
+    }
+
+    /// orch's case: E (a contact, from B's side) rotates its address keys, twice, while it has no
+    /// session with B's new device, and stops in between. The device gets the set that is current
+    /// once there is a session, and only that one, before the message that waited; with it, what
+    /// the device sends is addressed to tags E listens to after `AKS_OLD_LISTEN`, and with the
+    /// set it had before it is not.
+    #[test]
+    fn a_device_that_missed_a_rotation_gets_the_current_set_only() {
+        let mut w = W::new("nosess-aks", 102);
+        b_manifest(&w.live().store);
+        let before = { let l = w.live(); account::own_aks(&l.store, &l.account).unwrap() };
+        let first = rotate(&mut w);
+        assert_eq!(marks(&mut w, &BD), vec![ctype::ADDRESS_KEY_SET]);
+        assert!(w.waiting(&BD).is_empty(), "a mark, not a copy");
+        let hello = w.say(ctype::TEXT, b"hello".to_vec());
+        w.commit();
+        let mut w = w.restart();
+        let last = rotate(&mut w);
+        assert_ne!(first, last);
+        assert_eq!(marks(&mut w, &BD), vec![ctype::ADDRESS_KEY_SET], "one mark");
+        let got = w.session_then_step(&b_known());
+        assert_eq!(objects(&got), vec![(ctype::ADDRESS_KEY_SET, last.clone())], "the last set, once");
+        assert_eq!(got.last().unwrap().1, hello, "the messages after it");
+        assert!(marks(&mut w, &BD).is_empty());
+
+        let later = w.eng.now() + u64::from(hp_wire::consts::AKS_OLD_LISTEN + 1) * hp_wire::consts::TAG_EPOCH.as_millis() as u64;
+        let me = w.live().dev.device_id;
+        let tag = |s: &hp_wire::AddressKeySet| crate::outbound::device_tag(&SecretBytes::from_array(*s.tag_key.expose_secret()), &me, later);
+        let set = hp_wire::AddressKeySet::decode(&last).unwrap();
+        let own_now = { let l = w.live(); account::own_aks(&l.store, &l.account).unwrap() };
+        assert_eq!(tag(&set), tag(&own_now), "E listens to what the device addresses");
+        assert!(tag(&before) != tag(&own_now) && !w.live().old_own_tags(later).contains(&tag(&before)), "with the old set nobody would");
+        w.end();
+    }
+
+    /// E's account gets a device while E has no session with B's device nor with its own N: each
+    /// gets the current manifest, then the prekey record of every device but its own, once.
+    #[test]
+    fn a_device_that_missed_a_manifest_gets_the_current_one_and_the_prekeys() {
+        let mut w = W::new("nosess-man", 106);
+        b_manifest(&w.live().store);
+        let (own, nd, now) = (w.own, w.nd, w.eng.now());
+        w.live().store.conn().execute("INSERT INTO manifest_publish_pending (id, version) SELECT 1, version FROM manifest WHERE account_id = ?1", [&own[..]]).unwrap();
+        for k in 0..2 {
+            // published twice (a stop before the first commit does that): still one mark each
+            let W { eng, rng, .. } = &mut w;
+            let live = eng.live.as_mut().unwrap();
+            live.queued_manifest = None;
+            live.publish_manifest(now + k, rng);
+        }
+        w.commit();
+        let hello = w.say(ctype::TEXT, b"hello".to_vec());
+        w.commit();
+        let mut w = w.restart();
+        for d in [nd, BD] {
+            assert_eq!(marks(&mut w, &d), vec![ctype::MANIFEST, ctype::PREKEY]);
+        }
+        let live = w.live();
+        let (m, bytes) = account::load_manifest(&live.store, &own).unwrap().unwrap();
+        let recs = super::own_prekeys(&live.store, &live.account, &m);
+        assert_eq!(recs.len(), 2, "control: two devices");
+        let got = w.session_then_step(&b_known());
+        let want: Vec<(u8, Vec<u8>)> = std::iter::once((ctype::MANIFEST, bytes.clone())).chain(recs.iter().map(|(_, r)| (ctype::PREKEY, r.clone()))).collect();
+        assert_eq!(objects(&got), want, "the contact's device");
+        assert_eq!(got.last().unwrap().1, hello, "the messages after them");
+        // the own device gets them in the own conversation, without its own record
+        let kn = w.known_n();
+        w.controls.clear();
+        w.session_then_step(&kn);
+        let want: Vec<(u8, Vec<u8>)> = std::iter::once((ctype::MANIFEST, bytes)).chain(recs.iter().filter(|(d, _)| *d != nd).map(|(_, r)| (ctype::PREKEY, r.clone()))).collect();
+        assert_eq!(w.controls, want, "the own device");
+        assert!(marks(&mut w, &nd).is_empty() && marks(&mut w, &BD).is_empty());
+        w.end();
+    }
+
+    fn graph_size(w: &mut W) -> usize {
+        w.live().dev.graphs.get(&B).map_or(0, |g| g.nodes.len())
+    }
+
+    /// An object that this device sent to the others goes as the same message; one it did not
+    /// send (another own device did) goes as a new one, which that device then acknowledges for
+    /// rule A. Nothing goes while a revocation's manifest has not had its commit, and nothing goes
+    /// twice before the commit that clears the marks.
+    #[test]
+    fn the_current_object_goes_as_the_message_the_others_got() {
+        let mut w = W::new("nosess-same", 108);
+        b_manifest(&w.live().store);
+        let set = rotate(&mut w);
+        let n = graph_size(&mut w);
+        let t = w.t;
+        w.live().aks_held = true;
+        let W { eng, rng, .. } = &mut w;
+        let live = eng.live.as_mut().unwrap();
+        let evs = live.dev.setup(&b_known(), None, t, rng).unwrap();
+        live.emit_rows(&B, evs);
+        let rows = live.out.len();
+        live.forward_step(t, rng);
+        assert_eq!(live.out.len(), rows, "held");
+        live.aks_held = false;
+        live.forward_step(t, rng);
+        let once = live.out.len();
+        assert!(once > rows, "control");
+        live.forward_step(t, rng);
+        assert_eq!(live.out.len(), once, "twice");
+        w.commit();
+        assert!(marks(&mut w, &BD).is_empty());
+        assert_eq!(graph_size(&mut w), n, "the same message: {} B", set.len());
+        // the current manifest was never sent by this device: a new message, for BD alone
+        let nd = w.nd;
+        let watch = [0x11u8; 8];
+        w.live().store.conn().execute("INSERT INTO forward_watch (new_device, account_id, device_id, since_ms, manifest_msg) VALUES (?1, ?2, ?3, 1, ?4)", params![&nd[..], &B[..], &BD[..], &watch[..]]).unwrap();
+        w.live().id_missed.push((B, BD, ctype::MANIFEST, 0));
+        w.commit();
+        let W { eng, rng, .. } = &mut w;
+        eng.live.as_mut().unwrap().forward_step(t, rng);
+        w.commit();
+        assert_eq!(graph_size(&mut w), n + 1);
+        let m: Vec<u8> = w.live().store.conn().query_row("SELECT manifest_msg FROM forward_watch", [], |r| r.get(0)).unwrap();
+        let id: [u8; 8] = m.try_into().unwrap();
+        let node = w.live().dev.graphs[&B].nodes[&id].content.clone();
+        assert_eq!(ContentObject::decode(&node).unwrap().ctype, ctype::MANIFEST, "its ack is waited for");
+        let to: i64 = w.live().store.conn().query_row("SELECT count(DISTINCT to_device) FROM outbox WHERE message_id = ?1 AND to_device IS NOT NULL", [&id[..]], |r| r.get(0)).unwrap();
+        assert_eq!(to, 1);
+        w.end();
+    }
+
+    /// No mark for a blocked or a provisional contact, for a device its manifest does not list, or
+    /// for one that has a session; and the marks go with the device, and with a block.
+    #[test]
+    fn who_gets_no_mark_and_when_marks_go() {
+        let mut w = W::new("nosess-marks", 107);
+        rotate(&mut w);
+        assert!(marks(&mut w, &BD).is_empty(), "B's manifest is not here");
+        b_manifest(&w.live().store);
+        w.live().store.conn().execute("UPDATE contact SET provisional = 1", []).unwrap();
+        let set = { let l = w.live(); account::own_aks(&l.store, &l.account).unwrap().encode().unwrap().to_vec() };
+        w.say(ctype::ADDRESS_KEY_SET, set.clone());
+        w.commit();
+        assert!(marks(&mut w, &BD).is_empty(), "provisional");
+        w.live().store.conn().execute("UPDATE contact SET provisional = 0", []).unwrap();
+        w.say(ctype::ADDRESS_KEY_SET, set.clone());
+        w.commit();
+        assert_eq!(marks(&mut w, &BD).len(), 1, "control");
+        forward::dropped(&mut w.live().store, &B, &[BD]).unwrap();
+        assert!(marks(&mut w, &BD).is_empty(), "its device left");
+        w.say(ctype::ADDRESS_KEY_SET, set.clone());
+        w.commit();
+        hp_identity::account::block(&mut w.live().store, &B, 1, T0 + 5_000).unwrap();
+        assert!(marks(&mut w, &BD).is_empty(), "blocked");
+        w.live().dev.block(B);
+        w.live().id_missed.push((B, BD, ctype::ADDRESS_KEY_SET, 0));
+        w.commit();
+        assert!(marks(&mut w, &BD).is_empty(), "blocked meanwhile");
+        // an own device that is revoked
+        let (own, nd) = (w.own, w.nd);
+        w.live().id_missed.push((own, nd, ctype::MANIFEST, 0));
+        w.commit();
+        assert_eq!(marks(&mut w, &nd).len(), 1, "control");
+        forward::forget(&mut w.live().store, &own, &nd).unwrap();
+        assert!(marks(&mut w, &nd).is_empty());
+        let kb = b_known();
+        w.live().dev.blocked.remove(&B);
+        w.live().store.conn().execute("DELETE FROM blocklist", []).unwrap();
+        w.live().store.conn().execute("INSERT OR IGNORE INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'B', 'b', 0)", params![&B[..]]).unwrap();
+        w.session_then_step(&kb);
+        w.say(ctype::ADDRESS_KEY_SET, set);
+        w.commit();
+        assert!(marks(&mut w, &BD).is_empty(), "it has a session");
+        w.end();
+    }
+
+    /// The newest `RULE_B_RESEND_MAX` for each device, for `BUNDLE_MAX_LIFETIME_MAILBOX`.
+    #[test]
+    fn the_newest_ones_wait_and_not_for_ever() {
+        let mut w = W::new("nosess-bound", 103);
+        let nd = w.nd;
+        let mut ids = Vec::new();
+        for k in 0..RULE_B_RESEND_MAX + 7 {
+            ids.push(w.say(ctype::TEXT, format!("m{k}").into_bytes()));
+            if k % 100 == 0 {
+                w.commit();
+            }
+        }
+        w.commit();
+        assert!(w.waiting(&nd) == ids[7..], "the newest");
+        assert!(w.waiting(&BD) == ids[7..], "for each device");
+        // the engine's clock stands still here
+        let end = w.eng.now() + hp_wire::consts::BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64;
+        forward::expire(&mut w.live().store, end).unwrap();
+        assert!(!w.waiting(&nd).is_empty(), "within the time");
+        forward::expire(&mut w.live().store, end + 1).unwrap();
+        assert!(w.waiting(&nd).is_empty() && w.waiting(&BD).is_empty());
+        w.end();
+    }
+
+    /// Nothing waits for a device that left its account's manifest, nor for a blocked contact.
+    #[test]
+    fn what_waits_goes_with_its_device() {
+        let mut w = W::new("nosess-gone", 104);
+        let (own, nd) = (w.own, w.nd);
+        w.say(ctype::TEXT, b"one".to_vec());
+        w.commit();
+        forward::forget(&mut w.live().store, &own, &nd).unwrap();
+        assert!(w.waiting(&nd).is_empty() && w.waiting(&BD).len() == 1);
+        forward::dropped(&mut w.live().store, &B, &[[0x77; 16]]).unwrap();
+        assert_eq!(w.waiting(&BD).len(), 1, "another device");
+        forward::dropped(&mut w.live().store, &own, &[BD]).unwrap();
+        assert_eq!(w.waiting(&BD).len(), 1, "another account's device with the same id");
+        forward::dropped(&mut w.live().store, &B, &[BD]).unwrap();
+        assert!(w.waiting(&BD).is_empty());
+        w.say(ctype::TEXT, b"two".to_vec());
+        w.commit();
+        assert_eq!((w.waiting(&nd).len(), w.waiting(&BD).len()), (1, 1), "control");
+        let now = w.t;
+        hp_identity::account::block(&mut w.live().store, &B, 1, now).unwrap();
+        assert!(w.waiting(&nd).is_empty() && w.waiting(&BD).is_empty(), "blocked");
+        w.end();
+    }
+
+    /// Messages of B's in E's store, unread: their ids are `[k; 8]`.
+    fn from_b(w: &mut W, ks: &[u8]) {
+        let c = super::conv_of(&B);
+        let s = &w.live().store;
+        s.conn().execute("INSERT OR IGNORE INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&c[..], &B[..]]).unwrap();
+        for k in ks {
+            let body = ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: vec![*k] }.encode().unwrap();
+            s.conn()
+                .execute(
+                    "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, ?6, 1, 0, 0)",
+                    params![&c[..], &[*k; 8][..], &B[..], &BD[..], T0 as i64, body],
+                )
+                .unwrap();
+        }
+    }
+
+    fn mark_read(w: &mut W, k: u8) {
+        let conv = crate::api::ConvId(super::conv_of(&B));
+        w.eng.input(super::EngineInput::Command(1, crate::api::Command::MarkRead { conv, up_to: crate::api::MessageId([k; 8]) }));
+        w.eng.commit_and_release();
+    }
+
+    /// The outbox rows for `acc`: (row, device, length).
+    fn rows_for(w: &mut W, acc: [u8; 32]) -> Vec<(i64, Option<Vec<u8>>, i64)> {
+        let mut st = w.live().store.conn().prepare("SELECT out_id, to_device, length(envelope) FROM outbox WHERE to_account = ?1 ORDER BY out_id").unwrap();
+        st.query_map([&acc[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|x| x.unwrap()).collect()
+    }
+
+    /// What B gets of a chat, step by step: the number and lengths of the envelopes each commit
+    /// leaves for it, and in the end every object it reads. E writes, B's message is read there or
+    /// not (`read`), and E writes again.
+    fn chat(name: &str, read: bool, receipts: bool, n_session: bool) -> (Vec<Vec<i64>>, Vec<Vec<u8>>, W) {
+        let mut w = W::new(name, 131);
+        w.live().read_receipts = receipts;
+        from_b(&mut w, &[0x51]);
+        if n_session {
+            let kn = w.known_n();
+            w.session_then_step(&kn);
+        }
+        let mut objects: Vec<Vec<u8>> = w.session_then_step(&b_known()).into_iter().map(|g| g.3.encode().unwrap()).collect();
+        w.live().store.conn().execute("DELETE FROM outbox", []).unwrap();
+        let mut steps = Vec::new();
+        let mut last = 0;
+        let mut step = |w: &mut W| {
+            let r = rows_for(w, B);
+            steps.push(r.iter().filter(|x| x.0 > last).map(|x| x.2).collect());
+            last = w.live().store.conn().query_row("SELECT max(out_id) FROM outbox", [], |r| r.get::<_, Option<i64>>(0)).unwrap().unwrap_or(last);
+        };
+        w.say(ctype::TEXT, b"one".to_vec());
+        w.commit();
+        step(&mut w);
+        if read {
+            mark_read(&mut w, 0x51);
+        } else {
+            w.commit();
+        }
+        step(&mut w);
+        w.say(ctype::TEXT, b"two".to_vec());
+        w.commit();
+        step(&mut w);
+        for _ in 0..3 {
+            let t = w.t;
+            w.eng.tick(t);
+            w.eng.commit_and_release();
+            step(&mut w);
+        }
+        let envs: Vec<Vec<u8>> = {
+            let mut st = w.live().store.conn().prepare("SELECT envelope FROM outbox WHERE to_account = ?1 ORDER BY out_id").unwrap();
+            st.query_map([&B[..]], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+        };
+        for env in envs {
+            w.tag += 1;
+            let (tag, t) = (w.tag, w.t);
+            for e in w.dev_b.deliver(tag, &env, t, &mut w.rng) {
+                if let SEv::Msg { content, .. } = e {
+                    objects.push(content);
+                }
+            }
+        }
+        (steps, objects, w)
+    }
+
+    /// orch's condition: with receipts off, a contact cannot tell whether a message was read, nor
+    /// that something was kept from it. It gets the same number of envelopes, of the same lengths,
+    /// after the same steps, and byte for byte the same objects (so the same parents), whether the
+    /// user reads or not, and whether the own other device has a session or not.
+    #[test]
+    fn with_receipts_off_a_contact_gets_the_same_whether_its_message_is_read_or_not() {
+        for n_session in [true, false] {
+            let (s0, o0, w0) = chat("read-no", false, false, n_session);
+            let (s1, o1, mut w1) = chat("read-yes", true, false, n_session);
+            assert_eq!(s1, s0, "session with N: {n_session}: the envelopes after each step");
+            assert_eq!(o1, o0, "session with N: {n_session}: the objects");
+            assert!(o0.len() == 2 && s0[1].is_empty(), "control: two texts, and nothing at the step between");
+            let read: i64 = w1.live().store.conn().query_row("SELECT count(*) FROM message WHERE read_ms IS NOT NULL", [], |r| r.get(0)).unwrap();
+            assert_eq!(read, 1, "control: it was read");
+            // and with receipts on it does get one more
+            let (s2, o2, w2) = chat("read-on", true, true, n_session);
+            assert!(!s2[1].is_empty() && o2.len() == 3, "control");
+            for w in [w0, w1, w2] {
+                w.end();
+            }
+        }
+    }
+
+    /// `MarkRead` goes by the timer each message was sent under, as a reading on an own other
+    /// device does: turned on, a message, turned off, a message; and a message, turned on, a message.
+    #[test]
+    fn mark_read_goes_by_the_timer_a_message_was_sent_under() {
+        let c = super::conv_of(&B);
+        for (name, rows, now, want) in [
+            ("off-again", vec![(0x61u8, 3_600u32), (0x51, 0), (0x62, 0), (0x52, 0)], None, [true, false]),
+            ("on-later", vec![(0x51, 0), (0x61, 3_600), (0x52, 0)], Some(3_600), [false, true]),
+            ("no-row", vec![(0x51, 0), (0x52, 0)], Some(60), [true, true]),
+        ] {
+            let mut w = W::new(&format!("read-timer-{name}"), 134);
+            from_b(&mut w, &[0x51, 0x52]);
+            let s = &w.live().store;
+            // linked under a timer of an hour: it counts only where no timer's message covers one
+            let base = (name == "no-row").then_some(3_600);
+            s.conn().execute("UPDATE conversation SET disappearing_s = ?1, timer_base_s = ?2 WHERE conv_id = ?3", params![now, base, &c[..]]).unwrap();
+            for (k, (id, secs)) in rows.iter().enumerate() {
+                let (pos, sent) = (k as i64 + 1, T0 as i64 + k as i64 * 1_000);
+                if *id >= 0x60 {
+                    let body = ContentObject { ctype: ctype::DISAPPEARING, sent_ms: sent as u64, parents: vec![], payload: secs.to_be_bytes().to_vec() }.encode().unwrap();
+                    s.conn()
+                        .execute(
+                            "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 8, ?6, 1, 0, ?7)",
+                            params![&c[..], &[*id; 8][..], &B[..], &BD[..], sent, body, pos],
+                        )
+                        .unwrap();
+                } else {
+                    s.conn().execute("UPDATE message SET graph_pos = ?1, sent_ms = ?2 WHERE message_id = ?3", params![pos, sent, &[*id; 8][..]]).unwrap();
+                }
+            }
+            mark_read(&mut w, 0x52);
+            let at = w.eng.now() as i64;
+            let got = [0x51u8, 0x52].map(|id| -> (Option<i64>, Option<i64>) { w.live().store.conn().query_row("SELECT read_ms, expires_ms FROM message WHERE message_id = ?1", [&[id; 8][..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() });
+            assert_eq!(got, want.map(|e| (Some(at), e.then_some(at + 3_600_000))), "{name}");
+            w.end();
+        }
+    }
+
+    /// What was read while receipts were off is never reported, not after they are turned on again,
+    /// and a `READ` with receipts on names only what was read since.
+    #[test]
+    fn what_was_read_with_receipts_off_is_never_reported() {
+        let mut w = W::new("read-toggle", 132);
+        from_b(&mut w, &[0x51, 0x52]);
+        let kn = w.known_n();
+        w.session_then_step(&kn);
+        w.session_then_step(&b_known());
+        w.live().store.conn().execute("UPDATE message SET graph_pos = 1 WHERE message_id = ?1", [&[0x52u8; 8][..]]).unwrap();
+        w.live().read_receipts = false;
+        mark_read(&mut w, 0x51);
+        w.live().read_receipts = true;
+        w.live().store.conn().execute("DELETE FROM outbox", []).unwrap();
+        mark_read(&mut w, 0x51);
+        assert!(rows_for(&mut w, B).is_empty(), "nothing new was read");
+        mark_read(&mut w, 0x52);
+        assert!(!rows_for(&mut w, B).is_empty(), "control");
+        let reads: Vec<Vec<u8>> = w.live().dev.graphs[&B].nodes.values().filter_map(|n| ContentObject::decode(&n.content).ok()).filter(|o| o.ctype == ctype::READ).map(|o| o.payload.clone()).collect();
+        assert_eq!(reads, vec![[&[1u8][..], &[0x52; 8]].concat()]);
+        w.end();
+    }
+
+    /// An own device without a session gets, once there is one, what was read here since the first
+    /// thing it missed, each at the time of its reading; over a restart too. Nothing if it missed
+    /// nothing.
+    #[test]
+    fn an_own_device_without_a_session_gets_the_read_state_later() {
+        let mut w = W::new("read-later", 133);
+        let nd = w.nd;
+        from_b(&mut w, &[0x51, 0x52, 0x53]);
+        w.live().read_receipts = false;
+        for (k, pos) in [(0x51u8, 1), (0x52, 2), (0x53, 3)] {
+            w.live().store.conn().execute("UPDATE message SET graph_pos = ?1 WHERE message_id = ?2", params![pos, &[k; 8][..]]).unwrap();
+        }
+        // read before anything was missed (it came with the link)
+        w.live().store.conn().execute("UPDATE message SET read_ms = 5 WHERE message_id = ?1", [&[0x51u8; 8][..]]).unwrap();
+        mark_read(&mut w, 0x52);
+        assert_eq!(marks(&mut w, &nd), vec![ctype::READ]);
+        assert!(w.waiting(&nd).is_empty() && marks(&mut w, &BD).is_empty(), "nothing in `forward_out`, nothing for the contact");
+        let first = w.eng.now();
+        // the engine's clock is that of its start
+        w.t += 60_000;
+        let mut w = w.restart();
+        w.live().read_receipts = false;
+        mark_read(&mut w, 0x53);
+        let second = w.eng.now();
+        assert!(second > first, "control");
+        let kn = w.known_n();
+        w.controls.clear();
+        w.session_then_step(&kn);
+        link_to_n(&mut w, 6);
+        assert!(reads_on_links(&mut w).is_empty() && w.controls.iter().all(|c| c.0 != ctype::READ), "N has not answered: it may have no session yet");
+        n_answers(&mut w);
+        assert_eq!(reads_on_links(&mut w), vec![(6, first, vec![[0x52; 8]]), (6, second, vec![[0x53; 8]])], "both, each at its time");
+        w.end();
+    }
+
+    const NODE_N: [u8; 32] = [0x4E; 32];
+
+    /// Link `id` comes up, to the node that N's presence names.
+    fn link_to_n(w: &mut W, id: u64) {
+        let (nd, t) = (w.nd, w.t);
+        w.live().repair.link_up(id, NODE_N, t);
+        w.live().repair.own_node(nd, NODE_N, t);
+    }
+
+    /// N sends E something in their session, so E knows that N has it.
+    fn n_answers(w: &mut W) {
+        let (t, W { eng, dev_n, rng, .. }) = (w.t, &mut *w);
+        let ev = eng.ev.clone();
+        let live = eng.live.as_mut().unwrap();
+        let me = live.dev.device_id;
+        let c = ContentObject { ctype: ctype::READ, sent_ms: t, parents: vec![], payload: [&[1u8][..], &[0x99; 8]].concat() };
+        for e in dev_n.send_own_read(&B, &c, &me, t, rng).unwrap() {
+            if let SEv::Emit { envelope, .. } = e {
+                let tag = live.next_tag;
+                live.next_tag += 1;
+                let out = live.dev.deliver(tag, &envelope, t, rng);
+                live.session_events(out, &ev, t);
+            }
+        }
+        eng.commit_and_release();
+    }
+
+    /// The engine's step at `w.t`: what N reads of the `Flow` frames that the commit releases, as
+    /// (link, time of the reading, ids). Nothing of it becomes a row of the outbox.
+    fn reads_on_links(w: &mut W) -> Vec<(u64, u64, Vec<[u8; 8]>)> {
+        let count = |w: &mut W| -> i64 { w.live().store.conn().query_row("SELECT count(*) FROM outbox", [], |r| r.get(0)).unwrap() };
+        let before = count(w);
+        let (t, W { eng, dev_n, rng, tag, .. }) = (w.t, &mut *w);
+        let live = eng.live.as_mut().unwrap();
+        live.forward_step(t, rng);
+        let frames = live.sync_frames.clone();
+        let flow = live.stats_flow;
+        eng.commit_and_release();
+        let released = eng.live.as_ref().unwrap().stats_flow - flow;
+        let mut got = Vec::new();
+        for (link, pt) in frames {
+            let Ok(hp_wire::Frame::Flow(env)) = hp_wire::Frame::decode(hp_wire::FrameSize::M, &pt) else { panic!("a Flow frame") };
+            *tag += 1;
+            for e in dev_n.deliver_flow(*tag, &env[..hp_wire::consts::ENVELOPE_LEN], t, rng) {
+                if let SEv::OwnRead { at_ms, ids, .. } = e {
+                    got.push((link, at_ms, ids));
+                }
+            }
+        }
+        assert!(released as usize >= got.len(), "after the commit");
+        assert_eq!(count(w), before, "no bundle, for whoever carries one");
+        got
+    }
+
+    /// The stand-in's question (7970252755): with receipts off, whoever carries bundles for this
+    /// device, the contact perhaps, sees none leave when a message is read. What was read goes over
+    /// a link that is known to be to the own device, and to no other. Its mark goes once that link
+    /// has stood long enough for the frames to be there; on another link all of it goes again.
+    #[test]
+    fn what_is_read_with_receipts_off_goes_over_a_direct_link_only() {
+        let mut w = W::new("read-link", 141);
+        let nd = w.nd;
+        from_b(&mut w, &[0x51, 0x52, 0x53, 0x54]);
+        for (k, pos) in [(0x53u8, 2), (0x54, 3)] {
+            w.live().store.conn().execute("UPDATE message SET graph_pos = ?1 WHERE message_id = ?2", params![pos, &[k; 8][..]]).unwrap();
+        }
+        w.live().read_receipts = false;
+        w.live().store.conn().execute("UPDATE message SET graph_pos = 1 WHERE message_id = ?1", [&[0x52u8; 8][..]]).unwrap();
+        let kn = w.known_n();
+        w.session_then_step(&kn);
+        w.session_then_step(&b_known());
+        let outbox = |w: &mut W| -> i64 { w.live().store.conn().query_row("SELECT count(*) FROM outbox", [], |r| r.get(0)).unwrap() };
+        let rows = outbox(&mut w);
+        mark_read(&mut w, 0x51);
+        assert_eq!((outbox(&mut w), marks(&mut w, &nd)), (rows, vec![ctype::READ]), "a mark, and no bundle");
+        assert!(reads_on_links(&mut w).is_empty(), "no link");
+        let t = w.t;
+        w.live().repair.link_up(5, [9; 32], t);
+        assert!(reads_on_links(&mut w).is_empty(), "a link to nobody knows whom");
+        // a link to N, which has not answered yet: a message now would bring its setup along
+        w.t += 2 * hp_wire::consts::SETUP_RESEND.as_millis() as u64;
+        link_to_n(&mut w, 6);
+        assert!(reads_on_links(&mut w).is_empty() && marks(&mut w, &nd) == vec![ctype::READ]);
+        n_answers(&mut w);
+        let at = w.eng.now();
+        assert_eq!(reads_on_links(&mut w), vec![(6, at, vec![[0x51; 8]])]);
+        w.t += 1_000;
+        assert!(reads_on_links(&mut w).is_empty(), "once on a link");
+        mark_read(&mut w, 0x52);
+        assert_eq!(reads_on_links(&mut w), vec![(6, at, vec![[0x52; 8]])], "only what is new");
+        // the link goes before it has proven itself
+        let proven = (hp_wire::consts::LINK_IDLE_TIMEOUT + hp_wire::consts::LINK_KEEPALIVE).as_millis() as u64;
+        w.t += proven - 1;
+        assert!(reads_on_links(&mut w).is_empty() && marks(&mut w, &nd) == vec![ctype::READ]);
+        let t = w.t;
+        w.live().repair.link_down(6, t);
+        w.t += 1_000;
+        assert!(reads_on_links(&mut w).is_empty());
+        link_to_n(&mut w, 7);
+        let again = reads_on_links(&mut w);
+        assert_eq!(again.iter().map(|r| (r.0, r.2.len())).collect::<Vec<_>>(), vec![(7, 2)], "all of it, on the new link");
+        // the clock is set back: the link's time starts again
+        w.t -= 3_600_000;
+        assert!(reads_on_links(&mut w).is_empty());
+        w.t += proven - 1;
+        assert!(reads_on_links(&mut w).is_empty() && marks(&mut w, &nd) == vec![ctype::READ]);
+        w.t += 1;
+        assert!(reads_on_links(&mut w).is_empty() && marks(&mut w, &nd).is_empty(), "it has stood long enough");
+        // and once more; right when that is proven something else is read, before the commit
+        mark_read(&mut w, 0x53);
+        assert_eq!(reads_on_links(&mut w).iter().filter(|r| r.2.contains(&[0x53; 8])).count(), 1);
+        w.t += proven;
+        let t = w.t;
+        w.live().forward_step(t, &mut TestRng::seeded(4));
+        mark_read(&mut w, 0x54);
+        assert_eq!(marks(&mut w, &nd), vec![ctype::READ], "the mark is there for it");
+        assert!(reads_on_links(&mut w).iter().any(|r| r.2.contains(&[0x54; 8])));
+        w.t += proven;
+        assert!(reads_on_links(&mut w).is_empty() && marks(&mut w, &nd).is_empty(), "proven");
+        mark_read(&mut w, 0x54);
+        assert!(marks(&mut w, &nd).is_empty(), "nothing new was read");
+        w.end();
+    }
+
+    fn read_ms(w: &mut W, k: u8) -> Option<i64> {
+        w.live().store.conn().query_row("SELECT read_ms FROM message WHERE message_id = ?1", [&[k; 8][..]], |r| r.get(0)).unwrap()
+    }
+
+    /// The stand-in's point 3 (7970252755): the reading and what tells the others are written
+    /// together. With receipts on that is the `READ`, for the contact and the own device; with
+    /// receipts off the own device's mark. When that commit fails neither is there, so the next
+    /// `MarkRead` does both; and right after the command, whatever stops the app, both are.
+    #[test]
+    fn a_reading_is_stored_together_with_what_reports_it() {
+        for receipts in [true, false] {
+            let mut w = W::new(&format!("read-one-{receipts}"), 143);
+            let nd = w.nd;
+            from_b(&mut w, &[0x51]);
+            let kn = w.known_n();
+            w.session_then_step(&kn);
+            w.session_then_step(&b_known());
+            w.live().read_receipts = receipts;
+            let reported = |w: &mut W| -> bool {
+                let rows = rows_for(w, B).len();
+                if receipts { rows > 0 } else { rows == 0 && marks(w, &nd) == vec![ctype::READ] }
+            };
+            w.live().store.conn().execute("DELETE FROM outbox", []).unwrap();
+            assert!(!reported(&mut w) && read_ms(&mut w, 0x51).is_none(), "control");
+            let table = if receipts { "outbox" } else { "identity_due" };
+            w.live().store.conn().execute_batch(&format!("CREATE TEMP TRIGGER injected BEFORE INSERT ON main.{table} BEGIN SELECT RAISE(ABORT, 'injected'); END")).unwrap();
+            mark_read(&mut w, 0x51);
+            assert!(!reported(&mut w) && read_ms(&mut w, 0x51).is_none(), "receipts {receipts}: a failed commit leaves it unread");
+            w.live().store.conn().execute_batch("DROP TRIGGER injected").unwrap();
+            w.commit();
+            assert!(read_ms(&mut w, 0x51).is_none(), "receipts {receipts}: and so does the next, for its report went with that one");
+            // the command alone, and then the app is gone
+            let conv = crate::api::ConvId(super::conv_of(&B));
+            w.eng.input(super::EngineInput::Command(1, crate::api::Command::MarkRead { conv, up_to: crate::api::MessageId([0x51; 8]) }));
+            let mut w = w.restart();
+            w.live().read_receipts = receipts;
+            assert!(reported(&mut w) && read_ms(&mut w, 0x51).is_some(), "receipts {receipts}: both, over a stop right after it");
+            w.end();
+        }
+    }
+
+    /// A mark goes only when something was sent for it: when this account's key set, or this
+    /// device's prekey record, cannot be read for a moment, the mark stays and is served later.
+    #[test]
+    fn a_mark_stays_while_what_it_stands_for_cannot_be_read() {
+        for (what, table) in [(ctype::ADDRESS_KEY_SET, "address_key_set"), (ctype::PREKEY, "own_spk")] {
+            let mut w = W::new(&format!("mark-empty-{what}"), 144);
+            b_manifest(&w.live().store);
+            w.live().id_missed.push((B, BD, what, 0));
+            w.commit();
+            assert_eq!(marks(&mut w, &BD), vec![what], "control");
+            w.live().store.conn().execute_batch(&format!("CREATE TEMP TABLE aside AS SELECT * FROM {table}; DELETE FROM {table}")).unwrap();
+            w.session_then_step(&b_known());
+            assert_eq!(marks(&mut w, &BD), vec![what], "{table}: nothing was sent");
+            w.live().store.conn().execute_batch(&format!("INSERT INTO {table} SELECT * FROM aside; DROP TABLE aside")).unwrap();
+            let t = w.t;
+            w.live().forward_step(t, &mut TestRng::seeded(5));
+            assert!(!w.live().out.is_empty(), "sent now");
+            w.commit();
+            assert!(marks(&mut w, &BD).is_empty());
+            w.end();
+        }
+    }
+
+    /// Review (op kinds helper): two messages are read while N has no link, the second after the
+    /// clock was set back an hour. Both are told to N, and only then does the mark go.
+    #[test]
+    fn what_is_read_after_the_clock_was_set_back_goes_too() {
+        let mut w = W::new("read-back", 145);
+        from_b(&mut w, &[0x51, 0x52]);
+        w.live().store.conn().execute("UPDATE message SET graph_pos = 1 WHERE message_id = ?1", [&[0x52u8; 8][..]]).unwrap();
+        w.live().read_receipts = false;
+        let kn = w.known_n();
+        w.session_then_step(&kn);
+        n_answers(&mut w);
+        mark_read(&mut w, 0x51);
+        let back = w.eng.now() - 3_600_000;
+        w.eng.plat.clock = std::sync::Arc::new(At(back));
+        mark_read(&mut w, 0x52);
+        assert!(read_ms(&mut w, 0x51) > read_ms(&mut w, 0x52) && read_ms(&mut w, 0x52).is_some(), "control: both are read here");
+        link_to_n(&mut w, 6);
+        let mut ids: Vec<[u8; 8]> = reads_on_links(&mut w).into_iter().flat_map(|r| r.2).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![[0x51; 8], [0x52; 8]]);
+        w.end();
+    }
+
+    /// Two own devices that do not meet for weeks: there is more to tell than goes at once. It goes in
+    /// parts, the earliest first, each once the last one has left this device, and the mark goes after
+    /// the last. While frames wait in the link's queue nothing is proven, however long that takes.
+    #[test]
+    fn a_long_list_of_readings_goes_in_parts() {
+        let mut w = W::new("read-many", 146);
+        let (own, nd) = (w.own, w.nd);
+        from_b(&mut w, &[]);
+        let c = super::conv_of(&B);
+        let id = |k: u64| (k + 1_000).to_be_bytes();
+        w.live()
+            .store
+            .transaction(|tx, _| {
+                for k in 0..1_200u64 {
+                    // written to the store in another order than read
+                    let k = (k * 7) % 1_200;
+                    let body = ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: b"x".to_vec() }.encode().unwrap();
+                    tx.execute(
+                        "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos, read_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, ?6, 1, 0, ?7, ?8)",
+                        params![&c[..], &id(k)[..], &B[..], &BD[..], T0 as i64, body, k as i64, (T0 + k / 10) as i64],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        w.live().read_receipts = false;
+        w.live().id_missed.push((own, nd, ctype::READ, T0));
+        w.commit();
+        let kn = w.known_n();
+        w.session_then_step(&kn);
+        n_answers(&mut w);
+        link_to_n(&mut w, 6);
+        let proven = (hp_wire::consts::LINK_IDLE_TIMEOUT + hp_wire::consts::LINK_KEEPALIVE).as_millis() as u64;
+        let full = |t: u64| super::Pace { tokens: 0.0, at_ms: t, queue: [vec![0u8]].into() };
+        let mut told: Vec<(u64, [u8; 8])> = Vec::new();
+        for want in [500, 500, 200] {
+            let part: Vec<(u64, [u8; 8])> = reads_on_links(&mut w).into_iter().flat_map(|(_, at, ids)| ids.into_iter().map(move |i| (at, i))).collect();
+            assert_eq!(part.len(), want);
+            told.extend(part);
+            // the link is slow: its frames still wait after longer than a dead link would stand
+            let t = w.t;
+            w.live().pace.insert(6, full(t));
+            w.t += 3 * proven;
+            assert!(reads_on_links(&mut w).is_empty() && marks(&mut w, &nd) == vec![ctype::READ], "after {} of them", told.len());
+            w.live().pace.clear();
+        }
+        assert!(told.is_sorted_by_key(|x| x.0), "the earliest first");
+        let mut ids: Vec<[u8; 8]> = told.iter().map(|x| x.1).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..1_200).map(id).collect::<Vec<_>>(), "each once");
+        assert!(reads_on_links(&mut w).is_empty() && marks(&mut w, &nd) == vec![ctype::READ], "not proven yet");
+        w.t += proven;
+        assert!(reads_on_links(&mut w).is_empty() && marks(&mut w, &nd).is_empty());
+        w.end();
+    }
+
+    /// A commit that fails releases no `Flow` frame, so what they said goes again.
+    #[test]
+    fn reads_whose_commit_failed_go_again() {
+        let mut w = W::new("read-fail", 142);
+        let nd = w.nd;
+        from_b(&mut w, &[0x51]);
+        w.live().read_receipts = false;
+        let kn = w.known_n();
+        w.session_then_step(&kn);
+        n_answers(&mut w);
+        mark_read(&mut w, 0x51);
+        link_to_n(&mut w, 6);
+        w.live().store.conn().execute_batch("CREATE TEMP TRIGGER injected BEFORE INSERT ON main.session BEGIN SELECT RAISE(ABORT, 'injected'); END; CREATE TEMP TRIGGER injected2 BEFORE UPDATE ON main.session BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+        let t = w.t;
+        let mut r = TestRng::seeded(3);
+        w.live().forward_step(t, &mut r);
+        assert!(!w.live().sync_frames.is_empty(), "control: held for the commit");
+        let flow = w.live().stats_flow;
+        w.commit();
+        assert_eq!(w.live().stats_flow, flow, "control: none left");
+        w.live().store.conn().execute_batch("DROP TRIGGER injected; DROP TRIGGER injected2").unwrap();
+        assert_eq!(reads_on_links(&mut w).len(), 1);
+        assert_eq!(marks(&mut w, &nd), vec![ctype::READ]);
+        w.end();
+    }
+
+    /// A message whose commit fails is stored and sent nowhere (the app is told), so it does not
+    /// wait for a device either; the next one does.
+    #[test]
+    fn a_message_whose_commit_failed_does_not_wait() {
+        let mut w = W::new("nosess-fail", 105);
+        let nd = w.nd;
+        w.live().store.conn().execute_batch("CREATE TEMP TRIGGER injected BEFORE INSERT ON main.forward_out BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+        let one = w.say(ctype::TEXT, b"one".to_vec());
+        w.commit();
+        assert!(w.waiting(&nd).is_empty(), "control: that commit stored nothing");
+        w.live().store.conn().execute_batch("DROP TRIGGER injected").unwrap();
+        let two = w.say(ctype::TEXT, b"two".to_vec());
+        w.commit();
+        assert_eq!(w.waiting(&nd), vec![two]);
+        assert_eq!(w.waiting(&BD), vec![two]);
+        let n: i64 = w.live().store.conn().query_row("SELECT count(*) FROM message WHERE message_id IN (?1, ?2)", params![&one[..], &two[..]], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "each with its message, or not at all");
+        w.end();
+    }
+}
+
+/// What an own other device sent, on this one (the stand-in, 7952089202): shown, edited,
+/// deleted and expired here as there. E's engine receives; N writes.
+#[cfg(test)]
+mod own_copy_tests {
+    use super::own_fixture::{linked, Own, B, BD, T0};
+    use super::{conv_of, Config, Engine, Platform};
+    use crate::api::{Event, MessageItem};
+    use crate::power::{Clock, SimulatedPower};
+    use crate::view;
+    use hp_crypto::test_rng::TestRng;
+    use hp_identity::Account;
+    use hp_platform::NoAuth;
+    use hp_session::{Device, Event as SEv};
+    use hp_store::sql::params;
+    use hp_store::Store;
+    use hp_wire::session::{ctype, ContentObject};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    struct At(AtomicU64);
+    impl Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    struct W {
+        eng: Engine,
+        _rt: tokio::runtime::Runtime,
+        evr: mpsc::UnboundedReceiver<Event>,
+        clock: Arc<At>,
+        dirs: [std::path::PathBuf; 2],
+        n: Account,
+        store_n: Store,
+        dev_n: Device,
+        rng: TestRng,
+        tag: u64,
+        t: u64,
+    }
+
+    /// Contact B's message in E's store: neither E nor N may change it.
+    const BMSG: [u8; 8] = [0x42; 8];
+
+    impl W {
+        fn new(name: &str, seed: u64) -> W {
+            let Own { dirs, vault_e, mut store_e, mut dev_e, n, store_n, dev_n, mut rng, .. } = linked(name, seed);
+            let c = conv_of(&B);
+            for s in [&store_e, &store_n] {
+                s.conn().execute("INSERT OR IGNORE INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'B', 'b', 0)", params![&B[..]]).unwrap();
+                s.conn().execute("INSERT OR IGNORE INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&c[..], &B[..]]).unwrap();
+            }
+            let body = ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: b"from B".to_vec() }.encode().unwrap();
+            store_e
+                .conn()
+                .execute(
+                    "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, ?6, 1, 0, 0)",
+                    params![&c[..], &BMSG[..], &B[..], &BD[..], T0 as i64, body],
+                )
+                .unwrap();
+            hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+            drop((store_e, dev_e));
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let (me, _) = mpsc::unbounded_channel();
+            let (ev, evr) = mpsc::unbounded_channel();
+            let mut cfg = Config::new(dirs[0].clone());
+            cfg.discovery = false;
+            let clock = Arc::new(At(AtomicU64::new(T0 + 10)));
+            let plat = Platform {
+                vault: Box::new(vault_e),
+                auth: Box::new(NoAuth),
+                power: Arc::new(SimulatedPower::full()),
+                lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+                clock: clock.clone(),
+                rng: Box::new(TestRng::seeded(8)),
+                net: Arc::new(crate::preview::OsNet),
+                internet: Arc::new(hp_net::node::ProductionNet),
+            };
+            let mut eng = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
+            eng.open_existing().unwrap();
+            eng.refresh_contacts();
+            W { eng, _rt: rt, evr, clock, dirs, n, store_n, dev_n, rng, tag: 5_000, t: T0 + 1_000 }
+        }
+
+        fn at(&mut self, t: u64) {
+            self.t = t;
+            self.clock.0.store(t, Ordering::Relaxed);
+        }
+
+        /// N writes; it is in N's store as N's engine leaves it. Its id and envelopes for E.
+        fn n_writes(&mut self, ct: u8, payload: Vec<u8>) -> ([u8; 8], Vec<[u8; 408]>) {
+            let t = self.t + 1_000;
+            self.at(t);
+            let parents = self.dev_n.graphs.get(&B).map(|g| g.parents_for_new()).unwrap_or_default();
+            let c = ContentObject { ctype: ct, sent_ms: t, parents, payload };
+            let evs = self.dev_n.send_content(&B, &c, t, &mut self.rng).unwrap();
+            let own = self.n.account_id;
+            let id = evs.iter().find_map(|e| if let SEv::Msg { id, .. } = e { Some(*id) } else { None }).unwrap();
+            let content = c.encode().unwrap();
+            hp_session::store::commit_rows(&mut self.store_n, &mut self.dev_n, &[], t, &mut self.rng, |tx| {
+                view::arrive(tx, &view::Arrival { conv: conv_of(&B), id, sender: own, own_account: own, content: &content, graph_pos: 0, now_ms: t, read_receipts: true }).map(|_| ())
+            })
+            .unwrap();
+            (id, evs.iter().filter_map(|e| if let SEv::Emit { envelope, to } = e { to.is_none_or(|t| t.account == own).then_some(*envelope) } else { None }).collect())
+        }
+
+        /// E's engine takes them, as from the router, and commits.
+        fn e_gets(&mut self, envs: &[[u8; 408]]) {
+            let t = self.t;
+            let live = self.eng.live.as_mut().unwrap();
+            for e in envs {
+                self.tag += 1;
+                let evs = live.dev.deliver(self.tag, e, t, &mut self.rng);
+                live.dirty = true;
+                live.pending_session(evs, t);
+            }
+            self.eng.commit_and_release();
+        }
+
+        fn say(&mut self, ct: u8, payload: Vec<u8>) -> [u8; 8] {
+            let (id, envs) = self.n_writes(ct, payload);
+            assert!(!envs.is_empty(), "control: N has a session with E");
+            self.e_gets(&envs);
+            id
+        }
+
+        fn events(&mut self) -> Vec<Event> {
+            let mut v = Vec::new();
+            while let Ok(e) = self.evr.try_recv() {
+                v.push(e);
+            }
+            v
+        }
+
+        /// The item the app was last told of for message `id`.
+        fn told(&mut self, id: &[u8; 8]) -> Option<MessageItem> {
+            self.events().into_iter().rev().find_map(|e| if let Event::MessageChanged { item, .. } = e { (item.id.0 == *id).then_some(item) } else { None })
+        }
+
+        fn item(&self, id: &[u8; 8]) -> MessageItem {
+            let s = &self.eng.live.as_ref().unwrap().store;
+            view::item(s.conn(), &conv_of(&B), id, &self.n.account_id).unwrap().expect("shown")
+        }
+
+        fn found(&self, t: &str) -> (Vec<String>, Vec<String>) {
+            (view::found_in(self.eng.live.as_ref().unwrap().store.conn(), t), view::found_in(self.store_n.conn(), t))
+        }
+
+        fn end(self) {
+            let W { eng, dirs, store_n, .. } = self;
+            drop((eng, store_n));
+            for d in dirs {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+
+    fn on(id: &[u8; 8], rest: &[u8]) -> Vec<u8> {
+        [&id[..], rest].concat()
+    }
+
+    /// Each content type once, from the own device N: the app on E is told, and shows what N
+    /// shows. No receipt goes out for an own message, and nothing is forwarded.
+    #[test]
+    fn each_kind_of_own_message_is_shown_on_the_other_device() {
+        let mut w = W::new("own-kinds", 121);
+        w.events();
+        let text = w.say(ctype::TEXT, b"hello".to_vec());
+        let i = w.told(&text).expect("a text is announced");
+        assert!(i.from_me && i.text == "hello" && !i.edited && !i.deleted);
+        assert_eq!(i.state, Some(crate::api::Delivery::Carried), "it has left the device that wrote it");
+        // longer than one envelope: by a pointer and chunks, as a message forwarded to a chat is
+        let long = "x".repeat(3_000);
+        let fwd = w.say(ctype::TEXT, long.clone().into_bytes());
+        assert_eq!(w.told(&fwd).expect("a long text").text, long);
+        let reply = w.say(ctype::REPLY, [&text[..], &[5], b"hello", b"and you"].concat());
+        let i = w.told(&reply).expect("a reply");
+        assert_eq!((i.text.as_str(), i.reply_to.map(|r| r.0 .0)), ("and you", Some(text)));
+        let p = crate::api::Preview { url: "https://example.org/".into(), title: "T".into(), description: "D".into() };
+        let prev = w.say(ctype::TEXT_PREVIEW, view::preview_payload("look", &p).unwrap());
+        let i = w.told(&prev).expect("a preview");
+        assert_eq!((i.text.as_str(), i.preview), ("look", Some(p)));
+        w.say(ctype::REACTION, on(&BMSG, &[1, 1, b'+']));
+        assert_eq!(w.told(&BMSG).expect("a reaction to B's message").reactions, vec![("+".to_string(), 1, true)]);
+        w.say(ctype::EDIT, on(&text, b"hello, edited"));
+        let i = w.told(&text).expect("an edit");
+        assert!(i.text == "hello, edited" && i.edited);
+        w.say(ctype::DELETE, reply.to_vec());
+        assert!(w.told(&reply).expect("a delete").deleted);
+        w.say(ctype::DISAPPEARING, 3_600u32.to_be_bytes().to_vec());
+        let s: i64 = w.eng.live.as_ref().unwrap().store.conn().query_row("SELECT disappearing_s FROM conversation WHERE conv_id = ?1", [&conv_of(&B)[..]], |r| r.get(0)).unwrap();
+        assert_eq!(s, 3_600, "the timer");
+        let timed = w.say(ctype::TEXT, b"timed".to_vec());
+        assert_eq!(w.told(&timed).expect("a timed text").expires_ms, Some(w.t + 3_600_000), "as on the device that sent it");
+
+        let live = w.eng.live.as_ref().unwrap();
+        assert!(live.receipts.is_empty(), "no receipt for an own message");
+        for t in ["forward_out", "forward_offer", "outbox"] {
+            let n: i64 = live.store.conn().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "{t}");
+        }
+        // the order on E is the order they were written in
+        let pos: Vec<Vec<u8>> = {
+            let mut st = live.store.conn().prepare("SELECT message_id FROM message WHERE conv_id = ?1 AND message_id != ?2 ORDER BY graph_pos").unwrap();
+            st.query_map(params![&conv_of(&B)[..], &BMSG[..]], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+        };
+        assert_eq!((pos.first(), pos.last()), (Some(&text.to_vec()), Some(&timed.to_vec())));
+        // and also when they come the other way round
+        let three: Vec<([u8; 8], Vec<[u8; 408]>)> = (0..3).map(|k| w.n_writes(ctype::TEXT, vec![b'a' + k])).collect();
+        for (_, e) in three.iter().rev() {
+            w.e_gets(e);
+        }
+        let s = &w.eng.live.as_ref().unwrap().store;
+        let at: Vec<i64> = std::iter::once(&timed).chain(three.iter().map(|x| &x.0)).map(|i| s.conn().query_row("SELECT graph_pos FROM message WHERE message_id = ?1", [&i[..]], |r| r.get(0)).unwrap()).collect();
+        assert!(at.is_sorted_by(|a, b| a < b), "{at:?}");
+        w.end();
+    }
+
+    /// N reads B's message with receipts off: it is read on E too, at that time, so a disappearing
+    /// one goes from E when it goes from N, and E never reports it to B, receipts on or not. Not
+    /// from a device that has left the manifest.
+    #[test]
+    fn what_n_read_is_read_on_e_and_never_reported() {
+        let mut w = W::new("own-reads", 126);
+        w.eng.live.as_ref().unwrap().store.conn().execute("UPDATE conversation SET disappearing_s = 3600, timer_base_s = 3600", []).unwrap();
+        w.eng.live.as_mut().unwrap().read_receipts = false;
+        let at = w.t + 1_000;
+        let c = ContentObject { ctype: ctype::READ, sent_ms: at, parents: vec![], payload: [&[1u8][..], &BMSG].concat() };
+        let ed = w.eng.live.as_ref().unwrap().dev.device_id;
+        let evs = w.dev_n.send_own_read(&B, &c, &ed, at, &mut w.rng).unwrap();
+        let envs: Vec<[u8; 408]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect();
+        w.at(at + 5_000);
+        w.events();
+        w.e_gets(&envs);
+        assert_eq!(w.told(&BMSG).expect("the app is told").expires_ms, Some(at + 3_600_000), "from the reading on N");
+        // the same once more, as N sends it again on its next link: nothing changes, nobody is told
+        let state = |w: &W| -> (Option<i64>, Option<i64>, i64) {
+            w.eng.live.as_ref().unwrap().store.conn().query_row("SELECT read_ms, expires_ms, (SELECT count(*) FROM pending_receipt) FROM message WHERE message_id = ?1", [&BMSG[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+        };
+        let once = state(&w);
+        assert_eq!(once, (Some(at as i64), Some(at as i64 + 3_600_000), 0));
+        let evs = w.dev_n.send_own_read(&B, &c, &ed, at + 6_000, &mut w.rng).unwrap();
+        let envs: Vec<[u8; 408]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect();
+        w.at(at + 7_000);
+        w.e_gets(&envs);
+        assert_eq!(state(&w), once);
+        let told = w.events();
+        assert!(!told.iter().any(|e| matches!(e, Event::MessageChanged { .. })), "{told:?}");
+        let nodes = w.eng.live.as_ref().unwrap().dev.graphs.get(&B).map_or(0, |g| g.nodes.values().filter(|n| ContentObject::decode(&n.content).is_ok_and(|o| o.ctype == ctype::READ)).count());
+        assert_eq!(nodes, 0, "no parent of a later message");
+        // E's user opens the chat, with receipts on by now
+        w.eng.live.as_mut().unwrap().read_receipts = true;
+        w.eng.input(super::EngineInput::Command(1, crate::api::Command::MarkRead { conv: crate::api::ConvId(conv_of(&B)), up_to: crate::api::MessageId(BMSG) }));
+        w.eng.commit_and_release();
+        let rows: i64 = w.eng.live.as_ref().unwrap().store.conn().query_row("SELECT (SELECT count(*) FROM outbox) + (SELECT count(*) FROM forward_out)", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "reported");
+        w.at(at + 3_600_000);
+        w.eng.live.as_mut().unwrap().dirty = true;
+        w.eng.commit_and_release();
+        assert!(w.found("from B").0.is_empty(), "gone from E when it goes from N");
+        w.end();
+    }
+
+    /// What N read comes in a commit that fails. N does not say it again on this link, so the next
+    /// commit writes it.
+    #[test]
+    fn what_n_read_is_not_lost_with_a_failed_commit() {
+        let mut w = W::new("own-reads-fail", 128);
+        let ed = w.eng.live.as_ref().unwrap().dev.device_id;
+        let at = w.t + 1_000;
+        let c = ContentObject { ctype: ctype::READ, sent_ms: at, parents: vec![], payload: [&[1u8][..], &BMSG].concat() };
+        let evs = w.dev_n.send_own_read(&B, &c, &ed, at, &mut w.rng).unwrap();
+        let envs: Vec<[u8; 408]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect();
+        w.at(at + 5_000);
+        let read = |w: &W| -> Option<i64> { w.eng.live.as_ref().unwrap().store.conn().query_row("SELECT read_ms FROM message WHERE message_id = ?1", [&BMSG[..]], |r| r.get(0)).unwrap() };
+        w.eng.live.as_ref().unwrap().store.conn().execute_batch("CREATE TEMP TRIGGER injected BEFORE UPDATE OF read_ms ON main.message BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+        w.e_gets(&envs);
+        assert_eq!(read(&w), None, "control");
+        w.eng.live.as_ref().unwrap().store.conn().execute_batch("DROP TRIGGER injected").unwrap();
+        w.eng.live.as_mut().unwrap().dirty = true;
+        w.eng.commit_and_release();
+        assert_eq!(read(&w), Some(at as i64));
+        w.end();
+    }
+
+    /// An own device can change what the account wrote, on any of its devices, and nothing else.
+    #[test]
+    fn an_own_device_cannot_change_a_contacts_message() {
+        let mut w = W::new("own-refuse", 122);
+        w.say(ctype::EDIT, on(&BMSG, b"put in B's mouth"));
+        w.say(ctype::DELETE, BMSG.to_vec());
+        let i = w.item(&BMSG);
+        assert!(i.text == "from B" && !i.edited && !i.deleted && !i.from_me, "{i:?}");
+        assert!(w.found("put in B").0.is_empty(), "and the refused text is not kept");
+        // one that E wrote itself: N may delete it
+        let t = w.t + 1_000;
+        w.at(t);
+        let W { eng, rng, .. } = &mut w;
+        let mine = eng.live.as_mut().unwrap().send_obj(&B, ctype::TEXT, b"E wrote this".to_vec(), t, rng).unwrap();
+        eng.commit_and_release();
+        w.say(ctype::DELETE, mine.to_vec());
+        assert!(w.item(&mine).deleted);
+        assert!(w.found("E wrote this").0.iter().all(|f| f.starts_with("outbox")), "{:?}", w.found("E wrote this").0);
+        w.end();
+    }
+
+    /// Deleted for everyone, or expired: the text is on neither device, whichever order the
+    /// messages came in.
+    #[test]
+    fn no_text_stays_on_either_device_after_a_delete_or_an_expiry() {
+        let mut w = W::new("own-gone", 123);
+        let a = w.say(ctype::TEXT, b"secret one".to_vec());
+        w.say(ctype::EDIT, on(&a, b"secret two"));
+        assert!(!w.found("secret two").0.is_empty() && !w.found("secret two").1.is_empty(), "control");
+        w.say(ctype::DELETE, a.to_vec());
+        for t in ["secret one", "secret two"] {
+            assert_eq!(w.found(t), (vec![], vec![]), "{t}, deleted");
+        }
+        // the delete comes before its message
+        let (b, text) = w.n_writes(ctype::TEXT, b"secret three".to_vec());
+        let (_, del) = w.n_writes(ctype::DELETE, b.to_vec());
+        w.e_gets(&del);
+        w.e_gets(&text);
+        assert_eq!(w.found("secret three"), (vec![], vec![]), "deleted before it came");
+        // a timed message, and one that comes before the timer it was sent under
+        let timer = 3_600u32.to_be_bytes().to_vec();
+        let (_, set) = w.n_writes(ctype::DISAPPEARING, timer);
+        let (_, early) = w.n_writes(ctype::TEXT, b"secret four".to_vec());
+        w.e_gets(&early);
+        w.e_gets(&set);
+        w.say(ctype::TEXT, b"secret five".to_vec());
+        assert!(!w.found("secret four").0.is_empty() && !w.found("secret five").0.is_empty(), "control: not yet");
+        let end = w.t + 3_600_000;
+        w.at(end);
+        w.eng.live.as_mut().unwrap().dirty = true;
+        w.eng.commit_and_release();
+        w.store_n.transaction(|tx, _| view::expire(tx, end).map(|_| ())).unwrap();
+        for t in ["secret four", "secret five"] {
+            assert_eq!(w.found(t), (vec![], vec![]), "{t}, expired");
+        }
+        // nor in memory
+        let g = &w.eng.live.as_ref().unwrap().dev.graphs[&B];
+        assert!(!g.nodes.values().any(|n| n.content.windows(6).any(|x| x == b"secret")), "in the graph");
+        w.end();
+    }
+
+    /// E lacks a message that N wrote and has N's edit of it, shown in its place. What E's user does
+    /// with what is shown names the message itself, which is what the other devices have: a reaction,
+    /// a reply, an edit, and a delete, which is a delete for everyone of the message.
+    #[test]
+    fn a_command_on_an_edit_in_a_messages_place_names_the_message() {
+        let mut w = W::new("own-stand", 125);
+        let (missing, _) = w.n_writes(ctype::TEXT, b"never got here".to_vec());
+        let shown = w.say(ctype::EDIT, on(&missing, b"edited"));
+        assert_eq!(w.item(&shown).text, "edited", "control: shown in its place");
+        w.events();
+        let conv = crate::api::ConvId(conv_of(&B));
+        let target = crate::api::MessageId(shown);
+        let before = w.eng.live.as_ref().unwrap().dev.graphs[&B].nodes.len();
+        let cmds = vec![
+            crate::api::Command::React { conv, target, emoji: "+".into(), add: true },
+            crate::api::Command::SendText { conv, text: "a reply".into(), reply_to: Some(target), preview: None },
+            crate::api::Command::Edit { conv, target, text: "edited on E".into() },
+        ];
+        let sent = |w: &W| -> Vec<(u8, Vec<u8>)> {
+            let me = w.eng.live.as_ref().unwrap().dev.device_id;
+            let mut v: Vec<(u64, u8, Vec<u8>)> = w.eng.live.as_ref().unwrap().dev.graphs[&B].nodes.values().filter(|n| n.sender_device == me).map(|n| { let o = ContentObject::decode(&n.content).unwrap(); (o.sent_ms, o.ctype, o.payload.clone()) }).collect();
+            v.sort();
+            v.into_iter().map(|(_, c, p)| (c, p)).collect()
+        };
+        for (k, c) in cmds.into_iter().enumerate() {
+            let t = w.t + 1_000;
+            w.at(t);
+            w.eng.input(super::EngineInput::Command(k as u64 + 1, c));
+            w.eng.commit_and_release();
+        }
+        let v = sent(&w);
+        assert_eq!(v.iter().map(|x| x.0).collect::<Vec<_>>(), vec![ctype::REACTION, ctype::REPLY, ctype::EDIT]);
+        assert!(v.iter().all(|x| x.1[..8] == missing), "each names the message");
+        assert_eq!(w.eng.live.as_ref().unwrap().dev.graphs[&B].nodes.len(), before + 3);
+        // E's own edit is shown there now, with the reaction
+        let s = &w.eng.live.as_ref().unwrap().store;
+        let now: Vec<u8> = s.conn().query_row("SELECT message_id FROM message WHERE stand_in_for = ?1", [&missing[..]], |r| r.get(0)).unwrap();
+        let now: [u8; 8] = now.try_into().unwrap();
+        let i = w.item(&now);
+        assert_eq!((i.text.as_str(), i.reactions), ("edited on E", vec![("+".to_string(), 1, true)]));
+        assert!(w.events().iter().any(|e| matches!(e, Event::MessageChanged { item, .. } if item.id.0 == shown && !item.reactions.is_empty())), "the app is told of the reaction");
+        // the delete
+        let t = w.t + 1_000;
+        w.at(t);
+        w.eng.input(super::EngineInput::Command(9, crate::api::Command::Delete { conv, target: crate::api::MessageId(now) }));
+        w.eng.commit_and_release();
+        assert_eq!(sent(&w).last().unwrap(), &(ctype::DELETE, missing.to_vec()));
+        let left: i64 = w.eng.live.as_ref().unwrap().store.conn().query_row("SELECT count(*) FROM message WHERE stand_in_for IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "nothing is shown there any more");
+        for t in ["edited on E", "never got here"] {
+            let f: Vec<String> = w.found(t).0.into_iter().filter(|f| !f.starts_with("outbox")).collect();
+            assert!(f.is_empty(), "{t}: {f:?}");
+        }
+        w.end();
+    }
+
+    /// A device that is no longer in the own manifest changes nothing here, though its session
+    /// may still exist for a moment.
+    #[test]
+    fn a_device_that_left_the_manifest_is_not_shown() {
+        let mut w = W::new("own-left", 124);
+        let a = w.say(ctype::TEXT, b"while listed".to_vec());
+        w.events();
+        let own = w.n.account_id;
+        let s = &w.eng.live.as_ref().unwrap().store;
+        let (mut m, _) = hp_identity::account::load_manifest(s, &own).unwrap().unwrap();
+        let nd = w.n.device.device_id;
+        m.devices.retain(|d| d.device_id != nd);
+        s.conn().execute("UPDATE manifest SET bytes = ?1 WHERE account_id = ?2", params![m.encode().unwrap(), &own[..]]).unwrap();
+        w.say(ctype::DELETE, a.to_vec());
+        w.say(ctype::TEXT, b"after it left".to_vec());
+        let c = ContentObject { ctype: ctype::READ, sent_ms: w.t, parents: vec![], payload: [&[1u8][..], &BMSG].concat() };
+        let ed = w.eng.live.as_ref().unwrap().dev.device_id;
+        let evs = w.dev_n.send_own_read(&B, &c, &ed, w.t, &mut w.rng).unwrap();
+        let envs: Vec<[u8; 408]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect();
+        w.e_gets(&envs);
+        let read: Option<i64> = w.eng.live.as_ref().unwrap().store.conn().query_row("SELECT read_ms FROM message WHERE message_id = ?1", [&BMSG[..]], |r| r.get(0)).unwrap();
+        assert_eq!(read, None);
+        assert_eq!(w.item(&a).text, "while listed");
+        let told = w.events();
+        assert!(!told.iter().any(|e| matches!(e, Event::MessageChanged { .. })), "{told:?}");
+        w.end();
     }
 }
 
