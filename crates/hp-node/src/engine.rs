@@ -1637,7 +1637,7 @@ impl Engine {
         }
         if rotated {
             self.after_key_rotation();
-        } else if new_epoch || flood_changed {
+        } else if new_epoch || flood_changed || contacts_dropped {
             self.refresh_extra_tags();
         }
         let Some(live) = self.live.as_mut() else { return };
@@ -1953,7 +1953,11 @@ impl Engine {
                 live.dev.link_devices.retain(|(a, _)| *a != peer);
                 live.backup_dirty = true;
                 live.contacts.remove(&peer);
-                keys_changed = live.rotate_keys(now, rng);
+                live.rotate_keys(now, rng);
+                // also when the keys do not rotate now (batched): the account leaves `known`, which
+                // is rebuilt from the store, before it can be unblocked, and its join's reply tag
+                // is no longer listened to
+                keys_changed = true;
                 let _ = self.ev.send(Event::Blocked { conv, blocked: true });
             }
             // M5a §3.2, §3.5: the command's own passphrase unlocks the account slot for it alone.
@@ -2851,14 +2855,14 @@ fn queued_bundles(store: &Store, account: &[u8; 32]) -> Vec<([u8; 16], [u8; 16])
         .unwrap_or_default()
 }
 
-/// Every session with `account`'s devices goes (its contact was dropped, M1a §6.9), and every
-/// setup of it in the hold, whose devices have no session (M5a §2.5).
-fn forget_account(dev: &mut Device, account: &[u8; 32]) {
-    let devs: BTreeSet<[u8; 16]> = dev.sessions.iter().filter(|s| &s.peer_account == account).map(|s| s.peer_device).collect();
-    for d in devs {
-        dev.forget_device(account, &d);
-    }
-    dev.forget_held_setups(account);
+/// Every session with `account`'s devices goes (its contact was dropped, M1a §6.9), but not that
+/// of a join under way by a new invite of it, as in the store; and every setup of it in the hold,
+/// whose devices have no session (M5a §2.5). It leaves `known` at once, and every caller rebuilds
+/// `known` from the store in the same step (`refresh_contacts`), where the finished join went with
+/// the contact.
+fn forget_account(store: &Store, dev: &mut Device, account: &[u8; 32]) {
+    let join = account::join_setup_id(store.conn(), account).ok().flatten();
+    dev.forget_account(account, join.as_ref());
     // M5a §4.5 (B9): `link_contact_device` lost its rows with the contact's
     dev.link_devices.retain(|(a, _)| a != account);
 }
@@ -3147,7 +3151,7 @@ fn run_upkeep(store: &mut Store, account: &Account, dev: &mut Device, now: u64, 
     match account::provisional_tick(store, now) {
         Ok(ids) => {
             for acc in &ids {
-                forget_account(dev, acc);
+                forget_account(store, dev, acc);
             }
             u.dropped = ids;
         }
@@ -3918,7 +3922,7 @@ impl Live {
                 false
             }
             S::ContactRemoved(acc) => {
-                forget_account(&mut self.dev, &acc);
+                forget_account(&self.store, &mut self.dev, &acc);
                 // the held setups' rows go with the next commit
                 self.dirty = true;
                 self.contacts.remove(&acc);
@@ -4360,7 +4364,7 @@ impl Live {
                                 // the contact and its session rows are gone: its sessions go too,
                                 // or the next commit would write them back
                                 Ok(Err(_)) => {
-                                    forget_account(&mut self.dev, &peer);
+                                    forget_account(&self.store, &mut self.dev, &peer);
                                     self.dirty = true;
                                 }
                                 Err(_) => {}
@@ -6624,16 +6628,20 @@ mod block_op_tests {
 
 /// A forgotten account's held setups (M5a §2.5 step 6) go with its sessions, also those of
 /// devices there is no session with: at every way a contact goes that does not block it. The
-/// account may stay in `known` (the inviter of a join, from its bundle), so the next
-/// `open_held_setups` alone does not drop them.
+/// account may stay in `known` (the inviter of a join under way, from its bundle), so the next
+/// `open_held_setups` alone does not drop them. A finished join by its invite goes too, also when
+/// it is blocked, so its inviter's device is known no more; one under way goes on.
 #[cfg(test)]
 mod forget_hold_tests {
     use super::block_op_tests::start;
     use super::own_fixture::{linked, Own, B, BD, T0};
     use super::{ctype, run_upkeep, Engine, IdOp};
+    use crate::api::{Command, ConvId};
     use crate::repair::Repair;
     use hp_crypto::test_rng::TestRng;
     use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
+    use hp_identity::{account, Account};
+    use hp_platform::{InMemoryVault, NoAuth};
     use hp_session::{Device, Event as SEv, Known};
     use hp_store::sql::params;
     use hp_store::Store;
@@ -6797,6 +6805,183 @@ mod forget_hold_tests {
         assert_eq!(live.dev.held_setups(), 0, "and its held setup");
         eng.commit_and_release();
         assert_eq!(held_rows(&eng.live.as_ref().unwrap().store), 0, "and the row");
+        cleanup(eng, rt, dirs);
+    }
+
+    /// P's invite as E takes it: the link and the sealed bundle.
+    fn invite_of(sp: &mut Store, p: &Account, rng: &mut TestRng) -> (hp_wire::Invite, Vec<u8>) {
+        let (id, link) = account::create_invite(sp, p, InviteKind::SingleUse, account::InviteOptions::default(), T0, rng).unwrap();
+        let sealed = account::invite_bundle_sealed(sp, id).unwrap();
+        (link, sealed)
+    }
+
+    /// The setup envelopes of `p`'s own device to `to`, by its real identity key.
+    fn setup_from(p: &Account, to: &Known, now: u64, rng: &mut TestRng) -> Vec<SEv> {
+        let mut d = Device::new(p.account_id, p.device.device_id, XWingSecretKey::from_seed(SecretBytes::from_array(*p.device.dik.expose_seed())), 1, XwhSecretKey::from_seed(SecretBytes::from_array([9; 32])));
+        d.known = vec![to.clone()];
+        d.setup(to, None, now, rng).unwrap()
+    }
+
+    /// The state of the join by `acc`'s invite, if its row is there.
+    fn join_state(s: &Store, acc: &[u8; 32]) -> Option<i64> {
+        s.conn().query_row("SELECT state FROM joining WHERE inviter_account = ?1", [&acc[..]], |r| r.get(0)).ok()
+    }
+
+    /// Own device N.
+    struct OnN {
+        store: Store,
+        account: Account,
+        dev: Device,
+        repair: Repair,
+    }
+
+    /// N's removal of `acc` reaches E's engine in their session, and E follows, as in a step.
+    fn removed_on_n(eng: &mut Engine, n: &mut OnN, acc: [u8; 32], now: u64, rng: &mut TestRng) {
+        n.repair.made(&mut n.store, &n.account, SyncBody::ContactRemoved { account_id: acc }, now);
+        let st = n.repair.step(&mut n.store, &n.account, &mut n.dev, now, rng);
+        // as the commit does: the op left
+        let sent = n.repair.take_sent();
+        n.store.transaction(|tx, _| Ok(Repair::clear(tx, &sent)?)).unwrap();
+        n.repair.committed();
+        let ev = eng.ev.clone();
+        let live = eng.live.as_mut().unwrap();
+        let own = live.account.account_id;
+        for x in &st.evs {
+            if let SEv::Emit { envelope, to } = x
+                && to.is_none_or(|t| t.account == own)
+            {
+                live.next_tag += 1;
+                let out = live.dev.deliver(live.next_tag, envelope, now, rng);
+                live.session_events(out, &ev, now);
+            }
+        }
+        assert!(live.repair_step(now, rng, &ev), "the contacts changed");
+        eng.refresh_contacts();
+        eng.refresh_extra_tags();
+        eng.commit_and_release();
+    }
+
+    fn lists(eng: &Engine, acc: &[u8; 32]) -> bool {
+        eng.live.as_ref().unwrap().dev.known.iter().any(|k| &k.account == acc)
+    }
+
+    /// Contact P, joined by its invite, is removed: the finished join goes with it, so `known`
+    /// loses P at once and after a restart, and a setup from P's device neither opens nor waits.
+    /// A new invite of P is then joined as the first was. That join is under way when another
+    /// removal of P arrives: it goes on, its session kept, and makes P a contact, whose device's
+    /// setup opens.
+    #[test]
+    fn a_removed_inviter_opens_nothing_and_can_be_joined_again() {
+        let o = linked("fh-again", 94);
+        let Own { dirs, vault_e, mut store_e, mut dev_e, store_n, n, dev_n, mut rng, .. } = o;
+        let dir_p = std::env::temp_dir().join(format!("hp-node-fh-again-p-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_p);
+        let mut vault_p = InMemoryVault::new(&mut rng);
+        let (mut store_p, p) = Account::create(&dir_p, &mut vault_p, &mut NoAuth, &mut rng, T0, "P").unwrap();
+        let (pa, pd) = (p.account_id, p.device.device_id);
+        let to_e = known(&dev_e);
+
+        // the finished join by P's first invite: the bundle, the contact, the manifest
+        let (link, sealed) = invite_of(&mut store_p, &p, &mut rng);
+        let bundle = account::open_link_bundle(&link, &sealed, T0).unwrap().bundle.encode().unwrap();
+        let ls = store_e.sealer().seal(&mut rng, "joining", "link_sealed", &pa, link.to_link().unwrap().as_bytes()).unwrap();
+        store_e
+            .conn()
+            .execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, bundle, created_ms) VALUES (?1, ?2, zeroblob(8), 4, ?3, ?4)", params![&pa[..], ls, bundle, T0 as i64])
+            .unwrap();
+        let aks = account::own_aks(&store_p, &p).unwrap();
+        account::accept_contact_aks(&mut store_e, &pa, "P", &aks, Some(pd), T0, &mut rng).unwrap();
+        let (_, m) = account::load_manifest(&store_p, &pa).unwrap().unwrap();
+        account::accept_manifest(&mut store_e, &m, Some(&pa), T0).unwrap();
+        hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop((store_e, dev_e));
+        let now = T0 + 1_000;
+        let (mut eng, rt, _evr) = start(&dirs[0], Box::new(vault_e), now);
+        assert!(lists(&eng, &pa));
+
+        let mut n = OnN { repair: Repair::new(&store_n, T0), store: store_n, account: n, dev: dev_n };
+        removed_on_n(&mut eng, &mut n, pa, now, &mut rng);
+        assert_eq!(join_state(&eng.live.as_ref().unwrap().store, &pa), None, "the finished join went with P");
+        assert!(!lists(&eng, &pa), "and P is not known");
+        assert!(!eng.live.as_ref().unwrap().contacts.contains_key(&pa));
+        let evs = setup_from(&p, &to_e, now, &mut rng);
+        assert_eq!(deliver(&mut eng.live.as_mut().unwrap().dev, 5_000, &evs, now, &mut rng).last(), Some(&"UnknownInitiator"));
+        assert_eq!(eng.live.as_ref().unwrap().dev.held_setups(), 0);
+        let vault = std::mem::replace(&mut eng.plat.vault, Box::new(InMemoryVault::new(&mut rng)));
+        drop((eng, rt));
+
+        let (mut eng, rt, _evr) = start(&dirs[0], vault, now + 1);
+        assert!(!lists(&eng, &pa), "nor after a restart");
+        let evs = setup_from(&p, &to_e, now, &mut rng);
+        assert_eq!(deliver(&mut eng.live.as_mut().unwrap().dev, 5_100, &evs, now, &mut rng).last(), Some(&"UnknownInitiator"));
+
+        // a new invite: a removal while the join waits for the bundle does not end it
+        let (link, sealed) = invite_of(&mut store_p, &p, &mut rng);
+        eng.command(1, Command::OpenInvite { link: link.to_link().unwrap() });
+        removed_on_n(&mut eng, &mut n, pa, now + 2, &mut rng);
+        assert_eq!(join_state(&eng.live.as_ref().unwrap().store, &pa), Some(1));
+        // the request goes
+        let ev = eng.ev.clone();
+        let live = eng.live.as_mut().unwrap();
+        live.identity_op(IdOp::Bundle(sealed), now + 3, &mut rng, &ev);
+        let j = live.request_jobs.pop().unwrap();
+        let (req, _) = hp_identity::invite::build_request_on(j.kind, j.invite_tag, j.work, j.setup, 1).unwrap();
+        assert!(live.identity_op(IdOp::RequestBuilt(pa, j.build, Some(req)), now + 3, &mut rng, &ev));
+        eng.refresh_contacts();
+        eng.commit_and_release();
+        let live = eng.live.as_ref().unwrap();
+        assert_eq!(join_state(&live.store, &pa), Some(2));
+        let sid = live.dev.active_session(&pa, &pd).expect("the request's session");
+        // nor does one while the request is out: its session is the way P answers
+        removed_on_n(&mut eng, &mut n, pa, now + 4, &mut rng);
+        let live = eng.live.as_ref().unwrap();
+        assert_eq!(join_state(&live.store, &pa), Some(2));
+        assert_eq!(live.dev.active_session(&pa, &pd), Some(sid), "the join's session is kept");
+        let rows: i64 = live.store.conn().query_row("SELECT count(*) FROM session WHERE peer_account_id = ?1", [&pa[..]], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "and its row");
+        assert!(lists(&eng, &pa), "the inviter is known while the join lasts");
+        // P's address key set ends the join: a contact again
+        let live = eng.live.as_mut().unwrap();
+        live.identity_op(IdOp::Control(pa, ctype::ADDRESS_KEY_SET, zeroize::Zeroizing::new(aks.encode().unwrap().to_vec()), Some(pd)), now + 5, &mut rng, &ev);
+        assert_eq!(join_state(&live.store, &pa), Some(4));
+        assert_eq!(account::contact_state(&live.store, &pa).unwrap(), Some(false));
+        eng.refresh_contacts();
+        let evs = setup_from(&p, &to_e, now + 5, &mut rng);
+        assert_eq!(deliver(&mut eng.live.as_mut().unwrap().dev, 5_200, &evs, now + 5, &mut rng).last(), Some(&"ok"));
+        drop((store_p, vault_p));
+        let _ = std::fs::remove_dir_all(&dir_p);
+        cleanup(eng, rt, dirs);
+    }
+
+    /// A blocked inviter's finished join goes too, so once unblocked a setup from its device
+    /// opens nothing: talking again needs a new invite (HLD §5.6).
+    #[test]
+    fn a_blocked_inviter_opens_nothing_once_unblocked() {
+        let o = linked("fh-block", 95);
+        let Own { dirs, vault_e, mut store_e, mut dev_e, mut rng, .. } = o;
+        let b = device(3, B);
+        joined(&store_e, &b);
+        let to_e = known(&dev_e);
+        store_e.conn().execute("INSERT INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&super::conv_of(&B)[..], &B[..]]).unwrap();
+        hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop((store_e, dev_e));
+        let now = T0 + 1_000;
+        let (mut eng, rt, _evr) = start(&dirs[0], Box::new(vault_e), now);
+        assert!(lists(&eng, &B));
+        let conv = ConvId(super::conv_of(&B));
+        // two blocks: the second does not rotate the keys (batched), and `known` follows all the same
+        for i in 0..2 {
+            eng.command(1, Command::Block { conv });
+            assert_eq!(join_state(&eng.live.as_ref().unwrap().store, &B), None);
+            assert!(!lists(&eng, &B), "round {i}");
+            eng.command(2, Command::Unblock { conv });
+            let evs = setup_of(3, B, &to_e, &mut rng);
+            assert_eq!(deliver(&mut eng.live.as_mut().unwrap().dev, 6_000 + 100 * i, &evs, now, &mut rng).last(), Some(&"UnknownInitiator"), "round {i}");
+            // the finished join of a contact made again, for the second round
+            joined(&eng.live.as_ref().unwrap().store, &b);
+            eng.refresh_contacts();
+            assert!(lists(&eng, &B));
+        }
         cleanup(eng, rt, dirs);
     }
 }

@@ -845,3 +845,83 @@ fn a_new_device_gets_sync_gone_and_its_digests_match() {
         assert_eq!(d(&b).get(k), d(&av).get(k), "kind {k}");
     }
 }
+
+/// The finished join (state 4) by an invite of X and one under way (state 2) of Y, each with the
+/// session its request made (its `setup_id` is the setup's hash), and an older session with Y.
+fn put_joins(s: &Store) {
+    let sid = |n: u8, setup: &[u8], acc: &[u8; 32]| {
+        s.conn()
+            .execute(
+                "INSERT INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, updated_ms) VALUES (?1, ?2, ?3, zeroblob(16), 2, 2, x'00', 0)",
+                params![&[n; 16][..], &hp_crypto::hash(setup)[..16], &acc[..]],
+            )
+            .unwrap();
+    };
+    for (acc, state, setup) in [(X, 4, b"x"), (Y, 2, b"y")] {
+        s.conn()
+            .execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, bundle, created_ms, setup) VALUES (?1, x'00', zeroblob(8), ?2, x'01', 0, ?3)", params![&acc[..], state, &setup[..]])
+            .unwrap();
+        sid(acc[0], setup, &acc);
+    }
+    sid(0x77, b"older", &Y);
+}
+
+fn join_states(s: &Store) -> Vec<(u8, i64)> {
+    let mut st = s.conn().prepare("SELECT inviter_account, state FROM joining ORDER BY inviter_account").unwrap();
+    st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?[0], r.get(1)?))).unwrap().map(|x| x.unwrap()).collect()
+}
+
+fn sessions(s: &Store) -> Vec<u8> {
+    let mut st = s.conn().prepare("SELECT session_id FROM session ORDER BY session_id").unwrap();
+    st.query_map([], |r| Ok(r.get::<_, Vec<u8>>(0)?[0])).unwrap().map(|x| x.unwrap()).collect()
+}
+
+/// At every way a contact goes, its finished join goes in the same transaction and a join under
+/// way stays. A removal leaves that join's session, the only one the inviter answers in, and no
+/// other; a block leaves none.
+#[test]
+fn a_finished_join_goes_with_its_contact_and_one_under_way_stays() {
+    // an own device's ContactRemoved, and one made here
+    let mut p = linked("ss-join", 960);
+    put_joins(&p.e.store);
+    let oe = own_e(&p);
+    for acc in [X, Y] {
+        syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::ContactRemoved { account_id: acc }, T0 + 10).unwrap();
+    }
+    assert_eq!((join_states(&p.e.store), sessions(&p.e.store)), (vec![(Y[0], 2)], vec![Y[0]]));
+
+    // a block by an op, and here
+    put_joins(&p.n_store);
+    let on = own_n(&p);
+    for acc in [X, Y] {
+        syncstore::make_op(&mut p.n_store, &p.hk, &on, block(acc), T0 + 20).unwrap();
+    }
+    assert_eq!((join_states(&p.n_store), sessions(&p.n_store)), (vec![(Y[0], 2)], vec![]));
+    let mut a = Node::new("ss-join-b", 970);
+    put_joins(&a.store);
+    for acc in [X, Y] {
+        account::block(&mut a.store, &acc, 1, T0).unwrap();
+    }
+    assert_eq!((join_states(&a.store), sessions(&a.store)), (vec![(Y[0], 2)], vec![]));
+
+    // a provisional contact that lapses (X, Y) and one whose manifest does not fit its claim
+    let mut a = Node::new("ss-join-p", 980);
+    let provisional = |s: &Store, acc: &[u8; 32]| {
+        s.conn()
+            .execute(
+                "INSERT INTO contact (account_id, display_name, name_skeleton, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, added_ms) VALUES (?1, 'x', 'x', 1, ?2, zeroblob(16), zeroblob(16), 0)",
+                params![&acc[..], T0 as i64],
+            )
+            .unwrap();
+    };
+    put_joins(&a.store);
+    provisional(&a.store, &X);
+    provisional(&a.store, &Y);
+    assert_eq!(account::provisional_tick(&mut a.store, T0 + 1).unwrap().len(), 2);
+    assert_eq!((join_states(&a.store), sessions(&a.store)), (vec![(Y[0], 2)], vec![Y[0]]));
+    let mut a = Node::new("ss-join-c", 990);
+    put_joins(&a.store);
+    provisional(&a.store, &X);
+    assert!(account::confirm_provisional(&mut a.store, &X, b"not a manifest", T0).unwrap().is_err());
+    assert_eq!(join_states(&a.store), vec![(Y[0], 2)]);
+}

@@ -495,6 +495,22 @@ impl Device {
         self.known.retain(|k| !(&k.account == account && &k.device_id == device));
     }
 
+    /// A contact that was removed (M1a §6.9, M5a §4.2): every session with `account` goes but the
+    /// one whose setup is `keep` (a join under way by a new invite of it), and so do its pending
+    /// pointers, every held setup of it ([`Self::forget_held_setups`]) and its place in `known`,
+    /// where the caller puts the inviter of such a join back from the store.
+    pub fn forget_account(&mut self, account: &[u8; 32], keep: Option<&[u8; 16]>) {
+        let gone: Vec<[u8; 16]> = self.sessions.iter().filter(|s| &s.peer_account == account && Some(&s.setup_id) != keep).map(|s| s.id).collect();
+        self.sessions.retain(|s| !gone.contains(&s.id));
+        self.hints.retain(|_, v| !gone.contains(v));
+        for id in &gone {
+            self.setups.remove(id);
+        }
+        self.pointers.retain(|_, p| &p.sender_account != account);
+        self.forget_held_setups(account);
+        self.known.retain(|k| &k.account != account);
+    }
+
     /// Drops every held setup of `account` (M5a §2.5), for a contact that was removed. By account,
     /// since a held setup's device has no session here by which to find it. Their fragments leave
     /// `seen_envelope`, as for any setup that did not open; `seen_setup` keeps every one that did.
