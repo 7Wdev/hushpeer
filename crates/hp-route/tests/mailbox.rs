@@ -1236,7 +1236,7 @@ fn a_bundle_that_came_a_day_early_goes_into_the_bucket_when_its_tag_is_valid() {
     assert_eq!(kind(&m, &id), Some(StoreKind::Mailbox(O)), "O's from midnight");
     assert_eq!(m.stores().used_mailbox.get(&O), Some(&ITEM_SIZE));
     assert_eq!(m.stores().used_relay, 0);
-    let rows: Vec<Option<[u8; 32]>> = m.persist_changes().into_iter().map(|c| match c { PersistChange::Put { mailbox, .. } | PersistChange::Remove { mailbox, .. } => mailbox }).collect();
+    let rows: Vec<Option<[u8; 32]>> = m.persist_changes().into_iter().filter_map(|c| match c { PersistChange::Put { mailbox, .. } | PersistChange::Remove { mailbox, .. } => Some(mailbox), PersistChange::Own { .. } => None }).collect();
     assert_eq!(rows, vec![None, Some(O)], "its row moves with it");
     // no carrier takes it, and O's device gets it long after a relay's 72 h
     let seen = contact(&mut [&mut m, &mut node_on(3, NEXT)], 2, NEXT + 5_000, &mut rng);

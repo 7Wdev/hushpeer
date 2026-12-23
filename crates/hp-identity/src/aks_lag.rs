@@ -143,7 +143,8 @@ pub(crate) fn knows(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn C
 
 /// The devices that are behind, ascending.
 pub fn lagging(store: &Store) -> Result<Vec<Lag>> {
-    let rows: Vec<(Vec<u8>, Vec<u8>, i64, Option<i64>)> = {
+    type Row = (Vec<u8>, Vec<u8>, i64, Option<i64>);
+    let rows: Vec<Row> = {
         let mut st = store.conn().prepare_cached("SELECT device_id, tag_key_sealed, manifest_version, sent_ms FROM own_aks_lag ORDER BY device_id")?;
         let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         it.collect::<core::result::Result<_, _>>()?
