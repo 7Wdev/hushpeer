@@ -833,3 +833,103 @@ fn an_owner_with_quota_0_matches_nothing() {
         assert_eq!(handed_to(&mut m, &mut device(5, 5), 2, T0 + 10_000, &mut rng), vec![iy], "after a start too");
     }
 }
+
+// ------------------------------------------------- A can neither fill nor empty V's share
+
+/// A and O gave M the same keys. The ids in O's bucket after `act`, and what O's device gets.
+fn shared_run(a: Option<([u8; 32], u64)>, items: u64, act: &dyn Fn(&mut Router, &mut TestRng)) -> (Vec<[u8; 16]>, Vec<[u8; 16]>) {
+    let mut rng = TestRng::seeded(40);
+    let dv = duty(O, 5, items * ITEM_SIZE);
+    let mut m = node(7, a.map(|(a, q)| copied_all(a, q)).into_iter().chain([dv]).collect());
+    act(&mut m, &mut rng);
+    let mut held = m.stores().mailbox_ids(&O);
+    held.sort_unstable();
+    let mut got = handed_to(&mut m, &mut device(5, 5), 50, T0 + 100_000, &mut TestRng::seeded(41));
+    got.sort_unstable();
+    (held, got)
+}
+
+/// O's share is the same with and without A, whatever A does with its own duty: its quota full
+/// (or 0), its release, its block, its devices collecting everything, its flood evicting from
+/// both buckets under each owner's own quota.
+#[test]
+fn a_copying_contact_neither_fills_nor_empties_the_owners_share() {
+    let fill = |m: &mut Router, rng: &mut TestRng, n: u8| {
+        for i in 0..n {
+            let b = to_owner(i, rng, T0);
+            m.step(Input::OracleBundle { bundle: b }, T0, rng);
+        }
+    };
+    let set = |d: Vec<MailboxDuty>| Input::SetDuties(d);
+    for a in A_IDS {
+        for quota in [0, ITEM_SIZE, 3 * ITEM_SIZE, MAILBOX_QUOTA_PER_OWNER] {
+            let da = || copied_all(a, quota);
+            let dv = || duty(O, 5, 6 * ITEM_SIZE);
+            // (what A does after 4 or 9 bundles came: O's quota is 6)
+            type Act<'a> = Box<dyn Fn(&mut Router, &mut TestRng) + 'a>;
+            let acts: Vec<(&str, u8, Act<'_>)> = vec![
+                ("nothing", 4, Box::new(|_, _| {})),
+                ("an eviction", 9, Box::new(|_, _| {})),
+                ("a release", 4, Box::new(|m, r| drop(m.step(set(vec![MailboxDuty { serving: false, ..da() }, dv()]), T0, r)))),
+                ("its duty forgotten", 4, Box::new(|m, r| drop(m.step(set(vec![dv()]), T0, r)))),
+                ("a block", 4, Box::new(|m, r| drop(m.step(Input::DropDuty(a), T0, r)))),
+                ("a quota of nothing", 4, Box::new(|m, r| drop(m.step(set(vec![MailboxDuty { quota: 0, ..da() }, dv()]), T0, r)))),
+                ("a new key", 4, Box::new(|m, r| drop(m.step(set(vec![MailboxDuty { mbox_key: key(77), ..da() }, dv()]), T0, r)))),
+                ("its devices collect", 4, Box::new(|m, r| {
+                    for l in 1..4 {
+                        let _ = contact(&mut [&mut *m, &mut device(5, 5)], l, T0 + 5_000 * l, r);
+                        let _ = contact(&mut [&mut *m, &mut device(5, 6)], 10 + l, T0 + 5_000 * l + 2_000, r);
+                    }
+                })),
+            ];
+            for (what, n, act) in &acts {
+                let alone = shared_run(None, 6, &|m, r| fill(m, r, *n));
+                let with = shared_run(Some((a, quota)), 6, &|m, r| {
+                    fill(m, r, *n);
+                    act(m, r);
+                    assert!(m.stores().within(&m.quotas()), "{what}");
+                });
+                assert_eq!(alone.0.len(), usize::from(*n).min(6), "control");
+                assert_eq!(alone.0, alone.1, "control: all handed over");
+                assert_eq!(with.0, alone.0, "{what}, A's quota {quota}");
+                // a bundle O's quota evicts can still be in A's bucket: O's device gets it too
+                let more = if *what == "an eviction" { 3 } else { 0 };
+                assert!(alone.1.iter().all(|id| with.1.contains(id)) && with.1.len() <= alone.1.len() + more, "{what}, A's quota {quota}");
+            }
+        }
+    }
+}
+
+/// §5.4, what A learns: with O's tag key and device ids in its own set, A's duty gives A's
+/// devices nothing more than a device that lists O's device tags in its interest filter gets from
+/// O's duty alone, without any duty of A. A device that lists only tags of its own (its account id's
+/// key, another device id) gets nothing.
+#[test]
+fn a_copying_contact_gets_no_more_than_by_claiming_the_owners_tags() {
+    for a in A_IDS {
+        let run = |duties: Vec<MailboxDuty>, dev: u8| -> Vec<[u8; 16]> {
+            let mut rng = TestRng::seeded(42);
+            let mut m = node(7, duties);
+            for i in 0..3u8 {
+                let (x, y) = (to_owner(i, &mut rng, T0), account_bundle(100 + i, &mut rng, T0));
+                m.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
+                m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+            }
+            let mut got = handed_to(&mut m, &mut device(5, dev), 1, T0 + 5_000, &mut rng);
+            got.sort_unstable();
+            got
+        };
+        let dv = || duty(O, 5, MAILBOX_QUOTA_PER_OWNER);
+        for dev in [5, 6] {
+            let claimed = run(vec![dv()], dev);
+            assert_eq!(claimed.len(), if dev == 5 { 6 } else { 3 }, "control: slot 0's device, or the account's");
+            assert_eq!(run(vec![copied_all(a, MAILBOX_QUOTA_PER_OWNER), dv()], dev), claimed, "the same by A's duty");
+        }
+        assert!(run(vec![dv()], 9).is_empty(), "a device id that is not O's");
+        // A's own device 9 in A's manifest, with O's tag key: the account's bundles come to it by
+        // A's duty under its own tag, the ones that a claim of O's device tag gets
+        let own_dev = || MailboxDuty { owner_devices: vec![[9; 16]], ..copied_all(a, MAILBOX_QUOTA_PER_OWNER) };
+        let by_claim = run(vec![dv()], 6);
+        assert_eq!(run(vec![own_dev(), dv()], 9), by_claim, "the account's bundles, no device's");
+    }
+}
