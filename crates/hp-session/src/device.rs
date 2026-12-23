@@ -840,8 +840,7 @@ impl Device {
     }
 
     /// M1b §3.7 rule 3: with `SESSIONS_HELD_MAX` held, a new session takes the place of one at once.
-    /// Of a leaving one, one that the peer has forgotten last, since it may be the one it still
-    /// sends in; else of any but the greatest one the peer was heard in. The smallest of those.
+    /// Of the smallest leaving one; else of the smallest but the greatest one the peer was heard in.
     fn make_room(&mut self, acc: &[u8; 32], dev: &[u8; 16]) {
         let old = self.sessions_with(acc, dev);
         if old.len() < SESSIONS_HELD_MAX as usize {
@@ -850,7 +849,7 @@ impl Device {
         let heard = old.iter().copied().filter(|&i| self.sessions[i].received_any && !self.sessions[i].forgotten).max_by_key(|&i| self.sessions[i].rank());
         let goes = old.into_iter().filter(|&i| Some(i) != heard).min_by_key(|&i| {
             let s = &self.sessions[i];
-            (s.leaving.is_none(), s.forgotten, s.rank())
+            (s.leaving.is_none(), s.rank())
         });
         if let Some(i) = goes {
             let id = self.sessions[i].id;

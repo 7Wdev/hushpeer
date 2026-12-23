@@ -459,6 +459,53 @@ fn the_forgotten_session_stays_while_the_peer_sends_in_it() {
     s.check("the late one");
 }
 
+/// With `SESSIONS_HELD_MAX` held and none leaving, a new session takes the place of the smallest that
+/// was never answered, not of the smallest one of all: B still sends in that.
+#[test]
+fn the_one_the_peer_was_heard_in_stays_when_a_new_one_needs_room() {
+    let mut s = Sim::started(14);
+    let heard = s.active(0);
+    s.link[0].up = false;
+    let mut made = Vec::new();
+    for _ in 0..7 {
+        s.wait(SEC);
+        s.setup(0);
+        made.push(s.active(0));
+    }
+    let held: BTreeSet<_> = s.dev[0].sessions.iter().map(|x| x.id).collect();
+    assert_eq!(held, made[3..].iter().copied().chain([heard]).collect());
+    s.say(1);
+    s.wait(MIN);
+    assert_eq!(s.lost(0), 0);
+    s.check("seven in a row");
+}
+
+/// A session that the peer has forgotten makes no other one leave: what was heard in it says nothing
+/// of the others. B's first setup X comes after its second, F, and in between A started two that B
+/// never got: with F out of the count, none of the three is below one that B was heard in.
+#[test]
+fn a_forgotten_session_makes_no_other_leave() {
+    let mut s = Sim::new(13);
+    s.link[0].up = false;
+    s.link[1].delay = (HOUR, HOUR);
+    s.setup(1);
+    s.link[1] = FAST;
+    let x = s.active(1);
+    for _ in 0..2 {
+        s.wait(SEC);
+        s.setup(0);
+    }
+    s.wait(10 * SEC);
+    s.setup(1);
+    let f = s.active(1);
+    s.wait(MIN);
+    s.wait(HOUR);
+    let of = |id| s.dev[0].sessions.iter().find(|y| y.id == id).map(|y| (y.leaving, y.forgotten));
+    assert_eq!(s.dev[0].sessions.len(), 4);
+    assert_eq!((of(f), of(x)), (Some((Some(0), true)), Some((None, false))));
+    s.check("X, F and two that never arrived");
+}
+
 /// The setup of a new session arrives in part, and the rest only after the 72 h that parts are kept:
 /// the copy that comes then completes, though its first fragments are the same bytes as before.
 #[test]

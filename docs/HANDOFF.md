@@ -567,7 +567,7 @@ The mobile renderer passes the surface configuration required by the locked vers
     - The setup of every unanswered session goes again, at doubling distances. A setup whose `known` is too low shows that the peer forgot a session: that one leaves, and a new one brings both ends together.
     - (Store) `session_number` per peer device, migration 8 in place; the session state is version `0x03`, and `0x02` is still read.
   - (**For orch: two points differ from the ruling**)
-    - At most **five** sessions are held, not three (`SESSIONS_HELD_MAX`), and a forgotten one goes last. With three, the renewal could delete at once the session that the peer still sends in: an old session, the one in use, and a late setup of the peer are enough. Losses in 181 random runs: 20 with three, 8 with four, 3 with five.
+    - At most **five** sessions are held, not three (`SESSIONS_HELD_MAX`). With three, the renewal could delete at once the session that the peer still sends in: an old session, the one in use, and a late setup of the peer are enough. Losses in 181 random runs: 20 with three, 8 with four, 3 with five.
     - The setup of a **leaving** session goes again too. Nothing else can open what it carried.
   - (Found with it) fragments of a setup that never completed stayed in `seen_envelope` after the 72 h, so a later copy, byte for byte the same, never completed either. They leave it together now.
   - (Open) with `FRAGMENT_OBJECTS_MAX` objects or `HELD_ENVELOPES_MAX` envelopes held, one more is dropped but still counted as seen, so the same envelope from another path is a duplicate. As before; not changed.
