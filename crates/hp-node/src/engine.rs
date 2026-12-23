@@ -30,6 +30,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
 use crate::api::{self, Command, CommandId, ConvId, ConversationItem, ErrorKind, Event, MessageId};
+use crate::late::LateStamps;
 use crate::outbound;
 use crate::power::{contribution, router_level, Clock, PowerState};
 use crate::view::{self, Effect};
@@ -429,6 +430,8 @@ struct Live {
     relay_hint: RelayHints,
     /// Rows whose postage is being minted later.
     stamping: BTreeSet<i64>,
+    /// Their queue, which gives way to bundles that were never sent (`late`).
+    late: Arc<LateStamps>,
     /// Link bindings received this iteration.
     bindings_in: Vec<BindingIn>,
     /// §15.34: links newly bound to a contact device this iteration, for the internet node.
@@ -962,6 +965,7 @@ impl Engine {
             bound_share: Arc::default(),
             relay_hint,
             stamping: BTreeSet::new(),
+            late: Arc::default(),
             bindings_in: Vec::new(),
             contact_bound: Vec::new(),
             deliver_link: None,
@@ -2496,7 +2500,9 @@ impl Engine {
         let sim = self.cfg.sim_cpu;
         for j in jobs {
             let me = self.me.clone();
+            let first = live.late.first_postage(1);
             self.rt.spawn_blocking(move || {
+                let _first = first;
                 let t = std::time::Instant::now();
                 let built = build_request_on(j.kind, j.invite_tag, j.work, j.setup, threads).ok().map(|(req, _)| req);
                 if let (Some(c), Some(req)) = (sim, built.as_ref())
@@ -2511,7 +2517,8 @@ impl Engine {
 
     /// M4 §15.15: own bundles sent without postage whose bound link went down, or that were not
     /// acknowledged within `STAMP_LATER_MS`: their postage is minted off the engine thread, in
-    /// row order, and they are then routed as any own bundle.
+    /// row order, and they are then routed as any own bundle. They give way to bundles that were
+    /// never sent (`LateStamps`).
     fn stamp_later(&mut self, now: u64) {
         let Some(live) = self.live.as_mut() else { return };
         if live.direct_rows.is_empty() {
@@ -2537,8 +2544,9 @@ impl Engine {
         let sim = self.cfg.sim_cpu;
         let threads = sim.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |c| c.mint_threads.max(1));
         let me = self.me.clone();
+        let Some(worker) = live.late.push(jobs, std::time::Instant::now()) else { return };
         self.rt.spawn_blocking(move || {
-            for (row, id) in jobs {
+            for (row, id) in worker {
                 let t = std::time::Instant::now();
                 let Ok(nonce) = hp_crypto::postage_mint_parallel(&id, POSTAGE_BITS_MSG, threads) else { continue };
                 if let Some(c) = sim {
@@ -2630,6 +2638,7 @@ impl Engine {
         let threads = sim.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |c| c.mint_threads.max(1));
         let me = self.me.clone();
         let share = live.bound_share.clone();
+        let mut first = live.late.first_postage(jobs.len());
         self.rt.spawn_blocking(move || {
             let mut rng = hp_link::rng::OsRng;
             // M4c speed-up g+j (the stand-in's plan, 2026-12-12; the owner's acceptance): every
@@ -2681,6 +2690,7 @@ impl Engine {
                     };
                     std::thread::sleep(extra);
                 }
+                first.one_done();
                 if me.send(EngineInput::Built(out)).is_err() {
                     return;
                 }

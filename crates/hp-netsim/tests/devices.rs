@@ -955,7 +955,7 @@ fn three(tag: &str, seed: u64) -> (App, App, App, App) {
 
 /// B joins A through A's single-use link, then at once C through C's: both contacts form. (On a
 /// machine under load in a debug build the second once took over 400 s, and was reported as never
-/// completing; the next test shows why it is slow.)
+/// completing; the next test shows why it was slow.)
 #[test]
 fn a_second_single_use_join_completes() {
     let _h = heavy();
@@ -979,16 +979,15 @@ fn built_to(s: &Store, acc: &[u8; 32]) -> Vec<(i64, bool)> {
     rows.into_iter().map(|(i, b)| (i, *hp_wire::Bundle::decode(&b).expect("a stored bundle").postage_nonce() != [0; 8])).collect()
 }
 
-/// Why a second join is slow. B's identity goes to A as pieces without postage on their bound
+/// Why a second join was slow. B's identity goes to A as pieces without postage on their bound
 /// link (M4 §15.15, decision 2). Nobody acknowledges a piece, so 20 s later B mints the postage of
-/// all of them, although A has them all. That runs beside the minting of whatever B sends next, on
-/// the same cores: a contact request to C started then shares them until the 65 or so late stamps
-/// are done, on a slow phone for longer than the request alone takes.
+/// all of them, although A has them all. That ran beside the minting of whatever B sent next, on
+/// the same cores: a contact request to C started then shared them until the 65 or so late stamps
+/// were done (second contact after 15 to 17 s).
 ///
-/// Wanted (proposed on issue #1): nothing already sent once is stamped while a bundle that has not
-/// gone at all still waits for its postage.
+/// Now nothing already sent once is stamped while a bundle that has not gone at all still waits for
+/// its postage (`hp-node`'s `late`; for at most 60 s).
 #[test]
-#[ignore = "known gap: late stamps are minted beside a new request's postage (M4 §15.15, decision 2; proposal on issue #1)"]
 fn late_stamps_do_not_slow_the_next_contact_request() {
     let _h = heavy();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1003,9 +1002,10 @@ fn late_stamps_do_not_slow_the_next_contact_request() {
     let sent: Vec<i64> = b.until_store(60, |s| Some(built_to(s, &a_id).into_iter().filter(|(_, p)| !p).map(|(i, _)| i).collect::<Vec<_>>()).filter(|v| !v.is_empty())).expect("B's identity went without postage");
     c.tx.send(Command::CreateInvite { reusable: false });
     let link = c.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
-    let stamped = |s: &Store| built_to(s, &a_id).iter().filter(|(i, p)| *p && sent.contains(i)).count();
     // the late stamps have begun: B opens C's link
-    assert!(b.until_store(60, |s| (stamped(s) > 0).then_some(())).is_some(), "B stamps the pieces it already sent");
+    assert!(b.until_store(60, |s| built_to(s, &a_id).iter().any(|(i, p)| *p && sent.contains(i)).then_some(())).is_some(), "B stamps the pieces it already sent");
+    // stamped since, whether its row is still there or gone (A's answer to the routed copy)
+    let stamped = |s: &Store| sent.len() - built_to(s, &a_id).iter().filter(|(i, p)| !*p && sent.contains(i)).count();
     let (before, last): (usize, i64) = b.peek(|s| (stamped(s), s.conn().query_row("SELECT MAX(out_id) FROM outbox", [], |r| r.get(0)).unwrap()));
     let t = Instant::now();
     b.tx.send(Command::OpenInvite { link });
@@ -1024,8 +1024,10 @@ fn late_stamps_do_not_slow_the_next_contact_request() {
     );
     drop((r, a, c));
     assert!(queued < sent.len(), "inconclusive: every late stamp was done before the request was queued");
-    // one may be under way when the request is queued
-    assert!(built <= queued + 1, "{} late stamps of pieces A already has were minted while the request to C waited for its postage", built - queued);
+    // at most two that began before: one minted but not in the store yet when the request was seen
+    // queued, and one begun between the request's own proof and its fragments' (without the wait: 21
+    // and 41 here)
+    assert!(built <= queued + 2, "{} late stamps of pieces A already has were minted while the request to C waited for its postage", built - queued);
 }
 
 /// Why a contact can take minutes on a slow or busy device. M4 §15.16, the stall fix: a bundle that
