@@ -3,7 +3,7 @@
 
 use hp_crypto::labels::{ROUTE_LINK_SALT, ROUTE_SALT};
 use hp_crypto::{derive_key, keyed_hash, SecretBytes};
-use hp_wire::consts::{BLOOM_HASHES, FILTER_HASHES};
+use hp_wire::consts::{BLOOM_FILL_PERMILLE, BLOOM_FILL_SIGMAS, BLOOM_HASHES, FILTER_HASHES};
 use hp_wire::route::{Bloom, PositionSet};
 
 /// `salt_key(period) = DERIVE(ROUTE_SALT, u64_be(period), 32)`.
@@ -208,6 +208,18 @@ pub fn bloom_build<'a>(salt: &SecretBytes<32>, items: impl ExactSizeIterator<Ite
         }
     }
     Bloom { n: n as u16, bits }
+}
+
+/// Whether `b` has no more bits set than a filter made of its `n` items has: 7 for each, and in a
+/// larger one the average and `BLOOM_FILL_SIGMAS` standard deviations. The variance of the number set
+/// is at most 0.0775 of the size.
+pub fn bloom_honest(b: &Bloom) -> bool {
+    let m = b.bits.len() as u64 * 8;
+    let set: u64 = b.bits.iter().map(|x| u64::from(x.count_ones())).sum();
+    let sigmas = u64::from(BLOOM_FILL_SIGMAS);
+    let spread = (sigmas * sigmas * m * 775 / 10_000).isqrt() + 1;
+    let most = (m * u64::from(BLOOM_FILL_PERMILLE)).div_ceil(1000) + spread;
+    set <= most.min(u64::from(b.n) * u64::from(BLOOM_HASHES))
 }
 
 pub fn bloom_test(salt: &SecretBytes<32>, b: &Bloom, item: &[u8]) -> bool {

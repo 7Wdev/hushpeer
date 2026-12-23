@@ -44,6 +44,8 @@ impl Default for AnchorQuotas {
 pub enum From {
     Own,
     Link(u64),
+    /// An anchor's hold whose sender has no link now: the sender's key (`Input::SetLinkClient`).
+    Gone(u64),
     Internet,
 }
 
@@ -105,6 +107,9 @@ pub struct Held {
     /// M4: an own bundle not yet sent on any link (since it was handed to the router). No peer
     /// can hold it, so a summary Bloom hit for it is a false positive.
     pub unsent: bool,
+    /// M5a: an own bundle that hasn't gone out on any link in this run, and of which nothing was
+    /// written about a stranger that had it before. No `AckRequest` names it (M2 §4.4).
+    pub not_out: bool,
     /// M5a: an own bundle whose last copies went over by L or F. From then on nothing tells it
     /// from a relayed one (`acts_own`): it is decided, queued, listed and evicted as one, though it
     /// stays charged to the own store.
@@ -123,6 +128,12 @@ impl Held {
     }
     pub fn commit(&self) -> [u8; 8] {
         self.bundle.tags()[4]
+    }
+    /// Whether an `AckRequest` may name this bundle at `now_ms` (M2 §4.4): not before it could have
+    /// left this device, or a peer would hear of it before its mix delay is over, and of an own one
+    /// before anybody has it.
+    pub fn askable(&self, now_ms: u64) -> bool {
+        !self.not_out && now_ms >= self.eligible_at_ms
     }
     /// Whether this is an own bundle that has not been handed over whole yet (M5a: after that its
     /// author treats it as any relay would).

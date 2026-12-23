@@ -35,7 +35,7 @@ Items marked ⚑ are choices made here where those documents are silent; each ne
 | Q8 | Store quotas in the A1 runs | Production quotas (200 MB relay, 100 MB per mailbox owner). The A1 traffic never fills them; checks 3, 4 and 7 use small quotas set under the `sim` feature. |
 | Q9 | Token-bucket limit on S links: 64 burst, then 2 bundles per second | Applies in the sim as specified. If it limits A1's spray, that will be reported, not tuned. |
 | Q10 | Summary-vector contents | The `bundle_id`s of the newest 2 000 held bundles of kinds msg, ack and control (symbol bundles excluded), 10 bits each. |
-| Q11 | Ack-offer and ack-request caps | `ACK_OFFER_MAX` 400 commits (0.5 KB at 10 bits); `ACK_REQUESTS_MAX` 64 per contact, each charged one token. |
+| Q11 | Ack-offer and ack-request caps | `ACK_OFFER_MAX` 400 commits (0.5 KB at 10 bits); `ACK_REQUESTS_MAX` 64 per message, each charged one token; how many in an hour: §4.4 (M5a). |
 | Q12 | Eviction rank | §10.2: symbol bundles rank `7 − priority` (0–7), every other kind `15 − priority` (8–15); then postage bits, remaining-lifetime hour, arrival order. |
 
 ---
@@ -200,13 +200,25 @@ positions(tag, p)  = [ u16_be(h[2i .. 2i+2]) & 0x7FFF  for i in 0..4 ]     (15-b
 Both sides, symmetric. All of it is counted against the link's byte budget.
 
 1. Each side sends `AckOffer`: a Bloom filter (§3.6) of up to `ACK_OFFER_MAX` commits from its ack table, newest first (by entry creation time, then commit).
-2. Each side tests the commits of the bundles it holds (slot 4 of each) against the peer's offer. It sends `AckRequest` with the matches, at most `ACK_REQUESTS_MAX` per contact, oldest held bundle first. Each request costs one token of the link's bucket (§10.4); without a token it is not sent.
+2. Each side tests the commits of the bundles it holds (slot 4 of each) against the peer's offer. It sends `AckRequest` with the matches, at most `ACK_REQUESTS_MAX` for one offer, within the limits below. Each request costs one token of the link's bucket (§10.4); without a token it is not sent.
 3. Each side answers an `AckRequest` with `AckReply`: the secrets for the requested commits that it holds, in request order. Commits it has no secret for are omitted.
 4. The asker hashes each secret, purges the matching bundles, and creates entries by rule (b) or (c). A secret that matches nothing it holds is dropped; nothing unverified is stored.
 
 5. *(E1)* After the peer's `AckOffer`, each side also sends `AckPush`: up to `ACK_PUSH_MAX` (64) secrets from its main and gossip tables whose commits are not in the peer's offer, main table first, each newest first. A received pushed secret that matches a held bundle (or an own secret) is verified as in step 4 (rules b, c). Otherwise it goes to the **gossip table** (§16).
 
 The exchange repeats on a standing link when the ack table gained entries (§6.6).
+
+**What an `AckRequest` must not tell (M5a, 2026-12-23; orch's rulings, issue #1, 7987812276 and 7988123579).** Each commit in it tells the peer of a bundle that this device holds. Before, an offer of 8 bytes with every bit set was answered with the commits of the 64 oldest, an own bundle that had never left the device among them. So:
+
+1. **An own bundle that has not gone out is not asked for.** No ack for it can exist. After a restart that is one of which `relay.db` has no hand-over, until it goes out again.
+2. **A bundle in its mix delay is not asked for** until the delay is over.
+3. **An offer with more bits set than an honest one counts as empty:** 7 for each of its `n` items, and in a larger one the average (50.4 % of its size) and 6 standard deviations. An honest offer never comes there. Its peer gets the pushes that an empty offer gets.
+4. **A limited number,** beyond the commits that the peer knows: those of bundles that it gave to this device, or got from it since its last summary, or that this anchor holds and its client has had.
+   - for one link `ACK_REQUESTS_LINK`, for all links together that are not bound (M4 §15.15) `ACK_REQUESTS_STRANGERS`: so many at once, refilled evenly over an hour;
+   - which ones are named is drawn at random among those that match, and the message is sorted. The oldest first would be the same list each time, and so a mark of the device.
+   - Before, a link had 64 in its whole life: on one that lasted, the sender heard of no delivery after that.
+
+What a stranger learns with an offer a second, of 1 000 bundles held, an author's own as well as a relay's: about 120 in the first hour and 50 in each one after; when it comes back as somebody new each minute, about 220 and 90. An honest device asks for at most 14 on a link in an hour in A1, and 31 on all links. An ack that is not asked for comes with the peer's pushes (point 5).
 
 ---
 
@@ -645,7 +657,9 @@ hp-sim scale     [--devices 2000]
 | `GATEWAY_IDS_MAX` | 64 | §7.2, F1 |
 | `ACK_TABLE_MAX` | 50 000 | §4.3 (ALGORITHMS §6) |
 | `ACK_OFFER_MAX` | 400 | §4.4 |
-| `ACK_REQUESTS_MAX` | 64 per contact | §4.4 |
+| `ACK_REQUESTS_MAX` | 64 per message | §4.4 |
+| `ACK_REQUESTS_LINK` | 64 at once and in an hour, for one link | §4.4 (M5a) |
+| `ACK_REQUESTS_STRANGERS` | 128 at once and in an hour, for all links that are not bound | §4.4 (M5a) |
 | `SUMMARY_MAX` | 2 000 | §3.6, Q10 |
 | `SUMMARY_RELEASED_S` | 6 h | §3.6, G1 |
 | `BLOOM_BITS_PER_ITEM` / `BLOOM_HASHES` | 10 / 7 | §3.6 |
