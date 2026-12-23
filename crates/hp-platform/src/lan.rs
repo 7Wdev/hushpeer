@@ -33,7 +33,7 @@ impl Multicast for NoMulticastLock {
 }
 
 /// Interface names never used for LAN discovery (K2's second filter).
-pub const DENY_PREFIXES: &[&str] = &["vEthernet", "ZeroTier", "zt", "tun", "tap", "wg", "utun", "docker", "br-", "veth", "virbr"];
+pub const DENY_PREFIXES: &[&str] = &["vEthernet", "VMware", "VirtualBox", "ZeroTier", "zt", "tun", "tap", "wg", "utun", "docker", "br-", "veth", "virbr"];
 
 /// The default selection of M3 spec §3.2 (K2): up, not loopback, multicast-capable, and either
 /// carrying the default route or holding an RFC 1918 IPv4, an IPv6 ULA or an IPv6 link-local
@@ -125,6 +125,8 @@ mod tests {
             ("Ethernet 2".to_string(), v4("fe80::1"), false),
             ("ZeroTier One [fada62b015f76df1]".to_string(), v4("192.168.191.44"), true),
             ("vEthernet (WSL (Hyper-V firewall))".to_string(), v4("172.28.144.1"), true),
+            ("VMware Network Adapter VMnet8".to_string(), v4("192.168.77.1"), true),
+            ("VirtualBox Host-Only Network".to_string(), v4("192.168.56.1"), true),
             ("Loopback".to_string(), v4("127.0.0.1"), true),
             ("wlan0".to_string(), v4("100.70.1.2"), true),
             ("rmnet0".to_string(), v4("100.71.2.3"), false),

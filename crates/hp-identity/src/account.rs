@@ -40,7 +40,12 @@ pub(crate) fn copy32(k: &SecretBytes<32>) -> SecretBytes<32> {
     SecretBytes::from_array(*k.expose_secret())
 }
 fn dik_hash(dik_pub: &[u8]) -> [u8; 16] {
-    let h = hash(dik_pub);
+    hash16(dik_pub)
+}
+
+/// The first 16 bytes of `BLAKE3(b)`.
+fn hash16(b: &[u8]) -> [u8; 16] {
+    let h = hash(b);
     let mut o = [0u8; 16];
     o.copy_from_slice(&h[..16]);
     o
@@ -232,7 +237,7 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
 
 /// Verifies and accepts a received (or own) manifest (M1a §5.2, §5.3).
 pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 32]>, now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
-    accept_manifest_in(store, bytes, expected, None, now_ms)
+    accept_manifest_in(store, bytes, expected, None, now_ms, |_| Ok(()))
 }
 
 /// E at a link's commit point (M5a §2.5 step 5): accepts the new own manifest, which adds
@@ -241,12 +246,27 @@ pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 3
 /// rows then, so E adds no mark for N on them; a row stored or replaced here since the export is
 /// marked). Refused if the manifest is not the own account's or does not list N.
 pub fn accept_linked_manifest(store: &mut Store, bytes: &[u8], linked: &[u8; DEVICE_ID_LEN], sent: &[StateItem], now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
+    accept_linked_manifest_with(store, bytes, linked, sent, now_ms, |_| Ok(()))
+}
+
+/// [`accept_linked_manifest`], with `also` in the same transaction: what else E's commit point
+/// writes (the publish mark, N's prekey record and label), so a stop never leaves one without the
+/// other. `also` runs only when the manifest is stored ([`ManifestDecision::Store`]); its error
+/// undoes everything.
+pub fn accept_linked_manifest_with(
+    store: &mut Store,
+    bytes: &[u8],
+    linked: &[u8; DEVICE_ID_LEN],
+    sent: &[StateItem],
+    now_ms: u64,
+    also: impl FnOnce(&Transaction<'_>) -> Result<()>,
+) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
     let own: Vec<u8> = store.conn().query_row("SELECT account_id FROM account WHERE id = 1", [], |r| r.get(0))?;
     let own: [u8; 32] = arr(&own, "account_id")?;
     if !verify_manifest(bytes, Some(&own))?.devices.iter().any(|d| d.device_id == *linked) {
         return Err(IdentityError::InvalidInput("the manifest does not list the linked device"));
     }
-    accept_manifest_in(store, bytes, Some(&own), Some((linked, sent)), now_ms)
+    accept_manifest_in(store, bytes, Some(&own), Some((linked, sent)), now_ms, also)
 }
 
 fn accept_manifest_in(
@@ -255,6 +275,7 @@ fn accept_manifest_in(
     expected: Option<&[u8; 32]>,
     linked: Option<(&[u8; DEVICE_ID_LEN], &[StateItem])>,
     now_ms: u64,
+    also: impl FnOnce(&Transaction<'_>) -> Result<()>,
 ) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
     let m = verify_manifest(bytes, expected)?;
     let stored = load_manifest(store, &m.account_id)?;
@@ -295,6 +316,7 @@ fn accept_manifest_in(
                         }
                     }
                 }
+                also(tx)?;
                 // prekey records that waited for a manifest listing their device (M1a §5.4)
                 check_waiting_prekeys(tx, sealer, &m, now_ms)
             })?;
@@ -465,6 +487,20 @@ pub fn unpublished_manifest(store: &mut Store, account: &Account) -> Result<Opti
     }
     txn(store, |tx, _| Ok(tx.execute("DELETE FROM manifest_publish_pending WHERE id = 1 AND version = ?1", [mark])?))?;
     Ok(None)
+}
+
+/// Whether this device was linked and its session set-ups (M5a §2.5 step 6) are not written yet.
+pub fn link_setup_pending(store: &Store) -> Result<bool> {
+    Ok(store.conn().query_row("SELECT count(*) FROM link_setup_pending", [], |r| r.get::<_, i64>(0))? > 0)
+}
+
+/// Clears the `link_setup_pending` mark, in the transaction that writes the set-ups' outbox rows.
+/// `written` false: nothing.
+pub fn clear_link_setup(tx: &Transaction<'_>, written: bool) -> core::result::Result<(), hp_store::sql::Error> {
+    if written {
+        tx.execute("DELETE FROM link_setup_pending", [])?;
+    }
+    Ok(())
 }
 
 /// Clears the `manifest_publish_pending` mark of exactly the manifest `version` that was sent, in
@@ -1293,7 +1329,8 @@ pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes
 
 fn drop_contact(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
     txn(store, |tx, _| {
-        tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
+        drop_contact_sessions(tx, account_id)?;
+        drop_finished_join(tx, account_id)?;
         tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
         drop_waiting_prekeys(tx, &account_id[..])?;
         tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
@@ -1650,10 +1687,83 @@ pub(crate) fn drop_forwards(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Resu
         "DELETE FROM forward_watch WHERE account_id = ?1",
         "DELETE FROM forward_offer WHERE account_id = ?1",
         "DELETE FROM forward_out WHERE conv_account = ?1",
+        "DELETE FROM identity_due WHERE to_account = ?1",
         "DELETE FROM link_contact_device WHERE account_id = ?1",
     ] {
         tx.execute(t, [&account_id[..]])?;
     }
+    // §4.1: receipts kept for messages that are not here yet (a conversation's id is the first
+    // 16 bytes of its account's hash)
+    tx.execute("DELETE FROM pending_receipt WHERE conv_id = ?1", [&hash(account_id)[..16]])?;
+    Ok(())
+}
+
+/// The finished join (`joining` state 4) by an invite of an account that is removed or blocked
+/// goes with it, in the same transaction: the row keeps the inviter's bundle, which names a device
+/// this device would still take setups from, and the sealed link. A join under way (a new invite
+/// opened meanwhile) stays at a removal; a block ends it ([`end_join`]).
+pub(crate) fn drop_finished_join(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    tx.execute("DELETE FROM joining WHERE inviter_account = ?1 AND state = 4", [&account_id[..]])?;
+    Ok(())
+}
+
+/// What a join under way with an account has on its way out, for the driver to drop with it
+/// ([`block`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JoinOut {
+    /// The invite's tag, to which the request's fragments and the first messages go; `None` before
+    /// the request.
+    pub tag: Option<[u8; 8]>,
+    /// The bundles built of its outbox rows.
+    pub bundles: Vec<[u8; 16]>,
+}
+
+/// The outbox rows of a join under way with account `?1`: its request's fragments (kind 2, to the
+/// invite's tag; they name no account) and everything addressed to the inviter.
+const JOIN_ROWS: &str = "(to_account = ?1 OR (kind = 2 AND tag0 = (SELECT tag FROM contact_route WHERE account_id = ?1)))";
+
+/// Every join under way (states 1 to 3), by its inviter, with what it has on its way out. Read
+/// before a step that may block an inviter: the block deletes the rows.
+pub fn joins_under_way(conn: &Connection) -> Result<Vec<([u8; 32], JoinOut)>> {
+    let mut st = conn.prepare("SELECT j.inviter_account, r.tag FROM joining j LEFT JOIN contact_route r ON r.account_id = j.inviter_account WHERE j.state < 4")?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<core::result::Result<Vec<(Vec<u8>, Option<Vec<u8>>)>, _>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (acc, tag) in rows {
+        let acc = arr(&acc, "inviter_account")?;
+        let tag = tag.map(|t| arr(&t, "tag")).transpose()?;
+        let mut st = conn.prepare(&format!("SELECT bundle_id FROM outbox WHERE bundle_id IS NOT NULL AND {JOIN_ROWS}"))?;
+        let ids = st.query_map([&acc[..]], |r| r.get(0))?.collect::<core::result::Result<Vec<Vec<u8>>, _>>()?;
+        let bundles = ids.iter().map(|b| arr(b, "bundle_id")).collect::<Result<_>>()?;
+        out.push((acc, JoinOut { tag, bundles }));
+    }
+    Ok(out)
+}
+
+/// A block ends a join under way by an invite of the account (orch's ruling, 2026-12-23), in the
+/// block's own transaction: its row, the outbox rows of its request and to the inviter, the first
+/// messages waiting (M4 §15.21) and the route to the invite's tag. Joining later takes a new invite.
+pub(crate) fn end_join(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    if tx.execute("DELETE FROM joining WHERE inviter_account = ?1 AND state < 4", [&account_id[..]])? == 0 {
+        return Ok(());
+    }
+    tx.execute(&format!("DELETE FROM outbox WHERE {JOIN_ROWS}"), [&account_id[..]])?;
+    tx.execute("DELETE FROM join_queue WHERE inviter_account = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM contact_route WHERE account_id = ?1", [&account_id[..]])?;
+    Ok(())
+}
+
+/// The `setup_id` (M1b §3.6) of the session that the request of a join under way with
+/// `account_id` made: the inviter answers in it, so a contact's removal leaves it.
+pub fn join_setup_id(conn: &Connection, account_id: &[u8; 32]) -> Result<Option<[u8; 16]>> {
+    let setup: Option<Vec<u8>> =
+        conn.query_row("SELECT setup FROM joining WHERE inviter_account = ?1 AND state IN (2, 3) AND setup IS NOT NULL", [&account_id[..]], |r| r.get(0)).optional()?;
+    Ok(setup.map(|s| hash16(&s)))
+}
+
+/// Deletes the sessions with a removed contact, but not that of a join under way.
+pub(crate) fn drop_contact_sessions(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    let keep = join_setup_id(tx, account_id)?;
+    tx.execute("DELETE FROM session WHERE peer_account_id = ?1 AND setup_id IS NOT ?2", params![&account_id[..], keep.as_ref().map(|k| &k[..])])?;
     Ok(())
 }
 
@@ -1676,6 +1786,8 @@ pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8
     // a blocked account is no mailbox: its slot is freed and it is never asked again (§5.2)
     tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
     drop_forwards(tx, account_id)?;
+    drop_finished_join(tx, account_id)?;
+    end_join(tx, account_id)?;
     tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
     Ok(())
 }
@@ -1866,6 +1978,36 @@ pub fn apply_mailbox_plan(store: &mut Store, plan: &crate::mailbox::SlotPlan, no
         Ok(())
     })?;
     Ok(asks)
+}
+
+/// One of this account's own mailboxes (`mailbox_own`, M5a §5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnMailbox {
+    pub slot: u8,
+    /// The contact account that is (or is asked to be) the mailbox.
+    pub account_id: [u8; 32],
+    /// Accepted (state 2); `false` while it is only asked (state 1).
+    pub active: bool,
+    /// The row's `asked_ms`: when it was asked, or asked again with a new key (rotation,
+    /// revocation, restore). *For 6d:* the `accept` that makes a row active sets it to the time
+    /// of the accept.
+    pub since_ms: u64,
+}
+
+/// This account's mailboxes now, asked and active, in slot order; a blocked account's row is
+/// never listed (its row is deleted by the block). A read, for the backup posting (6e) and the
+/// sender's choice of mailbox tags (6d).
+pub fn current_mailboxes(store: &Store) -> Result<Vec<OwnMailbox>> {
+    let rows: Vec<(u8, Vec<u8>, u8, i64)> = {
+        let mut st = store.conn().prepare(
+            "SELECT slot, account_id, state, asked_ms FROM mailbox_own WHERE state IN (1, 2) AND account_id NOT IN (SELECT account_id FROM blocklist) ORDER BY slot",
+        )?;
+        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    rows.into_iter()
+        .map(|(slot, acc, state, since)| Ok(OwnMailbox { slot, account_id: arr(&acc, "account_id")?, active: state == 2, since_ms: u64::try_from(since).unwrap_or(0) }))
+        .collect()
 }
 
 /// The asked (1) and active (2) mailboxes, in slot order, of accounts not blocked.
@@ -2451,6 +2593,24 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
     })?;
     store.checkpoint(now_ms)?;
     Ok(RestoredV2 { manifest, old_aks_version: v, old_listen_until_epoch: old_until, aks: new.set, contacts: order, mailbox_asks, left_out: backup.left_out })
+}
+
+/// M5a §6.3 step 1, the first version 2 blob that opened: the restore starts from it at once.
+/// A thin wrapper of [`restore_v2`] (a fresh store only), so that 6e's restore calls one name for
+/// the start and [`replace_restore_v2`] for a later, newer blob.
+pub fn begin_restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, backup: &hp_wire::backup::AccountBackupV2, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<RestoredV2> {
+    restore_v2(store, account, keys, backup, now_ms, rng)
+}
+
+/// M5a §6.1, §6.3 step 1: a blob found later with a greater `(seq, seq_device)` replaces the one
+/// the restore started from, whole, not entry by entry (removals and unblocks in it win too); the
+/// user's own changes since the restore stay on top.
+///
+/// **Not built yet (6e):** returns [`IdentityError::NotYet`] and changes nothing. The caller
+/// keeps the restore it began; `backup::V2Restore` already decides which blob wins.
+pub fn replace_restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, backup: &hp_wire::backup::AccountBackupV2, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<RestoredV2> {
+    let _ = (store, account, keys, backup, now_ms, rng);
+    Err(IdentityError::NotYet("replace_restore_v2 (M5a 6e)"))
 }
 
 /// Same-name check of M1a §9.3: the contact (or own account) whose name or nickname has the same

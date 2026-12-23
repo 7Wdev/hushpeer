@@ -266,7 +266,12 @@ A device keeps at most `SESSIONS_PER_PEER_DEVICE` (2 ⚑) sessions per peer devi
 Rules:
 
 1. **Sending** uses the peer's **active** session: the one in which a message was most recently decrypted, or, if none has received yet, the one most recently created.
-2. **Receiving** in a session makes it active. The other one becomes retired after `SESSION_RETIRE_AFTER` (7 d ⚑) without a message in it, and is deleted after `SKIPPED_KEY_LIFETIME` (30 d).
+2. **Receiving** in a session makes it active. The other one becomes retired after `SESSION_RETIRE_AFTER` (7 d ⚑) without a message in it, and is deleted after `SKIPPED_KEY_LIFETIME` (30 d). *(Built 2026-12-23; orch, issue #1, 7972740741.)*
+   - **Which session.** Days count on a session from the moment its peer device sends a newer message in another one, and stop when a message comes in it. The session this device sends in is never retired or deleted, whatever was counted on it, so neither is the only one.
+   - **Days are counted**, at most one a day, as in M5a §4.5 (B7), not read from a stored date: at the first tick a day after the one that last counted; a clock read earlier than that tick moves it back and counts nothing. So a clock that jumps ahead counts one day, and a device that was off counts one when it starts. The first day counted may be a part of one, so a session is retired on the 8th and deleted on the 31st. The count is in the session's row (`quiet_days`) and the last counting tick in `session_day` (M5a §7.7), so both hold over a restart.
+   - **A retired session still receives.** A message that opens in it within the 30 days makes it established again and ends its count; rules 1 and 4 then choose which one sends.
+   - **Deletion** removes the session's row, which holds its whole ratchet state with every skipped key (§5.10), in the transaction of the tick that ends it. A stop before that commit keeps all of it, and the next tick deletes it.
+   - **A session with a lower id than the one in use is retired, not deleted.** It is one this device started and never heard an answer in. The peer may have heard both and then sends in the lower one for good (rule 4); without it, every later message from that peer would be lost. It leaves when the peer uses it, as the third session (rule 3), or with the device.
 3. **A third session** for the same peer device deletes the oldest retired one.
 4. **Simultaneous start**: both devices hold two sessions, and every message stays decryptable in either. **Convergence (C5):** once a device has decrypted at least one message in each of two sessions with the same peer device, it sends only in the one with the lower `session_id` (byte-string order), whatever rule 1 says. The other one retires by rule 2. Both devices reach that condition, so they converge.
 5. **Resend**: while a session is initiated, Alice re-sends the same setup fragments with an outgoing message when at least `SETUP_RESEND` (10 min ⚑) has passed since the last time, until her first decryption in that session.
@@ -582,7 +587,7 @@ Inputs: the device message `dm` (§7.1) and `n` (§7.3).
 - Classical skipped keys are stored as `(session_id, chain = 1, epoch = u64 of hk[0..8], n)`. Post-quantum ones as `(session_id, chain = 2, epoch, n)` (M1a `skipped_key`). Both are sealed, each with `expires_ms = stored + SKIPPED_KEY_LIFETIME` (30 d, HLD §6.2).
 - **Per call**: at most `MAX_SKIP` (2000) per skip call, per chain (HLD §17).
 - **Per session**: at most `SKIPPED_PER_SESSION_MAX` (4000 ⚑) in total; when a skip would exceed it, the oldest stored keys of that session are deleted first.
-- **Expiry**: keys past `expires_ms` are deleted by `session_tick(now_ms)`. Unsealed post-quantum receive chains (R3) whose `last_used_ms` is older than 30 d are deleted. A session keeps at most `PQ_UNSEALED_CHAINS_MAX` (8 ⚑) unsealed receive chains, oldest deleted first.
+- **Expiry**: keys past `expires_ms` are deleted by `session_tick(now_ms)`. Unsealed post-quantum receive chains (R3) whose `last_used_ms` is older than 30 d are deleted. *(Build correction, 2026-12-23: the build also deleted the chain of the epoch to come, which no message had used yet, and a chat without a message for 30 days was then dead in that direction.)* A session keeps at most `PQ_UNSEALED_CHAINS_MAX` (8 ⚑) unsealed receive chains, oldest deleted first.
 - **Precisely** *(Q-R2, Q-R3)*:
   - every time limit of this spec (skipped keys and unsealed chains, 30 d; `seen_envelope`, 30 d, §6.3; held envelopes, fragments and held chunks, 72 h, §6.4–§6.6) is applied by `session_tick` and only there, with no lazy check anywhere else. An entry is deleted when `now_ms − stored_ms > limit`;
   - a receive chain is **unsealed** when its epoch is `< receiving_epoch` and its `recv` is still set. Its `last_used_ms` starts at the chain's creation;
@@ -722,10 +727,11 @@ Every ratchet envelope has this layout; neither the content length nor the state
    - send each chunk once as a content-chunk envelope (§6.6);
    - each recipient gets a Pointer device message.
 
-   An extra device costs one 408 B envelope (HLD §6.3).
+   The devices of the peer account share one `CK` and its chunks. **Each own other device gets a `CK` and chunks of its own** (orch's ruling, issue #1, 7975901764): its chunks go under its own tag, and a chunk shows its `content_id`, so the same chunk under two tags would show a carrier that they belong together (M5a §4.1).
+
+   An extra device of the peer costs one 408 B envelope (HLD §6.3); an own one also its chunks.
 3. **Order of operations** (fixed for the transcript):
-   - draw `CK` if needed;
-   - chunk envelopes in index order;
+   - if chunks are needed, for each `CK` in the order of the first recipient that reads it: draw `CK`, then its chunk envelopes in index order;
    - then one ratchet message per recipient, recipients ordered by `(account_id, device_id)` ascending.
 4. A receiver of a Pointer collects the chunks, opens each, concatenates, cuts to `content_len`, and checks `content_hash`. A mismatch drops the message.
 
@@ -798,7 +804,7 @@ Overhead is `13 + 8 × parent_count` bytes.
 | `0x11` | Prekey record | 4 619 B | M1a §5.4 |
 | `0x12` | Address key set | 278 B (M1a §8.4) | M1a §8.4 |
 | `0x13` | Stale version | `version u64` | M1a §0.4 (C5): rebuild with `max + 1`. **Sent** (C8) by a device that receives a manifest for an account with a lower version than the one it stores: it answers the sending device with the stored version, at most once per day per sending device. |
-| `0x14` | Link binding | `kind u8 (0 offer, 1 answer) ‖ value 16` | M4 spec §15.15 (added by the M4 latency pass, provisional for orch): a control type, never shown; another kind or length is rejected |
+| `0x14` | Link binding | `kind u8 (0 from the end that dialed the link, 1 from the end that accepted it) ‖ value 16` | M4 spec §15.15 (added by the M4 latency pass, provisional for orch): a control type, never shown; another kind or length is rejected |
 
 - Forwarding is a new Text (or media) message.
 - Typing indicators are never content; they go on live flows only (M3).
@@ -869,7 +875,7 @@ Overhead is `13 + 8 × parent_count` bytes.
   - drop `hint_cur`, `hint_next` and their indexes;
   - add `setup_id BLOB NOT NULL UNIQUE`, `status INTEGER NOT NULL`, `last_recv_ms INTEGER NOT NULL DEFAULT 0`.
 - `outbox`: replace `bundle_id` / `bytes CHECK 480` with:
-  - `out_id INTEGER PRIMARY KEY`;
+  - `out_id INTEGER PRIMARY KEY` (with `AUTOINCREMENT` since main migration 8, M5a §7.7: a number is never given twice);
   - `envelope BLOB NOT NULL CHECK (length(envelope) = 408)`;
   - `to_account BLOB`, `to_device BLOB`;
   - `created_ms INTEGER NOT NULL`.
@@ -980,7 +986,7 @@ script <name> seed <u64>
   4. `pq_epoch_<e>` (if `ReceivePieces` produced a key);
   5. `RECV`;
   6. `MSG` (if the device message carried content). *(D2: confirmed; this order holds for every delivery, including held envelopes retried after a setup and the receiver's side of a setup.)*
-- **Pointer** (sender): `ck` comes before the chunk envelopes' `EMIT`s.
+- **Pointer** (sender): each `ck` comes before its own chunk envelopes' `EMIT`s.
 
 ### 13.6 Acceptance (HLD §16 row M1)
 
@@ -1027,6 +1033,7 @@ The agreed Rust/Python transcripts (§13) are the main vectors.
 
 - **Exchange test**: 10 000 messages, 5 seeds.
 - **Simultaneous start (C5)**: both devices start a session at once and keep replying; both converge on the lower `session_id` and every message is decrypted once.
+- **Retiring (§3.7 rule 2)**, `tests/retire.rs`, on a real store: after a simultaneous start the unused session is retired and then deleted on both devices, with a restart every day, and a late message in it opens and makes it active again; the only session stays; a clock that jumps a year ahead counts one day; a stop before or in the deleting commit keeps the whole session; the lower session stays while the peer may choose it.
 - **Forward secrecy and post-compromise security**, stated as windows:
   - classical: one round trip after the compromise; two if the compromise is before the responder's first reply *(D6)*. Bob's first sending chain starts from his signed prekey, so a state stolen before Bob's first reply still opens that chain. The test asserts `(2, 1)` (messages to Bob, round trips) from any later point and at most `(3, 2)` at setup;
   - post-quantum: after the Braid completes one epoch, which is at least 2 + 36 + 30 + 4 piece-messages across both directions at one piece per message, fewer with more pieces. The test reports the measured messages and round trips for both ratchets.

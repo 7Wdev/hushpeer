@@ -2695,17 +2695,23 @@ fn maybe_animate_entrance(
     .into_any_element()
 }
 
+/// A photo's or video's file name as its title: without the extension, its underscores as
+/// spaces. So are the hyphens of a name without spaces ("beach-day"), but not one in a date or a
+/// range: "2024-05-12" as three numbers would run backwards in a right-to-left title.
 pub(crate) fn clean_media_title(raw_name: &str) -> String {
-    let base = raw_name
-        .rsplit_once('.')
-        .map_or(raw_name, |(stem, _)| stem);
-    let cleaned = base.replace(['_', '-'], " ");
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        raw_name.to_string()
-    } else {
-        trimmed.to_string()
+    let is_extension = |e: &str| {
+        (2..=5).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric()) && e.bytes().any(|b| b.is_ascii_alphabetic())
+    };
+    let base = raw_name.rsplit_once('.').filter(|(_, e)| is_extension(e)).map_or(raw_name, |(stem, _)| stem);
+    let one_word = !base.trim().contains(char::is_whitespace);
+    let mut title = String::with_capacity(base.len());
+    let mut rest = base.chars().peekable();
+    while let Some(c) = rest.next() {
+        let in_number = title.ends_with(char::is_numeric) && rest.peek().is_some_and(|c| c.is_numeric());
+        title.push(if c == '_' || (c == '-' && one_word && !in_number) { ' ' } else { c });
     }
+    let title = title.trim();
+    if title.is_empty() { raw_name.to_string() } else { title.to_string() }
 }
 
 /// Exact vertical `(top_y, bot_y)` interior bounds at horizontal offset `lx` inside
@@ -4758,5 +4764,28 @@ fn format_day_pill(ts_sec: u32) -> SharedString {
     } else {
         let days_ago = today_bucket - bucket;
         format!("{days_ago}d ago").into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_media_title;
+
+    #[test]
+    fn a_file_name_makes_a_title() {
+        for (file, title) in [
+            ("beach-day_2.jpg", "beach day 2"),
+            ("غروب_الشمس.jpeg", "غروب الشمس"),
+            // A date stays one thing, and so do the hyphens of a name with spaces.
+            ("رحلة-2024-05-12.mp4", "رحلة 2024-05-12"),
+            ("رحلة 2024-05-12 (Jean-Luc).mp4", "رحلة 2024-05-12 (Jean-Luc)"),
+            // What follows the last dot is not always an extension.
+            ("Trip to St. Moritz", "Trip to St. Moritz"),
+            ("الإصدار 2.0", "الإصدار 2.0"),
+            ("__.jpg", "__.jpg"),
+            ("", ""),
+        ] {
+            assert_eq!(clean_media_title(file), title);
+        }
     }
 }
