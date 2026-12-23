@@ -681,11 +681,10 @@ fn live_sessions(s: &Store, acc: &[u8; 32], dev: &[u8; 16]) -> i64 {
     s.conn().query_row("SELECT COUNT(*) FROM session WHERE peer_account_id = ?1 AND peer_device_id = ?2 AND status != 3", params![&acc[..], &dev[..]], |r| r.get(0)).unwrap()
 }
 
-/// The invite `id`'s state and its prekey count.
-fn invite_state(s: &Store, id: i64) -> Option<(i64, i64)> {
-    let st = s.conn().query_row("SELECT state FROM invite WHERE invite_id = ?1", [id], |r| r.get(0)).ok()?;
-    let pk = s.conn().query_row("SELECT COUNT(*) FROM invite_prekey WHERE invite_id = ?1", [id], |r| r.get(0)).unwrap_or(0);
-    Some((st, pk))
+/// The state of the invite with this tag. (Each device numbers its invites itself; the tag is the
+/// same on every device.)
+fn invite_state(s: &Store, tag: &[u8]) -> Option<i64> {
+    s.conn().query_row("SELECT state FROM invite WHERE invite_tag = ?1", [tag], |r| r.get(0)).ok()
 }
 
 fn invite(a: &mut App, reusable: bool) -> i64 {
@@ -848,7 +847,7 @@ fn setting_at(s: &Store, key: &str) -> Option<Vec<u8>> {
 /// return. (An engine refuses to block a contact that is blocked already, so B's half of the old
 /// plan, N blocking it a second time, is left to the property test, as is a contact's nickname.)
 #[test]
-#[ignore = "needs 6d (AksUpdate: a block rotates the keys, and N never learns the new ones) and the op kinds"]
+#[ignore = "needs 6d, the op kinds and the two own-device gaps above (after a key rotation; pieces on the own account tag)"]
 fn s2_concurrent_changes_on_two_offline_devices_converge_and_a_concurrent_block_wins() {
     const TARGET: f64 = 60.0;
     let _h = heavy();
@@ -858,6 +857,7 @@ fn s2_concurrent_changes_on_two_offline_devices_converge_and_a_concurrent_block_
     let (b, c) = (f.cs[0].account_id(), f.cs[1].account_id());
     let mut m = Misses::default();
     let inv = invite(&mut f.e, false);
+    let tag: Vec<u8> = f.e.peek(|s| s.conn().query_row("SELECT invite_tag FROM invite WHERE invite_id = ?1", [inv], |r| r.get(0)).unwrap());
     // the shared start: B blocked on E, and N learns it
     let t = Instant::now();
     f.e.tx.send(Command::Block { conv: f.at_e[0] });
@@ -868,7 +868,7 @@ fn s2_concurrent_changes_on_two_offline_devices_converge_and_a_concurrent_block_
         eprintln!("[s2] E: {}; N: {}", sync_state(&f.e), sync_state(&f.n));
     }
     assert!(synced.is_some(), "S2 setup: E's block of B reaches N (6b's sync)");
-    let n_has_invite = f.n.peek(|s| invite_state(s, inv));
+    let n_has_invite = f.n.peek(|s| invite_state(s, &tag));
     eprintln!("[s2] E's invite on N before the split: {n_has_invite:?}");
 
     // the split: E and N reach no one, not even each other
@@ -910,14 +910,25 @@ fn s2_concurrent_changes_on_two_offline_devices_converge_and_a_concurrent_block_
     let on_e = f.e.until_store(TARGET as u64, want).map(|_| secs(t1.elapsed()));
     let on_n = f.n.until_store(TARGET as u64, want).map(|_| secs(t1.elapsed()));
     eprintln!("[s2] B unblocked and C blocked: on E after {on_e:?} s, on N after {on_n:?} s (target {TARGET} s)");
-    let state = |a: &App| a.peek(|s| (blocked_at(s, &b), blocked_at(s, &c), invite_state(s, inv).map(|x| x.0), setting_at(s, "read_receipts"), setting_at(s, "disappear_default")));
-    let (se, sn) = (state(&f.e), state(&f.n));
+    let state = |a: &App| a.peek(|s| (blocked_at(s, &b), blocked_at(s, &c), invite_state(s, &tag), setting_at(s, "read_receipts"), setting_at(s, "disappear_default")));
+    // the invite and the settings are other ops, so they may land a moment later: the same limit
+    let (mut se, mut sn) = (state(&f.e), state(&f.n));
+    while (se != sn || se.2.is_none() || se.3.is_none() || se.4.is_none()) && secs(t1.elapsed()) < TARGET {
+        std::thread::sleep(Duration::from_millis(100));
+        (se, sn) = (state(&f.e), state(&f.n));
+    }
+    let all = secs(t1.elapsed());
+    // and they stay so
+    std::thread::sleep(Duration::from_secs(5));
+    (se, sn) = (state(&f.e), state(&f.n));
+    eprintln!("[s2] the last change seen after {all} s (target {TARGET} s)");
     eprintln!("[s2] E: B blocked {}, C blocked {}, invite {:?}, read receipts {:?}, disappear {:?}", se.0, se.1, se.2, se.3, se.4);
     eprintln!("[s2] N: B blocked {}, C blocked {}, invite {:?}, read receipts {:?}, disappear {:?}", sn.0, sn.1, sn.2, sn.3, sn.4);
     m.check(on_e.is_some_and(|t| t <= TARGET), format!("S2: on E, B stays unblocked and N's concurrent block of C wins within {TARGET} s: {on_e:?} s (B {}, C {})", se.0, se.1));
     m.check(on_n.is_some_and(|t| t <= TARGET), format!("S2: on N, E's unblock of B arrives and its own block of C stands within {TARGET} s: {on_n:?} s (B {}, C {})", sn.0, sn.1));
-    m.check(se.2 == sn.2, format!("S2: E's invite revocation reaches N: E {:?}, N {:?}", se.2, sn.2));
-    m.check(se.3 == sn.3 && se.4 == sn.4, format!("S2: both settings end the same on both devices: E {:?}/{:?}, N {:?}/{:?}", se.3, se.4, sn.3, sn.4));
+    m.check((se.0, se.1) == (false, true) && (sn.0, sn.1) == (false, true), format!("S2: B unblocked and C blocked at the end: E {}/{}, N {}/{}", se.0, se.1, sn.0, sn.1));
+    m.check(se.2.is_some() && se.2 == sn.2, format!("S2: E's invite revocation reaches N: E {:?}, N {:?}", se.2, sn.2));
+    m.check(se.3.is_some() && se.4.is_some() && se.3 == sn.3 && se.4 == sn.4, format!("S2: both settings are set and the same on both devices: E {:?}/{:?}, N {:?}/{:?}", se.3, se.4, sn.3, sn.4));
     drop((f.r, f.cs));
     m.assert_none("S2");
 }
