@@ -708,7 +708,7 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: HashMap::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() };
+    let actor = Actor::new(cfg, dht, (quic, quic6, v6_addrs, node_key), links, events, port, (itx, t0));
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -808,8 +808,8 @@ struct Actor<D: DhtApi> {
     netlinks: HashMap<LinkId, NetLink>,
     anchors: Vec<AnchorLink>,
     /// Anchors that refused some of the tags: when they are asked again (0: asked, no answer yet)
-    /// and the wait after that.
-    register_again: BTreeMap<LinkId, (u64, u64)>,
+    /// and the wait after that; and whether the backup's tag was refused, so that it is posted again.
+    register_again: BTreeMap<LinkId, (u64, u64, bool)>,
     /// Dialed relay candidates awaiting their hello: link `node_key` → (address, deadline).
     anchor_pending: HashMap<NodeId, (SocketAddrV4, u64)>,
     anchor_search_ms: u64,
@@ -887,6 +887,12 @@ struct Actor<D: DhtApi> {
 }
 
 impl<D: DhtApi> Actor<D> {
+    /// `quic`: the endpoint, the IPv6 one with its addresses, and their `node_key`.
+    fn new(cfg: NetConfig, dht: D, quic: (Arc<QuicNode>, Option<Arc<QuicNode>>, Vec<SocketAddrV6>, NodeId), links: ManagerHandle, events: mpsc::UnboundedSender<NetEvent>, port: u16, (itx, t0): (mpsc::UnboundedSender<Internal>, u64)) -> Self {
+        let (quic, quic6, v6_addrs, node_key) = quic;
+        Self { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: HashMap::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() }
+    }
+
     /// Spec §3.1: sends the routing table's nodes for the node cache (nothing if it is empty).
     async fn save_nodes(&self) {
         let n = DhtApi::nodes(&self.dht).await;
@@ -1664,9 +1670,14 @@ impl<D: DhtApi> Actor<D> {
                     }
                     reply.push(RegisteredItem { tag: i.tag, status: if free { RegStatus::Ok } else { RegStatus::Refused }, hold_until_min: (until / 60_000) as u32 });
                 }
+                let any = reply.iter().any(|i| i.status == RegStatus::Ok);
                 self.send_net(link, NetMsg::Registered(reply));
-                self.served_announced_ms = 0;
-                let _ = self.events.send(NetEvent::ServedTags(self.served_tags()));
+                // one that got nothing changes nothing: a client that asks again and again would
+                // otherwise renew the announcements and the filter on every link each time
+                if any {
+                    self.served_announced_ms = 0;
+                    let _ = self.events.send(NetEvent::ServedTags(self.served_tags()));
+                }
                 return;
             }
             NetMsg::Unregister(tags) => {
@@ -1743,11 +1754,15 @@ impl<D: DhtApi> Actor<D> {
                 let ok = items.iter().filter(|i| i.status == RegStatus::Ok).count();
                 // a device that comes back within its old link's idle timeout finds its tags taken
                 // by the node key it had before; they are free once the anchor sees that link gone
-                let (due, wait) = self.register_again.get(&link).copied().unwrap_or((0, REGISTER_AGAIN_MS));
-                if due == 0 && ok < items.len() && self.anchors.iter().any(|a| a.link == link) {
-                    self.register_again.insert(link, (now_ms() + wait, (wait * 2).min(REGISTER_AGAIN_MAX_MS)));
-                } else if due == 0 {
-                    self.register_again.remove(&link);
+                // The wait goes on growing over a good answer: that may be to one message of several
+                if ok < items.len() && self.anchors.iter().any(|a| a.link == link) {
+                    let backup = self.backup.as_ref().is_some_and(|(t, _)| items.iter().any(|i| i.tag == *t && i.status != RegStatus::Ok));
+                    let (due, wait, post) = self.register_again.entry(link).or_insert((0, REGISTER_AGAIN_MS, false));
+                    *post |= backup;
+                    if *due == 0 {
+                        *due = now_ms() + *wait;
+                        *wait = (*wait * 2).min(REGISTER_AGAIN_MAX_MS);
+                    }
                 }
                 let _ = self.events.send(NetEvent::Registered { ok, refused: items.len() - ok });
                 return;
@@ -2191,12 +2206,16 @@ impl<D: DhtApi> Actor<D> {
         let anchors: Vec<LinkId> = self.anchors.iter().map(|a| a.link).collect();
         self.register_again.retain(|l, _| anchors.contains(l));
         for l in anchors {
-            if let Some((due, _)) = self.register_again.get_mut(&l)
+            if let Some((due, _, post)) = self.register_again.get_mut(&l)
                 && *due != 0
                 && *due <= now
             {
                 *due = 0;
+                let post = std::mem::take(post);
                 self.register(l);
+                if post {
+                    self.post_backup(l);
+                }
             }
         }
         // inviter: the single-use bundles' DHT items, republished while online (§6.2)
@@ -3123,5 +3142,158 @@ mod invite_punch_tests {
     fn endpoints_v4_only() {
         assert_eq!(endpoint_v4(&Endpoint::ipv4([192, 0, 2, 1], 5)), Some("192.0.2.1:5".parse().unwrap()));
         assert_eq!(endpoint_v4(&Endpoint { addr: [0x20; 16], port: 5 }), None);
+    }
+}
+
+// All five tests fail on 3bddc8c.
+
+#[cfg(test)]
+mod register_again_tests {
+    //! What a client does when its anchor refuses tags, and what that costs the anchor.
+    use super::*;
+    use crate::NetError;
+    use n0_mainline::MutableItem;
+
+    #[derive(Clone, Default)]
+    struct Quiet(Arc<std::sync::atomic::AtomicUsize>);
+    impl DhtApi for Quiet {
+        async fn bootstrapped(&self) -> bool {
+            true
+        }
+        async fn public_v4(&self) -> Option<SocketAddrV4> {
+            None
+        }
+        async fn local_port(&self) -> Option<u16> {
+            None
+        }
+        async fn announce(&self, _: [u8; 20], _: Option<u16>) -> Result<(), NetError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        async fn get_peers(&self, _: [u8; 20]) -> Vec<SocketAddrV4> {
+            Vec::new()
+        }
+        async fn put_mutable(&self, _: MutableItem) -> Result<(), NetError> {
+            Ok(())
+        }
+        async fn get_mutable_first<F: FnMut(&MutableItem) -> bool + Send + 'static>(&self, _: [u8; 32], _: F) -> Option<MutableItem> {
+            None
+        }
+        async fn get_mutable_salted(&self, _: [u8; 32], _: Vec<u8>) -> Option<MutableItem> {
+            None
+        }
+        async fn send_datagram(&self, _: Vec<u8>, _: SocketAddrV4) {}
+    }
+
+    type Keep = (mpsc::UnboundedReceiver<NetEvent>, mpsc::UnboundedReceiver<Internal>, mpsc::UnboundedReceiver<hp_link::LinkEvent>);
+
+    fn actor(dht: Quiet) -> (Actor<Quiet>, Keep) {
+        let mut rng = hp_link::rng::OsRng;
+        let mut mc = hp_link::ManagerConfig::lan(Vec::new());
+        mc.bind = std::net::IpAddr::V4(Ipv4Addr::LOCALHOST);
+        mc.discovery = false;
+        let (links, lrx) = hp_link::LinkManager::start(mc, Box::new(hp_link::rng::OsRng), now_ms()).unwrap();
+        let id = NodeIdentity::generate(0, now_ms(), &hp_link::tls::provider(), &mut rng).unwrap();
+        let node_key = *id.node_id();
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_nonblocking(true).unwrap();
+        let sock = quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, s).unwrap();
+        let quic = Arc::new(QuicNode::with_socket(id, sock, hp_link::tls::provider()).unwrap());
+        let (events, erx) = mpsc::unbounded_channel();
+        let (itx, irx) = mpsc::unbounded_channel();
+        let mut a = Actor::new(NetConfig::new(false), dht, (quic, None, Vec::new(), node_key), links, events, 0, (itx, 0));
+        for l in 1..=3u64 {
+            a.netlinks.insert(l, NetLink { peer: [l as u8; 32], reasm: NetReassembly::default(), seq: 0 });
+        }
+        (a, (erx, irx, lrx))
+    }
+
+    fn answer(tags: &[[u8; 8]], refused: &[[u8; 8]]) -> NetMsg {
+        NetMsg::Registered(tags.iter().map(|t| RegisteredItem { tag: *t, status: if refused.contains(t) { RegStatus::Refused } else { RegStatus::Ok }, hold_until_min: 0 }).collect())
+    }
+
+    /// How often an anchor that keeps refusing one tag (the last of `n`) is asked in an hour.
+    fn asked(a: &mut Actor<Quiet>, n: u8) -> usize {
+        let tags: Vec<[u8; 8]> = (0..n).map(|i| [i + 1; 8]).collect();
+        a.my_tags = tags.clone();
+        a.anchors.push(AnchorLink { link: 1, relay_node_key: [1; 32], addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1) });
+        let refused = [tags[tags.len() - 1]];
+        let mut times = 0;
+        let start = now_ms();
+        let mut now = start;
+        a.register(1);
+        loop {
+            for c in tags.chunks(hp_wire::consts::REGISTER_MAX as usize) {
+                a.on_net_msg(1, answer(c, &refused));
+            }
+            let Some((due, wait, _)) = a.register_again.get(&1).copied() else { return times };
+            // `on_net_msg` reads the real clock: the wait is what it set beyond it
+            let w = due.saturating_sub(now_ms());
+            assert!(w <= wait);
+            now += w;
+            if now > start + 3_600_000 {
+                return times;
+            }
+            a.tick_tags(due);
+            assert_eq!(a.register_again.get(&1).map(|x| x.0), Some(0), "asked again");
+            times += 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn more_tags_than_one_message_holds_keep_the_growing_wait() {
+        let mut n = Vec::new();
+        for tags in [20, 21] {
+            let (mut a, _keep) = actor(Quiet::default());
+            n.push(asked(&mut a, tags));
+        }
+        eprintln!("one tag refused for good: asked {} times in an hour with 20 tags, {} with 21", n[0], n[1]);
+        assert!(n[1] <= 14, "{n:?}");
+    }
+
+    /// The anchor's side: a registration that is refused in full changes nothing, so it announces
+    /// nothing again and tells the router nothing.
+    #[tokio::test]
+    async fn a_refused_registration_does_not_renew_the_announcements() {
+        let dht = Quiet::default();
+        let (mut a, _keep) = actor(dht.clone());
+        a.relay = Some(RelayIdentity::new([7; 32], 2_918, 1));
+        let reg = |t: &[[u8; 8]]| NetMsg::Register(t.iter().map(|t| RegisterItem { tag: *t, hold_until_min: 0, flags: REG_RESERVED_INVITE_TAG }).collect());
+        let tags: Vec<[u8; 8]> = (0..20).map(|i| [i + 1; 8]).collect();
+        a.on_net_msg(1, reg(&tags));
+        a.tick_tags(now_ms());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let first = dht.0.load(std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..3 {
+            a.on_net_msg(2, reg(&tags[..1]));
+            a.tick_tags(now_ms());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let again = dht.0.load(std::sync::atomic::Ordering::Relaxed) - first;
+        eprintln!("announced {first} at first, {again} more for 3 refused registrations");
+        assert_eq!((first, again), (20, 0));
+    }
+
+    /// The backup's tag is refused (the old key still has it): nobody asks again for that one.
+    #[tokio::test]
+    async fn a_refused_backup_is_posted_again() {
+        let (mut a, _keep) = actor(Quiet::default());
+        let (t, b) = ([1u8; 8], [9u8; 8]);
+        a.my_tags = vec![t];
+        a.backup = Some((b, vec![0; 100]));
+        a.anchors.push(AnchorLink { link: 1, relay_node_key: [1; 32], addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1) });
+        let seq = |a: &Actor<Quiet>| a.netlinks.get(&1).map(|n| n.seq).unwrap();
+        a.register(1);
+        a.post_backup(1);
+        a.on_net_msg(1, answer(&[t], &[t]));
+        a.on_net_msg(1, answer(&[b], &[b]));
+        let due = a.register_again.get(&1).unwrap().0;
+        let before = seq(&a);
+        a.tick_tags(due);
+        let sent = seq(&a) - before;
+        a.on_net_msg(1, answer(&[t], &[]));
+        let waits = a.register_again.get(&1).is_some_and(|x| x.0 != 0);
+        eprintln!("the retry sent {sent} message(s) (1 = the tags alone); still waiting to ask: {waits}");
+        assert!(sent >= 3 || waits, "the backup is never posted again on this link");
     }
 }
