@@ -171,7 +171,7 @@ pub(crate) enum EngineInput {
     RequestBuilt([u8; 32], Vec<u8>, u8),
     /// M4 §6.3: a first request built off the engine thread (inviter, build number, request;
     /// `None` when the build failed).
-    FirstRequestBuilt([u8; 32], u64, Option<Vec<u8>>),
+    FirstRequestBuilt([u8; 32], u64, Option<Vec<u8>>, crate::late::FirstPostage),
     Net(hp_net::node::NetEvent),
     /// M5a §3.2, R1: a revoking manifest signed off the engine thread, for the command that asked.
     RevocationSigned(CommandId, RevokeSigned),
@@ -434,6 +434,9 @@ struct Live {
     stamping: BTreeSet<i64>,
     /// Their queue, which gives way to bundles that were never sent (`late`).
     late: Arc<LateStamps>,
+    /// First requests whose own proof is done and whose fragments aren't being minted yet: the late
+    /// stamps wait over that gap too (`build_pending` lets them go).
+    request_first: Vec<crate::late::FirstPostage>,
     /// Link bindings received this iteration.
     bindings_in: Vec<BindingIn>,
     /// §15.34: links newly bound to a contact device this iteration, for the internet node.
@@ -1017,6 +1020,7 @@ impl Engine {
             relay_hint,
             stamping: BTreeSet::new(),
             late: Arc::default(),
+            request_first: Vec::new(),
             bindings_in: Vec::new(),
             contact_bound: Vec::new(),
             deliver_link: None,
@@ -1462,8 +1466,9 @@ impl Engine {
                 }
             }
             // finished with the identity work, where the request was started
-            EngineInput::FirstRequestBuilt(inviter, build, req) => {
+            EngineInput::FirstRequestBuilt(inviter, build, req, first) => {
                 if let Some(live) = self.live.as_mut() {
+                    live.request_first.push(first);
                     live.identity.push(IdOp::RequestBuilt(inviter, build, req));
                     live.dirty = true;
                 }
@@ -2577,7 +2582,6 @@ impl Engine {
             let me = self.me.clone();
             let first = live.late.first_postage(1);
             self.rt.spawn_blocking(move || {
-                let _first = first;
                 let t = std::time::Instant::now();
                 let built = build_request_on(j.kind, j.invite_tag, j.work, j.setup, threads).ok().map(|(req, _)| req);
                 if let (Some(c), Some(req)) = (sim, built.as_ref())
@@ -2585,7 +2589,7 @@ impl Engine {
                 {
                     std::thread::sleep(c.mint_extra(t.elapsed(), r.postage_nonce.saturating_add(1)));
                 }
-                let _ = me.send(EngineInput::FirstRequestBuilt(j.inviter, j.build, built));
+                let _ = me.send(EngineInput::FirstRequestBuilt(j.inviter, j.build, built, first));
             });
         }
     }
@@ -2697,6 +2701,9 @@ impl Engine {
             live.building.insert(row);
             jobs.push((row, env, tag0, ack, expiry, direct, keys));
         }
+        // a request's fragments are in `jobs` once the step that queued them has committed: until
+        // then its own postage counts as still being minted
+        let _request = (live.out.is_empty() && live.identity.is_empty()).then(|| std::mem::take(&mut live.request_first));
         if jobs.is_empty() {
             return;
         }
@@ -7702,6 +7709,63 @@ mod forget_hold_tests {
         let live = eng.live.as_ref().unwrap();
         assert_eq!(live.store.conn().query_row("SELECT count(*) FROM join_queue", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "it waits for the join");
         assert!(live.arrivals.is_empty(), "and is not stored as sent");
+        drop((store_p, vault_p));
+        let _ = std::fs::remove_dir_all(&dir_p);
+        cleanup(eng, rt, dirs);
+    }
+
+    /// The late stamps wait for a first contact's whole request, from its own proof of work to its
+    /// last fragment. Between the two the request goes through two steps of the engine (its rows are
+    /// queued, then stored), and the late stamps' worker once got in there: eight stamps on a PC
+    /// that makes one in 20 ms.
+    #[test]
+    fn late_stamps_wait_for_the_whole_of_a_request() {
+        let o = linked("fh-latereq", 98);
+        let Own { dirs, vault_e, mut store_e, mut dev_e, mut rng, .. } = o;
+        hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop((store_e, dev_e));
+        let dir_p = std::env::temp_dir().join(format!("hp-node-fh-latereq-p-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_p);
+        let mut vault_p = InMemoryVault::new(&mut rng);
+        let (mut store_p, p) = Account::create(&dir_p, &mut vault_p, &mut NoAuth, &mut rng, T0, "P").unwrap();
+        let (mut eng, rt, _evr) = start(&dirs[0], Box::new(vault_e), T0 + 1_000);
+        let (tx, mut inputs) = tokio::sync::mpsc::unbounded_channel();
+        eng.me = tx;
+        let (link, sealed) = invite_of(&mut store_p, &p, &mut rng);
+        eng.command(1, Command::OpenInvite { link: link.to_link().unwrap() });
+        eng.live.as_mut().unwrap().identity.push(IdOp::Bundle(sealed));
+        eng.live.as_mut().unwrap().dirty = true;
+        let late = eng.live.as_ref().unwrap().late.clone();
+        assert_eq!(late.open(), 0);
+        eng.commit_and_release();
+        assert!(late.open() > 0, "the request's own proof is being made");
+        let fragments = |eng: &Engine| -> (i64, i64) { eng.live.as_ref().unwrap().store.conn().query_row("SELECT count(*), count(bundle) FROM outbox WHERE kind = 2", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(900);
+        let (mut proof, mut last) = (false, (0, 0));
+        while last.0 == 0 || last.0 > last.1 {
+            assert!(std::time::Instant::now() < end, "proof {proof}, fragments {last:?}");
+            let Ok(i) = inputs.try_recv() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            proof |= matches!(i, super::EngineInput::FirstRequestBuilt(..));
+            // until the last fragment has its postage, the late stamps wait: before and after each
+            // step of the engine
+            let minted = matches!(&i, super::EngineInput::Built(_)) && last.1 + 1 >= last.0;
+            assert!(minted || late.open() > 0, "before a step: proof {proof}, fragments {last:?}");
+            eng.input(i);
+            assert!(minted || late.open() > 0, "in a step: proof {proof}, fragments {last:?}");
+            eng.commit_and_release();
+            last = fragments(&eng);
+            assert!(last.0 > 0 && last.1 + 1 >= last.0 || late.open() > 0, "after a step: proof {proof}, fragments {last:?}");
+        }
+        assert!(proof && last.0 > 1);
+        // and no longer than that
+        while let Ok(i) = inputs.try_recv() {
+            eng.input(i);
+            eng.commit_and_release();
+        }
+        assert!(eng.live.as_ref().unwrap().request_first.is_empty(), "nothing is held back for a request that is out");
         drop((store_p, vault_p));
         let _ = std::fs::remove_dir_all(&dir_p);
         cleanup(eng, rt, dirs);
