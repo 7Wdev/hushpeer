@@ -154,7 +154,8 @@ fn a_contact_reads_again_after_2500_lost_envelopes() {
     }
 }
 
-/// The same with an own device, which gets a copy of everything and answers nothing while off.
+/// The same with an own device, which gets a copy of everything and answers nothing while off. The
+/// setup's copies to it are the node's to send (M5a §4.1): this device only says that one is due.
 #[test]
 fn an_own_device_reads_again_after_2500_lost_copies() {
     let (mut a, mut b, _) = pair(1, true);
@@ -174,7 +175,15 @@ fn an_own_device_reads_again_after_2500_lost_copies() {
         }
     }
     let t = T0 + DAY;
-    let ev = a.say_ev(2, t);
+    let mut ev = a.say_ev(2, t);
+    assert!(!setups(&for_device(&ev, 3)) && a.dev.setup_due.contains(&[3; 16]));
+    // both sessions' setups: a has heard nothing in either
+    let due = a.dev.own_setups_due(&[3; 16], t);
+    assert_eq!(due.iter().map(|s| s.in_use).collect::<Vec<_>>(), [false, true]);
+    for s in due {
+        ev.extend(a.dev.resend_setup(&s.session, t).unwrap());
+    }
+    assert!(a.dev.own_setups_due(&[3; 16], t).is_empty());
     assert_eq!(n.hear(&for_device(&ev, 3), t), 1, "the own device reads a's copy again");
     // and what it sends itself reaches a
     let ev = n.say_ev(2, t + 1);
