@@ -487,7 +487,6 @@ fn state_at_least(e: &Event, id: MessageId, s: Delivery) -> Option<()> {
 /// while both are online. Then N goes offline, E sends, N returns: the message is on N as sent
 /// within 60 s of its return (§9.2 M1's ⚑).
 #[test]
-#[ignore = "needs 6c: own messages sent on another own device are not shown yet, nor is an own device's READ applied"]
 fn s1_a_sent_message_its_state_and_read_reach_both_own_devices() {
     const TARGET: f64 = 2.0;
     let _h = heavy();

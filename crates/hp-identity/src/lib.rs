@@ -23,6 +23,7 @@ pub mod account;
 pub mod aks;
 pub mod backup;
 pub mod beacon;
+pub mod devhistory;
 pub mod devlink;
 pub mod devstate;
 pub mod due;
