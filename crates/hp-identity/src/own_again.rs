@@ -177,7 +177,7 @@ mod tests {
         for r in &all {
             assert_eq!(OwnRef::decode(&r.encode()).as_ref(), Some(r));
         }
-        for bad in [&[][..], &[0], &[1, 0], &[2, 1, 1], &[4], &[5, 1, 2], &[6, 6], &[8]] {
+        for bad in [&[][..], &[0], &[1, 0], &[2, 1, 1], &[4], &[5, 1, 2], &[6, 6], &[8, 0], &[9]] {
             assert_eq!(OwnRef::decode(bad), None, "{bad:?}");
         }
         assert_eq!(OwnRef::decode(&[&[5, 0x1B][..], &[6; 32], &[7; 9]].concat()), None, "an id cut short");

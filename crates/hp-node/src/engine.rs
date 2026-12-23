@@ -11229,6 +11229,13 @@ mod revoke_step_tests {
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().flatten().collect()
     }
 
+    /// Whether nothing waits but the pair key for own device `n` (M5a §4.6), which a start makes
+    /// while `n` is still listed. It goes with `n`, as every row for it.
+    fn only_a_pair_key(s: &Store, n: &[u8; 16]) -> bool {
+        let mut st = s.conn().prepare("SELECT to_device IS ?1 AND own_ref IS x'08' FROM outbox").unwrap();
+        st.query_map([&n[..]], |r| r.get::<_, bool>(0)).unwrap().all(|x| x.unwrap())
+    }
+
     /// The identity objects of `rows` that reach contact B's device, by content type, and the
     /// rows addressed to own device `n`.
     fn at_b(rows: &[Row], own: &[u8; 32], n: &[u8; 16], b: &mut Device, tag: &mut u64, rng: &mut TestRng, now: u64) -> (Vec<(u8, Vec<u8>)>, usize) {
@@ -11366,7 +11373,7 @@ mod revoke_step_tests {
         assert!(answered < Duration::from_secs(2), "the engine answers within 2 s of RevokeDevice: {answered:?}");
         let live = eng.live.as_ref().unwrap();
         assert_eq!(account::load_manifest(&live.store, &own).unwrap().unwrap().0.version, old.version, "nothing is stored before the signature");
-        assert!(outbox(&live.store).is_empty());
+        assert!(only_a_pair_key(&live.store, &n_id), "nothing of the revocation");
 
         // the signature comes back: one step commits the revocation and sends the manifest only
         let revoked = run_until(&mut eng, &mut mer, &mut evr, 900, |e| matches!(e, Event::DeviceRevoked { device, .. } if device.0 == n_id));
@@ -12094,7 +12101,7 @@ mod revoke_step_tests {
         let (m, bytes) = stored(&eng);
         assert_eq!(bytes, newer, "the stale revocation is not committed");
         assert!(m.devices.iter().any(|d| d.device_id == n_id));
-        assert!(outbox(&eng.live.as_ref().unwrap().store).is_empty(), "nothing is sent");
+        assert!(only_a_pair_key(&eng.live.as_ref().unwrap().store, &n_id), "nothing of it is sent");
         assert!(eng.live.as_ref().unwrap().revoking.is_none(), "the next revocation may start");
 
         // a stop while the next one is signed: nothing is stored, and the next start revokes anew
@@ -12132,7 +12139,7 @@ mod revoke_step_tests {
         let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], Box::new(vault), now, 9);
         eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
         eng.commit_and_release();
-        assert!(outbox(&eng.live.as_ref().unwrap().store).is_empty(), "nothing is sent before the signature");
+        assert!(only_a_pair_key(&eng.live.as_ref().unwrap().store, &n_id), "nothing is sent before the signature");
         // the crash point at the next main commit: the step that takes the signature
         eng.cfg.crash = Some(super::CrashAt::MainCommit(eng.crash_n[0] + 1));
         assert!(run_until(&mut eng, &mut mer, &mut evr, 900, |e| matches!(e, Event::DeviceRevoked { .. })), "revoked");
@@ -15100,10 +15107,18 @@ mod given_tests {
     }
 
     /// M5a §5.3: a hand-over is in `relay.db` before its frame leaves; if it cannot be written the
-    /// frames wait, no more are taken from the router, and they leave with the next commit.
+    /// frames wait, no more are taken from the router, and they leave with the next commit. So does the
+    /// first frame that only shows the bundle ("Built again when nobody has seen it"). `after`: the
+    /// store fails once that mark is written, else from the start.
     #[test]
     fn a_hand_over_is_written_before_its_frame_leaves() {
-        let o = linked("given-first", 92);
+        for after in [false, true] {
+            written_first(after);
+        }
+    }
+
+    fn written_first(after: bool) {
+        let o = linked(&format!("given-first-{after}"), 92);
         let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
         let mut rng = TestRng::seeded(9);
         let ids = queue(&mut store_e, &[30]);
@@ -15112,7 +15127,8 @@ mod given_tests {
         let now = T0 + HOUR;
         let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now);
         let broken = |eng: &mut Engine, on: bool| eng.live.as_mut().unwrap().store.relay().fail_writes_for_test(on).unwrap();
-        broken(&mut eng, true);
+        broken(&mut eng, !after);
+        let mut fails = !after;
         // the stranger's router asks and answers as in `meet`, only this side's store fails
         let mut s = Router::new(RouteParams::production(), now);
         let up = || RIn::LinkUp { link: 7, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false };
@@ -15135,6 +15151,11 @@ mod given_tests {
             live.pull_links(&[7].into(), now, &mut rng);
             let frames = live.frames.clone();
             eng.store_and_flush(now);
+            if !fails && let Some(r) = kept(&mut eng, &ids[0]) {
+                assert_eq!((r.place, r.given_ms), (3, 0), "shown, not handed over yet");
+                broken(&mut eng, true);
+                fails = true;
+            }
             let live = eng.live.as_mut().unwrap();
             if live.relay_behind {
                 assert_eq!(live.frames, frames, "they wait");
@@ -15146,13 +15167,15 @@ mod given_tests {
                 s.step(RIn::Frame { link: 7, plaintext }, now, &mut rng);
             }
         }
-        assert!(seen > 0, "the frames before the hand-over went");
+        assert_eq!(seen > 0, after, "the frames before the hand-over went, but none that shows the bundle before that is written");
+        assert!(fails);
         assert!(waits.is_some_and(|n| n > 0) && !s.stores().held.contains_key(&ids[0]));
         broken(&mut eng, false);
         eng.store_and_flush(now + 41_000);
         let live = eng.live.as_ref().unwrap();
         assert!(!live.relay_behind && live.frames.is_empty());
-        assert!(kept(&mut eng, &ids[0]).is_some());
+        let r = kept(&mut eng, &ids[0]).unwrap();
+        assert_eq!(r.place == 3, !after, "what the waiting frames did with it");
         drop((eng, rt));
         for d in dirs {
             let _ = std::fs::remove_dir_all(d);
