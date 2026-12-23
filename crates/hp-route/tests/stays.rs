@@ -96,11 +96,14 @@ enum Way {
     LosesBundles,
 }
 
+/// A persisted row: when it was written, the mailbox owner whose bucket it is in, if any, and its blob.
+type Row = (u64, Option<[u8; 32]>, Vec<u8>);
+
 /// What the relay store holds: when each row was written, a relay's (mailbox, blob) or what is kept of
 /// an own bundle.
 #[derive(Clone, Default)]
 struct Disk {
-    rows: BTreeMap<[u8; 16], (u64, Option<[u8; 32]>, Vec<u8>)>,
+    rows: BTreeMap<[u8; 16], Row>,
     own: BTreeMap<[u8; 16], (u64, OwnKept)>,
 }
 
