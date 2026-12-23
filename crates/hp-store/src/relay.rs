@@ -346,6 +346,16 @@ impl RelayStore {
         Ok(n as u32)
     }
 
+    /// Deletes every bucket and every item (M5a §3.4: this device left its account). The cap stays.
+    pub fn clear(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM item", [])?;
+        tx.execute("DELETE FROM bucket", [])?;
+        tx.execute("UPDATE totals SET used = 0 WHERE id = 1", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Bytes charged to all buckets of `kind` (M5a §5.4: the mailbox storage against its total
     /// cap).
     pub fn kind_used(&self, kind: BucketKind) -> Result<u64> {
@@ -623,5 +633,25 @@ mod piece_tests {
         r.put(a, &[1; 16], 0, 10, 1_000, &[1; 100], PutPolicy::Reject).unwrap();
         assert!(!r.bucket_empty(BucketKind::Mailbox, A, 999).unwrap());
         assert!(r.bucket_empty(BucketKind::Mailbox, A, 1_000).unwrap(), "expired at its expiry");
+    }
+
+    /// M5a §3.4: a leave deletes every bucket, of every kind, and the total with them; the cap and
+    /// the invariant stand, and the store still takes items.
+    #[test]
+    fn clear_deletes_every_bucket() {
+        let mut r = store(100_000);
+        for (kind, owner) in [(BucketKind::Mailbox, A), (BucketKind::Carried, &b""[..]), (BucketKind::Hold, &[7; 8][..])] {
+            let b = r.ensure_bucket(kind, owner, 10_000).unwrap();
+            assert!(matches!(r.put(b, &[1; 16], 0, 1, 2, &[9; 50], PutPolicy::Reject).unwrap(), PutOutcome::Stored { .. }));
+        }
+        assert!(matches!(put(&mut r, A, 1, 0, 3), PieceOutcome::Stored { .. }));
+        r.clear().unwrap();
+        let rows: i64 = r.conn.query_row("SELECT (SELECT count(*) FROM item) + (SELECT count(*) FROM bucket)", [], |x| x.get(0)).unwrap();
+        assert_eq!((rows, r.totals().unwrap()), (0, (0, 100_000)));
+        r.check_invariant().unwrap();
+        r.clear().unwrap();
+        let b = r.ensure_bucket(BucketKind::Carried, b"", 10_000).unwrap();
+        assert!(matches!(r.put(b, &[1; 16], 0, 1, 2, &[9; 50], PutPolicy::Reject).unwrap(), PutOutcome::Stored { .. }));
+        r.check_invariant().unwrap();
     }
 }
