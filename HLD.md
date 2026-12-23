@@ -379,7 +379,7 @@ Every item below is a typed message inside the ratchet (or the group sender-key 
 | Delivered receipt | Always sent. It is the end-to-end receipt the sender sees; carriers and mailboxes purge copies by the separate routing ack of §8.4, which the recipient device emits for each bundle it decrypts. |
 | Read receipt | On by default; a user can turn it off, and then also stops seeing others' read state. In groups, shown as a count with a per-member list. |
 | Typing indicator | Sent only when a live flow to the peer exists; never as a bundle. Follows the read-receipt setting. |
-| Disappearing messages | Off by default. Any party in a 1:1 chat, or an admin in a group, sets a timer from 1 hour to 4 weeks with a control message; the timer starts at read time on receivers and send time on the sender. Users can set a personal default for new chats. Best-effort in the same sense as delete. |
+| Disappearing messages | Off by default. Any party in a 1:1 chat, or an admin in a group, sets a timer from 1 hour to 4 weeks with a control message; the timer starts at read time on receivers and send time on the sender. The timer that a message was sent under decides, whatever the chat's timer is when it arrives or is read. Users can set a personal default for new chats. Best-effort in the same sense as delete. |
 | Link preview | **Built by the sending device** (owner decision). When the user enters a link, the sender's app fetches the page's title, description and one image, shows the preview in the composer where the user can remove it, and sends it inside the encrypted message: title and description as text, the image as a PRM L1 object (§11). Until PRM exists (M7) the image is omitted and only title and description are sent (M3). A device that receives a message MUST NOT make any network request because of its content; it renders only what the message carries. Fetch rules on the sender: HTTPS only; no cookies, no scripts, generic user agent; at most 1 MB and 5 s; the target and every redirect must resolve to a public address (never loopback, private or link-local), so a pasted link cannot pull local-network content into a message. On by default; a setting turns it off. The website sees the sender's IP address, as it would if the sender opened the link. |
 
 ---
@@ -398,7 +398,7 @@ trait Link: Send + Sync {
 }
 ```
 
-- **Node identity.** Each device uses a short-lived X25519 `node_key`, rotated every 15 minutes on radio links (together with the Bluetooth address) and every 24 hours on internet links. Link-level identity never reveals the account.
+- **Node identity.** Each device uses a short-lived X25519 `node_key`, rotated every 15 minutes on radio links (together with the Bluetooth address) and every 24 hours on internet links. Link-level identity never reveals the account. **One exception (the owners, 2026-12-22; M5a spec §2.2):** while a device link (§5.4) is under way, both devices keep their LAN identity until the link is over, however long that takes, and change it at once then: a change closes the link the session runs on, and the code names the old endpoint.
 - **HLink handshake** (non-QUIC links): a 3-message Noise-XX-shaped exchange with hybrid forward secrecy: `→ e, xwing_pk` / `← e, ee, xwing_ct, s, es` / `→ s, se`. Message 1 is 1248 B (three Bluetooth frames), paid once per link. A resumption ticket (PSK, valid 24 h) skips the KEM on reconnect.
 - **Node identity pair** (M3): the `node_key` is a pair, an X25519 key (HLink) and an Ed25519 key, generated and rotated together. Neither is ever linked to the account.
 - **QUIC links** use TLS 1.3 with the `X25519MLKEM768` hybrid group only (rustls + aws-lc-rs) and the node's Ed25519 key as an RFC 7250 raw public key on both ends. There is no certificate, no exporter signature and no SNI.
@@ -868,7 +868,7 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `FILTER_BITS` / `FILTER_HASHES` | 32 768 / 4 | `FILTER_SALT_PERIOD` | 1 h |
 | `HEARD_BITS` (every link, unfolded; M2 G3) | 32 768 | `HEARD_BUCKET` / count / useful | 30 min / 4 / 2 |
 | `FOCUS_MARGIN` | 0 buckets | `REACH_SATURATION` | 50% fill |
-| `NODE_KEY_ROTATION` | 15 min radio and LAN, 24 h internet | `HLINK_TICKET_LIFETIME` | 24 h |
+| `NODE_KEY_ROTATION` | 15 min radio and LAN (the LAN one is held while a device link is under way, §7.1), 24 h internet | `HLINK_TICKET_LIFETIME` | 24 h |
 | `POSTAGE_BITS_MSG` / `_SYMBOL` | 22 / 16 | `RELAY_STORE_DEFAULT` | 200 MB |
 | `MAILBOXES_MAX` / per bundle | 5 / 3 | `MAILBOX_QUOTA_PER_OWNER` | 100 MB |
 | `MAILBOX_TOTAL_CAP` | 1 GB phone, 4 GB desktop, never above 10% of free disk | `ATTACHMENT_MAX` | 4 GB (images and video only) |

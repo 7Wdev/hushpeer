@@ -50,6 +50,8 @@ struct Sim {
     opened: [BTreeSet<String>; 2],
     /// Setups sent (first ones and copies) per device.
     setups: [u32; 2],
+    /// How many messages went when `sends_no_setup` said so.
+    alone: u32,
 }
 
 impl Sim {
@@ -65,7 +67,7 @@ impl Sim {
         dev[1].known = vec![k[0].clone()];
         let rng = [Drbg::new(seed, "a"), Drbg::new(seed, "b")];
         let none = || [BTreeSet::new(), BTreeSet::new()];
-        Sim { dev, rng, dice: Drbg::new(seed, "link"), now: T0, clock: [0; 2], link: [FAST; 2], way: BTreeMap::new(), count: 0, arrived: none(), opened: none(), setups: [0; 2] }
+        Sim { dev, rng, dice: Drbg::new(seed, "link"), now: T0, clock: [0; 2], link: [FAST; 2], way: BTreeMap::new(), count: 0, arrived: none(), opened: none(), setups: [0; 2], alone: 0 }
     }
     /// A session that device 0 started, with a message read each way.
     fn started(seed: u64) -> Sim {
@@ -108,7 +110,12 @@ impl Sim {
         let t = self.at(from);
         let c = ContentObject { ctype: ctype::TEXT, sent_ms: t, parents: vec![], payload: text.clone().into_bytes() };
         let to = self.dev[1 - from].account;
+        // what was read, for own devices only, goes only if no setup goes along (M5a §4.1)
+        let alone = self.dev[from].sends_no_setup(&to, &self.dev[1 - from].device_id);
         let ev = self.dev[from].send_content(&to, &c, t, &mut self.rng[from]).unwrap();
+        let frags = ev.iter().any(|e| matches!(e, Event::Emit { envelope, .. } if envelope[1] == 3));
+        assert!(!(alone && frags), "a setup went along");
+        self.alone += u32::from(alone);
         assert!(!ev.iter().any(|e| matches!(e, Event::NoSession { .. })), "a session to send in");
         self.post(from, ev, Some(&text));
     }

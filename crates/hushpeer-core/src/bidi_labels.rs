@@ -96,6 +96,27 @@ pub fn name_direction(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// `name` as it is kept: with a direction mark in front when the box it was written in showed it
+/// in another direction (`rtl`) than its first letter gives, because the person set that one by
+/// hand or because they put a word in front of it later. [`name_direction`] reads the mark.
+pub fn name_as_written(name: &str, rtl: bool) -> String {
+    as_written(name, rtl, name_direction)
+}
+
+/// The same for a few words ([`embed_words`]).
+pub fn words_as_written(words: &str, rtl: bool) -> String {
+    as_written(words, rtl, |w| crate::bidi_intent::paragraph_intent(w, 0.0).rtl)
+}
+
+fn as_written(text: &str, rtl: bool, read: impl Fn(&str) -> bool) -> String {
+    let bare = text.trim().trim_start_matches(is_mark);
+    // Without a letter of a right-to-left script there is one order only ([`name_line`]).
+    if !has_rtl_letters(bare) || read(bare) == rtl {
+        return bare.to_string();
+    }
+    format!("{}{bare}", direction_mark(rtl))
+}
+
 /// A name on a line of its own.
 pub fn name_line(name: &str) -> String {
     if !has_rtl_letters(name) {
@@ -220,6 +241,8 @@ fn is_wordlike(word: &str) -> bool {
 /// The name to call a person by where there is no room for all of it: the first one, with what
 /// belongs to it ("عبد الرحمن", "أبو عبد الله", "نور الدين", "Dr. Sara").
 pub fn first_name(name: &str) -> &str {
+    // The whole name's kept direction ([`name_as_written`]) says nothing about its first word.
+    let name = name.trim_start_matches(is_mark);
     let normal = |w: &str| {
         let w = w.trim_matches(['"', '(', ')', '«', '»', '“', '”', ',', '،']);
         crate::bidi_intent::normalize_rtl(&w.to_lowercase()).replace('ة', "ه")
@@ -344,7 +367,7 @@ mod tests {
     #[test]
     fn a_preview_looks_like_its_bubble() {
         let mut mixed = 0;
-        let studied = [crate::intent_corpus::LABELLED, crate::intent_blind::DEVELOPMENT, crate::intent_blind::ROUND_13, crate::intent_blind::DEVELOPMENT_14];
+        let studied = [crate::intent_corpus::LABELLED, crate::intent_blind::DEVELOPMENT, crate::intent_blind::ROUND_13, crate::intent_blind::DEVELOPMENT_14, crate::intent_blind::ROUND_17];
         for &(case, _) in studied.iter().copied().flatten() {
             if case.contains('\n') {
                 continue;
@@ -456,6 +479,27 @@ mod tests {
         let second = part_of_line(&line, at..line.len());
         assert_eq!(left_to_right(&second, false), "2026 (Music night · 8:30");
         assert_eq!(part_of_line(&line, 0..line.len()), line);
+    }
+
+    #[test]
+    fn a_name_keeps_the_direction_it_was_written_in() {
+        // Written so by default: nothing to keep.
+        for (name, rtl) in [("Yasmin خليل", false), ("ياسمين Khalil", true), ("Jordan Lee", false), ("Jordan Lee", true), ("", true), ("42", true)] {
+            assert_eq!(name_as_written(name, rtl), name);
+        }
+        for (name, rtl) in [("Yasmin خليل", true), ("ياسمين Khalil", false), ("خليل 7", false)] {
+            let kept = name_as_written(name, rtl);
+            assert_ne!(kept, name);
+            assert_eq!(name_direction(&kept), rtl);
+            assert_eq!(line_direction(&name_line(&kept)), rtl);
+            // The same person to a search, on a badge, in the box when it is written again.
+            assert_eq!(crate::search_key(&kept), crate::search_key(name));
+            assert_eq!(initials(&kept), initials(name));
+            assert_eq!(name_as_written(&kept, !rtl), name);
+            assert_eq!(first_name(&kept), first_name(name));
+        }
+        // In a label the kept direction gives the order of its words.
+        assert_eq!(on_screen(&label(&format!("{} is typing...", embed_name(&name_as_written("Yasmin X خ", true))))).0, "خ Yasmin X is typing...");
     }
 
     #[test]

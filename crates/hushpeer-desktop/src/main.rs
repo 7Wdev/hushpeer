@@ -64,6 +64,24 @@ fn mixed_names(app: &mut HushpeerApp) {
             }
         });
         let sender = if k % 3 == 0 { me } else { peer.unwrap_or(me) };
+        if k == 0 {
+            // What the full-screen viewer (`--preview-menu=lightbox-photo`, `-video`) opens.
+            let video = AttachmentData::Video {
+                path: String::new(),
+                name: "حفلة التخرج 2024-05-12 (final cut).mp4".into(),
+                size_label: "18 MB".into(),
+                duration_sec: 74,
+            };
+            let photo = AttachmentData::Photo {
+                path: String::new(),
+                name: "غروب_الشمس_في_العقبة_from the new hotel's roof with everyone we met on the trip last summer_IMG_2041.jpg".into(),
+                size_label: "2.4 MB".into(),
+            };
+            for (media, from) in [(video, me), (photo, peer.unwrap_or(me))] {
+                let (kind, text) = media.encode("");
+                let _ = app.store.append_message(cid, from, &text, kind, None, DeliveryState::Read, false, wrap);
+            }
+        }
         let (kind, text) = if messages[k].is_empty() {
             let photo = AttachmentData::Photo {
                 path: String::new(),
