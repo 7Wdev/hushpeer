@@ -8268,6 +8268,10 @@ mod forget_hold_tests {
         assert!(late.open() > 0, "the request's own proof is being made");
         let fragments = |eng: &Engine| -> (i64, i64) { eng.live.as_ref().unwrap().store.conn().query_row("SELECT count(*), count(bundle) FROM outbox WHERE kind = 2", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
         let end = std::time::Instant::now() + std::time::Duration::from_secs(900);
+        // held back; or every fragment has its postage: it is stored, in the step under way (`built`),
+        // in line for the engine, or the last one just about to be. (A fast PC mints all of them
+        // before the engine has stored the first few.) What is open is read before what is in line
+        let held = |inputs: &tokio::sync::mpsc::UnboundedReceiver<super::EngineInput>, last: (i64, i64), built: i64| late.open() > 0 || last.0 > 0 && last.1 + built + inputs.len() as i64 + 1 >= last.0;
         let (mut proof, mut last) = (false, (0, 0));
         while last.0 == 0 || last.0 > last.1 {
             assert!(std::time::Instant::now() < end, "proof {proof}, fragments {last:?}");
@@ -8278,13 +8282,13 @@ mod forget_hold_tests {
             proof |= matches!(i, super::EngineInput::FirstRequestBuilt(..));
             // until the last fragment has its postage, the late stamps wait: before and after each
             // step of the engine
-            let minted = matches!(&i, super::EngineInput::Built(_)) && last.1 + 1 >= last.0;
-            assert!(minted || late.open() > 0, "before a step: proof {proof}, fragments {last:?}");
+            let built = i64::from(matches!(&i, super::EngineInput::Built(_)));
+            assert!(held(&inputs, last, built), "before a step: proof {proof}, fragments {last:?}");
             eng.input(i);
-            assert!(minted || late.open() > 0, "in a step: proof {proof}, fragments {last:?}");
+            assert!(held(&inputs, last, built), "in a step: proof {proof}, fragments {last:?}");
             eng.commit_and_release();
             last = fragments(&eng);
-            assert!(last.0 > 0 && last.1 + 1 >= last.0 || late.open() > 0, "after a step: proof {proof}, fragments {last:?}");
+            assert!(held(&inputs, last, 0), "after a step: proof {proof}, fragments {last:?}, {} in line", inputs.len());
         }
         assert!(proof && last.0 > 1);
         // and no longer than that
