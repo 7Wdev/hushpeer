@@ -57,13 +57,27 @@ fn temp_prefix(dir: &Path) -> Result<(PathBuf, String)> {
     Ok((parent, format!("{name}.creating-")))
 }
 
-/// Removes leftover `<dir>.creating-*` directories: they never held a committed account (C4).
+/// Deletes a temporary installation directory, its vault file first: if the deletion stops
+/// halfway, no vault is left next to a database (the stand-in's review of `3f48b51`).
+fn remove_temp(tmp: &Path) -> Result<()> {
+    match fs::remove_file(tmp.join(VAULT_FILE)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    fs::remove_dir_all(tmp)?;
+    Ok(())
+}
+
+/// Removes leftover `<dir>.creating-*` directories. They were never renamed into place, so the
+/// installation never started from them; since M5a one may hold a committed account that a device
+/// link left before E confirmed it (§2.5 step 4), and it is deleted all the same.
 fn remove_leftovers(dir: &Path) -> Result<()> {
     let (parent, prefix) = temp_prefix(dir)?;
     let Ok(rd) = fs::read_dir(&parent) else { return Ok(()) };
     for e in rd.flatten() {
         if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) && e.path().is_dir() {
-            fs::remove_dir_all(e.path())?;
+            remove_temp(&e.path())?;
         }
     }
     Ok(())
@@ -107,6 +121,13 @@ impl Store {
         let (main, relay, sealer) = open_dbs(&tmp, &dmk, RELAY_STORE_DEFAULT)?;
         let store = Store { dir: tmp, main, relay, sealer, vault_file, deleted_keys: false, last_checkpoint_ms: 0 };
         Ok(PendingStore { store, final_dir: dir.to_path_buf(), dmk, auk })
+    }
+
+    /// Removes leftover `<dir>.creating-*` directories (vault file first), without creating or
+    /// opening anything: for a node that starts with no account (M5a: a device link that ended
+    /// between N's commit and its rename leaves one, which may hold a committed account).
+    pub fn remove_leftovers_at(dir: &Path) -> Result<()> {
+        remove_leftovers(dir)
     }
 
     /// Opens an existing installation. A failed open deletes nothing (C4).
@@ -236,6 +257,19 @@ impl PendingStore {
         &self.auk
     }
 
+    /// Closes the databases and deletes the temporary directory, vault file included: nothing of
+    /// this installation remains (C4). For a creation that must not happen after all (M5a §2.5
+    /// step 4: an `Abort` before N's rename).
+    pub fn abandon(self) -> Result<()> {
+        let PendingStore { store, final_dir, dmk: _, auk: _ } = self;
+        let tmp = store.dir.clone();
+        store.close()?;
+        remove_temp(&tmp)?;
+        let parent = final_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        sync_dir(parent)?;
+        Ok(())
+    }
+
     /// Closes the databases, renames the temporary directory to the final one and reopens (C4).
     pub fn finalize(self) -> Result<Store> {
         let PendingStore { store, final_dir, dmk, auk: _ } = self;
@@ -343,6 +377,38 @@ mod tests {
         assert!(Store::open(&dir, &mut other, &mut NoAuth).is_err());
         assert!(dir.join(MAIN_DB).is_file() && dir.join(VAULT_FILE).is_file());
         assert!(matches!(Store::create(&dir, &mut vault, &mut NoAuth, &mut rng), Err(StoreError::AlreadyExists)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// M5a §2.5 step 4: an abandoned creation leaves nothing (no final directory, no temporary
+    /// one, so no vault file either); and a start with no account sweeps leftovers without
+    /// creating anything.
+    #[test]
+    fn an_abandoned_creation_leaves_nothing_and_leftovers_are_swept_at_start() {
+        let mut rng = TestRng::seeded(10);
+        let mut vault = InMemoryVault::new(&mut rng);
+        let dir = tmpdir("abandon");
+        let temps = |d: &Path| -> usize {
+            let (parent, prefix) = temp_prefix(d).unwrap();
+            fs::read_dir(parent).unwrap().flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix))).count()
+        };
+        let mut p = Store::create(&dir, &mut vault, &mut NoAuth, &mut rng).unwrap();
+        p.store().transaction(|tx, _| Ok(tx.execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 1, 1)", params![[7u8; 32]])?)).unwrap();
+        assert_eq!(temps(&dir), 1);
+        p.abandon().unwrap();
+        assert!(!dir.exists());
+        assert_eq!(temps(&dir), 0, "the temporary directory is gone");
+        // a leftover from a crash between creation and rename is swept by a start with no account
+        let leftover = dir.with_file_name(format!("{}.creating-0123456789abcdef", dir.file_name().unwrap().to_str().unwrap()));
+        fs::create_dir_all(&leftover).unwrap();
+        fs::write(leftover.join(VAULT_FILE), b"x").unwrap();
+        Store::remove_leftovers_at(&dir).unwrap();
+        assert!(!leftover.exists());
+        assert!(!dir.exists(), "nothing is created");
+        // and a creation after it works
+        let p = Store::create(&dir, &mut vault, &mut NoAuth, &mut rng).unwrap();
+        drop(p.finalize().unwrap());
+        assert!(dir.join(VAULT_FILE).is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 }

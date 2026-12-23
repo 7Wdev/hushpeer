@@ -458,7 +458,11 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], news: &mu
             if was {
                 return Ok(None);
             }
+            // every session, and a join under way with all it has: nothing is taken from a blocked
+            // account and nothing goes to it
+            tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account[..]])?;
             drop_contact_state(tx, account)?;
+            crate::account::end_join(tx, account)?;
             Ok(Some(Effect::Blocked(*account)))
         }
         None if was && !st.blocks.is_empty() => {
@@ -469,9 +473,10 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], news: &mu
     }
 }
 
-/// The rows `account::block` deletes (its stored manifest stays, as there).
+/// The rows `account::block` deletes but the sessions, which the caller does (its stored manifest
+/// stays, as there).
 fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<()> {
-    for t in ["DELETE FROM session WHERE peer_account_id = ?1", "DELETE FROM prekey WHERE account_id = ?1", "DELETE FROM request WHERE requester_id = ?1"] {
+    for t in ["DELETE FROM prekey WHERE account_id = ?1", "DELETE FROM request WHERE requester_id = ?1"] {
         tx.execute(t, [&account[..]])?;
     }
     for t in ["DELETE FROM address_key_set WHERE account_id = ?1", "DELETE FROM contact WHERE account_id = ?1"] {
@@ -483,6 +488,8 @@ fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> R
     tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account[..]])?;
     // nor forwarded, offered or re-sent to (§4.5, B9)
     crate::account::drop_forwards(tx, account)?;
+    // and the finished join by its invite: only a new one lets it be a contact again (§2.5)
+    crate::account::drop_finished_join(tx, account)?;
     Ok(())
 }
 
@@ -627,8 +634,8 @@ fn aks_wins_here(tx: &Transaction<'_>, sealer: &ColumnSealer, own: &OwnDevices, 
 }
 
 /// The body's effect on the tables, once its `sync_lww` row is stored. `sealing` seals the key
-/// that a `MailboxChoice` or a `MailboxDuty` carries.
-fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: &mut Sealing<'_>, news: &mut MailboxNews, now_ms: u64) -> Result<Option<Effect>> {
+/// that a `MailboxChoice` or a `MailboxDuty` carries; `by_peer`: another own device made the op.
+fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: bool, sealing: &mut Sealing<'_>, news: &mut MailboxNews, now_ms: u64) -> Result<Option<Effect>> {
     Ok(match body {
         SyncBody::ContactUpdate { account_id, nickname, verified } => {
             let nick = (!nickname.0.is_empty()).then(|| normalize_name(&nickname.0));
@@ -644,7 +651,16 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
             if lww_id(tx, sync_kind::CONTACT_ADDED, account_id)?.is_some() {
                 return Ok(None);
             }
+            // a removed mailbox is a released one: its key is held, so the next own set drops it
+            let slot: Option<u8> = tx.query_row("SELECT slot FROM mailbox_own WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
+            if let Some(slot) = slot {
+                account::release_slot(tx, sealing.sealer, &mut *sealing.rng, slot, crate::aks::tag_epoch(now_ms))?;
+                news.mailboxes_changed = true;
+            }
+            crate::account::drop_contact_sessions(tx, account_id)?;
             drop_contact_state(tx, account_id)?;
+            // nor is a removed contact served (§5.6); `receive` deletes its bucket after the commit
+            news.duties_changed |= mailbox_store::end_duty(tx, account_id)?;
             Some(Effect::ContactRemoved(*account_id))
         }
         SyncBody::ContactAdded(c) => {
@@ -685,7 +701,7 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
             Some(Effect::Other)
         }
         SyncBody::MailboxChoice(m) => {
-            *news = mailbox_store::apply_choice(tx, sealing, m, now_ms)?;
+            *news = mailbox_store::apply_choice(tx, sealing, m, by_peer, now_ms)?;
             Some(if news.mailboxes_changed { Effect::MailboxesChanged } else { Effect::Other })
         }
         SyncBody::MailboxDuty(d) => {
@@ -738,6 +754,12 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, sealing: 
             Some(Effect::SettingChanged)
         }
         SyncBody::ConversationSetting { conv_id, peer, disappearing_s } => {
+            // once a message that sets the timer is here, the messages decide (§4.1): the contact can
+            // set it too, and its message may have come before this op
+            let c = i64::from(hp_wire::session::ctype::DISAPPEARING);
+            if tx.query_row("SELECT EXISTS (SELECT 1 FROM message WHERE conv_id = ?1 AND content_type = ?2)", params![&conv_id[..], c], |r| r.get(0))? {
+                return Ok(None);
+            }
             put_timer(tx, conv_id, peer, *disappearing_s)?;
             Some(Effect::ConversationChanged(*conv_id))
         }
@@ -894,6 +916,7 @@ fn apply_op_in(
         }
         // one made here stands: it was just made, above every pair stored (as in `syncsm`)
         if session.is_some() && !aks_wins_here(tx, sealer, own, s, &op.id.device_id)? {
+            account::hold_lost_set_tx(tx, sealer, rng, &own.account, s, now_ms)?;
             return Ok(out);
         }
         let changed = session.is_some() && account::put_own_set_tx(tx, sealer, rng, &own.account, s, now_ms)?;
@@ -911,7 +934,7 @@ fn apply_op_in(
     }
     put_row(tx, own, kind, &key, op, now_ms)?;
     out.stored = true;
-    out.effect = apply_body(tx, own, &op.body, &mut Sealing { sealer, rng }, &mut out.mailbox, now_ms)?;
+    out.effect = apply_body(tx, own, &op.body, op.id.device_id != own.device, &mut Sealing { sealer, rng }, &mut out.mailbox, now_ms)?;
     for slot in std::mem::take(&mut out.mailbox.reassert) {
         remake(tx, own, sync_kind::MAILBOX_CHOICE, &[slot])?;
     }
@@ -1427,8 +1450,8 @@ pub fn rebuild(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
 /// The body of an op of step 6d's kinds, built from the state at `key` now (§4.2, §4.4): for
 /// [`make_op`] when that state changes here, and for re-sending. `None` when the state is gone.
 /// - `AksUpdate` (key: the own `account_id`): the own set that stands, with its `beacon_seed`.
-/// - `MailboxChoice` (key: the slot): the `mailbox_own` row (`listen_until_epoch` 0); a slot with
-///   no row is the released row: state 3, the account, the key, `asked_ms` and
+/// - `MailboxChoice` (key: the slot): the `mailbox_own` row (`listen_until_epoch` 0), `None` while
+///   its key is one that a newer own set dropped; a slot with no row is the released row: state 3, the account, the key, `asked_ms` and
 ///   `listen_until_epoch` all zeros (§4.4, "A released mailbox").
 /// - `MailboxDuty` (key: the owner): the `mailbox_duty` row.
 pub fn body_now(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncBody>> {
@@ -1441,6 +1464,11 @@ pub fn body_now(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncBody>>
         }
         sync_kind::MAILBOX_CHOICE => {
             let [slot] = *key else { return Err(IdentityError::Corrupt("sync key")) };
+            // a key that a newer own set dropped leaves no more (§4.3): the slot's next key has a
+            // newer op
+            if account::mailbox_dropped(conn, slot)? {
+                return Ok(None);
+            }
             Some(SyncBody::MailboxChoice(mailbox_store::choice_row(conn, sealer, slot)?))
         }
         sync_kind::MAILBOX_DUTY => mailbox_store::duty_row(conn, sealer, &arr(key, "sync key")?)?.map(SyncBody::MailboxDuty),
@@ -1831,7 +1859,7 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
         ans.send.extend(a.send_back);
         ans.effects.extend(a.effect);
         ans.mailbox = a.mailbox;
-        if let Some(Effect::Blocked(acc)) = a.effect {
+        if let Some(Effect::Blocked(acc) | Effect::ContactRemoved(acc)) = a.effect {
             store.relay().drop_bucket(BucketKind::Mailbox, &acc)?;
         }
         // a superseded or lost own set, a released mailbox key moved: sealed keys were deleted

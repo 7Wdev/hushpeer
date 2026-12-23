@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use hp_wire::consts::{ANCHOR_HOLD_QUOTA, BUNDLE_LEN, INVITE_TAG_QUOTA, STORE_ITEM_OVERHEAD};
 use hp_wire::{Bundle, BundleKind};
 
-/// A device of a mailbox owner: (the owner's account id, the device's index in its duty).
-pub type OwnerDevice = ([u8; 32], usize);
+/// A device of a mailbox owner: (the owner's account id, the device's id). Never its place in the
+/// owner's manifest, which moves when the owner adds or revokes a device.
+pub type OwnerDevice = ([u8; 32], [u8; 16]);
 
 /// Where a bundle is charged (spec §10.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,6 +54,9 @@ pub enum From {
 /// Eviction key, lowest evicted first (spec §10.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EvictKey {
+    /// M5a: whether the holder still has a copy to give. A bundle without one (handed over whole,
+    /// kept for its recipient alone) goes before every other.
+    pub has_copies: bool,
     pub rank: u8,
     pub postage_bits: u8,
     /// `floor(stored_expiry_min / 60)`: the remaining-lifetime hour, as an absolute hour, so the
@@ -74,14 +78,21 @@ pub struct Held {
     pub bundle: Bundle,
     pub copies: u8,
     pub store: StoreKind,
-    /// The header expiry, or for a mailbox copy arrival + 30 d (C3). Unix minutes.
+    /// When this copy goes, in Unix minutes: the header expiry; for a mailbox copy, arrival + 30 d
+    /// (C3); for a relay copy, and for an own bundle once given to a stranger, `relay_until_min`.
     pub stored_expiry_min: u32,
+    /// A relay copy's time (M5a §5.3): the header expiry, at most arrival + `BUNDLE_MAX_LIFETIME`
+    /// (72 h). Set once, at the arrival, so a copy that becomes a hold and a relay copy again is
+    /// not kept longer. For an own bundle: the header expiry, at most 72 h after it first went to a
+    /// stranger; then it is kept aside (`Stores::aside`).
+    pub relay_until_min: u32,
     pub from: From,
     pub arrival_seq: u64,
     pub eligible_at_ms: u64,
     pub uplinked: bool,
     pub postage_bits: u8,
-    /// Owner devices a non-acked bundle was handed to by D' (C2): (owner, device index).
+    /// Owner devices a non-acked bundle was handed to by D' (C2), each on a link proven to be
+    /// that device's (`Input::SetLinkDevices`): never by a neighbour's claim of its tags.
     pub handed: BTreeSet<OwnerDevice>,
     /// E2: received from a radio neighbour while this device is online; terminal on radio
     /// (oracle exchange and case D to its own recipient only).
@@ -89,14 +100,34 @@ pub struct Held {
     /// M4: an own bundle not yet sent on any link (since it was handed to the router). No peer
     /// can hold it, so a summary Bloom hit for it is a false positive.
     pub unsent: bool,
+    /// M5a: an own bundle whose last copies went over by L or F. From then on nothing tells it
+    /// from a relayed one (`acts_own`): it is decided, queued, listed and evicted as one, though it
+    /// stays charged to the own store.
+    pub handed_on: bool,
 }
 
 impl Held {
     pub fn key(&self) -> EvictKey {
-        EvictKey { rank: rank(&self.bundle), postage_bits: self.postage_bits, expiry_hour: self.stored_expiry_min / 60, arrival_seq: self.arrival_seq }
+        EvictKey { has_copies: self.copies > 0, rank: rank(&self.bundle), postage_bits: self.postage_bits, expiry_hour: self.stored_expiry_min / 60, arrival_seq: self.arrival_seq }
     }
     pub fn commit(&self) -> [u8; 8] {
         self.bundle.tags()[4]
+    }
+    /// Whether this is an own bundle that has not been handed over whole yet (M5a: after that its
+    /// author treats it as any relay would).
+    pub fn acts_own(&self) -> bool {
+        self.from == From::Own && !self.handed_on
+    }
+
+    /// Puts the copy in `store`, with that store's time (M5a §5.3): a relay copy's, or for an
+    /// anchor's hold the header expiry. A mailbox copy's time is set where it arrives.
+    pub fn place(&mut self, store: StoreKind) {
+        self.store = store;
+        match store {
+            StoreKind::Relay => self.stored_expiry_min = self.relay_until_min,
+            StoreKind::Anchor(_) | StoreKind::Reserved(_) | StoreKind::Own => self.stored_expiry_min = self.bundle.expiry(),
+            StoreKind::Mailbox(_) => {}
+        }
     }
 }
 
@@ -136,7 +167,12 @@ pub enum Admit {
 #[derive(Debug, Default)]
 pub struct Stores {
     pub held: BTreeMap<[u8; 16], Held>,
+    /// M5a §5.3: own bundles more than 72 h after they first went to a stranger. They count as
+    /// gone wherever `held` does (summary, free store, duplicates, acks) and are kept for case D
+    /// alone, until the ack or the header expiry. Charged to the own store.
+    pub aside: BTreeMap<[u8; 16], Held>,
     by_commit: BTreeMap<[u8; 8], BTreeSet<[u8; 16]>>,
+    /// The relay store in eviction order, with the own bundles handed on (`Held::handed_on`).
     relay_keys: BTreeSet<(EvictKey, [u8; 16])>,
     /// M4 §6.3: `Reserved` holds by their tag, ordered for N7's eviction (postage bits, then
     /// arrival), so an anchor keeps each reserved invite tag within `INVITE_TAG_QUOTA`.
@@ -149,6 +185,11 @@ pub struct Stores {
     mailbox_shared: BTreeMap<[u8; 16], BTreeSet<[u8; 32]>>,
     pub used_own: u64,
     pub used_relay: u64,
+    /// M5a: bytes of the own bundles handed on (also in `used_own`). They press on the relay store
+    /// as a relay's copies would, so that a full store drops them at the same time.
+    used_handed_on: u64,
+    /// M5a: bytes in `relay_keys` of bundles without a copy: the first to go, so room for others.
+    used_bare: u64,
     /// Bytes per mailbox owner (M5a §5.4); an owner holding nothing has no entry.
     pub used_mailbox: BTreeMap<[u8; 32], u64>,
     /// Bytes of all mailbox bundles: one in several owners' buckets is held, and counted, once.
@@ -175,10 +216,64 @@ impl Stores {
         self.by_commit.get(c).map(|s| s.iter().copied().collect()).unwrap_or_default()
     }
 
+    /// Puts an own bundle aside: without a copy, no longer acting as an own one, to its header expiry.
+    pub fn set_aside(&mut self, id: [u8; 16], mut h: Held) {
+        h.copies = 0;
+        h.handed_on = true;
+        h.stored_expiry_min = h.bundle.expiry();
+        self.aside.insert(id, h);
+    }
+
+    /// What this node has of `id` to send: the held copy, else the one kept aside.
+    pub fn kept(&self, id: &[u8; 16]) -> Option<&Held> {
+        self.held.get(id).or_else(|| self.aside.get(id))
+    }
+
+    /// All of them.
+    pub fn kept_all(&self) -> impl Iterator<Item = (&[u8; 16], &Held)> {
+        self.held.iter().chain(self.aside.iter().filter(|(id, _)| !self.held.contains_key(*id)))
+    }
+
+    pub fn aside_with_commit(&self, c: &[u8; 8]) -> Vec<[u8; 16]> {
+        self.aside.iter().filter(|(_, h)| h.commit() == *c).map(|(id, _)| *id).collect()
+    }
+
+    fn own_bytes(&self) -> u64 {
+        self.used_own + self.aside.len() as u64 * ITEM_SIZE
+    }
+
+    /// The free relay store, in bytes, as this device announces it. M5a: a bundle without a copy
+    /// leaves its room to any other. Own bundles count as relayed ones do, so that the number does
+    /// not change differently when an author hands its bundle on; but with room left it is never 0,
+    /// which would say "full".
+    pub fn relay_free(&self, quota: u64) -> u64 {
+        let room = (quota + self.used_bare).saturating_sub(self.used_relay + self.used_handed_on);
+        let even = (quota + self.used_bare).saturating_sub(self.used_relay + self.used_own);
+        if room >= ITEM_SIZE { even.max(1024) } else { room }
+    }
+
+    /// Changes a held bundle (its copies, `handed_on`) and keeps the indexes with it.
+    pub fn change(&mut self, id: &[u8; 16], f: impl FnOnce(&mut Held)) {
+        if let Some(mut h) = self.remove(id) {
+            f(&mut h);
+            self.index(*id, &h);
+            self.held.insert(*id, h);
+        }
+    }
+
     fn index(&mut self, id: [u8; 16], h: &Held) {
         self.by_commit.entry(h.commit()).or_default().insert(id);
+        if h.copies == 0 && (h.store == StoreKind::Relay || h.handed_on) {
+            self.used_bare += ITEM_SIZE;
+        }
         match h.store {
-            StoreKind::Own => self.used_own += ITEM_SIZE,
+            StoreKind::Own => {
+                self.used_own += ITEM_SIZE;
+                if h.handed_on {
+                    self.used_handed_on += ITEM_SIZE;
+                    self.relay_keys.insert((h.key(), id));
+                }
+            }
             StoreKind::Relay => {
                 self.used_relay += ITEM_SIZE;
                 self.relay_keys.insert((h.key(), id));
@@ -228,8 +323,17 @@ impl Stores {
                 self.by_commit.remove(&h.commit());
             }
         }
+        if h.copies == 0 && (h.store == StoreKind::Relay || h.handed_on) {
+            self.used_bare -= ITEM_SIZE;
+        }
         match h.store {
-            StoreKind::Own => self.used_own -= ITEM_SIZE,
+            StoreKind::Own => {
+                self.used_own -= ITEM_SIZE;
+                if h.handed_on {
+                    self.used_handed_on -= ITEM_SIZE;
+                    self.relay_keys.remove(&(h.key(), *id));
+                }
+            }
             StoreKind::Relay => {
                 self.used_relay -= ITEM_SIZE;
                 self.relay_keys.remove(&(h.key(), *id));
@@ -272,12 +376,22 @@ impl Stores {
         let key = h.key();
         match h.store {
             StoreKind::Own => {
-                if self.used_own + ITEM_SIZE > q.own {
-                    return Admit::Refused("own store full");
+                while self.own_bytes() + ITEM_SIZE > q.own {
+                    // M5a §5.3: one past its 72 h first, the oldest
+                    if let Some(old) = self.aside.iter().min_by_key(|(_, h)| h.arrival_seq).map(|(id, _)| *id) {
+                        self.aside.remove(&old);
+                        evicted.push(old);
+                        continue;
+                    }
+                    // M5a: before, a bundle handed over whole was gone; now it makes room
+                    let bare = self.relay_keys.iter().take_while(|(k, _)| !k.has_copies).map(|(_, x)| *x).find(|x| self.held.get(x).is_some_and(|b| b.store == StoreKind::Own));
+                    let Some(lid) = bare else { return Admit::Refused("own store full") };
+                    self.remove(&lid);
+                    evicted.push(lid);
                 }
             }
             StoreKind::Relay => {
-                while self.used_relay + ITEM_SIZE > q.relay {
+                while self.used_relay + self.used_handed_on + ITEM_SIZE > q.relay {
                     let Some(&(lk, lid)) = self.relay_keys.iter().next() else { return Admit::Refused("relay quota") };
                     if key < lk {
                         return Admit::Refused("lower than every stored bundle");
@@ -469,7 +583,7 @@ impl Stores {
 
     /// `used ≤ quota` for every store (check 7), and for an anchor's holds (M4 §6.1, §6.3).
     pub fn within(&self, q: &Quotas) -> bool {
-        self.used_own <= q.own
+        self.own_bytes() <= q.own
             && self.used_relay <= q.relay
             && self.used_mailbox_total <= q.mailbox_total
             && self.used_mailbox.iter().all(|(o, &u)| u <= self.mailbox_quota(o, q))

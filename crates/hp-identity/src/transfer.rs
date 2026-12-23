@@ -312,6 +312,26 @@ impl Account {
         spk_seed: &SecretBytes<32>,
         items: Vec<StateItem>,
     ) -> Result<(Store, Account)> {
+        let (pending, account) = Self::create_from_link_pending(dir, vault, auth, rng, now_ms, device, spk_record, spk_seed, items)?;
+        Ok((pending.finalize()?, account))
+    }
+
+    /// As [`Self::create_from_link`], but the store stays in its temporary directory, committed
+    /// and not renamed into place: N renames it (`PendingStore::finalize`) only once E has
+    /// confirmed `Stored`, and deletes it (`PendingStore::abandon`) on an `Abort` before that
+    /// (M5a §2.5 step 4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_from_link_pending(
+        dir: &Path,
+        vault: &mut dyn KeyVault,
+        auth: &mut dyn UserAuth,
+        rng: &mut dyn CryptoRng,
+        now_ms: u64,
+        device: DeviceKeys,
+        spk_record: &[u8],
+        spk_seed: &SecretBytes<32>,
+        items: Vec<StateItem>,
+    ) -> Result<(hp_store::PendingStore, Account)> {
         // the own part first, checked before anything is written
         let mut it = items.into_iter();
         let root = match it.next() {
@@ -384,11 +404,13 @@ impl Account {
                 params![spk.spk_id, spk.created_at as i64, spk_record, spk_sealed],
             )?;
             tx.execute("INSERT INTO rotation_state (id) VALUES (1)", [])?;
+            // §2.5 step 6: its sessions are still to be set up. The commit that writes the
+            // set-ups clears it, so a stop before that makes them at the next start
+            tx.execute("INSERT INTO link_setup_pending (id) VALUES (1)", [])?;
             Ok(())
         })?;
         import(store, &account, rest, &linked_by, now_ms, rng)?;
-        let store = pending.finalize()?;
-        Ok((store, account))
+        Ok((pending, account))
     }
 }
 
@@ -592,7 +614,8 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
                 sql.push(("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)".to_string(), vec![V::Text(k.to_string()), V::Blob(v)]));
             }
             StateItem::ConversationSetting { conv_id, peer, disappearing_s } => sql.push((
-                "INSERT INTO conversation (conv_id, kind, peer_account_id, disappearing_s) VALUES (?1, 1, ?2, ?3)".to_string(),
+                // §4.1: the message that set the timer is not here, so the timer is also the base
+                "INSERT INTO conversation (conv_id, kind, peer_account_id, disappearing_s, timer_base_s) VALUES (?1, 1, ?2, ?3, ?3)".to_string(),
                 vec![b(conv_id), b(peer), i(i64::from(*disappearing_s))],
             )),
             // held mailbox keys stay on the device that holds them (§5.2): what a mailbox holds
@@ -654,10 +677,14 @@ fn import(store: &mut Store, account: &Account, items: Vec<StateItem>, linked_by
             StateItem::Invite(_) | StateItem::InvitePrekey { .. } | StateItem::Padding(_) | StateItem::End { .. } => {}
         }
     }
-    txn(store, |tx, _| {
+    txn(store, |tx, sealer| {
         for (q, args) in &sql {
             tx.execute(q, hp_store::sql::params_from_iter(args.iter()))?;
         }
+        // the old mailbox keys stay on the device that holds them, and its rows' marks are not in
+        // the records: a row's key that is not in the set may be one that a newer set dropped, so
+        // this device publishes none of those (§4.3); the set of the device that may tells it
+        crate::account::mark_dropped_tx(tx, sealer, &account.account_id, true)?;
         for d in &others {
             crate::syncstore::mark_linked(tx, d)?;
         }
