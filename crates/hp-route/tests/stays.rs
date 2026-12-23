@@ -1256,3 +1256,25 @@ fn a_bundle_for_the_peer_is_not_held_back_for_good_by_a_false_positive() {
     assert!(t.to_session.contains(&(1, id)), "not delivered in an hour on a standing link");
     assert!(t.now - up < 120_000, "{} s", (t.now - up) / 1000);
 }
+
+/// The clock was ahead at the hand-over and is right again at the start: the 72 h go from the start,
+/// as a relay's do, and only once.
+#[test]
+fn a_hand_over_in_the_future_ends_as_a_relays_copy() {
+    let x = long_x(8);
+    let id = *x.bundle_id();
+    let now = T0 + H;
+    let mut kept = OwnKept { given_ms: now + 20 * 24 * H, copies: 4, handed_on: false, place: OwnPlace::Held };
+    for (start, held) in [(now, true), (now + 71 * H, true), (now + 73 * H, false)] {
+        let mut r = node(params(), 1, start);
+        r.step(Input::OwnAgain { bundle: x.clone(), ack_secret: None, kept: Some(kept) }, start, &mut TestRng::seeded(3));
+        assert_eq!(r.holds(&id), held, "{} h after the first start", (start - now) / H);
+        for c in r.persist_changes() {
+            if let PersistChange::Own { kept: Some(k), .. } = c {
+                kept = k;
+            }
+        }
+        r.step(Input::Tick, now + 73 * H, &mut TestRng::seeded(3));
+        assert!(!r.holds(&id));
+    }
+}

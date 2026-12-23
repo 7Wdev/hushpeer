@@ -2010,6 +2010,12 @@ impl Router {
         if let Some(s) = secret {
             self.own_secrets.insert(commit_of(&s), s);
         }
+        if let Some(k) = kept {
+            self.persisted_own.insert(id, k);
+        }
+        // written with a clock that was ahead: from now, as a relay's copy (`restore`), and it is
+        // written again, so that the next start does not begin it anew
+        let kept = kept.map(|k| OwnKept { given_ms: k.given_ms.min(now_ms), ..k });
         let seq = self.stores.next_seq();
         let pb = postage_bits(b.bundle_id(), b.postage_nonce()) as u8;
         let until = kept.map_or(b.expiry(), |k| self.relay_until(&b, k.given_ms));
@@ -2032,9 +2038,6 @@ impl Router {
             had: BTreeSet::new(),
             bundle: b,
         };
-        if let Some(k) = kept {
-            self.persisted_own.insert(id, k);
-        }
         let now_min = min_of(now_ms);
         let place = kept.map_or(OwnPlace::Held, |k| k.place);
         if place == OwnPlace::Dropped

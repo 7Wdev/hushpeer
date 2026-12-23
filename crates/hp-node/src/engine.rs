@@ -325,6 +325,9 @@ struct Live {
     own_after: Vec<OwnUnseen>,
     /// The last relay commit failed: the frames that go with it wait (`Engine::store_and_flush`).
     relay_behind: bool,
+    /// Own bundles that have ended in the router. The row of each in `relay.db` goes once the outbox
+    /// row has gone (`write_relay`).
+    own_ended: BTreeSet<[u8; 16]>,
     built_rows: Vec<(i64, Bundle, Vec<u64>)>,
     purged: Vec<[u8; 16]>,
     carried: Vec<[u8; 16]>,
@@ -1104,6 +1107,7 @@ impl Engine {
             no_ack_after: Vec::new(),
             own_after,
             relay_behind: false,
+            own_ended: BTreeSet::new(),
             built_rows: Vec::new(),
             purged: Vec::new(),
             carried: Vec::new(),
@@ -2379,14 +2383,20 @@ impl Engine {
             if self.crash_here(1) {
                 return false;
             }
-            if let Some(live) = self.live.as_mut()
-                && let Err(e) = live.persist_relay(now)
-            {
-                err(&self.ev, None, ErrorKind::Storage, &format!("relay commit: {e:?}"));
-                return true;
+            if let Some(live) = self.live.as_mut() {
+                let was_behind = live.relay_behind;
+                if let Err(e) = live.persist_relay(now) {
+                    // told once, not at each new try
+                    if !was_behind {
+                        err(&self.ev, None, ErrorKind::Storage, &format!("relay commit: {e:?}"));
+                    }
+                    return true;
+                }
             }
         }
         if let Some(live) = self.live.as_mut() {
+            // also when what could not be written is gone by itself (its ack came): nothing waits
+            live.relay_behind = false;
             live.flush_frames(self.links.as_ref(), now);
         }
         true
@@ -2562,6 +2572,8 @@ impl Engine {
             live.id_missed = id_missed;
             // what an own device read is not said twice: the next commit writes it
             live.own_reads = own_reads;
+            // these bundles are over: the next commit deletes their rows
+            live.purged = purged;
             // nor did any frame leave
             live.read_sent.clear();
             // the mark says whether they were written: a checkpoint can fail after the commit
@@ -3574,17 +3586,30 @@ impl Live {
     /// Writes the router's relay-store changes in one relay transaction (M3 spec §5.2). Buckets:
     /// `Carried` for relay copies, `Mailbox` with the owner index (u64 BE) for mailbox copies.
     fn router_has_changes(&self) -> bool {
-        self.router.persist_pending()
+        self.router.persist_pending() || self.own_ended.iter().any(|id| !self.in_outbox(id))
+    }
+
+    /// Whether the outbox has a row for this bundle. A store that cannot say counts as yes.
+    fn in_outbox(&self, bundle_id: &[u8; 16]) -> bool {
+        self.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM outbox WHERE bundle_id = ?1)", [&bundle_id[..]], |r| r.get(0)).unwrap_or(true)
     }
 
     /// The router's store changes, in one relay transaction (M3 spec §5.2). If it fails they wait for
     /// the next one.
     fn persist_relay(&mut self, now: u64) -> Result<(), hp_store::StoreError> {
         let changes = self.router.persist_changes();
-        if changes.is_empty() {
-            return Ok(());
+        // Of an own bundle that has ended, the row here goes after the one in the outbox: a stop
+        // between the two would bring its author back as if no stranger had had it (M5a §5.3)
+        for c in &changes {
+            if let PersistChange::Own { id, kept } = c {
+                if kept.is_none() { self.own_ended.insert(*id) } else { self.own_ended.remove(id) };
+            }
         }
-        let r = self.write_relay(&changes, now);
+        let gone: Vec<[u8; 16]> = self.own_ended.iter().filter(|id| !self.in_outbox(id)).copied().collect();
+        let r = self.write_relay(&changes, &gone, now);
+        if r.is_ok() {
+            self.own_ended.retain(|id| !gone.contains(id));
+        }
         self.relay_behind = r.is_err();
         if self.relay_behind {
             self.router.persist_failed();
@@ -3592,7 +3617,7 @@ impl Live {
         r
     }
 
-    fn write_relay(&mut self, changes: &[PersistChange], now: u64) -> Result<(), hp_store::StoreError> {
+    fn write_relay(&mut self, changes: &[PersistChange], gone: &[[u8; 16]], now: u64) -> Result<(), hp_store::StoreError> {
         let q = self.router.quotas();
         let item = 7 + 480 + hp_wire::consts::RELAY_ITEM_OVERHEAD;
         let relay = self.store.relay();
@@ -3630,8 +3655,9 @@ impl Live {
                         OwnPlace::Dropped => 2,
                     },
                 })),
-                PersistChange::Own { id, kept: None } => Some(RelayOp::RemoveOwn { item_id: id }),
+                PersistChange::Own { kept: None, .. } => None,
             })
+            .chain(gone.iter().map(|item_id| RelayOp::RemoveOwn { item_id }))
             .collect();
         let rejected = relay.apply(&ops)?;
         if rejected > 0 {
@@ -12387,5 +12413,160 @@ mod given_tests {
         for d in dirs {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+
+    /// The change that could not be written is undone by itself (its ack came), and the
+    /// disk works again: the links must be served again.
+    #[test]
+    fn links_are_served_again_once_what_could_not_be_written_is_gone() {
+        let o = linked("behind", 93);
+        let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
+        let mut rng = TestRng::seeded(9);
+        hp_session::store::commit_rows(&mut store_e, &mut { dev_e }, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop(store_e);
+        let now = T0 + HOUR;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now);
+        eng.store_and_flush(now);
+        eng.live.as_mut().unwrap().store.relay().fail_writes_for_test(true).unwrap();
+        // a foreign bundle arrives and cannot be written
+        let secret = [3u8; 16];
+        let mut b = Bundle::new(
+            BundleKind::Msg,
+            BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: (now / 60_000) as u32 + 24 * 60, postage_nonce: [0; 8], tags: [[1; 8], [2; 8], [3; 8], [4; 8], hp_route::commit_of(&secret)], payload: Payload::Sealed(Box::new([5; 408])) },
+        )
+        .unwrap();
+        b.set_postage_nonce(hp_crypto::postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
+        let live = eng.live.as_mut().unwrap();
+        let outs = live.router.step(RIn::OracleBundle { bundle: b }, now, &mut rng);
+        live.handle_router(outs, now, &mut rng);
+        eng.store_and_flush(now);
+        assert!(eng.live.as_ref().unwrap().relay_behind);
+        // its ack
+        let live = eng.live.as_mut().unwrap();
+        let outs = live.router.step(RIn::OracleAck { ack_secret: secret }, now, &mut rng);
+        live.handle_router(outs, now, &mut rng);
+        // the disk works again
+        live.store.relay().fail_writes_for_test(false).unwrap();
+        eng.commit_and_release();
+        // a new link, an hour of ticks
+        eng.live.as_mut().unwrap().router.step(RIn::LinkUp { link: 7, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, now, &mut rng);
+        let mut n = 0;
+        for k in 0..3_600u64 {
+            let at = now + k * 1_000;
+            let live = eng.live.as_mut().unwrap();
+            let outs = live.router.step(RIn::Tick, at, &mut rng);
+            live.handle_router(outs, at, &mut rng);
+            live.pull_links(&[7].into(), at, &mut rng);
+            n += live.frames.len();
+            eng.store_and_flush(at);
+        }
+        let behind = eng.live.as_ref().unwrap().relay_behind;
+        drop((eng, rt));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        assert!(n > 0 && !behind, "{n} frames in an hour, relay_behind {behind}");
+    }
+
+    /// M5a §5.3: an own bundle's row in `relay.db` goes after its row in the outbox. The other way
+    /// round, a stop in between brings its author back as new. `failed`: the main commit with the
+    /// ack failed; else a tick comes between the ack and the main commit. Returns the row left in
+    /// `relay.db`, the bundle's copies before the stop, and those after the next start.
+    fn acked_then_stopped(failed: bool) -> (Option<OwnRow>, u8, Option<u8>) {
+        let o = linked(if failed { "ack-failed" } else { "ack-batch" }, 94);
+        let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
+        let mut rng = TestRng::seeded(9);
+        let secret = [6u8; 16];
+        let mut b = Bundle::new(
+            BundleKind::Msg,
+            BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: (T0 / 60_000) as u32 + 3 * 24 * 60, postage_nonce: [0; 8], tags: [[1; 8], [1; 8], [1; 8], [1; 8], hp_route::commit_of(&secret)], payload: Payload::Sealed(Box::new([1; 408])) },
+        )
+        .unwrap();
+        b.set_postage_nonce(hp_crypto::postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
+        let id = *b.bundle_id();
+        store_e
+            .transaction(|tx, _| {
+                Ok(tx.execute(
+                    "INSERT INTO outbox (envelope, to_account, created_ms, bundle, bundle_id, expiry_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![&[1u8; 408][..], &B[..], T0 as i64, b.encode().to_vec(), &id[..], i64::from(b.expiry()) * 60_000],
+                )?)
+            })
+            .unwrap();
+        hp_session::store::commit_rows(&mut store_e, &mut { dev_e }, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop(store_e);
+        let now = T0 + HOUR;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now);
+        assert!(meet(&mut eng, now, 40) >= 1);
+        let before = kept(&mut eng, &id).unwrap().copies;
+        let at = now + 41_000;
+        let live = eng.live.as_mut().unwrap();
+        let outs = live.router.step(RIn::OracleAck { ack_secret: secret }, at, &mut rng);
+        live.handle_router(outs, at, &mut rng);
+        assert_eq!(live.purged, vec![id]);
+        if failed {
+            let sql = |e: &Engine, s: &str| e.live.as_ref().unwrap().store.conn().execute_batch(s).unwrap();
+            sql(&eng, "CREATE TEMP TRIGGER full BEFORE DELETE ON main.outbox BEGIN SELECT RAISE(ABORT, 'full'); END;");
+            eng.commit_and_release();
+            sql(&eng, "DROP TRIGGER full;");
+            eng.commit_and_release();
+        }
+        eng.tick(at);
+        if failed {
+            eng.commit_and_release();
+        }
+        let own_row = kept(&mut eng, &id);
+        // the engine stops here
+        let Engine { plat, .. } = eng;
+        drop(rt);
+        let (eng, rt) = start(&dirs[0], plat.vault, at + 1_000);
+        let after = eng.live.as_ref().unwrap().router.stores().held.get(&id).map(|h| h.copies);
+        drop((eng, rt));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        (own_row, before, after)
+    }
+
+    #[test]
+    fn an_ack_whose_commit_failed_does_not_give_the_copies_back() {
+        let (row, before, after) = acked_then_stopped(true);
+        assert!(after.is_none_or(|a| a == before), "relay row {row:?}, copies before {before}, after the start {after:?}");
+    }
+
+    #[test]
+    fn a_stop_right_after_an_ack_does_not_give_the_copies_back() {
+        let (row, before, after) = acked_then_stopped(false);
+        assert!(after.is_none_or(|a| a == before), "relay row {row:?}, copies before {before}, after the start {after:?}");
+    }
+
+    /// One storage error of `relay.db` is told once, not at every tick.
+    #[test]
+    fn a_relay_store_that_fails_is_told_once() {
+        let o = linked("told-once", 95);
+        let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
+        let mut rng = TestRng::seeded(9);
+        let ids = queue(&mut store_e, &[3]);
+        hp_session::store::commit_rows(&mut store_e, &mut { dev_e }, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop(store_e);
+        let now = T0 + HOUR;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now);
+        let (ev, mut got) = mpsc::unbounded_channel();
+        eng.ev = ev;
+        eng.live.as_mut().unwrap().store.relay().fail_writes_for_test(true).unwrap();
+        meet(&mut eng, now, 40);
+        for _ in 0..240 {
+            eng.store_and_flush(now + 41_000);
+        }
+        let mut n = 0;
+        while got.try_recv().is_ok() {
+            n += 1;
+        }
+        let _ = ids;
+        drop((eng, rt));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        assert!(n <= 1, "{n} events in a minute of ticks");
     }
 }
