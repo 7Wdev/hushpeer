@@ -131,3 +131,62 @@ fn a_chunk_of_a_pointer_that_is_here_finds_room() {
     assert_eq!(w.hears(&[forged], 2), (vec!["HoldFull"], 0));
     assert_eq!(w.hears(&chunks, 2), (all(chunks.len(), "held"), 1));
 }
+
+/// The chunks and the pointer of A's next text of `len` bytes (the pointer goes last; copies of the
+/// setup may come before it).
+fn long_text(w: &mut W, len: usize) -> (Vec<Env>, Env) {
+    let msg = w.text(len);
+    (msg.iter().filter(|e| matches!(Envelope::decode(*e), Ok(Envelope::Chunk(_)))).copied().collect(), *msg.last().unwrap())
+}
+
+/// The limit on what is held stands also for the chunks of pointers that are here: a contact that
+/// sends pointers and all their chunks but one can't fill this device's memory and store.
+#[test]
+fn chunks_that_wait_for_one_that_never_comes_stay_within_a_limit() {
+    let mut w = W::new(5);
+    let setup = w.setup();
+    w.hears(&setup, 1);
+    let mut held = 0;
+    for _ in 0..100 {
+        let (chunks, pointer) = long_text(&mut w, 30_000);
+        assert_eq!(w.hears(&[pointer], 2).0, vec!["ok"]);
+        held += w.hears(&chunks[1..], 2).0.iter().filter(|r| **r == "held").count();
+    }
+    eprintln!("[hold] {held} chunks of 100 unfinished messages held, {} kB", held * 408 / 1000);
+    assert!(held <= 2 * HELD_ENVELOPES_MAX as usize, "{held}");
+}
+
+/// A chunk's content id travels in the clear. Somebody who saw one go by sends another in its
+/// place, which comes first: the message opens all the same when its own chunks are here, whether
+/// its pointer came first or last.
+#[test]
+fn a_made_up_chunk_does_not_cost_the_message() {
+    let mut lost = Vec::new();
+    for pointer_first in [true, false] {
+        for made_up in 0..2 {
+            let mut w = W::new(6);
+            let setup = w.setup();
+            w.hears(&setup, 1);
+            let (chunks, pointer) = long_text(&mut w, 2_000);
+            let mut opened = 0;
+            if pointer_first {
+                opened += w.hears(&[pointer], 2).1;
+            }
+            if made_up == 1 {
+                let mut e = chunks[0];
+                e[100] ^= 1;
+                w.hears(&[e], 2);
+            }
+            opened += w.hears(&chunks, 3).1;
+            if !pointer_first {
+                opened += w.hears(&[pointer], 3).1;
+            }
+            // and once more, as another relay would bring them
+            opened += w.hears(&chunks, 4).1;
+            if opened != 1 {
+                lost.push((if pointer_first { "pointer first" } else { "pointer last" }, if made_up == 1 { "one made-up chunk" } else { "none made up" }, opened));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{lost:?}");
+}
