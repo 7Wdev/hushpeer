@@ -17,6 +17,10 @@
 //! the outbox, deletes the row. A stop in between leaves the row, and the next start makes the
 //! sends again: once in effect, since none of them left before that commit.
 //!
+//! The user's own acceptance of a request on a reusable link (`AnswerRequest`; orch's ruling
+//! 7985128225) waits here too: the transaction that accepts it writes its row with the sends
+//! already marked, since nothing is left to apply.
+//!
 //! The object is sealed under the column key, as key rows are: an address key set carries keys.
 //! The row key binds the cleartext columns, so a payload cannot be moved to another op, peer,
 //! type or sender. Nothing here logs.
@@ -36,6 +40,9 @@ pub(crate) const OP_CONTROL: u8 = 0;
 pub(crate) const OP_REQUEST: u8 = 1;
 /// A peer's acknowledgement of this device's request (no payload).
 pub(crate) const OP_PEER_ACK: u8 = 2;
+/// A request on a reusable link that the user accepted, its peer the requester; the payload is
+/// `session_id (16) ‖ reply_tag (8)`. Written by the acceptance itself, with its sends marked.
+pub(crate) const OP_ANSWER: u8 = 3;
 
 /// The `sends` column, set by the transaction that applies the op: the own identity to the peer.
 pub(crate) const SEND_IDENTITY: u8 = 1;
@@ -138,14 +145,14 @@ pub(crate) fn load(store: &mut Store) -> Vec<Waiting> {
     let mut out = Vec::with_capacity(raw.len());
     let mut bad = Vec::new();
     for (id, op, peer, ct, from, sealed, sends) in raw {
-        let op = u8::try_from(op).ok().filter(|o| matches!(*o, OP_CONTROL | OP_REQUEST | OP_PEER_ACK));
+        let op = u8::try_from(op).ok().filter(|o| matches!(*o, OP_CONTROL | OP_REQUEST | OP_PEER_ACK | OP_ANSWER));
         let peer = <[u8; 32]>::try_from(peer.as_slice()).ok();
         let ct = u8::try_from(ct).ok().filter(|c| if op == Some(OP_CONTROL) { waits(*c) } else { *c == 0 });
         let from = match from {
             None => Some(None),
             Some(d) => <[u8; 16]>::try_from(d.as_slice()).ok().map(Some),
         };
-        let sends = u8::try_from(sends).ok().filter(|s| *s <= SEND_IDENTITY | SEND_JOIN_QUEUE | SEND_ACK);
+        let sends = u8::try_from(sends).ok().filter(|s| *s <= SEND_IDENTITY | SEND_JOIN_QUEUE | SEND_ACK && (op != Some(OP_ANSWER) || *s != 0));
         let (Some(op), Some(peer), Some(ct), Some(from), Some(sends)) = (op, peer, ct, from, sends) else {
             bad.push(id);
             continue;

@@ -1286,6 +1286,11 @@ pub fn invite_protection(store: &Store, invite_id: i64) -> Result<(bool, u8)> {
 /// The user accepts a stored request on a reusable link (§6.8): provisional contact and session.
 /// Returns the session id and the session state for the session layer to send the acknowledgement.
 pub fn accept_request(store: &mut Store, request_id: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<([u8; 32], [u8; 16], Vec<u8>)> {
+    accept_request_in(store, request_id, now_ms, rng, None)
+}
+
+/// As [`accept_request`], with `then` in the transaction that accepts the request (M5a §7.7).
+pub fn accept_request_in(store: &mut Store, request_id: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng, then: InApply<'_>) -> Result<([u8; 32], [u8; 16], Vec<u8>)> {
     let (invite_id, requester, name, sealed): (i64, Vec<u8>, String, Vec<u8>) = store.conn().query_row(
         "SELECT invite_id, requester_id, display_name, body_sealed FROM request WHERE request_id = ?1",
         [&request_id[..]],
@@ -1297,9 +1302,18 @@ pub fn accept_request(store: &mut Store, request_id: &[u8; 16], now_ms: u64, rng
     let sid = txn(store, |tx, seal| {
         let sid = create_provisional(tx, seal, rng, &requester, &name, invite_id, &u.device_id, &u.dik_pub, u.ids, &u.session_state, now_ms)?;
         tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])?;
+        in_apply(tx, then)?;
         Ok(sid)
     })?;
     Ok((requester, sid, u.session_state))
+}
+
+/// The requester of a stored request, and the id of the session that accepting it makes.
+pub fn request_session(store: &Store, request_id: &[u8; 16]) -> Result<([u8; 32], [u8; 16])> {
+    let (requester, sealed): (Vec<u8>, Vec<u8>) =
+        store.conn().query_row("SELECT requester_id, body_sealed FROM request WHERE request_id = ?1", [&request_id[..]], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let packed = store.sealer().open("request", "body_sealed", request_id, &sealed)?;
+    Ok((arr(&requester, "requester_id")?, unpack_request(packed.expose_secret())?.ids.0))
 }
 
 /// The user declines a stored request.

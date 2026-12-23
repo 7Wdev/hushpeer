@@ -191,7 +191,7 @@ fn case(k: usize, who: usize, at: CrashAt, ca: ConvId, cc: ConvId) -> (String, b
 /// that order), before its `k`-th waiting request or ack, or (orch's ruling 7812318125) after
 /// its `k`-th op that left sends waiting, before the commit that carries them. After the restart, which applies what waited, both hold the other as a contact and a
 /// message from A reaches C.
-fn join_case(i: usize, who: usize, at: CrashAt) -> (String, bool) {
+fn join_case(i: usize, who: usize, at: CrashAt, reusable: bool) -> (String, bool) {
     let dirs: Vec<PathBuf> = (0..3).map(|j| base().join(format!("join{i}-{j}"))).collect();
     for d in &dirs {
         let _ = std::fs::remove_dir_all(d);
@@ -203,9 +203,15 @@ fn join_case(i: usize, who: usize, at: CrashAt) -> (String, bool) {
         x.must(60, "AccountReady", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
     }
     let a = n[0].as_mut().unwrap();
-    a.tx.send(Command::CreateInvite { reusable: false });
+    a.tx.send(Command::CreateInvite { reusable });
     let link = a.must(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
     n[2].as_mut().unwrap().tx.send(Command::OpenInvite { link });
+    if reusable {
+        // a reusable link's request waits for A's user
+        let a = n[0].as_mut().unwrap();
+        let id = a.must(120, "C's request", |e| if let Event::ContactRequest { id, .. } = e { Some(*id) } else { None });
+        a.tx.send(Command::AnswerRequest { id, accept: true });
+    }
     let crashed = n[who].as_mut().unwrap().wait(300, "the crash point", |e| matches!(e, Event::Error { detail, .. } if detail.starts_with("crash point")).then_some(())).is_some();
     if crashed {
         drop(n[who].take());
@@ -239,9 +245,10 @@ fn join_case(i: usize, who: usize, at: CrashAt) -> (String, bool) {
         }
     }
     let line = format!(
-        "{} {:?} in a join: crash {}; contact at A {}, at C {}; A's message {}",
+        "{} {:?} in a join{}: crash {}; contact at A {}, at C {}; A's message {}",
         ["A", "B", "C"][who],
         at,
+        if reusable { " on a reusable link" } else { "" },
         if crashed { "hit" } else { "NOT REACHED" },
         if ca.is_some() { "yes" } else { "NO" },
         if cc.is_some() { "yes" } else { "NO" },
@@ -283,20 +290,22 @@ fn crash_points_through_the_engine() {
     // manifest (the provisional contact's confirmation) and before C's prekey record. Orch's
     // ruling 7812318125: the inviter A before C's request and the joiner C before A's ack; A
     // after accepting C's request (its ack not yet in the outbox), A after making C final (its
-    // identity not yet in the outbox), C after A's ack (its identity not yet in the outbox)
+    // identity not yet in the outbox), C after A's ack (its identity not yet in the outbox). Orch's
+    // ruling 7985128225: on a reusable link, A right after its user accepts C's request
     let joins = [
-        (2, CrashAt::BeforeIdentityOp(1)),
-        (2, CrashAt::BeforeIdentityOp(3)),
-        (0, CrashAt::BeforeIdentityOp(1)),
-        (0, CrashAt::BeforeIdentityOp(2)),
-        (0, CrashAt::BeforeJoinOp(1)),
-        (2, CrashAt::BeforeJoinOp(1)),
-        (0, CrashAt::AfterIdentityOp(1)),
-        (0, CrashAt::AfterIdentityOp(2)),
-        (2, CrashAt::AfterIdentityOp(1)),
+        (2, CrashAt::BeforeIdentityOp(1), false),
+        (2, CrashAt::BeforeIdentityOp(3), false),
+        (0, CrashAt::BeforeIdentityOp(1), false),
+        (0, CrashAt::BeforeIdentityOp(2), false),
+        (0, CrashAt::BeforeJoinOp(1), false),
+        (2, CrashAt::BeforeJoinOp(1), false),
+        (0, CrashAt::AfterIdentityOp(1), false),
+        (0, CrashAt::AfterIdentityOp(2), false),
+        (2, CrashAt::AfterIdentityOp(1), false),
+        (0, CrashAt::AfterIdentityOp(1), true),
     ];
-    for (i, (who, at)) in joins.into_iter().enumerate() {
-        let (line, ok) = join_case(i, who, at);
+    for (i, (who, at, reusable)) in joins.into_iter().enumerate() {
+        let (line, ok) = join_case(i, who, at, reusable);
         eprintln!("{} {line}", if ok { "PASS" } else { "FAIL" });
         all &= ok;
     }

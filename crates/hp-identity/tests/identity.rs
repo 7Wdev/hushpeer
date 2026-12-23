@@ -651,3 +651,39 @@ fn the_callers_statement_is_committed_with_an_accepted_request() {
     assert_eq!(account::process_request_in(&mut a.store, &a.account, &q, &mut op, T0, &mut a.rng, Some(&ok)).unwrap().0, RequestOutcome::ResendAck(ack));
     assert_eq!(ran.get(), 1);
 }
+
+/// Orch's ruling 7985128225: the user's own acceptance of a request on a reusable link carries the
+/// caller's statement, which can name the session before it is made.
+#[test]
+fn the_callers_statement_is_committed_with_the_users_acceptance() {
+    use std::cell::Cell;
+    let mut a = Node::new("in-ans-a", 97);
+    let ran = Cell::new(0);
+    let ok = |_: &hp_store::sql::Transaction<'_>| {
+        ran.set(ran.get() + 1);
+        Ok(())
+    };
+    let fail = |_: &hp_store::sql::Transaction<'_>| Err(hp_store::sql::Error::InvalidQuery);
+    let (_, link, bundle) = invite(&mut a, InviteKind::Reusable, None);
+    let r = Node::new("in-ans-r", 98);
+    let who = r.account.account_id;
+    let q = make_request(&link, &bundle, &Req::from_node(&r, "R"), &mut TestRng::seeded(99));
+    let mut op = StubOpener { opened: 0 };
+    let id = match account::process_request(&mut a.store, &a.account, &q, &mut op, T0, &mut a.rng).unwrap().0 {
+        RequestOutcome::Stored { request_id, .. } => request_id,
+        other => panic!("{other:?}"),
+    };
+    let named = account::request_session(&a.store, &id).unwrap();
+    // a failing statement takes the acceptance with it: the request still waits for the user
+    assert!(account::accept_request_in(&mut a.store, &id, T0 + 1, &mut a.rng, Some(&fail)).is_err());
+    assert_eq!(account::contact_state(&a.store, &who).unwrap(), None, "rolled back with the statement");
+    let sessions = |a: &Node| a.store.conn().query_row("SELECT count(*) FROM session", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(sessions(&a), 0);
+    assert_eq!(account::request_session(&a.store, &id).unwrap(), named);
+    let (requester, sid, _) = account::accept_request_in(&mut a.store, &id, T0 + 1, &mut a.rng, Some(&ok)).unwrap();
+    assert_eq!((requester, sid), named);
+    assert_eq!((ran.get(), sessions(&a), account::contact_state(&a.store, &who).unwrap()), (1, 1, Some(true)));
+    // nothing left to accept: the statement does not run
+    assert!(account::accept_request_in(&mut a.store, &id, T0 + 2, &mut a.rng, Some(&ok)).is_err());
+    assert_eq!(ran.get(), 1);
+}

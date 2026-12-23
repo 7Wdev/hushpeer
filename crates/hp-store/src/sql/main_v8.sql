@@ -95,10 +95,12 @@ CREATE UNIQUE INDEX address_key_set_key ON address_key_set (account_id, aks_vers
 -- the op sends something (orch's ruling 7812318125), sets `sends`; the next main commit, which
 -- writes those sends to the outbox, deletes it. At a start, rows with `sends` = 0 are applied
 -- and the others' sends are made again, before anything else.
+-- The user's own acceptance of a request on a reusable link writes its row itself, with `sends`
+-- set (orch's ruling 7985128225).
 -- row_key = u64_be(id) ‖ u8(op) ‖ peer ‖ u8(ctype) ‖ from_device (if set).
 CREATE TABLE identity_pending (
   id INTEGER PRIMARY KEY CHECK (id >= 1),
-  op INTEGER NOT NULL DEFAULT 0 CHECK (op IN (0, 1, 2)),   -- 0 a control object, 1 a contact request, 2 a peer's acknowledgement
+  op INTEGER NOT NULL DEFAULT 0 CHECK (op IN (0, 1, 2, 3)),   -- 0 a control object, 1 a contact request, 2 a peer's acknowledgement, 3 a request on a reusable link the user accepted
   peer BLOB NOT NULL CHECK (length(peer) = 32),            -- op 1: zeros (the requester is a claim inside the request)
   ctype INTEGER NOT NULL CHECK ((op = 0 AND ctype IN (16, 17, 18)) OR (op != 0 AND ctype = 0)),   -- MANIFEST 0x10, PREKEY 0x11, ADDRESS_KEY_SET 0x12
   from_device BLOB CHECK (from_device IS NULL OR (op = 0 AND length(from_device) = 16)),

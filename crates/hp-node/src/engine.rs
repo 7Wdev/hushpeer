@@ -121,7 +121,8 @@ pub enum CrashAt {
     /// wrote to `identity_pending` (orch's ruling 7812318125).
     BeforeJoinOp(u32),
     /// Right after the n-th identity op that left sends waiting (M5a §7.7; orch's ruling
-    /// 7812318125): the op is applied, its sends are not yet in the outbox.
+    /// 7812318125): the op is applied, its sends are not yet in the outbox. The user's
+    /// acceptance of a request on a reusable link counts as one.
     AfterIdentityOp(u32),
 }
 
@@ -864,6 +865,9 @@ impl Engine {
                     break;
                 }
                 self.input(i);
+                if self.crashed {
+                    break;
+                }
             }
             if !self.crashed {
                 self.commit_and_release();
@@ -2001,11 +2005,13 @@ impl Engine {
                     let _ = account::decline_request(&mut live.store, &rid.0);
                     return;
                 }
-                let reply = account::request_reply_tag(&live.store, &rid.0);
-                match account::accept_request(&mut live.store, &rid.0, now, rng) {
-                    Ok((requester, sid, state)) => {
-                        let Ok(reply) = reply else { return err(&self.ev, Some(id), ErrorKind::NotFound, "request") };
-                        live.adopt_session(&requester, &sid, &state, reply, now, rng);
+                match live.accept_stored(&rid.0, now, rng) {
+                    Ok(()) => {
+                        // tests only: a stop after the acceptance, before the commit that
+                        // carries its acknowledgement (M5a §7.7)
+                        if self.crash_here(4) {
+                            return;
+                        }
                     }
                     Err(e) => err(&self.ev, Some(id), ErrorKind::NotFound, &format!("{e:?}")),
                 }
@@ -4125,15 +4131,33 @@ impl Live {
         }
     }
 
-    /// A session created by `hp-identity` (an accepted request): into the device, the contact's
-    /// interim route (its reply tag), and the acknowledgement.
-    fn adopt_session(&mut self, requester: &[u8; 32], sid: &[u8; 16], state: &[u8], reply: [u8; 8], now: u64, rng: &mut dyn CryptoRng) {
-        let Ok(mut s) = hp_session::state::decode(state) else { return };
-        s.peer_account = *requester;
-        self.dev.insert_session(s);
-        // M4 §15.21: the joiner's first messages that arrived before this session open now
-        let held = self.dev.retry_held_now(now, rng);
-        self.pending_session(held, now);
+    /// The user accepts a stored request on a reusable link (M1a §6.8). The transaction that
+    /// accepts it also writes its `identity_pending` row with the acknowledgement marked (M5a
+    /// §7.7; orch's ruling 7985128225): the main commit that writes the acknowledgement deletes
+    /// it, and a stop in between makes the acknowledgement again at the next start. Without the
+    /// row nothing is accepted, and the request stays for the user.
+    fn accept_stored(&mut self, request_id: &[u8; 16], now: u64, rng: &mut dyn CryptoRng) -> Result<(), hp_identity::IdentityError> {
+        use crate::idpending::{insert, mark, next_id, seal, OP_ANSWER, SEND_ACK};
+        let reply = account::request_reply_tag(&self.store, request_id)?;
+        let (requester, sid) = account::request_session(&self.store, request_id)?;
+        let row = seal(&self.store, rng, next_id(&self.store)?, OP_ANSWER, &requester, 0, None, &[&sid[..], &reply[..]].concat())?;
+        let then = |tx: &hp_store::sql::Transaction<'_>| -> Result<(), hp_store::sql::Error> {
+            insert(tx, &row)?;
+            mark(tx, row.id(), SEND_ACK)
+        };
+        account::accept_request_in(&mut self.store, request_id, now, rng, Some(&then))?;
+        self.sends_due.push(row.id());
+        self.answer_sends(&requester, &sid, reply, now, rng);
+        Ok(())
+    }
+
+    /// What an acceptance on a reusable link sends: its session joins the device, the contact
+    /// gets its interim route (its reply tag), and the acknowledgement goes. Also made again at a
+    /// start when a stop cut it off from the main commit.
+    fn answer_sends(&mut self, requester: &[u8; 32], sid: &[u8; 16], reply: [u8; 8], now: u64, rng: &mut dyn CryptoRng) {
+        if !self.take_session(requester, sid, now, rng) {
+            return;
+        }
         let _ = self.store.transaction(|tx, _| {
             tx.execute("INSERT OR REPLACE INTO contact_route (account_id, tag, until_ms) VALUES (?1, ?2, ?3)", params![&requester[..], &reply[..], (now + 7 * 86_400_000) as i64])?;
             Ok(())
@@ -4145,6 +4169,31 @@ impl Live {
             self.out.push(r);
         }
         self.dirty = true;
+    }
+
+    /// The session that an accepted request made joins the device as `requester`'s. The
+    /// acceptance stored its state without its account (invite mode: the requester is a claim
+    /// inside the request; only the row's column names it). After a stop the start has loaded it
+    /// like that: left so, nothing could be sent to the requester, what it sends would belong to
+    /// no account, and the next commit would write the row without it.
+    fn take_session(&mut self, requester: &[u8; 32], sid: &[u8; 16], now: u64, rng: &mut dyn CryptoRng) -> bool {
+        if let Some(s) = self.dev.sessions.iter_mut().find(|s| s.id == *sid) {
+            s.peer_account = *requester;
+        } else {
+            let state: Option<Vec<u8>> = self
+                .store
+                .conn()
+                .query_row("SELECT state_sealed FROM session WHERE session_id = ?1", [&sid[..]], |r| r.get(0))
+                .ok()
+                .and_then(|s: Vec<u8>| self.store.sealer().open("session", "state_sealed", sid, &s).ok().map(|v| v.expose_secret().to_vec()));
+            let Some(Ok(mut s)) = state.map(|v| hp_session::state::decode(&v)) else { return false };
+            s.peer_account = *requester;
+            self.dev.insert_session(s);
+        }
+        // M4 §15.21: the joiner's first messages that arrived before this session open now
+        let held = self.dev.retry_held_now(now, rng);
+        self.pending_session(held, now);
+        true
     }
 
     /// M5a §3.2 in one step, the signature made here (tests: the engine signs off its thread).
@@ -4364,29 +4413,10 @@ impl Live {
     /// link it came on is bound (M4 §15.15), and the acknowledgement goes. Also made again at a
     /// start for a request whose acceptance a stop cut off from the main commit (M5a §7.7).
     fn request_sends(&mut self, requester_id: [u8; 32], session_id: [u8; 16], ack: &[u8], req_link: Option<u64>, now: u64, rng: &mut dyn CryptoRng) {
-        let state: Option<Vec<u8>> = self
-            .store
-            .conn()
-            .query_row("SELECT state_sealed FROM session WHERE session_id = ?1", [&session_id[..]], |r| r.get(0))
-            .ok()
-            .and_then(|s: Vec<u8>| self.store.sealer().open("session", "state_sealed", &session_id, &s).ok().map(|v| v.expose_secret().to_vec()));
         let reply = account::origin_invite(&self.store, &requester_id).ok().flatten().and_then(|iid| account::invite_tags(&self.store, iid).ok()).map(|t| t.1);
-        let (Some(state), Some(reply)) = (state, reply) else { return };
-        // the acceptance stored the session's state without its account (invite mode: the requester
-        // is a claim inside the request; only the row's column names it). After a stop the start
-        // has loaded it like that: left so, nothing could be sent to the requester, what it sends
-        // would belong to no account, and the next commit would write the row without it
-        let loaded = self.dev.sessions.iter_mut().find(|s| s.id == session_id).map(|s| s.peer_account = requester_id).is_some();
-        let opened = !loaded
-            && hp_session::state::decode(&state).is_ok_and(|mut s| {
-                s.peer_account = requester_id;
-                self.dev.insert_session(s);
-                true
-            });
-        if loaded || opened {
-            // M4 §15.21: first messages that came before the request open now
-            let held = self.dev.retry_held_now(now, rng);
-            self.pending_session(held, now);
+        let Some(reply) = reply else { return };
+        if !self.take_session(&requester_id, &session_id, now, rng) {
+            return;
         }
         let _ = self.store.transaction(|tx, _| {
             tx.execute("INSERT OR REPLACE INTO contact_route (account_id, tag, until_ms) VALUES (?1, ?2, ?3)", params![&requester_id[..], &reply[..], (now + 7 * 86_400_000) as i64])?;
@@ -4410,20 +4440,32 @@ impl Live {
     /// commit, made again at a start; the row goes with the commit that writes them. Each is made
     /// only while what called for it still holds. Returns whether contacts or tags changed.
     fn redo_sends(&mut self, w: &crate::idpending::Waiting, now: u64, rng: &mut dyn CryptoRng) -> bool {
-        use crate::idpending::{OP_REQUEST, SEND_ACK, SEND_IDENTITY, SEND_JOIN_QUEUE};
+        use crate::idpending::{OP_ANSWER, OP_REQUEST, SEND_ACK, SEND_IDENTITY, SEND_JOIN_QUEUE};
         let mut refresh = false;
         if w.sends & SEND_ACK != 0 && w.op == OP_REQUEST {
-            // the acceptance is stored: its acknowledgement, and the session it opened
-            let rid = hp_wire::ContactRequest::decode(&w.payload).ok().and_then(|q| q.request_id().ok());
+            // the acceptance is stored: its acknowledgement, and the session it opened (named by
+            // the request's own setup: the requester may have an older one)
+            let req = hp_wire::ContactRequest::decode(&w.payload).ok();
+            let sid = req.as_ref().map(|q| setup::session_id(&setup::setup_id(&q.setup)));
+            let rid = req.and_then(|q| q.request_id().ok());
             let used: Option<(Vec<u8>, Vec<u8>)> = rid.and_then(|rid| self.store.conn().query_row("SELECT requester_id, reply FROM invite_used WHERE request_id = ?1", [&rid[..]], |r| Ok((r.get(0)?, r.get(1)?))).ok());
             if let Some((acc, ack)) = used
                 && let Ok(acc) = <[u8; 32]>::try_from(acc.as_slice())
                 && account::contact_state(&self.store, &acc).ok().flatten().is_some()
-                && let Some(sid) = self.store.conn().query_row("SELECT session_id FROM session WHERE peer_account_id = ?1", [&acc[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| <[u8; 16]>::try_from(v.as_slice()).ok())
+                && let Some(sid) = sid
             {
                 self.request_sends(acc, sid, &ack, None, now, rng);
                 refresh = true;
             }
+        }
+        if w.sends & SEND_ACK != 0
+            && w.op == OP_ANSWER
+            && let Some((sid, reply)) = w.payload.split_first_chunk::<16>()
+            && let Ok(reply) = <[u8; 8]>::try_from(reply)
+            && account::contact_state(&self.store, &w.peer).ok().flatten().is_some()
+        {
+            self.answer_sends(&w.peer, sid, reply, now, rng);
+            refresh = true;
         }
         if w.sends & SEND_IDENTITY != 0 {
             // a contact made final, or a join acknowledged; not one dropped since
@@ -8048,25 +8090,41 @@ mod identity_pending_tests {
         }
     }
 
-    /// A single-use request to an invite of E's, from J, as J's app builds it.
-    fn request(store_e: &mut Store, e: &Account, jdir: &Path, rng: &mut TestRng) -> ([u8; 32], Vec<u8>) {
+    /// J, a new account, whose app builds requests to E's invites.
+    fn joiner(jdir: &Path, rng: &mut TestRng) -> Account {
+        let _ = std::fs::remove_dir_all(jdir);
+        let mut vj = InMemoryVault::new(rng);
+        Account::create(jdir, &mut vj, &mut NoAuth, rng, T0, "J").unwrap().1
+    }
+
+    /// A request from J to a new invite of E's, single-use or reusable, as J's app builds it.
+    fn request(store_e: &mut Store, e: &Account, j: &Account, kind: hp_wire::InviteKind, rng: &mut TestRng) -> Vec<u8> {
         use super::{build_request_on, setup, InviteSecrets, NoTrace, RequestBody, SetupTo};
         use hp_wire::session::SetupMode;
-        use hp_wire::InviteKind;
-        let (iid, link) = account::create_invite(store_e, e, InviteKind::SingleUse, account::InviteOptions::default(), T0, rng).unwrap();
+        let (iid, link) = account::create_invite(store_e, e, kind, account::InviteOptions::default(), T0, rng).unwrap();
         let sealed = account::invite_bundle_sealed(store_e, iid).unwrap();
         let b = account::open_link_bundle(&link, &sealed, T0).unwrap().bundle;
-        let mut vj = InMemoryVault::new(rng);
-        let (store_j, j) = Account::create(jdir, &mut vj, &mut NoAuth, rng, T0, "J").unwrap();
-        let keys = Account::load(&store_j).unwrap();
         let sec = InviteSecrets::derive(&SecretBytes::from_array(*link.seed.expose_secret()));
-        let body = RequestBody { requester_id: j.account_id, name: b"J".to_vec(), reply_tag: [0; 8], access_mac: None, tokens: Vec::new() }.encode(link.kind).unwrap();
+        let reusable = kind == hp_wire::InviteKind::Reusable;
+        let body = RequestBody { requester_id: j.account_id, name: b"J".to_vec(), reply_tag: if reusable { [6; 8] } else { [0; 8] }, access_mac: None, tokens: if reusable { hp_identity::lanes::make_tokens(&[], &j.account_id, &link.account_id, rng) } else { Vec::new() } }.encode(link.kind).unwrap();
         let body: [u8; hp_wire::consts::REQUEST_BODY_LEN] = body.try_into().unwrap();
         let spk = hp_crypto::XwhPublicKey::from_bytes(&b.prekey_pub).unwrap();
         let dik_b = hp_crypto::XWingPublicKey::from_bytes(&b.dik_pub).unwrap();
         let to = SetupTo { mode: SetupMode::Invite, peer_account: link.account_id, peer_device: b.device_id, spk_id: b.prekey_id, spk: &spk, dik_b: &dik_b, psk: Some(&sec.psk), body: Some(&body) };
-        let (_, setup_bytes, _) = setup::initiate_full(&j.account_id, &j.device.device_id, &keys.device.dik, &to, None, T0, rng, &mut NoTrace).unwrap();
-        (j.account_id, build_request_on(link.kind, sec.invite_tag, 0, setup_bytes, 1).unwrap().0)
+        let (_, setup_bytes, _) = setup::initiate_full(&j.account_id, &j.device.device_id, &j.device.dik, &to, None, T0, rng, &mut NoTrace).unwrap();
+        let work = if reusable { hp_wire::consts::REQUEST_WORK_BASE } else { 0 };
+        build_request_on(link.kind, sec.invite_tag, work, setup_bytes, 1).unwrap().0
+    }
+
+    /// E holds `n` sessions with J, each J's in memory and in its row, and can send to J.
+    fn sessions_with(eng: &Engine, jid: &[u8; 32], n: usize, what: &str) {
+        let dev = &eng.live.as_ref().unwrap().dev;
+        let with_j: Vec<_> = dev.sessions.iter().filter(|s| s.peer_account == *jid).collect();
+        assert_eq!(with_j.len(), n, "{what}: E's sessions with J");
+        assert!(dev.active_session(jid, &with_j[0].peer_device).is_some(), "{what}: E can send to J");
+        assert!(dev.sessions.iter().all(|s| s.peer_account != [0; 32]), "{what}: no session without its account");
+        let nobodys: i64 = store(eng).conn().query_row("SELECT count(*) FROM session WHERE peer_account_id = zeroblob(32)", [], |r| r.get(0)).unwrap();
+        assert_eq!(nobodys, 0, "{what}: no session row without its account");
     }
 
     /// J's request reaches E. `stop`: 0 none, 1 before the op, 2 after it, before the main
@@ -8075,8 +8133,9 @@ mod identity_pending_tests {
     fn after_request(name: &str, seed: u64, stop: u8) -> (Option<bool>, i64, i64) {
         let Own { dirs, vault_e, mut store_e, e, dev_e, store_n, dev_n, mut rng, .. } = linked(name, seed);
         let jdir = std::env::temp_dir().join(format!("hp-node-{name}-j-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&jdir);
-        let (jid, req) = request(&mut store_e, &e, &jdir, &mut rng);
+        let j = joiner(&jdir, &mut rng);
+        let jid = j.account_id;
+        let req = request(&mut store_e, &e, &j, hp_wire::InviteKind::SingleUse, &mut rng);
         drop((store_e, dev_e, store_n, dev_n));
         let now = T0 + 60_000;
         let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now, 1, (stop == 1).then_some(CrashAt::BeforeJoinOp(1)));
@@ -8097,12 +8156,7 @@ mod identity_pending_tests {
         assert_eq!(waiting(store(&eng)), 0);
         // the session the request opened is J's, in memory and in its row: E can send to J on it,
         // and what J sends on it is J's
-        let dev = &eng.live.as_ref().unwrap().dev;
-        let with_j: Vec<_> = dev.sessions.iter().filter(|s| s.peer_account == jid).collect();
-        assert_eq!(with_j.len(), 1, "stop {stop}: E's session with J");
-        assert_eq!(dev.active_session(&jid, &with_j[0].peer_device), Some(with_j[0].id), "stop {stop}: E can send to J");
-        let nobodys: i64 = store(&eng).conn().query_row("SELECT count(*) FROM session WHERE peer_account_id = zeroblob(32)", [], |r| r.get(0)).unwrap();
-        assert_eq!(nobodys, 0, "stop {stop}: no session row without its account");
+        sessions_with(&eng, &jid, 1, &format!("stop {stop}"));
         drop(kill(eng, rt));
         w.cleanup();
         (st, a, b)
@@ -8119,6 +8173,86 @@ mod identity_pending_tests {
             assert_eq!((ss, s1), (Some(true), c1), "stop {stop}: the request or its acknowledgement was lost (or sent twice)");
             assert_eq!(s2, s1, "stop {stop}: sent again at the next start");
         }
+    }
+
+    /// J asks a second time, with another invite, while E holds a session with it from the first
+    /// (J's app lost its state, say), and E's app stops right after accepting it: the next start
+    /// gives the new session its account, not the older one.
+    #[test]
+    fn a_second_request_of_the_same_requester_gets_its_own_session_after_a_stop() {
+        for order in [0usize, 1] {
+            let Own { dirs, vault_e, mut store_e, e, dev_e, store_n, dev_n, mut rng, .. } = linked(&format!("idp-again{order}"), 370);
+            let jdir = std::env::temp_dir().join(format!("hp-node-idp-again{order}-j-{}", std::process::id()));
+            let j = joiner(&jdir, &mut rng);
+            let mut reqs: Vec<_> = (0..2).map(|_| request(&mut store_e, &e, &j, hp_wire::InviteKind::SingleUse, &mut rng)).collect();
+            drop((store_e, dev_e, store_n, dev_n));
+            let now = T0 + 60_000;
+            let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now, 1, None);
+            let (first, second) = (reqs.remove(order), reqs.remove(0));
+            for (req, commits) in [(first, 2), (second, 1)] {
+                let live = eng.live.as_mut().unwrap();
+                live.identity.push(IdOp::Request(req, None));
+                live.dirty = true;
+                for _ in 0..commits {
+                    eng.commit_and_release();
+                }
+            }
+            let vault = kill(eng, rt);
+            let (mut eng, rt) = start(&dirs[0], vault, now + 1000, 2, None);
+            eng.commit_and_release();
+            sessions_with(&eng, &j.account_id, 2, &format!("order {order}"));
+            assert_eq!(waiting(store(&eng)), 0);
+            drop(kill(eng, rt));
+            for d in dirs.iter().chain([&jdir]) {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+
+    /// J's request on a reusable link waits at E, and the user accepts it. With `stop`, E is
+    /// killed right after the command, before the main commit. As `after_request`.
+    fn after_answer(name: &str, seed: u64, stop: bool) -> (Option<bool>, i64, i64) {
+        let Own { dirs, vault_e, mut store_e, e, dev_e, store_n, dev_n, mut rng, .. } = linked(name, seed);
+        let jdir = std::env::temp_dir().join(format!("hp-node-{name}-j-{}", std::process::id()));
+        let j = joiner(&jdir, &mut rng);
+        let jid = j.account_id;
+        let req = request(&mut store_e, &e, &j, hp_wire::InviteKind::Reusable, &mut rng);
+        drop((store_e, dev_e, store_n, dev_n));
+        let now = T0 + 60_000;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now, 1, None);
+        let before = outbox(store(&eng));
+        let live = eng.live.as_mut().unwrap();
+        live.identity.push(IdOp::Request(req, None));
+        live.dirty = true;
+        eng.commit_and_release();
+        let rid: Vec<u8> = store(&eng).conn().query_row("SELECT request_id FROM request", [], |r| r.get(0)).expect("the request waits for the user");
+        assert_eq!((waiting(store(&eng)), account::contact_state(store(&eng), &jid).unwrap()), (0, None));
+        let id = crate::api::RequestId(rid.try_into().unwrap());
+        eng.input(super::EngineInput::Command(1, crate::api::Command::AnswerRequest { id, accept: true }));
+        if !stop {
+            eng.commit_and_release();
+        }
+        let vault = kill(eng, rt);
+        let w = World { dirs, cdir: jdir, cid: jid, c1: [0; 16], c2: [0; 16], evs: Vec::new(), payloads: Vec::new() };
+        let (a, b, vault) = two_starts(&w, vault, now, |s| outbox(s) - before);
+        let (eng, rt) = start(&w.dirs[0], vault, now + 3000, 4, None);
+        let st = account::contact_state(store(&eng), &jid).unwrap();
+        assert_eq!(waiting(store(&eng)), 0);
+        sessions_with(&eng, &jid, 1, &format!("stop {stop}"));
+        let route: Vec<u8> = store(&eng).conn().query_row("SELECT tag FROM contact_route WHERE account_id = ?1", [&jid[..]], |r| r.get(0)).unwrap();
+        assert_eq!(route, [6; 8], "stop {stop}: J is reached by its reply tag");
+        drop(kill(eng, rt));
+        w.cleanup();
+        (st, a, b)
+    }
+
+    /// Orch's ruling 7985128225: the user's own acceptance on a reusable link waits the same way.
+    #[test]
+    fn an_accepted_request_on_a_reusable_link_survives_a_stop() {
+        let control = after_answer("idp-ans0", 380, false);
+        assert_eq!(control.0, Some(true), "control: J is a provisional contact");
+        assert_eq!((control.1, control.2), (1, 1), "control: the acknowledgement is in the outbox, once");
+        assert_eq!(after_answer("idp-ans1", 381, true), control, "the acknowledgement was lost, or sent twice");
     }
 }
 
