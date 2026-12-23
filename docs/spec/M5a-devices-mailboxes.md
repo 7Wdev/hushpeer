@@ -642,6 +642,50 @@ The messages that a contact sends only to the existing device while a new one is
 
 **Security:** a forward reaches only a current own device, and N trusts its sender's name only from its own device, which already gave it the whole history. No new field reaches a contact or a mailbox: a mailbox sees an ordinary own-device bundle. Rule B re-sends only to the contact's current devices what they could already read.
 
+### 4.6 How own devices recognise each other on a link: the pair-key proof
+
+(orch, issue #1, 7980774432, on the design in 7980715415.)
+
+On the internet a device knows an own device's link by the node key in its signed presence (§4.4). On a LAN the node identity changes every 15 minutes and says nothing. So nothing told two own devices beside each other that they were, and everything between them was stamped as for strangers: one minting for each message, seconds each on a phone. Now each pair of own devices shares a key, and proves with it on every link that they are at its two ends.
+
+**The frame.** A link-control frame on `CHANNEL_PAIR = 0x05` (§7.2a), on every link of every kind, before the route messages, and one more every `PAIR_FRAME_EVERY` (15 min), whatever the device has to prove. It has `PAIR_SLOTS` (8) slots of 16 B in random order:
+- `lb = derive_key(ROUTE_LINK_BINDING, link_secret ‖ 0x03)[..16]`, where `link_secret` is the TLS exporter's (M4 §15.15 uses kinds `0x00` and `0x01`),
+- `slot = keyed_hash(pair_key, role (1) ‖ n (4, BE) ‖ lb)[..16]`: role 1 for the end that dialed, 2 for the end that accepted; `n` counts that end's frames on the link from 0. `n`'s low 16 bits go in the part header's `msg_seq`; a gap closes the link.
+- One slot for each own other device of the current own manifest, the rest random.
+
+A malformed frame closes the link. At most `PAIR_CHECK_RATE` (4) a second are checked; every one is counted, and one that is not checked ends the proof.
+
+**A link is proven** to be to own device `d` when the other end's newest frame has a slot under a key shared with `d`, and this end's newest frame had a slot for `d`. It ends when the link goes down, when a newer frame does not fit, and in the step that takes an own manifest without `d`, before any frame of that step goes out.
+
+**What a proof turns on.** The link becomes a *bound link* to that device, as `LINK_BINDING` does for a contact's (M4 §15.15): bundles for `d` go on it without postage, on that link alone, and need no tag in the other end's interest filter to be taken by its session. Also:
+- The own address key set goes first to a device that is behind it (§4.3), as `Flow` frames on that link, under no tag. Two devices whose sets both changed while they were apart have no tag in common, and this brings them to one set before anything else needs one.
+- `READ`s kept back with receipts off (§4.1) and the lists of the repair (§4.4) go on it, as on any link known to be to `d`.
+- The digest that a new link asks for (§4.4) waits a random 5 to 30 s, so that nobody who counts packets nearby sees which frame fitted.
+- **The token bucket stays** on a proven link (`SetBucketed`), in both directions, against a flood from a device that was stolen and is not revoked yet. A contact's bound link has none (ALGORITHMS §6).
+
+A proof never opens content: what comes over the link has to open in the session, as on any link. `LINK_BINDING` is not sent to own devices any more, and one from an own device is ignored.
+
+**The keys.** One key for each pair of own devices, 32 random bytes, made by the one with the lower `device_id`. It goes to the other inside their session, as content type `PAIR_KEY` (`0x1D`, §7.4), in the own conversation, straight from that device; it is never a sync op, since those reach the third device too.
+1. The maker stores the key and the message's outbox rows in one commit, and sends the message again until it is confirmed: after a day (`PAIR_KEY_REPEAT`), then after two, four and eight, and every eight days from there (`PAIR_KEY_REPEAT_MAX`), so that a device that is off for a month costs 5 messages with their minting, not 30. As soon as anything comes from that device the wait is a day again, counted from the last message: it goes at once if that is longer ago. A message that was dropped with old envelopes goes again now, and changes no wait (orch, issue #1, 7996796099).
+2. The other end stores the key and its confirmation's rows in one commit. It takes only a key made later than those it holds, and keeps two (`PAIR_KEYS_HELD`). The same key again is confirmed again.
+3. The maker's slots are under the newest confirmed key (the very first at once), the other end's under its newest. Both accept both. A slot that fits under the new key confirms it too, and the older one goes.
+4. Every `PAIR_KEY_ROTATION` (7 days) the maker makes a new one, once the last is confirmed. An unconfirmed key is never replaced, so two devices that are apart for weeks still share one.
+5. A key is in no backup, no device-link transfer and no list. Its device's rows go in the transaction that stores an own manifest without that device; all of them, when it does not list this one.
+6. Nothing goes to an own device before an own manifest that still waits (§3.2, R1).
+
+**What each party sees.**
+- A stranger, a contact and a relay see 8 random slots of every device at the same times, also of one with no other device and of one with no account. They learn nothing about how many devices anyone has *from the frame*. A neighbour linked to two own devices within one hour still sees it in their interest filters (M2 C1).
+- **The work is the same for all:** 7 keyed hashes to send and `PAIR_TRIES` (14) to check, dummies included, each compared with every slot in constant time and with no early exit.
+- **Relaying, echoing and repeating prove nothing:** the slots depend on the link's secret, the role and the number.
+- **Forging** a slot succeeds with about 2⁻¹²¹ for each frame. The keys are symmetric, of 256 bits, and travel in the session: post-quantum as it is.
+- **A stolen device** is proven until its revocation, as its session is trusted until then. After it, each device deletes that key in the commit that takes the manifest; one that was off answers it until then, as with tags. It never had the keys of the others among themselves.
+- **A copied store** can pose as the device with its keys for up to 7 days, longer while the other end is off. It draws sealed copies, and holds copies back from others for a while (L); it reads nothing.
+- The amount of traffic still shows a busy pair to someone who watches the Wi-Fi.
+
+**A key that comes while a link is up** counts from the next frame on, up to 15 minutes later, or on the next link. An answer sooner would show that something came.
+
+**Tests:** `hp-wire/tests/pair_wire.rs` (vectors, both parsers), fuzz targets `pair_frame` and `pair_key`; `hp-identity` `pair.rs` and `tests/pair.rs` (equal work with 0 and 7 devices, a relayed, echoed and repeated frame, a stop at each commit, the change of keys, revocation, no transfer and no backup); `hp-node` `engine::pairing::tests` (two engines on a LAN link: proven, everything without postage; both sets changed while apart; the digest's wait; a revoked device; a relay between them; a device without an account).
+
 ---
 
 ## 5. Mailboxes
@@ -746,6 +790,13 @@ Tests: `hp-route/tests/stays.rs` (`past_72_h_an_author_shows_no_more_than_a_rela
 - *A sender whose clock is ahead* makes tags that no mailbox lists or accepts yet. An hour costs nothing measurable. A day costs **42 minutes more in the median** than the old rule (759 against 717 minutes, seed 1), on top of the about 11 hours that such a clock costs under every rule, since the recipient's own tag in slot 0 is of tomorrow too. No message was lost. A clock a day behind costs nothing more than before.
 - (`hp-node` tests `duty::tests::each_mailboxs_first_tag_is_of_the_last_day_it_lists`, `every_tag_is_listed_on_the_day_of_the_build`.)
 
+**Built again when nobody has seen it** (orch, issue #1, 7994988137). Variant C's tags are listed on the bundle's first four days. A device that wrote a message and met nobody for longer than that came back with tags that no mailbox lists. So before a link comes up, each own bundle that nobody can have seen, and that was built on an earlier day, is built again: the same envelope in a new bundle, with today's tags, expiry and postage, in the same outbox row (whose `created_ms` becomes now). A row of a shorter lifetime than the usual keeps its own end. A row that is addressed by a stored tag stays as it is, since such a tag has no day.
+- **"Nobody can have seen it" is strict:** no case handed it over, no summary listed it, no `GatewayIds` named it and no `AckRequest` held its commitment, on any link, whether or not anything arrived. The same envelope in two bundles that others saw would link the tags of both.
+- **The mark is written first.** Once a frame that leaves would show the bundle, its row in `relay.db` says so (`own.place = 3`, "shown only"), in the transaction before that frame, as for a hand-over (`OwnKept`). So a stop never makes a shown bundle unseen. The row changes nothing else: all its copies are there, and its 72 h have not begun.
+- A bundle without postage, for one bound link (M4 §15.15), has no such row: it is built again at every start as before.
+- **The cost:** one minting for each such message, when the device is back: 187 on 26 of 100 devices in the run below, 14 on the busiest.
+- **Measured** (`hp-sim m9`, 100 devices, 7 days, 1 200 messages, absences of 4 days; variant C): without it 41 of 1 200 were lost with seed 1 and 35 with seed 2; with it 0 and 2. Those two had left their author already, and their recipient was away. With the sender's clock a day ahead 0 were lost, a day behind 1 (87 without it). With nobody away, 3 mintings and no change.
+
 **Never a tag that this device serves** (orch's condition). A mailbox M lists the mailbox tags of an owner V that it serves in its interest filter. A bundle of M's own with one of those tags, given to anybody but V's devices, would show that M wrote it. So the draw leaves out every mailbox key under which M's account has a duty, whoever the owner (`duty::not_served`, compared in constant time). The slots go to the recipient's other mailboxes. With none left, the bundle is one to an account without mailboxes: random slots and the usual 72 h lifetime.
 - Released duties and duties whose quota holds nothing count too, as long as their row stands. The filter lists nothing for them, but a neighbour may have kept an older filter, and nothing is lost: M takes nothing more under that key.
 - (`hp-node` test `duty_tests::no_own_bundle_carries_a_mailbox_tag_that_this_device_serves`: to V, to another contact whose set has the key, and to one that is not concerned.)
@@ -825,7 +876,7 @@ A **stranger** that carries a bundle sees 5 tags it cannot tell apart (HLD §8.4
 
 - Per owner: 100 MB, and postage at the normal minimum for anything not from an authenticated contact session. Filling one owner's 100 MB with 22-bit postage costs about 200 000 bundles of minting (about 17 h of a phone's CPU).
 - Per device: the total cap; new owners are refused past it (`full`), existing owners keep their quota.
-- A blocked account's `MailboxAsk` is ignored, and blocking or removing an owner ends its duty and deletes its bucket (M1a §8.5 is extended).
+- A blocked account's `MailboxAsk` is ignored, and blocking or removing an owner ends its duty and deletes its bucket (M1a §8.5 is extended). The duty's row and the bucket are in two files: a bucket that a stop between the two left behind goes at the next start, before the router gets the stored bundles (`mailbox_store::drop_ownerless_buckets`).
 - Per-neighbour token buckets (ALGORITHMS §6) apply to mailbox traffic as to any other.
 
 ---
@@ -1117,6 +1168,10 @@ The part header carries the message type (`channel ‖ msg_type ‖ msg_seq ‖ 
 
 Names and labels are bytes, as display names in M1a: the receiver normalises them (M1a §9). Padding bytes must be zero.
 
+### 7.2a The pair frame (`CHANNEL_PAIR = 0x05`)
+
+One message, `msg_type = 0x01`, always in one part (`part = 0`, `parts = 1`), with the same part header: `ver (1) = PAIR_LINK_VERSION = 0x01 ‖ slot (16) × 8`, so the frame's body is `PAIR_FRAME_LEN` = 137 B and fits an S frame. Any other length, type, part, `parts` or `ver` closes the link. The slots are opaque; what they are is in §4.6.
+
 ### 7.3 `StateRecord` and `HistoryRecord`
 
 **Framing.** `kind (1) ‖ ver (1) = DEVLINK_VERSION (0x02, §7.2) ‖ len (4) ‖ body`, several to a `StateRecords` or `HistoryRecords` message (`count (2, ≥ 1)`). `hp-wire::devlink` checks the kind, `ver`, `len` and the zeros of `Padding`; `hp-wire::devrecord` (`StateItem`, `HistoryItem`) checks each kind's body. A body that fails either aborts the session with `BadRecord`. Bodies reuse the existing encodings (manifest, prekey record, `AddressKeySet` payload) and add only fields. Integers are big-endian. A time or epoch of `0` means "none". Names and labels are bytes, `len (1) ‖ bytes`, zero padded to a fixed size (the receiver normalises them, M1a §9), so a record's size does not show their lengths. Every padding or unused field must be zero. Every buffer that holds a record is sized once and wiped when dropped. `Debug` prints no secret and nothing the user typed (only lengths).
@@ -1177,6 +1232,7 @@ The receiver checks that each message's `MessageMore` pieces follow it, in order
 | `0x19` | `MAILBOX_BACKUP` | `week (4) ‖ piece_tag (8) ‖ len (2) ‖ BackupPiece` (§6.1) | every device of each mailbox |
 | `0x1A` | `MAILBOX_BACKUP_RETAG` | `from_week (4) ‖ to_week (4) ‖ count (1, 1..=BACKUP_PIECES_MAX) ‖ piece_tag (8) × count`, with `to_week > from_week` and distinct tags (§6.1) | every device of each mailbox |
 | `0x1B` | `HAVE_IDS` | `n (1, 1..=HAVE_IDS_MAX) ‖ ids (8 B each)` (§4.5; step 6b) | one own other device, with `self_sync = 1` and `conv_peer` set |
+| `0x1D` | `PAIR_KEY` | `00 ‖ made_ms (8) ‖ key (32, non-zero)` gives a key, `01 ‖ made_ms (8)` confirms it (§4.6). No `ver` byte: the first byte is the kind | one own other device, in the own conversation, inline |
 
 A content payload is at most 65 535 B (u16), Pointer content included, so every body above fits one: the largest `SyncOp` is a full `SyncList` page, 63 523 B (step 6b); the largest other is a `ContactAdded` with 8 devices and two address key sets, 40 499 B (40 515 B with step 6a's set format `0x03`).
 
@@ -1279,6 +1335,14 @@ None of the HLD §17 constants changes. New ones: the owner decided those marked
 | `MAILBOX_FULL_FOR` | 1 day: a `full` contact is not chosen again (§5.2; step 6d) | implementation |
 | `MAILBOX_SEEN_SYNC_EVERY` | 1 day: a duty's newest owner sighting goes to own devices (§5.4; step 6d) | implementation |
 | `MAILBOX_FREE_DISK_EVERY` | 1 h: the free disk is read for the mailbox cap (§5.4; step 6d) | implementation |
+| `PAIR_SLOTS`, `PAIR_SLOT_LEN` | 8 slots of 16 B in a pair frame (§4.6) | implementation (orch, 2026-12-23) |
+| `PAIR_KEYS_HELD` | 2 keys for each own other device (§4.6) | implementation (orch, 2026-12-23) |
+| `PAIR_TRIES` | 14 = 2 × 7 keyed hashes for each frame checked (§4.6) | implementation (follows) |
+| `PAIR_KEY_ROTATION` | 7 days (§4.6) | implementation (orch, 2026-12-23) |
+| `PAIR_KEY_REPEAT` | 1 day: a key not confirmed yet is sent again (§4.6); the wait doubles while nothing comes from that device | implementation (orch, 2026-12-23) |
+| `PAIR_KEY_REPEAT_MAX` | 8 days: the longest such wait (§4.6) | implementation (orch, 2026-12-23) |
+| `PAIR_FRAME_EVERY` | 15 min (§4.6) | implementation (orch, 2026-12-23) |
+| `PAIR_CHECK_RATE` | 4 pair frames checked a second on a link (§4.6) | implementation (orch, 2026-12-23) |
 | `DEVICE_LABEL_MAX` | 32 B | implementation |
 | `INVITE_LABEL_MAX` | 64 B (an invite's label in a state record) | implementation |
 | `REACTION_EMOJI_MAX` | 255 B (a reaction in a history record) | implementation |
@@ -1351,6 +1415,11 @@ CREATE TABLE forward_out (           -- kind 1 a forward to an own device, 2 an 
   kind INTEGER NOT NULL CHECK (kind IN (1, 2, 3)), to_account BLOB NOT NULL, to_device BLOB NOT NULL,
   conv_account BLOB NOT NULL, message_id BLOB NOT NULL, until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (kind, to_account, to_device, message_id));
+CREATE TABLE own_pair_key (          -- §4.6: the keys this device shares with each own other device, the newest two
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  made_ms INTEGER NOT NULL, key_sealed BLOB NOT NULL,       -- 32 B under the device key; row_key = device_id ‖ u64(made_ms)
+  confirmed INTEGER NOT NULL CHECK (confirmed IN (0, 1)),   -- the other end has shown that it holds it
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (device_id, made_ms));
 CREATE TABLE identity_due (          -- a device that had no session when an identity object was sent gets the current one later
   to_account BLOB NOT NULL, to_device BLOB NOT NULL, what INTEGER NOT NULL CHECK (what IN (7, 16, 17, 18)),   -- the content type; READ (7): own devices only
   since_ms INTEGER NOT NULL DEFAULT 0,   -- READ: the first one missed
@@ -1439,7 +1508,7 @@ CREATE TABLE session_number (        -- M1b §3.7 rules 1 and 7: per peer device
 
 `prekey_waiting` (M1a §5.4, "A record that comes before its manifest", added in place): the sealed value is the record's bytes as received, under the row key `account_id ‖ device_id`. A row is written by `receive_prekey`, at most `MANIFEST_MAX_DEVICES` per account, and deleted in the transaction of the manifest that checks it, after `SPK_ROTATION`, with its contact, on a block, or when its device is revoked.
 
-`own_aks_lag` and `own_rebuild` (step 8, added in place): §4.3. The sealed value of `own_aks_lag` is the 32 B `tag_key`, under the row key `device_id`. Both rows go when the device is revoked, and so do its rows in `own_again`, which otherwise last for `BUNDLE_MAX_LIFETIME_MAILBOX`. `own_ref` (node-local) is one byte for the kind and the reference: 1 a new session, 2 an own message and 3 a forward (the contact's `account_id` ‖ `message_id`), 4 a sync op (kind ‖ key, §4.4), 5 an offer or gap request (content type ‖ `account_id` ‖ ids), 6 the own manifest and its devices' prekey records, 7 a digest or list. A newly linked device starts with neither: what it sends to a device that is still behind reaches it once that device has the new set from another own device. A restore (§6.3) must write a row for each device it keeps and whose set it replaces.
+`own_aks_lag` and `own_rebuild` (step 8, added in place): §4.3. The sealed value of `own_aks_lag` is the 32 B `tag_key`, under the row key `device_id`. Both rows go when the device is revoked, and so do its rows in `own_again`, which otherwise last for `BUNDLE_MAX_LIFETIME_MAILBOX`. `own_ref` (node-local) is one byte for the kind and the reference: 1 a new session, 2 an own message and 3 a forward (the contact's `account_id` ‖ `message_id`), 4 a sync op (kind ‖ key, §4.4), 5 an offer or gap request (content type ‖ `account_id` ‖ ids), 6 the own manifest and its devices' prekey records, 7 a digest or list, 8 a pair key or its confirmation (§4.6; the maker sends what is not confirmed again). A newly linked device starts with neither: what it sends to a device that is still behind reaches it once that device has the new set from another own device. A restore (§6.3) must write a row for each device it keeps and whose set it replaces.
 
 `session.quiet_days` and `session_day` (M1b §3.7 rule 2, added in place; orch, 7972740741): the days counted on a session since its peer device sent its newest message in another one, `NULL` while it did not, and the tick that last counted one. Not secret: both only say when a session was last used, as `last_recv_ms` does.
 

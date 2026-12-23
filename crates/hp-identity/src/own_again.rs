@@ -37,6 +37,8 @@ pub enum OwnRef {
     Records,
     /// A digest or a list of the repair (§4.4): a new round takes its place.
     Round,
+    /// A pair key, or its confirmation (§4.6): the maker sends what isn't confirmed again.
+    PairKey,
 }
 
 impl OwnRef {
@@ -49,6 +51,7 @@ impl OwnRef {
             OwnRef::Ids { ctype, conv, ids } => [&[5, *ctype][..], conv, &ids.concat()].concat(),
             OwnRef::Records => vec![6],
             OwnRef::Round => vec![7],
+            OwnRef::PairKey => vec![8],
         }
     }
 
@@ -67,6 +70,7 @@ impl OwnRef {
             }
             6 if rest.is_empty() => OwnRef::Records,
             7 if rest.is_empty() => OwnRef::Round,
+            8 if rest.is_empty() => OwnRef::PairKey,
             _ => return None,
         })
     }
@@ -168,11 +172,12 @@ mod tests {
             OwnRef::Ids { ctype: 0x1B, conv: [6; 32], ids: vec![[7; 8], [8; 8]] },
             OwnRef::Records,
             OwnRef::Round,
+            OwnRef::PairKey,
         ];
         for r in &all {
             assert_eq!(OwnRef::decode(&r.encode()).as_ref(), Some(r));
         }
-        for bad in [&[][..], &[0], &[1, 0], &[2, 1, 1], &[4], &[5, 1, 2], &[6, 6], &[8]] {
+        for bad in [&[][..], &[0], &[1, 0], &[2, 1, 1], &[4], &[5, 1, 2], &[6, 6], &[8, 0], &[9]] {
             assert_eq!(OwnRef::decode(bad), None, "{bad:?}");
         }
         assert_eq!(OwnRef::decode(&[&[5, 0x1B][..], &[6; 32], &[7; 9]].concat()), None, "an id cut short");
