@@ -388,6 +388,12 @@ struct Live {
     /// M5a §2.5 step 6 (the session rule): the contacts the start check has still to look at, a
     /// batch per tick (`start_setups`).
     setup_check: VecDeque<[u8; 32]>,
+    /// The session rule's setups (orch, 7972740741): their outbox rows, apart from `out` until a
+    /// commit has written them. A failed commit keeps them, since its sessions stay in memory and
+    /// a later commit would store them with no setup ever sent, and a stored session is what tells
+    /// the next start that there is nothing to do. Rows for a device forgotten meanwhile go. A stop
+    /// drops them with their sessions, neither stored, and the next start sets up again.
+    setup_rows: Vec<OutRow>,
     /// R1: the revoked device, answered with `DeviceRevoked` by the commit that queues the
     /// manifest; the command (until told that a failed commit left the revocation pending).
     revoke_answer: Option<(Option<CommandId>, [u8; 16])>,
@@ -983,6 +989,7 @@ impl Engine {
             aks_after_revoke: false,
             revoke_asks: Vec::new(),
             setup_check,
+            setup_rows: Vec::new(),
             revoke_answer: None,
             resending: BTreeSet::new(),
             pending_requests: BTreeMap::new(),
@@ -1684,7 +1691,9 @@ impl Engine {
                     });
                 }
             }
-            // M5a §2.5 step 6: the start check's next batch, after the first tick's own sends
+            // M5a §2.5 step 6: setups kept by a failed commit are written again, unchanged
+            live.dirty |= !live.setup_rows.is_empty();
+            // and the start check's next batch, after the first tick's own sends
             live.start_setups(now, &mut *self.plat.rng);
             new_epoch = outbound::epoch_of(now) != live.extra_epoch;
         }
@@ -2308,11 +2317,17 @@ impl Engine {
             out.clear();
             sent_manifest = None;
         }
-        out.retain(|r| match (&r.to_account, &r.to_device) {
-            (Some(a), Some(d)) => live.dev.active_session(a, d).is_some(),
+        let to_session = |dev: &Device, r: &OutRow| match (&r.to_account, &r.to_device) {
+            (Some(a), Some(d)) => dev.active_session(a, d).is_some(),
             _ => true,
-        });
+        };
+        out.retain(|r| to_session(&live.dev, r));
         let manifest_rows = out.len();
+        // the session rule's setups, kept by a failed commit too
+        let mut setup_rows = std::mem::take(&mut live.setup_rows);
+        setup_rows.retain(|r| to_session(&live.dev, r));
+        let kept_rows = manifest_rows + setup_rows.len();
+        out.append(&mut setup_rows);
         out.append(&mut live.out);
         let arrivals = std::mem::take(&mut live.arrivals);
         let built = std::mem::take(&mut live.built_rows);
@@ -2400,8 +2415,12 @@ impl Engine {
             err(&self.ev, None, ErrorKind::Storage, &format!("commit: {e:?}"));
             // R1 (Stand-in, orch): the manifest's rows wait for the retry, sealed once (unless the
             // mark says they were written: a checkpoint can fail after the commit)
+            out.truncate(kept_rows);
+            let setups = out.split_off(manifest_rows);
+            if setups.first().is_some_and(|r| !in_outbox(&live.store, &r.envelope)) {
+                live.setup_rows = setups;
+            }
             if live.aks_held && manifest_unpublished(&live.store, &own, sent_manifest) {
-                out.truncate(manifest_rows);
                 live.manifest_rows = out;
                 live.queued_manifest = sent_manifest;
             }
@@ -3345,6 +3364,11 @@ fn contact_setups(store: &Store, own: &[u8; 32], dev: &mut Device, accounts: &[[
     out
 }
 
+/// Whether `envelope` is in the outbox (a commit can report an error after it was written).
+fn in_outbox(store: &Store, envelope: &[u8]) -> bool {
+    store.conn().query_row("SELECT EXISTS (SELECT 1 FROM outbox WHERE envelope = ?1)", [envelope], |r| r.get(0)).unwrap_or(false)
+}
+
 /// The contacts the session rule's start check looks at: every final one that is not blocked.
 fn setup_contacts(store: &Store) -> VecDeque<[u8; 32]> {
     let rows: Vec<Vec<u8>> = store
@@ -4111,15 +4135,17 @@ impl Live {
     /// this iteration.
     fn set_up_contacts(&mut self, accounts: &[[u8; 32]], now: u64, rng: &mut dyn CryptoRng) {
         for (acc, evs) in contact_setups(&self.store, &self.account.account_id, &mut self.dev, accounts, now, rng) {
-            self.emit_rows(&acc, evs);
+            self.dirty = true;
+            let (rows, _) = out_rows(&acc, &self.account.account_id, &evs);
+            self.setup_rows.extend(rows);
         }
     }
 
     /// The session rule's check after a start: `START_SETUP_CONTACTS_PER_TICK` contacts a tick,
-    /// until each has been looked at once. Not while a revocation's commit fails (`aks_held`):
-    /// what is queued then is lost with each failed commit.
+    /// until each has been looked at once. Not while commits fail (`setup_rows`, `aks_held`), so
+    /// that what waits in memory stays small.
     fn start_setups(&mut self, now: u64, rng: &mut dyn CryptoRng) {
-        if self.setup_check.is_empty() || self.aks_held {
+        if self.setup_check.is_empty() || self.aks_held || !self.setup_rows.is_empty() {
             return;
         }
         let n = self.setup_check.len().min(hp_wire::consts::START_SETUP_CONTACTS_PER_TICK);
@@ -9872,6 +9898,80 @@ mod contact_setup_tests {
         assert_eq!(to_a[..3], [0, 0, 0], "no traffic for the expired record");
         assert!(to_a[3] > 0, "a record that has not run out is set up at the next start");
         cleanup(o, c);
+    }
+
+    /// Orch (7972740741, question 3): the commit that writes a setup fails for three ticks. The
+    /// setup is not lost while its session stays: the next good commit writes both, sealed once,
+    /// and the contact's device opens the setup. For the start check, and for a late record. A stop
+    /// while the commit fails stores neither, so the next start sets up again.
+    #[test]
+    fn a_setup_whose_commit_fails_goes_with_the_next_good_commit() {
+        let fail = "CREATE TEMP TRIGGER cs_fail BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'injected storage error'); END";
+        for (i, name) in ["cs-fail-start", "cs-fail-late", "cs-fail-stop"].into_iter().enumerate() {
+            let late = i == 1;
+            let mut o = linked(name, 371);
+            let mut c = contact(&mut o, name, 372);
+            let (own, ca, cd) = (o.e.account_id, c.acc.account_id, c.acc.device.device_id);
+            let now = T0 + 60_000;
+            e_adds(&mut o, &c, now);
+            let (mut c2, rec2, m2) = second_device(&mut c, 373, now);
+            c2.known = known_devices(&c.store, &ca, &c2);
+            let vault = vault_e(&mut o);
+            let (mut eng, rt, _mer, _evr) = start(&o.dirs[0], vault, now, 374);
+            eng.live.as_ref().unwrap().store.conn().execute_batch(fail).unwrap();
+            if late {
+                let ev = eng.ev.clone();
+                let mut rng = TestRng::seeded(375);
+                let live = eng.live.as_mut().unwrap();
+                live.setup_check.clear();
+                for (ct, bytes) in [(ctype::PREKEY, &rec2), (ctype::MANIFEST, &m2)] {
+                    live.identity_op(IdOp::Control(ca, ct, zeroize::Zeroizing::new(bytes.clone()), Some(cd)), now, &mut rng, &ev);
+                }
+                eng.commit_and_release();
+            }
+            for _ in 0..3 {
+                eng.tick(now);
+                eng.commit_and_release();
+            }
+            let live = eng.live.as_ref().unwrap();
+            assert!(outbox(&live.store).is_empty(), "{name}: nothing committed");
+            let to = if late { c2.device_id } else { cd };
+            let session = live.dev.active_session(&ca, &to);
+            assert!(session.is_some(), "{name}: control: the session is in memory");
+            let (mut eng, rt) = if i == 2 {
+                let vault = kill(eng);
+                drop(rt);
+                let (eng, rt, _mer, _evr) = start(&o.dirs[0], vault, now, 376);
+                assert_eq!(eng.live.as_ref().unwrap().dev.active_session(&ca, &to), None, "{name}: a stop stored no session without its setup");
+                (eng, rt)
+            } else {
+                eng.live.as_ref().unwrap().store.conn().execute_batch("DROP TRIGGER cs_fail").unwrap();
+                (eng, rt)
+            };
+            // storage works again; another thing to commit does not store the session alone
+            eng.live.as_mut().unwrap().dirty = true;
+            eng.commit_and_release();
+            eng.tick(now);
+            eng.commit_and_release();
+            let live = eng.live.as_ref().unwrap();
+            if i != 2 {
+                assert_eq!(live.dev.active_session(&ca, &to), session, "{name}: set up once");
+            }
+            let rows = outbox(&live.store);
+            let n = rows_to(&rows, &ca, &to);
+            let dev = if late { &mut c2 } else { &mut c.dev };
+            for (env, _, _) in rows.iter().filter(|(_, a, d)| a.as_deref() == Some(&ca[..]) && d.as_deref() == Some(&to[..])) {
+                c.tag += 1;
+                dev.deliver(c.tag, env, now, &mut o.rng);
+            }
+            assert!(dev.active_session(&own, &o.e.device.device_id).is_some(), "{name}: the setup reaches the contact's device");
+            eng.tick(now);
+            eng.commit_and_release();
+            assert_eq!(rows_to(&outbox(&eng.live.as_ref().unwrap().store), &ca, &to), n, "{name}: once");
+            let _ = kill(eng);
+            drop(rt);
+            cleanup(o, c);
+        }
     }
 
     /// Orch (7945099729, question 2): `SetSetting(DisplayName)` changes the account's name, in
