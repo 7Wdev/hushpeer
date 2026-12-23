@@ -271,28 +271,37 @@ struct Link {
     diag_peer_tbf: Option<(Vec<u16>, Vec<u16>)>,
 }
 
+/// A hold given to its client whose ack has not come (`Given`).
+struct GivenHold {
+    expiry_min: u32,
+    /// The link it went on, and that link's client.
+    link: LinkId,
+    client: Option<u64>,
+    /// The link it came on.
+    from: Option<LinkId>,
+}
+
 /// Anchor: the commits of the holds given to their clients. A hold goes over whole, so nothing here
 /// matches the client's ack afterwards, yet the sender waits for it: this node asks the client for it
-/// as for the ack of a bundle it holds. At most `ack_gossip_max`, the soonest to expire dropped.
+/// as for the ack of a bundle it holds, and passes it on to where the bundle came from
+/// (`given_ack`). At most `ack_gossip_max`, the soonest to expire dropped.
 #[derive(Default)]
 struct Given {
-    /// By commit: the bundle's expiry, the link it went on and that link's client.
-    by_commit: BTreeMap<[u8; 8], (u32, LinkId, Option<u64>)>,
+    by_commit: BTreeMap<[u8; 8], GivenHold>,
     by_expiry: BTreeSet<(u32, [u8; 8])>,
 }
 
 impl Given {
-    fn insert(&mut self, c: [u8; 8], expiry_min: u32, link: LinkId, client: Option<u64>, max: usize) {
+    fn insert(&mut self, c: [u8; 8], h: GivenHold, max: usize) {
         self.remove(&c);
-        self.by_commit.insert(c, (expiry_min, link, client));
-        self.by_expiry.insert((expiry_min, c));
+        self.by_expiry.insert((h.expiry_min, c));
+        self.by_commit.insert(c, h);
         while self.by_commit.len() > max && self.pop_first() {}
     }
-    /// The bundle's expiry, if it was given.
-    fn remove(&mut self, c: &[u8; 8]) -> Option<u32> {
-        let (e, ..) = self.by_commit.remove(c)?;
-        self.by_expiry.remove(&(e, *c));
-        Some(e)
+    fn remove(&mut self, c: &[u8; 8]) -> Option<GivenHold> {
+        let h = self.by_commit.remove(c)?;
+        self.by_expiry.remove(&(h.expiry_min, *c));
+        Some(h)
     }
     fn pop_first(&mut self) -> bool {
         self.by_expiry.pop_first().is_some_and(|(_, c)| self.by_commit.remove(&c).is_some())
@@ -302,7 +311,7 @@ impl Given {
     }
     /// What was given on `link`, or to its client on another one.
     fn on(&self, link: LinkId, client: Option<u64>) -> impl Iterator<Item = &[u8; 8]> {
-        self.by_commit.iter().filter(move |(_, (_, l, c))| *l == link || (client.is_some() && *c == client)).map(|(c, _)| c)
+        self.by_commit.iter().filter(move |(_, h)| h.link == link || (client.is_some() && h.client == client)).map(|(c, _)| c)
     }
 }
 
@@ -1768,8 +1777,9 @@ impl Router {
                 // E1: a pushed secret proves itself (H(secret) = commit); unmatched ones go to the
                 // gossip table, never to the main table
                 let mut n = 0;
+                let mut on: BTreeMap<LinkId, Vec<[u8; 16]>> = BTreeMap::new();
                 for s in ss {
-                    if self.verify_ack(s, out) {
+                    if self.verify_ack(s, out) || self.given_ack(s, now_ms, &mut on) {
                         n += 1;
                     } else {
                         let c = commit_of(&s);
@@ -1778,20 +1788,23 @@ impl Router {
                         }
                     }
                 }
+                self.pass_on(on);
                 out.push(Output::Event(RouteEvent::AckVerified { n }));
             }
             RouteMsg::AckReply(ss) => {
                 let mut n = 0;
+                let mut on: BTreeMap<LinkId, Vec<[u8; 16]>> = BTreeMap::new();
                 for s in ss {
                     let c = commit_of(&s);
                     let aside = !self.stores.aside_with_commit(&c).is_empty();
-                    if self.verify_ack(s, out) {
+                    if self.verify_ack(s, out) || self.given_ack(s, now_ms, &mut on) {
                         n += 1;
                     } else if aside {
                         // no bundle of it here: passed on as a pushed one is
                         self.gossip.insert(c, s, now_ms, self.p.ack_gossip_max);
                     }
                 }
+                self.pass_on(on);
                 out.push(Output::Event(RouteEvent::AckVerified { n }));
             }
         }
@@ -1814,6 +1827,28 @@ impl Router {
         }
     }
 
+    /// Anchor: the ack of a hold that its client has had. It goes to the gossip table, as any ack
+    /// without a bundle here, so that whoever makes contact later is told; and at once to the link
+    /// the bundle came on (`on`), where the sender or a relay on its way still holds it. Not to the
+    /// main table: that sends an offer on every link, at an anchor with 80 links 75 frames a message.
+    fn given_ack(&mut self, s: [u8; 16], now_ms: u64, on: &mut BTreeMap<LinkId, Vec<[u8; 16]>>) -> bool {
+        let c = commit_of(&s);
+        let Some(h) = self.anchor_given.remove(&c) else { return false };
+        self.gossip.insert(c, s, now_ms, self.p.ack_gossip_max);
+        if let Some(l) = h.from.filter(|l| self.links.contains_key(l)) {
+            on.entry(l).or_default().push(s);
+        }
+        true
+    }
+
+    fn pass_on(&mut self, on: BTreeMap<LinkId, Vec<[u8; 16]>>) {
+        for (l, ss) in on {
+            for part in ss.chunks(self.p.ack_push_max) {
+                self.queue_msg(l, RouteMsg::AckPush(part.to_vec()));
+            }
+        }
+    }
+
     /// Verifies a secret against held bundles and own secrets (rules b, c). Returns whether it
     /// matched.
     fn verify_ack(&mut self, s: [u8; 16], out: &mut Vec<Output>) -> bool {
@@ -1830,15 +1865,11 @@ impl Router {
         // ack is news to its author as little as to a relay: known by its secret, it went to the main
         // table and a new offer on every link, where a relay's goes to the gossip table
         let own = !self.p.m5_stays && self.own_secrets.get(&c).is_some_and(|x| *x == s);
-        // an anchor's hold that its client has: as a copy still held here, so that the ack goes on to
-        // the sender at once. From the gossip table it would be pushed only when the sender's own
-        // table changes, and on quiet standing links that is never
-        let given = self.anchor_given.remove(&c);
-        if ids.is_empty() && !own && given.is_none() {
+        if ids.is_empty() && !own {
             return false;
         }
         self.gossip.remove(&c);
-        let exp = ids.iter().filter_map(|id| self.stores.held.get(id)).map(|h| h.stored_expiry_min.max(h.bundle.expiry())).chain(given).max().unwrap_or(min_of(self.now_ms) + 72 * 60);
+        let exp = ids.iter().filter_map(|id| self.stores.held.get(id)).map(|h| h.stored_expiry_min.max(h.bundle.expiry())).max().unwrap_or(min_of(self.now_ms) + 72 * 60);
         self.acks.insert(c, s, exp, self.p.ack_table_max);
         for id in ids {
             self.stores.remove(&id);
@@ -2587,7 +2618,9 @@ impl Router {
         // and new requests would be refused while the client is online.
         let anchored = matches!(h.store, StoreKind::Anchor(_) | StoreKind::Reserved(_)) && case == Case::D;
         if anchored {
-            self.anchor_given.insert(h.commit(), h.bundle.expiry(), link, self.link_client.get(&link).copied(), self.p.ack_gossip_max);
+            let from = if let From::Link(l) = h.from { Some(l) } else { None };
+            let given = GivenHold { expiry_min: h.bundle.expiry(), link, client: self.link_client.get(&link).copied(), from };
+            self.anchor_given.insert(h.commit(), given, self.p.ack_gossip_max);
         }
         // M4 deferred delete: L, F and R's given copies, and an anchor's holds handed to its client,
         // wait for the peer's next summary

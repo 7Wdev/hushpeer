@@ -1,6 +1,8 @@
 //! `hp-route` behaviour (spec §4, §6–§10): two or three routers connected directly, frames
 //! exchanged round by round as the simulator does.
 
+use std::collections::BTreeMap;
+
 use hp_crypto::test_rng::TestRng;
 use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
 use hp_route::{commit_of, Case, Input, MailboxDuty, Output, PersistChange, RouteEvent, RouteParams, Router, Served, TagSource};
@@ -1528,6 +1530,102 @@ fn an_ack_comes_back_through_an_anchor_on_quiet_standing_links() {
     eprintln!("ack back after (s): over a relay {relay:?}, over an anchor {anchor:?}");
     assert!(relay.iter().all(|t| t.is_some_and(|t| t <= 60)), "control: over a relay {relay:?}");
     assert!(anchor.iter().all(|t| t.is_some_and(|t| t <= 60)), "over an anchor {anchor:?}");
+}
+
+/// A busy anchor: `clients` and `senders` on standing links, one message a second for `secs`, each
+/// from a sender to a client. Returns the messages whose ack reached the sender, the median time it
+/// took (s), and the control frames the anchor sent, by kind of message, with their bytes.
+fn busy_anchor(clients: u8, senders: u8, secs: u64) -> (usize, usize, u64, BTreeMap<String, (usize, usize)>) {
+    use hp_wire::route::{Reassembly, RoutePart};
+    let mut rng = TestRng::seeded(77);
+    let n = clients + senders;
+    let mut r = node(200, vec![]);
+    let tags: Vec<Served> = (0..clients).map(|i| Served { tag: dev_tag(i + 1, T0), client: u64::from(i) + 1 }).collect();
+    r.step(Input::SetServedTags(tags), T0, &mut rng);
+    let mut peers: Vec<Router> = (0..n).map(|i| node(i + 1, vec![])).collect();
+    for i in 0..n {
+        let link = u64::from(i) + 1;
+        let up = || Input::LinkUp { link, frame: FrameSize::M, link_secret: [i + 1; 32], uplink: false, metered: false };
+        r.step(Input::SetLinkClient { link, client: Some(link) }, T0, &mut rng);
+        r.step(up(), T0, &mut rng);
+        peers[usize::from(i)].step(up(), T0, &mut rng);
+    }
+    let mut reasm: Vec<Reassembly> = (0..n).map(|_| Reassembly::default()).collect();
+    let mut secrets: BTreeMap<[u8; 16], [u8; 16]> = BTreeMap::new();
+    let mut waiting: Vec<(usize, [u8; 16], u64)> = Vec::new();
+    let (mut sent, mut times) = (0usize, Vec::new());
+    let mut control: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let start = T0 + 60_000;
+    for now in (T0..start + (secs + 60) * 1_000).step_by(250) {
+        if now >= start && now < start + secs * 1_000 && (now - start).is_multiple_of(1_000) {
+            let k = sent as u64;
+            let mut secret = [3u8; 16];
+            secret[..8].copy_from_slice(&k.to_le_bytes());
+            let to = (k * 7 % u64::from(clients)) as u8 + 1;
+            let from = usize::from(clients) + (k * 3 % u64::from(senders)) as usize;
+            let x = bundle([dev_tag(to, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), commit_of(&secret)], (k % 251) as u8, 1, 2, T0);
+            secrets.insert(*x.bundle_id(), secret);
+            waiting.push((from, secret, now));
+            peers[from].step(Input::Own { bundle: x, ack_secret: Some(secret) }, now, &mut rng);
+            sent += 1;
+        }
+        r.step(Input::Tick, now, &mut rng);
+        for (i, p) in peers.iter_mut().enumerate() {
+            let link = i as u64 + 1;
+            p.step(Input::Tick, now, &mut rng);
+            loop {
+                let mut any = false;
+                for o in r.step(Input::Pull { link, max_frames: 100 }, now, &mut rng) {
+                    let Output::Frame { plaintext, .. } = o else { continue };
+                    any = true;
+                    if let hp_wire::Frame::Control(body) = hp_wire::Frame::decode(FrameSize::M, &plaintext).unwrap() {
+                        let whole = reasm[i].push(RoutePart::decode(&body).unwrap()).unwrap();
+                        if now >= start {
+                            let kind = whole.map_or("part".into(), |m| format!("{m:?}").split(['(', ' ', '{']).next().unwrap().to_string());
+                            let e = control.entry(kind).or_default();
+                            e.0 += 1;
+                            e.1 += plaintext.len();
+                        }
+                    }
+                    for b in p.step(Input::Frame { link, plaintext }, now, &mut rng) {
+                        if let Output::ToSession { bundle_id, .. } = b {
+                            p.step(Input::AckProduced { bundle_id, ack_secret: secrets.get(&bundle_id).copied() }, now, &mut rng);
+                        }
+                    }
+                }
+                for o in p.step(Input::Pull { link, max_frames: 100 }, now, &mut rng) {
+                    if let Output::Frame { plaintext, .. } = o {
+                        any = true;
+                        r.step(Input::Frame { link, plaintext }, now, &mut rng);
+                    }
+                }
+                if !any {
+                    break;
+                }
+            }
+        }
+        waiting.retain(|(from, s, at)| {
+            let done = peers[*from].knows_ack(&commit_of(s));
+            if done {
+                times.push((now - at) / 1000);
+            }
+            !done
+        });
+    }
+    times.sort_unstable();
+    (sent, times.len(), times.get(times.len() / 2).copied().unwrap_or(u64::MAX), control)
+}
+
+/// The acks of the holds an anchor gave go back to where the bundles came from, not in an offer on
+/// every link: with 80 links that was 75 frames for each message.
+#[test]
+fn acks_over_a_busy_anchor_cost_no_offer_on_every_link() {
+    let (clients, senders, secs) = (30, 10, 120);
+    let (sent, acked, median, control) = busy_anchor(clients, senders, secs);
+    eprintln!("a busy anchor, {clients} clients, {senders} senders: {sent} messages, {acked} acked, median {median} s; its control frames: {control:?}");
+    assert_eq!(acked, sent, "every sender hears of its delivery");
+    let offers = control.get("AckOffer").map_or(0, |e| e.0);
+    assert!(offers <= sent, "{offers} ack offers for {sent} messages");
 }
 
 /// M4 §6.2 (acceptance item 4; orch, 2026-12-09): a relay inviter's own bundles on a private tag
