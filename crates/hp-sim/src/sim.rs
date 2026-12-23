@@ -648,8 +648,12 @@ impl Sim {
             for i in 0..self.nodes.len() {
                 let now = self.node_now(i, step_ms);
                 let node = &mut self.nodes[i];
-                if let Some(r) = node.router.as_mut() {
-                    r.step(Input::Tick, now, &mut node.rng);
+                let Some(r) = node.router.as_mut() else { continue };
+                // a held bundle whose tag became this device's with the new epoch (it was built by a
+                // clock that is ahead) goes to the session at the tick; nothing else is read here
+                let outs: Vec<Output> = r.step(Input::Tick, now, &mut node.rng).into_iter().filter(|o| matches!(o, Output::ToSession { .. })).collect();
+                if !outs.is_empty() {
+                    self.handle(i, outs, now, step_ms, None, &mut Vec::new());
                 }
             }
             // 2. new messages
