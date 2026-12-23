@@ -82,9 +82,11 @@ pub struct RouteParams {
     /// case S skips a hand-back to any earlier holder. Off only as a simulator comparison.
     pub(crate) summary_released: bool,
     pub(crate) summary_released_ms: u64,
-    /// G2 (h) diagnostic, simulator only: a heard-sketch bucket fuller than this percentage
-    /// counts as unknown, in both the own and the peer's sketch.
-    pub(crate) diag_sat_guard_pct: Option<u32>,
+    /// G2 (h), in production since M5a: a heard-sketch bucket fuller than this percentage counts as
+    /// unknown, in both the own and the peer's sketch. `None` only as a simulator comparison.
+    pub(crate) sketch_guard_pct: Option<u32>,
+    /// M5a: the limits of an interest filter, ours and a peer's. Off only as a simulator comparison.
+    pub(crate) interest_limits: bool,
     /// M3 router changes (spec §14 item 4), on in production; switchable in the simulator to
     /// measure each one: (d′) summary test skipped for fresh foreign bundles, (f) foreign bundles
     /// decided on arrival, (h) "sent since" expiry, and the (e) re-queue on a newer summary.
@@ -188,7 +190,8 @@ impl RouteParams {
             diag_focus_dev_only: false,
             summary_released: true,
             summary_released_ms: SUMMARY_RELEASED_S * 1000,
-            diag_sat_guard_pct: None,
+            sketch_guard_pct: Some(u32::from(HEARD_SATURATION)),
+            interest_limits: true,
             m3_dprime: true,
             m4_unsent_skips_summary: true,
             m4c_late_own_first: true,
@@ -340,10 +343,16 @@ impl RouteParams {
         self.summary_released = no_revisit;
         self
     }
-    /// G2 (h) diagnostic: the saturation guard.
+    /// M5a: a router that takes any interest filter, however full.
+    #[cfg(feature = "sim")]
+    pub fn with_interest_limits(mut self, on: bool) -> Self {
+        self.interest_limits = on;
+        self
+    }
+    /// G2 (h): the saturation guard at another percentage, or off.
     #[cfg(feature = "sim")]
     pub fn with_sketch_diag(mut self, guard_pct: Option<u32>) -> Self {
-        self.diag_sat_guard_pct = guard_pct;
+        self.sketch_guard_pct = guard_pct;
         self
     }
     #[cfg(feature = "sim")]
@@ -402,7 +411,8 @@ mod tests {
         assert!(!p.relearn_standing && !p.focus_no_received_skip);
         assert!(p.diag_keep_last && !p.diag_tbf && !p.diag_exact_summary, "case D keeps the last copy (F2 (7))");
         assert!(p.g_costs_token, "case G costs a spray token (F3)");
-        assert!(!p.diag_focus_fresh && !p.diag_focus_dev_only && p.diag_sat_guard_pct.is_none());
+        assert!(!p.diag_focus_fresh && !p.diag_focus_dev_only);
+        assert!(p.sketch_guard_pct == Some(35) && p.interest_limits, "no filter that is nearly full counts (M5a)");
         assert!(p.summary_released && p.summary_released_ms == 6 * 3600 * 1000, "summary lists released ids (G1)");
         assert_eq!((p.ack_push_max, p.ack_gossip_max, p.gossip_life_ms), (64, 20_000, 72 * 3_600_000));
         assert!(p.m3_dprime && p.m3_f && p.m3_e_requeue, "M3 router changes (d′) (f) (e) on");

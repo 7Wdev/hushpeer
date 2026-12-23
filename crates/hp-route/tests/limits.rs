@@ -1,0 +1,315 @@
+//! M5a, ALGORITHMS §1 and §2: an interest filter or a heard sketch that is nearly full counts as
+//! none, and a router's own filter never comes near it. The forged messages come from a peer
+//! that is played by the test.
+
+use hp_crypto::test_rng::TestRng;
+use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
+use hp_route::filter::{bloom_build, link_salt, positions, BitFilter};
+use hp_route::{Case, Input, LinkId, MailboxDuty, Output, RouteEvent, RouteParams, Router, Served, TagSource};
+use hp_wire::consts::{HEARD_SATURATION, INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX};
+use hp_wire::route::{split, Hello, PositionSet, Reassembly, RouteMsg, RoutePart};
+use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload};
+
+const T0: u64 = 1_785_542_400_000;
+const HOUR: u64 = 3_600_000;
+
+fn node() -> Router {
+    node_with(params())
+}
+
+fn params() -> RouteParams {
+    RouteParams::production().with_min_postage(4, 4)
+}
+
+fn node_with(p: RouteParams) -> Router {
+    let mut r = Router::new(p, T0);
+    let own = TagSource { tag_key: SecretBytes::from_array([1; 32]), device_id: [1; 16] };
+    r.step(Input::SetSources { own, duties: vec![] }, T0, &mut TestRng::seeded(1));
+    r
+}
+
+fn bundle(t: [u8; 8], seed: u8, copies: u8) -> Bundle {
+    let tags = [t, [seed ^ 0x81; 8], [seed ^ 0x42; 8], [seed ^ 0x23; 8], [seed ^ 0x14; 8]];
+    let fields = BundleFields { priority: 2, hops_left: 32, copies, expiry: (T0 / 60_000) as u32 + 72 * 60, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new([seed; 408])) };
+    let mut b = Bundle::new(BundleKind::Msg, fields).unwrap();
+    b.set_postage_nonce(postage_mint(b.bundle_id(), 4).unwrap());
+    b
+}
+
+/// The first `n` positions from `from` on, and those of `tags`.
+fn set(from: u16, n: u32, tags: &[[u8; 8]], now: u64) -> PositionSet {
+    let mut f = BitFilter::new(15);
+    for t in tags {
+        for p in positions(t, now / HOUR) {
+            f.set(p);
+        }
+    }
+    let mut p = from;
+    while f.count() < n {
+        f.set(p);
+        p += 1;
+    }
+    f.to_set()
+}
+
+/// A peer that says what the test wants.
+struct Peer {
+    link: LinkId,
+    seq: u16,
+    re: Reassembly,
+}
+
+/// What the router gave the peer.
+#[derive(Default)]
+struct Got {
+    given: Vec<([u8; 16], Case)>,
+    reach: Option<PositionSet>,
+}
+
+impl Peer {
+    fn new(r: &mut Router, link: LinkId, uplink: bool, now: u64, rng: &mut TestRng) -> Self {
+        r.step(Input::LinkUp { link, frame: FrameSize::S, link_secret: [link as u8; 32], uplink: false, metered: false }, now, rng);
+        let mut p = Self { link, seq: 0, re: Reassembly::default() };
+        p.say(r, RouteMsg::Hello(Hello { period: now / HOUR, frame_m: false, uplink, metered: false, battery: 3, store_free_kib: 1 << 20 }), now, rng);
+        p
+    }
+
+    fn say(&mut self, r: &mut Router, m: RouteMsg, now: u64, rng: &mut TestRng) -> Vec<u32> {
+        let mut ignored = Vec::new();
+        for part in split(&m, self.seq, FrameSize::S.cap()).unwrap() {
+            let plaintext = hp_wire::Frame::Control(part.encode().unwrap()).encode(FrameSize::S).unwrap();
+            for o in r.step(Input::Frame { link: self.link, plaintext }, now, rng) {
+                if let Output::Event(RouteEvent::InterestIgnored { bits, .. }) = o {
+                    ignored.push(bits);
+                }
+            }
+        }
+        self.seq += 1;
+        ignored
+    }
+
+    fn interest(&mut self, r: &mut Router, set: PositionSet, now: u64, rng: &mut TestRng) -> Vec<u32> {
+        self.say(r, RouteMsg::Interest { period: now / HOUR, set }, now, rng)
+    }
+
+    /// An empty summary, then `sketch` when the router asks for one, and all that it sends.
+    fn takes(&mut self, r: &mut Router, sketch: Option<[(u64, PositionSet); 4]>, now: u64, rng: &mut TestRng) -> Got {
+        let nothing: Vec<&[u8]> = Vec::new();
+        let b = bloom_build(&link_salt(&[self.link as u8; 32]), nothing.into_iter());
+        self.say(r, RouteMsg::Summary(b), now, rng);
+        let mut got = Got::default();
+        loop {
+            let mut any = false;
+            for o in r.step(Input::Pull { link: self.link, max_frames: 1000 }, now, rng) {
+                match o {
+                    Output::Event(RouteEvent::Transfer { bundle_id, case, .. }) => got.given.push((bundle_id, case)),
+                    Output::Frame { plaintext, .. } => {
+                        any = true;
+                        let hp_wire::Frame::Control(body) = hp_wire::Frame::decode(FrameSize::S, &plaintext).unwrap() else { continue };
+                        match self.re.push(RoutePart::decode(&body).unwrap()).unwrap() {
+                            Some(RouteMsg::SketchRequest) => {
+                                let empty = || PositionSet::new(15, vec![]).unwrap();
+                                let s = sketch.clone().unwrap_or_else(|| [0, 1, 2, 3].map(|k| (now / HOUR - k / 2, empty())));
+                                self.say(r, RouteMsg::SketchReply(Box::new(s)), now, rng);
+                            }
+                            Some(RouteMsg::Reach { set, .. }) => got.reach = Some(set),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !any {
+                return got;
+            }
+        }
+    }
+}
+
+/// 25 % is the limit, to the bit. A filter above it is as none, and the good one before it goes too:
+/// the peer gets nothing by D any more, and the search for the recipient's anchor goes on.
+#[test]
+fn a_filter_above_the_limit_counts_as_none() {
+    let mut rng = TestRng::seeded(2);
+    let t = [0x77; 8];
+    for (bits, takes) in [(INTEREST_BITS_MAX, true), (INTEREST_BITS_MAX + 1, false), (1 << 15, false)] {
+        for before in [false, true] {
+            let mut r = node();
+            let mut p = Peer::new(&mut r, 5, false, T0, &mut rng);
+            if before {
+                assert_eq!(p.interest(&mut r, set(0, 0, &[t], T0), T0, &mut rng), Vec::<u32>::new());
+                assert_eq!(r.links_for_tags(&[t]), vec![5]);
+            }
+            let ignored = p.interest(&mut r, set(0, bits, &[t], T0), T0, &mut rng);
+            assert_eq!(ignored, if takes { vec![] } else { vec![bits] });
+            assert_eq!(r.links_for_tags(&[t]), if takes { vec![5] } else { vec![] }, "{bits} bits, a good one before: {before}");
+            let x = bundle(t, 9, 8);
+            let id = *x.bundle_id();
+            r.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+            assert_eq!(r.own_unlinked_tags(), if takes { vec![] } else { vec![t] }, "the recipient's anchor is looked for");
+            let given = p.takes(&mut r, None, T0 + 1_000, &mut rng).given;
+            assert_eq!(given.iter().any(|(i, c)| *i == id && *c == Case::D), takes, "{given:?}");
+            // the link stays, and a good filter is taken again
+            assert!(p.interest(&mut r, set(0, 0, &[t], T0), T0 + 2_000, &mut rng).is_empty());
+            assert_eq!(r.links_for_tags(&[t]), vec![5]);
+        }
+    }
+}
+
+/// Beside a forged filter another peer's uplink still gets the bundle (case G, only for a bundle whose
+/// recipient is not near), and this router's own `Reach` stays small, so that neighbours use it.
+#[test]
+fn a_forged_filter_stops_neither_the_uplink_nor_the_reach() {
+    let mut rng = TestRng::seeded(3);
+    for (bits, limits) in [(100, true), (1 << 15, true), (1 << 15, false)] {
+        let mut r = node_with(params().with_interest_limits(limits));
+        let mut forged = Peer::new(&mut r, 5, false, T0, &mut rng);
+        forged.interest(&mut r, set(0, bits, &[], T0), T0, &mut rng);
+        let mut up = Peer::new(&mut r, 6, true, T0, &mut rng);
+        up.interest(&mut r, set(0, 0, &[[0x55; 8]], T0), T0, &mut rng);
+        let x = bundle([0x77; 8], 9, 8);
+        let id = *x.bundle_id();
+        r.step(Input::Own { bundle: x, ack_secret: None }, T0, &mut rng);
+        r.step(Input::Tick, T0 + 21_000, &mut rng);
+        let got = up.takes(&mut r, None, T0 + 21_000, &mut rng);
+        assert_eq!(got.given.contains(&(id, Case::G)), limits, "{bits} bits, limits {limits}: {:?}", got.given);
+        let reach = got.reach.map(|s| BitFilter::from_set(&s).fill_pct());
+        assert!(reach.is_some_and(|f| if limits { f <= 1 } else { f == 100 }), "{bits} bits, limits {limits}: a Reach of {reach:?} %");
+    }
+}
+
+/// The filters that one link sends within a salt period count together: a new one every second would
+/// otherwise come to a full one. A later one is ignored; the last good one stays. The next hour starts
+/// again.
+#[test]
+fn the_filters_of_one_link_are_limited_together() {
+    let mut rng = TestRng::seeded(4);
+    let mut r = node();
+    let mut p = Peer::new(&mut r, 5, false, T0, &mut rng);
+    let half = INTEREST_BITS_MAX as u16;
+    let none = Vec::<u32>::new();
+    assert_eq!(2 * INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX);
+    assert_eq!(p.interest(&mut r, set(0, INTEREST_BITS_MAX, &[], T0), T0, &mut rng), none);
+    assert_eq!(p.interest(&mut r, set(half, INTEREST_BITS_MAX, &[], T0), T0 + 1_000, &mut rng), none);
+    let last = r.links_for_tags(&[[0x77; 8]]);
+    // one bit more; the same bits again may come as often as they like
+    assert_eq!(p.interest(&mut r, set(2 * half, 1, &[], T0), T0 + 2_000, &mut rng), vec![1]);
+    assert_eq!(p.interest(&mut r, set(100, INTEREST_BITS_MAX, &[], T0), T0 + 3_000, &mut rng), none);
+    assert_eq!(r.links_for_tags(&[[0x77; 8]]), last);
+    // another link has its own, and the next hour too
+    let mut q = Peer::new(&mut r, 6, false, T0 + 4_000, &mut rng);
+    assert_eq!(q.interest(&mut r, set(2 * half, 1, &[], T0), T0 + 4_000, &mut rng), none);
+    let next = T0 + HOUR;
+    r.step(Input::Tick, next, &mut rng);
+    assert_eq!(p.interest(&mut r, set(2 * half, INTEREST_BITS_MAX, &[], next), next, &mut rng), none);
+    // and no neighbouring hour gives a second allowance for this one
+    assert_eq!(p.say(&mut r, RouteMsg::Interest { period: T0 / HOUR, set: set(3 * half, 1, &[], T0) }, next, &mut rng), vec![1]);
+}
+
+/// A router puts at most `LISTEN_TAGS_MAX` tags into its own filter, its own first, then those of the
+/// owners it serves, then its anchor clients'; so a neighbour takes it.
+#[test]
+fn an_anchor_with_too_many_tags_still_sends_a_filter_that_counts() {
+    let mut rng = TestRng::seeded(5);
+    let mut r = Router::new(RouteParams::production().with_min_postage(4, 4), T0);
+    let own = TagSource { tag_key: SecretBytes::from_array([1; 32]), device_id: [1; 16] };
+    let duty = MailboxDuty { owner_tag_key: SecretBytes::from_array([4; 32]), mbox_key: SecretBytes::from_array([3; 32]), owner_devices: vec![] };
+    r.step(Input::SetSources { own, duties: vec![duty] }, T0, &mut rng);
+    r.step(Input::SetExtraTags(vec![[0x61; 8]]), T0, &mut rng);
+    let day = T0 / 86_400_000;
+    let mine = [
+        tag(&SecretBytes::from_array([1; 32]), TagKind::Device(&[1; 16]), day),
+        tag(&SecretBytes::from_array([1; 32]), TagKind::Account, day),
+        [0x61; 8],
+        tag(&SecretBytes::from_array([3; 32]), TagKind::Mailbox, day),
+    ];
+    let clients = |n: u32| (0..n).map(|i| Served { tag: (u64::from(i) << 20 | 0xabc).to_be_bytes(), client: u64::from(i) }).collect::<Vec<_>>();
+    r.step(Input::SetServedTags(clients(LISTEN_TAGS_MAX + 6_000)), T0, &mut rng);
+    let bits = r.interest().count();
+    assert!((INTEREST_BITS_MAX * 8 / 10..=INTEREST_BITS_MAX).contains(&bits), "{bits} bits");
+    let has = |t: &[u8; 8]| r.interest().contains(&positions(t, T0 / HOUR));
+    assert!(mine.iter().all(has), "its own and its owner's are in it");
+    let held = clients(LISTEN_TAGS_MAX + 6_000).iter().filter(|s| has(&s.tag)).count();
+    let room = LISTEN_TAGS_MAX as usize - r.listen_tags().len();
+    assert!((room..room + 200).contains(&held), "{held} of the clients' tags match, {room} are in it");
+}
+
+/// A heard sketch with every bit set would claim that its sender has just met everybody, and draw a
+/// bundle's last copy (case F). A bucket above 35 % says nothing.
+#[test]
+fn a_sketch_that_is_nearly_full_draws_no_last_copy() {
+    let mut rng = TestRng::seeded(6);
+    let t = [0x77; 8];
+    let most = (1u32 << 15) * u32::from(HEARD_SATURATION) / 100;
+    for (bits, drawn) in [(10, true), (most, true), (most + 400, false), (1 << 15, false)] {
+        for guard in [true, false] {
+            let mut r = node_with(if guard { params() } else { params().with_sketch_diag(None) });
+            let x = bundle(t, 9, 1);
+            let id = *x.bundle_id();
+            r.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
+            let now = T0 + 5_000;
+            r.step(Input::Tick, now, &mut rng);
+            let mut p = Peer::new(&mut r, 5, false, now, &mut rng);
+            p.interest(&mut r, set(0, 0, &[[0x55; 8]], T0), now, &mut rng);
+            let sketch = [0, 0, 1, 1].map(|k| (now / HOUR - k, set(0, bits, &[t], now)));
+            let got = p.takes(&mut r, Some(sketch), now, &mut rng);
+            assert_eq!(got.given.contains(&(id, Case::F)), drawn || !guard, "{bits} bits, guard {guard}: {:?}", got.given);
+        }
+    }
+}
+
+/// The filters taken from a few forgers fill the current bucket of the own sketch, which then claims that
+/// this router has just met everybody, so nobody else could ever be nearer. It says nothing then.
+#[test]
+fn forged_filters_do_not_stop_the_focus() {
+    let t = [0x77; 8];
+    for (forgers, guard, drawn) in [(0, false, true), (4, false, false), (4, true, true)] {
+        let mut rng = TestRng::seeded(7);
+        let mut r = node_with(if guard { params() } else { params().with_sketch_diag(None) });
+        for i in 0..forgers {
+            let mut f = Peer::new(&mut r, 10 + i, false, T0, &mut rng);
+            let from = INTEREST_BITS_MAX as u16 * i as u16;
+            assert!(f.interest(&mut r, set(from, INTEREST_BITS_MAX, &[], T0), T0, &mut rng).is_empty(), "control: taken");
+            r.step(Input::LinkDown { link: 10 + i }, T0, &mut rng);
+        }
+        let x = bundle(t, 9, 1);
+        let id = *x.bundle_id();
+        r.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
+        let now = T0 + 5_000;
+        r.step(Input::Tick, now, &mut rng);
+        let mut p = Peer::new(&mut r, 5, false, now, &mut rng);
+        p.interest(&mut r, set(0, 0, &[[0x55; 8]], T0), now, &mut rng);
+        // it met somebody who listens for the tag in this half hour
+        let sketch = [0, 0, 1, 1].map(|k| (now / HOUR - k, set(0, 10, &[t], now)));
+        let got = p.takes(&mut r, Some(sketch), now, &mut rng);
+        assert_eq!(got.given.contains(&(id, Case::F)), drawn, "{forgers} forgers, guard {guard}: {:?}", got.given);
+    }
+}
+
+/// What was planned for a peer under a good filter goes no more once a full one has come.
+#[test]
+fn a_full_filter_ends_what_was_planned_under_the_good_one() {
+    let mut rng = TestRng::seeded(8);
+    let t = [0x77; 8];
+    for full in [false, true] {
+        let mut r = node();
+        let ids: Vec<[u8; 16]> = (0..6)
+            .map(|i| {
+                let x = bundle(t, 20 + i, 1);
+                let id = *x.bundle_id();
+                r.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
+                id
+            })
+            .collect();
+        let now = T0 + 5_000;
+        r.step(Input::Tick, now, &mut rng);
+        let mut p = Peer::new(&mut r, 5, false, now, &mut rng);
+        p.interest(&mut r, set(0, 0, &[t], now), now, &mut rng);
+        if full {
+            p.interest(&mut r, set(0, 1 << 15, &[], now), now, &mut rng);
+        }
+        let given = p.takes(&mut r, None, now, &mut rng).given;
+        let by_d = ids.iter().filter(|id| given.contains(&(**id, Case::D))).count();
+        assert_eq!(by_d, if full { 0 } else { 6 }, "{given:?}");
+    }
+}

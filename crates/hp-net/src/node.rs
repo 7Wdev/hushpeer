@@ -39,6 +39,8 @@ use crate::{knock, portmap, presence, HookSocket};
 
 /// A client looks for relays this often while it has fewer than `ANCHORS_MIN` anchors.
 const ANCHOR_SEARCH: Duration = Duration::from_secs(30);
+/// A client that left an anchor which had no room for its tags doesn't take it again for this long.
+const ANCHOR_FULL_AWAY: Duration = Duration::from_secs(3600);
 /// A dialed relay candidate must send a valid `RelayHello` within this time.
 const HELLO_WAIT: Duration = Duration::from_secs(10);
 /// A client collects from holders (`IH_held` of its tags) this often (§6.1).
@@ -594,6 +596,9 @@ struct AnchorLink {
     link: LinkId,
     relay_node_key: NodeId,
     addr: SocketAddrV4,
+    /// M5a: it had no room for some of our tags (`RegStatus::QuotaFull`). It counts as none in the
+    /// search for anchors, and gives way to one that has room.
+    full: bool,
 }
 
 /// An IPv6 socket for the node (N4: IPv6 QUIC on its own socket, the DHT being IPv4 only), and
@@ -708,7 +713,7 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
             }
         });
     }
-    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: HashMap::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() };
+    let actor = Actor { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), anchors_full: HashMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: HashMap::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() };
     tokio::spawn(actor.run(rx, irx));
     Ok(NetHandle { tx })
 }
@@ -767,6 +772,17 @@ impl Clients {
     }
 }
 
+/// See `Actor::has_room`; `own`: how many tags this device listens for itself.
+fn has_room(served: &HashMap<[u8; 8], Clients>, own: usize, peer: &NodeId, tag: &[u8; 8]) -> bool {
+    let has = |c: &Clients| c.get(peer).is_some();
+    let of_tag = served.get(tag);
+    if of_tag.is_some_and(has) {
+        return true;
+    }
+    let fits = of_tag.is_some() || own + served.len() < hp_wire::consts::LISTEN_TAGS_MAX as usize;
+    fits && served.values().filter(|c| has(c)).count() < hp_wire::consts::ANCHOR_CLIENT_TAGS_MAX as usize
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Free {
     No,
@@ -811,6 +827,8 @@ struct Actor<D: DhtApi> {
     /// and the wait after that.
     register_again: BTreeMap<LinkId, (u64, u64)>,
     /// Dialed relay candidates awaiting their hello: link `node_key` → (address, deadline).
+    /// Relays that had no room for our tags, not taken again until then (Unix ms).
+    anchors_full: HashMap<SocketAddrV4, u64>,
     anchor_pending: HashMap<NodeId, (SocketAddrV4, u64)>,
     anchor_search_ms: u64,
     published_anchors: Vec<(SocketAddrV4, NodeId)>,
@@ -997,11 +1015,12 @@ impl<D: DhtApi> Actor<D> {
                             // tags dropped (a revoked invite, rotated tags) are unregistered
                             let gone: Vec<[u8; 8]> = self.my_tags.iter().filter(|t| !v.contains(t)).copied().collect();
                             self.my_tags = v;
-                            if !gone.is_empty() {
-                                self.tell_anchors(|| NetMsg::Unregister(gone.clone()));
+                            for part in gone.chunks(hp_wire::consts::REGISTER_MAX as usize) {
+                                self.tell_anchors(|| NetMsg::Unregister(part.to_vec()));
                             }
                             self.register_all();
                             self.collected_ms = 0;
+                            self.trim_served();
                         }
                     }
                     Some(NetCmd::SetInviteCache(v)) => {
@@ -1639,6 +1658,10 @@ impl<D: DhtApi> Actor<D> {
                     // inviter: it is not taken over while that client is linked, and is once it left,
                     // with its bundle
                     let reserved = i.flags & REG_RESERVED_INVITE_TAG != 0;
+                    if !self.has_room(&peer, &i.tag) {
+                        reply.push(RegisteredItem { tag: i.tag, status: RegStatus::QuotaFull, hold_until_min: 0 });
+                        continue;
+                    }
                     let free = self.served.entry(i.tag).or_default().free(&peer, reserved, self.cached.contains_key(&i.tag), &linked);
                     if free == Free::Alone {
                         self.served.remove(&i.tag);
@@ -1687,7 +1710,7 @@ impl<D: DhtApi> Actor<D> {
                 // served for the inviter, so requests sent to it are held here too
                 let linked: std::collections::HashSet<NodeId> = self.netlinks.values().map(|n| n.peer).collect();
                 let cached = self.cached.contains_key(&invite_tag);
-                if self.relay.is_none() || self.served.get(&invite_tag).is_some_and(|c| c.free(&peer, true, cached, &linked) == Free::No) {
+                if self.relay.is_none() || self.served.get(&invite_tag).is_some_and(|c| c.free(&peer, true, cached, &linked) == Free::No) || !self.has_room(&peer, &invite_tag) {
                     return;
                 }
                 let used: usize = self.cached.iter().filter(|(t, (k, _, _))| *k == peer && **t != invite_tag).map(|(_, (_, _, b))| b.len()).sum();
@@ -1741,6 +1764,13 @@ impl<D: DhtApi> Actor<D> {
             }
             NetMsg::Registered(items) => {
                 let ok = items.iter().filter(|i| i.status == RegStatus::Ok).count();
+                // M5a: the anchor has no room: another one is looked for at once
+                if items.iter().any(|i| i.status == RegStatus::QuotaFull)
+                    && let Some(a) = self.anchors.iter_mut().find(|a| a.link == link && !a.full)
+                {
+                    a.full = true;
+                    self.anchor_search_ms = 0;
+                }
                 // a device that comes back within its old link's idle timeout finds its tags taken
                 // by the node key it had before; they are free once the anchor sees that link gone
                 let (due, wait) = self.register_again.get(&link).copied().unwrap_or((0, REGISTER_AGAIN_MS));
@@ -1868,8 +1898,18 @@ impl<D: DhtApi> Actor<D> {
                 self.links.close(link);
                 return;
             }
+            // one that has no room for our tags gives way
+            if self.anchors.len() >= usize::from(ANCHORS_MAX)
+                && let Some(i) = self.anchors.iter().position(|a| a.full)
+            {
+                let a = self.anchors.remove(i);
+                self.anchors_full.insert(a.addr, now_ms() + ANCHOR_FULL_AWAY.as_millis() as u64);
+                if !self.by_link.contains_key(&a.link) {
+                    self.links.close(a.link);
+                }
+            }
             if self.anchors.len() < usize::from(ANCHORS_MAX) {
-                self.anchors.push(AnchorLink { link, relay_node_key: peer, addr });
+                self.anchors.push(AnchorLink { link, relay_node_key: peer, addr, full: false });
                 let _ = self.events.send(NetEvent::Anchored { anchors: self.anchors.len() });
                 let _ = self.events.send(NetEvent::AnchorLinks(self.anchors.iter().map(|a| a.link).collect()));
                 self.register(link);
@@ -1902,7 +1942,7 @@ impl<D: DhtApi> Actor<D> {
         for k in expired {
             self.anchor_pending.remove(&k);
         }
-        if self.anchors.len() >= usize::from(ANCHORS_MIN) || self.reflexive.is_none() || now < self.anchor_search_ms {
+        if self.anchors.iter().filter(|a| !a.full).count() >= usize::from(ANCHORS_MIN) || self.reflexive.is_none() || now < self.anchor_search_ms {
             return;
         }
         self.anchor_search_ms = now + ANCHOR_SEARCH.as_millis() as u64;
@@ -1935,8 +1975,11 @@ impl<D: DhtApi> Actor<D> {
         }
         let busy: Vec<SocketAddrV4> = self.anchors.iter().map(|a| a.addr).chain(self.anchor_pending.values().map(|(a, _)| *a)).chain(self.relay_dialing.keys().copied()).chain(self.holder_dialing.keys().copied()).collect();
         let wanted = self.holder_dialing.values().chain(self.relay_dialing.values()).filter(|w| **w).count();
-        let room = usize::from(ANCHORS_MAX).saturating_sub(self.anchors.len() + self.anchor_pending.len() + wanted);
-        let picked: Vec<SocketAddrV4> = v.into_iter().filter(|a| !self.is_self(*a) && !busy.contains(a)).take(room).collect();
+        let anchors = self.anchors.iter().filter(|a| !a.full).count();
+        let room = usize::from(ANCHORS_MAX).saturating_sub(anchors + self.anchor_pending.len() + wanted);
+        let now = now_ms();
+        self.anchors_full.retain(|_, until| *until > now);
+        let picked: Vec<SocketAddrV4> = v.into_iter().filter(|a| !self.is_self(*a) && !busy.contains(a) && !self.anchors_full.contains_key(a)).take(room).collect();
         for addr in picked {
             self.relay_dialing.insert(addr, true);
             let quic = self.quic.clone();
@@ -2176,7 +2219,12 @@ impl<D: DhtApi> Actor<D> {
     fn register(&mut self, link: LinkId) {
         // a relay registers only its reusable invites' tags
         let tags: Vec<[u8; 8]> = if self.relay.is_some() { self.invite_cache.iter().filter(|(_, _, r)| *r).map(|(t, _, _)| *t).collect() } else { self.my_tags.clone() };
-        for chunk in tags.chunks(hp_wire::consts::REGISTER_MAX as usize) {
+        if let Some(a) = self.anchors.iter_mut().find(|a| a.link == link) {
+            a.full = false;
+        }
+        // no more than an anchor takes from one client: the own tags come first (`listen_tags`)
+        let most = hp_wire::consts::ANCHOR_CLIENT_TAGS_MAX as usize - usize::from(self.backup.is_some());
+        for chunk in tags[..tags.len().min(most)].chunks(hp_wire::consts::REGISTER_MAX as usize) {
             let reserved = |t: &[u8; 8]| self.invite_cache.iter().any(|(x, _, _)| x == t);
             let items = chunk.iter().map(|t| RegisterItem { tag: *t, hold_until_min: 0, flags: if reserved(t) { REG_RESERVED_INVITE_TAG } else { 0 } }).collect();
             self.send_net(link, NetMsg::Register(items));
@@ -2312,6 +2360,37 @@ impl<D: DhtApi> Actor<D> {
         let item = RegisterItem { tag: t, hold_until_min: hold as u32, flags: REG_RESERVED_INVITE_TAG | REG_INVITE_BUNDLE_FOLLOWS };
         self.send_net(link, NetMsg::Register(vec![item]));
         self.send_net(link, NetMsg::CacheBundle { invite_tag: t, bundle: b });
+    }
+
+    /// Anchor (M5a, §6.1): whether `peer` may have `tag`: a client has at most
+    /// `ANCHOR_CLIENT_TAGS_MAX`, and all served tags with this device's own at most `LISTEN_TAGS_MAX`,
+    /// or its interest filter would be too full to count.
+    fn has_room(&self, peer: &NodeId, tag: &[u8; 8]) -> bool {
+        has_room(&self.served, self.my_tags.len(), peer, tag)
+    }
+
+    /// Anchor: this device listens for more tags of its own now, so some of the served ones may have to
+    /// go: those whose clients left first, and of these the ones whose hold ends first. A client that
+    /// is linked is told, and looks for another anchor.
+    fn trim_served(&mut self) {
+        let over = (self.my_tags.len() + self.served.len()).saturating_sub(hp_wire::consts::LISTEN_TAGS_MAX as usize);
+        if over == 0 || self.served.is_empty() {
+            return;
+        }
+        let links: HashMap<NodeId, LinkId> = self.netlinks.iter().map(|(l, n)| (n.peer, *l)).collect();
+        let mut v: Vec<(bool, u64, [u8; 8])> = self.served.iter().map(|(t, c)| (c.0.iter().any(|x| links.contains_key(&x.key)), c.0.iter().map(|x| x.until).max().unwrap_or(0), *t)).collect();
+        v.sort_unstable();
+        for (_, _, tag) in v.into_iter().take(over) {
+            for c in self.served.remove(&tag).unwrap_or_default().0 {
+                if let Some(l) = links.get(&c.key) {
+                    self.send_net(*l, NetMsg::Registered(vec![RegisteredItem { tag, status: RegStatus::QuotaFull, hold_until_min: 0 }]));
+                }
+            }
+            if self.cached.remove(&tag).is_some() {
+                self.reserved_changed();
+            }
+        }
+        let _ = self.events.send(NetEvent::ServedTags(self.served_tags()));
     }
 
     /// Anchor: the cached invites changed; their tags are the router's reserved tags (§6.3).
@@ -2892,8 +2971,8 @@ impl<D: DhtApi> Actor<D> {
 
 #[cfg(test)]
 mod clients_tests {
-    use super::{Client, Clients, Free, NodeId};
-    use std::collections::HashSet;
+    use super::{has_room, Client, Clients, Free, NodeId};
+    use std::collections::{HashMap, HashSet};
 
     fn key(i: u8) -> NodeId {
         [i; 32]
@@ -2919,6 +2998,25 @@ mod clients_tests {
         // to register again is not a second place
         c.register(Client { key: key(23), until: 2, reserved: false }, &linked);
         assert_eq!((c.0.len(), c.get(&key(23)).map(|x| x.until)), (29, Some(2)));
+    }
+
+    /// M5a: 64 tags for a client, and 2 000 in all with the device's own. What somebody has already may
+    /// always be registered again, and by another client too: that needs no room in the filter.
+    #[test]
+    fn an_anchor_has_room_for_64_tags_of_a_client_and_2000_in_all() {
+        let tag = |i: u32| (u64::from(i) << 8).to_be_bytes();
+        let of = |i: u8| Clients(vec![Client { key: key(i), until: 1, reserved: false }]);
+        let mut served: HashMap<[u8; 8], Clients> = (0..63).map(|i| (tag(i), of(1))).collect();
+        assert!(has_room(&served, 8, &key(1), &tag(63)));
+        served.insert(tag(63), of(1));
+        assert!(!has_room(&served, 8, &key(1), &tag(64)), "its 65th");
+        assert!(has_room(&served, 8, &key(1), &tag(5)) && has_room(&served, 8, &key(2), &tag(64)));
+        for i in 64..1_992 {
+            served.insert(tag(i), of(3 + (i / 64) as u8));
+        }
+        assert!(!has_room(&served, 8, &key(2), &tag(2_000)), "the 2001st in all");
+        assert!(has_room(&served, 7, &key(2), &tag(2_000)));
+        assert!(has_room(&served, 8, &key(2), &tag(5)), "a tag that is there already");
     }
 
     /// An invite's tag has one client, taken over only once that one left; and nobody can make a

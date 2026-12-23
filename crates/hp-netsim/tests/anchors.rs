@@ -325,3 +325,58 @@ async fn an_anchor_serves_a_tag_for_every_client_that_registers_it() {
     d.shutdown();
     r.shutdown();
 }
+
+/// M5a: an anchor takes no more tags than fit into an interest filter that counts (2 000 with its own),
+/// and says so. The client keeps it for what it did take, looks for another one at once, and has all
+/// its tags there. An anchor that listens for more tags itself later lets clients' tags go, and tells
+/// them.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_client_of_a_full_anchor_finds_another_one() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let (mut r, _, hc) = relay_and_client(&world, &store);
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    let own_tags = |n: u32| Tags((0..n).map(|i| (u64::from(i) << 8 | 0x99).to_be_bytes()).collect());
+    r.net.send(NetCmd::SetMyTags(own_tags(1_998)));
+    let mut c = client(&world, &store, hc, 1, &TAGS);
+    assert!(wait_for(&mut c.events, 120, |e| matches!(e, NetEvent::Registered { ok: 2, refused: 1 })).await.is_some(), "room for two");
+    assert!(wait_for(&mut c.events, 120, |e| matches!(e, NetEvent::Anchored { .. })).await.is_none(), "there is no other relay yet");
+    // a second relay comes
+    let h2 = world.add_host(Ipv4Addr::new(203, 0, 113, 120), None);
+    let mut cfg = NetConfig::new(false);
+    cfg.relay = true;
+    cfg.pow_bits = 4;
+    let mut r2 = SimNode::start(&world, &store, h2, cfg, 10);
+    r2.net.send(NetCmd::SetOwn(own(10)));
+    assert!(wait_for(&mut r2.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    assert!(wait_for(&mut c.events, 90, |e| matches!(e, NetEvent::Anchored { anchors: 2 })).await.is_some(), "it takes the second one too");
+    assert!(wait_for(&mut c.events, 5, registered).await.is_some(), "which has room for all");
+    // the first one needs the room for itself
+    r.net.send(NetCmd::SetMyTags(own_tags(2_000)));
+    assert!(wait_for(&mut r.events, 5, |e| matches!(e, NetEvent::ServedTags(s) if s.0.is_empty())).await.is_some());
+    assert!(wait_for(&mut c.events, 5, |e| matches!(e, NetEvent::Registered { ok: 0, refused: 1 })).await.is_some(), "told");
+    c.shutdown();
+    r.shutdown();
+    r2.shutdown();
+}
+
+/// A client asks an anchor for no more tags than one client gets there, its own first.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_client_registers_its_first_64_tags() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let (mut r, _, hc) = relay_and_client(&world, &store);
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    let tags: Vec<[u8; 8]> = (0..90u64).map(|i| (i << 8 | 0x77).to_be_bytes()).collect();
+    let mut c = client(&world, &store, hc, 1, &tags);
+    let first = tags[..64].to_vec();
+    let all = move |e: &NetEvent| matches!(e, NetEvent::ServedTags(s) if s.0.len() == 64 && first.iter().all(|t| s.0.iter().any(|(x, _)| x == t)));
+    assert!(wait_for(&mut r.events, 120, all).await.is_some(), "the first 64, and no others");
+    assert!(wait_for(&mut c.events, 60, |e| matches!(e, NetEvent::Registered { refused, .. } if *refused > 0)).await.is_none(), "it is refused nothing");
+    // it drops them all for others: more than one message holds
+    let tags: Vec<[u8; 8]> = (0..30u64).map(|i| (i << 8 | 0x78).to_be_bytes()).collect();
+    c.net.send(NetCmd::SetMyTags(Tags(tags)));
+    assert!(wait_for(&mut r.events, 30, |e| matches!(e, NetEvent::ServedTags(s) if s.0.len() == 30)).await.is_some(), "the old ones are gone");
+    c.shutdown();
+    r.shutdown();
+}

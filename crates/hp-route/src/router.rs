@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use hp_crypto::{hash, postage_bits, tag, SecretBytes, TagKind};
 use hp_wire::route::{split, Bloom, Hello, Reassembly, RouteMsg, RoutePart};
 use hp_wire::{Bundle, BundleKind, Frame, FrameSize};
-use hp_wire::consts::{REFUSED_BATCH, REFUSED_MAX};
+use hp_wire::consts::{INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, REFUSED_BATCH, REFUSED_MAX};
 use rand_core::CryptoRng;
 
 use crate::filter::{bloom_build, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
@@ -193,6 +193,8 @@ pub enum RouteEvent {
     AckRequests { n: usize },
     AckVerified { n: usize },
     AckPushed { n: usize },
+    /// A peer's interest filter with `bits` bits set was too full to count (M5a, ALGORITHMS §1).
+    InterestIgnored { link: LinkId, bits: u32 },
     MsgSent { msg_type: u8, bytes: usize },
     /// The peer broke the route channel on `link` (M2 §6.1: a gap or a repeat in a message's
     /// parts). The router has dropped the link; the caller closes it.
@@ -271,6 +273,8 @@ struct Link {
     last_reach: u64,
     reach_sent: Option<BitFilter>,
     interest_period: u64,
+    /// M5a: the bits of the filters taken from this peer, together, by their salt period.
+    interest_seen: Vec<(u64, BitFilter)>,
     ack_version: u64,
     wanted_sketch: bool,
     plan_pending: bool,
@@ -647,6 +651,13 @@ impl Router {
 
     /// The exact current tags this device listens for (spec §3.1), for the oracle registry.
     pub fn listen_tags(&self) -> Vec<[u8; 8]> {
+        let (mut v, duties) = self.listen_tags_apart();
+        v.extend(duties);
+        v
+    }
+
+    /// The device's own tags, and those of the owners it is a mailbox for.
+    fn listen_tags_apart(&self) -> (Vec<[u8; 8]>, Vec<[u8; 8]>) {
         let e = self.tags_epoch;
         let mut v = Vec::new();
         if let Some(own) = &self.own {
@@ -656,13 +667,9 @@ impl Router {
                 v.push(tag(&own.tag_key, TagKind::Account, ep));
             }
         }
-        for d in &self.duties {
-            for k in 0..self.p.listen_epochs {
-                v.push(tag(&d.mbox_key, TagKind::Mailbox, e.saturating_sub(k)));
-            }
-        }
         v.extend_from_slice(&self.extra);
-        v
+        let epochs = 0..self.p.listen_epochs;
+        (v, self.duties.iter().flat_map(|d| epochs.clone().map(|k| tag(&d.mbox_key, TagKind::Mailbox, e.saturating_sub(k)))).collect())
     }
 
     /// Links whose peer's interest filter holds any of `tags` (M3 §6.7: a direct link to a device).
@@ -895,8 +902,11 @@ impl Router {
     }
 
     fn rebuild_interest(&mut self, period: u64) {
-        let mut tags = self.listen_tags();
-        tags.extend(self.served.keys().copied());
+        // M5a: at most `LISTEN_TAGS_MAX`, so that a neighbour takes the filter: the own tags first,
+        // then the owners', then the anchor clients' (an anchor refuses those that find no room)
+        let (mut tags, duties) = self.listen_tags_apart();
+        let room = |n: usize| if self.p.interest_limits { (LISTEN_TAGS_MAX as usize).saturating_sub(self.private.len() + n) } else { usize::MAX };
+        tags.extend(duties.into_iter().chain(self.served.keys().copied()).take(room(tags.len())));
         if self.p.diag_no_account_in_filter
             && let Some(own) = &self.own
         {
@@ -1428,6 +1438,7 @@ impl Router {
             last_reach: 0,
             reach_sent: None,
             interest_period: u64::MAX,
+            interest_seen: Vec::new(),
             ack_version: u64::MAX,
             wanted_sketch: false,
             plan_pending: false,
@@ -1657,6 +1668,9 @@ impl Router {
                     return;
                 }
                 let f = BitFilter::from_set(&set);
+                if self.p.interest_limits && !self.takes_interest(link, period, &f, out) {
+                    return;
+                }
                 self.sketch.learn(period, &f.fold(self.p.heard_bits_log2));
                 if let Some(k) = self.links.get_mut(&link) {
                     k.peer.interest = Some((period, f));
@@ -1848,6 +1862,36 @@ impl Router {
                 out.push(Output::Event(RouteEvent::AckVerified { n }));
             }
         }
+    }
+
+    /// M5a (ALGORITHMS §1): whether a peer's interest filter counts. One that is nearly full matches
+    /// nearly every bundle: its sender would be given them all by D, keep every other case from them,
+    /// and stop the search for their recipients' anchors. It counts as not sent, and the one before it
+    /// goes too. The filters that one link may send within a salt period are limited together, or
+    /// a new one every second would come to the same; a later one is ignored.
+    fn takes_interest(&mut self, link: LinkId, period: u64, f: &BitFilter, out: &mut Vec<Output>) -> bool {
+        let own = self.period;
+        let Some(k) = self.links.get_mut(&link) else { return false };
+        let bits = f.count();
+        if bits > INTEREST_BITS_MAX {
+            k.peer.interest = None;
+            self.plan_needed.insert(link);
+            out.push(Output::Event(RouteEvent::InterestIgnored { link, bits }));
+            return false;
+        }
+        k.interest_seen.retain(|(p, _)| p.abs_diff(own) <= 1);
+        if !k.interest_seen.iter().any(|(p, _)| *p == period) {
+            k.interest_seen.push((period, BitFilter::new(15)));
+        }
+        let Some((_, seen)) = k.interest_seen.iter_mut().find(|(p, _)| *p == period) else { return false };
+        let mut all = seen.clone();
+        all.or(f);
+        if all.count() > INTEREST_BITS_PERIOD_MAX {
+            out.push(Output::Event(RouteEvent::InterestIgnored { link, bits }));
+            return false;
+        }
+        *seen = all;
+        true
     }
 
     fn maybe_plan(&mut self, link: LinkId) {
@@ -2459,7 +2503,7 @@ impl Router {
             return sb > sa + self.p.focus_margin as u16;
         }
         let Some((sk, _)) = &k.peer.sketch else { return false };
-        let g = self.p.diag_sat_guard_pct.map(|g| (g, self.link_sketch_bits(k)));
+        let g = self.p.sketch_guard_pct.map(|g| (g, self.link_sketch_bits(k)));
         let a = crate::filter::recency_guarded(&self.sketch.buckets, tags, g);
         let b = crate::filter::recency_guarded(sk, tags, g);
         if self.p.diag_focus_fresh && b != 0 {
@@ -2479,7 +2523,7 @@ impl Router {
         let (sk, _) = k.peer.sketch.as_ref()?;
         let all: Vec<[u8; 8]> = h.bundle.tags()[..4].to_vec();
         let tags = if self.p.diag_focus_dev_only { &all[..1] } else { &all[..] };
-        let g = self.p.diag_sat_guard_pct.map(|g| (g, self.link_sketch_bits(k)));
+        let g = self.p.sketch_guard_pct.map(|g| (g, self.link_sketch_bits(k)));
         let a = crate::filter::recency_guarded(&self.sketch.buckets, tags, g);
         let b = crate::filter::recency_guarded(sk, tags, g);
         let slot = (0..tags.len()).find(|&i| crate::filter::recency_guarded(sk, &tags[i..=i], g) == b).unwrap_or(0);
