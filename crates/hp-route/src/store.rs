@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use hp_wire::consts::{ANCHOR_HOLD_QUOTA, BUNDLE_LEN, INVITE_TAG_QUOTA, STORE_ITEM_OVERHEAD};
 use hp_wire::{Bundle, BundleKind};
 
-/// A device of a mailbox owner: (the owner's account id, the device's index in its duty).
-pub type OwnerDevice = ([u8; 32], usize);
+/// A device of a mailbox owner: (the owner's account id, the device's id). Never its place in the
+/// owner's manifest, which moves when the owner adds or revokes a device.
+pub type OwnerDevice = ([u8; 32], [u8; 16]);
 
 /// Where a bundle is charged (spec §10.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -81,7 +82,8 @@ pub struct Held {
     pub eligible_at_ms: u64,
     pub uplinked: bool,
     pub postage_bits: u8,
-    /// Owner devices a non-acked bundle was handed to by D' (C2): (owner, device index).
+    /// Owner devices a non-acked bundle was handed to by D' (C2), each on a link proven to be
+    /// that device's (`Input::SetLinkDevices`): never by a neighbour's claim of its tags.
     pub handed: BTreeSet<OwnerDevice>,
     /// E2: received from a radio neighbour while this device is online; terminal on radio
     /// (oracle exchange and case D to its own recipient only).

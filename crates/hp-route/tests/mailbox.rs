@@ -736,8 +736,8 @@ fn a_mailbox_sends_its_own_and_its_carried_bundles_for_the_owner() {
     }
 }
 
-/// An account-tag bundle handed to one of O's devices is recorded for that device, whichever
-/// comes first: each device gets it once.
+/// An account-tag bundle handed to one of O's devices, on a link proven to be to it, is recorded for
+/// that device, whichever comes first: each device gets it once.
 #[test]
 fn an_account_bundle_goes_once_to_each_device_in_any_order() {
     for order in [[5u8, 6], [6, 5]] {
@@ -746,6 +746,7 @@ fn an_account_bundle_goes_once_to_each_device_in_any_order() {
         let y = account_bundle(2, &mut rng, T0);
         let id = *y.bundle_id();
         m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+        proven(&mut m, &[(1, O, order[0]), (2, O, order[1]), (3, O, order[0]), (4, O, order[1])], T0, &mut rng);
         for (k, dev) in order.into_iter().enumerate() {
             let got = handed_to(&mut m, &mut device(5, dev), 1 + k as u64, T0 + 5_000 * (1 + k as u64), &mut rng);
             assert_eq!(got, vec![id], "device {dev} of {order:?}");
@@ -755,6 +756,146 @@ fn an_account_bundle_goes_once_to_each_device_in_any_order() {
             assert!(got.is_empty(), "not again to device {dev} of {order:?}");
         }
     }
+}
+
+// ------------------------------- a claim of a device's tag is no hand-over to it (orch, 6d)
+
+/// A contact X of O has O's tag key and device ids, so it can put the tags of O's device in its
+/// interest filter. It gets a copy of an account-tag bundle, as before, but that counts for nothing:
+/// the device itself still gets the bundle later, and so does O's other device.
+#[test]
+fn a_claim_of_a_devices_tag_does_not_count_as_a_hand_over_to_it() {
+    let mut rng = TestRng::seeded(70);
+    let mut m = mailbox();
+    let y = account_bundle(2, &mut rng, T0);
+    let id = *y.bundle_id();
+    m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+    for (k, dev) in [5u8, 6].into_iter().enumerate() {
+        let k = k as u64;
+        assert_eq!(handed_to(&mut m, &mut device(5, dev), 1 + k, T0 + 5_000 * (1 + k), &mut rng), vec![id], "X as device {dev}");
+    }
+    for (k, dev) in [5u8, 6].into_iter().enumerate() {
+        let k = k as u64;
+        assert_eq!(handed_to(&mut m, &mut device(5, dev), 3 + k, T0 + 5_000 * (3 + k), &mut rng), vec![id], "the real device {dev}, later");
+    }
+}
+
+/// The links M has proven to be to a contact's device: (link, account, device id).
+fn proven(m: &mut Router, links: &[(u64, [u8; 32], u8)], now: u64, rng: &mut TestRng) {
+    m.step(Input::SetLinkDevices(links.iter().map(|(l, a, d)| (*l, *a, [*d; 16])).collect()), now, rng);
+}
+
+/// On a link proven to be to one of O's devices the hand-over is recorded for that device and no
+/// other. Proven to be to another account's device, or to a device that is not O's, it is only a
+/// claim: nothing is recorded. And a link proven to be to device 6 takes nothing by claiming the
+/// tags of device 5.
+#[test]
+fn a_hand_over_counts_only_on_a_link_proven_to_be_that_devices() {
+    let mut rng = TestRng::seeded(71);
+    let mut m = mailbox();
+    let y = account_bundle(2, &mut rng, T0);
+    let id = *y.bundle_id();
+    m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+    let mut l = 0;
+    let mut meet = |m: &mut Router, claims: u8, is: Option<([u8; 32], u8)>, rng: &mut TestRng| {
+        l += 1;
+        let now = T0 + 5_000 * l;
+        proven(m, &is.map(|(a, d)| (l, a, d)).into_iter().collect::<Vec<_>>(), now, rng);
+        handed_to(m, &mut device(5, claims), l, now, rng)
+    };
+    assert_eq!(meet(&mut m, 5, Some(([9; 32], 9)), &mut rng), vec![id], "X, known as X, claims device 5");
+    assert_eq!(meet(&mut m, 5, Some(([9; 32], 5)), &mut rng), vec![id], "X with device 5's id");
+    assert_eq!(meet(&mut m, 5, Some((O, 8)), &mut rng), vec![id], "a device O's manifest does not list");
+    assert!(meet(&mut m, 5, Some((O, 6)), &mut rng).is_empty(), "device 6 is not device 5");
+    assert_eq!(meet(&mut m, 5, Some((O, 5)), &mut rng), vec![id], "device 5 itself");
+    assert!(meet(&mut m, 5, Some((O, 5)), &mut rng).is_empty(), "once");
+    assert!(meet(&mut m, 5, None, &mut rng).is_empty(), "nor to a later claim: it has the bundle");
+    assert_eq!(meet(&mut m, 6, None, &mut rng), vec![id], "device 6, not known yet");
+    assert_eq!(meet(&mut m, 6, Some((O, 6)), &mut rng), vec![id], "device 6, known");
+    assert!(meet(&mut m, 6, Some((O, 6)), &mut rng).is_empty(), "once");
+}
+
+/// A link is proven only after both ends have talked, when the bundle has gone already: the
+/// hand-over on that link then counts for the device it proves to be. One that the peer refused
+/// does not.
+#[test]
+fn a_link_proven_after_the_hand_over_records_it() {
+    let mut rng = TestRng::seeded(72);
+    let mut m = mailbox();
+    let y = account_bundle(2, &mut rng, T0);
+    let id = *y.bundle_id();
+    m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+    let mut d = device(5, 5);
+    up(&mut [&mut m, &mut d], 1, T0 + 5_000, &mut rng);
+    let seen = settle(&mut [&mut m, &mut d], 1, T0 + 5_000, &mut rng);
+    assert_eq!(sent_by_0(&seen), vec![(id, Case::Dp)]);
+    proven(&mut m, &[(1, O, 5)], T0 + 5_000, &mut rng);
+    for r in [&mut m, &mut d] {
+        r.step(Input::LinkDown { link: 1 }, T0 + 6_000, &mut rng);
+    }
+    assert!(handed_to(&mut m, &mut device(5, 5), 2, T0 + 10_000, &mut rng).is_empty(), "recorded for device 5");
+    assert_eq!(handed_to(&mut m, &mut device(5, 6), 3, T0 + 15_000, &mut rng), vec![id], "not for device 6");
+}
+
+/// A peer that claims a device's tag on one link and never lists the bundle in its summaries gets
+/// it once on that link; one that refuses it each time gets it a few times, not for ever. A new link
+/// starts again.
+#[test]
+fn an_account_bundle_is_not_offered_again_and_again_on_one_link() {
+    use hp_wire::route::RouteMsg;
+    for refuses in [false, true] {
+        let mut rng = TestRng::seeded(73);
+        let mut m = mailbox();
+        let y = account_bundle(2, &mut rng, T0);
+        let id = *y.bundle_id();
+        m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+        for link in [1u64, 2] {
+            let t = T0 + link * 1_000_000;
+            let mut d = device(5, 5);
+            d.step(Input::Tick, t, &mut rng);
+            let nothing = || RouteMsg::Summary(hp_route::filter::bloom_build(&hp_route::filter::link_salt(&[7; 32]), std::iter::empty::<&[u8]>()));
+            m.step(Input::LinkUp { link, frame: FrameSize::S, link_secret: [7; 32], uplink: false, metered: false }, t, &mut rng);
+            let (mut seq, mut n) = (0, 0);
+            for i in 0..12u64 {
+                let now = t + i * 20_000;
+                let mut msgs = if i == 0 { vec![RouteMsg::Interest { period: t / 3_600_000, set: d.interest().to_set() }] } else { vec![] };
+                if refuses && i > 0 {
+                    msgs.push(RouteMsg::Refused(vec![id]));
+                }
+                msgs.push(nothing());
+                for msg in msgs {
+                    for p in hp_wire::route::split(&msg, seq, FrameSize::S.cap()).unwrap() {
+                        let pt = hp_wire::Frame::Control(p.encode().unwrap()).encode(FrameSize::S).unwrap();
+                        m.step(Input::Frame { link, plaintext: pt }, now, &mut rng);
+                    }
+                    seq += 1;
+                }
+                m.step(Input::Tick, now, &mut rng);
+                let out = m.step(Input::Pull { link, max_frames: 100 }, now, &mut rng);
+                n += out.iter().filter(|o| matches!(o, Output::Event(RouteEvent::Transfer { bundle_id, case: Case::Dp, .. }) if *bundle_id == id)).count();
+            }
+            assert_eq!(n, if refuses { 4 } else { 1 }, "link {link}, refuses {refuses}");
+            m.step(Input::LinkDown { link }, t + 500_000, &mut rng);
+        }
+    }
+}
+
+/// The record names the device, not its place in O's manifest: when O drops the device listed
+/// first, one that moves up into the place of a device that has the bundle still gets it.
+#[test]
+fn a_hand_over_stays_with_its_device_when_the_owners_manifest_changes() {
+    let mut rng = TestRng::seeded(74);
+    let with = |ds: &[u8]| MailboxDuty { owner_devices: ds.iter().map(|d| [*d; 16]).collect(), ..duty(O, 5, MAILBOX_QUOTA_PER_OWNER) };
+    let mut m = node(7, vec![with(&[5, 6, 8])]);
+    let y = account_bundle(2, &mut rng, T0);
+    let id = *y.bundle_id();
+    m.step(Input::OracleBundle { bundle: y }, T0, &mut rng);
+    proven(&mut m, &[(1, O, 6)], T0, &mut rng);
+    assert_eq!(handed_to(&mut m, &mut device(5, 6), 1, T0 + 5_000, &mut rng), vec![id]);
+    m.step(Input::SetDuties(vec![with(&[6, 8])]), T0 + 6_000, &mut rng);
+    proven(&mut m, &[(2, O, 8), (3, O, 6)], T0 + 6_000, &mut rng);
+    assert_eq!(handed_to(&mut m, &mut device(5, 8), 2, T0 + 10_000, &mut rng), vec![id], "device 8 still gets it");
+    assert!(handed_to(&mut m, &mut device(5, 6), 3, T0 + 15_000, &mut rng).is_empty(), "device 6 has it");
 }
 
 // ------------------------------------------- what a bucket holds goes by D' only (review of 6d)

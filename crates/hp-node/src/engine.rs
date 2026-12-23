@@ -3572,7 +3572,9 @@ impl Live {
         }
         if !changed.is_empty() {
             self.share_bound();
-            let outs = self.router.step(RIn::SetBoundLinks(self.bound.keys().copied().collect()), now, rng);
+            // M5a §5.4: which device each one is to, for the mailbox hand-overs
+            let mut outs = self.router.step(RIn::SetLinkDevices(self.bound.iter().map(|(l, (a, d))| (*l, *a, *d)).collect()), now, rng);
+            outs.extend(self.router.step(RIn::SetBoundLinks(self.bound.keys().copied().collect()), now, rng));
             self.handle_router(outs, now, rng);
             let mut accs = BTreeSet::new();
             for key in changed {
@@ -7904,10 +7906,17 @@ mod duty_tests {
         let mbox = &mut m.e.live.as_mut().unwrap().router;
         mbox.step(RIn::OracleBundle { bundle: b }, T0, &mut rng);
         assert!(mbox.holds(&id), "control: stored for the owner");
-        let now = T0 + 6 * DAY;
+        meets(m, id, has, dev, 900 + u64::from(seed), T0 + 6 * DAY)
+    }
+
+    /// Whether `m` hands bundle `id` on `link` to a peer that listens as device `dev` under the tag
+    /// key `has`.
+    fn meets(m: &mut Eng, id: [u8; 16], has: &SecretKey32, dev: [u8; 16], link: u64, now: u64) -> bool {
+        let key = |b: &[u8; 32]| SecretBytes::from_array(*b);
+        let mut rng = TestRng::seeded(link);
+        let mbox = &mut m.e.live.as_mut().unwrap().router;
         let mut owner = Router::new(RouteParams::production(), now);
         owner.step(RIn::SetSources { own: TagSource { tag_key: key(has.expose_secret()), device_id: dev }, duties: vec![] }, now, &mut rng);
-        let link = 900 + u64::from(seed);
         mbox.step(RIn::Tick, now, &mut rng);
         for r in [&mut *mbox, &mut owner] {
             r.step(RIn::LinkUp { link, frame: FrameSize::S, link_secret: [7; 32], uplink: false, metered: false }, now, &mut rng);
@@ -8029,6 +8038,43 @@ mod duty_tests {
                 }
             }
         }
+    }
+
+    /// Orch's condition (M5a §5.4): a contact of the owner claims the tags of the owner's device on a
+    /// link and takes an account-tag bundle: it stays on offer to the device itself. The device's
+    /// link, bound to it in a session (`apply_bindings`), is what the router records a hand-over
+    /// on; after that link went down and came back, the device is not given it again.
+    #[test]
+    fn a_hand_over_counts_only_on_the_owner_devices_bound_link() {
+        use hp_crypto::{postage_mint, tag, TagKind};
+        use hp_wire::{BundleFields, BundleKind, Payload};
+        const DAY: u64 = 86_400_000;
+        let (mut m, b) = served_owner("duty-proof", 131);
+        let (dev, k, owner) = (device_id(&b), b.set().tag_key, b.id());
+        let key = |b: &[u8; 32]| SecretBytes::from_array(*b);
+        let tags = [tag(&key(k.expose_secret()), TagKind::Account, T0 / DAY), tag(&key(&[5; 32]), TagKind::Mailbox, T0 / DAY), [1; 8], [2; 8], [3; 8]];
+        let mut x = Bundle::new(
+            BundleKind::Msg,
+            BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: ((T0 + 20 * DAY) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new([4; 408])) },
+        )
+        .unwrap();
+        x.set_postage_nonce(postage_mint(x.bundle_id(), POSTAGE_BITS_MSG).unwrap());
+        let id = *x.bundle_id();
+        m.e.live.as_mut().unwrap().router.step(RIn::OracleBundle { bundle: x }, T0, &mut TestRng::seeded(1));
+        assert!(meets(&mut m, id, &k, dev, 901, T0 + 6 * DAY + 1_000), "control: a claim gets a copy");
+        assert!(meets(&mut m, id, &k, dev, 902, T0 + 6 * DAY + 10_000), "and leaves it on offer");
+        let bind = |m: &mut Eng, link: u64, now: u64| {
+            let live = m.e.live.as_mut().unwrap();
+            live.link_bind.insert(link, ([link as u8; 16], [link as u8 ^ 0xFF; 16]));
+            live.bindings_in.push((owner, dev, true, [link as u8 ^ 0xFF; 16], None));
+            live.apply_bindings(now, &mut *m.e.plat.rng);
+            assert_eq!(live.bound.get(&link), Some(&(owner, dev)), "control: bound");
+        };
+        bind(&mut m, 903, T0 + 6 * DAY + 20_000);
+        assert!(meets(&mut m, id, &k, dev, 903, T0 + 6 * DAY + 20_000), "the device itself still gets it");
+        m.e.live.as_mut().unwrap().bound.remove(&903);
+        bind(&mut m, 904, T0 + 6 * DAY + 30_000);
+        assert!(!meets(&mut m, id, &k, dev, 904, T0 + 6 * DAY + 30_000), "once");
     }
 
     /// The review of 6d (bug A): a served owner's new address key set gives the router the duty
