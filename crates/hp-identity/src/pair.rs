@@ -630,6 +630,6 @@ mod tests {
         assert_eq!(format!("{r:?}"), "PairRing(2 keys)");
         assert_eq!(format!("{:?}", PairLink::new(&S, true)), "PairLink(..)");
         assert_eq!(format!("{:?}", Hit { device: [2; 16], made_ms: 5 }), "Hit(..)");
-        assert_eq!(format!("{:?}", Change::Stored { device: [2; 16], made_ms: 5, sealed: vec![1] }), "Stored(..)");
+        assert_eq!(format!("{:?}", Change::Stored { device: [2; 16], made_ms: 5, sealed: vec![1], sent_ms: 0 }), "Stored(..)");
     }
 }
