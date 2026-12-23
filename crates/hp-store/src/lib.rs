@@ -23,7 +23,7 @@ mod seal;
 mod store;
 
 pub use error::StoreError;
-pub use relay::{BucketKind, PieceOutcome, PutOutcome, PutPolicy, RelayOp, RelayStore};
+pub use relay::{BucketKind, CarriedItem, OwnRow, PieceOutcome, PutOutcome, PutPolicy, RelayOp, RelayStore};
 pub use schema::{MAIN_SCHEMA_VERSION, RELAY_SCHEMA_VERSION};
 pub use seal::{open_value, seal_value, ColumnSealer};
 pub use store::{PendingStore, Store, MAIN_DB, RELAY_DB, VAULT_FILE};

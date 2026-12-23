@@ -94,6 +94,10 @@ positions(tag, period)     = let h = BLAKE3_keyed(salt_key(period), tag)
 - **Interest filter** `I`: 32 768 bits, 4 positions per tag. Contents: for the current epoch and the 3 before it, the device's own device tag, the mailbox tag of every owner it serves, the group tags of its groups and of its owners' groups, any invite, reply or recovery tags it is listening for.
 - Rebuilt at the start of every period (22 µs for 96 tags).
 - **On the wire**: the sorted list of set positions, Golomb-Rice coded: parameter `r = floor(log2(0.69 · 32768 / n))`, each gap as `gap >> r` one-bits, a zero bit, then `r` low bits. 96 tags → 381 positions → 390 B, one S frame. If the coded form would exceed 4 096 B the dense bitmap is sent instead.
+- **A filter that is nearly full counts as none (M5a; orch, 2026-12-23).** It matches nearly every bundle: its sender would be given them all by D, the cases L, G and R would stop for them, nobody would look for their recipients' anchors, and the node's own `R1` would fill up.
+  - *Receiver:* more than `INTEREST_BITS_MAX` = 8 192 bits (25 %; by chance 1.6 % of bundles match such a filter) is as if no filter was sent, and the link's earlier one goes too. The link stays. The filters of one link may set `INTEREST_BITS_PERIOD_MAX` = 16 384 bits together within one salt period; a later one is ignored. Otherwise a new filter every second would come to a full one.
+  - *Sender:* at most `LISTEN_TAGS_MAX` = 2 000 tags (about 7 200 bits): the own ones first, then the owners', then the anchor clients' (M4 §6.1).
+  - *What is left to a forger:* 2 048 tags of its choice in each filter, as before, and by chance at most 23 % of the bundles per link and hour.
 - **Folding**: a filter of 2^15 bits is reduced to 2^b bits by `position & (2^b − 1)`. All filters in the system use the same position function, so any filter can be folded to a smaller size and OR-ed with others of that size. No filter is ever expanded.
 - A node's clock may be off; a node accepts and answers for the current period ±1 and builds `I` for the period its neighbour announces.
 
@@ -106,6 +110,7 @@ Purpose: let a carrier ask "has this neighbour recently been near a device that 
 - **Rotation**: every 30 minutes `H[3]` is dropped, the others shift, `H[0]` starts empty.
 - **Recency** of tag `T` at a node = the smallest `b` such that `H[b]` contains `T`, or 4 if none. Lower is fresher. Usefulness window: 2 buckets by default (`b ≤ 1`); buckets 2–3 exist so that a contact starting just after a rotation still sees one hour.
 - **On the wire**: each bucket Golomb-Rice coded or dense, whichever is smaller, **unfolded at 2^15 on every link**; at most 16.4 KB in total (35 S frames). M2 measured why: folded sketches saturate at devices that meet many neighbours, and focus then follows false recency (at 2 000 devices, 7% of focus moves were backed by a real contact when folded, 76% unfolded; delivery 51% → 65% and transmissions 208 → 47 per message, for +78% bytes per contact). A1 is unaffected.
+- **A bucket that is more than 35 % full says nothing** (`HEARD_SATURATION`; M5a), in the own sketch and in a neighbour's: a sketch with every bit set would claim that its sender has just met everybody, and draw last copies by F. Four filters at the limit of §1 fill a bucket to 68 %. In M2's runs with unfolded sketches the guard changed nothing (`docs/reports/M2.md`, round 3).
 - Sent **only on request**: a node asks for a neighbour's sketch only if it holds at least one bundle in the focus phase (§4, case F). The reply is cached for the duration of the contact and at most 5 minutes.
 
 ## 3. Contact procedure [specified; byte budget from A2]
@@ -222,6 +227,7 @@ For live paths (HLD §8.5) a node needs to know which tags are reachable right n
 
 - **Eviction key** (lowest evicted first): `(priority_rank, postage_bits, remaining_lifetime_bucket, arrival_sequence)` where `priority_rank` is 0 for symbol bundles of the highest media layers and rises to the maximum for message bundles, so media quality is shed before messages (HLD §11). Ordered map; 0.23 µs per evict-and-insert on the phone.
   - **Exception (M5a; orch, 2026-12-23): a bundle with 0 copies goes before every other, whatever its rank**, so a message bundle handed over whole goes before a symbol bundle. Reason: its copies are at another device, and its holder keeps it only in case that hand-over was lost; before M5a the holder deleted it at the hand-over. With a full store more arrives, not less (`check4`, §16 item 4).
+  - **An anchor's holds** (M5a, M4 §6.1): one that a client of its tag has had goes before those that nobody has had, in that client's quota or on that reserved tag.
 - **Three stores with separate quotas**: own outgoing (never evicted, only expired; one handed over whole is evicted where a relay's would be, §4.2 Notes), mailbox duty (per-owner quota, then total cap), strangers' relay store. A bundle is charged to exactly one.
 - **Admission**: reject if postage is below the minimum for its kind, if it is a duplicate, if its ack is known, or if it would evict something with a higher key.
 - **Per-neighbour fairness**: a token bucket per link identity (burst 64 bundles, refill 8 per second on M links, 2 per second on S links). Bundles arriving over an authenticated contact session bypass it.

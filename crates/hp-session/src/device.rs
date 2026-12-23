@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use hp_crypto::labels::{SESSION_CONTENT, SESSION_CONTENT_ID, SESSION_OBJECT_ID};
 use hp_crypto::{aead_open, aead_seal, derive_key, hash, SecretBytes, XWingPublicKey, XWingSecretKey, XwhPublicKey, XwhSecretKey};
 use hp_wire::consts::{
-    BUNDLE_MAX_LIFETIME, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, HELD_ENVELOPES_MAX, HINT_WINDOW, HISTORY_RESUME, REQUEST_BODY_LEN,
+    BUNDLE_MAX_LIFETIME, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, FRAGMENT_OBJECTS_PER_LINK, HELD_ENVELOPES_MAX, HINT_WINDOW, HISTORY_RESUME, REQUEST_BODY_LEN,
     SESSIONS_HELD_MAX, SESSIONS_PER_PEER_DEVICE, SESSION_RETIRE_AFTER, SETUP_HOLD_MAX, SETUP_HOLD_PER_SENDER, SKIPPED_KEY_LIFETIME, SESSION_NUMBER_LIMIT,
 };
 use hp_wire::session::{ctype, Content, ContentChunk, ContentObject, DeviceMessage, DmBody, Envelope, Fragment, SetupMode};
@@ -146,8 +146,27 @@ pub(crate) struct FragState {
     pub(crate) count: u8,
     pub(crate) total_len: u16,
     pub(crate) parts: BTreeMap<u8, Box<[u8; FRAGMENT_DATA_LEN]>>,
+    /// When its last new fragment came.
     pub(crate) arrived_ms: u64,
     pub(crate) last_tag: u64,
+    /// Whose share of the pending objects it takes (M1b §6.4). Not stored.
+    pub(crate) from: Bringer,
+}
+
+/// Who brought an envelope (M1b §6.4): the account of the bound link it came on, or else that link.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Bringer {
+    Account([u8; 32]),
+    Link(u64),
+    /// Not known: before the last restart, or the caller doesn't say.
+    #[default]
+    Unknown,
+}
+
+impl Bringer {
+    fn bound(&self) -> bool {
+        matches!(self, Bringer::Account(_))
+    }
 }
 
 pub(crate) struct HeldChunks {
@@ -209,6 +228,18 @@ pub(crate) struct Numbers {
     pub(crate) renew: bool,
 }
 
+/// A setup to an own device whose copy is due ([`Device::own_setups_due`]).
+pub struct OwnSetupDue {
+    /// Its session.
+    pub session: [u8; 16],
+    /// When it was made and first went.
+    pub made_ms: u64,
+    /// The session is the one this device sends in.
+    pub in_use: bool,
+    /// Its first fragment, to find it in the outbox.
+    pub piece: [u8; ENVELOPE_LEN],
+}
+
 pub struct Device {
     pub account: [u8; 32],
     pub device_id: [u8; 16],
@@ -225,6 +256,11 @@ pub struct Device {
     pub psk: HashMap<u32, SecretBytes<32>>,
     pub known: Vec<Known>,
     pub sessions: Vec<Session>,
+    /// Own devices with a setup whose copy is due (§3.7 rule 4). In memory: the next send or tick
+    /// marks one again. The node sends the same bytes again only under the tag they went under, and
+    /// starts a new session otherwise (M5a §4.1): no bytes a carrier can read ever go under two tags
+    /// (orch, issue #1, 7976020374).
+    pub setup_due: BTreeSet<[u8; 16]>,
     /// Setup bytes of sessions this device initiated, for re-sends (§3.7 rule 4).
     pub(crate) setups: HashMap<[u8; 16], Vec<u8>>,
     /// `BLAKE3(envelope)[0..16]` → time it was consumed (§6.3; purged at `tick`, Q-R3).
@@ -234,8 +270,8 @@ pub struct Device {
     /// (account, device), at most `SETUP_HOLD_MAX` in all and `SETUP_HOLD_PER_SENDER` per sending
     /// link's account, each for at most `HISTORY_RESUME`. Rows (`held_setup`), not in the blob.
     pub(crate) held_setups: Vec<HeldSetup>,
-    /// The account of the bound link the envelope being delivered came on (`deliver_from`).
-    pub(crate) via: Option<[u8; 32]>,
+    /// Who brought the envelope being delivered (`deliver_on`).
+    pub(crate) via: Bringer,
     /// M1b §3.7 rule 2: the sessions whose peer device sent its newest message in another session,
     /// with the days counted since ([`Device::count_quiet_day`]). A session leaves it when a
     /// message comes in it. Stored in the session's row (`quiet_days`), not in the blob.
@@ -272,6 +308,10 @@ pub struct Device {
     /// `rule5 off` tests the skip limit itself, which the rule never lets a session reach.
     #[cfg(feature = "testkit")]
     pub no_renewal: bool,
+    /// Tests only: how far the clock is off that a new session's number comes from (§3.7 rule 1),
+    /// in ms. Everything else keeps to the time it is given.
+    #[cfg(feature = "testkit")]
+    pub number_clock_ms: i64,
     /// Row changes not yet taken by the driver (M1-review D9): the graph and `seen_envelope` are
     /// stored as rows, not in the `engine_state` blob. Not serialised.
     pub(crate) rows: Vec<RowChange>,
@@ -414,11 +454,12 @@ impl Device {
             psk: HashMap::new(),
             known: Vec::new(),
             sessions: Vec::new(),
+            setup_due: BTreeSet::new(),
             setups: HashMap::new(),
             seen_env: BTreeMap::new(),
             seen_setup: BTreeSet::new(),
             held_setups: Vec::new(),
-            via: None,
+            via: Bringer::Unknown,
             quiet: BTreeMap::new(),
             quiet_day_ms: None,
             numbers: BTreeMap::new(),
@@ -436,6 +477,8 @@ impl Device {
             unreadable_rows: 0,
             #[cfg(feature = "testkit")]
             no_renewal: false,
+            #[cfg(feature = "testkit")]
+            number_clock_ms: 0,
             rows: Vec::new(),
             committed: Committed::default(),
         }
@@ -509,12 +552,7 @@ impl Device {
         // byte for byte the same, would be a duplicate and never complete either
         let old: Vec<[u8; 8]> = self.fragments.iter().filter(|(_, f)| !alive(f.arrived_ms, held_life)).map(|(k, _)| *k).collect();
         for k in old {
-            let Some(f) = self.fragments.remove(&k) else { continue };
-            for (index, data) in f.parts {
-                if let Ok(e) = Envelope::Fragment(Fragment { obj: f.obj, object_id: k, index, count: f.count, total_len: f.total_len, data }).encode() {
-                    self.unsee_envelope(&e);
-                }
-            }
+            self.drop_pending(&k);
         }
         self.chunks.retain(|_, c| alive(c.arrived_ms, held_life));
         self.expire_held_setups(now_ms);
@@ -644,6 +682,16 @@ impl Device {
         self.drop_held_setups(|h| h.account == account);
     }
 
+    /// Tests only: every session and what is known of the peers' numbers goes, as when each contact is
+    /// removed and added again. What waits for a session, and what was seen, stays.
+    #[cfg(feature = "testkit")]
+    pub fn forget_sessions(&mut self) {
+        for id in self.sessions.iter().map(|s| s.id).collect::<Vec<_>>() {
+            self.remove_session(&id);
+        }
+        self.numbers.clear();
+    }
+
     /// M5a §3.2: a device revoked from its account's manifest (an own device or a contact's).
     /// Its sessions, held setups and pending pointers go, and it leaves `known`, so nothing more
     /// is sent to it and an envelope it sends later opens in no session. The sessions are deleted,
@@ -711,7 +759,7 @@ impl Device {
     /// with that device may still go again (rule 4).
     pub fn sends_no_setup(&self, account: &[u8; 32], device: &[u8; 16]) -> bool {
         self.active(account, device).is_some_and(|i| self.sessions[i].status == Status::Established && !self.new_session_due(i))
-            && !self.sessions_with(account, device).iter().any(|&i| self.sessions[i].wants_copies())
+            && !self.sessions_with(account, device).iter().any(|&i| self.sessions[i].wants_copies() && self.setups.contains_key(&self.sessions[i].id))
     }
 
     /// The days counted on a session since its peer device sent its newest message in another one
@@ -973,6 +1021,8 @@ impl Device {
     /// The number of the next session with a peer device, and the highest one known with it before
     /// (§3.7 rule 1); `None` when there is none left (a crafted setup had one just below the limit).
     pub fn next_number(&self, acc: &[u8; 32], dev: &[u8; 16], now_ms: u64) -> Option<(u64, u64)> {
+        #[cfg(feature = "testkit")]
+        let now_ms = now_ms.saturating_add_signed(self.number_clock_ms);
         let known = self.numbers.get(&(*acc, *dev)).map_or(0, |n| n.highest);
         let number = known.saturating_add(1).max(now_ms / 1000);
         (number < SESSION_NUMBER_LIMIT).then_some((number, known))
@@ -1039,7 +1089,7 @@ impl Device {
         for i in all {
             let s = &mut self.sessions[i];
             let here = &s.id == used;
-            if !s.copy_due(here, now_ms) {
+            if !s.copy_due(here, now_ms) || self.leave_to_the_node(i) {
                 continue;
             }
             if self.push_copy(i, ev)? {
@@ -1056,11 +1106,22 @@ impl Device {
         all.sort_by_key(|&i| (self.sessions[i].peer_account, self.sessions[i].peer_device, self.sessions[i].rank()));
         let mut ev = Vec::new();
         for i in all {
-            if self.sessions[i].copy_due_alone(now_ms) && self.push_copy(i, &mut ev) == Ok(true) {
+            if self.sessions[i].copy_due_alone(now_ms) && !self.leave_to_the_node(i) && self.push_copy(i, &mut ev) == Ok(true) {
                 self.sessions[i].copied(false, now_ms);
             }
         }
         ev
+    }
+
+    /// A copy is due in session `i`. For an own device the node decides ([`Self::setup_due`]), and
+    /// this notes it; `false` for a contact's device.
+    fn leave_to_the_node(&mut self, i: usize) -> bool {
+        let s = &self.sessions[i];
+        let own = s.peer_account == self.account;
+        if own && self.setups.contains_key(&s.id) {
+            self.setup_due.insert(s.peer_device);
+        }
+        own
     }
 
     /// The kept setup of session `i`, byte for byte as it went first; `false` if none is kept.
@@ -1140,8 +1201,9 @@ impl Device {
     }
 
     /// M5a §4.5: one of the account's identity objects (`MANIFEST`, `PREKEY`, `ADDRESS_KEY_SET`)
-    /// to device `device` of `to_account` only, which had no session when the others got it.
-    /// Anything else is refused (`WrongConversation`); a device not known gets nothing.
+    /// to device `device` of `to_account` only, which had no session when the others got it; or (§4.3,
+    /// step 8) to an own device that is behind the own address key set and needs the manifest a newer
+    /// set names, or gets again what was sealed under an older set. Anything else is refused (`WrongConversation`); a device not known gets nothing.
     pub fn send_identity_to(&mut self, to_account: &[u8; 32], device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         if !matches!(c.ctype, ctype::MANIFEST | ctype::PREKEY | ctype::ADDRESS_KEY_SET) {
             return Err(SessionError::WrongConversation);
@@ -1247,6 +1309,66 @@ impl Device {
         Ok(())
     }
 
+    /// The setups to own device `device` whose copy is due (M1b §3.7 rule 4), the session with the
+    /// smallest number first. The caller makes sure that the same bytes go only under the tag they
+    /// went under before (M5a §4.1).
+    pub fn own_setups_due(&mut self, device: &[u8; 16], now_ms: u64) -> Vec<OwnSetupDue> {
+        let me = self.account;
+        let used = self.active(&me, device);
+        let mut all = self.sessions_with(&me, device);
+        all.sort_by_key(|&i| self.sessions[i].rank());
+        let mut due = Vec::new();
+        for i in all {
+            if self.sessions[i].copy_due(false, now_ms)
+                && let Some((t, obj)) = self.setups.get(&self.sessions[i].id).and_then(|o| o.split_first())
+                && let Some(piece) = fragment(*t, obj).ok().and_then(|f| f.into_iter().next())
+            {
+                let s = &self.sessions[i];
+                due.push(OwnSetupDue { session: s.id, made_ms: s.created_ms, in_use: Some(i) == used, piece });
+            }
+        }
+        due
+    }
+
+    /// The setup of session `sid` with an own device again, the same bytes.
+    pub fn resend_setup(&mut self, sid: &[u8; 16], now_ms: u64) -> Result<Vec<Event>, SessionError> {
+        let mut ev = Vec::new();
+        if let Some(i) = self.sessions.iter().position(|s| &s.id == sid)
+            && self.push_copy(i, &mut ev)?
+        {
+            self.sessions[i].copied(false, now_ms);
+        }
+        Ok(ev)
+    }
+
+    /// The kept setup of session `sid` never goes again: its bytes may not go under the tag that its
+    /// device has now.
+    pub fn drop_setup(&mut self, sid: &[u8; 16]) {
+        self.setups.remove(sid);
+    }
+
+    /// The setup with this object id was opened, by a routing ack of one of its fragments: it need
+    /// not go again.
+    pub fn setup_arrived(&mut self, object: &[u8; 8]) {
+        self.setups.retain(|_, o| o.get(1..).is_none_or(|b| object_id(b) != *object));
+    }
+
+    /// Whether this device has opened nothing of own device `device` in the session it sends in.
+    pub fn unanswered(&self, device: &[u8; 16]) -> bool {
+        self.active(&self.account, device).is_some_and(|i| self.sessions[i].unanswered())
+    }
+
+    /// Nothing more is sent in the sessions with own device `device`; what it still sends in them
+    /// opens. Their setups never go again. For a session whose receiver could not follow what comes
+    /// next (M5a §4.3).
+    pub fn retire_sessions(&mut self, device: &[u8; 16]) {
+        let me = self.account;
+        for s in self.sessions.iter_mut().filter(|s| s.peer_account == me && &s.peer_device == device) {
+            s.status = Status::Retired;
+            self.setups.remove(&s.id);
+        }
+    }
+
     /// M5a §4.5 rule A: forwards `content`, a content object that contact `conv_peer`'s device
     /// `orig_device` sent to this device, unchanged to own device `device` (flags `self_sync`,
     /// `resend` and `forward`). Only a type a peer may send ([`peer_may_send`]) is forwarded, and
@@ -1310,7 +1432,8 @@ impl Device {
     }
 
     /// M5a §4.5: an own message of contact `conv_peer`'s conversation to own device `device`, which
-    /// had no session when it was sent: the copy it would have got then (`self_sync`, with
+    /// had no session when it was sent, or was sent one sealed under an own set it has left (§4.3,
+    /// step 8): the copy it would have got then (`self_sync`, with
     /// `conv_peer`, and no claim of another sender), so its id is the same. Only a message that
     /// this device sent and the graph holds as given, and only to a current own other device.
     pub fn copy_to_own(&mut self, device: &[u8; 16], conv_peer: &[u8; 32], content: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
@@ -1410,9 +1533,16 @@ impl Device {
     /// `from` (M5a §2.5: a setup held from it counts against that account's share of the hold).
     /// `None`: no bound link brought it (another node, a mailbox, the LAN before binding).
     pub fn deliver_from(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, from: Option<[u8; 32]>) -> Vec<Event> {
+        self.deliver_on(tag, env, now_ms, rng, from.map_or(Bringer::Unknown, Bringer::Account))
+    }
+
+    /// `deliver` of an envelope with who brought it: the account of a bound link, as in
+    /// [`Self::deliver_from`], or the link. A pending object takes its share of the pending ones from
+    /// that account or link (M1b §6.4).
+    pub fn deliver_on(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, from: Bringer) -> Vec<Event> {
         self.via = from;
         let ev = self.deliver_marked(tag, env, now_ms, rng, true);
-        self.via = None;
+        self.via = Bringer::Unknown;
         ev
     }
 
@@ -1517,12 +1647,14 @@ impl Device {
     }
 
     fn on_fragment(&mut self, tag: u64, f: Fragment, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) {
-        if !self.fragments.contains_key(&f.object_id) && self.fragments.len() >= FRAGMENT_OBJECTS_MAX as usize {
+        let from = self.via;
+        if !self.fragments.contains_key(&f.object_id) && !self.room_for_pending(from, rng) {
             // not kept, so not seen: a copy that comes later has the same bytes
             ev.push(Event::Recv { tag, result: "HoldFull" });
             return;
         }
-        let st = self.fragments.entry(f.object_id).or_insert(FragState { obj: f.obj, count: f.count, total_len: f.total_len, parts: BTreeMap::new(), arrived_ms: now_ms, last_tag: tag });
+        let share_full = self.share_full(from);
+        let st = self.fragments.entry(f.object_id).or_insert(FragState { obj: f.obj, count: f.count, total_len: f.total_len, parts: BTreeMap::new(), arrived_ms: now_ms, last_tag: tag, from });
         if st.obj != f.obj || st.count != f.count || st.total_len != f.total_len {
             ev.push(Event::Recv { tag, result: "Malformed" });
             return;
@@ -1533,7 +1665,14 @@ impl Device {
             ev.push(Event::Recv { tag, result: "Malformed" });
             return;
         }
-        st.parts.insert(f.index, f.data);
+        if st.parts.insert(f.index, f.data).is_none() {
+            st.arrived_ms = now_ms;
+            // whoever brings the next piece takes it over, but no link from an account: what a
+            // contact's device brought keeps its place whoever else brings pieces of it
+            if from != st.from && !share_full && (from.bound() || !st.from.bound()) {
+                st.from = from;
+            }
+        }
         st.last_tag = tag;
         if st.parts.len() < usize::from(st.count) {
             ev.push(Event::Recv { tag, result: "held" });
@@ -1543,6 +1682,8 @@ impl Device {
         let mut obj: Vec<u8> = st.parts.values().flat_map(|p| p.iter().copied()).collect();
         obj.truncate(usize::from(st.total_len));
         if object_id(&obj) != f.object_id {
+            // one of its pieces was made up: the others may come again and complete it
+            self.unsee_pending(&f.object_id, st);
             ev.push(Event::Recv { tag, result: "Malformed" });
             return;
         }
@@ -1585,6 +1726,62 @@ impl Device {
         }
     }
 
+    /// The pending objects, and how many fragments of each are here (statistics and tests).
+    pub fn pending_objects(&self) -> Vec<([u8; 8], usize)> {
+        self.fragments.iter().map(|(id, f)| (*id, f.parts.len())).collect()
+    }
+
+    /// M1b §6.4: whether `from` has as many pending objects as one account or link may.
+    fn share_full(&self, from: Bringer) -> bool {
+        from != Bringer::Unknown && self.fragments.values().filter(|f| f.from == from).count() >= FRAGMENT_OBJECTS_PER_LINK as usize
+    }
+
+    /// M1b §6.4: makes room for one more pending object that `from` brings; `false` if there is none.
+    /// With the share of `from` full, one of its own goes. With all places taken, one that no bound
+    /// link brought. Which one is drawn, and one with twice the fragments is half as likely, up to
+    /// 16 of them. Any fixed order can be used: whoever keeps 15 objects that rank above a setup
+    /// under way pushes it out with one bundle at a time.
+    fn room_for_pending(&mut self, from: Bringer, rng: &mut dyn CryptoRng) -> bool {
+        let own = self.share_full(from);
+        if !own && self.fragments.len() < FRAGMENT_OBJECTS_MAX as usize {
+            return true;
+        }
+        let may_go = |f: &FragState| if own { f.from == from } else { !f.from.bound() };
+        // 720 720 is a multiple of 1 to 16
+        let weights: Vec<([u8; 8], u64)> = self.fragments.iter().filter(|(_, f)| may_go(f)).map(|(id, f)| (*id, 720_720 / (f.parts.len() as u64).clamp(1, 16))).collect();
+        let sum: u64 = weights.iter().map(|(_, w)| w).sum();
+        if sum == 0 {
+            return false;
+        }
+        let mut b = [0u8; 8];
+        rng.fill_bytes(&mut b);
+        let mut x = u64::from_be_bytes(b) % sum;
+        for (id, w) in weights {
+            if x < w {
+                self.drop_pending(&id);
+                return true;
+            }
+            x -= w;
+        }
+        false
+    }
+
+    /// A pending object goes. Its fragments leave `seen_envelope`: a copy has the same bytes, and
+    /// must be able to complete.
+    fn drop_pending(&mut self, id: &[u8; 8]) {
+        if let Some(f) = self.fragments.remove(id) {
+            self.unsee_pending(id, f);
+        }
+    }
+
+    fn unsee_pending(&mut self, id: &[u8; 8], f: FragState) {
+        for (index, data) in f.parts {
+            if let Ok(e) = Envelope::Fragment(Fragment { obj: f.obj, object_id: *id, index, count: f.count, total_len: f.total_len, data }).encode() {
+                self.unsee_envelope(&e);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn on_setup(&mut self, setup: &[u8], psk: Option<&SecretBytes<32>>, may_hold: bool, frags: ([u8; 8], u8), tag: u64, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> &'static str {
         let sid = setup::setup_id(setup);
@@ -1601,7 +1798,7 @@ impl Device {
                 if !may_hold {
                     return "UnknownInitiator";
                 }
-                let h = HeldSetup { account, device, setup_id: sid, setup: setup.to_vec(), frags, tag, arrived_ms: now_ms, via: self.via };
+                let h = HeldSetup { account, device, setup_id: sid, setup: setup.to_vec(), frags, tag, arrived_ms: now_ms, via: if let Bringer::Account(a) = self.via { Some(a) } else { None } };
                 match self.hold_setup(h) {
                     Hold::Held => "held",
                     Hold::NotKnown => "UnknownInitiator",

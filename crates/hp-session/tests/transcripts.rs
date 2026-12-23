@@ -70,3 +70,37 @@ fn all_scripts() {
     }
     println!("all {} transcripts match docs/spec/m1-scripts/transcripts.sha256", sums.lines().count());
 }
+
+/// The scripts of `m1-scripts/s37`, by the reference implementation: the difficult cases of §3.7. Both
+/// sides made the sums on their own, and they were equal (issue #1, 7996104328, 8005091972).
+#[test]
+fn scripts_of_sessions_with_numbers() {
+    let dir = scripts_dir().join("s37");
+    let mut list: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "hps")).collect();
+    list.sort();
+    assert_eq!(list.len(), 16);
+    // four at once: some of them have 4 000 messages, and an `ORDER` over all of them for each one
+    let sums: Vec<String> = std::thread::scope(|scope| {
+        let of = |k: usize| list.iter().skip(k).step_by(4).cloned().collect::<Vec<_>>();
+        let all: Vec<_> = (0..4)
+            .map(|k| {
+                let some = of(k);
+                scope.spawn(move || {
+                    let mut sums = Vec::new();
+                    for p in some {
+                        let s = Script::parse(&std::fs::read_to_string(&p).unwrap()).unwrap();
+                        let t = run(&s).unwrap_or_else(|e| panic!("{}: {e}", s.name));
+                        println!("{:<26} {:?}", s.name, summary(&t));
+                        sums.push(format!("{}  {}.hpt", hex(&sha256(t.as_bytes())), s.name));
+                    }
+                    sums
+                })
+            })
+            .collect();
+        all.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    let mut sums = sums;
+    sums.sort_by(|a, b| a[64..].cmp(&b[64..]));
+    let want = std::fs::read_to_string(dir.join("transcripts.sha256")).unwrap();
+    assert_eq!(sums, want.lines().collect::<Vec<_>>());
+}

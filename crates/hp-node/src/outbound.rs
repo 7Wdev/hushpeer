@@ -33,10 +33,19 @@ pub fn build(envelope: &[u8; ENVELOPE_LEN], tag0: [u8; 8], ack: Option<&[u8; 16]
 /// does not cover the nonce), so a burst of bundles can be built first and minted after, each
 /// with its successor known (`stamp_burst`).
 pub fn unstamped(envelope: &[u8; ENVELOPE_LEN], tag0: [u8; 8], ack: Option<&[u8; 16]>, expiry_ms: u64, rng: &mut dyn CryptoRng) -> Option<Bundle> {
+    unstamped_with(envelope, tag0, &[], ack, expiry_ms, rng)
+}
+
+/// `unstamped` with the recipient's mailbox tags (M5a §5.3, `duty::mailbox_tags`) in slots 1 to
+/// 3, the rest of them random as before; at most 3 are taken.
+pub fn unstamped_with(envelope: &[u8; ENVELOPE_LEN], tag0: [u8; 8], mbox: &[[u8; 8]], ack: Option<&[u8; 16]>, expiry_ms: u64, rng: &mut dyn CryptoRng) -> Option<Bundle> {
     let mut tags = [[0u8; 8]; 5];
     tags[0] = tag0;
-    for t in tags.iter_mut().skip(1) {
-        rng.fill_bytes(t);
+    for (k, t) in tags.iter_mut().enumerate().skip(1) {
+        match mbox.get(k - 1).filter(|_| k <= 3) {
+            Some(m) => *t = *m,
+            None => rng.fill_bytes(t),
+        }
     }
     if let Some(a) = ack {
         tags[4] = commit_of(a);
@@ -74,6 +83,20 @@ mod tests {
         fn search(&self, id: &[u8; 16], start: u64, bits: u32) -> Result<Option<u64>, MintHelperFailed> {
             Ok((start..start + self.span()).find(|n| postage_bits(id, &n.to_be_bytes()) >= bits))
         }
+    }
+
+    /// M5a §5.3: the recipient's mailbox tags take slots 1 to 3, the ack commitment slot 4; with
+    /// fewer than 3 the rest stay random, and a fourth is never taken.
+    #[test]
+    fn the_mailbox_tags_take_slots_one_to_three() {
+        let mut rng = hp_link::rng::OsRng;
+        let env = [7u8; ENVELOPE_LEN];
+        let m = [[1u8; 8], [2; 8], [3; 8], [4; 8]];
+        let b = unstamped_with(&env, [9; 8], &m, Some(&[5; 16]), 3_600_000, &mut rng).unwrap();
+        assert_eq!(b.tags(), &[[9; 8], [1; 8], [2; 8], [3; 8], commit_of(&[5; 16])]);
+        let b = unstamped_with(&env, [9; 8], &m[..1], None, 3_600_000, &mut rng).unwrap();
+        assert_eq!(&b.tags()[..2], &[[9; 8], [1; 8]]);
+        assert!(!b.tags()[2..].contains(&[1; 8]) && !b.tags()[2..].contains(&[4; 8]));
     }
 
     /// M4c speed-up g+j, the stand-in's test: a first contact's stamps are the same with and

@@ -464,7 +464,8 @@ class Harness:
             if s is None:
                 self.rec(D, "NOSESSION", r.name)
                 continue
-            if s.status == "initiated" and self.now - s.setup_last_emit_ms >= SETUP_RESEND:
+            # not to an own device: there the node decides (M1b §3.7 rule 5; orch, 7976020374)
+            if r.account != D.account and s.status == "initiated" and self.now - s.setup_last_emit_ms >= SETUP_RESEND:
                 for f in s.setup_frags:
                     self.emit(D, f)
                 s.setup_last_emit_ms = self.now

@@ -159,7 +159,7 @@ impl Device {
                 let i = r.u8()?;
                 parts.insert(i, Box::new(*r.array::<FRAGMENT_DATA_LEN>()?));
             }
-            d.fragments.insert(id, FragState { obj, count, total_len, parts, arrived_ms, last_tag });
+            d.fragments.insert(id, FragState { obj, count, total_len, parts, arrived_ms, last_tag, from: Default::default() });
         }
         let n = r.u32()?;
         for _ in 0..n {

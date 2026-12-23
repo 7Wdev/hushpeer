@@ -490,7 +490,7 @@ impl Engine {
         for k in todo {
             match live.dev.setup(&k, None, now, &mut *self.plat.rng) {
                 Ok(evs) => {
-                    live.emit_rows(&k.account, evs, now);
+                    live.emit_rows(&k.account, evs);
                 }
                 Err(e) => trace(format_args!("devlink: no session set up with a device: {e:?}")),
             }

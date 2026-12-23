@@ -344,17 +344,18 @@ loop:
   for input in inputs: step the relevant machine(s), collecting outputs
   ONE transaction on the main DB: session rows, graph rows, message states, reactions, outbox
       (new envelopes + bundle bytes built in the previous iteration), settings; then commit
-  ONE transaction on the relay DB: Persist outputs of the router
-  after both commits: release: send router frames to links; hand new outbox bundles to the router (Own);
-      emit API events
+  hand new outbox bundles to the router (Own); emit API events; pull the links' frames from the router
+  ONE transaction on the relay DB: Persist outputs of the router (M5a: with what is left of own bundles)
+  then send the frames to links
   post-commit work (no I/O on the engine task): postage minting for new envelopes on a blocking pool → its
       result returns as an EngineInput (BundlesBuilt)
 ```
 
 - **Receiving.** A burst of incoming bundles is processed in one iteration. Routing acks (`AckProduced`) reach the router only after the commit (M1b §11).
+- **The relay transaction comes before the frames** (M5a §5.3, 2026-12-23), also when an iteration had nothing to commit on the main DB, and at the tick. What a neighbour has seen of a bundle, a stop must not undo. If it fails, its frames wait for the next one, and no more are pulled meanwhile (`Engine::store_and_flush`).
 - **Crash recovery.**
   - Rows committed with `bundle IS NULL` are rebuilt at start. The new bundle has a new `bundle_id` and postage, but the same envelope, and receivers drop duplicates by envelope hash.
-  - Rows with a bundle are re-fed to the router as `Own`.
+  - Rows with a bundle are re-fed to the router as `Own`; since M5a as `OwnAgain`, with what `relay.db` kept of them once a stranger had them.
   - The relay DB is re-fed as `Restore`.
 
 ### 5.3 Sending and the outbox (V9)
@@ -894,6 +895,7 @@ Clarifications made while building. None changes a byte layout.
 15. **Relay persistence (§5.2), built after checkpoint 2.**
     - `Router::persist_changes()`: the non-own held bundles diffed at commit against what was last persisted (a deviation from per-mutation `Output::Persist`; same information). Blob `0x01 ‖ copies ‖ from_internet ‖ stored_expiry_min (u32) ‖ bundle (480 B)`; buckets `Carried` and `Mailbox` (owner index, u64 BE).
     - `RelayStore::apply` (one transaction; over-quota puts are skipped and counted) and `items`; `Input::Restore` at start. Test `a_carried_bundle_survives_the_relays_restart`.
+    - M5a: `PersistChange::Own` (table `own`), `Router::persist_failed`, and the transaction before the frames (§5.2).
 16. **Crash points (§10.7).** Feature `crash-points`: `Config::crash = CrashAt::{MainCommit(n), BeforeRelayCommit(n), BeforeBuilt(n)}` stops the engine dead. `tests/crash.rs`: chain A–B–C, 20 cases. C holds exactly A's committed messages, once each, in order, in every case.
 17. **Setup pruning (benchmark finding).** `Device.setups` (each own setup message, about 2.8 KB, kept for re-sending) were never removed, so the `engine_state` rest grew per contact. `Device::prune_setups` keeps a setup only while its session is `Initiated`; it runs in `tick` and before each commit. With 50 established sessions the rest is 77 B, as for an empty device (`tests/state_size.rs`).
 18. **Link manager:** on a fresh mDNS `Resolved` for a peer whose dials failed, the redial backoff restarts (attempts 0, dial at once by the dial rule). Not on every announcement, which would keep postponing the higher instance's dial.

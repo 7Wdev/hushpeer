@@ -154,7 +154,8 @@ fn a_contact_reads_again_after_2500_lost_envelopes() {
     }
 }
 
-/// The same with an own device, which gets a copy of everything and answers nothing while off.
+/// The same with an own device, which gets a copy of everything and answers nothing while off. The
+/// setup's copies to it are the node's to send (M5a §4.1): this device only says that one is due.
 #[test]
 fn an_own_device_reads_again_after_2500_lost_copies() {
     let (mut a, mut b, _) = pair(1, true);
@@ -174,7 +175,15 @@ fn an_own_device_reads_again_after_2500_lost_copies() {
         }
     }
     let t = T0 + DAY;
-    let ev = a.say_ev(2, t);
+    let mut ev = a.say_ev(2, t);
+    assert!(!setups(&for_device(&ev, 3)) && a.dev.setup_due.contains(&[3; 16]));
+    // both sessions' setups: a has heard nothing in either
+    let due = a.dev.own_setups_due(&[3; 16], t);
+    assert_eq!(due.iter().map(|s| s.in_use).collect::<Vec<_>>(), [false, true]);
+    for s in due {
+        ev.extend(a.dev.resend_setup(&s.session, t).unwrap());
+    }
+    assert!(a.dev.own_setups_due(&[3; 16], t).is_empty());
     assert_eq!(n.hear(&for_device(&ev, 3), t), 1, "the own device reads a's copy again");
     // and what it sends itself reaches a
     let ev = n.say_ev(2, t + 1);
@@ -828,4 +837,25 @@ fn a_setup_message_is_only_in_f() {
     let late = s.encrypt(&dm(DmBody::Setup { number: 99, known: 7, content: Some(text) }), T0, &mut rng, &mut NoTrace).unwrap();
     assert_eq!(b.hear(&[late], T0), 0, "no message of it");
     assert_eq!(b.dev.highest_number(&[1; 32], &[1; 16]), 5);
+}
+
+/// Rule 4: the copies that go by themselves leave by peer (account, device), whatever the order in
+/// which the sessions were started, and only to that device.
+#[test]
+fn copies_by_themselves_go_by_peer() {
+    let mut a = Node::new(1, 1, 77);
+    let peers: Vec<Known> = [(4, 4), (3, 6), (3, 5)].map(|(acc, d)| Node::new(acc, d, 77).known()).to_vec();
+    a.dev.known = peers.clone();
+    for k in &peers {
+        a.dev.setup(k, None, T0, &mut a.rng).unwrap();
+    }
+    for acc in [4, 3] {
+        a.say_ev(acc, T0);
+    }
+    let resend = SETUP_RESEND.as_millis() as u64;
+    assert!(a.dev.tick(T0 + resend - 1).is_empty());
+    let mut to: Vec<([u8; 32], [u8; 16])> = a.dev.tick(T0 + resend).iter().map(|e| if let Event::Emit { envelope, to: Some(t) } = e { (frag(envelope), (t.account, t.device)) } else { panic!() }).map(|(f, t)| if f { t } else { panic!() }).collect();
+    assert_eq!(to.len(), 3 * 19);
+    to.dedup();
+    assert_eq!(to, [([3; 32], [5; 16]), ([3; 32], [6; 16]), ([4; 32], [4; 16])]);
 }

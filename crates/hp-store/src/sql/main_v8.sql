@@ -40,19 +40,40 @@ CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(s
   slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 0 AND 4),
   account_id BLOB NOT NULL CHECK (length(account_id) = 32),
   key_sealed BLOB NOT NULL, state INTEGER NOT NULL CHECK (state IN (1, 2)),   -- 1 asked, 2 active (a released key moves to mailbox_key_held)
-  asked_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
+  asked_ms INTEGER NOT NULL,
+  -- step 6d, in place (§4.3): 1: an own set had this key and a newer one dropped it; no own set gets
+  -- it again, and no op or ask carries it. Goes with the key.
+  dropped INTEGER NOT NULL DEFAULT 0 CHECK (dropped IN (0, 1)),
+  -- when another own device's op brought the row as it is; NULL: made here. That device publishes it.
+  op_ms INTEGER,
+  ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_key_held (      -- own mailbox keys kept after a release or a rotation (§5.2). row_key = u64(id)
   id INTEGER PRIMARY KEY, key_sealed BLOB NOT NULL,
   mode INTEGER NOT NULL CHECK (mode IN (1, 2)),   -- 1 listen (a released mailbox's key), 2 recognise only
   listen_until_epoch INTEGER,                     -- mode 1: last epoch in the interest filter
   hold_until_epoch INTEGER NOT NULL,              -- last epoch kept
   since_epoch INTEGER NOT NULL);                  -- when it took its mode; at a cap the oldest goes
+CREATE TABLE own_aks_lag (           -- own devices that have not shown yet that they hold the own set that stands
+  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),   -- (§4.3; orch, 7972913017). row_key = device_id
+  tag_key_sealed BLOB NOT NULL,      -- the tag key of the set it last confirmed: only AksUpdate (and the manifest a newer set needs) goes under it
+  manifest_version INTEGER NOT NULL, -- the own manifest that set names
+  sent_ms INTEGER,                   -- when the newest AksUpdate last went to it
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE own_rebuild (           -- own devices known to hold the own set that stands, with rows built under an older one
+  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),   -- (§4.3; orch, 7973979922): sent again, then the mark goes
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE own_again (             -- §4.3 (orch, 7976020374): what was dropped with its outbox rows and goes again, sealed anew
+  id INTEGER PRIMARY KEY,            -- in the order it was sent
+  to_device BLOB NOT NULL CHECK (length(to_device) = 16),
+  own_ref BLOB NOT NULL,             -- as in outbox: a reference, never content
+  until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1, UNIQUE (to_device, own_ref));
 CREATE TABLE mailbox_exclude (account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_duty (          -- owners this account serves. row_key = owner account_id
   owner BLOB PRIMARY KEY CHECK (length(owner) = 32),
   key_sealed BLOB NOT NULL, slot INTEGER NOT NULL, accepted_ms INTEGER NOT NULL,
   last_owner_seen_ms INTEGER NOT NULL, state INTEGER NOT NULL,   -- 1 serving, 2 released
+  quota INTEGER NOT NULL DEFAULT 104857600,   -- step 6d (Q-6d-2), in place: min(asked, MAILBOX_QUOTA_PER_OWNER); not synced
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE contact_presence (      -- ALGORITHMS §10 inputs, 14 days
   account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
@@ -67,6 +88,10 @@ CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contact
   id INTEGER PRIMARY KEY CHECK (id = 1),   -- set in the rotation's transaction, cleared in the commit
   spk_id INTEGER,                          -- that writes the outbox rows; while set, the upkeep sends again
   aks_version INTEGER,
+  -- step 6d, in place: what the own set of that version still owes (NULL: nothing), made in the
+  -- rotation's transaction too: its AksUpdate op, the MailboxChoice ops of its new mailbox keys,
+  -- and the MailboxAsks with them (cleared in the commit that writes their outbox rows)
+  aks_op INTEGER, mailbox_ops INTEGER, mailbox_asks INTEGER,
   ver INTEGER NOT NULL DEFAULT 1);
 -- Step 6a (orch's ruling 1, 2026-12-16): sets rank by (manifest_version, aks_version). A contact's
 -- set that names a newer manifest than the contact holds waits for it, kept with the device that
@@ -149,7 +174,7 @@ CREATE TABLE link_contact_device (   -- a new device: contact devices of the man
 -- A number of an outbox row is never given twice (in place; orch, 7977809607): the engine names a row
 -- by it in memory while its bundle is built, sent and stamped. Without AUTOINCREMENT the next row
 -- took the number of a deleted highest one, and with it the deleted row's late bundle. The table is
--- as migrations 1 and 2 left it otherwise.
+-- as migrations 1 and 2 left it otherwise, with own_ref.
 CREATE TABLE outbox_v8 (
   out_id     INTEGER PRIMARY KEY AUTOINCREMENT,
   envelope   BLOB NOT NULL CHECK (length(envelope) = 408),
@@ -163,7 +188,8 @@ CREATE TABLE outbox_v8 (
   conv_id    BLOB,
   message_id BLOB,
   kind       INTEGER NOT NULL DEFAULT 0,   -- as in migration 2
-  tag0       BLOB);
+  tag0       BLOB,
+  own_ref    BLOB);   -- step 8: a row for an own other device: what its send carries (§4.3)
 INSERT INTO outbox_v8 (out_id, envelope, to_account, to_device, created_ms, bundle, bundle_id, ack_secret_sealed, expiry_ms, conv_id, message_id, kind, tag0)
   SELECT out_id, envelope, to_account, to_device, created_ms, bundle, bundle_id, ack_secret_sealed, expiry_ms, conv_id, message_id, kind, tag0 FROM outbox ORDER BY out_id;
 DROP TABLE outbox;

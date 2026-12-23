@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use hp_crypto::{HybridSigningKey, SecretBytes};
 use hp_net::node::{NetCmd, NetConfig, NetEvent, Own};
+use hp_net::tagdir::Tags;
 use hp_netsim::{Filtering, Mapping, NatCfg, SimDht, SimDhtStore, SimNode, World};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -149,4 +150,233 @@ async fn a_drained_invite_tag_is_dropped_at_the_anchor_only_when_it_leaves_the_l
     assert!(wait_for(&mut r.events, 30, |e| matches!(e, NetEvent::DroppedTags(Tags(v)) if v == &vec![t])).await.is_some(), "dropped when the entry goes");
     r.shutdown();
     a.shutdown();
+}
+
+const TAGS: [[u8; 8]; 3] = [[0x31; 8], [0x32; 8], [0x33; 8]];
+
+/// A relay R and a client behind a symmetric NAT, on their hosts.
+fn relay_and_client(world: &World, store: &SimDhtStore) -> (SimNode, hp_netsim::HostId, hp_netsim::HostId) {
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 100), None);
+    let nat = world.add_nat(NatCfg::new(Mapping::AddressPortDependent, Filtering::AddressPortDependent), Ipv4Addr::new(192, 0, 2, 1), None);
+    let hc = world.add_host(Ipv4Addr::new(10, 0, 0, 2), Some(nat));
+    let mut cfg = NetConfig::new(false);
+    cfg.relay = true;
+    cfg.pow_bits = 4;
+    let r = SimNode::start(world, store, hr, cfg, 9);
+    r.net.send(NetCmd::SetOwn(own(9)));
+    (r, hr, hc)
+}
+
+fn client(world: &World, store: &SimDhtStore, h: hp_netsim::HostId, seed: u8, tags: &[[u8; 8]]) -> SimNode {
+    let mut cfg = NetConfig::new(false);
+    cfg.pow_bits = 4;
+    let c = SimNode::start(world, store, h, cfg, u64::from(seed));
+    c.net.send(NetCmd::SetOwn(own(seed)));
+    c.net.send(NetCmd::SetMyTags(Tags(tags.to_vec())));
+    c
+}
+
+/// A client whose tags are its invites': an anchor serves such a tag for one client only.
+fn inviter(world: &World, store: &SimDhtStore, h: hp_netsim::HostId, seed: u8, tags: &[[u8; 8]]) -> SimNode {
+    let mut cfg = NetConfig::new(false);
+    cfg.pow_bits = 4;
+    let c = SimNode::start(world, store, h, cfg, u64::from(seed));
+    c.net.send(NetCmd::SetOwn(own(seed)));
+    c.net.send(NetCmd::SetInviteCache(tags.iter().map(|t| (*t, hp_net::tagdir::Sealed(vec![seed; 300]), true)).collect()));
+    c.net.send(NetCmd::SetMyTags(Tags(tags.to_vec())));
+    c
+}
+
+fn registered(e: &NetEvent) -> bool {
+    matches!(e, NetEvent::Registered { ok: 3, refused: 0 })
+}
+
+/// A device that stopped without closing its links comes back at once, with a new node key (§15.20,
+/// point 1). Its anchor sees the old link until the idle timeout (30 s) and refuses the tags of its invites, which it serves for one client only. The
+/// client asks again and has them soon after; it once asked only that one time, so the anchor kept
+/// everything for the key the device had before.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_client_back_before_its_old_links_timeout_gets_its_tags_again() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let (mut r, hr, hc) = relay_and_client(&world, &store);
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    let mut c = inviter(&world, &store, hc, 1, &TAGS);
+    assert!(wait_for(&mut c.events, 120, registered).await.is_some(), "registered");
+    // R never hears that it stops
+    world.block(hr, hc);
+    c.shutdown();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    world.unblock(hr, hc);
+    let mut c = inviter(&world, &store, hc, 1, &TAGS);
+    assert!(wait_for(&mut c.events, 20, |e| matches!(e, NetEvent::Registered { ok: 0, refused: 3 })).await.is_some(), "control: refused at first");
+    // it asks 5, 15, 35 and 75 s after the refusal; the old link goes about 35 s after it
+    let secs = wait_for(&mut c.events, 80, registered).await;
+    eprintln!("a client back at once: its tags taken {secs:?} s after the refusal");
+    assert!(secs.is_some(), "the anchor serves the new key");
+    c.shutdown();
+    r.shutdown();
+}
+
+/// The same with three restarts within the idle timeout: each old link holds the tags only for the
+/// key that had them, and the last client gets them.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_client_that_restarts_three_times_within_the_timeout_gets_its_tags_again() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let (mut r, hr, hc) = relay_and_client(&world, &store);
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    let mut c = inviter(&world, &store, hc, 1, &TAGS);
+    assert!(wait_for(&mut c.events, 120, registered).await.is_some(), "registered");
+    let t = tokio::time::Instant::now();
+    for i in 0..3 {
+        world.block(hr, hc);
+        c.shutdown();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        world.unblock(hr, hc);
+        c = inviter(&world, &store, hc, 1, &TAGS);
+        assert!(wait_for(&mut c.events, 20, |e| matches!(e, NetEvent::Registered { ok: 0, refused: 3 })).await.is_some(), "control: restart {i} is refused at first");
+    }
+    let within = t.elapsed().as_secs_f64();
+    assert!(within < 30.0, "control: three restarts within the idle timeout, {within} s");
+    // it asks 5, 15, 35 and 75 s after the refusal; the old link goes about 35 s after it
+    let secs = wait_for(&mut c.events, 80, registered).await;
+    eprintln!("three restarts in {within:.1} s: the tags taken {secs:?} s after the last refusal");
+    assert!(secs.is_some(), "the anchor serves the last key");
+    c.shutdown();
+    r.shutdown();
+}
+
+/// Two devices ask for the same invite tags at one anchor, and it serves them for the first only. The
+/// second one asks again more and more rarely, and has them within the longest wait once the first is gone.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_client_refused_for_good_asks_rarely_and_takes_over_later() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let (mut r, _, hc) = relay_and_client(&world, &store);
+    let hd = world.add_host(Ipv4Addr::new(192, 0, 2, 20), None);
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    let mut c = inviter(&world, &store, hc, 1, &TAGS);
+    assert!(wait_for(&mut c.events, 120, registered).await.is_some(), "registered");
+    let mut d = inviter(&world, &store, hd, 2, &TAGS);
+    let refused = |e: &NetEvent| matches!(e, NetEvent::Registered { ok: 0, refused: 3 });
+    assert!(wait_for(&mut d.events, 120, refused).await.is_some(), "the first one keeps them");
+    let end = tokio::time::Instant::now() + Duration::from_secs(3600);
+    let mut asked = 0;
+    while wait_for(&mut d.events, end.saturating_duration_since(tokio::time::Instant::now()).as_secs(), refused).await.is_some() {
+        asked += 1;
+    }
+    eprintln!("refused for good: asked {asked} more times in an hour");
+    assert!((7..=14).contains(&asked), "{asked} more registrations in an hour");
+    c.shutdown();
+    assert!(wait_for(&mut d.events, 660, registered).await.is_some(), "taken over once the first is gone");
+    d.shutdown();
+    r.shutdown();
+}
+
+/// The router's view of who is served: the clients of `TAGS[0]`.
+fn clients_of_first(e: &NetEvent) -> Option<usize> {
+    if let NetEvent::ServedTags(s) = e { Some(s.0.iter().filter(|(t, _)| *t == TAGS[0]).count()) } else { None }
+}
+
+/// M5a: own devices share their account's tags, so an anchor serves a tag for every client that
+/// registers it. Nobody is refused: not the second device, nor one that is back with a new node key
+/// before its old link has timed out. A client that unregisters goes from the list, the others stay.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_anchor_serves_a_tag_for_every_client_that_registers_it() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let (mut r, hr, hc) = relay_and_client(&world, &store);
+    let hd = world.add_host(Ipv4Addr::new(192, 0, 2, 20), None);
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    let mut c = client(&world, &store, hc, 1, &TAGS);
+    assert!(wait_for(&mut c.events, 120, |e| matches!(e, NetEvent::Registered { .. })).await.is_some());
+    let mut d = client(&world, &store, hd, 2, &TAGS);
+    assert!(wait_for(&mut d.events, 120, |e| matches!(e, NetEvent::Registered { .. })).await.is_some());
+    assert!(wait_for(&mut r.events, 5, |e| clients_of_first(e) == Some(2)).await.is_some(), "both are its clients");
+    // the first stops without a word and is back at once
+    world.block(hr, hc);
+    c.shutdown();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    world.unblock(hr, hc);
+    let mut c = client(&world, &store, hc, 1, &TAGS);
+    let first = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(e @ NetEvent::Registered { .. }) = c.events.recv().await {
+                return e;
+            }
+        }
+    });
+    assert!(first.await.is_ok_and(|e| registered(&e)), "the new key is served at its first asking");
+    assert!(wait_for(&mut r.events, 5, |e| clients_of_first(e) == Some(3)).await.is_some(), "the old one stays for a while");
+    // an invite's tag in the same place: only one gets it
+    let t = [0x44; 8];
+    c.net.send(NetCmd::SetInviteCache(vec![(t, hp_net::tagdir::Sealed(vec![1; 300]), true)]));
+    assert!(wait_for(&mut c.events, 30, |e| matches!(e, NetEvent::InviteCached)).await.is_some());
+    d.net.send(NetCmd::SetMyTags(Tags(vec![TAGS[0], t])));
+    assert!(wait_for(&mut d.events, 30, |e| matches!(e, NetEvent::Registered { ok: 1, refused: 1 })).await.is_some(), "a cached invite's requests go to its inviter alone");
+    // and a bundle cannot be cached on a tag that somebody else uses, linked or not
+    d.net.send(NetCmd::SetInviteCache(vec![(TAGS[1], hp_net::tagdir::Sealed(vec![2; 300]), true)]));
+    assert!(wait_for(&mut d.events, 30, |e| matches!(e, NetEvent::InviteCached)).await.is_none(), "TAGS[1] is a device's");
+    c.shutdown();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    d.net.send(NetCmd::SetInviteCache(vec![(TAGS[2], hp_net::tagdir::Sealed(vec![3; 300]), true)]));
+    assert!(wait_for(&mut d.events, 30, |e| matches!(e, NetEvent::InviteCached)).await.is_none(), "nor when that device is away");
+    d.shutdown();
+    r.shutdown();
+}
+
+/// M5a: an anchor takes no more tags than fit into an interest filter that counts (2 000 with its own),
+/// and says so. The client keeps it for what it did take, looks for another one at once, and has all
+/// its tags there. An anchor that listens for more tags itself later lets clients' tags go, and tells
+/// them.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_client_of_a_full_anchor_finds_another_one() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let (mut r, _, hc) = relay_and_client(&world, &store);
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    let own_tags = |n: u32| Tags((0..n).map(|i| (u64::from(i) << 8 | 0x99).to_be_bytes()).collect());
+    r.net.send(NetCmd::SetMyTags(own_tags(1_998)));
+    let mut c = client(&world, &store, hc, 1, &TAGS);
+    assert!(wait_for(&mut c.events, 120, |e| matches!(e, NetEvent::Registered { ok: 2, refused: 1 })).await.is_some(), "room for two");
+    assert!(wait_for(&mut c.events, 120, |e| matches!(e, NetEvent::Anchored { .. })).await.is_none(), "there is no other relay yet");
+    // a second relay comes
+    let h2 = world.add_host(Ipv4Addr::new(203, 0, 113, 120), None);
+    let mut cfg = NetConfig::new(false);
+    cfg.relay = true;
+    cfg.pow_bits = 4;
+    let mut r2 = SimNode::start(&world, &store, h2, cfg, 10);
+    r2.net.send(NetCmd::SetOwn(own(10)));
+    assert!(wait_for(&mut r2.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    assert!(wait_for(&mut c.events, 90, |e| matches!(e, NetEvent::Anchored { anchors: 2 })).await.is_some(), "it takes the second one too");
+    assert!(wait_for(&mut c.events, 5, registered).await.is_some(), "which has room for all");
+    // the first one needs the room for itself
+    r.net.send(NetCmd::SetMyTags(own_tags(2_000)));
+    assert!(wait_for(&mut r.events, 5, |e| matches!(e, NetEvent::ServedTags(s) if s.0.is_empty())).await.is_some());
+    assert!(wait_for(&mut c.events, 5, |e| matches!(e, NetEvent::Registered { ok: 0, refused: 1 })).await.is_some(), "told");
+    c.shutdown();
+    r.shutdown();
+    r2.shutdown();
+}
+
+/// A client asks an anchor for no more tags than one client gets there, its own first.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_client_registers_its_first_64_tags() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let (mut r, _, hc) = relay_and_client(&world, &store);
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    let tags: Vec<[u8; 8]> = (0..90u64).map(|i| (i << 8 | 0x77).to_be_bytes()).collect();
+    let mut c = client(&world, &store, hc, 1, &tags);
+    let first = tags[..64].to_vec();
+    let all = move |e: &NetEvent| matches!(e, NetEvent::ServedTags(s) if s.0.len() == 64 && first.iter().all(|t| s.0.iter().any(|(x, _)| x == t)));
+    assert!(wait_for(&mut r.events, 120, all).await.is_some(), "the first 64, and no others");
+    assert!(wait_for(&mut c.events, 60, |e| matches!(e, NetEvent::Registered { refused, .. } if *refused > 0)).await.is_none(), "it is refused nothing");
+    // it drops them all for others: more than one message holds
+    let tags: Vec<[u8; 8]> = (0..30u64).map(|i| (i << 8 | 0x78).to_be_bytes()).collect();
+    c.net.send(NetCmd::SetMyTags(Tags(tags)));
+    assert!(wait_for(&mut r.events, 30, |e| matches!(e, NetEvent::ServedTags(s) if s.0.len() == 30)).await.is_some(), "the old ones are gone");
+    c.shutdown();
+    r.shutdown();
 }
