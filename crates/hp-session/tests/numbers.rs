@@ -393,7 +393,7 @@ fn both_renew_at_30_percent_loss() {
             for _ in 0..1700 {
                 s.wait(20 * SEC);
                 s.say((run + seed as usize) % 2);
-                if s.dice.next_u32() % 3 == 0 {
+                if s.dice.next_u32().is_multiple_of(3) {
                     s.say((run + seed as usize + 1) % 2);
                 }
             }
@@ -631,8 +631,8 @@ fn chance() {
                 s.chat(3, 5 * HOUR);
             }
             s.wait(MIN);
-            for i in 0..2 {
-                s.arrived[i].clear();
+            for a in &mut s.arrived {
+                a.clear();
             }
         }
         s.check(&format!("seed {seed}"));
