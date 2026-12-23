@@ -23,7 +23,7 @@ fn key(i: u8) -> SecretBytes<32> {
 }
 
 fn duty(owner: [u8; 32], i: u8, quota: u64) -> MailboxDuty {
-    MailboxDuty { owner, quota, owner_tag_key: key(i), mbox_key: key(i.wrapping_add(50)), owner_devices: vec![[i; 16], [i.wrapping_add(1); 16]], serving: true }
+    MailboxDuty { owner, quota, owner_tag_key: key(i), prev_tag_keys: vec![], mbox_key: key(i.wrapping_add(50)), owner_devices: vec![[i; 16], [i.wrapping_add(1); 16]], serving: true }
 }
 
 fn node_with(i: u8, p: RouteParams, duties: Vec<MailboxDuty>) -> Router {
@@ -932,4 +932,70 @@ fn a_copying_contact_gets_no_more_than_by_claiming_the_owners_tags() {
         let by_claim = run(vec![dv()], 6);
         assert_eq!(run(vec![own_dev(), dv()], 9), by_claim, "the account's bundles, no device's");
     }
+}
+
+// ------------------------------------------- the owner's previous tag key (review of 6d, held keys)
+
+/// O after a rotation: tag key 6 (its previous one 5), a new mailbox key, the same devices.
+fn rotated_duty() -> MailboxDuty {
+    MailboxDuty { owner_tag_key: key(6), prev_tag_keys: vec![key(5)], mbox_key: key(56), ..duty(O, 5, MAILBOX_QUOTA_PER_OWNER) }
+}
+
+/// A bundle for O's device 5 or its account, built under O's set `k` (tag key 5 or 6), with that
+/// set's mailbox tag.
+fn under(k: u8, account: bool, seed: u8, rng: &mut TestRng, now: u64) -> Bundle {
+    let e = now / DAY;
+    let slot0 = if account { tag(&key(k), TagKind::Account, e) } else { tag(&key(k), TagKind::Device(&[5; 16]), e) };
+    let m = tag(&key(if k == 5 { 55 } else { 56 }), TagKind::Mailbox, e);
+    bundle([slot0, m, rand_tag(rng), rand_tag(rng), rand_tag(rng)], seed, 4, 2, now)
+}
+
+/// O's keys rotate while its mailbox M holds bundles under the old ones. A device of O that has the
+/// new set collects them, however long after (its old set is no longer listened on), and so does
+/// one that missed the rotation and still lists the old set's tags. A device that only knows the
+/// old set (a contact blocked since could claim it) gets nothing under the new one.
+#[test]
+fn what_a_mailbox_holds_under_the_owners_previous_tag_key_is_handed_over() {
+    let mut rng = TestRng::seeded(50);
+    let mut m = mailbox();
+    let old = [under(5, false, 1, &mut rng, T0), under(5, true, 2, &mut rng, T0)];
+    let old_ids: Vec<[u8; 16]> = old.iter().map(|b| *b.bundle_id()).collect();
+    for b in old {
+        m.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+    }
+    // two days later O rotated, and new bundles came under the new set
+    let t = T0 + 2 * DAY;
+    m.step(Input::SetDuties(vec![rotated_duty()]), t, &mut rng);
+    let new = [under(6, false, 3, &mut rng, t), under(6, true, 4, &mut rng, t)];
+    let new_ids: Vec<[u8; 16]> = new.iter().map(|b| *b.bundle_id()).collect();
+    for b in new {
+        m.step(Input::OracleBundle { bundle: b }, t, &mut rng);
+    }
+    // old keys are for what is held: nothing new is taken under them
+    let late = under(5, false, 5, &mut rng, t);
+    let il = *late.bundle_id();
+    m.step(Input::OracleBundle { bundle: late }, t, &mut rng);
+    assert!(!in_box(&m, &il, &O), "nothing new under the old mailbox key");
+
+    // ten days after: the old set's listening (4 epochs) is long over
+    let t = T0 + 12 * DAY;
+    m.step(Input::Tick, t, &mut rng);
+    let at = |k: u8, dev: u8| {
+        let mut r = Router::new(params(), t);
+        r.step(Input::SetSources { own: TagSource { tag_key: key(k), device_id: [dev; 16] }, duties: vec![] }, t, &mut TestRng::seeded(60 + u64::from(k + dev)));
+        r
+    };
+    let missed = handed_to(&mut m, &mut at(5, 5), 1, t + 5_000, &mut rng);
+    assert!(old_ids.iter().all(|id| missed.contains(id)), "to a device that missed the rotation: {missed:?}");
+    assert!(new_ids.iter().all(|id| !missed.contains(id)), "nothing of the new set for a claim of the old one");
+    // the account's bundle was handed to device 5 (recorded); the other goes until it is acked
+    let has_new = handed_to(&mut m, &mut at(6, 5), 2, t + 10_000, &mut rng);
+    assert!(has_new.contains(&old_ids[0]) && new_ids.iter().all(|id| has_new.contains(id)), "to a device with the new set: {has_new:?}");
+    let other = handed_to(&mut m, &mut at(6, 6), 3, t + 15_000, &mut rng);
+    let mut want = vec![old_ids[1], new_ids[1]];
+    want.sort_unstable();
+    let mut other = other;
+    other.sort_unstable();
+    assert_eq!(other, want, "the account's bundles to its other device");
+    assert!(old_ids.iter().chain(&new_ids).all(|id| in_box(&m, id, &O)), "kept until acked");
 }
