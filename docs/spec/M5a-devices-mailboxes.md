@@ -637,15 +637,21 @@ Unchanged from HLD §8.4: a sender puts the recipient device's tag plus up to 3 
 
 **The author's own 72 h** (orch's ruling, 2026-12-23; `hp-route`). The author keeps its own bundle for the header's 30 days. Offered and listed for all that time, it told a neighbour who wrote it: no relay holds one bundle that long. So:
 
-1. **They begin** when the bundle first goes to a stranger: the first send on a link by any case but D and D′. Not at the build: a message written during days without a neighbour stays as deliverable as before. A later hand-over, a refusal or a lost link does not move them. The router says so once (`RouteEvent::Given`), and only for a bundle whose header ends later than 72 h from then.
+1. **They begin** when the bundle first goes to a stranger: the first send on a link by any case but D and D′. Not at the build: a message written during days without a neighbour stays as deliverable as before. A later hand-over, a refusal or a lost link does not move them. The router keeps the time (`Held::given_ms`) for every own bundle, whatever its header.
 2. **When they end**, at the tick at which a relay that got the bundle then would drop it, the bundle leaves the store (`Stores::aside`). From then on the summary, the free store in `Hello`, duplicates, evictions and acks are those of a relay that no longer has it. In particular:
    - it is omitted from every summary, unless it was handed over whole in the last 6 h: then it stays listed for the rest of them, as a relay lists a released bundle (`SUMMARY_RELEASED_S`);
    - a neighbour that gives it back gives it to a relay: it is stored, listed and handed on as a foreign bundle, for 72 h of its own;
    - its ack is not asked for, except from the peer that has just had it by D. One that a peer pushes is passed on as gossip, and ends the bundle at its author.
 3. **The author still gives it by D**, to a peer whose interest filter holds one of its tags (its recipient, a mailbox of it, their anchor), until its ack or its header's end; not while Paused, and it looks up nobody's anchor for it (as for a bundle handed over whole, M4 §14.1). It counts against the own store; a full one drops the oldest such bundle for a new one.
-4. **A restart** does not begin the 72 h again. The time is written to the bundle's outbox row before the frame that carries it leaves: in `created_ms`, which nothing reads once the bundle is built, below 0 (−ms). No schema change; a row at or above 0, as every row of an older version, was not given yet. At a start the router takes the bundle with that time (`Input::OwnAgain`): within the 72 h it is an own bundle again, with all its copies (as before, M4 §14.1 "Not closed by it"); past them it is for D alone from the first moment. If the write fails, the frames go all the same and the write is tried again with the next ones; a stop before it succeeds loses the time, and the 72 h begin at the next hand-over.
+4. **A restart** makes no difference between an author and a relay either (orch's ruling, 2026-12-23). Before, the outbox gave an own bundle to the router again with all its copies, and a relay's came back with what was left.
+   - **What is written:** from the first hand-over, what is left of an own bundle has a row in `relay.db` (table `own`, §7.7): when it was given, its copies, whether its last copies went over, and where it is: held, aside (point 2) or dropped by a full store. The bundle itself stays in the outbox. The row changes in the same transaction as the relayed bundles' rows, so a stop, or a power cut that takes the last transactions of `relay.db` (`synchronous = NORMAL`), takes the same from both.
+   - **When:** before the frames that show it leave (M3 §5.2). If the transaction fails, the frames wait for the next one and no more are taken from the router. The app is told once, not at each new try. When what could not be written is gone by itself (its ack came), nothing waits any more.
+   - **A hand-over not confirmed yet** is written as what would come back if the link ended now (M4 §14.1: one copy after L, none after F), for both. An anchor's hold keeps its row until its ack or its expiry, without a copy to give once a client has had it (M4 §6.1).
+   - **At a start** the rows of both kinds go to the router in the order in which they were written, an own bundle as `Input::OwnAgain` with what was kept. The 72 h go on; past them it is for D alone from the first moment; one that a full store dropped does not come back. An own bundle without a row was, as far as `relay.db` knows, given to nobody and has all its copies.
+   - **The row ends with the bundle:** its ack, its header's end, a dropped device or a block. Only the engine deletes it, and only once the outbox row has gone, so after the main commit; the start deletes the rows that a stop in between left. The other way round, a stop after an ack brought the author back with all its copies. A main commit that fails keeps the ended bundles for the next one.
+   - **A clock that was ahead** at the hand-over: the 72 h go from the start, as for a relay's copy, and are written again. When the outbox and `relay.db` disagree after a power cut, the bundle goes on as the older of the two says, so it is never lost by that: an author, like a relay, may then give copies twice. Both have then forgotten the hand-over; what tells an author before its hand-over (its bundle goes ahead of relayed ones, M4 §14.1 "Not closed by it") tells it here too, until the next one.
 
-Tests: `hp-route/tests/stays.rs` (`past_72_h_an_author_shows_no_more_than_a_relay_whose_72_h_ended` compares every frame of an author and of a relay past the 72 h, after L, F and R, with the bundle given back and with its ack; four more), `hp-node` `engine::given_tests`. No sender builds a longer header than 72 h yet (step 7), so until then none of this applies.
+Tests: `hp-route/tests/stays.rs` (`past_72_h_an_author_shows_no_more_than_a_relay_whose_72_h_ended` compares every frame of an author and of a relay past the 72 h, after L, F and R, with the bundle given back and with its ack; four more), `hp-node` `engine::given_tests`. For the restart: `an_author_that_stops_at_any_step_comes_back_as_a_relay_does` stops an author and a relay at each step of a hand-over by L, F and R (before the transaction, after it, after the frames), also with `relay.db` one transaction behind and with a store that overflows, and compares what each neighbour is given afterwards, in order (after L with a lost transaction without other bundles, for the reason in point 4). No sender builds a longer header than 72 h yet (step 7), so until then the 72 h do not show; point 4 applies to every bundle.
 
 *Open, for orch* (nothing here is built):
 
@@ -865,7 +871,7 @@ A probe made without the secret matches nothing, so C's silence tells the prober
 **The notice.** A `ReintroNotice` (§7.4) is one bundle per contact. It keeps `Reintroduce`'s associated data (suite, version, the sender's `account_id` and the recipient's) and a random nonce. A replayed notice can only point at a manifest no newer than one the contact already holds, so the higher version wins and the replay does nothing.
 - It is sealed under `derive_key(REINTRODUCE, reintro_secret)`.
 - It carries the `ObjectRef`, the manifest version and up to 3 anchors.
-- It is addressed like a content chunk (M2 C1): slot 0 is the contact's account tag, and slots 1 to 3 are its mailbox tags. So every device of the contact, and its mailboxes, get the same bundle (§0 V11).
+- It is addressed like a content chunk (M2 C1): slot 0 is the contact's account tag, and slots 1 to 3 are its mailbox tags. So every device of the contact, and its mailboxes, get the same bundle (§0 V11). Slot 4 is random and nobody acknowledges it, as with a chunk (M2 §4.2): the ack of the device that has it first would end it at the anchor and at every relay before the others had it (M4 §6.1).
 - It is minted with the burst path (M4c speed-ups g and j, on the GPU where there is one), in backup order (most active first), as soon as that contact's race ends with a device unreached.
 - A contact device that opens it first tries R's devices (ALGORITHMS §9; on a link, it waits for R's hello for `LINK_OFFER_TIMEOUT`). Otherwise it fetches the object from the anchors, checks it, accepts it, and sets up an M1b session to R the usual way. That setup is the contact's work, not R's.
 - The notice carries the object's location itself, so an old phone that hides the beacon cannot hide the notice.
@@ -1289,7 +1295,18 @@ CREATE TABLE session_day (id INTEGER PRIMARY KEY CHECK (id = 1),   -- the tick t
 
 `rotation_unsent` (the upkeep, reviewer's point B4, added in place): `spk_tick` and `rotation_tick` set the new prekey's id or set's version in the rotation's own transaction, and the commit that writes the notices' `outbox` rows clears exactly that value. While a value is set, the upkeep sends the record or set again to every final contact, so a stop between the two commits loses nothing. A value that no longer names the newest prekey or the current own set (a newer rotation, a revocation or a restore came since) is never sent and is cleared.
 
-**Relay store, migration 2:** `ALTER TABLE item ADD COLUMN tag BLOB` (the tag an owner bucket's item was accepted for, to re-derive, and to answer `IH_held` for a recovery tag only, V10), bucket kind `5` = a recovery backup held for an owner, and `ALTER TABLE bucket ADD COLUMN ver INTEGER NOT NULL DEFAULT 1`.
+**Relay store, migration 2:** `ALTER TABLE item ADD COLUMN tag BLOB` (the tag an owner bucket's item was accepted for, to re-derive, and to answer `IH_held` for a recovery tag only, V10), bucket kind `5` = a recovery backup held for an owner, `ALTER TABLE bucket ADD COLUMN ver INTEGER NOT NULL DEFAULT 1`, and the table `own` (in place, 2026-12-23): what is left of an own bundle once a stranger had it (§5.3, "The author's own 72 h", point 4).
+
+```sql
+CREATE TABLE own (
+  item_id     BLOB PRIMARY KEY CHECK (length(item_id) = 16),   -- bundle_id; its outbox row has the bundle
+  written_ms  INTEGER NOT NULL,     -- as item.arrival_ms: the order at a start
+  given_ms    INTEGER NOT NULL,     -- when it first went to a stranger
+  copies      INTEGER NOT NULL,
+  handed_on   INTEGER NOT NULL,     -- 1: its last copies went over
+  place       INTEGER NOT NULL      -- 0 held, 1 for its recipient alone, 2 dropped by a full store
+);
+```
 
 Both migrations are additive. A store at migration 7 opens and migrates; a store at 8 is refused by an M4c build (`TooNew`), as for every migration.
 
