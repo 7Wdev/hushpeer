@@ -158,8 +158,13 @@ positions(tag, p)  = [ u16_be(h[2i .. 2i+2]) & 0x7FFF  for i in 0..4 ]     (15-b
 
 - `link_salt = DERIVE(ROUTE_LINK_SALT, link_secret, 32)`. `link_secret` is the link's session secret. In M2 it is the sim's per-link key (§12.4); in M3, the handshake output.
 - `bloom_positions(salt, item, m, k)`: `h = BLAKE3_keyed(salt, item)`. With `u1 = u32_be(h[0..4])` and `u2 = u32_be(h[4..8]) | 1`, position `j` is `(u1 + j·u2) mod m`, for `j` in `0..k`.
-- **Ack offer**: `item` = the 8 B commit, `k = 7`, `m = 10 · n` rounded up to a multiple of 8, at least 64. Salting per link makes a node's offers unlinkable across contacts even though the set changes slowly.
+- **Ack offer**: `item` = the 8 B commit, `k = 7`, `m = 10 · n` rounded up to a multiple of 8, at least 64. Salting per link makes a node's offers unlinkable across contacts even though the set changes slowly. *(M5a: `n` here is the size of the filter, not the number of commits; see "Filled frames".)*
 - **Summary vector**: `item` = the 16 B `bundle_id`, with the same `k` and `m` rule. *(G1)* It lists the held bundles (Q10), then the `bundle_id`s this node released by a transfer in the last `SUMMARY_RELEASED_S` (6 h), newest first, `SUMMARY_MAX` in all. A peer therefore never hands a bundle back to an earlier holder.
+- **Filled frames** *(M5a, stand-in and orch, issue #1, 2026-12-23; `bloom_filled`)*. Both filters are as large as the frames they take anyway: `n` is the number of items that fit (791 in one M frame, 381 in one S frame; `ACK_OFFER_MAX` for an offer at most), whatever is in them. They are padded with items that are nothing, up to a quarter, half, three quarters or all of what fits. The wire is the same, and so is the number of frames.
+  - *False positives* fall from 1 in 120 to about 1 in 50 000 for up to 198 items and 1 in 4 000 for up to 396 (one M frame). Above 791 items they are as before, in more frames. The seven positions come from two numbers, so this is less than seven independent ones would give (1 in 370 000).
+  - *The number of items* was on the wire, exactly. It changes slowly, so a neighbour could know a device by it after its link identity had changed. Now the bits set show the quarter, no more.
+  - The padding is made of 16 random bytes that the router draws at its first link and tells nobody. A peer that knew them could take the padding off.
+  - From one summary to the next the filter is 0 to 3 items smaller, so every position changes and a false positive does not last (before: 0 to 3 items more).
 
 ---
 
@@ -327,7 +332,8 @@ P  purge     ack_commit(x) ∈ A.acks  or  stored_expiry(x) ≤ now       → de
              (stored_expiry: the header expiry; for a mailbox copy arrival + 30 d, C3; for a relay
               copy at most arrival + 72 h, M5a §5.3; an own bundle leaves the store 72 h after it first
               went to a stranger, and is kept aside for case D alone, M5a §5.3)
-S  skip      x ∈ B.summary (Bloom test)  or  x.received_from = this link  or  now < x.eligible_at
+S  skip      x ∈ B.summary (Bloom test; when it does not count: ALGORITHMS §4.4)  or  x.received_from = this link
+             or  now < x.eligible_at
 D  deliver   some tag ∈ B.I  and not mine(x)
                → send x with copies 1;  x.copies > 1 ? x.copies −= 1 : keep x   (F2 (7): the last copy
                  stays until its ack or its expiry; a carrier cannot tell a mailbox from the recipient)

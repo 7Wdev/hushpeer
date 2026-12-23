@@ -9,7 +9,7 @@ use hp_wire::{Bundle, BundleKind, Frame, FrameSize};
 use hp_wire::consts::{FIRST_SUMMARY_WAIT, REFUSED_BATCH, REFUSED_MAX};
 use rand_core::CryptoRng;
 
-use crate::filter::{bloom_build, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
+use crate::filter::{bloom_build, bloom_filled, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
 use crate::params::{CopyBack, RouteParams};
 use crate::store::{Admit, AckTable, AnchorQuotas, From, GossipTable, Held, Quotas, StoreKind, Stores};
 
@@ -367,6 +367,9 @@ pub struct Router {
     /// M5a: how long a bundle has waited for the first summary of links that ended before it came, so
     /// that links which keep ending early do not hold it for ever.
     waited: BTreeMap<[u8; 16], u64>,
+    /// M5a: random bytes of this router's own, of which the padding of its filters is made
+    /// (`bloom_filled`). No peer may know them, or it could take the padding off.
+    pad: [u8; 16],
     /// M4 §15.15: see `Input::SetBoundLinks`.
     bound: BTreeSet<LinkId>,
     /// M4 §15.15: bundles for this device without postage that arrived on a link not (yet) bound:
@@ -437,6 +440,7 @@ impl Router {
             handed: Vec::new(),
             direct: HashMap::new(),
             waited: BTreeMap::new(),
+            pad: [0; 16],
             bound: BTreeSet::new(),
             parked: Vec::new(),
             unstamped: BTreeSet::new(),
@@ -991,7 +995,13 @@ impl Router {
                     }
                 }
             }
-            Input::LinkUp { link, frame, link_secret, uplink, metered } => self.link_up(link, frame, &link_secret, uplink, metered, now_ms),
+            Input::LinkUp { link, frame, link_secret, uplink, metered } => {
+                // once, so that a peer cannot tell the padding by what changes
+                if self.pad == [0; 16] {
+                    rng.fill_bytes(&mut self.pad);
+                }
+                self.link_up(link, frame, &link_secret, uplink, metered, now_ms);
+            }
             Input::SetLinkClient { link, client } => {
                 match client {
                     Some(c) => self.link_client.insert(link, c),
@@ -1429,7 +1439,11 @@ impl Router {
         let mut commits = self.acks.newest(self.p.ack_offer_max);
         let room = self.p.ack_offer_max - commits.len();
         commits.extend(self.gossip.newest(room).into_iter().map(|(c, _)| c));
-        let b = bloom_build(&k.salt, commits.iter().map(|c| &c[..]));
+        let b = if self.p.m5_alike {
+            bloom_filled(&k.salt, commits.iter().map(|c| &c[..]), k.frame, self.p.ack_offer_max, 0, &self.pad)
+        } else {
+            bloom_build(&k.salt, commits.iter().map(|c| &c[..]))
+        };
         let v = self.acks.version;
         if let Some(k) = self.links.get_mut(&link) {
             k.ack_version = v;
@@ -1490,11 +1504,18 @@ impl Router {
         // One item in about 120 seems to be listed and is not, and with the link's fixed salt it
         // stayed so while the list did not change: a bundle that a neighbour holds for this device
         // was not offered for as long as the link lasted. So the size of the filter changes from
-        // one summary to the next (0 to 3 items that are no bundle), and with it every position.
-        let pad = if ids.is_empty() { 0 } else { usize::from(k.summaries % 4) };
-        ids.truncate(self.p.summary_max.saturating_sub(pad));
-        ids.extend((0..pad as u64).map(|i| (0, [0xFF - i as u8; 16])));
-        let b = bloom_build(&k.salt, ids.iter().map(|(_, id)| &id[..]));
+        // one summary to the next (by 0 to 3 items), and with it every position.
+        let turn = usize::from(k.summaries % 4);
+        let b = if self.p.m5_alike {
+            // and it fills its frame, so that hardly any item seems to be listed and is not
+            ids.truncate(self.p.summary_max.saturating_sub(turn));
+            bloom_filled(&k.salt, ids.iter().map(|(_, id)| &id[..]), k.frame, self.p.summary_max, turn, &self.pad)
+        } else {
+            let pad = if ids.is_empty() { 0 } else { turn };
+            ids.truncate(self.p.summary_max.saturating_sub(pad));
+            ids.extend((0..pad as u64).map(|i| (0, [0xFF - i as u8; 16])));
+            bloom_build(&k.salt, ids.iter().map(|(_, id)| &id[..]))
+        };
         let want = self.stores.held.iter().any(|(_, h)| h.copies == 1 && self.mine_of(&h.bundle).is_none());
         if let Some(k) = self.links.get_mut(&link) {
             k.last_reeval = now_ms;
@@ -2220,17 +2241,6 @@ impl Router {
             Some(set) if self.p.diag_exact_summary => set.contains(id),
             _ => k.peer.summary.as_ref().is_some_and(|s| bloom_test(&k.salt, s, id)),
         };
-        // M3: an own bundle created after the peer's summary arrived cannot be in it; a Bloom hit
-        // is then a false positive (about 1 % per item), which would hold the bundle back until the
-        // next re-evaluation (30 s)
-        let in_summary = in_summary && !(h.acts_own() && h.eligible_at_ms > k.peer.summary_ms);
-        // M4: an own bundle never sent on any link cannot be in any peer's summary (the M3 rule
-        // above misses a summary that arrives in the same engine iteration: equal times)
-        let in_summary = in_summary && !(self.p.m4_unsent_skips_summary && h.unsent && h.acts_own());
-        // (d') the same for a foreign bundle that arrived after the summary: its eligible time is
-        // its arrival plus at most the mix delay, so this bound proves arrival after the summary
-        // (at most one duplicate send if the peer had it by another path)
-        let in_summary = in_summary && !(self.p.m3_dprime && !h.acts_own() && h.eligible_at_ms > k.peer.summary_ms + self.p.mix_delay_max_ms);
         let tags: Vec<[u8; 8]> = h.bundle.tags()[..4].to_vec();
         let mine = self.mine_held(id, &h.bundle);
         let (period, pi) = k.peer.interest.as_ref().map(|(p, f)| (*p, Some(f))).unwrap_or((0, None));
@@ -2240,6 +2250,21 @@ impl Router {
             ts.iter().any(|t| f.contains(&positions_with(&salt, t)))
         };
         let for_peer = mine.is_none() && peer_i(&tags) && !from_here;
+        // M5a: what only the author of a bundle knows about it counts for D and D′ alone, where a
+        // relay's bundle has the like (below). For a stranger an own bundle is tested as a relayed
+        // one: else a peer that claims to hold everything got just the bundles this device wrote
+        let own_known = h.acts_own() && (for_peer || d_only || !self.p.m5_alike);
+        // M3: an own bundle created after the peer's summary arrived cannot be in it; a Bloom hit
+        // is then a false positive, which would hold the bundle back until the next re-evaluation
+        // (30 s)
+        let in_summary = in_summary && !(own_known && h.eligible_at_ms > k.peer.summary_ms);
+        // M4: an own bundle never sent on any link cannot be in any peer's summary (the M3 rule
+        // above misses a summary that arrives in the same engine iteration: equal times)
+        let in_summary = in_summary && !(self.p.m4_unsent_skips_summary && h.unsent && own_known);
+        // (d') the same for a foreign bundle that arrived after the summary: its eligible time is
+        // its arrival plus at most the mix delay, so this bound proves arrival after the summary
+        // (at most one duplicate send if the peer had it by another path)
+        let in_summary = in_summary && !(self.p.m3_dprime && (self.p.m5_alike || !h.acts_own()) && h.eligible_at_ms > k.peer.summary_ms + self.p.mix_delay_max_ms);
         // M4 §15.15: for a bundle addressed to the peer (case D), (d') asks only whether the bundle
         // was still in its mix delay when the summary arrived (its eligible time is later), as (d)
         // does for own bundles: this router could not have sent it before that summary. The bound
