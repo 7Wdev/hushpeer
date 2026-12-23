@@ -32,7 +32,9 @@ pub type LinkId = u64;
 /// What the node receives.
 #[derive(Debug)]
 pub enum LinkEvent {
-    Up { id: LinkId, peer: NodeId, link_secret: [u8; 32], rtt_ms: u32, metered: bool, kind: LinkKind },
+    /// `dialed`: this end opened the link (its other end accepted it). Both ends agree on which of
+    /// them did, so it names their two roles on the link.
+    Up { id: LinkId, peer: NodeId, link_secret: [u8; 32], rtt_ms: u32, metered: bool, kind: LinkKind, dialed: bool },
     Frame { id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]> },
     Down { id: LinkId, reason: Option<CloseReason> },
     /// The LAN interfaces chosen at start (K2); names and families only are logged by callers.
@@ -491,7 +493,7 @@ impl State {
         // the next part of the route message for a gap (M2 §6.1) and dropped the link, while the
         // engine kept it: a first contact stalled with its link up and nothing moving on it.
         link.prefer_mask();
-        let _ = self.ev.send(LinkEvent::Up { id, peer, link_secret: link.link_secret(), rtt_ms: link.rtt_ms(), metered: self.cfg.metered, kind });
+        let _ = self.ev.send(LinkEvent::Up { id, peer, link_secret: link.link_secret(), rtt_ms: link.rtt_ms(), metered: self.cfg.metered, kind, dialed: link.is_client });
         let (tx, mut wrx) = mpsc::unbounded_channel::<(bool, Box<[u8; FRAME_M_PLAIN]>)>();
         // writer: urgent frames first (`WriteQueue`); QUIC buffers about one congestion window,
         // so the rest waits here. When its channel closes (graceful retire), it flushes, finishes
