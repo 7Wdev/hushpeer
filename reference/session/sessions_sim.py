@@ -59,7 +59,7 @@ class Sim:
         self._line(f"seed {seed}")
         self._line(f"now {now}")
         if renew:
-            self._line("rule6 on" if self.rule6 == "v1" else "rule6 v2")
+            self._line("rule6 on" if self.rule6 == "v1" else f"rule6 {self.rule6}")
         for d in devices:
             a, did, dik, spk_id, spk = DEVICES[d]
             self._line(f"device {d} account {ACC[a].hex()} device_id {did.hex()} dik_seed {dik.hex()} "

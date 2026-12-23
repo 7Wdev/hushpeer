@@ -1,6 +1,6 @@
 """Runs the scenarios of sessions_tests.py under rule 6 v1 and v2 (orch's proposal), side by side.
 
-Usage: python sessions_compare.py [v1|v2|both] [name ...]
+Usage: python sessions_compare.py [v1|v2|v3|both|all] [name ...]
 
 For each scenario it prints every check under each version, and what it cost: renewals made and
 setup copies sent (fragments / 19). A check of v1's tests that fails under v2 is a change of
@@ -35,8 +35,8 @@ def run(version, name, f):
 def main():
     args = sys.argv[1:]
     versions = ["v1", "v2"]
-    if args and args[0] in ("v1", "v2", "both"):
-        versions = ["v1", "v2"] if args[0] == "both" else [args[0]]
+    if args and args[0] in ("v1", "v2", "v3", "both", "all"):
+        versions = {"both": ["v1", "v2"], "all": ["v1", "v2", "v3"]}.get(args[0], [args[0]])
         args = args[1:]
     want = set(args)
     for name, f in T.TESTS:

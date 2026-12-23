@@ -47,6 +47,7 @@ Everything else is written here from its specification:
 | `sessions_sim.py` | runs the harness line by line under a network model (loss, delay, links down); every run is also an M1 script | M1b §3.7, §13.2 |
 | `sessions_tests.py` | the scenarios of §3.7 (below) | M1b §3.7, §5.9 |
 | `sessions_compare.py` | runs those scenarios under rule 6 as written (v1) and orch's second version (v2), side by side | M1b §3.7 |
+| `sessions_v3.py` | attacks on v3, the rule after the Rust side's review | M1b §3.7 |
 | `sessions_v2.py` | attacks on v2: a peer that forgot its sessions, a late setup, a superseded one, rule 2 without the lower-id exception, lockstep, cost | M1b §3.7 |
 | `kat.py` | known-answer checks (below) | — |
 | `run_all.py` | runs every script in `docs/spec/m1-scripts/` | — |
@@ -248,3 +249,19 @@ Two more verbs exist for `sessions_sim.py` only:
 - `<t> clock <D> offset_ms <int>`: D's clock, which only the numbers use.
 
 The results are in `../QUESTIONS.md`, Q-SES-V2-1 to Q-SES-V2-8.
+
+### Rule 6 as stated after the Rust side's review ("v3", 2026-12-23; not yet spec)
+
+`Harness(rule6="v3")`, or the header `rule6 v3`, builds it (`*_v3` in `sessions.py`).
+
+`known` reaches the receiver through `Harness.setup_known`, as the number does. A number of 2⁶² or more is `Malformed`.
+
+`sessions_v3.py` holds the attacks:
+- A renews three times while B is off;
+- the exact skip limit, for both ratchets;
+- many envelopes on their way in both directions;
+- the late first setup, deterministic, made by setup copies under loss, and after its session left;
+- V2-1 and V2-2 again;
+- the 2⁶² limit.
+
+The fixes for Q-SES-V3-1 are knobs: `v3_forgotten_leaves`, `v3_renew_on_forget` and `v3_guard_in_use`. The results are in `../QUESTIONS.md`, Q-SES-V3-1 to Q-SES-V3-5.

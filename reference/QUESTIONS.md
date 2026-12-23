@@ -678,3 +678,73 @@ Two further cases lose nothing:
 - **Q-SES-V2-6.** Rule 2's count in v2 still starts by arrival: "its peer device sends a newer message in another one". The session in use may count, while the peer still sends in a smaller one, but it is never retired.
 - **Q-SES-V2-7.** In v2 the leaving session stays leaving when a message opens in it, because the smallest leaves.
 - **Q-SES-V2-8.** Equal numbers are decided by the id, as the proposal says. Two renewals made in the same second are common.
+
+## M1b §3.7 rule 6 as orch stated it after the Rust side's review ("v3", 2026-12-23; not yet spec text)
+
+`Harness(rule6="v3")`, or the header `rule6 v3`, builds it in `sessions.py` (`*_v3`). The attacks are in `session/sessions_v3.py`.
+
+Orch's rulings: V2-4 is per peer device, kept after its sessions but not after the contact is removed; V2-5 to V2-8 and the fourth session stand as built.
+
+The rule as built:
+- **Leaving:** with three live sessions, the smallest one with a number below one the peer was heard in starts to leave (72 h, its own count). A fourth takes a leaving one; otherwise the smallest, never the new one nor the greatest one the peer was heard in.
+- **Due** at `PN + Ns ≥ 2 000`.
+- **Setup copies** for every own session that is unanswered, carried envelopes and isn't leaving, each by its own count.
+- **`known`** marks sessions forgotten.
+- **A number ≥ 2⁶²** is malformed.
+
+### What holds
+- **Which one leaves.** A renews three times while B is off (2 days and 5 days); B then writes in the oldest one. 0 of 6 106 lost.
+- **The exact limit, both ratchets** (`exact_limit`, rule 6 off so chains run long). B reads only the first envelope of chain c−1, and the next envelope comes after `missing` lost ones, all in c−1 or half in each chain.
+  - With 1 998, 1 999 and 2 000 missing, the next three open.
+  - With 2 001 missing, all three are `undecryptable`.
+  - Due at `PN + Ns ≥ 2 000` ends a chain at `PN + Ns` = 1 999 at most, so at most 1 998 can be missing: a margin of 2.
+- **Many on their way in both directions.** 3 × 1 999 envelopes each way, delays from 1 min to 1 day, 3 seeds: 0 lost. No renewal came, since both write and the chains end.
+- **V2-1 under v3**, with copies for every own session: 0 lost.
+- **V2-2 under v3**, for all three clocks: 0 lost, and the ends agree.
+
+### Q-SES-V3-1. The late first setup: orch's reasoning does not hold, because the forgotten session leaves
+The reasoning was: A still holds X, so nothing is lost, and the ends agree at A's next renewal. That needs B to keep Y, the session it now believes forgotten. But Y leaves at B and is gone after 72 h. A goes on sending in Y, its greatest session, until its renewal at 2 000.
+- **Deterministic** (`late_first_setup`): A's setup X arrives 2 h late, after A answered in B's Y. With daily ticks, 100 of 208 envelopes A→B are lost, and the loss goes on until A's renewal. Without ticks nothing is lost, but the ends disagree.
+- **Rule 3 makes such setups on its own** (`late_first_by_resend`): a simultaneous start at 30% loss, a message every 10 min, a tick a day, 8 days.
+  - In 4 of 10 seeds the first copy of one setup is incomplete, its re-send comes after the other session was answered, and the receiver marks the other session forgotten.
+  - In each of those seeds 144 to 157 delivered envelopes are lost.
+- **After the session has left A** (`late_first_after_left`): A starts Z, so X leaves at A and goes. X's copy, 5 days in transit, then reaches B. B marks Y and Z forgotten and sends in X: 61 lost B→A.
+- **Both ends renewing** (`superseded_v3`, V2-1's case) makes it too. B's re-sent copy reaches A after A answered in A's own greater session. A marks that session forgotten, and the ends end in different sessions (0 lost within the run). With fix C and the guard: one more renewal, then both ends in one session.
+- **The whole of `sessions_tests.py` under v3** with fix C and the guard (`sessions_compare.py v3`): no check of "nothing delivered was lost" fails. The failing checks are v1's own expectations (due at 1 000, C5, the lower-id exception), and the `finding_*` checks flip as they should.
+- **Why `known` cannot tell these apart:** a late first setup and a peer that forgot with its clock behind look the same, with `known` = 0 and a smaller number.
+
+Fixes tried, on all the cases above and V2-2:
+
+| Version | Lost | Ends agree | Cost |
+|---|---|---|---|
+| orch (forgotten leaves) | 100 / 144–157 / 61 | no | — |
+| A: a forgotten session stays until rule 2 | 0 | no | — |
+| B: A, and the device that finds a forgotten session renews at once | 0 | yes | one renewal per finding |
+| C: it leaves, and the device that finds it renews at once | 0 | yes | one renewal per finding |
+
+- **Fix A** keeps every message, but each end sends where the other doesn't answer, so neither chain ends. There is no ratchet step either way, classical or post-quantum, for up to 2 000 envelopes. A guard is also needed, below.
+- **Fix B and fix C** give, in every case: 0 lost, both ends in one session, one renewal per finding (also for a true forget).
+- **Guard**, needed by A and B:
+  - the session in use never starts to leave;
+  - a forgotten session's number makes no other leave.
+
+  Without it, in `late_first_after_left`, B's adopted X started to leave because Y and Z looked heard and greater. B had no session to send in: 61 messages were never sent (`NOSESSION`). With the guard: 0 lost, all sent.
+- **Proposed:** fix C with the guard.
+- `sessions.KNOBS`: `v3_forgotten_leaves`, `v3_renew_on_forget`, `v3_guard_in_use`.
+
+### Q-SES-V3-2. A number just below 2⁶²
+- A setup numbered 2⁶² − 5 is accepted.
+- Every later number with that peer must be greater, so after 4 more sessions this device's setups are all malformed. No new session with that peer is possible again.
+- Only a crafted setup, or a clock about 10¹¹ years ahead, gets there.
+- Should a receiver also refuse a number far above its own clock (for example more than a year ahead)? Or should the sender stop?
+
+### Readings v3 needs
+- **Q-SES-V3-3. "After 32, 64, 128 … envelopes, or 10, 20, 40 … minutes up to a day".**
+  - **Reference does:** cumulative from the setup's first emission. Copies go at the session's 32nd, 64th, 128th … envelope, or 10, 20, 40 … min after the first emission, with the step growing to one day and then a day each.
+  - After a copy, the next step is the first not yet reached.
+  - Other reading: the gaps double.
+- **Q-SES-V3-4. Leaving, one at a time.**
+  - **Reference does:** only with three live sessions; the smallest of those below a session heard in.
+  - A fourth takes a leaving one first. "The newest" is the new one.
+  - A message that opens in a leaving session doesn't stop it leaving.
+- **Q-SES-V3-5. "Started or answered in"** means started by the peer, or a message from the peer opened in it. A session this device started that the peer never answered is never marked forgotten.

@@ -121,7 +121,9 @@ def opened(s, L, events, who, v2=False):
     for x in L:
         if x is not s and x.quiet_days is None:
             x.quiet_days = 0
-    if v2:
+    if v2 == "v3":
+        set_leaving_v3(L, events, who)
+    elif v2:
         set_leaving_v2(L, events, who)
     else:
         set_leaving(L, events, who)
@@ -158,7 +160,7 @@ def tick(dev, groups, now, events, v2=False):
                     s.quiet_days += 1
                 if s.leaving:
                     s.leave_days += 1
-        snd = send_session_v2(L) if v2 else send_session(L)
+        snd = send_session_v3(L) if v2 == "v3" else send_session_v2(L) if v2 else send_session(L)
         lower_exempt = KNOBS["v2_lower_exempt"] if v2 else True
         for s in L:
             if s is snd:
@@ -219,3 +221,108 @@ def set_leaving_v2(L, events, who):
         c.leave_days = 0
         c.status = "retired"
         events.append((who, "leave", c.session_id.hex()))
+
+
+# --- rule 6 as orch states it after the Rust side's review (2026-12-23; "v3"; not yet spec text) -
+#
+# As v2, with these changes:
+# 1. Leaving: with three sessions, one starts to leave only if the peer was heard in one with a
+#    greater number (the smallest such one; 72 h, its own count). A fourth while none may leave:
+#    the smallest of the others goes at once, never the newest (the new one) nor the greatest one
+#    the peer was heard in.
+# 2. Due at PN + Ns >= 2 000 in all cases.
+# 3. The setup goes again for every session this device started that is unanswered, carried
+#    envelopes and isn't leaving, each by its own count: at its 32nd, 64th, 128th ... envelope, or
+#    10, 20, 40 ... minutes after it first went, the step growing up to a day (Q-SES-V3-1).
+# 4. `known` in the setup: the highest number its sender knew with this device. A session with a
+#    greater number that the peer started or answered in is forgotten: never sent in again, still
+#    opens, and leaves.
+# 5. A number of 2^62 or more is malformed.
+
+V3_DUE = 2000
+V3_FIRST_ENVELOPES = 32
+V3_FIRST_MS = 10 * 60 * 1000
+NUM_LIMIT = 1 << 62
+
+
+def send_session_v3(L):
+    cands = [s for s in L if not s.leaving and not s.forgotten]
+    return max(cands, key=key_v2) if cands else None
+
+
+def due_v3(s):
+    ec = s.st.ec
+    return ec["PN"] + ec["Ns"] >= V3_DUE
+
+
+def resend_schedule_v3(k):
+    """The k-th copy after the first (k = 0, 1, ...): (envelopes, ms after the first emission)."""
+    env = V3_FIRST_ENVELOPES << k
+    ms, step = 0, V3_FIRST_MS
+    for i in range(k + 1):
+        ms += min(step, DAY) if i else V3_FIRST_MS
+        if i:
+            step *= 2
+    return env, ms
+
+
+def resend_due_v3(x, now):
+    env, ms = resend_schedule_v3(x.resend_k)
+    return x.carried >= env or now - x.setup_first_ms >= ms
+
+
+def resend_after_v3(x, now):
+    """After a copy: the next step is the first one not yet reached."""
+    x.resend_k += 1
+    while True:
+        env, ms = resend_schedule_v3(x.resend_k)
+        if x.carried < env and now - x.setup_first_ms < ms:
+            return
+        x.resend_k += 1
+
+
+def wants_resend_v3(x):
+    return x.mine and not heard(x) and x.carried > 0 and not x.leaving and x.setup_frags is not None
+
+
+def start_leaving(x, events, who, why="leave"):
+    if not x.leaving:
+        x.leaving = True
+        x.leave_days = 0
+        x.status = "retired"
+        events.append((who, why, x.session_id.hex()))
+
+
+KNOBS["v3_forgotten_leaves"] = True   # orch: a forgotten session leaves (72 h); False: rule 2 only
+KNOBS["v3_renew_on_forget"] = False  # True: a device that finds a session forgotten renews at once
+KNOBS["v3_guard_in_use"] = False      # True: the session in use never starts to leave, and a
+                                      # forgotten session's number makes none leave
+
+
+def set_leaving_v3(L, events, who):
+    if KNOBS["v3_forgotten_leaves"]:
+        for x in L:
+            if x.forgotten:
+                start_leaving(x, events, who, "leave-forgotten")
+    live = [x for x in L if not x.leaving]
+    if len(live) < 3:
+        return
+    guard = KNOBS["v3_guard_in_use"]
+    heard_keys = [key_v2(y) for y in L if heard(y) and not (guard and y.forgotten)]
+    in_use = send_session_v3(L) if guard else None
+    cands = [x for x in live if any(k > key_v2(x) for k in heard_keys) and x is not in_use]
+    if cands:
+        start_leaving(min(cands, key=key_v2), events, who)
+
+
+def fourth_victim_v3(L, new):
+    """Adding `new` makes four: a leaving one goes, else the smallest that is neither the new one
+    nor the greatest one the peer was heard in."""
+    leaving = [x for x in L if x.leaving]
+    if leaving:
+        return min(leaving, key=key_v2)
+    heard_in = [x for x in L if heard(x)]
+    keep = {id(new)}
+    if heard_in:
+        keep.add(id(max(heard_in, key=key_v2)))
+    return min((x for x in L + [new] if id(x) not in keep), key=key_v2)
