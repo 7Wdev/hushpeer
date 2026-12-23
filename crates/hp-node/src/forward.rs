@@ -358,31 +358,38 @@ pub(crate) struct ReadSent {
     /// When the last of it went.
     pub at_ms: u64,
     pub ids: std::collections::BTreeSet<[u8; 8]>,
-    /// Something may have been read since.
+    /// Something may be left to send, or have been read since.
     pub look: bool,
 }
 
 /// Messages read at one time: (contact, time of reading, ids).
 pub(crate) type Reads = ([u8; 32], u64, Vec<[u8; 8]>);
 
-/// What was read on this device or an own other one since `since`: by contact and time of reading,
-/// the ids of the contact's messages; the newest `RULE_B_RESEND_MAX`. Expired and deleted ones too:
-/// a disappearing message starts its timer on the other device by this.
-pub(crate) fn read_since(conn: &Connection, own: &[u8; 32], since: u64) -> Result<Vec<Reads>, StoreError> {
-    let rows: Vec<(Vec<u8>, i64, Vec<u8>)> = {
-        let mut st = conn.prepare(
-            "SELECT c.peer_account_id, m.read_ms, m.message_id FROM message m JOIN conversation c ON c.conv_id = m.conv_id \
-             WHERE m.read_ms >= ?1 AND m.sender_account_id != ?2 AND c.peer_account_id IS NOT NULL ORDER BY m.read_ms DESC, m.rowid DESC LIMIT ?3",
-        )?;
-        st.query_map(params![since as i64, &own[..], RULE_B_RESEND_MAX as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.flatten().collect()
-    };
+/// What was read on this device or an own other one since `since`, but not `sent`: by contact and
+/// time of reading, the ids of the contact's messages, the earliest first. At most
+/// `RULE_B_RESEND_MAX` of them, and whether there are more. Expired and deleted ones too: a
+/// disappearing message starts its timer on the other device by this.
+pub(crate) fn read_since(conn: &Connection, own: &[u8; 32], since: u64, sent: &std::collections::BTreeSet<[u8; 8]>) -> Result<(Vec<Reads>, bool), StoreError> {
     let mut by: std::collections::BTreeMap<(u64, [u8; 32]), Vec<[u8; 8]>> = std::collections::BTreeMap::new();
-    for (p, at, id) in rows.into_iter().rev() {
-        if let (Some(p), Some(id)) = (arr::<32>(&p), arr::<8>(&id)) {
-            by.entry((at.max(0) as u64, p)).or_default().push(id);
+    let mut st = conn.prepare(
+        "SELECT c.peer_account_id, m.read_ms, m.message_id FROM message m JOIN conversation c ON c.conv_id = m.conv_id \
+         WHERE m.read_ms >= ?1 AND m.sender_account_id != ?2 AND c.peer_account_id IS NOT NULL ORDER BY m.read_ms, m.rowid",
+    )?;
+    let mut rows = st.query(params![since as i64, &own[..]])?;
+    let (mut n, mut more) = (0, false);
+    while let Some(r) = rows.next()? {
+        let (Some(p), at, Some(id)) = (arr::<32>(&r.get::<_, Vec<u8>>(0)?), r.get::<_, i64>(1)?, arr::<8>(&r.get::<_, Vec<u8>>(2)?)) else { continue };
+        if sent.contains(&id) {
+            continue;
         }
+        if n == RULE_B_RESEND_MAX {
+            more = true;
+            break;
+        }
+        n += 1;
+        by.entry((at.max(0) as u64, p)).or_default().push(id);
     }
-    Ok(by.into_iter().map(|((at, p), ids)| (p, at, ids)).collect())
+    Ok((by.into_iter().map(|((at, p), ids)| (p, at, ids)).collect(), more))
 }
 
 /// The marks whose device `reachable` says has a session: for each device the manifest, then the
@@ -400,9 +407,9 @@ pub(crate) fn mark_identity(tx: &Transaction<'_>, sent: &[Due], missed: &[Due]) 
     for (a, d, w, _) in sent {
         tx.execute("DELETE FROM identity_due WHERE to_account = ?1 AND to_device = ?2 AND what = ?3", params![&a[..], &d[..], w])?;
     }
-    // the first one missed stays: `READ` counts from it
+    // the earliest stays: `READ` counts from it, and after a clock was set back that is not the first
     for (a, d, w, since) in missed {
-        tx.execute("INSERT OR IGNORE INTO identity_due (to_account, to_device, what, since_ms) VALUES (?1, ?2, ?3, ?4)", params![&a[..], &d[..], w, *since as i64])?;
+        tx.execute("INSERT INTO identity_due (to_account, to_device, what, since_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO UPDATE SET since_ms = min(since_ms, excluded.since_ms)", params![&a[..], &d[..], w, *since as i64])?;
     }
     Ok(())
 }

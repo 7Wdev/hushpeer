@@ -3749,12 +3749,16 @@ impl Live {
             Some(s) if s.link == link => s,
             _ => crate::forward::ReadSent { link, at_ms: now, ids: BTreeSet::new(), look: true },
         };
-        if s.look {
-            if let Ok(reads) = crate::forward::read_since(self.store.conn(), &own, since) {
-                s.look = false;
+        if self.pace.get(&link).is_some_and(|p| !p.queue.is_empty()) {
+            // what was sealed for this link waits for its turn: neither more of it, nor is any of
+            // it proven to have gone
+            s.at_ms = now;
+        } else if s.look {
+            // the earliest first, in parts, each once the last one has left
+            if let Ok((reads, more)) = crate::forward::read_since(self.store.conn(), &own, since, &s.ids) {
+                s.look = more;
                 for (peer, at, ids) in reads {
-                    let new: Vec<[u8; 8]> = ids.into_iter().filter(|i| !s.ids.contains(i)).collect();
-                    for ids in new.chunks(50) {
+                    for ids in ids.chunks(50) {
                         let c = ContentObject { ctype: ctype::READ, sent_ms: at, parents: Vec::new(), payload: ids_payload(ids) };
                         let Ok(evs) = self.dev.send_own_read(&peer, &c, &dev, now, rng) else {
                             s.look = true;
@@ -10153,6 +10157,85 @@ mod no_session_tests {
             assert!(marks(&mut w, &BD).is_empty());
             w.end();
         }
+    }
+
+    /// Review (op kinds helper): two messages are read while N has no link, the second after the
+    /// clock was set back an hour. Both are told to N, and only then does the mark go.
+    #[test]
+    fn what_is_read_after_the_clock_was_set_back_goes_too() {
+        let mut w = W::new("read-back", 145);
+        from_b(&mut w, &[0x51, 0x52]);
+        w.live().store.conn().execute("UPDATE message SET graph_pos = 1 WHERE message_id = ?1", [&[0x52u8; 8][..]]).unwrap();
+        w.live().read_receipts = false;
+        let kn = w.known_n();
+        w.session_then_step(&kn);
+        n_answers(&mut w);
+        mark_read(&mut w, 0x51);
+        let back = w.eng.now() - 3_600_000;
+        w.eng.plat.clock = std::sync::Arc::new(At(back));
+        mark_read(&mut w, 0x52);
+        assert!(read_ms(&mut w, 0x51) > read_ms(&mut w, 0x52) && read_ms(&mut w, 0x52).is_some(), "control: both are read here");
+        link_to_n(&mut w, 6);
+        let mut ids: Vec<[u8; 8]> = reads_on_links(&mut w).into_iter().flat_map(|r| r.2).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![[0x51; 8], [0x52; 8]]);
+        w.end();
+    }
+
+    /// Two own devices that do not meet for weeks: there is more to tell than goes at once. It goes in
+    /// parts, the earliest first, each once the last one has left this device, and the mark goes after
+    /// the last. While frames wait in the link's queue nothing is proven, however long that takes.
+    #[test]
+    fn a_long_list_of_readings_goes_in_parts() {
+        let mut w = W::new("read-many", 146);
+        let (own, nd) = (w.own, w.nd);
+        from_b(&mut w, &[]);
+        let c = super::conv_of(&B);
+        let id = |k: u64| (k + 1_000).to_be_bytes();
+        w.live()
+            .store
+            .transaction(|tx, _| {
+                for k in 0..1_200u64 {
+                    // written to the store in another order than read
+                    let k = (k * 7) % 1_200;
+                    let body = ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: b"x".to_vec() }.encode().unwrap();
+                    tx.execute(
+                        "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, delivery, graph_pos, read_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, ?6, 1, 0, ?7, ?8)",
+                        params![&c[..], &id(k)[..], &B[..], &BD[..], T0 as i64, body, k as i64, (T0 + k / 10) as i64],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        w.live().read_receipts = false;
+        w.live().id_missed.push((own, nd, ctype::READ, T0));
+        w.commit();
+        let kn = w.known_n();
+        w.session_then_step(&kn);
+        n_answers(&mut w);
+        link_to_n(&mut w, 6);
+        let proven = (hp_wire::consts::LINK_IDLE_TIMEOUT + hp_wire::consts::LINK_KEEPALIVE).as_millis() as u64;
+        let full = |t: u64| super::Pace { tokens: 0.0, at_ms: t, queue: [vec![0u8]].into() };
+        let mut told: Vec<(u64, [u8; 8])> = Vec::new();
+        for want in [500, 500, 200] {
+            let part: Vec<(u64, [u8; 8])> = reads_on_links(&mut w).into_iter().flat_map(|(_, at, ids)| ids.into_iter().map(move |i| (at, i))).collect();
+            assert_eq!(part.len(), want);
+            told.extend(part);
+            // the link is slow: its frames still wait after longer than a dead link would stand
+            let t = w.t;
+            w.live().pace.insert(6, full(t));
+            w.t += 3 * proven;
+            assert!(reads_on_links(&mut w).is_empty() && marks(&mut w, &nd) == vec![ctype::READ], "after {} of them", told.len());
+            w.live().pace.clear();
+        }
+        assert!(told.is_sorted_by_key(|x| x.0), "the earliest first");
+        let mut ids: Vec<[u8; 8]> = told.iter().map(|x| x.1).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..1_200).map(id).collect::<Vec<_>>(), "each once");
+        assert!(reads_on_links(&mut w).is_empty() && marks(&mut w, &nd) == vec![ctype::READ], "not proven yet");
+        w.t += proven;
+        assert!(reads_on_links(&mut w).is_empty() && marks(&mut w, &nd).is_empty());
+        w.end();
     }
 
     /// A commit that fails releases no `Flow` frame, so what they said goes again.
