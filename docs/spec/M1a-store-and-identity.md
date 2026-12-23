@@ -482,7 +482,7 @@ CREATE TABLE totals (id INTEGER PRIMARY KEY CHECK (id = 1), used INTEGER NOT NUL
 
 - `put(bucket, item, policy)` charges `len(bytes) + 64` (fixed per-row overhead) to the bucket and to `totals`, in one transaction.
 - When the bucket's quota or the total cap would be exceeded, the policy decides. `Reject` refuses the item. `EvictLowest` deletes the bucket's items in `(rank, arrival_ms)` order until the new item fits, but only items whose `rank` is lower than the new item's; otherwise it rejects.
-- The total cap defaults to `RELAY_STORE_DEFAULT` (200 MiB) and is a constructor parameter.
+- The total cap defaults to `RELAY_STORE_DEFAULT` (200 MiB) and is a constructor parameter. The node sets a larger one with `set_cap` for the mailbox buckets (M5a §5.4); a cap set below what is stored deletes nothing.
 - Expired items are deleted by `expire(now_ms)`.
 - **Invariant**, checked after every transaction in debug builds and by a property test: `used = Σ charged sizes` per bucket, `totals.used = Σ used`, `used ≤ quota`, `totals.used ≤ cap`.
 - Acceptance "relay-store quota is enforced": 100 000 random puts over 50 buckets never break the invariant. In addition, the file size after `VACUUM` is at most `cap + 1 MiB`.
