@@ -231,9 +231,8 @@ impl Session {
         }
         copy.last_recv_ms = now_ms;
         copy.received_any = true;
-        if copy.status == Status::Initiated {
-            copy.status = Status::Established;
-        }
+        // the peer answered, or uses a retired session again (M1b §3.7 rule 2)
+        copy.status = Status::Established;
         let ack = ack_secret(&mk);
         Ok((copy, dm, ack))
     }

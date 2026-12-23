@@ -325,7 +325,11 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], news: &mu
             if was {
                 return Ok(None);
             }
+            // every session, and a join under way with all it has: nothing is taken from a blocked
+            // account and nothing goes to it
+            tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account[..]])?;
             drop_contact_state(tx, account)?;
+            crate::account::end_join(tx, account)?;
             Ok(Some(Effect::Blocked(*account)))
         }
         None if was && !st.blocks.is_empty() => {
@@ -336,9 +340,10 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], news: &mu
     }
 }
 
-/// The rows `account::block` deletes (its stored manifest stays, as there).
+/// The rows `account::block` deletes but the sessions, which the caller does (its stored manifest
+/// stays, as there).
 fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<()> {
-    for t in ["DELETE FROM session WHERE peer_account_id = ?1", "DELETE FROM prekey WHERE account_id = ?1", "DELETE FROM request WHERE requester_id = ?1"] {
+    for t in ["DELETE FROM prekey WHERE account_id = ?1", "DELETE FROM request WHERE requester_id = ?1"] {
         tx.execute(t, [&account[..]])?;
     }
     for t in ["DELETE FROM address_key_set WHERE account_id = ?1", "DELETE FROM contact WHERE account_id = ?1"] {
@@ -350,6 +355,8 @@ fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> R
     tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account[..]])?;
     // nor forwarded, offered or re-sent to (§4.5, B9)
     crate::account::drop_forwards(tx, account)?;
+    // and the finished join by its invite: only a new one lets it be a contact again (§2.5)
+    crate::account::drop_finished_join(tx, account)?;
     Ok(())
 }
 
@@ -391,6 +398,7 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: 
                 account::release_slot(tx, sealing.sealer, &mut *sealing.rng, slot, crate::aks::tag_epoch(now_ms))?;
                 news.mailboxes_changed = true;
             }
+            crate::account::drop_contact_sessions(tx, account_id)?;
             drop_contact_state(tx, account_id)?;
             // nor is a removed contact served (§5.6); `receive` deletes its bucket after the commit
             news.duties_changed |= mailbox_store::end_duty(tx, account_id)?;
