@@ -488,6 +488,22 @@ pub(crate) fn note_dropped(store: &mut Store, own_added_ms: Option<u64>, peer: &
     })
 }
 
+/// Rule A on a device that leaves the account (M5a §3.4): the ids it would offer day by day are
+/// forwarded at once, since it will not be there to answer. The new device drops what it holds.
+pub(crate) fn forward_now(store: &mut Store, own: &[u8; 32], now: u64) -> Result<(), StoreError> {
+    if store.conn().query_row("SELECT 1 FROM forward_offer LIMIT 1", [], |_| Ok(())).optional()?.is_none() {
+        return Ok(());
+    }
+    store.transaction(|tx, _| {
+        tx.execute(
+            "INSERT OR IGNORE INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) SELECT ?1, ?2, new_device, account_id, message_id, ?3 FROM forward_offer",
+            params![KIND_FORWARD, &own[..], now.saturating_add(ms(BUNDLE_MAX_LIFETIME_MAILBOX)) as i64],
+        )?;
+        tx.execute("DELETE FROM forward_offer", [])?;
+        Ok(())
+    })
+}
+
 /// The contact devices a forward may name besides the current manifests' (`Device::link_devices`).
 pub(crate) fn link_devices(conn: &Connection, now: u64) -> BTreeSet<([u8; 32], [u8; 16])> {
     let Ok(mut st) = conn.prepare("SELECT account_id, device_id FROM link_contact_device WHERE until_ms >= ?1") else { return BTreeSet::new() };

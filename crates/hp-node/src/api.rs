@@ -177,9 +177,11 @@ pub enum Command {
     FetchPreview { url: String },
     ListConversations,
     LoadMessages { conv: ConvId, limit: u32 },
-    /// M5a §3.2: revokes another own device. `auth` unlocks the account slot for this command
-    /// alone (§3.5); a wrong one gives `Error { NotAllowed }` and changes nothing. Revoking this
-    /// device itself ("leave", §3.4) is not built yet (`NotYet`).
+    /// M5a §3.2: revokes an own device. `auth` unlocks the account slot for this command alone
+    /// (§3.5); a wrong one gives `Error { NotAllowed }` and changes nothing. Naming this device
+    /// itself leaves the account (§3.4): `DeviceRevoked` once the manifest is on its way, `Left`
+    /// when a remaining own device has it and the keys here are gone. In between only reading is
+    /// allowed. The account's last device is refused (`NotAllowed`).
     RevokeDevice { device: DeviceId, auth: Secret },
     /// Diagnostics (tests): counts only.
     Stats,
@@ -263,6 +265,10 @@ pub enum Event {
     /// M5a §3.2, §3.3: an own device was revoked. A device whose vault was open to someone can
     /// still sign a newer manifest (`root_exposed_if_unlocked`, always true): the UI says so.
     DeviceRevoked { device: DeviceId, root_exposed_if_unlocked: bool },
+    /// M5a §3.4, §8: this device left its account. Its keys are destroyed and nothing in its
+    /// directory can be read any more; deleting the files is left to the user. Also sent right
+    /// after `Started { has_account: false }` at every later start on that directory.
+    Left,
     /// M4 §6.6: a restored account found its backup; `blocked` accounts are blocked again.
     BackupRestored { blocked: u32 },
     Conversations(Vec<ConversationItem>),

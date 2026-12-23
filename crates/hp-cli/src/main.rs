@@ -143,6 +143,7 @@ fn event(e: &Event) -> Value {
             json!({"ev": "Stats", "outbox": outbox, "built": built, "flow_sent": flow_sent, "commits": commits, "busy_us": busy_us, "own_off_anchor": own_off_anchor, "unreadable_rows": unreadable_rows})
         }
         Event::DeviceRevoked { device, root_exposed_if_unlocked } => json!({"ev": "DeviceRevoked", "device": device.to_string(), "root_exposed_if_unlocked": root_exposed_if_unlocked}),
+        Event::Left => json!({"ev": "Left"}),
         Event::Stopped => json!({"ev": "Stopped"}),
         other => json!({"ev": format!("{other:?}")}),
     }
