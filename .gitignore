@@ -45,3 +45,6 @@ owner-*.log
 
 # Test vectors are inputs, not build output
 !crates/*/tests/vectors/*.bin
+
+# The weights of the word reader are source, compiled into the app (tools/bidi-reader)
+!crates/hushpeer-core/src/bidi_reader.bin
