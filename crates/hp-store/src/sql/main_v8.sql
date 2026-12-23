@@ -128,6 +128,29 @@ CREATE TABLE link_contact_device (   -- a new device: contact devices of the man
   account_id BLOB NOT NULL CHECK (length(account_id) = 32),
   device_id BLOB NOT NULL CHECK (length(device_id) = 16),
   until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id));
+-- A number of an outbox row is never given twice (in place; orch, 7977809607): the engine names a row
+-- by it in memory while its bundle is built, sent and stamped. Without AUTOINCREMENT the next row
+-- took the number of a deleted highest one, and with it the deleted row's late bundle. The table is
+-- as migrations 1 and 2 left it otherwise.
+CREATE TABLE outbox_v8 (
+  out_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+  envelope   BLOB NOT NULL CHECK (length(envelope) = 408),
+  to_account BLOB,
+  to_device  BLOB,
+  created_ms INTEGER NOT NULL,
+  bundle     BLOB CHECK (bundle IS NULL OR length(bundle) = 480),
+  bundle_id  BLOB,
+  ack_secret_sealed BLOB,
+  expiry_ms  INTEGER,
+  conv_id    BLOB,
+  message_id BLOB,
+  kind       INTEGER NOT NULL DEFAULT 0,   -- as in migration 2
+  tag0       BLOB);
+INSERT INTO outbox_v8 (out_id, envelope, to_account, to_device, created_ms, bundle, bundle_id, ack_secret_sealed, expiry_ms, conv_id, message_id, kind, tag0)
+  SELECT out_id, envelope, to_account, to_device, created_ms, bundle, bundle_id, ack_secret_sealed, expiry_ms, conv_id, message_id, kind, tag0 FROM outbox ORDER BY out_id;
+DROP TABLE outbox;
+ALTER TABLE outbox_v8 RENAME TO outbox;
+CREATE INDEX outbox_bundle ON outbox (bundle_id);
 -- Rule B: a routing ack from a device of the conversation's account (a Delivered receipt counts too)
 ALTER TABLE message ADD COLUMN acked INTEGER NOT NULL DEFAULT 0;
 -- B8 (orch, 7804437732): an EDIT whose target this device does not hold is shown in its place, as a

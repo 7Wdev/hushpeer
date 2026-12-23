@@ -619,9 +619,9 @@ pub mod ctype {
     pub const PREKEY: u8 = 0x11;
     pub const ADDRESS_KEY_SET: u8 = 0x12;
     pub const STALE_VERSION: u8 = 0x13;
-    /// M4 §15.15: a link binding, `kind (1) ‖ value (16)`: kind 0 offers this device's link
-    /// (`value = derive_key(ROUTE_LINK_BINDING, link_secret ‖ 0x00)[..16]`), kind 1 answers an
-    /// offer for the same link (`… ‖ 0x01`). A control type, never shown.
+    /// M4 §15.15: a link binding, `kind (1) ‖ value (16)`: kind 0 comes from the end that dialed
+    /// the link (`value = derive_key(ROUTE_LINK_BINDING, link_secret ‖ 0x00)[..16]`), kind 1 from
+    /// the end that accepted it (`… ‖ 0x01`). A control type, never shown.
     pub const LINK_BINDING: u8 = 0x14;
     /// M5a §4.1: one `sync::SyncOp`, to own other devices only. A control type, never shown.
     pub const SYNC: u8 = 0x15;
@@ -746,6 +746,7 @@ pub enum Content {
     Prekey(Vec<u8>),
     AddressKeySet(Vec<u8>),
     StaleVersion(u64),
+    /// `answer`: kind 1, from the end that accepted the link.
     LinkBinding { answer: bool, value: [u8; 16] },
     Typing(bool),
     TextPreview { text: String, url: String, title: String, description: String },

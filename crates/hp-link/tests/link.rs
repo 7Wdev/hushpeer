@@ -45,6 +45,29 @@ async fn next_up(rx: &mut UnboundedReceiver<LinkEvent>) -> u64 {
     }
 }
 
+/// The two ends of a link agree on which of them opened it (M4 §15.15: their roles in a binding).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_end_of_a_link_dialed_it_and_the_other_did_not() {
+    let _g = SERIAL.lock().await;
+    let (a, mut ae) = LinkManager::start(cfg(), Box::new(TestRng::seeded(21)), 0).unwrap();
+    let (b, mut be) = LinkManager::start(cfg(), Box::new(TestRng::seeded(22)), 0).unwrap();
+    a.add_peer(b.local_addrs()[0]);
+    let mut ends = Vec::new();
+    for rx in [&mut ae, &mut be] {
+        while let Some(e) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("timeout waiting for Up") {
+            if let LinkEvent::Up { link_secret, dialed, .. } = e {
+                ends.push((link_secret, dialed));
+                break;
+            }
+        }
+    }
+    assert_eq!(ends.len(), 2);
+    assert_eq!(ends[0].0, ends[1].0, "one link");
+    assert_eq!((ends[0].1, ends[1].1), (true, false), "A dialed, B accepted");
+    a.shutdown();
+    b.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn link_up_frames_in_order_and_one_size() {
     let _g = SERIAL.lock().await;

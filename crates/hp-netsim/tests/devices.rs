@@ -803,11 +803,11 @@ fn a_block_and_the_new_keys_reach_the_other_own_device() {
 }
 
 /// A content object longer than one bundle goes to the own other devices as a pointer to each and
-/// pieces on the own account tag (M5a §4.1). E listens on that tag too, so E's router takes its
-/// own pieces for bundles addressed to E and offers them to nobody: N gets the pointer and never a
-/// piece. A long message E sent, a manifest and 6d's `AksUpdate` all go this way.
+/// its pieces (M5a §4.1). The pieces went on the own account tag. E listens on that tag too, so E's
+/// router took its own pieces for bundles addressed to E and offered them to nobody: N got the
+/// pointer and never a piece. Now they go under N's device tag, like the pointer. A long message E
+/// sent, a manifest and 6d's `AksUpdate` all go this way.
 #[test]
-#[ignore = "known gap: pieces on the own account tag never leave the device that made them (found by S2; proposal on issue #1)"]
 fn a_long_message_reaches_the_other_own_device() {
     let _h = heavy();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -818,15 +818,15 @@ fn a_long_message_reaches_the_other_own_device() {
     let text = "a long message ".repeat(300);
     let t = Instant::now();
     f.e.tx.send(Command::SendText { conv: f.at_e[0], text: text.clone(), reply_to: None, preview: None });
-    // N has the pointer, and waits for the pieces
-    let open = |s: &Store| s.conn().query_row("SELECT COUNT(*) FROM pending_content", [], |r| r.get::<_, i64>(0)).unwrap();
-    let pointer = f.n.until_store(60, |s| (open(s) > 0).then_some(())).map(|_| secs(t.elapsed()));
     let at_b = got(&mut f.cs[0], 60, &text);
-    let whole = f.n.until_store(30, |s| (open(s) == 0).then_some(())).map(|_| secs(t.elapsed()));
-    eprintln!("[lm] a message of {} bytes: at the contact {at_b}; at N the pointer after {pointer:?} s, every piece after {whole:?} s; E: {}", text.len(), sync_state(&f.e));
+    // whole at N: the message's row, with its content (a pointer without its pieces makes none)
+    let len = text.len() as i64;
+    let whole = f.n.until_store(30, |s| (s.conn().query_row("SELECT COUNT(*) FROM message WHERE LENGTH(body) >= ?1", [len], |r| r.get::<_, i64>(0)).unwrap() > 0).then_some(())).map(|_| secs(t.elapsed()));
+    let open: i64 = f.n.peek(|s| s.conn().query_row("SELECT COUNT(*) FROM pending_content", [], |r| r.get(0)).unwrap());
+    eprintln!("[lm] a message of {len} bytes: at the contact {at_b}; whole at N after {whole:?} s, {open} pointer(s) still waiting there; E: {}", sync_state(&f.e));
     assert!(at_b, "the contact has the message");
-    assert!(pointer.is_some(), "inconclusive: N was never seen waiting for the pieces");
-    assert!(whole.is_some(), "N never gets the pieces of E's message");
+    assert!(whole.is_some(), "E's message never reaches N whole ({open} pointer(s) waiting)");
+    assert_eq!(open, 0, "N waits for no more pieces");
     drop((f.r, f.n, f.cs));
 }
 
@@ -847,7 +847,7 @@ fn setting_at(s: &Store, key: &str) -> Option<Vec<u8>> {
 /// return. (An engine refuses to block a contact that is blocked already, so B's half of the old
 /// plan, N blocking it a second time, is left to the property test, as is a contact's nickname.)
 #[test]
-#[ignore = "needs 6d, the op kinds and the two own-device gaps above (after a key rotation; pieces on the own account tag)"]
+#[ignore = "needs 6d, the op kinds and the own-device gap above (after a key rotation)"]
 fn s2_concurrent_changes_on_two_offline_devices_converge_and_a_concurrent_block_wins() {
     const TARGET: f64 = 60.0;
     let _h = heavy();
@@ -1013,20 +1013,36 @@ fn late_stamps_do_not_slow_the_next_contact_request() {
     let request = |s: &Store| -> (i64, i64) { s.conn().query_row("SELECT COUNT(*), COUNT(bundle) FROM outbox WHERE kind = 2 AND out_id > ?1", [last], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
     let queued = b.until_store(120, |s| (request(s).0 > 0).then(|| stamped(s))).expect("B's request to C is queued");
     let t_req = Instant::now();
-    let built = b.until_store(600, |s| (request(s).0 == request(s).1).then(|| stamped(s))).expect("B's request to C is minted");
+    // how many late stamps the store had each time a fragment was still missing. (Not when the last
+    // one is seen: that look comes 50 to 150 ms after it, and by then the late stamps go on as they
+    // should, one in 20 ms on a PC.) Both numbers are read in one transaction
+    let mut looks = Vec::new();
+    b.until_store(600, |s| {
+        s.conn().execute_batch("BEGIN").unwrap();
+        let (all, built) = request(s);
+        let late = stamped(s);
+        s.conn().execute_batch("COMMIT").unwrap();
+        if built < all {
+            looks.push(late);
+        }
+        (built == all).then_some(())
+    })
+    .expect("B's request to C is minted");
+    let built = looks.last().copied().unwrap_or(queued);
     let mint = secs(t_req.elapsed());
     b.conv_named(600, "C");
     c.conv_named(120, "B");
     eprintln!(
-        "[ls] first contact {first:.1} s; second {:.1} s; its request's postage {mint:.1} s; {} pieces sent before, stamped late: {before} when C's link was opened, {queued} when the request was queued, {built} when it was minted",
+        "[ls] first contact {first:.1} s; second {:.1} s; its request's postage {mint:.1} s; {} pieces sent before, stamped late: {before} when C's link was opened, {queued} when the request was queued, {built} at the last of {} looks before it was minted",
         secs(t.elapsed()),
-        sent.len()
+        sent.len(),
+        looks.len()
     );
     drop((r, a, c));
     assert!(queued < sent.len(), "inconclusive: every late stamp was done before the request was queued");
-    // at most two that began before: one minted but not in the store yet when the request was seen
-    // queued, and one begun between the request's own proof and its fragments' (without the wait: 21
-    // and 41 here)
+    assert!(looks.len() > 1, "inconclusive: the request was minted between two looks");
+    // at most two that began before: minted, but not in the store yet when the request was seen
+    // queued (without the wait: 21 and 41 here)
     assert!(built <= queued + 2, "{} late stamps of pieces A already has were minted while the request to C waited for its postage", built - queued);
 }
 

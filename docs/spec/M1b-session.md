@@ -269,7 +269,7 @@ Rules:
 
 1. **Every session has a number, and the greatest one is used.**
    - **The number.** The device that starts a session gives it `max(highest + 1, now in seconds)`, where `highest` is the greatest number of any session it had or has with this peer device, started here or by the peer; 0 for none. It is a `u64`, travels in `F` (§7.1) and never changes. If it would be 2⁶² or more, no session is started and the old one goes on.
-   - **`highest` is stored** per peer device (`session_number`, M5a §7.7). It outlives the sessions, but not the contact: it goes when the contact is removed or blocked, or the device is revoked.
+   - **`highest` is stored** per peer device (`session_number`, M5a §7.7). It outlives the sessions, but not the contact: it goes when the contact is removed or blocked, or the device is revoked. When a removal leaves the session of a join under way (M1a §6.9), that device's number stays too.
    - **In use** is the session with the greatest (`number`, `session_id`) of those that aren't retired; the id, as a byte string, decides only between equal numbers. A device sends in that one alone. What arrives, and in which order, never changes it, so both ends choose the same one as soon as both hold it.
    - **A simultaneous start needs no rule of its own.** Both ends hold both sessions, and both take the greater one. Until both setups have arrived each may send in its own, and either opens.
    - **A number far ahead** (up to 2⁶² − 1) is accepted, and isn't compared with this device's clock. Only a crafted setup has one, and it ends its sender's own chat after a few more sessions.
@@ -762,10 +762,11 @@ Every ratchet envelope has this layout; neither the content length nor the state
    - send each chunk once as a content-chunk envelope (§6.6);
    - each recipient gets a Pointer device message.
 
-   An extra device costs one 408 B envelope (HLD §6.3).
+   The devices of the peer account share one `CK` and its chunks. **Each own other device gets a `CK` and chunks of its own** (orch's ruling, issue #1, 7975901764): its chunks go under its own tag, and a chunk shows its `content_id`, so the same chunk under two tags would show a carrier that they belong together (M5a §4.1).
+
+   An extra device of the peer costs one 408 B envelope (HLD §6.3); an own one also its chunks.
 3. **Order of operations** (fixed for the transcript):
-   - draw `CK` if needed;
-   - chunk envelopes in index order;
+   - if chunks are needed, for each `CK` in the order of the first recipient that reads it: draw `CK`, then its chunk envelopes in index order;
    - then one ratchet message per recipient, recipients ordered by `(account_id, device_id)` ascending.
 4. A receiver of a Pointer collects the chunks, opens each, concatenates, cuts to `content_len`, and checks `content_hash`. A mismatch drops the message.
 
@@ -838,7 +839,7 @@ Overhead is `13 + 8 × parent_count` bytes.
 | `0x11` | Prekey record | 4 619 B | M1a §5.4 |
 | `0x12` | Address key set | 278 B (M1a §8.4) | M1a §8.4 |
 | `0x13` | Stale version | `version u64` | M1a §0.4 (C5): rebuild with `max + 1`. **Sent** (C8) by a device that receives a manifest for an account with a lower version than the one it stores: it answers the sending device with the stored version, at most once per day per sending device. |
-| `0x14` | Link binding | `kind u8 (0 offer, 1 answer) ‖ value 16` | M4 spec §15.15 (added by the M4 latency pass, provisional for orch): a control type, never shown; another kind or length is rejected |
+| `0x14` | Link binding | `kind u8 (0 from the end that dialed the link, 1 from the end that accepted it) ‖ value 16` | M4 spec §15.15 (added by the M4 latency pass, provisional for orch): a control type, never shown; another kind or length is rejected |
 
 - Forwarding is a new Text (or media) message.
 - Typing indicators are never content; they go on live flows only (M3).
@@ -909,7 +910,7 @@ Overhead is `13 + 8 × parent_count` bytes.
   - drop `hint_cur`, `hint_next` and their indexes;
   - add `setup_id BLOB NOT NULL UNIQUE`, `status INTEGER NOT NULL`, `last_recv_ms INTEGER NOT NULL DEFAULT 0`.
 - `outbox`: replace `bundle_id` / `bytes CHECK 480` with:
-  - `out_id INTEGER PRIMARY KEY`;
+  - `out_id INTEGER PRIMARY KEY` (with `AUTOINCREMENT` since main migration 8, M5a §7.7: a number is never given twice);
   - `envelope BLOB NOT NULL CHECK (length(envelope) = 408)`;
   - `to_account BLOB`, `to_device BLOB`;
   - `created_ms INTEGER NOT NULL`.
@@ -1020,7 +1021,7 @@ script <name> seed <u64>
   4. `pq_epoch_<e>` (if `ReceivePieces` produced a key);
   5. `RECV`;
   6. `MSG` (if the device message carried content). *(D2: confirmed; this order holds for every delivery, including held envelopes retried after a setup and the receiver's side of a setup.)*
-- **Pointer** (sender): `ck` comes before the chunk envelopes' `EMIT`s.
+- **Pointer** (sender): each `ck` comes before its own chunk envelopes' `EMIT`s.
 
 ### 13.6 Acceptance (HLD §16 row M1)
 
