@@ -8042,7 +8042,7 @@ mod revoke_step_tests {
         (got.into_iter().filter(|(c, _)| matches!(*c, ctype::MANIFEST | ctype::ADDRESS_KEY_SET | ctype::MAILBOX_ASK)).collect(), to_n)
     }
 
-    /// As `at_b`, with every content object B takes, of any type.
+    /// As `at_b`, with every content object B takes, of any type (and mailbox asks).
     fn at_b_all(rows: &[Row], own: &[u8; 32], n: &[u8; 16], b: &mut Device, tag: &mut u64, rng: &mut TestRng, now: u64) -> (Vec<(u8, Vec<u8>)>, usize) {
         let (mut got, mut to_n) = (Vec::new(), 0);
         for (env, acc, dev) in rows {
@@ -9057,6 +9057,123 @@ mod forward_tests {
         o.cleanup();
     }
 
+    /// B, which holds the manifest, writes to E only: the ack, at `t`. It is still forwarded to N,
+    /// as B may have written it before it applied the manifest.
+    fn ack_at(o: &mut Own, b: &mut Device, t: u64) {
+        let own = o.e.account_id;
+        let nd = o.n.device.device_id;
+        let sent = b.send_content(&own, &text(b, &own, "the ack", t), t, &mut o.rng).unwrap();
+        let got = o.deliver_e(&sent, t);
+        e_hears(o, &got, t);
+        assert_eq!(forward::watches(o.store_e.conn(), &nd).get(&(B, BD)), Some(&Some(t)), "acknowledged");
+        let fwd = drain_e(o, t);
+        assert_eq!(msgs(&o.deliver_n(&fwd, t), &B), msgs(&sent, &own), "N gets it at once");
+    }
+
+    /// Rule A: what B wrote after it got the manifest and before it applied it goes to E only. E
+    /// forwards at once for a minute after the ack.
+    #[test]
+    fn messages_written_before_the_manifest_was_applied_are_forwarded_at_once() {
+        let mut o = linked("fwd-grace", 85);
+        let own = o.e.account_id;
+        let (mut b, _) = start(&mut o, true);
+        let t = T0 + 60_000;
+        ack_at(&mut o, &mut b, t);
+        for (dt, at_once) in [(500, true), (59_999, true), (60_000, false)] {
+            let t = t + dt;
+            let sent = b.send_content(&own, &text(&b, &own, &format!("after {dt}"), t), t, &mut o.rng).unwrap();
+            let got = o.deliver_e(&sent, t);
+            e_hears(&mut o, &got, t);
+            let fwd = drain_e(&mut o, t);
+            let want = if at_once { msgs(&sent, &own) } else { vec![] };
+            assert_eq!(msgs(&o.deliver_n(&fwd, t), &B), want, "{dt} ms after the ack");
+        }
+        let kept: i64 = o.store_e.conn().query_row("SELECT count(*) FROM forward_offer", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1, "the last one waits for the next offer");
+        o.cleanup();
+    }
+
+    /// Rule A: a manifest of many bundles arrives after E's next message. B's answer to that
+    /// message descends from a manifest B does not have, so it is no ack: it is forwarded at once.
+    #[test]
+    fn an_answer_to_a_message_that_overtook_the_manifest_is_no_ack() {
+        let mut o = linked("fwd-overtaken", 80);
+        let own = o.e.account_id;
+        let nd = o.n.device.device_id;
+        let (mut b, mut tag) = start(&mut o, false);
+        let t = T0 + 1_000;
+        let first = o.dev_e.send_content(&B, &text(&o.dev_e, &B, "did you see", t), t, &mut o.rng).unwrap();
+        let first_id = msgs(&first, &B)[0];
+        assert_eq!(msgs(&to_dev(&mut b, &mut tag, &first, t, &mut o.rng), &own), vec![first_id], "B reads it without the manifest");
+        for (i, w) in ["see what", "hello?"].iter().enumerate() {
+            let t = t + 1 + i as u64;
+            let sent = b.send_content(&own, &text(&b, &own, w, t), t, &mut o.rng).unwrap();
+            assert_eq!(devices(&sent), vec![(own, o.e.device.device_id)], "B knows only E");
+            let id = msgs(&sent, &own)[0];
+            let got = o.deliver_e(&sent, t);
+            e_hears(&mut o, &got, t);
+            assert_eq!(forward::watches(o.store_e.conn(), &nd).get(&(B, BD)), Some(&None), "B has not got the manifest");
+            let fwd = drain_e(&mut o, t);
+            assert_eq!(msgs(&o.deliver_n(&fwd, t), &B), vec![id]);
+        }
+        o.cleanup();
+    }
+
+    /// Rule A: once B read something N wrote, B knows N: its next message is the ack, also when E's
+    /// next message overtook the manifest, which B's messages then never name.
+    #[test]
+    fn an_answer_to_the_new_device_is_the_ack() {
+        let mut o = linked("fwd-knows-n", 81);
+        let own = o.e.account_id;
+        let nd = o.n.device.device_id;
+        let (mut b, mut tag) = start(&mut o, false);
+        // N writes to B (a session of its own), and E holds N's message as its copy
+        b.known.push(known_of(&o.dev_n));
+        let t = T0 + 1_000;
+        let setup = o.dev_n.setup(&known_of(&b), None, t, &mut o.rng).unwrap();
+        to_dev(&mut b, &mut tag, &setup, t, &mut o.rng);
+        let sent = o.dev_n.send_content(&B, &text(&o.dev_n, &B, "from my phone", t), t, &mut o.rng).unwrap();
+        let nid = msgs(&sent, &B)[0];
+        assert_eq!(msgs(&to_dev(&mut b, &mut tag, &sent, t, &mut o.rng), &own), vec![nid]);
+        o.deliver_e(&sent, t);
+        assert!(o.dev_e.graphs[&B].nodes.contains_key(&nid), "E has N's message");
+        let back = b.send_content(&own, &text(&b, &own, "new phone?", t + 1), t + 1, &mut o.rng).unwrap();
+        let got = o.deliver_e(&back, t + 1);
+        e_hears(&mut o, &got, t + 1);
+        assert_eq!(forward::watches(o.store_e.conn(), &nd).get(&(B, BD)), Some(&Some(t + 1)));
+        o.cleanup();
+    }
+
+    /// Rule A: the routing ack of a manifest that went in one bundle is its ack. When it went as
+    /// pieces and a pointer, the pointer's ack is none.
+    #[test]
+    fn the_routing_ack_of_a_pointer_does_not_acknowledge_the_pieces() {
+        for (k, pieces) in [0u8, 3].into_iter().enumerate() {
+            let mut o = linked(&format!("fwd-pieces-{k}"), 79);
+            let nd = o.n.device.device_id;
+            start(&mut o, false);
+            let mid = [0x4D; 8];
+            forward::manifest_sent(&mut o.store_e, &B, &mid).unwrap();
+            let t = T0 + 1_000;
+            let far = (t + 7 * DAY) as i64;
+            o.store_e
+                .transaction(|tx, _| {
+                    for i in 0..=pieces {
+                        // the last one is the device's own row, a piece has no device
+                        let dev = (i == pieces).then(|| BD.to_vec());
+                        tx.execute(
+                            "INSERT INTO outbox (envelope, to_account, to_device, created_ms, conv_id, message_id, bundle_id, expiry_ms) VALUES (zeroblob(408), ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![&B[..], dev, t as i64, &conv_of(&B)[..], &mid[..], vec![i; 16], far],
+                        )?;
+                    }
+                    forward::purged(tx, &[pieces; 16], t)
+                })
+                .unwrap();
+            assert_eq!(forward::watches(o.store_e.conn(), &nd)[&(B, BD)], (pieces == 0).then_some(t), "{pieces} pieces");
+            o.cleanup();
+        }
+    }
+
     /// Required test (rule A): after B acknowledged the manifest (its message descends from it), a
     /// message that reaches only E is offered to N (`HAVE_IDS`, once a day), N asks for it
     /// (`GAP_REQUEST`) and gets it once.
@@ -9066,14 +9183,14 @@ mod forward_tests {
         let own = o.e.account_id;
         let nd = o.n.device.device_id;
         let (mut b, _) = start(&mut o, true);
+        ack_at(&mut o, &mut b, T0);
         let t = T0 + 60_000;
         // B holds the manifest but its copy to N is lost: here B writes to E only
         let sent = b.send_content(&own, &text(&b, &own, "seen it", t), t, &mut o.rng).unwrap();
         let id = msgs(&sent, &own)[0];
         let got = o.deliver_e(&sent, t);
         e_hears(&mut o, &got, t);
-        assert_eq!(forward::watches(o.store_e.conn(), &nd).get(&(B, BD)), Some(&Some(t)), "acknowledged by descent");
-        assert!(drain_e(&mut o, t).is_empty(), "after the ack nothing is forwarded at once");
+        assert!(drain_e(&mut o, t).is_empty(), "a minute after the ack nothing is forwarded at once");
         let with = |d: &[u8; 16]| *d == nd;
         let due = forward::due_offers(o.store_e.conn(), t, &with).unwrap();
         assert_eq!(due, vec![(nd, B, vec![id])]);
@@ -9323,6 +9440,7 @@ mod forward_tests {
         let mut o = linked("si-f2", 92);
         let (own, nd) = (o.e.account_id, o.n.device.device_id);
         let (mut b, _) = start(&mut o, true);
+        ack_at(&mut o, &mut b, T0);
         let t = T0 + 60_000;
         let sent = b.send_content(&own, &text(&b, &own, "only E gets this", t), t, &mut o.rng).unwrap();
         let id = msgs(&sent, &own)[0];
