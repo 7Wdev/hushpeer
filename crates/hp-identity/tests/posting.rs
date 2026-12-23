@@ -581,3 +581,34 @@ fn a_blocked_owners_backup_is_not_kept() {
     assert!(!keeps_backup(&mut e.node.store, 52, T0 + 4), "by a version 1 copy");
     assert!(keeps_backup(&mut e.node.store, 60, T0 + 4) && keeps_backup(&mut n.node.store, 60, T0 + 4) && keeps_backup(&mut n.node.store, 51, T0 + 4), "the others' stay");
 }
+
+/// The backup of a blocked account cannot be deleted at that moment: the block counts all the same,
+/// with all that follows from it, and the deletion is owed. The upkeep makes up for it, also after a
+/// stop between the two, and touches nobody else's.
+#[test]
+fn a_block_counts_though_the_backup_cannot_be_deleted_yet() {
+    let (mut e, mut n, _c) = posted_pair("po-owed", 1_600);
+    for d in [&mut e, &mut n] {
+        for owner in [50, 51, 60] {
+            keep_backup(&mut d.node.store, owner, T0);
+        }
+        d.node.store.relay().fail_drops_for_test(true).unwrap();
+    }
+    syncstore::block_with_op(&mut e.node.store, Some(&e.hk), &e.node.account, &[50; 32], 1, T0 + 1).unwrap();
+    account::block(&mut e.node.store, &[51; 32], 1, T0 + 1).unwrap();
+    let ops = e.leave(&n.id());
+    assert_eq!(ops.len(), 1);
+    let own = n.own();
+    let got = syncstore::receive(&mut n.node.store, &n.hk, &own, &mut RepairMemory::default(), e.id(), &ops[0].encode().unwrap(), None, T0 + 2).unwrap();
+    assert_eq!(got.effects, vec![syncstore::Effect::Blocked([50; 32])], "the app is told");
+    assert!(e.blocks().contains(&50) && e.blocks().contains(&51) && n.blocks().contains(&50));
+    assert!(keeps_backup(&mut e.node.store, 50, T0 + 2) && keeps_backup(&mut n.node.store, 50, T0 + 2), "control: still there");
+    assert!(account::drop_blocked_backups(&mut e.node.store).is_err(), "it still fails: owed");
+    for (d, owed) in [(&mut e, 2), (&mut n, 1)] {
+        let s = &mut d.node.store;
+        s.relay().fail_drops_for_test(false).unwrap();
+        assert_eq!(account::drop_blocked_backups(s).unwrap(), owed);
+        assert_eq!((keeps_backup(s, 50, T0 + 3), keeps_backup(s, 51, T0 + 3), keeps_backup(s, 60, T0 + 3)), (false, owed == 1, true));
+        assert_eq!(account::drop_blocked_backups(s).unwrap(), 0);
+    }
+}

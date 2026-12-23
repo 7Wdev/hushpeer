@@ -377,6 +377,8 @@ struct Live {
     /// address key sets are listened to per epoch), and the last rotation check.
     extra_epoch: u64,
     rotation_checked_ms: u64,
+    /// When the backups of blocked accounts were last looked for (M5a §5.6); 0: not since the start.
+    blocked_backups_ms: u64,
     /// The own prekey and address key set whose notice to contacts is in `out` (reviewer, upkeep
     /// B4): the commit that writes those rows clears their `rotation_unsent` marks, and until then
     /// they are not queued a second time.
@@ -1005,6 +1007,7 @@ impl Engine {
             own_off_anchor: 0,
             extra_epoch: u64::MAX,
             rotation_checked_ms: 0,
+            blocked_backups_ms: 0,
             queued_spk: None,
             queued_aks: None,
             queued_manifest: None,
@@ -4454,6 +4457,14 @@ impl Live {
     /// other devices (step 6a). Returns whether invites
     /// changed (their tags and cached bundles are refreshed) and whether contacts were dropped.
     fn upkeep(&mut self, now: u64, rng: &mut dyn CryptoRng) -> (bool, bool) {
+        // M5a §5.6: a backup still kept for a blocked account, once a day; one that fails, with the
+        // next upkeep
+        if self.blocked_backups_ms == 0 || hp_identity::due::due(self.blocked_backups_ms, 86_400_000, now) {
+            match account::drop_blocked_backups(&mut self.store) {
+                Ok(_) => self.blocked_backups_ms = now,
+                Err(e) => trace(format_args!("upkeep: the backups of blocked accounts: {e:?}")),
+            }
+        }
         let u = run_upkeep(&mut self.store, &self.account, &mut self.dev, now, rng);
         if let (Some((rec, to)), Some(id)) = (&u.prekey, u.prekey_id)
             && self.queued_spk != Some(id)
@@ -8388,6 +8399,39 @@ mod mailbox_seam_tests {
         assert_eq!(live.out.len(), out, "nothing queued");
         drop(eng);
         drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stop between a block's commit and the deletion of the backup kept for that account (two
+    /// databases): the first upkeep after the start deletes it, and from then on one a day. If the
+    /// deletion fails, the next upkeep tries again.
+    #[test]
+    fn a_blocked_owners_backup_goes_with_the_upkeep() {
+        let (mut eng, rt, dir) = engine("mbox-owed");
+        let _g = rt.enter();
+        let day = 86_400_000;
+        let live = eng.live.as_mut().unwrap();
+        let block = |live: &mut super::Live, n: u8, t: u64| {
+            let week = hp_identity::backup::week_of(t);
+            assert!(live.store.relay().store_set(&[n; 32], 1 << 20, week, t, &[1; 16], &[([n; 8], vec![n; 50])], t, t + 90 * day).unwrap().0);
+            // the block's commit, and then the app is gone
+            live.store.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 1, 1)", [&[n; 32][..]]).unwrap();
+        };
+        let kept = |live: &mut super::Live, n: u8, t: u64| live.store.relay().held_set(&[n; 32], t).unwrap().is_some();
+        let mut rng = TestRng::seeded(95);
+        block(live, 0x51, T0);
+        live.store.relay().fail_drops_for_test(true).unwrap();
+        live.upkeep(T0, &mut rng);
+        assert!(kept(live, 0x51, T0), "control: it failed");
+        live.store.relay().fail_drops_for_test(false).unwrap();
+        live.upkeep(T0 + 60_000, &mut rng);
+        assert!(!kept(live, 0x51, T0 + 60_000), "tried again a minute later");
+        block(live, 0x52, T0 + 120_000);
+        live.upkeep(T0 + day, &mut rng);
+        assert!(kept(live, 0x52, T0 + day), "once a day");
+        live.upkeep(T0 + day + 60_000, &mut rng);
+        assert!(!kept(live, 0x52, T0 + day + 60_000));
+        drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

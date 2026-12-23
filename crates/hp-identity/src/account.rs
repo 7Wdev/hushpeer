@@ -1574,17 +1574,31 @@ pub(crate) fn drop_forwards(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Resu
 }
 
 /// This device keeps no backup for a blocked account (M5a §5.6, §6.1): the caller of each block
-/// deletes it right after the commit that writes the block (the relay store is another database;
-/// after a stop in between the pieces go when their hold ends).
-pub(crate) fn drop_backup_of(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
-    store.relay().drop_bucket(hp_store::BucketKind::Recovery, account_id)?;
-    Ok(())
+/// calls this right after the commit that writes the block. The relay store is another database. If
+/// it fails here, the block counts all the same, and the deletion is owed: [`drop_blocked_backups`]
+/// makes up for it, as after a stop between the two.
+pub(crate) fn drop_backup_of(store: &mut Store, account_id: &[u8; 32]) {
+    let _ = store.relay().drop_bucket(hp_store::BucketKind::Recovery, account_id);
+}
+
+/// Deletes every backup that is still kept for a blocked account. For the first upkeep after a start,
+/// and once a day. Returns how many went.
+pub fn drop_blocked_backups(store: &mut Store) -> Result<usize> {
+    let mut n = 0;
+    for owner in store.relay().owners(hp_store::BucketKind::Recovery)? {
+        let owner: [u8; 32] = arr(&owner, "recovery bucket's owner")?;
+        if is_blocked(store, &owner)? {
+            store.relay().drop_bucket(hp_store::BucketKind::Recovery, &owner)?;
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 /// Blocks an account (M1a §8.5).
 pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
     txn(store, |tx, _| block_rows(tx, account_id, source, now_ms))?;
-    drop_backup_of(store, account_id)?;
+    drop_backup_of(store, account_id);
     store.note_key_deletion();
     Ok(())
 }

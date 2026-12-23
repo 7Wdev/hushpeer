@@ -648,7 +648,7 @@ A **stranger** that carries a bundle sees 5 tags it cannot tell apart (HLD §8.4
 
 - Per owner: 100 MB, and postage at the normal minimum for anything not from an authenticated contact session. Filling one owner's 100 MB with 22-bit postage costs about 200 000 bundles of minting (about 17 h of a phone's CPU).
 - Per device: the total cap; new owners are refused past it (`full`), existing owners keep their quota.
-- A blocked account's `MailboxAsk` is ignored, and blocking an owner releases its duty and deletes its bucket (M1a §8.5 is extended). The backup kept for it (its `Recovery` bucket, §6.1) goes too, right after the commit of the block, by whatever way the block comes: here, by an own device's op, or by a blob or a version 1 copy found in a restore.
+- A blocked account's `MailboxAsk` is ignored, and blocking an owner releases its duty and deletes its bucket (M1a §8.5 is extended). The backup kept for it (its `Recovery` bucket, §6.1) goes too, right after the commit of the block, by whatever way the block comes: here, by an own device's op, or by a blob or a version 1 copy found in a restore. The two stores are separate databases: if the deletion fails, or the app stops before it, the block counts all the same, and the first upkeep after a start, then one a day, deletes what is still kept for a blocked account.
 - Per-neighbour token buckets (ALGORITHMS §6) apply to mailbox traffic as to any other.
 
 ---

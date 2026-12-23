@@ -566,7 +566,7 @@ pub fn restore_blocklist(store: &mut Store, b: &Backup, now_ms: u64) -> Result<u
         Ok::<_, IdentityError>(added)
     })?;
     for a in &b.blocked {
-        crate::account::drop_backup_of(store, a)?;
+        crate::account::drop_backup_of(store, a);
     }
     Ok(added)
 }

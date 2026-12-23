@@ -694,7 +694,7 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
         Ok(())
     })?;
     for (a, ..) in &block {
-        account::drop_backup_of(store, a)?;
+        account::drop_backup_of(store, a);
     }
     store.note_key_deletion();
     store.checkpoint(now_ms)?;
@@ -849,7 +849,7 @@ pub fn add_v1_blocks(store: &mut Store, account: &Account, blocks: &[Id], week: 
         Ok(())
     })?;
     for a in &add {
-        account::drop_backup_of(store, a)?;
+        account::drop_backup_of(store, a);
     }
     store.note_key_deletion();
     Ok(add)

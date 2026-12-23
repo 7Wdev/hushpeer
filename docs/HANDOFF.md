@@ -778,7 +778,7 @@ The mobile renderer passes the surface configuration required by the locked vers
 
   **C, the mailbox's storage: built** (2026-12-23; orch, 7969634348 and 7969974518; spec §6.4, §5.6, §7.7). `store_set`, `retag_set` and `held_set` in `hp-store`'s relay store, in place of `store_piece` and `retag_pieces`, which let an unfinished post, or two at once, leave a set that does not open. A mailbox holds one whole post for each owner. Relay migration 2 in place: recreate any development store. **A block ends the keeping of that account's backup,** in the six places that block (`account::drop_backup_of`). `drop_bucket` is the function of 6d's branch, word for word.
   - Two rules beyond orch's list: a post whose `post_ms` lies after its week is refused, and a held set more than a week ahead gives way to any (it was stored under a clock that ran fast, and would keep every post out).
-  - A stop between a block's commit and the deletion (two databases) leaves the pieces until their hold ends, at most `RECOVERY_BACKUP_HOLD`.
+  - The deletion is another database's: if it fails, or the app stops before it, the block counts all the same, and the upkeep deletes what is still kept (`account::drop_blocked_backups`: the first one after a start, then once a day; orch).
   - Run on Windows in release: `hp-store`, `hp-identity` and `hp-node`, 577 passed, 0 failed, 9 ignored; clippy clean on the 17 crates. Each of 23 rules was taken out once and a test failed.
 
   **The transport is a Cloud helper's** (`claude/m5a-6e-seam`): pieces as `Flow` frames on a live bound link, the mailbox's answer `MailboxBackupHeld`, and the posts put together in memory. It uses a stand-in for C (`PieceSets`), which this replaces.

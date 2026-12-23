@@ -345,6 +345,13 @@ impl RelayStore {
             .optional()?)
     }
 
+    /// The owners of the buckets of `kind`.
+    pub fn owners(&self, kind: BucketKind) -> Result<Vec<Vec<u8>>> {
+        let mut st = self.conn.prepare("SELECT owner FROM bucket WHERE kind = ?1 ORDER BY bucket_id")?;
+        let rows = st.query_map([kind as i64], |r| r.get(0))?.collect::<core::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
     /// Every item of the buckets of `kind`, oldest first (restore).
     pub fn items(&self, kind: BucketKind) -> Result<Vec<RelayItem>> {
         let mut st = self.conn.prepare(
@@ -422,6 +429,13 @@ impl RelayStore {
         if used != sum || used > cap {
             return Err(StoreError::Quota("total accounting"));
         }
+        Ok(())
+    }
+
+    /// Tests only: every deletion of a bucket fails, or works again.
+    #[doc(hidden)]
+    pub fn fail_drops_for_test(&mut self, fail: bool) -> Result<()> {
+        self.conn.execute_batch(if fail { "CREATE TEMP TRIGGER no_drop BEFORE DELETE ON main.bucket BEGIN SELECT RAISE(ABORT, 'injected'); END" } else { "DROP TRIGGER no_drop" })?;
         Ok(())
     }
 
