@@ -572,6 +572,20 @@ fn direct_links_for(bound: &BTreeMap<u64, DevKey>, lost_bound: &HashMap<u64, (De
     links
 }
 
+/// M4 §15.16 (the stall fix): the links a bundle still waiting for its postage goes on without it,
+/// once each of `devs` has a bound link: the one device of its row, or, for a content chunk, every
+/// listed device of the account (the rule of [`direct_links_for`], asked again before the minting;
+/// issue #1, 7972878992, cause B, and orch's ruling 7972913017). None while one has no bound link.
+fn links_to_all(bound: &BTreeMap<DevKey, u64>, devs: &[DevKey]) -> Vec<u64> {
+    let mut links: Vec<u64> = devs.iter().map_while(|d| bound.get(d).copied()).collect();
+    if links.len() != devs.len() {
+        return Vec::new();
+    }
+    links.sort_unstable();
+    links.dedup();
+    links
+}
+
 /// M4 §15.15: whether an own bundle sent without postage on `links` at `at` is stamped now: when
 /// `STAMP_LATER_MS` has passed, or when one of its links went down and its wait for a replacement
 /// (`REBIND_MS`) is over (that link's device then needs the stamped copy).
@@ -2607,10 +2621,15 @@ impl Engine {
                 live.building_direct.insert(row, direct.clone());
             }
             let direct: Vec<u64> = direct.into_iter().map(|(l, _)| l).collect();
-            // the device a row to one device may still go without postage to (the stall fix)
-            let key = acc.zip(to_dev);
+            // the devices that each need a bound link for the row to still go without postage (the
+            // stall fix): the row's own, or for a chunk every listed one of the account
+            let keys: Vec<DevKey> = match (acc, to_dev) {
+                (Some(a), Some(d)) => vec![(a, d)],
+                (Some(a), None) => live.dev.known.iter().filter(|k| k.account == a && k.device_id != me).map(|k| (a, k.device_id)).collect(),
+                (None, _) => Vec::new(),
+            };
             live.building.insert(row);
-            jobs.push((row, env, tag0, ack, expiry, direct, key));
+            jobs.push((row, env, tag0, ack, expiry, direct, keys));
         }
         if jobs.is_empty() {
             return;
@@ -2648,18 +2667,19 @@ impl Engine {
             // fragments are one such burst. Each nonce is still `postage_mint`'s, checked with the
             // `blake3` crate; nothing is minted before the outbox row exists; the burst's helper
             // stream ends when the burst is dropped at the end of this task.
-            let mut jobs: Vec<_> = jobs.into_iter().map(|(row, env, tag0, ack, expiry, direct, key)| (row, outbound::unstamped(&env, tag0, ack.as_ref(), expiry, &mut rng), direct, key)).collect();
-            let bound_now = |key: &Option<DevKey>| key.and_then(|k| share.lock().ok().and_then(|m| m.get(&k).copied()));
+            let mut jobs: Vec<_> = jobs.into_iter().map(|(row, env, tag0, ack, expiry, direct, keys)| (row, outbound::unstamped(&env, tag0, ack.as_ref(), expiry, &mut rng), direct, keys)).collect();
+            let bound_now = |keys: &[DevKey]| share.lock().map(|m| links_to_all(&m, keys)).unwrap_or_default();
             let mut burst = hp_crypto::PostageBurst::new(POSTAGE_BITS_MSG, threads).ok();
             for k in 0..jobs.len() {
-                let (row, b, mut direct, key) = (jobs[k].0, jobs[k].1.take(), std::mem::take(&mut jobs[k].2), jobs[k].3);
+                let (row, b, mut direct) = (jobs[k].0, jobs[k].1.take(), std::mem::take(&mut jobs[k].2));
                 // M4 §15.16 (the stall fix): a contact device that got a bound link while this job
-                // minted the bundles before this one gets this one without postage, on that link
-                if direct.is_empty()
-                    && let Some(l) = bound_now(&key)
-                {
-                    trace(format_args!("a bundle to be minted goes without postage: its contact has a bound link now"));
-                    direct.push(l);
+                // minted the bundles before this one gets this one without postage, on that link;
+                // a chunk goes so once every listed device of the account has a bound link
+                if direct.is_empty() {
+                    direct = bound_now(&jobs[k].3);
+                    if !direct.is_empty() {
+                        trace(format_args!("a bundle to be minted goes without postage: its contact has a bound link now"));
+                    }
                 }
                 let t = std::time::Instant::now();
                 let out: Vec<(i64, Bundle, Vec<u64>)> = b
@@ -2668,7 +2688,7 @@ impl Engine {
                             (true, Some(burst)) => {
                                 // the next bundle to be stamped, as far as known now (one that
                                 // goes without postage after all only costs the helper's start)
-                                let next = jobs[k + 1..].iter().find(|j| j.1.is_some() && j.2.is_empty() && bound_now(&j.3).is_none()).and_then(|j| j.1.as_ref()).map(|b| *b.bundle_id());
+                                let next = jobs[k + 1..].iter().find(|j| j.1.is_some() && j.2.is_empty() && bound_now(&j.3).is_empty()).and_then(|j| j.1.as_ref()).map(|b| *b.bundle_id());
                                 burst.mint(b.bundle_id(), next.as_ref())
                             }
                             (true, None) => hp_crypto::postage_mint_parallel(b.bundle_id(), POSTAGE_BITS_MSG, threads).ok()?,
@@ -4736,7 +4756,7 @@ mod binding_tests {
 
 #[cfg(test)]
 mod direct_link_tests {
-    use super::{direct_link_for, direct_link_now, direct_links_for, direct_row_due, DevKey, REBIND_MS, STAMP_LATER_MS};
+    use super::{direct_link_for, direct_link_now, direct_links_for, direct_row_due, links_to_all, DevKey, REBIND_MS, STAMP_LATER_MS};
     use std::collections::{BTreeMap, HashMap};
 
     const E: [u8; 16] = [0xE; 16];
@@ -4831,6 +4851,25 @@ mod direct_link_tests {
         lost.insert(8, ((a, N), 1_000));
         assert_eq!(direct_links_for(&bound, &lost, &a, None, &[E, N], 1_500), vec![7, 8]);
         assert_eq!(direct_links_for(&bound, &lost, &a, None, &[E, N], 1_000 + REBIND_MS), Vec::<u64>::new());
+    }
+
+    /// M4 §15.16: a bundle that waits for its postage goes without it once its device has a bound
+    /// link; a chunk once every listed device has one. Before, only the rows to one device did, so
+    /// an identity queued just before its link was bound was minted chunk by chunk.
+    #[test]
+    fn a_waiting_chunk_goes_without_postage_once_every_listed_device_has_a_bound_link() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let mut bound: BTreeMap<DevKey, u64> = BTreeMap::new();
+        bound.insert((b, N), 3);
+        assert_eq!(links_to_all(&bound, &[(a, E)]), Vec::<u64>::new());
+        assert_eq!(links_to_all(&bound, &[(a, E), (a, N)]), Vec::<u64>::new());
+        bound.insert((a, E), 9);
+        assert_eq!(links_to_all(&bound, &[(a, E)]), vec![9]);
+        assert_eq!(links_to_all(&bound, &[(a, E), (a, N)]), Vec::<u64>::new(), "N has none yet: minted, in either order");
+        assert_eq!(links_to_all(&bound, &[(a, N), (a, E)]), Vec::<u64>::new());
+        bound.insert((a, N), 8);
+        assert_eq!(links_to_all(&bound, &[(a, E), (a, N)]), vec![8, 9]);
+        assert_eq!(links_to_all(&bound, &[]), Vec::<u64>::new(), "no listed device: minted");
     }
 
     /// Orch's ruling 3 (7808337845; 7808489675): an own device's rows on a live link bound to

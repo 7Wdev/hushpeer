@@ -1030,18 +1030,18 @@ fn late_stamps_do_not_slow_the_next_contact_request() {
     assert!(built <= queued + 2, "{} late stamps of pieces A already has were minted while the request to C waited for its postage", built - queued);
 }
 
-/// Why a contact can take minutes on a slow or busy device. M4 §15.16, the stall fix: a bundle that
-/// waits for its postage goes without it as soon as its contact has a bound link. Since links are
-/// bound per device (`6137974`), that covers only the rows to one device, not the pieces to the
-/// account tag, and nearly all of an identity is pieces. So when B's identity is queued before the
-/// link is bound, B mints every piece, one after the other, although the link is bound meanwhile.
+/// Why a contact could take minutes on a slow or busy device. M4 §15.16, the stall fix: a bundle
+/// that waits for its postage goes without it as soon as its contact has a bound link. When links
+/// came to be bound per device (`6137974`), that covered only the rows to one device, not the pieces
+/// to the account tag, and nearly all of an identity is pieces. So when B's identity was queued
+/// before the link was bound, B minted every piece, one after the other, although the link was bound
+/// meanwhile. Now a piece goes without postage once every listed device of A has a bound link.
 ///
 /// That happens when the request reached A through a relay: A then offers to bind the relay's link,
 /// which B doesn't know, and the direct link is bound only by a second offer and its answer. Here
 /// A and B can't reach each other until A has the request. B is the old low-end phone of
 /// `latency_table.py` (`old-b`).
 #[test]
-#[ignore = "known gap: the pieces of an identity are minted although the link was bound meanwhile (M4 §15.16; proposal on issue #1)"]
 fn an_identitys_pieces_go_without_postage_once_the_link_is_bound() {
     let _h = heavy();
     let rt = tokio::runtime::Runtime::new().unwrap();
