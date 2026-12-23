@@ -799,7 +799,11 @@ impl Router {
                 }
                 taken
             } else {
-                owners.iter().fold(false, |any, o| (!self.stores.in_mailbox(&id, o) && self.stores.join_mailbox(&id, o, &q, &mut ev)) || any)
+                let mut joined = false;
+                for o in &owners {
+                    joined |= !self.stores.in_mailbox(&id, o) && self.stores.join_mailbox(&id, o, &q, &mut ev);
+                }
+                joined
             };
             if taken && self.p.m3_f {
                 self.arrived.push((eligible, id));
