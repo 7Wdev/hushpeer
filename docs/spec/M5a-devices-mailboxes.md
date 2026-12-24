@@ -89,7 +89,7 @@ N's user enters the code (`Command::JoinWithCode`, §8). N dials the hints in or
 - **Which address is E's** (the stand-in, 7950716312; orch, 2026-12-22; node-local, RFC 8305's connection attempt delay). A PC can list a VPN's or a virtual adapter's address first, and an address on the LAN can belong to another device that runs the app.
   - N says `Hello` on the first link that comes up. Links to other hints that come up meanwhile wait and get nothing; they are closed once E's `Offer` has opened the code's commitment. E sees one `Hello`, so two addresses of E never look like a code known twice.
   - If a link gives no `Offer` within half of `LINK_OFFER_TIMEOUT` (10 s) and there is another address to try, or if the other end closes it, N closes it and goes on with the next one, with a fresh key and nonce. If none is left, the link ends as before: `CodeExpired` when a device answered the link and not the code, `Unreachable` when none did.
-  - N knows E's node from the `Offer` on. **A resume (§2.7) goes to that node only**, on whichever side opened the link: with discovery on, E may find N first. The hints are dialed again 250 ms apart, a round every 10 s.
+  - N knows E's node from the `Offer` on. **A resume (§2.7) goes to that node only**, or to the one E has after a restart (§2.7), on whichever side opened the link: with discovery on, E may find N first. The hints are dialed again 250 ms apart, a round every 10 s.
 - **N announces nothing before its account is open.** Its link manager runs without mDNS until then; discovery starts when the store is in place (§2.5 step 6), without a restart.
 - **The LAN identity is held while a link is under way** (V13; the owners, 2026-12-22). The code names E's current endpoint, and the session runs on a link that a rotation (`NODE_KEY_ROTATION`, 15 min on the LAN; M3 §2.6) closes after its 5 s overlap. So neither changes until the link is over:
   - **E** holds from `LinkDevice` until the code has expired, the session has failed or was cancelled, or, after the commit point, the final `HistoryAck` came, N was removed, or the resume window (`HISTORY_RESUME`) ended.
@@ -192,6 +192,7 @@ After both confirmations:
 | Crash of E between `Stored` and publishing | On restart E finds the stored manifest unpublished (`manifest_publish_pending`, §7.7) and publishes it. |
 | Crash of N between the rename and its session set-ups (§2.5 step 6) | On restart N finds `link_setup_pending` (§7.7), which was written with its account, and sets up a session with every own and contact device it has none with. The commit that writes the set-ups clears the mark. |
 | The commit of N's session set-ups fails (a storage error, no restart) | The set-ups' outbox rows are kept in memory and go in the next commit, together with their sessions, so a session is never stored without its set-up (the next start would skip it). `link_setup_pending` stays until that commit. A device forgotten meanwhile gets none. |
+| Either device, or both, stops during the history copy (a crash, or the system ends the app) | The copy goes on at the next start, if `HISTORY_RESUME` has not passed since its last commit (§2.7, "After a restart"). If it has, or the other device no longer has its half, N stays linked and marks its history as not whole: `HistoryCopied { complete: false }` at that start and at every later one. N before its rename is not covered: its directory goes, as when `Stored` is lost. |
 | E cannot take the history snapshot after the commit point | E sends `HistoryEnd(0)`: N is confirmed and linked, with no history. E's user is told that the copy is not complete. |
 | E's own manifest changes between `DeviceOffer` and `Stored` (the user removes a device, or another own device's newer manifest arrives) | At the commit point E finds that the stored manifest is not the one the new one was built on. It stores and publishes nothing and aborts (`Internal`): the change stands, and the user links again with a new code. |
 
@@ -212,7 +213,8 @@ When `copy_history` is on, after the commit point E sends `HistoryRecord`s (seal
 - **Any order works on N.** Each `Message` and `Reaction` carries its own `graph_pos`, and each `ParentEdge` names its parent. A parent edge whose parent has not arrived yet is kept as pending, as for a message delivered out of order (M1b), and is resolved when the parent arrives.
 - **Acknowledgements.** N stores records as they come, in transactions, and acknowledges each transaction (`HistoryAck { upto }`, sealed). `upto` counts records in the order E sent them, seeks included. E keeps that order, so a resume (below) is unchanged.
   - **When N commits and acknowledges** (orch, from the Stand-in's deadlock find, 2026-12-16): at `HISTORY_TXN_RECORDS` records, or at `HISTORY_AHEAD_MAX / 2` (2 MiB) of record encodings past the last ack, whichever comes first. Without the second rule, 500 large records fill E's window before N's transaction is full, both sides wait, and a resume repeats the stall.
-  - **How N counts** (Q-M5a-29): record by record, the encodings `kind ‖ ver ‖ len ‖ body`. N acknowledges right after the record that brings the count to 2 MiB or more. The count starts again at 0 after every ack and after a drop. The 2 MiB is written as half of `HISTORY_AHEAD_MAX`, never as a number of its own, so the two cannot drift apart.
+  - **Never inside a message** (issue #1, 8005789664): an ack that is due before a message's last `MessageMore` piece comes right after that piece. So `upto` always stands between two whole items, and N needs nothing but its store to go on from there. It adds at most one message to what E sends past the last ack, far below the window. A `Resume` whose `upto` is inside a message is `BadRecord`.
+  - **How N counts** (Q-M5a-29): record by record, the encodings `kind ‖ ver ‖ len ‖ body`. N acknowledges right after the record that brings the count to 2 MiB or more, and that ends an item. The count starts again at 0 after every ack and after a drop. The 2 MiB is written as half of `HISTORY_AHEAD_MAX`, never as a number of its own, so the two cannot drift apart.
 - **The end** (orch, Q-M5a-6). After its last history record, E sends `HistoryEnd { count }` (sealed, §7.2), where `count` is the position of the last history record in E's order, the same number `upto` uses, so a record sent again after a resume counts once (0 when `copy_history` is off: then `HistoryEnd` is E's first message after `Stored`). N commits everything up to `count`, then sends the final `HistoryAck { upto = count }`, shows how many conversations were copied in full, and wipes `resume_secret`. E counts the link as done on that ack and wipes `resume_secret` and the resume entry. A `HistoryEnd` whose `count` is not the position of the last record N got aborts with `BadRecord`.
 - **N's writes** (the ≥ 5 MB/s target, D2) run as a pipeline: receive, open on a worker thread, then one writer thread.
   - Each acknowledged batch is one transaction, with prepared statements and inserts in key order.
@@ -226,6 +228,14 @@ When `copy_history` is on, after the commit point E sends `HistoryRecord`s (seal
   3. Both derive `prk' = derive_key(DEVLINK_RESUME_KEY, resume_secret ‖ nonce_N' ‖ nonce_E')`, then `k_EN' = derive_key(DEVLINK_SEAL_EN, prk')` and `k_NE' = derive_key(DEVLINK_SEAL_NE, prk')`, and wipe `prk'`. Counters start at 0 in both directions; the associated data uses `th_r = BLAKE3(th_hs ‖ 0x07 ‖ ResumeHello body ‖ 0x08 ‖ ResumeOffer body)` (each message as `msg_type ‖ body`) in place of `th_hs`. Every resume starts from `th_hs`, never from an earlier `th_r` (Q-M5a-7). Because `nonce_E'` is fresh, even a `ResumeHello` replayed before E saw it gives keys that only N can use.
   4. N sends `Resume { upto }` sealed under the new keys (`upto` 0 when nothing is stored yet); E continues from `upto`, and ends with `HistoryEnd` as above. A first sealed message that does not open aborts the resume.
   - After `HISTORY_RESUME` with no resume, the copy ends and both wipe `resume_secret`. If N had already confirmed `Stored`, it shows how many conversations were copied in full; if not, it deletes its directory (§2.5 step 4). E offers removal only by the confirmation rule (§2.5 step 7).
+- **After a restart** (the Stand-in's phone, issue #1, 8005764887; orch, 8005789664). Android ends apps in the background, so both ends keep in their store what a resume needs, until the final `HistoryAck` or the end of `HISTORY_RESUME`:
+  - **N** (`history_in`, §7.7): `resume_secret` (sealed), `th_hs`, E's device id and node id, the code's hints, and `upto` with the number of conversations. It writes the row into its new store before it sends `Stored`, and `upto` in the transaction of each commit. So its `Resume` says exactly what its store has. The last commit deletes the row.
+  - **E** (`history_out`, `history_out_conv`): `resume_secret` (sealed), `th_hs`, every `nonce_N'` it has answered, its LAN port, the conversations in the copy's order, and how far each one is with N: the place (`received_ms`, `sent_ms`, id) of the last message that N has acknowledged in it. The row is written in the transaction of the commit point, a place with each ack, and a nonce before its `ResumeOffer` goes out.
+  - **E goes on behind those places**, in the same order: what is left of the tails first, then the rest. It reads the messages again, those of the commit point only (`max_rowid`), and leaves out what expired or was deleted meanwhile, as at any load. If E stopped between N's commit and its own write, N gets those messages a second time and leaves them out, as it does with every message it has. Positions go on from N's `upto`, whatever E had.
+  - **Finding each other.** After a restart E's LAN identity is the one of the seed `derive_key(DEVLINK_RESUME_NODE, resume_secret)`, at the port its code named if that is still free. N derives the same node id, and sends its `ResumeHello` to that node or the old one, and to no other. With discovery on, N finds E also at another port. E holds this identity until the copy is over, as before (§2.2). If two copies are open when E stops, the identity is the newer one's; the other new device's history then ends as not whole.
+  - **The window** is 5 min here too, counted from the last commit (N) or the last ack (E), since neither can know when it was stopped.
+  - **The end.** With the final ack both rows go. When the window passes, the copy breaks or the other device is removed, the secret is deleted at once. E's row stays, without it, as long as N has not confirmed: E then offers the removal of §2.5 step 7 at each start. N's row stays for good, as the mark that its history is not whole. Asking for the rest again is not in M5a.
+  - **Security.** The secret is sealed under the device key like a session's state, for minutes, and opens nothing but the rest of this copy: no account key, and no message that was sent before (each session of the copy has its own keys, and `resume_secret` with a recorded `ResumeHello` and `ResumeOffer` gives those of a resume, so it must go with the copy). It is never in a backup or in a device link's transfer. Someone on the LAN sees E's node id change at the restart, as at any start, and can't tell from it that a copy goes on; the port, which can stay the same, ties the two starts of E together, which the same address does anyway.
 - History is never sent through a relay, an anchor, a mailbox or the internet; only on the device link.
 
 ### 2.8 Device labels
@@ -1350,7 +1360,7 @@ None of the HLD §17 constants changes. New ones: the owner decided those marked
 
 ### 7.6 New labels (`hp_crypto::labels`)
 
-`hushpeer/v1/devlink/commit`, `…/devlink/hello`, `…/devlink/key`, `…/devlink/mac-n`, `…/devlink/mac-e`, `…/devlink/seal-en`, `…/devlink/seal-ne`, `…/devlink/sas`, `…/devlink/resume`, `…/devlink/resume-id`, `…/devlink/resume-key`, `hushpeer/v1/identity/reintroduce`, `hushpeer/v1/identity/reintro-secret`, `hushpeer/v1/identity/backup-piece` (§6.1), `hushpeer/v1/identity/beacon`, `…/identity/beacon-blind`, `…/identity/beacon-seal`, `…/identity/manifest-object`, `…/identity/reintro-link` (§6.3), `hushpeer/v1/sync/key-hash` (`SYNC_KEY_HASH`), `…/sync/digest` (`SYNC_DIGEST`) (§4.4; step 6b). Each is added to `labels::ALL` and to the label uniqueness test.
+`hushpeer/v1/devlink/commit`, `…/devlink/hello`, `…/devlink/key`, `…/devlink/mac-n`, `…/devlink/mac-e`, `…/devlink/seal-en`, `…/devlink/seal-ne`, `…/devlink/sas`, `…/devlink/resume`, `…/devlink/resume-id`, `…/devlink/resume-key`, `…/devlink/resume-node` (§2.7), `hushpeer/v1/identity/reintroduce`, `hushpeer/v1/identity/reintro-secret`, `hushpeer/v1/identity/backup-piece` (§6.1), `hushpeer/v1/identity/beacon`, `…/identity/beacon-blind`, `…/identity/beacon-seal`, `…/identity/manifest-object`, `…/identity/reintro-link` (§6.3), `hushpeer/v1/sync/key-hash` (`SYNC_KEY_HASH`), `…/sync/digest` (`SYNC_DIGEST`) (§4.4; step 6b). Each is added to `labels::ALL` and to the label uniqueness test.
 
 ### 7.7 Migrations
 
@@ -1483,6 +1493,41 @@ CREATE TABLE own_again (             -- §4.3: what goes to an own device again,
   to_device BLOB NOT NULL CHECK (length(to_device) = 16),
   own_ref BLOB NOT NULL, until_ms INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1, UNIQUE (to_device, own_ref));
+-- §2.7 (in place; orch, issue #1, 8005789664): a history copy over a restart of either end. Never in
+-- a backup or a device link's transfer. The secrets are sealed under the device key and go with the
+-- end of the copy, of HISTORY_RESUME, or of either device.
+CREATE TABLE history_out (           -- E: a copy to a device it linked. row_key = device_id
+  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),
+  secret_sealed BLOB,                -- resume_secret, 32 B; NULL once the copy is over, while the device hasn't confirmed
+  th_hs BLOB NOT NULL CHECK (length(th_hs) = 32),
+  seen BLOB NOT NULL DEFAULT x'' CHECK (length(seen) % 16 = 0),   -- every nonce_N' it has answered
+  port INTEGER NOT NULL,             -- E's LAN port at the link, which the code names
+  what INTEGER NOT NULL CHECK (what IN (0, 1, 2, 3)),   -- 0 no history wanted, 1 wanted and not listed yet,
+                                     -- 2 listed in history_out_conv, 3 it could not be listed
+  max_rowid INTEGER NOT NULL DEFAULT 0,      -- 2: no message after this row belongs to the copy
+  confirmed INTEGER NOT NULL DEFAULT 0 CHECK (confirmed IN (0, 1)),
+  last_ms INTEGER NOT NULL,          -- the last ack (at first the commit point): HISTORY_RESUME runs from here
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE history_out_conv (      -- its conversations, and up to where N has each
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  rank INTEGER NOT NULL, conv_id BLOB NOT NULL CHECK (length(conv_id) = 16),
+  sent INTEGER,                      -- how many of its messages N has; NULL: not its row either
+  last_received_ms INTEGER, last_sent_ms INTEGER,   -- the place of the last of them in the copy's order
+  last_id BLOB CHECK (last_id IS NULL OR length(last_id) = 8),
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (device_id, rank));
+CREATE TABLE history_in (            -- N: its copy. Written with its account, gone with the copy's last commit
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  secret_sealed BLOB,                -- resume_secret, 32 B; NULL: the copy ended before its end, and the history isn't whole
+  th_hs BLOB NOT NULL CHECK (length(th_hs) = 32),
+  from_device BLOB NOT NULL CHECK (length(from_device) = 16),   -- E
+  e_node BLOB NOT NULL CHECK (length(e_node) = 32),             -- E's LAN identity at the link
+  hints BLOB NOT NULL,               -- the code's addresses, each as in a code
+  upto INTEGER NOT NULL DEFAULT 0, conversations INTEGER NOT NULL DEFAULT 0,
+  last_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);
+-- a message that the copy wrote: 1 + its position in E's graph, which graph_pos keeps only until N
+-- orders the conversation itself; 0: not copied. The last commit needs both
+ALTER TABLE message ADD COLUMN copied INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE held_setup (            -- §2.5 step 6: a setup held until its device is listed
   setup_id BLOB PRIMARY KEY CHECK (length(setup_id) = 16),
   setup_sealed BLOB NOT NULL, arrived_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
@@ -1554,7 +1599,7 @@ Numbers marked ⚑ are proposed targets for the owner to approve (Q7); HLD gives
 | L2 | Link with history: 20 conversations, 10 000 messages | `hp-netsim` | N holds the same conversations, messages, reactions and order as E (hash of the exported history equal) |
 | L3 | Each failure row of §2.6 | `hp-identity` unit tests (pure state machine) + one `hp-netsim` test for link loss before and after `Stored` | the outcome in the table; nothing published before `Stored`; no temporary directory left |
 | L4 | Code seen twice; wrong digits ×3; wrong proofs ×8 then the real N | `hp-identity` + `hp-netsim` | the first two abort and burn the code; wrong proofs show `CodeAttacked`, are rate-limited, and the real N still links |
-| L5 | History resume after a link drop at 50 % | `hp-netsim` | complete copy, no duplicates |
+| L5 | History resume after a link drop at 50 %; and with E, N or both killed, in the middle of a batch, right after a commit, inside a long message, and eight times in one copy (orch, 8005789664) | `hp-netsim`; the kills in `hp-node`'s driver tests, from the stores alone, and as random copies in `hp-identity` | complete copy, no duplicates, no row left; after the window: N's mark, and its event at every start |
 | L6 | `Stored` lost, with and without history; an `Abort` from E arriving after N sent `Stored`; a `ResumeHello` while E's old link is still up (orch and the Stand-in, 2026-12-16) | `hp-identity` unit tests + one `hp-netsim` test | no half-linked N survives: N renames its directory only after `HistoryRecords`, `HistoryEnd` or `ResumeOffer`, and deletes it on an `Abort` or after `HISTORY_RESUME`; E offers to remove a device that never sent the final ack; the `ResumeHello` gets an answer and replaces the old session; the final ack is lost and N's first session message arrives, and E offers nothing; a bad message from N after publishing gets an `Abort` and no silent drop, and N after its rename stays linked |
 | L7 | Rust against orch's Python reference (`reference/vectors/m5a-devlink.kat`) | `hp-identity` test (the Stand-in's) | every message byte-equal in every scenario |
 | L8 | A history of records of about 60 KB each, at both `HISTORY_TXN_RECORDS` values step 6 measures (the Stand-in and orch, 2026-12-16) | `hp-identity` driver test + scenario `history_large_messages` | the copy reaches the end with no stall; N acknowledges at 2 MiB of encodings |

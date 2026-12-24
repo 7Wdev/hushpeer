@@ -42,14 +42,14 @@
 //!   its message found no row (a5). Copied receipts are not run again: E has applied them, or
 //!   ignored them under its read-receipt setting.
 //!
-//! What was copied is known from the importer, in memory for the whole copy. A copy whose N
-//! restarts does not continue (the history copy is not resumed across a restart of N), so this
-//! needs no row in the store.
+//! What was copied is known from the rows themselves (`message.copied`), so the last commit is the
+//! same when N restarted in between ([`crate::linkresume`]). Which conversations were left out is
+//! asked again then; one that was left out has no row, so nothing of it is written.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use hp_identity::devhistory::{ConvPlan, Fresh, HistorySender, Unit};
+use hp_identity::devhistory::{ConvLeft, ConvPlan, Fresh, HistorySender, Unit};
 use hp_session::graph::Node;
 use hp_store::sql::{params, params_from_iter, OptionalExtension, Transaction};
 use hp_store::StoreError;
@@ -70,6 +70,11 @@ pub struct Snapshot {
     pub plan: Vec<ConvPlan>,
     rows: Vec<HistoryItem>,
     ids: Vec<Vec<[u8; 8]>>,
+    /// The place of each conversation in the copy's order, and how many of its messages went
+    /// before the first of `ids`: both differ from 0, 1, 2 … and 0 only after a restart.
+    ranks: Vec<(i64, u32)>,
+    /// The newest row of `message` when it was taken.
+    pub(crate) max_rowid: i64,
 }
 
 impl core::fmt::Debug for Snapshot {
@@ -93,9 +98,11 @@ impl Snapshot {
             let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             it.collect::<Result<_, _>>()?
         };
+        let max_rowid = tx.query_row("SELECT ifnull(max(rowid), 0) FROM message", [], |r| r.get(0))?;
         let mut plan = Vec::new();
         let mut rows = Vec::new();
         let mut ids = Vec::new();
+        let mut ranks = Vec::new();
         let mut st = tx.prepare_cached("SELECT message_id FROM message WHERE conv_id = ?1 ORDER BY received_ms DESC, sent_ms DESC, message_id")?;
         for (c, kind, peer, dis) in convs {
             let (Some(conv_id), Some(peer)) = (arr::<16>(&c), peer.as_deref().and_then(arr::<32>)) else { continue };
@@ -109,8 +116,56 @@ impl Snapshot {
             plan.push(ConvPlan { conv_id, messages: list.len() as u32 });
             rows.push(HistoryItem::Conversation { conv_id, kind: 1, peer, disappearing_s: dis.unwrap_or(0).max(0) as u32 });
             ids.push(list);
+            ranks.push((ranks.len() as i64, 0));
         }
-        Ok(Self { plan, rows, ids })
+        Ok(Self { plan, rows, ids, ranks, max_rowid })
+    }
+
+    /// After a restart of E: what `device` hasn't got yet of the copy listed in `history_out_conv`,
+    /// and how much it has of each conversation. A conversation whose contact is gone since is left
+    /// out, as at the start.
+    pub(crate) fn left(tx: &Transaction<'_>, device: &[u8; 16], max_rowid: i64) -> R<(Self, Vec<ConvLeft>)> {
+        type Row = (i64, Vec<u8>, Option<u32>, Option<i64>, Option<i64>, Option<Vec<u8>>, Vec<u8>, Option<i64>);
+        let convs: Vec<Row> = tx
+            .prepare(
+                "SELECT h.rank, h.conv_id, h.sent, h.last_received_ms, h.last_sent_ms, h.last_id, c.peer_account_id, c.disappearing_s \
+                 FROM history_out_conv h JOIN conversation c ON c.conv_id = h.conv_id JOIN contact k ON k.account_id = c.peer_account_id \
+                 WHERE h.device_id = ?1 ORDER BY h.rank",
+            )?
+            .query_map([&device[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut s = Self { plan: Vec::new(), rows: Vec::new(), ids: Vec::new(), ranks: Vec::new(), max_rowid };
+        let mut left = Vec::new();
+        // the order of `take`, behind the last one that is with N (none: from the start)
+        let mut st = tx.prepare(
+            "SELECT message_id FROM message WHERE conv_id = ?1 AND rowid <= ?2 \
+             AND (?3 IS NULL OR received_ms < ?3 OR (received_ms = ?3 AND (sent_ms < ?4 OR (sent_ms = ?4 AND message_id > ?5)))) \
+             ORDER BY received_ms DESC, sent_ms DESC, message_id",
+        )?;
+        for (rank, c, sent, received, at, id, peer, dis) in convs {
+            let (Some(conv_id), Some(peer)) = (arr::<16>(&c), arr::<32>(&peer)) else { continue };
+            // without a place, from the start: only its row, and messages that are gone, are with N
+            let before = if received.is_some() { sent.unwrap_or(0) } else { 0 };
+            let list: Vec<[u8; 8]> = st.query_map(params![&c, max_rowid, received, at, id], |r| r.get::<_, Vec<u8>>(0))?.filter_map(|x| x.ok().and_then(|v| arr::<8>(&v))).collect();
+            let plan = ConvPlan { conv_id, messages: list.len() as u32 };
+            s.plan.push(plan);
+            s.rows.push(HistoryItem::Conversation { conv_id, kind: 1, peer, disappearing_s: dis.unwrap_or(0).max(0) as u32 });
+            s.ids.push(list);
+            s.ranks.push((rank, before));
+            left.push(ConvLeft { plan, sent: sent.map(|_| before) });
+        }
+        Ok((s, left))
+    }
+
+    /// The place of conversation `conv` in the copy's order.
+    pub(crate) fn rank(&self, conv: usize) -> Option<i64> {
+        self.ranks.get(conv).map(|r| r.0)
+    }
+
+    /// Message `index` of conversation `conv`: its id, and how many of the conversation's go before it.
+    pub(crate) fn message(&self, conv: usize, index: u32) -> Option<([u8; 8], u32)> {
+        let id = self.ids.get(conv)?.get(index as usize)?;
+        Some((*id, self.ranks.get(conv)?.1 + index))
     }
 
     /// Loads `unit` from the store into `sender` (its turn has come). `now_ms`: the time of
@@ -410,10 +465,6 @@ pub struct Finish {
     pub read_receipts: bool,
 }
 
-/// A copied edit, delete or reaction, for the last commit's pass: its conversation, its id, and
-/// its position in E's graph (E's positions order E's rows among themselves).
-type Op = ([u8; 16], [u8; 8], i64);
-
 /// A copied edit or delete to hold: conversation, id, target, body, when E received it.
 type Held = ([u8; 16], [u8; 8], [u8; 8], Vec<u8>, u64);
 
@@ -424,14 +475,11 @@ pub struct Importer {
     skipped: HashSet<[u8; 16]>,
     /// The conversations checked in this commit (a contact can be blocked or removed between two).
     peers: HashMap<[u8; 16], [u8; 32]>,
-    /// Every message the copy wrote.
-    copied: HashSet<([u8; 16], [u8; 8])>,
-    ops: Vec<Op>,
 }
 
 impl core::fmt::Debug for Importer {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "Importer(copied {}, skipped {})", self.copied.len(), self.skipped.len())
+        write!(f, "Importer(skipped {})", self.skipped.len())
     }
 }
 
@@ -497,8 +545,8 @@ impl Importer {
                     };
                     let n = tx
                         .prepare_cached(
-                            "INSERT OR IGNORE INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, expires_ms, edited, deleted, read_ms, delivery, graph_pos, edit_of) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                            "INSERT OR IGNORE INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, expires_ms, edited, deleted, read_ms, delivery, graph_pos, edit_of, copied) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?15 + 1)",
                         )?
                         .execute(params![
                             &h.conv_id[..],
@@ -521,15 +569,11 @@ impl Importer {
                     if n == 0 {
                         continue; // N has it already: its own state wins
                     }
-                    self.copied.insert((h.conv_id, h.message_id));
                     // deleted or expired on N meanwhile: at once, as the copy may never end
                     if let Some(t) = edits
                         && live(tx, &h.conv_id, &t)? == Some(false)
                     {
                         view::settle_edits(tx, &h.conv_id, &t, &mut out.effects)?;
-                    }
-                    if !h.deleted && matches!(obj.ctype, ctype::EDIT | ctype::DELETE | ctype::REACTION) {
-                        self.ops.push((h.conv_id, h.message_id, h.graph_pos as i64));
                     }
                     out.nodes.push(NewNode {
                         peer,
@@ -570,13 +614,18 @@ impl Importer {
     fn finish(&mut self, tx: &Transaction<'_>, f: &Finish) -> R<Vec<Effect>> {
         let mut fx = Vec::new();
         // E's graph order, newest first: a reaction newer in E's graph wins over an older one
-        let mut ops = core::mem::take(&mut self.ops);
-        ops.sort_by_key(|o| core::cmp::Reverse(o.2));
+        let ops: Vec<(Vec<u8>, Vec<u8>)> = {
+            let mut st = tx.prepare("SELECT conv_id, message_id FROM message WHERE content_type IN (?1, ?2, ?3) AND copied > 0 AND deleted = 0 ORDER BY copied DESC, rowid")?;
+            let it = st.query_map(params![i64::from(ctype::EDIT), i64::from(ctype::DELETE), i64::from(ctype::REACTION)], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            it.collect::<Result<_, _>>()?
+        };
         // the copied edits and deletes to hold, newest first; per conversation at most what fits
         let mut held: Vec<Held> = Vec::new();
         let mut room: HashMap<[u8; 16], u32> = HashMap::new();
-        for (conv, id, _) in ops {
-            if self.skipped.contains(&conv) {
+        for (conv, id) in ops {
+            let (Some(conv), Some(id)) = (arr::<16>(&conv), arr::<8>(&id)) else { continue };
+            // blocked or removed on N since
+            if self.peer(tx, &conv)?.is_none() {
                 continue;
             }
             let row: Option<(Vec<u8>, Vec<u8>, i64)> = tx
@@ -590,7 +639,7 @@ impl Importer {
                 Ok(Content::Edit { target, .. } | Content::Delete { target }) => {
                     // E has applied or refused it: its target came with the copy. N may have
                     // applied a later one, which it got live
-                    if self.copied.contains(&(conv, target)) {
+                    if copied(tx, &conv, &target)? {
                         view::settle_edits(tx, &conv, &target, &mut fx)?;
                         continue;
                     }
@@ -607,7 +656,7 @@ impl Importer {
                     }
                 }
                 Ok(Content::Reaction { target, add, emoji }) => {
-                    if self.copied.contains(&(conv, target)) {
+                    if copied(tx, &conv, &target)? {
                         continue;
                     }
                     // on a target N got live, or none yet (as a live reaction is kept); not on a
@@ -641,7 +690,7 @@ impl Importer {
         };
         for (conv, id) in timers {
             if let (Some(c), Some(id)) = (arr::<16>(&conv), arr::<8>(&id))
-                && self.copied.contains(&(c, id))
+                && copied(tx, &c, &id)?
             {
                 tx.execute("UPDATE conversation SET timer_base_s = NULL WHERE conv_id = ?1", [&conv])?;
             }
@@ -667,7 +716,7 @@ impl Importer {
         };
         for (conv, id, sender, body) in receipts {
             let (Some(conv), Some(id)) = (arr::<16>(&conv), arr::<8>(&id)) else { continue };
-            if self.copied.contains(&(conv, id)) || sender == f.own_account[..] {
+            if copied(tx, &conv, &id)? || sender == f.own_account[..] {
                 continue;
             }
             let Ok(obj) = ContentObject::decode(&body) else { continue };
@@ -679,6 +728,12 @@ impl Importer {
         }
         Ok(fx)
     }
+}
+
+/// Whether the copy wrote the message.
+fn copied(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8]) -> R<bool> {
+    let c: Option<i64> = tx.prepare_cached("SELECT copied FROM message WHERE conv_id = ?1 AND message_id = ?2")?.query_row(params![&conv[..], &id[..]], |r| r.get(0)).optional()?;
+    Ok(c.is_some_and(|c| c > 0))
 }
 
 /// Whether N holds the message and it is not deleted: `None` when N does not hold it.

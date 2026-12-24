@@ -561,14 +561,80 @@ impl Session {
     /// detail to a peer nobody confirmed.
     pub fn resume_keeper(&self) -> ResumeKeeper {
         let live = self.role == Role::E && self.confirmed && !self.dead;
-        ResumeKeeper { resume_secret: SecretBytes::from_array(*self.resume_secret.expose_secret()), th_hs: self.th_hs, seen: Vec::new(), live }
+        ResumeKeeper { of: self.resumable(), seen: Vec::new(), live }
     }
 
-    /// N: starts a resume of this session's history copy (§2.7). It hashes the first handshake's
+    /// What either end keeps to resume this session's history copy (§2.7): the first handshake's
     /// `th_hs`, also when this session is itself a resume.
-    pub fn resume<R: CryptoRng + ?Sized>(&self, rng: &mut R) -> Result<(ResumeStart, Outgoing)> {
-        ResumeStart::new(&self.resume_secret, self.th_hs, rng)
+    pub fn resumable(&self) -> Resumable {
+        Resumable { secret: SecretBytes::from_array(*self.resume_secret.expose_secret()), th_hs: self.th_hs }
     }
+
+    /// N: starts a resume of this session's history copy.
+    pub fn resume<R: CryptoRng + ?Sized>(&self, rng: &mut R) -> Result<(ResumeStart, Outgoing)> {
+        self.resumable().resume(rng)
+    }
+}
+
+/// What a resume needs of the first session (§2.7): `resume_secret` and `th_hs`. Kept in memory
+/// and, sealed, in the store, until the copy ends or `HISTORY_RESUME` does.
+pub struct Resumable {
+    secret: SecretBytes<32>,
+    th_hs: [u8; 32],
+}
+
+impl core::fmt::Debug for Resumable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Resumable(<redacted>)")
+    }
+}
+
+impl Resumable {
+    /// From the store ([`Self::seal`]).
+    pub fn open(sealer: &hp_store::ColumnSealer, table: &str, row_key: &[u8], sealed: &[u8], th_hs: [u8; 32]) -> Result<Self> {
+        Ok(Self { secret: sealer.open_array::<32>(table, COPY_SECRET, row_key, sealed)?, th_hs })
+    }
+
+    /// `resume_secret` as `table`'s row `row_key` keeps it.
+    pub fn seal(&self, sealer: &hp_store::ColumnSealer, rng: &mut dyn CryptoRng, table: &str, row_key: &[u8]) -> Result<Vec<u8>> {
+        Ok(sealer.seal(rng, table, COPY_SECRET, row_key, self.secret.expose_secret())?)
+    }
+
+    pub fn th_hs(&self) -> &[u8; 32] {
+        &self.th_hs
+    }
+
+    /// N: a fresh `ResumeHello`.
+    pub fn resume<R: CryptoRng + ?Sized>(&self, rng: &mut R) -> Result<(ResumeStart, Outgoing)> {
+        ResumeStart::new(&self.secret, self.th_hs, rng)
+    }
+
+    /// E, after a restart: the keeper of a copy, with every `nonce_N'` it has answered.
+    pub fn keeper(self, seen: Vec<[u8; DEVLINK_NONCE_LEN]>) -> ResumeKeeper {
+        ResumeKeeper { of: self, seen, live: true }
+    }
+
+    /// The seed of E's LAN identity after a restart. N derives it too, so it knows that node
+    /// before it has ever seen it, and sends its `ResumeHello` there and to no other device.
+    pub fn node_seed(&self) -> SecretBytes<32> {
+        derive_key(&labels::DEVLINK_RESUME_NODE, self.secret.expose_secret())
+    }
+}
+
+/// The column of both tables.
+const COPY_SECRET: &str = "secret_sealed";
+
+/// The own account's `device` is dropped: a history copy with it ends (§2.7). At E its row goes. At
+/// N, if that is where the history came from, the copy counts as not whole.
+pub(crate) fn drop_copies(tx: &hp_store::sql::Transaction<'_>, account: &[u8; 32], device: &[u8; hp_wire::consts::DEVICE_ID_LEN]) -> Result<()> {
+    for q in [
+        "DELETE FROM history_out_conv WHERE device_id = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)",
+        "DELETE FROM history_out WHERE device_id = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)",
+        "UPDATE history_in SET secret_sealed = NULL WHERE from_device = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)",
+    ] {
+        tx.execute(q, hp_store::sql::params![&device[..], &account[..]])?;
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------ resume
@@ -642,8 +708,7 @@ impl ResumeStart {
 /// E's record of one session that N may resume: `resume_secret`, `th_hs`, and every `nonce_N'`
 /// seen, so a replayed `ResumeHello` gets no answer. Dropped (and wiped) when the copy ends.
 pub struct ResumeKeeper {
-    resume_secret: SecretBytes<32>,
-    th_hs: [u8; 32],
+    of: Resumable,
     seen: Vec<[u8; DEVLINK_NONCE_LEN]>,
     /// Made by a live, confirmed E session. A keeper that is not never answers.
     live: bool,
@@ -655,13 +720,25 @@ impl core::fmt::Debug for ResumeKeeper {
     }
 }
 
+impl ResumeKeeper {
+    /// The keeper of a copy that is over: it answers nothing.
+    pub fn none() -> Self {
+        Self { of: Resumable { secret: SecretBytes::from_array([0; 32]), th_hs: [0; 32] }, seen: Vec::new(), live: false }
+    }
+
+    /// Every `nonce_N'` answered, the newest last.
+    pub fn seen(&self) -> &[[u8; DEVLINK_NONCE_LEN]] {
+        &self.seen
+    }
+}
+
 /// E: finds the session a `ResumeHello` resumes. Every keeper is tried, each in constant time and
 /// with no early exit. `None` (no answer) for an unknown id, a replayed `nonce_N'` or a bad body.
 pub fn on_resume_hello<R: CryptoRng + ?Sized>(keepers: &mut [ResumeKeeper], body: &[u8], rng: &mut R) -> Result<Option<(usize, Session, Outgoing)>> {
     let Ok(DevlinkMsg::ResumeHello { nonce_n, resume_id: id }) = DevlinkMsg::decode(msg_type::RESUME_HELLO, body) else { return Ok(None) };
     let mut found: Option<usize> = None;
     for (i, k) in keepers.iter().enumerate() {
-        let hit: Choice = resume_id(&k.resume_secret, &nonce_n).ct_eq(&id);
+        let hit: Choice = resume_id(&k.of.secret, &nonce_n).ct_eq(&id);
         if bool::from(hit) && found.is_none() {
             found = Some(i);
         }
@@ -675,6 +752,6 @@ pub fn on_resume_hello<R: CryptoRng + ?Sized>(keepers: &mut [ResumeKeeper], body
     let mut nonce_e = [0u8; DEVLINK_NONCE_LEN];
     rng.fill_bytes(&mut nonce_e);
     let offer = out(&DevlinkMsg::ResumeOffer { nonce_e })?;
-    let s = resumed(Role::E, &k.resume_secret, &k.th_hs, &(msg_type::RESUME_HELLO, body.to_vec()), &offer, &nonce_n, &nonce_e);
+    let s = resumed(Role::E, &k.of.secret, &k.of.th_hs, &(msg_type::RESUME_HELLO, body.to_vec()), &offer, &nonce_n, &nonce_e);
     Ok(Some((i, s, offer)))
 }

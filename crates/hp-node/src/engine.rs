@@ -324,6 +324,9 @@ struct Live {
     /// M5a §2.5 step 7: own devices a normal-session message came from this iteration (E's
     /// verdict on a new device).
     own_seen: Vec<[u8; 16]>,
+    /// Own devices that an own manifest from another own device dropped since the last tick: a
+    /// history copy with one ends (M5a §2.7).
+    own_dropped: Vec<[u8; 16]>,
     frames: Vec<(u64, Vec<u8>)>,
     /// Sender-side pacing per link (M3): bundle frames wait for the tokens the receiver's bucket
     /// grants (TOKEN_BURST, TOKEN_RATE_M), so none is refused; control frames pass at once.
@@ -1176,6 +1179,7 @@ impl Engine {
             refused: Vec::new(),
             extra_fx: Vec::new(),
             own_seen: Vec::new(),
+            own_dropped: Vec::new(),
             frames: Vec::new(),
             pace: HashMap::new(),
             acks_after: Vec::new(),
@@ -1302,12 +1306,15 @@ impl Engine {
         let Some(live) = self.live.as_ref() else { return };
         let _ = self.ev.send(Event::AccountReady { display_name: live.account.display_name.clone() });
         if self.links.is_none() {
+            let now = self.now();
+            self.restore_copies(now);
             let lan = self.cfg.lan.clone().unwrap_or_else(|| self.plat.lan_interfaces.list());
             let mut mc = ManagerConfig::lan(lan);
             mc.bind = self.cfg.bind;
             mc.discovery = self.cfg.discovery;
             mc.rotation = self.cfg.rotation;
             mc.port = self.cfg.port;
+            mc.again = self.linking.again.take();
             let now = self.now();
             let _guard = self.rt.enter();
             match LinkManager::start(mc, Box::new(hp_link::rng::OsRng), now) {
@@ -5766,6 +5773,7 @@ impl Live {
                                     // M5a §4.4: a revoked own device is forgotten by the repair
                                     let own = self.account.account_id;
                                     if peer == own {
+                                        self.own_dropped.extend(removed);
                                         for d in removed {
                                             self.repair.forget(d);
                                             let _ = crate::forward::forget(&mut self.store, &own, d);

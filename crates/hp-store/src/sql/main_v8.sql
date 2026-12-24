@@ -257,3 +257,38 @@ CREATE TABLE own_pair_key (
   confirmed INTEGER NOT NULL CHECK (confirmed IN (0, 1)),
   sent_ms INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0 CHECK (tries >= 0),
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (device_id, made_ms));
+-- §2.7 (in place; orch, issue #1, 8005789664): a history copy over a restart of either end. Never in
+-- a backup or a device link's transfer. The secrets are sealed under the device key and go with the
+-- end of the copy, of HISTORY_RESUME, or of either device.
+CREATE TABLE history_out (           -- E: a copy to a device it linked. row_key = device_id
+  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),
+  secret_sealed BLOB,                -- resume_secret, 32 B; NULL once the copy is over, while the device hasn't confirmed
+  th_hs BLOB NOT NULL CHECK (length(th_hs) = 32),
+  seen BLOB NOT NULL DEFAULT x'' CHECK (length(seen) % 16 = 0),   -- every nonce_N' it has answered
+  port INTEGER NOT NULL,             -- E's LAN port at the link, which the code names
+  what INTEGER NOT NULL CHECK (what IN (0, 1, 2, 3)),   -- 0 no history wanted, 1 wanted and not listed yet,
+                                     -- 2 listed in history_out_conv, 3 it could not be listed
+  max_rowid INTEGER NOT NULL DEFAULT 0,      -- 2: no message after this row belongs to the copy
+  confirmed INTEGER NOT NULL DEFAULT 0 CHECK (confirmed IN (0, 1)),
+  last_ms INTEGER NOT NULL,          -- the last ack (at first the commit point): HISTORY_RESUME runs from here
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE history_out_conv (      -- its conversations, and up to where N has each
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  rank INTEGER NOT NULL, conv_id BLOB NOT NULL CHECK (length(conv_id) = 16),
+  sent INTEGER,                      -- how many of its messages N has; NULL: not its row either
+  last_received_ms INTEGER, last_sent_ms INTEGER,   -- the place of the last of them in the copy's order
+  last_id BLOB CHECK (last_id IS NULL OR length(last_id) = 8),
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (device_id, rank));
+CREATE TABLE history_in (            -- N: its copy. Written with its account, gone with the copy's last commit
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  secret_sealed BLOB,                -- resume_secret, 32 B; NULL: the copy ended before its end, and the history isn't whole
+  th_hs BLOB NOT NULL CHECK (length(th_hs) = 32),
+  from_device BLOB NOT NULL CHECK (length(from_device) = 16),   -- E
+  e_node BLOB NOT NULL CHECK (length(e_node) = 32),             -- E's LAN identity at the link
+  hints BLOB NOT NULL,               -- the code's addresses, each as in a code
+  upto INTEGER NOT NULL DEFAULT 0, conversations INTEGER NOT NULL DEFAULT 0,
+  last_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);
+-- a message that the copy wrote: 1 + its position in E's graph, which graph_pos keeps only until N
+-- orders the conversation itself; 0: not copied. The last commit needs both
+ALTER TABLE message ADD COLUMN copied INTEGER NOT NULL DEFAULT 0;

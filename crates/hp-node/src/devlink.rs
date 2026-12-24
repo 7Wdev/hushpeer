@@ -33,9 +33,9 @@
 //!    `HISTORY_RESUME` after a drop. E's plan is fixed at the commit point (the snapshot).
 //! 7. The verdict (§2.5 step 7): any `HistoryAck`, or a message from N's device in a normal
 //!    session ([`ELink::seen_device`]), confirms N. Without one by the end of the resume window,
-//!    E offers to remove the device, and withdraws the offer if one comes later. What E keeps
-//!    after the commit point lives in memory only: after a restart of E, N's `ResumeHello` gets
-//!    no answer (orch, 6c).
+//!    E offers to remove the device, and withdraws the offer if one comes later.
+//! 8. A restart: what a copy needs to go on, and the verdict that is still open, are in the store
+//!    ([`crate::linkresume`]); [`ELink::restore`] takes them up again.
 //!
 //! **N** (§2.2 to §2.7):
 //! 1. `start` with the code: N dials each hint in turn, and sends `Hello` on the first link up.
@@ -47,7 +47,8 @@
 //!    confirmation within `HISTORY_RESUME`, deletes it.
 //! 4. The history copy: each commit is one transaction ([`crate::linkhistory::Importer`]), then
 //!    its `HistoryAck`. After a drop N dials the hints again and resumes, within `HISTORY_RESUME`
-//!    from each drop.
+//!    from each drop; after a restart too ([`NLink::restore`]), within it from the last commit. A
+//!    copy that ends before its end leaves a mark in the store, and every start says so.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -56,7 +57,7 @@ use std::path::{Path, PathBuf};
 use hp_crypto::SecretBytes;
 use hp_identity::account::{self, Account};
 use hp_identity::devhistory::{Acked, HistoryReceiver, HistorySender};
-use hp_identity::devlink::{on_resume_hello, plain_abort, CodeHolder, Digits, EHandshake, HelloOutcome, Joiner, Outgoing, ResumeKeeper, ResumeStart, Session};
+use hp_identity::devlink::{on_resume_hello, plain_abort, CodeHolder, Digits, EHandshake, HelloOutcome, Joiner, Outgoing, ResumeKeeper, ResumeStart, Resumable, Session};
 use hp_identity::devstate::{pack, Read, StateReader, StateWriter};
 use hp_identity::keys::{AccountKeys, DeviceKeys};
 use hp_identity::manifest::ManifestDecision;
@@ -75,6 +76,7 @@ use rand_core::CryptoRng;
 use zeroize::Zeroizing;
 
 use crate::linkhistory::{fresh, Finish, Importer, NewNode, ReadAhead, Snapshot};
+use crate::linkresume;
 use crate::view::Effect;
 
 type LinkId = u64;
@@ -184,6 +186,28 @@ pub enum DlOut {
     Nodes(Vec<NewNode>),
     /// N: view effects of an import (held edits applied, receipts).
     Effects(Vec<Effect>),
+    /// A copy's row changes where the driver has no store at hand: give it to [`note`].
+    Note(Note),
+}
+
+/// What [`DlOut::Note`] says about a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    /// E: the device has confirmed (§2.5 step 7).
+    Confirmed { device: [u8; 16] },
+    /// E: the copy to the device is over, whole or not.
+    Over { device: [u8; 16] },
+    /// N: its copy ended before its end.
+    Incomplete,
+}
+
+/// Writes a [`Note`] into the store. What a failed write leaves is found at the next start.
+pub fn note(store: &mut Store, n: Note) {
+    let _ = match n {
+        Note::Confirmed { device } => linkresume::out_confirmed(store, &device),
+        Note::Over { device } => linkresume::out_over(store, &device),
+        Note::Incomplete => linkresume::in_incomplete(store),
+    };
 }
 
 impl core::fmt::Debug for DlOut {
@@ -198,6 +222,7 @@ impl core::fmt::Debug for DlOut {
             Self::Ready(..) => f.write_str("Ready"),
             Self::Nodes(n) => write!(f, "Nodes({})", n.len()),
             Self::Effects(e) => write!(f, "Effects({})", e.len()),
+            Self::Note(n) => write!(f, "Note({n:?})"),
         }
     }
 }
@@ -377,6 +402,16 @@ struct ECopy {
     conversations: u32,
 }
 
+impl ECopy {
+    /// The copy is over: no more resumes, and its secret goes from the store.
+    fn end(&mut self, out: &mut Vec<DlOut>) {
+        if !self.over {
+            self.over = true;
+            out.push(DlOut::Note(Note::Over { device: self.device }));
+        }
+    }
+}
+
 /// E's side of device linking.
 pub struct ELink {
     /// The live code, whether `CodeAttacked` was shown, and its end (ms, whole minutes as in the
@@ -390,6 +425,8 @@ pub struct ELink {
     hellos: HashMap<LinkId, VecDeque<u64>>,
     next_copy: u64,
     txn_records: u32,
+    /// The port of the addresses in the live code.
+    port: u16,
 }
 
 impl core::fmt::Debug for ELink {
@@ -415,12 +452,54 @@ fn over_rate(q: &mut VecDeque<u64>, now: u64) -> bool {
 
 impl ELink {
     pub fn new() -> Self {
-        Self { code: None, pre: None, copies: Vec::new(), keepers: Vec::new(), wires: HashMap::new(), hellos: HashMap::new(), next_copy: 1, txn_records: HISTORY_TXN_RECORDS }
+        Self { code: None, pre: None, copies: Vec::new(), keepers: Vec::new(), wires: HashMap::new(), hellos: HashMap::new(), next_copy: 1, txn_records: HISTORY_TXN_RECORDS, port: 0 }
     }
 
     /// Tests: N's ack rule at another `HISTORY_TXN_RECORDS` (L8).
     pub fn with_txn(txn_records: u32) -> Self {
         Self { txn_records, ..Self::new() }
+    }
+
+    /// At a start, before the LAN links come up: the copies that were under way go on, or their
+    /// windows end at the next tick, with the verdicts that are still open. Returns the seed of the
+    /// LAN identity by which N finds this device again, and the port that its code named; of two
+    /// copies, the newer's.
+    pub(crate) fn restore(&mut self, store: &mut Store, account: &[u8; 32], now: u64) -> Result<Option<(SecretBytes<32>, u16)>, hp_store::StoreError> {
+        let mut node = None;
+        for c in linkresume::out_load(store, now)? {
+            let mut e = ECopy {
+                id: self.next_copy,
+                account: *account,
+                device: c.device,
+                link: None,
+                sess: None,
+                resuming: false,
+                sender: None,
+                snapshot: None,
+                until_ms: c.until_ms,
+                last_ms: c.last_ms,
+                confirmed: c.confirmed,
+                offered: false,
+                over: c.over,
+                failed: c.failed,
+                conversations: c.conversations,
+            };
+            self.next_copy += 1;
+            let keeper = match c.keeper {
+                Some(k) => {
+                    node = c.node.or(node);
+                    let (snap, left) = c.left.map_or((None, Vec::new()), |(s, l)| (Some(s), l));
+                    e.sender = Some(HistorySender::restored(&left, self.txn_records));
+                    e.snapshot = snap;
+                    k
+                }
+                // its window has passed, now or before this start: only the verdict may be open
+                None => ResumeKeeper::none(),
+            };
+            self.copies.push(e);
+            self.keepers.push(keeper);
+        }
+        Ok(node)
     }
 
     /// The links its sessions run on (tests: a drop on purpose).
@@ -454,6 +533,7 @@ impl ELink {
         if hints.is_empty() {
             return Err(IdentityError::InvalidInput("no LAN address to put in a code"));
         }
+        self.port = hint_addr(&hints[0]).port();
         let (holder, code) = CodeHolder::new(rng, hints, now / 1_000)?;
         let text = code.to_text()?;
         let ends = u64::from(code.expires_min) * 60_000;
@@ -508,7 +588,7 @@ impl ELink {
         let (ty, body) = msg;
         match ty {
             msg_type::HELLO => self.on_hello(link, &body, now, rng, &mut out),
-            msg_type::RESUME_HELLO => self.on_resume_hello(link, &body, now, rng, &mut out),
+            msg_type::RESUME_HELLO => self.on_resume_hello(link, &body, store, now, rng, &mut out),
             _ => {
                 if self.pre.as_ref().is_some_and(|p| p.link == link) {
                     self.on_pre(ty, &body, store, account, now, rng, &mut out);
@@ -529,7 +609,7 @@ impl ELink {
             abort_on(&mut self.wires, link, c.sess.as_mut(), r, out);
             c.sess = None;
             c.link = None;
-            c.over = true;
+            c.end(out);
         }
     }
 
@@ -682,7 +762,7 @@ impl ELink {
             (EStage::Offer, SealedInner::DeviceOffer(offer)) => self.on_offer(&mut p, &offer, store, account, now, rng, out),
             (EStage::Stored, SealedInner::Stored(h)) => {
                 if bool::from(subtle::ConstantTimeEq::ct_eq(&h[..], &p.end_hash[..])) {
-                    self.commit(p, store, account, now, out);
+                    self.commit(p, store, account, now, rng, out);
                     return;
                 }
                 Err(AbortReason::BadRecord)
@@ -749,7 +829,8 @@ impl ELink {
 
     /// The commit point (§2.5 step 5): the manifest, the pending publish, N's prekey record, its
     /// label and its marks in one transaction, then the publish and the history copy.
-    fn commit(&mut self, mut p: EPre, store: &mut Store, account: &Account, now: u64, out: &mut Vec<DlOut>) {
+    #[allow(clippy::too_many_arguments)]
+    fn commit(&mut self, mut p: EPre, store: &mut Store, account: &Account, now: u64, rng: &mut dyn CryptoRng, out: &mut Vec<DlOut>) {
         let Some(mbytes) = p.manifest.take() else {
             self.pre = Some(p);
             self.fail_pre(AbortReason::Internal, true, out);
@@ -774,6 +855,10 @@ impl ELink {
         let label = padded_text(&p.label_n);
         let me = account.account_id;
         let device = p.device_n;
+        // what the copy needs to go on after a restart, from here on
+        let of = p.sess.as_ref().map(Session::resumable);
+        let secret = of.as_ref().and_then(|o| linkresume::out_seal(store, o, &device, rng));
+        let (port, history) = (self.port, p.copy_history);
         // one transaction: the manifest, N's marks (§4.3), and what is written here
         let r = account::accept_linked_manifest_with(store, &mbytes, &device, &p.sent, now, |tx| {
             tx.execute("INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version", [m.version as i64])?;
@@ -785,6 +870,9 @@ impl ELink {
                 )?;
             }
             tx.execute("INSERT INTO own_device (device_id, label, last_seen_ms) VALUES (?1, ?2, ?3) ON CONFLICT (device_id) DO UPDATE SET label = excluded.label", params![&device[..], &label, now as i64])?;
+            if let (Some(o), Some(s)) = (&of, &secret) {
+                linkresume::out_begin(tx, &device, s, o.th_hs(), port, history, now)?;
+            }
             Ok(())
         });
         if !matches!(r, Ok((ManifestDecision::Store { .. }, _))) {
@@ -839,6 +927,8 @@ impl ELink {
         let mut out = Vec::new();
         let Some(i) = self.copies.iter().position(|c| c.id == copy) else { return out };
         let c = &mut self.copies[i];
+        // if this can't be written, a start lists them anew: N leaves out what it has
+        let _ = linkresume::out_listed(store, &c.device, Some(&snapshot));
         c.conversations = snapshot.plan.len() as u32;
         c.sender = Some(HistorySender::with_txn(&snapshot.plan, self.txn_records));
         c.snapshot = Some(snapshot);
@@ -852,6 +942,7 @@ impl ELink {
         let mut out = Vec::new();
         let Some(i) = self.copies.iter().position(|c| c.id == copy) else { return out };
         let c = &mut self.copies[i];
+        let _ = linkresume::out_listed(store, &c.device, None);
         c.failed = true;
         c.sender = Some(HistorySender::with_txn(&[], self.txn_records));
         self.pump(i, store, now, &mut out);
@@ -874,7 +965,7 @@ impl ELink {
                 if r.is_err() {
                     abort_on(&mut self.wires, link, Some(sess), AbortReason::Internal, out);
                     c.sess = None;
-                    c.over = true;
+                    c.end(out);
                     return;
                 }
             }
@@ -884,7 +975,7 @@ impl ELink {
                 if let Err(r) = send_sealed(&mut self.wires, link, sess, &m, out) {
                     abort_on(&mut self.wires, link, Some(sess), r, out);
                     c.sess = None;
-                    c.over = true;
+                    c.end(out);
                     return;
                 }
             }
@@ -897,6 +988,7 @@ impl ELink {
     fn confirm_n(c: &mut ECopy, out: &mut Vec<DlOut>) {
         if !c.confirmed {
             c.confirmed = true;
+            out.push(DlOut::Note(Note::Confirmed { device: c.device }));
             out.push(ev(DlEvent::LinkDone { device: c.device }));
             if c.offered {
                 c.offered = false;
@@ -917,7 +1009,7 @@ impl ELink {
                 abort_on(&mut self.wires, link, Some(sess), reason_of(&e), out);
                 c.sess = None;
                 c.link = None;
-                c.over = true;
+                c.end(out);
                 return;
             }
         };
@@ -946,9 +1038,16 @@ impl ELink {
             _ if c.resuming => bad = true,
             SealedInner::HistoryAck(upto) => {
                 Self::confirm_n(c, out);
-                match c.sender.as_mut().map(|s| s.on_ack(upto)) {
+                let acked = c.sender.as_mut().map(|s| s.on_ack(upto));
+                if matches!(acked, Some(Ok(Acked::Continue)))
+                    && let Some(s) = c.sender.as_mut()
+                {
+                    // an ack that can't be written here comes a second time after a restart
+                    let _ = linkresume::out_progress(store, &c.device, c.snapshot.as_ref(), &s.progress(), now);
+                }
+                match acked {
                     Some(Ok(Acked::Done)) => {
-                        c.over = true;
+                        c.end(out);
                         if let Some(s) = c.sess.as_mut() {
                             s.close();
                         }
@@ -979,17 +1078,20 @@ impl ELink {
             abort_on(&mut self.wires, link, c.sess.as_mut(), AbortReason::BadRecord, out);
             c.sess = None;
             c.link = None;
-            c.over = true;
+            c.end(out);
             return;
         }
         self.pump(i, store, now, out);
     }
 
-    fn on_resume_hello(&mut self, link: LinkId, body: &[u8], now: u64, rng: &mut dyn CryptoRng, out: &mut Vec<DlOut>) {
+    fn on_resume_hello(&mut self, link: LinkId, body: &[u8], store: &mut Store, now: u64, rng: &mut dyn CryptoRng, out: &mut Vec<DlOut>) {
         let Ok(Some((i, sess, offer))) = on_resume_hello(&mut self.keepers, body, rng) else { return };
         let Some(c) = self.copies.get_mut(i) else { return };
         if c.over {
             return; // the copy ended: no answer
+        }
+        if let Some(k) = self.keepers.get(i) {
+            let _ = linkresume::out_seen(store, &c.device, k, now);
         }
         // a valid ResumeHello replaces the old session at once, even while its link is up
         if let Some(old) = c.sess.as_mut() {
@@ -1022,7 +1124,7 @@ impl ELink {
             }
             c.sess = None;
             c.link = None;
-            c.over = true;
+            c.end(&mut out);
             // removed: nothing more to decide about it
             c.confirmed = true;
             c.offered = false;
@@ -1088,7 +1190,7 @@ impl ELink {
                 if !c.over && !c.confirmed {
                     out.push(ev(DlEvent::HistoryCopied { conversations: 0, complete: false }));
                 }
-                c.over = true;
+                c.end(&mut out);
                 if !c.confirmed {
                     c.offered = true;
                     out.push(ev(DlEvent::OfferRemove { device: c.device }));
@@ -1153,6 +1255,10 @@ pub struct NLink {
     /// LAN identity until the link is over (§2.2), so a resume goes to that node only.
     link_peer: Option<[u8; 32]>,
     e_node: Option<[u8; 32]>,
+    /// E's node after a restart of E ([`Resumable::node_seed`]).
+    e_again: Option<[u8; 32]>,
+    /// E's device id, once the state is stored.
+    from: Option<[u8; 16]>,
     /// Another link to E's node that is up beside `link`: a resume takes it at once.
     e_other: Option<LinkId>,
     wires: HashMap<LinkId, Wire>,
@@ -1171,8 +1277,8 @@ pub struct NLink {
     conversations: u32,
     /// A drop after `Stored`: the resume, its window, and the hint being dialed.
     resume: Option<ResumeStart>,
-    /// The session whose `resume_secret` a resume uses, kept after a drop until the copy ends.
-    sess_for_resume: Option<Session>,
+    /// What a resume uses, from `Stored` until the copy ends.
+    of: Option<Resumable>,
     /// The resume window is open (since a drop, until a `ResumeOffer`): a further drop while it
     /// is, an unanswered attempt, does not start it again.
     window_open: bool,
@@ -1194,40 +1300,7 @@ impl NLink {
 
     /// Tests: another `HISTORY_TXN_RECORDS` (L8).
     pub fn with_txn(dir: &Path, code: &str, now: u64, txn: u32) -> (Self, Vec<DlOut>) {
-        let mut n = Self {
-            dir: dir.to_path_buf(),
-            code: None,
-            hints: Vec::new(),
-            stage: NStage::Over,
-            link: None,
-            next_hint: 1,
-            dialed_ms: now,
-            ups: 0,
-            spares: VecDeque::new(),
-            asked: false,
-            link_peer: None,
-            e_node: None,
-            e_other: None,
-            wires: HashMap::new(),
-            joiner: None,
-            sess: None,
-            hello_ms: now,
-            last_ms: now,
-            device: None,
-            spk: None,
-            reader: StateReader::new(),
-            items: Vec::new(),
-            pending: None,
-            account: None,
-            receiver: HistoryReceiver::new(txn),
-            importer: Importer::new(),
-            conversations: 0,
-            resume: None,
-            sess_for_resume: None,
-            window_open: false,
-            resume_until: 0,
-            redial: None,
-        };
+        let mut n = Self::empty(dir, now, txn);
         let mut out = Vec::new();
         let code = match LinkCode::from_text(code) {
             Ok(c) => c,
@@ -1249,6 +1322,83 @@ impl NLink {
         (n, out)
     }
 
+    fn empty(dir: &Path, now: u64, txn: u32) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            code: None,
+            hints: Vec::new(),
+            stage: NStage::Over,
+            link: None,
+            next_hint: 1,
+            dialed_ms: now,
+            ups: 0,
+            spares: VecDeque::new(),
+            asked: false,
+            link_peer: None,
+            e_node: None,
+            e_again: None,
+            from: None,
+            e_other: None,
+            wires: HashMap::new(),
+            joiner: None,
+            sess: None,
+            hello_ms: now,
+            last_ms: now,
+            device: None,
+            spk: None,
+            reader: StateReader::new(),
+            items: Vec::new(),
+            pending: None,
+            account: None,
+            receiver: HistoryReceiver::new(txn),
+            importer: Importer::new(),
+            conversations: 0,
+            resume: None,
+            of: None,
+            window_open: false,
+            resume_until: 0,
+            redial: None,
+        }
+    }
+
+    /// At a start with an account: the copy that was under way, if its window hasn't passed. It
+    /// dials at the next tick. A copy that isn't whole and won't be gives its event, at every start.
+    pub(crate) fn restore(store: &mut Store, account: &[u8; 32], now: u64) -> Result<(Option<Self>, Vec<DlOut>), hp_store::StoreError> {
+        Self::restore_with(store, account, now, HISTORY_TXN_RECORDS)
+    }
+
+    pub(crate) fn restore_with(store: &mut Store, account: &[u8; 32], now: u64, txn: u32) -> Result<(Option<Self>, Vec<DlOut>), hp_store::StoreError> {
+        let Some(c) = linkresume::in_load(store, now)? else { return Ok((None, Vec::new())) };
+        let Some(of) = c.of else {
+            return Ok((None, vec![DlOut::Note(Note::Incomplete), ev(DlEvent::HistoryCopied { conversations: c.conversations, complete: false })]));
+        };
+        let mut n = Self::empty(Path::new(""), now, txn);
+        n.stage = NStage::Copy;
+        n.account = Some(*account);
+        n.from = Some(c.from);
+        n.e_node = Some(c.e_node);
+        n.e_again = hp_link::identity::node_id_of(&of.node_seed()).ok();
+        n.of = Some(of);
+        n.hints = c.hints.iter().map(hint_addr).collect();
+        n.conversations = c.conversations;
+        n.receiver = HistoryReceiver::restored(c.upto, txn);
+        n.last_ms = c.last_ms;
+        n.window_open = true;
+        n.resume_until = c.until_ms;
+        n.redial = Some((0, now));
+        Ok((Some(n), Vec::new()))
+    }
+
+    /// The own device that the history comes from, while a copy is under way, was removed: the copy
+    /// ends (its row says so already).
+    pub fn device_removed(&mut self, device: &[u8; 16]) -> Vec<DlOut> {
+        let mut out = Vec::new();
+        if matches!(self.stage, NStage::Copy) && self.from.as_ref() == Some(device) {
+            self.abort(AbortReason::Cancelled, &mut out);
+        }
+        out
+    }
+
     /// The link to E, while one is up (tests: a drop on purpose).
     pub fn link(&self) -> Option<LinkId> {
         self.link
@@ -1260,8 +1410,9 @@ impl NLink {
         !matches!(self.stage, NStage::Over)
     }
 
-    /// The node stops. A link does not go on after a restart, so a store still waiting for E's
-    /// confirmation is closed and deleted now, not at the next start: it holds the account's keys.
+    /// The node stops. Before E's confirmation a link does not go on after a restart, so a store
+    /// still waiting for it is closed and deleted now, not at the next start: it holds the account's
+    /// keys. After it, the copy goes on at the next start.
     pub fn stop(mut self) {
         if let Some(p) = self.pending.take() {
             let _ = p.abandon();
@@ -1287,12 +1438,19 @@ impl NLink {
         }
         if matches!(self.stage, NStage::Copy) {
             // after the rename N stays linked
-            self.stage = NStage::Over;
-            self.sess = None;
+            self.incomplete(out);
             out.push(ev(DlEvent::HistoryIncomplete));
             return;
         }
         self.fail(Failure::Aborted(reason), out);
+    }
+
+    /// After the rename, the copy ends before its end: N stays linked, and its store says so.
+    fn incomplete(&mut self, out: &mut Vec<DlOut>) {
+        self.stage = NStage::Over;
+        self.sess = None;
+        self.of = None;
+        out.push(DlOut::Note(Note::Incomplete));
     }
 
     /// When the hint after the one just dialed goes, or N gives up if that was the last.
@@ -1336,8 +1494,8 @@ impl NLink {
 
     /// `ResumeHello` on `link`, a link to E's node (§2.7): fresh keys from `resume_secret`.
     fn say_resume(&mut self, link: LinkId, now: u64, rng: &mut dyn CryptoRng, out: &mut Vec<DlOut>) {
-        let Some(sess) = self.sess_for_resume.as_ref() else { return };
-        if let Ok((start, hello)) = sess.resume(rng) {
+        let Some(of) = self.of.as_ref() else { return };
+        if let Ok((start, hello)) = of.resume(rng) {
             self.link = Some(link);
             self.redial = None;
             self.resume = Some(start);
@@ -1372,7 +1530,7 @@ impl NLink {
             }
             // a dial of the code's that came up late: before the account, N has no other links
             NStage::Confirm | NStage::AccountHello | NStage::Answer | NStage::State if dialed => out.push(DlOut::Close(link)),
-            NStage::StoredSent | NStage::Copy if self.e_node.as_ref() == Some(peer) => {
+            NStage::StoredSent | NStage::Copy if self.e_node.as_ref() == Some(peer) || self.e_again.as_ref() == Some(peer) => {
                 if self.link.is_none() && self.redial.is_some() {
                     self.say_resume(link, now, rng, &mut out);
                 } else {
@@ -1507,7 +1665,7 @@ impl NLink {
 
     fn abort_received(&mut self, reason: AbortReason, out: &mut Vec<DlOut>) {
         if matches!(self.stage, NStage::Copy) {
-            self.stage = NStage::Over;
+            self.incomplete(out);
             out.push(ev(DlEvent::HistoryIncomplete));
         } else {
             self.fail(Failure::Aborted(reason), out);
@@ -1569,6 +1727,7 @@ impl NLink {
             return;
         };
         let items = core::mem::take(&mut self.items);
+        self.from = items.iter().find_map(|i| if let StateItem::LinkedBy(d) = i { Some(*d) } else { None });
         match Account::create_from_link_pending(&self.dir, vault, auth, rng, now, device, &spk_record, &spk_seed, items) {
             Ok((pending, account)) => {
                 self.account = Some(account.account_id);
@@ -1585,6 +1744,18 @@ impl NLink {
         }
         let Some(link) = self.link else { return };
         let Some(sess) = self.sess.as_mut() else { return };
+        // what the copy needs to go on after a restart, before E can confirm anything
+        let of = sess.resumable();
+        self.e_again = hp_link::identity::node_id_of(&of.node_seed()).ok();
+        let kept = match (self.pending.as_mut(), self.from, self.e_node, self.code.as_ref()) {
+            (Some(p), Some(from), Some(node), Some(code)) => linkresume::in_begin(p.store(), &of, &from, &node, &code.hints, now, rng).is_ok(),
+            _ => false,
+        };
+        if !kept {
+            self.abort(AbortReason::Internal, out);
+            return;
+        }
+        self.of = Some(of);
         if send_sealed(&mut self.wires, link, sess, &SealedInner::Stored(hash), out).is_err() {
             self.abort(AbortReason::Internal, out);
             return;
@@ -1627,8 +1798,12 @@ impl NLink {
         };
         let fin = Finish { own_account: self.account.unwrap_or([0; 32]), read_receipts: read_receipts_on(store) };
         for c in commits {
-            let importer = &mut self.importer;
-            let r = store.transaction(|tx, _| importer.import(tx, &c.items, c.last.then_some(&fin)));
+            let (importer, before) = (&mut self.importer, self.conversations);
+            let r = store.transaction(|tx, _| {
+                let imp = importer.import(tx, &c.items, c.last.then_some(&fin))?;
+                linkresume::in_commit(tx, c.upto, before + imp.conversations, c.last, now)?;
+                Ok(imp)
+            });
             let done = match r {
                 Ok(imp) => {
                     self.conversations += imp.conversations;
@@ -1658,8 +1833,8 @@ impl NLink {
                 // the final ack: the copy is over; resume_secret goes with the session
                 self.stage = NStage::Over;
                 self.sess = None;
-                self.sess_for_resume = None;
-                let _ = now;
+                self.of = None;
+                store.note_key_deletion();
                 out.push(ev(DlEvent::HistoryCopied { conversations: self.conversations, complete: true }));
                 return;
             }
@@ -1722,9 +1897,7 @@ impl NLink {
     fn drop_to_resume(&mut self, now: u64, out: &mut Vec<DlOut>) {
         match self.stage {
             NStage::StoredSent | NStage::Copy => {
-                if let Some(s) = self.sess.take() {
-                    self.sess_for_resume = Some(s);
-                }
+                self.sess = None;
                 self.resume = None;
                 // the window starts at each drop of a working session (Q-M5a-13)
                 if !self.window_open {
@@ -1801,11 +1974,10 @@ impl NLink {
                 } else if self.link.is_none() {
                     if now >= self.resume_until {
                         if matches!(self.stage, NStage::Copy) {
-                            self.stage = NStage::Over;
-                            self.sess_for_resume = None;
+                            self.incomplete(&mut out);
                             out.push(ev(DlEvent::HistoryCopied { conversations: self.conversations, complete: false }));
                         } else {
-                            self.sess_for_resume = None;
+                            self.of = None;
                             self.fail(Failure::NotConfirmed, &mut out);
                         }
                     } else if let Some(l) = self.e_other.take() {

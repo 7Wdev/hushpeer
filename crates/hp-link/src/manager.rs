@@ -60,11 +60,14 @@ pub struct ManagerConfig {
     /// Port of the first identity's endpoint (0: random). Tests only; rotated identities always
     /// take a random port.
     pub port: u16,
+    /// M5a §2.7: the first identity is this seed's ([`NodeIdentity::from_seed`]), at this port if
+    /// it is free: the one the device had before it restarted during a history copy.
+    pub again: Option<(hp_crypto::SecretBytes<32>, u16)>,
 }
 
 impl ManagerConfig {
     pub fn lan(lan: Vec<LanIf>) -> Self {
-        Self { bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED), lan, discovery: true, rotation: NODE_KEY_ROTATION_LAN, metered: false, port: 0 }
+        Self { bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED), lan, discovery: true, rotation: NODE_KEY_ROTATION_LAN, metered: false, port: 0, again: None }
     }
 }
 
@@ -270,11 +273,19 @@ pub struct LinkManager;
 
 impl LinkManager {
     /// Starts the manager on the current tokio runtime.
-    pub fn start(cfg: ManagerConfig, mut rng: Box<dyn CryptoRng + Send>, now_ms: u64) -> Result<(ManagerHandle, mpsc::UnboundedReceiver<LinkEvent>), LinkError> {
+    pub fn start(mut cfg: ManagerConfig, mut rng: Box<dyn CryptoRng + Send>, now_ms: u64) -> Result<(ManagerHandle, mpsc::UnboundedReceiver<LinkEvent>), LinkError> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let local = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let first = new_gen(0, now_ms, SocketAddr::new(cfg.bind, cfg.port), &mut *rng)?;
+        let first = match cfg.again.take() {
+            Some((seed, port)) => {
+                let id = || NodeIdentity::from_seed(0, now_ms, &crate::tls::provider(), &seed).map_err(|_| LinkError::Tls("identity".into()));
+                let port = if cfg.port == 0 { port } else { cfg.port };
+                // the port of before may be taken by now: the new device then finds this one by mDNS
+                bind_gen(id()?, SocketAddr::new(cfg.bind, port)).or_else(|_| bind_gen(id()?, SocketAddr::new(cfg.bind, 0)))?
+            }
+            None => new_gen(0, now_ms, SocketAddr::new(cfg.bind, cfg.port), &mut *rng)?,
+        };
         if let (Ok(mut l), Ok(a)) = (local.lock(), first.node.local_addr()) {
             *l = vec![a];
         }
@@ -318,6 +329,10 @@ fn discover(lan: &[LanIf], cur: &Gen) -> Result<(Mdns, mpsc::UnboundedReceiver<M
 
 fn new_gen(generation: u32, now_ms: u64, bind: SocketAddr, rng: &mut (dyn CryptoRng + Send)) -> Result<Gen, LinkError> {
     let id = NodeIdentity::generate(generation, now_ms, &crate::tls::provider(), rng).map_err(|_| LinkError::Tls("identity".into()))?;
+    bind_gen(id, bind)
+}
+
+fn bind_gen(id: NodeIdentity, bind: SocketAddr) -> Result<Gen, LinkError> {
     let instance = id.instance();
     let node = Arc::new(QuicNode::bind(id, bind)?);
     Ok(Gen { node, instance, retire_at: None })

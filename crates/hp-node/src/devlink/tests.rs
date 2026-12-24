@@ -42,6 +42,17 @@ enum Cut {
     AfterHistory(usize),
     /// Lose every frame from N after this many history acks reached E (the final ack among them).
     AcksAfter(usize),
+    /// Take the link down once this many frames have reached N since its store is in place.
+    AtFrame(usize),
+}
+
+/// What is killed when a cut takes the link down, and started again from its store alone.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kill {
+    Nobody,
+    E,
+    N,
+    Both,
 }
 
 pub(crate) struct Pair {
@@ -68,8 +79,15 @@ pub(crate) struct Pair {
     pub(crate) published: usize,
     nodes: usize,
     cut: Cut,
-    /// E restarts (a fresh driver, nothing in memory) when the cut takes the link down.
-    restart_e: bool,
+    kill: Kill,
+    /// More cuts, one after the other: after how many further frames, and what is killed.
+    then: VecDeque<(usize, Kill)>,
+    /// How long the killed ones stay off.
+    off_ms: u64,
+    txn: u32,
+    /// E's node: another one after a restart.
+    e_node: [u8; 32],
+    frames_in: usize,
     /// E's snapshot fails.
     no_snapshot: bool,
     /// N cannot reach E again after the cut.
@@ -143,7 +161,12 @@ impl Pair {
             published: 0,
             nodes: 0,
             cut: Cut::None,
-            restart_e: false,
+            kill: Kill::Nobody,
+            then: VecDeque::new(),
+            off_ms: 0,
+            txn,
+            e_node: E_NODE,
+            frames_in: 0,
             no_snapshot: false,
             gone_after_cut: false,
             e_skew: 0,
@@ -179,6 +202,7 @@ impl Pair {
                     assert!(!prekey.is_empty());
                     self.published += 1;
                 }
+                DlOut::Note(n) => note(&mut self.es, n),
                 other => panic!("E does not ask for {other:?}"),
             }
         }
@@ -197,6 +221,7 @@ impl Pair {
                 DlOut::Ready(s, _) => self.ns = Some(*s),
                 DlOut::Nodes(v) => self.nodes += v.len(),
                 DlOut::Effects(_) => {}
+                DlOut::Note(n) => note(self.ns.as_mut().unwrap(), n),
                 other => panic!("N does not ask for {other:?}"),
             }
         }
@@ -206,7 +231,7 @@ impl Pair {
         let (el, nl) = (self.next_id, self.next_id + 100);
         self.next_id += 1;
         self.up = Some((el, nl));
-        let out = self.n.on_link_up(nl, &E_NODE, true, true, self.now, &mut self.rng);
+        let out = self.n.on_link_up(nl, &self.e_node, true, true, self.now, &mut self.rng);
         self.on_n_out(out);
     }
 
@@ -218,6 +243,65 @@ impl Pair {
         self.on_e_out(out);
         let out = self.n.on_link_down(nl, self.now.wrapping_add(self.n_skew));
         self.on_n_out(out);
+    }
+
+    /// The cut: the link goes down, and what is to be killed starts again.
+    fn cut_now(&mut self) {
+        self.cut = Cut::None;
+        self.down();
+        if self.kill != Kill::Nobody {
+            self.now += self.off_ms;
+        }
+        if matches!(self.kill, Kill::E | Kill::Both) {
+            self.start_e();
+        }
+        if matches!(self.kill, Kill::N | Kill::Both) {
+            self.start_n();
+        }
+        if self.gone_after_cut {
+            self.reachable = false;
+        }
+        if let Some((k, kill)) = self.then.pop_front() {
+            self.frames_in = 0;
+            self.cut = Cut::AtFrame(k);
+            self.kill = kill;
+        }
+    }
+
+    /// E is killed and starts again: nothing but its store.
+    fn start_e(&mut self) {
+        self.e = ELink::with_txn(self.txn);
+        if let Some((seed, port)) = self.e.restore(&mut self.es, &self.ea.account_id, self.now).unwrap() {
+            assert_eq!(port, 4000, "the port the code named");
+            self.e_node = hp_link::identity::node_id_of(&seed).unwrap();
+            assert_ne!(self.e_node, E_NODE);
+        }
+    }
+
+    /// N is killed and starts again, its database read from the disk.
+    fn start_n(&mut self) {
+        drop(self.ns.take().expect("N's store is in place"));
+        let mut s = Store::open(&self.ndir, &mut self.nvault, &mut NoAuth).unwrap();
+        let (n, outs) = NLink::restore_with(&mut s, &self.ea.account_id, self.now, self.txn).unwrap();
+        self.ns = Some(s);
+        self.n = n.unwrap_or_else(|| NLink::empty(Path::new(""), self.now, self.txn));
+        self.dials = 0;
+        self.on_n_out(outs);
+    }
+
+    fn rows(s: &Store) -> [i64; 3] {
+        ["history_out", "history_out_conv", "history_in"].map(|t| s.conn().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0)).unwrap())
+    }
+
+    /// The copy ended whole, each message once, and nothing of it is left to resume from.
+    fn whole(&self, msgs: i64, what: &str) {
+        assert!(self.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, conversations: 1 })), "{what}: {:?}", self.n_ev);
+        assert!(self.e_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, .. })), "{what}: {:?}", self.e_ev);
+        assert!(!self.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: false, .. } | DlEvent::HistoryIncomplete)), "{what}: {:?}", self.n_ev);
+        assert!(!self.e_ev.iter().any(|e| matches!(e, DlEvent::OfferRemove { .. })), "{what}: {:?}", self.e_ev);
+        assert_eq!((self.n_messages(), self.nodes as i64), (msgs, msgs), "{what}: each message once");
+        assert_eq!((Self::rows(&self.es), Self::rows(self.ns.as_ref().unwrap())), ([0; 3], [0; 3]), "{what}: the rows are gone");
+        assert!(!self.n.active() && !self.e.in_session(), "{what}");
     }
 
     /// A link without history up to its last message: N's final ack is in `lost`, not at E.
@@ -249,6 +333,7 @@ impl Pair {
                 // what kind of message, for the cuts: the part header's type, then its first byte
                 let sealed = b.get(1) == Some(&msg_type::SEALED);
                 let out = self.n.on_frame(nl, &b, self.ns.as_mut(), &mut self.nvault, &mut NoAuth, self.now, &mut self.rng);
+                self.frames_in += usize::from(self.ns.is_some());
                 let history = sealed && out.iter().any(|o| matches!(o, DlOut::Nodes(_)) || matches!(o, DlOut::Event(DlEvent::Linked)));
                 self.on_n_out(out);
                 if history {
@@ -257,15 +342,11 @@ impl Pair {
                         self.es.conn().execute("UPDATE message SET expires_ms = ?1 WHERE message_id = ?2", params![self.now as i64, &1u64.to_be_bytes()[..]]).unwrap();
                     }
                     if self.cut == Cut::AfterHistory(self.history_in) {
-                        self.cut = Cut::None;
-                        self.down();
-                        if self.restart_e {
-                            self.e = ELink::new();
-                        }
-                        if self.gone_after_cut {
-                            self.reachable = false;
-                        }
+                        self.cut_now();
                     }
+                }
+                if self.cut == Cut::AtFrame(self.frames_in) {
+                    self.cut_now();
                 }
                 continue;
             }
@@ -430,14 +511,194 @@ fn a_drop_during_the_history_resumes_and_completes() {
     assert!(!p.e_ev.iter().any(|e| matches!(e, DlEvent::OfferRemove { .. })));
 }
 
-/// orch, 6c: E's keeper lives in memory only. After E restarts, N's `ResumeHello` gets no answer,
-/// and N, already renamed, ends linked with the copy incomplete; E's new driver holds nothing.
+/// L5 over a restart (orch, issue #1, 8005789664; the Stand-in's phone, 8005764887): either end is
+/// killed during the copy, or both, right after a commit whose ack is lost with the link, or with a
+/// batch half received. Each starts again from its store alone, and the copy ends whole.
 #[test]
-fn after_e_restarts_n_ends_linked_with_the_copy_incomplete() {
+fn a_copy_goes_on_after_a_restart_of_either_end_or_of_both() {
+    for kill in [Kill::E, Kill::N, Kill::Both] {
+        for cut in [Cut::AfterHistory(1), Cut::AfterHistory(4), Cut::AtFrame(1), Cut::AtFrame(7), Cut::AtFrame(150), Cut::AtFrame(333), Cut::AtFrame(700)] {
+            let what = match cut {
+                Cut::AfterHistory(k) => format!("{kill:?} killed after commit {k}"),
+                Cut::AtFrame(k) => format!("{kill:?} killed at frame {k}"),
+                _ => unreachable!(),
+            };
+            let mut p = Pair::new(400, 2_000, 50);
+            p.cut = cut;
+            p.kill = kill;
+            p.off_ms = 60_000;
+            p.confirm(true);
+            assert!(p.cut == Cut::None, "{what}: control: it was cut");
+            p.wait(15_000);
+            p.whole(400, &what);
+        }
+    }
+}
+
+/// Killed again and again, each time a little later: at the end nothing is missing or twice.
+#[test]
+fn a_copy_that_is_killed_again_and_again_ends_whole() {
+    let mut p = Pair::new(400, 2_000, 50);
+    p.cut = Cut::AtFrame(100);
+    p.kill = Kill::Both;
+    p.off_ms = 10_000;
+    // some of them before the resume has brought anything new
+    p.then = [(120, Kill::N), (3, Kill::E), (150, Kill::Both), (40, Kill::N), (1, Kill::Both), (97, Kill::E), (160, Kill::Both)].into();
+    p.confirm(true);
+    p.wait(120_000);
+    assert!(p.then.is_empty() && p.cut == Cut::None, "control: {} left", p.then.len());
+    p.whole(400, "again and again");
+}
+
+/// A message longer than one record, with the ack point inside it: a kill there leaves no half of it.
+#[test]
+fn a_kill_inside_a_long_message_leaves_no_half_of_it() {
+    for kill in [Kill::E, Kill::N, Kill::Both] {
+        for at in [1, 160, 175, 300, 640] {
+            let mut p = Pair::new(12, 64_000, 1);
+            p.cut = Cut::AtFrame(at);
+            p.kill = kill;
+            p.confirm(true);
+            assert!(p.cut == Cut::None, "control: it was cut at {at}");
+            p.wait(15_000);
+            p.whole(12, &format!("{kill:?} at {at}"));
+        }
+    }
+}
+
+/// A copy without history, killed before the final ack is at E: it ends, and E has its verdict.
+#[test]
+fn a_link_without_history_ends_after_a_restart() {
+    for kill in [Kill::E, Kill::N, Kill::Both] {
+        let mut p = Pair::new(5, 100, HISTORY_TXN_RECORDS);
+        p.confirm_but_the_final_ack();
+        assert_eq!(Pair::rows(&p.es)[0], 1);
+        p.kill = kill;
+        p.cut_now();
+        p.wait(2_000);
+        // N had stored the end: it has nothing to resume, and shows up as an own device
+        let out = p.e.seen_device(&p.ea.account_id, &p.e.copies.first().expect("E waits").device.clone());
+        p.on_e_out(out);
+        p.wait(ms(HISTORY_RESUME) + 2_000);
+        assert!(p.e_ev.iter().any(|e| matches!(e, DlEvent::LinkDone { .. })), "{kill:?}");
+        assert!(!p.e_ev.iter().any(|e| matches!(e, DlEvent::OfferRemove { .. })), "{kill:?}: {:?}", p.e_ev);
+        assert_eq!((Pair::rows(&p.es), Pair::rows(p.ns.as_ref().unwrap())), ([0; 3], [0; 3]), "{kill:?}");
+    }
+}
+
+/// The time runs out: the secrets go, N's store says that its history isn't whole, and every start
+/// says so.
+#[test]
+fn a_copy_that_is_off_too_long_is_marked_for_good() {
+    let secret = |s: &Store, t: &str| s.conn().query_row(&format!("SELECT count(*) FROM {t} WHERE secret_sealed IS NOT NULL"), [], |r| r.get::<_, i64>(0)).unwrap();
     let mut p = Pair::new(400, 2_000, 50);
     p.cut = Cut::AfterHistory(3);
-    p.restart_e = true;
+    p.kill = Kill::Both;
+    p.off_ms = ms(HISTORY_RESUME);
     p.confirm(true);
+    let said = |p: &Pair| p.n_ev.iter().filter(|e| matches!(e, DlEvent::HistoryCopied { complete: false, .. })).count();
+    assert_eq!(said(&p), 1, "at the start");
+    p.wait(2_000);
+    assert_eq!((secret(&p.es, "history_out"), secret(p.ns.as_ref().unwrap(), "history_in")), (0, 0));
+    assert_eq!((Pair::rows(&p.es), Pair::rows(p.ns.as_ref().unwrap())), ([1, 0, 0], [0, 0, 1]), "E's verdict is open: no ack had reached it");
+    for n in 2..4 {
+        p.now += 86_400_000;
+        p.start_n();
+        assert_eq!(said(&p), n, "and at each one after it");
+        assert!(!p.n.active());
+    }
+    // the same when the time runs out while the device is on
+    let mut p = Pair::new(400, 2_000, 50);
+    p.confirm_and_lose_the_link_in_the_copy();
+    p.wait(ms(HISTORY_RESUME) + 2_000);
+    assert_eq!((said(&p), secret(p.ns.as_ref().unwrap(), "history_in"), secret(&p.es, "history_out")), (1, 0, 0));
+    p.start_n();
+    assert_eq!(said(&p), 2);
+}
+
+/// E restarts before N has ever shown that it is there, and the window passes: E still offers to
+/// remove it, at each start, until N shows up.
+#[test]
+fn an_open_verdict_outlives_a_restart_of_e() {
+    let mut p = Pair::new(400, 2_000, 50);
+    p.cut = Cut::AfterHistory(1);
+    p.gone_after_cut = true;
+    p.kill = Kill::E;
+    p.confirm(true);
+    let offers = |p: &Pair| p.e_ev.iter().filter(|e| matches!(e, DlEvent::OfferRemove { .. })).count();
+    p.wait(ms(HISTORY_RESUME) - 5_000);
+    assert_eq!(offers(&p), 0);
+    p.wait(7_000);
+    assert_eq!((offers(&p), Pair::rows(&p.es)), (1, [1, 0, 0]));
+    p.start_e();
+    p.wait(1_000);
+    assert_eq!(offers(&p), 2);
+    let d = p.e.copies[0].device;
+    let out = p.e.seen_device(&p.ea.account_id, &d);
+    p.on_e_out(out);
+    p.wait(1_000);
+    assert!(p.e_ev.iter().any(|e| matches!(e, DlEvent::OfferWithdrawn { .. })));
+    p.start_e();
+    p.wait(1_000);
+    assert_eq!((offers(&p), Pair::rows(&p.es)), (2, [0; 3]));
+}
+
+/// Either device is removed during the copy: nothing is left at E, and N's copy counts as not whole.
+#[test]
+fn a_removed_device_takes_the_copy_with_it() {
+    let mut p = Pair::new(400, 2_000, 50);
+    p.confirm_and_lose_the_link_in_the_copy();
+    let own = p.ea.account_id;
+    let (e, n) = (p.ea.device.device_id, p.e.copies[0].device);
+    let keys = p.ea.aik(&p.es, &mut p.evault, &mut NoAuth).unwrap();
+    let (cur, _) = account::load_manifest(&p.es, &own).unwrap().unwrap();
+    let without = |d: [u8; 16], rng: &mut TestRng| {
+        let left: Vec<_> = cur.devices.iter().filter(|x| x.device_id != d).cloned().collect();
+        hp_identity::manifest::build_manifest(&keys.aik, left, vec![d], cur.version, p.now / 1_000, rng).unwrap()
+    };
+    let (no_n, no_e) = (without(n, &mut p.rng), without(e, &mut p.rng));
+    // a device of the same id in a contact's manifest is no own device
+    assert_eq!((Pair::rows(&p.es)[0], Pair::rows(p.ns.as_ref().unwrap())[2]), (1, 1));
+    account::accept_manifest(&mut p.es, &no_n, Some(&own), p.now).unwrap();
+    assert_eq!(Pair::rows(&p.es), [0; 3]);
+    account::accept_manifest(p.ns.as_mut().unwrap(), &no_e, Some(&own), p.now).unwrap();
+    let out = p.n.device_removed(&e);
+    p.on_n_out(out);
+    assert!(!p.n.active() && p.n_ev.contains(&DlEvent::HistoryIncomplete));
+    let left: Option<Vec<u8>> = p.ns.as_ref().unwrap().conn().query_row("SELECT secret_sealed FROM history_in", [], |r| r.get(0)).unwrap();
+    assert!(left.is_none());
+}
+
+/// A nonce that E has answered gets no second answer, also after a restart; and E answers no
+/// `ResumeHello` for a copy that is over.
+#[test]
+fn a_replayed_resume_hello_gets_no_answer_after_a_restart() {
+    let mut p = Pair::new(400, 2_000, 50);
+    p.confirm_and_lose_the_link_in_the_copy();
+    p.kill = Kill::E;
+    p.cut_now();
+    p.reachable = false;
+    let (_, hello) = p.n.of.as_ref().unwrap().resume(&mut p.rng).unwrap();
+    let body = DevlinkPart { msg_type: msg_type::RESUME_HELLO, msg_seq: 0, part: 0, parts: 1, data: hello.1.clone() }.encode().unwrap();
+    let answers = |p: &mut Pair, link: u64| {
+        let out = p.e.on_frame(link, &body, &mut p.es, &p.ea, p.now, &mut p.rng);
+        out.iter().filter(|o| matches!(o, DlOut::Frame { .. })).count()
+    };
+    assert_eq!(answers(&mut p, 901), 1);
+    assert_eq!(answers(&mut p, 902), 0, "control: in memory");
+    p.start_e();
+    assert_eq!(answers(&mut p, 903), 0);
+}
+
+/// E's half of the copy is gone: N's `ResumeHello` gets no answer, and N, already renamed, ends
+/// linked with the copy incomplete.
+#[test]
+fn when_e_has_no_half_any_more_n_ends_linked_with_the_copy_incomplete() {
+    let mut p = Pair::new(400, 2_000, 50);
+    p.confirm_and_lose_the_link_in_the_copy();
+    p.es.conn().execute("DELETE FROM history_out", []).unwrap();
+    p.reachable = true;
+    p.start_e();
     p.wait(ms(HISTORY_RESUME) + 2_000);
     assert!(p.n_ev.contains(&DlEvent::Linked), "renamed before the drop");
     assert!(p.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: false, .. })), "{:?}", p.n_ev);

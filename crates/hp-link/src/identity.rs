@@ -32,6 +32,11 @@ pub fn node_id_from_spki(spki: &[u8]) -> Option<NodeId> {
     Some(k)
 }
 
+/// The node id of [`NodeIdentity::from_seed`].
+pub fn node_id_of(seed: &SecretBytes<32>) -> Result<NodeId, IdentityError> {
+    NodeIdentity::from_seed(0, 0, &crate::tls::provider(), seed).map(|i| i.ed_pk)
+}
+
 /// One generation of the node identity. Secret; not `Clone`, not `Debug` beyond the name.
 pub struct NodeIdentity {
     pub generation: u32,
@@ -55,6 +60,16 @@ impl NodeIdentity {
     pub fn generate(generation: u32, created_ms: u64, provider: &rustls::crypto::CryptoProvider, rng: &mut dyn CryptoRng) -> Result<Self, IdentityError> {
         let r_ed = SecretBytes::<32>::random(rng);
         let r_x = SecretBytes::<32>::random(rng);
+        Self::from_secrets(generation, created_ms, provider, &r_ed, &r_x)
+    }
+
+    /// The pair of `seed`, the same every time: a device that restarted during a device link's
+    /// history copy is found again by the new device, which knows the seed too (M5a §2.7).
+    pub fn from_seed(generation: u32, created_ms: u64, provider: &rustls::crypto::CryptoProvider, seed: &SecretBytes<32>) -> Result<Self, IdentityError> {
+        Self::from_secrets(generation, created_ms, provider, seed, seed)
+    }
+
+    fn from_secrets(generation: u32, created_ms: u64, provider: &rustls::crypto::CryptoProvider, r_ed: &SecretBytes<32>, r_x: &SecretBytes<32>) -> Result<Self, IdentityError> {
         let seed_ed = derive_key::<32>(&labels::LINK_NODE_ED, r_ed.expose_secret());
         let seed_x = derive_key::<32>(&labels::LINK_NODE_X, r_x.expose_secret());
         let mut der = Zeroizing::new(Vec::with_capacity(48));
