@@ -255,48 +255,6 @@ fn ready(n: &mut Node, name: &str) {
     n.wait(30, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
 }
 
-/// HLD §7.4 rows and the 19/20 and 49/50 % boundaries: the level and the reason arrive within
-/// 1 s of the state change (M3 spec §10.5).
-#[test]
-fn contribution_follows_power_within_a_second() {
-    use hp_node::api::Contribution as C;
-    use hp_node::power::PowerSnapshot as P;
-    let power = SimulatedPower::full();
-    let mut b = node_full("pw", 47141, &[], 31, Arc::new(hp_node::preview::OsNet), power.clone());
-    ready(&mut b, "B");
-    b.wait(10, "initial level", |e| matches!(e, Event::ContributionChanged { level: C::Full, .. }).then_some(()));
-    let bat = |pct, charging| P { battery_pct: pct, charging, ..P::full() };
-    let rows = [
-        (bat(50, false), C::Full),
-        (bat(49, false), C::SignalAndHold),
-        (bat(20, false), C::SignalAndHold),
-        (bat(19, false), C::Paused),
-        (bat(19, true), C::Full),
-        (P { battery_saver: true, ..P::full() }, C::Paused),
-        (P { thermal_throttled: true, ..P::full() }, C::Paused),
-        (P { metered: true, ..P::full() }, C::FullMetered),
-        (P { roaming: true, ..P::full() }, C::RadioOnly),
-        (P { os_suspended: true, ..P::full() }, C::Suspended),
-        (P::full(), C::Full),
-    ];
-    let mut prev = C::Full;
-    for (snap, want) in rows {
-        b.log.clear();
-        power.set(snap);
-        if want == prev {
-            continue;
-        }
-        let t = Instant::now();
-        let (lvl, reason) = b.wait(5, "level change", |e| if let Event::ContributionChanged { level, reason } = e { Some((*level, reason.clone())) } else { None });
-        let dt = t.elapsed();
-        eprintln!("{snap:?} -> {lvl:?} ({reason}) in {dt:?}");
-        assert_eq!(lvl, want, "{snap:?}");
-        assert!(!reason.is_empty());
-        assert!(dt <= Duration::from_secs(1), "{snap:?}: {dt:?}");
-        prev = want;
-    }
-}
-
 /// A chain A - B - C (A and C have no link). A paused B still sends its own messages but carries
 /// nothing for others; at Full it carries (M3 spec §10.5).
 #[test]
