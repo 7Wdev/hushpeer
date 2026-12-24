@@ -74,7 +74,7 @@ HLink (§7.1) is unchanged. So are group per-message signatures (§10.3) and eve
 4. **Layouts** (`hp-wire`, `hp-identity`), as S7 §9.3 and §9.5:
    - the signed prekey record, 6 860 B;
    - the invite prekey: plaintext 7 143 B, sealed 7 185 B;
-   - the setup message: contact 7 184 B, invite 9 280 B;
+   - the setup message: contact 7 184 B, invite 9 280 B (7 176 B and 9 296 B since the cover, M1b §6.4);
    - the contact request, 9 310 B = 24 fragments;
    - the manifest with the 2 016 B `aik_pub` and 11 229 B `sig_aik`: 16 513 B for one device, up to 39 593 B.
 5. **Setup** (`hp-session`), as S7 §9.3: steps 2 and 3 change, and steps 4–13 do not. The HQC secret enters `K1` and `S` only through `ss_s`. M1b §2.4's draw table gets S7's new rows.

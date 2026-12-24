@@ -172,7 +172,7 @@ positions(tag, p)  = [ u16_be(h[2i .. 2i+2]) & 0x7FFF  for i in 0..4 ]     (15-b
 
 ### 4.1 Commit
 
-- `ack_commit = BLAKE3(ack_secret)[0..8]`, written in tag slot 4 (the fifth slot).
+- `ack_commit = BLAKE3(ack_secret)[0..8]`, written in tag slot 4 (the fifth slot). *(2026-12-24, text for review, with the cover, M1b §6.7: the envelope's secret goes through slot 0 first, `ack_t = DERIVE(SESSION_ACK_TAG, ack_secret ‖ slot 0, 16)`. `ack_t` is what the commitment is of and what goes round, wherever this document says `ack_secret` outside of §4.2.)*
 - **Routing never reads slot 4**: filters and `mine()` look at slots 0–3 only.
 
 ### 4.2 Secrets (`hp-session` export; additive)
@@ -234,17 +234,18 @@ What a stranger learns with an offer a second, of 1 000 bundles held, an author'
 | Field | Ratchet message (text, pointer, ack, setup `F`) | Fragment of a setup or contact request | Content chunk |
 |---|---|---|---|
 | `kind` | msg | msg | msg |
-| `priority` | 2 ⚑ (Q5) | 0 | 3 ⚑ |
-| `copies` | `SPRAY_COPIES` (8) | `SPRAY_COPIES_PRIORITY` (12) | 8 |
+| `priority` | 2 ⚑ (Q5) | 2 | 2 |
+| `copies` | `SPRAY_COPIES` (8) | 8 | 8 |
 | `hops_left` | `BUNDLE_HOPS_INITIAL` | same | same |
-| `expiry` | `now_min + 72·60` | same | same |
+| `expiry` | `now_min + 72·60`, less a drawn part (M5a §5.3 rule 5) | same | same |
 | tags 0–3 | recipient device tag; 3 mailbox tags (§5.2) | contact mode: as a ratchet message. Invite mode: `invite_tag`, then up to 3 of the inviter's mailbox tags for the epoch (M1a invite bundle rows) | account tag; 3 mailbox tags (§5.3, C1) |
 | tag 4 | `ack_commit` | `ack_commit` of fragment `i` | random |
-| payload | the 408 B envelope | the 408 B envelope | the 408 B envelope |
+| payload | 408 B: the 400 B envelope under its cover (M1b §6.7) | same | same |
 | postage | minted to `RouteParams.min_postage_msg` | same | same |
 
+- **The same start values for every envelope** *(2026-12-24; M1b §6.7)*, as built since M3 (`outbound::unstamped_with`). The table had priority 0 and 12 copies for fragments and priority 3 for chunks: values that say what is in the bundle.
 - **Fixed by M0 §6.2**: `bundle_id` (over the immutable bytes) and the random fill of unused tag slots.
-- **Back**: a received bundle's payload is the envelope, handed to `hp-session` unchanged when `mine()` matches an own device or account tag (§7.5).
+- **Back**: a received bundle's payload is the envelope under its cover (M1b §6.7), taken off by the node with the tag in slot 0 and handed to `hp-session` unchanged when `mine()` matches an own device or account tag (§7.5).
 
 ### 5.2 Mailbox tags of a bundle
 
@@ -514,7 +515,7 @@ pub enum Input {
 }
 pub enum Output {
     Frame { link: LinkId, plaintext: Vec<u8> },
-    ToSession { envelope: [u8; 408], bundle_id: [u8; 16] },
+    ToSession { envelope: [u8; 408], bundle_id: [u8; 16] },   // 408 B: with the cover (M1b §6.7)
     OracleSend { bundle: Bundle },                   // an online device's hand-over (§12.6)
     Event(RouteEvent),                               // metrics: transfers by case, purges, evictions, probes
 }

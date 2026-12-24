@@ -18,7 +18,7 @@ Brief: `docs/briefs/M3-link-node-api.md`. Spike: `docs/spikes/quic-lan.md`. Step
 | V5 | HLD §16 row M3 "two desktops" | The PC and the Galaxy S25 Ultra (`hp-cli` over `adb shell`). | Brief decision 1. |
 | V6 | HLD §6.5 typing indicator "sent only when a live flow to the peer exists" | In M3 a "live flow" is a **direct LAN link** to a device of the peer account, recognised by the peer's interest filter matching that device's current device tag (§6.7). The indicator is a ratchet-sealed device message of a new `dtype` (Ephemeral) in a `Flow` frame on that link. It is never a bundle and never enters the graph. M4 generalises flows. | Flows (`hp-net`) are M4. |
 | V7 | HLD §6.5 link preview "and one image" | Title and description only; the image waits for PRM (M7). HLD §6.5 says so. | Brief decision 8. |
-| V8 | HLD §7.5 caching of the invite bundle (anchors, mailboxes, DHT) | Added for LAN: the inviter's router holds the sealed invite bundle as an **own bundle on `invite_tag`**, so a joiner on the same LAN, listening on that tag after opening the link, receives it by case D. Anchors and the DHT come in M4. | It is the only serverless way for a LAN joiner to fetch the invite bundle. It uses `hp-route` unchanged. |
+| V8 | HLD §7.5 caching of the invite bundle (anchors, mailboxes, DHT) | Added for LAN: the inviter's router holds the sealed invite bundle as an **own bundle on the LAN tag of the invite** (§14, item 3; not on `invite_tag`), so a joiner on the same LAN, listening on that tag after opening the link, receives it by case D. Anchors and the DHT come in M4. | It is the only serverless way for a LAN joiner to fetch the invite bundle. It uses `hp-route` unchanged. |
 | V9 | M1b §11 "an envelope leaves `outbox` when … the router has taken it"; open item "two commits per send" | The outbox becomes the **own-bundle store**. A row keeps its envelope, then its built bundle, until the bundle's routing ack or its expiry. Rows get their bundle bytes in the engine's *next* transaction, so a send costs **one** commit (§5.3). | Decision 7 (batched releases), and own bundles must survive a restart, for example while the phone's Wi-Fi is off. |
 
 ### 0.2 Decisions of the brief recorded here (not reopened)
@@ -379,9 +379,9 @@ loop:
 | `hops_left` | `BUNDLE_HOPS_INITIAL` |
 | `copies` | `SPRAY_COPIES` |
 | `expiry` | `now + 72 h`, less a drawn part of up to 6 h (M5a §5.3 rule 5); with mailbox tags `now + 30 d`, less the same |
-| tag slot 0 | the recipient device's current device tag (from its address key set). Content chunks: the account tag. Contact requests and invite bundles: `invite_tag`. |
+| tag slot 0 | the recipient device's current device tag (from its address key set). Content chunks: the account tag. Contact requests: `invite_tag`. Invite bundles: the invite's LAN tag. All of them: the table in M1b §6.7. |
 | tag slots 1–3 | random (Q3) |
-| tag slot 4 | `ack_commit` (ratchet envelopes and fragments), otherwise random |
+| tag slot 4 | `ack_commit` (ratchet envelopes and fragments; of the ack for this slot 0, M1b §6.7), otherwise random |
 | postage | `POSTAGE_BITS_MSG` (22), minted on `spawn_blocking`. Invite and request bundles use `postage_bits_for(kind)` (M1a). |
 
 The builder is one pure function, `hp_node::outbound::build(envelope, dest, now, rng) -> Bundle`, which replaces the M2 simulator's copy. `hp-sim` switches to it in the same change, and its A1 result hash must not change; if it does, the difference is reported.
@@ -400,14 +400,14 @@ The builder is one pure function, `hp_node::outbound::build(envelope, dest, now,
 - **Router sources.** `SetSources { own: TagSource { device tag key, account tag key }, duties: [] }` is sent at start, at every tag epoch and at every address-key-set rotation (`rotation_tick`).
 - **Inviter (`CreateInvite`).**
   1. `create_invite` builds the invite.
-  2. The sealed invite bundle (`invite_bundle_sealed`) is fragmented into bundles with `invite_tag` in slot 0 and inserted as own bundles with `expiry = invite expiry` (at most 7 days, as HLD §7.4 holds).
+  2. The sealed invite bundle (`invite_bundle_sealed`) is fragmented into bundles with the invite's LAN tag in slot 0 and inserted as own bundles with `expiry = invite expiry` (at most 7 days, as HLD §7.4 holds).
   3. The router's own interest includes `invite_tag` while the invite is live, so requests reach it.
 - **Joiner (`OpenInvite { link }`).**
   1. Parse the link.
-  2. Listen on `invite_tag` (added to the router's sources).
+  2. Listen on the invite's LAN tag (added to the router's sources), never on `invite_tag`: with a reusable link the joiner would take other people's requests (M1b §6.7).
   3. Receive the invite bundle by case D.
   4. `open_link_bundle` → `build_request` → send the request fragments to `invite_tag`.
-  5. Stop listening on `invite_tag` when the session is established, or after 7 days.
+  5. Stop listening on the LAN tag when the bundle is here, or after 7 days.
 - **Inviter (`AnswerRequest`).** `accept_request` / `decline_request` → session setup → contact.
 
 ### 5.7 Scheduler rows that apply on a LAN (ALGORITHMS §15)
@@ -546,7 +546,7 @@ UI order is `Graph::order` (M1b §8); a held edit or delete changes nothing unti
 
 1. On `SetTyping`, if the rate limit allows, the engine computes the peer's device tags (current epoch ± listen window) and calls `Router::links_for_tags`.
 2. With no link, it drops the indicator.
-3. Otherwise `Device::send_ephemeral` makes one ratchet envelope per peer device whose tag matched, and each goes out as a `Flow` frame (body: the 408 B envelope plus zeros) on the matched link. The frames go out after the commit of the same iteration, since the chain advances: one that is out before it shares its message key with the next message if the commit is lost (until 2026-12-24 they went first). There is no outbox row.
+3. Otherwise `Device::send_ephemeral` makes one ratchet envelope per peer device whose tag matched, and each goes out as a `Flow` frame (body: the 400 B envelope, without a cover (M1b §6.7), plus zeros) on the matched link. The frames go out after the commit of the same iteration, since the chain advances: one that is out before it shares its message key with the next message if the commit is lost (until 2026-12-24 they went first). There is no outbox row.
 
 The receiver handles `Flow` frames outside the router: `Device::deliver_flow` → `Ephemeral` → `Typing` event.
 
@@ -845,7 +845,7 @@ Clarifications made while building. None changes a byte layout.
    - An edit rewrites the stored content object with the new text, keeping its id and parents, so the old text is gone from the database and the graph still reloads.
    - A deleted or expired message's body becomes a Delete content object that names the message itself.
 3. **Invite flow (V8).**
-   - The invite bundle travels as fragment object `0x03` on the LAN bundle tag. That tag is `derive_key(hushpeer/v1/invite/lan-bundle, seed)[0..8]`, separate from the invite tag, so the inviter's own router does not keep the bundle as "mine".
+   - The invite bundle travels as fragments (type `0x15`, M1b §6.4; object `0x03` before the cover) on the LAN bundle tag. That tag is `derive_key(hushpeer/v1/invite/lan-bundle, seed)[0..8]`, separate from the invite tag, so the inviter's own router does not keep the bundle as "mine".
    - The inviter keeps listening on the invite tags of used single-use invites. Its requester addresses it by that tag until the contact is final.
    - An expired reusable link is listened on, by its `invite_tag` column, while a stored request or a join through it is under way, for at most `INVITE_LIFETIME` after its expiry (M1a §6.8, "Expiry"; reviewer, upkeep B3). `open_invites` returns it with no LAN bundle tag.
    - Until each side has the other's address key set, the requester addresses the inviter by the invite tag, and the inviter addresses the requester by its reply tag (`contact_route`).
