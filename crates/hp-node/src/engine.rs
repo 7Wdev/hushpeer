@@ -1145,6 +1145,12 @@ impl Engine {
             None => params,
         };
         let mut router = Router::new(params, self.plat.clock.now_ms());
+        // M5a §5.4: the mailbox storage's cap is the platform's, in the router and in `relay.db`,
+        // before anything is read back
+        let platform_cap = if self.cfg.mobile { hp_wire::consts::MAILBOX_TOTAL_CAP_PHONE } else { hp_wire::consts::MAILBOX_TOTAL_CAP_DESKTOP };
+        router.step(RIn::SetMailboxCap(platform_cap), self.plat.clock.now_ms(), &mut *self.plat.rng);
+        let q = router.quotas();
+        store.relay().set_cap(relay_rows(q.relay) + relay_rows(q.mailbox_total)).map_err(|e| format!("relay: {e:?}"))?;
         router.step(RIn::SetSources { own: TagSource { tag_key: SecretBytes::from_array(*aks.tag_key.expose_secret()), device_id: account.device.device_id }, duties: Vec::new() }, self.plat.clock.now_ms(), &mut *self.plat.rng);
         // the persisted relay store back into the router (M3 spec §5.2)
         let now = self.plat.clock.now_ms();
@@ -1175,7 +1181,9 @@ impl Engine {
         }
         // M5a §5.4: the duties after the restore (their buckets' bundles stay; the quotas trim them)
         router.step(RIn::SetDuties(crate::duty::router_duties(&store)), now, &mut *self.plat.rng);
-        let duty = crate::duty::Driver::new(&store, if self.cfg.mobile { hp_wire::consts::MAILBOX_TOTAL_CAP_PHONE } else { hp_wire::consts::MAILBOX_TOTAL_CAP_DESKTOP });
+        // and by the free disk only now: a cap that has shrunk drops nothing that was held
+        let mut duty = crate::duty::Driver::new(&store, platform_cap);
+        router.step(RIn::SetMailboxCap(duty.read_disk(self.plat.power.free_disk_bytes(), now)), now, &mut *self.plat.rng);
         let read_receipts = setting_bool(&store, "read_receipts", true);
         let link_previews = setting_bool(&store, "link_previews", true);
         let relay_hint = load_relay_hint(&store);
@@ -4095,6 +4103,13 @@ fn anchor_tags(router: &Router) -> Vec<[u8; 8]> {
     router.own_listen_tags()
 }
 
+/// What `relay.db` charges at most for the bundles that the router holds within `quota` bytes: a
+/// row is a little larger than what the router counts. The router keeps the quotas; the store's
+/// own are only the backstop, so they never refuse what the router took.
+fn relay_rows(quota: u64) -> u64 {
+    (quota / 480 + 1) * (7 + 480 + hp_wire::consts::RELAY_ITEM_OVERHEAD)
+}
+
 impl Live {
     /// Writes the router's relay-store changes in one relay transaction (M3 spec §5.2). Buckets:
     /// `Carried` for relay copies, `Mailbox` with the owner's account id for mailbox copies (M5a §5.4).
@@ -4132,9 +4147,8 @@ impl Live {
 
     fn write_relay(&mut self, changes: &[PersistChange], gone: &[[u8; 16]], now: u64) -> Result<(), hp_store::StoreError> {
         let q = self.router.quotas();
-        let item = 7 + 480 + hp_wire::consts::RELAY_ITEM_OVERHEAD;
         let relay = self.store.relay();
-        let carried = relay.ensure_bucket(BucketKind::Carried, b"", (q.relay / 480 + 1) * item)?;
+        let carried = relay.ensure_bucket(BucketKind::Carried, b"", relay_rows(q.relay))?;
         let mut buckets: HashMap<Option<[u8; 32]>, i64> = HashMap::new();
         buckets.insert(None, carried);
         for c in changes {
@@ -4147,7 +4161,7 @@ impl Live {
             {
                 // M5a §5.4: the owner's bucket, under its account id, with the owner's quota
                 let quota = self.router.mailbox_quota(&o).unwrap_or(q.mailbox_owner);
-                let b = relay.ensure_bucket(BucketKind::Mailbox, &o, (quota / 480 + 1) * item)?;
+                let b = relay.ensure_bucket(BucketKind::Mailbox, &o, relay_rows(quota))?;
                 buckets.insert(m, b);
             }
         }
@@ -6063,6 +6077,10 @@ impl Live {
                     Err(e) => trace(format_args!("own op refused: {e:?}")),
                 }
             }
+        }
+        if let Some(cap) = out.cap {
+            let outs = self.router.step(RIn::SetMailboxCap(cap), now, rng);
+            self.handle_router(outs, now, rng);
         }
         if out.duties {
             self.set_duties(now, rng);
@@ -11955,6 +11973,26 @@ mod duty_tests {
         live.restoring = vec![tag];
         assert_eq!(live.try_restore(&sealed, T0 + 1, &mut TestRng::seeded(3)), Some(1));
         assert_eq!(m.duty_tags(), 0, "the blocked account's");
+    }
+
+    /// M5a §5.4 (orch, 8005355588): the router and `relay.db` go by the cap that the driver accepts
+    /// asks under: the platform's (the router had the phone's 1 GiB everywhere, and `relay.db`
+    /// 200 MiB for everything), and less with little free disk, from the start.
+    #[test]
+    fn the_router_and_the_store_keep_the_total_cap_of_the_driver() {
+        use hp_wire::consts::{MAILBOX_TOTAL_CAP_DESKTOP, RELAY_STORE_DEFAULT};
+        let (mut m, _) = serving("duty-cap", 141);
+        assert!(!m.e.cfg.mobile);
+        let live = m.e.live.as_mut().unwrap();
+        let caps = |live: &Live| (live.duty.cap(), live.router.quotas().mailbox_total);
+        assert_eq!(caps(live), (MAILBOX_TOTAL_CAP_DESKTOP, MAILBOX_TOTAL_CAP_DESKTOP), "from the start");
+        assert!(live.store.relay().cap().unwrap() >= RELAY_STORE_DEFAULT + MAILBOX_TOTAL_CAP_DESKTOP, "and all of it can be written");
+        live.duty_tick(|| Some(1 << 20), T0 + 2 * HOUR, &mut TestRng::seeded(1));
+        assert_eq!(caps(live), ((1 << 20) / 10, (1 << 20) / 10), "1 MiB free");
+        live.duty_tick(|| Some(u64::MAX), T0 + 2 * HOUR + 60_000, &mut TestRng::seeded(1));
+        assert_eq!(caps(live), ((1 << 20) / 10, (1 << 20) / 10), "read once an hour");
+        live.duty_tick(|| None, T0 + 4 * HOUR, &mut TestRng::seeded(1));
+        assert_eq!(caps(live), (MAILBOX_TOTAL_CAP_DESKTOP, MAILBOX_TOTAL_CAP_DESKTOP), "unknown: the platform's");
     }
 
     /// Test M5 (engine part): blocking a served owner drops its duty from the router.

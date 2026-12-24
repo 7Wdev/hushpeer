@@ -376,6 +376,52 @@ fn m3_quotas_hold_over_100000_random_bundles_and_a_ninth_owner_is_full() {
     assert_eq!(m.mailbox_ask(&owners[2], per_owner), MailboxAnswer::Accept { quota: per_owner }, "an existing owner keeps its quota");
 }
 
+/// M5a §5.4 (orch, 8005355588): the cap the device sets replaces the one of the parameters (a
+/// desktop's is larger than a phone's). One that has shrunk below what is held drops none of it: a
+/// new bundle takes the place of the lowest one, or is refused, and the total never grows.
+#[test]
+fn a_cap_set_later_lets_more_in_and_a_shrunk_one_drops_nothing() {
+    let mut rng = TestRng::seeded(77);
+    let p = params().with_quotas(50 << 20, 200 << 20, 100 * ITEM_SIZE, 4 * ITEM_SIZE);
+    let mut m = node_with(7, p, vec![duty(O, 5, 100 * ITEM_SIZE)]);
+    let total = |m: &Router| m.stores().used_mailbox_total / ITEM_SIZE;
+    let mut held = std::collections::BTreeSet::new();
+    let give = |m: &mut Router, i: u8| {
+        let b = to_owner(i, &mut TestRng::seeded(1000 + u64::from(i)), T0);
+        let id = *b.bundle_id();
+        m.step(Input::OracleBundle { bundle: b }, T0, &mut TestRng::seeded(1));
+        id
+    };
+    for i in 0..10 {
+        give(&mut m, i);
+    }
+    assert_eq!(total(&m), 4, "control: the parameters' cap");
+    m.step(Input::SetMailboxCap(10 * ITEM_SIZE), T0, &mut rng);
+    for i in 10..30 {
+        give(&mut m, i);
+    }
+    assert_eq!(total(&m), 10, "the new cap");
+    assert!(m.stores().within(&m.quotas()));
+    held.extend(m.stores().held.keys().copied());
+    // less than one bundle fits now
+    m.step(Input::SetMailboxCap(ITEM_SIZE - 1), T0, &mut rng);
+    m.step(Input::Tick, T0 + 60_000, &mut rng);
+    assert_eq!(m.stores().held.keys().copied().collect::<std::collections::BTreeSet<_>>(), held, "nothing is thrown away");
+    assert_eq!(m.mailbox_ask(&[0x99; 32], ITEM_SIZE), MailboxAnswer::Full);
+    let mut took = 0;
+    for i in 30..60 {
+        let id = give(&mut m, i);
+        took += u32::from(m.holds(&id));
+        assert_eq!(total(&m), 10, "one in, one out, or refused");
+    }
+    assert!(took > 0, "a higher one takes the place of a lower one");
+    // an empty store under that cap takes nothing
+    let mut e = node_with(8, params().with_quotas(50 << 20, 200 << 20, 100 * ITEM_SIZE, 4 * ITEM_SIZE), vec![duty(O, 5, 100 * ITEM_SIZE)]);
+    e.step(Input::SetMailboxCap(ITEM_SIZE - 1), T0, &mut rng);
+    give(&mut e, 1);
+    assert_eq!(total(&e), 0);
+}
+
 /// The relay store is restored before the duties are set (the engine's order): a mailbox copy
 /// stays in its owner's bucket, persisted under the owner's account id, and is handed over by D′
 /// once the duty is back.

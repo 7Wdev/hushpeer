@@ -586,10 +586,18 @@ pub fn on_answer(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mu
         return Ok(AnswerOutcome::Ignored);
     }
     if !answer.accept {
+        // §5.2: the first device of the contact to answer settles the ask
+        if account::mailbox_accepted(store.conn(), answer.slot)? {
+            return Ok(AnswerOutcome::Unchanged);
+        }
         mem.full(from, now_ms);
         return Ok(AnswerOutcome::Replaced(choose_now(store, hk, own, mem, now_ms, rng)?));
     }
     if row.state == ACTIVE {
+        // asked again with a new key, and that is accepted
+        if !account::mailbox_dropped(store.conn(), answer.slot)? {
+            txn(store, |tx, _| Ok(tx.execute("UPDATE mailbox_own SET accepted = 1 WHERE slot = ?1", [answer.slot])?))?;
+        }
         return Ok(AnswerOutcome::Unchanged);
     }
     // an answer to an ask whose key a newer own set dropped (§4.3): the slot's new key comes by op
@@ -640,11 +648,11 @@ fn stands(a_ms: u64, a: &Acc, b_ms: u64, b: &Acc) -> bool {
     a_ms > b_ms || (a_ms == b_ms && a < b)
 }
 
-fn write_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &MailboxOwn, dropped: bool, op_ms: Option<u64>) -> Result<()> {
+fn write_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &MailboxOwn, dropped: bool, accepted: bool, op_ms: Option<u64>) -> Result<()> {
     let sealed = s.sealer.seal(&mut *s.rng, "mailbox_own", "key_sealed", &[m.slot], m.key.expose_secret())?;
     tx.execute(
-        "INSERT OR REPLACE INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms, dropped, op_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![m.slot, &m.account_id[..], sealed, m.state, m.asked_ms as i64, i64::from(dropped), op_ms.map(|t| t as i64)],
+        "INSERT OR REPLACE INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms, dropped, accepted, op_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![m.slot, &m.account_id[..], sealed, m.state, m.asked_ms as i64, i64::from(dropped), i64::from(accepted), op_ms.map(|t| t as i64)],
     )?;
     Ok(())
 }
@@ -677,6 +685,11 @@ pub(crate) fn apply_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &Mailbo
     let prior = slot_row(tx, s.sealer, m.slot)?;
     let was_dropped = account::mailbox_dropped(tx, m.slot)?;
     let dropped = (was_dropped && prior.as_ref().is_some_and(|r| same_key(&r.key, &m.key))) || account::is_held(tx, s.sealer, m.key.expose_secret())?;
+    // the ask of this row, accepted before or by this op; one with another key is a newer ask
+    let accepted = match &prior {
+        Some(r) if r.account_id == m.account_id && same_key(&r.key, &m.key) => (r.state == ASKED && m.state == ACTIVE) || account::mailbox_accepted(tx, m.slot)?,
+        _ => false,
+    };
     match prior {
         Some(r) if r.account_id != m.account_id => {
             // a row with a dropped key is made again nowhere
@@ -690,7 +703,7 @@ pub(crate) fn apply_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &Mailbo
         Some(r) if !dropped && !same_key(&r.key, &m.key) => news.ask.push((m.account_id, ask_of(m))),
         _ => {}
     }
-    write_choice(tx, s, m, dropped, by_peer.then_some(now_ms))?;
+    write_choice(tx, s, m, dropped, accepted, by_peer.then_some(now_ms))?;
     news.mailboxes_changed = true;
     // one account in two slots: the older ask's row goes
     let other: Option<u8> = tx
@@ -707,6 +720,7 @@ pub(crate) fn apply_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &Mailbo
         }
         news.ask.retain(|(a, _)| a != &kept.account_id);
         if !account::mailbox_dropped(tx, kept.slot)? {
+            tx.execute("UPDATE mailbox_own SET accepted = 0 WHERE slot = ?1", [kept.slot])?;
             news.ask.push((kept.account_id, ask_of(kept)));
         }
     }

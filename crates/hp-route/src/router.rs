@@ -147,6 +147,10 @@ pub enum Input {
     SetDuties(Vec<MailboxDuty>),
     /// M5a §5.6 (test M5): a blocked owner: its duty ends and its bucket is deleted.
     DropDuty([u8; 32]),
+    /// M5a §5.4: the mailbox storage's total cap from now on (the platform's, less with little free
+    /// disk; the duty driver knows both). A lower one drops nothing: past it a new bundle takes the
+    /// place of a lower one, and the total does not grow.
+    SetMailboxCap(u64),
     /// M5a §5.2: this account's own mailbox keys that are no longer in its current set, held for
     /// what mailboxes still have under them (`mailbox_key_held`). A bundle with a mailbox tag of
     /// one that reaches this device goes to the session. They are advertised nowhere (interest
@@ -1549,6 +1553,7 @@ impl Router {
                 self.tags_epoch = u64::MAX;
                 self.tick(now_ms, &mut out);
             }
+            Input::SetMailboxCap(cap) => self.p.mailbox_total_quota = cap,
             Input::DropDuty(owner) => {
                 self.duties.retain(|d| d.owner != owner);
                 self.stores.mailbox_quotas.remove(&owner);

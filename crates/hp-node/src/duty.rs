@@ -69,6 +69,8 @@ pub(crate) struct Out {
     pub duties: bool,
     /// The own mailboxes changed (`Live::on_mailboxes_changed`).
     pub mailboxes: bool,
+    /// The free disk was read: the router's total cap from now on.
+    pub cap: Option<u64>,
 }
 
 impl Out {
@@ -149,6 +151,14 @@ impl Driver {
         self.cap
     }
 
+    /// The total cap by the free disk read now (`None`: unknown, the platform cap alone). The router
+    /// gets the same one: what is asked for and what is kept go by one cap (M5a §5.4).
+    pub fn read_disk(&mut self, free_disk: Option<u64>, now: u64) -> u64 {
+        self.disk_ms = Some(now);
+        self.cap = free_disk.map_or(self.platform_cap, |f| mailbox_store::total_cap(self.platform_cap, f));
+        self.cap
+    }
+
     /// A `SYNC` was heard from own device `d`.
     pub fn heard_from(&mut self, d: [u8; 16], now: u64) {
         self.heard.insert(d, now);
@@ -169,8 +179,7 @@ impl Driver {
     pub fn tick(&mut self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, free_disk: impl FnOnce() -> Option<u64>, now: u64, rng: &mut dyn CryptoRng) -> Out {
         let mut out = Out::default();
         if self.disk_ms.is_none_or(|t| due(t, ms(MAILBOX_FREE_DISK_EVERY), now)) {
-            self.disk_ms = Some(now);
-            self.cap = free_disk().map_or(self.platform_cap, |f| mailbox_store::total_cap(self.platform_cap, f));
+            out.cap = Some(self.read_disk(free_disk(), now));
         }
         let Some(hk) = hk else { return out };
         let Ok(own) = OwnDevices::load(store, account) else { return out };

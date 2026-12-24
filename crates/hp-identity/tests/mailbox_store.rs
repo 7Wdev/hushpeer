@@ -718,3 +718,75 @@ fn presence_is_kept_only_for_contacts() {
     assert!(p.uptime() > 0 && p.meet() > 0 && p.internet() == 1000);
     let _ = TestRng::seeded(0);
 }
+
+fn answer(m: &mut Me, mem: &mut ChoiceMemory, from: &Acc, slot: u8, accept: bool, now: u64) -> AnswerOutcome {
+    mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, mem, from, &MailboxAnswer { slot, accept }, now, &mut m.n.rng).unwrap()
+}
+
+/// M5a §5.2: an ask goes to every device of the contact, and the first to answer settles it. A
+/// `full` from its other device once undid the accept: the mailbox was released and the contact
+/// left out for a day.
+#[test]
+fn a_full_answer_after_an_accept_of_the_same_ask_changes_nothing() {
+    let mut m = me("mbs-second", 290);
+    let now_h = T0 / HOUR + 100;
+    six(&mut m, now_h);
+    let now = now_h * HOUR;
+    let mut mem = ChoiceMemory::default();
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+    let (a, slot) = (out.asks[0].0, out.asks[0].1.slot);
+    assert!(matches!(answer(&mut m, &mut mem, &a, slot, true, now + 1), AnswerOutcome::Accepted));
+    assert!(matches!(answer(&mut m, &mut mem, &a, slot, false, now + 2), AnswerOutcome::Unchanged));
+    assert!(!mem.is_full(&a, now + 2));
+    assert!(account::current_mailboxes(&m.n.store).unwrap().iter().any(|r| r.account_id == a && r.slot == slot && r.active));
+}
+
+/// Orch (8005355588): a rotation asks an active mailbox again, with a new key. If it says `full`
+/// then (it had released the owner meanwhile), nobody would serve the new key: that counts, and
+/// another contact takes the slot. Once it has accepted the new key, a later `full` changes nothing.
+#[test]
+fn a_full_answer_counts_again_after_a_rotation_asked_with_a_new_key() {
+    let mut m = me("mbs-reask", 300);
+    let now_h = T0 / HOUR + 100;
+    six(&mut m, now_h);
+    let now = now_h * HOUR;
+    let mut mem = ChoiceMemory::default();
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+    let (a, slot_a) = (out.asks[0].0, out.asks[0].1.slot);
+    let (b, slot_b) = (out.asks[1].0, out.asks[1].1.slot);
+    for (acc, k) in &out.asks {
+        assert!(matches!(answer(&mut m, &mut mem, acc, k.slot, true, now + 1), AnswerOutcome::Accepted));
+    }
+    m.n.store.conn().execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = 1 WHERE id = 1", []).unwrap();
+    let r = account::rotation_tick(&mut m.n.store, &m.n.account, now + 2, &mut m.n.rng).unwrap().expect("rotates");
+    assert!(r.mailbox_asks.iter().any(|(acc, k)| *acc == a && k.slot == slot_a), "asked again");
+    assert!(matches!(answer(&mut m, &mut mem, &b, slot_b, true, now + 3), AnswerOutcome::Unchanged), "still active");
+    assert!(matches!(answer(&mut m, &mut mem, &b, slot_b, false, now + 4), AnswerOutcome::Unchanged), "settled by the accept");
+    let AnswerOutcome::Replaced(o) = answer(&mut m, &mut mem, &a, slot_a, false, now + 5) else { panic!("nobody serves the new key") };
+    assert_eq!(o.releases, vec![(a, slot_a)]);
+}
+
+/// The same when another own device heard the accept: its op makes the asked row active here, and
+/// the contact's second answer, `full`, comes to this device first. An op with another key is a
+/// newer ask, which that `full` may answer.
+#[test]
+fn an_accept_heard_by_another_own_device_settles_the_ask_here_too() {
+    for same_key in [true, false] {
+        let mut m = me("mbs-peer-accept", 310);
+        let now_h = T0 / HOUR + 100;
+        six(&mut m, now_h);
+        let now = now_h * HOUR;
+        let other = [0x5E; 16];
+        m.own.current.push(other);
+        let mut mem = ChoiceMemory::default();
+        let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+        let (a, ask) = &out.asks[0];
+        let k = if same_key { SecretKey32::from_bytes(*ask.key.expose_secret()) } else { key(9) };
+        let row = hp_wire::devrecord::MailboxOwn { slot: ask.slot, account_id: *a, key: k, state: 2, asked_ms: now + 1, listen_until_epoch: None };
+        let op = SyncOp { id: OpId { counter: 90, device_id: other }, body: SyncBody::MailboxChoice(row) };
+        syncstore::receive(&mut m.n.store, &m.hk, &m.own, &mut RepairMemory::default(), other, &op.encode().unwrap(), None, now + 2, &mut m.n.rng).unwrap();
+        let r = answer(&mut m, &mut mem, a, ask.slot, false, now + 3);
+        assert_eq!(matches!(r, AnswerOutcome::Unchanged), same_key, "{r:?}");
+        assert_eq!(matches!(r, AnswerOutcome::Replaced(_)), !same_key);
+    }
+}

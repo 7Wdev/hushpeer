@@ -2455,6 +2455,13 @@ pub(crate) fn mailbox_dropped(conn: &Connection, slot: u8) -> Result<bool> {
     Ok(conn.query_row("SELECT dropped FROM mailbox_own WHERE slot = ?1", [slot], |r| r.get::<_, i64>(0)).optional()? == Some(1))
 }
 
+/// Whether an `accept` has come since the newest ask to `slot`'s mailbox (`mailbox_own.accepted`,
+/// M5a §5.2): the first device of the contact to answer has settled that ask, so a `full` changes
+/// nothing. An active mailbox that is asked again, with a new key, has not answered yet.
+pub(crate) fn mailbox_accepted(conn: &Connection, slot: u8) -> Result<bool> {
+    Ok(conn.query_row("SELECT accepted FROM mailbox_own WHERE slot = ?1", [slot], |r| r.get::<_, i64>(0)).optional()? == Some(1))
+}
+
 /// The asked and active mailboxes' slots whose key may leave this device: what a set with new
 /// mailbox keys owes a `MailboxChoice` op for ([`SetOwed`]).
 pub fn mailbox_op_slots(store: &Store) -> Result<Vec<u8>> {
@@ -2665,7 +2672,7 @@ pub fn mailbox_update(store: &mut Store, account: &Account, chooser: bool, now_m
     };
     txn(store, |tx, _| {
         for (slot, sealed) in &seals {
-            tx.execute("UPDATE mailbox_own SET key_sealed = ?1, dropped = 0, op_ms = NULL WHERE slot = ?2", params![sealed, slot])?;
+            tx.execute("UPDATE mailbox_own SET key_sealed = ?1, dropped = 0, op_ms = NULL, accepted = 0 WHERE slot = ?2", params![sealed, slot])?;
         }
         supersede_own_set(tx, &account.account_id, &cur.set, &gone, epoch)?;
         tx.execute(
@@ -2936,7 +2943,7 @@ fn new_mailbox_keys(
 /// Writes the keys [`new_mailbox_keys`] drew; asked mailboxes are asked again from now.
 fn store_mailbox_keys(tx: &Transaction<'_>, seals: &[(u8, Vec<u8>)], now_ms: u64) -> Result<()> {
     for (slot, sealed) in seals {
-        tx.execute("UPDATE mailbox_own SET key_sealed = ?1, dropped = 0, op_ms = NULL WHERE slot = ?2", params![sealed, slot])?;
+        tx.execute("UPDATE mailbox_own SET key_sealed = ?1, dropped = 0, op_ms = NULL, accepted = 0 WHERE slot = ?2", params![sealed, slot])?;
     }
     tx.execute("UPDATE mailbox_own SET asked_ms = ?1 WHERE state = 1", [now_ms as i64])?;
     Ok(())
