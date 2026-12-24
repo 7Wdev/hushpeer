@@ -1039,3 +1039,68 @@ Built from the text's differences to `3839767`, with the lines of `m1-scripts/s6
 9e4217ed8b250f5a44df34f53a2c9b552fc78b227ee82cfae38a66888020726b  pending_draw.hpt
 b2ff2f6728a6877caae1a97f6817dbd6573c3bf1aa8c3f9e992d3242f4184919  made_up_chunks.hpt
 ```
+
+### Orch's rulings on Q-FS-1 to Q-FS-10 (2026-12-24), and the check for Q-FS-6
+- Ruled: pending contents go by (author's account, `content_id`) (Q-FS-5); an object belongs to whoever brought most of its different fragments (Q-FS-2/3/4/10a); the 8 bytes are taken with a single candidate (Q-FS-1); an expired held ratchet envelope leaves `seen_envelope` (Q-FS-6). The build waits for orch's new text.
+- **Q-FS-6, checked first.** With `KNOBS["held_expiry_unseen"]` on, none of the 41 transcripts moves (the 23, my 16, and the two of `m1-scripts/s6`). Orch: keep it; it is on.
+- **Q-FS-5, withdrawn by orch** after this note, checked in the code: pending contents stay keyed by `content_id`.
+- **Q-FS-5, the note.** A pointer never carries `content_id`: both ends derive it from `CK` (§7.1, C4). So a contact can't make a pointer for another author's `content_id` without that content's `CK`, a 128-bit preimage. Only the author and the recipient account's devices hold it. The ruling costs nothing and is defence in depth, but by the text the hole isn't there.
+
+### Q-FS-11. What a contact can do as a carrier (orch's question, 2026-12-24)
+A contact knows the receiver's address key set, so it can compute every tag and tell which device each bundle it carries is for (M5a §5.5). In the clear it sees:
+- an envelope's type;
+- a fragment's `obj`, `object_id`, `index`, `count` and `total_len`;
+- a chunk's `content_id`, `index` and `count`.
+
+**A. One made-up fragment per copy keeps a setup out for good (measured).**
+- §6.4 keeps the first data for an `(object_id, index)` and drops a later one that differs. A carrier that sees a setup go by delivers, ahead of it, one fragment with that `object_id`, an index the receiver lacks, and other data. The real one is then dropped, the object completes with the made-up one, its `object_id` doesn't fit, and everything leaves `seen_envelope`. The next copy (the same bytes) meets the same.
+- On the harness: a setup and 8 copies, each preceded by one made-up fragment, opened no session at all; without them it opens at once. It costs 1 bundle per copy, so at most 9 in the 3 days after the last envelope.
+- So "a made-up fragment among a setup's own costs one try of that setup, not the setup: the copies complete it" (§3.7, "What can still be lost") doesn't hold against a carrier that repeats it. Any carrier that sees the receiver's tag in the bundle can do it, a stranger too; a contact needs no postage over a bound link.
+- **Ways out:**
+  - keep up to 4 different data per index, as §6.6 does for chunks, and at completion try the combinations whose `object_id` fits, up to a bound (each try is one derivation over at most 25 KB);
+  - or authenticate each fragment, which is a wire change: e.g. the last fragment, or `object_id`, covering a hash per fragment.
+  - The first makes the attack cost a fake for each alternative the bound allows, not stop it.
+
+**B. Four contacts can keep every unbound fragment object out, for half a year.**
+- What came over a bound link never goes for a stranger's. With all 64 taken by bound objects, a new unbound one finds no room.
+- An object lives 72 h from its last new fragment, and one of `count` 64 can be renewed 63 times, one new fragment each 72 h: about 189 days.
+- So 4 contact accounts, 16 objects each, keep every setup and contact request over a relay out of that device, at 64 bundles per 72 h over their own bound links. The router gives a refused one again only "once there is a free place", which never comes.
+- One contact alone takes 16 of the 64 for as long.
+- **Ways out:** bound objects together at most 48, so 16 always stay for strangers; and/or a whole life per object, e.g. at most 2 × 72 h from its first fragment.
+
+**C. Sizes and kinds in the clear (privacy, any carrier; a contact can name the receiver).**
+- A chunk's `count` gives every long content's length to 370 B. Padding `count` to classes (powers of two, made-up chunks) would hide it, at the price of more chunks.
+- A fragment's `obj` and `count` tell a contact request (`0x02`) from a session setup (`0x01`): "a device of B gets a contact request now", "B starts a new session with somebody".
+- Copies with an envelope go at its 32nd, 64th, 128th … envelope. So the same setup bytes seen again tell a carrier how many envelopes the sender has put into a session that is still unanswered.
+
+**D. Delay only, as the text says.**
+- 1 000 ratchet envelopes that open nothing fill the held store for 72 h: envelopes that come before their setup wait, then come again.
+- 1 000 made-up chunks of made-up contents, or 4 per index, delay chunks that come before their pointer.
+
+**Orch on Q-FS-11 (2026-12-24):**
+- A and B are real.
+- B: objects that accounts own get at most 48 of the 64, and an object ends 144 h after its first fragment.
+- A: orch proposes a wire change: fragment 0 holds the other fragments' hashes, and `object_id` is the hash of that list. Each fragment is then checked when it comes; before the list, up to 4 per index are held. The reference's view is in Q-FS-12.
+- C goes to the owner as a privacy question. D stays as the text says.
+
+### Q-FS-12. Orch's fragment list (the answer to Q-FS-11 A)
+**It holds,** and nothing cheaper does without a wire change.
+- Any scheme without one keeps a bounded number of different data per index. A carrier then sends one more fake than the bound, before the real one, at each copy: the real one finds no room, and the fakes stay until the object ends.
+- With the list, the fakes go as soon as fragment 0 is here, and fragment 0 can be checked by itself.
+
+**Holes to close in its text:**
+1. **`object_id` must cover `obj`, `count` and `total_len`, not only the list.** Otherwise a copy of the real fragment 0 under another `count` (the header isn't covered), or any fragment that comes first with another `count`, fixes the pending object's shape. The real fragments are then dropped as not matching.
+   - Fragment 0 is checked against `object_id` with its header.
+   - Before fragment 0, hold by (`object_id`, `count`, `total_len`, `index`), or let fragment 0 throw out whatever doesn't match it.
+2. **Owner and weight only from fragments that were checked.** "Whoever brought most of its different fragments" counted before fragment 0 lets a carrier bring fakes for 18 indices, own a stranger's setup, and then push it out with draws within its own share. The same goes for `n` in the weight.
+3. **What found no room at an index must come again when fragment 0 comes** (§6.3), as chunks do with their pointer.
+4. **The list must fit.** At 16 B a hash, one fragment of 393 B holds 24, so objects of at most 25 fragments. Today's setups have 19 and contact requests 24. Either cap `count` at 25, or let the list run over more fragments, each checked by the one before.
+5. **An 8-byte `object_id` is now the only anchor.**
+   - Making a fragment 0 with a made-up list and a given `object_id` is a second preimage of 64 bits, about 2⁶⁴ BLAKE3 calls: some 100 GPU-years. Done once, it serves every copy of that setup, since a copy is the same bytes.
+   - Key confirmation would still refuse the setup, but it would never open. That is one setup per 2⁶⁴, so probably acceptable; a 16-byte id costs 8 B a fragment.
+
+**Cheaper: per-fragment hashes of 12 B, and fragment 0 carrying data too.**
+- A contact setup (7 184 B) then stays at 19 fragments: 18 × 12 = 216 B of list, 177 B of data in fragment 0, and 177 + 18 × 393 = 7 251 ≥ 7 184.
+- 96 bits is ample for a second preimage within 72 h.
+- A contact request (9 310 B) needs one more fragment at any hash length that is safe (25 instead of 24).
+- `object_id` then covers the header fields, the list and fragment 0's data.

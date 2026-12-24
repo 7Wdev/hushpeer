@@ -59,8 +59,8 @@ KNOBS = {
     # False: from the first, as 3839767 had it.
     "object_age_from_last_new": True,
     # Q-FS-6 (orch's ruling, 2026-12-24): an expired held ratchet envelope (§6.5) leaves
-    # seen_envelope. Off until it is known whether one of the 39 transcripts moves by it.
-    "held_expiry_unseen": False,
+    # seen_envelope. None of the 41 transcripts moves by it. False: it stays seen.
+    "held_expiry_unseen": True,
 }
 
 
