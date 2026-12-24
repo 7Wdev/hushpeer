@@ -760,6 +760,7 @@ T3: with independent carriers, coded delivery needs 1.03–1.06× the file size 
 | DHT observer | Sees IPs publishing and fetching opaque rotating keys. Can enumerate relay IPs (public by design). Cannot enumerate users or the social graph without `addr_key`s. |
 | A contact | Can learn your IP when a direct flow is used (unless "hide my IP"), can see your presence and can address you. Can register your address tags at your anchor, since it knows them (M4 §6.1): it then gets copies of the sealed bundles that reach you there, which it cannot open, and sees how many come and when; you still get all of them. Can be cut off by rotating `tag_key`/`addr_key`. |
 | Holder of a reusable invite link | Cannot learn the inviter's IP, show the inviter any content, or flood the *Known* lane. Can delay unknown requesters on that link while the inviter is offline, at a compute cost that grows with every genuine retry; ends on revocation. |
+| Holder of an invite who claims to be someone else (a contact's account and device ids are known to that contact's contacts) | Can be asked about and accepted, as anyone can, but nothing it sends is shown or takes effect, and nothing meant for the real contact goes to it, before a manifest signed by the claimed account lists its device. Cannot tell from how the inviter's device answers whether that account is a contact there. |
 | A contact who sends a link to a site they control | Learns nothing: a receiving device never makes a network request because of message content (§6.5). The receiver contacts the site only by choosing to open the link. |
 | Blocked account | Loses the ability to address, locate or call the user after key rotation. Still receives the user's messages in shared groups. Can return only as a new, unknown account through a fresh invite. |
 | Thief with a locked device | Hardware-wrapped keys; database unreadable. |
@@ -912,7 +913,7 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `PQ_UNSEALED_CHAINS_MAX` | 8 | `HINT_WINDOW` | 32 |
 | `HELD_ENVELOPES_MAX` | 1000 per device, 72 h | `FRAGMENT_OBJECTS_MAX` | 64 |
 | `FRAGMENT_DATA_LEN` | 393 B | `CONTENT_CHUNK_DATA_LEN` | 370 B |
-| `SESSIONS_PER_PEER_DEVICE` | 2 | `SESSION_RETIRE_AFTER` | 7 d |
+| `SESSIONS_PER_PEER_DEVICE` | 2 not leaving; 6 held in all (`SESSIONS_HELD_MAX`, implementation) | `SESSION_RETIRE_AFTER` | 7 d |
 | `SETUP_RESEND` | 10 min | `GAP_REQUEST_DELAY` | 60 s |
 | `PENDING_EDITS_MAX` | 1000 per conversation | `PQ_PIECE_LEN` / `PQ_PIECES_MAX` | 32 B / 9 per message |
 | `MAILBOX_HOLD_EPOCHS` | 31 (own and served tags recognised) | `ACK_SECRET_LEN` / `ACK_COMMIT_LEN` | 16 B / 8 B |

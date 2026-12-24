@@ -59,7 +59,7 @@ fn request(link: &hp_wire::Invite, bundle_sealed: &[u8], r: &mut Node, reply_tag
     body_arr.copy_from_slice(&body);
     let spk = hp_crypto::XwhPublicKey::from_bytes(&ob.bundle.prekey_pub).unwrap();
     let dik_b = hp_crypto::XWingPublicKey::from_bytes(&ob.bundle.dik_pub).unwrap();
-    let to = SetupTo { mode: SetupMode::Invite, peer_account: link.account_id, peer_device: ob.bundle.device_id, spk_id: ob.bundle.prekey_id, spk: &spk, dik_b: &dik_b, psk: Some(&sec.psk), body: Some(&body_arr) };
+    let to = SetupTo { mode: SetupMode::Invite, peer_account: link.account_id, peer_device: ob.bundle.device_id, spk_id: ob.bundle.prekey_id, spk: &spk, dik_b: &dik_b, psk: Some(&sec.psk), body: Some(&body_arr), number: 1, known: 0 };
     let (sess, setup_bytes) = setup::initiate(&r.account.account_id, &r.account.device.device_id, &r.account.device.dik, &to, None, T0, &mut r.rng, &mut NoTrace).unwrap();
     assert_eq!(setup_bytes.len(), hp_wire::consts::SETUP_INVITE_LEN, "invite setup size (C2)");
     assert_eq!(setup_bytes.len(), 9_280, "M4c: invite setup at suite 0x02");

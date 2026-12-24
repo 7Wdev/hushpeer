@@ -352,8 +352,10 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], news: &mu
             // every session, and a join under way with all it has: nothing is taken from a blocked
             // account and nothing goes to it
             tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account[..]])?;
+            tx.execute("DELETE FROM session_number WHERE account_id = ?1", [&account[..]])?;
             drop_contact_state(tx, account)?;
             crate::account::end_join(tx, account)?;
+            crate::account::drop_claims(tx, account)?;
             Ok(Some(Effect::Blocked(*account)))
         }
         None if was && !st.blocks.is_empty() => {
@@ -364,8 +366,8 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], news: &mu
     }
 }
 
-/// The rows `account::block` deletes but the sessions, which the caller does (its stored manifest
-/// stays, as there).
+/// The rows `account::block` deletes but the sessions and their numbers, which the caller does (its
+/// stored manifest stays, as there).
 fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<()> {
     for t in ["DELETE FROM prekey WHERE account_id = ?1", "DELETE FROM request WHERE requester_id = ?1"] {
         tx.execute(t, [&account[..]])?;
