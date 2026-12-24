@@ -125,7 +125,7 @@ fn session_state_golden_vector() {
     let mut t = bytes.clone();
     t.push(0);
     assert!(state::decode(&t).is_err(), "trailing byte");
-    for ver in [0x01, 0x02, 0x04] {
+    for ver in [0x01, 0x02, 0x03, 0x05] {
         let mut v = bytes.clone();
         v[0] = ver;
         assert!(state::decode(&v).is_err(), "version {ver} (0x01 is retired, M4c D4; 0x02 has other fields)");
@@ -142,14 +142,14 @@ fn a_session_state_from_before_the_numbers_still_opens() {
     assert_eq!((s.number, s.known, s.carried, s.step, s.leaving, s.forgotten), (0, 0, 0, 0, None, false));
     assert!(s.received_any && s.peer_account == [1; 32]);
     let new = state::encode(&s);
-    assert_eq!((new[0], new.len()), (0x03, old.len() + 8 + 8 + 4 + 1 + 1 + 1));
+    assert_eq!((new[0], new.len(), s.copy_x), (0x04, old.len() + 8 + 8 + 4 + 1 + 1 + 1 + 8, 0));
     assert_eq!(state::encode(&state::decode(&new).unwrap()), new);
     // what a leaving session keeps
     let mut l = s;
-    (l.number, l.known, l.leaving, l.forgotten, l.carried, l.step) = (7, 6, Some(2), true, 33, 1);
+    (l.number, l.known, l.leaving, l.forgotten, l.carried, l.step, l.copy_x) = (7, 6, Some(2), true, 33, 1, 99);
     let b = state::encode(&l);
     let l = state::decode(&b).unwrap();
-    assert_eq!((l.number, l.known, l.leaving, l.forgotten, l.carried, l.step), (7, 6, Some(2), true, 33, 1));
+    assert_eq!((l.number, l.known, l.leaving, l.forgotten, l.carried, l.step, l.copy_x), (7, 6, Some(2), true, 33, 1, 99));
 }
 
 /// Golden vector of the device blob (`Device::save`, M1 persistence): device B after a setup

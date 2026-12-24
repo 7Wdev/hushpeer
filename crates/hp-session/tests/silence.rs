@@ -832,7 +832,7 @@ fn a_setup_message_is_only_in_f() {
     let ack = s.encrypt(&dm(DmBody::Ack), T0, &mut rng, &mut NoTrace).unwrap();
     let at = bad.len() - ack.len();
     bad[at..].copy_from_slice(&ack);
-    let mut deliver = |b: &mut Node, setup: &[u8]| -> Vec<Event> { hp_session::device::fragment(1, setup).unwrap().iter().enumerate().flat_map(|(i, f)| b.dev.deliver(i as u64, f, T0, &mut rng)).collect() };
+    let mut deliver = |b: &mut Node, setup: &[u8]| -> Vec<Event> { hp_session::device::fragment(hp_wire::session::ETYPE_SETUP, setup).unwrap().iter().enumerate().flat_map(|(i, f)| b.dev.deliver(i as u64, f, T0, &mut rng)).collect() };
     let ev = deliver(&mut b, &bad);
     assert!(ev.iter().any(|e| matches!(e, Event::Recv { result: "Malformed", .. })));
     assert_eq!((b.with(1).len(), b.dev.highest_number(&[1; 32], &[1; 16])), (0, 0));

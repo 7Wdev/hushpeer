@@ -88,7 +88,7 @@ impl Sim {
         let mut frags = 0;
         for e in ev {
             let Event::Emit { envelope, .. } = e else { continue };
-            let frag = envelope[1] == 3;
+            let frag = envelope[0] == hp_wire::session::ETYPE_SETUP;
             frags += u32::from(frag);
             let l = self.link[from];
             let (d, loss) = (l.delay.0 + self.dice.next_u64() % (l.delay.1 - l.delay.0 + 1), self.dice.next_u32() % 100 < l.loss);
@@ -114,7 +114,7 @@ impl Sim {
         // what was read, for own devices only, goes only if no setup goes along (M5a §4.1)
         let alone = self.dev[from].sends_no_setup(&to, &self.dev[1 - from].device_id);
         let ev = self.dev[from].send_content(&to, &c, t, &mut self.rng[from]).unwrap();
-        let frags = ev.iter().any(|e| matches!(e, Event::Emit { envelope, .. } if envelope[1] == 3));
+        let frags = ev.iter().any(|e| matches!(e, Event::Emit { envelope, .. } if envelope[0] == hp_wire::session::ETYPE_SETUP));
         assert!(!(alone && frags), "a setup went along");
         self.alone += u32::from(alone);
         assert!(!ev.iter().any(|e| matches!(e, Event::NoSession { .. })), "a session to send in");
