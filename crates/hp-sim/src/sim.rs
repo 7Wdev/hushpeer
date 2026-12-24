@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use hp_crypto::labels::{SIM_KEY, SIM_LINK, SIM_RNG};
 use hp_crypto::{derive_key, postage_mint, tag, CounterAead, SecretBytes, TagKind, XWingSecretKey, XwhSecretKey};
-use hp_route::{commit_of, mailbox_expiry_ms, Case, CopyBack, Input, LinkId, MailboxDuty, Output, RouteEvent, RouteParams, Router, TagSource};
+use hp_route::{commit_of, drawn_expiry_ms, Case, CopyBack, Input, LinkId, MailboxDuty, Output, RouteEvent, RouteParams, Router, TagSource};
 use hp_route::store::StoreKind;
 use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, MAILBOX_HOLD_EPOCHS, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP, TAG_LISTEN_EPOCHS};
 use hp_session::testkit::Drbg;
@@ -591,7 +591,8 @@ impl Sim {
                 *slot = tag(&SecretBytes::from_array(mbox_key(self.cfg.seed, m.dst, i)), TagKind::Mailbox, mbox_tag_epoch(epoch, k - 1, m.mb.len()));
             }
             if !m.mb.is_empty() {
-                let e = mailbox_expiry_ms(now + BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64, &mut self.nodes[m.src].rng);
+                let life = BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64;
+                let e = drawn_expiry_ms(now + life, life, &mut self.nodes[m.src].rng);
                 expiry = (e / 60_000) as u32;
             }
         }
