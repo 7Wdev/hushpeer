@@ -4,7 +4,7 @@
 use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known, SessionError};
-use hp_wire::session::{ctype, ContentObject, Envelope};
+use hp_wire::session::{ctype, ContentObject, DeviceMessage, DmBody, Envelope};
 
 const A: [u8; 32] = [0xA; 32];
 const B: [u8; 32] = [0xB; 32];
@@ -446,4 +446,71 @@ fn only_an_own_devices_read_without_parents_skips_the_graph() {
     for d in [E, BD, [0x77; 16]] {
         assert_eq!(w.e.send_own_read(&B, &read(1, vec![], 9), &d, 10, &mut w.re).err(), Some(SessionError::WrongConversation), "{d:?}");
     }
+}
+
+/// The content `PAIR_KEY` that gives a key made at 5.
+fn pair_give() -> ContentObject {
+    obj(ctype::PAIR_KEY, unhex(include_str!("../../hp-wire/tests/vectors/pair_key_give.hex")))
+}
+
+/// M5a §4.6: a pair key goes to one own device, inline, in the own conversation, and never through
+/// `send_content`, which would give it to every own device or a contact.
+#[test]
+fn a_pair_key_goes_to_one_own_device_alone_and_never_enters_a_graph() {
+    let mut w = World::new();
+    w.e.known.push(known(&dev(4, A)));
+    let c = pair_give();
+    let ev = w.e.send_pair_key_to(&N, &c, 10, &mut w.re).unwrap();
+    let (chunks, out) = chunks(&ev);
+    assert!(chunks.is_empty(), "always inline");
+    assert_eq!(out.iter().map(|(_, to)| *to).collect::<Vec<_>>(), vec![Some(N)]);
+    assert!(!ev.iter().any(|e| matches!(e, Event::NoSession { .. })), "the third device is not asked");
+    let got = w.to(N, &ev);
+    assert_eq!(controls(&got), vec![(&A, &E, ctype::PAIR_KEY, c.payload.clone())]);
+    assert_eq!(msgs(&ev) + msgs(&got), 0);
+    assert!(!w.e.graphs.contains_key(&A) && !w.n.graphs.contains_key(&A));
+    assert!(!w.n.save().windows(32).any(|x| x == &c.payload[9..41]), "the key is not in the saved state");
+    // never to a contact, itself or an unknown device, never by `send_content`, no other type
+    for d in [BD, E, [9; 16]] {
+        assert_eq!(w.e.send_pair_key_to(&d, &c, 10, &mut w.re).err(), Some(SessionError::WrongConversation), "{d:?}");
+    }
+    for to in [A, B] {
+        assert_eq!(w.e.send_content(&to, &c, 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+    }
+    assert_eq!(w.e.send_sync_to(&N, &c, 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+    assert_eq!(w.e.send_pair_key_to(&N, &sync_block(), 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+}
+
+/// M5a §4.6: a pair key counts only from the session's own peer device, in the own conversation.
+/// From a contact, about a contact's conversation, or re-sent under another device's name it is
+/// dropped: no event, no message, nothing in a graph.
+#[test]
+fn a_pair_key_from_anywhere_else_is_dropped() {
+    let mut w = World::new();
+    let c = pair_give();
+    let bytes = c.encode().unwrap();
+    let mut from = |b: bool, conv_peer: Option<[u8; 32]>, orig_device: Option<[u8; 16]>| {
+        let dm = DeviceMessage { conv_peer, orig_device, forward: false, body: DmBody::Inline(zeroize::Zeroizing::new(bytes.clone())) }.encode().unwrap();
+        w.tag += 1;
+        if b {
+            let i = w.e.sessions.iter().position(|s| s.peer_device == BD).unwrap();
+            let env = w.e.sessions[i].encrypt(&dm, 10, &mut w.re, &mut hp_session::NoTrace).unwrap();
+            w.b.deliver(w.tag, &env, 10, &mut w.rb)
+        } else {
+            let i = w.e.sessions.iter().position(|s| s.peer_device == N).unwrap();
+            let env = w.e.sessions[i].encrypt(&dm, 10, &mut w.re, &mut hp_session::NoTrace).unwrap();
+            w.n.deliver(w.tag, &env, 10, &mut w.rn)
+        }
+    };
+    let good = from(false, Some(A), None);
+    assert_eq!(controls(&good).len(), 1, "from the own device itself");
+    for (what, ev) in [
+        ("from a contact", from(true, None, None)),
+        ("in a contact's conversation", from(false, Some(B), None)),
+        ("under another device's name", from(false, Some(A), Some([4; 16]))),
+    ] {
+        assert_eq!(results(&ev), vec!["ok"], "{what}: it opens");
+        assert!(controls(&ev).is_empty() && msgs(&ev) == 0, "{what}");
+    }
+    assert!(w.b.graphs.is_empty() && w.n.graphs.is_empty());
 }

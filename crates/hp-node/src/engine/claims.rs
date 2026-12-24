@@ -212,6 +212,11 @@ fn asks(w: &mut World, name: [u8; 32], keys: DeviceKeys, seed: u8) -> Asks {
 }
 
 impl Asks {
+    /// The ids it has itself, which its binding values are made with.
+    fn ids(&self) -> DevKey {
+        (self.name, self.keys.device_id)
+    }
+
     /// Opens an invite of E's of this kind and sends the request. On a reusable one E's user
     /// accepts it. Returns what the app was told of the claim.
     fn knock(&mut self, w: &mut World, kind: InviteKind) -> api::RequestClaim {
@@ -343,7 +348,7 @@ fn what_goes_out_does_not_tell_whether_the_claimed_account_is_a_contact() {
                 l.link_node.insert(LINK, [9; 32]);
             }
             // its answer to E's binding, a text, a long one, typing, its keys
-            let bind = BindValues::of(&[LINK as u8; 32], false).payload();
+            let bind = BindValues::of(&[LINK as u8; 32], false).payload(&m.ids());
             for (ct, p) in [(ctype::LINK_BINDING, bind), (ctype::TEXT, b"hello".to_vec()), (ctype::TEXT, vec![b'x'; 3000]), (ctype::PREKEY, vec![1; 40])] {
                 let evs = m.says(&mut w, ct, p);
                 w.deliver(&evs);
@@ -397,7 +402,8 @@ fn a_contact_that_comes_with_a_new_device_is_the_same_contact() {
             let mut set = account::own_aks(&w.c.store, &w.c.acc).unwrap();
             set.aks_version += 1;
             set.tag_key = hp_wire::SecretKey32::from_bytes([0x44; 32]);
-            let bind = n.says(&mut w, ctype::LINK_BINDING, BindValues::of(&[LINK as u8; 32], false).payload());
+            let value = BindValues::of(&[LINK as u8; 32], false).payload(&n.ids());
+            let bind = n.says(&mut w, ctype::LINK_BINDING, value);
             let manifest = n.says(&mut w, ctype::MANIFEST, m2.clone());
             let prekey = n.says(&mut w, ctype::PREKEY, rec.to_vec());
             let aks = n.says(&mut w, ctype::ADDRESS_KEY_SET, set.encode().unwrap().to_vec());
@@ -687,7 +693,8 @@ fn what_goes_to_an_unproven_device_names_its_messages_as_it_does() {
     let mut m = asks(&mut w, ca, k, 41);
     m.knock(&mut w, InviteKind::SingleUse);
     let e = m.e;
-    let bind = m.says(&mut w, ctype::LINK_BINDING, BindValues::of(&[LINK as u8; 32], false).payload());
+    let value = BindValues::of(&[LINK as u8; 32], false).payload(&m.ids());
+    let bind = m.says(&mut w, ctype::LINK_BINDING, value);
     w.deliver(&bind);
     w.run();
     let p = *w.live().dev.unproven().keys().next().unwrap();
