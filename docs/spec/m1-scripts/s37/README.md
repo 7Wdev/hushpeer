@@ -20,4 +20,4 @@ They use four lines that §13.2 doesn't have:
 | `both_renew_1s`, `both_renew_30min`, `both_renew_2h` | both ends renew at once, with three fixed delays |
 | `exact_limit` | the last envelope that still opens |
 
-`transcripts.sha256` has the sums of the transcripts. Both implementations made them without the other's, and they were equal (issue #1, 8005091972).
+`transcripts.sha256` has the sums of the transcripts. Both implementations made them without the other's, and they were equal (issue #1, 8005091972). With the cover (2026-12-24) they were made anew, and equal again: `both_renew_2h`, `late_first_setup`, `late_first_setup_ticks` and `q_ses_3` changed, since a setup's copies go after a drawn time (M1b §6.7).

@@ -113,6 +113,37 @@ mod tests {
         assert!(!b.tags()[2..].contains(&[1; 8]) && !b.tags()[2..].contains(&[4; 8]));
     }
 
+    /// M1b §6.7: the header stays in the clear, so nothing in it may say what the cover hides. One bundle
+    /// of each type of envelope under each kind of tag that it can come under, field by field.
+    #[test]
+    fn the_header_is_the_same_whatever_is_inside() {
+        use hp_crypto::CoverKind as K;
+        use hp_wire::session::*;
+        let mut rng = hp_link::rng::OsRng;
+        let fragment = |t: u8, len: usize| hp_session::device::fragment(t, &vec![7; len]).unwrap()[0];
+        let ratchet = Envelope::Ratchet(RatchetEnvelope { hint: [1; 8], c_h: [2; hp_wire::consts::RATCHET_HEADER_LEN + 16], c_b: Box::new([3; hp_wire::consts::RATCHET_BODY_LEN + 16]) }).encode().unwrap();
+        let chunk = Envelope::Chunk(ContentChunk { content_id: [4; 16], index: 1, count: 9, sealed: Box::new([5; hp_wire::consts::CONTENT_CHUNK_DATA_LEN + 16]) }).encode().unwrap();
+        let all = [
+            (ratchet, vec![K::Device, K::Invite, K::Reply]),
+            (chunk, vec![K::Account, K::Invite, K::Reply]),
+            (fragment(ETYPE_SETUP, 7_176), vec![K::Device]),
+            (fragment(ETYPE_REQUEST, 9_326), vec![K::Invite]),
+            (fragment(ETYPE_INVITE_BUNDLE, 7_185), vec![K::Lan]),
+            (fragment(ETYPE_REINTRO, 266), vec![K::Device, K::Account]),
+        ];
+        let now = 1_800_000_000_000;
+        let mut heads = std::collections::BTreeSet::new();
+        for (env, kinds) in all {
+            for k in kinds {
+                assert!(hp_session::Under { kind: k, slot0: None }.allows(env[0]), "control: {k:?} {:#x}", env[0]);
+                let key = CoverKey::undated(k, &SecretBytes::from_array([9; 32]));
+                let b = unstamped(&env, [k as u8; 8], &key, Some(&[8; 16]), now + LIFETIME_MS, &mut rng).unwrap();
+                heads.insert((format!("{:?}", b.kind()), b.priority(), b.hops_left(), b.copies(), b.expiry()));
+            }
+        }
+        assert_eq!(heads.into_iter().collect::<Vec<_>>(), [("Msg".to_string(), 2, BUNDLE_HOPS_INITIAL, SPRAY_COPIES, ((now + LIFETIME_MS) / 60_000) as u32)]);
+    }
+
     /// M4c speed-up g+j, the stand-in's test: a first contact's stamps are the same with and
     /// without the burst. 25 bundles are built first, without postage, and minted as the engine
     /// mints them (each with its successor as `next`, with a helper beside the CPU threads); each

@@ -172,3 +172,47 @@ fn a_slow_clock_does_not_delete_the_invite_prekey_joiners_use() {
     account::invite_tick(&mut inv.store, &inv.account, now + 7 * DAY, &mut inv.rng).unwrap();
     assert!(!held(&inv, id, 1), "and goes when that grace ends");
 }
+
+/// M1b §6.7: a bundle that waited at a mailbox goes under the set its writer had, up to 30 days ago. For
+/// each day the device keeps the finished keys of that day's own tags, and nothing more: 74 rows at
+/// most for a set, each gone 31 days after its day. A day that has no row can't be computed again.
+#[test]
+fn the_tags_of_a_replaced_set_stay_for_31_days_each() {
+    use hp_crypto::{tag, CoverKind, TagKind};
+    use hp_identity::covers;
+    let mut a = Node::new("up-covers", 409);
+    let own = |a: &Node| hp_crypto::SecretBytes::from_array(*account::own_aks(&a.store, &a.account).unwrap().tag_key.expose_secret());
+    let old = own(&a);
+    let day = 86_400_000u64;
+    assert!(!covers::keep_old(&mut a.store, &a.account, T0, &mut a.rng).unwrap() && covers::old_tags(&a.store).unwrap().is_empty(), "no set was replaced");
+    account::block(&mut a.store, &[9; 32], 1, T0).unwrap();
+    assert!(account::rotation_tick(&mut a.store, &a.account, T0, &mut a.rng).unwrap().is_some());
+    assert_ne!(own(&a).expose_secret(), old.expose_secret());
+    assert!(covers::keep_old(&mut a.store, &a.account, T0, &mut a.rng).unwrap());
+    let today = T0 / day;
+    let rows = covers::old_tags(&a.store).unwrap();
+    // 31 days back, today, the 3 more on which they are listened on, and one for a clock ahead
+    let days: std::collections::BTreeSet<u64> = rows.iter().map(|r| r.epoch).collect();
+    assert_eq!((days.first(), days.last(), rows.len()), (Some(&(today - 31)), Some(&(today + 4)), 2 * 36));
+    let me = a.account.device.device_id;
+    let tags = [[1; 8], [2; 8], [3; 8], [4; 8], [5; 8]];
+    for r in &rows {
+        let (t, want) = match r.kind {
+            CoverKind::Device => (tag(&old, TagKind::Device(&me), r.epoch), hp_crypto::CoverKey::device(&old, &me, r.epoch)),
+            _ => (tag(&old, TagKind::Account, r.epoch), hp_crypto::CoverKey::account(&old, r.epoch)),
+        };
+        assert_eq!(r.tag, t);
+        assert_eq!(r.key.cover(&tags, &[7; 400]), want.cover(&tags, &[7; 400]));
+    }
+    assert!(!covers::keep_old(&mut a.store, &a.account, T0, &mut a.rng).unwrap(), "once");
+    // the set itself goes with its listening; the rows go one day after the other
+    for d in 1..=40 {
+        let now = T0 + d * day;
+        account::rotation_tick(&mut a.store, &a.account, now, &mut a.rng).unwrap();
+        covers::keep_old(&mut a.store, &a.account, now, &mut a.rng).unwrap();
+        let left: Vec<u64> = covers::old_tags(&a.store).unwrap().iter().map(|r| r.epoch).collect();
+        assert!(left.iter().all(|e| (today + d).saturating_sub(31) <= *e && *e <= today + 4), "day {d}");
+        assert_eq!(left.len() as u64, 2 * 36u64.saturating_sub(d), "day {d}");
+    }
+    assert!(covers::old_tags(&a.store).unwrap().is_empty());
+}

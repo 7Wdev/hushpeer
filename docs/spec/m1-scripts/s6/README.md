@@ -17,6 +17,6 @@ They use lines that the other scripts don't have:
 | `pending_ends` | 72 h without a new fragment, 144 h after the first; an envelope before its setup that is unseen after 72 h |
 | `made_up_chunks` | five made-up chunks for one index before the real one, with and without the pointer, another index, another count; the ends of chunks and of a pointer |
 
-`transcripts.sha256` holds the sums that both implementations have made on their own and that were equal: `made_up_chunks` (issue #1, 8015891808), and since 2026-12-24 `pending_draw` with the new rules, `pending_owner`, `pending_accounts` and `pending_ends` (8022243490 and 8022362376).
+**With the cover (2026-12-24)** the scripts were written anew for the envelope of 400 B: `count` is at most 33, and the byte numbers of `made_up_chunks` are those of the new layout. Every made-up object here begins with its fragment 0, so it is checked from the start; what comes before a fragment 0 is in `s8`.
 
-**With the cover (2026-12-24)** the scripts were written anew for the envelope of 400 B: `count` is at most 33, and the byte numbers of `made_up_chunks` are those of the new layout. Every made-up object here begins with its fragment 0, so it is checked from the start; what comes before a fragment 0 is in `s8`. The sums above are of the layout before, and go once both sides have the new ones.
+`transcripts.sha256` holds the sums that both implementations made on their own and that were equal (2026-12-24; those of the layout before: issue #1, 8015891808, 8022243490, 8022362376).

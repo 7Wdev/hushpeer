@@ -1,6 +1,8 @@
 //! M1a §6.9 through the engine (orch, issue #1, 8005696475): a request in the name of a contact.
 //! Real accounts, real requests, real sessions; the links and the router's network are not here.
 
+mod cover;
+
 use super::*;
 use hp_wire::consts;
 use hp_crypto::test_rng::TestRng;

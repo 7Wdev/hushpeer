@@ -13,4 +13,4 @@ Eight scripts in the format of M1b §13.2, written with `gen.py` (orch, 2026-12-
 | `held_under_invite` | the 128 envelopes and 1 500 chunks that came under an invite's tag |
 | `copies_drawn` | when a setup's copies go: 300 looks a minute apart, then 480 ten minutes apart |
 
-Both implementations make the sums on their own. They are added as `transcripts.sha256` once they are equal.
+`transcripts.sha256` holds the sums that both implementations made on their own and that were equal at the first comparison (2026-12-24), together with those of the 44 other scripts in the cover's layout.

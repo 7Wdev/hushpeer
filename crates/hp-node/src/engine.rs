@@ -3,7 +3,7 @@
 //! transaction. I/O (links, timers, minting) runs on the tokio runtime and talks to it through one
 //! channel.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1499,6 +1499,16 @@ impl Engine {
             let tag_key = account::current_aks(&live.store, &acc).ok().flatten().map(|a| SecretBytes::from_array(*a.tag_key.expose_secret()));
             let route_tag: Option<[u8; 8]> = live.store.conn().query_row("SELECT tag FROM contact_route WHERE account_id = ?1", [&acc[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok());
             let announced = live.contacts.get(&acc).is_some_and(|c| c.announced);
+            // a set with other tags since the last look, or the first look after a start
+            if prov == 0
+                && let Some(k) = &tag_key
+            {
+                let had = live.contacts.get(&acc).and_then(|c| c.tag_key.as_ref());
+                if had.is_none_or(|h| !bool::from(subtle::ConstantTimeEq::ct_eq(&h.expose_secret()[..], &k.expose_secret()[..]))) {
+                    let known_before = had.is_some();
+                    live.under_new_set(&acc, k, known_before, now, &mut *self.plat.rng);
+                }
+            }
             let c = Contact { name: name.clone(), tag_key, route_tag, announced };
             if prov == 0 && c.tag_key.is_some() && !c.announced {
                 let _ = self.ev.send(Event::ContactAdded { conv: ConvId(conv_of(&acc)), display_name: name });
@@ -5643,6 +5653,62 @@ impl Live {
             self.handle_router(outs, now, rng);
         }
         self.dirty = true;
+    }
+
+    /// M1b §6.7: contact `acc` has a set with other tags. What it hasn't acked, and what was built under
+    /// the tags of a set before, is built again under the new ones, also when others have seen the
+    /// old bundle: a contact that was away for longer than its old tags are listened on would never
+    /// hear it. Nobody can tell that it is the same envelope, and the contact sees that it is.
+    /// `changed`: the set changed in this run, so what is being built right now is under the old one.
+    fn under_new_set(&mut self, acc: &[u8; 32], key: &SecretBytes<32>, changed: bool, now: u64, rng: &mut dyn CryptoRng) {
+        type R = (i64, Option<Vec<u8>>, Option<Vec<u8>>);
+        let rows: Vec<R> = self
+            .store
+            .conn()
+            .prepare("SELECT out_id, to_device, bundle FROM outbox WHERE to_account = ?1 AND tag0 IS NULL")
+            .and_then(|mut st| st.query_map([&acc[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        if rows.is_empty() {
+            return;
+        }
+        // the new set's tags of every day on which a bundle can have been built that still goes
+        let e = outbound::epoch_of(now);
+        let days = e.saturating_sub(u64::from(hp_wire::consts::COVER_KEY_HOLD))..=e.saturating_add(1);
+        let mut tags: HashMap<Option<Vec<u8>>, HashSet<[u8; 8]>> = HashMap::new();
+        let mut old = hp_identity::own_again::Dropped::default();
+        for (row, dev, bundle) in rows {
+            let bundle = bundle.and_then(|b| Bundle::decode(&b).ok()).or_else(|| self.built_rows.iter().find(|(r, ..)| *r == row).map(|(_, b, _)| b.clone()));
+            match bundle {
+                Some(b) => {
+                    let id: Option<[u8; 16]> = dev.as_deref().and_then(|d| d.try_into().ok());
+                    let of = tags.entry(dev.clone()).or_insert_with(|| {
+                        let kind = id.as_ref().map_or(hp_crypto::TagKind::Account, hp_crypto::TagKind::Device);
+                        days.clone().map(|d| hp_crypto::tag(key, kind, d)).collect()
+                    });
+                    if !of.contains(&b.tags()[0]) {
+                        old.rows.push(row);
+                        old.bundles.push(*b.bundle_id());
+                    }
+                }
+                None if changed && self.building.contains(&row) => old.rows.push(row),
+                None => {}
+            }
+        }
+        if old.rows.is_empty() {
+            return;
+        }
+        let r = self.store.transaction(|tx, _| {
+            for row in &old.rows {
+                tx.execute("UPDATE outbox SET bundle = NULL, bundle_id = NULL WHERE out_id = ?1", [row])?;
+            }
+            Ok(())
+        });
+        // not written: they go as they are, and the next start looks again
+        if let Err(e) = r {
+            return trace(format_args!("bundles under an old set: {e:?}"));
+        }
+        trace(format_args!("{} bundles go again under a contact's new set", old.rows.len()));
+        self.dropped(old, now, rng);
     }
 
     /// M5a §4.3 (step 8; orch, 7972913017): the newest `AksUpdate` to an own device that is behind
@@ -12272,7 +12338,7 @@ mod duty_tests {
         let tags = [tag(&key(k.expose_secret()), TagKind::Device(&dev), e), tag(&key(&[5; 32]), TagKind::Mailbox, e), [seed; 8], [seed ^ 0x55; 8], [seed ^ 0xAA; 8]];
         let mut b = Bundle::new(
             BundleKind::Msg,
-            BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: ((T0 + 20 * DAY) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new([seed; 408])) },
+            BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: ((T0 + 20 * DAY) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(hp_crypto::CoverKey::device(&key(k.expose_secret()), &dev, e).cover(&tags, &[seed; ENVELOPE_LEN]))) },
         )
         .unwrap();
         b.set_postage_nonce(postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
@@ -12502,7 +12568,7 @@ mod duty_tests {
         let tags = [tag(&key(k.expose_secret()), TagKind::Account, T0 / DAY), tag(&key(&[5; 32]), TagKind::Mailbox, T0 / DAY), [1; 8], [2; 8], [3; 8]];
         let mut x = Bundle::new(
             BundleKind::Msg,
-            BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: ((T0 + 20 * DAY) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new([4; 408])) },
+            BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: ((T0 + 20 * DAY) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(hp_crypto::CoverKey::account(&key(k.expose_secret()), T0 / DAY).cover(&tags, &[4; ENVELOPE_LEN]))) },
         )
         .unwrap();
         x.set_postage_nonce(postage_mint(x.bundle_id(), POSTAGE_BITS_MSG).unwrap());
