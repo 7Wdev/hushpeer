@@ -1342,3 +1342,56 @@ All of Q-CV-1 to Q-CV-9 is in, as orch ruled. The new things, attacked:
 3. **`FRAGMENT_OBJECTS_INVITES` (32), with accounts and links alike:** a holder of a public link over two relays fills all 32, and from then on every new real request is drawn against made-up ones. Inherent in a public link, and it touches only requests. It could go into "What it doesn't stop".
 4. **The rows:** 2 tags × 37 epochs (31 back, the rotation's, 4 of `AKS_OLD_LISTEN`, 1 ahead) = 74, as the text says.
 5. **The time to a setup's next copy** is drawn up to a quarter more. Nine copies then can take longer than the "3 days after the last envelope" of §3.7 rule 4. Say which one bounds: the count or the time.
+
+## The cover's third text (`claude/m1b-cover` `065e6e4`, 2026-12-24, only what changed since `166f8d8`, on paper)
+
+**Checked and in order:**
+- the table of types and tags, by role. A joiner never takes anything under `invite_tag`. M3 V8, §5.4 and §5.6 now name the LAN tag, and M4's "25" is fixed;
+- §6.4's wording of Q-HB-1 and Q-CV-13;
+- the 128 envelopes and 1 500 chunks under an invite's tag;
+- `MAILBOX_FETCHED` with the device-tag limit and "after the commit";
+- the reckoning for a setup's copies. Without the draws, 9 copies go at 10, 30, 70, 150, 310, 630, 1 270, 2 550 and 3 990 min (66.5 h). With up to a quarter more each, the ninth can come at 83 h, past 72 h. So 8 or 9, as the text says, and 72 + 72 = 144 h fits the object's life when the one envelope went with the setup.
+
+### Q-CV-14. "One bundle for each content": orch's rule, attacked
+**Orch's rule:** a copy isn't stored if a copy is there that is at least as good in both expiry and postage. If it is stored, the copies that are no better in either go. Above a small limit `N`, the one that expires first goes.
+- **It holds against the five-minute copy.** That copy doesn't push the genuine one out, since it is worse in expiry, and it is the first to go at the limit.
+- **What is left:** `N` copies, each a little later in expiry but with the least postage the mailbox takes.
+  - Expiry is in the header, and a re-header can set it up to the mailbox's own bound. So these copies are possible, and at the limit the genuine copy is the one that expires first, and goes.
+  - The envelope still arrives, but now only at the least postage, so it goes first when the bucket is full. Since the cover, only the owner's contacts can fill a bucket with what passes (or someone who re-headers genuine bundles, at postage for each).
+  - So it is a downgrade, not a loss. It costs `N` postages for each content.
+- **Simpler and equally safe: keep at most two copies,** the one that expires last and the one with the most postage bits (one copy if a single one is both).
+  - A new copy replaces either only if it is at least as good in that one's own dimension. On a tie, the older copy stays.
+  - No `N` to choose. Each kept copy can only be displaced by one that is better where it counts.
+  - The downgrade above is still possible, but needs no more than one copy, and there is nothing better without covering the header.
+- **Either rule needs:**
+  - the key: "the same five tags and the same payload", as a hash;
+  - with two or more copies of one content, `MAILBOX_FETCHED` names one `bundle_id` and the others are handed over again, `dup` each time, and named in their turn. That's fine, since an ack under the same tag clears them all (the same slot 4).
+
+### Q-CV-15. The small part of the quota
+- **HLD §17 defines `INVITE_TAG_QUOTA` per reserved tag** (232 KiB). M5a §5.4 now uses it per owner, for every slot 0 that the mailbox can't check. One of the two must change.
+- **232 KiB is about 495 bundles.** One joiner is 25 request bundles + 46 for the manifest and first messages, so about 7 joiners at once.
+  - Anybody can fill it: random 8 bytes in slot 0, the owner's mailbox tag of the day in slot 1, and postage of 22 bits or more each. Lowest postage first means the attacker only has to pay a little more than the honest senders.
+  - This is a trade-off. The rest of the bucket is safe now, and this part is easy to fill. It is fine for requests, which have their own schedule and other mailboxes.
+- **For "a set newer than the mailbox's", it is a worse place.** After a rotation, everything that contacts write under the new set competes there with anybody's junk, until the mailbox has the set.
+  - **Question:** when does a newer set keep the mailbox keys? M5a §3 rotates "new keys for every mailbox" on a revocation. If a rotation always changes the mailbox keys, such bundles carry mailbox tags this mailbox doesn't know either. They never reach the bucket, and this case doesn't exist.
+  - If some rotations keep them: the owner's device sends the new set to its mailboxes first, in the transaction that makes it. Then the window is only that of the mailbox's next contact.
+
+### Q-CV-16. Bundles under a replaced set at the mailbox
+- "Takes … only for the epochs up to that set's replacement + `AKS_OLD_LISTEN` + 1". A later day's tag of the old set has no row there. Since the mailbox keeps no `tag_key`, it can't tell it from any other unknown slot 0.
+- **So such bundles fall into "Slot 0 is another tag"** and take the small part for 30 days, though nobody can ever open them. A contact away over a rotation puts all its rows there until it learns the set.
+- **Either** say that this is so, and it is small: it is bounded by what such contacts write, and the rebuild under the new set comes as soon as they have it.
+- **Or** let the mailbox, at the replacement, also write rows of the old set's device and account tags for the 31 epochs after it, for recognition only (no keys, just the tags). Then it refuses those bundles outright. The cost is that whoever takes the mailbox device can recognise the old set's tags for a month, and only a late contact still writes under them.
+
+### Q-CV-17. What would keep the reference from building it from the text alone
+The rules themselves are complete. What is missing is for the transcripts and the vectors:
+1. **§3.7 rule 4's draw:** when exactly the 8 bytes are taken.
+   - When the setup first goes (that is when the time first starts)? After every copy? At "a clock read earlier than the last copy starts the time again"?
+   - And where in the device's draws: before or after that copy's fragments, and before or after the envelope it goes with?
+   - Each choice gives other transcripts.
+2. **The time of a checked object made from parts:** "its first fragment is the earliest one that stays". The 72 h, though, count from its last *new* fragment. Is that the latest arrival among those that stay?
+3. **The script format (§13 and `m1-scripts/s6`) needs two things:**
+   - a way to say under which kind of tag (device, account, invite, reply, LAN) an envelope comes. The harness carries envelopes bare (Q6). Without it, neither the table of types and tags nor the places under an invite's tag can be tested by a transcript;
+   - a new definition of `pieces`: made-up objects in the new layout. Is it a fragment 0 with its list, or only fragments `i ≥ 1` (unchecked)? With what data?
+4. **The cover itself never appears in a transcript.** `K`, `s`, the payload, `ack_t`, `h_i` and `object_id` need a vector file of their own. The reference can make one from the text (as `m5a-devlink.kat`), and the Rust side checks it. If orch wants that, say so and I'll write it once the text is final.
+
+Beyond these four, nothing: the owner's word on `FRAGMENT_DATA_LEN` and `CONTENT_CHUNK_DATA_LEN`, and the measurement.
