@@ -187,13 +187,14 @@ From `docs/spec/M5a-devices-mailboxes.md` §2.1–§2.7 and §7.2–§7.3 only:
 
 ## M1b cover and fragment-list vectors (§6.4, §6.7)
 
-From `docs/spec/M1b-session.md` at `claude/m1b-cover` 065e6e4 (orch's request, 2026-12-24). The harness carries envelopes bare (Q6), so the cover never shows in a transcript; these vectors check it instead.
+From `docs/spec/M1b-session.md` at `claude/m1b-cover` 492eedd, the final text (orch's request, 2026-12-24; §13.3a's list is in it). The harness carries envelopes bare (Q6), so the cover never shows in a transcript; these vectors check it instead.
 
 - **`cover_vectors.py`** writes two files:
-  - `../vectors/m1b-cover-inputs.kat`: the inputs of 52 cases, committed;
+  - `../vectors/m1b-cover-inputs.kat`: the inputs of 57 cases, committed;
   - `../transcripts/m1b-cover/m1b-cover-results.kat`: the results, git-ignored and kept back until the Rust side has its own.
 - **The cases:**
-  - the cover for each kind of tag, and the same envelope with another spare slot;
+  - the cover for each kind of tag; the same envelope with another slot 2, or slot 3; epochs 2^32 and 2^64 - 1;
+  - `reply_tag` from `reply_key` (M1a §6.6);
   - taking it off, as built and with one change each (slot 0, 1 or 4; a bit of `s`, of the body, the last byte; the day before and after; a swapped kind; another or a zero `ctx`; the secret);
   - `ack_t` and its commitment, under two days and for two envelopes;
   - objects of each fragment type and at the edges of `count` (387, 388, 765, 766 B, the longest), with `object_id`, the list and the fragments;
