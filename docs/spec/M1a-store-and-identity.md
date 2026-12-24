@@ -280,6 +280,7 @@ CREATE TABLE contact (
   provisional_until_ms INTEGER,            -- deleted at this time if still provisional
   claimed_device_id BLOB,                  -- device authenticated by the setup (provisional contacts)
   claimed_dik_hash BLOB,                   -- BLAKE3(dik_pub)[0..16] authenticated by the setup
+  claimed_account_id BLOB,                 -- §6.9 (main migration 8, in place): the account an unproven contact claims to be; its account_id is then an id of its own
   origin_invite   INTEGER,                 -- invites.invite_id, NULL if not via an own invite
   added_ms        INTEGER NOT NULL
 );
@@ -776,33 +777,39 @@ Working on the claim is safe here (C1):
 
 ### 6.9 Provisional contacts (C1)
 
-A contact created from a request is provisional:
+*(In place, M5a; the gap and its fix: project issue, 8005662790; orch's rulings 8005696475 and 8005889815. Until then a request in the name of a contact that was final already left its session under that contact, with nobody to check it: what the requester wrote showed as the contact's, its address key set took the contact's place, and with the contact's `device_id` what the user wrote to the contact was sealed for it.)*
 
-- `contact.provisional = 1`;
-- `provisional_until_ms = now_ms + INVITE_LIFETIME`;
-- `claimed_device_id` and `claimed_dik_hash` hold what the setup authenticated.
+**The claim.** What a request claims (an account), and what its setup authenticated (a device id and a DIK), are kept apart from every other contact until the requester's manifest proves them. An accepted request makes a contact and a session under an **account id of its own**: 32 random bytes `P`, known on this device only. `P` is in nothing that goes out, in no op, backup or copy to a linked device, and the session binds the claimed account from the start (M1b, associated data and the ids inside messages). So a claim can neither read, write nor change anything of the account it names, whether that is a contact here or not.
 
-**The requester's side.** The requester sends its manifest (and its prekey records) in the session:
+- `contact.account_id = P`, `contact.provisional = 1`, `provisional_until_ms = now_ms + INVITE_LIFETIME`;
+- `claimed_account_id`, `claimed_device_id` and `claimed_dik_hash` hold the claim;
+- **at most `UNPROVEN_PER_ACCOUNT_MAX` (4) open claims to one account;** one more ends the oldest. Each took an invite of its own, and on a reusable link the user's yes too, so nobody can push the real person's claim out cheaply.
 
-- right after the request (single-use);
-- or right after the acknowledgement arrives (reusable).
+**Nothing outside depends on what is known here.** Whether the claimed account is a contact, and whether the claim contradicts its manifest, changes nothing that a requester or an onlooker can see before its manifest comes: the same acknowledgement, the same link binding, the same tags listened on, the invite used, its messages taken and acknowledged, over a restart too and whatever manifest of the account comes from elsewhere. Otherwise whoever holds an invite could find out who is a contact here. The **user** may be told at once: the request (reusable) and its acceptance (single-use) say whether the account is new here, is a contact but not proven, or is a contact and contradicted by its manifest (the device id is listed with another DIK, or revoked).
 
-The inviter keeps the manifest of a provisional contact in the session state's pending area, not in `manifest`, until the check below passes.
+**The requester's side.** The requester sends its manifest (and its prekey record and address key set) in the session:
 
-**The inviter's check** (`confirm_provisional(manifest_bytes, now_ms)`):
+- when the acknowledgement arrives;
+- or, if it writes a first message before that (M4 §15.21), the manifest goes ahead of that message, right after the request. The inviter shows nothing before the manifest, and may accept and read while the requester is away. When the acknowledgement arrives, it isn't sent a second time while its bundles last, unless a link bound to the inviter is there by then, over which it is quicker.
 
-1. `verify_manifest(bytes, expected = claimed requester_id)` (§5.2).
-2. The manifest lists `claimed_device_id`, and `BLAKE3(that entry's dik_pub)[0..16] == claimed_dik_hash`.
-3. Pass: accept the manifest (§5.3) and set `provisional = 0`. Queue the inviter's address key set, manifest and prekey records, and release the requester's held first messages to the conversation.
-4. Fail (`WrongAccountId`, `BadSignature`, device or DIK not listed): in one transaction, delete the contact, the session, its skipped keys and any held messages. Emit `IdentityEvent::RequestIdentityMismatch { invite_id }`. Nothing is shown.
+**Until the claim is proven**, of what comes in the session
 
-**Until the contact is final**:
+- only a manifest is taken, and a link binding, for `P` (bundles without postage wait for it, M4 §15.16);
+- every other content object is **held**, sealed, in the order it came: at most `UNPROVEN_HELD_MAX` (64) objects and `UNPROVEN_HELD_BYTES` (256 KiB) for a session, `UNPROVEN_HELD_TOTAL` (256) and `UNPROVEN_HELD_TOTAL_BYTES` (1 MiB) in all. That goes for the prekey record and the address key set too: a set is not signed, so an impostor's would lead what is written to the contact to the impostor's tags. What finds no room is not acknowledged and is tried again after the proof;
+- acks and ephemeral content are dropped.
 
-- no message from the peer is stored in a conversation or shown;
-- no address key set is sent to it;
-- tokens and lanes are not recomputed.
+Nothing is stored in a conversation or shown, no address key set is sent to it, and tokens and lanes are not recomputed. The app cannot write to `P`: it never learns that id.
 
-**Expiry**: `provisional_tick(now_ms)` deletes provisional contacts whose `provisional_until_ms` has passed, as in the fail case.
+**The check** (`confirm_claim`, `settle_claims`). A manifest that is valid for the claimed account (§5.2) decides, whatever brought it: the session itself, or, for a contact, any other way a manifest is accepted (§5.3). For each claim to that account:
+
+1. The manifest lists `claimed_device_id` with `BLAKE3(dik_pub)[0..16] == claimed_dik_hash`: **proven**. In one transaction `P` becomes the account: its contact row (or, if that account is a contact already, the row that is there, which keeps its name, verification, key sets and timers, with one device more), the session, what is in the outbox, pending pointers, link endpoints and the reply route; and this account's manifest, prekey records and address key set are marked as due to that device (M5a §4.5). They go under the reply tag that the request named until that device's own address key set is here, since a restored account may not have the former one. What was held is given out in its order, by the rules for any content of that contact: an address key set by its version, a prekey record by its signature.
+2. Anything else: the claim **stays as it is**, also when the manifest contradicts it. If it ended there, whoever made it would see its messages no longer acknowledged, and so that the account is a contact here.
+
+A claim is **refused** by the manifest that its own session brings: one that fails §5.2, isn't the claimed account's, or doesn't list the session's device with its DIK. The contact `P` goes with its session, skipped keys, held content and conversation. `RequestIdentityMismatch` is raised, and the app is told that the claim was false. The contact, if there is one, is as it was, and so is every other claim.
+
+A stop between the manifest's transaction and the claims' leaves a claim unproven, never more: the next start settles it. A stop between the proof and what it gives out leaves the held rows, given out at the start.
+
+**A claim ends without a proof** when `provisional_until_ms` passes (`provisional_tick`), and when the claimed account is **blocked** (§8.5; also by an own device's op), which ends every claim to it. A removal of the real contact neither proves nor ends one.
 
 **A finished join goes with its contact** (orch's ruling, 2026-12-23). When a contact is removed (the two cases above, an own device's `ContactRemoved` (M5a §4.2), and a block, §8.5), the `joining` row of a finished join (state 4) by that account's invite is deleted in the same transaction. The row holds the inviter's bundle, from which the device it names would stay known here, so that a later setup from it would open a session; and the sealed link. Being a contact again takes a new invite. A join under way (states 1 to 3: a new invite of that account opened meanwhile) stays, and so does the session its request made (the one whose `setup_id` is the stored setup's), because the inviter answers in it; every other session with the account goes. That is the rule for a removal only: **a block ends a join under way too** (orch's ruling, 2026-12-23; §8.5).
 
@@ -810,6 +817,11 @@ The inviter keeps the manifest of a provisional contact in the session state's p
 
 - A requester claiming another account's id with valid tokens (it shares a contact with the inviter) reaches *Known*. Its manifest then fails step 1 or 2; the contact and session are deleted and nothing is stored in a conversation.
 - A requester that never sends a manifest is deleted at `INVITE_LIFETIME`.
+- A request in a contact's name with the contact's device id: nothing it sends shows, no key set of it is taken, nothing written to the contact goes to it, and the contact stays as it was (`hp-identity/tests/claims.rs`, `hp-node` `engine/claims.rs`).
+- What goes out, and the tags listened on, are the same for a claim that is contradicted, one to a contact's unknown device, and one to an account that is no contact here.
+- A contact that restored its account on a new device, through both kinds of invite, with stops after every step: one contact, all it wrote in its conversation, this account's identity at the new device.
+- Two claims to one account: the manifest proves its own, and the other goes on to its own end. A fifth ends the oldest. A block ends all.
+- Content past the limits, in number and in bytes, is there after the proof, also over a restart.
 
 ---
 

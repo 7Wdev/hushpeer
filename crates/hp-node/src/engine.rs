@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use hp_crypto::{SecretBytes, XWingPublicKey, XWingSecretKey};
 use hp_identity::own_again::OwnRef;
-use hp_identity::account::{self, InviteOptions, RequestOutcome};
+use hp_identity::account::{self, InviteOptions, RequestClaim, RequestOutcome};
 use hp_identity::invite::{build_request_on, InviteSecrets};
 use hp_identity::manifest::ManifestDecision;
 use hp_identity::Account;
@@ -36,6 +36,8 @@ use crate::outbound;
 use crate::power::{contribution, router_level, Clock, PowerState};
 use crate::view::{self, Effect};
 
+#[cfg(test)]
+mod claims;
 mod linking;
 
 /// Node configuration.
@@ -485,6 +487,12 @@ struct Live {
     bindings_in: Vec<BindingIn>,
     /// §15.34: links newly bound to a contact device this iteration, for the internet node.
     contact_bound: Vec<(u64, [u8; 32], [u8; 16])>,
+    /// M1a §6.9: a claim was proven since the contacts were last refreshed.
+    claims_proven: bool,
+    /// The claims open here, by the unproven contact's id: the account claimed (`follow_claims`).
+    claims: BTreeMap<[u8; 32], [u8; 32]>,
+    /// Claims settled and not yet told to the app: the account claimed, proven or not.
+    claims_told: Vec<([u8; 32], bool)>,
     /// The link of the bundle the session is opening now.
     deliver_link: Option<u64>,
     /// Postage threads (all cores; the old-phone model's in tests), for requests.
@@ -1038,6 +1046,8 @@ impl Engine {
         let keys = Account::load(&store).map_err(|e| format!("account: {e:?}"))?.device;
         let spk_id: u32 = store.conn().query_row("SELECT spk_id FROM own_spk ORDER BY spk_id DESC LIMIT 1", [], |r| r.get(0)).map_err(|e| format!("spk: {e}"))?;
         let spk = account::own_spk_secret(&store, spk_id).map_err(|e| format!("spk: {e:?}"))?.ok_or("no spk")?;
+        // M1a §6.9: a manifest may have been accepted right before a stop, its claims not settled yet
+        let settled_claims = account::settle_claims(&mut store, None).map_err(|e| format!("claims: {e:?}"))?.proven.iter().map(|p| (p.to, true)).collect();
         let mut dev = match sstore::load(&store, XWingSecretKey::from_seed(SecretBytes::from_array(*keys.dik.expose_seed())), spk_id, spk).map_err(|e| format!("device: {e:?}"))? {
             Some(d) => d,
             None => {
@@ -1094,6 +1104,10 @@ impl Engine {
         let link_previews = setting_bool(&store, "link_previews", true);
         let relay_hint = load_relay_hint(&store);
         let repair = crate::repair::Repair::new(&store, now);
+        // M1a §6.9: which sessions are unproven, before anything is delivered
+        let claims = account::unproven(&store).map_err(|e| format!("claims: {e:?}"))?;
+        let open_claims: BTreeMap<[u8; 32], [u8; 32]> = claims.into_iter().map(|c| (c.contact, c.account)).collect();
+        dev.set_unproven(open_claims.clone());
         let link_setup = account::link_setup_pending(&store).map_err(|e| format!("link set-ups: {e:?}"))?;
         self.live = Some(Live {
             store,
@@ -1150,6 +1164,9 @@ impl Engine {
             request_first: Vec::new(),
             bindings_in: Vec::new(),
             contact_bound: Vec::new(),
+            claims_proven: false,
+            claims: open_claims,
+            claims_told: settled_claims,
             deliver_link: None,
             mint_threads: match self.cfg.sim_cpu {
                 Some(c) => c.mint_threads.max(1),
@@ -1328,6 +1345,10 @@ impl Engine {
     fn refresh_contacts(&mut self) {
         let now = self.now();
         let Some(live) = self.live.as_mut() else { return };
+        live.follow_claims();
+        for (account, proven) in std::mem::take(&mut live.claims_told) {
+            let _ = self.ev.send(Event::ClaimSettled { conv: ConvId(conv_of(&account)), proven });
+        }
         let rows: Vec<(Vec<u8>, String, i64)> = {
             let Ok(mut st) = live.store.conn().prepare("SELECT account_id, display_name, provisional FROM contact") else { return };
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
@@ -1359,6 +1380,20 @@ impl Engine {
         }
         live.dev.known = known_devices(&live.store, &live.account.account_id, &live.dev);
         live.dev.link_devices = crate::forward::link_devices(live.store.conn(), now);
+        // M1a §6.9: what sessions brought before their claim was proven, now that it is, and
+        // envelopes that found no room to be kept then
+        if live.dev.unproven().is_empty() && live.dev.held_contents() == 0 && !live.claims_proven {
+            // the usual case
+        } else {
+            let mut evs = live.dev.release_proven(now);
+            if std::mem::take(&mut live.claims_proven) {
+                evs.extend(live.dev.retry_held_now(now, &mut *self.plat.rng));
+            }
+            if !evs.is_empty() {
+                live.dirty = true;
+                live.pending_session(evs, now);
+            }
+        }
         // M5a §2.5: a setup held because its account's manifest did not list the device yet
         // opens once an accepted manifest lists it (every manifest accepted comes through here)
         if live.dev.held_setups() > 0 {
@@ -2166,9 +2201,9 @@ impl Engine {
                 }
                 let reply = account::request_reply_tag(&live.store, &rid.0);
                 match account::accept_request(&mut live.store, &rid.0, now, rng) {
-                    Ok((requester, sid, state)) => {
-                        let Ok(reply) = reply else { return err(&self.ev, Some(id), ErrorKind::NotFound, "request") };
-                        live.adopt_session(&requester, &sid, &state, reply, now, rng);
+                    Ok((_, sid, state)) => {
+                        let (Ok(reply), Ok(Some(contact))) = (reply, account::unproven_contact(&live.store, &sid)) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "request") };
+                        live.adopt_session(&contact, &sid, &state, reply, now, rng);
                     }
                     Err(e) => err(&self.ev, Some(id), ErrorKind::NotFound, &format!("{e:?}")),
                 }
@@ -3271,6 +3306,14 @@ fn forget_removed(dev: &mut Device, account: &[u8; 32], decision: &ManifestDecis
     }
 }
 
+fn api_claim(c: RequestClaim) -> api::RequestClaim {
+    match c {
+        RequestClaim::New => api::RequestClaim::New,
+        RequestClaim::Contact => api::RequestClaim::Contact,
+        RequestClaim::Contradicted => api::RequestClaim::Contradicted,
+    }
+}
+
 /// Drops the rows of `out` addressed to one of `account`'s `removed` devices.
 fn drop_queued(out: &mut Vec<OutRow>, account: &[u8; 32], removed: &[[u8; 16]]) {
     out.retain(|r| !(r.to_account.as_ref() == Some(account) && r.to_device.is_some_and(|d| removed.contains(&d))));
@@ -3889,6 +3932,9 @@ impl Live {
         }
         let parents = self.dev.graphs.get(peer).map(|g| g.parents_for_new()).unwrap_or_default();
         let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: now, parents, payload: values.payload() };
+        // an unproven contact's goes in its one session, so that no own device gets a copy under an
+        // account id that means nothing there (M1a §6.9)
+        let sid = sid.or_else(|| self.dev.unproven().contains_key(peer).then(|| self.dev.sessions.iter().find(|s| &s.peer_account == peer).map(|s| s.id)).flatten());
         let evs = match sid {
             Some(s) => self.dev.send_in_session(&s, &c, now, rng),
             None => self.dev.send_content(peer, &c, now, rng),
@@ -3946,7 +3992,9 @@ impl Live {
                 changed.push(key);
                 // M5a §5.3 (V8): a LAN link bound to a contact device is a meeting
                 let internet = self.link_node.contains_key(&l);
-                self.sightings.push((peer, !internet, internet));
+                if !self.dev.unproven().contains_key(&peer) {
+                    self.sightings.push((peer, !internet, internet));
+                }
                 // §15.34: the internet node matches the link to this contact device at once
                 self.contact_bound.push((l, peer, dev));
                 trace(format_args!("link bound to a contact ({} the link)", if accepted { "it accepted" } else { "it dialed" }));
@@ -4767,11 +4815,13 @@ impl Live {
                 .map(|(id, n)| (*id, n.content.clone()))
         });
         let went = |evs: &[SEv]| evs.iter().any(|e| matches!(e, SEv::Emit { to: Some(_), .. }));
+        let tag = self.new_device_tag(acc, dev);
         if let Some((id, content)) = sent {
             let Ok(evs) = self.dev.resend_to(acc, &content, &[*dev], now, rng) else { return false };
             let (mut rows, _) = out_rows(acc, &own, &evs);
             for r in rows.iter_mut() {
                 r.message_id = Some(id);
+                r.tag0 = tag;
             }
             self.out.extend(rows);
             return went(&evs);
@@ -4780,7 +4830,11 @@ impl Live {
         let c = ContentObject { ctype: ct, sent_ms: now, parents, payload };
         let Ok(evs) = self.dev.send_identity_to(acc, dev, &c, now, rng) else { return false };
         let ok = went(&evs);
+        let first = self.out.len();
         let mid = self.emit_rows(acc, evs);
+        if tag.is_some() {
+            self.out[first..].iter_mut().for_each(|r| r.tag0 = tag);
+        }
         if ct == ctype::MANIFEST
             && acc != &own
             && let Some(m) = mid
@@ -5095,6 +5149,7 @@ impl Live {
     fn adopt_session(&mut self, requester: &[u8; 32], sid: &[u8; 16], state: &[u8], reply: [u8; 8], now: u64, rng: &mut dyn CryptoRng) {
         let Ok(mut s) = hp_session::state::decode(state) else { return };
         s.peer_account = *requester;
+        self.follow_claims();
         self.dev.insert_session(s);
         // M4 §15.21: the joiner's first messages that arrived before this session open now
         let held = self.dev.retry_held_now(now, rng);
@@ -5295,8 +5350,134 @@ impl Live {
 
     /// Contact `acc` was heard from in this iteration (over the link that delivered it, if any).
     fn sighting(&mut self, acc: [u8; 32]) {
+        // an unproven session says nothing of the account it claims to be
+        if self.dev.unproven().contains_key(&acc) {
+            return;
+        }
         let internet = self.deliver_link.is_some_and(|l| self.link_node.contains_key(&l));
         self.sightings.push((acc, false, internet));
+    }
+
+    /// M1a §6.9: the unproven contacts as the store has them. One that is gone there (refused, 7
+    /// days over, its account blocked, or a fifth claim to the same account) leaves the session
+    /// layer in the same step, or the next commit would write its session back.
+    fn follow_claims(&mut self) {
+        let Ok(claims) = account::unproven(&self.store) else { return };
+        let now: BTreeMap<[u8; 32], [u8; 32]> = claims.into_iter().map(|c| (c.contact, c.account)).collect();
+        let gone: Vec<[u8; 32]> = self.dev.unproven().keys().filter(|c| !now.contains_key(*c)).copied().collect();
+        for c in &gone {
+            self.dev.forget_account(c, None);
+            self.contacts.remove(c);
+            self.out.retain(|r| r.to_account.as_ref() != Some(c));
+            self.dirty = true;
+        }
+        for (c, account) in &self.claims {
+            if !now.contains_key(c) {
+                self.claims_told.push((*account, false));
+            }
+        }
+        self.claims = now.clone();
+        self.dev.set_unproven(now);
+    }
+
+    /// M1a §6.9: a manifest of `account` was accepted, whatever brought it.
+    fn settle_claims(&mut self, account: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
+        if !self.dev.unproven().values().any(|a| a == account) {
+            return;
+        }
+        match account::settle_claims(&mut self.store, Some(account)) {
+            Ok(settled) => self.claims_settled(settled, now, rng),
+            Err(e) => trace(format_args!("claims not settled now: {e:?}")),
+        }
+    }
+
+    /// M1a §6.9: claims that a manifest just accepted settled. What stands under a proven one's own
+    /// id here moves to the account it proved to be: the session, rows not yet in the outbox, links
+    /// bound to its device. That device gets this account's identity at once, by the marks the store
+    /// set, which stand until it is in the outbox (`identity_step`).
+    fn claims_settled(&mut self, settled: account::Settled, now: u64, rng: &mut dyn CryptoRng) {
+        for p in settled.proven {
+            self.dev.prove(&p.from, &p.to);
+            self.claims.remove(&p.from);
+            self.claims_told.push((p.to, true));
+            for r in self.out.iter_mut().filter(|r| r.to_account == Some(p.from)) {
+                r.to_account = Some(p.to);
+            }
+            if p.from != p.to {
+                self.move_bindings(&p.from, &p.to, now, rng);
+                if let Some(c) = self.contacts.remove(&p.from) {
+                    self.contacts.entry(p.to).or_insert(c);
+                }
+            }
+            self.dev.known = known_devices(&self.store, &self.account.account_id, &self.dev);
+            self.claims_proven = true;
+            self.backup_dirty = true;
+            self.dirty = true;
+            self.owner_changed(&p.to, now, rng);
+        }
+        // M5a §3.2, R1: not in the step of a revocation, whose manifest leaves in one of its own
+        if self.claims_proven && !self.aks_held {
+            self.identity_step(now, rng);
+        }
+        // one that was refused with it is gone from the store
+        self.follow_claims();
+    }
+
+    /// The links bound to a device of `from`, the rows that wait for them, and what is known of its
+    /// way are `to`'s.
+    fn move_bindings(&mut self, from: &[u8; 32], to: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
+        let moved = |k: &mut DevKey| {
+            if &k.0 == from {
+                k.0 = *to;
+            }
+        };
+        let mut links = Vec::new();
+        for (l, k) in self.bound.iter_mut().filter(|(_, k)| &k.0 == from) {
+            moved(k);
+            links.push((*l, k.0, k.1));
+        }
+        self.lost_bound.values_mut().for_each(|(k, _)| moved(k));
+        self.building_direct.values_mut().flatten().for_each(|(_, k)| moved(k));
+        for d in self.node_of.keys().filter(|k| &k.0 == from).map(|k| k.1).collect::<Vec<_>>() {
+            if let Some(n) = self.node_of.remove(&(*from, d)) {
+                self.node_of.insert((*to, d), n);
+            }
+        }
+        for d in self.relay_hint.keys().filter(|k| &k.0 == from).map(|k| k.1).collect::<Vec<_>>() {
+            if let Some(u) = self.relay_hint.remove(&(*from, d)) {
+                self.relay_hint.insert((*to, d), u);
+            }
+        }
+        for l in self.hinted.iter().filter(|(a, _)| a == from).map(|(_, l)| *l).collect::<Vec<_>>() {
+            self.hinted.remove(&(*from, l));
+            self.hinted.insert((*to, l));
+        }
+        if !links.is_empty() {
+            // seen on these links as the contact, and matched to it by the internet node
+            for (l, ..) in &links {
+                let internet = self.link_node.contains_key(l);
+                self.sightings.push((*to, !internet, internet));
+            }
+            self.contact_bound.extend(links);
+            self.share_bound();
+            self.router_bound(now, rng);
+        }
+    }
+
+    /// The tag for this account's identity objects to a contact's new device that came with a
+    /// request of its own (M1a §6.9), while its address key set isn't here yet: the reply tag its
+    /// request named. The contact's former keys, held here, it may not have.
+    fn new_device_tag(&self, acc: &[u8; 32], dev: &[u8; 16]) -> Option<[u8; 8]> {
+        self.store
+            .conn()
+            .query_row(
+                "SELECT r.tag FROM contact c JOIN contact_route r ON r.account_id = c.account_id WHERE c.account_id = ?1 AND c.claimed_device_id = ?2 \
+                 AND NOT EXISTS (SELECT 1 FROM address_key_set a WHERE a.account_id = c.account_id AND a.from_device = ?2)",
+                params![&acc[..], &dev[..]],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .ok()
+            .and_then(|v| v.try_into().ok())
     }
 
     /// The contacts seen in this iteration (after the commit).
@@ -5465,10 +5646,29 @@ impl Live {
         v
     }
 
+    /// The inviter `acc` answered this device's request: it gets this account's identity, once.
+    /// Whether that was still to do.
+    fn request_answered(&mut self, acc: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) -> bool {
+        let sent: bool = self.store.conn().query_row("SELECT state = 2 FROM joining WHERE inviter_account = ?1", [&acc[..]], |r| r.get(0)).unwrap_or(false);
+        if sent {
+            let _ = self.store.transaction(|tx, _| Ok(tx.execute("UPDATE joining SET state = 3 WHERE inviter_account = ?1", [&acc[..]])?));
+            self.send_identity(acc, now, rng);
+        }
+        sent
+    }
+
+    /// This account's identity to the inviter, whose answer to the request came.
+    ///
+    /// The manifest goes first, since nothing else is taken before it (M1a §6.9). If it went with a
+    /// first message already ([`Self::send_first`]), it is there or still on its way, until its
+    /// bundles expire; it goes again over a link bound to the inviter, since it needs no postage
+    /// there and is quicker than what is still being stamped.
     fn send_identity(&mut self, peer: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
-        let own = self.account.account_id;
-        if let Ok(Some((_, bytes))) = account::load_manifest(&self.store, &own) {
-            self.send_obj(peer, ctype::MANIFEST, bytes, now, rng);
+        if let Ok(Some((_, bytes))) = account::load_manifest(&self.store, &self.account.account_id) {
+            let on_its_way = self.manifest_went(peer, &bytes).is_some_and(|at| now < at.saturating_add(outbound::LIFETIME_MS));
+            if !on_its_way || self.bound.values().any(|k| &k.0 == peer) {
+                self.send_obj(peer, ctype::MANIFEST, bytes, now, rng);
+            }
         }
         if let Ok(rec) = account::own_prekey_record(&self.store) {
             self.send_obj(peer, ctype::PREKEY, rec, now, rng);
@@ -5478,6 +5678,19 @@ impl Live {
         {
             self.send_obj(peer, ctype::ADDRESS_KEY_SET, b.to_vec(), now, rng);
         }
+    }
+
+    /// When this device last wrote `manifest` to `inviter`, since the request to it.
+    fn manifest_went(&self, inviter: &[u8; 32], manifest: &[u8]) -> Option<u64> {
+        let (own, me) = (self.account.account_id, self.account.device.device_id);
+        let since: i64 = self.store.conn().query_row("SELECT request_ms FROM joining WHERE inviter_account = ?1", [&inviter[..]], |r| r.get(0)).ok()?;
+        let nodes = &self.dev.graphs.get(inviter)?.nodes;
+        nodes
+            .values()
+            .filter(|n| n.sender_account == own && n.sender_device == me && n.sent_ms >= since as u64)
+            .filter(|n| ContentObject::decode(&n.content).is_ok_and(|o| o.ctype == ctype::MANIFEST && o.payload == manifest))
+            .map(|n| n.sent_ms)
+            .max()
     }
 
     /// Identity work after the commit (it uses its own transactions). Returns whether contacts or
@@ -5505,7 +5718,12 @@ impl Live {
                     other => format!("{other:?}").chars().take(40).collect(),
                 }).map_err(|e| format!("{e:?}"))));
                 match r {
-                    Ok((RequestOutcome::AcceptedProvisional { requester_id, session_id, ack }, _)) => {
+                    Ok((RequestOutcome::AcceptedProvisional { requester_id: claimed, session_id, ack, claim }, _)) => {
+                        // it stands under an id of its own until its manifest proves the claim
+                        let Ok(Some(requester_id)) = account::unproven_contact(&self.store, &session_id) else { return true };
+                        if claim != RequestClaim::New {
+                            let _ = ev.send(Event::UnprovenContact { conv: ConvId(conv_of(&claimed)), claim: api_claim(claim) });
+                        }
                         let state: Option<Vec<u8>> = self
                             .store
                             .conn()
@@ -5516,6 +5734,7 @@ impl Live {
                         if let (Some(state), Some(reply)) = (state, reply) {
                             if let Ok(mut s) = hp_session::state::decode(&state) {
                                 s.peer_account = requester_id;
+                                self.follow_claims();
                                 self.dev.insert_session(s);
                                 // M4 §15.21: first messages that came before the request open now
                                 let held = self.dev.retry_held_now(now, rng);
@@ -5544,9 +5763,9 @@ impl Live {
                         let _ = ack;
                         false
                     }
-                    Ok((RequestOutcome::Stored { request_id, .. }, flood)) => {
+                    Ok((RequestOutcome::Stored { request_id, claim, .. }, flood)) => {
                         let name: String = self.store.conn().query_row("SELECT display_name FROM request WHERE request_id = ?1", [&request_id[..]], |r| r.get(0)).unwrap_or_default();
-                        let _ = ev.send(Event::ContactRequest { id: api::RequestId(request_id), display_name: name });
+                        let _ = ev.send(Event::ContactRequest { id: api::RequestId(request_id), display_name: name, claim: api_claim(claim) });
                         // M4 §6.3: this request tipped the invite into protected mode, which resealed
                         // its bundle (min_work + 3): tell the app, and cache the new bundle (refresh)
                         match flood {
@@ -5596,15 +5815,12 @@ impl Live {
                 false
             }
             IdOp::PeerAck(acc) => {
-                let st: Option<i64> = self.store.conn().query_row("SELECT state FROM joining WHERE inviter_account = ?1", [&acc[..]], |r| r.get(0)).ok();
-                if st == Some(2) {
-                    let _ = self.store.transaction(|tx, _| Ok(tx.execute("UPDATE joining SET state = 3 WHERE inviter_account = ?1", [&acc[..]])?));
-                    self.send_identity(&acc, now, rng);
-                    // the first messages still queued go at every advance of the join
-                    self.flush_join_queue(&acc, now, rng);
-                    return true;
+                if !self.request_answered(&acc, now, rng) {
+                    return false;
                 }
-                false
+                // the first messages still queued go at every advance of the join
+                self.flush_join_queue(&acc, now, rng);
+                true
             }
             IdOp::Control(peer, ct, bytes, from) => {
                 match ct {
@@ -5613,12 +5829,9 @@ impl Live {
                             trace(format_args!("own manifest not applied: its sender is not a current own device, or it drops this device"));
                             return false;
                         }
-                        if account::contact_state(&self.store, &peer).ok().flatten() == Some(true) {
-                            match account::confirm_provisional(&mut self.store, &peer, &bytes, now) {
-                                Ok(Ok(())) => {
-                                    self.send_identity(&peer, now, rng);
-                                    self.owner_changed(&peer, now, rng);
-                                }
+                        if self.dev.unproven().contains_key(&peer) {
+                            match account::confirm_claim(&mut self.store, &peer, &bytes, now) {
+                                Ok(Ok(settled)) => self.claims_settled(settled, now, rng),
                                 // the contact and its session rows are gone: its sessions go too,
                                 // or the next commit would write them back
                                 Ok(Err(_)) => {
@@ -5680,6 +5893,8 @@ impl Live {
                                     // a set that waited for this manifest is current now too
                                     self.owner_changed(&peer, now, rng);
                                 }
+                                // M1a §6.9: requests that claimed to be this account
+                                self.settle_claims(&peer, now, rng);
                             }
                         }
                     }
@@ -5706,6 +5921,9 @@ impl Live {
                             if matches!(r, Ok(account::AksOutcome::Stored)) {
                                 self.owner_changed(&peer, now, rng);
                             }
+                            // the inviter's set may come ahead of its acknowledgement, when this
+                            // account's manifest went with a first message: an answer as good
+                            self.request_answered(&peer, now, rng);
                             let _ = self.store.transaction(|tx, _| {
                                 tx.execute("UPDATE joining SET state = 4 WHERE inviter_account = ?1", [&peer[..]])?;
                                 Ok(())
@@ -5799,6 +6017,10 @@ impl Live {
     /// It goes only when it can really leave: a route tag, and a session with the inviter's
     /// device known. Otherwise `send_content` would store the message as sent with no envelope
     /// (`NoSession`), and it would be lost.
+    ///
+    /// The first of them takes this account's manifest ahead of it (M1a §6.9: "right after the
+    /// request"): the inviter shows nothing before it, and may come online, accept and read when
+    /// this device is away (HLD §16, M4: "A returns and receives both").
     fn send_first(&mut self, inviter: &[u8; 32], ct: u8, payload: Vec<u8>, now: u64, rng: &mut dyn CryptoRng) -> bool {
         let tag: Option<[u8; 8]> = self.store.conn().query_row("SELECT tag FROM contact_route WHERE account_id = ?1", [&inviter[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok());
         let Some(tag) = tag else { return false };
@@ -5807,6 +6029,13 @@ impl Live {
             return false;
         }
         let first = self.out.len();
+        let asked = self.store.conn().query_row("SELECT 1 FROM joining WHERE inviter_account = ?1 AND state = 2", [&inviter[..]], |_| Ok(())).is_ok();
+        if asked
+            && let Ok(Some((_, m))) = account::load_manifest(&self.store, &self.account.account_id)
+            && self.manifest_went(inviter, &m).is_none()
+        {
+            self.send_obj(inviter, ctype::MANIFEST, m, now, rng);
+        }
         if self.send_obj(inviter, ct, payload, now, rng).is_none() {
             return false;
         }
@@ -9524,6 +9753,10 @@ mod forget_hold_tests {
         live.identity_op(IdOp::Control(pa, ctype::ADDRESS_KEY_SET, zeroize::Zeroizing::new(aks.encode().unwrap().to_vec()), Some(pd)), now + 5, &mut rng, &ev);
         assert_eq!(join_state(&live.store, &pa), Some(4));
         assert_eq!(account::contact_state(&live.store, &pa).unwrap(), Some(false));
+        // it came ahead of P's acknowledgement: an answer too, so P gets this account's identity
+        let own = live.account.account_id;
+        let sent: std::collections::BTreeSet<u8> = live.dev.graphs[&pa].nodes.values().filter(|n| n.sender_account == own).map(|n| hp_wire::session::ContentObject::decode(&n.content).unwrap().ctype).collect();
+        assert!([ctype::MANIFEST, ctype::PREKEY, ctype::ADDRESS_KEY_SET].iter().all(|c| sent.contains(c)), "{sent:?}");
         eng.refresh_contacts();
         let evs = setup_from(&p, &to_e, now + 5, &mut rng);
         assert_eq!(deliver(&mut eng.live.as_mut().unwrap().dev, 5_200, &evs, now + 5, &mut rng).last(), Some(&"ok"));

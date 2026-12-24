@@ -695,6 +695,7 @@ Every ratchet envelope has this layout; neither the content length nor the state
 | 22 | 386 | `AEAD(K_c, nonce = 8 zero bytes ‖ u32(index), ad = bytes 0..22, 370 B of data)` |
 
 - Each chunk carries 370 B of the content object.
+- *(In place, M5a; M1a §6.9.)* **An unproven session** (an accepted request whose claim to an account no manifest has proven yet) stands under an account id of its own here, while its associated data and message ids use the claimed account from the start (§3, §8). Of its content only a manifest and a link binding are taken; the rest is held, sealed, within the limits of M1a §6.9, and an ack or an ephemeral object is dropped. A ratchet envelope whose content finds no room is not taken: the session stays as it was, nothing acknowledges it, and it is held as in §6.5 and tried again after the proof. An object that came as chunks waits as its chunks. When the claim is proven the session gets the account's id and joins the other sessions with that device under the rules of §3.7, the link bindings enter the account's graph, and what was held is taken in the order it came.
 - Chunks arriving before their pointer are held under the §6.5 limits: at most `HELD_ENVELOPES_MAX` chunks per device, and a content id's chunks are deleted by `session_tick` when `now − (first chunk's arrival) > 72 h` *(Q-R3)*.
 
 ---

@@ -259,6 +259,15 @@ pub const PROTECTED_MODE_QUIET: Duration = secs(72 * HOUR);
 pub const KEY_ROTATION_BATCH: Duration = secs(HOUR);
 /// Grace period of the previous signed prekey (HLD §5.1; M1a spec §12).
 pub const SPK_GRACE: Duration = secs(7 * DAY);
+/// Accepted requests kept at once that claim to be from one account and aren't proven yet; one more
+/// drops the oldest (M1a spec §6.9; orch, issue #1, 8005696475). Implementation.
+pub const UNPROVEN_PER_ACCOUNT_MAX: u32 = 4;
+/// Contents kept of one unproven session until its claim is proven (M1a spec §6.9), and their
+/// bytes; then in all. What finds no room isn't taken: it comes again. Implementation.
+pub const UNPROVEN_HELD_MAX: u32 = 64;
+pub const UNPROVEN_HELD_BYTES: u32 = 256 * 1024;
+pub const UNPROVEN_HELD_TOTAL: u32 = 256;
+pub const UNPROVEN_HELD_TOTAL_BYTES: u32 = 1024 * 1024;
 /// Requests kept in the *Known* lane per reusable link; never evicted (M1a spec §7.3, Q6).
 pub const REQUEST_KNOWN_MAX: u32 = 1000;
 /// Bytes kept in the *Others* lane per reusable link (HLD §5.3 "about 25 MB"; M1a spec §7.3).

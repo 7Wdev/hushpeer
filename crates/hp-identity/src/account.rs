@@ -9,7 +9,7 @@ use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::{open_value, seal_value, BucketKind, ColumnSealer, Store};
 use hp_wire::consts::{
     AKS_HELD_KEYS_MAX, DEVICE_ID_LEN, KEY_ROTATION_BATCH, MAILBOXES_MAX, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
-    REUSABLE_PREKEY_ROTATION, RESTORE_BEACON_HOLD, SPK_GRACE, SPK_ROTATION, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
+    REUSABLE_PREKEY_ROTATION, RESTORE_BEACON_HOLD, SPK_GRACE, SPK_ROTATION, UNPROVEN_PER_ACCOUNT_MAX, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use hp_wire::{AddressKeySet, ContactRequest, OwnAddressKeySet, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
 use hp_wire::devrecord::StateItem;
@@ -210,7 +210,11 @@ pub(crate) fn aks_row_key_from(account_id: &[u8; 32], version: u64, from: Option
 
 /// The stored manifest of `account_id`.
 pub fn load_manifest(store: &Store, account_id: &[u8; 32]) -> Result<Option<(Manifest, Vec<u8>)>> {
-    let b: Option<Vec<u8>> = store.conn().query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
+    load_manifest_in(store.conn(), account_id)
+}
+
+fn load_manifest_in(conn: &Connection, account_id: &[u8; 32]) -> Result<Option<(Manifest, Vec<u8>)>> {
+    let b: Option<Vec<u8>> = conn.query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
     match b {
         None => Ok(None),
         Some(b) => Ok(Some((Manifest::decode(&b)?, b))),
@@ -870,8 +874,12 @@ fn reseal_bundle(store: &mut Store, account: &Account, invite_id: i64, rng: &mut
 /// order, and keeps using that tag until it has the inviter's address key set, so a final
 /// contact (its manifest arrived) is not enough: its prekey and address key set must be here too
 /// (as a done join waits for the inviter's, `listened_joins` in hp-node; provisional, for orch).
+/// A contact held already that came through it with a new device (`claimed_device_id`, proven,
+/// §6.9) has those of its other devices: the new device's own count.
 const UNDER_WAY: &str = "(EXISTS (SELECT 1 FROM request q WHERE q.invite_id = invite.invite_id) OR EXISTS (SELECT 1 FROM contact c WHERE c.origin_invite = invite.invite_id AND (\
-     c.provisional = 1 OR NOT EXISTS (SELECT 1 FROM address_key_set a WHERE a.account_id = c.account_id) OR NOT EXISTS (SELECT 1 FROM prekey p WHERE p.account_id = c.account_id))))";
+     c.provisional = 1 OR NOT EXISTS (SELECT 1 FROM address_key_set a WHERE a.account_id = c.account_id) OR NOT EXISTS (SELECT 1 FROM prekey p WHERE p.account_id = c.account_id) OR \
+     (c.claimed_device_id IS NOT NULL AND (NOT EXISTS (SELECT 1 FROM address_key_set a WHERE a.account_id = c.account_id AND a.from_device = c.claimed_device_id) OR \
+     NOT EXISTS (SELECT 1 FROM prekey p WHERE p.account_id = c.account_id AND p.device_id = c.claimed_device_id))))))";
 
 /// Periodic invite work (M1a §6.2, §6.7): expiry of single-use invites and of reusable links,
 /// the end of an expired link's drain, rotation and grace of reusable invites' prekeys, deletion
@@ -1011,12 +1019,28 @@ pub enum RequestOutcome {
     /// Single-use, same request again: re-send this stored acknowledgement.
     ResendAck(Vec<u8>),
     /// Single-use, first valid request: provisional contact and session created; send `ack`.
-    AcceptedProvisional { requester_id: [u8; 32], session_id: [u8; 16], ack: Vec<u8> },
+    /// `requester_id` is a claim: the contact and the session stand under an id of their own
+    /// ([`unproven_contact`]) until a manifest proves it.
+    AcceptedProvisional { requester_id: [u8; 32], session_id: [u8; 16], ack: Vec<u8>, claim: RequestClaim },
     /// Reusable: stored in a lane (waits for the user).
-    Stored { lane: Lane, request_id: [u8; 16], evicted: bool, replaced: bool, matched: Vec<[u8; 32]> },
+    Stored { lane: Lane, request_id: [u8; 16], evicted: bool, replaced: bool, matched: Vec<[u8; 32]>, claim: RequestClaim },
     /// Reusable *Others*: below the work floor, failed verification, or lower than everything
     /// stored in a full lane.
     NotStored(&'static str),
+}
+
+/// What this device knows of the account a request claims to be from (M1a §6.9). For the user only:
+/// nothing that goes out may depend on it, or whoever holds an invite could find out who is a
+/// contact here (orch, 8005696475).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestClaim {
+    /// No contact here.
+    New,
+    /// The account of a contact. It isn't proven that the request is from them.
+    Contact,
+    /// The account's manifest here says that the claim is false: it lists the claimed device with
+    /// another key, or revokes it.
+    Contradicted,
 }
 
 /// `(invite_id, kind, state, made here)`: `made here` is false for an invite another own device
@@ -1088,22 +1112,40 @@ fn unpack_request(v: &[u8]) -> Result<Unpacked> {
     Ok(Unpacked { device_id, dik_pub, ids: (sid, setup), session_state })
 }
 
-/// Creates a provisional contact and its session in `tx` (M1a §6.9).
+/// Creates a provisional contact and its session in `tx` (M1a §6.9), under a random account id of
+/// their own: `requester_id` is a claim, so nothing of the request may stand under it, where a
+/// contact may be (orch, 8005696475). [`settle_claims`] puts them there once a manifest proves the
+/// claim. At most `UNPROVEN_PER_ACCOUNT_MAX` for one claimed account: the oldest goes.
 #[allow(clippy::too_many_arguments)]
 fn create_provisional(tx: &Transaction<'_>, seal: &ColumnSealer, rng: &mut dyn CryptoRng, requester_id: &[u8; 32], name: &str, invite_id: i64, device_id: &[u8; 16], dik_pub: &[u8], ids: ([u8; 16], [u8; 16]), session_state: &[u8], now_ms: u64) -> Result<[u8; 16]> {
     let (sid, setup_id) = ids;
+    let claims = claims_of(tx, requester_id)?;
+    for old in claims.iter().take((claims.len() + 1).saturating_sub(UNPROVEN_PER_ACCOUNT_MAX as usize)) {
+        drop_contact_in(tx, &old.contact)?;
+    }
+    let contact = *SecretBytes::<32>::random(rng).expose_secret();
     tx.execute(
-        "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, origin_invite, added_ms) \
-         VALUES (?1, ?2, ?3, 0, 1, ?4, ?5, ?6, ?7, ?8) \
-         ON CONFLICT (account_id) DO NOTHING",
-        params![&requester_id[..], name, skeleton(name), (now_ms + ms_of(INVITE_LIFETIME)) as i64, &device_id[..], &dik_hash(dik_pub)[..], invite_id, now_ms as i64],
+        "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, origin_invite, added_ms, claimed_account_id) \
+         VALUES (?1, ?2, ?3, 0, 1, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![&contact[..], name, skeleton(name), (now_ms + ms_of(INVITE_LIFETIME)) as i64, &device_id[..], &dik_hash(dik_pub)[..], invite_id, now_ms as i64, &requester_id[..]],
     )?;
     let sealed = seal.seal(rng, "session", "state_sealed", &sid, session_state)?;
     tx.execute(
         "INSERT INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, updated_ms) VALUES (?1, ?2, ?3, ?4, 2, 1, ?5, ?6)",
-        params![&sid[..], &setup_id[..], &requester_id[..], &device_id[..], sealed, now_ms as i64],
+        params![&sid[..], &setup_id[..], &contact[..], &device_id[..], sealed, now_ms as i64],
     )?;
     Ok(sid)
+}
+
+/// What this device knows of a claim, for the user ([`RequestClaim`]).
+fn claim_seen(conn: &Connection, account_id: &[u8; 32], device: &[u8; DEVICE_ID_LEN], dik: &[u8; 16]) -> Result<RequestClaim> {
+    if let Some((m, _)) = load_manifest_in(conn, account_id)?
+        && claim_verdict(&m, device, dik) == Some(false)
+    {
+        return Ok(RequestClaim::Contradicted);
+    }
+    let contact: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM contact WHERE account_id = ?1 AND provisional = 0)", [&account_id[..]], |r| r.get(0))?;
+    Ok(if contact { RequestClaim::Contact } else { RequestClaim::New })
 }
 
 /// Inviter side of M1a §6.5–§6.8 and §7.
@@ -1170,6 +1212,7 @@ pub fn process_request(store: &mut Store, account: &Account, request: &[u8], ope
     }
     let name = normalize_name(&body.name);
     let dh = dik_hash(&opened.dik_pub[..]);
+    let claim = claim_seen(store.conn(), &body.requester_id, &opened.device_id, &dh)?;
     // 7. single-use: first valid wins
     if req.kind == InviteKind::SingleUse {
         let sid = txn(store, |tx, seal| {
@@ -1184,7 +1227,7 @@ pub fn process_request(store: &mut Store, account: &Account, request: &[u8], ope
         // after the commit: the prekey goes
         txn(store, |tx, _| Ok(tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [invite_id])?))?;
         store.note_key_deletion();
-        return Ok((AcceptedProvisional { requester_id: body.requester_id, session_id: sid, ack: opened.ack }, None));
+        return Ok((AcceptedProvisional { requester_id: body.requester_id, session_id: sid, ack: opened.ack, claim }, None));
     }
     // reusable: lanes (§7)
     let access_key = {
@@ -1286,7 +1329,7 @@ pub fn process_request(store: &mut Store, account: &Account, request: &[u8], ope
         set_min_work(store, account, invite_id, lanes::FloodState::protected_min_work(), now_ms, rng)?;
         event = Some(IdentityEvent::InviteFlood { invite_id });
     }
-    Ok((Stored { lane, request_id, evicted: evict.is_some(), replaced: replaced_row.is_some(), matched }, event))
+    Ok((Stored { lane, request_id, evicted: evict.is_some(), replaced: replaced_row.is_some(), matched, claim }, event))
 }
 
 fn set_min_work(store: &mut Store, account: &Account, invite_id: i64, w: u8, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
@@ -1368,46 +1411,231 @@ pub fn decline_request(store: &mut Store, request_id: &[u8; 16]) -> Result<()> {
 
 // --------------------------------------------------------------------- provisional contacts (C1)
 
-/// Checks the requester's manifest against its claim (M1a §6.9). On success the contact is final
-/// and the manifest stored; on failure contact and sessions are deleted.
-pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes: &[u8], now_ms: u64) -> Result<core::result::Result<(), IdentityEvent>> {
-    let row: Option<(Vec<u8>, Vec<u8>)> = store
-        .conn()
-        .query_row("SELECT claimed_device_id, claimed_dik_hash FROM contact WHERE account_id = ?1 AND provisional = 1", [&claimed[..]], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    let Some((dev, dh)) = row else { return Err(IdentityError::Corrupt("no provisional contact")) };
-    let ok = match verify_manifest(manifest_bytes, Some(claimed)) {
-        Ok(m) => m.devices.iter().any(|d| d.device_id[..] == dev[..] && dik_hash(&d.dik_pub[..])[..] == dh[..]),
-        Err(_) => false,
-    };
-    if ok {
-        accept_manifest(store, manifest_bytes, Some(claimed), now_ms)?;
-        txn(store, |tx, _| {
-            tx.execute(
-                "UPDATE contact SET provisional = 0, provisional_until_ms = NULL, claimed_device_id = NULL, claimed_dik_hash = NULL WHERE account_id = ?1",
-                [&claimed[..]],
-            )?;
-            Ok(())
-        })?;
-        Ok(Ok(()))
-    } else {
-        drop_contact(store, claimed)?;
-        Ok(Err(IdentityEvent::RequestIdentityMismatch { claimed: *claimed }))
+/// An unproven contact: an accepted request whose claim no manifest has proven yet (M1a §6.9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    /// The account id it stands under here until then: random, of this device only, never sent.
+    pub contact: [u8; 32],
+    /// The account it claims to be. The same as `contact` in a row written before
+    /// `claimed_account_id` was.
+    pub account: [u8; 32],
+    /// The device and the `dik_hash` its setup proved.
+    device: Option<([u8; DEVICE_ID_LEN], [u8; 16])>,
+}
+
+/// The unproven contacts, or those that claim `account` (oldest first).
+fn load_claims(conn: &Connection, account: Option<&[u8; 32]>) -> Result<Vec<Claim>> {
+    type Row = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+    let mut st = conn.prepare(
+        "SELECT account_id, coalesce(claimed_account_id, account_id), claimed_device_id, claimed_dik_hash FROM contact \
+         WHERE provisional = 1 AND (?1 IS NULL OR coalesce(claimed_account_id, account_id) = ?1) ORDER BY added_ms, rowid",
+    )?;
+    let rows: Vec<Row> = st.query_map([account.map(|a| &a[..])], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<core::result::Result<_, _>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (contact, account, dev, dik) in rows {
+        let device = match (dev, dik) {
+            (Some(d), Some(k)) => Some((arr(&d, "claimed_device_id")?, arr(&k, "claimed_dik_hash")?)),
+            _ => None,
+        };
+        out.push(Claim { contact: arr(&contact, "account_id")?, account: arr(&account, "claimed_account_id")?, device });
     }
+    Ok(out)
+}
+
+/// Every unproven contact here.
+pub fn unproven(store: &Store) -> Result<Vec<Claim>> {
+    load_claims(store.conn(), None)
+}
+
+fn claims_of(conn: &Connection, account: &[u8; 32]) -> Result<Vec<Claim>> {
+    load_claims(conn, Some(account))
+}
+
+/// The unproven contact that session `sid` stands under, or `None` if it isn't one's.
+pub fn unproven_contact(store: &Store, sid: &[u8; 16]) -> Result<Option<[u8; 32]>> {
+    let c: Option<Vec<u8>> = store
+        .conn()
+        .query_row("SELECT c.account_id FROM session s JOIN contact c ON c.account_id = s.peer_account_id WHERE s.session_id = ?1 AND c.provisional = 1", [&sid[..]], |r| r.get(0))
+        .optional()?;
+    c.map(|c| arr(&c, "account_id")).transpose()
+}
+
+/// What manifest `m` says of a claim: proven, false (the device has another DIK, or is revoked), or
+/// nothing, since the device may be newer than `m`.
+fn claim_verdict(m: &Manifest, device: &[u8; DEVICE_ID_LEN], dik: &[u8; 16]) -> Option<bool> {
+    if m.revoked.contains(device) {
+        return Some(false);
+    }
+    m.devices.iter().find(|d| d.device_id == *device).map(|d| dik_hash(&d.dik_pub[..]) == *dik)
+}
+
+/// A proven claim: what stood under `from` here stands under `to` now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proven {
+    pub from: [u8; 32],
+    pub to: [u8; 32],
+    pub device: [u8; DEVICE_ID_LEN],
+    /// `to` was a contact already, whose new device this is.
+    pub held: bool,
+}
+
+/// What [`settle_claims`] did, for the driver, whose session layer follows the store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settled {
+    pub proven: Vec<Proven>,
+}
+
+/// Checks the claims to be `account` (all of them: `None`) against the manifest held for it, from
+/// whatever source it came (M1a §6.9; orch, 8005696475). The driver calls it after a manifest was
+/// accepted, and once at its start: a stop in between leaves a claim unproven, never more.
+///
+/// One that the manifest contradicts stays as it is: if it ended here, whoever made it would see
+/// its messages no longer acknowledged, and so that the account is a contact here. It ends with the
+/// manifest its own session brings ([`confirm_claim`]), or with its time (orch, 8005889815, point 6).
+pub fn settle_claims(store: &mut Store, account: Option<&[u8; 32]>) -> Result<Settled> {
+    let claims = load_claims(store.conn(), account)?;
+    if claims.is_empty() {
+        return Ok(Settled::default());
+    }
+    txn(store, |tx, _| {
+        let mut out = Settled::default();
+        for c in &claims {
+            let Some((dev, dik)) = &c.device else { continue };
+            let Some((m, _)) = load_manifest_in(tx, &c.account)? else { continue };
+            if claim_verdict(&m, dev, dik) == Some(true) {
+                out.proven.push(prove_in(tx, c, dev)?);
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Unproven contact `c` becomes the account it claims: a new final contact, or, if that account is
+/// one already, a device more of it. Its session, its rows not yet sent and what is known of its
+/// device go with it. What stood in the conversation here under the old id (the link bindings)
+/// goes: the session layer gives it the new one.
+fn prove_in(tx: &Transaction<'_>, c: &Claim, device: &[u8; DEVICE_ID_LEN]) -> Result<Proven> {
+    let (from, to) = (&c.contact[..], &c.account[..]);
+    let done = |held| Proven { from: c.contact, to: c.account, device: *device, held };
+    if from == to {
+        tx.execute("UPDATE contact SET provisional = 0, provisional_until_ms = NULL, claimed_device_id = NULL, claimed_dik_hash = NULL WHERE account_id = ?1", [to])?;
+        identity_due(tx, &c.account, device)?;
+        return Ok(done(false));
+    }
+    let held: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM contact WHERE account_id = ?1 AND provisional = 0)", [to], |r| r.get(0))?;
+    // a contact held already keeps its name; the new device's identity is still under way through
+    // the link (`UNDER_WAY`)
+    tx.execute(
+        "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, origin_invite, added_ms) \
+         SELECT ?2, display_name, name_skeleton, 0, 0, origin_invite, added_ms FROM contact WHERE account_id = ?1 \
+         ON CONFLICT (account_id) DO UPDATE SET provisional = 0, provisional_until_ms = NULL, claimed_device_id = ?3, claimed_dik_hash = NULL, \
+         claimed_account_id = NULL, origin_invite = excluded.origin_invite",
+        params![from, to, &device[..]],
+    )?;
+    tx.execute("UPDATE session SET peer_account_id = ?2 WHERE peer_account_id = ?1", params![from, to])?;
+    tx.execute("UPDATE outbox SET to_account = ?2 WHERE to_account = ?1", params![from, to])?;
+    tx.execute("UPDATE pending_content SET conv_id = ?2, sender_account = ?2 WHERE conv_id = ?1", params![from, to])?;
+    tx.execute("UPDATE OR REPLACE contact_endpoint SET account_id = ?2 WHERE account_id = ?1", params![from, to])?;
+    // the way to the invite's tag while this account's own invite is being joined stays
+    let joining: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM joining WHERE inviter_account = ?1 AND state < 4)", [to], |r| r.get(0))?;
+    if joining {
+        tx.execute("DELETE FROM contact_route WHERE account_id = ?1", [from])?;
+    } else {
+        tx.execute("UPDATE OR REPLACE contact_route SET account_id = ?2 WHERE account_id = ?1", params![from, to])?;
+    }
+    drop_conversation(tx, &c.contact)?;
+    tx.execute("DELETE FROM contact WHERE account_id = ?1", [from])?;
+    identity_due(tx, &c.account, device)?;
+    Ok(done(held))
+}
+
+/// Marks this account's manifest, prekey records and address key set as due to `device` (M5a §4.5,
+/// `identity_due`): the driver sends them in its next step, or after a stop (M1a §6.9, step 3).
+fn identity_due(tx: &Transaction<'_>, account_id: &[u8; 32], device: &[u8; DEVICE_ID_LEN]) -> Result<()> {
+    use hp_wire::session::ctype;
+    for what in [ctype::MANIFEST, ctype::PREKEY, ctype::ADDRESS_KEY_SET] {
+        tx.execute("INSERT OR IGNORE INTO identity_due (to_account, to_device, what) VALUES (?1, ?2, ?3)", params![&account_id[..], &device[..], what])?;
+    }
+    Ok(())
+}
+
+/// Deletes the conversation with `account_id`, its messages and all.
+fn drop_conversation(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    let conv = hash(account_id);
+    tx.execute("DELETE FROM message_parent WHERE conv_id = ?1", [&conv[..16]])?;
+    tx.execute("DELETE FROM conversation WHERE conv_id = ?1", [&conv[..16]])?;
+    Ok(())
+}
+
+/// Checks the manifest an unproven contact sent against its claim (M1a §6.9). Proven, it is stored
+/// and the contact stands under its account; else the unproven contact goes with all it had. The
+/// manifest may prove other claims to be that account too.
+pub fn confirm_claim(store: &mut Store, contact: &[u8; 32], manifest_bytes: &[u8], now_ms: u64) -> Result<core::result::Result<Settled, IdentityEvent>> {
+    let Some(c) = unproven(store)?.into_iter().find(|c| c.contact == *contact) else { return Err(IdentityError::Corrupt("no provisional contact")) };
+    let listed = match (verify_manifest(manifest_bytes, Some(&c.account)), &c.device) {
+        (Ok(m), Some((dev, dik))) => claim_verdict(&m, dev, dik) == Some(true),
+        _ => false,
+    };
+    if listed {
+        match accept_manifest(store, manifest_bytes, Some(&c.account), now_ms) {
+            // the one here is newer and stands: it decides below
+            Ok(_) | Err(IdentityError::StaleVersion { .. } | IdentityError::RevivedDevice) => {}
+            Err(e) => return Err(e),
+        }
+        let settled = settle_claims(store, Some(&c.account))?;
+        if settled.proven.iter().any(|p| p.from == c.contact) {
+            return Ok(Ok(settled));
+        }
+        if !settled.proven.is_empty() {
+            // the manifest here is newer: it has revoked this device, and proves another claim
+            drop_contact(store, contact)?;
+            return Ok(Ok(settled));
+        }
+    }
+    drop_contact(store, contact)?;
+    Ok(Err(IdentityEvent::RequestIdentityMismatch { claimed: c.account }))
+}
+
+/// [`confirm_claim`] for the oldest claim to be `claimed`.
+pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes: &[u8], now_ms: u64) -> Result<core::result::Result<(), IdentityEvent>> {
+    let Some(c) = claims_of(store.conn(), claimed)?.into_iter().next() else { return Err(IdentityError::Corrupt("no provisional contact")) };
+    Ok(confirm_claim(store, &c.contact, manifest_bytes, now_ms)?.map(|_| ()))
+}
+
+/// Deletes an unproven contact with all it had here (M1a §6.9). The caller deletes its mailbox
+/// bucket after the commit.
+fn drop_contact_in(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    let own_id: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM contact WHERE account_id = ?1 AND claimed_account_id IS NOT NULL)", [&account_id[..]], |r| r.get(0))?;
+    drop_contact_sessions(tx, account_id)?;
+    drop_finished_join(tx, account_id)?;
+    tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
+    drop_waiting_prekeys(tx, &account_id[..])?;
+    tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM message WHERE sender_account_id = ?1", [&account_id[..]])?;
+    crate::mailbox_store::end_duty(tx, account_id)?;
+    drop_forwards(tx, account_id)?;
+    if own_id {
+        // nothing else can stand under an id of its own
+        drop_conversation(tx, account_id)?;
+        tx.execute("DELETE FROM outbox WHERE to_account = ?1", [&account_id[..]])?;
+        tx.execute("DELETE FROM contact_route WHERE account_id = ?1", [&account_id[..]])?;
+    }
+    Ok(())
+}
+
+/// The unproven contacts that claim to be `account_id`, which is blocked now: all go, in the
+/// block's transaction.
+pub(crate) fn drop_claims(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    for c in claims_of(tx, account_id)? {
+        if c.contact != *account_id {
+            drop_contact_in(tx, &c.contact)?;
+        }
+    }
+    Ok(())
 }
 
 fn drop_contact(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
-    txn(store, |tx, _| {
-        drop_contact_sessions(tx, account_id)?;
-        drop_finished_join(tx, account_id)?;
-        tx.execute("DELETE FROM contact WHERE account_id = ?1", [&account_id[..]])?;
-        drop_waiting_prekeys(tx, &account_id[..])?;
-        tx.execute("DELETE FROM mailbox_own WHERE account_id = ?1", [&account_id[..]])?;
-        tx.execute("DELETE FROM message WHERE sender_account_id = ?1", [&account_id[..]])?;
-        crate::mailbox_store::end_duty(tx, account_id)?;
-        drop_forwards(tx, account_id)?;
-        Ok(())
-    })?;
+    txn(store, |tx, _| drop_contact_in(tx, account_id))?;
     store.relay().drop_bucket(BucketKind::Mailbox, account_id)?;
     store.note_key_deletion();
     Ok(())
@@ -1430,12 +1658,14 @@ pub fn provisional_tick(store: &mut Store, now_ms: u64) -> Result<Vec<[u8; 32]>>
     Ok(out)
 }
 
-/// Whether `account_id` is a contact, and whether provisional.
+/// Whether `account_id` is a contact, and whether provisional (an accepted request claims to be it,
+/// and nothing has proven that yet).
 pub fn contact_state(store: &Store, account_id: &[u8; 32]) -> Result<Option<bool>> {
     Ok(store
         .conn()
-        .query_row("SELECT provisional FROM contact WHERE account_id = ?1", [&account_id[..]], |r| Ok(r.get::<_, i64>(0)? != 0))
-        .optional()?)
+        .query_row("SELECT min(provisional) FROM contact WHERE account_id = ?1 OR claimed_account_id = ?1", [&account_id[..]], |r| Ok(r.get::<_, Option<i64>>(0)?.map(|p| p != 0)))
+        .optional()?
+        .flatten())
 }
 
 // ------------------------------------------------------------- contacts, address key sets, blocking
@@ -1863,6 +2093,7 @@ pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8
     drop_forwards(tx, account_id)?;
     drop_finished_join(tx, account_id)?;
     end_join(tx, account_id)?;
+    drop_claims(tx, account_id)?;
     tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
     Ok(())
 }
