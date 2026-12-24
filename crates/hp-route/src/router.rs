@@ -131,6 +131,14 @@ pub enum Input {
     /// `hp-session` decrypted a bundle handed over by `ToSession`.
     AckProduced { bundle_id: [u8; 16], ack_secret: Option<[u8; 16]> },
     DecryptFailed { bundle_id: [u8; 16] },
+    /// `hp-session` had no room to hold it (`HoldFull`, M1b §6.3). It stays in the relay store as
+    /// after `DecryptFailed`, and is listed in `no_room` until `GiveAgain`. It isn't refused, nor
+    /// missing from the summary: either would tell the neighbour that brought it that it was for
+    /// this device, and it would come back only from a holder that is still near. One for which the
+    /// relay store has no room either is forgotten, so the next offer brings it.
+    NoRoom { bundle_id: [u8; 16] },
+    /// There may be room now: a bundle of `no_room` goes to the session once more.
+    GiveAgain { bundle_id: [u8; 16] },
     SetSources { own: TagSource, duties: Vec<MailboxDuty> },
     /// M5a §5.4: the owners this device serves (replaces the set; an owner listed twice counts
     /// once). Each quota is clamped; a bucket over its new quota is trimmed (lowest first). An
@@ -429,6 +437,9 @@ pub struct Router {
     acks: AckTable,
     own_secrets: BTreeMap<[u8; 8], [u8; 16]>,
     pending_session: BTreeMap<[u8; 16], Held>,
+    /// Held bundles for which the session had no room (`Input::NoRoom`). Not stored: after a start
+    /// it is every relay copy on an own tag, which is one that the session did not take.
+    no_room: BTreeSet<[u8; 16]>,
     links: BTreeMap<LinkId, Link>,
     own: Option<TagSource>,
     extra: Vec<[u8; 8]>,
@@ -603,6 +614,7 @@ impl Router {
             acks: AckTable::default(),
             own_secrets: BTreeMap::new(),
             pending_session: BTreeMap::new(),
+            no_room: BTreeSet::new(),
             links: BTreeMap::new(),
             own: None,
             duties: Vec::new(),
@@ -868,17 +880,31 @@ impl Router {
                 self.cloaked.insert(id);
                 continue;
             }
-            let Some(mut h) = self.stores.held.get(&id).cloned() else { continue };
-            self.stores.remove(&id);
-            h.place(StoreKind::Relay);
-            let mut env = Box::new([0u8; 408]);
-            if let hp_wire::Payload::Sealed(p) = h.bundle.payload() {
-                env.copy_from_slice(&p[..]);
-            }
-            let hops_left = h.bundle.hops_left();
-            self.pending_session.insert(id, h);
-            out.push(Output::ToSession { envelope: env, bundle_id: id, hops_left });
+            self.hand_to_session(&id, out);
         }
+    }
+
+    /// A held bundle goes to the session, as on arrival.
+    fn hand_to_session(&mut self, id: &[u8; 16], out: &mut Vec<Output>) {
+        self.no_room.remove(id);
+        let Some(mut h) = self.stores.held.get(id).cloned() else { return };
+        self.stores.remove(id);
+        h.place(StoreKind::Relay);
+        let mut env = Box::new([0u8; 408]);
+        if let hp_wire::Payload::Sealed(p) = h.bundle.payload() {
+            env.copy_from_slice(&p[..]);
+        }
+        let hops_left = h.bundle.hops_left();
+        self.pending_session.insert(*id, h);
+        out.push(Output::ToSession { envelope: env, bundle_id: *id, hops_left });
+    }
+
+    /// The held bundles for which the session had no room, with their envelopes: the driver gives
+    /// those again that find room now (`Input::GiveAgain`).
+    pub fn no_room(&mut self) -> Vec<([u8; 16], &[u8; 408])> {
+        let held = &self.stores.held;
+        self.no_room.retain(|id| held.contains_key(id));
+        self.no_room.iter().filter_map(|id| if let hp_wire::Payload::Sealed(p) = held.get(id)?.bundle.payload() { Some((*id, &**p)) } else { None }).collect()
     }
 
     /// The day a relay or mailbox copy came: its time in that store less the store's hold, so that
@@ -1271,9 +1297,13 @@ impl Router {
         }
         let h = Held { copies: *copies, store, stored_expiry_min, relay_until_min, from, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, unsent: false, not_out: false, handed_on: false, given_ms: None, had: BTreeSet::new(), bundle: b };
         let copies = h.copies;
+        let own = h.store == StoreKind::Relay && matches!(self.mine_of(&h.bundle), Some(Mine::OwnDevice | Mine::OwnAccount));
         let q = self.quotas();
         let mut ev = Vec::new();
         if let Admit::Stored = self.stores.admit(id, h, &q, &mut ev) {
+            if own {
+                self.no_room.insert(id);
+            }
             self.persisted.insert((id, mailbox), (copies, written_min));
             // M5a: without a copy it is listed with the bundles given away; when it went is not
             // written down
@@ -1497,6 +1527,7 @@ impl Router {
     // ------------------------------------------------------------------------ step
 
     pub fn step(&mut self, input: Input, now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Output> {
+        let no_room = matches!(input, Input::NoRoom { .. });
         self.now_ms = now_ms;
         let mut out = Vec::new();
         match input {
@@ -1772,8 +1803,14 @@ impl Router {
                     }
                 }
             }
-            Input::DecryptFailed { bundle_id } => {
-                // M4 §15.15: a bundle without postage is never stored or carried
+            Input::GiveAgain { bundle_id } => {
+                if self.no_room.contains(&bundle_id) {
+                    self.hand_to_session(&bundle_id, &mut out);
+                }
+            }
+            Input::DecryptFailed { bundle_id } | Input::NoRoom { bundle_id } => {
+                // M4 §15.15: a bundle without postage is never stored or carried. One that found no
+                // room is then forgotten: its sender still has it, and offers it again
                 let unstamped = self.unstamped.remove(&bundle_id);
                 if let Some(h) = self.pending_session.remove(&bundle_id)
                     && !unstamped
@@ -1781,7 +1818,9 @@ impl Router {
                 {
                     let q = self.quotas();
                     let mut ev = Vec::new();
-                    let _ = self.stores.admit(bundle_id, h, &q, &mut ev);
+                    if matches!(self.stores.admit(bundle_id, h, &q, &mut ev), crate::store::Admit::Stored) && no_room {
+                        self.no_room.insert(bundle_id);
+                    }
                     for id in ev {
                         out.push(Output::Event(RouteEvent::Evicted { bundle_id: id }));
                     }

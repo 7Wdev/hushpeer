@@ -77,6 +77,9 @@ struct World {
     rt: Option<tokio::runtime::Runtime>,
     ev: Events,
     rng: TestRng,
+    /// Envelopes that found no room: the router would keep their bundles and give them again
+    /// (M1b §6.3), also over a restart.
+    no_room: Vec<[u8; consts::ENVELOPE_LEN]>,
     tag: u64,
     now: u64,
     /// Bundles acknowledged.
@@ -109,7 +112,7 @@ fn world(name: &str, contact: bool) -> World {
     let Peer { dir, store, vault, .. } = e;
     drop(store);
     let (eng, rt, ev) = start(&dir, Box::new(vault), T0 + 1000);
-    let mut w = World { dir, c, eng: Some(eng), rt: Some(rt), ev, rng, tag: 0, now: T0 + 1000, acks: 0 };
+    let mut w = World { dir, c, eng: Some(eng), rt: Some(rt), ev, rng, no_room: Vec::new(), tag: 0, now: T0 + 1000, acks: 0 };
     let l = w.live();
     l.link_bind.insert(LINK, BindValues::of(&[LINK as u8; 32], true));
     l.link_node.insert(LINK, [9; 32]);
@@ -125,6 +128,12 @@ impl World {
         for _ in 0..3 {
             self.live().dirty = true;
             self.eng.as_mut().unwrap().commit_and_release();
+            // as `commit_and_release` does with the router's
+            if self.live().dev.take_made_room() {
+                for e in std::mem::take(&mut self.no_room) {
+                    self.envelope(&e);
+                }
+            }
         }
     }
 
@@ -160,20 +169,28 @@ impl World {
 
     /// Envelopes for E come in on the link.
     fn deliver(&mut self, evs: &[SEv]) {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let now = self.now;
         for e in evs {
             if let SEv::Emit { envelope, .. } = e {
-                self.tag += 1;
-                let (tag, mut rng) = (self.tag, TestRng::seeded(self.tag));
-                let l = self.live();
-                l.deliver_link = Some(LINK);
-                let got = l.dev.deliver(tag, envelope, now, &mut rng);
-                let acks = got.iter().filter(|e| matches!(e, SEv::Ack { .. })).count();
-                l.session_events(got, &tx, now);
-                l.deliver_link = None;
-                self.acks += acks;
+                self.envelope(envelope);
             }
+        }
+    }
+
+    fn envelope(&mut self, envelope: &[u8; consts::ENVELOPE_LEN]) {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let now = self.now;
+        self.tag += 1;
+        let (tag, mut rng) = (self.tag, TestRng::seeded(self.tag));
+        let l = self.live();
+        l.deliver_link = Some(LINK);
+        let got = l.dev.deliver(tag, envelope, now, &mut rng);
+        let acks = got.iter().filter(|e| matches!(e, SEv::Ack { .. })).count();
+        let full = got.iter().any(|e| matches!(e, SEv::Recv { tag: t, result: "HoldFull" } if *t == tag));
+        l.session_events(got, &tx, now);
+        l.deliver_link = None;
+        self.acks += acks;
+        if full {
+            self.no_room.push(*envelope);
         }
     }
 
@@ -237,7 +254,7 @@ impl Asks {
         let body: [u8; 912] = body.encode(link.kind).unwrap().try_into().unwrap();
         let spk = XwhPublicKey::from_bytes(&ob.bundle.prekey_pub).unwrap();
         let dik_b = XWingPublicKey::from_bytes(&ob.bundle.dik_pub).unwrap();
-        let to = SetupTo { mode: SetupMode::Invite, peer_account: link.account_id, peer_device: ob.bundle.device_id, spk_id: ob.bundle.prekey_id, spk: &spk, dik_b: &dik_b, psk: Some(&sec.psk), body: Some(&body) };
+        let to = SetupTo { mode: SetupMode::Invite, peer_account: link.account_id, peer_device: ob.bundle.device_id, spk_id: ob.bundle.prekey_id, spk: &spk, dik_b: &dik_b, psk: Some(&sec.psk), body: Some(&body), number: 1, known: 0 };
         let (sess, bytes) = setup::initiate(&self.name, &self.keys.device_id, &self.keys.dik, &to, None, now, &mut rng, &mut NoTrace).unwrap();
         let (req, _) = build_request(link.kind, sec.invite_tag, if reusable { ob.bundle.min_work } else { 0 }, bytes).unwrap();
         self.dev.insert_session(sess);

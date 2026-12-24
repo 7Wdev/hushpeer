@@ -109,7 +109,7 @@ fn run(secure: bool, gap_ms: u64, after: After) -> (Vec<String>, Vec<String>, us
     store::commit(&mut st, &mut b, &[], now, &mut rng).unwrap();
     match after {
         After::Nothing => {}
-        After::Tick(ms) => store::tick(&mut st, &mut b, now + ms, &mut rng).unwrap(),
+        After::Tick(ms) => drop(store::tick(&mut st, &mut b, now + ms, &mut rng).unwrap()),
         After::Background => store::background(&mut st, now).unwrap(),
     }
     let f = files(&dir);

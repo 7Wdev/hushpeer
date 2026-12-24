@@ -307,16 +307,36 @@ pub const HINT_WINDOW: u32 = 32;
 pub const HELD_ENVELOPES_MAX: u32 = 1000;
 /// Incomplete fragmented objects pending per device (M1b §6.4).
 pub const FRAGMENT_OBJECTS_MAX: u32 = 64;
+/// Of those, at most from the devices of one account over bound links, and from each other link
+/// (M1b §6.4; orch, issue #1, 7995989137). Implementation.
+pub const FRAGMENT_OBJECTS_PER_LINK: u32 = 16;
 /// Data bytes per fragment (M1b §6.4).
 pub const FRAGMENT_DATA_LEN: usize = 393;
 /// Data bytes per content chunk (M1b §6.6).
 pub const CONTENT_CHUNK_DATA_LEN: usize = 370;
-/// Sessions kept per peer device (M1b §3.7).
+/// The longest content object (M1b §9.1): version, type, time, 4 parents, a payload of 65 535 B.
+pub const CONTENT_OBJECT_MAX_LEN: usize = 1 + 1 + 8 + 1 + 4 * 8 + 2 + u16::MAX as usize;
+/// Different chunks held for one index of a content while its pointer is not here (M1b §6.6; orch,
+/// issue #1, 8006059138). Implementation.
+pub const HELD_CHUNKS_PER_INDEX: usize = 4;
+/// Bytes of the contents of one author whose pointer is here and which are not complete, with
+/// `ENVELOPE_LEN` for each pointer and each chunk (M1b §6.6; orch, issue #1, 8006059138): ten of the
+/// longest. Implementation.
+pub const PENDING_CONTENT_MAX: usize = 768 * 1024;
+/// Sessions with a peer device that aren't leaving, normally (M1b §3.7 rule 3).
 pub const SESSIONS_PER_PEER_DEVICE: u32 = 2;
+/// Sessions with a peer device at the most, the leaving ones included (M1b §3.7 rule 3).
+pub const SESSIONS_HELD_MAX: u32 = 6;
 /// A session without a message for this long retires (M1b §3.7).
 pub const SESSION_RETIRE_AFTER: Duration = secs(7 * DAY);
-/// Minimum spacing of setup re-sends while a session is initiated (M1b §3.7).
+/// The first copy of an unanswered session's setup goes after this long; the time doubles with each
+/// copy, up to a day (M1b §3.7 rule 4).
 pub const SETUP_RESEND: Duration = secs(10 * MIN);
+/// The first copy goes with this envelope of the session, if that is sooner; the number doubles
+/// with each copy (M1b §3.7 rule 4).
+pub const SETUP_RESEND_ENVELOPES: u32 = 32;
+/// A session's number is below this (M1b §3.7 rule 1, §7.1): 2^62.
+pub const SESSION_NUMBER_LIMIT: u64 = 1 << 62;
 /// Delay before a gap request (M1b §8).
 pub const GAP_REQUEST_DELAY: Duration = secs(60);
 /// Edits and deletes held per conversation while their target is missing (M1b §9.2).

@@ -225,6 +225,7 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
     tx.execute("DELETE FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
     tx.execute("DELETE FROM prekey_waiting WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1 AND peer_device_id = ?2", params![&account_id[..], &device_id[..]])?;
+    tx.execute("DELETE FROM session_number WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
     // nothing more is sent to it: what is still queued goes too (for a stolen device, the messages
     // written just before the theft was known; Stand-in's review of step 5, finding 2)
     tx.execute("DELETE FROM outbox WHERE to_account = ?1 AND to_device = ?2", params![&account_id[..], &device_id[..]])?;
@@ -1539,6 +1540,8 @@ fn prove_in(tx: &Transaction<'_>, c: &Claim, device: &[u8; DEVICE_ID_LEN]) -> Re
     tx.execute("UPDATE session SET peer_account_id = ?2 WHERE peer_account_id = ?1", params![from, to])?;
     tx.execute("UPDATE outbox SET to_account = ?2 WHERE to_account = ?1", params![from, to])?;
     tx.execute("UPDATE pending_content SET conv_id = ?2, sender_account = ?2 WHERE conv_id = ?1", params![from, to])?;
+    // the session brings its number along when it is loaded or added under `to` (M1b §3.7)
+    tx.execute("DELETE FROM session_number WHERE account_id = ?1", [from])?;
     tx.execute("UPDATE OR REPLACE contact_endpoint SET account_id = ?2 WHERE account_id = ?1", params![from, to])?;
     // the way to the invite's tag while this account's own invite is being joined stays
     let joining: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM joining WHERE inviter_account = ?1 AND state < 4)", [to], |r| r.get(0))?;
@@ -2065,10 +2068,12 @@ pub fn join_setup_id(conn: &Connection, account_id: &[u8; 32]) -> Result<Option<
     Ok(setup.map(|s| hash16(&s)))
 }
 
-/// Deletes the sessions with a removed contact, but not that of a join under way.
+/// Deletes the sessions with a removed contact, but not that of a join under way, and the numbers
+/// kept for its devices (M1b §3.7 rule 1), but not that of the device such a join is with.
 pub(crate) fn drop_contact_sessions(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
     let keep = join_setup_id(tx, account_id)?;
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1 AND setup_id IS NOT ?2", params![&account_id[..], keep.as_ref().map(|k| &k[..])])?;
+    tx.execute("DELETE FROM session_number WHERE account_id = ?1 AND device_id NOT IN (SELECT peer_device_id FROM session WHERE peer_account_id = ?1)", [&account_id[..]])?;
     Ok(())
 }
 
@@ -2086,6 +2091,7 @@ pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) 
 pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
     tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&account_id[..], now_ms as i64, source])?;
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM session_number WHERE account_id = ?1", [&account_id[..]])?;
     tx.execute("DELETE FROM prekey WHERE account_id = ?1", [&account_id[..]])?;
     drop_waiting_prekeys(tx, &account_id[..])?;
     tx.execute("DELETE FROM request WHERE requester_id = ?1", [&account_id[..]])?;
