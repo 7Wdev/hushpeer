@@ -285,6 +285,7 @@ CREATE TABLE history_in (            -- N: its copy. Written with its account, g
   th_hs BLOB NOT NULL CHECK (length(th_hs) = 32),
   from_device BLOB NOT NULL CHECK (length(from_device) = 16),   -- E
   e_node BLOB NOT NULL CHECK (length(e_node) = 32),             -- E's LAN identity at the link
+  e_node_again BLOB NOT NULL CHECK (length(e_node_again) = 32), -- and after a restart of its app
   hints BLOB NOT NULL,               -- the code's addresses, each as in a code
   upto INTEGER NOT NULL DEFAULT 0, conversations INTEGER NOT NULL DEFAULT 0,
   last_ms INTEGER NOT NULL,

@@ -271,7 +271,7 @@ impl Pair {
     /// E is killed and starts again: nothing but its store.
     fn start_e(&mut self) {
         self.e = ELink::with_txn(self.txn);
-        if let Some((seed, port)) = self.e.restore(&mut self.es, &self.ea.account_id, self.now).unwrap() {
+        if let Some((seed, port)) = self.e.restore(&mut self.es, &self.ea.account_id, &self.ea.device.dik, self.now).unwrap() {
             assert_eq!(port, 4000, "the port the code named");
             self.e_node = hp_link::identity::node_id_of(&seed).unwrap();
             assert_ne!(self.e_node, E_NODE);
@@ -1278,4 +1278,32 @@ fn the_timer_a_chat_had_at_the_link_covers_what_was_sent_under_it() {
             assert_eq!((expiry(ns, 1u64.to_be_bytes()), expiry(ns, 2u64.to_be_bytes())), (None, goes), "copied, before the timer and under it");
         }
     }
+}
+
+/// Two copies open when E stops: E comes back as the node of the one whose commit point was later,
+/// whichever was heard from last (M5a §2.7, "Finding each other"). Its seed takes E's device key:
+/// `resume_secret`, which N has too, gives another one.
+#[test]
+fn e_comes_back_as_the_node_of_the_copy_linked_last() {
+    let (mut store, acc, _v, mut rng) = {
+        let mut rng = TestRng::seeded(91);
+        let mut vault = InMemoryVault::new(&mut rng);
+        let (s, a) = Account::create(&tmp("two"), &mut vault, &mut NoAuth, &mut rng, T0, "Alice").unwrap();
+        (s, a, vault, rng)
+    };
+    let (first, second) = ([9u8; 16], [2u8; 16]);
+    for (d, secret, port) in [(first, [1u8; 32], 7001u16), (second, [2; 32], 7002)] {
+        let sealed = store.sealer().seal(&mut rng, "history_out", "secret_sealed", &d, &secret).unwrap();
+        store.transaction(|tx, _| linkresume::out_begin(tx, &d, &sealed, &[5; 32], port, false, T0)).unwrap();
+    }
+    linkresume::out_progress(&mut store, &first, None, &[], T0 + 9_000).unwrap();
+    let mut e = ELink::new();
+    let (seed, port) = e.restore(&mut store, &acc.account_id, &acc.device.dik, T0 + 10_000).unwrap().unwrap();
+    assert_eq!(port, 7002);
+    let sealed = store.sealer().seal(&mut rng, "history_out", "secret_sealed", &second, &[2; 32]).unwrap();
+    let of = hp_identity::devlink::Resumable::open(store.sealer(), "history_out", &second, &sealed, [5; 32]).unwrap();
+    assert_eq!(seed.expose_secret(), of.node_seed(&acc.device.dik).expose_secret());
+    let other = hp_identity::keys::DeviceKeys::generate(&mut rng, &[]);
+    assert_ne!(seed.expose_secret(), of.node_seed(&other.dik).expose_secret(), "N, with its own device key");
+    assert_ne!(seed.expose_secret(), hp_crypto::derive_key::<32>(&hp_crypto::labels::DEVLINK_RESUME_NODE, &[2; 32]).expose_secret(), "nor without one");
 }

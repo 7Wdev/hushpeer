@@ -138,7 +138,7 @@ Sealed messages from here on (`Sealed { ctr, ct }`, §7.2). **No account detail 
    - Three wrong entries abort the session (`WrongDigits`) and burn the code.
    - `copy_history` is the user's choice for this link. It defaults to on in `hp-api` and `hp-cli` (Q1, the owner); the UI milestone asks each time, with on preselected.
    - The authentication unlocks the account slot of E's vault, which E needs for `root_seed` and the AIK.
-3. **E → N `AccountHello`** (sealed), sent only after step 2 succeeds: the account's display name, the number of devices in the current manifest, and E's device label (§2.8).
+3. **E → N `AccountHello`** (sealed), sent only after step 2 succeeds: the account's display name, the number of devices in the current manifest, E's device label (§2.8), and `node_again`, the LAN node id by which N finds E after a restart of E's app (§2.7).
 4. **N's user** sees the account name and E's label and accepts or declines (`Command::ConfirmJoin { accept }`). N sends `JoinAnswer { accept, label_N }` (sealed), with the label its user gave the new device.
 5. Only after an accepting `JoinAnswer` does E send `DeviceOffer` (§2.5).
 
@@ -232,7 +232,8 @@ When `copy_history` is on, after the commit point E sends `HistoryRecord`s (seal
   - **N** (`history_in`, §7.7): `resume_secret` (sealed), `th_hs`, E's device id and node id, the code's hints, and `upto` with the number of conversations. It writes the row into its new store before it sends `Stored`, and `upto` in the transaction of each commit. So its `Resume` says exactly what its store has. The last commit deletes the row.
   - **E** (`history_out`, `history_out_conv`): `resume_secret` (sealed), `th_hs`, every `nonce_N'` it has answered, its LAN port, the conversations in the copy's order, and how far each one is with N: the place (`received_ms`, `sent_ms`, id) of the last message that N has acknowledged in it. The row is written in the transaction of the commit point, a place with each ack, and a nonce before its `ResumeOffer` goes out.
   - **E goes on behind those places**, in the same order: what is left of the tails first, then the rest. It reads the messages again, those of the commit point only (`max_rowid`), and leaves out what expired or was deleted meanwhile, as at any load. If E stopped between N's commit and its own write, N gets those messages a second time and leaves them out, as it does with every message it has. Positions go on from N's `upto`, whatever E had.
-  - **Finding each other.** After a restart E's LAN identity is the one of the seed `derive_key(DEVLINK_RESUME_NODE, resume_secret)`, at the port its code named if that is still free. N derives the same node id, and sends its `ResumeHello` to that node or the old one, and to no other. With discovery on, N finds E also at another port. E holds this identity until the copy is over, as before (§2.2). If two copies are open when E stops, the identity is the newer one's; the other new device's history then ends as not whole.
+  - **Finding each other.** After a restart E's LAN identity is the one of the seed `derive_key(DEVLINK_RESUME_NODE, dik_seed_E ‖ resume_secret)`, at the port its code named if that is still free. **Only E can make the seed.** N has `resume_secret` too, so with that alone it could pose as E's node (issue #1, 8015293637). E names the node id in its `AccountHello`, before N has anything to store, so a stop of E at any later point is covered. N sends its `ResumeHello` to that node or the one of the link, and to no other. With discovery on, N finds E also at another port. E holds this identity until the copy is over, as before (§2.2). If two copies are open when E stops, the identity is that of the copy whose commit point was later; the other new device's history then ends as not whole.
+  - **What comes twice** after a stop of E between N's commit and E's own write: a conversation's row, a message, a reaction and a parent edge that N has already are left out by their key, each on its own. They still count in `upto`. A seek is kept by neither end: E goes on in the order above, and N sends the seek again if its user still waits for that conversation.
   - **The window** is 5 min here too, counted from the last commit (N) or the last ack (E), since neither can know when it was stopped.
   - **The end.** With the final ack both rows go. When the window passes, the copy breaks or the other device is removed, the secret is deleted at once. E's row stays, without it, as long as N has not confirmed: E then offers the removal of §2.5 step 7 at each start. N's row stays for good, as the mark that its history is not whole. Asking for the rest again is not in M5a.
   - **Security.** The secret is sealed under the device key like a session's state, for minutes, and opens nothing but the rest of this copy: no account key, and no message that was sent before (each session of the copy has its own keys, and `resume_secret` with a recorded `ResumeHello` and `ResumeOffer` gives those of a resume, so it must go with the copy). It is never in a backup or in a device link's transfer. Someone on the LAN sees E's node id change at the restart, as at any start, and can't tell from it that a copy goes on; the port, which can stay the same, ties the two starts of E together, which the same address does anyway.
@@ -1159,7 +1160,7 @@ The part header carries the message type (`channel ‖ msg_type ‖ msg_seq ‖ 
 
 | inner | Name | Way | Body | Plaintext |
 |---|---|---|---|---|
-| `0x01` | `AccountHello` | E → N | `name_len (1) ‖ name (64, zero padded) ‖ device_count (1, 1..=8) ‖ label_len (1) ‖ label (32, zero padded)` | 100 B |
+| `0x01` | `AccountHello` | E → N | `name_len (1) ‖ name (64, zero padded) ‖ device_count (1, 1..=8) ‖ label_len (1) ‖ label (32, zero padded) ‖ node_again (32, not zero)` | 132 B |
 | `0x02` | `JoinAnswer` | N → E | `accept (1: 0 or 1) ‖ label_len (1) ‖ label (32, zero padded)`; a declining answer has `label_len = 0` | 35 B |
 | `0x03` | `DeviceOffer` | N → E | `device entry (3 224: device_id ‖ dsk_pub ‖ dik_pub ‖ added_at, as in the manifest) ‖ prekey record (6 860)`; `device_id` not zero and equal to the record's | 10 085 B |
 | `0x04` | `StateRecords` | E → N | `count (2, ≥ 1) ‖ records` (§7.3) | up to 60 KiB |
@@ -1521,6 +1522,7 @@ CREATE TABLE history_in (            -- N: its copy. Written with its account, g
   th_hs BLOB NOT NULL CHECK (length(th_hs) = 32),
   from_device BLOB NOT NULL CHECK (length(from_device) = 16),   -- E
   e_node BLOB NOT NULL CHECK (length(e_node) = 32),             -- E's LAN identity at the link
+  e_node_again BLOB NOT NULL CHECK (length(e_node_again) = 32), -- and after a restart of its app
   hints BLOB NOT NULL,               -- the code's addresses, each as in a code
   upto INTEGER NOT NULL DEFAULT 0, conversations INTEGER NOT NULL DEFAULT 0,
   last_ms INTEGER NOT NULL,

@@ -329,12 +329,12 @@ mod tests {
         // §2.7: one copy per device at E, one in all at N
         ok("INSERT INTO history_out (device_id, th_hs, port, what, last_ms) VALUES (zeroblob(16), zeroblob(32), 1, 2, 1)").unwrap();
         ok("INSERT INTO history_out_conv (device_id, rank, conv_id) VALUES (zeroblob(16), 0, zeroblob(16))").unwrap();
-        ok("INSERT INTO history_in (id, th_hs, from_device, e_node, hints, last_ms) VALUES (1, zeroblob(32), zeroblob(16), zeroblob(32), x'', 1)").unwrap();
+        ok("INSERT INTO history_in (id, th_hs, from_device, e_node, e_node_again, hints, last_ms) VALUES (1, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(32), x'', 1)").unwrap();
         for bad in [
             "INSERT INTO history_out (device_id, th_hs, port, what, last_ms) VALUES (zeroblob(16), zeroblob(32), 1, 2, 1)",
             "UPDATE history_out SET what = 4",
             "UPDATE history_out SET seen = zeroblob(15)",
-            "INSERT INTO history_in (id, th_hs, from_device, e_node, hints, last_ms) VALUES (2, zeroblob(32), zeroblob(16), zeroblob(32), x'', 1)",
+            "INSERT INTO history_in (id, th_hs, from_device, e_node, e_node_again, hints, last_ms) VALUES (2, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(32), x'', 1)",
         ] {
             assert!(ok(bad).is_err(), "{bad}");
         }

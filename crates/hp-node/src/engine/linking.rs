@@ -125,7 +125,7 @@ impl Engine {
     pub(super) fn restore_copies(&mut self, now: u64) {
         let Some(live) = self.live.as_mut() else { return };
         let own = live.account.account_id;
-        match self.linking.e.restore(&mut live.store, &own, now) {
+        match self.linking.e.restore(&mut live.store, &own, &live.account.device.dik, now) {
             Ok(again) => self.linking.again = again,
             Err(e) => trace(format_args!("devlink: copies not restored: {e:?}")),
         }

@@ -464,9 +464,9 @@ impl ELink {
     /// windows end at the next tick, with the verdicts that are still open. Returns the seed of the
     /// LAN identity by which N finds this device again, and the port that its code named; of two
     /// copies, the newer's.
-    pub(crate) fn restore(&mut self, store: &mut Store, account: &[u8; 32], now: u64) -> Result<Option<(SecretBytes<32>, u16)>, hp_store::StoreError> {
+    pub(crate) fn restore(&mut self, store: &mut Store, account: &[u8; 32], dik: &hp_crypto::XWingSecretKey, now: u64) -> Result<Option<(SecretBytes<32>, u16)>, hp_store::StoreError> {
         let mut node = None;
-        for c in linkresume::out_load(store, now)? {
+        for c in linkresume::out_load(store, dik, now)? {
             let mut e = ECopy {
                 id: self.next_copy,
                 account: *account,
@@ -682,7 +682,11 @@ impl ELink {
         let keys = AccountKeys::derive(&root);
         let count = account::load_manifest(store, &account.account_id).ok().flatten().map_or(1, |(m, _)| m.devices.len()) as u8;
         let label: String = store.conn().query_row("SELECT label FROM own_device WHERE device_id = ?1", [&account.device.device_id[..]], |r| r.get::<_, Option<String>>(0)).ok().flatten().unwrap_or_default();
-        let hello = SealedInner::AccountHello(AccountHello { name: account.display_name.as_bytes().to_vec(), device_count: count.max(1), label: label.into_bytes() });
+        let Ok(node_again) = hp_link::identity::node_id_of(&sess.resumable().node_seed(&account.device.dik)) else {
+            self.fail_pre(AbortReason::Internal, true, &mut out);
+            return out;
+        };
+        let hello = SealedInner::AccountHello(AccountHello { name: account.display_name.as_bytes().to_vec(), device_count: count.max(1), label: label.into_bytes(), node_again });
         p.keys = Some((root, keys));
         p.copy_history = copy_history;
         p.last_ms = now;
@@ -1255,7 +1259,7 @@ pub struct NLink {
     /// LAN identity until the link is over (§2.2), so a resume goes to that node only.
     link_peer: Option<[u8; 32]>,
     e_node: Option<[u8; 32]>,
-    /// E's node after a restart of E ([`Resumable::node_seed`]).
+    /// E's node after a restart of its app, as its `AccountHello` named it.
     e_again: Option<[u8; 32]>,
     /// E's device id, once the state is stored.
     from: Option<[u8; 16]>,
@@ -1377,7 +1381,7 @@ impl NLink {
         n.account = Some(*account);
         n.from = Some(c.from);
         n.e_node = Some(c.e_node);
-        n.e_again = hp_link::identity::node_id_of(&of.node_seed()).ok();
+        n.e_again = Some(c.e_node_again);
         n.of = Some(of);
         n.hints = c.hints.iter().map(hint_addr).collect();
         n.conversations = c.conversations;
@@ -1681,6 +1685,7 @@ impl NLink {
             }
             (NStage::AccountHello, SealedInner::AccountHello(h)) => {
                 self.stage = NStage::Answer;
+                self.e_again = Some(h.node_again);
                 out.push(ev(DlEvent::Account { name: padded_text(&h.name), existing_label: padded_text(&h.label), device_count: h.device_count }));
             }
             (NStage::State, SealedInner::StateRecords(recs)) => {
@@ -1746,9 +1751,8 @@ impl NLink {
         let Some(sess) = self.sess.as_mut() else { return };
         // what the copy needs to go on after a restart, before E can confirm anything
         let of = sess.resumable();
-        self.e_again = hp_link::identity::node_id_of(&of.node_seed()).ok();
-        let kept = match (self.pending.as_mut(), self.from, self.e_node, self.code.as_ref()) {
-            (Some(p), Some(from), Some(node), Some(code)) => linkresume::in_begin(p.store(), &of, &from, &node, &code.hints, now, rng).is_ok(),
+        let kept = match (self.pending.as_mut(), self.from, self.e_node.zip(self.e_again), self.code.as_ref()) {
+            (Some(p), Some(from), Some((node, again)), Some(code)) => linkresume::in_begin(p.store(), &of, &from, &[node, again], &code.hints, now, rng).is_ok(),
             _ => false,
         };
         if !kept {

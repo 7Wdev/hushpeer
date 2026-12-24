@@ -614,10 +614,14 @@ impl Resumable {
         ResumeKeeper { of: self, seen, live: true }
     }
 
-    /// The seed of E's LAN identity after a restart. N derives it too, so it knows that node
-    /// before it has ever seen it, and sends its `ResumeHello` there and to no other device.
-    pub fn node_seed(&self) -> SecretBytes<32> {
-        derive_key(&labels::DEVLINK_RESUME_NODE, self.secret.expose_secret())
+    /// E: the seed of its LAN identity after a restart. Only E can make it, from its device key
+    /// `dik`: N, which has `resume_secret` too, gets the node id alone (`AccountHello`), so it
+    /// cannot pose as E's node. The same at every restart of this copy.
+    pub fn node_seed(&self, dik: &hp_crypto::XWingSecretKey) -> SecretBytes<32> {
+        let mut m = zeroize::Zeroizing::new([0u8; 64]);
+        m[..32].copy_from_slice(dik.expose_seed());
+        m[32..].copy_from_slice(self.secret.expose_secret());
+        derive_key(&labels::DEVLINK_RESUME_NODE, &m[..])
     }
 }
 

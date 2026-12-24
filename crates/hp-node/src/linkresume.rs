@@ -156,12 +156,12 @@ pub(crate) struct OutCopy {
     pub last_ms: u64,
 }
 
-/// E's copies at a start, the newest last. One whose window has passed comes without its keeper.
-pub(crate) fn out_load(store: &mut Store, now: u64) -> R<Vec<OutCopy>> {
+/// E's copies at a start, the last linked last. `dik`: this device's key. One whose window has passed comes without its keeper.
+pub(crate) fn out_load(store: &mut Store, dik: &hp_crypto::XWingSecretKey, now: u64) -> R<Vec<OutCopy>> {
     type Row = (Vec<u8>, Option<Vec<u8>>, Vec<u8>, Vec<u8>, i64, i64, i64, i64, i64);
     let (copies, relist): (Vec<OutCopy>, Vec<Dev>) = store.transaction(|tx, sealer| {
         let rows: Vec<Row> = tx
-            .prepare("SELECT device_id, secret_sealed, th_hs, seen, port, what, max_rowid, confirmed, last_ms FROM history_out ORDER BY last_ms, device_id")?
+            .prepare("SELECT device_id, secret_sealed, th_hs, seen, port, what, max_rowid, confirmed, last_ms FROM history_out ORDER BY rowid")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))?
             .collect::<Result<_, _>>()?;
         let mut copies = Vec::new();
@@ -183,7 +183,7 @@ pub(crate) fn out_load(store: &mut Store, now: u64) -> R<Vec<OutCopy>> {
             };
             if let Some(sealed) = secret.filter(|_| !over) {
                 let of = Resumable::open(sealer, OUT, &device, &sealed, arr(&th, "history_out.th_hs")?).map_err(|_| StoreError::Corrupt("history_out.secret_sealed"))?;
-                c.node = Some((of.node_seed(), u16::try_from(port).unwrap_or(0)));
+                c.node = Some((of.node_seed(dik), u16::try_from(port).unwrap_or(0)));
                 c.keeper = Some(of.keeper(seen.as_chunks::<16>().0.to_vec()));
                 c.left = match what {
                     LISTED => Some(Snapshot::left(tx, &device, max_rowid)?),
@@ -211,14 +211,15 @@ pub(crate) fn out_load(store: &mut Store, now: u64) -> R<Vec<OutCopy>> {
 
 // ------------------------------------------------------------------------------------- N
 
-/// N's row, in the store that is not in place yet, before `Stored`.
-pub(crate) fn in_begin(store: &mut Store, of: &Resumable, from: &Dev, e_node: &[u8; 32], hints: &[LinkHint], now: u64, rng: &mut dyn CryptoRng) -> R<()> {
+/// N's row, in the store that is not in place yet, before `Stored`. `e_nodes`: E's LAN node id at
+/// the link, and the one after a restart of its app.
+pub(crate) fn in_begin(store: &mut Store, of: &Resumable, from: &Dev, e_nodes: &[[u8; 32]; 2], hints: &[LinkHint], now: u64, rng: &mut dyn CryptoRng) -> R<()> {
     let sealed = of.seal(store.sealer(), rng, IN, &IN_KEY).map_err(|_| StoreError::Corrupt("history_in.secret_sealed"))?;
     let hints = hints.iter().flat_map(hint_bytes).collect::<Vec<u8>>();
     store.transaction(|tx, _| {
         tx.execute(
-            "INSERT INTO history_in (id, secret_sealed, th_hs, from_device, e_node, hints, last_ms) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
-            params![sealed, &of.th_hs()[..], &from[..], &e_node[..], hints, now as i64],
+            "INSERT INTO history_in (id, secret_sealed, th_hs, from_device, e_node, e_node_again, hints, last_ms) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![sealed, &of.th_hs()[..], &from[..], &e_nodes[0][..], &e_nodes[1][..], hints, now as i64],
         )?;
         Ok(())
     })
@@ -247,6 +248,7 @@ pub(crate) struct InCopy {
     pub of: Option<Resumable>,
     pub from: Dev,
     pub e_node: [u8; 32],
+    pub e_node_again: [u8; 32],
     pub hints: Vec<LinkHint>,
     pub upto: u64,
     pub conversations: u32,
@@ -256,14 +258,14 @@ pub(crate) struct InCopy {
 
 /// N's copy at a start, if it isn't whole.
 pub(crate) fn in_load(store: &Store, now: u64) -> R<Option<InCopy>> {
-    type Row = (Option<Vec<u8>>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, i64, u32, i64);
+    type Row = (Option<Vec<u8>>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, i64, u32, i64);
     let row: Option<Row> = store
         .conn()
-        .query_row("SELECT secret_sealed, th_hs, from_device, e_node, hints, upto, conversations, last_ms FROM history_in", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+        .query_row("SELECT secret_sealed, th_hs, from_device, e_node, e_node_again, hints, upto, conversations, last_ms FROM history_in", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
         })
         .optional()?;
-    let Some((secret, th, from, e_node, hints, upto, conversations, last)) = row else { return Ok(None) };
+    let Some((secret, th, from, e_node, e_node_again, hints, upto, conversations, last)) = row else { return Ok(None) };
     let (over, until_ms) = window(last, now);
     let of = match secret.filter(|_| !over) {
         Some(s) => Some(Resumable::open(store.sealer(), IN, &IN_KEY, &s, arr(&th, "history_in.th_hs")?).map_err(|_| StoreError::Corrupt("history_in.secret_sealed"))?),
@@ -273,6 +275,7 @@ pub(crate) fn in_load(store: &Store, now: u64) -> R<Option<InCopy>> {
         of,
         from: arr(&from, "history_in.from_device")?,
         e_node: arr(&e_node, "history_in.e_node")?,
+        e_node_again: arr(&e_node_again, "history_in.e_node_again")?,
         hints: hints_from(&hints),
         upto: u64::try_from(upto).map_err(|_| StoreError::Corrupt("history_in.upto"))?,
         conversations,
