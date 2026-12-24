@@ -310,7 +310,7 @@ Rules:
 - **No setup that nobody could open.** With no prekey record yet, for a provisional contact, and before a contact request is accepted, the old session goes on.
 - An ephemeral object starts no session, and isn't sent while one is due.
 
-**What can still be lost.** A peer that never answers costs one setup every 2 000 envelopes, with its copies. The session the peer was heard in and the five newest are kept, so up to 10 000 unanswered envelopes nothing goes. With the next new session, the peer loses what it had not read yet of the smallest one never answered. If the peer deleted the prekey that a setup names, the envelopes sent in that session are lost. And when more than `SESSIONS_HELD_MAX` sessions come up between two devices while envelopes are still on their way, what comes in the one that made room no longer opens. That is what 3 of the 181 random runs lost with five sessions, sent up to 20 hours earlier in sessions that a sixth had replaced; with six it is 1 run. With six held and none of them leaving, a setup that shows one of them as forgotten starts that one's leaving (rule 7) and then takes its place at once (rule 3), so what the peer sent in it is lost too; that took no message in those runs. A carrier that drops every fragment on purpose, which it can tell by the envelope's type, keeps every setup out.
+**What can still be lost.** A peer that never answers costs one setup every 2 000 envelopes, with its copies. The session the peer was heard in and the five newest are kept, so up to 10 000 unanswered envelopes nothing goes. With the next new session, the peer loses what it had not read yet of the smallest one never answered. If the peer deleted the prekey that a setup names, the envelopes sent in that session are lost. And when more than `SESSIONS_HELD_MAX` sessions come up between two devices while envelopes are still on their way, what comes in the one that made room no longer opens. That is what 3 of the 181 random runs lost with five sessions, sent up to 20 hours earlier in sessions that a sixth had replaced; with six it is 1 run. With six held and none of them leaving, a setup that shows one of them as forgotten starts that one's leaving (rule 7) and then takes its place at once (rule 3), so what the peer sent in it is lost too; that took no message in those runs. A carrier that drops every fragment on purpose, which it can tell by the envelope's type, keeps every setup out. A made-up fragment among a setup's own costs one try of that setup, not the setup: the copies complete it (§6.4). Made-up chunks only delay long content until its pointer is here (§6.6).
 
 ---
 
@@ -691,7 +691,10 @@ Every ratchet envelope has this layout; neither the content length nor the state
   2. then trial decryption of the header with every session's candidate keys (§5.3), sessions in order of `last_recv_ms`, newest first.
 
   The first key that opens the header wins. HLD §6.3 measures 2 µs per attempt.
-- **Duplicates.** Before any of this, an envelope whose `BLAKE3(envelope)[0..16]` is in `seen_envelope` is dropped (`dup`). An envelope enters `seen_envelope` only once it was consumed: decrypted (`ok`), or stored as held, a fragment or a chunk (`held`). One that failed (`undecryptable`, a reason code) is not recorded and may be delivered again, for example after the skip limit has moved (build clarification, 2026-11-29). Nor is one that would have been held but was dropped, since its limit was reached (`HoldFull`; §6.4–§6.6): it can come again when there is room. Each entry stores the time it was added. `session_tick` deletes entries with `now − added > 30 d`; there is no lazy check *(Q-R3)*. An envelope delivered again after its entry was purged is processed as new.
+- **Duplicates.** Before any of this, an envelope whose `BLAKE3(envelope)[0..16]` is in `seen_envelope` is dropped (`dup`). An envelope enters `seen_envelope` only once it was consumed: decrypted (`ok`), or stored as held, a fragment or a chunk (`held`). One that failed (`undecryptable`, a reason code) is not recorded and may be delivered again, for example after the skip limit has moved (build clarification, 2026-11-29). Nor is one that would have been held but was dropped, since its limit was reached (`HoldFull`; §6.4–§6.6): it can come again when there is room. Nor is what was held and went unused: the fragments of an object and the chunks of content that go before they are complete leave `seen_envelope` in the same step, so the same bytes can come again. Each entry stores the time it was added. `session_tick` deletes entries with `now − added > 30 d`; there is no lazy check *(Q-R3)*. An envelope delivered again after its entry was purged is processed as new.
+- **What found no room comes again by itself** *(orch, issue #1, 8006059138)*. The session layer keeps nothing of it, but the device keeps its bundle, as a carrier, in the relay store, and hands it to the session layer once more when there may be room: a chunk once its pointer is here, a ratchet envelope or a fragment once there is a free place. (`Input::NoRoom`, `Input::GiveAgain`; after a start, every bundle on one of the device's own tags that its relay store holds waits like that.)
+  - *Why it isn't just forgotten,* for the next offer to bring it: that works as long as a holder is near, but the device's summary would then lack a bundle that a neighbour has just handed over, and a refusal would name it. Either would tell the neighbour that the bundle was for this device. Held and listed, it looks like any other that is carried.
+  - One for which the relay store has no room either is forgotten, and one without postage always is (M4 §15.15). The next offer brings those again, since a holder keeps a bundle until its ack or its end.
 
 ### 6.4 Fragments (setup messages and contact requests)
 
@@ -712,22 +715,29 @@ Every ratchet envelope has this layout; neither the content length nor the state
 - **Setup replay** *(Q-R5)*: the `seen_setup` check (§3.6) comes right after the setup message is decoded. A replay writes only `RECV <last fragment ref> dup`, and that fragment is not added to `seen_envelope`.
 - **An object whose `object_id` doesn't fit** had a made-up fragment among its own. It is dropped, and its fragments leave `seen_envelope`, so a copy can complete.
 - Incomplete objects are dropped by `session_tick` when `now − arrived > BUNDLE_MAX_LIFETIME` (72 h), `arrived` being the arrival of the last *new* fragment (one that is here already isn't new), so copies add up *(orch, 7990432337)*; there is no lazy check *(Q-R3)*. Their fragments leave `seen_envelope` in the same step: a copy of the setup sent later (§3.7 rule 4) has the same bytes, and must be able to complete *(build correction, 2026-12-23)*.
-- **Pending objects have shares** *(orch, issue #1, 7995989137; how one is chosen: proposed, for orch)*. At most `FRAGMENT_OBJECTS_MAX` (64 ⚑) are pending, and at most `FRAGMENT_OBJECTS_PER_LINK` (16) of them from one *bringer*: the account of a bound link (M4 §15.15), or else the link. A fragment of a pending object always finds room.
-  - **Whose an object is:** the bringer's of its last new fragment. But one that came over a bound link stays that account's when a link that isn't bound brings more of it, and a full share takes over nothing. It isn't stored: after a restart an object is nobody's, and counts as a stranger's.
+- **Pending objects have shares** *(orch, issue #1, 7995989137 and 8005749734)*. At most `FRAGMENT_OBJECTS_MAX` (64 ⚑) are pending, and at most `FRAGMENT_OBJECTS_PER_LINK` (16) of them from one *bringer*: the account of a bound link (M4 §15.15), or else the link. A fragment of a pending object always finds room.
+  - **Whose an object is:** the bringer's of its last new fragment. But one that came over a bound link stays that account's when a link that isn't bound brings more of it, and a full share takes over nothing. It isn't stored: after a restart an object is nobody's, and counts as a stranger's. An envelope of which nobody knows who brought it takes no share.
   - **A new object from a bringer whose share is full** takes the place of one of its own.
   - **A new object while all 64 are taken** takes the place of one that didn't come over a bound link. If there is none, it finds no room.
-  - **Which one goes is drawn,** with the weight `720720 / min(n, 16)` for an object of `n` fragments: 8 random bytes, as a big-endian number modulo the sum of the weights, count off the objects in the order of their ids.
+  - **Which one goes is drawn,** and only then is anything drawn. The candidates are those that may go, in ascending order of their `object_id` (as bytes). One of which `n` different fragments are here has the weight `w = 720720 / min(n, 16)`, a whole number for each `n`. `W` is the sum of the weights. Take 8 bytes from the generator as a big-endian number `x`, and let `x = x mod W`. Then go through the candidates in their order: if `x < w`, this one goes; otherwise `x = x − w`, and on to the next. There is no second draw: `W` is at most 64 × 720 720, less than 2²⁶, so the modulo favours no object by more than 2⁻³⁸.
   - **What goes** leaves `seen_envelope` with all its fragments.
   - **Why drawn.** With "the fewest fragments first", somebody on the same relay keeps 15 objects of 18 fragments there, and from then on each single first fragment pushes out a setup that waits for its last pieces. By time alone, 16 single fragments do. Drawn, a setup is hit by chance only, and the further along it is, the less often.
-  - **What it costs to keep one setup out** (19 fragments, with its copies, 30 % loss, the attacker on the same relay without loss; in bundles with postage). Before the shares: 64 bundles in 72 h, less than one an hour, for every setup over any link. With the fewest first: 270 bundles once, then 8 an hour for 9 setups in 10. Drawn: 270 once and then 8 an hour stop 1 setup in 20; 9 in 10 take about 260 an hour, since the attacker's objects are hit too and have to be built again. None of it touches what comes over another link, unless all 64 are taken, and what came over a bound one never goes for a stranger's.
-  - **What stays open:** a relay that wants to can always just not carry a setup.
+  - **What it costs to keep a setup out,** in bundles with postage: one setup of 19 fragments with its copies, 30 % loss, the attacker on the same relay and without loss. Real runs of the code, 60 each: how many of the 60 setups opened (more is better) after 270 bundles at once, and then so many an hour.
+
+    | Bundles an hour after that | 1 | 2 | 4 | 8 | 16 | 64 | 128 | 256 |
+    |---|---|---|---|---|---|---|---|---|
+    | the fewest fragments first | 51 | 35 | 19 | 6 | 6 | 5 | 2 | 0 |
+    | drawn (built) | 60 | 60 | 60 | 57 | 56 | 41 | 34 | 24 |
+
+    With single fragments only, 60 an hour and nothing at first, 60 of 60 open with the fewest first and 51 of 60 drawn. Before the shares, 64 bundles in 72 h kept out every setup over any link. *From a model, not from runs:* to keep out 9 in 10 drawn takes about 260 an hour, since the attacker's own objects are hit too and have to be built again.
+  - **What it doesn't stop:** somebody who pays for more than about 256 bundles an hour over the same relay. And a relay that simply doesn't carry the setup. Neither touches what comes over another link, unless all 64 are taken, and what came over a bound link never goes for a stranger's.
 - A fragment, a held envelope (§6.5) or a chunk (§6.6) that finds no room is not kept and not marked as seen (`HoldFull`), so the same bytes can come again: marked, a setup that came while the 64 were taken could never complete, not by any of its copies *(orch, issue #1, 7989174512)*.
 
 ### 6.5 Envelopes that match no session
 
 - A ratchet envelope that no session opens is **held**: at most `HELD_ENVELOPES_MAX` (1000 ⚑) per device, at most 72 h (deleted by `session_tick`, Q-R3). It may belong to a session whose setup is still in flight (§3.7: Alice sends at once).
 - After each new session is established, held envelopes are retried against it, in arrival order.
-- An envelope beyond the limit is dropped (`HoldFull`) and doesn't count as seen (§6.3).
+- An envelope beyond the limit finds no room (`HoldFull`, §6.3).
 - A setup held as `UnknownInitiator` (contact mode, the initiator's manifest not yet known) is retried when a manifest arrives, under the same limits.
 - Nothing about a failed or held envelope is reported to anyone.
 
@@ -743,8 +753,14 @@ Every ratchet envelope has this layout; neither the content length nor the state
 | 22 | 386 | `AEAD(K_c, nonce = 8 zero bytes ‖ u32(index), ad = bytes 0..22, 370 B of data)` |
 
 - Each chunk carries 370 B of the content object.
-- A chunk whose pointer is here already always finds room, if its `index` is below the pointer's `count`. The limit below is for chunks that come first.
-- Chunks arriving before their pointer are held under the §6.5 limits: at most `HELD_ENVELOPES_MAX` chunks per device, and a content id's chunks are deleted by `session_tick` when `now − (first chunk's arrival) > 72 h` *(Q-R3)*.
+- A chunk's `content_id`, `index` and `count` travel in the clear. Whoever sees one go by can send another in its place, which comes first. So a chunk counts only once it opens *(Stand-in, issue #1, 8006041028; orch, 8006059138)*:
+  - **The pointer is here.** A chunk is opened when it comes, with the pointer's `CK`. One whose `count` isn't the pointer's, whose `index` isn't below it, or that doesn't open, is neither kept nor seen (`undecryptable`). One that opens is `held`; if there is one for its `index` already, it isn't kept a second time.
+  - **The pointer isn't here yet.** Nobody can say which chunk is the author's. Up to `HELD_CHUNKS_PER_INDEX` (4) different envelopes are held for one `content_id` and `index`, and at most `HELD_ENVELOPES_MAX` (1000) of all contents without a pointer together. One more finds no room (`HoldFull`, §6.3), and none that is there goes for it.
+  - **When the pointer comes,** each chunk held for it is tried as above. For each `index` the first that opens stays, in the order in which they came. The others go and leave `seen_envelope`. What had found no room is worth another try now (§6.3).
+  - **A pointer never goes because of a chunk.** So made-up chunks delay content for as long as its pointer isn't here, and no longer.
+- **What unfinished content may take.** Chunks whose pointer is here don't count towards the 1000. The contents of one author (`sender_account`: a forward's is the contact's, M5a §4.5) whose pointer is here take at most `PENDING_CONTENT_MAX` (768 KiB) together, 408 B for each pointer and each chunk: more than ten of the longest contents there can be. When a pointer or a new chunk goes beyond that and doesn't complete its content, contents of that author go, with their pointer and all their chunks, until it fits: the one first that got nothing new for the longest time (then the smaller `content_id`), and never the one that just did. So whoever announces what never comes loses contents of their own only.
+- **Times** (`session_tick`, Q-R3). The chunks of a content without a pointer go when `now − (first chunk's arrival) > 72 h`. With the pointer here they stay as long as the pointer, and that goes, with its chunks, when `now − (arrival of the last new chunk, or of the pointer) > BUNDLE_MAX_LIFETIME_MAILBOX` (30 d): nothing of it can still be on its way then. A pointer had no end before.
+- A pointer whose `content_len` is above `CONTENT_OBJECT_MAX_LEN` (65 580 B: 13 + 4 × 8 + 65 535) is dropped, since no content object is that long. A block and the removal of a contact or a device take the pending contents of it along.
 
 ---
 
@@ -784,7 +800,7 @@ Every ratchet envelope has this layout; neither the content length nor the state
 3. **Order of operations** (fixed for the transcript):
    - if chunks are needed, for each `CK` in the order of the first recipient that reads it: draw `CK`, then its chunk envelopes in index order;
    - then one ratchet message per recipient, recipients ordered by `(account_id, device_id)` ascending.
-4. A receiver of a Pointer collects the chunks, opens each, concatenates, cuts to `content_len`, and checks `content_hash`. A mismatch drops the message.
+4. A receiver of a Pointer collects the chunks, each of which has to open (§6.6), concatenates them in the order of `index`, cuts to `content_len`, and checks `content_hash`. A mismatch drops the message.
 
 ### 7.3 How many post-quantum pieces (A6)
 
@@ -914,7 +930,7 @@ Overhead is `13 + 8 × parent_count` bytes.
 - The M1 harness test kills the process at every persist point of a 200-message exchange (brief item 9).
 - **As built and accepted for M1** *(D8, D9, D10)*:
   - **Rows** *(D9)*: the conversation graph is stored in `conversation`, `message` and `message_parent`, and `seen_envelope` in `seen_envelope` (§12). The pure machine records each change (a message entering a graph, an envelope hash added or purged); `hp_session::store::commit` writes exactly those changes. Gaps are derived from the parents on load (`graph_gap` is not written in M1). There is no pending-edit state in the M1 engine, since edits are graph messages like any other.
-  - **Blob**: the bounded rest of a device's session layer (sessions with their skipped keys, held envelopes, fragments, held chunks, pointers, initiated setups, `seen_setup`, the blocklist; `Device::save`, format `0x03`) is one sealed `engine_state` row. It does not grow with the number of messages.
+  - **Blob**: the bounded rest of a device's session layer (sessions with their skipped keys, held envelopes, fragments, held chunks, pointers, initiated setups, `seen_setup`, the blocklist; `Device::save`, format `0x03`, now `0x05`) is one sealed `engine_state` row. It does not grow with the number of messages.
   - Rows, blob and the step's `outbox` rows are one transaction.
   - **Checkpoint** *(D8, D10)*: every commit replaces `engine_state` and so deletes key material. It is followed by M1a §2.7's checkpoint (`note_key_deletion`, `maybe_checkpoint`, at most once per second). A checkpoint held back by that limit runs at the driver's next `tick` at least 1 s later (`hp_session::store::tick`). The driver checkpoints at once when the app goes to the background (`hp_session::store::background`) and on close.
   - The decapsulation key is stored as its 64 B seed.
@@ -935,6 +951,7 @@ Overhead is `13 + 8 × parent_count` bytes.
   - `held_envelope (hash BLOB PRIMARY KEY, envelope BLOB NOT NULL, arrived_ms INTEGER NOT NULL)`;
   - `fragment (object_id BLOB, idx INTEGER, count INTEGER, total_len INTEGER, data BLOB, arrived_ms INTEGER, PRIMARY KEY (object_id, idx))`;
   - `pending_content (content_id BLOB PRIMARY KEY, ck_sealed BLOB, content_hash BLOB, content_len INTEGER, count INTEGER, conv_id BLOB, sender_account BLOB, sender_device BLOB, flags INTEGER, arrived_ms INTEGER)`; `content_id` is derived from `CK` (C4);
+  - `held_chunk (hash BLOB PRIMARY KEY, content_id BLOB, envelope BLOB, arrived_ms INTEGER)` (main migration 2; one row for each envelope since migration 8, §6.6). `pending_content.arrived_ms` is the arrival of the last new chunk;
   - `pending_edit (conv_id BLOB, message_id BLOB, target BLOB, body BLOB, arrived_ms INTEGER, PRIMARY KEY (conv_id, message_id))`.
 - `skipped_key.epoch`: for classical keys it holds `u64(hk[0..8])` (§5.9).
 - M1a's `create_provisional` takes the `session_id` from the opener instead of drawing it.
@@ -967,6 +984,12 @@ device <D> account <hex32> device_id <hex16> dik_seed <hex32> spk_id <u32> spk_s
 <t_ms> deliver <ref> <D_to>                # hand envelope number <ref> to a device
 <t_ms> drop <ref>                          # (documentation only; a dropped envelope is simply never delivered)
 <t_ms> tick <D>                            # session_tick (expiry, §5.9)
+# only in the scripts of m1-scripts/s6 (its README says more):
+<t_ms> deliver <ref> <D_to> via account <hex32>   # who brought it (§6.4): a bound link of that account,
+<t_ms> deliver <ref> <D_to> via link <u64>        # or another link; without either, nobody knows
+<t_ms> deliver_changed <ref> <D_to> byte <n> xor <hex2>   # envelope <ref> with its byte <n> changed
+<t_ms> pieces <D_to> object <hex16> count <n> pieces <k> [via …]   # the first k fragments of a made-up setup
+<t_ms> pending <D>                         # writes D's pending fragment objects
 # only in the scripts of m1-scripts/s37 (its README says more):
 <t_ms> prekey <D> spk_id <u32> spk_seed <hex32>   # a newer prekey of D, which every device knows at once; D keeps the older ones
 <t_ms> prekey_delete <D> spk_id <u32>      # D deletes the secret of that prekey
@@ -991,6 +1014,7 @@ script <name> seed <u64>
 <line> <D> KEY <name> <hex>                          # checkpoint, see below
 <line> <D> RECV <ref> <result>                       # result: ok | dup | held | undecryptable | HoldFull (§6.3) | <reason code of §3.5>
 <line> <D> NOSESSION <D_to>                          # C8
+<line> <D> PENDING <count> <object_id hex>:<fragments> …   # for `pending` only, ascending by id
 <line> <D> MSG <message_id hex> <content object hex> # every content object delivered to the graph
 <line> <D> ORDER <conv peer hex> <count> <h>         # after each script line that changed the order (D4)
 <last line> <D> FINAL <conv peer hex> <id hex> …     # after the last script line (D4)
@@ -1018,7 +1042,7 @@ script <name> seed <u64>
 - **`deliver`**, in this order:
   1. a duplicate (`seen_envelope`) → `RECV dup`;
   2. a fragment → stored; `RECV held` until the object completes, then the object is processed and the last fragment's `RECV` carries the result;
-  3. a content chunk → `RECV held`; when its Pointer and all chunks are present, the content is delivered (`MSG`);
+  3. a content chunk → `RECV held`, `HoldFull` or `undecryptable` (§6.6); when its Pointer and all chunks are present, the content is delivered (`MSG`);
   4. a ratchet envelope → `ok`, `undecryptable`, or `held` (§6.5). Held ratchet envelopes are retried, in arrival order, right after any session is established on that device. Each success writes `RECV <ref> ok` with the line number of the delivery that established the session.
 - **`ORDER`** is written for each device and conversation whose order changed during the line, after all other records of that line, devices in script order (conversations ascending by peer account). Its format is §13.3 *(D4)*. `FINAL` records follow the last line.
 
@@ -1066,6 +1090,9 @@ script <name> seed <u64>
 | `HELD_ENVELOPES_MAX` | 1000 per device, 72 h | §6.5 |
 | `FRAGMENT_OBJECTS_MAX` | 64 | §6.4 |
 | `FRAGMENT_OBJECTS_PER_LINK` | 16, implementation | §6.4 |
+| `HELD_CHUNKS_PER_INDEX` | 4 while the pointer is not here, implementation | §6.6 |
+| `PENDING_CONTENT_MAX` | 768 KiB for each author, implementation | §6.6 |
+| `CONTENT_OBJECT_MAX_LEN` | 65 580 B | §6.6, §9.1 |
 | `FRAGMENT_DATA_LEN` | 393 B | §6.4 |
 | `CONTENT_CHUNK_DATA_LEN` | 370 B | §6.6 |
 | `SESSIONS_PER_PEER_DEVICE` | 2 that aren't leaving, normally | §3.7 rule 3 |

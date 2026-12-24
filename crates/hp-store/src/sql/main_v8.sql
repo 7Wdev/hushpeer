@@ -264,3 +264,28 @@ CREATE TABLE identity_sent (
   message_id BLOB NOT NULL CHECK (length(message_id) = 8),
   sends INTEGER NOT NULL DEFAULT 1 CHECK (sends IN (1, 2)), shown INTEGER NOT NULL DEFAULT 0 CHECK (shown IN (0, 1)),
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id, ctype));
+-- §4.6 (in place; issue #1, 7980715415, orch 7980774432): the keys this device shares with each own
+-- other device, by which two own devices prove a link to each other. The newest and, until that is
+-- confirmed, the one before it (PAIR_KEYS_HELD). made_ms names the key; the device with the lower id
+-- makes it. confirmed: the other end has shown that it holds the key. key_sealed: 32 B under the
+-- device key. sent_ms: when the maker last sent it; tries: how often it was sent again since
+-- anything came from that device (PAIR_KEY_REPEAT). Never in a backup or a device link's transfer;
+-- deleted in the commit that takes a manifest without the device.
+-- row_key = device_id ‖ u64(made_ms).
+CREATE TABLE own_pair_key (
+  device_id BLOB NOT NULL CHECK (length(device_id) = 16),
+  made_ms INTEGER NOT NULL, key_sealed BLOB NOT NULL,
+  confirmed INTEGER NOT NULL CHECK (confirmed IN (0, 1)),
+  sent_ms INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0 CHECK (tries >= 0),
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (device_id, made_ms));
+-- M1b §6.6 (in place; issue #1, 8006041028, orch 8006059138): held chunks, one row for each envelope,
+-- since up to HELD_CHUNKS_PER_INDEX different ones may wait for one index until the pointer tells
+-- which is the author's. hash: BLAKE3(envelope)[0..16], as in seen_envelope; arrived_ms: when the
+-- content's first chunk came. The rows before had no count, without which none can be opened, so
+-- they go: content of which some chunks came before the migration and some after isn't completed.
+DROP TABLE held_chunk;
+CREATE TABLE held_chunk (
+  hash BLOB PRIMARY KEY CHECK (length(hash) = 16),
+  content_id BLOB NOT NULL CHECK (length(content_id) = 16),
+  envelope BLOB NOT NULL CHECK (length(envelope) = 408), arrived_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);

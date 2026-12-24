@@ -92,8 +92,9 @@ fn session_mark(enc: &[u8], quiet: Option<u32>) -> [u8; 32] {
     }
     hash(&b)
 }
-/// A pending pointer row: content id, sealed pointer, length, count, conversation, sender account, sender device.
-type PointerRow = ([u8; 16], Vec<u8>, u32, u16, [u8; 32], [u8; 32], [u8; 16]);
+/// A pending pointer row: content id, sealed pointer, length, count, conversation, sender account, sender device,
+/// time of the last new chunk.
+type PointerRow = ([u8; 16], Vec<u8>, u32, u16, [u8; 32], [u8; 32], [u8; 16], u64);
 
 /// Commits the device's state, its row changes and `out` in one transaction, then checkpoints
 /// per M1a §2.7. Returns the size of the unsealed `engine_state`. On an error the device must be
@@ -139,13 +140,18 @@ pub fn commit_rows(
     let sess_del: Vec<[u8; 16]> = dev.committed.sessions.keys().filter(|k| !sess_now.contains_key(*k)).copied().collect();
     let held_now: std::collections::BTreeMap<[u8; 16], (u64, [u8; ENVELOPE_LEN], u64)> = dev.held.iter().map(|(tag, e, at)| (h16(e), (*tag, *e, *at))).collect();
     let frag_now: std::collections::HashMap<[u8; 8], [u8; 32]> = dev.fragments.iter().map(|(k, f)| (*k, hash(&crate::persist::item::fragment(f)))).collect();
-    let chunk_now: std::collections::HashMap<[u8; 16], [u8; 32]> = dev.chunks.iter().map(|(k, c)| (*k, hash(&crate::persist::item::chunks(c)))).collect();
-    // pointers are immutable once created: presence only
+    // chunks are immutable: presence only; of a pointer only the time of its last new chunk changes
+    let chunk_now: std::collections::BTreeSet<[u8; 16]> = dev.chunks.values().flat_map(|h| h.parts.values().flatten()).map(|c| c.hash).collect();
     let mut ptr_put: Vec<PointerRow> = Vec::new();
+    let mut ptr_fresh: Vec<([u8; 16], u64)> = Vec::new();
     for (cid, p) in &dev.pointers {
-        if !dev.committed.pointers.contains(cid) {
+        if let Some(at) = dev.committed.pointers.get(cid) {
+            if *at != p.fresh_ms {
+                ptr_fresh.push((*cid, p.fresh_ms));
+            }
+        } else {
             let enc = crate::persist::item::pointer(p);
-            ptr_put.push((*cid, sealer.seal(rng, "pending_content", "ck_sealed", cid, &enc)?, p.content_len, p.count, p.conv, p.sender_account, p.sender_device));
+            ptr_put.push((*cid, sealer.seal(rng, "pending_content", "ck_sealed", cid, &enc)?, p.content_len, p.count, p.conv, p.sender_account, p.sender_device, p.fresh_ms));
         }
     }
     let mut out_sealed = Vec::with_capacity(out.len());
@@ -217,26 +223,25 @@ pub fn commit_rows(
         for k in committed.fragments.keys().filter(|k| !frag_now.contains_key(*k)) {
             tx.execute("DELETE FROM fragment WHERE object_id = ?1", params![&k[..]])?;
         }
-        for (k, h) in &chunk_now {
-            if committed.chunks.get(k) != Some(h)
-                && let Some(c) = chunks.get(k)
-            {
-                tx.execute("DELETE FROM held_chunk WHERE content_id = ?1", params![&k[..]])?;
-                for (i, s) in &c.parts {
-                    tx.execute("INSERT INTO held_chunk (content_id, idx, data, arrived_ms) VALUES (?1, ?2, ?3, ?4)", params![&k[..], i64::from(*i), &s[..], c.arrived_ms as i64])?;
-                }
+        for h in chunks.values() {
+            for c in h.parts.values().flatten().filter(|c| !committed.chunks.contains(&c.hash)) {
+                let e = crate::persist::chunk_envelope(&c.chunk);
+                tx.execute("INSERT OR REPLACE INTO held_chunk (hash, content_id, envelope, arrived_ms) VALUES (?1, ?2, ?3, ?4)", params![&c.hash[..], &c.chunk.content_id[..], &e[..], h.arrived_ms as i64])?;
             }
         }
-        for k in committed.chunks.keys().filter(|k| !chunk_now.contains_key(*k)) {
-            tx.execute("DELETE FROM held_chunk WHERE content_id = ?1", params![&k[..]])?;
+        for k in committed.chunks.iter().filter(|k| !chunk_now.contains(*k)) {
+            tx.execute("DELETE FROM held_chunk WHERE hash = ?1", params![&k[..]])?;
         }
-        for (cid, sealed, len, count, conv, sa, sd) in &ptr_put {
+        for (cid, at) in &ptr_fresh {
+            tx.execute("UPDATE pending_content SET arrived_ms = ?2 WHERE content_id = ?1", params![&cid[..], *at as i64])?;
+        }
+        for (cid, sealed, len, count, conv, sa, sd, fresh) in &ptr_put {
             tx.execute(
                 "INSERT OR REPLACE INTO pending_content (content_id, ck_sealed, content_hash, content_len, count, conv_id, sender_account, sender_device, flags, arrived_ms) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
-                params![&cid[..], sealed, i64::from(*len), i64::from(*count), &conv[..], &sa[..], &sd[..], now_ms as i64],
+                params![&cid[..], sealed, i64::from(*len), i64::from(*count), &conv[..], &sa[..], &sd[..], *fresh as i64],
             )?;
         }
-        for k in committed.pointers.iter().filter(|k| !pointers.contains_key(*k)) {
+        for k in committed.pointers.keys().filter(|k| !pointers.contains_key(*k)) {
             tx.execute("DELETE FROM pending_content WHERE content_id = ?1", params![&k[..]])?;
         }
         for k in seen_setup {
@@ -308,7 +313,7 @@ pub fn commit_rows(
     dev.committed.held = held_now.keys().copied().collect();
     dev.committed.fragments = frag_now;
     dev.committed.chunks = chunk_now;
-    dev.committed.pointers = dev.pointers.keys().copied().collect();
+    dev.committed.pointers = dev.pointers.iter().map(|(k, p)| (*k, p.fresh_ms)).collect();
     dev.committed.seen_setup = dev.seen_setup.clone();
     dev.committed.held_setups = hold_now;
     store.note_key_deletion();
@@ -422,28 +427,25 @@ fn load_rows(store: &Store, d: &mut Device) -> Result<(), StoreError> {
         }
     }
     {
-        let mut st = store.conn().prepare("SELECT content_id, idx, data, arrived_ms FROM held_chunk ORDER BY content_id, idx")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, i64>(3)?)))?;
+        let mut st = store.conn().prepare("SELECT hash, envelope, arrived_ms FROM held_chunk ORDER BY rowid")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?)))?;
         for row in rows {
-            let (cid, idx, data, at) = row?;
-            let cid: [u8; 16] = arr(&cid, "held chunk id")?;
-            let c = d.chunks.entry(cid).or_insert_with(|| crate::device::HeldChunks { arrived_ms: at as u64, parts: Default::default() });
-            c.parts.insert(idx as u16, Box::new(arr(&data, "held chunk")?));
-        }
-        for (k, c) in &d.chunks {
-            d.committed.chunks.insert(*k, hash(&crate::persist::item::chunks(c)));
+            let (h, env, at) = row?;
+            d.put_chunk(&arr(&env, "held chunk")?, at as u64).ok_or(StoreError::Corrupt("held chunk"))?;
+            d.committed.chunks.insert(arr(&h, "held chunk hash")?);
         }
     }
     {
-        let mut st = store.conn().prepare("SELECT content_id, ck_sealed FROM pending_content")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut st = store.conn().prepare("SELECT content_id, ck_sealed, arrived_ms FROM pending_content")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Option<i64>>(2)?)))?;
         for row in rows {
-            let (cid, sealed) = row?;
+            let (cid, sealed, at) = row?;
             let cid: [u8; 16] = arr(&cid, "pending content_id")?;
             let enc = sealer.open("pending_content", "ck_sealed", &cid, &sealed)?;
-            let p = crate::persist::item::pointer_from(enc.expose_secret()).map_err(|_| StoreError::Corrupt("pending pointer"))?;
+            let mut p = crate::persist::item::pointer_from(enc.expose_secret()).map_err(|_| StoreError::Corrupt("pending pointer"))?;
+            p.fresh_ms = at.unwrap_or(0) as u64;
+            d.committed.pointers.insert(cid, p.fresh_ms);
             d.pointers.insert(cid, p);
-            d.committed.pointers.insert(cid);
         }
     }
     {

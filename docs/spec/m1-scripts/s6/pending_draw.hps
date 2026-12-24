@@ -1,0 +1,153 @@
+hushpeer-m1-script 1
+name pending_draw
+seed 64
+now 1764000000000
+device A1 account a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 device_id 11111111111111111111111111111111 dik_seed 2121212121212121212121212121212121212121212121212121212121212121 spk_id 1 spk_seed 3131313131313131313131313131313131313131313131313131313131313131
+device B1 account b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2 device_id 13131313131313131313131313131313 dik_seed 2323232323232323232323232323232323232323232323232323232323232323 spk_id 7 spk_seed 3333333333333333333333333333333333333333333333333333333333333333
+1764000000001 setup A1 B1
+# a setup under way over link 1: 12 of its fragments
+1764000000002 deliver 0 B1 via link 1
+1764000000003 deliver 1 B1 via link 1
+1764000000004 deliver 2 B1 via link 1
+1764000000005 deliver 3 B1 via link 1
+1764000000006 deliver 4 B1 via link 1
+1764000000007 deliver 5 B1 via link 1
+1764000000008 deliver 6 B1 via link 1
+1764000000009 deliver 7 B1 via link 1
+1764000000010 deliver 8 B1 via link 1
+1764000000011 deliver 9 B1 via link 1
+1764000000012 deliver 10 B1 via link 1
+1764000000013 deliver 11 B1 via link 1
+# the rest of that link's share, 1 to 20 pieces each, then five more: one of the link's own goes each time
+1764000000014 pieces B1 object 9e3779b97f4a7c15 count 21 pieces 1 via link 1
+1764000000015 pieces B1 object 6fecc3ec50dd6918 count 21 pieces 8 via link 1
+1764000000016 pieces B1 object 41a20e1f2270561b count 21 pieces 15 via link 1
+1764000000017 pieces B1 object 13575851f403431e count 21 pieces 2 via link 1
+1764000000018 pieces B1 object e50ca284c5963021 count 21 pieces 9 via link 1
+1764000000019 pieces B1 object b6c1ecb797291d24 count 21 pieces 16 via link 1
+1764000000020 pieces B1 object 887736ea68bc0a27 count 21 pieces 3 via link 1
+1764000000021 pieces B1 object 5a2c811d3a4ef72a count 21 pieces 10 via link 1
+1764000000022 pieces B1 object 2be1cb500be1e42d count 21 pieces 17 via link 1
+1764000000023 pieces B1 object fd971582dd74d130 count 21 pieces 4 via link 1
+1764000000024 pieces B1 object cf4c5fb5af07be33 count 21 pieces 11 via link 1
+1764000000025 pieces B1 object a101a9e8809aab36 count 21 pieces 18 via link 1
+1764000000026 pieces B1 object 72b6f41b522d9839 count 21 pieces 5 via link 1
+1764000000027 pieces B1 object 446c3e4e23c0853c count 21 pieces 12 via link 1
+1764000000028 pieces B1 object 16218880f553723f count 21 pieces 19 via link 1
+1764000000028 pending B1
+1764000000029 pieces B1 object e7d6d2b3c6e65f42 count 21 pieces 6 via link 1
+1764000000029 pending B1
+1764000000030 pieces B1 object b98c1ce698794c45 count 21 pieces 13 via link 1
+1764000000030 pending B1
+1764000000031 pieces B1 object 8b4167196a0c3948 count 21 pieces 20 via link 1
+1764000000031 pending B1
+1764000000032 pieces B1 object 5cf6b14c3b9f264b count 21 pieces 7 via link 1
+1764000000032 pending B1
+1764000000033 pieces B1 object 2eabfb7f0d32134e count 21 pieces 14 via link 1
+1764000000033 pending B1
+# a contact's device brings 16 over a bound link, and two more
+1764000000034 pieces B1 object 3c6ef372fe94f82a count 3 pieces 1 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000035 pieces B1 object 0e243da5d027e52d count 3 pieces 2 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000036 pieces B1 object dfd987d8a1bad230 count 3 pieces 1 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000037 pieces B1 object b18ed20b734dbf33 count 3 pieces 2 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000038 pieces B1 object 83441c3e44e0ac36 count 3 pieces 1 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000039 pieces B1 object 54f9667116739939 count 3 pieces 2 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000040 pieces B1 object 26aeb0a3e806863c count 3 pieces 1 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000041 pieces B1 object f863fad6b999733f count 3 pieces 2 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000042 pieces B1 object ca1945098b2c6042 count 3 pieces 1 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000043 pieces B1 object 9bce8f3c5cbf4d45 count 3 pieces 2 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000044 pieces B1 object 6d83d96f2e523a48 count 3 pieces 1 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000045 pieces B1 object 3f3923a1ffe5274b count 3 pieces 2 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000046 pieces B1 object 10ee6dd4d178144e count 3 pieces 1 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000047 pieces B1 object e2a3b807a30b0151 count 3 pieces 2 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000048 pieces B1 object b459023a749dee54 count 3 pieces 1 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000049 pieces B1 object 860e4c6d4630db57 count 3 pieces 2 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000050 pieces B1 object 57c396a017c3c85a count 3 pieces 1 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000051 pieces B1 object 2978e0d2e956b55d count 3 pieces 2 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000051 pending B1
+# two more links and somebody unknown until all 64 are taken, then ten more: one goes each time, none of the contact's
+1764000000052 pieces B1 object daa66d2c7ddf743f count 9 pieces 1
+1764000000053 pieces B1 object ac5bb75f4f726142 count 9 pieces 6 via link 4
+1764000000054 pieces B1 object 7e11019221054e45 count 9 pieces 3 via link 5
+1764000000055 pieces B1 object 4fc64bc4f2983b48 count 9 pieces 8 via link 3
+1764000000056 pieces B1 object 217b95f7c42b284b count 9 pieces 5
+1764000000057 pieces B1 object f330e02a95be154e count 9 pieces 2 via link 5
+1764000000058 pieces B1 object c4e62a5d67510251 count 9 pieces 7 via link 3
+1764000000059 pieces B1 object 969b749038e3ef54 count 9 pieces 4 via link 4
+1764000000060 pieces B1 object 6850bec30a76dc57 count 9 pieces 1
+1764000000061 pieces B1 object 3a0608f5dc09c95a count 9 pieces 6 via link 3
+1764000000062 pieces B1 object 0bbb5328ad9cb65d count 9 pieces 3 via link 4
+1764000000063 pieces B1 object dd709d5b7f2fa360 count 9 pieces 8 via link 5
+1764000000064 pieces B1 object af25e78e50c29063 count 9 pieces 5
+1764000000065 pieces B1 object 80db31c122557d66 count 9 pieces 2 via link 4
+1764000000066 pieces B1 object 52907bf3f3e86a69 count 9 pieces 7 via link 5
+1764000000067 pieces B1 object 2445c626c57b576c count 9 pieces 4 via link 3
+1764000000068 pieces B1 object f5fb1059970e446f count 9 pieces 1
+1764000000069 pieces B1 object c7b05a8c68a13172 count 9 pieces 6 via link 5
+1764000000070 pieces B1 object 9965a4bf3a341e75 count 9 pieces 3 via link 3
+1764000000071 pieces B1 object 6b1aeef20bc70b78 count 9 pieces 8 via link 4
+1764000000072 pieces B1 object 3cd03924dd59f87b count 9 pieces 5
+1764000000073 pieces B1 object 0e858357aeece57e count 9 pieces 2 via link 3
+1764000000074 pieces B1 object e03acd8a807fd281 count 9 pieces 7 via link 4
+1764000000075 pieces B1 object b1f017bd5212bf84 count 9 pieces 4 via link 5
+1764000000076 pieces B1 object 83a561f023a5ac87 count 9 pieces 1
+1764000000077 pieces B1 object 555aac22f538998a count 9 pieces 6 via link 4
+1764000000078 pieces B1 object 270ff655c6cb868d count 9 pieces 3 via link 5
+1764000000079 pieces B1 object f8c54088985e7390 count 9 pieces 8 via link 3
+1764000000080 pieces B1 object ca7a8abb69f16093 count 9 pieces 5
+1764000000081 pieces B1 object 9c2fd4ee3b844d96 count 9 pieces 2 via link 5
+1764000000082 pieces B1 object 6de51f210d173a99 count 9 pieces 7 via link 3
+1764000000083 pieces B1 object 3f9a6953deaa279c count 9 pieces 4 via link 4
+1764000000083 pending B1
+1764000000084 pieces B1 object 114fb386b03d149f count 9 pieces 1
+1764000000084 pending B1
+1764000000085 pieces B1 object e304fdb981d001a2 count 9 pieces 6 via link 3
+1764000000085 pending B1
+1764000000086 pieces B1 object b4ba47ec5362eea5 count 9 pieces 3 via link 4
+1764000000086 pending B1
+1764000000087 pieces B1 object 866f921f24f5dba8 count 9 pieces 8 via link 5
+1764000000087 pending B1
+1764000000088 pieces B1 object 5824dc51f688c8ab count 9 pieces 5
+1764000000088 pending B1
+1764000000089 pieces B1 object 29da2684c81bb5ae count 9 pieces 2 via link 4
+1764000000089 pending B1
+1764000000090 pieces B1 object fb8f70b799aea2b1 count 9 pieces 7 via link 5
+1764000000090 pending B1
+1764000000091 pieces B1 object cd44baea6b418fb4 count 9 pieces 4 via link 3
+1764000000091 pending B1
+1764000000092 pieces B1 object 9efa051d3cd47cb7 count 9 pieces 1
+1764000000092 pending B1
+1764000000093 pieces B1 object 70af4f500e6769ba count 9 pieces 6 via link 5
+1764000000093 pending B1
+# the contact takes over an object of link 1; a full share takes over nothing
+1764000000094 pieces B1 object cfada5678dccbe84 count 4 pieces 1 via link 9
+1764000000095 pieces B1 object cfada5678dccbe84 count 4 pieces 3 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000095 pending B1
+# the setup again, all of it, over another link; what B1 draws next comes after the bytes above
+1764000000096 deliver 0 B1 via link 77
+1764000000097 deliver 1 B1 via link 77
+1764000000098 deliver 2 B1 via link 77
+1764000000099 deliver 3 B1 via link 77
+1764000000100 deliver 4 B1 via link 77
+1764000000101 deliver 5 B1 via link 77
+1764000000102 deliver 6 B1 via link 77
+1764000000103 deliver 7 B1 via link 77
+1764000000104 deliver 8 B1 via link 77
+1764000000105 deliver 9 B1 via link 77
+1764000000106 deliver 10 B1 via link 77
+1764000000107 deliver 11 B1 via link 77
+1764000000108 deliver 12 B1 via link 77
+1764000000109 deliver 13 B1 via link 77
+1764000000110 deliver 14 B1 via link 77
+1764000000111 deliver 15 B1 via link 77
+1764000000112 deliver 16 B1 via link 77
+1764000000113 deliver 17 B1 via link 77
+1764000000114 deliver 18 B1 via link 77
+1764000000114 pending B1
+1764000000115 send B1 a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 text 68656c6c6f
+1764000000116 deliver 19 A1
+# 72 h after its last new fragment an object goes
+1764259200116 tick B1
+1764259200116 pending B1
+1764262800116 tick B1
+1764262800116 pending B1

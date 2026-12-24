@@ -321,3 +321,17 @@ path = "fuzz_targets/reintro_msg.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pair_frame"
+path = "fuzz_targets/pair_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pair_key"
+path = "fuzz_targets/pair_key.rs"
+test = false
+doc = false
+bench = false

@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use hp_crypto::labels::{SESSION_CONTENT, SESSION_CONTENT_ID, SESSION_OBJECT_ID};
 use hp_crypto::{aead_open, aead_seal, derive_key, hash, SecretBytes, XWingPublicKey, XWingSecretKey, XwhPublicKey, XwhSecretKey};
 use hp_wire::consts::{
-    BUNDLE_MAX_LIFETIME, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, FRAGMENT_OBJECTS_PER_LINK, HELD_ENVELOPES_MAX, HINT_WINDOW, HISTORY_RESUME, REQUEST_BODY_LEN,
+    BUNDLE_MAX_LIFETIME, BUNDLE_MAX_LIFETIME_MAILBOX, CONTENT_CHUNK_DATA_LEN, CONTENT_OBJECT_MAX_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, FRAGMENT_OBJECTS_PER_LINK,
+    HELD_CHUNKS_PER_INDEX, HELD_ENVELOPES_MAX, HINT_WINDOW, HISTORY_RESUME, PENDING_CONTENT_MAX, REQUEST_BODY_LEN,
     SESSIONS_HELD_MAX, SESSIONS_PER_PEER_DEVICE, SESSION_RETIRE_AFTER, SETUP_HOLD_MAX, SETUP_HOLD_PER_SENDER, SKIPPED_KEY_LIFETIME, SESSION_NUMBER_LIMIT,
 };
 use hp_wire::session::{ctype, Content, ContentChunk, ContentObject, DeviceMessage, DmBody, Envelope, Fragment, SetupMode};
@@ -85,6 +86,7 @@ pub enum Event {
     /// session's peer device, never a claimed `orig_device`. Never put in the message graph, never
     /// persisted here: the node applies it through `hp-identity`. `sent_ms` is the content
     /// object's, so the node can order two objects for one key that arrive out of order (step 6d).
+    /// Also a `PAIR_KEY` that an own other device sent to this one, in the same way (§4.6).
     /// Not a transcript record.
     Control { account: [u8; 32], device: [u8; 16], ctype: u8, sent_ms: u64, payload: ControlPayload },
     /// M5a §4.1: messages `ids` of contact `conv`'s conversation were read on own device `device`
@@ -169,9 +171,25 @@ impl Bringer {
     }
 }
 
+/// The chunks here of one content (M1b §6.6). With its pointer here, at most one for each index,
+/// and it opens under the pointer's key. Before that nobody can tell which one is the author's: up
+/// to `HELD_CHUNKS_PER_INDEX` different ones for an index, in the order in which they came.
 pub(crate) struct HeldChunks {
+    /// When the first came.
     pub(crate) arrived_ms: u64,
-    pub(crate) parts: BTreeMap<u16, Box<[u8; CONTENT_CHUNK_DATA_LEN + 16]>>,
+    pub(crate) parts: BTreeMap<u16, Vec<HeldChunk>>,
+}
+
+impl HeldChunks {
+    fn len(&self) -> usize {
+        self.parts.values().map(Vec::len).sum()
+    }
+}
+
+pub(crate) struct HeldChunk {
+    /// `BLAKE3(envelope)[0..16]`, as in `seen_envelope`.
+    pub(crate) hash: [u8; 16],
+    pub(crate) chunk: ContentChunk,
 }
 
 pub(crate) struct PendingPointer {
@@ -182,12 +200,21 @@ pub(crate) struct PendingPointer {
     pub(crate) sender_account: [u8; 32],
     pub(crate) sender_device: [u8; 16],
     pub(crate) conv: [u8; 32],
+    /// When the last new chunk of it came, or the pointer itself.
+    pub(crate) fresh_ms: u64,
     /// The pointer itself arrived without `orig_device`, from the session's own peer device
     /// (`Event::Msg::from_peer`; step 6a, A1).
     pub(crate) from_peer: bool,
     /// The pointer came in a forward from an own device (M5a §4.5): the content must be of a
     /// type a peer may send.
     pub(crate) forwarded: bool,
+}
+
+impl PendingPointer {
+    /// Whether `c` is one of this content's chunks (§7.3): made with its key, for its place.
+    fn opens(&self, c: &ContentChunk) -> bool {
+        c.count == self.count && c.index < self.count && open_chunk(&derive_key(&SESSION_CONTENT, self.ck.expose_secret()), c).is_some()
+    }
 }
 
 /// A completed contact-mode setup that claims a device of a known account (a contact, or the own
@@ -284,9 +311,12 @@ pub struct Device {
     pub(crate) hints: HashMap<[u8; 8], [u8; 16]>,
     pub(crate) held: Vec<(u64, [u8; ENVELOPE_LEN], u64)>,
     pub(crate) fragments: BTreeMap<[u8; 8], FragState>,
-    /// Held content chunks by `content_id`: arrival of the first chunk, and the chunks (§6.6).
+    /// Held content chunks by `content_id` (§6.6).
     pub(crate) chunks: BTreeMap<[u8; 16], HeldChunks>,
     pub(crate) pointers: BTreeMap<[u8; 16], PendingPointer>,
+    /// Something left a hold or a pointer came since the last `take_made_room`. Not stored, so set
+    /// at a start: a stop may have come in between.
+    made_room: bool,
     pub graphs: BTreeMap<[u8; 32], Graph>,
     /// Conversations whose order changed since the last `take_changed`.
     changed: BTreeSet<[u8; 32]>,
@@ -330,8 +360,10 @@ pub(crate) struct Committed {
     pub(crate) numbers: BTreeMap<([u8; 32], [u8; 16]), Numbers>,
     pub(crate) held: BTreeSet<[u8; 16]>,
     pub(crate) fragments: HashMap<[u8; 8], [u8; 32]>,
-    pub(crate) chunks: HashMap<[u8; 16], [u8; 32]>,
-    pub(crate) pointers: BTreeSet<[u8; 16]>,
+    /// By envelope hash.
+    pub(crate) chunks: BTreeSet<[u8; 16]>,
+    /// With `fresh_ms`.
+    pub(crate) pointers: BTreeMap<[u8; 16], u64>,
     pub(crate) seen_setup: BTreeSet<[u8; 16]>,
     pub(crate) held_setups: BTreeSet<[u8; 16]>,
 }
@@ -354,6 +386,12 @@ fn recv_then_msgs(ev: &mut Vec<Event>, tmp: Vec<Event>, recv: Event) {
     ev.extend(rest);
     ev.push(recv);
     ev.extend(msgs);
+}
+
+pub(crate) fn envelope_hash(env: &[u8]) -> [u8; 16] {
+    let mut h = [0u8; 16];
+    h.copy_from_slice(&hash(env)[..16]);
+    h
 }
 
 /// The data of `c`, if it is the chunk its place says under content key `k_c` (§7.3).
@@ -468,6 +506,7 @@ impl Device {
             fragments: BTreeMap::new(),
             chunks: BTreeMap::new(),
             pointers: BTreeMap::new(),
+            made_room: true,
             graphs: BTreeMap::new(),
             changed: BTreeSet::new(),
             decrypted: 0,
@@ -547,14 +586,24 @@ impl Device {
             self.rows.push(RowChange::SeenGone { hash: h });
         }
         let held_life = BUNDLE_MAX_LIFETIME.as_millis() as u64;
+        let held = self.held.len();
         self.held.retain(|(_, _, at)| alive(*at, held_life));
+        self.made_room |= self.held.len() < held;
         // an object that never completed: its fragments leave `seen_envelope`, or a copy sent later,
         // byte for byte the same, would be a duplicate and never complete either
         let old: Vec<[u8; 8]> = self.fragments.iter().filter(|(_, f)| !alive(f.arrived_ms, held_life)).map(|(k, _)| *k).collect();
         for k in old {
             self.drop_pending(&k);
+            self.made_room = true;
         }
-        self.chunks.retain(|_, c| alive(c.arrived_ms, held_life));
+        // chunks without their pointer; with it, all of the content goes once nothing new of it can
+        // come any more
+        let old: Vec<[u8; 16]> = self.chunks.iter().filter(|(k, c)| !self.pointers.contains_key(*k) && !alive(c.arrived_ms, held_life)).map(|(k, _)| *k).collect();
+        let life = BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64;
+        let over: Vec<[u8; 16]> = self.pointers.iter().filter(|(_, p)| !alive(p.fresh_ms, life)).map(|(k, _)| *k).collect();
+        for k in old.into_iter().chain(over) {
+            self.drop_content(&k);
+        }
         self.expire_held_setups(now_ms);
         self.copies_alone(now_ms)
     }
@@ -664,8 +713,10 @@ impl Device {
     }
 
     fn unsee_envelope(&mut self, env: &[u8; ENVELOPE_LEN]) {
-        let mut h = [0u8; 16];
-        h.copy_from_slice(&hash(env)[..16]);
+        self.unsee_hash(envelope_hash(env));
+    }
+
+    fn unsee_hash(&mut self, h: [u8; 16]) {
         if self.seen_env.remove(&h).is_some() {
             self.rows.push(RowChange::SeenGone { hash: h });
         }
@@ -679,6 +730,7 @@ impl Device {
         self.sessions.retain(|s| s.peer_account != account);
         self.numbers.retain(|(a, _), _| *a != account);
         self.hints.retain(|_, v| !gone.contains(v));
+        self.drop_contents(|p| p.sender_account == account);
         self.drop_held_setups(|h| h.account == account);
     }
 
@@ -706,7 +758,7 @@ impl Device {
         for id in &gone {
             self.setups.remove(id);
         }
-        self.pointers.retain(|_, p| !(&p.sender_account == account && &p.sender_device == device));
+        self.drop_contents(|p| &p.sender_account == account && &p.sender_device == device);
         self.drop_held_setups(|h| &h.account == account && &h.device == device);
         self.known.retain(|k| !(&k.account == account && &k.device_id == device));
     }
@@ -737,7 +789,7 @@ impl Device {
         for id in &gone {
             self.setups.remove(id);
         }
-        self.pointers.retain(|_, p| &p.sender_account != account);
+        self.drop_contents(|p| &p.sender_account == account);
         self.forget_held_setups(account);
         self.known.retain(|k| &k.account != account);
     }
@@ -1200,6 +1252,23 @@ impl Device {
         self.send_parsed(&me, c, Some(*device), now_ms, rng)
     }
 
+    /// M5a §4.6: a `PAIR_KEY` to own device `device` only: the key two own devices share is for
+    /// those two, so it never goes through [`Self::send_content`] or a sync op, which reach the
+    /// other own devices too. Always inline (41 B). Any other type, and any device but a current
+    /// own other one, is refused (`WrongConversation`).
+    pub fn send_pair_key_to(&mut self, device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let me = self.account;
+        if c.ctype != ctype::PAIR_KEY || *device == self.device_id || !self.known.iter().any(|k| k.account == me && &k.device_id == device) {
+            return Err(SessionError::WrongConversation);
+        }
+        Content::parse(c)?;
+        let bytes = zeroize::Zeroizing::new(c.encode()?);
+        let dm_for = |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: Some(me), orig_device: None, forward: false, body };
+        let mut ev = Vec::new();
+        self.send_dms(&[(me, *device)], &bytes, &dm_for, now_ms, rng, &mut ev)?;
+        Ok(ev)
+    }
+
     /// M5a §4.5: one of the account's identity objects (`MANIFEST`, `PREKEY`, `ADDRESS_KEY_SET`)
     /// to device `device` of `to_account` only, which had no session when the others got it; or (§4.3,
     /// step 8) to an own device that is behind the own address key set and needs the manifest a newer
@@ -1222,8 +1291,9 @@ impl Device {
     fn send_parsed(&mut self, to_account: &[u8; 32], c: &ContentObject, only: Option<[u8; 16]>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         let me = self.account;
         let own_conv = *to_account == me;
-        // M5a §4.5: `HAVE_IDS` goes to one own device only (`send_offer_to`)
-        if c.ctype == ctype::HAVE_IDS || if own_conv { !own_conv_type(c.ctype) } else { c.ctype == ctype::SYNC } {
+        // M5a §4.5, §4.6: `HAVE_IDS` and `PAIR_KEY` go to one own device only (`send_offer_to`,
+        // `send_pair_key_to`)
+        if matches!(c.ctype, ctype::HAVE_IDS | ctype::PAIR_KEY) || if own_conv { !own_conv_type(c.ctype) } else { c.ctype == ctype::SYNC } {
             return Err(SessionError::WrongConversation);
         }
         let control = is_control(c.ctype);
@@ -1552,8 +1622,7 @@ impl Device {
         let ev = self.deliver_inner(tag, env, now_ms, rng, hold);
         let consumed = ev.iter().any(|e| matches!(e, Event::Recv { tag: t, result } if *t == tag && matches!(*result, "ok" | "held")));
         if consumed {
-            let mut h = [0u8; 16];
-            h.copy_from_slice(&hash(env)[..16]);
+            let h = envelope_hash(env);
             if let std::collections::btree_map::Entry::Vacant(v) = self.seen_env.entry(h) {
                 v.insert(now_ms);
                 self.rows.push(RowChange::Seen { hash: h, at_ms: now_ms });
@@ -1579,10 +1648,10 @@ impl Device {
             Ok(Envelope::Fragment(_)) => refused("refused"),
             Ok(Envelope::Chunk(c)) => {
                 let Some(p) = self.pointers.get(&c.content_id) else { return refused("refused") };
-                if c.count != p.count || c.index >= p.count || self.held_chunks() >= HELD_ENVELOPES_MAX as usize {
+                if c.count != p.count || c.index >= p.count {
                     return refused("refused");
                 }
-                if open_chunk(&derive_key(&SESSION_CONTENT, p.ck.expose_secret()), &c).is_none() {
+                if !p.opens(&c) {
                     return refused("undecryptable");
                 }
                 self.deliver_marked(tag, env, now_ms, rng, false)
@@ -1591,14 +1660,140 @@ impl Device {
         }
     }
 
-    fn held_chunks(&self) -> usize {
-        self.chunks.values().map(|h| h.parts.len()).sum()
+    /// Whether something left a hold or a pointer came since the last call: what found no room
+    /// before may find some now ([`Self::room_for`]).
+    pub fn take_made_room(&mut self) -> bool {
+        core::mem::take(&mut self.made_room)
+    }
+
+    /// Whether an envelope that found no room (`HoldFull`) is worth another try now (M1b §6.3): a
+    /// chunk once its pointer is here, a ratchet envelope or a fragment once there is a free place.
+    /// A chunk without its pointer waits just as well with the caller as here.
+    pub fn room_for(&self, env: &[u8]) -> bool {
+        match Envelope::decode(env) {
+            Ok(Envelope::Chunk(c)) => self.pointers.contains_key(&c.content_id),
+            Ok(Envelope::Ratchet(_)) => self.held.len() < HELD_ENVELOPES_MAX as usize,
+            Ok(Envelope::Fragment(f)) => self.fragments.contains_key(&f.object_id) || self.fragments.len() < FRAGMENT_OBJECTS_MAX as usize,
+            Err(_) => false,
+        }
+    }
+
+    /// The held chunks without a pointer, those of contents whose pointer is here, and those
+    /// pointers (statistics and tests).
+    pub fn held_chunks(&self) -> (usize, usize, usize) {
+        let with: usize = self.chunks.iter().filter(|(k, _)| self.pointers.contains_key(*k)).map(|(_, h)| h.len()).sum();
+        (self.unannounced(), with, self.pointers.len())
+    }
+
+    fn unannounced(&self) -> usize {
+        self.chunks.iter().filter(|(k, _)| !self.pointers.contains_key(*k)).map(|(_, h)| h.len()).sum()
+    }
+
+    /// A chunk of long content (M1b §6.6).
+    fn on_chunk(&mut self, tag: u64, c: ContentChunk, hash: [u8; 16], now_ms: u64, ev: &mut Vec<Event>) {
+        let cid = c.content_id;
+        if let Some(p) = self.pointers.get_mut(&cid) {
+            // somebody who saw a chunk go by can send another in its place: only one that opens is
+            // kept, and one that doesn't isn't seen
+            if !p.opens(&c) {
+                ev.push(Event::Recv { tag, result: "undecryptable" });
+                return;
+            }
+            ev.push(Event::Recv { tag, result: "held" });
+            let parts = self.chunks.entry(cid).or_insert_with(|| HeldChunks { arrived_ms: now_ms, parts: BTreeMap::new() }).parts.entry(c.index).or_default();
+            if parts.is_empty() {
+                parts.push(HeldChunk { hash, chunk: c });
+                p.fresh_ms = now_ms;
+                let account = p.sender_account;
+                self.try_content(cid, ev);
+                self.bound_contents(&account, &cid);
+            }
+            return;
+        }
+        // nobody can say yet which one is the author's
+        let here = self.chunks.get(&cid).and_then(|h| h.parts.get(&c.index)).map_or(0, Vec::len);
+        if here >= HELD_CHUNKS_PER_INDEX || self.unannounced() >= HELD_ENVELOPES_MAX as usize {
+            ev.push(Event::Recv { tag, result: "HoldFull" });
+            return;
+        }
+        self.chunks.entry(cid).or_insert_with(|| HeldChunks { arrived_ms: now_ms, parts: BTreeMap::new() }).parts.entry(c.index).or_default().push(HeldChunk { hash, chunk: c });
+        ev.push(Event::Recv { tag, result: "held" });
+    }
+
+    /// The pointer of long content (M1b §6.6). Of the chunks that came before it, only those stay
+    /// that open under its key.
+    fn on_pointer(&mut self, cid: [u8; 16], p: PendingPointer, ev: &mut Vec<Event>) {
+        // longer than any content object is: it could never open
+        if p.content_len as usize > CONTENT_OBJECT_MAX_LEN {
+            return;
+        }
+        let mut gone = Vec::new();
+        if let Some(h) = self.chunks.get_mut(&cid) {
+            for list in h.parts.values_mut() {
+                let (mut open, out): (Vec<HeldChunk>, Vec<HeldChunk>) = core::mem::take(list).into_iter().partition(|c| p.opens(&c.chunk));
+                gone.extend(out);
+                gone.extend(open.drain(open.len().min(1)..));
+                *list = open;
+            }
+            h.parts.retain(|_, l| !l.is_empty());
+        }
+        self.unsee_chunks(gone);
+        self.chunks.retain(|_, h| !h.parts.is_empty());
+        let account = p.sender_account;
+        self.pointers.insert(cid, p);
+        self.made_room = true;
+        self.try_content(cid, ev);
+        self.bound_contents(&account, &cid);
+    }
+
+    /// M1b §6.6: the pending contents of one author take at most `PENDING_CONTENT_MAX` bytes, their
+    /// pointers and chunks counted with `ENVELOPE_LEN` each. Beyond that the one goes that got
+    /// nothing new for the longest time, but not `now`, which just did. So a contact that announces
+    /// what it never sends costs nobody else's messages.
+    fn bound_contents(&mut self, account: &[u8; 32], now: &[u8; 16]) {
+        let size = |d: &Self, k: &[u8; 16]| (1 + d.chunks.get(k).map_or(0, HeldChunks::len)) * ENVELOPE_LEN;
+        let mut of: Vec<(u64, [u8; 16])> = self.pointers.iter().filter(|(_, p)| &p.sender_account == account).map(|(k, p)| (p.fresh_ms, *k)).collect();
+        let mut sum: usize = of.iter().map(|(_, k)| size(self, k)).sum();
+        if sum <= PENDING_CONTENT_MAX {
+            return;
+        }
+        of.retain(|(_, k)| k != now);
+        of.sort_unstable();
+        for (_, k) in of {
+            if sum <= PENDING_CONTENT_MAX {
+                break;
+            }
+            sum -= size(self, &k);
+            self.drop_content(&k);
+        }
+    }
+
+    fn drop_contents(&mut self, gone: impl Fn(&PendingPointer) -> bool) {
+        let ids: Vec<[u8; 16]> = self.pointers.iter().filter(|(_, p)| gone(p)).map(|(k, _)| *k).collect();
+        for k in ids {
+            self.drop_content(&k);
+        }
+    }
+
+    /// Content that never became complete goes: its pointer, if that is here, and its chunks.
+    fn drop_content(&mut self, cid: &[u8; 16]) {
+        self.pointers.remove(cid);
+        if let Some(h) = self.chunks.remove(cid) {
+            self.unsee_chunks(h.parts.into_values().flatten().collect());
+        }
+        self.made_room = true;
+    }
+
+    /// Chunks that went unused aren't seen: the same bytes may come again.
+    fn unsee_chunks(&mut self, gone: Vec<HeldChunk>) {
+        for c in gone {
+            self.unsee_hash(c.hash);
+        }
     }
 
     fn deliver_inner(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, hold: bool) -> Vec<Event> {
         let mut ev = Vec::new();
-        let mut h = [0u8; 16];
-        h.copy_from_slice(&hash(env)[..16]);
+        let h = envelope_hash(env);
         if self.seen_env.contains_key(&h) {
             ev.push(Event::Recv { tag, result: "dup" });
             return ev;
@@ -1609,19 +1804,7 @@ impl Device {
         };
         match e {
             Envelope::Fragment(f) => self.on_fragment(tag, f, now_ms, rng, &mut ev),
-            Envelope::Chunk(c) => {
-                // held under the §6.5 limits (§6.6): at most HELD_ENVELOPES_MAX chunks, 72 h (tick).
-                // One that finds no room isn't seen either, so it can come again. One of a pointer
-                // that is here always finds room
-                let wanted = self.pointers.get(&c.content_id).is_some_and(|p| c.index < p.count);
-                if !wanted && self.held_chunks() >= HELD_ENVELOPES_MAX as usize {
-                    ev.push(Event::Recv { tag, result: "HoldFull" });
-                    return ev;
-                }
-                self.chunks.entry(c.content_id).or_insert_with(|| HeldChunks { arrived_ms: now_ms, parts: BTreeMap::new() }).parts.entry(c.index).or_insert(c.sealed);
-                ev.push(Event::Recv { tag, result: "held" });
-                self.try_content(c.content_id, &mut ev);
-            }
+            Envelope::Chunk(c) => self.on_chunk(tag, c, h, now_ms, &mut ev),
             Envelope::Ratchet(_) => {
                 let mut a = [0u8; ENVELOPE_LEN];
                 a.copy_from_slice(env);
@@ -1679,6 +1862,7 @@ impl Device {
             return;
         }
         let Some(st) = self.fragments.remove(&f.object_id) else { return };
+        self.made_room = true;
         let mut obj: Vec<u8> = st.parts.values().flat_map(|p| p.iter().copied()).collect();
         obj.truncate(usize::from(st.total_len));
         if object_id(&obj) != f.object_id {
@@ -1821,7 +2005,7 @@ impl Device {
                 let (acc, dev) = (s.peer_account, s.peer_device);
                 self.decrypted += 1;
                 self.add_session(s);
-                self.on_dm(&o.first_dm, true, &acc, &dev, ev);
+                self.on_dm(&o.first_dm, true, &acc, &dev, now_ms, ev);
                 "ok"
             }
             Err(SessionError::NoPrekey) => "NoPrekey",
@@ -1835,6 +2019,7 @@ impl Device {
 
     fn retry_held(&mut self, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>, _cause: u64) {
         let held = core::mem::take(&mut self.held);
+        let before = held.len();
         for (tag, env, at) in held {
             let mut tmp = Vec::new();
             match self.on_ratchet(&env, tag, now_ms, rng, &mut tmp) {
@@ -1843,6 +2028,7 @@ impl Device {
                 Err(_) => {}
             }
         }
+        self.made_room |= self.held.len() < before;
     }
 
     /// Finds the session that opens a ratchet envelope and decrypts it.
@@ -1870,14 +2056,14 @@ impl Device {
             self.one_leaves(&acc, &dev);
             self.decrypted += 1;
             self.reindex(sid);
-            self.on_dm(&dm, false, &acc, &dev, ev);
+            self.on_dm(&dm, false, &acc, &dev, now_ms, ev);
             return Ok(());
         }
         Err(SessionError::UnknownInitiator)
     }
 
     /// `setup`: the message is a setup's `F`, the only place for a `Setup` (§7.1).
-    fn on_dm(&mut self, dm: &[u8], setup: bool, acc: &[u8; 32], dev: &[u8; 16], ev: &mut Vec<Event>) {
+    fn on_dm(&mut self, dm: &[u8], setup: bool, acc: &[u8; 32], dev: &[u8; 16], now_ms: u64, ev: &mut Vec<Event>) {
         if self.blocked.contains(acc) {
             // after decryption, before anything is stored or shown (M1a §8.5)
             self.dropped_blocked += 1;
@@ -1942,8 +2128,7 @@ impl Device {
             DmBody::Pointer { ck, content_hash, content_len, count } => {
                 let k = SecretBytes::from_array(*ck.expose_secret());
                 let cid = *derive_key::<16>(&SESSION_CONTENT_ID, k.expose_secret()).expose_secret();
-                self.pointers.insert(cid, PendingPointer { ck: k, content_hash, content_len, count, sender_account, sender_device, conv, from_peer, forwarded });
-                self.try_content(cid, ev);
+                self.on_pointer(cid, PendingPointer { ck: k, content_hash, content_len, count, sender_account, sender_device, conv, fresh_ms: now_ms, from_peer, forwarded }, ev);
             }
             DmBody::Ack | DmBody::Setup { content: None, .. } | DmBody::Ephemeral(_) => {}
         }
@@ -1956,25 +2141,22 @@ impl Device {
             return;
         }
         let k_c: SecretBytes<32> = derive_key(&SESSION_CONTENT, p.ck.expose_secret());
-        let mut obj = Vec::with_capacity(usize::from(p.count) * CONTENT_CHUNK_DATA_LEN);
+        let mut obj = zeroize::Zeroizing::new(Vec::with_capacity(usize::from(p.count) * CONTENT_CHUNK_DATA_LEN));
         for i in 0..p.count {
-            let Some(sealed) = parts.get(&i) else { return };
-            let chunk = ContentChunk { content_id: cid, index: i, count: p.count, sealed: sealed.clone() };
-            let Some(d) = open_chunk(&k_c, &chunk) else {
-                self.pointers.remove(&cid);
-                return;
-            };
+            // each opened when it came, or when the pointer did
+            let Some(d) = parts.get(&i).and_then(|l| l.first()).and_then(|c| open_chunk(&k_c, &c.chunk)) else { return };
             obj.extend_from_slice(&d);
         }
         obj.truncate(p.content_len as usize);
         let Some(p) = self.pointers.remove(&cid) else { return };
         self.chunks.remove(&cid);
+        self.made_room = true;
         if hash(&obj) != p.content_hash {
             return;
         }
         // pointer content is never `direct` (a link binding is small and always inline), but it
         // is `from_peer` when the pointer was (step 6a, A1)
-        self.deliver_content(p.conv, p.sender_account, p.sender_device, zeroize::Zeroizing::new(obj), false, p.from_peer, p.forwarded, ev);
+        self.deliver_content(p.conv, p.sender_account, p.sender_device, obj, false, p.from_peer, p.forwarded, ev);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2001,6 +2183,15 @@ impl Device {
             return;
         }
         if obj.ctype == ctype::HAVE_IDS {
+            return;
+        }
+        // M5a §4.6: a pair key counts only when the session's own peer device, an own device, sent
+        // it itself, inline and in the own conversation. From anyone else it is dropped here, so
+        // it never enters a graph either
+        if obj.ctype == ctype::PAIR_KEY {
+            if own_sender && own_conv && direct && from_peer && !forwarded {
+                ev.push(Event::Control { account: sender_account, device: sender_device, ctype: obj.ctype, sent_ms: obj.sent_ms, payload: ControlPayload(zeroize::Zeroizing::new(core::mem::take(&mut obj.payload))) });
+            }
             return;
         }
         // M5a §4.1: what an own device read, for own devices only (`send_own_read`): the one

@@ -2346,3 +2346,65 @@ fn a_copy_that_changes_its_place_takes_that_places_time() {
     r.step(Input::DecryptFailed { bundle_id: *y.bundle_id() }, T0 + H, &mut rng);
     assert_eq!(hold_h(&r, y.bundle_id()), Some(72));
 }
+
+/// M1b §6.3: a bundle for which the session has no room stays here, listed like any other that is
+/// carried, so that nobody can tell that it was for this device. It goes to the session once more
+/// when the driver says so. To forget it and wait for the next offer would also bring it, as long as
+/// a holder is near, but the summary would then lack what this neighbour has just handed over.
+#[test]
+fn what_finds_no_room_with_the_session_stays_and_is_given_again() {
+    let mut rng = TestRng::seeded(43);
+    let (mut relay, mut b, mut c) = (node(3, vec![]), node(2, vec![]), node(4, vec![]));
+    let x = bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 43, 8, 2, T0);
+    let id = *x.bundle_id();
+    for r in [&mut relay, &mut c] {
+        r.step(Input::OracleBundle { bundle: x.clone() }, T0, &mut rng);
+    }
+    let now = T0 + 120_000;
+    let got = swap_frames(&mut [&mut relay, &mut b], 1, now, &mut rng, true);
+    assert_eq!(sessions_of(&got, 1), vec![id]);
+    let again = |b: &mut Router, rng: &mut TestRng| b.step(Input::GiveAgain { bundle_id: id }, now, rng).iter().filter(|o| matches!(o, Output::ToSession { bundle_id, envelope, .. } if *bundle_id == id && envelope[..] == [43; 408])).count();
+    assert_eq!(again(&mut b, &mut rng), 0, "still with the session");
+    b.step(Input::NoRoom { bundle_id: id }, now, &mut rng);
+    assert!(b.holds(&id));
+    assert_eq!(b.no_room(), vec![(id, &[43; 408])]);
+    // from another relay it is a duplicate, as any bundle that is carried
+    let got = swap_frames(&mut [&mut c, &mut b], 2, now, &mut rng, true);
+    assert!(sessions_of(&got, 1).is_empty());
+    // over a restart
+    let mut b2 = node(2, vec![]);
+    for p in b.persist_changes() {
+        if let PersistChange::Put { mailbox: None, blob, .. } = p {
+            b2.step(Input::Restore { blob, mailbox: None }, now, &mut rng);
+        }
+    }
+    for b in [&mut b, &mut b2] {
+        assert_eq!(again(b, &mut rng), 1);
+        assert!(b.no_room().is_empty() && again(b, &mut rng) == 0, "once");
+        b.step(Input::NoRoom { bundle_id: id }, now, &mut rng);
+        assert_eq!(again(b, &mut rng), 1);
+    }
+    // taken; and one that nothing opens is not given again
+    b.step(Input::AckProduced { bundle_id: id, ack_secret: None }, now, &mut rng);
+    assert!(!b.holds(&id) && b.no_room().is_empty());
+    b2.step(Input::DecryptFailed { bundle_id: id }, now, &mut rng);
+    assert!(b2.holds(&id) && b2.no_room().is_empty() && again(&mut b2, &mut rng) == 0);
+}
+
+/// A bundle without postage is never kept (M4 §15.15). One that found no room is forgotten, so its
+/// sender, which has it until it is acknowledged, can offer it again.
+#[test]
+fn an_unstamped_bundle_that_finds_no_room_is_forgotten() {
+    let mut rng = TestRng::seeded(44);
+    let (mut a, mut b) = (node(1, vec![]), node(2, vec![]));
+    let x = unstamp(bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 44, 8, 2, T0));
+    let id = *x.bundle_id();
+    for r in [&mut a, &mut b] {
+        r.step(Input::SetBoundLinks(vec![1]), T0, &mut rng);
+    }
+    a.step(Input::OwnDirect { bundle: x, ack_secret: None, link: 1 }, T0, &mut rng);
+    let got = swap_frames(&mut [&mut a, &mut b], 1, T0, &mut rng, true);
+    assert_eq!(sessions_of(&got, 1), vec![id]);
+    b.step(Input::NoRoom { bundle_id: id }, T0, &mut rng);
+    assert!(!b.holds(&id) && b.no_room().is_empty() && a.holds(&id));
+}
