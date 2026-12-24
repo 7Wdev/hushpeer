@@ -756,15 +756,19 @@ mod tests {
     fn whole_set_ups(s: &Store) -> Vec<Vec<u8>> {
         let mut st = s.conn().prepare("SELECT to_device, envelope FROM outbox WHERE to_device IS NOT NULL").unwrap();
         let rows: Vec<(Vec<u8>, Vec<u8>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|x| x.unwrap()).collect();
-        /// By device and object id: how many fragments there are, and those found.
-        type Parts = std::collections::BTreeMap<(Vec<u8>, [u8; 8]), (u8, std::collections::BTreeSet<u8>)>;
+        /// By device and object id: how many fragments there are, as the first says, and those found.
+        type Parts = std::collections::BTreeMap<(Vec<u8>, [u8; 8]), (usize, std::collections::BTreeSet<u8>)>;
         let mut parts = Parts::new();
         for (d, e) in rows {
             if let Ok(hp_wire::session::Envelope::Fragment(f)) = hp_wire::session::Envelope::decode(&e) {
-                parts.entry((d, f.object_id)).or_insert((f.count, Default::default())).1.insert(f.index);
+                let p = parts.entry((d, f.object_id)).or_default();
+                p.1.insert(f.index());
+                if let hp_wire::session::FragmentPart::First { list, .. } = &f.part {
+                    p.0 = list.len() + 1;
+                }
             }
         }
-        parts.into_iter().filter(|(_, (n, got))| usize::from(*n) == got.len()).map(|((d, _), _)| d).collect()
+        parts.into_iter().filter(|(_, (n, got))| *n == got.len()).map(|((d, _), _)| d).collect()
     }
 
     /// N with E and a third own device, both still to be set up: its engine, just started.

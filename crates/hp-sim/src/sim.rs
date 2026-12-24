@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use hp_crypto::labels::{SIM_KEY, SIM_LINK, SIM_RNG};
-use hp_crypto::{derive_key, postage_mint, tag, CounterAead, SecretBytes, TagKind, XWingSecretKey, XwhSecretKey};
+use hp_crypto::{ack_tag, derive_key, postage_mint, tag, CounterAead, CoverKey, SecretBytes, TagKind, XWingSecretKey, XwhSecretKey};
 use hp_route::{commit_of, Case, CopyBack, Input, LinkId, MailboxDuty, Output, RouteEvent, RouteParams, Router, TagSource};
 use hp_route::store::StoreKind;
 use hp_session::testkit::Drbg;
@@ -468,7 +468,7 @@ impl Sim {
         for e in ev {
             match e {
                 Event::Emit { envelope, .. } if env.is_none() => env = Some(envelope),
-                Event::Ack { tag: None, ack: a } if ack.is_none() => ack = Some(a),
+                Event::Ack { tag: None, ack: a, .. } if ack.is_none() => ack = Some(a),
                 _ => {}
             }
         }
@@ -484,8 +484,12 @@ impl Sim {
                 self.nodes[m.src].rng.fill_bytes(slot);
             }
         }
+        // what goes round is made from the ack secret and slot 0, and the envelope goes under the
+        // cover for that tag (M1b §6.7)
+        let ack = ack_tag(&ack, &tags[0]);
         tags[4] = commit_of(&ack);
-        let Ok(mut b) = Bundle::new(BundleKind::Msg, BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: (now / 60_000) as u32 + 72 * 60, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(env)) }) else { return };
+        let cover = CoverKey::device(&SecretBytes::from_array(self.ident[m.dst].tag_key), &self.ident[m.dst].device, epoch);
+        let Ok(mut b) = Bundle::new(BundleKind::Msg, BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: (now / 60_000) as u32 + 72 * 60, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(cover.cover(&tags, &env))) }) else { return };
         if let Ok(n) = postage_mint(b.bundle_id(), SIM_MIN_POSTAGE) {
             b.set_postage_nonce(n);
         }
@@ -507,14 +511,22 @@ impl Sim {
         for o in outs {
             match o {
                 Output::Frame { plaintext, .. } => frames.push(plaintext),
-                Output::ToSession { envelope, bundle_id, hops_left } => {
+                Output::ToSession { payload, tags, bundle_id, hops_left } => {
+                    // clocks differ, so the tag's day is looked for around this node's
+                    let (key, device) = (SecretBytes::from_array(self.ident[i].tag_key), self.ident[i].device);
+                    let today = now / 86_400_000;
+                    let envelope = (today.saturating_sub(31)..=today + 3)
+                        .rev()
+                        .find(|e| tag(&key, TagKind::Device(&device), *e) == tags[0])
+                        .and_then(|e| CoverKey::device(&key, &device, e).uncover(&tags, &payload))
+                        .unwrap_or([0; hp_wire::consts::ENVELOPE_LEN]);
                     let (ok, ack) = {
                         let node = &mut self.nodes[i];
                         node.tag_seq += 1;
                         let tag = node.tag_seq;
                         let ev = node.dev.deliver(tag, &envelope[..], now, &mut node.rng);
                         let ok = ev.iter().any(|e| matches!(e, Event::Recv { tag: t, result: "ok" } if *t == tag));
-                        let ack = ev.iter().find_map(|e| if let Event::Ack { tag: Some(t), ack } = e { (*t == tag).then_some(*ack) } else { None });
+                        let ack = ev.iter().find_map(|e| if let Event::Ack { tag: Some(t), ack, .. } = e { (*t == tag).then_some(ack_tag(ack, &tags[0])) } else { None });
                         (ok, ack)
                     };
                     if ok

@@ -469,7 +469,7 @@ mod tests {
                 for _ in 0..20 {
                     let now = T0 + day * DAY;
                     let m = mailbox_tags(&keys(n), now, &mut rng);
-                    let b = crate::outbound::unstamped_with(&[7; hp_wire::consts::ENVELOPE_LEN], [day as u8; 8], &m, None, now + DAY, &mut rng).unwrap();
+                    let b = crate::outbound::unstamped_with(&[7; hp_wire::consts::ENVELOPE_LEN], [day as u8; 8], &crate::outbound::any_cover(), &m, None, now + DAY, &mut rng).unwrap();
                     let t = &b.tags()[1..4];
                     assert!(t[0] != t[1] && t[1] != t[2] && t[0] != t[2], "{n} mailboxes: no two slots are equal");
                     for t in t {

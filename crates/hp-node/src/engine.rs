@@ -6481,6 +6481,26 @@ impl Live {
         Some(b.blocked.len())
     }
 
+    /// What the router hands over of a bundle that brings `env` to this device, on `now`'s day: under
+    /// the device tag or, for a chunk, the account's, with the cover for it.
+    #[cfg(test)]
+    fn covered(&self, env: &[u8; ENVELOPE_LEN], bundle_id: [u8; 16], now: u64) -> ROut {
+        let (tags, payload) = self.cover_own(env, [[1; 8], [2; 8], [3; 8], [4; 8]], now);
+        ROut::ToSession { payload: Box::new(payload), tags, bundle_id, hops_left: 8 }
+    }
+
+    #[cfg(test)]
+    fn cover_own(&self, env: &[u8; ENVELOPE_LEN], others: [[u8; 8]; 4], now: u64) -> ([[u8; 8]; 5], [u8; hp_wire::consts::BUNDLE_PAYLOAD_LEN]) {
+        let key = SecretBytes::from_array(*account::own_aks(&self.store, &self.account).unwrap().tag_key.expose_secret());
+        let (d, e) = (self.account.device.device_id, outbound::epoch_of(now));
+        let (tag0, k) = match hp_session::Under::of_type(env).kind {
+            CoverKind::Account => (hp_crypto::tag(&key, hp_crypto::TagKind::Account, e), CoverKey::account(&key, e)),
+            _ => (outbound::device_tag(&key, &d, now), CoverKey::device(&key, &d, e)),
+        };
+        let tags = [tag0, others[0], others[1], others[2], others[3]];
+        (tags, k.cover(&tags, env))
+    }
+
     /// The tags of replaced own sets that are listened on: those of the last `TAG_LISTEN_EPOCHS` days,
     /// as far as rows were kept for them (`hp_identity::covers`), the last one the day after the
     /// set's own listening ended (`AKS_OLD_LISTEN`; M1a §8.3, M4 §6.4 item 3).
@@ -7559,8 +7579,11 @@ mod binding_step_tests {
                 live.bound.clear();
             }
             assert_eq!(live.bound_share.lock().unwrap().get(&(c, ids[0])), Some(&7));
-            let mut envs = hp_session::device::fragment(0x01, &[7; 400]).unwrap();
+            let mut envs = hp_session::device::fragment(hp_wire::session::ETYPE_SETUP, &[7; 400]).unwrap();
             let frags = envs.len();
+            // where the rows go, with a cover for it
+            let route = crate::outbound::any_cover();
+            live.store.transaction_with(|tx, seal| account::put_route_in(tx, seal, &mut TestRng::seeded(7), &c, &[6; 8], &route, u64::MAX >> 1)).unwrap();
             let ratchet = RatchetEnvelope { hint: [3; 8], c_h: [4; RATCHET_HEADER_LEN + 16], c_b: Box::new([5; RATCHET_BODY_LEN + 16]) };
             envs.push(Envelope::Ratchet(ratchet).encode().unwrap());
             for e in envs {
@@ -7573,7 +7596,8 @@ mod binding_step_tests {
             while stamped + direct < frags + 1 {
                 let Some(EngineInput::Built(v)) = rt.block_on(mer.recv()) else { continue };
                 for (_, b, links) in v {
-                    let Payload::Sealed(env) = b.payload() else { panic!("a sealed payload") };
+                    let Payload::Sealed(p) = b.payload() else { panic!("a sealed payload") };
+                    let env = route.uncover(b.tags(), p).expect("the cover of its tag");
                     if matches!(Envelope::decode(&env[..]), Ok(Envelope::Fragment(_))) {
                         assert_eq!(links, Vec::<u64>::new(), "a fragment goes as any own bundle (bound meanwhile: {meanwhile})");
                         assert!(hp_crypto::postage_bits(b.bundle_id(), b.postage_nonce()) >= u32::from(POSTAGE_BITS_MSG), "with its postage");
@@ -8155,7 +8179,7 @@ mod upkeep_tests {
         set_held_prekeys(&store, &mut dev);
         let opts = InviteOptions { expiry_min: ((T0 + DAY) / 60_000) as u32, ..Default::default() };
         let (inv, _) = account::create_invite(&mut store, &acc, InviteKind::Reusable, opts, T0, &mut rng).unwrap();
-        let (tag, _, lan) = account::invite_tags(&store, inv).unwrap();
+        let (tag, lan) = account::invite_tags(&store, inv).unwrap();
         // a joiner accepted through the link, still provisional (it outlives the drain)
         store
             .conn()
@@ -8454,7 +8478,7 @@ mod own_delivery_tests {
             let c = ContentObject { ctype: ctype::TEXT, sent_ms: T0, parents: vec![], payload: format!("message {k}").into_bytes() };
             out_rows(&B, &A, &a1.send_content(&B, &c, now, &mut rng).unwrap())
         };
-        let is_setup = |r: &hp_session::store::OutRow| r.envelope[1] == 3;
+        let is_setup = |r: &hp_session::store::OutRow| r.envelope[0] == hp_wire::session::ETYPE_SETUP;
         // the copies of an unanswered session's setup (rule 4) have no ack secret, a new one's has
         let (k, (rows, mid)) = (0..2_100).map(|k| (k, say(&mut a1, k, T0))).find(|(_, (rows, _))| rows.iter().any(|r| is_setup(r) && r.ack_secret.is_some())).expect("a new session");
         assert!(k > 1_900, "{k}");
@@ -9275,7 +9299,7 @@ mod repair_tests {
 mod linkonly_tests {
     use super::own_fixture::{device_of, linked, Own, B, T0};
     use super::{known_devices, BTreeSet, Config, Engine, EngineInput, Envelope, Live, OwnRef, Platform, RIn};
-    use crate::outbound::{build, device_tag, unstamped};
+    use crate::outbound::{any_cover, build, device_tag, unstamped};
     use crate::power::{Clock, SimulatedPower};
     use crate::repair::Repair;
     use hp_crypto::test_rng::TestRng;
@@ -9464,10 +9488,10 @@ mod linkonly_tests {
         let old_tag = device_tag(&SecretBytes::from_array(*old.expose_secret()), &nd, now);
         let live = eng.live.as_mut().unwrap();
         assert_eq!(live.address(&own, Some(nd), now), Some(old_tag));
-        let mut built: Vec<hp_wire::Bundle> = rows.iter().map(|(_, env, _)| unstamped(env.as_slice().try_into().unwrap(), old_tag, None, now + 7 * DAY, &mut rng).unwrap()).collect();
+        let mut built: Vec<hp_wire::Bundle> = rows.iter().map(|(_, env, _)| unstamped(env.as_slice().try_into().unwrap(), old_tag, &any_cover(), None, now + 7 * DAY, &mut rng).unwrap()).collect();
         if stop {
             // with its postage, as a carried one: a start feeds only such a bundle to the router
-            built[0] = build(rows[0].1.as_slice().try_into().unwrap(), old_tag, None, now + 7 * DAY, POSTAGE_BITS_MSG, 2, &mut rng).unwrap();
+            built[0] = build(rows[0].1.as_slice().try_into().unwrap(), old_tag, &any_cover(), None, now + 7 * DAY, POSTAGE_BITS_MSG, 2, &mut rng).unwrap();
         }
         for ((row, _, _), b) in rows.iter().zip(&built).take(last) {
             live.store.conn().execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE out_id = ?3", super::params![b.encode().to_vec(), &b.bundle_id()[..], row]).unwrap();
@@ -11049,7 +11073,7 @@ mod forget_hold_tests {
                         .into_iter()
                         .map(|(row, env, tag)| {
                             let tag = tag.and_then(|t| t.try_into().ok()).unwrap_or([1; 8]);
-                            (row, crate::outbound::unstamped(&env.try_into().unwrap(), tag, None, at + 86_400_000, &mut rng).unwrap(), Vec::new())
+                            (row, crate::outbound::unstamped(&env.try_into().unwrap(), tag, &crate::outbound::any_cover(), None, at + 86_400_000, &mut rng).unwrap(), Vec::new())
                         })
                         .collect();
                     let k = built.len();
@@ -11576,9 +11600,8 @@ mod publish_crash_tests {
             let revoked = |e: &Engine| account::load_manifest(&e.live.as_ref().unwrap().store, &own).unwrap().unwrap().0.revoked.contains(&r_id);
             // a bundle with postage for N, as another node brings it
             let brings = |e: &mut Engine, env: [u8; ENVELOPE_LEN], k: u8, now: u64| {
-                let tag0 = crate::outbound::device_tag(&SecretBytes::from_array(*n_tag_key.expose_secret()), &n_id, now);
-                let tags = [tag0, [k; 8], [k ^ 0x55; 8], [k ^ 0xAA; 8], [k ^ 0x33; 8]];
-                let mut b = Bundle::new(BundleKind::Msg, BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: ((now + 86_400_000) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(env)) }).unwrap();
+                let (tags, payload) = e.live.as_ref().unwrap().cover_own(&env, [[k; 8], [k ^ 0x55; 8], [k ^ 0xAA; 8], [k ^ 0x33; 8]], now);
+                let mut b = Bundle::new(BundleKind::Msg, BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: ((now + 86_400_000) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(payload)) }).unwrap();
                 b.set_postage_nonce(hp_crypto::postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
                 let mut rng = TestRng::seeded(k.into());
                 let live = e.live.as_mut().unwrap();
@@ -11592,7 +11615,8 @@ mod publish_crash_tests {
                 for (i, env) in envs.iter().enumerate() {
                     let mut bundle_id = [at; 16];
                     bundle_id[..8].copy_from_slice(&(i as u64).to_be_bytes());
-                    live.handle_router(vec![ROut::ToSession { envelope: Box::new(*env), bundle_id, hops_left: 8 }], now, &mut TestRng::seeded(9));
+                    let out = live.covered(env, bundle_id, now);
+                    live.handle_router(vec![out], now, &mut TestRng::seeded(9));
                 }
             };
             let mut now = now + 1_000;
@@ -11623,7 +11647,7 @@ mod publish_crash_tests {
                 eng.commit_and_release();
                 assert!(eng.crashed && !revoked(&eng), "control: right after the pointer's commit");
                 (eng, rt) = stop(eng, rt, &mut now, None);
-                assert_eq!(eng.live.as_ref().unwrap().dev.held_chunks(), (0, chunks.iter().filter(|c| c[2..18] == chunks[0][2..18]).count() - 1, 1));
+                assert_eq!(eng.live.as_ref().unwrap().dev.held_chunks(), (0, chunks.iter().filter(|c| c[1..17] == chunks[0][1..17]).count() - 1, 1));
                 eng.live.as_mut().unwrap().dirty = true;
             }
             for _ in 0..4 {
@@ -12261,7 +12285,6 @@ mod duty_tests {
         live.dev.known.push(known(&device(blocked, 2)));
         live.dev.block(blocked);
         let me = known(&live.dev);
-        let tag0 = outbound::device_tag(&SecretBytes::from_array(*account::own_aks(&live.store, &live.account).unwrap().tag_key.expose_secret()), &me.device_id, T0);
         let mut rng = TestRng::seeded(172);
         let mut seed = 0;
         // what the router has of each bundle of the setup afterwards, and what the session said
@@ -12273,8 +12296,8 @@ mod duty_tests {
             let mut left = Vec::new();
             for e in a.setup(to, None, T0, &mut rng).unwrap() {
                 let SEv::Emit { envelope, .. } = e else { continue };
-                let tags = [tag0, [1; 8], [2; 8], [3; 8], [seed; 8]];
-                let mut b = Bundle::new(BundleKind::Msg, BundleFields { priority: 2, hops_left: 32, copies: 4, expiry: ((T0 + 86_400_000) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(envelope)) }).unwrap();
+                let (tags, payload) = m.e.live.as_ref().unwrap().cover_own(&envelope, [[1; 8], [2; 8], [3; 8], [seed; 8]], T0);
+                let mut b = Bundle::new(BundleKind::Msg, BundleFields { priority: 2, hops_left: 32, copies: 4, expiry: ((T0 + 86_400_000) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(payload)) }).unwrap();
                 b.set_postage_nonce(hp_crypto::postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
                 let id = *b.bundle_id();
                 let live = m.e.live.as_mut().unwrap();
@@ -13460,9 +13483,11 @@ mod revoke_step_tests {
         }
         let built = rows(&eng);
         assert_eq!(built.iter().map(|r| (r.0, &r.1)).collect::<Vec<_>>(), after.iter().map(|r| (r.0, &r.1)).collect::<Vec<_>>());
-        for (r, env, _, _, bundle) in built {
+        for (r, env, acc, dev, bundle) in built {
             let b = hp_wire::Bundle::decode(&bundle.unwrap()).unwrap();
-            assert!(matches!(b.payload(), hp_wire::Payload::Sealed(p) if p[..] == env[..]), "row {r}");
+            let live = eng.live.as_ref().unwrap();
+            let key = live.cover_for(&b.tags()[0], 0, acc.as_deref().and_then(|a| a.try_into().ok()), dev.as_deref().and_then(|d| d.try_into().ok()), now).unwrap();
+            assert!(matches!(b.payload(), hp_wire::Payload::Sealed(p) if key.uncover(b.tags(), p).unwrap()[..] == env[..]), "row {r}");
             assert!(eng.live.as_ref().unwrap().router.holds(b.bundle_id()), "row {r} is with the router");
         }
         let live = eng.live.as_ref().unwrap();
@@ -14614,7 +14639,7 @@ mod forward_tests {
             let env = <[u8; ENVELOPE_LEN]>::try_from(env.as_slice()).unwrap();
             let life = BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64;
             let expiry = hp_route::drawn_expiry_ms(t + life, life, &mut o.rng);
-            let b = outbound::unstamped_with(&env, [0x7A; 8], &[[0x7B; 8]], None, expiry, &mut o.rng).unwrap();
+            let b = outbound::unstamped_with(&env, [0x7A; 8], &outbound::any_cover(), &[[0x7B; 8]], None, expiry, &mut o.rng).unwrap();
             o.store_e.conn().execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE message_id = ?3", params![b.encode().to_vec(), &b.bundle_id()[..], &id[..]]).unwrap();
             sent.push((id, *b.bundle_id(), expiry));
         }
@@ -15493,7 +15518,8 @@ mod no_session_tests {
                 st.query_map([&nd[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|x| x.unwrap()).collect()
             };
             for (row, env) in rows {
-                let f = BundleFields { priority: 1, hops_left: 8, copies: 8, expiry: 30_000_000, postage_nonce: [0; 8], tags: [other.unwrap_or(today), [1; 8], [2; 8], [3; 8], [4; 8]], payload: Payload::Sealed(Box::new(env.try_into().unwrap())) };
+                let tags = [other.unwrap_or(today), [1; 8], [2; 8], [3; 8], [4; 8]];
+                let f = BundleFields { priority: 1, hops_left: 8, copies: 8, expiry: 30_000_000, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(crate::outbound::any_cover().cover(&tags, &env.try_into().unwrap()))) };
                 let b = Bundle::new(BundleKind::Msg, f).unwrap();
                 live.store.conn().execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE out_id = ?3", params![b.encode().to_vec(), &b.bundle_id()[..], row]).unwrap();
             }
@@ -15572,7 +15598,6 @@ mod no_session_tests {
     /// through, and what a contact's device brought stays.
     #[test]
     fn a_flood_of_fragments_over_one_link_keeps_no_setup_out() {
-        use hp_wire::session::{Envelope, Fragment};
         let mut w = W::new("frag-shares", 157);
         let ke = w.dev_b.known[0].clone();
         let t = w.t;
@@ -15584,11 +15609,12 @@ mod no_session_tests {
             let W { eng, rng, .. } = &mut *w;
             let live = eng.live.as_mut().unwrap();
             live.recv_link.insert(bundle_id, link);
-            live.handle_router(vec![super::ROut::ToSession { envelope: Box::new(envelope), bundle_id, hops_left: 8 }], t, rng);
+            let out = live.covered(&envelope, bundle_id, t);
+            live.handle_router(vec![out], t, rng);
         };
         let made_up = |n: u64| {
-            let f = Fragment { obj: 1, object_id: n.to_be_bytes(), index: 0, count: 2, total_len: 500, data: Box::new([1; hp_wire::consts::FRAGMENT_DATA_LEN]) };
-            Envelope::Fragment(f).encode().unwrap()
+            let object = [&n.to_be_bytes()[..], &[1; 492]].concat();
+            hp_session::device::fragment(hp_wire::session::ETYPE_SETUP, &object).unwrap()[0]
         };
         w.live().bound.insert(9, (B, BD));
         for e in &s[..3] {
@@ -16349,7 +16375,7 @@ mod own_copy_tests {
         }
 
         /// N writes; it is in N's store as N's engine leaves it. Its id and envelopes for E.
-        fn n_writes(&mut self, ct: u8, payload: Vec<u8>) -> ([u8; 8], Vec<[u8; ENVELOPE_LEN]>) {
+        fn n_writes(&mut self, ct: u8, payload: Vec<u8>) -> ([u8; 8], Vec<[u8; hp_wire::consts::ENVELOPE_LEN]>) {
             let t = self.t + 1_000;
             self.at(t);
             let parents = self.dev_n.graphs.get(&B).map(|g| g.parents_for_new()).unwrap_or_default();
@@ -16366,7 +16392,7 @@ mod own_copy_tests {
         }
 
         /// E's engine takes them, as from the router, and commits.
-        fn e_gets(&mut self, envs: &[[u8; ENVELOPE_LEN]]) {
+        fn e_gets(&mut self, envs: &[[u8; hp_wire::consts::ENVELOPE_LEN]]) {
             let t = self.t;
             let live = self.eng.live.as_mut().unwrap();
             for e in envs {
@@ -16467,7 +16493,7 @@ mod own_copy_tests {
         };
         assert_eq!((pos.first(), pos.last()), (Some(&text.to_vec()), Some(&timed.to_vec())));
         // and also when they come the other way round
-        let three: Vec<([u8; 8], Vec<[u8; ENVELOPE_LEN]>)> = (0..3).map(|k| w.n_writes(ctype::TEXT, vec![b'a' + k])).collect();
+        let three: Vec<([u8; 8], Vec<[u8; hp_wire::consts::ENVELOPE_LEN]>)> = (0..3).map(|k| w.n_writes(ctype::TEXT, vec![b'a' + k])).collect();
         for (_, e) in three.iter().rev() {
             w.e_gets(e);
         }
@@ -16489,7 +16515,7 @@ mod own_copy_tests {
         let c = ContentObject { ctype: ctype::READ, sent_ms: at, parents: vec![], payload: [&[1u8][..], &BMSG].concat() };
         let ed = w.eng.live.as_ref().unwrap().dev.device_id;
         let evs = w.dev_n.send_own_read(&B, &c, &ed, at, &mut w.rng).unwrap();
-        let envs: Vec<[u8; ENVELOPE_LEN]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect();
+        let envs: Vec<[u8; hp_wire::consts::ENVELOPE_LEN]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect();
         w.at(at + 5_000);
         w.events();
         w.e_gets(&envs);
@@ -16501,7 +16527,7 @@ mod own_copy_tests {
         let once = state(&w);
         assert_eq!(once, (Some(at as i64), Some(at as i64 + 3_600_000), 0));
         let evs = w.dev_n.send_own_read(&B, &c, &ed, at + 6_000, &mut w.rng).unwrap();
-        let envs: Vec<[u8; ENVELOPE_LEN]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect();
+        let envs: Vec<[u8; hp_wire::consts::ENVELOPE_LEN]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect();
         w.at(at + 7_000);
         w.e_gets(&envs);
         assert_eq!(state(&w), once);
@@ -16531,7 +16557,7 @@ mod own_copy_tests {
         let at = w.t + 1_000;
         let c = ContentObject { ctype: ctype::READ, sent_ms: at, parents: vec![], payload: [&[1u8][..], &BMSG].concat() };
         let evs = w.dev_n.send_own_read(&B, &c, &ed, at, &mut w.rng).unwrap();
-        let envs: Vec<[u8; ENVELOPE_LEN]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect();
+        let envs: Vec<[u8; hp_wire::consts::ENVELOPE_LEN]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect();
         w.at(at + 5_000);
         let read = |w: &W| -> Option<i64> { w.eng.live.as_ref().unwrap().store.conn().query_row("SELECT read_ms FROM message WHERE message_id = ?1", [&BMSG[..]], |r| r.get(0)).unwrap() };
         w.eng.live.as_ref().unwrap().store.conn().execute_batch("CREATE TEMP TRIGGER injected BEFORE UPDATE OF read_ms ON main.message BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
@@ -16679,7 +16705,7 @@ mod own_copy_tests {
         let c = ContentObject { ctype: ctype::READ, sent_ms: w.t, parents: vec![], payload: [&[1u8][..], &BMSG].concat() };
         let ed = w.eng.live.as_ref().unwrap().dev.device_id;
         let evs = w.dev_n.send_own_read(&B, &c, &ed, w.t, &mut w.rng).unwrap();
-        let envs: Vec<[u8; ENVELOPE_LEN]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect();
+        let envs: Vec<[u8; hp_wire::consts::ENVELOPE_LEN]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect();
         w.e_gets(&envs);
         let read: Option<i64> = w.eng.live.as_ref().unwrap().store.conn().query_row("SELECT read_ms FROM message WHERE message_id = ?1", [&BMSG[..]], |r| r.get(0)).unwrap();
         assert_eq!(read, None);
@@ -16816,7 +16842,7 @@ mod given_tests {
                     .transaction(|tx, _| {
                         Ok(tx.execute(
                             "INSERT INTO outbox (envelope, to_account, created_ms, bundle, bundle_id, expiry_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                            params![vec![k; ENVELOPE_LEN], &B[..], T0 as i64, b.encode().to_vec(), &b.bundle_id()[..], i64::from(b.expiry()) * 60_000],
+                            params![vec![k; hp_wire::consts::ENVELOPE_LEN], &B[..], T0 as i64, b.encode().to_vec(), &b.bundle_id()[..], i64::from(b.expiry()) * 60_000],
                         )?)
                     })
                     .unwrap();
@@ -17084,7 +17110,7 @@ mod given_tests {
             .transaction(|tx, _| {
                 Ok(tx.execute(
                     "INSERT INTO outbox (envelope, to_account, created_ms, bundle, bundle_id, expiry_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![&[1u8; ENVELOPE_LEN][..], &B[..], T0 as i64, b.encode().to_vec(), &id[..], i64::from(b.expiry()) * 60_000],
+                    params![&[1u8; hp_wire::consts::ENVELOPE_LEN][..], &B[..], T0 as i64, b.encode().to_vec(), &id[..], i64::from(b.expiry()) * 60_000],
                 )?)
             })
             .unwrap();
@@ -17335,7 +17361,7 @@ mod identity_receipt_tests {
             let mut out = Vec::new();
             for r in rows {
                 let env: Vec<u8> = self.live().store.conn().query_row("SELECT envelope FROM outbox WHERE out_id = ?1", [r], |r| r.get(0)).unwrap();
-                out.push((r, crate::outbound::unstamped(&env.try_into().unwrap(), [9; 8], None, T + DAY, &mut self.rng).unwrap(), vec![]));
+                out.push((r, crate::outbound::unstamped(&env.try_into().unwrap(), [9; 8], &crate::outbound::any_cover(), None, T + DAY, &mut self.rng).unwrap(), vec![]));
             }
             self.no_worker();
             self.eng.input(super::EngineInput::Built(out));

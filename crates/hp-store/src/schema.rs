@@ -441,11 +441,12 @@ mod tests {
         }
     }
 
-    /// Migration 8 rebuilds the outbox so that no row number is given twice: every column, check
-    /// and index of the table that migrations 1 to 7 made is still there, its rows are the same,
-    /// and a deleted highest row's number doesn't come back.
+    /// Migration 8 rebuilds the outbox for envelopes of 400 B and so that no row number is given twice:
+    /// every column, check and index of the table that migrations 1 to 7 made is still there, its rows
+    /// are gone (nobody reads their layout any more, M1b §6), and a deleted highest row's number
+    /// doesn't come back.
     #[test]
-    fn migration_8_keeps_the_outbox_and_gives_no_row_number_twice() {
+    fn migration_8_rebuilds_the_outbox_and_gives_no_row_number_twice() {
         type Col = (String, String, bool, Option<String>, i64);
         let cols = |c: &Connection| -> Vec<Col> {
             let mut st = c.prepare("SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info('outbox') ORDER BY cid").unwrap();
@@ -465,7 +466,7 @@ mod tests {
             let n = names.len();
             st.query_map([], |r| (0..n).map(|i| r.get(i)).collect()).unwrap().map(|r| r.unwrap()).collect()
         };
-        let insert = |c: &Connection| c.execute("INSERT INTO outbox (envelope, created_ms) VALUES (zeroblob(408), 5)", []).map(|_| c.last_insert_rowid());
+        let insert = |c: &Connection, len: i64| c.execute("INSERT INTO outbox (envelope, created_ms) VALUES (zeroblob(?1), 5)", [len]).map(|_| c.last_insert_rowid());
 
         let mut c = Connection::open_in_memory().unwrap();
         run(&mut c, &MAIN[..7]).unwrap();
@@ -478,28 +479,27 @@ mod tests {
             [],
         )
         .unwrap();
-        assert_eq!(insert(&c).unwrap(), 4);
+        assert_eq!(insert(&c, 408).unwrap(), 4);
         c.execute("INSERT INTO outbox (out_id, envelope, created_ms) VALUES (9, zeroblob(408), 5)", []).unwrap();
         // the old table gives a deleted highest row's number again
-        assert_eq!(insert(&c).unwrap(), 10);
+        assert_eq!(insert(&c, 408).unwrap(), 10);
         c.execute("DELETE FROM outbox WHERE out_id = 10", []).unwrap();
-        assert_eq!(insert(&c).unwrap(), 10);
+        assert_eq!(insert(&c, 408).unwrap(), 10);
         let names: Vec<String> = old_cols.iter().map(|x| x.0.clone()).collect();
-        let before = rows(&c, &names);
+        assert_eq!(rows(&c, &names).len(), 4, "control");
 
         assert_eq!(migrate(&mut c, Db::Main).unwrap(), MAIN_SCHEMA_VERSION);
         let new_cols = cols(&c);
         assert!(old_cols.iter().all(|x| new_cols.contains(x)), "{old_cols:?} {new_cols:?}");
         assert!(indexes(&c).iter().filter(|x| old_indexes.contains(x)).count() == old_indexes.len());
         assert!(checks(&c) >= old_checks);
-        assert_eq!(rows(&c, &names), before);
-        assert!(c.execute("INSERT INTO outbox (envelope, created_ms) VALUES (zeroblob(407), 5)", []).is_err());
-        assert!(c.execute("INSERT INTO outbox (envelope, created_ms, bundle) VALUES (zeroblob(408), 5, zeroblob(479))", []).is_err());
+        assert!(rows(&c, &names).is_empty());
+        assert!(c.execute("INSERT INTO outbox (envelope, created_ms) VALUES (zeroblob(408), 5)", []).is_err());
+        assert!(c.execute("INSERT INTO outbox (envelope, created_ms, bundle) VALUES (zeroblob(400), 5, zeroblob(479))", []).is_err());
 
-        c.execute("DELETE FROM outbox WHERE out_id >= 9", []).unwrap();
-        assert_eq!(insert(&c).unwrap(), 11);
-        c.execute("DELETE FROM outbox", []).unwrap();
-        assert_eq!(insert(&c).unwrap(), 12, "also when none is left");
+        assert_eq!((insert(&c, 400).unwrap(), insert(&c, 400).unwrap()), (1, 2));
+        c.execute("DELETE FROM outbox WHERE out_id = 2", []).unwrap();
+        assert_eq!(insert(&c, 400).unwrap(), 3);
     }
 
     /// Relay migration 2 (M5a): an item stored at 1 is kept, with no tag; buckets gain `ver`.

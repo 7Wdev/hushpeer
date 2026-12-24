@@ -70,6 +70,12 @@ pub fn unstamped_with(envelope: &[u8; ENVELOPE_LEN], tag0: [u8; 8], cover: &Cove
     .ok()
 }
 
+/// A key for bundles whose cover plays no part in a test.
+#[cfg(test)]
+pub fn any_cover() -> CoverKey {
+    CoverKey::undated(hp_crypto::CoverKind::Reply, &SecretBytes::from_array([0x2C; 32]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

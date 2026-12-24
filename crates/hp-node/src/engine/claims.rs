@@ -17,7 +17,7 @@ use hp_wire::session::SetupMode;
 use hp_wire::RequestBody;
 
 const T0: u64 = 1_800_000_000_000;
-const REPLY: [u8; 8] = [0x77; 8];
+const REPLY: [u8; 32] = [0x77; 32];
 /// The link that brings the requests: E holds its binding values.
 const LINK: u64 = 7;
 
@@ -247,11 +247,11 @@ impl Asks {
         let body = RequestBody {
             requester_id: self.name,
             name: b"Cee".to_vec(),
-            reply_tag: if reusable { REPLY } else { [0; 8] },
+            reply_key: REPLY,
             access_mac: None,
             tokens: if reusable { hp_identity::lanes::make_tokens(&[], &self.name, &link.account_id, &mut rng) } else { vec![] },
         };
-        let body: [u8; 912] = body.encode(link.kind).unwrap().try_into().unwrap();
+        let body: [u8; hp_wire::consts::REQUEST_BODY_LEN] = body.encode(link.kind).unwrap().try_into().unwrap();
         let spk = XwhPublicKey::from_bytes(&ob.bundle.prekey_pub).unwrap();
         let dik_b = XWingPublicKey::from_bytes(&ob.bundle.dik_pub).unwrap();
         let to = SetupTo { mode: SetupMode::Invite, peer_account: link.account_id, peer_device: ob.bundle.device_id, spk_id: ob.bundle.prekey_id, spk: &spk, dik_b: &dik_b, psk: Some(&sec.psk), body: Some(&body), number: 1, known: 0 };
