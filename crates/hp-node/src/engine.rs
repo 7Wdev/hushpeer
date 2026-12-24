@@ -3,7 +3,7 @@
 //! transaction. I/O (links, timers, minting) runs on the tokio runtime and talks to it through one
 //! channel.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -428,6 +428,15 @@ struct Live {
     /// (the mark publishes again from the stored sessions).
     manifest_rows: Vec<OutRow>,
     aks_after_revoke: bool,
+    /// M5a §2.5 step 6 (the session rule): the contacts the start check has still to look at, a
+    /// batch per tick (`start_setups`).
+    setup_check: VecDeque<[u8; 32]>,
+    /// The session rule's setups (orch, 7972740741): their outbox rows, apart from `out` until a
+    /// commit has written them. A failed commit keeps them, since its sessions stay in memory and
+    /// a later commit would store them with no setup ever sent, and a stored session is what tells
+    /// the next start that there is nothing to do. Rows for a device forgotten meanwhile go. A stop
+    /// drops them with their sessions, neither stored, and the next start sets up again.
+    setup_rows: Vec<OutRow>,
     /// R1: the revoked device, answered with `DeviceRevoked` by the commit that queues the
     /// manifest; the command (until told that a failed commit left the revocation pending).
     revoke_answer: Option<(Option<CommandId>, [u8; 16])>,
@@ -1088,7 +1097,7 @@ impl Engine {
         let spk_id: u32 = store.conn().query_row("SELECT spk_id FROM own_spk ORDER BY spk_id DESC LIMIT 1", [], |r| r.get(0)).map_err(|e| format!("spk: {e}"))?;
         let spk = account::own_spk_secret(&store, spk_id).map_err(|e| format!("spk: {e:?}"))?.ok_or("no spk")?;
         // M1a §6.9: a manifest may have been accepted right before a stop, its claims not settled yet
-        let settled_claims = account::settle_claims(&mut store, None).map_err(|e| format!("claims: {e:?}"))?.proven.iter().map(|p| (p.to, true)).collect();
+        let settled_claims = account::settle_claims(&mut store, None, self.now()).map_err(|e| format!("claims: {e:?}"))?.proven.iter().map(|p| (p.to, true)).collect();
         let mut dev = match sstore::load(&store, XWingSecretKey::from_seed(SecretBytes::from_array(*keys.dik.expose_seed())), spk_id, spk).map_err(|e| format!("device: {e:?}"))? {
             Some(d) => d,
             None => {
@@ -1145,6 +1154,10 @@ impl Engine {
         let link_previews = setting_bool(&store, "link_previews", true);
         let relay_hint = load_relay_hint(&store);
         let repair = crate::repair::Repair::new(&store, now);
+        // M5a §2.5 step 6 (the session rule): after a stop, every contact device this device can
+        // set up with and has no session with (an op applied before the stop left no mark); looked
+        // at from the first tick on, when the app is usable, a batch at a time (orch, 7969007365)
+        let setup_check = setup_contacts(&store);
         // M1a §6.9: which sessions are unproven, before anything is delivered
         let claims = account::unproven(&store).map_err(|e| format!("claims: {e:?}"))?;
         let open_claims: BTreeMap<[u8; 32], [u8; 32]> = claims.into_iter().map(|c| (c.contact, c.account)).collect();
@@ -1177,6 +1190,8 @@ impl Engine {
             aks_held: false,
             manifest_rows: Vec::new(),
             aks_after_revoke: false,
+            setup_check,
+            setup_rows: Vec::new(),
             revoke_answer: None,
             resending: BTreeSet::new(),
             pending_requests: BTreeMap::new(),
@@ -1954,6 +1969,10 @@ impl Engine {
                     });
                 }
             }
+            // M5a §2.5 step 6: setups kept by a failed commit are written again, unchanged
+            live.dirty |= !live.setup_rows.is_empty();
+            // and the start check's next batch, after the first tick's own sends
+            live.start_setups(now, &mut *self.plat.rng);
             new_epoch = outbound::epoch_of(now) != live.extra_epoch;
         }
         if contacts_dropped {
@@ -2250,7 +2269,7 @@ impl Engine {
             }
             Command::AnswerRequest { id: rid, accept } => {
                 if !accept {
-                    let _ = account::decline_request(&mut live.store, &rid.0);
+                    let _ = account::decline_request(&mut live.store, &rid.0, now);
                     return;
                 }
                 let reply = account::request_reply_tag(&live.store, &rid.0);
@@ -2486,21 +2505,34 @@ impl Engine {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "timer");
                 }
                 live.send_obj(&peer, ctype::DISAPPEARING, seconds.to_be_bytes().to_vec(), now, rng);
+                // M5a §4.1: the timer and its op for the other own devices, in one transaction
+                if let Err(e) = hp_identity::syncstore::set_disappearing_with_op(&mut live.store, &conv.0, &peer, seconds, now) {
+                    err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}"));
+                }
             }
+            // M5a §4.1: the setting and its op for the other own devices, in one transaction; the
+            // account's name is the account row's (opkinds), and the `display_name` row is kept
             Command::SetSetting(s) => {
-                let (k, v) = match s {
+                use hp_wire::devrecord::{Setting as W, UserText};
+                let w = match s {
                     api::Setting::ReadReceipts(b) => {
                         live.read_receipts = b;
-                        ("read_receipts", vec![u8::from(b)])
+                        W::ReadReceipts(b)
                     }
                     api::Setting::LinkPreviews(b) => {
                         live.link_previews = b;
-                        ("link_previews", vec![u8::from(b)])
+                        W::LinkPreviews(b)
                     }
-                    api::Setting::DisappearDefault(s) => ("disappear_default", s.to_be_bytes().to_vec()),
-                    api::Setting::DisplayName(n) => ("display_name", n.into_bytes()),
+                    api::Setting::DisappearDefault(s) => W::DisappearDefault(s),
+                    api::Setting::DisplayName(n) => {
+                        let _ = live.store.transaction(|tx, _| Ok(tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('display_name', ?1)", [n.as_bytes()])?));
+                        W::DisplayName(UserText(n.into_bytes()))
+                    }
                 };
-                let _ = live.store.transaction(|tx, _| Ok(tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![k, v])?));
+                match hp_identity::syncstore::set_setting_with_op(&mut live.store, w, now) {
+                    Ok(()) => live.reload_settings(),
+                    Err(e) => err(&self.ev, Some(id), ErrorKind::Invalid, &format!("{e:?}")),
+                }
             }
             Command::ListConversations => {
                 let _ = self.ev.send(Event::Conversations(live.conversations()));
@@ -2621,11 +2653,17 @@ impl Engine {
             rows.clear();
             sent_manifest = None;
         }
-        rows.retain(|r| match (&r.to_account, &r.to_device) {
-            (Some(a), Some(d)) => live.dev.active_session(a, d).is_some(),
+        let to_session = |dev: &Device, r: &OutRow| match (&r.to_account, &r.to_device) {
+            (Some(a), Some(d)) => dev.active_session(a, d).is_some(),
             _ => true,
-        });
+        };
+        rows.retain(|r| to_session(&live.dev, r));
         out.append(&mut rows);
+        let manifest_end = out.len();
+        // and the session rule's setups (M5a §2.5 step 6)
+        let mut setup_rows = std::mem::take(&mut live.setup_rows);
+        setup_rows.retain(|r| to_session(&live.dev, r));
+        out.append(&mut setup_rows);
         // these come first in `out`: a commit that fails keeps them, each kind for its own reason
         let kept_rows = out.len();
         out.append(&mut live.out);
@@ -2785,6 +2823,10 @@ impl Engine {
             // R1 (Stand-in, orch): the manifest's rows wait for the retry, sealed once
             let keep_manifest = live.aks_held && manifest_unpublished(&live.store, &own, sent_manifest);
             out.truncate(kept_rows);
+            let setups = out.split_off(manifest_end.min(out.len()));
+            if setups.first().is_some_and(|r| !in_outbox(&live.store, &r.envelope)) {
+                live.setup_rows = setups;
+            }
             let manifest_rows = out.split_off(link_rows.min(out.len()));
             if keep_setups {
                 // the next commit (the next tick's, at the latest) writes the set-ups with their
@@ -3391,11 +3433,9 @@ fn open_link(store: &Store, sealed: &[u8]) -> Option<Invite> {
 /// M5a §3.2: the devices a newer manifest of `account` dropped (a contact's or the own one) leave
 /// the session layer as `accept_manifest` deletes their rows: sessions, hints, held setups,
 /// pending pointers and `known`.
-fn forget_removed(dev: &mut Device, account: &[u8; 32], decision: &ManifestDecision) {
-    if let ManifestDecision::Store { removed } = decision {
-        for d in removed {
-            dev.forget_device(account, d);
-        }
+fn forget_removed(dev: &mut Device, account: &[u8; 32], removed: &[[u8; 16]]) {
+    for d in removed {
+        dev.forget_device(account, d);
     }
 }
 
@@ -3860,6 +3900,81 @@ fn known_devices(store: &Store, own: &[u8; 32], dev: &Device) -> Vec<Known> {
         }
     }
     known
+}
+
+/// M5a §2.5 step 6, the session rule (orch 7931981588, confirmed 7949035427 and 7951587530):
+/// sets up a session with every device of the contacts `accounts` that this device can set up with
+/// and has no session with: a device listed in the contact's stored manifest, with a stored prekey
+/// record (verified when stored) that has not run out ([`record_run_out`]). Never for a
+/// provisional or blocked contact, a removed one (no row), or an own device. Run when an own
+/// device's op gave this device a contact or a contact's record (`repair_step`), when a contact's
+/// manifest let in a prekey record that waited for it (`IdentityEvent::PrekeysAcceptedLate`), and
+/// after each start over every contact ([`setup_contacts`]; no mark is kept: a session is the
+/// mark). A setup that reaches the contact before the manifest listing this device is held there (the L1
+/// hold). Returns each contact's setup events, for the outbox; a fragment's ack secret is passed as
+/// the `Ack` that follows its envelope, so its outbox row is acknowledged as any setup's.
+fn contact_setups(store: &Store, own: &[u8; 32], dev: &mut Device, accounts: &[[u8; 32]], now: u64, rng: &mut dyn CryptoRng) -> Vec<([u8; 32], Vec<SEv>)> {
+    let mut out = Vec::new();
+    for &acc in accounts {
+        let set_up: bool = store
+            .conn()
+            .query_row("SELECT EXISTS (SELECT 1 FROM contact WHERE account_id = ?1 AND provisional = 0) AND NOT EXISTS (SELECT 1 FROM blocklist WHERE account_id = ?1)", [&acc[..]], |r| r.get(0))
+            .unwrap_or(false);
+        if acc == *own || !set_up {
+            continue;
+        }
+        let mut evs = Vec::new();
+        // `known_from_manifest` gives a device with no record spk_id 0, which no setup accepts
+        for k in known_from_manifest(store, &acc).into_iter().filter(|k| k.spk_id != 0) {
+            if dev.sessions.iter().any(|s| s.peer_account == acc && s.peer_device == k.device_id && s.status != hp_session::session::Status::Retired) {
+                continue;
+            }
+            if record_run_out(store, &acc, &k.device_id, now) {
+                trace(format_args!("contact setup: the device's prekey record ran out"));
+                continue;
+            }
+            match dev.setup(&k, None, now, rng) {
+                Ok(e) => evs.extend(e.into_iter().filter_map(|e| match e {
+                    SEv::FragmentAck { ack, .. } => Some(SEv::Ack { tag: None, ack }),
+                    e @ SEv::Emit { .. } => Some(e),
+                    _ => None,
+                })),
+                Err(e) => trace(format_args!("contact setup: {e:?}")),
+            }
+        }
+        if !evs.is_empty() {
+            out.push((acc, evs));
+        }
+    }
+    out
+}
+
+/// Whether `envelope` is in the outbox (a commit can report an error after it was written).
+fn in_outbox(store: &Store, envelope: &[u8]) -> bool {
+    store.conn().query_row("SELECT EXISTS (SELECT 1 FROM outbox WHERE envelope = ?1)", [envelope], |r| r.get(0)).unwrap_or(false)
+}
+
+/// The contacts the session rule's start check looks at: every final one that is not blocked.
+fn setup_contacts(store: &Store) -> VecDeque<[u8; 32]> {
+    let rows: Vec<Vec<u8>> = store
+        .conn()
+        .prepare("SELECT account_id FROM contact WHERE provisional = 0 AND account_id NOT IN (SELECT account_id FROM blocklist) ORDER BY account_id")
+        .and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect()))
+        .unwrap_or_default();
+    rows.iter().filter_map(|a| <[u8; 32]>::try_from(a.as_slice()).ok()).collect()
+}
+
+/// Whether the stored prekey record of a contact's device ran out: made more than `SPK_ROTATION`
+/// and `SPK_GRACE` ago, so a device that was on since has rotated it and deleted its secret (M1a
+/// §5.4), and a setup under it opens nothing. The session rule sends nothing for one (orch,
+/// 7969007365) and waits for the newer record, which comes by an own device's op or is found at
+/// the next start.
+fn record_run_out(store: &Store, acc: &[u8; 32], device: &[u8; 16], now: u64) -> bool {
+    let life = hp_wire::consts::SPK_ROTATION + hp_wire::consts::SPK_GRACE;
+    store
+        .conn()
+        .query_row("SELECT created_s FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&acc[..], &device[..]], |r| r.get::<_, i64>(0))
+        .is_ok_and(|s| now / 1000 >= (s as u64).saturating_add(life.as_secs()))
 }
 
 fn known_from_manifest(store: &Store, acc: &[u8; 32]) -> Vec<Known> {
@@ -4969,7 +5084,8 @@ impl Live {
     /// session yet waits.
     fn send_again(&mut self, now: u64, rng: &mut dyn CryptoRng) {
         let own = self.account.account_id;
-        let Ok(due) = hp_identity::own_again::due(self.store.conn(), now, self.again_sent.len() + AGAIN_PER_STEP) else { return };
+        let session = |d: &[u8; 16]| self.dev.active_session(&own, d).is_some();
+        let Ok(due) = hp_identity::own_again::due(self.store.conn(), now, session, self.again_sent.len() + AGAIN_PER_STEP) else { return };
         for a in due {
             if self.again_sent.contains(&a.id) {
                 continue;
@@ -5140,7 +5256,20 @@ impl Live {
         for n in step.mailbox {
             duty.news(n);
         }
+        // what an own device's `ContactAdded` took from a contact this device had already: before
+        // the session rule below, and before the next commit, which would write its sessions back
+        for n in step.contacts {
+            self.contact_news(n, now, rng);
+        }
+        // M5a §2.5 step 6 (the session rule): a contact or a contact's record an own device's op
+        // gave here
+        let mut set_up: Vec<[u8; 32]> = Vec::new();
         for f in step.effects {
+            if let hp_identity::syncstore::Effect::ContactAdded(acc) | hp_identity::syncstore::Effect::ContactPrekey(acc) = f
+                && !set_up.contains(&acc)
+            {
+                set_up.push(acc);
+            }
             aks |= f == hp_identity::syncstore::Effect::AksChanged;
             duty.duties |= matches!(f, hp_identity::syncstore::Effect::DutyChanged(_));
             // M5a §5.6 (test M5): the duty and bucket of an owner that was blocked or removed go
@@ -5152,7 +5281,10 @@ impl Live {
             if let hp_identity::syncstore::Effect::Blocked(acc) = &f {
                 self.end_join(acc, &joins, now, rng);
             }
-            refresh |= self.sync_effect(f, ev);
+            refresh |= self.sync_effect(f, ev, rng);
+        }
+        if !set_up.is_empty() {
+            self.set_up_contacts(&set_up, now, rng);
         }
         // the duties first: a received set below gives the router the same whole set
         self.duty_out(duty, now, rng);
@@ -5165,6 +5297,83 @@ impl Live {
         }
         self.rebuild_own(now, rng);
         refresh
+    }
+
+    /// The contact's manifest came inside an own device's `ContactAdded` (M5a §4.2): what this run
+    /// holds follows the store, as after the contact's own manifest ([`Self::identity_op`]).
+    fn contact_news(&mut self, n: account::ContactNews, now: u64, rng: &mut dyn CryptoRng) {
+        self.contact_devices_gone(&n.account, &n.removed, n.bundles, now, rng);
+        self.owner_changed(&n.account, now, rng);
+        // M1a §6.9: it may prove a request that claimed to be this account
+        self.settle_claims(&n.account, now, rng);
+    }
+
+    /// A manifest of `account` that the store took dropped its devices `removed`: their sessions,
+    /// rows not yet in the outbox and `bundles` (the own ones built for them) go here too.
+    fn contact_devices_gone(&mut self, account: &[u8; 32], removed: &[[u8; 16]], bundles: Vec<[u8; 16]>, now: u64, rng: &mut dyn CryptoRng) {
+        forget_removed(&mut self.dev, account, removed);
+        let own = self.account.account_id;
+        if *account == own {
+            // M5a §4.4: a revoked own device is forgotten by the repair
+            for d in removed {
+                self.repair.forget(d);
+                let _ = crate::forward::forget(&mut self.store, &own, d);
+            }
+        } else if !removed.is_empty() {
+            // M5a §4.5 rule B: what no device of the contact acknowledged goes again to the
+            // devices it keeps; on a new device, a forward may still name the dropped ones
+            let own_device = self.account.device.device_id;
+            let _ = crate::forward::dropped(&mut self.store, account, removed);
+            let remaining: Vec<[u8; 16]> = known_from_manifest(&self.store, account).iter().map(|k| k.device_id).collect();
+            let _ = crate::forward::queue_resends(&mut self.store, &own, &own_device, account, &conv_of(account), &remaining, now);
+            let added = crate::forward::own_added_ms(&self.store, &own, &own_device);
+            let _ = crate::forward::note_dropped(&mut self.store, added, account, removed, now);
+            self.dev.link_devices = crate::forward::link_devices(self.store.conn(), now);
+        }
+        // rows an identity op earlier in this batch queued for them, not yet in the outbox
+        // (Stand-in, issue #1, upkeep point 6)
+        drop_queued(&mut self.out, account, removed);
+        drop_queued(&mut self.setup_rows, account, removed);
+        self.drop_bundles(bundles, now, rng);
+    }
+
+    fn drop_bundles(&mut self, bundles: Vec<[u8; 16]>, now: u64, rng: &mut dyn CryptoRng) {
+        if !bundles.is_empty() {
+            let outs = self.router.step(RIn::DropOwn(bundles), now, rng);
+            self.handle_router(outs, now, rng);
+        }
+    }
+
+    /// M5a §2.5 step 6 (the session rule): the setups of [`contact_setups`] become outbox rows of
+    /// this iteration.
+    fn set_up_contacts(&mut self, accounts: &[[u8; 32]], now: u64, rng: &mut dyn CryptoRng) {
+        for (acc, evs) in contact_setups(&self.store, &self.account.account_id, &mut self.dev, accounts, now, rng) {
+            self.dirty = true;
+            let (rows, _) = out_rows(&acc, &self.account.account_id, &evs);
+            self.setup_rows.extend(rows);
+        }
+    }
+
+    /// The session rule's check after a start: `START_SETUP_CONTACTS_PER_TICK` contacts a tick,
+    /// until each has been looked at once. Not while commits fail (`setup_rows`, `aks_held`), so
+    /// that what waits in memory stays small.
+    fn start_setups(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        if self.setup_check.is_empty() || self.aks_held || !self.setup_rows.is_empty() {
+            return;
+        }
+        let n = self.setup_check.len().min(hp_wire::consts::START_SETUP_CONTACTS_PER_TICK);
+        let batch: Vec<[u8; 32]> = self.setup_check.drain(..n).collect();
+        self.set_up_contacts(&batch, now, rng);
+    }
+
+    /// Whether `ev`, from a contact's manifest just accepted, says that prekey records which
+    /// waited for it are stored now: then the session rule runs for that contact (orch,
+    /// 7949644726: such a record counts as one that comes late).
+    fn late_prekeys(&mut self, ev: &Option<account::IdentityEvent>, now: u64, rng: &mut dyn CryptoRng) {
+        if let Some(account::IdentityEvent::PrekeysAcceptedLate { account_id, devices }) = ev {
+            trace(format_args!("{} prekey records accepted late", devices.len()));
+            self.set_up_contacts(&[*account_id], now, rng);
+        }
     }
 
     /// M5a §4.3 (step 8; orch, 7973979922, 7976020374): an own device is known to hold the set that
@@ -5267,10 +5476,20 @@ impl Live {
         rest
     }
 
+    /// The settings read again from the store (one changed here or on another own device): read
+    /// receipts, link previews and the account's name.
+    fn reload_settings(&mut self) {
+        self.read_receipts = setting_bool(&self.store, "read_receipts", self.read_receipts);
+        self.link_previews = setting_bool(&self.store, "link_previews", self.link_previews);
+        if let Ok(n) = self.store.conn().query_row("SELECT display_name FROM account WHERE id = 1", [], |r| r.get::<_, String>(0)) {
+            self.account.display_name = n;
+        }
+    }
+
     /// What an own device's op changed in the tables, in memory (as the matching command does
     /// here, but without rotating keys: the device that made the op rotates them, and the new set
     /// comes by its own op).
-    fn sync_effect(&mut self, f: hp_identity::syncstore::Effect, ev: &mpsc::UnboundedSender<Event>) -> bool {
+    fn sync_effect(&mut self, f: hp_identity::syncstore::Effect, ev: &mpsc::UnboundedSender<Event>, rng: &mut dyn CryptoRng) -> bool {
         use hp_identity::syncstore::Effect as S;
         match f {
             S::Blocked(acc) => {
@@ -5299,6 +5518,42 @@ impl Live {
             S::ContactChanged(_) => {
                 self.backup_dirty = true;
                 true
+            }
+            // a contact added on another own device (opkinds): the contact list is read again
+            S::ContactAdded(_) => {
+                self.backup_dirty = true;
+                true
+            }
+            // a contact's prekey record from another own device (opkinds): the devices known for
+            // sending are read again (the setup itself is `repair_step`'s)
+            S::ContactPrekey(_) => {
+                self.backup_dirty = true;
+                true
+            }
+            // an invite another own device made or changed (opkinds): a reusable one's bundle is
+            // sealed here with this account, and the invite tags are refreshed
+            S::InviteChanged(tag) => {
+                if let Err(e) = account::reseal_invite(&mut self.store, &self.account, &tag, rng) {
+                    trace(format_args!("sync: invite bundle: {e:?}"));
+                }
+                self.backup_dirty = true;
+                true
+            }
+            S::InviteRevoked(_) => {
+                self.store.note_key_deletion();
+                self.backup_dirty = true;
+                true
+            }
+            // a request answered on another own device left the lanes here
+            S::RequestDone(_) => false,
+            S::SettingChanged => {
+                self.reload_settings();
+                self.backup_dirty = true;
+                false
+            }
+            S::ConversationChanged(_) => {
+                self.backup_dirty = true;
+                false
             }
             // the router's sources follow in `repair_step`
             S::AksChanged => {
@@ -5656,7 +5911,7 @@ impl Live {
         if !self.dev.unproven().values().any(|a| a == account) {
             return;
         }
-        match account::settle_claims(&mut self.store, Some(account)) {
+        match account::settle_claims(&mut self.store, Some(account), now) {
             Ok(settled) => self.claims_settled(settled, now, rng),
             Err(e) => trace(format_args!("claims not settled now: {e:?}")),
         }
@@ -5686,6 +5941,7 @@ impl Live {
             self.dirty = true;
             self.owner_changed(&p.to, now, rng);
         }
+        self.late_prekeys(&settled.event, now, rng);
         // M5a §3.2, R1: not in the step of a revocation, whose manifest leaves in one of its own
         if self.claims_proven && !self.aks_held {
             self.identity_step(now, rng);
@@ -6121,47 +6377,24 @@ impl Live {
                                 Err(_) => {}
                             }
                         } else {
-                            // the own bundles already built for each device: `accept_manifest`
-                            // deletes the outbox rows of the devices it drops, and the router
-                            // drops their bundles (Stand-in's review of step 5, finding 2)
+                            // the own bundles already built for each device: the store deletes the
+                            // outbox rows of the devices that go, and the router drops their
+                            // bundles (Stand-in's review of step 5, finding 2)
                             let queued = queued_bundles(&self.store, &peer);
                             let own_set = |live: &Live| (peer == live.account.account_id).then(|| account::own_aks(&live.store, &live.account).ok()).flatten();
                             let stood = own_set(self);
-                            if let Ok((decision, late)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
-                                // prekey records that came before this manifest are stored now, as
-                                // a record accepted at once would have been (M1a §5.4)
-                                if let Some(account::IdentityEvent::PrekeysAcceptedLate { devices, .. }) = &late {
-                                    trace(format_args!("{} prekey records accepted late", devices.len()));
+                            if let Ok((decision, ev)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
+                                // M5a §3.2 step 4: an own manifest that removes a device closed the
+                                // links it made and this device's own (each with its sync op);
+                                // the invite tags are refreshed after this op, the backup goes
+                                // again. No app event yet (step 7), as for the revoker's links.
+                                if let Some(account::IdentityEvent::LinksClosed { revoked_invites, replaced_links, late_prekeys }) = &ev {
+                                    trace(format_args!("own manifest: {} single-use and {} reusable links closed, {} prekey records accepted late", revoked_invites.len(), replaced_links.len(), late_prekeys.len()));
+                                    self.backup_dirty = true;
                                 }
-                                forget_removed(&mut self.dev, &peer, &decision);
                                 if let ManifestDecision::Store { removed } = &decision {
-                                    // M5a §4.4: a revoked own device is forgotten by the repair
-                                    let own = self.account.account_id;
-                                    if peer == own {
-                                        for d in removed {
-                                            self.repair.forget(d);
-                                            let _ = crate::forward::forget(&mut self.store, &own, d);
-                                        }
-                                    } else if !removed.is_empty() {
-                                        // M5a §4.5 rule B: what no device of the contact
-                                        // acknowledged goes again to the devices it keeps; on a
-                                        // new device, a forward may still name the dropped ones
-                                        let own_device = self.account.device.device_id;
-                                        let _ = crate::forward::dropped(&mut self.store, &peer, removed);
-                                        let remaining: Vec<[u8; 16]> = known_from_manifest(&self.store, &peer).iter().map(|k| k.device_id).collect();
-                                        let _ = crate::forward::queue_resends(&mut self.store, &own, &own_device, &peer, &conv_of(&peer), &remaining, now);
-                                        let added = crate::forward::own_added_ms(&self.store, &own, &own_device);
-                                        let _ = crate::forward::note_dropped(&mut self.store, added, &peer, removed, now);
-                                        self.dev.link_devices = crate::forward::link_devices(self.store.conn(), now);
-                                    }
-                                    // rows an identity op earlier in this batch queued for them,
-                                    // not yet in the outbox (Stand-in, issue #1, upkeep point 6)
-                                    drop_queued(&mut self.out, &peer, removed);
                                     let ids: Vec<[u8; 16]> = queued.iter().filter(|(d, _)| removed.contains(d)).map(|(_, b)| *b).collect();
-                                    if !ids.is_empty() {
-                                        let outs = self.router.step(RIn::DropOwn(ids), now, rng);
-                                        self.handle_router(outs, now, rng);
-                                    }
+                                    self.contact_devices_gone(&peer, removed, ids, now, rng);
                                     // an own set that waited for this manifest stands now (step
                                     // 8): the router listens on it, as when one is received
                                     if let (Some(was), Some(set)) = (stood, own_set(self))
@@ -6173,6 +6406,9 @@ impl Live {
                                     // a set that waited for this manifest is current now too
                                     self.owner_changed(&peer, now, rng);
                                 }
+                                // after the dropped devices' rows went: prekey records that came
+                                // before this manifest are stored now (M1a §5.4)
+                                self.late_prekeys(&ev, now, rng);
                                 // M1a §6.9: requests that claimed to be this account
                                 self.settle_claims(&peer, now, rng);
                             }
@@ -6855,6 +7091,39 @@ mod binding_step_tests {
         end(w, eng, rt);
     }
 
+    /// M5a §5.6: a block is carried out though the bucket of the blocked owner can't be deleted at
+    /// that moment (`relay.db` takes no write). It is stored by then, and the app was told that it had
+    /// failed: the contact stayed in memory, and its messages went on being opened until a restart.
+    #[test]
+    fn a_block_counts_though_the_owners_bucket_cannot_be_deleted_now() {
+        use hp_identity::syncstore::{self, OwnDevices};
+        let (w, mut eng, rt, _mer, c, _, _) = two_devices("bd-bucket", 68);
+        let full = |s: &mut hp_store::Store, owner: &[u8; 32]| {
+            s.relay().ensure_bucket(hp_store::BucketKind::Mailbox, owner, 1 << 20).unwrap();
+            s.relay().fail_writes_for_test(true).unwrap();
+        };
+        full(&mut eng.live.as_mut().unwrap().store, &c);
+        eng.input(EngineInput::Command(1, Command::Block { conv: ConvId(conv_of(&c)) }));
+        let live = eng.live.as_mut().unwrap();
+        assert!(account::blocked(&live.store, &c).unwrap(), "stored");
+        assert!(live.dev.blocked.contains(&c) && !live.contacts.contains_key(&c), "and carried out");
+        live.store.relay().fail_writes_for_test(false).unwrap();
+        end(w, eng, rt);
+        // the same at an own device that hears of the block
+        let mut o = super::own_fixture::linked("bd-bucket-n", 69);
+        syncstore::block_with_op(&mut o.store_e, None, &o.e, &B, 1, T0 + 10, &mut o.rng).unwrap();
+        full(&mut o.store_n, &B);
+        let hk = syncstore::hash_key(&o.store_n).unwrap().unwrap();
+        let on = OwnDevices::load(&o.store_n, &o.n).unwrap();
+        let mut fx = Vec::new();
+        for w in syncstore::waiting(&o.store_e, &o.n.device.device_id).unwrap() {
+            let op = w.op.expect("rebuilt").encode().unwrap();
+            fx.extend(syncstore::receive(&mut o.store_n, &hk, &on, &mut hp_identity::syncrepair::RepairMemory::default(), o.e.device.device_id, &op, None, T0 + 20, &mut o.rng).unwrap().effects);
+        }
+        assert!(fx.contains(&SyncEffect::Blocked(B)), "the engine hears of it: {fx:?}");
+        o.cleanup();
+    }
+
     /// A block, and a contact's removal by an own other device's op: every link of the account
     /// loses its binding in that step, and the offers that went to it are forgotten, so a later
     /// first contact with it starts afresh.
@@ -6870,7 +7139,7 @@ mod binding_step_tests {
                 for t in ["contact", "manifest"] {
                     live.store.conn().execute(&format!("DELETE FROM {t} WHERE account_id = ?1"), params![&c[..]]).unwrap();
                 }
-                assert!(live.sync_effect(SyncEffect::ContactRemoved(c), &ev));
+                assert!(live.sync_effect(SyncEffect::ContactRemoved(c), &ev, &mut TestRng::seeded(5)));
                 eng.refresh_contacts();
             }
             eng.commit_and_release();
@@ -7271,7 +7540,8 @@ mod revoked_device_tests {
         let d = decide(Some((&m1, &b1)), &m2, &b2).unwrap();
         assert!(matches!(&d, ManifestDecision::Store { removed } if removed == &vec![X]));
         store.conn().execute("UPDATE manifest SET version = 2, bytes = ?2 WHERE account_id = ?1", params![&B[..], &b2]).unwrap();
-        forget_removed(&mut a, &B, &d);
+        let ManifestDecision::Store { removed } = &d else { panic!("{d:?}") };
+        forget_removed(&mut a, &B, removed);
         a.known = known_devices(&store, &A, &a);
         assert!(!a.sessions.iter().any(|s| s.peer_device == X), "X's sessions are deleted, not retired");
         assert_eq!(recipients(&mut a, &mut rng), vec![BD]);
@@ -9062,7 +9332,7 @@ mod linkonly_tests {
         };
         let reseal = |s: &mut Store| {
             s.transaction_with(|tx, _| hp_identity::own_again::reseal(tx, &own, &nd, super::KIND_AKS_UPDATE, false, T0)).unwrap();
-            hp_identity::own_again::due(s.conn(), T0, 10).unwrap().into_iter().map(|a| a.what).collect::<Vec<_>>()
+            hp_identity::own_again::due(s.conn(), T0, |_| true, 10).unwrap().into_iter().map(|a| a.what).collect::<Vec<_>>()
         };
         let one = OwnRef::Message { conv: B, id: hp_session::graph::message_id(&own, &e.device.device_id, &c.encode().unwrap()) };
         more(&store_e, hp_wire::consts::MAX_SKIPPED_KEYS as usize / 2);
@@ -10075,6 +10345,18 @@ mod forget_hold_tests {
         assert!(lists(&eng, &pa));
 
         let mut n = OnN { repair: Repair::new(&store_n, T0), store: store_n, account: n, dev: dev_n };
+        // N knows of P: a removal by a device that has not heard of the adding deletes nothing
+        {
+            use hp_identity::syncstore;
+            let e = eng.live.as_ref().unwrap();
+            let hk = syncstore::hash_key(&n.store).unwrap().unwrap();
+            let own = syncstore::OwnDevices::load(&n.store, &n.account).unwrap();
+            for w in syncstore::waiting(&e.store, &n.account.device.device_id).unwrap() {
+                let op = w.op.expect("rebuilt").encode().unwrap();
+                syncstore::receive(&mut n.store, &hk, &own, &mut hp_identity::syncrepair::RepairMemory::default(), e.account.device.device_id, &op, None, now, &mut rng).unwrap();
+            }
+        }
+        assert!(account::contact_state(&n.store, &pa).unwrap().is_some());
         removed_on_n(&mut eng, &mut n, pa, now, &mut rng);
         assert_eq!(join_state(&eng.live.as_ref().unwrap().store, &pa), None, "the finished join went with P");
         assert!(!lists(&eng, &pa), "and P is not known");
@@ -11777,7 +12059,7 @@ mod revoke_step_tests {
         (e, rt, mer, evr)
     }
 
-    fn kill(e: Engine) -> Box<dyn KeyVault + Send> {
+    pub(super) fn kill(e: Engine) -> Box<dyn KeyVault + Send> {
         let Engine { plat, .. } = e;
         plat.vault
     }
@@ -11796,7 +12078,7 @@ mod revoke_step_tests {
         st.query_map([&n[..]], |r| r.get::<_, bool>(0)).unwrap().all(|x| x.unwrap())
     }
 
-    /// The identity objects of `rows` that reach contact B's device, by content type, and the
+    /// The identity objects (and 6d's mailbox asks) of `rows` that reach contact B's device, by content type, and the
     /// rows addressed to own device `n`.
     fn at_b(rows: &[Row], own: &[u8; 32], n: &[u8; 16], b: &mut Device, tag: &mut u64, rng: &mut TestRng, now: u64) -> (Vec<(u8, Vec<u8>)>, usize) {
         let (got, to_n) = at_b_all(rows, own, n, b, tag, rng, now);
@@ -11948,7 +12230,8 @@ mod revoke_step_tests {
         // B takes it as the engine does (M1a §5.3, `forget_removed`) and refuses N from then on
         let new = hp_identity::manifest::verify_manifest(manifests[0], Some(&own)).unwrap();
         let d = hp_identity::manifest::decide(Some((&old, &old_bytes)), &new, manifests[0]).unwrap();
-        forget_removed(&mut w.dev_b, &own, &d);
+        let super::ManifestDecision::Store { removed } = &d else { panic!("{d:?}") };
+        forget_removed(&mut w.dev_b, &own, removed);
         assert!(w.dev_b.active_session(&own, &n_id).is_none(), "B dropped N's session");
         assert!(!n_writes(&mut w, "after", now), "B refuses N's message after the manifest");
 
@@ -12968,6 +13251,58 @@ mod revoke_step_tests {
         eng.commit_and_release();
         let rows = outbox(&eng.live.as_ref().unwrap().store);
         assert!(!rows.iter().any(|(_, a, d)| a.as_deref() == Some(&B[..]) && d.as_deref() == Some(&BD[..])), "nothing to the forgotten device");
+        let _ = kill(eng);
+        drop(rt);
+        drop(w);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// Orch (7966065250, point 1): a waiting manifest row sealed under a session that B replaced
+    /// meanwhile (B set up again and wrote under the new one; the device is not forgotten) still
+    /// goes, and B still opens it: a replaced session keeps receiving.
+    #[test]
+    fn a_waiting_manifest_row_under_a_replaced_session_is_sent_and_opened() {
+        let mut w = world("rv-replaced", 107);
+        let own = w.o.e.account_id;
+        let (e_id, n_id) = (w.o.e.device.device_id, w.o.n.device.device_id);
+        let now = T0 + 60_000;
+        let (dirs, mut eng, rt, _evr) = manifest_step_failed(&mut w, 107, now);
+        let live = eng.live.as_mut().unwrap();
+        let sealed = live.manifest_rows.iter().filter(|r| r.to_account == Some(B)).map(|r| r.envelope).collect::<Vec<_>>();
+        assert!(!sealed.is_empty(), "control: rows to B wait");
+        let old = live.dev.active_session(&B, &BD).expect("the session the rows are sealed under");
+        // B sets up again and writes under the new session; E takes both
+        let to_e = w.dev_b.known.iter().find(|k| k.device_id == e_id).unwrap().clone();
+        let mut evs = w.dev_b.setup(&to_e, None, now, &mut w.o.rng).unwrap();
+        // as when the two setups cross: B wrote before anything of E's came under the old session
+        w.dev_b.sessions.iter_mut().filter(|s| s.id == old).for_each(|s| s.received_any = false);
+        let new = w.dev_b.active_session(&own, &e_id).unwrap();
+        assert_ne!(new, old, "control: B writes under the new session");
+        let text = ContentObject { ctype: ctype::TEXT, sent_ms: now, parents: vec![], payload: b"again".to_vec() };
+        evs.extend(w.dev_b.send_content(&own, &text, now, &mut w.o.rng).unwrap());
+        let mut read = false;
+        for ev in evs {
+            if let SEv::Emit { envelope, to } = ev
+                && to.is_none_or(|t| t.account == own && t.device == e_id)
+            {
+                w.tag += 1;
+                read |= live.dev.deliver(w.tag, &envelope, now, &mut w.o.rng).iter().any(|e| matches!(e, SEv::Msg { .. }));
+            }
+        }
+        assert!(read, "E reads B's message under the new session");
+        w.dev_b.sessions.iter_mut().filter(|s| s.id == old).for_each(|s| s.received_any = true);
+        assert_eq!(live.dev.active_session(&B, &BD), Some(new), "E's session with B is the new one");
+        // storage works again
+        live.store.conn().execute_batch("DROP TRIGGER rv_fail").unwrap();
+        eng.tick(now);
+        eng.commit_and_release();
+        let rows = outbox(&eng.live.as_ref().unwrap().store);
+        assert!(sealed.iter().all(|e| rows.iter().any(|(r, _, _)| r[..] == e[..])), "the waiting rows go as they were sealed");
+        let (got, to_n) = at_b(&rows, &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
+        assert_eq!(to_n, 0, "N gets nothing");
+        assert_eq!(got.iter().filter(|(c, _)| *c == ctype::MANIFEST).count(), 1, "B opens the manifest sealed under the replaced session");
         let _ = kill(eng);
         drop(rt);
         drop(w);
@@ -16224,5 +16559,553 @@ mod given_tests {
             let _ = std::fs::remove_dir_all(d);
         }
         assert!(n <= 1, "{n} events in a minute of ticks");
+    }
+}
+
+/// M5a §2.5 step 6, the session rule (orch 7931981588, confirmed 7949035427 and 7951587530): an
+/// own-device op that gives this device a contact's device it can set up with makes it set up a
+/// session with that device; at start the same check runs over every contact device without a
+/// session; never for a blocked or provisional contact.
+#[cfg(test)]
+mod contact_setup_tests {
+    use super::own_fixture::{device_of, linked, Own, T0};
+    use super::revoke_step_tests::{kill, outbox, start, Row};
+    use super::{contact_setups, known_devices, set_held_prekeys, setup_contacts, IdOp};
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{SecretBytes, XWingSecretKey};
+    use hp_identity::syncrepair::RepairMemory;
+    use hp_identity::syncstore::{self, Effect, OwnDevices};
+    use hp_identity::keys::DeviceKeys;
+    use hp_identity::manifest::build_manifest;
+    use hp_identity::prekey::create_spk;
+    use hp_identity::{account, Account};
+    use hp_platform::{InMemoryVault, KeyVault, NoAuth};
+    use hp_session::{Device, Event as SEv};
+    use hp_store::sql::params;
+    use hp_store::Store;
+    use hp_wire::consts::{SPK_GRACE, SPK_ROTATION, START_SETUP_CONTACTS_PER_TICK};
+    use hp_wire::session::{ctype, ContentObject};
+
+    /// Contact C, a real account of one device, which E adds once the link stands; C knows E's
+    /// account with both devices, as E's published manifest and records give it.
+    struct C {
+        dir: std::path::PathBuf,
+        store: Store,
+        vault: InMemoryVault,
+        acc: Account,
+        dev: Device,
+        tag: u64,
+    }
+
+    fn contact(o: &mut Own, name: &str, seed: u64) -> C {
+        let dir = std::env::temp_dir().join(format!("hp-node-{name}-c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rng = TestRng::seeded(seed);
+        let mut vault = InMemoryVault::new(&mut rng);
+        let (mut store, acc) = Account::create(&dir, &mut vault, &mut NoAuth, &mut rng, T0, "C").unwrap();
+        let own = o.e.account_id;
+        let (_, m) = account::load_manifest(&o.store_e, &own).unwrap().unwrap();
+        account::accept_manifest(&mut store, &m, Some(&own), T0).unwrap();
+        account::accept_prekey(&mut store, &own, &account::own_prekey_record(&o.store_e).unwrap(), T0).unwrap();
+        account::accept_prekey(&mut store, &own, &o.n_rec, T0).unwrap();
+        account::add_contact(&mut store, &own, "E", &account::own_aks(&o.store_e, &o.e).unwrap(), T0, &mut rng).unwrap();
+        let mut dev = device_of(&store, &acc);
+        dev.known = known_devices(&store, &acc.account_id, &dev);
+        C { dir, store, vault, acc, dev, tag: 0 }
+    }
+
+    /// E adds C (its manifest, its prekey record, its address key set), and the ops this made go
+    /// to N as the repair sends them. Returns the effects at N.
+    fn e_adds(o: &mut Own, c: &C, now: u64) -> Vec<Effect> {
+        let ca = c.acc.account_id;
+        let (_, m) = account::load_manifest(&c.store, &ca).unwrap().unwrap();
+        account::accept_manifest(&mut o.store_e, &m, Some(&ca), now).unwrap();
+        account::accept_prekey(&mut o.store_e, &ca, &account::own_prekey_record(&c.store).unwrap(), now).unwrap();
+        account::add_contact(&mut o.store_e, &ca, "Cee", &account::own_aks(&c.store, &c.acc).unwrap(), now, &mut o.rng).unwrap();
+        let hk = syncstore::hash_key(&o.store_n).unwrap().unwrap();
+        let on = OwnDevices::load(&o.store_n, &o.n).unwrap();
+        let mut mem = RepairMemory::default();
+        let mut fx = Vec::new();
+        for w in syncstore::waiting(&o.store_e, &o.n.device.device_id).unwrap() {
+            let op = w.op.expect("rebuilt");
+            let a = syncstore::receive(&mut o.store_n, &hk, &on, &mut mem, o.e.device.device_id, &op.encode().unwrap(), None, now, &mut o.rng).unwrap();
+            fx.extend(a.effects);
+        }
+        fx
+    }
+
+    fn text(t: &str, now: u64) -> ContentObject {
+        ContentObject { ctype: ctype::TEXT, sent_ms: now, parents: vec![], payload: t.as_bytes().to_vec() }
+    }
+
+    /// N's setups reach C, then C and N exchange a message each way.
+    fn exchange(o: &mut Own, c: &mut C, setups: Vec<([u8; 32], Vec<SEv>)>, now: u64) {
+        let (own, ca, cd, nd) = (o.e.account_id, c.acc.account_id, c.acc.device.device_id, o.n.device.device_id);
+        assert_eq!(setups.iter().map(|(a, _)| *a).collect::<Vec<_>>(), vec![ca], "one contact set up");
+        assert!(o.dev_n.active_session(&ca, &cd).is_some(), "N has a session with C's device");
+        for e in setups.into_iter().flat_map(|(_, evs)| evs) {
+            if let SEv::Emit { envelope, to } = e {
+                assert!(to.is_some_and(|t| t.account == ca && t.device == cd), "to C's device only");
+                c.tag += 1;
+                c.dev.deliver(c.tag, &envelope, now, &mut o.rng);
+            }
+        }
+        assert!(c.dev.active_session(&own, &nd).is_some(), "C took N's setup");
+        let evs = c.dev.send_content(&own, &text("to E's account", now), now, &mut o.rng).unwrap();
+        let got = o.deliver_n(&evs, now);
+        assert!(got.iter().any(|e| matches!(e, SEv::Msg { conv, content, .. } if *conv == ca && content.ends_with(b"to E's account"))), "N reads C's message");
+        o.dev_n.known = known_devices(&o.store_n, &own, &o.dev_n);
+        let evs = o.dev_n.send_content(&ca, &text("from N", now + 1), now + 1, &mut o.rng).unwrap();
+        let mut read = false;
+        for e in evs {
+            if let SEv::Emit { envelope, to: Some(t) } = e
+                && t.account == ca
+            {
+                c.tag += 1;
+                read |= c.dev.deliver(c.tag, &envelope, now + 1, &mut o.rng).iter().any(|e| matches!(e, SEv::Msg { conv, content, .. } if *conv == own && content.ends_with(b"from N")));
+            }
+        }
+        assert!(read, "C reads N's message");
+    }
+
+    /// The start check over every contact, in one go.
+    fn check_all(o: &mut Own, now: u64) -> Vec<([u8; 32], Vec<SEv>)> {
+        let all: Vec<[u8; 32]> = setup_contacts(&o.store_n).into();
+        contact_setups(&o.store_n, &o.e.account_id, &mut o.dev_n, &all, now, &mut o.rng)
+    }
+
+    /// C's second device C2, its prekey record and C's next manifest, which adds it.
+    fn second_device(c: &mut C, seed: u64, now: u64) -> (Device, Vec<u8>, Vec<u8>) {
+        let mut rng = TestRng::seeded(seed);
+        let ca = c.acc.account_id;
+        let aik = c.acc.aik(&c.store, &mut c.vault, &mut NoAuth).unwrap();
+        let k = DeviceKeys::generate(&mut rng, &[]);
+        let (rec, spk_seed) = create_spk(&k.dsk, k.device_id, 1, now / 1000, &mut rng).unwrap();
+        let dev = Device::new(ca, k.device_id, XWingSecretKey::from_seed(SecretBytes::from_array(*k.dik.expose_seed())), 1, hp_crypto::XwhSecretKey::from_seed(spk_seed));
+        let (cur, _) = account::load_manifest(&c.store, &ca).unwrap().unwrap();
+        let entry = Account { account_id: ca, aik_pub: aik.aik_pub.clone(), device: k, display_name: String::new() }.device_entry(2);
+        let m = build_manifest(&aik.aik, vec![c.acc.device_entry(1), entry], vec![], cur.version, 1, &mut rng).unwrap();
+        (dev, rec, m)
+    }
+
+    fn vault_e(o: &mut Own) -> Box<dyn KeyVault + Send> {
+        Box::new(std::mem::replace(&mut o.vault_e, InMemoryVault::new(&mut TestRng::seeded(1))))
+    }
+
+    /// How many of `rows` go to device `d` of account `a`.
+    fn rows_to(rows: &[Row], a: &[u8; 32], d: &[u8; 16]) -> usize {
+        rows.iter().filter(|(_, x, y)| x.as_deref() == Some(&a[..]) && y.as_deref() == Some(&d[..])).count()
+    }
+
+    /// Orch (7949644726): a prekey record of C's new device C2 comes before the manifest that lists
+    /// C2, and waits. When the manifest comes the record is stored, and this device, which has no
+    /// session with C2, sets one up in the same step. The same for a contact still provisional,
+    /// which the manifest confirms (orch, 7966065250, point 2): the event is not dropped there.
+    #[test]
+    fn a_prekey_record_accepted_late_makes_this_device_set_up_with_its_device() {
+        for provisional in [false, true] {
+            let name = if provisional { "cs-late-p" } else { "cs-late" };
+            let mut o = linked(name, 331);
+            let mut c = contact(&mut o, name, 332);
+            let (ca, cd) = (c.acc.account_id, c.acc.device.device_id);
+            let now = T0 + 60_000;
+            let (mut c2, rec2, m2) = second_device(&mut c, 333, now);
+            if provisional {
+                let dh = hp_crypto::hash(c.acc.device.dik.public_key().as_bytes());
+                o.store_e
+                    .conn()
+                    .execute(
+                        "INSERT INTO contact (account_id, display_name, name_skeleton, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, added_ms) VALUES (?1, 'C', 'c', 1, ?2, ?3, ?4, 0)",
+                        params![&ca[..], (now + 86_400_000) as i64, &cd[..], &dh[..16]],
+                    )
+                    .unwrap();
+            } else {
+                e_adds(&mut o, &c, now);
+            }
+            let vault = vault_e(&mut o);
+            let (mut eng, rt, _mer, _evr) = start(&o.dirs[0], vault, now, 334);
+            let ev = eng.ev.clone();
+            let mut rng = TestRng::seeded(335);
+            let mut op = |eng: &mut super::Engine, ct: u8, bytes: &[u8]| {
+                eng.live.as_mut().unwrap().identity_op(IdOp::Control(ca, ct, zeroize::Zeroizing::new(bytes.to_vec()), Some(cd)), now, &mut rng, &ev);
+                eng.commit_and_release();
+                outbox(&eng.live.as_ref().unwrap().store)
+            };
+            let rows = op(&mut eng, ctype::PREKEY, &rec2);
+            assert_eq!(rows_to(&rows, &ca, &c2.device_id), 0, "provisional {provisional}: the record waits, nothing is sent");
+            let rows = op(&mut eng, ctype::MANIFEST, &m2);
+            assert_eq!(account::contact_state(&eng.live.as_ref().unwrap().store, &ca).unwrap(), Some(false), "a final contact");
+            assert!(rows_to(&rows, &ca, &c2.device_id) > 0, "provisional {provisional}: the setup goes to C2");
+            // and a contact's record goes to the own other device N once, like one taken at once
+            if !provisional {
+                let ops = syncstore::waiting(&eng.live.as_ref().unwrap().store, &o.n.device.device_id).unwrap();
+                let c2s = ops.iter().filter(|w| matches!(w.op.as_ref().map(|o| &o.body), Some(hp_wire::sync::SyncBody::ContactPrekey { record, .. }) if record.device_id == c2.device_id)).count();
+                assert_eq!(c2s, 1, "a ContactPrekey for C2 waits for N");
+            }
+            // C2, which knows E's account, takes it
+            c2.known = known_devices(&c.store, &ca, &c2);
+            let to_c2 = c2.device_id;
+            for (env, _, _) in rows.iter().filter(|(_, a, d)| a.as_deref() == Some(&ca[..]) && d.as_deref() == Some(&to_c2[..])) {
+                c.tag += 1;
+                c2.deliver(c.tag, env, now, &mut o.rng);
+            }
+            assert!(c2.active_session(&o.e.account_id, &o.e.device.device_id).is_some(), "provisional {provisional}: C2 has a session with E");
+            // once: the same manifest again sets nothing up
+            let again = op(&mut eng, ctype::MANIFEST, &m2);
+            assert_eq!(rows_to(&again, &ca, &to_c2), rows_to(&rows, &ca, &to_c2), "provisional {provisional}: once");
+            let _ = kill(eng);
+            drop(rt);
+            cleanup(o, c);
+        }
+    }
+
+    /// `n` contacts on E with C's manifest and record under accounts of their own (the setups
+    /// read only the keys), C's record made at `created_s`.
+    fn many(o: &Own, c: &C, n: u8, created_s: u64) -> Vec<[u8; 32]> {
+        let (_, m) = account::load_manifest(&c.store, &c.acc.account_id).unwrap().unwrap();
+        let rec = account::own_prekey_record(&c.store).unwrap();
+        let ids: Vec<[u8; 32]> = (0..n).map(|i| [0x40 + i; 32]).collect();
+        for a in &ids {
+            let s = o.store_e.conn();
+            s.execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'x', 'x', 0)", params![&a[..]]).unwrap();
+            s.execute("INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, 1, ?2, ?3, 0)", params![&a[..], &m, &[0u8; 32][..]]).unwrap();
+            s.execute("INSERT INTO prekey (account_id, device_id, spk_id, created_s, record) VALUES (?1, ?2, 1, ?3, ?4)", params![&a[..], &c.acc.device.device_id[..], created_s as i64, &rec]).unwrap();
+        }
+        ids
+    }
+
+    /// Orch (7969007365): the check at start runs after the app is usable, and in batches.
+    #[test]
+    fn the_start_check_runs_from_the_first_tick_on_in_batches() {
+        let mut o = linked("cs-batch", 341);
+        let c = contact(&mut o, "cs-batch", 342);
+        let now = T0 + 60_000;
+        let ids = many(&o, &c, 2 * START_SETUP_CONTACTS_PER_TICK as u8 + 3, T0 / 1000);
+        let cd = c.acc.device.device_id;
+        let vault = vault_e(&mut o);
+        let (mut eng, rt, _mer, _evr) = start(&o.dirs[0], vault, now, 343);
+        let done = |eng: &super::Engine| {
+            let rows = outbox(&eng.live.as_ref().unwrap().store);
+            ids.iter().filter(|a| rows_to(&rows, a, &cd) > 0).count()
+        };
+        eng.commit_and_release();
+        assert_eq!(done(&eng), 0, "nothing at the start itself");
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            eng.tick(now);
+            eng.commit_and_release();
+            seen.push(done(&eng));
+        }
+        // the fixture's contact B, with no manifest, comes first in the order and takes one place
+        // of the first batch
+        let b = START_SETUP_CONTACTS_PER_TICK;
+        assert_eq!(seen, vec![b - 1, 2 * b - 1, 2 * b + 3, 2 * b + 3, 2 * b + 3], "a batch per tick, each contact once");
+        // each has its session on disk, so the next start sets up nothing
+        let sent = outbox(&eng.live.as_ref().unwrap().store).len();
+        let vault = kill(eng);
+        drop(rt);
+        let (mut eng, rt, _mer, _evr) = start(&o.dirs[0], vault, now + 1000, 344);
+        for _ in 0..4 {
+            eng.tick(now + 1000);
+            eng.commit_and_release();
+        }
+        assert_eq!(outbox(&eng.live.as_ref().unwrap().store).len(), sent, "nothing again after a restart");
+        let _ = kill(eng);
+        drop(rt);
+        cleanup(o, c);
+    }
+
+    /// Orch (7969007365): a contact whose prekey record ran out gets no setup, and causes no
+    /// traffic, over three starts; once a newer record is stored, the next start sets it up. A
+    /// record one second inside its life is still set up.
+    #[test]
+    fn a_contact_with_an_expired_prekey_record_causes_no_traffic_over_three_starts() {
+        let mut o = linked("cs-old", 351);
+        let c = contact(&mut o, "cs-old", 352);
+        let now = T0 + 60_000;
+        let life = (SPK_ROTATION + SPK_GRACE).as_secs();
+        let a = many(&o, &c, 1, now / 1000 - life)[0];
+        let cd = c.acc.device.device_id;
+        let mut vault = vault_e(&mut o);
+        let mut to_a = Vec::new();
+        for (i, created) in [None, None, None, Some(now / 1000 + 3 - life + 1)].into_iter().enumerate() {
+            let t = now + i as u64 * 1000;
+            if let Some(s) = created {
+                o.store_e.conn().execute("UPDATE prekey SET created_s = ?1 WHERE account_id = ?2", params![s as i64, &a[..]]).unwrap();
+            }
+            let (mut eng, rt, _mer, _evr) = start(&o.dirs[0], vault, t, 353 + i as u64);
+            for _ in 0..3 {
+                eng.tick(t);
+                eng.commit_and_release();
+            }
+            let live = eng.live.as_ref().unwrap();
+            assert_eq!(live.dev.active_session(&a, &cd).is_some(), created.is_some(), "start {i}");
+            to_a.push(outbox(&live.store).iter().filter(|(_, x, _)| x.as_deref() == Some(&a[..])).count());
+            vault = kill(eng);
+            drop(rt);
+        }
+        assert_eq!(to_a[..3], [0, 0, 0], "no traffic for the expired record");
+        assert!(to_a[3] > 0, "a record that has not run out is set up at the next start");
+        cleanup(o, c);
+    }
+
+    /// Orch (7972740741, question 3): the commit that writes a setup fails for three ticks. The
+    /// setup is not lost while its session stays: the next good commit writes both, sealed once,
+    /// and the contact's device opens the setup. For the start check, and for a late record. A stop
+    /// while the commit fails stores neither, so the next start sets up again.
+    #[test]
+    fn a_setup_whose_commit_fails_goes_with_the_next_good_commit() {
+        let fail = "CREATE TEMP TRIGGER cs_fail BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'injected storage error'); END";
+        for (i, name) in ["cs-fail-start", "cs-fail-late", "cs-fail-stop"].into_iter().enumerate() {
+            let late = i == 1;
+            let mut o = linked(name, 371);
+            let mut c = contact(&mut o, name, 372);
+            let (own, ca, cd) = (o.e.account_id, c.acc.account_id, c.acc.device.device_id);
+            let now = T0 + 60_000;
+            e_adds(&mut o, &c, now);
+            let (mut c2, rec2, m2) = second_device(&mut c, 373, now);
+            c2.known = known_devices(&c.store, &ca, &c2);
+            let vault = vault_e(&mut o);
+            let (mut eng, rt, _mer, _evr) = start(&o.dirs[0], vault, now, 374);
+            eng.live.as_ref().unwrap().store.conn().execute_batch(fail).unwrap();
+            if late {
+                let ev = eng.ev.clone();
+                let mut rng = TestRng::seeded(375);
+                let live = eng.live.as_mut().unwrap();
+                live.setup_check.clear();
+                for (ct, bytes) in [(ctype::PREKEY, &rec2), (ctype::MANIFEST, &m2)] {
+                    live.identity_op(IdOp::Control(ca, ct, zeroize::Zeroizing::new(bytes.clone()), Some(cd)), now, &mut rng, &ev);
+                }
+                eng.commit_and_release();
+            }
+            for _ in 0..3 {
+                eng.tick(now);
+                eng.commit_and_release();
+            }
+            let live = eng.live.as_ref().unwrap();
+            assert!(outbox(&live.store).is_empty(), "{name}: nothing committed");
+            let to = if late { c2.device_id } else { cd };
+            let session = live.dev.active_session(&ca, &to);
+            assert!(session.is_some(), "{name}: control: the session is in memory");
+            let (mut eng, rt) = if i == 2 {
+                let vault = kill(eng);
+                drop(rt);
+                let (eng, rt, _mer, _evr) = start(&o.dirs[0], vault, now, 376);
+                assert_eq!(eng.live.as_ref().unwrap().dev.active_session(&ca, &to), None, "{name}: a stop stored no session without its setup");
+                (eng, rt)
+            } else {
+                eng.live.as_ref().unwrap().store.conn().execute_batch("DROP TRIGGER cs_fail").unwrap();
+                (eng, rt)
+            };
+            // storage works again; another thing to commit does not store the session alone
+            eng.live.as_mut().unwrap().dirty = true;
+            eng.commit_and_release();
+            eng.tick(now);
+            eng.commit_and_release();
+            let live = eng.live.as_ref().unwrap();
+            if i != 2 {
+                assert_eq!(live.dev.active_session(&ca, &to), session, "{name}: set up once");
+            }
+            let rows = outbox(&live.store);
+            let n = rows_to(&rows, &ca, &to);
+            let dev = if late { &mut c2 } else { &mut c.dev };
+            for (env, _, _) in rows.iter().filter(|(_, a, d)| a.as_deref() == Some(&ca[..]) && d.as_deref() == Some(&to[..])) {
+                c.tag += 1;
+                dev.deliver(c.tag, env, now, &mut o.rng);
+            }
+            assert!(dev.active_session(&own, &o.e.device.device_id).is_some(), "{name}: the setup reaches the contact's device");
+            eng.tick(now);
+            eng.commit_and_release();
+            assert_eq!(rows_to(&outbox(&eng.live.as_ref().unwrap().store), &ca, &to), n, "{name}: once");
+            let _ = kill(eng);
+            drop(rt);
+            cleanup(o, c);
+        }
+    }
+
+    /// The lead's review of the op kinds (orch, 8005479761): an own other device adds C, which is a
+    /// contact here already, with a newer manifest of C's: C lost device C1 and has C2 now. The op
+    /// does here what the manifest itself would do: C1's session goes from memory too, or the next
+    /// commit would write it back; so do its rows; what C1 never acknowledged goes to C2; and a
+    /// request that claimed to be C's device C2 is proven (M1a §6.9).
+    #[test]
+    fn a_contact_added_with_a_newer_manifest_drops_the_lost_device_here() {
+        let mut o = linked("cs-lost", 381);
+        let mut c = contact(&mut o, "cs-lost", 382);
+        let (ca, cd) = (c.acc.account_id, c.acc.device.device_id);
+        let now = T0 + 60_000;
+        let (c2, rec2, m2) = second_device(&mut c, 383, now);
+        let aks = account::own_aks(&c.store, &c.acc).unwrap();
+        let (m1v, m1) = account::load_manifest(&c.store, &ca).unwrap().unwrap();
+        account::accept_manifest(&mut o.store_e, &m1, Some(&ca), now).unwrap();
+        account::accept_prekey(&mut o.store_e, &ca, &account::own_prekey_record(&c.store).unwrap(), now).unwrap();
+        account::add_contact(&mut o.store_e, &ca, "Cee", &aks, now, &mut o.rng).unwrap();
+        // C's manifest that revokes C1
+        let listed = hp_identity::manifest::verify_manifest(&m2, Some(&ca)).unwrap();
+        let entry = listed.devices.iter().find(|d| d.device_id == c2.device_id).unwrap().clone();
+        let dh: [u8; 16] = hp_crypto::hash(&entry.dik_pub[..])[..16].try_into().unwrap();
+        let aik = c.acc.aik(&c.store, &mut c.vault, &mut NoAuth).unwrap();
+        let m3 = build_manifest(&aik.aik, vec![entry], vec![cd], m1v.version, 3, &mut o.rng).unwrap();
+        // and a request in C's name from C2, not proven yet
+        let p = [0xF3u8; 32];
+        o.store_e
+            .conn()
+            .execute(
+                "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, added_ms, claimed_account_id) VALUES (?1, 'Cee', 'cee', 0, 1, ?2, ?3, ?4, 5, ?5)",
+                params![&p[..], (now + 86_400_000) as i64, &c2.device_id[..], &dh[..], &ca[..]],
+            )
+            .unwrap();
+        // N adds C with that manifest, later than this device did (its op's counter is above E's)
+        o.store_n.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, 100) ON CONFLICT (id) DO UPDATE SET counter = 100", []).unwrap();
+        account::accept_manifest(&mut o.store_n, &m3, Some(&ca), now).unwrap();
+        account::accept_prekey(&mut o.store_n, &ca, &rec2, now).unwrap();
+        account::add_contact(&mut o.store_n, &ca, "Cee", &aks, now + 1, &mut o.rng).unwrap();
+        let ops: Vec<Vec<u8>> = syncstore::waiting(&o.store_n, &o.e.device.device_id).unwrap().into_iter().map(|w| w.op.expect("rebuilt").encode().unwrap().to_vec()).collect();
+        let vault = vault_e(&mut o);
+        let (mut eng, mut rt, _mer, _evr) = start(&o.dirs[0], vault, now + 2, 384);
+        let ev = eng.ev.clone();
+        let mut rng = TestRng::seeded(385);
+        eng.tick(now + 2);
+        eng.commit_and_release();
+        let live = eng.live.as_mut().unwrap();
+        assert!(live.dev.active_session(&ca, &cd).is_some(), "control: a session with C1");
+        assert_eq!(live.dev.unproven().get(&p), Some(&ca), "control: the request is open");
+        let asked = live.send_obj(&ca, ctype::TEXT, b"are you there?".to_vec(), now + 3, &mut rng).unwrap();
+        live.dirty = true;
+        eng.commit_and_release();
+        assert!(rows_to(&outbox(&eng.live.as_ref().unwrap().store), &ca, &cd) > 0, "control: rows for C1");
+        let live = eng.live.as_mut().unwrap();
+        assert!(!ops.is_empty() && !live.manifest_not_queued() && live.repair.has_key(), "control: N's ops are taken: {}", ops.len());
+        for op in ops {
+            live.repair.heard(o.n.device.device_id, op);
+        }
+        live.repair_step(now + 4, &mut rng, &ev);
+        live.dirty = true;
+        eng.commit_and_release();
+        for restart in [false, true] {
+            if restart {
+                let vault = kill(eng);
+                let (e, r, _mer, _evr) = start(&o.dirs[0], vault, now + 5, 386);
+                (eng, rt) = (e, r);
+            }
+            let live = eng.live.as_ref().unwrap();
+            assert!(account::load_manifest(&live.store, &ca).unwrap().unwrap().1 == m3, "control: the op brought it");
+            assert_eq!(live.dev.active_session(&ca, &cd), None, "restart {restart}: C1's session is gone here");
+            let n: i64 = live.store.conn().query_row("SELECT count(*) FROM session WHERE peer_device_id = ?1", [&cd[..]], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "restart {restart}: and in the store");
+            let rows = outbox(&live.store);
+            assert_eq!(rows_to(&rows, &ca, &cd), 0, "restart {restart}: nothing waits for C1");
+            assert!(rows_to(&rows, &ca, &c2.device_id) > 0, "restart {restart}: the setup goes to C2");
+            let due: i64 = live
+                .store
+                .conn()
+                .query_row(
+                    "SELECT (SELECT count(*) FROM forward_out WHERE to_device = ?1 AND message_id = ?2) + (SELECT count(*) FROM outbox WHERE to_device = ?1 AND message_id = ?2)",
+                    params![&c2.device_id[..], &asked[..]],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(due > 0, "restart {restart}: what C1 never acknowledged goes to C2");
+            assert!(live.dev.unproven().is_empty() && account::unproven(&live.store).unwrap().is_empty(), "restart {restart}: the request is proven");
+        }
+        let _ = kill(eng);
+        drop(rt);
+        cleanup(o, c);
+    }
+
+    /// Orch (7945099729, question 2): `SetSetting(DisplayName)` changes the account's name, in
+    /// memory at once and after a restart, and on the other own device by the op.
+    #[test]
+    fn a_changed_display_name_is_the_accounts_name_on_both_own_devices() {
+        use crate::api::{Command, Setting};
+        let mut o = linked("cs-name", 361);
+        let now = T0 + 60_000;
+        let vault = vault_e(&mut o);
+        let (mut eng, rt, _mer, _evr) = start(&o.dirs[0], vault, now, 362);
+        assert_eq!(eng.live.as_ref().unwrap().account.display_name, "E", "control");
+        eng.input(super::EngineInput::Command(1, Command::SetSetting(Setting::DisplayName("Eve two".into()))));
+        eng.commit_and_release();
+        assert_eq!(eng.live.as_ref().unwrap().account.display_name, "Eve two");
+        let vault = kill(eng);
+        drop(rt);
+        let (eng, rt, _mer, _evr) = start(&o.dirs[0], vault, now + 1, 363);
+        assert_eq!(eng.live.as_ref().unwrap().account.display_name, "Eve two", "after a restart");
+        drop((eng, rt));
+        // N's side: the op, then the effect as the engine applies it
+        let hk = syncstore::hash_key(&o.store_n).unwrap().unwrap();
+        let on = OwnDevices::load(&o.store_n, &o.n).unwrap();
+        let mut mem = RepairMemory::default();
+        let mut fx = Vec::new();
+        for w in syncstore::waiting(&o.store_e, &o.n.device.device_id).unwrap() {
+            let op = w.op.expect("rebuilt");
+            fx.extend(syncstore::receive(&mut o.store_n, &hk, &on, &mut mem, o.e.device.device_id, &op.encode().unwrap(), None, now, &mut o.rng).unwrap().effects);
+        }
+        assert!(fx.contains(&Effect::SettingChanged), "{fx:?}");
+        assert_eq!(Account::load(&o.store_n).unwrap().display_name, "Eve two", "N's account has the name");
+        o.cleanup();
+    }
+
+    fn cleanup(o: Own, c: C) {
+        let dir = c.dir.clone();
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+        o.cleanup();
+    }
+
+    #[test]
+    fn n_sets_up_with_a_contact_e_added_and_they_exchange_messages() {
+        let mut o = linked("cs-op", 301);
+        let mut c = contact(&mut o, "cs-op", 302);
+        let ca = c.acc.account_id;
+        let now = T0 + 60_000;
+        let fx = e_adds(&mut o, &c, now);
+        assert!(fx.contains(&Effect::ContactAdded(ca)), "{fx:?}");
+        assert!(fx.contains(&Effect::ContactPrekey(ca)), "{fx:?}");
+        let own = o.e.account_id;
+        let setups = contact_setups(&o.store_n, &own, &mut o.dev_n, &[ca], now, &mut o.rng);
+        exchange(&mut o, &mut c, setups, now);
+        // set up once: the check again finds nothing to do
+        assert!(check_all(&mut o, now + 2).is_empty());
+        cleanup(o, c);
+    }
+
+    #[test]
+    fn after_a_restart_between_the_op_and_the_setup_the_start_check_sets_it_up() {
+        let mut o = linked("cs-restart", 311);
+        let mut c = contact(&mut o, "cs-restart", 312);
+        let now = T0 + 60_000;
+        e_adds(&mut o, &c, now);
+        // N stops before the setup: its sessions are on disk, and it loads them again
+        hp_session::store::commit_rows(&mut o.store_n, &mut o.dev_n, &[], now, &mut o.rng, |_| Ok(())).unwrap();
+        let dik = XWingSecretKey::from_seed(SecretBytes::from_array(*o.n.device.dik.expose_seed()));
+        let spk = account::own_spk_secret(&o.store_n, 1).unwrap().unwrap();
+        o.dev_n = hp_session::store::load(&o.store_n, dik, 1, spk).unwrap().unwrap();
+        set_held_prekeys(&o.store_n, &mut o.dev_n);
+        let own = o.e.account_id;
+        o.dev_n.known = known_devices(&o.store_n, &own, &o.dev_n);
+        assert!(o.dev_n.active_session(&own, &o.e.device.device_id).is_some(), "the session with E came back");
+        // the start check: every contact device without a session, no own device
+        let setups = check_all(&mut o, now + 5);
+        exchange(&mut o, &mut c, setups, now + 5);
+        cleanup(o, c);
+    }
+
+    #[test]
+    fn a_provisional_or_blocked_contact_gets_no_setup() {
+        let mut o = linked("cs-none", 321);
+        let c = contact(&mut o, "cs-none", 322);
+        let ca = c.acc.account_id;
+        let now = T0 + 60_000;
+        e_adds(&mut o, &c, now);
+        let own = o.e.account_id;
+        o.store_n.conn().execute("UPDATE contact SET provisional = 1 WHERE account_id = ?1", [&ca[..]]).unwrap();
+        assert!(contact_setups(&o.store_n, &own, &mut o.dev_n, &[ca], now, &mut o.rng).is_empty(), "provisional");
+        assert!(check_all(&mut o, now).is_empty(), "provisional, at start");
+        o.store_n.conn().execute("UPDATE contact SET provisional = 0 WHERE account_id = ?1", [&ca[..]]).unwrap();
+        o.store_n.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 0, 1)", params![&ca[..]]).unwrap();
+        assert!(check_all(&mut o, now).is_empty(), "blocked");
+        assert!(contact_setups(&o.store_n, &own, &mut o.dev_n, &[ca], now, &mut o.rng).is_empty(), "blocked, by an op");
+        assert!(o.dev_n.active_session(&ca, &c.acc.device.device_id).is_none());
+        cleanup(o, c);
     }
 }

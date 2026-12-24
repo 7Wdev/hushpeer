@@ -6,7 +6,7 @@ use std::path::Path;
 use hp_crypto::{hash, mnemonic_from_seed, seed_from_mnemonic, AikPublicKey, Mnemonic, SecretBytes, XwhSecretKey};
 use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
-use hp_store::{open_value, seal_value, BucketKind, ColumnSealer, Store};
+use hp_store::{open_value, seal_value, ColumnSealer, Store};
 use hp_wire::consts::{
     AKS_HELD_KEYS_MAX, DEVICE_ID_LEN, KEY_ROTATION_BATCH, MAILBOXES_MAX, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
     REUSABLE_PREKEY_ROTATION, RESTORE_BEACON_HOLD, SPK_GRACE, SPK_ROTATION, UNPROVEN_PER_ACCOUNT_MAX, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
@@ -63,11 +63,16 @@ pub struct Account {
 }
 
 /// Events the identity layer raises (surfaced by `hp-api` in M3).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IdentityEvent {
     ManifestConflict { account_id: [u8; 32] },
     RequestIdentityMismatch { claimed: [u8; 32] },
     InviteFlood { invite_id: i64 },
+    /// An own manifest that removes a device was applied here, and it closed these open links
+    /// (M5a §3.2 step 4): the single-use ones, and the reusable ones for the user to replace, as
+    /// [`Revocation`] reports them on the revoker. `late_prekeys`: the own devices whose waiting
+    /// prekey records the same manifest let in, as [`IdentityEvent::PrekeysAcceptedLate`] says.
+    LinksClosed { revoked_invites: Vec<i64>, replaced_links: Vec<ReplacedLink>, late_prekeys: Vec<[u8; DEVICE_ID_LEN]> },
     /// A manifest just stored lists these devices of `account_id`, whose prekey records waited for
     /// it and passed its checks: their records are stored now ([`receive_prekey`]).
     PrekeysAcceptedLate { account_id: [u8; 32], devices: Vec<[u8; DEVICE_ID_LEN]> },
@@ -213,7 +218,7 @@ pub fn load_manifest(store: &Store, account_id: &[u8; 32]) -> Result<Option<(Man
     load_manifest_in(store.conn(), account_id)
 }
 
-fn load_manifest_in(conn: &Connection, account_id: &[u8; 32]) -> Result<Option<(Manifest, Vec<u8>)>> {
+pub(crate) fn load_manifest_in(conn: &Connection, account_id: &[u8; 32]) -> Result<Option<(Manifest, Vec<u8>)>> {
     let b: Option<Vec<u8>> = conn.query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
     match b {
         None => Ok(None),
@@ -242,6 +247,88 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
     // and its marks on the Unblock rows, which no longer wait for it (M5a §4.3, Q-S19)
     tx.execute("DELETE FROM sync_mark WHERE to_device = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
     Ok(())
+}
+
+/// Stores manifest `m` (`bytes`, already verified) over `old`, as `Store { removed }` decided
+/// (M1a §5.3), with what follows for any account: the state of each removed device goes, and the
+/// prekey records that waited for a manifest listing their device are checked (M1a §5.4). For a
+/// contact (`contact`), its sets that waited on a newer manifest than the one held until now go
+/// when this one does not list their sender, also those its version reaches: the version only
+/// makes a set usable once its sender is still listed (step 6a); the rest of the waiting sets that
+/// it reaches become usable. Returns the devices whose records were stored.
+fn store_manifest_in(tx: &Transaction<'_>, sealer: &ColumnSealer, m: &Manifest, bytes: &[u8], old: Option<&Manifest>, removed: &[[u8; DEVICE_ID_LEN]], contact: bool, now_ms: u64) -> Result<Vec<[u8; DEVICE_ID_LEN]>> {
+    tx.execute(
+        "INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT (account_id) DO UPDATE SET version = excluded.version, bytes = excluded.bytes, hash = excluded.hash, received_ms = excluded.received_ms",
+        params![&m.account_id[..], m.version as i64, bytes, &hash(bytes)[..], now_ms as i64],
+    )?;
+    for dev in removed {
+        delete_device_state(tx, &m.account_id, dev)?;
+    }
+    let late = check_waiting_prekeys(tx, sealer, m, now_ms)?;
+    if contact {
+        if let Some(old) = old {
+            drop_unlisted_waiting(tx, &m.account_id, old.version, &m.devices)?;
+        }
+        prune_contact_sets(tx, sealer, &m.account_id)?;
+    }
+    Ok(late)
+}
+
+/// Another manifest of the same version (Q8): the stored one stays, this one is kept as evidence.
+fn note_conflict_in(tx: &Transaction<'_>, m: &Manifest, bytes: &[u8], now_ms: u64) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO manifest_conflict (account_id, version, bytes, received_ms) VALUES (?1, ?2, ?3, ?4)",
+        params![&m.account_id[..], m.version as i64, bytes, now_ms as i64],
+    )?;
+    Ok(())
+}
+
+/// What a contact's `ContactAdded` from an own device took from what this device had of that
+/// contact (M5a §4.2, opkinds; the lead's review, 8005459154), for the node, which holds the same
+/// in memory: sessions, rows not yet in the outbox, bundles in the router.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContactNews {
+    pub account: [u8; 32],
+    /// The contact's devices that the manifest dropped.
+    pub removed: Vec<[u8; DEVICE_ID_LEN]>,
+    /// The bundles built for the devices that went, whose outbox rows are deleted.
+    pub bundles: Vec<[u8; 16]>,
+}
+
+/// The bundles built for `devices` of `account_id`.
+fn bundles_for(tx: &Transaction<'_>, account_id: &[u8; 32], devices: &[[u8; DEVICE_ID_LEN]]) -> Result<Vec<[u8; 16]>> {
+    let mut st = tx.prepare("SELECT to_device, bundle_id FROM outbox WHERE to_account = ?1 AND bundle_id IS NOT NULL")?;
+    let rows: Vec<(Option<Vec<u8>>, Vec<u8>)> = st.query_map([&account_id[..]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<core::result::Result<_, _>>()?;
+    let named = |d: &Option<Vec<u8>>| devices.iter().any(|x| d.as_deref() == Some(&x[..]));
+    rows.iter().filter(|(d, _)| named(d)).map(|(_, b)| arr(b, "outbox.bundle_id")).collect()
+}
+
+/// The manifest inside a `ContactAdded` (M5a §4.2), in the op's transaction: it goes through the
+/// same steps as one from the contact itself ([`accept_manifest`]), since the contact's own copy
+/// is only a duplicate afterwards. An older one, or one that revives a revoked device, changes
+/// nothing: the one here stands. The caller stores the contact's row, and the driver then checks
+/// the claims to be this account against what stands ([`settle_claims`]).
+pub(crate) fn take_added_manifest_in(tx: &Transaction<'_>, sealer: &ColumnSealer, m: &Manifest, bytes: &[u8], now_ms: u64) -> Result<(ContactNews, Vec<[u8; DEVICE_ID_LEN]>)> {
+    let acc = m.account_id;
+    let mut news = ContactNews { account: acc, ..Default::default() };
+    let stored = load_manifest_in(tx, &acc)?;
+    let decision = match decide(stored.as_ref().map(|(m, b)| (m, b.as_slice())), m, bytes) {
+        Ok(d) => Some(d),
+        Err(IdentityError::StaleVersion { .. } | IdentityError::RevivedDevice) => None,
+        Err(e) => return Err(e),
+    };
+    let mut late = Vec::new();
+    match &decision {
+        Some(ManifestDecision::Store { removed }) => {
+            news.bundles = bundles_for(tx, &acc, removed)?;
+            late = store_manifest_in(tx, sealer, m, bytes, stored.as_ref().map(|(m, _)| m), removed, true, now_ms)?;
+            news.removed.clone_from(removed);
+        }
+        Some(ManifestDecision::Conflict) => note_conflict_in(tx, m, bytes, now_ms)?,
+        Some(ManifestDecision::Duplicate) | None => {}
+    }
+    Ok((news, late))
 }
 
 /// Verifies and accepts a received (or own) manifest (M1a §5.2, §5.3).
@@ -292,26 +379,16 @@ fn accept_manifest_in(
     let mut event = None;
     match &d {
         ManifestDecision::Store { removed } => {
-            let h = hash(bytes);
-            let late = txn(store, |tx, sealer| {
-                tx.execute(
-                    "INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
-                     ON CONFLICT (account_id) DO UPDATE SET version = excluded.version, bytes = excluded.bytes, hash = excluded.hash, received_ms = excluded.received_ms",
-                    params![&m.account_id[..], m.version as i64, bytes, &h[..], now_ms as i64],
-                )?;
-                for dev in removed {
-                    delete_device_state(tx, &m.account_id, dev)?;
-                }
-                // a contact's sets that waited on a newer manifest than the one held until now go
-                // when this manifest does not list their sender, also those its version reaches:
-                // the version only makes a set usable once its sender is still listed (step 6a);
-                // the rest of the waiting sets that it reaches become usable
+            let (late, closed) = txn(store, |tx, sealer| {
                 let own: Option<Vec<u8>> = tx.query_row("SELECT account_id FROM account WHERE id = 1", [], |r| r.get(0)).optional()?;
-                if own.as_deref() != Some(&m.account_id[..]) {
-                    if let Some((old, _)) = &stored {
-                        drop_unlisted_waiting(tx, &m.account_id, old.version, &m.devices)?;
-                    }
-                    prune_contact_sets(tx, sealer, &m.account_id)?;
+                let contact = own.as_deref() != Some(&m.account_id[..]);
+                let late = store_manifest_in(tx, sealer, &m, bytes, stored.as_ref().map(|(m, _)| m), removed, contact, now_ms)?;
+                if contact {
+                    also(tx)?;
+                    // M5a §4.1 (opkinds): a contact complete now goes to the own other devices, and
+                    // so do the records that waited, as records accepted at once would have
+                    crate::syncstore::contact_changed_in(tx, sealer, &m.account_id, &late, now_ms)?;
+                    return Ok((late, None));
                 } else if let Some((old, _)) = &stored {
                     // an own device linked since: it must show it holds every Unblock row here
                     // before one shrinks (M5a §4.3, Q-S19)
@@ -330,25 +407,26 @@ fn accept_manifest_in(
                     crate::pair::drop_unlisted(tx, &m)?;
                 }
                 also(tx)?;
-                // prekey records that waited for a manifest listing their device (M1a §5.4)
-                check_waiting_prekeys(tx, sealer, &m, now_ms)
+                // an own manifest that removes a device (§3.2 step 4; orch 7812318125 and
+                // 7812439098): the removed device's open links and this device's own are closed
+                if own.is_some() && !removed.is_empty() {
+                    let closed = crate::syncstore::links_closed_by_removal_in(tx, removed, now_ms)?;
+                    return Ok((late, closed));
+                }
+                Ok((late, None))
             })?;
-            if !late.is_empty() {
-                event = Some(IdentityEvent::PrekeysAcceptedLate { account_id: m.account_id, devices: late });
-            }
             if !removed.is_empty() {
                 store.note_key_deletion();
             }
+            event = match closed {
+                Some((revoked_invites, replaced_links)) => Some(IdentityEvent::LinksClosed { revoked_invites, replaced_links, late_prekeys: late }),
+                None if !late.is_empty() => Some(IdentityEvent::PrekeysAcceptedLate { account_id: m.account_id, devices: late }),
+                None => None,
+            };
         }
         ManifestDecision::Duplicate => {}
         ManifestDecision::Conflict => {
-            txn(store, |tx, _| {
-                tx.execute(
-                    "INSERT OR IGNORE INTO manifest_conflict (account_id, version, bytes, received_ms) VALUES (?1, ?2, ?3, ?4)",
-                    params![&m.account_id[..], m.version as i64, bytes, now_ms as i64],
-                )?;
-                Ok(())
-            })?;
+            txn(store, |tx, _| note_conflict_in(tx, &m, bytes, now_ms))?;
             event = Some(IdentityEvent::ManifestConflict { account_id: m.account_id });
         }
     }
@@ -623,7 +701,12 @@ pub fn accept_prekey(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now
     let stored = stored_prekey_created(store.conn(), account_id, &dev)?;
     let (rec, out) = verify_prekey(bytes, &m, stored, secs(now_ms))?;
     if out == PrekeyOutcome::Store {
-        txn(store, |tx, _| store_prekey_row(tx, account_id, &rec, bytes))?;
+        txn(store, |tx, sealer| {
+            store_prekey_row(tx, account_id, &rec, bytes)?;
+            // M5a §4.1 (opkinds): a contact's record follows it to the own other devices
+            crate::syncstore::contact_changed_in(tx, sealer, account_id, &[rec.device_id], now_ms)?;
+            Ok(())
+        })?;
     }
     Ok(out)
 }
@@ -828,7 +911,7 @@ pub fn create_invite(store: &mut Store, account: &Account, kind: InviteKind, opt
     let mut pk_rk = rk.to_vec();
     pk_rk.extend_from_slice(&1u32.to_be_bytes());
     let pk_sealed = s.seal(rng, "invite_prekey", "seed_sealed", &pk_rk, pk_seed.expose_secret())?;
-    txn(store, |tx, _| {
+    txn(store, |tx, sealer| {
         tx.execute(
             "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)",
@@ -844,6 +927,8 @@ pub fn create_invite(store: &mut Store, account: &Account, kind: InviteKind, opt
                 params![invite_id, FloodState::new(now_ms).ring_bytes(), (now_ms / 3_600_000) as i64, min_work],
             )?;
         }
+        // M5a §4.1: the other own devices get the link (opkinds)
+        crate::syncstore::invite_made_in(tx, sealer, invite_id, now_ms)?;
         Ok(())
     })?;
     let link = Invite { kind, account_id: account.account_id, seed: InviteSeed::from_bytes(*seed.expose_secret()), expiry: expiry_min, nodes: vec![], hints: Default::default() };
@@ -870,6 +955,23 @@ fn reseal_bundle(store: &mut Store, account: &Account, invite_id: i64, rng: &mut
     let sealed = seal_bundle(&b, &sec.bundle_key, rng)?;
     txn(store, |tx, _| Ok(tx.execute("UPDATE invite SET bundle_sealed = ?1 WHERE invite_id = ?2", params![sealed, invite_id])?))?;
     Ok(())
+}
+
+/// Seals a reusable invite's bundle again with this account (M5a §4.2, opkinds): one another own
+/// device made reaches this device without a bundle, and its prekeys come by their own ops. True
+/// if a bundle was sealed: an open reusable invite with a seed and a prekey held here.
+pub fn reseal_invite(store: &mut Store, account: &Account, invite_tag: &[u8; 8], rng: &mut dyn CryptoRng) -> Result<bool> {
+    let id: Option<i64> = store
+        .conn()
+        .query_row(
+            "SELECT invite_id FROM invite WHERE invite_tag = ?1 AND kind = 2 AND state = 1 AND length(seed_sealed) > 0 AND EXISTS (SELECT 1 FROM invite_prekey p WHERE p.invite_id = invite.invite_id)",
+            [&invite_tag[..]],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = id else { return Ok(false) };
+    reseal_bundle(store, account, id, rng)?;
+    Ok(true)
 }
 
 /// SQL condition on an `invite` row: something that came through the link is still under way, so
@@ -925,7 +1027,7 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
     let reusable: Vec<(i64, u32, i64)> = {
         let mut st = store.conn().prepare(
             "SELECT i.invite_id, p.prekey_id, p.created_s FROM invite i JOIN invite_prekey p ON p.invite_id = i.invite_id \
-             WHERE i.kind = 2 AND i.state = 1 AND p.prekey_id = (SELECT max(prekey_id) FROM invite_prekey q WHERE q.invite_id = i.invite_id)",
+             WHERE i.kind = 2 AND i.state = 1 AND i.creator_device_id IS NULL AND p.prekey_id = (SELECT max(prekey_id) FROM invite_prekey q WHERE q.invite_id = i.invite_id)",
         )?;
         let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         it.collect::<core::result::Result<_, _>>()?
@@ -939,7 +1041,7 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
             let mut rk = (invite_id as u64).to_be_bytes().to_vec();
             rk.extend_from_slice(&new_id.to_be_bytes());
             let sealed = store.sealer().seal(rng, "invite_prekey", "seed_sealed", &rk, seed.expose_secret())?;
-            txn(store, |tx, _| {
+            txn(store, |tx, sealer| {
                 tx.execute(
                     "UPDATE invite_prekey SET superseded_ms = ?1, delete_after_ms = ?2 WHERE invite_id = ?3 AND prekey_id = ?4",
                     params![now_ms as i64, (now_ms + ms_of(REUSABLE_PREKEY_GRACE)) as i64, invite_id, pid],
@@ -953,6 +1055,8 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
                     "INSERT INTO invite_prekey (invite_id, prekey_id, created_s, pub, seed_sealed) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![invite_id, new_id, secs(now_ms) as i64, &pubk[..], sealed],
                 )?;
+                // M5a §4.1: the new prekey and those it superseded (opkinds)
+                crate::syncstore::invite_rotated_in(tx, sealer, invite_id, now_ms + ms_of(REUSABLE_PREKEY_GRACE), now_ms)?;
                 Ok(())
             })?;
             reseal_bundle(store, account, invite_id, rng)?;
@@ -961,6 +1065,8 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
     }
     let graced = txn(store, |tx, _| {
         clamp_deadlines(tx, "invite_prekey", now_ms, ms_of(REUSABLE_PREKEY_GRACE))?;
+        // M5a §4.4: their ops' rows go at the times the ops carry, on every own device alike
+        crate::syncstore::invite_rows_due_in(tx, now_ms)?;
         Ok(tx.execute("DELETE FROM invite_prekey WHERE delete_after_ms IS NOT NULL AND delete_after_ms <= ?1", [now_ms as i64])?)
     })?;
     if expired + graced > 0 {
@@ -972,13 +1078,22 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
 /// Revokes a reusable invite (M1a §6.8): prekeys, seed, bundle and stored requests deleted.
 pub fn revoke_invite(store: &mut Store, invite_id: i64, now_ms: u64) -> Result<()> {
     txn(store, |tx, _| {
-        tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [invite_id])?;
-        tx.execute("DELETE FROM request WHERE invite_id = ?1", [invite_id])?;
-        tx.execute("UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'', access_key_sealed = NULL WHERE invite_id = ?1", [invite_id])?;
+        close_invite_in(tx, invite_id)?;
+        // M5a §4.1: revoked on every own device (opkinds)
+        crate::syncstore::invite_revoked_in(tx, invite_id, now_ms)?;
         Ok(())
     })?;
     store.note_key_deletion();
     store.checkpoint(now_ms)?;
+    Ok(())
+}
+
+/// The rows of a revoked invite (M1a §6.8): its prekeys, seed, bundle, access key and stored
+/// requests go, and it is state 4.
+pub(crate) fn close_invite_in(tx: &Transaction<'_>, invite_id: i64) -> Result<()> {
+    tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [invite_id])?;
+    tx.execute("DELETE FROM request WHERE invite_id = ?1", [invite_id])?;
+    tx.execute("UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'', access_key_sealed = NULL WHERE invite_id = ?1", [invite_id])?;
     Ok(())
 }
 
@@ -1196,7 +1311,8 @@ pub fn process_request(store: &mut Store, account: &Account, request: &[u8], ope
             return Ok((Dropped("invite not open"), None));
         }
         let dup: i64 = store.conn().query_row("SELECT count(*) FROM request WHERE request_id = ?1", [&request_id[..]], |r| r.get(0))?;
-        if dup > 0 {
+        // one already answered on an own device (M5a §4.2, `RequestDone`) is not stored again
+        if dup > 0 || crate::syncstore::request_done(store.conn(), &request_id)? {
             return Ok((Dropped("duplicate request"), None));
         }
     }
@@ -1227,6 +1343,8 @@ pub fn process_request(store: &mut Store, account: &Account, request: &[u8], ope
                 params![invite_id, &body.requester_id[..], &dh[..], &request_id[..], &opened.ack, now_ms as i64],
             )?;
             tx.execute("UPDATE invite SET state = 2 WHERE invite_id = ?1", [invite_id])?;
+            // M5a §4.1: the other own devices show it used (opkinds)
+            crate::syncstore::invite_changed_in(tx, seal, invite_id, now_ms)?;
             Ok(sid)
         })?;
         // after the commit: the prekey goes
@@ -1402,14 +1520,21 @@ pub fn accept_request(store: &mut Store, request_id: &[u8; 16], now_ms: u64, rng
     let sid = txn(store, |tx, seal| {
         let sid = create_provisional(tx, seal, rng, &requester, &name, invite_id, &u.device_id, &u.dik_pub, u.ids, &u.session_state, now_ms)?;
         tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])?;
+        // M5a §4.2: it leaves the other own devices' lanes (opkinds)
+        crate::syncstore::request_done_in(tx, request_id, now_ms)?;
         Ok(sid)
     })?;
     Ok((requester, sid, u.session_state))
 }
 
-/// The user declines a stored request.
-pub fn decline_request(store: &mut Store, request_id: &[u8; 16]) -> Result<()> {
-    txn(store, |tx, _| Ok(tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])?))?;
+/// The user declines a stored request. It leaves the other own devices' lanes too (M5a §4.2).
+pub fn decline_request(store: &mut Store, request_id: &[u8; 16], now_ms: u64) -> Result<()> {
+    txn(store, |tx, _| {
+        if tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])? > 0 {
+            crate::syncstore::request_done_in(tx, request_id, now_ms)?;
+        }
+        Ok(())
+    })?;
     store.note_key_deletion();
     Ok(())
 }
@@ -1488,6 +1613,10 @@ pub struct Proven {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settled {
     pub proven: Vec<Proven>,
+    /// What [`accept_manifest`] reported for the manifest that a session brought ([`confirm_claim`]),
+    /// so a prekey record that waited for it is told as for any contact
+    /// ([`IdentityEvent::PrekeysAcceptedLate`]; orch, 7966065250).
+    pub event: Option<IdentityEvent>,
 }
 
 /// Checks the claims to be `account` (all of them: `None`) against the manifest held for it, from
@@ -1497,18 +1626,20 @@ pub struct Settled {
 /// One that the manifest contradicts stays as it is: if it ended here, whoever made it would see
 /// its messages no longer acknowledged, and so that the account is a contact here. It ends with the
 /// manifest its own session brings ([`confirm_claim`]), or with its time (orch, 8005889815, point 6).
-pub fn settle_claims(store: &mut Store, account: Option<&[u8; 32]>) -> Result<Settled> {
+pub fn settle_claims(store: &mut Store, account: Option<&[u8; 32]>, now_ms: u64) -> Result<Settled> {
     let claims = load_claims(store.conn(), account)?;
     if claims.is_empty() {
         return Ok(Settled::default());
     }
-    txn(store, |tx, _| {
+    txn(store, |tx, sealer| {
         let mut out = Settled::default();
         for c in &claims {
             let Some((dev, dik)) = &c.device else { continue };
             let Some((m, _)) = load_manifest_in(tx, &c.account)? else { continue };
             if claim_verdict(&m, dev, dik) == Some(true) {
                 out.proven.push(prove_in(tx, c, dev)?);
+                // the own other devices hear of the contact once it is whole (M5a §4.1)
+                crate::syncstore::contact_changed_in(tx, sealer, &c.account, &[], now_ms)?;
             }
         }
         Ok(out)
@@ -1584,12 +1715,14 @@ pub fn confirm_claim(store: &mut Store, contact: &[u8; 32], manifest_bytes: &[u8
         _ => false,
     };
     if listed {
-        match accept_manifest(store, manifest_bytes, Some(&c.account), now_ms) {
+        let event = match accept_manifest(store, manifest_bytes, Some(&c.account), now_ms) {
+            Ok((_, event)) => event,
             // the one here is newer and stands: it decides below
-            Ok(_) | Err(IdentityError::StaleVersion { .. } | IdentityError::RevivedDevice) => {}
+            Err(IdentityError::StaleVersion { .. } | IdentityError::RevivedDevice) => None,
             Err(e) => return Err(e),
-        }
-        let settled = settle_claims(store, Some(&c.account))?;
+        };
+        let mut settled = settle_claims(store, Some(&c.account), now_ms)?;
+        settled.event = event;
         if settled.proven.iter().any(|p| p.from == c.contact) {
             return Ok(Ok(settled));
         }
@@ -1603,10 +1736,10 @@ pub fn confirm_claim(store: &mut Store, contact: &[u8; 32], manifest_bytes: &[u8
     Ok(Err(IdentityEvent::RequestIdentityMismatch { claimed: c.account }))
 }
 
-/// [`confirm_claim`] for the oldest claim to be `claimed`.
-pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes: &[u8], now_ms: u64) -> Result<core::result::Result<(), IdentityEvent>> {
+/// [`confirm_claim`] for the oldest claim to be `claimed`. `Ok(Ok(event))`: [`Settled::event`].
+pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes: &[u8], now_ms: u64) -> Result<core::result::Result<Option<IdentityEvent>, IdentityEvent>> {
     let Some(c) = claims_of(store.conn(), claimed)?.into_iter().next() else { return Err(IdentityError::Corrupt("no provisional contact")) };
-    Ok(confirm_claim(store, &c.contact, manifest_bytes, now_ms)?.map(|_| ()))
+    Ok(confirm_claim(store, &c.contact, manifest_bytes, now_ms)?.map(|s| s.event))
 }
 
 /// Deletes an unproven contact with all it had here (M1a §6.9). The caller deletes its mailbox
@@ -1643,7 +1776,7 @@ pub(crate) fn drop_claims(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result
 
 fn drop_contact(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
     txn(store, |tx, _| drop_contact_in(tx, account_id))?;
-    store.relay().drop_bucket(BucketKind::Mailbox, account_id)?;
+    crate::mailbox_store::drop_owner_bucket(store, account_id);
     store.note_key_deletion();
     Ok(())
 }
@@ -1754,6 +1887,7 @@ pub fn accept_contact_aks(store: &mut Store, account_id: &[u8; 32], name: &str, 
             params![&account_id[..], v, mv, from, set.effective_epoch as i64, i64::from(set.intro_key.is_some()), sealed, now_ms as i64],
         )?;
         prune_contact_sets(tx, sealer, account_id)?;
+        crate::syncstore::contact_changed_in(tx, sealer, account_id, &[], now_ms)?;
         let kept: Option<i64> =
             tx.query_row("SELECT 1 FROM address_key_set WHERE account_id = ?1 AND aks_version = ?2 AND from_device IS ?3", params![&account_id[..], v, from], |r| r.get(0)).optional()?;
         Ok(kept.is_some())
@@ -1787,7 +1921,7 @@ fn drop_unlisted_waiting(tx: &Transaction<'_>, account_id: &[u8; 32], held: u64,
 /// Keeps a contact's two highest usable pairs, one set for each ([`usable_rows`]), and, per
 /// sending device still in the held manifest, its highest waiting set; deletes the rest (step 6a,
 /// [`accept_contact_aks`]).
-fn prune_contact_sets(tx: &Transaction<'_>, sealer: &ColumnSealer, account_id: &[u8; 32]) -> Result<()> {
+pub(crate) fn prune_contact_sets(tx: &Transaction<'_>, sealer: &ColumnSealer, account_id: &[u8; 32]) -> Result<()> {
     let manifest: Option<Vec<u8>> = tx.query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
     let (held, devices): (Option<u64>, Vec<[u8; DEVICE_ID_LEN]>) = match manifest {
         Some(b) => {
@@ -1907,6 +2041,11 @@ pub fn current_aks_version(store: &Store, account_id: &[u8; 32]) -> Result<Optio
 /// `account_id`'s sets of its `n` highest usable pairs, highest first, one for each (step 6a).
 pub fn usable_aks(store: &Store, account_id: &[u8; 32], n: usize) -> Result<Vec<AddressKeySet>> {
     usable_rows(store.conn(), store.sealer(), account_id, n)?.iter().map(|r| open_aks_row(store.conn(), store.sealer(), account_id, r)).collect()
+}
+
+/// [`usable_aks`] on a connection (inside a transaction).
+pub(crate) fn usable_aks_conn(conn: &Connection, sealer: &ColumnSealer, account_id: &[u8; 32], n: usize) -> Result<Vec<AddressKeySet>> {
+    usable_rows(conn, sealer, account_id, n)?.iter().map(|r| open_aks_row(conn, sealer, account_id, r)).collect()
 }
 
 /// `account_id`'s current address key set (the highest usable pair), public part.
@@ -2081,7 +2220,7 @@ pub(crate) fn drop_contact_sessions(tx: &Transaction<'_>, account_id: &[u8; 32])
 /// held, is deleted (M5a §5.6).
 pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
     txn(store, |tx, _| block_rows(tx, account_id, source, now_ms))?;
-    store.relay().drop_bucket(BucketKind::Mailbox, account_id)?;
+    crate::mailbox_store::drop_owner_bucket(store, account_id);
     store.note_key_deletion();
     Ok(())
 }
@@ -2258,46 +2397,35 @@ pub fn held_mailbox_keys(store: &Store, epoch: u64) -> Result<HeldMailboxKeys> {
 /// the `MailboxAsk`s to send (to every device of that contact); the caller also sends each released
 /// mailbox its `MailboxRelease`.
 pub fn apply_mailbox_plan(store: &mut Store, plan: &crate::mailbox::SlotPlan, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<([u8; 32], hp_wire::sync::MailboxAsk)>> {
+    txn(store, |tx, sealer| apply_mailbox_plan_tx(tx, sealer, plan, now_ms, rng))
+}
+
+/// [`apply_mailbox_plan`] in the caller's transaction, with the ops that tell the own other devices.
+pub(crate) fn apply_mailbox_plan_tx(tx: &Transaction<'_>, sealer: &ColumnSealer, plan: &crate::mailbox::SlotPlan, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<([u8; 32], hp_wire::sync::MailboxAsk)>> {
     let epoch = aks::tag_epoch(now_ms);
-    let mut released = Vec::with_capacity(plan.release.len());
-    let mut next = next_held_id(store)?;
+    let until = aks::release_until(epoch);
+    let mut next = next_held_id_tx(tx)?;
     for (slot, acc) in &plan.release {
-        let row: Option<Vec<u8>> = store
-            .conn()
-            .query_row("SELECT key_sealed FROM mailbox_own WHERE slot = ?1 AND account_id = ?2", params![slot, &acc[..]], |r| r.get(0))
-            .optional()?;
+        let row: Option<Vec<u8>> = tx.query_row("SELECT key_sealed FROM mailbox_own WHERE slot = ?1 AND account_id = ?2", params![slot, &acc[..]], |r| r.get(0)).optional()?;
         let Some(sealed) = row else { return Err(IdentityError::InvalidInput("released mailbox not in its slot")) };
-        let key = store.sealer().open_array::<32>("mailbox_own", "key_sealed", &[*slot], &sealed)?;
-        released.push((*slot, seal_held(store, &mut next, key.expose_secret(), rng)?));
+        let key = sealer.open_array::<32>("mailbox_own", "key_sealed", &[*slot], &sealed)?;
+        hold_tx(tx, sealer, rng, &mut next, key.expose_secret(), HELD_LISTEN, Some(until), until, epoch)?;
+        tx.execute("DELETE FROM mailbox_own WHERE slot = ?1", [slot])?;
     }
     let mut asks = Vec::with_capacity(plan.ask.len());
-    let mut seals = Vec::with_capacity(plan.ask.len());
     for (slot, acc) in &plan.ask {
         if u32::from(*slot) >= MAILBOXES_MAX {
             return Err(IdentityError::InvalidInput("mailbox slot"));
         }
-        if is_blocked(store, acc)? {
+        if tx.query_row("SELECT 1 FROM blocklist WHERE account_id = ?1", [&acc[..]], |_| Ok(())).optional()?.is_some() {
             continue;
         }
         let key = new_key32(rng);
-        seals.push((*slot, *acc, store.sealer().seal(rng, "mailbox_own", "key_sealed", &[*slot], key.expose_secret())?));
+        let sealed = sealer.seal(rng, "mailbox_own", "key_sealed", &[*slot], key.expose_secret())?;
+        tx.execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, 1, ?4)", params![slot, &acc[..], sealed, now_ms as i64])?;
         asks.push((*acc, hp_wire::sync::MailboxAsk { slot: *slot, key, quota: MAILBOX_QUOTA_PER_OWNER }));
     }
-    let until = aks::release_until(epoch);
-    txn(store, |tx, _| {
-        for (slot, h) in &released {
-            insert_held(tx, h, HELD_LISTEN, Some(until), until, epoch)?;
-            tx.execute("DELETE FROM mailbox_own WHERE slot = ?1", [slot])?;
-        }
-        for (slot, acc, sealed) in &seals {
-            tx.execute(
-                "INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, 1, ?4)",
-                params![slot, &acc[..], sealed, now_ms as i64],
-            )?;
-        }
-        prune_held(tx, epoch)?;
-        Ok(())
-    })?;
+    prune_held(tx, epoch)?;
     Ok(asks)
 }
 
@@ -2901,7 +3029,8 @@ pub struct Revocation {
 }
 
 /// Revokes another own device (M5a §3.2) in one transaction: the manifest without it, an address
-/// key set rotated at once with new keys for every mailbox, every open invite revoked, and the
+/// key set rotated at once with new keys for every mailbox, every open invite revoked (each with
+/// its `InviteRevoked` for the own devices left), and the
 /// device's sessions, skipped keys and prekey record deleted. The caller sends what it returns.
 /// The manifest carries its `manifest_publish_pending` mark and the set its `rotation_unsent`
 /// mark, so both still go out after a stop before the commit of their sends (step 6a).
@@ -2982,7 +3111,8 @@ pub fn commit_revocation(store: &mut Store, account: &Account, device_id: &[u8; 
         v.iter().map(|b| arr(b, "account_id")).collect::<Result<_>>()?
     };
 
-    // step 4: invites (Q4: reusable links are replaced, so every open link is revoked)
+    // step 4: invites (Q4: reusable links are replaced, so every open link is revoked; each
+    // with its `InviteRevoked`, ruling D)
     let open: Vec<(i64, i64, Option<String>, i64, bool)> = {
         let mut st = store.conn().prepare("SELECT invite_id, kind, label, expiry_min, access_key_sealed IS NOT NULL FROM invite WHERE state = 1 ORDER BY invite_id")?;
         let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
@@ -3026,10 +3156,11 @@ pub fn commit_revocation(store: &mut Store, account: &Account, device_id: &[u8; 
         // commit of its sends must not leave the contacts on the set the revoked device knows
         mark_set_unsent(tx, new.set.aks_version as i64, !mbox_seals.is_empty())?;
         store_mailbox_keys(tx, &mbox_seals, now_ms)?;
+        // ruling D (orch 7812439098): each link closed here goes as an `InviteRevoked` to the own
+        // devices of the new manifest, so the maker of a single-use one stops answering it too
         for (id, ..) in &open {
-            tx.execute("DELETE FROM invite_prekey WHERE invite_id = ?1", [id])?;
-            tx.execute("DELETE FROM request WHERE invite_id = ?1", [id])?;
-            tx.execute("UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'', access_key_sealed = NULL WHERE invite_id = ?1", [id])?;
+            close_invite_in(tx, *id)?;
+            crate::syncstore::invite_revoked_in(tx, *id, now_ms)?;
         }
         delete_device_state(tx, &account.account_id, device_id)?;
         Ok(())
@@ -3350,7 +3481,7 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
     })?;
     // a blocked owner is not served (M5a §5.6)
     for b in &backup.blocks {
-        store.relay().drop_bucket(BucketKind::Mailbox, &b.account_id)?;
+        crate::mailbox_store::drop_owner_bucket(store, &b.account_id);
     }
     store.checkpoint(now_ms)?;
     Ok(RestoredV2 { manifest, old_aks_version: v, old_listen_until_epoch: old_until, aks: new.set, contacts: order, mailbox_asks, left_out: backup.left_out })

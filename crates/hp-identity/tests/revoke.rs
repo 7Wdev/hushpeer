@@ -181,7 +181,7 @@ fn a_revocation_signed_from_a_manifest_that_changed_meanwhile_or_not_this_revoca
     let (inv, _) = account::create_invite(&mut a.store, &a.account, InviteKind::SingleUse, InviteOptions::default(), T0, &mut a.rng).unwrap();
     let (cur, base) = account::revocation_base(&a.store, &a.account, &dev2.device_id).unwrap();
     let signed = hp_identity::manifest::revoke_device(&keys.aik, &cur, &dev2.device_id, T0 / 1000, &mut a.rng).unwrap();
-    let unchanged = |a: &Node, what: &str| {
+    let unchanged = |a: &Node, inv: i64, what: &str| {
         assert_eq!(count(a, "SELECT count(*) FROM address_key_set"), 1, "{what}: no new set");
         assert_eq!(count(a, &format!("SELECT state FROM invite WHERE invite_id = {inv}")), 1, "{what}: the invite stays open");
         assert_eq!(count(a, "SELECT count(*) FROM manifest_publish_pending"), 0, "{what}: nothing to publish");
@@ -196,15 +196,19 @@ fn a_revocation_signed_from_a_manifest_that_changed_meanwhile_or_not_this_revoca
     let theirs = build_manifest(&kb.aik, cb.devices.clone(), vec![dev2.device_id], cb.version, T0 / 1000, &mut b.rng).unwrap();
     let e = account::commit_revocation(&mut a.store, &a.account, &dev2.device_id, &base, &theirs, T0, &mut a.rng);
     assert!(matches!(e, Err(IdentityError::WrongAccountId)), "{:?}", e.err());
-    unchanged(&a, "not this revocation");
+    unchanged(&a, inv, "not this revocation");
     // the stored manifest changes meanwhile (a newer own manifest arrived): refused
     let mut devs = cur.devices.clone();
     devs.retain(|d| d.device_id != dev3.device_id);
     let newer = build_manifest(&keys.aik, devs, vec![dev3.device_id], cur.version, T0 / 1000 + 5, &mut a.rng).unwrap();
     account::accept_manifest(&mut a.store, &newer, Some(&me), T0).unwrap();
+    // that manifest removes a device, so it closed the link this device had made (M5a §3.2 step 4,
+    // `revoke_links.rs`); a link made after it is what the refused commit must leave open
+    assert_eq!(count(&a, &format!("SELECT state FROM invite WHERE invite_id = {inv}")), 4);
+    let (inv, _) = account::create_invite(&mut a.store, &a.account, InviteKind::SingleUse, InviteOptions::default(), T0, &mut a.rng).unwrap();
     let e = account::commit_revocation(&mut a.store, &a.account, &dev2.device_id, &base, &signed, T0, &mut a.rng);
     assert!(matches!(e, Err(IdentityError::StaleVersion { .. })), "{:?}", e.err());
-    unchanged(&a, "a manifest that changed meanwhile");
+    unchanged(&a, inv, "a manifest that changed meanwhile");
     assert_eq!(account::load_manifest(&a.store, &me).unwrap().unwrap().1, newer);
     // signed again from the current manifest: it commits
     let (cur, base) = account::revocation_base(&a.store, &a.account, &dev2.device_id).unwrap();
