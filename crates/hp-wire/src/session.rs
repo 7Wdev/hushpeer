@@ -647,6 +647,8 @@ pub mod ctype {
     /// messages that an own device holds, offered to a newly linked own device. Between own
     /// devices only, in the contact's conversation. A control type, never shown.
     pub const HAVE_IDS: u8 = 0x1B;
+    /// M5a §6.1: `sync::MailboxBackupHeld`, a mailbox's answer to a whole backup post or a retag.
+    pub const MAILBOX_BACKUP_HELD: u8 = 0x1C;
     /// M5a §4.6: `pair::PairKeyMsg`, the key by which two own devices prove a link to each other, or
     /// its confirmation. From one own device to the other, in the own conversation; never a sync
     /// op, which would reach the third device. A control type, never shown. (`0x1C` is
@@ -774,6 +776,7 @@ pub enum Content {
     MailboxBackup,
     /// A valid `sync::MailboxBackupRetag` (decode the payload with `MailboxBackupRetag::decode`).
     MailboxBackupRetag,
+    MailboxBackupHeld(crate::sync::MailboxBackupHeld),
     /// M5a §4.5: the message ids an own device offers.
     HaveIds(Vec<[u8; 8]>),
     /// A valid `pair::PairKeyMsg` (it may hold the key; decode the payload with
@@ -928,6 +931,7 @@ impl Content {
                 crate::sync::MailboxBackupRetag::decode(r.bytes(p.len())?)?;
                 Content::MailboxBackupRetag
             }
+            ctype::MAILBOX_BACKUP_HELD => Content::MailboxBackupHeld(crate::sync::MailboxBackupHeld::decode(r.bytes(p.len())?)?),
             ctype::HAVE_IDS => Content::HaveIds(ids(&mut r, HAVE_IDS_MAX as u8)?),
             ctype::PAIR_KEY => {
                 crate::pair::PairKeyMsg::decode(r.bytes(p.len())?)?;

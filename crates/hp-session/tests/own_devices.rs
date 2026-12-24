@@ -333,6 +333,46 @@ fn mailbox_objects_go_to_the_contact_only_and_come_from_contacts_only() {
     assert!(controls(&got).is_empty());
 }
 
+/// M5a §6.1 (6e A and B): backup objects travel on one device's live link, so they are sealed for
+/// that device alone; the mailbox answers the posting device alone.
+#[test]
+fn a_mailbox_object_can_go_to_one_device_of_the_contact() {
+    let mut w = World::new();
+    let b2 = dev(4, B);
+    let k2 = known(&b2);
+    w.e.known.push(k2.clone());
+    w.e.setup(&k2, None, 0, &mut w.re).unwrap();
+    let retag = obj(ctype::MAILBOX_BACKUP_RETAG, unhex(include_str!("../../hp-wire/tests/vectors/mbox_backup_retag.hex")));
+    let held = obj(ctype::MAILBOX_BACKUP_HELD, unhex(include_str!("../../hp-wire/tests/vectors/mbox_backup_held.hex")));
+    // the fan-out names both devices, the send to one device only that one
+    let all: Vec<_> = emits(&w.e.send_content(&B, &retag, 10, &mut w.re).unwrap()).into_iter().filter_map(|(_, t)| t).collect();
+    assert!(all.contains(&BD) && all.contains(&[4; 16]));
+    let ev = w.e.send_mailbox_to(&B, &BD, &retag, 10, &mut w.re).unwrap();
+    assert!(!emits(&ev).is_empty() && emits(&ev).iter().all(|(_, t)| *t == Some(BD)));
+    assert_eq!(msgs(&ev), 0);
+    let got = w.to(BD, &ev);
+    assert_eq!(controls(&got), vec![(&A, &E, ctype::MAILBOX_BACKUP_RETAG, retag.payload.clone())]);
+    let ev = w.b.send_mailbox_to(&A, &E, &held, 11, &mut w.rb).unwrap();
+    assert_eq!(emits(&ev).len(), 1, "one envelope, for the posting device");
+    let got = w.to(E, &ev);
+    assert_eq!(controls(&got), vec![(&B, &BD, ctype::MAILBOX_BACKUP_HELD, held.payload.clone())]);
+    assert!(w.e.graphs.get(&B).is_none_or(|g| g.order().is_empty()), "never in the graph");
+    // a device that is not known gets nothing
+    assert!(emits(&w.e.send_mailbox_to(&B, &[9; 16], &retag, 12, &mut w.re).unwrap()).is_empty());
+    // one that claims to be another device's (`orig_device`) is dropped: a post is its device's
+    let dm = hp_wire::session::DeviceMessage { conv_peer: None, orig_device: Some([4; 16]), forward: false, body: hp_wire::session::DmBody::Inline(zeroize::Zeroizing::new(held.encode().unwrap())) };
+    let i = w.b.sessions.iter().position(|s| s.peer_device == E).unwrap();
+    let env = w.b.sessions[i].encrypt(&dm.encode().unwrap(), 11, &mut w.rb, &mut hp_session::NoTrace).unwrap();
+    let got = w.e.deliver(99, &env, 11, &mut w.re);
+    assert_eq!((results(&got), controls(&got).len()), (vec!["ok"], 0));
+    // only mailbox objects, only to a contact, and only what the parser takes
+    for (to, c) in [(B, obj(ctype::TEXT, b"hi".to_vec())), (B, sync_block()), (A, sync_block()), (A, retag.clone())] {
+        assert_eq!(w.e.send_mailbox_to(&to, &BD, &c, 12, &mut w.re).err(), Some(SessionError::WrongConversation));
+    }
+    let bad = obj(ctype::MAILBOX_BACKUP_HELD, vec![0; 12]);
+    assert_eq!(w.e.send_mailbox_to(&B, &BD, &bad, 12, &mut w.re).err(), Some(SessionError::Malformed));
+}
+
 #[test]
 fn a_message_reaches_the_contact_and_own_devices_in_the_contacts_conversation() {
     let mut w = World::new();

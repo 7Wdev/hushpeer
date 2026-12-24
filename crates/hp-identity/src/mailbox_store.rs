@@ -180,6 +180,16 @@ fn duty_quota(conn: &Connection, owner: &Acc) -> Result<u64> {
     Ok(q.map_or(MAILBOX_QUOTA_PER_OWNER, |q| (q.max(0) as u64).min(MAILBOX_QUOTA_PER_OWNER)))
 }
 
+/// The bucket quota of an owner this device serves now; `None` for a released duty or none (M5a
+/// §6.1: whether its backup is taken).
+pub fn serving_quota(conn: &Connection, owner: &Acc) -> Result<Option<u64>> {
+    let state: Option<u8> = conn.query_row("SELECT state FROM mailbox_duty WHERE owner = ?1", [&owner[..]], |r| r.get(0)).optional()?;
+    if state != Some(SERVING) {
+        return Ok(None);
+    }
+    duty_quota(conn, owner).map(Some)
+}
+
 /// Ends the duty for `owner`, blocked or no longer a contact (§5.6). The caller deletes its bucket
 /// after the commit. Returns whether there was one.
 pub(crate) fn end_duty(tx: &Transaction<'_>, owner: &Acc) -> Result<bool> {

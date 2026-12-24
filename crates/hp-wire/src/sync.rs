@@ -1034,3 +1034,46 @@ impl MailboxBackupRetag {
         Ok(m)
     }
 }
+
+/// `MAILBOX_BACKUP_HELD` (0x1C): `week (4) ‖ post_ms (8) ‖ count (1)`, from a mailbox to the
+/// device that posted: its answer to every whole post and every retag, a refused one too (§6.1).
+/// It names the set the mailbox holds after it: `count` pieces of the post made at `post_ms` (the
+/// `sent_ms` that all its pieces share), under `week`'s tags. With no set, all three are zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MailboxBackupHeld {
+    pub week: u32,
+    pub post_ms: u64,
+    pub count: u8,
+}
+
+impl MailboxBackupHeld {
+    /// The mailbox holds no set.
+    pub const NONE: Self = Self { week: 0, post_ms: 0, count: 0 };
+
+    fn check(&self) -> Result<()> {
+        if usize::from(self.count) > BACKUP_PIECES_MAX {
+            return Err(oor(Field::BackupPiece, 12));
+        }
+        if (self.count == 0) != (self.post_ms == 0) || (self.count == 0 && self.week != 0) {
+            return Err(oor(Field::BackupPiece, 4));
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.check()?;
+        let mut v = Vec::with_capacity(13);
+        v.extend_from_slice(&self.week.to_be_bytes());
+        v.extend_from_slice(&self.post_ms.to_be_bytes());
+        v.push(self.count);
+        Ok(v)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(input);
+        let m = Self { week: r.u32()?, post_ms: r.u64()?, count: r.u8()? };
+        r.finish()?;
+        m.check()?;
+        Ok(m)
+    }
+}

@@ -106,6 +106,54 @@ async fn link_up_frames_in_order_and_one_size() {
     assert!(other.is_empty(), "sizes other than 1252: {other:?}");
 }
 
+/// M5a §6.1: frames sent low arrive whole and in their own order, and never hold up the others: a
+/// frame sent after hundreds of them arrives before most. The sender hears once they are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn low_frames_go_behind_the_others_and_the_sender_hears_when_they_are_gone() {
+    let _g = SERIAL.lock().await;
+    let (a, mut ae) = LinkManager::start(cfg(), Box::new(TestRng::seeded(3)), 0).unwrap();
+    let (b, mut be) = LinkManager::start(cfg(), Box::new(TestRng::seeded(4)), 0).unwrap();
+    a.add_peer(b.local_addrs()[0]);
+    let id = next_up(&mut ae).await;
+    next_up(&mut be).await;
+    const N: u32 = 2_000;
+    a.send_low(id, (0..N).map(|i| *frame(i, 9)).collect());
+    for i in 0..5 {
+        a.send(id, frame(i, 1));
+    }
+    let (mut low, mut others, mut before) = (0, 0, 0);
+    while low < N || others < 5 {
+        match tokio::time::timeout(Duration::from_secs(10), be.recv()).await.expect("timeout").expect("closed") {
+            LinkEvent::Frame { plain, .. } => match decode(&plain[..]) {
+                Some((9, i)) => {
+                    assert_eq!(i, low, "in order");
+                    low += 1;
+                }
+                Some((1, i)) => {
+                    assert_eq!(i, others);
+                    others += 1;
+                    before = low;
+                }
+                _ => {}
+            },
+            LinkEvent::Down { .. } => panic!("link went down"),
+            _ => {}
+        }
+    }
+    eprintln!("{before} of {N} low frames came before the last of the others");
+    assert!(before < N / 2, "the others did not wait for the low ones: {before} of {N} came first");
+    let mut heard = 0;
+    while let Ok(Some(e)) = tokio::time::timeout(Duration::from_millis(500), ae.recv()).await {
+        if let LinkEvent::LowSent { id: l } = e {
+            assert_eq!(l, id);
+            heard += 1;
+        }
+    }
+    assert_eq!(heard, 1, "once");
+    a.shutdown();
+    b.shutdown();
+}
+
 /// `LinkEvent::Up` says which side dialed (M5a: N's `Hello` goes only on a link N dialed).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn up_says_which_side_dialed() {

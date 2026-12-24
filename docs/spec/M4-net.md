@@ -1125,6 +1125,7 @@ A temporary local experiment with minting removed altogether (0-bit stamps accep
 - An end sends only its own value of a link, to whatever contact, and the receiver compares what it gets only with the values that the device whose session brought it would have at the other end of its links, in constant time. A match binds that link, and is answered with this end's value of the link unless that went already.
 - A value that matches no link (it came through a relay, that link closed, or it is this device's own) is met with this end's value of the link the contact's message came on.
 - Bindings are sent only while the contact is in a first contact: a join not yet done, or a provisional contact. Each (contact, link) is sent once, and binding messages are always stamped.
+  *Addendum (M5a step 6e, orch on issue #1, 7797045695 and 7969634348):* a device also offers each direct internet link to a device of its active own mailboxes, once per link, in the session with that device (M5a §6.1). The rules above then hold for that link as for any bound one.
 - The inviter sends its offer, for the link the request came on, in the session it has just accepted, before its acknowledgement. So the joiner can bind before it builds its identity.
 
 *Sender.*
