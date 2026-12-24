@@ -2767,6 +2767,17 @@ pub fn current_mailboxes(store: &Store) -> Result<Vec<OwnMailbox>> {
         .collect()
 }
 
+/// The active mailboxes with the key under which each serves this account (M1b §6.7: which tags its
+/// bundles have).
+pub fn active_mailbox_keys(store: &Store) -> Result<Vec<([u8; 32], SecretBytes<32>)>> {
+    let mut out = Vec::new();
+    for m in current_mailboxes(store)?.into_iter().filter(|m| m.active) {
+        let sealed: Vec<u8> = store.conn().query_row("SELECT key_sealed FROM mailbox_own WHERE slot = ?1", [m.slot], |r| r.get(0))?;
+        out.push((m.account_id, store.sealer().open_array::<32>("mailbox_own", "key_sealed", &[m.slot], &sealed)?));
+    }
+    Ok(out)
+}
+
 // ------------------------------------------------- own-device sync bodies, kind 7 (M5a step 6d)
 
 /// The next free `mailbox_key_held` row id, inside a transaction (as [`next_held_id`]).

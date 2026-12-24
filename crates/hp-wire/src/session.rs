@@ -699,6 +699,9 @@ pub mod ctype {
     /// op, which would reach the third device. A control type, never shown. (`0x1C` is
     /// `MAILBOX_BACKUP_HELD`, step 6e.)
     pub const PAIR_KEY: u8 = 0x1D;
+    /// M1b §6.7: `sync::MailboxFetched`, the bundles that an owner's device has got and gives no ack
+    /// for. To that mailbox's device alone, on its bound link. A control type, never shown.
+    pub const MAILBOX_FETCHED: u8 = 0x1E;
     /// Typing indicator; only inside an Ephemeral device message (M3 spec §6.2).
     pub const TYPING: u8 = 0x0A;
     /// Text with a link preview (M3 spec §6.2).
@@ -817,6 +820,7 @@ pub enum Content {
     MailboxAsk,
     MailboxAnswer { slot: u8, accept: bool },
     MailboxRelease { slot: u8 },
+    MailboxFetched,
     /// A valid `sync::MailboxBackup` (decode the payload with `MailboxBackup::decode`).
     MailboxBackup,
     /// A valid `sync::MailboxBackupRetag` (decode the payload with `MailboxBackupRetag::decode`).
@@ -977,6 +981,10 @@ impl Content {
                 Content::MailboxBackupRetag
             }
             ctype::MAILBOX_BACKUP_HELD => Content::MailboxBackupHeld(crate::sync::MailboxBackupHeld::decode(r.bytes(p.len())?)?),
+            ctype::MAILBOX_FETCHED => {
+                crate::sync::MailboxFetched::decode(r.bytes(p.len())?)?;
+                Content::MailboxFetched
+            }
             ctype::HAVE_IDS => Content::HaveIds(ids(&mut r, HAVE_IDS_MAX as u8)?),
             ctype::PAIR_KEY => {
                 crate::pair::PairKeyMsg::decode(r.bytes(p.len())?)?;

@@ -131,7 +131,7 @@ impl core::fmt::Debug for ControlPayload {
 
 /// M5a: the content types that stay out of the message graph (`SYNC` and the six mailbox types).
 pub fn is_control(ct: u8) -> bool {
-    (ctype::SYNC..=ctype::MAILBOX_BACKUP_RETAG).contains(&ct) || ct == ctype::MAILBOX_BACKUP_HELD
+    (ctype::SYNC..=ctype::MAILBOX_BACKUP_RETAG).contains(&ct) || matches!(ct, ctype::MAILBOX_BACKUP_HELD | ctype::MAILBOX_FETCHED)
 }
 
 /// The types the own conversation carries (M5a §4.1): a `SYNC` op, and the account's own
@@ -1836,6 +1836,13 @@ impl Device {
             return here(None) < HELD_ENVELOPES_MAX as usize;
         }
         here(None) < HELD_ENVELOPES_INVITES as usize && (from == Bringer::Unknown || here(Some(from)) < HELD_ENVELOPES_INVITES as usize / 2)
+    }
+
+    /// Whether this envelope waits here for something else: for its session, or for the rest of its
+    /// object. What waits may still go unused, and a copy of its bundle would be of use then.
+    pub fn waits(&self, env: &[u8]) -> bool {
+        let h = envelope_hash(env);
+        self.held.iter().any(|x| x.env[..] == *env) || self.pending.has(&h) || self.chunks.values().flat_map(|c| c.parts.values().flatten()).any(|c| c.hash == h)
     }
 
     /// The held chunks without a pointer, those of contents whose pointer is here, and those

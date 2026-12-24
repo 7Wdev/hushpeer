@@ -374,6 +374,18 @@ struct Live {
     frag_bundle: HashMap<([u8; 8], u8, [u8; 8]), [u8; 16]>,
     /// This device's tags and the keys of their covers (M1b §6.7).
     covers: Covers,
+    /// M1b §6.7: this device's own mailboxes' tags, by account.
+    own_mbox_tags: HashMap<[u8; 8], [u8; 32]>,
+    /// Bundles under this device's own tag that a mailbox's device brought over its bound link: whose
+    /// mailbox can be told that they were got.
+    from_mailbox: HashMap<[u8; 16], DevKey>,
+    /// Those got without an ack: in this step, to be told once it is committed, and when each mailbox
+    /// device was last told.
+    fetched_now: Vec<(DevKey, [u8; 16])>,
+    fetched: BTreeMap<DevKey, BTreeSet<[u8; 16]>>,
+    fetched_told: HashMap<DevKey, u64>,
+    /// As a mailbox: what devices of served owners said they got, for the router.
+    got_by_owner: Vec<([u8; 32], [u8; 16], Vec<[u8; 16]>)>,
     building: BTreeSet<i64>,
     /// The envelope of each of these rows, to see that the row is still the same when its bundle is
     /// done: the bundle shows it under a cover only.
@@ -1298,6 +1310,12 @@ impl Engine {
             tag_bundle: HashMap::new(),
             frag_bundle: HashMap::new(),
             covers,
+            own_mbox_tags: HashMap::new(),
+            from_mailbox: HashMap::new(),
+            fetched_now: Vec::new(),
+            fetched: BTreeMap::new(),
+            fetched_told: HashMap::new(),
+            got_by_owner: Vec::new(),
             building: BTreeSet::new(),
             building_env: BTreeMap::new(),
             receipts: BTreeMap::new(),
@@ -1610,6 +1628,7 @@ impl Engine {
             trace(format_args!("old tags: {e:?}"));
         }
         live.covers = live.load_covers(now_ms);
+        live.own_mbox_tags = live.load_own_mbox_tags(now_ms);
         tags.extend(live.old_own_tags(now_ms));
         if let Ok(held) = account::held_mailbox_keys(&live.store, live.extra_epoch) {
             let keys = held.recognise.iter().map(|k| SecretBytes::from_array(*k.expose_secret())).collect();
@@ -2942,6 +2961,15 @@ impl Engine {
         }
         let Some(live) = self.live.as_mut() else { return };
         // release
+        for (owner, device, bundles) in std::mem::take(&mut live.got_by_owner) {
+            let outs = live.router.step(RIn::MailboxFetched { owner, device, bundles }, now, &mut *self.plat.rng);
+            live.handle_router(outs, now, &mut *self.plat.rng);
+        }
+        // what was got is written now, so its mailbox may drop it
+        for (k, b) in std::mem::take(&mut live.fetched_now) {
+            live.fetched.entry(k).or_default().insert(b);
+        }
+        live.tell_fetched(now, &mut *self.plat.rng);
         live.repair.lists_released(true);
         live.stats_flow += sync_frames.len() as u64;
         live.frames.extend(sync_frames);
@@ -4805,6 +4833,16 @@ impl Live {
                         self.no_ack_after.push((bundle_id, Taken::No));
                         continue;
                     }
+                    // a mailbox's copy for this very device, on the bound link of that mailbox
+                    if under.kind == CoverKind::Device
+                        && let Some(k) = rl.and_then(|l| self.bound.get(&l))
+                        && tags[1..4].iter().any(|t| self.own_mbox_tags.get(t) == Some(&k.0))
+                    {
+                        if self.from_mailbox.len() > 4096 {
+                            self.from_mailbox.clear();
+                        }
+                        self.from_mailbox.insert(bundle_id, *k);
+                    }
                     self.deliver_link = rl;
                     let tag = self.next_tag;
                     self.next_tag += 1;
@@ -4832,6 +4870,13 @@ impl Live {
                         Taken::No
                     };
                     let has_ack = evs.iter().any(|e| matches!(e, SEv::Ack { tag: Some(t), .. } if *t == tag));
+                    // got before, under another tag: it is consumed without an ack (M1b §6.7)
+                    if got(&["dup"])
+                        && let Some(k) = self.from_mailbox.get(&bundle_id)
+                        && !self.dev.waits(&envelope[..])
+                    {
+                        self.fetched_now.push((*k, bundle_id));
+                    }
                     if !has_ack {
                         self.no_ack_after.push((bundle_id, taken));
                     }
@@ -4869,6 +4914,13 @@ impl Live {
     /// The session layer's events.
     fn session_events(&mut self, evs: Vec<SEv>, api_ev: &mpsc::UnboundedSender<Event>, now: u64) {
         let own = self.account.account_id;
+        // a setup acks the bundles of one day only; the others of it are got without an ack
+        let acked: BTreeSet<([u8; 8], [u8; 8])> = evs.iter().filter_map(|e| if let SEv::FragmentAck { object_id, slot0: Some(t), .. } = e { Some((*object_id, *t)) } else { None }).collect();
+        for (object, slot0) in acked {
+            let others = self.frag_bundle.iter().filter(|((o, _, t), _)| *o == object && *t != slot0).map(|(_, b)| *b);
+            let told: Vec<(DevKey, [u8; 16])> = others.filter_map(|b| Some((*self.from_mailbox.get(&b)?, b))).collect();
+            self.fetched_now.extend(told);
+        }
         for e in evs {
             // M5a §4.6: an own device that something came from (it acknowledges messages too)
             if let SEv::PeerAck { account, device } | SEv::Control { account, device, .. } | SEv::Ephemeral { account, device, .. } = &e
@@ -4989,6 +5041,16 @@ impl Live {
                     }
                     if account != own {
                         self.sighting(account);
+                    }
+                    // M1b §6.7: a served owner's device has these, and gives no ack for them
+                    if ct == ctype::MAILBOX_FETCHED {
+                        if account != own
+                            && let Ok(f) = hp_wire::sync::MailboxFetched::decode(&payload.0)
+                        {
+                            self.got_by_owner.push((account, device, f.bundles));
+                            self.dirty = true;
+                        }
+                        continue;
                     }
                     // M5a §5 (step 6d): a contact's mailbox object goes to the duty driver
                     if let Some(op) = mailbox_op(&own, &account, ct, sent_ms, &payload) {
@@ -6531,6 +6593,47 @@ impl Live {
             }
         }
         c
+    }
+
+    /// The mailbox tags of this account's active mailboxes, for the days of which one may still hold a
+    /// bundle.
+    fn load_own_mbox_tags(&self, now: u64) -> HashMap<[u8; 8], [u8; 32]> {
+        let e = outbound::epoch_of(now);
+        let mut out = HashMap::new();
+        for (acc, key) in account::active_mailbox_keys(&self.store).unwrap_or_default() {
+            for ep in e.saturating_sub(u64::from(hp_wire::consts::COVER_KEY_HOLD))..e.saturating_add(u64::from(hp_wire::consts::TAG_LISTEN_EPOCHS)) {
+                out.insert(hp_crypto::tag(&key, hp_crypto::TagKind::Mailbox, ep), acc);
+            }
+        }
+        out
+    }
+
+    /// M1b §6.7: tells each mailbox device on a bound link which of its bundles were got without an
+    /// ack, at most once a minute: it would keep them for up to 30 days, and bring them at every
+    /// contact.
+    fn tell_fetched(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        if self.fetched.is_empty() {
+            return;
+        }
+        let every = hp_wire::consts::MAILBOX_FETCHED_EVERY.as_millis() as u64;
+        let links: BTreeMap<DevKey, u64> = self.bound.iter().map(|(l, k)| (*k, *l)).collect();
+        for (k, link) in links {
+            if self.fetched_told.get(&k).is_some_and(|t| now < t.saturating_add(every)) {
+                continue;
+            }
+            let Some(ids) = self.fetched.get_mut(&k) else { continue };
+            let bundles: Vec<[u8; 16]> = (0..hp_wire::consts::MAILBOX_FETCHED_MAX).map_while(|_| ids.pop_first()).collect();
+            if ids.is_empty() {
+                self.fetched.remove(&k);
+            }
+            let Ok(payload) = (hp_wire::sync::MailboxFetched { bundles }).encode() else { continue };
+            let c = ContentObject { ctype: ctype::MAILBOX_FETCHED, sent_ms: now, parents: Vec::new(), payload };
+            let Ok(evs) = self.dev.send_mailbox_to(&k.0, &k.1, &c, now, rng) else { continue };
+            // on that link alone: what doesn't go now isn't worth a bundle
+            let _ = self.flow_only(link, evs);
+            self.fetched_told.insert(k, now);
+            self.dirty = true;
+        }
     }
 
     /// The key of the cover for the tag that an outbox row goes under. `None`: there is none now, and

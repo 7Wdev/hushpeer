@@ -255,7 +255,11 @@ fn mailbox_hands_per_device_bundles_only_to_the_addressed_device() {
     let mut mbox = node(7, vec![duty]);
     let mbox_tag = tag(&SecretBytes::from_array([55; 32]), TagKind::Mailbox, T0 / 86_400_000);
     let to5 = tag(&key(5), TagKind::Device(&[5; 16]), T0 / 86_400_000);
-    let x = bundle([to5, mbox_tag, rand_tag(&mut rng), rand_tag(&mut rng), commit_of(&[1; 16])], 1, 8, 2, T0);
+    // under the cover for device 5's tag: a mailbox stores nothing else
+    let tags = [to5, mbox_tag, rand_tag(&mut rng), rand_tag(&mut rng), commit_of(&[1; 16])];
+    let payload = hp_crypto::CoverKey::device(&key(5), &[5; 16], T0 / 86_400_000).cover(&tags, &[1; 400]);
+    let mut x = Bundle::new(BundleKind::Msg, BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: (T0 / 60_000) as u32 + 72 * 60, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(payload)) }).unwrap();
+    x.set_postage_nonce(postage_mint(x.bundle_id(), 4).unwrap());
     let id = *x.bundle_id();
     mbox.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
     assert!(mbox.holds(&id), "stored as mailbox duty");

@@ -126,6 +126,13 @@ pub const MAILBOXES_MAX: u32 = 5;
 pub const MAILBOXES_PER_BUNDLE: u32 = 3;
 /// Mailbox storage per owner (HLD §8.4, D20).
 pub const MAILBOX_QUOTA_PER_OWNER: u64 = 100 * MIB;
+/// What bundles whose cover a mailbox can't check may take of an owner's quota: requests, answers, and
+/// what goes under a set that the mailbox doesn't have (M5a §5.4). Implementation.
+pub const MAILBOX_UNCHECKED_QUOTA: u64 = MIB;
+/// Bundles that one `MAILBOX_FETCHED` names at most (M1b §6.7).
+pub const MAILBOX_FETCHED_MAX: usize = 50;
+/// One of them at most in this time, for each device of a mailbox (M1b §6.7). Implementation.
+pub const MAILBOX_FETCHED_EVERY: Duration = secs(MIN);
 /// Total mailbox storage on a phone (HLD §8.4).
 pub const MAILBOX_TOTAL_CAP_PHONE: u64 = GIB;
 /// Total mailbox storage on a desktop (HLD §8.4).

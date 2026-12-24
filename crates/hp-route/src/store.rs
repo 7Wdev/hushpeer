@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hp_wire::consts::{ANCHOR_HOLD_QUOTA, BUNDLE_LEN, INVITE_TAG_QUOTA, STORE_ITEM_OVERHEAD};
+use hp_wire::consts::{ANCHOR_HOLD_QUOTA, BUNDLE_LEN, INVITE_TAG_QUOTA, MAILBOX_UNCHECKED_QUOTA, STORE_ITEM_OVERHEAD};
 use hp_wire::{Bundle, BundleKind};
 
 /// A device of a mailbox owner: (the owner's account id, the device's id). Never its place in the
@@ -136,6 +136,19 @@ impl Held {
     pub fn commit(&self) -> [u8; 8] {
         self.bundle.tags()[4]
     }
+    /// A hash over the tags and the payload: what of a bundle no carrier can change.
+    fn content(&self) -> Option<[u8; 16]> {
+        let hp_wire::Payload::Sealed(p) = self.bundle.payload() else { return None };
+        let mut m = self.bundle.tags().concat();
+        m.extend_from_slice(&p[..]);
+        let mut c = [0u8; 16];
+        c.copy_from_slice(&hp_crypto::hash(&m)[..16]);
+        Some(c)
+    }
+    /// When a mailbox's copy ends by its header, at most the mailbox's own bound.
+    fn ends(&self) -> u32 {
+        self.bundle.expiry().min(self.stored_expiry_min)
+    }
     /// Whether an `AckRequest` may name this bundle at `now_ms` (M2 §4.4): not before it could have
     /// left this device, or a peer would hear of it before its mix delay is over, and of an own one
     /// before anybody has it.
@@ -192,6 +205,10 @@ pub struct Quotas {
     pub mailbox_total: u64,
 }
 
+/// `Admit::Refused`: the bucket has the same tags and payload under a header as good (M5a §5.4). The
+/// bundle goes on as a stranger's.
+pub const SAME_CONTENT: &str = "same content";
+
 #[derive(Debug)]
 pub enum Admit {
     Stored,
@@ -221,6 +238,12 @@ pub struct Stores {
     /// M5a §5.4: for a bundle in the buckets of several owners, the owners besides the one in its
     /// `StoreKind::Mailbox`. No entry for a bundle in one bucket.
     mailbox_shared: BTreeMap<[u8; 16], BTreeSet<[u8; 32]>>,
+    /// M5a §5.4: what is in an owner's bucket and under a first tag that the mailbox doesn't know, so
+    /// that its cover can't be checked. It takes `MAILBOX_UNCHECKED_QUOTA` of the bucket at most.
+    mailbox_unchecked: BTreeMap<[u8; 32], BTreeSet<(EvictKey, [u8; 16])>>,
+    /// Mailbox bundles by a hash over their tags and payload: whoever carries one can put both under a
+    /// new header.
+    by_content: BTreeMap<[u8; 16], BTreeSet<[u8; 16]>>,
     pub used_own: u64,
     pub used_relay: u64,
     /// M5a: bytes of the own bundles handed on (also in `used_own`). They press on the relay store
@@ -289,9 +312,19 @@ impl Stores {
 
     /// Changes a held bundle (its copies, `handed_on`) and keeps the indexes with it.
     pub fn change(&mut self, id: &[u8; 16], f: impl FnOnce(&mut Held)) {
+        // the buckets besides the one in its `StoreKind`, and what is unchecked
+        let owners: Vec<[u8; 32]> = self.mailbox_owners(id).skip(1).collect();
+        let unchecked: Vec<[u8; 32]> = self.mailbox_owners(id).filter(|o| self.is_unchecked(o, id)).collect();
         if let Some(mut h) = self.remove(id) {
             f(&mut h);
             self.index(*id, &h);
+            for o in owners {
+                self.charge_owner(&o, h.key(), *id);
+                self.mailbox_shared.entry(*id).or_default().insert(o);
+            }
+            for o in unchecked {
+                self.mailbox_unchecked.entry(o).or_default().insert((h.key(), *id));
+            }
             self.held.insert(*id, h);
         }
     }
@@ -315,6 +348,9 @@ impl Stores {
             }
             StoreKind::Mailbox(o) => {
                 self.used_mailbox_total += ITEM_SIZE;
+                if let Some(c) = h.content() {
+                    self.by_content.entry(c).or_default().insert(id);
+                }
                 self.charge_owner(&o, h.key(), id);
             }
             StoreKind::Anchor(c) => {
@@ -341,10 +377,12 @@ impl Stores {
                 self.used_mailbox.remove(o);
             }
         }
-        if let Some(k) = self.mailbox_keys.get_mut(o) {
-            k.remove(&(key, *id));
-            if k.is_empty() {
-                self.mailbox_keys.remove(o);
+        for keys in [&mut self.mailbox_keys, &mut self.mailbox_unchecked] {
+            if let Some(k) = keys.get_mut(o) {
+                k.remove(&(key, *id));
+                if k.is_empty() {
+                    keys.remove(o);
+                }
             }
         }
     }
@@ -375,6 +413,14 @@ impl Stores {
             }
             StoreKind::Mailbox(o) => {
                 self.used_mailbox_total -= ITEM_SIZE;
+                if let Some(c) = h.content()
+                    && let Some(s) = self.by_content.get_mut(&c)
+                {
+                    s.remove(id);
+                    if s.is_empty() {
+                        self.by_content.remove(&c);
+                    }
+                }
                 self.uncharge_owner(&o, h.key(), id);
                 for x in self.mailbox_shared.remove(id).unwrap_or_default() {
                     self.uncharge_owner(&x, h.key(), id);
@@ -509,20 +555,107 @@ impl Stores {
 
     /// M5a §5.4: admits a bundle that matches the mailbox tags of `owners`: into the bucket of each
     /// that takes it under its own quota, as if the others were not served. It is held once, and
-    /// refused only if every one of them refuses it (the first reason is returned).
-    pub fn admit_mailbox(&mut self, id: [u8; 16], mut h: Held, owners: &BTreeSet<[u8; 32]>, q: &Quotas, evicted: &mut Vec<[u8; 16]>) -> Admit {
+    /// refused only if every one of them refuses it (the first reason is returned; `SAME_CONTENT` if
+    /// what is there is as good). `unchecked`: those of the owners for whom its cover couldn't be
+    /// checked.
+    pub fn admit_mailbox(&mut self, id: [u8; 16], mut h: Held, owners: &BTreeSet<[u8; 32]>, unchecked: &BTreeSet<[u8; 32]>, q: &Quotas, evicted: &mut Vec<[u8; 16]>) -> Admit {
         let mut why = None;
         for o in owners {
-            if self.held.contains_key(&id) {
-                self.join_mailbox(&id, o, q, evicted);
+            h.store = StoreKind::Mailbox(*o);
+            let part = unchecked.contains(o);
+            if !self.better_than_its_like(o, &h) {
+                why.get_or_insert(SAME_CONTENT);
                 continue;
             }
-            h.store = StoreKind::Mailbox(*o);
-            if let Admit::Refused(r) = self.admit(id, h.clone(), q, evicted) {
-                why.get_or_insert(r);
+            if part && !self.unchecked_takes(o, h.key()) {
+                why.get_or_insert("unchecked quota");
+                continue;
             }
+            if self.held.contains_key(&id) {
+                if !self.join_mailbox(&id, o, q, evicted) {
+                    continue;
+                }
+            } else if let Admit::Refused(r) = self.admit(id, h.clone(), q, evicted) {
+                why.get_or_insert(r);
+                continue;
+            }
+            if part {
+                self.set_unchecked(&id, o);
+                evicted.extend(self.trim_unchecked(o));
+            }
+            evicted.extend(self.drop_its_like(o, &h));
         }
         if self.held.contains_key(&id) { Admit::Stored } else { Admit::Refused(why.unwrap_or("mailbox quota")) }
+    }
+
+    /// Whether bundle `id` is in the part of `o`'s bucket for what can't be checked.
+    pub fn is_unchecked(&self, o: &[u8; 32], id: &[u8; 16]) -> bool {
+        self.held.get(id).is_some_and(|h| self.mailbox_unchecked.get(o).is_some_and(|k| k.contains(&(h.key(), *id))))
+    }
+
+    /// The bundles in that part.
+    pub fn unchecked_ids(&self, o: &[u8; 32]) -> Vec<[u8; 16]> {
+        self.mailbox_unchecked.get(o).map(|k| k.iter().map(|(_, id)| *id).collect()).unwrap_or_default()
+    }
+
+    /// Counts `id`, which is in the bucket of `o`, towards that part.
+    pub fn set_unchecked(&mut self, id: &[u8; 16], o: &[u8; 32]) {
+        if let Some(key) = self.held.get(id).map(Held::key).filter(|_| self.in_mailbox(id, o)) {
+            self.mailbox_unchecked.entry(*o).or_default().insert((key, *id));
+        }
+    }
+
+    /// Its cover fits a tag that the mailbox knows by now.
+    pub fn set_checked(&mut self, id: &[u8; 16], o: &[u8; 32]) {
+        if let Some(key) = self.held.get(id).map(Held::key)
+            && let Some(k) = self.mailbox_unchecked.get_mut(o)
+        {
+            k.remove(&(key, *id));
+            if k.is_empty() {
+                self.mailbox_unchecked.remove(o);
+            }
+        }
+    }
+
+    /// Whether one more with this key finds a place in that part: a free one, or a lower one's.
+    fn unchecked_takes(&self, o: &[u8; 32], key: EvictKey) -> bool {
+        let Some(k) = self.mailbox_unchecked.get(o) else { return MAILBOX_UNCHECKED_QUOTA >= ITEM_SIZE };
+        (k.len() as u64 + 1) * ITEM_SIZE <= MAILBOX_UNCHECKED_QUOTA || k.first().is_some_and(|(low, _)| key > *low)
+    }
+
+    fn trim_unchecked(&mut self, o: &[u8; 32]) -> Vec<[u8; 16]> {
+        let mut gone = Vec::new();
+        while let Some(k) = self.mailbox_unchecked.get(o).filter(|k| k.len() as u64 * ITEM_SIZE > MAILBOX_UNCHECKED_QUOTA) {
+            let Some(&(_, low)) = k.first() else { break };
+            if self.remove_from_mailbox(&low, o) {
+                gone.push(low);
+            }
+        }
+        gone
+    }
+
+    /// The bundles in `o`'s bucket with the tags and the payload of `h`.
+    fn its_like(&self, o: &[u8; 32], h: &Held) -> Vec<([u8; 16], &Held)> {
+        let ids = h.content().and_then(|c| self.by_content.get(&c));
+        ids.into_iter().flatten().filter(|id| self.in_mailbox(id, o)).filter_map(|id| Some((*id, self.held.get(id)?))).collect()
+    }
+
+    /// M5a §5.4: whoever carries a bundle can put its tags and payload under new headers, each with a
+    /// postage of its own, and every such copy passes the cover. A bucket keeps the one that expires
+    /// last and the one with the most postage. Whether `h` is better than what is there in one of the
+    /// two; with a tie the older one stays.
+    fn better_than_its_like(&self, o: &[u8; 32], h: &Held) -> bool {
+        let there = self.its_like(o, h);
+        there.iter().all(|(_, x)| h.ends() > x.ends()) || there.iter().all(|(_, x)| h.postage_bits > x.postage_bits)
+    }
+
+    /// Takes the others out of the bucket.
+    fn drop_its_like(&mut self, o: &[u8; 32], h: &Held) -> Vec<[u8; 16]> {
+        let there = self.its_like(o, h);
+        let last = there.iter().max_by_key(|(_, x)| (x.ends(), core::cmp::Reverse(x.arrival_seq))).map(|(id, _)| *id);
+        let most = there.iter().max_by_key(|(_, x)| (x.postage_bits, core::cmp::Reverse(x.arrival_seq))).map(|(id, _)| *id);
+        let out: Vec<[u8; 16]> = there.iter().map(|(id, _)| *id).filter(|id| Some(*id) != last && Some(*id) != most).collect();
+        out.into_iter().filter(|id| self.remove_from_mailbox(id, o)).collect()
     }
 
     /// M5a §5.4: puts mailbox bundle `id`, already held, in the bucket of `o` too, if it fits there

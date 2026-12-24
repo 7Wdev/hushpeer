@@ -550,6 +550,16 @@ fn mailbox_content() {
         assert!(MailboxBackupHeld::decode(&h[..n]).is_err(), "{n} bytes");
     }
 
+    // what an owner's device got (M1b §6.7): 1 to 50 bundles
+    let fetched = |n: usize| MailboxFetched { bundles: (0..n).map(|i| pat(i as u8)).collect() };
+    let f = golden("sync_mailbox_fetched", &fetched(3).encode().unwrap());
+    assert_eq!((f.len(), MailboxFetched::decode(&f).unwrap()), (1 + 3 * 16, fetched(3)));
+    assert_eq!(MailboxFetched::decode(&fetched(50).encode().unwrap()).unwrap(), fetched(50));
+    assert!(fetched(0).encode().is_err() && fetched(51).encode().is_err());
+    for bad in [vec![0], vec![51; 1 + 51 * 16], f[..f.len() - 1].to_vec(), [&f[..], &[0]].concat()] {
+        assert!(MailboxFetched::decode(&bad).is_err());
+    }
+
     // each rides in a content object, and the parsed content keeps no secret
     for (t, payload, want) in [
         (ctype::MAILBOX_ASK, a.clone(), Content::MailboxAsk),
@@ -558,17 +568,18 @@ fn mailbox_content() {
         (ctype::MAILBOX_BACKUP, b.clone(), Content::MailboxBackup),
         (ctype::MAILBOX_BACKUP_RETAG, t.clone(), Content::MailboxBackupRetag),
         (ctype::MAILBOX_BACKUP_HELD, h.clone(), Content::MailboxBackupHeld(held)),
+        (ctype::MAILBOX_FETCHED, f.clone(), Content::MailboxFetched),
     ] {
         let c = ContentObject { ctype: t, sent_ms: 1, parents: vec![], payload };
         assert_eq!(Content::parse(&ContentObject::decode(&c.encode().unwrap()).unwrap()).unwrap(), want);
     }
     let bad = ContentObject { ctype: ctype::MAILBOX_ASK, sent_ms: 1, parents: vec![], payload: vec![9; 41] };
     assert!(ContentObject::decode(&bad.encode().unwrap()).is_err());
-    // 0x1B is `HAVE_IDS` (M5a §4.5), 0x1C the mailbox's answer, 0x1D `PAIR_KEY` (§4.6); the next type is the first unknown
-    let unknown = ContentObject { ctype: 0x1E, sent_ms: 1, parents: vec![], payload: vec![] };
+    // 0x1B is `HAVE_IDS` (M5a §4.5), 0x1C the mailbox's answer, 0x1D `PAIR_KEY` (§4.6), 0x1E what an owner's device got; the next type is the first unknown
+    let unknown = ContentObject { ctype: 0x1F, sent_ms: 1, parents: vec![], payload: vec![] };
     assert_eq!(ContentObject::decode(&unknown.encode().unwrap()).unwrap_err().kind, ErrorKind::UnknownType);
     assert_eq!((ctype::SYNC, ctype::MAILBOX_ASK, ctype::MAILBOX_ANSWER, ctype::MAILBOX_RELEASE, ctype::MAILBOX_BACKUP, ctype::MAILBOX_BACKUP_RETAG), (0x15, 0x16, 0x17, 0x18, 0x19, 0x1A));
-    assert_eq!((ctype::HAVE_IDS, ctype::MAILBOX_BACKUP_HELD, ctype::PAIR_KEY), (0x1B, 0x1C, 0x1D));
+    assert_eq!((ctype::HAVE_IDS, ctype::MAILBOX_BACKUP_HELD, ctype::PAIR_KEY, ctype::MAILBOX_FETCHED), (0x1B, 0x1C, 0x1D, 0x1E));
     // the owner's 512 KiB backup (2026-12-12): 73 pieces
     assert_eq!((BACKUP_V2_MAX, BACKUP_PIECES_MAX), (512 * 1024, 73));
 }

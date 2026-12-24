@@ -1296,6 +1296,7 @@ The receiver checks that each message's `MessageMore` pieces follow it, in order
 | `0x1B` | `HAVE_IDS` | `n (1, 1..=HAVE_IDS_MAX) ‖ ids (8 B each)` (§4.5; step 6b) | one own other device, with `self_sync = 1` and `conv_peer` set |
 | `0x1C` | `MAILBOX_BACKUP_HELD` | `week (4) ‖ post_ms (8) ‖ count (1, 0..=BACKUP_PIECES_MAX)`, `week` and `post_ms` zero exactly when `count` is (§6.1; step 6e) | the device that posted or retagged |
 | `0x1D` | `PAIR_KEY` | `00 ‖ made_ms (8) ‖ key (32, non-zero)` gives a key, `01 ‖ made_ms (8)` confirms it (§4.6). No `ver` byte: the first byte is the kind | one own other device, in the own conversation, inline |
+| `0x1E` | `MAILBOX_FETCHED` | `count (1, 1..=50) ‖ bundle_id (16) × count`, in any order (M1b §6.7) | the mailbox's device that brought them, as `Flow` frames on its bound link only |
 
 A content payload is at most 65 535 B (u16), Pointer content included, so every body above fits one: the largest `SyncOp` is a full `SyncList` page, 63 523 B (step 6b); the largest other is a `ContactAdded` with 8 devices and two address key sets, 40 499 B (40 515 B with step 6a's set format `0x03`).
 

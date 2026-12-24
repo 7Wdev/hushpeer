@@ -334,6 +334,11 @@ impl Pending {
         self.checked(f.obj, &f.object_id) || (self.unchecked(f.obj, &f.object_id).next().is_none() && self.pool(of_invites(f.obj)).count() < max as usize)
     }
 
+    /// Whether an envelope with this hash is one of a pending object.
+    pub fn has(&self, hash: &[u8; 16]) -> bool {
+        self.objects.values().any(|o| o.parts.iter().any(|p| &p.hash == hash))
+    }
+
     /// Another bundle of a fragment that is here.
     pub fn count_copy(&mut self, hash: &[u8; 16], slot0: [u8; 8]) {
         let n = self.next;

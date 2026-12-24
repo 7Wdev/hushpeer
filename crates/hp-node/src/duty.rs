@@ -364,7 +364,8 @@ pub(crate) fn router_duties(store: &Store) -> Vec<hp_route::MailboxDuty> {
             owner: d.owner,
             quota: d.quota,
             owner_tag_key: SecretBytes::from_array(*set.tag_key.expose_secret()),
-            prev_tag_keys: prev.map(|s| SecretBytes::from_array(*s.tag_key.expose_secret())).collect(),
+            // the owner has kept that set's tags to the day after it stopped listening on them
+            prev_tag_keys: prev.map(|s| (SecretBytes::from_array(*s.tag_key.expose_secret()), set.effective_epoch.saturating_add(u64::from(hp_wire::consts::AKS_OLD_LISTEN)))).collect(),
             mbox_key: SecretBytes::from_array(*d.key.expose_secret()),
             owner_devices: devices,
             serving: d.serving,
