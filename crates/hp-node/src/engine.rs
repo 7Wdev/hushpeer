@@ -16137,10 +16137,17 @@ mod identity_receipt_tests {
             st.query_map([&self.p.account[..]], |r| r.get::<_, Vec<u8>>(0)).unwrap().map(|r| r.unwrap().try_into().unwrap()).collect()
         }
 
-        /// The outbox rows end with their lifetime.
+        /// The outbox rows end with their lifetime. E's own other device got its own: else its session
+        /// would start anew here (M5a §4.1), in the way of what the tests look at.
         fn expired(&mut self) {
-            self.live().store.conn().execute("DELETE FROM outbox", []).unwrap();
-            self.eng.live.as_mut().unwrap().building.clear();
+            let live = self.eng.live.as_mut().unwrap();
+            live.store.conn().execute("DELETE FROM outbox", []).unwrap();
+            live.building.clear();
+            let own = live.account.account_id;
+            let others: Vec<[u8; 16]> = live.dev.known.iter().filter(|k| k.account == own).map(|k| k.device_id).collect();
+            for sid in others.iter().filter_map(|d| live.dev.active_session(&own, d)).collect::<Vec<_>>() {
+                live.dev.drop_setup(&sid);
+            }
             self.no_worker();
         }
 
