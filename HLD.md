@@ -371,7 +371,7 @@ Every item below is a typed message inside the ratchet (or the group sender-key 
 | Feature | Behaviour |
 |---|---|
 | Text, image, video, voice note | §11 for media. |
-| Reply | Carries the target `message_id` and a 64 B excerpt, so it renders even if the target has not arrived. |
+| Reply | Carries the target `message_id` and no text of the target (the owner, 2026-12-22). Each device builds the quote from its own copy of the message, as it is now: edited text after an edit, no text once it is deleted or has expired, and "not available" when the device does not have it. So a delete reaches every quote, a new device or a later group member gets no deleted text through a reply, and nobody can put words into a quote. It cannot stop someone who has received a message from keeping a copy with a modified app. |
 | Reaction | `{target message_id, emoji, add \| remove}`; one reaction per account per emoji per message; latest in causal order wins. |
 | Edit | `{target, new body}` from the original sender only, within 24 h of the original; receivers show "edited" and keep no earlier versions. An edit that arrives before its target is held until the target arrives. |
 | Delete for everyone | `{target}` from the original sender, or from a group admin for any message in that group. Receivers remove body and media and show a "deleted" marker. Best-effort: it cannot reach a device that never comes back, and a modified app can ignore it; the UI says so on first use. |

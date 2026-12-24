@@ -221,6 +221,29 @@ UPDATE message SET edit_of = substr(body, 14 + 8 * (instr(x'0001020304', substr(
 -- (§4.1); set by the import alone, gone once the history copy has brought the timer's message
 ALTER TABLE conversation ADD COLUMN timer_base_s INTEGER;
 CREATE INDEX message_timer ON message (conv_id, graph_pos) WHERE content_type = 8;   -- the DISAPPEARING rows: which timer a message was sent under (§4.1)
+-- A REPLY names the message it answers, and its row does too: a quote is built from this device's own copy
+-- of that message, so what is shown of a reply changes with it.
+ALTER TABLE message ADD COLUMN reply_to BLOB CHECK (reply_to IS NULL OR length(reply_to) = 8);
+-- The replies already stored carry up to 64 B of the message they answer (hp-wire 0.1.1: target 8, a length,
+-- that text, then the reply's own). The copied text goes; it could be of a deleted message. In a body: ver,
+-- ctype 2, sent_ms (8), n parents (1), 8 n, payload length (2), the payload. `n` and the lengths are read, and
+-- the new length written, by a byte's place in a table of bytes, as SQL has no other way
+CREATE TEMP TABLE reply_fix AS
+  SELECT rowid AS id, body, 12 + 8 * (instr(x'0001020304', substr(body, 11, 1)) - 1) AS at
+  FROM message WHERE substr(body, 1, 2) = x'0102' AND instr(x'0001020304', substr(body, 11, 1)) > 0;
+CREATE TEMP TABLE byte AS
+  WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 255) SELECT i, unhex(printf('%02x', i)) AS b FROM n;
+UPDATE message SET (body, reply_to) = (
+  SELECT CAST(substr(f.body, 1, f.at - 1) || hi.b || lo.b || substr(f.body, f.at + 2, 8) || substr(f.body, f.at + 11 + el.i) AS BLOB), substr(f.body, f.at + 2, 8)
+  FROM reply_fix f
+  JOIN byte el ON el.b = substr(f.body, f.at + 10, 1)
+  JOIN byte hi ON hi.i = (length(f.body) - f.at - 2 - el.i) / 256
+  JOIN byte lo ON lo.i = (length(f.body) - f.at - 2 - el.i) % 256
+  WHERE f.id = message.rowid)
+  WHERE rowid IN (SELECT f.id FROM reply_fix f JOIN byte el ON el.b = substr(f.body, f.at + 10, 1) WHERE length(f.body) > f.at + 10 + el.i);
+DROP TABLE reply_fix;
+DROP TABLE byte;
+CREATE INDEX message_reply_to ON message (conv_id, reply_to) WHERE reply_to IS NOT NULL;
 CREATE INDEX message_edit_of ON message (conv_id, edit_of) WHERE edit_of IS NOT NULL;
 -- §2.5 step 6 (orch, issue #1, 7808478619 and 7808579486): a completed setup held until its
 -- account's manifest lists the claimed device, so the hold survives a restart. At most
