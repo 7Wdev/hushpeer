@@ -53,9 +53,34 @@ impl CommandSender {
 }
 
 /// Receives events; the UI drains it on its own executor.
+///
+/// **Dropping it stops the node** as [`api::Command::Shutdown`] does, if that wasn't sent, and waits until
+/// the engine's thread has ended, [`STOP_WAIT`] at most. A process must not end while that thread is at
+/// work: the libraries clean up under it, and a page read in the database then crashes. Who wants to
+/// know that the node stopped sends `Shutdown` and waits for [`api::Event::Stopped`] before.
 pub struct EventReceiver {
     rx: mpsc::UnboundedReceiver<Event>,
+    tx: mpsc::UnboundedSender<EngineInput>,
+    engine: Option<std::thread::JoinHandle<()>>,
     _rt: Arc<tokio::runtime::Runtime>,
+}
+
+/// How long dropping an [`EventReceiver`] waits for the engine.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl Drop for EventReceiver {
+    fn drop(&mut self) {
+        let Some(engine) = self.engine.take() else { return };
+        // after a `Shutdown` nobody reads this one
+        let _ = self.tx.send(EngineInput::Command(0, api::Command::Shutdown));
+        let end = std::time::Instant::now() + STOP_WAIT;
+        while !engine.is_finished() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if engine.is_finished() {
+            let _ = engine.join();
+        }
+    }
 }
 
 impl EventReceiver {
@@ -96,6 +121,6 @@ pub fn start(cfg: Config, plat: Platform) -> Result<(CommandSender, EventReceive
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let name = if cfg.label.is_empty() { "hp-engine".to_string() } else { format!("hp-engine-{}", cfg.label) };
     let engine = Engine::new(cfg, plat, rt.handle().clone(), tx.clone(), ev_tx);
-    std::thread::Builder::new().name(name).spawn(move || engine.run(rx)).map_err(|e| StartError(e.to_string()))?;
-    Ok((CommandSender { tx, next: Arc::new(AtomicU64::new(1)) }, EventReceiver { rx: ev_rx, _rt: rt }))
+    let engine = std::thread::Builder::new().name(name).spawn(move || engine.run(rx)).map_err(|e| StartError(e.to_string()))?;
+    Ok((CommandSender { tx: tx.clone(), next: Arc::new(AtomicU64::new(1)) }, EventReceiver { rx: ev_rx, tx, engine: Some(engine), _rt: rt }))
 }
