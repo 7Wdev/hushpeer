@@ -378,6 +378,20 @@ RESULTS_HEAD = """# M1b §6.4 and §6.7 vectors, the results of the Python refer
 """
 
 
+def lines(results):
+    """Orch's form for comparing by sum: one line for each result, `<case> <name>=<value>`, in the order of
+    the inputs, within a case in the header's order; repeated names numbered (h_1 .., fragment_0 ..)."""
+    out = []
+    for _, kv in results:
+        case = kv[0][1].removeprefix("text:")
+        n = {"h": 1, "fragment": 0}
+        for k, v in kv[1:]:
+            if k in n:
+                k, n[k] = f"{k}_{n[k]}", n[k] + 1
+            out.append(f"{case} {k}={v.removeprefix('text:')}")
+    return "".join(l + "\n" for l in out)
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ip = sys.argv[1] if len(sys.argv) > 1 else os.path.join(here, "..", "vectors", "m1b-cover-inputs.kat")
@@ -385,6 +399,9 @@ def main():
     inputs, results = build()
     write(ip, INPUTS_HEAD, inputs)
     write(rp, RESULTS_HEAD, results)
+    assert [kv[0] for _, kv in inputs] == [kv[0] for _, kv in results]
+    with open(os.path.splitext(rp)[0] + ".txt", "w", encoding="utf-8", newline="\n") as f:
+        f.write(lines(results))
     print(len(inputs), "cases;", ip, rp)
 
 
