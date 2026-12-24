@@ -1151,3 +1151,114 @@ A contact knows the receiver's address key set, so it can compute every tag and 
 - 96 bits is ample for a second preimage within 72 h.
 - A contact request (9 310 B) needs one more fragment at any hash length that is safe (25 instead of 24).
 - `object_id` then covers the header fields, the list and fragment 0's data.
+
+## M1b §6.7 the cover and §6.4 the fragment list (`claude/m1b-cover` `bfd061cc`, 2026-12-24, on paper, nothing built)
+
+### Q-CV-1. The construction holds
+- `K`'s input has a fixed length (1 + 32 + 16 + 8 B), so two different `(kind, secret, ctx, epoch)` never give the same input. The label is new. Kinds 3, 4 and 5 share the seed and are kept apart by `kind`.
+- `s` and the stream make a deterministic SIV. 8 B are enough here:
+  - a made-up cover passes with 2⁻⁶⁴ a try, and each try is a bundle with postage;
+  - privacy is lost only when two different inputs get the same `s` under one key: about 2³² bundles under one device's day or one invite. Even then it shows only the exclusive or of two envelopes, which are ciphertext or a setup's public values.
+- `s` covers all five tags, so nobody without the key can move an envelope into another bundle. Hops change on the way, so the header can't be covered, and needn't be.
+- Two things for the text:
+  - **the order of building:** tags, then the cover, then `bundle_id` (it is over the payload), then the postage;
+  - **the order of taking it off:** nothing reads the envelope before `s` has matched. The text says this already ("before anything else").
+
+### Q-CV-2. Orch's point 1: how the receiver acks copies that came under other days' tags
+- **It doesn't, and it needn't.** Each bundle that arrives is acked with its own slot-0 tag, when it arrives: `ack = DERIVE(<new label>, ack_secret ‖ tag0, 16)`, `ack_commit = BLAKE3(ack)[0..8]`. BLAKE3's keyed mode wants a 32-byte key, and `ack_secret` has 16 B, so `DERIVE` is used rather than `MAC`.
+- A copy of another day that reaches the device later is a `dup` for the session. It still gets its own ack at that time: today it is "answered from the ack table", which no longer works, because its commit is new. So the receiver keeps the `ack_secret` of what it consumed as long as `seen_envelope` (30 d). For fragments that is the 19 or 25 per-fragment secrets, or `S`. That is a storage change.
+- Copies that never reach the receiver aren't acked and end by their expiry. Copies at a mailbox get acked when the device fetches them, so nothing waits 30 days for nothing. The cost is the spray copies of older days that today's single ack purges. **Measure it in the M2 sim (tx/msg) before deciding.**
+- The sender still offers its own commits only after it has heard of them (M2 §4.3 c). So it never releases other days' acks either.
+- **What is left:** a carrier that holds copies of two days can see both commits in the same offer once both are acked. That is a time correlation among hundreds of items in a filled filter, not today's equal slot 4.
+- **Not only fragments.** A ratchet envelope built again on another day (M5a §5.4) has the same `mk`, so the same `ack_commit`, and slot 4 links the days in the same way. The fix has to cover every acked envelope.
+
+### Q-CV-3. Orch's point 3 goes further: the header contradicts "What it does"
+- **M2 §5.1 and M3 §5.4 disagree,** and which one is built decides whether the first claim of §6.7 holds:
+  - M2 §5.1 gives fragments priority 0 and `SPRAY_COPIES_PRIORITY` (12), chunks priority 3, and ratchet messages 2 with 8 copies;
+  - M3 §5.4 gives priority 2 and `SPRAY_COPIES` to all.
+  - With M2's values, the header says what the cover hides.
+- **Request and invite bundles:**
+  - they use `postage_bits_for(kind)`. If that differs from 22 bits, a burst of 25 shows it in the leading zeros of their postage;
+  - the invite bundle's expiry is the invite's (up to 7 d), not 72 h;
+  - slot 0 of kinds 3 to 5 is the same tag for the whole life of the invite (epoch 0), so after one day boundary it marks invite traffic.
+- **So** "not whether it is a message, a new session, a contact request or a piece of long content" needs the same header values for every kind of envelope, or else it should go, and the header fields should be listed under "What it doesn't do".
+
+### Q-CV-4. A stranger who carries
+- **What it sees:** tags, the header (Q-CV-3), how many bundles come at once and when, and slot 4 (Q-CV-2).
+- **What it can't do:** make up anything that passes.
+- **What it can still do:** bring again genuine bundles that it carried, for as long as the receiver keeps the key (`COVER_KEY_HOLD`).
+  - They are `dup`, or they join their own object.
+  - An unfinished object that ended has left `seen_envelope`. A stranger holding its fragments can make it pending once more: one object for each such old object it holds, which is not a lever.
+- **One line for "What it does":** "Strangers can't make anything up; they can only bring again what they carried."
+
+### Q-CV-5. A contact of the receiver
+- It sees everything that was in the clear before (Q-FS-11 C), and it can make covers.
+- **What holds against it:**
+  - the list (§6.4);
+  - opening chunks against their pointer (§6.6);
+  - the shares, and the 48 places for accounts.
+- **It still fills the held stores:** the 1 000 ratchet envelopes that open nothing (§6.5), and the 1 000 chunks without a pointer. That is delay only, as Q-FS-11 D says, but these stores have no shares, and after the cover only `tag_key` holders reach them.
+- **Junk sent over relays** counts in the relays' shares, not the contact's. So §6.4's cost table is now the contact's table: about 260 bundles an hour to keep 9 in 10 setups out.
+
+### Q-CV-6. A blocked contact, and a revoked own device
+- **Which epochs of an old set are in the table?** "For each of its keys and every epoch from `COVER_KEY_HOLD` back to 3 ahead" reads as: today's tags of the old set too, for 31 days after the block. Then the blocked contact can make covers that pass, under the old set's tags of today, for 31 days. Two readings:
+  - **(a)** an old set's rows stop at the rotation's epoch + `AKS_OLD_LISTEN` (4). Each row still lives 31 days after its own day, for what waited at a mailbox. The cost: a contact that is still on the old set more than 4 days after the rotation, and whose bundles reach the device only through slots 1 to 3, is lost. Before the cover those bundles opened.
+  - **(b)** the old set's rows run to 3 ahead for the whole 31 days. The blocked contact has 31 days.
+  - **The reference's view:** (a) for a block and a revocation, since those are the rotations that are about the holder of the old key. It needs orch's word on whether a contact that late still reaches the device another way.
+- **Orch's point 2 (finished rows of the tag, `k_s` and `k_e` for each day, each deleted 31 days after its day): agreed.** With (a) the rows also say exactly which tags of an old set still open.
+- **Is a blocked account's link still bound** (M4 §15.15)? If it is, its objects take places among the 48 for accounts. The proposal: it counts as a link, like a stranger's.
+- **A revoked own device** is in the same class as a blocked contact. It also uncovers what goes to an own device that is behind, until that device confirms (the M5a §4.3 residual, now with the type visible to it).
+
+### Q-CV-7. Somebody with a public link
+- With the link, anybody can take the cover off and make covers for requests (`0x14`) and the invite bundle (`0x15`). Replies to a single-use link can be uncovered by anybody who has the link; replies to a reusable link only by the two ends.
+- **Requests share the 64 places with setups.** With a public link, anybody can make request objects that pass the cover (a random `object_id`, one fragment each), over any relay. They take strangers' places, and §6.4's table then holds against setups at the inviter as well, for as long as the invite lives.
+  - **The proposal:** `0x14` and `0x15` get places of their own, so that a holder of the link can reach only requests.
+  - The same goes for a joiner, which listens on `invite_tag` for `0x15`.
+- **Single-use links: why not a random `reply_key` too?** The field is there, and the requester knows it. Otherwise anybody who saw the link, in a chat log or a screenshot, takes the cover off the reply and can make covers under the reply tag. This holds unless something needs the reply tag before the request goes.
+- **Wording:** M3 §5.6 sends the invite bundle on the mesh under `invite_tag` too, so kind 3 is "requests and the invite bundle", and kind 5 is the LAN only.
+
+### Q-CV-8. The list: can a setup still be kept out?
+- **Its integrity holds:**
+  - once fragment 0 is here, nothing made-up stays;
+  - a second fragment 0 with the same `object_id` costs 2⁶⁴ hashes, and a second fragment with the same `h_i` 2⁹⁶;
+  - fragment 0 checks itself.
+- **Who can try at all:** strangers can't (the cover). That leaves contacts of the receiver and, for requests, holders of the link (Q-CV-7), at the costs of Q-CV-5.
+- **New: before fragment 0 comes, a setup is split by bringer.**
+  - Over `k` links it is `k` unchecked objects, each with few fragments: `k` places and `k` candidates, each of high weight.
+  - Example: 19 fragments over 4 links, about 5 each, weigh 4 × 144 144. One object of 19 weighs 45 045. So a draw hits a part of it about 13 times as often (a model, not a run).
+  - A part that goes leaves `seen_envelope`, and a copy brings it back. But the cost table was measured with one object per setup.
+  - **Either measure it again with the split, or let an unchecked part weigh by the number of different indices of all parts of its (type, `object_id`) together.** The second is harmless: a contact that adds its own pieces under the real id only makes the setup less likely to go.
+- **Ownership: "whoever's brought most of its fragments that fit".** Count only the copy that is kept for each index (the first that fit)?
+  - If duplicates count, a contact that carried most of the fragments can deliver its copies again after the others, take the object over, and then push it out by draws within its own full share.
+  - With the kept copy only, it owns what it really brought first, and pushing that out is no more than not carrying it.
+- **For the transcripts:**
+  1. **The order of the checks on fragment 0:** parse (type, `index`, `count ≤ 33`, `count = 1` for `0x16`), then `object_id`, then `count` against `total_len`, then the padding when `count = 1`. Say each one's result, and whether it is seen. Does a `Malformed` fragment 0 that fits its `object_id` end the unchecked parts?
+  2. A fragment `i ≥ count` of a checked object: `undecryptable` (it doesn't fit the list). Say so.
+  3. A fragment 0 that ends `k` unchecked parts makes one object of them: no draw, since the number falls. One with no parts is a new object, under the shares and the draw. Say so.
+  4. When parts end and their fragments leave `seen_envelope`: which records, if any?
+  5. "The checked one before unchecked ones" in the draw's order can't happen: once fragment 0 is here, a fragment is compared with the list at once, and no unchecked part of that (type, id) is left or made. This is wording only.
+
+### Q-CV-9. Sizes add up; places that still have the old numbers
+**Checked:**
+- 9 + 76 + 315; 21 + 379 with 363 B of data; 13 + 387 and 10 + 390, all 400 B;
+- `count = 1 + ⌈(len − 387) / 378⌉`, at most 12 483 B;
+- 7 176 B in 19 fragments (7 191 B, 15 B to spare); 9 326 B in 25 (9 459 B); 7 185 B in 19 (6 B to spare); 266 B in 1;
+- 7 184 − 8 = 7 176; 9 280 − 8 + 24 = 9 296; 9 310 − 8 + 24 = 9 326;
+- the longest text 282 − 32n − 8p, typical 242;
+- the request body 936 B, and every offset in it;
+- 72 + 408 = 480.
+
+**Still old:**
+- **HLD §17:** `FRAGMENT_DATA_LEN` 393 and `CONTENT_CHUNK_DATA_LEN` 370 are HLD §17 constants. Changing them needs the owner and an HLD change in the same commit (CLAUDE.md).
+- **M1b:**
+  - line 5: 7 184 and 9 280 B;
+  - §3.2 step 12: "its 408 B envelope `F`";
+  - §3.3 gives `F` 400 but keeps the sizes 2 751 and 4 847 B. Either keep suite `0x01`'s table at 408 as history, or change the sizes;
+  - §5.8 step 2: `C_b[310 .. 322]`, now `[303 .. 315]`;
+  - §5.8 step 5: `306 − 32 n − 2`, now 299;
+  - §10's setup parts: fragments of 393 B, `F` 408;
+  - the outbox `CHECK (length(envelope) = 408)`: 400, since it is stored without its cover. The same in M1a line 439.
+- **M2 §5.1:** "the 408 B envelope" three times; `ToSession { envelope: [u8; 408] }`; and its priorities (Q-CV-3).
+- **M5a:** `SETUP_CONTACT_LEN` is 7 184, now 7 176, so `ReintroAnswer` is 7 213 B, not 7 221. M4c's 9 310 B and 24 bundles can stay as history.
+- **`INVITE_BUNDLE_MAX` (7 200 B)** is more than 19 fragments hold (7 191 B). That is fine only if the decoder takes exactly 7 185 B.
+- **`COVER_KEY_HOLD` (31 epochs) is longer than `seen_envelope` (30 d).** A genuine envelope brought again on day 30 or 31 passes the cover and counts as new. The ratchet refuses it, so it is harmless; but a setup's fate then rests on `seen_setup` alone.
