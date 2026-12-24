@@ -546,7 +546,7 @@ UI order is `Graph::order` (M1b §8); a held edit or delete changes nothing unti
 
 1. On `SetTyping`, if the rate limit allows, the engine computes the peer's device tags (current epoch ± listen window) and calls `Router::links_for_tags`.
 2. With no link, it drops the indicator.
-3. Otherwise `Device::send_ephemeral` makes one ratchet envelope per peer device whose tag matched, and each goes out as a `Flow` frame (body: the 408 B envelope plus zeros) on the matched link. The session commit happens in the same iteration, since the chain advances; there is no outbox row.
+3. Otherwise `Device::send_ephemeral` makes one ratchet envelope per peer device whose tag matched, and each goes out as a `Flow` frame (body: the 400 B envelope, without a cover (M1b §6.7), plus zeros) on the matched link. The session commit happens in the same iteration, since the chain advances; there is no outbox row.
 
 The receiver handles `Flow` frames outside the router: `Device::deliver_flow` → `Ephemeral` → `Typing` event.
 

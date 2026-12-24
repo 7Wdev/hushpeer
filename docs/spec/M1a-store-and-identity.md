@@ -720,7 +720,7 @@ Working on the claim is safe here (C1):
 
 ### 6.6 Request body (inside the session, M1b's first AEAD payload)
 
-`hp-wire` type `RequestBody`, key-carrying object, fixed size **912 B** (C1):
+`hp-wire` type `RequestBody`, key-carrying object, fixed size **936 B** (C1; 912 B before 2026-12-24, with a `reply_tag` of 8 B in the place of `reply_key`):
 
 | Offset | Len | Field | Rules |
 |---|---|---|---|
@@ -729,12 +729,14 @@ Working on the claim is safe here (C1):
 | 2 | 32 | `requester_id` | the claimed account (§6.9) |
 | 34 | 1 | `name_len` | `0..=64` |
 | 35 | 64 | `name` | UTF-8 then zero padding |
-| 99 | 8 | `reply_tag` | single-use: all zero (the derived `reply_tag` is used); reusable: random, not all-zero |
-| 107 | 1 | `flags` | bit 0 `has_access_mac`; others zero |
-| 108 | 32 | `access_mac` | zero unless `has_access_mac` |
-| 140 | 1 | `token_count` | single-use: `0`; reusable: exactly `48` (`INTRO_TOKENS`) |
-| 141 | 768 | tokens | `token_count` × 16 B, rest zero |
-| 909 | 3 | padding | zero |
+| 99 | 32 | `reply_key` | single-use: all zero (the seed takes its place); reusable: random, not all-zero |
+| 131 | 1 | `flags` | bit 0 `has_access_mac`; others zero |
+| 132 | 32 | `access_mac` | zero unless `has_access_mac` |
+| 164 | 1 | `token_count` | single-use: `0`; reusable: exactly `48` (`INTRO_TOKENS`) |
+| 165 | 768 | tokens | `token_count` × 16 B, rest zero |
+| 933 | 3 | padding | zero |
+
+- **`reply_key`** *(2026-12-24, for the cover, M1b §6.7)*: the requester's own choice for a reusable link. Both ends derive from it `reply_tag = derive_key::<32>(INVITE_REPLY, reply_key)[0..8]`, exactly as a single-use link derives it from the seed, and the cover's key for that tag. So nobody else who has the link can take the cover off what the inviter answers. The inviter keeps `reply_key` sealed beside the interim route (`contact_route`, 7 days), the requester beside its join, and both delete it with that row.
 
 - The requesting device's `device_id` and `dik_pub` are not repeated here; the setup message carries them, encrypted and authenticated (Q4, M1b).
 - The requester's mailbox tags are not carried; how the requester's mailboxes listen for `reply_tag` is M4.

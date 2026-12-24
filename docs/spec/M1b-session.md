@@ -59,7 +59,7 @@ All 20 transcripts are byte-identical between the two implementations (2026-11-2
 |---|---|---|
 | Q1 | A3/A8 circularity | Body AD = `session_ad ‖ H` (header plaintext). |
 | Q2 | `n` visible in the envelope | Replaced by C1: the pieces travel in the encrypted body, and `n` is inside the encrypted header. Every ratchet envelope has the same layout (§6.2). |
-| Q3 | Envelope type in clear | Accepted for M1; listed in HLD §14 (the relay sees the envelope type, and for content chunks the object size to 370 B). M2 revisits it. |
+| Q3 | Envelope type in clear | **Superseded 2026-12-24: the cover (§6.7) hides it.** Accepted for M1; listed in HLD §14 (the relay sees the envelope type, and for content chunks the object size to 370 B). M2 revisits it. |
 | Q4 | First-stage key | Approved: X-Wing secrets and `invite_psk` only; both DH outputs enter only the setup KDF. |
 | Q5 | Simultaneous start | Approved with C5: the lower `session_id` wins once both sessions have received. *Replaced 2026-12-23:* the greater number wins (§3.7 rule 1). |
 | Q6 | Envelopes, not bundles, in the M1 harness | Approved. |
@@ -134,6 +134,8 @@ Hushpeer labels (`hp_crypto::labels`; M0 rules: unique, `hushpeer/v1/<module>/<p
 | `SESSION_CONTENT_ID` (new, C4) | `hushpeer/v1/session/content-id` | `content_id` from `CK` (§7.1) |
 | `SESSION_MESSAGE_ID` (new) | `hushpeer/v1/session/message-id` | message id (§8.1) |
 | `SESSION_OBJECT_ID` (new) | `hushpeer/v1/session/object-id` | fragment object id (§6.4) |
+| `SESSION_FRAGMENT` (new, 2026-12-24) | `hushpeer/v1/session/fragment` | the list's hash of a fragment (§6.4) |
+| `ENVELOPE_COVER` (new, 2026-12-24) | `hushpeer/v1/session/envelope-cover` | the cover's two keys (§6.7) |
 | `TEST_DRBG` (new, test builds only) | `hushpeer/v1/test/drbg` | deterministic RNG (§2.4) |
 
 Triple Ratchet constants (A2). These are used as raw HKDF/HMAC info, **with no length prefix**:
@@ -212,7 +214,7 @@ Alice is the initiating device; Bob is the responding device.
 | 39 | 1120 | `ct_s` |
 | 1159 | 1120 | `ct_d` |
 | 2279 | 64 / 2160 | `E` (contact / invite) |
-| 2343 / 4439 | 408 | `F`, Alice's first ratchet envelope |
+| 2343 / 4439 | 400 | `F`, Alice's first ratchet envelope (400 B from 2026-12-24, §6.1; the offsets and sizes here are suite `0x01`'s, M4c §9.3 has the current ones, which are now 7 176 B, 8 less, and 9 296 B, with the longer request body) |
 
 **Size: 2 751 B (contact), 4 847 B (invite).** The decoder rejects any other length for the mode, an unknown mode, `spk_id = 0`, and trailing bytes.
 
@@ -592,21 +594,21 @@ Inputs: the device message `dm` (§7.1) and `n` (§7.3).
 3. mk = HKDF(salt = pq_mk, ikm = ec_mk, info = TR_PROTOCOL_INFO, 32)      # KDF_HYBRID
 4. H = ec_header.dh ‖ u32(ec_header.pn) ‖ u32(ec_header.n) ‖ u64(msg.epoch) ‖ u8(msg.type)
        ‖ u32(pq_pn) ‖ u32(pq_n) ‖ u16(start) ‖ u8(n)          # 60 bytes (§6.2)
-5. P = pieces (32 n) ‖ u16(len(dm)) ‖ dm ‖ zero bytes to 306   # 306 bytes (C1)
-6. C_b = AEAD(mk, nonce = 12 zero bytes, ad = session_ad ‖ H, P)         # 322 bytes
+5. P = pieces (32 n) ‖ u16(len(dm)) ‖ dm ‖ zero bytes to 299   # 299 bytes (C1)
+6. C_b = AEAD(mk, nonce = 12 zero bytes, ad = session_ad ‖ H, P)         # 315 bytes
 7. hint = DERIVE(SESSION_HINT, hk ‖ u32(ec_header.n), 8)
-8. prefix = 0x01 ‖ 0x01 ‖ hint                                           # 10 bytes
-9. C_h = AEAD(hk, nonce = C_b[310 .. 322], ad = prefix, H)                # 76 bytes (D1)
-10. envelope = prefix ‖ C_h ‖ C_b                                        # 408 bytes
+8. prefix = 0x11 ‖ hint                                                  # 9 bytes
+9. C_h = AEAD(hk, nonce = C_b[303 .. 315], ad = prefix, H)                # 76 bytes (D1)
+10. envelope = prefix ‖ C_h ‖ C_b                                        # 400 bytes
 ```
 
-- `start` is the index of the first piece (0 if `n = 0`). `C_b[310 .. 322]` are the last 12 bytes of its 16-byte tag `C_b[306 .. 322]` *(D1: the first text said `[306 .. 318]`, the first 12 bytes of the tag; A8 and the Rust use the last 12)*.
+- `start` is the index of the first piece (0 if `n = 0`). `C_b[303 .. 315]` are the last 12 bytes of its 16-byte tag `C_b[299 .. 315]` *(D1: the last 12 bytes, not the first)*.
 - Each `mk` encrypts exactly one message (A8). A debug assertion and a test check that a key is never used twice.
 - **Header nonce (A8).** It is the last 12 bytes of the body's Poly1305 tag. Since `mk` is new for every message, tags are pseudorandom. The chance that two messages under one `hk` share a nonce is about `q²/2⁹⁷` for `q` messages under that key, so no flaw was found.
 
 ### 5.8 Decrypting one ratchet envelope
 
-1. Parse: exactly 408 bytes, `ver = 0x01`, type `0x01`.
+1. Parse: exactly 400 bytes, type `0x11`.
 2. Find `(session, hk_kind)` (§6.3), and open `C_h` with `nonce = C_b[310 .. 322]` *(D1)*, `ad = prefix`.
 3. Parse `H` (60 B). Reject if `pq_epoch = 0`, `pq_type > 6`, `n > 9`, or if a type without data (`None`, `Ct1Ack`) has `n ≠ 0` or `start ≠ 0`, or a type with data has `n = 0`.
 4. Work on a **copy** of the session state, from header fields only (C1):
@@ -653,27 +655,31 @@ The serialisation is local to one implementation: the reference never persists. 
 
 ### 6.1 Types
 
-An envelope is the 408 B payload of a `msg` bundle. In M1 the harness carries envelopes directly (Q6).
+*(2026-12-24, orch, issue #1, 8015132239 and 8015575330: one change of the wire format, with the list of a setup's fragments (§6.4) and the cover (§6.7). Text for review; nothing is built.)*
 
-Byte 0 is `ver = 0x01`; byte 1 is the type:
+An envelope is **400 B** (`ENVELOPE_LEN`). In a `msg` bundle it travels under a cover of 8 B (§6.7), which makes the bundle's payload of 408 B. A `Flow` frame (M3 §6.7) carries it bare, inside the link's encryption, and so does the harness (Q6).
+
+Byte 0 is the type. It says the version, too: another layout gets another value.
 
 | Type | Name | Layout |
 |---|---|---|
-| `0x01` | ratchet message | §5.7: `prefix (10) ‖ C_h (76) ‖ C_b (322)` |
-| `0x02` | content chunk | §6.6 |
-| `0x03` | fragment | §6.4 |
+| `0x11` | ratchet message | §5.7: `prefix (9) ‖ C_h (76) ‖ C_b (315)` |
+| `0x12` | content chunk | §6.6 |
+| `0x13` | fragment of a setup message | §6.4 |
+| `0x14` | fragment of a contact request | §6.4 |
+| `0x15` | fragment of an invite bundle (M3 V8, on the LAN) | §6.4 |
+| `0x16` | `ReintroNotice` (M5a §6.3), always one fragment | §6.4 |
 
-Other values are rejected.
+Other values are rejected, so nothing of an older layout is read as a new one.
 
 ### 6.2 Ratchet envelope fields
 
 | Offset | Len | Field |
 |---|---|---|
-| 0 | 1 | `ver` = `0x01` |
-| 1 | 1 | type = `0x01` |
-| 2 | 8 | `hint` |
-| 10 | 76 | `C_h`: `H` (60 B, §5.7) and tag |
-| 86 | 322 | `C_b`: `P` (306 B: pieces, length, `dm`, padding) and tag |
+| 0 | 1 | type = `0x11` |
+| 1 | 8 | `hint` |
+| 9 | 76 | `C_h`: `H` (60 B, §5.7) and tag |
+| 85 | 315 | `C_b`: `P` (299 B: pieces, length, `dm`, padding) and tag |
 
 Every ratchet envelope has this layout; neither the content length nor the state of the key exchange is visible (C1).
 
@@ -698,28 +704,50 @@ Every ratchet envelope has this layout; neither the content length nor the state
 
 ### 6.4 Fragments (setup messages and contact requests)
 
+**Fragment 0 says what the others have to be** *(orch, 8014992807, 8014997816, 8015132239; before, one made-up fragment before each copy kept a setup out for good, at 9 bundles in 3 days)*.
+
+Fragment 0:
+
 | Offset | Len | Field |
 |---|---|---|
-| 0 | 1 | `ver` |
-| 1 | 1 | type = `0x03` |
-| 2 | 1 | `obj`: `0x01` setup message, `0x02` contact request |
-| 3 | 8 | `object_id = DERIVE(SESSION_OBJECT_ID, object, 8)` |
-| 11 | 1 | `index`, `< count` |
-| 12 | 1 | `count`, `1..=64` |
-| 13 | 2 | `total_len`, `1..=count × 393` and `> (count − 1) × 393` |
-| 15 | 393 | data (the last fragment is zero padded; the padding must be zero) |
+| 0 | 1 | type, `0x13` to `0x16` |
+| 1 | 8 | `object_id` |
+| 9 | 1 | `index` = 0 |
+| 10 | 1 | `count`, `1..=33`; 1 for type `0x16` |
+| 11 | 2 | `total_len`, the object's length |
+| 13 | 12 (`count` − 1) | the list: `h_1 ‖ … ‖ h_(count − 1)` |
+| then | 387 − 12 (`count` − 1) | the first bytes of the object |
 
-- The receiver collects by `object_id`; fragments with an equal `(object_id, index)` and different data are dropped.
-- When all `count` are present, the object is reassembled, cut to `total_len`, and `object_id` is checked. It is then handed to §3.4 (`obj = 0x01`) or to M1a §6.5 (`obj = 0x02`).
+Fragment `i`, `1..=32`:
+
+| Offset | Len | Field |
+|---|---|---|
+| 0 | 1 | type, as in fragment 0 |
+| 1 | 8 | `object_id` |
+| 9 | 1 | `index` = `i` |
+| 10 | 390 | the next bytes of the object |
+
+- `h_i = DERIVE(SESSION_FRAGMENT, type ‖ u8(i) ‖ the 390 bytes of fragment i, 12)`.
+- `object_id = DERIVE(SESSION_OBJECT_ID, fragment 0 without its object_id: byte 0 ‖ bytes 9..400, 8)`. So it covers the type, `count`, `total_len`, the list and the first data, and fragment 0 checks itself.
+- `count` is the smallest that holds the object: 1 if `total_len ≤ 387`, else `1 + ceil((total_len − 387) / 378)`. `total_len ≥ 1`. Fragment 0 with any other `count` is `Malformed`, and so is an object whose padding (after `total_len`, in the last fragment, or in fragment 0 if there is only one) isn't zero. The longest object has 12 483 B.
+- **Sizes:** a setup with a contact 7 176 B, 19 fragments (15 B to spare); a contact request 9 326 B (its body is 24 B longer, M1a §6.6), 25; an invite bundle 7 185 B, 19 (6 B to spare); a `ReintroNotice` 266 B, 1.
+- **What 96 bits are for.** A second 390 B with the same `h_i` costs 2⁹⁶ hashes, and a second fragment 0 with the same `object_id` 2⁶⁴. All that either gains is that one setup doesn't open.
+
+**Receiving**
+
+- **An object is checked** once its fragment 0 is here, and *unchecked* before.
+- **Unchecked: each bringer's fragments by themselves.** They are held by (type, `object_id`, bringer), so nobody's made-up ones touch those that came over another link. For one `index` up to `HELD_FRAGMENTS_PER_INDEX` (4) different ones are held, and `FRAGMENTS_UNCHECKED_MAX` (64) in one such object. One more finds no room (`HoldFull`, §6.3).
+- **When fragment 0 comes,** from any bringer, and fits its `object_id`: every unchecked object with this type and `object_id` ends, whoever brought it. What fits the list stays, once for each `index`, in the order in which it came; the rest goes and leaves `seen_envelope`. What had found no room is worth another try now (§6.3). If fragment 0 doesn't fit its own `object_id`, it is neither kept nor seen (`undecryptable`), and nothing else changes.
+- **Checked:** a fragment that comes is compared with the list at once. One that doesn't fit is neither kept nor seen (`undecryptable`).
+- When all `count` are here, the object is put together, cut to `total_len` and handed to §3.4 (`0x13`), M1a §6.5 (`0x14`), M1a §6.3 (`0x15`) or M5a §6.3 (`0x16`).
 - A completed object's fragments are deleted, whatever the result *(Q-R4)*.
 - **Setup replay** *(Q-R5)*: the `seen_setup` check (§3.6) comes right after the setup message is decoded. A replay writes only `RECV <last fragment ref> dup`, and that fragment is not added to `seen_envelope`.
-- **An object whose `object_id` doesn't fit** had a made-up fragment among its own. It is dropped, and its fragments leave `seen_envelope`, so a copy can complete.
 - Incomplete objects are dropped by `session_tick` when `now − arrived > BUNDLE_MAX_LIFETIME` (72 h), `arrived` being the arrival of the last *new* fragment (one that is here already isn't new), so copies add up *(orch, 7990432337)*; there is no lazy check *(Q-R3)*. Their fragments leave `seen_envelope` in the same step: a copy of the setup sent later (§3.7 rule 4) has the same bytes, and must be able to complete *(build correction, 2026-12-23)*.
-- **Pending objects have shares** *(orch, issue #1, 7995989137 and 8005749734)*. At most `FRAGMENT_OBJECTS_MAX` (64 ⚑) are pending, and at most `FRAGMENT_OBJECTS_PER_LINK` (16) of them from one *bringer*: the account of a bound link (M4 §15.15), or else the link. A fragment of a pending object always finds room.
-  - **Whose an object is:** the bringer's of its last new fragment. But one that came over a bound link stays that account's when a link that isn't bound brings more of it, and a full share takes over nothing. It isn't stored: after a restart an object is nobody's, and counts as a stranger's. An envelope of which nobody knows who brought it takes no share.
+- **Pending objects have shares** *(orch, issue #1, 7995989137 and 8005749734)*. At most `FRAGMENT_OBJECTS_MAX` (64 ⚑) are pending, and at most `FRAGMENT_OBJECTS_PER_LINK` (16) of them from one *bringer*: the account of a bound link (M4 §15.15), or else the link. A checked and an unchecked object count alike. A fragment that fits a checked object always finds room.
+  - **Whose an object is:** an unchecked one is its bringer's. A checked one is whoever's brought most of its fragments that fit, account or link alike; with a tie it stays whose it was, at first the one's who brought fragment 0. A full share takes over nothing. *(orch, 8014797947 point 2; the rest of what changes there, 48 places for accounts and an end after 144 h, comes with `claude/m1b-held-2`, before this.)* It isn't stored: after a restart an object is nobody's, and counts as a stranger's. An envelope of which nobody knows who brought it takes no share, and what such ones bring of an unchecked object is held together.
   - **A new object from a bringer whose share is full** takes the place of one of its own.
   - **A new object while all 64 are taken** takes the place of one that didn't come over a bound link. If there is none, it finds no room.
-  - **Which one goes is drawn,** and only then is anything drawn. The candidates are those that may go, in ascending order of their `object_id` (as bytes). One of which `n` different fragments are here has the weight `w = 720720 / min(n, 16)`, a whole number for each `n`. `W` is the sum of the weights. Take 8 bytes from the generator as a big-endian number `x`, and let `x = x mod W`. Then go through the candidates in their order: if `x < w`, this one goes; otherwise `x = x − w`, and on to the next. There is no second draw: `W` is at most 64 × 720 720, less than 2²⁶, so the modulo favours no object by more than 2⁻³⁸.
+  - **Which one goes is drawn,** and only then is anything drawn. The candidates are those that may go, in ascending order of their `object_id` (as bytes). Between objects with the same one: by type, then the checked one before unchecked ones, and those by bringer, accounts (as bytes) before links (as numbers), and what nobody brought last. One of which `n` different fragments are here (an unchecked one: of `n` different `index`) has the weight `w = 720720 / min(n, 16)`, a whole number for each `n`. `W` is the sum of the weights. Take 8 bytes from the generator as a big-endian number `x`, and let `x = x mod W`. Then go through the candidates in their order: if `x < w`, this one goes; otherwise `x = x − w`, and on to the next. There is no second draw: `W` is at most 64 × 720 720, less than 2²⁶, so the modulo favours no object by more than 2⁻³⁸.
   - **What goes** leaves `seen_envelope` with all its fragments.
   - **Why drawn.** With "the fewest fragments first", somebody on the same relay keeps 15 objects of 18 fragments there, and from then on each single first fragment pushes out a setup that waits for its last pieces. By time alone, 16 single fragments do. Drawn, a setup is hit by chance only, and the further along it is, the less often.
   - **What it costs to keep a setup out,** in bundles with postage: one setup of 19 fragments with its copies, 30 % loss, the attacker on the same relay and without loss. Real runs of the code, 60 each: how many of the 60 setups opened (more is better) after 270 bundles at once, and then so many an hour.
@@ -745,22 +773,69 @@ Every ratchet envelope has this layout; neither the content length nor the state
 
 | Offset | Len | Field |
 |---|---|---|
-| 0 | 1 | `ver` |
-| 1 | 1 | type = `0x02` |
-| 2 | 16 | `content_id = DERIVE(SESSION_CONTENT_ID, CK, 16)` (§7.1, C4) |
-| 18 | 2 | `index`, `< count` |
-| 20 | 2 | `count`, `≥ 1` |
-| 22 | 386 | `AEAD(K_c, nonce = 8 zero bytes ‖ u32(index), ad = bytes 0..22, 370 B of data)` |
+| 0 | 1 | type = `0x12` |
+| 1 | 16 | `content_id = DERIVE(SESSION_CONTENT_ID, CK, 16)` (§7.1, C4) |
+| 17 | 2 | `index`, `< count` |
+| 19 | 2 | `count`, `≥ 1` |
+| 21 | 379 | `AEAD(K_c, nonce = 8 zero bytes ‖ u32(index), ad = bytes 0..21, 363 B of data)` |
 
-- Each chunk carries 370 B of the content object.
-- A chunk's `content_id`, `index` and `count` travel in the clear. Whoever sees one go by can send another in its place, which comes first. So a chunk counts only once it opens *(Stand-in, issue #1, 8006041028; orch, 8006059138)*:
+- Each chunk carries 363 B of the content object.
+- Whoever takes the cover off (§6.7: a contact of the receiver) sees a chunk's `content_id`, `index` and `count`, and can send another in its place, which comes first. So a chunk counts only once it opens *(Stand-in, issue #1, 8006041028; orch, 8006059138)*:
   - **The pointer is here.** A chunk is opened when it comes, with the pointer's `CK`. One whose `count` isn't the pointer's, whose `index` isn't below it, or that doesn't open, is neither kept nor seen (`undecryptable`). One that opens is `held`; if there is one for its `index` already, it isn't kept a second time.
   - **The pointer isn't here yet.** Nobody can say which chunk is the author's. Up to `HELD_CHUNKS_PER_INDEX` (4) different envelopes are held for one `content_id` and `index`, and at most `HELD_ENVELOPES_MAX` (1000) of all contents without a pointer together. One more finds no room (`HoldFull`, §6.3), and none that is there goes for it.
   - **When the pointer comes,** each chunk held for it is tried as above. For each `index` the first that opens stays, in the order in which they came. The others go and leave `seen_envelope`. What had found no room is worth another try now (§6.3).
   - **A pointer never goes because of a chunk.** So made-up chunks delay content for as long as its pointer isn't here, and no longer.
-- **What unfinished content may take.** Chunks whose pointer is here don't count towards the 1000. The contents of one author (`sender_account`: a forward's is the contact's, M5a §4.5) whose pointer is here take at most `PENDING_CONTENT_MAX` (768 KiB) together, 408 B for each pointer and each chunk: more than ten of the longest contents there can be. When a pointer or a new chunk goes beyond that and doesn't complete its content, contents of that author go, with their pointer and all their chunks, until it fits: the one first that got nothing new for the longest time (then the smaller `content_id`), and never the one that just did. So whoever announces what never comes loses contents of their own only.
+- **What unfinished content may take.** Chunks whose pointer is here don't count towards the 1000. The contents of one author (`sender_account`: a forward's is the contact's, M5a §4.5) whose pointer is here take at most `PENDING_CONTENT_MAX` (768 KiB) together, 400 B for each pointer and each chunk: more than ten of the longest contents there can be. When a pointer or a new chunk goes beyond that and doesn't complete its content, contents of that author go, with their pointer and all their chunks, until it fits: the one first that got nothing new for the longest time (then the smaller `content_id`), and never the one that just did. So whoever announces what never comes loses contents of their own only.
 - **Times** (`session_tick`, Q-R3). The chunks of a content without a pointer go when `now − (first chunk's arrival) > 72 h`. With the pointer here they stay as long as the pointer, and that goes, with its chunks, when `now − (arrival of the last new chunk, or of the pointer) > BUNDLE_MAX_LIFETIME_MAILBOX` (30 d): nothing of it can still be on its way then. A pointer had no end before.
 - A pointer whose `content_len` is above `CONTENT_OBJECT_MAX_LEN` (65 580 B: 13 + 4 × 8 + 65 535) is dropped, since no content object is that long. A block and the removal of a contact or a device take the pending contents of it along.
+
+### 6.7 The cover
+
+*(Orch, issue #1, 8015575330 and 8015953990, on a proposal of the cloud helper, 8015535518.)* Every envelope in a bundle is covered with a key of the tag that the bundle goes under (slot 0). Whoever carries it and doesn't have the secret behind that tag sees tags and random bytes: not whether it is a message, a new session, a contact request or a piece of long content, no `object_id`, no `content_id`, no `count`.
+
+**Building**, when the bundle is built, with its five tags fixed:
+
+```
+K         = DERIVE(ENVELOPE_COVER, u8(kind) ‖ secret (32) ‖ ctx (16) ‖ u64(epoch), 64)
+k_s, k_e  = K[0..32], K[32..64]
+s         = BLAKE3_keyed(k_s, tags (5 × 8) ‖ envelope (400))[0..8]
+payload   = s ‖ (envelope ⊕ BLAKE3_keyed_xof(k_e, s, 400))                 # 408 bytes
+```
+
+| Slot 0 is | `kind` | `secret` | `ctx` | `epoch` | Who can take it off |
+|---|---|---|---|---|---|
+| a device tag | 1 | the account's `tag_key` | `device_id` | the tag's | the account's own devices and its contacts |
+| an account tag | 2 | the account's `tag_key` | zero | the tag's | the same |
+| an invite tag (a contact request) | 3 | the invite's seed | zero | 0 | everybody who has the link |
+| a reply tag, single-use link | 4 | the invite's seed | zero | 0 | everybody who has the link |
+| a reply tag, reusable link | 4 | `reply_key` (M1a §6.6) | zero | 0 | the two ends |
+| the LAN tag of an invite bundle | 5 | the invite's seed | zero | 0 | everybody who has the link |
+
+- **There is no other kind** of tag in slot 0 of a bundle with an envelope. A mailbox tag is only ever in slots 1 to 3, and the key is that of slot 0 there, too. An own device that is behind the own set is addressed, and covered, with the key that it knows (M5a §4.3).
+- **Nothing is drawn, and nothing has to be counted.** `s` is a synthetic nonce over the tags and the whole envelope. Tags that aren't used are drawn for each bundle, so the same envelope in two bundles gives other bytes even on the same day, unless all five tags are the same. If two different inputs ever had the same `s` under one key (likely only after about 2³² of them), it would show the exclusive or of two envelopes, which are ciphertext themselves, or a setup's public values.
+- **Why `epoch` and `ctx`.** The key of one day or one device says nothing about another's.
+
+**Taking it off**, before anything else, the look into `seen_envelope` included:
+
+1. The tag in slot 0 gives `kind`, `secret`, `ctx` and `epoch`: the device has a table of its own tags, for each of its keys and every epoch from `COVER_KEY_HOLD` back to 3 ahead.
+2. `envelope = payload[8..] ⊕ BLAKE3_keyed_xof(k_e, s, 400)`; `s` is computed again and compared in constant time.
+3. If it doesn't fit, or slot 0 isn't in the table, nothing is kept, counted or reported, and the bundle is carried on like any other. It isn't an envelope that didn't open: no session sees it.
+
+- **The old `tag_key`s are kept longer for this.** A bundle that waited at a mailbox can be 30 days old and still go under a set that was replaced since. Today it opens, because the mailbox tag in slots 1 to 3 says whose it is. With the cover the device needs the old `tag_key` as well. So the `tag_key` of a replaced own set is kept for `COVER_KEY_HOLD`, beside the held mailbox keys (M5a §5.2) and used for nothing but the cover: its tags are listened on for `AKS_OLD_LISTEN` as before.
+- **A `Flow` frame** has no tag and no cover. The link's encryption is between the two ends.
+- **An envelope is stored as it is, without its cover,** in the outbox and in `seen_envelope`. A bundle that is built again on another day (M5a §5.4) is covered anew by itself, and the receiver sees the same envelope.
+
+**What it does**
+
+- **No bytes go under two tags** (M5a §4.1), whatever is sent again and whenever, without any code that has to remember it.
+- **A stranger can't make up anything.** Nothing passes `s` without the secret, so made-up fragments and chunks can only come from somebody who has it.
+
+**What it doesn't do**
+
+- **Contacts of the receiver** have the `tag_key`. Carrying a bundle for them, they see what everybody could see before. The list (§6.4), the opening of chunks (§6.6) and the shares hold against them.
+- **A blocked contact** has the old `tag_key`. It can still take the cover off bundles under the old tags: those of others who don't have the new set yet, and what was built before. Not off anything under the new ones.
+- **A public link** hides nothing: whoever has it can take the cover off the requests to it and the invite bundle. Not off the replies.
+- **How many bundles go at once** stays visible: a setup is a burst of 19, long content one more than its chunks.
 
 ---
 
@@ -782,7 +857,7 @@ Every ratchet envelope has this layout; neither the content length nor the state
 - `content_hash = BLAKE3(content object)`.
 - `content_id = DERIVE(SESSION_CONTENT_ID, CK, 16)`, derived by both sides from `CK` and never sent in the Pointer. It is not a function of the content, so a known file cannot be recognised by its chunks (C4).
 - Field order when both flags are set: `dtype ‖ flags ‖ conv_peer ‖ orig_device ‖ body`.
-- `count = ceil(content_len / 370)`, `content_len ≥ 1`.
+- `count = ceil(content_len / 363)`, `content_len ≥ 1`.
 
 ### 7.2 Sending a content object `c` to an account
 
@@ -790,13 +865,13 @@ Every ratchet envelope has this layout; neither the content length nor the state
 2. **Inline or Pointer**: if `c` fits inline in the bundle (§7.3) for every recipient session, each recipient gets an Inline device message. Otherwise:
    - draw `CK` (32 B);
    - `K_c = DERIVE(SESSION_CONTENT, CK, 32)`, `content_id = DERIVE(SESSION_CONTENT_ID, CK, 16)`;
-   - split `c` into `count` chunks of 370 B, the last zero padded;
+   - split `c` into `count` chunks of 363 B, the last zero padded;
    - send each chunk once as a content-chunk envelope (§6.6);
    - each recipient gets a Pointer device message.
 
-   The devices of the peer account share one `CK` and its chunks. **Each own other device gets a `CK` and chunks of its own** (orch's ruling, issue #1, 7975901764): its chunks go under its own tag, and a chunk shows its `content_id`, so the same chunk under two tags would show a carrier that they belong together (M5a §4.1).
+   The devices of the peer account share one `CK` and its chunks. **Each own other device gets a `CK` and chunks of its own** (orch's ruling, issue #1, 7975901764): its chunks go under its own tag, and a chunk shows its `content_id`, so the same chunk under two tags would show a carrier that they belong together (M5a §4.1). *With the cover (§6.7) that holds for a carrier who is a contact of both: the contact's chunks and the own devices' go under two different `tag_key`s, and whoever has both would see the same `content_id`.*
 
-   An extra device of the peer costs one 408 B envelope (HLD §6.3); an own one also its chunks.
+   An extra device of the peer costs one envelope (HLD §6.3); an own one also its chunks.
 3. **Order of operations** (fixed for the transcript):
    - if chunks are needed, for each `CK` in the order of the first recipient that reads it: draw `CK`, then its chunk envelopes in index order;
    - then one ratchet message per recipient, recipients ordered by `(account_id, device_id)` ascending.
@@ -804,9 +879,9 @@ Every ratchet envelope has this layout; neither the content length nor the state
 
 ### 7.3 How many post-quantum pieces (A6)
 
-Let `free = 306 − 2 − len(dm)`, the bytes left in the body plaintext.
+Let `free = 299 − 2 − len(dm)`, the bytes left in the body plaintext.
 
-- If the Braid's next message type carries data, `n = min(9, floor(free / 32))`. `n` must be ≥ 1, so Inline is allowed only if `len(dm) ≤ 272`; otherwise the sender uses a Pointer, whose `dm` is 72 B (plus 32 with `self_sync`, plus 16 with `resend`).
+- If the Braid's next message type carries data, `n = min(9, floor(free / 32))`. `n` must be ≥ 1, so Inline is allowed only if `len(dm) ≤ 265`; otherwise the sender uses a Pointer, whose `dm` is 72 B (plus 32 with `self_sync`, plus 16 with `resend`).
 - If the Braid sends `None`, `n = 0`.
 
 The sender evaluates the Braid's next type before choosing Inline or Pointer.
@@ -885,20 +960,21 @@ Overhead is `13 + 8 × parent_count` bytes.
 | Item | Bytes |
 |---|---|
 | Bundle header (M0 §6.2) | 72 of 480 |
-| Envelope prefix (`ver`, type, hint) | 10 |
+| Cover (§6.7) | 8 |
+| Envelope prefix (type, hint) | 9 |
 | Header ciphertext (60 plaintext + 16 tag) | 76 |
 | Body tag | 16 |
-| Body plaintext | 306, of which post-quantum pieces 32 × n |
+| Body plaintext | 299, of which post-quantum pieces 32 × n |
 | Device message framing (length 2, `dtype`, `flags`) | 4 |
 | Content object framing (`ver`, `ctype`, `sent_ms`, `parent_count`, `payload_len`) | 13 + 8 per parent |
 
-**Longest text in one bundle.** `289 − 32n − 8p` bytes, with `n` pieces and `p` parents:
+**Longest text in one bundle.** `282 − 32n − 8p` bytes, with `n` pieces and `p` parents:
 
 | Case | Bytes |
 |---|---|
-| typical: `n = 1`, `p = 1` | **249** |
-| no post-quantum transfer in progress, no parent | 289 |
-| `n = 1`, 4 parents | 225 |
+| typical: `n = 1`, `p = 1` | **242** |
+| no post-quantum transfer in progress, no parent | 282 |
+| `n = 1`, 4 parents | 218 |
 
 **Pieces per epoch** at one piece per message: header 2, `ek_vector` 36, `ct1` 30, `ct2` 4. Signal's figures, with the MAC, are 3, 36, 30, 5.
 
@@ -1093,8 +1169,13 @@ script <name> seed <u64>
 | `HELD_CHUNKS_PER_INDEX` | 4 while the pointer is not here, implementation | §6.6 |
 | `PENDING_CONTENT_MAX` | 768 KiB for each author, implementation | §6.6 |
 | `CONTENT_OBJECT_MAX_LEN` | 65 580 B | §6.6, §9.1 |
-| `FRAGMENT_DATA_LEN` | 393 B | §6.4 |
-| `CONTENT_CHUNK_DATA_LEN` | 370 B | §6.6 |
+| `ENVELOPE_LEN` | 400 B, 408 with the cover | §6.1 |
+| `FRAGMENT_DATA_LEN` | 390 B; in fragment 0 387 B less the list | §6.4 |
+| `FRAGMENT_HASH_LEN` | 12 B | §6.4 |
+| `HELD_FRAGMENTS_PER_INDEX` | 4 while fragment 0 is not here, implementation | §6.4 |
+| `FRAGMENTS_UNCHECKED_MAX` | 64 in one object while fragment 0 is not here, implementation | §6.4 |
+| `COVER_KEY_HOLD` | `BUNDLE_MAX_LIFETIME_MAILBOX` and a day (31 epochs), as the held mailbox keys | §6.7 |
+| `CONTENT_CHUNK_DATA_LEN` | 363 B | §6.6 |
 | `SESSIONS_PER_PEER_DEVICE` | 2 that aren't leaving, normally | §3.7 rule 3 |
 | `SESSIONS_HELD_MAX` | 6, the leaving ones included (implementation constant) | §3.7 rule 3 |
 | `SESSION_RETIRE_AFTER` | 7 d | §3.7 |
