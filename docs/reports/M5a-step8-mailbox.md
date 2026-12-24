@@ -8,7 +8,7 @@ Cloud helper (step 8 tests), 2026-12-23, branch `claude/m5a-step8-mailbox-tests`
 - **Q-6d-1 has a price (for orch):** 6.7 % of the chances that a carrier had to hand a mailbox a bundle were missed in the week's run, because the mailbox no longer advertises tags more than about a day old. See the end.
 - **M1 and M2 move the clock, not the network.** The owner is away 48 h of engine time, but some minutes of real time. The relays' carried copies, the anchors' registrations and the internet nodes' timers run on real time, so a relay's copy can outlive the 48 h and stand in for the mailbox. The tests therefore also assert that the mailbox held every message before the owner returned.
 - **The engine has no command to exclude a contact from being a mailbox** (`ExcludeMailbox`, spec §5.1 and §8). M1 and M2 call `hp_identity::mailbox_store::set_excluded` on the stopped owner's store, as that command would.
-- **Not measured:** Windows, a real device, M9 with another seed.
+- **Not measured:** the mailbox alone on Windows, a real device, M9 with another seed.
 - The draft's open item, a second single-use join that never completes, is explained in `M5a-step8.md`: it is slow, not stuck.
 
 ## M1 and M2 (`hp-netsim`)
@@ -32,6 +32,18 @@ The setup: an anchor R1; the owner O, its mailbox M and three senders S1–S3, e
 | M2 | 203 | 200 of 200 | 200 (met) | 3.20 / 14.78 / 17.68 s | 0 |
 
 Since every holder keeps a bundle until its ack, the relays still carried copies when O returned: R1 all 203 in both tests, R2 139 in M2. So the times say how fast O gets everything, not how fast the mailbox alone is; that the mailbox had every message is checked before O returns.
+
+**With the mailbox alone, and all three on `main` `123ec84` (the privacy round), 2026-12-24, Linux, release, one run each, side by side:**
+
+| Test | Up when O returns | Received | Within 60 s | Time after the return (p50 / p95 / max) | Shown twice |
+|---|---|---|---|---|---|
+| **M1, the mailbox alone** | M, and nobody else | 200 of 200 | 200 (target ≥ 99 % ⚑: met) | 9.52 / 30.77 / 33.32 s | 0 |
+| M1 | M and R1 | 200 of 200 | 200 (met) | 3.85 / 14.61 / 16.01 s | 0 |
+| M2 | M, R1 (out of reach) and R2 | 200 of 200 | 200 (met) | 4.39 / 15.72 / 17.26 s | 0 |
+
+- **What "alone" is:** the senders and R1 are stopped once the bundle of each of the 200 messages is in M's bucket (checked bundle by bundle). Then O returns. No relay is up, new or old: O and M, each behind a NAT with endpoint-independent mapping and port-dependent filtering, find each other by the DHT. That is the smallest setup there is. An earlier run of it took 34.1 s for all 200, and one with a new, empty relay 32.5 s, so a relay adds nothing here.
+- So the mailbox does it by itself, in about twice the time that it takes with a relay's copies beside it.
+- *Windows* (the orchestrator, on `0a54d05`): M1 200 of 200, 0.70 / 9.88 / 11.39 s; M2 200 of 200, 2.72 / 10.37 / 12.62 s.
 
 "Mailbox held" counts the bundles in the owner's bucket; a few of them are not messages. V10 looks for an `IH_held` or `IH_tag` of any mailbox tag of the owner, epochs now − 4 to now + 4.
 

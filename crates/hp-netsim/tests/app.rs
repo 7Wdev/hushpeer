@@ -1567,25 +1567,41 @@ fn tagged(a: &App, kind: hp_store::BucketKind, tags: &[[u8; 8]]) -> usize {
     })
 }
 
-/// M5a §9.2 **M1** (`different_anchor` false) and **M2** (true). The owner O has one mailbox, M
+/// Who is up when the owner returns.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Back {
+    /// The mailbox and the relay of before.
+    Relays,
+    /// The mailbox and the relays, the first of which the owner can't reach.
+    OtherAnchor,
+    /// The mailbox alone: no relay, no sender.
+    Alone,
+}
+
+/// M5a §9.2 **M1** (`Back::Relays`, and `Back::Alone`) and **M2** (`Back::OtherAnchor`). The owner O has one mailbox, M
 /// (its contact; O's only contact when it chooses, so M is the one chosen). Three contacts S1-S3
 /// write to O; they are M's contacts too, since over the internet a sender reaches a mailbox only
 /// on a link, and links join contacts (and anchors). O goes away; the senders send 100 messages,
 /// the clock moves a day, they send 100 more, and they leave once M holds them all (asserted
-/// below); the clock moves another day; O returns. Only M and the relays are up then: the relays
+/// below); the clock moves another day; O returns. Only M and the relays are up then (or M alone): the relays
 /// (strangers) hold carried copies too, so a message may come from either; the log says how many
 /// of O's bundles each relay carries as O returns, and what M still holds afterwards.
 /// Pass: ≥ 99 % of the messages within 60 s ⚑ of the return, the rest later; none lost or shown
 /// twice. M2: O returns unable to reach R1 (`World::block`) and anchors at R2, which started
 /// while O was away: the messages come from M, over the M4 contact race, and from any copies R2 took
 /// to carry; and no `IH_held` or `IH_tag` in the DHT is announced for a mailbox tag of O (V10).
-fn mailbox_delivery(tag: &str, different_anchor: bool) {
+fn mailbox_delivery(tag: &str, back: Back) {
+    let different_anchor = back == Back::OtherAnchor;
     const MSGS: usize = 200;
     let world = World::new();
     let store = SimDhtStore::new(&world);
     let clock = Arc::new(OffsetClock(std::sync::atomic::AtomicU64::new(0)));
     let shared: Arc<dyn Clock> = clock.clone();
-    let base: u8 = if different_anchor { 80 } else { 70 };
+    let base: u8 = match back {
+        Back::Relays => 70,
+        Back::OtherAnchor => 80,
+        Back::Alone => 90,
+    };
     let hr1 = world.add_host(Ipv4Addr::new(203, 0, 113, base), None);
     let hr2 = world.add_host(Ipv4Addr::new(203, 0, 113, base + 1), None);
     let nat = |last: u8| behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, last));
@@ -1677,7 +1693,7 @@ fn mailbox_delivery(tag: &str, different_anchor: bool) {
 
     // 5. O goes away. In M2 a second relay starts meanwhile.
     let o_saved = o.stop();
-    let mut r2 = different_anchor.then(|| {
+    let r2 = different_anchor.then(|| {
         let mut r = start("r2", hr2, true, 10);
         accounts(&mut [&mut r], &["R2"]);
         r
@@ -1727,6 +1743,23 @@ fn mailbox_delivery(tag: &str, different_anchor: bool) {
     let anchors: Vec<&App> = std::iter::once(&r1).chain(r2.as_ref()).collect();
     eprintln!("[{tag}] all sent, {:.1} s after the first send (M has all: {}): {}", t_send.elapsed().as_secs_f64(), got.is_some(), holdings(&m, &anchors, &o_id));
     std::thread::sleep(Duration::from_secs(5));
+    if back == Back::Alone {
+        // M's bucket has some bundles that are no messages, so its number doesn't say enough here:
+        // each message's own bundle has to be there
+        let mut sent: Vec<Vec<u8>> = Vec::new();
+        for x in &s {
+            sent.extend(x.peek(|st| {
+                let mut q = st.conn().prepare("SELECT o.bundle_id FROM outbox o JOIN message m ON m.conv_id = o.conv_id AND m.message_id = o.message_id WHERE o.to_account = ?1 AND m.content_type = 1 AND o.bundle_id IS NOT NULL").unwrap();
+                q.query_map([&o_id[..]], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect::<Vec<Vec<u8>>>()
+            }));
+        }
+        assert_eq!(sent.len(), MSGS, "a bundle for each message");
+        let all = poll_store(&mut m, 60, |st| {
+            let held = st.relay().items(hp_store::BucketKind::Mailbox).ok()?;
+            sent.iter().all(|b| held.iter().any(|(o, id, _)| o.as_slice() == o_id && id[..] == b[..])).then_some(())
+        });
+        assert!(all.is_some(), "M has every message before everyone else goes");
+    }
     let senders: Vec<Stopped> = s.into_iter().map(App::stop).collect();
     clock.0.fetch_add(DAY_MS, std::sync::atomic::Ordering::Relaxed);
     {
@@ -1734,6 +1767,12 @@ fn mailbox_delivery(tag: &str, different_anchor: bool) {
         let mt: Vec<[u8; 8]> = (e.saturating_sub(4)..=e + 3).map(|ep| hp_crypto::tag(&k, hp_crypto::TagKind::Mailbox, ep)).collect();
         let n: Vec<usize> = anchors.iter().map(|a| tagged(a, hp_store::BucketKind::Carried, &mt)).collect();
         eprintln!("[{tag}] as O returns, bundles with a mailbox tag of O carried by the relays (R1, then R2): {n:?}");
+    }
+
+    // With the mailbox alone, the relay stops too, and takes its copies along (orch, 8004985413).
+    let (mut r1, mut r2, mut gone) = (Some(r1), r2, senders);
+    if back == Back::Alone {
+        gone.extend(r1.take().map(App::stop));
     }
 
     // 7. O returns, 48 h after it left.
@@ -1758,11 +1797,15 @@ fn mailbox_delivery(tag: &str, different_anchor: bool) {
     }
     let times: Vec<f64> = at.values().copied().collect();
     let within = times.iter().filter(|&&x| x <= 60.0).count();
-    let what = if different_anchor { "M2: from the mailbox, through another anchor" } else { "M1: from the mailbox" };
+    let what = match back {
+        Back::Relays => "M1: from the mailbox",
+        Back::OtherAnchor => "M2: from the mailbox, through another anchor",
+        Back::Alone => "M1: from the mailbox alone",
+    };
     if !times.is_empty() {
         report(&format!("{what}, after the return"), &times, "≥ 99 % within 60 s");
     }
-    let anchors: Vec<&App> = std::iter::once(&r1).chain(r2.as_ref()).collect();
+    let anchors: Vec<&App> = r1.iter().chain(r2.as_ref()).collect();
     eprintln!("[{tag}] {} of {MSGS} received ({within} within 60 s), {shown} shown, in {:.1} s; left: {}", at.len(), t.elapsed().as_secs_f64(), holdings(&m, &anchors, &o_id));
 
     let missing: Vec<usize> = (0..MSGS).filter(|k| !at.contains_key(&text(*k))).collect();
@@ -1784,20 +1827,29 @@ fn mailbox_delivery(tag: &str, different_anchor: bool) {
     assert_eq!(at.len(), MSGS, "none lost: every message reaches O");
     assert_eq!(shown, MSGS, "no message shown twice");
     assert!(within * 100 >= MSGS * 99, "≥ 99 % within 60 s of the return: {within} of {MSGS}");
-    for x in senders {
+    for x in gone {
         let _ = std::fs::remove_dir_all(&x.dir);
     }
-    drop((r1, r2.take(), m));
+    drop((r1.take(), r2.take(), m));
 }
 
 #[test]
 #[ignore = "heavy: about 5 min in a release build; run as the comment above says"]
 fn mailbox_m1_the_owner_collects_from_its_mailbox_after_48_hours() {
-    mailbox_delivery("m1", false);
+    mailbox_delivery("m1", Back::Relays);
 }
 
 #[test]
 #[ignore = "heavy: about 5 min in a release build; run as the comment above says"]
 fn mailbox_m2_the_owner_returns_through_another_anchor_and_collects_from_its_mailbox() {
-    mailbox_delivery("m2", true);
+    mailbox_delivery("m2", Back::OtherAnchor);
+}
+
+/// M1 again, but at the return the mailbox is the only device up that ever held a message, and the
+/// only one at all besides the owner: no relay and no sender. Both are behind NATs and find each other
+/// by the DHT alone.
+#[test]
+#[ignore = "heavy: about 5 min in a release build; run as the comment above says"]
+fn mailbox_m1_the_owner_collects_from_its_mailbox_alone() {
+    mailbox_delivery("m1a", Back::Alone);
 }
