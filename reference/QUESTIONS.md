@@ -1462,3 +1462,16 @@ Questions met while building the harness side. Each has a proposal; the harness 
 ### Q-CB-10. The tag of a `deliver_changed`
 - Without `under`: is it the tag that belongs to the type of the envelope that was emitted, or to the type after the change (byte 0)?
 - **Proposal:** the emitted one's. The sender chose the tag.
+
+### Q-CB-11. Does the harness send copies of a request's setup? (`s8/held_under_invite` line 1712)
+- §3.7 rule 4 says "the setup of *every* session this device started that is unanswered". §13.4 makes no exception.
+- Only the product leaves a request to M4: "the setup inside a contact request isn't covered in the product".
+- §6.7 point 3 also draws `x` for "a contact request's" session.
+- **The reference's reading:** in scripts a request's setup is copied like any other. Its 25 fragments go before that recipient's envelope.
+- Line 1712 of `held_under_invite` seems written for the other reading: it names the ref that comes right after the chunks of line 195.
+- **Proposal:** keep the reading above, which follows the text, and change the ref in `gen.py`. Or the text says that in scripts a request's setup isn't copied.
+
+### Note on `s8/merge_owner`, the comment of line 29
+- "Each of these links fills its share: what it owns may go, what others own stays".
+- From line 84 on all 64 places are taken, so by §6.4 a new object takes the place of any that no account owns. Objects of the other links go too.
+- The comment holds for the first three floods only.

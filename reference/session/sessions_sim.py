@@ -86,7 +86,7 @@ class Sim:
         ln = self.links[(frm, to)]
         if not ln.up or self.rng.random() < ln.loss:
             return
-        if not ln.frag_up and self.h.refs[ref][1] == 3:
+        if not ln.frag_up and self.h.refs[ref][0] in harness.FRAGMENT_TYPES:   # §6.1 (3363617): byte 0 is the type
             return
         lo, hi = ln.delay
         d = self.rng.randint(lo, hi)

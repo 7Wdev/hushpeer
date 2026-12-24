@@ -1,6 +1,6 @@
 """Triple Ratchet of M1b §4-§5: Double Ratchet with header encryption (DR §4), the Sparse
 Post-Quantum Ratchet with the PN-based cleanup (DR §5, §5.7 alternative), the ML-KEM Braid
-(braid.py) and their combination (DR §6), and the 408 B ratchet envelope (M1b §5.7-§5.8, §6.2).
+(braid.py) and their combination (DR §6), and the 400 B ratchet envelope (M1b §5.7-§5.8, §6.2).
 """
 
 import copy
@@ -19,9 +19,9 @@ SKIPPED_PER_SESSION_MAX = 4000
 PQ_UNSEALED_CHAINS_MAX = 8
 SKIPPED_KEY_LIFETIME = 30 * 24 * 3600 * 1000
 PQ_PIECES_MAX = 9
-BODY_LEN = 306
+BODY_LEN = 299                 # M1b §5.7 (3363617): 306 before the cover
 HEADER_LEN = 60
-ENVELOPE_LEN = 408
+ENVELOPE_LEN = 400             # M1b §6.1 (3363617): 408 before the cover
 
 
 class DecryptFail(Exception):
@@ -328,8 +328,8 @@ def encrypt(st, dm, n, rng, now_ms, rec):
     P = P.ljust(BODY_LEN, b"\0")
     C_b = prims.aead_seal(mk, bytes(12), st.session_ad + H, P)
     hint = prims.derive(SESSION_HINT, hk + u32(ec_header[2]), 8)
-    prefix = b"\x01\x01" + hint
-    C_h = prims.aead_seal(hk, C_b[310:322], prefix, H)  # D1: last 12 B of the body tag
+    prefix = b"\x11" + hint          # §5.7 (3363617): type 0x11, 9 bytes
+    C_h = prims.aead_seal(hk, C_b[303:315], prefix, H)  # D1: last 12 B of the body tag
     env = prefix + C_h + C_b
     assert len(env) == ENVELOPE_LEN
     return env
@@ -371,10 +371,10 @@ def candidate_keys(st):
 
 def open_header(st, env):
     """Returns (kind, hk, H) for the first candidate key that opens the header, or None."""
-    prefix, C_h, C_b = env[0:10], env[10:86], env[86:408]
+    prefix, C_h, C_b = env[0:9], env[9:85], env[85:400]
     for kind, hk in candidate_keys(st):
         try:
-            H = prims.aead_open(hk, C_b[310:322], prefix, C_h)  # D1
+            H = prims.aead_open(hk, C_b[303:315], prefix, C_h)  # D1
         except prims.AeadFail:
             continue
         return kind, hk, H
@@ -391,7 +391,7 @@ def decrypt(st, kind, hk, H, env, rng, now_ms):
     pq_mk = spqr_receive_key(c, h["pq_epoch"], h["pq_pn"], h["pq_n"], now_ms)
     mk = kdf_hybrid(ec_mk, pq_mk)
     rec += [("ec_mk", ec_mk), ("pq_mk", pq_mk), ("mk", mk), ("hk", hk)]
-    C_b = env[86:408]
+    C_b = env[85:400]
     try:
         P = prims.aead_open(mk, bytes(12), c.session_ad + H, C_b)
     except prims.AeadFail:

@@ -374,28 +374,46 @@ def t_copies_by_count():
 
 
 def t_copies_by_time():
+    """§3.7 rule 4 with §6.7 point 3 (3363617): the next copy once d + (x mod (d // 4 + 1)) ms have
+    passed, d = min(10 min · 2^k, 1 day), x drawn when the session is made and after each copy."""
     s = Sim("copies_time", 442)
     s.links[("A1", "B1")].up = False
     s.setup("A1", "B1")
-    t0 = s.t
-    at = copies_at(s, "A1", "B", 40, gap=7 * MIN)
-    # the sends are 7 min + 1 ms apart (Sim.send advances 1 ms)
-    exp, last, k = [], t0, 0
+    x = L(s, "A1")[0]
+    at, exp, xs = [], [], [x.copy_x]
     for i in range(1, 41):
-        t = t0 + i * (7 * MIN + 1)
-        if t - last >= min(10 * MIN << k, DAY):
+        c0 = len(s.events("copy"))
+        s.wait(7 * MIN)
+        d = min(10 * MIN << x.step, DAY)
+        due = s.t + 1 - x.copy_ms >= d + x.copy_x % (d // 4 + 1)   # Sim.send advances 1 ms
+        s.send("A1", "B")
+        if due:
             exp.append(i)
-            last, k = t, k + 1
-    check("copies 10, 20, 40, 80 ... min after the one before", at == exp, (at, exp))
+        if len(s.events("copy")) > c0:
+            at.append(i)
+            xs.append(x.copy_x)
+    check("copies after 10, 20, 40, 80 ... min and a drawn quarter more", at == exp and len(at) == 4, (at, exp))
+    check("  a new x after each copy", len(set(xs)) == len(xs), xs)
+    s = Sim("copies_time_none", 442)
+    s.links[("A1", "B1")].up = False
+    s.setup("A1", "B1")
+    s.wait(MIN)
+    s.send("A1", "B")
+    x = L(s, "A1")[0]
+    wait = 10 * MIN + x.copy_x % (10 * MIN // 4 + 1)
+    s.wait(wait - MIN - 3)
+    c0 = len(s.events("copy"))
+    s.send("A1", "B")
+    check("no copy 1 ms before the drawn time", len(s.events("copy")) == c0)
 
 
 def t_copies_step_to_a_day():
     s = Sim("copies_day", 443)
     s.links[("A1", "B1")].up = False
     s.setup("A1", "B1")
-    at = copies_at(s, "A1", "B", 24 * 6, gap=HOUR)
+    at = copies_at(s, "A1", "B", 24 * 8, gap=HOUR)
     gaps = [b - a for a, b in zip(at, at[1:])]
-    check("the step grows to a day, and stays there", gaps[-3:] == [24, 24, 24], gaps)
+    check("the step grows to a day, and a quarter more at most", all(24 <= g <= 31 for g in gaps[-3:]) and len(gaps) >= 8, gaps)
 
 
 def t_copies_of_every_unanswered():
@@ -587,13 +605,27 @@ def oid(n):
     return (0x1000 + n).to_bytes(8, "big").hex()
 
 
+def real_oid(n, count, typ=0x13):
+    """The object_id of the made-up object with label oid(n) (§13.2 `pieces`)."""
+    return harness.made_up_fragments(typ, bytes.fromhex(oid(n)), count)[0][1:9]
+
+
+def objs(h, D):
+    return {k[1]: (k, f) for k, f in D.fragments.items()}
+
+
+def owner(h, D, n, count):
+    k, f = objs(h, D)[real_oid(n, count)]
+    return h.owner_of(k, f)
+
+
 def t_fragment_shares():
     t0 = 1764000000001
     L = [f"{t0 + i} pieces B1 object {oid(i)} count 3 pieces 1 via link 1" for i in range(17)]
     h = s6_run("shares_link", L)
     D = h.devices["B1"]
     check("a link holds at most 16: the 17th takes the place of one of its own",
-          len(D.fragments) == 16 and bytes.fromhex(oid(16)) in D.fragments)
+          len(D.fragments) == 16 and real_oid(16, 3) in objs(h, D))
     # a contact's 16 over a bound link, then 48 of strangers and links: all 64; then more
     L = [f"{t0 + i} pieces B1 object {oid(i)} count 3 pieces 1 via account {CC}" for i in range(16)]
     L += [f"{t0 + 16 + i} pieces B1 object {oid(16 + i)} count 3 pieces 1" + (f" via link {i % 3}" if i % 4 else "")
@@ -601,23 +633,24 @@ def t_fragment_shares():
     L += [f"{t0 + 64 + i} pieces B1 object {oid(64 + i)} count 3 pieces 1" for i in range(10)]
     h = s6_run("shares_all", L)
     D = h.devices["B1"]
-    mine = [o for o, f in D.fragments.items() if f["owner"] == ("account", bytes.fromhex(CC))]
+    mine = [k for k, f in D.fragments.items() if h.owner_of(k, f) == ("account", bytes.fromhex(CC))]
     check("all 64 taken: a stranger's new one takes another's place, never the contact's",
           len(D.fragments) == 64 and len(mine) == 16)
-    # d41b7d9: accounts own at most 48. Four accounts bring 16 each: the fourth's take the places of
-    # the accounts that own the most, and a stranger's then still finds one of the 16 left to links
+    # accounts own at most 48. Four accounts bring 16 each: the fourth's take the places of the
+    # accounts that own the most, and a stranger's then still finds one of the 16 left to links
     L = [f"{t0 + i} pieces B1 object {oid(i)} count 3 pieces 1 via account {bytes([0xc0 + i // 16]).hex() * 32}"
          for i in range(64)]
     L += [f"{t0 + 64} pieces B1 object {oid(99)} count 3 pieces 1"]
     h = s6_run("shares_bound", L)
     D = h.devices["B1"]
     per = {}
-    for f in D.fragments.values():
-        per[f["owner"]] = per.get(f["owner"], 0) + 1
+    for k, f in D.fragments.items():
+        per[h.owner_of(k, f)] = per.get(h.owner_of(k, f), 0) + 1
     check("accounts own 48 at most, the fourth as many as the others", len(D.fragments) == 49
           and sorted(per.get(("account", bytes([0xc0 + k]) * 32), 0) for k in range(4)) == [12, 12, 12, 12], per)
     check("  and a stranger's finds a place", h.out[-1].endswith("held"), h.out[-1])
-    # whose it is (d41b7d9): whoever's brought most of its different fragments; a tie stays
+    # whose it is: whoever's brought most of its kept fragments; a tie stays (pieces k includes
+    # fragment 0, which checks the object; one that is here already is dup and counts for nobody)
     L = [f"{t0} pieces B1 object {oid(1)} count 6 pieces 1 via link 1",
          f"{t0 + 1} pieces B1 object {oid(1)} count 6 pieces 2 via link 2",
          f"{t0 + 2} pieces B1 object {oid(2)} count 6 pieces 1 via account {CC}",
@@ -625,15 +658,15 @@ def t_fragment_shares():
          f"{t0 + 4} pieces B1 object {oid(3)} count 6 pieces 2",
          f"{t0 + 5} pieces B1 object {oid(3)} count 6 pieces 3 via link 3",
          f"{t0 + 6} pieces B1 object {oid(3)} count 6 pieces 4 via link 4"]
-    D = s6_run("owner", L).devices["B1"]
-    own = lambda n: D.fragments[bytes.fromhex(oid(n))]["owner"]
-    check("a tie stays whose it was", own(1) == ("link", 1), own(1))
-    check("two new ones against one take an account's object over, for a link too", own(2) == ("link", 2), own(2))
+    h = s6_run("owner", L)
+    D = h.devices["B1"]
+    check("a tie stays whose it was", owner(h, D, 1, 6) == ("link", 1), owner(h, D, 1, 6))
+    check("two new ones against one take an account's object over, for a link too", owner(h, D, 2, 6) == ("link", 2))
     check("what nobody is known to have brought: the first who brings one more has it, a tie then stays",
-          own(3) == ("link", 3), own(3))
-    check("  and duplicates count for nobody", D.fragments[bytes.fromhex(oid(3))]["by"] == {("link", 3): 1, ("link", 4): 1},
-          D.fragments[bytes.fromhex(oid(3))]["by"])
-    # an object ends 144 h after its first fragment, whatever came since (d41b7d9)
+          owner(h, D, 3, 6) == ("link", 3), owner(h, D, 3, 6))
+    by = objs(h, D)[real_oid(3, 6)][1]["by"]
+    check("  and duplicates count for nobody", by == {("link", 3): 1, ("link", 4): 1}, by)
+    # an object ends 144 h after its first fragment, whatever came since
     H = 3600 * 1000
     L = [f"{t0 + k * 48 * H} pieces B1 object {oid(5)} count 6 pieces {k + 1} via link 1" for k in range(4)]
     L += [f"{t0 + 144 * H} tick B1", f"{t0 + 144 * H} pending B1",
@@ -643,12 +676,71 @@ def t_fragment_shares():
     check("144 h after the first it stays, and 1 ms later it ends", pend[0].split()[3] == "1" and pend[1].split()[3] == "0", pend)
 
 
+def recv(h):
+    return [l.split()[-1] for l in h.out if " RECV " in l]
+
+
+def t_unchecked():
+    """§6.4 (3363617): fragments before fragment 0, held by bringer, and the merge (Q-CB-3, 5, 7)."""
+    t0 = 1764000000001
+    # three links bring parts of one object; then the real fragment 0 from a fourth
+    L = [f"{t0} pieces B1 object {oid(1)} count 6 pieces 1-3 via link 1",
+         f"{t0 + 1} pieces B1 object {oid(1)} count 6 pieces 2-4 wrong 01 via link 2",
+         f"{t0 + 2} pieces B1 object {oid(1)} count 6 pieces 4-4 via link 3",
+         f"{t0 + 3} pending B1"]
+    h = s6_run("unchecked", L)
+    D = h.devices["B1"]
+    pend = [l for l in h.out if " PENDING " in l][-1].split()
+    check("three unchecked objects with one id, in the draw's order (Q-CB-5)", pend[3:] ==
+          ["3", f"{real_oid(1, 6).hex()}:3", f"{real_oid(1, 6).hex()}:3", f"{real_oid(1, 6).hex()}:1"], pend)
+    k = [k for k in D.fragments if k[2] == ("link", 1)][0]
+    check("  the weight's n is over all of them together", h.weight_n(D, k) == 4, h.weight_n(D, k))
+    h.feed(99, f"{t0 + 4} pieces B1 object {oid(1)} count 6 pieces 0-0 via link 4")
+    o = list(D.fragments.items())
+    check("fragment 0 merges them into one checked object", len(o) == 1 and o[0][0][2] == harness.CHECKED, o)
+    f = o[0][1]
+    check("  of what fits the list the first for each index stays", sorted(f["data"]) == [0, 1, 2, 3, 4])
+    check("  whose: most staying fragments (Q-CB-7)", f["owner"] == ("link", 1) and
+          f["by"] == {("link", 1): 3, ("link", 3): 1, ("link", 4): 1}, (f["owner"], f["by"]))
+    check("  the wrong ones left seen_envelope", len(D.seen_envelope) == 5, len(D.seen_envelope))
+    # a tie goes to the one whose first staying fragment came first
+    L = [f"{t0} pieces B1 object {oid(2)} count 3 pieces 2-2 via link 2",
+         f"{t0 + 1} pieces B1 object {oid(2)} count 3 pieces 0-0 via link 1"]
+    D = s6_run("tie", L).devices["B1"]
+    check("a tie: the one that came first", list(D.fragments.values())[0]["owner"] == ("link", 2))
+    # only nobody: nobody's
+    L = [f"{t0} pieces B1 object {oid(2)} count 3 pieces 1-1",
+         f"{t0 + 1} pieces B1 object {oid(2)} count 3 pieces 0-0"]
+    D = s6_run("nobody", L).devices["B1"]
+    check("what only nobody brought is nobody's", list(D.fragments.values())[0]["owner"] is None)
+    # complete at once: no place, nothing drawn (Q-CB-3)
+    L = [f"{t0 + i} pieces B1 object {oid(i)} count 3 pieces 1 via link 1" for i in range(16)]
+    L += [f"{t0 + 20} pieces B1 object {oid(30)} count 2 pieces 1-1 via link 2",
+          f"{t0 + 21} pieces B1 object {oid(30)} count 2 pieces 0-0 via link 1",
+          f"{t0 + 22} pieces B1 object {oid(31)} count 1 pieces 1 via link 1"]
+    h = s6_run("at_once", L)
+    D = h.devices["B1"]
+    check("with a full share, objects complete at once draw nothing (Q-CB-3)",
+          len(D.fragments) == 16 and not [e for e in h.events if e[1] == "fragment-object-drawn"], h.events)
+    check("  the second gave its unchecked object's place up; both completed Malformed (zeros aren't a setup)",
+          recv(h)[-3:] == ["held", "Malformed", "Malformed"], recv(h)[-3:])
+    # limits of one unchecked object: 4 for an index, 64 in all (here count 33 has 32 others)
+    L = [f"{t0 + k} pieces B1 object {oid(4)} count 3 pieces 1-1 wrong {k + 1:02x} via link 1" for k in range(5)]
+    h = s6_run("per_index", L)
+    check("4 different fragments for one index, the 5th finds no room", recv(h) == ["held"] * 4 + ["HoldFull"], recv(h))
+    L = [f"{t0 + k} pieces B1 object {oid(4)} count 33 pieces 1-32 wrong {k + 1:02x} via link 1" for k in range(3)]
+    h = s6_run("per_object", L)
+    check("64 in one unchecked object", recv(h).count("held") == 64 and recv(h)[64:] == ["HoldFull"] * 32,
+          (recv(h).count("held"), recv(h)[64:66]))
+
+
 def t_draw_mapping():
     """§6.4: 8 bytes big-endian mod W, candidates ascending by object_id, w = 720720 / min(n, 16)."""
     h = s6_run("draw", [])
     D = h.devices["B1"]
     for n, k in ((5, 1), (3, 16), (9, 20), (1, 2)):
-        D.fragments[bytes.fromhex(oid(n))] = {"data": dict.fromkeys(range(k)), "hashes": [], "owner": None}
+        D.fragments[(0x13, bytes.fromhex(oid(n)), harness.CHECKED)] = {
+            "data": dict.fromkeys(range(k)), "hashes": [], "owner": None}
     probe = harness.prims.Drbg(66, "B1")
     x = int.from_bytes(probe.draw(8), "big")
     ws = [(oid(1), 360360), (oid(3), 45045), (oid(5), 720720), (oid(9), 45045)]
@@ -659,16 +751,35 @@ def t_draw_mapping():
             break
         x -= w
     h.drop_drawn(D, list(D.fragments))
-    check("the drawn one is the one the mapping names", bytes.fromhex(want) not in D.fragments and len(D.fragments) == 3)
+    check("the drawn one is the one the mapping names",
+          (0x13, bytes.fromhex(want), harness.CHECKED) not in D.fragments and len(D.fragments) == 3)
 
 
 def t_object_id_mismatch():
-    """§6.4: an object whose object_id doesn't fit is dropped and its fragments leave seen_envelope."""
-    L = [f"1764000000001 pieces B1 object {oid(7)} count 2 pieces 2 via link 1",
-         f"1764000000002 pieces B1 object {oid(7)} count 2 pieces 2 via link 1"]
+    """§6.4 steps 4 and 5: a fragment 0 that doesn't fit its object_id, or another fragment that
+    doesn't fit the list, is undecryptable and neither kept nor seen."""
+    L = [f"1764000000001 pieces B1 object {oid(7)} count 2 pieces 1 wrong 01 via link 1",
+         f"1764000000002 pieces B1 object {oid(7)} count 2 pieces 1 wrong 01 via link 1",
+         f"1764000000003 pieces B1 object {oid(7)} count 2 pieces 1 via link 1",
+         f"1764000000004 pieces B1 object {oid(7)} count 2 pieces 1-1 wrong 01 via link 1",
+         f"1764000000005 pieces B1 object {oid(7)} count 2 pieces 1-1 wrong 01 via link 1"]
     h = s6_run("oid_mismatch", L)
-    recv = [l.split()[-1] for l in h.out if " RECV " in l]
-    check("the made-up object is Malformed, and its fragments come again", recv == ["held", "Malformed"] * 2, recv)
+    check("made-up ones are undecryptable each time, the real fragment 0 is held",
+          recv(h) == ["undecryptable", "undecryptable", "held", "undecryptable", "undecryptable"], recv(h))
+
+
+def t_tags():
+    """§6.7 table and Q-CB-2: what comes under which tag at which device."""
+    t0 = 1764000000001
+    L = [f"{t0} pieces B1 object {oid(1)} count 1 pieces 1 type 16 under account",
+         f"{t0 + 1} pieces B1 object {oid(2)} count 1 pieces 1 type 13 under account",
+         f"{t0 + 2} pieces B1 object {oid(3)} count 1 pieces 1 type 14",
+         f"{t0 + 3} pieces B1 object {oid(4)} count 1 pieces 1 type 15",
+         f"{t0 + 4} pieces B1 object {oid(5)} count 1 pieces 1 type 16 under reply",
+         f"{t0 + 5} pieces B1 object {oid(6)} count 2 pieces 1 type 13 under lan"]
+    h = s6_run("tags", L)
+    check("by the table and the rows (Q-CB-2, Q-CB-4)", recv(h) ==
+          ["ok", "Malformed", "Malformed", "ok", "Malformed", "Malformed"], recv(h))
 
 
 def t_chunks_count_once_they_open():
@@ -709,7 +820,7 @@ def t_author_limit():
     s.links[("A1", "B1")].up = False
     D = s.h.devices["B1"]
     keep = harness.PENDING_CONTENT_MAX
-    harness.PENDING_CONTENT_MAX = 408 * 10          # ten pointers' worth, for a short test
+    harness.PENDING_CONTENT_MAX = harness.ENVELOPE_LEN * 10          # ten pointers' worth, for a short test
     try:
         ptrs = []
         for i in range(11):
@@ -719,7 +830,7 @@ def t_author_limit():
         for r in ptrs:
             s.wait(10)
             s._line(f"{s.t} deliver {r} B1")
-        check("the author's contents fit the limit", 408 * len(D.pending_ptr) <= harness.PENDING_CONTENT_MAX,
+        check("the author's contents fit the limit", harness.ENVELOPE_LEN * len(D.pending_ptr) <= harness.PENDING_CONTENT_MAX,
               len(D.pending_ptr))
     finally:
         harness.PENDING_CONTENT_MAX = keep

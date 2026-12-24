@@ -237,7 +237,10 @@ def copy_due(x, carries_this, now):
         x.copy_ms = now          # a clock read earlier than the last copy starts the time again
     n = x.carried + (1 if carries_this else 0)
     dt = now - x.copy_ms
-    t = dt >= step_ms(x.step) if KNOBS["time_at_least"] else dt > step_ms(x.step)
+    # §6.7 point 3 (3363617): d + (x mod (floor(d / 4) + 1)), d = min(SETUP_RESEND · 2^k, 1 day)
+    d = step_ms(x.step)
+    wait = d + getattr(x, "copy_x", 0) % (d // 4 + 1)
+    t = dt >= wait if KNOBS["time_at_least"] else dt > wait
     return n >= SETUP_RESEND_ENVELOPES << x.step or t
 
 
