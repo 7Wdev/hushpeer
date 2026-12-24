@@ -34,7 +34,7 @@ fn header() -> RatchetHeader {
     RatchetHeader { ec_dh: pat(13), ec_pn: 4, ec_n: 9, pq_epoch: 3, pq_type: pq_type::EK, pq_pn: 2, pq_n: 11, start: 40, n: 9 }
 }
 fn content() -> ContentObject {
-    ContentObject { ctype: ctype::REPLY, sent_ms: 1_764_000_000_123, parents: vec![pat(14), pat(15)], payload: [&pat::<8>(16)[..], &[5], b"hello", "réponse ✓".as_bytes()].concat() }
+    ContentObject { ctype: ctype::REPLY, sent_ms: 1_764_000_000_123, parents: vec![pat(14), pat(15)], payload: [&pat::<8>(16)[..], "réponse ✓".as_bytes()].concat() }
 }
 
 #[test]
@@ -286,7 +286,13 @@ fn content_object_vector_and_parse() {
     let b = c.encode().unwrap();
     golden("content_reply", &b);
     assert_eq!(ContentObject::decode(&b).unwrap(), c);
-    assert!(matches!(Content::parse(&c).unwrap(), Content::Reply { .. }));
+    assert_eq!(Content::parse(&c).unwrap(), Content::Reply { target: pat(16), text: "réponse ✓".into() });
+    // hp-wire 0.1.2: a reply is a target and a text, nothing else; a short target, no text or
+    // bad UTF-8 is refused
+    for (payload, ok) in [(vec![7u8; 7], false), (vec![7; 8], false), ([&[7u8; 8][..], b"x"].concat(), true), ([&[7u8; 8][..], &[0xFF]].concat(), false)] {
+        let r = ContentObject { ctype: ctype::REPLY, sent_ms: 1, parents: vec![], payload };
+        assert_eq!(Content::parse(&r).is_ok(), ok, "{r:?}");
+    }
     let mut dup = c.clone();
     dup.parents = vec![pat(14), pat(14)];
     assert!(dup.encode().is_err() || ContentObject::decode(&dup.encode().unwrap()).is_err(), "duplicate parents");

@@ -3,6 +3,7 @@
 //! ```text
 //! hp-sim a1 [--seeds 1,2,3] [--online 0,0.1,0.3] [--easy] [--mode device|link|unlimited|all]
 //!           [--acks production|gossip|both] [--skew-min 0] [--no-tap]
+//! hp-sim m9 [--seeds 1] [--devices 200] [--days 7] [--msgs-per-day 400]   (M5a §9.2 M9)
 //! ```
 
 use std::collections::BTreeMap;
@@ -189,8 +190,32 @@ fn main() {
         println!("    evicted: {} message bundles, {} symbol bundles; message evictions while a symbol was held: {}; quota violations {}", m.evicted_msgs, m.evicted_symbols, m.evict_violations, m.quota_violations);
         return;
     }
+    if cmd == "m9" {
+        // M5a §9.2 M9: what a mailbox can guess of a bundle's sender (a measurement)
+        let seeds: Vec<u64> = arg(&args, "--seeds").unwrap_or("1").split(',').filter_map(|s| s.parse().ok()).collect();
+        let devices: usize = arg(&args, "--devices").and_then(|s| s.parse().ok()).unwrap_or(200);
+        let days: usize = arg(&args, "--days").and_then(|s| s.parse().ok()).unwrap_or(7);
+        let per_day: usize = arg(&args, "--msgs-per-day").and_then(|s| s.parse().ok()).unwrap_or(400);
+        let steps: Option<usize> = arg(&args, "--steps").and_then(|s| s.parse().ok());
+        for seed in seeds {
+            let t = Instant::now();
+            let mut c = Config::m9(seed, devices, days, per_day);
+            if let Some(n) = steps {
+                // a shorter run (timing): the same messages, made within its steps
+                c.steps = n;
+                c.gen_until = c.gen_until.min(n);
+            }
+            let msgs = c.msgs;
+            let m = Sim::new(c).run();
+            println!("M9 seed {seed}: {devices} accounts, {days} days, {msgs} messages; delivered {:.1} %, median {:.0} min; transfers by case {:?} ({:.0} s)", m.delivered_pct(), m.median_delay(), m.tx_by_case, t.elapsed().as_secs_f64());
+            for l in m.m9.lines() {
+                println!("{l}");
+            }
+        }
+        return;
+    }
     if cmd != "a1" {
-        eprintln!("usage: hp-sim a1|scale|check4 [options]");
+        eprintln!("usage: hp-sim a1|scale|check4|m9 [options]");
         std::process::exit(2);
     }
     let seeds: Vec<u64> = arg(&args, "--seeds").unwrap_or("1,2,3").split(',').filter_map(|s| s.parse().ok()).collect();

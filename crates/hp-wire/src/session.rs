@@ -797,7 +797,8 @@ impl ContentObject {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Content {
     Text(String),
-    Reply { target: [u8; 8], excerpt: String, text: String },
+    /// `target ‖ text`: only the id of the message it answers, none of its text.
+    Reply { target: [u8; 8], text: String },
     Reaction { target: [u8; 8], add: bool, emoji: String },
     Edit { target: [u8; 8], text: String },
     Delete { target: [u8; 8] },
@@ -864,17 +865,12 @@ impl Content {
             }
             ctype::REPLY => {
                 let target = *r.array::<8>()?;
-                let el = r.u8()?;
-                if el > 64 {
+                let rest = r.remaining();
+                let text = utf8(r.bytes(rest)?, 8)?;
+                if text.is_empty() {
                     return Err(oor(Field::Name, 8));
                 }
-                let excerpt = utf8(r.bytes(usize::from(el))?, 9)?;
-                let rest = r.remaining();
-                let text = utf8(r.bytes(rest)?, 9)?;
-                if text.is_empty() {
-                    return Err(oor(Field::Name, 9));
-                }
-                Content::Reply { target, excerpt, text }
+                Content::Reply { target, text }
             }
             ctype::REACTION => {
                 let target = *r.array::<8>()?;

@@ -2510,12 +2510,8 @@ impl Engine {
                 let (ct, payload) = match (reply_to, previewed) {
                     (_, Some(p)) => (ctype::TEXT_PREVIEW, p),
                     (Some(t), None) => {
-                        let ex = live.excerpt(&conv.0, &t.0);
-                        let mut p = live.real_target(&conv.0, &t.0).to_vec();
-                        p.push(ex.len() as u8);
-                        p.extend_from_slice(ex.as_bytes());
-                        p.extend_from_slice(text.as_bytes());
-                        (ctype::REPLY, p)
+                        // the id alone: each device quotes its own copy of the message (HLD §6.5)
+                        (ctype::REPLY, [&live.real_target(&conv.0, &t.0)[..], text.as_bytes()].concat())
                     }
                     _ => (ctype::TEXT, text.into_bytes()),
                 };
@@ -2881,6 +2877,8 @@ impl Engine {
                 }
             }
             fx.extend(view::expire(tx, now)?);
+            let quotes = view::quotes_of(tx, &fx)?;
+            fx.extend(quotes);
             // the rotated keys' notices are in the outbox now: the upkeep stops sending them
             account::clear_unsent(tx, sent_spk, sent_aks)?;
             account::clear_owed(tx, &sent_asks)?;
@@ -4271,19 +4269,6 @@ impl Live {
         self.contacts.keys().find(|a| conv_of(a) == *conv).copied().or_else(|| {
             self.store.conn().query_row("SELECT peer_account_id FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok())
         })
-    }
-
-    fn excerpt(&self, conv: &[u8; 16], target: &[u8; 8]) -> String {
-        let own = self.account.account_id;
-        let t = view::item(self.store.conn(), conv, target, &own).ok().flatten().map(|i| i.text).unwrap_or_default();
-        let mut e = String::new();
-        for ch in t.chars() {
-            if e.len() + ch.len_utf8() > 64 {
-                break;
-            }
-            e.push(ch);
-        }
-        e
     }
 
     /// What a command on the shown message `id` names (`view::real_target`).
@@ -16634,9 +16619,9 @@ mod own_copy_tests {
         let long = "x".repeat(3_000);
         let fwd = w.say(ctype::TEXT, long.clone().into_bytes());
         assert_eq!(w.told(&fwd).expect("a long text").text, long);
-        let reply = w.say(ctype::REPLY, [&text[..], &[5], b"hello", b"and you"].concat());
+        let reply = w.say(ctype::REPLY, [&text[..], b"and you"].concat());
         let i = w.told(&reply).expect("a reply");
-        assert_eq!((i.text.as_str(), i.reply_to.map(|r| r.0 .0)), ("and you", Some(text)));
+        assert_eq!((i.text.as_str(), i.reply_to.map(|r| r.id.0)), ("and you", Some(text)));
         let p = crate::api::Preview { url: "https://example.org/".into(), title: "T".into(), description: "D".into() };
         let prev = w.say(ctype::TEXT_PREVIEW, view::preview_payload("look", &p).unwrap());
         let i = w.told(&prev).expect("a preview");
@@ -16858,6 +16843,36 @@ mod own_copy_tests {
             let f: Vec<String> = w.found(t).0.into_iter().filter(|f| !f.starts_with("outbox")).collect();
             assert!(f.is_empty(), "{t}: {f:?}");
         }
+        w.end();
+    }
+
+    /// A reply made by the app carries the id of the message it answers and its own text, and not one
+    /// byte of the other's: in the object that goes out, in the store and in memory. When the other
+    /// message is deleted, the app is given the reply again, with nothing to quote.
+    #[test]
+    fn a_reply_carries_no_byte_of_what_it_answers() {
+        let mut w = W::new("own-reply", 127);
+        let conv = crate::api::ConvId(conv_of(&B));
+        let secret = w.say(ctype::TEXT, "Zürich 4711 €".as_bytes().to_vec());
+        let t = w.t + 1_000;
+        w.at(t);
+        w.eng.input(super::EngineInput::Command(1, crate::api::Command::SendText { conv, text: "agreed".into(), reply_to: Some(crate::api::MessageId(secret)), preview: None }));
+        w.eng.commit_and_release();
+        let live = w.eng.live.as_ref().unwrap();
+        let (id, o) = live.dev.graphs[&B].nodes.iter().find_map(|(id, n)| ContentObject::decode(&n.content).ok().filter(|o| o.ctype == ctype::REPLY).map(|o| (*id, o.encode().unwrap()))).expect("the reply went out");
+        assert_eq!(ContentObject::decode(&o).unwrap().payload, [&secret[..], b"agreed"].concat(), "the target and the text");
+        for part in ["Zür", "ich", "471", "€"] {
+            assert!(!o.windows(part.len()).any(|x| x == part.as_bytes()), "{part} in the object");
+        }
+        let rows: i64 = live.store.conn().query_row("SELECT count(*) FROM message WHERE instr(CAST(body AS BLOB), ?1) > 0", ["4711".as_bytes()], |r| r.get(0)).unwrap();
+        assert_eq!((view::found_in(live.store.conn(), "4711"), rows), (vec!["message.body x1".to_string()], 1), "only the message itself");
+        let i = w.item(&id);
+        assert_eq!(i.reply_to, Some(crate::api::ReplyTo { id: crate::api::MessageId(secret), quote: crate::api::Quote::Text { from_me: true, text: "Zürich 4711 €".into(), edited: false } }));
+        w.events();
+        w.say(ctype::DELETE, secret.to_vec());
+        assert_eq!(w.told(&id).expect("the app is given the reply again").reply_to.unwrap().quote, crate::api::Quote::Deleted);
+        assert_eq!(w.found("4711"), (vec![], vec![]));
+        assert!(!w.eng.live.as_ref().unwrap().dev.graphs[&B].nodes.values().any(|n| n.content.windows(4).any(|x| x == b"4711")), "in memory");
         w.end();
     }
 
