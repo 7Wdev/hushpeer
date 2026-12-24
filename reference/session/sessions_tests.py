@@ -564,27 +564,147 @@ def t_held_max_after_rule7():
     check("A's five and the new one stay", len(L(s, "A1")) == sessions.SESSIONS_HELD_MAX)
 
 
-def t_chunk_room_by_count():
-    """§6.6 (3839767): with HELD_ENVELOPES_MAX chunks held, a chunk whose pointer is here finds
-    room only if its index is below the pointer's count."""
-    s = Sim("chunk_room", 448)
-    h, D = s.h, s.h.devices["B1"]
-    h.line = 1
-    for i in range(harness.HELD_ENVELOPES_MAX):
-        D.chunks[i.to_bytes(16, "big")] = {0: (b"", s.t)}
-    cid = b"\xcc" * 16
-    D.pending_ptr[cid] = {"CK": bytes(32), "content_hash": bytes(32), "content_len": 740, "count": 2,
-                          "sender": None, "conv": None, "arrived_ms": s.t}
+# --- §6.4 shares and §6.6 chunks (f224c451), on scripts with the lines of m1-scripts/s6 ----------
 
-    def chunk(idx, count):
-        env = b"\x01\x02" + cid + idx.to_bytes(2, "big") + count.to_bytes(2, "big") + bytes(386)
-        h.refs.append(env)
-        h.do_deliver(len(h.refs) - 1, D)
-        return h.out[-1].split()[-1]
+S6_HEAD = """hushpeer-m1-script 1
+name {name}
+seed 66
+now 1764000000000
+device A1 account {a} device_id {da} dik_seed {ka} spk_id 1 spk_seed {sa}
+device B1 account {b} device_id {db} dik_seed {kb} spk_id 7 spk_seed {sb}
+""".format(name="{name}", a="a1" * 32, da="11" * 16, ka="21" * 32, sa="31" * 32,
+           b="b2" * 32, db="13" * 16, kb="23" * 32, sb="33" * 32)
+CC = "c3" * 32
 
-    check("index below the pointer's count: held", chunk(1, 4) == "held")
-    check("index at or past the pointer's count: HoldFull", chunk(2, 4) == "HoldFull")
-    check("  and not marked as seen", chunk(2, 4) == "HoldFull")
+
+def s6_run(name, lines):
+    h = harness.Harness(text=S6_HEAD.replace("{name}", name) + "\n".join(lines) + "\n")
+    h.run()
+    return h
+
+
+def oid(n):
+    return (0x1000 + n).to_bytes(8, "big").hex()
+
+
+def t_fragment_shares():
+    t0 = 1764000000001
+    L = [f"{t0 + i} pieces B1 object {oid(i)} count 3 pieces 1 via link 1" for i in range(17)]
+    h = s6_run("shares_link", L)
+    D = h.devices["B1"]
+    check("a link holds at most 16: the 17th takes the place of one of its own",
+          len(D.fragments) == 16 and bytes.fromhex(oid(16)) in D.fragments)
+    # a contact's 16 over a bound link, then 48 of strangers and links: all 64; then more
+    L = [f"{t0 + i} pieces B1 object {oid(i)} count 3 pieces 1 via account {CC}" for i in range(16)]
+    L += [f"{t0 + 16 + i} pieces B1 object {oid(16 + i)} count 3 pieces 1" + (f" via link {i % 3}" if i % 4 else "")
+          for i in range(48)]
+    L += [f"{t0 + 64 + i} pieces B1 object {oid(64 + i)} count 3 pieces 1" for i in range(10)]
+    h = s6_run("shares_all", L)
+    D = h.devices["B1"]
+    mine = [o for o, f in D.fragments.items() if f["owner"] == ("account", bytes.fromhex(CC))]
+    check("all 64 taken: a stranger's new one takes another's place, never the contact's",
+          len(D.fragments) == 64 and len(mine) == 16)
+    # all 64 the contact's and links' bound ones: 4 accounts' 16 each, a stranger finds no room
+    L = [f"{t0 + i} pieces B1 object {oid(i)} count 3 pieces 1 via account {bytes([0xc0 + i // 16]).hex() * 32}"
+         for i in range(64)]
+    L += [f"{t0 + 64} pieces B1 object {oid(99)} count 3 pieces 1"]
+    h = s6_run("shares_bound", L)
+    check("all 64 over bound links: a stranger's finds no room", h.out[-1].endswith("HoldFull"), h.out[-1])
+    check("  and it isn't seen", len(h.devices["B1"].seen_envelope) == 64)
+    # whose it is: the bringer's of the last new fragment; a bound one stays against a link
+    L = [f"{t0} pieces B1 object {oid(1)} count 4 pieces 1 via link 1",
+         f"{t0 + 1} pieces B1 object {oid(1)} count 4 pieces 2 via link 2",
+         f"{t0 + 2} pieces B1 object {oid(2)} count 4 pieces 1 via account {CC}",
+         f"{t0 + 3} pieces B1 object {oid(2)} count 4 pieces 2 via link 2"]
+    D = s6_run("owner", L).devices["B1"]
+    check("a new fragment over another link moves the object to it",
+          D.fragments[bytes.fromhex(oid(1))]["owner"] == ("link", 2))
+    check("a bound link's object stays its account's",
+          D.fragments[bytes.fromhex(oid(2))]["owner"] == ("account", bytes.fromhex(CC)))
+
+
+def t_draw_mapping():
+    """§6.4: 8 bytes big-endian mod W, candidates ascending by object_id, w = 720720 / min(n, 16)."""
+    h = s6_run("draw", [])
+    D = h.devices["B1"]
+    for n, k in ((5, 1), (3, 16), (9, 20), (1, 2)):
+        D.fragments[bytes.fromhex(oid(n))] = {"data": dict.fromkeys(range(k)), "hashes": [], "owner": None}
+    probe = harness.prims.Drbg(66, "B1")
+    x = int.from_bytes(probe.draw(8), "big")
+    ws = [(oid(1), 360360), (oid(3), 45045), (oid(5), 720720), (oid(9), 45045)]
+    x %= sum(w for _, w in ws)
+    for o, w in ws:
+        if x < w:
+            want = o
+            break
+        x -= w
+    h.drop_drawn(D, list(D.fragments))
+    check("the drawn one is the one the mapping names", bytes.fromhex(want) not in D.fragments and len(D.fragments) == 3)
+
+
+def t_object_id_mismatch():
+    """§6.4: an object whose object_id doesn't fit is dropped and its fragments leave seen_envelope."""
+    L = [f"1764000000001 pieces B1 object {oid(7)} count 2 pieces 2 via link 1",
+         f"1764000000002 pieces B1 object {oid(7)} count 2 pieces 2 via link 1"]
+    h = s6_run("oid_mismatch", L)
+    recv = [l.split()[-1] for l in h.out if " RECV " in l]
+    check("the made-up object is Malformed, and its fragments come again", recv == ["held", "Malformed"] * 2, recv)
+
+
+def t_chunks_count_once_they_open():
+    s = Sim("chunks_open", 449)
+    for k in s.links:
+        s.links[k].delay = (1000, 2000)
+    s.setup("A1", "B1")
+    s.wait(MIN)
+    s.flush()
+    s.links[("A1", "B1")].up = False
+    n0 = len(s.h.refs)
+    s._line(f"{s.t} send A1 {ACC['B'].hex()} text {(b'x' * 2000).hex()}")
+    chunks, ptr = list(range(n0, n0 + 6)), n0 + 6
+    for k in range(5):
+        s._line(f"{s.t} deliver_changed {chunks[0]} B1 byte 100 xor {k + 1:02x}")
+    res = [l.split()[-1] for l in s.h.out[-5:]]
+    check("before the pointer, 4 made-up chunks for one index are held, the 5th finds no room",
+          res == ["held"] * 4 + ["HoldFull"], res)
+    s._line(f"{s.t} deliver {ptr} B1")
+    check("with the pointer the made-up ones go, and leave seen_envelope",
+          not s.h.devices["B1"].chunks and len(s.h.devices["B1"].pending_ptr) == 1)
+    s._line(f"{s.t} deliver_changed {chunks[0]} B1 byte 100 xor 01")
+    check("with the pointer here a made-up chunk is undecryptable", s.h.out[-1].endswith("undecryptable"))
+    for c in chunks:
+        s._line(f"{s.t} deliver {c} B1")
+    check("the real ones complete it", any(" MSG " in l and " B1 " in l for l in s.h.out[-3:]))
+
+
+def t_author_limit():
+    """§6.6: an author's pending contents take at most PENDING_CONTENT_MAX; the one that got nothing
+    new for the longest time goes first, never the one that just did."""
+    s = Sim("author_limit", 450)
+    for k in s.links:
+        s.links[k].delay = (1000, 2000)
+    s.setup("A1", "B1")
+    s.wait(MIN)
+    s.flush()
+    s.links[("A1", "B1")].up = False
+    D = s.h.devices["B1"]
+    keep = harness.PENDING_CONTENT_MAX
+    harness.PENDING_CONTENT_MAX = 408 * 10          # ten pointers' worth, for a short test
+    try:
+        ptrs = []
+        for i in range(11):
+            s.wait(10)
+            s._line(f"{s.t} send A1 {ACC['B'].hex()} text {(bytes([0x41 + i]) * 2000).hex()}")
+            ptrs.append(len(s.h.refs) - 1)
+        for r in ptrs:
+            s.wait(10)
+            s._line(f"{s.t} deliver {r} B1")
+        check("the author's contents fit the limit", 408 * len(D.pending_ptr) <= harness.PENDING_CONTENT_MAX,
+              len(D.pending_ptr))
+    finally:
+        harness.PENDING_CONTENT_MAX = keep
+    gone = [e for e in s.h.events if e[1] == "content-dropped"]
+    check("the oldest went, one", len(gone) == 1)
 
 
 def t_forgotten():

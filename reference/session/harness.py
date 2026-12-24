@@ -23,6 +23,12 @@ SEEN_ENVELOPE_LIFETIME = 30 * DAY
 BUNDLE_MAX_LIFETIME = 72 * 3600 * 1000
 HELD_ENVELOPES_MAX = 1000
 FRAGMENT_OBJECTS_MAX = 64
+FRAGMENT_OBJECTS_PER_LINK = 16          # §6.4 (f224c451): the share of one bringer
+DRAW_WEIGHT = 720720                    # §6.4: w = 720720 / min(n, 16), lcm(1..16)
+HELD_CHUNKS_PER_INDEX = 4               # §6.6: while the pointer isn't here
+PENDING_CONTENT_MAX = 768 * 1024        # §6.6: for each author, 408 B a pointer and a chunk
+CONTENT_OBJECT_MAX_LEN = 65580          # §6.6, §9.1: 13 + 4 x 8 + 65 535
+BUNDLE_MAX_LIFETIME_MAILBOX = 30 * 24 * 3600 * 1000
 FRAGMENT_DATA_LEN = 393
 CONTENT_CHUNK_DATA_LEN = 370
 
@@ -80,8 +86,8 @@ class Device:
         self.seen_setup = set()
         self.fragments = {}  # object_id -> {"obj", "count", "total_len", "data": {idx: bytes}, "arrived_ms"}
         self.held = []  # [(ref, env, arrived_ms)]
-        self.chunks = {}  # content_id -> {index: env}
-        self.pending_ptr = {}  # content_id -> pointer info
+        self.chunks = {}  # content_id -> {"first_ms", "items": [(index, env, hash)]}: no pointer yet (§6.6)
+        self.pending_ptr = {}  # content_id -> pointer info, with "have": {index: (data, hash)} (§6.6)
         self.graph = {}  # conv peer account -> Conversation
         self.invite_psk = None  # psk of this device's invite (invite_setup lines)
 
@@ -190,6 +196,22 @@ def parse_setup_dm(dm, own):
 
 
 # --- fragments (M1b §6.4) -------------------------------------------------------------------
+
+def parse_via(w):
+    """m1-scripts/s6: `via account <hex32>` (a bound link of that account) or `via link <u64>`."""
+    if not w:
+        return None
+    assert w[0] == "via" and len(w) == 3
+    if w[1] == "account":
+        a = bytes.fromhex(w[2])
+        assert len(a) == 32
+        return ("account", a)
+    assert w[1] == "link"
+    return ("link", int(w[2]))
+
+
+def is_account(owner):
+    return owner is not None and owner[0] == "account"
 
 def fragment(obj_type, obj):
     oid = prims.derive(SESSION_OBJECT_ID, obj, 8)
@@ -309,7 +331,28 @@ class Harness:
             assert w[4] == "text"
             self.do_send(self.devices[w[2]], bytes.fromhex(w[3]), bytes.fromhex(w[5]))
         elif verb == "deliver":
-            self.do_deliver(int(w[2]), self.devices[w[3]])
+            self.do_deliver(int(w[2]), self.devices[w[3]], bringer=parse_via(w[4:]))
+        elif verb == "deliver_changed":
+            # m1-scripts/s6: <t> deliver_changed <ref> <D_to> byte <n> xor <hex2>
+            assert w[4] == "byte" and w[6] == "xor" and len(w) == 8
+            env = bytearray(self.refs[int(w[2])])
+            env[int(w[5])] ^= int(w[7], 16)
+            self.do_deliver(int(w[2]), self.devices[w[3]], env=bytes(env))
+        elif verb == "pieces":
+            # m1-scripts/s6: <t> pieces <D_to> object <hex16> count <n> pieces <k> [via ...]: the
+            # fragments 0 .. k-1 of a made-up object (obj 0x01, total_len count x 393, data zero)
+            assert w[3] == "object" and w[5] == "count" and w[7] == "pieces"
+            oid, count, k = bytes.fromhex(w[4]), int(w[6]), int(w[8])
+            assert len(oid) == 8
+            bringer = parse_via(w[9:])
+            for i in range(k):
+                env = b"\x01\x03\x01" + oid + u8(i) + u8(count) + u16(count * FRAGMENT_DATA_LEN) + bytes(FRAGMENT_DATA_LEN)
+                self.do_deliver(f"{oid.hex()}:{i}", self.devices[w[2]], env=env, bringer=bringer)
+        elif verb == "pending":
+            # m1-scripts/s6: <t> pending <D>
+            D = self.devices[w[2]]
+            objs = sorted(D.fragments)
+            self.rec(D, "PENDING", len(objs), *[f"{o.hex()}:{len(D.fragments[o]['data'])}" for o in objs])
         elif verb == "drop":
             pass
         elif verb == "tick":
@@ -597,8 +640,9 @@ class Harness:
             if s is None:
                 self.rec(D, "NOSESSION", r.name)
                 continue
-            # rule 4: the copies of every setup that is due, smallest number first
-            for x in sorted(self.peer_sessions(D, s.peer), key=sessions.key):
+            # rule 4: the copies of every setup that is due, smallest number first; none to an own
+            # device, where the node decides (f224c451, §3.7 rule 4, §13.4)
+            for x in sorted(self.peer_sessions(D, s.peer), key=sessions.key) if r.account != D.account else []:
                 this = x is s
                 if sessions.wants_copy(x, this) and sessions.copy_due(x, this, self.now):
                     for f in x.setup_frags:
@@ -618,8 +662,11 @@ class Harness:
             self.ref_session[self.emit(D, env, r)] = s.session_id
 
     # receiving -----------------------------------------------------------------------------
-    def do_deliver(self, ref, D):
-        env = self.refs[ref]
+    def do_deliver(self, ref, D, env=None, bringer=None):
+        """ref names the envelope in the records; env, if given, is what is delivered (a changed or
+        made-up one); bringer: ("account", bytes) or ("link", int) or None (§6.4, m1-scripts/s6)."""
+        if env is None:
+            env = self.refs[ref]
         h = prims.blake3(env)[:16]
         if h in D.seen_envelope:
             self.rec(D, "RECV", ref, "dup")
@@ -629,13 +676,13 @@ class Harness:
             return
         typ = env[1]
         if typ == 3:
-            self.deliver_fragment(ref, D, env, h)
+            self.deliver_fragment(ref, D, env, h, bringer)
         elif typ == 2:
             self.deliver_chunk(ref, D, env, h)
         else:
             self.deliver_ratchet(ref, D, env, h)
 
-    def deliver_fragment(self, ref, D, env, h):
+    def deliver_fragment(self, ref, D, env, h, bringer=None):
         obj, oid, idx, count, total = env[2], env[3:11], env[11], env[12], int.from_bytes(env[13:15], "big")
         data = env[15:408]
         if (obj not in (1, 2) or not (1 <= count <= 64) or idx >= count
@@ -647,18 +694,30 @@ class Harness:
             if any(data[used:]):
                 self.rec(D, "RECV", ref, "Malformed")
                 return
-        if oid not in D.fragments and len(D.fragments) >= FRAGMENT_OBJECTS_MAX:
-            self.rec(D, "RECV", ref, "HoldFull")   # §6.4: not kept, not marked as seen
-            return
-        fo = D.fragments.setdefault(oid, {"obj": obj, "count": count, "total_len": total, "data": {}, "arrived_ms": self.now,
-                                          "hashes": []})
-        if fo["obj"] != obj or fo["count"] != count or fo["total_len"] != total:
+        fo = D.fragments.get(oid)
+        if fo is not None and (fo["obj"] != obj or fo["count"] != count or fo["total_len"] != total
+                               or (idx in fo["data"] and fo["data"][idx] != data)):
             self.rec(D, "RECV", ref, "Malformed")
             return
-        if idx in fo["data"]:
-            if fo["data"][idx] != data:
-                self.rec(D, "RECV", ref, "Malformed")
-                return
+        if fo is None:
+            # §6.4 (f224c451): a new object; a full share, or all 64 taken, makes one go first
+            own = [o for o, f in D.fragments.items() if bringer is not None and f["owner"] == bringer]
+            if len(own) >= FRAGMENT_OBJECTS_PER_LINK:
+                self.drop_drawn(D, own)
+            elif len(D.fragments) >= FRAGMENT_OBJECTS_MAX:
+                cands = [o for o, f in D.fragments.items() if not is_account(f["owner"])]
+                if not cands:
+                    self.rec(D, "RECV", ref, "HoldFull")   # §6.3: not kept, not marked as seen
+                    return
+                self.drop_drawn(D, cands)
+            fo = D.fragments[oid] = {"obj": obj, "count": count, "total_len": total, "data": {},
+                                     "arrived_ms": self.now, "hashes": [], "owner": bringer}
+        elif idx not in fo["data"] and bringer is not None and bringer != fo["owner"]:
+            # §6.4: the bringer's of its last new fragment; but a bound link's object stays its
+            # account's against a link that isn't bound, and a full share takes over nothing
+            full = sum(1 for f in D.fragments.values() if f["owner"] == bringer) >= FRAGMENT_OBJECTS_PER_LINK
+            if not (is_account(fo["owner"]) and not is_account(bringer)) and not full:
+                fo["owner"] = bringer
         if idx not in fo["data"]:
             fo["last_new_ms"] = self.now
         fo["data"][idx] = data
@@ -670,6 +729,9 @@ class Harness:
         whole = b"".join(fo["data"][i] for i in range(count))[:total]
         del D.fragments[oid]
         if prims.derive(SESSION_OBJECT_ID, whole, 8) != oid:
+            # §6.4 (f224c451): a made-up fragment among its own; its fragments leave seen_envelope
+            for fh in fo["hashes"]:
+                D.seen_envelope.pop(fh, None)
             self.rec(D, "RECV", ref, "Malformed")
             return
         if obj == 1:
@@ -728,6 +790,20 @@ class Harness:
             self.rec(D, "RECV", href, "ok")
             self.process_dm(D, s, hdm)
 
+    def drop_drawn(self, D, cands):
+        """§6.4: which pending object goes is drawn. Candidates ascending by object_id; weight
+        720720 / min(n, 16); 8 bytes of the device's generator, big-endian, mod W."""
+        cands = sorted(cands)
+        ws = [DRAW_WEIGHT // min(len(D.fragments[o]["data"]), 16) for o in cands]
+        x = int.from_bytes(D.rng.draw(8), "big") % sum(ws)
+        for o, w in zip(cands, ws):
+            if x < w:
+                break
+            x -= w
+        for fh in D.fragments.pop(o)["hashes"]:
+            D.seen_envelope.pop(fh, None)
+        self.events.append((D.name, "fragment-object-drawn", o.hex()))
+
     def accept(self, D, s, new_st):
         s.st = new_st
         s.last_dec_seq = D.next_seq()
@@ -766,38 +842,68 @@ class Harness:
             self.rec(D, "RECV", ref, "Malformed")
             return
         p = D.pending_ptr.get(content_id)
-        if (not (p is not None and idx < p["count"])
-                and sum(len(v) for v in D.chunks.values()) >= HELD_ENVELOPES_MAX):
-            # §6.6 (3839767): a chunk whose pointer is here already always finds room, if its
-            # index is below the pointer's count
-            self.rec(D, "RECV", ref, "HoldFull")   # §6.4, §6.6: not kept, not marked as seen
+        if p is not None:
+            # §6.6 (f224c451): the pointer is here; a chunk counts only once it opens
+            data = self.open_chunk(p, env)
+            if data is None:
+                self.rec(D, "RECV", ref, "undecryptable")   # neither kept nor seen
+                return
+            D.seen_envelope[h] = self.now
+            if idx not in p["have"]:
+                p["have"][idx] = (data, h)
+                p["last_new_ms"] = self.now
+            self.rec(D, "RECV", ref, "held")
+            self.pointer_progress(D, content_id)
             return
-        D.chunks.setdefault(content_id, {}).setdefault(idx, (env, self.now))
+        # the pointer isn't here yet: 4 for each index, 1000 of all contents without a pointer
+        c = D.chunks.get(content_id)
+        if c is not None and sum(1 for i, _, _ in c["items"] if i == idx) >= HELD_CHUNKS_PER_INDEX:
+            self.rec(D, "RECV", ref, "HoldFull")
+            return
+        if sum(len(v["items"]) for v in D.chunks.values()) >= HELD_ENVELOPES_MAX:
+            self.rec(D, "RECV", ref, "HoldFull")
+            return
+        if c is None:
+            c = D.chunks[content_id] = {"first_ms": self.now, "items": []}
+        c["items"].append((idx, env, h))
         D.seen_envelope[h] = self.now
         self.rec(D, "RECV", ref, "held")
-        self.try_pointer(D, content_id)
 
-    def try_pointer(self, D, content_id):
-        p = D.pending_ptr.get(content_id)
-        if p is None:
+    def open_chunk(self, p, env):
+        """A chunk opens with the pointer's CK if its count is the pointer's and its index below it."""
+        idx, count = int.from_bytes(env[18:20], "big"), int.from_bytes(env[20:22], "big")
+        if count != p["count"] or idx >= p["count"]:
+            return None
+        try:
+            return prims.aead_open(p["K_c"], bytes(8) + u32(idx), env[0:22], env[22:408])
+        except prims.AeadFail:
+            return None
+
+    def drop_content(self, D, content_id):
+        """A pending content goes before it is complete: its chunks leave seen_envelope (§6.3)."""
+        p = D.pending_ptr.pop(content_id)
+        for _, fh in p["have"].values():
+            D.seen_envelope.pop(fh, None)
+        self.events.append((D.name, "content-dropped", content_id.hex()))
+
+    def pointer_progress(self, D, content_id):
+        """After a pointer or a new chunk: deliver if complete; else the author's limit (§6.6)."""
+        p = D.pending_ptr[content_id]
+        if all(i in p["have"] for i in range(p["count"])):
+            del D.pending_ptr[content_id]
+            c = b"".join(p["have"][i][0] for i in range(p["count"]))[:p["content_len"]]
+            if prims.blake3(c) != p["content_hash"]:
+                return                                  # §7.2 step 4: a mismatch drops the message
+            self.deliver_content(D, p["sender"], p["conv"], c)
             return
-        have = D.chunks.get(content_id, {})
-        if any(i not in have for i in range(p["count"])):
-            return
-        K_c = prims.derive(SESSION_CONTENT, p["CK"], 32)
-        data = b""
-        for i in range(p["count"]):
-            env = have[i][0]
-            try:
-                data += prims.aead_open(K_c, bytes(8) + u32(i), env[0:22], env[22:408])
-            except prims.AeadFail:
-                return
-        del D.pending_ptr[content_id]
-        del D.chunks[content_id]
-        c = data[:p["content_len"]]
-        if prims.blake3(c) != p["content_hash"]:
-            return
-        self.deliver_content(D, p["sender"], p["conv"], c)
+        author = p["sender"][0]
+        mine = lambda: [cid for cid, q in D.pending_ptr.items() if q["sender"][0] == author]
+        size = lambda: sum(408 * (1 + len(D.pending_ptr[cid]["have"])) for cid in mine())
+        while size() > PENDING_CONTENT_MAX:
+            others = [cid for cid in mine() if cid != content_id]
+            if not others:
+                break
+            self.drop_content(D, min(others, key=lambda cid: (D.pending_ptr[cid]["last_new_ms"], cid)))
 
     def process_dm(self, D, s, dm):
         """M1b §7.1, §7.4."""
@@ -825,10 +931,24 @@ class Harness:
         elif dtype == 2:
             CK, chash, clen, count = body[0:32], body[32:64], int.from_bytes(body[64:68], "big"), int.from_bytes(body[68:70], "big")
             assert len(body) == 70
+            if clen > CONTENT_OBJECT_MAX_LEN:
+                return                                  # §6.6: no content object is that long
             content_id = prims.derive(SESSION_CONTENT_ID, CK, 16)
-            D.pending_ptr[content_id] = {"CK": CK, "content_hash": chash, "content_len": clen, "count": count,
-                                         "sender": (pa, pd), "conv": conv, "arrived_ms": self.now}
-            self.try_pointer(D, content_id)
+            if content_id in D.pending_ptr:
+                return
+            p = D.pending_ptr[content_id] = {
+                "CK": CK, "K_c": prims.derive(SESSION_CONTENT, CK, 32), "content_hash": chash,
+                "content_len": clen, "count": count, "sender": (pa, pd), "conv": conv,
+                "arrived_ms": self.now, "last_new_ms": self.now, "have": {}}
+            # §6.6: each chunk held for it is tried; for each index the first that opens stays, in
+            # the order they came; the others go and leave seen_envelope
+            for idx, env, fh in D.chunks.pop(content_id, {"items": []})["items"]:
+                data = self.open_chunk(p, env)
+                if data is not None and idx not in p["have"]:
+                    p["have"][idx] = (data, fh)
+                else:
+                    D.seen_envelope.pop(fh, None)
+            self.pointer_progress(D, content_id)
 
     def content_dm(self, D, s, c):
         """F's content (§3.4 step 8, §7.4): the content of a Setup follows the rule of Inline."""
@@ -854,7 +974,7 @@ class Harness:
         for x in D.sessions:
             if x.last_carried_ms is not None and self.now < x.last_carried_ms:
                 x.last_carried_ms = self.now   # a clock read earlier starts the 72 h again
-        peers = sorted({x.peer for x in D.sessions})
+        peers = sorted({x.peer for x in D.sessions if x.peer[0] != D.account})   # none to an own device
         for peer in peers:
             r = self.device_by_id(*peer)
             for x in sorted(self.peer_sessions(D, peer), key=sessions.key):
@@ -882,11 +1002,20 @@ class Harness:
             # §6.4 (build correction, 2026-12-23): their fragments leave seen_envelope in the same step
             for fh in D.fragments.pop(k)["hashes"]:
                 D.seen_envelope.pop(fh, None)
+        if sessions.KNOBS["held_expiry_unseen"]:
+            # Q-FS-6 (orch's ruling, 2026-12-24; to be checked against the 39 first): an expired held
+            # ratchet envelope leaves seen_envelope too
+            for x in D.held:
+                if now - x[2] > BUNDLE_MAX_LIFETIME:
+                    D.seen_envelope.pop(prims.blake3(x[1])[:16], None)
         D.held = [x for x in D.held if now - x[2] <= BUNDLE_MAX_LIFETIME]
-        for cid in list(D.chunks):
-            D.chunks[cid] = {i: v for i, v in D.chunks[cid].items() if now - v[1] <= BUNDLE_MAX_LIFETIME}
-            if not D.chunks[cid]:
-                del D.chunks[cid]
+        # §6.6 (f224c451): a content's chunks without a pointer go 72 h after its first chunk; a
+        # pointer, with its chunks, 30 d after the last new chunk or itself; both leave seen_envelope
+        for cid in [c for c, v in D.chunks.items() if now - v["first_ms"] > BUNDLE_MAX_LIFETIME]:
+            for _, _, fh in D.chunks.pop(cid)["items"]:
+                D.seen_envelope.pop(fh, None)
+        for cid in [c for c, p in D.pending_ptr.items() if now - p["last_new_ms"] > BUNDLE_MAX_LIFETIME_MAILBOX]:
+            self.drop_content(D, cid)
         # §3.7 rule 4 (3839767): the copies by themselves go at the end of the tick, after
         # everything that it deletes
         if sessions.KNOBS["copy_by_itself"]:

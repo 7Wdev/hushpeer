@@ -980,3 +980,62 @@ Built from the text's differences to `ce16955`. `sessions_tests.py`: 0 failures.
 - **When it matters:** only with six held, none leaving but the forgotten one. In a late first setup the session that looks forgotten is the one the peer still sends in. Its envelopes still on their way would be lost; older leaving ones go first, though, so it needs that no other one is leaving.
 - **Measured:** the 181 random runs give exactly the same per-run losses as the six-held row of the table above: 1 run outside a forgotten session (99, 1 message, its sender forgot), 1 166 in all, with the object-age switch on or off. Run 99 alone was also run with `held_max_after_rule7` off and with the old tick order: the same 76 lost (75 in a forgotten session).
 - **Reference does:** the text.
+
+## M1b §6.3, §6.4, §6.6: shares and what is held (`claude/m1b-fragment-shares` `f224c451`, 2026-12-24)
+
+Built from the text's differences to `3839767`, with the lines of `m1-scripts/s6` (`deliver … via`, `deliver_changed`, `pieces`, `pending`). Scripts run from `git show`, as the worktree's branch doesn't have them. `sessions_tests.py`: 0 failures, with five new tests (`t_fragment_shares`, `t_draw_mapping`, `t_object_id_mismatch`, `t_chunks_count_once_they_open`, `t_author_limit`); the old `t_chunk_room_by_count` is gone with the rule it checked. The 39 earlier transcripts don't move (`skip_limit` as on `f224c451`, with its line).
+
+**Built:**
+- the shares: 16 per bringer, 64 in all, the draw;
+- 72 h from the last new fragment (`object_age_from_last_new` on);
+- an object whose `object_id` doesn't fit: dropped, `Malformed`, its fragments unseen;
+- the chunks of §6.6: open with the pointer, 4 per index and 1 000 without it, the author's 768 KiB, the times, `CONTENT_OBJECT_MAX_LEN`;
+- no setup copies to an own device, neither with an envelope nor by itself.
+
+### Q-FS-1. The draw: is it made when only one object may go?
+- "Which one goes is drawn, and only then is anything drawn." With a single candidate, `x mod W` always picks it, but whether the 8 bytes are taken changes everything the device draws later.
+- **Reference does:** draws, whenever one has to go. Neither script has a single candidate.
+
+### Q-FS-2. A new fragment that nobody is known to have brought
+- "The bringer's of its last new fragment" would make the object nobody's. "An envelope of which nobody knows who brought it takes no share" can also mean that nothing changes.
+- **Reference does:** the owner stays. Not in the scripts.
+
+### Q-FS-3. One bound account's object, a new fragment over another account's bound link
+- The text protects a bound object only against "a link that isn't bound".
+- **Reference does:** it moves to the second account, unless that account's share is full. Not in the scripts.
+
+### Q-FS-4. "One that didn't come over a bound link"
+- **Reference reads:** its current owner isn't an account. The alternatives are its first fragment, or any of its fragments.
+- An object first brought by a link and taken over by an account counts as bound. Not distinguished by the scripts.
+
+### Q-FS-5. A pointer for a content that is pending already
+- **Reference does:** keeps the first and ignores the second. The text is silent; not in the scripts.
+
+### Q-FS-6. Do held ratchet envelopes that expire leave `seen_envelope`?
+- §6.3 says "what was held and went unused", then names only fragments and chunks.
+- **Reference does:** expired held envelopes (§6.5) stay seen, as before.
+
+### Q-FS-7. A completed setup that is refused
+- M5a §2.5 step 6 deletes its fragments' `seen_envelope` entries. M1b §6.4 says only "deleted, whatever the result".
+- The harness doesn't unsee them; no script has a refused setup.
+
+### Q-FS-8. Wording, not a rule
+- **"A pointer never goes because of a chunk"** (§6.6) stands next to the author's limit. Under that limit an author's new chunk can make that author's older pointers go. Read as "because of a made-up chunk", the two agree.
+
+### Q-FS-9. The scripts' comments against the text
+- **`pending_draw`, before line 94,** says "the contact takes over an object of link 1". The lines bring a new object over link 9, then 3 pieces of it over account `c3`, whose share is full: by the text it takes over nothing, and the object stays link 9's. The text is built.
+- **After the 72 h tick,** both `pending` lines give 0. Every object's last new fragment is 72 h + 2 ms or more before the first tick, so the second tick shows nothing new.
+
+### Q-FS-10. Cheap ways around the limits
+- **Taking over an object.** An object belongs to the bringer of its last new fragment. A carrier that has one fragment of a stranger's setup which the device lacks (it carried a copy, say) delivers it over its own link, and the setup is in its share.
+  - From then on each new object of its own, with its share full, draws among its 16. With 15 single fragments of its own and the setup at 12 fragments, that is 60 060 / (15 × 720 720 + 60 060) ≈ 1/181 a bundle.
+  - Without the takeover a single link can't touch another link's object at all, unless all 64 are taken.
+  - Cheap fixes: move an object only to a bringer that has brought more of its fragments than its owner; or keep the first bringer.
+- **More links.** The share is per link when no account is bound. An attacker with 4 links fills all 64, and from then on every object that isn't bound is in the draw. How cheap a link is, M3/M4 decide; the reference can't measure that.
+- **Chunks.** 1 000 made-up chunks of made-up contents fill the room for chunks without a pointer, and 4 per index preempt one content. Both only delay: once the pointer is here, made-up chunks are undecryptable and the real ones come again (§6.3). This is as the text says.
+
+**Sums of the two scripts** (reference, 2026-12-24):
+```
+9e4217ed8b250f5a44df34f53a2c9b552fc78b227ee82cfae38a66888020726b  pending_draw.hpt
+b2ff2f6728a6877caae1a97f6817dbd6573c3bf1aa8c3f9e992d3242f4184919  made_up_chunks.hpt
+```

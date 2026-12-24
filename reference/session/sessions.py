@@ -55,9 +55,12 @@ KNOBS = {
     # L1 (text since 3839767, rule 4 "by itself"): a copy also goes by itself, at the end of the
     # first tick at or after its time, if the session carried an envelope in the last 72 h.
     "copy_by_itself": True,
-    # L2 (orch's proposal; not in 3839767, to come with the share per link): an incomplete
-    # object's 72 h count from its last new fragment. Off: §6.4 counts from the first.
-    "object_age_from_last_new": False,
+    # L2 (text since f224c451, §6.4): an incomplete object's 72 h count from its last new fragment.
+    # False: from the first, as 3839767 had it.
+    "object_age_from_last_new": True,
+    # Q-FS-6 (orch's ruling, 2026-12-24): an expired held ratchet envelope (§6.5) leaves
+    # seen_envelope. Off until it is known whether one of the 39 transcripts moves by it.
+    "held_expiry_unseen": False,
 }
 
 
