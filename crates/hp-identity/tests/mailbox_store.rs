@@ -855,3 +855,36 @@ fn a_release_that_comes_after_the_end_keeps_a_late_set_from_bringing_the_duty_ba
         assert_eq!(serving(&m), !released);
     }
 }
+
+/// Orch (8022094850): the owner reads the answer to its ask on day 5 and publishes the key; the set
+/// reaches the mailbox on day 8, a day after the end. A new mailbox's bucket is empty, and the row is
+/// still there for `MAILBOX_HOLD_EPOCHS`, over a restart too, unless the owner released it.
+#[test]
+fn a_duty_ended_by_the_owners_sets_waits_for_a_late_set_with_nothing_in_its_bucket() {
+    const HOLD: u64 = hp_wire::consts::MAILBOX_HOLD_EPOCHS as u64 * DAY;
+    let tick = |m: &mut Me, now: u64| mailbox_store::duty_tick(&mut m.n.store, &m.hk, &m.own, now, &mut m.n.rng).unwrap();
+    let count = |m: &Me| mailbox_store::duties(&m.n.store).unwrap().len();
+    let ended = |name: &str| {
+        let mut m = me(name, 195);
+        let c = acc(0xC1);
+        add_contacts(&mut m, &[c]);
+        on_ask(&mut m, &c, &ask(0, 1, 1), T0, u64::MAX, T0);
+        owner_set(&mut m, &c, 2, &[5], T0 + HOUR);
+        assert!(end(&mut m, &c, T0 + 7 * DAY + HOUR));
+        (m, c)
+    };
+    let (mut m, c) = ended("mbs-un-row");
+    assert!(!tick(&mut m, T0 + 7 * DAY + 2 * HOUR), "not forgotten");
+    let dir = m.n.dir.clone();
+    m.n.store = hp_store::Store::open(&dir, &mut m.n.vault, &mut hp_platform::NoAuth).unwrap();
+    assert!(!tick(&mut m, T0 + 8 * DAY) && count(&m) == 1, "nor after a restart");
+    assert!(owner_set(&mut m, &c, 3, &[1], T0 + 8 * DAY) && serving(&m), "the late set");
+
+    let (mut m, _) = ended("mbs-un-row-end");
+    assert!(!tick(&mut m, T0 + 7 * DAY + HOUR + HOLD - 1) && count(&m) == 1);
+    assert!(tick(&mut m, T0 + 7 * DAY + HOUR + HOLD) && count(&m) == 0, "no such set can come any more");
+
+    let (mut m, c) = ended("mbs-un-row-rel");
+    mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 0 }, T0 + DAY, T0 + 8 * DAY, &mut m.n.rng).unwrap();
+    assert!(tick(&mut m, T0 + 8 * DAY) && count(&m) == 0, "the owner released it: gone as before");
+}

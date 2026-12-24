@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::{BucketKind, ColumnSealer, Store};
 use hp_wire::consts::{
-    ACCOUNT_ID_LEN, MAILBOX_ANSWER_WAIT, MAILBOX_CHOICE_EVERY, MAILBOX_FULL_FOR, MAILBOX_OWNER_IDLE, MAILBOX_QUOTA_PER_OWNER, MAILBOX_SEEN_SYNC_EVERY, MAILBOX_UNNAMED_FOR,
+    ACCOUNT_ID_LEN, MAILBOX_ANSWER_WAIT, MAILBOX_CHOICE_EVERY, MAILBOX_FULL_FOR, MAILBOX_OWNER_IDLE, MAILBOX_QUOTA_PER_OWNER, MAILBOX_SEEN_SYNC_EVERY, MAILBOX_UNNAMED_FOR, MAILBOX_HOLD_EPOCHS, TAG_EPOCH,
     MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT, MAILBOX_UNREACHABLE,
 };
 use hp_wire::devrecord::{MailboxDuty, MailboxOwn};
@@ -376,6 +376,15 @@ pub fn unnamed_owners(store: &Store, now_ms: u64) -> Result<Vec<(Acc, u8)>> {
     rows.into_iter().filter(|(_, _, at)| due((*at).max(0) as u64, ms(MAILBOX_UNNAMED_FOR), now_ms)).map(|(o, slot, _)| Ok((arr(&o, "mailbox_duty.owner")?, slot))).collect()
 }
 
+/// Whether `owner`'s duty ended by its sets ([`owner_set`]) and one that names the key may still be
+/// on its way (`MAILBOX_HOLD_EPOCHS` after the end): the row stays until then, also with nothing in
+/// its bucket, which a new mailbox's never has. The owner may count on it, having read the answer
+/// to its ask late (orch, 8022094850).
+fn late_set_may_come(conn: &Connection, owner: &Acc, now_ms: u64) -> Result<bool> {
+    let at: Option<i64> = conn.query_row("SELECT unnamed_ms FROM mailbox_duty WHERE owner = ?1", [&owner[..]], |r| r.get(0)).optional()?.flatten();
+    Ok(at.is_some_and(|at| !due(at.max(0) as u64, ms(MAILBOX_UNNAMED_FOR) + u64::from(MAILBOX_HOLD_EPOCHS) * ms(TAG_EPOCH), now_ms)))
+}
+
 /// Ends the duty of one of [`unnamed_owners`] as for an idle owner (a `MailboxDuty` op): the bucket
 /// keeps what it holds until expiry. Returns whether it was one.
 pub fn end_unnamed(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
@@ -402,7 +411,8 @@ pub fn owner_seen(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: 
 
 /// The duties' timers (§5.4): an owner not seen for `MAILBOX_OWNER_IDLE` is released by the
 /// mailbox itself (a `MailboxDuty` op); a released duty whose bucket holds nothing unexpired is
-/// forgotten here, with its empty bucket (each own device by its own bucket). Returns whether the
+/// forgotten here, with its empty bucket (each own device by its own bucket), one that ended by the
+/// owner's sets only after [`late_set_may_come`]. Returns whether the
 /// duties changed.
 pub fn duty_tick(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
     let mut changed = false;
@@ -413,7 +423,7 @@ pub fn duty_tick(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, now_ms: 
                 put_duty(store, hk, own, MailboxDuty { state: RELEASED, ..row }, now_ms, rng)?;
                 changed = true;
             }
-        } else if store.relay().bucket_empty(BucketKind::Mailbox, &d.owner, now_ms)? {
+        } else if store.relay().bucket_empty(BucketKind::Mailbox, &d.owner, now_ms)? && !late_set_may_come(store.conn(), &d.owner, now_ms)? {
             txn(store, |tx, _| Ok(tx.execute("DELETE FROM mailbox_duty WHERE owner = ?1 AND state = ?2", params![&d.owner[..], RELEASED])?))?;
             drop_owner_bucket(store, &d.owner);
             changed = true;

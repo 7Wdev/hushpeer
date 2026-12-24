@@ -11478,10 +11478,7 @@ mod duty_tests {
                 let said: Vec<MailboxAnswer> = out.sends.iter().filter(|s| s.to == b && s.ctype == ctype::MAILBOX_ANSWER).map(|s| MailboxAnswer::decode(&s.payload).unwrap()).collect();
                 (said, mailbox_store::duties(&live.store).unwrap()[0].serving)
             };
-            // something of the owner's stays in the bucket, or the released duty would be forgotten
-            let r = m.e.live.as_mut().unwrap().store.relay();
-            let bucket = r.ensure_bucket(hp_store::BucketKind::Mailbox, &b, 1 << 20).unwrap();
-            r.put(bucket, &[1; 16], 0, T0, T0 + 30 * DAY, &[0; 100], hp_store::PutPolicy::Reject).unwrap();
+            // (nothing is in the bucket, as in any new mailbox's)
             assert_eq!(tick(&mut m, T0 + 8 * DAY - 1), (vec![], true), "before the 7 days");
             let no = MailboxAnswer { slot: 0, accept: false };
             assert_eq!(tick(&mut m, T0 + 8 * DAY), (vec![no], true), "told first");
