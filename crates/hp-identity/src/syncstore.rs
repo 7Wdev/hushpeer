@@ -662,6 +662,7 @@ fn aks_wins_here(tx: &Transaction<'_>, sealer: &ColumnSealer, own: &OwnDevices, 
 
 /// The body's effect on the tables, once its `sync_lww` row is stored. `sealing` seals the key
 /// that a `MailboxChoice` or a `MailboxDuty` carries; `by_peer`: another own device made the op.
+#[allow(clippy::too_many_arguments)]
 fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: bool, sealing: &mut Sealing<'_>, news: &mut MailboxNews, contact: &mut Option<ContactNews>, now_ms: u64) -> Result<Option<Effect>> {
     Ok(match body {
         SyncBody::ContactUpdate { account_id, nickname, verified } => {

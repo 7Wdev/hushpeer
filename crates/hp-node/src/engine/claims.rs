@@ -653,7 +653,9 @@ fn a_claim_is_settled_after_a_stop_too() {
 /// it writes, and what is queued for it; and what no device of C's acknowledged goes to the new one.
 #[test]
 fn a_manifest_that_proves_a_claim_revokes_as_any_other() {
-    for restart in [false, true] {
+    // the manifest comes in the claim's session alone, or another way before it: after the request,
+    // or before that
+    for (elsewhere, restart) in [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
         let mut w = world("lost", true);
         let (ca, cd) = (w.c.acc.account_id, w.c.acc.device.device_id);
         let mut rng = TestRng::seeded(60);
@@ -683,11 +685,23 @@ fn a_manifest_that_proves_a_claim_revokes_as_any_other() {
         assert!(w.count("SELECT count(*) FROM outbox WHERE to_account = ?1", &ca) > 0, "control: queued for the lost phone");
         let nd = fresh().device_id;
         let mut n = asks(&mut w, ca, fresh(), 62);
+        let other_way = |w: &mut World| {
+            w.live().identity.push(IdOp::Control(ca, ctype::MANIFEST, m2.clone().into(), None));
+            w.run();
+        };
+        if elsewhere == 2 {
+            other_way(&mut w);
+        }
         n.knock(&mut w, InviteKind::SingleUse);
+        if elsewhere == 1 {
+            other_way(&mut w);
+            assert!(w.live().dev.unproven().is_empty(), "proven by it");
+        }
         let evs = n.says(&mut w, ctype::MANIFEST, m2.clone());
         w.deliver(&evs);
         w.run();
-        assert_eq!(account::load_manifest(&w.live().store, &ca).unwrap().unwrap().1, m2, "control: proven");
+        assert_eq!(account::load_manifest(&w.live().store, &ca).unwrap().unwrap().1, m2, "control: taken");
+        assert!(w.live().dev.unproven().is_empty() && w.live().dev.active_session(&ca, &nd).is_some(), "{elsewhere}: proven");
         w.told();
         if restart {
             w.restart();
@@ -712,7 +726,7 @@ fn a_manifest_that_proves_a_claim_revokes_as_any_other() {
         if due == 0 {
             wrong.push("what E wrote to the lost phone doesn't go to the new one".into());
         }
-        assert!(wrong.is_empty(), "restart {restart}: {wrong:#?}");
+        assert!(wrong.is_empty(), "elsewhere {elsewhere}, restart {restart}: {wrong:#?}");
     }
 }
 

@@ -6,7 +6,7 @@ use hp_crypto::test_rng::TestRng;
 use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
 use hp_route::router::tag_positions;
 use hp_route::store::{StoreKind, ITEM_SIZE};
-use hp_route::{mailbox_expiry_ms, Case, Input, MailboxAnswer, MailboxDuty, Output, PersistChange, RouteEvent, RouteParams, Router, TagSource};
+use hp_route::{drawn_expiry_ms, Case, Input, MailboxAnswer, MailboxDuty, Output, PersistChange, RouteEvent, RouteParams, Router, TagSource};
 use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, MAILBOX_QUOTA_PER_OWNER, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP};
 use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload};
 
@@ -255,24 +255,30 @@ fn m8_after_another_carrier_took_a_copy_it_is_not_sent_directly() {
     assert!(!sent_by_0(&seen).iter().any(|t| t.0 == id), "no extra direct copy: {seen:?}");
 }
 
-/// M8, rule 5: a mailbox bundle's expiry is its lifetime minus a jitter drawn uniformly from 0
-/// to `MBOX_EXPIRY_JITTER`; never later than without it, never more than 6 h earlier.
+/// M8, rule 5: a bundle's expiry is its lifetime minus a jitter drawn uniformly from 0 to
+/// `MBOX_EXPIRY_JITTER`; never later than without it, never more than 6 h earlier. With and
+/// without mailbox tags alike; a shorter lifetime loses a twelfth of itself at most.
 #[test]
-fn m8_a_mailbox_bundles_expiry_has_the_jitter() {
+fn m8_a_bundles_expiry_has_the_jitter() {
+    let (day, jitter) = (86_400_000, MBOX_EXPIRY_JITTER.as_millis() as u64);
+    for (life, j) in [(BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64, jitter), (3 * day, jitter), (day, jitter / 3)] {
+        the_jitter_of(life, j);
+    }
+}
+
+fn the_jitter_of(life: u64, j: u64) {
     let mut rng = TestRng::seeded(5);
-    let life = BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64;
-    let j = MBOX_EXPIRY_JITTER.as_millis() as u64;
     let base = T0 + life;
-    let v: Vec<u64> = (0..4000).map(|_| mailbox_expiry_ms(base, &mut rng)).collect();
+    let v: Vec<u64> = (0..4000).map(|_| drawn_expiry_ms(base, life, &mut rng)).collect();
     assert!(v.iter().all(|e| (base - j..=base).contains(e)), "within [lifetime − 6 h, lifetime]");
     let (lo, hi) = (*v.iter().min().unwrap(), *v.iter().max().unwrap());
     assert!(lo < base - j + j / 50 && hi > base - j / 50, "spread over the whole range: {} {}", base - lo, base - hi);
     let mean = v.iter().map(|e| base - e).sum::<u64>() / v.len() as u64;
     assert!(mean.abs_diff(j / 2) < j / 20, "uniform: mean {mean}");
     let mins: std::collections::BTreeSet<u64> = v.iter().map(|e| e / 60_000).collect();
-    assert!(mins.len() > 300, "the minute differs from bundle to bundle");
+    assert!(mins.len() as u64 > j / 72_000, "the minute differs from bundle to bundle");
     let mut again = TestRng::seeded(5);
-    assert_eq!(mailbox_expiry_ms(base, &mut again), v[0], "a draw from the injected Rng");
+    assert_eq!(drawn_expiry_ms(base, life, &mut again), v[0], "a draw from the injected Rng");
 }
 
 /// M8: a match on the owner's device tag is case D as before, delivered at once, own first.

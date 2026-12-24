@@ -9,4 +9,4 @@ pub mod router;
 pub mod store;
 
 pub use params::{CopyBack, RouteParams};
-pub use router::{commit_of, mailbox_expiry_ms, Case, Contribution, Input, LinkId, MailboxAnswer, MailboxDuty, Output, OwnKept, OwnPlace, PersistChange, RouteEvent, Router, Served, TagSource};
+pub use router::{commit_of, drawn_expiry_ms, Case, Contribution, Input, LinkId, MailboxAnswer, MailboxDuty, Output, OwnKept, OwnPlace, PersistChange, RouteEvent, Router, Served, TagSource};
