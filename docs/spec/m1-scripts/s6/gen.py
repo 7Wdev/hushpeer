@@ -8,7 +8,7 @@ A, B, C = (bytes([x]) * 32 for x in (0xA1, 0xB2, 0xC3))
 DEVICES = [("A1", A, 0x11, 0x21, 1, 0x31), ("B1", B, 0x13, 0x23, 7, 0x33)]
 NOW = 1_764_000_000_000
 HOUR = 3_600_000
-FRAGMENTS = 19      # a contact setup
+FRAGMENTS = 19      # a contact setup, 7 176 B
 CHUNKS = 6          # a text of 2 000 B, its object 2 013 or 2 021 B
 
 
@@ -32,7 +32,7 @@ class Script:
 
 
 def obj(link, n):
-    """A made-up object id. Spread, so that the order of the ids is not the order of arrival."""
+    """The label of a made-up object. Its `object_id` is worked out from it (M1b §13.2)."""
     return ((link * 0x9E3779B97F4A7C15 + n * 0xD1B54A32D192ED03) % (1 << 64)).to_bytes(8, "big").hex()
 
 
@@ -79,29 +79,29 @@ def pending_owner():
 
     x, y, z, u = (obj(50, n) for n in range(4))
     s.note("link 1 brings 2 pieces, a contact 3 more: the contact has it now, and link 1's flood never hits it")
-    s.op(f"pieces B1 object {x} count 40 pieces 2 via link 1")
-    s.op(f"pieces B1 object {x} count 40 pieces 5 via account {C.hex()}")
+    s.op(f"pieces B1 object {x} count 33 pieces 2 via link 1")
+    s.op(f"pieces B1 object {x} count 33 pieces 5 via account {C.hex()}")
     flood(1, 24, "link 1")
     s.op("pending B1", 0)
     s.note("link 2 takes it over with 4 more; the contact's flood doesn't hit it")
-    s.op(f"pieces B1 object {x} count 40 pieces 9 via link 2")
+    s.op(f"pieces B1 object {x} count 33 pieces 9 via link 2")
     flood(2, 24, f"account {C.hex()}")
     s.op("pending B1", 0)
     s.note("link 3 has its whole share and brings most of what link 4 began: it stays link 4's")
-    s.op(f"pieces B1 object {y} count 40 pieces 1 via link 4")
+    s.op(f"pieces B1 object {y} count 33 pieces 1 via link 4")
     flood(3, 16, "link 3")
-    s.op(f"pieces B1 object {y} count 40 pieces 6 via link 3")
+    s.op(f"pieces B1 object {y} count 33 pieces 6 via link 3")
     for i in range(8):
         s.op(f"pieces B1 object {obj(3, 100 + i)} count 20 pieces 1 via link 3")
     s.op("pending B1", 0)
     s.note("a tie changes nothing: link 5's flood doesn't hit it, link 4's may")
-    s.op(f"pieces B1 object {z} count 40 pieces 1 via link 4")
-    s.op(f"pieces B1 object {z} count 40 pieces 2 via link 5")
+    s.op(f"pieces B1 object {z} count 33 pieces 1 via link 4")
+    s.op(f"pieces B1 object {z} count 33 pieces 2 via link 5")
     flood(5, 20, "link 5")
     s.op("pending B1", 0)
     s.note("nobody is known to have brought it: the first who brings a new piece has it")
-    s.op(f"pieces B1 object {u} count 40 pieces 3")
-    s.op(f"pieces B1 object {u} count 40 pieces 4 via link 4")
+    s.op(f"pieces B1 object {u} count 33 pieces 3")
+    s.op(f"pieces B1 object {u} count 33 pieces 4 via link 4")
     s.op("pending B1", 0)
     for i in range(24):
         s.op(f"pieces B1 object {obj(4, i)} count 20 pieces 1 via link 4")
@@ -212,14 +212,14 @@ def made_up_chunks():
     s.note("the pointer first: a changed chunk, one with another index, one with another count are not taken")
     c, p = text()
     s.op(f"deliver {p} B1")
-    s.op(f"deliver_changed {c[0]} B1 byte 400 xor 80")
-    s.op(f"deliver_changed {c[0]} B1 byte 19 xor 01")
-    s.op(f"deliver_changed {c[0]} B1 byte 21 xor 01")
+    s.op(f"deliver_changed {c[0]} B1 byte 399 xor 80")
+    s.op(f"deliver_changed {c[0]} B1 byte 18 xor 01")
+    s.op(f"deliver_changed {c[0]} B1 byte 20 xor 01")
     for i in c:
         s.op(f"deliver {i} B1")
     s.note("one with another count before the pointer: held, and gone with the pointer")
     c, p = text()
-    s.op(f"deliver_changed {c[5]} B1 byte 21 xor 01")
+    s.op(f"deliver_changed {c[5]} B1 byte 20 xor 01")
     for i in c:
         s.op(f"deliver {i} B1")
     s.op(f"deliver {p} B1")

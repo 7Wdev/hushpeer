@@ -9,7 +9,8 @@ the 600-byte texts of the `pointer_*` scripts, and no setup re-sends except wher
 `SETUP_RESEND` on purpose.
 
 M4c (suite 0x02, docs/spec/M4c-crypto.md; S7 §9.3, §9.7): a contact setup is 7 184 B = 19 fragments
-and an invite setup's contact request 9 310 B = 24 fragments (were 7 and 13). A re-send repeats the
+and an invite setup's contact request 9 310 B = 24 fragments (were 7 and 13). With the cover
+(2026-12-24, M1b §6.4): 7 176 B = 19 and 9 326 B = 25. A re-send repeats the
 fragments of the setup that was actually sent. Three scripts are new: `rekey_two_epochs`,
 `rekey_loss_reorder` and `late_epoch29_after_31` (M4c spec §3 item 9).
 """
@@ -20,8 +21,8 @@ import random
 HERE = os.path.dirname(os.path.abspath(__file__))
 MIN = 60_000
 SETUP_RESEND = 10 * MIN
-CONTACT_SETUP_FRAGMENTS = 19   # M4c: 7 184 B / 393 B
-INVITE_SETUP_FRAGMENTS = 24    # M4c: 9 310 B / 393 B
+CONTACT_SETUP_FRAGMENTS = 19   # 7 176 B: 387 B in the first, 378 in each other
+INVITE_SETUP_FRAGMENTS = 25    # 9 326 B
 
 
 def h(b):
@@ -64,7 +65,7 @@ class S:
         t = self.at()
         if invite:
             psk = bytes([0x5A]) * 32
-            body = bytes([2, 1]) + ACC[DEVICES[a][0]] + bytes(912 - 34)  # RequestBody suite 0x02 (M4c D4)
+            body = bytes([2, 1]) + ACC[DEVICES[a][0]] + bytes(99 - 34) + bytes([0x7E]) * 32 + bytes(936 - 131)  # RequestBody suite 0x02 (M4c D4), its reply key at 99
             self.lines.append(f"{t} invite_setup {a} {b} psk {h(psk)} body {h(body)}")
             refs = self._emit(INVITE_SETUP_FRAGMENTS)
         else:
@@ -93,7 +94,10 @@ class S:
         for r in recips:
             if (frm, r) in self.sendable:
                 refs = []
-                if (frm, r) in self.initiated and t >= self.initiated[(frm, r)] + SETUP_RESEND:
+                since = t - self.initiated.get((frm, r), t)
+                # the copy goes after a drawn time, up to a quarter more (M1b §6.7)
+                assert not SETUP_RESEND <= since < SETUP_RESEND * 5 // 4, self.name
+                if since >= SETUP_RESEND * 5 // 4:
                     refs += self._emit(self.setup_frags[(frm, r)])
                     self.initiated[(frm, r)] = t
                 refs += self._emit(1)
@@ -192,7 +196,7 @@ def main():
     s = S("setup_resend", 17, ["A1", "B1"])
     s.setup("A1", "B1")
     first = s.send("A1", "B", "first")[0]["B1"]
-    s.at(SETUP_RESEND)
+    s.at(SETUP_RESEND * 5 // 4)
     second = s.send("A1", "B", "after resend")[0]["B1"]
     for r in second:
         s.deliver(r, "B1")

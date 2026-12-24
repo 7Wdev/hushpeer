@@ -5,8 +5,8 @@ now 1764000000000
 device A1 account a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 device_id 11111111111111111111111111111111 dik_seed 2121212121212121212121212121212121212121212121212121212121212121 spk_id 1 spk_seed 3131313131313131313131313131313131313131313131313131313131313131
 device B1 account b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2 device_id 13131313131313131313131313131313 dik_seed 2323232323232323232323232323232323232323232323232323232323232323 spk_id 7 spk_seed 3333333333333333333333333333333333333333333333333333333333333333
 # link 1 brings 2 pieces, a contact 3 more: the contact has it now, and link 1's flood never hits it
-1764000000001 pieces B1 object e6d5c63adc8c3c1a count 40 pieces 2 via link 1
-1764000000002 pieces B1 object e6d5c63adc8c3c1a count 40 pieces 5 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000001 pieces B1 object e6d5c63adc8c3c1a count 33 pieces 2 via link 1
+1764000000002 pieces B1 object e6d5c63adc8c3c1a count 33 pieces 5 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
 1764000000003 pieces B1 object 9e3779b97f4a7c15 count 20 pieces 1 via link 1
 1764000000004 pieces B1 object 6fecc3ec50dd6918 count 20 pieces 2 via link 1
 1764000000005 pieces B1 object 41a20e1f2270561b count 20 pieces 3 via link 1
@@ -33,7 +33,7 @@ device B1 account b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
 1764000000026 pieces B1 object 7581244a537dc75a count 20 pieces 3 via link 1
 1764000000026 pending B1
 # link 2 takes it over with 4 more; the contact's flood doesn't hit it
-1764000000027 pieces B1 object e6d5c63adc8c3c1a count 40 pieces 9 via link 2
+1764000000027 pieces B1 object e6d5c63adc8c3c1a count 33 pieces 9 via link 2
 1764000000028 pieces B1 object 3c6ef372fe94f82a count 20 pieces 1 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
 1764000000029 pieces B1 object 0e243da5d027e52d count 20 pieces 2 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
 1764000000030 pieces B1 object dfd987d8a1bad230 count 20 pieces 3 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
@@ -60,7 +60,7 @@ device B1 account b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
 1764000000051 pieces B1 object 13b89e03d2c8436f count 20 pieces 3 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
 1764000000051 pending B1
 # link 3 has its whole share and brings most of what link 4 began: it stays link 4's
-1764000000052 pieces B1 object b88b106dae1f291d count 40 pieces 1 via link 4
+1764000000052 pieces B1 object b88b106dae1f291d count 33 pieces 1 via link 4
 1764000000053 pieces B1 object daa66d2c7ddf743f count 20 pieces 1 via link 3
 1764000000054 pieces B1 object ac5bb75f4f726142 count 20 pieces 2 via link 3
 1764000000055 pieces B1 object 7e11019221054e45 count 20 pieces 3 via link 3
@@ -77,7 +77,7 @@ device B1 account b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
 1764000000066 pieces B1 object 80db31c122557d66 count 20 pieces 2 via link 3
 1764000000067 pieces B1 object 52907bf3f3e86a69 count 20 pieces 3 via link 3
 1764000000068 pieces B1 object 2445c626c57b576c count 20 pieces 1 via link 3
-1764000000069 pieces B1 object b88b106dae1f291d count 40 pieces 6 via link 3
+1764000000069 pieces B1 object b88b106dae1f291d count 33 pieces 6 via link 3
 1764000000070 pieces B1 object c57769065b44096b count 20 pieces 1 via link 3
 1764000000071 pieces B1 object 972cb3392cd6f66e count 20 pieces 1 via link 3
 1764000000072 pieces B1 object 68e1fd6bfe69e371 count 20 pieces 1 via link 3
@@ -88,8 +88,8 @@ device B1 account b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
 1764000000077 pieces B1 object 816c706a16488480 count 20 pieces 1 via link 3
 1764000000077 pending B1
 # a tie changes nothing: link 5's flood doesn't hit it, link 4's may
-1764000000078 pieces B1 object 8a405aa07fb21620 count 40 pieces 1 via link 4
-1764000000079 pieces B1 object 8a405aa07fb21620 count 40 pieces 2 via link 5
+1764000000078 pieces B1 object 8a405aa07fb21620 count 33 pieces 1 via link 4
+1764000000079 pieces B1 object 8a405aa07fb21620 count 33 pieces 2 via link 5
 1764000000080 pieces B1 object 1715609f7c746c69 count 20 pieces 1 via link 5
 1764000000081 pieces B1 object e8caaad24e07596c count 20 pieces 2 via link 5
 1764000000082 pieces B1 object ba7ff5051f9a466f count 20 pieces 3 via link 5
@@ -112,8 +112,8 @@ device B1 account b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
 1764000000099 pieces B1 object a789e2650a5c03a2 count 20 pieces 2 via link 5
 1764000000099 pending B1
 # nobody is known to have brought it: the first who brings a new piece has it
-1764000000100 pieces B1 object 5bf5a4d351450323 count 40 pieces 3
-1764000000101 pieces B1 object 5bf5a4d351450323 count 40 pieces 4 via link 4
+1764000000100 pieces B1 object 5bf5a4d351450323 count 33 pieces 3
+1764000000101 pieces B1 object 5bf5a4d351450323 count 33 pieces 4 via link 4
 1764000000101 pending B1
 1764000000102 pieces B1 object 78dde6e5fd29f054 count 20 pieces 1 via link 4
 1764000000103 pieces B1 object 4a933118cebcdd57 count 20 pieces 1 via link 4

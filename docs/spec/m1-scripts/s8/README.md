@@ -1,0 +1,16 @@
+# Scripts for the cover (M1b §6.4 to §6.7)
+
+Eight scripts in the format of M1b §13.2, written with `gen.py` (orch, 2026-12-24). They hold inputs only.
+
+| Script | What it shows |
+|---|---|
+| `before_fragment_0` | fragments before the first one: real ones and made-up ones from several links, a first fragment that doesn't fit, what stays when the real one comes, what is refused from then on |
+| `merge_owner` | whose an object is once its first fragment is here: ties, copies, made-up ones, what nobody is known to have brought |
+| `merge_place` | what place it takes then: a full share, a draw, the weight of a setup that comes over four links, objects that are complete at once |
+| `unchecked_limits` | 4 fragments for each index and 64 in one object, for each bringer; the 72 h and the 144 h of such objects and of a merged one |
+| `types_and_tags` | every type under every kind of tag at three devices; a changed type byte |
+| `places_of_requests` | the 32 places of requests beside the 64 |
+| `held_under_invite` | the 128 envelopes and 1 500 chunks that came under an invite's tag |
+| `copies_drawn` | when a setup's copies go: 300 looks a minute apart, then 480 ten minutes apart |
+
+Both implementations make the sums on their own. They are added as `transcripts.sha256` once they are equal.
