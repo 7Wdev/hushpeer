@@ -2782,8 +2782,8 @@ impl Engine {
             account::clear_link_setup(tx, sent_link_setup)?;
             // and the waiting sync ops that left (M5a §4.4)
             crate::repair::Repair::clear(tx, &sync_sent)?;
-            for (d, at) in &aks_sent {
-                hp_identity::aks_lag::mark_sent(tx, d, *at)?;
+            for (d, at, on_link) in &aks_sent {
+                hp_identity::aks_lag::mark_sent(tx, d, *at, *on_link)?;
             }
             // and the forwards and re-sends that left (M5a §4.5)
             crate::forward::clear(tx, &fwd_sent)?;
@@ -9768,8 +9768,8 @@ mod own_lag_tests {
         let (sent, aks) = (r.take_sent(), r.take_aks_sent());
         s.transaction(|tx, _| {
             Repair::clear(tx, &sent)?;
-            for (d, at) in &aks {
-                aks_lag::mark_sent(tx, d, *at)?;
+            for (d, at, on_link) in &aks {
+                aks_lag::mark_sent(tx, d, *at, *on_link)?;
             }
             Ok(())
         })
@@ -9945,6 +9945,40 @@ mod own_lag_tests {
         assert!(go(&mut re, now + 4).is_empty(), "its bundles are still in the outbox");
         assert!(go(&mut re, now + DAY).is_empty());
         assert_eq!(go(&mut re, now + DAY + 4), vec![(None, old)], "and it goes again after a day");
+        o.cleanup();
+    }
+
+    /// The update went on a live link, and E stops before it sees that the link was dead: N was off
+    /// already. At its next start E knows of no link that carried it, so it goes as bundles, at once
+    /// and not after a day: until then N knows of no block. Those stay in the outbox, so the start
+    /// after that sends none again. (The simulator's `a_device_that_was_away_…`, once in ten runs.)
+    #[test]
+    fn what_went_on_a_link_only_goes_again_after_a_stop() {
+        let mut o = linked("lag-stop", 408);
+        let (nd, old) = (o.n.device.device_id, standing(&o.store_n, &o.n).0);
+        let now = T0 + DAY;
+        let mut re = Repair::new(&o.store_e, now);
+        re.own_node(nd, NODE_N, now);
+        re.link_up(7, NODE_N, now);
+        block(&mut o.store_e, &o.e, &X, now, &mut o.rng);
+        let mut go = |re: &mut Repair, t: u64| {
+            let s = step(&mut o.store_e, &o.e, &mut o.dev_e, re, t, &mut o.rng);
+            s.aks.iter().map(|u| (u.link, *u.tag_key.expose_secret())).collect::<Vec<_>>()
+        };
+        assert_eq!(go(&mut re, now), vec![(Some(7), old)], "control: on the link alone");
+        let fresh = |now: u64, o: &hp_store::Store| Repair::new(o, now);
+        drop(go);
+        let mut re = fresh(now + 1_000, &o.store_e);
+        let mut go = |re: &mut Repair, t: u64| {
+            let s = step(&mut o.store_e, &o.e, &mut o.dev_e, re, t, &mut o.rng);
+            s.aks.iter().map(|u| (u.link, *u.tag_key.expose_secret())).collect::<Vec<_>>()
+        };
+        assert_eq!(go(&mut re, now + 1_000), vec![(None, old)], "after the stop");
+        assert!(go(&mut re, now + 1_001).is_empty(), "once");
+        drop(go);
+        let mut re = fresh(now + 2_000, &o.store_e);
+        let s = step(&mut o.store_e, &o.e, &mut o.dev_e, &mut re, now + 2_000, &mut o.rng);
+        assert!(s.aks.is_empty(), "its bundles are still in the outbox");
         o.cleanup();
     }
 

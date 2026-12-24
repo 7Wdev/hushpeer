@@ -135,15 +135,17 @@ struct AksSends {
     link: BTreeMap<Dev, u64>,
     /// Those it went to as bundles: these stay in the outbox, so a lost link needs none again.
     bundled: BTreeSet<Dev>,
-    /// Those it went to in this iteration: the commit notes the time.
-    sent: Vec<(Dev, u64)>,
+    /// Those it went to in this iteration, and whether on a link alone: the commit notes both.
+    sent: Vec<(Dev, u64, bool)>,
 }
 
 impl AksSends {
     /// The newest `AksUpdate` to each device of `behind` that is due for it (`up`: the live
     /// link to it, if any): this set never went to
     /// it, it showed that it lacks it, a link to it is up that has not carried it, the link that
-    /// did went down before any bundle was sent, or `AKS_AGAIN_EVERY_MS` has passed.
+    /// did went down before any bundle was sent, or `AKS_AGAIN_EVERY_MS` has passed. What went on a
+    /// link alone in an earlier run counts as gone with it: that run may have stopped before it saw
+    /// that the link was dead.
     #[allow(clippy::too_many_arguments)]
     fn send(&mut self, store: &Store, account: &Account, dev: &mut Device, (behind, asked, up): (&BTreeMap<Dev, Lag>, &BTreeSet<Dev>, &BTreeMap<Dev, u64>), now: u64, rng: &mut dyn CryptoRng, sent: &mut Vec<Sent>, out: &mut Step) {
         self.link.retain(|d, _| behind.contains_key(d));
@@ -160,7 +162,7 @@ impl AksSends {
                 || lag.sent_ms.is_some_and(|t| due::due(t, AKS_AGAIN_EVERY_MS, now))
                 || match link {
                     Some(l) => self.link.get(d) != Some(&l),
-                    None => self.link.contains_key(d) && !self.bundled.contains(d),
+                    None => lag.on_link || self.link.contains_key(d) && !self.bundled.contains(d),
                 };
             if !due || dev.active_session(&account.account_id, d).is_none() {
                 continue;
@@ -187,7 +189,7 @@ impl AksSends {
             }
             // the op that waited for it, if any, has gone with this
             sent.push(Sent { peer: *d, kind: sync_kind::AKS_UPDATE, key: account.account_id.to_vec(), seen: Some(op.id) });
-            self.sent.push((*d, now));
+            self.sent.push((*d, now, link.is_some() && !self.bundled.contains(d)));
             out.aks.push(AksOut { device: *d, evs, link, tag_key: SecretKey32::from_bytes(*lag.tag_key.expose_secret()), first });
         }
     }
@@ -434,7 +436,7 @@ impl Repair {
         self.confirm.remove(d);
         self.aks.link.remove(d);
         self.aks.bundled.remove(d);
-        self.aks.sent.retain(|(x, _)| x != d);
+        self.aks.sent.retain(|(x, ..)| x != d);
         self.node_dev.retain(|_, v| v != d);
     }
 
@@ -452,9 +454,9 @@ impl Repair {
         std::mem::take(&mut self.sent)
     }
 
-    /// The devices the newest `AksUpdate` went to in this iteration, and when: the commit of its
-    /// rows notes it (`aks_lag::mark_sent`).
-    pub fn take_aks_sent(&mut self) -> Vec<(Dev, u64)> {
+    /// The devices the newest `AksUpdate` went to in this iteration, when, and whether on a link
+    /// alone: the commit of its rows notes it (`aks_lag::mark_sent`).
+    pub fn take_aks_sent(&mut self) -> Vec<(Dev, u64, bool)> {
         std::mem::take(&mut self.aks.sent)
     }
 

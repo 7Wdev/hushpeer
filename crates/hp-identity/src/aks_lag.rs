@@ -40,6 +40,8 @@ pub struct Lag {
     pub manifest_version: u64,
     /// When the newest `AksUpdate` last went to it, `None` if it has not yet.
     pub sent_ms: Option<u64>,
+    /// It went on a live link alone then: no row of it is in the outbox.
+    pub on_link: bool,
 }
 
 fn same(a: &SecretKey32, b: &SecretKey32) -> bool {
@@ -146,23 +148,24 @@ pub(crate) fn knows(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn C
 
 /// The devices that are behind, ascending.
 pub fn lagging(store: &Store) -> Result<Vec<Lag>> {
-    type Row = (Vec<u8>, Vec<u8>, i64, Option<i64>);
+    type Row = (Vec<u8>, Vec<u8>, i64, Option<i64>, bool);
     let rows: Vec<Row> = {
-        let mut st = store.conn().prepare_cached("SELECT device_id, tag_key_sealed, manifest_version, sent_ms FROM own_aks_lag ORDER BY device_id")?;
-        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let mut st = store.conn().prepare_cached("SELECT device_id, tag_key_sealed, manifest_version, sent_ms, on_link FROM own_aks_lag ORDER BY device_id")?;
+        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
         it.collect::<core::result::Result<_, _>>()?
     };
     rows.into_iter()
-        .map(|(d, sealed, mv, sent)| {
+        .map(|(d, sealed, mv, sent, on_link)| {
             let device: Dev = d.as_slice().try_into().map_err(|_| IdentityError::Corrupt("own_aks_lag.device_id"))?;
             let tag_key = SecretKey32::from_bytes(*store.sealer().open_array::<32>("own_aks_lag", "tag_key_sealed", &device, &sealed)?.expose_secret());
-            Ok(Lag { device, tag_key, manifest_version: mv.max(0) as u64, sent_ms: sent.map(|s| s.max(0) as u64) })
+            Ok(Lag { device, tag_key, manifest_version: mv.max(0) as u64, sent_ms: sent.map(|s| s.max(0) as u64), on_link })
         })
         .collect()
 }
 
-/// The newest `AksUpdate` goes to `device` at `now_ms`, in the transaction of its outbox rows.
-pub fn mark_sent(tx: &Transaction<'_>, device: &Dev, now_ms: u64) -> core::result::Result<(), hp_store::sql::Error> {
-    tx.execute("UPDATE own_aks_lag SET sent_ms = ?1 WHERE device_id = ?2", params![now_ms.min(i64::MAX as u64) as i64, &device[..]])?;
+/// The newest `AksUpdate` goes to `device` at `now_ms`, in the transaction of its outbox rows, or
+/// on a live link alone (`on_link`).
+pub fn mark_sent(tx: &Transaction<'_>, device: &Dev, now_ms: u64, on_link: bool) -> core::result::Result<(), hp_store::sql::Error> {
+    tx.execute("UPDATE own_aks_lag SET sent_ms = ?1, on_link = ?3 WHERE device_id = ?2", params![now_ms.min(i64::MAX as u64) as i64, &device[..], on_link])?;
     Ok(())
 }

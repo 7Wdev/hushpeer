@@ -405,7 +405,7 @@ The address key set is one per account. Any device may start a rotation (block, 
 - **What a device knows.** For each own other device that has not yet shown that it holds the set that stands, this device keeps the `tag_key` of the set that the other last confirmed (`own_aks_lag`, §7.7). The row is written in the transaction that replaces the set. A device that is behind already keeps its older key: after several changes it still knows only the first. A mailbox update keeps `tag_key`, so it makes no row. No row means that the device is up to date.
 - **What goes under the old key:** only the newest `AksUpdate`, to that device's tag under the kept key, with the setup or chunks that its session message needs. If the new set names a newer own manifest than the kept set did (a revocation), that `MANIFEST` goes first in the same send, or the set could not stand there (step 6a) and the device could never confirm. These bundles carry no mailbox tags, which would tie the old device tag to the new mailbox keys.
 - **Everything else for that device waits:** waiting ops, digests, message copies, forwards. The rows stay in `outbox` without a bundle and are built under the new set once the device is up to date.
-- **With a live link known to go to that device,** the `AksUpdate` goes on it as `Flow` frames, like a `SyncList` (§4.4), under no tag at all. If the link goes down before the confirmation and no bundle was sent, it goes as bundles.
+- **With a live link known to go to that device,** the `AksUpdate` goes on it as `Flow` frames, like a `SyncList` (§4.4), under no tag at all. If the link goes down before the confirmation and no bundle was sent, it goes as bundles. The store notes that it went on a link alone (`own_aks_lag.on_link`): this device can stop before it sees that the link was dead, and then sends it as bundles at its next start, not a day later *(in place, 2026-12-24)*.
 - **Sending again:** when a link to the device comes up, when its digest shows another set, and otherwise once a day until it confirms (`hp-node`, no protocol value). A newer set's first send replaces the older one's rows.
 - **Confirmation:** a `SyncDigest` whose kind 7 digest equals this device's own, or an `AksUpdate` with the very set that stands. A device that takes an `AksUpdate`, or holds that set already, answers at once with a `SyncDigest`, outside the pace of §4.4. A set that still waits for its manifest is not shown until it stands.
 - **No loop.** A digest that differs in kind 7 makes a device send its set once for that pair of digests, as the stop does for lists (Q-S4). So a device that never takes the set is sent it at most once for its answer, and then daily.
@@ -1490,6 +1490,7 @@ CREATE TABLE own_aks_lag (           -- §4.3 (step 8): own devices not yet know
   tag_key_sealed BLOB NOT NULL,      -- the tag key of the set it last confirmed
   manifest_version INTEGER NOT NULL, -- the own manifest that set names
   sent_ms INTEGER,                   -- when the newest AksUpdate last went to it
+  on_link INTEGER NOT NULL DEFAULT 0, -- in place: 1: it went on a live link alone, so no row of it is in the outbox
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE own_rebuild (           -- §4.3 (step 8): own devices with outbox rows built under an older own set
   device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),
