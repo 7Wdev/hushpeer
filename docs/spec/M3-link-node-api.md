@@ -592,7 +592,7 @@ The commands are:
 - `MarkRead { conv, up_to }`, `SetTyping { conv, on }`, `SetDisappearing { conv, seconds }`;
 - `SetSetting { key, value }`, `FetchPreview { url }`;
 - `ListConversations`, `LoadMessages { conv, before: Option<MessageId>, limit }`;
-- `Shutdown`.
+- `Shutdown`. `Event::Stopped` answers it, once the databases are closed. **Dropping the `EventReceiver` stops the node too,** without that event, and waits for the engine's thread to end, 5 s at most: no process may end while the thread is at work, since the libraries clean up under it and a page read then crashes (2026-12-23).
 
 The other HLD commands (`LinkDevice`, groups, calls, attachments) return `Error { kind: NotYet }`.
 
