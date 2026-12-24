@@ -1395,3 +1395,70 @@ The rules themselves are complete. What is missing is for the transcripts and th
 4. **The cover itself never appears in a transcript.** `K`, `s`, the payload, `ack_t`, `h_i` and `object_id` need a vector file of their own. The reference can make one from the text (as `m5a-devlink.kat`), and the Rust side checks it. If orch wants that, say so and I'll write it once the text is final.
 
 Beyond these four, nothing: the owner's word on `FRAGMENT_DATA_LEN` and `CONTENT_CHUNK_DATA_LEN`, and the measurement.
+
+## The cover, built (`claude/m1b-cover` `3363617`, building since 2026-12-24)
+
+Questions met while building the harness side. Each has a proposal; the harness follows the proposal until orch rules.
+
+### Q-CB-1. The scripts' request body is 912 B
+- `invite_mode.hps` gives `body <hex912>`, the layout before 2026-12-24 (`reply_tag` 8 B at 99). M1a §6.6 now has 936 B (`reply_key` 32 B at 99), and the invite setup is 9 296 B only with it.
+- **Proposal:** `gen.py` writes a 936 B body (§13.2 `body <hex936>`), with a `reply_key` that isn't all zero. The harness refuses any other length. It doesn't convert the old one.
+
+### Q-CB-2. Which tags a device of a script has
+§13.2 decides by type and by the table of §6.7, which is by role. A script has no roles. **Proposal:**
+- a device tag (its own) and the account tag: every device;
+- an invite tag: a device once it has been `D_to` of an `invite_setup` line;
+- a reply tag: a device once it has been `D_from` of an `invite_setup` line;
+- the LAN tag: every device that has never been `D_to` of an `invite_setup` (the joiner waiting for a bundle; the inviter never).
+- **A delivery under a kind of tag the device has no row for** gives `RECV <ref> Malformed`, as what the table doesn't allow. In the product nothing at all is written (§6.7 step 3). A record is easier to read in a transcript.
+
+### Q-CB-3. An object that fragment 0 completes at once
+- A `ReintroNotice` (`0x16`, always one fragment), any object up to 387 B, and an object whose other fragments are all here before fragment 0.
+- The text says the checked object "counts as a new object of its owner, by the rules below", so a full share would draw.
+- **Proposal:** an object that is complete when fragment 0 comes takes no place: nothing is drawn and no share counts it. The d41b7d9 build did place it, but no script had such a case.
+
+### Q-CB-4. What the harness does with a complete `0x15` or `0x16`
+- It has no M1a §6.3 and no M5a §6.3.
+- **Proposal:** `RECV <ref> ok`, the last fragment enters `seen_envelope`, and nothing else happens.
+
+### Q-CB-5. `PENDING` with unchecked objects
+- Several unchecked objects can share one `object_id`, one for each bringer.
+- **Proposal:**
+  - one item for each object, in the draw's order of §6.4 (`object_id`, then type, then bringer);
+  - `<fragments>` is the number it holds: for an unchecked object every fragment, with up to 4 for one index;
+  - the objects in the 32 places of requests are in the same list.
+
+### Q-CB-6. The 72 h of an unchecked object
+- A second fragment, other bytes, for an index that this unchecked object holds already. Is it "new", so that the 72 h start again?
+- **Proposal:** yes. Every fragment that is kept is new. The 144 h bound stays.
+
+### Q-CB-7. The merge when fragment 0 comes (readings, no question unless orch disagrees)
+- "The one that came first" is by arrival over all bringers' unchecked objects. One with `index ≥ count` doesn't fit the list.
+- **Ownership:**
+  - it is counted over the fragments that stay, fragment 0 included;
+  - what nobody is known to have brought counts for nobody;
+  - if only nobody brought what stays, the object is nobody's;
+  - with a tie among the most, it goes to the bringer whose first staying fragment came first.
+- **`by` of the checked object** is the number of staying fragments for each bringer. Later takeovers are as built at d41b7d9.
+
+### Q-CB-8. Which pool (readings)
+- **Fragments:** types `0x14` and `0x15` go into the 32 places, whatever tag they came under.
+  - In the 32 the rules are: a share of 16; with all 32 taken, the draw is among all of them; no account rule.
+  - A takeover there has no 48-account condition.
+- **Held envelopes and chunks:** they take the invite pools (128, 1 500) when they came under an invite's tag.
+  - What came under a reply tag goes to the 1 000 pools.
+  - `HELD_CHUNKS_PER_INDEX` counts over both pools together.
+- **Retrying after a new session:** held envelopes of both pools are retried in one order, their arrival.
+- **Half from one bringer:** a 65th held envelope, or a 751st chunk, from one bringer is `HoldFull`. Nothing goes for it.
+  - What nobody is known to have brought counts toward the whole only.
+
+### Q-CB-9. Old scripts the new layout breaks
+- `s6/made_up_chunks.hps` has `deliver_changed 26 B1 byte 400 xor 80`. An envelope now has bytes 0 to 399.
+- The other byte numbers there (19, 21, 100) now hit other fields, and so do the old `pieces` lines:
+  - `count 30` and `count 40` are now `Malformed` at fragment 0;
+  - every `pieces k ≥ 1` now includes fragment 0, so it checks the object.
+- **Proposal:** the s6 scripts are written again for the new layout (gen.py), or `byte <n>` beyond 399 makes the line invalid. Until then the reference runs `made_up_chunks` with that line refused, so it has no transcript.
+
+### Q-CB-10. The tag of a `deliver_changed`
+- Without `under`: is it the tag that belongs to the type of the envelope that was emitted, or to the type after the change (byte 0)?
+- **Proposal:** the emitted one's. The sender chose the tag.
