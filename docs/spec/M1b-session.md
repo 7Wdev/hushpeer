@@ -1190,17 +1190,15 @@ script <name> seed <u64>
 
   Secret values appear only in test transcripts.
 
-### 13.3a Vectors for what no transcript shows *(orch, 8022590840 point 7; text, not built)*
+### 13.3a Vectors for what no transcript shows *(orch, 8022590840 point 7, 8022761601, 8022821143)*
 
-`docs/spec/m1-scripts/cover.kat`: one case to a line, `<function> <input>=<hex> … -> <output>=<hex> …`. The reference writes the inputs from this text. Both implementations work out the outputs on their own, and only then are they compared, as with `m5a-devlink.kat`. Integers are written as the bytes that go into the function.
+`docs/spec/m1-scripts/cover-inputs.kat` holds the inputs alone, 57 cases, written by the reference from this text: the five kinds of the cover, taking it off with one thing changed, `ack_t` and `ack_commit`, `reply_tag`, the split into fragments with every `h_i` and `object_id`, and single fragments checked in the order of §6.4. Its header says how it is read. A case that fails names the case it starts from and one change, so no input gives a result away.
 
-| Function | Inputs | Outputs | At least these cases |
-|---|---|---|---|
-| `cover` | `kind`, `secret`, `ctx`, `epoch`, `tags` (40 B), `envelope` (400 B) | `k_s`, `k_e`, `s`, `payload` (408 B) | each of the five kinds; the same envelope with one other tag in slot 3; epoch 0 and a large one |
-| `uncover` | the same without `envelope`, `payload` | `envelope`, or `none` | one that fits; one bit changed in `s`, in the envelope's bytes, in slot 0 and in slot 4 |
-| `ack` | `ack_secret`, `slot0` | `ack_t`, `ack_commit` | two tags for one secret |
-| `fragments` | `type`, the object | every `h_i`, `object_id`, every fragment (400 B) | 1, 387 and 388 B; 7 176 B; 9 326 B; 12 483 B |
-| `reply_tag` | `reply_key` | `reply_tag` | one |
+Both implementations work out the results on their own, and first compare the SHA-256 of the whole list. The list, to the letter *(orch, 8022830160)*: one line for each result, `<case> <name>=<value>`, ended by LF, nothing else.
+
+- The case names without the `text:` before them. The cases come in the order of the inputs.
+- Within a case: `k_s`, `k_e`, `s`, `payload`; or `fits`, then `envelope` only if it fits; or `reply_tag`; or `ack_t`, `ack_commit`; or `count`, `object_id`, `h_1` …, `fragment_0` …, then `result` only if the object as a whole isn't valid; or, for `check`, only `result`.
+- Bytes are lowercase hex, `count` is decimal, `fits` is `yes` or `no`, `result` is `fits`, `Malformed` or `undecryptable`.
 
 ### 13.4 Harness behaviour *(C8 detail)*
 

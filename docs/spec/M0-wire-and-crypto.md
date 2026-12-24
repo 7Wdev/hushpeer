@@ -164,7 +164,7 @@ Use: HKDF inside handshakes and ratchets only; `derive_key` for everything else 
 
 - `enum TagKind<'a> { Device(&'a [u8; 16]), Mailbox, Group }`.
 - `tag(key: &SecretBytes<32>, kind: TagKind, epoch: u64) -> [u8; 8]` = `BLAKE3_keyed(key, code ‖ ctx ‖ u64_be(epoch))[0..8]`, with `code` = ASCII `"dev"` (3 B), `"mbox"` (4 B) or `"grp"` (3 B), and `ctx` = the 16 B `device_id` for `Device` and empty otherwise. The caller computes `epoch = unix_seconds / 86400` (`TAG_EPOCH`).
-- Constant tags (§5.3, §5.5): `invite_tag(seed)`, `reply_tag(seed)` = `derive_key::<32>(label, seed)[0..8]` with the labels of §5.2. The recovery tag is M1.
+- Constant tags (§5.3, §5.5): `invite_tag(seed)`, `reply_tag(reply_key)` = `derive_key::<32>(label, key)[0..8]` with the labels of §5.2. The recovery tag is M1.
 
 ### 2.10 Argon2id
 
@@ -304,7 +304,7 @@ Form `hushpeer/v1/<module>/<purpose>`. All live in `hp_crypto::labels`. M1 label
 | `PRESENCE_SEAL` | `hushpeer/v1/net/presence-seal` | `addr_key ‖ u64_be(presence_epoch)` | 32 B XChaCha20-Poly1305 key | M0 |
 | `INVITE_PSK` | `hushpeer/v1/invite/psk` | `invite_seed` | 32 B | M1 |
 | `INVITE_TAG` | `hushpeer/v1/invite/tag` | `invite_seed` | first 8 B = `invite_tag` | M1 |
-| `INVITE_REPLY` | `hushpeer/v1/invite/reply` | `invite_seed` | first 8 B = `reply_tag` | M1 |
+| `INVITE_REPLY` | `hushpeer/v1/invite/reply` | `reply_key` (M1a §6.6; `invite_seed` for single-use links before the cover, 2026-12-24) | first 8 B = `reply_tag` | M1 |
 | `INVITE_KNOCK` | `hushpeer/v1/invite/knock` | `invite_seed` | 20 B DHT infohash | M1 |
 | `INVITE_DHT` | `hushpeer/v1/invite/dht` | `invite_seed` | 32 B Ed25519 seed | M1 |
 | `INVITE_ONION` | `hushpeer/v1/invite/onion` | `invite_seed` | 32 B Ed25519 seed | M1 |
