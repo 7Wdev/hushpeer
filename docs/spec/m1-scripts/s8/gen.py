@@ -135,7 +135,7 @@ def merge_owner():
     s.op(f"{o} pieces 1-5")
     s.op(f"{o} pieces 1")
     s.pending()
-    s.note("each of these links fills its share: what it owns may go, what others own stays")
+    s.note("each of these links fills its share, and what it owns may go; from the fourth on all 64 are taken, and what other links own may go too")
     for link in range(1, 6):
         for n in range(17):
             s.op(f"pieces B1 object {label(10 + link, n)} count 9 pieces {1 + n % 8} via link {link}")
@@ -333,7 +333,8 @@ def held_under_invite():
     for i in q:
         s.op(f"deliver {i} B1 via link 1")
     s.note("chunks without their pointer: 750 from one link, 1 500 in all")
-    long = s.text("C1", B, b"z" * 2000, 7)
+    # six chunks, then the copy of the request, whose time has come (§3.7 rule 4), then the pointer
+    long = s.text("C1", B, b"z" * 2000, 6 + REQUEST + 1)
     chunks = long[:6]
     n = 0
     for link in (1, 2, 3):
@@ -345,7 +346,7 @@ def held_under_invite():
     s.note("the same under the account's tag has room, and all of it opens with the pointer")
     for i in chunks:
         s.op(f"deliver {i} B1 under account")
-    s.op(f"deliver {long[6]} B1 under invite")
+    s.op(f"deliver {long[-1]} B1 under invite")
     s.write()
 
 

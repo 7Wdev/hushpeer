@@ -26,7 +26,7 @@ device B1 account b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
 1764000000013 pieces B1 object 83441c3e44e0ac36 count 9 pieces 1-5
 1764000000014 pieces B1 object 83441c3e44e0ac36 count 9 pieces 1
 1764000000014 pending B1
-# each of these links fills its share: what it owns may go, what others own stays
+# each of these links fills its share, and what it owns may go; from the fourth on all 64 are taken, and what other links own may go too
 1764000000015 pieces B1 object cc623af8783354e7 count 9 pieces 1 via link 1
 1764000000016 pieces B1 object 9e17852b49c641ea count 9 pieces 2 via link 1
 1764000000017 pieces B1 object 6fcccf5e1b592eed count 9 pieces 3 via link 1
