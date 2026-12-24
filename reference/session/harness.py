@@ -24,6 +24,8 @@ BUNDLE_MAX_LIFETIME = 72 * 3600 * 1000
 HELD_ENVELOPES_MAX = 1000
 FRAGMENT_OBJECTS_MAX = 64
 FRAGMENT_OBJECTS_PER_LINK = 16          # §6.4 (f224c451): the share of one bringer
+FRAGMENT_OBJECTS_ACCOUNTS = 48          # §6.4 (d41b7d9): what accounts own together
+FRAGMENT_OBJECT_LIFE = 144 * 3600 * 1000  # §6.4 (d41b7d9): an object ends 144 h after its first fragment
 DRAW_WEIGHT = 720720                    # §6.4: w = 720720 / min(n, 16), lcm(1..16)
 HELD_CHUNKS_PER_INDEX = 4               # §6.6: while the pointer isn't here
 PENDING_CONTENT_MAX = 768 * 1024        # §6.6: for each author, 408 B a pointer and a chunk
@@ -700,24 +702,42 @@ class Harness:
             self.rec(D, "RECV", ref, "Malformed")
             return
         if fo is None:
-            # §6.4 (f224c451): a new object; a full share, or all 64 taken, makes one go first
-            own = [o for o, f in D.fragments.items() if bringer is not None and f["owner"] == bringer]
-            if len(own) >= FRAGMENT_OBJECTS_PER_LINK:
-                self.drop_drawn(D, own)
+            # §6.4 (d41b7d9): a new object. A full share makes one of its own go; an account's while
+            # accounts own 48, one of the account that owns the most (its own if none owns more);
+            # any other while all 64 are taken, one that no account owns
+            owned = lambda b: [o for o, f in D.fragments.items() if f["owner"] == b]
+            accounts = [o for o, f in D.fragments.items() if is_account(f["owner"])]
+            if bringer is not None and len(owned(bringer)) >= FRAGMENT_OBJECTS_PER_LINK:
+                self.drop_drawn(D, owned(bringer))
+            elif is_account(bringer) and len(accounts) >= FRAGMENT_OBJECTS_ACCOUNTS:
+                per = {}
+                for o in accounts:
+                    per.setdefault(D.fragments[o]["owner"], []).append(o)
+                most = max(len(v) for v in per.values())
+                if len(owned(bringer)) >= most:
+                    self.drop_drawn(D, owned(bringer))
+                else:
+                    self.drop_drawn(D, [o for v in per.values() if len(v) == most for o in v])
             elif len(D.fragments) >= FRAGMENT_OBJECTS_MAX:
                 cands = [o for o, f in D.fragments.items() if not is_account(f["owner"])]
-                if not cands:
-                    self.rec(D, "RECV", ref, "HoldFull")   # §6.3: not kept, not marked as seen
+                if not cands:   # can't happen since the 48 (§6.4: "there always is one")
+                    self.rec(D, "RECV", ref, "HoldFull")
                     return
                 self.drop_drawn(D, cands)
             fo = D.fragments[oid] = {"obj": obj, "count": count, "total_len": total, "data": {},
-                                     "arrived_ms": self.now, "hashes": [], "owner": bringer}
+                                     "arrived_ms": self.now, "hashes": [], "owner": bringer, "by": {}}
         elif idx not in fo["data"] and bringer is not None and bringer != fo["owner"]:
-            # §6.4: the bringer's of its last new fragment; but a bound link's object stays its
-            # account's against a link that isn't bound, and a full share takes over nothing
-            full = sum(1 for f in D.fragments.values() if f["owner"] == bringer) >= FRAGMENT_OBJECTS_PER_LINK
-            if not (is_account(fo["owner"]) and not is_account(bringer)) and not full:
-                fo["owner"] = bringer
+            # §6.4 (d41b7d9): whoever's brought most of its different fragments; a tie stays; a full
+            # share takes over nothing, and no takeover makes a 49th object of accounts
+            n = fo["by"].get(bringer, 0) + 1
+            if n > fo["by"].get(fo["owner"], 0):
+                full = sum(1 for f in D.fragments.values() if f["owner"] == bringer) >= FRAGMENT_OBJECTS_PER_LINK
+                accounts = sum(1 for f in D.fragments.values() if is_account(f["owner"]))
+                if not full and not (is_account(bringer) and not is_account(fo["owner"])
+                                     and accounts >= FRAGMENT_OBJECTS_ACCOUNTS):
+                    fo["owner"] = bringer
+        if idx not in fo["data"] and bringer is not None:
+            fo["by"][bringer] = fo["by"].get(bringer, 0) + 1
         if idx not in fo["data"]:
             fo["last_new_ms"] = self.now
         fo["data"][idx] = data
@@ -998,7 +1018,8 @@ class Harness:
             D.sessions.remove(s)
         D.seen_envelope = {h: t for h, t in D.seen_envelope.items() if now - t <= SEEN_ENVELOPE_LIFETIME}
         age = "last_new_ms" if sessions.KNOBS["object_age_from_last_new"] else "arrived_ms"
-        for k in [k for k, v in D.fragments.items() if now - v[age] > BUNDLE_MAX_LIFETIME]:
+        for k in [k for k, v in D.fragments.items() if now - v[age] > BUNDLE_MAX_LIFETIME
+                  or now - v["arrived_ms"] > FRAGMENT_OBJECT_LIFE]:   # §6.4 (d41b7d9): 144 h from the first
             # §6.4 (build correction, 2026-12-23): their fragments leave seen_envelope in the same step
             for fh in D.fragments.pop(k)["hashes"]:
                 D.seen_envelope.pop(fh, None)

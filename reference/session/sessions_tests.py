@@ -604,23 +604,43 @@ def t_fragment_shares():
     mine = [o for o, f in D.fragments.items() if f["owner"] == ("account", bytes.fromhex(CC))]
     check("all 64 taken: a stranger's new one takes another's place, never the contact's",
           len(D.fragments) == 64 and len(mine) == 16)
-    # all 64 the contact's and links' bound ones: 4 accounts' 16 each, a stranger finds no room
+    # d41b7d9: accounts own at most 48. Four accounts bring 16 each: the fourth's take the places of
+    # the accounts that own the most, and a stranger's then still finds one of the 16 left to links
     L = [f"{t0 + i} pieces B1 object {oid(i)} count 3 pieces 1 via account {bytes([0xc0 + i // 16]).hex() * 32}"
          for i in range(64)]
     L += [f"{t0 + 64} pieces B1 object {oid(99)} count 3 pieces 1"]
     h = s6_run("shares_bound", L)
-    check("all 64 over bound links: a stranger's finds no room", h.out[-1].endswith("HoldFull"), h.out[-1])
-    check("  and it isn't seen", len(h.devices["B1"].seen_envelope) == 64)
-    # whose it is: the bringer's of the last new fragment; a bound one stays against a link
-    L = [f"{t0} pieces B1 object {oid(1)} count 4 pieces 1 via link 1",
-         f"{t0 + 1} pieces B1 object {oid(1)} count 4 pieces 2 via link 2",
-         f"{t0 + 2} pieces B1 object {oid(2)} count 4 pieces 1 via account {CC}",
-         f"{t0 + 3} pieces B1 object {oid(2)} count 4 pieces 2 via link 2"]
+    D = h.devices["B1"]
+    per = {}
+    for f in D.fragments.values():
+        per[f["owner"]] = per.get(f["owner"], 0) + 1
+    check("accounts own 48 at most, the fourth as many as the others", len(D.fragments) == 49
+          and sorted(per.get(("account", bytes([0xc0 + k]) * 32), 0) for k in range(4)) == [12, 12, 12, 12], per)
+    check("  and a stranger's finds a place", h.out[-1].endswith("held"), h.out[-1])
+    # whose it is (d41b7d9): whoever's brought most of its different fragments; a tie stays
+    L = [f"{t0} pieces B1 object {oid(1)} count 6 pieces 1 via link 1",
+         f"{t0 + 1} pieces B1 object {oid(1)} count 6 pieces 2 via link 2",
+         f"{t0 + 2} pieces B1 object {oid(2)} count 6 pieces 1 via account {CC}",
+         f"{t0 + 3} pieces B1 object {oid(2)} count 6 pieces 3 via link 2",
+         f"{t0 + 4} pieces B1 object {oid(3)} count 6 pieces 2",
+         f"{t0 + 5} pieces B1 object {oid(3)} count 6 pieces 3 via link 3",
+         f"{t0 + 6} pieces B1 object {oid(3)} count 6 pieces 4 via link 4"]
     D = s6_run("owner", L).devices["B1"]
-    check("a new fragment over another link moves the object to it",
-          D.fragments[bytes.fromhex(oid(1))]["owner"] == ("link", 2))
-    check("a bound link's object stays its account's",
-          D.fragments[bytes.fromhex(oid(2))]["owner"] == ("account", bytes.fromhex(CC)))
+    own = lambda n: D.fragments[bytes.fromhex(oid(n))]["owner"]
+    check("a tie stays whose it was", own(1) == ("link", 1), own(1))
+    check("two new ones against one take an account's object over, for a link too", own(2) == ("link", 2), own(2))
+    check("what nobody is known to have brought: the first who brings one more has it, a tie then stays",
+          own(3) == ("link", 3), own(3))
+    check("  and duplicates count for nobody", D.fragments[bytes.fromhex(oid(3))]["by"] == {("link", 3): 1, ("link", 4): 1},
+          D.fragments[bytes.fromhex(oid(3))]["by"])
+    # an object ends 144 h after its first fragment, whatever came since (d41b7d9)
+    H = 3600 * 1000
+    L = [f"{t0 + k * 48 * H} pieces B1 object {oid(5)} count 6 pieces {k + 1} via link 1" for k in range(4)]
+    L += [f"{t0 + 144 * H} tick B1", f"{t0 + 144 * H} pending B1",
+          f"{t0 + 144 * H + 1} tick B1", f"{t0 + 144 * H + 1} pending B1"]
+    h = s6_run("life", L)
+    pend = [l for l in h.out if " PENDING " in l]
+    check("144 h after the first it stays, and 1 ms later it ends", pend[0].split()[3] == "1" and pend[1].split()[3] == "0", pend)
 
 
 def t_draw_mapping():

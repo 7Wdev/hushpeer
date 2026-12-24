@@ -1262,3 +1262,74 @@ A contact knows the receiver's address key set, so it can compute every tag and 
 - **M5a:** `SETUP_CONTACT_LEN` is 7 184, now 7 176, so `ReintroAnswer` is 7 213 B, not 7 221. M4c's 9 310 B and 24 bundles can stay as history.
 - **`INVITE_BUNDLE_MAX` (7 200 B)** is more than 19 fragments hold (7 191 B). That is fine only if the decoder takes exactly 7 185 B.
 - **`COVER_KEY_HOLD` (31 epochs) is longer than `seen_envelope` (30 d).** A genuine envelope brought again on day 30 or 31 passes the cover and counts as new. The ratchet refuses it, so it is harmless; but a setup's fate then rests on `seen_setup` alone.
+
+## M1b §6.4: who owns an object, the 48 places of accounts, and 144 h (`claude/m1b-held-2` `d41b7d9`, built 2026-12-24)
+
+**What was built.** All of it is in `harness.py`:
+- an object is whoever's brought most of its different fragments;
+- a tie stays with the owner;
+- a full share takes over nothing;
+- no takeover makes a 49th object of accounts;
+- what nobody is known to have brought counts for nobody;
+- a new object of an account while accounts own 48: one of the account that owns the most goes (its own if none owns more than it does);
+- any other new object while all 64 are taken: one that no account owns goes;
+- an object ends `FRAGMENT_OBJECT_LIFE` (144 h) after its first fragment;
+- Q-FS-1 and Q-FS-6 were already on.
+
+**Checks:**
+- `sessions_tests.py`: 0 failures. `t_fragment_shares` was changed for the new rules: the 48 places, a tie, what nobody brought, duplicates counting for nobody, and 144 h.
+- The five scripts of `m1-scripts/s6`: `made_up_chunks` gives its committed sum. The 39 of `m1-scripts` and `s37` give theirs too. The four new transcripts are with orch only.
+- A look into the owners at each `pending` line: every comment in `gen.py` comes true.
+
+### Q-HB-1. Readings, none of them in the scripts
+1. **A takeover is decided only when a new fragment comes**, by comparing the bringer's count with the owner's.
+   - Suppose a bringer that brought most was stopped (a full share, or a 49th). A third one can then take the object over with fewer, since only the owner's count is compared. A blocked bringer whose share frees later doesn't take it over without a new fragment either.
+   - The other reading compares with every bringer's count. The scripts don't tell them apart.
+2. **144 h counts strictly** (`now − first > 144 h`), as 72 h does. `pending_ends` agrees: at exactly 144 h the object stays.
+3. **"A completed setup that is refused (M5a §2.5 step 6), or that finds no place to be held"** has no case in the harness, which neither refuses nor holds a setup (`UnknownInitiator` is only a result there). Nothing about it was built.
+
+## M1b §6.4 and §6.7, the second text of the cover (`claude/m1b-cover` `166f8d8`, on paper, nothing built)
+
+All of Q-CV-1 to Q-CV-9 is in, as orch ruled. The new things, attacked:
+
+### Q-CV-10. The type has to fit the tag: what about `0x11` and `0x12`?
+- Step 2 of the checks names only the fragment types. But M4 §15.21 sends a joiner's first messages, and its manifest (as chunks and a pointer: "46 bundles"), under the **invite tag**. So `0x11` and `0x12` must pass under kind 3.
+- **Then anybody with a public link can make covered ratchet envelopes and chunks under the invite tag.** They fill the inviter's 1 000 held envelopes (§6.5), which all sessions share, contacts' included, and the 1 000 chunks without a pointer.
+  - That is delay only, but it reopens for every holder of the link what the cover had closed to strangers.
+  - **Proposal:** the same as for `0x14`. What came under an invite tag has places of its own in §6.5 and §6.6, and takes none of the contacts'.
+- **The rule should list all types and tags:**
+  - `0x11`: device tag, reply tag, invite tag (first messages);
+  - `0x12`: account tag, invite tag (first messages), and the reply tag if the inviter's manifest goes there as chunks (M1a §6.5: "queue the inviter's address key set, manifest");
+  - everything else: `Malformed`.
+- **And by role.** Under an invite tag only the inviter takes anything, `0x14`, `0x11` and `0x12`. A joiner takes nothing there, and `0x15` only under the LAN tag. M3 §5.6 step 2 still has the joiner listen on `invite_tag`. With a reusable link a joiner would then take other joiners' requests into its 32 places, which a holder of the link can fill.
+- **The joiner's 32 places for `0x15`:** a holder of the link can make `0x15` objects under the LAN tag and push the real invite bundle out by draws. It has the DHT as well, so this is minor. A full fix would be the bundle's `object_id` in the link (8 B).
+- **Wording:**
+  - M3 V8 and §5.6 step 2 still say `invite_tag` for the invite bundle; M3 §6 (line 848) has the LAN tag, and calls it fragment object `0x03`, now type `0x15`;
+  - M4 §15.21 says "a request is 24"; it is 25 now.
+
+### Q-CV-11. `MAILBOX_FETCHED`
+- With orch's limit (only bundles under the sender device's own device tag, checked by the mailbox) it holds. The mailbox learns only what its tags already tell it.
+- **What it doesn't clear, and should:**
+  - **bundles whose cover doesn't fit** (§6.7 step 3: "nothing is kept, counted or reported");
+  - **bundles under an old set's tags that have no rows any more** (a contact away over a rotation, Q-CV-12).
+  - The mailbox has them in the owner's bucket under the owner's tags, so they take its quota for 30 days and are handed over again every 6 h.
+  - Junk with a cover that doesn't fit can come from anybody: the slot-0 and mailbox tags are copied from any bundle of that day, and a random payload added. Before the cover that was the same, but now the mailbox could tell.
+- **Proposal: the mailbox checks the cover before it takes a bundle into an owner's bucket.** It has the owner's `tag_key` (its duty, M5a §5.4, the current and the previous one), and the check is one BLAKE3. Then only contacts of the owner can use its quota at all.
+  - The device could name such bundles in `MAILBOX_FETCHED` too, but only after they have taken quota.
+- **"At most one a minute, 50 at once"**, so 3 000 an hour. That's enough for a device back from a week away, which can have more copies than that at once. It comes into a later minute, and what waits for that is only quota.
+
+### Q-CV-12. A contact away over a rotation
+- Building every unacked row again under the new set is sound. The receiver sees the same envelope, so what came twice is `dup`, and nobody without both keys can tie the two bundles.
+- **But the old ones never end at a mailbox:**
+  - the receiver has no rows for them, so it neither consumes nor names them;
+  - the mailbox's duty still matches them under `prev_tag_keys`;
+  - so they stay 30 days in the bucket and are handed over again and again.
+  - **Proposal:** the mailbox drops what is under an old set's tags of an epoch after that set's rotation + `AKS_OLD_LISTEN` + 1, the same window as the receiver's rows. It knows the rotation from the owner's new set.
+- **With the ack per tag:** when the old bundle does come in time and the new one later, the new one is "known under another tag" and gets no ack. Its copies travel until they expire, or end at the mailbox by `MAILBOX_FETCHED`. As intended.
+
+### Q-CV-13. Smaller points of the second text
+1. **"Its place … nothing is drawn, unless the owner brought only fragment 0 and has its share full"** misses a case. If the owner is an account whose fragments came only with parts that weren't its own, or only with fragment 0, while accounts own 48, then the checked object is a 49th, and the 48 rule draws. Say: "unless it is a new object of its owner's share, or a 49th of accounts".
+2. **The ack under the completing tag.** With a setup that came over two days, only the fragments whose last bundle had the completing tag are acked. The others' copies of that day travel until they expire. As intended; the price is in "the price with carriers".
+3. **`FRAGMENT_OBJECTS_INVITES` (32), with accounts and links alike:** a holder of a public link over two relays fills all 32, and from then on every new real request is drawn against made-up ones. Inherent in a public link, and it touches only requests. It could go into "What it doesn't stop".
+4. **The rows:** 2 tags × 37 epochs (31 back, the rotation's, 4 of `AKS_OLD_LISTEN`, 1 ahead) = 74, as the text says.
+5. **The time to a setup's next copy** is drawn up to a quarter more. Nine copies then can take longer than the "3 days after the last envelope" of §3.7 rule 4. Say which one bounds: the count or the time.
