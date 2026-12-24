@@ -236,6 +236,13 @@ Built: `AccountHello` is 132 B, ending in `node_again` (32 B). N refuses a zero 
 5. **E's restart is not modelled.** It rests on E's order of the copy (tails first, then the rest, the places per conversation), and the reference's history is a flat list in a fixed order. So "E goes on behind those places" has no vector here.
 6. **`node_again` is checked for zero only, not as a point.** N can't do more until it dials it; an unusable value only means the resume after a restart fails.
 
+**Orch's answers (2026-12-24):**
+1. Ed25519 as read; the X25519 pair stays random, new at each start.
+2. M1a's `dik_seed`; the text will name it.
+3. A `HistoryAck` inside a message is `BadRecord` too. Built, with the scenario `ack_inside_a_message`.
+4. N's window before its first history commit runs from the commit that wrote its account. Built: the `Stored` write sets the time. It moves nothing in the file: the restart scenario has history commits before it.
+5. As read.
+
 ## Q-M5a-27. Resume after the code is used: §2.2 contradicts §2.7 (a gap)
 
 §2.2 says "E accepts device-link messages only while it has a live code. Otherwise the channel's messages are dropped without an answer." §2.1 says one code is good for one session. So after the commit point E has no live code, but §2.7's resume needs E to answer a `ResumeHello` on a new link.

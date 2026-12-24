@@ -358,6 +358,8 @@ class E(Party):
             upto = int.from_bytes(plain[1:9], "big")
             if upto > self.resume["next"]:
                 raise Abort(BAD_RECORD, "ack beyond sent")
+            if upto < len(self.history_records) and self.history_records[upto][0] == 3:
+                raise Abort(BAD_RECORD, "ack inside a message")         # Q-M5a-35, orch 2026-12-24
             self.n_confirmed = True
             if ph == "wait_final_ack" and upto == len(self.history_records):
                 s["phase"] = "done"
@@ -428,6 +430,7 @@ class N(Party):
         self.open_msg = None             # §7.3: a Message whose MessageMore pieces are still to come
         self.t_commit = None             # the last commit (§2.7: a restart's window counts from it)
         self.resume_upto_skew = 0        # a test knob: a Resume that names another place than the store
+        self.ack_upto_skew = 0           # a test knob: a HistoryAck that names another place
         self.renamed = False             # the directory is in place
         self.resume_secret = None
         self.shown_sas = None
@@ -627,6 +630,7 @@ class N(Party):
                     if sum(len(x) for x in self.state_recs) % DEVLINK_STATE_PAD_STEP:
                         raise Abort(BAD_RECORD, "stream not a multiple of 64 KiB")
                     self.event(now, "state written to the temporary directory", f"{len(self.state_recs)} records")
+                    self.t_commit = now      # Q-M5a-35: before any history commit, a restart's window runs from here
                     self._link_time_marks(now)
                     out.append((self.link, SEALED, self.seal.seal(DIR_NE, u8(I_STORED) + h, self.trace)))
                     self.phase = "wait_confirm_stored"
@@ -651,7 +655,8 @@ class N(Party):
                     self.stored = self.received
                     self.since_ack = 0
                     self.t_commit = now
-                    out.append((self.link, SEALED, self.seal.seal(DIR_NE, u8(I_HISTORY_ACK) + u64(self.stored), self.trace)))
+                    out.append((self.link, SEALED, self.seal.seal(DIR_NE, u8(I_HISTORY_ACK) + u64(self.stored + self.ack_upto_skew),
+                                                                self.trace)))
             return out
         if self.phase in ("wait_confirm_stored", "wait_history") and t == I_HISTORY_END:
             self._confirm_stored(now, "HistoryEnd")

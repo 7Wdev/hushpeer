@@ -650,6 +650,23 @@ def s_resume_inside_a_message(kat):
                  [e, n], digest_plaintexts=True)
 
 
+def s_ack_inside_a_message(kat):
+    # Q-M5a-35 (orch, 2026-12-24): a HistoryAck whose upto is inside a message is BadRecord
+    recs = history_records_long(1, 60)
+    e, code = link_code_and_parties(720, history_records=recs)
+    n = N(721, code, T0)
+    net = Net("ack_inside_a_message", e, n)
+    handshake(net, e, n)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    n.ack_upto_skew = -1                                        # N names the place just before its own
+    net.run()
+    acks = [int.from_bytes(p[1:9], "big") for (_, d, _, _, _, p, _) in n.trace if d == D.DIR_NE and p[0] == D.I_HISTORY_ACK]
+    assert acks and recs[acks[0]][0] == 3, acks
+    assert any(w == "abort" and "BadRecord" in d for _, w, d in e.events), e.events[-3:]
+    kat.scenario(net, f"N's first HistoryAck names upto {acks[0]}, the place of a MessageMore: E aborts with BadRecord",
+                 [e, n], digest_plaintexts=True)
+
+
 def main():
     kat = Kat()
     s_history_two_drops(kat)
@@ -674,6 +691,7 @@ def main():
     s_history_large_messages(kat)
     s_history_restart_n_long_messages(kat)
     s_resume_inside_a_message(kat)
+    s_ack_inside_a_message(kat)
     s_linked_by_third_device_same_label(kat)
     s_cut_after_linked_by(kat)
     s_linked_by_names_n(kat)
