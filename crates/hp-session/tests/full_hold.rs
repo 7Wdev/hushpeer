@@ -4,7 +4,7 @@
 use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::testkit::Drbg;
 use hp_session::{Bringer, Device, Event, Known};
-use hp_wire::consts::{BUNDLE_MAX_LIFETIME, BUNDLE_MAX_LIFETIME_MAILBOX, FRAGMENT_OBJECTS_MAX, FRAGMENT_OBJECTS_PER_LINK, HELD_CHUNKS_PER_INDEX, HELD_ENVELOPES_MAX, PENDING_CONTENT_MAX};
+use hp_wire::consts::{BUNDLE_MAX_LIFETIME, BUNDLE_MAX_LIFETIME_MAILBOX, FRAGMENT_OBJECTS_ACCOUNTS, FRAGMENT_OBJECTS_MAX, FRAGMENT_OBJECTS_PER_LINK, HELD_CHUNKS_PER_INDEX, HELD_ENVELOPES_MAX, PENDING_CONTENT_MAX, UNPROVEN_HELD_MAX};
 use hp_wire::session::{ctype, ContentObject, Envelope};
 
 const B: [u8; 32] = [0xB; 32];
@@ -68,8 +68,8 @@ impl W {
             assert_eq!(self.hears(&[e], 1).0, ["held"], "{i}");
         }
     }
-    /// All places for pending objects taken by contacts' devices over bound links, whose objects
-    /// give way to nobody else's (M1b §6.4).
+    /// As many objects as there are places, brought by contacts' devices over bound links, whose
+    /// objects give way to nobody else's (M1b §6.4).
     fn fill_pending(&mut self, like: &Env) {
         for i in 0..FRAGMENT_OBJECTS_MAX {
             let mut e = *like;
@@ -86,16 +86,15 @@ fn all(n: usize, r: &'static str) -> Vec<&'static str> {
     vec![r; n]
 }
 
+/// Contacts used to be able to take all the places together, and a setup then found none for as long
+/// as they liked. Now a setup always finds one.
 #[test]
-fn a_setup_that_found_no_room_opens_when_it_comes_again() {
+fn a_setup_opens_with_every_contact_bringing_what_it_can() {
     let mut w = W::new(1);
     let setup = w.setup();
     w.fill_pending(&setup[0]);
-    let seen = w.b.seen_envelopes();
-    assert_eq!(w.hears(&setup, 2).0, all(setup.len(), "HoldFull"));
-    assert_eq!(w.b.seen_envelopes(), seen);
-    w.b.tick(LATER);
-    let (mut r, _) = w.hears(&setup, LATER);
+    assert_eq!(w.b.pending_objects().len(), FRAGMENT_OBJECTS_ACCOUNTS as usize);
+    let (mut r, _) = w.hears(&setup, 2);
     assert_eq!((r.pop(), r), (Some("ok"), all(setup.len() - 1, "held")));
     assert_eq!(w.b.sessions.len(), 1);
 }
@@ -349,4 +348,45 @@ fn a_block_ends_the_contacts_unfinished_contents() {
     w.b.block([0xA; 32]);
     assert_eq!(w.b.held_chunks(), (0, 0, 0));
     assert_eq!(w.hears(&chunks[..1], 3), (vec!["held"], 0));
+}
+
+/// M1a §6.9 with M1b §3.7, §6.3 to §6.5: what an unproven session has no room for is refused
+/// (`HoldFull`) and takes none of the places for held envelopes, which every session shares. Once its
+/// claim is proven, what was kept comes out, the rest opens when it comes again, and the session's
+/// number and its bringer's share count for the account it proved to be.
+#[test]
+fn an_unproven_session_that_is_full_takes_no_place_from_others() {
+    const C: [u8; 32] = [0xC; 32];
+    let mut w = W::new(9);
+    let setup = w.setup();
+    assert_eq!(w.hears(&setup, 1).0.last(), Some(&"ok"));
+    let (own_id, dev) = (w.a.account, w.a.device_id);
+    let number = w.b.highest_number(&own_id, &dev);
+    assert!(number > 0, "control");
+    w.b.set_unproven([(own_id, C)].into());
+    let texts: Vec<Env> = (0..UNPROVEN_HELD_MAX as usize + 5)
+        .flat_map(|i| {
+            let c = ContentObject { ctype: ctype::TEXT, sent_ms: 2, parents: vec![], payload: i.to_be_bytes().to_vec() };
+            emits(&w.a.send_content(&B, &c, 2, &mut w.ra).unwrap())
+        })
+        .filter(|e| matches!(Envelope::decode(e), Ok(Envelope::Ratchet(_))))
+        .collect();
+    let (fit, more) = texts.split_at(UNPROVEN_HELD_MAX as usize);
+    assert_eq!(w.hears(fit, 2), (all(fit.len(), "ok"), 0), "kept, and not shown");
+    assert_eq!(w.hears(more, 2), (all(more.len(), "HoldFull"), 0));
+    // every place for envelopes that no session here opens is still free for others
+    w.fill(&more[0], HELD_ENVELOPES_MAX);
+
+    // a piece of an object that its bound link brought
+    let mut piece = setup[0];
+    piece[3..7].copy_from_slice(&[7; 4]);
+    w.tag += 1;
+    w.b.deliver_on(w.tag, &piece, 2, &mut w.rb, Bringer::Account(own_id));
+    w.b.take_made_room();
+    w.b.prove(&own_id, &C);
+    assert!(w.b.take_made_room(), "the caller tries what found no room again");
+    assert_eq!((w.b.highest_number(&C, &dev), w.b.highest_number(&own_id, &dev)), (number, 0));
+    let shown = w.b.release_proven(3).iter().filter(|e| matches!(e, Event::Msg { .. })).count();
+    assert_eq!(shown, fit.len());
+    assert_eq!(w.hears(more, 3), (all(more.len(), "ok"), more.len()));
 }

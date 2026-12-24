@@ -7,9 +7,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use hp_crypto::labels::{SESSION_CONTENT, SESSION_CONTENT_ID, SESSION_OBJECT_ID};
 use hp_crypto::{aead_open, aead_seal, derive_key, hash, SecretBytes, XWingPublicKey, XWingSecretKey, XwhPublicKey, XwhSecretKey};
 use hp_wire::consts::{
-    BUNDLE_MAX_LIFETIME, BUNDLE_MAX_LIFETIME_MAILBOX, CONTENT_CHUNK_DATA_LEN, CONTENT_OBJECT_MAX_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, FRAGMENT_OBJECTS_PER_LINK,
+    BUNDLE_MAX_LIFETIME, BUNDLE_MAX_LIFETIME_MAILBOX, CONTENT_CHUNK_DATA_LEN, CONTENT_OBJECT_MAX_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_ACCOUNTS, FRAGMENT_OBJECTS_MAX, FRAGMENT_OBJECTS_PER_LINK, FRAGMENT_OBJECT_LIFE,
     HELD_CHUNKS_PER_INDEX, HELD_ENVELOPES_MAX, HINT_WINDOW, HISTORY_RESUME, PENDING_CONTENT_MAX, REQUEST_BODY_LEN,
     SESSIONS_HELD_MAX, SESSIONS_PER_PEER_DEVICE, SESSION_RETIRE_AFTER, SETUP_HOLD_MAX, SETUP_HOLD_PER_SENDER, SKIPPED_KEY_LIFETIME, SESSION_NUMBER_LIMIT,
+    UNPROVEN_HELD_BYTES, UNPROVEN_HELD_MAX, UNPROVEN_HELD_TOTAL, UNPROVEN_HELD_TOTAL_BYTES,
 };
 use hp_wire::session::{ctype, Content, ContentChunk, ContentObject, DeviceMessage, DmBody, Envelope, Fragment, SetupMode};
 use hp_wire::{ContactRequest, InviteKind, SecretKey32};
@@ -151,12 +152,17 @@ pub(crate) struct FragState {
     /// When its last new fragment came.
     pub(crate) arrived_ms: u64,
     pub(crate) last_tag: u64,
-    /// Whose share of the pending objects it takes (M1b §6.4). Not stored.
+    /// When its first fragment came.
+    pub(crate) first_ms: u64,
+    /// Whose share of the pending objects it takes (M1b §6.4): whoever's brought most of its
+    /// different fragments. Not stored, nor is `by`.
     pub(crate) from: Bringer,
+    /// How many of its different fragments each account or link brought.
+    pub(crate) by: BTreeMap<Bringer, u8>,
 }
 
 /// Who brought an envelope (M1b §6.4): the account of the bound link it came on, or else that link.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Bringer {
     Account([u8; 32]),
     Link(u64),
@@ -237,6 +243,20 @@ pub(crate) struct HeldSetup {
     pub(crate) via: Option<[u8; 32]>,
 }
 
+/// A content object of an unproven session (M1a §6.9), kept until the claim is proven. Stored as a
+/// sealed `held_content` row.
+pub(crate) struct HeldContent {
+    pub(crate) session: [u8; 16],
+    /// Its place in the order of arrival.
+    pub(crate) n: u64,
+    pub(crate) sender_device: [u8; 16],
+    pub(crate) direct: bool,
+    pub(crate) from_peer: bool,
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
+    pub(crate) arrived_ms: u64,
+    pub(crate) content: zeroize::Zeroizing<Vec<u8>>,
+}
+
 /// What `hold_setup` did with a setup.
 enum Hold {
     Held,
@@ -309,6 +329,13 @@ pub struct Device {
     /// but not the contact.
     pub(crate) numbers: BTreeMap<([u8; 32], [u8; 16]), Numbers>,
     pub(crate) hints: HashMap<[u8; 8], [u8; 16]>,
+    /// M1a §6.9: the accounts of unproven sessions, each with the account it claims to be. Such a
+    /// session stands under an account id of its own, so it has no part in anything of the claimed
+    /// account. From it only a manifest is taken, and a link binding (for that id); the rest is kept
+    /// in `held_content` until [`Device::prove`]. Set by the driver from the store
+    /// ([`Device::set_unproven`]); not serialised. A session missing here would still be apart.
+    pub(crate) unproven: BTreeMap<[u8; 32], [u8; 32]>,
+    pub(crate) held_content: Vec<HeldContent>,
     pub(crate) held: Vec<(u64, [u8; ENVELOPE_LEN], u64)>,
     pub(crate) fragments: BTreeMap<[u8; 8], FragState>,
     /// Held content chunks by `content_id` (§6.6).
@@ -366,6 +393,7 @@ pub(crate) struct Committed {
     pub(crate) pointers: BTreeMap<[u8; 16], u64>,
     pub(crate) seen_setup: BTreeSet<[u8; 16]>,
     pub(crate) held_setups: BTreeSet<[u8; 16]>,
+    pub(crate) held_content: BTreeSet<([u8; 16], u64)>,
 }
 
 /// A change to the row-stored part of the device (M1-review D9), taken by the driver with
@@ -392,6 +420,12 @@ pub(crate) fn envelope_hash(env: &[u8]) -> [u8; 16] {
     let mut h = [0u8; 16];
     h.copy_from_slice(&hash(env)[..16]);
     h
+}
+
+/// Whether content object `c` waits when it comes in an unproven session: all but a manifest and a
+/// link binding. One that does not decode is as good as none.
+fn kept_back(c: &[u8]) -> bool {
+    ContentObject::decode(c).is_ok_and(|o| !matches!(o.ctype, ctype::MANIFEST | ctype::LINK_BINDING))
 }
 
 /// The data of `c`, if it is the chunk its place says under content key `k_c` (§7.3).
@@ -502,6 +536,8 @@ impl Device {
             quiet_day_ms: None,
             numbers: BTreeMap::new(),
             hints: HashMap::new(),
+            unproven: BTreeMap::new(),
+            held_content: Vec::new(),
             held: Vec::new(),
             fragments: BTreeMap::new(),
             chunks: BTreeMap::new(),
@@ -586,12 +622,17 @@ impl Device {
             self.rows.push(RowChange::SeenGone { hash: h });
         }
         let held_life = BUNDLE_MAX_LIFETIME.as_millis() as u64;
-        let held = self.held.len();
+        // an envelope that no session opened in time leaves `seen_envelope` too: a copy of its bundle
+        // may still come once its session is there (§6.5)
+        let over: Vec<[u8; ENVELOPE_LEN]> = self.held.iter().filter(|(_, _, at)| !alive(*at, held_life)).map(|(_, e, _)| *e).collect();
         self.held.retain(|(_, _, at)| alive(*at, held_life));
-        self.made_room |= self.held.len() < held;
+        self.made_room |= !over.is_empty();
+        for e in over {
+            self.unsee_envelope(&e);
+        }
         // an object that never completed: its fragments leave `seen_envelope`, or a copy sent later,
         // byte for byte the same, would be a duplicate and never complete either
-        let old: Vec<[u8; 8]> = self.fragments.iter().filter(|(_, f)| !alive(f.arrived_ms, held_life)).map(|(k, _)| *k).collect();
+        let old: Vec<[u8; 8]> = self.fragments.iter().filter(|(_, f)| !alive(f.arrived_ms, held_life) || !alive(f.first_ms, FRAGMENT_OBJECT_LIFE.as_millis() as u64)).map(|(k, _)| *k).collect();
         for k in old {
             self.drop_pending(&k);
             self.made_room = true;
@@ -791,6 +832,13 @@ impl Device {
         }
         self.drop_contents(|p| &p.sender_account == account);
         self.forget_held_setups(account);
+        self.held_content.retain(|h| !gone.contains(&h.session));
+        // an unproven contact's conversation is only its own (the store deleted it with it)
+        if self.unproven.remove(account).is_some_and(|claimed| &claimed != account) {
+            self.graphs.remove(account);
+            self.changed.remove(account);
+            self.rows.retain(|r| !matches!(r, RowChange::Message { conv, .. } if conv == account));
+        }
         self.known.retain(|k| &k.account != account);
     }
 
@@ -842,6 +890,119 @@ impl Device {
         ev
     }
 
+    /// The accounts of unproven sessions, each with the account it claims to be (M1a §6.9), as the
+    /// store has them. Those no longer in it have to be proven ([`Self::prove`]) or forgotten
+    /// ([`Self::forget_account`]) by the driver in the same step.
+    pub fn set_unproven(&mut self, unproven: BTreeMap<[u8; 32], [u8; 32]>) {
+        self.unproven = unproven;
+    }
+
+    /// The accounts of unproven sessions, each with the account it claims to be.
+    pub fn unproven(&self) -> &BTreeMap<[u8; 32], [u8; 32]> {
+        &self.unproven
+    }
+
+    /// Whether the unproven session under `contact` may keep `len` bytes more.
+    fn held_room(&self, contact: &[u8; 32], len: usize) -> bool {
+        let Some(sid) = self.sessions.iter().find(|s| &s.peer_account == contact).map(|s| s.id) else { return false };
+        let sum = |of: &dyn Fn(&HeldContent) -> bool| self.held_content.iter().filter(|h| of(h)).fold((0, 0), |(n, b), h| (n + 1, b + h.content.len()));
+        let ((n, b), (tn, tb)) = (sum(&|h| h.session == sid), sum(&|_| true));
+        n < UNPROVEN_HELD_MAX as usize && tn < UNPROVEN_HELD_TOTAL as usize && b + len <= UNPROVEN_HELD_BYTES as usize && tb + len <= UNPROVEN_HELD_TOTAL_BYTES as usize
+    }
+
+    /// Whether device message `dm` of unproven session `sid` can be taken now: content to be kept
+    /// needs room; pointers waiting for their chunks are as many as contents at most.
+    fn kept_room(&self, sid: &[u8; 16], dm: &[u8]) -> bool {
+        let Some(acc) = self.sessions.iter().find(|s| &s.id == sid).map(|s| s.peer_account) else { return true };
+        match DeviceMessage::decode(dm).map(|m| m.body) {
+            Ok(DmBody::Inline(c)) => !kept_back(&c) || self.held_room(&acc, c.len()),
+            Ok(DmBody::Setup { content: Some(c), .. }) => !kept_back(&c) || self.held_room(&acc, c.len()),
+            Ok(DmBody::Pointer { .. }) => self.pointers.values().filter(|p| p.conv == acc).count() < UNPROVEN_HELD_MAX as usize,
+            _ => true,
+        }
+    }
+
+    fn keep_back(&mut self, contact: &[u8; 32], sender_device: [u8; 16], direct: bool, from_peer: bool, content: zeroize::Zeroizing<Vec<u8>>, now_ms: u64) {
+        let Some(sid) = self.sessions.iter().find(|s| &s.peer_account == contact).map(|s| s.id) else { return };
+        let n = self.held_content.iter().filter(|h| h.session == sid).map(|h| h.n + 1).max().unwrap_or(0);
+        self.held_content.push(HeldContent { session: sid, n, sender_device, direct, from_peer, arrived_ms: now_ms, content });
+    }
+
+    /// A manifest proved that the session under `from` is with a device of account `to` (M1a §6.9):
+    /// it stands under `to` from now on, as one more session with that device, and the link
+    /// bindings of its conversation under the ids they have there. What it had brought before is
+    /// given out by [`Self::release_proven`].
+    pub fn prove(&mut self, from: &[u8; 32], to: &[u8; 32]) {
+        self.unproven.remove(from);
+        if from == to {
+            return;
+        }
+        let ids: Vec<[u8; 16]> = self.sessions.iter().filter(|s| &s.peer_account == from).map(|s| s.id).collect();
+        for id in ids {
+            let Some(i) = self.sessions.iter().position(|s| s.id == id) else { continue };
+            let mut s = self.sessions.remove(i);
+            s.peer_account = *to;
+            // the rules for sessions with one device (M1b §3.7) count it from here on
+            self.add_session(s);
+        }
+        for p in self.pointers.values_mut().filter(|p| &p.conv == from) {
+            (p.conv, p.sender_account) = (*to, *to);
+        }
+        // `add_session` has counted the session's number for the device of `to` (M1b §3.7), and
+        // what its bound link brought is that account's share now (§6.4)
+        self.numbers.retain(|(a, _), _| a != from);
+        for f in self.fragments.values_mut() {
+            if f.from == Bringer::Account(*from) {
+                f.from = Bringer::Account(*to);
+            }
+            if let Some(n) = f.by.remove(&Bringer::Account(*from)) {
+                let of = f.by.entry(Bringer::Account(*to)).or_default();
+                *of = of.saturating_add(n);
+            }
+        }
+        // what found no room in the unproven session has a place now
+        self.made_room = true;
+        self.rows.retain(|r| !matches!(r, RowChange::Message { conv, .. } if conv == from));
+        self.changed.remove(from);
+        for (_, mut node) in self.graphs.remove(from).map(|g| g.nodes).unwrap_or_default() {
+            if &node.sender_account == from {
+                node.sender_account = *to;
+            }
+            let id = message_id(&node.sender_account, &node.sender_device, &node.content);
+            if self.graphs.entry(*to).or_default().add(id, node.clone()) {
+                self.rows.push(RowChange::Message { conv: *to, id, node });
+                self.changed.insert(*to);
+            }
+        }
+    }
+
+    /// Gives out what sessions brought before their claim was proven, in the order it came, once
+    /// they stand under their accounts; and drops what is left of sessions that are gone. After
+    /// [`Self::prove`], and after a start, which may have come in between. Returns the events, as
+    /// `deliver` does.
+    pub fn release_proven(&mut self, now_ms: u64) -> Vec<Event> {
+        let mut ev = Vec::new();
+        for h in core::mem::take(&mut self.held_content) {
+            let Some(acc) = self.sessions.iter().find(|s| s.id == h.session).map(|s| s.peer_account) else { continue };
+            if self.unproven.contains_key(&acc) {
+                self.held_content.push(h);
+            } else if !self.blocked.contains(&acc) {
+                self.deliver_content(acc, acc, h.sender_device, h.content, h.direct, h.from_peer, false, now_ms, &mut ev);
+            }
+        }
+        // an object that found no room waits as its chunks, with its pointer
+        let whole: Vec<[u8; 16]> = self.pointers.iter().filter(|(cid, p)| !self.unproven.contains_key(&p.conv) && self.chunks.get(*cid).is_some_and(|c| c.parts.len() >= usize::from(p.count))).map(|(cid, _)| *cid).collect();
+        for cid in whole {
+            self.try_content(cid, now_ms, &mut ev);
+        }
+        ev
+    }
+
+    /// Contents kept of unproven sessions (tests, statistics).
+    pub fn held_contents(&self) -> usize {
+        self.held_content.len()
+    }
+
     /// Number of setups held until their account's manifest lists the claimed device (M5a §2.5).
     pub fn held_setups(&self) -> usize {
         self.held_setups.len()
@@ -882,9 +1043,10 @@ impl Device {
     }
 
     /// A setup claiming an unlisted device of `account` may be held: the account is known (a
-    /// contact's or the own manifest, or a joiner's inviter) and not blocked.
+    /// contact's or the own manifest, a joiner's inviter, or what an unproven session claims to be)
+    /// and not blocked.
     fn holds_for(&self, account: &[u8; 32]) -> bool {
-        !self.blocked.contains(account) && self.known.iter().any(|k| &k.account == account)
+        !self.blocked.contains(account) && (self.known.iter().any(|k| &k.account == account) || self.unproven.values().any(|a| a == account))
     }
 
     /// Holds a setup (M5a §2.5; caps by orch, issue #1, 7808489675, 7808579486, 7808670964). A
@@ -1705,7 +1867,7 @@ impl Device {
                 parts.push(HeldChunk { hash, chunk: c });
                 p.fresh_ms = now_ms;
                 let account = p.sender_account;
-                self.try_content(cid, ev);
+                self.try_content(cid, now_ms, ev);
                 self.bound_contents(&account, &cid);
             }
             return;
@@ -1739,10 +1901,10 @@ impl Device {
         }
         self.unsee_chunks(gone);
         self.chunks.retain(|_, h| !h.parts.is_empty());
-        let account = p.sender_account;
+        let (account, now_ms) = (p.sender_account, p.fresh_ms);
         self.pointers.insert(cid, p);
         self.made_room = true;
-        self.try_content(cid, ev);
+        self.try_content(cid, now_ms, ev);
         self.bound_contents(&account, &cid);
     }
 
@@ -1814,6 +1976,7 @@ impl Device {
                     Err(SessionError::Undecryptable) | Err(SessionError::SkipLimit) | Err(SessionError::Braid(_)) | Err(SessionError::NonContributory) | Err(SessionError::Malformed) => {
                         ev.push(Event::Recv { tag, result: "undecryptable" })
                     }
+                    Err(SessionError::NoRoom) => ev.push(Event::Recv { tag, result: "HoldFull" }),
                     Err(_) if !hold => ev.push(Event::Recv { tag, result: "undecryptable" }),
                     Err(_) => {
                         // no session opened it: hold (§6.5)
@@ -1837,7 +2000,9 @@ impl Device {
             return;
         }
         let share_full = self.share_full(from);
-        let st = self.fragments.entry(f.object_id).or_insert(FragState { obj: f.obj, count: f.count, total_len: f.total_len, parts: BTreeMap::new(), arrived_ms: now_ms, last_tag: tag, from });
+        let accounts_full = self.accounts_pending() >= FRAGMENT_OBJECTS_ACCOUNTS as usize;
+        let new = FragState { obj: f.obj, count: f.count, total_len: f.total_len, parts: BTreeMap::new(), arrived_ms: now_ms, last_tag: tag, first_ms: now_ms, from, by: BTreeMap::new() };
+        let st = self.fragments.entry(f.object_id).or_insert(new);
         if st.obj != f.obj || st.count != f.count || st.total_len != f.total_len {
             ev.push(Event::Recv { tag, result: "Malformed" });
             return;
@@ -1850,10 +2015,16 @@ impl Device {
         }
         if st.parts.insert(f.index, f.data).is_none() {
             st.arrived_ms = now_ms;
-            // whoever brings the next piece takes it over, but no link from an account: what a
-            // contact's device brought keeps its place whoever else brings pieces of it
-            if from != st.from && !share_full && (from.bound() || !st.from.bound()) {
-                st.from = from;
+            // whoever has brought more of it than its owner takes it over, account or link: so
+            // nobody gets another device's setup into their own share, where they can push it out,
+            // without bringing most of it
+            if from != Bringer::Unknown {
+                let n = st.by.entry(from).or_default();
+                *n = n.saturating_add(1);
+                let (n, owner) = (*n, st.by.get(&st.from).copied().unwrap_or(0));
+                if from != st.from && n > owner && !share_full && (!from.bound() || st.from.bound() || !accounts_full) {
+                    st.from = from;
+                }
             }
         }
         st.last_tag = tag;
@@ -1915,22 +2086,45 @@ impl Device {
         self.fragments.iter().map(|(id, f)| (*id, f.parts.len())).collect()
     }
 
+    /// Whose share the pending object `id` takes (tests).
+    pub fn pending_owner(&self, id: &[u8; 8]) -> Option<Bringer> {
+        self.fragments.get(id).map(|f| f.from)
+    }
+
     /// M1b §6.4: whether `from` has as many pending objects as one account or link may.
     fn share_full(&self, from: Bringer) -> bool {
         from != Bringer::Unknown && self.fragments.values().filter(|f| f.from == from).count() >= FRAGMENT_OBJECTS_PER_LINK as usize
     }
 
+    /// The pending objects that accounts own.
+    fn accounts_pending(&self) -> usize {
+        self.fragments.values().filter(|f| f.from.bound()).count()
+    }
+
     /// M1b §6.4: makes room for one more pending object that `from` brings; `false` if there is none.
-    /// With the share of `from` full, one of its own goes. With all places taken, one that no bound
-    /// link brought. Which one is drawn, and one with twice the fragments is half as likely, up to
+    /// With the share of `from` full, one of its own goes. With the places of all accounts taken, one
+    /// of the account that owns the most, or of `from` if none owns more. With all places taken, one
+    /// that no account owns. Which one is drawn, and one with twice the fragments is half as likely, up to
     /// 16 of them. Any fixed order can be used: whoever keeps 15 objects that rank above a setup
     /// under way pushes it out with one bundle at a time.
     fn room_for_pending(&mut self, from: Bringer, rng: &mut dyn CryptoRng) -> bool {
         let own = self.share_full(from);
-        if !own && self.fragments.len() < FRAGMENT_OBJECTS_MAX as usize {
+        let accounts_full = from.bound() && self.accounts_pending() >= FRAGMENT_OBJECTS_ACCOUNTS as usize;
+        if !own && !accounts_full && self.fragments.len() < FRAGMENT_OBJECTS_MAX as usize {
             return true;
         }
-        let may_go = |f: &FragState| if own { f.from == from } else { !f.from.bound() };
+        let mut owned: BTreeMap<Bringer, usize> = BTreeMap::new();
+        for f in self.fragments.values().filter(|f| f.from.bound()) {
+            *owned.entry(f.from).or_default() += 1;
+        }
+        let of = |b: &Bringer| owned.get(b).copied().unwrap_or(0);
+        let most = owned.values().copied().max().unwrap_or(0);
+        let may_go = |f: &FragState| match (own, accounts_full) {
+            (true, _) => f.from == from,
+            (_, true) if of(&from) == most => f.from == from,
+            (_, true) => f.from.bound() && of(&f.from) == most,
+            _ => !f.from.bound(),
+        };
         // 720 720 is a multiple of 1 to 16
         let weights: Vec<([u8; 8], u64)> = self.fragments.iter().filter(|(_, f)| may_go(f)).map(|(id, f)| (*id, 720_720 / (f.parts.len() as u64).clamp(1, 16))).collect();
         let sum: u64 = weights.iter().map(|(_, w)| w).sum();
@@ -2024,7 +2218,7 @@ impl Device {
             let mut tmp = Vec::new();
             match self.on_ratchet(&env, tag, now_ms, rng, &mut tmp) {
                 Ok(()) => recv_then_msgs(ev, tmp, Event::Recv { tag, result: "ok" }),
-                Err(SessionError::UnknownInitiator) => self.held.push((tag, env, at)),
+                Err(SessionError::UnknownInitiator | SessionError::NoRoom) => self.held.push((tag, env, at)),
                 Err(_) => {}
             }
         }
@@ -2048,9 +2242,16 @@ impl Device {
             let mut rec = Vec::new();
             let (s, dm, ack) = self.sessions[i].decrypt_acked(&r, kind, &h, &hk, now_ms, rng, &mut Rec(&mut rec))?;
             let _ = kind == HkKind::Current;
+            let (acc, dev, sid) = (s.peer_account, s.peer_device, s.id);
+            // an unproven session's content that finds no room to be kept is not taken: the
+            // session stays as it was and nothing acknowledges it. It doesn't take one of the held
+            // envelopes' places either, which all sessions share: the caller keeps its bundle, and
+            // it comes again once the claim is settled (M1b §6.3)
+            if self.unproven.contains_key(&acc) && !self.kept_room(&sid, &dm) {
+                return Err(SessionError::NoRoom);
+            }
             ev.extend(rec);
             ev.push(Event::Ack { tag: Some(tag), ack });
-            let (acc, dev, sid) = (s.peer_account, s.peer_device, s.id);
             self.sessions[i] = s;
             self.heard_in(&sid);
             self.one_leaves(&acc, &dev);
@@ -2079,6 +2280,10 @@ impl Device {
         // §7.4 with Q-R10.2: content from an own device needs `self_sync = 1` (Inline, Pointer,
         // and a Setup's content); content from a peer needs `self_sync = 0`. A Setup without
         // content and an Ack need neither.
+        // Neither an Ack nor anything ephemeral is taken from an unproven session (M1a §6.9).
+        if self.unproven.contains_key(acc) && matches!(m.body, DmBody::Ack | DmBody::Ephemeral(_)) {
+            return;
+        }
         if matches!(m.body, DmBody::Ack) {
             ev.push(Event::PeerAck { account: *acc, device: *dev });
             return;
@@ -2123,8 +2328,8 @@ impl Device {
         let from_peer = m.orig_device.is_none();
         let forwarded = m.forward;
         match m.body {
-            DmBody::Inline(c) => self.deliver_content(conv, sender_account, sender_device, c, from_peer, from_peer, forwarded, ev),
-            DmBody::Setup { content: Some(c), .. } => self.deliver_content(conv, sender_account, sender_device, zeroize::Zeroizing::new(c), from_peer, from_peer, false, ev),
+            DmBody::Inline(c) => self.deliver_content(conv, sender_account, sender_device, c, from_peer, from_peer, forwarded, now_ms, ev),
+            DmBody::Setup { content: Some(c), .. } => self.deliver_content(conv, sender_account, sender_device, zeroize::Zeroizing::new(c), from_peer, from_peer, false, now_ms, ev),
             DmBody::Pointer { ck, content_hash, content_len, count } => {
                 let k = SecretBytes::from_array(*ck.expose_secret());
                 let cid = *derive_key::<16>(&SESSION_CONTENT_ID, k.expose_secret()).expose_secret();
@@ -2134,7 +2339,7 @@ impl Device {
         }
     }
 
-    fn try_content(&mut self, cid: [u8; 16], ev: &mut Vec<Event>) {
+    fn try_content(&mut self, cid: [u8; 16], now_ms: u64, ev: &mut Vec<Event>) {
         let Some(p) = self.pointers.get(&cid) else { return };
         let Some(parts) = self.chunks.get(&cid).map(|h| &h.parts) else { return };
         if parts.len() < usize::from(p.count) {
@@ -2148,6 +2353,10 @@ impl Device {
             obj.extend_from_slice(&d);
         }
         obj.truncate(p.content_len as usize);
+        // an unproven session's object waits as its chunks while there is no room to keep it
+        if self.unproven.contains_key(&p.conv) && hash(&obj) == p.content_hash && kept_back(&obj) && !self.held_room(&p.conv, obj.len()) {
+            return;
+        }
         let Some(p) = self.pointers.remove(&cid) else { return };
         self.chunks.remove(&cid);
         self.made_room = true;
@@ -2156,11 +2365,17 @@ impl Device {
         }
         // pointer content is never `direct` (a link binding is small and always inline), but it
         // is `from_peer` when the pointer was (step 6a, A1)
-        self.deliver_content(p.conv, p.sender_account, p.sender_device, obj, false, p.from_peer, p.forwarded, ev);
+        self.deliver_content(p.conv, p.sender_account, p.sender_device, obj, false, p.from_peer, p.forwarded, now_ms, ev);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn deliver_content(&mut self, conv: [u8; 32], sender_account: [u8; 32], sender_device: [u8; 16], c: zeroize::Zeroizing<Vec<u8>>, direct: bool, from_peer: bool, forwarded: bool, ev: &mut Vec<Event>) {
+    fn deliver_content(&mut self, conv: [u8; 32], sender_account: [u8; 32], sender_device: [u8; 16], c: zeroize::Zeroizing<Vec<u8>>, direct: bool, from_peer: bool, forwarded: bool, now_ms: u64, ev: &mut Vec<Event>) {
+        // M1a §6.9: until its claim is proven, nothing of a session is taken but the manifest that
+        // may prove it (and its link bindings, for the id it stands under). An address key set is
+        // not signed: taken now, an impostor's would lead the contact's messages to itself
+        if self.unproven.contains_key(&conv) && kept_back(&c) {
+            return self.keep_back(&conv, sender_device, direct, from_peer, c, now_ms);
+        }
         let Ok(mut obj) = ContentObject::decode(&c) else { return };
         // ephemeral types never enter the graph (M3 §6.2)
         if obj.ctype == ctype::TYPING {
@@ -2222,7 +2437,8 @@ impl Device {
             return;
         }
         let c = c.to_vec();
-        let id = message_id(&sender_account, &sender_device, &c);
+        // an unproven sender's own name for it: the id may go out as a parent
+        let id = message_id(self.unproven.get(&sender_account).unwrap_or(&sender_account), &sender_device, &c);
         let g = self.graphs.entry(conv).or_default();
         let node = Node { sent_ms: obj.sent_ms, parents: obj.parents.clone(), sender_account, sender_device, content: c.clone() };
         if g.add(id, node.clone()) {

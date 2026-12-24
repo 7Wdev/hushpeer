@@ -1281,7 +1281,7 @@ The parser checks `ver`, the kind (1 to 20; to 22 from step 6b), `1 ≤ counter 
 | `0x01` | `ReintroHello` | R → C | `nonce_R (16) ‖ probe (16)` | 33 B |
 | `0x02` | `ReintroProof` | C → R | `nonce_C (16) ‖ mac_C (32)` | 49 B |
 | `0x03` | `ReintroOffer` | R → C | `mac_R (32) ‖ ObjectRef (65)` | 98 B |
-| `0x04` | `ReintroAnswer` | C → R | `mac_A (32) ‖ setup_len (4) ‖ setup`; `setup_len = 0` means "already have a session"; otherwise exactly `SETUP_CONTACT_LEN` (7 184 B), one contact-mode M1b setup, parsed in full | 37 B or 7 221 B |
+| `0x04` | `ReintroAnswer` | C → R | `mac_A (32) ‖ setup_len (4) ‖ setup`; `setup_len = 0` means "already have a session"; otherwise exactly `SETUP_CONTACT_LEN` (7 176 B since the cover, M1b §6.4; 7 184 B before), one contact-mode M1b setup, parsed in full | 37 B or 7 213 B |
 
 The type travels only in the part header, as on the device-link channel (`hp-wire::reintro`). `REINTRO_MSG_MAX` = 7 221 B; a body over it is refused before parsing. *Provisional, for orch:* the setup is fixed to the contact mode, the only one made from a prekey record, so its size is one of two values.
 
@@ -1366,6 +1366,10 @@ None of the HLD §17 constants changes. New ones: the owner decided those marked
 ```sql
 ALTER TABLE device_self ADD COLUMN label TEXT;
 ALTER TABLE contact ADD COLUMN reintro_secret_sealed BLOB;   -- §6.3; NULL for contacts made before migration 8
+ALTER TABLE contact ADD COLUMN claimed_account_id BLOB CHECK (claimed_account_id IS NULL OR length(claimed_account_id) = 32);   -- M1a §6.9 (in place, 2026-12-24): the account an unproven contact claims to be
+CREATE TABLE held_content (          -- M1a §6.9 (in place): what an unproven session brought, until its claim is proven
+  session_id BLOB NOT NULL REFERENCES session(session_id) ON DELETE CASCADE, n INTEGER NOT NULL,   -- n: the order of arrival
+  content_sealed BLOB NOT NULL, arrived_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (session_id, n));
 CREATE TABLE own_device (            -- labels and last sight of own devices (synced)
   device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),
   label TEXT, last_seen_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);
@@ -1515,6 +1519,8 @@ CREATE TABLE session_number (        -- M1b §3.7 rules 1 and 7: per peer device
 `session.quiet_days` and `session_day` (M1b §3.7 rule 2, added in place; orch, 7972740741): the days counted on a session since its peer device sent its newest message in another one, `NULL` while it did not, and the tick that last counted one. Not secret: both only say when a session was last used, as `last_recv_ms` does.
 
 `session_number` (M1b §3.7 rules 1 and 7, added in place; orch, 7980649143 and 7981283274): `highest` is the greatest number of any session this device had with that peer device, `renew` says that the next envelope there goes in a new session. A row is written in the commit that adds the session, and deleted with the contact (but not while a join under way keeps a session with that device), on a block, or when the device is revoked. It isn't deleted with a session. Not secret: a number is about the time a session was started. A store without the row counts from the numbers of the sessions it holds; those made before have 0.
+
+`fragment.first_ms` (M1b §6.4, added in place; orch, 8014992807): when the first fragment of the row's object came; the object ends `FRAGMENT_OBJECT_LIFE` after it. For rows from before it is their `arrived_ms`.
 
 `held_setup` (the L1 hold, added in place): the sealed value holds the claimed account and device, the setup's object id, fragment count and tag, its arrival, the account of the bound link it came on (if any) and the setup's bytes; the setup id is computed again from the bytes on load and must match the key. The row is written in the commit that takes the setup's last fragment and deleted in the commit that opens or drops it.
 

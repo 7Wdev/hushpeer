@@ -1,6 +1,6 @@
 //! Persistence of a device's session layer (M1b §11). M1 stores the whole engine as one sealed
 //! blob per device (deviation recorded in the M1 report; per-table rows come with `hp-node`).
-//! Format version `0x05` (`0x03` before chunks had their count, M1b §6.6). Since M1-review D9 the conversation graph and `seen_envelope` are rows
+//! Format version `0x06` (`0x05` before an object kept when its first fragment came, M1b §6.4; `0x03` before chunks had their count, §6.6). Since M1-review D9 the conversation graph and `seen_envelope` are rows
 //! (`message`, `message_parent`, `seen_envelope`), not part of the blob; `0x02` still held them.
 //! The blob holds the fields of [`Device`] in declaration order, sessions as
 //! [`crate::state`] blobs. The hint index is rebuilt on load.
@@ -16,7 +16,7 @@ use crate::device::{envelope_hash, Device, FragState, HeldChunk, HeldChunks, Pen
 use crate::error::SessionError;
 use crate::state;
 
-const VER: u8 = 0x05;
+const VER: u8 = 0x06;
 /// As M1 wrote it: chunks without their count, one for each index, and pointers without a time.
 const VER_M1: u8 = 0x03;
 
@@ -88,6 +88,7 @@ impl Device {
             v.push(f.count);
             v.extend_from_slice(&f.total_len.to_be_bytes());
             v.extend_from_slice(&f.arrived_ms.to_be_bytes());
+            v.extend_from_slice(&f.first_ms.to_be_bytes());
             v.extend_from_slice(&f.last_tag.to_be_bytes());
             v.push(f.parts.len() as u8);
             for (i, p) in &f.parts {
@@ -173,6 +174,7 @@ impl Device {
             let count = r.u8()?;
             let total_len = r.u16()?;
             let arrived_ms = r.u64()?;
+            let first_ms = if ver == VER_M1 { arrived_ms } else { r.u64()? };
             let last_tag = r.u64()?;
             let np = r.u8()?;
             let mut parts = BTreeMap::new();
@@ -180,7 +182,7 @@ impl Device {
                 let i = r.u8()?;
                 parts.insert(i, Box::new(*r.array::<FRAGMENT_DATA_LEN>()?));
             }
-            d.fragments.insert(id, FragState { obj, count, total_len, parts, arrived_ms, last_tag, from: Default::default() });
+            d.fragments.insert(id, FragState { obj, count, total_len, parts, arrived_ms, last_tag, first_ms, from: Default::default(), by: BTreeMap::new() });
         }
         let n = r.u32()?;
         for _ in 0..n {
@@ -235,12 +237,13 @@ const REST_VER: u8 = 0x04;
 #[cfg(feature = "store")]
 pub(crate) mod item {
     use super::*;
-    use crate::device::HeldSetup;
+    use crate::device::{HeldContent, HeldSetup};
 
     pub fn fragment(f: &FragState) -> Vec<u8> {
         let mut v = vec![f.obj, f.count];
         v.extend_from_slice(&f.total_len.to_be_bytes());
         v.extend_from_slice(&f.arrived_ms.to_be_bytes());
+        v.extend_from_slice(&f.first_ms.to_be_bytes());
         v.extend_from_slice(&f.last_tag.to_be_bytes());
         v.push(f.parts.len() as u8);
         for (i, p) in &f.parts {
@@ -295,6 +298,35 @@ pub(crate) mod item {
         }
         r.finish()?;
         Ok(p)
+    }
+
+    /// The format of a `held_content` row (M1a §6.9).
+    const HELD_CONTENT_VER: u8 = 0x01;
+
+    /// A content kept of an unproven session (sealed in its row, whose key names the session and
+    /// the place): `u8(1) ‖ sender_device ‖ u8(flags) ‖ content`; flags: bit 0 `direct`, bit 1
+    /// `from_peer`.
+    pub fn held_content(h: &HeldContent) -> zeroize::Zeroizing<Vec<u8>> {
+        let mut v = zeroize::Zeroizing::new(Vec::with_capacity(18 + h.content.len()));
+        v.push(HELD_CONTENT_VER);
+        v.extend_from_slice(&h.sender_device);
+        v.push(u8::from(h.direct) | u8::from(h.from_peer) << 1);
+        v.extend_from_slice(&h.content);
+        v
+    }
+
+    pub fn held_content_from(session: [u8; 16], n: u64, arrived_ms: u64, bytes: &[u8]) -> Result<HeldContent, SessionError> {
+        let mut r = Reader::new(bytes);
+        if r.u8()? != HELD_CONTENT_VER {
+            return Err(SessionError::Malformed);
+        }
+        let sender_device = *r.array::<16>()?;
+        let flags = r.u8()?;
+        if flags > 3 {
+            return Err(SessionError::Malformed);
+        }
+        let content = zeroize::Zeroizing::new(bytes.get(18..).unwrap_or_default().to_vec());
+        Ok(HeldContent { session, n, sender_device, direct: flags & 1 != 0, from_peer: flags & 2 != 0, arrived_ms, content })
     }
 
     /// The format of a `held_setup` row (M5a §2.5, §7.7).
@@ -409,8 +441,8 @@ impl Device {
 
 #[cfg(all(test, feature = "store"))]
 mod tests {
-    use super::item::{held_setup, held_setup_from, pointer, pointer_from};
-    use crate::device::{HeldSetup, PendingPointer};
+    use super::item::{held_content, held_content_from, held_setup, held_setup_from, pointer, pointer_from};
+    use crate::device::{HeldContent, HeldSetup, PendingPointer};
     use hp_crypto::SecretBytes;
 
     fn p(from_peer: bool) -> PendingPointer {
@@ -437,6 +469,24 @@ mod tests {
         assert!(pointer_from(&bad).is_err());
         bad.push(1);
         assert!(pointer_from(&bad).is_err(), "trailing bytes");
+    }
+
+    /// M1a §6.9: a kept content's row reads back as written; an unknown format, unknown flags and a
+    /// short row are refused.
+    #[test]
+    fn a_held_content_row_round_trips() {
+        for (direct, from_peer) in [(false, false), (true, false), (false, true), (true, true)] {
+            let h = HeldContent { session: [1; 16], n: 7, sender_device: [2; 16], direct, from_peer, arrived_ms: 9, content: zeroize::Zeroizing::new(vec![5; 40]) };
+            let enc = held_content(&h);
+            let b = held_content_from([1; 16], 7, 9, &enc).unwrap();
+            assert_eq!((b.sender_device, b.direct, b.from_peer, &b.content[..]), ([2; 16], direct, from_peer, &[5u8; 40][..]));
+            for (at, v) in [(0, 2), (17, 4)] {
+                let mut bad = enc.to_vec();
+                bad[at] = v;
+                assert!(held_content_from([1; 16], 7, 9, &bad).is_err());
+            }
+            assert!(held_content_from([1; 16], 7, 9, &enc[..17]).is_err());
+        }
     }
 
     /// M5a §2.5: a held setup's row reads back as written, its id the setup's own; an unknown

@@ -259,6 +259,15 @@ pub const PROTECTED_MODE_QUIET: Duration = secs(72 * HOUR);
 pub const KEY_ROTATION_BATCH: Duration = secs(HOUR);
 /// Grace period of the previous signed prekey (HLD §5.1; M1a spec §12).
 pub const SPK_GRACE: Duration = secs(7 * DAY);
+/// Accepted requests kept at once that claim to be from one account and aren't proven yet; one more
+/// drops the oldest (M1a spec §6.9; orch, issue #1, 8005696475). Implementation.
+pub const UNPROVEN_PER_ACCOUNT_MAX: u32 = 4;
+/// Contents kept of one unproven session until its claim is proven (M1a spec §6.9), and their
+/// bytes; then in all. What finds no room isn't taken: it comes again. Implementation.
+pub const UNPROVEN_HELD_MAX: u32 = 64;
+pub const UNPROVEN_HELD_BYTES: u32 = 256 * 1024;
+pub const UNPROVEN_HELD_TOTAL: u32 = 256;
+pub const UNPROVEN_HELD_TOTAL_BYTES: u32 = 1024 * 1024;
 /// Requests kept in the *Known* lane per reusable link; never evicted (M1a spec §7.3, Q6).
 pub const REQUEST_KNOWN_MAX: u32 = 1000;
 /// Bytes kept in the *Others* lane per reusable link (HLD §5.3 "about 25 MB"; M1a spec §7.3).
@@ -301,6 +310,12 @@ pub const FRAGMENT_OBJECTS_MAX: u32 = 64;
 /// Of those, at most from the devices of one account over bound links, and from each other link
 /// (M1b §6.4; orch, issue #1, 7995989137). Implementation.
 pub const FRAGMENT_OBJECTS_PER_LINK: u32 = 16;
+/// Of the pending fragment objects, those that accounts may own together: the rest always stays for
+/// links that are bound to nobody (M1b §6.4; orch, issue #1, 8014992807). Implementation.
+pub const FRAGMENT_OBJECTS_ACCOUNTS: u32 = 48;
+/// A pending fragment object ends this long after its first fragment, whatever comes later (M1b §6.4;
+/// orch, issue #1, 8014992807). Implementation.
+pub const FRAGMENT_OBJECT_LIFE: Duration = secs(6 * DAY);
 /// Data bytes per fragment (M1b §6.4).
 pub const FRAGMENT_DATA_LEN: usize = 393;
 /// Data bytes per content chunk (M1b §6.6).

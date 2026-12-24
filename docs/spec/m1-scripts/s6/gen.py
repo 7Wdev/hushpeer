@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates the two scripts of this directory (README.md). Run with `python3 -I gen.py`."""
+"""Generates the scripts of this directory (README.md). Run with `python3 -I gen.py`."""
 
 import os
 
@@ -57,21 +57,130 @@ def pending_draw():
         s.op(f"pieces B1 object {obj(3, n)} count 9 pieces {1 + 5 * n % 8}{via}")
         if n >= 31:
             s.op("pending B1", 0)
-    s.note("the contact takes over an object of link 1; a full share takes over nothing")
-    s.op(f"pieces B1 object {obj(2, 30)} count 4 pieces 1 via link 9")
-    s.op(f"pieces B1 object {obj(2, 30)} count 4 pieces 3 via account {C.hex()}")
-    s.op("pending B1", 0)
     s.note("the setup again, all of it, over another link; what B1 draws next comes after the bytes above")
     for i in range(FRAGMENTS):
         s.op(f"deliver {i} B1 via link 77")
     s.op("pending B1", 0)
     s.op(f"send B1 {A.hex()} text {b'hello'.hex()}")
     s.op(f"deliver {FRAGMENTS} A1")
-    s.note("72 h after its last new fragment an object goes")
-    s.op("tick B1", 72 * HOUR)
+    s.write()
+
+
+def acc(n):
+    return bytes([n]).hex() * 32
+
+
+def pending_owner():
+    s = Script("pending_owner", 66)
+
+    def flood(kind, n, via, k=20):
+        for i in range(n):
+            s.op(f"pieces B1 object {obj(kind, i)} count {k} pieces {1 + i % 3} via {via}")
+
+    x, y, z, u = (obj(50, n) for n in range(4))
+    s.note("link 1 brings 2 pieces, a contact 3 more: the contact has it now, and link 1's flood never hits it")
+    s.op(f"pieces B1 object {x} count 40 pieces 2 via link 1")
+    s.op(f"pieces B1 object {x} count 40 pieces 5 via account {C.hex()}")
+    flood(1, 24, "link 1")
     s.op("pending B1", 0)
-    s.op("tick B1", HOUR)
+    s.note("link 2 takes it over with 4 more; the contact's flood doesn't hit it")
+    s.op(f"pieces B1 object {x} count 40 pieces 9 via link 2")
+    flood(2, 24, f"account {C.hex()}")
     s.op("pending B1", 0)
+    s.note("link 3 has its whole share and brings most of what link 4 began: it stays link 4's")
+    s.op(f"pieces B1 object {y} count 40 pieces 1 via link 4")
+    flood(3, 16, "link 3")
+    s.op(f"pieces B1 object {y} count 40 pieces 6 via link 3")
+    for i in range(8):
+        s.op(f"pieces B1 object {obj(3, 100 + i)} count 20 pieces 1 via link 3")
+    s.op("pending B1", 0)
+    s.note("a tie changes nothing: link 5's flood doesn't hit it, link 4's may")
+    s.op(f"pieces B1 object {z} count 40 pieces 1 via link 4")
+    s.op(f"pieces B1 object {z} count 40 pieces 2 via link 5")
+    flood(5, 20, "link 5")
+    s.op("pending B1", 0)
+    s.note("nobody is known to have brought it: the first who brings a new piece has it")
+    s.op(f"pieces B1 object {u} count 40 pieces 3")
+    s.op(f"pieces B1 object {u} count 40 pieces 4 via link 4")
+    s.op("pending B1", 0)
+    for i in range(24):
+        s.op(f"pieces B1 object {obj(4, i)} count 20 pieces 1 via link 4")
+        if i > 11:
+            s.op("pending B1", 0)
+    s.note("what B1 draws next comes after the bytes above")
+    s.op("setup B1 A1")
+    s.write()
+
+
+def pending_accounts():
+    s = Script("pending_accounts", 67)
+    s.op("setup A1 B1")
+    s.note("three accounts have the 48 places of accounts; a fourth takes one of theirs each time")
+    for n in range(48):
+        s.op(f"pieces B1 object {obj(1, n)} count 30 pieces {1 + n % 4} via account {acc(0x10 + n % 3)}")
+    s.op("pending B1", 0)
+    for n in range(6):
+        s.op(f"pieces B1 object {obj(2, n)} count 30 pieces 1 via account {acc(0x20)}")
+        s.op("pending B1", 0)
+    s.note("no takeover makes a 49th: what link 9 began stays its own, and its own flood may hit it")
+    s.op(f"pieces B1 object {obj(3, 99)} count 30 pieces 1 via link 9")
+    s.op(f"pieces B1 object {obj(3, 99)} count 30 pieces 5 via account {acc(0x20)}")
+    for n in range(40):
+        s.op(f"pieces B1 object {obj(3, n)} count 30 pieces 1 via link 9")
+        if n >= 14:
+            s.op("pending B1", 0)
+    s.note("a stranger's setup opens while everything is taken")
+    for i in range(FRAGMENTS):
+        s.op(f"deliver {i} B1 via link 77")
+    s.op("pending B1", 0)
+    s.note("after 72 h all go; then 48 accounts have one each, and the fifth of them brings another: a draw with one candidate")
+    s.op("tick B1", 72 * HOUR + 1)
+    s.op("pending B1", 0)
+    for n in range(48):
+        s.op(f"pieces B1 object {obj(4, n)} count 30 pieces 1 via account {acc(0x30 + n)}")
+    s.op(f"pieces B1 object {obj(5, 0)} count 30 pieces 1 via account {acc(0x34)}")
+    s.op("pending B1", 0)
+    s.note("a 49th account: a draw among all 48")
+    s.op(f"pieces B1 object {obj(5, 1)} count 30 pieces 1 via account {acc(0x90)}")
+    s.op("pending B1", 0)
+    s.op(f"send B1 {A.hex()} text {b'hello'.hex()}")
+    s.op(f"deliver {FRAGMENTS} A1")
+    s.write()
+
+
+def pending_ends():
+    s = Script("pending_ends", 68)
+    s.op("setup A1 B1")
+    s.op(f"send A1 {B.hex()} text {b'early'.hex()}")
+    early = FRAGMENTS
+    s.note("an envelope before its setup: held, then a duplicate, and after 72 h unseen again")
+    s.op(f"deliver {early} B1")
+    s.op(f"deliver {early} B1", 0)
+    s.note("three objects: one gets nothing new, one a new piece after 50 h, one every 24 h")
+    s.op(f"pieces B1 object {obj(1, 0)} count 30 pieces 1 via link 1", 0)
+    s.op(f"pieces B1 object {obj(1, 1)} count 30 pieces 1 via link 1", 0)
+    s.op(f"pieces B1 object {obj(1, 2)} count 30 pieces 1 via link 1", 0)
+    s.op(f"pieces B1 object {obj(1, 2)} count 30 pieces 2 via link 1", 24 * HOUR)
+    s.op(f"pieces B1 object {obj(1, 2)} count 30 pieces 3 via link 1", 24 * HOUR)
+    s.op(f"pieces B1 object {obj(1, 1)} count 30 pieces 2 via link 1", 2 * HOUR)
+    s.op("tick B1", 22 * HOUR)
+    s.op("pending B1", 0)
+    s.op(f"deliver {early} B1", 0)
+    s.op("tick B1", 1)
+    s.op("pending B1", 0)
+    s.op(f"deliver {early} B1", 0)
+    s.note("the first one's piece comes again: it is unseen, so it begins anew")
+    s.op(f"pieces B1 object {obj(1, 0)} count 30 pieces 1 via link 1", 0)
+    for k in range(4, 7):
+        s.op(f"pieces B1 object {obj(1, 2)} count 30 pieces {k} via link 1", 24 * HOUR - (k == 4))
+    s.note("144 h after its first piece an object ends, whatever came since")
+    s.op("tick B1", 0)
+    s.op("pending B1", 0)
+    s.op("tick B1", 1)
+    s.op("pending B1", 0)
+    for i in range(FRAGMENTS):
+        s.op(f"deliver {i} B1")
+    s.op(f"deliver {early} B1")
     s.write()
 
 
@@ -134,4 +243,7 @@ def made_up_chunks():
 
 
 pending_draw()
+pending_owner()
+pending_accounts()
+pending_ends()
 made_up_chunks()
