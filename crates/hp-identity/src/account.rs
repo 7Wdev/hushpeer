@@ -320,6 +320,10 @@ fn accept_manifest_in(
                         }
                     }
                 }
+                // the pair keys of an own device that is gone, all of them if it is this one (M5a §4.6)
+                if own.as_deref() == Some(&m.account_id[..]) {
+                    crate::pair::drop_unlisted(tx, &m)?;
+                }
                 also(tx)?;
                 // prekey records that waited for a manifest listing their device (M1a §5.4)
                 check_waiting_prekeys(tx, sealer, &m, now_ms)
@@ -2768,6 +2772,8 @@ pub fn commit_revocation(store: &mut Store, account: &Account, device_id: &[u8; 
             "INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
             [version as i64],
         )?;
+        // its pair key goes, and with it every proof (§4.6)
+        crate::pair::drop_unlisted(tx, &Manifest::decode(&manifest)?)?;
         // the revoked device knows the released keys: their listening is shortened (§5.2)
         shorten_listening(tx, epoch)?;
         supersede_own_set(tx, &account.account_id, &old, &held, epoch)?;

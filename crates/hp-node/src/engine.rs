@@ -37,6 +37,7 @@ use crate::power::{contribution, router_level, Clock, PowerState};
 use crate::view::{self, Effect};
 
 mod linking;
+mod pairing;
 
 /// Node configuration.
 pub struct Config {
@@ -522,6 +523,20 @@ struct Live {
     /// link only. A link that goes down first takes its frames with it: they never become outbox
     /// rows, so no carrier or mailbox ever gets them.
     sync_frames: Vec<(u64, Vec<u8>)>,
+    /// M5a §4.6: the `PAIR_KEY`s own devices sent, for `Engine::pair_step`.
+    pair_in: Vec<([u8; 16], hp_session::ControlPayload)>,
+    /// The own other devices that something came from in this step.
+    pair_from: BTreeSet<[u8; 16]>,
+    /// What changes in `own_pair_key` with this step's commit. A failed commit drops it with the
+    /// message it goes with; the repeat brings both again.
+    pair_changes: Vec<hp_identity::pair::Change>,
+    /// `own_pair_key` changed: the ring is loaded again before the next step's commit.
+    pair_reload: bool,
+    /// A key's message was dropped with the old envelopes: those not confirmed go again now.
+    pair_again: bool,
+    /// Tests only: the frames that would have gone to the links, of an engine without links.
+    #[cfg(test)]
+    tap: Vec<(u64, Vec<u8>)>,
     /// M5a §5 (step 6d): the mailbox duty driver.
     duty: crate::duty::Driver,
     /// Contacts seen this iteration (a device answered, or a link bound to one): (account, met on
@@ -796,6 +811,7 @@ pub(crate) struct Engine {
     sim_slept: std::time::Duration,
     /// M5a step 6c: device linking (`engine/linking.rs`).
     linking: linking::Linking,
+    pairing: pairing::Pairing,
 }
 
 /// Stage trace for debugging (`HP_NODE_TRACE=1`): stages and counts only, never keys, tags,
@@ -901,7 +917,7 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 4], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default() }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 4], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default() }
     }
 
     /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt, 3 before
@@ -1068,6 +1084,8 @@ impl Engine {
         // with the own bundles that a stranger had, in the order they were written: a restart must
         // not tell an author from a relay (HLD §9)
         let (again, own_after) = own_bundles(&mut store).map_err(|e| format!("own bundles: {e:?}"))?;
+        // a stop right after a block may have left the bucket of an owner no longer served (M5a §5.6)
+        hp_identity::mailbox_store::drop_ownerless_buckets(&mut store).map_err(|e| format!("mailbox buckets: {e:?}"))?;
         let carried = store.relay().carried().map_err(|e| format!("relay: {e:?}"))?;
         let mailbox = store.relay().items(BucketKind::Mailbox).map_err(|e| format!("relay: {e:?}"))?;
         let restored = carried.len() + mailbox.len() + again.len();
@@ -1196,6 +1214,13 @@ impl Engine {
             offers_sent: Vec::new(),
             gaps_out: Vec::new(),
             sync_frames: Vec::new(),
+            pair_in: Vec::new(),
+            pair_from: BTreeSet::new(),
+            pair_changes: Vec::new(),
+            pair_reload: false,
+            pair_again: false,
+            #[cfg(test)]
+            tap: Vec::new(),
             duty,
             sightings: Vec::new(),
             flow_limit: Default::default(),
@@ -1661,6 +1686,9 @@ impl Engine {
     }
 
     fn link(&mut self, e: LinkEvent, now: u64) {
+        if self.pair_link_event(&e, now) {
+            return;
+        }
         if self.devlink_link_event(&e, now) {
             return;
         }
@@ -1686,6 +1714,7 @@ impl Engine {
                     live.link_bind.insert(id, BindValues::of(&link_secret, dialed));
                     live.link_node.insert(id, peer);
                 }
+                live.rebuild_unseen(now);
                 let outs = live.router.step(RIn::LinkUp { link: id, frame: FrameSize::M, link_secret, uplink: false, metered }, now, &mut *self.plat.rng);
                 live.handle_router(outs, now, &mut *self.plat.rng);
                 // M4 §6.1: an anchor gives its holds for a client on that client's link only; the
@@ -1787,6 +1816,7 @@ impl Engine {
 
     fn tick(&mut self, now: u64) {
         self.devlink_tick(now);
+        self.pair_tick(now);
         if self.live.is_none() {
             return;
         }
@@ -2492,6 +2522,7 @@ impl Engine {
 
     fn commit_and_release(&mut self) {
         let now = self.now();
+        self.pair_step(now);
         // M4 §15.15: a link bound to a device that a command, an op or the upkeep of this step
         // dropped is a stranger's from here on, before any frame of the step goes out
         if let Some(live) = self.live.as_mut() {
@@ -2585,6 +2616,8 @@ impl Engine {
             repos.push((c, order.into_iter().enumerate().skip(first).map(|(i, id)| (i as i64, id)).collect()));
         }
         let mut gone_rows: Vec<i64> = Vec::new();
+        let pair_changes = std::mem::take(&mut live.pair_changes);
+        let mut pair_gone = false;
         let r = sstore::commit_rows(&mut live.store, &mut live.dev, &out, now, &mut *self.plat.rng, |tx| {
             for (conv, ids, at) in &read_here {
                 view::read_messages(tx, conv, &own, ids, *at as i64)?;
@@ -2657,10 +2690,16 @@ impl Engine {
             crate::forward::queue(tx, &waits, now)?;
             crate::forward::mark_identity(tx, &id_sent, &id_missed)?;
             crate::forward::offered(tx, &offers_sent, now)?;
+            // and the pair keys their messages carry (M5a §4.6)
+            pair_gone = hp_identity::pair::commit(tx, &pair_changes)?;
             let _ = own;
             Ok(())
         });
         live.dirty = false;
+        live.pair_reload |= !pair_changes.is_empty();
+        if pair_gone && r.is_ok() {
+            live.store.note_key_deletion();
+        }
         live.repair.committed();
         // before anything can return: what the store now holds, whether or not the commit went
         live.take_bodies(&fx);
@@ -3094,41 +3133,49 @@ impl Engine {
 /// bundle came on.
 type BindingIn = ([u8; 32], [u8; 16], bool, [u8; 16], Option<u64>);
 
-/// M4 §15.15: the two binding values of an internet link, `derive_key(ROUTE_LINK_BINDING,
-/// link_secret ‖ kind)[..16]`, which only its two ends can compute. The kind is the sending end's
-/// role on the link: 0 for the end that dialed it, 1 for the end that accepted it. An end only
-/// ever sends its own value, to whatever contact, and only the other end's binds the link: a value
-/// that comes back to the end that sent it proves nothing about who sent it back.
-#[derive(Clone, Copy)]
+/// M4 §15.15: what binds an internet link, from its secret, which only its two ends have: for each
+/// end a key, `derive_key(ROUTE_LINK_BINDING, link_secret ‖ kind)`, the kind being that end's role
+/// (0 for the end that dialed, 1 for the end that accepted). A device's binding value is
+/// `keyed_hash(key, account_id ‖ device_id)[..16]` with its own end's key and its own ids, and only
+/// the other end's binds the link. So a value is worth something only from the device that made it:
+/// one that comes back to the end that sent it proves nothing, nor does one that a contact of both
+/// ends got from one and passes on to the other as its own.
 struct BindValues {
     dialed: bool,
-    own: [u8; 16],
-    other: [u8; 16],
+    own: SecretBytes<32>,
+    other: SecretBytes<32>,
 }
 
 impl BindValues {
     fn of(link_secret: &[u8; 32], dialed: bool) -> Self {
-        let v = |accepted: bool| -> [u8; 16] {
+        let key = |accepted: bool| {
             let mut m = zeroize::Zeroizing::new([0u8; 33]);
             m[..32].copy_from_slice(link_secret);
             m[32] = u8::from(accepted);
-            *hp_crypto::derive_key::<16>(&hp_crypto::labels::ROUTE_LINK_BINDING, &m[..]).expose_secret()
+            hp_crypto::derive_key::<32>(&hp_crypto::labels::ROUTE_LINK_BINDING, &m[..])
         };
-        Self { dialed, own: v(!dialed), other: v(dialed) }
+        Self { dialed, own: key(!dialed), other: key(dialed) }
     }
 
-    /// The payload of this end's `LINK_BINDING`: its kind and value.
-    fn payload(&self) -> Vec<u8> {
-        [&[u8::from(!self.dialed)][..], &self.own[..]].concat()
+    fn value(key: &SecretBytes<32>, (account, device): &DevKey) -> [u8; 16] {
+        let h = hp_crypto::keyed_hash(key, &[&account[..], &device[..]].concat());
+        let mut v = [0u8; 16];
+        v.copy_from_slice(&h[..16]);
+        v
+    }
+
+    /// The payload of this end's `LINK_BINDING`, sent by device `me`: its kind and value.
+    fn payload(&self, me: &DevKey) -> Vec<u8> {
+        [&[u8::from(!self.dialed)][..], &Self::value(&self.own, me)[..]].concat()
     }
 }
 
-/// M4 §15.15, §15.34: the link whose other end's binding value `value` is (`accepted`: its kind is
-/// 1), compared in constant time. Only this device and the link's other end can compute that value
-/// (it comes from the link secret), and this device never sends it, so a forged or unknown value,
-/// and one of this device's own that was sent back, matches none.
-fn binding_link(link_bind: &HashMap<u64, BindValues>, accepted: bool, value: &[u8; 16]) -> Option<u64> {
-    link_bind.iter().find(|(_, v)| v.dialed == accepted && bool::from(v.other.ct_eq(value))).map(|(l, _)| *l)
+/// M4 §15.15, §15.34: the link whose other end's binding value `value` is, if that end is device
+/// `from`, whose session brought it (`accepted`: its kind is 1), compared in constant time. Only the
+/// link's two ends can compute that value, so a forged or unknown value matches none; nor does one
+/// of this device's own that was sent back, nor another device's that `from` passes on.
+fn binding_link(link_bind: &HashMap<u64, BindValues>, accepted: bool, value: &[u8; 16], from: &DevKey) -> Option<u64> {
+    link_bind.iter().find(|(_, v)| v.dialed == accepted && bool::from(BindValues::value(&v.other, from).ct_eq(value))).map(|(l, _)| *l)
 }
 
 /// M4 §15.15: the tier-5 hint from the settings table: `account (32) ‖ device (16) ‖ until_ms
@@ -3411,6 +3458,7 @@ fn own_bundles(store: &mut Store) -> Result<(Vec<RestoredRow>, Vec<OwnUnseen>), 
                 let place = match k.place {
                     0 => OwnPlace::Held,
                     1 => OwnPlace::Aside,
+                    3 => OwnPlace::Shown,
                     _ => OwnPlace::Dropped,
                 };
                 let kept = Some(OwnKept { given_ms: k.given_ms, copies: k.copies, handed_on: k.handed_on, place });
@@ -3825,6 +3873,7 @@ impl Live {
                         OwnPlace::Held => 0,
                         OwnPlace::Aside => 1,
                         OwnPlace::Dropped => 2,
+                        OwnPlace::Shown => 3,
                     },
                 })),
                 PersistChange::Own { kept: None, .. } => None,
@@ -3876,17 +3925,65 @@ impl Live {
         address_of(&self.store, &self.account, &self.contacts, acc, dev, now)
     }
 
+    /// M5a §5.3 (orch, issue #1, 7994988137): before a link comes up, each own bundle that nobody can
+    /// have seen and whose day is over is taken back, and its row is built again as any new one: with
+    /// the tags, the expiry and the postage of today. A mailbox lists a bundle's first tag on the
+    /// bundle's first four days, so one written long before its author met anybody came to no
+    /// mailbox. One that a frame has shown stays as it is, also after a stop and when the link ended
+    /// at once (`Router::unseen_own`): the same envelope under two bundles would link their tags.
+    ///
+    /// Not one addressed by a stored tag, whose tags have no day. A row of a shorter lifetime keeps
+    /// its own end.
+    fn rebuild_unseen(&mut self, now: u64) {
+        let today = outbound::epoch_of(now);
+        let mut rows: Vec<([u8; 16], i64, i64)> = Vec::new();
+        for id in self.router.unseen_own() {
+            let r: Option<(i64, i64, i64)> = self
+                .store
+                .conn()
+                .query_row("SELECT out_id, expiry_ms, created_ms FROM outbox WHERE bundle_id = ?1 AND bundle IS NOT NULL AND tag0 IS NULL AND to_account IS NOT NULL", [&id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .ok();
+            let Some((row, expiry, created)) = r else { continue };
+            let created = created.max(0) as u64;
+            if outbound::epoch_of(created) >= today {
+                continue;
+            }
+            // 0: the usual lifetime from `created_ms`
+            rows.push((id, row, if row_expiry(expiry, created).1 { 0 } else { expiry }));
+        }
+        if rows.is_empty() {
+            return;
+        }
+        let r = self.store.transaction(|tx, _| {
+            for (_, row, expiry) in &rows {
+                tx.execute("UPDATE outbox SET bundle = NULL, bundle_id = NULL, created_ms = ?1, expiry_ms = ?2 WHERE out_id = ?3", params![now as i64, expiry, row])?;
+            }
+            Ok(())
+        });
+        // not written: they go as they are
+        if let Err(e) = r {
+            return trace(format_args!("bundles not built again: {e:?}"));
+        }
+        for (id, ..) in &rows {
+            self.router.take_back(id);
+        }
+        self.dirty = true;
+        trace(format_args!("{} bundles that nobody has seen are built again", rows.len()));
+    }
+
     /// M4 §15.15: sends `peer` this end's value of link `l` (once per contact and link; internet
     /// links only), in session `sid` if given (an inviter's, before the requester's manifest is
     /// known), else to the contact's devices. Always stamped: the receiver has no bound link to
     /// take it on until it has read one.
     fn send_link_binding(&mut self, peer: &[u8; 32], sid: Option<[u8; 16]>, l: u64, now: u64, rng: &mut dyn CryptoRng) {
-        let Some(values) = self.link_bind.get(&l).copied() else { return };
-        if self.hinted.contains(&(*peer, l)) {
+        let me = (self.account.account_id, self.account.device.device_id);
+        let Some(payload) = self.link_bind.get(&l).map(|v| v.payload(&me)) else { return };
+        // own devices prove a link by their pair key (M5a §4.6)
+        if self.hinted.contains(&(*peer, l)) || *peer == self.account.account_id {
             return;
         }
         let parents = self.dev.graphs.get(peer).map(|g| g.parents_for_new()).unwrap_or_default();
-        let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: now, parents, payload: values.payload() };
+        let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: now, parents, payload };
         let evs = match sid {
             Some(s) => self.dev.send_in_session(&s, &c, now, rng),
             None => self.dev.send_content(peer, &c, now, rng),
@@ -3930,9 +4027,9 @@ impl Live {
         }
         let mut changed = Vec::new();
         for (peer, dev, accepted, value, arrived) in ins {
-            let hit = binding_link(&self.link_bind, accepted, &value);
             let key = (peer, dev);
-            if !self.may_be_bound(&key) {
+            let hit = binding_link(&self.link_bind, accepted, &value, &key);
+            if peer == self.account.account_id || !self.may_be_bound(&key) {
                 continue;
             }
             if let Some(l) = hit
@@ -4103,7 +4200,10 @@ impl Live {
     /// postage. Both change together, also when a binding ends: a hand-over to a device that is no
     /// contact's any more proves nothing.
     fn router_bound(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        let own = self.account.account_id;
         let mut outs = self.router.step(RIn::SetLinkDevices(self.bound.iter().map(|(l, (a, d))| (*l, *a, *d)).collect()), now, rng);
+        // M5a §4.6: a link proven to be to an own device keeps the token bucket
+        outs.extend(self.router.step(RIn::SetBucketed(self.bound.iter().filter(|(_, k)| k.0 == own).map(|(l, _)| *l).collect()), now, rng));
         outs.extend(self.router.step(RIn::SetBoundLinks(self.bound.keys().copied().collect()), now, rng));
         self.handle_router(outs, now, rng);
     }
@@ -4387,6 +4487,12 @@ impl Live {
     fn session_events(&mut self, evs: Vec<SEv>, api_ev: &mpsc::UnboundedSender<Event>, now: u64) {
         let own = self.account.account_id;
         for e in evs {
+            // M5a §4.6: an own device that something came from (it acknowledges messages too)
+            if let SEv::PeerAck { account, device } | SEv::Control { account, device, .. } | SEv::Ephemeral { account, device, .. } = &e
+                && *account == own
+            {
+                self.pair_from.insert(*device);
+            }
             match e {
                 SEv::Msg { conv, id, content, direct, from_peer } => {
                     let Ok(obj) = ContentObject::decode(&content) else { continue };
@@ -4470,6 +4576,15 @@ impl Live {
                 SEv::Control { account, device, ctype: ct, sent_ms, payload } => {
                     // M5a §4.1, §4.4: a `SYNC` from an own other device goes to the repair (applied
                     // after the commit); from anyone else it is dropped
+                    // M5a §4.6: a pair key's message, from an own other device alone (the session
+                    // layer takes no other): before this step's commit
+                    if ct == ctype::PAIR_KEY {
+                        if account == own {
+                            self.pair_in.push((device, payload));
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
                     if ct == ctype::SYNC {
                         if let Some((d, p)) = own_sync(&own, &account, device, &payload) {
                             // M5a §5.2: the choice's chooser counts the own devices heard from
@@ -4690,6 +4805,10 @@ impl Live {
                 }),
                 OwnRef::Round => {
                     self.repair.round_again(&a.device, now);
+                    None
+                }
+                OwnRef::PairKey => {
+                    self.pair_again = true;
                     None
                 }
                 // these wait in `sync_pending`
@@ -5052,12 +5171,15 @@ impl Live {
     /// Only from `Engine::store_and_flush`.
     fn flush_frames(&mut self, links: Option<&ManagerHandle>, now: u64) {
         let Some(l) = links else {
+            #[cfg(test)]
+            self.tap.append(&mut self.frames);
             self.frames.clear();
             return;
         };
         let burst = f64::from(hp_wire::consts::TOKEN_BURST);
         let rate = f64::from(hp_wire::consts::TOKEN_RATE_M);
         let mut n = 0;
+        let own = self.account.account_id;
         for (link, pt) in std::mem::take(&mut self.frames) {
             let p = self.pace.entry(link).or_insert(Pace { tokens: burst, at_ms: now, queue: Default::default() });
             p.queue.push_back(pt);
@@ -5065,8 +5187,9 @@ impl Live {
         for (link, p) in self.pace.iter_mut() {
             p.tokens = (p.tokens + now.saturating_sub(p.at_ms) as f64 * rate / 1000.0).min(burst);
             p.at_ms = now;
-            // M4 §15.15: a bound link's receiver takes no tokens from it
-            let free = self.bound.contains_key(link);
+            // M4 §15.15: a bound link's receiver takes no tokens from it, but an own device's
+            // does (M5a §4.6)
+            let free = self.bound.get(link).is_some_and(|k| k.0 != own);
             while let Some(front) = p.queue.front() {
                 let bundles = match Frame::decode(FrameSize::M, front) {
                     Ok(Frame::Bundles(_, b)) if !free => 1.0 + f64::from(u8::from(b.is_some())),
@@ -6019,43 +6142,65 @@ mod order_tests {
 
 #[cfg(test)]
 mod binding_tests {
-    use super::{binding_link, BindValues};
+    use super::{binding_link, BindValues, DevKey};
     use std::collections::HashMap;
 
-    /// §15.34: only a binding value derived from a link's secret matches that link; a forged or
-    /// unknown value matches none, nor does a value presented under the other kind, nor this end's
-    /// own value, under either kind.
-    #[test]
-    fn a_forged_or_unknown_binding_matches_no_link() {
-        let mut lb: HashMap<u64, BindValues> = HashMap::new();
-        // link 7 was accepted here (its other end dialed: kind 0), link 8 dialed (kind 1)
-        lb.insert(7, BindValues { dialed: false, own: [2; 16], other: [1; 16] });
-        lb.insert(8, BindValues { dialed: true, own: [3; 16], other: [4; 16] });
-        assert_eq!(binding_link(&lb, false, &[1; 16]), Some(7), "the dialing end's value of link 7");
-        assert_eq!(binding_link(&lb, true, &[4; 16]), Some(8), "the accepting end's value of link 8");
-        assert_eq!(binding_link(&lb, false, &[9; 16]), None, "a forged value");
-        assert_eq!(binding_link(&lb, true, &[1; 16]), None, "a value presented under the other kind");
-        for own in [[2; 16], [3; 16]] {
-            assert_eq!(binding_link(&lb, false, &own), None, "this end's own value");
-            assert_eq!(binding_link(&lb, true, &own), None, "this end's own value");
-        }
-        assert_eq!(binding_link(&HashMap::new(), false, &[1; 16]), None, "no link at all");
+    const A: DevKey = ([1; 32], [1; 16]);
+    const B: DevKey = ([2; 32], [2; 16]);
+    /// A contact of both.
+    const M: DevKey = ([3; 32], [3; 16]);
+
+    fn sent(v: &BindValues, me: &DevKey) -> (bool, [u8; 16]) {
+        let p = v.payload(me);
+        (p[0] == 1, p[1..].try_into().unwrap())
     }
 
-    /// The two ends of a link derive the same pair of values with the roles swapped: what one
-    /// sends is what the other takes.
+    /// The two ends of a link derive the same pair of keys with the roles swapped: what one sends is
+    /// what the other takes, from that device alone.
     #[test]
     fn each_end_takes_what_the_other_sends() {
-        let (d, a) = (BindValues::of(&[5; 32], true), BindValues::of(&[5; 32], false));
-        assert_eq!((d.own, d.other), (a.other, a.own));
-        assert_ne!(d.own, d.other);
-        assert_eq!((d.payload()[0], a.payload()[0]), (0, 1));
-        for (sender, taker) in [(d, a), (a, d)] {
-            let p = sender.payload();
-            let v: [u8; 16] = p[1..].try_into().unwrap();
-            assert_eq!(binding_link(&HashMap::from([(1, taker)]), p[0] == 1, &v), Some(1));
-            assert_eq!(binding_link(&HashMap::from([(1, sender)]), p[0] == 1, &v), None);
+        for (a_dialed, kinds) in [(true, (false, true)), (false, (true, false))] {
+            let (a, b) = (BindValues::of(&[5; 32], a_dialed), BindValues::of(&[5; 32], !a_dialed));
+            let ((ka, va), (kb, vb)) = (sent(&a, &A), sent(&b, &B));
+            assert_eq!((ka, kb), kinds);
+            assert_ne!(va, vb);
+            let at_a = HashMap::from([(1, a), (2, BindValues::of(&[6; 32], a_dialed))]);
+            let at_b = HashMap::from([(1, b), (2, BindValues::of(&[7; 32], !a_dialed))]);
+            assert_eq!(binding_link(&at_b, ka, &va, &A), Some(1));
+            assert_eq!(binding_link(&at_a, kb, &vb, &B), Some(1));
+            // sent back to the end that made it, or under the other kind
+            assert_eq!(binding_link(&at_a, ka, &va, &B), None);
+            assert_eq!(binding_link(&at_a, kb, &va, &B), None);
+            assert_eq!(binding_link(&at_b, kb, &va, &A), None);
+            // M got A's value inside its own session with A, and passes it to B as its own; and
+            // another device of A's account does the same
+            for x in [M, (A.0, [9; 16]), (M.0, A.1)] {
+                assert_eq!(binding_link(&at_b, ka, &va, &x), None);
+            }
         }
+    }
+
+    /// The values as the spec's vector has them (§15.15), computed apart from this code.
+    #[test]
+    fn the_value_is_as_written() {
+        let secret: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let me: DevKey = ([0xA1; 32], [0xD1; 16]);
+        for (dialed, want) in [
+            (true, [0xC1, 0xA1, 0x4D, 0xCA, 0xC9, 0xC7, 0xA1, 0xBC, 0x00, 0x97, 0xE0, 0x46, 0x46, 0x94, 0xBE, 0xF9]),
+            (false, [0xC1, 0xE9, 0x41, 0xC8, 0xC2, 0xDB, 0x9E, 0x33, 0xDD, 0x72, 0xB3, 0x9B, 0xD7, 0x8B, 0xFD, 0xBC]),
+        ] {
+            assert_eq!(sent(&BindValues::of(&secret, dialed), &me), (!dialed, want));
+        }
+    }
+
+    /// §15.34: a forged or unknown value matches no link.
+    #[test]
+    fn a_forged_or_unknown_binding_matches_no_link() {
+        let at_b = HashMap::from([(1, BindValues::of(&[5; 32], false))]);
+        for v in [[0u8; 16], [9; 16]] {
+            assert!([true, false].iter().all(|k| binding_link(&at_b, *k, &v, &A).is_none()));
+        }
+        assert_eq!(binding_link(&HashMap::new(), false, &[1; 16], &A), None, "no link at all");
     }
 }
 
@@ -6084,12 +6229,24 @@ mod binding_step_tests {
     const NODE: [u8; 32] = [0x77; 32];
     const NOW: u64 = T0 + 60_000;
 
-    /// The value of `kind` for link `l`, as its ends compute it (`up` gives it the secret `[l; 32]`).
-    fn value(l: u64, kind: u8) -> Vec<u8> {
+    /// The value of `kind` for link `l` from device `who`, as the spec has it (`up` gives the link
+    /// the secret `[l; 32]`).
+    fn value_of(l: u64, kind: u8, who: &DevKey) -> Vec<u8> {
         let mut m = [l as u8; 33];
         m[32] = kind;
-        let v = *hp_crypto::derive_key::<16>(&hp_crypto::labels::ROUTE_LINK_BINDING, &m).expose_secret();
-        [&[kind][..], &v[..]].concat()
+        let k = hp_crypto::derive_key::<32>(&hp_crypto::labels::ROUTE_LINK_BINDING, &m);
+        let v = hp_crypto::keyed_hash(&k, &[&who.0[..], &who.1[..]].concat());
+        [&[kind][..], &v[..16]].concat()
+    }
+
+    /// B's.
+    fn value(l: u64, kind: u8) -> Vec<u8> {
+        value_of(l, kind, &(B, BD))
+    }
+
+    /// E's.
+    fn value_e(w: &World, l: u64, kind: u8) -> Vec<u8> {
+        value_of(l, kind, &(w.o.e.account_id, w.o.e.device.device_id))
     }
 
     fn up(eng: &mut Engine, id: u64, dialed: bool) {
@@ -6167,7 +6324,7 @@ mod binding_step_tests {
             let sent = at_b(&mut w, &mut eng);
             assert_eq!(sent.len(), 1, "E sends its value of link 7");
             let kind = sent[0][0];
-            assert_eq!(sent[0], value(7, kind));
+            assert_eq!(sent[0], value_e(&w, 7, kind));
             for _ in 0..2 {
                 from_b(&mut w, &mut eng, sent[0].clone(), 7);
                 assert_eq!(bound(&eng), vec![], "E's own value binds nothing (E dialed: {dialed})");
@@ -6180,6 +6337,24 @@ mod binding_step_tests {
             from_b(&mut w, &mut eng, value(7, 1 - kind), 7);
             assert_eq!(bound(&eng), vec![(7, (B, BD))], "the honest other end binds it (E dialed: {dialed})");
             assert!(eng.live.as_ref().unwrap().router.is_bound(7));
+            end(w, eng, rt);
+        }
+    }
+
+    /// Link 7's other end is device X, a contact of E and of B, or another device of B's account. X
+    /// sent B its value of that link (a device offers a contact the link its message came on), and B
+    /// passes it to E in its own session: it binds nothing, since B isn't at that end. Before, E took
+    /// the link for B's, and sent B's messages to X without postage.
+    #[test]
+    fn a_value_that_another_device_made_binds_nothing() {
+        for (seed, dialed) in [(65, true), (66, false)] {
+            let (mut w, mut eng, rt, _mer) = first_contact(&format!("bd-passed-{dialed}"), seed, dialed);
+            for x in [([0x58; 32], [0x59; 16]), (B, [0x5A; 16]), ([0x58; 32], BD)] {
+                from_b(&mut w, &mut eng, value_of(7, u8::from(dialed), &x), 7);
+                assert_eq!(bound(&eng), vec![], "E dialed: {dialed}");
+            }
+            from_b(&mut w, &mut eng, value(7, u8::from(dialed)), 7);
+            assert_eq!(bound(&eng), vec![(7, (B, BD))], "control: B's own");
             end(w, eng, rt);
         }
     }
@@ -6206,7 +6381,7 @@ mod binding_step_tests {
             from_b(&mut w, &mut eng, value(8, u8::from(dialed)), 8);
             assert_eq!(bound(&eng), vec![(7, (B, BD)), (8, (B, BD))]);
             let own_kind = u8::from(!dialed);
-            assert_eq!(at_b(&mut w, &mut eng), vec![value(8, own_kind)], "the answer is E's own value");
+            assert_eq!(at_b(&mut w, &mut eng), vec![value_e(&w, 8, own_kind)], "the answer is E's own value");
             from_b(&mut w, &mut eng, value(8, u8::from(dialed)), 8);
             assert_eq!(at_b(&mut w, &mut eng), Vec::<Vec<u8>>::new(), "once");
             end(w, eng, rt);
@@ -7496,6 +7671,7 @@ mod own_fixture {
     pub(super) struct Own {
         pub dirs: [std::path::PathBuf; 2],
         pub vault_e: InMemoryVault,
+        pub vault_n: InMemoryVault,
         pub store_e: Store,
         pub e: Account,
         pub dev_e: Device,
@@ -7550,7 +7726,7 @@ mod own_fixture {
         dev_e.known.push(b_known());
         let mut dev_n = device_of(&store_n, &n);
         dev_n.known = known_devices(&store_n, &own, &dev_n);
-        let mut o = Own { dirs, vault_e, store_e, e, dev_e, store_n, n, dev_n, n_rec, rng, tag: 0 };
+        let mut o = Own { dirs, vault_e, vault_n, store_e, e, dev_e, store_n, n, dev_n, n_rec, rng, tag: 0 };
         for k in o.dev_e.known.clone() {
             if k.device_id == o.e.device.device_id {
                 continue;
@@ -10667,6 +10843,11 @@ mod duty_tests {
         }
     }
 
+    /// `who`'s value of a link that this device dialed and `who` accepted.
+    fn theirs(link: u64, who: DevKey) -> [u8; 16] {
+        BindValues::value(&BindValues::of(&[link as u8; 32], true).other, &who)
+    }
+
     /// Orch's condition (M5a §5.4): a contact of the owner claims the tags of the owner's device on a
     /// link and takes an account-tag bundle: it stays on offer to the device itself. The device's
     /// link, bound to it in a session (`apply_bindings`), is what the router records a hand-over
@@ -10693,8 +10874,8 @@ mod duty_tests {
         assert!(meets(&mut m, id, &k, dev, 902, T0 + 6 * DAY + 10_000), "and leaves it on offer");
         let bind = |m: &mut Eng, link: u64, now: u64| {
             let live = m.e.live.as_mut().unwrap();
-            live.link_bind.insert(link, BindValues { dialed: true, own: [link as u8; 16], other: [link as u8 ^ 0xFF; 16] });
-            live.bindings_in.push((owner, dev, true, [link as u8 ^ 0xFF; 16], None));
+            live.link_bind.insert(link, BindValues::of(&[link as u8; 32], true));
+            live.bindings_in.push((owner, dev, true, theirs(link, (owner, dev)), None));
             live.apply_bindings(now, &mut *m.e.plat.rng);
             assert_eq!(live.bound.get(&link), Some(&(owner, dev)), "control: bound");
         };
@@ -10714,8 +10895,8 @@ mod duty_tests {
         m.e.refresh_contacts();
         let (owner, dev) = (b.id(), device_id(&b));
         let live = m.e.live.as_mut().unwrap();
-        live.link_bind.insert(905, BindValues { dialed: true, own: [5; 16], other: [6; 16] });
-        live.bindings_in.push((owner, dev, true, [6; 16], None));
+        live.link_bind.insert(905, BindValues::of(&[0x89; 32], true));
+        live.bindings_in.push((owner, dev, true, theirs(905, (owner, dev)), None));
         live.apply_bindings(T0 + 1, &mut TestRng::seeded(1));
         assert_eq!(live.router.link_device(905), Some((owner, dev)), "control: proven");
         live.dev.known.retain(|k| k.account != owner);
@@ -11048,6 +11229,13 @@ mod revoke_step_tests {
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().flatten().collect()
     }
 
+    /// Whether nothing waits but the pair key for own device `n` (M5a §4.6), which a start makes
+    /// while `n` is still listed. It goes with `n`, as every row for it.
+    fn only_a_pair_key(s: &Store, n: &[u8; 16]) -> bool {
+        let mut st = s.conn().prepare("SELECT to_device IS ?1 AND own_ref IS x'08' FROM outbox").unwrap();
+        st.query_map([&n[..]], |r| r.get::<_, bool>(0)).unwrap().all(|x| x.unwrap())
+    }
+
     /// The identity objects of `rows` that reach contact B's device, by content type, and the
     /// rows addressed to own device `n`.
     fn at_b(rows: &[Row], own: &[u8; 32], n: &[u8; 16], b: &mut Device, tag: &mut u64, rng: &mut TestRng, now: u64) -> (Vec<(u8, Vec<u8>)>, usize) {
@@ -11185,7 +11373,7 @@ mod revoke_step_tests {
         assert!(answered < Duration::from_secs(2), "the engine answers within 2 s of RevokeDevice: {answered:?}");
         let live = eng.live.as_ref().unwrap();
         assert_eq!(account::load_manifest(&live.store, &own).unwrap().unwrap().0.version, old.version, "nothing is stored before the signature");
-        assert!(outbox(&live.store).is_empty());
+        assert!(only_a_pair_key(&live.store, &n_id), "nothing of the revocation");
 
         // the signature comes back: one step commits the revocation and sends the manifest only
         let revoked = run_until(&mut eng, &mut mer, &mut evr, 900, |e| matches!(e, Event::DeviceRevoked { device, .. } if device.0 == n_id));
@@ -11913,7 +12101,7 @@ mod revoke_step_tests {
         let (m, bytes) = stored(&eng);
         assert_eq!(bytes, newer, "the stale revocation is not committed");
         assert!(m.devices.iter().any(|d| d.device_id == n_id));
-        assert!(outbox(&eng.live.as_ref().unwrap().store).is_empty(), "nothing is sent");
+        assert!(only_a_pair_key(&eng.live.as_ref().unwrap().store, &n_id), "nothing of it is sent");
         assert!(eng.live.as_ref().unwrap().revoking.is_none(), "the next revocation may start");
 
         // a stop while the next one is signed: nothing is stored, and the next start revokes anew
@@ -11951,7 +12139,7 @@ mod revoke_step_tests {
         let (mut eng, rt, mut mer, mut evr) = start(&dirs[0], Box::new(vault), now, 9);
         eng.input(EngineInput::Command(1, Command::RevokeDevice { device: DeviceId(n_id), auth: Secret::new("passphrase".into()) }));
         eng.commit_and_release();
-        assert!(outbox(&eng.live.as_ref().unwrap().store).is_empty(), "nothing is sent before the signature");
+        assert!(only_a_pair_key(&eng.live.as_ref().unwrap().store, &n_id), "nothing is sent before the signature");
         // the crash point at the next main commit: the step that takes the signature
         eng.cfg.crash = Some(super::CrashAt::MainCommit(eng.crash_n[0] + 1));
         assert!(run_until(&mut eng, &mut mer, &mut evr, 900, |e| matches!(e, Event::DeviceRevoked { .. })), "revoked");
@@ -14722,6 +14910,26 @@ mod given_tests {
         (e, rt)
     }
 
+    /// M5a §5.6: what a stop right after a block left in the bucket of an owner no longer served is
+    /// gone after the next start, before it could reach the router.
+    #[test]
+    fn a_start_deletes_the_bucket_of_an_owner_that_is_no_longer_served() {
+        let Own { dirs, vault_e, mut store_e, dev_e, .. } = linked("ownerless", 96);
+        let r = store_e.relay();
+        let b = r.ensure_bucket(hp_store::BucketKind::Mailbox, &[0x77; 32], 1 << 20).unwrap();
+        r.put(b, &[7; 16], 0, T0, T0 + 86_400_000, &[7; 100], hp_store::PutPolicy::Reject).unwrap();
+        hp_session::store::commit_rows(&mut store_e, &mut { dev_e }, &[], T0, &mut TestRng::seeded(9), |_| Ok(())).unwrap();
+        drop(store_e);
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), T0 + 1);
+        let relay = eng.live.as_mut().unwrap().store.relay();
+        assert!(relay.items(hp_store::BucketKind::Mailbox).unwrap().is_empty());
+        assert_eq!(relay.kind_used(hp_store::BucketKind::Mailbox).unwrap(), 0);
+        drop((eng, rt));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
     /// Link 7 from E's router to a stranger's, for `secs`: how many bundles the stranger got.
     fn meet(eng: &mut Engine, now: u64, secs: u64) -> usize {
         let mut rng = TestRng::seeded(8);
@@ -14832,11 +15040,85 @@ mod given_tests {
         }
     }
 
+    /// M5a §5.3: what nobody has seen by the next day is built again before a link comes up, with
+    /// that day's tags, expiry and postage, in the same row; what a frame has shown stays as it is,
+    /// also over a restart. A row that is addressed by a stored tag, and today's, stay too.
+    #[test]
+    fn a_bundle_that_nobody_has_seen_is_built_again_the_next_day() {
+        let o = linked("late-build", 94);
+        let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
+        let mut rng = TestRng::seeded(9);
+        let ids = queue(&mut store_e, &[30, 30, 3]);
+        // the second row has a stored tag; the third a shorter lifetime than the usual
+        let end = (T0 + 60 * HOUR) as i64;
+        store_e.conn().execute("UPDATE outbox SET expiry_ms = ?1 WHERE bundle_id = ?2", params![end, &ids[2][..]]).unwrap();
+        store_e.conn().execute("UPDATE outbox SET tag0 = zeroblob(8) WHERE bundle_id = ?1", [&ids[1][..]]).unwrap();
+        hp_session::store::commit_rows(&mut store_e, &mut { dev_e }, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop(store_e);
+        type R = (Option<Vec<u8>>, i64, i64, Vec<u8>);
+        let rows = |eng: &Engine| -> Vec<R> {
+            let c = eng.live.as_ref().unwrap().store.conn();
+            let mut st = c.prepare("SELECT bundle_id, created_ms, expiry_ms, envelope FROM outbox ORDER BY out_id").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|x| x.unwrap()).collect()
+        };
+        let up = |eng: &mut Engine, id: u64, now: u64| eng.link(hp_link::LinkEvent::Up { id, peer: [9; 32], link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind: hp_link::LinkKind::Lan, dialed: true }, now);
+
+        // the same day: nothing is built again
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), T0 + 1);
+        let before = rows(&eng);
+        up(&mut eng, 5, T0 + 1);
+        assert_eq!(rows(&eng), before);
+        // the second day, on another link: neither end has sent a summary yet
+        let now = T0 + 2 * 24 * HOUR;
+        up(&mut eng, 6, now);
+        let after = rows(&eng);
+        assert_eq!((after[0].0.is_none(), after[1].0.is_none(), after[2].0.is_none()), (true, false, true), "to be built, and the tag's row stays");
+        assert_eq!((after[0].1, after[0].2), (now as i64, 0), "the usual lifetime, from today");
+        assert_eq!((after[2].1, after[2].2), (now as i64, end), "its own end stays");
+        assert!(after.iter().zip(&before).all(|(a, b)| a.3 == b.3), "the same envelopes");
+        let r = &eng.live.as_ref().unwrap().router;
+        assert!(!r.holds(&ids[0]) && r.holds(&ids[1]) && !r.holds(&ids[2]));
+        let Engine { plat, .. } = eng;
+        drop(rt);
+        for d in &dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        drop(plat);
+
+        // the same, but a stranger has been shown the first ones on the day they were made
+        let o = linked("late-shown", 95);
+        let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
+        let ids = queue(&mut store_e, &[30, 30]);
+        hp_session::store::commit_rows(&mut store_e, &mut { dev_e }, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop(store_e);
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), T0 + 1);
+        meet(&mut eng, T0 + 1, 40);
+        assert!(ids.iter().all(|id| kept(&mut eng, id).is_some()), "written");
+        let Engine { plat, .. } = eng;
+        drop(rt);
+        let (mut eng, rt) = start(&dirs[0], plat.vault, now);
+        let before = rows(&eng);
+        up(&mut eng, 6, now);
+        assert_eq!(rows(&eng), before, "as they are");
+        drop((eng, rt));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
     /// M5a §5.3: a hand-over is in `relay.db` before its frame leaves; if it cannot be written the
-    /// frames wait, no more are taken from the router, and they leave with the next commit.
+    /// frames wait, no more are taken from the router, and they leave with the next commit. So does the
+    /// first frame that only shows the bundle ("Built again when nobody has seen it"). `after`: the
+    /// store fails once that mark is written, else from the start.
     #[test]
     fn a_hand_over_is_written_before_its_frame_leaves() {
-        let o = linked("given-first", 92);
+        for after in [false, true] {
+            written_first(after);
+        }
+    }
+
+    fn written_first(after: bool) {
+        let o = linked(&format!("given-first-{after}"), 92);
         let Own { dirs, vault_e, mut store_e, dev_e, .. } = o;
         let mut rng = TestRng::seeded(9);
         let ids = queue(&mut store_e, &[30]);
@@ -14845,7 +15127,8 @@ mod given_tests {
         let now = T0 + HOUR;
         let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now);
         let broken = |eng: &mut Engine, on: bool| eng.live.as_mut().unwrap().store.relay().fail_writes_for_test(on).unwrap();
-        broken(&mut eng, true);
+        broken(&mut eng, !after);
+        let mut fails = !after;
         // the stranger's router asks and answers as in `meet`, only this side's store fails
         let mut s = Router::new(RouteParams::production(), now);
         let up = || RIn::LinkUp { link: 7, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false };
@@ -14868,6 +15151,11 @@ mod given_tests {
             live.pull_links(&[7].into(), now, &mut rng);
             let frames = live.frames.clone();
             eng.store_and_flush(now);
+            if !fails && let Some(r) = kept(&mut eng, &ids[0]) {
+                assert_eq!((r.place, r.given_ms), (3, 0), "shown, not handed over yet");
+                broken(&mut eng, true);
+                fails = true;
+            }
             let live = eng.live.as_mut().unwrap();
             if live.relay_behind {
                 assert_eq!(live.frames, frames, "they wait");
@@ -14879,13 +15167,15 @@ mod given_tests {
                 s.step(RIn::Frame { link: 7, plaintext }, now, &mut rng);
             }
         }
-        assert!(seen > 0, "the frames before the hand-over went");
+        assert_eq!(seen > 0, after, "the frames before the hand-over went, but none that shows the bundle before that is written");
+        assert!(fails);
         assert!(waits.is_some_and(|n| n > 0) && !s.stores().held.contains_key(&ids[0]));
         broken(&mut eng, false);
         eng.store_and_flush(now + 41_000);
         let live = eng.live.as_ref().unwrap();
         assert!(!live.relay_behind && live.frames.is_empty());
-        assert!(kept(&mut eng, &ids[0]).is_some());
+        let r = kept(&mut eng, &ids[0]).unwrap();
+        assert_eq!(r.place == 3, !after, "what the waiting frames did with it");
         drop((eng, rt));
         for d in dirs {
             let _ = std::fs::remove_dir_all(d);

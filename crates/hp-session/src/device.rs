@@ -88,6 +88,7 @@ pub enum Event {
     /// session's peer device, never a claimed `orig_device`. Never put in the message graph, never
     /// persisted here: the node applies it through `hp-identity`. `sent_ms` is the content
     /// object's, so the node can order two objects for one key that arrive out of order (step 6d).
+    /// Also a `PAIR_KEY` that an own other device sent to this one, in the same way (§4.6).
     /// Not a transcript record.
     Control { account: [u8; 32], device: [u8; 16], ctype: u8, sent_ms: u64, payload: ControlPayload },
     /// M5a §4.1: messages `ids` of contact `conv`'s conversation were read on own device `device`
@@ -925,6 +926,23 @@ impl Device {
         self.send_parsed(&me, c, Some(*device), now_ms, rng)
     }
 
+    /// M5a §4.6: a `PAIR_KEY` to own device `device` only: the key two own devices share is for
+    /// those two, so it never goes through [`Self::send_content`] or a sync op, which reach the
+    /// other own devices too. Always inline (41 B). Any other type, and any device but a current
+    /// own other one, is refused (`WrongConversation`).
+    pub fn send_pair_key_to(&mut self, device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let me = self.account;
+        if c.ctype != ctype::PAIR_KEY || *device == self.device_id || !self.known.iter().any(|k| k.account == me && &k.device_id == device) {
+            return Err(SessionError::WrongConversation);
+        }
+        Content::parse(c)?;
+        let bytes = zeroize::Zeroizing::new(c.encode()?);
+        let dm_for = |_: &[u8; 32], body: DmBody| DeviceMessage { conv_peer: Some(me), orig_device: None, forward: false, body };
+        let mut ev = Vec::new();
+        self.send_dms(&[(me, *device)], &bytes, &dm_for, now_ms, rng, &mut ev)?;
+        Ok(ev)
+    }
+
     /// M5a §4.5: one of the account's identity objects (`MANIFEST`, `PREKEY`, `ADDRESS_KEY_SET`)
     /// to device `device` of `to_account` only, which had no session when the others got it; or (§4.3,
     /// step 8) to an own device that is behind the own address key set and needs the manifest a newer
@@ -947,8 +965,9 @@ impl Device {
     fn send_parsed(&mut self, to_account: &[u8; 32], c: &ContentObject, only: Option<[u8; 16]>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         let me = self.account;
         let own_conv = *to_account == me;
-        // M5a §4.5: `HAVE_IDS` goes to one own device only (`send_offer_to`)
-        if c.ctype == ctype::HAVE_IDS || if own_conv { !own_conv_type(c.ctype) } else { c.ctype == ctype::SYNC } {
+        // M5a §4.5, §4.6: `HAVE_IDS` and `PAIR_KEY` go to one own device only (`send_offer_to`,
+        // `send_pair_key_to`)
+        if matches!(c.ctype, ctype::HAVE_IDS | ctype::PAIR_KEY) || if own_conv { !own_conv_type(c.ctype) } else { c.ctype == ctype::SYNC } {
             return Err(SessionError::WrongConversation);
         }
         let control = is_control(c.ctype);
@@ -1625,6 +1644,15 @@ impl Device {
             return;
         }
         if obj.ctype == ctype::HAVE_IDS {
+            return;
+        }
+        // M5a §4.6: a pair key counts only when the session's own peer device, an own device, sent
+        // it itself, inline and in the own conversation. From anyone else it is dropped here, so
+        // it never enters a graph either
+        if obj.ctype == ctype::PAIR_KEY {
+            if own_sender && own_conv && direct && from_peer && !forwarded {
+                ev.push(Event::Control { account: sender_account, device: sender_device, ctype: obj.ctype, sent_ms: obj.sent_ms, payload: ControlPayload(zeroize::Zeroizing::new(core::mem::take(&mut obj.payload))) });
+            }
             return;
         }
         // M5a §4.1: what an own device read, for own devices only (`send_own_read`): the one

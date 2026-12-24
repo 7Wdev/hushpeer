@@ -3,8 +3,9 @@
 
 use hp_crypto::labels::{ROUTE_LINK_SALT, ROUTE_SALT};
 use hp_crypto::{derive_key, keyed_hash, SecretBytes};
-use hp_wire::consts::{BLOOM_HASHES, FILTER_HASHES};
-use hp_wire::route::{Bloom, PositionSet};
+use hp_wire::consts::{BLOOM_BITS_PER_ITEM, BLOOM_FILL_PERMILLE, BLOOM_FILL_SIGMAS, BLOOM_HASHES, FILTER_HASHES};
+use hp_wire::route::{Bloom, PositionSet, PART_HEADER_LEN};
+use hp_wire::FrameSize;
 
 /// `salt_key(period) = DERIVE(ROUTE_SALT, u64_be(period), 32)`.
 pub fn salt_key(period: u64) -> SecretBytes<32> {
@@ -208,6 +209,55 @@ pub fn bloom_build<'a>(salt: &SecretBytes<32>, items: impl ExactSizeIterator<Ite
         }
     }
     Bloom { n: n as u16, bits }
+}
+
+/// Whether `b` has no more bits set than a filter made of its `n` items has: 7 for each, and in a
+/// larger one the average and `BLOOM_FILL_SIGMAS` standard deviations. The variance of the number set
+/// is at most 0.0775 of the size.
+pub fn bloom_honest(b: &Bloom) -> bool {
+    let m = b.bits.len() as u64 * 8;
+    let set: u64 = b.bits.iter().map(|x| u64::from(x.count_ones())).sum();
+    let sigmas = u64::from(BLOOM_FILL_SIGMAS);
+    let spread = (sigmas * sigmas * m * 775 / 10_000).isqrt() + 1;
+    let most = (m * u64::from(BLOOM_FILL_PERMILLE)).div_ceil(1000) + spread;
+    set <= most.min(u64::from(b.n) * u64::from(BLOOM_HASHES))
+}
+
+/// M5a: as [`bloom_build`], but the filter is as large as the frames it takes anyway, and padded
+/// with items that are nothing, made of `pad`: up to a quarter, half, three quarters or all of what fits.
+/// - Every frame has one size, so the room costs nothing. In an M frame 791 items fit; with up to
+///   198 in it, an item that is not there seems to be there once in about 50 000 times. (A filter of
+///   10 bits for each item: once in 120. Seven independent positions would give once in 370 000;
+///   `bloom_positions` makes them of two numbers, so two items can have most of them in common.)
+/// - The peer sees that quarter, not how many items there are: a count that changes slowly is a mark to
+///   know a device by after its link identity has changed.
+///
+/// `max`: the most items the message may name. `less`: makes the filter that many items smaller,
+/// so that every position changes from one to the next. The wire is that of a filter for as many items.
+pub fn bloom_filled<'a>(salt: &SecretBytes<32>, items: impl ExactSizeIterator<Item = &'a [u8]>, frame: FrameSize, max: usize, less: usize, pad: &[u8; 16]) -> Bloom {
+    let n = items.len();
+    // the message: count (2 B), size (4 B), bits; cut into parts of this many bytes
+    let part = frame.cap() - PART_HEADER_LEN;
+    let bytes = (6 + Bloom::bits_for(n + less) / 8).div_ceil(part) * part - 6;
+    let fit = (bytes * 8 / BLOOM_BITS_PER_ITEM as usize).min(max).max(n);
+    let size = fit.saturating_sub(less).max(n);
+    let quarter = fit.div_ceil(4).max(1);
+    let all = (n.div_ceil(quarter).max(1) * quarter).min(size);
+    let m = Bloom::bits_for(size);
+    let mut bits = vec![0u8; m / 8];
+    let mut set = |it: &[u8]| {
+        for p in bloom_positions(salt, it, m) {
+            bits[p / 8] |= 0x80 >> (p % 8);
+        }
+    };
+    items.for_each(&mut set);
+    for i in n..all {
+        let mut no = [0u8; 18];
+        no[..16].copy_from_slice(pad);
+        no[16..].copy_from_slice(&(i as u16).to_be_bytes());
+        set(&no);
+    }
+    Bloom { n: size as u16, bits }
 }
 
 pub fn bloom_test(salt: &SecretBytes<32>, b: &Bloom, item: &[u8]) -> bool {
