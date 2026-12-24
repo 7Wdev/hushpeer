@@ -14334,6 +14334,16 @@ mod no_session_tests {
             }
         }
 
+        /// One new setup goes to N, none of its pieces is one of the `old` one. Where the pair key's
+        /// maker is E, that key goes again too: the second envelope brings a copy of the setup (M1b
+        /// §3.7 rule 4), the same bytes on the same day.
+        fn one_new_setup(&mut self, old: &[Vec<u8>]) {
+            let (new, carried) = (self.setups_for_n(), self.for_n().iter().filter(|r| r.0 != super::KIND_SETUP).count());
+            assert!(carried == 1 || carried == 2, "control: the message, and the pair key: {carried}");
+            assert_eq!(new.len(), 19 * carried);
+            assert!(new.iter().all(|x| !old.contains(x)) && new.chunks(19).all(|c| c == &new[..19]));
+        }
+
         /// N reads what waits for it in the outbox; returns the texts.
         fn n_reads(&mut self) -> Vec<Vec<u8>> {
             let (rows, t) = (self.for_n(), self.t);
@@ -14447,8 +14457,7 @@ mod no_session_tests {
             }
             assert!(w.setups_for_n().is_empty());
             w.tick_and_step(SETUP_RESEND_MS);
-            let new = w.setups_for_n();
-            assert!(new.len() == 19 && new.iter().all(|x| !old.contains(x)), "{by_expiry}");
+            w.one_new_setup(&old);
             assert_eq!(w.n_reads(), vec![b"first".to_vec()]);
             w.end();
         }
@@ -14462,8 +14471,7 @@ mod no_session_tests {
         let old = w.setups_for_n();
         w.live().store.conn().execute("UPDATE outbox SET bundle = NULL, bundle_id = NULL, tag0 = x'EEEEEEEEEEEEEEEE' WHERE kind = 1", []).unwrap();
         w.tick_and_step(SETUP_RESEND_MS);
-        let new = w.setups_for_n();
-        assert!(new.len() == 19 && new.iter().all(|x| !old.contains(x)));
+        w.one_new_setup(&old);
         assert_eq!(w.n_reads(), vec![b"first".to_vec()]);
         w.end();
     }
@@ -14481,8 +14489,7 @@ mod no_session_tests {
         // the bundles have run out; the message waits
         w.live().store.conn().execute("DELETE FROM outbox WHERE kind = 1", []).unwrap();
         w.tick_and_step(DAY_MS);
-        let new = w.setups_for_n();
-        assert!(new.len() == 19 && new.iter().all(|x| !old.contains(x)));
+        w.one_new_setup(&old);
         assert_eq!(w.n_reads(), vec![b"first".to_vec()]);
         w.end();
     }
