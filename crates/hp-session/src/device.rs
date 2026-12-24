@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use hp_crypto::labels::{SESSION_CONTENT, SESSION_CONTENT_ID, SESSION_OBJECT_ID};
 use hp_crypto::{aead_open, aead_seal, derive_key, hash, SecretBytes, XWingPublicKey, XWingSecretKey, XwhPublicKey, XwhSecretKey};
 use hp_wire::consts::{
-    BUNDLE_MAX_LIFETIME, BUNDLE_MAX_LIFETIME_MAILBOX, CONTENT_CHUNK_DATA_LEN, CONTENT_OBJECT_MAX_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_MAX, FRAGMENT_OBJECTS_PER_LINK,
+    BUNDLE_MAX_LIFETIME, BUNDLE_MAX_LIFETIME_MAILBOX, CONTENT_CHUNK_DATA_LEN, CONTENT_OBJECT_MAX_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_ACCOUNTS, FRAGMENT_OBJECTS_MAX, FRAGMENT_OBJECTS_PER_LINK, FRAGMENT_OBJECT_LIFE,
     HELD_CHUNKS_PER_INDEX, HELD_ENVELOPES_MAX, HINT_WINDOW, HISTORY_RESUME, PENDING_CONTENT_MAX, REQUEST_BODY_LEN,
     SESSIONS_HELD_MAX, SESSIONS_PER_PEER_DEVICE, SESSION_RETIRE_AFTER, SETUP_HOLD_MAX, SETUP_HOLD_PER_SENDER, SKIPPED_KEY_LIFETIME, SESSION_NUMBER_LIMIT,
     UNPROVEN_HELD_BYTES, UNPROVEN_HELD_MAX, UNPROVEN_HELD_TOTAL, UNPROVEN_HELD_TOTAL_BYTES,
@@ -152,12 +152,17 @@ pub(crate) struct FragState {
     /// When its last new fragment came.
     pub(crate) arrived_ms: u64,
     pub(crate) last_tag: u64,
-    /// Whose share of the pending objects it takes (M1b §6.4). Not stored.
+    /// When its first fragment came.
+    pub(crate) first_ms: u64,
+    /// Whose share of the pending objects it takes (M1b §6.4): whoever's brought most of its
+    /// different fragments. Not stored, nor is `by`.
     pub(crate) from: Bringer,
+    /// How many of its different fragments each account or link brought.
+    pub(crate) by: BTreeMap<Bringer, u8>,
 }
 
 /// Who brought an envelope (M1b §6.4): the account of the bound link it came on, or else that link.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Bringer {
     Account([u8; 32]),
     Link(u64),
@@ -339,6 +344,8 @@ pub struct Device {
     /// Something left a hold or a pointer came since the last `take_made_room`. Not stored, so set
     /// at a start: a stop may have come in between.
     made_room: bool,
+    /// The last envelope completed a setup that opened (`setup_opened`). Not stored.
+    setup_opened: bool,
     pub graphs: BTreeMap<[u8; 32], Graph>,
     /// Conversations whose order changed since the last `take_changed`.
     changed: BTreeSet<[u8; 32]>,
@@ -538,6 +545,7 @@ impl Device {
             chunks: BTreeMap::new(),
             pointers: BTreeMap::new(),
             made_room: true,
+            setup_opened: false,
             graphs: BTreeMap::new(),
             changed: BTreeSet::new(),
             decrypted: 0,
@@ -617,12 +625,17 @@ impl Device {
             self.rows.push(RowChange::SeenGone { hash: h });
         }
         let held_life = BUNDLE_MAX_LIFETIME.as_millis() as u64;
-        let held = self.held.len();
+        // an envelope that no session opened in time leaves `seen_envelope` too: a copy of its bundle
+        // may still come once its session is there (§6.5)
+        let over: Vec<[u8; ENVELOPE_LEN]> = self.held.iter().filter(|(_, _, at)| !alive(*at, held_life)).map(|(_, e, _)| *e).collect();
         self.held.retain(|(_, _, at)| alive(*at, held_life));
-        self.made_room |= self.held.len() < held;
+        self.made_room |= !over.is_empty();
+        for e in over {
+            self.unsee_envelope(&e);
+        }
         // an object that never completed: its fragments leave `seen_envelope`, or a copy sent later,
         // byte for byte the same, would be a duplicate and never complete either
-        let old: Vec<[u8; 8]> = self.fragments.iter().filter(|(_, f)| !alive(f.arrived_ms, held_life)).map(|(k, _)| *k).collect();
+        let old: Vec<[u8; 8]> = self.fragments.iter().filter(|(_, f)| !alive(f.arrived_ms, held_life) || !alive(f.first_ms, FRAGMENT_OBJECT_LIFE.as_millis() as u64)).map(|(k, _)| *k).collect();
         for k in old {
             self.drop_pending(&k);
             self.made_room = true;
@@ -941,8 +954,14 @@ impl Device {
         // `add_session` has counted the session's number for the device of `to` (M1b §3.7), and
         // what its bound link brought is that account's share now (§6.4)
         self.numbers.retain(|(a, _), _| a != from);
-        for f in self.fragments.values_mut().filter(|f| f.from == Bringer::Account(*from)) {
-            f.from = Bringer::Account(*to);
+        for f in self.fragments.values_mut() {
+            if f.from == Bringer::Account(*from) {
+                f.from = Bringer::Account(*to);
+            }
+            if let Some(n) = f.by.remove(&Bringer::Account(*from)) {
+                let of = f.by.entry(Bringer::Account(*to)).or_default();
+                *of = of.saturating_add(n);
+            }
         }
         // what found no room in the unproven session has a place now
         self.made_room = true;
@@ -1937,7 +1956,16 @@ impl Device {
         }
     }
 
+    /// Whether the last envelope completed a setup that opened with this device's keys, whatever
+    /// became of it: a session, held, refused, or no place to hold it. It was for this device then,
+    /// and nobody else can use it. So the driver treats it as consumed in every case: the claimed
+    /// account says which of these it is, and whoever made the setup must not see it (M5a §2.5).
+    pub fn setup_opened(&self) -> bool {
+        self.setup_opened
+    }
+
     fn deliver_inner(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, hold: bool) -> Vec<Event> {
+        self.setup_opened = false;
         let mut ev = Vec::new();
         let h = envelope_hash(env);
         if self.seen_env.contains_key(&h) {
@@ -1984,7 +2012,9 @@ impl Device {
             return;
         }
         let share_full = self.share_full(from);
-        let st = self.fragments.entry(f.object_id).or_insert(FragState { obj: f.obj, count: f.count, total_len: f.total_len, parts: BTreeMap::new(), arrived_ms: now_ms, last_tag: tag, from });
+        let accounts_full = self.accounts_pending() >= FRAGMENT_OBJECTS_ACCOUNTS as usize;
+        let new = FragState { obj: f.obj, count: f.count, total_len: f.total_len, parts: BTreeMap::new(), arrived_ms: now_ms, last_tag: tag, first_ms: now_ms, from, by: BTreeMap::new() };
+        let st = self.fragments.entry(f.object_id).or_insert(new);
         if st.obj != f.obj || st.count != f.count || st.total_len != f.total_len {
             ev.push(Event::Recv { tag, result: "Malformed" });
             return;
@@ -1997,10 +2027,16 @@ impl Device {
         }
         if st.parts.insert(f.index, f.data).is_none() {
             st.arrived_ms = now_ms;
-            // whoever brings the next piece takes it over, but no link from an account: what a
-            // contact's device brought keeps its place whoever else brings pieces of it
-            if from != st.from && !share_full && (from.bound() || !st.from.bound()) {
-                st.from = from;
+            // whoever has brought more of it than its owner takes it over, account or link: so
+            // nobody gets another device's setup into their own share, where they can push it out,
+            // without bringing most of it
+            if from != Bringer::Unknown {
+                let n = st.by.entry(from).or_default();
+                *n = n.saturating_add(1);
+                let (n, owner) = (*n, st.by.get(&st.from).copied().unwrap_or(0));
+                if from != st.from && n > owner && !share_full && (!from.bound() || st.from.bound() || !accounts_full) {
+                    st.from = from;
+                }
             }
         }
         st.last_tag = tag;
@@ -2062,22 +2098,45 @@ impl Device {
         self.fragments.iter().map(|(id, f)| (*id, f.parts.len())).collect()
     }
 
+    /// Whose share the pending object `id` takes (tests).
+    pub fn pending_owner(&self, id: &[u8; 8]) -> Option<Bringer> {
+        self.fragments.get(id).map(|f| f.from)
+    }
+
     /// M1b §6.4: whether `from` has as many pending objects as one account or link may.
     fn share_full(&self, from: Bringer) -> bool {
         from != Bringer::Unknown && self.fragments.values().filter(|f| f.from == from).count() >= FRAGMENT_OBJECTS_PER_LINK as usize
     }
 
+    /// The pending objects that accounts own.
+    fn accounts_pending(&self) -> usize {
+        self.fragments.values().filter(|f| f.from.bound()).count()
+    }
+
     /// M1b §6.4: makes room for one more pending object that `from` brings; `false` if there is none.
-    /// With the share of `from` full, one of its own goes. With all places taken, one that no bound
-    /// link brought. Which one is drawn, and one with twice the fragments is half as likely, up to
+    /// With the share of `from` full, one of its own goes. With the places of all accounts taken, one
+    /// of the account that owns the most, or of `from` if none owns more. With all places taken, one
+    /// that no account owns. Which one is drawn, and one with twice the fragments is half as likely, up to
     /// 16 of them. Any fixed order can be used: whoever keeps 15 objects that rank above a setup
     /// under way pushes it out with one bundle at a time.
     fn room_for_pending(&mut self, from: Bringer, rng: &mut dyn CryptoRng) -> bool {
         let own = self.share_full(from);
-        if !own && self.fragments.len() < FRAGMENT_OBJECTS_MAX as usize {
+        let accounts_full = from.bound() && self.accounts_pending() >= FRAGMENT_OBJECTS_ACCOUNTS as usize;
+        if !own && !accounts_full && self.fragments.len() < FRAGMENT_OBJECTS_MAX as usize {
             return true;
         }
-        let may_go = |f: &FragState| if own { f.from == from } else { !f.from.bound() };
+        let mut owned: BTreeMap<Bringer, usize> = BTreeMap::new();
+        for f in self.fragments.values().filter(|f| f.from.bound()) {
+            *owned.entry(f.from).or_default() += 1;
+        }
+        let of = |b: &Bringer| owned.get(b).copied().unwrap_or(0);
+        let most = owned.values().copied().max().unwrap_or(0);
+        let may_go = |f: &FragState| match (own, accounts_full) {
+            (true, _) => f.from == from,
+            (_, true) if of(&from) == most => f.from == from,
+            (_, true) => f.from.bound() && of(&f.from) == most,
+            _ => !f.from.bound(),
+        };
         // 720 720 is a multiple of 1 to 16
         let weights: Vec<([u8; 8], u64)> = self.fragments.iter().filter(|(_, f)| may_go(f)).map(|(id, f)| (*id, 720_720 / (f.parts.len() as u64).clamp(1, 16))).collect();
         let sum: u64 = weights.iter().map(|(_, w)| w).sum();
@@ -2121,6 +2180,11 @@ impl Device {
         }
         let mut rec = Vec::new();
         let opened = setup::respond_or_claim(setup, &BKeys { d: self }, psk, now_ms, rng, &mut Rec(&mut rec));
+        // its identity block opened, unless it says one of these (a malformed setup never gets there)
+        self.setup_opened = match &opened {
+            Ok(_) => true,
+            Err(e) => !matches!(e, SessionError::NoPrekey | SessionError::BadIdentityBlock) && hp_wire::session::SetupMessage::decode(setup).is_ok(),
+        };
         match opened {
             // M5a §2.5: a device of a known account that its manifest does not list yet: held
             // sealed until a manifest lists it (`open_held_setups`), not refused

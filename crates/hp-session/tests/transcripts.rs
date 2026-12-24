@@ -136,7 +136,13 @@ fn scripts_of_what_is_held() {
     assert!(gone[..15].iter().sum::<usize>() >= 10, "{gone:?}");
     assert_eq!(pending.iter().map(Vec::len).max(), Some(64));
     assert_eq!(draw.lines().filter(|l| l.contains(" A1 MSG ")).count(), 1, "the setup got through");
-    if let Ok(want) = std::fs::read_to_string(dir.join("transcripts.sha256")) {
-        assert_eq!(sums, want.lines().collect::<Vec<_>>());
+    // who owns an object, the places of accounts, and when things end
+    for name in ["pending_owner", "pending_accounts", "pending_ends"] {
+        of(name);
+    }
+    // the sums both sides agree on so far
+    let want = std::fs::read_to_string(dir.join("transcripts.sha256")).unwrap();
+    for l in want.lines() {
+        assert!(sums.iter().any(|s| s == l), "{l}");
     }
 }

@@ -4,7 +4,7 @@
 use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::testkit::Drbg;
 use hp_session::{Bringer, Device, Event, Known};
-use hp_wire::consts::{BUNDLE_MAX_LIFETIME, BUNDLE_MAX_LIFETIME_MAILBOX, FRAGMENT_OBJECTS_MAX, FRAGMENT_OBJECTS_PER_LINK, HELD_CHUNKS_PER_INDEX, HELD_ENVELOPES_MAX, PENDING_CONTENT_MAX, UNPROVEN_HELD_MAX};
+use hp_wire::consts::{BUNDLE_MAX_LIFETIME, BUNDLE_MAX_LIFETIME_MAILBOX, FRAGMENT_OBJECTS_ACCOUNTS, FRAGMENT_OBJECTS_MAX, FRAGMENT_OBJECTS_PER_LINK, HELD_CHUNKS_PER_INDEX, HELD_ENVELOPES_MAX, PENDING_CONTENT_MAX, UNPROVEN_HELD_MAX};
 use hp_wire::session::{ctype, ContentObject, Envelope};
 
 const B: [u8; 32] = [0xB; 32];
@@ -68,8 +68,8 @@ impl W {
             assert_eq!(self.hears(&[e], 1).0, ["held"], "{i}");
         }
     }
-    /// All places for pending objects taken by contacts' devices over bound links, whose objects
-    /// give way to nobody else's (M1b §6.4).
+    /// As many objects as there are places, brought by contacts' devices over bound links, whose
+    /// objects give way to nobody else's (M1b §6.4).
     fn fill_pending(&mut self, like: &Env) {
         for i in 0..FRAGMENT_OBJECTS_MAX {
             let mut e = *like;
@@ -86,16 +86,15 @@ fn all(n: usize, r: &'static str) -> Vec<&'static str> {
     vec![r; n]
 }
 
+/// Contacts used to be able to take all the places together, and a setup then found none for as long
+/// as they liked. Now a setup always finds one.
 #[test]
-fn a_setup_that_found_no_room_opens_when_it_comes_again() {
+fn a_setup_opens_with_every_contact_bringing_what_it_can() {
     let mut w = W::new(1);
     let setup = w.setup();
     w.fill_pending(&setup[0]);
-    let seen = w.b.seen_envelopes();
-    assert_eq!(w.hears(&setup, 2).0, all(setup.len(), "HoldFull"));
-    assert_eq!(w.b.seen_envelopes(), seen);
-    w.b.tick(LATER);
-    let (mut r, _) = w.hears(&setup, LATER);
+    assert_eq!(w.b.pending_objects().len(), FRAGMENT_OBJECTS_ACCOUNTS as usize);
+    let (mut r, _) = w.hears(&setup, 2);
     assert_eq!((r.pop(), r), (Some("ok"), all(setup.len() - 1, "held")));
     assert_eq!(w.b.sessions.len(), 1);
 }

@@ -310,6 +310,12 @@ pub const FRAGMENT_OBJECTS_MAX: u32 = 64;
 /// Of those, at most from the devices of one account over bound links, and from each other link
 /// (M1b §6.4; orch, issue #1, 7995989137). Implementation.
 pub const FRAGMENT_OBJECTS_PER_LINK: u32 = 16;
+/// Of the pending fragment objects, those that accounts may own together: the rest always stays for
+/// links that are bound to nobody (M1b §6.4; orch, issue #1, 8014992807). Implementation.
+pub const FRAGMENT_OBJECTS_ACCOUNTS: u32 = 48;
+/// A pending fragment object ends this long after its first fragment, whatever comes later (M1b §6.4;
+/// orch, issue #1, 8014992807). Implementation.
+pub const FRAGMENT_OBJECT_LIFE: Duration = secs(6 * DAY);
 /// Data bytes per fragment (M1b §6.4).
 pub const FRAGMENT_DATA_LEN: usize = 393;
 /// Data bytes per content chunk (M1b §6.6).

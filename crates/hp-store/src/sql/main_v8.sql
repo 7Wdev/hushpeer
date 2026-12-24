@@ -277,6 +277,10 @@ CREATE TABLE held_chunk (
   content_id BLOB NOT NULL CHECK (length(content_id) = 16),
   envelope BLOB NOT NULL CHECK (length(envelope) = 408), arrived_ms INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
+-- M1b §6.4 (in place; orch, issue #1, 8014992807): when a pending object's first fragment came. It ends
+-- FRAGMENT_OBJECT_LIFE after it.
+ALTER TABLE fragment ADD COLUMN first_ms INTEGER NOT NULL DEFAULT 0;
+UPDATE fragment SET first_ms = arrived_ms;
 -- M1a §6.9 (orch, issue #1, 8005696475): an accepted request's contact, session and rows stand under
 -- an account id of their own (contact.account_id, 32 random bytes, never sent) until a manifest of
 -- the account it claims lists its device with its DIK; then they stand under that account. NULL in

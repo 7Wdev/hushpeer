@@ -1,6 +1,6 @@
 //! Persistence of a device's session layer (M1b §11). M1 stores the whole engine as one sealed
 //! blob per device (deviation recorded in the M1 report; per-table rows come with `hp-node`).
-//! Format version `0x05` (`0x03` before chunks had their count, M1b §6.6). Since M1-review D9 the conversation graph and `seen_envelope` are rows
+//! Format version `0x06` (`0x05` before an object kept when its first fragment came, M1b §6.4; `0x03` before chunks had their count, §6.6). Since M1-review D9 the conversation graph and `seen_envelope` are rows
 //! (`message`, `message_parent`, `seen_envelope`), not part of the blob; `0x02` still held them.
 //! The blob holds the fields of [`Device`] in declaration order, sessions as
 //! [`crate::state`] blobs. The hint index is rebuilt on load.
@@ -16,7 +16,7 @@ use crate::device::{envelope_hash, Device, FragState, HeldChunk, HeldChunks, Pen
 use crate::error::SessionError;
 use crate::state;
 
-const VER: u8 = 0x05;
+const VER: u8 = 0x06;
 /// As M1 wrote it: chunks without their count, one for each index, and pointers without a time.
 const VER_M1: u8 = 0x03;
 
@@ -88,6 +88,7 @@ impl Device {
             v.push(f.count);
             v.extend_from_slice(&f.total_len.to_be_bytes());
             v.extend_from_slice(&f.arrived_ms.to_be_bytes());
+            v.extend_from_slice(&f.first_ms.to_be_bytes());
             v.extend_from_slice(&f.last_tag.to_be_bytes());
             v.push(f.parts.len() as u8);
             for (i, p) in &f.parts {
@@ -173,6 +174,7 @@ impl Device {
             let count = r.u8()?;
             let total_len = r.u16()?;
             let arrived_ms = r.u64()?;
+            let first_ms = if ver == VER_M1 { arrived_ms } else { r.u64()? };
             let last_tag = r.u64()?;
             let np = r.u8()?;
             let mut parts = BTreeMap::new();
@@ -180,7 +182,7 @@ impl Device {
                 let i = r.u8()?;
                 parts.insert(i, Box::new(*r.array::<FRAGMENT_DATA_LEN>()?));
             }
-            d.fragments.insert(id, FragState { obj, count, total_len, parts, arrived_ms, last_tag, from: Default::default() });
+            d.fragments.insert(id, FragState { obj, count, total_len, parts, arrived_ms, last_tag, first_ms, from: Default::default(), by: BTreeMap::new() });
         }
         let n = r.u32()?;
         for _ in 0..n {
@@ -241,6 +243,7 @@ pub(crate) mod item {
         let mut v = vec![f.obj, f.count];
         v.extend_from_slice(&f.total_len.to_be_bytes());
         v.extend_from_slice(&f.arrived_ms.to_be_bytes());
+        v.extend_from_slice(&f.first_ms.to_be_bytes());
         v.extend_from_slice(&f.last_tag.to_be_bytes());
         v.push(f.parts.len() as u8);
         for (i, p) in &f.parts {

@@ -1,6 +1,6 @@
 # Scripts for M1b §6.4 and §6.6 (what is held)
 
-Two scripts in the format of M1b §13, written with `gen.py` (Cloud helper, 2026-12-24; orch, issue #1, 8005749734 and 8006059138). A run gives one transcript.
+Five scripts in the format of M1b §13, written with `gen.py` (Cloud helper, 2026-12-24; orch, issue #1, 8005749734 and 8006059138). A run gives one transcript.
 
 They use lines that the other scripts don't have:
 
@@ -12,6 +12,9 @@ They use lines that the other scripts don't have:
 | Script | What it shows |
 |---|---|
 | `pending_draw` | which pending object goes, 15 times and more: a full share, all 64 taken, a contact's objects that stay; a setup that gets through; what the device draws after that |
+| `pending_owner` | whose an object is: a contact that brings most, a link that brings more, a full share, a tie, what nobody is known to have brought |
+| `pending_accounts` | the 48 places of accounts, whose object goes for a new one, no takeover beyond them, a stranger's setup beside them, a draw with one candidate |
+| `pending_ends` | 72 h without a new fragment, 144 h after the first; an envelope before its setup that is unseen after 72 h |
 | `made_up_chunks` | five made-up chunks for one index before the real one, with and without the pointer, another index, another count; the ends of chunks and of a pointer |
 
-`transcripts.sha256` follows when both implementations have made the sums on their own and they are equal.
+`transcripts.sha256` holds the sums that both implementations have made on their own and that were equal: `made_up_chunks` (issue #1, 8015891808), and since 2026-12-24 `pending_draw` with the new rules, `pending_owner`, `pending_accounts` and `pending_ends` (8022243490 and 8022362376).

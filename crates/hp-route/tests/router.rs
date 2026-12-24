@@ -2391,6 +2391,64 @@ fn what_finds_no_room_with_the_session_stays_and_is_given_again() {
     assert!(b2.holds(&id) && b2.no_room().is_empty() && again(&mut b2, &mut rng) == 0);
 }
 
+/// M2 §7.4: what the session doesn't take is carried on like any relay copy, at the same times and
+/// with the same copies. A neighbour that gave it without knowing whose it is used to see it in the
+/// summary and nobody ever getting it, which only happened at the device that it was for. Over a
+/// restart as well. One on a private tag (M4 §6.2) stays, as before: only this device's anchors can
+/// have brought it, so whoever got it from here would know the inviter.
+#[test]
+fn what_the_session_does_not_take_is_carried_on() {
+    let t = dev_tag(2, T0);
+    // (who carries it, what becomes of it, private, a restart): what C gets and when
+    let run = |i: u8, answer: Option<Input>, private: bool, restart: bool| {
+        let mut rng = TestRng::seeded(45);
+        let (mut b, mut c) = (node(i, vec![]), node(4, vec![]));
+        if private {
+            b.step(Input::SetPrivateTags { tags: vec![t], links: vec![1] }, T0, &mut rng);
+        }
+        let x = bundle([t, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 45, 8, 2, T0);
+        let id = *x.bundle_id();
+        // over the session or not, it gets here as a spray with 4 copies
+        let mut x = x;
+        x.set_copies(4).unwrap();
+        let out = b.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
+        assert_eq!(out.iter().any(|o| matches!(o, Output::ToSession { .. })), answer.is_some(), "control");
+        if let Some(r) = answer {
+            b.step(r, T0, &mut rng);
+        }
+        if restart {
+            let mut b2 = node(i, vec![]);
+            for p in b.persist_changes() {
+                if let PersistChange::Put { mailbox: None, blob, .. } = p {
+                    b2.step(Input::Restore { blob, mailbox: None }, T0, &mut rng);
+                }
+            }
+            b = b2;
+        }
+        let mut seen = Vec::new();
+        for (l, at) in [(2, T0 + 100), (3, T0 + 2_100), (4, T0 + 40_000)] {
+            let got = contact(&mut [&mut b, &mut c], l, at, &mut rng, &|_, _| None);
+            seen.push((at - T0, got.transfers.iter().filter(|t| t.0 == 0 && t.1 == id).map(|t| t.2).collect::<Vec<_>>()));
+            // C may offer it back once, by D, since B's filter has the tag: B has it already
+            assert!(got.to_session.iter().all(|t| t.1 != id));
+        }
+        (seen, b.stores().held.get(&id).map(|h| h.copies), c.holds(&id))
+    };
+    let id = {
+        let mut rng = TestRng::seeded(45);
+        *bundle([t, rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 45, 8, 2, T0).bundle_id()
+    };
+    for restart in [false, true] {
+        let relay = run(3, None, false, restart);
+        assert_eq!((relay.1, relay.2), (Some(2), true), "control: a relay's copies are halved");
+        for (name, r) in [("no room", Input::NoRoom { bundle_id: id }), ("not opened", Input::DecryptFailed { bundle_id: id })] {
+            assert_eq!(run(2, Some(r), false, restart), relay, "{name}, restart {restart}");
+        }
+    }
+    let (seen, here, there) = run(2, Some(Input::NoRoom { bundle_id: id }), true, false);
+    assert!(seen.iter().all(|(_, t)| t.is_empty()) && here == Some(4) && !there, "a private tag's: {seen:?}");
+}
+
 /// A bundle without postage is never kept (M4 §15.15). One that found no room is forgotten, so its
 /// sender, which has it until it is acknowledged, can offer it again.
 #[test]
