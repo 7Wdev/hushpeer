@@ -745,7 +745,7 @@ Fragment `i`, `1..=32`:
 - **Checked:** a fragment that comes is compared with the list at once.
 - **The order of the checks,** and what `RECV` says. Nothing here ends or changes an object unless it says so, and an object that ends has no record of its own.
   1. The cover (§6.7), then `seen_envelope` (`dup`).
-  2. The type has to fit the tag in slot 0: `0x13` and `0x16` a device tag, `0x14` an invite's, `0x15` the invite bundle's own; otherwise `Malformed`. So nobody can bring a setup under a public link's tag and take a place among the 64 with it.
+  2. The type has to fit the tag in slot 0: `0x13` a device tag, `0x16` a device or account tag, `0x14` an invite's, `0x15` the invite bundle's own; otherwise `Malformed`. So nobody can bring a setup under a public link's tag and take a place among the 64 with it.
   3. `index` ≤ 32, and 0 for type `0x16`; otherwise `Malformed`.
   4. Fragment 0: `count` and `total_len` as above, otherwise `Malformed`; then its `object_id`, otherwise `undecryptable`. Either way it isn't kept, and the unchecked objects stay as they are.
   5. Another fragment of a checked object: one with `index ≥ count` or another hash than the list's is `undecryptable`, and neither kept nor seen.
@@ -777,7 +777,7 @@ Fragment `i`, `1..=32`:
     With single fragments only, 60 an hour and nothing at first, 60 of 60 open with the fewest first and 51 of 60 drawn. Before the shares, 64 bundles in 72 h kept out every setup over any link. *From a model, not from runs:* to keep out 9 in 10 drawn takes about 260 an hour, since the attacker's own objects are hit too and have to be built again.
     *With the new rules, 2026-12-24:* the same numbers, over a bound link as over a relay's. That is an attacker on whose own link the setup comes. Over another link, 3 000 objects after one real fragment, from a stranger or a contact, no longer touch the setup.
   - **What it doesn't stop:** somebody who pays for more than about 256 bundles an hour over the same relay. Or who brings most of the setup's own fragments, before anybody else does: a contact on a bound link then pays nothing for the objects that push it out, but has to do so again with each copy. And a relay that simply doesn't carry the setup. None of them touches what mostly comes over another link, unless all 64 are taken, and what an account owns never goes for a stranger's.
-- *(Since the rules above a fragment always finds room.)* A fragment, a held envelope (§6.5) or a chunk (§6.6) that finds no room is not kept and not marked as seen (`HoldFull`), so the same bytes can come again: marked, a setup that came while the 64 were taken could never complete, not by any of its copies *(orch, issue #1, 7989174512)*.
+- A fragment (since the rules above only one beyond the limits of an unchecked object), a held envelope (§6.5) or a chunk (§6.6) that finds no room is not kept and not marked as seen (`HoldFull`), so the same bytes can come again: marked, a setup that came while the 64 were taken could never complete, not by any of its copies *(orch, issue #1, 7989174512)*.
 
 ### 6.5 Envelopes that match no session
 
