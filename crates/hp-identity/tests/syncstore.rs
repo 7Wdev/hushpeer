@@ -2365,6 +2365,44 @@ fn lead_1_a_manifest_that_comes_in_a_contact_added_drops_the_devices_it_revokes(
     assert_eq!(sessions_with(&p.n_store, &did, &second), 0, "the session with the revoked device goes");
 }
 
+/// A `ContactPrekey` for a device that D's manifest no longer lists: no record of it stays here,
+/// whether the op comes before the `ContactAdded` with the manifest that drops the device or after.
+#[test]
+fn a_contact_prekey_for_a_dropped_device_stays_in_no_order() {
+    for prekey_first in [true, false] {
+        let mut p = linked("ld-3", 2120);
+        let mut d = Node::new("ld-3-d", 2125);
+        let did = d.account.account_id;
+        let second = n_keys(2126);
+        let (m1, m2) = (manifest_with(&mut d, 2126, false, 0), manifest_with(&mut d, 2126, true, 10));
+        let set = account::own_aks(&d.store, &d.account).unwrap();
+        account::accept_manifest(&mut p.e.store, &m1, Some(&did), T0 + 5).unwrap();
+        account::add_contact(&mut p.e.store, &did, "Dee", &set, T0 + 5, &mut rng()).unwrap();
+        drain(&mut p, T0 + 10);
+        let (rec, _) = hp_identity::prekey::create_spk(&second.dsk, second.device_id, 1, T0 / 1000, &mut rng()).unwrap();
+        let record = hp_wire::PrekeyRecord::decode(&rec).unwrap();
+        let (oe, on) = (own_e(&p), own_n(&p));
+        let op = SyncOp { id: OpId { counter: 90, device_id: oe.device }, body: SyncBody::ContactPrekey { account_id: did, record } };
+        let count = |p: &Pair| -> i64 { p.n_store.conn().query_row("SELECT count(*) FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&did[..], &second.device_id[..]], |r| r.get(0)).unwrap() };
+        let gives = |p: &mut Pair| {
+            syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op), None, T0 + 35, &mut rng()).unwrap();
+        };
+        if prekey_first {
+            gives(&mut p);
+            assert_eq!(count(&p), 1, "control: taken while the device is listed");
+        }
+        syncstore::remove_contact_with_op(&mut p.e.store, &p.e.account, &did, T0 + 20, &mut rng()).unwrap();
+        account::accept_manifest(&mut p.e.store, &m2, Some(&did), T0 + 30).unwrap();
+        account::add_contact(&mut p.e.store, &did, "Dee", &set, T0 + 30, &mut rng()).unwrap();
+        drain(&mut p, T0 + 40);
+        assert!(account::load_manifest(&p.n_store, &did).unwrap().unwrap().1 == m2, "control: N has the second one");
+        if !prekey_first {
+            gives(&mut p);
+        }
+        assert_eq!(count(&p), 0, "prekey first {prekey_first}");
+    }
+}
+
 /// N accepted a request that claims to be D, with D's device id and another DIK (M1a §6.9). Then E
 /// adds the real D, and N gets the `ContactAdded`. The request's session never stood under D's
 /// account, and the op neither puts it there nor ends it (orch, 8005889815, point 7): it ends with

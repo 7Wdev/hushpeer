@@ -16923,6 +16923,96 @@ mod contact_setup_tests {
         }
     }
 
+    /// The lead's review of the op kinds (orch, 8005479761): an own other device adds C, which is a
+    /// contact here already, with a newer manifest of C's: C lost device C1 and has C2 now. The op
+    /// does here what the manifest itself would do: C1's session goes from memory too, or the next
+    /// commit would write it back; so do its rows; what C1 never acknowledged goes to C2; and a
+    /// request that claimed to be C's device C2 is proven (M1a §6.9).
+    #[test]
+    fn a_contact_added_with_a_newer_manifest_drops_the_lost_device_here() {
+        let mut o = linked("cs-lost", 381);
+        let mut c = contact(&mut o, "cs-lost", 382);
+        let (ca, cd) = (c.acc.account_id, c.acc.device.device_id);
+        let now = T0 + 60_000;
+        let (c2, rec2, m2) = second_device(&mut c, 383, now);
+        let aks = account::own_aks(&c.store, &c.acc).unwrap();
+        let (m1v, m1) = account::load_manifest(&c.store, &ca).unwrap().unwrap();
+        account::accept_manifest(&mut o.store_e, &m1, Some(&ca), now).unwrap();
+        account::accept_prekey(&mut o.store_e, &ca, &account::own_prekey_record(&c.store).unwrap(), now).unwrap();
+        account::add_contact(&mut o.store_e, &ca, "Cee", &aks, now, &mut o.rng).unwrap();
+        // C's manifest that revokes C1
+        let listed = hp_identity::manifest::verify_manifest(&m2, Some(&ca)).unwrap();
+        let entry = listed.devices.iter().find(|d| d.device_id == c2.device_id).unwrap().clone();
+        let dh: [u8; 16] = hp_crypto::hash(&entry.dik_pub[..])[..16].try_into().unwrap();
+        let aik = c.acc.aik(&c.store, &mut c.vault, &mut NoAuth).unwrap();
+        let m3 = build_manifest(&aik.aik, vec![entry], vec![cd], m1v.version, 3, &mut o.rng).unwrap();
+        // and a request in C's name from C2, not proven yet
+        let p = [0xF3u8; 32];
+        o.store_e
+            .conn()
+            .execute(
+                "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, added_ms, claimed_account_id) VALUES (?1, 'Cee', 'cee', 0, 1, ?2, ?3, ?4, 5, ?5)",
+                params![&p[..], (now + 86_400_000) as i64, &c2.device_id[..], &dh[..], &ca[..]],
+            )
+            .unwrap();
+        // N adds C with that manifest, later than this device did (its op's counter is above E's)
+        o.store_n.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, 100) ON CONFLICT (id) DO UPDATE SET counter = 100", []).unwrap();
+        account::accept_manifest(&mut o.store_n, &m3, Some(&ca), now).unwrap();
+        account::accept_prekey(&mut o.store_n, &ca, &rec2, now).unwrap();
+        account::add_contact(&mut o.store_n, &ca, "Cee", &aks, now + 1, &mut o.rng).unwrap();
+        let ops: Vec<Vec<u8>> = syncstore::waiting(&o.store_n, &o.e.device.device_id).unwrap().into_iter().map(|w| w.op.expect("rebuilt").encode().unwrap().to_vec()).collect();
+        let vault = vault_e(&mut o);
+        let (mut eng, mut rt, _mer, _evr) = start(&o.dirs[0], vault, now + 2, 384);
+        let ev = eng.ev.clone();
+        let mut rng = TestRng::seeded(385);
+        eng.tick(now + 2);
+        eng.commit_and_release();
+        let live = eng.live.as_mut().unwrap();
+        assert!(live.dev.active_session(&ca, &cd).is_some(), "control: a session with C1");
+        assert_eq!(live.dev.unproven().get(&p), Some(&ca), "control: the request is open");
+        let asked = live.send_obj(&ca, ctype::TEXT, b"are you there?".to_vec(), now + 3, &mut rng).unwrap();
+        live.dirty = true;
+        eng.commit_and_release();
+        assert!(rows_to(&outbox(&eng.live.as_ref().unwrap().store), &ca, &cd) > 0, "control: rows for C1");
+        let live = eng.live.as_mut().unwrap();
+        assert!(!ops.is_empty() && !live.manifest_not_queued() && live.repair.has_key(), "control: N's ops are taken: {}", ops.len());
+        for op in ops {
+            live.repair.heard(o.n.device.device_id, op);
+        }
+        live.repair_step(now + 4, &mut rng, &ev);
+        live.dirty = true;
+        eng.commit_and_release();
+        for restart in [false, true] {
+            if restart {
+                let vault = kill(eng);
+                let (e, r, _mer, _evr) = start(&o.dirs[0], vault, now + 5, 386);
+                (eng, rt) = (e, r);
+            }
+            let live = eng.live.as_ref().unwrap();
+            assert!(account::load_manifest(&live.store, &ca).unwrap().unwrap().1 == m3, "control: the op brought it");
+            assert_eq!(live.dev.active_session(&ca, &cd), None, "restart {restart}: C1's session is gone here");
+            let n: i64 = live.store.conn().query_row("SELECT count(*) FROM session WHERE peer_device_id = ?1", [&cd[..]], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "restart {restart}: and in the store");
+            let rows = outbox(&live.store);
+            assert_eq!(rows_to(&rows, &ca, &cd), 0, "restart {restart}: nothing waits for C1");
+            assert!(rows_to(&rows, &ca, &c2.device_id) > 0, "restart {restart}: the setup goes to C2");
+            let due: i64 = live
+                .store
+                .conn()
+                .query_row(
+                    "SELECT (SELECT count(*) FROM forward_out WHERE to_device = ?1 AND message_id = ?2) + (SELECT count(*) FROM outbox WHERE to_device = ?1 AND message_id = ?2)",
+                    params![&c2.device_id[..], &asked[..]],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(due > 0, "restart {restart}: what C1 never acknowledged goes to C2");
+            assert!(live.dev.unproven().is_empty() && account::unproven(&live.store).unwrap().is_empty(), "restart {restart}: the request is proven");
+        }
+        let _ = kill(eng);
+        drop(rt);
+        cleanup(o, c);
+    }
+
     /// Orch (7945099729, question 2): `SetSetting(DisplayName)` changes the account's name, in
     /// memory at once and after a restart, and on the other own device by the op.
     #[test]

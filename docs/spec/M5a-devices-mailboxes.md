@@ -375,7 +375,7 @@ Sync bundles are addressed to the receiving own device's device tag and up to 3 
 
 | Op (`kind`) | Key | Effect on the receiving device |
 |---|---|---|
-| `ContactAdded` | `account_id` | Store the contact, its manifest and its newest address key sets (carried in the op). Then set up sessions to its devices when it first sends to them (M1b). |
+| `ContactAdded` | `account_id` | Store the contact, its manifest and its newest address key sets (carried in the op). Then set up sessions to its devices when it first sends to them (M1b). Its manifest does here what any newer manifest of the contact does (M1a §5.3, §4.5): the devices it drops go with their sessions and what waits for them, and what they never acknowledged goes to the contact's other devices. It also settles requests that claim to be this contact (M1a §6.9). |
 | `ContactPrekey` | `account_id`, `device_id` | One prekey record of the contact, checked against its stored manifest as M1b checks a record from the contact itself. One op per record, because a `ContactAdded` with 8 records would not fit one content object (§7.4). *Provisional, for orch.* |
 | `ContactUpdate` | `account_id` | Nickname, verified flag. |
 | `ContactRemoved` | `account_id` | Delete the contact and its sessions, what §4.5 keeps for it (B9), and the finished join by its invite; a join under way by a new invite of it stays, with its session (M1a §6.9); tombstone. |
