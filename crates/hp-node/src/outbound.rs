@@ -125,7 +125,7 @@ mod tests {
         let chunk = Envelope::Chunk(ContentChunk { content_id: [4; 16], index: 1, count: 9, sealed: Box::new([5; hp_wire::consts::CONTENT_CHUNK_DATA_LEN + 16]) }).encode().unwrap();
         let all = [
             (ratchet, vec![K::Device, K::Invite, K::Reply]),
-            (chunk, vec![K::Account, K::Invite, K::Reply]),
+            (chunk, vec![K::Device, K::Account, K::Invite, K::Reply]),
             (fragment(ETYPE_SETUP, 7_176), vec![K::Device]),
             (fragment(ETYPE_REQUEST, 9_326), vec![K::Invite]),
             (fragment(ETYPE_INVITE_BUNDLE, 7_185), vec![K::Lan]),

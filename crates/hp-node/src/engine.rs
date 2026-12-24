@@ -1637,6 +1637,8 @@ impl Engine {
         if let Err(e) = hp_identity::covers::keep_old(&mut live.store, &live.account, now_ms, &mut *self.plat.rng) {
             trace(format_args!("old tags: {e:?}"));
         }
+        // an interim route goes with its keys when its time is over (M1a §6.6)
+        let _ = live.store.conn().execute("DELETE FROM contact_route WHERE until_ms < ?1", [now_ms as i64]);
         live.covers = live.load_covers(now_ms);
         live.own_mbox_tags = live.load_own_mbox_tags(now_ms);
         tags.extend(live.old_own_tags(now_ms));
@@ -3224,6 +3226,7 @@ impl Engine {
         };
         // the keys of the covers, by tag: a burst goes to a few tags
         let mut covers: HashMap<([u8; 8], bool), Option<Arc<CoverKey>>> = HashMap::new();
+        let mut no_way: Vec<i64> = Vec::new();
         // one bundle of it at a time, and only while nothing else is built or waits for postage. The
         // next one comes with the commit that stores this one
         let mut free = live.building.is_empty() && live.stamping.is_empty() && live.late.idle();
@@ -3245,9 +3248,18 @@ impl Engine {
                 None => to_acc.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok()).and_then(|a| live.address(&a, to_dev.as_deref().and_then(|d| <[u8; 16]>::try_from(d).ok()), now)),
             };
             let Some(tag0) = tag0 else { continue };
-            // none: a setup to a contact without its address key set, or a route that is gone
-            let key = || live.cover_for(&tag0, kind, to_acc_id.as_ref(), to_dev.as_deref().and_then(|d| d.try_into().ok()), now).map(Arc::new);
-            let Some(cover) = covers.entry((tag0, kind == KIND_SETUP)).or_insert_with(key).clone() else { continue };
+            let dev_id: Option<[u8; 16]> = to_dev.as_deref().and_then(|d| d.try_into().ok());
+            let mut key = |tag0: &[u8; 8]| covers.entry((*tag0, kind == KIND_SETUP)).or_insert_with(|| live.cover_for(tag0, kind, to_acc_id.as_ref(), dev_id.as_ref(), now).map(Arc::new)).clone();
+            // none for a stored tag: its route is gone. Then by the contact's address, if it has one
+            let found = key(&tag0).map(|k| (tag0, k)).or_else(|| if addressed { None } else { live.address(&to_acc_id?, dev_id, now).and_then(|t| Some((t, key(&t)?))) });
+            let Some((tag0, cover)) = found else {
+                // a setup to a contact without its address key set waits; a row for a route that is gone
+                // has nowhere to go, and goes once its bundle would have run out
+                if !addressed && now > (created.max(0) as u64).saturating_add(outbound::LIFETIME_MS) {
+                    no_way.push(row);
+                }
+                continue;
+            };
             let ack = ack.and_then(|s| live.store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &s).ok()).and_then(|v| <[u8; 16]>::try_from(v.expose_secret()).ok());
             // M5a §5.3 (HLD §8.4): a bundle to an account, of the usual lifetime, carries up to 3
             // of its mailbox tags in slots 1 to 3 and the mailbox lifetime, less the expiry jitter
@@ -3304,6 +3316,9 @@ impl Engine {
             live.building.insert(row);
             live.building_env.insert(row, Box::new(env));
             jobs.push((row, env, (tag0, cover), mbox, ack, expiry, direct, keys));
+        }
+        for row in no_way {
+            let _ = live.store.conn().execute("DELETE FROM outbox WHERE out_id = ?1", [row]);
         }
         // a request's fragments are in `jobs` once the step that queued them has committed: until
         // then its own postage counts as still being minted
@@ -9824,8 +9839,8 @@ mod linkonly_tests {
             hp_session::store::commit_rows(&mut live.store, &mut live.dev, rows, t, &mut *eng.plat.rng, |_| Ok(())).unwrap();
         };
         let old: BTreeSet<Vec<u8>> = setup.iter().flat_map(|r| shown(&r.envelope)).collect();
-        // the same day, eleven minutes on: the same pieces, under the same tag
-        let t = day0 + 11 * 60_000;
+        // the same day, thirteen minutes on: the same pieces, under the same tag
+        let t = day0 + 13 * 60_000;
         let rows = say(&mut eng, "same day", t);
         store(&mut eng, &rows, t);
         let again: Vec<_> = rows.iter().filter(|r| r.kind == super::KIND_SETUP).collect();
@@ -13611,6 +13626,9 @@ mod revoke_step_tests {
         // the late bundles come in, and the late stamp (the fixture knows no address of B: a fixed
         // tag stands for it)
         eng.live.as_ref().unwrap().store.conn().execute("UPDATE outbox SET tag0 = ?1", [&[0xB; 8][..]]).unwrap();
+        // and a way there, with a cover for it
+        let route = crate::outbound::any_cover();
+        eng.live.as_mut().unwrap().store.transaction_with(|tx, seal| account::put_route_in(tx, seal, &mut TestRng::seeded(6), &[0xB; 32], &[0xB; 8], &route, u64::MAX >> 1)).unwrap();
         let old: Vec<[u8; 16]> = late.iter().map(|(_, b, _)| *b.bundle_id()).collect();
         eng.input(EngineInput::Built(late));
         eng.commit_and_release();

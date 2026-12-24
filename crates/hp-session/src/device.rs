@@ -76,7 +76,7 @@ pub enum Event {
     FragmentAck { object_id: [u8; 8], index: u8, ack: [u8; 16], slot0: Option<[u8; 8]> },
     /// A contact request whose fragments are complete, for a device that does not hold the invite
     /// PSK itself: the node passes it to `hp-identity` (M3 §5.6). Not a transcript record.
-    ContactRequest { request: Vec<u8>, acked: Acked },
+    ContactRequest { request: Vec<u8> },
     /// A sealed invite bundle carried as fragments on the LAN (M3 V8). Not a transcript record.
     InviteBundle { sealed: Vec<u8> },
     /// A `ReintroNotice` (M5a §6.3). Not a transcript record.
@@ -2065,7 +2065,7 @@ impl Device {
                     let psk = self.psk.get(&pid).map(|k| SecretBytes::from_array(*k.expose_secret()));
                     if psk.is_none() {
                         // the node's path: hp-identity validates and opens the request (M3 §5.6)
-                        ev.push(Event::ContactRequest { request: obj, acked: done.acked });
+                        ev.push(Event::ContactRequest { request: obj });
                         ev.push(Event::Recv { tag, result: "ok" });
                         return;
                     }

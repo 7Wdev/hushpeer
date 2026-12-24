@@ -260,7 +260,9 @@ def types_and_tags():
     s.op(f"deliver {long[3]} B1 under invite")
     long = s.text("B1", C, b"y" * 1000, 4)
     s.op(f"deliver {long[3]} C1 under reply")
-    s.op(f"deliver {long[0]} C1 under device")
+    s.note("a chunk goes under every tag but the LAN one: an own device sends its chunks under the other's device tag")
+    s.op(f"deliver {long[0]} C1 under lan")
+    s.op(f"deliver {long[1]} C1 under device")
     for i in long[:3]:
         s.op(f"deliver {i} C1 under reply")
     s.note("the type byte changed: the tag stays that of the type as emitted; no older layout is read as a new one")

@@ -56,7 +56,9 @@ impl Under {
     /// The table of M1b §6.7: whether an envelope of this type may come under such a tag.
     pub fn allows(&self, etype: u8) -> bool {
         match self.kind {
-            CoverKind::Device => matches!(etype, ETYPE_RATCHET | ETYPE_SETUP | ETYPE_REINTRO),
+            // a chunk from an own device goes under the device's tag: under the account's its sender
+            // would keep it as its own mail (M5a §4.1)
+            CoverKind::Device => matches!(etype, ETYPE_RATCHET | ETYPE_CHUNK | ETYPE_SETUP | ETYPE_REINTRO),
             CoverKind::Account => matches!(etype, ETYPE_CHUNK | ETYPE_REINTRO),
             CoverKind::Invite => matches!(etype, ETYPE_REQUEST | ETYPE_RATCHET | ETYPE_CHUNK),
             CoverKind::Reply => matches!(etype, ETYPE_RATCHET | ETYPE_CHUNK),

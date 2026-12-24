@@ -836,7 +836,7 @@ payload   = s ‖ (envelope ⊕ BLAKE3_keyed_xof(k_e, s, 400))                 #
 
   | Slot 0 is | In whose table | Envelope types |
   |---|---|---|
-  | a device tag | that device | `0x11` ratchet, `0x13` setup, `0x16` reintroduction |
+  | a device tag | that device | `0x11` ratchet, `0x13` setup, `0x16` reintroduction; `0x12` chunk: what one own device sends another goes under its device tag, chunks too (M5a §4.1) *(in place, found by the network tests, 2026-12-25)* |
   | an account tag | every device of the account | `0x12` chunk, `0x16` reintroduction |
   | an invite tag | the inviter's devices that listen on it (M1a §6.8), **never a joiner's** | `0x14` request; `0x11` and `0x12`: the joiner's first messages, manifest, prekey record and key set, until it has the inviter's address key set |
   | a reply tag | the requesting device | `0x11` and `0x12`: the acknowledgement, and the inviter's manifest, prekey record and key set, until it has the requester's |

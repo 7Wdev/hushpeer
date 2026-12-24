@@ -125,6 +125,44 @@ fn a_setup_waits_for_the_contacts_set() {
     assert!(l.cover_for(&[9; 8], 0, Some(&x), Some(&[1; 16]), now).is_none(), "nor anything under a tag nobody knows");
 }
 
+/// A row whose stored tag has no route any more goes by the contact's address; without one it goes away
+/// once its bundle would have run out, and doesn't lie there for good. A route ends with its time.
+#[test]
+fn a_row_without_a_route_finds_another_way_or_ends() {
+    let mut w = world("noroute", true);
+    let (ca, cd, now) = (w.c.acc.account_id, w.c.acc.device.device_id, w.now);
+    w.run();
+    let l = w.live();
+    l.store.conn().execute("DELETE FROM outbox", []).unwrap();
+    let mut r = OutRow::bare(hp_session::device::fragment(ETYPE_SETUP, &[1; 300]).unwrap()[0]);
+    (r.to_account, r.to_device, r.tag0) = (Some(ca), Some(cd), Some([0xEE; 8]));
+    l.out.push(r);
+    l.dirty = true;
+    w.eng.as_mut().unwrap().commit_and_release();
+    let l = w.live();
+    assert_eq!(l.building.len(), 1, "the contact's goes by its address");
+    let row = *l.building.first().unwrap();
+    assert_eq!(l.building_env[&row][0], ETYPE_SETUP);
+    // nobody's: it waits, and goes after three days
+    l.building.clear();
+    l.store.conn().execute("UPDATE outbox SET to_account = NULL, to_device = NULL", []).unwrap();
+    let left = |w: &mut World| w.count("SELECT count(*) FROM outbox WHERE ?1 = x''", &[]);
+    w.eng.as_mut().unwrap().build_pending(now + 3 * DAY - 1);
+    assert_eq!((left(&mut w), w.live().building.len()), (1, 0));
+    w.eng.as_mut().unwrap().build_pending(now + 3 * DAY + 60_000);
+    assert_eq!(left(&mut w), 0);
+    // a route's keys go with its time
+    let mut rng = TestRng::seeded(8);
+    let key = crate::outbound::any_cover();
+    let l = w.live();
+    for (a, until) in [(1u8, now - 1), (2, now + 1_000)] {
+        l.store.transaction_with(|tx, seal| account::put_route_in(tx, seal, &mut rng, &[a; 32], &[a; 8], &key, until)).unwrap();
+    }
+    w.eng.as_mut().unwrap().refresh_extra_tags();
+    let l = w.live();
+    assert!(account::route(&l.store, &[1; 32]).unwrap().is_none() && account::route(&l.store, &[2; 32]).unwrap().is_some());
+}
+
 /// Whose cover doesn't fit, or whose first tag this device doesn't have, is no envelope for it: it
 /// reaches no session and is carried on.
 #[test]
