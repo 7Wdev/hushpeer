@@ -32,8 +32,11 @@ pub(crate) struct Linking {
     /// Conversations copied by a history copy: their graph positions are rewritten once, when
     /// the copy ends.
     copied: BTreeSet<[u8; 32]>,
-    /// Own devices revoked since the last tick: a history copy to them ends.
+    /// Own devices revoked since the last tick: a history copy to them ends, and one from them.
     pub(crate) removed: Vec<[u8; 16]>,
+    /// For the start of the LAN links: this device was copying its history when it stopped, and the
+    /// new device looks for this identity, at this port ([`ELink::restore`]).
+    pub(crate) again: Option<(SecretBytes<32>, u16)>,
     /// The link manager holds this device's LAN identity (`Engine::sync_lan_hold`).
     lan_held: bool,
 }
@@ -116,6 +119,29 @@ pub(super) fn frame_route(plain: &[u8], has_account: bool) -> FrameRoute {
 }
 
 impl Engine {
+    /// At a start with an account, before the LAN links come up: a history copy that was under way
+    /// goes on, at whichever end this device is ([`crate::linkresume`]). A store that can't be read
+    /// there costs the copy, never the start.
+    pub(super) fn restore_copies(&mut self, now: u64) {
+        let Some(live) = self.live.as_mut() else { return };
+        let own = live.account.account_id;
+        match self.linking.e.restore(&mut live.store, &own, &live.account.device.dik, now) {
+            Ok(again) => self.linking.again = again,
+            Err(e) => trace(format_args!("devlink: copies not restored: {e:?}")),
+        }
+        match NLink::restore(&mut live.store, &own, now) {
+            Ok((n, outs)) => {
+                if n.is_some() || !outs.is_empty() {
+                    // their order is still E's, unless the copy had ended before
+                    self.linking.copied = crate::linkresume::in_copied(&live.store).unwrap_or_default().into_iter().collect();
+                }
+                self.linking.n = n;
+                self.dl_outs(outs, now);
+            }
+            Err(e) => trace(format_args!("devlink: the history copy was not restored: {e:?}")),
+        }
+    }
+
     /// The link commands of §8, and the refusals while a link is under way. `true` when `c` was
     /// one of them.
     pub(super) fn link_command(&mut self, id: CommandId, c: &Command, now: u64) -> bool {
@@ -366,8 +392,13 @@ impl Engine {
         }
         if let Some(live) = self.live.as_mut() {
             let own = live.account.account_id;
+            // by this device, and by an own manifest that came
+            self.linking.removed.append(&mut live.own_dropped);
             for d in std::mem::take(&mut self.linking.removed) {
                 outs.extend(self.linking.e.device_removed(&own, &d));
+                if let Some(n) = self.linking.n.as_mut() {
+                    outs.extend(n.device_removed(&d));
+                }
             }
             for d in std::mem::take(&mut live.own_seen) {
                 outs.extend(self.linking.e.seen_device(&own, &d));
@@ -418,6 +449,11 @@ impl Engine {
                             trace(format_args!("devlink: snapshot failed: {e:?}"));
                             queue.extend(self.linking.e.on_snapshot_failed(copy, &mut live.store, now));
                         }
+                    }
+                }
+                DlOut::Note(n) => {
+                    if let Some(live) = self.live.as_mut() {
+                        crate::devlink::note(&mut live.store, n);
                     }
                 }
                 DlOut::Publish { prekey } => self.publish_link(&prekey, now),

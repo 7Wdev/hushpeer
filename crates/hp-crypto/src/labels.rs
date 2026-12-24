@@ -131,6 +131,8 @@ pub const DEVLINK_SAS: Label = Label("hushpeer/v1/devlink/sas");
 pub const DEVLINK_RESUME: Label = Label("hushpeer/v1/devlink/resume");
 pub const DEVLINK_RESUME_ID: Label = Label("hushpeer/v1/devlink/resume-id");
 pub const DEVLINK_RESUME_KEY: Label = Label("hushpeer/v1/devlink/resume-key");
+/// M5a §2.7: `derive_key(label, resume_secret)`, the seed of E's LAN identity after a restart.
+pub const DEVLINK_RESUME_NODE: Label = Label("hushpeer/v1/devlink/resume-node");
 /// M5a §6.3: the `Reintroduce` object key.
 pub const IDENTITY_REINTRODUCE: Label = Label("hushpeer/v1/identity/reintroduce");
 /// M5a §6.3: `reintro_secret = derive_key(label, S ‖ TH)` of the contact request's session.
@@ -225,6 +227,7 @@ pub const ALL: &[Label] = &[
     DEVLINK_RESUME,
     DEVLINK_RESUME_ID,
     DEVLINK_RESUME_KEY,
+    DEVLINK_RESUME_NODE,
     IDENTITY_REINTRODUCE,
     IDENTITY_REINTRO_SECRET,
     IDENTITY_BACKUP_PIECE,

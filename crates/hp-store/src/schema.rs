@@ -326,6 +326,18 @@ mod tests {
         ] {
             assert!(ok(bad).is_err(), "{bad}");
         }
+        // §2.7: one copy per device at E, one in all at N
+        ok("INSERT INTO history_out (device_id, th_hs, port, what, last_ms) VALUES (zeroblob(16), zeroblob(32), 1, 2, 1)").unwrap();
+        ok("INSERT INTO history_out_conv (device_id, rank, conv_id) VALUES (zeroblob(16), 0, zeroblob(16))").unwrap();
+        ok("INSERT INTO history_in (id, th_hs, from_device, e_node, e_node_again, hints, last_ms) VALUES (1, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(32), x'', 1)").unwrap();
+        for bad in [
+            "INSERT INTO history_out (device_id, th_hs, port, what, last_ms) VALUES (zeroblob(16), zeroblob(32), 1, 2, 1)",
+            "UPDATE history_out SET what = 4",
+            "UPDATE history_out SET seen = zeroblob(15)",
+            "INSERT INTO history_in (id, th_hs, from_device, e_node, e_node_again, hints, last_ms) VALUES (2, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(32), x'', 1)",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
         // §4.5 (step 6b): the forwarding tables' keys and checks, and a message's ack mark
         ok("INSERT INTO forward_watch (new_device, account_id, device_id, since_ms) VALUES (zeroblob(16), zeroblob(32), zeroblob(16), 1)").unwrap();
         assert!(ok("INSERT INTO forward_watch (new_device, account_id, device_id, since_ms) VALUES (zeroblob(16), zeroblob(32), zeroblob(16), 2)").is_err());
@@ -391,7 +403,7 @@ mod tests {
         ok("INSERT INTO session_day (id, last_ms) VALUES (1, 1)").unwrap();
         assert!(ok("INSERT INTO session_day (id, last_ms) VALUES (2, 1)").is_err());
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "own_aks_lag", "own_rebuild", "own_again", "own_pair_key", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "identity_due", "pending_receipt", "link_contact_device", "held_setup", "prekey_waiting", "session_day", "session_number", "identity_sent"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "own_aks_lag", "own_rebuild", "own_again", "own_pair_key", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "identity_due", "pending_receipt", "link_contact_device", "held_setup", "prekey_waiting", "session_day", "session_number", "identity_sent", "history_out", "history_out_conv", "history_in"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }

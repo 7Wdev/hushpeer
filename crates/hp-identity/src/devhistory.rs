@@ -33,21 +33,24 @@
 //!   marker body, a Delete content object that keeps the parents, with the deleted flag; no
 //!   pieces and no reactions, as the store dropped them), because other messages may name it as
 //!   a parent and N's row must still decode as a graph node. Positions after
-//!   `upto` are then given again, in order. A message whose `Message` record N already
-//!   acknowledged and whose pieces were kept goes on unchanged: N holds it half received and must
-//!   finish it (a later sync carries the deletion).
-//! - The kept records live in E's memory only: after E restarts there is nothing to resume from,
-//!   and no resume is ever rebuilt from the store (the driver answers no `ResumeHello` then).
+//!   `upto` are then given again, in order. An `upto` inside a message is `BadRecord`,
+//!   in an ack too: N never acknowledges one (below).
+//! - **After a restart of E** ([`HistorySender::restored`]) the kept records are gone. The driver
+//!   stored, with each ack, up to where each conversation is with N ([`HistorySender::progress`]),
+//!   and the copy goes on behind that. N may have stored more than the last ack that E got to
+//!   store: those messages come again and N, which has them, leaves them out. Positions go on from
+//!   `Resume.upto`, whatever E had.
 //!
 //! **N.** Records are checked as they come (each body by `HistoryItem::from_record`; a message's
 //! `MessageMore` pieces follow it in order, with no gap, ending at `body_len`, and nothing comes
 //! between them).
 //! - **Acknowledgement:** N commits and acknowledges at `txn_records` records past the last ack
 //!   (`HISTORY_TXN_RECORDS`, 500 by default), or right after the record that brings their
-//!   encodings to `HISTORY_AHEAD_MAX / 2` (2 MiB) or more, whichever comes first. The counts
-//!   start again at every ack and after a resume (Q-M5a-29).
-//! - Only whole items are given to store: a message whose pieces continue past a commit stays
-//!   pending in memory, and is part of what a resume returns to.
+//!   encodings to `HISTORY_AHEAD_MAX / 2` (2 MiB) or more, whichever comes first, **but never
+//!   inside a message:** one that is due before a message's last piece comes right after that
+//!   piece. The counts start again at every ack and after a resume (Q-M5a-29).
+//! - So a commit holds whole items only and `upto` stands between two of them: a device that
+//!   restarts goes on from there with nothing but its store ([`HistoryReceiver::restored`]).
 //! - A `Message` whose whole body does not decode as a content object is refused: every stored
 //!   message must load as a graph node (`hp-session::store::load`), or the account would not open.
 //! - **Resume:** everything after the last commit is forgotten; `Resume.upto` is the committed
@@ -57,7 +60,7 @@
 //!
 //! Every failure is `LinkAborted(BadRecord)`; the driver sends the sealed `Abort`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use hp_wire::consts::{DEVLINK_RECORD_HEADER_LEN, DEVLINK_SEALED_PLAIN_MAX, HISTORY_AHEAD_MAX, HISTORY_TXN_RECORDS};
 use hp_wire::devlink::{AbortReason, Record, SealedInner};
@@ -101,6 +104,15 @@ pub struct ConvPlan {
     pub messages: u32,
 }
 
+/// What is left of a conversation after a restart of E ([`HistorySender::restored`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConvLeft {
+    /// Its id and how many messages are left, indexed from 0 again.
+    pub plan: ConvPlan,
+    /// `None`: not even its row is with N. Else how many of its messages are.
+    pub sent: Option<u32>,
+}
+
 /// What E loads next from its store and hands to [`HistorySender::push_row`] or
 /// [`HistorySender::push_message`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +128,8 @@ struct Conv {
     row_sent: bool,
     /// The next message index to send.
     next: u32,
+    /// Its messages that go in the tails phase.
+    tail: u32,
 }
 
 impl Conv {
@@ -136,8 +150,9 @@ struct Order {
 }
 
 impl Order {
-    fn new(plan: &[ConvPlan]) -> Self {
-        Self { convs: plan.iter().map(|&p| Conv { plan: p, row_sent: false, next: 0 }).collect(), tail_at: 0, rr_at: 0, rr_sent: 0, seek: None }
+    fn new(plan: &[ConvLeft]) -> Self {
+        let conv = |l: &ConvLeft| Conv { plan: l.plan, row_sent: l.sent.is_some(), next: 0, tail: HISTORY_TAIL.saturating_sub(l.sent.unwrap_or(0)) };
+        Self { convs: plan.iter().map(conv).collect(), tail_at: 0, rr_at: 0, rr_sent: 0, seek: None }
     }
 
     fn exhausted(&self) -> bool {
@@ -170,7 +185,7 @@ impl Order {
         while self.tail_at < self.convs.len() {
             let i = self.tail_at;
             let c = &self.convs[i];
-            if !c.row_sent || c.next < c.plan.messages.min(HISTORY_TAIL) {
+            if !c.row_sent || c.next < c.plan.messages.min(c.tail) {
                 return self.take(i);
             }
             self.tail_at += 1;
@@ -256,6 +271,14 @@ struct Queued {
     role: Role,
 }
 
+impl Queued {
+    /// Whether an item ends with this record, `next` being the one behind it: the only places
+    /// where N acknowledges.
+    fn ends_item(&self, next: Option<&Queued>) -> bool {
+        !matches!((self.role, next), (Role::Head | Role::More, Some(n)) if n.role == Role::More)
+    }
+}
+
 /// E's side of the history copy.
 pub struct HistorySender {
     order: Order,
@@ -278,6 +301,15 @@ pub struct HistorySender {
     /// Positions given so far (the last one).
     last_pos: u64,
     acked: u64,
+    /// Each unit loaded and not yet all with N, with its last record's position (the one before
+    /// it for a unit that gave no record), in order.
+    units: VecDeque<(u64, Unit)>,
+    /// The unit being loaded ([`Self::next_unit`]).
+    loading: Option<Unit>,
+    /// The newest unit of each conversation that is all with N, since [`Self::progress`] was asked.
+    progress: BTreeMap<usize, Unit>,
+    /// Restarted: nothing goes, and no ack is taken, before `Resume`.
+    waits: bool,
     end_sent: bool,
     done: bool,
 }
@@ -297,6 +329,13 @@ impl HistorySender {
 
     /// As [`Self::new`], for an N whose transactions hold `txn_records` records (measurement only).
     pub fn with_txn(plan: &[ConvPlan], txn_records: u32) -> Self {
+        let left: Vec<ConvLeft> = plan.iter().map(|&plan| ConvLeft { plan, sent: None }).collect();
+        Self { waits: false, ..Self::restored(&left, txn_records) }
+    }
+
+    /// The rest of a copy after a restart of E, in the first copy's order of conversations. It
+    /// sends nothing until N's `Resume` ([`Self::on_resume`]), which says where the positions go on.
+    pub fn restored(plan: &[ConvLeft], txn_records: u32) -> Self {
         Self {
             order: Order::new(plan),
             txn_records: txn_records.max(1),
@@ -309,16 +348,21 @@ impl HistorySender {
             outstanding: 0,
             last_pos: 0,
             acked: 0,
+            units: VecDeque::new(),
+            loading: None,
+            progress: BTreeMap::new(),
+            waits: true,
             end_sent: false,
             done: false,
         }
     }
 
-    /// N's ack rule, one more record of encoding `len`: whether it is an ack point.
-    fn count(&mut self, len: usize) {
+    /// N's ack rule, one more record of encoding `len`: whether it is an ack point. `ends`: an
+    /// item ends with it.
+    fn count(&mut self, len: usize, ends: bool) {
         self.since_recs += 1;
         self.since_bytes += len;
-        self.last_is_ack_point = self.since_recs >= self.txn_records || self.since_bytes >= HISTORY_AHEAD_MAX / 2;
+        self.last_is_ack_point = ends && (self.since_recs >= self.txn_records || self.since_bytes >= HISTORY_AHEAD_MAX / 2);
         if self.last_is_ack_point {
             self.since_recs = 0;
             self.since_bytes = 0;
@@ -333,15 +377,44 @@ impl HistorySender {
     /// Whether E should load more units now: the plan has more, and less than one full message
     /// is queued unsent.
     pub fn wants_units(&self) -> bool {
-        !self.done && !self.order.exhausted() && self.unsent.iter().map(|q| encoded_len(&q.rec)).sum::<usize>() < DEVLINK_SEALED_PLAIN_MAX
+        !self.done && !self.waits && !self.order.exhausted() && self.unsent.iter().map(|q| encoded_len(&q.rec)).sum::<usize>() < DEVLINK_SEALED_PLAIN_MAX
     }
 
-    /// The next unit to load, in the copy's order.
+    /// The next unit to load, in the copy's order. What is pushed until the next call is its; one
+    /// that gives no record (a message that is gone or expired) is not pushed at all.
     pub fn next_unit(&mut self) -> Option<Unit> {
-        if self.done {
+        self.loaded();
+        if self.done || self.waits {
             return None;
         }
-        self.order.next()
+        self.loading = self.order.next();
+        self.loading
+    }
+
+    /// The unit being loaded is all in the queue.
+    fn loaded(&mut self) {
+        if let Some(u) = self.loading.take() {
+            self.units.push_back((self.last_pos, u));
+            self.settle();
+        }
+    }
+
+    /// The units that are all with N, into `progress`.
+    fn settle(&mut self) {
+        while let Some((_, u)) = self.units.pop_front_if(|(p, _)| *p <= self.acked) {
+            let conv = match u {
+                Unit::Row { conv } | Unit::Message { conv, .. } => conv,
+            };
+            // a conversation's units go in its own order, seeks or not
+            self.progress.insert(conv, u);
+        }
+    }
+
+    /// The newest unit of each conversation that N has all of, for those where it moved since the
+    /// last call: what E stores, to go on behind it after a restart.
+    pub fn progress(&mut self) -> Vec<Unit> {
+        self.loaded();
+        core::mem::take(&mut self.progress).into_values().collect()
     }
 
     /// `HistorySeek` from N.
@@ -349,10 +422,10 @@ impl HistorySender {
         self.order.seek(conv_id);
     }
 
-    fn queue(&mut self, item: &HistoryItem, msg: Option<MsgKey>, role: Role) -> Result<()> {
+    fn queue(&mut self, item: &HistoryItem, msg: Option<MsgKey>, role: Role, ends: bool) -> Result<()> {
         let rec = item.to_record().map_err(|_| IdentityError::InvalidInput("history record"))?;
         self.last_pos += 1;
-        self.count(encoded_len(&rec));
+        self.count(encoded_len(&rec), ends);
         self.acks_at_last = 0;
         self.unsent.push_back(Queued { pos: self.last_pos, rec, msg, role });
         Ok(())
@@ -363,7 +436,7 @@ impl HistorySender {
         if !matches!(row, HistoryItem::Conversation { .. }) {
             return Err(IdentityError::InvalidInput("a conversation row"));
         }
-        self.queue(row, None, Role::Row)
+        self.queue(row, None, Role::Row, true)
     }
 
     /// A [`Unit::Message`]: the message with its whole body in `head.body` (`body_len` its
@@ -382,7 +455,7 @@ impl HistorySender {
         let first = head.body.len().min(RECORD_BODY_MAX - MESSAGE_HEAD_LEN);
         let mut h = head.clone();
         h.body = UserText(head.body.0[..first].to_vec());
-        self.queue(&HistoryItem::Message(h), key, Role::Head)?;
+        self.queue(&HistoryItem::Message(h), key, Role::Head, first == head.body.len())?;
         let mut off = first;
         while off < head.body.len() {
             let n = (head.body.len() - off).min(RECORD_BODY_MAX - MORE_HEAD);
@@ -392,20 +465,20 @@ impl HistorySender {
                 offset: u32::try_from(off).map_err(|_| IdentityError::InvalidInput("body offset"))?,
                 data: UserText(head.body.0[off..off + n].to_vec()),
             };
-            self.queue(&more, key, Role::More)?;
             off += n;
+            self.queue(&more, key, Role::More, off == head.body.len())?;
         }
         for r in reactions {
             if !matches!(r, HistoryItem::Reaction { .. }) {
                 return Err(IdentityError::InvalidInput("a reaction"));
             }
-            self.queue(r, key, Role::Reaction)?;
+            self.queue(r, key, Role::Reaction, true)?;
         }
         for p in parents {
             if !matches!(p, HistoryItem::ParentEdge { .. }) {
                 return Err(IdentityError::InvalidInput("a parent edge"));
             }
-            self.queue(p, key, Role::Edge)?;
+            self.queue(p, key, Role::Edge, true)?;
         }
         Ok(())
     }
@@ -414,7 +487,7 @@ impl HistorySender {
     /// When the plan is done and every record has been sent, it is `HistoryEnd`, once (again
     /// after a resume).
     pub fn next_message(&mut self) -> Option<SealedInner> {
-        if self.done {
+        if self.done || self.waits {
             return None;
         }
         if self.unsent.is_empty() {
@@ -456,15 +529,20 @@ impl HistorySender {
 
     /// `HistoryAck { upto }`: never backwards, never past what was sent.
     pub fn on_ack(&mut self, upto: u64) -> Result<Acked> {
-        if self.done || upto < self.acked || upto > self.sent_upto() {
+        if self.done || self.waits || upto < self.acked || upto > self.sent_upto() {
             return Err(bad());
         }
+        self.loaded();
         while self.inflight.front().is_some_and(|q| q.pos <= upto) {
             if let Some(q) = self.inflight.pop_front() {
                 self.outstanding -= encoded_len(&q.rec);
             }
         }
+        if self.inflight.front().or(self.unsent.front()).is_some_and(|q| q.role == Role::More) {
+            return Err(bad()); // inside a message: N's rule waits for its last piece
+        }
         self.acked = upto;
+        self.settle();
         // every ack at the current last position counts, also one that comes before every unit is
         // loaded (the stand-in's y1: the units left may all have expired, so no record follows)
         if upto == self.last_pos {
@@ -484,9 +562,17 @@ impl HistorySender {
     /// store holds now for each kept message whose `Message` record is after `upto` (see the
     /// module docs); positions after `upto` are given again.
     pub fn on_resume(&mut self, upto: u64, mut fresh: impl FnMut(&[u8; 16], &[u8; 8]) -> Fresh) -> Result<()> {
+        if self.waits {
+            // after a restart: nothing was kept, and the units behind what N had go next
+            self.waits = false;
+            self.acked = upto;
+            self.last_pos = upto;
+            return Ok(());
+        }
         if self.done || upto < self.acked || upto > self.sent_upto() {
             return Err(bad());
         }
+        self.loaded();
         let mut kept: Vec<Queued> = Vec::new();
         while let Some(q) = self.inflight.pop_front() {
             if q.pos > upto {
@@ -494,6 +580,12 @@ impl HistorySender {
             }
         }
         kept.extend(self.unsent.drain(..));
+        if kept.first().is_some_and(|q| q.role == Role::More) {
+            return Err(bad()); // inside a message: N never acknowledged that
+        }
+        // what N has all of, by the positions of before; then the others' new ones, below
+        self.acked = upto;
+        self.settle();
         // a message's records come together (head, pieces, reactions, edges); its head decides
         let mut out: VecDeque<Queued> = VecDeque::new();
         let mut verdict: Option<(MsgKey, Fresh)> = None;
@@ -526,6 +618,10 @@ impl HistorySender {
                 out.push_back(q);
             }
         }
+        // a unit ends with its last record that is still sent
+        for (p, _) in self.units.iter_mut() {
+            *p = upto + out.partition_point(|q| q.pos <= *p) as u64;
+        }
         let mut pos = upto;
         for q in out.iter_mut() {
             pos += 1;
@@ -536,14 +632,14 @@ impl HistorySender {
         self.since_recs = 0;
         self.since_bytes = 0;
         self.last_is_ack_point = false;
-        for q in &out {
-            self.count(encoded_len(&q.rec));
+        for (i, q) in out.iter().enumerate() {
+            self.count(encoded_len(&q.rec), q.ends_item(out.get(i + 1)));
         }
         self.acks_at_last = 0;
         self.unsent = out;
         self.outstanding = 0;
-        self.acked = upto;
         self.end_sent = false;
+        self.settle();
         Ok(())
     }
 
@@ -567,7 +663,6 @@ fn whole(head: &MessageHead) -> Result<()> {
 }
 
 /// A message whose `MessageMore` pieces are still coming.
-#[derive(Clone)]
 struct Pending {
     head: MessageHead,
 }
@@ -598,10 +693,9 @@ pub struct HistoryReceiver {
     since_bytes: usize,
     pending: Option<Pending>,
     batch: Vec<HistoryItem>,
-    /// The ack points made and not yet reported committed: (upto, pending then).
-    marks: VecDeque<(u64, Option<Pending>)>,
+    /// The ack points made and not yet reported committed.
+    marks: VecDeque<u64>,
     committed_pos: u64,
-    committed_pending: Option<Pending>,
     ended: bool,
 }
 
@@ -630,9 +724,13 @@ impl HistoryReceiver {
             batch: Vec::new(),
             marks: VecDeque::new(),
             committed_pos: 0,
-            committed_pending: None,
             ended: false,
         }
+    }
+
+    /// After a restart of N, whose store has everything up to `upto` ([`Commit::upto`]).
+    pub fn restored(upto: u64, txn_records: u32) -> Self {
+        Self { pos: upto, committed_pos: upto, ..Self::new(txn_records) }
     }
 
     fn one(&mut self, rec: &Record) -> Result<()> {
@@ -683,9 +781,9 @@ impl HistoryReceiver {
             self.pos += 1;
             self.since_records += 1;
             self.since_bytes += encoded_len(r);
-            if self.since_records >= self.txn_records || self.since_bytes >= HISTORY_AHEAD_MAX / 2 {
+            if self.pending.is_none() && (self.since_records >= self.txn_records || self.since_bytes >= HISTORY_AHEAD_MAX / 2) {
                 out.push(Commit { items: core::mem::take(&mut self.batch), upto: self.pos, last: false });
-                self.marks.push_back((self.pos, self.pending.clone()));
+                self.marks.push_back(self.pos);
                 self.since_records = 0;
                 self.since_bytes = 0;
             }
@@ -700,25 +798,24 @@ impl HistoryReceiver {
             return Err(bad());
         }
         self.ended = true;
-        self.marks.push_back((count, None));
+        self.marks.push_back(count);
         Ok(Commit { items: core::mem::take(&mut self.batch), upto: count, last: true })
     }
 
     /// The commit of `upto` is in the store: a resume will start from it.
     pub fn committed(&mut self, upto: u64) -> Result<()> {
-        let Some((u, pending)) = self.marks.pop_front() else { return Err(IdentityError::InvalidInput("no commit pending")) };
+        let Some(u) = self.marks.pop_front() else { return Err(IdentityError::InvalidInput("no commit pending")) };
         if u != upto {
             return Err(IdentityError::InvalidInput("commits reported out of order"));
         }
         self.committed_pos = u;
-        self.committed_pending = pending;
         Ok(())
     }
 
     /// After a drop: forgets everything past the last commit and returns `Resume.upto`.
     pub fn resume_upto(&mut self) -> u64 {
         self.pos = self.committed_pos;
-        self.pending = self.committed_pending.clone();
+        self.pending = None;
         self.batch.clear();
         self.marks.clear();
         self.since_records = 0;
