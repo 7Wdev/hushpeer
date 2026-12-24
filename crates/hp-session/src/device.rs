@@ -1811,7 +1811,8 @@ impl Device {
             return;
         }
         let c = c.to_vec();
-        let id = message_id(&sender_account, &sender_device, &c);
+        // an unproven sender's own name for it: the id may go out as a parent
+        let id = message_id(self.unproven.get(&sender_account).unwrap_or(&sender_account), &sender_device, &c);
         let g = self.graphs.entry(conv).or_default();
         let node = Node { sent_ms: obj.sent_ms, parents: obj.parents.clone(), sender_account, sender_device, content: c.clone() };
         if g.add(id, node.clone()) {
