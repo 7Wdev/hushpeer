@@ -741,7 +741,7 @@ Fragment `i`, `1..=32`:
 - **When fragment 0 comes,** from any bringer, and fits its `object_id`: every unchecked object with this type and `object_id` ends, whoever brought it. Of what fits the list one fragment stays for each `index`, the one that came first; the rest goes and leaves `seen_envelope`. What had found no room is worth another try now (§6.3).
   - *Whose it is then:* whoever brought most of the fragments that stay, fragment 0 included. A copy that doesn't stay counts for nobody: otherwise a contact who carried a setup could bring its copies again, take it over and push it out within its own share *(the reference, 8021316714 point 7)*. With a tie it goes to the one of them whose first fragment that stays came first.
   - *Its place:* the unchecked objects end first, and their places are free. Then the checked one counts as a new object of its owner, by the rules below. Whoever brought more than fragment 0 had an unchecked object, whose place is free now. So something is drawn only if the owner brought fragment 0 alone: when its share is full with other objects, or when it's an account and accounts own 48 already.
-  - *Its times:* its first fragment is the earliest one that stays.
+  - *Its times:* its first fragment is the earliest one that stays, for the 144 h. The 72 h count from the latest arrival among those that stay, fragment 0 included.
 - **Checked:** a fragment that comes is compared with the list at once.
 - **The order of the checks,** and what `RECV` says. Nothing here ends or changes an object unless it says so, and an object that ends has no record of its own.
   1. The cover (§6.7), then `seen_envelope` (`dup`).
@@ -841,7 +841,7 @@ payload   = s ‖ (envelope ⊕ BLAKE3_keyed_xof(k_e, s, 400))                 #
   | the LAN tag of an invite bundle | a joiner that waits for the bundle, never the inviter | `0x15` |
 
   - *A joiner doesn't listen on the invite's tag.* With a reusable link it would take other people's requests into its 32 places. It gets the bundle under the LAN tag, or from an anchor (M4 §15.4).
-  - *A setup never goes under an invite's or a reply tag.* The rows of a setup to a contact whose address key set isn't here yet wait, unbuilt, until it is. Before, they took the contact's stored tag like any other row, and only one device there can do anything with that one.
+  - *A setup never goes under an invite's or a reply tag.* The rows of a setup to a contact whose address key set isn't here yet wait, unbuilt, until it is. Before, they took the contact's stored tag like any other row, and only one device there can do anything with that one. *To be held by a test:* a first contact with two devices on either side; in the end every device has a session with each of the others, and no row is left waiting *(orch, 8022484347)*.
   - *What the tag doesn't say:* which session opens an envelope. A contact that hasn't the set yet writes in its session under the invite's tag.
 - **There is no other kind** of tag in slot 0 of a bundle with an envelope. A mailbox tag is only ever in slots 1 to 3, and the key is that of slot 0 there, too. An own device that is behind the own set is addressed, and covered, with the key that it knows (M5a §4.3).
 - **The order when a bundle is built:** the five tags first, with `ack_t` in slot 4; then the cover, which needs them; then `bundle_id`, which covers both; then the postage, which is over `bundle_id`.
@@ -896,7 +896,7 @@ ack_commit  = BLAKE3(ack_t)[0..8]                                      # slot 4
 - **What is done about these** *(orch, 8021316714)*:
   1. With fewer than 3 mailboxes the spare slots are **random**, as those of an account without any (`claude/m5a-spare-slots`, before the cover; M5a §5.3).
   2. **Every** expiry gets the random part of up to 6 h, not only one with mailbox tags (the same branch).
-  3. The time to a setup's next copy is drawn between `SETUP_RESEND · 2ᵏ` and a quarter more. It comes with the cover, since it changes what the generator gives after it: 8 bytes as a big-endian number `x` whenever the time starts again (§3.7 rule 4), and the copy goes once `d + (x mod (⌊d / 4⌋ + 1))` ms have passed, `d = min(SETUP_RESEND · 2ᵏ, 1 day)`. *What bounds the copies stays the 3 days of §3.7 rule 4, not their number:* a peer that's gone gets 8 or 9 of them after the last envelope, the last at most 72 h after it. With its own 72 h on the way it arrives at most 144 h after the setup first went, so within the 144 h of an object that began with the first copy (§6.4), if the one envelope went with the setup. Nine copies in any case would go on for up to 83 h and could come too late.
+  3. The time to a setup's next copy is drawn between `SETUP_RESEND · 2ᵏ` and a quarter more. It comes with the cover, since it changes what the generator gives after it: a number `x` of 8 bytes, big-endian, is drawn each time the setup goes, and the next copy goes once `d + (x mod (⌊d / 4⌋ + 1))` ms have passed since, `d = min(SETUP_RESEND · 2ᵏ, 1 day)` with the step `k` that holds then. *When exactly (orch, 8022590840 point 5):* for every session that this device starts, a contact request's and one with an own device included, as the last draw of making it, right after `F` is encrypted and before anything for another recipient; and with each copy, right after its fragments are emitted. `x` is stored with the session. A clock that is read earlier than the last copy starts the time again (§3.7 rule 4), but keeps `x`: nothing is drawn by just looking at the clock. *What bounds the copies stays the 3 days of §3.7 rule 4, not their number:* a peer that's gone gets 8 or 9 of them after the last envelope, the last at most 72 h after it. With its own 72 h on the way it arrives at most 144 h after the setup first went, so within the 144 h of an object that began with the first copy (§6.4), if the one envelope went with the setup. Nine copies in any case would go on for up to 83 h and could come too late.
 
 **What it does**
 
@@ -1140,7 +1140,8 @@ device <D> account <hex32> device_id <hex16> dik_seed <hex32> spk_id <u32> spk_s
 <t_ms> deliver <ref> <D_to> via account <hex32>   # who brought it (§6.4): a bound link of that account,
 <t_ms> deliver <ref> <D_to> via link <u64>        # or another link; without either, nobody knows
 <t_ms> deliver_changed <ref> <D_to> byte <n> xor <hex2>   # envelope <ref> with its byte <n> changed
-<t_ms> pieces <D_to> object <hex16> count <n> pieces <k> [via …]   # the first k fragments of a made-up setup
+<t_ms> deliver <ref> <D_to> [via …] under <tag>   # what kind of tag it came under (§6.7), with the cover only: device | account | invite | reply | lan
+<t_ms> pieces <D_to> object <hex16> count <n> pieces <k> [via …]   # the first k fragments of a made-up setup; with the cover's layout see below
 <t_ms> pending <D>                         # writes D's pending fragment objects
 # only in the scripts of m1-scripts/s37 (its README says more):
 <t_ms> prekey <D> spk_id <u32> spk_seed <hex32>   # a newer prekey of D, which every device knows at once; D keeps the older ones
@@ -1149,6 +1150,10 @@ device <D> account <hex32> device_id <hex16> dik_seed <hex32> spk_id <u32> spk_s
 <t_ms> clock <D> offset_ms <int>           # from here on, the clock behind D's session numbers (§3.7 rule 1) is this far off
 ```
 
+- **With the cover** *(orch, 8022590840 point 6; text, not built)*. Scripts know no tags and no cover: `EMIT` is the bare envelope, and a `deliver` hands it over as if its cover had come off. What the tag decides is said by `under`:
+  - Without it, an envelope came under the tag that belongs to its type: `0x11`, `0x13` and `0x16` a device tag, `0x12` the account's, `0x14` an invite's, `0x15` the LAN tag. So the older scripts stay as they are. What the table in §6.7 doesn't allow gives `RECV <ref> Malformed`.
+  - `under` comes last in a line, after `via`, and may also follow `deliver_changed` and `pieces`.
+  - `pieces <D_to> object <hex16> count <n> pieces <which> [type <hex2>] [wrong <hex2>] [via …] [under …]`: fragments of a made-up object. It has `total_len = 387 + 378 (n − 1)`, the longest for that `count`. Its first 8 bytes are the label `<hex16>`, all others are zero. The list and the `object_id` are worked out from that as in §6.4, and the records name the object by that `object_id`, not by the label. `<which>` is a number `k` for the fragments 0 to `k − 1`, or `<i>-<j>` for those from `i` to `j`, both included, one after the other. `type` is `13` if it isn't given. `wrong <hex2>`: the last byte of each of these fragments is changed by an exclusive or with it, after the list and the `object_id` were worked out. So a fragment 0 no longer fits its `object_id`, and any other one no longer fits the list.
 - `<ref>` is the 0-based number of an envelope in the order envelopes were emitted by `setup`, `invite_setup`, `send` and `tick` lines (a tick emits the copies of §3.7 rule 4). Fragments, chunks and ratchet messages are numbered alike.
 - A `deliver` may name the same `<ref>` twice (duplication) and in any order (reordering).
 - Every script runs with all rules, but for one with the line `rule5 off`: `skip_limit` tests the limit itself, which rule 5 never lets a device reach.
@@ -1184,6 +1189,18 @@ script <name> seed <u64>
   - per pointer: `ck`, at the sender only *(Q-R6)*.
 
   Secret values appear only in test transcripts.
+
+### 13.3a Vectors for what no transcript shows *(orch, 8022590840 point 7; text, not built)*
+
+`docs/spec/m1-scripts/cover.kat`: one case to a line, `<function> <input>=<hex> … -> <output>=<hex> …`. The reference writes the inputs from this text. Both implementations work out the outputs on their own, and only then are they compared, as with `m5a-devlink.kat`. Integers are written as the bytes that go into the function.
+
+| Function | Inputs | Outputs | At least these cases |
+|---|---|---|---|
+| `cover` | `kind`, `secret`, `ctx`, `epoch`, `tags` (40 B), `envelope` (400 B) | `k_s`, `k_e`, `s`, `payload` (408 B) | each of the five kinds; the same envelope with one other tag in slot 3; epoch 0 and a large one |
+| `uncover` | the same without `envelope`, `payload` | `envelope`, or `none` | one that fits; one bit changed in `s`, in the envelope's bytes, in slot 0 and in slot 4 |
+| `ack` | `ack_secret`, `slot0` | `ack_t`, `ack_commit` | two tags for one secret |
+| `fragments` | `type`, the object | every `h_i`, `object_id`, every fragment (400 B) | 1, 387 and 388 B; 7 176 B; 9 326 B; 12 483 B |
+| `reply_tag` | `reply_key` | `reply_tag` | one |
 
 ### 13.4 Harness behaviour *(C8 detail)*
 
