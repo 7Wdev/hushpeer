@@ -564,11 +564,11 @@ fn mailbox_content() {
     }
     let bad = ContentObject { ctype: ctype::MAILBOX_ASK, sent_ms: 1, parents: vec![], payload: vec![9; 41] };
     assert!(ContentObject::decode(&bad.encode().unwrap()).is_err());
-    // 0x1B is `HAVE_IDS` (M5a §4.5), 0x1C the mailbox's answer; the next type is the first unknown
-    let unknown = ContentObject { ctype: 0x1D, sent_ms: 1, parents: vec![], payload: vec![] };
+    // 0x1B is `HAVE_IDS` (M5a §4.5), 0x1C the mailbox's answer, 0x1D `PAIR_KEY` (§4.6); the next type is the first unknown
+    let unknown = ContentObject { ctype: 0x1E, sent_ms: 1, parents: vec![], payload: vec![] };
     assert_eq!(ContentObject::decode(&unknown.encode().unwrap()).unwrap_err().kind, ErrorKind::UnknownType);
     assert_eq!((ctype::SYNC, ctype::MAILBOX_ASK, ctype::MAILBOX_ANSWER, ctype::MAILBOX_RELEASE, ctype::MAILBOX_BACKUP, ctype::MAILBOX_BACKUP_RETAG), (0x15, 0x16, 0x17, 0x18, 0x19, 0x1A));
-    assert_eq!((ctype::HAVE_IDS, ctype::MAILBOX_BACKUP_HELD), (0x1B, 0x1C));
+    assert_eq!((ctype::HAVE_IDS, ctype::MAILBOX_BACKUP_HELD, ctype::PAIR_KEY), (0x1B, 0x1C, 0x1D));
     // the owner's 512 KiB backup (2026-12-12): 73 pieces
     assert_eq!((BACKUP_V2_MAX, BACKUP_PIECES_MAX), (512 * 1024, 73));
 }
