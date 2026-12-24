@@ -5829,7 +5829,16 @@ impl Live {
                             trace(format_args!("own manifest not applied: its sender is not a current own device, or it drops this device"));
                             return false;
                         }
-                        if self.dev.unproven().contains_key(&peer) {
+                        if let Some(claimed) = self.dev.unproven().get(&peer).copied() {
+                            // a contact's newer manifest does here all it does from any of its
+                            // devices: the ones it drops go, with their sessions and what waits
+                            // for them. The claim is settled below, with the manifest held then
+                            if account::contact_state(&self.store, &claimed).ok().flatten() == Some(false) {
+                                self.identity_op(IdOp::Control(claimed, ctype::MANIFEST, bytes.clone(), None), now, rng, ev);
+                                if !self.dev.unproven().contains_key(&peer) {
+                                    return true;
+                                }
+                            }
                             match account::confirm_claim(&mut self.store, &peer, &bytes, now) {
                                 Ok(Ok(settled)) => self.claims_settled(settled, now, rng),
                                 // the contact and its session rows are gone: its sessions go too,

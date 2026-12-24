@@ -609,6 +609,106 @@ fn a_claim_is_settled_after_a_stop_too() {
     assert!(w.live().dev.unproven().is_empty());
 }
 
+/// C lost its phone and restored its account on a new one: the manifest that proves the claim also
+/// revokes the lost device. That device is gone here as by any manifest of C's: its session, what
+/// it writes, and what is queued for it; and what no device of C's acknowledged goes to the new one.
+#[test]
+fn a_manifest_that_proves_a_claim_revokes_as_any_other() {
+    for restart in [false, true] {
+        let mut w = world("lost", true);
+        let (ca, cd) = (w.c.acc.account_id, w.c.acc.device.device_id);
+        let mut rng = TestRng::seeded(60);
+        let aik = w.c.acc.aik(&w.c.store, &mut w.c.vault, &mut NoAuth).unwrap();
+        let fresh = || DeviceKeys::generate(&mut TestRng::seeded(61), &[]);
+        let entry = Account { account_id: ca, aik_pub: aik.aik_pub.clone(), device: fresh(), display_name: String::new() }.device_entry(2);
+        let old = account::load_manifest(&w.c.store, &ca).unwrap().unwrap().0;
+        let m2 = build_manifest(&aik.aik, vec![entry], vec![cd], old.version, 2, &mut rng).unwrap();
+        w.run();
+        let e = w.live().account.account_id;
+        let mut to_e = w.live().dev.known.iter().find(|k| k.account == e).cloned().unwrap();
+        let rec = hp_wire::PrekeyRecord::decode(&account::own_prekey_record(&w.live().store).unwrap()).unwrap();
+        (to_e.spk_id, to_e.spk_pub) = (rec.spk_id, XwhPublicKey::from_bytes(&rec.spk_pub).unwrap());
+        // C's lost phone and E have a session, and E wrote to it: no answer
+        let keys = copy_keys(&w.c.acc.device);
+        let mut lost = asks(&mut w, ca, keys, 70);
+        let evs = lost.dev.setup(&to_e, None, w.now, &mut rng).unwrap();
+        lost.dev.known = vec![to_e];
+        w.deliver(&evs);
+        let evs = lost.says(&mut w, ctype::TEXT, b"before".to_vec());
+        w.deliver(&evs);
+        w.run();
+        assert_eq!(w.told().0, ["before"]);
+        let (now, l) = (w.now, w.live());
+        let asked = l.send_obj(&ca, ctype::TEXT, b"are you there?".to_vec(), now, &mut rng).unwrap();
+        w.run();
+        assert!(w.count("SELECT count(*) FROM outbox WHERE to_account = ?1", &ca) > 0, "control: queued for the lost phone");
+        let nd = fresh().device_id;
+        let mut n = asks(&mut w, ca, fresh(), 62);
+        n.knock(&mut w, InviteKind::SingleUse);
+        let evs = n.says(&mut w, ctype::MANIFEST, m2.clone());
+        w.deliver(&evs);
+        w.run();
+        assert_eq!(account::load_manifest(&w.live().store, &ca).unwrap().unwrap().1, m2, "control: proven");
+        w.told();
+        if restart {
+            w.restart();
+            w.run();
+        }
+        let mut wrong = Vec::new();
+        if w.live().dev.active_session(&ca, &cd).is_some() {
+            wrong.push("the lost phone's session is still in memory".to_string());
+        }
+        if w.count("SELECT count(*) FROM session WHERE peer_device_id = ?1", &cd) != 0 {
+            wrong.push("its session is in the store again".into());
+        }
+        let evs = lost.says(&mut w, ctype::TEXT, b"from the thief".to_vec());
+        w.deliver(&evs);
+        w.run();
+        let told = w.told().0;
+        if !told.is_empty() {
+            wrong.push(format!("the lost phone still writes as C: {told:?}"));
+        }
+        let to_new = [&nd[..], &asked[..]].concat();
+        let due = w.count("SELECT (SELECT count(*) FROM forward_out WHERE to_device = substr(?1, 1, 16) AND message_id = substr(?1, 17)) + (SELECT count(*) FROM outbox WHERE to_device = substr(?1, 1, 16) AND message_id = substr(?1, 17))", &to_new);
+        if due == 0 {
+            wrong.push("what E wrote to the lost phone doesn't go to the new one".into());
+        }
+        assert!(wrong.is_empty(), "restart {restart}: {wrong:#?}");
+    }
+}
+
+/// `P` is of this device only (M1a §6.9): what goes out names what the requester sent by the ids it
+/// has there, which are the claimed account's.
+#[test]
+fn what_goes_to_an_unproven_device_names_its_messages_as_it_does() {
+    let mut w = world("ids", false);
+    let ca = w.c.acc.account_id;
+    let k = impostor(&w, 40);
+    let mut m = asks(&mut w, ca, k, 41);
+    m.knock(&mut w, InviteKind::SingleUse);
+    let e = m.e;
+    let bind = m.says(&mut w, ctype::LINK_BINDING, BindValues::of(&[LINK as u8; 32], false).payload());
+    w.deliver(&bind);
+    w.run();
+    let p = *w.live().dev.unproven().keys().next().unwrap();
+    let (now, mut rng) = (w.now, TestRng::seeded(5));
+    w.live().link_bind.insert(LINK + 1, BindValues::of(&[LINK as u8 + 1; 32], true));
+    w.live().send_link_binding(&p, None, LINK + 1, now, &mut rng);
+    w.run();
+    let rows: Vec<Vec<u8>> = {
+        let l = w.live();
+        let mut st = l.store.conn().prepare("SELECT envelope FROM outbox ORDER BY out_id").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+    };
+    for r in rows {
+        w.tag += 1;
+        m.dev.deliver(w.tag, &r, w.now, &mut rng);
+    }
+    let g = &m.dev.graphs[&e];
+    assert!(g.nodes.len() >= 3, "control: its binding and two of E's: {}", g.nodes.len());
+    assert!(g.gaps().is_empty(), "E names a message that the requester doesn't know: {:?}", g.gaps());
+}
+
 fn copy_keys(k: &DeviceKeys) -> DeviceKeys {
     DeviceKeys { device_id: k.device_id, dik: XWingSecretKey::from_seed(SecretBytes::from_array(*k.dik.expose_seed())), ..DeviceKeys::generate(&mut TestRng::seeded(1), &[]) }
 }
