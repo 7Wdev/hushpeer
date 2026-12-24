@@ -192,6 +192,8 @@ From `docs/spec/M1b-session.md` at `claude/m1b-cover` 492eedd, the final text (o
 - **`cover_vectors.py`** writes two files:
   - `../vectors/m1b-cover-inputs.kat`: the inputs of 57 cases, committed;
   - `../transcripts/m1b-cover/m1b-cover-results.kat`: the results, git-ignored and kept back until the Rust side has its own.
+  - `../transcripts/m1b-cover/m1b-cover-results.txt`: the same results, one line each (`<case> <name>=<value>`, in the inputs' order), to compare by sum.
+- **Equal to the Rust side's in all 57 cases** (orch, 2026-12-24; each side made its own from the inputs alone). The sum of the line form: `f882da48ef03f846bc98937e941a73737464f691196dcc19619b476c15c8cd34`. It first differed because `lines()` named every hash `h_1` and every fragment `fragment_0`; fixed.
 - **The cases:**
   - the cover for each kind of tag; the same envelope with another slot 2, or slot 3; epochs 2^32 and 2^64 - 1;
   - `reply_tag` from `reply_key` (M1a §6.6);

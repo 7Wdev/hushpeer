@@ -387,7 +387,9 @@ def lines(results):
         n = {"h": 1, "fragment": 0}
         for k, v in kv[1:]:
             if k in n:
-                k, n[k] = f"{k}_{n[k]}", n[k] + 1
+                i = n[k]
+                n[k] = i + 1
+                k = f"{k}_{i}"
             out.append(f"{case} {k}={v.removeprefix('text:')}")
     return "".join(l + "\n" for l in out)
 
