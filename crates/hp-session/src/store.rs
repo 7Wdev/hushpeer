@@ -80,6 +80,14 @@ fn h16(b: &[u8]) -> [u8; 16] {
     o
 }
 
+/// The row key of a `held_content` row: `session_id ‖ u64_be(n)`.
+fn kept_key(sid: &[u8; 16], n: u64) -> [u8; 24] {
+    let mut k = [0u8; 24];
+    k[..16].copy_from_slice(sid);
+    k[16..].copy_from_slice(&n.to_be_bytes());
+    k
+}
+
 /// The session row's fields that change with the session.
 type SessionRow = ([u8; 16], [u8; 16], [u8; 32], [u8; 16], i64, Vec<u8>, u64, Option<u32>);
 
@@ -170,6 +178,15 @@ pub fn commit_rows(
         }
     }
     let hold_now: std::collections::BTreeSet<[u8; 16]> = dev.held_setups.iter().map(|h| h.setup_id).collect();
+    // M1a §6.9: contents kept of unproven sessions, sealed; immutable once kept, so presence only
+    let mut kept_put: Vec<([u8; 16], u64, Vec<u8>, u64)> = Vec::new();
+    for h in &dev.held_content {
+        if !dev.committed.held_content.contains(&(h.session, h.n)) {
+            let enc = crate::persist::item::held_content(h);
+            kept_put.push((h.session, h.n, sealer.seal(rng, "held_content", "content_sealed", &kept_key(&h.session, h.n), &enc)?, h.arrived_ms));
+        }
+    }
+    let kept_now: std::collections::BTreeSet<([u8; 16], u64)> = dev.held_content.iter().map(|h| (h.session, h.n)).collect();
     let committed = &dev.committed;
     let quiet_day = dev.quiet_day_ms;
     let numbers = &dev.numbers;
@@ -258,6 +275,12 @@ pub fn commit_rows(
         for k in committed.held_setups.iter().filter(|k| !hold_now.contains(*k)) {
             tx.execute("DELETE FROM held_setup WHERE setup_id = ?1", params![&k[..]])?;
         }
+        for (sid, n, sealed, at) in &kept_put {
+            tx.execute("INSERT OR REPLACE INTO held_content (session_id, n, content_sealed, arrived_ms) VALUES (?1, ?2, ?3, ?4)", params![&sid[..], *n as i64, sealed, *at as i64])?;
+        }
+        for (sid, n) in committed.held_content.iter().filter(|k| !kept_now.contains(*k)) {
+            tx.execute("DELETE FROM held_content WHERE session_id = ?1 AND n = ?2", params![&sid[..], *n as i64])?;
+        }
         for r in &rows {
             match r {
                 RowChange::Message { conv, id, node } => {
@@ -316,6 +339,7 @@ pub fn commit_rows(
     dev.committed.pointers = dev.pointers.iter().map(|(k, p)| (*k, p.fresh_ms)).collect();
     dev.committed.seen_setup = dev.seen_setup.clone();
     dev.committed.held_setups = hold_now;
+    dev.committed.held_content = kept_now;
     store.note_key_deletion();
     store.maybe_checkpoint(now_ms)?;
     Ok(stats)
@@ -357,18 +381,21 @@ pub fn release(store: &mut Store) -> Result<Vec<[u8; ENVELOPE_LEN]>, StoreError>
 fn load_rows(store: &Store, d: &mut Device) -> Result<(), StoreError> {
     let sealer = store.sealer();
     {
-        let mut st = store.conn().prepare("SELECT session_id, state_sealed, quiet_days FROM session ORDER BY session_id")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Option<i64>>(2)?)))?;
+        let mut st = store.conn().prepare("SELECT session_id, state_sealed, quiet_days, peer_account_id FROM session ORDER BY session_id")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Vec<u8>>(3)?)))?;
         for row in rows {
-            let (id, sealed, quiet) = row?;
+            let (id, sealed, quiet, peer) = row?;
             let id: [u8; 16] = arr(&id, "session_id")?;
             let quiet = quiet.map(u32::try_from).transpose().map_err(|_| StoreError::Corrupt("session quiet_days"))?;
             let enc = sealer.open("session", "state_sealed", &id, &sealed)?;
-            let s = crate::state::decode(enc.expose_secret()).map_err(|_| StoreError::Corrupt("session state"))?;
+            let mut s = crate::state::decode(enc.expose_secret()).map_err(|_| StoreError::Corrupt("session state"))?;
             d.committed.sessions.insert(id, session_mark(enc.expose_secret(), quiet));
             if let Some(q) = quiet {
                 d.quiet.insert(id, q);
             }
+            // the row says under which account it stands (M1a §6.9): a claim may have been proven,
+            // or a request accepted, right before a stop
+            s.peer_account = arr(&peer, "session peer_account_id")?;
             d.sessions.push(s);
         }
         // M1b §3.7 rule 2: days go on counting after a restart
@@ -436,13 +463,15 @@ fn load_rows(store: &Store, d: &mut Device) -> Result<(), StoreError> {
         }
     }
     {
-        let mut st = store.conn().prepare("SELECT content_id, ck_sealed, arrived_ms FROM pending_content")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Option<i64>>(2)?)))?;
+        let mut st = store.conn().prepare("SELECT content_id, ck_sealed, arrived_ms, conv_id, sender_account FROM pending_content")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Vec<u8>>(4)?)))?;
         for row in rows {
-            let (cid, sealed, at) = row?;
+            let (cid, sealed, at, conv, sender) = row?;
             let cid: [u8; 16] = arr(&cid, "pending content_id")?;
             let enc = sealer.open("pending_content", "ck_sealed", &cid, &sealed)?;
             let mut p = crate::persist::item::pointer_from(enc.expose_secret()).map_err(|_| StoreError::Corrupt("pending pointer"))?;
+            // as for its session: the row's columns are what a proven claim moves
+            (p.conv, p.sender_account) = (arr(&conv, "pending conversation")?, arr(&sender, "pending sender")?);
             p.fresh_ms = at.unwrap_or(0) as u64;
             d.committed.pointers.insert(cid, p.fresh_ms);
             d.pointers.insert(cid, p);
@@ -471,6 +500,17 @@ fn load_rows(store: &Store, d: &mut Device) -> Result<(), StoreError> {
             }
             d.held_setups.push(h);
             d.committed.held_setups.insert(id);
+        }
+    }
+    {
+        let mut st = store.conn().prepare("SELECT session_id, n, content_sealed, arrived_ms FROM held_content ORDER BY session_id, n")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, i64>(3)?)))?;
+        for row in rows {
+            let (sid, n, sealed, at) = row?;
+            let (sid, n): ([u8; 16], u64) = (arr(&sid, "held_content session")?, n as u64);
+            let enc = sealer.open("held_content", "content_sealed", &kept_key(&sid, n), &sealed)?;
+            d.held_content.push(crate::persist::item::held_content_from(sid, n, at as u64, enc.expose_secret()).map_err(|_| StoreError::Corrupt("held content"))?);
+            d.committed.held_content.insert((sid, n));
         }
     }
     d.rebuild_hints();

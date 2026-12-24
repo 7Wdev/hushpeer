@@ -569,7 +569,7 @@ pub fn restore_blocklist(store: &mut Store, b: &Backup, now_ms: u64) -> Result<u
     })?;
     // a blocked owner is not served (M5a §5.6)
     for a in &b.blocked {
-        store.relay().drop_bucket(hp_store::BucketKind::Mailbox, a)?;
+        crate::mailbox_store::drop_owner_bucket(store, a);
     }
     Ok(added)
 }

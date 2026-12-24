@@ -259,6 +259,15 @@ pub const PROTECTED_MODE_QUIET: Duration = secs(72 * HOUR);
 pub const KEY_ROTATION_BATCH: Duration = secs(HOUR);
 /// Grace period of the previous signed prekey (HLD §5.1; M1a spec §12).
 pub const SPK_GRACE: Duration = secs(7 * DAY);
+/// Accepted requests kept at once that claim to be from one account and aren't proven yet; one more
+/// drops the oldest (M1a spec §6.9; orch, issue #1, 8005696475). Implementation.
+pub const UNPROVEN_PER_ACCOUNT_MAX: u32 = 4;
+/// Contents kept of one unproven session until its claim is proven (M1a spec §6.9), and their
+/// bytes; then in all. What finds no room isn't taken: it comes again. Implementation.
+pub const UNPROVEN_HELD_MAX: u32 = 64;
+pub const UNPROVEN_HELD_BYTES: u32 = 256 * 1024;
+pub const UNPROVEN_HELD_TOTAL: u32 = 256;
+pub const UNPROVEN_HELD_TOTAL_BYTES: u32 = 1024 * 1024;
 /// Requests kept in the *Known* lane per reusable link; never evicted (M1a spec §7.3, Q6).
 pub const REQUEST_KNOWN_MAX: u32 = 1000;
 /// Bytes kept in the *Others* lane per reusable link (HLD §5.3 "about 25 MB"; M1a spec §7.3).
@@ -674,6 +683,10 @@ pub const SETUP_HOLD_MAX: u32 = 64;
 /// (orch, 7808579486 and 7808670964); a setup with no known sender counts only against
 /// `SETUP_HOLD_MAX`. Implementation.
 pub const SETUP_HOLD_PER_SENDER: u32 = 16;
+/// Contacts the start check of the session rule (M5a §2.5 step 6) looks at per engine tick
+/// (250 ms), so that it never holds up a start: 1 300 contacts take about 41 s (orch, 7969007365:
+/// after the app is usable, in batches). Implementation.
+pub const START_SETUP_CONTACTS_PER_TICK: usize = 8;
 /// History records per transaction on N, each acknowledged by `HistoryAck`.
 pub const HISTORY_TXN_RECORDS: u32 = 500;
 /// E sends at most this far past the last acknowledged history record.
