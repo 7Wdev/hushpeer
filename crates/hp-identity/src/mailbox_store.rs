@@ -304,14 +304,18 @@ pub fn on_ask(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc
 #[allow(clippy::too_many_arguments)]
 pub fn on_release(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, rel: &MailboxRelease, sent_ms: u64, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
     let Some(mut d) = duty_row(store.conn(), store.sealer(), owner)? else { return Ok(false) };
-    if d.state != SERVING || d.slot != rel.slot || sent_ms.min(now_ms) <= d.accepted_ms {
+    if d.slot != rel.slot || sent_ms.min(now_ms) <= d.accepted_ms {
         return Ok(false);
     }
-    d.state = RELEASED;
-    put_duty(store, hk, own, d, now_ms, rng)?;
-    // the owner's own word: no set takes this duty up again ([`owner_set`])
+    let serving = d.state == SERVING;
+    if serving {
+        d.state = RELEASED;
+        put_duty(store, hk, own, d, now_ms, rng)?;
+    }
+    // the owner's own word, also for a duty that ended already: no set takes it up again
+    // ([`owner_set`])
     txn(store, |tx, _| Ok(tx.execute("UPDATE mailbox_duty SET unnamed_ms = NULL WHERE owner = ?1", [&owner[..]])?))?;
-    Ok(true)
+    Ok(serving)
 }
 
 /// Notes the owner's highest set held now: only a higher one says anything about the duty held
@@ -326,10 +330,11 @@ fn named_from_here(tx: &Transaction<'_>, sealer: &ColumnSealer, owner: &Acc) -> 
 /// 8005549779, point 4). If its highest set is higher than the one held when the ask was accepted
 /// and doesn't name the duty's key, the owner no longer counts on this mailbox, or its release or
 /// its ask with a new key was lost: the days of `MAILBOX_UNNAMED_FOR` begin. A higher set that names
-/// the key ends them, and takes a duty up again that ended by them. With no higher set nothing
-/// begins: an owner that was away since the answer has not published the key yet. Returns whether
+/// the key ends them, and takes a duty up again that ended by them, if there is room under `cap` as
+/// for an ask. With no higher set nothing begins: an owner that was away since the answer has not published the key yet. Returns whether
 /// the duties changed.
-pub fn owner_set(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
+#[allow(clippy::too_many_arguments)]
+pub fn owner_set(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, cap: u64, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
     let Some(d) = duty_row(store.conn(), store.sealer(), owner)? else { return Ok(false) };
     let Some(set) = account::current_aks(store, owner)? else { return Ok(false) };
     let (mv, v, unnamed): (i64, i64, Option<i64>) =
@@ -342,13 +347,20 @@ pub fn owner_set(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &
     match (named, unnamed) {
         (true, Some(_)) => {
             if !serving {
+                if !final_contact(store.conn(), owner)? || store.relay().kind_used(BucketKind::Mailbox)? >= cap {
+                    return Ok(false);
+                }
                 put_duty(store, hk, own, MailboxDuty { state: SERVING, last_owner_seen_ms: now_ms, ..d }, now_ms, rng)?;
             }
             txn(store, |tx, _| Ok(tx.execute("UPDATE mailbox_duty SET unnamed_ms = NULL WHERE owner = ?1", [&owner[..]])?))?;
             Ok(!serving)
         }
         (false, None) if serving => {
-            txn(store, |tx, _| Ok(tx.execute("UPDATE mailbox_duty SET unnamed_ms = ?2 WHERE owner = ?1", params![&owner[..], now_ms as i64])?))?;
+            // from now on only a set higher than this one says anything else
+            txn(store, |tx, sealer| {
+                named_from_here(tx, sealer, owner)?;
+                Ok(tx.execute("UPDATE mailbox_duty SET unnamed_ms = ?2 WHERE owner = ?1", params![&owner[..], now_ms as i64])?)
+            })?;
             Ok(false)
         }
         _ => Ok(false),

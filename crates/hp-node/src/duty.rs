@@ -290,7 +290,7 @@ impl Driver {
     /// changed.
     pub fn owner_set(&mut self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, owner: &Acc, now: u64, rng: &mut dyn CryptoRng) -> bool {
         let (Some(hk), Ok(own)) = (hk, OwnDevices::load(store, account)) else { return false };
-        mailbox_store::owner_set(store, hk, &own, owner, now, rng).unwrap_or(false)
+        mailbox_store::owner_set(store, hk, &own, owner, self.cap, now, rng).unwrap_or(false)
     }
 
     /// A device of contact `acc` answered or was seen (`unmetered`: over an unmetered internet

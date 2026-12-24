@@ -728,7 +728,7 @@ fn owner_set(m: &mut Me, c: &Acc, version: u64, keys: &[u8], now: u64) -> bool {
     set.aks_version = version;
     set.mbox_keys = keys.iter().map(|k| key(*k)).collect();
     account::accept_contact_aks(&mut m.n.store, c, "C", &set, Some([0xD1; 16]), now, &mut m.n.rng).unwrap();
-    mailbox_store::owner_set(&mut m.n.store, &m.hk, &m.own, c, now, &mut m.n.rng).unwrap()
+    mailbox_store::owner_set(&mut m.n.store, &m.hk, &m.own, c, 1 << 20, now, &mut m.n.rng).unwrap()
 }
 
 fn unnamed(m: &Me, now: u64) -> Vec<(Acc, u8)> {
@@ -818,11 +818,40 @@ fn a_set_that_names_the_key_again_keeps_the_duty_or_takes_it_up_again() {
     owner_set(&mut m, &c, 4, &[5], T0 + 31 * DAY);
     put_item(&mut m, &c, 1, 100, T0 + 31 * DAY, T0 + 60 * DAY);
     assert!(end(&mut m, &c, T0 + 38 * DAY));
+    // no room under the cap: the answer stands
+    let none = mailbox_store::duties(&m.n.store).unwrap().len();
+    let mut set = account::current_aks(&m.n.store, &c).unwrap().unwrap();
+    (set.aks_version, set.mbox_keys) = (5, vec![key(1)]);
+    account::accept_contact_aks(&mut m.n.store, &c, "C", &set, Some([0xD1; 16]), T0 + 39 * DAY, &mut m.n.rng).unwrap();
+    assert!(!mailbox_store::owner_set(&mut m.n.store, &m.hk, &m.own, &c, 1, T0 + 39 * DAY, &mut m.n.rng).unwrap());
+    assert!(!serving(&m) && none == 1);
+    let at = clock(&m);
     assert!(owner_set(&mut m, &c, 5, &[1], T0 + 39 * DAY), "taken up again");
+    assert!(clock(&m) > at, "with an op, so that the own other devices serve too");
     assert!(serving(&m) && unnamed(&m, T0 + 80 * DAY).is_empty());
     assert!(!mailbox_store::duty_tick(&mut m.n.store, &m.hk, &m.own, T0 + 39 * DAY, &mut m.n.rng).unwrap());
     // released by the owner while the days ran: a late set changes nothing
     owner_set(&mut m, &c, 6, &[5], T0 + 40 * DAY);
     assert!(mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 0 }, T0 + 41 * DAY, T0 + 41 * DAY, &mut m.n.rng).unwrap());
     assert!(!owner_set(&mut m, &c, 7, &[1], T0 + 42 * DAY) && !serving(&m));
+}
+
+/// The owner's release comes late, when the days have ended the duty already: a set that was under
+/// way when the owner released it doesn't bring it back.
+#[test]
+fn a_release_that_comes_after_the_end_keeps_a_late_set_from_bringing_the_duty_back() {
+    for released in [true, false] {
+        let mut m = me("mbs-un-late", 194);
+        let c = acc(0xC1);
+        add_contacts(&mut m, &[c]);
+        on_ask(&mut m, &c, &ask(0, 1, 1), T0, u64::MAX, T0);
+        put_item(&mut m, &c, 1, 100, T0, T0 + 30 * DAY);
+        owner_set(&mut m, &c, 2, &[5], T0 + DAY);
+        assert!(end(&mut m, &c, T0 + 8 * DAY));
+        if released {
+            assert!(!mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 0 }, T0 + 2 * DAY, T0 + 9 * DAY, &mut m.n.rng).unwrap());
+        }
+        assert_eq!(owner_set(&mut m, &c, 3, &[1], T0 + 10 * DAY), !released);
+        assert_eq!(serving(&m), !released);
+    }
 }

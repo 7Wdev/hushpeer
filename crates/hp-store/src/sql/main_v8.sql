@@ -76,7 +76,7 @@ CREATE TABLE mailbox_duty (          -- owners this account serves. row_key = ow
   quota INTEGER NOT NULL DEFAULT 104857600,   -- step 6d (Q-6d-2), in place: min(asked, MAILBOX_QUOTA_PER_OWNER); not synced
   -- in place (issue #1, 8005549779, point 4), not synced: the owner's highest set (manifest_version,
   -- aks_version) held when the ask was accepted, and since when a higher one that doesn't name the
-  -- duty's key has been here (MAILBOX_UNNAMED_FOR); NULL: none has
+  -- duty's key has been here (MAILBOX_UNNAMED_FOR; the pair is that one's then); NULL: none has
   set_manifest INTEGER NOT NULL DEFAULT 0, set_version INTEGER NOT NULL DEFAULT 0, unnamed_ms INTEGER,
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE contact_presence (      -- ALGORITHMS §10 inputs, 14 days
