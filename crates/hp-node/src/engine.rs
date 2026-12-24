@@ -3047,7 +3047,10 @@ impl Engine {
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
-            let expiry = if mbox.is_empty() { expiry } else { hp_route::mailbox_expiry_ms(created_ms.saturating_add(BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64), &mut *self.plat.rng) };
+            // §5.3 rule 5: every bundle's, not only that of one with mailbox tags, so it doesn't show
+            // when the bundle was made. Two copies of an envelope showed the time between them
+            let end = if mbox.is_empty() { expiry } else { created_ms.saturating_add(BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64) };
+            let expiry = hp_route::drawn_expiry_ms(end, end.saturating_sub(created_ms), &mut *self.plat.rng);
             // M4 §15.15: to a contact with a bound link, without postage, on that link only (the
             // link bindings themselves are always stamped)
             let stamp = live.must_stamp.remove(&h16(&env));
@@ -11106,8 +11109,8 @@ mod duty_tests {
     /// device wrote it. No own bundle carries a tag that the filter lists now or lists in one of
     /// the next 3 epochs: not one to the served owner, and not one to a third contact whose set has
     /// that key (a contact may give this mailbox any key as its own). The owner's other mailbox
-    /// takes all the slots; a contact with no other mailbox gets a bundle as one without mailboxes
-    /// has, with the usual lifetime. The same for a duty that is released or whose quota holds
+    /// takes one slot, and the others are random; a contact with no other mailbox gets a bundle as
+    /// one without mailboxes has, with the usual lifetime. The same for a duty that is released or whose quota holds
     /// nothing, though the filter lists nothing for it.
     #[test]
     fn no_own_bundle_carries_a_mailbox_tag_that_this_device_serves() {
@@ -11134,21 +11137,26 @@ mod duty_tests {
             let served = of(5, 7);
             assert!(m.e.live.as_ref().unwrap().router.duty_tags().iter().all(|t| served.contains(t)));
             assert_eq!(m.duty_tags(), if duty == "serving" { 4 } else { 0 });
-            let to: Vec<[u8; 32]> = [v, w, x].into_iter().cycle().take(6).collect();
+            let to: Vec<[u8; 32]> = [v, w, x].into_iter().cycle().take(12).collect();
+            let mut lives = BTreeSet::new();
             for (b, a) in built(&mut m, &to).iter().zip(&to) {
                 assert!(b.tags().iter().all(|t| !served.contains(t)), "{duty}: a tag this device's own filter lists");
                 let life = u64::from(b.expiry()) * 60_000 - T0;
                 if *a == w {
                     assert!(b.tags()[1..4].iter().all(|t| !of(6, 7).contains(t) && !of(8, 7).contains(t)), "random slots");
-                    assert_eq!(life, outbound::LIFETIME_MS, "{duty}: the usual lifetime, as without mailboxes");
+                    // less up to 6 h, to the minute (rule 5)
+                    assert!((outbound::LIFETIME_MS - 6 * DAY / 24 - 60_000..=outbound::LIFETIME_MS).contains(&life), "{duty}: the usual lifetime, as without mailboxes");
+                    lives.insert(life);
                 } else {
-                    // of the last day the mailbox lists and the two before it (§5.3), not of today
+                    // of the last day the mailbox lists (§5.3) and of no other
                     let k = if *a == v { 6 } else { 8 };
-                    let other: BTreeSet<_> = of(k, 4).difference(&of(k, 1)).copied().collect();
-                    assert_eq!(b.tags()[1..4].iter().copied().collect::<BTreeSet<_>>(), other, "{duty}: the other mailbox takes the slots");
+                    let last: BTreeSet<_> = of(k, 4).difference(&of(k, 3)).copied().collect();
+                    let found: BTreeSet<_> = b.tags()[1..4].iter().copied().collect::<BTreeSet<_>>().intersection(&of(k, 7)).copied().collect();
+                    assert_eq!(found, last, "{duty}: the other mailbox has one slot");
                     assert!(life > 20 * DAY, "{duty}: the mailbox lifetime");
                 }
             }
+            assert!(lives.len() > 1, "{duty}: made at the same time, but not with the same end");
         }
     }
 
@@ -13423,7 +13431,8 @@ mod forward_tests {
             // the rows' bundle as `build_pending` builds it: mailbox tags and the mailbox lifetime
             let env: Vec<u8> = o.store_e.conn().query_row("SELECT envelope FROM outbox WHERE message_id = ?1 AND expiry_ms = 0 LIMIT 1", [&id[..]], |r| r.get(0)).unwrap();
             let env = <[u8; ENVELOPE_LEN]>::try_from(env.as_slice()).unwrap();
-            let expiry = hp_route::mailbox_expiry_ms(t + BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64, &mut o.rng);
+            let life = BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64;
+            let expiry = hp_route::drawn_expiry_ms(t + life, life, &mut o.rng);
             let b = outbound::unstamped_with(&env, [0x7A; 8], &[[0x7B; 8]], None, expiry, &mut o.rng).unwrap();
             o.store_e.conn().execute("UPDATE outbox SET bundle = ?1, bundle_id = ?2 WHERE message_id = ?3", params![b.encode().to_vec(), &b.bundle_id()[..], &id[..]]).unwrap();
             sent.push((id, *b.bundle_id(), expiry));
