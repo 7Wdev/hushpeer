@@ -16310,10 +16310,16 @@ mod identity_receipt_tests {
             x.expired();
             assert_eq!(x.upkeep(), 0);
         }
-        // a link with it says so too
+        // a link that is bound to it says so too
         let key = (x.p.account, x.p.device_id);
-        x.eng.live.as_mut().unwrap().id_shown.insert(key);
-        x.eng.live.as_mut().unwrap().dirty = true;
+        let link = super::BindValues::of(&[0x96; 32], true);
+        let theirs = super::BindValues::value(&link.other, &key);
+        let live = x.eng.live.as_mut().unwrap();
+        live.link_bind.insert(906, link);
+        live.bindings_in.push((key.0, key.1, true, theirs, None));
+        live.apply_bindings(T, &mut x.rng);
+        assert_eq!(live.bound.get(&906), Some(&key), "control: bound");
+        live.dirty = true;
         x.eng.commit_and_release();
         assert_eq!(x.upkeep(), 1);
         // P has it by now: the copy that is queued has no more to do, and none follows
