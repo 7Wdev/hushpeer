@@ -195,6 +195,36 @@ fn device_blob_golden_vector() {
     let mut t = blob.clone();
     t.push(0);
     assert!(Device::load(&t, XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([!2; 32]))).is_err(), "trailing byte");
+    // the same device as version 0x03 (M1) wrote it
+    let old = hp_session::testkit::unhex(include_str!("vectors/device_blob_03.hex").trim()).unwrap();
+    let back = Device::load(&old, XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([!2; 32]))).unwrap();
+    assert_eq!(back.save(), blob);
+}
+
+/// Version 0x03 of the device's blob had held chunks without their `count` (M1b §6.6). They go when it
+/// is read, and what comes after them is read all the same.
+#[test]
+fn a_blob_of_version_03_loses_its_held_chunks_only() {
+    use hp_session::Device;
+    use hp_wire::session::ContentChunk;
+    let load = |blob: &[u8]| Device::load(blob, XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([3; 32])));
+    let mut d = Device::new([2; 32], [2; 16], XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([3; 32])));
+    d.blocked.insert([9; 32]);
+    let mut r = Drbg::new(6, "D");
+    let envs = [1u8, 2].map(|n| Envelope::Chunk(ContentChunk { content_id: [7; 16], index: 3, count: 5, sealed: Box::new([n; 386]) }).encode().unwrap());
+    for (i, e) in envs.iter().enumerate() {
+        d.deliver(i as u64, e, 5, &mut r);
+    }
+    assert_eq!(d.held_chunks(), (2, 0, 0));
+    let blob = d.save();
+    assert_eq!(load(&blob).unwrap().save(), blob, "both chunks of the index");
+    // as 0x03 wrote it: one for an index, `index ‖ sealed`
+    let at = blob.windows(408).position(|w| w == envs[0]).unwrap();
+    let mut old = [&[3u8][..], &blob[1..at - 4], &[0, 0, 0, 1], &envs[0][18..20], &envs[0][22..]].concat();
+    old.extend_from_slice(&blob[at + 2 * 408..]);
+    let back = load(&old).unwrap();
+    assert_eq!(back.held_chunks(), (0, 0, 0));
+    assert!(back.blocked.contains(&[9; 32]));
 }
 
 /// A fresh session (Alice's, right after the setup), for the decode checks below.
