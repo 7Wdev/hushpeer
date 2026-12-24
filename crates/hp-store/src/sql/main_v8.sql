@@ -266,3 +266,14 @@ CREATE TABLE own_pair_key (
   confirmed INTEGER NOT NULL CHECK (confirmed IN (0, 1)),
   sent_ms INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0 CHECK (tries >= 0),
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (device_id, made_ms));
+-- M1b §6.6 (in place; issue #1, 8006041028, orch 8006059138): held chunks, one row for each envelope,
+-- since up to HELD_CHUNKS_PER_INDEX different ones may wait for one index until the pointer tells
+-- which is the author's. hash: BLAKE3(envelope)[0..16], as in seen_envelope; arrived_ms: when the
+-- content's first chunk came. The rows before had no count, without which none can be opened, so
+-- they go: content of which some chunks came before the migration and some after isn't completed.
+DROP TABLE held_chunk;
+CREATE TABLE held_chunk (
+  hash BLOB PRIMARY KEY CHECK (length(hash) = 16),
+  content_id BLOB NOT NULL CHECK (length(content_id) = 16),
+  envelope BLOB NOT NULL CHECK (length(envelope) = 408), arrived_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);

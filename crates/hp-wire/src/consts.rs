@@ -305,6 +305,15 @@ pub const FRAGMENT_OBJECTS_PER_LINK: u32 = 16;
 pub const FRAGMENT_DATA_LEN: usize = 393;
 /// Data bytes per content chunk (M1b §6.6).
 pub const CONTENT_CHUNK_DATA_LEN: usize = 370;
+/// The longest content object (M1b §9.1): version, type, time, 4 parents, a payload of 65 535 B.
+pub const CONTENT_OBJECT_MAX_LEN: usize = 1 + 1 + 8 + 1 + 4 * 8 + 2 + u16::MAX as usize;
+/// Different chunks held for one index of a content while its pointer is not here (M1b §6.6; orch,
+/// issue #1, 8006059138). Implementation.
+pub const HELD_CHUNKS_PER_INDEX: usize = 4;
+/// Bytes of the contents of one author whose pointer is here and which are not complete, with
+/// `ENVELOPE_LEN` for each pointer and each chunk (M1b §6.6; orch, issue #1, 8006059138): ten of the
+/// longest. Implementation.
+pub const PENDING_CONTENT_MAX: usize = 768 * 1024;
 /// Sessions with a peer device that aren't leaving, normally (M1b §3.7 rule 3).
 pub const SESSIONS_PER_PEER_DEVICE: u32 = 2;
 /// Sessions with a peer device at the most, the leaving ones included (M1b §3.7 rule 3).

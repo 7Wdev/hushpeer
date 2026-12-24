@@ -307,6 +307,16 @@ enum MailboxSendError {
     NotSent,
 }
 
+/// What the session layer did with a bundle that the router gave it, for one without an ack secret.
+#[derive(Clone, Copy)]
+enum Taken {
+    Yes,
+    /// Nothing opens it: carried on as any relay's.
+    No,
+    /// As `No`, but it is given again once there may be room (M1b §6.3).
+    NoRoom,
+}
+
 /// A loaded account.
 struct Live {
     store: Store,
@@ -330,7 +340,7 @@ struct Live {
     pace: HashMap<u64, Pace>,
     acks_after: Vec<([u8; 16], [u8; 16])>,
     /// Delivered bundles without an ack secret: (bundle, consumed?).
-    no_ack_after: Vec<([u8; 16], bool)>,
+    no_ack_after: Vec<([u8; 16], Taken)>,
     /// Own bundles of an earlier run that no stranger had, as far as `relay.db` knows.
     own_after: Vec<OwnUnseen>,
     /// The last relay commit failed: the frames that go with it wait (`Engine::store_and_flush`).
@@ -2817,10 +2827,27 @@ impl Engine {
             let outs = live.router.step(RIn::AckProduced { bundle_id: bid, ack_secret: Some(ack) }, now, &mut *self.plat.rng);
             live.handle_router(outs, now, &mut *self.plat.rng);
         }
-        for (bid, consumed) in std::mem::take(&mut live.no_ack_after) {
-            let input = if consumed { RIn::AckProduced { bundle_id: bid, ack_secret: None } } else { RIn::DecryptFailed { bundle_id: bid } };
+        for (bid, taken) in std::mem::take(&mut live.no_ack_after) {
+            let input = match taken {
+                Taken::Yes => RIn::AckProduced { bundle_id: bid, ack_secret: None },
+                Taken::No => RIn::DecryptFailed { bundle_id: bid },
+                Taken::NoRoom => RIn::NoRoom { bundle_id: bid },
+            };
             let outs = live.router.step(input, now, &mut *self.plat.rng);
             live.handle_router(outs, now, &mut *self.plat.rng);
+        }
+        // M1b §6.3: what found no room before and may find some now (the pointer of a chunk has come)
+        if live.dev.take_made_room() {
+            let dev = &live.dev;
+            let again: Vec<([u8; 16], [u8; hp_wire::consts::ENVELOPE_LEN])> = live.router.no_room().into_iter().filter(|(_, e)| dev.room_for(&e[..])).map(|(id, e)| (id, *e)).collect();
+            for (bundle_id, envelope) in again {
+                // one before it may have taken the place, or completed the content
+                if !live.dev.room_for(&envelope) {
+                    continue;
+                }
+                let outs = live.router.step(RIn::GiveAgain { bundle_id }, now, &mut *self.plat.rng);
+                live.handle_router(outs, now, &mut *self.plat.rng);
+            }
         }
         // tests only: the work so far at the simulated device's speed, before effects and frames go
         self.sim_catch_up();
@@ -4471,7 +4498,7 @@ impl Live {
                     // never a setup, a contact request or an invite bundle (those stay minted)
                     if self.router.is_unstamped(&bundle_id) && !matches!(Envelope::decode(&envelope[..]), Ok(Envelope::Ratchet(_)) | Ok(Envelope::Chunk(_))) {
                         trace(format_args!("unstamped bundle refused: not a session message"));
-                        self.no_ack_after.push((bundle_id, false));
+                        self.no_ack_after.push((bundle_id, Taken::No));
                         continue;
                     }
                     self.deliver_link = rl;
@@ -4490,10 +4517,17 @@ impl Live {
                     self.dirty = true;
                     // answer the router for every delivered bundle (after the commit): consumed
                     // ones with their ack secret (or none: chunks, fragments), failed ones are kept
-                    let consumed = evs.iter().any(|e| matches!(e, SEv::Recv { tag: t, result } if *t == tag && matches!(*result, "ok" | "held" | "dup")));
+                    let got = |r: &[&str]| evs.iter().any(|e| matches!(e, SEv::Recv { tag: t, result } if *t == tag && r.contains(result)));
+                    let taken = if got(&["ok", "held", "dup"]) {
+                        Taken::Yes
+                    } else if got(&["HoldFull"]) {
+                        Taken::NoRoom
+                    } else {
+                        Taken::No
+                    };
                     let has_ack = evs.iter().any(|e| matches!(e, SEv::Ack { tag: Some(t), .. } if *t == tag));
                     if !has_ack {
-                        self.no_ack_after.push((bundle_id, consumed));
+                        self.no_ack_after.push((bundle_id, taken));
                     }
                     // events go to the API through the commit's effects; typing uses no channel
                     self.pending_session(evs, now);
@@ -10268,12 +10302,16 @@ mod publish_crash_tests {
     /// A start of E's engine on its stored state at `now` (as `Engine::run` opens it, without
     /// links: `after_account` starts the network and is left out).
     fn start(dir: &Path, vault: Box<dyn KeyVault + Send>, now: u64, seed: u64) -> (Engine, tokio::runtime::Runtime) {
+        start_with(dir, vault, now, seed, Some(CrashAt::MainCommit(1)))
+    }
+
+    fn start_with(dir: &Path, vault: Box<dyn KeyVault + Send>, now: u64, seed: u64, crash: Option<CrashAt>) -> (Engine, tokio::runtime::Runtime) {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let (me, _) = mpsc::unbounded_channel();
         let (ev, _) = mpsc::unbounded_channel();
         let mut cfg = Config::new(dir.to_path_buf());
         cfg.discovery = false;
-        cfg.crash = Some(CrashAt::MainCommit(1));
+        cfg.crash = crash;
         let plat = Platform {
             vault,
             auth: Box::new(NoAuth),
@@ -10481,6 +10519,122 @@ mod publish_crash_tests {
         drop((store_n, dev_n));
         for d in dirs {
             let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// M1b §6.6 (issue #1, 8006041028): the content id, the index and the tag of a chunk travel in
+    /// the clear. Somebody who saw one of the chunks of a revoking manifest sends five others in its
+    /// place, in bundles with postage, and they reach N first, while the manifest's pointer isn't
+    /// there. The real one finds no room then. N keeps its bundle, and hands it to the session layer
+    /// again once the pointer is there, also if N stopped in between, or right after the commit that
+    /// has the pointer: N takes the revocation.
+    #[test]
+    fn made_up_chunks_that_come_first_do_not_keep_a_revocation_from_an_own_device() {
+        use hp_route::{Input as RIn, Output as ROut};
+        use hp_wire::consts::POSTAGE_BITS_MSG;
+        use hp_wire::session::Envelope;
+        use hp_wire::{Bundle, BundleFields, BundleKind, Payload};
+        for stops in 0..3u8 {
+            let Own { dirs, mut vault_e, mut store_e, e, mut dev_e, mut store_n, n, mut dev_n, mut rng, vault_n, .. } = linked("chunk-revoke", 66);
+            let (own, n_id) = (e.account_id, n.device.device_id);
+            // a third own device R, which E revokes
+            let keys = e.aik(&store_e, &mut vault_e, &mut NoAuth).unwrap();
+            let rk = DeviceKeys::generate(&mut TestRng::seeded(165), &[]);
+            let r_id = rk.device_id;
+            let (r_rec, _) = create_spk(&rk.dsk, r_id, 1, T0 / 1000, &mut rng).unwrap();
+            let r_entry = Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: rk, display_name: String::new() }.device_entry(3);
+            let (cur, _) = account::load_manifest(&store_e, &own).unwrap().unwrap();
+            let mut devs = cur.devices.clone();
+            devs.push(r_entry);
+            let m3 = build_manifest(&keys.aik, devs, vec![], cur.version, 1, &mut rng).unwrap();
+            account::accept_manifest(&mut store_e, &m3, Some(&own), T0).unwrap();
+            account::accept_manifest(&mut store_n, &m3, Some(&own), T0).unwrap();
+            account::accept_prekey(&mut store_e, &own, &r_rec, T0).unwrap();
+            let n_tag_key = account::own_aks(&store_n, &n).unwrap().tag_key;
+            hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+            hp_session::store::commit_rows(&mut store_n, &mut dev_n, &[], T0, &mut rng, |_| Ok(())).unwrap();
+            drop((store_e, dev_e, store_n, dev_n, n));
+
+            // what E sends N
+            let now = T0 + 60_000;
+            let (mut eng, rt_e) = start_with(&dirs[0], Box::new(vault_e), now, 1, None);
+            eng.live.as_mut().unwrap().revoke_device(&keys, &r_id, now, &mut TestRng::seeded(2)).unwrap();
+            for _ in 0..2 {
+                eng.commit_and_release();
+                eng.tick(now);
+            }
+            eng.commit_and_release();
+            let envs: Vec<[u8; 408]> = outbox(&eng.live.as_ref().unwrap().store).into_iter().filter(|r| r.1.as_deref() == Some(&own[..]) && r.2.as_deref() == Some(&n_id[..]) && r.3 == KIND_AKS_UPDATE).map(|r| r.0.try_into().unwrap()).collect();
+            let _ = kill(eng);
+            drop(rt_e);
+            let (chunks, rest): (Vec<[u8; 408]>, Vec<[u8; 408]>) = envs.into_iter().partition(|e| matches!(Envelope::decode(e), Ok(Envelope::Chunk(_))));
+            assert!(chunks.len() > 44 && !rest.is_empty(), "control: a manifest goes as chunks and a pointer");
+
+            let revoked = |e: &Engine| account::load_manifest(&e.live.as_ref().unwrap().store, &own).unwrap().unwrap().0.revoked.contains(&r_id);
+            // a bundle with postage for N, as another node brings it
+            let brings = |e: &mut Engine, env: [u8; 408], k: u8, now: u64| {
+                let tag0 = crate::outbound::device_tag(&SecretBytes::from_array(*n_tag_key.expose_secret()), &n_id, now);
+                let tags = [tag0, [k; 8], [k ^ 0x55; 8], [k ^ 0xAA; 8], [k ^ 0x33; 8]];
+                let mut b = Bundle::new(BundleKind::Msg, BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: ((now + 86_400_000) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(env)) }).unwrap();
+                b.set_postage_nonce(hp_crypto::postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
+                let mut rng = TestRng::seeded(k.into());
+                let live = e.live.as_mut().unwrap();
+                let outs = live.router.step(RIn::OracleBundle { bundle: b }, now, &mut rng);
+                assert!(outs.iter().any(|o| matches!(o, ROut::ToSession { .. })), "control: for N");
+                live.handle_router(outs, now, &mut rng);
+            };
+            // the others come some other way, which plays no part here
+            let hears = |e: &mut Engine, envs: &[[u8; 408]], at: u8, now: u64| {
+                let live = e.live.as_mut().unwrap();
+                for (i, env) in envs.iter().enumerate() {
+                    let mut bundle_id = [at; 16];
+                    bundle_id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                    live.handle_router(vec![ROut::ToSession { envelope: Box::new(*env), bundle_id, hops_left: 8 }], now, &mut TestRng::seeded(9));
+                }
+            };
+            let mut now = now + 1_000;
+            let (mut eng, mut rt) = start_with(&dirs[1], Box::new(vault_n), now, 3, None);
+            for k in 1..=5 {
+                let mut e = chunks[0];
+                e[100] ^= k;
+                brings(&mut eng, e, k, now);
+            }
+            brings(&mut eng, chunks[0], 6, now);
+            hears(&mut eng, &chunks[1..], 7, now);
+            eng.commit_and_release();
+            assert_eq!(eng.live.as_mut().unwrap().router.no_room().len(), 2, "the fifth, and the real one");
+            assert_eq!(eng.live.as_ref().unwrap().dev.held_chunks(), (chunks.len() - 1 + 4, 0, 0));
+            let stop = |eng: Engine, rt: tokio::runtime::Runtime, now: &mut u64, crash: Option<CrashAt>| {
+                let vault = kill(eng);
+                drop(rt);
+                *now += 60_000;
+                start_with(&dirs[1], vault, *now, 4, crash)
+            };
+            if stops > 0 {
+                eng.store_and_flush(now);
+                (eng, rt) = stop(eng, rt, &mut now, (stops == 2).then_some(CrashAt::MainCommit(1)));
+            }
+            hears(&mut eng, &rest, 8, now);
+            assert!(!revoked(&eng), "control: a chunk is missing");
+            if stops == 2 {
+                eng.commit_and_release();
+                assert!(eng.crashed && !revoked(&eng), "control: right after the pointer's commit");
+                (eng, rt) = stop(eng, rt, &mut now, None);
+                assert_eq!(eng.live.as_ref().unwrap().dev.held_chunks(), (0, chunks.iter().filter(|c| c[2..18] == chunks[0][2..18]).count() - 1, 1));
+                eng.live.as_mut().unwrap().dirty = true;
+            }
+            for _ in 0..4 {
+                eng.commit_and_release();
+            }
+            assert!(revoked(&eng), "stops: {stops}");
+            // the made-up one that found no room may have come once more too, with N's new own tags:
+            // it is held as any chunk without a pointer
+            let (alone, with, pointers) = eng.live.as_ref().unwrap().dev.held_chunks();
+            assert!(alone <= 1 && (with, pointers) == (0, 0), "{alone} {with} {pointers}");
+            drop((eng, rt));
+            for d in dirs {
+                let _ = std::fs::remove_dir_all(&d);
+            }
         }
     }
 }

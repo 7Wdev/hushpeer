@@ -1,6 +1,6 @@
 //! Persistence of a device's session layer (M1b §11). M1 stores the whole engine as one sealed
 //! blob per device (deviation recorded in the M1 report; per-table rows come with `hp-node`).
-//! Format version `0x03`. Since M1-review D9 the conversation graph and `seen_envelope` are rows
+//! Format version `0x05` (`0x03` before chunks had their count, M1b §6.6). Since M1-review D9 the conversation graph and `seen_envelope` are rows
 //! (`message`, `message_parent`, `seen_envelope`), not part of the blob; `0x02` still held them.
 //! The blob holds the fields of [`Device`] in declaration order, sessions as
 //! [`crate::state`] blobs. The hint index is rebuilt on load.
@@ -9,13 +9,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_wire::consts::{CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN};
+use hp_wire::session::{ContentChunk, Envelope};
 use hp_wire::Reader;
 
-use crate::device::{Device, FragState, HeldChunks, PendingPointer};
+use crate::device::{envelope_hash, Device, FragState, HeldChunk, HeldChunks, PendingPointer};
 use crate::error::SessionError;
 use crate::state;
 
-const VER: u8 = 0x03;
+const VER: u8 = 0x05;
+/// As M1 wrote it: chunks without their count, one for each index, and pointers without a time.
+const VER_M1: u8 = 0x03;
 
 fn put_bytes(v: &mut Vec<u8>, b: &[u8]) {
     v.extend_from_slice(&(b.len() as u32).to_be_bytes());
@@ -26,7 +29,24 @@ fn get_bytes(r: &mut Reader<'_>) -> Result<Vec<u8>, SessionError> {
     Ok(r.bytes(n)?.to_vec())
 }
 
+/// A held chunk as the envelope that it came in.
+pub(crate) fn chunk_envelope(c: &ContentChunk) -> [u8; ENVELOPE_LEN] {
+    let mut e = [0u8; ENVELOPE_LEN];
+    e[..22].copy_from_slice(&c.aad());
+    e[22..].copy_from_slice(&c.sealed[..]);
+    e
+}
+
 impl Device {
+    /// Puts a stored chunk back; its content id, or `None` if it isn't a chunk.
+    pub(crate) fn put_chunk(&mut self, env: &[u8; ENVELOPE_LEN], arrived_ms: u64) -> Option<[u8; 16]> {
+        let Ok(Envelope::Chunk(c)) = Envelope::decode(env) else { return None };
+        let cid = c.content_id;
+        let h = self.chunks.entry(cid).or_insert_with(|| HeldChunks { arrived_ms, parts: BTreeMap::new() });
+        h.parts.entry(c.index).or_default().push(HeldChunk { hash: envelope_hash(env), chunk: c });
+        Some(cid)
+    }
+
     /// Serialises everything but the device keys and the contact list (those come from the store
     /// and the identity layer).
     pub fn save(&self) -> Vec<u8> {
@@ -79,10 +99,9 @@ impl Device {
         for (cid, held) in &self.chunks {
             v.extend_from_slice(cid);
             v.extend_from_slice(&held.arrived_ms.to_be_bytes());
-            v.extend_from_slice(&(held.parts.len() as u32).to_be_bytes());
-            for (i, s) in &held.parts {
-                v.extend_from_slice(&i.to_be_bytes());
-                v.extend_from_slice(&s[..]);
+            v.extend_from_slice(&(held.parts.values().map(Vec::len).sum::<usize>() as u32).to_be_bytes());
+            for c in held.parts.values().flatten() {
+                v.extend_from_slice(&chunk_envelope(&c.chunk));
             }
         }
         v.extend_from_slice(&(self.pointers.len() as u32).to_be_bytes());
@@ -95,6 +114,7 @@ impl Device {
             v.extend_from_slice(&p.sender_account);
             v.extend_from_slice(&p.sender_device);
             v.extend_from_slice(&p.conv);
+            v.extend_from_slice(&p.fresh_ms.to_be_bytes());
         }
         v.extend_from_slice(&(self.blocked.len() as u32).to_be_bytes());
         for b in &self.blocked {
@@ -108,7 +128,8 @@ impl Device {
     /// Restores a device saved with [`Device::save`]; keys come from the caller.
     pub fn load(bytes: &[u8], dik: XWingSecretKey, spk_id: u32, spk: XwhSecretKey) -> Result<Device, SessionError> {
         let mut r = Reader::new(bytes);
-        if r.u8()? != VER {
+        let ver = r.u8()?;
+        if ver != VER && ver != VER_M1 {
             return Err(SessionError::Malformed);
         }
         let account = *r.array::<32>()?;
@@ -166,12 +187,14 @@ impl Device {
             let cid = *r.array::<16>()?;
             let arrived_ms = r.u64()?;
             let np = r.u32()?;
-            let mut parts = BTreeMap::new();
-            for _ in 0..np {
-                let i = r.u16()?;
-                parts.insert(i, Box::new(*r.array::<{ CONTENT_CHUNK_DATA_LEN + 16 }>()?));
+            if ver == VER_M1 {
+                // without their count nobody can say what they are chunks of
+                r.bytes((2 + CONTENT_CHUNK_DATA_LEN + 16).checked_mul(np as usize).ok_or(SessionError::Malformed)?)?;
+                continue;
             }
-            d.chunks.insert(cid, HeldChunks { arrived_ms, parts });
+            for _ in 0..np {
+                d.put_chunk(r.array::<ENVELOPE_LEN>()?, arrived_ms).filter(|c| *c == cid).ok_or(SessionError::Malformed)?;
+            }
         }
         let n = r.u32()?;
         for _ in 0..n {
@@ -184,6 +207,7 @@ impl Device {
                 sender_account: *r.array::<32>()?,
                 sender_device: *r.array::<16>()?,
                 conv: *r.array::<32>()?,
+                fresh_ms: if ver == VER_M1 { 0 } else { r.u64()? },
                 // the M1 blob does not carry it: such a pointer counts as not from the peer
                 from_peer: false,
                 forwarded: false,
@@ -226,16 +250,6 @@ pub(crate) mod item {
         v
     }
 
-    pub fn chunks(h: &HeldChunks) -> Vec<u8> {
-        let mut v = h.arrived_ms.to_be_bytes().to_vec();
-        v.extend_from_slice(&(h.parts.len() as u32).to_be_bytes());
-        for (i, s) in &h.parts {
-            v.extend_from_slice(&i.to_be_bytes());
-            v.extend_from_slice(&s[..]);
-        }
-        v
-    }
-
     /// Secret: holds the content key. Ends with a byte: 1 from the peer (step 6a, A1), 2 a
     /// forward (M5a §4.5), else 0; a row written before step 6a has no such byte and reads as not
     /// from the peer.
@@ -266,6 +280,8 @@ pub(crate) mod item {
             sender_account: *r.array::<32>()?,
             sender_device: *r.array::<16>()?,
             conv: *r.array::<32>()?,
+            // a column of its own (`arrived_ms`)
+            fresh_ms: 0,
             from_peer: false,
             forwarded: false,
         };
@@ -398,7 +414,7 @@ mod tests {
     use hp_crypto::SecretBytes;
 
     fn p(from_peer: bool) -> PendingPointer {
-        PendingPointer { ck: SecretBytes::from_array([1; 32]), content_hash: [2; 32], content_len: 318, count: 1, sender_account: [3; 32], sender_device: [4; 16], conv: [5; 32], from_peer, forwarded: false }
+        PendingPointer { ck: SecretBytes::from_array([1; 32]), content_hash: [2; 32], content_len: 318, count: 1, sender_account: [3; 32], sender_device: [4; 16], conv: [5; 32], fresh_ms: 0, from_peer, forwarded: false }
     }
 
     /// Step 6a (A1): a pending pointer row keeps whether the pointer came from the session's own
