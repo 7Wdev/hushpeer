@@ -872,8 +872,11 @@ ack_commit  = BLAKE3(ack_t)[0..8]                                      # slot 4
 
 `ack_secret` is that of M2 §4.2, and it never leaves the two ends. What goes round as the ack is `ack_t`. A carrier checks it as before, and nothing changes in the frames. Both ends know slot 0. Copies under the same tag have the same commitment, so one ack still clears all of a day, and all copies of a contact request, whose tag has no day.
 
-- **The receiver keeps slot 0 with what it holds:** with each fragment that of the last bundle it came in, copies included, and with a held envelope (§6.5) its own.
-- **When a setup completes, only one tag's fragments are acked:** those whose last bundle had the same slot 0 as the bundle that completed it. The others came under another day's tag. They are consumed, but their acks aren't given: acks that come together would tie the two days to each other again, and that with each setup that takes more than a day. A setup that is held (M5a §2.5 step 6) keeps for this which of its fragments those are.
+- **The receiver keeps slot 0 with what it holds:** a held envelope (§6.5) its own; each fragment the tags that it came under, copies included, with the number of bundles for each (up to 255). For one object at most `FRAGMENT_TAGS_MAX` (8) different tags are kept: an object lives 144 h and a copy is built on the day it goes, so an honest setup comes under no more. A ninth takes the place of the one with the fewest bundles, with a tie of the one that came first. That's at most 8 × 8 + 33 × 8 = 328 B for an object, and 31 KB for all 96.
+- **When a setup completes, only one tag's fragments are acked:** *the tag under which most of the object's bundles came,* counted over the fragments that stay (§6.4) *(orch, 8023365182)*. With a tie it's the tag of the bundle that completed the setup if that's one of them, otherwise the one that came first. Acked is each fragment that came under that very tag, and no other. The others came under another day's tag. They are consumed, but their acks aren't given: acks that come together would tie the two days to each other again, and that with each setup that takes more than a day. A setup that is held (M5a §2.5 step 6) keeps for this what is counted here.
+  - *Why the one with the most:* a setup's copies come in the first hours above all, so most of what is on its way is of the first day. With the tag of the bundle that completed it, up to 152 bundles of the first day could be left without an ack; now 38 to 57 of the later ones.
+  - *What a bundle without an ack costs* (`hp-sim a1`, issue #1, 8023349617): about 200 transfers more until it expires, where a message with its ack takes 26. A message pays none of it, a setup only if its recipient is away over midnight, and once for that session.
+  - *What somebody can do with it:* who brings a day's bundles again steers which day is acked. It is still one day only, and one whose bundles they had already.
 - **Never an ack for a tag under which nothing came,** only to clear copies away.
 - **An envelope that is known already and comes under another tag** is consumed without an ack.
 - *The price with carriers:* those copies travel until they expire, or 72 h on a stranger's device (M5a §5.3). The sender notices nothing: a setup is answered by a message, not by its acks (§3.7).
@@ -1261,6 +1264,7 @@ Both implementations work out the results on their own, and first compare the SH
 | `FRAGMENT_OBJECTS_INVITES` | 32 for requests and invite bundles, proposed | §6.4 |
 | `FRAGMENT_OBJECT_LIFE` | 144 h from the first fragment, implementation | §6.4 |
 | `HELD_ENVELOPES_INVITES` | 128 of what came under an invite's tag, half from one bringer, proposed | §6.5 |
+| `FRAGMENT_TAGS_MAX` | 8 for one object, implementation | §6.7 |
 | `HELD_CHUNKS_INVITES` | 1 500 of the same, half from one bringer, proposed | §6.6 |
 | `HELD_CHUNKS_PER_INDEX` | 4 while the pointer is not here, implementation | §6.6 |
 | `PENDING_CONTENT_MAX` | 768 KiB for each author, implementation | §6.6 |
