@@ -196,6 +196,23 @@ The text orch passed on, which the Cloud helper is adding to §7.3:
 
 The record vector is `devrec_linked_by`.
 
+## Q-M5a-34. The history copy after a restart (`bb33762`, M5a §2.7; 2026-12-24)
+
+Orch asked whether "never inside a message" and the `resume-node` label change the reference's device-link vectors.
+
+**No vector changes.**
+- The reference's history records are synthetic. The largest body is 59 800 B, one `Sealed` each, so no `MessageMore` piece exists, and an ack always falls between two whole items already.
+- The reference doesn't model a restart of either end, nor E's LAN identity.
+- A check value for the new label, from `history_two_drops`' `resume_secret`, went to orch in a message only, until both sides have posted.
+
+**What the text leaves open:**
+1. **Items between the last acknowledged message and the ack.** E's row keeps per conversation "the place of the last message that N has acknowledged", and goes on behind it. Reactions, parent edges and seeks that came after that message, before the ack, are then sent again after E's restart. The text says N leaves out messages it has, not these. They are probably harmless (a reaction is one per account, emoji and target; an edge names its parent), but it isn't said.
+2. **"The newer one's" identity** when two copies are open: newer by the commit point? Two codes in a row can't both be under way, since a new code changes the identity first (§2.2). But two copies can be: one waiting for a resume, one new.
+3. **N can derive E's LAN private key.** The seed comes from `resume_secret`, which N holds. So for up to 5 minutes N can be E's node to any device on the LAN, not only to itself. That doesn't fit §2.7's "opens nothing but the rest of this copy".
+   - N is an own device past the commit point, so this is probably acceptable, but the sentence should say it.
+   - The alternative: a seed that only E can make (from E's device key and `resume_secret`), with E sending N the public node id before any restart, e.g. in its first sealed message after `Stored`. That is a field more, a wire change.
+4. **The window holds against "never inside a message".** An ack that waits for a message's last piece adds at most one body (64 KiB, two `Sealed`) past the 2 MiB, inside `HISTORY_AHEAD_MAX` (4 MiB), so no new stall. The same holds for the ack at `HISTORY_TXN_RECORDS`.
+
 ## Q-M5a-27. Resume after the code is used: §2.2 contradicts §2.7 (a gap)
 
 §2.2 says "E accepts device-link messages only while it has a live code. Otherwise the channel's messages are dropped without an answer." §2.1 says one code is good for one session. So after the commit point E has no live code, but §2.7's resume needs E to answer a `ResumeHello` on a new link.
