@@ -1609,7 +1609,7 @@ The gate on 490764a had 5 failures: the three `acceptance` tests `offline_first_
   - Before the request is sent (the join waits for the bundle), it is queued in `join_queue` (store migration 4: `main_v4.sql`; bodies under SQLCipher like `message.body`).
   - After the request, it is sent at once.
   - The queue is flushed right after `send_request`, in the request's session.
-  - *(In place, 2026-12-24; M1a §6.9.)* The joiner's manifest goes ahead of the first of them, since the inviter shows nothing before it: 46 bundles with one device (a request is 24). A join without a first message sends it when the acknowledgement comes, as before.
+  - *(In place, 2026-12-24; M1a §6.9.)* The joiner's manifest goes ahead of the first of them, written before the request went or after it, since the inviter shows nothing before it: 46 bundles with one device (a request is 24). A join without a first message sends it when the acknowledgement comes, as before.
   - **Addressing:** first-message rows carry the inviter's `contact_route` tag (the invite tag), as the request's rows do. The inviter is not yet a contact, so `address` knows no tag for it, and the rows would otherwise wait unbuilt until the identity exchange: a joiner that went offline meanwhile would take its first message with it.
 - **Inviter:** the messages arrive before any session opens them and are held by `hp-session` (§6.5).
   - New `Device::retry_held_now`, called when the engine inserts a session from outside `deliver`: at acceptance of a reusable request (`adopt_session`), and for a single-use request's provisional acceptance.

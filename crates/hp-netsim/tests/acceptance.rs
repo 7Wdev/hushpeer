@@ -210,6 +210,21 @@ fn request_built(b: &mut App, secs: u64, what: &str) {
     panic!("timeout waiting for {what}");
 }
 
+/// Everything in the outbox of `b` has been stamped and is with its router. Panics after `secs`.
+fn all_built(b: &mut App, secs: u64) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        b.log.retain(|e| !matches!(e, Event::Stats { .. }));
+        b.tx.send(Command::Stats);
+        let (rows, built) = b.wait(10, "stats", |e| if let Event::Stats { outbox, built, .. } = e { Some((u64::from(*outbox), *built)) } else { None });
+        if rows > u64::from(REQUEST_FRAGMENTS) && built >= rows {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    panic!("timeout: not all of the outbox was built");
+}
+
 fn is_contact(e: &Event) -> bool {
     matches!(e, Event::ContactAdded { .. })
 }
@@ -271,10 +286,21 @@ fn offline_first_contact(tag: &str, reusable: bool, different_relay: bool) {
     let t = Instant::now();
     b.tx.send(Command::OpenInvite { link });
     let conv_a: ConvId = b.wait(30, "JoinStarted", |e| if let Event::JoinStarted { conv } = e { Some(*conv) } else { None });
-    b.tx.send(Command::SendText { conv: conv_a, text: "a first message from B".into(), reply_to: None, preview: None });
-    request_built(&mut b, 90, "B's request (A's bundle in hand)");
+    // written at once, or, as people do, once the request has gone: A must be able to show it in
+    // either case, so B's manifest goes ahead of it in either case (M1a §6.9)
+    let first = Command::SendText { conv: conv_a, text: "a first message from B".into(), reply_to: None, preview: None };
+    if different_relay {
+        request_built(&mut b, 90, "B's request (A's bundle in hand)");
+        b.tx.send(first);
+    } else {
+        b.tx.send(first);
+        request_built(&mut b, 90, "B's request (A's bundle in hand)");
+    }
     eprintln!("[item3 {tag}] B fetched A's bundle {:?} after opening the link", t.elapsed());
-    std::thread::sleep(Duration::from_secs(10));
+    // B leaves once all of it is stamped and has had time to go: the request, its manifest and the
+    // message are 71 bundles, and on a busy computer 10 s were not enough for them
+    all_built(&mut b, 120);
+    std::thread::sleep(Duration::from_secs(5));
     let b_saved = b.stop();
     // a second relay appears while both are away
     let mut r2 = App::start(&format!("r2-{tag}"), &world, &store, h2, true, 34);

@@ -4481,6 +4481,9 @@ impl Live {
 
     /// Sends a content object to `peer`; its envelopes become outbox rows of this iteration.
     fn send_obj(&mut self, peer: &[u8; 32], ct: u8, payload: Vec<u8>, now: u64, rng: &mut dyn CryptoRng) -> Option<[u8; 8]> {
+        if ct != ctype::MANIFEST {
+            self.manifest_ahead(peer, now, rng);
+        }
         let parents = self.dev.graphs.get(peer).map(|g| g.parents_for_new()).unwrap_or_default();
         let c = ContentObject { ctype: ct, sent_ms: now, parents, payload };
         let evs = match self.dev.send_content(peer, &c, now, rng) {
@@ -6202,6 +6205,21 @@ impl Live {
         }
     }
 
+    /// The first thing this device writes to an inviter whose answer to the request hasn't come takes
+    /// this account's manifest ahead of it (M1a §6.9: "right after the request"): the inviter shows
+    /// nothing before it, and may come online, accept and read when this device is away (HLD §16, M4:
+    /// "A returns and receives both"). Whatever it is, and however it is sent: from the queue
+    /// ([`Self::send_first`]), or by a command after the request has gone.
+    fn manifest_ahead(&mut self, inviter: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
+        let asked = self.store.conn().query_row("SELECT 1 FROM joining WHERE inviter_account = ?1 AND state = 2", [&inviter[..]], |_| Ok(())).is_ok();
+        if asked
+            && let Ok(Some((_, m))) = account::load_manifest(&self.store, &self.account.account_id)
+            && self.manifest_went(inviter, &m).is_none()
+        {
+            self.send_obj(inviter, ctype::MANIFEST, m, now, rng);
+        }
+    }
+
     /// When this device last wrote `manifest` to `inviter`, since the request to it.
     fn manifest_went(&self, inviter: &[u8; 32], manifest: &[u8]) -> Option<u64> {
         let (own, me) = (self.account.account_id, self.account.device.device_id);
@@ -6529,9 +6547,7 @@ impl Live {
     /// device known. Otherwise `send_content` would store the message as sent with no envelope
     /// (`NoSession`), and it would be lost.
     ///
-    /// The first of them takes this account's manifest ahead of it (M1a §6.9: "right after the
-    /// request"): the inviter shows nothing before it, and may come online, accept and read when
-    /// this device is away (HLD §16, M4: "A returns and receives both").
+    /// The first of them takes this account's manifest ahead of it ([`Self::manifest_ahead`]).
     fn send_first(&mut self, inviter: &[u8; 32], ct: u8, payload: Vec<u8>, now: u64, rng: &mut dyn CryptoRng) -> bool {
         let tag: Option<[u8; 8]> = self.store.conn().query_row("SELECT tag FROM contact_route WHERE account_id = ?1", [&inviter[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok());
         let Some(tag) = tag else { return false };
@@ -6540,13 +6556,6 @@ impl Live {
             return false;
         }
         let first = self.out.len();
-        let asked = self.store.conn().query_row("SELECT 1 FROM joining WHERE inviter_account = ?1 AND state = 2", [&inviter[..]], |_| Ok(())).is_ok();
-        if asked
-            && let Ok(Some((_, m))) = account::load_manifest(&self.store, &self.account.account_id)
-            && self.manifest_went(inviter, &m).is_none()
-        {
-            self.send_obj(inviter, ctype::MANIFEST, m, now, rng);
-        }
         if self.send_obj(inviter, ct, payload, now, rng).is_none() {
             return false;
         }
@@ -10501,6 +10510,73 @@ mod forget_hold_tests {
         drop((store_p, vault_p));
         let _ = std::fs::remove_dir_all(&dir_p);
         cleanup(eng, rt, dirs);
+    }
+
+    /// M1a §6.9: whatever this device writes first to the inviter, its manifest goes ahead of it, also
+    /// when it is written after the request has gone, as people do: the inviter shows nothing before the
+    /// manifest, and this device may be away by then (HLD §16, M4). Once, and over a restart too. Only
+    /// what was written before the request went had it (the simulator's
+    /// `offline_first_contact_single_use`, once in a hundred runs).
+    #[test]
+    fn a_first_message_after_the_request_takes_the_manifest_ahead_too() {
+        for (seed, restart) in [(98, false), (99, true)] {
+            let o = linked(&format!("fh-firstlate-{restart}"), seed);
+            let Own { dirs, vault_e, mut store_e, mut dev_e, mut rng, .. } = o;
+            hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+            drop((store_e, dev_e));
+            let dir_p = std::env::temp_dir().join(format!("hp-node-fh-firstlate-{restart}-p-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir_p);
+            let mut vault_p = InMemoryVault::new(&mut rng);
+            let (mut store_p, p) = Account::create(&dir_p, &mut vault_p, &mut NoAuth, &mut rng, T0, "P").unwrap();
+            let pa = p.account_id;
+            let conv = ConvId(super::conv_of(&pa));
+            let now = T0 + 1_000;
+            let (mut eng, mut rt, _evr) = start(&dirs[0], Box::new(vault_e), now);
+            let ev = eng.ev.clone();
+            let (link, sealed) = invite_of(&mut store_p, &p, &mut rng);
+            eng.command(1, Command::OpenInvite { link: link.to_link().unwrap() });
+            let live = eng.live.as_mut().unwrap();
+            live.identity_op(IdOp::Bundle(sealed), now, &mut rng, &ev);
+            let (build, req) = {
+                let j = live.request_jobs.first().unwrap();
+                (j.build, hp_identity::invite::build_request_on(j.kind, j.invite_tag, j.work, j.setup.clone(), 1).unwrap().0)
+            };
+            live.request_jobs.clear();
+            assert!(live.identity_op(IdOp::RequestBuilt(pa, build, Some(req)), now, &mut rng, &ev));
+            assert_eq!(join_state(&live.store, &pa), Some(2), "control: the request is out");
+            live.dirty = true;
+            eng.refresh_contacts();
+            eng.commit_and_release();
+            // what this device wrote to P, in the order of the conversation
+            let wrote = |eng: &Engine| -> Vec<u8> {
+                let g = &eng.live.as_ref().unwrap().dev.graphs;
+                g.get(&pa).map(|g| g.order().iter().map(|id| hp_wire::session::ContentObject::decode(&g.nodes[id].content).unwrap().ctype).collect()).unwrap_or_default()
+            };
+            assert_eq!(wrote(&eng), Vec::<u8>::new(), "control: nothing written yet");
+            eng.command(2, Command::SendText { conv, text: "hi".into(), reply_to: None, preview: None });
+            eng.live.as_mut().unwrap().dirty = true;
+            eng.commit_and_release();
+            assert_eq!(wrote(&eng), [ctype::MANIFEST, ctype::TEXT], "restart {restart}");
+            if restart {
+                let Engine { plat, live, .. } = eng;
+                drop(live);
+                let (e, r, _) = start(&dirs[0], plat.vault, now + 1_000);
+                drop(std::mem::replace(&mut rt, r));
+                eng = e;
+                eng.refresh_contacts();
+            }
+            eng.command(3, Command::SendText { conv, text: "are you there?".into(), reply_to: None, preview: None });
+            eng.live.as_mut().unwrap().dirty = true;
+            eng.commit_and_release();
+            assert_eq!(wrote(&eng), [ctype::MANIFEST, ctype::TEXT, ctype::TEXT], "restart {restart}: the manifest once");
+            // all of it can leave: each row has an address
+            let n: i64 = eng.live.as_ref().unwrap().store.conn().query_row("SELECT count(*) FROM outbox WHERE to_account = ?1", [&pa[..]], |r| r.get(0)).unwrap();
+            assert!(n > 40, "restart {restart}: {n} rows");
+            drop((eng, rt));
+            for d in dirs.iter().chain([&dir_p]) {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
     }
 
     /// A join under way ends with a block of the inviter (orch's ruling, 2026-12-23), made here or
