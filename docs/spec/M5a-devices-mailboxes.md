@@ -1364,6 +1364,10 @@ None of the HLD §17 constants changes. New ones: the owner decided those marked
 ```sql
 ALTER TABLE device_self ADD COLUMN label TEXT;
 ALTER TABLE contact ADD COLUMN reintro_secret_sealed BLOB;   -- §6.3; NULL for contacts made before migration 8
+ALTER TABLE contact ADD COLUMN claimed_account_id BLOB CHECK (claimed_account_id IS NULL OR length(claimed_account_id) = 32);   -- M1a §6.9 (in place, 2026-12-24): the account an unproven contact claims to be
+CREATE TABLE held_content (          -- M1a §6.9 (in place): what an unproven session brought, until its claim is proven
+  session_id BLOB NOT NULL REFERENCES session(session_id) ON DELETE CASCADE, n INTEGER NOT NULL,   -- n: the order of arrival
+  content_sealed BLOB NOT NULL, arrived_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (session_id, n));
 CREATE TABLE own_device (            -- labels and last sight of own devices (synced)
   device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),
   label TEXT, last_seen_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);

@@ -355,6 +355,7 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], news: &mu
             tx.execute("DELETE FROM session_number WHERE account_id = ?1", [&account[..]])?;
             drop_contact_state(tx, account)?;
             crate::account::end_join(tx, account)?;
+            crate::account::drop_claims(tx, account)?;
             Ok(Some(Effect::Blocked(*account)))
         }
         None if was && !st.blocks.is_empty() => {

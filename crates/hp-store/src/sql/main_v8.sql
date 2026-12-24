@@ -277,3 +277,17 @@ CREATE TABLE held_chunk (
   content_id BLOB NOT NULL CHECK (length(content_id) = 16),
   envelope BLOB NOT NULL CHECK (length(envelope) = 408), arrived_ms INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
+-- M1a §6.9 (orch, issue #1, 8005696475): an accepted request's contact, session and rows stand under
+-- an account id of their own (contact.account_id, 32 random bytes, never sent) until a manifest of
+-- the account it claims lists its device with its DIK; then they stand under that account. NULL in
+-- any other row.
+ALTER TABLE contact ADD COLUMN claimed_account_id BLOB CHECK (claimed_account_id IS NULL OR length(claimed_account_id) = 32);
+CREATE INDEX contact_claim ON contact (claimed_account_id) WHERE claimed_account_id IS NOT NULL;
+-- What such a session brought besides its manifest and link bindings: kept, sealed under the device
+-- key, until the claim is proven, then taken in order (n); it goes with the session. At most
+-- UNPROVEN_HELD_MAX a session, UNPROVEN_HELD_TOTAL in all, and the bytes of each. row_key =
+-- session_id ‖ u64_be(n).
+CREATE TABLE held_content (
+  session_id BLOB NOT NULL CHECK (length(session_id) = 16), n INTEGER NOT NULL,
+  content_sealed BLOB NOT NULL, arrived_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (session_id, n));

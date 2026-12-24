@@ -87,7 +87,7 @@ impl Snapshot {
         let convs: Vec<ConvRow> = {
             let mut st = tx.prepare(
                 "SELECT c.conv_id, c.kind, c.peer_account_id, c.disappearing_s FROM conversation c \
-                 WHERE EXISTS (SELECT 1 FROM contact k WHERE k.account_id = c.peer_account_id) \
+                 WHERE EXISTS (SELECT 1 FROM contact k WHERE k.account_id = c.peer_account_id AND k.claimed_account_id IS NULL) \
                  ORDER BY (SELECT max(m.received_ms) FROM message m WHERE m.conv_id = c.conv_id) DESC NULLS LAST, c.conv_id",
             )?;
             let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;

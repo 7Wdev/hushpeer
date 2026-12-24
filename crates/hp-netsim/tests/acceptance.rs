@@ -430,7 +430,7 @@ fn three_accounts_join_through_one_reusable_link_and_a_fourth_fails_after_revoca
         j.account(name);
         j.tx.send(Command::OpenInvite { link: link.clone() });
         let t = Instant::now();
-        let req = a.wait(150, &format!("{name}'s request"), |e| if let Event::ContactRequest { id, display_name } = e { (display_name == name).then_some(*id) } else { None });
+        let req = a.wait(150, &format!("{name}'s request"), |e| if let Event::ContactRequest { id, display_name, .. } = e { (display_name == name).then_some(*id) } else { None });
         // no contact before the inviter confirms
         assert!(j.try_wait(5, &mut |e: &Event| is_contact(e).then_some(())).is_none(), "{name} became a contact before A confirmed");
         a.tx.send(Command::AnswerRequest { id: req, accept: true });
