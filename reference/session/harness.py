@@ -45,7 +45,7 @@ T_RATCHET, T_CHUNK, T_SETUP, T_REQUEST, T_BUNDLE, T_REINTRO = 0x11, 0x12, 0x13, 
 FRAGMENT_TYPES = (T_SETUP, T_REQUEST, T_BUNDLE, T_REINTRO)
 # §6.7: what may come under which tag (by the receiving device's role, Q-CB-2), and §13.2: the tag
 # that belongs to a type when a script says no `under`
-TYPES_UNDER = {"device": {T_RATCHET, T_SETUP, T_REINTRO}, "account": {T_CHUNK, T_REINTRO},
+TYPES_UNDER = {"device": {T_RATCHET, T_CHUNK, T_SETUP, T_REINTRO}, "account": {T_CHUNK, T_REINTRO},   # 0x12 under a device tag: ce7f0df3
                "invite": {T_REQUEST, T_RATCHET, T_CHUNK}, "reply": {T_RATCHET, T_CHUNK}, "lan": {T_BUNDLE}}
 UNDER_FOR_TYPE = {T_RATCHET: "device", T_SETUP: "device", T_REINTRO: "device", T_CHUNK: "account",
                   T_REQUEST: "invite", T_BUNDLE: "lan"}
