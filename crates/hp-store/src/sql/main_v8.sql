@@ -351,3 +351,62 @@ CREATE TABLE held_content (
   session_id BLOB NOT NULL CHECK (length(session_id) = 16), n INTEGER NOT NULL,
   content_sealed BLOB NOT NULL, arrived_ms INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (session_id, n));
+-- The envelope of 400 B and its cover (M1b §6.4 to §6.7, 2026-12-24). What an older version kept of
+-- envelopes on their way is in a layout that nobody reads any more, so it goes: outgoing ones, held
+-- ones, fragments and chunks. The messages themselves stay.
+DROP TABLE outbox;
+CREATE TABLE outbox (
+  out_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+  envelope   BLOB NOT NULL CHECK (length(envelope) = 400),   -- without a cover
+  to_account BLOB,
+  to_device  BLOB,
+  created_ms INTEGER NOT NULL,
+  bundle     BLOB CHECK (bundle IS NULL OR length(bundle) = 480),
+  bundle_id  BLOB,
+  ack_secret_sealed BLOB,            -- of the envelope; what goes round is made from it and slot 0
+  expiry_ms  INTEGER,
+  conv_id    BLOB,
+  message_id BLOB,
+  kind       INTEGER NOT NULL DEFAULT 0,
+  tag0       BLOB,
+  own_ref    BLOB);
+CREATE INDEX outbox_bundle ON outbox (bundle_id);
+DROP TABLE held_envelope;
+CREATE TABLE held_envelope (
+  hash BLOB PRIMARY KEY CHECK (length(hash) = 16),
+  envelope BLOB NOT NULL CHECK (length(envelope) = 400),
+  arrived_ms INTEGER NOT NULL, tag INTEGER NOT NULL DEFAULT 0,
+  slot0 BLOB CHECK (slot0 IS NULL OR length(slot0) = 8),     -- its bundle's first tag, for its ack
+  invite INTEGER NOT NULL DEFAULT 0 CHECK (invite IN (0, 1)),   -- it came under an invite's tag
+  ver INTEGER NOT NULL DEFAULT 1);
+DROP TABLE held_chunk;
+CREATE TABLE held_chunk (
+  hash BLOB PRIMARY KEY CHECK (length(hash) = 16),
+  content_id BLOB NOT NULL CHECK (length(content_id) = 16),
+  envelope BLOB NOT NULL CHECK (length(envelope) = 400), arrived_ms INTEGER NOT NULL,
+  invite INTEGER NOT NULL DEFAULT 0 CHECK (invite IN (0, 1)),
+  ver INTEGER NOT NULL DEFAULT 1);
+DROP TABLE fragment;
+CREATE TABLE fragment (              -- one of an object that isn't complete (§6.4)
+  hash BLOB PRIMARY KEY CHECK (length(hash) = 16),
+  envelope BLOB NOT NULL CHECK (length(envelope) = 400),
+  n INTEGER NOT NULL,                -- its place in the order of arrival
+  arrived_ms INTEGER NOT NULL,
+  tags BLOB NOT NULL CHECK (length(tags) % 17 = 0 AND length(tags) <= 136),   -- for each tag that its bundles
+                                     -- came under: tag (8) ‖ u64(place of the first under it) ‖ u8(how many)
+  ver INTEGER NOT NULL DEFAULT 1);
+-- The keys of the cover for the tag of an interim route (k_s ‖ k_e, 64 B, sealed; row key = tag). An
+-- older route has none, and nothing can be sent on it.
+DELETE FROM contact_route;
+ALTER TABLE contact_route ADD COLUMN cover_sealed BLOB;
+-- The joiner's reply_key (M1a §6.6), 32 B, sealed; row key = inviter_account.
+ALTER TABLE joining ADD COLUMN reply_key_sealed BLOB;
+-- The tags of replaced own sets for each day on which a bundle for them can have been built, and the
+-- finished keys of their covers (hp-identity::covers); 74 rows at most for a set. Gone 31 days after
+-- their day. Never in a backup or a device link's transfer. row_key = tag.
+CREATE TABLE own_old_tag (
+  tag BLOB PRIMARY KEY CHECK (length(tag) = 8),
+  kind INTEGER NOT NULL CHECK (kind IN (1, 2)),   -- 1 this device's tag, 2 the account's
+  epoch INTEGER NOT NULL,
+  keys_sealed BLOB NOT NULL,                      -- k_s ‖ k_e
+  ver INTEGER NOT NULL DEFAULT 1);

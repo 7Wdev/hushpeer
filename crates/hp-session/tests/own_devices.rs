@@ -41,12 +41,12 @@ fn sync_block() -> ContentObject {
 }
 
 /// Emitted envelopes with their recipient.
-fn emits(ev: &[Event]) -> Vec<([u8; 408], Option<[u8; 16]>)> {
+fn emits(ev: &[Event]) -> Vec<([u8; 400], Option<[u8; 16]>)> {
     ev.iter().filter_map(|e| if let Event::Emit { envelope, to } = e { Some((*envelope, to.map(|t| t.device))) } else { None }).collect()
 }
 
 /// An emitted envelope with its recipient.
-type Sent = ([u8; 408], Option<[u8; 16]>);
+type Sent = ([u8; 400], Option<[u8; 16]>);
 
 /// [`emits`], the content chunks apart from the rest.
 fn chunks(ev: &[Event]) -> (Vec<Sent>, Vec<Sent>) {

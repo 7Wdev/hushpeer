@@ -19,7 +19,7 @@ use hp_wire::session::{ctype, ContentObject};
 const T0: u64 = 1_764_000_000_000;
 const DAY: u64 = 86_400_000;
 const FULL: usize = MAX_SKIPPED_KEYS as usize;
-type Env = [u8; 408];
+type Env = [u8; 400];
 type Sid = [u8; 16];
 
 fn spk(i: u8, id: u32) -> XwhSecretKey {
@@ -95,7 +95,7 @@ fn for_device(ev: &[Event], dev: u8) -> Vec<Env> {
 }
 /// Whether an envelope is a fragment of a setup.
 fn frag(e: &Env) -> bool {
-    e[1] == 3
+    e[0] == hp_wire::session::ETYPE_SETUP
 }
 fn setups(envs: &[Env]) -> bool {
     envs.iter().any(frag)
@@ -181,7 +181,7 @@ fn an_own_device_reads_again_after_2500_lost_copies() {
     let due = a.dev.own_setups_due(&[3; 16], t);
     assert_eq!(due.iter().map(|s| s.in_use).collect::<Vec<_>>(), [false, true]);
     for s in due {
-        ev.extend(a.dev.resend_setup(&s.session, t).unwrap());
+        ev.extend(a.dev.resend_setup(&s.session, t, &mut a.rng).unwrap());
     }
     assert!(a.dev.own_setups_due(&[3; 16], t).is_empty());
     assert_eq!(n.hear(&for_device(&ev, 3), t), 1, "the own device reads a's copy again");
@@ -334,12 +334,12 @@ fn the_session_that_leaves_still_opens_what_is_on_its_way() {
         both_ways(&mut a, &mut b, t + 1, &format!("seed {seed}"));
         assert_eq!((a.usable(2), b.usable(1)), (2, 2), "seed {seed}: one is leaving at each end");
         for d in 0..=3 {
-            a.dev.tick(t + 100 + d * DAY);
-            b.dev.tick(t + 100 + d * DAY);
+            a.dev.tick(t + 100 + d * DAY, &mut a.rng);
+            b.dev.tick(t + 100 + d * DAY, &mut b.rng);
             assert_eq!((a.with(2).len(), b.with(1).len()), (3, 3), "day {d}");
         }
-        a.dev.tick(t + 100 + 4 * DAY);
-        b.dev.tick(t + 100 + 4 * DAY);
+        a.dev.tick(t + 100 + 4 * DAY, &mut a.rng);
+        b.dev.tick(t + 100 + 4 * DAY, &mut b.rng);
         assert_eq!((a.with(2).len(), b.with(1).len(), a.usable(2), b.usable(1)), (2, 2, 2, 2), "seed {seed}");
         both_ways(&mut a, &mut b, t + 200 + 4 * DAY, &format!("seed {seed}, after"));
     }
@@ -399,18 +399,23 @@ fn a_setups_copies_come_at_doubling_distances() {
     a.dev.setup(&b.known(), None, T0, &mut a.rng).unwrap();
     let mut t = T0;
     let mut wait = SETUP_RESEND.as_millis() as u64;
+    // the time to each is up to a quarter longer, drawn when the one before went (§6.7 point 3)
+    let drawn = |a: &Node, wait: u64| wait + a.dev.sessions[0].copy_x % (wait / 4 + 1);
     for copy in 0..10 {
-        assert!(!setups(&a.say(2, 2, t + wait - 1)), "copy {copy}");
-        t += wait;
+        let next = drawn(&a, wait);
+        assert!((wait..=wait + wait / 4).contains(&next));
+        assert!(!setups(&a.say(2, 2, t + next - 1)), "copy {copy}");
+        t += next;
         assert!(setups(&a.say(2, 2, t)), "copy {copy}");
         wait = (wait * 2).min(DAY);
     }
     assert_eq!(wait, DAY);
     // set back by a year: a day from that reading, not a year
-    let back = t - 365 * DAY;
+    let (back, day) = (t - 365 * DAY, drawn(&a, DAY));
     assert!(!setups(&a.say(2, 2, back)));
-    assert!(!setups(&a.say(2, 2, back + DAY - min)));
-    assert!(setups(&a.say(2, 2, back + DAY)));
+    assert_eq!(drawn(&a, DAY), day, "nothing is drawn by looking at the clock");
+    assert!(!setups(&a.say(2, 2, back + day - min)));
+    assert!(setups(&a.say(2, 2, back + day)));
 }
 
 /// Both together: a copy by time moves the number of envelopes on too, and the other way round.
@@ -420,12 +425,12 @@ fn a_copy_moves_both_steps_on() {
     a.dev.known = vec![b.known()];
     a.dev.setup(&b.known(), None, T0, &mut a.rng).unwrap();
     let min = 60_000;
-    assert!(setups(&a.say(2, 2, T0 + 10 * min)), "the first envelope, 10 min after the setup");
-    let at: Vec<u64> = (2..=200).filter(|_| setups(&a.say(2, 2, T0 + 10 * min))).collect();
+    assert!(setups(&a.say(2, 2, T0 + 13 * min)), "the first envelope, 13 min after the setup");
+    let at: Vec<u64> = (2..=200).filter(|_| setups(&a.say(2, 2, T0 + 13 * min))).collect();
     assert_eq!(at, vec![64, 128], "not the 32nd");
-    // three steps are done, so the next one by time is 80 min
-    assert!(!setups(&a.say(2, 2, T0 + 89 * min)));
-    assert!(setups(&a.say(2, 2, T0 + 90 * min)));
+    // three steps are done, so the next one by time is 80 to 100 min
+    assert!(!setups(&a.say(2, 2, T0 + 92 * min)));
+    assert!(setups(&a.say(2, 2, T0 + 113 * min)));
 }
 
 /// b was off for 40 days: the setup under the prekey a last had of it, long past its 14 days,
@@ -436,13 +441,13 @@ fn a_device_off_for_40_days_opens_the_setup() {
     for k in 0..2100u64 {
         a.say(2, 2, T0 + 1000 + k * (40 * DAY / 2100));
         if k % 50 == 0 {
-            a.dev.tick(T0 + 1000 + k * (40 * DAY / 2100));
+            a.dev.tick(T0 + 1000 + k * (40 * DAY / 2100), &mut a.rng);
         }
     }
     // b starts: it makes a new prekey, holds the old one for its grace, and its tick runs first
     let t = T0 + 40 * DAY;
     b.dev.set_prekeys((2, spk(2, 2)), vec![(1, spk(2, 1))]);
-    b.dev.tick(t);
+    b.dev.tick(t, &mut b.rng);
     let t = a.until_read(2, &mut b, t, "40 days");
     both_ways(&mut a, &mut b, t, "40 days");
 }
@@ -553,8 +558,8 @@ fn the_old_session_retires_after_the_switch() {
         let used = a.active(2, 2);
         assert_ne!(used, first, "seed {seed}");
         for d in 0..=40 {
-            a.dev.tick(T0 + 6000 + d * DAY);
-            b.dev.tick(T0 + 6000 + d * DAY);
+            a.dev.tick(T0 + 6000 + d * DAY, &mut a.rng);
+            b.dev.tick(T0 + 6000 + d * DAY, &mut b.rng);
             for n in [&a, &b] {
                 assert!(n.dev.sessions.iter().any(|s| s.id == used && s.status != Status::Retired), "seed {seed}, day {d}");
             }
@@ -581,8 +586,8 @@ fn chance(seeds: core::ops::Range<u64>, long: u32) {
             // some days without a message, each with its tick
             for _ in 0..[0, 0, 1, 9, 40][(r.next_u32() % 5) as usize] {
                 t += DAY;
-                a.dev.tick(t);
-                b.dev.tick(t);
+                a.dev.tick(t, &mut a.rng);
+                b.dev.tick(t, &mut b.rng);
             }
             let (loss_a, loss_b) = ([0, 50, 95, 100][(r.next_u32() % 4) as usize], [0, 50, 95, 100][(r.next_u32() % 4) as usize]);
             let share = [1, 10, 50, 90, 99][(r.next_u32() % 5) as usize];
@@ -761,14 +766,14 @@ fn the_numbers_and_what_is_owed_hold_over_a_restart() {
     disk.restart(&mut a);
     assert!(!setups(&a.say(2, 2, T0 + 301)), "one new session, once");
     // b answers in the new one: from here the days of the forgotten one count (rule 7)
-    a.dev.tick(T0 + 302);
+    a.dev.tick(T0 + 302, &mut a.rng);
     let e = b.say(1, 1, T0 + 303);
     assert_eq!((a.hear(&e, T0 + 303), is(&a, old)), (1, Some((true, Some(0)))));
     disk.commit(&mut a, T0 + 303);
     // the leaving one goes by its own count, over restarts
     for d in 0..=4 {
         assert_eq!(is(&a, old), Some((true, Some((d as u32).saturating_sub(1)))), "day {d}");
-        a.dev.tick(T0 + 400 + d * DAY);
+        a.dev.tick(T0 + 400 + d * DAY, &mut a.rng);
         disk.commit(&mut a, T0 + 400 + d * DAY);
         disk.restart(&mut a);
     }
@@ -853,8 +858,8 @@ fn copies_by_themselves_go_by_peer() {
         a.say_ev(acc, T0);
     }
     let resend = SETUP_RESEND.as_millis() as u64;
-    assert!(a.dev.tick(T0 + resend - 1).is_empty());
-    let mut to: Vec<([u8; 32], [u8; 16])> = a.dev.tick(T0 + resend).iter().map(|e| if let Event::Emit { envelope, to: Some(t) } = e { (frag(envelope), (t.account, t.device)) } else { panic!() }).map(|(f, t)| if f { t } else { panic!() }).collect();
+    assert!(a.dev.tick(T0 + resend - 1, &mut a.rng).is_empty());
+    let mut to: Vec<([u8; 32], [u8; 16])> = a.dev.tick(T0 + resend * 5 / 4, &mut a.rng).iter().map(|e| if let Event::Emit { envelope, to: Some(t) } = e { (frag(envelope), (t.account, t.device)) } else { panic!() }).map(|(f, t)| if f { t } else { panic!() }).collect();
     assert_eq!(to.len(), 3 * 19);
     to.dedup();
     assert_eq!(to, [([3; 32], [5; 16]), ([3; 32], [6; 16]), ([4; 32], [4; 16])]);

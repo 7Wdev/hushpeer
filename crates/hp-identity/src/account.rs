@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use hp_crypto::{hash, mnemonic_from_seed, seed_from_mnemonic, AikPublicKey, Mnemonic, SecretBytes, XwhSecretKey};
+use hp_crypto::{hash, mnemonic_from_seed, seed_from_mnemonic, AikPublicKey, CoverKey, CoverKind, Mnemonic, SecretBytes, XwhSecretKey};
 use hp_platform::{KeyVault, UserAuth};
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::{open_value, seal_value, ColumnSealer, Store};
@@ -1241,7 +1241,7 @@ fn unpack_request(v: &[u8]) -> Result<Unpacked> {
 /// contact may be (orch, 8005696475). [`settle_claims`] puts them there once a manifest proves the
 /// claim. At most `UNPROVEN_PER_ACCOUNT_MAX` for one claimed account: the oldest goes.
 #[allow(clippy::too_many_arguments)]
-fn create_provisional(tx: &Transaction<'_>, seal: &ColumnSealer, rng: &mut dyn CryptoRng, requester_id: &[u8; 32], name: &str, invite_id: i64, device_id: &[u8; 16], dik_pub: &[u8], ids: ([u8; 16], [u8; 16]), session_state: &[u8], now_ms: u64) -> Result<[u8; 16]> {
+fn create_provisional(tx: &Transaction<'_>, seal: &ColumnSealer, rng: &mut dyn CryptoRng, requester_id: &[u8; 32], reply_key: &[u8; 32], name: &str, invite_id: i64, device_id: &[u8; 16], dik_pub: &[u8], ids: ([u8; 16], [u8; 16]), session_state: &[u8], now_ms: u64) -> Result<[u8; 16]> {
     let (sid, setup_id) = ids;
     let claims = claims_of(tx, requester_id)?;
     for old in claims.iter().take((claims.len() + 1).saturating_sub(UNPROVEN_PER_ACCOUNT_MAX as usize)) {
@@ -1258,7 +1258,51 @@ fn create_provisional(tx: &Transaction<'_>, seal: &ColumnSealer, rng: &mut dyn C
         "INSERT INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, updated_ms) VALUES (?1, ?2, ?3, ?4, 2, 1, ?5, ?6)",
         params![&sid[..], &setup_id[..], &contact[..], &device_id[..], sealed, now_ms as i64],
     )?;
+    // where the answer goes, in the same step: the key for it is nowhere else
+    let key = SecretBytes::from_array(*reply_key);
+    put_route_in(tx, seal, rng, &contact, &hp_crypto::reply_tag(&key), &CoverKey::undated(CoverKind::Reply, &key), now_ms + ROUTE_MS)?;
     Ok(sid)
+}
+
+/// How long an interim route is used at most (M3 §5.6).
+const ROUTE_MS: u64 = 7 * 86_400_000;
+
+/// The interim route to a contact whose address key set isn't here yet (M3 §5.6): the tag of an invite
+/// or of an answer, and the keys of the cover for that tag (M1b §6.7).
+pub struct Route {
+    pub tag: [u8; 8],
+    pub cover: CoverKey,
+}
+
+/// Writes the interim route to `account`, in place of an older one.
+pub fn put_route_in(tx: &Transaction<'_>, seal: &ColumnSealer, rng: &mut dyn CryptoRng, account: &[u8; 32], tag: &[u8; 8], cover: &CoverKey, until_ms: u64) -> Result<()> {
+    let sealed = seal.seal(rng, "contact_route", "cover_sealed", tag, cover.to_bytes().expose_secret())?;
+    tx.execute("INSERT OR REPLACE INTO contact_route (account_id, tag, until_ms, cover_sealed) VALUES (?1, ?2, ?3, ?4)", params![&account[..], &tag[..], until_ms as i64, sealed])?;
+    Ok(())
+}
+
+/// As [`put_route_in`], for a joiner that sent its request: the inviter listens on the invite's tag.
+pub fn put_invite_route_in(tx: &Transaction<'_>, seal: &ColumnSealer, rng: &mut dyn CryptoRng, inviter: &[u8; 32], seed: &SecretBytes<32>, now_ms: u64) -> Result<()> {
+    put_route_in(tx, seal, rng, inviter, &hp_crypto::invite_tag(seed), &CoverKey::undated(CoverKind::Invite, seed), now_ms + ROUTE_MS)
+}
+
+fn open_route(store: &Store, tag: &[u8], sealed: Option<Vec<u8>>) -> Result<Option<Route>> {
+    let tag: [u8; 8] = arr(tag, "contact_route tag")?;
+    let Some(sealed) = sealed else { return Ok(None) };
+    let cover = CoverKey::from_bytes(&store.sealer().open_array::<64>("contact_route", "cover_sealed", &tag, &sealed)?);
+    Ok(Some(Route { tag, cover }))
+}
+
+/// The interim route to `account`, if there is one.
+pub fn route(store: &Store, account: &[u8; 32]) -> Result<Option<Route>> {
+    let row: Option<(Vec<u8>, Option<Vec<u8>>)> = store.conn().query_row("SELECT tag, cover_sealed FROM contact_route WHERE account_id = ?1", [&account[..]], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    row.map_or(Ok(None), |(t, k)| open_route(store, &t, k))
+}
+
+/// The keys of the cover for `tag`, if that is an interim route's.
+pub fn route_cover(store: &Store, tag: &[u8; 8]) -> Result<Option<CoverKey>> {
+    let row: Option<Option<Vec<u8>>> = store.conn().query_row("SELECT cover_sealed FROM contact_route WHERE tag = ?1", [&tag[..]], |r| r.get(0)).optional()?;
+    Ok(row.map_or(Ok(None), |k| open_route(store, tag, k))?.map(|r| r.cover))
 }
 
 /// What this device knows of a claim, for the user ([`RequestClaim`]).
@@ -1341,7 +1385,7 @@ pub fn process_request(store: &mut Store, account: &Account, request: &[u8], ope
     // 7. single-use: first valid wins
     if req.kind == InviteKind::SingleUse {
         let sid = txn(store, |tx, seal| {
-            let sid = create_provisional(tx, seal, rng, &body.requester_id, &name, invite_id, &opened.device_id, &opened.dik_pub[..], (opened.session_id, opened.setup_id), &opened.session_state, now_ms)?;
+            let sid = create_provisional(tx, seal, rng, &body.requester_id, &body.reply_key, &name, invite_id, &opened.device_id, &opened.dik_pub[..], (opened.session_id, opened.setup_id), &opened.session_state, now_ms)?;
             tx.execute(
                 "INSERT INTO invite_used (invite_id, requester_id, dik_hash, request_id, reply, used_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![invite_id, &body.requester_id[..], &dh[..], &request_id[..], &opened.ack, now_ms as i64],
@@ -1521,8 +1565,13 @@ pub fn accept_request(store: &mut Store, request_id: &[u8; 16], now_ms: u64, rng
     let packed = store.sealer().open("request", "body_sealed", request_id, &sealed)?;
     let u = unpack_request(packed.expose_secret())?;
     let requester: [u8; 32] = arr(&requester, "requester_id")?;
+    // only requests on reusable links are stored
+    let v = packed.expose_secret();
+    let bad = || IdentityError::Corrupt("stored request");
+    let bl = usize::from(u16::from_be_bytes(arr(v.get(..2).ok_or_else(bad)?, "len")?));
+    let reply_key = RequestBody::decode(v.get(2..2 + bl).ok_or_else(bad)?, InviteKind::Reusable)?.reply_key;
     let sid = txn(store, |tx, seal| {
-        let sid = create_provisional(tx, seal, rng, &requester, &name, invite_id, &u.device_id, &u.dik_pub, u.ids, &u.session_state, now_ms)?;
+        let sid = create_provisional(tx, seal, rng, &requester, &reply_key, &name, invite_id, &u.device_id, &u.dik_pub, u.ids, &u.session_state, now_ms)?;
         tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])?;
         // M5a §4.2: it leaves the other own devices' lanes (opkinds)
         crate::syncstore::request_done_in(tx, request_id, now_ms)?;
@@ -3552,13 +3601,17 @@ pub fn open_link_bundle(link: &Invite, sealed: &[u8], now_ms: u64) -> Result<cra
 
 // ------------------------------------------------------------------- node accessors (M3 §5.6)
 
-/// The tags of own invite `invite_id`: `(invite_tag, reply_tag, lan_bundle_tag)`. The reply tag is
-/// the single-use one (reusable requesters choose their own, [`request_reply_tag`]); the LAN tag
-/// addresses the invite bundle carried on the LAN (M3 V8).
-pub fn invite_tags(store: &Store, invite_id: i64) -> Result<([u8; 8], [u8; 8], [u8; 8])> {
+/// The tags of own invite `invite_id`: `(invite_tag, lan_bundle_tag)`. The LAN tag addresses the
+/// invite bundle carried on the LAN (M3 V8).
+pub fn invite_tags(store: &Store, invite_id: i64) -> Result<([u8; 8], [u8; 8])> {
     let seed = load_seed(store, invite_id)?;
-    let sec = crate::invite::InviteSecrets::derive(&seed);
-    Ok((sec.invite_tag, sec.reply_tag, lan_bundle_tag(&seed)))
+    Ok((hp_crypto::invite_tag(&seed), lan_bundle_tag(&seed)))
+}
+
+/// The keys of the cover for each of the two tags of [`invite_tags`] (M1b §6.7).
+pub fn invite_covers(store: &Store, invite_id: i64) -> Result<(CoverKey, CoverKey)> {
+    let seed = load_seed(store, invite_id)?;
+    Ok((CoverKey::undated(CoverKind::Invite, &seed), CoverKey::undated(CoverKind::Lan, &seed)))
 }
 
 /// The `invite_dht_key` signer of an own invite (HLD §5.3; M4 §6.2): signs the bundle's DHT items.
@@ -3589,17 +3642,6 @@ pub fn lan_bundle_tag(seed: &SecretBytes<32>) -> [u8; 8] {
     t
 }
 
-/// The reply tag a requester chose in a stored request on a reusable link (M1a §6.6).
-pub fn request_reply_tag(store: &Store, request_id: &[u8; 16]) -> Result<[u8; 8]> {
-    let (sealed,): (Vec<u8>,) = store.conn().query_row("SELECT body_sealed FROM request WHERE request_id = ?1", [&request_id[..]], |r| Ok((r.get(0)?,)))?;
-    let packed = store.sealer().open("request", "body_sealed", request_id, &sealed)?;
-    let v = packed.expose_secret();
-    let bad = || IdentityError::Corrupt("stored request");
-    let bl = usize::from(u16::from_be_bytes(arr(v.get(..2).ok_or_else(bad)?, "len")?));
-    let body = hp_wire::RequestBody::decode(v.get(2..2 + bl).ok_or_else(bad)?, InviteKind::Reusable)?;
-    Ok(body.reply_tag)
-}
-
 /// Invites whose tag the inviter listens on: open ones, used single-use ones (their requester
 /// addresses the inviter by the invite tag until the contact is final; M3 §5.6), and expired
 /// reusable links while something from them is under way (see [`invite_tick`]).
@@ -3623,7 +3665,7 @@ pub fn open_invites(store: &Store) -> Result<Vec<OpenInvite>> {
         if state == 3 {
             out.push((id, arr(&tag, "invite_tag")?, None, exp));
         } else {
-            let (t, _, l) = invite_tags(store, id)?;
+            let (t, l) = invite_tags(store, id)?;
             out.push((id, t, Some(l), exp));
         }
     }

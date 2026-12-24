@@ -1,6 +1,7 @@
 //! Persistence of a device's session layer (M1b §11). M1 stores the whole engine as one sealed
 //! blob per device (deviation recorded in the M1 report; per-table rows come with `hp-node`).
-//! Format version `0x06` (`0x05` before an object kept when its first fragment came, M1b §6.4; `0x03` before chunks had their count, §6.6). Since M1-review D9 the conversation graph and `seen_envelope` are rows
+//! Format version `0x07`, since the envelope of 400 B (M1b §6). An older one is refused: what it holds
+//! of envelopes is in a layout that nobody sends any more. Since M1-review D9 the conversation graph and `seen_envelope` are rows
 //! (`message`, `message_parent`, `seen_envelope`), not part of the blob; `0x02` still held them.
 //! The blob holds the fields of [`Device`] in declaration order, sessions as
 //! [`crate::state`] blobs. The hint index is rebuilt on load.
@@ -8,17 +9,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
-use hp_wire::consts::{CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN};
-use hp_wire::session::{ContentChunk, Envelope};
+use hp_wire::consts::ENVELOPE_LEN;
+use hp_wire::session::{ContentChunk, Envelope, ETYPE_REQUEST, ETYPE_SETUP};
 use hp_wire::Reader;
 
-use crate::device::{envelope_hash, Device, FragState, HeldChunk, HeldChunks, PendingPointer};
+use crate::device::{envelope_hash, Device, HeldChunk, HeldChunks, HeldEnvelope, PendingPointer};
 use crate::error::SessionError;
+use crate::pending::{Pending, StoredPart};
 use crate::state;
 
-const VER: u8 = 0x06;
-/// As M1 wrote it: chunks without their count, one for each index, and pointers without a time.
-const VER_M1: u8 = 0x03;
+const VER: u8 = 0x07;
 
 fn put_bytes(v: &mut Vec<u8>, b: &[u8]) {
     v.extend_from_slice(&(b.len() as u32).to_be_bytes());
@@ -32,18 +32,18 @@ fn get_bytes(r: &mut Reader<'_>) -> Result<Vec<u8>, SessionError> {
 /// A held chunk as the envelope that it came in.
 pub(crate) fn chunk_envelope(c: &ContentChunk) -> [u8; ENVELOPE_LEN] {
     let mut e = [0u8; ENVELOPE_LEN];
-    e[..22].copy_from_slice(&c.aad());
-    e[22..].copy_from_slice(&c.sealed[..]);
+    e[..21].copy_from_slice(&c.aad());
+    e[21..].copy_from_slice(&c.sealed[..]);
     e
 }
 
 impl Device {
     /// Puts a stored chunk back; its content id, or `None` if it isn't a chunk.
-    pub(crate) fn put_chunk(&mut self, env: &[u8; ENVELOPE_LEN], arrived_ms: u64) -> Option<[u8; 16]> {
+    pub(crate) fn put_chunk(&mut self, env: &[u8; ENVELOPE_LEN], arrived_ms: u64, invite: bool) -> Option<[u8; 16]> {
         let Ok(Envelope::Chunk(c)) = Envelope::decode(env) else { return None };
         let cid = c.content_id;
         let h = self.chunks.entry(cid).or_insert_with(|| HeldChunks { arrived_ms, parts: BTreeMap::new() });
-        h.parts.entry(c.index).or_default().push(HeldChunk { hash: envelope_hash(env), chunk: c });
+        h.parts.entry(c.index).or_default().push(HeldChunk { hash: envelope_hash(env), chunk: c, invite, by: Default::default() });
         Some(cid)
     }
 
@@ -76,25 +76,20 @@ impl Device {
             v.extend_from_slice(h);
         }
         v.extend_from_slice(&(self.held.len() as u32).to_be_bytes());
-        for (tag, env, at) in &self.held {
-            v.extend_from_slice(&tag.to_be_bytes());
-            v.extend_from_slice(env);
-            v.extend_from_slice(&at.to_be_bytes());
+        for h in &self.held {
+            v.extend_from_slice(&h.tag.to_be_bytes());
+            v.extend_from_slice(&h.env[..]);
+            v.extend_from_slice(&h.at_ms.to_be_bytes());
+            v.push(u8::from(h.invite) | u8::from(h.slot0.is_some()) << 1);
+            v.extend_from_slice(&h.slot0.unwrap_or_default());
         }
-        v.extend_from_slice(&(self.fragments.len() as u32).to_be_bytes());
-        for (id, f) in &self.fragments {
-            v.extend_from_slice(id);
-            v.push(f.obj);
-            v.push(f.count);
-            v.extend_from_slice(&f.total_len.to_be_bytes());
-            v.extend_from_slice(&f.arrived_ms.to_be_bytes());
-            v.extend_from_slice(&f.first_ms.to_be_bytes());
-            v.extend_from_slice(&f.last_tag.to_be_bytes());
-            v.push(f.parts.len() as u8);
-            for (i, p) in &f.parts {
-                v.push(*i);
-                v.extend_from_slice(&p[..]);
-            }
+        let parts: Vec<StoredPart> = self.pending.stored().collect();
+        v.extend_from_slice(&(parts.len() as u32).to_be_bytes());
+        for p in parts {
+            v.extend_from_slice(&p.env[..]);
+            v.extend_from_slice(&p.n.to_be_bytes());
+            v.extend_from_slice(&p.at_ms.to_be_bytes());
+            put_bytes(&mut v, &p.tags);
         }
         v.extend_from_slice(&(self.chunks.len() as u32).to_be_bytes());
         for (cid, held) in &self.chunks {
@@ -103,6 +98,7 @@ impl Device {
             v.extend_from_slice(&(held.parts.values().map(Vec::len).sum::<usize>() as u32).to_be_bytes());
             for c in held.parts.values().flatten() {
                 v.extend_from_slice(&chunk_envelope(&c.chunk));
+                v.push(u8::from(c.invite));
             }
         }
         v.extend_from_slice(&(self.pointers.len() as u32).to_be_bytes());
@@ -130,7 +126,7 @@ impl Device {
     pub fn load(bytes: &[u8], dik: XWingSecretKey, spk_id: u32, spk: XwhSecretKey) -> Result<Device, SessionError> {
         let mut r = Reader::new(bytes);
         let ver = r.u8()?;
-        if ver != VER && ver != VER_M1 {
+        if ver != VER {
             return Err(SessionError::Malformed);
         }
         let account = *r.array::<32>()?;
@@ -164,38 +160,26 @@ impl Device {
         for _ in 0..n {
             let tag = r.u64()?;
             let env = *r.array::<ENVELOPE_LEN>()?;
-            let at = r.u64()?;
-            d.held.push((tag, env, at));
+            let at_ms = r.u64()?;
+            let flags = r.u8()?;
+            let slot0 = *r.array::<8>()?;
+            d.held.push(HeldEnvelope { tag, env: Box::new(env), at_ms, slot0: (flags & 2 != 0).then_some(slot0), invite: flags & 1 != 0, by: Default::default() });
         }
         let n = r.u32()?;
+        let mut parts = Vec::new();
         for _ in 0..n {
-            let id = *r.array::<8>()?;
-            let obj = r.u8()?;
-            let count = r.u8()?;
-            let total_len = r.u16()?;
-            let arrived_ms = r.u64()?;
-            let first_ms = if ver == VER_M1 { arrived_ms } else { r.u64()? };
-            let last_tag = r.u64()?;
-            let np = r.u8()?;
-            let mut parts = BTreeMap::new();
-            for _ in 0..np {
-                let i = r.u8()?;
-                parts.insert(i, Box::new(*r.array::<FRAGMENT_DATA_LEN>()?));
-            }
-            d.fragments.insert(id, FragState { obj, count, total_len, parts, arrived_ms, last_tag, first_ms, from: Default::default(), by: BTreeMap::new() });
+            let env = Box::new(*r.array::<ENVELOPE_LEN>()?);
+            parts.push(StoredPart { hash: envelope_hash(&env[..]), env, n: r.u64()?, at_ms: r.u64()?, tags: get_bytes(&mut r)? });
         }
+        d.pending = Pending::from_stored(parts)?;
         let n = r.u32()?;
         for _ in 0..n {
             let cid = *r.array::<16>()?;
             let arrived_ms = r.u64()?;
             let np = r.u32()?;
-            if ver == VER_M1 {
-                // without their count nobody can say what they are chunks of
-                r.bytes((2 + CONTENT_CHUNK_DATA_LEN + 16).checked_mul(np as usize).ok_or(SessionError::Malformed)?)?;
-                continue;
-            }
             for _ in 0..np {
-                d.put_chunk(r.array::<ENVELOPE_LEN>()?, arrived_ms).filter(|c| *c == cid).ok_or(SessionError::Malformed)?;
+                let env = *r.array::<ENVELOPE_LEN>()?;
+                d.put_chunk(&env, arrived_ms, r.u8()? == 1).filter(|c| *c == cid).ok_or(SessionError::Malformed)?;
             }
         }
         let n = r.u32()?;
@@ -209,7 +193,7 @@ impl Device {
                 sender_account: *r.array::<32>()?,
                 sender_device: *r.array::<16>()?,
                 conv: *r.array::<32>()?,
-                fresh_ms: if ver == VER_M1 { 0 } else { r.u64()? },
+                fresh_ms: r.u64()?,
                 // the M1 blob does not carry it: such a pointer counts as not from the peer
                 from_peer: false,
                 forwarded: false,
@@ -237,21 +221,7 @@ const REST_VER: u8 = 0x04;
 #[cfg(feature = "store")]
 pub(crate) mod item {
     use super::*;
-    use crate::device::{HeldContent, HeldSetup};
-
-    pub fn fragment(f: &FragState) -> Vec<u8> {
-        let mut v = vec![f.obj, f.count];
-        v.extend_from_slice(&f.total_len.to_be_bytes());
-        v.extend_from_slice(&f.arrived_ms.to_be_bytes());
-        v.extend_from_slice(&f.first_ms.to_be_bytes());
-        v.extend_from_slice(&f.last_tag.to_be_bytes());
-        v.push(f.parts.len() as u8);
-        for (i, p) in &f.parts {
-            v.push(*i);
-            v.extend_from_slice(&p[..]);
-        }
-        v
-    }
+    use crate::device::{Acked, HeldContent, HeldSetup};
 
     /// Secret: holds the content key. Ends with a byte: 1 from the peer (step 6a, A1), 2 a
     /// forward (M5a §4.5), else 0; a row written before step 6a has no such byte and reads as not
@@ -330,16 +300,17 @@ pub(crate) mod item {
     }
 
     /// The format of a `held_setup` row (M5a §2.5, §7.7).
-    const HELD_SETUP_VER: u8 = 0x01;
+    const HELD_SETUP_VER: u8 = 0x02;
 
-    /// A held setup (sealed in its row): `u8(1) ‖ account ‖ device ‖ object_id ‖ u8(count) ‖
-    /// u64(tag) ‖ u64(arrived_ms) ‖ u8(has_via) ‖ [via] ‖ u16(len) ‖ setup`.
+    /// A held setup (sealed in its row): `u8(2) ‖ account ‖ device ‖ object_id ‖ the tag whose
+    /// bundles are acked (8) ‖ u64(which of its fragments came under it) ‖ u64(tag) ‖ u64(arrived_ms) ‖ u8(has_via) ‖ [via] ‖ u16(len) ‖ setup`.
     pub fn held_setup(h: &HeldSetup) -> Vec<u8> {
         let mut v = vec![HELD_SETUP_VER];
         v.extend_from_slice(&h.account);
         v.extend_from_slice(&h.device);
         v.extend_from_slice(&h.frags.0);
-        v.push(h.frags.1);
+        v.extend_from_slice(&h.frags.1.slot0);
+        v.extend_from_slice(&h.frags.1.fragments.to_be_bytes());
         v.extend_from_slice(&h.tag.to_be_bytes());
         v.extend_from_slice(&h.arrived_ms.to_be_bytes());
         match &h.via {
@@ -363,7 +334,7 @@ pub(crate) mod item {
         }
         let account = *r.array::<32>()?;
         let device = *r.array::<16>()?;
-        let frags = (*r.array::<8>()?, r.u8()?);
+        let frags = (*r.array::<8>()?, Acked { slot0: *r.array::<8>()?, fragments: r.u64()? });
         let tag = r.u64()?;
         let arrived_ms = r.u64()?;
         let via = match r.u8()? {
@@ -426,7 +397,10 @@ impl Device {
         for _ in 0..n {
             let k = *r.array::<16>()?;
             let b = get_bytes(&mut r)?;
-            d.setups.insert(k, b);
+            // one kept by an older version is in a layout that nobody reads any more
+            if matches!(b.first(), Some(&(ETYPE_SETUP | ETYPE_REQUEST))) {
+                d.setups.insert(k, b);
+            }
         }
         let n = r.u32()?;
         for _ in 0..n {
@@ -495,16 +469,16 @@ mod tests {
     fn a_held_setup_row_round_trips() {
         for via in [None, Some([9u8; 32])] {
             let setup = vec![7u8; 1300];
-            let h = HeldSetup { account: [1; 32], device: [2; 16], setup_id: crate::setup::setup_id(&setup), setup, frags: ([3; 8], 6), tag: 44, arrived_ms: 55, via };
+            let h = HeldSetup { account: [1; 32], device: [2; 16], setup_id: crate::setup::setup_id(&setup), setup, frags: ([3; 8], crate::device::Acked { slot0: [4; 8], fragments: 6 }), tag: 44, arrived_ms: 55, via };
             let enc = held_setup(&h);
             let b = held_setup_from(&enc).unwrap();
             assert_eq!((b.account, b.device, b.setup_id, b.frags, b.tag, b.arrived_ms, b.via), (h.account, h.device, h.setup_id, h.frags, 44, 55, via));
             assert_eq!(b.setup, h.setup);
             let mut bad = enc.clone();
-            bad[0] = 2;
+            bad[0] = 1;
             assert!(held_setup_from(&bad).is_err(), "unknown format");
             let mut bad = enc.clone();
-            bad[1 + 32 + 16 + 8 + 1 + 8 + 8] = 2;
+            bad[1 + 32 + 16 + 8 + 16 + 8 + 8] = 2;
             assert!(held_setup_from(&bad).is_err(), "bad via flag");
             assert!(held_setup_from(&enc[..enc.len() - 1]).is_err(), "short");
             let mut bad = enc.clone();

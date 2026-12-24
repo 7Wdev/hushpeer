@@ -9,6 +9,7 @@ pub mod api;
 mod backup_keep;
 mod backup_send;
 mod endpoints;
+mod cover;
 mod duty;
 mod engine;
 mod flow;

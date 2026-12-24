@@ -2284,8 +2284,8 @@ fn a_block_ends_a_join_under_way_with_what_it_had_queued() {
         c.execute("INSERT INTO contact_route (account_id, tag, until_ms) VALUES (?1, ?2, 1)", params![&acc[..], &tag[..]]).unwrap();
         c.execute("INSERT INTO join_queue (inviter_account, content_type, payload, created_ms) VALUES (?1, 1, x'68', 0)", params![&acc[..]]).unwrap();
         // a request fragment to the invite tag, and a session row to the inviter
-        c.execute("INSERT INTO outbox (envelope, created_ms, kind, tag0) VALUES (zeroblob(408), 0, 2, ?1)", params![&tag[..]]).unwrap();
-        c.execute("INSERT INTO outbox (envelope, created_ms, kind, to_account) VALUES (zeroblob(408), 0, 0, ?1)", params![&acc[..]]).unwrap();
+        c.execute("INSERT INTO outbox (envelope, created_ms, kind, tag0) VALUES (zeroblob(400), 0, 2, ?1)", params![&tag[..]]).unwrap();
+        c.execute("INSERT INTO outbox (envelope, created_ms, kind, to_account) VALUES (zeroblob(400), 0, 0, ?1)", params![&acc[..]]).unwrap();
     };
     let left = |s: &Store| {
         let n = |t: &str| s.conn().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap();

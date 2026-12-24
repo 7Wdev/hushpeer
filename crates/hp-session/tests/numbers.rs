@@ -20,7 +20,7 @@ const SEC: u64 = 1000;
 const MIN: u64 = 60 * SEC;
 const HOUR: u64 = 60 * MIN;
 const DAY: u64 = 24 * HOUR;
-type Env = [u8; 408];
+type Env = [u8; 400];
 
 /// One direction of the link: up or down, delay from..=to in ms, loss in percent.
 #[derive(Clone, Copy)]
@@ -143,7 +143,7 @@ impl Sim {
     fn tick(&mut self) {
         for i in 0..2 {
             let t = self.at(i);
-            let ev = self.dev[i].tick(t);
+            let ev = self.dev[i].tick(t, &mut self.rng[i]);
             self.post(i, ev, None);
         }
     }
@@ -604,16 +604,17 @@ fn a_lost_setup_goes_again_without_another_message() {
     for _ in 0..10 {
         s.say(0);
     }
-    s.wait(SETUP_RESEND.as_millis() as u64 - 1);
+    let resend = SETUP_RESEND.as_millis() as u64;
+    s.wait(resend - 1);
     s.tick();
-    s.wait(1);
+    s.wait(1 + resend / 4);
     assert_eq!((s.setups[0], s.opened[1].len()), (1, 0), "not before its time");
     s.tick();
     s.wait(MIN);
     assert_eq!((s.setups[0], s.opened[1].len()), (2, 10));
 }
 
-/// A peer that is gone gets nine copies in the three days after the last envelope, at doubling
+/// A peer that is gone gets eight or nine copies in the three days after the last envelope, at doubling
 /// distances, and then none; also when the clock is set back meanwhile. The next envelope takes one
 /// along again.
 #[test]
@@ -630,14 +631,24 @@ fn the_copies_that_go_by_themselves_end() {
             }
             s.wait(MIN);
             let t = s.at(0);
-            let frags = s.dev[0].tick(t).iter().filter(|e| matches!(e, Event::Emit { .. })).count();
+            let frags = s.dev[0].tick(t, &mut s.rng[0]).iter().filter(|e| matches!(e, Event::Emit { .. })).count();
             assert!(frags == 0 || frags == 19, "a whole copy");
             if frags > 0 {
                 copies.push(m);
             }
         }
         let late = if back > 0 { 5 } else { 0 };
-        assert_eq!(copies, [10, 30, 70, 150, 310, 630, 1_270, 2_550, 3_990].map(|m| m + late), "minutes after the envelope");
+        // each after its distance and at most a quarter more (§6.7 point 3), by the minute
+        let mut last = late;
+        for (m, d) in copies.iter().zip([10, 20, 40, 80, 160, 320, 640, 1_280, 1_440]) {
+            assert!((d..=d + d / 4 + 1).contains(&(m - last)), "{copies:?}");
+            last = *m;
+        }
+        // the last one 3 days after the envelope at the latest, so 8 or 9 of them
+        assert!((8..=9).contains(&copies.len()) && last <= 4_320 + late, "{copies:?}");
+        if copies.len() == 8 {
+            assert!(last + 1_440 + 360 > 4_320, "{copies:?}");
+        }
         let before = s.setups[0];
         s.link[0] = FAST;
         s.say(0);

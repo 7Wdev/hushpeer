@@ -36,7 +36,7 @@ fn known(d: &Device) -> Known {
     Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
 }
 
-fn emits(ev: &[Event]) -> Vec<[u8; 408]> {
+fn emits(ev: &[Event]) -> Vec<[u8; 400]> {
     ev.iter().filter_map(|e| if let Event::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect()
 }
 
@@ -139,9 +139,9 @@ fn a_held_setup_goes_after_history_resume() {
     let (n, _) = w.new_device(3, A, T0);
     assert_eq!(w.b.held_setups(), 1);
     let life = HISTORY_RESUME.as_millis() as u64;
-    w.b.tick(T0 + life);
+    w.b.tick(T0 + life, &mut w.rb);
     assert_eq!(w.b.held_setups(), 1, "kept for HISTORY_RESUME");
-    w.b.tick(T0 + life + 1);
+    w.b.tick(T0 + life + 1, &mut w.rb);
     assert_eq!(w.b.held_setups(), 0, "then dropped");
     w.b.known.push(known(&n));
     let ev = w.b.open_held_setups(T0 + life + 2, &mut w.rb);
@@ -237,7 +237,7 @@ fn a_setup_that_opened_says_so_whatever_becomes_of_it() {
     assert_eq!(opened(&mut w, dev(1, A), 6, &b), ("ok", true));
     let other = known(&dev(7, B));
     assert_eq!(opened(&mut w, dev(1, A), 7, &other), ("BadIdentityBlock", false), "for another device");
-    let ev = w.b.deliver(999, &[7; 408], T0, &mut Drbg::new(8, "x"));
+    let ev = w.b.deliver(999, &[7; 400], T0, &mut Drbg::new(8, "x"));
     assert!(!results(&ev).is_empty() && !w.b.setup_opened(), "it speaks of the last envelope");
 }
 
@@ -251,7 +251,7 @@ fn a_manifest_that_does_not_list_the_device_leaves_it_held_until_it_expires() {
     assert!(results(&ev).is_empty());
     assert_eq!(w.b.held_setups(), 1, "still held");
     let life = HISTORY_RESUME.as_millis() as u64;
-    w.b.tick(T0 + life + 1);
+    w.b.tick(T0 + life + 1, &mut w.rb);
     assert_eq!(w.b.held_setups(), 0, "then expired");
     w.b.known.push(known(&n));
     assert!(!results(&w.b.open_held_setups(T0 + life + 2, &mut w.rb)).contains(&"ok"));
@@ -300,8 +300,9 @@ fn lh_resend(mut w: World, account: [u8; 32], gone: impl FnOnce(&mut World)) -> 
     w.b.known.push(known(&n));
     let at = T0 + 5 * 60_000 + 10_000;
     w.b.open_held_setups(at, &mut w.rb);
-    // N's setup goes again with the first message more than SETUP_RESEND (10 min) after it
-    let later = T0 + 11 * 60_000;
+    // N's setup goes again with the first message at most a quarter more than SETUP_RESEND (10 min)
+    // after it
+    let later = T0 + 13 * 60_000;
     let again = n.send_content(&B, &t(later), later, &mut rn).unwrap();
     assert!(emits(&again).len() > 1, "the setup goes again");
     let got = w.deliver(&again, later);
@@ -322,7 +323,7 @@ fn lh_0_control_a_setup_first_sent_after_the_manifest_opens() {
 #[test]
 fn lh_1_a_setup_whose_hold_expired_opens_when_it_is_sent_again() {
     let (s, r) = lh_resend(World::new(), A, |w| {
-        let _ = w.b.tick(T0 + HISTORY_RESUME.as_millis() as u64 + 1);
+        let _ = w.b.tick(T0 + HISTORY_RESUME.as_millis() as u64 + 1, &mut w.rb);
     });
     assert_eq!(s, 1, "{r:?}");
 }
@@ -364,9 +365,9 @@ fn start(w: &mut World, i: u8, account: [u8; 32], now: u64) -> (Device, Drbg, Ve
     (n, rn, got)
 }
 
-/// N's next text, more than `SETUP_RESEND` after `first`, carries its setup again; Bob gets both.
+/// N's next text, a quarter more than `SETUP_RESEND` after `first`, carries its setup again; Bob gets both.
 fn send_again(w: &mut World, n: &mut Device, rn: &mut Drbg, first: u64) -> Vec<Event> {
-    let later = first + 11 * 60_000;
+    let later = first + 13 * 60_000;
     let t = ContentObject { ctype: ctype::TEXT, sent_ms: later, parents: vec![], payload: b"again".to_vec() };
     let again = n.send_content(&B, &t, later, rn).unwrap();
     assert!(emits(&again).len() > 1, "the setup goes again");
@@ -405,7 +406,7 @@ fn sixty_five_made_up_claims_leave_sixty_four_held_and_stored() {
     store::commit(&mut st, &mut w.b, &[], T0 + 1000, &mut rng).unwrap();
     assert_eq!(held_rows(&st), 64, "one sealed row per held setup");
     // a row leaves with its setup
-    w.b.tick(T0 + HISTORY_RESUME.as_millis() as u64 + 1000);
+    w.b.tick(T0 + HISTORY_RESUME.as_millis() as u64 + 1000, &mut w.rb);
     store::commit(&mut st, &mut w.b, &[], T0 + HISTORY_RESUME.as_millis() as u64 + 1000, &mut rng).unwrap();
     assert_eq!(held_rows(&st), 0);
 }

@@ -7,6 +7,7 @@
 //! - [`ec`], [`spqr`], [`braid`], [`rs`], [`kdf`]: the Triple Ratchet (§5).
 //! - [`session`]: one session's encryption and transactional decryption (§5.7, §5.8).
 //! - [`device`]: one device's sessions, envelopes, fan-out and graphs (§3.7, §6, §7, §8).
+//! - `pending`: fragments and the objects they belong to (§6.4).
 //! - [`graph`]: the conversation graph (§8).
 
 #![forbid(unsafe_code)]
@@ -18,6 +19,7 @@ pub mod ec;
 pub mod error;
 pub mod graph;
 pub mod kdf;
+mod pending;
 #[cfg(feature = "opener")]
 pub mod opener;
 pub mod persist;
@@ -32,5 +34,5 @@ pub mod store;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
-pub use device::{is_control, own_conv_type, peer_may_send, Bringer, ControlPayload, Device, Event, Known, RowChange, To};
+pub use device::{is_control, own_conv_type, peer_may_send, Acked, Bringer, ControlPayload, Device, Event, Known, RowChange, To, Under};
 pub use error::{NoTrace, SessionError, Trace};

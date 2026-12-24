@@ -27,12 +27,12 @@ impl Node {
         let (spk_id, spk_pub) = self.dev.spk_public();
         Known { account: self.dev.account, device_id: self.dev.device_id, dik_pub: self.dev.dik_public(), spk_id, spk_pub }
     }
-    fn say(&mut self, to: u8, now: u64) -> Vec<[u8; 408]> {
+    fn say(&mut self, to: u8, now: u64) -> Vec<[u8; 400]> {
         self.tag += 1;
         let c = ContentObject { ctype: ctype::TEXT, sent_ms: now, parents: vec![], payload: self.tag.to_string().into_bytes() };
         emits(&self.dev.send_content(&[to; 32], &c, now, &mut self.rng).unwrap())
     }
-    fn hear(&mut self, envs: &[[u8; 408]], now: u64) -> usize {
+    fn hear(&mut self, envs: &[[u8; 400]], now: u64) -> usize {
         let mut n = 0;
         for e in envs {
             self.tag += 1;
@@ -42,7 +42,7 @@ impl Node {
     }
 }
 
-fn emits(ev: &[Event]) -> Vec<[u8; 408]> {
+fn emits(ev: &[Event]) -> Vec<[u8; 400]> {
     ev.iter().filter_map(|e| if let Event::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect()
 }
 
@@ -63,8 +63,8 @@ fn a_chat_that_rests_for_40_days_goes_on() {
             assert_eq!(a.hear(&e, T0 + 101 + 2 * k), 1);
         }
         let t = T0 + 40 * DAY;
-        a.dev.tick(t);
-        b.dev.tick(t);
+        a.dev.tick(t, &mut a.rng);
+        b.dev.tick(t, &mut b.rng);
         for k in 0..20 {
             let e = a.say(2, t + 2 * k);
             let ok = b.hear(&e, t + 2 * k);

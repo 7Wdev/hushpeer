@@ -22,7 +22,7 @@ fn known(d: &Device) -> Known {
     let (spk_id, spk_pub) = d.spk_public();
     Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
 }
-fn emits(ev: &[Event]) -> Vec<[u8; 408]> {
+fn emits(ev: &[Event]) -> Vec<[u8; 400]> {
     ev.iter().filter_map(|e| if let Event::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect()
 }
 fn text(t: u64) -> ContentObject {
@@ -158,7 +158,7 @@ fn skipped_keys_are_capped_per_session_oldest_first() {
     let mut sa: Session = a.sessions.remove(0);
     let mut sb: Session = b.sessions.remove(0);
     let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ack }.encode().unwrap();
-    let ratchet = |e: &[u8; 408]| match Envelope::decode(e).unwrap() {
+    let ratchet = |e: &[u8; 400]| match Envelope::decode(e).unwrap() {
         Envelope::Ratchet(r) => r,
         _ => unreachable!(),
     };
@@ -166,7 +166,7 @@ fn skipped_keys_are_capped_per_session_oldest_first() {
     for i in 0..2003u64 {
         sent.push(sa.encrypt(&dm, 10 + i, &mut ra, &mut hp_session::NoTrace).unwrap());
     }
-    let open = |s: &Session, e: &[u8; 408], rng: &mut Drbg| -> Option<Session> {
+    let open = |s: &Session, e: &[u8; 400], rng: &mut Drbg| -> Option<Session> {
         let r = ratchet(e);
         let (k, h, hk) = s.open_header(&r)?;
         s.decrypt(&r, k, &h, &hk, 5000, rng, &mut hp_session::NoTrace).ok().map(|x| x.0)

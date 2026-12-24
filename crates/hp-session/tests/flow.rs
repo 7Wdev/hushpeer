@@ -8,7 +8,7 @@ use hp_wire::consts::{FRAGMENT_OBJECTS_MAX, HELD_ENVELOPES_MAX};
 use hp_wire::session::{ctype, ContentObject, Envelope};
 
 const B: [u8; 32] = [0xB; 32];
-type Env = [u8; 408];
+type Env = [u8; 400];
 
 fn dev(i: u8, account: u8) -> Device {
     Device::new([account; 32], [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i ^ 0x55; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([i ^ 0xAA; 32])))
@@ -128,7 +128,7 @@ fn a_chunk_is_taken_only_after_its_message_and_only_if_it_opens() {
     let before = state(&mut w.b);
     for (n, c) in chunks.iter().enumerate() {
         let mut bad = *c;
-        bad[407] ^= 1;
+        bad[399] ^= 1;
         assert_eq!(result(&w.b.deliver_flow(5100 + n as u64, &bad, 6, &mut w.rb)), "undecryptable");
     }
     assert_eq!(state(&mut w.b), before);

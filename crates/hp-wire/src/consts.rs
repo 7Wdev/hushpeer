@@ -276,6 +276,9 @@ pub const REQUEST_INBOX_BYTES: u64 = 25 * MIB;
 pub const ACCESS_WORD_MAX: usize = 32;
 /// Tag epochs a device keeps listening on its previous address key set (M1a spec §8.3).
 pub const AKS_OLD_LISTEN: u32 = TAG_LISTEN_EPOCHS;
+/// Tag epochs for which the cover of an old tag can still be taken off: the longest life of a bundle,
+/// at a mailbox, and a day (M1b §6.7). Implementation.
+pub const COVER_KEY_HOLD: u32 = 31;
 /// Own mailbox keys kept only to recognise bundles a mailbox still holds (M5a §5.2,
 /// `mailbox_key_held` mode 2: an old set's mailbox keys, and released keys whose listening a block
 /// or revocation ended early): at most this many; the oldest goes first. They are never listened

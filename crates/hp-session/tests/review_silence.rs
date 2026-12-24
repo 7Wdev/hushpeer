@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known};
-use hp_wire::session::{ctype, ContentObject, Envelope, Fragment};
+use hp_wire::session::{ctype, ContentObject};
 use rand_core::Rng;
 
 const T0: u64 = 1_764_000_000_000;
@@ -14,7 +14,7 @@ const SEC: u64 = 1000;
 const MIN: u64 = 60 * SEC;
 const HOUR: u64 = 60 * MIN;
 const DAY: u64 = 24 * HOUR;
-type Env = [u8; 408];
+type Env = [u8; 400];
 
 /// Two devices and a link with a fixed delay per direction that can lose setups' fragments.
 struct Two {
@@ -108,7 +108,7 @@ impl Two {
     }
     fn tick(&mut self) {
         for i in 0..2 {
-            let copies = self.dev[i].tick(self.now);
+            let copies = self.dev[i].tick(self.now, &mut self.rng[i]);
             self.post(i, copies);
         }
     }
@@ -198,9 +198,7 @@ fn a_reader_with_losses_on_its_way_loses_nothing() {
 fn a_setup_that_found_no_room_completes_with_a_later_copy() {
     let mut s = Two::new(3);
     for i in 0..64u8 {
-        let f = Fragment { obj: 0x01, object_id: [i; 8], index: 0, count: 19, total_len: 7_400, data: Box::new([i; 393]) };
-        let e = Envelope::Fragment(f).encode().unwrap();
-        s.deliver(1, &e);
+        s.deliver(1, &hp_session::device::fragment(hp_wire::session::ETYPE_SETUP, &[i; 7_100]).unwrap()[0]);
     }
     s.setup(0);
     s.wait(MIN);

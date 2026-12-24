@@ -34,7 +34,7 @@ fn text(s: &str, sent_ms: u64) -> ContentObject {
     ContentObject { ctype: ctype::TEXT, sent_ms, parents: vec![], payload: s.as_bytes().to_vec() }
 }
 
-fn emits(ev: &[Event]) -> Vec<([u8; 408], Option<[u8; 16]>)> {
+fn emits(ev: &[Event]) -> Vec<([u8; 400], Option<[u8; 16]>)> {
     ev.iter().filter_map(|e| if let Event::Emit { envelope, to } = e { Some((*envelope, to.map(|t| t.device))) } else { None }).collect()
 }
 

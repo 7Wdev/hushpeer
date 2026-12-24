@@ -2363,11 +2363,11 @@ fn what_finds_no_room_with_the_session_stays_and_is_given_again() {
     let now = T0 + 120_000;
     let got = swap_frames(&mut [&mut relay, &mut b], 1, now, &mut rng, true);
     assert_eq!(sessions_of(&got, 1), vec![id]);
-    let again = |b: &mut Router, rng: &mut TestRng| b.step(Input::GiveAgain { bundle_id: id }, now, rng).iter().filter(|o| matches!(o, Output::ToSession { bundle_id, envelope, .. } if *bundle_id == id && envelope[..] == [43; 408])).count();
+    let again = |b: &mut Router, rng: &mut TestRng| b.step(Input::GiveAgain { bundle_id: id }, now, rng).iter().filter(|o| matches!(o, Output::ToSession { bundle_id, payload, tags, .. } if *bundle_id == id && payload[..] == [43; 408] && tags == x.tags())).count();
     assert_eq!(again(&mut b, &mut rng), 0, "still with the session");
     b.step(Input::NoRoom { bundle_id: id }, now, &mut rng);
     assert!(b.holds(&id));
-    assert_eq!(b.no_room(), vec![(id, &[43; 408])]);
+    assert_eq!(b.no_room(), vec![(id, x.tags(), &[43; 408])]);
     // from another relay it is a duplicate, as any bundle that is carried
     let got = swap_frames(&mut [&mut c, &mut b], 2, now, &mut rng, true);
     assert!(sessions_of(&got, 1).is_empty());

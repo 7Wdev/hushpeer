@@ -208,8 +208,8 @@ fn a_contact_with_a_new_device_is_proven_by_its_manifest() {
         let (claim, own) = accepted(&mut inv, kind, &q, T0 + 10);
         assert_eq!(claim, RequestClaim::Contact);
         // what is under way for it here moves with it
-        inv.store.conn().execute("INSERT INTO contact_route (account_id, tag, until_ms) VALUES (?1, x'0101010101010101', ?2)", params![&own[..], (T0 + DAY) as i64]).unwrap();
-        inv.store.conn().execute("INSERT INTO outbox (envelope, to_account, to_device, created_ms, kind, expiry_ms) VALUES (zeroblob(408), ?1, ?2, 0, 0, 0)", params![&own[..], &nid[..]]).unwrap();
+        assert!(account::route(&inv.store, &own).unwrap().is_some(), "control: where the answer goes");
+        inv.store.conn().execute("INSERT INTO outbox (envelope, to_account, to_device, created_ms, kind, expiry_ms) VALUES (zeroblob(400), ?1, ?2, 0, 0, 0)", params![&own[..], &nid[..]]).unwrap();
         // the manifest here says nothing of the new device, so the claim stays open
         assert_eq!(account::settle_claims(&mut inv.store, None, T0 + 5).unwrap(), Default::default());
         let entry = Account { account_id: bid, aik_pub: keys.aik_pub.clone(), device, display_name: String::new() }.device_entry(2);

@@ -46,6 +46,9 @@ pub struct Session {
     pub carried: u32,
     /// Which copy of the setup comes next (`k` of §3.7 rule 4).
     pub step: u8,
+    /// How much longer than §3.7 rule 4 says the time to the next copy is (`x` of §6.7 point 3),
+    /// drawn when the setup last went.
+    pub copy_x: u64,
     /// Leaving (§3.7 rule 3): the days counted since it started to.
     pub leaving: Option<u32>,
     /// The peer has forgotten it (§3.7 rule 7).
@@ -68,6 +71,13 @@ pub(crate) const DAY_MS: u64 = 86_400_000;
 /// Past this step the number of envelopes of [`copy_at`] is out of reach (a session carries at most
 /// `MAX_SKIPPED_KEYS` while unanswered) and the time is a day.
 const STEP_MAX: u8 = 16;
+
+/// `x` of M1b §6.7 point 3: drawn each time a setup goes.
+pub(crate) fn draw_x(rng: &mut dyn CryptoRng) -> u64 {
+    let mut b = [0u8; 8];
+    rng.fill_bytes(&mut b);
+    u64::from_be_bytes(b)
+}
 
 /// M1b §3.7 rule 4: the envelope of the session with which copy `step` of its setup goes.
 fn copy_at(step: u8) -> u32 {
@@ -104,6 +114,7 @@ impl Session {
             known: self.known,
             carried: self.carried,
             step: self.step,
+            copy_x: self.copy_x,
             leaving: self.leaving,
             forgotten: self.forgotten,
             ec: self.ec.snapshot(),
@@ -145,7 +156,9 @@ impl Session {
         // a clock read earlier than the last copy starts the time again
         self.setup_sent_ms = self.setup_sent_ms.min(now_ms);
         let wait = (SETUP_RESEND.as_millis() as u64).checked_shl(u32::from(self.step)).map_or(DAY_MS, |w| w.min(DAY_MS));
-        carried >= copy_at(self.step) || now_ms - self.setup_sent_ms >= wait
+        // up to a quarter more, drawn: what goes again at the same minute of the next day could be
+        // told from everything else
+        carried >= copy_at(self.step) || now_ms - self.setup_sent_ms >= wait + self.copy_x % (wait / 4 + 1)
     }
 
     /// M1b §3.7 rule 4: whether a copy goes by itself at a tick. Only while the peer may still hold
@@ -161,7 +174,8 @@ impl Session {
 
     /// A copy of the setup goes: the next one comes at the first step whose number of envelopes
     /// isn't reached yet.
-    pub(crate) fn copied(&mut self, here: bool, now_ms: u64) {
+    pub(crate) fn copied(&mut self, here: bool, now_ms: u64, rng: &mut dyn CryptoRng) {
+        self.copy_x = draw_x(rng);
         let carried = self.carried.saturating_add(u32::from(here));
         self.setup_sent_ms = now_ms;
         self.step = (self.step.saturating_add(1)..STEP_MAX).find(|k| copy_at(*k) > carried).unwrap_or(STEP_MAX);
@@ -206,7 +220,7 @@ impl Session {
         ad.extend_from_slice(&hb);
         let c_b = aead_seal(&mk, &[0u8; 12], &ad, &p);
         let hint = hint(&hk, ec_n);
-        let mut env = RatchetEnvelope { hint, c_h: [0u8; 76], c_b: Box::new([0u8; 322]) };
+        let mut env = RatchetEnvelope { hint, c_h: [0u8; 76], c_b: Box::new([0u8; RATCHET_BODY_LEN + 16]) };
         env.c_b.copy_from_slice(&c_b);
         let c_h = aead_seal(&hk, &env.header_nonce(), &env.prefix(), &hb);
         env.c_h.copy_from_slice(&c_h);

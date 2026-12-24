@@ -48,7 +48,7 @@ impl Drop for Node {
 }
 
 /// Stub setup format (M1a tests only; M1b replaces it):
-/// `prekey_id (4) ‖ device_id (16) ‖ dik_pub (1216) ‖ BLAKE3(psk)[0..8] ‖ body (912)`.
+/// `prekey_id (4) ‖ device_id (16) ‖ dik_pub (1216) ‖ BLAKE3(psk)[0..8] ‖ body (936)`.
 pub fn stub_setup(prekey_id: u32, device_id: [u8; 16], dik_pub: &[u8; 1216], psk: &SecretBytes<32>, body: &[u8]) -> Vec<u8> {
     let mut v = Vec::new();
     v.extend_from_slice(&prekey_id.to_be_bytes());
@@ -66,7 +66,7 @@ pub struct StubOpener {
 
 impl SetupOpener for StubOpener {
     fn open(&mut self, setup: &[u8], keys: &SetupKeys<'_>) -> Option<OpenedSetup> {
-        if setup.len() != 4 + 16 + 1216 + 8 + 912 {
+        if setup.len() != 4 + 16 + 1216 + 8 + hp_wire::consts::REQUEST_BODY_LEN {
             return None;
         }
         let pid = u32::from_be_bytes(setup[..4].try_into().ok()?);
@@ -98,7 +98,7 @@ pub struct Req<'a> {
     pub device_id: [u8; 16],
     pub dik_pub: [u8; 1216],
     pub name: &'a str,
-    pub reply_tag: [u8; 8],
+    pub reply_key: [u8; 32],
     pub intro_keys: Vec<SecretBytes<32>>,
     pub access_word: Option<&'a str>,
     pub work: u8,
@@ -107,14 +107,12 @@ pub struct Req<'a> {
 impl<'a> Req<'a> {
     /// A requester acting as `node`'s account and device.
     pub fn from_node(node: &Node, name: &'a str) -> Self {
-        let mut reply = [0u8; 8];
-        reply.copy_from_slice(&hash(&node.account.account_id)[..8]);
         Req {
             requester_id: node.account.account_id,
             device_id: node.account.device.device_id,
             dik_pub: *node.account.device.dik.public_key().as_bytes(),
             name,
-            reply_tag: reply,
+            reply_key: hash(&node.account.account_id),
             intro_keys: account::eligible_intro_keys(&node.store).unwrap(),
             access_word: None,
             work: 5,
@@ -132,7 +130,7 @@ pub fn make_request(link: &Invite, bundle_sealed: &[u8], r: &Req<'_>, rng: &mut 
     let body = RequestBody {
         requester_id: r.requester_id,
         name: r.name.as_bytes().to_vec(),
-        reply_tag: if reusable { r.reply_tag } else { [0; 8] },
+        reply_key: r.reply_key,
         access_mac: r.access_word.map(|w| lanes::access_mac(&lanes::access_key(&seed, w).unwrap(), &r.requester_id)),
         tokens: if reusable { make_tokens(&refs, &r.requester_id, &link.account_id, rng) } else { vec![] },
     };

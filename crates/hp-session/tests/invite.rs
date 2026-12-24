@@ -42,7 +42,7 @@ fn node(name: &str, seed: u64) -> Node {
 }
 
 /// Builds a real request; returns it and the requester's new session.
-fn request(link: &hp_wire::Invite, bundle_sealed: &[u8], r: &mut Node, reply_tag: [u8; 8]) -> (Vec<u8>, Session) {
+fn request(link: &hp_wire::Invite, bundle_sealed: &[u8], r: &mut Node, reply_key: [u8; 32]) -> (Vec<u8>, Session) {
     let ob = account::open_link_bundle(link, bundle_sealed, T0).unwrap();
     let seed = SecretBytes::from_array(*link.seed.expose_secret());
     let sec = InviteSecrets::derive(&seed);
@@ -50,28 +50,28 @@ fn request(link: &hp_wire::Invite, bundle_sealed: &[u8], r: &mut Node, reply_tag
     let body = RequestBody {
         requester_id: r.account.account_id,
         name: b"Req".to_vec(),
-        reply_tag: if reusable { reply_tag } else { [0; 8] },
+        reply_key,
         access_mac: None,
         tokens: if reusable { hp_identity::lanes::make_tokens(&[], &r.account.account_id, &link.account_id, &mut r.rng) } else { vec![] },
     };
     let body = body.encode(link.kind).unwrap();
-    let mut body_arr = [0u8; 912];
+    let mut body_arr = [0u8; hp_wire::consts::REQUEST_BODY_LEN];
     body_arr.copy_from_slice(&body);
     let spk = hp_crypto::XwhPublicKey::from_bytes(&ob.bundle.prekey_pub).unwrap();
     let dik_b = hp_crypto::XWingPublicKey::from_bytes(&ob.bundle.dik_pub).unwrap();
     let to = SetupTo { mode: SetupMode::Invite, peer_account: link.account_id, peer_device: ob.bundle.device_id, spk_id: ob.bundle.prekey_id, spk: &spk, dik_b: &dik_b, psk: Some(&sec.psk), body: Some(&body_arr), number: 1, known: 0 };
     let (sess, setup_bytes) = setup::initiate(&r.account.account_id, &r.account.device.device_id, &r.account.device.dik, &to, None, T0, &mut r.rng, &mut NoTrace).unwrap();
     assert_eq!(setup_bytes.len(), hp_wire::consts::SETUP_INVITE_LEN, "invite setup size (C2)");
-    assert_eq!(setup_bytes.len(), 9_280, "M4c: invite setup at suite 0x02");
+    assert_eq!(setup_bytes.len(), 9_296, "invite setup at suite 0x02");
     let w = if reusable { ob.bundle.min_work } else { 0 };
     let (req, _) = build_request(link.kind, sec.invite_tag, w, setup_bytes).unwrap();
     assert_eq!(req.len(), hp_wire::consts::CONTACT_REQUEST_LEN, "contact request size (C2)");
-    assert_eq!(req.len(), 9_310, "M4c: contact request at suite 0x02");
+    assert_eq!(req.len(), 9_326, "contact request at suite 0x02");
     (req, sess)
 }
 
 fn open_ack(sess: &Session, ack: &[u8]) -> bool {
-    let mut a = [0u8; 408];
+    let mut a = [0u8; hp_wire::consts::ENVELOPE_LEN];
     a.copy_from_slice(ack);
     let Ok(Envelope::Ratchet(r)) = Envelope::decode(&a) else { return false };
     let Some((k, h, hk)) = sess.open_header(&r) else { return false };
@@ -89,8 +89,8 @@ fn single_use_with_the_real_setup() {
     let b = account::invite_bundle_sealed(&inv.store, 1).unwrap();
     let mut r1 = node("su-r1", 2);
     let mut r2 = node("su-r2", 3);
-    let (q1, s1) = request(&link, &b, &mut r1, [0; 8]);
-    let (q2, _) = request(&link, &b, &mut r2, [0; 8]);
+    let (q1, s1) = request(&link, &b, &mut r1, [1; 32]);
+    let (q2, _) = request(&link, &b, &mut r2, [2; 32]);
     let mut orng = TestRng::seeded(9);
     let mut op = InviteOpener { now_ms: T0, rng: &mut orng };
     let (o, _) = account::process_request(&mut inv.store, &inv.account, &q1, &mut op, T0, &mut inv.rng).unwrap();
@@ -120,7 +120,7 @@ fn reusable_confirmation_and_revocation_with_the_real_setup() {
     let mut stored = vec![];
     for i in 0..3u8 {
         let mut r = node(&format!("ru-r{i}"), 20 + u64::from(i));
-        let (q, _) = request(&link, &b, &mut r, [i + 1; 8]);
+        let (q, _) = request(&link, &b, &mut r, [i + 1; 32]);
         let mut op = InviteOpener { now_ms: T0, rng: &mut orng };
         match account::process_request(&mut inv.store, &inv.account, &q, &mut op, T0, &mut inv.rng).unwrap().0 {
             RequestOutcome::Stored { request_id, .. } => stored.push(request_id),
@@ -133,7 +133,7 @@ fn reusable_confirmation_and_revocation_with_the_real_setup() {
     }
     account::revoke_invite(&mut inv.store, id, T0).unwrap();
     let mut r4 = node("ru-r4", 30);
-    let (q4, _) = request(&link, &b, &mut r4, [9; 8]);
+    let (q4, _) = request(&link, &b, &mut r4, [9; 32]);
     let mut op = InviteOpener { now_ms: T0, rng: &mut orng };
     assert!(matches!(account::process_request(&mut inv.store, &inv.account, &q4, &mut op, T0, &mut inv.rng).unwrap().0, RequestOutcome::Dropped(_)));
 }

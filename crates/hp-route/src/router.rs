@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use hp_crypto::{hash, postage_bits, tag, SecretBytes, TagKind};
 use hp_wire::route::{split, Bloom, Hello, Reassembly, RouteMsg, RoutePart};
 use hp_wire::{Bundle, BundleKind, Frame, FrameSize};
-use hp_wire::consts::{FIRST_SUMMARY_WAIT, INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP, REFUSED_BATCH, REFUSED_MAX};
+use hp_wire::consts::{BUNDLE_PAYLOAD_LEN, FIRST_SUMMARY_WAIT, INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP, REFUSED_BATCH, REFUSED_MAX};
 use rand_core::CryptoRng;
 
 use crate::filter::{bloom_build, bloom_filled, bloom_honest, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
@@ -240,7 +240,10 @@ pub enum OwnPlace {
 #[derive(Debug)]
 pub enum Output {
     Frame { link: LinkId, plaintext: Vec<u8> },
-    ToSession { envelope: Box<[u8; 408]>, bundle_id: [u8; 16], hops_left: u8 },
+    /// `payload`: an envelope under its cover; `tags`: the bundle's, which the cover depends on, and of
+    /// which the first says whose key takes it off (M1b §6.7). One that doesn't come off is
+    /// `DecryptFailed`.
+    ToSession { payload: Box<[u8; BUNDLE_PAYLOAD_LEN]>, tags: [[u8; 8]; 5], bundle_id: [u8; 16], hops_left: u8 },
     Event(RouteEvent),
 }
 
@@ -894,21 +897,27 @@ impl Router {
         let Some(mut h) = self.stores.held.get(id).cloned() else { return };
         self.stores.remove(id);
         h.place(StoreKind::Relay);
-        let mut env = Box::new([0u8; 408]);
+        let mut payload = Box::new([0u8; BUNDLE_PAYLOAD_LEN]);
         if let hp_wire::Payload::Sealed(p) = h.bundle.payload() {
-            env.copy_from_slice(&p[..]);
+            payload.copy_from_slice(&p[..]);
         }
-        let hops_left = h.bundle.hops_left();
+        let (tags, hops_left) = (*h.bundle.tags(), h.bundle.hops_left());
         self.pending_session.insert(*id, h);
-        out.push(Output::ToSession { envelope: env, bundle_id: *id, hops_left });
+        out.push(Output::ToSession { payload, tags, bundle_id: *id, hops_left });
     }
 
-    /// The held bundles for which the session had no room, with their envelopes: the driver gives
-    /// those again that find room now (`Input::GiveAgain`).
-    pub fn no_room(&mut self) -> Vec<([u8; 16], &[u8; 408])> {
+    /// The held bundles for which the session had no room, with their tags and payloads: the driver
+    /// gives those again that find room now (`Input::GiveAgain`).
+    pub fn no_room(&mut self) -> Vec<([u8; 16], &[[u8; 8]; 5], &[u8; BUNDLE_PAYLOAD_LEN])> {
         let held = &self.stores.held;
         self.no_room.retain(|id| held.contains_key(id));
-        self.no_room.iter().filter_map(|id| if let hp_wire::Payload::Sealed(p) = held.get(id)?.bundle.payload() { Some((*id, &**p)) } else { None }).collect()
+        self.no_room
+            .iter()
+            .filter_map(|id| {
+                let b = &held.get(id)?.bundle;
+                if let hp_wire::Payload::Sealed(p) = b.payload() { Some((*id, b.tags(), &**p)) } else { None }
+            })
+            .collect()
     }
 
     /// The day a relay or mailbox copy came: its time in that store less the store's hold, so that
@@ -3007,16 +3016,16 @@ impl Router {
         match mine {
             Some(Mine::OwnDevice) | Some(Mine::OwnAccount) => {
                 // C3: to the session whatever the header expiry; stored only if it fails
-                let mut env = Box::new([0u8; 408]);
+                let mut payload = Box::new([0u8; BUNDLE_PAYLOAD_LEN]);
                 if let hp_wire::Payload::Sealed(p) = h.bundle.payload() {
-                    env.copy_from_slice(&p[..]);
+                    payload.copy_from_slice(&p[..]);
                 }
-                let hops_left = h.bundle.hops_left();
+                let (tags, hops_left) = (*h.bundle.tags(), h.bundle.hops_left());
                 if unstamped {
                     self.unstamped.insert(id);
                 }
                 self.pending_session.insert(id, h);
-                out.push(Output::ToSession { envelope: env, bundle_id: id, hops_left });
+                out.push(Output::ToSession { payload, tags, bundle_id: id, hops_left });
                 return;
             }
             Some(Mine::Mailbox) => {
@@ -3661,14 +3670,14 @@ impl Router {
         }
         let Some(mut h) = held.or(copy) else { return };
         h.place(StoreKind::Relay);
-        let mut env = Box::new([0u8; 408]);
+        let mut payload = Box::new([0u8; BUNDLE_PAYLOAD_LEN]);
         if let hp_wire::Payload::Sealed(p) = h.bundle.payload() {
-            env.copy_from_slice(&p[..]);
+            payload.copy_from_slice(&p[..]);
         }
-        let hops_left = h.bundle.hops_left();
+        let (tags, hops_left) = (*h.bundle.tags(), h.bundle.hops_left());
         self.released.remove(id);
         self.pending_session.insert(*id, h);
-        out.push(Output::ToSession { envelope: env, bundle_id: *id, hops_left });
+        out.push(Output::ToSession { payload, tags, bundle_id: *id, hops_left });
     }
 
     // ------------------------------------------------------------------------ oracle

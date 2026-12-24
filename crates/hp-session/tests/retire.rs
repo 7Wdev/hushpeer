@@ -16,7 +16,7 @@ use hp_wire::session::{ctype, ContentObject};
 
 const T0: u64 = 1_764_000_000_000;
 const DAY: u64 = 86_400_000;
-type Env = [u8; 408];
+type Env = [u8; 400];
 
 struct Node {
     i: u8,
@@ -266,12 +266,12 @@ fn a_crash_at_the_deletion_keeps_all_of_it_or_none() {
     let before = sealed(&a);
     let t = T0 + 100 + 31 * DAY;
     // before the commit
-    a.dev.tick(t);
+    a.dev.tick(t, &mut a.rng);
     assert_eq!(a.status(&left), None);
     a.restart();
     assert_eq!((a.status(&left), a.dev.quiet_days(&left), sealed(&a) == before), (Some(Status::Retired), Some(30), true));
     // in the commit: the transaction fails after the deletes, so all of them come back
-    a.dev.tick(t);
+    a.dev.tick(t, &mut a.rng);
     let r = store::commit_rows(a.store.as_mut().unwrap(), &mut a.dev, &[], t, &mut TestRng::seeded(t), |tx| {
         let left: i64 = tx.query_row("SELECT count(*) FROM session", [], |r| r.get(0))?;
         assert_eq!(left, 1, "deleted in this transaction");

@@ -10,7 +10,7 @@ use hp_wire::session::{ctype, ContentObject, Envelope};
 const B: [u8; 32] = [0xB; 32];
 /// Later than every hold's end.
 const LATER: u64 = BUNDLE_MAX_LIFETIME.as_millis() as u64 + 10;
-type Env = [u8; 408];
+type Env = [u8; 400];
 
 fn dev(i: u8, account: u8) -> Device {
     Device::new([account; 32], [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i ^ 0x55; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([i ^ 0xAA; 32])))
@@ -73,10 +73,11 @@ impl W {
     fn fill_pending(&mut self, like: &Env) {
         for i in 0..FRAGMENT_OBJECTS_MAX {
             let mut e = *like;
-            e[3..7].copy_from_slice(&(i + 1).to_be_bytes());
+            // the second fragment of an object of its own
+            e[1..5].copy_from_slice(&(i + 1).to_be_bytes());
             self.tag += 1;
             let from = Bringer::Account([0xC0 + (i / FRAGMENT_OBJECTS_PER_LINK) as u8; 32]);
-            let ev = self.b.deliver_on(self.tag, &e, 1, &mut self.rb, from);
+            let ev = self.b.deliver_on(self.tag, &e, 1, &mut self.rb, from, hp_session::Under::of_type(&e));
             assert!(matches!(ev[..], [Event::Recv { result: "held", .. }]), "{i}");
         }
     }
@@ -92,7 +93,7 @@ fn all(n: usize, r: &'static str) -> Vec<&'static str> {
 fn a_setup_opens_with_every_contact_bringing_what_it_can() {
     let mut w = W::new(1);
     let setup = w.setup();
-    w.fill_pending(&setup[0]);
+    w.fill_pending(&setup[1]);
     assert_eq!(w.b.pending_objects().len(), FRAGMENT_OBJECTS_ACCOUNTS as usize);
     let (mut r, _) = w.hears(&setup, 2);
     assert_eq!((r.pop(), r), (Some("ok"), all(setup.len() - 1, "held")));
@@ -120,7 +121,7 @@ fn content_that_found_no_room_opens_when_it_comes_again() {
     w.fill(&chunks[0], HELD_ENVELOPES_MAX);
     assert_eq!(w.hears(&chunks, 2), (all(chunks.len(), "HoldFull"), 0), "their pointer is not here");
     assert_eq!(w.hears(&pointer, 2), (vec!["ok"], 0));
-    w.b.tick(LATER - 5);
+    w.b.tick(LATER - 5, &mut w.rb);
     assert_eq!(w.hears(&chunks, LATER - 5), (all(chunks.len(), "held"), 1));
 }
 
@@ -164,8 +165,8 @@ fn chunks_that_wait_for_one_that_never_comes_stay_within_a_limit() {
         held += w.hears(&chunks[1..], 2).0.iter().filter(|r| **r == "held").count();
     }
     let (_, here, pointers) = w.b.held_chunks();
-    eprintln!("[hold] {held} chunks of 100 unfinished messages taken, {here} here, {} kB", here * 408 / 1000);
-    assert!(here <= 2 * HELD_ENVELOPES_MAX as usize && (here + pointers) * 408 <= PENDING_CONTENT_MAX, "{here}");
+    eprintln!("[hold] {held} chunks of 100 unfinished messages taken, {here} here, {} kB", here * 400 / 1000);
+    assert!(here <= 2 * HELD_ENVELOPES_MAX as usize && (here + pointers) * 400 <= PENDING_CONTENT_MAX, "{here}");
 }
 
 /// A chunk's content id travels in the clear. Somebody who saw one go by sends another in its
@@ -228,9 +229,9 @@ fn five_made_up_chunks_only_delay_a_message_until_its_pointer_comes() {
     assert_eq!(res.iter().map(|r| *r == "HoldFull").collect::<Vec<_>>(), (0..chunks.len()).map(|i| i == 2).collect::<Vec<_>>());
     assert_eq!(w.b.seen_envelopes(), seen + chunks.len() - 1, "the real one isn't seen");
     w.b.take_made_room();
-    assert!(!w.b.room_for(&chunks[2]));
+    assert!(!w.b.room_for(&chunks[2], hp_crypto::CoverKind::Account));
     assert_eq!(w.hears(&[pointer], 3), (vec!["ok"], 0));
-    assert!(w.b.take_made_room() && w.b.room_for(&chunks[2]) && !w.b.take_made_room());
+    assert!(w.b.take_made_room() && w.b.room_for(&chunks[2], hp_crypto::CoverKind::Account) && !w.b.take_made_room());
     // no made-up one stays, and none finds a way in any more
     assert_eq!(w.b.held_chunks(), (0, chunks.len() - 1, 1));
     assert_eq!(w.hears(&five, 3), (all(5, "undecryptable"), 0));
@@ -304,7 +305,7 @@ fn unfinished_contents_cost_only_their_authors_oldest() {
             assert_eq!(w.b.held_chunks().2, 9, "nothing went yet");
         }
         let (_, with, pointers) = w.b.held_chunks();
-        assert!((with + pointers) * 408 <= PENDING_CONTENT_MAX + (c_chunks.len()) * 408, "{i}");
+        assert!((with + pointers) * 400 <= PENDING_CONTENT_MAX + (c_chunks.len()) * 400, "{i}");
     }
     // the oldest is gone, and none of its bytes count as seen; the others of A are here but for as
     // many as had to go, and C's is untouched
@@ -327,12 +328,12 @@ fn a_pointer_goes_when_nothing_of_its_content_can_come_any_more() {
     w.hears(&[pointer], 10);
     // past the hold of chunks without a pointer
     w.hears(&chunks[..1], 20);
-    w.b.tick(LATER + 20);
+    w.b.tick(LATER + 20, &mut w.rb);
     assert_eq!(w.b.held_chunks(), (0, 1, 1), "a chunk stays as long as its pointer");
     w.hears(&chunks[1..2], LATER + 20);
-    w.b.tick(LATER + 20 + life);
+    w.b.tick(LATER + 20 + life, &mut w.rb);
     assert_eq!(w.b.held_chunks(), (0, 2, 1));
-    w.b.tick(LATER + 21 + life);
+    w.b.tick(LATER + 21 + life, &mut w.rb);
     assert_eq!(w.b.held_chunks(), (0, 0, 0));
 }
 
@@ -378,10 +379,10 @@ fn an_unproven_session_that_is_full_takes_no_place_from_others() {
     w.fill(&more[0], HELD_ENVELOPES_MAX);
 
     // a piece of an object that its bound link brought
-    let mut piece = setup[0];
-    piece[3..7].copy_from_slice(&[7; 4]);
+    let mut piece = setup[1];
+    piece[1..5].copy_from_slice(&[7; 4]);
     w.tag += 1;
-    w.b.deliver_on(w.tag, &piece, 2, &mut w.rb, Bringer::Account(own_id));
+    w.b.deliver_on(w.tag, &piece, 2, &mut w.rb, Bringer::Account(own_id), hp_session::Under::of_type(&piece));
     w.b.take_made_room();
     w.b.prove(&own_id, &C);
     assert!(w.b.take_made_room(), "the caller tries what found no room again");

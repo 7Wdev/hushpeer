@@ -240,7 +240,7 @@ The QR and link are under 200 B: they carry no post-quantum keys. In the QR and 
 ```
 invite_psk        = KDF(seed, "psk")        mixed into the session setup; single use
 invite_tag        = KDF(seed, "tag")[..8]   where requests for the inviter are sent; constant for the invite's life
-reply_tag         = KDF(seed, "reply")[..8] where the inviter's answer is sent
+reply_tag         = KDF(reply_key, "reply")[..8]  where the inviter's answer is sent; `reply_key` is in the request, so nobody else with the link knows it (M1a §6.6)
 invite_knock      = KDF(seed, "knock")      DHT infohash both sides announce on (§7.3 tier 4)
 invite_punch_key  = KDF(seed, "punch")     seals a single-use invite's punch request through the inviter's anchor (M4 §15.28)
 invite_dht_key    = Ed25519 key from KDF(seed, "dht")   signs the cached bundle's DHT items

@@ -57,7 +57,7 @@ fn dm(i: u32) -> Vec<u8> {
     }).unwrap()
 }
 
-fn ratchet(e: &[u8; 408]) -> RatchetEnvelope {
+fn ratchet(e: &[u8; 400]) -> RatchetEnvelope {
     match Envelope::decode(e).unwrap() {
         Envelope::Ratchet(r) => r,
         _ => unreachable!(),
@@ -65,7 +65,7 @@ fn ratchet(e: &[u8; 408]) -> RatchetEnvelope {
 }
 
 /// Bob-side decryption with a given state; returns the new state on success.
-fn try_decrypt(s: &Session, e: &[u8; 408], rng: &mut Drbg) -> Option<Session> {
+fn try_decrypt(s: &Session, e: &[u8; 400], rng: &mut Drbg) -> Option<Session> {
     let r = ratchet(e);
     let (k, h, hk) = s.open_header(&r)?;
     s.decrypt(&r, k, &h, &hk, 1, rng, &mut NoTrace).ok().map(|(s, _)| s)
@@ -74,7 +74,7 @@ fn try_decrypt(s: &Session, e: &[u8; 408], rng: &mut Drbg) -> Option<Session> {
 #[test]
 fn forward_secrecy_old_messages_cannot_be_decrypted_from_a_later_snapshot() {
     let (mut a, mut b, mut ra, mut rb) = pair(1);
-    let mut old: Vec<[u8; 408]> = Vec::new();
+    let mut old: Vec<[u8; 400]> = Vec::new();
     for i in 0..300 {
         // A → B (received), B → A every third message so both ratchets advance
         let e = a.encrypt(&dm(i), 1, &mut ra, &mut NoTrace).unwrap();
@@ -97,7 +97,7 @@ fn forward_secrecy_old_messages_cannot_be_decrypted_from_a_later_snapshot() {
 #[test]
 fn forward_secrecy_from_a_snapshot_inside_a_rekey_epoch() {
     let (mut a, mut b, mut ra, mut rb) = pair(2);
-    let mut old: Vec<[u8; 408]> = Vec::new();
+    let mut old: Vec<[u8; 400]> = Vec::new();
     let mut i = 0u32;
     while !(b.spqr.braid.epoch() == 30 && b.spqr.braid.tag() == 3) {
         assert!(i < 20_000, "epoch 30 never reached");

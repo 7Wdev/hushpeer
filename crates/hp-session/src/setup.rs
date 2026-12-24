@@ -177,6 +177,7 @@ pub fn initiate_full(
         known: to.known,
         carried: 0,
         step: 0,
+        copy_x: 0,
         leaving: None,
         forgotten: false,
         ec,
@@ -187,6 +188,8 @@ pub fn initiate_full(
     let f = sess.encrypt(&dm, now_ms, rng, tr)?;
     // it goes with the setup, not after it
     sess.carried = 0;
+    // the last draw: when the setup's first copy goes (§6.7 point 3)
+    sess.copy_x = crate::session::draw_x(rng);
     let msg = SetupMessage {
         mode: to.mode,
         prekey_id: to.spk_id,
@@ -311,6 +314,7 @@ pub(crate) fn respond_or_claim(
         known: 0,
         carried: 0,
         step: 0,
+        copy_x: 0,
         leaving: None,
         forgotten: false,
         ec,

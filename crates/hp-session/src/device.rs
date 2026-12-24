@@ -4,21 +4,23 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use hp_crypto::labels::{SESSION_CONTENT, SESSION_CONTENT_ID, SESSION_OBJECT_ID};
-use hp_crypto::{aead_open, aead_seal, derive_key, hash, SecretBytes, XWingPublicKey, XWingSecretKey, XwhPublicKey, XwhSecretKey};
+use hp_crypto::labels::{SESSION_CONTENT, SESSION_CONTENT_ID};
+use hp_crypto::{aead_open, aead_seal, derive_key, hash, CoverKind, SecretBytes, XWingPublicKey, XWingSecretKey, XwhPublicKey, XwhSecretKey};
 use hp_wire::consts::{
-    BUNDLE_MAX_LIFETIME, BUNDLE_MAX_LIFETIME_MAILBOX, CONTENT_CHUNK_DATA_LEN, CONTENT_OBJECT_MAX_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, FRAGMENT_OBJECTS_ACCOUNTS, FRAGMENT_OBJECTS_MAX, FRAGMENT_OBJECTS_PER_LINK, FRAGMENT_OBJECT_LIFE,
-    HELD_CHUNKS_PER_INDEX, HELD_ENVELOPES_MAX, HINT_WINDOW, HISTORY_RESUME, PENDING_CONTENT_MAX, REQUEST_BODY_LEN,
+    BUNDLE_MAX_LIFETIME, BUNDLE_MAX_LIFETIME_MAILBOX, CONTENT_CHUNK_DATA_LEN, CONTENT_OBJECT_MAX_LEN, ENVELOPE_LEN, FRAGMENTS_MAX,
+    HELD_CHUNKS_INVITES, HELD_CHUNKS_PER_INDEX, HELD_ENVELOPES_INVITES, HELD_ENVELOPES_MAX, HINT_WINDOW, HISTORY_RESUME, PENDING_CONTENT_MAX, REQUEST_BODY_LEN,
     SESSIONS_HELD_MAX, SESSIONS_PER_PEER_DEVICE, SESSION_RETIRE_AFTER, SETUP_HOLD_MAX, SETUP_HOLD_PER_SENDER, SKIPPED_KEY_LIFETIME, SESSION_NUMBER_LIMIT,
     UNPROVEN_HELD_BYTES, UNPROVEN_HELD_MAX, UNPROVEN_HELD_TOTAL, UNPROVEN_HELD_TOTAL_BYTES,
 };
-use hp_wire::session::{ctype, Content, ContentChunk, ContentObject, DeviceMessage, DmBody, Envelope, Fragment, SetupMode};
+use hp_wire::session::{ctype, Content, ContentChunk, ContentObject, DeviceMessage, DmBody, Envelope, Fragment, SetupMode, ETYPE_INVITE_BUNDLE, ETYPE_REINTRO, ETYPE_REQUEST, ETYPE_SETUP};
 use hp_wire::{ContactRequest, InviteKind, SecretKey32};
 use rand_core::CryptoRng;
 
 use crate::ec::HkKind;
 use crate::error::{SessionError, Trace};
 use crate::graph::{message_id, Graph, Node};
+pub use crate::pending::{fragment, Acked, Bringer, Under};
+use crate::pending::{object_id, Added, Arrived, Pending};
 use crate::session::{hint, Session, Status, DAY_MS};
 use crate::setup::{self, SetupKeysB, SetupTo};
 
@@ -41,7 +43,7 @@ pub struct To {
     pub device: [u8; 16],
 }
 
-/// Outputs and transcript records, in order. `Emit` carries the 408 B envelope inline: events
+/// Outputs and transcript records, in order. `Emit` carries the 400 B envelope inline: events
 /// are short-lived and boxing every envelope would cost an allocation per emitted message.
 #[derive(Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
@@ -64,17 +66,21 @@ pub enum Event {
     Msg { conv: [u8; 32], id: [u8; 8], content: Vec<u8>, direct: bool, from_peer: bool },
     NoSession { to: To },
     /// Routing ack secret of a ratchet envelope (M2 spec §4.2). `tag = None`: the envelope of the
-    /// preceding `Emit` (sender); `Some(t)`: the envelope delivered with tag `t` (recipient). Not a
-    /// transcript record.
-    Ack { tag: Option<u64>, ack: [u8; 16] },
+    /// preceding `Emit` (sender); `Some(t)`: the envelope delivered with tag `t` (recipient). `slot0`,
+    /// at the recipient: the first tag of its bundle, which what goes round as the ack depends on
+    /// (M1b §6.7); `None` if it came in no bundle. Not a transcript record.
+    Ack { tag: Option<u64>, ack: [u8; 16], slot0: Option<[u8; 8]> },
     /// Routing ack secret of fragment `index` of object `object_id` (both ends; M2 step-0 answers).
-    /// Not a transcript record.
-    FragmentAck { object_id: [u8; 8], index: u8, ack: [u8; 16] },
+    /// `slot0`, at the recipient: the one tag whose bundles are acked (M1b §6.7); only fragments that
+    /// came under it have an event. Not a transcript record.
+    FragmentAck { object_id: [u8; 8], index: u8, ack: [u8; 16], slot0: Option<[u8; 8]> },
     /// A contact request whose fragments are complete, for a device that does not hold the invite
     /// PSK itself: the node passes it to `hp-identity` (M3 §5.6). Not a transcript record.
-    ContactRequest { request: Vec<u8> },
+    ContactRequest { request: Vec<u8>, acked: Acked },
     /// A sealed invite bundle carried as fragments on the LAN (M3 V8). Not a transcript record.
     InviteBundle { sealed: Vec<u8> },
+    /// A `ReintroNotice` (M5a §6.3). Not a transcript record.
+    ReintroNotice { sealed: Vec<u8> },
     /// A peer's acknowledgement (`DmBody::Ack`) arrived in a session (M1a §6.7). Not a transcript
     /// record.
     PeerAck { account: [u8; 32], device: [u8; 16] },
@@ -147,37 +153,18 @@ impl Trace for Rec<'_> {
     }
 }
 
-pub(crate) struct FragState {
-    pub(crate) obj: u8,
-    pub(crate) count: u8,
-    pub(crate) total_len: u16,
-    pub(crate) parts: BTreeMap<u8, Box<[u8; FRAGMENT_DATA_LEN]>>,
-    /// When its last new fragment came.
-    pub(crate) arrived_ms: u64,
-    pub(crate) last_tag: u64,
-    /// When its first fragment came.
-    pub(crate) first_ms: u64,
-    /// Whose share of the pending objects it takes (M1b §6.4): whoever's brought most of its
-    /// different fragments. Not stored, nor is `by`.
-    pub(crate) from: Bringer,
-    /// How many of its different fragments each account or link brought.
-    pub(crate) by: BTreeMap<Bringer, u8>,
-}
-
-/// Who brought an envelope (M1b §6.4): the account of the bound link it came on, or else that link.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Bringer {
-    Account([u8; 32]),
-    Link(u64),
-    /// Not known: before the last restart, or the caller doesn't say.
-    #[default]
-    Unknown,
-}
-
-impl Bringer {
-    fn bound(&self) -> bool {
-        matches!(self, Bringer::Account(_))
-    }
+/// A ratchet envelope that no session opened yet (M1b §6.5).
+#[derive(Clone)]
+pub(crate) struct HeldEnvelope {
+    pub(crate) tag: u64,
+    pub(crate) env: Box<[u8; ENVELOPE_LEN]>,
+    pub(crate) at_ms: u64,
+    /// Slot 0 of its bundle, for its ack.
+    pub(crate) slot0: Option<[u8; 8]>,
+    /// It came under an invite's tag, and takes one of the places for those.
+    pub(crate) invite: bool,
+    /// Not stored.
+    pub(crate) by: Bringer,
 }
 
 /// The chunks here of one content (M1b §6.6). With its pointer here, at most one for each index,
@@ -199,6 +186,11 @@ pub(crate) struct HeldChunk {
     /// `BLAKE3(envelope)[0..16]`, as in `seen_envelope`.
     pub(crate) hash: [u8; 16],
     pub(crate) chunk: ContentChunk,
+    /// It came under an invite's tag: while its pointer isn't here it takes one of the places for
+    /// those.
+    pub(crate) invite: bool,
+    /// Not stored.
+    pub(crate) by: Bringer,
 }
 
 pub(crate) struct PendingPointer {
@@ -236,8 +228,8 @@ pub(crate) struct HeldSetup {
     pub(crate) device: [u8; 16],
     pub(crate) setup_id: [u8; 16],
     pub(crate) setup: Vec<u8>,
-    /// The fragments it came in (object id, count), for their routing acks when it opens.
-    pub(crate) frags: ([u8; 8], u8),
+    /// The object it came as, and which of its fragments get their routing acks when it opens.
+    pub(crate) frags: ([u8; 8], Acked),
     /// The tag of the envelope that completed it.
     pub(crate) tag: u64,
     pub(crate) arrived_ms: u64,
@@ -339,8 +331,9 @@ pub struct Device {
     /// ([`Device::set_unproven`]); not serialised. A session missing here would still be apart.
     pub(crate) unproven: BTreeMap<[u8; 32], [u8; 32]>,
     pub(crate) held_content: Vec<HeldContent>,
-    pub(crate) held: Vec<(u64, [u8; ENVELOPE_LEN], u64)>,
-    pub(crate) fragments: BTreeMap<[u8; 8], FragState>,
+    pub(crate) held: Vec<HeldEnvelope>,
+    /// The objects of which fragments are still missing (§6.4).
+    pub(crate) pending: Pending,
     /// Held content chunks by `content_id` (§6.6).
     pub(crate) chunks: BTreeMap<[u8; 16], HeldChunks>,
     pub(crate) pointers: BTreeMap<[u8; 16], PendingPointer>,
@@ -391,7 +384,8 @@ pub(crate) struct Committed {
     pub(crate) quiet_day_ms: Option<u64>,
     pub(crate) numbers: BTreeMap<([u8; 32], [u8; 16]), Numbers>,
     pub(crate) held: BTreeSet<[u8; 16]>,
-    pub(crate) fragments: HashMap<[u8; 8], [u8; 32]>,
+    /// By envelope hash; what is stored of the tags they came under.
+    pub(crate) fragments: HashMap<[u8; 16], Vec<u8>>,
     /// By envelope hash.
     pub(crate) chunks: BTreeSet<[u8; 16]>,
     /// With `fresh_ms`.
@@ -438,28 +432,6 @@ fn open_chunk(k_c: &SecretBytes<32>, c: &ContentChunk) -> Option<Vec<u8>> {
     let mut nonce = [0u8; 12];
     nonce[8..].copy_from_slice(&u32::from(c.index).to_be_bytes());
     aead_open(k_c, &nonce, &c.aad(), &c.sealed[..]).ok()
-}
-
-fn object_id(obj: &[u8]) -> [u8; 8] {
-    *derive_key::<8>(&SESSION_OBJECT_ID, obj).expose_secret()
-}
-
-/// Splits an object into fragments (M1b §6.4).
-pub fn fragment(obj_type: u8, obj: &[u8]) -> Result<Vec<[u8; ENVELOPE_LEN]>, SessionError> {
-    let count = obj.len().div_ceil(FRAGMENT_DATA_LEN);
-    if count == 0 || count > 64 || obj.len() > u16::MAX as usize {
-        return Err(SessionError::TooLarge);
-    }
-    let id = object_id(obj);
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let mut data = Box::new([0u8; FRAGMENT_DATA_LEN]);
-        let end = ((i + 1) * FRAGMENT_DATA_LEN).min(obj.len());
-        data[..end - i * FRAGMENT_DATA_LEN].copy_from_slice(&obj[i * FRAGMENT_DATA_LEN..end]);
-        let f = Fragment { obj: obj_type, object_id: id, index: i as u8, count: count as u8, total_len: obj.len() as u16, data };
-        out.push(Envelope::Fragment(f).encode()?);
-    }
-    Ok(out)
 }
 
 struct BKeys<'a> {
@@ -544,7 +516,7 @@ impl Device {
             unproven: BTreeMap::new(),
             held_content: Vec::new(),
             held: Vec::new(),
-            fragments: BTreeMap::new(),
+            pending: Pending::default(),
             chunks: BTreeMap::new(),
             pointers: BTreeMap::new(),
             made_room: true,
@@ -596,7 +568,7 @@ impl Device {
 
     /// The driver's tick: counts days, deletes what has run out, and returns the copies of setups
     /// that go by themselves (M1b §3.7 rule 4), for the caller to send.
-    pub fn tick(&mut self, now_ms: u64) -> Vec<Event> {
+    pub fn tick(&mut self, now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Event> {
         self.count_quiet_day(now_ms);
         self.retire_quiet_sessions();
         self.prune_setups();
@@ -630,19 +602,16 @@ impl Device {
         let held_life = BUNDLE_MAX_LIFETIME.as_millis() as u64;
         // an envelope that no session opened in time leaves `seen_envelope` too: a copy of its bundle
         // may still come once its session is there (§6.5)
-        let over: Vec<[u8; ENVELOPE_LEN]> = self.held.iter().filter(|(_, _, at)| !alive(*at, held_life)).map(|(_, e, _)| *e).collect();
-        self.held.retain(|(_, _, at)| alive(*at, held_life));
+        let over: Vec<[u8; 16]> = self.held.iter().filter(|h| !alive(h.at_ms, held_life)).map(|h| envelope_hash(&h.env[..])).collect();
+        self.held.retain(|h| alive(h.at_ms, held_life));
         self.made_room |= !over.is_empty();
-        for e in over {
-            self.unsee_envelope(&e);
+        for h in over {
+            self.unsee_hash(h);
         }
         // an object that never completed: its fragments leave `seen_envelope`, or a copy sent later,
         // byte for byte the same, would be a duplicate and never complete either
-        let old: Vec<[u8; 8]> = self.fragments.iter().filter(|(_, f)| !alive(f.arrived_ms, held_life) || !alive(f.first_ms, FRAGMENT_OBJECT_LIFE.as_millis() as u64)).map(|(k, _)| *k).collect();
-        for k in old {
-            self.drop_pending(&k);
-            self.made_room = true;
-        }
+        self.pending.expire(now_ms);
+        self.settle_pending();
         // chunks without their pointer; with it, all of the content goes once nothing new of it can
         // come any more
         let old: Vec<[u8; 16]> = self.chunks.iter().filter(|(k, c)| !self.pointers.contains_key(*k) && !alive(c.arrived_ms, held_life)).map(|(k, _)| *k).collect();
@@ -652,7 +621,7 @@ impl Device {
             self.drop_content(&k);
         }
         self.expire_held_setups(now_ms);
-        self.copies_alone(now_ms)
+        self.copies_alone(now_ms, rng)
     }
 
     /// A message was decrypted in session `sid` (M1b §3.7 rule 2): its peer device uses it, so no
@@ -744,7 +713,7 @@ impl Device {
         let (out, keep): (Vec<HeldSetup>, Vec<HeldSetup>) = core::mem::take(&mut self.held_setups).into_iter().partition(|h| gone(h));
         self.held_setups = keep;
         for h in out {
-            self.unsee(0x01, &h.setup);
+            self.unsee(ETYPE_SETUP, &h.setup);
         }
     }
 
@@ -957,13 +926,11 @@ impl Device {
         // `add_session` has counted the session's number for the device of `to` (M1b §3.7), and
         // what its bound link brought is that account's share now (§6.4)
         self.numbers.retain(|(a, _), _| a != from);
-        for f in self.fragments.values_mut() {
-            if f.from == Bringer::Account(*from) {
-                f.from = Bringer::Account(*to);
-            }
-            if let Some(n) = f.by.remove(&Bringer::Account(*from)) {
-                let of = f.by.entry(Bringer::Account(*to)).or_default();
-                *of = of.saturating_add(n);
+        self.pending.rename(from, to);
+        let chunks = self.chunks.values_mut().flat_map(|h| h.parts.values_mut().flatten()).map(|c| &mut c.by);
+        for by in self.held.iter_mut().map(|h| &mut h.by).chain(chunks) {
+            if *by == Bringer::Account(*from) {
+                *by = Bringer::Account(*to);
             }
         }
         // what found no room in the unproven session has a place now
@@ -1027,7 +994,7 @@ impl Device {
         let mut opened = false;
         for h in core::mem::take(&mut self.held_setups) {
             if !self.holds_for(&h.account) {
-                self.unsee(0x01, &h.setup);
+                self.unsee(ETYPE_SETUP, &h.setup);
                 continue;
             }
             if !self.known.iter().any(|k| k.account == h.account && k.device_id == h.device) {
@@ -1038,7 +1005,7 @@ impl Device {
             let r = self.on_setup(&h.setup, None, false, h.frags, h.tag, now_ms, rng, &mut tmp);
             recv_then_msgs(&mut ev, tmp, Event::Recv { tag: h.tag, result: r });
             if !matches!(r, "ok" | "dup") {
-                self.unsee(0x01, &h.setup);
+                self.unsee(ETYPE_SETUP, &h.setup);
             }
             opened |= r == "ok";
         }
@@ -1269,7 +1236,7 @@ impl Device {
             return false;
         }
         // the kept setup: its object type, then the message, whose prekey id is bytes 3..7 (§3.3)
-        let Some((&0x01, setup)) = self.setups.get(&s.id).and_then(|o| o.split_first()) else { return false };
+        let Some((&ETYPE_SETUP, setup)) = self.setups.get(&s.id).and_then(|o| o.split_first()) else { return false };
         let Some(id) = setup.get(3..7).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(u32::from_be_bytes) else { return false };
         self.known.iter().any(|k| k.account == s.peer_account && k.device_id == s.peer_device && k.spk_id > id)
     }
@@ -1284,7 +1251,7 @@ impl Device {
             return Some(old);
         }
         // a contact request that is not accepted yet: the peer opens no other setup from here
-        if self.setups.get(&old).is_some_and(|o| o.first() != Some(&0x01)) {
+        if self.setups.get(&old).is_some_and(|o| o.first() != Some(&ETYPE_SETUP)) {
             return Some(old);
         }
         // no record yet (id 0), or a provisional contact, whose keys here are this device's own
@@ -1303,7 +1270,7 @@ impl Device {
     /// goes again, by a count of its own, with the envelope that goes next in session `used`. Every
     /// one: the peer may use a greater session of its own by now, and what went in this one is lost
     /// if its setup never gets through.
-    fn send_copies(&mut self, acc: &[u8; 32], dev: &[u8; 16], used: &[u8; 16], now_ms: u64, ev: &mut Vec<Event>) -> Result<(), SessionError> {
+    fn send_copies(&mut self, acc: &[u8; 32], dev: &[u8; 16], used: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> Result<(), SessionError> {
         let mut all = self.sessions_with(acc, dev);
         all.sort_by_key(|&i| self.sessions[i].rank());
         for i in all {
@@ -1313,7 +1280,7 @@ impl Device {
                 continue;
             }
             if self.push_copy(i, ev)? {
-                self.sessions[i].copied(here, now_ms);
+                self.sessions[i].copied(here, now_ms, rng);
             }
         }
         Ok(())
@@ -1321,13 +1288,13 @@ impl Device {
 
     /// Rule 4: the copies whose time has come and that no envelope takes along, by peer device, the
     /// session with the smallest number first.
-    fn copies_alone(&mut self, now_ms: u64) -> Vec<Event> {
+    fn copies_alone(&mut self, now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Event> {
         let mut all: Vec<usize> = (0..self.sessions.len()).collect();
         all.sort_by_key(|&i| (self.sessions[i].peer_account, self.sessions[i].peer_device, self.sessions[i].rank()));
         let mut ev = Vec::new();
         for i in all {
             if self.sessions[i].copy_due_alone(now_ms) && !self.leave_to_the_node(i) && self.push_copy(i, &mut ev) == Ok(true) {
-                self.sessions[i].copied(false, now_ms);
+                self.sessions[i].copied(false, now_ms, rng);
             }
         }
         ev
@@ -1376,16 +1343,16 @@ impl Device {
         };
         let (sess, bytes, setup_secret) = setup::initiate_full(&self.account, &self.device_id, &self.dik, &st, None, now_ms, rng, &mut Rec(&mut ev))?;
         let (obj_type, obj) = match invite {
-            None => (0x01, bytes.clone()),
+            None => (ETYPE_SETUP, bytes.clone()),
             Some(_) => {
                 let r = ContactRequest { kind: InviteKind::SingleUse, invite_tag: [0u8; 8], work_level: 0, work_nonce: 0, postage_nonce: 0, setup: bytes.clone() };
-                (0x02, r.encode()?)
+                (ETYPE_REQUEST, r.encode()?)
             }
         };
-        let oid = object_id(&obj);
+        let oid = object_id(obj_type, &obj).ok_or(SessionError::TooLarge)?;
         for (i, f) in fragment(obj_type, &obj)?.into_iter().enumerate() {
             ev.push(Event::Emit { envelope: f, to: Some(To { account: to.account, device: to.device_id }) });
-            ev.push(Event::FragmentAck { object_id: oid, index: i as u8, ack: setup::fragment_ack(&setup_secret, i as u8) });
+            ev.push(Event::FragmentAck { object_id: oid, index: i as u8, ack: setup::fragment_ack(&setup_secret, i as u8), slot0: None });
         }
         let id = sess.id;
         self.setups.insert(id, [&[obj_type][..], &obj].concat());
@@ -1550,10 +1517,10 @@ impl Device {
             };
             let dm = dm_for(&acc, body).encode()?;
             let Some(i) = self.sessions.iter().position(|s| s.id == sid) else { continue };
-            self.send_copies(&acc, &dev, &sid, now_ms, ev)?;
+            self.send_copies(&acc, &dev, &sid, now_ms, rng, ev)?;
             let (env, ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(ev))?;
             ev.push(Event::Emit { envelope: env, to: Some(To { account: acc, device: dev }) });
-            ev.push(Event::Ack { tag: None, ack });
+            ev.push(Event::Ack { tag: None, ack, slot0: None });
             self.reindex(sid);
         }
         Ok(())
@@ -1581,12 +1548,12 @@ impl Device {
     }
 
     /// The setup of session `sid` with an own device again, the same bytes.
-    pub fn resend_setup(&mut self, sid: &[u8; 16], now_ms: u64) -> Result<Vec<Event>, SessionError> {
+    pub fn resend_setup(&mut self, sid: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         let mut ev = Vec::new();
         if let Some(i) = self.sessions.iter().position(|s| &s.id == sid)
             && self.push_copy(i, &mut ev)?
         {
-            self.sessions[i].copied(false, now_ms);
+            self.sessions[i].copied(false, now_ms, rng);
         }
         Ok(ev)
     }
@@ -1600,7 +1567,7 @@ impl Device {
     /// The setup with this object id was opened, by a routing ack of one of its fragments: it need
     /// not go again.
     pub fn setup_arrived(&mut self, object: &[u8; 8]) {
-        self.setups.retain(|_, o| o.get(1..).is_none_or(|b| object_id(b) != *object));
+        self.setups.retain(|_, o| o.split_first().is_none_or(|(t, b)| object_id(*t, b) != Some(*object)));
     }
 
     /// Whether this device has opened nothing of own device `device` in the session it sends in.
@@ -1742,7 +1709,7 @@ impl Device {
         ev.push(Event::Msg { conv: to_account, id, content: bytes, direct: true, from_peer: true });
         let (env, ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
         ev.push(Event::Emit { envelope: env, to: Some(To { account: to_account, device: dev }) });
-        ev.push(Event::Ack { tag: None, ack });
+        ev.push(Event::Ack { tag: None, ack, slot0: None });
         self.reindex(*sid);
         Ok(ev)
     }
@@ -1783,23 +1750,23 @@ impl Device {
     /// `from` (M5a §2.5: a setup held from it counts against that account's share of the hold).
     /// `None`: no bound link brought it (another node, a mailbox, the LAN before binding).
     pub fn deliver_from(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, from: Option<[u8; 32]>) -> Vec<Event> {
-        self.deliver_on(tag, env, now_ms, rng, from.map_or(Bringer::Unknown, Bringer::Account))
+        self.deliver_on(tag, env, now_ms, rng, from.map_or(Bringer::Unknown, Bringer::Account), Under::of_type(env))
     }
 
     /// `deliver` of an envelope with who brought it: the account of a bound link, as in
     /// [`Self::deliver_from`], or the link. A pending object takes its share of the pending ones from
-    /// that account or link (M1b §6.4).
-    pub fn deliver_on(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, from: Bringer) -> Vec<Event> {
+    /// that account or link (M1b §6.4). `under`: the tag in slot 0 of its bundle (§6.7).
+    pub fn deliver_on(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, from: Bringer, under: Under) -> Vec<Event> {
         self.via = from;
-        let ev = self.deliver_marked(tag, env, now_ms, rng, true);
+        let ev = self.deliver_marked(tag, env, now_ms, rng, true, under);
         self.via = Bringer::Unknown;
         ev
     }
 
     /// Delivers `env`, and marks it as seen if it was consumed. `hold`: a ratchet envelope that no
     /// session opens is held (§6.5).
-    fn deliver_marked(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, hold: bool) -> Vec<Event> {
-        let ev = self.deliver_inner(tag, env, now_ms, rng, hold);
+    fn deliver_marked(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, hold: bool, under: Under) -> Vec<Event> {
+        let ev = self.deliver_inner(tag, env, now_ms, rng, hold, under);
         let consumed = ev.iter().any(|e| matches!(e, Event::Recv { tag: t, result } if *t == tag && matches!(*result, "ok" | "held")));
         if consumed {
             let h = envelope_hash(env);
@@ -1823,6 +1790,7 @@ impl Device {
     /// per link. `refused` cost a lookup at most.
     pub fn deliver_flow(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Event> {
         let refused = |result| vec![Event::Recv { tag, result }];
+        let under = Under { slot0: None, ..Under::of_type(env) };
         match Envelope::decode(env) {
             Err(_) => refused("Malformed"),
             Ok(Envelope::Fragment(_)) => refused("refused"),
@@ -1834,9 +1802,9 @@ impl Device {
                 if !p.opens(&c) {
                     return refused("undecryptable");
                 }
-                self.deliver_marked(tag, env, now_ms, rng, false)
+                self.deliver_marked(tag, env, now_ms, rng, false, under)
             }
-            Ok(Envelope::Ratchet(_)) => self.deliver_marked(tag, env, now_ms, rng, false),
+            Ok(Envelope::Ratchet(_)) => self.deliver_marked(tag, env, now_ms, rng, false, under),
         }
     }
 
@@ -1848,30 +1816,53 @@ impl Device {
 
     /// Whether an envelope that found no room (`HoldFull`) is worth another try now (M1b §6.3): a
     /// chunk once its pointer is here, a ratchet envelope or a fragment once there is a free place.
-    /// A chunk without its pointer waits just as well with the caller as here.
-    pub fn room_for(&self, env: &[u8]) -> bool {
+    /// A chunk without its pointer waits just as well with the caller as here. `kind`: that of the tag
+    /// it came under.
+    pub fn room_for(&self, env: &[u8], kind: CoverKind) -> bool {
         match Envelope::decode(env) {
             Ok(Envelope::Chunk(c)) => self.pointers.contains_key(&c.content_id),
-            Ok(Envelope::Ratchet(_)) => self.held.len() < HELD_ENVELOPES_MAX as usize,
-            Ok(Envelope::Fragment(f)) => self.fragments.contains_key(&f.object_id) || self.fragments.len() < FRAGMENT_OBJECTS_MAX as usize,
+            Ok(Envelope::Ratchet(_)) => self.room_to_hold(kind == CoverKind::Invite, Bringer::Unknown),
+            Ok(Envelope::Fragment(f)) => self.pending.room_for(&f),
             Err(_) => false,
         }
+    }
+
+    /// M1b §6.5: whether one more ratchet envelope from `from` can be held. What came under an
+    /// invite's tag has places of its own, half of them for one bringer at most: whoever has a
+    /// public link can make some up.
+    fn room_to_hold(&self, invite: bool, from: Bringer) -> bool {
+        let here = |by: Option<Bringer>| self.held.iter().filter(|h| h.invite == invite && by.is_none_or(|b| h.by == b)).count();
+        if !invite {
+            return here(None) < HELD_ENVELOPES_MAX as usize;
+        }
+        here(None) < HELD_ENVELOPES_INVITES as usize && (from == Bringer::Unknown || here(Some(from)) < HELD_ENVELOPES_INVITES as usize / 2)
     }
 
     /// The held chunks without a pointer, those of contents whose pointer is here, and those
     /// pointers (statistics and tests).
     pub fn held_chunks(&self) -> (usize, usize, usize) {
         let with: usize = self.chunks.iter().filter(|(k, _)| self.pointers.contains_key(*k)).map(|(_, h)| h.len()).sum();
-        (self.unannounced(), with, self.pointers.len())
+        (self.unannounced().count(), with, self.pointers.len())
     }
 
-    fn unannounced(&self) -> usize {
-        self.chunks.iter().filter(|(k, _)| !self.pointers.contains_key(*k)).map(|(_, h)| h.len()).sum()
+    /// The held chunks whose pointer isn't here.
+    fn unannounced(&self) -> impl Iterator<Item = &HeldChunk> {
+        self.chunks.iter().filter(|(k, _)| !self.pointers.contains_key(*k)).flat_map(|(_, h)| h.parts.values().flatten())
+    }
+
+    /// M1b §6.6: whether one more chunk without its pointer can be held, as [`Self::room_to_hold`].
+    fn room_for_chunk(&self, invite: bool, from: Bringer) -> bool {
+        let here = |by: Option<Bringer>| self.unannounced().filter(|c| c.invite == invite && by.is_none_or(|b| c.by == b)).count();
+        if !invite {
+            return here(None) < HELD_ENVELOPES_MAX as usize;
+        }
+        here(None) < HELD_CHUNKS_INVITES as usize && (from == Bringer::Unknown || here(Some(from)) < HELD_CHUNKS_INVITES as usize / 2)
     }
 
     /// A chunk of long content (M1b §6.6).
-    fn on_chunk(&mut self, tag: u64, c: ContentChunk, hash: [u8; 16], now_ms: u64, ev: &mut Vec<Event>) {
+    fn on_chunk(&mut self, tag: u64, c: ContentChunk, hash: [u8; 16], now_ms: u64, invite: bool, ev: &mut Vec<Event>) {
         let cid = c.content_id;
+        let by = self.via;
         if let Some(p) = self.pointers.get_mut(&cid) {
             // somebody who saw a chunk go by can send another in its place: only one that opens is
             // kept, and one that doesn't isn't seen
@@ -1882,7 +1873,7 @@ impl Device {
             ev.push(Event::Recv { tag, result: "held" });
             let parts = self.chunks.entry(cid).or_insert_with(|| HeldChunks { arrived_ms: now_ms, parts: BTreeMap::new() }).parts.entry(c.index).or_default();
             if parts.is_empty() {
-                parts.push(HeldChunk { hash, chunk: c });
+                parts.push(HeldChunk { hash, chunk: c, invite, by });
                 p.fresh_ms = now_ms;
                 let account = p.sender_account;
                 self.try_content(cid, now_ms, ev);
@@ -1892,11 +1883,11 @@ impl Device {
         }
         // nobody can say yet which one is the author's
         let here = self.chunks.get(&cid).and_then(|h| h.parts.get(&c.index)).map_or(0, Vec::len);
-        if here >= HELD_CHUNKS_PER_INDEX || self.unannounced() >= HELD_ENVELOPES_MAX as usize {
+        if here >= HELD_CHUNKS_PER_INDEX || !self.room_for_chunk(invite, by) {
             ev.push(Event::Recv { tag, result: "HoldFull" });
             return;
         }
-        self.chunks.entry(cid).or_insert_with(|| HeldChunks { arrived_ms: now_ms, parts: BTreeMap::new() }).parts.entry(c.index).or_default().push(HeldChunk { hash, chunk: c });
+        self.chunks.entry(cid).or_insert_with(|| HeldChunks { arrived_ms: now_ms, parts: BTreeMap::new() }).parts.entry(c.index).or_default().push(HeldChunk { hash, chunk: c, invite, by });
         ev.push(Event::Recv { tag, result: "held" });
     }
 
@@ -1979,11 +1970,16 @@ impl Device {
         self.setup_opened
     }
 
-    fn deliver_inner(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, hold: bool) -> Vec<Event> {
+    fn deliver_inner(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, hold: bool, under: Under) -> Vec<Event> {
         self.setup_opened = false;
         let mut ev = Vec::new();
         let h = envelope_hash(env);
+        let allowed = env.first().is_some_and(|t| under.allows(*t));
         if self.seen_env.contains_key(&h) {
+            // a copy of a fragment that is still here counts for the tag it came under (§6.7)
+            if allowed && let Some(slot0) = under.slot0 {
+                self.pending.count_copy(&h, slot0);
+            }
             ev.push(Event::Recv { tag, result: "dup" });
             return ev;
         }
@@ -1991,14 +1987,21 @@ impl Device {
             ev.push(Event::Recv { tag, result: "Malformed" });
             return ev;
         };
+        // M1b §6.7: so nobody brings a setup under a public link's tag, where it takes a place among
+        // those of contacts
+        if !allowed {
+            ev.push(Event::Recv { tag, result: "Malformed" });
+            return ev;
+        }
+        let invite = under.kind == CoverKind::Invite;
         match e {
-            Envelope::Fragment(f) => self.on_fragment(tag, f, now_ms, rng, &mut ev),
-            Envelope::Chunk(c) => self.on_chunk(tag, c, h, now_ms, &mut ev),
+            Envelope::Fragment(f) => self.on_fragment(tag, &f, env, h, under, now_ms, rng, &mut ev),
+            Envelope::Chunk(c) => self.on_chunk(tag, c, h, now_ms, invite, &mut ev),
             Envelope::Ratchet(_) => {
                 let mut a = [0u8; ENVELOPE_LEN];
                 a.copy_from_slice(env);
                 let mut tmp = Vec::new();
-                match self.on_ratchet(&a, tag, now_ms, rng, &mut tmp) {
+                match self.on_ratchet(&a, tag, under.slot0, now_ms, rng, &mut tmp) {
                     Ok(()) => recv_then_msgs(&mut ev, tmp, Event::Recv { tag, result: "ok" }),
                     Err(SessionError::Undecryptable) | Err(SessionError::SkipLimit) | Err(SessionError::Braid(_)) | Err(SessionError::NonContributory) | Err(SessionError::Malformed) => {
                         ev.push(Event::Recv { tag, result: "undecryptable" })
@@ -2007,9 +2010,9 @@ impl Device {
                     Err(_) if !hold => ev.push(Event::Recv { tag, result: "undecryptable" }),
                     Err(_) => {
                         // no session opened it: hold (§6.5)
-                        let room = self.held.len() < HELD_ENVELOPES_MAX as usize;
+                        let room = self.room_to_hold(invite, self.via);
                         if room {
-                            self.held.push((tag, a, now_ms));
+                            self.held.push(HeldEnvelope { tag, env: Box::new(a), at_ms: now_ms, slot0: under.slot0, invite, by: self.via });
                         }
                         ev.push(Event::Recv { tag, result: if room { "held" } else { "HoldFull" } })
                     }
@@ -2019,62 +2022,34 @@ impl Device {
         ev
     }
 
-    fn on_fragment(&mut self, tag: u64, f: Fragment, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) {
-        let from = self.via;
-        if !self.fragments.contains_key(&f.object_id) && !self.room_for_pending(from, rng) {
+    /// What left the pending objects since the last call isn't seen any more, and may have made room.
+    fn settle_pending(&mut self) {
+        for h in self.pending.take_gone() {
+            self.unsee_hash(h);
+        }
+        self.made_room |= self.pending.take_made_room();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_fragment(&mut self, tag: u64, f: &Fragment, env: &[u8], hash: [u8; 16], under: Under, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) {
+        let Ok(env) = <&[u8; ENVELOPE_LEN]>::try_from(env) else { return };
+        let added = self.pending.add(&Arrived { fragment: f, env, hash, slot0: under.slot0.unwrap_or_default(), from: self.via, now_ms }, rng);
+        self.settle_pending();
+        let done = match added {
+            Added::Complete(d) => d,
+            Added::Held => return ev.push(Event::Recv { tag, result: "held" }),
+            Added::Undecryptable => return ev.push(Event::Recv { tag, result: "undecryptable" }),
             // not kept, so not seen: a copy that comes later has the same bytes
-            ev.push(Event::Recv { tag, result: "HoldFull" });
-            return;
-        }
-        let share_full = self.share_full(from);
-        let accounts_full = self.accounts_pending() >= FRAGMENT_OBJECTS_ACCOUNTS as usize;
-        let new = FragState { obj: f.obj, count: f.count, total_len: f.total_len, parts: BTreeMap::new(), arrived_ms: now_ms, last_tag: tag, first_ms: now_ms, from, by: BTreeMap::new() };
-        let st = self.fragments.entry(f.object_id).or_insert(new);
-        if st.obj != f.obj || st.count != f.count || st.total_len != f.total_len {
-            ev.push(Event::Recv { tag, result: "Malformed" });
-            return;
-        }
-        if let Some(existing) = st.parts.get(&f.index)
-            && existing != &f.data
-        {
-            ev.push(Event::Recv { tag, result: "Malformed" });
-            return;
-        }
-        if st.parts.insert(f.index, f.data).is_none() {
-            st.arrived_ms = now_ms;
-            // whoever has brought more of it than its owner takes it over, account or link: so
-            // nobody gets another device's setup into their own share, where they can push it out,
-            // without bringing most of it
-            if from != Bringer::Unknown {
-                let n = st.by.entry(from).or_default();
-                *n = n.saturating_add(1);
-                let (n, owner) = (*n, st.by.get(&st.from).copied().unwrap_or(0));
-                if from != st.from && n > owner && !share_full && (!from.bound() || st.from.bound() || !accounts_full) {
-                    st.from = from;
-                }
-            }
-        }
-        st.last_tag = tag;
-        if st.parts.len() < usize::from(st.count) {
-            ev.push(Event::Recv { tag, result: "held" });
-            return;
-        }
-        let Some(st) = self.fragments.remove(&f.object_id) else { return };
-        self.made_room = true;
-        let mut obj: Vec<u8> = st.parts.values().flat_map(|p| p.iter().copied()).collect();
-        obj.truncate(usize::from(st.total_len));
-        if object_id(&obj) != f.object_id {
-            // one of its pieces was made up: the others may come again and complete it
-            self.unsee_pending(&f.object_id, st);
-            ev.push(Event::Recv { tag, result: "Malformed" });
-            return;
-        }
-        if st.obj == 0x03 {
-            ev.push(Event::InviteBundle { sealed: obj });
+            Added::NoRoom => return ev.push(Event::Recv { tag, result: "HoldFull" }),
+        };
+        // padding that isn't zero: nobody's fragments but its maker's fit such a list
+        let Some(obj) = done.object else { return ev.push(Event::Recv { tag, result: "Malformed" }) };
+        if done.obj == ETYPE_INVITE_BUNDLE || done.obj == ETYPE_REINTRO {
+            ev.push(if done.obj == ETYPE_REINTRO { Event::ReintroNotice { sealed: obj } } else { Event::InviteBundle { sealed: obj } });
             ev.push(Event::Recv { tag, result: "ok" });
             return;
         }
-        let (setup_bytes, psk) = if st.obj == 0x01 {
+        let (setup_bytes, psk) = if done.obj == ETYPE_SETUP {
             (obj.clone(), None)
         } else {
             match ContactRequest::decode(&obj) {
@@ -2083,7 +2058,7 @@ impl Device {
                     let psk = self.psk.get(&pid).map(|k| SecretBytes::from_array(*k.expose_secret()));
                     if psk.is_none() {
                         // the node's path: hp-identity validates and opens the request (M3 §5.6)
-                        ev.push(Event::ContactRequest { request: obj });
+                        ev.push(Event::ContactRequest { request: obj, acked: done.acked });
                         ev.push(Event::Recv { tag, result: "ok" });
                         return;
                     }
@@ -2096,7 +2071,7 @@ impl Device {
             }
         };
         let mut tmp = Vec::new();
-        let r = self.on_setup(&setup_bytes, psk.as_ref(), st.obj == 0x01, (f.object_id, st.count), tag, now_ms, rng, &mut tmp);
+        let r = self.on_setup(&setup_bytes, psk.as_ref(), done.obj == ETYPE_SETUP, (done.object_id, done.acked), tag, now_ms, rng, &mut tmp);
         recv_then_msgs(ev, tmp, Event::Recv { tag, result: r });
         match r {
             "ok" => self.retry_held(now_ms, rng, ev, tag),
@@ -2104,91 +2079,28 @@ impl Device {
             "held" | "dup" => {}
             // refused, or not held: the same setup sent again must complete (issue #1,
             // 7808478619 point 2); `deliver` does not add this last fragment either
-            _ => self.unsee(st.obj, &obj),
+            _ => {
+                for h in done.envelopes {
+                    self.unsee_hash(h);
+                }
+            }
         }
     }
 
-    /// The pending objects, and how many fragments of each are here (statistics and tests).
+    /// The pending objects in the order of the draw (M1b §6.4), and how many fragments of each are
+    /// held (statistics and tests). An object without its first fragment is here once for each who
+    /// brought some of it.
     pub fn pending_objects(&self) -> Vec<([u8; 8], usize)> {
-        self.fragments.iter().map(|(id, f)| (*id, f.parts.len())).collect()
+        self.pending.list()
     }
 
-    /// Whose share the pending object `id` takes (tests).
-    pub fn pending_owner(&self, id: &[u8; 8]) -> Option<Bringer> {
-        self.fragments.get(id).map(|f| f.from)
-    }
-
-    /// M1b §6.4: whether `from` has as many pending objects as one account or link may.
-    fn share_full(&self, from: Bringer) -> bool {
-        from != Bringer::Unknown && self.fragments.values().filter(|f| f.from == from).count() >= FRAGMENT_OBJECTS_PER_LINK as usize
-    }
-
-    /// The pending objects that accounts own.
-    fn accounts_pending(&self) -> usize {
-        self.fragments.values().filter(|f| f.from.bound()).count()
-    }
-
-    /// M1b §6.4: makes room for one more pending object that `from` brings; `false` if there is none.
-    /// With the share of `from` full, one of its own goes. With the places of all accounts taken, one
-    /// of the account that owns the most, or of `from` if none owns more. With all places taken, one
-    /// that no account owns. Which one is drawn, and one with twice the fragments is half as likely, up to
-    /// 16 of them. Any fixed order can be used: whoever keeps 15 objects that rank above a setup
-    /// under way pushes it out with one bundle at a time.
-    fn room_for_pending(&mut self, from: Bringer, rng: &mut dyn CryptoRng) -> bool {
-        let own = self.share_full(from);
-        let accounts_full = from.bound() && self.accounts_pending() >= FRAGMENT_OBJECTS_ACCOUNTS as usize;
-        if !own && !accounts_full && self.fragments.len() < FRAGMENT_OBJECTS_MAX as usize {
-            return true;
-        }
-        let mut owned: BTreeMap<Bringer, usize> = BTreeMap::new();
-        for f in self.fragments.values().filter(|f| f.from.bound()) {
-            *owned.entry(f.from).or_default() += 1;
-        }
-        let of = |b: &Bringer| owned.get(b).copied().unwrap_or(0);
-        let most = owned.values().copied().max().unwrap_or(0);
-        let may_go = |f: &FragState| match (own, accounts_full) {
-            (true, _) => f.from == from,
-            (_, true) if of(&from) == most => f.from == from,
-            (_, true) => f.from.bound() && of(&f.from) == most,
-            _ => !f.from.bound(),
-        };
-        // 720 720 is a multiple of 1 to 16
-        let weights: Vec<([u8; 8], u64)> = self.fragments.iter().filter(|(_, f)| may_go(f)).map(|(id, f)| (*id, 720_720 / (f.parts.len() as u64).clamp(1, 16))).collect();
-        let sum: u64 = weights.iter().map(|(_, w)| w).sum();
-        if sum == 0 {
-            return false;
-        }
-        let mut b = [0u8; 8];
-        rng.fill_bytes(&mut b);
-        let mut x = u64::from_be_bytes(b) % sum;
-        for (id, w) in weights {
-            if x < w {
-                self.drop_pending(&id);
-                return true;
-            }
-            x -= w;
-        }
-        false
-    }
-
-    /// A pending object goes. Its fragments leave `seen_envelope`: a copy has the same bytes, and
-    /// must be able to complete.
-    fn drop_pending(&mut self, id: &[u8; 8]) {
-        if let Some(f) = self.fragments.remove(id) {
-            self.unsee_pending(id, f);
-        }
-    }
-
-    fn unsee_pending(&mut self, id: &[u8; 8], f: FragState) {
-        for (index, data) in f.parts {
-            if let Ok(e) = Envelope::Fragment(Fragment { obj: f.obj, object_id: *id, index, count: f.count, total_len: f.total_len, data }).encode() {
-                self.unsee_envelope(&e);
-            }
-        }
+    /// Whose shares the pending objects with this id take (tests).
+    pub fn pending_owners(&self, id: &[u8; 8]) -> Vec<Bringer> {
+        self.pending.owners(id)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn on_setup(&mut self, setup: &[u8], psk: Option<&SecretBytes<32>>, may_hold: bool, frags: ([u8; 8], u8), tag: u64, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> &'static str {
+    fn on_setup(&mut self, setup: &[u8], psk: Option<&SecretBytes<32>>, may_hold: bool, frags: ([u8; 8], Acked), tag: u64, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> &'static str {
         let sid = setup::setup_id(setup);
         if self.seen_setup.contains(&sid) || self.sessions.iter().any(|s| s.setup_id == sid) {
             return "dup";
@@ -2217,8 +2129,8 @@ impl Device {
             }
             Ok(Ok(o)) => {
                 ev.extend(rec);
-                for i in 0..frags.1 {
-                    ev.push(Event::FragmentAck { object_id: frags.0, index: i, ack: setup::fragment_ack(&o.setup_secret, i) });
+                for i in (0..FRAGMENTS_MAX as u8).filter(|i| frags.1.has(*i)) {
+                    ev.push(Event::FragmentAck { object_id: frags.0, index: i, ack: setup::fragment_ack(&o.setup_secret, i), slot0: Some(frags.1.slot0) });
                 }
                 self.seen_setup.insert(sid);
                 let mut s = o.session;
@@ -2246,11 +2158,11 @@ impl Device {
     fn retry_held(&mut self, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>, _cause: u64) {
         let held = core::mem::take(&mut self.held);
         let before = held.len();
-        for (tag, env, at) in held {
-            let mut tmp = Vec::new();
-            match self.on_ratchet(&env, tag, now_ms, rng, &mut tmp) {
+        for h in held {
+            let (mut tmp, tag) = (Vec::new(), h.tag);
+            match self.on_ratchet(&h.env, tag, h.slot0, now_ms, rng, &mut tmp) {
                 Ok(()) => recv_then_msgs(ev, tmp, Event::Recv { tag, result: "ok" }),
-                Err(SessionError::UnknownInitiator | SessionError::NoRoom) => self.held.push((tag, env, at)),
+                Err(SessionError::UnknownInitiator | SessionError::NoRoom) => self.held.push(h),
                 Err(_) => {}
             }
         }
@@ -2258,7 +2170,7 @@ impl Device {
     }
 
     /// Finds the session that opens a ratchet envelope and decrypts it.
-    fn on_ratchet(&mut self, env: &[u8; ENVELOPE_LEN], tag: u64, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> Result<(), SessionError> {
+    fn on_ratchet(&mut self, env: &[u8; ENVELOPE_LEN], tag: u64, slot0: Option<[u8; 8]>, now_ms: u64, rng: &mut dyn CryptoRng, ev: &mut Vec<Event>) -> Result<(), SessionError> {
         let Ok(Envelope::Ratchet(r)) = Envelope::decode(env) else { return Err(SessionError::Malformed) };
         // lookup order (§6.3): the hinted session, then every session by last_recv_ms, newest first
         let mut order: Vec<usize> = (0..self.sessions.len()).collect();
@@ -2283,7 +2195,7 @@ impl Device {
                 return Err(SessionError::NoRoom);
             }
             ev.extend(rec);
-            ev.push(Event::Ack { tag: Some(tag), ack });
+            ev.push(Event::Ack { tag: Some(tag), ack, slot0 });
             self.sessions[i] = s;
             self.heard_in(&sid);
             self.one_leaves(&acc, &dev);

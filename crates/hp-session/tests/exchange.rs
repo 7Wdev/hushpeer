@@ -10,6 +10,7 @@
 use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known};
+use hp_wire::consts::ENVELOPE_LEN;
 use hp_wire::session::{ctype, ContentObject};
 use rand_core::Rng;
 
@@ -34,7 +35,7 @@ pub struct Net {
     pub devs: Vec<Device>,
     pub rngs: Vec<Drbg>,
     /// (envelope, destination index, attempt)
-    pub queue: Vec<([u8; 408], usize)>,
+    pub queue: Vec<([u8; ENVELOPE_LEN], usize)>,
     pub net: Drbg,
     pub t: u64,
     pub ok: Vec<u64>,

@@ -87,6 +87,12 @@ pub const TEST_DRBG: Label = Label("hushpeer/v1/test/drbg");
 pub const SESSION_ACK: Label = Label("hushpeer/v1/session/ack");
 /// Routing ack secret of fragment `i` of a setup message, from the setup secret (M2 step-0 answers).
 pub const SESSION_ACK_FRAGMENT: Label = Label("hushpeer/v1/session/ack-fragment");
+/// Hash of a fragment in the list of its object's first one (M1b §6.4).
+pub const SESSION_FRAGMENT: Label = Label("hushpeer/v1/session/fragment");
+/// What goes round as a bundle's ack, from the ack secret and the bundle's slot 0 (M1b §6.7).
+pub const SESSION_ACK_TAG: Label = Label("hushpeer/v1/session/ack-tag");
+/// The keys of an envelope's cover, from the secret behind the bundle's slot 0 (M1b §6.7).
+pub const ENVELOPE_COVER: Label = Label("hushpeer/v1/session/envelope-cover");
 /// Per-link salt of ack offers and summary vectors (M2 spec §3.6).
 pub const ROUTE_LINK_SALT: Label = Label("hushpeer/v1/route/link-salt");
 /// M4 §15.15: a link's binding, `derive_key(label, link_secret)[..16]`, which a contact names
@@ -204,6 +210,9 @@ pub const ALL: &[Label] = &[
     TEST_DRBG,
     SESSION_ACK,
     SESSION_ACK_FRAGMENT,
+    SESSION_FRAGMENT,
+    SESSION_ACK_TAG,
+    ENVELOPE_COVER,
     ROUTE_LINK_SALT,
     ROUTE_LINK_BINDING,
     SIM_RNG,

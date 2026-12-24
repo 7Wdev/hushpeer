@@ -146,8 +146,9 @@ pub fn commit_rows(
         }
     }
     let sess_del: Vec<[u8; 16]> = dev.committed.sessions.keys().filter(|k| !sess_now.contains_key(*k)).copied().collect();
-    let held_now: std::collections::BTreeMap<[u8; 16], (u64, [u8; ENVELOPE_LEN], u64)> = dev.held.iter().map(|(tag, e, at)| (h16(e), (*tag, *e, *at))).collect();
-    let frag_now: std::collections::HashMap<[u8; 8], [u8; 32]> = dev.fragments.iter().map(|(k, f)| (*k, hash(&crate::persist::item::fragment(f)))).collect();
+    let held_now: std::collections::BTreeMap<[u8; 16], crate::device::HeldEnvelope> = dev.held.iter().map(|h| (h16(&h.env[..]), h.clone())).collect();
+    // of a fragment only the tags its bundles came under change
+    let frag_now: std::collections::HashMap<[u8; 16], crate::pending::StoredPart> = dev.pending.stored().map(|p| (p.hash, p)).collect();
     // chunks are immutable: presence only; of a pointer only the time of its last new chunk changes
     let chunk_now: std::collections::BTreeSet<[u8; 16]> = dev.chunks.values().flat_map(|h| h.parts.values().flatten()).map(|c| c.hash).collect();
     let mut ptr_put: Vec<PointerRow> = Vec::new();
@@ -190,7 +191,7 @@ pub fn commit_rows(
     let committed = &dev.committed;
     let quiet_day = dev.quiet_day_ms;
     let numbers = &dev.numbers;
-    let (fragments, chunks, pointers, seen_setup) = (&dev.fragments, &dev.chunks, &dev.pointers, &dev.seen_setup);
+    let (chunks, pointers, seen_setup) = (&dev.chunks, &dev.pointers, &dev.seen_setup);
     store.transaction(|tx, _| {
         tx.execute("INSERT OR REPLACE INTO engine_state (id, blob_sealed, saved_ms) VALUES (1, ?1, ?2)", params![sealed_rest, now_ms as i64])?;
         for (id, setup, pa, pd, st, sealed, lr, quiet) in &sess_put {
@@ -216,34 +217,26 @@ pub fn commit_rows(
         for id in &sess_del {
             tx.execute("DELETE FROM session WHERE session_id = ?1", params![&id[..]])?;
         }
-        for (k, (tag, e, at)) in &held_now {
+        for (k, h) in &held_now {
             if !committed.held.contains(k) {
-                tx.execute("INSERT OR REPLACE INTO held_envelope (hash, envelope, arrived_ms, tag) VALUES (?1, ?2, ?3, ?4)", params![&k[..], &e[..], *at as i64, *tag as i64])?;
+                tx.execute("INSERT OR REPLACE INTO held_envelope (hash, envelope, arrived_ms, tag, slot0, invite) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![&k[..], &h.env[..], h.at_ms as i64, h.tag as i64, h.slot0.as_ref().map(|t| &t[..]), h.invite])?;
             }
         }
         for k in committed.held.iter().filter(|k| !held_now.contains_key(*k)) {
             tx.execute("DELETE FROM held_envelope WHERE hash = ?1", params![&k[..]])?;
         }
-        for (k, h) in &frag_now {
-            if committed.fragments.get(k) != Some(h)
-                && let Some(f) = fragments.get(k)
-            {
-                tx.execute("DELETE FROM fragment WHERE object_id = ?1", params![&k[..]])?;
-                for (i, p) in &f.parts {
-                    tx.execute(
-                        "INSERT INTO fragment (object_id, idx, count, total_len, data, arrived_ms, obj, last_tag, first_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                        params![&k[..], i64::from(*i), i64::from(f.count), i64::from(f.total_len), &p[..], f.arrived_ms as i64, i64::from(f.obj), f.last_tag as i64, f.first_ms as i64],
-                    )?;
-                }
+        for (k, p) in &frag_now {
+            if committed.fragments.get(k) != Some(&p.tags) {
+                tx.execute("INSERT OR REPLACE INTO fragment (hash, envelope, n, arrived_ms, tags) VALUES (?1, ?2, ?3, ?4, ?5)", params![&k[..], &p.env[..], p.n as i64, p.at_ms as i64, p.tags])?;
             }
         }
         for k in committed.fragments.keys().filter(|k| !frag_now.contains_key(*k)) {
-            tx.execute("DELETE FROM fragment WHERE object_id = ?1", params![&k[..]])?;
+            tx.execute("DELETE FROM fragment WHERE hash = ?1", params![&k[..]])?;
         }
         for h in chunks.values() {
             for c in h.parts.values().flatten().filter(|c| !committed.chunks.contains(&c.hash)) {
                 let e = crate::persist::chunk_envelope(&c.chunk);
-                tx.execute("INSERT OR REPLACE INTO held_chunk (hash, content_id, envelope, arrived_ms) VALUES (?1, ?2, ?3, ?4)", params![&c.hash[..], &c.chunk.content_id[..], &e[..], h.arrived_ms as i64])?;
+                tx.execute("INSERT OR REPLACE INTO held_chunk (hash, content_id, envelope, arrived_ms, invite) VALUES (?1, ?2, ?3, ?4, ?5)", params![&c.hash[..], &c.chunk.content_id[..], &e[..], h.arrived_ms as i64, c.invite])?;
             }
         }
         for k in committed.chunks.iter().filter(|k| !chunk_now.contains(*k)) {
@@ -334,7 +327,7 @@ pub fn commit_rows(
     dev.committed.quiet_day_ms = quiet_day;
     dev.committed.numbers = dev.numbers.clone();
     dev.committed.held = held_now.keys().copied().collect();
-    dev.committed.fragments = frag_now;
+    dev.committed.fragments = frag_now.into_iter().map(|(k, p)| (k, p.tags)).collect();
     dev.committed.chunks = chunk_now;
     dev.committed.pointers = dev.pointers.iter().map(|(k, p)| (*k, p.fresh_ms)).collect();
     dev.committed.seen_setup = dev.seen_setup.clone();
@@ -349,7 +342,7 @@ pub fn commit_rows(
 /// checkpoint that the 1 s limit held back, now that at least 1 s has passed. Returns what
 /// `Device::tick` does.
 pub fn tick(store: &mut Store, dev: &mut Device, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<crate::Event>, StoreError> {
-    let evs = dev.tick(now_ms);
+    let evs = dev.tick(now_ms, rng);
     commit(store, dev, &[], now_ms, rng)?;
     Ok(evs)
 }
@@ -421,46 +414,33 @@ fn load_rows(store: &Store, d: &mut Device) -> Result<(), StoreError> {
         }
     }
     {
-        let mut st = store.conn().prepare("SELECT hash, envelope, arrived_ms, tag FROM held_envelope ORDER BY arrived_ms, rowid")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)))?;
+        let mut st = store.conn().prepare("SELECT hash, envelope, arrived_ms, tag, slot0, invite FROM held_envelope ORDER BY arrived_ms, rowid")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<Vec<u8>>>(4)?, r.get::<_, bool>(5)?)))?;
         for row in rows {
-            let (h, e, at, tag) = row?;
-            d.held.push((tag as u64, arr(&e, "held envelope")?, at as u64));
+            let (h, e, at, tag, slot0, invite) = row?;
+            let slot0 = slot0.map(|t| arr(&t, "held envelope tag")).transpose()?;
+            d.held.push(crate::device::HeldEnvelope { tag: tag as u64, env: Box::new(arr(&e, "held envelope")?), at_ms: at as u64, slot0, invite, by: Default::default() });
             d.committed.held.insert(arr(&h, "held hash")?);
         }
     }
     {
-        type FragRow = (Vec<u8>, i64, i64, i64, Vec<u8>, i64, i64, i64, i64);
-        let mut st = store.conn().prepare("SELECT object_id, idx, count, total_len, data, arrived_ms, obj, last_tag, first_ms FROM fragment ORDER BY object_id, idx")?;
-        let rows = st.query_map([], |r| -> Result<FragRow, hp_store::sql::Error> {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
-        })?;
+        let mut st = store.conn().prepare("SELECT hash, envelope, n, arrived_ms, tags FROM fragment")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, Vec<u8>>(4)?)))?;
+        let mut parts = Vec::new();
         for row in rows {
-            let (oid, idx, count, total, data, at, obj, last, first) = row?;
-            let oid: [u8; 8] = arr(&oid, "fragment object_id")?;
-            let f = d.fragments.entry(oid).or_insert_with(|| crate::device::FragState {
-                obj: obj as u8,
-                count: count as u8,
-                total_len: total as u16,
-                parts: Default::default(),
-                arrived_ms: at as u64,
-                last_tag: last as u64,
-                first_ms: first as u64,
-                from: Default::default(),
-                by: Default::default(),
-            });
-            f.parts.insert(idx as u8, Box::new(arr(&data, "fragment data")?));
+            let (h, env, n, at, tags) = row?;
+            let h = arr(&h, "fragment hash")?;
+            d.committed.fragments.insert(h, tags.clone());
+            parts.push(crate::pending::StoredPart { hash: h, env: Box::new(arr(&env, "fragment")?), n: n as u64, at_ms: at as u64, tags });
         }
-        for (k, f) in &d.fragments {
-            d.committed.fragments.insert(*k, hash(&crate::persist::item::fragment(f)));
-        }
+        d.pending = crate::pending::Pending::from_stored(parts).map_err(|_| StoreError::Corrupt("fragment"))?;
     }
     {
-        let mut st = store.conn().prepare("SELECT hash, envelope, arrived_ms FROM held_chunk ORDER BY rowid")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?)))?;
+        let mut st = store.conn().prepare("SELECT hash, envelope, arrived_ms, invite FROM held_chunk ORDER BY rowid")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?)))?;
         for row in rows {
-            let (h, env, at) = row?;
-            d.put_chunk(&arr(&env, "held chunk")?, at as u64).ok_or(StoreError::Corrupt("held chunk"))?;
+            let (h, env, at, invite) = row?;
+            d.put_chunk(&arr(&env, "held chunk")?, at as u64, invite).ok_or(StoreError::Corrupt("held chunk"))?;
             d.committed.chunks.insert(arr(&h, "held chunk hash")?);
         }
     }
@@ -537,7 +517,7 @@ pub fn load(store: &Store, dik: XWingSecretKey, spk_id: u32, spk: XwhSecretKey) 
         load_rows(store, &mut d)?;
         d
     } else {
-        // an M1 database (0x03, everything in the blob): load it; the next commit writes rows
+        // everything in the blob (`Device::save`): load it; the next commit writes rows
         Device::load(rest, dik, spk_id, spk).map_err(|_| StoreError::Corrupt("engine_state"))?
     };
     {
