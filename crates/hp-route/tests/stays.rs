@@ -8,7 +8,7 @@ use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
 use hp_route::filter::{bloom_test, link_salt};
 use hp_route::store::ITEM_SIZE;
 use hp_route::{commit_of, Case, Contribution, CopyBack, Input, LinkId, Output, OwnKept, OwnPlace, PersistChange, RouteEvent, RouteParams, Router, TagSource};
-use hp_wire::route::{split, Reassembly, RouteMsg, RoutePart};
+use hp_wire::route::{split, Hello, Reassembly, RouteMsg, RoutePart};
 use hp_wire::{Bundle, BundleFields, BundleKind, Frame, FrameSize, Payload};
 use rand_core::Rng;
 
@@ -680,6 +680,55 @@ fn symbol(seed: u8, now: u64) -> Bundle {
     b
 }
 
+/// The `Hello`s router 0 sent on `l`.
+fn hellos(t: &Net, l: LinkId) -> Vec<Hello> {
+    let mut re = Reassembly::default();
+    t.seen
+        .iter()
+        .filter(|s| s.1 == l)
+        .filter_map(|(_, _, pt)| match Frame::decode(FrameSize::M, pt) {
+            Ok(Frame::Control(body)) => match re.push(RoutePart::decode(&body).unwrap()) {
+                Ok(Some(RouteMsg::Hello(h))) => Some(h),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// `Hello` is the same for every device whose relay store has room, whatever it holds: a number
+/// that follows the store would tell a neighbour which device it meets again under a new link
+/// identity. Only a full store and a paused device say something else, and both say the same.
+#[test]
+fn hello_does_not_tell_one_device_from_another() {
+    let p = params().with_quotas(50 << 20, 100 * ITEM_SIZE, 100 << 20, 1 << 30);
+    let say = |own: u8, relayed: u8, paused: bool| {
+        let mut t = Net::new(vec![node(p.clone(), 1, T0), node(params(), 2, T0)], T0);
+        let mut rng = TestRng::seeded(3);
+        for (n, author) in [(own, true), (relayed, false)] {
+            for s in 0..n {
+                give(&mut t.r[0], author, stranger(s + if author { 0 } else { 20 }, T0), T0, &mut rng);
+            }
+        }
+        if paused {
+            t.r[0].step(Input::SetContribution(Contribution::Paused), T0, &mut rng);
+        }
+        t.up(9, 0, 1, Way::Alive);
+        t.run(1);
+        let h = hellos(&t, 9);
+        assert_eq!(h.len(), 1);
+        h[0].clone()
+    };
+    let empty = say(0, 0, false);
+    for (own, relayed) in [(1, 0), (0, 1), (15, 0), (0, 15), (7, 60), (0, 99)] {
+        assert_eq!(say(own, relayed, false), empty, "{own} own and {relayed} relayed bundles");
+    }
+    let full = say(0, 100, false);
+    assert_ne!(full, empty);
+    assert_eq!(say(0, 0, true), full);
+    assert_eq!(say(15, 3, true), full);
+}
+
 /// A full store of bundles without copies still has room, and says so: a peer that reads "no free
 /// store" offers it nothing to carry.
 #[test]
@@ -690,16 +739,8 @@ fn a_store_full_of_bundles_without_copies_announces_room() {
         assert!(t.r[0].holds(&id));
         t.up(12, 0, 1, Way::Alive);
         t.run(1);
-        let mut re = Reassembly::default();
-        let free = t.seen.iter().filter(|s| s.1 == 12).find_map(|(_, _, pt)| match Frame::decode(FrameSize::M, pt) {
-            Ok(Frame::Control(body)) => match re.push(RoutePart::decode(&body).unwrap()) {
-                Ok(Some(RouteMsg::Hello(h))) => Some(h.store_free_kib),
-                _ => None,
-            },
-            _ => None,
-        });
-        assert_ne!(free, Some(0), "author {author}");
-        assert!(free.is_some());
+        let hello = hellos(&t, 12).pop().unwrap();
+        assert_ne!(hello.store_free_kib, 0, "author {author}");
     }
 }
 

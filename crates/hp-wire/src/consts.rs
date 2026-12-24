@@ -259,6 +259,15 @@ pub const PROTECTED_MODE_QUIET: Duration = secs(72 * HOUR);
 pub const KEY_ROTATION_BATCH: Duration = secs(HOUR);
 /// Grace period of the previous signed prekey (HLD §5.1; M1a spec §12).
 pub const SPK_GRACE: Duration = secs(7 * DAY);
+/// Accepted requests kept at once that claim to be from one account and aren't proven yet; one more
+/// drops the oldest (M1a spec §6.9; orch, issue #1, 8005696475). Implementation.
+pub const UNPROVEN_PER_ACCOUNT_MAX: u32 = 4;
+/// Contents kept of one unproven session until its claim is proven (M1a spec §6.9), and their
+/// bytes; then in all. What finds no room isn't taken: it comes again. Implementation.
+pub const UNPROVEN_HELD_MAX: u32 = 64;
+pub const UNPROVEN_HELD_BYTES: u32 = 256 * 1024;
+pub const UNPROVEN_HELD_TOTAL: u32 = 256;
+pub const UNPROVEN_HELD_TOTAL_BYTES: u32 = 1024 * 1024;
 /// Requests kept in the *Known* lane per reusable link; never evicted (M1a spec §7.3, Q6).
 pub const REQUEST_KNOWN_MAX: u32 = 1000;
 /// Bytes kept in the *Others* lane per reusable link (HLD §5.3 "about 25 MB"; M1a spec §7.3).
@@ -330,6 +339,11 @@ pub const ACK_TABLE_MAX: u32 = 50_000;
 pub const ACK_OFFER_MAX: u32 = 400;
 /// Ack requests per contact (M2 §4.4).
 pub const ACK_REQUESTS_MAX: u32 = 64;
+/// Commits that a device names on one link beyond those of bundles the peer gave it or got from it:
+/// at once, and refilled in an hour (M2 §4.4). An implementation constant.
+pub const ACK_REQUESTS_LINK: u32 = 64;
+/// The same for all links together that are not bound to a contact device or an own one.
+pub const ACK_REQUESTS_STRANGERS: u32 = 128;
 /// Secrets in one `AckPush` (M2 run-1 answer E1).
 pub const ACK_PUSH_MAX: u32 = 64;
 /// Gossip ack table entries (E1); oldest arrival dropped first.
@@ -343,11 +357,19 @@ pub const REFUSED_MAX: u32 = 60;
 pub const REFUSED_BATCH: Duration = Duration::from_millis(200);
 /// Bundle ids in a summary vector (M2 §3.6).
 pub const SUMMARY_MAX: u32 = 2_000;
+/// On a new link, how long a bundle that was there before the link waits for the peer's first summary
+/// (ALGORITHMS §4.4). An implementation constant, not HLD §17.
+pub const FIRST_SUMMARY_WAIT: Duration = secs(2);
 /// How long a released bundle_id stays listed in the summary vector, seconds (M2 scale answer G1).
 pub const SUMMARY_RELEASED_S: u64 = 6 * 3600;
 /// Bloom filters of ack offers and summary vectors (M2 §3.6).
 pub const BLOOM_BITS_PER_ITEM: u32 = 10;
 pub const BLOOM_HASHES: u32 = 7;
+/// The share of its bits that such a filter has set on average at most, per mille: 1 − e^−0.7.
+pub const BLOOM_FILL_PERMILLE: u32 = 504;
+/// Standard deviations above that average at which an ack offer counts as empty (M2 §4.4). An honest
+/// one never comes there (fewer than one in a hundred million).
+pub const BLOOM_FILL_SIGMAS: u32 = 6;
 /// A neighbour's heard sketch is cached this long (ALGORITHMS §2).
 pub const SKETCH_CACHE: Duration = secs(5 * MIN);
 /// Contact steps 5-7 re-evaluated on a standing link (ALGORITHMS §3).

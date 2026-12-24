@@ -2356,25 +2356,32 @@ fn lead_1_a_manifest_that_comes_in_a_contact_added_drops_the_devices_it_revokes(
     assert_eq!(sessions_with(&p.n_store, &did, &second), 0, "the session with the revoked device goes");
 }
 
-/// N accepted a request that claims to be D (M1a §6.9): the contact is provisional until D's
-/// manifest shows that the claimed device is D's. It isn't: the DIK is another one. Then E adds the
-/// real D, and N gets the `ContactAdded`. The claimed device's session must go as it does when the
-/// manifest itself fails the claim, or N writes to the impostor as D.
+/// N accepted a request that claims to be D, with D's device id and another DIK (M1a §6.9). Then E
+/// adds the real D, and N gets the `ContactAdded`. The request's session never stood under D's
+/// account, and the op neither puts it there nor ends it (orch, 8005889815, point 7): it ends with
+/// its own manifest or its time. A real request of D's is proven by the manifest in the op.
 #[test]
-fn lead_2_a_contact_added_checks_the_claim_of_a_provisional_contact() {
+fn lead_2_a_contact_added_leaves_a_request_in_that_contacts_name_apart() {
     let mut p = linked("ld-2", 2110);
     let d = Node::new("ld-2-d", 2115);
     let (did, dev) = (d.account.account_id, d.account.device.device_id);
-    p.n_store
-        .conn()
-        .execute(
-            "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, added_ms) VALUES (?1, 'Dee', 'dee', 0, 1, ?2, ?3, zeroblob(32), 5)",
-            params![&did[..], (T0 + 7 * DAY) as i64, &dev[..]],
-        )
-        .unwrap();
-    put_session(&p.n_store, &did, &dev);
+    let dik = hp_crypto::hash(d.account.device_entry(1).dik_pub.as_slice());
+    for (own_id, dik) in [([0xF1u8; 32], [0u8; 16]), ([0xF2; 32], dik[..16].try_into().unwrap())] {
+        p.n_store
+            .conn()
+            .execute(
+                "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, added_ms, claimed_account_id) VALUES (?1, 'Dee', 'dee', 0, 1, ?2, ?3, ?4, 5, ?5)",
+                params![&own_id[..], (T0 + 7 * DAY) as i64, &dev[..], &dik[..], &did[..]],
+            )
+            .unwrap();
+        put_session(&p.n_store, &own_id, &dev);
+    }
     full_contact(&mut p.e.store, &d, T0 + 10, 1);
     drain(&mut p, T0 + 20);
     assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), Some(false), "control: D is a contact on N");
-    assert_eq!(sessions_with(&p.n_store, &did, &dev), 0, "the impostor's session goes");
+    assert_eq!(sessions_with(&p.n_store, &did, &dev), 0, "no request's session is D's by the op alone");
+    // the node settles the claims after the op
+    let s = account::settle_claims(&mut p.n_store, Some(&did), T0 + 21).unwrap();
+    assert_eq!(s.proven.iter().map(|x| x.from).collect::<Vec<_>>(), [[0xF2; 32]]);
+    assert_eq!((sessions_with(&p.n_store, &did, &dev), sessions_with(&p.n_store, &[0xF1; 32], &dev)), (1, 1));
 }

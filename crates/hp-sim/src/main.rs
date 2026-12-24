@@ -232,6 +232,10 @@ fn main() {
     // with their holder after L and F (`--no-stays`), and that a copy comes back when the link ends
     // too early, after L only (`--copy-back never|l|both`)
     let paced = !args.iter().any(|a| a == "--no-pull-paced");
+    // and that a new link waits for the peer's first summary (`--no-first-summary`)
+    let first_summary = !args.iter().any(|a| a == "--no-first-summary");
+    // and that a stranger's summary counts for own bundles too, with filled filters (`--no-alike`)
+    let alike = !args.iter().any(|a| a == "--no-alike");
     let stays = !args.iter().any(|a| a == "--no-stays");
     let copy_back = copy_back(&args);
     let d_devonly = args.iter().any(|a| a == "--focus-dev-only");
@@ -265,6 +269,8 @@ fn main() {
                     c.deferred_delete = deferred;
                     c.dd_restore_on_down = dd_down;
                     c.pull_paced = paced;
+                    c.first_summary = first_summary;
+                    c.alike = alike;
                     c.stays = stays;
                     c.copy_back = copy_back;
                     c.diag_focus_dev_only = d_devonly;

@@ -489,6 +489,7 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], news: &mu
             tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account[..]])?;
             drop_contact_state(tx, account)?;
             crate::account::end_join(tx, account)?;
+            crate::account::drop_claims(tx, account)?;
             Ok(Some(Effect::Blocked(*account)))
         }
         None if was && !st.blocks.is_empty() => {
@@ -519,8 +520,8 @@ fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> R
     Ok(())
 }
 
-/// A `ContactAdded` here (§4.2): the contact's manifest through the steps of any manifest, with the
-/// check of a contact still provisional here ([`account::take_added_manifest_in`]); its row (a new
+/// A `ContactAdded` here (§4.2): the contact's manifest through the steps of any manifest
+/// ([`account::take_added_manifest_in`]); its row (a new
 /// contact takes the row's nickname and verified flag; one held keeps its own, which kind 3
 /// decides), and its sets as a link brings them, with no sending device. `origin_invite_tag`
 /// names the invite as this device stores it, if it does.
@@ -541,7 +542,7 @@ fn put_contact(tx: &Transaction<'_>, sealing: &mut Sealing<'_>, c: &hp_wire::syn
         "INSERT INTO contact (account_id, display_name, name_skeleton, nickname, nickname_skeleton, verified, provisional, origin_invite, added_ms, reintro_secret_sealed) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9) \
          ON CONFLICT (account_id) DO UPDATE SET display_name = excluded.display_name, name_skeleton = excluded.name_skeleton, provisional = 0, \
-         provisional_until_ms = NULL, claimed_device_id = NULL, claimed_dik_hash = NULL, origin_invite = coalesce(excluded.origin_invite, contact.origin_invite), \
+         provisional_until_ms = NULL, origin_invite = coalesce(excluded.origin_invite, contact.origin_invite), \
          reintro_secret_sealed = coalesce(excluded.reintro_secret_sealed, contact.reintro_secret_sealed)",
         params![&acc[..], name, skeleton(&name), nick, nick.as_deref().map(skeleton), i64::from(c.row.verified), origin, c.row.added_ms as i64, reintro],
     )?;
@@ -693,10 +694,7 @@ fn apply_body(tx: &Transaction<'_>, own: &OwnDevices, body: &SyncBody, by_peer: 
             if block_state(tx, &c.row.account_id)?.blocked() {
                 return Ok(None);
             }
-            let n = put_contact(tx, sealing, c, now_ms)?;
-            // a dropped impostor may have been given a mailbox here (§5.6)
-            news.duties_changed |= n.impostor;
-            *contact = Some(n);
+            *contact = Some(put_contact(tx, sealing, c, now_ms)?);
             Some(Effect::ContactAdded(c.row.account_id))
         }
         SyncBody::ContactPrekey { account_id, record } => {
@@ -1946,14 +1944,10 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
         ans.mailbox = a.mailbox;
         ans.confirm = a.aks != AksHeard::Nothing;
         ans.caught_up = matches!(a.aks, AksHeard::Same { caught_up: true });
-        let impostor = a.contact.as_ref().is_some_and(|c| c.impostor);
-        let sessions_gone = impostor || a.contact.as_ref().is_some_and(|c| !c.removed.is_empty());
+        let sessions_gone = a.contact.as_ref().is_some_and(|c| !c.removed.is_empty());
         ans.contact = a.contact;
         if let Some(Effect::Blocked(acc) | Effect::ContactRemoved(acc)) = a.effect {
             mailbox_store::drop_owner_bucket(store, &acc);
-        }
-        if let Some(c) = ans.contact.as_ref().filter(|c| c.impostor) {
-            mailbox_store::drop_owner_bucket(store, &c.account);
         }
         // a superseded or lost own set, a released mailbox key moved: sealed keys were deleted
         if sessions_gone || ans.caught_up || matches!(a.effect, Some(Effect::Blocked(_) | Effect::ContactRemoved(_) | Effect::AksChanged | Effect::MailboxesChanged)) {

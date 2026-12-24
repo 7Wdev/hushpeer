@@ -211,7 +211,7 @@ const REST_VER: u8 = 0x04;
 #[cfg(feature = "store")]
 pub(crate) mod item {
     use super::*;
-    use crate::device::HeldSetup;
+    use crate::device::{HeldContent, HeldSetup};
 
     pub fn fragment(f: &FragState) -> Vec<u8> {
         let mut v = vec![f.obj, f.count];
@@ -279,6 +279,35 @@ pub(crate) mod item {
         }
         r.finish()?;
         Ok(p)
+    }
+
+    /// The format of a `held_content` row (M1a §6.9).
+    const HELD_CONTENT_VER: u8 = 0x01;
+
+    /// A content kept of an unproven session (sealed in its row, whose key names the session and
+    /// the place): `u8(1) ‖ sender_device ‖ u8(flags) ‖ content`; flags: bit 0 `direct`, bit 1
+    /// `from_peer`.
+    pub fn held_content(h: &HeldContent) -> zeroize::Zeroizing<Vec<u8>> {
+        let mut v = zeroize::Zeroizing::new(Vec::with_capacity(18 + h.content.len()));
+        v.push(HELD_CONTENT_VER);
+        v.extend_from_slice(&h.sender_device);
+        v.push(u8::from(h.direct) | u8::from(h.from_peer) << 1);
+        v.extend_from_slice(&h.content);
+        v
+    }
+
+    pub fn held_content_from(session: [u8; 16], n: u64, arrived_ms: u64, bytes: &[u8]) -> Result<HeldContent, SessionError> {
+        let mut r = Reader::new(bytes);
+        if r.u8()? != HELD_CONTENT_VER {
+            return Err(SessionError::Malformed);
+        }
+        let sender_device = *r.array::<16>()?;
+        let flags = r.u8()?;
+        if flags > 3 {
+            return Err(SessionError::Malformed);
+        }
+        let content = zeroize::Zeroizing::new(bytes.get(18..).unwrap_or_default().to_vec());
+        Ok(HeldContent { session, n, sender_device, direct: flags & 1 != 0, from_peer: flags & 2 != 0, arrived_ms, content })
     }
 
     /// The format of a `held_setup` row (M5a §2.5, §7.7).
@@ -393,8 +422,8 @@ impl Device {
 
 #[cfg(all(test, feature = "store"))]
 mod tests {
-    use super::item::{held_setup, held_setup_from, pointer, pointer_from};
-    use crate::device::{HeldSetup, PendingPointer};
+    use super::item::{held_content, held_content_from, held_setup, held_setup_from, pointer, pointer_from};
+    use crate::device::{HeldContent, HeldSetup, PendingPointer};
     use hp_crypto::SecretBytes;
 
     fn p(from_peer: bool) -> PendingPointer {
@@ -421,6 +450,24 @@ mod tests {
         assert!(pointer_from(&bad).is_err());
         bad.push(1);
         assert!(pointer_from(&bad).is_err(), "trailing bytes");
+    }
+
+    /// M1a §6.9: a kept content's row reads back as written; an unknown format, unknown flags and a
+    /// short row are refused.
+    #[test]
+    fn a_held_content_row_round_trips() {
+        for (direct, from_peer) in [(false, false), (true, false), (false, true), (true, true)] {
+            let h = HeldContent { session: [1; 16], n: 7, sender_device: [2; 16], direct, from_peer, arrived_ms: 9, content: zeroize::Zeroizing::new(vec![5; 40]) };
+            let enc = held_content(&h);
+            let b = held_content_from([1; 16], 7, 9, &enc).unwrap();
+            assert_eq!((b.sender_device, b.direct, b.from_peer, &b.content[..]), ([2; 16], direct, from_peer, &[5u8; 40][..]));
+            for (at, v) in [(0, 2), (17, 4)] {
+                let mut bad = enc.to_vec();
+                bad[at] = v;
+                assert!(held_content_from([1; 16], 7, 9, &bad).is_err());
+            }
+            assert!(held_content_from([1; 16], 7, 9, &enc[..17]).is_err());
+        }
     }
 
     /// M5a §2.5: a held setup's row reads back as written, its id the setup's own; an unknown

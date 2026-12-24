@@ -824,7 +824,7 @@ A **stranger** that carries a bundle sees 5 tags it cannot tell apart (HLD §8.4
 
 - Per owner: 100 MB, and postage at the normal minimum for anything not from an authenticated contact session. Filling one owner's 100 MB with 22-bit postage costs about 200 000 bundles of minting (about 17 h of a phone's CPU).
 - Per device: the total cap; new owners are refused past it (`full`), existing owners keep their quota.
-- A blocked account's `MailboxAsk` is ignored, and blocking or removing an owner ends its duty and deletes its bucket (M1a §8.5 is extended).
+- A blocked account's `MailboxAsk` is ignored, and blocking or removing an owner ends its duty and deletes its bucket (M1a §8.5 is extended). The duty's row and the bucket are in two files: a bucket that a stop between the two left behind goes at the next start, before the router gets the stored bundles (`mailbox_store::drop_ownerless_buckets`).
   - The duty ends in the block's own transaction, and the bucket goes after it, from `relay.db`. An error there changes nothing about the block: it is stored, so it is carried out and the app hears of it. The router's own changes take the bundles out too.
 - Per-neighbour token buckets (ALGORITHMS §6) apply to mailbox traffic as to any other.
 
@@ -1301,6 +1301,10 @@ None of the HLD §17 constants changes. New ones: the owner decided those marked
 ```sql
 ALTER TABLE device_self ADD COLUMN label TEXT;
 ALTER TABLE contact ADD COLUMN reintro_secret_sealed BLOB;   -- §6.3; NULL for contacts made before migration 8
+ALTER TABLE contact ADD COLUMN claimed_account_id BLOB CHECK (claimed_account_id IS NULL OR length(claimed_account_id) = 32);   -- M1a §6.9 (in place, 2026-12-24): the account an unproven contact claims to be
+CREATE TABLE held_content (          -- M1a §6.9 (in place): what an unproven session brought, until its claim is proven
+  session_id BLOB NOT NULL REFERENCES session(session_id) ON DELETE CASCADE, n INTEGER NOT NULL,   -- n: the order of arrival
+  content_sealed BLOB NOT NULL, arrived_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (session_id, n));
 CREATE TABLE own_device (            -- labels and last sight of own devices (synced)
   device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),
   label TEXT, last_seen_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);

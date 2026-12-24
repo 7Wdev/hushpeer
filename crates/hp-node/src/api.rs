@@ -296,13 +296,37 @@ pub enum ErrorKind {
     Busy,
 }
 
+/// What this device knows of the account that a contact request claims to be from (M1a §6.9). No
+/// request proves it; the requester's manifest does, after the request was accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestClaim {
+    /// No contact here.
+    New,
+    /// A contact's account: theirs with a new device, or somebody else in their name.
+    Contact,
+    /// A known account's, and false by the manifest held here.
+    Contradicted,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
     Started { api_version: u32, node_version: &'static str, has_account: bool },
     AccountReady { display_name: String },
     InviteCreated { id: i64, link: String },
-    ContactRequest { id: RequestId, display_name: String },
+    /// `claim`: what is known here of the account the request claims to be from. Before the user
+    /// accepts one that is not `New`, the app says that it is not proven, or false.
+    ContactRequest { id: RequestId, display_name: String, claim: RequestClaim },
+    /// M1a §6.9: a request on a single-use invite was accepted, as always, and claims to be from the
+    /// account of `conv`, which is a contact here (or was). Nothing of it shows there unless its
+    /// manifest proves the claim.
+    UnprovenContact { conv: ConvId, claim: RequestClaim },
+    /// M1a §6.9: an accepted request's claim to be from the account of `conv` is settled. `proven`:
+    /// that account's manifest lists its device, and what it wrote meanwhile shows there now. Not
+    /// proven: the manifest it sent doesn't fit, or none came in 7 days; all of it is gone, and
+    /// the contact, if there is one, is as it was.
+    ClaimSettled { conv: ConvId, proven: bool },
     ContactAdded { conv: ConvId, display_name: String },
     /// M4 §15.21: an invite was opened; `conv` is the inviter's conversation. Messages sent to it
     /// before the contact exists are first messages: queued until the request goes, then sent in
