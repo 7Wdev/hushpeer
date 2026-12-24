@@ -601,7 +601,7 @@ The mobile renderer passes the surface configuration required by the locked vers
   - **An object ends 144 h after its first fragment** (`FRAGMENT_OBJECT_LIFE`; `fragment.first_ms`, in place in main migration 8).
   - **A held ratchet envelope that ends leaves `seen_envelope`,** so its bundle can come again.
   - The device's saved blob is version `0x06`; `0x03` is still read.
-  - Scripts: `docs/spec/m1-scripts/s6`, `pending_draw` changed, three new. **Their sums are to be made by the reference on its own before they're compared.**
+  - Scripts: `docs/spec/m1-scripts/s6`, `pending_draw` changed, three new. Both implementations made their sums on their own, and they are equal (orch, 8022243490; ours, 8022362376).
   - **Left:** who really brings most of a setup before others do still decides over it (§6.4, "What it doesn't stop").
 - **A made-up chunk no longer costs a message (Cloud helper, 6e seam, branch `claude/m1b-fragment-shares`; found by the Stand-in, issue #1, 8006041028; orch 8006059138):** somebody who saw one chunk of long content go by, a revoking manifest's too, sent another in its place, and the content never opened, by whichever path its own chunks came. For one bundle, on `main` since M1.
   - Now a chunk counts only once it opens. Before the pointer is here, four different ones are held for an index; made-up ones only delay the content until then. Text: M1b §6.6.
