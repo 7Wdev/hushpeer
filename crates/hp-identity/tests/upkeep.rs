@@ -216,3 +216,16 @@ fn the_tags_of_a_replaced_set_stay_for_31_days_each() {
     }
     assert!(covers::old_tags(&a.store).unwrap().is_empty());
 }
+
+/// A stop right after the change, and the device is off until long after the old set's listening: the
+/// upkeep that deletes the set writes its rows first.
+#[test]
+fn the_rows_of_an_old_set_are_written_before_it_goes() {
+    let mut a = Node::new("up-covers-off", 410);
+    account::block(&mut a.store, &[9; 32], 1, T0).unwrap();
+    assert!(account::rotation_tick(&mut a.store, &a.account, T0, &mut a.rng).unwrap().is_some());
+    assert!(hp_identity::covers::old_tags(&a.store).unwrap().is_empty(), "control: a stop came before the rows");
+    account::rotation_tick(&mut a.store, &a.account, T0 + 10 * DAY, &mut a.rng).unwrap();
+    let days: std::collections::BTreeSet<u64> = hp_identity::covers::old_tags(&a.store).unwrap().iter().map(|r| r.epoch).collect();
+    assert_eq!((days.first(), days.last()), (Some(&(T0 / DAY - 21)), Some(&(T0 / DAY + 4))));
+}

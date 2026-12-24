@@ -54,6 +54,10 @@ pub fn keep_old(store: &mut Store, account: &Account, now_ms: u64, rng: &mut dyn
             }
         }
     }
+    let over: bool = store.conn().query_row("SELECT EXISTS (SELECT 1 FROM own_old_tag WHERE epoch < ?1)", [today.saturating_sub(HOLD) as i64], |r| r.get(0))?;
+    if new.is_empty() && !over {
+        return Ok(false);
+    }
     let n = store.transaction(|tx, _| {
         for (t, kind, epoch, sealed) in &new {
             tx.execute("INSERT OR IGNORE INTO own_old_tag (tag, kind, epoch, keys_sealed) VALUES (?1, ?2, ?3, ?4)", params![&t[..], kind, *epoch as i64, sealed])?;

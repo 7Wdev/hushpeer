@@ -1048,6 +1048,55 @@ fn a_second_single_use_join_completes() {
     drop((r, a, b, c));
 }
 
+/// M1b §6.7: a first contact with two devices on either side. A setup goes under no invite's tag and no
+/// answer's, since one device alone listens on those: it waits for the contact's address key set. In
+/// the end every device has a session with each of the other account's, and no row waits for a tag.
+#[test]
+fn a_first_contact_with_two_devices_on_either_side_leaves_nobody_out() {
+    let _h = heavy();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let mut r = App::start("two2-r", &world, &store, world.add_host(Ipv4Addr::new(203, 0, 113, 98), None), true, 330, None);
+    r.account("R");
+    // an account with two devices behind one home NAT, no contacts yet
+    let two = |name: &str, seed: u64, ip: u8| {
+        let (h1, h2) = home(&world, Ipv4Addr::new(192, 0, 2, ip));
+        let mut e = App::start(&format!("two2-{name}1"), &world, &store, h1, false, seed, None);
+        e.account(name);
+        let s = e.stop();
+        let n_dir = link_offline(&s, &format!("two2-{name}2"), seed + 5, &[]);
+        let e = App::reopen(s);
+        let mut n = App::open(&format!("two2-{name}2"), &world, &store, h2, false, seed + 5, n_dir, None);
+        n.wait(30, "the second device started", |e| matches!(e, Event::Started { has_account: true, .. }).then_some(()));
+        (e, n)
+    };
+    let (mut a1, mut a2) = two("A", 331, 71);
+    let (mut b1, mut b2) = two("B", 341, 72);
+    let t = Instant::now();
+    let (_, at_b) = befriend(&mut a1, "A", &mut b1, "B");
+    eprintln!("[two2] contact after {:.1} s", secs(t.elapsed()));
+    b1.tx.send(Command::SendText { conv: at_b, text: "to both".into(), reply_to: None, preview: None });
+    assert!(got(&mut a1, 120, "to both") && got(&mut a2, 120, "to both"), "both devices of A get it");
+    let (aa, ba) = (a1.account_id(), b1.account_id());
+    let (ad, bd) = ([a1.device_id(), a2.device_id()], [b1.device_id(), b2.device_id()]);
+    let mut m = Misses::default();
+    for (who, app, peer, devs) in [("A1", &mut a1, ba, bd), ("A2", &mut a2, ba, bd), ("B1", &mut b1, aa, ad), ("B2", &mut b2, aa, ad)] {
+        let all = app.until_store(180, |s| devs.iter().all(|d| live_sessions(s, &peer, d) > 0).then_some(()));
+        m.check(all.is_some(), format!("{who} has a session with both devices of the other account"));
+        // setups that waited for the set went once it was here
+        let none = app.until_store(60, |s| {
+            let n: i64 = s.conn().query_row("SELECT count(*) FROM outbox WHERE to_account = ?1 AND bundle IS NULL", [&peer[..]], |r| r.get(0)).unwrap();
+            (n == 0).then_some(())
+        });
+        m.check(none.is_some(), format!("{who} has no row left waiting"));
+    }
+    eprintln!("[two2] all sessions after {:.1} s", secs(t.elapsed()));
+    drop((r, a1, a2, b1, b2));
+    m.assert_none("two2");
+}
+
 /// The outbox rows of `s` to account `acc` whose bundle is built: `out_id`, and whether it
 /// carries postage (a bundle sent without has the nonce 0).
 fn built_to(s: &Store, acc: &[u8; 32]) -> Vec<(i64, bool)> {

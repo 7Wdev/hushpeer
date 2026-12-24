@@ -4858,6 +4858,10 @@ impl Live {
                     self.next_tag += 1;
                     self.tag_bundle.insert(tag, bundle_id);
                     if let Ok(Envelope::Fragment(f)) = Envelope::decode(&envelope[..]) {
+                        // (an ack that is lost by this is one that the sender does without)
+                        if self.frag_bundle.len() > 16_384 {
+                            self.frag_bundle.clear();
+                        }
                         self.frag_bundle.insert((f.object_id, f.index(), tags[0]), bundle_id);
                     }
                     // M5a §2.5 (orch, 7808670964): a setup held from this bundle counts against the
@@ -8659,7 +8663,7 @@ mod own_delivery_tests {
             assert_eq!((text[0].kind, text[0].message_id), (0, if acc == B { mid } else { None }));
         }
         assert_eq!(rows.iter().map(|r| r.ack_secret).collect::<std::collections::BTreeSet<_>>().len(), rows.len(), "every row its own");
-        let (again, mid) = say(&mut a1, k + 1, T0 + 600_000);
+        let (again, mid) = say(&mut a1, k + 1, T0 + 750_000);
         assert!(again.iter().filter(|r| is_setup(r)).count() > 1);
         assert!(again.iter().all(|r| r.message_id.is_none() || (!is_setup(r) && r.message_id == mid)));
     }
@@ -15673,7 +15677,8 @@ mod no_session_tests {
         w.end();
     }
 
-    const SETUP_RESEND_MS: u64 = hp_wire::consts::SETUP_RESEND.as_millis() as u64;
+    /// By then the first copy is due, whatever was drawn: up to a quarter more (M1b §6.7).
+    const SETUP_RESEND_MS: u64 = hp_wire::consts::SETUP_RESEND.as_millis() as u64 * 5 / 4;
     const DAY_MS: u64 = 86_400_000;
 
     impl W {

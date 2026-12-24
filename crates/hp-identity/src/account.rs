@@ -3028,6 +3028,9 @@ pub fn rotation_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mu
         store.conn().query_row("SELECT last_rotation_ms, pending_since_ms FROM rotation_state WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let mut st = RotationState { last_rotation_ms: last.map(|v| v as u64), pending_since_ms: pending.map(|v| v as u64) };
     let epoch = aks::tag_epoch(now_ms);
+    // M1b §6.7: the rows for an old set's tags are written before the set goes, also when a stop came
+    // right after its replacement and the device was off for longer than its listening
+    crate::covers::keep_old(store, account, now_ms, rng)?;
     let old = delete_old_own_sets(store, &account.account_id, epoch)?;
     if old > 0 {
         store.note_key_deletion();
