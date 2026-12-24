@@ -58,6 +58,7 @@ CREATE TABLE own_aks_lag (           -- own devices that have not shown yet that
   tag_key_sealed BLOB NOT NULL,      -- the tag key of the set it last confirmed: only AksUpdate (and the manifest a newer set needs) goes under it
   manifest_version INTEGER NOT NULL, -- the own manifest that set names
   sent_ms INTEGER,                   -- when the newest AksUpdate last went to it
+  on_link INTEGER NOT NULL DEFAULT 0 CHECK (on_link IN (0, 1)),  -- in place: 1: it went on a live link alone, so no row of it is in the outbox
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE own_rebuild (           -- own devices known to hold the own set that stands, with rows built under an older one
   device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16),   -- (§4.3; orch, 7973979922): sent again, then the mark goes
