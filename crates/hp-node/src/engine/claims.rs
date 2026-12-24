@@ -297,7 +297,7 @@ fn who_asks_in_a_contacts_name_neither_writes_nor_reads_as_the_contact() {
         }
         let typing = ContentObject { ctype: ctype::TYPING, sent_ms: w.now, parents: vec![], payload: vec![1] };
         // (a device waits for the first answer before it does; nothing makes an impostor wait)
-        m.dev.sessions[0].status = hp_session::Status::Established;
+        m.dev.sessions[0].status = hp_session::session::Status::Established;
         let evs = m.dev.send_ephemeral(&m.e, &typing, w.now, &mut w.rng).unwrap();
         assert!(!evs.is_empty(), "control: its typing goes out");
         w.deliver(&evs);
