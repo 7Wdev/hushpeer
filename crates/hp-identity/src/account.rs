@@ -63,7 +63,7 @@ pub struct Account {
 }
 
 /// Events the identity layer raises (surfaced by `hp-api` in M3).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IdentityEvent {
     ManifestConflict { account_id: [u8; 32] },
     RequestIdentityMismatch { claimed: [u8; 32] },
@@ -1729,10 +1729,10 @@ pub fn confirm_claim(store: &mut Store, contact: &[u8; 32], manifest_bytes: &[u8
     Ok(Err(IdentityEvent::RequestIdentityMismatch { claimed: c.account }))
 }
 
-/// [`confirm_claim`] for the oldest claim to be `claimed`.
-pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes: &[u8], now_ms: u64) -> Result<core::result::Result<(), IdentityEvent>> {
+/// [`confirm_claim`] for the oldest claim to be `claimed`. `Ok(Ok(event))`: [`Settled::event`].
+pub fn confirm_provisional(store: &mut Store, claimed: &[u8; 32], manifest_bytes: &[u8], now_ms: u64) -> Result<core::result::Result<Option<IdentityEvent>, IdentityEvent>> {
     let Some(c) = claims_of(store.conn(), claimed)?.into_iter().next() else { return Err(IdentityError::Corrupt("no provisional contact")) };
-    Ok(confirm_claim(store, &c.contact, manifest_bytes, now_ms)?.map(|_| ()))
+    Ok(confirm_claim(store, &c.contact, manifest_bytes, now_ms)?.map(|s| s.event))
 }
 
 /// Deletes an unproven contact with all it had here (M1a §6.9). The caller deletes its mailbox

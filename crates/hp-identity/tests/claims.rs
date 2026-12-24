@@ -197,7 +197,7 @@ fn a_contact_with_a_new_device_is_proven_by_its_manifest() {
         inv.store.conn().execute("INSERT INTO contact_route (account_id, tag, until_ms) VALUES (?1, x'0101010101010101', ?2)", params![&own[..], (T0 + DAY) as i64]).unwrap();
         inv.store.conn().execute("INSERT INTO outbox (envelope, to_account, to_device, created_ms, kind, expiry_ms) VALUES (zeroblob(408), ?1, ?2, 0, 0, 0)", params![&own[..], &nid[..]]).unwrap();
         // the manifest here says nothing of the new device, so the claim stays open
-        assert_eq!(account::settle_claims(&mut inv.store, None).unwrap(), Default::default());
+        assert_eq!(account::settle_claims(&mut inv.store, None, T0 + 5).unwrap(), Default::default());
         let entry = Account { account_id: bid, aik_pub: keys.aik_pub.clone(), device, display_name: String::new() }.device_entry(2);
         let old = account::load_manifest(&bob.store, &bid).unwrap().unwrap().0;
         let m = build_manifest(&keys.aik, vec![bob.account.device_entry(1), entry], vec![], old.version, 2, &mut bob.rng).unwrap();
