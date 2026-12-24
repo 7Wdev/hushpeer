@@ -204,6 +204,7 @@ pub(crate) struct HeldContent {
     pub(crate) sender_device: [u8; 16],
     pub(crate) direct: bool,
     pub(crate) from_peer: bool,
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
     pub(crate) arrived_ms: u64,
     pub(crate) content: zeroize::Zeroizing<Vec<u8>>,
 }
