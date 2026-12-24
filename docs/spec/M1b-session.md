@@ -1194,7 +1194,7 @@ script <name> seed <u64>
 
 `docs/spec/m1-scripts/cover-inputs.kat` holds the inputs alone, 57 cases, written by the reference from this text: the five kinds of the cover, taking it off with one thing changed, `ack_t` and `ack_commit`, `reply_tag`, the split into fragments with every `h_i` and `object_id`, and single fragments checked in the order of §6.4. Its header says how it is read. A case that fails names the case it starts from and one change, so no input gives a result away.
 
-Both implementations work out the results on their own, and first compare the SHA-256 of the whole list. The list, to the letter *(orch, 8022830160)*: one line for each result, `<case> <name>=<value>`, ended by LF, nothing else.
+Both implementations work out the results on their own, and first compare the SHA-256 of the whole list. **Both have the same,** 343 lines (2026-12-24; ours 8022904846, the reference's 8022921139); it's in `cover-results.sha256` beside the inputs, for the tests of the build. The list, to the letter *(orch, 8022830160)*: one line for each result, `<case> <name>=<value>`, ended by LF, nothing else.
 
 - The case names without the `text:` before them. The cases come in the order of the inputs.
 - Within a case: `k_s`, `k_e`, `s`, `payload`; or `fits`, then `envelope` only if it fits; or `reply_tag`; or `ack_t`, `ack_commit`; or `count`, `object_id`, `h_1` …, `fragment_0` …, then `result` only if the object as a whole isn't valid; or, for `check`, only `result`.
