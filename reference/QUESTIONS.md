@@ -213,6 +213,29 @@ Orch asked whether "never inside a message" and the `resume-node` label change t
    - The alternative: a seed that only E can make (from E's device key and `resume_secret`), with E sending N the public node id before any restart, e.g. in its first sealed message after `Stored`. That is a field more, a wire change.
 4. **The window holds against "never inside a message".** An ack that waits for a message's last piece adds at most one body (64 KiB, two `Sealed`) past the 2 MiB, inside `HISTORY_AHEAD_MAX` (4 MiB), so no new stall. The same holds for the ack at `HISTORY_TXN_RECORDS`.
 
+## Q-M5a-35. `node_again` in `AccountHello` (`0379f98`, M5a §2.7, §7.2; 2026-12-24)
+
+Built: `AccountHello` is 132 B, ending in `node_again` (32 B). N refuses a zero `node_again` with `BadRecord` and keeps it.
+- E's seed is `derive_key("hushpeer/v1/devlink/resume-node", dik_seed_E ‖ resume_secret)`.
+- `dik_seed_E` is a fixed input in the vectors (32 × `d5`, M1a's 32-byte X-Wing seed of the DIK); my device-link parties had none before.
+
+`m5a-devlink.kat` made again:
+- 7 scenarios that end before `AccountHello` are unchanged.
+- 18 moved. In each, the `AccountHello` message and its sealed record changed, and four key records were added (E: `dik_seed_E`, the seed, `node_again`; N: `e_node_again`). The five that resume also have an event naming the node that N's `ResumeHello` goes to.
+- 2 are new:
+  - `history_restart_n_long_messages`: bodies of 65 000 B as a `Message` and a `MessageMore`. An ack due at record 83, inside a message, waits and goes at 84, then N restarts and resumes from its store.
+  - `resume_inside_a_message`: a `Resume` naming the place of a `MessageMore`; E aborts with `BadRecord`.
+
+**Readings and open points:**
+1. **How the seed gives the node id.**
+   - The text says "the LAN identity of the seed" and not how. **Reference reads:** the Ed25519 key pair whose RFC 8032 secret key is the 32-byte seed, `node_again` its public key, since M3 §2.3 makes a node id an Ed25519 public key. `devlink_tests.py` checks the library against RFC 8032 §7.1 test 1.
+   - M3's node identity also has an X25519 pair, "generated with independent randomness". After a restart, is it from the seed too (and how), or random? It's unused before M6, but the text should say it.
+2. **`dik_seed_E`** isn't named elsewhere in M5a. Reference: M1a's `dik_seed`, the 32-byte X-Wing seed of E's DIK.
+3. **An ack inside a message.** The text makes a `Resume` inside a message `BadRecord`, and says nothing of a `HistoryAck` inside one. The reference doesn't refuse it at E. Refusing it the same way would be consistent.
+4. **N's window after a restart counts "from the last commit".** Before N's first commit of history (after `Stored`, before any ack), the reference keeps the drop's time. The text doesn't say what counts then.
+5. **E's restart is not modelled.** It rests on E's order of the copy (tails first, then the rest, the places per conversation), and the reference's history is a flat list in a fixed order. So "E goes on behind those places" has no vector here.
+6. **`node_again` is checked for zero only, not as a point.** N can't do more until it dials it; an unusable value only means the resume after a restart fails.
+
 ## Q-M5a-27. Resume after the code is used: §2.2 contradicts §2.7 (a gap)
 
 §2.2 says "E accepts device-link messages only while it has a live code. Otherwise the channel's messages are dropped without an answer." §2.1 says one code is good for one session. So after the commit point E has no live code, but §2.7's resume needs E to answer a `ResumeHello` on a new link.

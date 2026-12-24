@@ -164,7 +164,7 @@ From `docs/spec/M5a-devices-mailboxes.md` §2.1–§2.7 and §7.2–§7.3 only:
   - `LinkedBy` (kind 23, Q-M5a-33) is E's device_id. E writes it right after `OwnManifest`. N checks it (`LinkedByRule`) and uses it for the link-time marks, without storing it. N's manifest device list is an input of the vectors, since the synthetic `OwnManifest` can't be read; the .kat says so.
 - **Updated 2026-12-16 to orch's rulings** (see `reference/QUESTIONS.md`, M5a): `DEVLINK_VERSION` `0x02`, `HistoryEnd` (`0x0B`) closing every link, the rename and resume-entry rules, `ResumeHello` replacing a live session, and the BadMac/BadRecord split.
 - **Only half of N's confirmation is modelled.** After publishing, the spec counts N as confirmed on a `HistoryAck`, or on any message from N that opens in a normal session (outside the device link). The reference has no normal sessions, so it models only the `HistoryAck` half. Its "offer to remove" verdicts assume no such message arrived.
-- **`devlink_vectors.py`** writes `../vectors/m5a-devlink.kat` (6.9 MB, deterministic) with 25 scenarios. They are the 13 below, plus:
+- **`devlink_vectors.py`** writes `../vectors/m5a-devlink.kat` (8.5 MB, deterministic) with 27 scenarios. `AccountHello` carries `node_again` (§2.7 of `0379f98`; E's DIK seed is a fixed input, 32 × `d5`; Q-M5a-35). They are the 13 below, plus:
   - `linked_by_third_device_same_label` (three own devices all labelled phone: N marks the third, not E), `cut_after_linked_by` (the stream cut right after LinkedBy: nothing stored), `linked_by_names_n` (BadRecord);
   - `stored_lost_with_history`, `stored_lost_no_history`;
   - `history_end_lost_no_history`;
@@ -172,6 +172,7 @@ From `docs/spec/M5a-devices-mailboxes.md` §2.1–§2.7 and §7.2–§7.3 only:
   - `resume_hello_while_link_up`.
   - `post_publish_bad_message_after_ack`, `post_publish_bad_message_before_ack` (6.3 MB of history, past the 4 MiB send-ahead window; their large plaintexts are written as length and SHA3-256), `n_abort_after_renamed`.
   - `history_large_messages`: 201 records of about 60 KB, one per message. N acknowledges every 2 MiB (Q-M5a-29), so E's 4 MiB window never stalls. Plaintexts are hashed.
+  - `history_restart_n_long_messages`: bodies of 65 000 B as a `Message` and a `MessageMore`; an ack due inside a message waits for its last piece; N's app restarts and resumes from its store. `resume_inside_a_message`: a `Resume` naming a `MessageMore`'s place is `BadRecord` (§2.7 of `bb33762`).
   The original 13:
   - `history_two_drops`: the link drops twice during history; it resumes from 500, then from 1 000. A replayed `ResumeHello` gets no answer, and the resumed N shows no digits.
   - `wrong_digits_2`, `wrong_digits_3`.

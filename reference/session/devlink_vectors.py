@@ -122,6 +122,29 @@ def history_records(n_conv=3, per_conv=400, body_len=400):
     return recs
 
 
+def history_records_long(n_conv=2, per_conv=40, long_len=65_000, part=61_000):
+    """Like history_records, but every message but each third has a body of long_len: a `Message`
+    with its first `part` bytes, then one `MessageMore` with the rest (§7.3; a Sealed holds 60 KiB)."""
+    recs = []
+    for c in range(n_conv):
+        conv = bytes([0x70 + c]) * 16
+        recs.append(D.record(1, conv + b"\x01" + bytes([0xB0 + c]) * 32 + D.u32(0)))
+    for i in range(per_conv):
+        for c in range(n_conv):
+            conv = bytes([0x70 + c]) * 16
+            mid = D.u64(i * 16 + c)
+            blen = 400 if i % 3 == 2 else long_len
+            body = f"message {i} in conversation {c} ".encode().ljust(blen, b".")
+            first = body if blen <= part else body[:part]
+            msg = (conv + mid + bytes([0xB0 + c]) * 32 + bytes([0x11]) * 16 + D.u64(T0 - i * 1000)
+                   + D.u64(T0 - i * 1000 + 50) + b"\x01" + b"\x02" + b"\x03" + b"\x00" + D.u64(0) + D.u64(0)
+                   + D.u64(i) + D.u32(blen) + first)
+            recs.append(D.record(2, msg))
+            if blen > part:
+                recs.append(D.record(3, conv + mid + D.u32(part) + body[part:]))
+    return recs
+
+
 # --- network ------------------------------------------------------------------------------------
 
 class Net:
@@ -579,6 +602,54 @@ def s_history_large_messages(kat):
                  [e, n], digest_plaintexts=True)
 
 
+def s_history_restart_n_long_messages(kat):
+    # §2.7 (bb33762, 0379f98): bodies over 60 KiB go as a Message and a MessageMore; an ack that is
+    # due inside a message comes right after its last piece; N's app restarts during the copy and
+    # resumes from its store, towards E's node_again.
+    recs = history_records_long()
+    e, code = link_code_and_parties(700, history_records=recs)
+    n = N(701, code, T0)
+    net = Net("history_restart_n_long_messages", e, n)
+    handshake(net, e, n)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    net.deliver_history(100)
+    up1 = n.stored
+    net.queue = [q for q in net.queue if q[1] != "L1"]
+    e.link_dropped("L1", net.now)
+    n.restart(net.now)
+    net.advance(30_000)
+    net.send("N", n.resume_hello("L2", net.now))
+    net.run()
+    acks = [int.from_bytes(p[1:9], "big") for (_, d, _, _, _, p, _) in n.trace if d == D.DIR_NE and p[0] == D.I_HISTORY_ACK]
+    assert n.phase == "done" and e.session["phase"] == "done", (n.phase, e.session["phase"])
+    assert 0 < up1 < len(recs) and all(a >= len(recs) or recs[a][0] != 3 for a in acks)
+    assert any(w == "ack due inside a message: it waits for the last piece" for _, w, _ in n.events)
+    kat.scenario(net, f"{len(recs)} history records, most messages 65 000 B as a Message and a MessageMore; acks "
+                      "only between whole items (" + ", ".join(map(str, acks)) + f"); N restarts at {up1} "
+                      "and resumes from its store towards node_again", [e, n], digest_plaintexts=True)
+
+
+def s_resume_inside_a_message(kat):
+    # §2.7 (bb33762): a Resume whose upto is inside a message is BadRecord
+    recs = history_records_long(1, 6)
+    e, code = link_code_and_parties(710, history_records=recs)
+    n = N(711, code, T0)
+    net = Net("resume_inside_a_message", e, n)
+    handshake(net, e, n)
+    net.send("E", e.type_digits(n.shown_sas, net.now))
+    net.deliver_history(2)
+    net.drop("L1")
+    inside = next(i for i, r in enumerate(recs) if r[0] == 3)
+    n.resume_upto_skew = inside - n.stored                    # a test knob: N names a place inside a message
+    net.advance(30_000)
+    net.send("N", n.resume_hello("L2", net.now))
+    net.run()
+    assert any(w == "abort" and "BadRecord" in d for _, w, d in e.events) or \
+        any("BadRecord" in d for _, w, d in n.events), (e.events[-3:], n.events[-3:])
+    kat.scenario(net, f"N's Resume names upto {inside}, the place of a MessageMore: E aborts with BadRecord",
+                 [e, n], digest_plaintexts=True)
+
+
 def main():
     kat = Kat()
     s_history_two_drops(kat)
@@ -601,6 +672,8 @@ def main():
     s_post_publish_bad_message(kat, False)
     s_n_abort_after_renamed(kat)
     s_history_large_messages(kat)
+    s_history_restart_n_long_messages(kat)
+    s_resume_inside_a_message(kat)
     s_linked_by_third_device_same_label(kat)
     s_cut_after_linked_by(kat)
     s_linked_by_names_n(kat)

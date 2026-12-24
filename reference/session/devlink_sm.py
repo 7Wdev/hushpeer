@@ -25,6 +25,7 @@ def pattern(tag, n):
 
 
 E_DEVICE = pattern(0x0E, 16)     # E's own device_id (LinkedBy's body)
+E_DIK_SEED = pattern(0xD5, 32)   # E's DIK seed (M1a), a fixed input for node_again (§2.7)
 N_DEVICE = pattern(0x0D, 16)     # N's device_id (its DeviceOffer)
 
 
@@ -54,8 +55,10 @@ class E(Party):
 
     def __init__(self, seed, now, hints, account_name=b"Alice", device_count=1, label_e=b"work laptop",
                  state_records=None, history_records=None, copy_history=True, full=False,
-                 abort_after_stored=False, device_id=E_DEVICE, linked_by=None, split_after=None):
+                 abort_after_stored=False, device_id=E_DEVICE, linked_by=None, split_after=None,
+                 dik_seed=E_DIK_SEED):
         super().__init__("E", seed)
+        self.dik_seed = dik_seed         # M1a's 32 B X-Wing seed of E's DIK: a fixed input (§2.7)
         self.device_id = device_id
         self.linked_by = device_id if linked_by is None else linked_by   # a test knob may lie
         self.split_after = split_after
@@ -152,8 +155,12 @@ class E(Party):
         if ct_eq(digits.encode(), s["sas"].encode()):
             self.event(now, "digits accepted")
             name, label = self.account_name, self.label_e
+            seed, node_again = resume_node(self.dik_seed, s["resume_secret"])
+            self.key("dik_seed_E (fixed input)", self.dik_seed)
+            self.key("resume-node seed", seed)
+            self.key("node_again", node_again)
             plain = (u8(I_ACCOUNT_HELLO) + u8(len(name)) + name.ljust(64, b"\0") + u8(self.device_count)
-                     + u8(len(label)) + label.ljust(32, b"\0"))
+                     + u8(len(label)) + label.ljust(32, b"\0") + node_again)
             out.append((s["link"], SEALED, s["seal"].seal(DIR_EN, plain, self.trace)))
             s["phase"], s["t_last"] = "wait_join", now
         else:
@@ -363,6 +370,8 @@ class E(Party):
             upto = int.from_bytes(plain[1:9], "big")
             if upto > self.resume["next"]:
                 raise Abort(BAD_RECORD, "resume beyond sent")
+            if upto < len(self.history_records) and self.history_records[upto][0] == 3:
+                raise Abort(BAD_RECORD, "resume inside a message")      # §2.7 (bb33762)
             self.resume["next"] = upto
             self.event(now, "resumed", f"from record {upto + 1}")
             return self._send_rest(s, now)
@@ -416,6 +425,9 @@ class N(Party):
         self.received = 0                # history records received, by position in E's order
         self.stored = 0                  # records in acknowledged transactions
         self.since_ack = 0               # bytes of record encodings received past the last ack
+        self.open_msg = None             # §7.3: a Message whose MessageMore pieces are still to come
+        self.t_commit = None             # the last commit (§2.7: a restart's window counts from it)
+        self.resume_upto_skew = 0        # a test knob: a Resume that names another place than the store
         self.renamed = False             # the directory is in place
         self.resume_secret = None
         self.shown_sas = None
@@ -490,6 +502,7 @@ class N(Party):
     def link_dropped(self, now):
         self.received = self.stored          # records outside an acknowledged transaction are lost
         self.since_ack = 0
+        self.open_msg = None                 # the store ends between two whole items (§2.7)
         if self.phase in ("wait_history", "wait_confirm_stored", "wait_resume_offer"):
             self.phase = "dropped" if self.renamed else "dropped_unconfirmed"
             self.t_drop = now
@@ -578,6 +591,10 @@ class N(Party):
             self.event(now, "peer aborted", REASON_NAME.get(plain[1], plain[1]))
             return out
         if self.phase == "shown_sas" and t == I_ACCOUNT_HELLO:
+            if not any(plain[100:132]):
+                raise Abort(BAD_RECORD, "node_again zero")       # §7.2: not zero
+            self.e_node_again = plain[100:132]
+            self.key("e_node_again (stored)", self.e_node_again)
             name = plain[2:2 + plain[1]]
             self.event(now, "account shown", f"{name.decode()} / {plain[66]} device(s) / "
                        f"{plain[68:68 + plain[67]].decode()}")
@@ -618,14 +635,22 @@ class N(Party):
             self._confirm_stored(now, "HistoryRecords")
             self.phase = "wait_history"
             for rec in parse_records(plain):
+                self._message_pieces(rec)
                 self.received += 1
                 self.since_ack += len(rec)
                 # orch ruling 2026-12-16: commit at HISTORY_TXN_RECORDS records or at HISTORY_AHEAD_MAX/2
                 # of record encodings past the last ack, whichever comes first, so E's window never stalls.
                 # READING (Q-M5a-29): "at" 2 MiB means once the count reaches it (>=), record by record.
-                if self.received - self.stored == self.txn or self.since_ack >= HISTORY_AHEAD_MAX // 2:
+                # §2.7 (bb33762): never inside a message; a due ack comes right after its last piece.
+                due = self.received - self.stored >= self.txn or self.since_ack >= HISTORY_AHEAD_MAX // 2
+                if due and self.open_msg is not None and not getattr(self, "_waited", False):
+                    self._waited = True
+                    self.event(now, "ack due inside a message: it waits for the last piece", str(self.received))
+                if due and self.open_msg is None:
+                    self._waited = False
                     self.stored = self.received
                     self.since_ack = 0
+                    self.t_commit = now
                     out.append((self.link, SEALED, self.seal.seal(DIR_NE, u8(I_HISTORY_ACK) + u64(self.stored), self.trace)))
             return out
         if self.phase in ("wait_confirm_stored", "wait_history") and t == I_HISTORY_END:
@@ -641,6 +666,35 @@ class N(Party):
             return out
         raise Abort(BAD_RECORD, f"inner type {t} in phase {self.phase}")
 
+    def _message_pieces(self, rec):
+        """§7.3: a message's MessageMore pieces follow it, in order, with no gap, and end at body_len."""
+        kind, body = rec[0], rec[6:]
+        if self.open_msg is not None:
+            conv, mid, blen, have = self.open_msg
+            if kind != 3 or body[0:16] != conv or body[16:24] != mid or int.from_bytes(body[24:28], "big") != have:
+                raise Abort(BAD_RECORD, "MessageMore missing or out of order")
+            have += len(body) - 28
+            if len(body) <= 28 or have > blen:
+                raise Abort(BAD_RECORD, "MessageMore past body_len")
+            self.open_msg = None if have == blen else (conv, mid, blen, have)
+        elif kind == 3:
+            raise Abort(BAD_RECORD, "MessageMore without its message")
+        elif kind == 2:
+            blen, part = int.from_bytes(body[116:120], "big"), len(body) - 120
+            if part > blen:
+                raise Abort(BAD_RECORD, "Message longer than body_len")
+            if part < blen:
+                self.open_msg = (body[0:16], body[16:24], blen, part)
+
+    def restart(self, now):
+        """§2.7 (bb33762, 0379f98): N's app is ended and started again. What is left is its store's
+        history_in row: resume_secret, th_hs, E's ids and node_again, upto. The window counts from
+        the last commit, since N can't know when it was stopped."""
+        self.link_dropped(now)
+        if self.phase in ("dropped", "dropped_unconfirmed"):
+            self.t_drop = self.t_commit if self.t_commit is not None else self.t_drop
+            self.event(now, "N restarts: resumes from its store", f"upto {self.stored}")
+
     def resume_hello(self, link, now):
         if self.phase not in ("dropped", "dropped_unconfirmed"):
             return []
@@ -652,6 +706,8 @@ class N(Party):
         self.link, self.last_resume_hello = link, body
         self.phase = "wait_resume_offer"
         self.key("resume_id", rid)
+        if getattr(self, "e_node_again", None) is not None:
+            self.event(now, "ResumeHello to E's node of the link or node_again", self.e_node_again.hex())
         return [(link, RESUME_HELLO, body)]
 
     def _resume_offer(self, body, now):
@@ -662,4 +718,5 @@ class N(Party):
         self._confirm_stored(now, "ResumeOffer")
         self.phase = "wait_history"          # a resumed N shows no digits
         self.event(now, "resumed (no digits shown)", f"upto {self.stored}")
-        return [(self.link, SEALED, self.seal.seal(DIR_NE, u8(I_RESUME) + u64(self.stored), self.trace))]
+        return [(self.link, SEALED, self.seal.seal(DIR_NE, u8(I_RESUME) + u64(self.stored + self.resume_upto_skew),
+                                                    self.trace))]
