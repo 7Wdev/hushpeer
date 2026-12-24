@@ -185,6 +185,21 @@ From `docs/spec/M5a-devices-mailboxes.md` §2.1–§2.7 and §7.2–§7.3 only:
 - **`devlink_tests.py`**: 109 tests (the link-code rules, counters, sizes, versions, the `SyncLww` rules with each malformed `undoes`, `blocked_ms` and `source`, the `SyncGone` rules and order, and `LinkedBy` missing, twice, elsewhere, zero, N's own id, outside the manifest, of the wrong size). All pass.
 - **The 18 readings** the spec left open (numbered Q-M5a-1 to Q-M5a-27, with gaps) are in `reference/QUESTIONS.md`. Two are gaps: resume after the code is used (Q-M5a-27), and no end-of-history marker (Q-M5a-6).
 
+## M1b cover and fragment-list vectors (§6.4, §6.7)
+
+From `docs/spec/M1b-session.md` at `claude/m1b-cover` 065e6e4 (orch's request, 2026-12-24). The harness carries envelopes bare (Q6), so the cover never shows in a transcript; these vectors check it instead.
+
+- **`cover_vectors.py`** writes two files:
+  - `../vectors/m1b-cover-inputs.kat`: the inputs of 52 cases, committed;
+  - `../transcripts/m1b-cover/m1b-cover-results.kat`: the results, git-ignored and kept back until the Rust side has its own.
+- **The cases:**
+  - the cover for each kind of tag, and the same envelope with another spare slot;
+  - taking it off, as built and with one change each (slot 0, 1 or 4; a bit of `s`, of the body, the last byte; the day before and after; a swapped kind; another or a zero `ctx`; the secret);
+  - `ack_t` and its commitment, under two days and for two envelopes;
+  - objects of each fragment type and at the edges of `count` (387, 388, 765, 766 B, the longest), with `object_id`, the list and the fragments;
+  - single fragments checked in §6.4's order: a bit, a moved or too great `index`, the list, `count`, `total_len`, a type that doesn't fit the tag;
+  - an object whose padding isn't zero.
+
 ## M5a lost-op repair (§4.4)
 
 From `docs/spec/M5a-devices-mailboxes.md` at 64d5ef8 (§4.4, §7.4–§7.7) and orch's rulings. The readings are in `reference/QUESTIONS.md` (Q-S1–Q-S16). Nothing here is random.
