@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::{BucketKind, ColumnSealer, Store};
 use hp_wire::consts::{
-    ACCOUNT_ID_LEN, MAILBOX_ANSWER_WAIT, MAILBOX_CHOICE_EVERY, MAILBOX_FULL_FOR, MAILBOX_OWNER_IDLE, MAILBOX_QUOTA_PER_OWNER, MAILBOX_SEEN_SYNC_EVERY,
+    ACCOUNT_ID_LEN, MAILBOX_ANSWER_WAIT, MAILBOX_CHOICE_EVERY, MAILBOX_FULL_FOR, MAILBOX_OWNER_IDLE, MAILBOX_QUOTA_PER_OWNER, MAILBOX_SEEN_SYNC_EVERY, MAILBOX_UNNAMED_FOR, MAILBOX_HOLD_EPOCHS, TAG_EPOCH,
     MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT, MAILBOX_UNREACHABLE,
 };
 use hp_wire::devrecord::{MailboxDuty, MailboxOwn};
@@ -222,6 +222,7 @@ pub(crate) fn apply_duty(tx: &Transaction<'_>, s: &mut Sealing<'_>, d: &MailboxD
     if blocked(tx, &d.owner)? || removed(tx, &d.owner)? {
         return Ok(news);
     }
+    let old = duty_row(tx, s.sealer, &d.owner)?;
     let seen: Option<i64> = tx.query_row("SELECT last_owner_seen_ms FROM mailbox_duty WHERE owner = ?1", [&d.owner[..]], |r| r.get(0)).optional()?;
     let seen = seen.map_or(d.last_owner_seen_ms, |v| (v.max(0) as u64).max(d.last_owner_seen_ms));
     let sealed = s.sealer.seal(&mut *s.rng, "mailbox_duty", "key_sealed", &d.owner, d.key.expose_secret())?;
@@ -231,6 +232,10 @@ pub(crate) fn apply_duty(tx: &Transaction<'_>, s: &mut Sealing<'_>, d: &MailboxD
          last_owner_seen_ms = excluded.last_owner_seen_ms, state = excluded.state",
         params![&d.owner[..], sealed, d.slot, d.accepted_ms as i64, seen as i64, d.state],
     )?;
+    // another ask than the one held: the owner's sets count from here
+    if old.is_none_or(|o| o.accepted_ms != d.accepted_ms || o.slot != d.slot || !same_key(&o.key, &d.key)) {
+        named_from_here(tx, s.sealer, &d.owner)?;
+    }
     news.duties_changed = true;
     Ok(news)
 }
@@ -278,6 +283,8 @@ pub fn on_ask(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc
                 return Ok(AskOutcome::Ignored);
             }
             if d.slot == ask.slot && same_key(&d.key, &ask.key) && duty_quota(store.conn(), owner)? == quota {
+                // the owner asks again, so it counts on this mailbox: its sets count from here
+                txn(store, |tx, sealer| named_from_here(tx, sealer, owner))?;
                 return Ok(accept);
             }
         }
@@ -307,11 +314,95 @@ pub fn on_ask(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc
 #[allow(clippy::too_many_arguments)]
 pub fn on_release(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, rel: &MailboxRelease, sent_ms: u64, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
     let Some(mut d) = duty_row(store.conn(), store.sealer(), owner)? else { return Ok(false) };
-    if d.state != SERVING || d.slot != rel.slot || sent_ms.min(now_ms) <= d.accepted_ms {
+    if d.slot != rel.slot || sent_ms.min(now_ms) <= d.accepted_ms {
         return Ok(false);
     }
-    d.state = RELEASED;
-    put_duty(store, hk, own, d, now_ms, rng)?;
+    let serving = d.state == SERVING;
+    if serving {
+        d.state = RELEASED;
+        put_duty(store, hk, own, d, now_ms, rng)?;
+    }
+    // the owner's own word, also for a duty that ended already: no set takes it up again
+    // ([`owner_set`])
+    txn(store, |tx, _| Ok(tx.execute("UPDATE mailbox_duty SET unnamed_ms = NULL WHERE owner = ?1", [&owner[..]])?))?;
+    Ok(serving)
+}
+
+/// Notes the owner's highest set held now: only a higher one says anything about the duty held
+/// ([`owner_set`]). A set carries no time, only its pair, and one sent again is no higher.
+fn named_from_here(tx: &Transaction<'_>, sealer: &ColumnSealer, owner: &Acc) -> Result<()> {
+    let pair = account::usable_aks_conn(tx, sealer, owner, 1)?.first().map_or((0, 0), |s| (s.manifest_version, s.aks_version));
+    tx.execute("UPDATE mailbox_duty SET set_manifest = ?2, set_version = ?3, unnamed_ms = NULL WHERE owner = ?1", params![&owner[..], pair.0 as i64, pair.1 as i64])?;
+    Ok(())
+}
+
+/// A set of `owner`'s was taken (§5.4, "A duty that the owner no longer counts on"; orch, issue #1,
+/// 8005549779, point 4). If its highest set is higher than the one held when the ask was accepted
+/// and doesn't name the duty's key, the owner no longer counts on this mailbox, or its release or
+/// its ask with a new key was lost: the days of `MAILBOX_UNNAMED_FOR` begin. A higher set that names
+/// the key ends them, and takes a duty up again that ended by them, if there is room under `cap` as
+/// for an ask. With no higher set nothing begins: an owner that was away since the answer has not published the key yet. Returns whether
+/// the duties changed.
+#[allow(clippy::too_many_arguments)]
+pub fn owner_set(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, cap: u64, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
+    let Some(d) = duty_row(store.conn(), store.sealer(), owner)? else { return Ok(false) };
+    let Some(set) = account::current_aks(store, owner)? else { return Ok(false) };
+    let (mv, v, unnamed): (i64, i64, Option<i64>) =
+        store.conn().query_row("SELECT set_manifest, set_version, unnamed_ms FROM mailbox_duty WHERE owner = ?1", [&owner[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    if (set.manifest_version, set.aks_version) <= (mv.max(0) as u64, v.max(0) as u64) {
+        return Ok(false);
+    }
+    let named = set.mbox_keys.iter().any(|k| same_key(k, &d.key));
+    let serving = d.state == SERVING;
+    match (named, unnamed) {
+        (true, Some(_)) => {
+            if !serving {
+                if !final_contact(store.conn(), owner)? || store.relay().kind_used(BucketKind::Mailbox)? >= cap {
+                    return Ok(false);
+                }
+                put_duty(store, hk, own, MailboxDuty { state: SERVING, last_owner_seen_ms: now_ms, ..d }, now_ms, rng)?;
+            }
+            txn(store, |tx, _| Ok(tx.execute("UPDATE mailbox_duty SET unnamed_ms = NULL WHERE owner = ?1", [&owner[..]])?))?;
+            Ok(!serving)
+        }
+        (false, None) if serving => {
+            // from now on only a set higher than this one says anything else
+            txn(store, |tx, sealer| {
+                named_from_here(tx, sealer, owner)?;
+                Ok(tx.execute("UPDATE mailbox_duty SET unnamed_ms = ?2 WHERE owner = ?1", params![&owner[..], now_ms as i64])?)
+            })?;
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// The owners, with their slots, whose sets have not named the duty's key for
+/// `MAILBOX_UNNAMED_FOR` ([`owner_set`]): each hears once that this mailbox has ended it, and
+/// [`end_unnamed`] ends it once that is on its way.
+pub fn unnamed_owners(store: &Store, now_ms: u64) -> Result<Vec<(Acc, u8)>> {
+    let mut st = store.conn().prepare("SELECT owner, slot, unnamed_ms FROM mailbox_duty WHERE state = ?1 AND unnamed_ms IS NOT NULL ORDER BY owner")?;
+    let rows: Vec<(Vec<u8>, u8, i64)> = st.query_map([SERVING], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<core::result::Result<_, _>>()?;
+    rows.into_iter().filter(|(_, _, at)| due((*at).max(0) as u64, ms(MAILBOX_UNNAMED_FOR), now_ms)).map(|(o, slot, _)| Ok((arr(&o, "mailbox_duty.owner")?, slot))).collect()
+}
+
+/// Whether `owner`'s duty ended by its sets ([`owner_set`]) and one that names the key may still be
+/// on its way (`MAILBOX_HOLD_EPOCHS` after the end): the row stays until then, also with nothing in
+/// its bucket, which a new mailbox's never has. The owner may count on it, having read the answer
+/// to its ask late (orch, 8022094850).
+fn late_set_may_come(conn: &Connection, owner: &Acc, now_ms: u64) -> Result<bool> {
+    let at: Option<i64> = conn.query_row("SELECT unnamed_ms FROM mailbox_duty WHERE owner = ?1", [&owner[..]], |r| r.get(0)).optional()?.flatten();
+    Ok(at.is_some_and(|at| !due(at.max(0) as u64, ms(MAILBOX_UNNAMED_FOR) + u64::from(MAILBOX_HOLD_EPOCHS) * ms(TAG_EPOCH), now_ms)))
+}
+
+/// Ends the duty of one of [`unnamed_owners`] as for an idle owner (a `MailboxDuty` op): the bucket
+/// keeps what it holds until expiry. Returns whether it was one.
+pub fn end_unnamed(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
+    if !unnamed_owners(store, now_ms)?.iter().any(|(o, _)| o == owner) {
+        return Ok(false);
+    }
+    let Some(d) = duty_row(store.conn(), store.sealer(), owner)? else { return Ok(false) };
+    put_duty(store, hk, own, MailboxDuty { state: RELEASED, ..d }, now_ms, rng)?;
     Ok(true)
 }
 
@@ -330,7 +421,8 @@ pub fn owner_seen(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: 
 
 /// The duties' timers (§5.4): an owner not seen for `MAILBOX_OWNER_IDLE` is released by the
 /// mailbox itself (a `MailboxDuty` op); a released duty whose bucket holds nothing unexpired is
-/// forgotten here, with its empty bucket (each own device by its own bucket). Returns whether the
+/// forgotten here, with its empty bucket (each own device by its own bucket), one that ended by the
+/// owner's sets only after [`late_set_may_come`]. Returns whether the
 /// duties changed.
 pub fn duty_tick(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
     let mut changed = false;
@@ -341,7 +433,7 @@ pub fn duty_tick(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, now_ms: 
                 put_duty(store, hk, own, MailboxDuty { state: RELEASED, ..row }, now_ms, rng)?;
                 changed = true;
             }
-        } else if store.relay().bucket_empty(BucketKind::Mailbox, &d.owner, now_ms)? {
+        } else if store.relay().bucket_empty(BucketKind::Mailbox, &d.owner, now_ms)? && !late_set_may_come(store.conn(), &d.owner, now_ms)? {
             txn(store, |tx, _| Ok(tx.execute("DELETE FROM mailbox_duty WHERE owner = ?1 AND state = ?2", params![&d.owner[..], RELEASED])?))?;
             drop_owner_bucket(store, &d.owner);
             changed = true;

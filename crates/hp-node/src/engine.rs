@@ -1147,7 +1147,7 @@ impl Engine {
         let mut router = Router::new(params, self.plat.clock.now_ms());
         // M5a §5.4: the mailbox storage's cap is the platform's, in the router and in `relay.db`,
         // before anything is read back
-        let platform_cap = if self.cfg.mobile { hp_wire::consts::MAILBOX_TOTAL_CAP_PHONE } else { hp_wire::consts::MAILBOX_TOTAL_CAP_DESKTOP };
+        let platform_cap = crate::duty::platform_cap(self.cfg.mobile);
         router.step(RIn::SetMailboxCap(platform_cap), self.plat.clock.now_ms(), &mut *self.plat.rng);
         let q = router.quotas();
         store.relay().set_cap(relay_rows(q.relay) + relay_rows(q.mailbox_total)).map_err(|e| format!("relay: {e:?}"))?;
@@ -6137,6 +6137,8 @@ impl Live {
     /// devices, or it would never hand over what comes under them. No router step for anyone else.
     fn owner_changed(&mut self, acc: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
         if crate::duty::serves(&self.store, acc) {
+            // it may say that the owner no longer counts on this mailbox (§5.4)
+            self.dirty |= self.duty.owner_set(&mut self.store, &self.account, self.repair.hash_key(), acc, now, rng);
             self.set_duties(now, rng);
         }
     }
@@ -11926,6 +11928,45 @@ mod duty_tests {
         assert_eq!(m.duty_tags(), 4, "still served after a new own set");
     }
 
+    /// Orch (8005549779, point 4): the owner's newer set doesn't name the duty's key for 7 days. The
+    /// owner hears `accept: false` once, and the duty ends when that is stored; a stop between the
+    /// two tells it once more rather than never. With a set that names the key meanwhile it goes on.
+    #[test]
+    fn an_owner_whose_sets_dropped_this_mailbox_is_told_once_and_then_released() {
+        const DAY: u64 = 24 * HOUR;
+        for stop in [false, true] {
+            let (mut m, b) = serving(if stop { "duty-un-stop" } else { "duty-un" }, 141);
+            let mut set = account::current_aks(&m.e.live.as_ref().unwrap().store, &b).unwrap().unwrap();
+            set.aks_version += 1;
+            set.mbox_keys = vec![SecretKey32::from_bytes([9; 32])];
+            let live = m.e.live.as_mut().unwrap();
+            live.identity_op(IdOp::Control(b, ctype::ADDRESS_KEY_SET, set.encode().unwrap(), None), T0 + DAY, &mut *m.e.plat.rng, &m.ev);
+            let tick = |m: &mut Eng, now: u64| {
+                let live = m.e.live.as_mut().unwrap();
+                let out = live.duty.tick(&mut live.store, &live.account, live.repair.hash_key(), || None, now, &mut *m.e.plat.rng);
+                let said: Vec<MailboxAnswer> = out.sends.iter().filter(|s| s.to == b && s.ctype == ctype::MAILBOX_ANSWER).map(|s| MailboxAnswer::decode(&s.payload).unwrap()).collect();
+                (said, mailbox_store::duties(&live.store).unwrap()[0].serving)
+            };
+            // (nothing is in the bucket, as in any new mailbox's)
+            assert_eq!(tick(&mut m, T0 + 8 * DAY - 1), (vec![], true), "before the 7 days");
+            let no = MailboxAnswer { slot: 0, accept: false };
+            assert_eq!(tick(&mut m, T0 + 8 * DAY), (vec![no], true), "told first");
+            if stop {
+                let live = m.e.live.as_mut().unwrap();
+                live.duty = crate::duty::Driver::new(&live.store, 1 << 30);
+                assert_eq!(tick(&mut m, T0 + 8 * DAY + 30_000), (vec![no], true), "told again after a stop");
+            }
+            assert_eq!(tick(&mut m, T0 + 8 * DAY + 60_000), (vec![], false), "then released");
+            assert_eq!(tick(&mut m, T0 + 9 * DAY), (vec![], false), "once");
+            // the owner's next set names the key after all: taken up again
+            set.aks_version += 1;
+            set.mbox_keys = vec![SecretKey32::from_bytes([5; 32])];
+            let live = m.e.live.as_mut().unwrap();
+            live.identity_op(IdOp::Control(b, ctype::ADDRESS_KEY_SET, set.encode().unwrap(), None), T0 + 10 * DAY, &mut *m.e.plat.rng, &m.ev);
+            assert_eq!(tick(&mut m, T0 + 20 * DAY), (vec![], true));
+        }
+    }
+
     /// Only a contact's ask, answer or release goes to the driver: never the own account's (the
     /// own devices share the mailboxes by sync ops), never another content type.
     #[test]
@@ -11980,19 +12021,22 @@ mod duty_tests {
     /// 200 MiB for everything), and less with little free disk, from the start.
     #[test]
     fn the_router_and_the_store_keep_the_total_cap_of_the_driver() {
-        use hp_wire::consts::{MAILBOX_TOTAL_CAP_DESKTOP, RELAY_STORE_DEFAULT};
+        use hp_wire::consts::RELAY_STORE_DEFAULT;
+        // no more than the router can keep in memory (orch, 8028580938)
+        let cap = crate::duty::platform_cap(false);
+        assert_eq!((cap, crate::duty::platform_cap(true)), (1 << 30, 256 << 20));
         let (mut m, _) = serving("duty-cap", 141);
         assert!(!m.e.cfg.mobile);
         let live = m.e.live.as_mut().unwrap();
         let caps = |live: &Live| (live.duty.cap(), live.router.quotas().mailbox_total);
-        assert_eq!(caps(live), (MAILBOX_TOTAL_CAP_DESKTOP, MAILBOX_TOTAL_CAP_DESKTOP), "from the start");
-        assert!(live.store.relay().cap().unwrap() >= RELAY_STORE_DEFAULT + MAILBOX_TOTAL_CAP_DESKTOP, "and all of it can be written");
+        assert_eq!(caps(live), (cap, cap), "from the start");
+        assert!(live.store.relay().cap().unwrap() >= RELAY_STORE_DEFAULT + cap, "and all of it can be written");
         live.duty_tick(|| Some(1 << 20), T0 + 2 * HOUR, &mut TestRng::seeded(1));
         assert_eq!(caps(live), ((1 << 20) / 10, (1 << 20) / 10), "1 MiB free");
         live.duty_tick(|| Some(u64::MAX), T0 + 2 * HOUR + 60_000, &mut TestRng::seeded(1));
         assert_eq!(caps(live), ((1 << 20) / 10, (1 << 20) / 10), "read once an hour");
         live.duty_tick(|| None, T0 + 4 * HOUR, &mut TestRng::seeded(1));
-        assert_eq!(caps(live), (MAILBOX_TOTAL_CAP_DESKTOP, MAILBOX_TOTAL_CAP_DESKTOP), "unknown: the platform's");
+        assert_eq!(caps(live), (cap, cap), "unknown: the platform's");
     }
 
     /// Test M5 (engine part): blocking a served owner drops its duty from the router.
