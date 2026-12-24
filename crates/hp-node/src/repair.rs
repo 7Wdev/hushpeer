@@ -16,6 +16,7 @@ use hp_identity::own_again::OwnRef;
 use hp_identity::aks_lag::{self, Lag};
 use hp_identity::due;
 use hp_identity::syncrepair::{digest_after_pending, list_route, ListRoute, RepairMemory, SyncHashKey};
+use hp_identity::account::ContactNews;
 use hp_identity::mailbox_store::MailboxNews;
 use hp_identity::syncstore::{self, Dev, Effect, OwnDevices};
 use hp_identity::{account, Account};
@@ -74,6 +75,9 @@ pub(crate) struct Step {
     /// What own devices' mailbox ops changed here (kinds 15 and 17, `Answer::mailbox`), for the
     /// duty driver: releases and asks to send, the duties and the mailboxes changed.
     pub mailbox: Vec<MailboxNews>,
+    /// What an own device's `ContactAdded` took from what this device had of a contact
+    /// (`Answer::contact`): the sessions, rows and bundles this run holds of it go too.
+    pub contacts: Vec<ContactNews>,
     /// The newest `AksUpdate`, to each own device that is behind and due for it (`aks_lag`).
     pub aks: Vec<AksOut>,
     /// An own device confirmed the own set: the rows that waited for it can be built.
@@ -530,6 +534,7 @@ impl Repair {
             }
             out.effects.extend(a.effects);
             out.mailbox.push(a.mailbox);
+            out.contacts.extend(a.contact);
             if a.confirm {
                 self.confirm.insert(peer);
             }

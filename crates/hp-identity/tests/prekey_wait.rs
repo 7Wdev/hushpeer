@@ -144,6 +144,35 @@ fn a_new_devices_record_before_the_manifest_that_lists_it_is_stored_with_that_ma
     assert_eq!(stored(&w.a.store, &own, &n2.device_id), Some(rn2));
 }
 
+/// Orch (7966065250, point 2): the manifest that confirms a provisional contact reports the
+/// records it let in, as any contact's does; one that lets none in reports nothing.
+#[test]
+fn a_provisional_contacts_waiting_record_is_told_when_the_manifest_confirms_it() {
+    for waits in [true, false] {
+        let mut w = world(if waits { "pkw-prov" } else { "pkw-prov0" }, 25);
+        let aid = w.aid();
+        let dh = hp_crypto::hash(w.a.account.device.dik.public_key().as_bytes());
+        w.b.store
+            .conn()
+            .execute(
+                "INSERT INTO contact (account_id, display_name, name_skeleton, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, added_ms) VALUES (?1, 'A', 'a', 1, ?2, ?3, ?4, 0)",
+                params![&aid[..], (T0 + 86_400_000) as i64, &w.a.account.device.device_id[..], &dh[..16]],
+            )
+            .unwrap();
+        let n = DeviceKeys::generate(&mut TestRng::seeded(27), &[]);
+        if waits {
+            let rn = w.rec(&n, 1, S0 + 5);
+            assert_eq!(account::receive_prekey(&mut w.b.store, &aid, &rn, T0 + 10, &mut w.rng).unwrap(), PrekeyOutcome::Waiting);
+        }
+        let m = w.next(&[&n], vec![]);
+        let r = account::confirm_provisional(&mut w.b.store, &aid, &m, T0 + 20).unwrap();
+        let want = waits.then(|| IdentityEvent::PrekeysAcceptedLate { account_id: aid, devices: vec![n.device_id] });
+        assert_eq!(r, Ok(want));
+        assert_eq!(account::contact_state(&w.b.store, &aid).unwrap(), Some(false), "confirmed");
+        assert_eq!(stored(&w.b.store, &aid, &n.device_id).is_some(), waits);
+    }
+}
+
 #[test]
 fn a_waiting_record_survives_a_stop() {
     let mut w = world("pkw-stop", 30);

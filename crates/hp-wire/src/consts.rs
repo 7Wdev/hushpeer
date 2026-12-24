@@ -689,6 +689,10 @@ pub const SETUP_HOLD_MAX: u32 = 64;
 /// (orch, 7808579486 and 7808670964); a setup with no known sender counts only against
 /// `SETUP_HOLD_MAX`. Implementation.
 pub const SETUP_HOLD_PER_SENDER: u32 = 16;
+/// Contacts the start check of the session rule (M5a §2.5 step 6) looks at per engine tick
+/// (250 ms), so that it never holds up a start: 1 300 contacts take about 41 s (orch, 7969007365:
+/// after the app is usable, in batches). Implementation.
+pub const START_SETUP_CONTACTS_PER_TICK: usize = 8;
 /// History records per transaction on N, each acknowledged by `HistoryAck`.
 pub const HISTORY_TXN_RECORDS: u32 = 500;
 /// E sends at most this far past the last acknowledged history record.
