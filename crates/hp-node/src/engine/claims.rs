@@ -312,6 +312,9 @@ fn who_asks_in_a_contacts_name_neither_writes_nor_reads_as_the_contact() {
     }
 }
 
+/// What goes out, the tags listened on, the links bound, the bundles acknowledged.
+type Seen = (Vec<String>, Vec<[u8; 8]>, usize, usize);
+
 /// Nobody can find out with an invite who is a contact of E (orch, 8005696475, point 1): a claim
 /// that the manifest here contradicts, one it knows nothing of, and one to an account that is no
 /// contact get the same rows out, of the same sizes, for the same tags and times, and the same is
@@ -319,7 +322,7 @@ fn who_asks_in_a_contacts_name_neither_writes_nor_reads_as_the_contact() {
 #[test]
 fn what_goes_out_does_not_tell_whether_the_claimed_account_is_a_contact() {
     for (kind, stops) in [(InviteKind::SingleUse, false), (InviteKind::Reusable, false), (InviteKind::SingleUse, true), (InviteKind::Reusable, true)] {
-        let mut seen: Vec<(Vec<String>, Vec<[u8; 8]>, usize, usize)> = Vec::new();
+        let mut seen: Vec<Seen> = Vec::new();
         for (contact, same_device) in [(false, true), (true, true), (true, false)] {
             let mut w = world("same", contact);
             w.run();

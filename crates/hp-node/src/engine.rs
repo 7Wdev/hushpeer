@@ -9904,6 +9904,12 @@ mod forget_hold_tests {
                     let live = eng.live.as_mut().unwrap();
                     live.flush_join_queues(at, &mut rng);
                     assert!(live.out.iter().any(|r| r.kind == 2) && live.out.iter().any(|r| r.to_account == Some(pa)), "the request and the first message");
+                    // M1a §6.9: the manifest ahead of it, or P could not show it
+                    let own = live.account.account_id;
+                    let g = &live.dev.graphs[&pa];
+                    let wrote = |ct: u8| g.nodes.iter().find(|(_, n)| n.sender_account == own && hp_wire::session::ContentObject::decode(&n.content).unwrap().ctype == ct).map(|(id, n)| (*id, n.clone())).unwrap();
+                    let (m, t) = (wrote(ctype::MANIFEST), wrote(ctype::TEXT));
+                    assert!(hp_wire::session::ContentObject::decode(&t.1.content).unwrap().parents.contains(&m.0), "the manifest, then the message");
                 }
                 if stage == 3 {
                     eng.commit_and_release();

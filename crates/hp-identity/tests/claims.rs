@@ -247,3 +247,15 @@ fn a_block_takes_the_claims_to_the_account_with_it() {
     assert!(account::unproven(&inv.store).unwrap().is_empty());
     assert_eq!(sessions(&inv.store, &own), 0);
 }
+
+/// A linked device gets nothing of an unproven contact: the id it stands under is this device's own.
+#[test]
+fn a_linked_device_hears_nothing_of_an_unproven_contact() {
+    let (mut inv, bob, mallory) = (Node::new("cl-l", 71), Node::new("cl-l-b", 72), Node::new("cl-l-m", 73));
+    add(&mut inv, &bob);
+    accepted(&mut inv, InviteKind::SingleUse, &in_bobs_name(&mallory, &bob), T0 + 1);
+    let root = inv.account.root_seed(&inv.store, &mut inv.vault, &mut NoAuth).unwrap();
+    let items = hp_identity::transfer::export_state(&inv.store, &inv.account, &root, &manifest(&inv), &account::own_prekey_record(&inv.store).unwrap()).unwrap();
+    let contacts: Vec<[u8; 32]> = items.iter().filter_map(|i| if let hp_wire::devrecord::StateItem::Contact(c) = i { Some(c.account_id) } else { None }).collect();
+    assert_eq!(contacts, [bob.account.account_id]);
+}
