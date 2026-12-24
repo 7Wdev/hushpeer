@@ -1281,6 +1281,15 @@ A contact knows the receiver's address key set, so it can compute every tag and 
 - The five scripts of `m1-scripts/s6`: `made_up_chunks` gives its committed sum. The 39 of `m1-scripts` and `s37` give theirs too. The four new transcripts are with orch only.
 - A look into the owners at each `pending` line: every comment in `gen.py` comes true.
 
+**Sums of the four new scripts** (reference, 2026-12-24). Equal to the Rust side's, made by each on its own (orch: 44 of 44 transcripts agree); written here once both had posted:
+```
+7bf9b46bf2a3abd80e2f449f1dae571f8b12cb6b85090109c63abe9e04b95012  pending_draw.hpt
+853c1c215c8a37d189881307f9af92afccb78a8f83f92f9e9cb2df5b8d234f86  pending_owner.hpt
+11d69f48894da6069e2156ae5e63fd1e16140e67110ff1c4a9de2adbc63101cb  pending_accounts.hpt
+6c781362419576aaeaa4609ad78d2ae355216c57035ab52b02b586f48091b567  pending_ends.hpt
+```
+The Rust side reads Q-HB-1's three points the same way, and the text will say so.
+
 ### Q-HB-1. Readings, none of them in the scripts
 1. **A takeover is decided only when a new fragment comes**, by comparing the bringer's count with the owner's.
    - Suppose a bringer that brought most was stopped (a full share, or a 49th). A third one can then take the object over with fewer, since only the owner's count is compared. A blocked bringer whose share frees later doesn't take it over without a new fragment either.
