@@ -277,4 +277,4 @@ From the text alone: `claude/m1b-cover` `3363617` (M1b §6.1–§6.7, §5.7, §7
 - **A setup's next copy** (§6.7 point 3) waits `d + (x mod (d / 4 + 1))`, with `x` drawn right after `F` and after each copy's fragments. A contact request's setup is copied like any other (Q-CB-11).
 - `sessions_tests.py` covers the list, the merge, the limits, the tags and the drawn times; `sessions_sim.py` finds fragments by byte 0.
 - Four s37 scripts were made again by `sessions_scripts.py`; each case shows the same events as before.
-- The transcripts go to the git-ignored `reference/transcripts/m1b-cover-build/`. Their sums go to orch by message only, until the Rust side has its own.
+- The transcripts go to the git-ignored `reference/transcripts/m1b-cover-build/`. **All 52 sums are equal to the Rust side's, at the first comparison (2026-12-24):** 23 top-level, 16 in s37, 5 in s6, 8 in s8. Both sides made theirs without the other's; they are in the four `transcripts.sha256` files on `orch/cover`.
