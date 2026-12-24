@@ -98,6 +98,9 @@ pub enum Event {
     /// own peer device) about contact `conv`'s conversation. Never in the graph. Not a transcript
     /// record.
     Offer { device: [u8; 16], conv: [u8; 32], ctype: u8, ids: Vec<[u8; 8]> },
+    /// Contact `conv`'s own device `device` sent an object again that is in the graph already, in a
+    /// new envelope. M1a §5.4: its sender may still wait for the receipt. Not a transcript record.
+    Again { device: [u8; 16], conv: [u8; 32], ctype: u8, id: [u8; 8] },
 }
 
 /// The payload of a control object: it may hold secrets (invite seeds, mailbox keys, the own
@@ -2462,6 +2465,8 @@ impl Device {
             self.rows.push(RowChange::Message { conv, id, node });
             self.changed.insert(conv);
             ev.push(Event::Msg { conv, id, content: c, direct, from_peer });
+        } else if from_peer && sender_account == conv {
+            ev.push(Event::Again { device: sender_device, conv, ctype: obj.ctype, id });
         }
     }
 }

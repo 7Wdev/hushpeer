@@ -645,14 +645,15 @@ pub fn apply_held(tx: &Transaction<'_>, conv: &[u8; 16], id: &[u8; 8]) -> Result
 }
 
 /// A delivery or read receipt from the contact for `ids`: the own messages among them move on
-/// to that state, never back. The caller has checked the read-receipt setting.
+/// to that state, never back. The caller has checked the read-receipt setting. The app never sees
+/// this account's identity objects, nor that they arrived (`idsent`).
 pub fn apply_receipts(tx: &Transaction<'_>, conv: &[u8; 16], own_account: &[u8; 32], ids: &[[u8; 8]], read: bool) -> Result<Vec<Effect>, StoreError> {
     let mut fx = Vec::new();
     let st = if read { Delivery::Read } else { Delivery::Delivered };
     for id in ids {
         let n = tx.execute(
-            "UPDATE message SET delivery = ?1 WHERE conv_id = ?2 AND message_id = ?3 AND sender_account_id = ?4 AND delivery < ?1",
-            params![st as i64, &conv[..], &id[..], &own_account[..]],
+            "UPDATE message SET delivery = ?1 WHERE conv_id = ?2 AND message_id = ?3 AND sender_account_id = ?4 AND delivery < ?1 AND content_type < ?5",
+            params![st as i64, &conv[..], &id[..], &own_account[..], ctype::MANIFEST],
         )?;
         if n > 0 {
             fx.push(Effect::State { conv: *conv, id: *id, state: st });
