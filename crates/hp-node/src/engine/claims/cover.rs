@@ -69,11 +69,16 @@ fn what_a_contact_has_not_acked_goes_again_under_its_new_set() {
         let now = w.now;
         w.run();
         let mut rng = TestRng::seeded(5);
-        w.live().send_obj(&ca, ctype::TEXT, b"before".to_vec(), now, &mut rng).unwrap();
+        let l = w.live();
+        let k = l.dev.known.iter().find(|k| k.account == ca).cloned().unwrap();
+        let evs = l.dev.setup(&k, None, now, &mut rng).unwrap();
+        l.emit_rows(&ca, evs);
+        l.send_obj(&ca, ctype::TEXT, b"before".to_vec(), now, &mut rng).unwrap();
         w.run();
         build(&mut w);
         let old = bundles(&mut w);
-        assert!(old.len() >= 20 && old.iter().all(|(_, _, b)| b.is_some()), "a setup and a message");
+        let waiting = old.iter().filter(|b| b.2.is_none()).count();
+        assert!(old.len() >= 20 && waiting == 0, "a setup and a message: {} rows, {waiting} without a bundle", old.len());
         let ids: Vec<[u8; 16]> = old.iter().map(|b| *b.2.as_ref().unwrap().bundle_id()).collect();
         assert!(ids.iter().all(|i| w.live().router.holds(i)));
         let set = new_set(&w, 1);
@@ -181,11 +186,11 @@ fn a_mailbox_is_told_what_was_got_without_an_ack() {
         id
     };
     let told = |w: &mut World, c: &mut Device, rng: &mut TestRng| -> Vec<[u8; 16]> {
-        let frames: Vec<Vec<u8>> = w.live().frames.iter().filter(|(k, _)| *k == L).map(|(_, f)| f.clone()).collect();
-        w.live().frames.clear();
+        let l = w.live();
+        let frames: Vec<Vec<u8>> = std::mem::take(&mut l.tap).into_iter().chain(std::mem::take(&mut l.frames)).filter(|(k, _)| *k == L).map(|(_, f)| f).collect();
         let mut out = Vec::new();
         for f in frames {
-            let Ok(Frame::Flow(env)) = Frame::decode(&f, FrameSize::M) else { continue };
+            let Ok(Frame::Flow(env)) = Frame::decode(FrameSize::M, &f) else { continue };
             for e in c.deliver_flow(900, &env[..ENVELOPE_LEN], now, rng) {
                 if let SEv::Control { ctype: ctype::MAILBOX_FETCHED, payload, .. } = e {
                     out.extend(hp_wire::sync::MailboxFetched::decode(&payload.0).unwrap().bundles);

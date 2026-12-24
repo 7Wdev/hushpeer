@@ -46,11 +46,6 @@ impl Covers {
         let (kind, key) = self.by_tag.get(&tags[0])?;
         Some((Under { kind: *kind, slot0: Some(tags[0]) }, key.uncover(tags, payload)?))
     }
-
-    /// The kind of tag that `tags` name, if the device has it.
-    pub fn kind(&self, slot0: &[u8; 8]) -> Option<CoverKind> {
-        self.by_tag.get(slot0).map(|k| k.0)
-    }
 }
 
 /// The key of the cover for `tag0` under account key `tag_key`: that of a device's tag, or the
