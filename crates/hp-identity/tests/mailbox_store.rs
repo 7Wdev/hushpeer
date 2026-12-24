@@ -718,3 +718,111 @@ fn presence_is_kept_only_for_contacts() {
     assert!(p.uptime() > 0 && p.meet() > 0 && p.internet() == 1000);
     let _ = TestRng::seeded(0);
 }
+
+// ------------------------------------------------- a duty that the owner no longer counts on (§5.4)
+
+/// The owner's next set, `version` with the mailbox keys `keys`, reaches the mailbox. Whether the
+/// duties changed.
+fn owner_set(m: &mut Me, c: &Acc, version: u64, keys: &[u8], now: u64) -> bool {
+    let mut set = account::current_aks(&m.n.store, c).unwrap().unwrap();
+    set.aks_version = version;
+    set.mbox_keys = keys.iter().map(|k| key(*k)).collect();
+    account::accept_contact_aks(&mut m.n.store, c, "C", &set, Some([0xD1; 16]), now, &mut m.n.rng).unwrap();
+    mailbox_store::owner_set(&mut m.n.store, &m.hk, &m.own, c, now, &mut m.n.rng).unwrap()
+}
+
+fn unnamed(m: &Me, now: u64) -> Vec<(Acc, u8)> {
+    mailbox_store::unnamed_owners(&m.n.store, now).unwrap()
+}
+
+fn end(m: &mut Me, c: &Acc, now: u64) -> bool {
+    mailbox_store::end_unnamed(&mut m.n.store, &m.hk, &m.own, c, now, &mut m.n.rng).unwrap()
+}
+
+fn serving(m: &Me) -> bool {
+    mailbox_store::duties(&m.n.store).unwrap()[0].serving
+}
+
+/// Orch (8005549779, point 4): the owner's release was lost. Its next set no longer names the key.
+#[test]
+fn a_duty_whose_release_was_lost_ends_seven_days_after_the_set_that_drops_it() {
+    let mut m = me("mbs-un-release", 190);
+    let c = acc(0xC1);
+    add_contacts(&mut m, &[c]);
+    on_ask(&mut m, &c, &ask(2, 1, 1), T0, u64::MAX, T0);
+    assert!(!owner_set(&mut m, &c, 2, &[1, 5], T0 + DAY), "the owner publishes the key");
+    assert!(!owner_set(&mut m, &c, 3, &[5], T0 + 20 * DAY), "and drops it");
+    assert!(unnamed(&m, T0 + 27 * DAY - 1).is_empty(), "7 days");
+    assert!(!end(&mut m, &c, T0 + 27 * DAY - 1) && serving(&m));
+    // the older sets again, and another one without the key, change nothing about the days
+    assert!(!owner_set(&mut m, &c, 2, &[1, 5], T0 + 21 * DAY));
+    assert!(!owner_set(&mut m, &c, 4, &[6], T0 + 22 * DAY));
+    assert_eq!(unnamed(&m, T0 + 27 * DAY), vec![(c, 2)]);
+    let at = clock(&m);
+    assert!(end(&mut m, &c, T0 + 27 * DAY));
+    assert!(clock(&m) > at, "the own other devices hear of it by the op");
+    assert!(!serving(&m));
+    assert!(unnamed(&m, T0 + 40 * DAY).is_empty() && !end(&mut m, &c, T0 + 40 * DAY), "once");
+}
+
+/// The owner was offline from its ask on: it hasn't published the key, and no set of its says so.
+#[test]
+fn an_owner_away_for_ten_days_after_the_answer_keeps_its_mailbox() {
+    let mut m = me("mbs-un-away", 191);
+    let c = acc(0xC1);
+    add_contacts(&mut m, &[c]);
+    on_ask(&mut m, &c, &ask(0, 1, 1), T0, u64::MAX, T0);
+    // the set held at the ask comes again (another session, another device): it is no newer
+    let v = account::current_aks(&m.n.store, &c).unwrap().unwrap().aks_version;
+    assert!(!owner_set(&mut m, &c, v, &[5], T0 + HOUR));
+    assert!(unnamed(&m, T0 + 10 * DAY).is_empty() && serving(&m));
+    assert!(!owner_set(&mut m, &c, v + 1, &[1], T0 + 10 * DAY), "back: the key is published");
+    assert!(unnamed(&m, T0 + 50 * DAY).is_empty() && serving(&m));
+}
+
+/// The owner rotated and its ask with the new key was lost: the set names a key that this mailbox
+/// doesn't serve. The duty ends, and so the owner hears that nobody does.
+#[test]
+fn a_lost_ask_after_a_rotation_ends_the_old_keys_duty_and_the_new_ask_does_not() {
+    for lost in [true, false] {
+        let mut m = me("mbs-un-rotation", 192);
+        let c = acc(0xC1);
+        add_contacts(&mut m, &[c]);
+        on_ask(&mut m, &c, &ask(0, 1, 1), T0, u64::MAX, T0);
+        owner_set(&mut m, &c, 2, &[1], T0 + HOUR);
+        owner_set(&mut m, &c, 3, &[2], T0 + 7 * DAY);
+        if !lost {
+            // it comes after the set, which it needn't wait for
+            assert_eq!(on_ask(&mut m, &c, &ask(0, 2, 1), T0 + 7 * DAY, u64::MAX, T0 + 8 * DAY), accept(0));
+        }
+        assert_eq!(unnamed(&m, T0 + 14 * DAY).len(), usize::from(lost), "lost {lost}");
+        // the owner's own word is asked for again: the days begin anew with a set after it
+        if lost {
+            assert_eq!(on_ask(&mut m, &c, &ask(0, 1, 1), T0 + 14 * DAY, u64::MAX, T0 + 14 * DAY), accept(0));
+            assert!(unnamed(&m, T0 + 30 * DAY).is_empty(), "the same ask again counts too");
+        }
+    }
+}
+
+/// A higher set that names the key ends the days, and takes up again a duty that ended by them, but
+/// none that the owner itself released.
+#[test]
+fn a_set_that_names_the_key_again_keeps_the_duty_or_takes_it_up_again() {
+    let mut m = me("mbs-un-again", 193);
+    let c = acc(0xC1);
+    add_contacts(&mut m, &[c]);
+    on_ask(&mut m, &c, &ask(0, 1, 1), T0, u64::MAX, T0);
+    owner_set(&mut m, &c, 2, &[5], T0 + DAY);
+    assert!(!owner_set(&mut m, &c, 3, &[5, 1], T0 + 3 * DAY));
+    assert!(unnamed(&m, T0 + 30 * DAY).is_empty() && serving(&m), "the days ended");
+    owner_set(&mut m, &c, 4, &[5], T0 + 31 * DAY);
+    put_item(&mut m, &c, 1, 100, T0 + 31 * DAY, T0 + 60 * DAY);
+    assert!(end(&mut m, &c, T0 + 38 * DAY));
+    assert!(owner_set(&mut m, &c, 5, &[1], T0 + 39 * DAY), "taken up again");
+    assert!(serving(&m) && unnamed(&m, T0 + 80 * DAY).is_empty());
+    assert!(!mailbox_store::duty_tick(&mut m.n.store, &m.hk, &m.own, T0 + 39 * DAY, &mut m.n.rng).unwrap());
+    // released by the owner while the days ran: a late set changes nothing
+    owner_set(&mut m, &c, 6, &[5], T0 + 40 * DAY);
+    assert!(mailbox_store::on_release(&mut m.n.store, &m.hk, &m.own, &c, &MailboxRelease { slot: 0 }, T0 + 41 * DAY, T0 + 41 * DAY, &mut m.n.rng).unwrap());
+    assert!(!owner_set(&mut m, &c, 7, &[1], T0 + 42 * DAY) && !serving(&m));
+}

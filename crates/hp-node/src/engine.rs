@@ -5870,6 +5870,8 @@ impl Live {
     /// devices, or it would never hand over what comes under them. No router step for anyone else.
     fn owner_changed(&mut self, acc: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
         if crate::duty::serves(&self.store, acc) {
+            // it may say that the owner no longer counts on this mailbox (§5.4)
+            self.dirty |= self.duty.owner_set(&mut self.store, &self.account, self.repair.hash_key(), acc, now, rng);
             self.set_duties(now, rng);
         }
     }
@@ -11455,6 +11457,48 @@ mod duty_tests {
         let live = m.e.live.as_mut().unwrap();
         live.own_source(&set.tag_key, T0 + 1_000, &mut *m.e.plat.rng);
         assert_eq!(m.duty_tags(), 4, "still served after a new own set");
+    }
+
+    /// Orch (8005549779, point 4): the owner's newer set doesn't name the duty's key for 7 days. The
+    /// owner hears `accept: false` once, and the duty ends when that is stored; a stop between the
+    /// two tells it once more rather than never. With a set that names the key meanwhile it goes on.
+    #[test]
+    fn an_owner_whose_sets_dropped_this_mailbox_is_told_once_and_then_released() {
+        const DAY: u64 = 24 * HOUR;
+        for stop in [false, true] {
+            let (mut m, b) = serving(if stop { "duty-un-stop" } else { "duty-un" }, 141);
+            let mut set = account::current_aks(&m.e.live.as_ref().unwrap().store, &b).unwrap().unwrap();
+            set.aks_version += 1;
+            set.mbox_keys = vec![SecretKey32::from_bytes([9; 32])];
+            let live = m.e.live.as_mut().unwrap();
+            live.identity_op(IdOp::Control(b, ctype::ADDRESS_KEY_SET, set.encode().unwrap(), None), T0 + DAY, &mut *m.e.plat.rng, &m.ev);
+            let tick = |m: &mut Eng, now: u64| {
+                let live = m.e.live.as_mut().unwrap();
+                let out = live.duty.tick(&mut live.store, &live.account, live.repair.hash_key(), || None, now, &mut *m.e.plat.rng);
+                let said: Vec<MailboxAnswer> = out.sends.iter().filter(|s| s.to == b && s.ctype == ctype::MAILBOX_ANSWER).map(|s| MailboxAnswer::decode(&s.payload).unwrap()).collect();
+                (said, mailbox_store::duties(&live.store).unwrap()[0].serving)
+            };
+            // something of the owner's stays in the bucket, or the released duty would be forgotten
+            let r = m.e.live.as_mut().unwrap().store.relay();
+            let bucket = r.ensure_bucket(hp_store::BucketKind::Mailbox, &b, 1 << 20).unwrap();
+            r.put(bucket, &[1; 16], 0, T0, T0 + 30 * DAY, &[0; 100], hp_store::PutPolicy::Reject).unwrap();
+            assert_eq!(tick(&mut m, T0 + 8 * DAY - 1), (vec![], true), "before the 7 days");
+            let no = MailboxAnswer { slot: 0, accept: false };
+            assert_eq!(tick(&mut m, T0 + 8 * DAY), (vec![no], true), "told first");
+            if stop {
+                let live = m.e.live.as_mut().unwrap();
+                live.duty = crate::duty::Driver::new(&live.store, 1 << 30);
+                assert_eq!(tick(&mut m, T0 + 8 * DAY + 30_000), (vec![no], true), "told again after a stop");
+            }
+            assert_eq!(tick(&mut m, T0 + 8 * DAY + 60_000), (vec![], false), "then released");
+            assert_eq!(tick(&mut m, T0 + 9 * DAY), (vec![], false), "once");
+            // the owner's next set names the key after all: taken up again
+            set.aks_version += 1;
+            set.mbox_keys = vec![SecretKey32::from_bytes([5; 32])];
+            let live = m.e.live.as_mut().unwrap();
+            live.identity_op(IdOp::Control(b, ctype::ADDRESS_KEY_SET, set.encode().unwrap(), None), T0 + 10 * DAY, &mut *m.e.plat.rng, &m.ev);
+            assert_eq!(tick(&mut m, T0 + 20 * DAY), (vec![], true));
+        }
     }
 
     /// Only a contact's ask, answer or release goes to the driver: never the own account's (the

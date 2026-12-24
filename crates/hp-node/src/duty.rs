@@ -126,6 +126,9 @@ pub(crate) struct Driver {
     cap: u64,
     disk_ms: Option<u64>,
     presence_ms: u64,
+    /// Owners who are told that this mailbox has ended their duty (`unnamed_owners`): it ends at the
+    /// next check, when the answer has been stored. A stop in between tells them once more.
+    ending: std::collections::BTreeSet<Acc>,
     /// Contacts → the hour they were last recorded as seen, and whether unmetered (one write an
     /// hour each).
     seen_hour: BTreeMap<Acc, (u64, bool)>,
@@ -140,7 +143,7 @@ impl Driver {
             .ok()
             .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
             .map_or(0, u64::from_be_bytes);
-        Driver { mem: ChoiceMemory::default(), heard: BTreeMap::new(), platform_cap, cap: platform_cap, disk_ms: None, presence_ms, seen_hour: BTreeMap::new() }
+        Driver { mem: ChoiceMemory::default(), heard: BTreeMap::new(), platform_cap, cap: platform_cap, disk_ms: None, presence_ms, ending: Default::default(), seen_hour: BTreeMap::new() }
     }
 
     /// The mailbox storage's total cap now (`mailbox_store::total_cap`).
@@ -176,6 +179,18 @@ impl Driver {
         let Ok(own) = OwnDevices::load(store, account) else { return out };
         // mailbox side: idle owners released, empty released duties forgotten
         out.duties |= mailbox_store::duty_tick(store, hk, &own, now, rng).unwrap_or(false);
+        // owners whose sets no longer name this account's key: told once, by one own device
+        let told = std::mem::take(&mut self.ending);
+        if self.chooser(&own, now) {
+            for (owner, slot) in mailbox_store::unnamed_owners(store, now).unwrap_or_default() {
+                if told.contains(&owner) {
+                    out.duties |= mailbox_store::end_unnamed(store, hk, &own, &owner, now, rng).unwrap_or(false);
+                } else {
+                    out.answer(owner, MailboxAnswer { slot, accept: false });
+                    self.ending.insert(owner);
+                }
+            }
+        }
         // owner side: the choice
         if self.chooser(&own, now)
             && mailbox_store::choice_due(store, now).unwrap_or(false)
@@ -269,6 +284,13 @@ impl Driver {
             _ => {}
         }
         out
+    }
+
+    /// A set or manifest of `owner` was taken (`mailbox_store::owner_set`). Whether the duties
+    /// changed.
+    pub fn owner_set(&mut self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, owner: &Acc, now: u64, rng: &mut dyn CryptoRng) -> bool {
+        let (Some(hk), Ok(own)) = (hk, OwnDevices::load(store, account)) else { return false };
+        mailbox_store::owner_set(store, hk, &own, owner, now, rng).unwrap_or(false)
     }
 
     /// A device of contact `acc` answered or was seen (`unmetered`: over an unmetered internet

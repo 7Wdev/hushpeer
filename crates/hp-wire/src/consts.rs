@@ -728,6 +728,9 @@ pub const REACTION_EMOJI_MAX: usize = 255;
 /// A mailbox releases an owner none of whose devices it has seen for this long (M5a §5.4; §17,
 /// the owner; provisional).
 pub const MAILBOX_OWNER_IDLE: Duration = secs(60 * DAY);
+/// A mailbox ends the duty for an owner whose sets, made since the ask, have not named the duty's
+/// key for this long (M5a §5.4; orch, issue #1, 8005549779, point 4; implementation).
+pub const MAILBOX_UNNAMED_FOR: Duration = secs(7 * DAY);
 /// Largest padded `AccountBackupV2` plaintext (M5a §6.2; §17, the owner: 512 KiB, about 1 300
 /// contacts, 2026-12-12). Sealing
 /// adds `BACKUP_V2_SEAL_OVERHEAD`.

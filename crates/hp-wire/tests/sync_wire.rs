@@ -822,6 +822,7 @@ fn sync_list_padding() {
 fn constants() {
     const DAY: u64 = 86_400;
     assert_eq!(MAILBOX_OWNER_IDLE, Duration::from_secs(60 * DAY));
+    assert_eq!(MAILBOX_UNNAMED_FOR, Duration::from_secs(7 * DAY));
     assert_eq!(SYNC_TOMBSTONE, Duration::from_secs(90 * DAY));
     assert_eq!(MBOX_EXPIRY_JITTER, Duration::from_secs(6 * 3_600));
     assert_eq!(MBOX_HANDOVER_SKIP, 4);
