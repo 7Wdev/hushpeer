@@ -253,3 +253,28 @@ From the spec text only: `claude/m1b-long-silence` `66c37f1` (§3.7 rules 1–7,
 `python sessions_attacks.py [name ...]`: measurements, below in `../QUESTIONS.md`.
 
 `python sessions_scripts.py [--out DIR] [--tdir DIR] [name ...]`: the §13 scripts of those cases go into `docs/spec/m1-scripts/s37/` (committed, with orch's README for the four verbs), the transcripts and their `transcripts.sha256` into the git-ignored `reference/transcripts/m1b-37/`. The sums are not committed: the Rust side makes its own first, and orch compares them with these.
+
+## M1b: the cover and the fragment list in the harness (built 2026-12-24)
+
+From the text alone: `claude/m1b-cover` `3363617` (M1b §6.1–§6.7, §5.7, §7, §10, §13.2), the rulings Q-CB-1 to Q-CB-11 as M1b §6.4–§6.6 and §13.2 put them (`orch/cover` `8b3b61d1` and `9a024618`). The scripts are those of `9a024618`.
+
+- **Envelopes:**
+  - 400 B, byte 0 the type (`0x11` to `0x16`);
+  - a ratchet envelope is `0x11 ‖ hint (8) ‖ C_h (76) ‖ C_b (315)`, with a body of 299 B;
+  - a chunk carries 363 B;
+  - a contact setup is 7 176 B, an invite setup 9 296 B, with a request body of 936 B.
+- **Scripts know no cover.** `EMIT` is the bare envelope.
+  - A `deliver` comes under the tag of its type, or the one `under` names.
+  - The table of §6.7 and the rows of Q-CB-2 decide; what they refuse is `Malformed`.
+- **The fragment list (§6.4):**
+  - fragment 0 checks itself by `object_id` and the others by their 12-byte hashes;
+  - before fragment 0, fragments are held by (type, `object_id`, bringer): 4 for one index, 64 in one object;
+  - when fragment 0 comes, the first that fits the list stays for each index, and the rest leaves `seen_envelope`;
+  - the owner is whoever brought most of what stays, a tie going to the one whose first came first;
+  - an object complete at once takes no place;
+  - requests and invite bundles have 32 places of their own.
+- **Under an invite's tag** messages have 128 places and chunks 1 500, at most half from one bringer.
+- **A setup's next copy** (§6.7 point 3) waits `d + (x mod (d / 4 + 1))`, with `x` drawn right after `F` and after each copy's fragments. A contact request's setup is copied like any other (Q-CB-11).
+- `sessions_tests.py` covers the list, the merge, the limits, the tags and the drawn times; `sessions_sim.py` finds fragments by byte 0.
+- Four s37 scripts were made again by `sessions_scripts.py`; each case shows the same events as before.
+- The transcripts go to the git-ignored `reference/transcripts/m1b-cover-build/`. Their sums go to orch by message only, until the Rust side has its own.
