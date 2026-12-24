@@ -231,8 +231,8 @@ pub fn commit_rows(
                 tx.execute("DELETE FROM fragment WHERE object_id = ?1", params![&k[..]])?;
                 for (i, p) in &f.parts {
                     tx.execute(
-                        "INSERT INTO fragment (object_id, idx, count, total_len, data, arrived_ms, obj, last_tag) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        params![&k[..], i64::from(*i), i64::from(f.count), i64::from(f.total_len), &p[..], f.arrived_ms as i64, i64::from(f.obj), f.last_tag as i64],
+                        "INSERT INTO fragment (object_id, idx, count, total_len, data, arrived_ms, obj, last_tag, first_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![&k[..], i64::from(*i), i64::from(f.count), i64::from(f.total_len), &p[..], f.arrived_ms as i64, i64::from(f.obj), f.last_tag as i64, f.first_ms as i64],
                     )?;
                 }
             }
@@ -430,13 +430,13 @@ fn load_rows(store: &Store, d: &mut Device) -> Result<(), StoreError> {
         }
     }
     {
-        type FragRow = (Vec<u8>, i64, i64, i64, Vec<u8>, i64, i64, i64);
-        let mut st = store.conn().prepare("SELECT object_id, idx, count, total_len, data, arrived_ms, obj, last_tag FROM fragment ORDER BY object_id, idx")?;
+        type FragRow = (Vec<u8>, i64, i64, i64, Vec<u8>, i64, i64, i64, i64);
+        let mut st = store.conn().prepare("SELECT object_id, idx, count, total_len, data, arrived_ms, obj, last_tag, first_ms FROM fragment ORDER BY object_id, idx")?;
         let rows = st.query_map([], |r| -> Result<FragRow, hp_store::sql::Error> {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
         })?;
         for row in rows {
-            let (oid, idx, count, total, data, at, obj, last) = row?;
+            let (oid, idx, count, total, data, at, obj, last, first) = row?;
             let oid: [u8; 8] = arr(&oid, "fragment object_id")?;
             let f = d.fragments.entry(oid).or_insert_with(|| crate::device::FragState {
                 obj: obj as u8,
@@ -445,7 +445,9 @@ fn load_rows(store: &Store, d: &mut Device) -> Result<(), StoreError> {
                 parts: Default::default(),
                 arrived_ms: at as u64,
                 last_tag: last as u64,
+                first_ms: first as u64,
                 from: Default::default(),
+                by: Default::default(),
             });
             f.parts.insert(idx as u8, Box::new(arr(&data, "fragment data")?));
         }

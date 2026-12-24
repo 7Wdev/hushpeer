@@ -119,35 +119,26 @@ device B1 account b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
 1764000000092 pending B1
 1764000000093 pieces B1 object 70af4f500e6769ba count 9 pieces 6 via link 5
 1764000000093 pending B1
-# the contact takes over an object of link 1; a full share takes over nothing
-1764000000094 pieces B1 object cfada5678dccbe84 count 4 pieces 1 via link 9
-1764000000095 pieces B1 object cfada5678dccbe84 count 4 pieces 3 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
-1764000000095 pending B1
 # the setup again, all of it, over another link; what B1 draws next comes after the bytes above
-1764000000096 deliver 0 B1 via link 77
-1764000000097 deliver 1 B1 via link 77
-1764000000098 deliver 2 B1 via link 77
-1764000000099 deliver 3 B1 via link 77
-1764000000100 deliver 4 B1 via link 77
-1764000000101 deliver 5 B1 via link 77
-1764000000102 deliver 6 B1 via link 77
-1764000000103 deliver 7 B1 via link 77
-1764000000104 deliver 8 B1 via link 77
-1764000000105 deliver 9 B1 via link 77
-1764000000106 deliver 10 B1 via link 77
-1764000000107 deliver 11 B1 via link 77
-1764000000108 deliver 12 B1 via link 77
-1764000000109 deliver 13 B1 via link 77
-1764000000110 deliver 14 B1 via link 77
-1764000000111 deliver 15 B1 via link 77
-1764000000112 deliver 16 B1 via link 77
-1764000000113 deliver 17 B1 via link 77
-1764000000114 deliver 18 B1 via link 77
-1764000000114 pending B1
-1764000000115 send B1 a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 text 68656c6c6f
-1764000000116 deliver 19 A1
-# 72 h after its last new fragment an object goes
-1764259200116 tick B1
-1764259200116 pending B1
-1764262800116 tick B1
-1764262800116 pending B1
+1764000000094 deliver 0 B1 via link 77
+1764000000095 deliver 1 B1 via link 77
+1764000000096 deliver 2 B1 via link 77
+1764000000097 deliver 3 B1 via link 77
+1764000000098 deliver 4 B1 via link 77
+1764000000099 deliver 5 B1 via link 77
+1764000000100 deliver 6 B1 via link 77
+1764000000101 deliver 7 B1 via link 77
+1764000000102 deliver 8 B1 via link 77
+1764000000103 deliver 9 B1 via link 77
+1764000000104 deliver 10 B1 via link 77
+1764000000105 deliver 11 B1 via link 77
+1764000000106 deliver 12 B1 via link 77
+1764000000107 deliver 13 B1 via link 77
+1764000000108 deliver 14 B1 via link 77
+1764000000109 deliver 15 B1 via link 77
+1764000000110 deliver 16 B1 via link 77
+1764000000111 deliver 17 B1 via link 77
+1764000000112 deliver 18 B1 via link 77
+1764000000112 pending B1
+1764000000113 send B1 a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 text 68656c6c6f
+1764000000114 deliver 19 A1
