@@ -2068,16 +2068,13 @@ impl Engine {
         }
         let Some(live) = self.live.as_mut() else { return };
         // delivered receipts, batched (RECEIPT_BATCH)
-        let due: Vec<[u8; 32]> = live.receipts.iter().filter(|(_, (t, _))| now >= t + RECEIPT_BATCH.as_millis() as u64).map(|(k, _)| *k).collect();
-        for peer in due {
-            if let Some((_, ids)) = live.receipts.remove(&peer) {
-                for chunk in ids.chunks(50) {
-                    let mut p = vec![chunk.len() as u8];
-                    for i in chunk {
-                        p.extend_from_slice(i);
-                    }
-                    live.send_obj(&peer, ctype::DELIVERED, p, now, &mut *self.plat.rng);
+        for (peer, ids) in live.due_receipts(now) {
+            for chunk in ids.chunks(50) {
+                let mut p = vec![chunk.len() as u8];
+                for i in chunk {
+                    p.extend_from_slice(i);
                 }
+                live.send_obj(&peer, ctype::DELIVERED, p, now, &mut *self.plat.rng);
             }
         }
         // typing shown at most TYPING_TIMEOUT
@@ -4887,6 +4884,16 @@ impl Live {
                     }
                 }
                 SEv::Offer { device, conv, ctype: ct, ids } => self.offer(device, conv, ct, &ids, now),
+                // M1a §5.4: it came again, so its sender has no receipt: the first one was lost
+                SEv::Again { device, conv, ctype: ct, id } => {
+                    self.id_shown.insert((conv, device));
+                    if crate::idsent::needs_receipt(ct) {
+                        let r = self.receipts.entry(conv).or_insert((now, Vec::new()));
+                        if !r.1.contains(&id) {
+                            r.1.push(id);
+                        }
+                    }
+                }
                 SEv::Ephemeral { account, content, .. } => {
                     if let Ok(o) = ContentObject::decode(&content)
                         && o.ctype == ctype::TYPING
@@ -5917,6 +5924,15 @@ impl Live {
         self.sightings.push((acc, false, internet));
     }
 
+    /// The receipts that are due (`RECEIPT_BATCH`), taken. None for a session whose claim nothing has
+    /// proven yet (M1a §6.9): it gets its answers alike whoever it claims to be. They wait for the
+    /// proof, and go with a refusal.
+    fn due_receipts(&mut self, now: u64) -> Vec<([u8; 32], Vec<[u8; 8]>)> {
+        let due = |k: &[u8; 32], t: u64| now >= t + RECEIPT_BATCH.as_millis() as u64 && !self.dev.unproven().contains_key(k);
+        let due: Vec<[u8; 32]> = self.receipts.iter().filter(|(k, (t, _))| due(k, *t)).map(|(k, _)| *k).collect();
+        due.into_iter().filter_map(|k| self.receipts.remove(&k).map(|(_, ids)| (k, ids))).collect()
+    }
+
     /// M1a §6.9: the unproven contacts as the store has them. One that is gone there (refused, 7
     /// days over, its account blocked, or a fifth claim to the same account) leaves the session
     /// layer in the same step, or the next commit would write its session back.
@@ -5927,6 +5943,7 @@ impl Live {
         for c in &gone {
             self.dev.forget_account(c, None);
             self.contacts.remove(c);
+            self.receipts.remove(c);
             self.out.retain(|r| r.to_account.as_ref() != Some(c));
             self.dirty = true;
         }
@@ -5963,6 +5980,12 @@ impl Live {
                 r.to_account = Some(p.to);
             }
             if p.from != p.to {
+                if let Some((at, ids)) = self.receipts.remove(&p.from) {
+                    self.receipts.entry(p.to).or_insert((at, Vec::new())).1.extend(ids);
+                }
+                if self.id_shown.remove(&(p.from, p.device)) {
+                    self.id_shown.insert((p.to, p.device));
+                }
                 self.move_bindings(&p.from, &p.to, now, rng);
                 if let Some(c) = self.contacts.remove(&p.from) {
                     self.contacts.entry(p.to).or_insert(c);
@@ -6405,6 +6428,7 @@ impl Live {
                                 // or the next commit would write them back
                                 Ok(Err(_)) => {
                                     forget_account(&self.store, &mut self.dev, &peer);
+                                    self.receipts.remove(&peer);
                                     self.dirty = true;
                                 }
                                 Err(_) => {}
@@ -16987,8 +17011,25 @@ mod identity_receipt_tests {
         x.eng.live.as_mut().unwrap().receipts.clear();
         let ids: Vec<[u8; 8]> = [ctype::MANIFEST, ctype::PREKEY, ctype::ADDRESS_KEY_SET].map(|ct| x.p_says(ct, vec![1; 900])).to_vec();
         let peer = x.p.account;
-        assert_eq!(x.live().receipts.get(&peer).map(|r| r.1.clone()), Some(ids));
+        assert_eq!(x.live().receipts.get(&peer).map(|r| r.1.clone()), Some(ids.clone()));
+        // the receipt was lost, and the record comes again: E says so again, once, and shows it twice
+        let live = x.eng.live.as_mut().unwrap();
+        assert!(live.due_receipts(T).is_empty(), "a second later");
+        assert_eq!(live.due_receipts(T + 1000), vec![(peer, ids.clone())]);
+        let own = live.account.account_id;
+        let content = x.p.graphs[&own].nodes[&ids[1]].content.clone();
+        let device = known(&x.live().dev).device_id;
+        let evs = x.p.resend_to(&own, &content, &[device], T, &mut x.rng).unwrap();
+        let shown = |x: &Pair| x.live().store.conn().query_row("SELECT count(*) FROM message WHERE content_type = ?1", [ctype::PREKEY], |r| r.get::<_, i64>(0)).unwrap();
+        let before = shown(&x);
+        for _ in 0..2 {
+            x.e_hears(&evs);
+            assert_eq!(x.live().receipts.get(&peer).map(|r| r.1.clone()), Some(vec![ids[1]]), "not for the same envelopes twice");
+        }
+        assert_eq!(shown(&x), before, "one record");
         x.end();
+    }
+}
 
 /// M5a §2.5 step 6, the session rule (orch 7931981588, confirmed 7949035427 and 7951587530): an
 /// own-device op that gives this device a contact's device it can set up with makes it set up a

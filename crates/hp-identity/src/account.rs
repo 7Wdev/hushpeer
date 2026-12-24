@@ -1675,6 +1675,8 @@ fn prove_in(tx: &Transaction<'_>, c: &Claim, device: &[u8; DEVICE_ID_LEN]) -> Re
     // the session brings its number along when it is loaded or added under `to` (M1b §3.7)
     tx.execute("DELETE FROM session_number WHERE account_id = ?1", [from])?;
     tx.execute("UPDATE OR REPLACE contact_endpoint SET account_id = ?2 WHERE account_id = ?1", params![from, to])?;
+    // nothing that waits for a receipt goes to it before (§5.4); what is there goes along all the same
+    tx.execute("UPDATE OR REPLACE identity_sent SET account_id = ?2 WHERE account_id = ?1", params![from, to])?;
     // the way to the invite's tag while this account's own invite is being joined stays
     let joining: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM joining WHERE inviter_account = ?1 AND state < 4)", [to], |r| r.get(0))?;
     if joining {

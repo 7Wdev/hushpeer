@@ -399,6 +399,16 @@ fn what_goes_out_does_not_tell_whether_the_claimed_account_is_a_contact() {
             tags.sort();
             let bound = l.bound.len();
             seen.push((out, tags, bound, w.acks));
+            // the manifest it claims to have, read but not yet judged, and then refused: no receipt
+            // says which of the three it was (M1a §5.4)
+            let manifest = manifest_of(&w.c);
+            let evs = m.says(&mut w, ctype::MANIFEST, manifest);
+            w.deliver(&evs);
+            let later = w.now + 60_000;
+            assert_eq!(w.live().receipts.len(), 1, "control: read");
+            assert!(w.live().due_receipts(later).is_empty(), "none before the claim is settled");
+            w.run();
+            assert!(w.live().receipts.is_empty(), "nor for a refused one");
         }
         assert_eq!(seen[0].2, 1, "control: the link is bound to the unproven device, as in any first contact");
         assert!(seen[0].3 >= 4, "control: what it sent is acknowledged ({})", seen[0].3);
@@ -473,6 +483,9 @@ fn a_contact_that_comes_with_a_new_device_is_the_same_contact() {
                 let (texts, claims) = w.told();
                 assert_eq!((texts.len(), claims), (2, vec![true]), "{ctx}");
                 assert_eq!(w.live().bound.get(&LINK), Some(&(ca, nd)), "{ctx}: the link is its device's");
+                // its manifest too, which came before the claim was proven, has its receipt (M1a §5.4)
+                let (l, later) = (w.live(), T0 + 60_000);
+                assert_eq!(l.due_receipts(later).iter().map(|r| (r.0, r.1.len())).collect::<Vec<_>>(), vec![(ca, 4 + usize::from(set_first))], "{ctx}");
             }
             assert_eq!(w.count("SELECT count(*) FROM contact WHERE length(?1) > 0", &[1]), 1, "{ctx}: one contact");
             assert_eq!(account::load_manifest(&w.live().store, &ca).unwrap().unwrap().1, m2);
