@@ -213,6 +213,34 @@ fn a_setup_from_a_blocked_account_is_not_held() {
     assert_eq!(w.b.held_setups(), 0);
 }
 
+/// Whatever becomes of a setup that opened, it was for this device (`setup_opened`): only one that
+/// doesn't open says otherwise.
+#[test]
+fn a_setup_that_opened_says_so_whatever_becomes_of_it() {
+    let mut w = World::new();
+    w.b.block(C);
+    let opened = |w: &mut World, mut n: Device, seed: u64, to: &Known| {
+        let mut rn = Drbg::new(seed, "N");
+        n.known = vec![to.clone()];
+        let ev = n.setup(to, None, T0, &mut rn).unwrap();
+        let got = w.deliver(&ev, T0);
+        (*results(&got).last().unwrap(), w.b.setup_opened())
+    };
+    let b = known(&w.b);
+    assert_eq!(opened(&mut w, dev(3, A), 1, &b), ("held", true));
+    assert_eq!(opened(&mut w, dev(3, A), 2, &b), ("HoldFull", true), "a second one for the same device");
+    // the id of a device that is known, with other keys
+    let wrong = Device::new(A, [1; 16], XWingSecretKey::from_seed(SecretBytes::from_array([77; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([78; 32])));
+    assert_eq!(opened(&mut w, wrong, 3, &b), ("KeyConfirmationFailed", true));
+    assert_eq!(opened(&mut w, dev(5, C), 4, &b), ("UnknownInitiator", true), "blocked");
+    assert_eq!(opened(&mut w, dev(6, [0xD; 32]), 5, &b), ("UnknownInitiator", true), "unknown");
+    assert_eq!(opened(&mut w, dev(1, A), 6, &b), ("ok", true));
+    let other = known(&dev(7, B));
+    assert_eq!(opened(&mut w, dev(1, A), 7, &other), ("BadIdentityBlock", false), "for another device");
+    let ev = w.b.deliver(999, &[7; 408], T0, &mut Drbg::new(8, "x"));
+    assert!(!results(&ev).is_empty() && !w.b.setup_opened(), "it speaks of the last envelope");
+}
+
 #[test]
 fn a_manifest_that_does_not_list_the_device_leaves_it_held_until_it_expires() {
     let mut w = World::new();

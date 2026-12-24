@@ -384,7 +384,10 @@ H  hold      otherwise
 
 `B` runs admission (§10.3), then:
 
-- if `mine(x)` matches an own device or account tag: hand the envelope to `hp-session` **whatever its header expiry** *(C3)*. If it decrypts, the ack is produced (§4.2) and `x` is not stored. If not (a false positive, or held for a later setup), `x` is stored as a carried bundle, and only while its header expiry has not passed (at most 72 h, M5a §5.3);
+- if `mine(x)` matches an own device or account tag: hand the envelope to `hp-session` **whatever its header expiry** *(C3)*. If it decrypts, the ack is produced (§4.2) and `x` is not stored. If not (a false positive, or held for a later setup), `x` is stored as a carried bundle, and only while its header expiry has not passed (at most 72 h, M5a §5.3).
+  - **Such a copy is not `mine(x)` in §7.2,** so R, G, L, F and D apply to it as to any other, with the copies it came with, from the end of its mix delay *(orch, issue #1, 8014342168)*. As built until 2026-12-24 it was listed in the summary but offered to nobody, so whoever gave it by R, without knowing whose it is, could see that it went no further. The receiver can't tell R from D, and needn't: with one copy only F, L and D are left. Whoever gets it so offers it back once, by D, since this device's filter has the tag; it is refused as a copy that is here.
+  - *Exception:* one on a private tag (M4 §6.2) stays. Only this device's anchors get it from its sender, so whoever got it from here would know the inviter.
+  - *What stays visible:* a bundle that the session took goes no further either. Two neighbours that compare notes can see that much of every bundle that was received, until its ack comes round;
 - if `mine(x)` matches a served mailbox tag: store it in the mailbox store, with expiry `arrival + 30 d`;
 - otherwise: store it in the relay store.
 

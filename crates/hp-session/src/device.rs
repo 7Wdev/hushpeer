@@ -344,6 +344,8 @@ pub struct Device {
     /// Something left a hold or a pointer came since the last `take_made_room`. Not stored, so set
     /// at a start: a stop may have come in between.
     made_room: bool,
+    /// The last envelope completed a setup that opened (`setup_opened`). Not stored.
+    setup_opened: bool,
     pub graphs: BTreeMap<[u8; 32], Graph>,
     /// Conversations whose order changed since the last `take_changed`.
     changed: BTreeSet<[u8; 32]>,
@@ -543,6 +545,7 @@ impl Device {
             chunks: BTreeMap::new(),
             pointers: BTreeMap::new(),
             made_room: true,
+            setup_opened: false,
             graphs: BTreeMap::new(),
             changed: BTreeSet::new(),
             decrypted: 0,
@@ -1953,7 +1956,16 @@ impl Device {
         }
     }
 
+    /// Whether the last envelope completed a setup that opened with this device's keys, whatever
+    /// became of it: a session, held, refused, or no place to hold it. It was for this device then,
+    /// and nobody else can use it. So the driver treats it as consumed in every case: the claimed
+    /// account says which of these it is, and whoever made the setup must not see it (M5a §2.5).
+    pub fn setup_opened(&self) -> bool {
+        self.setup_opened
+    }
+
     fn deliver_inner(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, hold: bool) -> Vec<Event> {
+        self.setup_opened = false;
         let mut ev = Vec::new();
         let h = envelope_hash(env);
         if self.seen_env.contains_key(&h) {
@@ -2168,6 +2180,11 @@ impl Device {
         }
         let mut rec = Vec::new();
         let opened = setup::respond_or_claim(setup, &BKeys { d: self }, psk, now_ms, rng, &mut Rec(&mut rec));
+        // its identity block opened, unless it says one of these (a malformed setup never gets there)
+        self.setup_opened = match &opened {
+            Ok(_) => true,
+            Err(e) => !matches!(e, SessionError::NoPrekey | SessionError::BadIdentityBlock) && hp_wire::session::SetupMessage::decode(setup).is_ok(),
+        };
         match opened {
             // M5a §2.5: a device of a known account that its manifest does not list yet: held
             // sealed until a manifest lists it (`open_held_setups`), not refused

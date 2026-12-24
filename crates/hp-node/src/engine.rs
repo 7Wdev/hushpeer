@@ -4568,7 +4568,9 @@ impl Live {
                     // answer the router for every delivered bundle (after the commit): consumed
                     // ones with their ack secret (or none: chunks, fragments), failed ones are kept
                     let got = |r: &[&str]| evs.iter().any(|e| matches!(e, SEv::Recv { tag: t, result } if *t == tag && r.contains(result)));
-                    let taken = if got(&["ok", "held", "dup"]) {
+                    // a setup that opened was for this device, whatever became of it: how it is carried
+                    // on must not say whether the account it claims is a contact here
+                    let taken = if self.dev.setup_opened() || got(&["ok", "held", "dup"]) {
                         Taken::Yes
                     } else if got(&["HoldFull"]) {
                         Taken::NoRoom
@@ -11350,6 +11352,66 @@ mod duty_tests {
         }
         out.sort_by_key(|(row, _, _)| *row);
         out.into_iter().map(|(_, b, _)| b).collect()
+    }
+
+    /// A contact M that has this device's tags can send it a setup in another account's name. Whether
+    /// that account is a contact here, blocked, or not known, whether the hold is full or the device
+    /// it claims is one of the contact's: the router does the same with every one of the bundles
+    /// (orch, issue #1, 8015953990 point 2). Before, only those of a contact's name left the store,
+    /// and the next summary said so. One that opens with nothing here is carried on.
+    #[test]
+    fn a_setup_in_anothers_name_does_not_show_whether_that_is_a_contact() {
+        use hp_session::{Device, Known};
+        use hp_wire::{BundleFields, BundleKind, Payload};
+        let key = |i: u8| SecretBytes::<32>::from_array([i; 32]);
+        let device = |acc: [u8; 32], i: u8| Device::new(acc, [i; 16], hp_crypto::XWingSecretKey::from_seed(key(i)), 1, hp_crypto::XwhSecretKey::from_seed(key(i ^ 0x80)));
+        let known = |d: &Device| {
+            let (spk_id, spk_pub) = d.spk_public();
+            Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
+        };
+        let (contact, blocked, unknown) = ([0x81u8; 32], [0x82; 32], [0x83; 32]);
+        let mut m = engine("others-name", 171);
+        let live = m.e.live.as_mut().unwrap();
+        live.dev.known.push(known(&device(contact, 1)));
+        live.dev.known.push(known(&device(blocked, 2)));
+        live.dev.block(blocked);
+        let me = known(&live.dev);
+        let tag0 = outbound::device_tag(&SecretBytes::from_array(*account::own_aks(&live.store, &live.account).unwrap().tag_key.expose_secret()), &me.device_id, T0);
+        let mut rng = TestRng::seeded(172);
+        let mut seed = 0;
+        // what the router has of each bundle of the setup afterwards, and what the session said
+        let mut run = |m: &mut Eng, acc: [u8; 32], dev: u8, to: &Known| {
+            // M's own keys, whoever's device it claims to be
+            seed += 1;
+            let mut a = Device::new(acc, [dev; 16], hp_crypto::XWingSecretKey::from_seed(key(0x40 + seed)), 1, hp_crypto::XwhSecretKey::from_seed(key(0xC0 + seed)));
+            a.known = vec![to.clone()];
+            let mut left = Vec::new();
+            for e in a.setup(to, None, T0, &mut rng).unwrap() {
+                let SEv::Emit { envelope, .. } = e else { continue };
+                let tags = [tag0, [1; 8], [2; 8], [3; 8], [seed; 8]];
+                let mut b = Bundle::new(BundleKind::Msg, BundleFields { priority: 2, hops_left: 32, copies: 4, expiry: ((T0 + 86_400_000) / 60_000) as u32, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(envelope)) }).unwrap();
+                b.set_postage_nonce(hp_crypto::postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
+                let id = *b.bundle_id();
+                let live = m.e.live.as_mut().unwrap();
+                let outs = live.router.step(RIn::OracleBundle { bundle: b }, T0, &mut TestRng::seeded(1));
+                live.handle_router(outs, T0, &mut TestRng::seeded(2));
+                m.e.commit_and_release();
+                let live = m.e.live.as_mut().unwrap();
+                left.push((live.router.holds(&id), live.router.no_room().len()));
+            }
+            (left, m.e.live.as_ref().unwrap().dev.held_setups())
+        };
+        let (consumed, held) = run(&mut m, contact, 11, &me);
+        assert_eq!(held, 1, "control: held for the contact's next manifest");
+        assert!(consumed.iter().all(|x| *x == (false, 0)), "control: {consumed:?}");
+        for (name, acc, dev) in [("a second one for the same device", contact, 11), ("the contact's own device", contact, 1), ("a blocked account's device", blocked, 2), ("a new device of a blocked account", blocked, 12), ("nobody known", unknown, 13)] {
+            let (left, held) = run(&mut m, acc, dev, &me);
+            assert_eq!(held, 1, "control: {name} is not held");
+            assert_eq!(left, consumed, "{name}");
+        }
+        // one that is for another device's keys opens nothing here
+        let (left, _) = run(&mut m, contact, 14, &known(&device([0x84; 32], 20)));
+        assert_eq!(left.last(), Some(&(true, 0)), "carried on");
     }
 
     /// Orch's condition (M5a §5.3): a mailbox lists the mailbox tags of the owner it serves in its

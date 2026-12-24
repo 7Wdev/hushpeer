@@ -1358,8 +1358,14 @@ impl Router {
     /// again with a new mailbox key, or released this mailbox. It goes to the owner's devices by
     /// D′ only. By the other cases it would leave the bucket with the first neighbour that claims
     /// one of its tags (every contact of the owner can).
+    ///
+    /// Nor is a relay copy on one of this device's own tags (M2 §7.4): it is here because the session
+    /// didn't take it, and it is carried on as any other. Before, it was listed but offered to
+    /// nobody, so whoever had given it without knowing whose it is could tell by watching. Not one
+    /// on a private tag (M4 §6.2): only this device's anchors have it from its sender, so whoever
+    /// got it from here would know that this device is the inviter.
     fn mine_held(&self, id: &[u8; 16], h: &Held) -> Option<Mine> {
-        if self.cloaked.contains(id) {
+        if self.cloaked.contains(id) || h.store == StoreKind::Relay && !self.private.contains(&h.bundle.tags()[0]) {
             return None;
         }
         if matches!(h.store, StoreKind::Mailbox(_)) {
@@ -1818,8 +1824,15 @@ impl Router {
                 {
                     let q = self.quotas();
                     let mut ev = Vec::new();
-                    if matches!(self.stores.admit(bundle_id, h, &q, &mut ev), crate::store::Admit::Stored) && no_room {
-                        self.no_room.insert(bundle_id);
+                    let eligible = h.eligible_at_ms;
+                    if matches!(self.stores.admit(bundle_id, h, &q, &mut ev), crate::store::Admit::Stored) {
+                        if no_room {
+                            self.no_room.insert(bundle_id);
+                        }
+                        // as every relay copy that has just come: decided once its mix delay ends
+                        if self.p.m3_f {
+                            self.arrived.push((eligible, bundle_id));
+                        }
                     }
                     for id in ev {
                         out.push(Output::Event(RouteEvent::Evicted { bundle_id: id }));
