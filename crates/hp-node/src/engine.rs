@@ -2495,9 +2495,7 @@ impl Engine {
                 } else {
                     live.typing_sent.remove(&peer);
                 }
-                if let Some(links) = &self.links {
-                    live.send_typing(&peer, on, now, rng, links);
-                }
+                live.send_typing(&peer, on, now, rng);
             }
             Command::SetDisappearing { conv, seconds } => {
                 let Some(peer) = live.peer_of(&conv.0) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "conversation") };
@@ -4612,7 +4610,9 @@ impl Live {
         self.out.extend(rows);
     }
 
-    fn send_typing(&mut self, peer: &[u8; 32], on: bool, now: u64, rng: &mut dyn CryptoRng, links: &ManagerHandle) {
+    /// The frames go after the commit that stores the sessions' steps: one that went before it was
+    /// lost to a stop or a failed commit, and the next message had its key again.
+    fn send_typing(&mut self, peer: &[u8; 32], on: bool, now: u64, rng: &mut dyn CryptoRng) {
         let Some(k) = self.contacts.get(peer).and_then(|c| c.tag_key.as_ref()) else { return };
         let devs: Vec<[u8; 16]> = self.dev.known.iter().filter(|x| &x.account == peer).map(|x| x.device_id).collect();
         let tags: Vec<[u8; 8]> = devs.iter().map(|d| outbound::device_tag(k, d, now)).collect();
@@ -4623,16 +4623,8 @@ impl Live {
         let c = ContentObject { ctype: ctype::TYPING, sent_ms: now, parents: Vec::new(), payload: vec![u8::from(on)] };
         let Ok(evs) = self.dev.send_ephemeral(peer, &c, now, rng) else { return };
         self.dirty = true;
-        for e in evs {
-            if let SEv::Emit { envelope, .. } = e
-                && let Ok(pt) = Frame::Flow(envelope.to_vec()).encode(FrameSize::M)
-                && let Ok(pt) = <[u8; FRAME_M_PLAIN]>::try_from(pt.as_slice())
-            {
-                for l in &targets {
-                    links.send(*l, Box::new(pt));
-                    self.stats_flow += 1;
-                }
-            }
+        for pt in flow_frames(evs).0 {
+            self.sync_frames.extend(targets.iter().map(|l| (*l, pt.clone())));
         }
     }
 
@@ -17116,5 +17108,86 @@ mod contact_setup_tests {
         assert!(contact_setups(&o.store_n, &own, &mut o.dev_n, &[ca], now, &mut o.rng).is_empty(), "blocked, by an op");
         assert!(o.dev_n.active_session(&ca, &c.acc.device.device_id).is_none());
         cleanup(o, c);
+    }
+}
+
+/// M3 §6.7: when typing's frames leave.
+#[cfg(test)]
+mod typing_step_tests {
+    use super::own_fixture::{B, BD, T0};
+    use super::revoke_step_tests::{start, world};
+    use super::*;
+    use hp_crypto::test_rng::TestRng;
+
+    const NOW: u64 = T0 + 60_000;
+
+    /// They wait for the commit that stores the sessions' steps. After a failed commit, or a stop
+    /// before it, nothing is out that shares its message key with the next message.
+    #[test]
+    fn typing_goes_out_after_its_commit() {
+        let mut w = world("ty-commit", 216);
+        let vault = std::mem::replace(&mut w.o.vault_e, hp_platform::InMemoryVault::new(&mut TestRng::seeded(1)));
+        let (mut eng, rt, _mer, _evr) = start(&w.o.dirs[0], Box::new(vault), NOW, 3);
+        let key = || SecretBytes::from_array([0x6B; 32]);
+        eng.live.as_mut().unwrap().contacts.get_mut(&B).unwrap().tag_key = Some(key());
+        // B has answered, so the session is established
+        let own = (w.o.e.account_id, w.o.e.device.device_id);
+        let c = ContentObject { ctype: ctype::TEXT, sent_ms: NOW, parents: vec![], payload: b"hello".to_vec() };
+        for e in w.dev_b.send_content(&own.0, &c, NOW, &mut w.o.rng).unwrap() {
+            if let SEv::Emit { envelope, to: Some(t) } = e
+                && (t.account, t.device) == own
+            {
+                let live = eng.live.as_mut().unwrap();
+                live.dev.deliver(900_000 + live.next_tag, &envelope, NOW, &mut *eng.plat.rng);
+                live.dirty = true;
+            }
+        }
+        // a link whose other end listens for B's tag
+        let mut b = Router::new(RouteParams::production(), NOW);
+        b.step(RIn::SetSources { own: TagSource { tag_key: key(), device_id: BD }, duties: vec![] }, NOW, &mut w.o.rng);
+        b.step(RIn::LinkUp { link: 7, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, NOW, &mut w.o.rng);
+        eng.link(LinkEvent::Up { id: 7, peer: [7; 32], link_secret: [7; 32], rtt_ms: 1, metered: false, kind: hp_link::LinkKind::Lan, dialed: true }, NOW);
+        // the `Flow` frames E sends until neither end has any more frames
+        let mut flows = |eng: &mut Engine| {
+            let mut n = 0;
+            loop {
+                eng.commit_and_release();
+                let out = std::mem::take(&mut eng.live.as_mut().unwrap().tap);
+                let mut any = !out.is_empty();
+                for (_, pt) in out {
+                    match Frame::decode(FrameSize::M, &pt).unwrap() {
+                        Frame::Flow(_) => n += 1,
+                        Frame::Control(c) if c.first() != Some(&hp_wire::route::CHANNEL_ROUTE) => {}
+                        _ => {
+                            b.step(RIn::Frame { link: 7, plaintext: pt }, NOW, &mut w.o.rng);
+                        }
+                    }
+                }
+                for o in b.step(RIn::Pull { link: 7, max_frames: 1000 }, NOW, &mut w.o.rng) {
+                    if let ROut::Frame { plaintext, .. } = o {
+                        any = true;
+                        eng.link(LinkEvent::Frame { id: 7, plain: Box::new(plaintext[..].try_into().unwrap()) }, NOW);
+                    }
+                }
+                if !any {
+                    return n;
+                }
+            }
+        };
+        assert_eq!(flows(&mut eng), 0);
+        let types = |eng: &mut Engine, on| eng.input(EngineInput::Command(1, Command::SetTyping { conv: api::ConvId(conv_of(&B)), on }));
+        types(&mut eng, true);
+        {
+            let live = eng.live.as_mut().unwrap();
+            assert!(live.tap.is_empty() && live.sync_frames.len() == 1, "held for the commit");
+            live.store.conn().execute_batch("CREATE TEMP TRIGGER i1 BEFORE UPDATE ON main.session BEGIN SELECT RAISE(ABORT, 'injected'); END; CREATE TEMP TRIGGER i2 BEFORE INSERT ON main.session BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+        }
+        eng.commit_and_release();
+        eng.live.as_ref().unwrap().store.conn().execute_batch("DROP TRIGGER i1; DROP TRIGGER i2").unwrap();
+        assert_eq!(flows(&mut eng), 0, "a failed commit has sent nothing");
+        types(&mut eng, false);
+        assert_eq!(flows(&mut eng), 1, "control");
+        drop((eng, rt));
+        w.o.cleanup();
     }
 }
