@@ -552,7 +552,7 @@ struct Live {
     /// The link of the `Flow` frame the session is opening now.
     flow_link: Option<u64>,
     /// The node keys of contact devices with a direct internet link (`NetEvent::ContactEndpoint`).
-    contact_node: HashMap<DevKey, [u8; 32]>,
+    contact_node: BTreeMap<DevKey, [u8; 32]>,
     /// M5a §4.6: the `PAIR_KEY`s own devices sent, for `Engine::pair_step`.
     pair_in: Vec<([u8; 16], hp_session::ControlPayload)>,
     /// The own other devices that something came from in this step.
@@ -1266,7 +1266,7 @@ impl Engine {
             keeper: Default::default(),
             backup_held: BTreeMap::new(),
             flow_link: None,
-            contact_node: HashMap::new(),
+            contact_node: BTreeMap::new(),
             pair_in: Vec::new(),
             pair_from: BTreeSet::new(),
             pair_changes: Vec::new(),
@@ -4221,7 +4221,7 @@ impl Live {
             let gone: BTreeSet<[u8; 32]> = accs.into_iter().filter(|a| self.dev.blocked.contains(a) || (!self.dev.known.iter().any(|k| k.account == *a) && !self.in_first_contact(a))).collect();
             self.hinted.retain(|(a, _)| !gone.contains(a));
         }
-        let keys: BTreeSet<DevKey> = self.bound.values().chain(self.lost_bound.values().map(|(k, _)| k)).chain(self.node_of.keys()).copied().collect();
+        let keys: BTreeSet<DevKey> = self.bound.values().chain(self.lost_bound.values().map(|(k, _)| k)).chain(self.node_of.keys()).chain(self.contact_node.keys()).copied().collect();
         let gone: BTreeSet<DevKey> = keys.into_iter().filter(|k| !self.may_be_bound(k)).collect();
         if gone.is_empty() {
             return;
@@ -4230,6 +4230,7 @@ impl Live {
         self.bound.retain(|_, k| !gone.contains(k));
         self.lost_bound.retain(|_, (k, _)| !gone.contains(k));
         self.node_of.retain(|k, _| !gone.contains(k));
+        self.contact_node.retain(|k, _| !gone.contains(k));
         self.hinted.retain(|(a, l)| !(links.contains(l) && gone.iter().any(|k| k.0 == *a)));
         for (ls, _) in self.direct_rows.values_mut() {
             if ls.iter().any(|l| !links.contains(l)) {

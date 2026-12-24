@@ -16,6 +16,15 @@
 //! - one whose hold has ended already, or that is over the owner's quota or the store's cap;
 //! - one that comes while [`UNFINISHED_MAX`] others are being put together (offered again later).
 //!
+//! **No owner keeps the others out** (orch, 8023138057): at most [`UNFINISHED_PER_OWNER`] posts of
+//! one owner are kept, its newest in the place of its oldest, on however many links they come. And
+//! when all places are taken, a post that had no new piece for [`UNFINISHED_QUIET_MS`] gives its
+//! place up. What gives its place up is counted on and answered like any refused post.
+//!
+//! A piece is taken from any link of the session, not from a bound one alone: the owner may know
+//! that a link is bound before the mailbox does. Its answer to the mailbox's offer goes as a
+//! message with postage, and the pieces overtake it.
+//!
 //! A retag moves the held set only if it names that very post (by its time; another own device may
 //! have made it): an older set moved to a newer week would shut out a newer post that comes late.
 //!
@@ -36,6 +45,11 @@ type Piece = ([u8; 8], Vec<u8>);
 
 /// Posts put together at once on this device, at most about 4 MiB (node-local; orch, 7969634348).
 pub(crate) const UNFINISHED_MAX: usize = 8;
+/// Of these, posts of one owner (node-local; orch, 8023138057).
+pub(crate) const UNFINISHED_PER_OWNER: usize = 2;
+/// After this long without a new piece a post gives its place to another one, once all are taken
+/// (node-local; orch, 8023138057).
+pub(crate) const UNFINISHED_QUIET_MS: u64 = 60_000;
 
 const WEEK_MS: u64 = 7 * 86_400_000;
 
@@ -101,12 +115,17 @@ struct Unfinished {
     seen: Vec<bool>,
     /// The pieces, by index; `None`: this post will be refused, so nothing of it is kept.
     pieces: Option<Vec<Piece>>,
+    /// The how many-th post it is.
+    nth: u64,
+    /// When its last new piece came.
+    last_ms: u64,
 }
 
 /// The posts being put together, by the link they come on.
 #[derive(Default)]
 pub(crate) struct Keeper {
     posts: BTreeMap<u64, Unfinished>,
+    begun: u64,
 }
 
 impl Keeper {
@@ -125,14 +144,17 @@ impl Keeper {
         if !self.posts.get(&link).is_some_and(same) {
             // a new post: what came of another one on this link is given up
             self.posts.remove(&link);
-            let keep = quota.is_some() && self.kept() < UNFINISHED_MAX && may_come(sets, from.0, &order, now)?;
-            self.posts.insert(link, Unfinished { owner: *from.0, order, seen: vec![false; usize::from(count)], pieces: keep.then(|| vec![Piece::default(); usize::from(count)]) });
+            let keep = quota.is_some() && may_come(sets, from.0, &order, now)? && self.room(from.0, now);
+            self.begun += 1;
+            let pieces = keep.then(|| vec![Piece::default(); usize::from(count)]);
+            self.posts.insert(link, Unfinished { owner: *from.0, order, seen: vec![false; usize::from(count)], pieces, nth: self.begun, last_ms: now });
         }
         let Some(u) = self.posts.get_mut(&link) else { return Ok(None) };
         let i = usize::from(index);
         // `BackupPiece` holds index < count; a piece that comes twice counts once
         let Some(seen) = u.seen.get_mut(i).filter(|s| !**s) else { return Ok(None) };
         *seen = true;
+        u.last_ms = now;
         if let Some(slot) = u.pieces.as_mut().and_then(|v| v.get_mut(i))
             && let Ok(bytes) = p.piece.encode()
         {
@@ -161,6 +183,24 @@ impl Keeper {
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.posts.is_empty()
+    }
+
+    /// Makes room for one more post of `owner`, if there is any to be had.
+    fn room(&mut self, owner: &Acc, now: u64) -> bool {
+        let kept = || self.posts.iter().filter(|(_, u)| u.pieces.is_some());
+        let goes = if kept().filter(|(_, u)| u.owner == *owner).count() >= UNFINISHED_PER_OWNER {
+            kept().filter(|(_, u)| u.owner == *owner).min_by_key(|(_, u)| u.nth)
+        } else if self.kept() < UNFINISHED_MAX {
+            return true;
+        } else {
+            // a clock set back counts as time gone by, or such a post would stay for that long
+            kept().filter(|(_, u)| now.abs_diff(u.last_ms) >= UNFINISHED_QUIET_MS).max_by_key(|(_, u)| now.abs_diff(u.last_ms))
+        };
+        let Some(link) = goes.map(|(l, _)| *l) else { return false };
+        if let Some(u) = self.posts.get_mut(&link) {
+            u.pieces = None;
+        }
+        true
     }
 
     /// How many posts have their pieces kept.

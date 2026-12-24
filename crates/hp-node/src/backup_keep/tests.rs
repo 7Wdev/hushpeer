@@ -233,6 +233,57 @@ fn a_ninth_post_at_once_is_not_kept_but_answered() {
     assert_eq!((last(&mut w, 8), last(&mut w, 9)), (h(wk, T0, 2), h(wk, T0, 2)));
 }
 
+/// Orch (8023138057, point 1): one owner on 8 links with a piece on each keeps nobody else out. Two
+/// of its posts are kept, the newest ones, and each of the others is still answered when it's whole.
+#[test]
+fn one_owner_never_takes_the_places_of_the_others() {
+    let mut w = world("one");
+    let wk = week_of(T0);
+    let mut ps: Vec<Vec<MailboxBackup>> = (0..8).map(|l| post(wk, l + 1, 2)).collect();
+    for l in 0..8u64 {
+        // each a post of its own, made a little later than the one before
+        assert_eq!(w.piece(l, &D1, T0 + l, ps[l as usize].remove(0), Some(Q), T0), None);
+        assert_eq!(w.k.kept(), (l as usize + 1).min(UNFINISHED_PER_OWNER));
+    }
+    let other = [0xB; 32];
+    let p = post(wk, 0x77, 2);
+    let got: Vec<_> = p.into_iter().map(|p| w.k.piece(&mut PieceSets(&mut w.store), 20, (&other, &D2), T0, p, Some(Q), T0).unwrap()).collect();
+    assert_eq!(got, [None, Some(h(wk, T0, 2))], "another owner's post is stored");
+    assert_eq!(w.piece(0, &D1, T0, ps[0].remove(0), Some(Q), T0), Some(MailboxBackupHeld::NONE), "one that gave its place up is answered");
+    assert_eq!(w.piece(7, &D1, T0 + 7, ps[7].remove(0), Some(Q), T0), Some(h(wk, T0 + 7, 2)), "the newest is stored");
+}
+
+/// The same, point 1: with all places taken, a post that has had no new piece for a minute gives its
+/// place up, the one that has been quiet for the longest first. A slow one that sends a piece every
+/// 30 s keeps it, and a piece that has come before is no new one.
+#[test]
+fn a_quiet_post_gives_its_place_up_and_a_slow_one_keeps_it() {
+    let mut w = world("quiet");
+    let wk = week_of(T0);
+    let owner = |i: u64| [i as u8 + 0x20; 32];
+    let put = |w: &mut World, l: u64, i: usize, at: u64| w.k.piece(&mut PieceSets(&mut w.store), l, (&owner(l), &D1), T0, post(wk, l as u8, 5).remove(i), Some(Q), at).unwrap();
+    for l in 0..8 {
+        assert_eq!(put(&mut w, l, 0, T0 + l), None);
+    }
+    // number 0 is slow; number 1 sends the same piece again and again
+    for (i, at) in [(1, 30_000), (2, 60_000)] {
+        put(&mut w, 0, i, T0 + at);
+        put(&mut w, 1, 0, T0 + at);
+        for l in 2..8 {
+            put(&mut w, l, i, T0 + at - 10 + l);
+        }
+    }
+    // a ninth comes while only number 1 has been quiet for a minute
+    assert_eq!(put(&mut w, 8, 0, T0 + 60_001), None);
+    assert_eq!(w.k.kept(), UNFINISHED_MAX);
+    // a tenth finds no quiet one
+    assert_eq!(put(&mut w, 9, 0, T0 + 60_002), None);
+    for (l, held) in [(0, true), (1, false), (2, true), (8, true), (9, false)] {
+        let last: Vec<_> = (0..5).filter_map(|i| put(&mut w, l, i, T0 + 90_000)).collect();
+        assert_eq!(last, [if held { h(wk, T0, 5) } else { MailboxBackupHeld::NONE }], "post {l}");
+    }
+}
+
 /// Until the relay store has whole sets: a stop at any step of the change leaves the old set, the
 /// new one, or none, never a mixture that is taken for a set.
 #[test]
