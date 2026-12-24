@@ -256,6 +256,7 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
 /// when this one does not list their sender, also those its version reaches: the version only
 /// makes a set usable once its sender is still listed (step 6a); the rest of the waiting sets that
 /// it reaches become usable. Returns the devices whose records were stored.
+#[allow(clippy::too_many_arguments)]
 fn store_manifest_in(tx: &Transaction<'_>, sealer: &ColumnSealer, m: &Manifest, bytes: &[u8], old: Option<&Manifest>, removed: &[[u8; DEVICE_ID_LEN]], contact: bool, now_ms: u64) -> Result<Vec<[u8; DEVICE_ID_LEN]>> {
     tx.execute(
         "INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
