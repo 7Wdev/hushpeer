@@ -381,7 +381,7 @@ loop:
 | `expiry` | `now + 72 h` |
 | tag slot 0 | the recipient device's current device tag (from its address key set). Content chunks: the account tag. Contact requests and invite bundles: `invite_tag`. |
 | tag slots 1–3 | random (Q3) |
-| tag slot 4 | `ack_commit` (ratchet envelopes and fragments), otherwise random |
+| tag slot 4 | `ack_commit` (ratchet envelopes and fragments; of the ack for this slot 0, M1b §6.7), otherwise random |
 | postage | `POSTAGE_BITS_MSG` (22), minted on `spawn_blocking`. Invite and request bundles use `postage_bits_for(kind)` (M1a). |
 
 The builder is one pure function, `hp_node::outbound::build(envelope, dest, now, rng) -> Bundle`, which replaces the M2 simulator's copy. `hp-sim` switches to it in the same change, and its A1 result hash must not change; if it does, the difference is reported.

@@ -172,7 +172,7 @@ positions(tag, p)  = [ u16_be(h[2i .. 2i+2]) & 0x7FFF  for i in 0..4 ]     (15-b
 
 ### 4.1 Commit
 
-- `ack_commit = BLAKE3(ack_secret)[0..8]`, written in tag slot 4 (the fifth slot).
+- `ack_commit = BLAKE3(ack_secret)[0..8]`, written in tag slot 4 (the fifth slot). *(2026-12-24, text for review, with the cover, M1b §6.7: the envelope's secret goes through slot 0 first, `ack_t = DERIVE(SESSION_ACK_TAG, ack_secret ‖ slot 0, 16)`. `ack_t` is what the commitment is of and what goes round, wherever this document says `ack_secret` outside of §4.2.)*
 - **Routing never reads slot 4**: filters and `mine()` look at slots 0–3 only.
 
 ### 4.2 Secrets (`hp-session` export; additive)

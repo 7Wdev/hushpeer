@@ -135,6 +135,7 @@ Hushpeer labels (`hp_crypto::labels`; M0 rules: unique, `hushpeer/v1/<module>/<p
 | `SESSION_MESSAGE_ID` (new) | `hushpeer/v1/session/message-id` | message id (§8.1) |
 | `SESSION_OBJECT_ID` (new) | `hushpeer/v1/session/object-id` | fragment object id (§6.4) |
 | `SESSION_FRAGMENT` (new, 2026-12-24) | `hushpeer/v1/session/fragment` | the list's hash of a fragment (§6.4) |
+| `SESSION_ACK_TAG` (new, 2026-12-24) | `hushpeer/v1/session/ack-tag` | the ack of one bundle (§6.7) |
 | `ENVELOPE_COVER` (new, 2026-12-24) | `hushpeer/v1/session/envelope-cover` | the cover's two keys (§6.7) |
 | `TEST_DRBG` (new, test builds only) | `hushpeer/v1/test/drbg` | deterministic RNG (§2.4) |
 
@@ -737,7 +738,11 @@ Fragment `i`, `1..=32`:
 
 - **An object is checked** once its fragment 0 is here, and *unchecked* before.
 - **Unchecked: each bringer's fragments by themselves.** They are held by (type, `object_id`, bringer), so nobody's made-up ones touch those that came over another link. For one `index` up to `HELD_FRAGMENTS_PER_INDEX` (4) different ones are held, and `FRAGMENTS_UNCHECKED_MAX` (64) in one such object. One more finds no room (`HoldFull`, §6.3).
-- **When fragment 0 comes,** from any bringer, and fits its `object_id`: every unchecked object with this type and `object_id` ends, whoever brought it. What fits the list stays, once for each `index`, in the order in which it came; the rest goes and leaves `seen_envelope`. What had found no room is worth another try now (§6.3). If fragment 0 doesn't fit its own `object_id`, it is neither kept nor seen (`undecryptable`), and nothing else changes.
+- **When fragment 0 comes,** from any bringer, and fits its `object_id`: every unchecked object with this type and `object_id` ends, whoever brought it. What fits the list stays, once for each `index`, in the order in which it came; the rest goes and leaves `seen_envelope`. What had found no room is worth another try now (§6.3).
+  - *Whose it is then:* each bringer has brought as many of the object as it brought fitting fragments of different `index`, fragment 0 included; when two brought the same one, it counts for both. The object belongs to whoever brought most. With a tie to the one of them that brought fragment 0, if it is among them, otherwise to the first in the order of the draw below.
+  - *Its place:* the unchecked objects end first, and their places are free. Then the checked one counts as a new object of its owner, by the rules below. So something else has to go only if the owner had none of it here and its share, or everything, is full.
+  - *Its times:* its first fragment is the earliest one that stays.
+  - If fragment 0 doesn't fit its own `object_id`, it is neither kept nor seen (`undecryptable`), and nothing else changes.
 - **Checked:** a fragment that comes is compared with the list at once. One that doesn't fit is neither kept nor seen (`undecryptable`).
 - When all `count` are here, the object is put together, cut to `total_len` and handed to §3.4 (`0x13`), M1a §6.5 (`0x14`), M1a §6.3 (`0x15`) or M5a §6.3 (`0x16`).
 - A completed object's fragments are deleted, whatever the result *(Q-R4)*.
@@ -821,9 +826,45 @@ payload   = s ‖ (envelope ⊕ BLAKE3_keyed_xof(k_e, s, 400))                 #
 2. `envelope = payload[8..] ⊕ BLAKE3_keyed_xof(k_e, s, 400)`; `s` is computed again and compared in constant time.
 3. If it doesn't fit, or slot 0 isn't in the table, nothing is kept, counted or reported, and the bundle is carried on like any other. It isn't an envelope that didn't open: no session sees it.
 
-- **The old `tag_key`s are kept longer for this.** A bundle that waited at a mailbox can be 30 days old and still go under a set that was replaced since. Today it opens, because the mailbox tag in slots 1 to 3 says whose it is. With the cover the device needs the old `tag_key` as well. So the `tag_key` of a replaced own set is kept for `COVER_KEY_HOLD`, beside the held mailbox keys (M5a §5.2) and used for nothing but the cover: its tags are listened on for `AKS_OLD_LISTEN` as before.
+- **The old `tag_key`s are kept longer for this.** A bundle that waited at a mailbox can be 30 days old and still go under a set that was replaced since. Today it opens, because the mailbox tag in slots 1 to 3 says whose it is. With the cover the device needs the old `tag_key` as well. **But the `tag_key` itself isn't kept** *(orch, 8021037570 point 2: with it, whoever takes the device later could compute the tags of every device of the account for every day)*. In the transaction that replaces a set, the device writes finished rows and forgets the old `tag_key` as its own:
+  - one row for its device tag and one for the account tag, for each epoch on which something under the old set can have been built and can still come: from 31 before to the last one on which the old tags are listened on (`AKS_OLD_LISTEN`), and one more for a sender whose clock is ahead. A row is `tag (8) ‖ k_s (32) ‖ k_e (32)` and its epoch, sealed. These are at most 74 rows.
+  - The old tags are listened on from these rows as well.
+  - The row of epoch `e` is deleted at the first upkeep tick after epoch `e + 31` (`COVER_KEY_HOLD`). So nothing new can ever be computed from them, and it gets less every day.
+  - What the device keeps to *address* an own device that is behind the set (`own_aks_lag`, M5a §4.3) stays as it is, until that device has the new set.
 - **A `Flow` frame** has no tag and no cover. The link's encryption is between the two ends.
 - **An envelope is stored as it is, without its cover,** in the outbox and in `seen_envelope`. A bundle that is built again on another day (M5a §5.4) is covered anew by itself, and the receiver sees the same envelope.
+
+**The ack's commitment goes with the tag, too** *(orch, 8021037570 point 1)*. Slot 4 isn't covered, and `ack_commit` was the same in every bundle of one envelope. Every copy of a setup's fragment showed the same 8 bytes under each day's tag. Now:
+
+```
+ack_t       = DERIVE(SESSION_ACK_TAG, ack_secret (16) ‖ slot 0 (8), 16)
+ack_commit  = BLAKE3(ack_t)[0..8]                                      # slot 4
+```
+
+`ack_secret` is that of M2 §4.2, and it never leaves the two ends. What goes round as the ack is `ack_t`. A carrier checks it as before, and nothing changes in the frames. Both ends know slot 0. Copies under the same tag have the same commitment, so one ack still clears all of a day, and all copies of a contact request, whose tag has no day.
+
+- **The receiver keeps slot 0 with what it holds:** with each fragment that of the last bundle it came in, copies included, and with a held envelope (§6.5) its own.
+- **When a setup completes, only one tag's fragments are acked:** those whose last bundle had the same slot 0 as the bundle that completed it. The others came under another day's tag. They are consumed, but their acks aren't given: acks that come together would tie the two days to each other again, and that with each setup that takes more than a day. A setup that is held (M5a §2.5 step 6) keeps for this which of its fragments those are.
+- **Never an ack for a tag under which nothing came,** only to clear copies away.
+- **An envelope that is known already and comes under another tag** is consumed without an ack.
+- *The price:* those copies travel until they expire, 72 h at most for a bundle without mailbox tags. The sender notices nothing: a setup is answered by a message, not by its acks (§3.7).
+
+**What else shows in the header, from day to day**
+
+| Field | What it is | Between two copies of an envelope |
+|---|---|---|
+| kind, priority, hops, copies | the same start value for every envelope of its kind | nothing |
+| bundle id, postage | new for each bundle | nothing |
+| slots 1 to 3 | mailbox tags, or random | **with 1 or 2 mailboxes a tag that is there on both days,** see below |
+| expiry, without mailbox tags | the making time + 72 h, to the minute | the time between the copies, exactly |
+| expiry, with mailbox tags | 30 days less a random part of up to 6 h | roughly |
+| when it goes | the 19 fragments of a setup at once; the later copies exactly a day apart (§3.7 rule 4) | the same burst at the same minute of the next day |
+
+- **The spare slots tie every day to the next one,** for every bundle and not only for copies, on `main` as well (M5a §5.3, "Which day's tags"). With one mailbox a bundle of day `d` has its tags of `d + 3`, `d + 2` and `d + 1`, and one of the next day has two of these again; with two mailboxes it is one. All bundles of a day have the same slot 0. So whoever carries one bundle of each day follows the receiver for as long as it goes on: no single tag lasts longer than 4 days, but the chain has no end. With 3 mailboxes or more the day's tags are all new.
+- **Proposed** *(for orch; not agreed)*:
+  1. With fewer than 3 mailboxes the spare slots are **random**, as those of an account without any. Random bytes look like a tag, so nobody sees how many mailboxes there are, and no two slots are equal. The tag of build epoch + 3 is listed on the build day and the 3 days after it by itself. What is lost: the bundle of a sender whose clock is ahead by `x` hours isn't recognised by the mailbox in the last `x` hours of a day, until the day ends.
+  2. **Every** expiry gets the random part of up to 6 h, not only one with mailbox tags.
+  3. The time to a setup's next copy is drawn between `SETUP_RESEND · 2ᵏ` and a quarter more.
 
 **What it does**
 
@@ -835,7 +876,9 @@ payload   = s ‖ (envelope ⊕ BLAKE3_keyed_xof(k_e, s, 400))                 #
 - **Contacts of the receiver** have the `tag_key`. Carrying a bundle for them, they see what everybody could see before. The list (§6.4), the opening of chunks (§6.6) and the shares hold against them.
 - **A blocked contact** has the old `tag_key`. It can still take the cover off bundles under the old tags: those of others who don't have the new set yet, and what was built before. Not off anything under the new ones.
 - **A public link** hides nothing: whoever has it can take the cover off the requests to it and the invite bundle. Not off the replies.
+- **The bundle's own header** stays in the clear: its kind (a contact request has one of its own), priority, hops, copies, expiry and postage.
 - **How many bundles go at once** stays visible: a setup is a burst of 19, long content one more than its chunks.
+- **A device that was away** gets bundles of several days at once and acks them together. Whoever carried them to it sees that these days' tags belong together. That is so without the cover too.
 
 ---
 
@@ -1174,7 +1217,7 @@ script <name> seed <u64>
 | `FRAGMENT_HASH_LEN` | 12 B | §6.4 |
 | `HELD_FRAGMENTS_PER_INDEX` | 4 while fragment 0 is not here, implementation | §6.4 |
 | `FRAGMENTS_UNCHECKED_MAX` | 64 in one object while fragment 0 is not here, implementation | §6.4 |
-| `COVER_KEY_HOLD` | `BUNDLE_MAX_LIFETIME_MAILBOX` and a day (31 epochs), as the held mailbox keys | §6.7 |
+| `COVER_KEY_HOLD` | `BUNDLE_MAX_LIFETIME_MAILBOX` and a day (31 epochs), as the held mailbox keys; for the finished rows of a replaced set | §6.7 |
 | `CONTENT_CHUNK_DATA_LEN` | 363 B | §6.6 |
 | `SESSIONS_PER_PEER_DEVICE` | 2 that aren't leaving, normally | §3.7 rule 3 |
 | `SESSIONS_HELD_MAX` | 6, the leaving ones included (implementation constant) | §3.7 rule 3 |

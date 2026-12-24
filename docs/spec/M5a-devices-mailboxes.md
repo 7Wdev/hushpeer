@@ -786,6 +786,7 @@ Tests: `hp-route/tests/stays.rs` (`past_72_h_an_author_shows_no_more_than_a_rela
 | 3 to 5 | M1, + 3 | M2, + 3 | M3, + 3 |
 
 - *Why.* Each of the mailboxes can then be found on the build day and the 3 days after it, about as long as a stranger may carry the bundle. Before (build epoch, + 1, + 2 in the three slots) the first mailbox could be found on the build day only. No tag is recognisable for longer than the 4 days of HLD §14.
+- *Open (2026-12-24, M1b §6.7, for orch): the repeated tags tie each day to the next one* for a recipient with 1 or 2 mailboxes. Proposed: random spare slots.
 - *No two slots are ever equal.* Equal tags would show a carrier that the recipient has fewer than 3 mailboxes.
 - *Measured* (`hp-sim m9`, 100 devices, 7 days, 1,200 messages): with absences of up to 3 days no carrier meets a mailbox of the recipient that its filter does not show it (173 such pairs before). After a 4-day absence it loses as many messages as the old rule.
 - *A sender whose clock is ahead* makes tags that no mailbox lists or accepts yet. An hour costs nothing measurable. A day costs **42 minutes more in the median** than the old rule (759 against 717 minutes, seed 1), on top of the about 11 hours that such a clock costs under every rule, since the recipient's own tag in slot 0 is of tomorrow too. No message was lost. A clock a day behind costs nothing more than before.
