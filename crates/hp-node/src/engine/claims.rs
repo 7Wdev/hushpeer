@@ -292,9 +292,24 @@ fn who_asks_in_a_contacts_name_neither_writes_nor_reads_as_the_contact() {
         for (ct, p) in [(ctype::TEXT, b"from Cee, honestly".to_vec()), (ctype::ADDRESS_KEY_SET, theirs.encode().unwrap().to_vec()), (ctype::PREKEY, vec![1; 40])] {
             let evs = m.says(&mut w, ct, p);
             w.deliver(&evs);
+            assert!(w.live().sightings.is_empty(), "{kind:?}: nobody was seen here, for the mailbox score or an own device");
             w.run();
         }
+        let typing = ContentObject { ctype: ctype::TYPING, sent_ms: w.now, parents: vec![], payload: vec![1] };
+        // (a device waits for the first answer before it does; nothing makes an impostor wait)
+        m.dev.sessions[0].status = hp_session::Status::Established;
+        let evs = m.dev.send_ephemeral(&m.e, &typing, w.now, &mut w.rng).unwrap();
+        assert!(!evs.is_empty(), "control: its typing goes out");
+        w.deliver(&evs);
+        assert!(w.live().typing_rx.is_empty(), "{kind:?}: nor that it types");
         assert_eq!(w.told(), (vec![], vec![]), "{kind:?}: nothing is shown");
+        // nor after a stop
+        w.restart();
+        let evs = m.says(&mut w, ctype::TEXT, b"still Cee".to_vec());
+        w.deliver(&evs);
+        w.run();
+        assert_eq!(w.told(), (vec![], vec![]), "{kind:?}: nothing is shown after a restart");
+        assert_eq!(w.live().dev.held_contents(), 4, "{kind:?}: control: it came, and is kept");
         assert_eq!(w.count("SELECT count(*) FROM message WHERE sender_account_id = ?1", &ca), 0);
         assert_eq!(account::current_aks(&w.live().store, &ca).unwrap().unwrap().tag_key.expose_secret(), set.expose_secret(), "C's keys stay C's");
         assert!(w.live().dev.active_session(&ca, &cd).is_none(), "and no session with C is the impostor's");
@@ -352,6 +367,7 @@ fn what_goes_out_does_not_tell_whether_the_claimed_account_is_a_contact() {
             for (ct, p) in [(ctype::LINK_BINDING, bind), (ctype::TEXT, b"hello".to_vec()), (ctype::TEXT, vec![b'x'; 3000]), (ctype::PREKEY, vec![1; 40])] {
                 let evs = m.says(&mut w, ct, p);
                 w.deliver(&evs);
+                assert!(w.live().sightings.is_empty(), "a link or a message of an unproven contact is no sighting");
                 w.run();
             }
             let mut out = w.goes_out();

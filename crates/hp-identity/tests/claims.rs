@@ -131,6 +131,20 @@ fn the_user_sees_what_is_known_of_a_claim() {
     assert_eq!(account::contact_state(&inv.store, &bob.account.account_id).unwrap(), Some(false), "Bob stays");
 }
 
+/// A false claim to somebody who is no contact goes with the manifest it brought, though that is
+/// valid: this device keeps nothing of an account that only a refused request named.
+#[test]
+fn a_refused_claim_leaves_no_manifest() {
+    let (mut inv, bob, mallory) = (Node::new("cl-i", 91), Node::new("cl-i-b", 92), Node::new("cl-i-m", 93));
+    let mut unlisted = in_bobs_name(&mallory, &bob);
+    unlisted.device_id = [9; 16];
+    for (i, q) in [in_bobs_name(&mallory, &bob), unlisted].iter().enumerate() {
+        let (_, own) = accepted(&mut inv, InviteKind::SingleUse, q, T0 + i as u64);
+        assert!(account::confirm_claim(&mut inv.store, &own, &manifest(&bob), T0 + 9).unwrap().is_err());
+        assert!(account::load_manifest(&inv.store, &bob.account.account_id).unwrap().is_none(), "claim {i}");
+    }
+}
+
 /// Two requests in one name, neither a contact yet: on `main` the second one's session was covered
 /// by the first one's claim, and stayed when that was confirmed.
 #[test]

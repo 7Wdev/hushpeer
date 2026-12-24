@@ -794,7 +794,7 @@ Working on the claim is safe here (C1):
 
 **Until the claim is proven**, of what comes in the session
 
-- only a manifest is taken, and a link binding, for `P` (bundles without postage wait for it, M4 §15.16);
+- only a manifest is taken, and a link binding, for `P` (bundles without postage wait for it, M4 §15.16). Its value is made with the sender's ids (M4 §15.15), so it is checked with the claimed account and the session's device;
 - every other content object is **held**, sealed, in the order it came: at most `UNPROVEN_HELD_MAX` (64) objects and `UNPROVEN_HELD_BYTES` (256 KiB) for a session, `UNPROVEN_HELD_TOTAL` (256) and `UNPROVEN_HELD_TOTAL_BYTES` (1 MiB) in all. That goes for the prekey record and the address key set too: a set is not signed, so an impostor's would lead what is written to the contact to the impostor's tags. What finds no room is not acknowledged and is tried again after the proof;
 - acks and ephemeral content are dropped.
 
@@ -803,6 +803,7 @@ Nothing is stored in a conversation or shown, no address key set is sent to it, 
 **The check** (`confirm_claim`, `settle_claims`). A manifest that is valid for the claimed account (§5.2) decides, whatever brought it: the session itself, or, for a contact, any other way a manifest is accepted (§5.3). For each claim to that account:
 
 1. The manifest lists `claimed_device_id` with `BLAKE3(dik_pub)[0..16] == claimed_dik_hash`: **proven**. In one transaction `P` becomes the account: its contact row (or, if that account is a contact already, the row that is there, which keeps its name, verification, key sets and timers, with one device more), the session, what is in the outbox, pending pointers, link endpoints and the reply route; and this account's manifest, prekey records and address key set are marked as due to that device (M5a §4.5). They go under the reply tag that the request named until that device's own address key set is here, since a restored account may not have the former one. What was held is given out in its order, by the rules for any content of that contact: an address key set by its version, a prekey record by its signature.
+   The manifest itself does what any newer manifest of a contact does (§5.3, M5a §4.5), if the account is a contact here: the devices it revokes go, with their sessions, and what they never acknowledged goes to the contact's other devices.
 2. Anything else: the claim **stays as it is**, also when the manifest contradicts it. If it ended there, whoever made it would see its messages no longer acknowledged, and so that the account is a contact here.
 
 A claim is **refused** by the manifest that its own session brings: one that fails §5.2, isn't the claimed account's, or doesn't list the session's device with its DIK. The contact `P` goes with its session, skipped keys, held content and conversation. `RequestIdentityMismatch` is raised, and the app is told that the claim was false. The contact, if there is one, is as it was, and so is every other claim.
