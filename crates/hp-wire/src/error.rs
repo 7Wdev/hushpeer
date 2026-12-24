@@ -63,6 +63,8 @@ pub enum Field {
     VaultKind,
     VaultSlot,
     VaultBlobLen,
+    /// M1b §7.1: a session number of 0 or at least 2^62, or a `known` that isn't below it.
+    SessionNumber,
     // M2 (docs/spec/M2-route-sim.md)
     PositionForm,
     PositionBits,
@@ -109,6 +111,13 @@ pub enum Field {
     BackupSection,
     BackupLen,
     BackupPiece,
+    // M5a §4.6, §7.4 (the pair-key proof of own devices)
+    PairChannel,
+    PairPart,
+    /// A pair key's `made_ms` of zero, or one past the store's integer.
+    PairMade,
+    /// An all-zero pair key.
+    PairKey,
 }
 
 /// What went wrong.

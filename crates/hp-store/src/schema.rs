@@ -313,6 +313,19 @@ mod tests {
             let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
+        // §4.6: a pair key with an own other device, sealed, one per (device, made_ms)
+        ok("INSERT INTO own_pair_key (device_id, made_ms, key_sealed, confirmed) VALUES (zeroblob(16), 5, x'01', 0)").unwrap();
+        ok("INSERT INTO own_pair_key (device_id, made_ms, key_sealed, confirmed) VALUES (zeroblob(16), 6, x'01', 1)").unwrap();
+        for bad in [
+            "INSERT INTO own_pair_key (device_id, made_ms, key_sealed, confirmed) VALUES (zeroblob(16), 5, x'02', 0)",
+            "INSERT INTO own_pair_key (device_id, made_ms, key_sealed, confirmed) VALUES (zeroblob(15), 7, x'01', 0)",
+            "INSERT INTO own_pair_key (device_id, made_ms, key_sealed, confirmed) VALUES (zeroblob(16), 7, x'01', 2)",
+            "INSERT INTO own_pair_key (device_id, made_ms, confirmed) VALUES (zeroblob(16), 7, 0)",
+            "INSERT INTO own_pair_key (device_id, made_ms, key_sealed) VALUES (zeroblob(16), 7, x'01')",
+            "INSERT INTO own_pair_key (made_ms, key_sealed, confirmed) VALUES (7, x'01', 0)",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
         // §4.5 (step 6b): the forwarding tables' keys and checks, and a message's ack mark
         ok("INSERT INTO forward_watch (new_device, account_id, device_id, since_ms) VALUES (zeroblob(16), zeroblob(32), zeroblob(16), 1)").unwrap();
         assert!(ok("INSERT INTO forward_watch (new_device, account_id, device_id, since_ms) VALUES (zeroblob(16), zeroblob(32), zeroblob(16), 2)").is_err());
@@ -357,10 +370,16 @@ mod tests {
         assert_eq!(q, None);
         ok("UPDATE session SET quiet_days = 0").unwrap();
         assert!(ok("UPDATE session SET quiet_days = -1").is_err());
+        // rules 1 and 7: the highest number with a peer device, and no new session owed at first
+        ok("INSERT INTO session_number (account_id, device_id, highest) VALUES (zeroblob(32), zeroblob(16), 7)").unwrap();
+        assert_eq!(c.query_row("SELECT renew FROM session_number", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        for bad in ["UPDATE session_number SET renew = 2", "UPDATE session_number SET highest = -1", "UPDATE session_number SET device_id = zeroblob(15)", "UPDATE session_number SET account_id = zeroblob(31)"] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
         ok("INSERT INTO session_day (id, last_ms) VALUES (1, 1)").unwrap();
         assert!(ok("INSERT INTO session_day (id, last_ms) VALUES (2, 1)").is_err());
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "own_aks_lag", "own_rebuild", "own_again", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "identity_due", "pending_receipt", "link_contact_device", "held_setup", "prekey_waiting", "session_day"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "own_aks_lag", "own_rebuild", "own_again", "own_pair_key", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "identity_due", "pending_receipt", "link_contact_device", "held_setup", "prekey_waiting", "session_day", "session_number"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }

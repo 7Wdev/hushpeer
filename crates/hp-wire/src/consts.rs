@@ -307,16 +307,36 @@ pub const HINT_WINDOW: u32 = 32;
 pub const HELD_ENVELOPES_MAX: u32 = 1000;
 /// Incomplete fragmented objects pending per device (M1b §6.4).
 pub const FRAGMENT_OBJECTS_MAX: u32 = 64;
+/// Of those, at most from the devices of one account over bound links, and from each other link
+/// (M1b §6.4; orch, issue #1, 7995989137). Implementation.
+pub const FRAGMENT_OBJECTS_PER_LINK: u32 = 16;
 /// Data bytes per fragment (M1b §6.4).
 pub const FRAGMENT_DATA_LEN: usize = 393;
 /// Data bytes per content chunk (M1b §6.6).
 pub const CONTENT_CHUNK_DATA_LEN: usize = 370;
-/// Sessions kept per peer device (M1b §3.7).
+/// The longest content object (M1b §9.1): version, type, time, 4 parents, a payload of 65 535 B.
+pub const CONTENT_OBJECT_MAX_LEN: usize = 1 + 1 + 8 + 1 + 4 * 8 + 2 + u16::MAX as usize;
+/// Different chunks held for one index of a content while its pointer is not here (M1b §6.6; orch,
+/// issue #1, 8006059138). Implementation.
+pub const HELD_CHUNKS_PER_INDEX: usize = 4;
+/// Bytes of the contents of one author whose pointer is here and which are not complete, with
+/// `ENVELOPE_LEN` for each pointer and each chunk (M1b §6.6; orch, issue #1, 8006059138): ten of the
+/// longest. Implementation.
+pub const PENDING_CONTENT_MAX: usize = 768 * 1024;
+/// Sessions with a peer device that aren't leaving, normally (M1b §3.7 rule 3).
 pub const SESSIONS_PER_PEER_DEVICE: u32 = 2;
+/// Sessions with a peer device at the most, the leaving ones included (M1b §3.7 rule 3).
+pub const SESSIONS_HELD_MAX: u32 = 6;
 /// A session without a message for this long retires (M1b §3.7).
 pub const SESSION_RETIRE_AFTER: Duration = secs(7 * DAY);
-/// Minimum spacing of setup re-sends while a session is initiated (M1b §3.7).
+/// The first copy of an unanswered session's setup goes after this long; the time doubles with each
+/// copy, up to a day (M1b §3.7 rule 4).
 pub const SETUP_RESEND: Duration = secs(10 * MIN);
+/// The first copy goes with this envelope of the session, if that is sooner; the number doubles
+/// with each copy (M1b §3.7 rule 4).
+pub const SETUP_RESEND_ENVELOPES: u32 = 32;
+/// A session's number is below this (M1b §3.7 rule 1, §7.1): 2^62.
+pub const SESSION_NUMBER_LIMIT: u64 = 1 << 62;
 /// Delay before a gap request (M1b §8).
 pub const GAP_REQUEST_DELAY: Duration = secs(60);
 /// Edits and deletes held per conversation while their target is missing (M1b §9.2).
@@ -793,6 +813,33 @@ pub const MAILBOX_SEEN_SYNC_EVERY: Duration = secs(DAY);
 /// How often the platform's free disk is read for the mailbox storage's cap (M5a §5.4: never more
 /// than `MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT` of it; implementation constant).
 pub const MAILBOX_FREE_DISK_EVERY: Duration = secs(HOUR);
+/// `ver` of the frame on `CHANNEL_PAIR`, by which two own devices recognise each other on a link
+/// (M5a §4.6, §7.4; the pair-key proof, orch, issue #1, 7980774432). All of `PAIR_*` are
+/// implementation constants.
+pub const PAIR_LINK_VERSION: u8 = 0x01;
+/// Slots in a pair frame, whatever the number of own devices: room for the other
+/// `MANIFEST_MAX_DEVICES - 1`.
+pub const PAIR_SLOTS: usize = 8;
+/// One slot: the first 16 B of a keyed hash, or random bytes.
+pub const PAIR_SLOT_LEN: usize = 16;
+/// The control frame's body: the part header, `ver` and the slots; 137 B, also one S frame.
+pub const PAIR_FRAME_LEN: usize = crate::route::PART_HEADER_LEN + 1 + PAIR_SLOTS * PAIR_SLOT_LEN;
+/// Pair keys kept per own device: the newest, and the one before it until that is confirmed.
+pub const PAIR_KEYS_HELD: usize = 2;
+/// Keys tried on every received pair frame, dummies included, so that its time tells nothing about
+/// the number of own devices.
+pub const PAIR_TRIES: usize = PAIR_KEYS_HELD * (MANIFEST_MAX_DEVICES as usize - 1);
+/// A pair key is replaced after this long, so that a copied one heals (as `SPK_ROTATION`).
+pub const PAIR_KEY_ROTATION: Duration = secs(7 * DAY);
+/// The maker of a pair key sends its message again after this long until it is confirmed. The wait
+/// doubles with each time, up to `PAIR_KEY_REPEAT_MAX`, while nothing comes from that device.
+pub const PAIR_KEY_REPEAT: Duration = secs(DAY);
+/// The longest wait between two messages of a key that is not confirmed.
+pub const PAIR_KEY_REPEAT_MAX: Duration = secs(8 * DAY);
+/// Every device sends a pair frame on every link when it comes up, then this often.
+pub const PAIR_FRAME_EVERY: Duration = secs(15 * MIN);
+/// Pair frames checked per second per link; the rest are counted, not checked.
+pub const PAIR_CHECK_RATE: u32 = 4;
 /// `ver` of every message on `CHANNEL_REINTRO` (M5a §6.3, §7.4).
 pub const REINTRO_LINK_VERSION: u8 = 0x01;
 /// `nonce_R` and `nonce_C` of the reintroduction handshake.
@@ -831,6 +878,8 @@ pub const DEVLINK_RECORD_HEADER_LEN: usize = 6;
 const _: () = assert!(1 + 8 + 4 + DEVLINK_SEALED_CT_MAX <= DEVLINK_MSG_MAX);
 // Backup v2 is a whole number of padding steps.
 const _: () = assert!(BACKUP_V2_MAX.is_multiple_of(BACKUP_V2_STEP));
+// Every own other device has a slot, and a pair frame fits every link's frame.
+const _: () = assert!(PAIR_SLOTS >= MANIFEST_MAX_DEVICES as usize - 1 && PAIR_FRAME_LEN <= FRAME_S_CAP);
 // Every backup piece's index and count fit one byte.
 const _: () = assert!(BACKUP_PIECES_MAX <= 255);
 // Every round of the history copy moves each conversation on (§2.7).
