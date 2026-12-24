@@ -293,7 +293,9 @@ fn lh_0_control_a_setup_first_sent_after_the_manifest_opens() {
 
 #[test]
 fn lh_1_a_setup_whose_hold_expired_opens_when_it_is_sent_again() {
-    let (s, r) = lh_resend(World::new(), A, |w| w.b.tick(T0 + HISTORY_RESUME.as_millis() as u64 + 1));
+    let (s, r) = lh_resend(World::new(), A, |w| {
+        let _ = w.b.tick(T0 + HISTORY_RESUME.as_millis() as u64 + 1);
+    });
     assert_eq!(s, 1, "{r:?}");
 }
 

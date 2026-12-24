@@ -221,6 +221,7 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
     tx.execute("DELETE FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
     tx.execute("DELETE FROM prekey_waiting WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1 AND peer_device_id = ?2", params![&account_id[..], &device_id[..]])?;
+    tx.execute("DELETE FROM session_number WHERE account_id = ?1 AND device_id = ?2", params![&account_id[..], &device_id[..]])?;
     // nothing more is sent to it: what is still queued goes too (for a stolen device, the messages
     // written just before the theft was known; Stand-in's review of step 5, finding 2)
     tx.execute("DELETE FROM outbox WHERE to_account = ?1 AND to_device = ?2", params![&account_id[..], &device_id[..]])?;
@@ -319,6 +320,10 @@ fn accept_manifest_in(
                             _ => crate::syncstore::mark_linked(tx, &d.device_id)?,
                         }
                     }
+                }
+                // the pair keys of an own device that is gone, all of them if it is this one (M5a §4.6)
+                if own.as_deref() == Some(&m.account_id[..]) {
+                    crate::pair::drop_unlisted(tx, &m)?;
                 }
                 also(tx)?;
                 // prekey records that waited for a manifest listing their device (M1a §5.4)
@@ -1831,10 +1836,12 @@ pub fn join_setup_id(conn: &Connection, account_id: &[u8; 32]) -> Result<Option<
     Ok(setup.map(|s| hash16(&s)))
 }
 
-/// Deletes the sessions with a removed contact, but not that of a join under way.
+/// Deletes the sessions with a removed contact, but not that of a join under way, and the numbers
+/// kept for its devices (M1b §3.7 rule 1), but not that of the device such a join is with.
 pub(crate) fn drop_contact_sessions(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
     let keep = join_setup_id(tx, account_id)?;
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1 AND setup_id IS NOT ?2", params![&account_id[..], keep.as_ref().map(|k| &k[..])])?;
+    tx.execute("DELETE FROM session_number WHERE account_id = ?1 AND device_id NOT IN (SELECT peer_device_id FROM session WHERE peer_account_id = ?1)", [&account_id[..]])?;
     Ok(())
 }
 
@@ -1852,6 +1859,7 @@ pub fn block(store: &mut Store, account_id: &[u8; 32], source: u8, now_ms: u64) 
 pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8, now_ms: u64) -> Result<()> {
     tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&account_id[..], now_ms as i64, source])?;
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account_id[..]])?;
+    tx.execute("DELETE FROM session_number WHERE account_id = ?1", [&account_id[..]])?;
     tx.execute("DELETE FROM prekey WHERE account_id = ?1", [&account_id[..]])?;
     drop_waiting_prekeys(tx, &account_id[..])?;
     tx.execute("DELETE FROM request WHERE requester_id = ?1", [&account_id[..]])?;
@@ -2775,6 +2783,8 @@ pub fn commit_revocation(store: &mut Store, account: &Account, device_id: &[u8; 
             "INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
             [version as i64],
         )?;
+        // its pair key goes, and with it every proof (§4.6)
+        crate::pair::drop_unlisted(tx, &Manifest::decode(&manifest)?)?;
         // the revoked device knows the released keys: their listening is shortened (§5.2)
         shorten_listening(tx, epoch)?;
         supersede_own_set(tx, &account.account_id, &old, &held, epoch)?;
