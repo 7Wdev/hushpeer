@@ -3798,12 +3798,12 @@ fn order(h: &Held) -> u8 {
     h.bundle.priority() + if reserved { hp_wire::consts::BUNDLE_PRIORITY_MAX + 1 } else { 0 }
 }
 
-/// M5a §5.3 rule 5 (Q5): the expiry of a bundle that carries mailbox tags, `expiry_ms` (its
-/// making time plus its lifetime) less a jitter drawn uniformly from 0 to `MBOX_EXPIRY_JITTER`;
-/// the bundle's minute is then `expiry / 60 000` as for any bundle. A fresh bundle's expiry does
-/// not show its making time to the minute; nothing waits for it.
-pub fn mailbox_expiry_ms(expiry_ms: u64, rng: &mut dyn CryptoRng) -> u64 {
-    let j = MBOX_EXPIRY_JITTER.as_millis() as u64;
+/// M5a §5.3 rule 5 (Q5): the expiry of a bundle, `expiry_ms` (its making time plus its lifetime
+/// `life_ms`) less a jitter drawn uniformly from 0 to `MBOX_EXPIRY_JITTER`, or to a twelfth of a
+/// lifetime shorter than 72 h; the bundle's minute is then `expiry / 60 000`. A fresh bundle's
+/// expiry does not show its making time to the minute; nothing waits for it.
+pub fn drawn_expiry_ms(expiry_ms: u64, life_ms: u64, rng: &mut dyn CryptoRng) -> u64 {
+    let j = (MBOX_EXPIRY_JITTER.as_millis() as u64).min(life_ms / 12);
     expiry_ms.saturating_sub(rng.next_u64() % (j + 1))
 }
 

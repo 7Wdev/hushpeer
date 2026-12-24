@@ -81,11 +81,13 @@ pub fn export_state(store: &Store, account: &Account, root_seed: &SecretBytes<32
         .into_iter()
         .filter_map(|(i, t)| <[u8; 8]>::try_from(t.as_slice()).ok().map(|t| (i, t)))
         .collect();
+    // not an unproven contact (M1a §6.9): its session is this device's alone, and so is the id it
+    // stands under. Once it is proven here, the new device hears of it as of any new contact.
     type ContactCols = (Vec<u8>, String, Option<String>, i64, i64, Option<i64>, Option<Vec<u8>>, Option<Vec<u8>>, Option<i64>, i64, Option<Vec<u8>>);
     let contacts: Vec<ContactCols> = rows(
         store,
         "SELECT account_id, display_name, nickname, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, origin_invite, added_ms, reintro_secret_sealed \
-         FROM contact ORDER BY account_id",
+         FROM contact WHERE claimed_account_id IS NULL ORDER BY account_id",
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
     )?;
     for (id, name, nick, verified, prov, until, dev, dik, origin, added, reintro) in contacts {

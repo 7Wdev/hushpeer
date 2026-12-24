@@ -233,6 +233,10 @@ fn the_snapshot_leaves_out_a_conversation_without_a_contact() {
     s.conn().execute("DELETE FROM contact WHERE account_id = ?1", [&CAROL[..]]).unwrap();
     let snap = s.transaction(|tx, _| Snapshot::take(tx)).unwrap();
     assert_eq!(snap.plan.iter().map(|p| p.conv_id).collect::<Vec<_>>(), vec![cv(&BOB), cv(&[0xDD; 32])]);
+    // nor one of an unproven contact, whose id is E's own (M1a §6.9)
+    s.conn().execute("UPDATE contact SET provisional = 1, claimed_account_id = ?2 WHERE account_id = ?1", [&BOB[..], &CAROL[..]]).unwrap();
+    let snap = s.transaction(|tx, _| Snapshot::take(tx)).unwrap();
+    assert_eq!(snap.plan.iter().map(|p| p.conv_id).collect::<Vec<_>>(), vec![cv(&[0xDD; 32])]);
 }
 
 /// A deleted message goes as the store's marker and keeps its edges, not its reactions; an

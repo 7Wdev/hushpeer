@@ -378,7 +378,7 @@ loop:
 | priority | 2 (normal) |
 | `hops_left` | `BUNDLE_HOPS_INITIAL` |
 | `copies` | `SPRAY_COPIES` |
-| `expiry` | `now + 72 h` |
+| `expiry` | `now + 72 h`, less a drawn part of up to 6 h (M5a §5.3 rule 5); with mailbox tags `now + 30 d`, less the same |
 | tag slot 0 | the recipient device's current device tag (from its address key set). Content chunks: the account tag. Contact requests and invite bundles: `invite_tag`. |
 | tag slots 1–3 | random (Q3) |
 | tag slot 4 | `ack_commit` (ratchet envelopes and fragments), otherwise random |
@@ -546,7 +546,7 @@ UI order is `Graph::order` (M1b §8); a held edit or delete changes nothing unti
 
 1. On `SetTyping`, if the rate limit allows, the engine computes the peer's device tags (current epoch ± listen window) and calls `Router::links_for_tags`.
 2. With no link, it drops the indicator.
-3. Otherwise `Device::send_ephemeral` makes one ratchet envelope per peer device whose tag matched, and each goes out as a `Flow` frame (body: the 408 B envelope plus zeros) on the matched link. The session commit happens in the same iteration, since the chain advances; there is no outbox row.
+3. Otherwise `Device::send_ephemeral` makes one ratchet envelope per peer device whose tag matched, and each goes out as a `Flow` frame (body: the 408 B envelope plus zeros) on the matched link. The frames go out after the commit of the same iteration, since the chain advances: one that is out before it shares its message key with the next message if the commit is lost (until 2026-12-24 they went first). There is no outbox row.
 
 The receiver handles `Flow` frames outside the router: `Device::deliver_flow` → `Ephemeral` → `Typing` event.
 

@@ -20,7 +20,7 @@
 //! it takes nothing new and still hands over what it holds).
 //!
 //! **Sender side.** [`mailbox_tags`]: slots 1 to 3 of a bundle for an account with mailboxes hold
-//! mailbox tags of up to 3 of its mailboxes, the first of each of build epoch + 3; never of a
+//! the tags of up to 3 of its mailboxes, each of build epoch + 3, and are random otherwise; never of a
 //! mailbox key that this account itself serves ([`not_served`]).
 //!
 //! Nothing here logs: account ids, keys and tags stay out of every trace.
@@ -350,14 +350,16 @@ pub(crate) fn not_served(store: &Store, keys: Vec<SecretKey32>) -> Vec<SecretKey
 }
 
 /// M5a §5.3 (HLD §8.4, D5): the mailbox tags for slots 1 to 3 of a bundle built now for an account
-/// whose current set has the mailbox keys `keys`: up to 3 of its mailboxes, drawn per bundle. The
-/// first tag of each is of build epoch + 3, the last day that a mailbox lists now (it lists the
+/// whose current set has the mailbox keys `keys`: one tag for each of up to 3 of its mailboxes,
+/// drawn per bundle. It is of build epoch + 3, the last day that a mailbox lists now (it lists the
 /// current epoch and the next 3, and accepts back to `MAILBOX_HOLD_EPOCHS`): so each of them can
 /// be found on the build day and the 3 days after it, and the tag is recognisable for no more than
-/// the 4 days of HLD §14 (Q-6d-1, variant C). With fewer than 3 mailboxes, they take the spare
-/// slots again in turn, under build epoch + 2 and then + 1: no two slots are ever equal, which
-/// would show anyone who carries the bundle how many mailboxes its recipient has. Empty when it
-/// has none.
+/// the 4 days of HLD §14 (Q-6d-1).
+///
+/// With fewer than 3 mailboxes the slots left over stay random, as for an account without any, so
+/// nobody who carries the bundle sees how many there are. They held the same mailboxes' tags of
+/// build epoch + 2 and + 1: those are there again in the next days' bundles, so they tied each
+/// day's slot 0 to the next one's, without an end (orch, issue #1, 8021316714).
 pub(crate) fn mailbox_tags(keys: &[SecretKey32], now: u64, rng: &mut dyn CryptoRng) -> Vec<[u8; 8]> {
     if keys.is_empty() {
         return Vec::new();
@@ -370,13 +372,7 @@ pub(crate) fn mailbox_tags(keys: &[SecretKey32], now: u64, rng: &mut dyn CryptoR
         idx.swap(i, j);
     }
     let last = crate::outbound::epoch_of(now) + u64::from(TAG_LISTEN_EPOCHS) - 1;
-    (0..3u64)
-        .filter_map(|k| {
-            let i = *idx.get(k as usize % n)?;
-            let key = keys.get(i)?;
-            Some(tag(&SecretBytes::from_array(*key.expose_secret()), TagKind::Mailbox, last - k / n as u64))
-        })
-        .collect()
+    idx.iter().take(n).filter_map(|i| keys.get(*i)).map(|key| tag(&SecretBytes::from_array(*key.expose_secret()), TagKind::Mailbox, last)).collect()
 }
 
 #[cfg(test)]
@@ -395,23 +391,21 @@ mod tests {
         tag(&SecretBytes::from_array([i + 1; 32]), TagKind::Mailbox, epoch)
     }
 
-    /// Which mailbox and which epoch each slot's tag is of (0 to 5 days after the build).
+    /// Which mailbox and which epoch each tag is of (0 to 5 days after the build).
     fn slots(n: u8, seed: u64) -> Vec<(u8, u64)> {
         let t = mailbox_tags(&keys(n), T0, &mut TestRng::seeded(seed));
-        assert_eq!(t.len(), 3, "{n} mailboxes fill the three slots");
-        assert!(t[0] != t[1] && t[1] != t[2] && t[0] != t[2], "{n} mailboxes: no two slots are equal");
+        assert_eq!(t.len(), usize::from(n.min(3)), "{n} mailboxes: one tag of each that is drawn");
         t.iter().map(|x| (0..n).flat_map(|i| (0..6).map(move |d| (i, d))).find(|(i, d)| mtag(*i, T0 / DAY + d) == *x).expect("a mailbox tag")).collect()
     }
 
-    /// §5.3 (Q-6d-1, variant C): the first tag of each mailbox is of build epoch + 3, the last day
-    /// that a mailbox lists; spare slots repeat them under build epoch + 2, then + 1.
+    /// §5.3 (Q-6d-1): the tag of each mailbox is of build epoch + 3, the last day that a mailbox lists.
     #[test]
-    fn each_mailboxs_first_tag_is_of_the_last_day_it_lists() {
-        for (n, days) in [(1, [3, 2, 1]), (2, [3, 3, 2]), (3, [3, 3, 3]), (5, [3, 3, 3])] {
+    fn each_mailboxs_tag_is_of_the_last_day_it_lists() {
+        for n in [1, 2, 3, 5] {
             let mut picked = std::collections::BTreeSet::new();
             for seed in 0..50 {
                 let s = slots(n, seed);
-                assert_eq!(s.iter().map(|x| x.1).collect::<Vec<_>>(), days, "{n} mailboxes");
+                assert!(s.iter().all(|x| x.1 == 3), "{n} mailboxes: {s:?}");
                 let who: std::collections::BTreeSet<u8> = s.iter().map(|x| x.0).collect();
                 assert_eq!(who.len(), usize::from(n.min(3)), "{n} mailboxes: as many as there are slots for");
                 picked.extend(who);
@@ -419,6 +413,28 @@ mod tests {
             assert_eq!(picked.len(), usize::from(n), "every mailbox is drawn over 50 bundles");
         }
         assert!(mailbox_tags(&[], T0, &mut TestRng::seeded(2)).is_empty(), "none has none");
+    }
+
+    /// §5.3: nothing in slots 1 to 3 comes back on another day, however many mailboxes there are. A
+    /// tag that did would tie the two days' tags in slot 0 to each other, and each day to the next.
+    #[test]
+    fn no_slot_ties_one_day_to_another() {
+        let mut rng = TestRng::seeded(11);
+        for n in 0..=5 {
+            let mut seen: std::collections::BTreeMap<[u8; 8], u64> = std::collections::BTreeMap::new();
+            for day in 0..8 {
+                for _ in 0..20 {
+                    let now = T0 + day * DAY;
+                    let m = mailbox_tags(&keys(n), now, &mut rng);
+                    let b = crate::outbound::unstamped_with(&[7; hp_wire::consts::ENVELOPE_LEN], [day as u8; 8], &m, None, now + DAY, &mut rng).unwrap();
+                    let t = &b.tags()[1..4];
+                    assert!(t[0] != t[1] && t[1] != t[2] && t[0] != t[2], "{n} mailboxes: no two slots are equal");
+                    for t in t {
+                        assert_eq!(*seen.entry(*t).or_insert(day), day, "{n} mailboxes: a tag of day {day} was there before");
+                    }
+                }
+            }
+        }
     }
 
     /// §5.3: with a right clock, every tag is one that a mailbox lists on the day of the build,
