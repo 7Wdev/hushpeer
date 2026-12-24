@@ -96,42 +96,44 @@ impl Drop for Node {
     }
 }
 
-/// Two devices that started at the same time: each holds its own session and the other's.
-/// Returns them with the lower and the higher session id.
-fn both_started(seed: u64, name: &str) -> (Node, Node, [u8; 16], [u8; 16]) {
+/// Two devices that started at the same time, each with a message in its own session before it
+/// had the other's setup. Both then use the greater one. The message in the other one, `left`, is
+/// still on its way (`late`): the receiver of it, its sender, `late`, the session in use, `left`.
+fn both_started(seed: u64, name: &str) -> (Node, Node, Vec<Env>, [u8; 16], [u8; 16]) {
     let (mut a, mut b) = (Node::new(1, seed, name), Node::new(2, seed, name));
     a.dev.known = vec![known(&b.dev)];
     b.dev.known = vec![known(&a.dev)];
     let (kb, ka) = (known(&b.dev), known(&a.dev));
     let fa = emits(&a.dev.setup(&kb, None, T0, &mut a.rng).unwrap());
     let fb = emits(&b.dev.setup(&ka, None, T0, &mut b.rng).unwrap());
+    let (own, la, lb) = (a.active(), a.say(T0), b.say(T0));
     b.hear(&fa, T0 + 1);
     a.hear(&fb, T0 + 1);
-    let mut ids: Vec<[u8; 16]> = a.dev.sessions.iter().map(|s| s.id).collect();
-    ids.sort();
-    assert_eq!(ids.len(), 2);
-    (a, b, ids[0], ids[1])
+    let mut all: Vec<(u64, [u8; 16])> = a.dev.sessions.iter().map(|s| (s.number, s.id)).collect();
+    all.sort();
+    let [(_, left), (_, used)] = all[..] else { panic!("two sessions") };
+    assert_eq!((a.active(), b.active()), (used, used), "each end holds both, so both use the greater one");
+    if own == left {
+        assert_eq!(a.hear(&lb, T0 + 2), 1);
+        (b, a, la, used, left)
+    } else {
+        assert_eq!(b.hear(&la, T0 + 2), 1);
+        (a, b, lb, used, left)
+    }
 }
 
-/// `both_started`, then a message each way until both send in the lower session. The third value
-/// is what one device sent in the higher session before that, still on its way (`late`).
+/// `both_started`, then messages each way.
 fn converged(name: &str) -> (Node, Node, Vec<Env>, [u8; 16], [u8; 16]) {
-    let (mut a, mut b, lower, higher) = both_started(5, name);
-    // each has heard only the other's session, so one of the two still sends in the higher one
-    assert_ne!(a.active(), b.active());
-    let late = if a.active() == higher { a.say(T0 + 2) } else { b.say(T0 + 2) };
-    let late_is_as = a.active() == higher;
+    let (mut a, mut b, late, used, left) = both_started(5, name);
     for k in 0..3u64 {
         let e = a.say(T0 + 10 + 2 * k);
         assert_eq!(b.hear(&e, T0 + 10 + 2 * k), 1);
         let e = b.say(T0 + 11 + 2 * k);
         assert_eq!(a.hear(&e, T0 + 11 + 2 * k), 1);
     }
-    assert_eq!((a.active(), b.active()), (lower, lower), "both converged (C5)");
     a.tick(T0 + 100);
     b.tick(T0 + 100);
-    // the receiver of `late` first
-    if late_is_as { (b, a, late, lower, higher) } else { (a, b, late, lower, higher) }
+    (a, b, late, used, left)
 }
 
 /// Two devices that started at the same time: the session neither uses is retired on both after
@@ -139,52 +141,52 @@ fn converged(name: &str) -> (Node, Node, Vec<Env>, [u8; 16], [u8; 16]) {
 /// opens within the 30 days and makes it active again; the session in use stays, and works.
 #[test]
 fn the_session_neither_uses_retires_and_goes_on_both_devices() {
-    let (mut a, mut b, late, lower, higher) = converged("both");
+    let (mut a, mut b, late, used, left) = converged("both");
     for d in 1..=7 {
         for n in [&mut a, &mut b] {
-            let was = n.status(&higher);
+            let was = n.status(&left);
             n.tick(T0 + 100 + d * DAY);
             n.restart();
-            assert!(was != Some(Status::Retired) && n.status(&higher) == was, "day {d}: {was:?}");
-            assert_eq!((n.dev.quiet_days(&higher), n.dev.quiet_days(&lower)), (Some(d as u32), None));
+            assert!(was != Some(Status::Retired) && n.status(&left) == was, "day {d}: {was:?}");
+            assert_eq!((n.dev.quiet_days(&left), n.dev.quiet_days(&used)), (Some(d as u32), None));
         }
     }
     for n in [&mut a, &mut b] {
         n.tick(T0 + 100 + 8 * DAY);
-        assert_eq!((n.status(&higher), n.status(&lower)), (Some(Status::Retired), Some(Status::Established)));
+        assert_eq!((n.status(&left), n.status(&used)), (Some(Status::Retired), Some(Status::Established)));
         n.restart();
-        assert_eq!(n.status(&higher), Some(Status::Retired), "kept over a restart");
-        assert_eq!(n.row(&higher), Some((3, Some(8))));
-        assert_eq!(n.active(), lower);
+        assert_eq!(n.status(&left), Some(Status::Retired), "kept over a restart");
+        assert_eq!(n.row(&left), Some((3, Some(8))));
+        assert_eq!(n.active(), used);
     }
     // a message in the retired session opens, and the session is not retired any more
     let t = T0 + 20 * DAY;
     assert_eq!(a.hear(&late, t), 1);
-    assert_eq!((a.status(&higher), a.dev.quiet_days(&higher)), (Some(Status::Established), None));
-    assert_eq!(a.active(), lower, "rule 4: both were heard, so still the lower one");
+    assert_eq!((a.status(&left), a.dev.quiet_days(&left)), (Some(Status::Established), None));
+    assert_eq!(a.active(), used, "rule 1: the greater one, whichever was heard in last");
     // the other session is now the quiet one, but it is the one in use: it never retires
     for d in 21..=70 {
         a.tick(T0 + 200 + d * DAY);
-        assert_eq!((a.status(&lower), a.status(&higher)), (Some(Status::Established), Some(Status::Established)));
+        assert_eq!((a.status(&used), a.status(&left)), (Some(Status::Established), Some(Status::Established)));
     }
-    // the next message in the lower one starts the count of the higher one again
+    // the next message in the one in use starts the count of the other one again
     let e = b.say(T0 + 71 * DAY);
     assert_eq!(a.hear(&e, T0 + 71 * DAY), 1);
-    assert_eq!((a.dev.quiet_days(&lower), a.dev.quiet_days(&higher)), (None, Some(0)));
+    assert_eq!((a.dev.quiet_days(&used), a.dev.quiet_days(&left)), (None, Some(0)));
     for d in 1..=31 {
-        assert!(a.row(&higher).is_some(), "day {d}");
+        assert!(a.row(&left).is_some(), "day {d}");
         a.tick(T0 + (71 + d) * DAY + 200);
     }
     // deleted: the session, its row and its hints, and a restart brings nothing back
-    assert_eq!((a.status(&higher), a.row(&higher)), (None, None));
+    assert_eq!((a.status(&left), a.row(&left)), (None, None));
     a.restart();
-    assert_eq!(a.dev.sessions.iter().map(|s| s.id).collect::<Vec<_>>(), vec![lower]);
+    assert_eq!(a.dev.sessions.iter().map(|s| s.id).collect::<Vec<_>>(), vec![used]);
     // the peer, which heard nothing in it, deleted it on day 31
     for d in 9..=31 {
-        assert_eq!(b.status(&higher), Some(Status::Retired), "day {d}");
+        assert_eq!(b.status(&left), Some(Status::Retired), "day {d}");
         b.tick(T0 + 100 + d * DAY);
     }
-    assert_eq!((b.status(&higher), b.row(&higher)), (None, None));
+    assert_eq!((b.status(&left), b.row(&left)), (None, None));
     // both go on in the one that is left, each way
     let t = T0 + 110 * DAY;
     let e = b.say(t);
@@ -220,34 +222,34 @@ fn the_only_session_stays() {
 /// retires nor deletes a session at once. A device that was off counts one day when it starts.
 #[test]
 fn a_clock_that_jumps_ahead_counts_one_day() {
-    let (mut a, _b, late, _, higher) = converged("jump");
-    // a started it and has heard nothing in it yet
-    assert_eq!(a.status(&higher), Some(Status::Initiated));
+    let (mut a, _b, late, _, left) = converged("jump");
+    // b started it, and a heard b in its setup
+    assert_eq!(a.status(&left), Some(Status::Established));
     let year = T0 + 100 + 365 * DAY;
     a.tick(year);
-    assert_eq!((a.status(&higher), a.dev.quiet_days(&higher)), (Some(Status::Initiated), Some(1)));
+    assert_eq!((a.status(&left), a.dev.quiet_days(&left)), (Some(Status::Established), Some(1)));
     a.restart();
     // still fast, and more ticks in the same day
     for m in 1..=600 {
         a.tick(year + m * 60_000);
     }
-    assert_eq!(a.dev.quiet_days(&higher), Some(1));
+    assert_eq!(a.dev.quiet_days(&left), Some(1));
     // right again: the day restarts from here
     a.tick(T0 + 200);
     a.tick(T0 + DAY);
-    assert_eq!((a.status(&higher), a.dev.quiet_days(&higher)), (Some(Status::Initiated), Some(1)));
+    assert_eq!((a.status(&left), a.dev.quiet_days(&left)), (Some(Status::Established), Some(1)));
     a.tick(T0 + 200 + DAY);
-    assert_eq!(a.dev.quiet_days(&higher), Some(2));
+    assert_eq!(a.dev.quiet_days(&left), Some(2));
     // retired by days, a jump then still does not delete it, and it opens what was on its way
     for d in 2..=7 {
         a.tick(T0 + 200 + d * DAY);
     }
-    assert_eq!(a.status(&higher), Some(Status::Retired));
+    assert_eq!(a.status(&left), Some(Status::Retired));
     a.tick(year);
     a.restart();
-    assert_eq!((a.status(&higher), a.dev.quiet_days(&higher)), (Some(Status::Retired), Some(9)));
+    assert_eq!((a.status(&left), a.dev.quiet_days(&left)), (Some(Status::Retired), Some(9)));
     assert_eq!(a.hear(&late, year + 1), 1);
-    assert_eq!(a.status(&higher), Some(Status::Established));
+    assert_eq!(a.status(&left), Some(Status::Established));
 }
 
 /// A crash at the deletion, before its commit or in it: the session is there again, whole, with
@@ -255,19 +257,19 @@ fn a_clock_that_jumps_ahead_counts_one_day() {
 /// is gone with its row.
 #[test]
 fn a_crash_at_the_deletion_keeps_all_of_it_or_none() {
-    let (mut a, _b, late, lower, higher) = converged("crash");
+    let (mut a, _b, late, used, left) = converged("crash");
     for d in 1..=30 {
         a.tick(T0 + 100 + d * DAY);
     }
-    assert_eq!(a.row(&higher), Some((3, Some(30))));
-    let sealed = |n: &Node| -> Vec<u8> { n.store.as_ref().unwrap().conn().query_row("SELECT state_sealed FROM session WHERE session_id = ?1", [&higher[..]], |r| r.get(0)).unwrap() };
+    assert_eq!(a.row(&left), Some((3, Some(30))));
+    let sealed = |n: &Node| -> Vec<u8> { n.store.as_ref().unwrap().conn().query_row("SELECT state_sealed FROM session WHERE session_id = ?1", [&left[..]], |r| r.get(0)).unwrap() };
     let before = sealed(&a);
     let t = T0 + 100 + 31 * DAY;
     // before the commit
     a.dev.tick(t);
-    assert_eq!(a.status(&higher), None);
+    assert_eq!(a.status(&left), None);
     a.restart();
-    assert_eq!((a.status(&higher), a.dev.quiet_days(&higher), sealed(&a) == before), (Some(Status::Retired), Some(30), true));
+    assert_eq!((a.status(&left), a.dev.quiet_days(&left), sealed(&a) == before), (Some(Status::Retired), Some(30), true));
     // in the commit: the transaction fails after the deletes, so all of them come back
     a.dev.tick(t);
     let r = store::commit_rows(a.store.as_mut().unwrap(), &mut a.dev, &[], t, &mut TestRng::seeded(t), |tx| {
@@ -276,38 +278,40 @@ fn a_crash_at_the_deletion_keeps_all_of_it_or_none() {
         Err(hp_store::StoreError::Corrupt("a test's failure"))
     });
     assert!(r.is_err());
-    assert_eq!((a.row(&higher), sealed(&a) == before), (Some((3, Some(30))), true));
+    assert_eq!((a.row(&left), sealed(&a) == before), (Some((3, Some(30))), true));
     a.restart();
     assert_eq!(a.hear(&late, t), 1, "whole: it still opens its messages");
     // back to the committed state, then the tick with its commit
     a.restart();
     a.tick(t);
-    assert_eq!((a.status(&higher), a.row(&higher)), (None, None));
+    assert_eq!((a.status(&left), a.row(&left)), (None, None));
     a.restart();
-    assert_eq!(a.dev.sessions.iter().map(|s| s.id).collect::<Vec<_>>(), vec![lower]);
+    assert_eq!(a.dev.sessions.iter().map(|s| s.id).collect::<Vec<_>>(), vec![used]);
     assert_eq!(a.hear(&late, t + 1), 0, "nothing of it is left to open its messages");
 }
 
-/// Two devices that started at the same time, and one was off before it answered: the other one
-/// never heard anything in its own, lower session. It retires but stays, because the peer has
-/// heard both and sends in the lower one for good (C5); deleting it would lose every message from
-/// that device from then on.
+/// A session this device started and the peer never answered goes as any other (rule 2 without the
+/// exception for a lower id): both ends use the greater one, so nothing more ever comes in it.
 #[test]
-fn the_lower_session_stays_when_the_peer_may_choose_it() {
-    // b's own session is the lower one
-    let (mut a, mut b, lower, higher) = (0..64).map(|s| both_started(s, "lower")).find(|(_, b, lower, _)| b.active() != *lower).expect("a seed");
-    a.commit(T0 + 2);
-    // a heard both: it sends in the lower one, which b has heard nothing in
-    assert_eq!((a.active(), b.active()), (lower, higher));
-    for d in 0..=40 {
-        b.tick(T0 + 10 + d * DAY);
+fn a_session_that_was_never_answered_goes_too() {
+    for seed in 0..4 {
+        let (mut a, mut b, _late, used, left) = both_started(seed, "unanswered");
+        a.commit(T0 + 2);
+        // b started `left`; a was off before it wrote again
+        assert_eq!(b.status(&left), Some(Status::Initiated));
+        let e = a.say(T0 + 3);
+        b.hear(&e, T0 + 3);
+        for d in 0..=30 {
+            b.tick(T0 + 10 + d * DAY);
+            assert!(b.status(&left).is_some(), "day {d}");
+        }
+        b.tick(T0 + 10 + 31 * DAY);
+        assert_eq!((b.status(&left), b.status(&used)), (None, Some(Status::Established)));
+        b.restart();
+        let t = T0 + 41 * DAY;
+        let e = a.say(t);
+        assert_eq!(b.hear(&e, t), 1);
+        let e = b.say(t + 1);
+        assert_eq!(a.hear(&e, t + 1), 1);
     }
-    assert_eq!((b.status(&lower), b.status(&higher)), (Some(Status::Retired), Some(Status::Established)));
-    b.restart();
-    let t = T0 + 41 * DAY;
-    let e = a.say(t);
-    assert_eq!(b.hear(&e, t), 1, "a's message opens");
-    assert_eq!((b.status(&lower), b.active()), (Some(Status::Established), lower));
-    let e = b.say(t + 1);
-    assert_eq!(a.hear(&e, t + 1), 1);
 }

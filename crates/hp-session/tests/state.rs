@@ -46,7 +46,7 @@ fn run_n(restore: bool, count: u64) -> (Keys, Vec<[u8; 408]>) {
     let mut rb = Drbg::new(3, "B");
     let a_dik = XWingSecretKey::from_seed(SecretBytes::from_array([1; 32]));
     let bob = Bob(XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), XwhSecretKey::from_seed(SecretBytes::from_array([3; 32])), a_dik.public_key());
-    let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &bob.1.public_key(), dik_b: &bob.0.public_key(), psk: None, body: None };
+    let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &bob.1.public_key(), dik_b: &bob.0.public_key(), psk: None, body: None, number: 1, known: 0 };
     let mut log = Log(vec![]);
     let (mut a, bytes) = setup::initiate(&[1; 32], &[1; 16], &a_dik, &to, None, 0, &mut ra, &mut log).unwrap();
     let mut b = setup::respond(&bytes, &bob, None, 0, &mut rb, &mut log).unwrap().session;
@@ -80,7 +80,7 @@ fn restore_at_every_step_changes_nothing() {
 }
 
 /// M4c (S7 §9.4, spec §7 A2): the same across two HQC rekey epochs (30 and 60), with a restore
-/// inside each of their states (`hqc_seed`, `pk_hqc`, `ct_hqc` in `SessionState` 0x02).
+/// inside each of their states (`hqc_seed`, `pk_hqc`, `ct_hqc` in `SessionState`).
 #[test]
 fn restore_at_every_step_across_rekey_epochs() {
     let (k1, e1) = run_n(false, 3_000);
@@ -102,7 +102,7 @@ fn session_state_golden_vector() {
     let mut rb = Drbg::new(4, "B");
     let a_dik = XWingSecretKey::from_seed(SecretBytes::from_array([1; 32]));
     let bob = Bob(XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), XwhSecretKey::from_seed(SecretBytes::from_array([3; 32])), a_dik.public_key());
-    let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &bob.1.public_key(), dik_b: &bob.0.public_key(), psk: None, body: None };
+    let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &bob.1.public_key(), dik_b: &bob.0.public_key(), psk: None, body: None, number: 1, known: 0 };
     let (mut a, bytes) = setup::initiate(&[1; 32], &[1; 16], &a_dik, &to, None, 0, &mut ra, &mut hp_session::NoTrace).unwrap();
     let mut b = setup::respond(&bytes, &bob, None, 0, &mut rb, &mut hp_session::NoTrace).unwrap().session;
     let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ack }.encode().unwrap();
@@ -125,11 +125,31 @@ fn session_state_golden_vector() {
     let mut t = bytes.clone();
     t.push(0);
     assert!(state::decode(&t).is_err(), "trailing byte");
-    for ver in [0x01, 0x03] {
+    for ver in [0x01, 0x02, 0x04] {
         let mut v = bytes.clone();
         v[0] = ver;
-        assert!(state::decode(&v).is_err(), "version {ver} (0x01 is retired, M4c D4)");
+        assert!(state::decode(&v).is_err(), "version {ver} (0x01 is retired, M4c D4; 0x02 has other fields)");
     }
+}
+
+/// A `0x02` state, as stored before sessions had a number (M1b §3.7): it still opens, with number 0
+/// and nothing counted, and is written as `0x03`.
+#[test]
+fn a_session_state_from_before_the_numbers_still_opens() {
+    let old = hp_session::testkit::unhex(include_str!("vectors/session_state_02.hex").trim()).unwrap();
+    assert_eq!(old[0], 0x02);
+    let s = state::decode(&old).unwrap();
+    assert_eq!((s.number, s.known, s.carried, s.step, s.leaving, s.forgotten), (0, 0, 0, 0, None, false));
+    assert!(s.received_any && s.peer_account == [1; 32]);
+    let new = state::encode(&s);
+    assert_eq!((new[0], new.len()), (0x03, old.len() + 8 + 8 + 4 + 1 + 1 + 1));
+    assert_eq!(state::encode(&state::decode(&new).unwrap()), new);
+    // what a leaving session keeps
+    let mut l = s;
+    (l.number, l.known, l.leaving, l.forgotten, l.carried, l.step) = (7, 6, Some(2), true, 33, 1);
+    let b = state::encode(&l);
+    let l = state::decode(&b).unwrap();
+    assert_eq!((l.number, l.known, l.leaving, l.forgotten, l.carried, l.step), (7, 6, Some(2), true, 33, 1));
 }
 
 /// Golden vector of the device blob (`Device::save`, M1 persistence): device B after a setup
@@ -175,6 +195,36 @@ fn device_blob_golden_vector() {
     let mut t = blob.clone();
     t.push(0);
     assert!(Device::load(&t, XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([!2; 32]))).is_err(), "trailing byte");
+    // the same device as version 0x03 (M1) wrote it
+    let old = hp_session::testkit::unhex(include_str!("vectors/device_blob_03.hex").trim()).unwrap();
+    let back = Device::load(&old, XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([!2; 32]))).unwrap();
+    assert_eq!(back.save(), blob);
+}
+
+/// Version 0x03 of the device's blob had held chunks without their `count` (M1b §6.6). They go when it
+/// is read, and what comes after them is read all the same.
+#[test]
+fn a_blob_of_version_03_loses_its_held_chunks_only() {
+    use hp_session::Device;
+    use hp_wire::session::ContentChunk;
+    let load = |blob: &[u8]| Device::load(blob, XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([3; 32])));
+    let mut d = Device::new([2; 32], [2; 16], XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([3; 32])));
+    d.blocked.insert([9; 32]);
+    let mut r = Drbg::new(6, "D");
+    let envs = [1u8, 2].map(|n| Envelope::Chunk(ContentChunk { content_id: [7; 16], index: 3, count: 5, sealed: Box::new([n; 386]) }).encode().unwrap());
+    for (i, e) in envs.iter().enumerate() {
+        d.deliver(i as u64, e, 5, &mut r);
+    }
+    assert_eq!(d.held_chunks(), (2, 0, 0));
+    let blob = d.save();
+    assert_eq!(load(&blob).unwrap().save(), blob, "both chunks of the index");
+    // as 0x03 wrote it: one for an index, `index ‖ sealed`
+    let at = blob.windows(408).position(|w| w == envs[0]).unwrap();
+    let mut old = [&[3u8][..], &blob[1..at - 4], &[0, 0, 0, 1], &envs[0][18..20], &envs[0][22..]].concat();
+    old.extend_from_slice(&blob[at + 2 * 408..]);
+    let back = load(&old).unwrap();
+    assert_eq!(back.held_chunks(), (0, 0, 0));
+    assert!(back.blocked.contains(&[9; 32]));
 }
 
 /// A fresh session (Alice's, right after the setup), for the decode checks below.
@@ -182,7 +232,7 @@ fn alice() -> Session {
     let mut ra = Drbg::new(5, "A");
     let a_dik = XWingSecretKey::from_seed(SecretBytes::from_array([1; 32]));
     let bob = Bob(XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), XwhSecretKey::from_seed(SecretBytes::from_array([3; 32])), a_dik.public_key());
-    let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &bob.1.public_key(), dik_b: &bob.0.public_key(), psk: None, body: None };
+    let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &bob.1.public_key(), dik_b: &bob.0.public_key(), psk: None, body: None, number: 1, known: 0 };
     setup::initiate(&[1; 32], &[1; 16], &a_dik, &to, None, 0, &mut ra, &mut hp_session::NoTrace).unwrap().0
 }
 

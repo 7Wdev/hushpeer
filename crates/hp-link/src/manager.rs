@@ -279,7 +279,7 @@ impl LinkManager {
         let local = Arc::new(std::sync::Mutex::new(Vec::new()));
         let first = match cfg.again.take() {
             Some((seed, port)) => {
-                let id = || NodeIdentity::from_seed(0, now_ms, &crate::tls::provider(), &seed).map_err(|_| LinkError::Tls("identity".into()));
+                let mut id = || NodeIdentity::from_seed(0, now_ms, &crate::tls::provider(), &seed, &mut *rng).map_err(|_| LinkError::Tls("identity".into()));
                 let port = if cfg.port == 0 { port } else { cfg.port };
                 // the port of before may be taken by now: the new device then finds this one by mDNS
                 bind_gen(id()?, SocketAddr::new(cfg.bind, port)).or_else(|_| bind_gen(id()?, SocketAddr::new(cfg.bind, 0)))?

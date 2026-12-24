@@ -63,6 +63,8 @@ pub enum Field {
     VaultKind,
     VaultSlot,
     VaultBlobLen,
+    /// M1b §7.1: a session number of 0 or at least 2^62, or a `known` that isn't below it.
+    SessionNumber,
     // M2 (docs/spec/M2-route-sim.md)
     PositionForm,
     PositionBits,

@@ -91,8 +91,11 @@ fn mark_rebuild(tx: &Transaction<'_>, device: &Dev) -> Result<()> {
 /// they belong together, so none of them may go on under the new set). Where none is built,
 /// nobody has seen any, and they stay to be built (returned in `rows` too: one may be building).
 /// Not for a device that is behind again, nor while a set waits for its manifest: then the set
-/// that stands is still the old one. `keep`: the kind of the rows of an `AksUpdate`.
-pub fn rebuild(store: &mut Store, own: &[u8; ACCOUNT_ID_LEN], keep: u8, now_ms: u64) -> Result<Dropped> {
+/// that stands is still the old one. `keep`: the kind of the rows of an `AksUpdate`. `unanswered`:
+/// whether the device hasn't answered in the session that is used with it now (it may have
+/// confirmed the set in another one). Its setup is dropped with the rest and may not go again as it
+/// is, so what goes again needs a new one.
+pub fn rebuild(store: &mut Store, own: &[u8; ACCOUNT_ID_LEN], keep: u8, unanswered: &dyn Fn(&Dev) -> bool, now_ms: u64) -> Result<Dropped> {
     let mut out = Dropped::default();
     let due: Vec<Vec<u8>> = {
         let mut st = store.conn().prepare_cached("SELECT device_id FROM own_rebuild WHERE device_id NOT IN (SELECT device_id FROM own_aks_lag)")?;
@@ -108,7 +111,7 @@ pub fn rebuild(store: &mut Store, own: &[u8; ACCOUNT_ID_LEN], keep: u8, now_ms: 
             let Ok(d) = Dev::try_from(d.as_slice()) else { continue };
             let built = tx.query_row("SELECT 1 FROM outbox WHERE to_account = ?1 AND to_device = ?2 AND kind != ?3 AND bundle IS NOT NULL LIMIT 1", params![&own[..], &d[..], keep], |_| Ok(())).optional()?.is_some();
             if built {
-                let x = crate::own_again::reseal(tx, own, &d, keep, false, now_ms)?;
+                let x = crate::own_again::reseal(tx, own, &d, keep, unanswered(&d), now_ms)?;
                 out.rows.extend(x.rows);
                 out.bundles.extend(x.bundles);
             } else {

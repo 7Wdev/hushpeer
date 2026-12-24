@@ -1021,7 +1021,7 @@ fn after_a_restart_e_goes_on_behind_what_it_wrote() {
 
 /// An `upto` inside a message is not one N can have acknowledged.
 #[test]
-fn a_resume_inside_a_message_is_refused() {
+fn an_ack_or_a_resume_inside_a_message_is_refused() {
     let mut e = HistorySender::with_txn(&plan(&[2]), 1);
     let mut sent = 0;
     fill(&mut e, 64_000);
@@ -1030,7 +1030,14 @@ fn a_resume_inside_a_message_is_refused() {
         fill(&mut e, 64_000);
     }
     assert!(sent > 4, "control: the row, two pieces, and the rest");
-    assert!(e.on_resume(2, |_, _| Fresh::Keep).is_err(), "after the first piece");
+    assert!(e.on_ack(1).is_ok(), "control: after the row");
+    assert!(e.on_ack(2).is_err(), "after the first piece");
+    let mut e = HistorySender::with_txn(&plan(&[2]), 1);
+    fill(&mut e, 64_000);
+    while e.next_message().is_some() {
+        fill(&mut e, 64_000);
+    }
+    assert!(e.on_resume(2, |_, _| Fresh::Keep).is_err(), "a resume there");
 }
 
 #[test]

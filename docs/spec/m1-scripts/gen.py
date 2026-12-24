@@ -38,9 +38,11 @@ DEVICES = {
 
 
 class S:
-    def __init__(self, name, seed, devices, now=1_764_000_000_000):
+    def __init__(self, name, seed, devices, now=1_764_000_000_000, rule5=True):
         self.name, self.seed, self.devs, self.t = name, seed, devices, now
         self.lines = ["hushpeer-m1-script 1", f"name {name}", f"seed {seed}", f"now {now}"]
+        if not rule5:
+            self.lines.append("rule5 off")
         for d in devices:
             a, did, dik, spk_id, spk = DEVICES[d]
             self.lines.append(f"device {d} account {h(ACC[a])} device_id {h(did)} dik_seed {h(dik)} spk_id {spk_id} spk_seed {h(spk)}")
@@ -198,7 +200,7 @@ def main():
         s.deliver(r, "B1")
     s.established("A1", "B1"); chat(s, 5); out.append(s)
     # skipped-key limit: 2001 messages skipped, then within the limit
-    s = S("skip_limit", 18, ["A1", "B1"]); pair(s)
+    s = S("skip_limit", 18, ["A1", "B1"], rule5=False); pair(s)
     refs = [s.send("A1", "B", f"s {i}")[0]["B1"][0] for i in range(2003)]
     s.deliver(refs[2002], "B1")   # needs 2002 skips: rejected
     s.deliver(refs[1999], "B1")   # needs 1999 skips: accepted

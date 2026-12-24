@@ -31,8 +31,9 @@ pub(crate) struct Pairing {
     ring: Option<PairRing>,
     /// Every link that is up.
     links: BTreeMap<u64, PairLink>,
-    /// The own other devices the session layer knows, when `ring` was loaded.
-    known: Option<Vec<[u8; 16]>>,
+    /// Whether the own manifest listed this device, and the own other devices the session layer
+    /// knew, when `ring` was loaded.
+    known: Option<(bool, Vec<[u8; 16]>)>,
     /// When the keys were last looked after ([`pair::upkeep`]).
     checked_ms: u64,
     /// The next daily run: a key made under a clock that ran fast is replaced only then.
@@ -153,7 +154,10 @@ impl Engine {
         let rng = &mut *self.plat.rng;
         let Some(live) = self.live.as_mut() else { return };
         let (own, me) = (live.account.account_id, live.account.device.device_id);
-        let known: Vec<[u8; 16]> = live.dev.known.iter().filter(|k| k.account == own && k.device_id != me).map(|k| k.device_id).collect();
+        let (mine, others): (Vec<_>, Vec<_>) = live.dev.known.iter().filter(|k| k.account == own).map(|k| k.device_id).partition(|d| *d == me);
+        // a manifest without this device leaves the others as they were, and ends every key all the
+        // same: they go from memory in this step, as their rows went with the manifest's commit
+        let known = (!mine.is_empty(), others);
         let changed = self.pairing.known.as_ref() != Some(&known);
         if changed || std::mem::take(&mut live.pair_reload) {
             match PairRing::load(&live.store, &live.account, rng) {
@@ -669,6 +673,42 @@ mod tests {
         w.wait(PAIR_FRAME_EVERY.as_millis() as u64);
         w.run(2);
         assert!(!w.live(0).bound.contains_key(&7));
+        w.end();
+    }
+
+    /// The other end of it: once a manifest without this device is stored here, the device proves
+    /// itself to nobody any more, in the same step. Its keys are gone, from memory too.
+    #[test]
+    fn a_device_that_was_removed_itself_forgets_its_keys_at_once() {
+        let mut w = Two::new("pair-self-removed", 245);
+        w.share_a_key();
+        w.up(7);
+        w.carry();
+        assert_eq!(w.proven(7), [true, true]);
+        let (own, n, now) = (w.own(), w.dev(1), w.now());
+        let m = {
+            let Engine { live, plat, .. } = &mut w.s[0].eng;
+            let l = live.as_mut().unwrap();
+            let keys = l.account.aik(&l.store, &mut *plat.vault, &mut NoAuth).unwrap();
+            let (cur, _) = account::load_manifest(&l.store, &own).unwrap().unwrap();
+            let left: Vec<_> = cur.devices.iter().filter(|d| d.device_id != n).cloned().collect();
+            hp_identity::manifest::build_manifest(&keys.aik, left, vec![n], cur.version, now / 1000, &mut w.rng).unwrap()
+        };
+        let held = |w: &Two| w.s[1].eng.pairing.ring.as_ref().unwrap().others().len();
+        assert_eq!(held(&w), 1, "control");
+        account::accept_manifest(&mut w.live(1).store, &m, Some(&own), now).unwrap();
+        w.s[1].eng.refresh_contacts();
+        assert!(w.live(1).dev.known.iter().any(|k| k.account == own && k.device_id != n), "control: the other device is known as before");
+        w.s[1].eng.commit_and_release();
+        assert!(w.keys(1).is_empty());
+        assert_eq!(held(&w), 0, "not only at the next start");
+        let l = w.live(1);
+        assert!(!l.bound.contains_key(&7) && !l.router.is_bound(7));
+        assert!(w.s[1].eng.lan_links.contains(&7), "the link itself stays");
+        // its later frames prove nothing to the other end, which hasn't heard of it yet
+        w.wait(PAIR_FRAME_EVERY.as_millis() as u64);
+        w.run(2);
+        assert!(!w.live(0).bound.contains_key(&7) && !w.live(1).bound.contains_key(&7));
         w.end();
     }
 

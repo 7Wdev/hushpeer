@@ -1672,7 +1672,8 @@ fn what_e_writes_with_the_linked_manifest_is_stored_with_it_or_not_at_all() {
 }
 
 /// The finished join (state 4) by an invite of X and one under way (state 2) of Y, each with the
-/// session its request made (its `setup_id` is the setup's hash), and an older session with Y.
+/// session its request made (its `setup_id` is the setup's hash), and an older session with Y. Each
+/// account has the numbers kept for two devices, one of which has the sessions.
 fn put_joins(s: &Store) {
     let sid = |n: u8, setup: &[u8], acc: &[u8; 32]| {
         s.conn()
@@ -1687,6 +1688,9 @@ fn put_joins(s: &Store) {
             .execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, bundle, created_ms, setup) VALUES (?1, x'00', zeroblob(8), ?2, x'01', 0, ?3)", params![&acc[..], state, &setup[..]])
             .unwrap();
         sid(acc[0], setup, &acc);
+        for d in [0u8, 1] {
+            s.conn().execute("INSERT OR REPLACE INTO session_number (account_id, device_id, highest) VALUES (?1, ?2, 5)", params![&acc[..], &[d; 16][..]]).unwrap();
+        }
     }
     sid(0x77, b"older", &Y);
 }
@@ -1696,14 +1700,19 @@ fn join_states(s: &Store) -> Vec<(u8, i64)> {
     st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?[0], r.get(1)?))).unwrap().map(|x| x.unwrap()).collect()
 }
 
-fn sessions(s: &Store) -> Vec<u8> {
+/// The sessions, and whose devices' numbers are kept.
+fn sessions(s: &Store) -> (Vec<u8>, Vec<(u8, u8)>) {
     let mut st = s.conn().prepare("SELECT session_id FROM session ORDER BY session_id").unwrap();
-    st.query_map([], |r| Ok(r.get::<_, Vec<u8>>(0)?[0])).unwrap().map(|x| x.unwrap()).collect()
+    let ids = st.query_map([], |r| Ok(r.get::<_, Vec<u8>>(0)?[0])).unwrap().map(|x| x.unwrap()).collect();
+    let mut st = s.conn().prepare("SELECT account_id, device_id FROM session_number ORDER BY account_id, device_id").unwrap();
+    let kept = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?[0], r.get::<_, Vec<u8>>(1)?[0]))).unwrap().map(|x| x.unwrap()).collect();
+    (ids, kept)
 }
 
 /// At every way a contact goes, its finished join goes in the same transaction. A removal leaves a
 /// join under way, with its session, the only one the inviter answers in, and no other; a block
-/// ends it too (orch's ruling, 2026-12-23) and leaves no session.
+/// ends it too (orch's ruling, 2026-12-23) and leaves no session. The numbers go with the sessions
+/// (M1b §3.7 rule 1): only that of the device a join under way is with stays.
 #[test]
 fn a_finished_join_goes_with_its_contact_and_one_under_way_stays() {
     // an own device's ContactRemoved, and one made here
@@ -1713,7 +1722,7 @@ fn a_finished_join_goes_with_its_contact_and_one_under_way_stays() {
     for acc in [X, Y] {
         syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::ContactRemoved { account_id: acc }, T0 + 10, &mut rng()).unwrap();
     }
-    assert_eq!((join_states(&p.e.store), sessions(&p.e.store)), (vec![(Y[0], 2)], vec![Y[0]]));
+    assert_eq!((join_states(&p.e.store), sessions(&p.e.store)), (vec![(Y[0], 2)], (vec![Y[0]], vec![(Y[0], 0)])));
 
     // a block by an op, and here
     put_joins(&p.n_store);
@@ -1721,13 +1730,13 @@ fn a_finished_join_goes_with_its_contact_and_one_under_way_stays() {
     for acc in [X, Y] {
         syncstore::make_op(&mut p.n_store, &p.hk, &on, block(acc), T0 + 20, &mut rng()).unwrap();
     }
-    assert_eq!((join_states(&p.n_store), sessions(&p.n_store)), (vec![], vec![]));
+    assert_eq!((join_states(&p.n_store), sessions(&p.n_store)), (vec![], (vec![], vec![])));
     let mut a = Node::new("ss-join-b", 970);
     put_joins(&a.store);
     for acc in [X, Y] {
         account::block(&mut a.store, &acc, 1, T0).unwrap();
     }
-    assert_eq!((join_states(&a.store), sessions(&a.store)), (vec![], vec![]));
+    assert_eq!((join_states(&a.store), sessions(&a.store)), (vec![], (vec![], vec![])));
 
     // a provisional contact that lapses (X, Y) and one whose manifest does not fit its claim
     let mut a = Node::new("ss-join-p", 980);
@@ -1743,7 +1752,7 @@ fn a_finished_join_goes_with_its_contact_and_one_under_way_stays() {
     provisional(&a.store, &X);
     provisional(&a.store, &Y);
     assert_eq!(account::provisional_tick(&mut a.store, T0 + 1).unwrap().len(), 2);
-    assert_eq!((join_states(&a.store), sessions(&a.store)), (vec![(Y[0], 2)], vec![Y[0]]));
+    assert_eq!((join_states(&a.store), sessions(&a.store)), (vec![(Y[0], 2)], (vec![Y[0]], vec![(Y[0], 0)])));
     let mut a = Node::new("ss-join-c", 990);
     put_joins(&a.store);
     provisional(&a.store, &X);

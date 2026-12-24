@@ -33,8 +33,8 @@
 //!   marker body, a Delete content object that keeps the parents, with the deleted flag; no
 //!   pieces and no reactions, as the store dropped them), because other messages may name it as
 //!   a parent and N's row must still decode as a graph node. Positions after
-//!   `upto` are then given again, in order. An `upto` inside a message is `BadRecord`: N never
-//!   acknowledges one (below).
+//!   `upto` are then given again, in order. An `upto` inside a message is `BadRecord`,
+//!   in an ack too: N never acknowledges one (below).
 //! - **After a restart of E** ([`HistorySender::restored`]) the kept records are gone. The driver
 //!   stored, with each ack, up to where each conversation is with N ([`HistorySender::progress`]),
 //!   and the copy goes on behind that. N may have stored more than the last ack that E got to
@@ -537,6 +537,9 @@ impl HistorySender {
             if let Some(q) = self.inflight.pop_front() {
                 self.outstanding -= encoded_len(&q.rec);
             }
+        }
+        if self.inflight.front().or(self.unsent.front()).is_some_and(|q| q.role == Role::More) {
+            return Err(bad()); // inside a message: N's rule waits for its last piece
         }
         self.acked = upto;
         self.settle();
