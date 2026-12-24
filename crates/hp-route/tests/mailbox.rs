@@ -1284,31 +1284,34 @@ fn only_what_came_early_goes_into_a_bucket_at_midnight() {
 /// refuses stays a relay's copy, with a relay's time.
 #[test]
 fn what_came_early_is_within_the_owners_quota() {
-    let mut rng = TestRng::seeded(62);
-    let mut m = mailbox_on(EVE, vec![duty(O, 5, 3 * ITEM_SIZE)], &mut rng);
-    let mut ids = Vec::new();
-    for i in 0..6u8 {
-        // two of the lowest priority arrived in time, then four early ones; the last ranks lowest
-        let (days, prio) = if i < 2 { (3, 5) } else if i < 5 { (4, 1) } else { (4, 7) };
-        let b = sent_with([Some(mbox_tag(5, EVE + days * DAY)), None, None], i, prio, &mut rng, EVE);
-        ids.push(*b.bundle_id());
-        hand_over(&mut m, b, EVE, &mut rng);
-    }
-    let until: Vec<u32> = ids.iter().map(|id| m.stores().held[id].stored_expiry_min).collect();
-    let mut seen = Vec::new();
-    for o in m.step(Input::Tick, NEXT, &mut rng) {
-        if let Output::Event(RouteEvent::Evicted { bundle_id }) = o {
-            seen.push(bundle_id);
+    // the bundles' ids, and with them the order in the store, differ from seed to seed
+    for seed in 0..40 {
+        let mut rng = TestRng::seeded(6200 + seed);
+        let mut m = mailbox_on(EVE, vec![duty(O, 5, 3 * ITEM_SIZE)], &mut rng);
+        let mut ids = Vec::new();
+        for i in 0..6u8 {
+            // two of the lowest priority arrived in time, then four early ones; the last ranks lowest
+            let (days, prio) = if i < 2 { (3, 5) } else if i < 5 { (4, 1) } else { (4, 7) };
+            let b = sent_with([Some(mbox_tag(5, EVE + days * DAY)), None, None], i, prio, &mut rng, EVE);
+            ids.push(*b.bundle_id());
+            hand_over(&mut m, b, EVE, &mut rng);
         }
+        let until: Vec<u32> = ids.iter().map(|id| m.stores().held[id].stored_expiry_min).collect();
+        let mut seen = Vec::new();
+        for o in m.step(Input::Tick, NEXT, &mut rng) {
+            if let Output::Event(RouteEvent::Evicted { bundle_id }) = o {
+                seen.push(bundle_id);
+            }
+        }
+        assert!(m.stores().within(&m.quotas()));
+        let mut bucket = m.stores().mailbox_ids(&O);
+        bucket.sort();
+        let mut want = ids[2..5].to_vec();
+        want.sort();
+        assert_eq!(bucket, want, "the three of the highest priority");
+        assert!(seen.contains(&ids[0]) && seen.contains(&ids[1]), "the two in time are evicted, and said so");
+        assert_eq!((kind(&m, &ids[5]), m.stores().held[&ids[5]].stored_expiry_min), (Some(StoreKind::Relay), until[5]), "refused: still a relay's");
     }
-    assert!(m.stores().within(&m.quotas()));
-    let mut bucket = m.stores().mailbox_ids(&O);
-    bucket.sort();
-    let mut want = ids[2..5].to_vec();
-    want.sort();
-    assert_eq!(bucket, want, "the three of the highest priority");
-    assert!(seen.contains(&ids[0]) && seen.contains(&ids[1]), "the two in time are evicted, and said so");
-    assert_eq!((kind(&m, &ids[5]), m.stores().held[&ids[5]].stored_expiry_min), (Some(StoreKind::Relay), until[5]), "refused: still a relay's");
 }
 
 /// §5.4 "Owners with the same keys": also for a tag that is valid later, each owner's bucket gets

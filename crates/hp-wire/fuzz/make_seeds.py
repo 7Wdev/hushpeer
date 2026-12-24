@@ -45,6 +45,8 @@ SEEDS = {
     "own_address_key_set": ["own_address_key_set.hex"],
     "account_beacon": ["account_beacon_*.hex", "object_ref.hex"],
     "manifest_object": ["manifest_object_*.hex"],
+    "pair_frame": ["pair_frame_*.hex"],
+    "pair_key": ["pair_key_*.hex"],
 }
 
 # mailbox_msg: the target reads the ctype first (M5a §7.4).

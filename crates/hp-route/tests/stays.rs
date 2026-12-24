@@ -8,7 +8,7 @@ use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
 use hp_route::filter::{bloom_test, link_salt};
 use hp_route::store::ITEM_SIZE;
 use hp_route::{commit_of, Case, Contribution, CopyBack, Input, LinkId, Output, OwnKept, OwnPlace, PersistChange, RouteEvent, RouteParams, Router, TagSource};
-use hp_wire::route::{split, Reassembly, RouteMsg, RoutePart};
+use hp_wire::route::{split, Hello, Reassembly, RouteMsg, RoutePart};
 use hp_wire::{Bundle, BundleFields, BundleKind, Frame, FrameSize, Payload};
 use rand_core::Rng;
 
@@ -680,6 +680,55 @@ fn symbol(seed: u8, now: u64) -> Bundle {
     b
 }
 
+/// The `Hello`s router 0 sent on `l`.
+fn hellos(t: &Net, l: LinkId) -> Vec<Hello> {
+    let mut re = Reassembly::default();
+    t.seen
+        .iter()
+        .filter(|s| s.1 == l)
+        .filter_map(|(_, _, pt)| match Frame::decode(FrameSize::M, pt) {
+            Ok(Frame::Control(body)) => match re.push(RoutePart::decode(&body).unwrap()) {
+                Ok(Some(RouteMsg::Hello(h))) => Some(h),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// `Hello` is the same for every device whose relay store has room, whatever it holds: a number
+/// that follows the store would tell a neighbour which device it meets again under a new link
+/// identity. Only a full store and a paused device say something else, and both say the same.
+#[test]
+fn hello_does_not_tell_one_device_from_another() {
+    let p = params().with_quotas(50 << 20, 100 * ITEM_SIZE, 100 << 20, 1 << 30);
+    let say = |own: u8, relayed: u8, paused: bool| {
+        let mut t = Net::new(vec![node(p.clone(), 1, T0), node(params(), 2, T0)], T0);
+        let mut rng = TestRng::seeded(3);
+        for (n, author) in [(own, true), (relayed, false)] {
+            for s in 0..n {
+                give(&mut t.r[0], author, stranger(s + if author { 0 } else { 20 }, T0), T0, &mut rng);
+            }
+        }
+        if paused {
+            t.r[0].step(Input::SetContribution(Contribution::Paused), T0, &mut rng);
+        }
+        t.up(9, 0, 1, Way::Alive);
+        t.run(1);
+        let h = hellos(&t, 9);
+        assert_eq!(h.len(), 1);
+        h[0].clone()
+    };
+    let empty = say(0, 0, false);
+    for (own, relayed) in [(1, 0), (0, 1), (15, 0), (0, 15), (7, 60), (0, 99)] {
+        assert_eq!(say(own, relayed, false), empty, "{own} own and {relayed} relayed bundles");
+    }
+    let full = say(0, 100, false);
+    assert_ne!(full, empty);
+    assert_eq!(say(0, 0, true), full);
+    assert_eq!(say(15, 3, true), full);
+}
+
 /// A full store of bundles without copies still has room, and says so: a peer that reads "no free
 /// store" offers it nothing to carry.
 #[test]
@@ -690,16 +739,8 @@ fn a_store_full_of_bundles_without_copies_announces_room() {
         assert!(t.r[0].holds(&id));
         t.up(12, 0, 1, Way::Alive);
         t.run(1);
-        let mut re = Reassembly::default();
-        let free = t.seen.iter().filter(|s| s.1 == 12).find_map(|(_, _, pt)| match Frame::decode(FrameSize::M, pt) {
-            Ok(Frame::Control(body)) => match re.push(RoutePart::decode(&body).unwrap()) {
-                Ok(Some(RouteMsg::Hello(h))) => Some(h.store_free_kib),
-                _ => None,
-            },
-            _ => None,
-        });
-        assert_ne!(free, Some(0), "author {author}");
-        assert!(free.is_some());
+        let hello = hellos(&t, 12).pop().unwrap();
+        assert_ne!(hello.store_free_kib, 0, "author {author}");
     }
 }
 
@@ -1098,7 +1139,7 @@ fn an_authors_72_h_begin_when_it_first_gives_the_bundle_to_a_stranger() {
     t.run(35);
     t.down(10);
     t.steps(4 * 24, 60 * 60);
-    assert_eq!((t.gave(10), t.r[0].holds(&id), t.disk[0].own.len()), (vec![(id, Case::D)], true, 0));
+    assert_eq!((t.gave(10), t.r[0].holds(&id), t.disk[0].own[&id].1.place), (vec![(id, Case::D)], true, OwnPlace::Shown), "only shown: they have not begun");
     // then a stranger, and another two days on
     let short = stranger(2, t.now);
     let now = t.now;
@@ -1280,4 +1321,100 @@ fn a_hand_over_in_the_future_ends_as_a_relays_copy() {
         r.step(Input::Tick, now + 73 * H, &mut TestRng::seeded(3));
         assert!(!r.holds(&id));
     }
+}
+
+// ------------------------------------------------------- built again when nobody has seen it (§5.3)
+
+/// An own bundle can be taken back until a frame has shown it: here a summary that lists it, on a
+/// link that ended right after, so that nobody knows whether it arrived. From then on its row says
+/// so, and a restart does not forget it; the bundle is as new in everything else.
+#[test]
+fn an_own_bundle_is_taken_back_only_while_nobody_can_have_seen_it() {
+    // a last copy, which no stranger gets at once
+    let x = bundle(tag_of(TO), 1, 1, T0);
+    let id = *x.bundle_id();
+    let met = |n: usize| {
+        let mut t = Net::new(vec![node(params(), 1, T0), node(params(), 5, T0), node(params(), TO, T0)], T0);
+        give(&mut t.r[0], true, x.clone(), T0, &mut TestRng::seeded(1));
+        t.steps(3, 60);
+        assert_eq!(t.r[0].unseen_own(), vec![id]);
+        assert!(t.disk[0].own.is_empty(), "nothing to know of it");
+        // the link ends after this device's n-th frames
+        t.stop = Some((n, Stop::After));
+        t.up(11, 0, 1, Way::Alive);
+        t.run(1);
+        t
+    };
+    // one that ended before any summary has shown nothing
+    let mut t = met(1);
+    assert!(t.listed(11, &id).is_empty() && !t.seen.is_empty(), "control: a link, without a summary");
+    assert!(t.disk[0].own.is_empty() && t.r[0].take_back(&id) && !t.r[0].holds(&id));
+
+    let mut t = (2..9).map(met).find(|t| t.listed(11, &id).contains(&true)).expect("a summary goes");
+    assert!(t.gave(11).is_empty(), "control: only the summary");
+    assert!(t.r[0].unseen_own().is_empty() && !t.r[0].take_back(&id) && t.r[0].holds(&id));
+    // over a restart
+    let disk = t.disk[0].clone();
+    assert_eq!(disk.own[&id].1.place, OwnPlace::Shown);
+    t.start_again(params(), disk, std::slice::from_ref(&x));
+    assert!(t.r[0].unseen_own().is_empty() && !t.r[0].take_back(&id));
+    let h = &t.r[0].stores().held[&id];
+    assert_eq!((h.copies, h.given_ms), (1, None), "no copy is gone, and its 72 h have not begun");
+    assert!(!t.r[0].persist_pending(), "the same row");
+    // and it reaches its recipient as any does
+    t.up(12, 0, 2, Way::Alive);
+    t.run(5);
+    assert_eq!(t.gave(12), vec![(id, Case::D)]);
+}
+
+/// A stop at any step: whatever a frame has shown is written down before that frame leaves. So a
+/// bundle that comes back as unseen was in none.
+#[test]
+fn a_stop_at_any_step_never_makes_a_shown_bundle_unseen() {
+    let (mut unseen, mut shown) = (0, 0);
+    for n in 1..=12 {
+        for s in [Stop::Before, Stop::Written, Stop::After] {
+            let x = bundle(tag_of(TO), 1, 8, T0);
+            let id = *x.bundle_id();
+            let mut t = Net::new(vec![node(params(), 1, T0), node(params(), 5, T0), node(params(), TO, T0)], T0);
+            give(&mut t.r[0], true, x.clone(), T0, &mut TestRng::seeded(1));
+            t.stop = Some((n, s));
+            t.up(11, 0, 1, Way::Alive);
+            t.run(3);
+            if t.links.contains_key(&11) {
+                t.up(12, 0, 2, Way::Alive);
+                t.run(3);
+            }
+            let out = [11, 12].iter().any(|l| t.listed(*l, &id).contains(&true)) || t.given.iter().any(|g| g.0 == 0 && t.seen.iter().any(|f| f.1 == g.1 && matches!(Frame::decode(FrameSize::M, &f.2), Ok(Frame::Bundles(a, b)) if *a.bundle_id() == id || b.as_ref().is_some_and(|b| *b.bundle_id() == id))));
+            let disk = t.disk[0].clone();
+            t.start_again(params(), disk, &[x]);
+            let free = t.r[0].take_back(&id);
+            assert!(!(free && out), "pull {n}, {s:?}");
+            unseen += usize::from(free);
+            shown += usize::from(out);
+        }
+    }
+    assert!(unseen > 0 && shown > 0, "both happen: {unseen}, {shown}");
+}
+
+/// Only an own bundle, with postage: not a relayed one, and not one that waits for its bound link.
+#[test]
+fn nothing_else_is_taken_back() {
+    let mut rng = TestRng::seeded(1);
+    let mut r = node(params(), 1, T0);
+    let relayed = bundle(tag_of(TO), 1, 8, T0);
+    give(&mut r, false, relayed.clone(), T0, &mut rng);
+    let mut direct = bundle(tag_of(TO), 2, 8, T0);
+    direct.set_postage_nonce((0u64..).map(u64::to_be_bytes).find(|n| hp_crypto::postage_bits(direct.bundle_id(), n) == 0).unwrap());
+    let own = bundle(tag_of(TO), 3, 8, T0);
+    r.step(Input::OwnDirect { bundle: direct.clone(), ack_secret: None, link: 5 }, T0, &mut rng);
+    give(&mut r, true, own.clone(), T0, &mut rng);
+    assert!(r.is_direct(direct.bundle_id()), "control: without postage");
+    assert_eq!(r.unseen_own(), vec![*own.bundle_id()]);
+    for b in [&relayed, &direct] {
+        assert!(!r.take_back(b.bundle_id()) && r.holds(b.bundle_id()));
+    }
+    assert!(r.take_back(own.bundle_id()) && !r.holds(own.bundle_id()));
+    assert!(!r.take_back(own.bundle_id()), "once");
+    assert!(r.unseen_own().is_empty());
 }

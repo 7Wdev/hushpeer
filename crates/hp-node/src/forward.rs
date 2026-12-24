@@ -126,6 +126,38 @@ pub(crate) fn manifest_sent(store: &mut Store, peer: &[u8; 32], id: &[u8; 8]) ->
     })
 }
 
+/// Whether the purge of own bundle `bundle_id`, of a row with these columns, is its routing ack: it
+/// came well before the expiry the bundle was built with.
+fn by_ack(bundle_id: &[u8; 16], expiry: Option<i64>, created: Option<i64>, bundle: Option<Vec<u8>>, now: u64) -> bool {
+    // expiry_ms 0 is the usual lifetime from created_ms (`row_expiry`). A bundle that carried
+    // mailbox tags was built with the mailbox lifetime (`build_pending`), which its stored copy
+    // carries (whole minutes, rounded down): the later of the two is the lifetime it was built
+    // with (orch's ruling, issue #1 7951587530: late acks of mailbox bundles count)
+    let (row, _) = crate::engine::row_expiry(expiry.unwrap_or(0), created.unwrap_or(0).max(0) as u64);
+    let built = bundle.and_then(|b| Bundle::decode(&b).ok()).filter(|b| b.bundle_id() == bundle_id).map_or(0, |b| u64::from(b.expiry()) * 60_000);
+    row.max(built) >= now.saturating_add(ack_margin_ms())
+}
+
+/// Before the commit that deletes the rows of the purged own bundles `ids`: the setups to other own
+/// devices (rows of kind `kind`) that one of them acknowledges, by object id. A fragment's ack secret
+/// comes from the setup's own secret, so one ack shows that the setup was opened.
+pub(crate) fn setups_acked(store: &Store, own: &[u8; 32], kind: u8, ids: &[[u8; 16]], now: u64) -> Vec<[u8; 8]> {
+    type Row = (Vec<u8>, Option<i64>, Option<i64>, Option<Vec<u8>>);
+    let mut out = Vec::new();
+    let Ok(mut st) = store.conn().prepare_cached("SELECT envelope, expiry_ms, created_ms, bundle FROM outbox WHERE bundle_id = ?1 AND kind = ?2 AND to_account = ?3 AND ack_secret_sealed IS NOT NULL") else { return out };
+    for id in ids {
+        let rows: Vec<Row> = st.query_map(params![&id[..], kind, &own[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|it| it.flatten().collect()).unwrap_or_default();
+        for (env, expiry, created, bundle) in rows {
+            if let Ok(hp_wire::session::Envelope::Fragment(f)) = hp_wire::session::Envelope::decode(&env)
+                && by_ack(id, expiry, created, bundle, now)
+            {
+                out.push(f.object_id);
+            }
+        }
+    }
+    out
+}
+
 /// In the commit, before the outbox rows of a purged own bundle are deleted: a purge well before
 /// the expiry the bundle was built with is its routing ack. It marks the message acknowledged by the conversation's
 /// account (rule B) and, for a `MANIFEST` that a watch waits on, that device's ack (rule A).
@@ -138,14 +170,7 @@ pub(crate) fn purged(tx: &Transaction<'_>, bundle_id: &[u8; 16], now: u64) -> Re
     };
     for (acc, dev, conv, mid, expiry, created, bundle) in rows {
         let (Some(acc), Some(conv), Some(mid)) = (acc, conv, mid) else { continue };
-        // expiry_ms 0 is the usual lifetime from created_ms (`row_expiry`). A bundle that carried
-        // mailbox tags was built with the mailbox lifetime (`build_pending`), which its stored copy
-        // carries (whole minutes, rounded down): the later of the two is the lifetime it was built
-        // with (orch's ruling, issue #1 7951587530: late acks of mailbox bundles count)
-        let (row, _) = crate::engine::row_expiry(expiry.unwrap_or(0), created.unwrap_or(0).max(0) as u64);
-        let built = bundle.and_then(|b| Bundle::decode(&b).ok()).filter(|b| b.bundle_id() == bundle_id).map_or(0, |b| u64::from(b.expiry()) * 60_000);
-        let expiry = row.max(built);
-        if expiry < now.saturating_add(ack_margin_ms()) {
+        if !by_ack(bundle_id, expiry, created, bundle, now) {
             continue;
         }
         tx.execute("UPDATE message SET acked = 1 WHERE conv_id = ?1 AND message_id = ?2", params![&conv, &mid])?;

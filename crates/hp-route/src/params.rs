@@ -28,6 +28,8 @@ pub struct RouteParams {
     pub(crate) reach_saturation_pct: u32,
     pub(crate) ack_offer_max: usize,
     pub(crate) ack_requests_max: usize,
+    pub(crate) ack_requests_link: u32,
+    pub(crate) ack_requests_strangers: u32,
     pub(crate) ack_table_max: usize,
     pub(crate) summary_max: usize,
     pub(crate) own_quota: u64,
@@ -125,6 +127,13 @@ pub struct RouteParams {
     /// the peer's next summary, so after F too nearly every hand-over left a copy at both ends, and
     /// A1 at 30 % online was over its limit of traffic (M4-net §14.1).
     pub(crate) m5_copy_back: CopyBack,
+    /// M5a (orch, issue #1): on a new link, contact step 4 keeps what was there before the link until
+    /// the peer's first summary has come, at most `FIRST_SUMMARY_WAIT`.
+    pub(crate) m5_first_summary: bool,
+    /// M5a (stand-in, issue #1): a peer's summary counts for an own bundle as for a relayed one,
+    /// but for D and D′; and the filters in `Summary` and `AckOffer` fill their frame and are padded, so
+    /// that false positives are rare and the counts tell no device from another.
+    pub(crate) m5_alike: bool,
     /// M4 (C2): a paused node announces `store_free_kib` = 0 in `Hello`; toward a peer at 0,
     /// senders skip L, G, R and F (D and D′ stay).
     pub(crate) m4_announce_full: bool,
@@ -156,6 +165,8 @@ impl RouteParams {
             reach_saturation_pct: u32::from(REACH_SATURATION),
             ack_offer_max: ACK_OFFER_MAX as usize,
             ack_requests_max: ACK_REQUESTS_MAX as usize,
+            ack_requests_link: ACK_REQUESTS_LINK,
+            ack_requests_strangers: ACK_REQUESTS_STRANGERS,
             ack_table_max: ACK_TABLE_MAX as usize,
             summary_max: SUMMARY_MAX as usize,
             own_quota: OWN_STORE_MAX,
@@ -204,6 +215,8 @@ impl RouteParams {
             m5_pull_paced: true,
             m5_stays: true,
             m5_copy_back: CopyBack::L,
+            m5_first_summary: true,
+            m5_alike: true,
             m3_f: true,
             // (h) off for M3 (orchestrator): on LAN links it broke relaying through a node that had
             // been paused (two_nodes::a_paused_relay_carries_only_its_own_traffic). M4 item.
@@ -266,6 +279,20 @@ impl RouteParams {
     pub fn with_stays(mut self, on: bool, copy_back: CopyBack) -> Self {
         self.m5_stays = on;
         self.m5_copy_back = copy_back;
+        self
+    }
+    /// Simulator only: contact step 4 does not wait for the peer's first summary (before/after
+    /// comparison).
+    #[cfg(feature = "sim")]
+    pub fn with_first_summary(mut self, on: bool) -> Self {
+        self.m5_first_summary = on;
+        self
+    }
+    /// Simulator only: own bundles skip a stranger's summary and filters are as small as they can
+    /// be, as before M5a (before/after comparison).
+    #[cfg(feature = "sim")]
+    pub fn with_alike(mut self, on: bool) -> Self {
+        self.m5_alike = on;
         self
     }
     /// Simulator only: pulls not limited by the peer's token bucket (before/after comparison).
@@ -421,6 +448,8 @@ mod tests {
         assert!(p.m4_refusal_signal, "M4 §7.1 refusal signal on");
         assert!(p.m4_unsent_skips_summary, "M4: unsent own bundles skip the summary Bloom test");
         assert!(p.m4c_late_own_first, "M4c decision 5: a late own bundle goes ahead of the plan's spray copies");
+        assert!(p.m5_first_summary, "M5a: a new link waits for the peer's first summary");
+        assert!(p.m5_alike, "M5a: a stranger's summary counts for an own bundle as for a relayed one");
         assert!(p.m4_step4_reads_summary, "M4: contact step 4 skips what the peer's summary lists");
         assert_eq!(p.m4_summary_race_ms, 2_000, "M4 §15.33: a bundle sent within 2 s of a summary that misses it keeps its mark");
         assert!(p.m4_deferred_delete, "M4: deferred delete of handed-over copies");

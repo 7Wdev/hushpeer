@@ -83,6 +83,10 @@ pub struct SetupTo<'a> {
     pub psk: Option<&'a SecretBytes<32>>,
     /// The request body (invite mode only).
     pub body: Option<&'a [u8; REQUEST_BODY_LEN]>,
+    /// The new session's number, and the highest one known with this peer device before (§3.7
+    /// rule 1): [`crate::Device::next_number`].
+    pub number: u64,
+    pub known: u64,
 }
 
 /// Runs M1b §3.2. Returns Alice's new session (status `Initiated`) and the setup message bytes.
@@ -169,12 +173,20 @@ pub fn initiate_full(
         last_send_ms: now_ms,
         received_any: false,
         setup_sent_ms: now_ms,
+        number: to.number,
+        known: to.known,
+        carried: 0,
+        step: 0,
+        leaving: None,
+        forgotten: false,
         ec,
         spqr,
     };
     // 12: F
-    let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Setup(first_content) }.encode()?;
+    let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Setup { number: to.number, known: to.known, content: first_content } }.encode()?;
     let f = sess.encrypt(&dm, now_ms, rng, tr)?;
+    // it goes with the setup, not after it
+    sess.carried = 0;
     let msg = SetupMessage {
         mode: to.mode,
         prekey_id: to.spk_id,
@@ -295,6 +307,12 @@ pub(crate) fn respond_or_claim(
         last_send_ms: 0,
         received_any: false,
         setup_sent_ms: 0,
+        number: 0,
+        known: 0,
+        carried: 0,
+        step: 0,
+        leaving: None,
+        forgotten: false,
         ec,
         spqr,
     };
@@ -303,7 +321,9 @@ pub(crate) fn respond_or_claim(
         return Err(SessionError::KeyConfirmationFailed);
     };
     let (kind, h, hk) = sess.open_header(&f).ok_or(SessionError::KeyConfirmationFailed)?;
-    let (sess, dm) = sess.decrypt(&f, kind, &h, &hk, now_ms, rng, tr).map_err(|_| SessionError::KeyConfirmationFailed)?;
+    let (mut sess, dm) = sess.decrypt(&f, kind, &h, &hk, now_ms, rng, tr).map_err(|_| SessionError::KeyConfirmationFailed)?;
+    let Ok(DeviceMessage { body: DmBody::Setup { number, known, .. }, .. }) = DeviceMessage::decode(&dm) else { return Err(SessionError::Malformed) };
+    (sess.number, sess.known) = (number, known);
     debug_assert_eq!(m.f.len(), ENVELOPE_LEN);
     Ok(Ok(Opened { session: sess, mode: m.mode, initiator_account: account, initiator_device: device, initiator_dik: Box::new(*dik_a.as_bytes()), body, first_dm: dm, setup_secret: s }))
 }

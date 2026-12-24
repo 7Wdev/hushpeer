@@ -196,6 +196,23 @@ pub(crate) fn end_duty(tx: &Transaction<'_>, owner: &Acc) -> Result<bool> {
     Ok(tx.execute("DELETE FROM mailbox_duty WHERE owner = ?1", [&owner[..]])? > 0)
 }
 
+/// At a start, before the relay store goes back into the router: deletes every mailbox bucket whose
+/// owner has no duty row. The bucket is in another file than the rows, so a stop between the
+/// commit that ends a duty ([`end_duty`]: a block, a removed contact, a block that a backup brings)
+/// and the bucket's deletion leaves it behind, with what it held for somebody blocked (§5.6). A
+/// released duty keeps its row until its bucket holds nothing, so no bucket still in use goes.
+/// Returns how many buckets went.
+pub fn drop_ownerless_buckets(store: &mut Store) -> Result<u32> {
+    let mut gone = 0;
+    for owner in store.relay().owners(BucketKind::Mailbox)? {
+        if store.conn().query_row("SELECT 1 FROM mailbox_duty WHERE owner = ?1", [&owner[..]], |_| Ok(())).optional()?.is_none() {
+            store.relay().drop_bucket(BucketKind::Mailbox, &owner)?;
+            gone += 1;
+        }
+    }
+    Ok(gone)
+}
+
 /// A `MailboxDuty` op (§4.2): the row by last writer wins, except that the owner's last sighting
 /// is the later of the two, so that no own device releases an owner another one still sees. A
 /// blocked owner is never served, nor one that was removed: an own device that had not heard of
