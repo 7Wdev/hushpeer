@@ -36,7 +36,7 @@ fn all() -> Vec<(&'static str, ReintroMsg, usize)> {
 fn constants() {
     assert_eq!(CHANNEL_REINTRO, 0x04);
     assert_eq!(REINTRO_LINK_VERSION, 0x01);
-    assert_eq!(REINTRO_MSG_MAX, 7_221);
+    assert_eq!(REINTRO_MSG_MAX, 7_213);
 }
 
 #[test]

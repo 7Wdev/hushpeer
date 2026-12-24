@@ -316,10 +316,44 @@ pub const FRAGMENT_OBJECTS_ACCOUNTS: u32 = 48;
 /// A pending fragment object ends this long after its first fragment, whatever comes later (M1b §6.4;
 /// orch, issue #1, 8014992807). Implementation.
 pub const FRAGMENT_OBJECT_LIFE: Duration = secs(6 * DAY);
-/// Data bytes per fragment (M1b §6.4).
-pub const FRAGMENT_DATA_LEN: usize = 393;
+/// Bytes of a fragment after the first (M1b §6.4). A setup's or request's first fragment holds
+/// [`FRAGMENT_FIRST_LEN`], less the list of the others.
+pub const FRAGMENT_DATA_LEN: usize = 390;
+/// Bytes of a first fragment for its list and data together (M1b §6.4).
+pub const FRAGMENT_FIRST_LEN: usize = 387;
+/// One entry of the list in a first fragment: the hash of another fragment (M1b §6.4).
+pub const FRAGMENT_HASH_LEN: usize = 12;
+/// Fragments of one object at most: as many as the list in the first one has room for (M1b §6.4).
+pub const FRAGMENTS_MAX: usize = 33;
+/// Different fragments held for one index of an object whose first fragment isn't here, from one
+/// bringer (M1b §6.4). Implementation.
+pub const HELD_FRAGMENTS_PER_INDEX: usize = 4;
+/// Fragments held of one such object, from one bringer (M1b §6.4). Implementation.
+pub const FRAGMENTS_UNCHECKED_MAX: usize = 64;
+/// Pending fragment objects of contact requests and invite bundles, beside `FRAGMENT_OBJECTS_MAX`
+/// (M1b §6.4; orch, issue #1, 8021316714 point 4). Implementation.
+pub const FRAGMENT_OBJECTS_INVITES: u32 = 32;
+/// Different tags kept with one pending object, for its acks (M1b §6.7). Implementation.
+pub const FRAGMENT_TAGS_MAX: usize = 8;
+/// Envelopes held that came under an invite's tag, beside `HELD_ENVELOPES_MAX`; half of them from
+/// one bringer at most (M1b §6.5; orch, issue #1, 8022484347). Implementation.
+pub const HELD_ENVELOPES_INVITES: u32 = 128;
+/// Chunks without a pointer that came under an invite's tag, beside `HELD_ENVELOPES_MAX`; half of
+/// them from one bringer at most (M1b §6.6; orch, issue #1, 8022484347). Implementation.
+pub const HELD_CHUNKS_INVITES: u32 = 1_500;
+/// How many fragments an object of `total_len` bytes has (M1b §6.4), the smallest number that holds
+/// it; `None` for an empty one and one that is too long.
+pub const fn fragment_count(total_len: usize) -> Option<u8> {
+    if total_len == 0 {
+        return None;
+    }
+    // each further fragment takes its entry in the list from the first one
+    let each = FRAGMENT_DATA_LEN - FRAGMENT_HASH_LEN;
+    let n = if total_len <= FRAGMENT_FIRST_LEN { 1 } else { 1 + (total_len - FRAGMENT_FIRST_LEN).div_ceil(each) };
+    if n > FRAGMENTS_MAX { None } else { Some(n as u8) }
+}
 /// Data bytes per content chunk (M1b §6.6).
-pub const CONTENT_CHUNK_DATA_LEN: usize = 370;
+pub const CONTENT_CHUNK_DATA_LEN: usize = 363;
 /// The longest content object (M1b §9.1): version, type, time, 4 parents, a payload of 65 535 B.
 pub const CONTENT_OBJECT_MAX_LEN: usize = 1 + 1 + 8 + 1 + 4 * 8 + 2 + u16::MAX as usize;
 /// Different chunks held for one index of a content while its pointer is not here (M1b §6.6; orch,
@@ -626,7 +660,7 @@ pub const CONTACT_REQUEST_WORK_NONCE_OFFSET: usize = 12;
 /// Offset of `postage_nonce` in a contact request.
 pub const CONTACT_REQUEST_POSTAGE_OFFSET: usize = 20;
 /// Request body (M1a spec §6.6, C1).
-pub const REQUEST_BODY_LEN: usize = 912;
+pub const REQUEST_BODY_LEN: usize = 936;
 /// Address key set payload (M1a spec §8.4; M5a §7.4 adds `beacon_pub`, 278 → 310, and
 /// `manifest_version`, 310 → 318).
 pub const ADDRESS_KEY_SET_LEN: usize = 318;
@@ -637,17 +671,19 @@ pub const VAULT_BLOB_LEN: usize = 92;
 /// Argon2id salt in a vault blob.
 pub const VAULT_SALT_LEN: usize = 16;
 
-/// Envelope: the payload of a `msg` bundle (M1b §6).
-pub const ENVELOPE_LEN: usize = BUNDLE_PAYLOAD_LEN;
+/// The nonce of an envelope's cover, `s` (M1b §6.7).
+pub const COVER_NONCE_LEN: usize = 8;
+/// Envelope (M1b §6). In a `msg` bundle it goes under its cover (§6.7), which fills the payload.
+pub const ENVELOPE_LEN: usize = BUNDLE_PAYLOAD_LEN - COVER_NONCE_LEN;
 /// Ratchet header plaintext `H` (M1b §5.7, C1).
 pub const RATCHET_HEADER_LEN: usize = 60;
 /// Ratchet body plaintext `P` (M1b §5.7, C1).
-pub const RATCHET_BODY_LEN: usize = 306;
+pub const RATCHET_BODY_LEN: usize = 299;
 /// Contact-mode setup message (M1b §3.3; M4c: XWH `ct_s`, S7 §9.3).
-pub const SETUP_CONTACT_LEN: usize = 7184;
+pub const SETUP_CONTACT_LEN: usize = 7176;
 /// Invite-mode setup message (M1b §3.3, C2; M4c).
-pub const SETUP_INVITE_LEN: usize = 9280;
-/// A contact request: its header and an invite-mode setup message (M4c: 24 fragments).
+pub const SETUP_INVITE_LEN: usize = 9296;
+/// A contact request: its header and an invite-mode setup message (25 fragments).
 pub const CONTACT_REQUEST_LEN: usize = CONTACT_REQUEST_HEADER_LEN + SETUP_INVITE_LEN;
 
 // ---------------------------------------------------------------------------------------------
@@ -894,7 +930,7 @@ const _: () = assert!(BACKUP_PIECES_MAX <= 255);
 // Every round of the history copy moves each conversation on (§2.7).
 const _: () = assert!(HISTORY_TAIL >= 1);
 // A `ReintroNotice` is one fragment (M5a §7.4).
-const _: () = assert!(REINTRO_NOTICE_LEN <= FRAGMENT_DATA_LEN);
+const _: () = assert!(REINTRO_NOTICE_LEN <= FRAGMENT_FIRST_LEN);
 // The sealed beacon fits a BEP-44 value (1 000 B).
 const _: () = assert!(BEACON_SEALED_LEN <= 1000);
 // An 8-device manifest object fits: `ver ‖ manifest_len ‖ manifest ‖ count ‖ (len ‖ record) × 8`,
@@ -926,11 +962,17 @@ mod tests {
         assert_eq!(MANIFEST_MIN_LEN, 16_513);
         assert_eq!(MANIFEST_MAX_LEN, 39_593);
         assert_eq!(CONTACT_REQUEST_HEADER_LEN, 30);
-        assert_eq!(CONTACT_REQUEST_LEN, 9310);
-        assert_eq!(CONTACT_REQUEST_LEN.div_ceil(FRAGMENT_DATA_LEN), 24);
-        assert_eq!(SETUP_CONTACT_LEN.div_ceil(FRAGMENT_DATA_LEN), 19);
+        assert_eq!(CONTACT_REQUEST_LEN, 9326);
+        assert_eq!(fragment_count(CONTACT_REQUEST_LEN), Some(25));
+        assert_eq!(fragment_count(SETUP_CONTACT_LEN), Some(19));
+        assert_eq!(fragment_count(INVITE_BUNDLE_SEALED_LEN), Some(19));
+        assert_eq!(fragment_count(REINTRO_NOTICE_LEN), Some(1));
+        // the longest that fits, and what 19 fragments hold
+        assert_eq!((fragment_count(12_483), fragment_count(12_484), fragment_count(0)), (Some(FRAGMENTS_MAX as u8), None, None));
+        assert_eq!((fragment_count(387), fragment_count(388), fragment_count(765), fragment_count(766)), (Some(1), Some(2), Some(2), Some(3)));
+        assert_eq!((fragment_count(7_191), fragment_count(7_192)), (Some(19), Some(20)));
         assert_eq!(PREKEY_RECORD_LEN.div_ceil(CONTENT_CHUNK_DATA_LEN), 19);
-        assert_eq!(MANIFEST_MIN_LEN.div_ceil(CONTENT_CHUNK_DATA_LEN), 45);
+        assert_eq!(MANIFEST_MIN_LEN.div_ceil(CONTENT_CHUNK_DATA_LEN), 46);
         assert_eq!(INVITE_BUNDLE_SEALED_LEN.div_ceil(900), 8);
         const { assert!(INVITE_BUNDLE_SEALED_LEN <= INVITE_BUNDLE_MAX) };
         const { assert!(CONTACT_REQUEST_LEN - CONTACT_REQUEST_HEADER_LEN <= SETUP_MAX_LEN) };
@@ -938,14 +980,16 @@ mod tests {
         assert_eq!(AIK_SIGNATURE_LEN, HYBRID_SIGNATURE_LEN + 7856);
         assert_eq!(XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN + 2241);
         assert_eq!(XWH_CIPHERTEXT_LEN, XWING_CIPHERTEXT_LEN + 4433);
-        // 18 contact requests (24 bundles each, charged with the store's item overhead) per
+        // 17 contact requests (25 bundles each, charged with the store's item overhead) per
         // reserved invite tag (M4c D7, Q2)
-        assert_eq!(INVITE_TAG_QUOTA / (24 * (BUNDLE_LEN as u64 + STORE_ITEM_OVERHEAD)), 18);
-        assert_eq!(REQUEST_BODY_LEN, 2 + ACCOUNT_ID_LEN + 1 + DISPLAY_NAME_MAX + 8 + 1 + 32 + 1 + INTRO_TOKENS as usize * INTRO_TOKEN_LEN + 3);
+        assert_eq!(INVITE_TAG_QUOTA / (25 * (BUNDLE_LEN as u64 + STORE_ITEM_OVERHEAD)), 17);
+        assert_eq!(REQUEST_BODY_LEN, 2 + ACCOUNT_ID_LEN + 1 + DISPLAY_NAME_MAX + 32 + 1 + 32 + 1 + INTRO_TOKENS as usize * INTRO_TOKEN_LEN + 3);
         assert_eq!(ADDRESS_KEY_SET_LEN, 2 + 8 + 8 + 8 + 32 + 32 + 1 + 32 + 1 + INVITE_MBOX_SLOTS * 32 + 32 + 2);
-        assert_eq!(10 + RATCHET_HEADER_LEN + 16 + RATCHET_BODY_LEN + 16, ENVELOPE_LEN);
-        assert_eq!(15 + FRAGMENT_DATA_LEN, ENVELOPE_LEN);
-        assert_eq!(22 + CONTENT_CHUNK_DATA_LEN + 16, ENVELOPE_LEN);
+        assert_eq!(COVER_NONCE_LEN + ENVELOPE_LEN, BUNDLE_PAYLOAD_LEN);
+        assert_eq!(9 + RATCHET_HEADER_LEN + 16 + RATCHET_BODY_LEN + 16, ENVELOPE_LEN);
+        assert_eq!(10 + FRAGMENT_DATA_LEN, ENVELOPE_LEN);
+        assert_eq!(13 + FRAGMENT_FIRST_LEN, ENVELOPE_LEN);
+        assert_eq!(21 + CONTENT_CHUNK_DATA_LEN + 16, ENVELOPE_LEN);
         assert_eq!(VAULT_BLOB_LEN, 4 + VAULT_SALT_LEN + XNONCE_LEN + 32 + AEAD_TAG_LEN);
         const { assert!(2 * BUNDLE_LEN <= FRAME_M_CAP) };
         const { assert!(BUNDLE_LEN <= FRAME_S_CAP) };

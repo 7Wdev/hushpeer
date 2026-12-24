@@ -18,7 +18,17 @@ fn chunk() -> Envelope {
     Envelope::Chunk(ContentChunk { content_id: pat(9), index: 2, count: 5, sealed: boxed(10) })
 }
 fn fragment() -> Envelope {
-    Envelope::Fragment(Fragment { obj: 1, object_id: pat(11), index: 3, count: 7, total_len: 2751, data: boxed(12) })
+    Envelope::Fragment(Fragment { obj: ETYPE_SETUP, object_id: pat(11), part: FragmentPart::Next { index: 3, data: boxed(12) } })
+}
+/// The first of 19, as a setup with a contact has.
+fn first() -> Envelope {
+    let list = (0..18).map(|i| pat(40 + i)).collect();
+    Envelope::Fragment(Fragment { obj: ETYPE_SETUP, object_id: pat(11), part: FragmentPart::First { total_len: SETUP_CONTACT_LEN as u16, list, data: pat::<171>(60).to_vec() } })
+}
+/// An object of 300 B, whole in its first fragment.
+fn single() -> Envelope {
+    let data = [&pat::<300>(61)[..], &[0; 87]].concat();
+    Envelope::Fragment(Fragment { obj: ETYPE_INVITE_BUNDLE, object_id: pat(11), part: FragmentPart::First { total_len: 300, list: vec![], data } })
 }
 fn header() -> RatchetHeader {
     RatchetHeader { ec_dh: pat(13), ec_pn: 4, ec_n: 9, pq_epoch: 3, pq_type: pq_type::EK, pq_pn: 2, pq_n: 11, start: 40, n: 9 }
@@ -61,30 +71,69 @@ fn setup_message_vectors_and_round_trip() {
 
 #[test]
 fn envelope_vectors_and_round_trip() {
-    for (e, name) in [(ratchet(), "envelope_ratchet"), (chunk(), "envelope_chunk"), (fragment(), "envelope_fragment")] {
+    let all = [(ratchet(), "envelope_ratchet", 0x11), (chunk(), "envelope_chunk", 0x12), (first(), "envelope_fragment_first", 0x13), (fragment(), "envelope_fragment", 0x13), (single(), "envelope_fragment_single", 0x15)];
+    for (e, name, ty) in all {
         let b = e.encode().unwrap();
-        assert_eq!(b.len(), ENVELOPE_LEN);
+        assert_eq!((b.len(), b[0]), (ENVELOPE_LEN, ty));
         golden(name, &b);
         assert_eq!(Envelope::decode(&b).unwrap(), e);
-        assert_eq!(Envelope::decode(&b[..407]).unwrap_err().kind, ErrorKind::WrongFrameSize);
-        let mut v = b;
-        v[0] = 0x02;
-        assert_eq!(Envelope::decode(&v).unwrap_err().kind, ErrorKind::UnknownVersion);
-        let mut t = b;
-        t[1] = 0x09;
-        assert!(Envelope::decode(&t).is_err());
+        for l in [ENVELOPE_LEN - 1, 408] {
+            let v: Vec<u8> = b.iter().copied().chain([0; 8]).take(l).collect();
+            assert_eq!(Envelope::decode(&v).unwrap_err().kind, ErrorKind::WrongFrameSize);
+        }
+        // nothing of an older layout is read as a new one, nor any other type
+        for t in [0x00, 0x01, 0x02, 0x03, 0x10, 0x17, 0xFF] {
+            let mut v = b;
+            v[0] = t;
+            assert_eq!(Envelope::decode(&v).unwrap_err().kind, ErrorKind::UnknownType);
+        }
     }
     if let Envelope::Ratchet(r) = ratchet() {
-        assert_eq!(&r.header_nonce()[..], &r.c_b[310..322]);
-        assert_eq!(r.prefix()[..2], [0x01, 0x01]);
+        assert_eq!(&r.header_nonce()[..], &r.c_b[303..315]);
+        assert_eq!((r.prefix()[0], &r.prefix()[1..]), (0x11, &r.hint[..]));
     }
-    // chunk index ≥ count, fragment index ≥ count are rejected
+    // chunk index ≥ count
     let mut c = chunk().encode().unwrap();
-    c[18..20].copy_from_slice(&5u16.to_be_bytes());
+    c[17..19].copy_from_slice(&5u16.to_be_bytes());
     assert!(Envelope::decode(&c).is_err());
-    let mut f = fragment().encode().unwrap();
-    f[11] = 7;
-    assert!(Envelope::decode(&f).is_err());
+}
+
+/// §6.4, "The order of the checks", steps 3 and 4 as far as no hash is needed.
+#[test]
+fn a_fragments_index_count_and_length_have_to_fit() {
+    let with = |e: &Envelope, at: usize, v: &[u8]| {
+        let mut b = e.encode().unwrap();
+        b[at..at + v.len()].copy_from_slice(v);
+        Envelope::decode(&b)
+    };
+    // an index is at most 32, and only a `ReintroNotice`'s is always 0
+    assert!(with(&fragment(), 9, &[32]).is_ok());
+    for i in [33, 64, 255] {
+        assert!(with(&fragment(), 9, &[i]).is_err(), "index {i}");
+    }
+    for t in [0x14, 0x15] {
+        assert!(with(&fragment(), 0, &[t]).is_ok(), "type {t:#x}");
+    }
+    assert!(with(&fragment(), 0, &[0x16]).is_err(), "a second fragment of a notice");
+    assert!(with(&first(), 0, &[0x16]).is_err(), "a notice of more than one");
+    // the number of fragments is the smallest that holds the object
+    for (count, len) in [(18, SETUP_CONTACT_LEN), (20, SETUP_CONTACT_LEN), (19, 7_192), (19, 6_813), (0, SETUP_CONTACT_LEN), (34, 12_484), (255, 65_535), (19, 0)] {
+        let v = [&[count][..], &(len as u16).to_be_bytes()].concat();
+        assert!(with(&first(), 10, &v).is_err(), "{count} fragments for {len} B");
+    }
+    for len in [6_814u16, 7_191] {
+        assert!(with(&first(), 11, &len.to_be_bytes()).is_ok(), "19 fragments for {len} B");
+    }
+    // padding, where one fragment holds all of it
+    assert!(with(&single(), 13 + 300, &[1]).is_err());
+    assert!(with(&single(), 13 + 299, &[1]).is_ok(), "the object's last byte");
+    // what doesn't fit isn't written either
+    let f = |part| Envelope::Fragment(Fragment { obj: ETYPE_SETUP, object_id: pat(1), part }).encode();
+    assert!(f(FragmentPart::Next { index: 0, data: boxed(2) }).is_err());
+    assert!(f(FragmentPart::Next { index: 33, data: boxed(2) }).is_err());
+    assert!(f(FragmentPart::First { total_len: 388, list: vec![], data: vec![0; 387] }).is_err());
+    assert!(f(FragmentPart::First { total_len: 388, list: vec![[0; 12]], data: vec![0; 387] }).is_err());
+    assert!(f(FragmentPart::First { total_len: 388, list: vec![[0; 12]], data: vec![0; 375] }).is_ok());
 }
 
 #[test]
