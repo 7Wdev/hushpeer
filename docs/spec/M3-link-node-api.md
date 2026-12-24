@@ -378,7 +378,7 @@ loop:
 | priority | 2 (normal) |
 | `hops_left` | `BUNDLE_HOPS_INITIAL` |
 | `copies` | `SPRAY_COPIES` |
-| `expiry` | `now + 72 h` |
+| `expiry` | `now + 72 h`, less a drawn part of up to 6 h (M5a §5.3 rule 5); with mailbox tags `now + 30 d`, less the same |
 | tag slot 0 | the recipient device's current device tag (from its address key set). Content chunks: the account tag. Contact requests and invite bundles: `invite_tag`. |
 | tag slots 1–3 | random (Q3) |
 | tag slot 4 | `ack_commit` (ratchet envelopes and fragments), otherwise random |
