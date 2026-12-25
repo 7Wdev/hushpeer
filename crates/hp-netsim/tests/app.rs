@@ -1758,6 +1758,19 @@ fn mailbox_delivery(tag: &str, back: Back) {
             let held = st.relay().items(hp_store::BucketKind::Mailbox).ok()?;
             sent.iter().all(|b| held.iter().any(|(o, id, _)| o.as_slice() == o_id && id[..] == b[..])).then_some(())
         });
+        if all.is_none() {
+            let ids = |x: &App, k| x.peek(|st| st.relay().items(k).map(|v| v.iter().map(|(_, id, _)| id.to_vec()).collect::<std::collections::BTreeSet<Vec<u8>>>()).unwrap_or_default());
+            let (at_m, m_carried, r_carried) = (ids(&m, hp_store::BucketKind::Mailbox), ids(&m, hp_store::BucketKind::Carried), ids(&r1, hp_store::BucketKind::Carried));
+            for (i, x) in s.iter().enumerate() {
+                let rows: Vec<(Vec<u8>, i64, Option<i64>)> = x.peek(|st| {
+                    let mut q = st.conn().prepare("SELECT o.bundle_id, o.created_ms, m.sent_ms FROM outbox o JOIN message m ON m.conv_id = o.conv_id AND m.message_id = o.message_id WHERE o.to_account = ?1 AND m.content_type = 1 AND o.bundle_id IS NOT NULL").unwrap();
+                    q.query_map([&o_id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect()
+                });
+                for (id, created, sent_ms) in rows.iter().filter(|r| !at_m.contains(&r.0)) {
+                    eprintln!("[{tag}] missing at M: S{} row made {} s ago, message written {:?} s ago; carried by M {}, by R1 {}", i + 1, (clock.now_ms() as i64 - created) / 1000, sent_ms.map(|t| (clock.now_ms() as i64 - t) / 1000), m_carried.contains(id), r_carried.contains(id));
+                }
+            }
+        }
         assert!(all.is_some(), "M has every message before everyone else goes");
     }
     let senders: Vec<Stopped> = s.into_iter().map(App::stop).collect();
