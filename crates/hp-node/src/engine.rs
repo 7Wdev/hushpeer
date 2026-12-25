@@ -11487,6 +11487,7 @@ mod publish_crash_tests {
     use hp_platform::{KeyVault, NoAuth};
     use hp_session::{Device, Event as SEv, Known};
     use hp_store::Store;
+    use hp_wire::consts::ENVELOPE_LEN;
     use hp_wire::session::{ctype, ContentObject};
     use std::path::Path;
     use std::sync::Arc;
@@ -11750,7 +11751,6 @@ mod publish_crash_tests {
             account::accept_manifest(&mut store_e, &m3, Some(&own), T0).unwrap();
             account::accept_manifest(&mut store_n, &m3, Some(&own), T0).unwrap();
             account::accept_prekey(&mut store_e, &own, &r_rec, T0).unwrap();
-            let n_tag_key = account::own_aks(&store_n, &n).unwrap().tag_key;
             hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
             hp_session::store::commit_rows(&mut store_n, &mut dev_n, &[], T0, &mut rng, |_| Ok(())).unwrap();
             drop((store_e, dev_e, store_n, dev_n, n));
