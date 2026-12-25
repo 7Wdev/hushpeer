@@ -64,6 +64,13 @@ pub fn node_full(name: &str, port: u16, peers: &[u16], seed: u64, net: Arc<dyn h
     Node { tx, rx, log: Vec::new(), dir }
 }
 
+/// How long an account may take to be made. The tests here run about 28 engines at once in one
+/// process, and they share one lock inside SQLite: on Linux under load some waited 30 s for it
+/// (traced 2026-12-25: 22 of 25 engine threads on that lock). An app has one engine.
+const READY_S: u64 = 120;
+/// For the same reason the test that measures how fast an engine answers runs alone.
+static ALONE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 impl Node {
     /// Waits for an event matching `f` (keeps every event in `log`).
     pub fn wait<T>(&mut self, secs: u64, what: &str, mut f: impl FnMut(&Event) -> Option<T>) -> T {
@@ -91,12 +98,13 @@ impl Node {
 
 #[test]
 fn invite_contact_and_chat() {
+    let _beside = ALONE.read().unwrap_or_else(|e| e.into_inner());
     let mut a = node("a", 47101, None, 1);
     let mut b = node("b", 47102, Some(47101), 2);
     a.tx.send(Command::CreateAccount { display_name: "Alice".into() });
     b.tx.send(Command::CreateAccount { display_name: "Bob".into() });
-    a.wait(30, "Alice ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
-    b.wait(30, "Bob ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    a.wait(READY_S, "Alice ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    b.wait(READY_S, "Bob ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
     let t0 = Instant::now();
     a.tx.send(Command::CreateInvite { reusable: false });
     let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
@@ -121,8 +129,8 @@ fn contacts(pa: u16, pb: u16, seed: u64) -> (Node, Node, ConvId, ConvId) {
     let mut b = node(&format!("fb{pb}"), pb, Some(pa), seed + 1);
     a.tx.send(Command::CreateAccount { display_name: "Alice".into() });
     b.tx.send(Command::CreateAccount { display_name: "Bob".into() });
-    a.wait(30, "Alice ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
-    b.wait(30, "Bob ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    a.wait(READY_S, "Alice ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    b.wait(READY_S, "Bob ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
     a.tx.send(Command::CreateInvite { reusable: false });
     let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
     b.tx.send(Command::OpenInvite { link });
@@ -139,6 +147,7 @@ fn stats(n: &mut Node) -> (u32, u64, u64) {
 
 #[test]
 fn message_features_end_to_end() {
+    let _beside = ALONE.read().unwrap_or_else(|e| e.into_inner());
     use hp_node::api::{Delivery, MessageId, Setting};
     let (mut a, mut b, ca, cb) = contacts(47111, 47112, 11);
     // text + delivered receipt
@@ -230,13 +239,14 @@ impl hp_node::preview::Net for GuardNet {
 
 #[test]
 fn receiver_makes_no_request_for_a_link_preview() {
+    let _beside = ALONE.read().unwrap_or_else(|e| e.into_inner());
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut a = node("ga", 47121, None, 21);
     let mut b = node_net("gb", 47122, Some(47121), 22, Arc::new(GuardNet(calls.clone())));
     a.tx.send(Command::CreateAccount { display_name: "Alice".into() });
     b.tx.send(Command::CreateAccount { display_name: "Bob".into() });
-    a.wait(30, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
-    b.wait(30, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    a.wait(READY_S, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    b.wait(READY_S, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
     a.tx.send(Command::CreateInvite { reusable: false });
     let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
     b.tx.send(Command::OpenInvite { link });
@@ -252,13 +262,14 @@ fn receiver_makes_no_request_for_a_link_preview() {
 
 fn ready(n: &mut Node, name: &str) {
     n.tx.send(Command::CreateAccount { display_name: name.into() });
-    n.wait(30, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    n.wait(READY_S, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
 }
 
 /// A chain A - B - C (A and C have no link). A paused B still sends its own messages but carries
 /// nothing for others; at Full it carries (M3 spec §10.5).
 #[test]
 fn a_paused_relay_carries_only_its_own_traffic() {
+    let _beside = ALONE.read().unwrap_or_else(|e| e.into_inner());
     use hp_node::power::PowerSnapshot as P;
     let power = SimulatedPower::full();
     let mut a = node("ra", 47151, None, 41);
@@ -308,6 +319,7 @@ fn a_paused_relay_carries_only_its_own_traffic() {
 /// A reusable invite opened by two devices, both linked directly to the inviter.
 #[test]
 fn a_reusable_invite_serves_a_second_opener() {
+    let _beside = ALONE.read().unwrap_or_else(|e| e.into_inner());
     let mut a = node("ua", 47161, None, 51);
     let mut b = node("ub", 47162, Some(47161), 52);
     ready(&mut a, "A");
@@ -334,6 +346,7 @@ fn a_reusable_invite_serves_a_second_opener() {
 /// succeeds through B, which carries the invite bundle it consumed itself.
 #[test]
 fn a_relay_that_opened_an_invite_carries_it_on() {
+    let _beside = ALONE.read().unwrap_or_else(|e| e.into_inner());
     let mut a = node("ga1", 47181, None, 61);
     let mut b = node("gb1", 47182, Some(47181), 62);
     let mut c = node("gc1", 47183, Some(47182), 63);
@@ -363,6 +376,7 @@ fn a_relay_that_opened_an_invite_carries_it_on() {
 /// engine thread (before), B's slowest answer took 1.3 to 7.2 s; off it, 5 ms.
 #[test]
 fn the_engine_answers_while_a_request_is_built() {
+    let _alone = ALONE.write().unwrap_or_else(|e| e.into_inner());
     let mut a = node("sa", 47191, None, 71);
     let mut b = {
         let dir = std::env::temp_dir().join(format!("hp-node-sb-{}", std::process::id()));
@@ -464,16 +478,19 @@ fn reopens_after(port: u16, seed: u64, send: impl Fn(&mut Node, ConvId, hp_node:
 
 #[test]
 fn z1_control_a_normal_edit() {
+    let _beside = ALONE.read().unwrap_or_else(|e| e.into_inner());
     assert_eq!(reopens_after(47901, 61, |a, conv, target| { a.tx.send(Command::Edit { conv, target, text: "second".into() }); }), Ok(()));
 }
 
 #[test]
 fn z1_an_edit_to_empty_text() {
+    let _beside = ALONE.read().unwrap_or_else(|e| e.into_inner());
     assert_eq!(reopens_after(47911, 63, |a, conv, target| { a.tx.send(Command::Edit { conv, target, text: String::new() }); }), Ok(()));
 }
 
 #[test]
 fn z1_a_preview_with_an_http_address() {
+    let _beside = ALONE.read().unwrap_or_else(|e| e.into_inner());
     let p = hp_node::api::Preview { url: "http://example.com".into(), title: "t".into(), description: String::new() };
     assert_eq!(reopens_after(47921, 65, move |a, conv, _| { a.tx.send(Command::SendText { conv, text: "x".into(), reply_to: None, preview: Some(p.clone()) }); }), Ok(()));
 }
@@ -481,6 +498,7 @@ fn z1_a_preview_with_an_http_address() {
 /// z1 part 2: an edit to empty text is answered `Invalid`, as `SendText` is, and nothing is sent.
 #[test]
 fn z1_an_empty_edit_is_invalid() {
+    let _beside = ALONE.read().unwrap_or_else(|e| e.into_inner());
     use hp_node::api::ErrorKind;
     let (mut a, mut b, ca, _) = contacts(47931, 47932, 67);
     a.tx.send(Command::SendText { conv: ca, text: "first".into(), reply_to: None, preview: None });
@@ -498,6 +516,7 @@ fn z1_an_empty_edit_is_invalid() {
 /// the text goes alone; a valid one still goes with its text.
 #[test]
 fn z1_an_invalid_preview_sends_the_text_only() {
+    let _beside = ALONE.read().unwrap_or_else(|e| e.into_inner());
     use hp_node::api::Preview;
     let (mut a, mut b, ca, _) = contacts(47941, 47942, 69);
     let bad = Preview { url: "http://example.com".into(), title: "t".into(), description: String::new() };
@@ -516,6 +535,7 @@ fn z1_an_invalid_preview_sends_the_text_only() {
 /// opens again; the row is counted in `Stats`.
 #[test]
 fn z1_an_affected_account_opens_and_counts_the_row() {
+    let _beside = ALONE.read().unwrap_or_else(|e| e.into_inner());
     use hp_wire::session::{ctype, ContentObject};
     let seed = 71;
     let (a, mut b, ca, _) = contacts(47951, 47952, seed);
