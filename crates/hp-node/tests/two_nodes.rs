@@ -64,6 +64,11 @@ pub fn node_full(name: &str, port: u16, peers: &[u16], seed: u64, net: Arc<dyn h
     Node { tx, rx, log: Vec::new(), dir }
 }
 
+/// How long an account may take to be made. The tests here run about 28 engines at once in one
+/// process, and they share one lock inside SQLite: on Linux under load some waited 30 s for it
+/// (traced 2026-12-25: 22 of 25 engine threads on that lock). An app has one engine.
+const READY_S: u64 = 120;
+
 impl Node {
     /// Waits for an event matching `f` (keeps every event in `log`).
     pub fn wait<T>(&mut self, secs: u64, what: &str, mut f: impl FnMut(&Event) -> Option<T>) -> T {
@@ -95,8 +100,8 @@ fn invite_contact_and_chat() {
     let mut b = node("b", 47102, Some(47101), 2);
     a.tx.send(Command::CreateAccount { display_name: "Alice".into() });
     b.tx.send(Command::CreateAccount { display_name: "Bob".into() });
-    a.wait(30, "Alice ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
-    b.wait(30, "Bob ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    a.wait(READY_S, "Alice ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    b.wait(READY_S, "Bob ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
     let t0 = Instant::now();
     a.tx.send(Command::CreateInvite { reusable: false });
     let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
@@ -121,8 +126,8 @@ fn contacts(pa: u16, pb: u16, seed: u64) -> (Node, Node, ConvId, ConvId) {
     let mut b = node(&format!("fb{pb}"), pb, Some(pa), seed + 1);
     a.tx.send(Command::CreateAccount { display_name: "Alice".into() });
     b.tx.send(Command::CreateAccount { display_name: "Bob".into() });
-    a.wait(30, "Alice ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
-    b.wait(30, "Bob ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    a.wait(READY_S, "Alice ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    b.wait(READY_S, "Bob ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
     a.tx.send(Command::CreateInvite { reusable: false });
     let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
     b.tx.send(Command::OpenInvite { link });
@@ -235,8 +240,8 @@ fn receiver_makes_no_request_for_a_link_preview() {
     let mut b = node_net("gb", 47122, Some(47121), 22, Arc::new(GuardNet(calls.clone())));
     a.tx.send(Command::CreateAccount { display_name: "Alice".into() });
     b.tx.send(Command::CreateAccount { display_name: "Bob".into() });
-    a.wait(30, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
-    b.wait(30, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    a.wait(READY_S, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    b.wait(READY_S, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
     a.tx.send(Command::CreateInvite { reusable: false });
     let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
     b.tx.send(Command::OpenInvite { link });
@@ -252,7 +257,7 @@ fn receiver_makes_no_request_for_a_link_preview() {
 
 fn ready(n: &mut Node, name: &str) {
     n.tx.send(Command::CreateAccount { display_name: name.into() });
-    n.wait(30, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    n.wait(READY_S, "ready", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
 }
 
 /// A chain A - B - C (A and C have no link). A paused B still sends its own messages but carries
