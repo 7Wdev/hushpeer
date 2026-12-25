@@ -1319,6 +1319,24 @@ fn a_bundle_that_came_a_day_early_goes_into_the_bucket_when_its_tag_is_valid() {
     assert_eq!(got, vec![(id, Case::Dp)], "handed to O's device on day 20");
 }
 
+/// A bundle can be the first thing that comes in a new day, before the first tick: in the second
+/// after midnight, or when a PC wakes from sleep. The day's tags count from there on, for a duty's
+/// owner and for this device itself.
+#[test]
+fn what_comes_first_in_a_new_day_is_known_by_that_days_tags() {
+    let mut rng = TestRng::seeded(64);
+    for (seed, day) in [(1u8, 1u64), (2, 5)] {
+        let now = NEXT + (day - 1) * DAY;
+        let mut m = mailbox_on(EVE, vec![duty(O, 5, MAILBOX_QUOTA_PER_OWNER)], &mut rng);
+        let x = sent_with([Some(mbox_tag(5, now + 3 * DAY)), None, None], seed, 2, &mut rng, now);
+        let id = *x.bundle_id();
+        hand_over(&mut m, x, now, &mut rng);
+        assert_eq!(kind(&m, &id), Some(StoreKind::Mailbox(O)), "O's at once, day {day}");
+        m.step(Input::Tick, now + 1_000, &mut rng);
+        assert_eq!(kind(&m, &id), Some(StoreKind::Mailbox(O)));
+    }
+}
+
 fn node_on(i: u8, now: u64) -> Router {
     let mut r = Router::new(params(), now);
     r.step(Input::SetSources { own: TagSource { tag_key: key(i), device_id: [i; 16] }, duties: vec![] }, now, &mut TestRng::seeded(u64::from(i)));

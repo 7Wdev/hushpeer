@@ -1656,6 +1656,12 @@ impl Router {
         let no_room = matches!(input, Input::NoRoom { .. });
         self.now_ms = now_ms;
         let mut out = Vec::new();
+        // the first input of a new day may come before its first tick (just after midnight, or when
+        // a PC wakes): a bundle in it was kept as any relay's, and as it had come in the new day the
+        // tick took its tag for one that was valid, and left it out of its owner's bucket
+        if self.tags_epoch != u64::MAX {
+            self.new_day(now_ms, &mut out);
+        }
         match input {
             Input::Tick => self.tick(now_ms, &mut out),
             Input::SetSources { own, duties } => {
@@ -1969,13 +1975,19 @@ impl Router {
         out
     }
 
-    fn tick(&mut self, now_ms: u64, out: &mut Vec<Output>) {
+    /// The tags of the day of `now_ms`, if they are not the ones in use, and what is held under a
+    /// tag that is new with them.
+    fn new_day(&mut self, now_ms: u64, out: &mut Vec<Output>) {
         let before = self.tags_epoch;
         let new = self.refresh_tags(now_ms);
         self.take_newly_mine(&new, out);
         if self.tags_epoch != before {
             self.take_newly_theirs(out);
         }
+    }
+
+    fn tick(&mut self, now_ms: u64, out: &mut Vec<Output>) {
+        self.new_day(now_ms, out);
         // M4c A6: one that waited `PARK_MS` is named to its sender, so it offers it again
         let (keep, over): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parked).into_iter().partition(|(_, at, _)| now_ms < at + PARK_MS);
         self.parked = keep;
