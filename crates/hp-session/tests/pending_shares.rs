@@ -442,7 +442,7 @@ fn a_setup_acks_one_days_bundles() {
     came.insert(9, (0, 1));
     assert_eq!(run(34, &came), (9..19).map(|i| (i, 2)).collect::<Vec<_>>());
     // or the one that came first, if a third completes it
-    let came = all(&|i| [1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3][i as usize]);
+    let came = all(&|i| [1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3][i]);
     assert_eq!(run(35, &came), (0..9).map(|i| (i, 1)).collect::<Vec<_>>());
     // a ninth tag takes the place of the one with the fewest bundles
     let mut came: Vec<(usize, u8)> = (0..FRAGMENT_TAGS_MAX).flat_map(|d| (0..if d == 3 { 1 } else { 2 }).map(move |k| (2 * d + k, d as u8 + 1))).collect();

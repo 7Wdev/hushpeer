@@ -219,9 +219,9 @@ fn cover() {
     let p = k.cover(&tags, &env);
     let other = CoverKey::device(&key, &dev, 20_447);
     let us = |f: &mut dyn FnMut()| med_us(2_000, 9, f);
-    row("cover an envelope", format!("{:.2} µs", us(&mut || drop(std::hint::black_box(k.cover(&tags, &env))))), "lower is better");
-    row("take a cover off", format!("{:.2} µs", us(&mut || drop(std::hint::black_box(k.uncover(&tags, &p))))), "lower is better");
-    row("a cover that doesn't fit", format!("{:.2} µs", us(&mut || drop(std::hint::black_box(other.uncover(&tags, &p))))), "lower is better");
+    row("cover an envelope", format!("{:.2} µs", us(&mut || _ = std::hint::black_box(k.cover(&tags, &env)))), "lower is better");
+    row("take a cover off", format!("{:.2} µs", us(&mut || _ = std::hint::black_box(k.uncover(&tags, &p)))), "lower is better");
+    row("a cover that doesn't fit", format!("{:.2} µs", us(&mut || _ = std::hint::black_box(other.uncover(&tags, &p)))), "lower is better");
     let table = || {
         for e in 0..35u64 {
             std::hint::black_box((tag(&key, TagKind::Device(&dev), e), CoverKey::device(&key, &dev, e), tag(&key, TagKind::Account, e), CoverKey::account(&key, e)));

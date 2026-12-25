@@ -452,6 +452,9 @@ const SHOWN: OwnKept = OwnKept { given_ms: 0, copies: 0, handed_on: false, place
 
 type Persisted = (PersistedRows, BTreeMap<[u8; 16], OwnKept>);
 
+/// A held bundle for which the session had no room: its id, its tags and its payload.
+pub type Waiting<'a> = ([u8; 16], &'a [[u8; 8]; 5], &'a [u8; BUNDLE_PAYLOAD_LEN]);
+
 pub struct Router {
     p: RouteParams,
     stores: Stores,
@@ -936,7 +939,7 @@ impl Router {
 
     /// The held bundles for which the session had no room, with their tags and payloads: the driver
     /// gives those again that find room now (`Input::GiveAgain`).
-    pub fn no_room(&mut self) -> Vec<([u8; 16], &[[u8; 8]; 5], &[u8; BUNDLE_PAYLOAD_LEN])> {
+    pub fn no_room(&mut self) -> Vec<Waiting<'_>> {
         let held = &self.stores.held;
         self.no_room.retain(|id| held.contains_key(id));
         self.no_room

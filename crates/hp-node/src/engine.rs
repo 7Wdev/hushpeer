@@ -385,7 +385,7 @@ struct Live {
     fetched: BTreeMap<DevKey, BTreeSet<[u8; 16]>>,
     fetched_told: HashMap<DevKey, u64>,
     /// As a mailbox: what devices of served owners said they got, for the router.
-    got_by_owner: Vec<([u8; 32], [u8; 16], Vec<[u8; 16]>)>,
+    got_by_owner: Vec<(DevKey, Vec<[u8; 16]>)>,
     building: BTreeSet<i64>,
     /// The envelope of each of these rows, to see that the row is still the same when its bundle is
     /// done: the bundle shows it under a cover only.
@@ -2971,7 +2971,7 @@ impl Engine {
         }
         let Some(live) = self.live.as_mut() else { return };
         // release
-        for (owner, device, bundles) in std::mem::take(&mut live.got_by_owner) {
+        for ((owner, device), bundles) in std::mem::take(&mut live.got_by_owner) {
             let outs = live.router.step(RIn::MailboxFetched { owner, device, bundles }, now, &mut *self.plat.rng);
             live.handle_router(outs, now, &mut *self.plat.rng);
         }
@@ -5061,7 +5061,7 @@ impl Live {
                         if account != own
                             && let Ok(f) = hp_wire::sync::MailboxFetched::decode(&payload.0)
                         {
-                            self.got_by_owner.push((account, device, f.bundles));
+                            self.got_by_owner.push(((account, device), f.bundles));
                             self.dirty = true;
                         }
                         continue;

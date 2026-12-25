@@ -15,8 +15,6 @@ use hp_store::Store;
 use hp_wire::consts::{INVITE_LIFETIME, UNPROVEN_PER_ACCOUNT_MAX};
 use hp_wire::{Invite, InviteKind};
 
-const DAY: u64 = 86_400_000;
-
 fn count(s: &Store, q: &str, p: &[u8]) -> i64 {
     s.conn().query_row(q, [p], |r| r.get(0)).unwrap()
 }

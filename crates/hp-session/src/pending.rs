@@ -415,7 +415,9 @@ impl Pending {
     fn check(&mut self, first: First, obj: u8, id: [u8; 8], part: Part, slot0: [u8; 8], rng: &mut dyn CryptoRng) -> Added {
         let before: Vec<Key> = self.unchecked(obj, &id).map(|(k, _)| *k).collect();
         self.made_room |= !before.is_empty();
-        let mut all: Vec<(Part, Vec<([u8; 8], u64)>)> = Vec::new();
+        // each part with the tags that its object came under
+        type Tags = Vec<([u8; 8], u64)>;
+        let mut all: Vec<(Part, Tags)> = Vec::new();
         for k in before {
             if let Some(o) = self.objects.remove(&k) {
                 let tags = o.tags;
