@@ -118,7 +118,8 @@ Looked at for `SIGNS_WATCH` (90 days) after a block, on a request or a used one-
 - For this the block row keeps, sealed, as long as the block stands: the name, the door and the mutual contacts' ids.
 - **Why it doesn't decide.** The best study found, on Wikipedia with everything that people wrote at hand, reaches an AUC of 0.85 for early detection (Niverthi, Verma, Kumar, WWW 2022, arXiv 2202.05257). At an assumed 70 % found and 15 % false alarms, with one in ten requests from somebody blocked, two of three flagged people are innocent.
 - **No weights that learn.** A user blocks a few people in a year. That is too little to learn from, and G6 needs a reason that can be said in one line.
-- **Not measured yet:** how often two signs meet by chance. Before it is built, that needs a model with real-looking circles of friends.
+- **Measured with made-up circles of friends** (2000 people with about 30 contacts each; `signs.py`): of innocent friends of friends, 1 in 47 shows two signs, and with the alibi 1 in 148 waits. Of blocked people who come back, 72 % wait if they are careless (mostly the same name, back to the same friends), 40 % if they are half careful, and **6 % if they are careful** (a new name, one or two friends).
+- **So the signs are an extra, and the doors do the work.** What holds against a careful one too is that for `DOOR_WATCH` nobody gets in without the user's yes who has no alibi and wasn't met in person: a one-time link waits in the hallway, and a reusable one asks as always. In the model 58 % of innocent friends of friends have an alibi, and for the others the user answers one question.
 
 ## 6. Pestering, by anybody, contacts too
 
@@ -190,4 +191,4 @@ With the last condition switched off, the third rule's result comes back, so it 
 1. **orch's owner** on telling at all (8106700190, point 1).
 2. For orch: is the monthly list (section 4) worth it from the start, or only if the doors turn out not to be enough? orch would build the doors first, and the order here allows that: each section works without the next.
 3. For orch: `Reserved` holds and anchors for the unblock's tag, when the blocked person is offline for days.
-4. Numbers for section 5, in a model with circles of friends.
+4. All numbers of sections 5 and 6 are from made-up people. Real ones can't be collected (G4), so the friend test is the place to ask.
