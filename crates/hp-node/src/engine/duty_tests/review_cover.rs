@@ -383,3 +383,65 @@ fn an_ack_is_kept_for_a_message_that_waited_over_a_restart() {
     assert_eq!(owed(false, 261), 1, "control");
     assert_eq!(owed(true, 264), 1, "with a restart before the setup");
 }
+
+/// C's first 33 messages come after its later ones, which came before C's setup was whole and found no
+/// room. The setup alone brings a session whose hints don't reach those yet; the first ones move the
+/// hints on when they open, over which nothing leaves a hold. The later ones open then too.
+#[test]
+fn what_waits_is_given_again_when_other_messages_move_the_hints_on() {
+    let shown = |full: bool, seed: u64| {
+        let (mut m, me) = here(&format!("rev-hints-{seed}"), seed);
+        let mut rng = TestRng::seeded(seed + 1);
+        if full {
+            for by in [M, UNKNOWN] {
+                fill(&mut m, by, hp_wire::consts::HELD_ENVELOPES_MAX as usize / 2, &mut rng);
+            }
+        }
+        let mut c = device(C, 1);
+        c.known = vec![me.clone()];
+        let setup = envs(&c.setup(&me, None, T0, &mut rng).unwrap());
+        let sent: Vec<Env> = (0..40u8).map(|i| *envs(&c.send_content(&me.account, &text(&format!("message {i}")), T0, &mut rng).unwrap()).last().unwrap()).collect();
+        for (i, e) in sent.iter().enumerate().skip(33) {
+            bring(&mut m, e, [[4; 8], [5; 8], [6; 8], [i as u8; 8]]);
+        }
+        for (i, e) in setup.iter().enumerate() {
+            bring(&mut m, e, [[4; 8], [5; 8], [7; 8], [i as u8; 8]]);
+        }
+        for (i, e) in sent.iter().enumerate().take(33) {
+            bring(&mut m, e, [[4; 8], [5; 8], [6; 8], [i as u8; 8]]);
+        }
+        for _ in 0..5 {
+            m.e.tick(T0);
+            m.e.commit_and_release();
+        }
+        let live = m.e.live.as_mut().unwrap();
+        (live.dev.graphs.get(&C).map_or(0, |g| g.nodes.len()), live.router.no_room().len())
+    };
+    assert_eq!(shown(false, 271), (40, 0), "control");
+    assert_eq!(shown(true, 274), (40, 0), "(messages, bundles that wait) with a full hold");
+}
+
+/// M asked to be a contact, and what came over its link counts for the name it has here until a
+/// manifest proves who it is. What found no room then and waits is the proven account's too, as what
+/// is held already.
+#[test]
+fn what_waits_counts_for_the_account_that_its_bringer_proved_to_be() {
+    let half = hp_wire::consts::HELD_ENVELOPES_MAX as usize / 2;
+    let (mut m, _) = here("rev-proven", 281);
+    let mut rng = TestRng::seeded(282);
+    fill(&mut m, M, half, &mut rng);
+    for i in 0..3 {
+        bring(&mut m, &junk(&mut rng), [[4; 8], [5; 8], [6; 8], [i; 8]]);
+    }
+    let live = m.e.live.as_mut().unwrap();
+    assert!(live.router.no_room().len() >= 2, "control: M's share is full");
+    let proven = vec![account::Proven { from: M, to: C, device: [0x72; 16], held: true }];
+    live.claims_settled(account::Settled { proven, event: None }, T0, &mut TestRng::seeded(4));
+    for _ in 0..3 {
+        m.e.tick(T0);
+        m.e.live.as_mut().unwrap().dirty = true;
+        m.e.commit_and_release();
+    }
+    let held: i64 = m.e.live.as_ref().unwrap().store.conn().query_row("SELECT count(*) FROM held_envelope", [], |r| r.get(0)).unwrap();
+    assert_eq!(held as usize, half, "envelopes of the proven account that are held");
+}
