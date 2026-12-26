@@ -980,8 +980,7 @@ impl Router {
         }
         let mut ids: Vec<([u8; 16], BTreeSet<[u8; 32]>)> = self
             .stores
-            .held
-            .iter()
+            .kept_all()
             .filter(|(id, h)| h.from != From::Own && !self.cloaked.contains(*id))
             .filter_map(|(id, h)| {
                 let last = self.came_epoch(h).saturating_add(self.p.listen_epochs - 1);
@@ -994,11 +993,11 @@ impl Router {
                 .filter(|(_, owners)| owners.iter().any(|o| self.cover_fits(&h.bundle, o) != Some(false)))
             })
             .collect();
-        ids.sort_by_key(|(id, _)| core::cmp::Reverse(self.stores.held.get(id).map(|h| (crate::store::rank(&h.bundle), h.postage_bits, h.arrival_seq))));
+        ids.sort_by_key(|(id, _)| core::cmp::Reverse(self.stores.kept(id).map(|h| (crate::store::rank(&h.bundle), h.postage_bits, h.arrival_seq))));
         let q = self.quotas();
         for (id, owners) in ids {
             // an earlier one of these may have taken its place
-            let Some(h) = self.stores.held.get(&id).cloned() else { continue };
+            let Some(h) = self.stores.kept(&id).cloned() else { continue };
             let eligible = h.eligible_at_ms;
             let (owners, unchecked) = self.checked_owners(&h.bundle, owners);
             let mut ev = Vec::new();
@@ -1355,7 +1354,12 @@ impl Router {
         if stored_expiry_min <= min_of(now_ms) {
             return;
         }
-        let h = Held { copies: *copies, store, stored_expiry_min, relay_until_min, from, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, unsent: false, not_out: false, handed_on: false, given_ms: None, had: BTreeSet::new(), beside: mailbox.is_some() && flags & BLOB_BESIDE != 0, bundle: b };
+        // of one bundle a relay's row and a mailbox's are two copies, never two entries of `held`
+        let carried = self.stores.contains(&id);
+        if carried && mailbox.is_none() {
+            return;
+        }
+        let h = Held { copies: *copies, store, stored_expiry_min, relay_until_min, from, arrival_seq: seq, eligible_at_ms: now_ms, uplinked: false, postage_bits: pb, handed: BTreeSet::new(), via_gateway: false, unsent: false, not_out: false, handed_on: false, given_ms: None, had: BTreeSet::new(), beside: mailbox.is_some() && (carried || flags & BLOB_BESIDE != 0), bundle: b };
         let copies = h.copies;
         let own = h.store == StoreKind::Relay && matches!(self.mine_of(&h.bundle), Some(Mine::OwnDevice | Mine::OwnAccount));
         let q = self.quotas();

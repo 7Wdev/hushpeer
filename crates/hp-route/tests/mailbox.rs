@@ -381,7 +381,7 @@ fn m3_quotas_hold_over_100000_random_bundles_and_a_ninth_owner_is_full() {
         let st = m.stores();
         let mut total = 0;
         for ow in &owners {
-            let count = st.held.values().filter(|h| h.store == StoreKind::Mailbox(*ow)).count() as u64;
+            let count = st.held.values().chain(st.beside.values()).filter(|h| h.store == StoreKind::Mailbox(*ow)).count() as u64;
             let used = st.used_mailbox.get(ow).copied().unwrap_or(0);
             assert_eq!(used, count * ITEM_SIZE, "bundle {n}: used = Σ charged");
             assert!(used <= m.mailbox_quota(ow).unwrap(), "bundle {n}: used ≤ quota");
