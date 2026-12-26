@@ -100,9 +100,6 @@ fn pair(name: &str, seed: u64) -> (Dev, Dev, Node) {
     let (_, m) = account::load_manifest(&c.store, &cid).unwrap().unwrap();
     account::accept_manifest(&mut e.store, &m, Some(&cid), T0).unwrap();
     account::add_contact(&mut e.store, &cid, "Cee", &set, T0, &mut e.rng).unwrap();
-    // the ContactAdded a sync-aware device makes
-    e.store.conn().execute("INSERT INTO sync_clock (id, counter) VALUES (1, 1)", []).unwrap();
-    e.store.conn().execute("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (1, ?1, 1, ?2)", params![&cid[..], &e.account.device.device_id[..]]).unwrap();
     let keys = e.account.aik(&e.store, &mut e.vault, &mut NoAuth).unwrap();
     let nk = DeviceKeys::generate(&mut TestRng::seeded(seed + 2), &[]);
     let n_id = nk.device_id;
