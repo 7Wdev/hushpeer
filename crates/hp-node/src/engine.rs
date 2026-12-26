@@ -1978,10 +1978,11 @@ impl Engine {
                     // M4 §15.15: on a link that is not, the peer's offer and its answer alone
                     if let Some(env) = body.get(..ENVELOPE_LEN)
                         && (live.exchange.came(id, now) || proven)
-                        // what a session's hint names costs a lookup, and no stranger can make it: it
-                        // is read however much of the limit strangers have used up
+                        // the exchange's own frames (two for each link, `came`): what a session's hint
+                        // names, no stranger can make, so it is read however much of the limit that
+                        // the links which aren't proven share has been used up
                         && (live.flow_limit.open(id, proven, now)
-                            || matches!(Envelope::decode(env), Ok(Envelope::Ratchet(r)) if live.dev.session_for_hint(&r.hint).is_some()))
+                            || !proven && matches!(Envelope::decode(env), Ok(Envelope::Ratchet(r)) if live.dev.session_for_hint(&r.hint).is_some()))
                     {
                         self.flow_in(id, env, proven, now);
                     }
