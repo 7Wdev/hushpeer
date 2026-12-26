@@ -309,6 +309,8 @@ fn what_only_as_bucket_has_comes_into_vs_bucket_when_its_tag_is_valid() {
         let id = *x.bundle_id();
         give(&mut m, &x, eve, &mut rng);
         assert_eq!((in_box(&m, &id), carried(&m, &id)), (true, Some(1)));
+        m.step(Input::Tick, eve + 6 * MIN, &mut rng);
+        assert_eq!((in_box(&m, &id), carried(&m, &id)), (true, (!gone).then_some(1)));
         m.step(Input::Tick, eve + 11 * MIN, &mut rng);
         assert!(in_box(&m, &id) && m.stores().mailbox_ids(&W).contains(&id), "gone: {gone}");
         assert!(!m.stores().is_unchecked(&W, &id));
