@@ -351,7 +351,7 @@ fn a_key_set_that_comes_after_nothing_new_sends_nothing_more() {
             assert_eq!(bundle_tags(&mut j.w).into_iter().filter(|t| *t == tag).count(), rows.len() - again, "two {two}: the first identity, none of it built twice");
             // the one other thing: the binding of the link, which keeps its postage
             let l = j.w.live();
-            let binding: Vec<u8> = l.store.conn().query_row("SELECT envelope FROM outbox WHERE bundle IS NULL AND to_account IS NOT NULL AND message_id IS NULL", [], |r| r.get(0)).unwrap();
+            let binding: Vec<u8> = l.store.conn().query_row("SELECT envelope FROM outbox WHERE bundle IS NULL AND to_account IS NOT NULL AND (message_id IS NULL OR message_id NOT IN (SELECT message_id FROM message WHERE content_type IN (16, 17, 18)))", [], |r| r.get(0)).unwrap();
             assert!(l.must_stamp.contains(&h16(&binding)) && l.building.len() == 1 + again, "two {two}: the binding is built again, with postage");
             let mut got = j.hears(&[tag]);
             for ct in [ctype::MANIFEST, ctype::ADDRESS_KEY_SET] {
