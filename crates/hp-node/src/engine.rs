@@ -2066,8 +2066,8 @@ impl Engine {
                 // M5a §5 (step 6d): the mailbox duties' timers, the choice and the mailbox update,
                 // before the rotation so that an updated set goes out with this check. Not while
                 // an own manifest waits for its commit (a revocation's set is held, or the start
-                // after one): a failed commit would drop the asks and releases for good, and an op
-                // of a new set would leave before the manifest. They run at a later check
+                // after one): an op of a new set would leave before the manifest. They run at a
+                // later check
                 if !live.aks_held && !manifest_waits(&live.store, &live.account.account_id) {
                     let power = &self.plat.power;
                     live.duty_tick(|| power.free_disk_bytes(), now, &mut *self.plat.rng);
@@ -6360,8 +6360,7 @@ impl Live {
     /// What an own set made here still owes (a rotation, a revocation, a mailbox update; M5a §3.2
     /// step 6, §5.2, §4.3), by the marks of its transaction (`account::SetOwed`): the asks to the
     /// mailboxes with their new keys, in the step that sends the set, whose commit clears their
-    /// mark; and its sync ops. Built from the stored rows, so a stop or a failed commit before that
-    /// loses none: the next check, or the first one after a start, makes them again.
+    /// mark; and its sync ops. Built from the stored rows, so a stop before that loses none: the next check, or the first one after a start, makes them again.
     fn after_own_set(&mut self, now: u64, rng: &mut dyn CryptoRng) {
         let owed = account::set_owed(&self.store).unwrap_or_default();
         if owed.mailbox_asks.is_some()
@@ -13473,8 +13472,8 @@ mod revoke_step_tests {
         }
     }
 
-    /// Bug B without a stop: the commit of the set step fails once. The next minute's check sends
-    /// the set and the ask again; the ops, stored in their own transactions, are not made twice.
+    /// Bug B without a stop: the commit of the set step fails once. The next good one sends the set
+    /// and the ask; the ops, stored in their own transactions, are not made twice.
     #[test]
     fn a_failed_commit_of_the_set_step_sends_the_asks_again() {
         let now = T0 + 60_000;

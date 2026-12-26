@@ -353,6 +353,13 @@ loop:
 
 - **Receiving.** A burst of incoming bundles is processed in one iteration. Routing acks (`AckProduced`) reach the router only after the commit (M1b §11).
 - **The relay transaction comes before the frames** (M5a §5.3, 2026-12-23), also when an iteration had nothing to commit on the main DB, and at the tick. What a neighbour has seen of a bundle, a stop must not undo. If it fails, its frames wait for the next one, and no more are pulled meanwhile (`Engine::store_and_flush`).
+- **A commit that fails has taken nothing** (orch, issue #1, 7975627787; *built 2026-12-26,* `Engine::take_step`, `write_step`, `engine/blocked.rs`).
+  - *One step.* What an iteration gives its commit (outbox rows, arrivals, built bundles, marks, frames, effects) is one value. If the commit fails, it waits as it is, sealed once, and each tick writes the same one again. The device's row changes wait with it (`hp_session::store::commit_rows` gives them back).
+  - *Nothing new meanwhile.* The sessions in memory are ahead of the store, and a message key sealed now would be used again after a stop. So no command that changes something runs (`Error { Storage }` with its id; `MarkRead` and `SetTyping` are dropped), no upkeep, no bundle is opened, `Flow` frames are dropped, and no frame leaves on any link: no message, no typing, no ack. Reading and scrolling go on. A signed revocation and requests built meanwhile wait, frames of a device link too, up to `BLOCKED_INPUTS_MAX`; then the link closes and the copy resumes. (A device link seals with keys of its own that no store holds, so what it says when it comes up again may leave.)
+  - *What comes for this device meanwhile* gets `Taken::NoRoom` from the engine without being opened (M1b §6.3): the router keeps it, not acknowledged and in `relay.db`. Afterwards it is opened in the order in which it came, `GIVEN_PER_STEP` in a step. One without postage is forgotten; its sender has it and offers it again.
+  - *Told once:* `StorageBlocked { on: true }` with an `Error` that says why, and `StorageBlocked { on: false }` when the step is written. What was written in that step goes by itself.
+  - *A stop meanwhile* tries once more. If that fails too, nothing was stored, sent or acknowledged: whoever sent something still has it. What the user wrote in that one step is lost.
+  - *A checkpoint that fails after a commit* is no failed commit (M1a §2.7).
 - **Crash recovery.**
   - Rows committed with `bundle IS NULL` are rebuilt at start. The new bundle has a new `bundle_id` and postage, but the same envelope, and receivers drop duplicates by envelope hash.
   - Rows with a bundle are re-fed to the router as `Own`; since M5a as `OwnAgain`, with what `relay.db` kept of them once a stranger had them.
@@ -598,7 +605,7 @@ The other HLD commands (`LinkDevice`, groups, calls, attachments) return `Error 
 
 ### 7.3 Events
 
-`Started`, `AccountReady { account_short }`, `Phrase { words }` (only after `ShowPhrase` and re-authentication), `InviteCreated { id, link }`, `ContactRequest { id, lane, display_name, same_name_as }`, `ContactAdded { conv, display_name }`, `Conversations { list }`, `Messages { conv, items }`, `MessageReceived { conv, item }`, `MessageChanged { conv, item }` (edit, delete, reaction, expiry), `MessageStateChanged { conv, id, state }`, `Typing { conv, on }`, `PreviewReady`, `PreviewFailed`, `LinkStateChanged { lan_links: u32 }` (a count only; no addresses or keys), `ContributionChanged { level, reason }`, `Error { command: Option<CommandId>, kind, detail }`.
+`Started`, `AccountReady { account_short }`, `Phrase { words }` (only after `ShowPhrase` and re-authentication), `InviteCreated { id, link }`, `ContactRequest { id, lane, display_name, same_name_as }`, `ContactAdded { conv, display_name }`, `Conversations { list }`, `Messages { conv, items }`, `MessageReceived { conv, item }`, `MessageChanged { conv, item }` (edit, delete, reaction, expiry), `MessageStateChanged { conv, id, state }`, `Typing { conv, on }`, `PreviewReady`, `PreviewFailed`, `LinkStateChanged { lan_links: u32 }` (a count only; no addresses or keys), `ContributionChanged { level, reason }`, `StorageBlocked { on }` (§5.2), `Error { command: Option<CommandId>, kind, detail }`.
 
 `Error.detail` never contains keys, tags, addresses or message content (CLAUDE.md "Secrets").
 
