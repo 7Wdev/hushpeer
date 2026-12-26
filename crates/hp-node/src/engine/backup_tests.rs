@@ -18,27 +18,29 @@ const T0: u64 = 1_800_000_000_000;
 const HOUR: u64 = 3_600_000;
 
 #[derive(Clone)]
-struct At(Arc<AtomicU64>);
+pub(super) struct At(pub(super) Arc<AtomicU64>);
 impl Clock for At {
     fn now_ms(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
 }
 
-struct Node {
-    e: Engine,
+pub(super) struct Node {
+    pub(super) e: Engine,
     _rt: tokio::runtime::Runtime,
     dir: PathBuf,
     ev: mpsc::UnboundedSender<Event>,
-    _evr: mpsc::UnboundedReceiver<Event>,
+    pub(super) evr: mpsc::UnboundedReceiver<Event>,
+    /// The results of the engine's work off its thread.
+    pub(super) inputs: mpsc::UnboundedReceiver<EngineInput>,
     node: [u8; 32],
 }
 
 /// E, M and the clock of both.
-struct Pair {
-    e: Node,
-    m: Node,
-    clock: At,
+pub(super) struct Pair {
+    pub(super) e: Node,
+    pub(super) m: Node,
+    pub(super) clock: At,
 }
 
 impl Drop for Node {
@@ -48,10 +50,10 @@ impl Drop for Node {
 }
 
 impl Node {
-    fn live(&mut self) -> &mut Live {
+    pub(super) fn live(&mut self) -> &mut Live {
         self.e.live.as_mut().unwrap()
     }
-    fn key(&mut self) -> DevKey {
+    pub(super) fn key(&mut self) -> DevKey {
         let a = &self.live().account;
         (a.account_id, a.device.device_id)
     }
@@ -90,7 +92,7 @@ impl Node {
 
 fn start(name: &str, dir: &std::path::Path, vault: InMemoryVault, clock: &At, seed: u64, node: u8) -> Node {
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-    let (me, _) = mpsc::unbounded_channel();
+    let (me, inputs) = mpsc::unbounded_channel();
     let (ev, evr) = mpsc::unbounded_channel();
     let mut cfg = Config::new(dir.to_path_buf());
     cfg.discovery = false;
@@ -106,11 +108,11 @@ fn start(name: &str, dir: &std::path::Path, vault: InMemoryVault, clock: &At, se
     };
     let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev.clone());
     e.open_existing().unwrap_or_else(|x| panic!("{name}: {x}"));
-    Node { e, _rt: rt, dir: dir.to_path_buf(), ev, _evr: evr, node: [node; 32] }
+    Node { e, _rt: rt, dir: dir.to_path_buf(), ev, evr, inputs, node: [node; 32] }
 }
 
 /// E and M are contacts with a session both ways; M is E's active mailbox in slot 0 and serves it.
-fn pair(name: &str, seed: u64) -> Pair {
+pub(super) fn pair(name: &str, seed: u64) -> Pair {
     let clock = At(Arc::new(AtomicU64::new(T0)));
     let mut rng = TestRng::seeded(seed);
     let mut made = ["e", "m"].map(|x| {
@@ -164,14 +166,14 @@ impl Pair {
         account::current_mailboxes(&self.e.live().store).unwrap()[0]
     }
     /// Link `id` comes up between them, and each has bound it (as after a binding both ways).
-    fn link(&mut self, id: u64) {
+    pub(super) fn link(&mut self, id: u64) {
         let (en, mn, ek, mk) = (self.e.node, self.m.node, self.e.key(), self.m.key());
         self.e.up(id, mn, LinkKind::Internet);
         self.m.up(id, en, LinkKind::Internet);
         self.e.live().bound.insert(id, mk);
         self.m.live().bound.insert(id, ek);
     }
-    fn unlink(&mut self, id: u64) {
+    pub(super) fn unlink(&mut self, id: u64) {
         self.e.down(id);
         self.m.down(id);
     }
@@ -384,10 +386,13 @@ fn pieces_whose_commit_failed_go_with_the_next() {
     let (wk, to) = (week_of(T0), p.m.key());
     p.link(7);
     p.send(T0, &post(wk, 1, 6)).unwrap();
+    let backup = |p: &mut Pair| p.e.frames().into_iter().filter(|f| f.2).collect::<Vec<_>>();
+    let sealed = backup(&mut p);
     p.e.live().store.conn().execute_batch("PRAGMA query_only = 1").unwrap();
     p.e.e.commit_and_release();
     p.e.live().store.conn().execute_batch("PRAGMA query_only = 0").unwrap();
-    assert!(p.e.frames().is_empty() && p.e.live().low_frames.is_empty(), "nothing leaves");
+    assert!(p.e.live().tap.is_empty() && p.e.live().low_frames.is_empty(), "nothing leaves");
+    assert!(!sealed.is_empty() && backup(&mut p) == sealed, "sealed once");
     assert_eq!(p.e.live().backups.waiting(&to), 6);
     p.e.e.tick(T0);
     p.run(7);

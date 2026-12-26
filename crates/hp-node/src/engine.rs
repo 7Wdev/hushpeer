@@ -3032,10 +3032,10 @@ impl Engine {
             live.fetched.entry(k).or_default().insert(b);
         }
         live.tell_fetched(now, &mut *self.plat.rng);
-        live.repair.lists_released(true);
+        live.repair.lists_released();
         live.stats_flow += sync_frames.len() as u64;
         live.frames.extend(sync_frames);
-        let low = live.backups.committed(true);
+        let low = live.backups.committed();
         live.stats_flow += low.len() as u64;
         live.low_frames.extend(low);
         for (bundle, ack_secret) in std::mem::take(&mut live.own_after) {
@@ -6377,7 +6377,7 @@ impl Live {
     }
 
     /// An own manifest is marked as not yet published and its rows are not in this step either
-    /// (after a start before the first check, or after a failed commit of a step that had them).
+    /// (after a start before the first check).
     /// Until they are, no sync op leaves: what is queued after them is in their commit, behind them.
     fn manifest_not_queued(&self) -> bool {
         self.queued_manifest.is_none() && manifest_waits(&self.store, &self.account.account_id)
@@ -6597,7 +6597,7 @@ impl Live {
                 self.send_obj(acc, ctype::PREKEY, rec.clone(), now, rng);
             }
         }
-        // R1: a revocation's manifest rows wait apart, so that a failed commit keeps them
+        // R1: a revocation's manifest rows go apart from the others of the step, before them
         if self.aks_held {
             self.manifest_rows.extend(self.out.drain(first..));
         }
@@ -6669,7 +6669,7 @@ impl Live {
             self.dirty = true;
         }
         // M5a §4.3, §5.2: the new set's sync op, and the mailboxes asked again with their new keys
-        // (also those of a set made before a stop or a failed commit)
+        // (also those of a set made before a stop)
         self.after_own_set(now, rng);
         k.rotated.is_some()
     }
@@ -9157,7 +9157,7 @@ mod repair_tests {
         let sent = r.take_sent();
         store.transaction(|tx, _| Ok(Repair::clear(tx, &sent)?)).unwrap();
         r.committed();
-        r.lists_released(true);
+        r.lists_released();
     }
 
     /// What `Live::session_events` passes to the repair.
@@ -10424,7 +10424,7 @@ mod own_lag_tests {
         })
         .unwrap();
         r.committed();
-        r.lists_released(true);
+        r.lists_released();
         out
     }
 
@@ -12168,6 +12168,10 @@ mod mailbox_seam_tests {
 #[cfg(test)]
 mod backup_tests;
 
+/// M3 §5.2: a commit that fails has taken nothing.
+#[cfg(test)]
+mod blocked_tests;
+
 /// M5a §5 (step 6d, chunk E): the engine's mailbox duty driver, over real engines' `Live`s.
 #[cfg(test)]
 mod duty_tests {
@@ -13584,21 +13588,16 @@ mod revoke_step_tests {
         let now2 = now + 60_000;
         let (mut eng, rt, _mer, _evr) = start(&w.o.dirs[0], vault, now2, 141);
         eng.live.as_ref().unwrap().store.conn().execute_batch(FAIL).unwrap();
+        know_b(&mut eng);
         assert!(tick_at_b(&mut w, &mut eng, now2).is_empty());
         assert!(tick_at_b(&mut w, &mut eng, now2 + 1_000).is_empty());
         assert!(outbox(&eng.live.as_ref().unwrap().store).is_empty());
         eng.live.as_ref().unwrap().store.conn().execute_batch("DROP TRIGGER rv_fail").unwrap();
-        // storage works again: until the manifest goes, nothing of the set goes by itself
-        know_b(&mut eng);
-        for s in 2..5 {
-            eng.live.as_mut().unwrap().dirty = true;
-            assert!(tick_at_b(&mut w, &mut eng, now2 + s * 1_000).is_empty(), "the next minute's check sends both");
-            assert!(outbox(&eng.live.as_ref().unwrap().store).is_empty(), "no op to the third device before the manifest");
-        }
-        let got = tick_at_b(&mut w, &mut eng, now2 + 60_000);
+        // storage works again: the step that failed goes at the next tick, as it was
+        let got = tick_at_b(&mut w, &mut eng, now2 + 2_000);
         assert_eq!(got[0].0, ctype::MANIFEST, "the manifest first");
         let _ = set_then_ask(&got[1..]);
-        for s in 61..64 {
+        for s in 3..6 {
             assert!(tick_at_b(&mut w, &mut eng, now2 + s * 1_000).is_empty());
         }
         let s = &eng.live.as_ref().unwrap().store;
@@ -14149,18 +14148,29 @@ mod revoke_step_tests {
         failed_manifest_commit("rv-fail1200", 103, 1200);
     }
 
-    /// R1 (orch, Stand-in): the manifest step's commit fails and its rows wait; a newer own
-    /// manifest stored meanwhile replaces them, so the older manifest never goes out after it.
-    /// Another own device's (nothing to publish here) and one this device marks to publish.
+    /// R1 (orch, Stand-in): the rows of a revocation's manifest are made and not committed yet; a
+    /// newer own manifest stored in the same step replaces them, so the older manifest never goes
+    /// out after it. Another own device's (nothing to publish here) and one this device marks to
+    /// publish. Once their commit has failed no manifest can be stored before they are (M3 §5.2),
+    /// and they go first.
     #[test]
-    fn a_newer_own_manifest_while_the_manifest_commit_fails_replaces_the_waiting_rows() {
-        for marked in [false, true] {
-            let mut w = world(if marked { "rv-newer-m" } else { "rv-newer" }, 104);
+    fn a_newer_own_manifest_before_the_manifest_step_is_committed_replaces_its_rows() {
+        for (marked, failed) in [(false, false), (true, false), (true, true)] {
+            let mut w = world(&format!("rv-newer-{marked}-{failed}"), 104);
             let own = w.o.e.account_id;
             let n_id = w.o.n.device.device_id;
             let now = T0 + 60_000;
             let keys = w.o.e.aik(&w.o.store_e, &mut w.o.vault_e, &mut NoAuth).unwrap();
             let (dirs, mut eng, rt, _evr) = manifest_step_failed(&mut w, 104, now);
+            if !failed {
+                // as before that commit
+                let live = eng.live.as_mut().unwrap();
+                let step = live.unwritten.take().expect("control: the step waits");
+                live.blocked = None;
+                assert!(step.sent_manifest.is_some() && step.out.len() == step.kept_rows, "control: the manifest's rows alone");
+                live.queued_manifest = step.sent_manifest;
+                live.manifest_rows = step.out;
+            }
             let (cur, _) = account::load_manifest(&eng.live.as_ref().unwrap().store, &own).unwrap().unwrap();
             assert!(!cur.devices.iter().any(|d| d.device_id == n_id), "control: the revoking manifest is stored");
             let newer = hp_identity::manifest::build_manifest(&keys.aik, cur.devices.clone(), cur.revoked.clone(), cur.version, now / 1000, &mut w.o.rng).unwrap();
@@ -14170,7 +14180,7 @@ mod revoke_step_tests {
                 s.conn().execute("INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version", [newer_version(&newer) as i64]).unwrap();
             }
             s.conn().execute_batch("DROP TRIGGER rv_fail").unwrap();
-            // another device's: a commit before any tick; the marked one: the retry's tick, which
+            // another device's: a commit before any tick; the marked one: the next tick, which
             // publishes it
             if marked {
                 eng.tick(now);
@@ -14178,14 +14188,21 @@ mod revoke_step_tests {
                 eng.live.as_mut().unwrap().dirty = true;
             }
             eng.commit_and_release();
-            eng.tick(now);
+            // after a failure, at the minute's check
+            let later = if failed { now + 60_000 } else { now };
+            eng.tick(later);
             eng.commit_and_release();
             let rows = outbox(&eng.live.as_ref().unwrap().store);
             let (got, to_n) = at_b(&rows, &own, &n_id, &mut w.dev_b, &mut w.tag, &mut w.o.rng, now);
             assert_eq!(to_n, 0);
             let manifests: Vec<u64> = got.iter().filter(|(c, _)| *c == ctype::MANIFEST).map(|(_, p)| newer_version(p)).collect();
-            assert!(!manifests.contains(&cur.version), "marked {marked}: the replaced manifest does not go: {manifests:?}");
-            assert_eq!(manifests, if marked { vec![newer_version(&newer)] } else { vec![] }, "marked {marked}");
+            let newest = newer_version(&newer);
+            if failed {
+                assert_eq!(manifests, vec![cur.version, newest], "what waited goes first, the newer one after it");
+            } else {
+                assert!(!manifests.contains(&cur.version), "marked {marked}: the replaced manifest does not go: {manifests:?}");
+                assert_eq!(manifests, if marked { vec![newest] } else { vec![] }, "marked {marked}");
+            }
             let _ = kill(eng);
             drop(rt);
             drop(w);
@@ -14204,7 +14221,7 @@ mod revoke_step_tests {
         let now = T0 + 60_000;
         let (dirs, mut eng, rt, _evr) = manifest_step_failed(&mut w, 105, now);
         let live = eng.live.as_mut().unwrap();
-        assert!(live.manifest_rows.iter().any(|r| r.to_account == Some(B) && r.to_device == Some(BD)), "control: rows to B's device wait");
+        assert!(live.unwritten.as_ref().unwrap().out.iter().any(|r| r.to_account == Some(B) && r.to_device == Some(BD)), "control: rows to B's device wait");
         live.dev.forget_device(&B, &BD);
         live.store.conn().execute_batch("DROP TRIGGER rv_fail").unwrap();
         live.dirty = true;
@@ -14230,7 +14247,7 @@ mod revoke_step_tests {
         let now = T0 + 60_000;
         let (dirs, mut eng, rt, _evr) = manifest_step_failed(&mut w, 107, now);
         let live = eng.live.as_mut().unwrap();
-        let sealed = live.manifest_rows.iter().filter(|r| r.to_account == Some(B)).map(|r| r.envelope).collect::<Vec<_>>();
+        let sealed = live.unwritten.as_ref().unwrap().out.iter().filter(|r| r.to_account == Some(B)).map(|r| r.envelope).collect::<Vec<_>>();
         assert!(!sealed.is_empty(), "control: rows to B wait");
         let old = live.dev.active_session(&B, &BD).expect("the session the rows are sealed under");
         // B sets up again and writes under the new session; E takes both
@@ -16269,13 +16286,22 @@ mod no_session_tests {
     fn reads_on_links(w: &mut W) -> Vec<(u64, u64, Vec<[u8; 8]>)> {
         let count = |w: &mut W| -> i64 { w.live().store.conn().query_row("SELECT count(*) FROM outbox", [], |r| r.get(0)).unwrap() };
         let before = count(w);
-        let (t, W { eng, dev_n, rng, tag, .. }) = (w.t, &mut *w);
+        let (t, W { eng, rng, .. }) = (w.t, &mut *w);
         let live = eng.live.as_mut().unwrap();
         live.forward_step(t, rng);
         let frames = live.sync_frames.clone();
         let flow = live.stats_flow;
         eng.commit_and_release();
         let released = eng.live.as_ref().unwrap().stats_flow - flow;
+        let got = opened_by_n(w, frames);
+        assert!(released as usize >= got.len(), "after the commit");
+        assert_eq!(count(w), before, "no bundle, for whoever carries one");
+        got
+    }
+
+    /// The readings that N opens from E's `Flow` frames: (link, when, messages).
+    fn opened_by_n(w: &mut W, frames: Vec<(u64, Vec<u8>)>) -> Vec<(u64, u64, Vec<[u8; 8]>)> {
+        let (t, W { dev_n, rng, tag, .. }) = (w.t, w);
         let mut got = Vec::new();
         for (link, pt) in frames {
             let Ok(hp_wire::Frame::Flow(env)) = hp_wire::Frame::decode(hp_wire::FrameSize::M, &pt) else { panic!("a Flow frame") };
@@ -16286,8 +16312,6 @@ mod no_session_tests {
                 }
             }
         }
-        assert!(released as usize >= got.len(), "after the commit");
-        assert_eq!(count(w), before, "no bundle, for whoever carries one");
         got
     }
 
@@ -16367,8 +16391,8 @@ mod no_session_tests {
 
     /// The stand-in's point 3 (7970252755): the reading and what tells the others are written
     /// together. With receipts on that is the `READ`, for the contact and the own device; with
-    /// receipts off the own device's mark. When that commit fails neither is there, so the next
-    /// `MarkRead` does both; and right after the command, whatever stops the app, both are.
+    /// receipts off the own device's mark. When that commit fails neither is there, and both come
+    /// with the next one that works; and right after the command, whatever stops the app, both are.
     #[test]
     fn a_reading_is_stored_together_with_what_reports_it() {
         for receipts in [true, false] {
@@ -16391,13 +16415,16 @@ mod no_session_tests {
             assert!(!reported(&mut w) && read_ms(&mut w, 0x51).is_none(), "receipts {receipts}: a failed commit leaves it unread");
             w.live().store.conn().execute_batch("DROP TRIGGER injected").unwrap();
             w.commit();
-            assert!(read_ms(&mut w, 0x51).is_none(), "receipts {receipts}: and so does the next, for its report went with that one");
+            assert!(reported(&mut w) && read_ms(&mut w, 0x51).is_some(), "receipts {receipts}: both with the one that works");
+            w.live().store.conn().execute_batch("DELETE FROM outbox; DELETE FROM identity_due").unwrap();
+            from_b(&mut w, &[0x52]);
+            assert!(!reported(&mut w) && read_ms(&mut w, 0x52).is_none(), "control");
             // the command alone, and then the app is gone
             let conv = crate::api::ConvId(super::conv_of(&B));
-            w.eng.input(super::EngineInput::Command(1, crate::api::Command::MarkRead { conv, up_to: crate::api::MessageId([0x51; 8]) }));
+            w.eng.input(super::EngineInput::Command(1, crate::api::Command::MarkRead { conv, up_to: crate::api::MessageId([0x52; 8]) }));
             let mut w = w.restart();
             w.live().read_receipts = receipts;
-            assert!(reported(&mut w) && read_ms(&mut w, 0x51).is_some(), "receipts {receipts}: both, over a stop right after it");
+            assert!(reported(&mut w) && read_ms(&mut w, 0x52).is_some(), "receipts {receipts}: both, over a stop right after it");
             w.end();
         }
     }
@@ -16504,9 +16531,9 @@ mod no_session_tests {
         w.end();
     }
 
-    /// A commit that fails releases no `Flow` frame, so what they said goes again.
+    /// A commit that fails releases no `Flow` frame: what they said goes once it is written.
     #[test]
-    fn reads_whose_commit_failed_go_again() {
+    fn reads_whose_commit_failed_go_with_the_next() {
         let mut w = W::new("read-fail", 142);
         let nd = w.nd;
         from_b(&mut w, &[0x51]);
@@ -16520,20 +16547,24 @@ mod no_session_tests {
         let t = w.t;
         let mut r = TestRng::seeded(3);
         w.live().forward_step(t, &mut r);
-        assert!(!w.live().sync_frames.is_empty(), "control: held for the commit");
+        let held = w.live().sync_frames.clone();
+        assert_eq!(held.len(), 1, "control: held for the commit");
         let flow = w.live().stats_flow;
         w.commit();
-        assert_eq!(w.live().stats_flow, flow, "control: none left");
+        assert_eq!(w.live().stats_flow, flow, "none left");
         w.live().store.conn().execute_batch("DROP TRIGGER injected; DROP TRIGGER injected2").unwrap();
-        assert_eq!(reads_on_links(&mut w).len(), 1);
+        w.commit();
+        assert_eq!(w.live().stats_flow, flow + 1, "the same one, now");
+        assert_eq!(opened_by_n(&mut w, held).len(), 1);
+        assert!(reads_on_links(&mut w).is_empty(), "once");
         assert_eq!(marks(&mut w, &nd), vec![ctype::READ]);
         w.end();
     }
 
-    /// A message whose commit fails is stored and sent nowhere (the app is told), so it does not
-    /// wait for a device either; the next one does.
+    /// A message whose commit fails is stored and sent nowhere, so it does not wait for a device
+    /// either; with the next commit that works it does, and what came after it with the one after.
     #[test]
-    fn a_message_whose_commit_failed_does_not_wait() {
+    fn a_message_whose_commit_failed_waits_with_the_next() {
         let mut w = W::new("nosess-fail", 105);
         let nd = w.nd;
         w.live().store.conn().execute_batch("CREATE TEMP TRIGGER injected BEFORE INSERT ON main.forward_out BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
@@ -16543,10 +16574,11 @@ mod no_session_tests {
         w.live().store.conn().execute_batch("DROP TRIGGER injected").unwrap();
         let two = w.say(ctype::TEXT, b"two".to_vec());
         w.commit();
-        assert_eq!(w.waiting(&nd), vec![two]);
-        assert_eq!(w.waiting(&BD), vec![two]);
+        assert_eq!((w.waiting(&nd), w.waiting(&BD)), (vec![one], vec![one]), "the step that failed, by itself");
+        w.commit();
+        assert_eq!((w.waiting(&nd), w.waiting(&BD)), (vec![one, two], vec![one, two]));
         let n: i64 = w.live().store.conn().query_row("SELECT count(*) FROM message WHERE message_id IN (?1, ?2)", params![&one[..], &two[..]], |r| r.get(0)).unwrap();
-        assert_eq!(n, 1, "each with its message, or not at all");
+        assert_eq!(n, 2, "each with its message");
         w.end();
     }
 }
@@ -18522,6 +18554,10 @@ mod typing_step_tests {
         eng.commit_and_release();
         eng.live.as_ref().unwrap().store.conn().execute_batch("DROP TRIGGER i1; DROP TRIGGER i2").unwrap();
         assert_eq!(flows(&mut eng), 0, "a failed commit has sent nothing");
+        types(&mut eng, false);
+        assert_eq!(flows(&mut eng), 0, "and nobody hears of typing meanwhile");
+        eng.tick(NOW);
+        assert_eq!(flows(&mut eng), 1, "the one that waited");
         types(&mut eng, false);
         assert_eq!(flows(&mut eng), 1, "control");
         drop((eng, rt));

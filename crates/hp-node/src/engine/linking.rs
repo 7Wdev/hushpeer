@@ -832,15 +832,15 @@ mod tests {
         }
     }
 
-    /// The set-ups and a revocation's manifest (R1) can wait for the same commit. Each keeps its own
-    /// rows over a failed one, for its own reason, and both are written once, the set-ups first:
-    /// the manifest is sealed in the sessions they make.
+    /// The set-ups and a revocation's manifest (R1) can wait for the same commit, over failed ones.
+    /// Both are written once, the set-ups first: the manifest is sealed in the sessions they make.
+    /// What else was in that commit comes after them.
     #[test]
     fn set_ups_and_a_revocations_manifest_wait_for_the_same_commit() {
         let now = 1_800_000_060_000;
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let (mut eng, _, _, own, devices) = n_with_two_to_set_up(now, &rt);
-        tick_with_a_failed_commit(&mut eng, now);
+        eng.open_link_sessions(now);
         // as a revocation leaves it: the manifest marked, its key set held
         let live = eng.live.as_mut().unwrap();
         let v = account::load_manifest(&live.store, &own).unwrap().unwrap().0.version;
@@ -849,21 +849,25 @@ mod tests {
         live.publish_manifest(now, &mut hp_crypto::test_rng::TestRng::seeded(5));
         let waiting = |eng: &Engine| {
             let l = eng.live.as_ref().unwrap();
-            let keys = |r: &[OutRow]| r.iter().map(|r| (r.to_device, r.envelope)).collect::<Vec<_>>();
-            (keys(&l.link_rows), keys(&l.manifest_rows))
+            l.unwritten.as_ref().map(|s| (s.kept_rows, keys(&s.out)))
         };
-        let first = waiting(&eng);
+        fn keys(r: &[OutRow]) -> Vec<(Option<[u8; 16]>, [u8; ENVELOPE_LEN])> {
+            r.iter().map(|r| (r.to_device, r.envelope)).collect()
+        }
+        let l = eng.live.as_mut().unwrap();
+        let first = (keys(&l.link_rows), keys(&l.manifest_rows));
         assert!(!first.0.is_empty() && !first.1.is_empty(), "control: both wait");
-        for k in 1..4 {
-            // what else was in that commit is not kept with them
-            eng.live.as_mut().unwrap().send_obj(&own, ctype::PREKEY, vec![1], now, &mut hp_crypto::test_rng::TestRng::seeded(k));
-            assert!(!eng.live.as_ref().unwrap().out.is_empty(), "control: another row");
+        l.send_obj(&own, ctype::PREKEY, vec![1], now, &mut hp_crypto::test_rng::TestRng::seeded(1));
+        let all: Vec<_> = first.0.iter().chain(&first.1).copied().chain(keys(&l.out)).collect();
+        let kept = first.0.len() + first.1.len();
+        assert!(all.len() > kept, "control: another row");
+        for k in 0..4 {
             tick_with_a_failed_commit(&mut eng, now + k * 1_000);
-            assert!(waiting(&eng) == first, "the same rows, each kind in its place, after failure {k}");
+            assert!(waiting(&eng) == Some((kept, all.clone())), "the same rows, each kind in its place, after failure {k}");
         }
         eng.live.as_mut().unwrap().dirty = true;
         eng.commit_and_release();
-        assert!(waiting(&eng) == (vec![], vec![]));
+        assert!(waiting(&eng).is_none());
         let live = eng.live.as_ref().unwrap();
         assert!(!live.aks_held);
         let (mark, sessions, rows) = set_ups(&live.store);
