@@ -110,6 +110,11 @@ const HINT_DIAL_MS: u64 = ms(LINK_OFFER_TIMEOUT) / 2;
 /// adapter's address first.
 const HINT_STAGGER_MS: u64 = 250;
 
+/// How long nothing may come on the link of a copy before N goes on over another link to E's node that
+/// is up (node-local). An app that is killed says no goodbye: it is back within a second, but N held its
+/// dead link until that ran out after 30 s (the Stand-in's phone, issue #1, 8097626356).
+const LINK_SILENT_MS: u64 = 2_000;
+
 // ------------------------------------------------------------------------------- outputs
 
 /// Why a link failed, as the user is told.
@@ -1264,8 +1269,11 @@ pub struct NLink {
     e_again: Option<[u8; 32]>,
     /// E's device id, once the state is stored.
     from: Option<[u8; 16]>,
-    /// Another link to E's node that is up beside `link`: a resume takes it at once.
-    e_other: Option<LinkId>,
+    /// Another link to E's node that is up beside `link`, and whether it is to the node that E has after a
+    /// restart: a resume takes it at once.
+    e_other: Option<(LinkId, bool)>,
+    /// `link` is to that node.
+    again: bool,
     wires: HashMap<LinkId, Wire>,
     joiner: Option<Joiner>,
     sess: Option<Session>,
@@ -1344,6 +1352,7 @@ impl NLink {
             e_again: None,
             from: None,
             e_other: None,
+            again: false,
             wires: HashMap::new(),
             joiner: None,
             sess: None,
@@ -1498,10 +1507,11 @@ impl NLink {
     }
 
     /// `ResumeHello` on `link`, a link to E's node (§2.7): fresh keys from `resume_secret`.
-    fn say_resume(&mut self, link: LinkId, now: u64, rng: &mut dyn CryptoRng, out: &mut Vec<DlOut>) {
+    fn say_resume(&mut self, (link, again): (LinkId, bool), now: u64, rng: &mut dyn CryptoRng, out: &mut Vec<DlOut>) {
         let Some(of) = self.of.as_ref() else { return };
         if let Ok((start, hello)) = of.resume(rng) {
             self.link = Some(link);
+            self.again = again;
             self.redial = None;
             self.resume = Some(start);
             self.last_ms = now;
@@ -1536,10 +1546,15 @@ impl NLink {
             // a dial of the code's that came up late: before the account, N has no other links
             NStage::Confirm | NStage::AccountHello | NStage::Answer | NStage::State if dialed => out.push(DlOut::Close(link)),
             NStage::StoredSent | NStage::Copy if self.e_node.as_ref() == Some(peer) || self.e_again.as_ref() == Some(peer) => {
+                let new = (link, self.e_again.as_ref() == Some(peer));
                 if self.link.is_none() && self.redial.is_some() {
-                    self.say_resume(link, now, rng, &mut out);
+                    self.say_resume(new, now, rng, &mut out);
                 } else {
-                    self.e_other = Some(link);
+                    self.e_other = Some(new);
+                    // E has started again, so the link from before is dead
+                    if new.1 && !self.again {
+                        self.take_other(now, rng, &mut out);
+                    }
                 }
             }
             _ => {}
@@ -1882,7 +1897,7 @@ impl NLink {
     pub fn on_link_down(&mut self, link: LinkId, now: u64) -> Vec<DlOut> {
         let mut out = Vec::new();
         self.spares.retain(|(l, _)| *l != link);
-        if self.e_other == Some(link) {
+        if self.e_other.is_some_and(|(l, _)| l == link) {
             self.e_other = None;
         }
         if self.link != Some(link) {
@@ -1898,17 +1913,36 @@ impl NLink {
         out
     }
 
+    /// Goes on over the other link to E's node: the session on the link in use ends, as at a drop, and
+    /// the resume starts on the other one at once. The link itself stays, as at `LINK_TRANSFER_IDLE`: it may
+    /// carry other things than the copy, and ends by itself if it is dead.
+    fn take_other(&mut self, now: u64, rng: &mut dyn CryptoRng, out: &mut Vec<DlOut>) {
+        let Some(other) = self.e_other.take() else { return };
+        if let Some(link) = self.link.take() {
+            abort_on(&mut self.wires, link, self.sess.as_mut(), AbortReason::Timeout, out);
+            self.wires.remove(&link);
+        }
+        self.sess = None;
+        self.resume = None;
+        self.open_window(now);
+        self.say_resume(other, now, rng, out);
+    }
+
+    /// The window for a resume starts at each drop of a working session (Q-M5a-13).
+    fn open_window(&mut self, now: u64) {
+        if !self.window_open {
+            self.window_open = true;
+            self.resume_until = now + ms(HISTORY_RESUME);
+        }
+    }
+
     /// The link to E is gone. Before `Stored` the link failed; after it, N dials again to resume.
     fn drop_to_resume(&mut self, now: u64, out: &mut Vec<DlOut>) {
         match self.stage {
             NStage::StoredSent | NStage::Copy => {
                 self.sess = None;
                 self.resume = None;
-                // the window starts at each drop of a working session (Q-M5a-13)
-                if !self.window_open {
-                    self.window_open = true;
-                    self.resume_until = now + ms(HISTORY_RESUME);
-                }
+                self.open_window(now);
                 self.redial = Some((1, self.redial_at(1, now)));
                 if let Some(a) = self.hints.first() {
                     out.push(DlOut::Dial(*a));
@@ -1969,7 +2003,9 @@ impl NLink {
             NStage::Confirm | NStage::AccountHello | NStage::Answer if now >= self.hello_ms + ms(LINK_CONFIRM_TIMEOUT) => self.abort(AbortReason::Timeout, &mut out),
             NStage::State if now >= self.last_ms + ms(LINK_TRANSFER_IDLE) => self.abort(AbortReason::Timeout, &mut out),
             NStage::StoredSent | NStage::Copy => {
-                if self.link.is_some() && now >= self.last_ms + ms(LINK_TRANSFER_IDLE) {
+                if self.link.is_some() && self.e_other.is_some() && now >= self.last_ms + LINK_SILENT_MS {
+                    self.take_other(now, rng, &mut out);
+                } else if self.link.is_some() && now >= self.last_ms + ms(LINK_TRANSFER_IDLE) {
                     // the idle gap counts as a drop: abort this session, resume on a new one
                     if let Some(link) = self.link.take() {
                         abort_on(&mut self.wires, link, self.sess.as_mut(), AbortReason::Timeout, &mut out);

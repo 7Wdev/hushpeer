@@ -1092,6 +1092,58 @@ fn n_resumes_only_on_a_link_to_es_node() {
     assert_eq!(p.n_messages(), 400);
 }
 
+/// E's app is killed in the middle of the copy: its link just goes silent, and N isn't told. E is back on
+/// another link. N goes on there after 2 s, not after the 30 s of a dead link; at once if that link
+/// is to the node that E has after a restart; and not at all while E still talks on the old one.
+#[test]
+fn n_leaves_a_silent_link_for_another_one_to_es_node() {
+    for again in [false, true] {
+        let mut p = Pair::new(400, 2_000, 50);
+        p.cut = Cut::AfterHistory(4);
+        p.gone_after_cut = true;
+        p.confirm(true);
+        // the copy goes on over 300, and then nothing comes any more
+        let out = p.n.on_link_up(300, &E_NODE, true, false, p.now, &mut p.rng);
+        assert_eq!(hello_on(&out), vec![300]);
+        let peer = if again { p.n.e_again.unwrap() } else { E_NODE };
+        let mut out = p.n.on_link_up(301, &peer, true, false, p.now, &mut p.rng);
+        if !again {
+            assert!(out.is_empty(), "300 may still be alive");
+            assert!(p.n.tick(p.now + LINK_SILENT_MS - 1, &mut p.rng).is_empty(), "not before its time");
+            p.now += LINK_SILENT_MS;
+            out = p.n.tick(p.now, &mut p.rng);
+        }
+        assert_eq!((hello_on(&out), closed(&out)), (vec![300, 301], vec![]), "again {again}: an abort on the old one, the hello on the new");
+        assert!(dialed(&out).is_empty(), "nothing to dial");
+        p.dials = 0;
+        p.up = Some((200, 301));
+        p.on_n_out(out);
+        p.run();
+        assert!(p.n_ev.iter().any(|e| matches!(e, DlEvent::HistoryCopied { complete: true, .. })), "again {again}: {:?}", p.n_ev);
+        assert_eq!(p.n_messages(), 400);
+    }
+}
+
+/// Without another link to E's node a silent link is kept for the 30 s, and one that comes up to somebody
+/// else changes nothing.
+#[test]
+fn a_silent_link_is_kept_when_there_is_no_other_one_to_e() {
+    let mut p = Pair::new(400, 2_000, 50);
+    p.cut = Cut::AfterHistory(4);
+    p.gone_after_cut = true;
+    p.confirm(true);
+    p.n.on_link_up(300, &E_NODE, true, false, p.now, &mut p.rng);
+    let again = p.n.e_again.unwrap();
+    for (link, peer, lan) in [(301, OTHER, true), (302, E_NODE, false), (303, again, false)] {
+        assert!(p.n.on_link_up(link, &peer, lan, false, p.now, &mut p.rng).is_empty(), "{link}");
+    }
+    assert!(p.n.tick(p.now + LINK_SILENT_MS + 1, &mut p.rng).is_empty());
+    assert!(p.n.tick(p.now + ms(LINK_TRANSFER_IDLE) - 1, &mut p.rng).is_empty());
+    let out = p.n.tick(p.now + ms(LINK_TRANSFER_IDLE), &mut p.rng);
+    assert_eq!(hello_on(&out), vec![300], "a drop as before: an abort, and no hello yet");
+    assert!(!dialed(&out).is_empty(), "it dials");
+}
+
 /// After a drop E may find N on the LAN and dial it before N's own dial gets through, or while N
 /// still holds the old link: N resumes on that link as well.
 #[test]
