@@ -602,6 +602,43 @@ fn a_full_answer_hands_the_slot_to_another_contact_for_the_day() {
     assert!(!mem.is_full(a, now + 1 + DAY), "for the day");
 }
 
+/// The contact that takes a released slot serves it: its `accept` counts, its key reaches the set,
+/// and the released mailbox's key alone is held. The release's op, made after the slot had its new
+/// row, had emptied it: the new key was held as one that is gone, its `accept` was ignored, and the
+/// slot had no mailbox until the next rotation.
+#[test]
+fn a_mailbox_that_takes_a_released_slot_serves_once_it_accepts() {
+    for unanswered in [false, true] {
+        let mut m = me("mbs-taken", 211);
+        let now_h = T0 / HOUR + 100;
+        let ids = six(&mut m, now_h);
+        let mut now = now_h * HOUR;
+        let mut mem = ChoiceMemory::default();
+        let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+        let (a, k) = &out.asks[0];
+        let o = if unanswered {
+            now += 72 * HOUR;
+            for (b, x) in &out.asks[1..] {
+                assert!(matches!(answer(&mut m, &mut mem, b, x.slot, true, now), AnswerOutcome::Accepted));
+            }
+            for id in &ids {
+                mailbox_store::record_seen(&mut m.n.store, id, now, true).unwrap();
+            }
+            mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap()
+        } else {
+            let AnswerOutcome::Replaced(o) = answer(&mut m, &mut mem, a, k.slot, false, now) else { panic!("full: chosen again") };
+            o
+        };
+        assert_eq!((o.releases.clone(), o.asks[0].0, o.asks[0].1.slot), (vec![(*a, k.slot)], ids[5], k.slot));
+        let r = answer(&mut m, &mut mem, &ids[5], k.slot, true, now + 1);
+        assert!(matches!(r, AnswerOutcome::Accepted), "unanswered {unanswered}: {r:?}");
+        let set = account::mailbox_update_tick(&mut m.n.store, &m.n.account, now + 1, &mut m.n.rng).unwrap().expect("its key is published").aks;
+        assert!(set.mbox_keys.iter().any(|x| x.expose_secret() == o.asks[0].1.key.expose_secret()));
+        let held: i64 = m.n.store.conn().query_row("SELECT count(*) FROM mailbox_key_held", [], |r| r.get(0)).unwrap();
+        assert_eq!(held, 1, "the released mailbox's key");
+    }
+}
+
 #[test]
 fn an_ask_unanswered_for_seventy_two_hours_counts_as_full() {
     let mut m = me("mbs-wait", 220);

@@ -640,10 +640,13 @@ pub fn choose_now(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &m
     let cur: Vec<(u8, Acc)> = current.iter().map(|m| (m.slot, m.account_id)).collect();
     let plan = mailbox::plan(&cur, &picked);
     let asks = txn(store, |tx, sealer| {
-        let asks = account::apply_mailbox_plan_tx(tx, sealer, &plan, now_ms, rng)?;
+        // the releases first: such an op empties its slot here too (its key is held and listened on),
+        // and would take the row and the key of the mailbox that is asked for the slot
         for (slot, _) in &plan.release {
             syncstore::make_op_in(tx, sealer, rng, Some(hk), own, SyncBody::MailboxChoice(released_mailbox_choice(*slot)?), now_ms)?;
         }
+        let ask = mailbox::SlotPlan { ask: plan.ask.clone(), release: Vec::new() };
+        let asks = account::apply_mailbox_plan_tx(tx, sealer, &ask, now_ms, rng)?;
         for (acc, ask) in &asks {
             let row = MailboxOwn { slot: ask.slot, account_id: *acc, key: copy_key(&ask.key), state: ASKED, asked_ms: now_ms, listen_until_epoch: None };
             syncstore::make_op_in(tx, sealer, rng, Some(hk), own, SyncBody::MailboxChoice(row), now_ms)?;
