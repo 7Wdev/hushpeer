@@ -1171,3 +1171,29 @@ fn asking_again_clears_the_mark_of_an_earlier_accept() {
     assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now), AnswerOutcome::AskedAgain(_)));
     assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, false, now + 1), AnswerOutcome::Replaced(_)));
 }
+
+/// An own other device took the `accept` in time and published the key; this one was off, and reads
+/// its copy late, before that device's op. Its op for the new ask makes the row an asked one there
+/// too, but the key stays in the set that names it, so the mailbox goes on serving, and its next
+/// `accept` makes the row active again.
+#[test]
+fn a_late_ask_again_by_an_own_other_device_takes_no_published_key_away() {
+    let (mut m, ids, a, k, asked) = asked("mbs-late-peer", 325);
+    let other = [0x5E; 16];
+    m.own.current.push(other);
+    let mut mem = ChoiceMemory::default();
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, asked + HOUR), AnswerOutcome::Accepted));
+    assert!(update(&mut m, asked + 5 * DAY).expect("published in time").contains(k.key.expose_secret()));
+
+    let now = asked + 10 * DAY;
+    let mut mem = back(&mut m, &ids, now);
+    let row = hp_wire::devrecord::MailboxOwn { slot: k.slot, account_id: a, key: SecretKey32::from_bytes(*k.key.expose_secret()), state: 1, asked_ms: now, listen_until_epoch: None };
+    let op = SyncOp { id: OpId { counter: 900, device_id: other }, body: SyncBody::MailboxChoice(row) };
+    syncstore::receive(&mut m.n.store, &m.hk, &m.own, &mut RepairMemory::default(), other, &op.encode().unwrap(), None, now, &mut m.n.rng).unwrap();
+    assert_eq!(slot_of(&m, k.slot), Some((a, false, now)), "control: asked again here too");
+    assert_eq!(update(&mut m, now + DAY), None, "no set without the key");
+    let set = account::own_aks(&m.n.store, &m.n.account).unwrap();
+    assert!(set.mbox_keys.iter().any(|x| x.expose_secret() == k.key.expose_secret()));
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + DAY), AnswerOutcome::Accepted));
+    assert_eq!(update(&mut m, now + 2 * DAY), None, "published already");
+}
