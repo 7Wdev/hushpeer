@@ -927,7 +927,7 @@ async fn who_announces_many_devices_gets_no_more_links_than_its_places() {
     let mut nodes = Vec::new();
     for _ in 0..40 {
         let ident = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
-        let name = hp_link::identity::instance_name(&ident.node_id());
+        let name = hp_link::identity::instance_name(ident.node_id());
         let n = Arc::new(QuicNode::bind(ident, "127.0.0.1:0".parse().unwrap()).unwrap());
         a.announced(name, n.local_addr().unwrap());
         let n2 = n.clone();
@@ -951,7 +951,7 @@ async fn who_announces_many_devices_gets_no_more_links_than_its_places() {
         a.announced(hp_link::identity::instance_name(&id), format!("127.1.{}.{}:9", i / 250, i % 250 + 1).parse().unwrap());
     }
     let ident = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
-    let name = hp_link::identity::instance_name(&ident.node_id());
+    let name = hp_link::identity::instance_name(ident.node_id());
     let real = QuicNode::bind(ident, "127.0.0.77:0".parse().unwrap()).unwrap();
     let addr = real.local_addr().unwrap();
     let found = tokio::spawn(async move { real.accept().await.is_some_and(|l| l.is_ok()) });
