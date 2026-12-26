@@ -1637,3 +1637,32 @@ fn a_device_takes_out_only_what_is_for_itself() {
     assert!(!in_box(&m, &own, &O) && !m.holds(&own));
     assert!([other, account, unknown].iter().all(|id| in_box(&m, id, &O)));
 }
+
+/// A phone's cap is as large as one owner's quota for now (`orch/memory-caps`). O has 20 bundles
+/// here. A second owner, a contact as well, fills the rest and goes on, a minute later each: are O's
+/// messages still here, though O has far less than its share?
+#[test]
+fn an_owner_who_fills_the_mailbox_pushes_out_nobody_who_has_less() {
+    let mut rng = TestRng::seeded(78);
+    let p = params().with_quotas(50 << 20, 200 << 20, 100 * ITEM_SIZE, 100 * ITEM_SIZE);
+    let mut m = node_with(7, p, vec![duty(O, 5, 100 * ITEM_SIZE), duty([0x0B; 32], 20, 100 * ITEM_SIZE)]);
+    let mut mine = Vec::new();
+    for i in 0..20 {
+        let b = to_owner(i, &mut rng, T0);
+        mine.push(*b.bundle_id());
+        m.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+    }
+    assert!(mine.iter().all(|id| m.holds(id)), "control");
+    let mut left = Vec::new();
+    for i in 0..200u8 {
+        let now = T0 + (u64::from(i) + 1) * 60_000;
+        let b = bundle([dev_tag(20, now), mbox_tag(20, now), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], i, 8, 2, now);
+        m.step(Input::OracleBundle { bundle: b }, now, &mut rng);
+        if i % 40 == 39 {
+            left.push(mine.iter().filter(|id| m.holds(id)).count());
+        }
+    }
+    eprintln!("REVIEW owners: O had 20 of 100 places; left after 40, 80, .. 200 bundles of the other owner: {left:?}");
+    assert_eq!(left.last(), Some(&20));
+    assert!(m.stores().used_mailbox_total <= 100 * ITEM_SIZE);
+}
