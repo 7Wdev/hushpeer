@@ -531,7 +531,7 @@ impl Poster {
     /// all zero for none. Only an active mailbox's word counts, and only about the post under way,
     /// or the last one known (`Present`). If that is what it holds, this is its confirmation; the
     /// first one of a post makes its `BackupPosted` op, in the same transaction. Else it does not
-    /// hold it (module docs). Returns whether it holds it.
+    /// hold it (module docs). Returns whether it holds it under the week the others have.
     pub fn answered(&mut self, store: &mut Store, account: &Account, from: &[u8; 32], (week, sent_ms, count): (u32, u64, u8), now: u64) -> Result<bool> {
         if !active(store)?.iter().any(|b| &b.account_id == from) {
             return Ok(false);
@@ -576,7 +576,7 @@ impl Poster {
                 try_again(o, true);
             }
             self.serving = true;
-            return Ok(true);
+            return Ok(week >= p.week);
         }
         // a word about nothing it was given, or, from a second device of the mailbox, about what
         // the first one holds already

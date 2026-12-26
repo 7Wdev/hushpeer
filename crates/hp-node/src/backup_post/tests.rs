@@ -667,7 +667,8 @@ fn a_mailbox_whose_set_is_under_another_week_is_retagged_from_that_one() {
     b.0.get_mut(&1).unwrap().held.as_mut().unwrap().1 = w;
     d.step(turn(2), &mut b);
     assert!(matches!(&b.got(1)[..], [HandOver::Retag { retag, .. }] if retag.from_week == w + 1));
-    assert!(d.confirm(1, &b, turn(2)), "it holds the post");
+    assert!(!d.confirm(1, &b, turn(2)));
+    assert_eq!(d.rows("backup_mailbox"), 1, "it holds the post, but not under this week");
     d.step(turn(2) + 1, &mut b);
     assert!(matches!(&b.got(1)[..], [HandOver::Retag { retag, .. }] if (retag.from_week, retag.to_week) == (w, w + 2)));
     assert!(d.confirm(1, &b, turn(2) + 1));

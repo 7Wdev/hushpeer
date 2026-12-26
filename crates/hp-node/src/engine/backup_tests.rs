@@ -544,9 +544,11 @@ fn posting(name: &str, seed: u64) -> (Pair, RecoveryKeys, u64) {
 }
 
 impl Pair {
-    /// E's driver tick at `now`.
+    /// E's driver tick at `now`. M was seen in the hour, so it stays the mailbox.
     fn tick(&mut self, now: u64) {
         self.clock.0.store(now, Ordering::Relaxed);
+        let m = self.m.key().0;
+        hp_identity::mailbox_store::record_seen(&mut self.e.live().store, &m, now, true).unwrap();
         self.e.e.tick(now);
     }
     /// A tick at `now`, and all that follows on link 7: how many frames of a backup went.

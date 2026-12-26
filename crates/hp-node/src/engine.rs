@@ -6257,8 +6257,7 @@ impl Live {
                 if let Ok(h) = MailboxBackupHeld::decode(&b.payload)
                     && self.is_active_mailbox(&owner)
                 {
-                    // the same post may go to that device again now
-                    self.backups.answered(&b.from);
+                    self.backups.answered(&b.from, h.week, h.post_ms);
                     self.on_backup_confirmed(&owner, h.week, h.post_ms, h.count, now);
                 }
                 return;
