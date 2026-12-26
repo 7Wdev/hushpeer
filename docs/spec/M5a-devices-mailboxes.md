@@ -947,7 +947,12 @@ An unchanged backup is not posted again. Each week (`week_of`, M4 §15.8), the d
   - what moves by itself: a day after the last post, and `BACKUP_FULL_REPOST` after the last one in any case, each k batches later;
   - the weekly retag: k batches after the turn of the week, unless a change of this device's own is about to be posted.
 - **Only with a mailbox in reach.** With no active mailbox that can be sent to now, nothing is made and no op goes out. The change stays, and what is posted later is the newest contents.
-- **One sealed blob per post,** kept (`backup_out`) until every active mailbox has confirmed it or a newer post takes its place. So a stop loses nothing, and every mailbox gets the same blob, a mailbox reached after a turn of the week under the new week's tags. What each mailbox confirmed is kept (`backup_mailbox`), and a retag starts from the week it confirmed.
+- **One sealed blob per post,** kept (`backup_out`) until a newer post takes its place, also when every active mailbox holds it (orch, 7969634348): one that loses it gets it again. So a stop loses nothing, and every mailbox gets the same blob, a mailbox reached after a turn of the week under the new week's tags. What each mailbox confirmed, and under which name, is kept (`backup_mailbox`), and a retag starts from the week it confirmed.
+- **A mailbox that says it holds another set, or none,** does not hold the post, and its confirmation is forgotten.
+  - *It refused a retag:* it gets the whole post at once, if this device has the blob. If another own device made the post, this one can only offer the retag again.
+  - *It refused a post:* the post goes again one `KEY_ROTATION_BATCH` later, on whatever link there is then, not with every new link: a mailbox that is full, or serves this account no more, would else be sent up to 512 KiB on every link.
+  - *At most one try for each post and week follows an answer at once,* whatever the answers say, so a mailbox that lies gets the post twice an hour at most.
+  - An answer about nothing it was given counts for nothing. Of a mailbox account with several devices, one that has nothing does not undo what another one confirmed for this week.
 - **`BackupPosted` is made with the first mailbox's confirmation,** in the same transaction, not when the post is handed over: until then no mailbox may hold it, and the other own devices must not stand down for it. Its counter is taken before the sealing, since the blob holds it. A post that no mailbox confirmed by the turn of the week, or whose contents have changed since, is followed by a new one, also when they changed back.
 - *Residual (recorded):* a third device posts without having heard a change, another one hears the change and then that post, and the third goes away before it can post again. The change counts as covered though the blob lacks it, until the next change or the repost after `BACKUP_FULL_REPOST`. Closing it would need a post to say which ops it knew.
 
@@ -988,7 +993,13 @@ One own device posts the backup:
 - **Below everything else.** The link's writer sends these frames only when no other frame waits. The owner seals 4 pieces at a time (node-local), the next 4 when the last have left, so a dropped link costs a few message keys and a newer post does not wait behind an older one.
 - **The binding.** M4 binds a link in a first contact. For the backup, a device offers each direct internet link to a device of its *active own mailboxes* for binding, once per link, in the session with that device: one stamped message per link. No other contact's link is offered.
 - **`sent_ms` names the post.** Every piece's content object carries the time the post was made as its `sent_ms`, and a retag carries the time of the post it moves. `(week, post_ms, posting device)` orders the posts at the mailbox.
-- **A device whose clock is behind** *(orch, 8023138057; for the posting, which is still to be built)*. A mailbox takes a post up to a week ahead of its clock. After one made by a fast clock, it refuses every later post of the owner's other devices until their clocks get there, and its answer names the time that it holds. So a device that has something newer posts to that mailbox with `max(now, held post_ms + 1)`. Only if the held time is at most a week ahead of its own clock: then the mailbox still takes it. And for that mailbox alone, so that one which lies about the time moves nobody else's.
+- **A device whose clock is behind** *(orch, 8023138057)*. A mailbox takes a post up to a week ahead of its clock. After one made by a fast clock, it refuses every later post of the owner's other devices until their clocks get there, and its answer names the time that it holds. So a device that has something newer posts to that mailbox with `max(now, held post_ms + 1)`.
+  - Only if the held time, and its week, are at most a week ahead of its own clock: then the mailbox still takes it. Else the post goes again under its own time, an hour later.
+  - For that mailbox alone, so that one which lies about the time moves nobody else's. It is the same blob; only the `sent_ms` of its pieces, and their week if the time asks for it, are other ones there. A retag to that mailbox names that time too, and the next post goes above it from the start.
+  - The account's own order does not move: the blob keeps its `seq`, and `BackupPosted` names the time the post was made.
+  - At once if the held time lies in the future. If it does not, another own device posted at about the same time, and its `BackupPosted` is probably on its way: this device waits one `KEY_ROTATION_BATCH`, and then posts above it only if it has not heard of it.
+  - *Residual (recorded):* only the device that made the post knows the name it has at such a mailbox. When another own device makes the weekly retag, that mailbox refuses it, and the pieces stay under the older week's tags until the maker's next retag or anybody's next post. A restore looks back `RECOVERY_LOOKBACK_WEEKS` weeks, so it still finds them.
+  - *Open, for the restore's search (§6.3 step 1):* a post whose time lies in the next week has the next week's tags, so until the week turns a search of this week and the ones before does not find it. The search should also look one week ahead, which is as far as a mailbox takes a post.
 
 **The mailbox's side.**
 - It puts a post together in memory, one per link, dropped with its link, at most 8 at once (node-local). Every piece's index, count and size are checked before it is kept.
@@ -1198,8 +1209,8 @@ Step 6d (mailbox duty, §5 and §6.3 steps 2 to 6) and step 6e (backup posting, 
 | `hp-store::RelayStore` | `piece_by_tag(&tag, now_ms) -> Result<Option<Vec<u8>>>`: the unexpired piece under `tag` in any recovery bucket (a restorer's fetch by tag). | built |
 | `hp-node` `Live` | `on_mailboxes_changed()`: the backup's contents are looked at again. | built |
 | `hp-node` `engine` | `backup_route(bound, &OwnMailbox) -> Option<u64>`: the newest live link bound to a device of the mailbox. Another number than before means that what was handed over may be lost. | built (6e A) |
-| `hp-node` `Live` | `send_to_mailbox(&OwnMailbox, sent_ms, &[(ctype, payload)], now, rng) -> Result<(), MailboxSendError>`: a whole post (a `MailboxBackup` per piece) or one `MailboxBackupRetag`, on the live bound links only, in the place of what still waits of an earlier one; the same one again on the same link is not sent twice. `NotAllowed`: not an active own mailbox, or not such objects; `NoLink`: no bound link. | built (6e A) |
-| `hp-node` `Live` | `on_backup_confirmed(from, week, post_ms, count, now)`: what an active own mailbox says it holds; the posting takes it (`Poster::confirmed`). | built (6e) |
+| `hp-node` `Live` | `send_to_mailbox(&OwnMailbox, sent_ms, &[(ctype, payload)], now, rng) -> Result<(), MailboxSendError>`: a whole post (a `MailboxBackup` per piece) or one `MailboxBackupRetag`, on the live bound links only, in the place of what still waits of an earlier one; the same one again on the same link is not sent twice, unless the mailbox refused it. `NotAllowed`: not an active own mailbox, or not such objects; `NoLink`: no bound link. | built (6e A) |
+| `hp-node` `Live` | `on_backup_confirmed(from, week, post_ms, count, now)`: what an active own mailbox says it holds; the posting takes it (`Poster::answered`). | built (6e) |
 | `hp-node` `backup_post::Mailboxes` | `route(&OwnMailbox) -> Option<u64>`: `backup_route`, for the posting. `hand_over(&OwnMailbox, HandOver) -> bool`: a whole post (`week`, `sent_ms`, the pieces with their tags) or a retag, which `Live::backup_step` gives to `send_to_mailbox`. | built (6e) |
 | `hp-node` `backup_keep` | `Keeper`: an owner's post put together in memory, then `RelayStore::store_set`; a retag; the answer. | built (6e B, C) |
 
@@ -1590,7 +1601,7 @@ CREATE TABLE backup_post (           -- §6.1 (step 6e, in place): each own devi
   week INTEGER NOT NULL, posted_ms INTEGER NOT NULL,
   full_counter INTEGER, full_ms INTEGER,   -- its last full post
   ver INTEGER NOT NULL DEFAULT 1);
-CREATE TABLE backup_out (            -- §6.1 (step 6e, in place): the full post under way
+CREATE TABLE backup_out (            -- §6.1 (step 6e, in place): the full post this device made last
   id INTEGER PRIMARY KEY CHECK (id = 1), counter INTEGER NOT NULL, device_id BLOB NOT NULL,   -- its op's id
   post_ms INTEGER NOT NULL, week INTEGER NOT NULL, user_digest BLOB NOT NULL, drift_digest BLOB NOT NULL,
   pieces INTEGER NOT NULL, sealed BLOB NOT NULL,
@@ -1599,8 +1610,9 @@ CREATE TABLE backup_out (            -- §6.1 (step 6e, in place): the full post
 CREATE TABLE backup_retag (id INTEGER PRIMARY KEY CHECK (id = 1), post_ms INTEGER NOT NULL,   -- §6.1: this device's retag under way
   from_week INTEGER NOT NULL, to_week INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE backup_mailbox (        -- §6.1: the post each mailbox last confirmed to this device, and its week
-  account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32), post_ms INTEGER NOT NULL, week INTEGER NOT NULL,
-  ver INTEGER NOT NULL DEFAULT 1);
+  account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32), post_ms INTEGER NOT NULL,
+  sent_ms INTEGER NOT NULL,          -- the time that names it there: post_ms, or a later one (a device whose clock is behind)
+  week INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE restore_state (id INTEGER PRIMARY KEY CHECK (id = 1),   -- §6.3 step 1 (step 6e, in place): the search under way
   deadline_ms INTEGER NOT NULL,
   seq INTEGER, seq_device BLOB, made_week INTEGER,   -- the blob the restore stands on; all NULL: none found yet
