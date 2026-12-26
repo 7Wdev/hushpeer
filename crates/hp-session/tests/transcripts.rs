@@ -147,14 +147,16 @@ fn scripts_of_what_is_held() {
 
 /// The scripts of `m1-scripts/s8`: what the cover changed for the sessions (M1b §6.4 to §6.7). Both
 /// sides made the sums on their own, and all 52 of all scripts were equal at once (2026-12-24).
+/// `setup_gives_no_session` came later (2026-12-26): its first comparison showed that `setup` took the
+/// prekey of the script's start here, whatever `prekey` had set since.
 #[test]
 fn scripts_of_the_cover() {
     let dir = scripts_dir().join("s8");
     let of = |name: &str| run(&Script::parse(&std::fs::read_to_string(dir.join(format!("{name}.hps"))).unwrap()).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
     let count = |t: &str, what: &str| t.lines().filter(|l| l.contains(what)).count();
-    let names = ["before_fragment_0", "copies_drawn", "held_under_invite", "merge_owner", "merge_place", "places_of_requests", "types_and_tags", "unchecked_limits"];
+    let names = ["before_fragment_0", "copies_drawn", "held_under_invite", "merge_owner", "merge_place", "places_of_requests", "setup_gives_no_session", "types_and_tags", "unchecked_limits"];
     let all: Vec<String> = names.iter().map(|n| of(n)).collect();
-    let [before, copies, held, _, _, places, types, _] = &all[..] else { unreachable!() };
+    let [before, copies, held, _, _, places, _, types, _] = &all[..] else { unreachable!() };
     // the made-up fragments cost the setup nothing, and its message opens
     assert_eq!(count(before, " B1 MSG "), 1);
     assert_eq!(count(before, " HoldFull"), 2, "the fifth for one index, twice");

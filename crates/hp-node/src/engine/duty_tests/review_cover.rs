@@ -174,7 +174,7 @@ fn an_ack_that_no_bundle_had_a_use_for_is_kept_for_the_next_copy() {
     let ack = evs.iter().rev().find_map(|e| if let SEv::Ack { tag: None, ack, .. } = e { Some(*ack) } else { None }).unwrap();
     let slot0 = m.e.live.as_ref().unwrap().cover_own(&env, [[0; 8]; 4], T0).0[0];
     let commit = hp_route::commit_of(&hp_crypto::ack_tag(&ack, &slot0));
-    let owed = |m: &Eng| -> i64 { m.e.live.as_ref().unwrap().store.conn().query_row("SELECT count(*) FROM seen_envelope WHERE late_ack IS NOT NULL", [], |r| r.get(0)).unwrap() };
+    let owed = |m: &Eng| -> i64 { m.e.live.as_ref().unwrap().store.conn().query_row("SELECT count(*) FROM seen_envelope WHERE late_ack_sealed IS NOT NULL", [], |r| r.get(0)).unwrap() };
     bring(&mut m, &env, [[4; 8], [5; 8], [6; 8], commit]);
     for (i, e) in setup.iter().enumerate() {
         bring(&mut m, e, [[4; 8], [5; 8], [6; 8], [i as u8; 8]]);
@@ -305,11 +305,13 @@ fn under_an_invites_tag_one_bringer_has_no_more_than_half_either() {
     let mut held = 0;
     for i in 0..u64::from(hp_wire::consts::HELD_ENVELOPES_INVITES) {
         let e = junk(&mut rng);
-        let mut is = |evs: Vec<SEv>| evs.iter().any(|e| matches!(e, SEv::Recv { result: "held", .. }));
-        if is(live.dev.deliver_on(i, &e[..], T0, &mut TestRng::seeded(3), Bringer::Link(7), under)) {
-            held += 1;
-        } else if live.dev.room_for(&e, CoverKind::Invite) && is(live.dev.deliver_on(i, &e[..], T0, &mut TestRng::seeded(3), Bringer::Unknown, under)) {
-            held += 1;
+        // what found no room is given again when there may be some
+        for _ in 0..2 {
+            if live.dev.room_for(&e, CoverKind::Invite, Bringer::Link(7)) {
+                let evs = live.dev.deliver_on(i, &e[..], T0, &mut TestRng::seeded(3), Bringer::Link(7), under);
+                held += u32::from(evs.iter().any(|e| matches!(e, SEv::Recv { result: "held", .. })));
+                break;
+            }
         }
     }
     assert_eq!(held, hp_wire::consts::HELD_ENVELOPES_INVITES / 2, "envelopes of one link that are held");
@@ -366,7 +368,9 @@ fn an_ack_is_kept_for_a_message_that_waited_over_a_restart() {
         if restart {
             let live = m.e.live.as_mut().unwrap();
             live.dev = loaded_again(live);
-            live.next_tag = 1;
+            // as `load` does
+            live.first_tag = live.dev.highest_held_tag() + 1;
+            live.next_tag = live.first_tag;
             live.tag_bundle.clear();
         }
         for (i, e) in setup.iter().enumerate() {
@@ -374,7 +378,7 @@ fn an_ack_is_kept_for_a_message_that_waited_over_a_restart() {
         }
         let live = m.e.live.as_ref().unwrap();
         assert!(live.dev.graphs.get(&C).is_some_and(|g| !g.nodes.is_empty()), "control: it opened with its setup");
-        live.store.conn().query_row("SELECT count(*) FROM seen_envelope WHERE late_ack IS NOT NULL", [], |r| r.get(0)).unwrap()
+        live.store.conn().query_row("SELECT count(*) FROM seen_envelope WHERE late_ack_sealed IS NOT NULL", [], |r| r.get(0)).unwrap()
     };
     assert_eq!(owed(false, 261), 1, "control");
     assert_eq!(owed(true, 264), 1, "with a restart before the setup");

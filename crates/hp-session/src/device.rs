@@ -321,7 +321,7 @@ pub struct Device {
     /// `BLAKE3(envelope)[0..16]` → time it was consumed (§6.3; purged at `tick`, Q-R3).
     pub(crate) seen_env: BTreeMap<[u8; 16], u64>,
     /// Of some of these: the ack secret that is still to be given (`ack_used`).
-    late_acks: BTreeMap<[u8; 16], [u8; 16]>,
+    late_acks: BTreeMap<[u8; 16], SecretBytes<16>>,
     /// The envelopes of the acks given since the last `take_rows`, by their tag.
     acks_of: Vec<(u64, [u8; 16])>,
     /// Not stored.
@@ -425,7 +425,7 @@ pub enum RowChange {
     /// An envelope hash was purged from `seen_envelope` (`tick`).
     SeenGone { hash: [u8; 16] },
     /// A seen envelope's ack secret, which no bundle had a use for yet (§6.7), or `None` once one had.
-    LateAck { hash: [u8; 16], ack: Option<[u8; 16]> },
+    LateAck { hash: [u8; 16], ack: Option<SecretBytes<16>> },
 }
 
 /// §13.5 (D2): the records of one decryption, then its `RECV`, then the `MSG`s it delivered.
@@ -779,13 +779,13 @@ impl Device {
         let Some((_, h)) = self.acks_of.iter().find(|(t, _)| *t == tag).copied() else { return };
         if used && self.late_acks.remove(&h).is_some() {
             self.rows.push(RowChange::LateAck { hash: h, ack: None });
-        } else if !used && self.late_acks.insert(h, *ack).is_none() {
-            self.rows.push(RowChange::LateAck { hash: h, ack: Some(*ack) });
+        } else if !used && self.late_acks.insert(h, SecretBytes::from_array(*ack)).is_none() {
+            self.rows.push(RowChange::LateAck { hash: h, ack: Some(SecretBytes::from_array(*ack)) });
         }
     }
 
     /// Restores a stored ack that is still to be given (loading).
-    pub(crate) fn restore_late_ack(&mut self, hash: [u8; 16], ack: [u8; 16]) {
+    pub(crate) fn restore_late_ack(&mut self, hash: [u8; 16], ack: SecretBytes<16>) {
         self.late_acks.insert(hash, ack);
     }
 
@@ -1901,11 +1901,12 @@ impl Device {
     /// chunk once its pointer is here, a ratchet envelope or a fragment once there is a free place.
     /// A chunk without its pointer waits just as well with the caller as here. `kind`: that of the tag
     /// it came under.
-    pub fn room_for(&self, env: &[u8], kind: CoverKind) -> bool {
+    /// `from`: who brought its bundle, also when it is given again.
+    pub fn room_for(&self, env: &[u8], kind: CoverKind, from: Bringer) -> bool {
         match Envelope::decode(env) {
             Ok(Envelope::Chunk(c)) => self.pointers.contains_key(&c.content_id),
             // one whose session has come needs none
-            Ok(Envelope::Ratchet(r)) => self.hints.contains_key(&r.hint) || self.room_to_hold(kind == CoverKind::Invite, Bringer::Unknown),
+            Ok(Envelope::Ratchet(r)) => self.hints.contains_key(&r.hint) || self.room_to_hold(kind == CoverKind::Invite, from),
             Ok(Envelope::Fragment(f)) => self.pending.room_for(&f),
             Err(_) => false,
         }
@@ -1926,6 +1927,12 @@ impl Device {
             return here(None) < HELD_ENVELOPES_MAX as usize && (self.no_share(from) || here(Some(from)) < HELD_ENVELOPES_MAX as usize / 2);
         }
         here(None) < HELD_ENVELOPES_INVITES as usize && (from == Bringer::Unknown || here(Some(from)) < HELD_ENVELOPES_INVITES as usize / 2)
+    }
+
+    /// The highest delivery tag of what is held: those of the next run start above it, so that what
+    /// was held before a restart and opens after it isn't taken for a bundle of this run.
+    pub fn highest_held_tag(&self) -> u64 {
+        self.held.iter().map(|h| h.tag).chain(self.held_setups.iter().map(|h| h.tag)).max().unwrap_or(0)
     }
 
     /// Whether this envelope waits here for something else: for its session, or for the rest of its
@@ -2079,7 +2086,7 @@ impl Device {
             }
             // its first copy came in a bundle that had no use for the ack (§6.7)
             if allowed && let Some(ack) = self.late_acks.get(&h) {
-                ev.push(Event::Ack { tag: Some(tag), ack: *ack, slot0: under.slot0 });
+                ev.push(Event::Ack { tag: Some(tag), ack: *ack.expose_secret(), slot0: under.slot0 });
                 self.acks_of.push((tag, h));
             }
             ev.push(Event::Recv { tag, result: "dup" });

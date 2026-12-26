@@ -1094,8 +1094,9 @@ impl ELink {
         if c.over {
             return; // the copy ended: no answer
         }
-        if let Some(k) = self.keepers.get(i) {
-            let _ = linkresume::out_seen(store, &c.device, k, now);
+        // the nonce is stored before its offer goes out; if it can't be, N asks again with another
+        if self.keepers.get(i).is_none_or(|k| linkresume::out_seen(store, &c.device, k, now).is_err()) {
+            return;
         }
         // a valid ResumeHello replaces the old session at once, even while its link is up
         if let Some(old) = c.sess.as_mut() {

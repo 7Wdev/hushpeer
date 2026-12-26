@@ -434,5 +434,5 @@ CREATE TABLE own_old_tag (
   keys_sealed BLOB NOT NULL,                      -- k_s ‖ k_e
   ver INTEGER NOT NULL DEFAULT 1);
 -- The ack secret of an envelope whose first copy came in a bundle that had no use for it (M1b §6.7):
--- given to the first copy that has, and gone with that. NULL for nearly all.
-ALTER TABLE seen_envelope ADD COLUMN late_ack BLOB CHECK (late_ack IS NULL OR length(late_ack) = 16);
+-- given to the first copy that has, and gone with that. Sealed, row key = hash. NULL for nearly all.
+ALTER TABLE seen_envelope ADD COLUMN late_ack_sealed BLOB;

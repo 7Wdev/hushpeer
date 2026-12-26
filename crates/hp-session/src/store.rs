@@ -170,6 +170,13 @@ pub fn commit_rows(
             None => None,
         });
     }
+    // M1b §6.7: the acks still to be given, as those of the outbox
+    let mut late_sealed: std::collections::BTreeMap<[u8; 16], Vec<u8>> = std::collections::BTreeMap::new();
+    for r in &rows {
+        if let RowChange::LateAck { hash, ack: Some(a) } = r {
+            late_sealed.insert(*hash, sealer.seal(rng, "seen_envelope", "late_ack_sealed", hash, a.expose_secret())?);
+        }
+    }
     // M5a §2.5: held setups, sealed like key rows; immutable once held, so presence only
     let mut hold_put: Vec<([u8; 16], Vec<u8>, u64)> = Vec::new();
     for h in &dev.held_setups {
@@ -297,7 +304,7 @@ pub fn commit_rows(
                     tx.execute("DELETE FROM seen_envelope WHERE hash = ?1", params![&hash[..]])?;
                 }
                 RowChange::LateAck { hash, ack } => {
-                    tx.execute("UPDATE seen_envelope SET late_ack = ?2 WHERE hash = ?1", params![&hash[..], ack.as_ref().map(|a| &a[..])])?;
+                    tx.execute("UPDATE seen_envelope SET late_ack_sealed = ?2 WHERE hash = ?1", params![&hash[..], ack.as_ref().and_then(|_| late_sealed.get(hash))])?;
                 }
             }
         }
@@ -524,14 +531,15 @@ pub fn load(store: &Store, dik: XWingSecretKey, spk_id: u32, spk: XwhSecretKey) 
         Device::load(rest, dik, spk_id, spk).map_err(|_| StoreError::Corrupt("engine_state"))?
     };
     {
-        let mut st = store.conn().prepare("SELECT hash, seen_ms, late_ack FROM seen_envelope")?;
+        let mut st = store.conn().prepare("SELECT hash, seen_ms, late_ack_sealed FROM seen_envelope")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<Vec<u8>>>(2)?)))?;
         for row in rows {
             let (h, at, late) = row?;
             let h = arr::<16>(&h, "seen_envelope hash")?;
             d.restore_seen(h, at as u64);
             if let Some(a) = late {
-                d.restore_late_ack(h, arr::<16>(&a, "late ack")?);
+                let a = store.sealer().open("seen_envelope", "late_ack_sealed", &h, &a)?;
+                d.restore_late_ack(h, hp_crypto::SecretBytes::from_array(arr::<16>(a.expose_secret(), "late ack")?));
             }
         }
     }
