@@ -504,13 +504,12 @@ impl Stores {
                     if !over_owner && !over_total {
                         break;
                     }
-                    let victim = if over_owner {
-                        self.mailbox_keys.get(&o).and_then(|k| k.iter().next().copied())
-                    } else {
-                        self.mailbox_keys.values().filter_map(|k| k.iter().next().copied()).min()
-                    };
+                    // over the total cap the fullest bucket gives one up, so nobody who fills the
+                    // mailbox pushes out what waits for an owner that has less
+                    let from = if over_owner { Some(o) } else { self.used_mailbox.iter().max_by_key(|(x, u)| (**u, **x == o)).map(|(x, _)| *x) };
+                    let victim = from.and_then(|x| self.mailbox_keys.get(&x)).and_then(|k| k.iter().next().copied());
                     let Some((lk, lid)) = victim else { return Admit::Refused("mailbox quota") };
-                    if key < lk {
+                    if key < lk && from == Some(o) {
                         return Admit::Refused("lower than every stored bundle");
                     }
                     // over the owner's quota, only its bucket gives the bundle up; over the total
