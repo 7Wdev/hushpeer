@@ -2928,6 +2928,7 @@ impl Engine {
         }
         let mut gone_rows: Vec<i64> = Vec::new();
         let left_for_good = live.leave.as_ref().is_some_and(|l| l.receipt);
+        let leave_waits = live.leave.as_ref().is_some_and(|l| !l.out);
         let pair_changes = std::mem::take(&mut live.pair_changes);
         let mut pair_gone = false;
         let r = sstore::commit_rows(&mut live.store, &mut live.dev, &out, now, &mut *self.plat.rng, |tx| {
@@ -2967,6 +2968,9 @@ impl Engine {
             for bid in &purged {
                 // M5a §4.5: a routing ack, read before its rows go
                 crate::forward::purged(tx, bid, now)?;
+                if leave_waits {
+                    crate::forward::expired_while_leaving(tx, &own, bid, now)?;
+                }
                 tx.execute("DELETE FROM outbox WHERE bundle_id = ?1", [&bid[..]])?;
             }
             for bid in &carried {
@@ -3309,6 +3313,8 @@ impl Engine {
             l.shutdown();
         }
         self.lan_links.clear();
+        // a device link's drivers go too, with their sessions' keys and a history copy's messages
+        self.linking.stop();
         // the account's keys and sessions in memory are wiped with `live`
         if let Some(mut live) = self.live.take()
             && let Err(e) = leave::delete_rows(&mut live.store, now)

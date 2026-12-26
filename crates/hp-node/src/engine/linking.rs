@@ -220,7 +220,8 @@ impl Engine {
                 }
             }
             Command::JoinWithCode { code, label } => {
-                if self.live.is_some() {
+                // nor into the directory of an account that this device left (M5a §3.4)
+                if self.live.is_some() || self.left {
                     err(&self.ev, Some(id), ErrorKind::AlreadyExists, "an account exists");
                     return true;
                 }

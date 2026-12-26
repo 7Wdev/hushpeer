@@ -189,6 +189,25 @@ pub(crate) fn purged(tx: &Transaction<'_>, bundle_id: &[u8; 16], now: u64) -> Re
     Ok(())
 }
 
+/// On a device that leaves the account and still waits (M5a §3.4), in the commit, before the outbox rows
+/// of a purged own bundle are deleted: what expired on its way to an own device goes again, so the
+/// leave goes on waiting for that device. An ack ends the wait.
+pub(crate) fn expired_while_leaving(tx: &Transaction<'_>, own: &[u8; 32], bundle_id: &[u8; 16], now: u64) -> Result<(), StoreError> {
+    type Row = (Vec<u8>, Vec<u8>, Option<i64>, Option<i64>, Option<Vec<u8>>);
+    let rows: Vec<Row> = {
+        let mut st = tx.prepare("SELECT to_device, own_ref, expiry_ms, created_ms, bundle FROM outbox WHERE bundle_id = ?1 AND to_account = ?2 AND to_device IS NOT NULL AND own_ref IS NOT NULL")?;
+        st.query_map(params![&bundle_id[..], &own[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<Result<_, _>>()?
+    };
+    for (dev, carried, expiry, created, bundle) in rows {
+        if let Ok(dev) = <[u8; 16]>::try_from(dev.as_slice())
+            && !by_ack(bundle_id, expiry, created, bundle, now)
+        {
+            hp_identity::own_again::again(tx, &dev, &carried, now)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether message `id` of conversation `conv` shows that its author's device `device` knew the own
 /// device `new` when it wrote: it, or an earlier message of that device it descends from, names
 /// as a parent the manifest object `anc` that lists `new`, or a message `new` wrote (bounded). A

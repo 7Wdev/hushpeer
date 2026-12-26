@@ -559,6 +559,45 @@ fn what_would_be_offered_later_is_forwarded_before_the_manifest() {
     w.end();
 }
 
+/// N is off for the whole life of what E sent it: the bundles expire while the leave waits. That is no
+/// ack: E goes on waiting for N, and seals it anew. The message that B never got either is named to
+/// the end.
+#[test]
+fn what_expires_while_a_leave_waits_goes_again() {
+    let mut w = world("lv-expired", 160);
+    let n_id = w.n_id;
+    w.e.command(9, Command::SendText { conv: ConvId(conv_of(&B)), text: "last words".into(), reply_to: None, preview: None });
+    w.e.command(10, Command::CreateInvite { reusable: true });
+    let first = w.e.sent();
+    w.leave();
+    w.e.step(NOW + 1000);
+    assert_eq!(w.e.waits(), [(vec![n_id], 1, false)]);
+    let late = NOW + 3 * DAY - 1000;
+    w.e.at.0.store(late, Ordering::SeqCst);
+    let c = w.e.store().conn();
+    c.execute("UPDATE outbox SET bundle = NULL, bundle_id = randomblob(16), created_ms = 1, expiry_ms = 2", []).unwrap();
+    let ids: Vec<Vec<u8>> = c.prepare("SELECT bundle_id FROM outbox").unwrap().query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
+    let live = w.e.eng.live.as_mut().unwrap();
+    live.purged = ids.into_iter().map(|x| x.try_into().unwrap()).collect();
+    w.e.eng.commit_and_release();
+    let mut again = w.e.sent();
+    for t in 0..3 {
+        w.e.step(late + t * 100);
+        again.extend(w.e.sent());
+    }
+    assert!(!w.e.eng.live.as_ref().unwrap().leave.as_ref().unwrap().out, "N has nothing of it");
+    let to_n = w.for_own(&again, &n_id);
+    assert!(!to_n.is_empty() && again.iter().all(|r| r.to == Some(w.own) && first.iter().all(|f| f.env != r.env)), "sealed anew, to N alone");
+    w.n.at.0.store(late, Ordering::SeqCst);
+    w.n.take(&to_n);
+    assert_eq!((rows_in(w.n.store(), "message"), rows_in(w.n.store(), "invite")), (1, 1), "N holds the message and the op");
+    let own = w.own;
+    w.e.acked(&own);
+    w.e.step(late + 500);
+    assert_eq!(w.e.waits().last(), Some(&(vec![], 1, true)), "B never had it");
+    w.end();
+}
+
 /// A stop once the manifest is out: the next start is still leaving, sends the manifest to N again
 /// at its first tick (N may have lost it) and not to B, tells the app that it waits, and takes N's
 /// receipt.
@@ -730,7 +769,14 @@ fn a_leave_waits_for_a_device_link_and_ends_a_code() {
     code(w.e.eng.linking.e.start(&[addr], NOW, rng).unwrap());
     w.leave();
     assert!(w.e.eng.live.as_ref().unwrap().leave.is_some() && !w.e.eng.linking.e.listening());
-    new.stop();
+    // a link's drivers hold keys, and a history copy the messages: they go with the account
+    w.e.eng.linking.n = Some(new);
+    w.e.command(2, Command::EraseNow { auth: Secret::new("passphrase".into()) });
+    assert!(w.e.eng.live.is_none() && w.e.eng.linking.n.is_none());
+    // no new link into this directory: it would end only once the other device had confirmed it
+    let _ = w.e.events();
+    w.e.command(3, Command::JoinWithCode { code: Secret::new(c.to_string()), label: "again".into() });
+    assert!(w.e.events().iter().any(|e| matches!(e, Event::Error { command: Some(3), kind: ErrorKind::AlreadyExists, .. })));
     w.end();
 }
 
