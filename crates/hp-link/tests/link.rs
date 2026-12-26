@@ -845,7 +845,7 @@ async fn a_stranger_gets_no_more_than_its_places() {
     }
 }
 
-/// REVIEW of `gate.rs`: the opening packets of 64 handshakes, from four addresses of 127/8, and never
+/// From the Stand-in's review of `gate.rs` (issue #1, 8106368005): the opening packets of 64 handshakes, from four addresses of 127/8, and never
 /// another packet (whoever writes made-up sender addresses needs not even have them). How long does a
 /// device with its own address wait for a link then?
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -877,7 +877,7 @@ async fn half_open(answers: usize) {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     };
-    let calm = honest(&mut rng).await;
+    assert!(honest(&mut rng).await.0 < Duration::from_secs(2), "control");
     let mut keep = Vec::new();
     for i in 0..64u8 {
         let out = tokio::net::UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 10 + i / 16), 0)).await.unwrap();
@@ -910,7 +910,6 @@ async fn half_open(answers: usize) {
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     let busy = honest(&mut rng).await;
-    eprintln!("REVIEW gate: an honest link takes {calm:?} (time, tries); with 64 handshakes that never go on ({answers} answers heard) {busy:?}");
     keep.iter().for_each(|k| k.abort());
     a.shutdown();
     assert!(busy.0 < Duration::from_secs(2), "shut out for {:?}", busy.0);

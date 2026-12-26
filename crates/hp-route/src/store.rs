@@ -505,24 +505,16 @@ impl Stores {
                         break;
                     }
                     // over the total cap the fullest bucket gives one up, so nobody who fills the
-                    // mailbox pushes out what waits for an owner that has less
+                    // mailbox pushes out what waits for an owner that has less (the Stand-in, issue #1,
+                    // 8106368005). One that is in another owner's bucket too stays there, and frees no place:
+                    // then the next one goes
                     let from = if over_owner { Some(o) } else { self.used_mailbox.iter().max_by_key(|(x, u)| (**u, **x == o)).map(|(x, _)| *x) };
                     let victim = from.and_then(|x| self.mailbox_keys.get(&x)).and_then(|k| k.iter().next().copied());
-                    let Some((lk, lid)) = victim else { return Admit::Refused("mailbox quota") };
-                    if key < lk && from == Some(o) {
+                    let Some((x, (lk, lid))) = from.zip(victim) else { return Admit::Refused("mailbox quota") };
+                    if key < lk && x == o {
                         return Admit::Refused("lower than every stored bundle");
                     }
-                    // over the owner's quota, only its bucket gives the bundle up; over the total
-                    // cap, every bucket does
-                    let gone = if over_owner {
-                        self.remove_from_mailbox(&lid, &o)
-                    } else {
-                        let h = self.remove(&lid);
-                        let was = h.is_some();
-                        self.note_dropped(&lid, h);
-                        was
-                    };
-                    if gone {
+                    if self.remove_from_mailbox(&lid, &x) {
                         evicted.push(lid);
                     }
                 }

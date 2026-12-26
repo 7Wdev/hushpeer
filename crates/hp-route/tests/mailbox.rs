@@ -1662,7 +1662,37 @@ fn an_owner_who_fills_the_mailbox_pushes_out_nobody_who_has_less() {
             left.push(mine.iter().filter(|id| m.holds(id)).count());
         }
     }
-    eprintln!("REVIEW owners: O had 20 of 100 places; left after 40, 80, .. 200 bundles of the other owner: {left:?}");
-    assert_eq!(left.last(), Some(&20));
+    assert_eq!(left, vec![20; 5], "O's, after 40, 80, .. 200 of the other owner");
     assert!(m.stores().used_mailbox_total <= 100 * ITEM_SIZE);
+}
+
+/// A bundle in the buckets of both leaves only the one that is fullest: O still has it.
+#[test]
+fn a_shared_bundle_leaves_the_fullest_mailbox_only() {
+    let mut rng = TestRng::seeded(79);
+    const P: [u8; 32] = [0x0B; 32];
+    let p = params().with_quotas(50 << 20, 200 << 20, 40 * ITEM_SIZE, 40 * ITEM_SIZE);
+    let mut m = node_with(7, p, vec![duty(O, 5, 40 * ITEM_SIZE), duty(P, 20, 40 * ITEM_SIZE)]);
+    let both: Vec<[u8; 16]> = (0..10u8)
+        .map(|i| {
+            let b = bundle([rand_tag(&mut rng), mbox_tag(5, T0), mbox_tag(20, T0), rand_tag(&mut rng), rand_tag(&mut rng)], i, 8, 2, T0);
+            let id = *b.bundle_id();
+            m.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+            id
+        })
+        .collect();
+    assert!(both.iter().all(|id| in_bucket_of(&m, id, O) && in_bucket_of(&m, id, P)), "control: in both");
+    for i in 0..100u8 {
+        let now = T0 + (u64::from(i) + 1) * 60_000;
+        let b = bundle([dev_tag(20, now), mbox_tag(20, now), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], i, 8, 2, now);
+        m.step(Input::OracleBundle { bundle: b }, now, &mut rng);
+    }
+    assert!(both.iter().all(|id| in_bucket_of(&m, id, O)), "O has them all");
+    // (one with much postage may stay)
+    assert!(both.iter().filter(|id| !in_bucket_of(&m, id, P)).count() >= 5, "P's went for its own newer ones");
+    assert!(m.stores().used_mailbox_total <= 40 * ITEM_SIZE);
+}
+
+fn in_bucket_of(m: &Router, id: &[u8; 16], owner: [u8; 32]) -> bool {
+    m.stores().in_mailbox(id, &owner)
 }
