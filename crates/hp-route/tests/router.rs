@@ -9,7 +9,7 @@ use hp_route::{commit_of, Case, Input, MailboxDuty, Output, PersistChange, Route
 use hp_route::store::ITEM_SIZE;
 use hp_route::filter::{bloom_build, bloom_test, link_salt};
 use hp_wire::consts::MAILBOX_QUOTA_PER_OWNER;
-use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload, SymbolPayload};
+use hp_wire::{Bundle, BundleFields, BundleKind, Frame, FrameSize, Payload, SymbolPayload};
 
 const T0: u64 = 1_764_000_000_000;
 
@@ -2469,4 +2469,50 @@ fn an_unstamped_bundle_that_finds_no_room_is_forgotten() {
     assert_eq!(sessions_of(&got, 1), vec![id]);
     b.step(Input::NoRoom { bundle_id: id }, T0, &mut rng);
     assert!(!b.holds(&id) && b.no_room().is_empty() && a.holds(&id));
+}
+
+/// M4 §15.15 (orch, issue #1, 8015927209, 8028724370): what the peer of a bound link asks for is
+/// counted by the token bucket, whether the link is refused anything by it (a LAN one) or not.
+/// `Flooded` comes once it has been too much for 10 s, by half a bucket, without the bucket being
+/// half full in between. Returns when it came, and how many bundles were refused for want of a token.
+fn floods(bucketed: bool, stamped: bool, at: impl Iterator<Item = u64>) -> (Option<u64>, usize) {
+    let mut rng = TestRng::seeded(60);
+    let mut b = node(2, vec![]);
+    b.step(Input::LinkUp { link: 1, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, T0, &mut rng);
+    b.step(Input::SetBucketed(if bucketed { vec![1] } else { vec![] }), T0, &mut rng);
+    b.step(Input::SetBoundLinks(vec![1]), T0, &mut rng);
+    let mut refused = 0;
+    for ms in at {
+        let x = bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 1, 8, 2, T0);
+        let x = if stamped { x } else { unstamp(x) };
+        let pt = Frame::Bundles(Box::new(x), None).encode(FrameSize::M).unwrap();
+        for o in b.step(Input::Frame { link: 1, plaintext: pt }, T0 + ms, &mut rng) {
+            match o {
+                Output::Event(RouteEvent::Flooded { link: 1 }) => return (Some(ms), refused),
+                Output::Event(RouteEvent::Refused { reason: "token bucket", .. }) => refused += 1,
+                _ => {}
+            }
+        }
+    }
+    (None, refused)
+}
+
+#[test]
+fn a_bound_links_peer_that_keeps_asking_for_too_much_is_named() {
+    for bucketed in [true, false] {
+        // 20 a second: the bucket is empty after 5 s, and 10 s later it is too much
+        let (at, refused) = floods(bucketed, false, (0..2_000).map(|i| i * 50));
+        assert!((15_000..15_500).contains(&at.unwrap()), "{bucketed}: {at:?}");
+        assert_eq!(refused > 32, bucketed, "without a bucket nothing is refused");
+        // a message of the greatest size, at once, and another one every 10 s: the bucket is half
+        // full again in between
+        assert_eq!(floods(bucketed, false, (0..20 * 180).map(|i| i / 180 * 10_000)).0, None, "{bucketed}");
+        // a sender that counts by the same bucket, for two minutes; what it sends takes up to
+        // 300 ms, now more and now less
+        let paced = (0..64 + 120 * 8).map(|i: u64| i.saturating_sub(63) * 125 + [300, 0, 150][i as usize / 40 % 3]);
+        assert_eq!(floods(bucketed, false, paced).0, None, "{bucketed}");
+    }
+    // what has postage has cost its sender something: counted only where the bucket stands
+    assert_eq!(floods(false, true, (0..2_000).map(|i| i * 50)), (None, 0));
+    assert!(floods(true, true, (0..2_000).map(|i| i * 50)).0.is_some());
 }

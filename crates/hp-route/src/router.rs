@@ -128,7 +128,8 @@ pub enum Input {
     /// (ALGORITHMS §6, M2 §10.4). Replaces the set.
     SetBoundLinks(Vec<LinkId>),
     /// M5a §4.6: those of the bound links that the token bucket stays on, against floods (the links
-    /// proven to be to an own device by its pair key). Replaces the set.
+    /// proven to be to an own device by its pair key, and a contact's on a LAN, M4 §15.15). Replaces
+    /// the set.
     SetBucketed(Vec<LinkId>),
     /// M5a §5.4: the bound links with the contact device each is proven to be to, as (link, account,
     /// device): inside an end-to-end session with that device it showed that it holds the link's
@@ -279,6 +280,10 @@ pub enum RouteEvent {
     /// The peer broke the route channel on `link` (M2 §6.1: a gap or a repeat in a message's
     /// parts). The router has dropped the link; the caller closes it.
     LinkFailed { link: LinkId },
+    /// M4 §15.15: the peer of bound link `link` has asked for more than the token bucket gives for
+    /// `TOKEN_FLOOD`, by at least half a bucket, without the bucket being half full in between. The
+    /// caller takes the binding away.
+    Flooded { link: LinkId },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,6 +364,9 @@ struct Link {
     requests: Bucket,
     tokens_milli: u64,
     tokens_at: u64,
+    /// M4 §15.15, on a bound link: when the peer first asked for more than the bucket had, and how
+    /// many bundles too many since. `None` once the bucket is half full again.
+    over: Option<(u64, u32)>,
     /// M4 §6.1: the peer's token bucket for bundles from this router, as far as this router can
     /// tell (the same burst and rate, full when the link came up, less each bundle sent).
     peer_tokens_milli: u64,
@@ -736,6 +744,11 @@ impl Router {
         self.bound.contains(&link)
     }
 
+    /// Whether bundles on `link` take tokens from its bucket and are refused without one.
+    pub fn has_bucket(&self, link: LinkId) -> bool {
+        !self.no_bucket(link)
+    }
+
     /// Whether `link` bypasses the token bucket: a bound link that isn't `bucketed`.
     fn no_bucket(&self, link: LinkId) -> bool {
         self.bound.contains(&link) && !self.bucketed.contains(&link)
@@ -1107,7 +1120,6 @@ impl Router {
         }
     }
 
-    /// Links whose peer's interest filter holds any of `tags` (M3 §6.7: a direct link to a device).
     /// M4 §6.1, sender: the first tag of each held own bundle that no current link's interest
     /// covers (its recipient is not on a link): the internet node looks up its anchor or holder.
     /// Not one handed over whole (M5a): no relay looks up a recipient.
@@ -1119,17 +1131,16 @@ impl Router {
         v
     }
 
+    /// Links whose peer's interest filter holds any of `tags`.
     pub fn links_for_tags(&self, tags: &[[u8; 8]]) -> Vec<LinkId> {
-        self.links
-            .iter()
-            .filter(|(_, k)| {
-                k.peer.interest.as_ref().is_some_and(|(p, f)| {
-                    let s = salt_key(*p);
-                    tags.iter().any(|t| f.contains(&positions_with(&s, t)))
-                })
-            })
-            .map(|(l, _)| *l)
-            .collect()
+        self.links.keys().copied().filter(|l| !self.tags_on_link(*l, tags).is_empty()).collect()
+    }
+
+    /// Those of `tags` that the interest filter of `link`'s peer holds (M4 §15.15).
+    pub fn tags_on_link(&self, link: LinkId, tags: &[[u8; 8]]) -> Vec<[u8; 8]> {
+        let Some((p, f)) = self.links.get(&link).and_then(|k| k.peer.interest.as_ref()) else { return Vec::new() };
+        let s = salt_key(*p);
+        tags.iter().copied().filter(|t| f.contains(&positions_with(&s, t))).collect()
     }
 
     /// Queued transfers on a link: (contact-step-4 D queue, own plan, others' plan). Diagnostics.
@@ -2162,6 +2173,7 @@ impl Router {
             requests: Bucket::new(self.p.ack_requests_link, now_ms),
             tokens_milli: u64::from(self.p.token_burst) * 1000,
             tokens_at: now_ms,
+            over: None,
             peer_tokens_milli: u64::from(self.p.token_burst) * 1000,
             peer_tokens_at: now_ms,
             summaries: 0,
@@ -2779,11 +2791,27 @@ impl Router {
         let dt = now_ms.saturating_sub(k.tokens_at);
         k.tokens_milli = (k.tokens_milli + dt * rate).min(burst);
         k.tokens_at = now_ms;
+        if k.tokens_milli >= burst / 2 {
+            k.over = None;
+        }
         if k.tokens_milli >= 1000 {
             k.tokens_milli -= 1000;
             true
         } else {
             false
+        }
+    }
+
+    /// M4 §15.15: one bundle more than bound link `link` has a token for. A few of them prove
+    /// nothing: an honest peer counts by the same bucket, but its bundles take different times to come.
+    fn over_asked(&mut self, link: LinkId, now_ms: u64, out: &mut Vec<Output>) {
+        let few = self.p.token_burst / 2;
+        let Some(k) = self.links.get_mut(&link).filter(|_| self.bound.contains(&link)) else { return };
+        let (since, n) = k.over.get_or_insert((now_ms, 0));
+        *n = n.saturating_add(1);
+        if *n >= few && now_ms.saturating_sub(*since) >= hp_wire::consts::TOKEN_FLOOD.as_millis() as u64 {
+            k.over = None;
+            out.push(Output::Event(RouteEvent::Flooded { link }));
         }
     }
 
@@ -3061,12 +3089,22 @@ impl Router {
             && !self.no_bucket(l)
             && !self.take_token(l, now_ms)
         {
+            self.over_asked(l, now_ms, out);
             // M4 §7.1: name it to the sender, so it re-offers exactly this one
             self.name_refused(l, id, now_ms);
             return refuse(out, "token bucket");
         }
         let pb = postage_bits(b.bundle_id(), b.postage_nonce());
         let unstamped = pb < u32::from(self.p.min_postage(b.kind() == BundleKind::Symbol));
+        // M4 §15.15: an internet link that is bound refuses nothing for want of a token, but what
+        // comes without postage is counted by the same bucket
+        if let Some(l) = link
+            && unstamped
+            && self.no_bucket(l)
+            && !self.take_token(l, now_ms)
+        {
+            self.over_asked(l, now_ms, out);
+        }
         if unstamped {
             // M4 §15.15 (HLD §8.4: "bundles arriving over an authenticated contact session need
             // none"): only a message bundle for this device itself (not a mailbox, served,
