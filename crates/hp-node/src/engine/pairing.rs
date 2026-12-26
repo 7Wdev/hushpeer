@@ -556,11 +556,11 @@ mod tests {
         fail(&mut w, 1, "INSERT ON main.outbox WHEN NEW.own_ref = x'07'");
         w.up(7);
         w.run(5);
-        assert!(w.live(0).unwritten.is_some(), "control: the set was in the step that failed");
+        assert!(version(&mut w, 1) < version(&mut w, 0), "control: the set was in the step that failed");
         works(&mut w, 0);
         w.run(20);
         assert_eq!(version(&mut w, 1), version(&mut w, 0), "the set goes with the commit that works");
-        assert!(w.live(1).unwritten.is_some() && lags(&mut w) == 1, "control: so was N's digest");
+        assert_eq!(lags(&mut w), 1, "control: N's digest was in the step that failed");
         works(&mut w, 1);
         w.run(20);
         assert_eq!(lags(&mut w), 0, "and the digest that confirms it");

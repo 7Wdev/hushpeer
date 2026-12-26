@@ -16,8 +16,9 @@ impl Node {
     fn block(&mut self) {
         self.fails(true);
         self.live().dirty = true;
+        let texts = self.texts().len();
         self.e.commit_and_release();
-        assert!(self.live().unwritten.is_some(), "control: the commit failed");
+        assert!(!self.live().dirty && self.texts().len() == texts, "control: the commit failed");
     }
     fn says(&mut self, to: &[u8; 32], text: &str) {
         self.command(7, Command::SendText { conv: ConvId(conv_of(to)), text: text.into(), reply_to: None, preview: None });
@@ -352,11 +353,14 @@ fn an_ask_and_a_release_wait_for_a_failed_commit() {
             assert!(!serves(&mut p) && !active(&mut p), "control");
         }
         // the day's choice, whose own transaction is stored; the commit of what it sends fails
+        let state = |p: &mut Pair| -> (i64, i64) { p.e.live().store.conn().query_row("SELECT (SELECT ifnull(max(out_id), 0) FROM outbox), (SELECT count(*) FROM settings WHERE key = 'mailbox_choice_ms')", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
+        let last = state(&mut p).0;
         let live = p.e.live();
         live.store.conn().execute_batch("DELETE FROM settings WHERE key = 'mailbox_choice_ms'; CREATE TEMP TRIGGER injected BEFORE INSERT ON main.outbox BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
         live.rotation_checked_ms = 0;
         p.turns(8);
-        assert!(p.e.live().unwritten.is_some(), "control: the choice was sent in the step that failed");
+        let (row, chosen) = state(&mut p);
+        assert!(row <= last && chosen == 1, "control: the choice is made, and what it sends is not stored");
         p.e.live().store.conn().execute_batch("DROP TRIGGER injected").unwrap();
         let t = p.clock.now_ms();
         p.until("the mailbox knows", |p| if release { !serves(p) } else { serves(p) && active(p) });
