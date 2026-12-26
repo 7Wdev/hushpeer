@@ -127,6 +127,8 @@ pub struct Held {
     /// M5a, M4 §6.1: an anchor's hold: the clients that have it (their summary listed it). It stays
     /// for the others until its ack or its expiry, and makes room first.
     pub had: BTreeSet<Who>,
+    /// M5a §5.4: a bucket's copy of a bundle that also goes on as any relay's (`Stores::beside`).
+    pub beside: bool,
 }
 
 impl Held {
@@ -226,6 +228,13 @@ pub struct Stores {
     /// M5a: own bundles that went to a stranger and that a full store dropped: their commitment,
     /// when they were given and when their header ends. A restart does not bring them back.
     pub dropped: BTreeMap<[u8; 16], ([u8; 8], u64, u32)>,
+    /// M5a §5.4: what the buckets have of bundles that aren't their owners' as far as this mailbox can
+    /// tell. Such a bundle goes on as any relay's, by an entry of its own in `held` that is there, and
+    /// ends, as at a device that serves nobody. This one shows nowhere (summary, duplicates, ack
+    /// requests, acks): it is in its owners' buckets, within their quotas, for D′ alone. No bundle is
+    /// here and in `held` as a mailbox's.
+    pub beside: BTreeMap<[u8; 16], Held>,
+    beside_by_commit: BTreeMap<[u8; 8], BTreeSet<[u8; 16]>>,
     by_commit: BTreeMap<[u8; 8], BTreeSet<[u8; 16]>>,
     /// The relay store in eviction order, with the own bundles handed on (`Held::handed_on`).
     relay_keys: BTreeSet<(EvictKey, [u8; 16])>,
@@ -285,14 +294,35 @@ impl Stores {
         self.aside.insert(id, h);
     }
 
-    /// What this node has of `id` to send: the held copy, else the one kept aside.
+    /// What this node has of `id` to send: the held copy, else the one kept aside, else what only a
+    /// bucket has (`beside`).
     pub fn kept(&self, id: &[u8; 16]) -> Option<&Held> {
-        self.held.get(id).or_else(|| self.aside.get(id))
+        self.held.get(id).or_else(|| self.aside.get(id)).or_else(|| self.beside.get(id))
     }
 
     /// All of them.
     pub fn kept_all(&self) -> impl Iterator<Item = (&[u8; 16], &Held)> {
-        self.held.iter().chain(self.aside.iter().filter(|(id, _)| !self.held.contains_key(*id)))
+        let aside = self.aside.iter().filter(|(id, _)| !self.held.contains_key(*id));
+        self.held.iter().chain(aside).chain(self.beside.iter().filter(|(id, _)| !self.held.contains_key(*id) && !self.aside.contains_key(*id)))
+    }
+
+    /// The copy of `id` that is in the owners' buckets, whether it is held as a mailbox's or `beside`.
+    pub fn in_buckets(&self, id: &[u8; 16]) -> Option<&Held> {
+        self.beside.get(id).or_else(|| self.held.get(id).filter(|h| matches!(h.store, StoreKind::Mailbox(_))))
+    }
+
+    pub fn in_buckets_mut(&mut self, id: &[u8; 16]) -> Option<&mut Held> {
+        match self.beside.get_mut(id) {
+            Some(h) => Some(h),
+            None => self.held.get_mut(id).filter(|h| matches!(h.store, StoreKind::Mailbox(_))),
+        }
+    }
+
+    /// The ack of what is `beside` came: it goes, and nothing shows that it was here.
+    pub fn drop_beside_with_commit(&mut self, c: &[u8; 8]) {
+        for id in self.beside_by_commit.get(c).cloned().unwrap_or_default() {
+            self.remove_beside(&id);
+        }
     }
 
     pub fn aside_with_commit(&self, c: &[u8; 8]) -> Vec<[u8; 16]> {
@@ -312,13 +342,14 @@ impl Stores {
 
     /// Changes a held bundle (its copies, `handed_on`) and keeps the indexes with it.
     pub fn change(&mut self, id: &[u8; 16], f: impl FnOnce(&mut Held)) {
-        // the buckets besides the one in its `StoreKind`, and what is unchecked
-        let owners: Vec<[u8; 32]> = self.mailbox_owners(id).skip(1).collect();
-        let unchecked: Vec<[u8; 32]> = self.mailbox_owners(id).filter(|o| self.is_unchecked(o, id)).collect();
+        // the buckets it is in, and what is unchecked; not those of a copy that is `beside` it
+        let owners: Vec<[u8; 32]> = if self.beside.contains_key(id) { Vec::new() } else { self.mailbox_owners(id).collect() };
+        let unchecked: Vec<[u8; 32]> = owners.iter().copied().filter(|o| self.is_unchecked(o, id)).collect();
         if let Some(mut h) = self.remove(id) {
             f(&mut h);
             self.index(*id, &h);
-            for o in owners {
+            // besides the one in its `StoreKind`
+            for o in owners.into_iter().skip(1) {
                 self.charge_owner(&o, h.key(), *id);
                 self.mailbox_shared.entry(*id).or_default().insert(o);
             }
@@ -330,7 +361,8 @@ impl Stores {
     }
 
     fn index(&mut self, id: [u8; 16], h: &Held) {
-        self.by_commit.entry(h.commit()).or_default().insert(id);
+        let by_commit = if h.beside { &mut self.beside_by_commit } else { &mut self.by_commit };
+        by_commit.entry(h.commit()).or_default().insert(id);
         if h.copies == 0 && (h.store == StoreKind::Relay || h.handed_on) {
             self.used_bare += ITEM_SIZE;
         }
@@ -387,13 +419,26 @@ impl Stores {
         }
     }
 
-    /// Removes a bundle from the store: from every bucket that holds it.
+    /// Removes a bundle from the store: from every bucket that holds it, but for a copy `beside` it.
     pub fn remove(&mut self, id: &[u8; 16]) -> Option<Held> {
         let h = self.held.remove(id)?;
-        if let Some(s) = self.by_commit.get_mut(&h.commit()) {
+        self.unindex(id, &h);
+        Some(h)
+    }
+
+    /// Removes what the buckets have `beside` the held copy, if there is one.
+    pub fn remove_beside(&mut self, id: &[u8; 16]) -> Option<Held> {
+        let h = self.beside.remove(id)?;
+        self.unindex(id, &h);
+        Some(h)
+    }
+
+    fn unindex(&mut self, id: &[u8; 16], h: &Held) {
+        let by_commit = if h.beside { &mut self.beside_by_commit } else { &mut self.by_commit };
+        if let Some(s) = by_commit.get_mut(&h.commit()) {
             s.remove(id);
             if s.is_empty() {
-                self.by_commit.remove(&h.commit());
+                by_commit.remove(&h.commit());
             }
         }
         if h.copies == 0 && (h.store == StoreKind::Relay || h.handed_on) {
@@ -449,7 +494,6 @@ impl Stores {
                 }
             }
         }
-        Some(h)
     }
 
     /// A full store dropped `h`: remembered if it is an own bundle that a stranger has seen.
@@ -517,6 +561,8 @@ impl Stores {
                     // cap, every bucket does
                     let gone = if over_owner {
                         self.remove_from_mailbox(&lid, &o)
+                    } else if self.remove_beside(&lid).is_some() {
+                        !self.held.contains_key(&lid)
                     } else {
                         let h = self.remove(&lid);
                         let was = h.is_some();
@@ -549,7 +595,7 @@ impl Stores {
             self.dropped.remove(&id);
         }
         self.index(id, &h);
-        self.held.insert(id, h);
+        if h.beside { self.beside.insert(id, h) } else { self.held.insert(id, h) };
         Admit::Stored
     }
 
@@ -571,7 +617,7 @@ impl Stores {
                 why.get_or_insert("unchecked quota");
                 continue;
             }
-            if self.held.contains_key(&id) {
+            if self.in_buckets(&id).is_some() {
                 if !self.join_mailbox(&id, o, q, evicted) {
                     continue;
                 }
@@ -585,12 +631,12 @@ impl Stores {
             }
             evicted.extend(self.drop_its_like(o, &h));
         }
-        if self.held.contains_key(&id) { Admit::Stored } else { Admit::Refused(why.unwrap_or("mailbox quota")) }
+        if self.in_buckets(&id).is_some() { Admit::Stored } else { Admit::Refused(why.unwrap_or("mailbox quota")) }
     }
 
     /// Whether bundle `id` is in the part of `o`'s bucket for what can't be checked.
     pub fn is_unchecked(&self, o: &[u8; 32], id: &[u8; 16]) -> bool {
-        self.held.get(id).is_some_and(|h| self.mailbox_unchecked.get(o).is_some_and(|k| k.contains(&(h.key(), *id))))
+        self.in_buckets(id).is_some_and(|h| self.mailbox_unchecked.get(o).is_some_and(|k| k.contains(&(h.key(), *id))))
     }
 
     /// The bundles in that part.
@@ -600,14 +646,14 @@ impl Stores {
 
     /// Counts `id`, which is in the bucket of `o`, towards that part.
     pub fn set_unchecked(&mut self, id: &[u8; 16], o: &[u8; 32]) {
-        if let Some(key) = self.held.get(id).map(Held::key).filter(|_| self.in_mailbox(id, o)) {
+        if let Some(key) = self.in_buckets(id).map(Held::key).filter(|_| self.in_mailbox(id, o)) {
             self.mailbox_unchecked.entry(*o).or_default().insert((key, *id));
         }
     }
 
     /// Its cover fits a tag that the mailbox knows by now.
     pub fn set_checked(&mut self, id: &[u8; 16], o: &[u8; 32]) {
-        if let Some(key) = self.held.get(id).map(Held::key)
+        if let Some(key) = self.in_buckets(id).map(Held::key)
             && let Some(k) = self.mailbox_unchecked.get_mut(o)
         {
             k.remove(&(key, *id));
@@ -637,7 +683,7 @@ impl Stores {
     /// The bundles in `o`'s bucket with the tags and the payload of `h`.
     fn its_like(&self, o: &[u8; 32], h: &Held) -> Vec<([u8; 16], &Held)> {
         let ids = h.content().and_then(|c| self.by_content.get(&c));
-        ids.into_iter().flatten().filter(|id| self.in_mailbox(id, o)).filter_map(|id| Some((*id, self.held.get(id)?))).collect()
+        ids.into_iter().flatten().filter(|id| self.in_mailbox(id, o)).filter_map(|id| Some((*id, self.in_buckets(id)?))).collect()
     }
 
     /// M5a §5.4: whoever carries a bundle can put its tags and payload under new headers, each with a
@@ -665,10 +711,7 @@ impl Stores {
         if self.in_mailbox(id, o) {
             return true;
         }
-        let Some(h) = self.held.get(id) else { return false };
-        if !matches!(h.store, StoreKind::Mailbox(_)) {
-            return false;
-        }
+        let Some(h) = self.in_buckets(id) else { return false };
         let key = h.key();
         let quota = self.mailbox_quota(o, q);
         while self.used_mailbox.get(o).copied().unwrap_or(0) + ITEM_SIZE > quota {
@@ -686,13 +729,15 @@ impl Stores {
     }
 
     /// M5a §5.4: takes bundle `id` out of the bucket of `o`. It stays held while another owner's
-    /// bucket has it; returns whether it is gone.
+    /// bucket has it, or while it goes on as a relay's (`beside`); returns whether it is gone.
     pub fn remove_from_mailbox(&mut self, id: &[u8; 16], o: &[u8; 32]) -> bool {
         if !self.in_mailbox(id, o) {
             return false;
         }
-        let Some(others) = self.mailbox_shared.get_mut(id) else { return self.remove(id).is_some() };
-        let Some(h) = self.held.get_mut(id) else { return false };
+        let Some(others) = self.mailbox_shared.get_mut(id) else {
+            return if self.remove_beside(id).is_some() { !self.held.contains_key(id) } else { self.remove(id).is_some() };
+        };
+        let Some(h) = self.beside.get_mut(id).or(self.held.get_mut(id)) else { return false };
         if !others.remove(o)
             && let Some(next) = others.pop_first()
         {
@@ -708,7 +753,7 @@ impl Stores {
 
     /// The mailbox owners in whose buckets bundle `id` is (empty if it is no mailbox bundle).
     pub fn mailbox_owners(&self, id: &[u8; 16]) -> impl Iterator<Item = [u8; 32]> + '_ {
-        let first = self.held.get(id).and_then(|h| if let StoreKind::Mailbox(o) = h.store { Some(o) } else { None });
+        let first = self.in_buckets(id).and_then(|h| if let StoreKind::Mailbox(o) = h.store { Some(o) } else { None });
         first.into_iter().chain(self.mailbox_shared.get(id).into_iter().flatten().copied())
     }
 
