@@ -844,3 +844,74 @@ async fn a_stranger_gets_no_more_than_its_places() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
+
+/// REVIEW of `gate.rs`: the opening packets of 64 handshakes, from four addresses of 127/8, and never
+/// another packet (whoever writes made-up sender addresses needs not even have them). How long does a
+/// device with its own address wait for a link then?
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handshakes_that_never_go_on_keep_nobody_out() {
+    half_open(0).await;
+}
+
+/// The same from a host that has the addresses, so it can answer a Retry: it gets A's first packet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nor_do_those_of_a_host_that_has_the_addresses() {
+    half_open(1).await;
+}
+
+async fn half_open(answers: usize) {
+    let _g = SERIAL.lock().await;
+    let (a, _rx) = LinkManager::start(cfg(), Box::new(TestRng::seeded(61)), 0).unwrap();
+    let saddr = a.local_addrs()[0];
+    let mut rng = TestRng::seeded(62);
+    let honest = async |rng: &mut TestRng| {
+        let t = tokio::time::Instant::now();
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let ident = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), rng).unwrap();
+            let n = QuicNode::bind(ident, "127.0.0.99:0".parse().unwrap()).unwrap();
+            if matches!(tokio::time::timeout(Duration::from_secs(5), n.connect(saddr)).await, Ok(Ok(_))) || t.elapsed() > Duration::from_secs(30) {
+                return (t.elapsed(), tries);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    let calm = honest(&mut rng).await;
+    let mut keep = Vec::new();
+    for i in 0..64u8 {
+        let out = tokio::net::UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 10 + i / 16), 0)).await.unwrap();
+        let inn = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = inn.local_addr().unwrap();
+        // from the stranger to A; of what A answers, the first `answers` packets go back
+        keep.push(tokio::spawn(async move {
+            let (mut b, mut c, mut left, mut from) = ([0u8; 2048], [0u8; 2048], answers, None);
+            loop {
+                tokio::select! {
+                    Ok((n, f)) = inn.recv_from(&mut b) => {
+                        from = Some(f);
+                        let _ = out.send_to(&b[..n], saddr).await;
+                    }
+                    Ok((n, _)) = out.recv_from(&mut c), if left > 0 => {
+                        left -= 1;
+                        if let Some(f) = from {
+                            let _ = inn.send_to(&c[..n], f).await;
+                        }
+                    }
+                    else => break,
+                }
+            }
+        }));
+        let ident = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+        let n = QuicNode::bind(ident, "127.0.0.1:0".parse().unwrap()).unwrap();
+        keep.push(tokio::spawn(async move {
+            let _ = n.connect(at).await;
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let busy = honest(&mut rng).await;
+    eprintln!("REVIEW gate: an honest link takes {calm:?} (time, tries); with 64 handshakes that never go on ({answers} answers heard) {busy:?}");
+    keep.iter().for_each(|k| k.abort());
+    a.shutdown();
+    assert!(busy.0 < Duration::from_secs(2), "shut out for {:?}", busy.0);
+}
