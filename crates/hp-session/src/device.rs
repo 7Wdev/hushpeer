@@ -728,6 +728,18 @@ impl Device {
         }
     }
 
+    /// The fragments of an object that opened only now: a copy of one takes no place any more.
+    fn see(&mut self, obj_type: u8, obj: &[u8], now_ms: u64) {
+        let Ok(envs) = fragment(obj_type, obj) else { return };
+        for e in envs {
+            let h = envelope_hash(&e);
+            if let std::collections::btree_map::Entry::Vacant(v) = self.seen_env.entry(h) {
+                v.insert(now_ms);
+                self.rows.push(RowChange::Seen { hash: h, at_ms: now_ms });
+            }
+        }
+    }
+
     fn unsee_envelope(&mut self, env: &[u8; ENVELOPE_LEN]) {
         self.unsee_hash(envelope_hash(env));
     }
@@ -1004,7 +1016,9 @@ impl Device {
             let mut tmp = Vec::new();
             let r = self.on_setup(&h.setup, None, false, h.frags, h.tag, now_ms, rng, &mut tmp);
             recv_then_msgs(&mut ev, tmp, Event::Recv { tag: h.tag, result: r });
-            if !matches!(r, "ok" | "dup") {
+            if matches!(r, "ok" | "dup") {
+                self.see(ETYPE_SETUP, &h.setup, now_ms);
+            } else {
                 self.unsee(ETYPE_SETUP, &h.setup);
             }
             opened |= r == "ok";
@@ -1036,7 +1050,7 @@ impl Device {
             return Hold::Held;
         }
         let pair_taken = self.held_setups.iter().any(|x| x.account == h.account && x.device == h.device);
-        let sender_full = h.via.is_some_and(|v| self.held_setups.iter().filter(|x| x.via == Some(v)).count() >= SETUP_HOLD_PER_SENDER as usize);
+        let sender_full = h.via.is_some_and(|v| self.held_setups.iter().filter(|x| x.via == Some(v) && (x.account == v) == (h.account == v)).count() >= SETUP_HOLD_PER_SENDER as usize);
         if pair_taken || sender_full || self.held_setups.len() >= SETUP_HOLD_MAX as usize {
             return Hold::Full;
         }
@@ -1126,6 +1140,7 @@ impl Device {
 
     /// Adds a session this device started or opened (M1b §3.7).
     fn add_session(&mut self, s: Session) {
+        self.made_room = true;
         let sid = s.id;
         let (acc, dev) = (s.peer_account, s.peer_device);
         let heard = s.received_any;
@@ -1767,7 +1782,8 @@ impl Device {
     /// session opens is held (§6.5).
     fn deliver_marked(&mut self, tag: u64, env: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, hold: bool, under: Under) -> Vec<Event> {
         let ev = self.deliver_inner(tag, env, now_ms, rng, hold, under);
-        let consumed = ev.iter().any(|e| matches!(e, Event::Recv { tag: t, result } if *t == tag && matches!(*result, "ok" | "held")));
+        // (a setup that is held has opened, a fragment that is held has not)
+        let consumed = ev.iter().any(|e| matches!(e, Event::Recv { tag: t, result } if *t == tag && (*result == "ok" || *result == "held" && !self.setup_opened)));
         if consumed {
             let h = envelope_hash(env);
             if let std::collections::btree_map::Entry::Vacant(v) = self.seen_env.entry(h) {
@@ -1821,7 +1837,8 @@ impl Device {
     pub fn room_for(&self, env: &[u8], kind: CoverKind) -> bool {
         match Envelope::decode(env) {
             Ok(Envelope::Chunk(c)) => self.pointers.contains_key(&c.content_id),
-            Ok(Envelope::Ratchet(_)) => self.room_to_hold(kind == CoverKind::Invite, Bringer::Unknown),
+            // one whose session has come needs none
+            Ok(Envelope::Ratchet(r)) => self.hints.contains_key(&r.hint) || self.room_to_hold(kind == CoverKind::Invite, Bringer::Unknown),
             Ok(Envelope::Fragment(f)) => self.pending.room_for(&f),
             Err(_) => false,
         }
@@ -2082,10 +2099,12 @@ impl Device {
         recv_then_msgs(ev, tmp, Event::Recv { tag, result: r });
         match r {
             "ok" => self.retry_held(now_ms, rng, ev, tag),
-            // held, or already opened: its fragments stay seen
-            "held" | "dup" => {}
-            // refused, or not held: the same setup sent again must complete (issue #1,
-            // 7808478619 point 2); `deliver` does not add this last fragment either
+            // already opened: its fragments stay seen
+            "dup" => {}
+            // refused, held, or not held: the same setup sent again must complete (issue #1,
+            // 7808478619 point 2); `deliver` does not add this last fragment either. All alike: a
+            // piece that comes again must not show whether the account it names is a contact here,
+            // and a mailbox keeps what is only held
             _ => {
                 for h in done.envelopes {
                     self.unsee_hash(h);
