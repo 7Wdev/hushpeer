@@ -12060,6 +12060,8 @@ mod standin_probe_stop {
 /// start applies them before anything else. Applying a row twice changes nothing.
 #[cfg(all(test, feature = "crash-points"))]
 mod identity_pending_tests {
+    mod mailbox;
+
     use super::own_fixture::{linked, Own, T0};
     use super::{Config, CrashAt, Engine, IdOp, Platform};
     use crate::power::{Clock, SimulatedPower};
@@ -12175,6 +12177,7 @@ mod identity_pending_tests {
         c2: [u8; 16],
         evs: Vec<SEv>,
         payloads: Vec<Vec<u8>>,
+        dev_c: Option<Device>,
     }
 
     fn world(name: &str, seed: u64) -> (World, Box<dyn KeyVault + Send>) {
@@ -12255,7 +12258,7 @@ mod identity_pending_tests {
             payloads.push(payload);
         }
         drop(store_c);
-        (World { dirs, cdir, cid, c1, c2, evs, payloads }, Box::new(vault_e))
+        (World { dirs, cdir, cid, c1, c2, evs, payloads, dev_c: Some(dev_c) }, Box::new(vault_e))
     }
 
     impl World {
@@ -12596,7 +12599,7 @@ mod identity_pending_tests {
             eng.commit_and_release();
         }
         let vault = kill(eng, rt);
-        let w = World { dirs, cdir: jdir, cid: jid, c1: [0; 16], c2: [0; 16], evs: Vec::new(), payloads: Vec::new() };
+        let w = World { dirs, cdir: jdir, cid: jid, c1: [0; 16], c2: [0; 16], evs: Vec::new(), payloads: Vec::new(), dev_c: None };
         let (a, b, vault) = two_starts(&w, vault, now, |s| outbox(s) - before);
         let (eng, rt) = start(&w.dirs[0], vault, now + 3000, 4, None);
         let st = claims_of(store(&eng), &jid).first().and_then(|c| account::contact_state(store(&eng), c).unwrap());
@@ -12680,7 +12683,7 @@ mod identity_pending_tests {
             eng.commit_and_release();
         }
         let vault = kill(eng, rt);
-        let w = World { dirs, cdir: jdir, cid: jid, c1: [0; 16], c2: [0; 16], evs: Vec::new(), payloads: Vec::new() };
+        let w = World { dirs, cdir: jdir, cid: jid, c1: [0; 16], c2: [0; 16], evs: Vec::new(), payloads: Vec::new(), dev_c: None };
         let (a, b, vault) = two_starts(&w, vault, now, |s| outbox(s) - before);
         let (eng, rt) = start(&w.dirs[0], vault, now + 3000, 4, None);
         let st = claims_of(store(&eng), &jid).first().and_then(|c| account::contact_state(store(&eng), c).unwrap());
