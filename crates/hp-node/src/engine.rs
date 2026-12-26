@@ -1177,6 +1177,7 @@ impl Engine {
             Some(b) => params.with_min_postage(b, b.min(hp_wire::consts::POSTAGE_BITS_SYMBOL)),
             None => params,
         };
+        let params = params.with_relay_quota(crate::duty::relay_quota(self.cfg.mobile));
         let mut router = Router::new(params, self.plat.clock.now_ms());
         // M5a §5.4: the mailbox storage's cap is the platform's, in the router and in `relay.db`,
         // before anything is read back
@@ -12387,12 +12388,14 @@ mod duty_tests {
         use hp_wire::consts::RELAY_STORE_DEFAULT;
         // no more than the router can keep in memory (orch, 8028580938)
         let cap = crate::duty::platform_cap(false);
-        assert_eq!((cap, crate::duty::platform_cap(true)), (1 << 30, 256 << 20));
+        assert_eq!((cap, crate::duty::platform_cap(true)), (300 << 20, 100 << 20));
+        assert_eq!((crate::duty::relay_quota(false), crate::duty::relay_quota(true)), (RELAY_STORE_DEFAULT, 64 << 20));
         let (mut m, _) = serving("duty-cap", 141);
         assert!(!m.e.cfg.mobile);
         let live = m.e.live.as_mut().unwrap();
         let caps = |live: &Live| (live.duty.cap(), live.router.quotas().mailbox_total);
         assert_eq!(caps(live), (cap, cap), "from the start");
+        assert_eq!(live.router.quotas().relay, RELAY_STORE_DEFAULT);
         assert!(live.store.relay().cap().unwrap() >= RELAY_STORE_DEFAULT + cap, "and all of it can be written");
         live.duty_tick(|| Some(1 << 20), T0 + 2 * HOUR, &mut TestRng::seeded(1));
         assert_eq!(caps(live), ((1 << 20) / 10, (1 << 20) / 10), "1 MiB free");

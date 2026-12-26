@@ -309,6 +309,12 @@ impl RouteParams {
         self
     }
 
+    /// The relay store's quota alone: a phone's is smaller than `RELAY_STORE_DEFAULT`.
+    pub fn with_relay_quota(mut self, relay: u64) -> Self {
+        self.relay_quota = relay;
+        self
+    }
+
     pub fn with_refusal_signal(mut self, on: bool) -> Self {
         self.m4_refusal_signal = on;
         self
