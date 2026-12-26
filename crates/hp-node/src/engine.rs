@@ -39,6 +39,7 @@ use crate::view::{self, Effect};
 
 #[cfg(test)]
 mod claims;
+mod exchange;
 mod linking;
 mod pairing;
 
@@ -617,6 +618,10 @@ struct Live {
     sightings: Vec<([u8; 32], bool, bool)>,
     /// M3 §6.7: how many `Flow` frames that no session opens each link may still bring.
     flow_limit: crate::flow::FlowLimit,
+    /// M4 §15.15: the exchange that proves a link.
+    exchange: exchange::Exchange,
+    /// Links whose contact keeps asking for more than the token bucket gives.
+    flooded: Vec<u64>,
 }
 
 /// The `outbox.kind` of the newest `AksUpdate` to an own device that is behind the own address key
@@ -1356,6 +1361,8 @@ impl Engine {
             duty,
             sightings: Vec::new(),
             flow_limit: Default::default(),
+            exchange: Default::default(),
+            flooded: Vec::new(),
         });
         self.refresh_contacts();
         self.refresh_extra_tags();
@@ -1752,7 +1759,7 @@ impl Engine {
                     if c.account == live.account.account_id {
                         live.repair.own_node(c.device_id, c.node_key, now);
                     } else {
-                        // M5a §6.1: for the binding of a mailbox's link (`bind_mailbox_links`)
+                        // M4 §15.15: for the offer on a link to that node
                         live.contact_node.insert((c.account, c.device_id), c.node_key);
                     }
                 }
@@ -1883,10 +1890,9 @@ impl Engine {
                 if kind == hp_link::LinkKind::Lan {
                     self.sim_lan.insert(id);
                 }
-                // M4 §15.15: internet links only (contacts see each other's addresses through
-                // presence anyway; a radio neighbour learns nothing new)
+                live.link_bind.insert(id, BindValues::of(&link_secret, dialed));
+                live.exchange.up(id, peer, kind == hp_link::LinkKind::Lan, now);
                 if kind != hp_link::LinkKind::Lan {
-                    live.link_bind.insert(id, BindValues::of(&link_secret, dialed));
                     live.link_node.insert(id, peer);
                 }
                 live.rebuild_unseen(now);
@@ -1912,6 +1918,7 @@ impl Engine {
                 }
                 live.pace.remove(&id);
                 live.flow_limit.link_down(id);
+                live.exchange.down(id);
                 live.link_bind.remove(&id);
                 live.hinted.retain(|(_, l)| *l != id);
                 live.link_node.remove(&id);
@@ -1968,7 +1975,9 @@ impl Engine {
                 // that none opens are limited
                 if let Ok(Frame::Flow(body)) = Frame::decode(FrameSize::M, &plain[..]) {
                     let proven = live.bound.contains_key(&id) || live.repair.is_own_link(id);
+                    // M4 §15.15: on a link that is not, the peer's offer and its answer alone
                     if let Some(env) = body.get(..ENVELOPE_LEN)
+                        && (live.exchange.came(id, now) || proven)
                         && live.flow_limit.open(id, proven, now)
                     {
                         let tag = live.next_tag;
@@ -2167,6 +2176,7 @@ impl Engine {
                 trace(format_args!("link {l}: queues {:?}, sendable {:?}, not sendable {c:?}", live.router.queued(*l), live.router.sendable(*l)));
             }
         }
+        live.exchange_tick(now, &mut *self.plat.rng);
         live.pull_links(&self.lan_links, now, &mut *self.plat.rng);
         // tests only: the work so far at the simulated device's speed, before frames go
         self.sim_catch_up();
@@ -2195,8 +2205,6 @@ impl Engine {
             live.last_repair_ms = now;
             // M5a §4.5: forwards and re-sends whose session exists
             live.forward_step(now, &mut *self.plat.rng);
-            // M5a §6.1: the links to the own mailboxes, for the backup
-            live.bind_mailbox_links(now, &mut *self.plat.rng);
             // backup pieces that a failed commit put back
             live.pump_backups(now, &mut *self.plat.rng);
             if live.repair_step(now, &mut *self.plat.rng, &self.ev) {
@@ -2923,6 +2931,8 @@ impl Engine {
             live.repair.lists_released(false);
             // backup pieces wait again (M5a §6.1): what they were sealed with is not stored
             live.backups.committed(false);
+            // nor does a binding go that was sealed with it (M4 §15.15)
+            live.exchange.committed(false);
             // sent again or not, these devices missed them
             live.id_missed = id_missed;
             // what an own device read is not said twice: the next commit writes it
@@ -2981,6 +2991,7 @@ impl Engine {
         }
         live.tell_fetched(now, &mut *self.plat.rng);
         live.repair.lists_released(true);
+        live.exchange.committed(true);
         live.stats_flow += sync_frames.len() as u64;
         live.frames.extend(sync_frames);
         let low = live.backups.committed(true);
@@ -3416,7 +3427,7 @@ impl Engine {
 /// bundle came on.
 type BindingIn = ([u8; 32], [u8; 16], bool, [u8; 16], Option<u64>);
 
-/// M4 §15.15: what binds an internet link, from its secret, which only its two ends have: for each
+/// M4 §15.15: what binds a link, from its secret, which only its two ends have: for each
 /// end a key, `derive_key(ROUTE_LINK_BINDING, link_secret ‖ kind)`, the kind being that end's role
 /// (0 for the end that dialed, 1 for the end that accepted). A device's binding value is
 /// `keyed_hash(key, account_id ‖ device_id)[..16]` with its own end's key and its own ids, and only
@@ -3447,6 +3458,12 @@ impl BindValues {
         v
     }
 
+    /// Whether `value` is that of the link's other end, if that end is device `from`, whose session
+    /// brought it (`accepted`: its kind is 1), compared in constant time.
+    fn fits(&self, accepted: bool, value: &[u8; 16], from: &DevKey) -> bool {
+        self.dialed == accepted && bool::from(Self::value(&self.other, from).ct_eq(value))
+    }
+
     /// The payload of this end's `LINK_BINDING`, sent by device `me`: its kind and value.
     fn payload(&self, me: &DevKey) -> Vec<u8> {
         [&[u8::from(!self.dialed)][..], &Self::value(&self.own, me)[..]].concat()
@@ -3454,11 +3471,11 @@ impl BindValues {
 }
 
 /// M4 §15.15, §15.34: the link whose other end's binding value `value` is, if that end is device
-/// `from`, whose session brought it (`accepted`: its kind is 1), compared in constant time. Only the
-/// link's two ends can compute that value, so a forged or unknown value matches none; nor does one
-/// of this device's own that was sent back, nor another device's that `from` passes on.
+/// `from` ([`BindValues::fits`]). Only the link's two ends can compute that value, so a forged or
+/// unknown value matches none; nor does one of this device's own that was sent back, nor another
+/// device's that `from` passes on.
 fn binding_link(link_bind: &HashMap<u64, BindValues>, accepted: bool, value: &[u8; 16], from: &DevKey) -> Option<u64> {
-    link_bind.iter().find(|(_, v)| v.dialed == accepted && bool::from(BindValues::value(&v.other, from).ct_eq(value))).map(|(l, _)| *l)
+    link_bind.iter().find(|(_, v)| v.fits(accepted, value, from)).map(|(l, _)| *l)
 }
 
 /// M4 §15.15: the tier-5 hint from the settings table: `account (32) ‖ device (16) ‖ until_ms
@@ -4351,15 +4368,16 @@ impl Live {
         trace(format_args!("{} bundles that nobody has seen are built again", rows.len()));
     }
 
-    /// M4 §15.15: sends `peer` this end's value of link `l` (once per contact and link; internet
-    /// links only), in session `sid` if given (an inviter's, before the requester's manifest is
+    /// M4 §15.15: sends `peer` this end's value of link `l` in a bundle, at a first contact or for a
+    /// replacement (once per contact and link, and not if the exchange has done it), in session `sid`
+    /// if given (an inviter's, before the requester's manifest is
     /// known), else to the contact's devices. Always stamped: the receiver has no bound link to
     /// take it on until it has read one.
     fn send_link_binding(&mut self, peer: &[u8; 32], sid: Option<[u8; 16]>, l: u64, now: u64, rng: &mut dyn CryptoRng) {
         let me = (self.account.account_id, self.account.device.device_id);
         let Some(payload) = self.link_bind.get(&l).map(|v| v.payload(&me)) else { return };
         // own devices prove a link by their pair key (M5a §4.6)
-        if self.hinted.contains(&(*peer, l)) || *peer == self.account.account_id {
+        if self.hinted.contains(&(*peer, l)) || *peer == self.account.account_id || self.exchange.done(l, peer) || self.exchange.barred(l) {
             return;
         }
         let parents = self.dev.graphs.get(peer).map(|g| g.parents_for_new()).unwrap_or_default();
@@ -4414,7 +4432,7 @@ impl Live {
             // an unproven contact made it with the ids it has itself: the account it claims (M1a §6.9)
             let named = (self.dev.unproven().get(&peer).copied().unwrap_or(peer), dev);
             let hit = binding_link(&self.link_bind, accepted, &value, &named);
-            if peer == self.account.account_id || !self.may_be_bound(&key) {
+            if peer == self.account.account_id || !self.may_be_bound(&key) || hit.is_some_and(|l| self.exchange.barred(l)) {
                 continue;
             }
             if let Some(l) = hit
@@ -4430,7 +4448,9 @@ impl Live {
                     self.sightings.push((peer, !internet, internet));
                 }
                 // §15.34: the internet node matches the link to this contact device at once
-                self.contact_bound.push((l, peer, dev));
+                if internet {
+                    self.contact_bound.push((l, peer, dev));
+                }
                 self.id_shown.insert(key);
                 trace(format_args!("link bound to a contact ({} the link)", if accepted { "it accepted" } else { "it dialed" }));
             }
@@ -4486,6 +4506,9 @@ impl Live {
     /// Called where a step's changes are complete (twice in `commit_and_release`), not at each
     /// place that drops a device, so none of them can be forgotten.
     fn drop_stale_bindings(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        for l in std::mem::take(&mut self.flooded) {
+            self.unbind(l, now, rng);
+        }
         if !self.hinted.is_empty() {
             let accs: BTreeSet<[u8; 32]> = self.hinted.iter().map(|(a, _)| *a).collect();
             let gone: BTreeSet<[u8; 32]> = accs.into_iter().filter(|a| self.dev.blocked.contains(a) || (!self.dev.known.iter().any(|k| k.account == *a) && !self.in_first_contact(a))).collect();
@@ -4528,7 +4551,7 @@ impl Live {
             return;
         }
         let node = self.node_of.get(key).copied();
-        let cands: Vec<u64> = self.link_node.iter().filter(|(_, k)| Some(**k) == node).map(|(l, _)| *l).collect();
+        let cands: Vec<u64> = self.link_node.iter().filter(|(l, k)| Some(**k) == node && !self.exchange.barred(**l)).map(|(l, _)| *l).collect();
         if cands.is_empty() || !self.wants_rebind(key) {
             self.lost_bound.retain(|_, (k, _)| k != key);
             return;
@@ -4591,8 +4614,9 @@ impl Live {
     fn router_bound(&mut self, now: u64, rng: &mut dyn CryptoRng) {
         let own = self.account.account_id;
         let mut outs = self.router.step(RIn::SetLinkDevices(self.bound.iter().map(|(l, (a, d))| (*l, *a, *d)).collect()), now, rng);
-        // M5a §4.6: a link proven to be to an own device keeps the token bucket
-        outs.extend(self.router.step(RIn::SetBucketed(self.bound.iter().filter(|(_, k)| k.0 == own).map(|(l, _)| *l).collect()), now, rng));
+        // M5a §4.6: a link proven to be to an own device keeps the token bucket, and so does a
+        // contact's on a LAN (M4 §15.15)
+        outs.extend(self.router.step(RIn::SetBucketed(self.bound.iter().filter(|(l, k)| k.0 == own || !self.link_node.contains_key(l)).map(|(l, _)| *l).collect()), now, rng));
         outs.extend(self.router.step(RIn::SetBoundLinks(self.bound.keys().copied().collect()), now, rng));
         self.handle_router(outs, now, rng);
     }
@@ -4784,21 +4808,20 @@ impl Live {
         self.out.extend(rows);
     }
 
+    /// To each device of the contact on the link that is bound to it (M3 §6.7), and nowhere else: a
+    /// frame that opens in a session tells whoever is at the other end that there is one. With no such
+    /// link it is dropped, never a bundle (HLD §6.5).
+    ///
     /// The frames go after the commit that stores the sessions' steps: one that went before it was
     /// lost to a stop or a failed commit, and the next message had its key again.
     fn send_typing(&mut self, peer: &[u8; 32], on: bool, now: u64, rng: &mut dyn CryptoRng) {
-        let Some(k) = self.contacts.get(peer).and_then(|c| c.tag_key.as_ref()) else { return };
-        let devs: Vec<[u8; 16]> = self.dev.known.iter().filter(|x| &x.account == peer).map(|x| x.device_id).collect();
-        let tags: Vec<[u8; 8]> = devs.iter().map(|d| outbound::device_tag(k, d, now)).collect();
-        let targets = self.router.links_for_tags(&tags);
-        if targets.is_empty() {
-            return; // no live flow: dropped, never a bundle (HLD §6.5)
-        }
+        // each device's newest link (two to one device are crossing dials, the older is retired)
+        let links: BTreeMap<[u8; 16], u64> = self.bound.iter().filter(|(_, k)| &k.0 == peer).map(|(l, k)| (k.1, *l)).collect();
         let c = ContentObject { ctype: ctype::TYPING, sent_ms: now, parents: Vec::new(), payload: vec![u8::from(on)] };
-        let Ok(evs) = self.dev.send_ephemeral(peer, &c, now, rng) else { return };
-        self.dirty = true;
-        for pt in flow_frames(evs).0 {
-            self.sync_frames.extend(targets.iter().map(|l| (*l, pt.clone())));
+        for (dev, link) in links {
+            let Ok(evs) = self.dev.send_ephemeral_to(peer, &dev, &c, now, rng) else { continue };
+            self.dirty = true;
+            self.sync_frames.extend(flow_frames(evs).0.into_iter().map(|pt| (link, pt)));
         }
     }
 
@@ -4915,6 +4938,7 @@ impl Live {
                     self.recv_link.insert(bundle_id, l);
                 }
                 ROut::Event(RouteEvent::Refused { reason, .. }) => trace(format_args!("router refused a bundle: {reason}")),
+                ROut::Event(RouteEvent::Flooded { link }) => self.flooded.push(link),
                 ROut::Event(_) => {}
             }
         }
@@ -4941,6 +4965,17 @@ impl Live {
                 && *account == own
             {
                 self.pair_from.insert(*device);
+            }
+            // M4 §15.15: the offers to a device that something came from wait as after the first
+            match &e {
+                SEv::PeerAck { account, device } | SEv::Control { account, device, .. } | SEv::Ephemeral { account, device, .. } => self.exchange.heard(&(*account, *device)),
+                SEv::Again { device, conv, .. } => self.exchange.heard(&(*conv, *device)),
+                SEv::Msg { conv, id, from_peer: true, .. } => {
+                    if let Some(n) = self.dev.graphs.get(conv).and_then(|g| g.nodes.get(id)).filter(|n| n.sender_account == *conv) {
+                        self.exchange.heard(&(*conv, n.sender_device));
+                    }
+                }
+                _ => {}
             }
             match e {
                 SEv::Msg { conv, id, content, direct, from_peer } => {
@@ -5055,6 +5090,13 @@ impl Live {
                     }
                     if account != own {
                         self.sighting(account);
+                    }
+                    if ct == ctype::LINK_BINDING {
+                        let obj = ContentObject { ctype: ct, sent_ms, parents: Vec::new(), payload: payload.0.to_vec() };
+                        if let (Some(l), Ok(hp_wire::session::Content::LinkBinding { answer, value })) = (self.flow_link, hp_wire::session::Content::parse(&obj)) {
+                            self.exchange_value(l, (account, device), answer, value);
+                        }
+                        continue;
                     }
                     // M1b §6.7: a served owner's device has these, and gives no ack for them
                     if ct == ctype::MAILBOX_FETCHED {
@@ -5939,7 +5981,10 @@ impl Live {
 
     /// Only from `Engine::store_and_flush`.
     fn flush_frames(&mut self, links: Option<&ManagerHandle>, now: u64) {
+        let exchange = std::mem::take(&mut self.exchange.out);
         let Some(l) = links else {
+            #[cfg(test)]
+            self.tap.extend(exchange);
             #[cfg(test)]
             self.tap.append(&mut self.frames);
             self.frames.clear();
@@ -5950,6 +5995,13 @@ impl Live {
         let rate = f64::from(hp_wire::consts::TOKEN_RATE_M);
         let mut n = 0;
         let own = self.account.account_id;
+        // M4 §15.15: at their time, and ahead of what may go only because of them
+        for (link, pt) in exchange {
+            if let Ok(x) = <[u8; FRAME_M_PLAIN]>::try_from(pt) {
+                l.send(link, Box::new(x));
+                n += 1;
+            }
+        }
         for (link, pt) in std::mem::take(&mut self.frames) {
             let p = self.pace.entry(link).or_insert(Pace { tokens: burst, at_ms: now, queue: Default::default() });
             p.queue.push_back(pt);
@@ -5958,8 +6010,8 @@ impl Live {
             p.tokens = (p.tokens + now.saturating_sub(p.at_ms) as f64 * rate / 1000.0).min(burst);
             p.at_ms = now;
             // M4 §15.15: a bound link's receiver takes no tokens from it, but an own device's
-            // does (M5a §4.6)
-            let free = self.bound.get(link).is_some_and(|k| k.0 != own);
+            // does (M5a §4.6), and a contact's on a LAN
+            let free = self.bound.get(link).is_some_and(|k| k.0 != own) && self.link_node.contains_key(link);
             while let Some(front) = p.queue.front() {
                 let bundles = match Frame::decode(FrameSize::M, front) {
                     Ok(Frame::Bundles(_, b)) if !free => 1.0 + f64::from(u8::from(b.is_some())),
@@ -6174,31 +6226,6 @@ impl Live {
     /// a retag, a refused one too. (6e's posting takes it from here.)
     fn on_backup_confirmed(&mut self, from: &[u8; 32], week: u32, post_ms: u64, count: u8, _now: u64) {
         self.backup_held.insert(*from, hp_wire::sync::MailboxBackupHeld { week, post_ms, count });
-    }
-
-    /// M5a §6.1: a backup goes on a bound link only, and an existing contact's link is bound only
-    /// when one of them offers it (M4 §15.15 does so in a first contact). So this device offers
-    /// each direct internet link to a device of its mailboxes, once, in the session with that
-    /// device (orch, 7797045695 (b), 7969634348 point 1). LAN links have no binding values.
-    fn bind_mailbox_links(&mut self, now: u64, rng: &mut dyn CryptoRng) {
-        let mut offers: Vec<(DevKey, u64)> = Vec::new();
-        for (key, node) in &self.contact_node {
-            if self.bound.values().any(|k| k == key) {
-                continue;
-            }
-            let newest = self.link_node.iter().filter(|(_, n)| *n == node).map(|(l, _)| *l).max();
-            if let Some(l) = newest.filter(|l| !self.hinted.contains(&(key.0, *l))) {
-                offers.push((*key, l));
-            }
-        }
-        for (key, l) in offers {
-            // the one condition to widen for other contacts
-            if self.is_active_mailbox(&key.0)
-                && let Some(sid) = self.dev.active_session(&key.0, &key.1)
-            {
-                self.send_link_binding(&key.0, Some(sid), l, now, rng);
-            }
-        }
     }
 
     /// Sends a mailbox object to every device of `peer` (the session layer's rule for mailbox
@@ -9778,6 +9805,8 @@ mod linkonly_tests {
             let pt = Frame::Flow(env.to_vec()).encode(FrameSize::M).unwrap();
             eng.link(LinkEvent::Frame { id: link, plain: Box::new(pt.try_into().unwrap()) }, now);
         };
+        // link 7 is bound, so every frame on it is tried (on one that isn't, two are: `exchange`)
+        eng.live.as_mut().unwrap().bound.insert(7, (B, [3; 16]));
         let before = eng.live.as_ref().unwrap().dev.save();
         let mut junk = good[0].clone();
         for i in 0..200u32 {
@@ -9787,7 +9816,7 @@ mod linkonly_tests {
         let live = eng.live.as_mut().unwrap();
         assert!(!live.dirty, "nothing to commit");
         assert_eq!(live.dev.save(), before);
-        assert!(!live.flow_limit.open(7, false, now), "past the limit");
+        assert!(!live.flow_limit.open(7, true, now), "past the limit");
         // a good frame on link 7 is not read now, and is not used up: link 8 brings it
         flow(&mut eng, 7, &good[0], now);
         assert!(!eng.live.as_ref().unwrap().dirty);
@@ -9796,7 +9825,7 @@ mod linkonly_tests {
         assert!(live.dirty);
         assert_ne!(live.dev.save(), before);
         // link 7 is read again after a while, and it is still up
-        assert!(live.flow_limit.open(7, false, now + 1_000) && eng.lan_links.contains(&7));
+        assert!(live.flow_limit.open(7, true, now + 1_000) && eng.lan_links.contains(&7));
         drop(eng);
         drop(rt);
         drop((store_n, dev_n));
@@ -18395,6 +18424,8 @@ mod typing_step_tests {
         b.step(RIn::SetSources { own: TagSource { tag_key: key(), device_id: BD }, duties: vec![] }, NOW, &mut w.o.rng);
         b.step(RIn::LinkUp { link: 7, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, NOW, &mut w.o.rng);
         eng.link(LinkEvent::Up { id: 7, peer: [7; 32], link_secret: [7; 32], rtt_ms: 1, metered: false, kind: hp_link::LinkKind::Lan, dialed: true }, NOW);
+        // bound to B: typing goes nowhere else (M3 §6.7)
+        eng.live.as_mut().unwrap().bound.insert(7, (B, BD));
         // the `Flow` frames E sends until neither end has any more frames
         let mut flows = |eng: &mut Engine| {
             let mut n = 0;

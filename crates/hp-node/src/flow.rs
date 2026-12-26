@@ -11,15 +11,16 @@
 //! link as often as it likes. Past either, a link's `Flow` frames are dropped unread until there
 //! is room again. The link itself, and what it carries for the router, stay.
 //!
-//! **Why these numbers.** An honest device sends a frame that this one cannot open only for
-//! typing: one envelope for each device of the chat's other side, on each link that claims one of
-//! their tags (`Live::send_typing`). With `MANIFEST_MAX_DEVICES` (8) that is 7 for one "on" or
-//! "off", and none in a chat with a one-device contact. "On" goes every `TYPING_RESEND` (5 s), so
-//! it is 14 in 5 s, 2.8 a second. 4 a second is above that, and 32 at once are two "on" and "off".
-//! With 2 000 sessions, 8 a second for all unproven links are 5 % of one core.
+//! **Why these numbers.** They were made for typing that went to every link claiming one of a chat's
+//! tags: 7 envelopes for other devices for one "on" or "off" with `MANIFEST_MAX_DEVICES` (8), so 14
+//! in 5 s (`TYPING_RESEND`), 2.8 a second. 4 a second is above that, and 32 at once are two "on" and
+//! "off". With 2 000 sessions, 8 a second for all unproven links are 5 % of one core. Typing now goes
+//! to a bound link alone, and on a link that is not proven only two frames are tried at all, the
+//! exchange's (M4 §15.15), so an honest device stays far below.
 //!
-//! **What an attacker still gets:** while it keeps using up the shared part, typing from a contact
-//! on a LAN (whose links are not proven) is not shown. Nothing else is lost.
+//! **What an attacker still gets:** while it keeps using up the shared part with ever new links, the
+//! exchange on other new links binds nothing, so typing doesn't show there. A link that is proven
+//! already isn't affected.
 //!
 //! Nothing here logs.
 

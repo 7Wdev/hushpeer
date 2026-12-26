@@ -1,0 +1,689 @@
+//! Two contacts' engines (`backup_tests::pair`: A is its E, B its M) and links between them, or to
+//! somebody who only claims to be one of them. Every frame of either engine goes through here.
+
+use super::super::backup_tests::{pair, Node, Pair};
+use super::*;
+use hp_crypto::test_rng::TestRng;
+use hp_link::LinkKind;
+use hp_route::{RouteParams, TagSource};
+use std::sync::atomic::Ordering;
+
+const A: usize = 0;
+const B: usize = 1;
+const TICK: u64 = 250;
+const MIN: u64 = 60_000;
+const HOUR: u64 = 60 * MIN;
+
+/// Who is at the other end of an engine's link.
+enum Far {
+    /// The other engine.
+    Peer,
+    /// Somebody whose filter has the tags of the device given, who says these frames at these times
+    /// after the link came up.
+    Other(Box<Router>, Vec<(u64, Vec<u8>)>),
+    /// The same, who passes each `Flow` frame on to the other engine on that engine's link given.
+    Between(Box<Router>, u64),
+}
+
+/// A `Flow` frame that an engine sent: link, time since the link came up, envelope.
+type Sent = (u64, u64, Vec<u8>);
+
+struct Net {
+    p: Pair,
+    far: BTreeMap<(usize, u64), Far>,
+    up_ms: BTreeMap<u64, u64>,
+    rng: TestRng,
+    /// By sender.
+    sent: [Vec<Sent>; 2],
+}
+
+fn flow(body: &[u8]) -> Vec<u8> {
+    Frame::Flow(body.to_vec()).encode(FrameSize::M).unwrap()
+}
+
+/// What a frame shows: its size and its envelope's type byte.
+fn form(s: &Sent) -> (u64, usize, u8) {
+    (s.1, s.2.len(), s.2[0])
+}
+
+impl Net {
+    fn new(name: &str, seed: u64) -> Net {
+        let mut p = pair(name, seed);
+        for n in [&mut p.e, &mut p.m] {
+            n.e.commit_and_release();
+            n.live().tap.clear();
+        }
+        p.clock.0.fetch_add(10_000, Ordering::Relaxed);
+        Net { p, far: BTreeMap::new(), up_ms: BTreeMap::new(), rng: TestRng::seeded(seed + 9), sent: [Vec::new(), Vec::new()] }
+    }
+    fn now(&self) -> u64 {
+        self.p.clock.now_ms()
+    }
+    fn side(&mut self, i: usize) -> &mut Node {
+        if i == A { &mut self.p.e } else { &mut self.p.m }
+    }
+    fn live(&mut self, i: usize) -> &mut Live {
+        self.side(i).live()
+    }
+    fn key(&mut self, i: usize) -> DevKey {
+        self.side(i).key()
+    }
+    fn bound(&mut self, i: usize) -> Vec<(u64, DevKey)> {
+        self.live(i).bound.iter().map(|(l, k)| (*l, *k)).collect()
+    }
+    /// Whom engine `i`'s value of link `id` went to.
+    fn told(&mut self, i: usize, id: u64) -> Option<DevKey> {
+        self.live(i).exchange.links.get(&id).and_then(|l| l.ours)
+    }
+    fn frames(&self, i: usize, id: u64) -> Vec<(u64, usize, u8)> {
+        self.sent[i].iter().filter(|s| s.0 == id).map(form).collect()
+    }
+
+    /// A router whose filter has the tags of engine `i`'s device, or of nobody.
+    fn claims(&mut self, i: Option<usize>, id: u64) -> Box<Router> {
+        let now = self.now();
+        let (tag_key, device_id) = match i {
+            Some(i) => {
+                let l = self.live(i);
+                let set = account::own_aks(&l.store, &l.account).unwrap();
+                (SecretBytes::from_array(*set.tag_key.expose_secret()), l.account.device.device_id)
+            }
+            None => (SecretBytes::from_array([0x51; 32]), [0x52; 16]),
+        };
+        let mut r = Router::new(RouteParams::production(), now);
+        r.step(RIn::SetSources { own: TagSource { tag_key, device_id }, duties: vec![] }, now, &mut self.rng);
+        r.step(RIn::LinkUp { link: id, frame: FrameSize::M, link_secret: [id as u8; 32], uplink: false, metered: false }, now, &mut self.rng);
+        Box::new(r)
+    }
+
+    /// Link `id` between the engines, or from engine `i` to `far`.
+    fn up(&mut self, id: u64, kind: LinkKind) {
+        let (a, b) = (self.p.e.node, self.p.m.node);
+        self.far.insert((A, id), Far::Peer);
+        self.far.insert((B, id), Far::Peer);
+        self.up_ms.insert(id, self.now());
+        self.p.e.up(id, b, kind);
+        self.p.m.up(id, a, kind);
+        self.carry();
+    }
+    fn up_to(&mut self, i: usize, id: u64, peer: [u8; 32], kind: LinkKind, far: Far) {
+        self.far.insert((i, id), far);
+        self.up_ms.insert(id, self.now());
+        self.side(i).up(id, peer, kind);
+        self.carry();
+    }
+    fn down(&mut self, id: u64) {
+        for i in [A, B] {
+            if self.far.remove(&(i, id)).is_some() {
+                self.side(i).down(id);
+                self.side(i).e.commit_and_release();
+            }
+        }
+        self.carry();
+    }
+
+    /// The internet node of engine `i` has found the other one's device at `node`.
+    fn found(&mut self, i: usize, node: [u8; 32]) {
+        let (account, device_id) = self.key(1 - i);
+        let c = hp_net::node::ContactEndpoint { account, device_id, node_key: node, addr: "192.0.2.9:4000".parse().unwrap() };
+        self.side(i).e.input(EngineInput::Net(hp_net::node::NetEvent::ContactEndpoint(c)));
+    }
+
+    fn give(&mut self, i: usize, id: u64, pt: Vec<u8>) {
+        let now = self.now();
+        let n = self.side(i);
+        n.e.link(LinkEvent::Frame { id, plain: Box::new(pt.try_into().unwrap()) }, now);
+        n.e.commit_and_release();
+    }
+
+    /// Whatever waits goes to its other end, until nothing does.
+    fn carry(&mut self) {
+        let now = self.now();
+        loop {
+            let mut to: Vec<(usize, u64, Vec<u8>)> = Vec::new();
+            let mut any = false;
+            for i in [A, B] {
+                self.side(i).e.commit_and_release();
+                for (id, pt) in std::mem::take(&mut self.live(i).tap) {
+                    let Some(far) = self.far.get_mut(&(i, id)) else { continue };
+                    any = true;
+                    let frame = Frame::decode(FrameSize::M, &pt).unwrap();
+                    if let Frame::Flow(b) = &frame {
+                        self.sent[i].push((id, now - self.up_ms[&id], b[..ENVELOPE_LEN].to_vec()));
+                    }
+                    match (far, frame) {
+                        (Far::Peer, _) => to.push((1 - i, id, pt)),
+                        (Far::Between(_, on), Frame::Flow(_)) => to.push((1 - i, *on, pt)),
+                        (_, Frame::Flow(_)) => {}
+                        (_, Frame::Control(c)) if c.first() != Some(&hp_wire::route::CHANNEL_ROUTE) => {}
+                        (Far::Other(r, _) | Far::Between(r, _), _) => {
+                            r.step(RIn::Frame { link: id, plaintext: pt }, now, &mut self.rng);
+                        }
+                    }
+                }
+            }
+            for ((i, id), far) in &mut self.far {
+                if let Far::Other(r, _) | Far::Between(r, _) = far {
+                    for o in r.step(RIn::Pull { link: *id, max_frames: 1000 }, now, &mut self.rng) {
+                        if let ROut::Frame { plaintext, .. } = o {
+                            to.push((*i, *id, plaintext));
+                        }
+                    }
+                }
+            }
+            if to.is_empty() && !any {
+                return;
+            }
+            for (i, id, pt) in to {
+                self.give(i, id, pt);
+            }
+        }
+    }
+
+    /// `ms` pass, with a tick at both ends every `TICK`.
+    fn run(&mut self, ms: u64) {
+        for _ in 0..ms / TICK {
+            self.p.clock.0.fetch_add(TICK, Ordering::Relaxed);
+            let now = self.now();
+            let mut say = Vec::new();
+            for ((i, id), far) in &mut self.far {
+                if let Far::Other(_, says) = far {
+                    let at = now - self.up_ms[id];
+                    let (go, wait): (Vec<_>, Vec<_>) = std::mem::take(says).into_iter().partition(|(t, _)| *t <= at);
+                    *says = wait;
+                    say.extend(go.into_iter().map(|(_, b)| (*i, *id, flow(&b))));
+                }
+            }
+            for i in [A, B] {
+                self.side(i).e.tick(now);
+                self.side(i).e.commit_and_release();
+            }
+            for (i, id, pt) in say {
+                self.give(i, id, pt);
+            }
+            self.carry();
+        }
+    }
+
+    /// No tick for `ms`.
+    fn sleep(&mut self, ms: u64) {
+        self.p.clock.0.fetch_add(ms, Ordering::Relaxed);
+    }
+
+    fn types(&mut self, i: usize, on: bool) {
+        let to = conv_of(&self.key(1 - i).0);
+        self.side(i).e.input(EngineInput::Command(1, Command::SetTyping { conv: ConvId(to), on }));
+        self.carry();
+    }
+
+    /// An envelope of the other engine's to engine `i`, in their session: typing.
+    fn sealed_for(&mut self, i: usize) -> Vec<u8> {
+        let ((acc, dev), now) = (self.key(i), self.now());
+        let c = ContentObject { ctype: ctype::TYPING, sent_ms: now, parents: vec![], payload: vec![1] };
+        let evs = self.live(1 - i).dev.send_ephemeral_to(&acc, &dev, &c, now, &mut TestRng::seeded(now)).unwrap();
+        let pt = flow_frames(evs).0.pop().unwrap();
+        let Frame::Flow(b) = Frame::decode(FrameSize::M, &pt).unwrap() else { panic!() };
+        b[..ENVELOPE_LEN].to_vec()
+    }
+}
+
+fn junk(rng: &mut TestRng) -> Vec<u8> {
+    let Frame::Flow(b) = Frame::decode(FrameSize::M, &crate::cover::made_up_frame(rng)).unwrap() else { panic!() };
+    b[..ENVELOPE_LEN].to_vec()
+}
+
+const NODE_X: [u8; 32] = [0x99; 32];
+
+/// Orch's first test (8028724370): whoever is at the other end, a link gets one offer and one
+/// answer, at the same times and of the same form.
+#[test]
+fn every_link_gets_the_same_frames_at_the_same_times() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Who {
+        Contact,
+        Stranger,
+        Claims,
+        Silent,
+        ClaimsSilent,
+    }
+    let mut seen = Vec::new();
+    for (k, (who, kind)) in [
+        (Who::Contact, LinkKind::Lan),
+        (Who::Stranger, LinkKind::Lan),
+        (Who::Claims, LinkKind::Lan),
+        (Who::Contact, LinkKind::Internet),
+        (Who::Stranger, LinkKind::Internet),
+        // an anchor that serves B: its filter has B's tags
+        (Who::Claims, LinkKind::Internet),
+        (Who::Silent, LinkKind::Lan),
+        (Who::ClaimsSilent, LinkKind::Lan),
+        (Who::ClaimsSilent, LinkKind::Internet),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut n = Net::new(&format!("ex-same-{k}"), 500 + 10 * k as u64);
+        let b = n.key(B);
+        let bn = n.p.m.node;
+        n.found(A, bn);
+        if who == Who::Contact {
+            n.up(7, kind);
+        } else {
+            let r = n.claims(matches!(who, Who::Claims | Who::ClaimsSilent).then_some(B), 7);
+            let says = if matches!(who, Who::Stranger | Who::Claims) { vec![(1_000, junk(&mut n.rng)), (2_000, junk(&mut n.rng))] } else { vec![] };
+            n.up_to(A, 7, NODE_X, kind, Far::Other(r, says));
+        }
+        n.run(20_000);
+        // it is the real one where it should be
+        let real = who == Who::Contact || (kind == LinkKind::Lan && matches!(who, Who::Claims | Who::ClaimsSilent));
+        assert_eq!(n.told(A, 7), real.then_some(b), "{who:?} {kind:?}");
+        assert_eq!(n.bound(A), if who == Who::Contact { vec![(7, b)] } else { vec![] }, "{who:?} {kind:?}");
+        assert_eq!(n.bound(B).len(), usize::from(who == Who::Contact));
+        let answer = if matches!(who, Who::Silent | Who::ClaimsSilent) { 3_000 } else { 2_000 };
+        assert_eq!(n.frames(A, 7), vec![(1_000, ENVELOPE_LEN, 0x11), (answer, ENVELOPE_LEN, 0x11)], "{who:?} {kind:?}");
+        if who == Who::Contact {
+            assert_eq!(n.frames(B, 7), n.frames(A, 7), "both ends alike");
+        }
+        // nothing else about it is the same twice, so no part of it is a mark
+        let bytes: Vec<Vec<u8>> = n.sent[A].iter().map(|s| s.2.clone()).collect();
+        assert_ne!(bytes[0][1..9], bytes[1][1..9]);
+        seen.push(bytes);
+    }
+    assert_eq!(seen.len(), 9);
+}
+
+/// Only one end knows whom it could offer the link to (the other's offers to that device wait, or its
+/// node key isn't known there): the other answers with its own value, and both have it bound.
+#[test]
+fn an_answer_binds_as_well_as_an_offer() {
+    let mut n = Net::new("ex-one", 601);
+    let (a, b, bn) = (n.key(A), n.key(B), n.p.m.node);
+    // a link to B's node that A does not know yet
+    n.up(6, LinkKind::Internet);
+    n.run(5_000);
+    assert_eq!((n.told(A, 6), n.told(B, 6), n.bound(A)), (None, None, vec![]), "neither knows the other's node");
+    n.down(6);
+    n.found(A, bn);
+    n.up(7, LinkKind::Internet);
+    n.run(1_000);
+    assert_eq!((n.told(A, 7), n.told(B, 7)), (Some(b), None));
+    assert!(n.bound(B).is_empty(), "not before its own value has gone");
+    n.run(750);
+    assert!(n.bound(A).is_empty() && n.bound(B).is_empty());
+    n.run(250);
+    assert_eq!((n.bound(A), n.bound(B)), (vec![(7, b)], vec![(7, a)]));
+    assert_eq!(n.frames(A, 7), n.frames(B, 7));
+    assert_eq!(n.frames(A, 7), n.frames(A, 6));
+    // no bundle says the same again
+    for i in [A, B] {
+        assert!(n.live(i).hinted.is_empty());
+    }
+}
+
+/// Orch's second test: X claims B's tags to A and passes A's frames on to the real B, on another
+/// link. B opens them, but they name the link A-X: nothing is bound, and X gets from B what it would
+/// have got for random bytes, at the same time. So also if X claims A's tags to B and passes B's back.
+#[test]
+fn a_frame_passed_on_binds_nothing_and_is_answered_as_ever() {
+    for (k, both) in [false, true].into_iter().enumerate() {
+        let mut n = Net::new(&format!("ex-between-{k}"), 620 + 10 * k as u64);
+        let (a, b) = (n.key(A), n.key(B));
+        let to_a = n.claims(Some(B), 21);
+        let to_b = n.claims(both.then_some(A), 22);
+        n.up_to(A, 21, NODE_X, LinkKind::Lan, Far::Between(to_a, 22));
+        n.up_to(B, 22, NODE_X, LinkKind::Lan, Far::Between(to_b, 21));
+        n.run(20_000);
+        assert_eq!(n.told(A, 21), Some(b), "control: A's offer was real");
+        assert_eq!(n.told(B, 22), both.then_some(a), "B's own offer, never an answer");
+        assert!(n.bound(A).is_empty() && n.bound(B).is_empty());
+        let since = n.up_ms[&22];
+        assert!(n.live(B).dev.sessions.iter().any(|s| s.peer_account == a.0 && s.last_recv_ms >= since), "control: B opened it");
+        // the control: B's link to somebody who has nothing to pass on
+        let r = n.claims(both.then_some(A), 23);
+        let says = vec![(1_000, junk(&mut n.rng)), (2_000, junk(&mut n.rng))];
+        n.up_to(B, 23, NODE_X, LinkKind::Lan, Far::Other(r, says));
+        n.run(20_000);
+        assert_eq!(n.frames(B, 22), n.frames(B, 23));
+        assert_eq!(n.frames(A, 21), n.frames(B, 23));
+    }
+}
+
+/// Orch's third test: typing reaches a bound link and no other, on a LAN and on the internet, and
+/// nothing at all before a link is bound.
+#[test]
+fn typing_goes_to_bound_links_alone() {
+    for (k, kind) in [LinkKind::Lan, LinkKind::Internet].into_iter().enumerate() {
+        let mut n = Net::new(&format!("ex-typing-{k}"), 640 + 10 * k as u64);
+        let bn = n.p.m.node;
+        n.found(A, bn);
+        // two others whose filters have B's tags: a neighbour, and an anchor that serves B
+        for (id, kind) in [(31, LinkKind::Lan), (32, LinkKind::Internet)] {
+            let r = n.claims(Some(B), id);
+            n.up_to(A, id, [id as u8; 32], kind, Far::Other(r, vec![]));
+        }
+        n.up(7, kind);
+        n.types(A, true);
+        n.types(A, false);
+        assert_eq!(n.sent[A], Vec::<Sent>::new(), "no link is proven yet");
+        // the neighbour used up the offer that B's own LAN link would get, so B's side binds it
+        n.run(6_000);
+        assert_eq!(n.bound(A).iter().map(|x| x.0).collect::<Vec<_>>(), vec![7], "{kind:?}");
+        let before = n.sent[A].len();
+        n.types(A, true);
+        let got: Vec<u64> = n.sent[A][before..].iter().map(|s| s.0).collect();
+        assert_eq!(got, vec![7], "{kind:?}");
+        let a = n.key(A);
+        assert!(n.live(B).typing_rx.contains_key(&a.0), "B shows it");
+        n.down(7);
+        let before = n.sent[A].len();
+        n.types(A, false);
+        assert_eq!(n.sent[A].len(), before);
+    }
+}
+
+/// When real offers go to a device that never answers: X claims B's tags and comes back every five
+/// minutes, on a new link with a new identity each time.
+#[test]
+fn an_unanswered_offer_makes_the_next_one_wait_longer_and_hearing_from_the_device_ends_that() {
+    let mut n = Net::new("ex-wait", 660);
+    let (b, start) = (n.key(B), n.now());
+    let (mut id, mut real) = (100, Vec::new());
+    let come = |n: &mut Net, id: &mut u64| {
+        *id += 1;
+        let r = n.claims(Some(B), *id % 200 + 20);
+        let l = *id % 200 + 20;
+        n.up_to(A, l, [*id as u8; 32], LinkKind::Lan, Far::Other(r, vec![]));
+        n.run(4_000);
+        assert_eq!(n.frames(A, l).iter().map(|f| f.0).collect::<Vec<_>>(), vec![1_000, 3_000], "the same frames, waiting or not");
+        let told = n.told(A, l);
+        n.down(l);
+        n.sent[A].clear();
+        assert!(told.is_none_or(|k| k == b));
+        told.is_some()
+    };
+    let hours = 14;
+    for k in 0..hours * 12 {
+        if come(&mut n, &mut id) {
+            real.push((n.now() - start) / MIN);
+        }
+        let next = start + (k + 1) * 5 * MIN;
+        let now = n.now();
+        n.sleep(next - now);
+    }
+    assert_eq!(real, vec![0, 10, 30, 70, 150, 310, 630], "10 minutes, then twice as long each time");
+    // a message comes from B, by another way: 10 minutes again
+    let heard = |n: &mut Net| {
+        let (acc, now) = (n.key(A).0, n.now());
+        let l = n.live(B);
+        l.send_quiet(&acc, ctype::MAILBOX_RELEASE, vec![4], now, &mut TestRng::seeded(now));
+        n.p.settle();
+        n.live(A).tap.clear();
+        n.live(B).tap.clear();
+    };
+    let start = n.now();
+    heard(&mut n);
+    let mut real = Vec::new();
+    for k in 0..12 {
+        if come(&mut n, &mut id) {
+            real.push((n.now() - start) / MIN);
+        }
+        let now = n.now();
+        n.sleep(start + (k + 1) * 5 * MIN - now);
+    }
+    assert_eq!(real, vec![0, 10, 30]);
+    // the longest wait is a day
+    let l = n.live(A);
+    let key = (b, true);
+    for _ in 0..20 {
+        let w = l.exchange.waits.get(&key).unwrap();
+        let at = w.at_ms + w.now;
+        assert!(!l.exchange.may_offer(&b, true, &[1; 32], at - 1) && l.exchange.may_offer(&b, true, &[1; 32], at));
+        l.exchange.offered(b, true, [1; 32], at);
+    }
+    assert_eq!(l.exchange.waits[&key].now, 24 * HOUR);
+    // and it is another matter on the internet
+    assert!(l.exchange.may_offer(&b, false, &[1; 32], l.exchange.waits[&key].at_ms));
+}
+
+/// A device that answers gets a real offer on its next link too, however soon that comes; and one that
+/// crossed another gets one on both, since one of the two is closed at once.
+#[test]
+fn an_answered_offer_waits_for_nothing_and_crossing_links_are_both_proven() {
+    let mut n = Net::new("ex-again", 680);
+    let (a, b) = (n.key(A), n.key(B));
+    for id in 7..10 {
+        n.up(id, LinkKind::Lan);
+        n.run(3_000);
+        assert_eq!((n.bound(A), n.bound(B)), (vec![(id, b)], vec![(id, a)]));
+        n.down(id);
+    }
+    // two at once: the second one's offer is made before the first one's answer is here
+    n.up(11, LinkKind::Lan);
+    n.run(250);
+    n.up(12, LinkKind::Lan);
+    n.run(3_000);
+    assert_eq!((n.bound(A), n.bound(B)), (vec![(11, b), (12, b)], vec![(11, a), (12, a)]));
+    n.down(11);
+    n.down(12);
+    // whoever claims the tag gets two that way, not one for each link
+    n.sleep(HOUR);
+    let mut told = 0;
+    for id in 41..46 {
+        let r = n.claims(Some(B), id);
+        n.up_to(A, id, NODE_X, LinkKind::Lan, Far::Other(r, vec![]));
+        n.run(250);
+    }
+    n.run(3_000);
+    for id in 41..46 {
+        told += usize::from(n.told(A, id).is_some());
+    }
+    assert_eq!(told, 2);
+}
+
+/// Orch's addition (8028724370, 1): the commit of what a real offer was sealed from isn't done when
+/// its time comes. The made-up one goes then, and the real one never.
+#[test]
+fn an_offer_whose_commit_failed_is_never_sent() {
+    let mut n = Net::new("ex-commit", 700);
+    let b = n.key(B);
+    n.up(7, LinkKind::Lan);
+    // B's own offer must not bind it: it waits
+    let (a, now) = (n.key(A), n.now());
+    n.live(B).exchange.offered(a, true, NODE_X, now);
+    n.run(250);
+    n.live(A).store.conn().execute_batch("CREATE TEMP TRIGGER i1 BEFORE UPDATE ON main.session BEGIN SELECT RAISE(ABORT, 'injected'); END; CREATE TEMP TRIGGER i2 BEFORE INSERT ON main.session BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+    n.run(250);
+    n.live(A).store.conn().execute_batch("DROP TRIGGER i1; DROP TRIGGER i2").unwrap();
+    assert!(n.live(A).exchange.waits.contains_key(&(b, true)), "control: a real one was sealed");
+    n.run(10_000);
+    assert_eq!(n.told(A, 7), None);
+    assert!(n.bound(A).is_empty() && n.bound(B).is_empty());
+    assert_eq!(n.frames(A, 7), vec![(1_000, ENVELOPE_LEN, 0x11), (2_000, ENVELOPE_LEN, 0x11)]);
+    let heard = n.live(B).dev.sessions.iter().filter(|s| s.peer_account == a.0).map(|s| s.last_recv_ms).max().unwrap();
+    assert!(heard < n.up_ms[&7], "B opened neither");
+    // and one whose commit has neither failed nor gone through at its time
+    n.sleep(HOUR);
+    let r = n.claims(Some(B), 8);
+    n.up_to(A, 8, NODE_X, LinkKind::Lan, Far::Other(r, vec![]));
+    n.run(250);
+    let mut left = Vec::new();
+    for _ in 0..3 {
+        n.sleep(TICK);
+        let now = n.now();
+        n.side(A).e.tick(now);
+        left.push(n.live(A).tap.iter().filter(|(l, pt)| *l == 8 && matches!(Frame::decode(FrameSize::M, pt), Ok(Frame::Flow(_)))).count());
+    }
+    let up = n.up_ms[&8];
+    assert!(n.live(A).exchange.waits.get(&(b, true)).is_some_and(|w| w.at_ms > up), "control: a real one was sealed");
+    assert_eq!((left, n.told(A, 8)), (vec![0, 0, 1], None));
+}
+
+/// The same for an answer; and a stop between the sealing and the commit leaves nothing out.
+#[test]
+fn an_answer_whose_commit_failed_is_never_sent() {
+    let mut n = Net::new("ex-commit-2", 710);
+    let (a, b) = (n.key(A), n.key(B));
+    let now = n.now();
+    n.live(B).exchange.offered(a, true, NODE_X, now);
+    n.up(7, LinkKind::Lan);
+    n.run(1_250);
+    assert_eq!((n.told(A, 7), n.told(B, 7)), (Some(b), None));
+    n.live(B).store.conn().execute_batch("CREATE TEMP TRIGGER i1 BEFORE UPDATE ON main.session BEGIN SELECT RAISE(ABORT, 'injected'); END; CREATE TEMP TRIGGER i2 BEFORE INSERT ON main.session BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+    n.run(250);
+    n.live(B).store.conn().execute_batch("DROP TRIGGER i1; DROP TRIGGER i2").unwrap();
+    n.run(10_000);
+    assert_eq!(n.told(B, 7), None);
+    assert!(n.bound(A).is_empty() && n.bound(B).is_empty());
+    assert_eq!(n.frames(B, 7), vec![(1_000, ENVELOPE_LEN, 0x11), (2_000, ENVELOPE_LEN, 0x11)]);
+}
+
+/// Nothing of the exchange leaves in the step that sealed it, or before a tick has passed.
+#[test]
+fn a_real_offer_is_committed_a_tick_before_it_goes() {
+    let mut n = Net::new("ex-before", 720);
+    n.up(7, LinkKind::Lan);
+    n.run(500);
+    let made = |n: &mut Net| n.live(A).exchange.links[&7].offer.made.as_ref().map(|m| (m.at_ms, m.real.as_ref().map(|r| r.2)));
+    let at = n.now();
+    assert_eq!(made(&mut n), Some((at, Some(true))), "sealed and committed");
+    assert!(n.frames(A, 7).is_empty());
+    n.run(250);
+    assert!(n.frames(A, 7).is_empty());
+    n.run(250);
+    assert_eq!(n.frames(A, 7).len(), 1);
+    // an engine that was held up makes it late, and it still waits for its commit
+    let r = n.claims(Some(B), 8);
+    n.up_to(A, 8, NODE_X, LinkKind::Lan, Far::Other(r, vec![]));
+    n.sleep(1_750);
+    n.run(250);
+    assert!(n.frames(A, 8).is_empty());
+    n.run(1_000);
+    assert_eq!(n.frames(A, 8).iter().map(|f| f.0).collect::<Vec<_>>(), vec![2_250, 3_000]);
+}
+
+/// The first two `Flow` frames on a link that isn't bound are tried, and no other: a third that a
+/// session would open is not read, so a neighbour gets two tries out of a link.
+#[test]
+fn a_third_frame_is_not_tried() {
+    let mut n = Net::new("ex-third", 730);
+    let r = n.claims(None, 51);
+    n.up_to(A, 51, NODE_X, LinkKind::Lan, Far::Other(r, vec![]));
+    let good = n.sealed_for(A);
+    let b = n.key(B);
+    for k in 0..2 {
+        assert!(!n.live(A).typing_rx.contains_key(&b.0), "{k}");
+        let j = junk(&mut n.rng);
+        n.give(A, 51, flow(&j));
+    }
+    let before = n.live(A).dev.save();
+    n.give(A, 51, flow(&good));
+    assert_eq!(n.live(A).dev.save(), before, "not read");
+    // control: it was good, and is a first frame elsewhere
+    let r = n.claims(None, 52);
+    n.up_to(A, 52, NODE_X, LinkKind::Lan, Far::Other(r, vec![]));
+    n.give(A, 52, flow(&good));
+    assert_ne!(n.live(A).dev.save(), before);
+    assert!(n.live(A).typing_rx.contains_key(&b.0));
+}
+
+/// On the internet the filter counts for nothing: an anchor's has the tags of all it serves. Before
+/// B's node key is known, and on every link that isn't to it, the offer is made up, and it costs B
+/// no wait.
+#[test]
+fn on_the_internet_an_offer_goes_to_the_node_key_that_the_device_has_published() {
+    let mut n = Net::new("ex-node", 740);
+    let (b, bn) = (n.key(B), n.p.m.node);
+    let r = n.claims(Some(B), 61);
+    n.up_to(A, 61, NODE_X, LinkKind::Internet, Far::Other(r, vec![]));
+    n.run(4_000);
+    n.found(A, bn);
+    let r = n.claims(Some(B), 62);
+    n.up_to(A, 62, NODE_X, LinkKind::Internet, Far::Other(r, vec![]));
+    n.run(4_000);
+    assert_eq!((n.told(A, 61), n.told(A, 62)), (None, None));
+    assert!(n.live(A).exchange.waits.is_empty());
+    // a neighbour that claims B's tags holds B's own node back in nothing
+    let r = n.claims(Some(B), 63);
+    n.up_to(A, 63, NODE_X, LinkKind::Lan, Far::Other(r, vec![]));
+    n.run(4_000);
+    assert_eq!(n.told(A, 63), Some(b));
+    n.up(7, LinkKind::Internet);
+    n.run(1_000);
+    assert_eq!(n.told(A, 7), Some(b));
+    n.run(2_000);
+    assert_eq!(n.bound(A), vec![(7, b)]);
+    // B is blocked: nothing more goes to it
+    n.down(7);
+    n.live(A).dev.block(b.0);
+    n.up(8, LinkKind::Internet);
+    n.run(4_000);
+    assert_eq!(n.told(A, 8), None);
+}
+
+/// A clock that is set back holds no frame back.
+#[test]
+fn a_clock_set_back_holds_nothing_back() {
+    let mut n = Net::new("ex-clock", 750);
+    let r = n.claims(Some(B), 71);
+    n.up_to(A, 71, NODE_X, LinkKind::Lan, Far::Other(r, vec![]));
+    n.run(500);
+    n.p.clock.0.fetch_sub(2 * HOUR, Ordering::Relaxed);
+    n.up_ms.insert(71, n.up_ms[&71] - 2 * HOUR);
+    n.run(4_000);
+    let at: Vec<u64> = n.frames(A, 71).iter().map(|f| f.0).collect();
+    // the tick that sees the new time counts as none
+    assert_eq!(at, vec![1_250, 3_250]);
+    let now = n.now();
+    let b = n.key(B);
+    let w = &n.live(A).exchange.waits[&(b, true)];
+    assert!(w.at_ms <= now);
+}
+
+/// Orch's condition: a contact that keeps asking for more than the bucket gives loses the binding,
+/// for as long as the link is up, on a LAN and on the internet. The next link is proven as ever.
+#[test]
+fn a_contact_that_floods_a_link_loses_its_binding() {
+    for (k, kind) in [LinkKind::Lan, LinkKind::Internet].into_iter().enumerate() {
+        let mut n = Net::new(&format!("ex-flood-{k}"), 760 + 10 * k as u64);
+        let (a, b, bn) = (n.key(A), n.key(B), n.p.m.node);
+        n.found(A, bn);
+        n.up(7, kind);
+        n.run(3_000);
+        assert_eq!((n.bound(A), n.live(A).router.is_bound(7)), (vec![(7, b)], true));
+        let l = n.live(A);
+        l.handle_router(vec![ROut::Event(RouteEvent::Flooded { link: 7 })], 0, &mut TestRng::seeded(1));
+        n.carry();
+        assert_eq!((n.bound(A), n.live(A).router.is_bound(7)), (vec![], false));
+        // B's value again, in a bundle: it binds nothing now
+        let me = n.live(B).link_bind[&7].payload(&b);
+        let mut v = [0u8; 16];
+        v.copy_from_slice(&me[1..]);
+        n.live(A).bindings_in.push((b.0, b.1, me[0] == 1, v, Some(7)));
+        n.live(A).dirty = true;
+        n.run(1_000);
+        assert!(n.bound(A).is_empty());
+        assert_eq!(n.live(A).hinted.len(), 0, "and is not answered");
+        let sent = n.sent[A].len();
+        n.types(A, true);
+        assert_eq!(n.sent[A].len(), sent);
+        n.down(7);
+        n.up(8, kind);
+        n.run(4_000);
+        assert_eq!((n.bound(A), n.bound(B)), (vec![(8, b)], vec![(8, a)]), "{kind:?}");
+    }
+}
+
+/// A contact's bound LAN link keeps the token bucket, as an own device's does; its internet link has
+/// none.
+#[test]
+fn a_bound_lan_link_keeps_its_token_bucket() {
+    let mut n = Net::new("ex-bucket", 780);
+    let bn = n.p.m.node;
+    n.found(A, bn);
+    n.up(7, LinkKind::Lan);
+    n.up(8, LinkKind::Internet);
+    n.run(4_000);
+    assert_eq!(n.bound(A).len(), 2);
+    let r = &n.live(A).router;
+    assert_eq!((r.has_bucket(7), r.has_bucket(8)), (true, false));
+}
