@@ -154,6 +154,7 @@ fn event(e: &Event) -> Value {
             json!({"ev": "Stats", "outbox": outbox, "built": built, "flow_sent": flow_sent, "commits": commits, "busy_us": busy_us, "own_off_anchor": own_off_anchor, "unreadable_rows": unreadable_rows})
         }
         Event::DeviceRevoked { device, root_exposed_if_unlocked } => json!({"ev": "DeviceRevoked", "device": device.to_string(), "root_exposed_if_unlocked": root_exposed_if_unlocked}),
+        Event::LeaveWaiting { devices, messages, told } => json!({"ev": "LeaveWaiting", "devices": devices.iter().map(|d| d.to_string()).collect::<Vec<_>>(), "messages": messages, "told": told}),
         Event::Left => json!({"ev": "Left"}),
         Event::Stopped => json!({"ev": "Stopped"}),
         other => json!({"ev": format!("{other:?}")}),
@@ -211,6 +212,7 @@ fn command(v: &Value) -> Result<Command, String> {
         // M5a §3.5: the command's own passphrase, from its `auth` field (tests only, until the
         // platform vaults); never printed
         "RevokeDevice" => Command::RevokeDevice { device: DeviceId::parse(s(v, "device")?).ok_or("bad id in device")?, auth: Secret::new(s(v, "auth")?.to_string()) },
+        "EraseNow" => Command::EraseNow { auth: Secret::new(s(v, "auth")?.to_string()) },
         "Stats" => Command::Stats,
         "Shutdown" => Command::Shutdown,
         "Foreground" => Command::Foreground(b(v, "on")?),

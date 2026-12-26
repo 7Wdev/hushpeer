@@ -19,7 +19,7 @@ use hp_identity::syncrepair::{digest_after_pending, list_route, ListRoute, Repai
 use hp_identity::account::ContactNews;
 use hp_identity::mailbox_store::MailboxNews;
 use hp_identity::syncstore::{self, Dev, Effect, OwnDevices};
-use hp_identity::{account, Account};
+use hp_identity::Account;
 use hp_session::{Device, Event as SEv};
 use hp_store::sql::Transaction;
 use hp_store::Store;
@@ -172,7 +172,8 @@ impl AksSends {
             // the device may not have: that goes first
             let mut evs = Vec::new();
             if names > lag.manifest_version {
-                let Ok(Some((_, bytes))) = account::load_manifest(store, &account.account_id) else { continue };
+                // not the one by which this device leaves, if it does: that one goes last (§3.4)
+                let Ok(bytes) = hp_identity::leave::shown_manifest(store, account) else { continue };
                 let Ok(m) = dev.send_identity_to(&account.account_id, d, &ContentObject { ctype: ctype::MANIFEST, sent_ms: now, parents: Vec::new(), payload: bytes }, now, rng) else { continue };
                 evs = m;
             }

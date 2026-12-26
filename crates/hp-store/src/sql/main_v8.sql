@@ -433,3 +433,15 @@ CREATE TABLE own_old_tag (
   epoch INTEGER NOT NULL,
   keys_sealed BLOB NOT NULL,                      -- k_s ‖ k_e
   ver INTEGER NOT NULL DEFAULT 1);
+-- M5a §3.4: the receipts for an own device that left, sealed and covered in the transaction that took
+-- its manifest, one for each of its days (LEAVE_RECEIPT_DAYS). Nothing in them is secret and no key
+-- is kept for them: the bundle is finished but for its postage. Each goes into the outbox on its day,
+-- and its row stays until it expires, so that a stop before the bundle is stored builds the same one.
+CREATE TABLE leave_receipt (
+  tag BLOB PRIMARY KEY CHECK (length(tag) = 8),   -- the leaver's device tag of its day: slot 0
+  leaver BLOB NOT NULL CHECK (length(leaver) = 16),
+  envelope BLOB NOT NULL CHECK (length(envelope) = 400),
+  bundle BLOB NOT NULL CHECK (length(bundle) = 480),
+  due_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL,
+  released INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1)),   -- 1: it is in the outbox, or was
+  ver INTEGER NOT NULL DEFAULT 1);

@@ -5,22 +5,22 @@
 //! 1. [`commit`]: the manifest without this device is stored here, marked as not yet published.
 //!    Nothing is deleted. From here on the device is leaving ([`leaving`]: its own manifest no
 //!    longer lists it), also after a restart.
-//! 2. It waits until what only it holds has left ([`drained`]), then publishes the manifest.
+//! 2. It waits until what only it holds has left ([`waiting`]), then sends the manifest to its own
+//!    devices, and to nobody else.
 //! 3. A remaining own device stores the manifest and, in the same transaction, takes over what a
-//!    revoker does ([`take`]): it publishes the manifest too, rotates the address key set, and
-//!    writes the receipt for the leaving device.
-//! 4. The receipt is recorded here ([`confirm`]). Only then [`Store::erase_vault`] destroys the
+//!    revoker does ([`take`]): it publishes the manifest, rotates the address key set, and stores
+//!    the receipts for the leaving device, which go one by one on their days ([`release`]).
+//! 4. A receipt is recorded here ([`confirm`]). Only then [`Store::erase_vault`] destroys the
 //!    keys, and [`delete_rows`] deletes the sealed rows.
 //!
 //! Nothing here logs.
 
 use hp_crypto::hash;
-use hp_store::sql::{params, OptionalExtension, Transaction};
+use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::Store;
-use hp_wire::consts::{BUNDLE_MAX_LIFETIME, DEVICE_ID_LEN, ENVELOPE_LEN};
+use hp_wire::consts::{BUNDLE_LEN, BUNDLE_MAX_LIFETIME, DEVICE_ID_LEN, ENVELOPE_LEN};
 use hp_wire::session::ctype;
 use hp_wire::Manifest;
-use rand_core::CryptoRng;
 
 use crate::account::{accept_manifest_in, check_revocation, load_manifest, txn, Account, IdentityEvent};
 use crate::error::{IdentityError, Result};
@@ -28,6 +28,10 @@ use crate::manifest::ManifestDecision;
 
 /// `settings` key: a remaining own device holds the manifest by which this device leaves.
 const CONFIRMED: &str = "leave_confirmed";
+/// `settings` key: the own manifest that stood before the leave ([`shown_manifest`]).
+const BEFORE: &str = "leave_manifest_before";
+/// `settings` key: what the others lacked when it went out ([`note_lacked`]).
+const LACKED: &str = "leave_lacked";
 
 fn own_manifest(store: &Store, account: &Account) -> Result<(Manifest, Vec<u8>)> {
     load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))
@@ -68,7 +72,9 @@ pub fn base(store: &Store, account: &Account) -> Result<(Manifest, [u8; 32])> {
 pub fn commit(store: &mut Store, account: &Account, base: &[u8; 32], manifest: &[u8], now_ms: u64) -> Result<()> {
     let version = check_revocation(store, account, &account.device.device_id, base, manifest)?.version;
     let mhash = hash(manifest);
+    let (_, before) = own_manifest(store, account)?;
     txn(store, |tx, _| {
+        tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![BEFORE, before])?;
         tx.execute(
             "UPDATE manifest SET version = ?1, bytes = ?2, hash = ?3, received_ms = ?4 WHERE account_id = ?5",
             params![version as i64, manifest, &mhash[..], now_ms as i64, &account.account_id[..]],
@@ -77,54 +83,109 @@ pub fn commit(store: &mut Store, account: &Account, base: &[u8; 32], manifest: &
             "INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
             [version as i64],
         )?;
-        tx.execute("DELETE FROM settings WHERE key = ?1", [CONFIRMED])?;
+        tx.execute("DELETE FROM settings WHERE key IN (?1, ?2)", [CONFIRMED, LACKED])?;
         Ok(())
     })
 }
 
-/// Step 2: whether what only this device holds has left, so that the manifest may go. Once a peer
-/// takes the manifest it opens nothing more from this device, and the manifest can overtake what
-/// was sent before it.
+/// What of this device's others do not have yet ([`waiting`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Waiting {
+    /// The own devices that stay and for which something waits.
+    pub devices: Vec<[u8; DEVICE_ID_LEN]>,
+    /// The messages written here that no device of their contact has acknowledged.
+    pub messages: u32,
+    /// The manifest may go: nothing waits, or it waited long enough.
+    pub may_go: bool,
+}
+
+/// Step 2: what only this device holds and has not left yet. Once a peer takes the manifest it opens
+/// nothing more from this device, and the manifest can overtake what was sent before it. So it goes
+/// only when
 ///
-/// - For at least one remaining own device, nothing waits: no sync op (`sync_pending`), no forward
-///   (`forward_out`), and no bundle it has not acknowledged. The other own devices get the ops from
-///   that one (§4.4).
-/// - No message written here is still unacknowledged by every device of its contact, or
-///   `BUNDLE_MAX_LIFETIME` has passed since [`commit`].
+/// - for every own device that stays nothing waits: no sync op, no forward or copy, no own set it
+///   has not confirmed, nothing to be sealed anew, no history copy, and no bundle it could
+///   acknowledge and has not. (A chunk is never acknowledged, so it does not count.)
+/// - every message written here is acknowledged by a device of its contact, or its rows expired.
 ///
-/// *Provisional, for orch:* both parts; the spec names no wait.
-pub fn drained(store: &Store, account: &Account, now_ms: u64) -> Result<bool> {
+/// `BUNDLE_MAX_LIFETIME` after [`commit`] it goes anyway, if at least one own device has everything
+/// (orch, issue #1, 8005355588). *Provisional, for orch:* that condition. Without it a `Block` made
+/// here could be lost to all of them, and a device that could not take the ops could not take the
+/// manifest either, so there would be no receipt.
+pub fn waiting(store: &Store, account: &Account, now_ms: u64) -> Result<Waiting> {
     let (m, _) = own_manifest(store, account)?;
     let (own, me) = (&account.account_id, &account.device.device_id);
     let c = store.conn();
-    let mut told = false;
+    let mut out = Waiting::default();
+    let mut complete = false;
     for d in m.devices.iter().filter(|d| &d.device_id != me) {
-        let waits: i64 = c.query_row(
-            "SELECT (SELECT count(*) FROM sync_pending WHERE to_device = ?2) \
-             + (SELECT count(*) FROM forward_out WHERE to_account = ?1 AND to_device = ?2) \
-             + (SELECT count(*) FROM outbox WHERE to_account = ?1 AND to_device = ?2)",
+        let waits: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sync_pending WHERE to_device = ?2) \
+             OR EXISTS (SELECT 1 FROM forward_out WHERE to_account = ?1 AND to_device = ?2) \
+             OR EXISTS (SELECT 1 FROM own_aks_lag WHERE device_id = ?2) \
+             OR EXISTS (SELECT 1 FROM own_again WHERE to_device = ?2) \
+             OR EXISTS (SELECT 1 FROM own_rebuild WHERE device_id = ?2) \
+             OR EXISTS (SELECT 1 FROM history_out WHERE device_id = ?2 AND secret_sealed IS NOT NULL) \
+             OR EXISTS (SELECT 1 FROM outbox WHERE to_account = ?1 AND to_device = ?2 AND ack_secret_sealed IS NOT NULL)",
             params![&own[..], &d.device_id[..]],
             |r| r.get(0),
         )?;
-        told |= waits == 0;
-    }
-    if !told {
-        return Ok(false);
-    }
-    let since: i64 = c.query_row("SELECT received_ms FROM manifest WHERE account_id = ?1", [&own[..]], |r| r.get(0))?;
-    if crate::due::due(since.max(0) as u64, BUNDLE_MAX_LIFETIME.as_millis() as u64, now_ms) {
-        return Ok(true);
+        if waits {
+            out.devices.push(d.device_id);
+        } else {
+            complete = true;
+        }
     }
     let written = [ctype::TEXT, ctype::REPLY, ctype::REACTION, ctype::EDIT, ctype::DELETE, ctype::DISAPPEARING, ctype::TEXT_PREVIEW].map(|t| t.to_string()).join(", ");
-    let unread: i64 = c.query_row(
+    out.messages = c.query_row(
         &format!(
-            "SELECT count(*) FROM message m WHERE m.sender_account_id = ?1 AND m.sender_device_id = ?2 AND m.acked = 0 AND m.delivery < 2 AND m.content_type IN ({written}) \
-             AND EXISTS (SELECT 1 FROM outbox o WHERE o.conv_id = m.conv_id AND o.message_id = m.message_id)"
+            "SELECT count(*) FROM message WHERE (conv_id, message_id) IN \
+             (SELECT conv_id, message_id FROM outbox WHERE message_id IS NOT NULL \
+             UNION SELECT v.conv_id, f.message_id FROM forward_out f JOIN conversation v ON v.peer_account_id = f.conv_account WHERE f.to_account != ?1) \
+             AND sender_account_id = ?1 AND sender_device_id = ?2 AND acked = 0 AND delivery < 2 AND content_type IN ({written})"
         ),
         params![&own[..], &me[..]],
         |r| r.get(0),
     )?;
-    Ok(unread == 0)
+    let since: i64 = c.query_row("SELECT received_ms FROM manifest WHERE account_id = ?1", [&own[..]], |r| r.get(0))?;
+    let long = crate::due::due(since.max(0) as u64, BUNDLE_MAX_LIFETIME.as_millis() as u64, now_ms);
+    out.may_go = complete && (long || (out.devices.is_empty() && out.messages == 0));
+    Ok(out)
+}
+
+/// Keeps what the others lacked when the manifest went to them (`w`), for the app, also after a
+/// restart ([`lacked`]): from then on the rows of the manifest itself wait too.
+pub fn note_lacked(store: &mut Store, w: &Waiting) -> Result<()> {
+    let mut v = w.messages.to_be_bytes().to_vec();
+    v.extend(w.devices.iter().flatten());
+    txn(store, |tx, _| {
+        tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![LACKED, v])?;
+        Ok(())
+    })
+}
+
+/// What [`note_lacked`] kept.
+pub fn lacked(store: &Store) -> Result<Waiting> {
+    let v: Vec<u8> = store.conn().query_row("SELECT value FROM settings WHERE key = ?1", [LACKED], |r| r.get(0)).optional()?.unwrap_or_default();
+    let Some((n, ids)) = v.split_first_chunk::<4>() else { return Ok(Waiting { may_go: true, ..Waiting::default() }) };
+    let (devices, rest) = ids.as_chunks::<DEVICE_ID_LEN>();
+    if !rest.is_empty() {
+        return Err(IdentityError::Corrupt("leave_lacked"));
+    }
+    Ok(Waiting { devices: devices.to_vec(), messages: u32::from_be_bytes(*n), may_go: true })
+}
+
+/// The own manifest this device tells others of besides the leave itself (to an own device that is
+/// behind, to a contact's device that had no session before): while it is leaving, the one from
+/// before. The new one would end the sessions with this device before what waits has gone, and a
+/// contact gets it only from a device that stays (orch, issue #1, 8005355588).
+pub fn shown_manifest(store: &Store, account: &Account) -> Result<Vec<u8>> {
+    let before: Option<Vec<u8>> = store.conn().query_row("SELECT value FROM settings WHERE key = ?1", [BEFORE], |r| r.get(0)).optional()?;
+    let (m, bytes) = own_manifest(store, account)?;
+    match before {
+        Some(b) if !lists(&m, &account.device.device_id) => Ok(b),
+        _ => Ok(bytes),
+    }
 }
 
 /// The payload of the receipt (a `DELIVERED` in the own conversation) for the leaving device's
@@ -153,11 +214,13 @@ pub fn confirmed(store: &Store) -> Result<bool> {
 }
 
 /// The tables a leave empties (§3.4 step 3): the account's and the device's own keys, the address
-/// key sets, the sessions with everything held for them, what still waited to be sent, and the
-/// mailboxes (this account's and the ones it serves). Children before their parents.
-const EMPTIED: [&str; 28] = [
+/// key sets with the tags and covers kept of them, the routes to others, the sessions with everything
+/// held for them, a history copy, what still waited to be sent, and the mailboxes (this account's and
+/// the ones it serves). Children before their parents.
+const EMPTIED: [&str; 43] = [
     "account", "device_self", "own_spk", "address_key_set", "invite_prekey", "invite_used", "request", "flood_state", "invite", "outgoing_request", "joining", "skipped_key", "session", "engine_state", "outbox", "held_envelope",
     "fragment", "held_chunk", "pending_content", "held_setup", "prekey_waiting", "mailbox_own", "mailbox_key_held", "mailbox_duty", "sync_pending", "forward_out", "rotation_unsent", "manifest_publish_pending",
+    "contact_route", "held_content", "history_in", "history_out", "history_out_conv", "identity_due", "join_queue", "leave_receipt", "link_setup_pending", "own_again", "own_aks_lag", "own_old_tag", "own_pair_key", "own_rebuild", "pending_receipt",
 ];
 
 /// Step 5, after [`Store::erase_vault`]: deletes the sealed rows in one transaction, overwritten by
@@ -170,6 +233,7 @@ pub fn delete_rows(store: &mut Store, now_ms: u64) -> Result<()> {
             tx.execute(&format!("DELETE FROM {t}"), [])?;
         }
         tx.execute("UPDATE contact SET reintro_secret_sealed = NULL", [])?;
+        tx.execute("DELETE FROM settings WHERE key IN (?1, ?2)", [BEFORE, LACKED])?;
         Ok(())
     })?;
     store.note_key_deletion();
@@ -186,62 +250,84 @@ pub fn is_leave(bytes: &[u8], sender: &[u8; DEVICE_ID_LEN]) -> bool {
     Manifest::decode(bytes).is_ok_and(|m| !lists(&m, sender) && m.revoked.contains(sender))
 }
 
-/// The receipt for the leaving device, sealed in the session with it: its envelope, its routing ack
-/// secret, and the tag that device listens on now.
+/// One receipt for the leaving device, sealed in the session with it and covered under the tag it
+/// listens on at `due_ms`: a finished bundle but for its postage. No key of it is kept.
+#[derive(Clone)]
 pub struct Receipt {
     pub envelope: [u8; ENVELOPE_LEN],
-    pub ack_secret: [u8; 16],
+    pub bundle: [u8; BUNDLE_LEN],
+    /// The bundle's slot 0.
     pub tag: [u8; 8],
-}
-
-impl Drop for Receipt {
-    fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.ack_secret);
-    }
-}
-
-/// [`Receipt`] as its outbox row holds it.
-struct SealedReceipt {
-    envelope: [u8; ENVELOPE_LEN],
-    ack_sealed: Vec<u8>,
-    tag: [u8; 8],
+    pub due_ms: u64,
+    /// The bundle's expiry.
+    pub expires_ms: u64,
 }
 
 /// Accepts the own manifest by which own device `leaver` leaves, taken from that device's session,
 /// as [`crate::account::accept_manifest`] does. If it is stored, this device does in the same
 /// transaction what a revoker owes (§3.2), since the leaving one cannot:
 ///
-/// - the manifest is marked as unpublished, so it goes to every contact and own device from here;
+/// - the manifest is marked as unpublished, so it goes to every contact and own device from here:
+///   the leaver sent it to its own devices only;
 /// - a rotation of the address key set is due at once, outside the batch window (V4), with new keys
 ///   for every mailbox;
-/// - the open single-use links the leaver made are revoked: only it could answer them (§4.2);
-/// - `receipt` becomes an outbox row, which goes although the leaver's session is deleted here. So
-///   the leaver destroys its keys only when this device holds the manifest for good.
-///
-/// Reusable links stay open: *provisional, for orch.*
-pub fn take(store: &mut Store, account: &Account, bytes: &[u8], leaver: &[u8; DEVICE_ID_LEN], receipt: &Receipt, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
-    if !is_leave(bytes, leaver) || leaver == &account.device.device_id {
+/// - the open links the leaver made, and this device's own, are closed, as for any own manifest that
+///   removes a device;
+/// - `receipts` are stored, each for its day ([`release`]), although the leaver's session is deleted
+///   here. So the leaver destroys its keys only when this device holds the manifest for good.
+pub fn take(store: &mut Store, account: &Account, bytes: &[u8], leaver: &[u8; DEVICE_ID_LEN], receipts: &[Receipt], now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
+    if !is_leave(bytes, leaver) || leaver == &account.device.device_id || receipts.is_empty() {
         return Err(IdentityError::InvalidInput("not a manifest by which this device leaves"));
     }
-    let row_key = &hash(&receipt.envelope)[..16];
-    let ack_sealed = store.sealer().seal(rng, "outbox", "ack_secret_sealed", row_key, &receipt.ack_secret)?;
-    let sealed = SealedReceipt { envelope: receipt.envelope, ack_sealed, tag: receipt.tag };
     let version = Manifest::decode(bytes)?.version;
-    accept_manifest_in(store, bytes, Some(&account.account_id), None, now_ms, |tx| take_over(tx, version, &sealed, now_ms))
+    accept_manifest_in(store, bytes, Some(&account.account_id), None, now_ms, |tx| take_over(tx, version, leaver, receipts, now_ms))
 }
 
 /// The rest of [`take`], in the transaction that stores the manifest (`version`).
-fn take_over(tx: &Transaction<'_>, version: u64, receipt: &SealedReceipt, now_ms: u64) -> Result<()> {
+fn take_over(tx: &Transaction<'_>, version: u64, leaver: &[u8; DEVICE_ID_LEN], receipts: &[Receipt], now_ms: u64) -> Result<()> {
     tx.execute(
         "INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
         [version as i64],
     )?;
     tx.execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
-    // no destination: the leaver is no device of the account any more, so its rows are deleted
-    // (`delete_device_state`), and nothing addresses it but this tag
-    tx.execute(
-        "INSERT INTO outbox (envelope, created_ms, kind, ack_secret_sealed, tag0, expiry_ms) VALUES (?1, ?2, 0, ?3, ?4, 0)",
-        params![&receipt.envelope[..], now_ms as i64, receipt.ack_sealed, &receipt.tag[..]],
-    )?;
+    for r in receipts {
+        tx.execute(
+            "INSERT INTO leave_receipt (tag, leaver, envelope, bundle, due_ms, expires_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![&r.tag[..], &leaver[..], &r.envelope[..], &r.bundle[..], r.due_ms as i64, r.expires_ms as i64],
+        )?;
+    }
     Ok(())
+}
+
+/// The receipts whose day has come go into the outbox, at every tick of a device that stays. Of
+/// several for one leaver (this device was off) only the newest: the leaver listens on its tag the
+/// longest. The outbox row has no destination, since the leaver is no device of the account any
+/// more: nothing addresses it but the tag. Whether any went.
+pub fn release(store: &mut Store, now_ms: u64) -> Result<bool> {
+    let now = now_ms as i64;
+    let due = store.conn().query_row("SELECT 1 FROM leave_receipt WHERE expires_ms <= ?1 OR (released = 0 AND due_ms <= ?1) LIMIT 1", [now], |_| Ok(())).optional()?;
+    if due.is_none() {
+        return Ok(false);
+    }
+    txn(store, |tx, _| {
+        tx.execute("DELETE FROM leave_receipt WHERE expires_ms <= ?1", [now])?;
+        tx.execute(
+            "DELETE FROM leave_receipt WHERE released = 0 AND due_ms <= ?1 \
+             AND EXISTS (SELECT 1 FROM leave_receipt n WHERE n.leaver = leave_receipt.leaver AND n.due_ms <= ?1 AND n.due_ms > leave_receipt.due_ms)",
+            [now],
+        )?;
+        let went = tx.execute(
+            "INSERT INTO outbox (envelope, created_ms, kind, tag0, expiry_ms) SELECT envelope, ?1, 0, tag, expires_ms FROM leave_receipt WHERE released = 0 AND due_ms <= ?1",
+            [now],
+        )?;
+        tx.execute("UPDATE leave_receipt SET released = 1 WHERE due_ms <= ?1", [now])?;
+        Ok(went > 0)
+    })
+}
+
+/// The finished bundle (without postage) of the outbox row with this slot 0 and envelope, if it is a
+/// receipt's ([`release`]). It goes as it is: its cover cannot be made again.
+pub fn made_bundle(c: &Connection, tag0: &[u8; 8], envelope: &[u8; ENVELOPE_LEN]) -> Option<[u8; BUNDLE_LEN]> {
+    let b: Vec<u8> = c.query_row("SELECT bundle FROM leave_receipt WHERE tag = ?1 AND envelope = ?2", params![&tag0[..], &envelope[..]], |r| r.get(0)).ok()?;
+    b.try_into().ok()
 }

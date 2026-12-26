@@ -1006,15 +1006,25 @@ struct Leave {
     /// The command, answered with `DeviceRevoked` by the commit that queues the manifest (none
     /// after a restart).
     cmd: Option<CommandId>,
-    /// What only this device held has left (`leave::drained`), so the manifest goes, or went. From
-    /// here on this device acknowledges nothing any more (`handle_router`).
+    /// What only this device held has left, or waited long enough (`leave::waiting`), so the manifest
+    /// goes, or went. From here on this device acknowledges nothing any more (`handle_router`).
     out: bool,
     /// When the manifest last went to the own devices. 0 after a start: it goes again.
     sent_ms: u64,
     /// A remaining own device's receipt came: the commit of this iteration records it.
     receipt: bool,
+    /// `EraseNow`: the keys go at this step, with no receipt.
+    erase: bool,
     /// The app was told that the vault could not be erased (it is tried again at each tick).
     told: bool,
+    /// What the app was last told that this device waits for, and whether the manifest was out.
+    shown: Option<(leave::Waiting, bool)>,
+}
+
+impl Leave {
+    fn new(cmd: Option<CommandId>, out: bool) -> Self {
+        Self { cmd, out, sent_ms: 0, receipt: false, erase: false, told: false, shown: None }
+    }
 }
 
 /// M5a §3.2: a revocation's error, answering its command.
@@ -1252,7 +1262,7 @@ impl Engine {
         let relay_hint = load_relay_hint(&store);
         let repair = crate::repair::Repair::new(&store, now);
         // M5a §3.4: a leave under way goes on where the stop left it
-        let leave = leave::leaving(&store, &account).map_err(|e| format!("manifest: {e:?}"))?.then(|| Leave { cmd: None, out: !manifest_waits(&store, &account.account_id), sent_ms: 0, receipt: false, told: false });
+        let leave = leave::leaving(&store, &account).map_err(|e| format!("manifest: {e:?}"))?.then(|| Leave::new(None, !manifest_waits(&store, &account.account_id)));
         // M5a §2.5 step 6 (the session rule): after a stop, every contact device this device can
         // set up with and has no session with (an op applied before the stop left no mark); looked
         // at from the first tick on, when the app is usable, a batch at a time (orch, 7969007365)
@@ -2061,6 +2071,10 @@ impl Engine {
         if self.leave_tick(now) {
             return;
         }
+        // and the receipts of this day for an own device that left
+        if let Some(live) = self.live.as_mut() {
+            live.dirty |= leave::release(&mut live.store, now).unwrap_or(false);
+        }
         // M4 §6.4: a batched rotation that became due; a new tag epoch for the previous sets' tags
         let (mut rotated, mut new_epoch, mut flood_changed, mut contacts_dropped) = (false, false, false, false);
         // M5a §3.4: a leaving device makes no set, prekey, mailbox choice, offer or request any more:
@@ -2304,7 +2318,7 @@ impl Engine {
         }
         // M5a §3.4: once its manifest is stored, a leaving device only shows what it has: what it
         // made or changed now would be lost with it
-        if self.live.as_ref().is_some_and(|l| l.leave.is_some()) && !matches!(c, Command::RevokeDevice { .. } | Command::ShowPhrase | Command::ListConversations | Command::LoadMessages { .. } | Command::Stats) {
+        if self.live.as_ref().is_some_and(|l| l.leave.is_some()) && !matches!(c, Command::RevokeDevice { .. } | Command::EraseNow { .. } | Command::ShowPhrase | Command::ListConversations | Command::LoadMessages { .. } | Command::Stats) {
             return err(&self.ev, Some(id), ErrorKind::NotAllowed, "this device is leaving the account");
         }
         if self.link_command(id, &c, now) {
@@ -2495,6 +2509,9 @@ impl Engine {
                 if live.revoking.is_some() || (leaves && live.own_change_unsent()) {
                     return err(&self.ev, Some(id), ErrorKind::Busy, "a revocation or a new key set is under way");
                 }
+                if leaves && self.linking.e.busy() {
+                    return err(&self.ev, Some(id), ErrorKind::Busy, "a new device is being linked");
+                }
                 let mut a = auth.with_secret(hp_platform::FixedAuth::new);
                 let root = match live.account.root_seed(&live.store, &mut *self.plat.vault, &mut a) {
                     Ok(k) => k,
@@ -2508,6 +2525,20 @@ impl Engine {
                 live.revoking = Some(device.0);
                 let job = RevokeJob { id, device: device.0, base, cur, own: live.account.account_id, now_s: now / 1000, rng: Drawn::from(rng) };
                 sign_revocation(&self.rt, self.me.clone(), self.cfg.sim_cpu, root, job);
+                return;
+            }
+            // M5a §3.4: the user doesn't wait any longer. The command's own passphrase, as for the
+            // revocation (§3.5); the keys go at the next step (`leave_tick`)
+            Command::EraseNow { auth } => {
+                let mut a = auth.with_secret(hp_platform::FixedAuth::new);
+                let Some(l) = live.leave.as_mut() else {
+                    return err(&self.ev, Some(id), ErrorKind::NotAllowed, "this device is not leaving its account");
+                };
+                if live.account.root_seed(&live.store, &mut *self.plat.vault, &mut a).is_err() {
+                    return err(&self.ev, Some(id), ErrorKind::NotAllowed, "user authentication failed");
+                }
+                l.erase = true;
+                self.leave_tick(now);
                 return;
             }
             Command::ShowPhrase => match live.account.phrase(&live.store, &mut *self.plat.vault, &mut *self.plat.auth) {
@@ -3186,15 +3217,18 @@ impl Engine {
         };
         live.dirty = true;
         if s.device == live.account.device.device_id {
-            if live.own_change_unsent() {
-                return err(&self.ev, Some(id), ErrorKind::Busy, "a revocation or a new key set is under way");
+            if live.own_change_unsent() || self.linking.e.busy() {
+                return err(&self.ev, Some(id), ErrorKind::Busy, "a revocation, a new key set or a device link is under way");
             }
             return match leave::commit(&mut live.store, &live.account, &s.base, &manifest, now) {
                 Ok(()) => {
-                    live.leave = Some(Leave { cmd: Some(id), out: false, sent_ms: 0, receipt: false, told: false });
+                    live.leave = Some(Leave::new(Some(id), false));
                     if self.crash_here(4) {
                         return;
                     }
+                    // a code still shown admits nobody any more: this device can't add one
+                    let outs = self.linking.e.cancel();
+                    self.dl_outs(outs, now);
                     self.refresh_contacts();
                     let _ = self.me.send(EngineInput::Tick);
                 }
@@ -3215,7 +3249,7 @@ impl Engine {
     }
 
     /// M5a §3.4: the leave's next step (`Live::leave_step`), and once a remaining own device holds
-    /// the manifest, its end. Whether nothing more is to be done in this tick (this device left, or
+    /// the manifest, or the user waits no longer (`EraseNow`), its end. Whether nothing more is to be done in this tick (this device left, or
     /// a crash test stopped it).
     ///
     /// The end, in this order: `vault.bin` is replaced by one that holds no key, and with it
@@ -3224,7 +3258,11 @@ impl Engine {
     /// leaves rows that nobody can read; the next start reports `Left`.
     fn leave_tick(&mut self, now: u64) -> bool {
         let Some(live) = self.live.as_mut() else { return false };
-        if !live.leave_step(now, &mut *self.plat.rng) {
+        let (end, news) = live.leave_step(now, &mut *self.plat.rng);
+        if let Some((w, out)) = news {
+            let _ = self.ev.send(Event::LeaveWaiting { devices: w.devices.into_iter().map(api::DeviceId).collect(), messages: w.messages, told: out });
+        }
+        if !end {
             return false;
         }
         if self.crash_here(4) {
@@ -3377,6 +3415,17 @@ impl Engine {
             };
             let Some(tag0) = tag0 else { continue };
             let dev_id: Option<[u8; 16]> = to_dev.as_deref().and_then(|d| d.try_into().ok());
+            // M5a §3.4: a receipt for a device that left is a finished bundle but for its postage: no
+            // key of its cover is left. It is stamped and carried as any other
+            if !addressed
+                && to_acc.is_none()
+                && let Some(b) = leave::made_bundle(live.store.conn(), &tag0, &env).and_then(|b| Bundle::decode(&b).ok())
+            {
+                live.building.insert(row);
+                live.building_env.insert(row, Box::new(env));
+                jobs.push((row, env, Made::Whole(b), Vec::new(), None, 0, Vec::new(), Vec::new()));
+                continue;
+            }
             let mut key = |tag0: &[u8; 8]| covers.entry((*tag0, kind == KIND_SETUP)).or_insert_with(|| live.cover_for(tag0, kind, to_acc_id.as_ref(), dev_id.as_ref(), now).map(Arc::new)).clone();
             // none for a stored tag: its route is gone. Then by the contact's address, if it has one
             let found = key(&tag0).map(|k| (tag0, k)).or_else(|| if addressed { None } else { live.address(&to_acc_id?, dev_id, now).and_then(|t| Some((t, key(&t)?))) });
@@ -3443,7 +3492,7 @@ impl Engine {
             };
             live.building.insert(row);
             live.building_env.insert(row, Box::new(env));
-            jobs.push((row, env, (tag0, cover), mbox, ack, expiry, direct, keys));
+            jobs.push((row, env, Made::Under(tag0, cover), mbox, ack, expiry, direct, keys));
         }
         for row in no_way {
             let _ = live.store.conn().execute("DELETE FROM outbox WHERE out_id = ?1", [row]);
@@ -3487,7 +3536,16 @@ impl Engine {
             // fragments are one such burst. Each nonce is still `postage_mint`'s, checked with the
             // `blake3` crate; nothing is minted before the outbox row exists; the burst's helper
             // stream ends when the burst is dropped at the end of this task.
-            let mut jobs: Vec<_> = jobs.into_iter().map(|(row, env, tag0, mbox, ack, expiry, direct, keys)| (row, outbound::unstamped_with(&env, tag0.0, &tag0.1, &mbox, ack.as_ref(), expiry, &mut rng), direct, keys)).collect();
+            let mut jobs: Vec<_> = jobs
+                .into_iter()
+                .map(|(row, env, made, mbox, ack, expiry, direct, keys)| {
+                    let b = match made {
+                        Made::Under(tag0, cover) => outbound::unstamped_with(&env, tag0, &cover, &mbox, ack.as_ref(), expiry, &mut rng),
+                        Made::Whole(b) => Some(b),
+                    };
+                    (row, b, direct, keys)
+                })
+                .collect();
             let bound_now = |keys: &[DevKey]| share.lock().map(|m| links_to_all(&m, keys)).unwrap_or_default();
             let mut burst = hp_crypto::PostageBurst::new(POSTAGE_BITS_MSG, threads).ok();
             for k in 0..jobs.len() {
@@ -3537,6 +3595,12 @@ impl Engine {
             }
         });
     }
+}
+
+/// What a row's bundle is made of: its slot 0 and the key of the cover for it, or it is made already.
+enum Made {
+    Under([u8; 8], Arc<CoverKey>),
+    Whole(Bundle),
 }
 
 /// A link binding received in a session (M4 §15.15): the contact, its device (both from the
@@ -4003,7 +4067,9 @@ fn run_publish(store: &mut Store, account: &Account) -> Option<Publish> {
 /// The own manifest that stands, then its devices' prekey records: what goes again to an own device
 /// for whose sake a publish or a new prekey record was dropped (`own_again`).
 fn own_records(store: &Store, account: &Account) -> Option<Vec<(u8, Vec<u8>)>> {
-    let (m, manifest) = account::load_manifest(store, &account.account_id).ok()??;
+    // not the one by which this device leaves, if it does: that one goes last (M5a §3.4)
+    let manifest = leave::shown_manifest(store, account).ok()?;
+    let m = hp_wire::manifest::Manifest::decode(&manifest).ok()?;
     let prekeys = own_prekeys(store, account, &m);
     Some(std::iter::once((ctype::MANIFEST, manifest)).chain(prekeys.into_iter().map(|(_, p)| (ctype::PREKEY, p))).collect())
 }
@@ -5551,7 +5617,9 @@ impl Live {
             let objects: Vec<Vec<u8>> = match what {
                 ctype::ADDRESS_KEY_SET => account::own_aks(&self.store, &self.account).ok().and_then(|s| s.encode().ok()).map(|b| b.to_vec()).into_iter().collect(),
                 _ => {
-                    let Ok(Some((m, bytes))) = account::load_manifest(&self.store, &self.account.account_id) else { continue };
+                    // not the one by which this device leaves, if it does (M5a §3.4)
+                    let Ok(bytes) = leave::shown_manifest(&self.store, &self.account) else { continue };
+                    let Ok(m) = hp_wire::manifest::Manifest::decode(&bytes) else { continue };
                     match what {
                         ctype::MANIFEST => vec![bytes],
                         _ => {
@@ -6213,27 +6281,38 @@ impl Live {
     }
 
     /// M5a §3.4: what a leaving device does at each tick. First it waits until what only it holds
-    /// has left (`leave::drained`); then its manifest goes to every contact and own device as a
-    /// revocation's does (R1: its rows wait apart and are kept by a failed commit). Then it waits
-    /// for a remaining own device's receipt, sending the manifest to the own devices again once a
-    /// day and at each start. `true` once the receipt is recorded: the keys may go.
-    fn leave_step(&mut self, now: u64, rng: &mut dyn CryptoRng) -> bool {
-        let Some(l) = self.leave.as_ref() else { return false };
-        if leave::confirmed(&self.store).unwrap_or(false) {
-            return true;
+    /// has left (`leave::waiting`); then its manifest goes to its own devices, and to nobody else
+    /// (R1: its rows wait apart and are kept by a failed commit). Then it waits for a remaining own
+    /// device's receipt, sending the manifest to the own devices again once a day and at each start.
+    /// Whether the keys may go (the receipt is recorded, or the user waits no longer), and what it
+    /// waits for, when that is news for the app.
+    fn leave_step(&mut self, now: u64, rng: &mut dyn CryptoRng) -> (bool, Option<(leave::Waiting, bool)>) {
+        let Some(l) = self.leave.as_ref() else { return (false, None) };
+        if l.erase || leave::confirmed(&self.store).unwrap_or(false) {
+            return (true, None);
         }
-        let out = l.out;
+        let (out, shown) = (l.out, l.shown.is_some());
         // what a contact's device sent here only, not a day later by an offer (§4.5 rule A)
         let _ = crate::forward::forward_now(&mut self.store, &self.account.account_id, now);
-        if !out && !(self.out.is_empty() && self.fwd_sent.is_empty() && leave::drained(&self.store, &self.account, now).unwrap_or(false)) {
-            return false;
+        // once the manifest went, what the others lacked then stands: they get no more of it
+        let waiting = match (out, shown) {
+            (true, true) => None,
+            (true, false) => leave::lacked(&self.store).ok(),
+            (false, _) => leave::waiting(&self.store, &self.account, now).ok(),
+        };
+        let goes = out || (self.out.is_empty() && self.fwd_sent.is_empty() && waiting.as_ref().is_some_and(|w| w.may_go && leave::note_lacked(&mut self.store, w).is_ok()));
+        let Some(l) = self.leave.as_mut() else { return (false, None) };
+        let news = waiting.map(|w| (w, goes)).filter(|w| l.shown.as_ref() != Some(w));
+        if news.is_some() {
+            l.shown.clone_from(&news);
         }
-        let waits = manifest_waits(&self.store, &self.account.account_id);
-        let Some(l) = self.leave.as_mut() else { return false };
+        if !goes {
+            return (false, news);
+        }
         l.out = true;
         // the commit that should have recorded the receipt failed: the next one does
         self.dirty |= l.receipt;
-        if waits {
+        if manifest_waits(&self.store, &self.account.account_id) {
             l.sent_ms = now;
             if let Some(cmd) = l.cmd.take() {
                 self.revoke_answer = Some((Some(cmd), self.account.device.device_id));
@@ -6248,28 +6327,44 @@ impl Live {
                 self.send_obj(&own, ctype::MANIFEST, bytes, now, rng);
             }
         }
-        false
+        (false, news)
     }
 
-    /// M5a §3.4: own device `leaver`'s manifest revokes itself. Its receipt is sealed in the session
-    /// with it first, since that session goes with the manifest; the store writes it in the
-    /// transaction that stores the manifest and takes over what a revoker owes (`leave::take`). The
-    /// tag is the leaver's under the set that stands here now, before the rotation.
+    /// M5a §3.4: own device `leaver`'s manifest revokes itself. Its receipts are sealed in the session
+    /// with it first, since that session goes with the manifest; the store keeps them in the
+    /// transaction that stores the manifest and takes over what a revoker owes (`leave::take`).
     fn take_leave(&mut self, leaver: &[u8; 16], bytes: &[u8], now: u64, rng: &mut dyn CryptoRng) -> Result<(ManifestDecision, Option<account::IdentityEvent>), hp_identity::IdentityError> {
-        let c = ContentObject { ctype: ctype::DELIVERED, sent_ms: now, parents: Vec::new(), payload: leave::receipt_payload(bytes) };
-        let evs = self.dev.send_own_receipt(leaver, &c, now, rng).unwrap_or_default();
-        let sealed = evs.windows(2).find_map(|w| match w {
-            [SEv::Emit { envelope, to: Some(_) }, SEv::Ack { tag: None, ack, .. }] => Some((*envelope, *ack)),
-            _ => None,
-        });
-        let tag = self.address(&self.account.account_id, Some(*leaver), now);
-        // without a session or a tag nobody could tell the leaver, which would then wait for good:
-        // the manifest is not taken, and comes again
-        let (Some((envelope, ack_secret)), Some(tag)) = (sealed, tag) else {
-            return Err(hp_identity::IdentityError::InvalidInput("no way to answer the leaving device"));
-        };
+        // without a session nobody could tell the leaver, which would then wait for good: the
+        // manifest is not taken, and comes again
+        let receipts = self.leave_receipts(leaver, bytes, now, rng).ok_or(hp_identity::IdentityError::InvalidInput("no way to answer the leaving device"))?;
         self.dirty = true;
-        leave::take(&mut self.store, &self.account, bytes, leaver, &leave::Receipt { envelope, ack_secret, tag }, now, rng)
+        leave::take(&mut self.store, &self.account, bytes, leaver, &receipts, now)
+    }
+
+    /// M5a §3.4 (orch, issue #1, 8005355588): the receipts for `leaver`, one for each day of
+    /// `LEAVE_RECEIPT_DAYS`, each a message of its own under the tag that device listens on then. All
+    /// of them are finished here, with their covers (M1b §6.7): afterwards neither the session nor
+    /// the leaver's tag key is there. The key is the one the leaver holds, also if it is behind the
+    /// own set (`aks_lag`); it makes and takes no set any more. No ack is asked: it gives none.
+    fn leave_receipts(&mut self, leaver: &[u8; 16], bytes: &[u8], now: u64, rng: &mut dyn CryptoRng) -> Option<Vec<leave::Receipt>> {
+        let behind = hp_identity::aks_lag::lagging(&self.store).ok()?.into_iter().find(|l| &l.device == leaver);
+        let key = match behind {
+            Some(l) => SecretBytes::from_array(*l.tag_key.expose_secret()),
+            None => SecretBytes::from_array(*account::own_aks(&self.store, &self.account).ok()?.tag_key.expose_secret()),
+        };
+        let c = ContentObject { ctype: ctype::DELIVERED, sent_ms: now, parents: Vec::new(), payload: leave::receipt_payload(bytes) };
+        let mut receipts = Vec::with_capacity(hp_wire::consts::LEAVE_RECEIPT_DAYS.len());
+        for day in hp_wire::consts::LEAVE_RECEIPT_DAYS {
+            let evs = self.dev.send_own_receipt(leaver, &c, now, rng).ok()?;
+            let envelope = evs.iter().find_map(|e| if let SEv::Emit { envelope, to: Some(_) } = e { Some(*envelope) } else { None })?;
+            let due_ms = now.saturating_add(u64::from(day).saturating_mul(hp_wire::consts::TAG_EPOCH.as_millis() as u64));
+            let tag = outbound::device_tag(&key, leaver, due_ms);
+            let cover = CoverKey::device(&key, leaver, outbound::epoch_of(due_ms));
+            let expires_ms = hp_route::drawn_expiry_ms(due_ms.saturating_add(outbound::LIFETIME_MS), outbound::LIFETIME_MS, rng);
+            let bundle = outbound::unstamped(&envelope, tag, &cover, None, expires_ms, rng)?.encode();
+            receipts.push(leave::Receipt { envelope, bundle, tag, due_ms, expires_ms });
+        }
+        Some(receipts)
     }
 
     /// M5a §5.2, §6.1 (the 6d/6e seam, issue #1, 7797045695): this account's mailboxes changed
@@ -6707,7 +6802,14 @@ impl Live {
         if self.leave.as_ref().is_some_and(|l| !l.out) {
             return;
         }
-        let Some(p) = run_publish(&mut self.store, &self.account) else { return };
+        let Some(mut p) = run_publish(&mut self.store, &self.account) else { return };
+        // and only to the own devices: the contacts get it from one that stays, once that one has
+        // it. A contact that had it first would refuse that device's next manifests, if this one
+        // never came there (orch, issue #1, 8005355588)
+        if self.leave.is_some() {
+            p.to.clear();
+            p.prekeys.clear();
+        }
         if self.queued_manifest == Some(p.version) {
             return;
         }
@@ -13010,6 +13112,7 @@ mod duty_tests {
             | Command::ListConversations
             | Command::LoadMessages { .. }
             | Command::RevokeDevice { .. }
+            | Command::EraseNow { .. }
             | Command::LinkDevice
             | Command::JoinWithCode { .. }
             | Command::ConfirmJoin { .. }

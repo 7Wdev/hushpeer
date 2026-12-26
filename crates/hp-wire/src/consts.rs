@@ -286,6 +286,9 @@ pub const AKS_OLD_LISTEN: u32 = TAG_LISTEN_EPOCHS;
 /// Tag epochs for which the cover of an old tag can still be taken off: the longest life of a bundle,
 /// at a mailbox, and a day (M1b §6.7). Implementation.
 pub const COVER_KEY_HOLD: u32 = 31;
+/// The days after a device's leave for which a device that stays seals it a receipt, each under the
+/// leaver's tag of that day (M5a §3.4; orch, issue #1, 8005355588). Implementation.
+pub const LEAVE_RECEIPT_DAYS: [u32; 7] = [0, 1, 2, 4, 8, 16, 29];
 /// Own mailbox keys kept only to recognise bundles a mailbox still holds (M5a §5.2,
 /// `mailbox_key_held` mode 2: an old set's mailbox keys, and released keys whose listening a block
 /// or revocation ended early): at most this many; the oldest goes first. They are never listened

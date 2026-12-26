@@ -1,21 +1,23 @@
 //! M5a §3.4: a device leaves its account, through two engines: E, which leaves, and N, which stays
 //! and takes over. Contact B is a session layer alone. The envelopes go from outbox to outbox by
-//! hand, so each step and each stop can be placed.
+//! hand, so each step and each stop can be placed; N's receipts go as the finished bundles they
+//! are, with the tag and the cover of their day.
 
 use super::own_fixture::{b_known, linked, B, BD, T0};
-use super::{account, conv_of, manifest_waits, outbound, Config, Engine, EngineInput, Platform};
+use super::{account, anchor_tags, conv_of, manifest_waits, outbound, Config, Engine, EngineInput, Platform, ROut};
 use crate::api::{Command, ConvId, DeviceId, ErrorKind, Event, Secret};
 use crate::power::{Clock, SimulatedPower};
 use hp_crypto::test_rng::TestRng;
 use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
-use hp_identity::Account;
+use hp_identity::{leave, Account};
 use hp_platform::{InMemoryVault, KeyVault, NoAuth};
 use hp_session::{Device, Event as SEv, Known};
 use hp_store::sql::params;
 use hp_store::{Store, StoreError};
 use hp_wire::consts::ENVELOPE_LEN;
+use hp_wire::consts::LEAVE_RECEIPT_DAYS;
 use hp_wire::session::{ctype, ContentObject};
-use hp_wire::{DeviceEntry, Manifest};
+use hp_wire::{Bundle, DeviceEntry, Manifest, Payload};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -126,6 +128,45 @@ impl Eng {
         acks
     }
 
+    /// `b` as the router hands it over at this engine's time, in one iteration. The router does so
+    /// only for a tag it listens on. Whether it did.
+    fn gets(&mut self, b: &Bundle) -> bool {
+        let now = self.at.now_ms();
+        let live = self.eng.live.as_mut().unwrap();
+        if !anchor_tags(&live.router).contains(&b.tags()[0]) {
+            return false;
+        }
+        let Payload::Sealed(p) = b.payload() else { panic!("a sealed bundle") };
+        live.handle_router(vec![ROut::ToSession { payload: p.clone(), tags: *b.tags(), bundle_id: *b.bundle_id(), hops_left: 1 }], now, &mut *self.eng.plat.rng);
+        self.eng.commit_and_release();
+        true
+    }
+
+    /// The `LeaveWaiting` events since the last look at the events, as (devices, messages, told).
+    fn waits(&mut self) -> Vec<(Vec<[u8; 16]>, u32, bool)> {
+        self.events().into_iter().filter_map(|e| if let Event::LeaveWaiting { devices, messages, told } = e { Some((devices.into_iter().map(|d| d.0).collect(), messages, told)) } else { None }).collect()
+    }
+
+    /// The results of the work off the thread, until the outbox has a bundle for every row that
+    /// waits for one under tag `tag0`.
+    fn built(&mut self, tag0: &[u8; 8]) -> Bundle {
+        let end = Instant::now() + Duration::from_secs(300);
+        while Instant::now() < end {
+            let b: Option<Vec<u8>> = self.store().conn().query_row("SELECT bundle FROM outbox WHERE tag0 = ?1", [&tag0[..]], |r| r.get(0)).unwrap();
+            if let Some(b) = b {
+                return Bundle::decode(&b).unwrap();
+            }
+            match self.inputs.try_recv() {
+                Ok(i) => {
+                    self.eng.input(i);
+                    self.eng.commit_and_release();
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        panic!("no bundle");
+    }
+
     /// The outbox rows to `account` acknowledged: they go (SQLite then gives their ids again).
     fn acked(&mut self, account: &[u8; 32]) {
         let c = self.store().conn();
@@ -195,17 +236,35 @@ fn world(name: &str, seed: u64) -> World {
         give_b_manifest(s);
         hp_session::store::commit_rows(s, d, &[], T0, &mut o.rng, |_| Ok(())).unwrap();
     }
-    let super::own_fixture::Own { dirs, vault_e, store_e, store_n, rng, .. } = o;
-    drop(store_e);
+    let super::own_fixture::Own { dirs, vault_e, vault_n, store_e, store_n, rng, .. } = o;
+    drop((store_e, store_n));
     let mut e = engine(&dirs[0], Box::new(vault_e), NOW, 3);
     e.eng.open_existing().unwrap();
-    // N's vault stayed in the fixture: its engine takes the open store
-    let mut n = engine(&dirs[1], Box::new(InMemoryVault::new(&mut TestRng::seeded(1))), NOW, 4);
-    n.eng.load(store_n).unwrap();
-    World { dirs, e, n, b, own, e_id, n_id, rng, tag }
+    let mut n = engine(&dirs[1], Box::new(vault_n), NOW, 4);
+    n.eng.open_existing().unwrap();
+    let mut w = World { dirs, e, n, b, own, e_id, n_id, rng, tag };
+    w.settle();
+    w
 }
 
 impl World {
+    /// What a first start sends: E and N get each other's, and have acknowledged it.
+    fn settle(&mut self) {
+        for _ in 0..3 {
+            self.e.step(NOW);
+            self.n.step(NOW);
+            let (e, n) = (self.e.sent(), self.n.sent());
+            self.e.take(&self.for_own(&n, &self.e_id));
+            self.n.take(&self.for_own(&e, &self.n_id));
+        }
+        for x in [&mut self.e, &mut self.n] {
+            assert_eq!(rows_in(x.store(), "sync_pending"), 0);
+            x.store().conn().execute("DELETE FROM outbox", []).unwrap();
+            x.sent();
+            x.events();
+        }
+    }
+
     /// What of `rows` reaches B, by content type; B's session layer takes it as `hp-node` does.
     fn at_b(&mut self, rows: &[Row]) -> Vec<(u8, Vec<u8>)> {
         let mut got = Vec::new();
@@ -250,15 +309,57 @@ impl World {
         panic!("no signature");
     }
 
-    /// The receipt N wrote, checked: no destination, the tag E listens on.
-    fn receipt(&mut self, rows: &[Row]) -> [u8; ENVELOPE_LEN] {
-        let bare: Vec<&Row> = rows.iter().filter(|r| r.to.is_none()).collect();
-        assert_eq!(bare.len(), 1, "one receipt");
+    /// The receipt that goes out at N at `now`, if one does: a row with no destination, whose bundle
+    /// is made. It goes under the tag E listens on that day, and lives three days at most.
+    fn receipt(&mut self, now: u64) -> Option<Bundle> {
+        self.n.step(now);
+        let bare: Vec<Row> = self.n.sent().into_iter().filter(|r| r.to.is_none()).collect();
+        assert!(bare.len() <= 1, "one receipt at a time");
+        let r = bare.first()?;
+        let tag0 = r.tag0.expect("a tag");
         let e = self.e.store();
         let set = account::own_aks(e, &Account::load(e).unwrap()).unwrap();
         let k = SecretBytes::from_array(*set.tag_key.expose_secret());
-        assert_eq!(bare[0].tag0, Some(outbound::device_tag(&k, &self.e_id, NOW)));
-        bare[0].env
+        assert_eq!(tag0, outbound::device_tag(&k, &self.e_id, now), "the tag of its day");
+        let b = Bundle::decode(&leave::made_bundle(self.n.store().conn(), &tag0, &r.env).expect("a finished bundle")).unwrap();
+        assert_eq!(b.tags()[0], tag0);
+        let left = (u64::from(b.expiry()) * 60_000).saturating_sub(now);
+        assert!(left <= 3 * DAY && left > 2 * DAY);
+        Some(b)
+    }
+
+    /// The manifest went out at E: N takes it, and its first receipt goes.
+    fn n_takes(&mut self, rows: &[Row], now: u64) -> Bundle {
+        self.n.at.0.store(now, Ordering::SeqCst);
+        self.n.take(&self.for_own(rows, &self.n_id));
+        self.n.eng.commit_and_release();
+        self.receipt(now).expect("the receipt of day 0")
+    }
+
+    /// `d` killed and started again at `now`.
+    fn restart(&mut self, at_n: bool, now: u64) {
+        let dir = self.dirs[usize::from(at_n)].clone();
+        let slot = if at_n { &mut self.n } else { &mut self.e };
+        let seen = slot.seen;
+        let vault = std::mem::replace(slot, engine(Path::new("unused"), Box::new(InMemoryVault::new(&mut TestRng::seeded(1))), now, 1)).kill();
+        let mut e = engine(&dir, vault, now, 5);
+        e.eng.open_existing().unwrap();
+        e.seen = seen;
+        *slot = e;
+    }
+
+    /// A third own device, which is off for good: listed in the manifest at E and at N.
+    fn third(&mut self) -> [u8; 16] {
+        let id = [0x33; 16];
+        for x in [&mut self.e, &mut self.n] {
+            let (mut m, _) = account::load_manifest(x.store(), &self.own).unwrap().unwrap();
+            let like = m.devices[0].clone();
+            m.devices.push(DeviceEntry { device_id: id, ..like });
+            m.devices.sort_by_key(|d| d.device_id);
+            let b = m.encode().unwrap();
+            x.store().conn().execute("UPDATE manifest SET bytes = ?1, hash = ?2 WHERE account_id = ?3", params![b, &hp_crypto::hash(&b)[..], &self.own[..]]).unwrap();
+        }
+        id
     }
 
     fn end(self) {
@@ -282,8 +383,9 @@ fn rows_in(s: &Store, table: &str) -> i64 {
     s.conn().query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap()
 }
 
-/// The whole leave: refused commands, the wait for a message and an own bundle, the manifest to
-/// everyone, N's takeover (manifest, then set), no ack by E any more, the receipt, and the end.
+/// The whole leave: refused commands, the wait for a message and an own bundle, the manifest to the
+/// own devices alone, N's takeover (manifest, then set), no ack by E any more, the receipt, and the
+/// end.
 #[test]
 fn a_leave_goes_out_is_taken_over_and_only_then_erases() {
     let mut w = world("lv-all", 120);
@@ -317,24 +419,26 @@ fn a_leave_goes_out_is_taken_over_and_only_then_erases() {
     for t in 1..4 {
         w.e.step(NOW + t * 1000);
     }
-    assert!(w.e.sent().is_empty() && w.e.events().iter().all(|e| !matches!(e, Event::DeviceRevoked { .. })));
+    assert!(w.e.sent().is_empty());
+    assert_eq!(w.e.waits(), [(vec![n_id], 1, false)], "the app hears once what it waits for");
     let to_n = w.for_own(&words, &n_id);
     w.n.take(&to_n);
     w.e.acked(&own);
     w.e.step(NOW + 5000);
     assert!(w.e.sent().is_empty(), "B has not acknowledged the message");
+    assert_eq!(w.e.waits(), [(vec![], 1, false)]);
     assert_eq!(has(&w.at_b(&words), ctype::TEXT), 1);
     w.e.store().conn().execute("UPDATE message SET acked = 1", []).unwrap();
     w.e.step(NOW + 6000);
     let rows = w.e.sent();
     let got = w.at_b(&rows);
-    assert_eq!(got.iter().filter(|(c, p)| *c == ctype::MANIFEST && *p == bytes).count(), 1, "B gets the manifest");
-    assert_eq!(has(&got, ctype::ADDRESS_KEY_SET), 0, "E makes no key set");
+    assert!(got.is_empty() && rows.iter().all(|r| r.to == Some(own)), "nothing goes to B: a contact hears of it from N");
     let to_n = w.for_own(&rows, &n_id);
     assert!(to_n.len() > 1);
     let ev = w.e.events();
     assert_eq!(ev.iter().filter(|e| matches!(e, Event::DeviceRevoked { device, .. } if device.0 == e_id)).count(), 1, "the command's answer");
     assert!(!ev.iter().any(|e| matches!(e, Event::Left)));
+    assert_eq!(ev.iter().filter(|e| matches!(e, Event::LeaveWaiting { devices, messages: 0, told: true } if devices.is_empty())).count(), 1);
 
     // from here E acknowledges nothing: B's message is still B's to send again
     let c = ContentObject { ctype: ctype::TEXT, sent_ms: NOW, parents: vec![], payload: b"late".to_vec() };
@@ -361,12 +465,13 @@ fn a_leave_goes_out_is_taken_over_and_only_then_erases() {
     assert!(n.dev.active_session(&own, &e_id).is_none(), "E's session is gone at N");
     w.n.eng.commit_and_release();
     let rows = w.n.sent();
-    let env = w.receipt(&rows);
-    assert!(rows.iter().all(|r| r.dev != Some(e_id)), "nothing else goes to E");
+    assert!(rows.iter().all(|r| r.dev != Some(e_id)), "nothing goes to E in the session that ends");
     let got = w.at_b(&rows);
     assert_eq!((has(&got, ctype::MANIFEST), has(&got, ctype::ADDRESS_KEY_SET)), (1, 0), "N sends the manifest to B, not yet a set");
+    assert_eq!(rows_in(w.n.store(), "leave_receipt"), 7);
     w.n.step(NOW + 1000);
     let rows = w.n.sent();
+    let tag0 = rows.iter().find(|r| r.to.is_none()).and_then(|r| r.tag0).expect("the first receipt");
     let got = w.at_b(&rows);
     let sets_b: Vec<_> = got.iter().filter(|(c, _)| *c == ctype::ADDRESS_KEY_SET).collect();
     assert_eq!((sets_b.len(), has(&got, ctype::MANIFEST)), (1, 0));
@@ -374,9 +479,16 @@ fn a_leave_goes_out_is_taken_over_and_only_then_erases() {
     assert_eq!(set.manifest_version, m.version);
     assert_ne!(set.tag_key.expose_secret(), old.tag_key.expose_secret(), "E knows none of the new keys");
 
+    // N finishes the receipt with its postage as any bundle: the one made with the manifest
+    let env: Vec<u8> = w.n.store().conn().query_row("SELECT envelope FROM outbox WHERE tag0 = ?1", [&tag0[..]], |r| r.get(0)).unwrap();
+    let made = Bundle::decode(&leave::made_bundle(w.n.store().conn(), &tag0, &env.try_into().unwrap()).unwrap()).unwrap();
+    let b = w.n.built(&tag0);
+    assert_eq!((b.bundle_id(), b.tags(), b.expiry()), (made.bundle_id(), made.tags(), made.expiry()));
+    assert!(hp_crypto::postage_bits(b.bundle_id(), b.postage_nonce()) >= u32::from(hp_wire::consts::POSTAGE_BITS_MSG));
+
     // the receipt: E erases, tells the app and is gone
     assert!(!w.e.events().iter().any(|e| matches!(e, Event::Left)));
-    w.e.take(&[env]);
+    assert!(w.e.gets(&b));
     w.e.step(NOW + 2 * DAY + 1000);
     assert_eq!(w.e.events().iter().filter(|e| matches!(e, Event::Left)).count(), 1);
     assert!(w.e.eng.live.is_none() && w.e.eng.links.is_none());
@@ -434,7 +546,7 @@ fn what_would_be_offered_later_is_forwarded_before_the_manifest() {
         w.e.step(NOW + t * 1000);
         rows.extend(w.e.sent());
     }
-    assert_eq!(has(&w.at_b(&rows), ctype::MANIFEST), 0, "N has not acknowledged the forward");
+    assert!(!w.e.eng.live.as_ref().unwrap().leave.as_ref().unwrap().out, "N has not acknowledged the forward");
     assert_eq!((rows_in(w.e.store(), "forward_offer"), rows_in(w.e.store(), "forward_out")), (0, 0));
     let to_n = w.for_own(&rows, &n_id);
     w.n.take(&to_n);
@@ -443,45 +555,221 @@ fn what_would_be_offered_later_is_forwarded_before_the_manifest() {
     w.e.acked(&own);
     w.e.step(NOW + 5000);
     let rows = w.e.sent();
-    assert_eq!(has(&w.at_b(&rows), ctype::MANIFEST), 1);
+    assert!(w.e.eng.live.as_ref().unwrap().leave.as_ref().unwrap().out && !w.for_own(&rows, &n_id).is_empty());
     w.end();
 }
 
 /// A stop once the manifest is out: the next start is still leaving, sends the manifest to N again
-/// at its first tick (N may have lost it) and not to B, and takes N's receipt.
+/// at its first tick (N may have lost it) and not to B, tells the app that it waits, and takes N's
+/// receipt.
 #[test]
 fn a_restart_while_waiting_goes_on() {
     let mut w = world("lv-restart", 123);
     w.leave();
     w.e.step(NOW + 1000);
     let rows = w.e.sent();
-    assert_eq!(has(&w.at_b(&rows), ctype::MANIFEST), 1);
-    let seen = w.e.seen;
-    let vault = std::mem::replace(&mut w.e, engine(Path::new("unused"), Box::new(InMemoryVault::new(&mut TestRng::seeded(1))), NOW, 1)).kill();
-    let mut e = engine(&w.dirs[0], vault, NOW + 2000, 5);
-    e.eng.open_existing().unwrap();
-    e.seen = seen;
-    w.e = e;
+    assert!(w.at_b(&rows).is_empty() && !w.for_own(&rows, &w.n_id).is_empty());
+    w.restart(false, NOW + 2000);
     let l = w.e.eng.live.as_ref().unwrap();
     assert!(l.leave.as_ref().is_some_and(|l| l.out) && !manifest_waits(&l.store, &w.own));
     w.e.step(NOW + 2000);
     let rows = w.e.sent();
-    assert_eq!(has(&w.at_b(&rows), ctype::MANIFEST), 0);
-    let to_n = w.for_own(&rows, &w.n_id);
-    assert!(!to_n.is_empty());
-    w.n.take(&to_n);
-    w.n.eng.commit_and_release();
-    let rows = w.n.sent();
-    let env = w.receipt(&rows);
-    w.e.take(&[env]);
+    assert!(w.at_b(&rows).is_empty());
+    assert_eq!(w.e.waits(), [(vec![], 0, true)]);
+    let b = w.n_takes(&rows, NOW + 2000);
+    assert!(w.e.gets(&b));
     w.e.step(NOW + 3000);
     assert!(w.e.events().iter().any(|e| matches!(e, Event::Left)));
     w.end();
 }
 
+/// A receipt of N for each day of `LEAVE_RECEIPT_DAYS`, each with its own tag and bytes. E is off
+/// while the first ones come: back on day 3 it finds one that still travels. Back on day 20 there is
+/// none, it goes on waiting and says so, and the one of day 29 ends it.
+#[test]
+fn a_leaver_that_was_off_finds_a_later_receipt() {
+    for (back, ends) in [(3, 3), (20, 29)] {
+        let mut w = world(&format!("lv-day{back}"), 140 + back);
+        w.leave();
+        w.e.step(NOW);
+        let rows = w.e.sent();
+        w.n_takes(&rows, NOW);
+        let mut all: Vec<(u64, Bundle)> = Vec::new();
+        // N restarts now and then; day 0 was read above, and is read again as the store has it
+        let tag0: Vec<u8> = w.n.store().conn().query_row("SELECT tag FROM leave_receipt WHERE released = 1", [], |r| r.get(0)).unwrap();
+        let first: Vec<u8> = w.n.store().conn().query_row("SELECT bundle FROM leave_receipt WHERE tag = ?1", [&tag0], |r| r.get(0)).unwrap();
+        all.push((0, Bundle::decode(&first).unwrap()));
+        for day in 1..=ends {
+            if day % 5 == 0 {
+                w.restart(true, NOW + day * DAY);
+            }
+            all.extend(w.receipt(NOW + day * DAY).map(|b| (day, b)));
+        }
+        let days: Vec<u64> = LEAVE_RECEIPT_DAYS.iter().map(|d| u64::from(*d)).filter(|d| *d <= ends).collect();
+        assert_eq!(all.iter().map(|x| x.0).collect::<Vec<_>>(), days);
+        // nothing in two of them is the same: a carrier can't tell that they are for one device
+        for (i, (_, x)) in all.iter().enumerate() {
+            for (_, y) in &all[..i] {
+                assert!(x.tags().iter().all(|t| !y.tags().contains(t)));
+                let (Payload::Sealed(p), Payload::Sealed(q)) = (x.payload(), y.payload()) else { panic!("sealed") };
+                assert!(p.windows(16).all(|a| !q.windows(16).any(|b| a == b)));
+            }
+        }
+        // what a carrier or an anchor still has on that day
+        let live = |all: &[(u64, Bundle)], day: u64| -> Vec<Bundle> { all.iter().filter(|(d, b)| *d <= day && u64::from(b.expiry()) * 60_000 > NOW + day * DAY).map(|x| x.1.clone()).collect() };
+        w.restart(false, NOW + back * DAY);
+        w.e.step(NOW + back * DAY);
+        assert_eq!(w.e.waits(), [(vec![], 0, true)]);
+        let now = live(&all, back);
+        assert_eq!(now.is_empty(), ends != back, "day {back}");
+        if ends != back {
+            w.e.step(NOW + ends * DAY);
+            assert!(!w.e.events().iter().any(|e| matches!(e, Event::Left)));
+        }
+        let now = live(&all, ends);
+        assert!(now.iter().any(|b| w.e.gets(b)), "a tag it listens on");
+        w.e.step(NOW + ends * DAY + 1000);
+        assert!(w.e.events().iter().any(|e| matches!(e, Event::Left)), "back on day {back}, gone on day {ends}");
+        w.end();
+    }
+}
+
+/// Three own devices, one of them off: the manifest waits for that one too, for three days, then
+/// goes, and the app hears which device may lack something. While nobody has everything it does not
+/// go at all.
+#[test]
+fn a_device_that_is_off_is_waited_for_and_named() {
+    let mut w = world("lv-three", 124);
+    let (own, n_id, off) = (w.own, w.n_id, w.third());
+    let c = |w: &mut World, d: &[u8; 16]| w.e.store().conn().execute("INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (3, ?1, ?2, ?3, x'0102030405060708', ?4)", params![&own[..], &d[..], &B[..], i64::MAX]).unwrap();
+    w.leave();
+    let out = |w: &World| w.e.eng.live.as_ref().unwrap().leave.as_ref().unwrap().out;
+    // N is behind too at first (an op of a kind the repair doesn't send by itself here)
+    c(&mut w, &off);
+    w.e.store().conn().execute("INSERT INTO own_rebuild (device_id) VALUES (?1)", [&n_id[..]]).unwrap();
+    w.e.store().conn().execute("INSERT INTO own_aks_lag (device_id, tag_key_sealed, manifest_version, sent_ms) VALUES (?1, x'01', 1, ?2)", params![&n_id[..], i64::MAX]).unwrap();
+    let _ = w.e.events();
+    w.e.step(NOW + 1000);
+    let mut both = vec![n_id, off];
+    both.sort();
+    assert_eq!(w.e.waits(), [(both, 0, false)]);
+    w.e.step(NOW + 4 * DAY);
+    assert!(!out(&w), "nobody has everything");
+    // N has caught up; after a day more or less it makes no difference: three days are over
+    w.e.store().conn().execute("DELETE FROM own_aks_lag", []).unwrap();
+    w.e.store().conn().execute("DELETE FROM own_rebuild", []).unwrap();
+    w.e.store().conn().execute("UPDATE manifest SET received_ms = ?1 WHERE account_id = ?2", params![(NOW + 4 * DAY) as i64, &own[..]]).unwrap();
+    w.e.step(NOW + 7 * DAY - 1000);
+    assert!(!out(&w), "it waits for the one that is off, too");
+    assert_eq!(w.e.waits(), [(vec![off], 0, false)]);
+    let _ = w.e.sent();
+    w.e.step(NOW + 7 * DAY);
+    assert!(out(&w));
+    assert_eq!(w.e.waits(), [(vec![off], 0, true)], "and the app knows which device may lack something");
+    let rows = w.e.sent();
+    assert!(!w.for_own(&rows, &n_id).is_empty());
+    w.end();
+}
+
+/// `EraseNow`: refused with a wrong passphrase, and when the device isn't leaving; else the keys go
+/// at once, whether the others were told yet or not. Nobody is told by it: no contact ever saw the
+/// manifest, so a later one of N's is no surprise to it.
+#[test]
+fn erase_now_ends_the_leave_without_a_receipt() {
+    for told in [false, true] {
+        let mut w = world(&format!("lv-now-{told}"), 125 + u64::from(told));
+        let erase = |pass: &str| Command::EraseNow { auth: Secret::new(pass.into()) };
+        let refused = |w: &mut World, id: u64| w.e.events().iter().any(|e| matches!(e, Event::Error { command: Some(c), kind: ErrorKind::NotAllowed, .. } if *c == id));
+        w.e.command(7, erase("passphrase"));
+        assert!(refused(&mut w, 7), "it is not leaving");
+        w.leave();
+        if !told {
+            w.e.store().conn().execute("INSERT INTO own_rebuild (device_id) VALUES (?1)", [&w.n_id[..]]).unwrap();
+            w.e.store().conn().execute("INSERT INTO own_aks_lag (device_id, tag_key_sealed, manifest_version, sent_ms) VALUES (?1, x'01', 1, ?2)", params![&w.n_id[..], i64::MAX]).unwrap();
+        }
+        w.e.step(NOW + 1000);
+        assert_eq!(w.e.waits().last().map(|x| x.2), Some(told));
+        let rows = w.e.sent();
+        assert_eq!(!w.for_own(&rows, &w.n_id).is_empty(), told);
+        assert!(w.at_b(&rows).is_empty());
+        w.e.eng.plat.vault = Box::new(Checked(std::mem::replace(&mut w.e.eng.plat.vault, Box::new(InMemoryVault::new(&mut TestRng::seeded(1))))));
+        w.e.command(8, erase("wrong"));
+        assert!(refused(&mut w, 8) && w.e.eng.live.is_some());
+        w.e.command(9, erase("passphrase"));
+        let ev = w.e.events();
+        assert!(ev.iter().any(|e| matches!(e, Event::Left)) && !ev.iter().any(|e| matches!(e, Event::Error { .. })), "{ev:?}");
+        assert!(w.e.eng.live.is_none());
+        assert!(matches!(opens(&w.dirs[0], &mut *w.e.eng.plat.vault), Err(StoreError::Left)));
+        w.end();
+    }
+}
+
+/// The fixture's vault takes any authentication; this one asks for the passphrase, as the
+/// production's does.
+struct Checked(Box<dyn KeyVault + Send>);
+impl KeyVault for Checked {
+    fn kind(&self) -> hp_platform::VaultKind {
+        self.0.kind()
+    }
+    fn wrap(&mut self, slot: hp_platform::VaultSlot, key: &SecretBytes<32>, auth: &mut dyn hp_platform::UserAuth, rng: &mut dyn rand_core::CryptoRng) -> Result<Vec<u8>, hp_platform::VaultError> {
+        self.0.wrap(slot, key, auth, rng)
+    }
+    fn unwrap(&mut self, slot: hp_platform::VaultSlot, blob: &[u8], auth: &mut dyn hp_platform::UserAuth) -> Result<SecretBytes<32>, hp_platform::VaultError> {
+        if slot == hp_platform::VaultSlot::Account && auth.passphrase(hp_platform::AuthPurpose::UnlockAccount).ok().is_none_or(|p| &p.expose_secret()[..] != b"passphrase") {
+            return Err(hp_platform::VaultError::AuthFailed);
+        }
+        self.0.unwrap(slot, blob, auth)
+    }
+}
+
+/// What ends a leave is a receipt from an own device that stays, for this manifest, and nothing
+/// else: not one that names the manifest before it, and not the same bytes from a contact.
+#[test]
+fn only_an_own_devices_receipt_for_this_manifest_ends_it() {
+    let mut w = world("lv-other", 128);
+    let own = w.own;
+    let (_, before) = account::load_manifest(w.e.store(), &own).unwrap().unwrap();
+    w.leave();
+    w.e.step(NOW);
+    let (_, m) = account::load_manifest(w.e.store(), &own).unwrap().unwrap();
+    let receipt = |payload: Vec<u8>| ContentObject { ctype: ctype::DELIVERED, sent_ms: NOW, parents: vec![], payload };
+    let envs = |evs: Vec<SEv>, d: [u8; 16]| -> Vec<[u8; ENVELOPE_LEN]> { evs.iter().filter_map(|e| if let SEv::Emit { envelope, to: Some(t) } = e { (t.device == d).then_some(*envelope) } else { None }).collect() };
+    let from_b = envs(w.b.send_content(&own, &receipt(leave::receipt_payload(&m)), NOW, &mut w.rng).unwrap(), w.e_id);
+    let old = envs(w.n.eng.live.as_mut().unwrap().dev.send_own_receipt(&w.e_id, &receipt(leave::receipt_payload(&before)), NOW, &mut w.rng).unwrap(), w.e_id);
+    assert_eq!((from_b.len(), old.len()), (1, 1));
+    w.e.take(&[from_b[0], old[0]]);
+    w.e.step(NOW + 1000);
+    assert!(w.e.eng.live.is_some() && !leave::confirmed(w.e.store()).unwrap());
+    let good = envs(w.n.eng.live.as_mut().unwrap().dev.send_own_receipt(&w.e_id, &receipt(leave::receipt_payload(&m)), NOW, &mut w.rng).unwrap(), w.e_id);
+    w.e.take(&good);
+    w.e.step(NOW + 2000);
+    assert!(w.e.events().iter().any(|e| matches!(e, Event::Left)));
+    w.end();
+}
+
+/// A contact's device that lacked the own manifest gets the one that lists E while E is leaving,
+/// never the one by which it leaves; so does an own device for which records go again.
+#[test]
+fn a_leaver_shows_others_the_manifest_before_the_leave() {
+    let mut w = world("lv-shown", 129);
+    let own = w.own;
+    let (_, before) = account::load_manifest(w.e.store(), &own).unwrap().unwrap();
+    w.leave();
+    w.e.store().conn().execute("INSERT INTO identity_due (to_account, to_device, what) VALUES (?1, ?2, ?3)", params![&B[..], &BD[..], ctype::MANIFEST]).unwrap();
+    w.e.step(NOW + 1000);
+    w.e.step(NOW + 2000);
+    let rows = w.e.sent();
+    let got: Vec<Vec<u8>> = w.at_b(&rows).into_iter().filter(|(c, _)| *c == ctype::MANIFEST).map(|x| x.1).collect();
+    assert_eq!(got, [before.clone()]);
+    let live = w.e.eng.live.as_ref().unwrap();
+    let recs = super::own_records(&live.store, &live.account).unwrap();
+    assert_eq!(recs[0], (ctype::MANIFEST, before));
+    w.end();
+}
+
 /// The crash points of a leave (`CrashAt::Leave`, and `MainCommit` right after the manifest's
-/// rows): the process stops dead there, the next start goes on, and in the end B has the manifest,
-/// N has taken over, and E's keys are gone, never before N held the manifest.
+/// rows): the process stops dead there, the next start goes on, and in the end N has taken over and
+/// E's keys are gone, never before N held the manifest. B hears nothing from E, whatever happens.
 #[cfg(feature = "crash-points")]
 #[test]
 fn a_crash_at_any_step_of_a_leave_is_continued_or_harmless() {
@@ -493,56 +781,96 @@ fn a_crash_at_any_step_of_a_leave_is_continued_or_harmless() {
             w.e.eng.cfg.crash = Some(CrashAt::Leave(w.e.eng.crash_n[4] + 1));
         }
         w.leave();
-        let mut at_b = 0;
         if point == "queued" {
             w.e.eng.cfg.crash = Some(CrashAt::MainCommit(w.e.eng.crash_n[0] + 1));
         }
         if point != "stored" {
             w.e.step(NOW + 1000);
         }
-        let rows = w.e.sent();
+        let mut rows = w.e.sent();
         if point == "confirmed" || point == "erased" {
-            w.n.take(&w.for_own(&rows, &w.n_id));
-            w.n.eng.commit_and_release();
-            let sent = w.n.sent();
-            let env = w.receipt(&sent);
+            let b = w.n_takes(&rows, NOW + 1000);
             w.e.eng.cfg.crash = Some(CrashAt::Leave(w.e.eng.crash_n[4] + if point == "confirmed" { 1 } else { 2 }));
-            w.e.take(&[env]);
+            assert!(w.e.gets(&b));
             w.e.step(NOW + 2000);
         }
         assert!(w.e.eng.crashed, "{point}: stopped");
         assert!(!w.e.events().iter().any(|e| matches!(e, Event::Left)), "{point}");
-        at_b += has(&w.at_b(&rows), ctype::MANIFEST);
-        let seen = w.e.seen;
-        let vault = std::mem::replace(&mut w.e, engine(Path::new("unused"), Box::new(InMemoryVault::new(&mut TestRng::seeded(1))), NOW, 1)).kill();
-        let mut e = engine(&w.dirs[0], vault, NOW + 3000, 6);
-        e.eng.open_existing().unwrap();
-        e.seen = seen;
-        w.e = e;
+        w.restart(false, NOW + 3000);
         if point == "erased" {
             // nothing can be read: the rows not deleted are of no use to anybody
             assert!(w.e.eng.left && w.e.eng.live.is_none());
             assert!(matches!(opens(&w.dirs[0], &mut *w.e.eng.plat.vault), Err(StoreError::Left)));
         } else {
             let s = w.e.store();
-            assert!(hp_identity::leave::leaving(s, &Account::load(s).unwrap()).unwrap(), "{point}: still leaving");
+            assert!(leave::leaving(s, &Account::load(s).unwrap()).unwrap(), "{point}: still leaving");
             w.e.step(NOW + 3000);
             if point != "confirmed" {
-                let new = w.e.sent();
-                at_b += has(&w.at_b(&new), ctype::MANIFEST);
-                w.n.take(&[w.for_own(&rows, &w.n_id), w.for_own(&new, &w.n_id)].concat());
-                w.n.eng.commit_and_release();
-                let sent = w.n.sent();
-                let env = w.receipt(&sent);
-                w.e.take(&[env]);
+                rows.extend(w.e.sent());
+                let b = w.n_takes(&rows, NOW + 3000);
+                assert!(w.e.gets(&b));
                 w.e.step(NOW + 4000);
             }
             assert!(w.e.events().iter().any(|e| matches!(e, Event::Left)), "{point}: it ends");
             assert!(matches!(opens(&w.dirs[0], &mut *w.e.eng.plat.vault), Err(StoreError::Left)));
         }
-        assert_eq!(at_b, 1, "{point}: B gets the manifest from E once");
+        assert!(w.at_b(&rows).is_empty(), "{point}: B hears nothing from E");
         let n = w.n.eng.live.as_ref().unwrap();
         assert!(!account::load_manifest(&n.store, &w.own).unwrap().unwrap().0.devices.iter().any(|d| d.device_id == w.e_id), "{point}: N has it");
+        w.end();
+    }
+}
+
+/// N stops around the takeover: before the commit of the manifest's rows for the contacts, or with
+/// its receipt in the outbox and no bundle of it stored. The next start publishes, and the receipt
+/// that goes is the one made with the manifest, bit for bit but for its postage.
+#[cfg(feature = "crash-points")]
+#[test]
+fn a_crash_at_n_loses_neither_the_manifest_nor_the_receipt() {
+    use super::CrashAt;
+    for (k, point) in ["taken", "released"].into_iter().enumerate() {
+        eprintln!("[leave] crash point at N: {point}");
+        let mut w = world(&format!("lv-crash-n-{point}"), 150 + k as u64);
+        w.leave();
+        w.e.step(NOW);
+        let rows = w.e.sent();
+        let mut sent = Vec::new();
+        if point == "taken" {
+            // the iteration that takes the last chunk commits, stores the manifest, and commits its
+            // rows: the last of these is the one that is lost
+            for env in w.for_own(&rows, &w.n_id) {
+                let held = account::load_manifest(w.n.store(), &w.own).unwrap().unwrap().0.revoked.is_empty();
+                assert!(held && !w.n.eng.crashed);
+                w.n.take(&[env]);
+                if !account::load_manifest(w.n.store(), &w.own).unwrap().unwrap().0.revoked.is_empty() {
+                    break;
+                }
+            }
+            if !w.n.eng.live.as_ref().unwrap().out.is_empty() || w.n.eng.live.as_ref().unwrap().aks_held {
+                w.n.eng.cfg.crash = Some(CrashAt::MainCommit(w.n.eng.crash_n[0] + 1));
+                w.n.eng.commit_and_release();
+            }
+            assert!(w.n.eng.crashed, "stopped before the manifest's rows were stored");
+        } else {
+            w.n_takes(&rows, NOW);
+            w.n.eng.crashed = true;
+        }
+        let first: Vec<u8> = w.n.store().conn().query_row("SELECT bundle FROM leave_receipt WHERE due_ms = ?1", [NOW as i64], |r| r.get(0)).unwrap();
+        w.restart(true, NOW + 1000);
+        for t in 1..4 {
+            w.n.step(NOW + t * 1000);
+            sent.extend(w.n.sent());
+        }
+        if point == "taken" {
+            assert_eq!(has(&w.at_b(&sent), ctype::MANIFEST), 1, "B has it from N");
+        }
+        let made = Bundle::decode(&first).unwrap();
+        let b = w.n.built(&made.tags()[0]);
+        assert_eq!((b.bundle_id(), b.tags(), b.payload() == made.payload()), (made.bundle_id(), made.tags(), true));
+        assert_eq!(w.n.store().conn().query_row("SELECT count(*) FROM outbox WHERE tag0 = ?1", [&made.tags()[0][..]], |r| r.get::<_, i64>(0)).unwrap(), 1, "once");
+        assert!(w.e.gets(&b));
+        w.e.step(NOW + 5000);
+        assert!(w.e.events().iter().any(|e| matches!(e, Event::Left)));
         w.end();
     }
 }

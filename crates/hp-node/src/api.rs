@@ -214,10 +214,18 @@ pub enum Command {
     LoadMessages { conv: ConvId, limit: u32 },
     /// M5a §3.2: revokes an own device. `auth` unlocks the account slot for this command alone
     /// (§3.5); a wrong one gives `Error { NotAllowed }` and changes nothing. Naming this device
-    /// itself leaves the account (§3.4): `DeviceRevoked` once the manifest is on its way, `Left`
-    /// when a remaining own device has it and the keys here are gone. In between only reading is
-    /// allowed. The account's last device is refused (`NotAllowed`).
+    /// itself leaves the account (§3.4): `LeaveWaiting` says what it waits for, `DeviceRevoked`
+    /// answers once the own other devices are told, and `Left` comes when one of them has the
+    /// manifest and the keys here are gone. In between only reading and `EraseNow` are allowed. The
+    /// account's last device is refused (`NotAllowed`).
     RevokeDevice { device: DeviceId, auth: Secret },
+    /// M5a §3.4: ends a leave under way at once (after `LeaveWaiting`): the keys here go without
+    /// waiting any longer, and `Left` follows. **No other device may know that this one left:** the
+    /// own other devices and the contacts then still list it, until one of the own devices removes
+    /// it (`RevokeDevice`), and what `LeaveWaiting` names is lost if it has not arrived. The app says
+    /// so before. `auth` as for `RevokeDevice`; a wrong one, or a device that is not leaving, gives
+    /// `Error { NotAllowed }` and changes nothing.
+    EraseNow { auth: Secret },
     /// Diagnostics (tests): counts only.
     Stats,
     /// The app is in the foreground (true) or not (M4: the knock is polled every
@@ -369,6 +377,17 @@ pub enum Event {
     /// M5a §3.2, §3.3: an own device was revoked. A device whose vault was open to someone can
     /// still sign a newer manifest (`root_exposed_if_unlocked`, always true): the UI says so.
     DeviceRevoked { device: DeviceId, root_exposed_if_unlocked: bool },
+    /// M5a §3.4: this device is leaving its account and waits. Sent when what it waits for changes,
+    /// and at every start until it ends. The app says so and offers `EraseNow`.
+    ///
+    /// - `told: false`: the own other devices do not know of the leave yet. `devices` are those that
+    ///   do not have everything this one holds, `messages` counts the messages written here that no
+    ///   device of their contact has. It waits for both, 72 hours at most (longer only while no own
+    ///   device at all has everything).
+    /// - `told: true`: they are being told, and it waits until one of them says that it knows. The
+    ///   fields say what was still missing then: `devices` may not have everything, and `messages`
+    ///   may not have arrived.
+    LeaveWaiting { devices: Vec<DeviceId>, messages: u32, told: bool },
     /// M5a §3.4, §8: this device left its account. Its keys are destroyed and nothing in its
     /// directory can be read any more; deleting the files is left to the user. Also sent right
     /// after `Started { has_account: false }` at every later start on that directory.
