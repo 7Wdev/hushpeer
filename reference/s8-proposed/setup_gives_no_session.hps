@@ -168,3 +168,69 @@ device C1 account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
 1764000000155 deliver 87 B1 via link 4
 1764000000156 deliver 87 B1 via link 4
 1764000000157 pending B1
+# a prekey whose secret was replaced under the same id: the identity block doesn't open; unseen, twice; then a good one
+1764000000158 setup A1 B1
+1764000000159 prekey B1 spk_id 10 spk_seed 3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b
+1764000000160 deliver 88 B1 via link 5
+1764000000161 deliver 89 B1 via link 5
+1764000000162 deliver 90 B1 via link 5
+1764000000163 deliver 91 B1 via link 5
+1764000000164 deliver 92 B1 via link 5
+1764000000165 deliver 93 B1 via link 5
+1764000000166 deliver 94 B1 via link 5
+1764000000167 deliver 95 B1 via link 5
+1764000000168 deliver 96 B1 via link 5
+1764000000169 deliver 97 B1 via link 5
+1764000000170 deliver 98 B1 via link 5
+1764000000171 deliver 99 B1 via link 5
+1764000000172 deliver 100 B1 via link 5
+1764000000173 deliver 101 B1 via link 5
+1764000000174 deliver 102 B1 via link 5
+1764000000175 deliver 103 B1 via link 5
+1764000000176 deliver 104 B1 via link 5
+1764000000177 deliver 105 B1 via link 5
+1764000000178 deliver 106 B1 via link 5
+1764000000179 pending B1
+1764000000180 deliver 88 B1 via link 5
+1764000000181 deliver 89 B1 via link 5
+1764000000182 deliver 90 B1 via link 5
+1764000000183 deliver 91 B1 via link 5
+1764000000184 deliver 92 B1 via link 5
+1764000000185 deliver 93 B1 via link 5
+1764000000186 deliver 94 B1 via link 5
+1764000000187 deliver 95 B1 via link 5
+1764000000188 deliver 96 B1 via link 5
+1764000000189 deliver 97 B1 via link 5
+1764000000190 deliver 98 B1 via link 5
+1764000000191 deliver 99 B1 via link 5
+1764000000192 deliver 100 B1 via link 5
+1764000000193 deliver 101 B1 via link 5
+1764000000194 deliver 102 B1 via link 5
+1764000000195 deliver 103 B1 via link 5
+1764000000196 deliver 104 B1 via link 5
+1764000000197 deliver 105 B1 via link 5
+1764000000198 deliver 106 B1 via link 5
+1764000000199 pending B1
+1764000000200 prekey B1 spk_id 11 spk_seed 3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c
+1764000000201 setup A1 B1
+1764000000202 deliver 107 B1 via link 5
+1764000000203 deliver 108 B1 via link 5
+1764000000204 deliver 109 B1 via link 5
+1764000000205 deliver 110 B1 via link 5
+1764000000206 deliver 111 B1 via link 5
+1764000000207 deliver 112 B1 via link 5
+1764000000208 deliver 113 B1 via link 5
+1764000000209 deliver 114 B1 via link 5
+1764000000210 deliver 115 B1 via link 5
+1764000000211 deliver 116 B1 via link 5
+1764000000212 deliver 117 B1 via link 5
+1764000000213 deliver 118 B1 via link 5
+1764000000214 deliver 119 B1 via link 5
+1764000000215 deliver 120 B1 via link 5
+1764000000216 deliver 121 B1 via link 5
+1764000000217 deliver 122 B1 via link 5
+1764000000218 deliver 123 B1 via link 5
+1764000000219 deliver 124 B1 via link 5
+1764000000220 deliver 125 B1 via link 5
+1764000000221 deliver 125 B1 via link 5
+1764000000222 pending B1
