@@ -357,7 +357,7 @@ loop:
   - Rows committed with `bundle IS NULL` are rebuilt at start. The new bundle has a new `bundle_id` and postage, but the same envelope, and receivers drop duplicates by envelope hash.
   - Rows with a bundle are re-fed to the router as `Own`; since M5a as `OwnAgain`, with what `relay.db` kept of them once a stranger had them.
   - The relay DB is re-fed as `Restore`.
-  - A received manifest, prekey record or address key set, a contact request or a peer's acknowledgement is written by the main commit to `identity_pending` and applied after it, by its identity op, which deletes the row in its own transaction, or, when the op sends something, marks it for the next main commit, which writes the sends and deletes it; at the start, rows a stop left are applied, and marked rows have their sends made again, before anything else (M5a §7.7; crash points `BeforeIdentityOp`, `BeforeJoinOp`, `AfterIdentityOp`).
+  - A received manifest, prekey record or address key set, a contact request, a peer's acknowledgement or a contact's mailbox object is written by the main commit to `identity_pending` and applied after it, by its identity op, which deletes the row in its own transaction, or, when the op sends something, marks it for the next main commit, which writes the sends and deletes it; at the start, rows a stop left are applied, and marked rows have their sends made again, before anything else (M5a §7.7; crash points `BeforeIdentityOp`, `BeforeJoinOp`, `AfterIdentityOp`, `BeforeMailboxOp`, `AfterMailboxOp`).
 
 ### 5.3 Sending and the outbox (V9)
 
