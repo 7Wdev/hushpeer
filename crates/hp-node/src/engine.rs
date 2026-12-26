@@ -12960,6 +12960,101 @@ mod duty_tests {
         let again: Vec<(&[u8; 32], u8)> = out.sends.iter().filter(|s| s.ctype == ctype::MAILBOX_ASK).map(|s| (&s.to, MailboxAsk::decode(&s.payload).unwrap().slot)).collect();
         assert_eq!(again, vec![(&others[4], slot)]);
     }
+
+    /// Orch (8022094850, point 2; M5a §5.2): V asks and is off for ten days. The mailbox accepts, has
+    /// a set of V's without the key, and ends the duty after 7 days. V reads the `accept` when it is
+    /// back: it asks the same mailbox again and publishes nothing. If the mailbox's `false` is there
+    /// too, another contact takes the slot; if it was lost, the mailbox serves V again by the new ask.
+    #[test]
+    fn an_owner_that_reads_an_accept_ten_days_late_asks_again_and_is_served() {
+        const DAY: u64 = 24 * HOUR;
+        const MIN: u64 = 60_000;
+        fn tick(e: &mut Eng, now: u64) -> crate::duty::Out {
+            let live = e.e.live.as_mut().unwrap();
+            live.duty.tick(&mut live.store, &live.account, live.repair.hash_key(), || None, now, &mut *e.e.plat.rng)
+        }
+        fn seen(v: &mut Eng, ids: &[[u8; 32]], now_h: u64) {
+            for h in now_h - 23..=now_h {
+                for (i, id) in ids.iter().enumerate() {
+                    mailbox_store::record_seen(&mut v.e.live.as_mut().unwrap().store, id, h * HOUR, (h % 24) >= i as u64 * 3).unwrap();
+                }
+            }
+        }
+        /// V's set as it stands reaches the mailbox.
+        fn set_arrives(v: &Eng, a: &mut Eng, now: u64) {
+            let live = a.e.live.as_mut().unwrap();
+            live.identity_op(IdOp::Control(v.id(), ctype::ADDRESS_KEY_SET, v.set().encode().unwrap(), None), now, &mut *a.e.plat.rng, &a.ev);
+        }
+        let sent = |out: &crate::duty::Out| -> Vec<([u8; 32], u8, Vec<u8>)> { out.sends.iter().map(|s| (s.to, s.ctype, s.payload.to_vec())).collect() };
+        let names = |v: &Eng, k: &MailboxAsk| v.set().mbox_keys.iter().any(|x| x.expose_secret() == k.key.expose_secret());
+        let serves = |a: &Eng| mailbox_store::duties(&a.e.live.as_ref().unwrap().store).unwrap()[0].serving;
+
+        for lost in [true, false] {
+            let mut a = engine(if lost { "duty-late-l" } else { "duty-late" }, 151);
+            let mut v = engine(if lost { "duty-late-l-v" } else { "duty-late-v" }, 161);
+            let (aid, vid) = (a.id(), v.id());
+            a.add(&vid, &v.set());
+            // the mailbox is seen the most, the last of the others isn't asked
+            let ids: Vec<[u8; 32]> = std::iter::once(aid).chain((1..6u8).map(|i| [0x60 + i; 32])).collect();
+            for c in &ids {
+                v.add(c, &a.set());
+            }
+            let now_h = T0 / HOUR + 100;
+            let now = now_h * HOUR;
+            seen(&mut v, &ids, now_h);
+            let out = tick(&mut v, now);
+            let asks: Vec<([u8; 32], Vec<u8>)> = out.sends.iter().filter(|s| s.ctype == ctype::MAILBOX_ASK).map(|s| (s.to, s.payload.to_vec())).collect();
+            assert_eq!(asks.len(), 5);
+            let to_a = asks.iter().find(|(to, _)| *to == aid).expect("the mailbox is asked").1.clone();
+            let k = MailboxAsk::decode(&to_a).unwrap();
+            for (to, p) in asks.iter().filter(|(to, _)| *to != aid) {
+                let yes = MailboxAnswer { slot: MailboxAsk::decode(p).unwrap().slot, accept: true }.encode().unwrap();
+                assert!(v.on_control(to, ctype::MAILBOX_ANSWER, &yes, now).mailboxes);
+            }
+            // V publishes the four keys, and is off
+            tick(&mut v, now + MIN);
+            assert!(v.set().mbox_keys.len() == 4 && !names(&v, &k));
+            let yes = sent(&a.on_control(&vid, ctype::MAILBOX_ASK, &to_a, now + 2 * MIN)).remove(0).2;
+            assert!(MailboxAnswer::decode(&yes).unwrap().accept);
+            set_arrives(&v, &mut a, now + 3 * MIN);
+            let no = sent(&tick(&mut a, now + 8 * DAY)).remove(0).2;
+            assert!(!MailboxAnswer::decode(&no).unwrap().accept);
+            tick(&mut a, now + 8 * DAY + MIN);
+            assert!(!serves(&a), "control: the duty has ended");
+
+            // V starts again, meets its contacts, and reads the `accept` before its choice runs
+            let back = now + 10 * DAY;
+            let live = v.e.live.as_mut().unwrap();
+            live.duty = crate::duty::Driver::new(&live.store, 1 << 30);
+            seen(&mut v, &ids, now_h + 240);
+            let out = v.on_control(&aid, ctype::MAILBOX_ANSWER, &yes, back);
+            assert_eq!(sent(&out), vec![(aid, ctype::MAILBOX_ASK, to_a.clone())], "the same mailbox is asked again, with the same key");
+            if !lost {
+                let out = v.on_control(&aid, ctype::MAILBOX_ANSWER, &no, back + 1);
+                let (to, p) = out.sends.iter().find(|s| s.ctype == ctype::MAILBOX_ASK).map(|s| (s.to, s.payload.to_vec())).expect("another contact is asked");
+                assert_eq!(to, ids[5]);
+                assert!(out.sends.iter().any(|s| s.to == aid && s.ctype == ctype::MAILBOX_RELEASE));
+                let k2 = MailboxAsk::decode(&p).unwrap();
+                assert_eq!(k2.slot, k.slot);
+                v.on_control(&to, ctype::MAILBOX_ANSWER, &MailboxAnswer { slot: k2.slot, accept: true }.encode().unwrap(), back + 2);
+                tick(&mut v, back + MIN);
+                assert!(names(&v, &k2) && !names(&v, &k), "the key that nobody serves is in no set");
+                continue;
+            }
+            // the choice, due by now, keeps the mailbox, and the key waits for the answer
+            let out = tick(&mut v, back + MIN);
+            assert!(!out.sends.iter().any(|s| s.to == aid), "no release and no third ask");
+            assert!(!names(&v, &k), "nobody has said that it serves the key");
+            let out = a.on_control(&vid, ctype::MAILBOX_ASK, &to_a, back + 2 * MIN);
+            assert!(out.duties && serves(&a), "taken up again by the ask");
+            let yes = sent(&out).remove(0).2;
+            assert!(v.on_control(&aid, ctype::MAILBOX_ANSWER, &yes, back + 3 * MIN).mailboxes);
+            tick(&mut v, back + 4 * MIN);
+            assert!(names(&v, &k), "and now published");
+            set_arrives(&v, &mut a, back + 5 * MIN);
+            assert!(tick(&mut a, back + 30 * DAY).sends.is_empty() && serves(&a), "V counts on a mailbox that serves it");
+        }
+    }
 }
 
 /// M5a R1 (orch and the Stand-in's ruling): `RevokeDevice` leaves the engine answering at once
