@@ -13,7 +13,7 @@ use hp_wire::consts::{FRAME_M_PLAIN, LINK_DIAL_BACKOFF, LINK_RECONNECT_MAX, NODE
 use rand_core::CryptoRng;
 use tokio::sync::mpsc;
 
-use crate::gate::Gate;
+use crate::gate::{Gate, Place};
 use crate::identity::{instance_name, NodeId, NodeIdentity};
 use crate::mdns::{Mdns, MdnsEvent};
 use crate::quic::{CloseReason, LinkError, QuicLink, QuicNode};
@@ -85,6 +85,8 @@ enum ToWriter {
 }
 
 enum Cmd {
+    #[cfg(feature = "tap")]
+    Announced(String, Vec<SocketAddr>),
     Send(LinkId, ToWriter),
     Close(LinkId),
     AddPeer(SocketAddr),
@@ -124,6 +126,11 @@ impl ManagerHandle {
     }
     pub fn close(&self, id: LinkId) {
         let _ = self.cmd.send(Cmd::Close(id));
+    }
+    /// Tests only: an announcement, as mDNS brings one.
+    #[cfg(feature = "tap")]
+    pub fn announced(&self, instance: String, a: SocketAddr) {
+        let _ = self.cmd.send(Cmd::Announced(instance, vec![a]));
     }
     /// Tests only (M3 spec §3.2): dial this address as if discovered.
     pub fn add_peer(&self, a: SocketAddr) {
@@ -214,6 +221,11 @@ struct Entry {
 const DUP_HOLD: Duration = Duration::from_secs(3);
 /// Held duplicates in all (a peer cannot make this side keep more connections open).
 const DUP_HELD_MAX: usize = 8;
+
+/// Announced instances that are remembered (node-local; the Stand-in, issue #1, 8106368005).
+const DISC_MAX: usize = 256;
+/// When an announced peer is considered again whose address has no place for another dial.
+const DIAL_WAIT: Duration = Duration::from_secs(1);
 
 /// An inbound duplicate held back (see `DUP_HOLD`); `old`: the link it would replace.
 struct DupHeld {
@@ -330,6 +342,7 @@ impl LinkManager {
             dup_held: Vec::new(),
             disc: BTreeMap::new(),
             gate: Gate::new(Instant::now()),
+            dials: Gate::new(Instant::now()),
             next_id: 1,
             ev: ev_tx,
             mdns,
@@ -376,6 +389,8 @@ struct State {
     disc: BTreeMap<String, Disc>,
     /// How many incoming links are taken, over all generations of the identity.
     gate: Arc<std::sync::Mutex<Gate>>,
+    /// The same for this device's own dials to what is announced.
+    dials: Arc<std::sync::Mutex<Gate>>,
     next_id: LinkId,
     ev: mpsc::UnboundedSender<LinkEvent>,
     mdns: Option<Mdns>,
@@ -442,7 +457,33 @@ impl State {
         });
     }
 
-    fn dial(&mut self, addr: SocketAddr, expect: Option<String>, rotation_of: Option<LinkId>) {
+    /// An instance is announced at `addrs`.
+    fn announced(&mut self, instance: String, addrs: Vec<SocketAddr>) {
+        if !self.disc.contains_key(&instance) && self.disc.len() >= DISC_MAX {
+            // anybody can announce as many as it likes: one drawn at random goes, so no order of
+            // announcing keeps the real ones out for long. A linked one stays
+            let idle: Vec<String> = self.disc.iter().filter(|(i, d)| !d.dialing && !self.linked(i)).map(|(i, _)| i.clone()).collect();
+            if idle.is_empty() {
+                return;
+            }
+            let mut b = [0u8; 8];
+            self.rng.fill_bytes(&mut b);
+            self.disc.remove(&idle[(u64::from_le_bytes(b) % idle.len() as u64) as usize]);
+        }
+        let d = self.disc.entry(instance.clone()).or_insert(Disc { addrs: Vec::new(), attempts: 0, next_try: None, dialing: false });
+        d.addrs = addrs;
+        // a fresh announcement of a peer whose dials failed (it came back, e.g. after
+        // Wi-Fi off and on): the redial backoff restarts, so it is dialed at once
+        // (orchestrator, M3). Without failures nothing changes: resetting `next_try`
+        // on every announcement would keep postponing the higher instance's dial.
+        if d.attempts > 0 {
+            d.attempts = 0;
+            d.next_try = None;
+        }
+        self.consider(&instance);
+    }
+
+    fn dial(&mut self, addr: SocketAddr, expect: Option<String>, rotation_of: Option<LinkId>, place: Option<Place>) {
         let Some(itx) = self.internal_tx.clone() else { return };
         let node = self.current().node.clone();
         let generation = node.identity.generation;
@@ -453,7 +494,20 @@ impl State {
         }
         let instance = expect.clone();
         tokio::spawn(async move {
-            let result = node.connect(addr).await;
+            let result = match place {
+                None => node.connect(addr).await,
+                Some(mut place) => {
+                    let mut r = tokio::select! {
+                        r = node.connect(addr) => r,
+                        () = place.ended() => Err(LinkError::Timeout),
+                    };
+                    place.up();
+                    if let Ok(link) = &mut r {
+                        link.keep(place);
+                    }
+                    r
+                }
+            };
             let _ = itx.send(Internal::Dialed { generation, expect, rotation_of, instance, result });
         });
     }
@@ -482,7 +536,12 @@ impl State {
             }
         };
         if due && let Some(a) = d.addrs.first().copied() {
-            self.dial(a, Some(inst.to_string()), None);
+            // whoever announces many instances at one address gets no more links that way than by dialing
+            // here itself
+            match Gate::enter(&self.dials, a.ip(), now) {
+                Some(place) => self.dial(a, Some(inst.to_string()), None, Some(place)),
+                None => d.next_try = Some(now + DIAL_WAIT),
+            }
         }
     }
 
@@ -699,7 +758,7 @@ impl State {
             && let Some(e) = self.links.get_mut(&id)
         {
             e.rehoming = true;
-            self.dial(remote, None, Some(id));
+            self.dial(remote, None, Some(id), None);
         }
     }
 
@@ -751,7 +810,7 @@ impl State {
             if let Some(e) = self.links.get_mut(&id) {
                 e.rehoming = true;
             }
-            self.dial(a, None, Some(id));
+            self.dial(a, None, Some(id), None);
         }
         self.rotated_at = Instant::now();
         let _ = self.ev.send(LinkEvent::Rotated { generation });
@@ -802,7 +861,9 @@ impl State {
                             e.link.close(CloseReason::Done);
                         }
                     }
-                    Some(Cmd::AddPeer(a)) => self.dial(a, None, None),
+                    Some(Cmd::AddPeer(a)) => self.dial(a, None, None, None),
+                    #[cfg(feature = "tap")]
+                    Some(Cmd::Announced(instance, addrs)) => self.announced(instance, addrs),
                     Some(Cmd::Attach(link, kind, own)) => self.add_link_kind(ATTACHED, *link, None, kind, instance_name(&own)),
                     Some(Cmd::OpenStream(id, reply)) => {
                         match self.links.get(&id) {
@@ -842,19 +903,7 @@ impl State {
                     }
                 },
                 Some(m) = async { match &mut mdns_rx { Some(r) => r.recv().await, None => std::future::pending().await } } => match m {
-                    MdnsEvent::Resolved { instance, addrs } => {
-                        let d = self.disc.entry(instance.clone()).or_insert(Disc { addrs: Vec::new(), attempts: 0, next_try: None, dialing: false });
-                        d.addrs = addrs;
-                        // a fresh announcement of a peer whose dials failed (it came back, e.g. after
-                        // Wi-Fi off and on): the redial backoff restarts, so it is dialed at once
-                        // (orchestrator, M3). Without failures nothing changes: resetting `next_try`
-                        // on every announcement would keep postponing the higher instance's dial.
-                        if d.attempts > 0 {
-                            d.attempts = 0;
-                            d.next_try = None;
-                        }
-                        self.consider(&instance);
-                    }
+                    MdnsEvent::Resolved { instance, addrs } => self.announced(instance, addrs),
                     MdnsEvent::Removed { instance } => {
                         self.disc.remove(&instance);
                     }

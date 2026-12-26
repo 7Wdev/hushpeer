@@ -914,3 +914,55 @@ async fn half_open(answers: usize) {
     a.shutdown();
     assert!(busy.0 < Duration::from_secs(2), "shut out for {:?}", busy.0);
 }
+
+/// The Stand-in, issue #1, 8106368005: whoever announces many instances is dialed once for each. The links
+/// that come of it are no more for one address than those that it could open itself, and a real peer is still
+/// found among a thousand made-up announcements.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_announces_many_devices_gets_no_more_links_than_its_places() {
+    let _g = SERIAL.lock().await;
+    let mut rng = TestRng::seeded(72);
+    let (a, mut rx) = LinkManager::start(cfg(), Box::new(TestRng::seeded(71)), 0).unwrap();
+    // real nodes of one stranger, each announced
+    let mut nodes = Vec::new();
+    for _ in 0..40 {
+        let ident = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+        let name = hp_link::identity::instance_name(&ident.node_id());
+        let n = Arc::new(QuicNode::bind(ident, "127.0.0.1:0".parse().unwrap()).unwrap());
+        a.announced(name, n.local_addr().unwrap());
+        let n2 = n.clone();
+        nodes.push(tokio::spawn(async move {
+            let mut links = Vec::new();
+            while let Some(l) = n2.accept().await {
+                links.push(l);
+            }
+        }));
+    }
+    let mut up = 0;
+    let end = tokio::time::Instant::now() + Duration::from_secs(12);
+    while let Ok(Some(e)) = tokio::time::timeout_at(end, rx.recv()).await {
+        up += usize::from(matches!(e, LinkEvent::Up { .. }));
+    }
+    assert_eq!(up, 16, "links to one address");
+    // a thousand made-up ones at other addresses, then a real one at its own
+    for i in 0..1_000u32 {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&i.to_be_bytes());
+        a.announced(hp_link::identity::instance_name(&id), format!("127.1.{}.{}:9", i / 250, i % 250 + 1).parse().unwrap());
+    }
+    let ident = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+    let name = hp_link::identity::instance_name(&ident.node_id());
+    let real = QuicNode::bind(ident, "127.0.0.77:0".parse().unwrap()).unwrap();
+    let addr = real.local_addr().unwrap();
+    let found = tokio::spawn(async move { real.accept().await.is_some_and(|l| l.is_ok()) });
+    let end = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !found.is_finished() {
+        assert!(tokio::time::Instant::now() < end, "the real one is not found");
+        // it is announced again and again, as mDNS does
+        a.announced(name.clone(), addr);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(found.await.unwrap());
+    nodes.iter().for_each(|n| n.abort());
+    a.shutdown();
+}
