@@ -6409,6 +6409,10 @@ impl Live {
     fn claims_settled(&mut self, settled: account::Settled, now: u64, rng: &mut dyn CryptoRng) {
         for p in settled.proven {
             self.dev.prove(&p.from, &p.to);
+            // what waits for room counts for the proven account too, as what is held
+            for by in self.no_room_by.values_mut().filter(|b| **b == Bringer::Account(p.from)) {
+                *by = Bringer::Account(p.to);
+            }
             self.claims.remove(&p.from);
             self.claims_told.push((p.to, true));
             for r in self.out.iter_mut().filter(|r| r.to_account == Some(p.from)) {

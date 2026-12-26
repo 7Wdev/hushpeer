@@ -1184,7 +1184,14 @@ impl Device {
     }
 
     fn reindex(&mut self, sid: [u8; 16]) {
-        self.hints.retain(|_, v| *v != sid);
+        let mut old = BTreeSet::new();
+        self.hints.retain(|h, v| {
+            let of = *v == sid;
+            if of {
+                old.insert(*h);
+            }
+            !of
+        });
         let Some(s) = self.sessions.iter().find(|s| s.id == sid) else { return };
         let mut add = Vec::new();
         if let Some(hk) = &s.ec.hkr {
@@ -1200,6 +1207,8 @@ impl Device {
         for (hk, n) in s.ec.skipped.keys() {
             add.push(hint(&SecretBytes::from_array(*hk), *n));
         }
+        // an envelope that found no room, and that these reach now, needs none any more (§6.3)
+        self.made_room |= add.iter().any(|h| !old.contains(h));
         for h in add {
             self.hints.insert(h, sid);
         }
