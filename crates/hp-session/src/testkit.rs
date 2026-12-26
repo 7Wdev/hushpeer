@@ -336,7 +336,7 @@ pub fn run(script: &Script) -> Result<String, String> {
         let spk = XwhSecretKey::from_seed(SecretBytes::from_array(d.spk_seed));
         devs.push((d.name.clone(), Device::new(d.account, d.device_id, dik, d.spk_id, spk), Drbg::new(script.seed, &d.name)));
     }
-    let known: Vec<(String, Known)> = devs
+    let mut known: Vec<(String, Known)> = devs
         .iter()
         .map(|(n, d, _)| {
             let (spk_id, spk_pub) = d.spk_public();
@@ -347,7 +347,8 @@ pub fn run(script: &Script) -> Result<String, String> {
         d.no_renewal = !script.rule5;
         d.known = known.iter().filter(|(m, _)| m != n).map(|(_, k)| k.clone()).collect();
     }
-    let name_of = |id: &[u8; 16]| known.iter().find(|(_, k)| &k.device_id == id).map(|(n, _)| n.clone()).unwrap_or_else(|| hex(id));
+    let names: Vec<(String, [u8; 16])> = known.iter().map(|(n, k)| (n.clone(), k.device_id)).collect();
+    let name_of = |id: &[u8; 16]| names.iter().find(|(_, d)| d == id).map(|(n, _)| n.clone()).unwrap_or_else(|| hex(id));
     let idx = |devs: &Vec<(String, Device, Drbg)>, n: &str| devs.iter().position(|(m, _, _)| m == n).ok_or_else(|| format!("unknown device {n}"));
     let mut envs: Vec<[u8; ENVELOPE_LEN]> = Vec::new();
     // the devices that were the `D_to`, and those that were the `D_from` of an invite_setup: what tags
@@ -468,7 +469,8 @@ pub fn run(script: &Script) -> Result<String, String> {
                 let newest = all.pop().ok_or_else(|| format!("line {line}: the last prekey"))?;
                 devs[i].1.set_prekeys(newest, all);
                 let (me, (spk_id, spk_pub)) = (devs[i].1.device_id, devs[i].1.spk_public());
-                for k in devs.iter_mut().flat_map(|(_, d, _)| d.known.iter_mut()).filter(|k| k.device_id == me) {
+                // `setup` takes it from `known`
+                for k in devs.iter_mut().flat_map(|(_, d, _)| d.known.iter_mut()).chain(known.iter_mut().map(|k| &mut k.1)).filter(|k| k.device_id == me) {
                     (k.spk_id, k.spk_pub) = (spk_id, spk_pub.clone());
                 }
             }
