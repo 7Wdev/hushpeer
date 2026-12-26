@@ -465,3 +465,44 @@ fn a_blocked_contact_gets_nothing_of_it() {
         assert!(l.out.iter().all(|r| r.to_account != Some(ca)) && l.built_rows.is_empty(), "{when:?}");
     }
 }
+
+/// C changes its key set again and again and acks nothing: one small message of C's each time. How
+/// often does E make its bundles to C, each with postage? And the user's message to somebody else
+/// waits behind them.
+#[test]
+fn a_contact_that_changes_its_set_all_the_time_makes_no_work_without_end() {
+    let mut j = joined("reply-sets");
+    j.first_set_heard();
+    j.key_set_comes();
+    j.build_all();
+    let (ca, now, mut rng) = (j.ca, j.w.now, TestRng::seeded(94));
+    for k in 0..30 {
+        j.w.live().send_obj(&ca, ctype::TEXT, format!("text {k}").into_bytes(), now, &mut rng).unwrap();
+    }
+    j.w.run();
+    j.build_all();
+    let mut made = Vec::new();
+    for k in 1..=10u8 {
+        j.w.now += 60_000;
+        let mut set = account::own_aks(&j.w.c.store, &j.w.c.acc).unwrap();
+        set.aks_version += u64::from(k);
+        set.tag_key = hp_wire::SecretKey32::from_bytes([k; 32]);
+        let p = set.encode().unwrap().to_vec();
+        let evs = j.c.says(&mut j.w, ctype::ADDRESS_KEY_SET, p);
+        j.w.deliver(&evs);
+        j.w.run();
+        let mut n = 0;
+        for _ in 0..100 {
+            let m = j.mint();
+            if m.is_empty() {
+                break;
+            }
+            n += m.len();
+            j.made(m);
+        }
+        made.push(n);
+    }
+    let all: usize = made.iter().sum();
+    eprintln!("REVIEW sets: 30 texts wait; bundles made again after each of 10 new sets, one a minute: {made:?}");
+    assert!(all <= 3 * made[0], "{made:?}");
+}
