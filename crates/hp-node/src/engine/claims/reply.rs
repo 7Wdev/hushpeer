@@ -76,9 +76,14 @@ fn add_device(w: &mut World, seed: u64) -> ([u8; 16], u64) {
 }
 
 fn joined(name: &str) -> Joined {
+    joined_to(name, true)
+}
+
+/// The same; `two`: E's account has a second device.
+fn joined_to(name: &str, two: bool) -> Joined {
     let mut w = world(name, false);
     let (ca, cd) = (w.c.acc.account_id, w.c.acc.device.device_id);
-    let (second, _) = add_device(&mut w, 90);
+    let second = if two { add_device(&mut w, 90).0 } else { [0; 16] };
     w.run();
     let keys = copy_keys(&w.c.acc.device);
     let mut c = asks(&mut w, ca, keys, 41);
@@ -315,11 +320,13 @@ fn a_text_being_built_when_the_key_set_comes_goes_under_it() {
 /// Nothing was published in between: nothing is written, marked or sent to C beside what it hasn't
 /// acked, and the first identity that is still being built goes on as it is, under the reply tag:
 /// C listens on that until it has all of it, and making it twice would hold up every first contact.
+/// But for the prekey records of an account with two devices: C stops listening once it has one of
+/// them, so both go under its set.
 #[test]
 fn a_key_set_that_comes_after_nothing_new_sends_nothing_more() {
     // the first set with the router, or still being built
-    for built in [true, false] {
-        let mut j = joined(&format!("reply-nothing-{built}"));
+    for (built, two) in [(true, true), (false, true), (false, false)] {
+        let mut j = joined_to(&format!("reply-nothing-{built}-{two}"), two);
         if built {
             j.first_set_heard();
         }
@@ -331,7 +338,7 @@ fn a_key_set_that_comes_after_nothing_new_sends_nothing_more() {
             st.query_map([], |r| r.get::<_, Vec<u8>>(0)).unwrap().map(|r| r.unwrap()).collect::<Vec<_>>()
         };
         let (wrote, rows) = (j.identity_messages(), envelopes(&mut j));
-        assert_eq!(wrote, 4, "control: a manifest, two prekey records, a key set");
+        assert_eq!(wrote, 3 + i64::from(two), "control: a manifest, a prekey record for each device, a key set");
         j.key_set_comes();
         assert_eq!((j.identity_messages(), j.marks()), (wrote, (0, 0)), "built {built}");
         assert_eq!(crate::idsent::due(&mut j.w.live().store, T0 + 61_000).unwrap(), 0, "built {built}");
@@ -339,14 +346,23 @@ fn a_key_set_that_comes_after_nothing_new_sends_nothing_more() {
         if !built {
             j.made(minted);
             let tag = j.reply_tag();
-            assert_eq!(bundle_tags(&mut j.w).into_iter().filter(|t| *t == tag).count(), rows.len(), "the first identity, none of it built twice");
+            let again = j.w.count("SELECT count(*) FROM outbox WHERE message_id IN (SELECT message_id FROM message WHERE content_type = 17) AND ?1 = x''", &[]) as usize;
+            let again = if two { again } else { 0 };
+            assert_eq!(bundle_tags(&mut j.w).into_iter().filter(|t| *t == tag).count(), rows.len() - again, "two {two}: the first identity, none of it built twice");
             // the one other thing: the binding of the link, which keeps its postage
             let l = j.w.live();
-            let binding: Vec<u8> = l.store.conn().query_row("SELECT envelope FROM outbox WHERE bundle IS NULL AND to_account IS NOT NULL", [], |r| r.get(0)).unwrap();
-            assert!(l.must_stamp.contains(&h16(&binding)) && l.building.len() == 1, "the binding is built again, with postage");
-            let got = j.hears(&[tag]);
-            for ct in [ctype::MANIFEST, ctype::PREKEY, ctype::ADDRESS_KEY_SET] {
-                assert!(got.iter().any(|(c, _)| *c == ct), "C has E's {ct:#04x}");
+            let binding: Vec<u8> = l.store.conn().query_row("SELECT envelope FROM outbox WHERE bundle IS NULL AND to_account IS NOT NULL AND message_id IS NULL", [], |r| r.get(0)).unwrap();
+            assert!(l.must_stamp.contains(&h16(&binding)) && l.building.len() == 1 + again, "two {two}: the binding is built again, with postage");
+            let mut got = j.hears(&[tag]);
+            for ct in [ctype::MANIFEST, ctype::ADDRESS_KEY_SET] {
+                assert!(got.iter().any(|(c, _)| *c == ct), "two {two}: C has E's {ct:#04x}");
+            }
+            assert_eq!(got.iter().filter(|(c, _)| *c == ctype::PREKEY).count(), usize::from(!two));
+            if two {
+                j.build_all();
+                let tags = j.set_tags();
+                got = j.hears(&tags);
+                assert_eq!(got.iter().filter(|(c, _)| *c == ctype::PREKEY).count(), 2, "the records of both devices");
             }
         }
     }

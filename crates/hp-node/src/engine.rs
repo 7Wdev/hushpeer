@@ -5689,7 +5689,8 @@ impl Live {
     /// What is being built right now is under the old tags too: those of the set before, or the
     /// reply tag of a contact whose first set this is, which it hears no more once it has this
     /// account's first identity (M1a §6.6). Only that first identity goes on (`first_ids`): the
-    /// contact listens until it has it, and making it twice would hold up every first contact.
+    /// contact listens until it has it, and making it twice would hold up every first contact. The
+    /// prekey records of an account with more than one device don't (`heard_on_reply_tag`).
     ///
     /// `false`: not written, so they go as they are, and it is to be done again.
     fn under_new_set(&mut self, acc: &[u8; 32], key: &SecretBytes<32>, now: u64, rng: &mut dyn CryptoRng) -> bool {
@@ -5703,7 +5704,8 @@ impl Live {
         if rows.is_empty() {
             return true;
         }
-        let first = |id: Option<Vec<u8>>| id.and_then(|i| <[u8; 8]>::try_from(i).ok()).is_some_and(|i| self.first_ids.get(acc).is_some_and(|f| f.contains(&i)));
+        let on_reply_tag = self.heard_on_reply_tag(acc);
+        let first = |id: Option<Vec<u8>>| id.and_then(|i| <[u8; 8]>::try_from(i).ok()).is_some_and(|i| on_reply_tag.contains(&i));
         // the new set's tags of every day on which a bundle can have been built that still goes
         let e = outbound::epoch_of(now);
         let days = e.saturating_sub(u64::from(hp_wire::consts::COVER_KEY_HOLD))..=e.saturating_add(1);
@@ -5743,6 +5745,22 @@ impl Live {
         trace(format_args!("{} bundles go again under a contact's new set", old.rows.len()));
         self.dropped(old, now, rng);
         true
+    }
+
+    /// The messages of the first identity to `acc` that it surely listens for on its reply tag until it
+    /// has them: it stops once it has the manifest, the key set and *one* prekey record
+    /// (`listened_joins`). With one record that is all of it. An account with more devices sends one for
+    /// each, and those that come after the first may find nobody listening, so none of them counts.
+    fn heard_on_reply_tag(&self, acc: &[u8; 32]) -> BTreeSet<[u8; 8]> {
+        let mut ids = self.first_ids.get(acc).cloned().unwrap_or_default();
+        let record = |i: &[u8; 8]| self.store.conn().query_row("SELECT 1 FROM message WHERE conv_id = ?1 AND message_id = ?2 AND content_type = ?3", params![&conv_of(acc)[..], &i[..], ctype::PREKEY], |_| Ok(())).is_ok();
+        let records: Vec<[u8; 8]> = ids.iter().copied().filter(record).collect();
+        if records.len() > 1 {
+            for r in &records {
+                ids.remove(r);
+            }
+        }
+        ids
     }
 
     /// The rows made since `from` are of this account's first identity to `acc`, if its key set
