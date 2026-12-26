@@ -418,13 +418,20 @@ impl State {
         tokio::spawn(async move {
             while let Some(inc) = node.incoming().await {
                 let (itx, table) = (itx.clone(), node.table());
+                if !inc.remote_address_validated() && Gate::busy(&gate) {
+                    let _ = inc.retry();
+                    continue;
+                }
                 // refused at once, so that an honest peer knows it and comes back later
                 let Some(mut place) = Gate::enter(&gate, inc.remote_address().ip(), Instant::now()) else {
                     inc.refuse();
                     continue;
                 };
                 tokio::spawn(async move {
-                    let mut r = QuicNode::complete(table, inc).await;
+                    let mut r = tokio::select! {
+                        r = QuicNode::complete(table, inc) => r,
+                        () = place.ended() => Err(LinkError::Timeout),
+                    };
                     place.up();
                     if let Ok(link) = &mut r {
                         link.keep(place);

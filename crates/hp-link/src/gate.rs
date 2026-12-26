@@ -6,10 +6,12 @@
 //! way together. The limits are node-local. Links that this device dials itself aren't counted: a peer whose
 //! own dial finds no place is still reached that way.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use tokio::sync::oneshot;
 
 /// Links from one address that are up or under way at once. More than one device can have the same address
 /// here: another router in between, or several accounts on one machine.
@@ -19,6 +21,11 @@ const BURST_PER_ADDR: f64 = 32.0;
 const PER_SECOND: f64 = 1.0;
 /// Handshakes under way at once, from all addresses.
 const UNDER_WAY: u32 = 64;
+/// With so many under way, a peer first shows that it is at the address it writes (QUIC's Retry).
+const PROVE_FROM: u32 = 16;
+/// With all of them taken, a newcomer gets the place of the oldest one that has taken longer than this. An
+/// honest handshake on a LAN is over in some tens of milliseconds.
+const SLOW: Duration = Duration::from_secs(1);
 /// Addresses remembered. Beyond that, new ones share the bucket of [`Gate::rest`].
 const ADDRS: usize = 1_024;
 
@@ -44,11 +51,14 @@ pub(crate) struct Gate {
     by_addr: HashMap<IpAddr, Source>,
     rest: Source,
     under_way: u32,
+    /// Those under way, oldest first: since when, and how to end one.
+    open: BTreeMap<u64, (Instant, oneshot::Sender<()>)>,
+    next: u64,
 }
 
 impl Gate {
     pub fn new(now: Instant) -> Arc<Mutex<Self>> {
-        Arc::new(Mutex::new(Self { by_addr: HashMap::new(), rest: Source::new(now), under_way: 0 }))
+        Arc::new(Mutex::new(Self { by_addr: HashMap::new(), rest: Source::new(now), under_way: 0, open: BTreeMap::new(), next: 0 }))
     }
 
     /// A place for a link from `addr`, or `None`: it is refused. The place is free again when it is dropped.
@@ -56,7 +66,8 @@ impl Gate {
         let mut g = gate.lock().unwrap_or_else(PoisonError::into_inner);
         // the same host by either family of addresses in one socket
         let addr = addr.to_canonical();
-        if g.under_way >= UNDER_WAY {
+        let full = g.under_way >= UNDER_WAY;
+        if full && !g.open.first_key_value().is_some_and(|(_, (since, _))| now.saturating_duration_since(*since) > SLOW) {
             return None;
         }
         if g.by_addr.len() >= ADDRS && !g.by_addr.contains_key(&addr) {
@@ -74,8 +85,21 @@ impl Gate {
         }
         s.tokens -= 1.0;
         s.live += 1;
+        if full && let Some((_, (_, end))) = g.open.pop_first() {
+            let _ = end.send(());
+            g.under_way -= 1;
+        }
+        let (tx, ended) = oneshot::channel();
+        let id = g.next;
+        g.next += 1;
+        g.open.insert(id, (now, tx));
         g.under_way += 1;
-        Some(Place { gate: gate.clone(), addr: known.then_some(addr), under_way: true })
+        Some(Place { gate: gate.clone(), addr: known.then_some(addr), id, ended })
+    }
+
+    /// Whether a peer has to show that it is at its address first.
+    pub fn busy(gate: &Mutex<Self>) -> bool {
+        gate.lock().unwrap_or_else(PoisonError::into_inner).under_way >= PROVE_FROM
     }
 }
 
@@ -83,15 +107,23 @@ impl Gate {
 pub(crate) struct Place {
     gate: Arc<Mutex<Gate>>,
     addr: Option<IpAddr>,
-    under_way: bool,
+    id: u64,
+    ended: oneshot::Receiver<()>,
 }
 
 impl Place {
     /// The handshake is over.
     pub fn up(&mut self) {
-        if std::mem::take(&mut self.under_way) {
-            let mut g = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.open.remove(&self.id).is_some() {
             g.under_way = g.under_way.saturating_sub(1);
+        }
+    }
+
+    /// Returns when a newcomer has got this place.
+    pub async fn ended(&mut self) {
+        if (&mut self.ended).await.is_err() {
+            std::future::pending::<()>().await;
         }
     }
 }
