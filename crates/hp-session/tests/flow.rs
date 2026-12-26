@@ -173,3 +173,42 @@ fn frames_of_strangers_take_no_room() {
     }
     assert_eq!(state(&mut w.b), before);
 }
+
+/// M4 §15.15: a link's binding in a `Flow` frame goes to one device, as a control object that is in no
+/// message graph: one that is dropped is missed by nobody. In a bundle it is in the graph, as ever.
+#[test]
+fn a_binding_on_a_link_is_in_no_graph() {
+    const A: [u8; 32] = [0xA; 32];
+    let mut w = world(5, true);
+    let c = |v: u8| ContentObject { ctype: ctype::LINK_BINDING, sent_ms: 5, parents: vec![], payload: [&[1][..], &[v; 16]].concat() };
+    // A's session is established once B has said something
+    assert!(!w.a.sends_on_link(&B, &[2; 16]));
+    assert!(w.a.send_binding_to(&B, &[2; 16], &c(1), 5, &mut w.ra).unwrap().is_empty(), "no session is started for it");
+    for e in emits(&w.b.send_content(&A, &text(3, 5), 3, &mut w.rb).unwrap()) {
+        w.a.deliver(900, &e, 4, &mut w.ra);
+    }
+    assert!(w.a.sends_on_link(&B, &[2; 16]) && !w.a.sends_on_link(&B, &[3; 16]) && !w.a.sends_on_link(&A, &[1; 16]));
+    let nodes = |d: &Device, acc: &[u8; 32]| d.graphs.get(acc).map_or(0, |g| g.nodes.len());
+    let before = (nodes(&w.a, &B), nodes(&w.b, &A));
+    let dropped = emits(&w.a.send_binding_to(&B, &[2; 16], &c(1), 5, &mut w.ra).unwrap());
+    assert_eq!(dropped.len(), 1);
+    let sent = emits(&w.a.send_binding_to(&B, &[2; 16], &c(2), 6, &mut w.ra).unwrap());
+    let ev = w.b.deliver_flow(901, &sent[0], 7, &mut w.rb);
+    assert_eq!((result(&ev), msgs(&ev)), ("ok", 0));
+    let got: Vec<_> = ev.iter().filter_map(|e| if let Event::Control { account, device, ctype, payload, .. } = e { Some((*account, *device, *ctype, payload.0.to_vec())) } else { None }).collect();
+    assert_eq!(got, vec![(A, [1; 16], ctype::LINK_BINDING, c(2).payload.clone())]);
+    assert_eq!((nodes(&w.a, &B), nodes(&w.b, &A)), before);
+    // the next message names nothing that B misses
+    for (i, e) in emits(&w.a.send_content(&B, &text(8, 5), 8, &mut w.ra).unwrap()).iter().enumerate() {
+        assert_eq!(msgs(&w.b.deliver(910 + i as u64, e, 9, &mut w.rb)), 1);
+    }
+    assert!(w.b.graphs[&A].gaps().is_empty());
+    // in a bundle it is a message as before, also in a `Flow` frame's stead
+    let ev = w.a.send_content(&B, &c(3), 10, &mut w.ra).unwrap();
+    assert_eq!(msgs(&ev), 1);
+    let ev = w.b.deliver(920, &emits(&ev)[0], 11, &mut w.rb);
+    assert_eq!(msgs(&ev), 1);
+    // nothing but a contact's binding goes this way
+    assert!(w.a.send_binding_to(&B, &[2; 16], &text(12, 5), 12, &mut w.ra).is_err());
+    assert!(w.a.send_binding_to(&A, &[1; 16], &c(4), 12, &mut w.ra).is_err());
+}
