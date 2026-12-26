@@ -12084,6 +12084,8 @@ mod backup_tests;
 /// M5a §5 (step 6d, chunk E): the engine's mailbox duty driver, over real engines' `Live`s.
 #[cfg(test)]
 mod duty_tests {
+    mod review_cover;
+
     use super::*;
     use crate::power::SimulatedPower;
     use hp_crypto::test_rng::TestRng;
