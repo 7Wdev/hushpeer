@@ -235,8 +235,9 @@ pub(crate) struct HeldSetup {
     /// The tag of the envelope that completed it.
     pub(crate) tag: u64,
     pub(crate) arrived_ms: u64,
-    /// The account of the bound link its last fragment came on (`deliver_from`), whose share of
-    /// the hold it takes; `None` when no bound link brought it.
+    /// The account of the bound link its last fragment came on (`deliver_from`); `None` when no bound link
+    /// brought it. Only stored: the share is counted by the places (`SetupPlace`).
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
     pub(crate) via: Option<[u8; 32]>,
 }
 
@@ -786,6 +787,7 @@ impl Device {
     }
 
     /// Restores a stored ack that is still to be given (loading).
+    #[cfg(feature = "store")]
     pub(crate) fn restore_late_ack(&mut self, hash: [u8; 16], ack: SecretBytes<16>) {
         self.late_acks.insert(hash, ack);
     }
