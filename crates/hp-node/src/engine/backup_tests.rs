@@ -231,7 +231,7 @@ impl Pair {
     }
     fn route(&mut self) -> Option<u64> {
         let m = self.mbox();
-        self.e.live().backup_route(&m)
+        backup_route(&self.e.live().bound, &m)
     }
     /// What E last heard that M holds.
     fn heard(&mut self) -> Option<MailboxBackupHeld> {

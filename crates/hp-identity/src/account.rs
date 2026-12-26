@@ -9,7 +9,7 @@ use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::{open_value, seal_value, ColumnSealer, Store};
 use hp_wire::consts::{
     AKS_HELD_KEYS_MAX, DEVICE_ID_LEN, KEY_ROTATION_BATCH, MAILBOXES_MAX, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
-    REUSABLE_PREKEY_ROTATION, RESTORE_BEACON_HOLD, SPK_GRACE, SPK_ROTATION, UNPROVEN_PER_ACCOUNT_MAX, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
+    REUSABLE_PREKEY_ROTATION, SPK_GRACE, SPK_ROTATION, UNPROVEN_PER_ACCOUNT_MAX, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
 use hp_wire::{AddressKeySet, ContactRequest, OwnAddressKeySet, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
 use hp_wire::devrecord::StateItem;
@@ -93,17 +93,20 @@ impl Account {
     /// set 1, all inside the temporary directory, renamed into place on success (C4).
     pub fn create(dir: &Path, vault: &mut dyn KeyVault, auth: &mut dyn UserAuth, rng: &mut dyn CryptoRng, now_ms: u64, display_name: &str) -> Result<(Store, Account)> {
         let root = SecretBytes::<32>::random(rng);
-        Self::create_from_seed(dir, vault, auth, rng, now_ms, display_name, root)
+        Self::create_from_seed(dir, vault, auth, rng, now_ms, display_name, root, false)
     }
 
-    /// Restores from the 24 words (M1a §4): same `account_id` and AIK, new device keys.
+    /// Restores from the 24 words (M1a §4): same `account_id` and AIK, new device keys. Its first
+    /// address key set has version `now_s`, not 1: contacts of the lost device may hold a set of
+    /// this account and take only a higher one (M1a A2). The search for its backups starts here, in
+    /// the same transaction (`restore_state`, M5a §6.3), so no stop loses it.
     pub fn restore(dir: &Path, words: &str, vault: &mut dyn KeyVault, auth: &mut dyn UserAuth, rng: &mut dyn CryptoRng, now_ms: u64, display_name: &str) -> Result<(Store, Account)> {
         let root = seed_from_mnemonic(words).map_err(|_| IdentityError::InvalidInput("recovery phrase"))?;
-        Self::create_from_seed(dir, vault, auth, rng, now_ms, display_name, root)
+        Self::create_from_seed(dir, vault, auth, rng, now_ms, display_name, root, true)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn create_from_seed(dir: &Path, vault: &mut dyn KeyVault, auth: &mut dyn UserAuth, rng: &mut dyn CryptoRng, now_ms: u64, display_name: &str, root: SecretBytes<32>) -> Result<(Store, Account)> {
+    fn create_from_seed(dir: &Path, vault: &mut dyn KeyVault, auth: &mut dyn UserAuth, rng: &mut dyn CryptoRng, now_ms: u64, display_name: &str, root: SecretBytes<32>, restored: bool) -> Result<(Store, Account)> {
         let name = normalize_name(display_name.as_bytes());
         let mut pending = Store::create(dir, vault, auth, rng)?;
         let keys = AccountKeys::derive(&root);
@@ -111,7 +114,8 @@ impl Account {
         let account = Account { account_id: keys.account_id, aik_pub: keys.aik_pub.clone(), device, display_name: name.clone() };
         let manifest = build_manifest(&keys.aik, vec![account.device_entry(secs(now_ms))], vec![], 0, secs(now_ms), rng)?;
         let (spk_record, spk_seed) = create_spk(&account.device.dsk, account.device.device_id, 1, secs(now_ms), rng)?;
-        let aks1 = aks::generate(1, Manifest::decode(&manifest)?.version, aks::tag_epoch(now_ms), true, 0, rng);
+        let first = if restored { aks::next_version(0, now_ms).ok_or(IdentityError::Corrupt("address key set version"))? } else { 1 };
+        let aks1 = aks::generate(first, Manifest::decode(&manifest)?.version, aks::tag_epoch(now_ms), true, 0, rng);
         let auk = copy32(pending.auk());
         let root_sealed = seal_value(&auk, rng, "account", "root_seed_sealed", &account.account_id, root.expose_secret())?;
         let store = pending.store();
@@ -124,7 +128,7 @@ impl Account {
             // An own row seals the own set with its `beacon_seed` (M5a §7.4); a contact's row holds
             // the 318-byte set.
             let mut a = aks1.encode()?;
-            seals.push(s.seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, 1), &a)?);
+            seals.push(s.seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, first), &a)?);
             a.zeroize();
             // M5a §4.4: the key of the sync key hashes, made where root_seed is at hand
             seals.push(crate::syncstore::seal_hash_key(s, rng, &account.account_id, &root)?);
@@ -145,10 +149,13 @@ impl Account {
             )?;
             tx.execute("INSERT INTO own_spk (spk_id, created_s, record, seed_sealed) VALUES (1, ?1, ?2, ?3)", params![secs(now_ms) as i64, &spk_record[..], seals[2]])?;
             tx.execute(
-                "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, 1, ?2, ?3, 1, ?4, ?5)",
-                params![&account.account_id[..], aks1.set.manifest_version as i64, aks1.set.effective_epoch as i64, seals[3], now_ms as i64],
+                "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?6, ?2, ?3, 1, ?4, ?5)",
+                params![&account.account_id[..], aks1.set.manifest_version as i64, aks1.set.effective_epoch as i64, seals[3], now_ms as i64, first as i64],
             )?;
             tx.execute("INSERT INTO rotation_state (id) VALUES (1)", [])?;
+            if restored {
+                crate::restore::begin_search(tx, now_ms)?;
+            }
             Ok(())
         })?;
         let store = pending.finalize()?;
@@ -247,6 +254,8 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
     tx.execute("DELETE FROM sync_pending WHERE to_device = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
     // and the history copy with it (M5a §2.7), whichever end it was
     crate::devlink::drop_copies(tx, account_id, device_id)?;
+    // and its last backup post (M5a §6.1; orch): it must not stay the highest one known
+    tx.execute("DELETE FROM backup_post WHERE device_id = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
     // and its marks on the Unblock rows, which no longer wait for it (M5a §4.3, Q-S19)
     tx.execute("DELETE FROM sync_mark WHERE to_device = ?1 AND EXISTS (SELECT 1 FROM account WHERE account_id = ?2)", params![&device_id[..], &account_id[..]])?;
     Ok(())
@@ -523,7 +532,7 @@ fn latest_not_ahead_s(now_ms: u64) -> i64 {
 
 /// Marks own key `col` (`spk_id` or `aks_version`) of `rotation_unsent` as rotated and not yet sent
 /// (or one of the set's owed parts, [`mark_set_unsent`]).
-fn mark_unsent(tx: &Transaction<'_>, col: &str, v: i64) -> Result<()> {
+pub(crate) fn mark_unsent(tx: &Transaction<'_>, col: &str, v: i64) -> Result<()> {
     tx.execute(&format!("INSERT INTO rotation_unsent (id, {col}) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET {col} = excluded.{col}"), [v])?;
     Ok(())
 }
@@ -2193,6 +2202,8 @@ pub(crate) fn drop_forwards(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Resu
         "DELETE FROM link_contact_device WHERE account_id = ?1",
         // and what waits for its receipts (M1a §5.4)
         "DELETE FROM identity_sent WHERE account_id = ?1",
+        // and the devices a restore knows it by (§6.3 step 6)
+        "DELETE FROM restored_device WHERE account_id = ?1",
     ] {
         tx.execute(t, [&account_id[..]])?;
     }
@@ -2321,30 +2332,30 @@ pub fn blocked(store: &Store, account_id: &[u8; 32]) -> Result<bool> {
 // ------------------------------------------------------------------------ held mailbox keys
 
 /// How a held own mailbox key is used (M5a §5.2, `mailbox_key_held.mode`).
-const HELD_LISTEN: i64 = 1;
-const HELD_RECOGNISE: i64 = 2;
+pub(crate) const HELD_LISTEN: i64 = 1;
+pub(crate) const HELD_RECOGNISE: i64 = 2;
 
 /// A sealed held key with its row id, made before the transaction that stores it.
-struct HeldSeal {
+pub(crate) struct HeldSeal {
     id: i64,
     sealed: Vec<u8>,
 }
 
 /// The next free `mailbox_key_held` row id: ids grow, so at a cap the oldest row goes first even
 /// among rows held from the same epoch.
-fn next_held_id(store: &Store) -> Result<i64> {
+pub(crate) fn next_held_id(store: &Store) -> Result<i64> {
     Ok(store.conn().query_row("SELECT coalesce(max(id), 0) + 1 FROM mailbox_key_held", [], |r| r.get(0))?)
 }
 
 /// Seals `key` for a new `mailbox_key_held` row with id `*next`, and moves `next` on.
-fn seal_held(store: &Store, next: &mut i64, key: &[u8; 32], rng: &mut dyn CryptoRng) -> Result<HeldSeal> {
+pub(crate) fn seal_held(store: &Store, next: &mut i64, key: &[u8; 32], rng: &mut dyn CryptoRng) -> Result<HeldSeal> {
     let id = *next;
     *next += 1;
     let sealed = store.sealer().seal(rng, "mailbox_key_held", "key_sealed", &(id as u64).to_be_bytes(), key)?;
     Ok(HeldSeal { id, sealed })
 }
 
-fn insert_held(tx: &Transaction<'_>, h: &HeldSeal, mode: i64, listen_until: Option<u64>, hold_until: u64, since: u64) -> Result<()> {
+pub(crate) fn insert_held(tx: &Transaction<'_>, h: &HeldSeal, mode: i64, listen_until: Option<u64>, hold_until: u64, since: u64) -> Result<()> {
     tx.execute(
         "INSERT INTO mailbox_key_held (id, key_sealed, mode, listen_until_epoch, hold_until_epoch, since_epoch) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![h.id, h.sealed, mode, listen_until.map(|e| e as i64), hold_until as i64, since as i64],
@@ -2355,7 +2366,7 @@ fn insert_held(tx: &Transaction<'_>, h: &HeldSeal, mode: i64, listen_until: Opti
 /// Held keys at `epoch` (§5.2): a listen row whose listening ended becomes recognise only from the
 /// epoch after; rows past their hold go; beyond `MAILBOXES_MAX` listen rows and `AKS_HELD_KEYS_MAX`
 /// recognise-only rows, the oldest go. Returns how many rows went.
-fn prune_held(tx: &Transaction<'_>, epoch: u64) -> Result<usize> {
+pub(crate) fn prune_held(tx: &Transaction<'_>, epoch: u64) -> Result<usize> {
     let e = epoch as i64;
     tx.execute(
         "UPDATE mailbox_key_held SET mode = ?1, since_epoch = listen_until_epoch + 1 WHERE mode = ?2 AND listen_until_epoch < ?3",
@@ -2374,7 +2385,7 @@ fn prune_held(tx: &Transaction<'_>, epoch: u64) -> Result<usize> {
 /// A rotation caused by a block or a revocation at `epoch` (orch, 2026-12-16): the blocked contact
 /// or revoked device knows the released keys too, so no released key stays in the interest filter
 /// longer than the old set does (`AKS_OLD_LISTEN`); after that it is recognise only until its end.
-fn shorten_listening(tx: &Transaction<'_>, epoch: u64) -> Result<()> {
+pub(crate) fn shorten_listening(tx: &Transaction<'_>, epoch: u64) -> Result<()> {
     tx.execute(
         "UPDATE mailbox_key_held SET listen_until_epoch = min(listen_until_epoch, ?1) WHERE mode = ?2",
         params![aks::listen_until(epoch) as i64, HELD_LISTEN],
@@ -2383,7 +2394,7 @@ fn shorten_listening(tx: &Transaction<'_>, epoch: u64) -> Result<()> {
 }
 
 /// Seals the mailbox keys of the own set being superseded, to be held recognise only.
-fn seal_old_set_keys(store: &Store, cur: &AddressKeySet, next: &mut i64, rng: &mut dyn CryptoRng) -> Result<Vec<HeldSeal>> {
+pub(crate) fn seal_old_set_keys(store: &Store, cur: &AddressKeySet, next: &mut i64, rng: &mut dyn CryptoRng) -> Result<Vec<HeldSeal>> {
     cur.mbox_keys.iter().map(|k| seal_held(store, next, k.expose_secret(), rng)).collect()
 }
 
@@ -2396,7 +2407,7 @@ fn other_devices(m: &Manifest, account: &Account) -> Vec<[u8; DEVICE_ID_LEN]> {
 /// deleted (M1a §8.3). Its mailbox keys (`held`, from [`seal_old_set_keys`]) are held recognise
 /// only, never listened on, until `hold_until`: mailboxes keep what arrived under them for
 /// `MAILBOX_HOLD_EPOCHS` (M5a §5.2).
-fn supersede_own_set(tx: &Transaction<'_>, account_id: &[u8; 32], cur: &AddressKeySet, held: &[HeldSeal], epoch: u64) -> Result<()> {
+pub(crate) fn supersede_own_set(tx: &Transaction<'_>, account_id: &[u8; 32], cur: &AddressKeySet, held: &[HeldSeal], epoch: u64) -> Result<()> {
     let until = aks::listen_until(epoch);
     tx.execute(
         "UPDATE address_key_set SET listen_until_epoch = ?1 WHERE account_id = ?2 AND aks_version = ?3",
@@ -2409,14 +2420,16 @@ fn supersede_own_set(tx: &Transaction<'_>, account_id: &[u8; 32], cur: &AddressK
     Ok(())
 }
 
-/// Deletes old own sets past their listening (M1a §8.3) and held mailbox keys past their hold or
-/// over a cap (M5a §5.2). Returns how many went.
+/// Deletes old own sets past their listening (M1a §8.3), held mailbox keys past their hold or
+/// over a cap (M5a §5.2), and the devices a restore's blob named, after `RESTORE_BEACON_HOLD`
+/// (§6.3 step 6). Returns how many keys and sets went.
 fn delete_old_own_sets(store: &mut Store, account_id: &[u8; 32], epoch: u64) -> Result<usize> {
     txn(store, |tx, _| {
         let n = tx.execute(
             "DELETE FROM address_key_set WHERE account_id = ?1 AND listen_until_epoch IS NOT NULL AND listen_until_epoch < ?2",
             params![&account_id[..], epoch as i64],
         )?;
+        tx.execute("DELETE FROM restored_device WHERE until_epoch < ?1", [epoch as i64])?;
         Ok(n + prune_held(tx, epoch)?)
     })
 }
@@ -2963,6 +2976,16 @@ fn undoes_rotation(tx: &Transaction<'_>, sealer: &ColumnSealer, account_id: &[u8
     }))
 }
 
+/// Every own mailbox row's slot, account and key, in slot order.
+pub(crate) fn own_mailbox_keys(store: &Store) -> Result<Vec<(u8, [u8; 32], SecretBytes<32>)>> {
+    let rows: Vec<(u8, Vec<u8>, Vec<u8>)> = {
+        let mut st = store.conn().prepare("SELECT slot, account_id, key_sealed FROM mailbox_own ORDER BY slot")?;
+        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    rows.into_iter().map(|(slot, acc, k)| Ok((slot, arr(&acc, "account_id")?, store.sealer().open_array::<32>("mailbox_own", "key_sealed", &[slot], &k)?))).collect()
+}
+
 /// The asked (1) and active (2) mailboxes, in slot order, of accounts not blocked.
 fn mailbox_rows(store: &Store) -> Result<Vec<(u8, [u8; 32], u8)>> {
     let rows: Vec<(u8, Vec<u8>, u8)> = {
@@ -2981,7 +3004,7 @@ fn mailbox_rows(store: &Store) -> Result<Vec<(u8, [u8; 32], u8)>> {
 /// slot order; asked ones go into a set only after `accept`. Returns each slot's sealed key and
 /// the `MailboxAsk` to send to that mailbox.
 #[allow(clippy::type_complexity)]
-fn new_mailbox_keys(
+pub(crate) fn new_mailbox_keys(
     store: &Store,
     rows: &[(u8, [u8; 32], u8)],
     set: &mut OwnAddressKeySet,
@@ -3265,11 +3288,17 @@ pub struct RestoredV2 {
     pub contacts: Vec<([u8; 32], Vec<[u8; DEVICE_ID_LEN]>)>,
     /// A `MailboxAsk` with a new key for each asked or active mailbox (as §3.2 step 3).
     pub mailbox_asks: Vec<([u8; 32], hp_wire::sync::MailboxAsk)>,
+    /// Mailboxes the store had that the backup does not: slot and account, for a
+    /// `MailboxRelease` each. Their keys are held and listened on (§5.2).
+    pub mailbox_releases: Vec<(u8, [u8; 32])>,
+    /// Contacts that went from the store, for the app to name them: blocked by the backup (then
+    /// [`blocked`] says so), or no longer in it. Their sessions are deleted.
+    pub dropped: Vec<[u8; 32]>,
     /// Contacts the backup left out because they did not fit.
     pub left_out: u32,
 }
 
-fn user_text(t: &hp_wire::devrecord::UserText, what: &'static str) -> Result<String> {
+pub(crate) fn user_text(t: &hp_wire::devrecord::UserText, what: &'static str) -> Result<String> {
     String::from_utf8(t.0.clone()).map_err(|_| IdentityError::Corrupt(what))
 }
 
@@ -3282,287 +3311,33 @@ fn new_key32(rng: &mut dyn CryptoRng) -> hp_wire::SecretKey32 {
 }
 
 /// Applies the first version 2 backup blob that opened (M5a §6.3) to a store just made by
-/// [`Account::restore`]: blocklist, own address key set `v` (kept for listening) and a new set
-/// `max(v + 1, now_s)`, mailbox assignments with new keys, contacts with their address key sets and
-/// `reintro_secret`, reusable invites with their prekeys (bundles re-sealed for this device),
-/// settings, and a manifest above `manifest_floor`. All in one transaction after the sealing.
+/// [`Account::restore`]: blocklist, own address key set `v` (kept for listening) and a new set,
+/// mailbox assignments with new keys, contacts with their address key sets and `reintro_secret`,
+/// reusable invites with their prekeys (bundles re-sealed for this device), settings, and a
+/// manifest above `manifest_floor`. All in one transaction after the sealing, with the sync clock
+/// at `max(seq, now_s)`, so that this device's own posts rank above the blob (§6.1; orch).
 ///
-/// *Provisional, for orch:* only a fresh store is accepted (no contact, no mailbox, own set 1
-/// only); a later blob with a greater `(seq, seq_device)` replacing this one whole (§6.1) is a
-/// separate step.
+/// Only a fresh store is accepted (no contact, no mailbox, only its first own set); a store the
+/// user has already changed goes through [`replace_restore_v2`]. The rules are
+/// [`crate::restore`]'s.
 pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, backup: &hp_wire::backup::AccountBackupV2, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<RestoredV2> {
     if keys.account_id != account.account_id {
         return Err(IdentityError::WrongAccountId);
     }
-    let fresh: (i64, i64, i64) = store.conn().query_row(
-        "SELECT (SELECT count(*) FROM contact), (SELECT count(*) FROM mailbox_own), (SELECT coalesce(max(aks_version), 0) FROM address_key_set WHERE account_id = ?1)",
+    if !restore_is_fresh(store, account)? {
+        return Err(IdentityError::InvalidInput("restore into a fresh store only"));
+    }
+    crate::restore::apply(store, account, Some(keys), backup, now_ms, rng)
+}
+
+/// Whether nothing was added to a store since [`Account::restore`] made it.
+fn restore_is_fresh(store: &Store, account: &Account) -> Result<bool> {
+    let n: (i64, i64, i64) = store.conn().query_row(
+        "SELECT (SELECT count(*) FROM contact), (SELECT count(*) FROM mailbox_own), (SELECT count(*) FROM address_key_set WHERE account_id = ?1)",
         [&account.account_id[..]],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    if fresh != (0, 0, 1) {
-        return Err(IdentityError::InvalidInput("restore into a fresh store only"));
-    }
-    if !aks::check_own(&backup.own_aks) {
-        return Err(IdentityError::Corrupt("backup: own address key set"));
-    }
-    let v = backup.own_aks.set.aks_version;
-    let backup_mv = backup.own_aks.set.manifest_version;
-    if i64::try_from(v).is_err() || i64::try_from(backup_mv).is_err() {
-        return Err(IdentityError::Corrupt("backup: address key set version"));
-    }
-
-    // the manifest, above the floor
-    let (cur, _) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
-    let manifest = build_manifest(&keys.aik, cur.devices.clone(), cur.revoked.clone(), cur.version.max(backup.manifest_floor), secs(now_ms), rng)?;
-    let version = Manifest::decode(&manifest)?.version;
-    // a set made after this backup names a manifest no newer than the one it was made under, and
-    // the new manifest is above the floor: when the manifest moved the version starts again from
-    // now_s, else `max(v + 1, now_s)` (M1a A2; step 6a)
-    let next_v = aks::next_version_after(v, backup_mv, version, now_ms).ok_or(IdentityError::Corrupt("backup: address key set version"))?;
-    let mhash = hash(&manifest);
-
-    // own sets: v kept for listening, the next one new (mailbox keys new, as in §3.2 step 3)
-    let epoch = aks::tag_epoch(now_ms);
-    let old_until = aks::tag_epoch(now_ms + ms_of(RESTORE_BEACON_HOLD));
-    let mut slots = [false; 5];
-    for m in &backup.mailboxes {
-        // no device ever wrote a released row (state 3) into a backup (orch, 2026-12-16)
-        if !matches!(m.state, 1 | 2) {
-            return Err(IdentityError::Corrupt("backup: mailbox state"));
-        }
-        let seen = slots.get_mut(usize::from(m.slot)).ok_or(IdentityError::Corrupt("backup: mailbox slot"))?;
-        if core::mem::replace(seen, true) {
-            return Err(IdentityError::Corrupt("backup: mailbox slot twice"));
-        }
-    }
-    let blocked = |a: &[u8; 32]| backup.blocks.iter().any(|b| &b.account_id == a);
-    let rows: Vec<(u8, [u8; 32], u8)> =
-        backup.mailboxes.iter().filter(|m| matches!(m.state, 1 | 2) && !blocked(&m.account_id)).map(|m| (m.slot, m.account_id, m.state)).collect();
-    let mut new = aks::generate(next_v, version, epoch, backup.own_aks.set.intro_key.is_some(), 0, rng);
-    let (seals, mailbox_asks) = new_mailbox_keys(store, &rows, &mut new, rng)?;
-    let mut enc = backup.own_aks.encode()?;
-    let old_sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, v), &enc)?;
-    enc.zeroize();
-    let mut enc = new.encode()?;
-    let new_sealed = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&account.account_id, next_v), &enc)?;
-    enc.zeroize();
-
-    // mailboxes: asked and active ones with the new keys; a blocked account's slot is left free
-    let mut mbox = Vec::with_capacity(backup.mailboxes.len());
-    let mut next = next_held_id(store)?;
-    for m in &backup.mailboxes {
-        if let Some((_, s)) = seals.iter().find(|(slot, _)| *slot == m.slot) {
-            mbox.push((m.slot, m.account_id, s.clone(), m.state));
-        }
-    }
-    // the backup's set `v` is superseded now: its mailbox keys are held recognise only (§5.2)
-    let held_v = seal_old_set_keys(store, &backup.own_aks.set, &mut next, rng)?;
-
-    // contacts
-    struct C {
-        id: [u8; 32],
-        name: String,
-        nick: Option<String>,
-        verified: bool,
-        aks_v: u64,
-        aks_mv: u64,
-        aks_epoch: u64,
-        intro: bool,
-        aks: Vec<u8>,
-        reintro: Option<Vec<u8>>,
-    }
-    let mut contacts = Vec::with_capacity(backup.contacts.len());
-    let mut order = Vec::with_capacity(backup.contacts.len());
-    for c in &backup.contacts {
-        if c.account_id == account.account_id {
-            return Err(IdentityError::Corrupt("backup: own account as a contact"));
-        }
-        let name = normalize_name(&c.name.0);
-        let nick = if c.nickname.0.is_empty() { None } else { Some(normalize_name(&c.nickname.0)) };
-        let mut e = c.aks.encode()?;
-        let aks = store.sealer().seal(rng, "address_key_set", "keys_sealed", &aks_row_key(&c.account_id, c.aks.aks_version), &e)?;
-        e.zeroize();
-        let reintro = match &c.reintro_secret {
-            Some(k) => Some(store.sealer().seal(rng, "contact", "reintro_secret_sealed", &c.account_id, k.expose_secret())?),
-            None => None,
-        };
-        contacts.push(C {
-            id: c.account_id,
-            name,
-            nick,
-            verified: c.verified,
-            aks_v: c.aks.aks_version,
-            aks_mv: c.aks.manifest_version,
-            aks_epoch: c.aks.effective_epoch,
-            intro: c.aks.intro_key.is_some(),
-            aks,
-            reintro,
-        });
-        order.push((c.account_id, c.device_ids.clone()));
-    }
-
-    // reusable invites, re-sealed for this device
-    struct I {
-        kind: i64,
-        seed: Vec<u8>,
-        tag: [u8; 8],
-        access: Option<Vec<u8>>,
-        label: Option<String>,
-        created_ms: u64,
-        expiry_min: u32,
-        state: u8,
-        min_work: u8,
-        bundle: Vec<u8>,
-        prekeys: Vec<P>,
-    }
-    // prekey_id, created_s, pub, seed sealed, superseded_ms, delete_after_ms
-    type P = (u32, u64, [u8; XWH_PUBLIC_KEY_LEN], Vec<u8>, Option<u64>, Option<u64>);
-    let first_id: i64 = store.conn().query_row("SELECT coalesce(max(invite_id), 0) + 1 FROM invite", [], |r| r.get(0))?;
-    let mut invites = Vec::new();
-    for row in backup.invites.iter().filter(|r| r.kind == 2) {
-        let id = first_id + invites.len() as i64;
-        let rk = (id as u64).to_be_bytes();
-        let seed = SecretBytes::<32>::from_array(*row.seed.expose_secret());
-        let sec = InviteSecrets::derive(&seed);
-        if sec.invite_tag != row.invite_tag {
-            return Err(IdentityError::Corrupt("backup: invite tag"));
-        }
-        let mut prekeys = Vec::new();
-        for pk in backup.invite_prekeys.iter().filter(|p| p.invite_tag == row.invite_tag) {
-            let pseed = SecretBytes::<32>::from_array(*pk.seed.expose_secret());
-            let pubk = *XwhSecretKey::from_seed(copy32(&pseed)).public_key().as_bytes();
-            let mut prk = rk.to_vec();
-            prk.extend_from_slice(&pk.prekey_id.to_be_bytes());
-            let sealed = store.sealer().seal(rng, "invite_prekey", "seed_sealed", &prk, pseed.expose_secret())?;
-            prekeys.push((pk.prekey_id, pk.created_s, pubk, sealed, pk.superseded_ms, pk.delete_after_ms));
-        }
-        let label = if row.label.0.is_empty() { None } else { Some(user_text(&row.label, "backup: invite label")?) };
-        let bundle = match prekeys.iter().max_by_key(|p| p.0) {
-            Some(newest) if row.state == 1 => {
-                let b = build_bundle(account, InviteKind::Reusable, newest.0, newest.1, &newest.2, row.min_work);
-                seal_bundle(&b, &sec.bundle_key, rng)?
-            }
-            _ => Vec::new(),
-        };
-        let seed_sealed = store.sealer().seal(rng, "invite", "seed_sealed", &rk, seed.expose_secret())?;
-        let access = match &row.access_key {
-            Some(k) => Some(store.sealer().seal(rng, "invite", "access_key_sealed", &rk, k.expose_secret())?),
-            None => None,
-        };
-        invites.push(I {
-            kind: 2,
-            seed: seed_sealed,
-            tag: row.invite_tag,
-            access,
-            label,
-            created_ms: row.created_ms,
-            expiry_min: row.expiry_min,
-            state: row.state,
-            min_work: row.min_work,
-            bundle,
-            prekeys,
-        });
-    }
-
-    // settings
-    let mut settings: Vec<(&'static str, Vec<u8>)> = Vec::new();
-    for st in &backup.settings {
-        settings.push(match st {
-            hp_wire::devrecord::Setting::ReadReceipts(b) => ("read_receipts", vec![u8::from(*b)]),
-            hp_wire::devrecord::Setting::LinkPreviews(b) => ("link_previews", vec![u8::from(*b)]),
-            hp_wire::devrecord::Setting::DisappearDefault(s) => ("disappear_default", s.to_be_bytes().to_vec()),
-            hp_wire::devrecord::Setting::DisplayName(n) => ("display_name", user_text(n, "backup: display name")?.into_bytes()),
-        });
-    }
-
-    txn(store, |tx, _| {
-        tx.execute(
-            "UPDATE manifest SET version = ?1, bytes = ?2, hash = ?3, received_ms = ?4 WHERE account_id = ?5",
-            params![version as i64, manifest, &mhash[..], now_ms as i64, &account.account_id[..]],
-        )?;
-        tx.execute(
-            "INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
-            [version as i64],
-        )?;
-        // the set made by `Account::restore` was never sent: the backup's replaces it
-        tx.execute("DELETE FROM address_key_set WHERE account_id = ?1", [&account.account_id[..]])?;
-        tx.execute(
-            "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, listen_until_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                &account.account_id[..],
-                v as i64,
-                backup_mv as i64,
-                backup.own_aks.set.effective_epoch as i64,
-                old_until as i64,
-                i64::from(backup.own_aks.set.intro_key.is_some()),
-                old_sealed,
-                now_ms as i64
-            ],
-        )?;
-        for h in &held_v {
-            insert_held(tx, h, HELD_RECOGNISE, None, aks::hold_until(old_until), epoch)?;
-        }
-        prune_held(tx, epoch)?;
-        tx.execute(
-            "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![&account.account_id[..], next_v as i64, version as i64, epoch as i64, i64::from(new.set.intro_key.is_some()), new_sealed, now_ms as i64],
-        )?;
-        tx.execute("UPDATE rotation_state SET last_rotation_ms = ?1, pending_since_ms = NULL WHERE id = 1", [now_ms as i64])?;
-        for (slot, acc, sealed, state) in &mbox {
-            tx.execute(
-                "INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![slot, &acc[..], sealed, state, now_ms as i64],
-            )?;
-        }
-        for b in &backup.blocks {
-            tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&b.account_id[..], b.blocked_ms as i64, b.source])?;
-            crate::mailbox_store::end_duty(tx, &b.account_id)?;
-        }
-        for c in &contacts {
-            let n = tx.execute(
-                "INSERT INTO contact (account_id, display_name, name_skeleton, nickname, nickname_skeleton, verified, added_ms, reintro_secret_sealed) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (account_id) DO NOTHING",
-                params![&c.id[..], c.name, skeleton(&c.name), c.nick, c.nick.as_deref().map(skeleton), i64::from(c.verified), now_ms as i64, c.reintro],
-            )?;
-            if n == 0 {
-                return Err(IdentityError::Corrupt("backup: contact twice"));
-            }
-            tx.execute(
-                "INSERT INTO address_key_set (account_id, aks_version, manifest_version, effective_epoch, intro_permitted, keys_sealed, received_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![&c.id[..], c.aks_v as i64, c.aks_mv as i64, c.aks_epoch as i64, i64::from(c.intro), c.aks, now_ms as i64],
-            )?;
-        }
-        for (i, inv) in invites.iter().enumerate() {
-            let id = first_id + i as i64;
-            tx.execute(
-                "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![id, inv.kind, inv.seed, &inv.tag[..], inv.access, inv.label, inv.created_ms as i64, inv.expiry_min, inv.state, inv.min_work, inv.bundle],
-            )?;
-            for (pid, created, pubk, sealed, sup, del) in &inv.prekeys {
-                tx.execute(
-                    "INSERT INTO invite_prekey (invite_id, prekey_id, created_s, pub, seed_sealed, superseded_ms, delete_after_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![id, pid, *created as i64, &pubk[..], sealed, sup.map(|x| x as i64), del.map(|x| x as i64)],
-                )?;
-            }
-            if inv.state == 1 {
-                tx.execute(
-                    "INSERT INTO flood_state (invite_id, ring, ring_hour, protected, quiet_hours, min_work_prev, min_work_changed_ms) VALUES (?1, ?2, ?3, 0, 0, ?4, 0)",
-                    params![id, FloodState::new(now_ms).ring_bytes(), (now_ms / 3_600_000) as i64, inv.min_work],
-                )?;
-            }
-        }
-        for (k, val) in &settings {
-            tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![k, val])?;
-        }
-        Ok(())
-    })?;
-    // a blocked owner is not served (M5a §5.6)
-    for b in &backup.blocks {
-        crate::mailbox_store::drop_owner_bucket(store, &b.account_id);
-    }
-    store.checkpoint(now_ms)?;
-    Ok(RestoredV2 { manifest, old_aks_version: v, old_listen_until_epoch: old_until, aks: new.set, contacts: order, mailbox_asks, left_out: backup.left_out })
+    Ok(n == (0, 0, 1))
 }
 
 /// M5a §6.3 step 1, the first version 2 blob that opened: the restore starts from it at once.
@@ -3572,15 +3347,19 @@ pub fn begin_restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys
     restore_v2(store, account, keys, backup, now_ms, rng)
 }
 
-/// M5a §6.1, §6.3 step 1: a blob found later with a greater `(seq, seq_device)` replaces the one
-/// the restore started from, whole, not entry by entry (removals and unblocks in it win too); the
-/// user's own changes since the restore stay on top.
+/// M5a §6.1, §6.3 step 1, while the search of a restore is under way (`restore_state`): a blob
+/// with a greater `(seq, seq_device)` replaces the one the restore stands on, whole, not entry by
+/// entry (removals and unblocks in it win too); the user's own changes since stay on top. Also
+/// the first blob, when the user has already changed the store: then there is no base, and all
+/// that is here is the user's. The rules are [`crate::restore`]'s.
 ///
-/// **Not built yet (6e):** returns [`IdentityError::NotYet`] and changes nothing. The caller
-/// keeps the restore it began; `backup::V2Restore` already decides which blob wins.
-pub fn replace_restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, backup: &hp_wire::backup::AccountBackupV2, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<RestoredV2> {
-    let _ = (store, account, keys, backup, now_ms, rng);
-    Err(IdentityError::NotYet("replace_restore_v2 (M5a 6e)"))
+/// `keys` is needed only when [`crate::restore::needs_manifest`] says so: `NeedsUnlock` without
+/// it, and nothing changes.
+pub fn replace_restore_v2(store: &mut Store, account: &Account, keys: Option<&AccountKeys>, backup: &hp_wire::backup::AccountBackupV2, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<RestoredV2> {
+    if crate::restore::state(store)?.is_none() {
+        return Err(IdentityError::InvalidInput("no restore under way"));
+    }
+    crate::restore::apply(store, account, keys, backup, now_ms, rng)
 }
 
 /// Same-name check of M1a §9.3: the contact (or own account) whose name or nickname has the same

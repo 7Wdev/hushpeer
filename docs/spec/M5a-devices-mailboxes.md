@@ -403,7 +403,7 @@ Sync bundles are addressed to the receiving own device's device tag and up to 3 
 | `MailboxExclude` | `account_id` | The user's exclusion list (§5.1). |
 | `MailboxDuty` | owner `account_id` | An owner this account now serves, with its key, or its release. |
 | `DeviceLabel` | `device_id` | A label of an own device. |
-| `BackupPosted` | week | The week a backup was last posted, so devices do not each post (§6.1). |
+| `BackupPosted` | week | The week a backup was last posted, so devices do not each post (§6.1). Only the newest week's op is kept, and beside it each own device's last post (`backup_post`), since one that loses to a higher op can still cover a change of its maker. An op is ignored when its week is more than one ahead of the receiver's own, or its `posted_ms` lies after its week: a device whose clock is far ahead must not hold up the others' posts. |
 | `ContactPresence` | `account_id` | ALGORITHMS §10 inputs for one contact (§5.2), merged by OR of the bits. *Provisional, for orch.* |
 
 **Single-use invites** are answered only by the device that created them; the other devices store them so they can show and revoke them. Two devices both answering one single-use invite would make two contacts out of one link. Reusable invites are answered by any device; `RequestDone` removes the request from the other devices' lanes.
@@ -889,7 +889,7 @@ On `MailboxAsk` from a contact (not blocked, not provisional):
     - *Its release counts too late.* If it arrives after an ask that another own device made later, but by less than the clock difference, it ends the newer duty. The mailbox keeps what it holds and takes nothing new. The owner still names it in its set and is not told: the daily choice asks no mailbox that is kept. The owner's next ask, at its next rotation at the latest, takes the duty up again; until then its other mailboxes hold the bundles.
     - A clock that is behind only makes its own objects lose to newer ones: an ask or release of it that is older than the duty changes nothing.
     - *Open, for orch:* asking the active mailboxes again with the same key at each daily choice would end the second case within a day (the same slot, key and quota is answered with no new op). It needs no wire change; it costs one object per mailbox device a day.
-  - A block of the owner deletes the duty and the owner's bucket at once (test M5), however it gets here: made here, synced (`Block`), or in a restored list (version 1 `restore_blocklist`, version 2 `restore_v2`). A device linked by copy starts with no duty.
+  - A block of the owner deletes the duty and the owner's bucket at once (test M5), however it gets here: made here, synced (`Block`), or in a restored list (version 1 `restore_blocklist`, version 2 `begin_restore_v2` and `replace_restore_v2`). A device linked by copy starts with no duty.
   - **Removing the contact does the same** (`ContactRemoved`; orch's ruling, 2026-12-23): nothing is kept for somebody who is no contact any more. Its app sees the mailbox as silent and chooses another after `MAILBOX_UNREACHABLE`. A `MailboxDuty` op for a removed owner that arrives later, from an own device that had not heard of the removal, starts no duty. An owner that becomes a contact again is served from its next ask.
 
 ### 5.5 What a mailbox learns
@@ -916,6 +916,7 @@ A **stranger** that carries a bundle sees 5 tags it cannot tell apart (HLD §8.4
 - Per device: the total cap; new owners are refused past it (`full`), existing owners keep their quota.
 - A blocked account's `MailboxAsk` is ignored, and blocking or removing an owner ends its duty and deletes its bucket (M1a §8.5 is extended). The duty's row and the bucket are in two files: a bucket that a stop between the two left behind goes at the next start, before the router gets the stored bundles (`mailbox_store::drop_ownerless_buckets`).
   - The duty ends in the block's own transaction, and the bucket goes after it, from `relay.db`. An error there changes nothing about the block: it is stored, so it is carried out and the app hears of it. The router's own changes take the bundles out too.
+  - The backup kept for it (its `Recovery` bucket, §6.1) goes with the same call, for a block and for a removal, by whatever way it comes: here, by an own device's op, or by a blob or a version 1 copy found in a restore. If the deletion fails, or the app stops before it, the first upkeep after a start, then one a day, deletes what is still kept for an account that is blocked, or that is neither a contact nor served (`mailbox_store::drop_ownerless_backups`). *A duty that ends in any other way (a release, §5.4) leaves the backup until its own hold ends.*
 - Per-neighbour token buckets (ALGORITHMS §6) apply to mailbox traffic as to any other.
 
 ---
@@ -930,6 +931,25 @@ An unchanged backup is not posted again. Each week (`week_of`, M4 §15.8), the d
 - A mailbox moves its set only if it is exactly that many pieces of `from_week`, from the very post the retag names (below); otherwise it changes nothing. Either way it says what it holds.
 - So that such a mailbox (one that lost its store) gets the backup back, the backup is posted in full again once `BACKUP_FULL_REPOST` (28 days) has passed since the last full post.
 
+**How a device knows what to post, and when it need not** (orch, 2026-12-22; `hp-identity::posting`).
+- **No "changed" mark.** A device keeps digests of what the last post held and compares them with its contents now, at a start and at the periodic check. That survives a stop at any point and misses no kind of change. The digests cover everything before contacts are left out for the size, in a canonical order, without the post's order, its week, or the contacts' order by activity: a chat alone never causes a post, so a mailbox does not learn when the user is active.
+- **Two digests.** What the user decides (the list above) is posted as said there. What moves by itself (a contact's new address key set, devices or name, an invite's work level and prekeys) is posted too, but alone at most once a day; it goes along with any other post. So a restore is at most about a day behind.
+- **Another own device's change** waits for that device's post. A full post covers it when it is higher, by its op, than any full post known here when the change was applied; or, when the maker's post arrived before its change, when that post was the highest known then and its counter is above the change's. A lower post does not count: a restore picks the higher one, which may lack the change. A retag covers nothing, since it moves old contents; only a full post's `posted_ms` lies in its own week, so the two can be told apart. A revoked maker's change still waits.
+- **Two posts at the same time** then end in one more: neither blob has both changes, the holder of the higher one finds the other's change not covered, and posts again with both.
+- **This device's own change** is any difference that neither a post nor another device's change explains. No other device's post covers it. An error here can only post once too often.
+- **A device just linked** waits for a post as after another device's change.
+- **A post's name** is its device and its `sent_ms`, which is above every `posted_ms` known, so its week is the week of `sent_ms`: at the turn of a week that can be the next one already.
+- **A revoked device's last post** is forgotten in the transaction that drops the device.
+- **When and by whom** (orch, 2026-12-22; `hp-node::backup_post`). k is a device's rank by `device_id` among the own devices, from 1; an account with one device waits for no rank. Never within one `KEY_ROTATION_BATCH` of the last post:
+  - this device's own change: at once;
+  - another device's change that no post covers: one `KEY_ROTATION_BATCH` after it was applied here if this device made the highest full post it knows, otherwise k + 1 of them;
+  - what moves by itself: a day after the last post, and `BACKUP_FULL_REPOST` after the last one in any case, each k batches later;
+  - the weekly retag: k batches after the turn of the week, unless a change of this device's own is about to be posted.
+- **Only with a mailbox in reach.** With no active mailbox that can be sent to now, nothing is made and no op goes out. The change stays, and what is posted later is the newest contents.
+- **One sealed blob per post,** kept (`backup_out`) until every active mailbox has confirmed it or a newer post takes its place. So a stop loses nothing, and every mailbox gets the same blob, a mailbox reached after a turn of the week under the new week's tags. What each mailbox confirmed is kept (`backup_mailbox`), and a retag starts from the week it confirmed.
+- **`BackupPosted` is made with the first mailbox's confirmation,** in the same transaction, not when the post is handed over: until then no mailbox may hold it, and the other own devices must not stand down for it. Its counter is taken before the sealing, since the blob holds it. A post that no mailbox confirmed by the turn of the week, or whose contents have changed since, is followed by a new one, also when they changed back.
+- *Residual (recorded):* a third device posts without having heard a change, another one hears the change and then that post, and the third goes away before it can post again. The change counts as covered though the blob lacks it, until the next change or the repost after `BACKUP_FULL_REPOST`. Closing it would need a post to say which ops it knew.
+
 **Sealing and order, so the retag is safe** (the stand-in's review of `c8a6a22`, 2026-12-12; *provisional, for orch*). M4 put the week's tag in the associated data, which breaks two ways once pieces move to later weeks: a retagged blob would no longer open, and a mailbox given the new tags could serve an older blob (one from before a block) under every later week's tags. So for version 2:
 - **No week in the seal.** The associated data is `NET_RECOVERY_BACKUP ‖ 0x02 ‖ account_id`. The version and the account are bound, so a v2 blob can't pass as v1 or as another account's. The v1 anchor copy keeps M4's tag associated data and is never retagged.
 - **The order is inside the seal.** `AccountBackupV2` starts with `seq (8) ‖ seq_device (16) ‖ made_week (4)` (§7.4).
@@ -939,6 +959,7 @@ An unchanged backup is not posted again. Each week (`week_of`, M4 §15.8), the d
   - It starts from the first blob that opens.
   - A later blob with a greater `(seq, seq_device)` replaces it whole, not entry by entry, so removals and unblocks in the newer blob win too. Actions the user takes after the restore stay on top.
   - A blob found under a week earlier than its `made_week` is discarded, because only a mailbox could have moved it there.
+- **The restored device posts above the lost one** (orch, 2026-12-22). In the restore's transaction the sync clock moves to `max(seq, now_s)`, and to `now_s` at least when the search ends, found or not. So a later restore picks this device's post, also over a newer blob that this one never found. `now_s` counts at most `SYNC_COUNTER_JUMP − 1` here, so a clock far ahead cannot make ops that another device refuses. For the same reason a restored account's first address key set has version `now_s`, not 1 (M1a A2): contacts of the lost device may hold a set of it already.
 - *Residual (recorded):* a mailbox that kept an older blob can serve it, and if it is the only one that answers, the restorer cannot know of a newer one. M4 has the same limit. Five mailboxes and 14 weeks of lookback make it unlikely. A v1 anchor copy from a later week than the chosen blob's `made_week` still adds its blocks (blocks are only added, never removed, by this), so an anchor can undo a rollback of the blocklist.
 
 **What a mailbox carries** (the sealed size is the padded plaintext + 28 B):
@@ -1044,7 +1065,15 @@ R does not have the contacts' manifests or prekey records, and contacts do not k
 
 **The restore, step by step** (R; ALGORITHMS §15 plans each step's path):
 
-1. **Start at once.** R uses the first backup blob that opens and does not wait out `RESTORE_SEARCH_MS`. A blob found later with a greater `(seq, seq_device)` replaces it whole (§6.1); R's own changes since the restore stay on top.
+1. **Start at once.** R uses the first backup blob that opens and does not wait out `RESTORE_SEARCH_MS` (10 min). A blob found later with a greater `(seq, seq_device)` replaces it whole (§6.1); R's own changes since the restore stay on top (orch, 2026-12-22; `hp-identity::restore`):
+   - **Three states are compared:** the *base* (the blob the restore stands on), the store now, and the newer blob. What the user changed since the base wins: a block or unblock, a contact added or removed, a nickname, the verified flag, a reusable invite made, revoked or relabelled, a setting. Everything else follows the newer blob, so what it no longer holds goes. If in doubt whether the user blocked an account, the block stays. A contact the user made since the restore does not undo a block that a blob brings: the app could not show that the account was blocked, so making it decided nothing. The contact goes, the app names it, and only an unblock by the user stands against the blob.
+   - **With no base:** a user who acts before the first blob arrives (an invite accepted, a block) keeps all of it, and that blob goes in by the same rules.
+   - **The next base** is the newer blob with the user's decisions taken out, so that they still show when a third blob comes, even one that agreed with them in between.
+   - **Keys.** Every replacement makes a new own set above every set held. The blob's set is listened on for `RESTORE_BEACON_HOLD`, this device's last one as after a rotation. The mailboxes are the blob's, with new keys, but never an account that is blocked or gone; a mailbox that the newer blob dropped is released (§5.2). Of a contact's address key sets the highest stays the current one.
+   - **The manifest** changes only when the blob's `manifest_floor` is not below the current version. Only then is the AIK needed. If the user does not unlock it, nothing changes, and the blob waits in `restore_state` for the next unlock.
+   - **A version 1 copy** does not end the search. Its blocks go in only if it is from a later week than the chosen blob, and never one the user undid. They are kept apart (`restore_state.v1_blocks`), so that a version 2 blob from the same or a later week takes out those it does not hold, unless the user made them.
+   - **R posts no backup until the search ends.** It would overwrite one it has not found yet.
+   - The search, its base and a waiting blob are in the store (`restore_state`, §7.7), so a restart does not end it. The row is written with the restored account and deleted in the transaction that ends the search.
 2. **New device.** R makes its device keys, its manifest and its prekey record. The manifest's version is above `manifest_floor`, and it carries one AIK triple signature: 0.15 s on the S24, about 0.8 s on a 2018 A53.
 3. **New address key set.** R rotates at once to version v + 1 (V4, §3.2), with a new `beacon_seed`, and sends v + 1 in each session as it forms. For `RESTORE_BEACON_HOLD` it also:
    - keeps listening on version v's tags, registered at its anchors;
@@ -1159,20 +1188,24 @@ Step 6d (mailbox duty, §5 and §6.3 steps 2 to 6) and step 6e (backup posting, 
 |---|---|---|
 | `hp-identity::account` | `current_mailboxes(&Store) -> Result<Vec<OwnMailbox>>`, `OwnMailbox { slot: u8, account_id: [u8; 32], active: bool, since_ms: u64 }`: the `mailbox_own` rows, asked and active, in slot order, never a blocked account's. `since_ms` is `asked_ms`; 6d's `accept` sets it to the accept's time. | built |
 | `hp-identity::account` | `begin_restore_v2(store, account, keys, &AccountBackupV2, now_ms, rng) -> Result<RestoredV2>`: the first blob that opened, a thin wrapper of `restore_v2` (a fresh store only). | built |
-| `hp-identity::account` | `replace_restore_v2(..)`, same arguments: a later blob with a greater `(seq, seq_device)` replaces the restore whole, the user's own changes since on top. | stub: `IdentityError::NotYet`, changes nothing (6e) |
-| `hp-store::RelayStore` | `store_piece(owner, quota, week, index, &tag, bytes, now_ms, expires_ms) -> Result<PieceOutcome>`: the owner's bucket of kind 5 (`Recovery`, relay migration 2), the piece filed under its `piece_tag` in `item.tag`. The newest week only: a later week drops the older pieces, the same piece of the same week is replaced, an older week is `Stale`; over the quota or the cap is `Rejected` and changes nothing. One transaction. | built |
-| `hp-store::RelayStore` | `retag_pieces(owner, from_week, to_week, &[tag], expires_ms) -> Result<bool>`: moves exactly the held pieces `0..n` of `from_week` to `to_week` under the new tags and renews their hold; anything else changes nothing (§6.1). | built |
+| `hp-identity::account` | `replace_restore_v2(..)`, with `Option<&AccountKeys>`: a later blob with a greater `(seq, seq_device)` replaces the restore whole, the user's own changes since on top (§6.3 step 1). Also the first blob, when the store is no longer fresh. `NeedsUnlock` without the keys when `restore::needs_manifest` says so. Its `RestoredV2` also names the mailboxes to release and the contacts that went. | built (6e) |
+| `hp-identity::restore` | `state`, `needs_manifest`, `keep_newer`, `add_v1_blocks`, `end_search`: the search under way (`restore_state`). | built (6e); called by 6e's engine side, not yet |
+| `hp-identity::restore` | `restored_devices(&Store, &account) -> Result<Vec<[u8; 16]>>`: the devices of a contact as the restore's blob names them, for the push of §6.3 step 6 and for a contact whose beacon was not found. Only contacts that the blob brought have any; a newer blob's replace them; they go with the contact, at a block, and after `RESTORE_BEACON_HOLD`. `forget_restored_devices(&mut Store, &account)`: that contact's push has ended. | built (6e), for 6d to call |
+| `hp-store::RelayStore` | `store_set(owner, quota, week, post_ms, &device, &[(tag, bytes)], now_ms, expires_ms) -> Result<(bool, Option<HeldSet>)>`: one whole post, in one transaction, in place of the held one; whether it was stored, and what is held now. `HeldSet { week, post_ms, device, count }`, in the owner's bucket of kind 5 (`Recovery`). Stored only if (`week`, `post_ms`, `device`) is greater than the held set's. Refused, and nothing changes: a week more than one ahead of this device's own; a `post_ms` that lies after `week`; no piece, more than `BACKUP_PIECES_MAX`, an empty one or one over `BACKUP_PIECE_MAX`; over the quota or the total cap. A held set that is itself more than a week ahead (stored under a clock that ran fast) gives way to any. | built (6e), for the transport to call |
+| `hp-store::RelayStore` | `retag_set(owner, post_ms, from_week, to_week, &[tag], now_ms, expires_ms) -> Result<Option<HeldSet>>`: moves the held set to `to_week`'s tags and renews its hold, if it is that very post under `from_week` with as many pieces, and `to_week` is later and at most one ahead of this device's own. The device is not compared: another own device may retag. Returns what is held now. | built (6e) |
+| `hp-store::RelayStore` | `held_set(owner, now_ms) -> Result<Option<HeldSet>>`: what is held. An expired set is none, here and in the two above. | built (6e) |
 | `hp-store::RelayStore` | `piece_by_tag(&tag, now_ms) -> Result<Option<Vec<u8>>>`: the unexpired piece under `tag` in any recovery bucket (a restorer's fetch by tag). | built |
-| `hp-node` `Live` | `on_mailboxes_changed()`: the backup is posted again (`backup_dirty`). | built |
-| `hp-node` `Live` | `backup_route(&OwnMailbox) -> Option<u64>`: the newest live link bound to a device of the mailbox. Another number than before means that what was handed over may be lost. | built (6e A) |
+| `hp-node` `Live` | `on_mailboxes_changed()`: the backup's contents are looked at again. | built |
+| `hp-node` `engine` | `backup_route(bound, &OwnMailbox) -> Option<u64>`: the newest live link bound to a device of the mailbox. Another number than before means that what was handed over may be lost. | built (6e A) |
 | `hp-node` `Live` | `send_to_mailbox(&OwnMailbox, sent_ms, &[(ctype, payload)], now, rng) -> Result<(), MailboxSendError>`: a whole post (a `MailboxBackup` per piece) or one `MailboxBackupRetag`, on the live bound links only, in the place of what still waits of an earlier one; the same one again on the same link is not sent twice. `NotAllowed`: not an active own mailbox, or not such objects; `NoLink`: no bound link. | built (6e A) |
-| `hp-node` `Live` | `on_backup_confirmed(from, week, post_ms, count, now)`: what an active own mailbox says it holds. | built (6e B); the posting takes it over |
-| `hp-node` `backup_keep` | `Sets { store_set, retag_set, held_set }`: whole sets at the mailbox. `PieceSets` does it over `store_piece` and `retag_pieces`, with a `settings` row for which post it is, until the relay store has whole sets (6e C). | built (6e B), interim |
+| `hp-node` `Live` | `on_backup_confirmed(from, week, post_ms, count, now)`: what an active own mailbox says it holds; the posting takes it (`Poster::confirmed`). | built (6e) |
+| `hp-node` `backup_post::Mailboxes` | `route(&OwnMailbox) -> Option<u64>`: `backup_route`, for the posting. `hand_over(&OwnMailbox, HandOver) -> bool`: a whole post (`week`, `sent_ms`, the pieces with their tags) or a retag, which `Live::backup_step` gives to `send_to_mailbox`. | built (6e) |
+| `hp-node` `backup_keep` | `Keeper`: an owner's post put together in memory, then `RelayStore::store_set`; a retag; the answer. | built (6e B, C) |
 
 Orch's rulings that go with it:
 - An anchor registration carries only this device's own tags, never the mailbox tags of an owner it serves (§5.4). *For 6d:* `Router::listen_tags` also lists the duties' mailbox tags, and the engine gives that list to the internet node as its tags (`SetMyTags`); 6d gives the node the own tags only.
 - A mailbox has taken a post once it says so (`MailboxBackupHeld`, §6.1). *This replaces "once a device of the mailbox account acknowledges it": a routing ack does not say that a post was kept.*
-- A newer backup replaces the older one whole (§6.1), at the restorer and at the mailbox.
+- A newer backup replaces the older one whole (§6.1), at the restorer and at the mailbox. A mailbox never holds a part of a post: the pieces are put together in memory and stored in one transaction (orch, 7969634348).
 - A BEP-44 put (the beacon) uses `seq` = the highest seen + 1.
 
 Test M6 (§9.2) is written against this seam: `hp-netsim` `tests/app.rs` `m6_recovery_from_the_mailboxes`, `#[ignore]` until 6d and 6e are in.
@@ -1539,8 +1572,45 @@ CREATE TABLE contact_presence (      -- ALGORITHMS §10 inputs, 14 days
   hours BLOB NOT NULL CHECK (length(hours) = 42), meets BLOB NOT NULL CHECK (length(meets) = 14),
   unmetered BLOB NOT NULL CHECK (length(unmetered) = 42), ring_hour INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
-CREATE TABLE backup_state (id INTEGER PRIMARY KEY CHECK (id = 1),
-  last_week INTEGER, last_post_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_state (          -- §6.1 (step 6e, in place): what the last post known here held, as digests
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  user_digest BLOB, drift_digest BLOB, pieces INTEGER,   -- 32 B, 32 B, the piece count; all NULL: linked, no post known yet
+  seen_user BLOB NOT NULL,           -- the user digest that posts and other own devices' changes explain
+  full_counter INTEGER,              -- the op of this device's last full post
+  drift_since_ms INTEGER,            -- since when drift_digest is known to differ
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_heard (          -- §6.1 (step 6e, in place): another own device's change that no post is known to cover
+  maker BLOB PRIMARY KEY CHECK (length(maker) = 16), counter INTEGER,   -- its last op; NULL: it came without one
+  heard_ms INTEGER NOT NULL,         -- when the first of it was applied here
+  known_counter INTEGER, known_device BLOB,   -- the highest full post known when the last of it was
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_post (           -- §6.1 (step 6e, in place): each own device's last BackupPosted op
+  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16), counter INTEGER NOT NULL,
+  week INTEGER NOT NULL, posted_ms INTEGER NOT NULL,
+  full_counter INTEGER, full_ms INTEGER,   -- its last full post
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_out (            -- §6.1 (step 6e, in place): the full post under way
+  id INTEGER PRIMARY KEY CHECK (id = 1), counter INTEGER NOT NULL, device_id BLOB NOT NULL,   -- its op's id
+  post_ms INTEGER NOT NULL, week INTEGER NOT NULL, user_digest BLOB NOT NULL, drift_digest BLOB NOT NULL,
+  pieces INTEGER NOT NULL, sealed BLOB NOT NULL,
+  announced INTEGER NOT NULL,        -- 1 once a mailbox confirmed it and its BackupPosted op is made
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_retag (id INTEGER PRIMARY KEY CHECK (id = 1), post_ms INTEGER NOT NULL,   -- §6.1: this device's retag under way
+  from_week INTEGER NOT NULL, to_week INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_mailbox (        -- §6.1: the post each mailbox last confirmed to this device, and its week
+  account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32), post_ms INTEGER NOT NULL, week INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE restore_state (id INTEGER PRIMARY KEY CHECK (id = 1),   -- §6.3 step 1 (step 6e, in place): the search under way
+  deadline_ms INTEGER NOT NULL,
+  seq INTEGER, seq_device BLOB, made_week INTEGER,   -- the blob the restore stands on; all NULL: none found yet
+  base_sealed BLOB,                  -- that blob without the user's decisions, sealed with the store's sealer
+  newer_sealed BLOB,                 -- a newer blob that waits for the account slot to be unlocked
+  v1_blocks BLOB NOT NULL DEFAULT x'',   -- blocks only a version 1 copy brought: week (4, BE) ‖ account_id each
+  ver INTEGER NOT NULL DEFAULT 1);   -- and CHECKs: the lengths; seq, seq_device, made_week and base_sealed together
+CREATE TABLE restored_device (       -- §6.3 step 6 (step 6e, in place): the devices of the contacts a restore's blob brought, as the blob names them; they go
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32), device_id BLOB NOT NULL CHECK (length(device_id) = 16),   -- with the contact
+  until_epoch INTEGER NOT NULL,            -- last epoch kept: RESTORE_BEACON_HOLD, as the blob's own key set
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id)) WITHOUT ROWID;
 CREATE TABLE sync_tombstone_contact (account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
   until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contacts is not yet in the outbox
@@ -1641,7 +1711,7 @@ CREATE TABLE identity_sent (         -- M1a §5.4: own identity objects that a c
 
 `rotation_unsent` (the upkeep, reviewer's point B4, added in place): `spk_tick` and `rotation_tick` set the new prekey's id or set's version in the rotation's own transaction, and the commit that writes the notices' `outbox` rows clears exactly that value. While a value is set, the upkeep sends the record or set again to every final contact, so a stop between the two commits loses nothing. A value that no longer names the newest prekey or the current own set (a newer rotation, a revocation or a restore came since) is never sent and is cleared.
 
-**Relay store, migration 2:** `ALTER TABLE item ADD COLUMN tag BLOB` (the tag an owner bucket's item was accepted for, to re-derive, and to answer `IH_held` for a recovery tag only, V10), bucket kind `5` = a recovery backup held for an owner, `ALTER TABLE bucket ADD COLUMN ver INTEGER NOT NULL DEFAULT 1`, and the table `own` (in place, 2026-12-23): what is left of an own bundle once a stranger had it (§5.3, "The author's own 72 h", point 4).
+**Relay store, migration 2:** `ALTER TABLE item ADD COLUMN tag BLOB` (the tag an owner bucket's item was accepted for, to re-derive, and to answer `IH_held` for a recovery tag only, V10), bucket kind `5` = a recovery backup held for an owner, `ALTER TABLE bucket ADD COLUMN ver INTEGER NOT NULL DEFAULT 1`, `bucket.post_ms` and `bucket.post_device` (step 6e, in place: when the post that a `Recovery` bucket holds was made and by which device; its week is its items' `rank`), and the table `own` (in place, 2026-12-23): what is left of an own bundle once a stranger had it (§5.3, "The author's own 72 h", point 4).
 
 ```sql
 CREATE TABLE own (

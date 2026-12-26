@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use hp_identity::own_again::OwnRef;
 use hp_identity::aks_lag::{self, Lag};
-use hp_identity::due;
+use hp_identity::{due, posting};
 use hp_identity::syncrepair::{digest_after_pending, list_route, ListRoute, RepairMemory, SyncHashKey};
 use hp_identity::account::ContactNews;
 use hp_identity::mailbox_store::MailboxNews;
@@ -78,6 +78,9 @@ pub(crate) struct Step {
     /// What an own device's `ContactAdded` took from what this device had of a contact
     /// (`Answer::contact`): the sessions, rows and bundles this run holds of it go too.
     pub contacts: Vec<ContactNews>,
+    /// M5a §6.1: an own device's `SYNC` was heard that can matter to the backup's posting (a
+    /// change of its contents, or a post).
+    pub backup: bool,
     /// The newest `AksUpdate`, to each own device that is behind and due for it (`aks_lag`).
     pub aks: Vec<AksOut>,
     /// An own device confirmed the own set: the rows that waited for it can be built.
@@ -227,6 +230,9 @@ pub(crate) struct Repair {
     alive_ms: u64,
     daily_ms: u64,
     shrink_ms: u64,
+    /// Tests only: how often the backup's contents were read around a batch of ops.
+    #[cfg(test)]
+    pub digest_pairs: u32,
 }
 
 pub(crate) fn setting_u64(store: &Store, key: &str) -> Option<u64> {
@@ -265,6 +271,8 @@ impl Repair {
             alive_ms: alive.unwrap_or(0),
             daily_ms: daily,
             shrink_ms: 0,
+            #[cfg(test)]
+            digest_pairs: 0,
         }
     }
 
@@ -526,8 +534,14 @@ impl Repair {
         // the own devices behind the own set, and those that asked for it by what they sent
         let mut behind = Self::behind(store, &others);
         let mut asked: BTreeSet<Dev> = BTreeSet::new();
-        // what own devices sent
-        for (peer, payload) in std::mem::take(&mut self.inbox) {
+        // what own devices sent. Around the whole batch, the backup's contents are looked at once
+        // (M5a §6.1; orch): what the ops changed is another device's to post
+        let inbox = std::mem::take(&mut self.inbox);
+        // a `SyncOp` starts `ver ‖ kind`
+        let kinds = || inbox.iter().filter_map(|(_, p)| p.get(1).copied());
+        out.backup = kinds().any(|k| posting::changes_backup(k) || k == sync_kind::BACKUP_POSTED);
+        let before = if kinds().any(posting::changes_backup) && matches!(posting::state(store.conn()), Ok(Some(_))) { posting::digests(store, account).ok() } else { None };
+        for (peer, payload) in inbox {
             let route = self.route(&peer, now);
             let Ok(a) = syncstore::receive(store, hk, &own, &mut self.mem, peer, &payload, route, now, rng) else { continue };
             if a.confirm || a.caught_up {
@@ -568,6 +582,15 @@ impl Repair {
                     (None, Some((_, kind))) => self.mem.list_not_sent(peer, kind),
                     (None, None) => {}
                 }
+            }
+        }
+        if let Some(before) = before {
+            #[cfg(test)]
+            {
+                self.digest_pairs += 1;
+            }
+            if let Ok(after) = posting::digests(store, account) {
+                let _ = posting::explained(store, &before, &after);
             }
         }
         // the own devices that wait to see that this one holds the set they sent: a digest at once,

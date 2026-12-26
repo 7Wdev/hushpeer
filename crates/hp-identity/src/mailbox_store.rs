@@ -213,6 +213,27 @@ pub fn drop_ownerless_buckets(store: &mut Store) -> Result<u32> {
     Ok(gone)
 }
 
+/// Deletes every backup still kept for a blocked account, or for one that is neither a contact nor
+/// served here (one that was removed): a deletion that failed, or a stop between the commit of the
+/// block or the removal and [`drop_owner_bucket`] (§5.6). For the first upkeep after a start, and
+/// once a day. Returns how many went.
+pub fn drop_ownerless_backups(store: &mut Store) -> Result<usize> {
+    let mut n = 0;
+    for owner in store.relay().owners(BucketKind::Recovery)? {
+        let kept: bool = store.conn().query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM blocklist WHERE account_id = ?1) \
+             AND (EXISTS (SELECT 1 FROM contact WHERE account_id = ?1) OR EXISTS (SELECT 1 FROM mailbox_duty WHERE owner = ?1))",
+            [&owner[..]],
+            |r| r.get(0),
+        )?;
+        if !kept {
+            store.relay().drop_bucket(BucketKind::Recovery, &owner)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// A `MailboxDuty` op (§4.2): the row by last writer wins, except that the owner's last sighting
 /// is the later of the two, so that no own device releases an owner another one still sees. A
 /// blocked owner is never served, nor one that was removed: an own device that had not heard of
@@ -245,12 +266,15 @@ fn put_duty(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, d: MailboxDut
     Ok(())
 }
 
-/// Deletes `owner`'s bucket, after the commit that ended its duty (a block, a removal, a release that
-/// holds nothing). An error is not the caller's: what was decided stands in the main store, and a
+/// Deletes what this device keeps for `owner`, after the commit of a block or a removal: its
+/// mailbox bucket, and the backup kept for it (M5a §6.1; orch). An error is not the caller's: what was decided stands in the main store, and a
 /// block that reported one would not be carried out. The router's own changes take the bundles out
-/// of `relay.db` too, and a start deletes a bucket whose owner has no duty (§5.6).
+/// of `relay.db` too, and a start deletes a bucket whose owner has no duty (§5.6); a backup that
+/// stayed goes with the upkeep ([`drop_ownerless_backups`]).
 pub(crate) fn drop_owner_bucket(store: &mut Store, owner: &Acc) {
-    let _ = store.relay().drop_bucket(BucketKind::Mailbox, owner);
+    for kind in [BucketKind::Mailbox, BucketKind::Recovery] {
+        let _ = store.relay().drop_bucket(kind, owner);
+    }
 }
 
 /// What [`on_ask`] decided.
@@ -435,7 +459,8 @@ pub fn duty_tick(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, now_ms: 
             }
         } else if store.relay().bucket_empty(BucketKind::Mailbox, &d.owner, now_ms)? && !late_set_may_come(store.conn(), &d.owner, now_ms)? {
             txn(store, |tx, _| Ok(tx.execute("DELETE FROM mailbox_duty WHERE owner = ?1 AND state = ?2", params![&d.owner[..], RELEASED])?))?;
-            drop_owner_bucket(store, &d.owner);
+            // not the backup kept for it (§6.1): nobody is blocked or gone, and the owner may need it
+            let _ = store.relay().drop_bucket(BucketKind::Mailbox, &d.owner);
             changed = true;
         }
     }

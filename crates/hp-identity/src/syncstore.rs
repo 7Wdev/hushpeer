@@ -16,8 +16,8 @@
 //! **Bodies.** An op's body is applied to, and rebuilt from, the tables only for the kinds of
 //! [`BODY_KINDS`] so far: `ContactAdded`, `ContactPrekey`, `ContactUpdate`, `ContactRemoved`,
 //! `Block`, `Unblock`, `AksUpdate`, the invite kinds 8 to 11, `RequestDone`, `Setting`,
-//! `ConversationSetting`, `MailboxChoice`, `MailboxExclude`, `MailboxDuty` and `DeviceLabel`
-//! (steps 6b, 6d and opkinds; the mailbox rows in [`crate::mailbox_store`]; `body_at` builds
+//! `ConversationSetting`, `MailboxChoice`, `MailboxExclude`, `MailboxDuty`, `DeviceLabel` and
+//! `BackupPosted` (steps 6b, 6d, 6e and opkinds; the mailbox rows in [`crate::mailbox_store`]; `body_at` builds
 //! kinds 1 to 3, 8 to 10, 13 and 14 from the state here, [`body_now`] kinds 7, 15 and 17). `MailboxChoice` and `MailboxDuty` carry a key, sealed into their
 //! rows: applying an op ([`apply_op`], [`make_op`], [`receive`]) takes the store's sealer and an
 //! rng, and rebuilding one ([`rebuild`], [`waiting`]) takes the `Store`.
@@ -27,6 +27,10 @@
 //! needs"), so once its body is built the repair brings it again; an entry of such a kind (from a
 //! link transfer) is compared, but its op cannot be rebuilt and is skipped, as a `sync_gone` entry
 //! is. No op bytes are stored.
+//!
+//! **Backup posts** (`BackupPosted`, §6.1; orch, 2026-12-22): `sync_lww` keeps the newest op of the
+//! newest week, as for any key, and `backup_post` the last post of each own device, since a post
+//! that loses to a higher one can still cover a change of its maker. Neither is in the digest.
 //!
 //! Nothing here logs: key hashes, keys and account ids stay out of every trace.
 
@@ -54,9 +58,9 @@ use crate::syncrepair::{
 
 pub type Dev = [u8; DEVICE_ID_LEN];
 
-/// The kinds whose bodies the node applies and rebuilds (steps 6b, 6d and opkinds so far). Any
+/// The kinds whose bodies the node applies and rebuilds (steps 6b, 6d, 6e and opkinds so far). Any
 /// other kind is dropped without a `sync_lww` row (module docs).
-pub const BODY_KINDS: [u8; 18] = [
+pub const BODY_KINDS: [u8; 19] = [
     sync_kind::CONTACT_ADDED,
     sync_kind::CONTACT_PREKEY,
     sync_kind::CONTACT_UPDATE,
@@ -75,6 +79,7 @@ pub const BODY_KINDS: [u8; 18] = [
     sync_kind::MAILBOX_EXCLUDE,
     sync_kind::MAILBOX_DUTY,
     sync_kind::DEVICE_LABEL,
+    sync_kind::BACKUP_POSTED,
 ];
 
 /// What a body that carries a key needs to be stored: the store's sealer and an rng.
@@ -188,6 +193,12 @@ fn put_clock(tx: &Transaction<'_>, c: &SyncClock) -> Result<()> {
     Ok(())
 }
 
+/// The clock moves up to `to`, if it is lower (a restore, M5a §6.1).
+pub(crate) fn raise_clock(tx: &Transaction<'_>, to: u64) -> Result<()> {
+    let c = clock(tx)?;
+    put_clock(tx, &SyncClock::new(c.counter().max(to))?)
+}
+
 fn lww_id(conn: &Connection, kind: u8, key: &[u8]) -> Result<Option<OpId>> {
     let r: Option<(i64, Vec<u8>)> = conn.query_row("SELECT counter, device_id FROM sync_lww WHERE kind = ?1 AND key = ?2", params![kind, key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     r.map(|(c, d)| id_of(c, &d)).transpose()
@@ -231,6 +242,7 @@ pub fn key_of(id: &OpId, body: &SyncBody, own: &[u8; ACCOUNT_ID_LEN]) -> Option<
         SyncBody::RequestDone { request_id } => Some(request_id.to_vec()),
         SyncBody::Setting(s) => Some(vec![setting_id(s)?]),
         SyncBody::ConversationSetting { conv_id, .. } => Some(conv_id.to_vec()),
+        SyncBody::BackupPosted { week, .. } => Some(week.to_be_bytes().to_vec()),
         _ => None,
     }
 }
@@ -386,7 +398,7 @@ pub enum Effect {
     /// This account serves the owner now, or released it, or its row changed (§5.4): the router's
     /// duties are set again ([`crate::mailbox_store::duties`]).
     DutyChanged([u8; ACCOUNT_ID_LEN]),
-    /// A change without a node-side effect (an exclusion, a device label, a mailbox op that
+    /// A change without a node-side effect (an exclusion, a device label, a backup post, a mailbox op that
     /// changed nothing here).
     Other,
 }
@@ -503,7 +515,7 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], news: &mu
 
 /// The rows `account::block` deletes but the sessions and their numbers, which the caller does (its
 /// stored manifest stays, as there).
-fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<()> {
+pub(crate) fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<()> {
     for t in ["DELETE FROM prekey WHERE account_id = ?1", "DELETE FROM request WHERE requester_id = ?1"] {
         tx.execute(t, [&account[..]])?;
     }
@@ -843,6 +855,66 @@ fn block_gone(tx: &Transaction<'_>, hk: &SyncHashKey, mem: &mut RepairMemory, se
     }
 }
 
+/// An own device's last post of the backup to the mailboxes, from its `BackupPosted` op (§6.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackupPost {
+    pub id: OpId,
+    /// The week whose tags the pieces were put under.
+    pub week: u32,
+    /// When the full post was made; a retag's op repeats it.
+    pub posted_ms: u64,
+    /// The device's last full post: its op's counter and its time. Only a full post is dated in
+    /// its own week.
+    pub full: Option<(u64, u64)>,
+}
+
+/// The last post of each own device, this one included, the highest op first.
+pub fn backup_posts(conn: &Connection) -> Result<Vec<BackupPost>> {
+    type Row = (i64, Vec<u8>, u32, i64, Option<i64>, Option<i64>);
+    let mut st = conn.prepare("SELECT counter, device_id, week, posted_ms, full_counter, full_ms FROM backup_post ORDER BY counter DESC, device_id DESC")?;
+    let rows: Vec<Row> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<core::result::Result<_, _>>()?;
+    rows.into_iter()
+        .map(|(c, d, week, ms, fc, fm)| Ok(BackupPost { id: id_of(c, &d)?, week, posted_ms: ms.max(0) as u64, full: fc.zip(fm).map(|(c, m)| (c.max(0) as u64, m.max(0) as u64)) }))
+        .collect()
+}
+
+/// A `BackupPosted` op (module docs). One whose week is more than one ahead of this device's
+/// clock, or whose full post is dated after its own week, is ignored, and a row stored under a
+/// clock that ran fast goes: otherwise a device a year ahead would hold up every other device's
+/// posts for a year (orch). Of the weeks only the newest is kept.
+fn backup_posted(tx: &Transaction<'_>, id: &OpId, week: u32, posted_ms: u64, now_ms: u64) -> Result<Applied> {
+    let last = crate::backup::week_of(now_ms).saturating_add(1);
+    tx.execute("DELETE FROM sync_lww WHERE kind = ?1 AND key > ?2", params![sync_kind::BACKUP_POSTED, &last.to_be_bytes()[..]])?;
+    tx.execute("DELETE FROM backup_post WHERE week > ?1", [last])?;
+    let Ok(ms) = i64::try_from(posted_ms) else { return Ok(Applied::default()) };
+    if week > last || crate::backup::week_of(posted_ms) > week {
+        return Ok(Applied::default());
+    }
+    tx.execute(
+        "INSERT INTO backup_post (device_id, counter, week, posted_ms) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT (device_id) DO UPDATE SET counter = excluded.counter, week = excluded.week, posted_ms = excluded.posted_ms WHERE excluded.counter > counter",
+        params![&id.device_id[..], id.counter as i64, week, ms],
+    )?;
+    if crate::backup::week_of(posted_ms) == week {
+        // a full post, also one that arrives after its device's retag of it
+        tx.execute(
+            "UPDATE backup_post SET full_counter = ?2, full_ms = ?3 WHERE device_id = ?1 AND coalesce(full_counter, 0) < ?2",
+            params![&id.device_id[..], id.counter as i64, ms],
+        )?;
+    }
+    let key = week.to_be_bytes();
+    let newer_week = tx.query_row("SELECT 1 FROM sync_lww WHERE kind = ?1 AND key > ?2", params![sync_kind::BACKUP_POSTED, &key[..]], |_| Ok(())).optional()?.is_some();
+    let stored = !newer_week && lww_id(tx, sync_kind::BACKUP_POSTED, &key)?.is_none_or(|s| s < *id);
+    if stored {
+        tx.execute("DELETE FROM sync_lww WHERE kind = ?1", [sync_kind::BACKUP_POSTED])?;
+        tx.execute(
+            "INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (?1, ?2, ?3, ?4)",
+            params![sync_kind::BACKUP_POSTED, &key[..], id.counter as i64, &id.device_id[..]],
+        )?;
+    }
+    Ok(Applied { effect: Some(Effect::Other), stored, ..Applied::default() })
+}
+
 /// Applies `op` (§4.2, §4.4). `session` is the own device whose session it came over, `None` for
 /// an op made here. Mirrors [`crate::syncsm`]'s `apply`: the sender and the counter (the clock
 /// moves even if a later rule drops the op), the removal guard (with the send-back against
@@ -907,6 +979,9 @@ fn apply_op_in(
     let Some(key) = key_of(&op.id, &op.body, &own.account) else { return Ok(out) };
     if names_own(&op.body, &own.account) || !body_ok(&op.body) {
         return Ok(out);
+    }
+    if let SyncBody::BackupPosted { week, posted_ms } = op.body {
+        return backup_posted(tx, &op.id, week, posted_ms, now_ms);
     }
     // a Block or Unblock whose Unblock is gone (Q-S18); one made here is new and cannot be
     // (orch 7808489675 point 6), so a block needs no hash key
@@ -979,6 +1054,10 @@ fn apply_op_in(
         )?;
         out.stored = true;
         out.effect = Some(if changed { Effect::AksChanged } else { Effect::Other });
+        if changed {
+            // §6.1: the own set is in the backup; its maker posts it
+            crate::posting::heard(tx, &op.id.device_id, Some(op.id.counter), now_ms)?;
+        }
         return Ok(out);
     }
     if lww_id(tx, kind, &key)?.is_some_and(|s| s >= op.id) {
@@ -986,9 +1065,16 @@ fn apply_op_in(
     }
     put_row(tx, own, kind, &key, op, now_ms)?;
     out.stored = true;
+    // §6.1: only a reusable invite is in the backup, and not that it was used
+    let theirs = session.is_some() && op.id.device_id != own.device && crate::posting::changes_backup(kind);
+    let invite = if theirs { crate::posting::invite_decided(tx, &op.body)? } else { None };
     out.effect = apply_body(tx, own, &op.body, op.id.device_id != own.device, &mut Sealing { sealer, rng }, &mut out.mailbox, &mut out.contact, now_ms)?;
     for slot in std::mem::take(&mut out.mailbox.reassert) {
         remake(tx, own, sync_kind::MAILBOX_CHOICE, &[slot])?;
+    }
+    if theirs && (!crate::posting::about_invite(kind) || crate::posting::invite_decided(tx, &op.body)? != invite) {
+        // it waits for a post that covers it
+        crate::posting::heard(tx, &op.id.device_id, Some(op.id.counter), now_ms)?;
     }
     Ok(out)
 }
@@ -1373,6 +1459,24 @@ pub(crate) fn make_op_in(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut 
     Ok((id, applied))
 }
 
+/// [`next_id`], inside a transaction.
+pub(crate) fn next_id_in(tx: &Transaction<'_>, device: Dev) -> Result<OpId> {
+    let mut c = clock(tx)?;
+    let id = c.next(device)?;
+    put_clock(tx, &c)?;
+    Ok(id)
+}
+
+/// This device's `BackupPosted` op under an id taken before ([`next_id_in`]), since the blob holds
+/// it (§6.1): applied here, and waiting for the own other devices.
+pub(crate) fn put_backup_posted(tx: &Transaction<'_>, own: &OwnDevices, id: OpId, week: u32, posted_ms: u64, now_ms: u64) -> Result<()> {
+    backup_posted(tx, &id, week, posted_ms, now_ms)?;
+    for d in own.others() {
+        tx.execute("INSERT OR IGNORE INTO sync_pending (to_device, kind, key) VALUES (?1, ?2, ?3)", params![&d[..], sync_kind::BACKUP_POSTED, &week.to_be_bytes()[..]])?;
+    }
+    Ok(())
+}
+
 /// The user blocks `blocked` here (M1a §8.5, M5a §4.2): `account::block`'s rows and the `Block`
 /// op for the own other devices in one transaction (Stand-in's review of 6b, point 3), so no stop
 /// leaves a block that they never learn of; on any error nothing is stored. With no hash key yet
@@ -1493,6 +1597,12 @@ pub fn rebuild(store: &Store, kind: u8, key: &[u8]) -> Result<Option<SyncOp>> {
         sync_kind::AKS_UPDATE | sync_kind::MAILBOX_CHOICE | sync_kind::MAILBOX_DUTY => {
             let Some(b) = body_now(store, kind, key)? else { return Ok(None) };
             b
+        }
+        sync_kind::BACKUP_POSTED => {
+            // `None` on a device linked since: the link copies the row, not the post behind it
+            let r: Option<i64> = conn.query_row("SELECT posted_ms FROM backup_post WHERE device_id = ?1 AND counter = ?2", params![&d[..], c], |r| r.get(0)).optional()?;
+            let Some(ms) = r else { return Ok(None) };
+            SyncBody::BackupPosted { week: u32::from_be_bytes(arr(key, "sync key")?), posted_ms: ms.max(0) as u64 }
         }
         _ => return Ok(None),
     };

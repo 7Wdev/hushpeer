@@ -914,7 +914,7 @@ A stop between the manifest's transaction and the claims' leaves a claim unprove
 ### 8.1 Address key set
 
 - **Content**: `tag_key`, `addr_key`, `intro_key` (32 B each, random) and `mbox_key_i` (32 B each, `0..=5`; none in M1).
-- **Versions**: `aks_version` (u64) starts at 1 and increases by 1 per rotation.
+- **Versions**: `aks_version` (u64) starts at 1 and increases by 1 per rotation. A restored account's first set starts at `now_s` (A2; M5a §6.1): contacts may hold a set of the lost device.
 - **When a new set is used**: `effective_epoch` is the tag epoch (`now_s / 86400`) at rotation. The new set is used for sending tags from rotation on.
 
 ### 8.2 Rotation and batching (pure, `rotation_tick(now_ms)`)

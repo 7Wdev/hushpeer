@@ -566,6 +566,8 @@ impl Engine {
             let own = live.account.account_id;
             live.id_missed.retain(|(a, d, ..)| a != &own || d != &r.device_id);
         }
+        // M5a §6.1: the manifest's version is in the backup, and the new device waits for this post
+        live.backup_changed();
         live.dirty = true;
         // the new device is an own device now: hp-net's list of devices has it (6b's repair)
         self.net_sync();
@@ -1387,6 +1389,21 @@ mod revoke_race_tests {
         assert!(x.has(|e| matches!(e, Event::DeviceRevoked { device, .. } if device.0 == r)), "{:?}", x.log);
         assert!(!x.lists(&r) && x.manifest().revoked.contains(&r) && x.lists(&n));
         assert!(!x.has(|e| matches!(e, Event::LinkFailed { .. })), "{:?}", x.log);
+    }
+
+    /// M5a §6.1: a link changes the backup (the manifest's floor), and the new device leaves that
+    /// post to this one: it is looked at right after the commit point, not an hour later.
+    #[test]
+    fn a_link_is_looked_at_for_the_backup_at_once() {
+        let rt = runtime();
+        let mut x = Race::new(&rt);
+        let live = x.eng.live.as_mut().unwrap();
+        live.backup_dirty = false;
+        *live.poster.looks() = false;
+        x.stored();
+        assert!(x.added().is_some(), "the commit point");
+        let live = x.eng.live.as_mut().unwrap();
+        assert!(live.backup_dirty && *live.poster.looks());
     }
 
     /// The new device itself is removed right after it was linked, its copy still open: the copy

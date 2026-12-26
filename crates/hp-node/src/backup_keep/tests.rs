@@ -2,7 +2,7 @@ use super::*;
 use hp_crypto::test_rng::TestRng;
 use hp_identity::Account;
 use hp_platform::{InMemoryVault, NoAuth};
-use hp_store::BucketKind;
+use hp_store::{BucketKind, Store};
 use hp_wire::consts::{BACKUP_PIECES_MAX, BACKUP_PIECE_DATA_MAX};
 
 const T0: u64 = 1_800_000_000_000;
@@ -50,7 +50,7 @@ fn h(week: u32, post_ms: u64, count: u8) -> MailboxBackupHeld {
 
 impl World {
     fn piece(&mut self, link: u64, d: &Dev, ms: u64, p: MailboxBackup, quota: Option<u64>, now: u64) -> Option<MailboxBackupHeld> {
-        self.k.piece(&mut PieceSets(&mut self.store), link, (&OWNER, d), ms, p, quota, now).unwrap()
+        self.k.piece(self.store.relay(), link, (&OWNER, d), ms, p, quota, now).unwrap()
     }
     /// A whole post on link `link`: the one answer, which comes with its last piece.
     fn send(&mut self, link: u64, d: &Dev, ms: u64, ps: Vec<MailboxBackup>, now: u64) -> MailboxBackupHeld {
@@ -62,7 +62,7 @@ impl World {
     }
     fn retag(&mut self, ms: u64, from: u32, to: u32, n: u8, serving: bool, now: u64) -> MailboxBackupHeld {
         let r = MailboxBackupRetag { from_week: from, to_week: to, piece_tags: (0..n).map(|i| tag(to, i)).collect() };
-        self.k.retag(&mut PieceSets(&mut self.store), &OWNER, ms, &r, serving, now).unwrap()
+        self.k.retag(self.store.relay(), &OWNER, ms, &r, serving, now).unwrap()
     }
     /// The blob a restorer gets under `week`'s tags.
     fn blob(&mut self, week: u32, now: u64) -> Option<Vec<u8>> {
@@ -217,9 +217,9 @@ fn a_ninth_post_at_once_is_not_kept_but_answered() {
     let owner = |i: u64| [i as u8 + 0x20; 32];
     let first = |w: &mut World, link: u64| {
         let p = post(wk, link as u8, 2).remove(0);
-        assert_eq!(w.k.piece(&mut PieceSets(&mut w.store), link, (&owner(link), &D1), T0, p, Some(Q), T0).unwrap(), None);
+        assert_eq!(w.k.piece(w.store.relay(), link, (&owner(link), &D1), T0, p, Some(Q), T0).unwrap(), None);
     };
-    let last = |w: &mut World, link: u64| w.k.piece(&mut PieceSets(&mut w.store), link, (&owner(link), &D1), T0, post(wk, link as u8, 2).remove(1), Some(Q), T0).unwrap().unwrap();
+    let last = |w: &mut World, link: u64| w.k.piece(w.store.relay(), link, (&owner(link), &D1), T0, post(wk, link as u8, 2).remove(1), Some(Q), T0).unwrap().unwrap();
     for l in 0..9 {
         first(&mut w, l);
     }
@@ -247,7 +247,7 @@ fn one_owner_never_takes_the_places_of_the_others() {
     }
     let other = [0xB; 32];
     let p = post(wk, 0x77, 2);
-    let got: Vec<_> = p.into_iter().map(|p| w.k.piece(&mut PieceSets(&mut w.store), 20, (&other, &D2), T0, p, Some(Q), T0).unwrap()).collect();
+    let got: Vec<_> = p.into_iter().map(|p| w.k.piece(w.store.relay(), 20, (&other, &D2), T0, p, Some(Q), T0).unwrap()).collect();
     assert_eq!(got, [None, Some(h(wk, T0, 2))], "another owner's post is stored");
     assert_eq!(w.piece(0, &D1, T0, ps[0].remove(0), Some(Q), T0), Some(MailboxBackupHeld::NONE), "one that gave its place up is answered");
     assert_eq!(w.piece(7, &D1, T0 + 7, ps[7].remove(0), Some(Q), T0), Some(h(wk, T0 + 7, 2)), "the newest is stored");
@@ -261,7 +261,7 @@ fn a_quiet_post_gives_its_place_up_and_a_slow_one_keeps_it() {
     let mut w = world("quiet");
     let wk = week_of(T0);
     let owner = |i: u64| [i as u8 + 0x20; 32];
-    let put = |w: &mut World, l: u64, i: usize, at: u64| w.k.piece(&mut PieceSets(&mut w.store), l, (&owner(l), &D1), T0, post(wk, l as u8, 5).remove(i), Some(Q), at).unwrap();
+    let put = |w: &mut World, l: u64, i: usize, at: u64| w.k.piece(w.store.relay(), l, (&owner(l), &D1), T0, post(wk, l as u8, 5).remove(i), Some(Q), at).unwrap();
     for l in 0..8 {
         assert_eq!(put(&mut w, l, 0, T0 + l), None);
     }
@@ -284,31 +284,19 @@ fn a_quiet_post_gives_its_place_up_and_a_slow_one_keeps_it() {
     }
 }
 
-/// Until the relay store has whole sets: a stop at any step of the change leaves the old set, the
-/// new one, or none, never a mixture that is taken for a set.
+/// Orch (7979640697): a set that came while this mailbox's clock ran fast keeps no later post out,
+/// and a post dated after its own week is refused.
 #[test]
-fn a_stop_while_a_set_is_filed_never_leaves_a_mixture_that_counts() {
-    let mut w = world("stop");
+fn a_set_held_from_a_fast_clock_gives_way_and_a_post_dated_after_its_week_does_not_come() {
+    let mut w = world("fast");
     let wk = week_of(T0);
-    w.send(1, &D1, T0, post(wk, 1, 3), T0);
-    // the row is gone, and one piece of three was replaced: a stop in the middle of `store_set`
-    let mut sets = PieceSets(&mut w.store);
-    sets.write_row(&OWNER, None).unwrap();
-    let p = post(wk, 2, 3).remove(1);
-    sets.0.relay().store_piece(&OWNER, Q, wk, 1, &p.piece_tag, &p.piece.encode().unwrap(), T0, hold_until(wk)).unwrap();
-    assert!(sets.held_set(&OWNER, T0).unwrap().is_none());
-    assert_eq!(w.retag(T0, wk, wk + 1, 3, true, T0), MailboxBackupHeld::NONE);
-    assert_eq!(w.send(1, &D1, T0 + 1, post(wk, 3, 2), T0), h(wk, T0 + 1, 2));
+    let week_ms = 7 * 24 * HOUR;
+    let far = T0 + 5 * week_ms;
+    assert_eq!(w.send(1, &D1, far, post(wk + 5, 1, 2), far), h(wk + 5, far, 2));
+    // the clock is right again
+    assert_eq!(w.send(1, &D1, T0 + week_ms, post(wk, 2, 2), T0), h(wk + 5, far, 2), "dated in the next week");
+    assert_eq!(w.send(1, &D1, T0, post(wk, 3, 2), T0), h(wk, T0, 2));
     assert_eq!(w.filled(wk), Some(3));
-    // a stop between a retag's pieces and its row: the retag again finds them moved
-    let tags = [tag(wk + 1, 0), tag(wk + 1, 1)];
-    assert!(w.store.relay().retag_pieces(&OWNER, wk, wk + 1, &tags, hold_until(wk + 1)).unwrap());
-    assert_eq!(w.retag(T0 + 1, wk, wk + 1, 2, true, T0), h(wk + 1, T0 + 1, 2));
-    // the bucket went (a block): nothing is held, and the row goes too
-    w.store.relay().drop_bucket(BucketKind::Recovery, &OWNER).unwrap();
-    assert_eq!(w.retag(T0 + 1, wk + 1, wk + 2, 2, true, T0), MailboxBackupHeld::NONE);
-    let rows: i64 = w.store.conn().query_row("SELECT count(*) FROM settings WHERE key LIKE 'mailbox_backup:%'", [], |r| r.get(0)).unwrap();
-    assert_eq!(rows, 0);
 }
 
 #[test]

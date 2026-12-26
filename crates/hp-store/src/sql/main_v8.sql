@@ -88,8 +88,55 @@ CREATE TABLE contact_presence (      -- ALGORITHMS §10 inputs, 14 days
   hours BLOB NOT NULL CHECK (length(hours) = 42), meets BLOB NOT NULL CHECK (length(meets) = 14),
   unmetered BLOB NOT NULL CHECK (length(unmetered) = 42), ring_hour INTEGER NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
-CREATE TABLE backup_state (id INTEGER PRIMARY KEY CHECK (id = 1),
-  last_week INTEGER, last_post_ms INTEGER, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_state (          -- §6.1: what the last post known here held, as digests of the contents
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  user_digest BLOB CHECK (user_digest IS NULL OR length(user_digest) = 32),      -- what the user decides
+  drift_digest BLOB CHECK (drift_digest IS NULL OR length(drift_digest) = 32),   -- what moves by itself (contacts' sets)
+  pieces INTEGER,                          -- how many pieces it has, for a retag; the three NULL: linked, no post known yet
+  seen_user BLOB NOT NULL CHECK (length(seen_user) = 32),   -- the user digest that posts and other devices' changes explain
+  full_counter INTEGER,                    -- the op of this device's last full post
+  drift_since_ms INTEGER,                  -- since when drift_digest is known to differ
+  ver INTEGER NOT NULL DEFAULT 1,
+  CHECK ((user_digest IS NULL) = (drift_digest IS NULL) AND (user_digest IS NULL) = (pieces IS NULL)));
+CREATE TABLE backup_heard (          -- §6.1: another own device's change that no post is known to cover
+  maker BLOB PRIMARY KEY CHECK (length(maker) = 16), counter INTEGER,   -- its last op; NULL: it came without one
+  heard_ms INTEGER NOT NULL,               -- when the first of it was applied here
+  known_counter INTEGER, known_device BLOB CHECK (known_device IS NULL OR length(known_device) = 16),   -- the highest full post known then
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_post (           -- §6.1 (step 6e, in place): each own device's last BackupPosted op
+  device_id BLOB PRIMARY KEY CHECK (length(device_id) = 16), counter INTEGER NOT NULL CHECK (counter >= 1),
+  week INTEGER NOT NULL, posted_ms INTEGER NOT NULL,
+  full_counter INTEGER, full_ms INTEGER,   -- its last full post: a retag covers no change
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_out (            -- §6.1 (step 6e, in place): the full post this device is handing to its mailboxes; the row
+  id INTEGER PRIMARY KEY CHECK (id = 1),   -- goes once every active one confirmed it, or another post took its place
+  counter INTEGER NOT NULL, device_id BLOB NOT NULL CHECK (length(device_id) = 16),   -- its op's id, which the blob holds
+  post_ms INTEGER NOT NULL, week INTEGER NOT NULL,
+  user_digest BLOB NOT NULL CHECK (length(user_digest) = 32), drift_digest BLOB NOT NULL CHECK (length(drift_digest) = 32),
+  pieces INTEGER NOT NULL, sealed BLOB NOT NULL,
+  announced INTEGER NOT NULL,              -- 1 once a mailbox confirmed it and its BackupPosted op is made
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_retag (          -- §6.1: this device's retag of the post made at post_ms, until every active mailbox confirmed it
+  id INTEGER PRIMARY KEY CHECK (id = 1), post_ms INTEGER NOT NULL,
+  from_week INTEGER NOT NULL, to_week INTEGER NOT NULL CHECK (to_week > from_week), ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_mailbox (        -- §6.1: the post each mailbox last confirmed to this device, and the week it is under
+  account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
+  post_ms INTEGER NOT NULL, week INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
+-- §6.3 step 1 (step 6e, in place; orch 2026-12-22): a restore whose search for backups is under way.
+-- The row is written with the restored account and deleted in the transaction that ends the search.
+CREATE TABLE restore_state (id INTEGER PRIMARY KEY CHECK (id = 1),
+  deadline_ms INTEGER NOT NULL,            -- when the search ends
+  seq INTEGER CHECK (seq IS NULL OR seq >= 1), seq_device BLOB CHECK (seq_device IS NULL OR length(seq_device) = 16),
+  made_week INTEGER,                       -- the order and week of the blob the restore stands on; NULL: none found yet
+  base_sealed BLOB,                        -- that blob without the user's decisions, for the merge of a newer one
+  newer_sealed BLOB,                       -- a newer blob that waits for the account slot to be unlocked
+  v1_blocks BLOB NOT NULL DEFAULT x'' CHECK (length(v1_blocks) % 36 = 0),   -- blocks only a version 1 copy brought: week (4, BE) ‖ account_id
+  ver INTEGER NOT NULL DEFAULT 1,
+  CHECK ((seq IS NULL) = (seq_device IS NULL) AND (seq IS NULL) = (made_week IS NULL) AND (seq IS NULL) = (base_sealed IS NULL)));
+CREATE TABLE restored_device (       -- §6.3 step 6: the devices of the contacts a restore's blob brought, as the blob names them; they go
+  account_id BLOB NOT NULL CHECK (length(account_id) = 32), device_id BLOB NOT NULL CHECK (length(device_id) = 16),   -- with the contact
+  until_epoch INTEGER NOT NULL,            -- last epoch kept: RESTORE_BEACON_HOLD, as the blob's own key set
+  ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (account_id, device_id)) WITHOUT ROWID;
 CREATE TABLE sync_tombstone_contact (account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
   until_ms INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE rotation_unsent (       -- own keys rotated whose notice to contacts is not yet in the outbox

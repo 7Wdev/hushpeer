@@ -470,7 +470,10 @@ pub fn contents_v2(store: &Store, account: &Account, seq: u64, seq_device: [u8; 
         let s: [u8; 4] = v.as_slice().try_into().map_err(|_| IdentityError::Corrupt("disappear_default"))?;
         settings.push(Setting::DisappearDefault(u32::from_be_bytes(s)));
     }
-    settings.push(Setting::DisplayName(UserText(account.display_name.clone().into_bytes())));
+    // from the table: an own device's op changes it there first, in the transaction whose
+    // difference is that device's change (`posting::heard`)
+    let name: String = store.conn().query_row("SELECT display_name FROM account WHERE id = 1", [], |r| r.get(0))?;
+    settings.push(Setting::DisplayName(UserText(name.into_bytes())));
     let manifest_floor = crate::account::load_manifest(store, &account.account_id)?.map_or(0, |(m, _)| m.version);
     Ok(AccountBackupV2 { seq, seq_device, made_week: week_of(now_ms), own_aks, contacts, blocks, mailboxes, invites, invite_prekeys, settings, manifest_floor, left_out })
 }
@@ -564,6 +567,7 @@ pub fn restore_blocklist(store: &mut Store, b: &Backup, now_ms: u64) -> Result<u
         for a in &b.blocked {
             added += tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, 1)", params![&a[..], now_ms as i64])?;
             crate::mailbox_store::end_duty(tx, a)?;
+            crate::account::end_join(tx, a)?;
         }
         Ok::<_, IdentityError>(added)
     })?;
