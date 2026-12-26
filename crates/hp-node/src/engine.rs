@@ -6257,6 +6257,8 @@ impl Live {
                 if let Ok(h) = MailboxBackupHeld::decode(&b.payload)
                     && self.is_active_mailbox(&owner)
                 {
+                    // the same post may go to that device again now
+                    self.backups.answered(&b.from);
                     self.on_backup_confirmed(&owner, h.week, h.post_ms, h.count, now);
                 }
                 return;
@@ -6286,9 +6288,9 @@ impl Live {
     fn on_backup_confirmed(&mut self, from: &[u8; 32], week: u32, post_ms: u64, count: u8, now: u64) {
         #[cfg(test)]
         self.backup_held.insert(*from, hp_wire::sync::MailboxBackupHeld { week, post_ms, count });
-        match self.poster.confirmed(&mut self.store, &self.account, from, (week, post_ms, count), now) {
-            Ok(taken) => trace(format_args!("backup post confirmed: {taken}")),
-            Err(e) => trace(format_args!("backup post confirmation: {e:?}")),
+        match self.poster.answered(&mut self.store, &self.account, from, (week, post_ms, count), now) {
+            Ok(holds) => trace(format_args!("backup post: a mailbox holds it: {holds}")),
+            Err(e) => trace(format_args!("backup post, an answer: {e:?}")),
         }
     }
 

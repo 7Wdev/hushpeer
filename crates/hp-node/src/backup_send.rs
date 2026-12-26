@@ -39,6 +39,8 @@ struct Transfer {
     window: Vec<Object>,
     /// The link still has frames of the last window.
     busy: bool,
+    /// All of it went, and the mailbox answered: if that was no, the same may go again.
+    answered: bool,
 }
 
 /// The transfers of one loaded account.
@@ -51,15 +53,16 @@ pub(crate) struct Transfers {
 
 impl Transfers {
     /// `objects` (a whole post or one retag, made at `sent_ms`) is to go to mailbox device `to` on
-    /// `link`, in place of whatever still waits for it. Nothing if they went on this link already.
+    /// `link`, in place of whatever still waits for it. Nothing if they went on this link already
+    /// and the mailbox did not answer yet.
     pub fn start(&mut self, to: Dev, link: u64, sent_ms: u64, objects: &[Object]) {
         let Some(head) = objects.first() else { return };
-        if self.by_dev.get(&to).is_some_and(|t| t.link == link && t.sent_ms == sent_ms && t.head == *head) {
+        if self.by_dev.get(&to).is_some_and(|t| t.link == link && t.sent_ms == sent_ms && t.head == *head && !t.answered) {
             return;
         }
         // frames of an older post may still be on their way there
         let busy = self.by_dev.get(&to).is_some_and(|t| t.link == link && t.busy);
-        self.by_dev.insert(to, Transfer { link, sent_ms, head: head.clone(), queue: objects.iter().cloned().collect(), window: Vec::new(), busy });
+        self.by_dev.insert(to, Transfer { link, sent_ms, head: head.clone(), queue: objects.iter().cloned().collect(), window: Vec::new(), busy, answered: false });
     }
 
     /// The next objects to seal, for a device whose link has room: at most [`WINDOW`].
@@ -73,6 +76,14 @@ impl Transfers {
     /// Whether `to` is being sent something, or was on its present link.
     pub fn has(&self, to: &Dev) -> bool {
         self.by_dev.contains_key(to)
+    }
+
+    /// Mailbox device `to` said what it holds. An answer that comes before all of the present
+    /// transfer has left is about an earlier one.
+    pub fn answered(&mut self, to: &Dev) {
+        if let Some(t) = self.by_dev.get_mut(to) {
+            t.answered |= t.queue.is_empty() && t.window.is_empty();
+        }
     }
 
     /// Nothing can be sealed for `to` (no session): given up until it is handed over again.
@@ -171,5 +182,29 @@ mod tests {
         assert!(!t.low_sent(7) && t.low_sent(8));
         t.give_up(&n);
         assert!(t.next().is_none() && !t.has(&n));
+    }
+
+    /// The same post goes twice on one link only after an answer to the whole of it.
+    #[test]
+    fn a_post_goes_again_on_its_link_after_an_answer_only() {
+        let mut t = Transfers::default();
+        let p = post(1, WINDOW as u8 + 1);
+        t.start(M, 7, 10, &p);
+        t.answered(&M);
+        assert!(t.next().is_some());
+        t.answered(&M);
+        t.committed(true);
+        t.answered(&M);
+        t.start(M, 7, 10, &p);
+        assert_eq!(t.waiting(&M), 1, "answers to something else: it goes on");
+        t.low_sent(7);
+        assert!(t.next().is_some());
+        t.committed(true);
+        t.low_sent(7);
+        t.start(M, 7, 10, &p);
+        assert_eq!(t.waiting(&M), 0);
+        t.answered(&M);
+        t.start(M, 7, 10, &p);
+        assert_eq!(t.waiting(&M), p.len());
     }
 }

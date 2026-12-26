@@ -594,13 +594,17 @@ fn a_blocked_owners_backup_is_not_kept() {
 
 /// The backup of a blocked account cannot be deleted at that moment: the block counts all the same,
 /// with all that follows from it, and the deletion is owed. The upkeep makes up for it, also after a
-/// stop between the two, and touches nobody else's.
+/// stop between the two, and touches no contact's. One of an account that is no contact any more, nor
+/// served here, goes too.
 #[test]
 fn a_block_counts_though_the_backup_cannot_be_deleted_yet() {
     let (mut e, mut n, _c) = posted_pair("po-owed", 1_600);
     for d in [&mut e, &mut n] {
-        for owner in [50, 51, 60] {
+        for owner in [50, 51, 60, 70] {
             keep_backup(&mut d.node.store, owner, T0);
+        }
+        for contact in [51u8, 60] {
+            d.node.store.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'X', 'x', 0)", [&[contact; 32][..]]).unwrap();
         }
         d.node.store.relay().fail_drops_for_test(true).unwrap();
     }
@@ -614,11 +618,12 @@ fn a_block_counts_though_the_backup_cannot_be_deleted_yet() {
     assert!(e.blocks().contains(&50) && e.blocks().contains(&51) && n.blocks().contains(&50));
     assert!(keeps_backup(&mut e.node.store, 50, T0 + 2) && keeps_backup(&mut n.node.store, 50, T0 + 2), "control: still there");
     assert!(mailbox_store::drop_ownerless_backups(&mut e.node.store).is_err(), "it still fails: owed");
-    for (d, owed) in [(&mut e, 2), (&mut n, 1)] {
+    for (d, owed) in [(&mut e, 3), (&mut n, 2)] {
         let s = &mut d.node.store;
         s.relay().fail_drops_for_test(false).unwrap();
         assert_eq!(mailbox_store::drop_ownerless_backups(s).unwrap(), owed);
-        assert_eq!((keeps_backup(s, 50, T0 + 3), keeps_backup(s, 51, T0 + 3), keeps_backup(s, 60, T0 + 3)), (false, owed == 1, true));
+        assert_eq!((keeps_backup(s, 50, T0 + 3), keeps_backup(s, 51, T0 + 3), keeps_backup(s, 60, T0 + 3)), (false, owed == 2, true));
+        assert!(!keeps_backup(s, 70, T0 + 3), "neither a contact nor served");
         assert_eq!(mailbox_store::drop_ownerless_backups(s).unwrap(), 0);
     }
 }

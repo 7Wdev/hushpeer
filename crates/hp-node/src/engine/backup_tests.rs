@@ -5,11 +5,12 @@ use super::*;
 use crate::backup_send::{Object, WINDOW};
 use crate::power::SimulatedPower;
 use hp_crypto::test_rng::TestRng;
-use hp_identity::backup::week_of;
+use hp_identity::backup::{week_of, RecoveryKeys};
 use hp_link::LinkKind;
 use hp_platform::{InMemoryVault, NoAuth};
-use hp_wire::backup::BackupPiece;
+use hp_wire::backup::{AccountBackupV2, BackupPiece};
 use hp_wire::consts::{BACKUP_PIECES_MAX, BACKUP_PIECE_DATA_MAX};
+use hp_wire::devrecord::Setting;
 use hp_wire::sync::{MailboxAsk, MailboxBackup, MailboxBackupHeld, MailboxBackupRetag};
 use hp_wire::SecretKey32;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -510,4 +511,131 @@ fn a_post_goes_through_the_links_writer() {
     assert!(windows <= 21usize.div_ceil(WINDOW), "one `LowSent` per window: {windows}");
     a.shutdown();
     b.shutdown();
+}
+
+// ------------------------------------------------------------------ the posting over all of it
+
+/// What M holds of E's backup, opened as a restoring device would: by its tags.
+fn opened(p: &mut Pair, keys: &RecoveryKeys) -> AccountBackupV2 {
+    let (ek, now) = (p.e.key().0, p.clock.now_ms());
+    let store = &mut p.m.live().store;
+    let h = store.relay().held_set(&ek, now).unwrap().unwrap();
+    let tags = keys.piece_tags(h.week, usize::from(h.count)).unwrap();
+    let pieces: Vec<BackupPiece> = tags.iter().map(|t| BackupPiece::decode(&store.relay().piece_by_tag(t, now).unwrap().unwrap()).unwrap()).collect();
+    AccountBackupV2::decode(&keys.open_v2(&ek, &BackupPiece::join(&pieces).unwrap()).unwrap()).unwrap()
+}
+
+/// The account slot was unlocked in this run, so the posting has its keys; link 7 is up and E past
+/// the start's delay. Its first post is at M.
+fn posting(name: &str, seed: u64) -> (Pair, RecoveryKeys, u64) {
+    let mut p = pair(name, seed);
+    let live = p.e.e.live.as_mut().unwrap();
+    let root = live.account.root_seed(&live.store, &mut *p.e.e.plat.vault, &mut NoAuth).unwrap();
+    live.recovery = Some(RecoveryKeys::derive(&root));
+    let keys = RecoveryKeys::derive(&root);
+    p.link(7);
+    p.tick(T0);
+    p.run(7);
+    assert_eq!(p.m.pieces_held(), 0, "not in the first minute");
+    let t = T0 + 61_000;
+    assert!(p.post_at(t) > 0);
+    assert_eq!(p.heard().map(|h| (h.week, h.post_ms)), Some((week_of(t), t)));
+    (p, keys, t)
+}
+
+impl Pair {
+    /// E's driver tick at `now`.
+    fn tick(&mut self, now: u64) {
+        self.clock.0.store(now, Ordering::Relaxed);
+        self.e.e.tick(now);
+    }
+    /// A tick at `now`, and all that follows on link 7: how many frames of a backup went.
+    fn post_at(&mut self, now: u64) -> usize {
+        self.tick(now);
+        self.run(7)
+    }
+    /// E's `backup_mailbox` row: the post, its name at M, its week.
+    fn confirmed(&mut self) -> Option<(u64, u64, u32)> {
+        let row = self.e.live().store.conn().query_row("SELECT post_ms, sent_ms, week FROM backup_mailbox", [], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get(2)?)));
+        row.optional().unwrap()
+    }
+    /// The post that E's `BackupPosted` op names: its week and time.
+    fn op(&mut self) -> Option<(u32, u64)> {
+        hp_identity::syncstore::backup_posts(self.e.live().store.conn()).unwrap().first().map(|x| (x.week, x.posted_ms))
+    }
+}
+
+/// M5a §6.1, end to end: what the owner changes is in the mailbox's store after the next tick, and
+/// the mailbox's answer makes the op. Then nothing more goes, and nothing of it was a bundle.
+#[test]
+fn an_owners_change_reaches_the_mailboxs_store_and_the_mailbox_answers() {
+    let (mut p, keys, t) = posting("owner", 391);
+    let (wk, m) = (week_of(t), p.m.key().0);
+    let b = opened(&mut p, &keys);
+    assert_eq!((b.mailboxes.len(), b.mailboxes[0].account_id), (1, m));
+    assert!(!b.settings.contains(&Setting::ReadReceipts(false)));
+    assert_eq!((p.confirmed(), p.op()), (Some((t, t, wk)), Some((wk, t))));
+    let (rows, seq) = (p.outbox(), b.seq);
+    p.e.e.command(1, Command::SetSetting(api::Setting::ReadReceipts(false)));
+    assert_eq!(p.post_at(t + HOUR - 1_000), 0, "one post an hour");
+    let t = t + HOUR;
+    assert!(p.post_at(t) > 0);
+    let b = opened(&mut p, &keys);
+    assert!(b.settings.contains(&Setting::ReadReceipts(false)) && b.seq > seq);
+    assert_eq!((p.confirmed(), p.op()), (Some((t, t, wk)), Some((wk, t))));
+    assert_eq!(p.post_at(t + 2 * HOUR), 0);
+    p.unlink(7);
+    p.link(7);
+    assert_eq!(p.post_at(t + 3 * HOUR), 0, "nor on another link");
+    assert_eq!(p.outbox(), rows, "never a bundle");
+}
+
+/// The week turns: the pieces move to its tags. A mailbox that lost them refuses that, and gets
+/// the whole post on the same link; one that refuses the post too gets it again an hour later,
+/// still on that link.
+#[test]
+fn the_weekly_retag_and_a_mailbox_that_lost_the_backup() {
+    let (mut p, keys, t) = posting("weekly", 401);
+    let (wk, ek, count) = (week_of(t), p.e.key().0, p.heard().unwrap().count);
+    let turn = |k: u32| T0 + u64::from(k) * 7 * 24 * HOUR;
+    assert!(p.post_at(turn(1)) <= 2, "one retag, no piece");
+    assert_eq!((p.heard(), p.confirmed(), p.op()), (held(wk + 1, t, count), Some((t, t, wk + 1)), Some((wk + 1, t))));
+    assert_eq!(opened(&mut p, &keys).made_week, wk);
+    p.m.live().store.relay().drop_bucket(BucketKind::Recovery, &ek).unwrap();
+    p.post_at(turn(2));
+    assert_eq!((p.heard(), p.confirmed()), (held(0, 0, 0), None));
+    assert!(p.post_at(turn(2) + 1_000) > 2);
+    assert_eq!((p.heard(), p.confirmed()), (held(wk + 2, t, count), Some((t, t, wk + 2))));
+    opened(&mut p, &keys);
+    // it serves nobody for a while
+    let serves = |p: &mut Pair, state: u8| p.m.live().store.conn().execute("UPDATE mailbox_duty SET state = ?1 WHERE owner = ?2", params![state, &ek[..]]).unwrap();
+    p.m.live().store.relay().drop_bucket(BucketKind::Recovery, &ek).unwrap();
+    serves(&mut p, 2);
+    let at = turn(3);
+    p.post_at(at);
+    assert!(p.post_at(at + 1_000) > 2, "the whole post, refused");
+    assert_eq!((p.heard(), p.confirmed()), (held(0, 0, 0), None));
+    serves(&mut p, 1);
+    assert_eq!(p.post_at(at + HOUR / 2), 0, "not before the next batch");
+    assert!(p.post_at(at + HOUR + 2_000) > 2);
+    assert_eq!((p.heard(), p.confirmed()), (held(wk + 3, t, count), Some((t, t, wk + 3))));
+    opened(&mut p, &keys);
+}
+
+/// Another device of E's, whose clock is three days ahead, posted to M. E's next post is refused,
+/// and goes again at once under the time after that one.
+#[test]
+fn a_change_gets_past_a_set_from_a_fast_clock() {
+    let (mut p, keys, t) = posting("fast", 411);
+    let (ek, fast) = (p.e.key().0, t + 3 * 24 * HOUR);
+    let at = t + HOUR;
+    let set = [([9; 8], vec![9; 50])];
+    assert!(p.m.live().store.relay().store_set(&ek, 100 << 20, week_of(fast), fast, &[0xF; 16], &set, at, at + 90 * 24 * HOUR).unwrap().0);
+    p.e.e.command(1, Command::SetSetting(api::Setting::ReadReceipts(false)));
+    p.post_at(at);
+    assert_eq!(p.heard(), held(week_of(fast), fast, 1));
+    p.post_at(at + 1_000);
+    assert_eq!(p.heard().map(|h| (h.week, h.post_ms)), Some((week_of(fast), fast + 1)));
+    assert!(opened(&mut p, &keys).settings.contains(&Setting::ReadReceipts(false)));
+    assert_eq!((p.confirmed(), p.op()), (Some((at, fast + 1, week_of(fast))), Some((week_of(at), at))), "the op has the post's own time");
 }

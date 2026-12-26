@@ -1,6 +1,6 @@
 //! M5a §6.1 (step 6e): when this device posts the account's backup to the mailboxes, what it
-//! hands over to each, and what each has confirmed. What a post held and which changes no post
-//! covers yet are `hp_identity::posting`'s; the sending is the mailbox driver's (6d), behind
+//! hands over to each, and what each says that it holds. What a post held and which changes no
+//! post covers yet are `hp_identity::posting`'s; the sending is the engine's, behind
 //! [`Mailboxes`].
 //!
 //! **When.** A check compares the contents with the last post's: soon after the start, when a
@@ -21,7 +21,20 @@
 //! mailbox gets the same one. It goes to each mailbox once per route, until that mailbox confirms
 //! it. `BackupPosted` is made in the transaction that stores the **first** confirmation: before
 //! that no mailbox may hold the post, and the other own devices must not stand down for it.
-//! A newer post, made here or known by its op, ends it.
+//! A newer post, made here or known by its op, ends it. Until then the blob stays, also when every
+//! mailbox has it (orch, 7969634348): one that loses it gets it again.
+//!
+//! **A mailbox that says it holds another set, or none** ([`Poster::answered`]), does not hold the
+//! post. A refused retag is followed by the whole post at once, if its blob is here; a refused post
+//! goes again one `KEY_ROTATION_BATCH` later, not with every new link. At most one try per post and
+//! week follows an answer at once, so no answer can drive a loop.
+//!
+//! **Behind a set from the future** (orch, 8023138057). A mailbox takes a post up to a week ahead
+//! of its clock, and refuses all lower ones after it: the account's devices with a right clock
+//! would be shut out until then. So to a mailbox whose set is not below the post, and at most a
+//! week ahead of this device's clock, the same blob goes under a later name ([`Name`]):
+//! `max(now, held post_ms + 1)`. To that mailbox alone: its word moves neither the op nor what the
+//! others get.
 //!
 //! **Never while a restore's search is under way** (§6.3): it would overwrite a newer blob that
 //! this device has not found yet.
@@ -103,6 +116,55 @@ pub(crate) trait Mailboxes {
     fn hand_over(&mut self, mbox: &OwnMailbox, h: HandOver) -> bool;
 }
 
+/// What a mailbox knows a post by: the time all its pieces carry, and the week of their tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Name {
+    sent_ms: u64,
+    week: u32,
+}
+
+impl Name {
+    /// Whether a set called `held` keeps a post of this name out. The posting device, which would
+    /// decide between two of one time, is not known here: the later name is taken then.
+    fn kept_out_by(&self, held: &Name) -> bool {
+        (held.week, held.sent_ms) >= (self.week, self.sent_ms)
+    }
+}
+
+/// What a mailbox confirmed (`backup_mailbox`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Has {
+    /// The post: the time it was made.
+    post_ms: u64,
+    /// What it is called there.
+    name: Name,
+}
+
+/// What was handed to one mailbox, and what it said to that.
+#[derive(Clone, Copy, Debug, Default)]
+struct Offer {
+    /// What was handed over last, and over which route.
+    handed: Option<Handed>,
+    /// The name the post of this time goes to it under.
+    named: Option<(u64, Name)>,
+    /// The set it said it holds in place of what it was given.
+    holds: Option<Name>,
+    /// The post it refused, and until when that waits.
+    wait: Option<(u64, u64)>,
+    /// The post and week for which a try has followed its answer at once.
+    again: Option<(u64, u32)>,
+}
+
+/// One handing over; the same one goes once per route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Handed {
+    route: u64,
+    post_ms: u64,
+    name: Name,
+    /// A retag: the week it starts from.
+    from_week: Option<u32>,
+}
+
 /// `backup_out`: the post this device is handing over.
 struct Out {
     id: OpId,
@@ -138,8 +200,7 @@ pub(crate) struct Poster {
     plan: Plan,
     /// Something may be left to hand over.
     serving: bool,
-    /// What was handed to each mailbox: over which route, and the post's time and week.
-    handed: BTreeMap<[u8; 32], (u64, u64, u32)>,
+    offers: BTreeMap<[u8; 32], Offer>,
     /// Tests only: how many checks read the contents.
     #[cfg(test)]
     pub checks: u32,
@@ -172,11 +233,47 @@ fn retag_row(c: &Connection) -> Result<Option<Retagging>> {
     Ok(r.map(|(p, from_week, to_week)| Retagging { post_ms: p.max(0) as u64, from_week, to_week }))
 }
 
-/// What each mailbox last confirmed: the post's time and the week it is under.
-fn confirmed_rows(c: &Connection) -> Result<BTreeMap<[u8; 32], (u64, u32)>> {
-    let mut st = c.prepare("SELECT account_id, post_ms, week FROM backup_mailbox")?;
-    let rows: Vec<(Vec<u8>, i64, u32)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<core::result::Result<_, _>>()?;
-    rows.into_iter().map(|(a, p, w)| Ok((arr(&a)?, (p.max(0) as u64, w)))).collect()
+/// What each mailbox last confirmed.
+fn confirmed_rows(c: &Connection) -> Result<BTreeMap<[u8; 32], Has>> {
+    let mut st = c.prepare("SELECT account_id, post_ms, sent_ms, week FROM backup_mailbox")?;
+    let rows: Vec<(Vec<u8>, i64, i64, u32)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<core::result::Result<_, _>>()?;
+    rows.into_iter().map(|(a, p, s, week)| Ok((arr(&a)?, Has { post_ms: p.max(0) as u64, name: Name { sent_ms: s.max(0) as u64, week } }))).collect()
+}
+
+/// The post the mailboxes are to hold now.
+struct Present {
+    post_ms: u64,
+    week: u32,
+    pieces: u8,
+    /// Its blob is here.
+    blob: bool,
+    /// The op it still needs, once a mailbox has it.
+    first: Option<Out>,
+}
+
+/// This device's post under way, or else the last one known.
+fn present(store: &Store, now: u64) -> Result<Option<Present>> {
+    let last = posting::last_post(store.conn(), now)?;
+    let out = out_row(store.conn())?.filter(|o| !o.announced || last.is_some_and(|l| l.full_ms == o.post_ms));
+    if let Some(o) = out {
+        // the post goes under the week its last op names, so a mailbox reached late gets it where
+        // the others already hold it
+        let week = if o.announced { last.map_or(o.week, |l| l.week.max(o.week)) } else { o.week };
+        return Ok(Some(Present { post_ms: o.post_ms, week, pieces: o.digests.pieces, blob: true, first: Some(o).filter(|o| !o.announced) }));
+    }
+    let posted = posting::state(store.conn())?.and_then(|s| s.posted);
+    Ok(last.zip(posted).map(|(l, d)| Present { post_ms: l.full_ms, week: l.week, pieces: d.pieces, blob: false, first: None }))
+}
+
+/// The name `p` goes to a mailbox under that holds `held`: its own, unless that set keeps it out
+/// and is at most a week ahead of `now`, by its time and its week. A mailbox takes nothing further
+/// ahead, so there is no name for such a one, and it gets the post under its own (module docs).
+fn name_above(p: Name, held: Option<Name>, now: u64) -> Name {
+    let last = week_of(now).saturating_add(1);
+    let Some(h) = held.filter(|h| p.kept_out_by(h) && h.sent_ms <= now.saturating_add(WEEK_MS) && h.week <= last) else { return p };
+    let sent_ms = now.max(h.sent_ms.saturating_add(1));
+    let week = p.week.max(h.week).max(week_of(sent_ms));
+    if week <= last { Name { sent_ms, week } } else { p }
 }
 
 fn active(store: &Store) -> Result<Vec<OwnMailbox>> {
@@ -191,7 +288,7 @@ impl Poster {
             next_ms: 0,
             plan: Plan::Nothing,
             serving: true,
-            handed: BTreeMap::new(),
+            offers: BTreeMap::new(),
             #[cfg(test)]
             checks: 0,
         }
@@ -210,7 +307,9 @@ impl Poster {
 
     /// What was handed over for `mbox` could not be sent after all: it is offered again.
     pub fn not_sent(&mut self, mbox: &[u8; 32]) {
-        self.handed.remove(mbox);
+        if let Some(o) = self.offers.get_mut(mbox) {
+            o.handed = None;
+        }
     }
 
     /// The work of this moment (once a second is enough): the check if one is due, a post or a
@@ -356,57 +455,69 @@ impl Poster {
 
     /// Hands every mailbox in reach what it has not confirmed, once per route.
     fn serve(&mut self, store: &mut Store, keys: &RecoveryKeys, mailboxes: &[OwnMailbox], now: u64, m: &mut dyn Mailboxes) -> Result<()> {
-        let last = posting::last_post(store.conn(), now)?;
-        // another device's post, or a later one of this device, took its place
-        let current = |post_ms: u64| last.is_some_and(|l| l.full_ms == post_ms);
-        let out = out_row(store.conn())?.filter(|o| !o.announced || current(o.post_ms));
-        let retag = retag_row(store.conn())?.filter(|r| current(r.post_ms) && last.is_some_and(|l| l.week == r.to_week));
+        // another device's post, or a later one of this device, may have taken the place of what
+        // this one was handing over
+        let p = present(store, now)?;
+        let retag = retag_row(store.conn())?.filter(|r| p.as_ref().is_some_and(|p| p.first.is_none() && p.post_ms == r.post_ms && p.week == r.to_week));
         let confirmed = confirmed_rows(store.conn())?;
         let mut left = false;
         let mut sealed: Option<Vec<u8>> = None;
         for b in mailboxes {
+            let Some(p) = &p else { break };
             let has = confirmed.get(&b.account_id).copied();
-            // the post goes under the week its last op names, so a mailbox reached late gets it
-            // where the others already hold it
-            let post = out.as_ref().map(|o| (o, if o.announced { last.map_or(o.week, |l| l.week.max(o.week)) } else { o.week }));
-            let (target, whole) = match (&post, &retag) {
-                (Some((o, w)), _) if has.is_none_or(|(p, _)| p != o.post_ms) => ((o.post_ms, *w), true),
-                (_, Some(r)) => ((r.post_ms, r.to_week), false),
+            let holds = has.filter(|h| h.post_ms == p.post_ms);
+            // `from_week`: the week this mailbox confirmed, if it is behind the others
+            let from_week = match (&holds, &retag) {
+                (Some(h), _) if h.name.week >= p.week => continue,
+                (None, _) if p.blob => None,
+                (_, Some(r)) => Some(holds.map_or(r.from_week, |h| h.name.week)),
                 _ => continue,
             };
-            if has == Some(target) {
-                continue;
-            }
             left = true;
             let Some(route) = m.route(b) else { continue };
-            let key = (route, target.0, target.1);
-            if self.handed.get(&b.account_id) == Some(&key) {
+            let o = self.offers.entry(b.account_id).or_default();
+            if o.wait.is_some_and(|(post, until)| post == p.post_ms && now < until && !due::ahead(until, now.saturating_add(ms(KEY_ROTATION_BATCH)))) {
                 continue;
             }
-            let h = if whole {
+            let own = Name { sent_ms: p.post_ms, week: p.week };
+            let name = if from_week.is_some() {
+                Name { sent_ms: holds.map_or(p.post_ms, |h| h.name.sent_ms), week: p.week }
+            } else {
+                // it said so, or it confirmed an earlier post under a name from the future
+                let above = [o.holds, has.map(|h| h.name)].into_iter().flatten().max_by_key(|h| (h.week, h.sent_ms));
+                // one name for all its links
+                let same = o.named.filter(|(post, n)| *post == p.post_ms && n.week >= p.week && above.is_none_or(|h| !n.kept_out_by(&h)));
+                same.map_or_else(|| name_above(own, above, now), |n| n.1)
+            };
+            let h = Handed { route, post_ms: p.post_ms, name, from_week };
+            if o.handed == Some(h) {
+                continue;
+            }
+            let tags = keys.piece_tags(name.week, usize::from(p.pieces))?;
+            let over = if let Some(from_week) = from_week {
+                HandOver::Retag { sent_ms: name.sent_ms, retag: MailboxBackupRetag { from_week, to_week: name.week, piece_tags: tags } }
+            } else {
                 if sealed.is_none() {
                     sealed = Some(store.conn().query_row("SELECT sealed FROM backup_out WHERE id = 1", [], |r| r.get(0))?);
                 }
                 let pieces = BackupPiece::split(sealed.as_deref().unwrap_or_default())?;
-                let tags = keys.piece_tags(target.1, pieces.len())?;
-                HandOver::Post { week: target.1, sent_ms: target.0, pieces: tags.into_iter().zip(pieces).collect() }
-            } else {
-                let Some(r) = &retag else { continue };
-                // from the week this mailbox confirmed, if it was behind the others
-                let from_week = has.filter(|(p, w)| *p == r.post_ms && *w < r.to_week).map_or(r.from_week, |h| h.1);
-                let Some(count) = posting::state(store.conn())?.and_then(|s| s.posted).map(|d| usize::from(d.pieces)) else { continue };
-                HandOver::Retag { sent_ms: r.post_ms, retag: MailboxBackupRetag { from_week, to_week: r.to_week, piece_tags: keys.piece_tags(r.to_week, count)? } }
+                HandOver::Post { week: name.week, sent_ms: name.sent_ms, pieces: tags.into_iter().zip(pieces).collect() }
             };
-            if m.hand_over(b, h) {
-                self.handed.insert(b.account_id, key);
+            if m.hand_over(b, over) {
+                o.handed = Some(h);
+                o.named = Some((p.post_ms, name));
             }
         }
         if !left {
-            // done, or overtaken: nothing of it is kept
             self.serving = false;
-            self.handed.clear();
+            self.offers.clear();
+            // the blob of the present post stays, for a mailbox that loses it; one that was
+            // overtaken goes
+            let blob = p.is_some_and(|p| p.blob);
             store.transaction_with(|tx, _| {
-                tx.execute("DELETE FROM backup_out", [])?;
+                if !blob {
+                    tx.execute("DELETE FROM backup_out", [])?;
+                }
                 tx.execute("DELETE FROM backup_retag", [])?;
                 // what an account that is no mailbox any more once confirmed
                 tx.execute("DELETE FROM backup_mailbox WHERE account_id NOT IN (SELECT account_id FROM mailbox_own WHERE state = 2)", [])?;
@@ -416,41 +527,75 @@ impl Poster {
         Ok(())
     }
 
-    /// Mailbox `from` confirmed that it holds the whole post made at `post_ms`, `count` pieces
-    /// under `week`. Only an active mailbox's word about the post under way, or the last one
-    /// known, counts. The first word about a post makes its `BackupPosted` op, in the same
-    /// transaction. Returns whether it was taken.
-    pub fn confirmed(&mut self, store: &mut Store, account: &Account, from: &[u8; 32], (week, post_ms, count): (u32, u64, u8), now: u64) -> Result<bool> {
+    /// Mailbox `from` says that it holds `count` pieces of the post called `sent_ms`, under `week`;
+    /// all zero for none. Only an active mailbox's word counts, and only about the post under way,
+    /// or the last one known (`Present`). If that is what it holds, this is its confirmation; the
+    /// first one of a post makes its `BackupPosted` op, in the same transaction. Else it does not
+    /// hold it (module docs). Returns whether it holds it.
+    pub fn answered(&mut self, store: &mut Store, account: &Account, from: &[u8; 32], (week, sent_ms, count): (u32, u64, u8), now: u64) -> Result<bool> {
         if !active(store)?.iter().any(|b| &b.account_id == from) {
             return Ok(false);
         }
-        let out = out_row(store.conn())?.filter(|o| o.post_ms == post_ms);
-        let last = posting::last_post(store.conn(), now)?.filter(|l| l.full_ms == post_ms);
-        let pieces = match (&out, posting::state(store.conn())?.and_then(|s| s.posted)) {
-            (Some(o), _) => o.digests.pieces,
-            (None, Some(p)) if last.is_some() => p.pieces,
-            _ => return Ok(false),
+        let Some(p) = present(store, now)? else { return Ok(false) };
+        let has = confirmed_rows(store.conn())?.get(from).filter(|h| h.post_ms == p.post_ms).copied();
+        let o = self.offers.entry(*from).or_default();
+        let named = o.named.filter(|(post, _)| *post == p.post_ms).map(|(_, n)| n);
+        let said = Name { sent_ms, week };
+        let known = sent_ms == p.post_ms || [named, has.map(|h| h.name)].into_iter().flatten().any(|n| n.sent_ms == sent_ms);
+        let fits = match p.first {
+            // nothing but this device's own hand-over can have brought it there
+            Some(_) => said == Name { sent_ms: p.post_ms, week: p.week } || named == Some(said),
+            None => week <= week_of(now).saturating_add(1),
         };
-        let first = out.filter(|o| !o.announced);
-        let fits = match (&first, &last) {
-            (Some(o), _) => week == o.week,
-            (None, Some(l)) => week <= l.week,
-            _ => false,
+        // one more try at once for this post and week, or the next one a batch later
+        let try_again = |o: &mut Offer, at_once: bool| {
+            let this = Some((p.post_ms, p.week));
+            if at_once && o.again != this {
+                o.again = this;
+                o.wait = None;
+            } else {
+                o.wait = Some((p.post_ms, now.saturating_add(ms(KEY_ROTATION_BATCH))));
+            }
         };
-        if !fits || count != pieces {
+        if known && fits && count == p.pieces {
+            let own = OwnDevices::load(store, account)?;
+            store.transaction_with(|tx, _| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO backup_mailbox (account_id, post_ms, sent_ms, week) VALUES (?1, ?2, ?3, ?4)",
+                    params![&from[..], p.post_ms as i64, sent_ms as i64, week],
+                )?;
+                if let Some(o) = &p.first {
+                    posting::record_full(tx, &own, o.id, (o.post_ms, o.week), &o.digests, now)?;
+                    tx.execute("UPDATE backup_out SET announced = 1 WHERE id = 1", [])?;
+                }
+                Ok::<_, IdentityError>(())
+            })?;
+            o.holds = None;
+            if week < p.week {
+                // behind the others: the retag starts from the week it names
+                try_again(o, true);
+            }
+            self.serving = true;
+            return Ok(true);
+        }
+        // a word about nothing it was given, or, from a second device of the mailbox, about what
+        // the first one holds already
+        if (named.is_none() && has.is_none()) || has.is_some_and(|h| h.name.week >= p.week) {
             return Ok(false);
         }
-        let own = OwnDevices::load(store, account)?;
-        store.transaction_with(|tx, _| {
-            tx.execute("INSERT OR REPLACE INTO backup_mailbox (account_id, post_ms, week) VALUES (?1, ?2, ?3)", params![&from[..], post_ms as i64, week])?;
-            if let Some(o) = &first {
-                posting::record_full(tx, &own, o.id, (o.post_ms, o.week), &o.digests, now)?;
-                tx.execute("UPDATE backup_out SET announced = 1 WHERE id = 1", [])?;
-            }
-            Ok::<_, IdentityError>(())
-        })?;
+        let retagged = o.handed.is_some_and(|h| h.from_week.is_some());
+        o.handed = None;
+        o.holds = Some(said).filter(|_| count > 0);
+        // another device's post, whose op is still on its way, gets the time to be heard of: only a
+        // set from the future is passed at once
+        let later = o.holds.filter(|h| h.sent_ms > now).is_some_and(|h| {
+            let own = Name { sent_ms: p.post_ms, week: p.week };
+            name_above(own, Some(h), now) != own
+        });
+        try_again(o, p.blob && (retagged || later));
+        store.transaction_with(|tx, _| Ok::<_, IdentityError>(tx.execute("DELETE FROM backup_mailbox WHERE account_id = ?1 AND post_ms = ?2", params![&from[..], p.post_ms as i64])?))?;
         self.serving = true;
-        Ok(true)
+        Ok(false)
     }
 }
 
