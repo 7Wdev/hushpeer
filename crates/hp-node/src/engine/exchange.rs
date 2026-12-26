@@ -41,6 +41,8 @@ pub(super) struct Exchange {
     waits: BTreeMap<(DevKey, bool), Wait>,
     /// Frames whose time has come, for the next flush: ahead of all that waits for tokens there.
     pub(super) out: Vec<(u64, Vec<u8>)>,
+    /// Trial: when something sent without postage on a link was last acknowledged.
+    pub(super) acked: BTreeMap<u64, u64>,
     /// The last tick.
     at_ms: u64,
 }
@@ -96,6 +98,7 @@ impl Exchange {
     pub(super) fn down(&mut self, link: u64) {
         self.links.remove(&link);
         self.out.retain(|(l, _)| *l != link);
+        self.acked.remove(&link);
     }
 
     /// A `Flow` frame came on `link`. Whether it is one of the two that are tried on a link that is
@@ -141,6 +144,11 @@ impl Exchange {
     /// `LINK_BINDING` for it would say nothing new.
     pub(super) fn done(&self, link: u64, peer: &[u8; 32]) -> bool {
         self.links.get(&link).is_some_and(|l| l.ours.is_some_and(|k| &k.0 == peer && l.theirs.is_some_and(|t| t.0 == k)))
+    }
+
+    /// Trial: whether nothing sent without postage on `links` was acknowledged since `at`.
+    pub(super) fn quiet_since(&self, links: &[u64], at: u64) -> bool {
+        links.iter().all(|l| self.acked.get(l).is_none_or(|t| *t < at))
     }
 
     pub(super) fn bar(&mut self, link: u64) {

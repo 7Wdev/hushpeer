@@ -1978,22 +1978,12 @@ impl Engine {
                     // M4 §15.15: on a link that is not, the peer's offer and its answer alone
                     if let Some(env) = body.get(..ENVELOPE_LEN)
                         && (live.exchange.came(id, now) || proven)
-                        && live.flow_limit.open(id, proven, now)
+                        // what a session's hint names costs a lookup, and no stranger can make it: it
+                        // is read however much of the limit strangers have used up
+                        && (live.flow_limit.open(id, proven, now)
+                            || matches!(Envelope::decode(env), Ok(Envelope::Ratchet(r)) if live.dev.session_for_hint(&r.hint).is_some()))
                     {
-                        let tag = live.next_tag;
-                        live.next_tag += 1;
-                        let evs = live.dev.deliver_flow(tag, env, now, &mut *self.plat.rng);
-                        match evs.iter().find_map(|e| if let SEv::Recv { result, .. } = e { Some(*result) } else { None }) {
-                            Some("ok" | "held") => {
-                                live.dirty = true;
-                                live.flow_link = Some(id);
-                                live.session_events(evs, &self.ev, now);
-                                live.flow_link = None;
-                            }
-                            Some("undecryptable") => live.flow_limit.missed(id, proven, now),
-                            // nothing changed: nothing to commit
-                            _ => {}
-                        }
+                        self.flow_in(id, env, proven, now);
                     }
                     return;
                 }
@@ -2007,6 +1997,25 @@ impl Engine {
                 }
                 live.handle_router(outs, now, &mut *self.plat.rng);
             }
+            _ => {}
+        }
+    }
+
+    /// An envelope of a `Flow` frame of link `id`.
+    fn flow_in(&mut self, id: u64, env: &[u8], proven: bool, now: u64) {
+        let Some(live) = self.live.as_mut() else { return };
+        let tag = live.next_tag;
+        live.next_tag += 1;
+        let evs = live.dev.deliver_flow(tag, env, now, &mut *self.plat.rng);
+        match evs.iter().find_map(|e| if let SEv::Recv { result, .. } = e { Some(*result) } else { None }) {
+            Some("ok" | "held") => {
+                live.dirty = true;
+                live.flow_link = Some(id);
+                live.session_events(evs, &self.ev, now);
+                live.flow_link = None;
+            }
+            Some("undecryptable") => live.flow_limit.missed(id, proven, now),
+            // nothing changed: nothing to commit
             _ => {}
         }
     }
@@ -3184,12 +3193,13 @@ impl Engine {
         let due: Vec<i64> = live.direct_rows.iter().filter(|(_, (l, at))| direct_row_due(l, *at, &live.bound, &live.lost_bound, now)).map(|(r, _)| *r).collect();
         live.lost_bound.retain(|_, (_, t)| now < *t + REBIND_MS);
         let mut jobs = Vec::new();
+        let mut deaf = BTreeSet::new();
         for row in due {
             // the postage of a deleted row's bundle whose number this row has got: after that
             if live.stamping.contains(&row) {
                 continue;
             }
-            live.direct_rows.remove(&row);
+            let sent = live.direct_rows.remove(&row);
             let stored: Option<Vec<u8>> = live.store.conn().query_row("SELECT bundle FROM outbox WHERE out_id = ?1", [row], |r| r.get(0)).ok().flatten();
             // acknowledged (the row is gone) or stamped already: nothing to do
             let Some(b) = stored.and_then(|v| Bundle::decode(&v).ok()) else { continue };
@@ -3197,7 +3207,19 @@ impl Engine {
                 continue;
             }
             jobs.push((row, *b.bundle_id()));
+            // a message for one device gets an ack at once: without one the other end doesn't hold
+            // the link for bound (any more), and every later one would wait as long
+            let one: bool = live.store.conn().query_row("SELECT to_device IS NOT NULL FROM outbox WHERE out_id = ?1", [row], |r| r.get(0)).unwrap_or(false);
+            if let Some((links, at)) = sent.filter(|(_, at)| one && now >= at.saturating_add(STAMP_LATER_MS))
+                && live.exchange.quiet_since(&links, at)
+            {
+                deaf.extend(links);
+            }
         }
+        for l in deaf {
+            live.unbind(l, now, &mut *self.plat.rng);
+        }
+        let Some(live) = self.live.as_mut() else { return };
         if jobs.is_empty() {
             return;
         }
@@ -4930,7 +4952,15 @@ impl Live {
                         self.recv_link.insert(bundle_id, link);
                     }
                 }
-                ROut::Event(RouteEvent::Purged { bundle_id }) => self.purged.push(bundle_id),
+                ROut::Event(RouteEvent::Purged { bundle_id }) => {
+                    if !self.direct_rows.is_empty()
+                        && let Ok(row) = self.store.conn().query_row("SELECT out_id FROM outbox WHERE bundle_id = ?1", [&bundle_id[..]], |r| r.get::<_, i64>(0))
+                        && let Some((links, _)) = self.direct_rows.get(&row)
+                    {
+                        self.exchange.acked.extend(links.iter().map(|l| (*l, now)));
+                    }
+                    self.purged.push(bundle_id);
+                }
                 ROut::Event(RouteEvent::Received { bundle_id, link: Some(l) }) => {
                     if self.recv_link.len() > 4096 {
                         self.recv_link.clear();
