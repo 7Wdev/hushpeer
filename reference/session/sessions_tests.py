@@ -768,6 +768,27 @@ def t_object_id_mismatch():
           recv(h) == ["undecryptable", "undecryptable", "held", "undecryptable", "undecryptable"], recv(h))
 
 
+def t_half_of_the_hold():
+    """§6.5, §6.6 (78b36820): at most 500 of the 1000 held envelopes and chunks from one bringer,
+    an own device excepted."""
+    h = s6_run("half", [])
+    D = h.devices["B1"]
+    env = lambda k, typ: (bytes([typ]) + k.to_bytes(16, "big") + b"\0\0\0\x01" + bytes(379) if typ == harness.T_CHUNK
+                          else bytes([typ]) + k.to_bytes(4, "big") + bytes(395))
+    out = []
+    for typ, name in ((harness.T_RATCHET, "envelopes"), (harness.T_CHUNK, "chunks")):
+        h.out.clear()
+        for k in range(501):
+            h.do_deliver(f"{name}:{k}", D, env=env(k, typ), bringer=("link", 1))
+        r = recv(h)
+        check(f"{name}: 500 from one link, the 501st finds no room", r.count("held") == 500 and r[-1] == "HoldFull", r[-2:])
+        h.out.clear()
+        for k in range(501, 1002):
+            h.do_deliver(f"{name}:{k}", D, env=env(k, typ), bringer=("account", D.account))
+        r = recv(h)
+        check(f"{name}: an own device is excepted, and the 1000 are the bound", r.count("held") == 500 and r[-1] == "HoldFull", r[-2:])
+
+
 def t_tags():
     """§6.7 table and Q-CB-2: what comes under which tag at which device."""
     t0 = 1764000000001

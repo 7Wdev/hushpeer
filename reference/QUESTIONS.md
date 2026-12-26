@@ -1475,3 +1475,9 @@ Questions met while building the harness side. Each has a proposal; the harness 
 - "Each of these links fills its share: what it owns may go, what others own stays".
 - From line 84 on all 64 places are taken, so by §6.4 a new object takes the place of any that no account owns. Objects of the other links go too.
 - The comment holds for the first three floods only.
+
+### Q-CB-12. A completed setup that gives no session: does the harness keep its fragments seen? (`orch/review-fixes` `78b36820`)
+- M5a §2.5 now says that any completed setup that gives no session deletes the `seen_envelope` entries of its fragments: refused, without a place, or held.
+- Both harnesses keep the other fragments seen when a completed object's result isn't `ok`: `Malformed`, `BadIdentityBlock`, `KeyConfirmationFailed`, `NoPrekey`. Only the last fragment stays unseen. The sums agree on it, for example `s8/merge_place` line 93.
+- M1b §6.4 names only the refusal of M5a §2.5 step 6 and "finds no place to be held".
+- **Question:** is the harness meant to differ from the node here? If not, both sides change, and the scripts with such a completion move.

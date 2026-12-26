@@ -1045,6 +1045,11 @@ class Harness:
         s.last_recv_ms = self.now
         sessions.opened(s, self.peer_sessions(D, s.peer), self.events, D.name)
 
+    def half_counts(self, D, bringer):
+        """§6.5, §6.6 (78b36820): the half of the 1000 holds for a known bringer that isn't an own
+        device (a bound link of D's own account)."""
+        return bringer is not None and bringer != ("account", D.account)
+
     def deliver_ratchet(self, ref, D, env, h, pool="main", bringer=None):
         sessions = sorted(D.sessions, key=lambda s: -s.last_recv_ms)
         for s in sessions:
@@ -1070,7 +1075,9 @@ class Harness:
             full = (len(mine) >= HELD_ENVELOPES_INVITES or bringer is not None and
                     sum(1 for x in mine if x[4] == bringer) >= HELD_ENVELOPES_INVITES // 2)
         else:
-            full = len(mine) >= HELD_ENVELOPES_MAX
+            # §6.5 (78b36820): at most half of the 1000 from one bringer, an own device excepted
+            full = (len(mine) >= HELD_ENVELOPES_MAX or self.half_counts(D, bringer) and
+                    sum(1 for x in mine if x[4] == bringer) >= HELD_ENVELOPES_MAX // 2)
         if full:
             # §6.4 (orch, 7989174512): no room, not kept and not marked as seen
             self.rec(D, "RECV", ref, "HoldFull")
@@ -1109,7 +1116,9 @@ class Harness:
             full = (len(mine) >= HELD_CHUNKS_INVITES or bringer is not None and
                     sum(1 for it in mine if it[4] == bringer) >= HELD_CHUNKS_INVITES // 2)
         else:
-            full = len(mine) >= HELD_ENVELOPES_MAX
+            # §6.6 (78b36820): the same half of the 1000 for one bringer, an own device excepted
+            full = (len(mine) >= HELD_ENVELOPES_MAX or self.half_counts(D, bringer) and
+                    sum(1 for it in mine if it[4] == bringer) >= HELD_ENVELOPES_MAX // 2)
         if full:
             self.rec(D, "RECV", ref, "HoldFull")
             return
