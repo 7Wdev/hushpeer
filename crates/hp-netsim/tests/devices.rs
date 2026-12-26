@@ -712,11 +712,13 @@ fn revoke(a: &mut App, dev: [u8; 16]) -> Result<(), String> {
 /// M5a §9.1 **R3**, the move to a new phone: N is linked, then E leaves (`RevokeDevice` of
 /// itself, §3.4). Contacts then reach N only, and E's sealed columns are gone: E reports `Left`,
 /// and its store has no key to open any more. If E's leave fails, the move is finished from N
-/// (`RevokeDevice { E }`, §3.4's other way) to check the rest.
+/// (`RevokeDevice { E }`, §3.4's other way) to check the rest. B hears of it from N, which takes the
+/// manifest first; E's end comes with N's receipt, a bundle that is stamped like any other, so the
+/// test waits for it.
 #[test]
-#[ignore = "the leave is built (M5a §3.4), this test not yet run with it"]
 fn r3_move_to_a_new_phone_e_leaves_and_contacts_reach_n_only() {
     const TARGET: f64 = 60.0;
+    const LEFT_WITHIN_S: u64 = 180;
     let _h = heavy();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
@@ -747,8 +749,13 @@ fn r3_move_to_a_new_phone_e_leaves_and_contacts_reach_n_only() {
     m.check(!to_e, "R3: B no longer reaches E");
     // §3.4 steps 2 to 4: the leaving device destroys its keys and deletes its sealed columns, then
     // reports it. (`f.e.forget` above may have dropped the event: the store tells as well)
-    let left_now = matches!(Store::open(&f.e.dir, &mut vault(f.e.seed), &mut NoAuth), Err(hp_store::StoreError::Left));
-    eprintln!("[r3] E's vault holds no key: {left_now}, {:.1} s after the command's answer", secs(t0.elapsed()));
+    let gone = |f: &Family| matches!(Store::open(&f.e.dir, &mut vault(f.e.seed), &mut NoAuth), Err(hp_store::StoreError::Left));
+    let mut left_now = gone(&f);
+    while !left_now && left.is_ok() && t0.elapsed() < Duration::from_secs(LEFT_WITHIN_S) {
+        std::thread::sleep(Duration::from_secs(1));
+        left_now = gone(&f);
+    }
+    eprintln!("[r3] E's vault holds no key: {left_now}, seen {:.1} s after the command's answer", secs(t0.elapsed()));
     m.check(left.is_ok() && left_now, "R3: E's keys and sealed columns are gone after it left");
     drop((f.r, f.cs));
     m.assert_none("R3");
