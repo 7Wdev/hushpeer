@@ -704,6 +704,36 @@ fn erase_now_ends_the_leave_without_a_receipt() {
     }
 }
 
+/// While a new device is being linked here, this device does not leave: the link would end in an
+/// account it is no part of. A code that is only shown ends with the leave: nobody can use it.
+#[test]
+fn a_leave_waits_for_a_device_link_and_ends_a_code() {
+    use crate::devlink::{DlEvent, DlOut, NLink};
+    let mut w = world("lv-link", 127);
+    let rng = &mut TestRng::seeded(9);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 4000));
+    let code = |outs: Vec<DlOut>| outs.into_iter().find_map(|o| if let DlOut::Event(DlEvent::Code(c)) = o { Some(c) } else { None }).expect("a code");
+    let c = code(w.e.eng.linking.e.start(&[addr], NOW, rng).unwrap());
+    let dir = std::env::temp_dir().join(format!("hp-node-lv-link-new-{}", std::process::id()));
+    let (mut new, _) = NLink::start(&dir, &c, NOW);
+    let live = w.e.eng.live.as_mut().unwrap();
+    for o in new.on_link_up(1, &[1; 32], true, true, NOW, rng) {
+        if let DlOut::Frame { body, .. } = o {
+            w.e.eng.linking.e.on_frame(1, &body, &mut live.store, &live.account, NOW, rng);
+        }
+    }
+    assert!(w.e.eng.linking.e.busy());
+    w.e.command(1, Command::RevokeDevice { device: DeviceId(w.e_id), auth: Secret::new("passphrase".into()) });
+    assert!(w.e.events().iter().any(|e| matches!(e, Event::Error { command: Some(1), kind: ErrorKind::Busy, .. })));
+    assert!(w.e.eng.live.as_ref().unwrap().revoking.is_none());
+    w.e.eng.linking.e.cancel();
+    code(w.e.eng.linking.e.start(&[addr], NOW, rng).unwrap());
+    w.leave();
+    assert!(w.e.eng.live.as_ref().unwrap().leave.is_some() && !w.e.eng.linking.e.listening());
+    new.stop();
+    w.end();
+}
+
 /// The fixture's vault takes any authentication; this one asks for the passphrase, as the
 /// production's does.
 struct Checked(Box<dyn KeyVault + Send>);
