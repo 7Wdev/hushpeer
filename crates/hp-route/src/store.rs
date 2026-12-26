@@ -85,6 +85,29 @@ pub fn rank(b: &Bundle) -> u8 {
     }
 }
 
+/// What a bundle's row in `relay.db` says of its copies and its time, as last written (M5a §5.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Written {
+    copies: u8,
+    /// Bytes, so that the mark takes 6 bytes of each held bundle and not 12.
+    expiry_min: [u8; 4],
+}
+
+impl Written {
+    pub fn new(copies: u8, expiry_min: u32) -> Self {
+        Self { copies, expiry_min: expiry_min.to_be_bytes() }
+    }
+    pub fn copies(&self) -> u8 {
+        self.copies
+    }
+    pub fn expiry_min(&self) -> u32 {
+        u32::from_be_bytes(self.expiry_min)
+    }
+}
+
+/// A bundle's rows, one for each mailbox owner whose bucket has it, or a single one (`None`), sorted.
+pub type Rows = Vec<(Option<[u8; 32]>, Written)>;
+
 /// A held bundle (spec §7.1).
 #[derive(Clone, Debug)]
 pub struct Held {
@@ -127,6 +150,9 @@ pub struct Held {
     /// M5a, M4 §6.1: an anchor's hold: the clients that have it (their summary listed it). It stays
     /// for the others until its ack or its expiry, and makes room first.
     pub had: BTreeSet<Who>,
+    /// Its rows in `relay.db`. Only `Stores` sets it and reads it, and it counts only while the bundle
+    /// is held and not in `Stores::changed`.
+    pub written: Option<Written>,
 }
 
 impl Held {
@@ -216,6 +242,9 @@ pub enum Admit {
 }
 
 /// The stores.
+///
+/// What is held, kept aside or dropped changes only by the methods here: they note each bundle that they
+/// touch, so that nobody has to go through everything to find what changed (M5a §5.4).
 #[derive(Debug, Default)]
 pub struct Stores {
     pub held: BTreeMap<[u8; 16], Held>,
@@ -262,6 +291,18 @@ pub struct Stores {
     pub used_anchor: BTreeMap<u64, u64>,
     /// M4 §6.1, §6.3: the anchor's quotas (the router sets them from its parameters).
     pub anchor_quotas: AnchorQuotas,
+    /// The bundles whose rows in `relay.db` are not what they should be, with the rows that are there
+    /// (none for one that was never written).
+    pub changed: BTreeMap<[u8; 16], Rows>,
+    /// Those that something was done to since the router last looked (`Router::settle`).
+    touched: BTreeSet<[u8; 16]>,
+    /// The own bundles that still act as such (`Held::acts_own`).
+    own_ids: BTreeSet<[u8; 16]>,
+    /// Nothing here ends before this minute: until then a tick need not look. It may be too early.
+    pub ends_from: u32,
+    /// Whether something left `held` or `aside` since the last tick: only then can what is kept beside
+    /// the bundles (`Router::unseen` and the like) name one that is gone.
+    pub left: bool,
     next_seq: u64,
 }
 
@@ -277,11 +318,111 @@ impl Stores {
         self.by_commit.get(c).map(|s| s.iter().copied().collect()).unwrap_or_default()
     }
 
+    /// Something is done to `id`: its rows are looked at again (`Router::settle`). To be called before
+    /// its place changes, since the rows that it has are noted here.
+    pub fn touch(&mut self, id: &[u8; 16]) {
+        if !self.changed.contains_key(id) {
+            let rows = self.held.get(id).and_then(|h| h.written).map(|w| self.rows(id, w)).unwrap_or_default();
+            self.changed.insert(*id, rows);
+        }
+        self.touched.insert(*id);
+    }
+
+    pub fn take_touched(&mut self) -> BTreeSet<[u8; 16]> {
+        std::mem::take(&mut self.touched)
+    }
+
+    /// The rows of `id` if each says `w`: none for one that isn't held or is an own one, one (`None`) for
+    /// a relay copy or a hold, and one for each owner whose bucket has a mailbox copy, so that the end of
+    /// one owner's duty deletes no other owner's row (M5a §5.4).
+    fn rows(&self, id: &[u8; 16], w: Written) -> Rows {
+        match self.held.get(id).map(|h| h.store) {
+            None | Some(StoreKind::Own) => Rows::new(),
+            Some(StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_)) => vec![(None, w)],
+            Some(StoreKind::Mailbox(_)) => {
+                let mut v: Rows = self.mailbox_owners(id).map(|o| (Some(o), w)).collect();
+                v.sort_unstable_by_key(|r| r.0);
+                v
+            }
+        }
+    }
+
+    /// The rows that `id` should have now. `copies`: those that a stop would leave of it.
+    pub fn rows_now(&self, id: &[u8; 16], copies: u8) -> Rows {
+        self.held.get(id).map(|h| self.rows(id, Written::new(copies, h.stored_expiry_min))).unwrap_or_default()
+    }
+
+    /// The rows of `id` are those now.
+    pub fn set_written(&mut self, id: &[u8; 16], rows: &Rows) {
+        self.changed.remove(id);
+        if let Some(h) = self.held.get_mut(id) {
+            h.written = rows.first().map(|r| r.1);
+        }
+    }
+
+    /// The relay store has this row of `id`, which was put back from it (at a start).
+    pub fn has_row(&mut self, id: &[u8; 16], mailbox: Option<[u8; 32]>, w: Written) {
+        self.touch(id);
+        let rows = self.changed.entry(*id).or_default();
+        rows.retain(|r| r.0 != mailbox);
+        rows.push((mailbox, w));
+        rows.sort_unstable_by_key(|r| r.0);
+    }
+
+    /// The rows of `id` are still these: a transaction that would have changed them failed.
+    pub fn still_has_rows(&mut self, id: [u8; 16], rows: Rows) {
+        self.changed.insert(id, rows);
+        self.touched.insert(id);
+    }
+
+    /// A held bundle, to change what no index here depends on: not its place, its time, its postage or
+    /// whether it acts as an own one (`change`).
+    pub fn held_mut(&mut self, id: &[u8; 16]) -> Option<&mut Held> {
+        self.touch(id);
+        self.held.get_mut(id)
+    }
+
+    fn hold(&mut self, id: [u8; 16], h: Held) {
+        self.touch(&id);
+        self.ends_from = self.ends_from.min(h.stored_expiry_min);
+        self.held.insert(id, h);
+    }
+
+    /// The own bundles that still act as such.
+    pub fn own_acting(&self) -> impl Iterator<Item = &Held> {
+        self.own_ids.iter().filter_map(|id| self.held.get(id)).filter(|h| h.acts_own())
+    }
+
+    /// When the first of what is here ends, in Unix minutes.
+    pub fn first_end(&self) -> u32 {
+        self.held.values().chain(self.aside.values()).map(|h| h.stored_expiry_min).chain(self.dropped.values().map(|d| d.2)).min().unwrap_or(u32::MAX)
+    }
+
+    /// Notes that a full store dropped an own bundle that a stranger has seen.
+    pub fn set_dropped(&mut self, id: [u8; 16], commit: [u8; 8], given_ms: u64, expiry: u32) {
+        self.touch(&id);
+        self.ends_from = self.ends_from.min(expiry);
+        self.dropped.insert(id, (commit, given_ms, expiry));
+    }
+
+    pub fn remove_dropped(&mut self, id: &[u8; 16]) -> bool {
+        self.touch(id);
+        self.dropped.remove(id).is_some()
+    }
+
+    pub fn remove_aside(&mut self, id: &[u8; 16]) -> Option<Held> {
+        self.touch(id);
+        self.left = true;
+        self.aside.remove(id)
+    }
+
     /// Puts an own bundle aside: without a copy, no longer acting as an own one, to its header expiry.
     pub fn set_aside(&mut self, id: [u8; 16], mut h: Held) {
         h.copies = 0;
         h.handed_on = true;
         h.stored_expiry_min = h.bundle.expiry();
+        self.touch(&id);
+        self.ends_from = self.ends_from.min(h.stored_expiry_min);
         self.aside.insert(id, h);
     }
 
@@ -325,12 +466,15 @@ impl Stores {
             for o in unchecked {
                 self.mailbox_unchecked.entry(o).or_default().insert((h.key(), *id));
             }
-            self.held.insert(*id, h);
+            self.hold(*id, h);
         }
     }
 
     fn index(&mut self, id: [u8; 16], h: &Held) {
         self.by_commit.entry(h.commit()).or_default().insert(id);
+        if h.acts_own() {
+            self.own_ids.insert(id);
+        }
         if h.copies == 0 && (h.store == StoreKind::Relay || h.handed_on) {
             self.used_bare += ITEM_SIZE;
         }
@@ -389,7 +533,13 @@ impl Stores {
 
     /// Removes a bundle from the store: from every bucket that holds it.
     pub fn remove(&mut self, id: &[u8; 16]) -> Option<Held> {
+        if !self.held.contains_key(id) {
+            return None;
+        }
+        self.touch(id);
+        self.left = true;
         let h = self.held.remove(id)?;
+        self.own_ids.remove(id);
         if let Some(s) = self.by_commit.get_mut(&h.commit()) {
             s.remove(id);
             if s.is_empty() {
@@ -457,7 +607,7 @@ impl Stores {
         if let Some(h) = h.filter(|h| h.from == From::Own)
             && let Some(t) = h.given_ms
         {
-            self.dropped.insert(*id, (h.commit(), t, h.bundle.expiry()));
+            self.set_dropped(*id, h.commit(), t, h.bundle.expiry());
         }
     }
 
@@ -469,7 +619,7 @@ impl Stores {
                 while self.own_bytes() + ITEM_SIZE > q.own {
                     // M5a §5.3: one past its 72 h first, the oldest
                     if let Some(old) = self.aside.iter().min_by_key(|(_, h)| h.arrival_seq).map(|(id, _)| *id) {
-                        let h = self.aside.remove(&old);
+                        let h = self.remove_aside(&old);
                         self.note_dropped(&old, h);
                         evicted.push(old);
                         continue;
@@ -546,10 +696,11 @@ impl Stores {
             }
         }
         if h.store == StoreKind::Own {
-            self.dropped.remove(&id);
+            self.remove_dropped(&id);
         }
+        self.touch(&id);
         self.index(id, &h);
-        self.held.insert(id, h);
+        self.hold(id, h);
         Admit::Stored
     }
 
@@ -680,6 +831,7 @@ impl Stores {
                 evicted.push(lid);
             }
         }
+        self.touch(id);
         self.charge_owner(o, key, *id);
         self.mailbox_shared.entry(*id).or_default().insert(*o);
         true
@@ -691,6 +843,7 @@ impl Stores {
         if !self.in_mailbox(id, o) {
             return false;
         }
+        self.touch(id);
         let Some(others) = self.mailbox_shared.get_mut(id) else { return self.remove(id).is_some() };
         let Some(h) = self.held.get_mut(id) else { return false };
         if !others.remove(o)

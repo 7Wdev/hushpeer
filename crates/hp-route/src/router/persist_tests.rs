@@ -97,10 +97,13 @@ impl Whole {
     }
 }
 
-/// `relay.db`: each row with the time it was written.
+/// A row: when it was written, and its blob.
+type Row = (u64, Vec<u8>);
+
+/// `relay.db`.
 #[derive(Clone, Default)]
 struct Disk {
-    rows: BTreeMap<([u8; 16], Option<[u8; 32]>), (u64, Vec<u8>)>,
+    rows: BTreeMap<([u8; 16], Option<[u8; 32]>), Row>,
     own: BTreeMap<[u8; 16], (u64, OwnKept)>,
 }
 
@@ -566,6 +569,35 @@ fn the_list_of_changes_is_what_the_whole_comparison_finds() {
     ] {
         assert!(seen.get(what).copied().unwrap_or(0) >= 20, "too few: {what}");
     }
+}
+
+/// Four times a second, on a phone too: a step in which nothing happens costs the same with much held as
+/// with little.
+#[test]
+fn an_idle_step_does_not_go_through_what_is_held() {
+    let best = |held: usize| {
+        let (mut rng, mut now, mut seen) = (TestRng::seeded(5), T0, Seen::new());
+        let mut n = Node::new(router(0, RouteParams::production().with_min_postage(0, 0), now), 5);
+        for _ in 0..held {
+            n.r.step(Input::OracleBundle { bundle: strange(&mut rng, now, 24 * 60) }, now, &mut rng);
+        }
+        assert_eq!(n.r.stores.held.len(), held);
+        now += MIN;
+        n.r.step(Input::Tick, now, &mut rng);
+        let v = n.r.persist_changes();
+        n.commit(v, now, None, &mut seen);
+        let times = (0..200).map(|_| {
+            now += 250;
+            let t = std::time::Instant::now();
+            n.r.step(Input::Tick, now, &mut rng);
+            assert!(!n.r.persist_pending() && n.r.own_unlinked_tags().is_empty());
+            t.elapsed()
+        });
+        times.min().unwrap()
+    };
+    let (few, many) = (best(200), best(20_000));
+    println!("200 held: {few:?}, 20,000: {many:?}");
+    assert!(many < 10 * few.max(std::time::Duration::from_micros(5)), "200 held: {few:?}, 20,000: {many:?}");
 }
 
 /// A bundle for nobody here, for so many minutes.
