@@ -2,6 +2,7 @@
 //! Real accounts, real requests, real sessions; the links and the router's network are not here.
 
 mod cover;
+mod reply;
 
 use super::*;
 use hp_wire::consts;
