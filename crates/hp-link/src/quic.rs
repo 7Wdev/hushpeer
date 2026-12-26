@@ -243,6 +243,8 @@ pub struct QuicLink {
     table: Arc<MaskTable>,
     /// The reason this side closed with (`u8::MAX`: not closed locally).
     local_close: std::sync::atomic::AtomicU8,
+    /// An incoming LAN link's place (`gate`), free again when the link goes.
+    _place: Option<crate::gate::Place>,
 }
 
 /// Keys stay registered this long after a link is dropped, so the peer's closing packets during
@@ -256,6 +258,10 @@ fn export(conn: &Connection, label: &[u8], ctx: &[u8]) -> Result<SecretBytes<32>
 }
 
 impl QuicLink {
+    pub(crate) fn keep(&mut self, place: crate::gate::Place) {
+        self._place = Some(place);
+    }
+
     fn establish(conn: Connection, is_client: bool, table: Arc<MaskTable>) -> Result<Self, LinkError> {
         let peer = conn
             .peer_identity()
@@ -282,6 +288,7 @@ impl QuicLink {
             mask_handle,
             table,
             local_close: std::sync::atomic::AtomicU8::new(u8::MAX),
+            _place: None,
         })
     }
 

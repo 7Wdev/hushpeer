@@ -34,7 +34,7 @@ use hp_identity::syncrepair::SyncHashKey;
 use hp_identity::syncstore::{self, OwnDevices};
 use hp_identity::{account, mailbox, Account};
 use hp_store::Store;
-use hp_wire::consts::{MAILBOX_CHOICE_EVERY, MAILBOX_FREE_DISK_EVERY, MAILBOX_TOTAL_CAP_DESKTOP, MAILBOX_TOTAL_CAP_PHONE, TAG_LISTEN_EPOCHS};
+use hp_wire::consts::{MAILBOX_CHOICE_EVERY, MAILBOX_FREE_DISK_EVERY, MAILBOX_QUOTA_PER_OWNER, MAILBOX_TOTAL_CAP_DESKTOP, MAILBOX_TOTAL_CAP_PHONE, RELAY_STORE_DEFAULT, TAG_LISTEN_EPOCHS};
 use hp_wire::session::ctype;
 use hp_wire::sync::{sync_kind, MailboxAnswer, MailboxAsk, MailboxRelease, SyncOp};
 use hp_wire::SecretKey32;
@@ -120,8 +120,21 @@ impl Out {
 /// memory (node-local; orch, issue #1, 8028580938): with `MAILBOX_TOTAL_CAP_DESKTOP` (4 GiB) forty
 /// contacts that fill their 100 MB would take a computer down. It goes once the router reads the
 /// bundles from `relay.db` when they are sent.
-const HELD_IN_MEMORY_PHONE: u64 = 256 << 20;
-const HELD_IN_MEMORY_DESKTOP: u64 = 1 << 30;
+///
+/// A bundle takes about 1.5 KB in memory and counts as 544 bytes here, so 256 MiB on a phone and 1 GiB on a
+/// desktop were 0.75 and 3 GB (measured by the Cloud helper, docs/reports/M5a-relay-payloads-proposal.md).
+/// These are 0.29 and 0.87 GB, until the router's indexes are smaller (orch, 8105419355).
+const HELD_IN_MEMORY_PHONE: u64 = MAILBOX_QUOTA_PER_OWNER;
+const HELD_IN_MEMORY_DESKTOP: u64 = 3 * MAILBOX_QUOTA_PER_OWNER;
+
+/// The same for what a phone carries for strangers and others: about 0.15 GB instead of the 0.48 that
+/// `RELAY_STORE_DEFAULT` (200 MiB) would take. A desktop keeps all of that.
+const RELAY_IN_MEMORY_PHONE: u64 = 64 << 20;
+
+/// The relay store's quota on this platform.
+pub(crate) fn relay_quota(mobile: bool) -> u64 {
+    if mobile { RELAY_IN_MEMORY_PHONE.min(RELAY_STORE_DEFAULT) } else { RELAY_STORE_DEFAULT }
+}
 
 /// The total cap of the mailbox storage on this platform, before the free disk is looked at.
 pub(crate) fn platform_cap(mobile: bool) -> u64 {
