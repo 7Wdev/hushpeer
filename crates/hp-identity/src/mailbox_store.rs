@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::{BucketKind, ColumnSealer, Store};
 use hp_wire::consts::{
-    ACCOUNT_ID_LEN, MAILBOX_ANSWER_WAIT, MAILBOX_CHOICE_EVERY, MAILBOX_FULL_FOR, MAILBOX_OWNER_IDLE, MAILBOX_QUOTA_PER_OWNER, MAILBOX_SEEN_SYNC_EVERY, MAILBOX_UNNAMED_FOR, MAILBOX_HOLD_EPOCHS, TAG_EPOCH,
+    ACCOUNT_ID_LEN, MAILBOX_ACCEPT_WITHIN, MAILBOX_ANSWER_WAIT, MAILBOX_CHOICE_EVERY, MAILBOX_FULL_FOR, MAILBOX_OWNER_IDLE, MAILBOX_QUOTA_PER_OWNER, MAILBOX_SEEN_SYNC_EVERY, MAILBOX_UNNAMED_FOR, MAILBOX_HOLD_EPOCHS, TAG_EPOCH,
     MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT, MAILBOX_UNREACHABLE,
 };
 use hp_wire::devrecord::{MailboxDuty, MailboxOwn};
@@ -667,13 +667,17 @@ pub enum AnswerOutcome {
     /// The mailbox accepted: active from now (its `MailboxChoice` op made). Run
     /// [`account::mailbox_update_tick`] for its key to reach the address key set.
     Accepted,
+    /// An `accept` for an ask that is too old to count (`MAILBOX_ACCEPT_WITHIN`): the same mailbox
+    /// is asked again, with this ask, and its key goes into no set until it accepts that.
+    AskedAgain(MailboxAsk),
     /// The mailbox is full: it is not chosen today, and the choice ran again.
     Replaced(ChoiceOutcome),
 }
 
 /// A `MailboxAnswer` from contact `from` (§5.2). `accept` makes an asked row active, with
 /// `asked_ms` set to now (the 6d/6e seam, §6.4: `OwnMailbox::since_ms`); `full` marks the contact
-/// full for today and chooses again, so another contact takes the slot.
+/// full for today and chooses again, so another contact takes the slot. An `accept` for an ask that
+/// is `MAILBOX_ACCEPT_WITHIN` old or more doesn't count: the mailbox is asked again, with the same key.
 #[allow(clippy::too_many_arguments)]
 pub fn on_answer(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut ChoiceMemory, from: &Acc, answer: &MailboxAnswer, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<AnswerOutcome> {
     let Some(row) = slot_row(store.conn(), store.sealer(), answer.slot)? else { return Ok(AnswerOutcome::Ignored) };
@@ -698,6 +702,18 @@ pub fn on_answer(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mu
     // an answer to an ask whose key a newer own set dropped (§4.3): the slot's new key comes by op
     if account::mailbox_dropped(store.conn(), answer.slot)? {
         return Ok(AnswerOutcome::Ignored);
+    }
+    // too old to count, or an ask of a clock that ran ahead: the mailbox may have ended the duty
+    if due(row.asked_ms, ms(MAILBOX_ACCEPT_WITHIN), now_ms) {
+        let ask = ask_of(&row);
+        let asked = MailboxOwn { asked_ms: now_ms, ..row };
+        txn(store, |tx, sealer| {
+            syncstore::make_op_in(tx, sealer, rng, Some(hk), own, SyncBody::MailboxChoice(asked), now_ms)?;
+            // the same key: the op alone would keep the mark of an earlier `accept`
+            tx.execute("UPDATE mailbox_own SET accepted = 0 WHERE slot = ?1", [answer.slot])?;
+            Ok(())
+        })?;
+        return Ok(AnswerOutcome::AskedAgain(ask));
     }
     let active = MailboxOwn { state: ACTIVE, asked_ms: now_ms, ..row };
     syncstore::make_op(store, hk, own, SyncBody::MailboxChoice(active), now_ms, rng)?;

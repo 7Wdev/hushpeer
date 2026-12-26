@@ -855,6 +855,10 @@ pub const MBOX_EXPIRY_JITTER: Duration = secs(6 * HOUR);
 pub const MAILBOX_CHOICE_EVERY: Duration = secs(DAY);
 /// A `MailboxAsk` with no answer for this long counts as `full` (M5a §5.2).
 pub const MAILBOX_ANSWER_WAIT: Duration = secs(72 * HOUR);
+/// An `accept` counts only for an ask younger than this: the mailbox may have ended the duty
+/// `MAILBOX_UNNAMED_FOR` after its answer, so a day less, in which the set with the key gets there
+/// (M5a §5.2; orch, issue #1, 8022094850, point 2; implementation).
+pub const MAILBOX_ACCEPT_WITHIN: Duration = secs(MAILBOX_UNNAMED_FOR.as_secs() - DAY);
 /// A contact with no device seen for this long is not chosen, and a chosen mailbox is replaced
 /// (M5a §5.2, ALGORITHMS §10: "silent for 72 h").
 pub const MAILBOX_UNREACHABLE: Duration = secs(72 * HOUR);

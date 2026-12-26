@@ -294,6 +294,7 @@ impl Driver {
                 let Ok(a) = MailboxAnswer::decode(payload) else { return out };
                 match mailbox_store::on_answer(store, hk, &own, &mut self.mem, from, &a, now, rng) {
                     Ok(AnswerOutcome::Accepted) => out.mailboxes = true,
+                    Ok(AnswerOutcome::AskedAgain(k)) => out.ask(*from, &k),
                     Ok(AnswerOutcome::Replaced(c)) => out.choice(c),
                     _ => {}
                 }
