@@ -13,6 +13,7 @@ use hp_wire::consts::{FRAME_M_PLAIN, LINK_DIAL_BACKOFF, LINK_RECONNECT_MAX, NODE
 use rand_core::CryptoRng;
 use tokio::sync::mpsc;
 
+use crate::gate::Gate;
 use crate::identity::{instance_name, NodeId, NodeIdentity};
 use crate::mdns::{Mdns, MdnsEvent};
 use crate::quic::{CloseReason, LinkError, QuicLink, QuicNode};
@@ -328,6 +329,7 @@ impl LinkManager {
             held: Vec::new(),
             dup_held: Vec::new(),
             disc: BTreeMap::new(),
+            gate: Gate::new(Instant::now()),
             next_id: 1,
             ev: ev_tx,
             mdns,
@@ -372,6 +374,8 @@ struct State {
     /// Inbound duplicates held for `DUP_HOLD`.
     dup_held: Vec<DupHeld>,
     disc: BTreeMap<String, Disc>,
+    /// How many incoming links are taken, over all generations of the identity.
+    gate: Arc<std::sync::Mutex<Gate>>,
     next_id: LinkId,
     ev: mpsc::UnboundedSender<LinkEvent>,
     mdns: Option<Mdns>,
@@ -410,11 +414,21 @@ impl State {
         let Some(itx) = self.internal_tx.clone() else { return };
         let node = g.node.clone();
         let generation = node.identity.generation;
+        let gate = self.gate.clone();
         tokio::spawn(async move {
             while let Some(inc) = node.incoming().await {
                 let (itx, table) = (itx.clone(), node.table());
+                // refused at once, so that an honest peer knows it and comes back later
+                let Some(mut place) = Gate::enter(&gate, inc.remote_address().ip(), Instant::now()) else {
+                    inc.refuse();
+                    continue;
+                };
                 tokio::spawn(async move {
-                    let r = QuicNode::complete(table, inc).await;
+                    let mut r = QuicNode::complete(table, inc).await;
+                    place.up();
+                    if let Ok(link) = &mut r {
+                        link.keep(place);
+                    }
                     let _ = itx.send(Internal::Accepted(generation, r));
                 });
             }

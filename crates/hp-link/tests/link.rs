@@ -808,3 +808,39 @@ async fn a_release_without_a_hold_does_nothing() {
     while ae.recv().await.is_some() {}
     assert_eq!(tokio::task::spawn_blocking(move || a.current_addrs()).await.unwrap(), None);
 }
+
+/// The Stand-in, issue #1, 8105373358: a stranger on the same network opened links as fast as it liked, and
+/// each brought a few frames that cost this device a try. One address has 16 links at once now. The links
+/// that are here stay, this device's own dials go through, and a place is free again when a link ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_gets_no_more_than_its_places() {
+    let _g = SERIAL.lock().await;
+    let (a, mut rx) = LinkManager::start(cfg(), Box::new(TestRng::seeded(51)), 0).unwrap();
+    let saddr = a.local_addrs()[0];
+    let mut rng = TestRng::seeded(52);
+    let mut strangers = Vec::new();
+    let mut up = 0;
+    for _ in 0..40 {
+        let ident = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+        let n = QuicNode::bind(ident, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let l = tokio::time::timeout(Duration::from_secs(5), n.connect(saddr)).await;
+        up += usize::from(matches!(l, Ok(Ok(_))));
+        strangers.push((n, l));
+    }
+    assert_eq!(up, 16, "links of one address");
+    for _ in 0..16 {
+        next_up(&mut rx).await;
+    }
+    // they all go, and a peer that was refused gets in when it comes back
+    strangers.clear();
+    let end = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let ident = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+        let n = QuicNode::bind(ident, "127.0.0.1:0".parse().unwrap()).unwrap();
+        if matches!(tokio::time::timeout(Duration::from_secs(5), n.connect(saddr)).await, Ok(Ok(_))) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < end, "no place came free");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
