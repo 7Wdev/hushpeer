@@ -998,6 +998,11 @@ class Harness:
         result, recs, s, content = self.open_setup(D, setup)
         self.keys(D, recs)
         if result != "ok":
+            if result != "dup":
+                # §6.4 (f003c013, Q-CB-12): a completed setup that gives no session leaves all its
+                # fragments unseen, the last one included, whatever the reason; dup keeps them seen
+                for fh in o["hashes"]:
+                    D.seen_envelope.pop(fh, None)
             self.rec(D, "RECV", ref, result)
             return
         D.seen_envelope[h] = self.now
