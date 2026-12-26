@@ -423,9 +423,11 @@ impl RelayStore {
         Ok(n as u32)
     }
 
-    /// Deletes every bucket and every item (M5a §3.4: this device left its account). The cap stays.
+    /// Deletes every bucket, every item and what is noted of the own bundles (M5a §3.4: this device
+    /// left its account). The cap stays.
     pub fn clear(&mut self) -> Result<()> {
         let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM own", [])?;
         tx.execute("DELETE FROM item", [])?;
         tx.execute("DELETE FROM bucket", [])?;
         tx.execute("UPDATE totals SET used = 0 WHERE id = 1", [])?;
@@ -721,7 +723,8 @@ mod piece_tests {
         assert!(r.bucket_empty(BucketKind::Mailbox, A, 1_000).unwrap(), "expired at its expiry");
     }
 
-    /// M5a §3.4: a leave deletes every bucket, of every kind, and the total with them; the cap and
+    /// M5a §3.4: a leave deletes every bucket, of every kind, what is noted of the own bundles, and
+    /// the total; the cap and
     /// the invariant stand, and the store still takes items.
     #[test]
     fn clear_deletes_every_bucket() {
@@ -731,8 +734,9 @@ mod piece_tests {
             assert!(matches!(r.put(b, &[1; 16], 0, 1, 2, &[9; 50], PutPolicy::Reject).unwrap(), PutOutcome::Stored { .. }));
         }
         assert!(matches!(put(&mut r, A, 1, 0, 3), PieceOutcome::Stored { .. }));
+        r.apply(&[RelayOp::PutOwn(OwnRow { item_id: [1; 16], written_ms: 1, given_ms: 5, copies: 1, handed_on: false, place: 0 })]).unwrap();
         r.clear().unwrap();
-        let rows: i64 = r.conn.query_row("SELECT (SELECT count(*) FROM item) + (SELECT count(*) FROM bucket)", [], |x| x.get(0)).unwrap();
+        let rows: i64 = r.conn.query_row("SELECT (SELECT count(*) FROM item) + (SELECT count(*) FROM bucket) + (SELECT count(*) FROM own)", [], |x| x.get(0)).unwrap();
         assert_eq!((rows, r.totals().unwrap()), (0, (0, 100_000)));
         r.check_invariant().unwrap();
         r.clear().unwrap();
