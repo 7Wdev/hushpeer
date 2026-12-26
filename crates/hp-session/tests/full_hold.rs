@@ -229,9 +229,9 @@ fn five_made_up_chunks_only_delay_a_message_until_its_pointer_comes() {
     assert_eq!(res.iter().map(|r| *r == "HoldFull").collect::<Vec<_>>(), (0..chunks.len()).map(|i| i == 2).collect::<Vec<_>>());
     assert_eq!(w.b.seen_envelopes(), seen + chunks.len() - 1, "the real one isn't seen");
     w.b.take_made_room();
-    assert!(!w.b.room_for(&chunks[2], hp_crypto::CoverKind::Account));
+    assert!(!w.b.room_for(&chunks[2], hp_crypto::CoverKind::Account, hp_session::Bringer::Unknown));
     assert_eq!(w.hears(&[pointer], 3), (vec!["ok"], 0));
-    assert!(w.b.take_made_room() && w.b.room_for(&chunks[2], hp_crypto::CoverKind::Account) && !w.b.take_made_room());
+    assert!(w.b.take_made_room() && w.b.room_for(&chunks[2], hp_crypto::CoverKind::Account, hp_session::Bringer::Unknown) && !w.b.take_made_room());
     // no made-up one stays, and none finds a way in any more
     assert_eq!(w.b.held_chunks(), (0, chunks.len() - 1, 1));
     assert_eq!(w.hears(&five, 3), (all(5, "undecryptable"), 0));

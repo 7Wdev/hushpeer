@@ -227,6 +227,13 @@ fn own_keys(a: &hp_store::Store) -> Vec<[u8; 32]> {
     hp_identity::account::mailbox_asks_now(a).unwrap().iter().map(|(_, k)| *k.key.expose_secret()).collect()
 }
 
+/// The mailbox keys that A's own set names: those of the mailboxes whose yes has reached A.
+fn named_keys(a: &hp_store::Store) -> Vec<[u8; 32]> {
+    let id: Vec<u8> = a.conn().query_row("SELECT account_id FROM account", [], |r| r.get(0)).unwrap();
+    let set = hp_identity::account::current_aks(a, &id.try_into().unwrap()).unwrap().expect("A's own set");
+    set.mbox_keys.iter().map(|k| *k.expose_secret()).collect()
+}
+
 /// The keys under which C serves (its only contact is A).
 fn duty_keys(c: &hp_store::Store) -> Vec<[u8; 32]> {
     hp_identity::mailbox_store::duties(c).unwrap().iter().filter(|d| d.serving).map(|d| *d.key.expose_secret()).collect()
@@ -249,12 +256,15 @@ fn a_crash_between_a_rotation_and_its_sends_leaves_the_mailbox_with_the_new_key(
         std::thread::sleep(Duration::from_secs(20));
         n.into_iter().for_each(Node::stop);
         before = own_keys(&open(&dirs[0]));
-        if !before.is_empty() && duty_keys(&open(&dirs[2])) == before {
+        // C's yes has to be here, too: a rotation while it is under way makes a set without C's key, and
+        // the next set may come only `KEY_ROTATION_BATCH` (an hour) later
+        if !before.is_empty() && duty_keys(&open(&dirs[2])) == before && named_keys(&open(&dirs[0])) == before {
             break;
         }
     }
     assert_eq!(before.len(), 1, "control: C is A's mailbox");
     assert_eq!(duty_keys(&open(&dirs[2])), before, "control: C serves A");
+    assert_eq!(named_keys(&open(&dirs[0])), before, "control: and A knows it");
     open(&dirs[0]).conn().execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = 1 WHERE id = 1", []).unwrap();
 
     let mut n = run(Some(CrashAt::BeforeSetCommit(1)));

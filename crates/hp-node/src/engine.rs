@@ -370,6 +370,11 @@ struct Live {
     // routing and session bookkeeping
     next_tag: u64,
     tag_bundle: HashMap<u64, [u8; 16]>,
+    /// The first delivery tag of this run: what has one before it was held over a restart.
+    first_tag: u64,
+    /// Who brought the bundles for which the session had no room: they count for them when they are given
+    /// again, too. Not stored; after a restart they are nobody's.
+    no_room_by: HashMap<[u8; 16], Bringer>,
     /// The bundle that brought a fragment: by object, index and the tag it came under.
     frag_bundle: HashMap<([u8; 8], u8, [u8; 8]), [u8; 16]>,
     /// This device's tags and the keys of their covers (M1b §6.7).
@@ -1227,6 +1232,8 @@ impl Engine {
         let open_claims: BTreeMap<[u8; 32], [u8; 32]> = claims.into_iter().map(|c| (c.contact, c.account)).collect();
         dev.set_unproven(open_claims.clone());
         let link_setup = account::link_setup_pending(&store).map_err(|e| format!("link set-ups: {e:?}"))?;
+        // above every tag that was held before this start
+        let first_tag = dev.highest_held_tag() + 1;
         self.live = Some(Live {
             store,
             account,
@@ -1314,8 +1321,10 @@ impl Engine {
             carried: Vec::new(),
             identity: Vec::new(),
             dirty: false,
-            next_tag: 1,
+            next_tag: first_tag,
             tag_bundle: HashMap::new(),
+            first_tag,
+            no_room_by: HashMap::new(),
             frag_bundle: HashMap::new(),
             covers,
             own_mbox_tags: HashMap::new(),
@@ -3056,19 +3065,31 @@ impl Engine {
             let outs = live.router.step(input, now, &mut *self.plat.rng);
             live.handle_router(outs, now, &mut *self.plat.rng);
         }
+        if !live.no_room_by.is_empty() {
+            let waiting: BTreeSet<[u8; 16]> = live.router.no_room().into_iter().map(|w| w.0).collect();
+            live.no_room_by.retain(|id, _| waiting.contains(id));
+        }
         // M1b §6.3: what found no room before and may find some now (the pointer of a chunk has come)
         if live.dev.take_made_room() {
-            let dev = &live.dev;
-            let covers = &live.covers;
-            let opened = |(id, tags, p): ([u8; 16], &[[u8; 8]; 5], &[u8; hp_wire::consts::BUNDLE_PAYLOAD_LEN])| covers.open(tags, p).map(|(u, e)| (id, u.kind, e));
-            let again: Vec<([u8; 16], CoverKind, [u8; ENVELOPE_LEN])> = live.router.no_room().into_iter().filter_map(opened).filter(|(_, k, e)| dev.room_for(&e[..], *k)).collect();
-            for (bundle_id, kind, envelope) in again {
-                // one before it may have taken the place, or completed the content
-                if !live.dev.room_for(&envelope, kind) {
-                    continue;
+            // what one round opened may have moved on what a session's hints reach: until none is left. Each
+            // one given leaves the list, so none is given twice
+            loop {
+                let dev = &live.dev;
+                let covers = &live.covers;
+                let by = &live.no_room_by;
+                let opened = |(id, tags, p): ([u8; 16], &[[u8; 8]; 5], &[u8; hp_wire::consts::BUNDLE_PAYLOAD_LEN])| covers.open(tags, p).map(|(u, e)| (id, u.kind, e));
+                let again: Vec<([u8; 16], CoverKind, [u8; ENVELOPE_LEN])> = live.router.no_room().into_iter().filter_map(opened).filter(|(id, k, e)| dev.room_for(&e[..], *k, by.get(id).copied().unwrap_or_default())).collect();
+                if again.is_empty() {
+                    break;
                 }
-                let outs = live.router.step(RIn::GiveAgain { bundle_id }, now, &mut *self.plat.rng);
-                live.handle_router(outs, now, &mut *self.plat.rng);
+                for (bundle_id, kind, envelope) in again {
+                    // one before it may have taken the place, or completed the content
+                    if !live.dev.room_for(&envelope, kind, live.no_room_by.get(&bundle_id).copied().unwrap_or_default()) {
+                        continue;
+                    }
+                    let outs = live.router.step(RIn::GiveAgain { bundle_id }, now, &mut *self.plat.rng);
+                    live.handle_router(outs, now, &mut *self.plat.rng);
+                }
             }
         }
         // tests only: the work so far at the simulated device's speed, before effects and frames go
@@ -4885,7 +4906,8 @@ impl Live {
                     // share of the account of the bound link it came on; none when no bound link
                     // brought it (another node's, a mailbox's). A setup's pieces take their share of
                     // the pending objects from that account, or from the link (M1b §6.4)
-                    let from = rl.map_or(Bringer::Unknown, |l| self.bound.get(&l).map_or(Bringer::Link(l), |k| Bringer::Account(k.0)));
+                    let before = self.no_room_by.get(&bundle_id).copied().unwrap_or_default();
+                    let from = rl.map_or(before, |l| self.bound.get(&l).map_or(Bringer::Link(l), |k| Bringer::Account(k.0)));
                     let evs = self.dev.deliver_on(tag, &envelope[..], now, rng, from, under);
                     self.dirty = true;
                     // answer the router for every delivered bundle (after the commit): consumed
@@ -4896,6 +4918,7 @@ impl Live {
                     let taken = if self.dev.setup_opened() || got(&["ok", "held", "dup"]) {
                         Taken::Yes
                     } else if got(&["HoldFull"]) {
+                        self.no_room_by.insert(bundle_id, from);
                         Taken::NoRoom
                     } else {
                         Taken::No
@@ -5034,7 +5057,12 @@ impl Live {
                 // what goes round is made from the ack secret and the tag it came under (M1b §6.7)
                 SEv::Ack { tag: Some(t), ack, slot0: Some(slot0) } => {
                     if let Some(b) = self.tag_bundle.get(&t) {
-                        self.acks_after.push((*b, ack_tag(&ack, &slot0)));
+                        let a = ack_tag(&ack, &slot0);
+                        self.dev.ack_used(t, &ack, self.router.has_use_for(b, &a));
+                        self.acks_after.push((*b, a));
+                    } else if t < self.first_tag {
+                        // it waited over a restart, and its bundle is long gone
+                        self.dev.ack_used(t, &ack, false);
                     }
                 }
                 SEv::FragmentAck { object_id, index, ack, slot0: Some(slot0) } => {
@@ -6439,6 +6467,10 @@ impl Live {
     fn claims_settled(&mut self, settled: account::Settled, now: u64, rng: &mut dyn CryptoRng) {
         for p in settled.proven {
             self.dev.prove(&p.from, &p.to);
+            // what waits for room counts for the proven account too, as what is held
+            for by in self.no_room_by.values_mut().filter(|b| **b == Bringer::Account(p.from)) {
+                *by = Bringer::Account(p.to);
+            }
             self.claims.remove(&p.from);
             self.claims_told.push((p.to, true));
             for r in self.out.iter_mut().filter(|r| r.to_account == Some(p.from)) {
@@ -12144,6 +12176,8 @@ mod backup_tests;
 /// M5a §5 (step 6d, chunk E): the engine's mailbox duty driver, over real engines' `Live`s.
 #[cfg(test)]
 mod duty_tests {
+    mod review_cover;
+
     use super::*;
     use crate::power::SimulatedPower;
     use hp_crypto::test_rng::TestRng;
