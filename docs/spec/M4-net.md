@@ -1202,6 +1202,8 @@ Every link gets the same four frames at the same times: one to a contact, a stra
 
 *Commit first.* A frame is made at the first tick from 500 ms before its time (`EXCHANGE_MAKE`) and goes 250 ms after that at the earliest (`EXCHANGE_COMMIT`). In between comes the commit of the session's step that it was sealed from. A made-up frame is made each time, and takes the same tick. If the commit of the real one is not done when its time has come, the made-up one goes and the real one is dropped: it is never sent later, because a late one would show that it was real.
 
+*A commit shows nothing either.* It takes milliseconds, and whoever has a second link here, or asks for something at that moment, sees them. So a made-up frame has a commit of its own like a real one. And so has each of the two frames that are tried on a link that is not proven, whether a session opened it or not. Else somebody who claims B's tag could pass A's offer on to B, and see by B's commit that it was a real one.
+
 *Which offer is real.*
 - **On a LAN:** only if the link's interest filter has the current **device** tag of a contact's device, and this device has an established session with it. An account tag doesn't count. If several devices match, one is drawn.
 - **On an internet link:** only if the link's node key is the one that this very device of the contact has published. The filter is never asked there: an anchor's holds the tags of everybody it serves.
@@ -1212,7 +1214,7 @@ Every link gets the same four frames at the same times: one to a contact, a stra
 
 *What is tried.* On a link that is not proven, only the first two `Flow` frames are tried with the sessions, once each; whatever comes after them there is dropped unread. The value names the link and the sender's ids as before, so a frame that somebody passes on to the real device on another link fits nothing there. It binds nothing and gets the made-up answer that everybody gets, at the same time.
 
-*In the session.* A binding in a `Flow` frame is in no message graph (`Device::send_binding_to`), since many of them are lost on purpose and a gap would be asked for again. One in a bundle is in the graph as before. The receiver tells the two apart by the way they came.
+*In the session.* A binding in a `Flow` frame is in no message graph (`Device::send_binding_to`), since many of them are lost on purpose, and what such a gap holds never comes. Its content object says so with a `sent_ms` of 0 and has no parents. One in a bundle has its time and is in the graph as before. The receiver goes by that and not by the way they came: a contact of B's who got A's offer can put its envelope into a bundle for B, and an envelope from a bundle into a `Flow` frame. Either would leave one of the two with a gap for good.
 
 *When the link is bound.* An end binds the link once the other end's value has come **and** its own has gone. Both go before anything that needs the binding, so the other end has bound the link too when such a thing arrives.
 
@@ -1228,9 +1230,12 @@ Every link gets the same four frames at the same times: one to a contact, a stra
 *What this replaces.* The separate offers to mailboxes (step 6e above) are gone: the exchange binds those links. The stamped `LINK_BINDING` of a first contact stays, now on LAN links too, and is not sent for a link that the exchange has bound to that device already.
 
 *What still shows, and open points.*
-- Somebody who claims a contact's tag on a LAN learns nothing from the frames, but costs the claimed device's session one message key per wait.
+- Somebody who claims a contact's tag on a LAN learns nothing from the frames, but costs the claimed device's session one message key per wait, two with a second link at the same time (`OFFER_CROSSING`). While the device is away that is at most 42 of the `MAX_SKIPPED_KEYS` (2 000) in two weeks. While it is heard from all the time, it is at most 2 every 10 min.
 - A false positive in a stranger's interest filter costs the same.
 - Two contacts can publish the same node key, one of them falsely. Then one of the two is drawn, so the real one may get a made-up offer. Its own offer is still answered.
+- *For orch:* **the draw on a LAN shows a contact who else is one.** Y, a contact of A and of B, claims its own device's tag and B's on a link to A. If A has no session with B, A's offer is always for Y. If it has one, it is for Y half the time, and otherwise Y gets its value in the answer. Each new link is another try, since Y answers and so has no wait. Any rule for one offer among several devices shows this to one of them. An offer for several needs more frames on every link.
+- An exchange never takes a chain past `MAX_SKIPPED_KEYS`: like typing, it goes only while no new session is due (M1b §3.7).
+- *Provisional, for orch:* `TOKEN_FLOOD`, `EXCHANGE_MAKE` and `OFFER_CROSSING` are this build's numbers. The other times are orch's. All are node-local and in `consts.rs`, not in HLD §17.
 - *For orch:* on a relayed link (tier 5) `hp-net` doesn't tell the engine the contact's node key, so its offers are made-up. A contact that can only be reached so is bound only in a first contact, and its typing doesn't show.
 
 Tests: `hp-node` `engine::exchange::tests`, `backup_tests::a_mailboxs_internet_link_is_bound_by_the_exchange_and_a_post_goes`; `hp-session` `a_binding_on_a_link_is_in_no_graph`; `hp-route` `a_bound_links_peer_that_keeps_asking_for_too_much_is_named`.

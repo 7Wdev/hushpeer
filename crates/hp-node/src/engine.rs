@@ -1989,6 +1989,9 @@ impl Engine {
                         && (live.exchange.came(id, now) || proven)
                         && live.flow_limit.open(id, proven, now)
                     {
+                        // a commit whether it opens or not: whoever passes on another's frame could
+                        // see by it that this is the device it was for
+                        live.dirty |= !proven;
                         let tag = live.next_tag;
                         live.next_tag += 1;
                         let evs = live.dev.deliver_flow(tag, env, now, &mut *self.plat.rng);

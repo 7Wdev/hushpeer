@@ -183,16 +183,16 @@ fn a_binding_on_a_link_is_in_no_graph() {
     let c = |v: u8| ContentObject { ctype: ctype::LINK_BINDING, sent_ms: 5, parents: vec![], payload: [&[1][..], &[v; 16]].concat() };
     // A's session is established once B has said something
     assert!(!w.a.sends_on_link(&B, &[2; 16]));
-    assert!(w.a.send_binding_to(&B, &[2; 16], &c(1), 5, &mut w.ra).unwrap().is_empty(), "no session is started for it");
+    assert!(w.a.send_binding_to(&B, &[2; 16], c(1).payload.clone(), 5, &mut w.ra).unwrap().is_empty(), "no session is started for it");
     for e in emits(&w.b.send_content(&A, &text(3, 5), 3, &mut w.rb).unwrap()) {
         w.a.deliver(900, &e, 4, &mut w.ra);
     }
     assert!(w.a.sends_on_link(&B, &[2; 16]) && !w.a.sends_on_link(&B, &[3; 16]) && !w.a.sends_on_link(&A, &[1; 16]));
     let nodes = |d: &Device, acc: &[u8; 32]| d.graphs.get(acc).map_or(0, |g| g.nodes.len());
     let before = (nodes(&w.a, &B), nodes(&w.b, &A));
-    let dropped = emits(&w.a.send_binding_to(&B, &[2; 16], &c(1), 5, &mut w.ra).unwrap());
+    let dropped = emits(&w.a.send_binding_to(&B, &[2; 16], c(1).payload.clone(), 5, &mut w.ra).unwrap());
     assert_eq!(dropped.len(), 1);
-    let sent = emits(&w.a.send_binding_to(&B, &[2; 16], &c(2), 6, &mut w.ra).unwrap());
+    let sent = emits(&w.a.send_binding_to(&B, &[2; 16], c(2).payload.clone(), 6, &mut w.ra).unwrap());
     let ev = w.b.deliver_flow(901, &sent[0], 7, &mut w.rb);
     assert_eq!((result(&ev), msgs(&ev)), ("ok", 0));
     let got: Vec<_> = ev.iter().filter_map(|e| if let Event::Control { account, device, ctype, payload, .. } = e { Some((*account, *device, *ctype, payload.0.to_vec())) } else { None }).collect();
@@ -209,6 +209,37 @@ fn a_binding_on_a_link_is_in_no_graph() {
     let ev = w.b.deliver(920, &emits(&ev)[0], 11, &mut w.rb);
     assert_eq!(msgs(&ev), 1);
     // nothing but a contact's binding goes this way
-    assert!(w.a.send_binding_to(&B, &[2; 16], &text(12, 5), 12, &mut w.ra).is_err());
-    assert!(w.a.send_binding_to(&A, &[1; 16], &c(4), 12, &mut w.ra).is_err());
+    assert!(w.a.send_binding_to(&B, &[2; 16], text(12, 5).payload.clone(), 12, &mut w.ra).is_err());
+    assert!(w.a.send_binding_to(&A, &[1; 16], c(4).payload.clone(), 12, &mut w.ra).is_err());
+}
+
+/// The two kinds of binding are told apart by what is in them, not by the way they came: who carries
+/// one, or got one for another link, can put it into the other form (M4 §15.15). Taken by the way it
+/// came, a binding from a link would enter B's graph in a bundle and A would miss it for good, and
+/// one from a bundle would not enter it on a link and B would.
+#[test]
+fn a_binding_that_changes_its_way_leaves_no_gap() {
+    const A: [u8; 32] = [0xA; 32];
+    let mut w = world(6, true);
+    let value = [&[1][..], &[7; 16]].concat();
+    for e in emits(&w.b.send_content(&A, &text(3, 5), 3, &mut w.rb).unwrap()) {
+        w.a.deliver(900, &e, 4, &mut w.ra);
+    }
+    // made for a link, and passed on in a bundle
+    let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: 5, parents: vec![], payload: value.clone() };
+    let e = emits(&w.a.send_binding_to(&B, &[2; 16], value, 5, &mut w.ra).unwrap());
+    let ev = w.b.deliver(901, &e[0], 6, &mut w.rb);
+    assert_eq!((result(&ev), msgs(&ev)), ("ok", 0));
+    for e in emits(&w.b.send_content(&A, &text(8, 5), 8, &mut w.rb).unwrap()) {
+        w.a.deliver(902, &e, 9, &mut w.ra);
+    }
+    assert!(w.a.graphs[&B].gaps().is_empty(), "A misses nothing");
+    // made for a bundle, and passed on on a link
+    let e = emits(&w.a.send_content(&B, &c, 10, &mut w.ra).unwrap());
+    let ev = w.b.deliver_flow(903, &e[0], 11, &mut w.rb);
+    assert_eq!((result(&ev), msgs(&ev)), ("ok", 1));
+    for e in emits(&w.a.send_content(&B, &text(12, 5), 12, &mut w.ra).unwrap()) {
+        w.b.deliver(904, &e, 13, &mut w.rb);
+    }
+    assert!(w.b.graphs[&A].gaps().is_empty(), "B misses nothing");
 }

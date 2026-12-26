@@ -95,7 +95,7 @@ pub enum Event {
     /// persisted here: the node applies it through `hp-identity`. `sent_ms` is the content
     /// object's, so the node can order two objects for one key that arrive out of order (step 6d).
     /// Also a `PAIR_KEY` that an own other device sent to this one, in the same way (§4.6), and a
-    /// `LINK_BINDING` that came in a `Flow` frame (M4 §15.15).
+    /// `LINK_BINDING` of [`Device::send_binding_to`] (M4 §15.15).
     /// Not a transcript record.
     Control { account: [u8; 32], device: [u8; 16], ctype: u8, sent_ms: u64, payload: ControlPayload },
     /// M5a §4.1: messages `ids` of contact `conv`'s conversation were read on own device `device`
@@ -362,8 +362,6 @@ pub struct Device {
     made_room: bool,
     /// The last envelope completed a setup that opened (`setup_opened`). Not stored.
     setup_opened: bool,
-    /// The envelope being opened came in a `Flow` frame (`deliver_flow`). Not stored.
-    on_link: bool,
     pub graphs: BTreeMap<[u8; 32], Graph>,
     /// Conversations whose order changed since the last `take_changed`.
     changed: BTreeSet<[u8; 32]>,
@@ -551,7 +549,6 @@ impl Device {
             pointers: BTreeMap::new(),
             made_room: true,
             setup_opened: false,
-            on_link: false,
             graphs: BTreeMap::new(),
             changed: BTreeSet::new(),
             decrypted: 0,
@@ -1828,13 +1825,15 @@ impl Device {
 
     /// M4 §15.15: a `LINK_BINDING` for the `Flow` frame of the exchange that proves a link, to device
     /// `device` of `to_account` alone. It is not in the message graph on either side, since such a
-    /// frame may well be dropped, and nothing may name it as a parent then. Any other type, and the
-    /// own account, is refused (`WrongConversation`).
-    pub fn send_binding_to(&mut self, to_account: &[u8; 32], device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
-        if c.ctype != ctype::LINK_BINDING || *to_account == self.account {
+    /// frame may well be dropped, and nothing may name it as a parent then. It says so itself, by a
+    /// `sent_ms` of 0: whoever got the frame may bring its envelope in another way. The own account is
+    /// refused (`WrongConversation`).
+    pub fn send_binding_to(&mut self, to_account: &[u8; 32], device: &[u8; 16], payload: Vec<u8>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        if *to_account == self.account {
             return Err(SessionError::WrongConversation);
         }
-        Content::parse(c)?;
+        let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: 0, parents: Vec::new(), payload };
+        Content::parse(&c)?;
         self.send_on_link(to_account, device, DmBody::Inline(zeroize::Zeroizing::new(c.encode()?)), now_ms, rng)
     }
 
@@ -1925,12 +1924,7 @@ impl Device {
                 }
                 self.deliver_marked(tag, env, now_ms, rng, false, under)
             }
-            Ok(Envelope::Ratchet(_)) => {
-                self.on_link = true;
-                let ev = self.deliver_marked(tag, env, now_ms, rng, false, under);
-                self.on_link = false;
-                ev
-            }
+            Ok(Envelope::Ratchet(_)) => self.deliver_marked(tag, env, now_ms, rng, false, under),
         }
     }
 
@@ -2366,8 +2360,6 @@ impl Device {
             self.decrypted += 1;
             self.reindex(sid);
             self.on_dm(&dm, false, &acc, &dev, now_ms, ev);
-            // what it lets go of a hold did not come on that link
-            self.on_link = false;
             return Ok(());
         }
         Err(SessionError::UnknownInitiator)
@@ -2540,8 +2532,8 @@ impl Device {
             return;
         }
         // M4 §15.15: the binding of the link that its frame came on, from the session's own peer
-        // device: to the node, never in the graph (`send_binding_to`)
-        if self.on_link && obj.ctype == ctype::LINK_BINDING {
+        // device: to the node, never in the graph, whatever way it came (`send_binding_to`)
+        if obj.ctype == ctype::LINK_BINDING && obj.sent_ms == 0 {
             if !own_sender && conv == sender_account && direct && from_peer && Content::parse(&obj).is_ok() {
                 ev.push(Event::Control { account: sender_account, device: sender_device, ctype: obj.ctype, sent_ms: obj.sent_ms, payload: ControlPayload(zeroize::Zeroizing::new(core::mem::take(&mut obj.payload))) });
             }

@@ -149,6 +149,7 @@ impl Net {
                     any = true;
                     let frame = Frame::decode(FrameSize::M, &pt).unwrap();
                     if let Frame::Flow(b) = &frame {
+                        assert_eq!(pt, flow(&b[..ENVELOPE_LEN]), "nothing beside the envelope");
                         self.sent[i].push((id, now - self.up_ms[&id], b[..ENVELOPE_LEN].to_vec()));
                     }
                     match (far, frame) {
@@ -535,6 +536,64 @@ fn an_answer_whose_commit_failed_is_never_sent() {
     assert_eq!(n.told(B, 7), None);
     assert!(n.bound(A).is_empty() && n.bound(B).is_empty());
     assert_eq!(n.frames(B, 7), vec![(1_000, ENVELOPE_LEN, 0x11), (2_000, ENVELOPE_LEN, 0x11)]);
+}
+
+/// A link that closes between the sealing and the time takes its frame with it, and the offer counts
+/// for the wait: whoever closes links early gets no more keys out of a session than others.
+#[test]
+fn a_link_that_closes_early_takes_its_offer_with_it() {
+    let mut n = Net::new("ex-early", 717);
+    let b = n.key(B);
+    for (id, real) in [(85, true), (86, false), (87, false)] {
+        let r = n.claims(Some(B), id);
+        n.up_to(A, id, [id as u8; 32], LinkKind::Lan, Far::Other(r, vec![]));
+        n.run(750);
+        assert_eq!(n.live(A).exchange.links[&id].offer.made.as_ref().unwrap().real.is_some(), real);
+        n.down(id);
+        n.run(5_000);
+        assert!(n.sent[A].is_empty() && n.live(A).exchange.links.is_empty() && n.live(A).exchange.out.is_empty());
+    }
+    assert!(n.live(A).exchange.waits.contains_key(&(b, true)));
+}
+
+/// A commit takes milliseconds, and whoever has a second link here, or asks for something meanwhile,
+/// sees that. So a made-up frame takes one as well, and so does a frame that nothing opens.
+#[test]
+fn a_commit_shows_nothing() {
+    let mut n = Net::new("ex-dirty", 715);
+    let good = n.sealed_for(A);
+    let mut made = Vec::new();
+    for (id, who) in [(81, Some(B)), (82, None)] {
+        let r = n.claims(who, id);
+        n.up_to(A, id, NODE_X, LinkKind::Lan, Far::Other(r, vec![]));
+        n.run(250);
+        let mut dirty = Vec::new();
+        for _ in 0..2 {
+            // the exchange's part of a tick alone: other parts have commits of their own
+            n.sleep(TICK);
+            let now = n.now();
+            assert!(!n.live(A).dirty);
+            n.live(A).exchange_tick(now, &mut TestRng::seeded(now));
+            dirty.push(n.live(A).dirty);
+            n.carry();
+        }
+        assert_eq!(n.live(A).exchange.links[&id].offer.made.as_ref().unwrap().real.is_some(), who.is_some(), "control");
+        made.push(dirty);
+        n.run(3_000);
+    }
+    assert_eq!(made, vec![vec![true, false]; 2], "the tick that makes the offer, and the next one");
+    let mut came = Vec::new();
+    for (id, env) in [(83, good), (84, junk(&mut n.rng))] {
+        let r = n.claims(None, id);
+        n.up_to(A, id, NODE_X, LinkKind::Lan, Far::Other(r, vec![]));
+        let now = n.now();
+        for _ in 0..3 {
+            n.p.e.e.link(LinkEvent::Frame { id, plain: Box::new(flow(&env).try_into().unwrap()) }, now);
+            came.push(n.live(A).dirty);
+            n.carry();
+        }
+    }
+    assert_eq!(came, [[true, true, false]; 2].concat(), "the two that are tried, and no other");
 }
 
 /// Nothing of the exchange leaves in the step that sealed it, or before a tick has passed.

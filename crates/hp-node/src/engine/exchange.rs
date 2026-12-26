@@ -11,7 +11,8 @@
 //! **Nothing here may show which one it was.** A made-up frame is made for each one, real or not, at
 //! the same tick. A real one goes only if the commit of the session's step was done before its time;
 //! else the made-up one goes at that time, and the real one is dropped, since a late one would say
-//! that it was real.
+//! that it was real. A commit shows too, by the time it takes, so a made-up frame has one as well, and
+//! so has each frame of the other end that is tried, whether a session opened it or not.
 //!
 //! **Which offer is real.** On a LAN an identity changes, so there it goes by the link's interest
 //! filter, and that is a claim that every contact of the claimed device can make. So a claim costs
@@ -284,11 +285,11 @@ impl Live {
         let me = (self.account.account_id, self.account.device.device_id);
         let real = to(self, id, now, rng).and_then(|key| {
             let payload = self.link_bind.get(&id)?.payload(&me);
-            let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: now, parents: Vec::new(), payload };
-            let evs = self.dev.send_binding_to(&key.0, &key.1, &c, now, rng).ok()?;
-            self.dirty = true;
+            let evs = self.dev.send_binding_to(&key.0, &key.1, payload, now, rng).ok()?;
             Some((flow_frames(evs).0.pop()?, key, false))
         });
+        // a made-up one takes a commit too: how long the engine is busy with one shows on other links
+        self.dirty = true;
         Made { at_ms: now, made_up, real }
     }
 

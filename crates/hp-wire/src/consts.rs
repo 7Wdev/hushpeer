@@ -456,10 +456,11 @@ pub const TOKEN_BURST: u32 = 64;
 pub const TOKEN_RATE_M: u32 = 8;
 pub const TOKEN_RATE_S: u32 = 2;
 /// M4 §15.15: a contact that keeps asking for more than the bucket gives for this long loses the
-/// binding of its link. Node-local, not HLD §17.
+/// binding of its link. Node-local, not HLD §17; *provisional, for orch* (M4 §15.15).
 pub const TOKEN_FLOOD: Duration = secs(10);
 /// The exchange that proves a link (M4 §15.15), on every link. Each end's offer goes this long after
-/// the link came up. These are node-local, not HLD §17.
+/// the link came up. These are node-local, not HLD §17; orch's numbers (issue #1, 8028724370) but for
+/// `EXCHANGE_MAKE` and `OFFER_CROSSING`, which are *provisional, for orch*.
 pub const EXCHANGE_OFFER: Duration = secs(1);
 /// Its answer goes this long after the other end's offer came,
 pub const EXCHANGE_ANSWER: Duration = secs(1);
