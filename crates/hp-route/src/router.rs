@@ -4002,3 +4002,6 @@ fn push_bundles(out: &mut Vec<Output>, link: LinkId, frame: FrameSize, a: Bundle
     }
     n
 }
+
+#[cfg(test)]
+mod persist_tests;
