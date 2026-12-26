@@ -1,4 +1,4 @@
-//! Review tests (Stand-in, 2026-12-26), not for `main` as they are: what a contact M of this device,
+//! From the Stand-in's review of the cover (2026-12-26, issue #1, 8093602026): what a contact M of this device,
 //! who has its tags and carries bundles for it, can find out about its other contacts or take away
 //! from them. M sees every envelope that it carries for this device, since it can take the cover off.
 
@@ -90,32 +90,41 @@ fn the_same_setup_again_does_not_show_whose_name_it_had() {
     assert_eq!(contact, unknown, "(pending objects, bundles that M is told of): a contact's name, an unknown one's");
 }
 
-/// The places for held setups: M fills its 16 in the name of an account, and then its own new device
-/// writes, which its next manifest lists. Whether that one is held must not depend on the account.
+/// The places for held setups: M fills its 16 in the name of an account, by devices that it doesn't have
+/// or by the one that it has, and then a setup of an accomplice's new device comes over M's link, which
+/// that one's next manifest lists. Whether it is held must not depend on whose name filled the places.
 #[test]
 fn the_places_of_held_setups_do_not_show_whose_name_filled_them() {
-    let held = |acc: [u8; 32], seed: u64| {
+    let held = |acc: [u8; 32], first: u8, seed: u64| {
         let (mut m, me) = here(&format!("rev-hold-{seed}"), seed);
         let mut rng = TestRng::seeded(seed + 1);
         let live = m.e.live.as_mut().unwrap();
         let mut tag = 1_000;
-        let mut send = |live: &mut Live, acc: [u8; 32], i: u8| {
-            let mut a = Device::new(acc, [i; 16], hp_crypto::XWingSecretKey::from_seed(key(i)), 1, hp_crypto::XwhSecretKey::from_seed(key(i ^ 0x80)));
+        // `dik`: another key than the device's own
+        let mut send = |live: &mut Live, acc: [u8; 32], i: u8, by: [u8; 32]| {
+            let mut a = Device::new(acc, [i; 16], hp_crypto::XWingSecretKey::from_seed(key(0xE0)), 1, hp_crypto::XwhSecretKey::from_seed(key(i ^ 0x80)));
             a.known = vec![me.clone()];
             for e in envs(&a.setup(&me, None, T0, &mut rng).unwrap()) {
                 tag += 1;
-                live.dev.deliver_on(tag, &e[..], T0, &mut TestRng::seeded(3), Bringer::Account(M), Under::of_type(&e[..]));
+                live.dev.deliver_on(tag, &e[..], T0, &mut TestRng::seeded(3), Bringer::Account(by), Under::of_type(&e[..]));
             }
         };
-        for i in 0..16 {
-            send(live, acc, 0x20 + i);
+        // C's own device is number 1: it is listed, and the setup in its name fails there
+        for i in 0..15 {
+            send(live, acc, 0x20 + i, M);
         }
+        send(live, acc, first, M);
         let before = live.dev.held_setups();
-        send(live, M, 0x50);
-        live.dev.held_setups() - before
+        send(live, M, 0x50, M);
+        let over_ms = live.dev.held_setups() - before;
+        send(live, M, 0x51, C);
+        (over_ms, live.dev.held_setups() - before - over_ms)
     };
-    assert_eq!(held(UNKNOWN, 191), 1, "control: M's new device waits for M's manifest");
-    assert_eq!(held(C, 194), 1, "the same with a contact's name");
+    for (n, first) in [0x40, 1].into_iter().enumerate() {
+        let n = 10 * n as u64;
+        assert_eq!(held(UNKNOWN, first, 191 + n), (0, 1), "M's share is full, others' isn't");
+        assert_eq!(held(C, first, 194 + n), (0, 1), "the same with a contact's name, first {first}");
+    }
 }
 
 /// C writes to this device, and M carries the message. M puts the envelope into a bundle of its own,
@@ -151,8 +160,51 @@ fn who_carries_a_message_does_not_take_its_ack_away() {
     assert!(acked(true, 204), "C's bundle after M's copy");
 }
 
-/// M fills the places for envelopes that wait for their session, which costs it nothing over its
-/// link. C's message comes before C's setup is whole, and finds no room. Once the setup is here, the
+/// The same over a restart, and for a message that came before its setup: it opens when its own bundle is
+/// long gone, so the ack goes to the next copy. One that nobody asks for again is given to nobody.
+#[test]
+fn an_ack_that_no_bundle_had_a_use_for_is_kept_for_the_next_copy() {
+    let (mut m, me) = here("rev-late", 221);
+    let mut rng = TestRng::seeded(222);
+    let mut c = device(C, 1);
+    c.known = vec![me.clone()];
+    let setup = envs(&c.setup(&me, None, T0, &mut rng).unwrap());
+    let evs = c.send_content(&me.account, &text("hello"), T0, &mut rng).unwrap();
+    let env = *envs(&evs).last().unwrap();
+    let ack = evs.iter().rev().find_map(|e| if let SEv::Ack { tag: None, ack, .. } = e { Some(*ack) } else { None }).unwrap();
+    let slot0 = m.e.live.as_ref().unwrap().cover_own(&env, [[0; 8]; 4], T0).0[0];
+    let commit = hp_route::commit_of(&hp_crypto::ack_tag(&ack, &slot0));
+    let owed = |m: &Eng| -> i64 { m.e.live.as_ref().unwrap().store.conn().query_row("SELECT count(*) FROM seen_envelope WHERE late_ack IS NOT NULL", [], |r| r.get(0)).unwrap() };
+    bring(&mut m, &env, [[4; 8], [5; 8], [6; 8], commit]);
+    for (i, e) in setup.iter().enumerate() {
+        bring(&mut m, e, [[4; 8], [5; 8], [6; 8], [i as u8; 8]]);
+    }
+    assert!(m.e.live.as_ref().unwrap().dev.graphs.get(&C).is_some_and(|g| !g.nodes.is_empty()), "control: it opened with its setup");
+    assert!(!m.e.live.as_ref().unwrap().router.knows_ack(&commit) && owed(&m) == 1);
+    // what was loaded again has it
+    let live = m.e.live.as_mut().unwrap();
+    live.dev = loaded_again(live);
+    bring(&mut m, &env, [[4; 8], [5; 8], [7; 8], [0xEE; 8]]);
+    assert_eq!(owed(&m), 1, "a copy that has no use for it leaves it");
+    bring(&mut m, &env, [[4; 8], [5; 8], [8; 8], commit]);
+    assert!(m.e.live.as_ref().unwrap().router.knows_ack(&commit));
+    assert_eq!(owed(&m), 0, "given once");
+}
+
+/// The device as a start loads it.
+fn loaded_again(live: &mut Live) -> Device {
+    let known = std::mem::take(&mut live.dev.known);
+    let d = &live.account.device;
+    let dik = hp_crypto::XWingSecretKey::from_seed(SecretBytes::from_array(*d.dik.expose_seed()));
+    let spk_id: u32 = live.store.conn().query_row("SELECT max(spk_id) FROM own_spk", [], |r| r.get(0)).unwrap();
+    let spk = account::own_spk_secret(&live.store, spk_id).unwrap().unwrap();
+    let mut dev = hp_session::store::load(&live.store, dik, spk_id, spk).unwrap().unwrap();
+    dev.known = known;
+    dev
+}
+
+/// M fills its half of the places for envelopes that wait for their session, which costs it nothing over
+/// its link, and an accomplice the other one. C's message comes before C's setup is whole, and finds no room. Once the setup is here, the
 /// message can be opened, so it needs no such place any more.
 #[test]
 fn a_full_hold_does_not_keep_a_message_whose_session_is_here() {
@@ -165,7 +217,16 @@ fn a_full_hold_does_not_keep_a_message_whose_session_is_here() {
             let mut e = [0u8; ENVELOPE_LEN];
             rng.fill_bytes(&mut e);
             e[0] = 0x11;
-            let evs = live.dev.deliver_on(10_000 + i as u64, &e[..], T0, &mut TestRng::seeded(3), Bringer::Account(M), Under::of_type(&e[..]));
+            // M's half first, with one too many
+            let by = if i <= fill / 2 { M } else { UNKNOWN };
+            let evs = live.dev.deliver_on(10_000 + i as u64, &e[..], T0, &mut TestRng::seeded(3), Bringer::Account(by), Under::of_type(&e[..]));
+            held += evs.iter().filter(|e| matches!(e, SEv::Recv { result: "held", .. })).count();
+            assert_eq!(held, (i + 1).min(fill / 2) + (i + 1).saturating_sub(fill / 2 + 1), "one contact has no more than half");
+        }
+        if fill > 0 {
+            let mut e = [1u8; ENVELOPE_LEN];
+            e[0] = 0x11;
+            let evs = live.dev.deliver_on(9_999, &e[..], T0, &mut TestRng::seeded(3), Bringer::Account(UNKNOWN), Under::of_type(&e[..]));
             held += evs.iter().filter(|e| matches!(e, SEv::Recv { result: "held", .. })).count();
         }
         assert_eq!(held, fill, "control: all of M's are held");

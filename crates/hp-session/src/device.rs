@@ -2,6 +2,7 @@
 //! envelopes, fragments, content chunks and conversation graphs. Pure: time and randomness are
 //! passed in; output is a list of [`Event`]s in the order of M1b §13.5.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use hp_crypto::labels::{SESSION_CONTENT, SESSION_CONTENT_ID};
@@ -238,6 +239,18 @@ pub(crate) struct HeldSetup {
     pub(crate) via: Option<[u8; 32]>,
 }
 
+/// A place that a setup takes for `HISTORY_RESUME`: every one whose identity block opened and that
+/// gave no session, whatever the reason and whoever it says it is from (M5a §2.5). If only those in
+/// a contact's name took one, whoever fills the places would see who is a contact here. Not stored:
+/// after a restart none is taken.
+struct SetupPlace {
+    setup_id: [u8; 16],
+    /// Of the account and the device that it claims: one place for each pair.
+    pair: [u8; 32],
+    via: Option<[u8; 32]>,
+    at_ms: u64,
+}
+
 /// A content object of an unproven session (M1a §6.9), kept until the claim is proven. Stored as a
 /// sealed `held_content` row.
 pub(crate) struct HeldContent {
@@ -307,6 +320,12 @@ pub struct Device {
     pub(crate) setups: HashMap<[u8; 16], Vec<u8>>,
     /// `BLAKE3(envelope)[0..16]` → time it was consumed (§6.3; purged at `tick`, Q-R3).
     pub(crate) seen_env: BTreeMap<[u8; 16], u64>,
+    /// Of some of these: the ack secret that is still to be given (`ack_used`).
+    late_acks: BTreeMap<[u8; 16], [u8; 16]>,
+    /// The envelopes of the acks given since the last `take_rows`, by their tag.
+    acks_of: Vec<(u64, [u8; 16])>,
+    /// Not stored.
+    setup_places: Vec<SetupPlace>,
     pub(crate) seen_setup: BTreeSet<[u8; 16]>,
     /// Setups held until their account's manifest lists the claimed device (M5a §2.5): one per
     /// (account, device), at most `SETUP_HOLD_MAX` in all and `SETUP_HOLD_PER_SENDER` per sending
@@ -405,6 +424,8 @@ pub enum RowChange {
     Seen { hash: [u8; 16], at_ms: u64 },
     /// An envelope hash was purged from `seen_envelope` (`tick`).
     SeenGone { hash: [u8; 16] },
+    /// A seen envelope's ack secret, which no bundle had a use for yet (§6.7), or `None` once one had.
+    LateAck { hash: [u8; 16], ack: Option<[u8; 16]> },
 }
 
 /// §13.5 (D2): the records of one decryption, then its `RECV`, then the `MSG`s it delivered.
@@ -436,6 +457,8 @@ fn open_chunk(k_c: &SecretBytes<32>, c: &ContentChunk) -> Option<Vec<u8>> {
 
 struct BKeys<'a> {
     d: &'a Device,
+    /// Whom the setup says it is from, once its identity block is open.
+    claim: Cell<Option<([u8; 32], [u8; 16])>>,
 }
 impl SetupKeysB for BKeys<'_> {
     fn prekey(&self, id: u32) -> Option<(XwhSecretKey, XwhPublicKey)> {
@@ -452,6 +475,7 @@ impl SetupKeysB for BKeys<'_> {
         &self.d.dik
     }
     fn initiator_dik(&self, account: &[u8; 32], device: &[u8; 16]) -> Option<XWingPublicKey> {
+        self.claim.set(Some((*account, *device)));
         self.d.known.iter().find(|k| &k.account == account && &k.device_id == device).map(|k| k.dik_pub.clone())
     }
     fn own_account(&self) -> [u8; 32] {
@@ -506,6 +530,9 @@ impl Device {
             setup_due: BTreeSet::new(),
             setups: HashMap::new(),
             seen_env: BTreeMap::new(),
+            late_acks: BTreeMap::new(),
+            acks_of: Vec::new(),
+            setup_places: Vec::new(),
             seen_setup: BTreeSet::new(),
             held_setups: Vec::new(),
             via: Bringer::Unknown,
@@ -597,6 +624,7 @@ impl Device {
         let gone: Vec<[u8; 16]> = self.seen_env.iter().filter(|(_, t)| !alive(**t, life)).map(|(h, _)| *h).collect();
         for h in gone {
             self.seen_env.remove(&h);
+            self.late_acks.remove(&h);
             self.rows.push(RowChange::SeenGone { hash: h });
         }
         let held_life = BUNDLE_MAX_LIFETIME.as_millis() as u64;
@@ -744,7 +772,25 @@ impl Device {
         self.unsee_hash(envelope_hash(env));
     }
 
+    /// M1b §6.7: the ack given with `tag` (`Event::Ack`) was of use to its bundle, or it wasn't: somebody
+    /// who carried the envelope had put it into a bundle of its own, or it opened only later than it
+    /// came. Then the first copy that comes in a bundle with a use for it gets it.
+    pub fn ack_used(&mut self, tag: u64, ack: &[u8; 16], used: bool) {
+        let Some((_, h)) = self.acks_of.iter().find(|(t, _)| *t == tag).copied() else { return };
+        if used && self.late_acks.remove(&h).is_some() {
+            self.rows.push(RowChange::LateAck { hash: h, ack: None });
+        } else if !used && self.late_acks.insert(h, *ack).is_none() {
+            self.rows.push(RowChange::LateAck { hash: h, ack: Some(*ack) });
+        }
+    }
+
+    /// Restores a stored ack that is still to be given (loading).
+    pub(crate) fn restore_late_ack(&mut self, hash: [u8; 16], ack: [u8; 16]) {
+        self.late_acks.insert(hash, ack);
+    }
+
     fn unsee_hash(&mut self, h: [u8; 16]) {
+        self.late_acks.remove(&h);
         if self.seen_env.remove(&h).is_some() {
             self.rows.push(RowChange::SeenGone { hash: h });
         }
@@ -1017,6 +1063,7 @@ impl Device {
             let r = self.on_setup(&h.setup, None, false, h.frags, h.tag, now_ms, rng, &mut tmp);
             recv_then_msgs(&mut ev, tmp, Event::Recv { tag: h.tag, result: r });
             if matches!(r, "ok" | "dup") {
+                self.setup_places.retain(|p| p.setup_id != h.setup_id);
                 self.see(ETYPE_SETUP, &h.setup, now_ms);
             } else {
                 self.unsee(ETYPE_SETUP, &h.setup);
@@ -1036,22 +1083,41 @@ impl Device {
         !self.blocked.contains(account) && (self.known.iter().any(|k| &k.account == account) || self.unproven.values().any(|a| a == account))
     }
 
-    /// Holds a setup (M5a §2.5; caps by orch, issue #1, 7808489675, 7808579486, 7808670964). A
-    /// setup already held is not held twice. One per (account, claimed device); at most
+    /// Takes a place for a setup that opened and gave no session (`SetupPlace`; caps by orch, issue
+    /// #1, 7808489675, 7808579486, 7808670964): one per (account, claimed device); at most
     /// `SETUP_HOLD_MAX` in all and `SETUP_HOLD_PER_SENDER` per account of the bound link that
-    /// brought it (none counted for a setup with no known sender). When a cap is full, or the pair
-    /// already holds another setup, the new one is not held and nothing held goes: made-up claims
-    /// cannot push a real setup out, and the caller frees the new one's fragments for a re-send.
-    fn hold_setup(&mut self, h: HeldSetup) -> Hold {
+    /// brought it (none counted for a setup with no known sender). Whether it has one.
+    fn take_setup_place(&mut self, setup_id: [u8; 16], (account, device): ([u8; 32], [u8; 16]), now_ms: u64) -> bool {
+        self.expire_setup_places(now_ms);
+        if self.setup_places.iter().any(|x| x.setup_id == setup_id) {
+            return true;
+        }
+        let pair = hp_crypto::hash(&[&account[..], &device[..]].concat());
+        let via = if let Bringer::Account(a) = self.via { Some(a) } else { None };
+        let sender_full = via.is_some() && self.setup_places.iter().filter(|x| x.via == via).count() >= SETUP_HOLD_PER_SENDER as usize;
+        if sender_full || self.setup_places.len() >= SETUP_HOLD_MAX as usize || self.setup_places.iter().any(|x| x.pair == pair) {
+            return false;
+        }
+        self.setup_places.push(SetupPlace { setup_id, pair, via, at_ms: now_ms });
+        true
+    }
+
+    fn expire_setup_places(&mut self, now_ms: u64) {
+        let life = HISTORY_RESUME.as_millis() as u64;
+        self.setup_places.retain(|p| now_ms.saturating_sub(p.at_ms) <= life);
+    }
+
+    /// Holds a setup (M5a §2.5), if it has a place. A setup already held is not held twice. Without a
+    /// place the new one is not held and nothing held goes: made-up claims cannot push a real setup
+    /// out.
+    fn hold_setup(&mut self, h: HeldSetup, place: bool) -> Hold {
         if !self.holds_for(&h.account) {
             return Hold::NotKnown;
         }
         if self.held_setups.iter().any(|x| x.setup_id == h.setup_id) {
             return Hold::Held;
         }
-        let pair_taken = self.held_setups.iter().any(|x| x.account == h.account && x.device == h.device);
-        let sender_full = h.via.is_some_and(|v| self.held_setups.iter().filter(|x| x.via == Some(v) && (x.account == v) == (h.account == v)).count() >= SETUP_HOLD_PER_SENDER as usize);
-        if pair_taken || sender_full || self.held_setups.len() >= SETUP_HOLD_MAX as usize {
+        if !place {
             return Hold::Full;
         }
         self.held_setups.push(h);
@@ -1073,6 +1139,7 @@ impl Device {
     /// transaction that also writes the engine state; if that transaction fails, the driver must
     /// reload the device from the store.
     pub fn take_rows(&mut self) -> Vec<RowChange> {
+        self.acks_of.clear();
         core::mem::take(&mut self.rows)
     }
 
@@ -1844,13 +1911,19 @@ impl Device {
         }
     }
 
+    /// Whose envelopes take from no share of the places for what waits: this account's own devices, and
+    /// those of whom nothing is known.
+    fn no_share(&self, from: Bringer) -> bool {
+        from == Bringer::Unknown || from == Bringer::Account(self.account)
+    }
+
     /// M1b §6.5: whether one more ratchet envelope from `from` can be held. What came under an
     /// invite's tag has places of its own, half of them for one bringer at most: whoever has a
     /// public link can make some up.
     fn room_to_hold(&self, invite: bool, from: Bringer) -> bool {
         let here = |by: Option<Bringer>| self.held.iter().filter(|h| h.invite == invite && by.is_none_or(|b| h.by == b)).count();
         if !invite {
-            return here(None) < HELD_ENVELOPES_MAX as usize;
+            return here(None) < HELD_ENVELOPES_MAX as usize && (self.no_share(from) || here(Some(from)) < HELD_ENVELOPES_MAX as usize / 2);
         }
         here(None) < HELD_ENVELOPES_INVITES as usize && (from == Bringer::Unknown || here(Some(from)) < HELD_ENVELOPES_INVITES as usize / 2)
     }
@@ -1878,7 +1951,7 @@ impl Device {
     fn room_for_chunk(&self, invite: bool, from: Bringer) -> bool {
         let here = |by: Option<Bringer>| self.unannounced().filter(|c| c.invite == invite && by.is_none_or(|b| c.by == b)).count();
         if !invite {
-            return here(None) < HELD_ENVELOPES_MAX as usize;
+            return here(None) < HELD_ENVELOPES_MAX as usize && (self.no_share(from) || here(Some(from)) < HELD_ENVELOPES_MAX as usize / 2);
         }
         here(None) < HELD_CHUNKS_INVITES as usize && (from == Bringer::Unknown || here(Some(from)) < HELD_CHUNKS_INVITES as usize / 2)
     }
@@ -2003,6 +2076,11 @@ impl Device {
             // a copy of a fragment that is still here counts for the tag it came under (§6.7)
             if allowed && let Some(slot0) = under.slot0 {
                 self.pending.count_copy(&h, slot0);
+            }
+            // its first copy came in a bundle that had no use for the ack (§6.7)
+            if allowed && let Some(ack) = self.late_acks.get(&h) {
+                ev.push(Event::Ack { tag: Some(tag), ack: *ack, slot0: under.slot0 });
+                self.acks_of.push((tag, h));
             }
             ev.push(Event::Recv { tag, result: "dup" });
             return ev;
@@ -2132,7 +2210,16 @@ impl Device {
             return "dup";
         }
         let mut rec = Vec::new();
-        let opened = setup::respond_or_claim(setup, &BKeys { d: self }, psk, now_ms, rng, &mut Rec(&mut rec));
+        let (opened, claim) = {
+            let keys = BKeys { d: self, claim: Cell::new(None) };
+            let r = setup::respond_or_claim(setup, &keys, psk, now_ms, rng, &mut Rec(&mut rec));
+            (r, keys.claim.get())
+        };
+        // whatever becomes of it, but for a session (M5a §2.5)
+        let place = match (&opened, claim) {
+            (Ok(Ok(_)), _) | (_, None) => false,
+            (_, Some(c)) => self.take_setup_place(sid, c, now_ms),
+        };
         // its identity block opened, unless it says one of these (a malformed setup never gets there)
         self.setup_opened = match &opened {
             Ok(_) => true,
@@ -2147,7 +2234,7 @@ impl Device {
                     return "UnknownInitiator";
                 }
                 let h = HeldSetup { account, device, setup_id: sid, setup: setup.to_vec(), frags, tag, arrived_ms: now_ms, via: if let Bringer::Account(a) = self.via { Some(a) } else { None } };
-                match self.hold_setup(h) {
+                match self.hold_setup(h, place) {
                     Hold::Held => "held",
                     Hold::NotKnown => "UnknownInitiator",
                     Hold::Full => "HoldFull",
@@ -2222,6 +2309,7 @@ impl Device {
             }
             ev.extend(rec);
             ev.push(Event::Ack { tag: Some(tag), ack, slot0 });
+            self.acks_of.push((tag, envelope_hash(env)));
             self.sessions[i] = s;
             self.heard_in(&sid);
             self.one_leaves(&acc, &dev);

@@ -296,6 +296,9 @@ pub fn commit_rows(
                 RowChange::SeenGone { hash } => {
                     tx.execute("DELETE FROM seen_envelope WHERE hash = ?1", params![&hash[..]])?;
                 }
+                RowChange::LateAck { hash, ack } => {
+                    tx.execute("UPDATE seen_envelope SET late_ack = ?2 WHERE hash = ?1", params![&hash[..], ack.as_ref().map(|a| &a[..])])?;
+                }
             }
         }
         for (o, sealed) in out.iter().zip(&out_sealed) {
@@ -521,11 +524,15 @@ pub fn load(store: &Store, dik: XWingSecretKey, spk_id: u32, spk: XwhSecretKey) 
         Device::load(rest, dik, spk_id, spk).map_err(|_| StoreError::Corrupt("engine_state"))?
     };
     {
-        let mut st = store.conn().prepare("SELECT hash, seen_ms FROM seen_envelope")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut st = store.conn().prepare("SELECT hash, seen_ms, late_ack FROM seen_envelope")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<Vec<u8>>>(2)?)))?;
         for row in rows {
-            let (h, at) = row?;
-            d.restore_seen(arr::<16>(&h, "seen_envelope hash")?, at as u64);
+            let (h, at, late) = row?;
+            let h = arr::<16>(&h, "seen_envelope hash")?;
+            d.restore_seen(h, at as u64);
+            if let Some(a) = late {
+                d.restore_late_ack(h, arr::<16>(&a, "late ack")?);
+            }
         }
     }
     {

@@ -5017,7 +5017,9 @@ impl Live {
                 // what goes round is made from the ack secret and the tag it came under (M1b §6.7)
                 SEv::Ack { tag: Some(t), ack, slot0: Some(slot0) } => {
                     if let Some(b) = self.tag_bundle.get(&t) {
-                        self.acks_after.push((*b, ack_tag(&ack, &slot0)));
+                        let a = ack_tag(&ack, &slot0);
+                        self.dev.ack_used(t, &ack, self.router.has_use_for(b, &a));
+                        self.acks_after.push((*b, a));
                     }
                 }
                 SEv::FragmentAck { object_id, index, ack, slot0: Some(slot0) } => {
