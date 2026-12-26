@@ -249,3 +249,133 @@ fn a_full_hold_does_not_keep_a_message_whose_session_is_here() {
     assert!(free.0 && free.1 > 0, "control: {free:?}");
     assert_eq!(shown(hp_wire::consts::HELD_ENVELOPES_MAX as usize, 214), free, "(session, messages, bundles that wait) with a full hold, and without");
 }
+
+/// A ratchet envelope that no session opens.
+fn junk(rng: &mut TestRng) -> Env {
+    let mut e = [0u8; ENVELOPE_LEN];
+    rng.fill_bytes(&mut e);
+    e[0] = 0x11;
+    e
+}
+
+/// `n` such envelopes from `by`, all of them held.
+fn fill(m: &mut Eng, by: [u8; 32], n: usize, rng: &mut TestRng) {
+    let live = m.e.live.as_mut().unwrap();
+    for i in 0..n {
+        let e = junk(rng);
+        let evs = live.dev.deliver_on(500_000 + i as u64, &e[..], T0, &mut TestRng::seeded(3), Bringer::Account(by), Under::of_type(&e[..]));
+        assert!(evs.iter().any(|e| matches!(e, SEv::Recv { result: "held", .. })), "control: held");
+    }
+}
+
+/// M has its half of the places for envelopes that wait. What it brings beyond that, with postage, finds
+/// no room and stays in the store. It is given again when something makes room, and still is M's then.
+#[test]
+fn what_is_given_again_counts_for_who_brought_it() {
+    let half = hp_wire::consts::HELD_ENVELOPES_MAX as usize / 2;
+    let (mut m, me) = here("rev-again-share", 231);
+    let mut rng = TestRng::seeded(232);
+    fill(&mut m, M, half, &mut rng);
+    for i in 0..10 {
+        bring(&mut m, &junk(&mut rng), [[4; 8], [5; 8], [6; 8], [i; 8]]);
+    }
+    assert!(m.e.live.as_mut().unwrap().router.no_room().len() >= 9, "control: M's share is full");
+    let mut c = device(C, 1);
+    c.known = vec![me.clone()];
+    for (i, e) in envs(&c.setup(&me, None, T0, &mut rng).unwrap()).iter().enumerate() {
+        bring(&mut m, e, [[4; 8], [5; 8], [7; 8], [i as u8; 8]]);
+    }
+    for _ in 0..3 {
+        m.e.tick(T0);
+        m.e.live.as_mut().unwrap().dirty = true;
+        m.e.commit_and_release();
+    }
+    let held: i64 = m.e.live.as_ref().unwrap().store.conn().query_row("SELECT count(*) FROM held_envelope", [], |r| r.get(0)).unwrap();
+    assert_eq!(held as usize, half, "M's envelopes that are held");
+}
+
+/// The same for what comes under an invite's tag, which anybody with a public link can make: the engine
+/// asks `room_for`, and gives the envelope again with nobody as its bringer.
+#[test]
+fn under_an_invites_tag_one_bringer_has_no_more_than_half_either() {
+    let (mut m, _) = here("rev-invite-share", 241);
+    let mut rng = TestRng::seeded(242);
+    let live = m.e.live.as_mut().unwrap();
+    let under = Under { kind: CoverKind::Invite, slot0: Some([0; 8]) };
+    let mut held = 0;
+    for i in 0..u64::from(hp_wire::consts::HELD_ENVELOPES_INVITES) {
+        let e = junk(&mut rng);
+        let mut is = |evs: Vec<SEv>| evs.iter().any(|e| matches!(e, SEv::Recv { result: "held", .. }));
+        if is(live.dev.deliver_on(i, &e[..], T0, &mut TestRng::seeded(3), Bringer::Link(7), under)) {
+            held += 1;
+        } else if live.dev.room_for(&e, CoverKind::Invite) && is(live.dev.deliver_on(i, &e[..], T0, &mut TestRng::seeded(3), Bringer::Unknown, under)) {
+            held += 1;
+        }
+    }
+    assert_eq!(held, hp_wire::consts::HELD_ENVELOPES_INVITES / 2, "envelopes of one link that are held");
+}
+
+/// C writes more messages than the hints of a session reach ahead (32) before its setup is here, while
+/// the hold is full. All of them open once the setup is.
+#[test]
+fn a_full_hold_keeps_none_of_many_messages_whose_session_is_here() {
+    let shown = |full: bool, seed: u64| {
+        let (mut m, me) = here(&format!("rev-many-{seed}"), seed);
+        let mut rng = TestRng::seeded(seed + 1);
+        if full {
+            for by in [M, UNKNOWN] {
+                fill(&mut m, by, hp_wire::consts::HELD_ENVELOPES_MAX as usize / 2, &mut rng);
+            }
+        }
+        let mut c = device(C, 1);
+        c.known = vec![me.clone()];
+        let setup = envs(&c.setup(&me, None, T0, &mut rng).unwrap());
+        for i in 0..40u8 {
+            let env = *envs(&c.send_content(&me.account, &text(&format!("message {i}")), T0, &mut rng).unwrap()).last().unwrap();
+            bring(&mut m, &env, [[4; 8], [5; 8], [6; 8], [i; 8]]);
+        }
+        for (i, e) in setup.iter().enumerate() {
+            bring(&mut m, e, [[4; 8], [5; 8], [7; 8], [i as u8; 8]]);
+        }
+        for _ in 0..5 {
+            m.e.tick(T0);
+            m.e.commit_and_release();
+        }
+        let live = m.e.live.as_mut().unwrap();
+        (live.dev.graphs.get(&C).map_or(0, |g| g.nodes.len()), live.router.no_room().len())
+    };
+    let free = shown(false, 251);
+    assert_eq!(free, (40, 0), "control");
+    assert_eq!(shown(true, 254), free, "(messages, bundles that wait) with a full hold, and without");
+}
+
+/// C's message comes before C's setup, this device restarts, and then the setup comes. The message opens,
+/// its bundle is long gone, and its ack is still to be given.
+#[test]
+fn an_ack_is_kept_for_a_message_that_waited_over_a_restart() {
+    let owed = |restart: bool, seed: u64| -> i64 {
+        let (mut m, me) = here(&format!("rev-wait-{seed}"), seed);
+        let mut rng = TestRng::seeded(seed + 1);
+        let mut c = device(C, 1);
+        c.known = vec![me.clone()];
+        let setup = envs(&c.setup(&me, None, T0, &mut rng).unwrap());
+        let env = *envs(&c.send_content(&me.account, &text("hello"), T0, &mut rng).unwrap()).last().unwrap();
+        // this device has run for a while
+        m.e.live.as_mut().unwrap().next_tag = 1_000;
+        bring(&mut m, &env, [[4; 8], [5; 8], [6; 8], [0xEE; 8]]);
+        if restart {
+            let live = m.e.live.as_mut().unwrap();
+            live.dev = loaded_again(live);
+            live.next_tag = 1;
+            live.tag_bundle.clear();
+        }
+        for (i, e) in setup.iter().enumerate() {
+            bring(&mut m, e, [[4; 8], [5; 8], [7; 8], [i as u8; 8]]);
+        }
+        let live = m.e.live.as_ref().unwrap();
+        assert!(live.dev.graphs.get(&C).is_some_and(|g| !g.nodes.is_empty()), "control: it opened with its setup");
+        live.store.conn().query_row("SELECT count(*) FROM seen_envelope WHERE late_ack IS NOT NULL", [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(owed(false, 261), 1, "control");
+    assert_eq!(owed(true, 264), 1, "with a restart before the setup");
+}
