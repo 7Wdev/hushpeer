@@ -35,9 +35,9 @@ So the list in the ruling (id, tags, expiry, postage, copies) needs these too: `
 |---|---|---|---|
 | `router.rs` 3699 `send_bundle` | the frame | at a pull | **read** |
 | 3725 `Handed.whole`, 2894–2909 `restore_handed` | the sender's entry as it was before L or F took its copies | when the link ends | header only; the row is still there (M5a: the bundle stays) |
-| 3684 the cloaked copy, 3796–3814 `release_cloaked` | an own-tag bundle handed to this device's anchor also goes to the session | at a pull | the bytes just read |
+| 3684 the cloaked copy, 3796–3814 `release_cloaked` | an own-tag bundle handed to this device's anchor also goes to the session | at a pull; also when the anchor gives it back (3106) | the bytes just read; those that came, in hand |
 | 926–938 `hand_to_session` (from 921 and `GiveAgain` 1945) | a carried bundle that is now for this device | new tags; room in the session | **read** |
-| 942–952 `no_room` | the session tries again what it had no room for | after a commit with new room | returns ids and tags; the engine reads |
+| 942–952 `no_room` | the session tries again what it had no room for | after a commit with new room; since `3cb61d8` in rounds, until a round finds nothing | returns ids and tags; the engine reads each once for all the rounds |
 | 3142–3151 `receive_bundle` | to the session | at the arrival | in hand |
 | 1440–1459 `cover_fits` at the arrival (1464, 1474) | whether the cover fits the owner's tag | at the arrival | in hand |
 | the same from `check_again` 1485, `take_newly_theirs` 970–1010 | what could not be checked before; a tag that is valid from today | new duties or keys, a new day | **read**, for the unchecked and the newly matching ones only |
@@ -84,7 +84,7 @@ These are the bytes for each bundle times the count, not runs at that size. **Sm
 | 200,000 | 124 MiB | 31 µs | 62 µs | 130 µs | 0.26 ms | 5.5 ms |
 | 1,000,000 | 620 MiB | 78 µs | 158 µs | 137 µs | 1.4 ms | 167 ms |
 
-- **A pull** takes 64 frames of two bundles at most (`engine.rs` 5935): 128 reads, about 10 to 20 ms with a million rows. To a stranger it is far less: the token bucket allows 64 at once and 8 a second. Only a bound link (an own device, a mailbox's owner) gets full pulls.
+- **A pull** takes 64 frames of two bundles at most (`engine.rs` 5935): 128 reads, about 10 to 20 ms with a million rows. To a stranger it is far less: the token bucket allows 64 at once and 8 a second. An own device's link keeps that bucket too (`SetBucketed`, 4595). Only a contact's bound link, such as that of a mailbox's owner, gets full pulls.
 - Checking the id of what was read (one BLAKE3 over 454 bytes) takes about 0.5 µs.
 - **Less work than today:** a bundle whose copies or time changed is deleted and inserted again, whole. It would be an update of the row's first bytes.
 - **What costs more already, and grows with what is held:** `persist_pending` (1252) and `to_persist` (1268) go through every held bundle, and the engine asks at every step, also an idle one (`store_and_flush`, `engine.rs` 2696). Measured with nothing to write: 6 ms at 20,000 bundles, 49 ms at 200,000, 85 ms at 380,000 (a full 200 MiB relay store); `persist_changes` 207 ms at 380,000. At 1 GiB that would be about half a second for each step. So the list of what changed (above) is needed for speed too, and is worth building even if nothing else here is.
@@ -93,7 +93,7 @@ These are the bytes for each bundle times the count, not runs at that size. **Sm
 
 Today: main commit → inputs to the router → `pull_links` (the router decides, changes its state and makes the frames) → `persist_relay`, one transaction on `relay.db` → `flush_frames` (`engine.rs` 2720, 5930, 4211, 5941).
 
-**Proposed: in `send_bundle`, after `decide` has said yes and before the first change** (`router.rs` 3676, `unseen.remove`; then `first_given`, `sent_since`, the copies). The router gets a reader with the step, a small trait of `hp-route` with one method, "the 408 bytes of this id, or why not"; the engine's reads `relay.db`, the simulator's and the tests' a map. The router stays without files and deterministic: the same inputs and the same answers give the same outputs.
+**Proposed: in `send_bundle`, after `decide` has said yes and before the first change** (`router.rs` 3676, `unseen.remove`; then `first_given`, `sent_since`, the copies). In case G the first change comes sooner: `pull` tells the gateway the id (`announced`, `GatewayIds`, 3620–3633) before `send_bundle`. So there the read goes before that, and `send_bundle` gets the bytes. Otherwise the gateway would be told of a bundle that never comes. The router gets a reader with the step, a small trait of `hp-route` with one method, "the 408 bytes of this id, or why not"; the engine's reads `relay.db`, the simulator's and the tests' a map. The router stays without files and deterministic: the same inputs and the same answers give the same outputs.
 
 - **Not after the relay transaction:** the same transaction deletes the row of a bundle whose last copy went by D (3738, 3763).
 - **Not from the frame's end** (a frame with a gap that the engine fills): the copies would be gone and the mark set before anybody knew that there is nothing to send. It would need an undo of every effect.
