@@ -221,13 +221,15 @@ struct Asks {
     keys: DeviceKeys,
     dev: Device,
     e: [u8; 32],
+    /// Reaches E before the request does.
+    early: Option<Vec<u8>>,
 }
 
 fn asks(w: &mut World, name: [u8; 32], keys: DeviceKeys, seed: u8) -> Asks {
     let spk = XwhSecretKey::from_seed(SecretBytes::from_array([seed; 32]));
     let dev = Device::new(name, keys.device_id, XWingSecretKey::from_seed(SecretBytes::from_array(*keys.dik.expose_seed())), 1, spk);
     let e = w.live().account.account_id;
-    Asks { name, keys, dev, e }
+    Asks { name, keys, dev, e, early: None }
 }
 
 impl Asks {
@@ -261,6 +263,11 @@ impl Asks {
         let (req, _) = build_request(link.kind, sec.invite_tag, if reusable { ob.bundle.min_work } else { 0 }, bytes).unwrap();
         self.dev.insert_session(sess);
         self.dev.known = vec![hp_session::Known { account: self.e, device_id: ob.bundle.device_id, dik_pub: dik_b, spk_id: ob.bundle.prekey_id, spk_pub: spk }];
+        if let Some(text) = self.early.take() {
+            let evs = self.says(w, ctype::TEXT, text);
+            w.deliver(&evs);
+            w.run();
+        }
         w.live().identity.push(IdOp::Request(req, Some(LINK)));
         w.run();
         let mut told = api::RequestClaim::New;
@@ -576,6 +583,32 @@ fn what_finds_no_room_waits_and_is_there_after_the_proof() {
             assert_eq!(w.live().dev.held_contents(), 0);
             assert_eq!(w.count("SELECT count(*) FROM held_content WHERE length(?1) > 0", &[1]), 0);
         }
+    }
+}
+
+/// A first message that overtakes its request (M4 §15.21) opens with the session that the request
+/// makes: it is kept until the proof as the later ones are, also when a stop cut the acceptance
+/// off from its acknowledgement and the next start gives the session its contact (M5a §7.7).
+#[test]
+fn a_message_that_overtakes_its_request_waits_for_the_proof_too() {
+    for (kind, stops) in [(InviteKind::SingleUse, false), (InviteKind::Reusable, false), (InviteKind::SingleUse, true)] {
+        let mut w = world("early", false);
+        let ca = w.c.acc.account_id;
+        w.run();
+        let keys = copy_keys(&w.c.acc.device);
+        let mut c = asks(&mut w, ca, keys, 41);
+        c.early = Some(b"first".to_vec());
+        c.knock(&mut w, kind);
+        if stops {
+            w.restart();
+            w.run();
+        }
+        assert_eq!((w.told().0, w.live().dev.held_contents()), (vec![], 1), "{kind:?}, stops {stops}");
+        let real = manifest_of(&w.c);
+        let evs = c.says(&mut w, ctype::MANIFEST, real);
+        w.deliver(&evs);
+        w.run();
+        assert_eq!(w.told().0, vec!["first".to_string()], "{kind:?}, stops {stops}");
     }
 }
 
