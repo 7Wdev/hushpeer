@@ -57,7 +57,7 @@ type Acc = [u8; ACCOUNT_ID_LEN];
 
 const HOUR_MS: u64 = 3_600_000;
 /// `mailbox_duty.state`.
-const SERVING: u8 = 1;
+pub const SERVING: u8 = 1;
 const RELEASED: u8 = 2;
 /// `mailbox_own.state`.
 const ASKED: u8 = 1;
@@ -253,6 +253,27 @@ pub(crate) fn drop_owner_bucket(store: &mut Store, owner: &Acc) {
     let _ = store.relay().drop_bucket(BucketKind::Mailbox, owner);
 }
 
+/// What a received mailbox object makes this account send: the answer to its sender, or a new
+/// choice's asks and releases.
+#[derive(Clone, Copy, Default)]
+pub struct MailboxSends<'a> {
+    pub answer: Option<&'a MailboxAnswer>,
+    pub choice: Option<&'a ChoiceOutcome>,
+}
+
+/// A statement that the caller adds to the transaction that applies a received mailbox object (M5a
+/// §7.7, `identity_pending`), with what the object makes this account send. When the object changes
+/// nothing in the store (one that is ignored, or a `full` answered to an ask) it does not run, and
+/// the caller ends the op in a transaction of its own.
+pub type InMailbox<'a> = Option<&'a dyn Fn(&Transaction<'_>, &ColumnSealer, &mut dyn CryptoRng, MailboxSends<'_>) -> Result<()>>;
+
+fn in_mailbox(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, then: InMailbox<'_>, sends: MailboxSends<'_>) -> Result<()> {
+    if let Some(f) = then {
+        f(tx, sealer, rng, sends)?;
+    }
+    Ok(())
+}
+
 /// What [`on_ask`] decided.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AskOutcome {
@@ -271,12 +292,19 @@ pub enum AskOutcome {
 /// quota (module docs); the same key, slot and quota again is answered without a new op. A released duty is taken up again like a new one.
 #[allow(clippy::too_many_arguments)]
 pub fn on_ask(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, ask: &MailboxAsk, sent_ms: u64, cap: u64, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<AskOutcome> {
+    on_ask_in(store, hk, own, owner, ask, sent_ms, cap, now_ms, rng, None)
+}
+
+/// As [`on_ask`], with `then` in the transaction that accepts the ask.
+#[allow(clippy::too_many_arguments)]
+pub fn on_ask_in(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, ask: &MailboxAsk, sent_ms: u64, cap: u64, now_ms: u64, rng: &mut dyn CryptoRng, then: InMailbox<'_>) -> Result<AskOutcome> {
     if *owner == own.account || !final_contact(store.conn(), owner)? {
         return Ok(AskOutcome::Ignored);
     }
     let sent = sent_ms.min(now_ms);
     let quota = ask.quota.min(MAILBOX_QUOTA_PER_OWNER);
     let accept = AskOutcome::Answer(MailboxAnswer { slot: ask.slot, accept: true });
+    let accepts = MailboxSends { answer: Some(&MailboxAnswer { slot: ask.slot, accept: true }), choice: None };
     match duty_row(store.conn(), store.sealer(), owner)? {
         Some(d) if d.state == SERVING => {
             if sent < d.accepted_ms {
@@ -284,7 +312,10 @@ pub fn on_ask(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc
             }
             if d.slot == ask.slot && same_key(&d.key, &ask.key) && duty_quota(store.conn(), owner)? == quota {
                 // the owner asks again, so it counts on this mailbox: its sets count from here
-                txn(store, |tx, sealer| named_from_here(tx, sealer, owner))?;
+                txn(store, |tx, sealer| {
+                    named_from_here(tx, sealer, owner)?;
+                    in_mailbox(tx, sealer, rng, then, accepts)
+                })?;
                 return Ok(accept);
             }
         }
@@ -299,7 +330,7 @@ pub fn on_ask(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc
         syncstore::make_op_in(tx, sealer, rng, Some(hk), own, SyncBody::MailboxDuty(d), now_ms)?;
         // orch Q-6d-2: the asked quota, clamped, kept here only (the kind 17 body has no room for it)
         tx.execute("UPDATE mailbox_duty SET quota = ?2 WHERE owner = ?1", params![&owner[..], quota as i64])?;
-        Ok(())
+        in_mailbox(tx, sealer, rng, then, accepts)
     })?;
     Ok(accept)
 }
@@ -313,6 +344,13 @@ pub fn on_ask(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc
 /// owner still counts on it. Returns whether the duty was released.
 #[allow(clippy::too_many_arguments)]
 pub fn on_release(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, rel: &MailboxRelease, sent_ms: u64, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<bool> {
+    on_release_in(store, hk, own, owner, rel, sent_ms, now_ms, rng, None)
+}
+
+/// As [`on_release`], with `then` in its last transaction: a stop before that leaves a release that
+/// changes nothing more when it is applied again.
+#[allow(clippy::too_many_arguments)]
+pub fn on_release_in(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: &Acc, rel: &MailboxRelease, sent_ms: u64, now_ms: u64, rng: &mut dyn CryptoRng, then: InMailbox<'_>) -> Result<bool> {
     let Some(mut d) = duty_row(store.conn(), store.sealer(), owner)? else { return Ok(false) };
     if d.slot != rel.slot || sent_ms.min(now_ms) <= d.accepted_ms {
         return Ok(false);
@@ -324,7 +362,10 @@ pub fn on_release(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, owner: 
     }
     // the owner's own word, also for a duty that ended already: no set takes it up again
     // ([`owner_set`])
-    txn(store, |tx, _| Ok(tx.execute("UPDATE mailbox_duty SET unnamed_ms = NULL WHERE owner = ?1", [&owner[..]])?))?;
+    txn(store, |tx, sealer| {
+        tx.execute("UPDATE mailbox_duty SET unnamed_ms = NULL WHERE owner = ?1", [&owner[..]])?;
+        in_mailbox(tx, sealer, rng, then, MailboxSends::default())
+    })?;
     Ok(serving)
 }
 
@@ -629,6 +670,11 @@ pub struct ChoiceOutcome {
 /// digest, and the own devices would disagree for good. The new keys reach the address key set only after `accept`
 /// ([`on_answer`], [`account::mailbox_update_tick`]).
 pub fn choose_now(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut ChoiceMemory, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<ChoiceOutcome> {
+    choose_now_in(store, hk, own, mem, now_ms, rng, None)
+}
+
+/// As [`choose_now`], with `then` in the transaction that stores the choice.
+fn choose_now_in(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut ChoiceMemory, now_ms: u64, rng: &mut dyn CryptoRng, then: InMailbox<'_>) -> Result<ChoiceOutcome> {
     mem.prune(now_ms);
     let current = account::current_mailboxes(store)?;
     for m in &current {
@@ -639,7 +685,7 @@ pub fn choose_now(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &m
     let picked = mailbox::choose(&candidates(store, mem, now_ms)?);
     let cur: Vec<(u8, Acc)> = current.iter().map(|m| (m.slot, m.account_id)).collect();
     let plan = mailbox::plan(&cur, &picked);
-    let asks = txn(store, |tx, sealer| {
+    txn(store, |tx, sealer| {
         let asks = account::apply_mailbox_plan_tx(tx, sealer, &plan, now_ms, rng)?;
         for (slot, _) in &plan.release {
             syncstore::make_op_in(tx, sealer, rng, Some(hk), own, SyncBody::MailboxChoice(released_mailbox_choice(*slot)?), now_ms)?;
@@ -649,9 +695,10 @@ pub fn choose_now(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &m
             syncstore::make_op_in(tx, sealer, rng, Some(hk), own, SyncBody::MailboxChoice(row), now_ms)?;
         }
         tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![SETTING_CHOICE, &now_ms.to_be_bytes()[..]])?;
-        Ok(asks)
-    })?;
-    Ok(ChoiceOutcome { asks, releases: plan.release.iter().map(|(slot, acc)| (*acc, *slot)).collect() })
+        let out = ChoiceOutcome { asks, releases: plan.release.iter().map(|(slot, acc)| (*acc, *slot)).collect() };
+        in_mailbox(tx, sealer, rng, then, MailboxSends { answer: None, choice: Some(&out) })?;
+        Ok(out)
+    })
 }
 
 /// What [`on_answer`] did.
@@ -673,6 +720,13 @@ pub enum AnswerOutcome {
 /// full for today and chooses again, so another contact takes the slot.
 #[allow(clippy::too_many_arguments)]
 pub fn on_answer(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut ChoiceMemory, from: &Acc, answer: &MailboxAnswer, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<AnswerOutcome> {
+    on_answer_in(store, hk, own, mem, from, answer, now_ms, rng, None)
+}
+
+/// As [`on_answer`], with `then` in the transaction that makes the mailbox active, or that stores
+/// the new choice.
+#[allow(clippy::too_many_arguments)]
+pub fn on_answer_in(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut ChoiceMemory, from: &Acc, answer: &MailboxAnswer, now_ms: u64, rng: &mut dyn CryptoRng, then: InMailbox<'_>) -> Result<AnswerOutcome> {
     let Some(row) = slot_row(store.conn(), store.sealer(), answer.slot)? else { return Ok(AnswerOutcome::Ignored) };
     if row.account_id != *from {
         return Ok(AnswerOutcome::Ignored);
@@ -683,12 +737,15 @@ pub fn on_answer(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mu
             return Ok(AnswerOutcome::Unchanged);
         }
         mem.full(from, now_ms);
-        return Ok(AnswerOutcome::Replaced(choose_now(store, hk, own, mem, now_ms, rng)?));
+        return Ok(AnswerOutcome::Replaced(choose_now_in(store, hk, own, mem, now_ms, rng, then)?));
     }
     if row.state == ACTIVE {
         // asked again with a new key, and that is accepted
         if !account::mailbox_dropped(store.conn(), answer.slot)? {
-            txn(store, |tx, _| Ok(tx.execute("UPDATE mailbox_own SET accepted = 1 WHERE slot = ?1", [answer.slot])?))?;
+            txn(store, |tx, sealer| {
+                tx.execute("UPDATE mailbox_own SET accepted = 1 WHERE slot = ?1", [answer.slot])?;
+                in_mailbox(tx, sealer, rng, then, MailboxSends::default())
+            })?;
         }
         return Ok(AnswerOutcome::Unchanged);
     }
@@ -697,7 +754,10 @@ pub fn on_answer(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mu
         return Ok(AnswerOutcome::Ignored);
     }
     let active = MailboxOwn { state: ACTIVE, asked_ms: now_ms, ..row };
-    syncstore::make_op(store, hk, own, SyncBody::MailboxChoice(active), now_ms, rng)?;
+    txn(store, |tx, sealer| {
+        syncstore::make_op_in(tx, sealer, rng, Some(hk), own, SyncBody::MailboxChoice(active), now_ms)?;
+        in_mailbox(tx, sealer, rng, then, MailboxSends::default())
+    })?;
     Ok(AnswerOutcome::Accepted)
 }
 
@@ -778,8 +838,9 @@ pub(crate) fn apply_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &Mailbo
     let was_dropped = account::mailbox_dropped(tx, m.slot)?;
     let dropped = (was_dropped && prior.as_ref().is_some_and(|r| same_key(&r.key, &m.key))) || account::is_held(tx, s.sealer, m.key.expose_secret())?;
     // the ask of this row, accepted before or by this op; one with another key is a newer ask
+    let same = prior.as_ref().is_some_and(|r| r.account_id == m.account_id && same_key(&r.key, &m.key));
     let accepted = match &prior {
-        Some(r) if r.account_id == m.account_id && same_key(&r.key, &m.key) => (r.state == ASKED && m.state == ACTIVE) || account::mailbox_accepted(tx, m.slot)?,
+        Some(r) if same => (r.state == ASKED && m.state == ACTIVE) || account::mailbox_accepted(tx, m.slot)?,
         _ => false,
     };
     match prior {
@@ -796,6 +857,9 @@ pub(crate) fn apply_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &Mailbo
         _ => {}
     }
     write_choice(tx, s, m, dropped, accepted, by_peer.then_some(now_ms))?;
+    if !same {
+        account::asked_anew(tx, m.slot)?;
+    }
     news.mailboxes_changed = true;
     // one account in two slots: the older ask's row goes
     let other: Option<u8> = tx
@@ -813,6 +877,7 @@ pub(crate) fn apply_choice(tx: &Transaction<'_>, s: &mut Sealing<'_>, m: &Mailbo
         news.ask.retain(|(a, _)| a != &kept.account_id);
         if !account::mailbox_dropped(tx, kept.slot)? {
             tx.execute("UPDATE mailbox_own SET accepted = 0 WHERE slot = ?1", [kept.slot])?;
+            account::asked_anew(tx, kept.slot)?;
             news.ask.push((kept.account_id, ask_of(kept)));
         }
     }

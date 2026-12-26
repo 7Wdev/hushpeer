@@ -134,8 +134,14 @@ pub enum CrashAt {
     BeforeJoinOp(u32),
     /// Right after the n-th identity op that left sends waiting (M5a §7.7; orch's ruling
     /// 7812318125): the op is applied, its sends are not yet in the outbox. The user's
-    /// acceptance of a request on a reusable link counts as one.
+    /// acceptance of a request on a reusable link counts as one. Mailbox ops don't count.
     AfterIdentityOp(u32),
+    /// Before the n-th mailbox object of a contact (ask, answer, release) that a main commit wrote
+    /// to `identity_pending` is applied (M5a §7.7; orch, 8005355588, point 3).
+    BeforeMailboxOp(u32),
+    /// Right after the n-th mailbox object is applied: what it makes this account send is not yet
+    /// in the outbox.
+    AfterMailboxOp(u32),
 }
 
 impl Config {
@@ -926,7 +932,7 @@ pub(crate) struct Engine {
     foreground: bool,
     live: Option<Live>,
     /// Crash-point counters (`crash_here`'s kinds) and the stop flag.
-    crash_n: [u32; 7],
+    crash_n: [u32; 9],
     crashed: bool,
     /// Engine time spent in iterations, µs (benchmarks).
     busy_us: u64,
@@ -1043,13 +1049,13 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 7], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default() }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 9], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default() }
     }
 
     /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt, 3 before
     /// the main commit of an own set's sends, 4 before a waiting control op, 5 after an identity op
-    /// that left sends waiting, 6 before a waiting request or ack op) and says whether the test
-    /// asked to die here. Always false without `crash-points`.
+    /// that left sends waiting, 6 before a waiting request or ack op, 7 before and 8 after a mailbox
+    /// op) and says whether the test asked to die here. Always false without `crash-points`.
     fn crash_here(&mut self, kind: usize) -> bool {
         self.crash_n[kind] += 1;
         #[cfg(feature = "crash-points")]
@@ -1063,6 +1069,8 @@ impl Engine {
                 Some(CrashAt::BeforeIdentityOp(k)) => kind == 4 && n == k,
                 Some(CrashAt::AfterIdentityOp(k)) => kind == 5 && n == k,
                 Some(CrashAt::BeforeJoinOp(k)) => kind == 6 && n == k,
+                Some(CrashAt::BeforeMailboxOp(k)) => kind == 7 && n == k,
+                Some(CrashAt::AfterMailboxOp(k)) => kind == 8 && n == k,
                 None => false,
             };
             if hit {
@@ -1441,6 +1449,11 @@ impl Engine {
             let op = match w.op {
                 crate::idpending::OP_REQUEST => IdOp::Request(w.payload.to_vec(), None),
                 crate::idpending::OP_PEER_ACK => IdOp::PeerAck(w.peer),
+                // (its payload is as this app wrote it: an op without its parts changes nothing)
+                crate::idpending::OP_MAILBOX => {
+                    let (sent_ms, object) = crate::idpending::mailbox_parts(&w.payload).unwrap_or_default();
+                    IdOp::Mailbox(w.peer, w.ct, sent_ms, object)
+                }
                 _ => IdOp::Control(w.peer, w.ct, w.payload, w.from),
             };
             refresh |= live.identity_op(op, Some(w.id), now, &mut *self.plat.rng, &self.ev);
@@ -2922,13 +2935,14 @@ impl Engine {
         let mut waiting = Vec::new();
         let mut next = crate::idpending::next_id(&live.store).ok();
         for op in std::mem::take(&mut live.identity) {
-            use crate::idpending::{seal, OP_CONTROL, OP_PEER_ACK, OP_REQUEST};
+            use crate::idpending::{mailbox_payload, seal, OP_CONTROL, OP_MAILBOX, OP_PEER_ACK, OP_REQUEST};
             let rng = &mut *self.plat.rng;
             let row = match (&op, next) {
                 (IdOp::Control(peer, ct, bytes, from), Some(id)) if crate::idpending::waits(*ct) => seal(&live.store, rng, id, OP_CONTROL, peer, *ct, *from, bytes).ok(),
                 (IdOp::Request(bytes, _), Some(id)) => seal(&live.store, rng, id, OP_REQUEST, &[0; 32], 0, None, bytes).ok(),
                 // every message of a peer can carry one: only the one that a join waits for is kept
                 (IdOp::PeerAck(acc), Some(id)) if live.join_state(acc) == Some(2) => seal(&live.store, rng, id, OP_PEER_ACK, acc, 0, None, &[]).ok(),
+                (IdOp::Mailbox(acc, ct, sent_ms, object), Some(id)) => seal(&live.store, rng, id, OP_MAILBOX, acc, *ct, None, &mailbox_payload((*sent_ms).min(now), object)).ok(),
                 _ => None,
             };
             let id = row.as_ref().map(|r| r.id());
@@ -2948,11 +2962,11 @@ impl Engine {
             for (conv, ids, at) in &read_here {
                 view::read_messages(tx, conv, &own, ids, *at as i64)?;
             }
-            for w in &waiting {
-                crate::idpending::insert(tx, w)?;
-            }
             for id in &sends_due {
                 crate::idpending::delete(tx, *id)?;
+            }
+            for w in &waiting {
+                crate::idpending::insert(tx, w)?;
             }
             for (inviter, seq) in &join_sent {
                 tx.execute("DELETE FROM join_queue WHERE seq = ?1 AND inviter_account = ?2", params![seq, &inviter[..]])?;
@@ -3224,14 +3238,20 @@ impl Engine {
         let mut refresh = false;
         for (op, row) in ops {
             // tests only: a stop between the main commit and this op (M5a §7.7)
-            if row.is_some() && self.crash_here(if matches!(op, IdOp::Control(..)) { 4 } else { 6 }) {
+            let mailbox = matches!(op, IdOp::Mailbox(..));
+            let before = match op {
+                IdOp::Control(..) => 4,
+                IdOp::Mailbox(..) => 7,
+                _ => 6,
+            };
+            if row.is_some() && self.crash_here(before) {
                 return;
             }
             let Some(live) = self.live.as_mut() else { return };
             let due = live.sends_due.len();
             refresh |= live.identity_op(op, row, now, &mut *self.plat.rng, &self.ev);
             // tests only: a stop after the op, before the commit that carries its sends
-            if live.sends_due.len() > due && self.crash_here(5) {
+            if (mailbox || live.sends_due.len() > due) && self.crash_here(if mailbox { 8 } else { 5 }) {
                 return;
             }
         }
@@ -6949,6 +6969,23 @@ impl Live {
         addressed.or_else(|| if kind == KIND_SETUP { None } else { account::route_cover(&self.store, tag0).ok().flatten() }).or_else(|| crate::cover::of_lan_tag(&self.store, tag0))
     }
 
+    /// Whether an op of a peer has come too late to be applied: the peer is blocked, or it is no
+    /// contact here and no join with it is under way (removed since its content came). An address
+    /// key set would make it a contact again.
+    fn op_too_late(&self, op: &IdOp) -> bool {
+        let peer = match op {
+            IdOp::Control(peer, ..) | IdOp::PeerAck(peer) | IdOp::Mailbox(peer, ..) => peer,
+            _ => return false,
+        };
+        *peer != self.account.account_id
+            && (self.dev.blocked.contains(peer)
+                || self
+                    .store
+                    .conn()
+                    .query_row("SELECT NOT EXISTS (SELECT 1 FROM contact WHERE account_id = ?1) AND NOT EXISTS (SELECT 1 FROM joining WHERE inviter_account = ?1)", [&peer[..]], |r| r.get(0))
+                    .unwrap_or(false))
+    }
+
     /// How far this account's join with `inviter` is (1 waiting for the bundle, 2 request sent,
     /// 3 acknowledged, 4 done), if it has one.
     fn join_state(&self, inviter: &[u8; 32]) -> Option<i64> {
@@ -7033,8 +7070,11 @@ impl Live {
     /// commit, made again at a start; the row goes with the commit that writes them. Each is made
     /// only while what called for it still holds. Returns whether contacts or tags changed.
     fn redo_sends(&mut self, w: &crate::idpending::Waiting, now: u64, rng: &mut dyn CryptoRng) -> bool {
-        use crate::idpending::{OP_ANSWER, OP_REQUEST, SEND_ACK, SEND_IDENTITY, SEND_JOIN_QUEUE};
+        use crate::idpending::{OP_ANSWER, OP_REQUEST, SEND_ACK, SEND_IDENTITY, SEND_JOIN_QUEUE, SEND_OBJECT};
         let mut refresh = false;
+        if w.sends & SEND_OBJECT != 0 && crate::duty::still_said(&self.store, &w.peer, w.ct, &w.payload) {
+            self.send_quiet(&w.peer, w.ct, w.payload.to_vec(), now, rng);
+        }
         if w.sends & SEND_ACK != 0 && w.op == OP_REQUEST {
             // the acceptance is stored: its acknowledgement, and the session it opened (named by
             // the request's own setup), under the contact it stands under now
@@ -7086,6 +7126,14 @@ impl Live {
                 IdOp::Backup(b) => format!("backup {:#04x}", b.ctype),
             }
         ));
+        if self.op_too_late(&op) {
+            trace(format_args!("not applied: its peer is blocked or no contact any more"));
+            if let Some(id) = row {
+                let _ = self.store.transaction(|tx, _| Ok(crate::idpending::delete(tx, id)?));
+                self.store.note_key_deletion();
+            }
+            return false;
+        }
         match op {
             IdOp::Request(bytes, req_link) => {
                 let mut orng = hp_link::rng::OsRng;
@@ -7175,7 +7223,28 @@ impl Live {
             }
             IdOp::RequestBuilt(inviter, build, req) => self.finish_request(inviter, build, req, now, rng),
             IdOp::Mailbox(acc, ct, sent_ms, payload) => {
-                let out = self.duty.on_control(&mut self.store, &self.account, self.repair.hash_key(), &acc, ct, sent_ms, &payload, now, rng);
+                // M5a §7.7: the transaction that applies it deletes its row and writes one for each
+                // object it makes this account send; the main commit that writes those deletes them
+                let owed = std::cell::RefCell::new(None);
+                let end = |tx: &hp_store::sql::Transaction<'_>, sealer: &hp_store::ColumnSealer, rng: &mut dyn CryptoRng, sends: &[crate::duty::Send]| -> Result<(), hp_store::StoreError> {
+                    if let Some(id) = row {
+                        *owed.borrow_mut() = Some(crate::idpending::end_mailbox(tx, sealer, rng, id, &acc, sends.iter().map(|s| (&s.to, s.ctype, &s.payload[..])))?);
+                    }
+                    Ok(())
+                };
+                let then = |tx: &hp_store::sql::Transaction<'_>, sealer: &hp_store::ColumnSealer, rng: &mut dyn CryptoRng, s: hp_identity::mailbox_store::MailboxSends<'_>| -> Result<(), hp_identity::IdentityError> {
+                    Ok(end(tx, sealer, rng, &crate::duty::sends_of(&acc, s))?)
+                };
+                let out = self.duty.on_control(&mut self.store, &self.account, self.repair.hash_key(), &acc, ct, sent_ms, &payload, now, rng, Some(&then));
+                if let Some(id) = row {
+                    // it changed nothing in the store (it may still be answered `full`)
+                    if owed.borrow().is_none() && self.store.transaction(|tx, sealer| end(tx, sealer, rng, &out.sends)).is_err() {
+                        // the next main commit deletes it
+                        *owed.borrow_mut() = Some(vec![id]);
+                    }
+                    self.store.note_key_deletion();
+                }
+                self.sends_due.extend(owed.into_inner().unwrap_or_default());
                 self.duty_out(out, now, rng);
                 false
             }
@@ -12344,12 +12413,17 @@ mod identity_pending_tests {
     /// Two starts after `first`: what E's outbox holds for C after each (a send made again at
     /// the second start would show there).
     fn two_starts(w: &World, vault: Box<dyn KeyVault + Send>, now: u64, count: impl Fn(&Store) -> i64) -> (i64, i64, Box<dyn KeyVault + Send>) {
+        // the engine's first upkeep too: what a proven claim sends goes by its marks (M1a §6.9)
+        let step = |eng: &mut Engine, at: u64| {
+            eng.live.as_mut().unwrap().forward_step(at, &mut TestRng::seeded(at));
+            eng.commit_and_release();
+        };
         let (mut eng, rt) = start(&w.dirs[0], vault, now + 1000, 2, None);
-        eng.commit_and_release();
+        step(&mut eng, now + 1000);
         let a = count(store(&eng));
         let vault = kill(eng, rt);
         let (mut eng, rt) = start(&w.dirs[0], vault, now + 2000, 3, None);
-        eng.commit_and_release();
+        step(&mut eng, now + 2000);
         let b = count(store(&eng));
         (a, b, kill(eng, rt))
     }
@@ -13301,7 +13375,7 @@ mod duty_tests {
         /// The driver's decision for one mailbox object, as data.
         fn on_control(&mut self, from: &[u8; 32], ct: u8, payload: &[u8], now: u64) -> crate::duty::Out {
             let live = self.e.live.as_mut().unwrap();
-            live.duty.on_control(&mut live.store, &live.account, live.repair.hash_key(), from, ct, now, payload, now, &mut *self.e.plat.rng)
+            live.duty.on_control(&mut live.store, &live.account, live.repair.hash_key(), from, ct, now, payload, now, &mut *self.e.plat.rng, None)
         }
         fn duty_tags(&self) -> usize {
             self.e.live.as_ref().unwrap().router.duty_tags().len()

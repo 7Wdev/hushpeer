@@ -445,15 +445,17 @@ ALTER TABLE seen_envelope ADD COLUMN late_ack_sealed BLOB;
 -- and the others' sends are made again, before anything else.
 -- The user's own acceptance of a request on a reusable link writes its row itself, with `sends`
 -- set (orch's ruling 7985128225).
+-- A contact's mailbox object (op 4, M5a §5) too: the transaction that applies it deletes the row and
+-- writes one (op 5, sends = 8) for each mailbox object it makes this account send.
 -- peer is zeros for ops 1 and 3: the requester is a claim (M1a §6.9). Never in a backup or a
 -- device link's transfer.
 -- row_key = u64_be(id) ‖ u8(op) ‖ peer ‖ u8(ctype) ‖ from_device (if set).
 CREATE TABLE identity_pending (
   id INTEGER PRIMARY KEY CHECK (id >= 1),
-  op INTEGER NOT NULL DEFAULT 0 CHECK (op IN (0, 1, 2, 3)),   -- 0 a control object, 1 a contact request, 2 a peer's acknowledgement, 3 a request on a reusable link the user accepted
+  op INTEGER NOT NULL DEFAULT 0 CHECK (op IN (0, 1, 2, 3, 4, 5)),   -- 0 a control object, 1 a contact request, 2 a peer's acknowledgement, 3 a request on a reusable link the user accepted, 4 a contact's mailbox object, 5 a mailbox object owed to peer
   peer BLOB NOT NULL CHECK (length(peer) = 32),            -- ops 1 and 3: zeros
-  ctype INTEGER NOT NULL CHECK ((op = 0 AND ctype IN (16, 17, 18)) OR (op != 0 AND ctype = 0)),   -- MANIFEST 0x10, PREKEY 0x11, ADDRESS_KEY_SET 0x12
+  ctype INTEGER NOT NULL CHECK ((op = 0 AND ctype IN (16, 17, 18)) OR (op IN (1, 2, 3) AND ctype = 0) OR (op IN (4, 5) AND ctype IN (22, 23, 24))),   -- MANIFEST 0x10, PREKEY 0x11, ADDRESS_KEY_SET 0x12; MAILBOX_ASK 0x16, MAILBOX_ANSWER 0x17, MAILBOX_RELEASE 0x18
   from_device BLOB CHECK (from_device IS NULL OR (op = 0 AND length(from_device) = 16)),
   payload_sealed BLOB NOT NULL,
-  sends INTEGER NOT NULL DEFAULT 0 CHECK (sends BETWEEN 0 AND 7),   -- applied; waiting for the main commit: 1 the own identity to peer, 2 peer's join queue, 4 the request's acknowledgement
+  sends INTEGER NOT NULL DEFAULT 0 CHECK (sends BETWEEN 0 AND 7 OR (sends = 8 AND op = 5)),   -- applied; waiting for the main commit: 1 the own identity to peer, 2 peer's join queue, 4 the request's acknowledgement, 8 the object itself (op 5)
   ver INTEGER NOT NULL DEFAULT 1);

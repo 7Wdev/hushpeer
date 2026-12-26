@@ -1626,12 +1626,12 @@ CREATE TABLE identity_sent (         -- M1a §5.4: own identity objects that a c
 -- the main commit and the identity ops (review point B1, orch's rulings; in place). row_key = u64_be(id) ‖ u8(op) ‖ peer ‖ u8(ctype) ‖ from_device (if set)
 CREATE TABLE identity_pending (
   id INTEGER PRIMARY KEY CHECK (id >= 1),
-  op INTEGER NOT NULL DEFAULT 0 CHECK (op IN (0, 1, 2, 3)),   -- 0 a control object, 1 a contact request, 2 a peer's acknowledgement, 3 a request on a reusable link the user accepted
+  op INTEGER NOT NULL DEFAULT 0 CHECK (op IN (0, 1, 2, 3, 4, 5)),   -- 0 a control object, 1 a contact request, 2 a peer's acknowledgement, 3 a request on a reusable link the user accepted, 4 a contact's mailbox object, 5 a mailbox object owed to peer
   peer BLOB NOT NULL CHECK (length(peer) = 32),            -- ops 1 and 3: zeros
-  ctype INTEGER NOT NULL CHECK ((op = 0 AND ctype IN (16, 17, 18)) OR (op != 0 AND ctype = 0)),   -- MANIFEST, PREKEY, ADDRESS_KEY_SET
+  ctype INTEGER NOT NULL CHECK ((op = 0 AND ctype IN (16, 17, 18)) OR (op IN (1, 2, 3) AND ctype = 0) OR (op IN (4, 5) AND ctype IN (22, 23, 24))),   -- MANIFEST, PREKEY, ADDRESS_KEY_SET; MAILBOX_ASK, MAILBOX_ANSWER, MAILBOX_RELEASE
   from_device BLOB CHECK (from_device IS NULL OR (op = 0 AND length(from_device) = 16)),
   payload_sealed BLOB NOT NULL,
-  sends INTEGER NOT NULL DEFAULT 0 CHECK (sends BETWEEN 0 AND 7),   -- 1 own identity, 2 join queue, 4 the request's acknowledgement
+  sends INTEGER NOT NULL DEFAULT 0 CHECK (sends BETWEEN 0 AND 7 OR (sends = 8 AND op = 5)),   -- 1 own identity, 2 join queue, 4 the request's acknowledgement, 8 the object itself (op 5)
   ver INTEGER NOT NULL DEFAULT 1);
 ```
 

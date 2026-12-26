@@ -21,12 +21,19 @@
 //! 7985128225) waits here too: the transaction that accepts it writes its row with the sends
 //! already marked, since nothing is left to apply.
 //!
+//! A contact's mailbox object (`MAILBOX_ASK`, `MAILBOX_ANSWER`, `MAILBOX_RELEASE`; orch, issue #1,
+//! 8005355588, point 3) waits here like the others. What it makes this account send (an answer, a
+//! new choice's asks and releases) cannot be read again from what the store then holds, so the
+//! transaction that applies it deletes its row and writes one for each such object
+//! (`OP_MAILBOX_SEND`), which goes in the main commit that writes the send. A start makes such a
+//! send again only while it still says what the store holds (`duty::still_said`).
+//!
 //! The object is sealed under the column key, as key rows are: an address key set carries keys.
 //! The row key binds the cleartext columns, so a payload cannot be moved to another op, peer,
 //! type or sender. Nothing here logs.
 
-use hp_store::sql::{params, OptionalExtension, Transaction};
-use hp_store::Store;
+use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
+use hp_store::{ColumnSealer, Store};
 use hp_wire::session::ctype;
 use rand_core::CryptoRng;
 use zeroize::Zeroizing;
@@ -44,16 +51,30 @@ pub(crate) const OP_PEER_ACK: u8 = 2;
 /// the payload is the `session_id` (16). Written by the acceptance itself, with its sends marked.
 pub(crate) const OP_ANSWER: u8 = 3;
 
+/// A contact's mailbox object; the payload is `u64_be(sent_ms) ‖ object`, the send time never later
+/// than when it came here.
+pub(crate) const OP_MAILBOX: u8 = 4;
+/// A mailbox object that this account owes the peer, made by an `OP_MAILBOX`; always with
+/// `SEND_OBJECT`.
+pub(crate) const OP_MAILBOX_SEND: u8 = 5;
+
 /// The `sends` column, set by the transaction that applies the op: the own identity to the peer.
 pub(crate) const SEND_IDENTITY: u8 = 1;
 /// The first messages queued for the peer (the joiner's `join_queue`).
 pub(crate) const SEND_JOIN_QUEUE: u8 = 2;
 /// The acknowledgement of an accepted request (with the request's route and session).
 pub(crate) const SEND_ACK: u8 = 4;
+/// The row's own object (`OP_MAILBOX_SEND`).
+pub(crate) const SEND_OBJECT: u8 = 8;
 
 /// Whether a received control object of type `ct` waits here: the types an identity op applies.
 pub(crate) fn waits(ct: u8) -> bool {
     matches!(ct, ctype::MANIFEST | ctype::PREKEY | ctype::ADDRESS_KEY_SET)
+}
+
+/// Whether `ct` is a mailbox object (`OP_MAILBOX`, `OP_MAILBOX_SEND`).
+fn mailbox(ct: u8) -> bool {
+    matches!(ct, ctype::MAILBOX_ASK | ctype::MAILBOX_ANSWER | ctype::MAILBOX_RELEASE)
 }
 
 /// `u64_be(id) ‖ u8(op) ‖ peer ‖ u8(ctype) ‖ from_device` (if set).
@@ -87,14 +108,23 @@ impl NewRow {
 
 /// The id after the highest one held (ids keep the order in which the objects arrived).
 pub(crate) fn next_id(store: &Store) -> hp_store::Result<i64> {
-    let max: Option<i64> = store.conn().query_row("SELECT max(id) FROM identity_pending", [], |r| r.get(0)).optional()?.flatten();
+    next_id_conn(store.conn())
+}
+
+fn next_id_conn(conn: &Connection) -> hp_store::Result<i64> {
+    let max: Option<i64> = conn.query_row("SELECT max(id) FROM identity_pending", [], |r| r.get(0)).optional()?.flatten();
     Ok(max.unwrap_or(0).saturating_add(1))
 }
 
-/// `ct` is 0 and `from` none for a request or an acknowledgement.
+/// `ct` is 0 and `from` none for a request or an acknowledgement; `from` is none for a mailbox object.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn seal(store: &Store, rng: &mut dyn CryptoRng, id: i64, op: u8, peer: &[u8; 32], ct: u8, from: Option<[u8; 16]>, payload: &[u8]) -> hp_store::Result<NewRow> {
-    let sealed = store.sealer().seal(rng, TABLE, COLUMN, &row_key(id, op, peer, ct, from.as_ref()), payload)?;
+    seal_with(store.sealer(), rng, id, op, peer, ct, from, payload)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seal_with(sealer: &ColumnSealer, rng: &mut dyn CryptoRng, id: i64, op: u8, peer: &[u8; 32], ct: u8, from: Option<[u8; 16]>, payload: &[u8]) -> hp_store::Result<NewRow> {
+    let sealed = sealer.seal(rng, TABLE, COLUMN, &row_key(id, op, peer, ct, from.as_ref()), payload)?;
     Ok(NewRow { id, op, peer: *peer, ct, from, sealed })
 }
 
@@ -121,6 +151,36 @@ pub(crate) fn delete(tx: &Transaction<'_>, id: i64) -> Result<(), hp_store::sql:
     Ok(())
 }
 
+/// The payload of an `OP_MAILBOX` row.
+pub(crate) fn mailbox_payload(sent_ms: u64, object: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut p = Zeroizing::new(Vec::with_capacity(8 + object.len()));
+    p.extend_from_slice(&sent_ms.to_be_bytes());
+    p.extend_from_slice(object);
+    p
+}
+
+/// `(sent_ms, object)` of an `OP_MAILBOX` row.
+pub(crate) fn mailbox_parts(payload: &[u8]) -> Option<(u64, Zeroizing<Vec<u8>>)> {
+    let (sent, object) = payload.split_first_chunk::<8>()?;
+    Some((u64::from_be_bytes(*sent), Zeroizing::new(object.to_vec())))
+}
+
+/// In the transaction that applies mailbox object `id` of `peer`: its row goes, and one is written
+/// for each object it makes this account send, `(to, type, object)`. Returns their ids. An older
+/// mailbox object of `peer` that still waits had its turn before this one and could not even be
+/// ended (a storage error); it goes too, or a later start would undo this one with it.
+pub(crate) fn end_mailbox<'a>(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, id: i64, peer: &[u8; 32], owed: impl Iterator<Item = (&'a [u8; 32], u8, &'a [u8])>) -> hp_store::Result<Vec<i64>> {
+    tx.execute("DELETE FROM identity_pending WHERE id = ?1 OR (op = ?2 AND peer = ?3 AND id < ?1)", params![id, i64::from(OP_MAILBOX), &peer[..]])?;
+    let mut ids = Vec::new();
+    for (to, ct, object) in owed {
+        let next = next_id_conn(tx)?;
+        insert(tx, &seal_with(sealer, rng, next, OP_MAILBOX_SEND, to, ct, None, object)?)?;
+        mark(tx, next, SEND_OBJECT)?;
+        ids.push(next);
+    }
+    Ok(ids)
+}
+
 /// One waiting object, opened.
 pub(crate) struct Waiting {
     pub id: i64,
@@ -145,14 +205,22 @@ pub(crate) fn load(store: &mut Store) -> Vec<Waiting> {
     let mut out = Vec::with_capacity(raw.len());
     let mut bad = Vec::new();
     for (id, op, peer, ct, from, sealed, sends) in raw {
-        let op = u8::try_from(op).ok().filter(|o| matches!(*o, OP_CONTROL | OP_REQUEST | OP_PEER_ACK | OP_ANSWER));
+        let op = u8::try_from(op).ok().filter(|o| matches!(*o, OP_CONTROL | OP_REQUEST | OP_PEER_ACK | OP_ANSWER | OP_MAILBOX | OP_MAILBOX_SEND));
         let peer = <[u8; 32]>::try_from(peer.as_slice()).ok();
-        let ct = u8::try_from(ct).ok().filter(|c| if op == Some(OP_CONTROL) { waits(*c) } else { *c == 0 });
+        let ct = u8::try_from(ct).ok().filter(|c| match op {
+            Some(OP_CONTROL) => waits(*c),
+            Some(OP_MAILBOX | OP_MAILBOX_SEND) => mailbox(*c),
+            _ => *c == 0,
+        });
         let from = match from {
             None => Some(None),
             Some(d) => <[u8; 16]>::try_from(d.as_slice()).ok().map(Some),
         };
-        let sends = u8::try_from(sends).ok().filter(|s| *s <= SEND_IDENTITY | SEND_JOIN_QUEUE | SEND_ACK && (op != Some(OP_ANSWER) || *s != 0));
+        let sends = u8::try_from(sends).ok().filter(|s| match op {
+            Some(OP_MAILBOX_SEND) => *s == SEND_OBJECT,
+            Some(OP_MAILBOX) => *s == 0,
+            _ => *s <= SEND_IDENTITY | SEND_JOIN_QUEUE | SEND_ACK && (op != Some(OP_ANSWER) || *s != 0),
+        });
         let (Some(op), Some(peer), Some(ct), Some(from), Some(sends)) = (op, peer, ct, from, sends) else {
             bad.push(id);
             continue;

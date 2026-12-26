@@ -320,8 +320,15 @@ mod tests {
         ok("UPDATE identity_pending SET sends = 4 WHERE id = 3").unwrap();
         // a request on a reusable link that the user accepted
         ok("INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed, sends) VALUES (6, 3, zeroblob(32), 0, x'01', 4)").unwrap();
+        // a contact's mailbox object, and one that applying it made this account send
+        ok("INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (7, 4, zeroblob(32), 22, x'01')").unwrap();
+        ok("INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed, sends) VALUES (8, 5, zeroblob(32), 24, x'01', 8)").unwrap();
         for bad in [
+            "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (5, 6, zeroblob(32), 22, x'01')",
             "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (5, 4, zeroblob(32), 0, x'01')",
+            "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (5, 4, zeroblob(32), 25, x'01')",
+            "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (5, 0, zeroblob(32), 22, x'01')",
+            "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed, sends) VALUES (5, 4, zeroblob(32), 22, x'01', 8)",
             "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (5, 3, zeroblob(32), 16, x'01')",
             "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (5, 1, zeroblob(32), 16, x'01')",
             "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (5, 0, zeroblob(32), 0, x'01')",

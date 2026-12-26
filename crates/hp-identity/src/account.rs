@@ -267,6 +267,29 @@ fn in_apply(tx: &Transaction<'_>, then: InApply<'_>) -> Result<()> {
     Ok(())
 }
 
+/// What waits of an account that is blocked or removed goes, in that transaction (M5a §7.7,
+/// `identity_pending`): applied at a later start, an address key set would make it a contact again.
+/// While a join under way goes on (a removal by a contact that opened a new invite of it), what the
+/// join waits for stays; the mailbox objects go in any case. The rows of contact requests name no
+/// account; their sessions are gone with the contact.
+pub(crate) fn drop_pending(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    tx.execute(
+        "DELETE FROM identity_pending WHERE peer = ?1 AND (op IN (4, 5) OR NOT EXISTS (SELECT 1 FROM joining WHERE inviter_account = ?1))",
+        [&account_id[..]],
+    )?;
+    Ok(())
+}
+
+/// `slot`'s mailbox is asked with a new key: an answer of it that still waits (M5a §7.7) answers an
+/// ask before this one, and goes.
+pub(crate) fn asked_anew(tx: &Transaction<'_>, slot: u8) -> Result<()> {
+    tx.execute(
+        "DELETE FROM identity_pending WHERE op = 4 AND ctype = ?2 AND peer = (SELECT account_id FROM mailbox_own WHERE slot = ?1)",
+        params![slot, i64::from(hp_wire::session::ctype::MAILBOX_ANSWER)],
+    )?;
+    Ok(())
+}
+
 /// Stores manifest `m` (`bytes`, already verified) over `old`, as `Store { removed }` decided
 /// (M1a §5.3), with what follows for any account: the state of each removed device goes, and the
 /// prekey records that waited for a manifest listing their device are checked (M1a §5.4). For a
@@ -1886,6 +1909,7 @@ fn drop_contact_in(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
     tx.execute("DELETE FROM message WHERE sender_account_id = ?1", [&account_id[..]])?;
     crate::mailbox_store::end_duty(tx, account_id)?;
     drop_forwards(tx, account_id)?;
+    drop_pending(tx, account_id)?;
     if own_id {
         // nothing else can stand under an id of its own
         drop_conversation(tx, account_id)?;
@@ -2379,6 +2403,7 @@ pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8
     drop_forwards(tx, account_id)?;
     drop_finished_join(tx, account_id)?;
     end_join(tx, account_id)?;
+    drop_pending(tx, account_id)?;
     drop_claims(tx, account_id)?;
     tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
     Ok(())
@@ -2560,6 +2585,7 @@ pub(crate) fn apply_mailbox_plan_tx(tx: &Transaction<'_>, sealer: &ColumnSealer,
         let key = new_key32(rng);
         let sealed = sealer.seal(rng, "mailbox_own", "key_sealed", &[*slot], key.expose_secret())?;
         tx.execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, 1, ?4)", params![slot, &acc[..], sealed, now_ms as i64])?;
+        asked_anew(tx, *slot)?;
         asks.push((*acc, hp_wire::sync::MailboxAsk { slot: *slot, key, quota: MAILBOX_QUOTA_PER_OWNER }));
     }
     prune_held(tx, epoch)?;
@@ -2804,6 +2830,7 @@ pub fn mailbox_update(store: &mut Store, account: &Account, chooser: bool, now_m
     txn(store, |tx, _| {
         for (slot, sealed) in &seals {
             tx.execute("UPDATE mailbox_own SET key_sealed = ?1, dropped = 0, op_ms = NULL, accepted = 0 WHERE slot = ?2", params![sealed, slot])?;
+            asked_anew(tx, *slot)?;
         }
         supersede_own_set(tx, &account.account_id, &cur.set, &gone, epoch)?;
         tx.execute(
@@ -3086,6 +3113,7 @@ fn new_mailbox_keys(
 fn store_mailbox_keys(tx: &Transaction<'_>, seals: &[(u8, Vec<u8>)], now_ms: u64) -> Result<()> {
     for (slot, sealed) in seals {
         tx.execute("UPDATE mailbox_own SET key_sealed = ?1, dropped = 0, op_ms = NULL, accepted = 0 WHERE slot = ?2", params![sealed, slot])?;
+        asked_anew(tx, *slot)?;
     }
     tx.execute("UPDATE mailbox_own SET asked_ms = ?1 WHERE state = 1", [now_ms as i64])?;
     Ok(())

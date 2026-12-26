@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 
 use hp_crypto::{tag, SecretBytes, TagKind};
 use hp_identity::due::due;
-use hp_identity::mailbox_store::{self, AnswerOutcome, AskOutcome, ChoiceMemory, ChoiceOutcome, MailboxNews};
+use hp_identity::mailbox_store::{self, AnswerOutcome, AskOutcome, ChoiceMemory, ChoiceOutcome, InMailbox, MailboxNews, MailboxSends};
 use hp_identity::syncrepair::SyncHashKey;
 use hp_identity::syncstore::{self, OwnDevices};
 use hp_identity::{account, mailbox, Account};
@@ -92,13 +92,13 @@ impl Out {
         }
     }
 
-    fn choice(&mut self, c: ChoiceOutcome) {
-        for (acc, slot) in c.releases {
-            self.release(acc, slot);
+    fn choice(&mut self, c: &ChoiceOutcome) {
+        for (acc, slot) in &c.releases {
+            self.release(*acc, *slot);
             self.mailboxes = true;
         }
-        for (acc, a) in c.asks {
-            self.ask(acc, &a);
+        for (acc, a) in &c.asks {
+            self.ask(*acc, a);
             self.mailboxes = true;
         }
     }
@@ -217,7 +217,7 @@ impl Driver {
             && mailbox_store::choice_due(store, now).unwrap_or(false)
             && let Ok(c) = mailbox_store::choose_now(store, hk, &own, &mut self.mem, now, rng)
         {
-            out.choice(c);
+            out.choice(&c);
         }
         // an accepted or released mailbox reaches the address key set (V6, batched)
         // its `AksUpdate` op is owed by the set's mark (`Live::after_own_set`, in the same check)
@@ -278,29 +278,30 @@ impl Driver {
     /// A mailbox object (`MailboxAsk`, `MailboxAnswer`, `MailboxRelease`) from contact `from`, sent
     /// at `sent_ms`. The session layer took it only from a contact, in its own conversation, and
     /// parsed it; `mailbox_store` decides whether `from` may ask (a final contact, not blocked).
+    /// `then` goes in the transaction that applies it (M5a §7.7).
     #[allow(clippy::too_many_arguments)]
-    pub fn on_control(&mut self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, from: &Acc, ct: u8, sent_ms: u64, payload: &[u8], now: u64, rng: &mut dyn CryptoRng) -> Out {
+    pub fn on_control(&mut self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, from: &Acc, ct: u8, sent_ms: u64, payload: &[u8], now: u64, rng: &mut dyn CryptoRng, then: InMailbox<'_>) -> Out {
         let mut out = Out::default();
         let (Some(hk), Ok(own)) = (hk, OwnDevices::load(store, account)) else { return out };
         match ct {
             ctype::MAILBOX_ASK => {
                 let Ok(a) = MailboxAsk::decode(payload) else { return out };
-                if let Ok(AskOutcome::Answer(ans)) = mailbox_store::on_ask(store, hk, &own, from, &a, sent_ms, self.cap, now, rng) {
+                if let Ok(AskOutcome::Answer(ans)) = mailbox_store::on_ask_in(store, hk, &own, from, &a, sent_ms, self.cap, now, rng, then) {
                     out.duties |= ans.accept;
                     out.answer(*from, ans);
                 }
             }
             ctype::MAILBOX_ANSWER => {
                 let Ok(a) = MailboxAnswer::decode(payload) else { return out };
-                match mailbox_store::on_answer(store, hk, &own, &mut self.mem, from, &a, now, rng) {
+                match mailbox_store::on_answer_in(store, hk, &own, &mut self.mem, from, &a, now, rng, then) {
                     Ok(AnswerOutcome::Accepted) => out.mailboxes = true,
-                    Ok(AnswerOutcome::Replaced(c)) => out.choice(c),
+                    Ok(AnswerOutcome::Replaced(c)) => out.choice(&c),
                     _ => {}
                 }
             }
             ctype::MAILBOX_RELEASE => {
                 let Ok(r) = MailboxRelease::decode(payload) else { return out };
-                out.duties |= mailbox_store::on_release(store, hk, &own, from, &r, sent_ms, now, rng).unwrap_or(false);
+                out.duties |= mailbox_store::on_release_in(store, hk, &own, from, &r, sent_ms, now, rng, then).unwrap_or(false);
             }
             _ => {}
         }
@@ -337,6 +338,47 @@ impl Driver {
         {
             let _ = mailbox_store::owner_seen(store, hk, &own, acc, now, rng);
         }
+    }
+}
+
+/// The objects that applying a mailbox object of `from` makes this account send, as
+/// [`Driver::on_control`] returns them.
+pub(crate) fn sends_of(from: &Acc, s: MailboxSends<'_>) -> Vec<Send> {
+    let mut out = Out::default();
+    if let Some(a) = s.answer {
+        out.answer(*from, MailboxAnswer { slot: a.slot, accept: a.accept });
+    }
+    if let Some(c) = s.choice {
+        out.choice(c);
+    }
+    out.sends
+}
+
+/// Whether a mailbox object that a stop kept from going to `to` (M5a §7.7) still says what stands
+/// here, so that sent late it undoes nothing newer. `to` is a final contact and
+/// - an ask: `to` still has that slot, with that key;
+/// - a release: that slot is not (again) `to`'s;
+/// - an answer: `accept` while this account serves `to` in that slot, `full` while it does not
+///   serve it.
+pub(crate) fn still_said(store: &Store, to: &Acc, ct: u8, object: &[u8]) -> bool {
+    if account::contact_state(store, to).ok().flatten() != Some(false) || account::blocked(store, to).unwrap_or(true) {
+        return false;
+    }
+    match ct {
+        ctype::MAILBOX_ASK => {
+            let (Ok(a), Ok(now)) = (MailboxAsk::decode(object), account::mailbox_asks_now(store)) else { return false };
+            now.iter().any(|(acc, n)| acc == to && n.slot == a.slot && bool::from(n.key.expose_secret().ct_eq(a.key.expose_secret())))
+        }
+        ctype::MAILBOX_RELEASE => {
+            let (Ok(r), Ok(now)) = (MailboxRelease::decode(object), account::current_mailboxes(store)) else { return false };
+            !now.iter().any(|m| m.account_id == *to && m.slot == r.slot)
+        }
+        ctype::MAILBOX_ANSWER => {
+            let (Ok(a), Ok(d)) = (MailboxAnswer::decode(object), mailbox_store::duty_row(store.conn(), store.sealer(), to)) else { return false };
+            let serving = d.filter(|d| d.state == mailbox_store::SERVING);
+            if a.accept { serving.is_some_and(|d| d.slot == a.slot) } else { serving.is_none() }
+        }
+        _ => false,
     }
 }
 
