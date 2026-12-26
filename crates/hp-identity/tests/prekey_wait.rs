@@ -350,3 +350,39 @@ fn waiting_records_go_with_the_contact_and_on_a_block() {
     syncstore::make_op(&mut w.b.store, &hk, &own, SyncBody::ContactRemoved { account_id: aid }, T0 + 20, &mut w.rng).unwrap();
     assert_eq!(waiting(&w.b.store, &aid), 0);
 }
+
+/// M5a §7.7 (`identity_pending`): the caller's statement is committed with the record it keeps
+/// waiting, or not at all, so a stop loses neither; it does not run for a record that changes
+/// nothing. The manifest that stores the waiting record carries its own statement.
+#[test]
+fn the_callers_statement_is_committed_with_a_waiting_record() {
+    use std::cell::Cell;
+    let mut w = world("pkw-then", 140);
+    let aid = w.aid();
+    let dev = w.a.account.device.device_id;
+    let r = w.a_rec(2, S0 + 5);
+    let ran = Cell::new(0);
+    let ok = |_: &hp_store::sql::Transaction<'_>| {
+        ran.set(ran.get() + 1);
+        Ok(())
+    };
+    let fail = |_: &hp_store::sql::Transaction<'_>| Err(hp_store::sql::Error::InvalidQuery);
+    assert!(account::receive_prekey_in(&mut w.b.store, &aid, &r, T0 + 10, &mut w.rng, Some(&fail)).is_err());
+    assert_eq!(waiting(&w.b.store, &aid), 0, "rolled back with the statement");
+    assert_eq!(account::receive_prekey_in(&mut w.b.store, &aid, &r, T0 + 10, &mut w.rng, Some(&ok)).unwrap(), PrekeyOutcome::Waiting);
+    assert_eq!((ran.get(), waiting(&w.b.store, &aid)), (1, 1));
+    assert_eq!(account::receive_prekey_in(&mut w.b.store, &aid, &r, T0 + 11, &mut w.rng, Some(&ok)).unwrap(), PrekeyOutcome::Ignore);
+    assert_eq!(ran.get(), 1, "a record that changes nothing: the caller ends the op itself");
+    // the manifest, its waiting record and its statement are one transaction
+    let m1 = w.m1();
+    assert!(account::accept_manifest_in(&mut w.b.store, &m1, Some(&aid), T0 + 20, Some(&fail)).is_err());
+    assert!(account::load_manifest(&w.b.store, &aid).unwrap().is_none());
+    assert_eq!((waiting(&w.b.store, &aid), stored(&w.b.store, &aid, &dev)), (1, None), "the record still waits");
+    let (_, ev) = account::accept_manifest_in(&mut w.b.store, &m1, Some(&aid), T0 + 20, Some(&ok)).unwrap();
+    assert_eq!(late(&ev), vec![dev]);
+    assert_eq!((ran.get(), waiting(&w.b.store, &aid), stored(&w.b.store, &aid, &dev)), (2, 0, Some(r)));
+    // listed now: a newer record is stored at once, with the statement
+    let r3 = w.a_rec(3, S0 + 30);
+    assert_eq!(account::receive_prekey_in(&mut w.b.store, &aid, &r3, T0 + 31_000, &mut w.rng, Some(&ok)).unwrap(), PrekeyOutcome::Store);
+    assert_eq!(ran.get(), 3);
+}

@@ -153,7 +153,7 @@ fn pair(name: &str, seed: u64) -> Pair {
     let ask = MailboxAsk { slot: 0, key: SecretKey32::from_bytes([5; 32]), quota: 100 << 20 }.encode().unwrap().to_vec();
     let ev = p.m.ev.clone();
     let live = p.m.e.live.as_mut().unwrap();
-    live.identity_op(IdOp::Mailbox(ek.0, ctype::MAILBOX_ASK, T0, zeroize::Zeroizing::new(ask)), T0, &mut *p.m.e.plat.rng, &ev);
+    live.identity_op(IdOp::Mailbox(ek.0, ctype::MAILBOX_ASK, T0, zeroize::Zeroizing::new(ask)), None, T0, &mut *p.m.e.plat.rng, &ev);
     p.settle();
     assert_eq!(hp_identity::mailbox_store::serving_quota(p.m.live().store.conn(), &ek.0).unwrap(), Some(100 << 20));
     p

@@ -125,6 +125,17 @@ pub enum CrashAt {
     /// transaction that made the set (a rotation's, a revocation's, a mailbox update's) is durable,
     /// the rows of its sends are not.
     BeforeSetCommit(u32),
+    /// Before the n-th received control object (manifest, prekey record, address key set) that
+    /// a main commit wrote to `identity_pending` is applied (M5a §7.7; the PC agent's review
+    /// point B1): the object is stored as seen, its op not yet run.
+    BeforeIdentityOp(u32),
+    /// The same, before the n-th contact request or peer's acknowledgement that a main commit
+    /// wrote to `identity_pending` (orch's ruling 7812318125).
+    BeforeJoinOp(u32),
+    /// Right after the n-th identity op that left sends waiting (M5a §7.7; orch's ruling
+    /// 7812318125): the op is applied, its sends are not yet in the outbox. The user's
+    /// acceptance of a request on a reusable link counts as one.
+    AfterIdentityOp(u32),
 }
 
 impl Config {
@@ -366,6 +377,16 @@ struct Live {
     purged: Vec<[u8; 16]>,
     carried: Vec<[u8; 16]>,
     identity: Vec<IdOp>,
+    /// The identity ops of the last main commit, each with its `identity_pending` row (M5a §7.7):
+    /// applied after the commit, in arrival order; kept here when a later step of the same
+    /// iteration failed, for the next.
+    ops_after: Vec<(IdOp, Option<i64>)>,
+    /// `identity_pending` rows of applied ops whose sends wait in `out` (M5a §7.7; orch's ruling
+    /// 7812318125): the next main commit deletes them with the sends' outbox rows.
+    sends_due: Vec<i64>,
+    /// `join_queue` rows sent and waiting in `out`: the next main commit deletes them with the
+    /// sends' outbox rows; until then a flush passes over them.
+    join_sent: Vec<([u8; 32], i64)>,
     dirty: bool,
     // routing and session bookkeeping
     next_tag: u64,
@@ -875,6 +896,16 @@ enum IdOp {
     Backup(BackupIn),
 }
 
+type InTx<'a> = &'a dyn Fn(&hp_store::sql::Transaction<'_>) -> Result<(), hp_store::sql::Error>;
+
+/// The statements an identity op adds to the transaction that applies its `identity_pending`
+/// row (M5a §7.7): `done` deletes the row; `sends` marks the sends the op then makes (`SEND_*`
+/// bits), for the main commit that writes them.
+struct Then<'a> {
+    done: InTx<'a>,
+    sends: &'a dyn Fn(&hp_store::sql::Transaction<'_>, u8) -> Result<(), hp_store::sql::Error>,
+}
+
 pub(crate) struct Engine {
     cfg: Config,
     plat: Platform,
@@ -894,8 +925,8 @@ pub(crate) struct Engine {
     /// M4: the app is in the foreground (`Command::Foreground`).
     foreground: bool,
     live: Option<Live>,
-    /// Crash-point counters (main commits, relay commits, BundlesBuilt) and the stop flag.
-    crash_n: [u32; 4],
+    /// Crash-point counters (`crash_here`'s kinds) and the stop flag.
+    crash_n: [u32; 7],
     crashed: bool,
     /// Engine time spent in iterations, µs (benchmarks).
     busy_us: u64,
@@ -1012,11 +1043,13 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 4], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default() }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 7], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default() }
     }
 
     /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt, 3 before
-    /// the main commit of an own set's sends) and says whether the test asked to die here. Always false without `crash-points`.
+    /// the main commit of an own set's sends, 4 before a waiting control op, 5 after an identity op
+    /// that left sends waiting, 6 before a waiting request or ack op) and says whether the test
+    /// asked to die here. Always false without `crash-points`.
     fn crash_here(&mut self, kind: usize) -> bool {
         self.crash_n[kind] += 1;
         #[cfg(feature = "crash-points")]
@@ -1027,6 +1060,9 @@ impl Engine {
                 Some(CrashAt::BeforeRelayCommit(k)) => kind == 1 && n == k,
                 Some(CrashAt::BeforeBuilt(k)) => kind == 2 && n == k,
                 Some(CrashAt::BeforeSetCommit(k)) => kind == 3 && n == k,
+                Some(CrashAt::BeforeIdentityOp(k)) => kind == 4 && n == k,
+                Some(CrashAt::AfterIdentityOp(k)) => kind == 5 && n == k,
+                Some(CrashAt::BeforeJoinOp(k)) => kind == 6 && n == k,
                 None => false,
             };
             if hit {
@@ -1098,6 +1134,9 @@ impl Engine {
                     break;
                 }
                 self.input(i);
+                if self.crashed {
+                    break;
+                }
             }
             if !self.crashed {
                 self.commit_and_release();
@@ -1312,6 +1351,9 @@ impl Engine {
             purged: Vec::new(),
             carried: Vec::new(),
             identity: Vec::new(),
+            ops_after: Vec::new(),
+            sends_due: Vec::new(),
+            join_sent: Vec::new(),
             dirty: false,
             next_tag: first_tag,
             tag_bundle: HashMap::new(),
@@ -1368,7 +1410,42 @@ impl Engine {
         });
         self.refresh_contacts();
         self.refresh_extra_tags();
+        // M5a §7.7: identity ops that a stop left between the main commit and their own
+        // transaction, before anything else runs
+        if self.replay_identity() {
+            self.refresh_contacts();
+            self.refresh_extra_tags();
+        }
         Ok(())
+    }
+
+    /// M5a §7.7 (the PC agent's review point B1): the received identity objects that a main
+    /// commit stored but whose op did not run before a stop, applied in the order they arrived.
+    /// Each op deletes its row in its own transaction; applying one again changes nothing.
+    /// `true` when the contacts changed.
+    fn replay_identity(&mut self) -> bool {
+        let now = self.now();
+        let Some(live) = self.live.as_mut() else { return false };
+        let rows = crate::idpending::load(&mut live.store);
+        if rows.is_empty() {
+            return false;
+        }
+        trace(format_args!("{} identity ops left from before a stop", rows.len()));
+        let mut refresh = false;
+        for w in rows {
+            if w.sends != 0 {
+                // applied, its sends lost with the stop: made again, for the next main commit
+                refresh |= live.redo_sends(&w, now, &mut *self.plat.rng);
+                continue;
+            }
+            let op = match w.op {
+                crate::idpending::OP_REQUEST => IdOp::Request(w.payload.to_vec(), None),
+                crate::idpending::OP_PEER_ACK => IdOp::PeerAck(w.peer),
+                _ => IdOp::Control(w.peer, w.ct, w.payload, w.from),
+            };
+            refresh |= live.identity_op(op, Some(w.id), now, &mut *self.plat.rng, &self.ev);
+        }
+        refresh
     }
 
     /// Starts the internet node on link manager `links` (M4). `hosts`: bootstrap from the public
@@ -2392,10 +2469,13 @@ impl Engine {
                     let _ = account::decline_request(&mut live.store, &rid.0, now);
                     return;
                 }
-                match account::accept_request(&mut live.store, &rid.0, now, rng) {
-                    Ok((_, sid, state)) => {
-                        let Ok(Some(contact)) = account::unproven_contact(&live.store, &sid) else { return err(&self.ev, Some(id), ErrorKind::NotFound, "request") };
-                        live.adopt_session(&contact, &sid, &state, now, rng);
+                match live.accept_stored(&rid.0, now, rng) {
+                    Ok(()) => {
+                        // tests only: a stop after the acceptance, before the commit that
+                        // carries its acknowledgement (M5a §7.7)
+                        if self.crash_here(5) {
+                            return;
+                        }
                     }
                     Err(e) => err(&self.ev, Some(id), ErrorKind::NotFound, &format!("{e:?}")),
                 }
@@ -2734,7 +2814,7 @@ impl Engine {
         if let Some(live) = self.live.as_mut() {
             live.drop_stale_bindings(now, &mut *self.plat.rng);
         }
-        let idle = self.live.as_ref().is_some_and(|live| !live.dirty && live.out.is_empty() && live.arrivals.is_empty() && live.built_rows.is_empty() && live.purged.is_empty() && live.carried.is_empty());
+        let idle = self.live.as_ref().is_some_and(|live| !live.dirty && live.out.is_empty() && live.arrivals.is_empty() && live.built_rows.is_empty() && live.purged.is_empty() && live.carried.is_empty() && live.ops_after.is_empty() && live.sends_due.is_empty() && live.join_sent.is_empty());
         if idle {
             // M4 §15.18 (stand-in 2026-12-08; provisional for orch): what a router step queued in
             // this iteration goes out now, not at the engine's next 250 ms tick. The router emits
@@ -2834,12 +2914,48 @@ impl Engine {
             }
             repos.push((c, order.into_iter().enumerate().skip(first).map(|(i, id)| (i as i64, id)).collect()));
         }
+        // M5a §7.7 (the PC agent's review point B1, orch's ruling 7812318125): a received
+        // manifest, prekey record or address key set, a contact request or a peer's ack is written
+        // to `identity_pending` by this commit, which stores its envelope as seen; its op runs
+        // after the commit and deletes the row in its own transaction, or marks the sends it made
+        let mut ops: Vec<(IdOp, Option<i64>)> = Vec::new();
+        let mut waiting = Vec::new();
+        let mut next = crate::idpending::next_id(&live.store).ok();
+        for op in std::mem::take(&mut live.identity) {
+            use crate::idpending::{seal, OP_CONTROL, OP_PEER_ACK, OP_REQUEST};
+            let rng = &mut *self.plat.rng;
+            let row = match (&op, next) {
+                (IdOp::Control(peer, ct, bytes, from), Some(id)) if crate::idpending::waits(*ct) => seal(&live.store, rng, id, OP_CONTROL, peer, *ct, *from, bytes).ok(),
+                (IdOp::Request(bytes, _), Some(id)) => seal(&live.store, rng, id, OP_REQUEST, &[0; 32], 0, None, bytes).ok(),
+                // every message of a peer can carry one: only the one that a join waits for is kept
+                (IdOp::PeerAck(acc), Some(id)) if live.join_state(acc) == Some(2) => seal(&live.store, rng, id, OP_PEER_ACK, acc, 0, None, &[]).ok(),
+                _ => None,
+            };
+            let id = row.as_ref().map(|r| r.id());
+            if let Some(r) = row {
+                next = Some(r.id() + 1);
+                waiting.push(r);
+            }
+            ops.push((op, id));
+        }
+        // the sends of the ops applied since the last commit are in `out` (orch's ruling 7812318125)
+        let sends_due = std::mem::take(&mut live.sends_due);
+        let join_sent = std::mem::take(&mut live.join_sent);
         let mut gone_rows: Vec<i64> = Vec::new();
         let pair_changes = std::mem::take(&mut live.pair_changes);
         let mut pair_gone = false;
         let r = sstore::commit_rows(&mut live.store, &mut live.dev, &out, now, &mut *self.plat.rng, |tx| {
             for (conv, ids, at) in &read_here {
                 view::read_messages(tx, conv, &own, ids, *at as i64)?;
+            }
+            for w in &waiting {
+                crate::idpending::insert(tx, w)?;
+            }
+            for id in &sends_due {
+                crate::idpending::delete(tx, *id)?;
+            }
+            for (inviter, seq) in &join_sent {
+                tx.execute("DELETE FROM join_queue WHERE seq = ?1 AND inviter_account = ?2", params![seq, &inviter[..]])?;
             }
             for a in &arrivals {
                 let v = view::Arrival { conv: a.conv, id: a.id, sender: a.sender, own_account: own, content: &a.content, graph_pos: a.graph_pos, now_ms: now, read_receipts: rr };
@@ -2928,6 +3044,10 @@ impl Engine {
         // before anything can return: what the store now holds, whether or not the commit went
         live.take_bodies(&fx);
         if let Err(e) = r {
+            // nothing was written: the ops wait for the next commit, as before it. The sends in
+            // `out` are gone with it: their marks stay, made again at the next start, and the
+            // join queue is sent again at the next flush
+            live.identity.splice(0..0, ops.into_iter().map(|(op, _)| op));
             // the lists on a live link go with the session state they were sealed with
             live.repair.lists_released(false);
             // backup pieces wait again (M5a §6.1): what they were sealed with is not stored
@@ -2969,6 +3089,10 @@ impl Engine {
                 err(&self.ev, cmd.take(), ErrorKind::Storage, "the revocation is stored, its manifest not yet queued: the commit is retried");
             }
             return;
+        }
+        live.ops_after.extend(ops);
+        if !sends_due.is_empty() {
+            live.store.note_key_deletion();
         }
         // M5a §3.2, R1: a revocation's manifest has had its commit; its set may go now
         live.aks_held = false;
@@ -3096,11 +3220,22 @@ impl Engine {
                 n.send(hp_net::node::NetCmd::ContactBound { link, account, device_id });
             }
         }
-        let ops = std::mem::take(&mut live.identity);
+        let ops = std::mem::take(&mut live.ops_after);
         let mut refresh = false;
-        for op in ops {
-            refresh |= live.identity_op(op, now, &mut *self.plat.rng, &self.ev);
+        for (op, row) in ops {
+            // tests only: a stop between the main commit and this op (M5a §7.7)
+            if row.is_some() && self.crash_here(if matches!(op, IdOp::Control(..)) { 4 } else { 6 }) {
+                return;
+            }
+            let Some(live) = self.live.as_mut() else { return };
+            let due = live.sends_due.len();
+            refresh |= live.identity_op(op, row, now, &mut *self.plat.rng, &self.ev);
+            // tests only: a stop after the op, before the commit that carries its sends
+            if live.sends_due.len() > due && self.crash_here(5) {
+                return;
+            }
         }
+        let Some(live) = self.live.as_mut() else { return };
         // M5a §4.4: the own devices' `SYNC`s heard, the waiting ops, the digests
         refresh |= live.repair_step(now, &mut *self.plat.rng, &self.ev);
         // M5a §5.3: the contacts seen in this iteration (their presence rings, the served owners)
@@ -3998,16 +4133,23 @@ fn own_copy_op(own: &[u8; 32], sender: &[u8; 32], obj: &ContentObject) -> Option
     (sender == own && obj.ctype == ctype::PREKEY).then(|| IdOp::Control(*own, ctype::PREKEY, zeroize::Zeroizing::new(obj.payload.clone()), None))
 }
 
+/// [`apply_prekey_in`] with no statement of the caller's (tests).
+#[cfg(test)]
+fn apply_prekey(store: &mut Store, account: &Account, peer: &[u8; 32], bytes: &[u8], now: u64, rng: &mut dyn CryptoRng) {
+    apply_prekey_in(store, account, peer, bytes, now, rng, None);
+}
+
 /// A prekey record from `peer`'s fan-out (M1a §5.4), checked against `peer`'s stored manifest: a
 /// contact's, or the own one for an own other device's record (`own_copy_op`). A record naming
 /// this device is not stored: this device's prekeys are its own (`own_spk`). A record that comes
 /// before the manifest that lists its device waits for it (`account::receive_prekey`), and is
 /// checked and stored when that manifest is accepted (`IdentityEvent::PrekeysAcceptedLate`).
-fn apply_prekey(store: &mut Store, account: &Account, peer: &[u8; 32], bytes: &[u8], now: u64, rng: &mut dyn CryptoRng) {
+/// `then` goes in the transaction that stores the record or keeps it waiting (M5a §7.7).
+fn apply_prekey_in(store: &mut Store, account: &Account, peer: &[u8; 32], bytes: &[u8], now: u64, rng: &mut dyn CryptoRng, then: account::InApply<'_>) {
     if *peer == account.account_id && hp_wire::PrekeyRecord::decode(bytes).is_ok_and(|r| r.device_id == account.device.device_id) {
         return;
     }
-    let _ = account::receive_prekey(store, peer, bytes, now, rng);
+    let _ = account::receive_prekey_in(store, peer, bytes, now, rng, then);
 }
 
 /// What one run of the upkeep did.
@@ -6020,17 +6162,42 @@ impl Live {
         }
     }
 
-    /// A session created by `hp-identity` (an accepted request, whose interim route it wrote): into
-    /// the device, and the acknowledgement.
-    fn adopt_session(&mut self, requester: &[u8; 32], sid: &[u8; 16], state: &[u8], now: u64, rng: &mut dyn CryptoRng) {
-        let Ok(mut s) = hp_session::state::decode(state) else { return };
-        s.peer_account = *requester;
-        self.follow_claims();
-        self.dev.insert_session(s);
-        // M4 §15.21: the joiner's first messages that arrived before this session open now
-        let held = self.dev.retry_held_now(now, rng);
-        self.pending_session(held, now);
-        let Ok(Some(route)) = account::route(&self.store, requester) else { return self.dirty = true };
+    /// The user accepts a stored request on a reusable link (M1a §6.8). The transaction that
+    /// accepts it also writes its `identity_pending` row with the acknowledgement marked (M5a
+    /// §7.7; orch's ruling 7985128225): the main commit that writes the acknowledgement deletes
+    /// it, and a stop in between makes the acknowledgement again at the next start. Without the
+    /// row nothing is accepted, and the request stays for the user.
+    fn accept_stored(&mut self, request_id: &[u8; 16], now: u64, rng: &mut dyn CryptoRng) -> Result<(), hp_identity::IdentityError> {
+        use crate::idpending::{insert, mark, next_id, seal, OP_ANSWER, SEND_ACK};
+        let sid = account::request_session(&self.store, request_id)?;
+        let row = seal(&self.store, rng, next_id(&self.store)?, OP_ANSWER, &[0; 32], 0, None, &sid)?;
+        let then = |tx: &hp_store::sql::Transaction<'_>| -> Result<(), hp_store::sql::Error> {
+            insert(tx, &row)?;
+            mark(tx, row.id(), SEND_ACK)
+        };
+        account::accept_request_in(&mut self.store, request_id, now, rng, Some(&then))?;
+        self.sends_due.push(row.id());
+        if let Some(contact) = self.session_account(&sid) {
+            self.answer_sends(&contact, &sid, now, rng);
+        }
+        Ok(())
+    }
+
+    /// The contact that session `sid` stands under in the store: after a request was accepted the
+    /// unproven one (M1a §6.9), or, once a manifest proved the claim, the account it claimed.
+    fn session_account(&self, sid: &[u8; 16]) -> Option<[u8; 32]> {
+        let a: Vec<u8> = self.store.conn().query_row("SELECT s.peer_account_id FROM session s JOIN contact c ON c.account_id = s.peer_account_id WHERE s.session_id = ?1", [&sid[..]], |r| r.get(0)).ok()?;
+        a.try_into().ok()
+    }
+
+    /// What an acceptance on a reusable link sends: its session joins the device, and the
+    /// acknowledgement goes by the interim route that the acceptance wrote. Also made again at a
+    /// start when a stop cut it off from the main commit.
+    fn answer_sends(&mut self, contact: &[u8; 32], sid: &[u8; 16], now: u64, rng: &mut dyn CryptoRng) {
+        if !self.take_session(contact, sid, now, rng) {
+            return;
+        }
+        let Ok(Some(route)) = account::route(&self.store, contact) else { return self.dirty = true };
         if let Ok(Some(env)) = self.dev.send_ack(sid, now, rng) {
             let mut r = OutRow::bare(env);
             r.tag0 = Some(route.tag);
@@ -6038,6 +6205,33 @@ impl Live {
             self.out.push(r);
         }
         self.dirty = true;
+    }
+
+    /// The session that an accepted request made joins the device as `requester`'s. The
+    /// acceptance stored its state without its account (invite mode: the requester is a claim
+    /// inside the request; only the row's column names it). After a stop the start has loaded it
+    /// like that: left so, nothing could be sent to the requester, what it sends would belong to
+    /// no account, and the next commit would write the row without it.
+    fn take_session(&mut self, requester: &[u8; 32], sid: &[u8; 16], now: u64, rng: &mut dyn CryptoRng) -> bool {
+        // M1a §6.9: the claim is known before anything of the session opens
+        self.follow_claims();
+        if let Some(s) = self.dev.sessions.iter_mut().find(|s| s.id == *sid) {
+            s.peer_account = *requester;
+        } else {
+            let state: Option<Vec<u8>> = self
+                .store
+                .conn()
+                .query_row("SELECT state_sealed FROM session WHERE session_id = ?1", [&sid[..]], |r| r.get(0))
+                .ok()
+                .and_then(|s: Vec<u8>| self.store.sealer().open("session", "state_sealed", sid, &s).ok().map(|v| v.expose_secret().to_vec()));
+            let Some(Ok(mut s)) = state.map(|v| hp_session::state::decode(&v)) else { return false };
+            s.peer_account = *requester;
+            self.dev.insert_session(s);
+        }
+        // M4 §15.21: the joiner's first messages that arrived before this session open now
+        let held = self.dev.retry_held_now(now, rng);
+        self.pending_session(held, now);
+        true
     }
 
     /// M5a §3.2 in one step, the signature made here (tests: the engine signs off its thread).
@@ -6755,15 +6949,10 @@ impl Live {
         addressed.or_else(|| if kind == KIND_SETUP { None } else { account::route_cover(&self.store, tag0).ok().flatten() }).or_else(|| crate::cover::of_lan_tag(&self.store, tag0))
     }
 
-    /// The inviter `acc` answered this device's request: it gets this account's identity, once.
-    /// Whether that was still to do.
-    fn request_answered(&mut self, acc: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) -> bool {
-        let sent: bool = self.store.conn().query_row("SELECT state = 2 FROM joining WHERE inviter_account = ?1", [&acc[..]], |r| r.get(0)).unwrap_or(false);
-        if sent {
-            let _ = self.store.transaction(|tx, _| Ok(tx.execute("UPDATE joining SET state = 3 WHERE inviter_account = ?1", [&acc[..]])?));
-            self.send_identity(acc, now, rng);
-        }
-        sent
+    /// How far this account's join with `inviter` is (1 waiting for the bundle, 2 request sent,
+    /// 3 acknowledged, 4 done), if it has one.
+    fn join_state(&self, inviter: &[u8; 32]) -> Option<i64> {
+        self.store.conn().query_row("SELECT state FROM joining WHERE inviter_account = ?1", [&inviter[..]], |r| r.get(0)).ok()
     }
 
     /// This account's identity to the inviter, whose answer to the request came.
@@ -6817,9 +7006,74 @@ impl Live {
             .max()
     }
 
+    /// What an accepted single-use request sends (M1a §6.7): its session joins the device, the
+    /// first messages held for it open, the link it came on is bound (M4 §15.15), and the
+    /// acknowledgement goes by the interim route that the acceptance wrote. Also made again at a
+    /// start for a request whose acceptance a stop cut off from the main commit (M5a §7.7).
+    fn request_sends(&mut self, contact: [u8; 32], session_id: [u8; 16], ack: &[u8], req_link: Option<u64>, now: u64, rng: &mut dyn CryptoRng) {
+        let Some(reply) = account::route(&self.store, &contact).ok().flatten().map(|r| r.tag) else { return };
+        if !self.take_session(&contact, &session_id, now, rng) {
+            return;
+        }
+        // M4 §15.15: the binding of the link the request came on, ahead of the ack, so the
+        // joiner knows it before it sends its identity
+        if let Some(l) = req_link {
+            self.send_link_binding(&contact, Some(session_id), l, now, rng);
+        }
+        if let Ok(env) = <[u8; ENVELOPE_LEN]>::try_from(ack) {
+            let mut r = OutRow::bare(env);
+            r.tag0 = Some(reply);
+            r.expiry_ms = now + outbound::LIFETIME_MS;
+            self.out.push(r);
+        }
+        self.dirty = true;
+    }
+
+    /// M5a §7.7 (orch's ruling 7812318125): the sends of an op that a stop cut off from the main
+    /// commit, made again at a start; the row goes with the commit that writes them. Each is made
+    /// only while what called for it still holds. Returns whether contacts or tags changed.
+    fn redo_sends(&mut self, w: &crate::idpending::Waiting, now: u64, rng: &mut dyn CryptoRng) -> bool {
+        use crate::idpending::{OP_ANSWER, OP_REQUEST, SEND_ACK, SEND_IDENTITY, SEND_JOIN_QUEUE};
+        let mut refresh = false;
+        if w.sends & SEND_ACK != 0 && w.op == OP_REQUEST {
+            // the acceptance is stored: its acknowledgement, and the session it opened (named by
+            // the request's own setup), under the contact it stands under now
+            let req = hp_wire::ContactRequest::decode(&w.payload).ok();
+            let sid = req.as_ref().map(|q| setup::session_id(&setup::setup_id(&q.setup)));
+            let rid = req.and_then(|q| q.request_id().ok());
+            let ack: Option<Vec<u8>> = rid.and_then(|rid| self.store.conn().query_row("SELECT reply FROM invite_used WHERE request_id = ?1", [&rid[..]], |r| r.get(0)).ok());
+            if let (Some(ack), Some(sid)) = (ack, sid)
+                && let Some(contact) = self.session_account(&sid)
+            {
+                self.request_sends(contact, sid, &ack, None, now, rng);
+                refresh = true;
+            }
+        }
+        if w.sends & SEND_ACK != 0
+            && w.op == OP_ANSWER
+            && let Ok(sid) = <[u8; 16]>::try_from(w.payload.as_slice())
+            && let Some(contact) = self.session_account(&sid)
+        {
+            self.answer_sends(&contact, &sid, now, rng);
+            refresh = true;
+        }
+        if w.sends & SEND_IDENTITY != 0 {
+            // a join acknowledged; not one dropped since
+            if self.join_state(&w.peer).is_some_and(|s| s >= 3) {
+                self.send_identity(&w.peer, now, rng);
+            }
+        }
+        if w.sends & SEND_JOIN_QUEUE != 0 {
+            self.flush_join_queue(&w.peer, now, rng);
+        }
+        self.sends_due.push(w.id);
+        refresh
+    }
+
     /// Identity work after the commit (it uses its own transactions). Returns whether contacts or
-    /// tags changed.
-    fn identity_op(&mut self, op: IdOp, now: u64, rng: &mut dyn CryptoRng, ev: &mpsc::UnboundedSender<Event>) -> bool {
+    /// tags changed. `row`: the op's `identity_pending` row (M5a §7.7), deleted in the transaction
+    /// that applies it, or in one of its own when it changes nothing.
+    fn identity_op(&mut self, op: IdOp, row: Option<i64>, now: u64, rng: &mut dyn CryptoRng, ev: &mpsc::UnboundedSender<Event>) -> bool {
         trace(format_args!(
             "identity op {}",
             match &op {
@@ -6836,12 +7090,30 @@ impl Live {
             IdOp::Request(bytes, req_link) => {
                 let mut orng = hp_link::rng::OsRng;
                 let mut opener = InviteOpener { now_ms: now, rng: &mut orng };
-                let r = account::process_request(&mut self.store, &self.account, &bytes, &mut opener, now, rng);
+                // M5a §7.7 (orch's ruling 7812318125): the acceptance marks its row, which the
+                // main commit that writes the acknowledgement deletes
+                let marked = std::cell::Cell::new(false);
+                let mark = |tx: &hp_store::sql::Transaction<'_>| -> Result<(), hp_store::sql::Error> {
+                    if let Some(id) = row {
+                        crate::idpending::mark(tx, id, crate::idpending::SEND_ACK)?;
+                    }
+                    marked.set(true);
+                    Ok(())
+                };
+                let r = account::process_request_in(&mut self.store, &self.account, &bytes, &mut opener, now, rng, Some(&mark));
                 trace(format_args!("request outcome {:?}", r.as_ref().map(|(o, _)| match o {
                     RequestOutcome::Dropped(w) => format!("dropped {w}"),
                     RequestOutcome::AcceptedProvisional { .. } => "accepted".into(),
                     other => format!("{other:?}").chars().take(40).collect(),
                 }).map_err(|e| format!("{e:?}"))));
+                if let Some(id) = row {
+                    if marked.get() {
+                        self.sends_due.push(id);
+                    } else {
+                        let _ = self.store.transaction(|tx, _| Ok(crate::idpending::delete(tx, id)?));
+                        self.store.note_key_deletion();
+                    }
+                }
                 match r {
                     Ok((RequestOutcome::AcceptedProvisional { requester_id: claimed, session_id, ack, claim }, _)) => {
                         // it stands under an id of its own until its manifest proves the claim
@@ -6849,35 +7121,7 @@ impl Live {
                         if claim != RequestClaim::New {
                             let _ = ev.send(Event::UnprovenContact { conv: ConvId(conv_of(&claimed)), claim: api_claim(claim) });
                         }
-                        let state: Option<Vec<u8>> = self
-                            .store
-                            .conn()
-                            .query_row("SELECT state_sealed FROM session WHERE session_id = ?1", [&session_id[..]], |r| r.get(0))
-                            .ok()
-                            .and_then(|s: Vec<u8>| self.store.sealer().open("session", "state_sealed", &session_id, &s).ok().map(|v| v.expose_secret().to_vec()));
-                        let reply = account::route(&self.store, &requester_id).ok().flatten().map(|r| r.tag);
-                        if let (Some(state), Some(reply)) = (state, reply) {
-                            if let Ok(mut s) = hp_session::state::decode(&state) {
-                                s.peer_account = requester_id;
-                                self.follow_claims();
-                                self.dev.insert_session(s);
-                                // M4 §15.21: first messages that came before the request open now
-                                let held = self.dev.retry_held_now(now, rng);
-                                self.pending_session(held, now);
-                            }
-                            // M4 §15.15: the binding of the link the request came on, ahead of the
-                            // ack, so the joiner knows it before it sends its identity
-                            if let Some(l) = req_link {
-                                self.send_link_binding(&requester_id, Some(session_id), l, now, rng);
-                            }
-                            if let Ok(env) = <[u8; ENVELOPE_LEN]>::try_from(ack.as_slice()) {
-                                let mut r = OutRow::bare(env);
-                                r.tag0 = Some(reply);
-                                r.expiry_ms = now + outbound::LIFETIME_MS;
-                                self.out.push(r);
-                            }
-                            self.dirty = true;
-                        }
+                        self.request_sends(requester_id, session_id, &ack, req_link, now, rng);
                         true
                     }
                     Ok((RequestOutcome::ResendAck(ack), _)) => {
@@ -6940,118 +7184,193 @@ impl Live {
                 false
             }
             IdOp::PeerAck(acc) => {
-                if !self.request_answered(&acc, now, rng) {
+                use crate::idpending::{SEND_IDENTITY, SEND_JOIN_QUEUE};
+                let advanced = self.join_state(&acc) == Some(2)
+                    && self
+                        .store
+                        .transaction(|tx, _| {
+                            tx.execute("UPDATE joining SET state = 3 WHERE inviter_account = ?1", [&acc[..]])?;
+                            // M5a §7.7: the sends below wait for the main commit with this mark
+                            if let Some(id) = row {
+                                crate::idpending::mark(tx, id, SEND_IDENTITY | SEND_JOIN_QUEUE)?;
+                            }
+                            Ok(())
+                        })
+                        .is_ok();
+                if let Some(id) = row {
+                    if advanced {
+                        self.sends_due.push(id);
+                    } else {
+                        let _ = self.store.transaction(|tx, _| Ok(crate::idpending::delete(tx, id)?));
+                    }
+                }
+                if !advanced {
                     return false;
                 }
+                self.send_identity(&acc, now, rng);
                 // the first messages still queued go at every advance of the join
                 self.flush_join_queue(&acc, now, rng);
                 true
             }
             IdOp::Control(peer, ct, bytes, from) => {
-                match ct {
-                    ctype::MANIFEST => {
-                        if peer == self.account.account_id && !own_manifest_ok(&self.store, &self.account, from, &bytes) {
-                            trace(format_args!("own manifest not applied: its sender is not a current own device, or it drops this device"));
-                            return false;
-                        }
-                        if let Some(claimed) = self.dev.unproven().get(&peer).copied() {
-                            // a contact's newer manifest does here all it does from any of its
-                            // devices: the ones it drops go, with their sessions and what waits
-                            // for them. The claim is settled below, with the manifest held then
-                            if account::contact_state(&self.store, &claimed).ok().flatten() == Some(false) {
-                                self.identity_op(IdOp::Control(claimed, ctype::MANIFEST, bytes.clone(), None), now, rng, ev);
-                                if !self.dev.unproven().contains_key(&peer) {
-                                    return true;
-                                }
-                            }
-                            match account::confirm_claim(&mut self.store, &peer, &bytes, now) {
-                                Ok(Ok(settled)) => self.claims_settled(settled, now, rng),
-                                // the contact and its session rows are gone: its sessions go too,
-                                // or the next commit would write them back
-                                Ok(Err(_)) => {
-                                    forget_account(&self.store, &mut self.dev, &peer);
-                                    self.receipts.remove(&peer);
-                                    self.dirty = true;
-                                }
-                                Err(_) => {}
-                            }
-                        } else {
-                            // the own bundles already built for each device: the store deletes the
-                            // outbox rows of the devices that go, and the router drops their
-                            // bundles (Stand-in's review of step 5, finding 2)
-                            let queued = queued_bundles(&self.store, &peer);
-                            let own_set = |live: &Live| (peer == live.account.account_id).then(|| account::own_aks(&live.store, &live.account).ok()).flatten();
-                            let stood = own_set(self);
-                            if let Ok((decision, ev)) = account::accept_manifest(&mut self.store, &bytes, Some(&peer), now) {
-                                // M5a §3.2 step 4: an own manifest that removes a device closed the
-                                // links it made and this device's own (each with its sync op);
-                                // the invite tags are refreshed after this op, the backup goes
-                                // again. No app event yet (step 7), as for the revoker's links.
-                                if let Some(account::IdentityEvent::LinksClosed { revoked_invites, replaced_links, late_prekeys }) = &ev {
-                                    trace(format_args!("own manifest: {} single-use and {} reusable links closed, {} prekey records accepted late", revoked_invites.len(), replaced_links.len(), late_prekeys.len()));
-                                    self.backup_dirty = true;
-                                }
-                                if let ManifestDecision::Store { removed } = &decision {
-                                    let ids: Vec<[u8; 16]> = queued.iter().filter(|(d, _)| removed.contains(d)).map(|(_, b)| *b).collect();
-                                    self.contact_devices_gone(&peer, removed, ids, now, rng);
-                                    // an own set that waited for this manifest stands now (step
-                                    // 8): the router listens on it, as when one is received
-                                    if let (Some(was), Some(set)) = (stood, own_set(self))
-                                        && was.tag_key.expose_secret() != set.tag_key.expose_secret()
-                                    {
-                                        self.own_source(&set.tag_key, now, rng);
-                                        self.dirty = true;
-                                    }
-                                    // a set that waited for this manifest is current now too
-                                    self.owner_changed(&peer, now, rng);
-                                }
-                                // after the dropped devices' rows went: prekey records that came
-                                // before this manifest are stored now (M1a §5.4)
-                                self.late_prekeys(&ev, now, rng);
-                                // M1a §6.9: requests that claimed to be this account
-                                self.settle_claims(&peer, now, rng);
-                            }
-                        }
+                let done = std::cell::Cell::new(false);
+                let del = |tx: &hp_store::sql::Transaction<'_>| -> Result<(), hp_store::sql::Error> {
+                    if let Some(id) = row {
+                        crate::idpending::delete(tx, id)?;
                     }
-                    ctype::PREKEY => {
-                        if prekey_sender_ok(&self.store, &self.account, &peer, from) {
-                            apply_prekey(&mut self.store, &self.account, &peer, &bytes, now, rng);
-                        }
+                    done.set(true);
+                    Ok(())
+                };
+                // an op that sends something marks its row instead (orch's ruling 7812318125): the
+                // main commit that writes the sends deletes it
+                let marked = std::cell::Cell::new(false);
+                let sends = |tx: &hp_store::sql::Transaction<'_>, bits: u8| -> Result<(), hp_store::sql::Error> {
+                    if let Some(id) = row {
+                        crate::idpending::mark(tx, id, bits)?;
                     }
-                    ctype::ADDRESS_KEY_SET => {
-                        if let Ok(aks) = AddressKeySet::decode(&bytes) {
-                            let name = self.contacts.get(&peer).map(|c| c.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| {
-                                let b: Option<Vec<u8>> = self.store.conn().query_row("SELECT bundle FROM joining WHERE inviter_account = ?1", [&peer[..]], |r| r.get(0)).ok().flatten();
-                                b.and_then(|b| hp_wire::InviteBundle::decode(&b).ok()).map(|ib| String::from_utf8_lossy(&ib.name).into_owned()).unwrap_or_else(|| "contact".into())
-                            });
-                            // step 6a: a set naming a newer manifest than the one held waits, and
-                            // only with a known sender (the session's peer device, A1); without
-                            // one it is dropped, and the join is not done by it
-                            let r = account::accept_contact_aks(&mut self.store, &peer, &name, &aks, from, now, rng);
-                            if matches!(r, Ok(account::AksOutcome::Dropped)) {
-                                trace(format_args!("address key set dropped: it waits on a newer manifest and its sender is not known"));
-                                return true;
-                            }
-                            // (one that waits for its manifest counts once that comes)
-                            if matches!(r, Ok(account::AksOutcome::Stored)) {
-                                self.owner_changed(&peer, now, rng);
-                            }
-                            // the inviter's set may come ahead of its acknowledgement, when this
-                            // account's manifest went with a first message: an answer as good
-                            self.request_answered(&peer, now, rng);
-                            let _ = self.store.transaction(|tx, _| {
-                                tx.execute("UPDATE joining SET state = 4 WHERE inviter_account = ?1", [&peer[..]])?;
-                                Ok(())
-                            });
-                            // the join is done: anything still queued goes now
-                            self.flush_join_queue(&peer, now, rng);
+                    marked.set(true);
+                    Ok(())
+                };
+                let then = row.map(|_| Then { done: &del, sends: &sends });
+                let r = self.apply_control(peer, ct, &bytes, from, then, now, rng, ev);
+                if let Some(id) = row {
+                    if marked.get() {
+                        self.sends_due.push(id);
+                    } else {
+                        // an object that changed nothing (a duplicate, a refused one) ends here
+                        if !done.get() {
+                            let _ = self.store.transaction(|tx, _| Ok(crate::idpending::delete(tx, id)?));
                         }
+                        self.store.note_key_deletion();
                     }
-                    _ => {}
                 }
-                true
+                r
             }
         }
+    }
+
+    /// A received control object (`IdOp::Control`): a manifest, prekey record or address key
+    /// set, a contact's or an own other device's. `then` goes in the transaction that applies it
+    /// (M5a §7.7): for a manifest the one that stores it (from an unproven contact, the one that
+    /// proves its claim or deletes it, M1a §6.9), for a record the one that stores it, for a set
+    /// the one that ends the join.
+    /// An op that sends something gives `then.sends` (the own identity and the join queue, at the
+    /// join's end) in place of `then.done`; what a proven claim sends has its own marks
+    /// (`identity_due`), set in the transaction that proves it.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_control(&mut self, peer: [u8; 32], ct: u8, bytes: &[u8], from: Option<[u8; 16]>, then: Option<Then<'_>>, now: u64, rng: &mut dyn CryptoRng, ev: &mpsc::UnboundedSender<Event>) -> bool {
+        let done: account::InApply<'_> = then.as_ref().map(|t| t.done);
+        match ct {
+            ctype::MANIFEST => {
+                if peer == self.account.account_id && !own_manifest_ok(&self.store, &self.account, from, bytes) {
+                    trace(format_args!("own manifest not applied: its sender is not a current own device, or it drops this device"));
+                    return false;
+                }
+                if let Some(claimed) = self.dev.unproven().get(&peer).copied() {
+                    // a contact's newer manifest does here all it does from any of its
+                    // devices: the ones it drops go, with their sessions and what waits
+                    // for them. The claim is settled below, with the manifest held then
+                    if account::contact_state(&self.store, &claimed).ok().flatten() == Some(false) {
+                        self.identity_op(IdOp::Control(claimed, ctype::MANIFEST, zeroize::Zeroizing::new(bytes.to_vec()), None), None, now, rng, ev);
+                        if !self.dev.unproven().contains_key(&peer) {
+                            return true;
+                        }
+                    }
+                    match account::confirm_claim_in(&mut self.store, &peer, bytes, now, done) {
+                        Ok(Ok(settled)) => self.claims_settled(settled, now, rng),
+                        // the contact and its session rows are gone: its sessions go too,
+                        // or the next commit would write them back
+                        Ok(Err(_)) => {
+                            forget_account(&self.store, &mut self.dev, &peer);
+                            self.receipts.remove(&peer);
+                            self.dirty = true;
+                        }
+                        Err(_) => {}
+                    }
+                } else {
+                    // the own bundles already built for each device: the store deletes the
+                    // outbox rows of the devices that go, and the router drops their
+                    // bundles (Stand-in's review of step 5, finding 2)
+                    let queued = queued_bundles(&self.store, &peer);
+                    let own_set = |live: &Live| (peer == live.account.account_id).then(|| account::own_aks(&live.store, &live.account).ok()).flatten();
+                    let stood = own_set(self);
+                    if let Ok((decision, ev)) = account::accept_manifest_in(&mut self.store, bytes, Some(&peer), now, done) {
+                        // M5a §3.2 step 4: an own manifest that removes a device closed the
+                        // links it made and this device's own (each with its sync op);
+                        // the invite tags are refreshed after this op, the backup goes
+                        // again. No app event yet (step 7), as for the revoker's links.
+                        if let Some(account::IdentityEvent::LinksClosed { revoked_invites, replaced_links, late_prekeys }) = &ev {
+                            trace(format_args!("own manifest: {} single-use and {} reusable links closed, {} prekey records accepted late", revoked_invites.len(), replaced_links.len(), late_prekeys.len()));
+                            self.backup_dirty = true;
+                        }
+                        if let ManifestDecision::Store { removed } = &decision {
+                            let ids: Vec<[u8; 16]> = queued.iter().filter(|(d, _)| removed.contains(d)).map(|(_, b)| *b).collect();
+                            self.contact_devices_gone(&peer, removed, ids, now, rng);
+                            // an own set that waited for this manifest stands now (step
+                            // 8): the router listens on it, as when one is received
+                            if let (Some(was), Some(set)) = (stood, own_set(self))
+                                && was.tag_key.expose_secret() != set.tag_key.expose_secret()
+                            {
+                                self.own_source(&set.tag_key, now, rng);
+                                self.dirty = true;
+                            }
+                            // a set that waited for this manifest is current now too
+                            self.owner_changed(&peer, now, rng);
+                        }
+                        // after the dropped devices' rows went: prekey records that came
+                        // before this manifest are stored now (M1a §5.4)
+                        self.late_prekeys(&ev, now, rng);
+                        // M1a §6.9: requests that claimed to be this account
+                        self.settle_claims(&peer, now, rng);
+                    }
+                }
+            }
+            ctype::PREKEY => {
+                if prekey_sender_ok(&self.store, &self.account, &peer, from) {
+                    apply_prekey_in(&mut self.store, &self.account, &peer, bytes, now, rng, done);
+                }
+            }
+            ctype::ADDRESS_KEY_SET => {
+                if let Ok(aks) = AddressKeySet::decode(bytes) {
+                    let name = self.contacts.get(&peer).map(|c| c.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| {
+                        let b: Option<Vec<u8>> = self.store.conn().query_row("SELECT bundle FROM joining WHERE inviter_account = ?1", [&peer[..]], |r| r.get(0)).ok().flatten();
+                        b.and_then(|b| hp_wire::InviteBundle::decode(&b).ok()).map(|ib| String::from_utf8_lossy(&ib.name).into_owned()).unwrap_or_else(|| "contact".into())
+                    });
+                    // step 6a: a set naming a newer manifest than the one held waits, and
+                    // only with a known sender (the session's peer device, A1); without
+                    // one it is dropped, and the join is not done by it
+                    let r = account::accept_contact_aks(&mut self.store, &peer, &name, &aks, from, now, rng);
+                    if matches!(r, Ok(account::AksOutcome::Dropped)) {
+                        trace(format_args!("address key set dropped: it waits on a newer manifest and its sender is not known"));
+                        return true;
+                    }
+                    // (one that waits for its manifest counts once that comes)
+                    if matches!(r, Ok(account::AksOutcome::Stored)) {
+                        self.owner_changed(&peer, now, rng);
+                    }
+                    // the inviter's set may come ahead of its acknowledgement, when this
+                    // account's manifest went with a first message: an answer as good. One
+                    // transaction ends the join and marks what it sends (M5a §7.7)
+                    let asked = self.join_state(&peer) == Some(2);
+                    let queued: bool = self.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM join_queue WHERE inviter_account = ?1)", [&peer[..]], |r| r.get(0)).unwrap_or(false);
+                    let bits = if asked { crate::idpending::SEND_IDENTITY } else { 0 } | if queued { crate::idpending::SEND_JOIN_QUEUE } else { 0 };
+                    let ended = self.store.transaction(|tx, _| {
+                        tx.execute("UPDATE joining SET state = 4 WHERE inviter_account = ?1", [&peer[..]])?;
+                        if let Some(t) = &then {
+                            if bits != 0 { (t.sends)(tx, bits)? } else { (t.done)(tx)? }
+                        }
+                        Ok(())
+                    });
+                    if asked && ended.is_ok() {
+                        self.send_identity(&peer, now, rng);
+                    }
+                    // the join is done: anything still queued goes now
+                    self.flush_join_queue(&peer, now, rng);
+                }
+            }
+            _ => {}
+        }
+        true
     }
 
     /// The joiner's request (M1a §6.4–§6.6): a real setup in invite mode, sent as fragments to the
@@ -7090,19 +7409,25 @@ impl Live {
     }
 
     /// M4 §15.21: sends the first messages queued for `inviter` in the session the request made,
-    /// in order. A message leaves the queue only once it is sent; the first that cannot go yet
-    /// stops the flush (the order is kept), and the next advance of the join, or the tick, tries
-    /// again. Called at every advance of the join, after a `SendText` once the request is out, and
+    /// in order. A message leaves the queue only in the main commit that writes it (M5a §7.7);
+    /// the first that cannot go yet stops the flush (the order is kept), and the next advance of
+    /// the join, or the tick, tries again. Called at every advance of the join, after a `SendText` once the request is out, and
     /// on the tick.
     fn flush_join_queue(&mut self, inviter: &[u8; 32], now: u64, rng: &mut dyn CryptoRng) {
         let rows: Vec<(i64, i64, Vec<u8>)> = self.store.conn().prepare("SELECT seq, content_type, payload FROM join_queue WHERE inviter_account = ?1 ORDER BY seq").and_then(|mut st| st.query_map([&inviter[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect())).unwrap_or_default();
         for (seq, ct, payload) in rows {
+            // sent, its outbox rows not yet committed
+            if self.join_sent.contains(&(*inviter, seq)) {
+                continue;
+            }
             let Ok(ct) = u8::try_from(ct) else { continue };
             if !self.send_first(inviter, ct, payload, now, rng) {
                 trace(format_args!("first message kept queued: it cannot go yet"));
                 return;
             }
-            let _ = self.store.transaction(|tx, _| Ok(tx.execute("DELETE FROM join_queue WHERE seq = ?1", [seq])?));
+            // M5a §7.7 (orch's ruling 7812318125): it leaves the queue in the main commit that
+            // writes its outbox rows, so a stop in between sends it again at the next flush
+            self.join_sent.push((*inviter, seq));
             trace(format_args!("first message sent from the queue"));
         }
     }
@@ -10871,7 +11196,7 @@ mod forget_hold_tests {
         let ev = eng.ev.clone();
         let live = eng.live.as_mut().unwrap();
         assert_eq!(live.dev.held_setups(), 1);
-        live.identity_op(IdOp::Control(B, ctype::MANIFEST, zeroize::Zeroizing::new(b"not a manifest".to_vec()), Some(BD)), now, &mut rng, &ev);
+        live.identity_op(IdOp::Control(B, ctype::MANIFEST, zeroize::Zeroizing::new(b"not a manifest".to_vec()), Some(BD)), None, now, &mut rng, &ev);
         assert_eq!(hp_identity::account::contact_state(&live.store, &B).unwrap(), None, "B is dropped");
         assert_eq!(live.dev.held_setups(), 0, "and its held setup");
         eng.commit_and_release();
@@ -11012,10 +11337,10 @@ mod forget_hold_tests {
         // the request goes
         let ev = eng.ev.clone();
         let live = eng.live.as_mut().unwrap();
-        live.identity_op(IdOp::Bundle(sealed), now + 3, &mut rng, &ev);
+        live.identity_op(IdOp::Bundle(sealed), None, now + 3, &mut rng, &ev);
         let j = live.request_jobs.pop().unwrap();
         let (req, _) = hp_identity::invite::build_request_on(j.kind, j.invite_tag, j.work, j.setup, 1).unwrap();
-        assert!(live.identity_op(IdOp::RequestBuilt(pa, j.build, Some(req)), now + 3, &mut rng, &ev));
+        assert!(live.identity_op(IdOp::RequestBuilt(pa, j.build, Some(req)), None, now + 3, &mut rng, &ev));
         eng.refresh_contacts();
         eng.commit_and_release();
         let live = eng.live.as_ref().unwrap();
@@ -11038,7 +11363,7 @@ mod forget_hold_tests {
         assert!(lists(&eng, &pa), "the inviter is known while the join lasts");
         // P's address key set ends the join: a contact again
         let live = eng.live.as_mut().unwrap();
-        live.identity_op(IdOp::Control(pa, ctype::ADDRESS_KEY_SET, zeroize::Zeroizing::new(aks.encode().unwrap().to_vec()), Some(pd)), now + 5, &mut rng, &ev);
+        live.identity_op(IdOp::Control(pa, ctype::ADDRESS_KEY_SET, zeroize::Zeroizing::new(aks.encode().unwrap().to_vec()), Some(pd)), None, now + 5, &mut rng, &ev);
         assert_eq!(join_state(&live.store, &pa), Some(4));
         assert_eq!(account::contact_state(&live.store, &pa).unwrap(), Some(false));
         // it came ahead of P's acknowledgement: an answer too, so P gets this account's identity
@@ -11164,13 +11489,13 @@ mod forget_hold_tests {
             let (link, sealed) = invite_of(&mut store_p, &p, &mut rng);
             eng.command(1, Command::OpenInvite { link: link.to_link().unwrap() });
             let live = eng.live.as_mut().unwrap();
-            live.identity_op(IdOp::Bundle(sealed), now, &mut rng, &ev);
+            live.identity_op(IdOp::Bundle(sealed), None, now, &mut rng, &ev);
             let (build, req) = {
                 let j = live.request_jobs.first().unwrap();
                 (j.build, hp_identity::invite::build_request_on(j.kind, j.invite_tag, j.work, j.setup.clone(), 1).unwrap().0)
             };
             live.request_jobs.clear();
-            assert!(live.identity_op(IdOp::RequestBuilt(pa, build, Some(req)), now, &mut rng, &ev));
+            assert!(live.identity_op(IdOp::RequestBuilt(pa, build, Some(req)), None, now, &mut rng, &ev));
             assert_eq!(join_state(&live.store, &pa), Some(2), "control: the request is out");
             live.dirty = true;
             eng.refresh_contacts();
@@ -11242,7 +11567,7 @@ mod forget_hold_tests {
                 assert_eq!((join_state(&live.store, &pa), queued), (Some(1), 1), "stage {stage}");
                 let mut job = None;
                 if stage >= 1 {
-                    live.identity_op(IdOp::Bundle(sealed), at, &mut rng, &ev);
+                    live.identity_op(IdOp::Bundle(sealed), None, at, &mut rng, &ev);
                     assert_eq!((live.pending_requests.len(), live.request_jobs.len()), (1, 1));
                     job = live.request_jobs.first().map(|j| {
                         let (req, _) = hp_identity::invite::build_request_on(j.kind, j.invite_tag, j.work, j.setup.clone(), 1).unwrap();
@@ -11252,7 +11577,7 @@ mod forget_hold_tests {
                 if stage >= 2 {
                     let (build, req) = job.take().unwrap();
                     live.request_jobs.clear();
-                    assert!(live.identity_op(IdOp::RequestBuilt(pa, build, Some(req)), at, &mut rng, &ev));
+                    assert!(live.identity_op(IdOp::RequestBuilt(pa, build, Some(req)), None, at, &mut rng, &ev));
                     live.resending.insert(pa);
                     assert_eq!(join_state(&live.store, &pa), Some(2));
                     eng.refresh_contacts();
@@ -11307,7 +11632,7 @@ mod forget_hold_tests {
                 assert!(live.dev.active_session(&pa, &pd).is_none() && !live.contacts.contains_key(&pa));
                 // the request's build ends after the block
                 if let Some((build, req)) = job {
-                    assert!(!live.identity_op(IdOp::RequestBuilt(pa, build, Some(req)), at, &mut rng, &ev));
+                    assert!(!live.identity_op(IdOp::RequestBuilt(pa, build, Some(req)), None, at, &mut rng, &ev));
                 }
                 live.flush_join_queues(at, &mut rng);
                 assert!(!live.out.iter().any(|r| r.to_account == Some(pa) || r.kind == 2), "stage {stage}: nothing more goes to P");
@@ -11330,13 +11655,13 @@ mod forget_hold_tests {
             let (link, sealed) = invite_of(&mut store_p, &p, &mut rng);
             eng.command(1, Command::OpenInvite { link: link.to_link().unwrap() });
             let live = eng.live.as_mut().unwrap();
-            live.identity_op(IdOp::Bundle(sealed), now + 90, &mut rng, &ev);
+            live.identity_op(IdOp::Bundle(sealed), None, now + 90, &mut rng, &ev);
             let j = live.request_jobs.pop().unwrap();
             let (req, _) = hp_identity::invite::build_request_on(j.kind, j.invite_tag, j.work, j.setup, 1).unwrap();
-            assert!(live.identity_op(IdOp::RequestBuilt(pa, j.build, Some(req)), now + 90, &mut rng, &ev));
+            assert!(live.identity_op(IdOp::RequestBuilt(pa, j.build, Some(req)), None, now + 90, &mut rng, &ev));
             assert!(live.dev.active_session(&pa, &pd).is_some());
             let aks = account::own_aks(&store_p, &p).unwrap().encode().unwrap().to_vec();
-            live.identity_op(IdOp::Control(pa, ctype::ADDRESS_KEY_SET, zeroize::Zeroizing::new(aks), Some(pd)), now + 91, &mut rng, &ev);
+            live.identity_op(IdOp::Control(pa, ctype::ADDRESS_KEY_SET, zeroize::Zeroizing::new(aks), Some(pd)), None, now + 91, &mut rng, &ev);
             assert_eq!(join_state(&live.store, &pa), Some(4));
             assert_eq!(account::contact_state(&live.store, &pa).unwrap(), Some(false), "P is a contact");
             drop((store_p, vault_p));
@@ -11495,6 +11820,812 @@ mod publish_tests {
         assert!(own_direct_op(&own, &B, BD, ctype::MANIFEST, hp_session::ControlPayload(zeroize::Zeroizing::new(m.clone()))).is_none());
         assert!(own_direct_op(&own, &own, e_id, ctype::SYNC, hp_session::ControlPayload(zeroize::Zeroizing::new(m))).is_none());
         o.cleanup();
+    }
+}
+
+#[cfg(all(test, feature = "crash-points"))]
+mod standin_probe_stop {
+    use super::own_fixture::{linked, Own, T0};
+    use super::{Config, CrashAt, Engine, Platform};
+    use crate::power::{Clock, SimulatedPower};
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
+    use hp_identity::keys::DeviceKeys;
+    use hp_identity::manifest::build_manifest;
+    use hp_identity::prekey::create_spk;
+    use hp_identity::{account, Account};
+    use hp_platform::{InMemoryVault, KeyVault, NoAuth};
+    use hp_session::{Device, Event as SEv, Known};
+    use hp_store::sql::params;
+    use hp_wire::session::{ctype, ContentObject};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    struct At(u64);
+    impl Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    fn start(dir: &std::path::Path, vault: Box<dyn KeyVault + Send>, now: u64, seed: u64, crash: Option<CrashAt>) -> (Engine, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (me, _) = mpsc::unbounded_channel();
+        let (ev, _) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.to_path_buf());
+        cfg.discovery = false;
+        cfg.crash = crash;
+        let plat = Platform {
+            vault,
+            auth: Box::new(NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(now)),
+            rng: Box::new(TestRng::seeded(seed)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
+        e.open_existing().unwrap();
+        (e, rt)
+    }
+
+    fn to_e(eng: &mut Engine, evs: &[SEv], now: u64) {
+        let ev = eng.ev.clone();
+        let live = eng.live.as_mut().unwrap();
+        let (own, ed) = (live.account.account_id, live.account.device.device_id);
+        for e in evs {
+            if let SEv::Emit { envelope, to } = e
+                && to.is_none_or(|t| t.account == own && t.device == ed)
+            {
+                let tag = live.next_tag;
+                live.next_tag += 1;
+                let out = live.dev.deliver(tag, envelope, now, &mut *eng.plat.rng);
+                live.session_events(out, &ev, now);
+                // as after every delivered bundle: the session state has to be stored
+                live.dirty = true;
+            }
+        }
+    }
+
+    /// Contact C has two phones and revokes the second (stolen). E receives C's new manifest; with
+    /// `stop`, E's app is killed right after the commit that stores it. It starts again and the
+    /// bundles come again (they were never acknowledged). Returns whether E still lists the
+    /// stolen phone.
+    fn run(name: &str, seed: u64, stop: bool) -> bool {
+        let Own { dirs, vault_e, mut store_e, e, mut dev_e, mut rng, .. } = linked(name, seed);
+        let own = e.account_id;
+        let cdir = std::env::temp_dir().join(format!("hp-node-{name}-c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cdir);
+        let mut vc = InMemoryVault::new(&mut rng);
+        let (mut store_c, c) = Account::create(&cdir, &mut vc, &mut NoAuth, &mut rng, T0, "C").unwrap();
+        let (cid, c1) = (c.account_id, c.device.device_id);
+        let ck = c.aik(&store_c, &mut vc, &mut NoAuth).unwrap();
+        let c2k = DeviceKeys::generate(&mut TestRng::seeded(seed + 100), &[]);
+        let c2 = c2k.device_id;
+        let entry = Account { account_id: cid, aik_pub: ck.aik_pub.clone(), device: c2k, display_name: String::new() }.device_entry(2);
+        let (cur, _) = account::load_manifest(&store_c, &cid).unwrap().unwrap();
+        let mut devs = cur.devices.clone();
+        devs.push(entry);
+        let m2 = build_manifest(&ck.aik, devs, vec![], cur.version, 1, &mut rng).unwrap();
+        account::accept_manifest(&mut store_c, &m2, Some(&cid), T0).unwrap();
+        // E holds C as a contact with both phones
+        store_e.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'C', 'c', 0)", params![&cid[..]]).unwrap();
+        account::accept_manifest(&mut store_e, &m2, Some(&cid), T0).unwrap();
+        let (c1_rec, c1_seed) = create_spk(&c.device.dsk, c1, 1, T0 / 1000, &mut rng).unwrap();
+        account::accept_prekey(&mut store_e, &cid, &c1_rec, T0).unwrap();
+        let mut dev_c = Device::new(cid, c1, XWingSecretKey::from_seed(SecretBytes::from_array(*c.device.dik.expose_seed())), 1, XwhSecretKey::from_seed(c1_seed));
+        let known = |d: &Device| {
+            let (spk_id, spk_pub) = d.spk_public();
+            Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
+        };
+        dev_c.known = vec![known(&dev_e)];
+        let kc = known(&dev_c);
+        dev_e.known.push(known(&dev_c));
+        let setup = dev_e.setup(&kc, None, T0, &mut rng).unwrap();
+        for ev in &setup {
+            if let SEv::Emit { envelope, .. } = ev {
+                dev_c.deliver(1_000, envelope, T0, &mut rng);
+            }
+        }
+        hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop((store_e, dev_e));
+        // C revokes the stolen phone and tells E
+        account::revoke_device(&mut store_c, &c, &ck, &c2, T0 + 1, &mut rng).unwrap();
+        let (m, m3) = account::load_manifest(&store_c, &cid).unwrap().unwrap();
+        assert!(!m.devices.iter().any(|d| d.device_id == c2));
+        let obj = ContentObject { ctype: ctype::MANIFEST, sent_ms: T0 + 2, parents: vec![], payload: m3 };
+        let evs = dev_c.send_content(&own, &obj, T0 + 2, &mut rng).unwrap();
+
+        let lists = |eng: &Engine| {
+            let s = &eng.live.as_ref().unwrap().store;
+            account::load_manifest(s, &cid).unwrap().unwrap().0.devices.iter().any(|d| d.device_id == c2)
+        };
+        let now = T0 + 60_000;
+        let mut vault: Box<dyn KeyVault + Send> = Box::new(vault_e);
+        if stop {
+            let (mut eng, rt) = start(&dirs[0], vault, now, 1, Some(CrashAt::MainCommit(1)));
+            assert!(lists(&eng));
+            to_e(&mut eng, &evs, now);
+            eng.commit_and_release();
+            assert!(eng.crashed, "stopped right after the commit");
+            let Engine { plat, .. } = eng;
+            vault = plat.vault;
+            drop(rt);
+        }
+        let (mut eng, rt) = start(&dirs[0], vault, now + 1000, 2, None);
+        to_e(&mut eng, &evs, now + 1000);
+        eng.commit_and_release();
+        for k in 2..6 {
+            let t = now + k * 1000;
+            eng.tick(t);
+            eng.commit_and_release();
+        }
+        let held = eng.live.as_ref().unwrap().dev.graphs.get(&cid).is_some_and(|g| g.nodes.values().any(|n| ContentObject::decode(&n.content).is_ok_and(|o| o.ctype == ctype::MANIFEST && o.payload == obj.payload)));
+        assert!(held, "control: E holds the MANIFEST object");
+        let r = lists(&eng);
+        drop(eng);
+        drop(rt);
+        drop(store_c);
+        for d in dirs.iter().chain([&cdir]) {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        r
+    }
+
+    #[test]
+    fn si_g0_control_a_revocation_is_applied() {
+        assert!(!run("si-g0", 97, false), "E still lists the stolen phone");
+    }
+
+    #[test]
+    fn si_g1_a_stop_right_after_the_commit_does_not_lose_a_contacts_revocation() {
+        assert!(!run("si-g1", 98, true), "E holds the new manifest's object but still lists the stolen phone");
+    }
+}
+
+/// M5a §7.7 (`identity_pending`; the PC agent's review point B1, orch's ruling): a contact's
+/// `MANIFEST`, `PREKEY` and `ADDRESS_KEY_SET`, and an own other device's manifest and prekey
+/// record, are written by the main commit that stores their envelopes as seen, and each op
+/// deletes its row in its own transaction. A stop between the two leaves the rows, and the next
+/// start applies them before anything else. Applying a row twice changes nothing.
+#[cfg(all(test, feature = "crash-points"))]
+mod identity_pending_tests {
+    use super::own_fixture::{linked, Own, T0};
+    use super::{Config, CrashAt, Engine, IdOp, Platform};
+    use crate::power::{Clock, SimulatedPower};
+    use hp_crypto::test_rng::TestRng;
+    use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
+    use hp_identity::keys::DeviceKeys;
+    use hp_identity::manifest::build_manifest;
+    use hp_identity::prekey::create_spk;
+    use hp_identity::{account, Account};
+    use hp_platform::{InMemoryVault, KeyVault, NoAuth};
+    use hp_session::{Device, Event as SEv, Known};
+    use hp_store::sql::params;
+    use hp_store::Store;
+    use hp_wire::session::{ctype, ContentObject};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    struct At(u64);
+    impl Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    fn start(dir: &Path, vault: Box<dyn KeyVault + Send>, now: u64, seed: u64, crash: Option<CrashAt>) -> (Engine, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (me, _) = mpsc::unbounded_channel();
+        let (ev, _) = mpsc::unbounded_channel();
+        let mut cfg = Config::new(dir.to_path_buf());
+        cfg.discovery = false;
+        cfg.crash = crash;
+        let plat = Platform {
+            vault,
+            auth: Box::new(NoAuth),
+            power: Arc::new(SimulatedPower::full()),
+            lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
+            clock: Arc::new(At(now)),
+            rng: Box::new(TestRng::seeded(seed)),
+            net: Arc::new(crate::preview::OsNet),
+            internet: Arc::new(hp_net::node::ProductionNet),
+        };
+        let mut e = Engine::new(cfg, plat, rt.handle().clone(), me, ev);
+        e.open_existing().unwrap();
+        (e, rt)
+    }
+
+    /// A kill: what the engine held only in memory is gone; the keystore outlives it.
+    fn kill(e: Engine, rt: tokio::runtime::Runtime) -> Box<dyn KeyVault + Send> {
+        let Engine { plat, .. } = e;
+        drop(rt);
+        plat.vault
+    }
+
+    /// Delivers to E's engine the envelopes of `evs` sent to E, then runs its commit.
+    fn to_e(eng: &mut Engine, evs: &[SEv], now: u64) {
+        let ev = eng.ev.clone();
+        let live = eng.live.as_mut().unwrap();
+        let (own, ed) = (live.account.account_id, live.account.device.device_id);
+        for e in evs {
+            if let SEv::Emit { envelope, to } = e
+                && to.is_none_or(|t| t.account == own && t.device == ed)
+            {
+                let tag = live.next_tag;
+                live.next_tag += 1;
+                let out = live.dev.deliver(tag, envelope, now, &mut *eng.plat.rng);
+                live.session_events(out, &ev, now);
+                live.dirty = true;
+            }
+        }
+        eng.commit_and_release();
+    }
+
+    fn store(eng: &Engine) -> &Store {
+        &eng.live.as_ref().unwrap().store
+    }
+
+    fn waiting(s: &Store) -> i64 {
+        s.conn().query_row("SELECT count(*) FROM identity_pending", [], |r| r.get(0)).unwrap()
+    }
+
+    type Row = (i64, Vec<u8>, i64, Option<Vec<u8>>, Vec<u8>);
+
+    fn rows(s: &Store) -> Vec<Row> {
+        let mut st = s.conn().prepare("SELECT id, peer, ctype, from_device, payload_sealed FROM identity_pending ORDER BY id").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().flatten().collect()
+    }
+
+    /// What E holds of the identity tables, byte for byte.
+    fn snapshot(s: &Store) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for q in [
+            "SELECT account_id || version || bytes || hash || received_ms FROM manifest ORDER BY account_id",
+            "SELECT account_id || device_id || spk_id || created_s || record FROM prekey ORDER BY account_id, device_id",
+            "SELECT account_id || aks_version || manifest_version || ifnull(from_device, x'') || keys_sealed || received_ms FROM address_key_set ORDER BY rowid",
+            "SELECT account_id || provisional || added_ms FROM contact ORDER BY account_id",
+            "SELECT version || bytes FROM manifest_conflict ORDER BY rowid",
+        ] {
+            let mut st = s.conn().prepare(q).unwrap();
+            out.extend(st.query_map([], |r| r.get::<_, Vec<u8>>(0)).unwrap().flatten());
+        }
+        out
+    }
+
+    /// Contact C with two phones, C2 then stolen; E holds C with both and a session to C1. C
+    /// revokes C2 and sends E its new manifest, a new prekey record of C1 and its new address
+    /// key set, in one batch.
+    struct World {
+        dirs: [PathBuf; 2],
+        cdir: PathBuf,
+        cid: [u8; 32],
+        c1: [u8; 16],
+        c2: [u8; 16],
+        evs: Vec<SEv>,
+        payloads: Vec<Vec<u8>>,
+    }
+
+    fn world(name: &str, seed: u64) -> (World, Box<dyn KeyVault + Send>) {
+        world_as(name, seed, Shape::Final)
+    }
+
+    /// How E holds C before the batch: a final contact; a provisional one that claims C1 (E is
+    /// C's inviter, C's request accepted, its manifest not yet here); or a final one that E
+    /// joined through (E is C's joiner: the join at `state`, a first message queued).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Shape {
+        Final,
+        Provisional,
+        Joining(i64),
+    }
+
+    fn world_as(name: &str, seed: u64, shape: Shape) -> (World, Box<dyn KeyVault + Send>) {
+        let Own { dirs, vault_e, mut store_e, e, mut dev_e, mut rng, .. } = linked(name, seed);
+        let own = e.account_id;
+        let cdir = std::env::temp_dir().join(format!("hp-node-{name}-c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cdir);
+        let mut vc = InMemoryVault::new(&mut rng);
+        let (mut store_c, c) = Account::create(&cdir, &mut vc, &mut NoAuth, &mut rng, T0, "C").unwrap();
+        let (cid, c1) = (c.account_id, c.device.device_id);
+        let ck = c.aik(&store_c, &mut vc, &mut NoAuth).unwrap();
+        let c2k = DeviceKeys::generate(&mut TestRng::seeded(seed + 100), &[]);
+        let c2 = c2k.device_id;
+        let entry = Account { account_id: cid, aik_pub: ck.aik_pub.clone(), device: c2k, display_name: String::new() }.device_entry(2);
+        let (cur, _) = account::load_manifest(&store_c, &cid).unwrap().unwrap();
+        let mut devs = cur.devices.clone();
+        devs.push(entry);
+        let m2 = build_manifest(&ck.aik, devs, vec![], cur.version, 1, &mut rng).unwrap();
+        account::accept_manifest(&mut store_c, &m2, Some(&cid), T0).unwrap();
+        let (c1_rec, c1_seed) = create_spk(&c.device.dsk, c1, 1, T0 / 1000, &mut rng).unwrap();
+        let mut dev_c = Device::new(cid, c1, XWingSecretKey::from_seed(SecretBytes::from_array(*c.device.dik.expose_seed())), 1, XwhSecretKey::from_seed(c1_seed));
+        let known = |d: &Device| {
+            let (spk_id, spk_pub) = d.spk_public();
+            Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
+        };
+        if shape == Shape::Provisional {
+            let dh = &hp_crypto::hash(dev_c.dik_public().as_bytes())[..16];
+            store_e
+                .conn()
+                .execute(
+                    "INSERT INTO contact (account_id, display_name, name_skeleton, added_ms, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash) VALUES (?1, 'C', 'c', 0, 1, ?2, ?3, ?4)",
+                    params![&cid[..], (T0 + 7 * 86_400_000) as i64, &c1[..], dh],
+                )
+                .unwrap();
+        } else {
+            store_e.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'C', 'c', 0)", params![&cid[..]]).unwrap();
+            account::accept_manifest(&mut store_e, &m2, Some(&cid), T0).unwrap();
+            account::accept_prekey(&mut store_e, &cid, &c1_rec, T0).unwrap();
+        }
+        if let Shape::Joining(state) = shape {
+            let c = store_e.conn();
+            c.execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, created_ms) VALUES (?1, x'00', ?2, ?3, ?4)", params![&cid[..], &[7u8; 8][..], state, T0 as i64]).unwrap();
+            c.execute("INSERT INTO contact_route (account_id, tag, until_ms) VALUES (?1, ?2, ?3)", params![&cid[..], &[9u8; 8][..], (T0 + 7 * 86_400_000) as i64]).unwrap();
+            c.execute("INSERT INTO join_queue (inviter_account, content_type, payload, created_ms) VALUES (?1, ?2, ?3, ?4)", params![&cid[..], i64::from(ctype::TEXT), &b"first"[..], T0 as i64]).unwrap();
+        }
+        dev_c.known = vec![known(&dev_e)];
+        let kc = known(&dev_c);
+        dev_e.known.push(known(&dev_c));
+        for ev in &dev_e.setup(&kc, None, T0, &mut rng).unwrap() {
+            if let SEv::Emit { envelope, .. } = ev {
+                dev_c.deliver(1_000, envelope, T0, &mut rng);
+            }
+        }
+        hp_session::store::commit_rows(&mut store_e, &mut dev_e, &[], T0, &mut rng, |_| Ok(())).unwrap();
+        drop((store_e, dev_e));
+        account::revoke_device(&mut store_c, &c, &ck, &c2, T0 + 1, &mut rng).unwrap();
+        let (_, m3) = account::load_manifest(&store_c, &cid).unwrap().unwrap();
+        let (rec2, _) = create_spk(&c.device.dsk, c1, 2, T0 / 1000 + 2, &mut rng).unwrap();
+        let aks = account::own_aks(&store_c, &c).unwrap().encode().unwrap().to_vec();
+        let mut evs = Vec::new();
+        let mut payloads = Vec::new();
+        for (ct, payload) in [(ctype::MANIFEST, m3), (ctype::PREKEY, rec2), (ctype::ADDRESS_KEY_SET, aks)] {
+            evs.extend(dev_c.send_content(&own, &ContentObject { ctype: ct, sent_ms: T0 + 2, parents: vec![], payload: payload.clone() }, T0 + 2, &mut rng).unwrap());
+            payloads.push(payload);
+        }
+        drop(store_c);
+        (World { dirs, cdir, cid, c1, c2, evs, payloads }, Box::new(vault_e))
+    }
+
+    impl World {
+        /// Whether E applied all three: C2 is gone, C1's record is the new one, C's set is held.
+        fn applied(&self, s: &Store) -> bool {
+            let lists = account::load_manifest(s, &self.cid).unwrap().unwrap().0.devices.iter().any(|d| d.device_id == self.c2);
+            let spk: u32 = s.conn().query_row("SELECT spk_id FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&self.cid[..], &self.c1[..]], |r| r.get(0)).unwrap();
+            let sets: i64 = s.conn().query_row("SELECT count(*) FROM address_key_set WHERE account_id = ?1", [&self.cid[..]], |r| r.get(0)).unwrap();
+            !lists && spk == 2 && sets > 0
+        }
+
+        fn cleanup(self) {
+            for d in self.dirs.iter().chain([&self.cdir]) {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stop_before_any_waiting_identity_op_loses_none_of_them() {
+        for k in 1..=3u32 {
+            let (w, vault) = world(&format!("idp-stop{k}"), 300 + u64::from(k));
+            let now = T0 + 60_000;
+            let (mut eng, rt) = start(&w.dirs[0], vault, now, 1, Some(CrashAt::BeforeIdentityOp(k)));
+            to_e(&mut eng, &w.evs, now);
+            assert!(eng.crashed, "stopped before op {k}");
+            assert_eq!(waiting(store(&eng)), i64::from(4 - k), "the ops before {k} deleted their rows, the rest wait");
+            // sealed at rest: no row holds its object in the clear
+            for (_, _, _, _, sealed) in rows(store(&eng)) {
+                for p in &w.payloads {
+                    assert!(!sealed.windows(48).any(|x| x == &p[..48]), "a waiting object in the clear");
+                }
+            }
+            assert!(!w.applied(store(&eng)), "op {k} and after not applied before the stop");
+            let vault = kill(eng, rt);
+            // the next start applies what waits before anything else, with nothing delivered again
+            let (eng, rt) = start(&w.dirs[0], vault, now + 1000, 2, None);
+            assert!(w.applied(store(&eng)), "stop before op {k}: applied at the start");
+            assert_eq!(waiting(store(&eng)), 0);
+            drop(kill(eng, rt));
+            w.cleanup();
+        }
+    }
+
+    #[test]
+    fn applying_a_waiting_identity_op_twice_changes_nothing() {
+        let (w, vault) = world("idp-twice", 310);
+        let now = T0 + 60_000;
+        let (mut eng, rt) = start(&w.dirs[0], vault, now, 1, Some(CrashAt::BeforeIdentityOp(1)));
+        to_e(&mut eng, &w.evs, now);
+        assert!(eng.crashed);
+        let kept = rows(store(&eng));
+        assert_eq!(kept.iter().map(|r| r.2).collect::<Vec<_>>(), vec![i64::from(ctype::MANIFEST), i64::from(ctype::PREKEY), i64::from(ctype::ADDRESS_KEY_SET)]);
+        let vault = kill(eng, rt);
+        let (eng, rt) = start(&w.dirs[0], vault, now + 1000, 2, None);
+        assert!(w.applied(store(&eng)));
+        let once = snapshot(store(&eng));
+        // as if each op had been applied and the stop came before its row went: the same rows again
+        for (id, peer, ct, from, sealed) in &kept {
+            store(&eng).conn().execute("INSERT INTO identity_pending (id, peer, ctype, from_device, payload_sealed) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, peer, ct, from, sealed]).unwrap();
+        }
+        let vault = kill(eng, rt);
+        let (eng, rt) = start(&w.dirs[0], vault, now + 120_000, 3, None);
+        assert_eq!(waiting(store(&eng)), 0, "each row applied and deleted");
+        assert_eq!(snapshot(store(&eng)), once, "the versions decide: a second apply changes nothing");
+        drop(kill(eng, rt));
+        w.cleanup();
+    }
+
+    /// With M1a §5.4's waiting records: a contact's prekey record that comes before the manifest
+    /// that lists its device, with a stop before its op. The next start moves it from
+    /// `identity_pending` to `prekey_waiting`, where it waits for that manifest.
+    #[test]
+    fn a_record_ahead_of_its_manifest_survives_a_stop_and_waits() {
+        let (w, vault) = world("idp-ahead", 315);
+        let now = T0 + 60_000;
+        let c3 = DeviceKeys::generate(&mut TestRng::seeded(9_315), &[]);
+        let (rec, _) = create_spk(&c3.dsk, c3.device_id, 1, T0 / 1000, &mut TestRng::seeded(9_316)).unwrap();
+        let held = |s: &Store| -> i64 { s.conn().query_row("SELECT count(*) FROM prekey_waiting WHERE account_id = ?1 AND device_id = ?2", params![&w.cid[..], &c3.device_id[..]], |r| r.get(0)).unwrap() };
+        let (mut eng, rt) = start(&w.dirs[0], vault, now, 1, Some(CrashAt::BeforeIdentityOp(1)));
+        let live = eng.live.as_mut().unwrap();
+        live.identity.push(IdOp::Control(w.cid, ctype::PREKEY, zeroize::Zeroizing::new(rec), Some(w.c1)));
+        live.dirty = true;
+        eng.commit_and_release();
+        assert!(eng.crashed, "stopped before the op");
+        assert_eq!((waiting(store(&eng)), held(store(&eng))), (1, 0));
+        let vault = kill(eng, rt);
+        let (eng, rt) = start(&w.dirs[0], vault, now + 1000, 2, None);
+        assert_eq!((waiting(store(&eng)), held(store(&eng))), (0, 1), "it waits for its manifest now, once");
+        drop(kill(eng, rt));
+        w.cleanup();
+    }
+
+    /// Since step 6a: an own other device's manifest and prekey record, sent in the own
+    /// conversation, wait the same way. N sends E the manifest that revokes own device R, and its
+    /// own new prekey record; E stops right after the commit that stores them.
+    #[test]
+    fn an_own_devices_manifest_and_record_survive_a_stop() {
+        let mut o = linked("idp-own", 320);
+        let own = o.e.account_id;
+        let n_id = o.n.device.device_id;
+        let keys = o.e.aik(&o.store_e, &mut o.vault_e, &mut NoAuth).unwrap();
+        let rk = DeviceKeys::generate(&mut TestRng::seeded(9_321), &[]);
+        let r_id = rk.device_id;
+        let r_entry = Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: rk, display_name: String::new() }.device_entry(3);
+        let (cur, _) = account::load_manifest(&o.store_e, &own).unwrap().unwrap();
+        let mut devs = cur.devices.clone();
+        devs.push(r_entry);
+        let m3 = build_manifest(&keys.aik, devs, vec![], cur.version, 1, &mut o.rng).unwrap();
+        account::accept_manifest(&mut o.store_e, &m3, Some(&own), T0).unwrap();
+        account::accept_manifest(&mut o.store_n, &m3, Some(&own), T0).unwrap();
+        let m3d = hp_wire::Manifest::decode(&m3).unwrap();
+        let m4 = hp_identity::manifest::revoke_device(&keys.aik, &m3d, &r_id, T0 / 1000 + 1, &mut o.rng).unwrap();
+        let (n_rec2, _) = create_spk(&o.n.device.dsk, n_id, 2, T0 / 1000 + 1, &mut o.rng).unwrap();
+        hp_session::store::commit_rows(&mut o.store_e, &mut o.dev_e, &[], T0, &mut o.rng, |_| Ok(())).unwrap();
+        let mut evs = Vec::new();
+        for (ct, payload) in [(ctype::MANIFEST, m4), (ctype::PREKEY, n_rec2)] {
+            evs.extend(o.dev_n.send_content(&own, &ContentObject { ctype: ct, sent_ms: T0 + 2, parents: vec![], payload }, T0 + 2, &mut o.rng).unwrap());
+        }
+        let Own { dirs, vault_e, store_e, dev_e, store_n, dev_n, .. } = o;
+        drop((store_e, dev_e, store_n, dev_n));
+        let now = T0 + 60_000;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now, 1, Some(CrashAt::MainCommit(1)));
+        to_e(&mut eng, &evs, now);
+        assert!(eng.crashed);
+        assert_eq!(waiting(store(&eng)), 2);
+        let vault = kill(eng, rt);
+        let (eng, rt) = start(&dirs[0], vault, now + 1000, 2, None);
+        let s = store(&eng);
+        let (m, _) = account::load_manifest(s, &own).unwrap().unwrap();
+        assert!(!m.devices.iter().any(|d| d.device_id == r_id) && m.revoked.contains(&r_id), "E applied the revocation of R");
+        let spk: u32 = s.conn().query_row("SELECT spk_id FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&own[..], &n_id[..]], |r| r.get(0)).unwrap();
+        assert_eq!(spk, 2, "E holds N's new record");
+        assert_eq!(waiting(s), 0);
+        drop(kill(eng, rt));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    // ---- orch's ruling 7812318125: the sends an op makes, and the ops with no object row ----
+
+    fn out_to(s: &Store, acc: &[u8; 32]) -> i64 {
+        s.conn().query_row("SELECT count(*) FROM outbox WHERE to_account = ?1", [&acc[..]], |r| r.get(0)).unwrap()
+    }
+
+    fn outbox(s: &Store) -> i64 {
+        s.conn().query_row("SELECT count(*) FROM outbox", [], |r| r.get(0)).unwrap()
+    }
+
+    fn queued(s: &Store) -> i64 {
+        s.conn().query_row("SELECT count(*) FROM join_queue", [], |r| r.get(0)).unwrap()
+    }
+
+    /// Two starts after `first`: what E's outbox holds for C after each (a send made again at
+    /// the second start would show there).
+    fn two_starts(w: &World, vault: Box<dyn KeyVault + Send>, now: u64, count: impl Fn(&Store) -> i64) -> (i64, i64, Box<dyn KeyVault + Send>) {
+        let (mut eng, rt) = start(&w.dirs[0], vault, now + 1000, 2, None);
+        eng.commit_and_release();
+        let a = count(store(&eng));
+        let vault = kill(eng, rt);
+        let (mut eng, rt) = start(&w.dirs[0], vault, now + 2000, 3, None);
+        eng.commit_and_release();
+        let b = count(store(&eng));
+        (a, b, kill(eng, rt))
+    }
+
+    /// E accepted C's request (C is provisional) and C's manifest arrives: E makes C final and
+    /// sends its own identity. With `stop`, E is killed after that op, before the main commit
+    /// that would carry the sends. Returns E's outbox rows to C after the next start and after
+    /// one more.
+    fn identity_after(name: &str, seed: u64, stop: bool) -> (i64, i64) {
+        let (w, vault) = world_as(name, seed, Shape::Provisional);
+        let now = T0 + 60_000;
+        let (mut eng, rt) = start(&w.dirs[0], vault, now, 1, None);
+        assert_eq!(out_to(store(&eng), &w.cid), 0);
+        to_e(&mut eng, &w.evs, now);
+        assert_eq!(account::contact_state(store(&eng), &w.cid).unwrap(), Some(false), "C is final");
+        if !stop {
+            eng.commit_and_release();
+        }
+        let vault = kill(eng, rt);
+        let (a, b, _) = two_starts(&w, vault, now, |s| out_to(s, &w.cid));
+        w.cleanup();
+        (a, b)
+    }
+
+    #[test]
+    fn the_inviters_identity_goes_once_though_the_app_stops_right_after_the_contact_is_final() {
+        let (c1, c2) = identity_after("idp-ident0", 330, false);
+        assert!(c1 > 0, "control: E's identity is in the outbox");
+        assert_eq!(c2, c1);
+        let (s1, s2) = identity_after("idp-ident1", 331, true);
+        assert_eq!(s1, c1, "a stop after the op lost E's identity (or sent it twice)");
+        assert_eq!(s2, s1, "sent again at the next start");
+    }
+
+    /// E is C's joiner with a first message queued, and C's address key set ends the join: the
+    /// message goes. With `stop`, E is killed after that op, before the main commit. Returns E's
+    /// outbox rows to C after each of the next two starts, and the queue left.
+    fn first_message_after(name: &str, seed: u64, stop: bool) -> (i64, i64, i64) {
+        let (w, vault) = world_as(name, seed, Shape::Joining(3));
+        let now = T0 + 60_000;
+        let (mut eng, rt) = start(&w.dirs[0], vault, now, 1, None);
+        to_e(&mut eng, &w.evs, now);
+        let state: i64 = store(&eng).conn().query_row("SELECT state FROM joining WHERE inviter_account = ?1", [&w.cid[..]], |r| r.get(0)).unwrap();
+        assert_eq!(state, 4, "the set ended the join");
+        if !stop {
+            eng.commit_and_release();
+        }
+        let vault = kill(eng, rt);
+        let (a, b, vault) = two_starts(&w, vault, now, |s| out_to(s, &w.cid));
+        let (eng, rt) = start(&w.dirs[0], vault, now + 3000, 4, None);
+        let q = queued(store(&eng));
+        drop(kill(eng, rt));
+        w.cleanup();
+        (a, b, q)
+    }
+
+    #[test]
+    fn the_joiners_first_message_goes_once_though_the_app_stops_right_after_the_join_ends() {
+        let (c1, c2, cq) = first_message_after("idp-first0", 340, false);
+        assert!(c1 > 0 && cq == 0, "control: the first message left the queue for the outbox");
+        assert_eq!(c2, c1);
+        let (s1, s2, sq) = first_message_after("idp-first1", 341, true);
+        assert_eq!((s1, sq), (c1, 0), "a stop after the op lost the first message (or sent it twice)");
+        assert_eq!(s2, s1, "sent again at the next start");
+    }
+
+    /// E is C's joiner at state 2 (its request sent) and C's acknowledgement comes: E sends its
+    /// identity and its queued first message. `stop`: 0 none, 1 before the op, 2 after it,
+    /// before the main commit. Returns E's outbox rows to C after each of the next two starts,
+    /// and the join's state then.
+    fn after_ack(name: &str, seed: u64, stop: u8) -> (i64, i64, i64) {
+        let (w, vault) = world_as(name, seed, Shape::Joining(2));
+        let now = T0 + 60_000;
+        let (mut eng, rt) = start(&w.dirs[0], vault, now, 1, (stop == 1).then_some(CrashAt::BeforeJoinOp(1)));
+        let live = eng.live.as_mut().unwrap();
+        live.identity.push(super::IdOp::PeerAck(w.cid));
+        live.dirty = true;
+        eng.commit_and_release();
+        assert_eq!(eng.crashed, stop == 1, "the ack is written by the commit, its op after it");
+        if stop == 0 {
+            eng.commit_and_release();
+        }
+        let vault = kill(eng, rt);
+        let (a, b, vault) = two_starts(&w, vault, now, |s| out_to(s, &w.cid));
+        let (eng, rt) = start(&w.dirs[0], vault, now + 3000, 4, None);
+        let state: i64 = store(&eng).conn().query_row("SELECT state FROM joining WHERE inviter_account = ?1", [&w.cid[..]], |r| r.get(0)).unwrap();
+        drop(kill(eng, rt));
+        w.cleanup();
+        (a, b, state)
+    }
+
+    #[test]
+    fn a_peers_ack_and_what_it_sends_survive_a_stop() {
+        let (c1, c2, cs) = after_ack("idp-ack0", 350, 0);
+        assert!(c1 > 0 && cs == 3, "control: E's identity and first message are in the outbox");
+        assert_eq!(c2, c1);
+        for stop in [1, 2] {
+            let (s1, s2, ss) = after_ack(&format!("idp-ack{stop}"), 350 + u64::from(stop), stop);
+            assert_eq!((s1, ss), (c1, 3), "stop {stop}: the ack or its sends were lost (or sent twice)");
+            assert_eq!(s2, s1, "stop {stop}: sent again at the next start");
+        }
+    }
+
+    /// J, a new account, whose app builds requests to E's invites.
+    fn joiner(jdir: &Path, rng: &mut TestRng) -> Account {
+        let _ = std::fs::remove_dir_all(jdir);
+        let mut vj = InMemoryVault::new(rng);
+        Account::create(jdir, &mut vj, &mut NoAuth, rng, T0, "J").unwrap().1
+    }
+
+    /// A request from J to a new invite of E's, single-use or reusable, as J's app builds it.
+    fn request(store_e: &mut Store, e: &Account, j: &Account, kind: hp_wire::InviteKind, rng: &mut TestRng) -> Vec<u8> {
+        use super::{build_request_on, setup, InviteSecrets, NoTrace, RequestBody, SetupTo};
+        use hp_wire::session::SetupMode;
+        let (iid, link) = account::create_invite(store_e, e, kind, account::InviteOptions::default(), T0, rng).unwrap();
+        let sealed = account::invite_bundle_sealed(store_e, iid).unwrap();
+        let b = account::open_link_bundle(&link, &sealed, T0).unwrap().bundle;
+        let sec = InviteSecrets::derive(&SecretBytes::from_array(*link.seed.expose_secret()));
+        let reusable = kind == hp_wire::InviteKind::Reusable;
+        let body = RequestBody { requester_id: j.account_id, name: b"J".to_vec(), reply_key: [6; 32], access_mac: None, tokens: if reusable { hp_identity::lanes::make_tokens(&[], &j.account_id, &link.account_id, rng) } else { Vec::new() } }.encode(link.kind).unwrap();
+        let body: [u8; hp_wire::consts::REQUEST_BODY_LEN] = body.try_into().unwrap();
+        let spk = hp_crypto::XwhPublicKey::from_bytes(&b.prekey_pub).unwrap();
+        let dik_b = hp_crypto::XWingPublicKey::from_bytes(&b.dik_pub).unwrap();
+        let to = SetupTo { mode: SetupMode::Invite, peer_account: link.account_id, peer_device: b.device_id, spk_id: b.prekey_id, spk: &spk, dik_b: &dik_b, psk: Some(&sec.psk), body: Some(&body), number: 1, known: 0 };
+        let (_, setup_bytes, _) = setup::initiate_full(&j.account_id, &j.device.device_id, &j.device.dik, &to, None, T0, rng, &mut NoTrace).unwrap();
+        let work = if reusable { hp_wire::consts::REQUEST_WORK_BASE } else { 0 };
+        build_request_on(link.kind, sec.invite_tag, work, setup_bytes, 1).unwrap().0
+    }
+
+    /// The contacts here that claim to be J (M1a §6.9), each under an id of its own.
+    fn claims_of(s: &Store, jid: &[u8; 32]) -> Vec<[u8; 32]> {
+        account::unproven(s).unwrap().iter().filter(|c| c.account == *jid).map(|c| c.contact).collect()
+    }
+
+    /// E holds `n` sessions with who claims to be J, each under its contact in memory and in its
+    /// row, and can send on it.
+    fn sessions_with(eng: &Engine, jid: &[u8; 32], n: usize, what: &str) {
+        let dev = &eng.live.as_ref().unwrap().dev;
+        let claims = claims_of(store(eng), jid);
+        assert_eq!(claims.len(), n, "{what}: a contact for each request");
+        for c in &claims {
+            let with_j: Vec<_> = dev.sessions.iter().filter(|s| s.peer_account == *c).collect();
+            assert_eq!(with_j.len(), 1, "{what}: E's session with J");
+            assert!(dev.active_session(c, &with_j[0].peer_device).is_some(), "{what}: E can send to J");
+        }
+        assert!(dev.sessions.iter().all(|s| s.peer_account != [0; 32]), "{what}: no session without its account");
+        let nobodys: i64 = store(eng).conn().query_row("SELECT count(*) FROM session WHERE peer_account_id = zeroblob(32)", [], |r| r.get(0)).unwrap();
+        assert_eq!(nobodys, 0, "{what}: no session row without its account");
+    }
+
+    /// J's request reaches E. `stop`: 0 none, 1 before the op, 2 after it, before the main
+    /// commit. Returns J's contact state at E and E's outbox rows after each of the next two
+    /// starts (the acknowledgement is the one row).
+    fn after_request(name: &str, seed: u64, stop: u8) -> (Option<bool>, i64, i64) {
+        let Own { dirs, vault_e, mut store_e, e, dev_e, store_n, dev_n, mut rng, .. } = linked(name, seed);
+        let jdir = std::env::temp_dir().join(format!("hp-node-{name}-j-{}", std::process::id()));
+        let j = joiner(&jdir, &mut rng);
+        let jid = j.account_id;
+        let req = request(&mut store_e, &e, &j, hp_wire::InviteKind::SingleUse, &mut rng);
+        drop((store_e, dev_e, store_n, dev_n));
+        let now = T0 + 60_000;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now, 1, (stop == 1).then_some(CrashAt::BeforeJoinOp(1)));
+        let before = outbox(store(&eng));
+        let live = eng.live.as_mut().unwrap();
+        live.identity.push(super::IdOp::Request(req, None));
+        live.dirty = true;
+        eng.commit_and_release();
+        assert_eq!(eng.crashed, stop == 1, "the request is written by the commit, its op after it");
+        if stop == 0 {
+            eng.commit_and_release();
+        }
+        let vault = kill(eng, rt);
+        let w = World { dirs, cdir: jdir, cid: jid, c1: [0; 16], c2: [0; 16], evs: Vec::new(), payloads: Vec::new() };
+        let (a, b, vault) = two_starts(&w, vault, now, |s| outbox(s) - before);
+        let (eng, rt) = start(&w.dirs[0], vault, now + 3000, 4, None);
+        let st = claims_of(store(&eng), &jid).first().and_then(|c| account::contact_state(store(&eng), c).unwrap());
+        assert_eq!(waiting(store(&eng)), 0);
+        // the session the request opened is J's, in memory and in its row: E can send to J on it,
+        // and what J sends on it is J's
+        sessions_with(&eng, &jid, 1, &format!("stop {stop}"));
+        drop(kill(eng, rt));
+        w.cleanup();
+        (st, a, b)
+    }
+
+    #[test]
+    fn a_contact_request_and_its_acknowledgement_survive_a_stop() {
+        let (cs, c1, c2) = after_request("idp-req0", 360, 0);
+        assert_eq!(cs, Some(true), "control: J is a provisional contact");
+        assert!(c1 > 0, "control: the acknowledgement is in the outbox");
+        assert_eq!(c2, c1);
+        for stop in [1, 2] {
+            let (ss, s1, s2) = after_request(&format!("idp-req{stop}"), 360 + u64::from(stop), stop);
+            assert_eq!((ss, s1), (Some(true), c1), "stop {stop}: the request or its acknowledgement was lost (or sent twice)");
+            assert_eq!(s2, s1, "stop {stop}: sent again at the next start");
+        }
+    }
+
+    /// J asks a second time, with another invite, while E holds a session with it from the first
+    /// (J's app lost its state, say), and E's app stops right after accepting it: the next start
+    /// gives the new session its account, not the older one.
+    #[test]
+    fn a_second_request_of_the_same_requester_gets_its_own_session_after_a_stop() {
+        for order in [0usize, 1] {
+            let Own { dirs, vault_e, mut store_e, e, dev_e, store_n, dev_n, mut rng, .. } = linked(&format!("idp-again{order}"), 370);
+            let jdir = std::env::temp_dir().join(format!("hp-node-idp-again{order}-j-{}", std::process::id()));
+            let j = joiner(&jdir, &mut rng);
+            let mut reqs: Vec<_> = (0..2).map(|_| request(&mut store_e, &e, &j, hp_wire::InviteKind::SingleUse, &mut rng)).collect();
+            drop((store_e, dev_e, store_n, dev_n));
+            let now = T0 + 60_000;
+            let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now, 1, None);
+            let (first, second) = (reqs.remove(order), reqs.remove(0));
+            for (req, commits) in [(first, 2), (second, 1)] {
+                let live = eng.live.as_mut().unwrap();
+                live.identity.push(IdOp::Request(req, None));
+                live.dirty = true;
+                for _ in 0..commits {
+                    eng.commit_and_release();
+                }
+            }
+            let vault = kill(eng, rt);
+            let (mut eng, rt) = start(&dirs[0], vault, now + 1000, 2, None);
+            eng.commit_and_release();
+            sessions_with(&eng, &j.account_id, 2, &format!("order {order}"));
+            assert_eq!(waiting(store(&eng)), 0);
+            drop(kill(eng, rt));
+            for d in dirs.iter().chain([&jdir]) {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+
+    /// J's request on a reusable link waits at E, and the user accepts it. With `stop`, E is
+    /// killed right after the command, before the main commit. As `after_request`.
+    fn after_answer(name: &str, seed: u64, stop: bool) -> (Option<bool>, i64, i64) {
+        let Own { dirs, vault_e, mut store_e, e, dev_e, store_n, dev_n, mut rng, .. } = linked(name, seed);
+        let jdir = std::env::temp_dir().join(format!("hp-node-{name}-j-{}", std::process::id()));
+        let j = joiner(&jdir, &mut rng);
+        let jid = j.account_id;
+        let req = request(&mut store_e, &e, &j, hp_wire::InviteKind::Reusable, &mut rng);
+        drop((store_e, dev_e, store_n, dev_n));
+        let now = T0 + 60_000;
+        let (mut eng, rt) = start(&dirs[0], Box::new(vault_e), now, 1, None);
+        let before = outbox(store(&eng));
+        let live = eng.live.as_mut().unwrap();
+        live.identity.push(IdOp::Request(req, None));
+        live.dirty = true;
+        eng.commit_and_release();
+        let rid: Vec<u8> = store(&eng).conn().query_row("SELECT request_id FROM request", [], |r| r.get(0)).expect("the request waits for the user");
+        assert_eq!((waiting(store(&eng)), claims_of(store(&eng), &jid).len()), (0, 0));
+        let id = crate::api::RequestId(rid.try_into().unwrap());
+        eng.input(super::EngineInput::Command(1, crate::api::Command::AnswerRequest { id, accept: true }));
+        if !stop {
+            eng.commit_and_release();
+        }
+        let vault = kill(eng, rt);
+        let w = World { dirs, cdir: jdir, cid: jid, c1: [0; 16], c2: [0; 16], evs: Vec::new(), payloads: Vec::new() };
+        let (a, b, vault) = two_starts(&w, vault, now, |s| outbox(s) - before);
+        let (eng, rt) = start(&w.dirs[0], vault, now + 3000, 4, None);
+        let st = claims_of(store(&eng), &jid).first().and_then(|c| account::contact_state(store(&eng), c).unwrap());
+        assert_eq!(waiting(store(&eng)), 0);
+        sessions_with(&eng, &jid, 1, &format!("stop {stop}"));
+        let route = account::route(store(&eng), &claims_of(store(&eng), &jid)[0]).unwrap().expect("J is reached by its reply tag");
+        assert_eq!(route.tag, hp_crypto::reply_tag(&SecretBytes::from_array([6; 32])), "stop {stop}");
+        drop(kill(eng, rt));
+        w.cleanup();
+        (st, a, b)
+    }
+
+    /// Orch's ruling 7985128225: the user's own acceptance on a reusable link waits the same way.
+    #[test]
+    fn an_accepted_request_on_a_reusable_link_survives_a_stop() {
+        let control = after_answer("idp-ans0", 380, false);
+        assert_eq!(control.0, Some(true), "control: J is a provisional contact");
+        assert_eq!((control.1, control.2), (1, 1), "control: the acknowledgement is in the outbox, once");
+        assert_eq!(after_answer("idp-ans1", 381, true), control, "the acknowledgement was lost, or sent twice");
     }
 }
 
@@ -12165,7 +13296,7 @@ mod duty_tests {
         /// A mailbox object from contact `from` through the engine's own path (`IdOp::Mailbox`).
         fn mailbox(&mut self, from: &[u8; 32], ct: u8, payload: Vec<u8>, now: u64) {
             let live = self.e.live.as_mut().unwrap();
-            live.identity_op(IdOp::Mailbox(*from, ct, now, zeroize::Zeroizing::new(payload)), now, &mut *self.e.plat.rng, &self.ev);
+            live.identity_op(IdOp::Mailbox(*from, ct, now, zeroize::Zeroizing::new(payload)), None, now, &mut *self.e.plat.rng, &self.ev);
         }
         /// The driver's decision for one mailbox object, as data.
         fn on_control(&mut self, from: &[u8; 32], ct: u8, payload: &[u8], now: u64) -> crate::duty::Out {
@@ -12243,7 +13374,7 @@ mod duty_tests {
             set.aks_version += 1;
             set.mbox_keys = vec![SecretKey32::from_bytes([9; 32])];
             let live = m.e.live.as_mut().unwrap();
-            live.identity_op(IdOp::Control(b, ctype::ADDRESS_KEY_SET, set.encode().unwrap(), None), T0 + DAY, &mut *m.e.plat.rng, &m.ev);
+            live.identity_op(IdOp::Control(b, ctype::ADDRESS_KEY_SET, set.encode().unwrap(), None), None, T0 + DAY, &mut *m.e.plat.rng, &m.ev);
             let tick = |m: &mut Eng, now: u64| {
                 let live = m.e.live.as_mut().unwrap();
                 let out = live.duty.tick(&mut live.store, &live.account, live.repair.hash_key(), || None, now, &mut *m.e.plat.rng);
@@ -12265,7 +13396,7 @@ mod duty_tests {
             set.aks_version += 1;
             set.mbox_keys = vec![SecretKey32::from_bytes([5; 32])];
             let live = m.e.live.as_mut().unwrap();
-            live.identity_op(IdOp::Control(b, ctype::ADDRESS_KEY_SET, set.encode().unwrap(), None), T0 + 10 * DAY, &mut *m.e.plat.rng, &m.ev);
+            live.identity_op(IdOp::Control(b, ctype::ADDRESS_KEY_SET, set.encode().unwrap(), None), None, T0 + 10 * DAY, &mut *m.e.plat.rng, &m.ev);
             assert_eq!(tick(&mut m, T0 + 20 * DAY), (vec![], true));
         }
     }
@@ -12356,7 +13487,7 @@ mod duty_tests {
     /// A content object of `peer`'s device `from` through the engine's own path (`IdOp::Control`).
     fn control(m: &mut Eng, peer: &[u8; 32], ct: u8, bytes: Vec<u8>, from: [u8; 16], now: u64) {
         let live = m.e.live.as_mut().unwrap();
-        live.identity_op(IdOp::Control(*peer, ct, zeroize::Zeroizing::new(bytes), Some(from)), now, &mut *m.e.plat.rng, &m.ev);
+        live.identity_op(IdOp::Control(*peer, ct, zeroize::Zeroizing::new(bytes), Some(from)), None, now, &mut *m.e.plat.rng, &m.ev);
     }
 
     /// Whether `m` hands a bundle for the owner's device `dev` (under tag key `k` and the mailbox
@@ -18010,7 +19141,7 @@ mod contact_setup_tests {
             let ev = eng.ev.clone();
             let mut rng = TestRng::seeded(335);
             let mut op = |eng: &mut super::Engine, ct: u8, bytes: &[u8]| {
-                eng.live.as_mut().unwrap().identity_op(IdOp::Control(ca, ct, zeroize::Zeroizing::new(bytes.to_vec()), Some(cd)), now, &mut rng, &ev);
+                eng.live.as_mut().unwrap().identity_op(IdOp::Control(ca, ct, zeroize::Zeroizing::new(bytes.to_vec()), Some(cd)), None, now, &mut rng, &ev);
                 eng.commit_and_release();
                 outbox(&eng.live.as_ref().unwrap().store)
             };
@@ -18157,7 +19288,7 @@ mod contact_setup_tests {
                 let live = eng.live.as_mut().unwrap();
                 live.setup_check.clear();
                 for (ct, bytes) in [(ctype::PREKEY, &rec2), (ctype::MANIFEST, &m2)] {
-                    live.identity_op(IdOp::Control(ca, ct, zeroize::Zeroizing::new(bytes.clone()), Some(cd)), now, &mut rng, &ev);
+                    live.identity_op(IdOp::Control(ca, ct, zeroize::Zeroizing::new(bytes.clone()), Some(cd)), None, now, &mut rng, &ev);
                 }
                 eng.commit_and_release();
             }

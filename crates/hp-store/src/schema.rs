@@ -299,6 +299,37 @@ mod tests {
         let owed: i64 = c.query_row("SELECT count(*) FROM rotation_unsent WHERE aks_op IS NULL AND mailbox_ops IS NULL AND mailbox_asks IS NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(owed, 1);
         ok("UPDATE rotation_unsent SET aks_op = 3, mailbox_ops = 3, mailbox_asks = 3 WHERE id = 1").unwrap();
+        // a received identity object that waits between the main commit and its op: one of the
+        // three types, a 32 B peer, a 16 B sender or none
+        ok("INSERT INTO identity_pending (id, peer, ctype, from_device, payload_sealed) VALUES (1, zeroblob(32), 16, NULL, x'01')").unwrap();
+        ok("INSERT INTO identity_pending (id, peer, ctype, from_device, payload_sealed) VALUES (2, zeroblob(32), 18, zeroblob(16), x'01')").unwrap();
+        for bad in [
+            "INSERT INTO identity_pending (id, peer, ctype, payload_sealed) VALUES (3, zeroblob(32), 21, x'01')",
+            "INSERT INTO identity_pending (id, peer, ctype, payload_sealed) VALUES (3, zeroblob(31), 17, x'01')",
+            "INSERT INTO identity_pending (id, peer, ctype, from_device, payload_sealed) VALUES (3, zeroblob(32), 17, zeroblob(15), x'01')",
+            "INSERT INTO identity_pending (id, peer, ctype) VALUES (3, zeroblob(32), 17)",
+            "INSERT INTO identity_pending (id, peer, ctype, payload_sealed) VALUES (0, zeroblob(32), 17, x'01')",
+            "INSERT INTO identity_pending (id, peer, ctype, payload_sealed) VALUES (1, zeroblob(32), 17, x'01')",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
+        // a contact request and a peer's acknowledgement (op 1, 2) carry no type and no sender; an
+        // applied row names the sends that wait for the main commit
+        ok("INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (3, 1, zeroblob(32), 0, x'01')").unwrap();
+        ok("INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed, sends) VALUES (4, 2, zeroblob(32), 0, x'', 3)").unwrap();
+        ok("UPDATE identity_pending SET sends = 4 WHERE id = 3").unwrap();
+        // a request on a reusable link that the user accepted
+        ok("INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed, sends) VALUES (6, 3, zeroblob(32), 0, x'01', 4)").unwrap();
+        for bad in [
+            "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (5, 4, zeroblob(32), 0, x'01')",
+            "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (5, 3, zeroblob(32), 16, x'01')",
+            "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (5, 1, zeroblob(32), 16, x'01')",
+            "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed) VALUES (5, 0, zeroblob(32), 0, x'01')",
+            "INSERT INTO identity_pending (id, op, peer, ctype, from_device, payload_sealed) VALUES (5, 2, zeroblob(32), 0, zeroblob(16), x'01')",
+            "INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed, sends) VALUES (5, 1, zeroblob(32), 0, x'01', 8)",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
         // §2.5 step 6: a held setup, sealed, keyed by its setup id
         ok("INSERT INTO held_setup (setup_id, setup_sealed, arrived_ms) VALUES (zeroblob(16), x'01', 5)").unwrap();
         assert!(ok("INSERT INTO held_setup (setup_id, setup_sealed, arrived_ms) VALUES (zeroblob(16), x'02', 6)").is_err());
@@ -309,7 +340,7 @@ mod tests {
         assert!(ok("INSERT INTO prekey_waiting (account_id, device_id, created_s, record_sealed, received_ms) VALUES (zeroblob(32), zeroblob(16), 2, x'02', 6)").is_err());
         assert!(ok("INSERT INTO prekey_waiting (account_id, device_id, created_s, record_sealed, received_ms) VALUES (zeroblob(32), zeroblob(15), 1, x'01', 5)").is_err());
         assert!(ok("INSERT INTO prekey_waiting (account_id, device_id, created_s, received_ms) VALUES (zeroblob(32), x'01010101010101010101010101010101', 1, 5)").is_err());
-        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "link_setup_pending", "backup_state", "rotation_unsent", "held_setup", "prekey_waiting"] {
+        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "link_setup_pending", "backup_state", "rotation_unsent", "held_setup", "prekey_waiting", "identity_pending"] {
             let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
@@ -403,7 +434,7 @@ mod tests {
         ok("INSERT INTO session_day (id, last_ms) VALUES (1, 1)").unwrap();
         assert!(ok("INSERT INTO session_day (id, last_ms) VALUES (2, 1)").is_err());
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "own_aks_lag", "own_rebuild", "own_again", "own_pair_key", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "identity_due", "pending_receipt", "link_contact_device", "held_setup", "prekey_waiting", "session_day", "session_number", "identity_sent", "history_out", "history_out_conv", "history_in"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "own_aks_lag", "own_rebuild", "own_again", "own_pair_key", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "identity_due", "pending_receipt", "link_contact_device", "held_setup", "prekey_waiting", "session_day", "session_number", "identity_sent", "history_out", "history_out_conv", "history_in", "identity_pending"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
