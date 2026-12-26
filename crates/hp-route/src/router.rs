@@ -776,6 +776,10 @@ impl Router {
     pub fn keeps_for_recipient(&self, id: &[u8; 16]) -> bool {
         self.stores.aside.contains_key(id)
     }
+    /// Whether `ack` is the one that a bundle waiting for the session's answer is bound to.
+    pub fn has_use_for(&self, bundle_id: &[u8; 16], ack: &[u8; 16]) -> bool {
+        self.pending_session.get(bundle_id).is_some_and(|h| h.commit() == commit_of(ack))
+    }
     pub fn knows_ack(&self, commit: &[u8; 8]) -> bool {
         self.acks.contains(commit) || self.gossip.contains(commit)
     }
