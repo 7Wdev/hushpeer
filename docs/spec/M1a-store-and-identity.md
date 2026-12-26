@@ -280,6 +280,7 @@ CREATE TABLE contact (
   provisional_until_ms INTEGER,            -- deleted at this time if still provisional
   claimed_device_id BLOB,                  -- device authenticated by the setup (provisional contacts)
   claimed_dik_hash BLOB,                   -- BLAKE3(dik_pub)[0..16] authenticated by the setup
+  claimed_account_id BLOB,                 -- §6.9 (main migration 8, in place): the account an unproven contact claims to be; its account_id is then an id of its own
   origin_invite   INTEGER,                 -- invites.invite_id, NULL if not via an own invite
   added_ms        INTEGER NOT NULL
 );
@@ -436,7 +437,7 @@ CREATE TABLE seen_envelope (                -- duplicate rejection (M1b): envelo
 );
 CREATE TABLE outbox (                       -- envelopes written before release (§2.8; M1b §12)
   out_id     INTEGER PRIMARY KEY,
-  envelope   BLOB NOT NULL CHECK (length(envelope) = 408),
+  envelope   BLOB NOT NULL CHECK (length(envelope) = 400),   -- 408 before the cover (M1b §6.7), which isn't stored
   to_account BLOB,
   to_device  BLOB,
   created_ms INTEGER NOT NULL
@@ -482,7 +483,7 @@ CREATE TABLE totals (id INTEGER PRIMARY KEY CHECK (id = 1), used INTEGER NOT NUL
 
 - `put(bucket, item, policy)` charges `len(bytes) + 64` (fixed per-row overhead) to the bucket and to `totals`, in one transaction.
 - When the bucket's quota or the total cap would be exceeded, the policy decides. `Reject` refuses the item. `EvictLowest` deletes the bucket's items in `(rank, arrival_ms)` order until the new item fits, but only items whose `rank` is lower than the new item's; otherwise it rejects.
-- The total cap defaults to `RELAY_STORE_DEFAULT` (200 MiB) and is a constructor parameter.
+- The total cap defaults to `RELAY_STORE_DEFAULT` (200 MiB) and is a constructor parameter. The node sets a larger one with `set_cap` for the mailbox buckets (M5a §5.4); a cap set below what is stored deletes nothing.
 - Expired items are deleted by `expire(now_ms)`.
 - **Invariant**, checked after every transaction in debug builds and by a property test: `used = Σ charged sizes` per bucket, `totals.used = Σ used`, `used ≤ quota`, `totals.used ≤ cap`.
 - Acceptance "relay-store quota is enforced": 100 000 random puts over 50 buckets never break the invariant. In addition, the file size after `VACUUM` is at most `cap + 1 MiB`.
@@ -588,7 +589,15 @@ After a restore, a new manifest that omits all old devices makes contacts drop t
   - *From whom:* as before, `hp-node` takes a `PREKEY` only from a session with a device of that account (for the own account, a device of the current own manifest, or an own device's copy).
   - *How:* kept as received, sealed under the device key, unchecked, in `prekey_waiting` (M5a §7.7); nothing reads it before its check. Per (account, device) only the newest by `created_at` waits (an older or equal one is `Ignore`); at most `MANIFEST_MAX_DEVICES` devices of one account wait, and a further device's record is refused (`UnknownDevice`) and pushes nothing out.
   - *How long:* `SPK_ROTATION` from its arrival (the upkeep's `spk_tick` deletes it; so does any later step that reads the table); it also goes with its contact (removal, by sync too), on a block, and when its device is revoked.
-  - *When a manifest is stored* (§5.3 `Store`), in the same transaction: each waiting record of that account whose device the manifest lists is checked with steps 3 to 6 against it; one that passes and is newer is stored, and every checked one is deleted. One whose device the manifest revokes is deleted; one whose device it neither lists nor revokes keeps waiting. `accept_manifest` reports the devices whose records were stored as `IdentityEvent::PrekeysAcceptedLate { account_id, devices }`, so `hp-node` can set up sessions with them as with a record accepted at once (the session-setup rule itself is built on its own branch).
+  - *When a manifest is stored* (§5.3 `Store`), in the same transaction: each waiting record of that account whose device the manifest lists is checked with steps 3 to 6 against it; one that passes and is newer is stored, and every checked one is deleted. One whose device the manifest revokes is deleted; one whose device it neither lists nor revokes keeps waiting. `accept_manifest` reports the devices whose records were stored as `IdentityEvent::PrekeysAcceptedLate { account_id, devices }`, and `confirm_claim` (§6.9) passes that on for the manifest that proves a request; `hp-node` then sets up sessions by the session rule (M5a §2.5 step 6). When an own manifest also closes links (M5a §3.2 step 4), the one event `LinksClosed` names both (`late_prekeys`). A contact's record stored this way goes to the own other devices like one accepted at once (M5a §4.1).
+- **Until the contact has it** (in place, M5a; orch, 7980649143, 7989174512). A prekey record is 6 860 B: 19 chunks and a pointer, which go once and expire after 72 h. One lost bundle loses the record, and no routing ack says so, since chunks have none. A manifest is the same, and so is an address key set too long for one bundle. A contact that misses two records in a row, or is away for more than 14 days, has no prekey here that still works. So all three objects go again until they arrive:
+  - *The receipt:* a device that has read a `MANIFEST`, `PREKEY` or `ADDRESS_KEY_SET` object of a contact, from that contact's own device, sends the object's id back in `DELIVERED` (`0x06`), with the receipts it sends anyway (M3 §6.4). It says that the object arrived, not that it was taken. An object that comes again in the session, in a new envelope, is answered again: the first receipt was lost *(orch, issue #1, 8015869119)*. *Under a claim that nothing has proven yet* (§6.9) no receipt goes out: it waits for the proof, and goes with a refusal. So the manifest of an impostor is met with the same silence whoever it claims to be. For an object in a single bundle its routing ack is enough.
+  - *What waits:* per contact device and type the newest object sent to it, from the commit that writes its outbox rows until the receipt of that same device (`identity_sent`, M5a §7.7). A newer object takes the older one's place. It goes with the contact, on a block, and when the device is revoked.
+  - *When it goes again:* the upkeep (once a minute) sends it again to that device only, unchanged, so with the same id (as M5a §4.5 rule B does), once no outbox row of it is left, so at most once in `BUNDLE_MAX_LIFETIME`. The first time it does so by itself. After that, only if the device has shown since the last sending that it is there: a message of it opened, or a link with it was bound. So an account that is gone for good gets each object twice.
+  - *After everything else* (orch, 7989174512)*:* these further sendings are up to about 90 bundles, and they become due just when a device comes back. So they are built one bundle at a time, each only while no other outbox row waits to be built and no other postage is minted or due (M4 §15.15, §15.16). A message written meanwhile waits for one bundle at most. The first sending goes as any other object.
+  - *What others can see:* no more than of the weekly record or a new manifest today, which go to the same tags in the same envelopes. Over a bound link they go on that link alone. A sending that follows a sign of the device goes at the upkeep's next minute, not with the answer to it.
+  - *Not covered:* an own other device (it gets records by sync, M5a §4.4).
+- **A record that ran out** (orch, 7972740741): `SPK_ROTATION` + `SPK_GRACE` (14 days) after its `created_at`, a device that was on since has deleted the secret. Only the session rule (M5a §2.5 step 6) looks at this: it sends no setup under such a record. The cost: a device that was off for longer still has the secret and could have opened one; it gets its setup when its newer record comes. Nothing else checks a stored record's age.
 - Acceptance (identity, brief item 4) over simulated time:
   - rotation at 7 d;
   - setup with the previous SPK accepted until 14 d and rejected after;
@@ -610,7 +619,7 @@ After a restore, a new manifest that omits all old devices makes contacts drop t
 |---|---|
 | `invite_psk` | `derive_key::<32>(INVITE_PSK, seed)` |
 | `invite_tag` | `derive_key::<32>(INVITE_TAG, seed)[0..8]` |
-| `reply_tag` | `derive_key::<32>(INVITE_REPLY, seed)[0..8]`; single-use only (reusable requesters choose their own, §6.6) |
+| `reply_tag` | not from the seed since 2026-12-24: from the requester's `reply_key`, §6.6 |
 | `invite_knock` | `derive_key::<20>(INVITE_KNOCK, seed)`; single-use only (M4 uses it) |
 | `invite_dht_key` | Ed25519 key from seed `derive_key::<32>(INVITE_DHT, seed)` (M4) |
 | `invite_onion_key` | Ed25519 key from seed `derive_key::<32>(INVITE_ONION, seed)`; single-use only (M4) |
@@ -720,7 +729,7 @@ Working on the claim is safe here (C1):
 
 ### 6.6 Request body (inside the session, M1b's first AEAD payload)
 
-`hp-wire` type `RequestBody`, key-carrying object, fixed size **912 B** (C1):
+`hp-wire` type `RequestBody`, key-carrying object, fixed size **936 B** (C1; 912 B before 2026-12-24, with a `reply_tag` of 8 B in the place of `reply_key`):
 
 | Offset | Len | Field | Rules |
 |---|---|---|---|
@@ -729,12 +738,14 @@ Working on the claim is safe here (C1):
 | 2 | 32 | `requester_id` | the claimed account (§6.9) |
 | 34 | 1 | `name_len` | `0..=64` |
 | 35 | 64 | `name` | UTF-8 then zero padding |
-| 99 | 8 | `reply_tag` | single-use: all zero (the derived `reply_tag` is used); reusable: random, not all-zero |
-| 107 | 1 | `flags` | bit 0 `has_access_mac`; others zero |
-| 108 | 32 | `access_mac` | zero unless `has_access_mac` |
-| 140 | 1 | `token_count` | single-use: `0`; reusable: exactly `48` (`INTRO_TOKENS`) |
-| 141 | 768 | tokens | `token_count` × 16 B, rest zero |
-| 909 | 3 | padding | zero |
+| 99 | 32 | `reply_key` | random, not all-zero, for single-use links too |
+| 131 | 1 | `flags` | bit 0 `has_access_mac`; others zero |
+| 132 | 32 | `access_mac` | zero unless `has_access_mac` |
+| 164 | 1 | `token_count` | single-use: `0`; reusable: exactly `48` (`INTRO_TOKENS`) |
+| 165 | 768 | tokens | `token_count` × 16 B, rest zero |
+| 933 | 3 | padding | zero |
+
+- **`reply_key`** *(2026-12-24, for the cover, M1b §6.7)*: the requester's own choice, for either kind of link *(single-use too: the reference, 8021316714 point 5)*. Both ends derive from it `reply_tag = derive_key::<32>(INVITE_REPLY, reply_key)[0..8]` and the cover's key for that tag. So nobody else who has seen the link can recognise the inviter's answer or take the cover off it. The inviter keeps `reply_key` sealed beside the interim route (`contact_route`, 7 days), the requester beside its join, and both delete it with that row.
 
 - The requesting device's `device_id` and `dik_pub` are not repeated here; the setup message carries them, encrypted and authenticated (Q4, M1b).
 - The requester's mailbox tags are not carried; how the requester's mailboxes listen for `reply_tag` is M4.
@@ -776,38 +787,52 @@ Working on the claim is safe here (C1):
 
 ### 6.9 Provisional contacts (C1)
 
-A contact created from a request is provisional:
+*(In place, M5a; the gap and its fix: project issue, 8005662790; orch's rulings 8005696475 and 8005889815. Until then a request in the name of a contact that was final already left its session under that contact, with nobody to check it: what the requester wrote showed as the contact's, its address key set took the contact's place, and with the contact's `device_id` what the user wrote to the contact was sealed for it.)*
 
-- `contact.provisional = 1`;
-- `provisional_until_ms = now_ms + INVITE_LIFETIME`;
-- `claimed_device_id` and `claimed_dik_hash` hold what the setup authenticated.
+**The claim.** What a request claims (an account), and what its setup authenticated (a device id and a DIK), are kept apart from every other contact until the requester's manifest proves them. An accepted request makes a contact and a session under an **account id of its own**: 32 random bytes `P`, known on this device only. `P` is in nothing that goes out, in no op, backup or copy to a linked device, and the session binds the claimed account from the start (M1b, associated data and the ids inside messages). So a claim can neither read, write nor change anything of the account it names, whether that is a contact here or not.
 
-**The requester's side.** The requester sends its manifest (and its prekey records) in the session:
+- `contact.account_id = P`, `contact.provisional = 1`, `provisional_until_ms = now_ms + INVITE_LIFETIME`;
+- `claimed_account_id`, `claimed_device_id` and `claimed_dik_hash` hold the claim;
+- **at most `UNPROVEN_PER_ACCOUNT_MAX` (4) open claims to one account;** one more ends the oldest. Each took an invite of its own, and on a reusable link the user's yes too, so nobody can push the real person's claim out cheaply.
 
-- right after the request (single-use);
-- or right after the acknowledgement arrives (reusable).
+**Nothing outside depends on what is known here.** Whether the claimed account is a contact, and whether the claim contradicts its manifest, changes nothing that a requester or an onlooker can see before its manifest comes: the same acknowledgement, the same link binding, the same tags listened on, the invite used, its messages taken and acknowledged, over a restart too and whatever manifest of the account comes from elsewhere. Otherwise whoever holds an invite could find out who is a contact here. The **user** may be told at once: the request (reusable) and its acceptance (single-use) say whether the account is new here, is a contact but not proven, or is a contact and contradicted by its manifest (the device id is listed with another DIK, or revoked).
 
-The inviter keeps the manifest of a provisional contact in the session state's pending area, not in `manifest`, until the check below passes.
+**The requester's side.** The requester sends its manifest (and its prekey record and address key set) in the session:
 
-**The inviter's check** (`confirm_provisional(manifest_bytes, now_ms)`):
+- when the acknowledgement arrives;
+- or, if it writes a first message before that (M4 §15.21), the manifest goes ahead of that message, right after the request. The inviter shows nothing before the manifest, and may accept and read while the requester is away. When the acknowledgement arrives, it isn't sent a second time while its bundles last, unless a link bound to the inviter is there by then, over which it is quicker.
 
-1. `verify_manifest(bytes, expected = claimed requester_id)` (§5.2).
-2. The manifest lists `claimed_device_id`, and `BLAKE3(that entry's dik_pub)[0..16] == claimed_dik_hash`.
-3. Pass: accept the manifest (§5.3) and set `provisional = 0`. Queue the inviter's address key set, manifest and prekey records, and release the requester's held first messages to the conversation.
-4. Fail (`WrongAccountId`, `BadSignature`, device or DIK not listed): in one transaction, delete the contact, the session, its skipped keys and any held messages. Emit `IdentityEvent::RequestIdentityMismatch { invite_id }`. Nothing is shown.
+**Until the claim is proven**, of what comes in the session
 
-**Until the contact is final**:
+- only a manifest is taken, and a link binding, for `P` (bundles without postage wait for it, M4 §15.16). Its value is made with the sender's ids (M4 §15.15), so it is checked with the claimed account and the session's device;
+- every other content object is **held**, sealed, in the order it came: at most `UNPROVEN_HELD_MAX` (64) objects and `UNPROVEN_HELD_BYTES` (256 KiB) for a session, `UNPROVEN_HELD_TOTAL` (256) and `UNPROVEN_HELD_TOTAL_BYTES` (1 MiB) in all. That goes for the prekey record and the address key set too: a set is not signed, so an impostor's would lead what is written to the contact to the impostor's tags. What finds no room is not acknowledged and is tried again after the proof;
+- acks and ephemeral content are dropped.
 
-- no message from the peer is stored in a conversation or shown;
-- no address key set is sent to it;
-- tokens and lanes are not recomputed.
+Nothing is stored in a conversation or shown, no address key set is sent to it, and tokens and lanes are not recomputed. The app cannot write to `P`: it never learns that id.
 
-**Expiry**: `provisional_tick(now_ms)` deletes provisional contacts whose `provisional_until_ms` has passed, as in the fail case.
+**The check** (`confirm_claim`, `settle_claims`). A manifest that is valid for the claimed account (§5.2) decides, whatever brought it: the session itself, or, for a contact, any other way a manifest is accepted (§5.3). For each claim to that account:
+
+1. The manifest lists `claimed_device_id` with `BLAKE3(dik_pub)[0..16] == claimed_dik_hash`: **proven**. In one transaction `P` becomes the account: its contact row (or, if that account is a contact already, the row that is there, which keeps its name, verification, key sets and timers, with one device more), the session, what is in the outbox, pending pointers, link endpoints and the reply route; and this account's manifest, prekey records and address key set are marked as due to that device (M5a §4.5). They go under the reply tag that the request named until that device's own address key set is here, since a restored account may not have the former one. What was held is given out in its order, by the rules for any content of that contact: an address key set by its version, a prekey record by its signature.
+   The manifest itself does what any newer manifest of a contact does (§5.3, M5a §4.5), if the account is a contact here: the devices it revokes go, with their sessions, and what they never acknowledged goes to the contact's other devices.
+2. Anything else: the claim **stays as it is**, also when the manifest contradicts it. If it ended there, whoever made it would see its messages no longer acknowledged, and so that the account is a contact here.
+
+A claim is **refused** by the manifest that its own session brings: one that fails §5.2, isn't the claimed account's, or doesn't list the session's device with its DIK. The contact `P` goes with its session, skipped keys, held content and conversation. `RequestIdentityMismatch` is raised, and the app is told that the claim was false. The contact, if there is one, is as it was, and so is every other claim.
+
+A stop between the manifest's transaction and the claims' leaves a claim unproven, never more: the next start settles it. A stop between the proof and what it gives out leaves the held rows, given out at the start.
+
+**A claim ends without a proof** when `provisional_until_ms` passes (`provisional_tick`), and when the claimed account is **blocked** (§8.5; also by an own device's op), which ends every claim to it. A removal of the real contact neither proves nor ends one.
+
+**A finished join goes with its contact** (orch's ruling, 2026-12-23). When a contact is removed (the two cases above, an own device's `ContactRemoved` (M5a §4.2), and a block, §8.5), the `joining` row of a finished join (state 4) by that account's invite is deleted in the same transaction. The row holds the inviter's bundle, from which the device it names would stay known here, so that a later setup from it would open a session; and the sealed link. Being a contact again takes a new invite. A join under way (states 1 to 3: a new invite of that account opened meanwhile) stays, and so does the session its request made (the one whose `setup_id` is the stored setup's), because the inviter answers in it; every other session with the account goes. That is the rule for a removal only: **a block ends a join under way too** (orch's ruling, 2026-12-23; §8.5).
 
 **Tests**:
 
 - A requester claiming another account's id with valid tokens (it shares a contact with the inviter) reaches *Known*. Its manifest then fails step 1 or 2; the contact and session are deleted and nothing is stored in a conversation.
 - A requester that never sends a manifest is deleted at `INVITE_LIFETIME`.
+- A request in a contact's name with the contact's device id: nothing it sends shows, no key set of it is taken, nothing written to the contact goes to it, and the contact stays as it was (`hp-identity/tests/claims.rs`, `hp-node` `engine/claims.rs`).
+- What goes out, and the tags listened on, are the same for a claim that is contradicted, one to a contact's unknown device, and one to an account that is no contact here.
+- A contact that restored its account on a new device, through both kinds of invite, with stops after every step: one contact, all it wrote in its conversation, this account's identity at the new device.
+- Two claims to one account: the manifest proves its own, and the other goes on to its own end. A fifth ends the oldest. A block ends all.
+- Content past the limits, in number and in bytes, is there after the proof, also over a restart.
 
 ---
 
@@ -940,13 +965,13 @@ In one transaction:
 
 1. Insert into `blocklist`.
 2. Delete every session, skipped key and prekey record of that account's devices.
-3. Delete its pending requests, and its contact row if any (its manifest is kept, to recognise its devices).
+3. Delete its pending requests, and its contact row if any (its manifest is kept, to recognise its devices), and the join by its invite, finished or under way (§6.9). With a join under way go what it had on its way out: its request's fragments and the rows to the inviter in `outbox`, the first messages waiting in `join_queue` (M4 §15.21) and the `contact_route` to the invite's tag. The driver drops the same from memory (the request being built or re-built, rows not in the outbox yet, the router's bundles). Joining later takes a new invite.
 4. Request a rotation (§8.2).
 
 After that:
 
 - **Incoming messages**: in the receive pipeline (M1b), after decryption and before anything is stored or shown, a message whose session peer or sender account is blocked is dropped. Sessions are deleted at block time, so this path matters only for envelopes that open with a session created later, for example a new invite.
-- **Unblocking** removes the row only.
+- **Unblocking** removes the row only. Nothing of the account is known here then, so its devices' setups are refused: talking again takes a new invite (HLD §5.6).
 
 **Acceptance (brief item 8)**:
 

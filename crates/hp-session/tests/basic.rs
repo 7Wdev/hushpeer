@@ -20,7 +20,7 @@ fn known(d: &Device) -> Known {
     Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
 }
 
-fn emits(ev: &[Event]) -> Vec<[u8; 408]> {
+fn emits(ev: &[Event]) -> Vec<[u8; 400]> {
     ev.iter().filter_map(|e| if let Event::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect()
 }
 
@@ -84,7 +84,7 @@ fn reordered_and_duplicated_delivery() {
     b.known = vec![known(&a)];
     let mut ra = Drbg::new(2, "A1");
     let mut rb = Drbg::new(2, "B1");
-    let mut queue: Vec<[u8; 408]> = emits(&a.setup(&known(&b), None, 0, &mut ra).unwrap());
+    let mut queue: Vec<[u8; 400]> = emits(&a.setup(&known(&b), None, 0, &mut ra).unwrap());
     let mut sent = 0;
     for i in 0..120u64 {
         queue.extend(emits(&a.send_content(&[0xB; 32], &text(i, &format!("m{i}")), i, &mut ra).unwrap()));
@@ -137,4 +137,33 @@ fn a_refused_object_is_never_stored() {
     }
     assert_eq!(a.graphs.get(&[0xB; 32]).map(|g| g.nodes.len()), before, "nothing entered the graph");
     assert!(a.take_rows().is_empty(), "no row to commit");
+}
+
+/// A message's stored object was replaced (edited, or a marker for a text that is gone): the graph
+/// takes it only if `sent_ms` and the parents are the same, so the order and the gaps cannot move.
+#[test]
+fn a_replaced_content_keeps_the_graph_as_it_is() {
+    use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
+    use hp_session::graph::Node;
+    use hp_wire::session::{ctype, ContentObject};
+    let mut d = hp_session::Device::new([1; 32], [2; 16], XWingSecretKey::from_seed(SecretBytes::from_array([4; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([5; 32])));
+    let peer = [3; 32];
+    let obj = |ct: u8, sent_ms: u64, parents: Vec<[u8; 8]>, payload: &[u8]| ContentObject { ctype: ct, sent_ms, parents, payload: payload.to_vec() }.encode().unwrap();
+    for (id, sent, parents, text) in [([1; 8], 10, vec![[9; 8]], "first"), ([2; 8], 20, vec![[1; 8]], "second")] {
+        d.restore_message(peer, id, Node { sent_ms: sent, parents: parents.clone(), sender_account: peer, sender_device: [0; 16], content: obj(ctype::TEXT, sent, parents, text.as_bytes()) });
+    }
+    let before = d.graphs[&peer].clone();
+    let marker = obj(ctype::DELETE, 10, vec![[9; 8]], &[1; 8]);
+    // another time, other parents, no content object, no such message, no such conversation
+    assert!(!d.replace_content(&peer, &[1; 8], obj(ctype::DELETE, 11, vec![[9; 8]], &[1; 8])));
+    assert!(!d.replace_content(&peer, &[1; 8], obj(ctype::DELETE, 10, vec![], &[1; 8])));
+    assert!(!d.replace_content(&peer, &[1; 8], vec![1]));
+    assert!(!d.replace_content(&peer, &[7; 8], marker.clone()));
+    assert!(!d.replace_content(&[8; 32], &[1; 8], marker.clone()));
+    assert!(d.graphs[&peer] == before && d.graphs.len() == 1);
+    assert!(d.replace_content(&peer, &[1; 8], marker.clone()));
+    let g = &d.graphs[&peer];
+    assert_eq!(g.nodes[&[1; 8]].content, marker);
+    assert_eq!((g.order(), g.gaps(), g.parents_for_new()), (before.order(), before.gaps(), before.parents_for_new()));
+    assert!(d.take_rows().is_empty(), "nothing to store: the store has it");
 }

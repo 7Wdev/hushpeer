@@ -94,6 +94,10 @@ positions(tag, period)     = let h = BLAKE3_keyed(salt_key(period), tag)
 - **Interest filter** `I`: 32 768 bits, 4 positions per tag. Contents: for the current epoch and the 3 before it, the device's own device tag, the mailbox tag of every owner it serves, the group tags of its groups and of its owners' groups, any invite, reply or recovery tags it is listening for.
 - Rebuilt at the start of every period (22 µs for 96 tags).
 - **On the wire**: the sorted list of set positions, Golomb-Rice coded: parameter `r = floor(log2(0.69 · 32768 / n))`, each gap as `gap >> r` one-bits, a zero bit, then `r` low bits. 96 tags → 381 positions → 390 B, one S frame. If the coded form would exceed 4 096 B the dense bitmap is sent instead.
+- **A filter that is nearly full counts as none (M5a; orch, 2026-12-23).** It matches nearly every bundle: its sender would be given them all by D, the cases L, G and R would stop for them, nobody would look for their recipients' anchors, and the node's own `R1` would fill up.
+  - *Receiver:* more than `INTEREST_BITS_MAX` = 8 192 bits (25 %; by chance 1.6 % of bundles match such a filter) is as if no filter was sent, and the link's earlier one goes too. The link stays. The filters of one link may set `INTEREST_BITS_PERIOD_MAX` = 16 384 bits together within one salt period; a later one is ignored. Otherwise a new filter every second would come to a full one.
+  - *Sender:* at most `LISTEN_TAGS_MAX` = 2 000 tags (about 7 200 bits): the own ones first, then the owners', then the anchor clients' (M4 §6.1).
+  - *What is left to a forger:* 2 048 tags of its choice in each filter, as before, and by chance at most 23 % of the bundles per link and hour.
 - **Folding**: a filter of 2^15 bits is reduced to 2^b bits by `position & (2^b − 1)`. All filters in the system use the same position function, so any filter can be folded to a smaller size and OR-ed with others of that size. No filter is ever expanded.
 - A node's clock may be off; a node accepts and answers for the current period ±1 and builds `I` for the period its neighbour announces.
 
@@ -106,6 +110,7 @@ Purpose: let a carrier ask "has this neighbour recently been near a device that 
 - **Rotation**: every 30 minutes `H[3]` is dropped, the others shift, `H[0]` starts empty.
 - **Recency** of tag `T` at a node = the smallest `b` such that `H[b]` contains `T`, or 4 if none. Lower is fresher. Usefulness window: 2 buckets by default (`b ≤ 1`); buckets 2–3 exist so that a contact starting just after a rotation still sees one hour.
 - **On the wire**: each bucket Golomb-Rice coded or dense, whichever is smaller, **unfolded at 2^15 on every link**; at most 16.4 KB in total (35 S frames). M2 measured why: folded sketches saturate at devices that meet many neighbours, and focus then follows false recency (at 2 000 devices, 7% of focus moves were backed by a real contact when folded, 76% unfolded; delivery 51% → 65% and transmissions 208 → 47 per message, for +78% bytes per contact). A1 is unaffected.
+- **A bucket that is more than 35 % full says nothing** (`HEARD_SATURATION`; M5a), in the own sketch and in a neighbour's: a sketch with every bit set would claim that its sender has just met everybody, and draw last copies by F. Four filters at the limit of §1 fill a bucket to 68 %. In M2's runs with unfolded sketches the guard changed nothing (`docs/reports/M2.md`, round 3).
 - Sent **only on request**: a node asks for a neighbour's sketch only if it holds at least one bundle in the focus phase (§4, case F). The reply is cached for the duration of the contact and at most 5 minutes.
 
 ## 3. Contact procedure [specified; byte budget from A2]
@@ -114,11 +119,11 @@ When a link comes up (after the handshake of HLD §7.1), both sides run the same
 
 | Step | Sent | Typical size |
 |---|---|---|
-| 1 | `Hello{period, caps: frame size, uplink, metered, battery class, store free}` | 16 B |
-| 2 | Ack offer: a Bloom filter of the `ack_commit`s this node holds acks for, newest first within the budget (10 bits each). The peer tests the commits of the bundles it carries and asks for the matches; this node sends those 16 B `ack_secret`s; the peer hashes each against the bundle before purging. Every contact is a first contact: link identities rotate, so there is no "since last seen". | ≤ 0.5 KB + 16 B per match |
+| 1 | `Hello{period, caps: frame size, uplink, metered, battery class, store free: yes or no}` | 16 B |
+| 2 | Ack offer: a Bloom filter of the `ack_commit`s this node holds acks for, newest first within the budget (10 bits each; M5a: it fills its frame, M2 §3.6). The peer tests the commits of the bundles it carries and asks for the matches; this node sends those 16 B `ack_secret`s; the peer hashes each against the bundle before purging. How much it may ask for, and of what: M2 §4.4. Every contact is a first contact: link identities rotate, so there is no "since last seen". | ≤ 0.5 KB + 16 B per match |
 | 3 | Interest filter `I` | 0.4 KB |
-| 4 | Bundles the peer's `I` matches (case D below), ordered by priority, then oldest first | — |
-| 5 | Summary vector: Bloom filter of the `bundle_id`s this node holds that are candidates for the peer (10 bits each, 7 hashes, salted with the link's session key) | 2.5 KB per 2 000 |
+| 4 | Bundles the peer's `I` matches (case D below), ordered by priority, then oldest first; those that were there before the link wait for the peer's first step 5 (§4.4) | — |
+| 5 | Summary vector: Bloom filter of the `bundle_id`s this node holds that are candidates for the peer (10 bits each, 7 hashes, salted with the link's session key; M5a: it fills its frame, M2 §3.6) | one frame (0.5 or 1 KB) at least, 2.5 KB per 2 000 |
 | 6 | Heard sketch, only if requested (§2) | 1–8 KB |
 | 7 | Remaining transfers in the order of §4.3 | — |
 
@@ -148,7 +153,7 @@ D  deliver   if any tag of x ∈ B.I and not mine(any tag of x)
                  (keeping the last copy: M2 measurement, 95.5% → 98.2% delivered at 0% online for +6.7 tx/msg;
                   a carrier cannot tell a mailbox from the recipient, so otherwise mailboxes absorb last copies)
 L  live      if some tag of x ∈ B.R1 (§5: one of B's neighbours listens for it) and B.R1 is not saturated
-                 send x to B with all copies; delete x          (B then delivers by case D)
+                 send x to B with all copies; keep x with 0 copies   (B then delivers by case D)
 G  gateway   if B.uplink and no tag of x matched D or L on any current neighbour
              and (B.unmetered or no unmetered uplink neighbour is currently connected)     (§8)
              and not x.flags.uplinked
@@ -157,12 +162,13 @@ R  spray     if x.copies > 1 and not mine(any tag of x)
                  give = x.copies / 2;  send x to B with copies = give;  x.copies -= give
 F  focus     if x.copies == 1 and not mine(any tag of x)
                  a = min over x.tags of recency(A.H, tag);  b = same for B.H
-                 if b ≤ 1 and b + FOCUS_MARGIN < a:  send x to B with copies = 1; delete x
+                 if b ≤ 1 and b + FOCUS_MARGIN < a:  send x to B with copies = 1; keep x with 0 copies
 H  hold      otherwise keep x
 ```
 
 Notes:
 
+- **A bundle handed over whole stays (M5a; orch, 2026-12-23).** After L and F the holder, the author or any relay, keeps the bundle with 0 copies: only D still sends it, until its ack or its expiry. When the link ends before the peer's summary confirmed the hand-over, one copy comes back after L, none after F. The author behaves as a relay from then on, and 72 h after its first hand-over to a stranger it shows the bundle no longer, as a relay whose copy has gone; it still gives it by D. Rules, numbers and residuals: M4 spec §14.1 and M5a spec §5.3.
 - **Mailboxes need no special code.** A mailbox's interest filter contains the tags it serves, so `mine()` is true and the bundle is held (cases D, R and F are all guarded by `not mine`). It leaves only by case D to the real owner (whose filter also matches) and by P.
 - **A mailbox recognises its owner** exactly, not by filter: it holds the owner's keys and checks the neighbour's device tag after the owner proves it inside a session. Bundles are handed over, then acknowledged, then purged.
 - **False positives are harmless**: the receiver of a case-D bundle that cannot decrypt it simply becomes its carrier with one copy.
@@ -194,16 +200,33 @@ These rules were found on real links in M3 (M3 spec §14). With them, A1 is 98.0
 - **Decide on arrival.** These are decided alone, at once, and appended to the matching queue of every link that has a plan. They do not wait for the periodic re-evaluation (CONTACT_REEVALUATE):
   - a new own bundle;
   - a stored foreign bundle, at the first tick after its mix delay ends.
-- **Fresh bundles skip a stale summary.** A bundle that cannot be in a peer's summary vector skips that summary's Bloom test. That is an own bundle created after the summary arrived, or a foreign bundle with `eligible_at > summary_at + MIX_DELAY_MAX`. A hit there can only be a false positive (about 1% per item), and it would hold the bundle until the next summary.
+- **Fresh bundles skip a stale summary.** A bundle that cannot be in a peer's summary vector skips that summary's Bloom test. That is a bundle with `eligible_at > summary_at + MIX_DELAY_MAX`, whoever wrote it. A hit there can only be a false positive, and it would hold the bundle until the next summary.
+- **A stranger's summary counts for own bundles too (M5a; stand-in and orch, issue #1).** Until then an own bundle that was not sent yet, or was created after the summary, skipped the Bloom test on every link. Nothing limits what a summary claims. So a neighbour whose filter had every bit set got every bundle this device wrote, and none that it carried: an origin test for anybody within reach of a link.
+  - **Rule:** what only an author knows about its bundle counts for D and D′ alone, where a relay's bundle has the like (never sent on any link; made or eligible after the summary). For L, G, R and F an own bundle is tested as a relayed one is.
+  - **A peer that claims everything** gets nothing for others, but for what became sendable more than `MIX_DELAY_MAX` after its last claim. That goes for own and relayed bundles alike, in the same share and at the same times (59.4 % and 60.2 % with a claim every 5 s, 12 000 of each; standard deviation 0.5).
+  - **Why a limit on the filter's fill does not do:** the peer picks its size, and in a small one an honest fill reaches 69 %. Up to 7 % of the author's bundles would still be claimed by chance and come anyway.
+  - **What the exception was for** was the false positives: one held an own bundle for up to 30 s. Filters fill their frame now (M2 §3.6), and they are 1 in 50 000 for up to 198 items. *What it costs:* toward a stranger that lists more than 791, an own bundle written before its summary waits up to 30 s in 1 case in 120. The recipient itself never does.
+  - **A1, seeds 1 to 3, with and without:** 99.7 % both, at 23.9 and 23.9 transfers a message (0 % online), 26.5 and 26.4 (10 %), 21.7 and 21.8 (30 %); the same bytes per contact.
 - **Case D skips a summary that came during the mix delay (M4 §15.15; provisional, for orch to confirm).** A bundle addressed to the peer skips the summary's Bloom test when it was still in its mix delay when that summary arrived (`eligible_at > summary_at`), the same test as for own bundles: this node could not have sent it before. At most one duplicate. Before this rule and the next, a false positive held one of a relayed first contact's 13 request fragments at its anchor for 36–123 s in 6 of 32 runs.
-- **Held back by a summary alone (M4 §15.15; provisional).** A bundle addressed to the peer whose only obstacle is the peer's summary is decided again when the next summary arrives, with the re-sent ones below. A false positive in the next summary is independent whenever the peer's item count changed (the filter's size follows it).
+- **Held back by a summary alone (M4 §15.15; provisional).** A bundle addressed to the peer whose only obstacle is the peer's summary is decided again when the next summary arrives, with the re-sent ones below. A false positive in the next summary is independent: the filter's size changes from one to the next.
+- **A new link waits for the peer's first summary (M5a; orch's ruling, issue #1).** Contact step 4 sends D and D′ before it knows what the peer has. After a link was replaced (a crossing dial, a rotation of the link identity) that was everything the node keeps for that peer, again: in `hp-netsim` about 67 bundles, all refused as duplicates, which took the peer's 64 tokens, and the pieces it lacked waited more than 10 s.
+  - **Rule:** a bundle that could be sent before the link came up (`eligible_at < link up`) waits until the peer's first summary has been read, at most `FIRST_SUMMARY_WAIT` (2 s, an implementation constant, not HLD §17). Then step 4 goes on as before.
+  - **What goes at once:** a bundle that became sendable since the link came up, a new own one or another's whose mix delay ended. It cannot have gone to this peer on an earlier link. Before, one that came between the peer's interest filter and its summary waited for the summary.
+  - **L, G, R and F** never go before the first summary. A copy that comes back when another link ends did, by L or R, until this rule.
+  - **Refused for want of tokens** before the first summary: offered again without waiting; the peer has said that it lacks it.
+  - **The price:** a message from before the link goes when the peer's summary is there, no longer when its interest filter is. That is at most one round trip more, and one way when both ends come up at once.
+  - **The limit counts per link**, and over links that end before a summary came it adds up per bundle, so links that keep ending early cannot hold a bundle for ever. No timer: every pull asks, and the node pulls at every tick (250 ms).
+  - **A peer learns nothing from the wait.** Only the bundle's age and the link's decide, alike for an own and a relayed bundle, and never whether it was sent before. A rule by "never sent" would save the round trip, but a peer that keeps its summary back could then read from the timing which bundles this node has already given to someone.
+  - **Never sent on any link, addressed to the peer (D, D′):** skips the summary's Bloom test, for another's bundle too (before, own ones only). It used to go ahead of the summary; now a false positive would hold it for 30 s. At most one duplicate, as before. Forgotten at a restart for another's bundle. **Residual:** a peer whose summary claims everything gets just the bundles for it that were never sent; before, it got just the own ones among them, which told it their author. By L, G, R and F it told the author too, until a stranger's summary counted for own bundles as well (above).
+  - **Why 2 s:** from link up to the first summary, A1 (Bluetooth rate, 45 752 link ends, no radio latency) took 51 ms at the median and 81 ms at most; two nodes over loopback, debug builds on a loaded machine, 21–75 ms (6 link ends). A round trip comes on top. 2 s leaves room for a slow relayed path, and is short beside the 8 s that 64 wrongly sent bundles cost at `TOKEN_RATE_M`.
+  - **A1, seed 1, 0 % online:** 99.2 % at **23.1** transfers a message, against 99.2 % at 25.6; median 96.2 min both times. Case D 4.76 a message, against 7.29. Without the exception for bundles never sent it is 21.9. At 30 % online: 99.2 % at 21.7, against 23.6.
 - **No re-send before a newer summary.** Each link keeps the ids sent on it since the peer's last summary, and does not send them again on that link. When a newer summary arrives, the set is cleared and those bundles are decided again at once.
 - **Refusal signal (M4):** a receiver that refuses bundles for want of tokens names them in `Refused` (route `0x0C`); the sender re-decides only those.
-- **Unsent own bundles skip every summary test (M4).** An own bundle never yet sent on any link cannot be in any peer's summary.
+- **Unsent own bundles skip the summary test (M4), for D and D′ only (M5a, above).** An own bundle never yet sent on any link cannot be in any peer's summary.
 - **Deferred delete (M4).** After an L or F hand-over, and for R's given copies, the sender parks the copies instead of deleting them.
   - If the peer's next summary lists the bundle, the parked copies are deleted.
   - If the next summary does not list it, they are restored and decided again.
-  - If the link ends first, the hand-over counts as done. Restoring on link end was measured at 99.7% delivered but about 1.9× tx (A1), which misses the tx gates.
+  - If the link ends first, the hand-over counts as done, except that a bundle whose last copies went by L has one copy again (M5a, §4.2 Notes). Restoring all copies on link end was measured at 99.7% delivered but about 1.9× tx (A1), which misses the tx gates.
   - Symbol bundles are deleted at once, because summaries do not list them.
 - **A paused node announces it (M4).** It sends Hello with `store_free_kib = 0`, and sends it again when it enters or leaves Paused. Toward a peer at 0, only D and D′ are used, never L, G, R or F. With these rules, A1 is 98.2% / 28.9 tx, 99.2% / 30.6 and 99.6% / 24.7.
 - **Not adopted:** re-offering after a 5 s expiry. It cut the LAN p95 latency from 26–29 s to 8–15 s, but it cost 3.3 points of delivery on radio, and it broke relaying through a node that had been paused. The intended fix (M4) is a refusal signal: the receiver names the ids it refused for want of tokens.
@@ -220,9 +243,11 @@ For live paths (HLD §8.5) a node needs to know which tags are reachable right n
 ## 6. Store management [specified; index cost from A2]
 
 - **Eviction key** (lowest evicted first): `(priority_rank, postage_bits, remaining_lifetime_bucket, arrival_sequence)` where `priority_rank` is 0 for symbol bundles of the highest media layers and rises to the maximum for message bundles, so media quality is shed before messages (HLD §11). Ordered map; 0.23 µs per evict-and-insert on the phone.
-- **Three stores with separate quotas**: own outgoing (never evicted, only expired), mailbox duty (per-owner quota, then total cap), strangers' relay store. A bundle is charged to exactly one.
+  - **Exception (M5a; orch, 2026-12-23): a bundle with 0 copies goes before every other, whatever its rank**, so a message bundle handed over whole goes before a symbol bundle. Reason: its copies are at another device, and its holder keeps it only in case that hand-over was lost; before M5a the holder deleted it at the hand-over. With a full store more arrives, not less (`check4`, §16 item 4).
+  - **An anchor's holds** (M5a, M4 §6.1): one that a client of its tag has had goes before those that nobody has had, in that client's quota or on that reserved tag.
+- **Three stores with separate quotas**: own outgoing (never evicted, only expired; one handed over whole is evicted where a relay's would be, §4.2 Notes), mailbox duty (per-owner quota, then total cap), strangers' relay store. A bundle is charged to exactly one.
 - **Admission**: reject if postage is below the minimum for its kind, if it is a duplicate, if its ack is known, or if it would evict something with a higher key.
-- **Per-neighbour fairness**: a token bucket per link identity (burst 64 bundles, refill 8 per second on M links, 2 per second on S links). Bundles arriving over an authenticated contact session bypass it.
+- **Per-neighbour fairness**: a token bucket per link identity (burst 64 bundles, refill 8 per second on M links, 2 per second on S links). Bundles arriving over an authenticated contact session bypass it. Those from an own other device whose pair key proved the link (M5a §4.6) need no postage either, but keep to the bucket.
 - **Acks**: 16 B each plus expiry; at most 50 000 kept (800 KB), oldest expiry dropped first.
 
 ## 7. Leg selection [tested: A3]
@@ -404,6 +429,6 @@ Per conversation, items are sent in causal order; across conversations, by prior
 1. A1 reproduced by the production `hp-route` code: ≥ 97% delivered at ≤ 35 transmissions per message with 0% online; ≥ 98% at ≤ 27 with 30% online (relaxed from ≤ 25 by the owner, 2026-11-30, after M2 measured 99.5% at 26.4).
 2. §5 live reachability: false dead-ends below 5% of probes at 8 neighbours; horizon correctly collapses under saturation.
 3. §4.3 fairness: with a relay store full of strangers' bundles, the node's own messages still leave within the first half of a 10-second contact.
-4. §6 eviction never drops a message bundle while a symbol bundle of lower rank is stored.
+4. §6 eviction never drops a message bundle that has a copy left while a symbol bundle of lower rank is stored. One with 0 copies may go (§6, the exception): `check4` gives 46.8 % delivered against 39.5 % before, with 37 such evictions (64 bundles of relay store, 20 symbol bundles a step).
 5. Sensitivity to clock error of ±10 minutes between devices: delivery within 1 point of the synchronised result.
 6. Scale: 2 000 devices at the same density, to confirm sketch fill and byte budgets hold.

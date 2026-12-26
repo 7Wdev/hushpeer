@@ -62,11 +62,28 @@ fn piece_id(week: u32, index: u8) -> [u8; 16] {
 /// A stored item: (bucket owner, item id, bytes).
 pub type RelayItem = (Vec<u8>, [u8; 16], Vec<u8>);
 
+/// A carried bundle: (when it was written, item id, bytes).
+pub type CarriedItem = (u64, [u8; 16], Vec<u8>);
+
 /// One change of [`RelayStore::apply`].
 #[derive(Clone, Copy, Debug)]
 pub enum RelayOp<'a> {
     Put { bucket: i64, item_id: &'a [u8; 16], rank: i64, arrival_ms: u64, expires_ms: u64, bytes: &'a [u8] },
     Remove { bucket: i64, item_id: &'a [u8; 16] },
+    PutOwn(OwnRow),
+    RemoveOwn { item_id: &'a [u8; 16] },
+}
+
+/// What is kept of an own bundle that a stranger had (relay migration 2, table `own`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnRow {
+    pub item_id: [u8; 16],
+    pub written_ms: u64,
+    pub given_ms: u64,
+    pub copies: u8,
+    pub handed_on: bool,
+    /// 0 held, 1 for its recipient alone, 2 dropped by a full store.
+    pub place: u8,
 }
 
 /// The relay store. Owns its connection (`relay.db`, `synchronous = NORMAL`).
@@ -83,6 +100,18 @@ impl RelayStore {
         conn.execute("INSERT OR IGNORE INTO totals (id, used, cap) VALUES (1, 0, ?1)", [cap as i64])?;
         conn.execute("UPDATE totals SET cap = ?1 WHERE id = 1", [cap as i64])?;
         Ok(Self { conn })
+    }
+
+    /// The total cap now.
+    pub fn cap(&self) -> Result<u64> {
+        let c: i64 = self.conn.query_row("SELECT cap FROM totals WHERE id = 1", [], |r| r.get(0))?;
+        Ok(c.max(0) as u64)
+    }
+
+    /// Sets the total cap. Nothing is deleted: a cap below what is stored only refuses new items.
+    pub fn set_cap(&mut self, cap: u64) -> Result<()> {
+        self.conn.execute("UPDATE totals SET cap = ?1 WHERE id = 1", [i64::try_from(cap).unwrap_or(i64::MAX)])?;
+        Ok(())
     }
 
     /// The bucket for `(kind, owner)`, created with `quota` bytes if new. An existing bucket's
@@ -214,10 +243,51 @@ impl RelayStore {
                     tx.execute("UPDATE bucket SET used = used - ?1 WHERE bucket_id = ?2", params![c, bucket])?;
                     tx.execute("UPDATE totals SET used = used - ?1 WHERE id = 1", [c])?;
                 }
+                RelayOp::PutOwn(r) => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO own (item_id, written_ms, given_ms, copies, handed_on, place) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![&r.item_id[..], r.written_ms as i64, r.given_ms as i64, r.copies, r.handed_on, r.place],
+                    )?;
+                }
+                RelayOp::RemoveOwn { item_id } => {
+                    tx.execute("DELETE FROM own WHERE item_id = ?1", [&item_id[..]])?;
+                }
             }
         }
         tx.commit()?;
         Ok(rejected)
+    }
+
+    /// Tests only: every write fails while `on`, as with a full disk.
+    #[cfg(feature = "insecure-plain-for-tests")]
+    pub fn fail_writes_for_test(&self, on: bool) -> Result<()> {
+        Ok(self.conn.pragma_update(None, "query_only", on)?)
+    }
+
+    /// The rows of `own`, oldest first (restore).
+    pub fn own_rows(&self) -> Result<Vec<OwnRow>> {
+        let mut st = self.conn.prepare("SELECT item_id, written_ms, given_ms, copies, handed_on, place FROM own ORDER BY written_ms, item_id")?;
+        let it = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
+        let mut v = Vec::new();
+        for row in it {
+            let (id, written_ms, given_ms, copies, handed_on, place) = row?;
+            let Ok(item_id) = <[u8; 16]>::try_from(id.as_slice()) else { return Err(StoreError::Corrupt("own bundle id")) };
+            v.push(OwnRow { item_id, written_ms: written_ms as u64, given_ms: given_ms as u64, copies, handed_on, place });
+        }
+        Ok(v)
+    }
+
+    /// The carried bundles with the time each was written, oldest first (restore).
+    pub fn carried(&self) -> Result<Vec<CarriedItem>> {
+        let mut st = self.conn.prepare("SELECT i.arrival_ms, i.item_id, i.bytes FROM item i JOIN bucket b ON b.bucket_id = i.bucket_id WHERE b.kind = ?1 ORDER BY i.arrival_ms, i.item_id")?;
+        let it = st.query_map([BucketKind::Carried as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?)))?;
+        let mut v = Vec::new();
+        for row in it {
+            let (at, id, b) = row?;
+            let Ok(id) = <[u8; 16]>::try_from(id.as_slice()) else { return Err(StoreError::Corrupt("relay item id")) };
+            v.push((at as u64, id, b));
+        }
+        Ok(v)
     }
 
     /// Files one piece of an owner's sealed backup (M5a §6.1) in the owner's recovery bucket
@@ -328,6 +398,13 @@ impl RelayStore {
             v.push((o, id, b));
         }
         Ok(v)
+    }
+
+    /// The owners that have a bucket of `kind`, ascending.
+    pub fn owners(&self, kind: BucketKind) -> Result<Vec<Vec<u8>>> {
+        let mut st = self.conn.prepare("SELECT owner FROM bucket WHERE kind = ?1 ORDER BY owner")?;
+        let it = st.query_map([kind as i64], |r| r.get(0))?;
+        Ok(it.collect::<core::result::Result<_, _>>()?)
     }
 
     /// Deletes the bucket of `(kind, owner)` with every item it holds, and takes their bytes off
@@ -474,6 +551,15 @@ mod apply_tests {
         assert_eq!(r.apply(&[ops[0], RelayOp::Remove { bucket: b, item_id: &ids[1] }, RelayOp::Remove { bucket: b, item_id: &ids[3] }]).unwrap(), 0);
         let left: Vec<[u8; 16]> = r.items(BucketKind::Carried).unwrap().into_iter().map(|x| x.1).collect();
         assert_eq!(left, vec![ids[0], ids[2]]);
+        r.check_invariant().unwrap();
+        // an own bundle's row (M5a): no quota, the newest wins, oldest first
+        let own = |k: u8, written_ms| OwnRow { item_id: [k; 16], written_ms, given_ms: 5, copies: k, handed_on: k == 1, place: k };
+        let put = |k, at| RelayOp::PutOwn(own(k, at));
+        r.apply(&[put(1, 9), put(2, 8), put(0, 7), put(2, 10)]).unwrap();
+        assert_eq!(r.own_rows().unwrap(), vec![own(0, 7), own(1, 9), own(2, 10)]);
+        r.apply(&[RelayOp::RemoveOwn { item_id: &[1; 16] }, RelayOp::RemoveOwn { item_id: &[8; 16] }]).unwrap();
+        assert_eq!(r.own_rows().unwrap(), vec![own(0, 7), own(2, 10)]);
+        assert_eq!(r.carried().unwrap(), vec![(1, ids[0], blob.to_vec()), (1, ids[2], blob.to_vec())]);
         r.check_invariant().unwrap();
     }
 }
@@ -652,6 +738,23 @@ mod piece_tests {
         r.clear().unwrap();
         let b = r.ensure_bucket(BucketKind::Carried, b"", 10_000).unwrap();
         assert!(matches!(r.put(b, &[1; 16], 0, 1, 2, &[9; 50], PutPolicy::Reject).unwrap(), PutOutcome::Stored { .. }));
+        r.check_invariant().unwrap();
+    }
+
+    /// A cap set later: a larger one lets more in, one below what is stored deletes nothing and
+    /// only refuses.
+    #[test]
+    fn a_cap_set_later_deletes_nothing() {
+        let mut r = store(1000);
+        let b = r.ensure_bucket(BucketKind::Mailbox, A, 1 << 20).unwrap();
+        let put = |r: &mut RelayStore, i: u8| r.apply(&[RelayOp::Put { bucket: b, item_id: &[i; 16], rank: 0, arrival_ms: 1, expires_ms: 9, bytes: &[0; 436] }]).unwrap();
+        assert_eq!((put(&mut r, 1), put(&mut r, 2), put(&mut r, 3)), (0, 0, 1), "two of 500 B fit");
+        r.set_cap(1500).unwrap();
+        assert_eq!((put(&mut r, 3), put(&mut r, 4)), (0, 1));
+        r.set_cap(100).unwrap();
+        assert_eq!((r.cap().unwrap(), r.kind_used(BucketKind::Mailbox).unwrap()), (100, 1500));
+        assert_eq!(put(&mut r, 4), 1);
+        r.set_cap(1500).unwrap();
         r.check_invariant().unwrap();
     }
 }

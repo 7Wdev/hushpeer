@@ -20,7 +20,7 @@
 //! it takes nothing new and still hands over what it holds).
 //!
 //! **Sender side.** [`mailbox_tags`]: slots 1 to 3 of a bundle for an account with mailboxes hold
-//! mailbox tags of up to 3 of its mailboxes, of the build epoch and the next two; never of a
+//! the tags of up to 3 of its mailboxes, each of build epoch + 3, and are random otherwise; never of a
 //! mailbox key that this account itself serves ([`not_served`]).
 //!
 //! Nothing here logs: account ids, keys and tags stay out of every trace.
@@ -34,7 +34,7 @@ use hp_identity::syncrepair::SyncHashKey;
 use hp_identity::syncstore::{self, OwnDevices};
 use hp_identity::{account, mailbox, Account};
 use hp_store::Store;
-use hp_wire::consts::{MAILBOX_CHOICE_EVERY, MAILBOX_FREE_DISK_EVERY};
+use hp_wire::consts::{MAILBOX_CHOICE_EVERY, MAILBOX_FREE_DISK_EVERY, MAILBOX_TOTAL_CAP_DESKTOP, MAILBOX_TOTAL_CAP_PHONE, TAG_LISTEN_EPOCHS};
 use hp_wire::session::ctype;
 use hp_wire::sync::{sync_kind, MailboxAnswer, MailboxAsk, MailboxRelease, SyncOp};
 use hp_wire::SecretKey32;
@@ -69,6 +69,8 @@ pub(crate) struct Out {
     pub duties: bool,
     /// The own mailboxes changed (`Live::on_mailboxes_changed`).
     pub mailboxes: bool,
+    /// The free disk was read: the router's total cap from now on.
+    pub cap: Option<u64>,
 }
 
 impl Out {
@@ -114,6 +116,18 @@ impl Out {
     }
 }
 
+/// At most what this device holds for mailbox owners while the router keeps every bundle it holds in
+/// memory (node-local; orch, issue #1, 8028580938): with `MAILBOX_TOTAL_CAP_DESKTOP` (4 GiB) forty
+/// contacts that fill their 100 MB would take a computer down. It goes once the router reads the
+/// bundles from `relay.db` when they are sent.
+const HELD_IN_MEMORY_PHONE: u64 = 256 << 20;
+const HELD_IN_MEMORY_DESKTOP: u64 = 1 << 30;
+
+/// The total cap of the mailbox storage on this platform, before the free disk is looked at.
+pub(crate) fn platform_cap(mobile: bool) -> u64 {
+    if mobile { HELD_IN_MEMORY_PHONE.min(MAILBOX_TOTAL_CAP_PHONE) } else { HELD_IN_MEMORY_DESKTOP.min(MAILBOX_TOTAL_CAP_DESKTOP) }
+}
+
 /// The driver's memory for one loaded account. Only the presence time is kept across a restart
 /// (`settings`); the rest starts again empty (a contact full today may be asked once more, as
 /// `ChoiceMemory` says).
@@ -126,13 +140,16 @@ pub(crate) struct Driver {
     cap: u64,
     disk_ms: Option<u64>,
     presence_ms: u64,
+    /// Owners who are told that this mailbox has ended their duty (`unnamed_owners`): it ends at the
+    /// next check, when the answer has been stored. A stop in between tells them once more.
+    ending: std::collections::BTreeSet<Acc>,
     /// Contacts → the hour they were last recorded as seen, and whether unmetered (one write an
     /// hour each).
     seen_hour: BTreeMap<Acc, (u64, bool)>,
 }
 
 impl Driver {
-    /// `platform_cap`: `MAILBOX_TOTAL_CAP_PHONE` or `MAILBOX_TOTAL_CAP_DESKTOP`.
+    /// `platform_cap`: [`platform_cap`].
     pub fn new(store: &Store, platform_cap: u64) -> Driver {
         let presence_ms = store
             .conn()
@@ -140,12 +157,20 @@ impl Driver {
             .ok()
             .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
             .map_or(0, u64::from_be_bytes);
-        Driver { mem: ChoiceMemory::default(), heard: BTreeMap::new(), platform_cap, cap: platform_cap, disk_ms: None, presence_ms, seen_hour: BTreeMap::new() }
+        Driver { mem: ChoiceMemory::default(), heard: BTreeMap::new(), platform_cap, cap: platform_cap, disk_ms: None, presence_ms, ending: Default::default(), seen_hour: BTreeMap::new() }
     }
 
     /// The mailbox storage's total cap now (`mailbox_store::total_cap`).
     #[cfg(test)]
     pub fn cap(&self) -> u64 {
+        self.cap
+    }
+
+    /// The total cap by the free disk read now (`None`: unknown, the platform cap alone). The router
+    /// gets the same one: what is asked for and what is kept go by one cap (M5a §5.4).
+    pub fn read_disk(&mut self, free_disk: Option<u64>, now: u64) -> u64 {
+        self.disk_ms = Some(now);
+        self.cap = free_disk.map_or(self.platform_cap, |f| mailbox_store::total_cap(self.platform_cap, f));
         self.cap
     }
 
@@ -169,13 +194,24 @@ impl Driver {
     pub fn tick(&mut self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, free_disk: impl FnOnce() -> Option<u64>, now: u64, rng: &mut dyn CryptoRng) -> Out {
         let mut out = Out::default();
         if self.disk_ms.is_none_or(|t| due(t, ms(MAILBOX_FREE_DISK_EVERY), now)) {
-            self.disk_ms = Some(now);
-            self.cap = free_disk().map_or(self.platform_cap, |f| mailbox_store::total_cap(self.platform_cap, f));
+            out.cap = Some(self.read_disk(free_disk(), now));
         }
         let Some(hk) = hk else { return out };
         let Ok(own) = OwnDevices::load(store, account) else { return out };
         // mailbox side: idle owners released, empty released duties forgotten
         out.duties |= mailbox_store::duty_tick(store, hk, &own, now, rng).unwrap_or(false);
+        // owners whose sets no longer name this account's key: told once, by one own device
+        let told = std::mem::take(&mut self.ending);
+        if self.chooser(&own, now) {
+            for (owner, slot) in mailbox_store::unnamed_owners(store, now).unwrap_or_default() {
+                if told.contains(&owner) {
+                    out.duties |= mailbox_store::end_unnamed(store, hk, &own, &owner, now, rng).unwrap_or(false);
+                } else {
+                    out.answer(owner, MailboxAnswer { slot, accept: false });
+                    self.ending.insert(owner);
+                }
+            }
+        }
         // owner side: the choice
         if self.chooser(&own, now)
             && mailbox_store::choice_due(store, now).unwrap_or(false)
@@ -271,6 +307,13 @@ impl Driver {
         out
     }
 
+    /// A set or manifest of `owner` was taken (`mailbox_store::owner_set`). Whether the duties
+    /// changed.
+    pub fn owner_set(&mut self, store: &mut Store, account: &Account, hk: Option<&SyncHashKey>, owner: &Acc, now: u64, rng: &mut dyn CryptoRng) -> bool {
+        let (Some(hk), Ok(own)) = (hk, OwnDevices::load(store, account)) else { return false };
+        mailbox_store::owner_set(store, hk, &own, owner, self.cap, now, rng).unwrap_or(false)
+    }
+
     /// A device of contact `acc` answered or was seen (`unmetered`: over an unmetered internet
     /// link), or met on a LAN link (`met`, V8: once per link that binds to it). Its presence ring
     /// takes the hour once; if this account serves `acc`, the duty's sighting moves on.
@@ -321,7 +364,8 @@ pub(crate) fn router_duties(store: &Store) -> Vec<hp_route::MailboxDuty> {
             owner: d.owner,
             quota: d.quota,
             owner_tag_key: SecretBytes::from_array(*set.tag_key.expose_secret()),
-            prev_tag_keys: prev.map(|s| SecretBytes::from_array(*s.tag_key.expose_secret())).collect(),
+            // the owner has kept that set's tags to the day after it stopped listening on them
+            prev_tag_keys: prev.map(|s| (SecretBytes::from_array(*s.tag_key.expose_secret()), set.effective_epoch.saturating_add(u64::from(hp_wire::consts::AKS_OLD_LISTEN)))).collect(),
             mbox_key: SecretBytes::from_array(*d.key.expose_secret()),
             owner_devices: devices,
             serving: d.serving,
@@ -350,10 +394,16 @@ pub(crate) fn not_served(store: &Store, keys: Vec<SecretKey32>) -> Vec<SecretKey
 }
 
 /// M5a §5.3 (HLD §8.4, D5): the mailbox tags for slots 1 to 3 of a bundle built now for an account
-/// whose current set has the mailbox keys `keys`: up to 3 of its mailboxes, drawn per bundle, the
-/// first under the build epoch's tag and the next under the next two epochs' (a mailbox listens
-/// for the current epoch and the next 3, and accepts back to `MAILBOX_HOLD_EPOCHS`). With fewer
-/// than 3 mailboxes, they take the slots again in turn. Empty when it has none.
+/// whose current set has the mailbox keys `keys`: one tag for each of up to 3 of its mailboxes,
+/// drawn per bundle. It is of build epoch + 3, the last day that a mailbox lists now (it lists the
+/// current epoch and the next 3, and accepts back to `MAILBOX_HOLD_EPOCHS`): so each of them can
+/// be found on the build day and the 3 days after it, and the tag is recognisable for no more than
+/// the 4 days of HLD §14 (Q-6d-1).
+///
+/// With fewer than 3 mailboxes the slots left over stay random, as for an account without any, so
+/// nobody who carries the bundle sees how many there are. They held the same mailboxes' tags of
+/// build epoch + 2 and + 1: those are there again in the next days' bundles, so they tied each
+/// day's slot 0 to the next one's, without an end (orch, issue #1, 8021316714).
 pub(crate) fn mailbox_tags(keys: &[SecretKey32], now: u64, rng: &mut dyn CryptoRng) -> Vec<[u8; 8]> {
     if keys.is_empty() {
         return Vec::new();
@@ -365,14 +415,8 @@ pub(crate) fn mailbox_tags(keys: &[SecretKey32], now: u64, rng: &mut dyn CryptoR
         let j = i + (rng.next_u64() % (idx.len() - i) as u64) as usize;
         idx.swap(i, j);
     }
-    let e = crate::outbound::epoch_of(now);
-    (0..3u64)
-        .filter_map(|k| {
-            let i = *idx.get(k as usize % n)?;
-            let key = keys.get(i)?;
-            Some(tag(&SecretBytes::from_array(*key.expose_secret()), TagKind::Mailbox, e + k))
-        })
-        .collect()
+    let last = crate::outbound::epoch_of(now) + u64::from(TAG_LISTEN_EPOCHS) - 1;
+    idx.iter().take(n).filter_map(|i| keys.get(*i)).map(|key| tag(&SecretBytes::from_array(*key.expose_secret()), TagKind::Mailbox, last)).collect()
 }
 
 #[cfg(test)]
@@ -391,27 +435,58 @@ mod tests {
         tag(&SecretBytes::from_array([i + 1; 32]), TagKind::Mailbox, epoch)
     }
 
-    /// §5.3: three distinct mailboxes when there are 5, under the build epoch and the next two.
-    #[test]
-    fn three_of_five_mailboxes_under_this_epoch_and_the_next_two() {
-        let mut rng = TestRng::seeded(1);
-        let e = T0 / DAY;
-        let mut picked = std::collections::BTreeSet::new();
-        for _ in 0..50 {
-            let t = mailbox_tags(&keys(5), T0, &mut rng);
-            assert_eq!(t.len(), 3);
-            let who: Vec<u8> = t.iter().enumerate().map(|(k, x)| (0..5).find(|i| mtag(*i, e + k as u64) == *x).expect("a mailbox tag of epoch e + k")).collect();
-            assert!(who[0] != who[1] && who[1] != who[2] && who[0] != who[2], "distinct: {who:?}");
-            picked.extend(who);
-        }
-        assert_eq!(picked.len(), 5, "every mailbox is drawn over 50 bundles");
+    /// Which mailbox and which epoch each tag is of (0 to 5 days after the build).
+    fn slots(n: u8, seed: u64) -> Vec<(u8, u64)> {
+        let t = mailbox_tags(&keys(n), T0, &mut TestRng::seeded(seed));
+        assert_eq!(t.len(), usize::from(n.min(3)), "{n} mailboxes: one tag of each that is drawn");
+        t.iter().map(|x| (0..n).flat_map(|i| (0..6).map(move |d| (i, d))).find(|(i, d)| mtag(*i, T0 / DAY + d) == *x).expect("a mailbox tag")).collect()
     }
 
+    /// §5.3 (Q-6d-1): the tag of each mailbox is of build epoch + 3, the last day that a mailbox lists.
     #[test]
-    fn one_mailbox_takes_every_slot_and_none_takes_none() {
-        let mut rng = TestRng::seeded(2);
-        let e = T0 / DAY;
-        assert_eq!(mailbox_tags(&keys(1), T0, &mut rng), vec![mtag(0, e), mtag(0, e + 1), mtag(0, e + 2)]);
-        assert!(mailbox_tags(&[], T0, &mut rng).is_empty());
+    fn each_mailboxs_tag_is_of_the_last_day_it_lists() {
+        for n in [1, 2, 3, 5] {
+            let mut picked = std::collections::BTreeSet::new();
+            for seed in 0..50 {
+                let s = slots(n, seed);
+                assert!(s.iter().all(|x| x.1 == 3), "{n} mailboxes: {s:?}");
+                let who: std::collections::BTreeSet<u8> = s.iter().map(|x| x.0).collect();
+                assert_eq!(who.len(), usize::from(n.min(3)), "{n} mailboxes: as many as there are slots for");
+                picked.extend(who);
+            }
+            assert_eq!(picked.len(), usize::from(n), "every mailbox is drawn over 50 bundles");
+        }
+        assert!(mailbox_tags(&[], T0, &mut TestRng::seeded(2)).is_empty(), "none has none");
+    }
+
+    /// §5.3: nothing in slots 1 to 3 comes back on another day, however many mailboxes there are. A
+    /// tag that did would tie the two days' tags in slot 0 to each other, and each day to the next.
+    #[test]
+    fn no_slot_ties_one_day_to_another() {
+        let mut rng = TestRng::seeded(11);
+        for n in 0..=5 {
+            let mut seen: std::collections::BTreeMap<[u8; 8], u64> = std::collections::BTreeMap::new();
+            for day in 0..8 {
+                for _ in 0..20 {
+                    let now = T0 + day * DAY;
+                    let m = mailbox_tags(&keys(n), now, &mut rng);
+                    let b = crate::outbound::unstamped_with(&[7; hp_wire::consts::ENVELOPE_LEN], [day as u8; 8], &crate::outbound::any_cover(), &m, None, now + DAY, &mut rng).unwrap();
+                    let t = &b.tags()[1..4];
+                    assert!(t[0] != t[1] && t[1] != t[2] && t[0] != t[2], "{n} mailboxes: no two slots are equal");
+                    for t in t {
+                        assert_eq!(*seen.entry(*t).or_insert(day), day, "{n} mailboxes: a tag of day {day} was there before");
+                    }
+                }
+            }
+        }
+    }
+
+    /// §5.3: with a right clock, every tag is one that a mailbox lists on the day of the build,
+    /// the last days of `TAG_LISTEN_EPOCHS`.
+    #[test]
+    fn every_tag_is_listed_on_the_day_of_the_build() {
+        for n in 1..=5 {
+            assert!(slots(n, 7).iter().all(|(_, d)| *d < u64::from(TAG_LISTEN_EPOCHS)));
+        }
     }
 }

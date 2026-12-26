@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 use crate::codec::Reader;
 use crate::consts::{
     ACCOUNT_ID_LEN, ADDRESS_KEY_SET_LEN, OWN_ADDRESS_KEY_SET_LEN, BACKUP_PIECES_MAX, DEVICE_ID_LEN, DEVICE_LABEL_MAX, DISPLAY_NAME_MAX, MAILBOXES_MAX,
-    MAILBOX_QUOTA_PER_OWNER, MANIFEST_MAX_LEN, MANIFEST_MIN_LEN, PREKEY_RECORD_LEN, SYNC_COUNTER_MAX, SYNC_DIGEST_LEN, SYNC_KEY_HASH_LEN, SYNC_LIST_MAX, SYNC_LIST_PAD,
+    MAILBOX_FETCHED_MAX, MAILBOX_QUOTA_PER_OWNER, MANIFEST_MAX_LEN, MANIFEST_MIN_LEN, PREKEY_RECORD_LEN, SYNC_COUNTER_MAX, SYNC_DIGEST_LEN, SYNC_KEY_HASH_LEN, SYNC_LIST_MAX, SYNC_LIST_PAD,
     SYNC_BLOCK_KEY_LEN, TAG_LEN,
 };
 use crate::devrecord::{
@@ -941,6 +941,39 @@ impl MailboxRelease {
     }
 }
 
+/// `MAILBOX_FETCHED` (0x1E, M1b §6.7): `count (1, 1..=50) ‖ bundle_id (16) × count`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailboxFetched {
+    pub bundles: Vec<[u8; 16]>,
+}
+
+impl MailboxFetched {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let n = self.bundles.len();
+        if n == 0 || n > MAILBOX_FETCHED_MAX {
+            return Err(oor(Field::Kind, 0));
+        }
+        let mut v = Vec::with_capacity(1 + 16 * n);
+        v.push(n as u8);
+        v.extend(self.bundles.iter().flatten());
+        Ok(v)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(input);
+        let n = usize::from(r.u8()?);
+        if n == 0 || n > MAILBOX_FETCHED_MAX {
+            return Err(oor(Field::Kind, 0));
+        }
+        let mut bundles = Vec::with_capacity(n);
+        for _ in 0..n {
+            bundles.push(*r.array::<16>()?);
+        }
+        r.finish()?;
+        Ok(Self { bundles })
+    }
+}
+
 /// `MAILBOX_BACKUP` (0x19): `week (4) ‖ piece_tag (8) ‖ len (2) ‖ BackupPiece`, one piece of the
 /// sealed backup per content object (§6.1; provisional, for orch). The mailbox files the piece
 /// under `piece_tag` and keeps the newest week's pieces per owner.
@@ -1030,6 +1063,49 @@ impl MailboxBackupRetag {
         }
         r.finish()?;
         let m = Self { from_week, to_week, piece_tags };
+        m.check()?;
+        Ok(m)
+    }
+}
+
+/// `MAILBOX_BACKUP_HELD` (0x1C): `week (4) ‖ post_ms (8) ‖ count (1)`, from a mailbox to the
+/// device that posted: its answer to every whole post and every retag, a refused one too (§6.1).
+/// It names the set the mailbox holds after it: `count` pieces of the post made at `post_ms` (the
+/// `sent_ms` that all its pieces share), under `week`'s tags. With no set, all three are zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MailboxBackupHeld {
+    pub week: u32,
+    pub post_ms: u64,
+    pub count: u8,
+}
+
+impl MailboxBackupHeld {
+    /// The mailbox holds no set.
+    pub const NONE: Self = Self { week: 0, post_ms: 0, count: 0 };
+
+    fn check(&self) -> Result<()> {
+        if usize::from(self.count) > BACKUP_PIECES_MAX {
+            return Err(oor(Field::BackupPiece, 12));
+        }
+        if (self.count == 0) != (self.post_ms == 0) || (self.count == 0 && self.week != 0) {
+            return Err(oor(Field::BackupPiece, 4));
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.check()?;
+        let mut v = Vec::with_capacity(13);
+        v.extend_from_slice(&self.week.to_be_bytes());
+        v.extend_from_slice(&self.post_ms.to_be_bytes());
+        v.push(self.count);
+        Ok(v)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(input);
+        let m = Self { week: r.u32()?, post_ms: r.u64()?, count: r.u8()? };
+        r.finish()?;
         m.check()?;
         Ok(m)
     }

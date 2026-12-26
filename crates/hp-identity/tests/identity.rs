@@ -191,7 +191,7 @@ fn single_use_first_valid_request_wins() {
     assert_eq!(op.opened, 1, "the second request is not even decrypted");
     // manifest proves the claim: contact becomes final
     let (_, mbytes) = account::load_manifest(&r1.store, &r1.account.account_id).unwrap().unwrap();
-    assert_eq!(account::confirm_provisional(&mut inv.store, &r1.account.account_id, &mbytes, T0).unwrap(), Ok(()));
+    assert_eq!(account::confirm_provisional(&mut inv.store, &r1.account.account_id, &mbytes, T0).unwrap(), Ok(None));
     assert_eq!(account::contact_state(&inv.store, &r1.account.account_id).unwrap(), Some(false));
 }
 
@@ -234,12 +234,12 @@ fn reusable_requests_need_confirmation_and_revocation_ends_them() {
         assert!(state.starts_with(b"stub-session-state:"));
         assert_eq!(account::contact_state(&inv.store, who).unwrap(), Some(true));
     }
-    // requesters cannot see each other's reply tags: each one's reply tag is only inside its own
-    // encrypted body; nothing the inviter stores in the clear contains them
-    let tags: Vec<[u8; 8]> = rs[..3].iter().map(|r| Req::from_node(r, "x").reply_tag).collect();
+    // requesters cannot see each other's reply keys: each one is only inside its own encrypted body;
+    // nothing the inviter stores in the clear contains them
+    let keys: Vec<[u8; 32]> = rs[..3].iter().map(|r| Req::from_node(r, "x").reply_key).collect();
     let files: Vec<u8> = std::fs::read_dir(&inv.dir).unwrap().flatten().flat_map(|e| std::fs::read(e.path()).unwrap_or_default()).collect();
-    for t in &tags {
-        assert!(!files.windows(8).any(|w| w == t));
+    for k in &keys {
+        assert!(!files.windows(32).any(|w| w == k));
     }
     account::revoke_invite(&mut inv.store, id, T0 + 2000).unwrap();
     let q4 = make_request(&link, &bundle, &Req::from_node(&rs[3], "Fourth"), &mut rng);
@@ -286,7 +286,7 @@ fn mutual_contact_and_access_word_reach_known() {
     let q = make_request(&link2, &bundle2, &r, &mut rng);
     assert!(matches!(account::process_request(&mut inv.store, &inv.account, &q, &mut op, T0, &mut inv.rng).unwrap().0, RequestOutcome::Stored { lane: Lane::Known, .. }));
     r.access_word = Some("wrong");
-    r.reply_tag = [7; 8];
+    r.reply_key = [7; 32];
     let q = make_request(&link2, &bundle2, &r, &mut rng);
     assert!(matches!(account::process_request(&mut inv.store, &inv.account, &q, &mut op, T0, &mut inv.rng).unwrap().0, RequestOutcome::Stored { lane: Lane::Others, .. }));
 }
@@ -442,7 +442,7 @@ fn flood_enters_protected_mode_and_raises_min_work() {
     let mut events = vec![];
     for i in 0..21u8 {
         let mut q = Req::from_node(&r, "R");
-        q.reply_tag = [i + 1; 8];
+        q.reply_key = [i + 1; 32];
         q.requester_id[0] = i; // 21 different claimed requesters
         let req = make_request(&link, &bundle, &q, &mut rng);
         let (o, ev) = account::process_request(&mut inv.store, &inv.account, &req, &mut op, T0 + u64::from(i) * 60_000, &mut inv.rng).unwrap();

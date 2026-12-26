@@ -48,7 +48,7 @@ fn both_sides_agree_and_n_alone_shows_the_digits() {
     assert!(!e.confirmed());
     assert_eq!(e.check_digits(d).unwrap(), Digits::Confirmed);
     // both directions open under the agreed keys
-    let hello = SealedInner::AccountHello(AccountHello { name: b"Ada".to_vec(), device_count: 1, label: b"laptop".to_vec() });
+    let hello = SealedInner::AccountHello(AccountHello { name: b"Ada".to_vec(), device_count: 1, label: b"laptop".to_vec(), node_again: [7; 32] });
     let m = e.seal(&hello).unwrap();
     assert!(matches!(n.open(m.0, &m.1).unwrap(), SealedInner::AccountHello(h) if h.name == b"Ada"));
     let m = n.seal(&SealedInner::JoinAnswer(JoinAnswer { accept: true, label: b"phone".to_vec() })).unwrap();
@@ -68,7 +68,7 @@ fn the_sealed_nonce_is_the_spec_layout() {
 #[test]
 fn no_account_detail_before_the_digits_and_three_wrong_entries_abort() {
     let (_, mut e, n) = link(3);
-    let hello = SealedInner::AccountHello(AccountHello { name: b"Ada".to_vec(), device_count: 1, label: vec![] });
+    let hello = SealedInner::AccountHello(AccountHello { name: b"Ada".to_vec(), device_count: 1, label: vec![], node_again: [7; 32] });
     aborted(e.seal(&hello), AbortReason::Internal);
     // an abort may still go out
     e.seal(&SealedInner::Abort(AbortReason::Cancelled)).unwrap();
@@ -195,7 +195,7 @@ fn messages_out_of_order_are_refused() {
 fn a_replayed_dropped_or_tampered_sealed_message_ends_the_session() {
     let (_, mut e, mut n) = link(13);
     e.check_digits(n.digits().unwrap()).unwrap();
-    let hello = SealedInner::AccountHello(AccountHello { name: b"A".to_vec(), device_count: 2, label: vec![] });
+    let hello = SealedInner::AccountHello(AccountHello { name: b"A".to_vec(), device_count: 2, label: vec![], node_again: [7; 32] });
     let m0 = e.seal(&hello).unwrap();
     let m1 = e.seal(&hello).unwrap();
     n.open(m0.0, &m0.1).unwrap();
@@ -232,7 +232,7 @@ fn each_side_refuses_what_the_other_may_not_send() {
     e.check_digits(n.digits().unwrap()).unwrap();
     // E may not seal N's messages, N may not seal E's
     aborted(e.seal(&SealedInner::Stored([1; 32])), AbortReason::Internal);
-    aborted(n.seal(&SealedInner::AccountHello(AccountHello { name: vec![], device_count: 1, label: vec![] })), AbortReason::Internal);
+    aborted(n.seal(&SealedInner::AccountHello(AccountHello { name: vec![], device_count: 1, label: vec![], node_again: [7; 32] })), AbortReason::Internal);
     aborted(n.seal(&SealedInner::StateRecords(vec![])), AbortReason::Internal);
     // what each may send still goes through
     let m = n.seal(&SealedInner::Stored([2; 32])).unwrap();

@@ -291,16 +291,13 @@ fn reintro_notice() {
     assert_eq!(ad[..2], [0x02, 0x02]);
     assert_ne!(ad[..], reintro_notice_ad(&pat(2), &pat(1))[..]);
 
-    // it travels as exactly one fragment with obj 0x04
-    use hp_wire::session::{Envelope, Fragment};
-    let mut data = [0u8; FRAGMENT_DATA_LEN];
-    data[..v.len()].copy_from_slice(&v);
-    let f = Fragment { obj: 0x04, object_id: pat(1), index: 0, count: 1, total_len: v.len() as u16, data: Box::new(data) };
+    // it travels as exactly one fragment, of a type of its own (M1b §6.4)
+    use hp_wire::session::{Envelope, Fragment, FragmentPart, ETYPE_REINTRO};
+    let mut data = v.clone();
+    data.resize(FRAGMENT_FIRST_LEN, 0);
+    let f = Fragment { obj: ETYPE_REINTRO, object_id: pat(1), part: FragmentPart::First { total_len: v.len() as u16, list: vec![], data } };
     let env = Envelope::Fragment(f.clone()).encode().unwrap();
-    assert!(Envelope::decode(&env).is_ok());
-    let two = Fragment { count: 2, total_len: (FRAGMENT_DATA_LEN + 1) as u16, data: boxed(2), ..f.clone() };
-    let e2 = Envelope::Fragment(two).encode();
-    assert!(e2.is_err() || Envelope::decode(&e2.unwrap()).is_err());
-    let e5 = Envelope::Fragment(Fragment { obj: 0x05, ..f }).encode();
-    assert!(e5.is_err() || Envelope::decode(&e5.unwrap()).is_err());
+    assert_eq!(Envelope::decode(&env).unwrap(), Envelope::Fragment(f.clone()));
+    let two = FragmentPart::First { total_len: FRAGMENT_FIRST_LEN as u16 + 1, list: vec![[0; FRAGMENT_HASH_LEN]], data: vec![0; FRAGMENT_FIRST_LEN - FRAGMENT_HASH_LEN] };
+    assert!(Envelope::Fragment(Fragment { part: two, ..f }).encode().is_err());
 }

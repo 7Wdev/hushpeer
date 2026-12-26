@@ -62,14 +62,20 @@ fn linked(name: &str, seed: u64) -> Pair {
 
 /// [`linked`], with `before` run on E's store just before its state is exported.
 fn linked_with(name: &str, seed: u64, before: impl FnOnce(&Store)) -> Pair {
-    link_full(name, seed, false, before, |_| {}).0
+    linked_prep(name, seed, |e| before(&e.store))
 }
 
-/// E (and with `with_d` a third own device D, in E's manifest only) linked to N: `before` runs on
-/// E's store just before its state is exported, `between` after the export and before E's commit
-/// point. E commits with [`account::accept_linked_manifest`], N imports with E as the device that
-/// linked it. Returns D's id too.
-fn link_full(name: &str, seed: u64, with_d: bool, before: impl FnOnce(&Store), between: impl FnOnce(&mut Node)) -> (Pair, Option<[u8; 16]>) {
+/// [`linked`], with `prep` run on E just before its state is exported (a change made there is
+/// carried by the link transfer).
+fn linked_prep(name: &str, seed: u64, prep: impl FnOnce(&mut Node)) -> Pair {
+    link_full(name, seed, false, prep, |_| {}).0
+}
+
+/// E (and with `with_d` a third own device D, in E's manifest only) linked to N: `prep` runs on
+/// E just before its state is exported, `between` after the export and before E's commit point.
+/// E commits with [`account::accept_linked_manifest`], N imports with E as the device that linked
+/// it. Returns D's id too.
+fn link_full(name: &str, seed: u64, with_d: bool, prep: impl FnOnce(&mut Node), between: impl FnOnce(&mut Node)) -> (Pair, Option<[u8; 16]>) {
     let mut e = Node::new(name, seed);
     let keys = e.account.aik(&e.store, &mut e.vault, &mut NoAuth).unwrap();
     let b = Node::new(&format!("{name}-b"), seed + 1);
@@ -99,7 +105,7 @@ fn link_full(name: &str, seed: u64, with_d: bool, before: impl FnOnce(&Store), b
     devs.push(entry(nk));
     let manifest = build_manifest(&keys.aik, devs, vec![], cur.version, 1, &mut e.rng).unwrap();
     let root = e.account.root_seed(&e.store, &mut e.vault, &mut NoAuth).unwrap();
-    before(&e.store);
+    prep(&mut e);
     let items = export_state(&e.store, &e.account, &root, &manifest, &spk_record).unwrap();
     // what E keeps of the stream it sent (StateItem is not Clone: it holds secrets)
     let sent = export_state(&e.store, &e.account, &root, &manifest, &spk_record).unwrap();
@@ -744,6 +750,61 @@ fn a_released_mailbox_is_released_on_the_other_device() {
     assert!(mailbox_store::candidates(&p.n_store, &ChoiceMemory::default(), t + 5000).unwrap().is_empty(), "excluded on N too");
 }
 
+/// The choice's rows and the ops that tell the own other devices are one commit. With the rows alone,
+/// a stop in between would leave the own devices apart for good: no digest shows a row without an op.
+#[test]
+fn a_choice_and_an_ask_are_stored_with_their_ops_or_not_at_all() {
+    let mut p = linked_bc("ss-choice-one", 1035);
+    let oe = own_e(&p);
+    let t = T0 + 30 * HOUR;
+    let fail = |s: &Store, table: &str| s.conn().execute_batch(&format!("CREATE TEMP TRIGGER injected BEFORE INSERT ON main.{table} BEGIN SELECT RAISE(ABORT, 'injected'); END")).unwrap();
+    let mend = |s: &Store| s.conn().execute_batch("DROP TRIGGER temp.injected").unwrap();
+    choose_on(&mut p.e.store, &oe, &p.hk, &B, t, 1);
+    deliver(&mut p, true, t + 1000);
+    let (before, keys) = (mailboxes(&p.e.store), listen_keys(&p.e.store));
+    assert_eq!(before.len(), 1);
+    mailbox_store::set_excluded(&mut p.e.store, &p.hk, &oe, &B, true, t + 2000, &mut rng()).unwrap();
+    deliver(&mut p, true, t + 2500);
+    let choose = |s: &mut Store, now: u64| mailbox_store::choose_now(s, &p.hk, &oe, &mut ChoiceMemory::default(), now, &mut TestRng::seeded(3));
+    fail(&p.e.store, "sync_pending");
+    assert!(choose(&mut p.e.store, t + 3000).is_err());
+    assert_eq!((mailboxes(&p.e.store), listen_keys(&p.e.store)), (before, keys), "nothing is released without its op");
+    mend(&p.e.store);
+    assert_eq!(choose(&mut p.e.store, t + 4000).unwrap().releases, vec![(B, 0)]);
+    deliver(&mut p, true, t + 5000);
+    assert!(mailboxes(&p.n_store).is_empty(), "and N hears of it");
+    // the served side: the duty with its op and its quota
+    let a = MailboxAsk { slot: 1, key: hp_wire::SecretKey32::from_bytes([7; 32]), quota: 1 << 20 };
+    p.e.store.conn().execute_batch("CREATE TEMP TRIGGER injected BEFORE UPDATE OF quota ON main.mailbox_duty BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+    assert!(mailbox_store::on_ask(&mut p.e.store, &p.hk, &oe, &C, &a, t + 6000, u64::MAX, t + 6000, &mut rng()).is_err());
+    assert!(mailbox_store::duties(&p.e.store).unwrap().is_empty(), "no duty with another quota than the one asked for");
+    mend(&p.e.store);
+    mailbox_store::on_ask(&mut p.e.store, &p.hk, &oe, &C, &a, t + 7000, u64::MAX, t + 7000, &mut rng()).unwrap();
+    assert_eq!(mailbox_store::duties(&p.e.store).unwrap()[0].quota, 1 << 20);
+}
+
+/// M5a §4.3: what goes again to an own device waits for a session with it. However much of that there
+/// is, it holds up no other device, nor the setup of that session itself.
+#[test]
+fn what_waits_for_one_own_device_holds_up_no_other() {
+    use hp_identity::own_again::{due, OwnRef};
+    let p = linked("ss-again", 1036);
+    let (d1, d2) = ([1u8; 16], [2u8; 16]);
+    let put = |d: &[u8; 16], r: &OwnRef| p.e.store.conn().execute("INSERT INTO own_again (to_device, own_ref, until_ms) VALUES (?1, ?2, ?3)", params![&d[..], r.encode(), (T0 + DAY) as i64]).unwrap();
+    let msg = |i: u64| OwnRef::Message { conv: B, id: i.to_be_bytes() };
+    for i in 0..100 {
+        put(&d1, &msg(i));
+    }
+    put(&d1, &OwnRef::Setup);
+    put(&d2, &OwnRef::Setup);
+    put(&d2, &msg(7));
+    let got = |with: &[[u8; 16]], limit| due(p.e.store.conn(), T0, |d| with.contains(d), limit).unwrap().into_iter().map(|a| (a.device, a.what)).collect::<Vec<_>>();
+    assert_eq!(got(&[d2], 64), vec![(d1, OwnRef::Setup), (d2, OwnRef::Setup), (d2, msg(7))]);
+    assert_eq!(got(&[], 64), vec![(d1, OwnRef::Setup), (d2, OwnRef::Setup)]);
+    let all = got(&[d1, d2], 64);
+    assert_eq!((all.len(), &all[0], &all[63]), (64, &(d1, msg(0)), &(d1, msg(63))), "in the order it was sent, and no more at once");
+}
+
 #[test]
 fn presence_rings_from_another_device_are_merged_and_not_stored_as_ops() {
     let mut p = linked("ss-presence", 1040);
@@ -1069,7 +1130,8 @@ fn every_op_dropped_after_the_counter_check_moves_the_clock() {
     bad_aks.beacon_seed = hp_wire::SecretKey32::from_bytes([0x33; 32]);
     let cases: Vec<(&str, SyncBody)> = vec![
         ("an AksUpdate whose beacon_pub is not its beacon_seed's", SyncBody::AksUpdate(bad_aks)),
-        ("a kind whose body is not built", SyncBody::ConversationSetting { conv_id: [1; 16], peer: B, disappearing_s: 60 }),
+        // kind 14 was this case until opkinds built it; kind 19 is still not built
+        ("a kind whose body is not built", SyncBody::BackupPosted { week: 3, posted_ms: T0 }),
         ("an op naming the own account", SyncBody::ContactRemoved { account_id: on.account }),
         ("an op whose contact is missing", SyncBody::ContactUpdate { account_id: X, nickname: UserText(b"x".to_vec()), verified: false }),
         ("an op a newer removal guards", SyncBody::ContactUpdate { account_id: y, nickname: UserText(b"y".to_vec()), verified: false }),
@@ -1124,6 +1186,455 @@ fn a_set_that_loses_the_tie_has_its_mailbox_keys_held_as_after_a_rotation() {
     assert_eq!(held(hold_until(listen_until(e)) + 1), (false, false), "until MAILBOX_HOLD_EPOCHS after");
 }
 
+// ------------------------------------------------------- kinds 1 and 2: contacts (opkinds)
+
+/// Contact D made complete in `store`: its manifest, its prekey record and its address key set,
+/// as the identity messages of a join bring them.
+fn full_contact(store: &mut Store, d: &Node, now: u64, seed: u64) {
+    let (_, m) = account::load_manifest(&d.store, &d.account.account_id).unwrap().unwrap();
+    account::accept_manifest(store, &m, Some(&d.account.account_id), now).unwrap();
+    let rec = account::own_prekey_record(&d.store).unwrap();
+    account::accept_prekey(store, &d.account.account_id, &rec, now).unwrap();
+    let set = account::own_aks(&d.store, &d.account).unwrap();
+    account::add_contact(store, &d.account.account_id, "Dee", &set, now, &mut TestRng::seeded(seed)).unwrap();
+}
+
+/// A contact as the tests compare it: nickname, verified, and short hashes of its manifest, its
+/// current set and its prekey records.
+type ContactView = (Option<String>, bool, [u8; 4], [u8; 4], Vec<[u8; 4]>);
+
+fn contact_view(store: &Store, acc: &[u8; 32]) -> Option<ContactView> {
+    let h = |b: &[u8]| -> [u8; 4] { hp_crypto::hash(b)[..4].try_into().unwrap() };
+    let row: Option<(Option<String>, i64)> = store.conn().query_row("SELECT nickname, verified FROM contact WHERE account_id = ?1", [&acc[..]], |r| Ok((r.get(0)?, r.get(1)?))).optional().unwrap();
+    let (nick, verified) = row?;
+    let (_, m) = account::load_manifest(store, acc).unwrap()?;
+    let set = account::current_aks(store, acc).unwrap()?.encode().unwrap();
+    let mut st = store.conn().prepare("SELECT record FROM prekey WHERE account_id = ?1 ORDER BY device_id").unwrap();
+    let recs: Vec<Vec<u8>> = st.query_map([&acc[..]], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    Some((nick, verified != 0, h(&m), h(&set), recs.iter().map(|r| h(r)).collect()))
+}
+
+/// One round of the repair from E: its digest to N, and what follows, until both are quiet.
+fn round(p: &mut Pair, now: u64) {
+    let oe = own_e(p);
+    let (mut me, mut mn) = (RepairMemory::default(), RepairMemory::default());
+    assert!(me.start_digest(p.n.device.device_id, now));
+    let d = syncstore::digest_op(&p.e.store, &p.hk, &oe).unwrap().unwrap();
+    exchange(p, vec![(true, d.encode().unwrap().to_vec())], &mut me, &mut mn, now);
+}
+
+#[test]
+fn a_contact_added_renamed_and_removed_on_e_shows_on_n() {
+    let mut p = linked("ss-c-ops", 1200);
+    let d = Node::new("ss-c-ops-d", 1205);
+    let did = d.account.account_id;
+    full_contact(&mut p.e.store, &d, T0 + 10, 1);
+    let w = syncstore::waiting(&p.e.store, &p.n.device.device_id).unwrap();
+    assert_eq!(w.iter().map(|x| x.kind).collect::<Vec<_>>(), vec![sync_kind::CONTACT_ADDED, sync_kind::CONTACT_PREKEY], "the contact, then its record");
+    let eff = drain(&mut p, T0 + 20);
+    assert!(eff.contains(&syncstore::Effect::ContactAdded(did)));
+    assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), Some(false), "a final contact on N");
+    assert_eq!(contact_view(&p.n_store, &did), contact_view(&p.e.store, &did));
+    same_digests(&p);
+    // rename and verify: one op, in the change's own transaction
+    syncstore::update_contact_with_op(&mut p.e.store, &p.e.account, &did, Some("Dd"), true, T0 + 30, &mut rng()).unwrap();
+    assert_eq!(nickname(&p.e.store, &did).as_deref(), Some("Dd"));
+    drain(&mut p, T0 + 40);
+    assert_eq!(contact_view(&p.n_store, &did), contact_view(&p.e.store, &did));
+    assert_eq!(nickname(&p.n_store, &did).as_deref(), Some("Dd"));
+    same_digests(&p);
+    // remove
+    syncstore::remove_contact_with_op(&mut p.e.store, &p.e.account, &did, T0 + 50, &mut rng()).unwrap();
+    assert_eq!(account::contact_state(&p.e.store, &did).unwrap(), None);
+    let eff = drain(&mut p, T0 + 60);
+    assert!(eff.contains(&syncstore::Effect::ContactRemoved(did)));
+    assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), None);
+    assert_eq!(contact_view(&p.n_store, &did), None);
+    let recs: i64 = p.n_store.conn().query_row("SELECT count(*) FROM prekey WHERE account_id = ?1", [&did[..]], |r| r.get(0)).unwrap();
+    assert_eq!(recs, 0);
+    same_digests(&p);
+}
+
+#[test]
+fn a_lost_contact_and_its_removal_are_repaired_by_a_round() {
+    let mut p = linked("ss-c-rep", 1210);
+    let d = Node::new("ss-c-rep-d", 1215);
+    let did = d.account.account_id;
+    full_contact(&mut p.e.store, &d, T0 + 10, 1);
+    syncstore::update_contact_with_op(&mut p.e.store, &p.e.account, &did, Some("Dd"), false, T0 + 20, &mut rng()).unwrap();
+    // lost: they left, and never arrived
+    p.e.store.conn().execute("DELETE FROM sync_pending", []).unwrap();
+    round(&mut p, T0 + DAY);
+    same_digests(&p);
+    assert_eq!(contact_view(&p.n_store, &did), contact_view(&p.e.store, &did));
+    assert_eq!(nickname(&p.n_store, &did).as_deref(), Some("Dd"));
+    syncstore::remove_contact_with_op(&mut p.e.store, &p.e.account, &did, T0 + DAY + 10, &mut rng()).unwrap();
+    p.e.store.conn().execute("DELETE FROM sync_pending", []).unwrap();
+    round(&mut p, T0 + 3 * DAY);
+    same_digests(&p);
+    assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), None);
+}
+
+#[test]
+fn a_contact_added_before_a_link_reaches_the_new_device_with_its_ops() {
+    let d = Node::new("ss-c-link-d", 1225);
+    let did = d.account.account_id;
+    let p = linked_prep("ss-c-link", 1220, |e| {
+        full_contact(&mut e.store, &d, T0 + 10, 1);
+        syncstore::update_contact_with_op(&mut e.store, &e.account, &did, Some("Dd"), true, T0 + 20, &mut rng()).unwrap();
+    });
+    assert_eq!(contact_view(&p.n_store, &did), contact_view(&p.e.store, &did));
+    same_digests(&p);
+    // N holds the ops too, and can send them on as E would
+    for (kind, key) in [(sync_kind::CONTACT_ADDED, did.to_vec()), (sync_kind::CONTACT_UPDATE, did.to_vec())] {
+        assert!(stored(&p.e.store, kind, &key).is_some(), "E rebuilds kind {kind}");
+        assert_eq!(stored(&p.n_store, kind, &key), stored(&p.e.store, kind, &key), "kind {kind}");
+    }
+    let mut key = did.to_vec();
+    key.extend_from_slice(&d.account.device.device_id);
+    assert_eq!(stored(&p.n_store, sync_kind::CONTACT_PREKEY, &key), stored(&p.e.store, sync_kind::CONTACT_PREKEY, &key));
+}
+
+#[test]
+fn a_contact_added_op_that_names_another_accounts_manifest_or_the_own_account_is_dropped() {
+    let mut p = linked("ss-c-bad", 1230);
+    let d = Node::new("ss-c-bad-d", 1235);
+    let did = d.account.account_id;
+    full_contact(&mut p.e.store, &d, T0 + 10, 1);
+    let good = syncstore::rebuild(&p.e.store, sync_kind::CONTACT_ADDED, &did).unwrap().unwrap();
+    let SyncBody::ContactAdded(mut c) = good.body else { panic!() };
+    let (oe, on) = (own_e(&p), own_n(&p));
+    // the own manifest under D's row
+    let (own_m, _) = account::load_manifest(&p.e.store, &oe.account).unwrap().unwrap();
+    c.manifest = own_m;
+    let op = SyncOp { id: OpId { counter: 50, device_id: oe.device }, body: SyncBody::ContactAdded(c) };
+    let a = syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op), None, T0 + 20, &mut rng()).unwrap();
+    assert!(a.effects.is_empty());
+    assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), None);
+    assert!(lww_rows(&p.n_store).iter().all(|r| r.0 != sync_kind::CONTACT_ADDED || r.1 != did), "no row");
+    // a ContactPrekey before its contact: dropped with no row (what an op needs)
+    let mut key = did.to_vec();
+    key.extend_from_slice(&d.account.device.device_id);
+    let pk = syncstore::rebuild(&p.e.store, sync_kind::CONTACT_PREKEY, &key).unwrap().unwrap();
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&pk), None, T0 + 30, &mut rng()).unwrap();
+    let recs: i64 = p.n_store.conn().query_row("SELECT count(*) FROM prekey WHERE account_id = ?1", [&did[..]], |r| r.get(0)).unwrap();
+    assert_eq!(recs, 0);
+    assert!(lww_rows(&p.n_store).iter().all(|r| r.0 != sync_kind::CONTACT_PREKEY));
+}
+
+/// Stand-in: on E the user removes contact B (op 5) and adds it again (op 7) while N is off. Ops
+/// leave in ascending kind order (§4.4), so N gets the `ContactAdded` first and the older
+/// `ContactRemoved` after it. B must stay a contact on N. (`ContactAdded` has no body yet, so its
+/// row is written here.)
+#[test]
+fn si_r1_an_older_removal_does_not_delete_a_contact_added_again() {
+    let mut p = linked("si-r1", 980);
+    let (ed, own) = (p.e.account.device.device_id, own_n(&p));
+    p.n_store.conn().execute("UPDATE sync_lww SET counter = 7 WHERE kind = 1 AND key = ?1", params![&B[..]]).unwrap();
+    let is_contact = |s: &Store| s.conn().query_row("SELECT count(*) FROM contact WHERE account_id = ?1", [&B[..]], |r| r.get::<_, i64>(0)).unwrap() == 1;
+    assert!(is_contact(&p.n_store), "control: N holds B");
+    let op = SyncOp { id: OpId { counter: 5, device_id: ed }, body: SyncBody::ContactRemoved { account_id: B } };
+    let hk = &p.hk;
+    let a = p.n_store.transaction(|tx, sealer| Ok(syncstore::apply_op(tx, sealer, &mut rng(), hk, &own, &mut RepairMemory::default(), Some(ed), &op, T0 + DAY).unwrap())).unwrap();
+    assert!(a.stored, "control: the removal is a row of its own");
+    let added: i64 = p.n_store.conn().query_row("SELECT counter FROM sync_lww WHERE kind = 1 AND key = ?1", [&B[..]], |r| r.get(0)).unwrap();
+    assert_eq!(added, 7, "control: the newer ContactAdded stays, so both devices compare equal and nothing repairs this");
+    assert!(is_contact(&p.n_store), "the older removal deleted the contact that was added again");
+}
+
+/// Control: a removal newer than the `ContactAdded` does delete the contact.
+#[test]
+fn si_r2_control_a_newer_removal_deletes_the_contact() {
+    let mut p = linked("si-r2", 985);
+    let (ed, own) = (p.e.account.device.device_id, own_n(&p));
+    let op = SyncOp { id: OpId { counter: 5, device_id: ed }, body: SyncBody::ContactRemoved { account_id: B } };
+    let hk = &p.hk;
+    p.n_store.transaction(|tx, sealer| Ok(syncstore::apply_op(tx, sealer, &mut rng(), hk, &own, &mut RepairMemory::default(), Some(ed), &op, T0 + DAY).unwrap())).unwrap();
+    let n: i64 = p.n_store.conn().query_row("SELECT count(*) FROM contact WHERE account_id = ?1", [&B[..]], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0);
+}
+
+// ---------------------------------------------- kinds 8 to 12: invites and requests (opkinds)
+
+/// An invite as the tests compare it: kind, state, label, expiry, and its prekeys (id, created,
+/// superseded, delete after, a short hash of the public key, made from the seed).
+type InviteView = (i64, i64, Option<String>, i64, Vec<(i64, i64, Option<i64>, Option<i64>, [u8; 4])>);
+
+fn invite_view(store: &Store, tag: &[u8; 8]) -> Option<InviteView> {
+    let h = |b: &[u8]| -> [u8; 4] { hp_crypto::hash(b)[..4].try_into().unwrap() };
+    let row: Option<(i64, i64, i64, Option<String>, i64)> = store
+        .conn()
+        .query_row("SELECT invite_id, kind, state, label, expiry_min FROM invite WHERE invite_tag = ?1", [&tag[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .optional()
+        .unwrap();
+    let (id, kind, state, label, expiry) = row?;
+    let mut st = store.conn().prepare("SELECT prekey_id, created_s, superseded_ms, delete_after_ms, pub FROM invite_prekey WHERE invite_id = ?1 ORDER BY prekey_id").unwrap();
+    let pks = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, h(&r.get::<_, Vec<u8>>(4)?)))).unwrap().map(|r| r.unwrap()).collect();
+    Some((kind, state, label, expiry, pks))
+}
+
+fn tag_of(store: &Store, invite_id: i64) -> [u8; 8] {
+    let t: Vec<u8> = store.conn().query_row("SELECT invite_tag FROM invite WHERE invite_id = ?1", [invite_id], |r| r.get(0)).unwrap();
+    t.try_into().unwrap()
+}
+
+fn kinds_waiting(p: &Pair) -> Vec<u8> {
+    syncstore::waiting(&p.e.store, &p.n.device.device_id).unwrap().iter().map(|x| x.kind).collect()
+}
+
+fn open_tags(store: &Store) -> Vec<[u8; 8]> {
+    account::open_invites(store).unwrap().iter().map(|i| i.1).collect()
+}
+
+#[test]
+fn a_reusable_invite_created_rotated_and_revoked_on_e_shows_on_n() {
+    use hp_wire::InviteKind;
+    let mut p = linked("ss-i-ops", 1300);
+    let opts = account::InviteOptions { label: Some("park"), ..Default::default() };
+    let (iid, _) = account::create_invite(&mut p.e.store, &p.e.account, InviteKind::Reusable, opts, T0 + 10, &mut rng()).unwrap();
+    let tag = tag_of(&p.e.store, iid);
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::INVITE_CREATED, sync_kind::INVITE_PREKEY], "the invite, then its prekey");
+    let eff = drain(&mut p, T0 + 20);
+    assert!(eff.contains(&syncstore::Effect::InviteChanged(tag)));
+    assert!(invite_view(&p.e.store, &tag).is_some());
+    assert_eq!(invite_view(&p.n_store, &tag), invite_view(&p.e.store, &tag));
+    assert_eq!(stored(&p.n_store, sync_kind::INVITE_CREATED, &tag), stored(&p.e.store, sync_kind::INVITE_CREATED, &tag), "the same seed and maker");
+    same_digests(&p);
+    // N answers a reusable link: listened on, and its bundle made with N's account
+    assert!(open_tags(&p.n_store).contains(&tag));
+    assert!(account::reseal_invite(&mut p.n_store, &p.n, &tag, &mut rng()).unwrap());
+    assert!(!account::invite_bundle_sealed(&p.n_store, account::open_invites(&p.n_store).unwrap().iter().find(|i| i.1 == tag).unwrap().0).unwrap().is_empty());
+    // the prekey's rotation: the new prekey and the superseded one
+    let later = T0 + hp_wire::consts::REUSABLE_PREKEY_ROTATION.as_millis() as u64 + 1000;
+    assert!(account::invite_tick(&mut p.e.store, &p.e.account, later, &mut rng()).unwrap());
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::INVITE_PREKEY, sync_kind::INVITE_PREKEY]);
+    drain(&mut p, later + 10);
+    assert_eq!(invite_view(&p.n_store, &tag), invite_view(&p.e.store, &tag));
+    assert_eq!(invite_view(&p.n_store, &tag).unwrap().4.len(), 2, "the old one in its grace");
+    same_digests(&p);
+    // its grace ends on both: the prekey and its op's row go at the time the op carries, with
+    // nothing sent for them (E, the maker, also rotates again then: that goes as ops)
+    let grace = later + hp_wire::consts::REUSABLE_PREKEY_GRACE.as_millis() as u64 + 1000;
+    account::invite_tick(&mut p.e.store, &p.e.account, grace, &mut rng()).unwrap();
+    account::invite_tick(&mut p.n_store, &p.n, grace, &mut rng()).unwrap();
+    let mut first = tag.to_vec();
+    first.extend_from_slice(&1u32.to_be_bytes());
+    for s in [&p.e.store, &p.n_store] {
+        assert!(lww_rows(s).iter().all(|r| !(r.0 == sync_kind::INVITE_PREKEY && r.1 == first)), "the first prekey's row is gone");
+        assert!(invite_view(s, &tag).unwrap().4.iter().all(|k| k.0 != 1), "and the prekey");
+    }
+    assert!(syncstore::waiting(&p.e.store, &p.n.device.device_id).unwrap().iter().all(|x| x.key != first));
+    drain(&mut p, grace + 5);
+    assert_eq!(invite_view(&p.n_store, &tag), invite_view(&p.e.store, &tag));
+    same_digests(&p);
+    // revoke
+    account::revoke_invite(&mut p.e.store, iid, grace + 10).unwrap();
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::INVITE_REVOKED]);
+    let eff = drain(&mut p, grace + 20);
+    assert!(eff.contains(&syncstore::Effect::InviteRevoked(tag)));
+    let v = invite_view(&p.n_store, &tag).unwrap();
+    assert_eq!((v.1, v.4.len()), (4, 0), "revoked, its prekeys gone");
+    assert!(!open_tags(&p.n_store).contains(&tag));
+    same_digests(&p);
+}
+
+#[test]
+fn a_single_use_invite_reaches_n_without_its_prekey_and_its_use_follows() {
+    use hp_wire::InviteKind;
+    let mut p = linked("ss-i-su", 1310);
+    let (iid, link) = account::create_invite(&mut p.e.store, &p.e.account, InviteKind::SingleUse, Default::default(), T0 + 10, &mut rng()).unwrap();
+    let bundle = account::invite_bundle_sealed(&p.e.store, iid).unwrap();
+    let tag = tag_of(&p.e.store, iid);
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::INVITE_CREATED], "a single-use prekey seed never leaves");
+    drain(&mut p, T0 + 20);
+    let v = invite_view(&p.n_store, &tag).unwrap();
+    assert_eq!((v.0, v.1, v.4.len()), (1, 1, 0));
+    assert!(!open_tags(&p.n_store).contains(&tag), "answered only by its maker");
+    let maker: Option<Vec<u8>> = p.n_store.conn().query_row("SELECT creator_device_id FROM invite WHERE invite_tag = ?1", [&tag[..]], |r| r.get(0)).unwrap();
+    assert_eq!(maker.as_deref(), Some(&p.e.account.device.device_id[..]));
+    same_digests(&p);
+    // a prekey op for it is dropped on N, with no row
+    let pk = SyncBody::InvitePrekey { invite_tag: tag, prekey_id: 1, created_s: T0 / 1000, seed: hp_wire::SecretKey32::from_bytes([7; 32]), superseded_ms: None, delete_after_ms: None };
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let op = SyncOp { id: OpId { counter: 90, device_id: oe.device }, body: pk };
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op), None, T0 + 30, &mut rng()).unwrap();
+    assert_eq!(invite_view(&p.n_store, &tag).unwrap().4.len(), 0);
+    assert!(lww_rows(&p.n_store).iter().all(|r| r.0 != sync_kind::INVITE_PREKEY));
+    // used on E: the change reaches N
+    let r = Node::new("ss-i-su-r", 1315);
+    let q = make_request(&link, &bundle, &Req::from_node(&r, "R"), &mut TestRng::seeded(1316));
+    let (out, _) = account::process_request(&mut p.e.store, &p.e.account, &q, &mut StubOpener { opened: 0 }, T0 + 40, &mut rng()).unwrap();
+    assert!(matches!(out, account::RequestOutcome::AcceptedProvisional { .. }), "{out:?}");
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::INVITE_CHANGED]);
+    drain(&mut p, T0 + 50);
+    assert_eq!(invite_view(&p.n_store, &tag).unwrap().1, 2, "used");
+    same_digests(&p);
+}
+
+#[test]
+fn a_request_answered_on_e_leaves_ns_lanes_and_is_not_stored_again() {
+    use hp_wire::InviteKind;
+    let mut p = linked("ss-i-req", 1320);
+    let (iid, link) = account::create_invite(&mut p.e.store, &p.e.account, InviteKind::Reusable, Default::default(), T0 + 10, &mut rng()).unwrap();
+    let bundle = account::invite_bundle_sealed(&p.e.store, iid).unwrap();
+    drain(&mut p, T0 + 20);
+    let n_iid = account::open_invites(&p.n_store).unwrap()[0].0;
+    // one request, heard by both devices (it goes to the invite tag)
+    let r = Node::new("ss-i-req-r", 1325);
+    let q = make_request(&link, &bundle, &Req::from_node(&r, "R"), &mut TestRng::seeded(1326));
+    let stored_on = |store: &mut Store, acc: &Account| match account::process_request(store, acc, &q, &mut StubOpener { opened: 0 }, T0 + 30, &mut rng()).unwrap().0 {
+        account::RequestOutcome::Stored { request_id, .. } => Some(request_id),
+        _ => None,
+    };
+    let rid = stored_on(&mut p.e.store, &p.e.account).expect("stored on E");
+    assert_eq!(stored_on(&mut p.n_store, &p.n), Some(rid), "and on N");
+    let count = |s: &Store| -> i64 { s.conn().query_row("SELECT count(*) FROM request WHERE request_id = ?1", [&rid[..]], |r| r.get(0)).unwrap() };
+    let _ = n_iid;
+    account::decline_request(&mut p.e.store, &rid, T0 + 40).unwrap();
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::REQUEST_DONE]);
+    let eff = drain(&mut p, T0 + 50);
+    assert!(eff.contains(&syncstore::Effect::RequestDone(rid)));
+    assert_eq!(count(&p.n_store), 0, "gone from N's lanes");
+    // the requester sends it again: N does not store it again
+    assert_eq!(stored_on(&mut p.n_store, &p.n), None);
+    assert_eq!(count(&p.n_store), 0);
+}
+
+#[test]
+fn a_lost_invite_and_its_revocation_are_repaired_by_a_round_and_an_older_revocation_keeps_a_newer_invite() {
+    use hp_wire::InviteKind;
+    let mut p = linked("ss-i-rep", 1330);
+    let (iid, _) = account::create_invite(&mut p.e.store, &p.e.account, InviteKind::Reusable, Default::default(), T0 + 10, &mut rng()).unwrap();
+    let tag = tag_of(&p.e.store, iid);
+    p.e.store.conn().execute("DELETE FROM sync_pending", []).unwrap();
+    round(&mut p, T0 + DAY);
+    same_digests(&p);
+    assert_eq!(invite_view(&p.n_store, &tag), invite_view(&p.e.store, &tag));
+    // an InviteRevoked older than the stored InviteCreated: kept as a row, no effect (as si_r1)
+    let (oe, on) = (own_e(&p), own_n(&p));
+    let old = SyncOp { id: OpId { counter: 1, device_id: oe.device }, body: SyncBody::InviteRevoked { invite_tag: tag } };
+    syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&old), None, T0 + DAY + 10, &mut rng()).unwrap();
+    assert_eq!(invite_view(&p.n_store, &tag).unwrap().1, 1, "still open");
+    assert!(open_tags(&p.n_store).contains(&tag));
+    // revoked on E, lost, repaired
+    account::revoke_invite(&mut p.e.store, iid, T0 + 2 * DAY).unwrap();
+    p.e.store.conn().execute("DELETE FROM sync_pending", []).unwrap();
+    round(&mut p, T0 + 3 * DAY);
+    same_digests(&p);
+    assert_eq!(invite_view(&p.n_store, &tag).unwrap().1, 4);
+}
+
+#[test]
+fn an_invite_made_before_a_link_reaches_the_new_device_with_its_ops() {
+    use hp_wire::InviteKind;
+    let mut iid = 0;
+    let p = linked_prep("ss-i-link", 1340, |e| {
+        iid = account::create_invite(&mut e.store, &e.account, InviteKind::Reusable, Default::default(), T0 + 10, &mut rng()).unwrap().0;
+    });
+    let tag = tag_of(&p.e.store, iid);
+    assert_eq!(invite_view(&p.n_store, &tag), invite_view(&p.e.store, &tag));
+    same_digests(&p);
+    assert!(stored(&p.e.store, sync_kind::INVITE_CREATED, &tag).is_some());
+    assert_eq!(stored(&p.n_store, sync_kind::INVITE_CREATED, &tag), stored(&p.e.store, sync_kind::INVITE_CREATED, &tag));
+    let mut key = tag.to_vec();
+    key.extend_from_slice(&1u32.to_be_bytes());
+    assert!(stored(&p.e.store, sync_kind::INVITE_PREKEY, &key).is_some());
+    assert_eq!(stored(&p.n_store, sync_kind::INVITE_PREKEY, &key), stored(&p.e.store, sync_kind::INVITE_PREKEY, &key));
+}
+
+// -------------------------------------------------- kinds 13 and 14: settings (opkinds)
+
+/// The settings as the tests compare them: the `settings` rows hp-node reads, the account's name
+/// and each one-to-one conversation's timer.
+type SettingsView = (Vec<(String, Vec<u8>)>, String, Vec<(Vec<u8>, Option<i64>)>);
+
+fn settings_view(store: &Store) -> SettingsView {
+    let mut st = store.conn().prepare("SELECT key, value FROM settings WHERE key IN ('read_receipts', 'link_previews', 'disappear_default') ORDER BY key").unwrap();
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
+    let name: String = store.conn().query_row("SELECT display_name FROM account WHERE id = 1", [], |r| r.get(0)).unwrap();
+    let mut st = store.conn().prepare("SELECT conv_id, disappearing_s FROM conversation WHERE kind = 1 ORDER BY conv_id").unwrap();
+    let convs = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
+    (rows, name, convs)
+}
+
+fn set_all(store: &mut Store, now: u64) {
+    use hp_wire::devrecord::Setting;
+    for s in [Setting::ReadReceipts(false), Setting::LinkPreviews(true), Setting::DisappearDefault(86_400), Setting::DisplayName(UserText(b"Eve two".to_vec()))] {
+        syncstore::set_setting_with_op(store, s, now).unwrap();
+    }
+}
+
+const CONV_B: [u8; 16] = [0xCB; 16];
+
+#[test]
+fn settings_and_a_conversation_timer_changed_on_e_show_on_n() {
+    let mut p = linked("ss-s-ops", 1400);
+    set_all(&mut p.e.store, T0 + 10);
+    assert_eq!(settings_view(&p.e.store).1, "Eve two");
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::SETTING; 4]);
+    let eff = drain(&mut p, T0 + 20);
+    assert!(eff.contains(&syncstore::Effect::SettingChanged));
+    assert_eq!(settings_view(&p.n_store), settings_view(&p.e.store));
+    same_digests(&p);
+    syncstore::set_disappearing_with_op(&mut p.e.store, &CONV_B, &B, 3600, T0 + 30).unwrap();
+    assert_eq!(kinds_waiting(&p), vec![sync_kind::CONVERSATION_SETTING]);
+    let eff = drain(&mut p, T0 + 40);
+    assert!(eff.contains(&syncstore::Effect::ConversationChanged(CONV_B)));
+    assert_eq!(settings_view(&p.n_store).2, vec![(CONV_B.to_vec(), Some(3600))]);
+    // off again
+    syncstore::set_disappearing_with_op(&mut p.e.store, &CONV_B, &B, 0, T0 + 50).unwrap();
+    drain(&mut p, T0 + 60);
+    assert_eq!(settings_view(&p.n_store), settings_view(&p.e.store));
+    assert_eq!(settings_view(&p.n_store).2, vec![(CONV_B.to_vec(), None)]);
+    same_digests(&p);
+    // a timer for the own account is refused
+    let own = p.e.account.account_id;
+    assert!(syncstore::set_disappearing_with_op(&mut p.e.store, &[0xEE; 16], &own, 3600, T0 + 70).is_err());
+}
+
+/// M5a §4.1: the messages of a conversation decide its timer. The contact turned it off after E had
+/// set it, and that message came to N before E's op, which is older: the timer stays off.
+#[test]
+fn a_timer_op_does_not_undo_a_message_that_sets_the_timer() {
+    for came in [false, true] {
+        let mut p = linked(&format!("ss-s-late-{came}"), 1405);
+        syncstore::set_disappearing_with_op(&mut p.e.store, &CONV_B, &B, 3600, T0 + 30).unwrap();
+        p.n_store.conn().execute("INSERT INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&CONV_B[..], &B[..]]).unwrap();
+        if came {
+            let msg = "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (?1, zeroblob(8), ?2, zeroblob(16), ?3, ?3, 8, zeroblob(4), 0)";
+            p.n_store.conn().execute(msg, params![&CONV_B[..], &B[..], T0 as i64 + 40]).unwrap();
+        }
+        let eff = drain(&mut p, T0 + 50);
+        assert_eq!(eff.contains(&syncstore::Effect::ConversationChanged(CONV_B)), !came);
+        assert_eq!(settings_view(&p.n_store).2, vec![(CONV_B.to_vec(), (!came).then_some(3600))]);
+        same_digests(&p);
+    }
+}
+
+#[test]
+fn lost_settings_are_repaired_by_a_round_and_reach_a_new_device_by_the_link() {
+    let mut p = linked("ss-s-rep", 1410);
+    set_all(&mut p.e.store, T0 + 10);
+    syncstore::set_disappearing_with_op(&mut p.e.store, &CONV_B, &B, 7200, T0 + 20).unwrap();
+    p.e.store.conn().execute("DELETE FROM sync_pending", []).unwrap();
+    round(&mut p, T0 + DAY);
+    same_digests(&p);
+    assert_eq!(settings_view(&p.n_store), settings_view(&p.e.store));
+    let q = linked_prep("ss-s-link", 1420, |e| {
+        set_all(&mut e.store, T0 + 10);
+        // the node's account in memory follows its name (hp-node does this with the op)
+        e.account.display_name = "Eve two".to_string();
+        syncstore::set_disappearing_with_op(&mut e.store, &CONV_B, &B, 7200, T0 + 20).unwrap();
+    });
+    assert_eq!(settings_view(&q.n_store), settings_view(&q.e.store));
+    same_digests(&q);
+    for key in [&[1u8][..], &[2], &[3], &[4]] {
+        assert!(stored(&q.e.store, sync_kind::SETTING, key).is_some());
+        assert_eq!(stored(&q.n_store, sync_kind::SETTING, key), stored(&q.e.store, sync_kind::SETTING, key));
+    }
+    assert_eq!(stored(&q.n_store, sync_kind::CONVERSATION_SETTING, &CONV_B), stored(&q.e.store, sync_kind::CONVERSATION_SETTING, &CONV_B));
+}
+
 /// Link-time marks (orch, 2026-12-17; M5a §4.3): at the link's commit point N holds exactly E's
 /// kind 6 rows. So N marks each transferred `Unblock` row for every other own device but E; E
 /// adds no mark for N on the rows N got; a row E stored after the export (N lacks it) and every
@@ -1138,7 +1649,7 @@ fn link_time_marks_follow_the_commit_point() {
             .execute("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, ?2, ?3, ?4)", params![&k(c)[..], (c + 1) as i64, &[0x77u8; 16][..], &named])
             .unwrap();
     };
-    let (mut p, d) = link_full("ss-link-marks", 962, true, |st| unblock(st, 2), |e| unblock(&e.store, 4));
+    let (mut p, d) = link_full("ss-link-marks", 962, true, |e| unblock(&e.store, 2), |e| unblock(&e.store, 4));
     let d = d.unwrap();
     let (ed, nd) = (p.e.account.device.device_id, p.n.device.device_id);
     let marks = |st: &Store, key: &[u8]| -> Vec<Vec<u8>> {
@@ -1177,13 +1688,13 @@ fn three_devices_with_one_label_n_marks_only_the_third() {
         972,
         true,
         |st| {
-            st.conn()
+            st.store.conn()
                 .execute("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, 3, ?2, ?3)", params![&k[..], &[0x77u8; 16][..], &[&2u64.to_be_bytes()[..], &[0x77u8; 16][..]].concat()])
                 .unwrap();
-            let own: Vec<u8> = st.conn().query_row("SELECT account_id FROM account", [], |r| r.get(0)).unwrap();
-            let (m, _) = account::load_manifest(st, &own.try_into().unwrap()).unwrap().unwrap();
+            let own: Vec<u8> = st.store.conn().query_row("SELECT account_id FROM account", [], |r| r.get(0)).unwrap();
+            let (m, _) = account::load_manifest(&st.store, &own.try_into().unwrap()).unwrap().unwrap();
             for dev in m.devices.iter().map(|x| x.device_id).chain([n_id]) {
-                st.conn().execute("INSERT OR REPLACE INTO own_device (device_id, label) VALUES (?1, 'Phone')", [&dev[..]]).unwrap();
+                st.store.conn().execute("INSERT OR REPLACE INTO own_device (device_id, label) VALUES (?1, 'Phone')", [&dev[..]]).unwrap();
             }
         },
         |_| {},
@@ -1631,4 +2142,293 @@ fn a_newly_linked_device_publishes_no_row_that_is_not_in_the_set() {
     give(&mut p, true, sync_kind::AKS_UPDATE, &own, T0 + 61_000);
     assert!(n_tick(&mut p, T0 + 62_000).is_none() && n_tick(&mut p, T0 + DAY).is_none());
     assert_eq!(set_keys(&p.n_store, &p.n), vec![[1; 32]]);
+}
+
+/// `accept_linked_manifest_with`: an error in `also` undoes everything, its own writes, the
+/// manifest and N's marks; without one, all of it is stored; and `also` does not run again for a
+/// manifest that is stored already.
+#[test]
+fn what_e_writes_with_the_linked_manifest_is_stored_with_it_or_not_at_all() {
+    let mut e = Node::new("ss-also", 990);
+    let keys = e.account.aik(&e.store, &mut e.vault, &mut NoAuth).unwrap();
+    let own = e.account.account_id;
+    let me = e.account.device.device_id;
+    let nk = n_keys(991);
+    let n_id = nk.device_id;
+    let entry = Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: nk, display_name: String::new() }.device_entry(2);
+    let (cur, before) = account::load_manifest(&e.store, &own).unwrap().unwrap();
+    let manifest = build_manifest(&keys.aik, vec![e.account.device_entry(1), entry], vec![], cur.version, 1, &mut e.rng).unwrap();
+    // a kind 6 row that N did not get
+    let key = [&X[..], &1u64.to_be_bytes()[..], &me[..]].concat();
+    e.store
+        .conn()
+        .execute("INSERT INTO sync_lww (kind, key, counter, device_id, undoes) VALUES (6, ?1, 2, ?2, ?3)", params![&key, &me[..], &[&1u64.to_be_bytes()[..], &me[..]].concat()])
+        .unwrap();
+    let count = |e: &Node, t: &str| -> i64 { e.store.conn().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0)).unwrap() };
+    let pending = |tx: &hp_store::sql::Transaction<'_>| tx.execute("INSERT INTO manifest_publish_pending (id, version) VALUES (1, 2)", []).map(|_| ());
+
+    let r = account::accept_linked_manifest_with(&mut e.store, &manifest, &n_id, &[], T0, |tx| {
+        pending(tx)?;
+        Err(hp_identity::IdentityError::BadSignature)
+    });
+    assert!(r.is_err());
+    assert!(account::load_manifest(&e.store, &own).unwrap().unwrap().1 == before, "the manifest was stored");
+    assert_eq!((count(&e, "manifest_publish_pending"), count(&e, "sync_mark")), (0, 0));
+
+    account::accept_linked_manifest_with(&mut e.store, &manifest, &n_id, &[], T0, |tx| Ok(pending(tx)?)).unwrap();
+    assert!(account::load_manifest(&e.store, &own).unwrap().unwrap().1 == manifest, "the manifest was not stored");
+    assert_eq!((count(&e, "manifest_publish_pending"), count(&e, "sync_mark")), (1, 1));
+
+    account::accept_linked_manifest_with(&mut e.store, &manifest, &n_id, &[], T0, |_| panic!("stored already")).unwrap();
+}
+
+/// The finished join (state 4) by an invite of X and one under way (state 2) of Y, each with the
+/// session its request made (its `setup_id` is the setup's hash), and an older session with Y. Each
+/// account has the numbers kept for two devices, one of which has the sessions.
+fn put_joins(s: &Store) {
+    let sid = |n: u8, setup: &[u8], acc: &[u8; 32]| {
+        s.conn()
+            .execute(
+                "INSERT INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, updated_ms) VALUES (?1, ?2, ?3, zeroblob(16), 2, 2, x'00', 0)",
+                params![&[n; 16][..], &hp_crypto::hash(setup)[..16], &acc[..]],
+            )
+            .unwrap();
+    };
+    for (acc, state, setup) in [(X, 4, b"x"), (Y, 2, b"y")] {
+        s.conn()
+            .execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, bundle, created_ms, setup) VALUES (?1, x'00', zeroblob(8), ?2, x'01', 0, ?3)", params![&acc[..], state, &setup[..]])
+            .unwrap();
+        sid(acc[0], setup, &acc);
+        for d in [0u8, 1] {
+            s.conn().execute("INSERT OR REPLACE INTO session_number (account_id, device_id, highest) VALUES (?1, ?2, 5)", params![&acc[..], &[d; 16][..]]).unwrap();
+        }
+    }
+    sid(0x77, b"older", &Y);
+}
+
+fn join_states(s: &Store) -> Vec<(u8, i64)> {
+    let mut st = s.conn().prepare("SELECT inviter_account, state FROM joining ORDER BY inviter_account").unwrap();
+    st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?[0], r.get(1)?))).unwrap().map(|x| x.unwrap()).collect()
+}
+
+/// The sessions, and whose devices' numbers are kept.
+fn sessions(s: &Store) -> (Vec<u8>, Vec<(u8, u8)>) {
+    let mut st = s.conn().prepare("SELECT session_id FROM session ORDER BY session_id").unwrap();
+    let ids = st.query_map([], |r| Ok(r.get::<_, Vec<u8>>(0)?[0])).unwrap().map(|x| x.unwrap()).collect();
+    let mut st = s.conn().prepare("SELECT account_id, device_id FROM session_number ORDER BY account_id, device_id").unwrap();
+    let kept = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?[0], r.get::<_, Vec<u8>>(1)?[0]))).unwrap().map(|x| x.unwrap()).collect();
+    (ids, kept)
+}
+
+/// At every way a contact goes, its finished join goes in the same transaction. A removal leaves a
+/// join under way, with its session, the only one the inviter answers in, and no other; a block
+/// ends it too (orch's ruling, 2026-12-23) and leaves no session. The numbers go with the sessions
+/// (M1b §3.7 rule 1): only that of the device a join under way is with stays.
+#[test]
+fn a_finished_join_goes_with_its_contact_and_one_under_way_stays() {
+    // an own device's ContactRemoved, and one made here
+    let mut p = linked("ss-join", 960);
+    put_joins(&p.e.store);
+    let oe = own_e(&p);
+    for acc in [X, Y] {
+        syncstore::make_op(&mut p.e.store, &p.hk, &oe, SyncBody::ContactRemoved { account_id: acc }, T0 + 10, &mut rng()).unwrap();
+    }
+    assert_eq!((join_states(&p.e.store), sessions(&p.e.store)), (vec![(Y[0], 2)], (vec![Y[0]], vec![(Y[0], 0)])));
+
+    // a block by an op, and here
+    put_joins(&p.n_store);
+    let on = own_n(&p);
+    for acc in [X, Y] {
+        syncstore::make_op(&mut p.n_store, &p.hk, &on, block(acc), T0 + 20, &mut rng()).unwrap();
+    }
+    assert_eq!((join_states(&p.n_store), sessions(&p.n_store)), (vec![], (vec![], vec![])));
+    let mut a = Node::new("ss-join-b", 970);
+    put_joins(&a.store);
+    for acc in [X, Y] {
+        account::block(&mut a.store, &acc, 1, T0).unwrap();
+    }
+    assert_eq!((join_states(&a.store), sessions(&a.store)), (vec![], (vec![], vec![])));
+
+    // a provisional contact that lapses (X, Y) and one whose manifest does not fit its claim
+    let mut a = Node::new("ss-join-p", 980);
+    let provisional = |s: &Store, acc: &[u8; 32]| {
+        s.conn()
+            .execute(
+                "INSERT INTO contact (account_id, display_name, name_skeleton, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, added_ms) VALUES (?1, 'x', 'x', 1, ?2, zeroblob(16), zeroblob(16), 0)",
+                params![&acc[..], T0 as i64],
+            )
+            .unwrap();
+    };
+    put_joins(&a.store);
+    provisional(&a.store, &X);
+    provisional(&a.store, &Y);
+    assert_eq!(account::provisional_tick(&mut a.store, T0 + 1).unwrap().len(), 2);
+    assert_eq!((join_states(&a.store), sessions(&a.store)), (vec![(Y[0], 2)], (vec![Y[0]], vec![(Y[0], 0)])));
+    let mut a = Node::new("ss-join-c", 990);
+    put_joins(&a.store);
+    provisional(&a.store, &X);
+    assert!(account::confirm_provisional(&mut a.store, &X, b"not a manifest", T0).unwrap().is_err());
+    assert_eq!(join_states(&a.store), vec![(Y[0], 2)]);
+}
+
+/// A block ends a join under way with the account (orch's ruling, 2026-12-23): its row goes in the
+/// block's transaction, and with it what the join had queued: its request's fragments, the rows
+/// addressed to the inviter, the first messages waiting and the route to the invite tag. Another
+/// join's stay. The same here and by a `Block` from an own other device.
+#[test]
+fn a_block_ends_a_join_under_way_with_what_it_had_queued() {
+    let queued = |s: &Store, acc: &[u8; 32], state: i64| {
+        let tag = [acc[0]; 8];
+        let c = s.conn();
+        c.execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, created_ms) VALUES (?1, x'00', zeroblob(8), ?2, 0)", params![&acc[..], state]).unwrap();
+        c.execute("INSERT INTO contact_route (account_id, tag, until_ms) VALUES (?1, ?2, 1)", params![&acc[..], &tag[..]]).unwrap();
+        c.execute("INSERT INTO join_queue (inviter_account, content_type, payload, created_ms) VALUES (?1, 1, x'68', 0)", params![&acc[..]]).unwrap();
+        // a request fragment to the invite tag, and a session row to the inviter
+        c.execute("INSERT INTO outbox (envelope, created_ms, kind, tag0) VALUES (zeroblob(400), 0, 2, ?1)", params![&tag[..]]).unwrap();
+        c.execute("INSERT INTO outbox (envelope, created_ms, kind, to_account) VALUES (zeroblob(400), 0, 0, ?1)", params![&acc[..]]).unwrap();
+    };
+    let left = |s: &Store| {
+        let n = |t: &str| s.conn().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        (n("joining"), n("contact_route"), n("join_queue"), n("outbox"))
+    };
+    for (i, state) in [1, 2, 3].into_iter().enumerate() {
+        let i = i as u64;
+        let mut a = Node::new(&format!("ss-endjoin-{state}"), 1000 + i);
+        queued(&a.store, &X, state);
+        queued(&a.store, &Y, state);
+        account::block(&mut a.store, &Y, 1, T0).unwrap();
+        assert_eq!((join_states(&a.store), left(&a.store)), (vec![(X[0], state)], (1, 1, 1, 2)), "a block here, state {state}");
+    }
+    let mut p = linked("ss-endjoin-op", 1010);
+    let before = left(&p.n_store).3;
+    queued(&p.n_store, &X, 2);
+    queued(&p.n_store, &Y, 2);
+    let on = own_n(&p);
+    syncstore::make_op(&mut p.n_store, &p.hk, &on, block(Y), T0 + 20, &mut rng()).unwrap();
+    assert_eq!((join_states(&p.n_store), left(&p.n_store)), (vec![(X[0], 2)], (1, 1, 1, 2 + before)), "a block by an op");
+    // a removal is not a block: a new invite under way stays with all it has
+    syncstore::make_op(&mut p.n_store, &p.hk, &on, SyncBody::ContactRemoved { account_id: X }, T0 + 30, &mut rng()).unwrap();
+    assert_eq!(left(&p.n_store), (1, 1, 1, 2 + before));
+}
+
+// ------------------------------------------------ review of the op kinds (lead, 2026-12-23)
+
+/// D's manifest number `n` with a second device, or (`dropped`) with that device revoked.
+fn manifest_with(d: &mut Node, second: u64, dropped: bool, n: u64) -> Vec<u8> {
+    let keys = d.account.aik(&d.store, &mut d.vault, &mut NoAuth).unwrap();
+    let mut devs = vec![d.account.device_entry(1)];
+    let device = n_keys(second);
+    let id = device.device_id;
+    if !dropped {
+        devs.push(Account { account_id: d.account.account_id, aik_pub: keys.aik_pub.clone(), device, display_name: String::new() }.device_entry(1));
+    }
+    build_manifest(&keys.aik, devs, if dropped { vec![id] } else { vec![] }, T0 / 1000 + n, 1, &mut d.rng).unwrap()
+}
+
+fn put_session(s: &Store, acc: &[u8; 32], dev: &[u8; 16]) {
+    s.conn()
+        .execute(
+            "INSERT INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, updated_ms) VALUES (randomblob(16), randomblob(16), ?1, ?2, 1, 1, x'01', 5)",
+            params![&acc[..], &dev[..]],
+        )
+        .unwrap();
+}
+
+fn sessions_with(s: &Store, acc: &[u8; 32], dev: &[u8; 16]) -> i64 {
+    s.conn().query_row("SELECT count(*) FROM session WHERE peer_account_id = ?1 AND peer_device_id = ?2", params![&acc[..], &dev[..]], |r| r.get(0)).unwrap()
+}
+
+/// D revoked its second device. E, which has D's new manifest, removes D and adds it again; N was
+/// off and holds the old manifest, with a session with the revoked device. N gets the new manifest
+/// inside the `ContactAdded`: what it had of the revoked device has to go, as with any manifest,
+/// since the same manifest from D itself is only a duplicate then.
+#[test]
+fn lead_1_a_manifest_that_comes_in_a_contact_added_drops_the_devices_it_revokes() {
+    let mut p = linked("ld-1", 2100);
+    let mut d = Node::new("ld-1-d", 2105);
+    let did = d.account.account_id;
+    let second = n_keys(2106).device_id;
+    let (m1, m2) = (manifest_with(&mut d, 2106, false, 0), manifest_with(&mut d, 2106, true, 10));
+    let set = account::own_aks(&d.store, &d.account).unwrap();
+    account::accept_manifest(&mut p.e.store, &m1, Some(&did), T0 + 5).unwrap();
+    account::add_contact(&mut p.e.store, &did, "Dee", &set, T0 + 5, &mut rng()).unwrap();
+    drain(&mut p, T0 + 10);
+    assert_eq!(account::load_manifest(&p.n_store, &did).unwrap().unwrap().1, m1, "control: N has the first manifest");
+    put_session(&p.n_store, &did, &second);
+    syncstore::remove_contact_with_op(&mut p.e.store, &p.e.account, &did, T0 + 20, &mut rng()).unwrap();
+    account::accept_manifest(&mut p.e.store, &m2, Some(&did), T0 + 30).unwrap();
+    account::add_contact(&mut p.e.store, &did, "Dee", &set, T0 + 30, &mut rng()).unwrap();
+    drain(&mut p, T0 + 40);
+    assert_eq!(account::load_manifest(&p.n_store, &did).unwrap().unwrap().1, m2, "control: N has the second one");
+    let (dec, _) = account::accept_manifest(&mut p.n_store, &m2, Some(&did), T0 + 50).unwrap();
+    assert!(matches!(dec, hp_identity::manifest::ManifestDecision::Duplicate), "control: D's own message of it changes nothing");
+    assert_eq!(sessions_with(&p.n_store, &did, &second), 0, "the session with the revoked device goes");
+}
+
+/// A `ContactPrekey` for a device that D's manifest no longer lists: no record of it stays here,
+/// whether the op comes before the `ContactAdded` with the manifest that drops the device or after.
+#[test]
+fn a_contact_prekey_for_a_dropped_device_stays_in_no_order() {
+    for prekey_first in [true, false] {
+        let mut p = linked("ld-3", 2120);
+        let mut d = Node::new("ld-3-d", 2125);
+        let did = d.account.account_id;
+        let second = n_keys(2126);
+        let (m1, m2) = (manifest_with(&mut d, 2126, false, 0), manifest_with(&mut d, 2126, true, 10));
+        let set = account::own_aks(&d.store, &d.account).unwrap();
+        account::accept_manifest(&mut p.e.store, &m1, Some(&did), T0 + 5).unwrap();
+        account::add_contact(&mut p.e.store, &did, "Dee", &set, T0 + 5, &mut rng()).unwrap();
+        drain(&mut p, T0 + 10);
+        let (rec, _) = hp_identity::prekey::create_spk(&second.dsk, second.device_id, 1, T0 / 1000, &mut rng()).unwrap();
+        let record = hp_wire::PrekeyRecord::decode(&rec).unwrap();
+        let (oe, on) = (own_e(&p), own_n(&p));
+        let op = SyncOp { id: OpId { counter: 90, device_id: oe.device }, body: SyncBody::ContactPrekey { account_id: did, record } };
+        let count = |p: &Pair| -> i64 { p.n_store.conn().query_row("SELECT count(*) FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&did[..], &second.device_id[..]], |r| r.get(0)).unwrap() };
+        let gives = |p: &mut Pair| {
+            syncstore::receive(&mut p.n_store, &p.hk, &on, &mut RepairMemory::default(), oe.device, &op_bytes(&op), None, T0 + 35, &mut rng()).unwrap();
+        };
+        if prekey_first {
+            gives(&mut p);
+            assert_eq!(count(&p), 1, "control: taken while the device is listed");
+        }
+        syncstore::remove_contact_with_op(&mut p.e.store, &p.e.account, &did, T0 + 20, &mut rng()).unwrap();
+        account::accept_manifest(&mut p.e.store, &m2, Some(&did), T0 + 30).unwrap();
+        account::add_contact(&mut p.e.store, &did, "Dee", &set, T0 + 30, &mut rng()).unwrap();
+        drain(&mut p, T0 + 40);
+        assert!(account::load_manifest(&p.n_store, &did).unwrap().unwrap().1 == m2, "control: N has the second one");
+        if !prekey_first {
+            gives(&mut p);
+        }
+        assert_eq!(count(&p), 0, "prekey first {prekey_first}");
+    }
+}
+
+/// N accepted a request that claims to be D, with D's device id and another DIK (M1a §6.9). Then E
+/// adds the real D, and N gets the `ContactAdded`. The request's session never stood under D's
+/// account, and the op neither puts it there nor ends it (orch, 8005889815, point 7): it ends with
+/// its own manifest or its time. A real request of D's is proven by the manifest in the op.
+#[test]
+fn lead_2_a_contact_added_leaves_a_request_in_that_contacts_name_apart() {
+    let mut p = linked("ld-2", 2110);
+    let d = Node::new("ld-2-d", 2115);
+    let (did, dev) = (d.account.account_id, d.account.device.device_id);
+    let dik = hp_crypto::hash(d.account.device_entry(1).dik_pub.as_slice());
+    for (own_id, dik) in [([0xF1u8; 32], [0u8; 16]), ([0xF2; 32], dik[..16].try_into().unwrap())] {
+        p.n_store
+            .conn()
+            .execute(
+                "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, added_ms, claimed_account_id) VALUES (?1, 'Dee', 'dee', 0, 1, ?2, ?3, ?4, 5, ?5)",
+                params![&own_id[..], (T0 + 7 * DAY) as i64, &dev[..], &dik[..], &did[..]],
+            )
+            .unwrap();
+        put_session(&p.n_store, &own_id, &dev);
+    }
+    full_contact(&mut p.e.store, &d, T0 + 10, 1);
+    drain(&mut p, T0 + 20);
+    assert_eq!(account::contact_state(&p.n_store, &did).unwrap(), Some(false), "control: D is a contact on N");
+    assert_eq!(sessions_with(&p.n_store, &did, &dev), 0, "no request's session is D's by the op alone");
+    // the node settles the claims after the op
+    let s = account::settle_claims(&mut p.n_store, Some(&did), T0 + 21).unwrap();
+    assert_eq!(s.proven.iter().map(|x| x.from).collect::<Vec<_>>(), [[0xF2; 32]]);
+    assert_eq!((sessions_with(&p.n_store, &did, &dev), sessions_with(&p.n_store, &[0xF1; 32], &dev)), (1, 1));
 }

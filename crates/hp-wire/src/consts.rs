@@ -94,6 +94,16 @@ pub const HEARD_BUCKET: Duration = secs(30 * MIN);
 pub const HEARD_BUCKET_COUNT: u32 = 4;
 /// Heard-sketch buckets that count as recent (ALGORITHMS §2).
 pub const HEARD_BUCKET_USEFUL: u32 = 2;
+/// Fill above which a heard-sketch bucket is treated as unknown, percent (ALGORITHMS §2).
+pub const HEARD_SATURATION: u8 = 35;
+/// Most bits set in an interest filter; one with more counts as not sent (ALGORITHMS §1). 25 % of
+/// 2^15: a bundle's 4 tags match such a filter by chance in 1.6 % of cases.
+pub const INTEREST_BITS_MAX: u32 = 8_192;
+/// Most bits that the filters of one link may set together within one salt period.
+pub const INTEREST_BITS_PERIOD_MAX: u32 = 2 * INTEREST_BITS_MAX;
+/// Most tags a device puts into its interest filter (ALGORITHMS §1): its own first, then those of the
+/// owners it is a mailbox for, then those of its anchor clients.
+pub const LISTEN_TAGS_MAX: u32 = 2_000;
 /// Focus margin in buckets (ALGORITHMS §4.2).
 pub const FOCUS_MARGIN: u32 = 0;
 /// Fill above which a reachability filter is treated as unknown, percent (ALGORITHMS §5).
@@ -116,6 +126,13 @@ pub const MAILBOXES_MAX: u32 = 5;
 pub const MAILBOXES_PER_BUNDLE: u32 = 3;
 /// Mailbox storage per owner (HLD §8.4, D20).
 pub const MAILBOX_QUOTA_PER_OWNER: u64 = 100 * MIB;
+/// What bundles whose cover a mailbox can't check may take of an owner's quota: requests, answers, and
+/// what goes under a set that the mailbox doesn't have (M5a §5.4). Implementation.
+pub const MAILBOX_UNCHECKED_QUOTA: u64 = MIB;
+/// Bundles that one `MAILBOX_FETCHED` names at most (M1b §6.7).
+pub const MAILBOX_FETCHED_MAX: usize = 50;
+/// One of them at most in this time, for each device of a mailbox (M1b §6.7). Implementation.
+pub const MAILBOX_FETCHED_EVERY: Duration = secs(MIN);
 /// Total mailbox storage on a phone (HLD §8.4).
 pub const MAILBOX_TOTAL_CAP_PHONE: u64 = GIB;
 /// Total mailbox storage on a desktop (HLD §8.4).
@@ -249,6 +266,15 @@ pub const PROTECTED_MODE_QUIET: Duration = secs(72 * HOUR);
 pub const KEY_ROTATION_BATCH: Duration = secs(HOUR);
 /// Grace period of the previous signed prekey (HLD §5.1; M1a spec §12).
 pub const SPK_GRACE: Duration = secs(7 * DAY);
+/// Accepted requests kept at once that claim to be from one account and aren't proven yet; one more
+/// drops the oldest (M1a spec §6.9; orch, issue #1, 8005696475). Implementation.
+pub const UNPROVEN_PER_ACCOUNT_MAX: u32 = 4;
+/// Contents kept of one unproven session until its claim is proven (M1a spec §6.9), and their
+/// bytes; then in all. What finds no room isn't taken: it comes again. Implementation.
+pub const UNPROVEN_HELD_MAX: u32 = 64;
+pub const UNPROVEN_HELD_BYTES: u32 = 256 * 1024;
+pub const UNPROVEN_HELD_TOTAL: u32 = 256;
+pub const UNPROVEN_HELD_TOTAL_BYTES: u32 = 1024 * 1024;
 /// Requests kept in the *Known* lane per reusable link; never evicted (M1a spec §7.3, Q6).
 pub const REQUEST_KNOWN_MAX: u32 = 1000;
 /// Bytes kept in the *Others* lane per reusable link (HLD §5.3 "about 25 MB"; M1a spec §7.3).
@@ -257,6 +283,9 @@ pub const REQUEST_INBOX_BYTES: u64 = 25 * MIB;
 pub const ACCESS_WORD_MAX: usize = 32;
 /// Tag epochs a device keeps listening on its previous address key set (M1a spec §8.3).
 pub const AKS_OLD_LISTEN: u32 = TAG_LISTEN_EPOCHS;
+/// Tag epochs for which the cover of an old tag can still be taken off: the longest life of a bundle,
+/// at a mailbox, and a day (M1b §6.7). Implementation.
+pub const COVER_KEY_HOLD: u32 = 31;
 /// Own mailbox keys kept only to recognise bundles a mailbox still holds (M5a §5.2,
 /// `mailbox_key_held` mode 2: an old set's mailbox keys, and released keys whose listening a block
 /// or revocation ended early): at most this many; the oldest goes first. They are never listened
@@ -288,16 +317,76 @@ pub const HINT_WINDOW: u32 = 32;
 pub const HELD_ENVELOPES_MAX: u32 = 1000;
 /// Incomplete fragmented objects pending per device (M1b §6.4).
 pub const FRAGMENT_OBJECTS_MAX: u32 = 64;
-/// Data bytes per fragment (M1b §6.4).
-pub const FRAGMENT_DATA_LEN: usize = 393;
+/// Of those, at most from the devices of one account over bound links, and from each other link
+/// (M1b §6.4; orch, issue #1, 7995989137). Implementation.
+pub const FRAGMENT_OBJECTS_PER_LINK: u32 = 16;
+/// Of the pending fragment objects, those that accounts may own together: the rest always stays for
+/// links that are bound to nobody (M1b §6.4; orch, issue #1, 8014992807). Implementation.
+pub const FRAGMENT_OBJECTS_ACCOUNTS: u32 = 48;
+/// A pending fragment object ends this long after its first fragment, whatever comes later (M1b §6.4;
+/// orch, issue #1, 8014992807). Implementation.
+pub const FRAGMENT_OBJECT_LIFE: Duration = secs(6 * DAY);
+/// Bytes of a fragment after the first (M1b §6.4). A setup's or request's first fragment holds
+/// [`FRAGMENT_FIRST_LEN`], less the list of the others.
+pub const FRAGMENT_DATA_LEN: usize = 390;
+/// Bytes of a first fragment for its list and data together (M1b §6.4).
+pub const FRAGMENT_FIRST_LEN: usize = 387;
+/// One entry of the list in a first fragment: the hash of another fragment (M1b §6.4).
+pub const FRAGMENT_HASH_LEN: usize = 12;
+/// Fragments of one object at most: as many as the list in the first one has room for (M1b §6.4).
+pub const FRAGMENTS_MAX: usize = 33;
+/// Different fragments held for one index of an object whose first fragment isn't here, from one
+/// bringer (M1b §6.4). Implementation.
+pub const HELD_FRAGMENTS_PER_INDEX: usize = 4;
+/// Fragments held of one such object, from one bringer (M1b §6.4). Implementation.
+pub const FRAGMENTS_UNCHECKED_MAX: usize = 64;
+/// Pending fragment objects of contact requests and invite bundles, beside `FRAGMENT_OBJECTS_MAX`
+/// (M1b §6.4; orch, issue #1, 8021316714 point 4). Implementation.
+pub const FRAGMENT_OBJECTS_INVITES: u32 = 32;
+/// Different tags kept with one pending object, for its acks (M1b §6.7). Implementation.
+pub const FRAGMENT_TAGS_MAX: usize = 8;
+/// Envelopes held that came under an invite's tag, beside `HELD_ENVELOPES_MAX`; half of them from
+/// one bringer at most (M1b §6.5; orch, issue #1, 8022484347). Implementation.
+pub const HELD_ENVELOPES_INVITES: u32 = 128;
+/// Chunks without a pointer that came under an invite's tag, beside `HELD_ENVELOPES_MAX`; half of
+/// them from one bringer at most (M1b §6.6; orch, issue #1, 8022484347). Implementation.
+pub const HELD_CHUNKS_INVITES: u32 = 1_500;
+/// How many fragments an object of `total_len` bytes has (M1b §6.4), the smallest number that holds
+/// it; `None` for an empty one and one that is too long.
+pub const fn fragment_count(total_len: usize) -> Option<u8> {
+    if total_len == 0 {
+        return None;
+    }
+    // each further fragment takes its entry in the list from the first one
+    let each = FRAGMENT_DATA_LEN - FRAGMENT_HASH_LEN;
+    let n = if total_len <= FRAGMENT_FIRST_LEN { 1 } else { 1 + (total_len - FRAGMENT_FIRST_LEN).div_ceil(each) };
+    if n > FRAGMENTS_MAX { None } else { Some(n as u8) }
+}
 /// Data bytes per content chunk (M1b §6.6).
-pub const CONTENT_CHUNK_DATA_LEN: usize = 370;
-/// Sessions kept per peer device (M1b §3.7).
+pub const CONTENT_CHUNK_DATA_LEN: usize = 363;
+/// The longest content object (M1b §9.1): version, type, time, 4 parents, a payload of 65 535 B.
+pub const CONTENT_OBJECT_MAX_LEN: usize = 1 + 1 + 8 + 1 + 4 * 8 + 2 + u16::MAX as usize;
+/// Different chunks held for one index of a content while its pointer is not here (M1b §6.6; orch,
+/// issue #1, 8006059138). Implementation.
+pub const HELD_CHUNKS_PER_INDEX: usize = 4;
+/// Bytes of the contents of one author whose pointer is here and which are not complete, with
+/// `ENVELOPE_LEN` for each pointer and each chunk (M1b §6.6; orch, issue #1, 8006059138): ten of the
+/// longest. Implementation.
+pub const PENDING_CONTENT_MAX: usize = 768 * 1024;
+/// Sessions with a peer device that aren't leaving, normally (M1b §3.7 rule 3).
 pub const SESSIONS_PER_PEER_DEVICE: u32 = 2;
+/// Sessions with a peer device at the most, the leaving ones included (M1b §3.7 rule 3).
+pub const SESSIONS_HELD_MAX: u32 = 6;
 /// A session without a message for this long retires (M1b §3.7).
 pub const SESSION_RETIRE_AFTER: Duration = secs(7 * DAY);
-/// Minimum spacing of setup re-sends while a session is initiated (M1b §3.7).
+/// The first copy of an unanswered session's setup goes after this long; the time doubles with each
+/// copy, up to a day (M1b §3.7 rule 4).
 pub const SETUP_RESEND: Duration = secs(10 * MIN);
+/// The first copy goes with this envelope of the session, if that is sooner; the number doubles
+/// with each copy (M1b §3.7 rule 4).
+pub const SETUP_RESEND_ENVELOPES: u32 = 32;
+/// A session's number is below this (M1b §3.7 rule 1, §7.1): 2^62.
+pub const SESSION_NUMBER_LIMIT: u64 = 1 << 62;
 /// Delay before a gap request (M1b §8).
 pub const GAP_REQUEST_DELAY: Duration = secs(60);
 /// Edits and deletes held per conversation while their target is missing (M1b §9.2).
@@ -320,6 +409,11 @@ pub const ACK_TABLE_MAX: u32 = 50_000;
 pub const ACK_OFFER_MAX: u32 = 400;
 /// Ack requests per contact (M2 §4.4).
 pub const ACK_REQUESTS_MAX: u32 = 64;
+/// Commits that a device names on one link beyond those of bundles the peer gave it or got from it:
+/// at once, and refilled in an hour (M2 §4.4). An implementation constant.
+pub const ACK_REQUESTS_LINK: u32 = 64;
+/// The same for all links together that are not bound to a contact device or an own one.
+pub const ACK_REQUESTS_STRANGERS: u32 = 128;
 /// Secrets in one `AckPush` (M2 run-1 answer E1).
 pub const ACK_PUSH_MAX: u32 = 64;
 /// Gossip ack table entries (E1); oldest arrival dropped first.
@@ -333,11 +427,19 @@ pub const REFUSED_MAX: u32 = 60;
 pub const REFUSED_BATCH: Duration = Duration::from_millis(200);
 /// Bundle ids in a summary vector (M2 §3.6).
 pub const SUMMARY_MAX: u32 = 2_000;
+/// On a new link, how long a bundle that was there before the link waits for the peer's first summary
+/// (ALGORITHMS §4.4). An implementation constant, not HLD §17.
+pub const FIRST_SUMMARY_WAIT: Duration = secs(2);
 /// How long a released bundle_id stays listed in the summary vector, seconds (M2 scale answer G1).
 pub const SUMMARY_RELEASED_S: u64 = 6 * 3600;
 /// Bloom filters of ack offers and summary vectors (M2 §3.6).
 pub const BLOOM_BITS_PER_ITEM: u32 = 10;
 pub const BLOOM_HASHES: u32 = 7;
+/// The share of its bits that such a filter has set on average at most, per mille: 1 − e^−0.7.
+pub const BLOOM_FILL_PERMILLE: u32 = 504;
+/// Standard deviations above that average at which an ack offer counts as empty (M2 §4.4). An honest
+/// one never comes there (fewer than one in a hundred million).
+pub const BLOOM_FILL_SIGMAS: u32 = 6;
 /// A neighbour's heard sketch is cached this long (ALGORITHMS §2).
 pub const SKETCH_CACHE: Duration = secs(5 * MIN);
 /// Contact steps 5-7 re-evaluated on a standing link (ALGORITHMS §3).
@@ -540,6 +642,8 @@ pub const RELAY_POW_BITS: u32 = 11;
 pub const RELAY_ANNOUNCE: Duration = secs(20 * MIN);
 /// M4 §5: the net channel's message format version (first byte of every net message).
 pub const NET_VERSION: u8 = 2;
+/// M4 §6.1: tags an anchor serves for one client. Two key sets, own and old, with 20 invites are 64.
+pub const ANCHOR_CLIENT_TAGS_MAX: u32 = 64;
 /// M4 §8: tags per `Register` / `Registered` / `Unregister` message.
 pub const REGISTER_MAX: u32 = 20;
 /// M4 §8: largest sealed invite bundle carried by `CacheBundle` / `BundleReply`. 7 200 since M4c
@@ -566,7 +670,7 @@ pub const CONTACT_REQUEST_WORK_NONCE_OFFSET: usize = 12;
 /// Offset of `postage_nonce` in a contact request.
 pub const CONTACT_REQUEST_POSTAGE_OFFSET: usize = 20;
 /// Request body (M1a spec §6.6, C1).
-pub const REQUEST_BODY_LEN: usize = 912;
+pub const REQUEST_BODY_LEN: usize = 936;
 /// Address key set payload (M1a spec §8.4; M5a §7.4 adds `beacon_pub`, 278 → 310, and
 /// `manifest_version`, 310 → 318).
 pub const ADDRESS_KEY_SET_LEN: usize = 318;
@@ -577,17 +681,19 @@ pub const VAULT_BLOB_LEN: usize = 92;
 /// Argon2id salt in a vault blob.
 pub const VAULT_SALT_LEN: usize = 16;
 
-/// Envelope: the payload of a `msg` bundle (M1b §6).
-pub const ENVELOPE_LEN: usize = BUNDLE_PAYLOAD_LEN;
+/// The nonce of an envelope's cover, `s` (M1b §6.7).
+pub const COVER_NONCE_LEN: usize = 8;
+/// Envelope (M1b §6). In a `msg` bundle it goes under its cover (§6.7), which fills the payload.
+pub const ENVELOPE_LEN: usize = BUNDLE_PAYLOAD_LEN - COVER_NONCE_LEN;
 /// Ratchet header plaintext `H` (M1b §5.7, C1).
 pub const RATCHET_HEADER_LEN: usize = 60;
 /// Ratchet body plaintext `P` (M1b §5.7, C1).
-pub const RATCHET_BODY_LEN: usize = 306;
+pub const RATCHET_BODY_LEN: usize = 299;
 /// Contact-mode setup message (M1b §3.3; M4c: XWH `ct_s`, S7 §9.3).
-pub const SETUP_CONTACT_LEN: usize = 7184;
+pub const SETUP_CONTACT_LEN: usize = 7176;
 /// Invite-mode setup message (M1b §3.3, C2; M4c).
-pub const SETUP_INVITE_LEN: usize = 9280;
-/// A contact request: its header and an invite-mode setup message (M4c: 24 fragments).
+pub const SETUP_INVITE_LEN: usize = 9296;
+/// A contact request: its header and an invite-mode setup message (25 fragments).
 pub const CONTACT_REQUEST_LEN: usize = CONTACT_REQUEST_HEADER_LEN + SETUP_INVITE_LEN;
 
 // ---------------------------------------------------------------------------------------------
@@ -629,6 +735,10 @@ pub const SETUP_HOLD_MAX: u32 = 64;
 /// (orch, 7808579486 and 7808670964); a setup with no known sender counts only against
 /// `SETUP_HOLD_MAX`. Implementation.
 pub const SETUP_HOLD_PER_SENDER: u32 = 16;
+/// Contacts the start check of the session rule (M5a §2.5 step 6) looks at per engine tick
+/// (250 ms), so that it never holds up a start: 1 300 contacts take about 41 s (orch, 7969007365:
+/// after the app is usable, in batches). Implementation.
+pub const START_SETUP_CONTACTS_PER_TICK: usize = 8;
 /// History records per transaction on N, each acknowledged by `HistoryAck`.
 pub const HISTORY_TXN_RECORDS: u32 = 500;
 /// E sends at most this far past the last acknowledged history record.
@@ -670,6 +780,9 @@ pub const REACTION_EMOJI_MAX: usize = 255;
 /// A mailbox releases an owner none of whose devices it has seen for this long (M5a §5.4; §17,
 /// the owner; provisional).
 pub const MAILBOX_OWNER_IDLE: Duration = secs(60 * DAY);
+/// A mailbox ends the duty for an owner whose sets, made since the ask, have not named the duty's
+/// key for this long (M5a §5.4; orch, issue #1, 8005549779, point 4; implementation).
+pub const MAILBOX_UNNAMED_FOR: Duration = secs(7 * DAY);
 /// Largest padded `AccountBackupV2` plaintext (M5a §6.2; §17, the owner: 512 KiB, about 1 300
 /// contacts, 2026-12-12). Sealing
 /// adds `BACKUP_V2_SEAL_OVERHEAD`.
@@ -755,6 +868,33 @@ pub const MAILBOX_SEEN_SYNC_EVERY: Duration = secs(DAY);
 /// How often the platform's free disk is read for the mailbox storage's cap (M5a §5.4: never more
 /// than `MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT` of it; implementation constant).
 pub const MAILBOX_FREE_DISK_EVERY: Duration = secs(HOUR);
+/// `ver` of the frame on `CHANNEL_PAIR`, by which two own devices recognise each other on a link
+/// (M5a §4.6, §7.4; the pair-key proof, orch, issue #1, 7980774432). All of `PAIR_*` are
+/// implementation constants.
+pub const PAIR_LINK_VERSION: u8 = 0x01;
+/// Slots in a pair frame, whatever the number of own devices: room for the other
+/// `MANIFEST_MAX_DEVICES - 1`.
+pub const PAIR_SLOTS: usize = 8;
+/// One slot: the first 16 B of a keyed hash, or random bytes.
+pub const PAIR_SLOT_LEN: usize = 16;
+/// The control frame's body: the part header, `ver` and the slots; 137 B, also one S frame.
+pub const PAIR_FRAME_LEN: usize = crate::route::PART_HEADER_LEN + 1 + PAIR_SLOTS * PAIR_SLOT_LEN;
+/// Pair keys kept per own device: the newest, and the one before it until that is confirmed.
+pub const PAIR_KEYS_HELD: usize = 2;
+/// Keys tried on every received pair frame, dummies included, so that its time tells nothing about
+/// the number of own devices.
+pub const PAIR_TRIES: usize = PAIR_KEYS_HELD * (MANIFEST_MAX_DEVICES as usize - 1);
+/// A pair key is replaced after this long, so that a copied one heals (as `SPK_ROTATION`).
+pub const PAIR_KEY_ROTATION: Duration = secs(7 * DAY);
+/// The maker of a pair key sends its message again after this long until it is confirmed. The wait
+/// doubles with each time, up to `PAIR_KEY_REPEAT_MAX`, while nothing comes from that device.
+pub const PAIR_KEY_REPEAT: Duration = secs(DAY);
+/// The longest wait between two messages of a key that is not confirmed.
+pub const PAIR_KEY_REPEAT_MAX: Duration = secs(8 * DAY);
+/// Every device sends a pair frame on every link when it comes up, then this often.
+pub const PAIR_FRAME_EVERY: Duration = secs(15 * MIN);
+/// Pair frames checked per second per link; the rest are counted, not checked.
+pub const PAIR_CHECK_RATE: u32 = 4;
 /// `ver` of every message on `CHANNEL_REINTRO` (M5a §6.3, §7.4).
 pub const REINTRO_LINK_VERSION: u8 = 0x01;
 /// `nonce_R` and `nonce_C` of the reintroduction handshake.
@@ -793,12 +933,14 @@ pub const DEVLINK_RECORD_HEADER_LEN: usize = 6;
 const _: () = assert!(1 + 8 + 4 + DEVLINK_SEALED_CT_MAX <= DEVLINK_MSG_MAX);
 // Backup v2 is a whole number of padding steps.
 const _: () = assert!(BACKUP_V2_MAX.is_multiple_of(BACKUP_V2_STEP));
+// Every own other device has a slot, and a pair frame fits every link's frame.
+const _: () = assert!(PAIR_SLOTS >= MANIFEST_MAX_DEVICES as usize - 1 && PAIR_FRAME_LEN <= FRAME_S_CAP);
 // Every backup piece's index and count fit one byte.
 const _: () = assert!(BACKUP_PIECES_MAX <= 255);
 // Every round of the history copy moves each conversation on (§2.7).
 const _: () = assert!(HISTORY_TAIL >= 1);
 // A `ReintroNotice` is one fragment (M5a §7.4).
-const _: () = assert!(REINTRO_NOTICE_LEN <= FRAGMENT_DATA_LEN);
+const _: () = assert!(REINTRO_NOTICE_LEN <= FRAGMENT_FIRST_LEN);
 // The sealed beacon fits a BEP-44 value (1 000 B).
 const _: () = assert!(BEACON_SEALED_LEN <= 1000);
 // An 8-device manifest object fits: `ver ‖ manifest_len ‖ manifest ‖ count ‖ (len ‖ record) × 8`,
@@ -830,11 +972,17 @@ mod tests {
         assert_eq!(MANIFEST_MIN_LEN, 16_513);
         assert_eq!(MANIFEST_MAX_LEN, 39_593);
         assert_eq!(CONTACT_REQUEST_HEADER_LEN, 30);
-        assert_eq!(CONTACT_REQUEST_LEN, 9310);
-        assert_eq!(CONTACT_REQUEST_LEN.div_ceil(FRAGMENT_DATA_LEN), 24);
-        assert_eq!(SETUP_CONTACT_LEN.div_ceil(FRAGMENT_DATA_LEN), 19);
+        assert_eq!(CONTACT_REQUEST_LEN, 9326);
+        assert_eq!(fragment_count(CONTACT_REQUEST_LEN), Some(25));
+        assert_eq!(fragment_count(SETUP_CONTACT_LEN), Some(19));
+        assert_eq!(fragment_count(INVITE_BUNDLE_SEALED_LEN), Some(19));
+        assert_eq!(fragment_count(REINTRO_NOTICE_LEN), Some(1));
+        // the longest that fits, and what 19 fragments hold
+        assert_eq!((fragment_count(12_483), fragment_count(12_484), fragment_count(0)), (Some(FRAGMENTS_MAX as u8), None, None));
+        assert_eq!((fragment_count(387), fragment_count(388), fragment_count(765), fragment_count(766)), (Some(1), Some(2), Some(2), Some(3)));
+        assert_eq!((fragment_count(7_191), fragment_count(7_192)), (Some(19), Some(20)));
         assert_eq!(PREKEY_RECORD_LEN.div_ceil(CONTENT_CHUNK_DATA_LEN), 19);
-        assert_eq!(MANIFEST_MIN_LEN.div_ceil(CONTENT_CHUNK_DATA_LEN), 45);
+        assert_eq!(MANIFEST_MIN_LEN.div_ceil(CONTENT_CHUNK_DATA_LEN), 46);
         assert_eq!(INVITE_BUNDLE_SEALED_LEN.div_ceil(900), 8);
         const { assert!(INVITE_BUNDLE_SEALED_LEN <= INVITE_BUNDLE_MAX) };
         const { assert!(CONTACT_REQUEST_LEN - CONTACT_REQUEST_HEADER_LEN <= SETUP_MAX_LEN) };
@@ -842,14 +990,16 @@ mod tests {
         assert_eq!(AIK_SIGNATURE_LEN, HYBRID_SIGNATURE_LEN + 7856);
         assert_eq!(XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN + 2241);
         assert_eq!(XWH_CIPHERTEXT_LEN, XWING_CIPHERTEXT_LEN + 4433);
-        // 18 contact requests (24 bundles each, charged with the store's item overhead) per
+        // 17 contact requests (25 bundles each, charged with the store's item overhead) per
         // reserved invite tag (M4c D7, Q2)
-        assert_eq!(INVITE_TAG_QUOTA / (24 * (BUNDLE_LEN as u64 + STORE_ITEM_OVERHEAD)), 18);
-        assert_eq!(REQUEST_BODY_LEN, 2 + ACCOUNT_ID_LEN + 1 + DISPLAY_NAME_MAX + 8 + 1 + 32 + 1 + INTRO_TOKENS as usize * INTRO_TOKEN_LEN + 3);
+        assert_eq!(INVITE_TAG_QUOTA / (25 * (BUNDLE_LEN as u64 + STORE_ITEM_OVERHEAD)), 17);
+        assert_eq!(REQUEST_BODY_LEN, 2 + ACCOUNT_ID_LEN + 1 + DISPLAY_NAME_MAX + 32 + 1 + 32 + 1 + INTRO_TOKENS as usize * INTRO_TOKEN_LEN + 3);
         assert_eq!(ADDRESS_KEY_SET_LEN, 2 + 8 + 8 + 8 + 32 + 32 + 1 + 32 + 1 + INVITE_MBOX_SLOTS * 32 + 32 + 2);
-        assert_eq!(10 + RATCHET_HEADER_LEN + 16 + RATCHET_BODY_LEN + 16, ENVELOPE_LEN);
-        assert_eq!(15 + FRAGMENT_DATA_LEN, ENVELOPE_LEN);
-        assert_eq!(22 + CONTENT_CHUNK_DATA_LEN + 16, ENVELOPE_LEN);
+        assert_eq!(COVER_NONCE_LEN + ENVELOPE_LEN, BUNDLE_PAYLOAD_LEN);
+        assert_eq!(9 + RATCHET_HEADER_LEN + 16 + RATCHET_BODY_LEN + 16, ENVELOPE_LEN);
+        assert_eq!(10 + FRAGMENT_DATA_LEN, ENVELOPE_LEN);
+        assert_eq!(13 + FRAGMENT_FIRST_LEN, ENVELOPE_LEN);
+        assert_eq!(21 + CONTENT_CHUNK_DATA_LEN + 16, ENVELOPE_LEN);
         assert_eq!(VAULT_BLOB_LEN, 4 + VAULT_SALT_LEN + XNONCE_LEN + 32 + AEAD_TAG_LEN);
         const { assert!(2 * BUNDLE_LEN <= FRAME_M_CAP) };
         const { assert!(BUNDLE_LEN <= FRAME_S_CAP) };

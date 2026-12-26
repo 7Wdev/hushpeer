@@ -4,10 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use hp_crypto::labels::{SIM_KEY, SIM_LINK, SIM_RNG};
-use hp_crypto::{derive_key, postage_mint, tag, CounterAead, SecretBytes, TagKind, XWingSecretKey, XwhSecretKey};
-use hp_route::{commit_of, Case, Input, LinkId, MailboxDuty, Output, RouteEvent, RouteParams, Router, TagSource};
+use hp_crypto::{ack_tag, derive_key, postage_mint, tag, CounterAead, CoverKey, SecretBytes, TagKind, XWingSecretKey, XwhSecretKey};
+use hp_route::{commit_of, drawn_expiry_ms, Case, CopyBack, Input, LinkId, MailboxDuty, Output, RouteEvent, RouteParams, Router, TagSource};
+use hp_route::store::StoreKind;
+use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, MAILBOX_HOLD_EPOCHS, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP, TAG_LISTEN_EPOCHS};
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known};
+use hp_wire::consts::HEARD_SATURATION;
 use hp_wire::route::RoutePart;
 use hp_wire::session::{ctype, ContentObject};
 use hp_wire::{Bundle, BundleFields, BundleKind, Frame, FrameSize, Payload};
@@ -21,6 +24,8 @@ pub const SIM_BT_BYTES_PER_STEP: u64 = 500_000;
 pub const SIM_BT_RATE: u64 = 50_000;
 /// Minimum postage in the sim (spec Q6).
 pub const SIM_MIN_POSTAGE: u8 = 8;
+/// A tag epoch (`TAG_EPOCH`), ms.
+const DAY_MS: u64 = 86_400_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkMode {
@@ -78,9 +83,16 @@ pub struct Config {
     /// M4 C2 deferred delete (production on); off for the before/after comparison.
     pub deferred_delete: bool,
     pub dd_restore_on_down: bool,
-    /// M5a: pulls limited by the peer's bucket (production on); own bundles stay with the sender (off).
+    /// M5a: pulls limited by the peer's bucket (production on); bundles that stay with their holder after L and F
+    /// (production on), and after which of them a copy comes back when the link ends too early (production: L).
     pub pull_paced: bool,
-    pub own_stays: bool,
+    /// M5a: contact step 4 waits for the peer's first summary on a new link (production on).
+    pub first_summary: bool,
+    /// M5a: a stranger's summary counts for own bundles as for relayed ones, and filters fill their
+    /// frame (production on).
+    pub alike: bool,
+    pub stays: bool,
+    pub copy_back: CopyBack,
     /// Check-6 diagnostics: focus margin (production 0) and focus only at recency 0.
     pub diag_focus_margin: usize,
     pub diag_focus_fresh: bool,
@@ -90,13 +102,34 @@ pub struct Config {
     /// Check-6 diagnostics (d) focus on the device tag only, (g) no revisits.
     pub diag_focus_dev_only: bool,
     pub diag_no_revisit: bool,
-    /// G2 diagnostics: (h) sketch saturation guard, percent; (i) heard-sketch bits on M links.
-    pub diag_sat_guard_pct: Option<u32>,
+    /// G2 (h): the sketch's saturation guard, percent (production since M5a); `None`: off.
+    pub sketch_guard_pct: Option<u32>,
+    /// M5a §9.2 M9: senders build as M5a §5.3 says (slots 1–3 hold the tags of up to 3 of the
+    /// recipient's mailboxes, the first of each of the last day it lists; a 30-day lifetime less the
+    /// expiry jitter), and the run measures what a mailbox can guess of the sender ([`M9`]).
+    pub m5a: bool,
 }
 
 impl Config {
+    /// M5a §9.2 M9: `devices` accounts (one device each) with up to 5 mailboxes among their
+    /// friends, the A1 mobility model (community meetings and roaming, Bluetooth budgets), no
+    /// device online, `days` of sim time and `msgs_per_day` messages a day, made over all but the
+    /// last day (so the last ones can still move). The wire tap is off (time).
+    pub fn m9(seed: u64, devices: usize, days: usize, msgs_per_day: usize) -> Self {
+        let mut c = Self::a1(seed, 0.05, 0.0, LinkMode::BtDevice, AckRule::Production);
+        let k = (devices as f64 / model::N as f64).sqrt();
+        c.devices = devices;
+        c.area = model::AREA * k;
+        c.steps = days * (DAY_MS / 1000 / STEP_S) as usize;
+        c.gen_until = if days > 1 { c.steps - (DAY_MS / 1000 / STEP_S) as usize } else { c.steps };
+        c.msgs = msgs_per_day * days.saturating_sub(1).max(1);
+        c.wire_tap = false;
+        c.m5a = true;
+        c
+    }
+
     pub fn a1(seed: u64, roam: f64, online: f64, mode: LinkMode, acks: AckRule) -> Self {
-        Self { pull_paced: true, own_stays: false, seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false, diag_focus_dev_only: false, diag_no_revisit: true, diag_sat_guard_pct: None, m3_off: 0, m3_h_m_only: true, deferred_delete: true, dd_restore_on_down: false }
+        Self { pull_paced: true, first_summary: true, alike: true, stays: true, copy_back: CopyBack::L, seed, roam, online, mode, acks, clock_skew_ms: 0, devices: model::N, area: model::AREA, steps: model::STEPS, msgs: model::MSGS, gen_until: model::GEN_UNTIL, wire_tap: true, relay_quota: None, relearn_standing: false, diag_useful3: false, diag_reeval10: false, diag_no_mix: false, diag_focus_back: false, diag_no_account_filter: false, diag_tbf: false, diag_exact: false, diag_keep_last: true, symbols_per_step: 0, g_costs_token: true, diag_focus_margin: 0, diag_focus_fresh: false, diag_focus_dev_only: false, diag_no_revisit: true, sketch_guard_pct: Some(u32::from(HEARD_SATURATION)), m5a: false, m3_off: 0, m3_h_m_only: true, deferred_delete: true, dd_restore_on_down: false }
     }
 }
 
@@ -141,6 +174,13 @@ pub struct Metrics {
     pub peak_held: usize,
     pub peak_held_parked: usize,
     pub peak_parked: usize,
+    /// M5a: bundles in each node's own and relay stores at the hourly samples: their sum, how many
+    /// of them had no copy left, the samples, and the most on one node (all, without a copy).
+    pub store_sum: u64,
+    pub store_given_sum: u64,
+    pub store_samples: u64,
+    pub store_max: usize,
+    pub store_given_max: usize,
     /// Check 4: evictions of message and symbol bundles, and message evictions while the node
     /// held a symbol bundle (must be 0).
     pub evicted_msgs: u64,
@@ -170,6 +210,67 @@ pub struct Metrics {
     /// F moves by the receiver's heard-sketch fill (current and previous bucket, the larger),
     /// in 10 % bands, split by ground truth (receiver met the target in the last hour or not).
     pub f_fill: BTreeMap<(u32, bool), u64>,
+    /// M5a §9.2 M9 (with `Config::m5a`).
+    pub m9: M9,
+}
+
+impl M9 {
+    /// The report's lines (precision of each guesser, the base rate, the Q-6d-1 counts).
+    pub fn lines(&self) -> Vec<String> {
+        let pct = |a: u64, b: u64| if b == 0 { f64::NAN } else { 100.0 * a as f64 / b as f64 };
+        let g = |name: &str, (n, ok): (u64, u64)| format!("  {name:<52} guesses {n:>7}  correct {ok:>7}  precision {:>5.1} %  recall {:>5.1} %", pct(ok, n), pct(ok, self.first_hand));
+        vec![
+            format!("  receipts at chosen mailboxes {}; first-hand from the sender {} (base rate {:.1} %); of those by case Dm {}", self.receipts, self.first_hand, pct(self.first_hand, self.receipts), self.first_hand_dm),
+            g("every bundle from a peer", self.every),
+            g("the first 4 bundles on a fresh link", self.first_four),
+            g("the first bundle on a fresh link", self.first_one),
+            g("within 30 s of link-up", self.within_30s),
+            g("expiry within 6 h of the maximum lifetime", self.fresh_expiry),
+            format!(
+                "  Q-6d-1 at link-ups: carrier-held bundles for a mailbox that lacks them: tag advertised {}, accepted but not advertised {}, neither {}; (mailbox, message) pairs not advertised {}, of them received later {}, message never delivered {}",
+                self.q_advertised, self.q_accepted_only, self.q_neither, self.q_pairs, self.q_pairs_got_later, self.q_pairs_undelivered
+            ),
+        ]
+    }
+}
+
+/// M5a §9.2 M9 (Q5): what a mailbox can guess of who sent the bundles it receives for its owner,
+/// and, for orch's ruling Q-6d-1, how often a mailbox's interest filter (the current epoch and the
+/// next `TAG_LISTEN_EPOCHS − 1`) did not list a bundle's tag that the mailbox still accepts.
+///
+/// A receipt is a bundle of a message received by one of the message's chosen mailboxes over a
+/// link, counted once per mailbox and bundle. It is first-hand when the link's peer is the
+/// message's sender. A guesser names the peer as the sender for some receipts; its pairs are
+/// (guesses, correct).
+#[derive(Clone, Debug, Default)]
+pub struct M9 {
+    pub receipts: u64,
+    pub first_hand: u64,
+    /// Every receipt (precision = the base rate).
+    pub every: (u64, u64),
+    /// Among the first `MBOX_HANDOVER_SKIP` (4) bundles the mailbox received on that link.
+    pub first_four: (u64, u64),
+    /// The first bundle the mailbox received on that link.
+    pub first_one: (u64, u64),
+    /// Received within 30 s of the link coming up.
+    pub within_30s: (u64, u64),
+    /// Expiry within 6 h of the maximum lifetime (`BUNDLE_MAX_LIFETIME_MAILBOX` from the
+    /// receipt), i.e. the bundle can be at most 6 h old.
+    pub fresh_expiry: (u64, u64),
+    /// First-hand receipts by the sender's case (`Dm`, or another case).
+    pub first_hand_dm: u64,
+    /// Q-6d-1, at each link-up: bundles that the carrier holds for a mailbox of their message
+    /// which has not received them, the message not yet delivered: one of the mailbox's tags is
+    /// advertised in its filter (offered by D); none is advertised but one is accepted (an older
+    /// epoch within `MAILBOX_HOLD_EPOCHS`: not offered by D); neither.
+    pub q_advertised: u64,
+    pub q_accepted_only: u64,
+    pub q_neither: u64,
+    /// The distinct (mailbox, message) pairs counted in `q_accepted_only`; of them, those the
+    /// mailbox received later anyway; and those whose message was never delivered.
+    pub q_pairs: u64,
+    pub q_pairs_got_later: u64,
+    pub q_pairs_undelivered: u64,
 }
 
 impl Metrics {
@@ -225,6 +326,13 @@ fn sim_key(seed: u64, node: usize, name: &str) -> [u8; 32] {
     *derive_key::<32>(&SIM_KEY, &m).expose_secret()
 }
 
+/// The epoch of the mailbox tag in slot `k` (from 0) of a bundle built in `build` for a recipient
+/// with `n` mailboxes (M5a §5.3; Q-6d-1, variant C; as `mailbox_tags` in hp-node): the first of each
+/// mailbox is of the last day that it lists, and the slots left over repeat them under the days before.
+fn mbox_tag_epoch(build: u64, k: usize, n: usize) -> u64 {
+    build + u64::from(TAG_LISTEN_EPOCHS) - 1 - (k / n) as u64
+}
+
 fn mbox_key(seed: u64, owner: usize, i: usize) -> [u8; 32] {
     sim_key(seed, owner, &format!("mbox/{i}"))
 }
@@ -256,6 +364,8 @@ struct LinkState {
     id: LinkId,
     keys: [CounterAead; 2],
     bytes: u64,
+    /// The step it came up in.
+    since: usize,
 }
 
 /// The wire tap (spec §12.11).
@@ -313,6 +423,14 @@ pub struct Sim {
     /// E3: the oracle's ack board, commit → secret.
     board: HashMap<[u8; 8], [u8; 16]>,
     sym_rng: Drbg,
+    /// M9: bundles received by each (device, link); each message's build epoch; each message
+    /// bundle's expiry (ms); the (mailbox, message) pairs of `M9::q_pairs`.
+    m9_link_rx: HashMap<(usize, LinkId), u32>,
+    m9_epoch: Vec<u64>,
+    m9_expiry: HashMap<[u8; 16], u64>,
+    m9_pairs: HashSet<(usize, usize)>,
+    /// M9: the case each message bundle was last sent by on each link.
+    m9_case: HashMap<([u8; 16], LinkId), Case>,
 }
 
 fn now_of(true_ms: u64, off: i64) -> u64 {
@@ -348,11 +466,11 @@ impl Sim {
             .collect();
         // routers with their duties
         let mut params = RouteParams::production().with_min_postage(SIM_MIN_POSTAGE, SIM_MIN_POSTAGE);
-        params = params.with_relearn_standing(cfg.relearn_standing).with_no_account_in_filter(cfg.diag_no_account_filter).with_f2(cfg.diag_tbf, cfg.diag_exact, cfg.diag_keep_last).with_g_costs_token(cfg.g_costs_token).with_m3(cfg.m3_off & 1 == 0, cfg.m3_off & 2 == 0, cfg.m3_off & 4 == 0, cfg.m3_off & 8 == 0).with_m3_h_m_only(cfg.m3_h_m_only).with_deferred_delete(cfg.deferred_delete).with_dd_restore_on_down(cfg.dd_restore_on_down).with_pull_paced(cfg.pull_paced).with_own_stays(cfg.own_stays);
+        params = params.with_relearn_standing(cfg.relearn_standing).with_no_account_in_filter(cfg.diag_no_account_filter).with_f2(cfg.diag_tbf, cfg.diag_exact, cfg.diag_keep_last).with_g_costs_token(cfg.g_costs_token).with_m3(cfg.m3_off & 1 == 0, cfg.m3_off & 2 == 0, cfg.m3_off & 4 == 0, cfg.m3_off & 8 == 0).with_m3_h_m_only(cfg.m3_h_m_only).with_deferred_delete(cfg.deferred_delete).with_dd_restore_on_down(cfg.dd_restore_on_down).with_pull_paced(cfg.pull_paced).with_first_summary(cfg.first_summary).with_alike(cfg.alike).with_stays(cfg.stays, cfg.copy_back);
         if cfg.diag_focus_margin != 0 || cfg.diag_focus_fresh {
             params = params.with_focus_diag(cfg.diag_focus_margin, cfg.diag_focus_fresh);
         }
-        params = params.with_scale_diag(cfg.diag_focus_dev_only, cfg.diag_no_revisit).with_sketch_diag(cfg.diag_sat_guard_pct);
+        params = params.with_scale_diag(cfg.diag_focus_dev_only, cfg.diag_no_revisit).with_sketch_diag(cfg.sketch_guard_pct);
         if cfg.diag_useful3 || cfg.diag_reeval10 || cfg.diag_no_mix || cfg.diag_focus_back {
             params = params.with_diag(if cfg.diag_useful3 { 3 } else { 2 }, if cfg.diag_reeval10 { 10_000 } else { 30_000 }, if cfg.diag_no_mix { (0, 0) } else { (200, 2000) }, cfg.diag_focus_back);
         }
@@ -429,7 +547,7 @@ impl Sim {
             t
         });
         let msgs = setup.msgs.len();
-        Self { cfg, trace, setup, nodes, ident, msg_of: HashMap::new(), msg_bundle_tags: HashMap::new(), delivered: vec![None; msgs], links: BTreeMap::new(), metrics: Metrics { msgs, ..Default::default() }, tap, gossip_seen: HashMap::new(), got_at: HashMap::new(), came_from: HashMap::new(), last_met: vec![0; n * n], step: 0, board: HashMap::new(), sym_rng: rng_for(0, "symbols") }
+        Self { cfg, trace, setup, nodes, ident, msg_of: HashMap::new(), msg_bundle_tags: HashMap::new(), delivered: vec![None; msgs], links: BTreeMap::new(), metrics: Metrics { msgs, ..Default::default() }, tap, gossip_seen: HashMap::new(), got_at: HashMap::new(), came_from: HashMap::new(), last_met: vec![0; n * n], step: 0, board: HashMap::new(), sym_rng: rng_for(0, "symbols"), m9_link_rx: HashMap::new(), m9_epoch: vec![0; msgs], m9_expiry: HashMap::new(), m9_pairs: HashSet::new(), m9_case: HashMap::new() }
     }
 
     fn node_now(&self, i: usize, true_ms: u64) -> u64 {
@@ -450,15 +568,38 @@ impl Sim {
         for e in ev {
             match e {
                 Event::Emit { envelope, .. } if env.is_none() => env = Some(envelope),
-                Event::Ack { tag: None, ack: a } if ack.is_none() => ack = Some(a),
+                Event::Ack { tag: None, ack: a, .. } if ack.is_none() => ack = Some(a),
                 _ => {}
             }
         }
         let (Some(env), Some(ack)) = (env, ack) else { return };
-        let epoch = now / 86_400_000;
+        let epoch = now / DAY_MS;
         let mut tags = [[0u8; 8]; 5];
         tags[0] = tag(&SecretBytes::from_array(self.ident[m.dst].tag_key), TagKind::Device(&self.ident[m.dst].device), epoch);
+        let mut expiry = (now / 60_000) as u32 + 72 * 60;
+        if self.cfg.m5a {
+            // M5a §5.3: the tags as `mbox_tag_epoch` says; the lifetime is 30 days less the jitter
+            // (rule 5)
+            self.m9_epoch[j] = epoch;
+            for (k, slot) in tags.iter_mut().enumerate().skip(1).take(3) {
+                if m.mb.is_empty() {
+                    self.nodes[m.src].rng.fill_bytes(slot);
+                    continue;
+                }
+                let mbn = m.mb[(k - 1) % m.mb.len()];
+                let i = self.setup.mboxes[m.dst].iter().position(|&x| x == mbn).unwrap_or(0);
+                *slot = tag(&SecretBytes::from_array(mbox_key(self.cfg.seed, m.dst, i)), TagKind::Mailbox, mbox_tag_epoch(epoch, k - 1, m.mb.len()));
+            }
+            if !m.mb.is_empty() {
+                let life = BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64;
+                let e = drawn_expiry_ms(now + life, life, &mut self.nodes[m.src].rng);
+                expiry = (e / 60_000) as u32;
+            }
+        }
         for (k, slot) in tags.iter_mut().enumerate().skip(1).take(3) {
+            if self.cfg.m5a {
+                break;
+            }
             if let Some(&mbn) = m.mb.get(k - 1) {
                 let i = self.setup.mboxes[m.dst].iter().position(|&x| x == mbn).unwrap_or(0);
                 *slot = tag(&SecretBytes::from_array(mbox_key(self.cfg.seed, m.dst, i)), TagKind::Mailbox, epoch);
@@ -466,8 +607,15 @@ impl Sim {
                 self.nodes[m.src].rng.fill_bytes(slot);
             }
         }
+        // what goes round is made from the ack secret and slot 0, and the envelope goes under the
+        // cover for that tag (M1b §6.7)
+        let ack = ack_tag(&ack, &tags[0]);
         tags[4] = commit_of(&ack);
-        let Ok(mut b) = Bundle::new(BundleKind::Msg, BundleFields { priority: 2, hops_left: 32, copies: 8, expiry: (now / 60_000) as u32 + 72 * 60, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(env)) }) else { return };
+        let cover = CoverKey::device(&SecretBytes::from_array(self.ident[m.dst].tag_key), &self.ident[m.dst].device, epoch);
+        let Ok(mut b) = Bundle::new(BundleKind::Msg, BundleFields { priority: 2, hops_left: 32, copies: 8, expiry, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(cover.cover(&tags, &env))) }) else { return };
+        if self.cfg.m5a {
+            self.m9_expiry.insert(*b.bundle_id(), u64::from(expiry) * 60_000);
+        }
         if let Ok(n) = postage_mint(b.bundle_id(), SIM_MIN_POSTAGE) {
             b.set_postage_nonce(n);
         }
@@ -489,14 +637,22 @@ impl Sim {
         for o in outs {
             match o {
                 Output::Frame { plaintext, .. } => frames.push(plaintext),
-                Output::ToSession { envelope, bundle_id, hops_left } => {
+                Output::ToSession { payload, tags, bundle_id, hops_left } => {
+                    // clocks differ, so the tag's day is looked for around this node's
+                    let (key, device) = (SecretBytes::from_array(self.ident[i].tag_key), self.ident[i].device);
+                    let today = now / 86_400_000;
+                    let envelope = (today.saturating_sub(31)..=today + 3)
+                        .rev()
+                        .find(|e| tag(&key, TagKind::Device(&device), *e) == tags[0])
+                        .and_then(|e| CoverKey::device(&key, &device, e).uncover(&tags, &payload))
+                        .unwrap_or([0; hp_wire::consts::ENVELOPE_LEN]);
                     let (ok, ack) = {
                         let node = &mut self.nodes[i];
                         node.tag_seq += 1;
                         let tag = node.tag_seq;
                         let ev = node.dev.deliver(tag, &envelope[..], now, &mut node.rng);
                         let ok = ev.iter().any(|e| matches!(e, Event::Recv { tag: t, result: "ok" } if *t == tag));
-                        let ack = ev.iter().find_map(|e| if let Event::Ack { tag: Some(t), ack } = e { (*t == tag).then_some(*ack) } else { None });
+                        let ack = ev.iter().find_map(|e| if let Event::Ack { tag: Some(t), ack, .. } = e { (*t == tag).then_some(ack_tag(ack, &tags[0])) } else { None });
                         (ok, ack)
                     };
                     if ok
@@ -523,14 +679,19 @@ impl Sim {
                         r.step(input, now, &mut node.rng);
                     }
                 }
-                Output::Event(e) => self.event(i, e, link),
+                Output::Event(e) => self.event(i, e, link, true_ms),
             }
         }
     }
 
-    fn event(&mut self, i: usize, e: RouteEvent, link: Option<(usize, LinkId)>) {
+    fn event(&mut self, i: usize, e: RouteEvent, link: Option<(usize, LinkId)>, at_ms: u64) {
         match e {
             RouteEvent::Transfer { bundle_id, case, hops_left, focus, .. } => {
+                if self.cfg.m5a
+                    && let Some((_, l)) = link
+                {
+                    self.m9_case.insert((bundle_id, l), case);
+                }
                 if let Some(&j) = self.msg_of.get(&bundle_id) {
                     self.metrics.tx_total += 1;
                     *self.metrics.tx_by_case.entry(format!("{case:?}")).or_default() += 1;
@@ -598,6 +759,11 @@ impl Sim {
                 let _ = i;
             }
             RouteEvent::Received { bundle_id, .. } => {
+                if self.cfg.m5a
+                    && let Some((peer, l)) = link
+                {
+                    self.m9_receipt(i, peer, l, &bundle_id, at_ms);
+                }
                 if let Some(&j) = self.msg_of.get(&bundle_id) {
                     let s = self.step;
                     self.got_at.entry((i, j)).or_insert(s);
@@ -624,6 +790,73 @@ impl Sim {
 }
 
 impl Sim {
+    /// M9: a bundle that device `i` received from `peer` over link `l` at `at_ms` (true time).
+    fn m9_receipt(&mut self, i: usize, peer: usize, l: LinkId, id: &[u8; 16], at_ms: u64) {
+        let pos = {
+            let n = self.m9_link_rx.entry((i, l)).or_default();
+            *n += 1;
+            *n
+        };
+        let Some(&j) = self.msg_of.get(id) else { return };
+        let m = &self.setup.msgs[j];
+        if !m.mb.contains(&i) || self.got_at.contains_key(&(i, j)) {
+            return;
+        }
+        let fh = peer == m.src;
+        let up_ms = T0_S * 1000 + (l & 0xFFFF_FFFF) * STEP_S * 1000;
+        let now = self.node_now(i, at_ms);
+        let fresh = self.m9_expiry.get(id).is_some_and(|&e| e + MBOX_EXPIRY_JITTER.as_millis() as u64 >= now + BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64);
+        let dm = self.m9_case.get(&(*id, l)) == Some(&Case::Dm);
+        let q = &mut self.metrics.m9;
+        let guess = |g: &mut (u64, u64), hit: bool| {
+            if hit {
+                g.0 += 1;
+                g.1 += u64::from(fh);
+            }
+        };
+        q.receipts += 1;
+        q.first_hand += u64::from(fh);
+        q.first_hand_dm += u64::from(fh && dm);
+        guess(&mut q.every, true);
+        guess(&mut q.first_four, pos <= MBOX_HANDOVER_SKIP);
+        guess(&mut q.first_one, pos == 1);
+        guess(&mut q.within_30s, at_ms <= up_ms + 30_000);
+        guess(&mut q.fresh_expiry, fresh);
+    }
+
+    /// M9, Q-6d-1: at a link-up between carrier `x` and `y`, the bundles `x` holds for a message
+    /// of which `y` is a chosen mailbox that has not received it, the message not yet delivered:
+    /// is one of `y`'s tags in its interest filter (the current epoch and the next
+    /// `TAG_LISTEN_EPOCHS − 1`), or only accepted (back to `MAILBOX_HOLD_EPOCHS − 1`)?
+    fn m9_filter(&mut self, x: usize, y: usize, true_ms: u64) {
+        let cur = self.node_now(y, true_ms) / DAY_MS;
+        let listen = u64::from(TAG_LISTEN_EPOCHS);
+        let hold = u64::from(MAILBOX_HOLD_EPOCHS);
+        let Some(r) = self.nodes[x].router.as_ref() else { return };
+        let (mut adv, mut acc, mut nei) = (0u64, 0u64, 0u64);
+        for id in r.stores().held.keys() {
+            let Some(&j) = self.msg_of.get(id) else { continue };
+            let m = &self.setup.msgs[j];
+            if x == m.dst || !m.mb.contains(&y) || self.delivered[j].is_some() || self.got_at.contains_key(&(y, j)) {
+                continue;
+            }
+            let eb = self.m9_epoch[j];
+            let eps: Vec<u64> = (0..3usize).filter(|k| m.mb[k % m.mb.len()] == y).map(|k| mbox_tag_epoch(eb, k, m.mb.len())).collect();
+            if eps.iter().any(|&e| e >= cur && e < cur + listen) {
+                adv += 1;
+            } else if eps.iter().any(|&e| e + hold > cur && e < cur + listen) {
+                acc += 1;
+                self.m9_pairs.insert((y, j));
+            } else {
+                nei += 1;
+            }
+        }
+        let q = &mut self.metrics.m9;
+        q.q_advertised += adv;
+        q.q_accepted_only += acc;
+        q.q_neither += nei;
+    }
+
     /// Runs the whole scenario and returns the metrics.
     pub fn run(mut self) -> Metrics {
         let t0_ms = T0_S * 1000;
@@ -637,8 +870,12 @@ impl Sim {
             for i in 0..self.nodes.len() {
                 let now = self.node_now(i, step_ms);
                 let node = &mut self.nodes[i];
-                if let Some(r) = node.router.as_mut() {
-                    r.step(Input::Tick, now, &mut node.rng);
+                let Some(r) = node.router.as_mut() else { continue };
+                // a held bundle whose tag became this device's with the new epoch (it was built by a
+                // clock that is ahead) goes to the session at the tick; nothing else is read here
+                let outs: Vec<Output> = r.step(Input::Tick, now, &mut node.rng).into_iter().filter(|o| matches!(o, Output::ToSession { .. })).collect();
+                if !outs.is_empty() {
+                    self.handle(i, outs, now, step_ms, None, &mut Vec::new());
                 }
             }
             // 2. new messages
@@ -672,6 +909,7 @@ impl Sim {
             // 3. links
             let pairs: Vec<(u16, u16)> = self.trace.steps[t].clone();
             let now_set: BTreeSet<(u16, u16)> = pairs.iter().copied().collect();
+            let prev_links: BTreeSet<(u16, u16)> = if self.cfg.m5a { self.links.keys().copied().filter(|k| now_set.contains(k)).collect() } else { BTreeSet::new() };
             for &(a, b) in prev.difference(&now_set) {
                 if let Some(ls) = self.links.remove(&(a, b)) {
                     self.metrics.contact_bytes.push(ls.bytes);
@@ -696,7 +934,7 @@ impl Sim {
                 let key = *derive_key::<32>(&SIM_LINK, &m).expose_secret();
                 let k1 = CounterAead::new(SecretBytes::from_array(key));
                 let k2 = CounterAead::new(derive_key::<32>(&SIM_LINK, &[&m[..], b"/ba"].concat()));
-                self.links.insert((a, b), LinkState { id, keys: [k1, k2], bytes: 0 });
+                self.links.insert((a, b), LinkState { id, keys: [k1, k2], bytes: 0, since: t });
                 self.metrics.contacts += 1;
                 for x in [a as usize, b as usize] {
                     let now = self.node_now(x, step_ms);
@@ -707,7 +945,27 @@ impl Sim {
                     }
                 }
             }
+            // M5a §4.6: each end's pair frame, when the link comes up and every 15 minutes. Its slots are
+            // the node's matter, not the router's, so only its size counts here
+            let every = (hp_wire::consts::PAIR_FRAME_EVERY.as_secs() / STEP_S) as usize;
+            let pair_bytes = 2 * (fsize.plain_len() as u64 + 16);
+            for k in &pairs {
+                if let Some(ls) = self.links.get_mut(k)
+                    && (t - ls.since).is_multiple_of(every)
+                {
+                    ls.bytes += pair_bytes;
+                    *self.metrics.bytes_by_type.entry("pair".into()).or_default() += pair_bytes;
+                }
+            }
             prev = now_set;
+            if self.cfg.m5a {
+                for &(a, b) in &pairs {
+                    if !prev_links.contains(&(a, b)) {
+                        self.m9_filter(a as usize, b as usize, step_ms);
+                        self.m9_filter(b as usize, a as usize, step_ms);
+                    }
+                }
+            }
             // 4. gossip comparison
             if self.cfg.acks == AckRule::Gossip {
                 for &(a, b) in &pairs {
@@ -738,6 +996,13 @@ impl Sim {
                         self.metrics.peak_held = self.metrics.peak_held.max(h);
                         self.metrics.peak_held_parked = self.metrics.peak_held_parked.max(h + p);
                         self.metrics.peak_parked = self.metrics.peak_parked.max(p);
+                        let relayed = r.stores().held.values().filter(|h| matches!(h.store, StoreKind::Own | StoreKind::Relay));
+                        let (all, given) = relayed.fold((0usize, 0usize), |(a, g), h| (a + 1, g + usize::from(h.copies == 0)));
+                        self.metrics.store_sum += all as u64;
+                        self.metrics.store_given_sum += given as u64;
+                        self.metrics.store_samples += 1;
+                        self.metrics.store_max = self.metrics.store_max.max(all);
+                        self.metrics.store_given_max = self.metrics.store_given_max.max(given);
                     }
                 }
             }
@@ -789,6 +1054,10 @@ impl Sim {
         if let Some(t) = &self.tap {
             self.metrics.tap_hits = t.hits.clone();
         }
+        let q = &mut self.metrics.m9;
+        q.q_pairs = self.m9_pairs.len() as u64;
+        q.q_pairs_got_later = self.m9_pairs.iter().filter(|p| self.got_at.contains_key(p)).count() as u64;
+        q.q_pairs_undelivered = self.m9_pairs.iter().filter(|(_, j)| self.delivered[*j].is_none()).count() as u64;
         self.metrics
     }
 
@@ -815,7 +1084,7 @@ impl Sim {
                     r.step(Input::LinkUp { link: 0xD0D0, frame: FrameSize::S, link_secret: [1; 32], uplink: false, metered: false }, now, &mut node.rng);
                 }
             }
-            self.links.insert((a as u16, b as u16), LinkState { id: 0xD0D0, keys: [CounterAead::new(SecretBytes::from_array([1; 32])), CounterAead::new(SecretBytes::from_array([2; 32]))], bytes: 0 });
+            self.links.insert((a as u16, b as u16), LinkState { id: 0xD0D0, keys: [CounterAead::new(SecretBytes::from_array([1; 32])), CounterAead::new(SecretBytes::from_array([2; 32]))], bytes: 0, since: 0 });
             let mut ol = vec![u64::MAX; self.nodes.len()];
             let mut il = vec![u64::MAX; self.nodes.len()];
             let before = self.metrics.tx_by_case.get("Dp").copied().unwrap_or(0);

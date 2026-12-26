@@ -19,7 +19,7 @@ Items marked ⚑ are choices made here where those documents are silent; each ne
 ### 0.2 Readings
 
 - **R1** is replaced by C1: chunks carry the recipient account's **account tag** (§3.1, §5.3).
-- **R2, "Hello caps".** `store free` is sent in KiB, saturating at `u32::MAX`.
+- **R2, "Hello caps".** `store free` is one of two values: 0, no foreign bundles (the relay store is full, or the device is paused, M4 §14.1 point 3), or 1, there is room. The field was the free KiB until 2026-12-23. The receiver only asks whether it is 0, and the number was a mark: a neighbour could know a device by it after its link identity had changed.
 
 ### 0.3 Questions (⚑) for the orchestrator
 
@@ -35,7 +35,7 @@ Items marked ⚑ are choices made here where those documents are silent; each ne
 | Q8 | Store quotas in the A1 runs | Production quotas (200 MB relay, 100 MB per mailbox owner). The A1 traffic never fills them; checks 3, 4 and 7 use small quotas set under the `sim` feature. |
 | Q9 | Token-bucket limit on S links: 64 burst, then 2 bundles per second | Applies in the sim as specified. If it limits A1's spray, that will be reported, not tuned. |
 | Q10 | Summary-vector contents | The `bundle_id`s of the newest 2 000 held bundles of kinds msg, ack and control (symbol bundles excluded), 10 bits each. |
-| Q11 | Ack-offer and ack-request caps | `ACK_OFFER_MAX` 400 commits (0.5 KB at 10 bits); `ACK_REQUESTS_MAX` 64 per contact, each charged one token. |
+| Q11 | Ack-offer and ack-request caps | `ACK_OFFER_MAX` 400 commits (0.5 KB at 10 bits); `ACK_REQUESTS_MAX` 64 per message, each charged one token; how many in an hour: §4.4 (M5a). |
 | Q12 | Eviction rank | §10.2: symbol bundles rank `7 − priority` (0–7), every other kind `15 − priority` (8–15); then postage bits, remaining-lifetime hour, arrival order. |
 
 ---
@@ -158,8 +158,13 @@ positions(tag, p)  = [ u16_be(h[2i .. 2i+2]) & 0x7FFF  for i in 0..4 ]     (15-b
 
 - `link_salt = DERIVE(ROUTE_LINK_SALT, link_secret, 32)`. `link_secret` is the link's session secret. In M2 it is the sim's per-link key (§12.4); in M3, the handshake output.
 - `bloom_positions(salt, item, m, k)`: `h = BLAKE3_keyed(salt, item)`. With `u1 = u32_be(h[0..4])` and `u2 = u32_be(h[4..8]) | 1`, position `j` is `(u1 + j·u2) mod m`, for `j` in `0..k`.
-- **Ack offer**: `item` = the 8 B commit, `k = 7`, `m = 10 · n` rounded up to a multiple of 8, at least 64. Salting per link makes a node's offers unlinkable across contacts even though the set changes slowly.
+- **Ack offer**: `item` = the 8 B commit, `k = 7`, `m = 10 · n` rounded up to a multiple of 8, at least 64. Salting per link makes a node's offers unlinkable across contacts even though the set changes slowly. *(M5a: `n` here is the size of the filter, not the number of commits; see "Filled frames".)*
 - **Summary vector**: `item` = the 16 B `bundle_id`, with the same `k` and `m` rule. *(G1)* It lists the held bundles (Q10), then the `bundle_id`s this node released by a transfer in the last `SUMMARY_RELEASED_S` (6 h), newest first, `SUMMARY_MAX` in all. A peer therefore never hands a bundle back to an earlier holder.
+- **Filled frames** *(M5a, stand-in and orch, issue #1, 2026-12-23; `bloom_filled`)*. Both filters are as large as the frames they take anyway: `n` is the number of items that fit (791 in one M frame, 381 in one S frame; `ACK_OFFER_MAX` for an offer at most), whatever is in them. They are padded with items that are nothing, up to a quarter, half, three quarters or all of what fits. The wire is the same, and so is the number of frames.
+  - *False positives* fall from 1 in 120 to about 1 in 50 000 for up to 198 items and 1 in 4 000 for up to 396 (one M frame). Above 791 items they are as before, in more frames. The seven positions come from two numbers, so this is less than seven independent ones would give (1 in 370 000).
+  - *The number of items* was on the wire, exactly. It changes slowly, so a neighbour could know a device by it after its link identity had changed. Now the bits set show the quarter, no more.
+  - The padding is made of 16 random bytes that the router draws at its first link and tells nobody. A peer that knew them could take the padding off.
+  - From one summary to the next the filter is 0 to 3 items smaller, so every position changes and a false positive does not last (before: 0 to 3 items more).
 
 ---
 
@@ -167,7 +172,7 @@ positions(tag, p)  = [ u16_be(h[2i .. 2i+2]) & 0x7FFF  for i in 0..4 ]     (15-b
 
 ### 4.1 Commit
 
-- `ack_commit = BLAKE3(ack_secret)[0..8]`, written in tag slot 4 (the fifth slot).
+- `ack_commit = BLAKE3(ack_secret)[0..8]`, written in tag slot 4 (the fifth slot). *(2026-12-24, text for review, with the cover, M1b §6.7: the envelope's secret goes through slot 0 first, `ack_t = DERIVE(SESSION_ACK_TAG, ack_secret ‖ slot 0, 16)`. `ack_t` is what the commitment is of and what goes round, wherever this document says `ack_secret` outside of §4.2.)*
 - **Routing never reads slot 4**: filters and `mine()` look at slots 0–3 only.
 
 ### 4.2 Secrets (`hp-session` export; additive)
@@ -200,13 +205,25 @@ positions(tag, p)  = [ u16_be(h[2i .. 2i+2]) & 0x7FFF  for i in 0..4 ]     (15-b
 Both sides, symmetric. All of it is counted against the link's byte budget.
 
 1. Each side sends `AckOffer`: a Bloom filter (§3.6) of up to `ACK_OFFER_MAX` commits from its ack table, newest first (by entry creation time, then commit).
-2. Each side tests the commits of the bundles it holds (slot 4 of each) against the peer's offer. It sends `AckRequest` with the matches, at most `ACK_REQUESTS_MAX` per contact, oldest held bundle first. Each request costs one token of the link's bucket (§10.4); without a token it is not sent.
+2. Each side tests the commits of the bundles it holds (slot 4 of each) against the peer's offer. It sends `AckRequest` with the matches, at most `ACK_REQUESTS_MAX` for one offer, within the limits below. Each request costs one token of the link's bucket (§10.4); without a token it is not sent.
 3. Each side answers an `AckRequest` with `AckReply`: the secrets for the requested commits that it holds, in request order. Commits it has no secret for are omitted.
 4. The asker hashes each secret, purges the matching bundles, and creates entries by rule (b) or (c). A secret that matches nothing it holds is dropped; nothing unverified is stored.
 
 5. *(E1)* After the peer's `AckOffer`, each side also sends `AckPush`: up to `ACK_PUSH_MAX` (64) secrets from its main and gossip tables whose commits are not in the peer's offer, main table first, each newest first. A received pushed secret that matches a held bundle (or an own secret) is verified as in step 4 (rules b, c). Otherwise it goes to the **gossip table** (§16).
 
 The exchange repeats on a standing link when the ack table gained entries (§6.6).
+
+**What an `AckRequest` must not tell (M5a, 2026-12-23; orch's rulings, issue #1, 7987812276 and 7988123579).** Each commit in it tells the peer of a bundle that this device holds. Before, an offer of 8 bytes with every bit set was answered with the commits of the 64 oldest, an own bundle that had never left the device among them. So:
+
+1. **An own bundle that has not gone out is not asked for.** No ack for it can exist. After a restart that is one of which `relay.db` has no hand-over, until it goes out again.
+2. **A bundle in its mix delay is not asked for** until the delay is over.
+3. **An offer with more bits set than an honest one counts as empty:** 7 for each of its `n` items, and in a larger one the average (50.4 % of its size) and 6 standard deviations. An honest offer never comes there. Its peer gets the pushes that an empty offer gets.
+4. **A limited number,** beyond the commits that the peer knows: those of bundles that it gave to this device, or got from it since its last summary, or that this anchor holds and its client has had.
+   - for one link `ACK_REQUESTS_LINK`, for all links together that are not bound (M4 §15.15) `ACK_REQUESTS_STRANGERS`: so many at once, refilled evenly over an hour;
+   - which ones are named is drawn at random among those that match, and the message is sorted. The oldest first would be the same list each time, and so a mark of the device.
+   - Before, a link had 64 in its whole life: on one that lasted, the sender heard of no delivery after that.
+
+What a stranger learns with an offer a second, of 1 000 bundles held, an author's own as well as a relay's: about 120 in the first hour and 50 in each one after; when it comes back as somebody new each minute, about 220 and 90. An honest device asks for at most 14 on a link in an hour in A1, and 31 on all links. An ack that is not asked for comes with the peer's pushes (point 5).
 
 ---
 
@@ -217,17 +234,18 @@ The exchange repeats on a standing link when the ack table gained entries (§6.6
 | Field | Ratchet message (text, pointer, ack, setup `F`) | Fragment of a setup or contact request | Content chunk |
 |---|---|---|---|
 | `kind` | msg | msg | msg |
-| `priority` | 2 ⚑ (Q5) | 0 | 3 ⚑ |
-| `copies` | `SPRAY_COPIES` (8) | `SPRAY_COPIES_PRIORITY` (12) | 8 |
+| `priority` | 2 ⚑ (Q5) | 2 | 2 |
+| `copies` | `SPRAY_COPIES` (8) | 8 | 8 |
 | `hops_left` | `BUNDLE_HOPS_INITIAL` | same | same |
-| `expiry` | `now_min + 72·60` | same | same |
+| `expiry` | `now_min + 72·60`, less a drawn part (M5a §5.3 rule 5) | same | same |
 | tags 0–3 | recipient device tag; 3 mailbox tags (§5.2) | contact mode: as a ratchet message. Invite mode: `invite_tag`, then up to 3 of the inviter's mailbox tags for the epoch (M1a invite bundle rows) | account tag; 3 mailbox tags (§5.3, C1) |
 | tag 4 | `ack_commit` | `ack_commit` of fragment `i` | random |
-| payload | the 408 B envelope | the 408 B envelope | the 408 B envelope |
+| payload | 408 B: the 400 B envelope under its cover (M1b §6.7) | same | same |
 | postage | minted to `RouteParams.min_postage_msg` | same | same |
 
+- **The same start values for every envelope** *(2026-12-24; M1b §6.7)*, as built since M3 (`outbound::unstamped_with`). The table had priority 0 and 12 copies for fragments and priority 3 for chunks: values that say what is in the bundle.
 - **Fixed by M0 §6.2**: `bundle_id` (over the immutable bytes) and the random fill of unused tag slots.
-- **Back**: a received bundle's payload is the envelope, handed to `hp-session` unchanged when `mine()` matches an own device or account tag (§7.5).
+- **Back**: a received bundle's payload is the envelope under its cover (M1b §6.7), taken off by the node with the tag in slot 0 and handed to `hp-session` unchanged when `mine()` matches an own device or account tag (§7.5).
 
 ### 5.2 Mailbox tags of a bundle
 
@@ -263,7 +281,7 @@ The exchange repeats on a standing link when the ack table gained entries (§6.6
 
 | `msg_type` | Name | Layout | Notes |
 |---|---|---|---|
-| `0x01` | `Hello` | `ver u8 = 1 ‖ period u64 ‖ frame u8 (0 S, 1 M) ‖ flags u8 (bit 0 uplink, bit 1 metered; others zero) ‖ battery u8 (0 unknown, 1 low, 2 mid, 3 high) ‖ store_free_kib u32` | 16 B |
+| `0x01` | `Hello` | `ver u8 = 1 ‖ period u64 ‖ frame u8 (0 S, 1 M) ‖ flags u8 (bit 0 uplink, bit 1 metered; others zero) ‖ battery u8 (0 unknown, 1 low, 2 mid, 3 high) ‖ store_free_kib u32 (0 no foreign bundles, else room; sent: 0 or 1)` | 16 B |
 | `0x02` | `AckOffer` | `n u16 ‖ m_bits u32 ‖ bitmap (m_bits / 8)` | §4.4; `n ≤ ACK_OFFER_MAX` |
 | `0x03` | `AckRequest` | `n u16 ‖ n × commit (8)` | `n ≤ ACK_REQUESTS_MAX` |
 | `0x04` | `AckReply` | `n u16 ‖ n × secret (16)` | `n ≤ ACK_REQUESTS_MAX` |
@@ -324,8 +342,11 @@ The first case that applies decides. Slots 0–3 are the routing tags.
 
 ```
 P  purge     ack_commit(x) ∈ A.acks  or  stored_expiry(x) ≤ now       → delete x
-             (stored_expiry: the header expiry, or for a mailbox copy arrival + 30 d, C3)
-S  skip      x ∈ B.summary (Bloom test)  or  x.received_from = this link  or  now < x.eligible_at
+             (stored_expiry: the header expiry; for a mailbox copy arrival + 30 d, C3; for a relay
+              copy at most arrival + 72 h, M5a §5.3; an own bundle leaves the store 72 h after it first
+              went to a stranger, and is kept aside for case D alone, M5a §5.3)
+S  skip      x ∈ B.summary (Bloom test; when it does not count: ALGORITHMS §4.4)  or  x.received_from = this link
+             or  now < x.eligible_at
 D  deliver   some tag ∈ B.I  and not mine(x)
                → send x with copies 1;  x.copies > 1 ? x.copies −= 1 : keep x   (F2 (7): the last copy
                  stays until its ack or its expiry; a carrier cannot tell a mailbox from the recipient)
@@ -336,7 +357,7 @@ D' mailbox   A holds x as mailbox for owner o, and (§7.6, C2):
                  B.I contains the current device tag of some device d of o, and (bundle_id, d) not yet handed
                  → send x with copies 1; record (bundle_id, d)
 L  live      some tag ∈ B.R1, B.R1 not saturated (fill ≤ REACH_SATURATION), and not mine(x)
-               → send x with all copies;  delete x
+               → send x with all copies;  keep x with 0 copies (M4 §14.1, M5a: for case D alone)
 G  gateway   B.uplink, no tag of x matched D or L on any current neighbour of A,
              (B unmetered or no unmetered uplink neighbour is connected), A has not G'd this
              bundle_id before (E2: once per carrier, not per copy), not mine(x)
@@ -346,7 +367,7 @@ R  spray     x.copies > 1  and not mine(x)
                → give = floor(x.copies / 2);  send x with copies = give;  x.copies −= give
 F  focus     x.copies = 1  and not mine(x)
                a = min over tags of recency(A.H, tag);  b = the same in B's sketch
-               b ≤ 1  and  b + FOCUS_MARGIN < a  → send x with copies 1;  delete x
+               b ≤ 1  and  b + FOCUS_MARGIN < a  → send x with copies 1;  keep x with 0 copies (as L)
 H  hold      otherwise
 ```
 
@@ -357,14 +378,17 @@ H  hold      otherwise
 
 ### 7.3 Case D first
 
-- On the peer's `Interest`, D (and D') transfers are queued at once, ahead of the summary vector (contact step 4). They therefore skip only on `received_from` and `eligible_at`; the summary vector is not yet known.
+- On the peer's `Interest`, D (and D') transfers are queued at once, ahead of the summary vector (contact step 4). They therefore skip only on `received_from` and `eligible_at`; the summary vector is not yet known. *(M5a, ALGORITHMS §4.4: those that were there before the link wait for the peer's first summary, at most `FIRST_SUMMARY_WAIT`.)*
 - A duplicate at `B` is refused by admission, and the frame still counts as a transmission.
 
 ### 7.4 After receiving a bundle
 
 `B` runs admission (§10.3), then:
 
-- if `mine(x)` matches an own device or account tag: hand the envelope to `hp-session` **whatever its header expiry** *(C3)*. If it decrypts, the ack is produced (§4.2) and `x` is not stored. If not (a false positive, or held for a later setup), `x` is stored as a carried bundle, and only while its header expiry has not passed;
+- if `mine(x)` matches an own device or account tag: hand the envelope to `hp-session` **whatever its header expiry** *(C3)*. If it decrypts, the ack is produced (§4.2) and `x` is not stored. If not (a false positive, or held for a later setup), `x` is stored as a carried bundle, and only while its header expiry has not passed (at most 72 h, M5a §5.3).
+  - **Such a copy is not `mine(x)` in §7.2,** so R, G, L, F and D apply to it as to any other, with the copies it came with, from the end of its mix delay *(orch, issue #1, 8014342168)*. As built until 2026-12-24 it was listed in the summary but offered to nobody, so whoever gave it by R, without knowing whose it is, could see that it went no further. The receiver can't tell R from D, and needn't: with one copy only F, L and D are left. Whoever gets it so offers it back once, by D, since this device's filter has the tag; it is refused as a copy that is here.
+  - *Exception:* one on a private tag (M4 §6.2) stays. Only this device's anchors get it from its sender, so whoever got it from here would know the inviter.
+  - *What stays visible:* a bundle that the session took goes no further either. Two neighbours that compare notes can see that much of every bundle that was received, until its ack comes round;
 - if `mine(x)` matches a served mailbox tag: store it in the mailbox store, with expiry `arrival + 30 d`;
 - otherwise: store it in the relay store.
 
@@ -425,7 +449,7 @@ For every pending transfer:
 
 | Store | Holds | Quota | Eviction |
 |---|---|---|---|
-| own | bundles this node originated | `OWN_STORE_MAX` 50 MB ⚑ | never evicted; expire only (a full own store refuses new own bundles) |
+| own | bundles this node originated | `OWN_STORE_MAX` 50 MB ⚑ | never evicted; expire only (a full own store refuses new own bundles). M5a: one handed over whole counts against the relay quota too and is evicted there; a full own store drops one past its 72 h, then one with 0 copies, for a new one (M4 §14.1, M5a §5.3) |
 | mailbox | bundles held for served owners | `MAILBOX_QUOTA_PER_OWNER` per owner, `MAILBOX_TOTAL_CAP_PHONE` total | per owner by §10.2 key |
 | relay | everything else | `RELAY_STORE_DEFAULT` | §10.2 key |
 
@@ -435,13 +459,15 @@ For every pending transfer:
 ### 10.2 Eviction key, lowest evicted first (⚑ Q12)
 
 ```
-( rank,                      symbol: 7 − priority (0..7);  other kinds: 15 − priority (8..15)
+( has_copies,                M5a: a bundle with 0 copies goes first (M4 §14.1), and an anchor's hold
+                             that a client has had (M4 §6.1; on a reserved tag's quota the same)
+  rank,                      symbol: 7 − priority (0..7);  other kinds: 15 − priority (8..15)
   postage_bits,
   remaining_hours,           floor((expiry_min − now_min) / 60), saturating at 0
   arrival_seq )
 ```
 
-- Message bundles therefore always rank above symbol bundles, whatever their postage (check 4).
+- Message bundles with a copy left therefore always rank above symbol bundles, whatever their postage (check 4). One with 0 copies does not (ALGORITHMS §6, the exception).
 
 ### 10.3 Admission of a received bundle
 
@@ -489,7 +515,7 @@ pub enum Input {
 }
 pub enum Output {
     Frame { link: LinkId, plaintext: Vec<u8> },
-    ToSession { envelope: [u8; 408], bundle_id: [u8; 16] },
+    ToSession { envelope: [u8; 408], bundle_id: [u8; 16] },   // 408 B: with the cover (M1b §6.7)
     OracleSend { bundle: Bundle },                   // an online device's hand-over (§12.6)
     Event(RouteEvent),                               // metrics: transfers by case, purges, evictions, probes
 }
@@ -641,7 +667,9 @@ hp-sim scale     [--devices 2000]
 | `GATEWAY_IDS_MAX` | 64 | §7.2, F1 |
 | `ACK_TABLE_MAX` | 50 000 | §4.3 (ALGORITHMS §6) |
 | `ACK_OFFER_MAX` | 400 | §4.4 |
-| `ACK_REQUESTS_MAX` | 64 per contact | §4.4 |
+| `ACK_REQUESTS_MAX` | 64 per message | §4.4 |
+| `ACK_REQUESTS_LINK` | 64 at once and in an hour, for one link | §4.4 (M5a) |
+| `ACK_REQUESTS_STRANGERS` | 128 at once and in an hour, for all links that are not bound | §4.4 (M5a) |
 | `SUMMARY_MAX` | 2 000 | §3.6, Q10 |
 | `SUMMARY_RELEASED_S` | 6 h | §3.6, G1 |
 | `BLOOM_BITS_PER_ITEM` / `BLOOM_HASHES` | 10 / 7 | §3.6 |

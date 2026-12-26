@@ -6,8 +6,8 @@ use zeroize::Zeroize;
 
 use crate::codec::{Reader, Writer};
 use crate::consts::{
-    CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENT_DATA_LEN, HAVE_IDS_MAX, OBJECT_FMT_V1, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN, RATCHET_HEADER_LEN, SUITE_V2,
-    XWH_CIPHERTEXT_LEN, XWING_CIPHERTEXT_LEN,
+    fragment_count, CONTENT_CHUNK_DATA_LEN, ENVELOPE_LEN, FRAGMENTS_MAX, FRAGMENT_DATA_LEN, FRAGMENT_FIRST_LEN, FRAGMENT_HASH_LEN, HAVE_IDS_MAX, OBJECT_FMT_V1, PQ_PIECES_MAX, PQ_PIECE_LEN, RATCHET_BODY_LEN, RATCHET_HEADER_LEN, SESSION_NUMBER_LIMIT,
+    SUITE_V2, XWH_CIPHERTEXT_LEN, XWING_CIPHERTEXT_LEN,
 };
 use crate::error::{ErrorKind, Field, Result, WireError};
 use crate::identity::SecretKey32;
@@ -30,7 +30,7 @@ impl SetupMode {
     pub const fn e_len(self) -> usize {
         match self {
             Self::Contact => 48 + 16,
-            Self::Invite => 2144 + 16,
+            Self::Invite => 2168 + 16,
         }
     }
     /// Length of the whole setup message.
@@ -42,7 +42,7 @@ impl SetupMode {
 /// Offset of `E` in a setup message.
 const E_OFFSET: usize = 7 + 32 + XWH_CIPHERTEXT_LEN + XWING_CIPHERTEXT_LEN;
 
-/// Setup message (M1b §3.3; M4c S7 §9.3): 7 184 B (contact) or 9 280 B (invite).
+/// Setup message (M1b §3.3; M4c S7 §9.3): 7 176 B (contact) or 9 296 B (invite).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetupMessage {
     pub mode: SetupMode,
@@ -114,12 +114,17 @@ impl SetupMessage {
 
 // ------------------------------------------------------------------------------------ envelopes
 
-pub const ENVELOPE_VER: u8 = 0x01;
-pub const ETYPE_RATCHET: u8 = 0x01;
-pub const ETYPE_CHUNK: u8 = 0x02;
-pub const ETYPE_FRAGMENT: u8 = 0x03;
+/// The first byte of an envelope says its type and, with it, the version of its layout (M1b §6.1).
+pub const ETYPE_RATCHET: u8 = 0x11;
+pub const ETYPE_CHUNK: u8 = 0x12;
+/// Fragments: of a setup message, a contact request, a sealed invite bundle (M3 V8), and a
+/// `ReintroNotice` (M5a §6.3), which is always one fragment.
+pub const ETYPE_SETUP: u8 = 0x13;
+pub const ETYPE_REQUEST: u8 = 0x14;
+pub const ETYPE_INVITE_BUNDLE: u8 = 0x15;
+pub const ETYPE_REINTRO: u8 = 0x16;
 
-/// One 408 B envelope (M1b §6).
+/// One 400 B envelope (M1b §6). A bundle carries it under its cover (§6.7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Envelope {
     Ratchet(RatchetEnvelope),
@@ -127,7 +132,7 @@ pub enum Envelope {
     Fragment(Fragment),
 }
 
-/// Ratchet envelope (§6.2, C1): `ver ‖ type ‖ hint (8) ‖ C_h (76) ‖ C_b (322)`.
+/// Ratchet envelope (§6.2, C1): `type ‖ hint (8) ‖ C_h (76) ‖ C_b (315)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RatchetEnvelope {
     pub hint: [u8; 8],
@@ -136,12 +141,10 @@ pub struct RatchetEnvelope {
 }
 
 impl RatchetEnvelope {
-    /// The 10-byte prefix, also the header AD.
-    pub fn prefix(&self) -> [u8; 10] {
-        let mut p = [0u8; 10];
-        p[0] = ENVELOPE_VER;
-        p[1] = ETYPE_RATCHET;
-        p[2..].copy_from_slice(&self.hint);
+    /// The 9-byte prefix, also the header AD.
+    pub fn prefix(&self) -> [u8; 9] {
+        let mut p = [ETYPE_RATCHET; 9];
+        p[1..].copy_from_slice(&self.hint);
         p
     }
     /// The header nonce: the last 12 bytes of the body tag (§5.7).
@@ -154,16 +157,37 @@ impl RatchetEnvelope {
     }
 }
 
-/// Fragment (§6.4).
+/// Fragment (§6.4). Its structure is checked here; whether it fits its `object_id`, or the list in
+/// the first fragment, takes a hash (`hp-session`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fragment {
-    /// `0x01` setup message, `0x02` contact request.
+    /// The object's type, `ETYPE_SETUP` to `ETYPE_REINTRO`.
     pub obj: u8,
     pub object_id: [u8; 8],
-    pub index: u8,
-    pub count: u8,
-    pub total_len: u16,
-    pub data: Box<[u8; FRAGMENT_DATA_LEN]>,
+    pub part: FragmentPart,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FragmentPart {
+    /// Fragment 0: it says how many there are, how long the object is, and what the others have to be.
+    First {
+        total_len: u16,
+        /// The hashes of fragments 1 to `count - 1`.
+        list: Vec<[u8; FRAGMENT_HASH_LEN]>,
+        /// The first bytes of the object: what the list leaves of `FRAGMENT_FIRST_LEN`.
+        data: Vec<u8>,
+    },
+    /// Fragment `index`, 1 to 32.
+    Next { index: u8, data: Box<[u8; FRAGMENT_DATA_LEN]> },
+}
+
+impl Fragment {
+    pub fn index(&self) -> u8 {
+        match &self.part {
+            FragmentPart::First { .. } => 0,
+            FragmentPart::Next { index, .. } => *index,
+        }
+    }
 }
 
 /// Content chunk (§6.6).
@@ -172,19 +196,17 @@ pub struct ContentChunk {
     pub content_id: [u8; 16],
     pub index: u16,
     pub count: u16,
-    /// AEAD ciphertext of 370 B ‖ tag.
+    /// AEAD ciphertext of 363 B ‖ tag.
     pub sealed: Box<[u8; CONTENT_CHUNK_DATA_LEN + 16]>,
 }
 
 impl ContentChunk {
-    /// Bytes 0..22, the chunk AEAD's AD.
-    pub fn aad(&self) -> [u8; 22] {
-        let mut a = [0u8; 22];
-        a[0] = ENVELOPE_VER;
-        a[1] = ETYPE_CHUNK;
-        a[2..18].copy_from_slice(&self.content_id);
-        a[18..20].copy_from_slice(&self.index.to_be_bytes());
-        a[20..22].copy_from_slice(&self.count.to_be_bytes());
+    /// Bytes 0..21, the chunk AEAD's AD.
+    pub fn aad(&self) -> [u8; 21] {
+        let mut a = [ETYPE_CHUNK; 21];
+        a[1..17].copy_from_slice(&self.content_id);
+        a[17..19].copy_from_slice(&self.index.to_be_bytes());
+        a[19..21].copy_from_slice(&self.count.to_be_bytes());
         a
     }
 }
@@ -193,7 +215,6 @@ impl Envelope {
     pub fn encode(&self) -> Result<[u8; ENVELOPE_LEN]> {
         let mut out = [0u8; ENVELOPE_LEN];
         let mut w = Writer::new(&mut out);
-        w.u8(ENVELOPE_VER)?;
         match self {
             Envelope::Ratchet(e) => {
                 w.u8(ETYPE_RATCHET)?;
@@ -203,7 +224,7 @@ impl Envelope {
             }
             Envelope::Chunk(c) => {
                 if c.count == 0 || c.index >= c.count {
-                    return Err(oor(Field::Kind, 18));
+                    return Err(oor(Field::Kind, 17));
                 }
                 w.u8(ETYPE_CHUNK)?;
                 w.bytes(&c.content_id)?;
@@ -213,13 +234,20 @@ impl Envelope {
             }
             Envelope::Fragment(f) => {
                 check_fragment(f)?;
-                w.u8(ETYPE_FRAGMENT)?;
                 w.u8(f.obj)?;
                 w.bytes(&f.object_id)?;
-                w.u8(f.index)?;
-                w.u8(f.count)?;
-                w.u16(f.total_len)?;
-                w.bytes(&f.data[..])?;
+                w.u8(f.index())?;
+                match &f.part {
+                    FragmentPart::First { total_len, list, data } => {
+                        w.u8(list.len() as u8 + 1)?;
+                        w.u16(*total_len)?;
+                        for h in list {
+                            w.bytes(h)?;
+                        }
+                        w.bytes(data)?;
+                    }
+                    FragmentPart::Next { data, .. } => w.bytes(&data[..])?,
+                }
             }
         }
         w.finish()?;
@@ -231,9 +259,6 @@ impl Envelope {
             return Err(WireError::new(ErrorKind::WrongFrameSize, 0));
         }
         let mut r = Reader::new(input);
-        if r.u8()? != ENVELOPE_VER {
-            return Err(WireError::new(ErrorKind::UnknownVersion, 0));
-        }
         let e = match r.u8()? {
             ETYPE_RATCHET => {
                 let hint = *r.array::<8>()?;
@@ -246,23 +271,38 @@ impl Envelope {
                 let index = r.u16()?;
                 let count = r.u16()?;
                 if count == 0 || index >= count {
-                    return Err(oor(Field::Kind, 18));
+                    return Err(oor(Field::Kind, 17));
                 }
                 let sealed = Box::new(*r.array::<{ CONTENT_CHUNK_DATA_LEN + 16 }>()?);
                 Envelope::Chunk(ContentChunk { content_id, index, count, sealed })
             }
-            ETYPE_FRAGMENT => {
-                let obj = r.u8()?;
+            obj @ ETYPE_SETUP..=ETYPE_REINTRO => {
                 let object_id = *r.array::<8>()?;
                 let index = r.u8()?;
-                let count = r.u8()?;
-                let total_len = r.u16()?;
-                let data = Box::new(*r.array::<FRAGMENT_DATA_LEN>()?);
-                let f = Fragment { obj, object_id, index, count, total_len, data };
+                // before the number of fragments is known, and before any memory is taken
+                if usize::from(index) >= FRAGMENTS_MAX || (obj == ETYPE_REINTRO && index != 0) {
+                    return Err(oor(Field::Kind, 9));
+                }
+                let part = if index == 0 {
+                    let count = r.u8()?;
+                    let total_len = r.u16()?;
+                    if fragment_count(usize::from(total_len)) != Some(count) {
+                        return Err(oor(Field::SetupLen, 10));
+                    }
+                    let mut list = Vec::with_capacity(usize::from(count) - 1);
+                    for _ in 1..count {
+                        list.push(*r.array::<FRAGMENT_HASH_LEN>()?);
+                    }
+                    let data = r.bytes(FRAGMENT_FIRST_LEN - FRAGMENT_HASH_LEN * list.len())?.to_vec();
+                    FragmentPart::First { total_len, list, data }
+                } else {
+                    FragmentPart::Next { index, data: Box::new(*r.array::<FRAGMENT_DATA_LEN>()?) }
+                };
+                let f = Fragment { obj, object_id, part };
                 check_fragment(&f)?;
                 Envelope::Fragment(f)
             }
-            _ => return Err(WireError::new(ErrorKind::UnknownType, 1)),
+            _ => return Err(WireError::new(ErrorKind::UnknownType, 0)),
         };
         r.finish()?;
         Ok(e)
@@ -270,23 +310,28 @@ impl Envelope {
 }
 
 fn check_fragment(f: &Fragment) -> Result<()> {
-    // 0x01 setup message, 0x02 contact request, 0x03 sealed invite bundle (M3 V8),
-    // 0x04 `ReintroNotice` (M5a §6.3, §7.4; provisional), always one fragment
-    if !(0x01..=0x04).contains(&f.obj) {
-        return Err(oor(Field::Kind, 2));
+    if !(ETYPE_SETUP..=ETYPE_REINTRO).contains(&f.obj) {
+        return Err(oor(Field::Kind, 0));
     }
-    if f.count == 0 || f.count > 64 || f.index >= f.count || (f.obj == 0x04 && f.count != 1) {
-        return Err(oor(Field::Kind, 11));
-    }
-    let tl = usize::from(f.total_len);
-    let c = usize::from(f.count);
-    if tl == 0 || tl > c * FRAGMENT_DATA_LEN || tl <= (c - 1) * FRAGMENT_DATA_LEN {
-        return Err(oor(Field::SetupLen, 13));
-    }
-    if f.index + 1 == f.count {
-        let used = tl - (c - 1) * FRAGMENT_DATA_LEN;
-        if f.data.get(used..).is_some_and(|s| s.iter().any(|&b| b != 0)) {
-            return Err(WireError::new(ErrorKind::PaddingNonZero, 15 + used));
+    match &f.part {
+        FragmentPart::First { total_len, list, data } => {
+            let tl = usize::from(*total_len);
+            let count = list.len() + 1;
+            if fragment_count(tl).map(usize::from) != Some(count) || (f.obj == ETYPE_REINTRO && count != 1) {
+                return Err(oor(Field::SetupLen, 10));
+            }
+            if data.len() != FRAGMENT_FIRST_LEN - FRAGMENT_HASH_LEN * list.len() {
+                return Err(oor(Field::SetupLen, 13));
+            }
+            // with others, the padding is in the last one: `hp-session` sees it when all are here
+            if count == 1 && data.get(tl..).is_some_and(|s| s.iter().any(|&b| b != 0)) {
+                return Err(WireError::new(ErrorKind::PaddingNonZero, 13 + tl));
+            }
+        }
+        FragmentPart::Next { index, .. } => {
+            if *index == 0 || usize::from(*index) >= FRAGMENTS_MAX || f.obj == ETYPE_REINTRO {
+                return Err(oor(Field::Kind, 9));
+            }
         }
     }
     Ok(())
@@ -440,10 +485,17 @@ pub enum DmBody {
     Inline(zeroize::Zeroizing<Vec<u8>>),
     Pointer { ck: SecretKey32, content_hash: [u8; 32], content_len: u32, count: u16 },
     Ack,
-    /// Empty, or a content object.
-    Setup(Option<Vec<u8>>),
+    /// `F`'s message (M1b §3.7 rule 1): the session's number, the highest number its sender knew with
+    /// this peer device before, and nothing or a content object.
+    Setup { number: u64, known: u64, content: Option<Vec<u8>> },
     /// One content object of an ephemeral type (Typing); M3 V6.
     Ephemeral(Vec<u8>),
+}
+
+/// M1b §7.1: `1 <= number < 2^62`, and `known` is below it (its sender chose a greater number than
+/// every one it knew).
+fn valid_number(number: u64, known: u64) -> bool {
+    number < SESSION_NUMBER_LIMIT && known < number
 }
 
 /// Device message (§7.1, C4, C6).
@@ -468,7 +520,7 @@ impl DeviceMessage {
             DmBody::Inline(c) => c.len(),
             DmBody::Pointer { .. } => 32 + 32 + 4 + 2,
             DmBody::Ack => 0,
-            DmBody::Setup(c) => c.as_ref().map_or(0, |c| c.len()),
+            DmBody::Setup { content, .. } => 8 + 8 + content.as_ref().map_or(0, |c| c.len()),
             DmBody::Ephemeral(c) => c.len(),
         };
         let len = 2 + if self.conv_peer.is_some() { 32 } else { 0 } + if self.orig_device.is_some() { 16 } else { 0 } + body_len;
@@ -477,10 +529,14 @@ impl DeviceMessage {
             DmBody::Inline(_) => dtype::INLINE,
             DmBody::Pointer { .. } => dtype::POINTER,
             DmBody::Ack => dtype::ACK,
-            DmBody::Setup(_) => dtype::SETUP,
+            DmBody::Setup { .. } => dtype::SETUP,
             DmBody::Ephemeral(_) => dtype::EPHEMERAL,
         };
         if self.forward && (self.conv_peer.is_none() || self.orig_device.is_none() || !matches!(self.body, DmBody::Inline(_) | DmBody::Pointer { .. })) {
+            return Err(oor(Field::Flags, 1));
+        }
+        // a setup without content is about no conversation (M1b §3.4 step 7)
+        if self.conv_peer.is_some() && matches!(self.body, DmBody::Setup { content: None, .. }) {
             return Err(oor(Field::Flags, 1));
         }
         v.push(dt);
@@ -508,8 +564,13 @@ impl DeviceMessage {
                 v.extend_from_slice(&count.to_be_bytes());
             }
             DmBody::Ack => {}
-            DmBody::Setup(c) => {
-                if let Some(c) = c {
+            DmBody::Setup { number, known, content } => {
+                if !valid_number(*number, *known) {
+                    return Err(oor(Field::SessionNumber, v.len()));
+                }
+                v.extend_from_slice(&number.to_be_bytes());
+                v.extend_from_slice(&known.to_be_bytes());
+                if let Some(c) = content {
                     v.extend_from_slice(c)
                 }
             }
@@ -561,11 +622,15 @@ impl DeviceMessage {
             }
             dtype::ACK => DmBody::Ack,
             dtype::SETUP => {
+                let (number, known) = (r.u64()?, r.u64()?);
+                if !valid_number(number, known) {
+                    return Err(oor(Field::SessionNumber, at));
+                }
                 let rest = r.bytes(r.remaining())?;
                 if !rest.is_empty() {
                     ContentObject::decode(rest)?;
                 }
-                DmBody::Setup(if rest.is_empty() { None } else { Some(rest.to_vec()) })
+                DmBody::Setup { number, known, content: if rest.is_empty() { None } else { Some(rest.to_vec()) } }
             }
             dtype::EPHEMERAL => {
                 let rest = r.bytes(r.remaining())?;
@@ -580,6 +645,9 @@ impl DeviceMessage {
         };
         r.finish()?;
         if orig_device.is_some() && !matches!(body, DmBody::Inline(_) | DmBody::Pointer { .. }) {
+            return Err(oor(Field::Flags, 1));
+        }
+        if conv_peer.is_some() && matches!(body, DmBody::Setup { content: None, .. }) {
             return Err(oor(Field::Flags, 1));
         }
         Ok(Self { conv_peer, orig_device, forward, body })
@@ -603,9 +671,10 @@ pub mod ctype {
     pub const PREKEY: u8 = 0x11;
     pub const ADDRESS_KEY_SET: u8 = 0x12;
     pub const STALE_VERSION: u8 = 0x13;
-    /// M4 §15.15: a link binding, `kind (1) ‖ value (16)`: kind 0 offers this device's link
-    /// (`value = derive_key(ROUTE_LINK_BINDING, link_secret ‖ 0x00)[..16]`), kind 1 answers an
-    /// offer for the same link (`… ‖ 0x01`). A control type, never shown.
+    /// M4 §15.15: a link binding, `kind (1) ‖ value (16)`: kind 0 comes from the end that dialed
+    /// the link, kind 1 from the end that accepted it; `value = keyed_hash(derive_key(
+    /// ROUTE_LINK_BINDING, link_secret ‖ kind), account_id ‖ device_id)[..16]` with the sending
+    /// device's ids. A control type, never shown.
     pub const LINK_BINDING: u8 = 0x14;
     /// M5a §4.1: one `sync::SyncOp`, to own other devices only. A control type, never shown.
     pub const SYNC: u8 = 0x15;
@@ -623,6 +692,16 @@ pub mod ctype {
     /// messages that an own device holds, offered to a newly linked own device. Between own
     /// devices only, in the contact's conversation. A control type, never shown.
     pub const HAVE_IDS: u8 = 0x1B;
+    /// M5a §6.1: `sync::MailboxBackupHeld`, a mailbox's answer to a whole backup post or a retag.
+    pub const MAILBOX_BACKUP_HELD: u8 = 0x1C;
+    /// M5a §4.6: `pair::PairKeyMsg`, the key by which two own devices prove a link to each other, or
+    /// its confirmation. From one own device to the other, in the own conversation; never a sync
+    /// op, which would reach the third device. A control type, never shown. (`0x1C` is
+    /// `MAILBOX_BACKUP_HELD`, step 6e.)
+    pub const PAIR_KEY: u8 = 0x1D;
+    /// M1b §6.7: `sync::MailboxFetched`, the bundles that an owner's device has got and gives no ack
+    /// for. To that mailbox's device alone, on its bound link. A control type, never shown.
+    pub const MAILBOX_FETCHED: u8 = 0x1E;
     /// Typing indicator; only inside an Ephemeral device message (M3 spec §6.2).
     pub const TYPING: u8 = 0x0A;
     /// Text with a link preview (M3 spec §6.2).
@@ -634,8 +713,8 @@ pub const PREVIEW_URL_MAX: usize = 2048;
 pub const PREVIEW_TITLE_MAX: usize = 200;
 pub const PREVIEW_DESC_MAX: usize = 500;
 
-/// Content object (§9.1). The payload is wiped on drop, because `SYNC`, `MAILBOX_ASK` and
-/// `MAILBOX_BACKUP` payloads carry keys (M5a §7.4), and `Debug` prints only its length.
+/// Content object (§9.1). The payload is wiped on drop, because `SYNC`, `MAILBOX_ASK`,
+/// `MAILBOX_BACKUP` and `PAIR_KEY` payloads carry keys (M5a §7.4), and `Debug` prints only its length.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ContentObject {
     pub ctype: u8,
@@ -718,7 +797,8 @@ impl ContentObject {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Content {
     Text(String),
-    Reply { target: [u8; 8], excerpt: String, text: String },
+    /// `target ‖ text`: only the id of the message it answers, none of its text.
+    Reply { target: [u8; 8], text: String },
     Reaction { target: [u8; 8], add: bool, emoji: String },
     Edit { target: [u8; 8], text: String },
     Delete { target: [u8; 8] },
@@ -730,6 +810,7 @@ pub enum Content {
     Prekey(Vec<u8>),
     AddressKeySet(Vec<u8>),
     StaleVersion(u64),
+    /// `answer`: kind 1, from the end that accepted the link.
     LinkBinding { answer: bool, value: [u8; 16] },
     Typing(bool),
     TextPreview { text: String, url: String, title: String, description: String },
@@ -740,12 +821,17 @@ pub enum Content {
     MailboxAsk,
     MailboxAnswer { slot: u8, accept: bool },
     MailboxRelease { slot: u8 },
+    MailboxFetched,
     /// A valid `sync::MailboxBackup` (decode the payload with `MailboxBackup::decode`).
     MailboxBackup,
     /// A valid `sync::MailboxBackupRetag` (decode the payload with `MailboxBackupRetag::decode`).
     MailboxBackupRetag,
+    MailboxBackupHeld(crate::sync::MailboxBackupHeld),
     /// M5a §4.5: the message ids an own device offers.
     HaveIds(Vec<[u8; 8]>),
+    /// A valid `pair::PairKeyMsg` (it may hold the key; decode the payload with
+    /// `PairKeyMsg::decode`).
+    PairKey,
 }
 
 fn utf8(b: &[u8], at: usize) -> Result<String> {
@@ -779,17 +865,12 @@ impl Content {
             }
             ctype::REPLY => {
                 let target = *r.array::<8>()?;
-                let el = r.u8()?;
-                if el > 64 {
+                let rest = r.remaining();
+                let text = utf8(r.bytes(rest)?, 8)?;
+                if text.is_empty() {
                     return Err(oor(Field::Name, 8));
                 }
-                let excerpt = utf8(r.bytes(usize::from(el))?, 9)?;
-                let rest = r.remaining();
-                let text = utf8(r.bytes(rest)?, 9)?;
-                if text.is_empty() {
-                    return Err(oor(Field::Name, 9));
-                }
-                Content::Reply { target, excerpt, text }
+                Content::Reply { target, text }
             }
             ctype::REACTION => {
                 let target = *r.array::<8>()?;
@@ -895,7 +976,16 @@ impl Content {
                 crate::sync::MailboxBackupRetag::decode(r.bytes(p.len())?)?;
                 Content::MailboxBackupRetag
             }
+            ctype::MAILBOX_BACKUP_HELD => Content::MailboxBackupHeld(crate::sync::MailboxBackupHeld::decode(r.bytes(p.len())?)?),
+            ctype::MAILBOX_FETCHED => {
+                crate::sync::MailboxFetched::decode(r.bytes(p.len())?)?;
+                Content::MailboxFetched
+            }
             ctype::HAVE_IDS => Content::HaveIds(ids(&mut r, HAVE_IDS_MAX as u8)?),
+            ctype::PAIR_KEY => {
+                crate::pair::PairKeyMsg::decode(r.bytes(p.len())?)?;
+                Content::PairKey
+            }
             _ => return Err(WireError::new(ErrorKind::UnknownType, 1)),
         };
         r.finish()?;

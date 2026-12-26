@@ -3,7 +3,7 @@
 //! hand, so each step and each stop can be placed.
 
 use super::own_fixture::{b_known, linked, B, BD, T0};
-use super::{account, conv_of, manifest_waits, outbound, Config, Engine, EngineInput, Platform, ROut};
+use super::{account, conv_of, manifest_waits, outbound, Config, Engine, EngineInput, Platform};
 use crate::api::{Command, ConvId, DeviceId, ErrorKind, Event, Secret};
 use crate::power::{Clock, SimulatedPower};
 use hp_crypto::test_rng::TestRng;
@@ -118,7 +118,8 @@ impl Eng {
             let mut id = [0x77; 16];
             id[0] = self.bundle;
             let live = self.eng.live.as_mut().unwrap();
-            live.handle_router(vec![ROut::ToSession { envelope: Box::new(*e), bundle_id: id, hops_left: 1 }], now, &mut *self.eng.plat.rng);
+            let o = live.covered(e, id, now);
+            live.handle_router(vec![o], now, &mut *self.eng.plat.rng);
         }
         let acks = !self.eng.live.as_ref().unwrap().acks_after.is_empty();
         self.eng.commit_and_release();

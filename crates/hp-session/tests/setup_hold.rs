@@ -36,7 +36,7 @@ fn known(d: &Device) -> Known {
     Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
 }
 
-fn emits(ev: &[Event]) -> Vec<[u8; 408]> {
+fn emits(ev: &[Event]) -> Vec<[u8; 400]> {
     ev.iter().filter_map(|e| if let Event::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect()
 }
 
@@ -139,9 +139,9 @@ fn a_held_setup_goes_after_history_resume() {
     let (n, _) = w.new_device(3, A, T0);
     assert_eq!(w.b.held_setups(), 1);
     let life = HISTORY_RESUME.as_millis() as u64;
-    w.b.tick(T0 + life);
+    w.b.tick(T0 + life, &mut w.rb);
     assert_eq!(w.b.held_setups(), 1, "kept for HISTORY_RESUME");
-    w.b.tick(T0 + life + 1);
+    w.b.tick(T0 + life + 1, &mut w.rb);
     assert_eq!(w.b.held_setups(), 0, "then dropped");
     w.b.known.push(known(&n));
     let ev = w.b.open_held_setups(T0 + life + 2, &mut w.rb);
@@ -213,6 +213,34 @@ fn a_setup_from_a_blocked_account_is_not_held() {
     assert_eq!(w.b.held_setups(), 0);
 }
 
+/// Whatever becomes of a setup that opened, it was for this device (`setup_opened`): only one that
+/// doesn't open says otherwise.
+#[test]
+fn a_setup_that_opened_says_so_whatever_becomes_of_it() {
+    let mut w = World::new();
+    w.b.block(C);
+    let opened = |w: &mut World, mut n: Device, seed: u64, to: &Known| {
+        let mut rn = Drbg::new(seed, "N");
+        n.known = vec![to.clone()];
+        let ev = n.setup(to, None, T0, &mut rn).unwrap();
+        let got = w.deliver(&ev, T0);
+        (*results(&got).last().unwrap(), w.b.setup_opened())
+    };
+    let b = known(&w.b);
+    assert_eq!(opened(&mut w, dev(3, A), 1, &b), ("held", true));
+    assert_eq!(opened(&mut w, dev(3, A), 2, &b), ("HoldFull", true), "a second one for the same device");
+    // the id of a device that is known, with other keys
+    let wrong = Device::new(A, [1; 16], XWingSecretKey::from_seed(SecretBytes::from_array([77; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([78; 32])));
+    assert_eq!(opened(&mut w, wrong, 3, &b), ("KeyConfirmationFailed", true));
+    assert_eq!(opened(&mut w, dev(5, C), 4, &b), ("UnknownInitiator", true), "blocked");
+    assert_eq!(opened(&mut w, dev(6, [0xD; 32]), 5, &b), ("UnknownInitiator", true), "unknown");
+    assert_eq!(opened(&mut w, dev(1, A), 6, &b), ("ok", true));
+    let other = known(&dev(7, B));
+    assert_eq!(opened(&mut w, dev(1, A), 7, &other), ("BadIdentityBlock", false), "for another device");
+    let ev = w.b.deliver(999, &[7; 400], T0, &mut Drbg::new(8, "x"));
+    assert!(!results(&ev).is_empty() && !w.b.setup_opened(), "it speaks of the last envelope");
+}
+
 #[test]
 fn a_manifest_that_does_not_list_the_device_leaves_it_held_until_it_expires() {
     let mut w = World::new();
@@ -223,7 +251,7 @@ fn a_manifest_that_does_not_list_the_device_leaves_it_held_until_it_expires() {
     assert!(results(&ev).is_empty());
     assert_eq!(w.b.held_setups(), 1, "still held");
     let life = HISTORY_RESUME.as_millis() as u64;
-    w.b.tick(T0 + life + 1);
+    w.b.tick(T0 + life + 1, &mut w.rb);
     assert_eq!(w.b.held_setups(), 0, "then expired");
     w.b.known.push(known(&n));
     assert!(!results(&w.b.open_held_setups(T0 + life + 2, &mut w.rb)).contains(&"ok"));
@@ -272,8 +300,9 @@ fn lh_resend(mut w: World, account: [u8; 32], gone: impl FnOnce(&mut World)) -> 
     w.b.known.push(known(&n));
     let at = T0 + 5 * 60_000 + 10_000;
     w.b.open_held_setups(at, &mut w.rb);
-    // N's setup goes again with the first message more than SETUP_RESEND (10 min) after it
-    let later = T0 + 11 * 60_000;
+    // N's setup goes again with the first message at most a quarter more than SETUP_RESEND (10 min)
+    // after it
+    let later = T0 + 13 * 60_000;
     let again = n.send_content(&B, &t(later), later, &mut rn).unwrap();
     assert!(emits(&again).len() > 1, "the setup goes again");
     let got = w.deliver(&again, later);
@@ -293,7 +322,9 @@ fn lh_0_control_a_setup_first_sent_after_the_manifest_opens() {
 
 #[test]
 fn lh_1_a_setup_whose_hold_expired_opens_when_it_is_sent_again() {
-    let (s, r) = lh_resend(World::new(), A, |w| w.b.tick(T0 + HISTORY_RESUME.as_millis() as u64 + 1));
+    let (s, r) = lh_resend(World::new(), A, |w| {
+        let _ = w.b.tick(T0 + HISTORY_RESUME.as_millis() as u64 + 1, &mut w.rb);
+    });
     assert_eq!(s, 1, "{r:?}");
 }
 
@@ -334,9 +365,9 @@ fn start(w: &mut World, i: u8, account: [u8; 32], now: u64) -> (Device, Drbg, Ve
     (n, rn, got)
 }
 
-/// N's next text, more than `SETUP_RESEND` after `first`, carries its setup again; Bob gets both.
+/// N's next text, a quarter more than `SETUP_RESEND` after `first`, carries its setup again; Bob gets both.
 fn send_again(w: &mut World, n: &mut Device, rn: &mut Drbg, first: u64) -> Vec<Event> {
-    let later = first + 11 * 60_000;
+    let later = first + 13 * 60_000;
     let t = ContentObject { ctype: ctype::TEXT, sent_ms: later, parents: vec![], payload: b"again".to_vec() };
     let again = n.send_content(&B, &t, later, rn).unwrap();
     assert!(emits(&again).len() > 1, "the setup goes again");
@@ -375,7 +406,7 @@ fn sixty_five_made_up_claims_leave_sixty_four_held_and_stored() {
     store::commit(&mut st, &mut w.b, &[], T0 + 1000, &mut rng).unwrap();
     assert_eq!(held_rows(&st), 64, "one sealed row per held setup");
     // a row leaves with its setup
-    w.b.tick(T0 + HISTORY_RESUME.as_millis() as u64 + 1000);
+    w.b.tick(T0 + HISTORY_RESUME.as_millis() as u64 + 1000, &mut w.rb);
     store::commit(&mut st, &mut w.b, &[], T0 + HISTORY_RESUME.as_millis() as u64 + 1000, &mut rng).unwrap();
     assert_eq!(held_rows(&st), 0);
 }
@@ -487,4 +518,75 @@ fn a_setup_held_before_a_restart_opens_after_it() {
     assert_eq!(texts(&ev), 1, "and the text, held as an envelope, opens with it");
     store::commit(&mut st, &mut w.b, &[], T0 + 61_000, &mut rng).unwrap();
     assert_eq!(held_rows(&st), 0);
+}
+
+// ---- a forgotten contact (reviewer, issue #1, 7831185767 and 7924602360) ----
+
+/// A is removed: its held setups go, of devices there is no session with too, with their rows;
+/// C's stays and opens. A's setup sent again is judged as any new one: refused while A is not
+/// known, opened once if A is a contact again and lists the device, never a second time.
+#[test]
+fn a_forgotten_accounts_held_setups_go_and_another_accounts_stay() {
+    let (mut st, mut rng) = bob_store("forget");
+    let mut w = World::new();
+    w.b.known.push(known(&dev(40, C)));
+    let mut n = dev(3, A);
+    n.known = vec![known(&w.b)];
+    let setup = n.setup(&known(&w.b), None, T0, &mut Drbg::new(3, "N")).unwrap();
+    w.deliver(&setup, T0);
+    start(&mut w, 4, A, T0);
+    let (c, _, _) = start(&mut w, 41, C, T0);
+    assert_eq!(w.b.held_setups(), 3);
+    store::commit(&mut st, &mut w.b, &[], T0 + 1000, &mut rng).unwrap();
+    assert_eq!(held_rows(&st), 3);
+
+    w.b.forget_held_setups(&A);
+    w.b.known.retain(|k| k.account != A);
+    assert_eq!(w.b.held_setups(), 1);
+    store::commit(&mut st, &mut w.b, &[], T0 + 2000, &mut rng).unwrap();
+    assert_eq!(held_rows(&st), 1);
+    let seen: i64 = st.conn().query_row("SELECT count(*) FROM seen_envelope", [], |r| r.get(0)).unwrap();
+    assert_eq!(seen as usize, w.b.seen_envelopes(), "the rows follow the memory");
+
+    // sent again after the removal: a stranger's setup
+    let again = results(&w.deliver(&setup, T0 + 3000));
+    assert_eq!(again.last(), Some(&"UnknownInitiator"), "{again:?}");
+    assert_eq!((w.b.held_setups(), w.sessions_with(&n)), (1, 0));
+    // A is a contact again, with the device listed: it opens, once
+    w.b.known.push(known(&n));
+    assert!(results(&w.deliver(&setup, T0 + 4000)).contains(&"ok"));
+    let replay = results(&w.deliver(&setup, T0 + 5000));
+    assert!(replay.iter().all(|r| *r == "dup"), "{replay:?}");
+    assert_eq!(w.sessions_with(&n), 1);
+
+    w.b.known.push(known(&c));
+    let ev = w.b.open_held_setups(T0 + 6000, &mut w.rb);
+    assert!(results(&ev).contains(&"ok"), "{:?}", results(&ev));
+    assert_eq!(w.sessions_with(&c), 1);
+}
+
+/// Forgetting never touches a setup that opened: its replay stays a duplicate, though the
+/// session it made is gone, whether the setup came straight or through the hold.
+#[test]
+fn a_setup_that_opened_before_its_account_was_forgotten_does_not_open_again() {
+    for through_hold in [false, true] {
+        let mut w = World::new();
+        let mut n = dev(3, A);
+        n.known = vec![known(&w.b)];
+        let setup = n.setup(&known(&w.b), None, T0, &mut Drbg::new(3, "N")).unwrap();
+        if through_hold {
+            w.deliver(&setup, T0);
+            assert_eq!(w.b.held_setups(), 1);
+        }
+        w.b.known.push(known(&n));
+        let ev = if through_hold { w.b.open_held_setups(T0 + 1000, &mut w.rb) } else { w.deliver(&setup, T0) };
+        assert!(results(&ev).contains(&"ok"));
+        w.b.forget_held_setups(&A);
+        w.b.forget_device(&A, &n.device_id);
+        assert_eq!(w.sessions_with(&n), 0);
+        w.b.known.push(known(&n));
+        let replay = results(&w.deliver(&setup, T0 + 2000));
+        assert!(!replay.is_empty() && replay.iter().all(|r| *r == "dup"), "{replay:?}");
+        assert_eq!((w.sessions_with(&n), w.b.held_setups()), (0, 0));
+    }
 }

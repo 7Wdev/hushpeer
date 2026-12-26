@@ -1,5 +1,8 @@
-//! Session state serialisation (M1b §5.10), version `0x02` (M4c, S7 §9.4: the Braid states of a
-//! rekey epoch add `hqc_seed opt32`, `pk_hqc opt2241`, `ct_hqc opt4433` after their M1b fields).
+//! Session state serialisation (M1b §5.10), version `0x04` (`0x03` had no drawn time for the next
+//! copy of the setup, §6.7 point 3; read as none). `0x03`: `0x02` (M4c, S7 §9.4: the Braid states
+//! of a rekey epoch add `hqc_seed opt32`, `pk_hqc opt2241`, `ct_hqc opt4433` after their M1b fields)
+//! with the fields of M1b §3.7 (number, `known`, copies of the setup, leaving, forgotten) after the
+//! session's own. A `0x02` blob is still read, with those 0.
 //! A `0x01` blob is refused (suite `0x01` is retired, M4c D4). Local to this implementation; the
 //! blob is sealed before storage (`session.state_sealed`). Deviation recorded in the M1 report:
 //! skipped keys are inside the blob in M1 instead of rows of `skipped_key`.
@@ -18,7 +21,10 @@ use crate::rs::{Decoder, Encoder};
 use crate::session::{Session, Status};
 use crate::spqr::{Chain, Chains, Spqr};
 
-const VER: u8 = 0x02;
+const VER: u8 = 0x04;
+/// Without `copy_x`.
+const VER_NUMBERS: u8 = 0x03;
+const VER_M4C: u8 = 0x02;
 
 struct W(Vec<u8>);
 impl W {
@@ -158,6 +164,19 @@ pub fn encode(s: &Session) -> Vec<u8> {
     w.u64(s.last_send_ms);
     w.u8(u8::from(s.received_any));
     w.u64(s.setup_sent_ms);
+    w.u64(s.number);
+    w.u64(s.known);
+    w.u32(s.carried);
+    w.u8(s.step);
+    match s.leaving {
+        Some(d) => {
+            w.u8(1);
+            w.u32(d);
+        }
+        None => w.u8(0),
+    }
+    w.u8(u8::from(s.forgotten));
+    w.u64(s.copy_x);
     // classical
     let e = &s.ec;
     match &e.dhs {
@@ -284,7 +303,8 @@ pub fn encode(s: &Session) -> Vec<u8> {
 
 pub fn decode(bytes: &[u8]) -> Result<Session, SessionError> {
     let mut r = Reader::new(bytes);
-    if r.u8()? != VER {
+    let ver = r.u8()?;
+    if ver != VER && ver != VER_NUMBERS && ver != VER_M4C {
         return Err(SessionError::Malformed);
     }
     let status = match r.u8()? {
@@ -304,6 +324,18 @@ pub fn decode(bytes: &[u8]) -> Result<Session, SessionError> {
     let last_send_ms = r.u64()?;
     let received_any = r.u8()? == 1;
     let setup_sent_ms = r.u64()?;
+    let (number, known, carried, step, leaving, forgotten) = if ver != VER_M4C {
+        let (number, known, carried, step) = (r.u64()?, r.u64()?, r.u32()?, r.u8()?);
+        let leaving = match r.u8()? {
+            0 => None,
+            1 => Some(r.u32()?),
+            _ => return Err(SessionError::Malformed),
+        };
+        (number, known, carried, step, leaving, r.u8()? == 1)
+    } else {
+        (0, 0, 0, 0, None, false)
+    };
+    let copy_x = if ver == VER { r.u64()? } else { 0 };
     let dhs = match r.u8()? {
         1 => Dhs::X(X25519Secret::from_seed(k32(&mut r)?)),
         2 => Dhs::Spk(XWingSecretKey::from_seed(k32(&mut r)?)),
@@ -411,5 +443,5 @@ pub fn decode(bytes: &[u8]) -> Result<Session, SessionError> {
     };
     r.finish()?;
     let spqr = Spqr { a2b: qa2b, rk: qrk, epoch, sending_epoch, receiving_epoch, pn: qpn, chains, skipped: qskipped, braid };
-    Ok(Session { id, setup_id, peer_account, peer_device, a2b, status, session_ad, created_ms, last_recv_ms, last_send_ms, received_any, setup_sent_ms, ec, spqr })
+    Ok(Session { id, setup_id, peer_account, peer_device, a2b, status, session_ad, created_ms, last_recv_ms, last_send_ms, received_any, setup_sent_ms, number, known, carried, step, copy_x, leaving, forgotten, ec, spqr })
 }

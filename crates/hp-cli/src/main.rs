@@ -12,7 +12,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 mod friend;
-use hp_api::{Command, ConvId, Delivery, DeviceId, Event, MessageId, MessageItem, NodeOptions, PowerSnapshot, RequestId, Secret, Setting, SimulatedPower};
+use hp_api::{Command, ConvId, Delivery, DeviceId, Event, MessageId, MessageItem, NodeOptions, PowerSnapshot, Quote, RequestId, Secret, Setting, SimulatedPower};
 use serde_json::{json, Value};
 
 #[derive(Parser)]
@@ -100,7 +100,7 @@ fn item(i: &MessageItem) -> Value {
         "from_me": i.from_me,
         "sent_ms": i.sent_ms,
         "text": i.text,
-        "reply_to": i.reply_to.as_ref().map(|(id, ex)| json!({"id": id.to_string(), "excerpt": ex})),
+        "reply_to": i.reply_to.as_ref().map(|r| json!({"id": r.id.to_string(), "quote": quote(&r.quote)})),
         "preview": i.preview.as_ref().map(|p| json!({"url": p.url, "title": p.title, "description": p.description})),
         "edited": i.edited,
         "deleted": i.deleted,
@@ -108,6 +108,15 @@ fn item(i: &MessageItem) -> Value {
         "reactions": i.reactions.iter().map(|(e, n, m)| json!({"emoji": e, "count": n, "mine": m})).collect::<Vec<_>>(),
         "expires_ms": i.expires_ms,
     })
+}
+
+/// What this device has of the message a reply answers: its text, or why there is none.
+fn quote(q: &Quote) -> Value {
+    match q {
+        Quote::Text { from_me, text, edited } => json!({"state": "here", "from_me": from_me, "text": text, "edited": edited}),
+        Quote::Deleted => json!({"state": "deleted"}),
+        Quote::Unavailable => json!({"state": "unavailable"}),
+    }
 }
 
 fn state(d: Delivery) -> &'static str {
@@ -124,7 +133,9 @@ fn event(e: &Event) -> Value {
         Event::Started { api_version, node_version, has_account } => json!({"ev": "Started", "api_version": api_version, "node_version": node_version, "has_account": has_account}),
         Event::AccountReady { display_name } => json!({"ev": "AccountReady", "display_name": display_name}),
         Event::InviteCreated { id, link } => json!({"ev": "InviteCreated", "id": id, "link": link}),
-        Event::ContactRequest { id, display_name } => json!({"ev": "ContactRequest", "id": id.to_string(), "display_name": display_name}),
+        Event::ContactRequest { id, display_name, claim } => json!({"ev": "ContactRequest", "id": id.to_string(), "display_name": display_name, "claim": format!("{claim:?}")}),
+        Event::UnprovenContact { conv, claim } => json!({"ev": "UnprovenContact", "conv": conv.to_string(), "claim": format!("{claim:?}")}),
+        Event::ClaimSettled { conv, proven } => json!({"ev": "ClaimSettled", "conv": conv.to_string(), "proven": proven}),
         Event::ContactAdded { conv, display_name } => json!({"ev": "ContactAdded", "conv": conv.to_string(), "display_name": display_name}),
         Event::Conversations(v) => json!({"ev": "Conversations", "list": v.iter().map(|c| json!({"conv": c.conv.to_string(), "display_name": c.display_name, "disappear_s": c.disappear_s, "last_ms": c.last_ms})).collect::<Vec<_>>()}),
         Event::Messages { conv, items } => json!({"ev": "Messages", "conv": conv.to_string(), "items": items.iter().map(item).collect::<Vec<_>>()}),

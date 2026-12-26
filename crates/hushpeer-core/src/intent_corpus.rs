@@ -335,10 +335,18 @@ fn quoted_messages() -> Vec<(String, bool, f32)> {
 /// Where [`Features::prior`] and [`Features::quiet_prior`] are in [`Features::as_array`].
 const PRIORS: [usize; 2] = [9, 21];
 
+/// Where [`Features::reader`] is.
+const READER: usize = 23;
+/// Its weight: half its score. Chosen on messages neither the reader nor the evidence had learnt
+/// from (`docs/ui/bidi-intent.md`, section 1, round 18).
+const READER_WEIGHT: f32 = 0.5 * crate::bidi_intent::READER_SURE;
+
 /// A training message: its evidence, its direction (1 for right to left) and its weight.
 type Sample = ([f32; FEATURES], f32, f64);
 
 fn sample(features: Features, rtl: bool, weight: f64) -> Sample {
+    // The reader has learnt from these messages already; what it says of them proves nothing.
+    let features = Features { reader: 0.0, ..features };
     (features.as_array(), f32::from(u8::from(rtl)), weight)
 }
 
@@ -419,22 +427,17 @@ fn begun(text: &str, rtl: bool, _prior: f32, weight: f64) -> Vec<Sample> {
 #[ignore]
 fn train_intent_model() {
     use crate::bidi_intent::{message_prior, paragraph_intent_by, settled_direction, strong_direction};
-    use crate::intent_blind::{DEVELOPMENT, DEVELOPMENT_14, ROUND_13};
     const HAND_WEIGHT: f64 = 40.0;
     const OTHERS: f64 = 14000.0;
     // The finished reading is made this much less sure of itself, which changes none of its
     // decisions, so that a person's corrections (`bidi_learn.rs`) still reach it.
-    const SURE: f32 = 0.8;
+    const SURE: f32 = 0.38;
     // Penalties on large weights. With a weaker one the finished reading is so sure of itself that
     // a person's corrections no longer reach it; with a stronger one they carry it too far.
-    const FINISHED_L2: f64 = 0.005;
-    const WRITING_L2: f64 = 0.003;
-    let generated: Vec<(String, bool, f32)> = training_set()
-        .into_iter()
-        .chain(crate::intent_training::messages(6000, 0x5EED_2026))
-        .chain(quoted_messages())
-        .collect();
-    let sets = [("labelled", LABELLED), ("development", DEVELOPMENT), ("round 13", ROUND_13), ("round 14", DEVELOPMENT_14)];
+    const FINISHED_L2: f64 = 0.0005;
+    const WRITING_L2: f64 = 0.0003;
+    let generated = generated_messages();
+    let sets = studied_sets();
     let hand: Vec<(&str, &str, bool)> = sets
         .iter()
         .flat_map(|(name, set)| set.iter().map(move |(t, rtl)| (*name, *t, *rtl)))
@@ -495,10 +498,12 @@ fn train_intent_model() {
     let both = |tenth: Option<usize>| {
         let mut m = without(&finished, tenth, FINISHED_L2);
         m.bias *= SURE;
+        m.weights[READER] = READER_WEIGHT;
         m.weights.iter_mut().for_each(|w| *w *= SURE);
         let mut w = without(&writing, tenth, WRITING_L2);
         // The conversation counts for as much as in a finished message.
         PRIORS.iter().for_each(|&i| w.weights[i] = m.weights[i]);
+        w.weights[READER] = READER_WEIGHT;
         (m, w)
     };
 
@@ -555,6 +560,41 @@ fn train_intent_model() {
             m.weights.iter().map(|w| format!("{w:.3}")).collect::<Vec<_>>().join(", ")
         );
     }
+}
+
+/// The generated messages both trainers learn from.
+fn generated_messages() -> Vec<(String, bool, f32)> {
+    training_set()
+        .into_iter()
+        .chain(crate::intent_training::messages(6000, 0x5EED_2026))
+        .chain(quoted_messages())
+        .collect()
+}
+
+/// The hand-written messages that may be learnt from.
+fn studied_sets() -> [(&'static str, &'static [(&'static str, bool)]); 7] {
+    use crate::intent_blind::{DEVELOPMENT, DEVELOPMENT_14, ROUND_13, ROUND_17, ROUND_18, ROUND_18_CHOICE};
+    [
+        ("labelled", LABELLED),
+        ("development", DEVELOPMENT),
+        ("round 13", ROUND_13),
+        ("round 14", DEVELOPMENT_14),
+        ("round 17", ROUND_17),
+        ("round 18", ROUND_18),
+        ("round 18, choice", ROUND_18_CHOICE),
+    ]
+}
+
+/// Writes the messages of this crate that the word reader learns from (`tools/bidi-reader`) to
+/// the file named by `HUSHPEER_OWN`, in the form of [`score_texts_of_others`].
+#[test]
+#[ignore]
+fn write_reader_texts() {
+    let hand = studied_sets().into_iter().flat_map(|(_, set)| set).map(|(t, rtl)| ("hand", (*t).to_string(), *rtl));
+    let generated = generated_messages().into_iter().map(|(t, rtl, _)| ("gen", t, rtl));
+    let lines = hand.chain(generated).filter(|(_, t, _)| mixed_features(t, 0.0).is_some());
+    let text: String = lines.map(|(set, t, rtl)| format!("{set}\t{}\t{t}\n", u8::from(rtl))).collect();
+    std::fs::write(std::env::var("HUSHPEER_OWN").expect("HUSHPEER_OWN"), text).unwrap();
 }
 
 /// Scores the shared model on text that other people wrote, which is not kept here: a file named

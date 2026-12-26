@@ -309,9 +309,34 @@ mod tests {
         assert!(ok("INSERT INTO prekey_waiting (account_id, device_id, created_s, record_sealed, received_ms) VALUES (zeroblob(32), zeroblob(16), 2, x'02', 6)").is_err());
         assert!(ok("INSERT INTO prekey_waiting (account_id, device_id, created_s, record_sealed, received_ms) VALUES (zeroblob(32), zeroblob(15), 1, x'01', 5)").is_err());
         assert!(ok("INSERT INTO prekey_waiting (account_id, device_id, created_s, received_ms) VALUES (zeroblob(32), x'01010101010101010101010101010101', 1, 5)").is_err());
-        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "backup_state", "rotation_unsent", "held_setup", "prekey_waiting"] {
+        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "link_setup_pending", "backup_state", "rotation_unsent", "held_setup", "prekey_waiting"] {
             let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
+        }
+        // §4.6: a pair key with an own other device, sealed, one per (device, made_ms)
+        ok("INSERT INTO own_pair_key (device_id, made_ms, key_sealed, confirmed) VALUES (zeroblob(16), 5, x'01', 0)").unwrap();
+        ok("INSERT INTO own_pair_key (device_id, made_ms, key_sealed, confirmed) VALUES (zeroblob(16), 6, x'01', 1)").unwrap();
+        for bad in [
+            "INSERT INTO own_pair_key (device_id, made_ms, key_sealed, confirmed) VALUES (zeroblob(16), 5, x'02', 0)",
+            "INSERT INTO own_pair_key (device_id, made_ms, key_sealed, confirmed) VALUES (zeroblob(15), 7, x'01', 0)",
+            "INSERT INTO own_pair_key (device_id, made_ms, key_sealed, confirmed) VALUES (zeroblob(16), 7, x'01', 2)",
+            "INSERT INTO own_pair_key (device_id, made_ms, confirmed) VALUES (zeroblob(16), 7, 0)",
+            "INSERT INTO own_pair_key (device_id, made_ms, key_sealed) VALUES (zeroblob(16), 7, x'01')",
+            "INSERT INTO own_pair_key (made_ms, key_sealed, confirmed) VALUES (7, x'01', 0)",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
+        // §2.7: one copy per device at E, one in all at N
+        ok("INSERT INTO history_out (device_id, th_hs, port, what, last_ms) VALUES (zeroblob(16), zeroblob(32), 1, 2, 1)").unwrap();
+        ok("INSERT INTO history_out_conv (device_id, rank, conv_id) VALUES (zeroblob(16), 0, zeroblob(16))").unwrap();
+        ok("INSERT INTO history_in (id, th_hs, from_device, e_node, e_node_again, hints, last_ms) VALUES (1, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(32), x'', 1)").unwrap();
+        for bad in [
+            "INSERT INTO history_out (device_id, th_hs, port, what, last_ms) VALUES (zeroblob(16), zeroblob(32), 1, 2, 1)",
+            "UPDATE history_out SET what = 4",
+            "UPDATE history_out SET seen = zeroblob(15)",
+            "INSERT INTO history_in (id, th_hs, from_device, e_node, e_node_again, hints, last_ms) VALUES (2, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(32), x'', 1)",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
         }
         // §4.5 (step 6b): the forwarding tables' keys and checks, and a message's ack mark
         ok("INSERT INTO forward_watch (new_device, account_id, device_id, since_ms) VALUES (zeroblob(16), zeroblob(32), zeroblob(16), 1)").unwrap();
@@ -320,7 +345,11 @@ mod tests {
         assert!(ok("UPDATE forward_watch SET manifest_msg = zeroblob(7)").is_err());
         ok("INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (1, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(8), 9)").unwrap();
         for bad in [
-            "INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (3, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(8), 9)",
+            "INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (4, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(8), 9)",
+            "INSERT INTO identity_due (to_account, to_device, what) VALUES (zeroblob(32), zeroblob(16), 19)",
+            "INSERT INTO identity_due (to_account, to_device, what) VALUES (zeroblob(32), zeroblob(15), 16)",
+            "INSERT INTO pending_receipt (conv_id, target, kind, at_ms) VALUES (zeroblob(16), zeroblob(8), 1, 5)",
+            "INSERT INTO pending_receipt (conv_id, target, kind, at_ms) VALUES (zeroblob(16), zeroblob(7), 2, 5)",
             "INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (1, zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(8), 10)",
             "INSERT INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) VALUES (2, zeroblob(32), zeroblob(15), zeroblob(32), zeroblob(8), 9)",
             "INSERT INTO forward_offer (new_device, account_id, message_id, received_ms) VALUES (zeroblob(16), zeroblob(32), zeroblob(9), 1)",
@@ -334,10 +363,184 @@ mod tests {
         assert_eq!(acked, 1, "a message starts as not acked");
         let si: i64 = c.query_row("SELECT count(*) FROM pragma_table_info('message') WHERE name = 'stand_in_for' AND dflt_value IS NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(si, 1, "a message stands in for none");
+        // §4.3 (step 8): an own device behind the own address key set, one row each, with a key
+        ok("INSERT INTO own_aks_lag (device_id, tag_key_sealed, manifest_version) VALUES (zeroblob(16), x'01', 1)").unwrap();
+        assert!(ok("INSERT INTO own_aks_lag (device_id, tag_key_sealed, manifest_version) VALUES (zeroblob(16), x'02', 1)").is_err());
+        assert!(ok("INSERT INTO own_aks_lag (device_id, tag_key_sealed, manifest_version) VALUES (zeroblob(15), x'01', 1)").is_err());
+        assert!(ok("INSERT INTO own_aks_lag (device_id, manifest_version) VALUES (x'01010101010101010101010101010101', 1)").is_err());
+        // and one with rows to build again, one mark each
+        ok("INSERT INTO own_rebuild (device_id) VALUES (zeroblob(16))").unwrap();
+        assert!(ok("INSERT INTO own_rebuild (device_id) VALUES (zeroblob(16))").is_err());
+        assert!(ok("INSERT INTO own_rebuild (device_id) VALUES (zeroblob(15))").is_err());
+        // and what goes to it again, each thing once
+        ok("INSERT INTO own_again (to_device, own_ref, until_ms) VALUES (zeroblob(16), x'01', 9)").unwrap();
+        assert!(ok("INSERT INTO own_again (to_device, own_ref, until_ms) VALUES (zeroblob(16), x'01', 9)").is_err());
+        assert!(ok("INSERT INTO own_again (to_device, own_ref, until_ms) VALUES (zeroblob(15), x'01', 9)").is_err());
+        // M1b §3.7 rule 2: the days counted on a session, none at first, and the tick that counted
+        ok("INSERT INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, updated_ms) VALUES (zeroblob(16), zeroblob(16), zeroblob(32), zeroblob(16), 2, 2, x'01', 1)").unwrap();
+        let q: Option<i64> = c.query_row("SELECT quiet_days FROM session", [], |r| r.get(0)).unwrap();
+        assert_eq!(q, None);
+        ok("UPDATE session SET quiet_days = 0").unwrap();
+        assert!(ok("UPDATE session SET quiet_days = -1").is_err());
+        // rules 1 and 7: the highest number with a peer device, and no new session owed at first
+        ok("INSERT INTO session_number (account_id, device_id, highest) VALUES (zeroblob(32), zeroblob(16), 7)").unwrap();
+        assert_eq!(c.query_row("SELECT renew FROM session_number", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        for bad in ["UPDATE session_number SET renew = 2", "UPDATE session_number SET highest = -1", "UPDATE session_number SET device_id = zeroblob(15)", "UPDATE session_number SET account_id = zeroblob(31)"] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
+        // M1a §5.4: an identity object that no receipt came for, one per contact device and type
+        ok("INSERT INTO identity_sent (account_id, device_id, ctype, message_id) VALUES (zeroblob(32), zeroblob(16), 17, zeroblob(8))").unwrap();
+        assert_eq!(c.query_row("SELECT sends, shown FROM identity_sent", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap(), (1, 0));
+        for bad in [
+            "INSERT INTO identity_sent (account_id, device_id, ctype, message_id) VALUES (zeroblob(32), zeroblob(16), 17, x'0101010101010101')",
+            "INSERT INTO identity_sent (account_id, device_id, ctype, message_id) VALUES (zeroblob(32), zeroblob(16), 1, zeroblob(8))",
+            "UPDATE identity_sent SET sends = 3",
+            "UPDATE identity_sent SET shown = 2",
+            "UPDATE identity_sent SET message_id = zeroblob(7)",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
+        ok("INSERT INTO session_day (id, last_ms) VALUES (1, 1)").unwrap();
+        assert!(ok("INSERT INTO session_day (id, last_ms) VALUES (2, 1)").is_err());
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "mailbox_own", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "link_contact_device", "held_setup", "prekey_waiting"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "own_aks_lag", "own_rebuild", "own_again", "own_pair_key", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "identity_due", "pending_receipt", "link_contact_device", "held_setup", "prekey_waiting", "session_day", "session_number", "identity_sent", "history_out", "history_out_conv", "history_in"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
+        }
+    }
+
+    /// Migration 8 fills `edit_of` for the edits already stored, and only for them.
+    #[test]
+    fn migration_8_finds_what_stored_edits_edit() {
+        let mut c = Connection::open_in_memory().unwrap();
+        run(&mut c, &MAIN[..7]).unwrap();
+        c.execute("INSERT INTO conversation (conv_id, kind, peer_account_id) VALUES (zeroblob(16), 1, zeroblob(32))", []).unwrap();
+        // ver, ctype, sent_ms, the parents, the payload's length, the payload
+        let body = |ctype: u8, parents: usize, payload: &[u8]| -> Vec<u8> {
+            let mut v = vec![1, ctype, 0, 0, 0, 0, 0, 0, 0, 9, parents as u8];
+            v.extend((0..parents).flat_map(|p| [0xF0 + p as u8; 8]));
+            v.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            v.extend_from_slice(payload);
+            v
+        };
+        let mut rows: Vec<(u8, Vec<u8>, Option<Vec<u8>>)> = (0..5u8).map(|n| (n, body(4, usize::from(n), &[&[0xA0 + n; 8][..], b"new text"].concat()), Some(vec![0xA0 + n; 8]))).collect();
+        rows.push((5, body(1, 1, b"a plain message, long enough"), None));
+        rows.push((6, body(5, 1, &[6; 8]), None));
+        rows.push((7, vec![1, 4], None));
+        for (id, b, _) in &rows {
+            c.execute(
+                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (zeroblob(16), ?1, zeroblob(32), zeroblob(16), 9, 9, ?2, ?3, 1)",
+                rusqlite::params![&[*id; 8][..], i64::from(b[1]), b],
+            )
+            .unwrap();
+        }
+        migrate(&mut c, Db::Main).unwrap();
+        for (id, _, want) in &rows {
+            let got: Option<Vec<u8>> = c.query_row("SELECT edit_of FROM message WHERE message_id = ?1", [&[*id; 8][..]], |r| r.get(0)).unwrap();
+            assert_eq!(&got, want, "message {id}");
+        }
+    }
+
+    /// Migration 8 rebuilds the outbox for envelopes of 400 B and so that no row number is given twice:
+    /// every column, check and index of the table that migrations 1 to 7 made is still there, its rows
+    /// are gone (nobody reads their layout any more, M1b §6), and a deleted highest row's number
+    /// doesn't come back.
+    #[test]
+    fn migration_8_rebuilds_the_outbox_and_gives_no_row_number_twice() {
+        type Col = (String, String, bool, Option<String>, i64);
+        let cols = |c: &Connection| -> Vec<Col> {
+            let mut st = c.prepare("SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info('outbox') ORDER BY cid").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().map(|r| r.unwrap()).collect()
+        };
+        // name and columns of each index
+        let indexes = |c: &Connection| -> Vec<(String, bool, String)> {
+            let mut st = c.prepare("SELECT l.name, l.\"unique\", (SELECT group_concat(name) FROM pragma_index_info(l.name)) FROM pragma_index_list('outbox') l ORDER BY l.name").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect()
+        };
+        let checks = |c: &Connection| -> usize {
+            let sql: String = c.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'outbox'", [], |r| r.get(0)).unwrap();
+            sql.matches("CHECK").count()
+        };
+        let rows = |c: &Connection, names: &[String]| -> Vec<Vec<rusqlite::types::Value>> {
+            let mut st = c.prepare(&format!("SELECT {} FROM outbox ORDER BY out_id", names.join(", "))).unwrap();
+            let n = names.len();
+            st.query_map([], |r| (0..n).map(|i| r.get(i)).collect()).unwrap().map(|r| r.unwrap()).collect()
+        };
+        let insert = |c: &Connection, len: i64| c.execute("INSERT INTO outbox (envelope, created_ms) VALUES (zeroblob(?1), 5)", [len]).map(|_| c.last_insert_rowid());
+
+        let mut c = Connection::open_in_memory().unwrap();
+        run(&mut c, &MAIN[..7]).unwrap();
+        let (old_cols, old_indexes, old_checks) = (cols(&c), indexes(&c), checks(&c));
+        assert_eq!((old_cols.len(), old_indexes.len()), (13, 1));
+        // a row with every column set, one with only what must be set, and a gap before the last
+        c.execute(
+            "INSERT INTO outbox (out_id, envelope, to_account, to_device, created_ms, bundle, bundle_id, ack_secret_sealed, expiry_ms, conv_id, message_id, kind, tag0) \
+             VALUES (3, randomblob(408), randomblob(32), randomblob(16), 7, randomblob(480), randomblob(16), randomblob(60), 8, randomblob(16), randomblob(8), 2, randomblob(8))",
+            [],
+        )
+        .unwrap();
+        assert_eq!(insert(&c, 408).unwrap(), 4);
+        c.execute("INSERT INTO outbox (out_id, envelope, created_ms) VALUES (9, zeroblob(408), 5)", []).unwrap();
+        // the old table gives a deleted highest row's number again
+        assert_eq!(insert(&c, 408).unwrap(), 10);
+        c.execute("DELETE FROM outbox WHERE out_id = 10", []).unwrap();
+        assert_eq!(insert(&c, 408).unwrap(), 10);
+        let names: Vec<String> = old_cols.iter().map(|x| x.0.clone()).collect();
+        assert_eq!(rows(&c, &names).len(), 4, "control");
+
+        assert_eq!(migrate(&mut c, Db::Main).unwrap(), MAIN_SCHEMA_VERSION);
+        let new_cols = cols(&c);
+        assert!(old_cols.iter().all(|x| new_cols.contains(x)), "{old_cols:?} {new_cols:?}");
+        assert!(indexes(&c).iter().filter(|x| old_indexes.contains(x)).count() == old_indexes.len());
+        assert!(checks(&c) >= old_checks);
+        assert!(rows(&c, &names).is_empty());
+        assert!(c.execute("INSERT INTO outbox (envelope, created_ms) VALUES (zeroblob(408), 5)", []).is_err());
+        assert!(c.execute("INSERT INTO outbox (envelope, created_ms, bundle) VALUES (zeroblob(400), 5, zeroblob(479))", []).is_err());
+
+        assert_eq!((insert(&c, 400).unwrap(), insert(&c, 400).unwrap()), (1, 2));
+        c.execute("DELETE FROM outbox WHERE out_id = 2", []).unwrap();
+        assert_eq!(insert(&c, 400).unwrap(), 3);
+    }
+
+    /// Migration 8 takes the copied text out of the replies already stored (up to 64 B of the message
+    /// they answer, which may be deleted), and notes what they answer. Every length of the copy, 0 to
+    /// 4 parents, and a text long enough to need both bytes of the length.
+    #[test]
+    fn migration_8_takes_the_copied_text_out_of_stored_replies() {
+        let mut c = Connection::open_in_memory().unwrap();
+        run(&mut c, &MAIN[..7]).unwrap();
+        c.execute("INSERT INTO conversation (conv_id, kind, peer_account_id) VALUES (zeroblob(16), 1, zeroblob(32))", []).unwrap();
+        let body = |ctype: u8, parents: usize, payload: &[u8]| -> Vec<u8> {
+            let mut v = vec![1, ctype, 0, 0, 0, 0, 0, 0, 0, 9, parents as u8];
+            v.extend((0..parents).flat_map(|p| [0xF0 + p as u8; 8]));
+            v.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            v.extend_from_slice(payload);
+            v
+        };
+        // the body before, the body after, what it answers
+        type Row = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+        let mut rows: Vec<Row> = Vec::new();
+        for k in 0..=64usize {
+            let (target, parents) = ([k as u8; 8], k % 5);
+            let text = "é\0\u{1}".repeat(1 + k * 5).into_bytes();
+            let old = [&target[..], &[k as u8], &vec![b'S'; k], &text].concat();
+            rows.push((body(2, parents, &old), body(2, parents, &[&target[..], &text].concat()), Some(target.to_vec())));
+        }
+        // no reply, a marker of a deleted one, and bodies that are not a whole reply: left as they are
+        for b in [body(1, 1, b"plain, and long enough to be read"), body(5, 1, &[6; 8]), vec![1, 2], body(2, 1, &[7; 8]), body(2, 0, &[&[7u8; 8][..], &[60], b"cut"].concat())] {
+            rows.push((b.clone(), b, None));
+        }
+        for (k, (old, ..)) in rows.iter().enumerate() {
+            c.execute(
+                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (zeroblob(16), ?1, zeroblob(32), zeroblob(16), 9, 9, ?2, ?3, 1)",
+                rusqlite::params![&(k as u64).to_be_bytes()[..], i64::from(old[1]), old],
+            )
+            .unwrap();
+        }
+        migrate(&mut c, Db::Main).unwrap();
+        for (k, (_, want, target)) in rows.iter().enumerate() {
+            let got: (Vec<u8>, Option<Vec<u8>>) = c.query_row("SELECT body, reply_to FROM message WHERE message_id = ?1", [&(k as u64).to_be_bytes()[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!((&got.0, &got.1), (want, target), "row {k}");
         }
     }
 

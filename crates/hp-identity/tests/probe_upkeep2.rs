@@ -118,7 +118,7 @@ fn the_drain_ends_when_nothing_from_the_link_is_left() {
     let (mut inv, id, rid) = joiner_on_an_expiring_link("v2-decl", 561);
     account::invite_tick(&mut inv.store, &inv.account, T0 + DAY + MIN, &mut inv.rng).unwrap();
     assert!(listens(&inv, id));
-    account::decline_request(&mut inv.store, &rid).unwrap();
+    account::decline_request(&mut inv.store, &rid, T0 + DAY + MIN).unwrap();
     assert!(!listens(&inv, id));
     assert!(account::invite_tick(&mut inv.store, &inv.account, T0 + DAY + 2 * MIN, &mut inv.rng).unwrap(), "reported, so the driver drops the tag");
     assert_eq!(state(&inv, id), 4);

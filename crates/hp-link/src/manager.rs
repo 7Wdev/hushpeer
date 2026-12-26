@@ -32,13 +32,21 @@ pub type LinkId = u64;
 /// What the node receives.
 #[derive(Debug)]
 pub enum LinkEvent {
-    Up { id: LinkId, peer: NodeId, link_secret: [u8; 32], rtt_ms: u32, metered: bool, kind: LinkKind },
+    /// `dialed`: this end opened the link (its other end accepted it). Both ends agree on which of
+    /// them did, so it names their two roles on the link. (M5a: a new
+    /// device shows its proof only on a link it dialed.)
+    Up { id: LinkId, peer: NodeId, link_secret: [u8; 32], rtt_ms: u32, metered: bool, kind: LinkKind, dialed: bool },
     Frame { id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]> },
     Down { id: LinkId, reason: Option<CloseReason> },
     /// The LAN interfaces chosen at start (K2); names and families only are logged by callers.
     Interfaces(Vec<LanIf>),
     /// A new identity took over (generation).
     Rotated { generation: u32 },
+    /// The last frame queued on link `id` with `ManagerHandle::send_low` has gone to QUIC: the
+    /// next ones can be made (M5a §6.1).
+    LowSent { id: LinkId },
+    /// `ManagerHandle::start_discovery` could not start mDNS.
+    DiscoveryFailed(String),
     /// M4 tier 5: the peer opened an extra stream on link `id` (a relayed circuit).
     Stream { id: LinkId, send: quinn::SendStream, recv: quinn::RecvStream },
 }
@@ -55,22 +63,37 @@ pub struct ManagerConfig {
     /// Port of the first identity's endpoint (0: random). Tests only; rotated identities always
     /// take a random port.
     pub port: u16,
+    /// M5a §2.7: the first identity is this seed's ([`NodeIdentity::from_seed`]), at this port if
+    /// it is free: the one the device had before it restarted during a history copy.
+    pub again: Option<(hp_crypto::SecretBytes<32>, u16)>,
 }
 
 impl ManagerConfig {
     pub fn lan(lan: Vec<LanIf>) -> Self {
-        Self { bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED), lan, discovery: true, rotation: NODE_KEY_ROTATION_LAN, metered: false, port: 0 }
+        Self { bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED), lan, discovery: true, rotation: NODE_KEY_ROTATION_LAN, metered: false, port: 0, again: None }
     }
 }
 
+/// Frames for a link's writer, by which go first.
+enum ToWriter {
+    /// `ManagerHandle::send_urgent`.
+    Urgent(Box<[u8; FRAME_M_PLAIN]>),
+    Normal(Box<[u8; FRAME_M_PLAIN]>),
+    /// `ManagerHandle::send_low`.
+    Low(Vec<[u8; FRAME_M_PLAIN]>),
+}
+
 enum Cmd {
-    /// A frame for a link; `true` = urgent (see `ManagerHandle::send_urgent`).
-    Send(LinkId, Box<[u8; FRAME_M_PLAIN]>, bool),
+    Send(LinkId, ToWriter),
     Close(LinkId),
     AddPeer(SocketAddr),
     Attach(Box<QuicLink>, LinkKind, NodeId),
     OpenStream(LinkId, tokio::sync::oneshot::Sender<Option<(quinn::SendStream, quinn::RecvStream)>>),
     RotateNow,
+    /// `true`: hold the LAN identity; `false`: release it (see `ManagerHandle::hold_rotation`).
+    Hold(bool),
+    Addrs(std::sync::mpsc::Sender<Vec<SocketAddr>>),
+    Discover,
     Shutdown,
 }
 
@@ -83,13 +106,20 @@ pub struct ManagerHandle {
 
 impl ManagerHandle {
     pub fn send(&self, id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]>) {
-        let _ = self.cmd.send(Cmd::Send(id, plain, false));
+        let _ = self.cmd.send(Cmd::Send(id, ToWriter::Normal(plain)));
     }
     /// As `send`, ahead of the link's queued non-urgent frames (M4 latency pass, stand-in
     /// 2026-12-03; provisional for orch): for small control messages whose delay costs latency,
     /// such as a relayed circuit's set-up. Frames of one kind keep their order.
     pub fn send_urgent(&self, id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]>) {
-        let _ = self.cmd.send(Cmd::Send(id, plain, true));
+        let _ = self.cmd.send(Cmd::Send(id, ToWriter::Urgent(plain)));
+    }
+    /// Sends `plains` in order, behind every other frame queued on the link, also those queued
+    /// later (M5a §6.1: backup pieces never hold up a message). When the last one has gone,
+    /// `LinkEvent::LowSent` says so, once: the sender keeps the bulk to itself and queues a little
+    /// at a time.
+    pub fn send_low(&self, id: LinkId, plains: Vec<[u8; FRAME_M_PLAIN]>) {
+        let _ = self.cmd.send(Cmd::Send(id, ToWriter::Low(plains)));
     }
     pub fn close(&self, id: LinkId) {
         let _ = self.cmd.send(Cmd::Close(id));
@@ -116,10 +146,36 @@ impl ManagerHandle {
     pub fn rotate_now(&self) {
         let _ = self.cmd.send(Cmd::RotateNow);
     }
+    /// M5a §2.2: the LAN identity is not changed until `release_rotation`, whatever its age. A
+    /// device link names this endpoint in its code, and its session runs on a link that a
+    /// rotation would close after `ROTATE_OVERLAP`.
+    pub fn hold_rotation(&self) {
+        let _ = self.cmd.send(Cmd::Hold(true));
+    }
+    /// Ends `hold_rotation`: the LAN identity changes at once. Nothing happens without a hold.
+    pub fn release_rotation(&self) {
+        let _ = self.cmd.send(Cmd::Hold(false));
+    }
+    /// The current endpoint's local address(es) once every command sent before this one is done
+    /// (`local_addrs` may still give the endpoint from before a release). It blocks the calling
+    /// thread, so never call it on a runtime worker. `None`: the manager stopped, or did not
+    /// answer within `ADDRS_WAIT`.
+    pub fn current_addrs(&self) -> Option<Vec<SocketAddr>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.cmd.send(Cmd::Addrs(tx)).ok()?;
+        rx.recv_timeout(ADDRS_WAIT).ok()
+    }
+    /// Starts mDNS on a manager that was started without it (`ManagerConfig::discovery`): the
+    /// current identity is announced and others are looked for, as from the start. Nothing
+    /// happens when it runs already. A device being linked has no account and announces
+    /// nothing until its account is open (M5a §2.2).
+    pub fn start_discovery(&self) {
+        let _ = self.cmd.send(Cmd::Discover);
+    }
     pub fn shutdown(&self) {
         let _ = self.cmd.send(Cmd::Shutdown);
     }
-    /// The current endpoint's local address(es) (tests).
+    /// The current endpoint's local address(es).
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         self.local.lock().map(|v| v.clone()).unwrap_or_default()
     }
@@ -135,7 +191,7 @@ struct Entry {
     link: Arc<QuicLink>,
     generation: u32,
     peer_instance: String,
-    tx: Option<mpsc::UnboundedSender<(bool, Box<[u8; FRAME_M_PLAIN]>)>>,
+    tx: Option<mpsc::UnboundedSender<ToWriter>>,
     /// A replacement is up: close gracefully at this time (rotation overlap).
     retire_at: Option<Instant>,
     /// A re-homing dial from the current identity is under way.
@@ -168,30 +224,40 @@ struct DupHeld {
     until: RtInstant,
 }
 
-/// A link writer's queue: urgent frames before the others, each kind in order.
+/// A link writer's queue: urgent frames before the others, low ones after them, each kind in
+/// order.
 #[derive(Default)]
 struct WriteQueue {
     urgent: std::collections::VecDeque<Box<[u8; FRAME_M_PLAIN]>>,
-    other: std::collections::VecDeque<Box<[u8; FRAME_M_PLAIN]>>,
+    normal: std::collections::VecDeque<Box<[u8; FRAME_M_PLAIN]>>,
+    low: std::collections::VecDeque<Box<[u8; FRAME_M_PLAIN]>>,
 }
 
 impl WriteQueue {
-    fn push(&mut self, urgent: bool, p: Box<[u8; FRAME_M_PLAIN]>) {
-        if urgent {
-            self.urgent.push_back(p);
-        } else {
-            self.other.push_back(p);
+    fn push(&mut self, f: ToWriter) {
+        match f {
+            ToWriter::Urgent(p) => self.urgent.push_back(p),
+            ToWriter::Normal(p) => self.normal.push_back(p),
+            ToWriter::Low(ps) => self.low.extend(ps.into_iter().map(Box::new)),
         }
     }
 
-    fn pop(&mut self) -> Option<Box<[u8; FRAME_M_PLAIN]>> {
-        self.urgent.pop_front().or_else(|| self.other.pop_front())
+    /// The next frame, and whether it is the last low one.
+    fn pop(&mut self) -> Option<(Box<[u8; FRAME_M_PLAIN]>, bool)> {
+        if let Some(p) = self.urgent.pop_front().or_else(|| self.normal.pop_front()) {
+            return Some((p, false));
+        }
+        self.low.pop_front().map(|p| (p, self.low.is_empty()))
     }
 }
 
 /// Old and new links both carry frames this long after a rotation, then the old one is flushed and
 /// closed (no frame queued on it is lost).
 const ROTATE_OVERLAP: Duration = Duration::from_secs(5);
+
+/// How long `ManagerHandle::current_addrs` waits for the manager's answer (it normally takes well
+/// under a millisecond).
+const ADDRS_WAIT: Duration = Duration::from_secs(2);
 
 /// Two links of one identity pair that both came up within this time are simultaneous dials,
 /// resolved by the instance tie-break. A new link to a peer whose existing link is older than this
@@ -231,18 +297,24 @@ pub struct LinkManager;
 
 impl LinkManager {
     /// Starts the manager on the current tokio runtime.
-    pub fn start(cfg: ManagerConfig, mut rng: Box<dyn CryptoRng + Send>, now_ms: u64) -> Result<(ManagerHandle, mpsc::UnboundedReceiver<LinkEvent>), LinkError> {
+    pub fn start(mut cfg: ManagerConfig, mut rng: Box<dyn CryptoRng + Send>, now_ms: u64) -> Result<(ManagerHandle, mpsc::UnboundedReceiver<LinkEvent>), LinkError> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let local = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let first = new_gen(0, now_ms, SocketAddr::new(cfg.bind, cfg.port), &mut *rng)?;
+        let first = match cfg.again.take() {
+            Some((seed, port)) => {
+                let mut id = || NodeIdentity::from_seed(0, now_ms, &crate::tls::provider(), &seed, &mut *rng).map_err(|_| LinkError::Tls("identity".into()));
+                let port = if cfg.port == 0 { port } else { cfg.port };
+                // the port of before may be taken by now: the new device then finds this one by mDNS
+                bind_gen(id()?, SocketAddr::new(cfg.bind, port)).or_else(|_| bind_gen(id()?, SocketAddr::new(cfg.bind, 0)))?
+            }
+            None => new_gen(0, now_ms, SocketAddr::new(cfg.bind, cfg.port), &mut *rng)?,
+        };
         if let (Ok(mut l), Ok(a)) = (local.lock(), first.node.local_addr()) {
             *l = vec![a];
         }
         let (mdns, mdns_rx) = if cfg.discovery {
-            let (mut m, rx) = Mdns::start(&cfg.lan).map_err(|e| LinkError::Io(e.0))?;
-            let port = first.node.local_addr()?.port();
-            m.announce(&first.instance, port).map_err(|e| LinkError::Io(e.0))?;
+            let (m, rx) = discover(&cfg.lan, &first)?;
             (Some(m), Some(rx))
         } else {
             (None, None)
@@ -261,6 +333,7 @@ impl LinkManager {
             mdns,
             internal_tx: None,
             rotated_at: Instant::now(),
+            hold: false,
             local: local.clone(),
             created_ms: now_ms,
             started: Instant::now(),
@@ -270,8 +343,20 @@ impl LinkManager {
     }
 }
 
+/// Starts mDNS on `lan` with `cur` announced.
+fn discover(lan: &[LanIf], cur: &Gen) -> Result<(Mdns, mpsc::UnboundedReceiver<MdnsEvent>), LinkError> {
+    let port = cur.node.local_addr()?.port();
+    let (mut m, rx) = Mdns::start(lan).map_err(|e| LinkError::Io(e.0))?;
+    m.announce(&cur.instance, port).map_err(|e| LinkError::Io(e.0))?;
+    Ok((m, rx))
+}
+
 fn new_gen(generation: u32, now_ms: u64, bind: SocketAddr, rng: &mut (dyn CryptoRng + Send)) -> Result<Gen, LinkError> {
     let id = NodeIdentity::generate(generation, now_ms, &crate::tls::provider(), rng).map_err(|_| LinkError::Tls("identity".into()))?;
+    bind_gen(id, bind)
+}
+
+fn bind_gen(id: NodeIdentity, bind: SocketAddr) -> Result<Gen, LinkError> {
     let instance = id.instance();
     let node = Arc::new(QuicNode::bind(id, bind)?);
     Ok(Gen { node, instance, retire_at: None })
@@ -292,6 +377,8 @@ struct State {
     mdns: Option<Mdns>,
     internal_tx: Option<mpsc::UnboundedSender<Internal>>,
     rotated_at: Instant,
+    /// The LAN identity is held (`ManagerHandle::hold_rotation`).
+    hold: bool,
     local: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
     created_ms: u64,
     started: Instant,
@@ -491,12 +578,13 @@ impl State {
         // the next part of the route message for a gap (M2 §6.1) and dropped the link, while the
         // engine kept it: a first contact stalled with its link up and nothing moving on it.
         link.prefer_mask();
-        let _ = self.ev.send(LinkEvent::Up { id, peer, link_secret: link.link_secret(), rtt_ms: link.rtt_ms(), metered: self.cfg.metered, kind });
-        let (tx, mut wrx) = mpsc::unbounded_channel::<(bool, Box<[u8; FRAME_M_PLAIN]>)>();
+        let _ = self.ev.send(LinkEvent::Up { id, peer, link_secret: link.link_secret(), rtt_ms: link.rtt_ms(), metered: self.cfg.metered, kind, dialed: link.is_client });
+        let (tx, mut wrx) = mpsc::unbounded_channel::<ToWriter>();
         // writer: urgent frames first (`WriteQueue`); QUIC buffers about one congestion window,
         // so the rest waits here. When its channel closes (graceful retire), it flushes, finishes
         // the stream and closes the link with ROTATED
         let w = link.clone();
+        let wev = self.ev.clone();
         tokio::spawn(async move {
             let mut ok = true;
             let mut q = WriteQueue::default();
@@ -504,17 +592,17 @@ impl State {
             loop {
                 while open {
                     match wrx.try_recv() {
-                        Ok((u, p)) => q.push(u, p),
+                        Ok(f) => q.push(f),
                         Err(mpsc::error::TryRecvError::Empty) => break,
                         Err(mpsc::error::TryRecvError::Disconnected) => open = false,
                     }
                 }
-                let Some(p) = q.pop() else {
+                let Some((p, last_low)) = q.pop() else {
                     if !open {
                         break;
                     }
                     match wrx.recv().await {
-                        Some((u, p)) => q.push(u, p),
+                        Some(f) => q.push(f),
                         None => open = false,
                     }
                     continue;
@@ -523,6 +611,9 @@ impl State {
                 if w.send_plain(&p[..]).await.is_err() {
                     ok = false;
                     break;
+                }
+                if last_low {
+                    let _ = wev.send(LinkEvent::LowSent { id });
                 }
             }
             if ok {
@@ -678,11 +769,11 @@ impl State {
                 _ = tokio::time::sleep_until(hold_end.unwrap_or_else(RtInstant::now)), if hold_end.is_some() => self.release_held(),
                 c = cmd.recv() => match c {
                     None | Some(Cmd::Shutdown) => break,
-                    Some(Cmd::Send(id, p, urgent)) => {
+                    Some(Cmd::Send(id, f)) => {
                         if let Some(e) = self.links.get(&id)
                             && let Some(tx) = &e.tx
                         {
-                            let _ = tx.send((urgent, p));
+                            let _ = tx.send(f);
                         }
                     }
                     Some(Cmd::Close(id)) => {
@@ -706,6 +797,28 @@ impl State {
                         }
                     }
                     Some(Cmd::RotateNow) => self.rotate(),
+                    Some(Cmd::Hold(true)) => self.hold = true,
+                    Some(Cmd::Hold(false)) => {
+                        if std::mem::take(&mut self.hold) {
+                            self.rotate();
+                        }
+                    }
+                    Some(Cmd::Discover) => {
+                        if self.mdns.is_none() {
+                            match discover(&self.cfg.lan, self.current()) {
+                                Ok((m, rx)) => {
+                                    self.mdns = Some(m);
+                                    mdns_rx = Some(rx);
+                                }
+                                Err(e) => {
+                                    let _ = self.ev.send(LinkEvent::DiscoveryFailed(e.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    Some(Cmd::Addrs(reply)) => {
+                        let _ = reply.send(self.local.lock().map(|v| v.clone()).unwrap_or_default());
+                    }
                 },
                 Some(m) = async { match &mut mdns_rx { Some(r) => r.recv().await, None => std::future::pending().await } } => match m {
                     MdnsEvent::Resolved { instance, addrs } => {
@@ -752,7 +865,7 @@ impl State {
                 },
                 _ = tick.tick() => {
                     self.release_held();
-                    if self.rotated_at.elapsed() >= self.cfg.rotation {
+                    if !self.hold && self.rotated_at.elapsed() >= self.cfg.rotation {
                         self.rotate();
                     }
                     // graceful retire of replaced links: dropping the writer's sender makes it
@@ -792,12 +905,18 @@ mod tests {
     }
 
     #[test]
-    fn urgent_frames_go_first_and_each_kind_keeps_its_order() {
+    fn urgent_frames_go_first_low_ones_last_and_each_kind_keeps_its_order() {
         let mut q = WriteQueue::default();
-        for (u, n) in [(false, 1), (false, 2), (true, 10), (false, 3), (true, 11)] {
-            q.push(u, frame(n));
+        for f in [ToWriter::Low(vec![*frame(20), *frame(21)]), ToWriter::Normal(frame(1)), ToWriter::Normal(frame(2)), ToWriter::Urgent(frame(10)), ToWriter::Normal(frame(3)), ToWriter::Urgent(frame(11))] {
+            q.push(f);
         }
-        let order: Vec<u8> = std::iter::from_fn(|| q.pop()).map(|p| p[0]).collect();
-        assert_eq!(order, vec![10, 11, 1, 2, 3]);
+        let order: Vec<(u8, bool)> = std::iter::from_fn(|| q.pop()).map(|(p, l)| (p[0], l)).collect();
+        assert_eq!(order, vec![(10, false), (11, false), (1, false), (2, false), (3, false), (20, false), (21, true)]);
+        // a frame queued while low ones wait still goes before them
+        q.push(ToWriter::Low(vec![*frame(22), *frame(23)]));
+        assert_eq!(q.pop().map(|(p, l)| (p[0], l)), Some((22, false)));
+        q.push(ToWriter::Normal(frame(4)));
+        assert_eq!(q.pop().map(|(p, l)| (p[0], l)), Some((4, false)));
+        assert_eq!(q.pop().map(|(p, l)| (p[0], l)), Some((23, true)));
     }
 }

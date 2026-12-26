@@ -25,8 +25,9 @@ pub use hushpeer_core::bidi_caret::Line;
 pub use hushpeer_core::bidi_islands::{Island, PhraseMemory};
 use hushpeer_core::bidi_intent::{
     ParagraphIntent, direction_mark, explicit_direction, message_intents, message_prior, paragraph_intent,
-    paragraph_intent_with, settled_directions,
+    paragraph_intent_with, reads_two_ways, settled_directions,
 };
+pub use hushpeer_core::bidi_intent::NextLetter;
 use hushpeer_core::bidi_learn::Personal;
 
 /// Conversation prior in thousandths (-1000 left to right ... +1000 right to left).
@@ -199,17 +200,74 @@ fn save_learning(personal: &Personal) {
 /// The direction to show each paragraph of `text` in while the person writes it: `forced` when
 /// they set one by hand, else their own model's, held steady against the one each paragraph was
 /// shown in before (`shown`; `hushpeer_core::bidi_intent::settled_direction`).
-pub fn composer_directions(text: &str, forced: Option<bool>, shown: &[Option<bool>]) -> Vec<bool> {
+pub fn composer_directions(
+    text: &str,
+    forced: Option<bool>,
+    shown: &[Option<bool>],
+    next: Option<NextLetter>,
+) -> Vec<bool> {
+    // The composer asks several times in every frame, for the same text until the next key.
+    struct Read {
+        text: String,
+        forced: Option<bool>,
+        shown: Vec<Option<bool>>,
+        next: Option<NextLetter>,
+        prior: f32,
+        personal: Personal,
+        directions: Vec<bool>,
+    }
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<Read>> = const { std::cell::RefCell::new(None) };
+    }
     let personal = with_personal(|p| p.clone());
-    directions_with(&personal, text, forced, conversation_prior(), shown)
+    let prior = conversation_prior();
+    LAST.with_borrow_mut(|last| {
+        if let Some(l) = last
+            && l.text == text
+            && l.forced == forced
+            && l.shown == shown
+            && l.next == next
+            && l.prior == prior
+            && l.personal == personal
+        {
+            return l.directions.clone();
+        }
+        let directions = directions_with(&personal, text, forced, prior, shown, next);
+        *last = Some(Read {
+            text: text.to_string(),
+            forced,
+            shown: shown.to_vec(),
+            next,
+            prior,
+            personal,
+            directions: directions.clone(),
+        });
+        directions
+    })
+}
+
+/// True when a paragraph of `text` has letters of both directions, so that the direction it is
+/// written in changes the order of its words.
+pub fn has_two_directions(text: &str) -> bool {
+    !text.is_ascii()
+        && text.split('\n').any(|p| {
+            let has = |rtl: bool| p.chars().any(|c| c.is_alphanumeric() && strong_direction(c) == Some(rtl));
+            has(true) && has(false)
+        })
 }
 
 /// The direction of each paragraph of a box of its own (a search, a name) while it is written:
 /// `forced` when the person set one by hand, else the one it began in (`shown`) for as long as a
-/// letter of that direction is left, else that of its first letter. A few words are not a
+/// letter of that direction is left, else that of its first letter, else that of the language
+/// being typed (`next`). A few words are not a
 /// sentence: the message model, and the conversation on screen, would turn the box over after
 /// its second word.
-pub fn field_directions(text: &str, forced: Option<bool>, shown: &[Option<bool>]) -> Vec<bool> {
+pub fn field_directions(
+    text: &str,
+    forced: Option<bool>,
+    shown: &[Option<bool>],
+    next: Option<NextLetter>,
+) -> Vec<bool> {
     text.split('\n')
         .enumerate()
         .map(|(i, p)| {
@@ -218,16 +276,24 @@ pub fn field_directions(text: &str, forced: Option<bool>, shown: &[Option<bool>]
                 .or(forced)
                 .or_else(|| kept.filter(|rtl| p.chars().any(|c| strong_direction(c) == Some(*rtl))))
                 .or_else(|| p.chars().find_map(strong_direction))
+                .or(next.map(|n| n.rtl))
                 .unwrap_or(false)
         })
         .collect()
 }
 
-fn directions_with(personal: &Personal, text: &str, forced: Option<bool>, prior: f32, shown: &[Option<bool>]) -> Vec<bool> {
+fn directions_with(
+    personal: &Personal,
+    text: &str,
+    forced: Option<bool>,
+    prior: f32,
+    shown: &[Option<bool>],
+    next: Option<NextLetter>,
+) -> Vec<bool> {
     if let Some(rtl) = forced {
         return text.split('\n').map(|p| explicit_direction(p).unwrap_or(rtl)).collect();
     }
-    settled_directions(&personal.model(), text, prior, shown)
+    settled_directions(&personal.model(), text, prior, shown, next)
 }
 
 /// `text` with its `islands` as Unicode isolates, and with those the composer showed only because
@@ -293,7 +359,7 @@ fn prepare_with(personal: &mut Personal, text: &str, forced: Option<bool>, prior
         let rtl = shown.get(i).copied().unwrap_or(false);
         let has_letters = paragraph.chars().any(|c| strong_direction(c).is_some());
         let differs = |v: &[ParagraphIntent]| v.get(i).is_some_and(|s| s.rtl != rtl);
-        if has_letters && (differs(&shared) || differs(&without_prior)) {
+        if (has_letters || reads_two_ways(paragraph)) && (differs(&shared) || differs(&without_prior)) {
             out.push(direction_mark(rtl));
         }
         out.push_str(paragraph);
@@ -389,7 +455,7 @@ mod tests {
         let typed = |text: &str| {
             let mut shown = Vec::new();
             for end in text.char_indices().map(|(i, c)| i + c.len_utf8()) {
-                shown = field_directions(&text[..end], None, &shown).into_iter().map(Some).collect();
+                shown = field_directions(&text[..end], None, &shown, None).into_iter().map(Some).collect();
             }
             shown
         };
@@ -397,9 +463,15 @@ mod tests {
         assert_eq!(typed("music ليلة موسيقى طويلة"), [Some(false)]);
         assert_eq!(typed("2026 سهرة"), [Some(true)]);
         // Something put in front of it does not turn it over; nothing left of it does.
-        assert_eq!(field_directions("سهرة music", None, &[Some(false)]), [false]);
-        assert_eq!(field_directions("سهرة ", None, &[Some(false)]), [true]);
-        assert_eq!(field_directions("music", Some(true), &[Some(false)]), [true]);
+        assert_eq!(field_directions("سهرة music", None, &[Some(false)], None), [false]);
+        assert_eq!(field_directions("سهرة ", None, &[Some(false)], None), [true]);
+        assert_eq!(field_directions("music", Some(true), &[Some(false)], None), [true]);
+        // Nothing written yet: the side the first letter will begin on.
+        for rtl in [true, false] {
+            let next = Some(NextLetter { paragraph: 0, rtl, sure: true });
+            assert_eq!(field_directions("", None, &[], next), [rtl]);
+            assert_eq!(field_directions("7", None, &[Some(!rtl)], next), [rtl]);
+        }
     }
 
     #[test]
@@ -438,7 +510,11 @@ mod tests {
         assert_eq!(strip_with(&fresh, "plain\ntext", 0.0), ("plain\ntext".to_string(), None));
         // A paragraph with no letters carries no mark.
         assert_eq!(prepare_with(&mut personal, "🎉🎉", Some(true), 0.0, &[true]), "🎉🎉");
-        assert_eq!(directions_with(&fresh, "a\nب", Some(false), 0.0, &[]), vec![false, false]);
+        // Numbers written with the Arabic keyboard keep the order the composer showed.
+        assert_eq!(prepare_with(&mut personal, "12:30 - 14:00", None, 0.0, &[true]), "\u{200F}12:30 - 14:00");
+        assert_eq!(prepare_with(&mut personal, "12:30 - 14:00", None, 0.0, &[false]), "12:30 - 14:00");
+        assert_eq!(prepare_with(&mut personal, "+962 79 555 1234", None, 0.0, &[true]), "+962 79 555 1234");
+        assert_eq!(directions_with(&fresh, "a\nب", Some(false), 0.0, &[], None), vec![false, false]);
     }
 
     #[test]
@@ -452,7 +528,7 @@ mod tests {
         assert!(paragraph_intent("the best המבורגר בעיר", 0.0).rtl);
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[true]), format!("\u{200F}{text}"));
         assert_eq!(prepare_with(&mut personal, text, None, 0.0, &[false]), text);
-        let text = "see you there نشوفك هناك";
+        let text = "old photos الجامعة";
         assert!(!paragraph_intent(text, 0.0).rtl && paragraph_intent(text, 0.9).rtl);
         assert_eq!(prepare_with(&mut personal, text, None, 0.9, &[true]), format!("\u{200F}{text}"));
         // An island that only this conversation's words give is written into the message.
@@ -491,9 +567,30 @@ mod tests {
     }
 
     #[test]
+    fn a_direction_is_offered_only_where_there_is_one_to_choose() {
+        for text in ["hello مرحبا", "one\nmeeting بكرة", "Yasmin خليل"] {
+            assert!(has_two_directions(text), "{text}");
+        }
+        // One language, or a paragraph of each: turning them would change nothing.
+        for text in ["", "hello", "café 7", "مرحبا 7!", "hello\nمرحبا", "🎉 ok"] {
+            assert!(!has_two_directions(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_composer_reads_again_when_anything_it_hangs_on_changes() {
+        let text = "hello there مرحبا";
+        for _ in 0..2 {
+            assert_eq!(composer_directions(text, None, &[], None), vec![false]);
+            assert_eq!(composer_directions(text, Some(true), &[], None), vec![true]);
+            assert_eq!(composer_directions("مرحبا يا صديقي there", None, &[], None), vec![true]);
+        }
+    }
+
+    #[test]
     fn a_preview_follows_its_own_chat() {
         // Can be read either way: the chat it is in decides, not the one on screen.
-        let text = "see you there نشوفك هناك";
+        let text = "old photos الجامعة";
         let first = |prior: Option<f32>| preview_in(hushpeer_core::MsgKind::Regular, text, Some("You"), prior).chars().next();
         assert_eq!(first(Some(0.9)), Some('\u{200F}'));
         assert_eq!(first(Some(-0.9)), Some('\u{200E}'));

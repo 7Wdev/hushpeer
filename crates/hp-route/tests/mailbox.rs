@@ -3,10 +3,10 @@
 //! bundle handed to a mailbox (§5.3 items 1–6, test M8).
 
 use hp_crypto::test_rng::TestRng;
-use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
+use hp_crypto::{postage_mint, tag, CoverKey, SecretBytes, TagKind};
 use hp_route::router::tag_positions;
 use hp_route::store::{StoreKind, ITEM_SIZE};
-use hp_route::{mailbox_expiry_ms, Case, Input, MailboxAnswer, MailboxDuty, Output, PersistChange, RouteEvent, RouteParams, Router, TagSource};
+use hp_route::{drawn_expiry_ms, Case, Input, MailboxAnswer, MailboxDuty, Output, PersistChange, RouteEvent, RouteParams, Router, TagSource};
 use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, MAILBOX_QUOTA_PER_OWNER, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP};
 use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload};
 
@@ -56,10 +56,29 @@ fn rand_tag(rng: &mut TestRng) -> [u8; 8] {
     t
 }
 
+/// The payload of a bundle with these tags: for slot 0 = a tag of an account with key `key(i)`, on a
+/// day around `now`, an envelope under the cover for it; for any other tag just bytes.
+fn payload(tags: &[[u8; 8]; 5], seed: u8, now: u64) -> [u8; 408] {
+    let e = now / 86_400_000;
+    for i in 0..=u8::MAX {
+        for ep in e - 34..=e + 4 {
+            if tag(&key(i), TagKind::Account, ep) == tags[0] {
+                return CoverKey::account(&key(i), ep).cover(tags, &[seed; 400]);
+            }
+            for d in [i, i.wrapping_add(1), i.wrapping_add(2), i.wrapping_add(3), i.wrapping_sub(1)] {
+                if tag(&key(i), TagKind::Device(&[d; 16]), ep) == tags[0] {
+                    return CoverKey::device(&key(i), &[d; 16], ep).cover(tags, &[seed; 400]);
+                }
+            }
+        }
+    }
+    [seed; 408]
+}
+
 fn bundle(tags: [[u8; 8]; 5], seed: u8, copies: u8, priority: u8, now: u64) -> Bundle {
     let mut b = Bundle::new(
         BundleKind::Msg,
-        BundleFields { priority, hops_left: 32, copies, expiry: (now / 60_000) as u32 + 72 * 60, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new([seed; 408])) },
+        BundleFields { priority, hops_left: 32, copies, expiry: (now / 60_000) as u32 + 72 * 60, postage_nonce: [0; 8], tags, payload: Payload::Sealed(Box::new(payload(&tags, seed, now))) },
     )
     .unwrap();
     b.set_postage_nonce(postage_mint(b.bundle_id(), 4).unwrap());
@@ -255,24 +274,30 @@ fn m8_after_another_carrier_took_a_copy_it_is_not_sent_directly() {
     assert!(!sent_by_0(&seen).iter().any(|t| t.0 == id), "no extra direct copy: {seen:?}");
 }
 
-/// M8, rule 5: a mailbox bundle's expiry is its lifetime minus a jitter drawn uniformly from 0
-/// to `MBOX_EXPIRY_JITTER`; never later than without it, never more than 6 h earlier.
+/// M8, rule 5: a bundle's expiry is its lifetime minus a jitter drawn uniformly from 0 to
+/// `MBOX_EXPIRY_JITTER`; never later than without it, never more than 6 h earlier. With and
+/// without mailbox tags alike; a shorter lifetime loses a twelfth of itself at most.
 #[test]
-fn m8_a_mailbox_bundles_expiry_has_the_jitter() {
+fn m8_a_bundles_expiry_has_the_jitter() {
+    let (day, jitter) = (86_400_000, MBOX_EXPIRY_JITTER.as_millis() as u64);
+    for (life, j) in [(BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64, jitter), (3 * day, jitter), (day, jitter / 3)] {
+        the_jitter_of(life, j);
+    }
+}
+
+fn the_jitter_of(life: u64, j: u64) {
     let mut rng = TestRng::seeded(5);
-    let life = BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64;
-    let j = MBOX_EXPIRY_JITTER.as_millis() as u64;
     let base = T0 + life;
-    let v: Vec<u64> = (0..4000).map(|_| mailbox_expiry_ms(base, &mut rng)).collect();
+    let v: Vec<u64> = (0..4000).map(|_| drawn_expiry_ms(base, life, &mut rng)).collect();
     assert!(v.iter().all(|e| (base - j..=base).contains(e)), "within [lifetime − 6 h, lifetime]");
     let (lo, hi) = (*v.iter().min().unwrap(), *v.iter().max().unwrap());
     assert!(lo < base - j + j / 50 && hi > base - j / 50, "spread over the whole range: {} {}", base - lo, base - hi);
     let mean = v.iter().map(|e| base - e).sum::<u64>() / v.len() as u64;
     assert!(mean.abs_diff(j / 2) < j / 20, "uniform: mean {mean}");
     let mins: std::collections::BTreeSet<u64> = v.iter().map(|e| e / 60_000).collect();
-    assert!(mins.len() > 300, "the minute differs from bundle to bundle");
+    assert!(mins.len() as u64 > j / 72_000, "the minute differs from bundle to bundle");
     let mut again = TestRng::seeded(5);
-    assert_eq!(mailbox_expiry_ms(base, &mut again), v[0], "a draw from the injected Rng");
+    assert_eq!(drawn_expiry_ms(base, life, &mut again), v[0], "a draw from the injected Rng");
 }
 
 /// M8: a match on the owner's device tag is case D as before, delivered at once, own first.
@@ -370,6 +395,52 @@ fn m3_quotas_hold_over_100000_random_bundles_and_a_ninth_owner_is_full() {
     assert_eq!(m.mailbox_ask(&owners[2], per_owner), MailboxAnswer::Accept { quota: per_owner }, "an existing owner keeps its quota");
 }
 
+/// M5a §5.4 (orch, 8005355588): the cap the device sets replaces the one of the parameters (a
+/// desktop's is larger than a phone's). One that has shrunk below what is held drops none of it: a
+/// new bundle takes the place of the lowest one, or is refused, and the total never grows.
+#[test]
+fn a_cap_set_later_lets_more_in_and_a_shrunk_one_drops_nothing() {
+    let mut rng = TestRng::seeded(77);
+    let p = params().with_quotas(50 << 20, 200 << 20, 100 * ITEM_SIZE, 4 * ITEM_SIZE);
+    let mut m = node_with(7, p, vec![duty(O, 5, 100 * ITEM_SIZE)]);
+    let total = |m: &Router| m.stores().used_mailbox_total / ITEM_SIZE;
+    let mut held = std::collections::BTreeSet::new();
+    let give = |m: &mut Router, i: u8| {
+        let b = to_owner(i, &mut TestRng::seeded(1000 + u64::from(i)), T0);
+        let id = *b.bundle_id();
+        m.step(Input::OracleBundle { bundle: b }, T0, &mut TestRng::seeded(1));
+        id
+    };
+    for i in 0..10 {
+        give(&mut m, i);
+    }
+    assert_eq!(total(&m), 4, "control: the parameters' cap");
+    m.step(Input::SetMailboxCap(10 * ITEM_SIZE), T0, &mut rng);
+    for i in 10..30 {
+        give(&mut m, i);
+    }
+    assert_eq!(total(&m), 10, "the new cap");
+    assert!(m.stores().within(&m.quotas()));
+    held.extend(m.stores().held.keys().copied());
+    // less than one bundle fits now
+    m.step(Input::SetMailboxCap(ITEM_SIZE - 1), T0, &mut rng);
+    m.step(Input::Tick, T0 + 60_000, &mut rng);
+    assert_eq!(m.stores().held.keys().copied().collect::<std::collections::BTreeSet<_>>(), held, "nothing is thrown away");
+    assert_eq!(m.mailbox_ask(&[0x99; 32], ITEM_SIZE), MailboxAnswer::Full);
+    let mut took = 0;
+    for i in 30..60 {
+        let id = give(&mut m, i);
+        took += u32::from(m.holds(&id));
+        assert_eq!(total(&m), 10, "one in, one out, or refused");
+    }
+    assert!(took > 0, "a higher one takes the place of a lower one");
+    // an empty store under that cap takes nothing
+    let mut e = node_with(8, params().with_quotas(50 << 20, 200 << 20, 100 * ITEM_SIZE, 4 * ITEM_SIZE), vec![duty(O, 5, 100 * ITEM_SIZE)]);
+    e.step(Input::SetMailboxCap(ITEM_SIZE - 1), T0, &mut rng);
+    give(&mut e, 1);
+    assert_eq!(total(&e), 0);
+}
+
 /// The relay store is restored before the duties are set (the engine's order): a mailbox copy
 /// stays in its owner's bucket, persisted under the owner's account id, and is handed over by D′
 /// once the duty is back.
@@ -458,7 +529,7 @@ fn in_bucket(m: &Router, id: &[u8; 16], owner: [u8; 32]) -> bool {
 }
 
 /// Orch Q-6d-1: the interest filter keeps 4 epochs of each duty's mailbox tag, the current and
-/// the next 3 (a sender puts the current and the next two epochs' tags in slots 1 to 3).
+/// the next 3 (a sender's first tag of each mailbox is of the last of them).
 #[test]
 fn the_duty_tags_are_the_current_and_the_next_three_epochs() {
     let m = mailbox();
@@ -472,7 +543,7 @@ fn the_duty_tags_are_the_current_and_the_next_three_epochs() {
 
 /// Orch's concern on Q-6d-1: the filter only advertises. A carrier that offers a bundle under one
 /// of O's mailbox tags of an old epoch, days later, outside the filter, still has it accepted
-/// into O's bucket while within `MAILBOX_HOLD_EPOCHS`; a tag of a later epoch (a sender's slot 3)
+/// into O's bucket while within `MAILBOX_HOLD_EPOCHS`; a tag of a later epoch (a fresh bundle's)
 /// is accepted too. One older than the hold is not O's.
 #[test]
 fn a_bundle_under_an_old_epochs_mailbox_tag_is_accepted_days_later() {
@@ -1079,7 +1150,7 @@ fn a_copying_contact_gets_no_more_than_by_claiming_the_owners_tags() {
 
 /// O after a rotation: tag key 6 (its previous one 5), a new mailbox key, the same devices.
 fn rotated_duty() -> MailboxDuty {
-    MailboxDuty { owner_tag_key: key(6), prev_tag_keys: vec![key(5)], mbox_key: key(56), ..duty(O, 5, MAILBOX_QUOTA_PER_OWNER) }
+    MailboxDuty { owner_tag_key: key(6), prev_tag_keys: vec![(key(5), u64::MAX)], mbox_key: key(56), ..duty(O, 5, MAILBOX_QUOTA_PER_OWNER) }
 }
 
 /// A bundle for O's device 5 or its account, built under O's set `k` (tag key 5 or 6), with that
@@ -1183,4 +1254,386 @@ fn a_held_mailbox_key_recognises_what_a_mailbox_hands_over() {
     let mut d5 = dev(vec![key(55)]);
     d5.step(Input::SetContribution(hp_route::Contribution::Paused), t, &mut rng);
     assert!(session(&mut d5, &under(5, false, 7, &mut rng, T0), &mut rng));
+}
+
+// ----------------------------------- tags that are not valid yet when the bundle comes (Q-6d-1)
+
+/// A sender's bundle for O's device 5 with the mailbox tags `slots` in slots 1 to 3 (random where
+/// `None`) and the mailbox lifetime.
+fn sent_with(slots: [Option<[u8; 8]>; 3], seed: u8, priority: u8, rng: &mut TestRng, now: u64) -> Bundle {
+    let s = slots.map(|t| t.unwrap_or_else(|| rand_tag(rng)));
+    let fields = BundleFields {
+        priority,
+        hops_left: 32,
+        copies: 8,
+        expiry: (now / 60_000) as u32 + 30 * 24 * 60,
+        postage_nonce: [0; 8],
+        tags: [dev_tag(5, now), s[0], s[1], s[2], rand_tag(rng)],
+        payload: Payload::Sealed(Box::new([seed; 408])),
+    };
+    let fields = BundleFields { payload: Payload::Sealed(Box::new(payload(&fields.tags, seed, now))), ..fields };
+    let mut b = Bundle::new(BundleKind::Msg, fields).unwrap();
+    b.set_postage_nonce(postage_mint(b.bundle_id(), 4).unwrap());
+    b
+}
+
+/// Ten minutes before a midnight, and the first tick after it.
+const EVE: u64 = (T0 / DAY + 1) * DAY - 600_000;
+const NEXT: u64 = EVE + 601_000;
+
+fn mailbox_on(now: u64, duties: Vec<MailboxDuty>, rng: &mut TestRng) -> Router {
+    let mut m = Router::new(params(), now);
+    m.step(Input::SetSources { own: TagSource { tag_key: key(7), device_id: [7; 16] }, duties }, now, rng);
+    m
+}
+
+fn kind(m: &Router, id: &[u8; 16]) -> Option<StoreKind> {
+    m.stores().held.get(id).map(|h| h.store)
+}
+
+/// The first tag is of the last day a mailbox lists, so a sender whose clock is minutes ahead just
+/// before midnight makes one that is valid only tomorrow. The mailbox carries the bundle as any
+/// relay until then, and from midnight it is in O's bucket: 30 days, by D′ only.
+#[test]
+fn a_bundle_that_came_a_day_early_goes_into_the_bucket_when_its_tag_is_valid() {
+    let mut rng = TestRng::seeded(60);
+    let mut m = mailbox_on(EVE, vec![duty(O, 5, MAILBOX_QUOTA_PER_OWNER)], &mut rng);
+    let tag4 = mbox_tag(5, EVE + 4 * DAY);
+    let x = sent_with([Some(tag4), None, None], 1, 2, &mut rng, EVE);
+    let id = *x.bundle_id();
+    hand_over(&mut m, x, EVE, &mut rng);
+    assert_eq!(kind(&m, &id), Some(StoreKind::Relay), "not O's yet: carried");
+    m.persist_changes();
+    m.step(Input::Tick, NEXT, &mut rng);
+    assert_eq!(kind(&m, &id), Some(StoreKind::Mailbox(O)), "O's from midnight");
+    assert_eq!(m.stores().used_mailbox.get(&O), Some(&ITEM_SIZE));
+    assert_eq!(m.stores().used_relay, 0);
+    let rows: Vec<Option<[u8; 32]>> = m.persist_changes().into_iter().filter_map(|c| match c { PersistChange::Put { mailbox, .. } | PersistChange::Remove { mailbox, .. } => Some(mailbox), PersistChange::Own { .. } => None }).collect();
+    assert_eq!(rows, vec![None, Some(O)], "its row moves with it");
+    // no carrier takes it, and O's device gets it long after a relay's 72 h
+    let seen = contact(&mut [&mut m, &mut node_on(3, NEXT)], 2, NEXT + 5_000, &mut rng);
+    assert!(sent_by_0(&seen).is_empty(), "not carried: {seen:?}");
+    let late = NEXT + 20 * DAY;
+    m.step(Input::Tick, late, &mut rng);
+    let got = sent_by_0(&contact(&mut [&mut m, &mut node_on(5, late)], 3, late, &mut rng));
+    assert_eq!(got, vec![(id, Case::Dp)], "handed to O's device on day 20");
+}
+
+/// A bundle can be the first thing that comes in a new day, before the first tick: in the second
+/// after midnight, or when a PC wakes from sleep. The day's tags count from there on, for a duty's
+/// owner and for this device itself.
+#[test]
+fn what_comes_first_in_a_new_day_is_known_by_that_days_tags() {
+    let mut rng = TestRng::seeded(64);
+    for (seed, day) in [(1u8, 1u64), (2, 5)] {
+        let now = NEXT + (day - 1) * DAY;
+        let mut m = mailbox_on(EVE, vec![duty(O, 5, MAILBOX_QUOTA_PER_OWNER)], &mut rng);
+        let x = sent_with([Some(mbox_tag(5, now + 3 * DAY)), None, None], seed, 2, &mut rng, now);
+        let id = *x.bundle_id();
+        hand_over(&mut m, x, now, &mut rng);
+        assert_eq!(kind(&m, &id), Some(StoreKind::Mailbox(O)), "O's at once, day {day}");
+        m.step(Input::Tick, now + 1_000, &mut rng);
+        assert_eq!(kind(&m, &id), Some(StoreKind::Mailbox(O)));
+    }
+}
+
+fn node_on(i: u8, now: u64) -> Router {
+    let mut r = Router::new(params(), now);
+    r.step(Input::SetSources { own: TagSource { tag_key: key(i), device_id: [i; 16] }, duties: vec![] }, now, &mut TestRng::seeded(u64::from(i)));
+    r
+}
+
+/// What was here before for another reason stays as it is: a copy carried since before the duty,
+/// and this device's own bundles; and a duty that takes nothing takes nothing at midnight.
+#[test]
+fn only_what_came_early_goes_into_a_bucket_at_midnight() {
+    let mut rng = TestRng::seeded(61);
+    let full = || duty(O, 5, MAILBOX_QUOTA_PER_OWNER);
+    let mut m = mailbox_on(EVE, vec![], &mut rng);
+    let carried = sent_with([Some(mbox_tag(5, EVE + 3 * DAY)), None, None], 1, 2, &mut rng, EVE);
+    let ic = *carried.bundle_id();
+    hand_over(&mut m, carried, EVE, &mut rng);
+    m.step(Input::SetDuties(vec![full()]), EVE, &mut rng);
+    let own = sent_with([Some(mbox_tag(5, EVE + 4 * DAY)), None, None], 2, 2, &mut rng, EVE);
+    let io = *own.bundle_id();
+    m.step(Input::Own { bundle: own, ack_secret: None }, EVE, &mut rng);
+    m.step(Input::Tick, NEXT, &mut rng);
+    assert_eq!(kind(&m, &ic), Some(StoreKind::Relay), "carried since before the duty");
+    assert_eq!(kind(&m, &io), Some(StoreKind::Own), "its own");
+    for d in [MailboxDuty { serving: false, ..full() }, duty(O, 5, 0)] {
+        let mut m = mailbox_on(EVE, vec![d], &mut rng);
+        let x = sent_with([Some(mbox_tag(5, EVE + 4 * DAY)), None, None], 3, 2, &mut rng, EVE);
+        let id = *x.bundle_id();
+        hand_over(&mut m, x, EVE, &mut rng);
+        m.step(Input::Tick, NEXT, &mut rng);
+        assert_eq!(kind(&m, &id), Some(StoreKind::Relay), "released, or quota 0");
+    }
+}
+
+/// The bucket takes them by the owner's quota and eviction order, as if they came now. One that it
+/// refuses stays a relay's copy, with a relay's time.
+#[test]
+fn what_came_early_is_within_the_owners_quota() {
+    // the bundles' ids, and with them the order in the store, differ from seed to seed
+    for seed in 0..40 {
+        let mut rng = TestRng::seeded(6200 + seed);
+        let mut m = mailbox_on(EVE, vec![duty(O, 5, 3 * ITEM_SIZE)], &mut rng);
+        let mut ids = Vec::new();
+        for i in 0..6u8 {
+            // two of the lowest priority arrived in time, then four early ones; the last ranks lowest
+            let (days, prio) = if i < 2 { (3, 5) } else if i < 5 { (4, 1) } else { (4, 7) };
+            let b = sent_with([Some(mbox_tag(5, EVE + days * DAY)), None, None], i, prio, &mut rng, EVE);
+            ids.push(*b.bundle_id());
+            hand_over(&mut m, b, EVE, &mut rng);
+        }
+        let until: Vec<u32> = ids.iter().map(|id| m.stores().held[id].stored_expiry_min).collect();
+        let mut seen = Vec::new();
+        for o in m.step(Input::Tick, NEXT, &mut rng) {
+            if let Output::Event(RouteEvent::Evicted { bundle_id }) = o {
+                seen.push(bundle_id);
+            }
+        }
+        assert!(m.stores().within(&m.quotas()));
+        let mut bucket = m.stores().mailbox_ids(&O);
+        bucket.sort();
+        let mut want = ids[2..5].to_vec();
+        want.sort();
+        assert_eq!(bucket, want, "the three of the highest priority");
+        assert!(seen.contains(&ids[0]) && seen.contains(&ids[1]), "the two in time are evicted, and said so");
+        assert_eq!((kind(&m, &ids[5]), m.stores().held[&ids[5]].stored_expiry_min), (Some(StoreKind::Relay), until[5]), "refused: still a relay's");
+    }
+}
+
+/// §5.4 "Owners with the same keys": also for a tag that is valid later, each owner's bucket gets
+/// what it would without the other. A gives M the key O gave another mailbox, whose tag is valid
+/// today, O's own a day later: O's bucket has it from then, and A's release takes nothing from it.
+#[test]
+fn an_early_tag_brings_a_bundle_into_the_owners_bucket_beside_anothers() {
+    for a in A_IDS {
+        let mut rng = TestRng::seeded(63);
+        let other = |serving| MailboxDuty { mbox_key: key(77), serving, ..duty(a, 30, MAILBOX_QUOTA_PER_OWNER) };
+        let dv = || duty(O, 5, MAILBOX_QUOTA_PER_OWNER);
+        let mut m = mailbox_on(EVE, vec![other(true), dv()], &mut rng);
+        let today = tag(&key(77), TagKind::Mailbox, EVE / DAY + 3);
+        let x = sent_with([Some(mbox_tag(5, EVE + 4 * DAY)), Some(today), None], 1, 2, &mut rng, EVE);
+        let id = *x.bundle_id();
+        hand_over(&mut m, x, EVE, &mut rng);
+        assert!(in_box(&m, &id, &a) && !in_box(&m, &id, &O), "today it is A's alone");
+        m.step(Input::Tick, NEXT, &mut rng);
+        assert!(in_box(&m, &id, &a) && in_box(&m, &id, &O), "and O's from midnight");
+        assert_eq!(m.stores().used_mailbox_total, ITEM_SIZE, "counted once");
+        m.step(Input::DropDuty(a), NEXT, &mut rng);
+        assert!(in_box(&m, &id, &O));
+        // both valid from the same midnight
+        let mut m = mailbox_on(EVE, vec![copied_mbox(a, MAILBOX_QUOTA_PER_OWNER), dv()], &mut rng);
+        let y = sent_with([Some(mbox_tag(5, EVE + 4 * DAY)), None, None], 2, 2, &mut rng, EVE);
+        let id = *y.bundle_id();
+        hand_over(&mut m, y, EVE, &mut rng);
+        m.step(Input::Tick, NEXT, &mut rng);
+        assert!(in_box(&m, &id, &a) && in_box(&m, &id, &O), "in both buckets");
+    }
+}
+
+/// The device is off over midnight: a relay copy, and one in another owner's bucket, restored from
+/// their rows before the duties are set, go into O's bucket at the start.
+#[test]
+fn what_came_early_goes_into_the_bucket_after_a_restart_too() {
+    let mut rng = TestRng::seeded(64);
+    let a = A_IDS[0];
+    let duties = || vec![MailboxDuty { mbox_key: key(77), ..duty(a, 30, MAILBOX_QUOTA_PER_OWNER) }, duty(O, 5, MAILBOX_QUOTA_PER_OWNER)];
+    let mut m = mailbox_on(EVE, duties(), &mut rng);
+    let tag4 = Some(mbox_tag(5, EVE + 4 * DAY));
+    let x = sent_with([tag4, None, None], 1, 2, &mut rng, EVE);
+    let y = sent_with([tag4, Some(tag(&key(77), TagKind::Mailbox, EVE / DAY + 3)), None], 2, 2, &mut rng, EVE);
+    let ids = [*x.bundle_id(), *y.bundle_id()];
+    hand_over(&mut m, x, EVE, &mut rng);
+    hand_over(&mut m, y, EVE, &mut rng);
+    let rows = m.persist_changes();
+    let mut m = Router::new(params(), NEXT + 3_600_000);
+    for c in rows {
+        if let PersistChange::Put { mailbox, blob, .. } = c {
+            m.step(Input::Restore { blob, mailbox }, NEXT + 3_600_000, &mut rng);
+        }
+    }
+    m.step(Input::SetSources { own: TagSource { tag_key: key(7), device_id: [7; 16] }, duties: duties() }, NEXT + 3_600_000, &mut rng);
+    assert!(ids.iter().all(|id| in_box(&m, id, &O)));
+    assert!(in_box(&m, &ids[1], &a) && !in_box(&m, &ids[0], &a));
+}
+
+/// A relay copy that was handed over whole (0 copies left, listed as given away) is held for its
+/// owners from midnight, and the end of the link that the hand-over was open on gives nothing back
+/// and takes it out of no bucket.
+#[test]
+fn a_copy_handed_over_whole_is_held_for_the_owners_from_midnight() {
+    let a = A_IDS[0];
+    let mut rng = TestRng::seeded(65);
+    let mut m = mailbox_on(EVE, vec![copied_mbox(a, MAILBOX_QUOTA_PER_OWNER), duty(O, 5, MAILBOX_QUOTA_PER_OWNER)], &mut rng);
+    let (mut c, mut z) = (node_on(3, EVE), node_on(9, EVE));
+    // slot 3 is the tag of device 9, a neighbour of C: M gives C every copy (case L)
+    let x = sent_with([Some(mbox_tag(5, EVE + 4 * DAY)), None, Some(dev_tag(9, EVE))], 1, 2, &mut rng, EVE);
+    let id = *x.bundle_id();
+    m.step(Input::OracleBundle { bundle: x }, EVE, &mut rng);
+    let now = NEXT - 10_000;
+    up(&mut [&mut c, &mut z], 9, now, &mut rng);
+    settle(&mut [&mut c, &mut z], 9, now, &mut rng);
+    up(&mut [&mut m, &mut c], 4, now, &mut rng);
+    let seen = settle(&mut [&mut m, &mut c], 4, now, &mut rng);
+    assert!(sent_by_0(&seen).contains(&(id, Case::L)), "{seen:?}");
+    assert_eq!(m.stores().held.get(&id).map(|h| h.copies), Some(0));
+    m.step(Input::Tick, NEXT, &mut rng);
+    assert!(in_box(&m, &id, &O) && in_box(&m, &id, &a));
+    m.step(Input::LinkDown { link: 4 }, NEXT + 1_000, &mut rng);
+    assert!(in_box(&m, &id, &O) && in_box(&m, &id, &a), "still in both buckets");
+    assert_eq!(m.stores().held.get(&id).map(|h| h.copies), Some(1));
+    assert!(m.stores().within(&m.quotas()));
+    assert_eq!(handed_to(&mut m, &mut node_on(5, NEXT), 5, NEXT + 5_000, &mut rng), vec![id]);
+}
+
+// --------------------------------------------- the cover is checked before a bucket takes it (M1b §6.7)
+
+/// `b` with the same tags and another payload, or under another header.
+fn like(b: &Bundle, seed: Option<u8>, expiry: u32, bits: u8) -> Bundle {
+    let payload = match (seed, b.payload()) {
+        (Some(s), _) => Payload::Sealed(Box::new([s; 408])),
+        (None, p) => p.clone(),
+    };
+    let mut x = Bundle::new(BundleKind::Msg, BundleFields { priority: 2, hops_left: 32, copies: 8, expiry, postage_nonce: [0; 8], tags: *b.tags(), payload }).unwrap();
+    x.set_postage_nonce(postage_mint(x.bundle_id(), bits).unwrap());
+    x
+}
+
+/// Whoever sees a bundle for O go by can copy its tags and put anything behind them. That is taken
+/// and carried on as a stranger's, but never into O's bucket.
+#[test]
+fn a_bundle_whose_cover_does_not_fit_never_comes_into_the_bucket() {
+    let mut rng = TestRng::seeded(80);
+    let mut m = mailbox();
+    let b = to_owner(1, &mut rng, T0);
+    let (id, end) = (*b.bundle_id(), b.expiry());
+    for seed in 2..200 {
+        let x = like(&b, Some(seed), end, 4);
+        let out = m.step(Input::OracleBundle { bundle: x.clone() }, T0, &mut rng);
+        assert!(!out.iter().any(|o| matches!(o, Output::Event(RouteEvent::Refused { .. }))), "its sender learns nothing");
+        assert_eq!(kind(&m, x.bundle_id()), Some(StoreKind::Relay));
+    }
+    m.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+    assert!(in_box(&m, &id, &O));
+    assert_eq!(m.stores().mailbox_ids(&O), [id]);
+}
+
+/// What goes under a tag that the mailbox doesn't know (a request, or a set of O's that isn't here
+/// yet) can't be checked. It has a small part of the bucket, and takes nothing from the rest. Once
+/// the set comes, what fits it counts as the rest does, and what has its tag and doesn't fit goes.
+#[test]
+fn what_cannot_be_checked_takes_a_small_part_only() {
+    let mut rng = TestRng::seeded(81);
+    let mut m = mailbox();
+    let most = (hp_wire::consts::MAILBOX_UNCHECKED_QUOTA / ITEM_SIZE) as usize;
+    let genuine = to_owner(1, &mut rng, T0);
+    let g = *genuine.bundle_id();
+    m.step(Input::OracleBundle { bundle: genuine }, T0, &mut rng);
+    // under O's next set, with the mailbox tag of the one that stands
+    let e = T0 / DAY;
+    let next = |rng: &mut TestRng, seed: u8, wrong: bool| {
+        let tags = [tag(&key(6), TagKind::Device(&[5; 16]), e), mbox_tag(5, T0), rand_tag(rng), rand_tag(rng), rand_tag(rng)];
+        let b = bundle(tags, seed, 8, 2, T0);
+        // more postage than the flood below, so that none of it goes for that
+        like(&b, wrong.then_some(seed), b.expiry(), 14)
+    };
+    let (fits, wrong) = (next(&mut rng, 2, false), next(&mut rng, 3, true));
+    let (f, w) = (*fits.bundle_id(), *wrong.bundle_id());
+    for b in [fits, wrong] {
+        m.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+    }
+    for i in 0..most + 300 {
+        let b = bundle([rand_tag(&mut rng), mbox_tag(5, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], (i % 200) as u8, 8, 2, T0);
+        m.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+    }
+    assert_eq!((m.stores().unchecked_ids(&O).len(), m.stores().mailbox_ids(&O).len()), (most, most + 1));
+    assert!([g, f, w].iter().all(|x| in_box(&m, x, &O)));
+    assert!(!m.stores().is_unchecked(&O, &g) && m.stores().is_unchecked(&O, &f) && m.stores().is_unchecked(&O, &w));
+    m.step(Input::SetDuties(vec![MailboxDuty { owner_tag_key: key(6), prev_tag_keys: vec![(key(5), e + 4)], ..duty(O, 5, MAILBOX_QUOTA_PER_OWNER) }]), T0 + 1_000, &mut rng);
+    assert!(in_box(&m, &f, &O) && !m.stores().is_unchecked(&O, &f), "what fits the new set is checked now");
+    assert!(!in_box(&m, &w, &O), "what doesn't goes");
+    assert!(in_box(&m, &g, &O));
+    // and the same after a restart: what was in the bucket is checked again
+    let mut m2 = Router::new(params(), T0 + 2_000);
+    for c in m.persist_changes() {
+        if let PersistChange::Put { blob, mailbox: Some(o), .. } = c {
+            m2.step(Input::Restore { blob, mailbox: Some(o) }, T0 + 2_000, &mut rng);
+        }
+    }
+    m2.step(Input::SetSources { own: TagSource { tag_key: key(7), device_id: [7; 16] }, duties: vec![rotated_duty()] }, T0 + 2_000, &mut rng);
+    assert_eq!(m2.stores().mailbox_ids(&O).len(), m.stores().mailbox_ids(&O).len());
+    assert!(!m2.stores().is_unchecked(&O, &g) && !m2.stores().is_unchecked(&O, &f));
+    assert_eq!(m2.stores().unchecked_ids(&O).len(), most - 2);
+}
+
+/// Whoever carries a genuine bundle can put its tags and payload under new headers. A copy that ends
+/// in five minutes, with more postage, doesn't end the genuine one, in whatever order they come, and
+/// a hundred that each last longer leave two in the bucket.
+#[test]
+fn copies_under_other_headers_neither_end_the_genuine_one_nor_fill_the_bucket() {
+    let mut rng = TestRng::seeded(82);
+    let minutes = |d: u64| ((T0 + d) / 60_000) as u32;
+    for genuine_first in [true, false] {
+        let mut m = mailbox();
+        let base = to_owner(1, &mut rng, T0);
+        let genuine = like(&base, None, minutes(30 * DAY), 6);
+        let quick = like(&base, None, minutes(300_000), 12);
+        let (g, q) = (*genuine.bundle_id(), *quick.bundle_id());
+        let both = if genuine_first { [genuine, quick] } else { [quick, genuine] };
+        for b in both {
+            m.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+        }
+        assert!(in_box(&m, &g, &O) && in_box(&m, &q, &O), "first: {genuine_first}");
+        let t = T0 + 3_600_000;
+        m.step(Input::Tick, t, &mut rng);
+        let mut d5 = node(5, vec![]);
+        let got = handed_to(&mut m, &mut d5, 1, t, &mut rng);
+        assert!(got.contains(&g), "O's device gets the envelope an hour later");
+        // each lasts longer than the one before, with less postage than the best
+        for k in 0..100 {
+            let x = like(&base, None, minutes(30 * DAY) - 200 + k, 4);
+            m.step(Input::OracleBundle { bundle: x }, t, &mut rng);
+        }
+        assert_eq!(m.stores().mailbox_ids(&O).len(), 2);
+        assert!(in_box(&m, &g, &O), "none of them lasted longer");
+        for k in 1..100 {
+            let x = like(&base, None, minutes(30 * DAY) + k, 4);
+            m.step(Input::OracleBundle { bundle: x }, t, &mut rng);
+        }
+        assert_eq!(m.stores().mailbox_ids(&O).len(), 2);
+        // one more that is as good as what is there is carried on as a stranger's
+        let x = like(&base, None, minutes(DAY), 5);
+        m.step(Input::OracleBundle { bundle: x.clone() }, t, &mut rng);
+        assert_eq!(kind(&m, x.bundle_id()), Some(StoreKind::Relay));
+    }
+}
+
+/// `MAILBOX_FETCHED`: a device of O takes out of the bucket what names it alone, and nothing else.
+#[test]
+fn a_device_takes_out_only_what_is_for_itself() {
+    let mut rng = TestRng::seeded(83);
+    let mut m = mailbox();
+    let e = T0 / DAY;
+    let give = |m: &mut Router, slot0: [u8; 8], rng: &mut TestRng| {
+        let b = bundle([slot0, mbox_tag(5, T0), rand_tag(rng), rand_tag(rng), rand_tag(rng)], 9, 8, 2, T0);
+        let id = *b.bundle_id();
+        m.step(Input::OracleBundle { bundle: b }, T0, rng);
+        assert!(in_box(m, &id, &O));
+        id
+    };
+    let own = give(&mut m, tag(&key(5), TagKind::Device(&[5; 16]), e), &mut rng);
+    let other = give(&mut m, tag(&key(5), TagKind::Device(&[6; 16]), e), &mut rng);
+    let account = give(&mut m, tag(&key(5), TagKind::Account, e), &mut rng);
+    let unknown = give(&mut m, rand_tag(&mut rng), &mut rng);
+    let all = vec![own, other, account, unknown];
+    // somebody else, or another account's device with the same id, takes nothing
+    m.step(Input::MailboxFetched { owner: [0x66; 32], device: [5; 16], bundles: all.clone() }, T0, &mut rng);
+    m.step(Input::MailboxFetched { owner: O, device: [9; 16], bundles: all.clone() }, T0, &mut rng);
+    assert!(all.iter().all(|id| in_box(&m, id, &O)));
+    m.step(Input::MailboxFetched { owner: O, device: [5; 16], bundles: all }, T0, &mut rng);
+    assert!(!in_box(&m, &own, &O) && !m.holds(&own));
+    assert!([other, account, unknown].iter().all(|id| in_box(&m, id, &O)));
 }

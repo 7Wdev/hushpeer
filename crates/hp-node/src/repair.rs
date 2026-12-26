@@ -12,17 +12,21 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use hp_identity::own_again::OwnRef;
+use hp_identity::aks_lag::{self, Lag};
 use hp_identity::due;
 use hp_identity::syncrepair::{digest_after_pending, list_route, ListRoute, RepairMemory, SyncHashKey};
+use hp_identity::account::ContactNews;
 use hp_identity::mailbox_store::MailboxNews;
 use hp_identity::syncstore::{self, Dev, Effect, OwnDevices};
-use hp_identity::Account;
+use hp_identity::{account, Account};
 use hp_session::{Device, Event as SEv};
 use hp_store::sql::Transaction;
 use hp_store::Store;
 use hp_wire::consts::{BUNDLE_MAX_LIFETIME, SYNC_DIGEST_EVERY};
 use hp_wire::session::{ctype, ContentObject};
-use hp_wire::sync::{OpId, SyncBody, SyncOp};
+use hp_wire::sync::{sync_kind, OpId, SyncBody, SyncOp};
+use hp_wire::SecretKey32;
 use rand_core::CryptoRng;
 
 /// How often the time this device was last running is written (`sync_alive_ms`), so that a start
@@ -33,7 +37,13 @@ const SHRINK_EVERY_MS: u64 = 60 * 60_000;
 /// Settings rows (`settings` table): when this device was last running, and when the daily
 /// digest is next due. Both survive a restart; the rest of the repair's memory does not.
 const SETTING_ALIVE: &str = "sync_alive_ms";
+/// The longest wait of a digest after a pair-key proof (M5a §4.6).
+pub(crate) const PROOF_WAIT_MAX_MS: u64 = 30_000;
 const SETTING_DAILY: &str = "sync_daily_ms";
+/// How often the newest `AksUpdate` goes again to an own device that has not confirmed it, when no
+/// link to it comes up (node-local). Daily (orch, 7973979922): someone near who knows the old tag
+/// can swallow a bundle, and until one arrives the device knows of no block and no revocation.
+const AKS_AGAIN_EVERY_MS: u64 = 24 * 60 * 60_000;
 
 fn ms(d: std::time::Duration) -> u64 {
     d.as_millis() as u64
@@ -54,6 +64,8 @@ pub(crate) struct Sent {
 pub(crate) struct Step {
     /// Sends that become outbox rows (bundles: carried, or held for a mailbox, like any).
     pub evs: Vec<SEv>,
+    /// What each of them carries, with the end of its events in `evs`.
+    pub refs: Vec<(usize, OwnRef)>,
     /// §4.4: the `SyncList`s on a live link, each send's events with that link. They go as `Flow`
     /// frames on that link only, after the commit, and are dropped if it goes down first: never
     /// an outbox row, so never offered to a carrier nor held for a mailbox. The next round sends
@@ -63,6 +75,124 @@ pub(crate) struct Step {
     /// What own devices' mailbox ops changed here (kinds 15 and 17, `Answer::mailbox`), for the
     /// duty driver: releases and asks to send, the duties and the mailboxes changed.
     pub mailbox: Vec<MailboxNews>,
+    /// What an own device's `ContactAdded` took from what this device had of a contact
+    /// (`Answer::contact`): the sessions, rows and bundles this run holds of it go too.
+    pub contacts: Vec<ContactNews>,
+    /// The newest `AksUpdate`, to each own device that is behind and due for it (`aks_lag`).
+    pub aks: Vec<AksOut>,
+    /// An own device confirmed the own set: the rows that waited for it can be built.
+    pub caught_up: bool,
+}
+
+impl Step {
+    fn bundle(&mut self, what: OwnRef, evs: Vec<SEv>) {
+        if !evs.is_empty() {
+            self.evs.extend(evs);
+            self.refs.push((self.evs.len(), what));
+        }
+    }
+
+    /// `evs`, one send at a time, each with what it carries.
+    pub fn sends(&mut self) -> Vec<(OwnRef, Vec<SEv>)> {
+        let mut evs = std::mem::take(&mut self.evs).into_iter();
+        let mut at = 0;
+        let refs = std::mem::take(&mut self.refs);
+        refs.into_iter()
+            .map(|(end, what)| {
+                let n = end - at;
+                at = end;
+                (what, evs.by_ref().take(n).collect())
+            })
+            .collect()
+    }
+}
+
+/// What a send of `op` carries: the op at its key, or a digest or list of the repair, which has
+/// none (a new round takes its place).
+pub(crate) fn op_ref(op: &SyncOp, own: &[u8; 32]) -> OwnRef {
+    match syncstore::key_of(&op.id, &op.body, own) {
+        Some(key) => OwnRef::Op { kind: op.body.kind(), key },
+        None => OwnRef::Round,
+    }
+}
+
+/// One send of the newest `AksUpdate` to an own device that is behind the own set.
+pub(crate) struct AksOut {
+    pub device: Dev,
+    pub evs: Vec<SEv>,
+    /// The live link to it: the send goes there as `Flow` frames, under no tag at all.
+    pub link: Option<u64>,
+    /// What it knows: with no link, the send's rows go under this key's device tag.
+    pub tag_key: SecretKey32,
+    /// The first send of this set to it: rows of an older one are not needed any more.
+    pub first: bool,
+}
+
+/// The newest `AksUpdate` to the own devices behind the own set (`aks_lag`), in this run.
+#[derive(Default)]
+struct AksSends {
+    /// The link it went on. A link that goes down may have taken it along.
+    link: BTreeMap<Dev, u64>,
+    /// Those it went to as bundles: these stay in the outbox, so a lost link needs none again.
+    bundled: BTreeSet<Dev>,
+    /// Those it went to in this iteration, and whether on a link alone: the commit notes both.
+    sent: Vec<(Dev, u64, bool)>,
+}
+
+impl AksSends {
+    /// The newest `AksUpdate` to each device of `behind` that is due for it (`up`: the live
+    /// link to it, if any): this set never went to
+    /// it, it showed that it lacks it, a link to it is up that has not carried it, the link that
+    /// did went down before any bundle was sent, or `AKS_AGAIN_EVERY_MS` has passed. What went on a
+    /// link alone in an earlier run counts as gone with it: that run may have stopped before it saw
+    /// that the link was dead.
+    #[allow(clippy::too_many_arguments)]
+    fn send(&mut self, store: &Store, account: &Account, dev: &mut Device, (behind, asked, up): (&BTreeMap<Dev, Lag>, &BTreeSet<Dev>, &BTreeMap<Dev, u64>), now: u64, rng: &mut dyn CryptoRng, sent: &mut Vec<Sent>, out: &mut Step) {
+        self.link.retain(|d, _| behind.contains_key(d));
+        self.bundled.retain(|d| behind.contains_key(d));
+        for (d, lag) in behind {
+            let first = lag.sent_ms.is_none();
+            if first {
+                self.link.remove(d);
+                self.bundled.remove(d);
+            }
+            let link = up.get(d).copied();
+            let due = first
+                || asked.contains(d)
+                || lag.sent_ms.is_some_and(|t| due::due(t, AKS_AGAIN_EVERY_MS, now))
+                || match link {
+                    Some(l) => self.link.get(d) != Some(&l),
+                    None => lag.on_link || self.link.contains_key(d) && !self.bundled.contains(d),
+                };
+            if !due || dev.active_session(&account.account_id, d).is_none() {
+                continue;
+            }
+            let Ok(Some((op, names))) = syncstore::aks_op(store, account) else { continue };
+            // a set made with a revocation stands there only beside the manifest it names, which
+            // the device may not have: that goes first
+            let mut evs = Vec::new();
+            if names > lag.manifest_version {
+                let Ok(Some((_, bytes))) = account::load_manifest(store, &account.account_id) else { continue };
+                let Ok(m) = dev.send_identity_to(&account.account_id, d, &ContentObject { ctype: ctype::MANIFEST, sent_ms: now, parents: Vec::new(), payload: bytes }, now, rng) else { continue };
+                evs = m;
+            }
+            let Some(update) = Repair::send(dev, d, &op, now, rng) else { continue };
+            evs.extend(update);
+            match link {
+                Some(l) => {
+                    self.link.insert(*d, l);
+                }
+                None => {
+                    self.link.remove(d);
+                    self.bundled.insert(*d);
+                }
+            }
+            // the op that waited for it, if any, has gone with this
+            sent.push(Sent { peer: *d, kind: sync_kind::AKS_UPDATE, key: account.account_id.to_vec(), seen: Some(op.id) });
+            self.sent.push((*d, now, link.is_some() && !self.bundled.contains(d)));
+            out.aks.push(AksOut { device: *d, evs, link, tag_key: SecretKey32::from_bytes(*lag.tag_key.expose_secret()), first });
+        }
+    }
 }
 
 /// The repair's state for one loaded account.
@@ -91,17 +221,20 @@ pub(crate) struct Repair {
     /// The lists in [`Step::link`] not released yet: (link, own device, kind). A list whose link
     /// goes down first never leaves, so its stop is lifted ([`RepairMemory::list_not_sent`]).
     held: Vec<(u64, Dev, u8)>,
+    aks: AksSends,
+    /// Own devices that sent the own set held here and wait for a digest that shows it.
+    confirm: BTreeSet<Dev>,
     alive_ms: u64,
     daily_ms: u64,
     shrink_ms: u64,
 }
 
-fn setting_u64(store: &Store, key: &str) -> Option<u64> {
+pub(crate) fn setting_u64(store: &Store, key: &str) -> Option<u64> {
     let v: Vec<u8> = store.conn().query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).ok()?;
     Some(u64::from_be_bytes(v.as_slice().try_into().ok()?))
 }
 
-fn set_setting_u64(store: &mut Store, key: &str, v: u64) {
+pub(crate) fn set_setting_u64(store: &mut Store, key: &str, v: u64) {
     let _ = store.transaction(|tx, _| Ok(tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", hp_store::sql::params![key, &v.to_be_bytes()[..]])?));
 }
 
@@ -127,6 +260,8 @@ impl Repair {
             sent: Vec::new(),
             draining: BTreeSet::new(),
             held: Vec::new(),
+            aks: AksSends::default(),
+            confirm: BTreeSet::new(),
             alive_ms: alive.unwrap_or(0),
             daily_ms: daily,
             shrink_ms: 0,
@@ -181,6 +316,25 @@ impl Repair {
         }
     }
 
+    /// M5a §4.6: live link `link` is proven to be to own device `d`, on a LAN too. It counts as any
+    /// link to that device, but its digest waits until `digest_ms`. The own key set goes on it
+    /// at once if that device is behind it ([`AksSends`]).
+    pub fn own_link(&mut self, d: Dev, link: u64, now: u64, digest_ms: u64) {
+        let had = self.wanted.contains_key(&d);
+        self.up(d, link, now);
+        if !had && let Some(t) = self.wanted.get_mut(&d) {
+            *t = digest_ms;
+        }
+    }
+
+    /// The proof of `link`, which stays up, ended. A link to a node known as that device's by its
+    /// presence ([`Self::own_node`]) still counts.
+    pub fn own_link_ended(&mut self, link: u64, now: u64) {
+        if !self.link_node.get(&link).is_some_and(|n| self.node_dev.contains_key(n)) {
+            self.drop_link(link, now);
+        }
+    }
+
     /// "A link to that device comes up" (§4.4): the first live link to it is the trigger, a
     /// second one beside it is not. The digest goes once its pending ops have gone.
     fn up(&mut self, d: Dev, link: u64, now: u64) {
@@ -197,6 +351,10 @@ impl Repair {
 
     pub fn link_down(&mut self, link: u64, now: u64) {
         self.link_node.remove(&link);
+        self.drop_link(link, now);
+    }
+
+    fn drop_link(&mut self, link: u64, now: u64) {
         let mut gone = None;
         for (d, l) in self.links.iter_mut() {
             if l.remove(&link).is_some() && l.is_empty() {
@@ -241,9 +399,10 @@ impl Repair {
         self.links.get(d).and_then(|l| l.values().min().copied())
     }
 
-    /// The live link to `d` a list goes on: the newest (two links to one device are crossing
-    /// dials, and the older is the one retired).
-    fn list_link(&self, d: &Dev) -> Option<u64> {
+    /// The live link to `d` a list goes on, and what was read with receipts off (§4.1): the newest
+    /// (two links to one device are crossing dials, and the older is the one retired). Only a link
+    /// whose node is known as that device's by its signed presence ([`Self::own_node`]).
+    pub fn list_link(&self, d: &Dev) -> Option<u64> {
         self.links.get(d).and_then(|l| l.iter().max_by_key(|(id, at)| (**at, **id)).map(|(id, _)| *id))
     }
 
@@ -261,6 +420,12 @@ impl Repair {
         list_route(self.linked(d), self.link_gone.get(d).copied().unwrap_or(self.started_ms), now)
     }
 
+    /// A digest or list to own device `d` was dropped before it got there: the round starts anew.
+    pub fn round_again(&mut self, d: &Dev, now: u64) {
+        self.mem.forget(d);
+        self.wanted.entry(*d).or_insert(now);
+    }
+
     /// A revoked own device is forgotten.
     pub fn forget(&mut self, d: &Dev) {
         self.mem.forget(d);
@@ -268,6 +433,10 @@ impl Repair {
         self.link_gone.remove(d);
         self.wanted.remove(d);
         self.held.retain(|(_, x, _)| x != d);
+        self.confirm.remove(d);
+        self.aks.link.remove(d);
+        self.aks.bundled.remove(d);
+        self.aks.sent.retain(|(x, ..)| x != d);
         self.node_dev.retain(|_, v| v != d);
     }
 
@@ -283,6 +452,12 @@ impl Repair {
     /// deletes their rows (`clear`).
     pub fn take_sent(&mut self) -> Vec<Sent> {
         std::mem::take(&mut self.sent)
+    }
+
+    /// The devices the newest `AksUpdate` went to in this iteration, when, and whether on a link
+    /// alone: the commit of its rows notes it (`aks_lag::mark_sent`).
+    pub fn take_aks_sent(&mut self) -> Vec<(Dev, u64, bool)> {
+        std::mem::take(&mut self.aks.sent)
     }
 
     /// In the commit's transaction.
@@ -306,8 +481,11 @@ impl Repair {
 
     /// The repair's work for this iteration, after the commit: the triggers that came due, the
     /// `SYNC`s heard, the waiting ops of each own device a session can reach, then the digests
-    /// that may go.
-    pub fn step(&mut self, store: &mut Store, account: &Account, dev: &mut Device, now: u64, rng: &mut dyn CryptoRng) -> Step {
+    /// that may go. An own device that is behind the own address key set gets nothing but the
+    /// newest `AksUpdate` until it confirms the set (`aks_lag`): its waiting ops and digests stay,
+    /// and what does go to it as a row waits in the outbox (`address_of`). With `aks_wait` not
+    /// even that: a revocation's manifest is not committed yet, or its op not made (R1).
+    pub fn step(&mut self, store: &mut Store, account: &Account, dev: &mut Device, aks_wait: bool, now: u64, rng: &mut dyn CryptoRng) -> Step {
         let mut out = Step::default();
         // a time set under a clock that ran fast (Stand-in's review of 6b, point 2): a "next"
         // time past its period and the skew ahead is due now; a link that went down "ahead"
@@ -345,13 +523,28 @@ impl Repair {
             self.shrink_ms = now.saturating_add(SHRINK_EVERY_MS);
             let _ = syncstore::shrink(store, hk, now);
         }
+        // the own devices behind the own set, and those that asked for it by what they sent
+        let mut behind = Self::behind(store, &others);
+        let mut asked: BTreeSet<Dev> = BTreeSet::new();
         // what own devices sent
         for (peer, payload) in std::mem::take(&mut self.inbox) {
             let route = self.route(&peer, now);
             let Ok(a) = syncstore::receive(store, hk, &own, &mut self.mem, peer, &payload, route, now, rng) else { continue };
+            if a.confirm || a.caught_up {
+                behind = Self::behind(store, &others);
+                out.caught_up |= a.caught_up;
+            }
             out.effects.extend(a.effects);
             out.mailbox.push(a.mailbox);
+            out.contacts.extend(a.contact);
+            if a.confirm {
+                self.confirm.insert(peer);
+            }
             for op in &a.send {
+                if op.body.kind() == sync_kind::AKS_UPDATE && behind.contains_key(&peer) {
+                    asked.insert(peer);
+                    continue;
+                }
                 // a list on the live-link route goes on that link only, never as a bundle (orch:
                 // the seven-day path is the only way a list reaches a mailbox); with no link to
                 // name, it is not sent
@@ -370,16 +563,30 @@ impl Repair {
                         self.held.push((l, peer, kind));
                         out.link.push((l, evs));
                     }
-                    (Some(evs), None) => out.evs.extend(evs),
+                    (Some(evs), None) => out.bundle(op_ref(op, &own.account), evs),
                     // not sent: its stop is lifted, as for one dropped with its link
                     (None, Some((_, kind))) => self.mem.list_not_sent(peer, kind),
                     (None, None) => {}
                 }
             }
         }
+        // the own devices that wait to see that this one holds the set they sent: a digest at once,
+        // outside the pace, unless the set still waits here for its manifest
+        if !self.confirm.is_empty() && !syncstore::aks_waits(store.conn(), &own.account).unwrap_or(true) {
+            for d in std::mem::take(&mut self.confirm) {
+                if others.contains(&d) {
+                    out.bundle(OwnRef::Round, Self::digest(store, hk, &own, dev, &d, now, rng));
+                }
+            }
+        }
+        // the newest own set, to each device that is behind it
+        if !aks_wait {
+            let up: BTreeMap<Dev, u64> = behind.keys().filter_map(|d| Some((*d, self.list_link(d)?))).collect();
+            self.aks.send(store, account, dev, (&behind, &asked, &up), now, rng, &mut self.sent, &mut out);
+        }
         // the waiting ops, to each own device a session can reach
         for d in &others {
-            if self.draining.contains(d) || dev.active_session(&own.account, d).is_none() {
+            if behind.contains_key(d) || self.draining.contains(d) || dev.active_session(&own.account, d).is_none() {
                 continue;
             }
             let Ok(w) = syncstore::waiting(store, d) else { continue };
@@ -390,7 +597,7 @@ impl Repair {
             for x in w {
                 if let Some(op) = &x.op {
                     match Self::send(dev, d, op, now, rng) {
-                        Some(evs) => out.evs.extend(evs),
+                        Some(evs) => out.bundle(op_ref(op, &own.account), evs),
                         // not sent: its row stays for the next drain
                         None => continue,
                     }
@@ -405,7 +612,11 @@ impl Repair {
                 self.wanted.remove(&d);
                 continue;
             }
-            if dev.active_session(&own.account, &d).is_none() {
+            // the wait after a proof (§4.6), bounded in case the clock is set back meanwhile
+            if since > now && since - now <= PROOF_WAIT_MAX_MS {
+                continue;
+            }
+            if behind.contains_key(&d) || dev.active_session(&own.account, &d).is_none() {
                 continue;
             }
             let queued = self.sent.iter().filter(|s| s.peer == d).count();
@@ -415,17 +626,24 @@ impl Repair {
             }
             self.wanted.remove(&d);
             if self.mem.start_digest(d, now) {
-                out.evs.extend(Self::digest(store, hk, &own, dev, &d, now, rng));
+                out.bundle(OwnRef::Round, Self::digest(store, hk, &own, dev, &d, now, rng));
             }
         }
         // a digest held back by the pace, or due after a cut, when the hour ends (with a link up)
         let links = &self.links;
         for d in self.mem.take_due(now, |p| links.get(p).is_some_and(|l| !l.is_empty())) {
-            if others.contains(&d) && dev.active_session(&own.account, &d).is_some() && self.mem.start_digest(d, now) {
-                out.evs.extend(Self::digest(store, hk, &own, dev, &d, now, rng));
+            if behind.contains_key(&d) {
+                self.wanted.entry(d).or_insert(now);
+            } else if others.contains(&d) && dev.active_session(&own.account, &d).is_some() && self.mem.start_digest(d, now) {
+                out.bundle(OwnRef::Round, Self::digest(store, hk, &own, dev, &d, now, rng));
             }
         }
         out
+    }
+
+    /// The own devices behind the own set, of those the manifest lists.
+    fn behind(store: &Store, others: &[Dev]) -> BTreeMap<Dev, Lag> {
+        aks_lag::lagging(store).unwrap_or_default().into_iter().filter(|l| others.contains(&l.device)).map(|l| (l.device, l)).collect()
     }
 
     fn digest(store: &Store, hk: &SyncHashKey, own: &OwnDevices, dev: &mut Device, d: &Dev, now: u64, rng: &mut dyn CryptoRng) -> Vec<SEv> {

@@ -63,7 +63,7 @@ fn q3_nothing_stays_queued_for_a_dropped_device() {
     for (d, n) in [(b.account.device.device_id, 1u8), (x.device_id, 2)] {
         a.store
             .conn()
-            .execute("INSERT INTO outbox (envelope, to_account, to_device, created_ms, kind, expiry_ms) VALUES (?1, ?2, ?3, 5, 0, 99)", params![&[n; 408][..], &bid[..], &d[..]])
+            .execute("INSERT INTO outbox (envelope, to_account, to_device, created_ms, kind, expiry_ms) VALUES (?1, ?2, ?3, 5, 0, 99)", params![&[n; 400][..], &bid[..], &d[..]])
             .unwrap();
     }
     let keys = b.account.aik(&b.store, &mut b.vault, &mut NoAuth).unwrap();

@@ -15,6 +15,7 @@
 //! - [`sync`]: own-device sync rules: clock, sender, last writer wins, block against unblock (M5a §4.2).
 //! - [`syncrepair`]: lost sync ops: key hash, digests, lists, what to re-send, pace (M5a §4.4).
 //! - [`syncstore`]: own-device sync and the lost-op repair over the store (M5a §4.2 to §4.4).
+//! - [`pair`]: the pair-key proof by which own devices recognise each other on a link (M5a §4.6).
 //! - [`names`], [`safety`]: display names and the safety code.
 //! - [`account`]: everything above persisted through `hp-store`.
 
@@ -23,8 +24,11 @@
 
 pub mod account;
 pub mod aks;
+pub mod aks_lag;
 pub mod backup;
 pub mod beacon;
+pub mod devhistory;
+pub mod covers;
 pub mod devlink;
 pub mod devstate;
 pub mod due;
@@ -37,6 +41,8 @@ pub mod mailbox;
 pub mod mailbox_store;
 pub mod manifest;
 pub mod names;
+pub mod own_again;
+pub mod pair;
 pub mod prekey;
 pub mod reintro;
 pub mod safety;

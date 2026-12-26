@@ -4,7 +4,7 @@
 use std::fmt;
 
 /// The API version (M3 spec §7.1): a changed field bumps it; new commands and events do not.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -149,6 +149,41 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// Why a device link failed (M5a §2.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkFailure {
+    Declined,
+    WrongDigits,
+    AuthRefused,
+    Timeout,
+    TooManyDevices,
+    BadAccount,
+    /// Something malformed, unknown or out of order.
+    BadRecord,
+    /// Another device knew the code.
+    CodeSeenTwice,
+    BadCommit,
+    BadMac,
+    Cancelled,
+    Internal,
+    /// N: no answer to the code (expired or used).
+    CodeExpired,
+    /// N: no hint could be reached.
+    Unreachable,
+    /// N: the new store could not be made.
+    Storage,
+    /// N: E never confirmed `Stored` within `HISTORY_RESUME`; nothing is kept.
+    NotConfirmed,
+}
+
+/// A stage of a device link, for progress (M5a §8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkStage {
+    WaitingForDigits,
+    SendingAccount,
+    Storing,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Command {
@@ -188,8 +223,52 @@ pub enum Command {
     /// The app is in the foreground (true) or not (M4: the knock is polled every
     /// `KNOCK_POLL_FAST` in the foreground, unless metered, Paused or in battery saver).
     Foreground(bool),
+    /// M5a §2.1 (E): show a code for linking a new device (`Event::LinkCode`).
+    LinkDevice,
+    /// M5a §2.2 (N, a node without an account): join the account whose code this is, with the
+    /// label the user gives this device. The vault's passphrase is the node's (`NodeOptions`).
+    JoinWithCode { code: Secret, label: String },
+    /// M5a §2.4 (N): accept or decline the account shown (`Event::LinkAccount`).
+    ConfirmJoin { accept: bool },
+    /// M5a §2.4 (E): the six digits shown on the new device, typed on this one; the user
+    /// authentication is the platform's, as for `ShowPhrase`.
+    ConfirmLink { digits: u32, copy_history: bool },
+    /// M5a §2.6 (either side): stop a link before its commit point.
+    CancelLink,
+    /// Tests only (`sim`, the simulator's step 8 tests): closes the link the device link runs on,
+    /// as a drop would, so a resume can be measured. Never in a production build (the `sim`
+    /// guard in `hp-cli`'s tests).
+    #[cfg(feature = "sim")]
+    DropDevlinkLink,
+    /// Tests only (`sim`, as above): `false` closes every LAN link, as when the Wi-Fi goes; `true`
+    /// dials the peers of `Config::peers` again. Internet links are left alone.
+    #[cfg(feature = "sim")]
+    SimLan(bool),
     Shutdown,
 }
+
+/// What a reply answers. A reply carries only the id of that message, no text of it: the quote is
+/// made here, from this device's own copy. When that copy is edited, deleted or expires, or comes
+/// late, the reply's item is sent again (`Event::MessageChanged`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyTo {
+    /// The message as it is shown here (an edit shown in its place has its own id).
+    pub id: MessageId,
+    pub quote: Quote,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Quote {
+    /// The start of its text as it is now, after edits: at most `QUOTE_MAX` bytes.
+    Text { from_me: bool, text: String, edited: bool },
+    /// Deleted for everyone, or expired: nothing of its text is left here.
+    Deleted,
+    /// This device does not have it.
+    Unavailable,
+}
+
+/// A quote's text is cut at this many bytes, at a character's end.
+pub const QUOTE_MAX: usize = 64;
 
 /// One message as the UI shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,7 +278,8 @@ pub struct MessageItem {
     pub sent_ms: u64,
     /// The text (after edits); empty when deleted or expired.
     pub text: String,
-    pub reply_to: Option<(MessageId, String)>,
+    /// The message this one answers, as this device has it now.
+    pub reply_to: Option<ReplyTo>,
     pub preview: Option<Preview>,
     pub edited: bool,
     /// Deleted for everyone, or expired (disappearing).
@@ -242,13 +322,37 @@ pub enum ErrorKind {
     Busy,
 }
 
+/// What this device knows of the account that a contact request claims to be from (M1a §6.9). No
+/// request proves it; the requester's manifest does, after the request was accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestClaim {
+    /// No contact here.
+    New,
+    /// A contact's account: theirs with a new device, or somebody else in their name.
+    Contact,
+    /// A known account's, and false by the manifest held here.
+    Contradicted,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
     Started { api_version: u32, node_version: &'static str, has_account: bool },
     AccountReady { display_name: String },
     InviteCreated { id: i64, link: String },
-    ContactRequest { id: RequestId, display_name: String },
+    /// `claim`: what is known here of the account the request claims to be from. Before the user
+    /// accepts one that is not `New`, the app says that it is not proven, or false.
+    ContactRequest { id: RequestId, display_name: String, claim: RequestClaim },
+    /// M1a §6.9: a request on a single-use invite was accepted, as always, and claims to be from the
+    /// account of `conv`, which is a contact here (or was). Nothing of it shows there unless its
+    /// manifest proves the claim.
+    UnprovenContact { conv: ConvId, claim: RequestClaim },
+    /// M1a §6.9: an accepted request's claim to be from the account of `conv` is settled. `proven`:
+    /// that account's manifest lists its device, and what it wrote meanwhile shows there now. Not
+    /// proven: the manifest it sent doesn't fit, or none came in 7 days; all of it is gone, and
+    /// the contact, if there is one, is as it was.
+    ClaimSettled { conv: ConvId, proven: bool },
     ContactAdded { conv: ConvId, display_name: String },
     /// M4 §15.21: an invite was opened; `conv` is the inviter's conversation. Messages sent to it
     /// before the contact exists are first messages: queued until the request goes, then sent in
@@ -299,6 +403,29 @@ pub enum Event {
     /// `unreadable_rows`: stored messages whose content did not decode at this start, loaded
     /// without parents (z1; should stay 0 outside a bug).
     Stats { outbox: u32, built: u64, flow_sent: u64, commits: u32, busy_us: u64, own_off_anchor: u64, unreadable_rows: u64 },
+    /// M5a §2.1 (E): the code to show, in its text form.
+    LinkCode { code: Secret },
+    /// M5a §2.6 (E): the 8th wrong proof in this code's life; the code stays live.
+    LinkCodeAttacked,
+    /// M5a §2.4 (E): wrong digits; `left` tries remain.
+    LinkWrongDigits { left: u32 },
+    /// M5a §2.4 (N): the six digits to show; the user types them on the other device.
+    LinkDigits { digits: u32 },
+    /// M5a §2.4 (N, orch 2026-12-17): the account offered, after E's user typed the digits.
+    LinkAccount { account_name: String, existing_label: String, device_count: u8 },
+    LinkProgress { stage: LinkStage },
+    /// M5a §2.5 (E, the commit point): the new device is in the account, published.
+    DeviceAdded { device: DeviceId, label: String },
+    /// E: the new device confirmed. N: its store is in place and the account opened (then
+    /// `AccountReady`).
+    LinkDone { device: Option<DeviceId> },
+    LinkFailed { reason: LinkFailure },
+    /// The history copy ended; `complete` when every record arrived. On N after a link drop
+    /// that was not resumed, `complete` is false and N stays linked.
+    HistoryCopied { conversations: u32, complete: bool },
+    /// M5a §2.5 step 7 (E): the new device never confirmed; offer the user to remove it
+    /// (`RevokeDevice`, step 6a). `confirmed: true` withdraws the offer.
+    LinkUnconfirmed { device: DeviceId, confirmed: bool },
     /// The answer to `Shutdown`, and the last event: the links and the account's databases are closed.
     Stopped,
 }

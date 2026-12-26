@@ -443,8 +443,13 @@ class Harness:
             return b"\x01" + (b"\x01" + account if own else b"\x00") + c
 
         inline = all(ratchet.pieces_for(s.st, len(inline_dm(r))) is not None for r, s in plan if s is not None)
-        ptr_body = None
-        if not inline:
+        # chunks: sealed once for the peer's devices, and once more under a ck of its own for each
+        # own other device (orch, issue #1, 7975901764), so that no chunk goes under two tags
+        ptr = {}
+        reader = lambda r: (r.account, r.device_id if r.account == D.account else None)
+        for r, s in plan:
+            if inline or s is None or reader(r) in ptr:
+                continue
             CK = D.rng.draw(32)
             self.rec(D, "KEY", "ck", CK.hex())
             K_c = prims.derive(SESSION_CONTENT, CK, 32)
@@ -454,18 +459,19 @@ class Harness:
                 data = c[CONTENT_CHUNK_DATA_LEN * i:CONTENT_CHUNK_DATA_LEN * (i + 1)].ljust(CONTENT_CHUNK_DATA_LEN, b"\0")
                 head = b"\x01\x02" + content_id + u16(i) + u16(count)
                 self.emit(D, head + prims.aead_seal(K_c, bytes(8) + u32(i), head, data))
-            ptr_body = CK + prims.blake3(c) + u32(len(c)) + u16(count)
+            ptr[reader(r)] = CK + prims.blake3(c) + u32(len(c)) + u16(count)
         for r, s in plan:
             if s is None:
                 self.rec(D, "NOSESSION", r.name)
                 continue
-            if s.status == "initiated" and self.now - s.setup_last_emit_ms >= SETUP_RESEND:
+            # not to an own device: there the node decides (M1b §3.7 rule 5; orch, 7976020374)
+            if r.account != D.account and s.status == "initiated" and self.now - s.setup_last_emit_ms >= SETUP_RESEND:
                 for f in s.setup_frags:
                     self.emit(D, f)
                 s.setup_last_emit_ms = self.now
             own = r.account == D.account
             flags = b"\x01" + account if own else b"\x00"
-            dm = (b"\x01" + flags + c) if inline else (b"\x02" + flags + ptr_body)
+            dm = (b"\x01" + flags + c) if inline else (b"\x02" + flags + ptr[reader(r)])
             n = ratchet.pieces_for(s.st, len(dm))
             assert n is not None
             recs = []

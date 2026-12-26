@@ -1,0 +1,40 @@
+hushpeer-m1-script 1
+name unchecked_limits
+seed 804
+now 1764000000000
+device A1 account a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 device_id 11111111111111111111111111111111 dik_seed 2121212121212121212121212121212121212121212121212121212121212121 spk_id 1 spk_seed 3131313131313131313131313131313131313131313131313131313131313131
+device B1 account b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2 device_id 13131313131313131313131313131313 dik_seed 2323232323232323232323232323232323232323232323232323232323232323 spk_id 7 spk_seed 3333333333333333333333333333333333333333333333333333333333333333
+# 64 fragments of one object from one link, 4 for each index; then no more, but another link has room
+1764000000001 pieces B1 object 78dde6e5fd29f054 count 33 pieces 1-16 wrong 01 via link 1
+1764000000002 pieces B1 object 78dde6e5fd29f054 count 33 pieces 1-16 wrong 02 via link 1
+1764000000003 pieces B1 object 78dde6e5fd29f054 count 33 pieces 1-16 wrong 03 via link 1
+1764000000004 pieces B1 object 78dde6e5fd29f054 count 33 pieces 1-16 wrong 04 via link 1
+1764000000005 pieces B1 object 78dde6e5fd29f054 count 33 pieces 16-17 via link 1
+1764000000006 pieces B1 object 78dde6e5fd29f054 count 33 pieces 16-17 via link 2
+1764000000006 pending B1
+# with fragment 0 all that is made up goes; what found no room comes again
+1764000000007 pieces B1 object 78dde6e5fd29f054 count 33 pieces 1 via link 3
+1764000000007 pending B1
+1764000000008 pieces B1 object 78dde6e5fd29f054 count 33 pieces 17-32 via link 1
+1764000000008 pending B1
+# times: every kept fragment is new for 72 h, a second one for an index too, and after 144 h it ends all the same
+1764000000009 pieces B1 object 4a933118cebcdd57 count 33 pieces 1-1 via link 1
+1764000000009 pieces B1 object 1c487b4ba04fca5a count 33 pieces 1-1 via link 1
+1764172800009 pieces B1 object 4a933118cebcdd57 count 33 pieces 1-1 wrong 01 via link 1
+1764259200010 tick B1
+1764259200010 pending B1
+1764403200010 pieces B1 object 4a933118cebcdd57 count 33 pieces 1-1 wrong 02 via link 1
+1764518400009 tick B1
+1764518400009 pending B1
+1764518400010 tick B1
+1764518400010 pending B1
+# the times of a merged object: its first is the earliest that stays, whoever brought an earlier one that doesn't
+1764518400011 pieces B1 object edfdc57e71e2b75d count 33 pieces 1-1 wrong 01 via link 1
+1764554400011 pieces B1 object edfdc57e71e2b75d count 33 pieces 2-2 via link 2
+1764734400011 pieces B1 object edfdc57e71e2b75d count 33 pieces 1 via link 3
+1764878400011 pieces B1 object edfdc57e71e2b75d count 33 pieces 3-3 via link 2
+1765022400011 pieces B1 object edfdc57e71e2b75d count 33 pieces 4-4 via link 2
+1765072800011 tick B1
+1765072800011 pending B1
+1765072800012 tick B1
+1765072800012 pending B1

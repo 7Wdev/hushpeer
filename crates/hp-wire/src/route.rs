@@ -338,6 +338,7 @@ pub struct Hello {
     pub metered: bool,
     /// 0 unknown, 1 low, 2 mid, 3 high.
     pub battery: u8,
+    /// 0: takes no foreign bundle (paused, or full). Any other value: it does. Senders write 1.
     pub store_free_kib: u32,
 }
 

@@ -22,7 +22,7 @@ use hp_wire::session::ctype;
 use hp_wire::Manifest;
 use rand_core::CryptoRng;
 
-use crate::account::{accept_manifest_in, check_revocation, load_manifest, txn, Account, Cause, IdentityEvent};
+use crate::account::{accept_manifest_in, check_revocation, load_manifest, txn, Account, IdentityEvent};
 use crate::error::{IdentityError, Result};
 use crate::manifest::ManifestDecision;
 
@@ -66,7 +66,7 @@ pub fn base(store: &Store, account: &Account) -> Result<(Manifest, [u8; 32])> {
 /// changed meanwhile. No key, session or row goes, and no address key set is made: one made by a
 /// device outside the manifest never wins (§4.3), so a remaining device rotates ([`take`]).
 pub fn commit(store: &mut Store, account: &Account, base: &[u8; 32], manifest: &[u8], now_ms: u64) -> Result<()> {
-    let version = check_revocation(store, account, &account.device.device_id, base, manifest)?;
+    let version = check_revocation(store, account, &account.device.device_id, base, manifest)?.version;
     let mhash = hash(manifest);
     txn(store, |tx, _| {
         tx.execute(
@@ -201,7 +201,7 @@ impl Drop for Receipt {
 }
 
 /// [`Receipt`] as its outbox row holds it.
-pub(crate) struct SealedReceipt {
+struct SealedReceipt {
     envelope: [u8; ENVELOPE_LEN],
     ack_sealed: Vec<u8>,
     tag: [u8; 8],
@@ -226,20 +226,17 @@ pub fn take(store: &mut Store, account: &Account, bytes: &[u8], leaver: &[u8; DE
     let row_key = &hash(&receipt.envelope)[..16];
     let ack_sealed = store.sealer().seal(rng, "outbox", "ack_secret_sealed", row_key, &receipt.ack_secret)?;
     let sealed = SealedReceipt { envelope: receipt.envelope, ack_sealed, tag: receipt.tag };
-    accept_manifest_in(store, bytes, Some(&account.account_id), Cause::Leave(leaver, &sealed), now_ms)
+    let version = Manifest::decode(bytes)?.version;
+    accept_manifest_in(store, bytes, Some(&account.account_id), None, now_ms, |tx| take_over(tx, version, &sealed, now_ms))
 }
 
 /// The rest of [`take`], in the transaction that stores the manifest (`version`).
-pub(crate) fn take_over(tx: &Transaction<'_>, version: u64, leaver: &[u8; DEVICE_ID_LEN], receipt: &SealedReceipt, now_ms: u64) -> Result<()> {
+fn take_over(tx: &Transaction<'_>, version: u64, receipt: &SealedReceipt, now_ms: u64) -> Result<()> {
     tx.execute(
         "INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
         [version as i64],
     )?;
     tx.execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
-    let links = "SELECT invite_id FROM invite WHERE state = 1 AND kind = 1 AND creator_device_id = ?1";
-    tx.execute(&format!("DELETE FROM invite_prekey WHERE invite_id IN ({links})"), [&leaver[..]])?;
-    tx.execute(&format!("DELETE FROM request WHERE invite_id IN ({links})"), [&leaver[..]])?;
-    tx.execute("UPDATE invite SET state = 4, seed_sealed = x'', bundle_sealed = x'', access_key_sealed = NULL WHERE state = 1 AND kind = 1 AND creator_device_id = ?1", [&leaver[..]])?;
     // no destination: the leaver is no device of the account any more, so its rows are deleted
     // (`delete_device_state`), and nothing addresses it but this tag
     tx.execute(

@@ -56,7 +56,7 @@ pub fn body(k: InviteKind) -> RequestBody {
     RequestBody {
         requester_id: pat(11),
         name: b"Bob".to_vec(),
-        reply_tag: if reusable { pat(12) } else { [0; 8] },
+        reply_key: pat(12),
         access_mac: if reusable { Some(pat(13)) } else { None },
         tokens: if reusable { (0..48).map(|i| pat::<16>(i as u8)).collect() } else { vec![] },
     }
@@ -106,7 +106,10 @@ fn golden_requests() {
     for (name, k) in [("request_body_single", InviteKind::SingleUse), ("request_body_reusable", InviteKind::Reusable)] {
         let b = body(k);
         let v = golden(name, &b.encode(k).unwrap());
-        assert_eq!(v.len(), 912);
+        assert_eq!(v.len(), REQUEST_BODY_LEN);
+        // for either kind of link, and never zero (M1a §6.6)
+        assert_eq!(v[99..131], b.reply_key);
+        assert!(RequestBody { reply_key: [0; 32], ..b.clone() }.encode(k).is_err());
         assert_eq!(RequestBody::decode(&v, k).unwrap(), b);
     }
 }
@@ -239,24 +242,29 @@ fn rejects_requests() {
     }
     let r = body(InviteKind::Reusable).encode(InviteKind::Reusable).unwrap();
     let s = body(InviteKind::SingleUse).encode(InviteKind::SingleUse).unwrap();
-    // the body of one kind is not valid as the other
-    assert_eq!(kind(RequestBody::decode(&r, InviteKind::SingleUse)), ErrorKind::OutOfRange(Field::ReplyTag));
-    assert_eq!(kind(RequestBody::decode(&s, InviteKind::Reusable)), ErrorKind::OutOfRange(Field::ReplyTag));
+    // the body of one kind is not valid as the other: only a reusable link's has tokens
+    assert_eq!(kind(RequestBody::decode(&r, InviteKind::SingleUse)), ErrorKind::OutOfRange(Field::TokenCount));
+    assert_eq!(kind(RequestBody::decode(&s, InviteKind::Reusable)), ErrorKind::OutOfRange(Field::TokenCount));
+    for (b, k) in [(&r, InviteKind::Reusable), (&s, InviteKind::SingleUse)] {
+        let mut b = b.clone();
+        b[99..131].fill(0);
+        assert_eq!(kind(RequestBody::decode(&b, k)), ErrorKind::OutOfRange(Field::ReplyTag), "no reply key");
+    }
     let m = |src: &[u8], off: usize, v: u8, k: InviteKind| {
         let mut b = src.to_vec();
         b[off] = v;
         RequestBody::decode(&b, k)
     };
     assert_eq!(kind(m(&r, 34, 65, InviteKind::Reusable)), ErrorKind::OutOfRange(Field::Name));
-    assert_eq!(kind(m(&r, 107, 2, InviteKind::Reusable)), ErrorKind::ReservedNonZero);
-    assert_eq!(kind(m(&s, 108, 1, InviteKind::SingleUse)), ErrorKind::PaddingNonZero); // mac without flag
-    assert_eq!(kind(m(&r, 140, 47, InviteKind::Reusable)), ErrorKind::OutOfRange(Field::TokenCount));
-    assert_eq!(kind(m(&s, 141, 1, InviteKind::SingleUse)), ErrorKind::PaddingNonZero);
-    assert_eq!(kind(m(&s, 911, 1, InviteKind::SingleUse)), ErrorKind::PaddingNonZero);
+    assert_eq!(kind(m(&r, 131, 2, InviteKind::Reusable)), ErrorKind::ReservedNonZero);
+    assert_eq!(kind(m(&s, 132, 1, InviteKind::SingleUse)), ErrorKind::PaddingNonZero); // mac without flag
+    assert_eq!(kind(m(&r, 164, 47, InviteKind::Reusable)), ErrorKind::OutOfRange(Field::TokenCount));
+    assert_eq!(kind(m(&s, 165, 1, InviteKind::SingleUse)), ErrorKind::PaddingNonZero);
+    assert_eq!(kind(m(&s, 935, 1, InviteKind::SingleUse)), ErrorKind::PaddingNonZero);
     // token count 0 on a reusable link
     let mut b = r.clone();
-    b[140] = 0;
-    b[141..909].fill(0);
+    b[164] = 0;
+    b[165..933].fill(0);
     assert_eq!(kind(RequestBody::decode(&b, InviteKind::Reusable)), ErrorKind::OutOfRange(Field::TokenCount));
 }
 
@@ -336,7 +344,7 @@ fn rejects_aks_and_vault() {
 #[test]
 fn new_decoders_never_panic_on_noise() {
     let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
-    for len in [0usize, 1, 2, 30, 92, 278, 310, 318, 330, 342, 350, 912, 7143, 7185] {
+    for len in [0usize, 1, 2, 30, 92, 278, 310, 318, 330, 342, 350, 936, 7143, 7185] {
         for _ in 0..200 {
             let v: Vec<u8> = (0..len)
                 .map(|_| {

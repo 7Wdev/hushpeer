@@ -47,6 +47,17 @@ impl LateStamps {
         FirstPostage { late: self.clone(), n }
     }
 
+    /// Whether no first postage is being minted or queued.
+    pub(crate) fn idle(&self) -> bool {
+        self.state().first == 0
+    }
+
+    /// How many first postages are open.
+    #[cfg(test)]
+    pub(crate) fn open(&self) -> usize {
+        self.state().first
+    }
+
     /// Queues `rows`, due at `now`. Returns the worker to run, unless one is at work already.
     pub(crate) fn push(self: &Arc<Self>, rows: impl IntoIterator<Item = Row>, now: Instant) -> Option<Worker> {
         let mut st = self.state();

@@ -34,7 +34,7 @@ fn text(s: &str, sent_ms: u64) -> ContentObject {
     ContentObject { ctype: ctype::TEXT, sent_ms, parents: vec![], payload: s.as_bytes().to_vec() }
 }
 
-fn emits(ev: &[Event]) -> Vec<([u8; 408], Option<[u8; 16]>)> {
+fn emits(ev: &[Event]) -> Vec<([u8; 400], Option<[u8; 16]>)> {
     ev.iter().filter_map(|e| if let Event::Emit { envelope, to } = e { Some((*envelope, to.map(|t| t.device))) } else { None }).collect()
 }
 
@@ -137,7 +137,8 @@ fn a_long_message_is_forwarded_by_pointer() {
     let c = text(&"x".repeat(3000), 100);
     let (_, bytes) = w.b_writes(&c);
     let fwd = w.e.forward_to(&N, &B, &BD, &bytes, 20, &mut w.re).unwrap();
-    assert!(emits(&fwd).iter().any(|e| e.1.is_none()), "chunks for every reader");
+    let to = emits(&fwd);
+    assert!(to.len() > 2 && to.iter().all(|e| e.1 == Some(N)), "its chunks, for N alone (orch, issue #1, 7975901764)");
     let got = w.to(N, &fwd);
     assert_eq!(msgs(&got), vec![(B, message_id(&B, &BD, &bytes), bytes)]);
 }
@@ -260,4 +261,74 @@ fn rule_b_re_sends_with_the_same_id_to_the_named_devices_only() {
     let (_, from_b) = w.b_writes(&text("B's", 80));
     assert!(w.e.resend_to(&B, &from_b, &[b2.device_id], 90, &mut w.re).is_err());
     assert!(w.e.resend_to(&B, &text("never sent", 1).encode().unwrap(), &[b2.device_id], 90, &mut w.re).is_err());
+}
+
+/// A message sent while there was no session with an own device is the same message when its copy
+/// goes later: this device's own, with the same id, in the contact's conversation; and not a
+/// forward or a re-send, which claim another device. Only a message this device sent and holds,
+/// and only to a current own other device.
+#[test]
+fn a_copy_that_goes_later_to_an_own_device_is_the_same_message() {
+    let mut w = World::new();
+    let m = [9; 16];
+    let mut late = Device::new(A, m, XWingSecretKey::from_seed(SecretBytes::from_array([10; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([11; 32])));
+    late.known = vec![known(&w.e), known(&w.b)];
+    let mut rm = Drbg::new(7, "M");
+    w.e.known.push(known(&late));
+    for (k, len) in [(0u64, 20usize), (1, 3_000)] {
+        let c = text(&"x".repeat(len), 50 + k);
+        let ev = w.e.send_content(&B, &c, 50, &mut w.re).unwrap();
+        assert_eq!(ev.iter().any(|e| matches!(e, Event::NoSession { to } if to.device == m)), k == 0, "control");
+        let id = msgs(&ev)[0].1;
+        let bytes = c.encode().unwrap();
+        if k == 0 {
+            let none = w.e.copy_to_own(&m, &B, &bytes, 55, &mut w.re).unwrap();
+            assert!(emits(&none).is_empty(), "no session yet");
+            for (env, to) in emits(&w.e.setup(&known(&late), None, 60, &mut w.re).unwrap()) {
+                if to.is_none_or(|t| t == m) {
+                    late.deliver(1, &env, 60, &mut rm);
+                }
+            }
+        }
+        let out = w.e.copy_to_own(&m, &B, &bytes, 70, &mut w.re).unwrap();
+        assert!(msgs(&out).is_empty(), "the graph is not touched");
+        assert!(emits(&out).iter().all(|(_, to)| to.is_none_or(|t| t == m)), "that device only");
+        let mut got = Vec::new();
+        for (env, _) in emits(&out) {
+            got.extend(late.deliver(2, &env, 70, &mut rm));
+        }
+        assert_eq!(msgs(&got), vec![(B, id, bytes)], "{len} bytes: the same id, in B's conversation");
+        assert!(got.iter().any(|e| matches!(e, Event::Msg { from_peer: true, .. })), "E's own, no claim of another device");
+        let n = &late.graphs[&B].nodes[&id];
+        assert_eq!((n.sender_account, n.sender_device), (A, E));
+    }
+    let (_, from_b) = w.b_writes(&text("B's", 80));
+    assert!(w.e.copy_to_own(&m, &B, &from_b, 90, &mut w.re).is_err(), "a contact's message is forwarded, not copied");
+    let own = text("mine", 91);
+    let mine = own.encode().unwrap();
+    assert!(w.e.copy_to_own(&m, &B, &mine, 90, &mut w.re).is_err(), "never sent");
+    w.e.send_content(&B, &own, 91, &mut w.re).unwrap();
+    assert!(w.e.copy_to_own(&E, &B, &mine, 92, &mut w.re).is_err(), "not to itself");
+    assert!(w.e.copy_to_own(&[0x44; 16], &B, &mine, 92, &mut w.re).is_err(), "not to a device that is not listed");
+    assert!(w.e.copy_to_own(&m, &A, &mine, 92, &mut w.re).is_err(), "not in the own conversation");
+}
+
+/// An identity object to one device goes to that device of that account, although a contact lists
+/// a device with the same id (`send_identity_to`); nothing but identity objects goes that way.
+#[test]
+fn an_identity_object_to_one_device_names_its_account() {
+    let mut w = World::new();
+    // contact B claims a device with N's id
+    let mut claimed = known(&w.b);
+    claimed.device_id = N;
+    w.e.known.push(claimed);
+    let m = ContentObject { ctype: ctype::MANIFEST, sent_ms: 5, parents: vec![], payload: vec![7; 300] };
+    let to = |ev: &[Event]| ev.iter().filter_map(|e| match e { Event::Emit { to: Some(t), .. } => Some((t.account, t.device, true)), Event::NoSession { to: t } => Some((t.account, t.device, false)), _ => None }).collect::<std::collections::BTreeSet<_>>();
+    let own = w.e.send_identity_to(&A, &N, &m, 10, &mut w.re).unwrap();
+    assert_eq!(to(&own).into_iter().collect::<Vec<_>>(), vec![(A, N, true)]);
+    let b = w.e.send_identity_to(&B, &BD, &m, 10, &mut w.re).unwrap();
+    assert_eq!(to(&b).into_iter().collect::<Vec<_>>(), vec![(B, BD, true)]);
+    let n = w.e.send_identity_to(&B, &N, &m, 10, &mut w.re).unwrap();
+    assert_eq!(to(&n).into_iter().collect::<Vec<_>>(), vec![(B, N, false)], "B's device, not the own one");
+    assert!(w.e.send_identity_to(&B, &BD, &text("hello", 1), 10, &mut w.re).is_err());
 }
