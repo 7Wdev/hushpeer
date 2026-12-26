@@ -687,3 +687,123 @@ fn a_bound_lan_link_keeps_its_token_bucket() {
     let r = &n.live(A).router;
     assert_eq!((r.has_bucket(7), r.has_bucket(8)), (true, false));
 }
+
+/// What the engines do off their threads (bundles built, postage found) comes back to them here.
+struct Work([mpsc::UnboundedReceiver<EngineInput>; 2]);
+
+impl Work {
+    fn new(n: &mut Net) -> Work {
+        let w = [A, B].map(|i| {
+            let (me, r) = mpsc::unbounded_channel();
+            n.side(i).e.me = me;
+            let l = n.live(i);
+            l.building.clear();
+            l.building_env.clear();
+            l.building_direct.clear();
+            l.stamping.clear();
+            r
+        });
+        let mut w = Work(w);
+        w.done(n);
+        w
+    }
+    /// Nothing is being built any more, and what was built has gone.
+    fn done(&mut self, n: &mut Net) {
+        loop {
+            let mut any = false;
+            for i in [A, B] {
+                n.side(i).e.commit_and_release();
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !(n.live(i).building.is_empty() && n.live(i).stamping.is_empty()) && std::time::Instant::now() < end {
+                    match self.0[i].try_recv() {
+                        Ok(EngineInput::Tick) => {}
+                        Ok(x) => {
+                            n.side(i).e.input(x);
+                            n.side(i).e.commit_and_release();
+                            any = true;
+                        }
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    }
+                }
+            }
+            n.carry();
+            if !any {
+                return;
+            }
+        }
+    }
+}
+
+impl Net {
+    fn messages(&mut self, i: usize) -> i64 {
+        self.live(i).store.conn().query_row("SELECT count(*) FROM message WHERE content_type = 1", [], |r| r.get(0)).unwrap()
+    }
+    /// How long a text of engine `i`'s takes to the other one, up to two minutes.
+    fn text_takes(&mut self, w: &mut Work, i: usize, text: &str) -> u64 {
+        let (had, from, to) = (self.messages(1 - i), self.now(), conv_of(&self.key(1 - i).0));
+        self.side(i).e.input(EngineInput::Command(1, Command::SendText { conv: ConvId(to), text: text.into(), reply_to: None, preview: None }));
+        loop {
+            w.done(self);
+            let took = self.now() - from;
+            if self.messages(1 - i) > had || took >= 120_000 {
+                return took;
+            }
+            self.run(TICK);
+        }
+    }
+}
+
+/// Two contacts on one LAN, and a stranger there who comes on new links to B alone, with two junk
+/// frames on each. He uses up what B's unproven links may bring together, so B doesn't read A's
+/// offer. A has B's offer, and its own has gone: is the link bound at one end only, and what does
+/// that cost A's messages?
+#[test]
+fn a_stranger_who_uses_up_the_tries_leaves_no_link_bound_at_one_end() {
+    for stranger in [false, true] {
+        let mut n = Net::new(&format!("rb-one-end-{stranger}"), 900 + u64::from(stranger));
+        let mut w = Work::new(&mut n);
+        n.up(7, LinkKind::Lan);
+        if stranger {
+            // 64 links at once, then two new ones a second for 4 s
+            for k in 0..80u64 {
+                let at = if k < 64 { TICK } else { 2 * TICK + (k - 64) * TICK };
+                let says = vec![(at, junk(&mut n.rng)), (at, junk(&mut n.rng))];
+                let far = Far::Other(n.claims(None, 100 + k), says);
+                n.up_to(B, 100 + k, [100 + k as u8; 32], LinkKind::Lan, far);
+            }
+        }
+        n.run(5_000);
+        w.done(&mut n);
+        let (at_a, at_b) = (n.bound(A).len(), n.bound(B).len());
+        for k in 0..80u64 {
+            if stranger {
+                n.down(100 + k);
+            }
+        }
+        let took: Vec<u64> = (0..3).map(|k| n.text_takes(&mut w, A, &format!("text {k}"))).collect();
+        eprintln!("REVIEW stranger {stranger}: bound at A {at_a}, at B {at_b}; three texts of A's took {took:?} ms");
+        assert_eq!(at_a, at_b, "stranger {stranger}: bound at both ends or at none");
+        assert!(took.iter().all(|t| *t < 5_000), "stranger {stranger}: {took:?}");
+    }
+}
+
+/// B takes the binding away since A asks for too much, and A isn't told. What do A's next messages
+/// cost, long after?
+#[test]
+fn a_sender_whose_link_lost_its_binding_does_not_wait_with_every_message() {
+    let mut n = Net::new("rb-flood", 920);
+    let mut w = Work::new(&mut n);
+    let (an, bn) = (n.p.e.node, n.p.m.node);
+    n.found(A, bn);
+    n.found(B, an);
+    n.up(7, LinkKind::Internet);
+    n.run(4_000);
+    assert_eq!((n.bound(A).len(), n.bound(B).len()), (1, 1));
+    let before = n.text_takes(&mut w, A, "before");
+    n.live(B).handle_router(vec![ROut::Event(RouteEvent::Flooded { link: 7 })], 0, &mut TestRng::seeded(1));
+    n.carry();
+    n.run(60_000);
+    let took: Vec<u64> = (0..3).map(|k| n.text_takes(&mut w, A, &format!("after {k}"))).collect();
+    eprintln!("REVIEW flood: bound at A {}, at B {}; a text took {before} ms before, {took:?} ms after", n.bound(A).len(), n.bound(B).len());
+    assert!(took.iter().skip(1).all(|t| *t < 5_000), "{took:?}");
+}
