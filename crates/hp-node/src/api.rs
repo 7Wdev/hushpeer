@@ -388,6 +388,11 @@ pub enum Event {
     /// addresses or keys), e.g. `Dialed { tier: MappedUnverified, ok: true, ms: 21 }`.
     NetStage { stage: String },
     ContributionChanged { level: Contribution, reason: String },
+    /// M3 §5.2. `on`: the storage doesn't take what it should. Nothing is stored, sent or
+    /// acknowledged until it does; what was written last is kept and goes by itself. Commands that
+    /// change something are answered with `Error { Storage }`. An `Error` beside it says why. Sent
+    /// once with `on`, and once without when it works again.
+    StorageBlocked { on: bool },
     Error { command: Option<CommandId>, kind: ErrorKind, detail: String },
     /// Answer to `Stats`: outbox rows, bundles built so far, envelopes sent on links as Flow
     /// frames (typing).

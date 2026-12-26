@@ -315,6 +315,12 @@ pub const PQ_UNSEALED_CHAINS_MAX: u32 = 8;
 pub const HINT_WINDOW: u32 = 32;
 /// Ratchet envelopes held per device while no session opens them (M1b §6.5); 72 h each.
 pub const HELD_ENVELOPES_MAX: u32 = 1000;
+/// Inputs kept while the storage is blocked, to carry out afterwards (M3 §5.2): frames of a device
+/// link, invites found. Beyond that the link closes, and an invite is looked up again. Implementation.
+pub const BLOCKED_INPUTS_MAX: usize = 256;
+/// Bundles that came while the storage was blocked and are opened in one step afterwards (M3 §5.2).
+/// Implementation.
+pub const GIVEN_PER_STEP: usize = 64;
 /// Incomplete fragmented objects pending per device (M1b §6.4).
 pub const FRAGMENT_OBJECTS_MAX: u32 = 64;
 /// Of those, at most from the devices of one account over bound links, and from each other link

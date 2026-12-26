@@ -1138,11 +1138,17 @@ impl Device {
     }
 
     /// Takes the row changes made since the last call (D9). The driver writes them in the
-    /// transaction that also writes the engine state; if that transaction fails, the driver must
-    /// reload the device from the store.
+    /// transaction that also writes the engine state; if that transaction fails, it gives them back
+    /// ([`Device::give_rows_back`]).
     pub fn take_rows(&mut self) -> Vec<RowChange> {
         self.acks_of.clear();
         core::mem::take(&mut self.rows)
+    }
+
+    /// The transaction that should have written `rows` failed: they come before what changed since.
+    pub(crate) fn give_rows_back(&mut self, mut rows: Vec<RowChange>) {
+        rows.append(&mut self.rows);
+        self.rows = rows;
     }
 
     /// Restores a stored graph message (loading; records no row change).

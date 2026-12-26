@@ -1087,8 +1087,7 @@ pub fn revoke_invite(store: &mut Store, invite_id: i64, now_ms: u64) -> Result<(
         crate::syncstore::invite_revoked_in(tx, invite_id, now_ms)?;
         Ok(())
     })?;
-    store.note_key_deletion();
-    store.checkpoint(now_ms)?;
+    store.checkpoint_or_owe(now_ms);
     Ok(())
 }
 
@@ -3243,8 +3242,7 @@ pub fn commit_revocation(store: &mut Store, account: &Account, device_id: &[u8; 
         delete_device_state(tx, &account.account_id, device_id)?;
         Ok(())
     })?;
-    store.note_key_deletion();
-    store.checkpoint(now_ms)?;
+    store.checkpoint_or_owe(now_ms);
     Ok(Revocation { manifest, aks: new.set, notify, mailbox_asks, revoked_invites, replaced_links })
 }
 
@@ -3561,7 +3559,7 @@ pub fn restore_v2(store: &mut Store, account: &Account, keys: &AccountKeys, back
     for b in &backup.blocks {
         crate::mailbox_store::drop_owner_bucket(store, &b.account_id);
     }
-    store.checkpoint(now_ms)?;
+    store.checkpoint_or_owe(now_ms);
     Ok(RestoredV2 { manifest, old_aks_version: v, old_listen_until_epoch: old_until, aks: new.set, contacts: order, mailbox_asks, left_out: backup.left_out })
 }
 

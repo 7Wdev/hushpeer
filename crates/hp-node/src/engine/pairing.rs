@@ -261,7 +261,7 @@ impl Live {
     fn own_link_unproven(&mut self, l: u64, now: u64, rng: &mut dyn CryptoRng) {
         let Some(key) = self.bound.remove(&l) else { return };
         self.repair.own_link_ended(l, now);
-        self.sync_frames.retain(|(x, _)| *x != l);
+        self.drop_lists(l);
         self.share_bound();
         self.router_bound(now, rng);
         self.lost_bound.insert(l, (key, now));
