@@ -188,6 +188,11 @@ fn the_manifest_waits_for_every_device_that_stays_and_for_unread_messages() {
     c.execute("DELETE FROM outbox", []).unwrap();
     c.execute("DELETE FROM forward_out", []).unwrap();
     assert!(ready(&a, now), "their rows expired");
+    // but the app hears of those that nobody has: written at most a bundle's life before the leave
+    // (their rows can expire while it waits), and of no older one
+    c.execute("UPDATE message SET sent_ms = ?1 WHERE message_id = ?2", params![(now - 3 * DAY) as i64, &[3u8; 8][..]]).unwrap();
+    c.execute("UPDATE message SET sent_ms = ?1 WHERE message_id = ?2", params![(now - 3 * DAY) as i64 - 1, &[4u8; 8][..]]).unwrap();
+    assert_eq!((at(&a, now).messages, ready(&a, now)), (1, true));
 }
 
 /// What a leaving device still tells others of its account is the manifest that lists it: the one by
@@ -228,12 +233,12 @@ fn only_a_remaining_devices_receipt_of_this_manifest_confirms() {
 
 /// What the deletion keeps, each on purpose: rows that hold no key of this account or device (the
 /// spec has the keys and sessions deleted, not the user's messages). A new table fails this test
-/// until it is put in one of the two lists.
-const KEPT: [&str; 29] = [
-    "schema_version", "contact", "conversation", "message", "message_parent", "reaction", "graph_gap", "pending_edit", "join_queue", "blocklist", "manifest", "manifest_conflict", "prekey", "settings", "rotation_state", "seen_envelope",
-    "seen_setup", "contact_route", "net_nodes", "contact_endpoint", "own_device", "sync_clock", "sync_lww", "sync_gone", "sync_mark", "mailbox_exclude", "contact_presence", "backup_state", "sync_tombstone_contact",
+/// until it is in this list or in `leave::EMPTIED`.
+const KEPT: [&str; 32] = [
+    "schema_version", "contact", "conversation", "message", "message_parent", "reaction", "graph_gap", "pending_edit", "blocklist", "manifest", "manifest_conflict", "prekey", "settings", "rotation_state", "session_day", "seen_setup",
+    "net_nodes", "contact_endpoint", "own_device", "sync_clock", "sync_lww", "sync_gone", "sync_mark", "mailbox_exclude", "contact_presence", "backup_state", "sync_tombstone_contact", "forward_device", "forward_watch", "forward_day",
+    "forward_offer", "link_contact_device",
 ];
-const KEPT_FORWARD: [&str; 5] = ["forward_device", "forward_watch", "forward_day", "forward_offer", "link_contact_device"];
 
 /// Steps 2 and 3 of §3.4: the vault holds no key, every sealed column is empty, sessions, mailbox
 /// duty and relay buckets are gone; messages and contacts stay as rows, and nothing opens again.
@@ -272,6 +277,7 @@ fn erasing_leaves_no_key_no_session_and_no_bucket() {
              INSERT INTO history_out (device_id, secret_sealed, th_hs, port, what, last_ms) VALUES (zeroblob(16), x'01', zeroblob(32), 1, 1, 1);
              INSERT INTO history_in (id, secret_sealed, th_hs, from_device, e_node, e_node_again, hints, last_ms) VALUES (1, x'01', zeroblob(32), zeroblob(16), zeroblob(32), zeroblob(32), x'', 1);
              INSERT INTO join_queue (inviter_account, content_type, payload, created_ms) VALUES (zeroblob(32), 1, x'6869', 1);
+             INSERT INTO seen_envelope (hash, seen_ms, late_ack_sealed) VALUES (zeroblob(16), 1, x'01');
              INSERT INTO own_again (to_device, own_ref, until_ms) VALUES (zeroblob(16), x'01', 9);
              INSERT INTO leave_receipt (tag, leaver, envelope, bundle, due_ms, expires_ms) VALUES (zeroblob(8), zeroblob(16), zeroblob(400), zeroblob(480), 1, 2);
              INSERT INTO conversation (conv_id, kind) VALUES (zeroblob(16), 1);
@@ -299,7 +305,10 @@ fn erasing_leaves_no_key_no_session_and_no_bucket() {
         let mut st = a.store.conn().prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").unwrap();
         st.query_map([], |r| r.get(0)).unwrap().flatten().collect()
     };
-    for t in tables.iter().filter(|t| !KEPT.contains(&t.as_str()) && !KEPT_FORWARD.contains(&t.as_str())) {
+    for t in &tables {
+        assert_ne!(KEPT.contains(&t.as_str()), leave::EMPTIED.contains(&t.as_str()), "{t} is in one of the two lists");
+    }
+    for t in leave::EMPTIED {
         assert_eq!(count(&a, &format!("SELECT count(*) FROM {t}")), 0, "{t}");
     }
     assert_eq!((count(&a, "SELECT count(*) FROM message"), count(&a, "SELECT count(*) FROM contact")), (1, 1), "the spec deletes neither");

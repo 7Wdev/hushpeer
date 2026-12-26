@@ -88,12 +88,18 @@ pub fn commit(store: &mut Store, account: &Account, base: &[u8; 32], manifest: &
     })
 }
 
+/// The messages with a row that has not gone or is not acknowledged (?1: the own account).
+const ON_THEIR_WAY: &str = "SELECT conv_id, message_id FROM outbox WHERE message_id IS NOT NULL \
+     UNION SELECT v.conv_id, f.message_id FROM forward_out f JOIN conversation v ON v.peer_account_id = f.conv_account WHERE f.to_account != ?1";
+
 /// What of this device's others do not have yet ([`waiting`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Waiting {
     /// The own devices that stay and for which something waits.
     pub devices: Vec<[u8; DEVICE_ID_LEN]>,
-    /// The messages written here that no device of their contact has acknowledged.
+    /// The messages written here that no device of their contact has acknowledged: those still on
+    /// their way, and once the manifest may go also those whose bundles expired since a bundle's
+    /// life before [`commit`].
     pub messages: u32,
     /// The manifest may go: nothing waits, or it waited long enough.
     pub may_go: bool,
@@ -139,17 +145,27 @@ pub fn waiting(store: &Store, account: &Account, now_ms: u64) -> Result<Waiting>
     let written = [ctype::TEXT, ctype::REPLY, ctype::REACTION, ctype::EDIT, ctype::DELETE, ctype::DISAPPEARING, ctype::TEXT_PREVIEW].map(|t| t.to_string()).join(", ");
     out.messages = c.query_row(
         &format!(
-            "SELECT count(*) FROM message WHERE (conv_id, message_id) IN \
-             (SELECT conv_id, message_id FROM outbox WHERE message_id IS NOT NULL \
-             UNION SELECT v.conv_id, f.message_id FROM forward_out f JOIN conversation v ON v.peer_account_id = f.conv_account WHERE f.to_account != ?1) \
+            "SELECT count(*) FROM message WHERE (conv_id, message_id) IN ({ON_THEIR_WAY}) \
              AND sender_account_id = ?1 AND sender_device_id = ?2 AND acked = 0 AND delivery < 2 AND content_type IN ({written})"
         ),
         params![&own[..], &me[..]],
         |r| r.get(0),
     )?;
     let since: i64 = c.query_row("SELECT received_ms FROM manifest WHERE account_id = ?1", [&own[..]], |r| r.get(0))?;
-    let long = crate::due::due(since.max(0) as u64, BUNDLE_MAX_LIFETIME.as_millis() as u64, now_ms);
+    let life = BUNDLE_MAX_LIFETIME.as_millis() as u64;
+    let long = crate::due::due(since.max(0) as u64, life, now_ms);
     out.may_go = complete && (long || (out.devices.is_empty() && out.messages == 0));
+    if out.may_go {
+        // it reads every message, so not while it waits
+        out.messages = c.query_row(
+            &format!(
+                "SELECT count(*) FROM message WHERE sender_account_id = ?1 AND sender_device_id = ?2 AND acked = 0 AND delivery < 2 AND content_type IN ({written}) \
+                 AND (sent_ms >= ?3 OR (conv_id, message_id) IN ({ON_THEIR_WAY}))"
+            ),
+            params![&own[..], &me[..], since.saturating_sub(life as i64)],
+            |r| r.get(0),
+        )?;
+    }
     Ok(out)
 }
 
@@ -217,10 +233,11 @@ pub fn confirmed(store: &Store) -> Result<bool> {
 /// key sets with the tags and covers kept of them, the routes to others, the sessions with everything
 /// held for them, a history copy, what still waited to be sent, and the mailboxes (this account's and
 /// the ones it serves). Children before their parents.
-const EMPTIED: [&str; 43] = [
+pub const EMPTIED: [&str; 46] = [
     "account", "device_self", "own_spk", "address_key_set", "invite_prekey", "invite_used", "request", "flood_state", "invite", "outgoing_request", "joining", "skipped_key", "session", "engine_state", "outbox", "held_envelope",
     "fragment", "held_chunk", "pending_content", "held_setup", "prekey_waiting", "mailbox_own", "mailbox_key_held", "mailbox_duty", "sync_pending", "forward_out", "rotation_unsent", "manifest_publish_pending",
     "contact_route", "held_content", "history_in", "history_out", "history_out_conv", "identity_due", "join_queue", "leave_receipt", "link_setup_pending", "own_again", "own_aks_lag", "own_old_tag", "own_pair_key", "own_rebuild", "pending_receipt",
+    "seen_envelope", "session_number", "identity_sent",
 ];
 
 /// Step 5, after [`Store::erase_vault`]: deletes the sealed rows in one transaction, overwritten by
