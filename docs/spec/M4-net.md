@@ -1120,12 +1120,12 @@ A temporary local experiment with minting removed altogether (0-bit stamps accep
 **Decision 2: "send first, stamp later" on links bound to a contact.** HLD §8.4 says that bundles arriving over an authenticated contact session need no postage. This decision builds that exemption.
 
 *How a link is bound.*
-- Each end of an internet link derives two keys from the link's secret: `derive_key(ROUTE_LINK_BINDING, link_secret ‖ kind)` (32 B), with the kind of the end that sends: 0 for the end that dialed the link, 1 for the end that accepted it (until 2026-12-23: 0 for an offer, 1 for its answer; see the addendum "a value sent back"). A device's value is `keyed_hash(that key, account_id (32) ‖ device_id (16))[..16]` with its own ids (see the addendum "a value passed on"). Only the link's two ends can compute the keys. LAN links are not bound.
+- Each end of an internet link derives two keys from the link's secret: `derive_key(ROUTE_LINK_BINDING, link_secret ‖ kind)` (32 B), with the kind of the end that sends: 0 for the end that dialed the link, 1 for the end that accepted it (until 2026-12-23: 0 for an offer, 1 for its answer; see the addendum "a value sent back"). A device's value is `keyed_hash(that key, account_id (32) ‖ device_id (16))[..16]` with its own ids (see the addendum "a value passed on"). Only the link's two ends can compute the keys. LAN links are bound too since 2026-12-26 (addendum "the exchange").
 - A device sends one of these values to a contact inside the end-to-end session, as a new control content type `0x14` `LINK_BINDING` (payload `kind (1) ‖ value (16)`; never shown). This is a wire addition inside `ContentObject` version `0x01`. As with M3 Q7, nothing has shipped, so there is no version bump (accepted by orch at review, §15.25). It has the golden vectors `content_link_offer` and `content_link_answer`, and the content fuzz target covers it.
 - An end sends only its own value of a link, to whatever contact, and the receiver compares what it gets only with the values that the device whose session brought it would have at the other end of its links, in constant time. A match binds that link, and is answered with this end's value of the link unless that went already.
 - A value that matches no link (it came through a relay, that link closed, or it is this device's own) is met with this end's value of the link the contact's message came on.
-- Bindings are sent only while the contact is in a first contact: a join not yet done, or a provisional contact. Each (contact, link) is sent once, and binding messages are always stamped.
-  *Addendum (M5a step 6e, orch on issue #1, 7797045695 and 7969634348):* a device also offers each direct internet link to a device of its active own mailboxes, once per link, in the session with that device (M5a §6.1). The rules above then hold for that link as for any bound one.
+- Stamped bindings are sent only while the contact is in a first contact: a join not yet done, or a provisional contact. Every link has the exchange besides (addendum "the exchange"). Each (contact, link) is sent once, and binding messages are always stamped.
+  *Addendum (M5a step 6e, orch on issue #1, 7797045695 and 7969634348):* a device also offers each direct internet link to a device of its active own mailboxes, once per link, in the session with that device (M5a §6.1). The rules above then hold for that link as for any bound one. *Replaced on 2026-12-26 by the exchange, see its addendum.*
 - The inviter sends its offer, for the link the request came on, in the session it has just accepted, before its acknowledgement. So the joiner can bind before it builds its identity.
 
 *Sender.*
@@ -1140,7 +1140,7 @@ A temporary local experiment with minting removed altogether (0-bit stamps accep
 
 Only ratchet and chunk envelopes are taken this way. Fragment envelopes (a setup, a contact request, an invite bundle) without postage are refused. If the session cannot open the bundle, it is dropped: it is never stored or relayed. A bundle that arrives before its link's binding is parked for up to 3 s, at most 64 per link.
 
-*Token bucket (HANDOFF item 18).* Frames on a bound link cost no tokens at the receiver, and the sender's pacer does not count them.
+*Token bucket (HANDOFF item 18).* Frames on a bound internet link cost no tokens at the receiver, and the sender's pacer does not count them. A bound LAN link keeps its bucket, and a contact that floods a bound link loses the binding (addendum "the exchange").
 
 *Why security and privacy are unchanged.*
 - The session authenticates the contact, and the binding proves, inside that session, that the contact holds this link's secret. So a bundle without postage on a bound link can only come from the contact's device at the other end.
@@ -1188,6 +1188,52 @@ Router test: `a_direct_bundle_moves_to_the_replacement_of_its_bound_link`.
 **Addendum (2026-12-23): fragments are always stamped.** The receiver refuses a fragment without postage on a bound link too ("Receiver" above). The sender now keeps the same rule: a setup's fragments to a device whose link is bound, or gets bound while they wait for their mint, are stamped, and they do not ask for a replacement link. Before, they went without postage, were refused, and the setup waited `STAMP_LATER_MS`.
 
 Tests: `hp-node` `binding_step_tests` and `binding_tests`; `hp-link` `one_end_of_a_link_dialed_it_and_the_other_did_not`.
+
+**Addendum (M5a, orch's rulings on issue #1, 8022996461 point 4, 8028687217 and 8028724370, 2026-12-26): the exchange, on every link.** Until now a LAN link was never bound, and an internet link only in a first contact or to a mailbox. So typing and everything else that needs a proven link did not work with a contact on a LAN, or on a new link to an old contact. Now the two ends of **every** link, LAN and internet, exchange two frames each.
+
+*What goes.* Each end sends one **offer** and one **answer**, each a `Flow` frame with one 400 B ratchet envelope (M3 §6.7). A **real** one holds this end's `LINK_BINDING` for the link, sealed in the session with the device at the other end. A **made-up** one has the same type byte and size, and the rest is random (`hp-node`'s `cover::made_up_frame`, the one place that knows the form). Only who has the session can tell them apart. There is no new frame kind and no new type byte: the wire is unchanged.
+
+| Frame | When it goes |
+|---|---|
+| Offer | 1 s after the link came up (`EXCHANGE_OFFER`), whether the other end's interest filter has come or not |
+| Answer | 1 s after the other end's offer came (`EXCHANGE_ANSWER`), or 3 s after the link came up if none came (`EXCHANGE_ANSWER_LATEST`); never before this end's offer |
+
+Every link gets the same four frames at the same times: one to a contact, a stranger, an anchor, a relay, an own device, or somebody who claims a contact's tag. The times are fixed, with no random delay, on the engine's tick (250 ms).
+
+*Commit first.* A frame is made at the first tick from 500 ms before its time (`EXCHANGE_MAKE`) and goes 250 ms after that at the earliest (`EXCHANGE_COMMIT`). In between comes the commit of the session's step that it was sealed from. A made-up frame is made each time, and takes the same tick. If the commit of the real one is not done when its time has come, the made-up one goes and the real one is dropped: it is never sent later, because a late one would show that it was real.
+
+*Which offer is real.*
+- **On a LAN:** only if the link's interest filter has the current **device** tag of a contact's device, and this device has an established session with it. An account tag doesn't count. If several devices match, one is drawn.
+- **On an internet link:** only if the link's node key is the one that this very device of the contact has published. The filter is never asked there: an anchor's holds the tags of everybody it serves.
+- **Everybody else** gets a made-up one: anchors, relays, strangers, unknown keys, and own devices, which prove their links by their pair key as before (M5a §4.6).
+- A contact without a session gets a made-up one too. First contact stays as it is: a stamped bundle with the request. No offer starts a session, and an offer that is held back gets no stamped bundle in its place.
+
+*Which answer is real.* Only one to a device whose value of this very link has come and fits, and only if this end's offer was not for that device already.
+
+*What is tried.* On a link that is not proven, only the first two `Flow` frames are tried with the sessions, once each; whatever comes after them there is dropped unread. The value names the link and the sender's ids as before, so a frame that somebody passes on to the real device on another link fits nothing there. It binds nothing and gets the made-up answer that everybody gets, at the same time.
+
+*In the session.* A binding in a `Flow` frame is in no message graph (`Device::send_binding_to`), since many of them are lost on purpose and a gap would be asked for again. One in a bundle is in the graph as before. The receiver tells the two apart by the way they came.
+
+*When the link is bound.* An end binds the link once the other end's value has come **and** its own has gone. Both go before anything that needs the binding, so the other end has bound the link too when such a thing arrives.
+
+*The wait after an unanswered offer.* A LAN tag is a claim that every contact of the claimed device can make, and each real offer costs a message key of its session (`MAX_SKIPPED_KEYS`). So after a real offer that got no answer, that device gets no other one for 10 min (`OFFER_WAIT_MIN`), then for 20, 40 and so on up to a day (`OFFER_WAIT_MAX`). Anything heard from the device in its session puts the wait back to 10 min; an answer ends it. In that time it gets made-up frames, and its own offer is still answered.
+- *Provisional, for orch:* the waits are kept apart for LAN and internet links, so a false claim on a LAN doesn't hold back the offer to the device's own node. They are in memory only: a restart forgets them, and nobody else can cause one.
+- *Provisional, for orch:* a second link to the same node key within 5 s (`OFFER_CROSSING`) gets one more real offer that doesn't count for the wait. Crossing dials leave two links for a moment, and the older one is closed.
+
+*A bound LAN link* is a bound link in every way of this section, but it keeps the token bucket in both directions, as an own device's does (orch, 8015927209).
+
+*A contact that floods.* A bound internet link has no bucket, so nothing is refused there. The receiver now counts on every contact's bound link what the bucket would refuse. If that is too much for 10 s (`TOKEN_FLOOD`), the link loses its binding for as long as it is up: it is a stranger's from then on, and this device's bundles for the contact are stamped as when a bound link goes down.
+- *Provisional, for orch:* "too much" is half a bucket (32 bundles) beyond what the bucket allows, over at least 10 s, in which the bucket was never half full. On an internet link only bundles without postage are counted, since stamped ones have cost their sender something. *Residual:* the sender on a bound internet link still doesn't pace itself, so an honest backlog of more than about 180 unstamped bundles (200 KB) that takes longer than 10 s to arrive, as over a slow uplink, costs the link its binding. Nothing is lost; the rest goes with postage.
+
+*What this replaces.* The separate offers to mailboxes (step 6e above) are gone: the exchange binds those links. The stamped `LINK_BINDING` of a first contact stays, now on LAN links too, and is not sent for a link that the exchange has bound to that device already.
+
+*What still shows, and open points.*
+- Somebody who claims a contact's tag on a LAN learns nothing from the frames, but costs the claimed device's session one message key per wait.
+- A false positive in a stranger's interest filter costs the same.
+- Two contacts can publish the same node key, one of them falsely. Then one of the two is drawn, so the real one may get a made-up offer. Its own offer is still answered.
+- *For orch:* on a relayed link (tier 5) `hp-net` doesn't tell the engine the contact's node key, so its offers are made-up. A contact that can only be reached so is bound only in a first contact, and its typing doesn't show.
+
+Tests: `hp-node` `engine::exchange::tests`, `backup_tests::a_mailboxs_internet_link_is_bound_by_the_exchange_and_a_post_goes`; `hp-session` `a_binding_on_a_link_is_in_no_graph`; `hp-route` `a_bound_links_peer_that_keeps_asking_for_too_much_is_named`.
 
 **Decision 5: big.LITTLE needs no change.** `postage_mint_parallel` already shares one search between its threads by work stealing, so a slow core takes fewer chunks. The old-phone model's thread count and slowdown were fitted to the whole SoC's multi-core speed (§15.14).
 
