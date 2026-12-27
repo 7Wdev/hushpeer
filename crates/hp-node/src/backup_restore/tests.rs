@@ -281,7 +281,7 @@ fn a_first_piece_that_is_none_takes_no_place_and_blames_nobody() {
     assert!(PIECES_MIN == 3 && p.len() == PIECES_MIN, "no blob is smaller");
     for bad in [&vec![0xFF; 40], &vec![], &p[1], &small, &two] {
         s.offer(1, W, std::slice::from_ref(bad));
-        assert!(s.s.sets.is_empty() && s.s.queue.is_empty());
+        assert!(s.s.sets.is_empty() && s.s.queue.is_empty() && s.s.holders.is_empty());
     }
     assert!(s.give(1, s.tag(W, 0), None).is_none());
     s.offer(1, W, &p);
@@ -378,6 +378,9 @@ fn an_honest_holder_on_a_slow_link_comes_through() {
         s.wait(1_000);
         assert!(s.now - T0 < 300_000, "it has its second turn");
     }
+    for h in 50..70 {
+        s.offer(h, W, &post(h, W, 0));
+    }
     assert_eq!(serve_at(&mut s, 2 * PIECE_MS), Some(9), "with twice the time");
     // alone it has all the time there is
     let mut s = S::new();
@@ -445,16 +448,70 @@ fn a_good_holder_behind_bad_ones_comes_first_once_they_lied() {
     assert_eq!(seq(s.serve(9, W, &good, 99)), Some(9));
 }
 
+/// The line is by who lied least, not by who came first or had the fewest places.
+#[test]
+fn a_liar_stands_behind_one_that_had_more_places() {
+    let mut s = S::new();
+    for k in 0..2 {
+        let p = post(20 + k, W, 0);
+        s.offer(9, W, &p);
+        assert!(s.serve(9, W, &p, 99).is_some());
+    }
+    s.offer(8, W, &post(8, W, 0));
+    s.give(8, s.tag(W, 1), None);
+    s.wait(BACKOFF_MS);
+    assert!(s.s.record(9).sets == 2 && s.s.record(8).sets == 1);
+    for h in 1..=4 {
+        s.offer(h, W, &post(h, W, 0));
+    }
+    s.offer(8, W, &post(8, W, 0));
+    s.offer(9, W, &post(30, W, 0));
+    assert!(s.waits(8) && s.waits(9));
+    s.s.gone(1);
+    s.asks();
+    assert!(s.has_place(9) && s.waits(8));
+}
+
+/// Links that never had a place cannot fill the line with their many weeks either.
+#[test]
+fn the_line_is_not_filled_by_the_many_weeks_of_links_without_a_place() {
+    let mut s = S::new();
+    for h in 1..=4 {
+        s.offer(h, W, &post(h, W, 0));
+    }
+    let bad: Vec<_> = (0..RECOVERY_LOOKBACK_WEEKS).map(|w| post(100 + u64::from(w), W - w, 0)).collect();
+    for h in 5..=7u8 {
+        for (w, p) in (0..).zip(&bad) {
+            let mut p = p.clone();
+            p[0][20] = h;
+            s.offer(h.into(), W - w, &p);
+        }
+    }
+    assert_eq!(s.s.queue.len(), QUEUE_MAX);
+    s.offer(9, W, &post(9, W, 0));
+    assert!(s.waits(9));
+}
+
+#[test]
+fn the_holders_records_are_bounded() {
+    let mut s = S::new();
+    for h in 0..2 * HOLDERS_MAX as u64 {
+        s.s.lied(h, s.now);
+    }
+    assert_eq!(s.s.holders.len(), HOLDERS_MAX);
+    assert_eq!(s.s.record(2 * HOLDERS_MAX as u64 - 1).lies, 1, "the newest stay");
+}
+
 /// Two links that hold the places for a post do not keep the third from it.
 #[test]
 fn the_two_that_fetch_a_post_give_way_to_a_third() {
     let mut s = S::new();
     let p = post(9, W, 0);
+    // a holder of another post keeps its place: that is not what the third one waits for
+    s.offer(4, W, &post(4, W, 0));
     for h in 1..=3 {
         s.offer(h, W, &p);
     }
-    // a holder of another post keeps its place: that is not what the third one waits for
-    s.offer(4, W, &post(4, W, 0));
     s.wait(GRACE_MS - 1);
     assert!(!s.has_place(3));
     s.wait(1);
@@ -478,6 +535,24 @@ fn a_set_that_got_nothing_for_long_gives_way_to_its_own_holders_next_offer() {
     s.offer(1, W, &p);
     assert_eq!(s.asked[&1].len(), p.len() - 1, "asked again");
     assert_eq!(s.s.sets.len(), 1);
+    // one that answers, slowly, is not begun anew
+    s.wait(GRACE_MS - 1);
+    assert!(s.serve(1, W, &p, 1).is_none());
+    s.wait(GRACE_MS - 1);
+    s.offer(1, W, &p);
+    assert!(s.s.queue.is_empty());
+    assert_eq!(s.asked[&1].len(), p.len() - 2);
+    s.wait(1);
+    s.asked.clear();
+    s.offer(1, W, &p);
+    assert_eq!(s.asked[&1].len(), p.len() - 1);
+    // a clock set back keeps nobody out either
+    s.now -= DAY;
+    s.asks();
+    s.wait(GRACE_MS);
+    s.asked.clear();
+    s.offer(1, W, &p);
+    assert_eq!(s.asked[&1].len(), p.len() - 1);
     assert_eq!(seq(s.serve(1, W, &p, 99)), Some(9));
 }
 
@@ -486,7 +561,9 @@ fn a_link_that_goes_down_frees_its_place_and_its_record() {
     let mut s = S::new();
     s.offer(1, W, &post(1, W, 0));
     s.offer(1, W - 1, &post(2, W - 1, 0));
+    s.offer(1, W - 1, &post(2, W - 1, 0));
     assert!(s.has_place(1) && s.waits(1));
+    assert_eq!(s.s.queue.len(), 1, "the same offer again waits once");
     s.s.gone(1);
     assert!(!s.has_place(1) && !s.waits(1) && s.s.holders.is_empty());
 }
