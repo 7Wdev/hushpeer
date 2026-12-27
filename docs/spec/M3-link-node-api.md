@@ -400,7 +400,7 @@ The builder is one pure function, `hp_node::outbound::build(envelope, dest, now,
 - **Router sources.** `SetSources { own: TagSource { device tag key, account tag key }, duties: [] }` is sent at start, at every tag epoch and at every address-key-set rotation (`rotation_tick`).
 - **Inviter (`CreateInvite`).**
   1. `create_invite` builds the invite.
-  2. The sealed invite bundle (`invite_bundle_sealed`) is fragmented into bundles with the invite's LAN tag in slot 0 and inserted as own bundles with `expiry = invite expiry` (at most 7 days, as HLD §7.4 holds).
+  2. The sealed invite bundle (`invite_bundle_sealed`) is fragmented into bundles with the invite's LAN tag in slot 0 and inserted as own bundles with `expiry = invite expiry` (at most 7 days, as HLD §7.4 holds). Each has an ack secret of the inviter's own choice, which nobody else has, so the inviter can call it back when its device leaves the account (M5a §3.4).
   3. The router's own interest includes `invite_tag` while the invite is live, so requests reach it.
 - **Joiner (`OpenInvite { link }`).**
   1. Parse the link.
