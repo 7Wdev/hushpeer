@@ -319,3 +319,30 @@ fn an_old_accept_and_the_false_after_it_wait_together() {
     drop(kill(eng, rt));
     w.cleanup();
 }
+
+/// The step that finds the disk full is written with the reserve's room (M1a §2.9): what it stored
+/// of an ask is applied at once, and the answer waits in the outbox.
+#[test]
+fn an_ask_in_the_step_that_fills_the_disk_is_applied() {
+    let (mut w, vault) = world("idf-full", 480);
+    let (mut eng, rt) = start(&w.dirs[0], vault, NOW, 1, None);
+    commits(&mut eng);
+    let live = eng.live.as_mut().unwrap();
+    // no page of the file is free
+    live.store.conn().execute_batch("VACUUM").unwrap();
+    live.store.make_reserve(&mut TestRng::seeded(3)).unwrap();
+    live.store.fill_disk_for_test(true);
+    for _ in 0..40 {
+        live.send_quiet(&w.cid, ctype::MAILBOX_RELEASE, release(), NOW, &mut TestRng::seeded(4));
+    }
+    comes(&mut eng, &w, ctype::MAILBOX_ASK, NOW, &ask(5));
+    let live = eng.live.as_ref().unwrap();
+    assert_eq!((live.disk_full(), live.unwritten.is_some(), live.store.has_reserve()), (true, false, false), "control");
+    assert_eq!((serves(store(&eng), &w.cid), waiting(store(&eng))), (Some((true, NOW)), 1), "served, and the answer is owed");
+    commits(&mut eng);
+    assert_eq!(waiting(store(&eng)), 0);
+    let answers = told(&mut w, &eng).into_iter().filter(|x| x.0 == ctype::MAILBOX_ANSWER).count();
+    assert_eq!(answers, 1);
+    drop(kill(eng, rt));
+    w.cleanup();
+}
