@@ -243,3 +243,30 @@ fn a_binding_that_changes_its_way_leaves_no_gap() {
     }
     assert!(w.b.graphs[&A].gaps().is_empty(), "B misses nothing");
 }
+
+/// Which session a hint names, and whether that one opens the envelope: asked of a frame on a link
+/// that nothing has proven, before anything is tried (M4 §15.15). Asking changes nothing.
+#[test]
+fn a_hint_names_one_session_and_only_that_one_is_asked() {
+    let mut w = world(7, true);
+    let e = emits(&w.a.send_content(&B, &text(5, 5), 5, &mut w.ra).unwrap())[0];
+    let before = state(&mut w.b);
+    assert_eq!(w.b.hint_opens(&e), Some(true));
+    // the hint of a session of B's, on what that session doesn't open
+    let mut junk = e;
+    junk[9..].iter_mut().for_each(|b| *b ^= 0x5A);
+    assert_eq!(w.b.hint_opens(&junk), Some(false));
+    // a hint that names none: also if a session would open the rest
+    let mut none = e;
+    none[1..9].iter_mut().for_each(|b| *b ^= 0x5A);
+    assert_eq!(w.b.hint_opens(&none), None);
+    assert_eq!((w.b.hint_opens(&[]), w.b.hint_opens(&e[..399])), (None, None));
+    assert_eq!(state(&mut w.b), before);
+    // once read, its hint names nothing any more
+    assert_eq!(result(&w.b.deliver_flow(900, &e, 6, &mut w.rb)), "ok");
+    assert_eq!(w.b.hint_opens(&e), None);
+    // a fragment has no hint
+    let k = known(&w.b);
+    let f = emits(&w.a.setup(&k, None, 7, &mut w.ra).unwrap())[0];
+    assert_eq!(w.b.hint_opens(&f), None);
+}

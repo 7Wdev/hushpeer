@@ -320,7 +320,7 @@ struct BackupIn {
 }
 
 /// What the session layer did with a bundle that the router gave it, for one without an ack secret.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Taken {
     Yes,
     /// Nothing opens it: carried on as any relay's.
@@ -1985,24 +1985,33 @@ impl Engine {
                 if let Ok(Frame::Flow(body)) = Frame::decode(FrameSize::M, &plain[..]) {
                     let proven = live.bound.contains_key(&id) || live.repair.is_own_link(id);
                     // M4 §15.15: on a link that is not, the peer's offer and its answer alone
-                    if let Some(env) = body.get(..ENVELOPE_LEN)
-                        && (live.exchange.came(id, now) || proven)
-                        && live.flow_limit.open(id, proven, now)
+                    let read = live.exchange.came(id, now) || proven;
+                    // each of these two has a commit, whatever becomes of it, and also when it isn't
+                    // read: whoever passes on another's frame could see by it that this is the
+                    // device it was for
+                    live.dirty |= read && !proven;
+                    // there, one whose hint names a session is no stranger's: strangers can't use up
+                    // its try. It is that session's alone, so a contact with good hints on junk gets
+                    // no more out of it
+                    let env = body.get(..ENVELOPE_LEN).filter(|_| read);
+                    let named = env.filter(|_| !proven).and_then(|e| live.dev.hint_opens(e));
+                    if let Some(env) = env
+                        && named.unwrap_or_else(|| live.flow_limit.open(id, proven, now))
                     {
-                        // a commit whether it opens or not: whoever passes on another's frame could
-                        // see by it that this is the device it was for
-                        live.dirty |= !proven;
                         let tag = live.next_tag;
                         live.next_tag += 1;
                         let evs = live.dev.deliver_flow(tag, env, now, &mut *self.plat.rng);
                         match evs.iter().find_map(|e| if let SEv::Recv { result, .. } = e { Some(*result) } else { None }) {
                             Some("ok" | "held") => {
                                 live.dirty = true;
+                                if proven {
+                                    live.exchange.shown(id, now);
+                                }
                                 live.flow_link = Some(id);
                                 live.session_events(evs, &self.ev, now);
                                 live.flow_link = None;
                             }
-                            Some("undecryptable") => live.flow_limit.missed(id, proven, now),
+                            Some("undecryptable") if named.is_none() => live.flow_limit.missed(id, proven, now),
                             // nothing changed: nothing to commit
                             _ => {}
                         }
@@ -3205,6 +3214,7 @@ impl Engine {
         if live.direct_rows.is_empty() {
             return;
         }
+        live.give_up_silent(now, &mut *self.plat.rng);
         let due: Vec<i64> = live.direct_rows.iter().filter(|(_, (l, at))| direct_row_due(l, *at, &live.bound, &live.lost_bound, now)).map(|(r, _)| *r).collect();
         live.lost_bound.retain(|_, (_, t)| now < *t + REBIND_MS);
         let mut jobs = Vec::new();
@@ -4401,7 +4411,7 @@ impl Live {
         let me = (self.account.account_id, self.account.device.device_id);
         let Some(payload) = self.link_bind.get(&l).map(|v| v.payload(&me)) else { return };
         // own devices prove a link by their pair key (M5a §4.6)
-        if self.hinted.contains(&(*peer, l)) || *peer == self.account.account_id || self.exchange.done(l, peer) || self.exchange.barred(l) {
+        if self.hinted.contains(&(*peer, l)) || *peer == self.account.account_id || self.exchange.done(l, peer) || self.exchange.barred(l) || self.dev.known.iter().any(|k| k.account == *peer && self.exchange.flooder(&(*peer, k.device_id))) {
             return;
         }
         let parents = self.dev.graphs.get(peer).map(|g| g.parents_for_new()).unwrap_or_default();
@@ -4456,7 +4466,7 @@ impl Live {
             // an unproven contact made it with the ids it has itself: the account it claims (M1a §6.9)
             let named = (self.dev.unproven().get(&peer).copied().unwrap_or(peer), dev);
             let hit = binding_link(&self.link_bind, accepted, &value, &named);
-            if peer == self.account.account_id || !self.may_be_bound(&key) || hit.is_some_and(|l| self.exchange.barred(l)) {
+            if peer == self.account.account_id || !self.may_be_bound(&key) || self.exchange.flooder(&key) || hit.is_some_and(|l| self.exchange.barred(l)) {
                 continue;
             }
             if let Some(l) = hit
@@ -4465,6 +4475,7 @@ impl Live {
                 if let Some(n) = self.link_node.get(&l).copied() {
                     self.node_of.insert(key, n);
                 }
+                self.exchange.shown(l, now);
                 changed.push(key);
                 // M5a §5.3 (V8): a LAN link bound to a contact device is a meeting
                 let internet = self.link_node.contains_key(&l);
@@ -4531,7 +4542,7 @@ impl Live {
     /// place that drops a device, so none of them can be forgotten.
     fn drop_stale_bindings(&mut self, now: u64, rng: &mut dyn CryptoRng) {
         for l in std::mem::take(&mut self.flooded) {
-            self.unbind(l, now, rng);
+            self.flooded_on(l, now, rng);
         }
         if !self.hinted.is_empty() {
             let accs: BTreeSet<[u8; 32]> = self.hinted.iter().map(|(a, _)| *a).collect();
@@ -4576,7 +4587,7 @@ impl Live {
         }
         let node = self.node_of.get(key).copied();
         let cands: Vec<u64> = self.link_node.iter().filter(|(l, k)| Some(**k) == node && !self.exchange.barred(**l)).map(|(l, _)| *l).collect();
-        if cands.is_empty() || !self.wants_rebind(key) {
+        if cands.is_empty() || self.exchange.flooder(key) || !self.wants_rebind(key) {
             self.lost_bound.retain(|_, (k, _)| k != key);
             return;
         }
@@ -4932,6 +4943,13 @@ impl Live {
                     } else {
                         Taken::No
                     };
+                    // without postage: its device has the link bound
+                    if let Some(l) = rl
+                        && taken == Taken::Yes
+                        && self.router.is_unstamped(&bundle_id)
+                    {
+                        self.exchange.shown(l, now);
+                    }
                     let has_ack = evs.iter().any(|e| matches!(e, SEv::Ack { tag: Some(t), .. } if *t == tag));
                     // got before, under another tag: it is consumed without an ack (M1b §6.7)
                     if got(&["dup"])
@@ -4956,7 +4974,10 @@ impl Live {
                         self.recv_link.insert(bundle_id, link);
                     }
                 }
-                ROut::Event(RouteEvent::Purged { bundle_id }) => self.purged.push(bundle_id),
+                ROut::Event(RouteEvent::Purged { bundle_id }) => {
+                    self.direct_acked(&bundle_id, now);
+                    self.purged.push(bundle_id);
+                }
                 ROut::Event(RouteEvent::Received { bundle_id, link: Some(l) }) => {
                     if self.recv_link.len() > 4096 {
                         self.recv_link.clear();

@@ -25,7 +25,7 @@
 //! came first. Since both go before anything else that needs the binding, the other end has bound the
 //! link too when such a thing arrives.
 
-use hp_wire::consts::{EXCHANGE_ANSWER, EXCHANGE_ANSWER_LATEST, EXCHANGE_COMMIT, EXCHANGE_MAKE, EXCHANGE_OFFER, OFFER_CROSSING, OFFER_WAIT_MAX, OFFER_WAIT_MIN};
+use hp_wire::consts::{EXCHANGE_ANSWER, EXCHANGE_ANSWER_LATEST, EXCHANGE_COMMIT, EXCHANGE_MAKE, EXCHANGE_OFFER, OFFER_CROSSING, OFFER_WAIT_MAX, OFFER_WAIT_MIN, TOKEN_FLOOD_BAR};
 
 use super::*;
 
@@ -40,6 +40,9 @@ pub(super) struct Exchange {
     /// By device, and whether on a LAN: whoever claims a device's tag on a LAN must not hold back the
     /// offer to that device's own node. In memory only: a claim can't make this device start again.
     waits: BTreeMap<(DevKey, bool), Wait>,
+    /// The devices that asked for too much on a link, and when: none of their links is bound for
+    /// `TOKEN_FLOOD_BAR`. In memory only.
+    flooders: BTreeMap<DevKey, u64>,
     /// Frames whose time has come, for the next flush: ahead of all that waits for tokens there.
     pub(super) out: Vec<(u64, Vec<u8>)>,
     /// The last tick.
@@ -62,6 +65,9 @@ struct OnLink {
     ours: Option<DevKey>,
     /// The contact at the other end lost its binding for this link's life (`Live::unbind`).
     barred: bool,
+    /// When the device that this link is bound to last showed that it has the link bound too
+    /// (`Exchange::shown`), at first when it was bound here.
+    shown_ms: u64,
 }
 
 /// One of this end's two frames.
@@ -91,7 +97,7 @@ struct Wait {
 
 impl Exchange {
     pub(super) fn up(&mut self, link: u64, peer: [u8; 32], lan: bool, now: u64) {
-        self.links.insert(link, OnLink { peer, lan, up_ms: now, offer: Turn::default(), answer: Turn::default(), came: 0, offer_came_ms: None, theirs: None, ours: None, barred: false });
+        self.links.insert(link, OnLink { peer, lan, up_ms: now, offer: Turn::default(), answer: Turn::default(), came: 0, offer_came_ms: None, theirs: None, ours: None, barred: false, shown_ms: now });
     }
 
     pub(super) fn down(&mut self, link: u64) {
@@ -154,6 +160,26 @@ impl Exchange {
         self.links.get(&link).is_some_and(|l| l.barred)
     }
 
+    /// Whether device `key` is one whose links are not bound now, since it asked for too much.
+    pub(super) fn flooder(&self, key: &DevKey) -> bool {
+        self.flooders.contains_key(key)
+    }
+
+    /// The device that `link` is bound to showed that it has the link bound too: what went to it
+    /// there without postage has come, or something of its own came so. Its bundles with postage show
+    /// nothing, and neither does the router's own talk: a device that took the binding away sends
+    /// both.
+    pub(super) fn shown(&mut self, link: u64, now: u64) {
+        if let Some(l) = self.links.get_mut(&link) {
+            l.shown_ms = now;
+        }
+    }
+
+    /// Whether nothing on `link` has shown since `at_ms` that the other end has it bound.
+    fn silent_since(&self, link: u64, at_ms: u64) -> bool {
+        self.links.get(&link).is_some_and(|l| l.shown_ms <= at_ms)
+    }
+
     /// Whether `key` may get a real offer on a new link to `peer` now.
     fn may_offer(&self, key: &DevKey, lan: bool, peer: &[u8; 32], now: u64) -> bool {
         self.waits.get(&(*key, lan)).is_none_or(|w| now >= w.at_ms.saturating_add(w.now) || w.crossing(peer, now))
@@ -174,11 +200,16 @@ impl Exchange {
     fn follow(&mut self, now: u64) {
         let back = self.at_ms.saturating_sub(now);
         self.at_ms = now;
+        self.flooders.retain(|_, at| {
+            *at = at.saturating_sub(back);
+            now < at.saturating_add(ms(TOKEN_FLOOD_BAR))
+        });
         if back == 0 {
             return;
         }
         for l in self.links.values_mut() {
             l.up_ms = l.up_ms.saturating_sub(back);
+            l.shown_ms = l.shown_ms.saturating_sub(back);
             for t in [l.offer_came_ms.as_mut(), l.offer.made.as_mut().map(|m| &mut m.at_ms), l.answer.made.as_mut().map(|m| &mut m.at_ms)].into_iter().flatten() {
                 *t = t.saturating_sub(back);
             }
@@ -295,7 +326,7 @@ impl Live {
 
     /// Whether device `key` may get this end's value of link `id`.
     fn may_be_told(&self, id: u64, key: &DevKey) -> bool {
-        !self.bound.contains_key(&id) && !self.exchange.barred(id) && self.may_be_bound(key) && self.dev.sends_on_link(&key.0, &key.1)
+        !self.bound.contains_key(&id) && !self.exchange.barred(id) && !self.exchange.flooder(key) && self.may_be_bound(key) && self.dev.sends_on_link(&key.0, &key.1)
     }
 
     /// Whom the offer on link `id` is for: on a LAN a contact's device whose tag the link's filter has,
@@ -346,11 +377,68 @@ impl Live {
     }
 
     /// The router says that the contact on link `id` keeps asking for more than the token bucket gives
-    /// (`RouteEvent::Flooded`): the link is a stranger's again, for as long as it is up. An own
-    /// device's proof is its own (M5a §4.6).
-    pub(super) fn unbind(&mut self, id: u64, now: u64, rng: &mut dyn CryptoRng) {
+    /// (`RouteEvent::Flooded`): its links are a stranger's again, each for as long as it is up, and no
+    /// new one of that device is bound for `TOKEN_FLOOD_BAR`. An own device's proof is its own
+    /// (M5a §4.6).
+    pub(super) fn flooded_on(&mut self, id: u64, now: u64, rng: &mut dyn CryptoRng) {
         let Some(key) = self.bound.get(&id).copied().filter(|k| k.0 != self.account.account_id) else { return };
-        self.bound.remove(&id);
+        self.exchange.flooders.insert(key, now);
+        let links: Vec<u64> = self.bound.iter().filter(|(_, k)| **k == key).map(|(l, _)| *l).collect();
+        for l in links {
+            self.unbind(l, now, rng);
+        }
+        trace(format_args!("a contact asks for too much on its link: no link of its device is bound for a while"));
+    }
+
+    /// The bound links whose other end seems to have the binding no more (orch, issue #1, 8105419355):
+    /// a message to that one device went there without postage, had no ack for `STAMP_LATER_MS`, and
+    /// nothing on the link has shown otherwise since. The other end can't say that it took the binding
+    /// away, and with it every later message would wait as long.
+    fn silent_links(&self, now: u64) -> BTreeSet<u64> {
+        // not what goes to several devices, or is never acked: a content chunk
+        let waits_for_ack = |row: &i64| {
+            let r: Option<Vec<u8>> = self.store.conn().query_row("SELECT bundle_id FROM outbox WHERE out_id = ?1 AND to_device IS NOT NULL AND ack_secret_sealed IS NOT NULL AND bundle_id IS NOT NULL", [row], |r| r.get(0)).ok();
+            r.and_then(|id| <[u8; 16]>::try_from(id).ok()).is_some_and(|id| self.router.is_direct(&id))
+        };
+        let mut silent = BTreeSet::new();
+        for (row, (links, at)) in &self.direct_rows {
+            // one that was moved here from a lost link went before this one was bound (`silent_since`)
+            if let [l] = links[..]
+                && now >= at.saturating_add(STAMP_LATER_MS)
+                && !silent.contains(&l)
+                && self.bound.get(&l).is_some_and(|k| k.0 != self.account.account_id)
+                && self.exchange.silent_since(l, *at)
+                && waits_for_ack(row)
+            {
+                silent.insert(l);
+            }
+        }
+        silent
+    }
+
+    /// Gives the bindings of `silent_links` up, before what waits on them is stamped.
+    pub(super) fn give_up_silent(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        for l in self.silent_links(now) {
+            self.unbind(l, now, rng);
+            trace(format_args!("link not bound any more: what goes on it without postage isn't acknowledged"));
+        }
+    }
+
+    /// Own bundle `id` is acknowledged, or gone in another way. If it still had no postage, its device
+    /// took it so, on the link it went on.
+    pub(super) fn direct_acked(&mut self, id: &[u8; 16], now: u64) {
+        if !self.router.is_direct(id) {
+            return;
+        }
+        let row: Option<i64> = self.store.conn().query_row("SELECT out_id FROM outbox WHERE bundle_id = ?1", [&id[..]], |r| r.get(0)).ok();
+        if let Some([l]) = row.and_then(|r| self.direct_rows.get(&r)).map(|(l, _)| &l[..]) {
+            self.exchange.shown(*l, now);
+        }
+    }
+
+    /// Link `id` is a stranger's again, for as long as it is up.
+    fn unbind(&mut self, id: u64, now: u64, rng: &mut dyn CryptoRng) {
+        let Some(key) = self.bound.remove(&id) else { return };
         self.exchange.bar(id);
         self.sync_frames.retain(|(l, _)| *l != id);
         self.backups.link_down(id);
@@ -359,7 +447,6 @@ impl Live {
         self.lost_bound.insert(id, (key, now));
         self.rebind(&key, now, rng);
         self.dirty = true;
-        trace(format_args!("link not bound any more: the contact asks for too much on it"));
     }
 }
 

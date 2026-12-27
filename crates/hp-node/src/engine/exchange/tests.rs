@@ -29,6 +29,10 @@ enum Far {
 type Sent = (u64, u64, Vec<u8>);
 
 struct Net {
+    /// Engines whose app is paused: no step of theirs runs, and what comes for them waits here.
+    paused: [Option<Vec<(u64, Vec<u8>)>>; 2],
+    /// Nothing gets through between the engines.
+    lost: bool,
     p: Pair,
     far: BTreeMap<(usize, u64), Far>,
     up_ms: BTreeMap<u64, u64>,
@@ -54,7 +58,7 @@ impl Net {
             n.live().tap.clear();
         }
         p.clock.0.fetch_add(10_000, Ordering::Relaxed);
-        Net { p, far: BTreeMap::new(), up_ms: BTreeMap::new(), rng: TestRng::seeded(seed + 9), sent: [Vec::new(), Vec::new()] }
+        Net { paused: [None, None], lost: false, p, far: BTreeMap::new(), up_ms: BTreeMap::new(), rng: TestRng::seeded(seed + 9), sent: [Vec::new(), Vec::new()] }
     }
     fn now(&self) -> u64 {
         self.p.clock.now_ms()
@@ -131,6 +135,9 @@ impl Net {
 
     fn give(&mut self, i: usize, id: u64, pt: Vec<u8>) {
         let now = self.now();
+        if let Some(waits) = &mut self.paused[i] {
+            return waits.push((id, pt));
+        }
         let n = self.side(i);
         n.e.link(LinkEvent::Frame { id, plain: Box::new(pt.try_into().unwrap()) }, now);
         n.e.commit_and_release();
@@ -142,7 +149,7 @@ impl Net {
         loop {
             let mut to: Vec<(usize, u64, Vec<u8>)> = Vec::new();
             let mut any = false;
-            for i in [A, B] {
+            for i in [A, B].into_iter().filter(|i| self.paused[*i].is_none()).collect::<Vec<_>>() {
                 self.side(i).e.commit_and_release();
                 for (id, pt) in std::mem::take(&mut self.live(i).tap) {
                     let Some(far) = self.far.get_mut(&(i, id)) else { continue };
@@ -153,6 +160,7 @@ impl Net {
                         self.sent[i].push((id, now - self.up_ms[&id], b[..ENVELOPE_LEN].to_vec()));
                     }
                     match (far, frame) {
+                        (Far::Peer, _) if self.lost => {}
                         (Far::Peer, _) => to.push((1 - i, id, pt)),
                         (Far::Between(_, on), Frame::Flow(_)) => to.push((1 - i, *on, pt)),
                         (_, Frame::Flow(_)) => {}
@@ -195,7 +203,7 @@ impl Net {
                     say.extend(go.into_iter().map(|(_, b)| (*i, *id, flow(&b))));
                 }
             }
-            for i in [A, B] {
+            for i in [A, B].into_iter().filter(|i| self.paused[*i].is_none()).collect::<Vec<_>>() {
                 self.side(i).e.tick(now);
                 self.side(i).e.commit_and_release();
             }
@@ -209,6 +217,17 @@ impl Net {
     /// No tick for `ms`.
     fn sleep(&mut self, ms: u64) {
         self.p.clock.0.fetch_add(ms, Ordering::Relaxed);
+    }
+
+    fn pause(&mut self, i: usize) {
+        self.paused[i] = Some(Vec::new());
+    }
+    /// The app of engine `i` runs again and reads what came meanwhile.
+    fn resume(&mut self, i: usize) {
+        for (id, pt) in self.paused[i].take().unwrap() {
+            self.give(i, id, pt);
+        }
+        self.carry();
     }
 
     fn types(&mut self, i: usize, on: bool) {
@@ -699,7 +718,8 @@ fn a_clock_set_back_holds_nothing_back() {
 }
 
 /// Orch's condition: a contact that keeps asking for more than the bucket gives loses the binding,
-/// for as long as the link is up, on a LAN and on the internet. The next link is proven as ever.
+/// for as long as the link is up, on a LAN and on the internet. The next link after the device's bar
+/// (`TOKEN_FLOOD_BAR`; orch, 8105419355) is proven as ever.
 #[test]
 fn a_contact_that_floods_a_link_loses_its_binding() {
     for (k, kind) in [LinkKind::Lan, LinkKind::Internet].into_iter().enumerate() {
@@ -726,6 +746,8 @@ fn a_contact_that_floods_a_link_loses_its_binding() {
         n.types(A, true);
         assert_eq!(n.sent[A].len(), sent);
         n.down(7);
+        n.sleep(10 * MIN);
+        n.run(TICK);
         n.up(8, kind);
         n.run(4_000);
         assert_eq!((n.bound(A), n.bound(B)), (vec![(8, b)], vec![(8, a)]), "{kind:?}");
@@ -770,7 +792,7 @@ impl Work {
     fn done(&mut self, n: &mut Net) {
         loop {
             let mut any = false;
-            for i in [A, B] {
+            for i in [A, B].into_iter().filter(|i| n.paused[*i].is_none()).collect::<Vec<_>>() {
                 n.side(i).e.commit_and_release();
                 let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 while !(n.live(i).building.is_empty() && n.live(i).stamping.is_empty()) && std::time::Instant::now() < end {
@@ -797,10 +819,15 @@ impl Net {
     fn messages(&mut self, i: usize) -> i64 {
         self.live(i).store.conn().query_row("SELECT count(*) FROM message WHERE content_type = 1", [], |r| r.get(0)).unwrap()
     }
+    fn says(&mut self, w: &mut Work, i: usize, text: &str) {
+        let to = conv_of(&self.key(1 - i).0);
+        self.side(i).e.input(EngineInput::Command(1, Command::SendText { conv: ConvId(to), text: text.into(), reply_to: None, preview: None }));
+        w.done(self);
+    }
     /// How long a text of engine `i`'s takes to the other one, up to two minutes.
     fn text_takes(&mut self, w: &mut Work, i: usize, text: &str) -> u64 {
-        let (had, from, to) = (self.messages(1 - i), self.now(), conv_of(&self.key(1 - i).0));
-        self.side(i).e.input(EngineInput::Command(1, Command::SendText { conv: ConvId(to), text: text.into(), reply_to: None, preview: None }));
+        let (had, from) = (self.messages(1 - i), self.now());
+        self.says(w, i, text);
         loop {
             w.done(self);
             let took = self.now() - from;
@@ -865,4 +892,324 @@ fn a_sender_whose_link_lost_its_binding_does_not_wait_with_every_message() {
     let took: Vec<u64> = (0..3).map(|k| n.text_takes(&mut w, A, &format!("after {k}"))).collect();
     eprintln!("REVIEW flood: bound at A {}, at B {}; a text took {before} ms before, {took:?} ms after", n.bound(A).len(), n.bound(B).len());
     assert!(took.iter().skip(1).all(|t| *t < 5_000), "{took:?}");
+}
+
+impl Net {
+    /// A new link of engine `i`'s to a stranger who says nothing by himself.
+    fn stranger(&mut self, i: usize, id: u64) {
+        let r = self.claims(None, id);
+        self.up_to(i, id, NODE_X, LinkKind::Lan, Far::Other(r, vec![]));
+    }
+    /// What the unproven links of engine `i` may bring together is used up.
+    fn use_up(&mut self, i: usize) {
+        let now = self.now();
+        let f = &mut self.live(i).flow_limit;
+        let mut l = 10_000;
+        while f.open(l, false, now) {
+            f.missed(l, false, now);
+            l += 1;
+        }
+    }
+}
+
+/// An envelope with the hint of `of`'s and nothing else of it.
+fn same_hint(of: &[u8], rng: &mut TestRng) -> Vec<u8> {
+    let mut j = junk(rng);
+    j[..9].copy_from_slice(&of[..9]);
+    j
+}
+
+/// Orch's answer to the review (8105419355, 1): on a link that isn't proven, a frame whose hint names
+/// a session is read whatever strangers have used up, by that one session. If that one doesn't open
+/// it, nothing else is tried, and it takes nothing from what strangers get either.
+#[test]
+fn a_frame_whose_hint_names_a_session_is_read_past_the_limit_by_that_one_alone() {
+    let mut n = Net::new("ex-hint", 930);
+    let (b, now) = (n.key(B), n.now());
+    n.use_up(A);
+    let good = n.sealed_for(A);
+    n.stranger(A, 91);
+    n.give(A, 91, flow(&good));
+    assert!(n.live(A).typing_rx.contains_key(&b.0), "read");
+    // still two frames a link at most, whatever their hint says
+    let again = n.sealed_for(A);
+    n.stranger(A, 92);
+    for _ in 0..2 {
+        let j = same_hint(&again, &mut n.rng);
+        n.give(A, 92, flow(&j));
+    }
+    let before = n.live(A).dev.save();
+    n.give(A, 92, flow(&again));
+    assert_eq!(n.live(A).dev.save(), before, "a third one isn't");
+    // a contact's junk with good hints, on more links than strangers have tries
+    let mut n = Net::new("ex-hint-2", 940);
+    let good = n.sealed_for(A);
+    for id in 20..100 {
+        n.stranger(A, id);
+        for _ in 0..2 {
+            let j = same_hint(&good, &mut n.rng);
+            n.give(A, id, flow(&j));
+        }
+    }
+    assert!(n.live(A).flow_limit.open(1, false, now), "no try with the other sessions");
+    // on a proven link the limit is the link's, hint or not
+    let mut n = Net::new("ex-hint-3", 950);
+    n.up(7, LinkKind::Lan);
+    n.run(3_000);
+    assert_eq!(n.bound(A).len(), 1);
+    let (good, now) = (n.sealed_for(A), n.now());
+    let j = same_hint(&good, &mut n.rng);
+    for _ in 0..40 {
+        n.give(A, 7, flow(&j));
+    }
+    assert!(!n.live(A).flow_limit.open(7, true, now));
+    n.give(A, 7, flow(&good));
+    assert!(!n.live(A).typing_rx.contains_key(&b.0), "not read now");
+}
+
+/// The Stand-in's condition (8105451789): M uses up what B's unproven links may bring, and passes A's
+/// offer on to B. If B made a commit for that one only, M would see that A and B are contacts.
+#[test]
+fn a_commit_shows_nothing_either_when_the_limit_is_used_up() {
+    let mut n = Net::new("ex-dirty-2", 960);
+    let good = n.sealed_for(A);
+    n.use_up(A);
+    let mut came = Vec::new();
+    for (id, env) in [(83, good.clone()), (84, junk(&mut n.rng)), (85, same_hint(&good, &mut n.rng)), (86, vec![0xEE; ENVELOPE_LEN])] {
+        n.stranger(A, id);
+        let now = n.now();
+        for _ in 0..3 {
+            assert!(!n.live(A).dirty);
+            n.p.e.e.link(LinkEvent::Frame { id, plain: Box::new(flow(&env).try_into().unwrap()) }, now);
+            came.push(n.live(A).dirty);
+            n.carry();
+        }
+    }
+    assert_eq!(came, [[true, true, false]; 4].concat(), "a commit for each of the two, and nothing else to tell them apart");
+}
+
+impl Net {
+    /// The texts of the other one's that engine `i` has.
+    fn got(&mut self, i: usize) -> i64 {
+        let from = self.key(1 - i).0;
+        self.live(i).store.conn().query_row("SELECT count(*) FROM message WHERE content_type = 1 AND sender_account_id = ?1", [&from[..]], |r| r.get(0)).unwrap()
+    }
+    /// What engine `i`'s app is told from now on.
+    fn listen(&mut self, i: usize) -> mpsc::UnboundedReceiver<Event> {
+        let (ev, r) = mpsc::unbounded_channel();
+        self.side(i).e.ev = ev;
+        r
+    }
+    /// How many bundles of engine `i`'s to one device still have no postage.
+    fn unstamped(&mut self, i: usize) -> usize {
+        let l = self.live(i);
+        let ids: Vec<Vec<u8>> = l.store.conn().prepare("SELECT bundle_id FROM outbox WHERE bundle_id IS NOT NULL AND to_device IS NOT NULL").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        ids.into_iter().filter(|id| l.router.is_direct(&id[..].try_into().unwrap())).count()
+    }
+}
+
+/// How often the app was told of a new message.
+fn told_new(r: &mut mpsc::UnboundedReceiver<Event>) -> usize {
+    std::iter::from_fn(|| r.try_recv().ok()).filter(|e| matches!(e, Event::MessageReceived { .. })).count()
+}
+
+/// Two contacts whose link 7 is bound at both ends, and their work.
+fn bound_pair(name: &str, seed: u64, kind: LinkKind) -> (Net, Work) {
+    let mut n = Net::new(name, seed);
+    // these were handed over by `Pair::settle`: their bundles would be got twice, and never acked
+    for i in [A, B] {
+        n.live(i).store.conn().execute("DELETE FROM outbox", []).unwrap();
+    }
+    let w = Work::new(&mut n);
+    let (an, bn) = (n.p.e.node, n.p.m.node);
+    n.found(A, bn);
+    n.found(B, an);
+    n.up(7, kind);
+    n.run(4_000);
+    assert_eq!((n.bound(A).len(), n.bound(B).len()), (1, 1));
+    (n, w)
+}
+
+/// B took the binding away and goes on writing to A, with postage. A's messages wait all the same,
+/// so what B says that way must not count for the link: only the first of A's waits.
+#[test]
+fn a_contact_that_writes_with_postage_does_not_keep_a_lost_binding_up() {
+    let (mut n, mut w) = bound_pair("ex-silent-talk", 970, LinkKind::Internet);
+    n.live(B).handle_router(vec![ROut::Event(RouteEvent::Flooded { link: 7 })], 0, &mut TestRng::seeded(1));
+    n.carry();
+    n.says(&mut w, A, "first");
+    let (had, heard) = (n.got(B), n.got(A));
+    for k in 0..4 {
+        n.run(4_500);
+        n.says(&mut w, B, &format!("with postage {k}"));
+    }
+    assert_eq!((n.got(B), n.got(A)), (had, heard + 4), "B's come, and A's waits");
+    n.run(2_000);
+    w.done(&mut n);
+    assert_eq!((n.got(B), n.bound(A)), (had + 1, vec![]));
+    assert_eq!(n.text_takes(&mut w, A, "second"), 0);
+}
+
+/// Orch's condition (8105419355, 1): the other end is only slow, or its app is paused. Every message
+/// arrives, later, and none is shown twice; and A pays postage on that link from then on, no more.
+#[test]
+fn a_peer_whose_app_is_paused_gets_everything_once() {
+    for (k, kind) in [LinkKind::Lan, LinkKind::Internet].into_iter().enumerate() {
+        let (mut n, mut w) = bound_pair(&format!("ex-paused-{k}"), 980 + 10 * k as u64, kind);
+        let (b, had) = (n.key(B), n.got(B));
+        let mut told = n.listen(B);
+        // for less than the wait: nothing changes
+        n.pause(B);
+        n.says(&mut w, A, "one");
+        n.run(15_000);
+        n.resume(B);
+        n.run(TICK);
+        assert_eq!((n.got(B), n.bound(A)), (had + 1, vec![(7, b)]), "{kind:?}");
+        // for more: A gives the binding up, and B reads both ways that each message came
+        n.pause(B);
+        n.says(&mut w, A, "two");
+        n.run(5_000);
+        n.says(&mut w, A, "three");
+        n.run(14_750);
+        assert_eq!((n.bound(A), n.unstamped(A)), (vec![(7, b)], 2), "not before the wait is over");
+        n.run(250);
+        w.done(&mut n);
+        assert_eq!((n.bound(A), n.unstamped(A)), (vec![], 0), "the later one is stamped at once too");
+        n.says(&mut w, A, "four");
+        n.run(20_000);
+        w.done(&mut n);
+        assert_eq!(n.got(B), had + 1);
+        n.resume(B);
+        n.run(TICK);
+        w.done(&mut n);
+        n.run(60_000);
+        w.done(&mut n);
+        assert_eq!(n.got(B), had + 4, "{kind:?}: all are there");
+        assert_eq!(told_new(&mut told), 4, "{kind:?}: and each was shown once");
+        assert!(n.live(A).direct_rows.is_empty());
+        // B still had it bound, and its own first message on it (a receipt) found out in the same way:
+        // nothing waits any more, in either direction
+        assert!(n.bound(B).is_empty());
+        assert_eq!((n.text_takes(&mut w, A, "five"), n.text_takes(&mut w, B, "back")), (0, 0));
+        // the next link is proven as ever
+        n.down(7);
+        n.up(8, kind);
+        n.run(4_000);
+        assert_eq!((n.bound(A).len(), n.bound(B).len()), (1, 1), "{kind:?}");
+    }
+}
+
+/// One message got lost, but the link shows since then that the other end has it bound: a message
+/// without postage was acked, or came, or the device typed. Then the binding stays.
+#[test]
+fn a_link_that_shows_that_it_is_bound_stays_so() {
+    for how in 0..3 {
+        let (mut n, mut w) = bound_pair(&format!("ex-shown-{how}"), 1_000 + 10 * how, LinkKind::Internet);
+        // the first message brings more with it, both ways
+        n.text_takes(&mut w, A, "before");
+        n.run(2_000);
+        w.done(&mut n);
+        n.run(2_000);
+        assert_eq!((n.unstamped(A), n.unstamped(B)), (0, 0), "all is acked");
+        let (b, had) = (n.key(B), n.got(B));
+        n.lost = true;
+        n.says(&mut w, A, "lost");
+        n.lost = false;
+        n.run(5_000);
+        assert_eq!(n.got(B), had, "control: it is lost");
+        match how {
+            0 => assert_eq!(n.text_takes(&mut w, A, "acked"), 0),
+            1 => assert_eq!(n.text_takes(&mut w, B, "without postage"), 0),
+            _ => n.types(B, true),
+        }
+        n.run(16_000);
+        w.done(&mut n);
+        assert_eq!(n.got(B), had + 1 + i64::from(how == 0), "{how}: it came with its postage");
+        assert_eq!(n.bound(A), vec![(7, b)], "{how}");
+        let at_b = n.bound(B).len();
+        assert_eq!((n.text_takes(&mut w, A, "after"), at_b), (0, 1), "{how}");
+    }
+}
+
+/// A bundle that was moved to this link from one that went down is no sign against it: it had not
+/// gone here for the whole wait.
+#[test]
+fn a_message_that_moved_to_a_new_link_does_not_end_its_binding() {
+    let (mut n, mut w) = bound_pair("ex-moved", 1_030, LinkKind::Internet);
+    let b = n.key(B);
+    n.lost = true;
+    n.says(&mut w, A, "moved");
+    n.run(15_000);
+    n.lost = false;
+    n.up(8, LinkKind::Internet);
+    n.run(4_000);
+    assert_eq!(n.bound(A).len(), 2);
+    n.lost = true;
+    n.down(7);
+    assert!(n.live(A).direct_rows.values().all(|(l, _)| l == &[8]) && !n.live(A).direct_rows.is_empty(), "control: it moved");
+    n.run(1_500);
+    w.done(&mut n);
+    assert!(n.live(A).direct_rows.is_empty(), "control: its time is over");
+    assert_eq!(n.bound(A), vec![(8, b)]);
+}
+
+/// Orch's condition (8105419355, 1): after `Flooded` no link of that device is bound for 10 minutes,
+/// so that a new link doesn't bring it another 10 s of flood; and none that it had already keeps its
+/// binding. The clock's step back doesn't make the bar longer.
+#[test]
+fn a_device_that_floods_is_barred_on_every_link_for_ten_minutes() {
+    let mut n = Net::new("ex-bar", 1_040);
+    let (a, b, an, bn) = (n.key(A), n.key(B), n.p.e.node, n.p.m.node);
+    n.found(A, bn);
+    n.found(B, an);
+    n.up(7, LinkKind::Internet);
+    n.up(8, LinkKind::Lan);
+    n.run(4_000);
+    assert_eq!((n.bound(A).len(), n.bound(B).len()), (2, 2));
+    let start = n.now();
+    n.live(B).handle_router(vec![ROut::Event(RouteEvent::Flooded { link: 7 })], start, &mut TestRng::seeded(1));
+    n.carry();
+    assert!(n.bound(B).is_empty(), "on no link of it");
+    n.down(7);
+    n.down(8);
+    // B's frames stay as they are for everybody, and no value of its goes
+    let try_one = |n: &mut Net, id: u64, kind| {
+        n.up(id, kind);
+        n.run(4_000);
+        assert_eq!(n.frames(B, id), vec![(1_000, ENVELOPE_LEN, 0x11), (2_000, ENVELOPE_LEN, 0x11)]);
+        let got = (n.told(B, id), n.bound(A).len(), n.bound(B).len());
+        n.down(id);
+        got
+    };
+    assert_eq!(try_one(&mut n, 9, LinkKind::Internet), (None, 0, 0));
+    assert_eq!(try_one(&mut n, 10, LinkKind::Lan), (None, 0, 0));
+    // nor does a stamped value of A's bind one
+    n.up(11, LinkKind::Lan);
+    let p = n.live(A).link_bind[&11].payload(&a);
+    let mut v = [0u8; 16];
+    v.copy_from_slice(&p[1..]);
+    n.live(B).bindings_in.push((a.0, a.1, p[0] == 1, v, Some(11)));
+    n.live(B).dirty = true;
+    n.run(1_000);
+    assert!(n.bound(B).is_empty() && n.live(B).hinted.is_empty());
+    n.down(11);
+    // until its end, to the tick
+    let now = n.now();
+    n.sleep(start + 10 * MIN - 2 * TICK - now);
+    n.run(TICK);
+    assert!(n.live(B).exchange.flooder(&a));
+    n.run(TICK);
+    assert!(!n.live(B).exchange.flooder(&a));
+    // A's offers had no answer in that time, so B's binds the next one
+    assert_eq!(try_one(&mut n, 12, LinkKind::Lan), (Some(a), 1, 1));
+    let _ = b;
+    // a clock set back takes the bar with it
+    let now = n.now();
+    n.live(B).exchange.flooders.insert(a, now);
+    n.p.clock.0.fetch_sub(2 * HOUR, Ordering::Relaxed);
+    n.run(TICK);
+    assert!(n.live(B).exchange.flooder(&a));
+    n.sleep(10 * MIN);
+    n.run(TICK);
+    assert!(!n.live(B).exchange.flooder(&a));
 }

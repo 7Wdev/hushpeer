@@ -1930,6 +1930,17 @@ impl Device {
         }
     }
 
+    /// Which session the hint of ratchet envelope `env` names, and whether that one opens its header:
+    /// `None` if it names none. One lookup, and one session's header keys. Only the two ends of a
+    /// session can make its hints, so a frame that has one is no stranger's; if that one session
+    /// doesn't open it, no other needs to be asked (M4 §15.15). [`Self::deliver_flow`] then opens it
+    /// in the session that is named, which it asks first.
+    pub fn hint_opens(&self, env: &[u8]) -> Option<bool> {
+        let Ok(Envelope::Ratchet(r)) = Envelope::decode(env) else { return None };
+        let sid = self.hints.get(&r.hint)?;
+        Some(self.sessions.iter().find(|s| &s.id == sid)?.open_header(&r).is_some())
+    }
+
     /// Whether something left a hold or a pointer came since the last call: what found no room
     /// before may find some now ([`Self::room_for`]).
     pub fn take_made_room(&mut self) -> bool {
