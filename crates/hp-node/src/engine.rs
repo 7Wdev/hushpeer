@@ -390,6 +390,9 @@ struct Live {
     /// applied after the commit, in arrival order; kept here when a later step of the same
     /// iteration failed, for the next.
     ops_after: Vec<(IdOp, Option<i64>)>,
+    /// `identity_pending` rows whose op the storage refused (`StoreError::is_storage`): tried again
+    /// after the next main commit, or by the next start.
+    ops_refused: Vec<i64>,
     /// `identity_pending` rows of applied ops whose sends wait in `out` (M5a §7.7; orch's ruling
     /// 7812318125): the next main commit deletes them with the sends' outbox rows.
     sends_due: Vec<i64>,
@@ -924,6 +927,8 @@ type InTx<'a> = &'a dyn Fn(&hp_store::sql::Transaction<'_>) -> Result<(), hp_sto
 struct Then<'a> {
     done: InTx<'a>,
     sends: &'a dyn Fn(&hp_store::sql::Transaction<'_>, u8) -> Result<(), hp_store::sql::Error>,
+    /// Set when the storage refused the op's transaction: the row stays.
+    refused: &'a std::cell::Cell<bool>,
 }
 
 pub(crate) struct Engine {
@@ -1378,6 +1383,7 @@ impl Engine {
             carried: Vec::new(),
             identity: Vec::new(),
             ops_after: Vec::new(),
+            ops_refused: Vec::new(),
             sends_due: Vec::new(),
             join_sent: Vec::new(),
             dirty: false,
@@ -1443,7 +1449,7 @@ impl Engine {
         self.refresh_extra_tags();
         // M5a §7.7: identity ops that a stop left between the main commit and their own
         // transaction, before anything else runs
-        if self.replay_identity() {
+        if self.replay_identity(None) {
             self.refresh_contacts();
             self.refresh_extra_tags();
         }
@@ -1453,15 +1459,16 @@ impl Engine {
     /// M5a §7.7 (the PC agent's review point B1): the received identity objects that a main
     /// commit stored but whose op did not run before a stop, applied in the order they arrived.
     /// Each op deletes its row in its own transaction; applying one again changes nothing.
-    /// `true` when the contacts changed.
-    fn replay_identity(&mut self) -> bool {
+    /// `only`: these rows alone (the storage refused their ops). `true` when the contacts changed.
+    fn replay_identity(&mut self, only: Option<&[i64]>) -> bool {
         let now = self.now();
         let Some(live) = self.live.as_mut() else { return false };
-        let rows = crate::idpending::load(&mut live.store);
+        let mut rows = crate::idpending::load(&mut live.store);
+        rows.retain(|w| only.is_none_or(|ids| w.sends == 0 && ids.contains(&w.id)));
         if rows.is_empty() {
             return false;
         }
-        trace(format_args!("{} identity ops left from before a stop", rows.len()));
+        trace(format_args!("{} identity ops left from before {}", rows.len(), if only.is_some() { "a refusal of the storage" } else { "a stop" }));
         let mut refresh = false;
         for w in rows {
             if w.sends != 0 {
@@ -3355,8 +3362,11 @@ impl Engine {
     /// The identity ops of what the last commit stored (M5a §7.7), each in a transaction of its own.
     /// Whether the contacts changed; `None`: a test stopped the node here.
     fn run_ops(&mut self, now: u64) -> Option<bool> {
-        let ops = std::mem::take(&mut self.live.as_mut()?.ops_after);
-        let mut refresh = false;
+        let live = self.live.as_mut()?;
+        let ops = std::mem::take(&mut live.ops_after);
+        let refused = std::mem::take(&mut live.ops_refused);
+        // those that the storage refused came first
+        let mut refresh = !refused.is_empty() && self.replay_identity(Some(&refused));
         for (op, row) in ops {
             // tests only: a stop between the main commit and this op (M5a §7.7)
             let mailbox = matches!(op, IdOp::Mailbox(..));
@@ -4269,12 +4279,13 @@ fn apply_prekey(store: &mut Store, account: &Account, peer: &[u8; 32], bytes: &[
 /// this device is not stored: this device's prekeys are its own (`own_spk`). A record that comes
 /// before the manifest that lists its device waits for it (`account::receive_prekey`), and is
 /// checked and stored when that manifest is accepted (`IdentityEvent::PrekeysAcceptedLate`).
-/// `then` goes in the transaction that stores the record or keeps it waiting (M5a §7.7).
-fn apply_prekey_in(store: &mut Store, account: &Account, peer: &[u8; 32], bytes: &[u8], now: u64, rng: &mut dyn CryptoRng, then: account::InApply<'_>) {
+/// `then` goes in the transaction that stores the record or keeps it waiting (M5a §7.7). Whether
+/// the storage refused that.
+fn apply_prekey_in(store: &mut Store, account: &Account, peer: &[u8; 32], bytes: &[u8], now: u64, rng: &mut dyn CryptoRng, then: account::InApply<'_>) -> bool {
     if *peer == account.account_id && hp_wire::PrekeyRecord::decode(bytes).is_ok_and(|r| r.device_id == account.device.device_id) {
-        return;
+        return false;
     }
-    let _ = account::receive_prekey_in(store, peer, bytes, now, rng, then);
+    crate::duty::refused(&account::receive_prekey_in(store, peer, bytes, now, rng, then))
 }
 
 /// What one run of the upkeep did.
@@ -7314,6 +7325,8 @@ impl Live {
                 if let Some(id) = row {
                     if marked.get() {
                         self.sends_due.push(id);
+                    } else if crate::duty::refused(&r) {
+                        self.ops_refused.push(id);
                     } else {
                         let _ = self.store.transaction(|tx, _| Ok(crate::idpending::delete(tx, id)?));
                         self.store.note_key_deletion();
@@ -7393,7 +7406,9 @@ impl Live {
                     Ok(end(tx, sealer, rng, &crate::duty::sends_of(&acc, s))?)
                 };
                 let out = self.duty.on_control(&mut self.store, &self.account, self.repair.hash_key(), &acc, ct, sent_ms, &payload, now, rng, Some(&then));
-                if let Some(id) = row {
+                if let Some(id) = row.filter(|_| out.refused) {
+                    self.ops_refused.push(id);
+                } else if let Some(id) = row {
                     // it changed nothing in the store (it may still be answered `full`)
                     if owed.borrow().is_none() && self.store.transaction(|tx, sealer| end(tx, sealer, rng, &out.sends)).is_err() {
                         // the next main commit deletes it
@@ -7411,21 +7426,22 @@ impl Live {
             }
             IdOp::PeerAck(acc) => {
                 use crate::idpending::{SEND_IDENTITY, SEND_JOIN_QUEUE};
-                let advanced = self.join_state(&acc) == Some(2)
-                    && self
-                        .store
-                        .transaction(|tx, _| {
-                            tx.execute("UPDATE joining SET state = 3 WHERE inviter_account = ?1", [&acc[..]])?;
-                            // M5a §7.7: the sends below wait for the main commit with this mark
-                            if let Some(id) = row {
-                                crate::idpending::mark(tx, id, SEND_IDENTITY | SEND_JOIN_QUEUE)?;
-                            }
-                            Ok(())
-                        })
-                        .is_ok();
+                let r = (self.join_state(&acc) == Some(2)).then(|| {
+                    self.store.transaction(|tx, _| {
+                        tx.execute("UPDATE joining SET state = 3 WHERE inviter_account = ?1", [&acc[..]])?;
+                        // M5a §7.7: the sends below wait for the main commit with this mark
+                        if let Some(id) = row {
+                            crate::idpending::mark(tx, id, SEND_IDENTITY | SEND_JOIN_QUEUE)?;
+                        }
+                        Ok(())
+                    })
+                });
+                let advanced = matches!(r, Some(Ok(())));
                 if let Some(id) = row {
                     if advanced {
                         self.sends_due.push(id);
+                    } else if matches!(&r, Some(Err(e)) if e.is_storage()) {
+                        self.ops_refused.push(id);
                     } else {
                         let _ = self.store.transaction(|tx, _| Ok(crate::idpending::delete(tx, id)?));
                     }
@@ -7457,11 +7473,14 @@ impl Live {
                     marked.set(true);
                     Ok(())
                 };
-                let then = row.map(|_| Then { done: &del, sends: &sends });
+                let refused = std::cell::Cell::new(false);
+                let then = row.map(|_| Then { done: &del, sends: &sends, refused: &refused });
                 let r = self.apply_control(peer, ct, &bytes, from, then, now, rng, ev);
                 if let Some(id) = row {
                     if marked.get() {
                         self.sends_due.push(id);
+                    } else if refused.get() && !done.get() {
+                        self.ops_refused.push(id);
                     } else {
                         // an object that changed nothing (a duplicate, a refused one) ends here
                         if !done.get() {
@@ -7486,6 +7505,11 @@ impl Live {
     #[allow(clippy::too_many_arguments)]
     fn apply_control(&mut self, peer: [u8; 32], ct: u8, bytes: &[u8], from: Option<[u8; 16]>, then: Option<Then<'_>>, now: u64, rng: &mut dyn CryptoRng, ev: &mpsc::UnboundedSender<Event>) -> bool {
         let done: account::InApply<'_> = then.as_ref().map(|t| t.done);
+        let refused = |r: bool| {
+            if let Some(t) = then.as_ref().filter(|_| r) {
+                t.refused.set(true);
+            }
+        };
         match ct {
             ctype::MANIFEST => {
                 if peer == self.account.account_id && !own_manifest_ok(&self.store, &self.account, from, bytes) {
@@ -7502,7 +7526,9 @@ impl Live {
                             return true;
                         }
                     }
-                    match account::confirm_claim_in(&mut self.store, &peer, bytes, now, done) {
+                    let r = account::confirm_claim_in(&mut self.store, &peer, bytes, now, done);
+                    refused(crate::duty::refused(&r));
+                    match r {
                         Ok(Ok(settled)) => self.claims_settled(settled, now, rng),
                         // the contact and its session rows are gone: its sessions go too,
                         // or the next commit would write them back
@@ -7520,7 +7546,9 @@ impl Live {
                     let queued = queued_bundles(&self.store, &peer);
                     let own_set = |live: &Live| (peer == live.account.account_id).then(|| account::own_aks(&live.store, &live.account).ok()).flatten();
                     let stood = own_set(self);
-                    if let Ok((decision, ev)) = account::accept_manifest_in(&mut self.store, bytes, Some(&peer), now, done) {
+                    let r = account::accept_manifest_in(&mut self.store, bytes, Some(&peer), now, done);
+                    refused(crate::duty::refused(&r));
+                    if let Ok((decision, ev)) = r {
                         // M5a §3.2 step 4: an own manifest that removes a device closed the
                         // links it made and this device's own (each with its sync op);
                         // the invite tags are refreshed after this op, the backup goes
@@ -7553,7 +7581,7 @@ impl Live {
             }
             ctype::PREKEY => {
                 if prekey_sender_ok(&self.store, &self.account, &peer, from) {
-                    apply_prekey_in(&mut self.store, &self.account, &peer, bytes, now, rng, done);
+                    refused(apply_prekey_in(&mut self.store, &self.account, &peer, bytes, now, rng, done));
                 }
             }
             ctype::ADDRESS_KEY_SET => {
@@ -7568,6 +7596,11 @@ impl Live {
                     let r = account::accept_contact_aks(&mut self.store, &peer, &name, &aks, from, now, rng);
                     if matches!(r, Ok(account::AksOutcome::Dropped)) {
                         trace(format_args!("address key set dropped: it waits on a newer manifest and its sender is not known"));
+                        return true;
+                    }
+                    // not stored: the join doesn't end by it yet
+                    if then.is_some() && crate::duty::refused(&r) {
+                        refused(true);
                         return true;
                     }
                     // (one that waits for its manifest counts once that comes)
@@ -7587,6 +7620,7 @@ impl Live {
                         }
                         Ok(())
                     });
+                    refused(ended.as_ref().is_err_and(hp_store::StoreError::is_storage));
                     if asked && ended.is_ok() {
                         self.send_identity(&peer, now, rng);
                     }
@@ -12217,6 +12251,7 @@ mod standin_probe_stop {
 /// start applies them before anything else. Applying a row twice changes nothing.
 #[cfg(all(test, feature = "crash-points"))]
 mod identity_pending_tests {
+    mod failed;
     mod mailbox;
 
     use super::own_fixture::{linked, Own, T0};

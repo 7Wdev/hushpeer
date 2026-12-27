@@ -71,6 +71,13 @@ pub(crate) struct Out {
     pub mailboxes: bool,
     /// The free disk was read: the router's total cap from now on.
     pub cap: Option<u64>,
+    /// The storage refused what a received object changes: it is still to be applied.
+    pub refused: bool,
+}
+
+/// Whether the storage refused it (`StoreError::is_storage`).
+pub(crate) fn refused<T>(r: &Result<T, hp_identity::IdentityError>) -> bool {
+    matches!(r, Err(hp_identity::IdentityError::Store(e)) if e.is_storage())
 }
 
 impl Out {
@@ -299,14 +306,18 @@ impl Driver {
         match ct {
             ctype::MAILBOX_ASK => {
                 let Ok(a) = MailboxAsk::decode(payload) else { return out };
-                if let Ok(AskOutcome::Answer(ans)) = mailbox_store::on_ask_in(store, hk, &own, from, &a, sent_ms, self.cap, now, rng, then) {
+                let r = mailbox_store::on_ask_in(store, hk, &own, from, &a, sent_ms, self.cap, now, rng, then);
+                out.refused = refused(&r);
+                if let Ok(AskOutcome::Answer(ans)) = r {
                     out.duties |= ans.accept;
                     out.answer(*from, ans);
                 }
             }
             ctype::MAILBOX_ANSWER => {
                 let Ok(a) = MailboxAnswer::decode(payload) else { return out };
-                match mailbox_store::on_answer_in(store, hk, &own, &mut self.mem, from, &a, now, rng, then) {
+                let r = mailbox_store::on_answer_in(store, hk, &own, &mut self.mem, from, &a, now, rng, then);
+                out.refused = refused(&r);
+                match r {
                     Ok(AnswerOutcome::Accepted) => out.mailboxes = true,
                     Ok(AnswerOutcome::AskedAgain(k)) => out.ask(*from, &k),
                     Ok(AnswerOutcome::Replaced(c)) => out.choice(&c),
@@ -315,7 +326,9 @@ impl Driver {
             }
             ctype::MAILBOX_RELEASE => {
                 let Ok(r) = MailboxRelease::decode(payload) else { return out };
-                out.duties |= mailbox_store::on_release_in(store, hk, &own, from, &r, sent_ms, now, rng, then).unwrap_or(false);
+                let r = mailbox_store::on_release_in(store, hk, &own, from, &r, sent_ms, now, rng, then);
+                out.refused = refused(&r);
+                out.duties |= r.unwrap_or(false);
             }
             _ => {}
         }

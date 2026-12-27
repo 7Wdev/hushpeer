@@ -9,24 +9,24 @@ use hp_wire::sync::{MailboxAnswer, MailboxAsk, MailboxRelease};
 use hp_wire::{SecretKey32, WireError};
 
 /// A contact with no session, for the choice.
-const D: [u8; 32] = [0xD0; 32];
-const NOW: u64 = T0 + 60_000;
+pub(super) const D: [u8; 32] = [0xD0; 32];
+pub(super) const NOW: u64 = T0 + 60_000;
 const SLOT: u8 = 0;
 
-fn ask(k: u8) -> Vec<u8> {
+pub(super) fn ask(k: u8) -> Vec<u8> {
     MailboxAsk { slot: SLOT, key: SecretKey32::from_bytes([k; 32]), quota: 1 << 20 }.encode().unwrap().to_vec()
 }
 
-fn answer(accept: bool) -> Result<Vec<u8>, WireError> {
+pub(super) fn answer(accept: bool) -> Result<Vec<u8>, WireError> {
     Ok(MailboxAnswer { slot: SLOT, accept }.encode()?.to_vec())
 }
 
-fn release() -> Vec<u8> {
+pub(super) fn release() -> Vec<u8> {
     MailboxRelease { slot: SLOT }.encode().unwrap().to_vec()
 }
 
 /// Mailbox object `ct` of C is in E's next commit.
-fn comes(eng: &mut Engine, w: &World, ct: u8, sent_ms: u64, object: &[u8]) {
+pub(super) fn comes(eng: &mut Engine, w: &World, ct: u8, sent_ms: u64, object: &[u8]) {
     let live = eng.live.as_mut().unwrap();
     live.identity.push(IdOp::Mailbox(w.cid, ct, sent_ms, zeroize::Zeroizing::new(object.to_vec())));
     live.dirty = true;
@@ -34,7 +34,7 @@ fn comes(eng: &mut Engine, w: &World, ct: u8, sent_ms: u64, object: &[u8]) {
 }
 
 /// The mailbox objects for C in E's outbox, as C's device reads them.
-fn told(w: &mut World, eng: &Engine) -> Vec<(u8, Vec<u8>)> {
+pub(super) fn told(w: &mut World, eng: &Engine) -> Vec<(u8, Vec<u8>)> {
     let mut st = store(eng).conn().prepare("SELECT envelope FROM outbox WHERE to_account = ?1 ORDER BY out_id").unwrap();
     let rows: Vec<Vec<u8>> = st.query_map([&w.cid[..]], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
     let dev = w.dev_c.as_mut().unwrap();
@@ -50,17 +50,17 @@ fn told(w: &mut World, eng: &Engine) -> Vec<(u8, Vec<u8>)> {
 }
 
 /// Whether E serves C, and since which ask.
-fn serves(s: &Store, c: &[u8; 32]) -> Option<(bool, u64)> {
+pub(super) fn serves(s: &Store, c: &[u8; 32]) -> Option<(bool, u64)> {
     mailbox_store::duty_row(s.conn(), s.sealer(), c).unwrap().map(|d| (d.state == mailbox_store::SERVING, d.accepted_ms))
 }
 
 /// The own mailboxes: the account and whether it has accepted.
-fn mailboxes(s: &Store) -> Vec<([u8; 32], bool)> {
+pub(super) fn mailboxes(s: &Store) -> Vec<([u8; 32], bool)> {
     account::current_mailboxes(s).unwrap().iter().map(|m| (m.account_id, m.active)).collect()
 }
 
 /// E asked C to be its mailbox.
-fn asked(eng: &mut Engine, w: &World) {
+pub(super) fn asked(eng: &mut Engine, w: &World) {
     let live = eng.live.as_mut().unwrap();
     mailbox_store::record_seen(&mut live.store, &w.cid, NOW, true).unwrap();
     let (hk, own) = (syncstore::hash_key(&live.store).unwrap().unwrap(), OwnDevices::load(&live.store, &live.account).unwrap());
@@ -69,7 +69,7 @@ fn asked(eng: &mut Engine, w: &World) {
 }
 
 /// D is a contact too, and was seen, so it takes the slot when C has no room.
-fn another(eng: &mut Engine) {
+pub(super) fn another(eng: &mut Engine) {
     let live = eng.live.as_mut().unwrap();
     let set = account::own_aks(&live.store, &live.account).unwrap();
     account::add_contact(&mut live.store, &D, "D", &set, T0, &mut *eng.plat.rng).unwrap();
