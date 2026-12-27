@@ -94,6 +94,9 @@ impl MailboxDuty {
     }
 }
 
+/// The engine ticks every 250 ms. No step for this long: the device itself was paused (M4 §15.15).
+const OWN_PAUSE_MS: u64 = 1_000;
+
 /// (h) How long a bundle sent on a link is not offered there again without a newer summary
 /// (orchestrator decision; an implementation constant of the as-built router, not HLD §17).
 const SENT_SINCE_EXPIRY_MS: u64 = 5_000;
@@ -367,6 +370,10 @@ struct Link {
     /// M4 §15.15, on a bound link: when the peer first asked for more than the bucket had, and how
     /// many bundles too many since. `None` once the bucket is half full again.
     over: Option<(u64, u32)>,
+    /// M4 §15.15: what this device's own pause cost the link in tokens, beyond a full bucket
+    /// (milli-tokens), and until when it counts (`own_pause`).
+    paused_milli: u64,
+    paused_until: u64,
     /// M4 §6.1: the peer's token bucket for bundles from this router, as far as this router can
     /// tell (the same burst and rate, full when the link came up, less each bundle sent).
     peer_tokens_milli: u64,
@@ -1672,6 +1679,7 @@ impl Router {
 
     pub fn step(&mut self, input: Input, now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Output> {
         let no_room = matches!(input, Input::NoRoom { .. });
+        self.own_pause(now_ms);
         self.now_ms = now_ms;
         let mut out = Vec::new();
         // the first input of a new day may come before its first tick (just after midnight, or when
@@ -2180,6 +2188,8 @@ impl Router {
             tokens_milli: u64::from(self.p.token_burst) * 1000,
             tokens_at: now_ms,
             over: None,
+            paused_milli: 0,
+            paused_until: 0,
             peer_tokens_milli: u64::from(self.p.token_burst) * 1000,
             peer_tokens_at: now_ms,
             summaries: 0,
@@ -2803,8 +2813,32 @@ impl Router {
         if k.tokens_milli >= 1000 {
             k.tokens_milli -= 1000;
             true
+        } else if k.paused_milli >= 1000 && now_ms < k.paused_until {
+            k.paused_milli -= 1000;
+            true
         } else {
             false
+        }
+    }
+
+    /// M4 §15.15: no step for a while: the app was paused, or the device slept. What the links
+    /// brought meanwhile is read at once, so for a short time each has the tokens too that a full
+    /// bucket had no room for. It still gets no more than the burst and the rate for the whole time.
+    fn own_pause(&mut self, now_ms: u64) {
+        let from = self.now_ms;
+        let gap = now_ms.saturating_sub(from);
+        if gap < OWN_PAUSE_MS {
+            return;
+        }
+        let burst = u64::from(self.p.token_burst) * 1000;
+        // a peer that hears nothing for longer closes the link
+        let most = hp_wire::consts::LINK_IDLE_TIMEOUT.as_millis() as u64;
+        for k in self.links.values_mut() {
+            let rate = u64::from(if k.frame == FrameSize::S { self.p.token_rate_s } else { self.p.token_rate_m });
+            let had = (k.tokens_milli + from.saturating_sub(k.tokens_at) * rate).min(burst);
+            let all = had + gap.min(most) * rate;
+            k.paused_milli = all.saturating_sub(burst);
+            k.paused_until = now_ms.saturating_add(hp_wire::consts::TOKEN_FLOOD.as_millis() as u64);
         }
     }
 

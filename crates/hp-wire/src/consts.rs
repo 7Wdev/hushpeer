@@ -461,6 +461,9 @@ pub const TOKEN_FLOOD: Duration = secs(10);
 /// And no link of that device is bound for this long, so that a new link doesn't bring it `TOKEN_FLOOD`
 /// more each time. Node-local, not HLD §17, and kept in memory only (orch, issue #1, 8105419355).
 pub const TOKEN_FLOOD_BAR: Duration = secs(10 * MIN);
+/// Nothing at all came on a bound link for this long after a bundle without postage went there: the
+/// link counts as quiet until the next frame (M4 §15.15; as a history copy's link, M5a §2.7). Node-local.
+pub const LINK_QUIET: Duration = secs(2);
 /// The exchange that proves a link (M4 §15.15), on every link. Each end's offer goes this long after
 /// the link came up. These are node-local, not HLD §17; orch's numbers (issue #1, 8028724370) but for
 /// `EXCHANGE_MAKE` and `OFFER_CROSSING`, which are *provisional, for orch*.

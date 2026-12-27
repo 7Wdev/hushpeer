@@ -2497,6 +2497,27 @@ fn floods(bucketed: bool, stamped: bool, at: impl Iterator<Item = u64>) -> (Opti
     (None, refused)
 }
 
+/// M4 §15.15: this device's app is paused while a contact sends a backlog by the same bucket. All that
+/// came meanwhile is read at once: no more than the link may bring in that time, so the contact is no
+/// flooder, and a LAN link refuses none of that. What comes beside that is counted as ever.
+#[test]
+fn a_backlog_that_came_in_an_own_pause_is_no_flood() {
+    for pause in (4_000..30_000).step_by(1_300) {
+        for bucketed in [false, true] {
+            // for two minutes; what it sends takes 300 ms, and from 12 s after the pause on nothing
+            let paced = || (0..64 + 120 * 8).map(|i: u64| i.saturating_sub(63) * 125).map(|t| if t < pause + 12_000 { t + 300 } else { t.max(pause + 12_300) });
+            let read = |t: u64| if (400..pause).contains(&t) { pause } else { t };
+            let (at, refused) = floods(bucketed, false, paced().map(read));
+            // a few come 300 ms early, pause or not
+            assert!(at.is_none() && refused < 8, "{pause} {bucketed}: {at:?} {refused}");
+            // twice as much is one, however long the pause was
+            let twice = (0..200 * 16).map(|i| read(i * 62));
+            let at = floods(bucketed, false, twice).0;
+            assert!(at.is_some_and(|t| t < pause + 25_000), "{pause} {bucketed}: {at:?}");
+        }
+    }
+}
+
 /// M4 §15.15: bundles that came before their link's binding and waited for it have taken their tokens.
 /// A full bucket of them is taken whole once the link is bound, and none is counted as too much.
 #[test]
