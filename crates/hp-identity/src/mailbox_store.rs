@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::{BucketKind, ColumnSealer, Store};
 use hp_wire::consts::{
-    ACCOUNT_ID_LEN, MAILBOX_ACCEPT_WITHIN, MAILBOX_ANSWER_WAIT, MAILBOX_CHOICE_EVERY, MAILBOX_FULL_FOR, MAILBOX_OWNER_IDLE, MAILBOX_QUOTA_PER_OWNER, MAILBOX_SEEN_SYNC_EVERY, MAILBOX_UNNAMED_FOR, MAILBOX_HOLD_EPOCHS, TAG_EPOCH,
+    ACCOUNT_ID_LEN, MAILBOX_ACCEPT_WITHIN, MAILBOX_ANSWER_SKEW, MAILBOX_ANSWER_WAIT, MAILBOX_CHOICE_EVERY, MAILBOX_FULL_FOR, MAILBOX_OWNER_IDLE, MAILBOX_QUOTA_PER_OWNER, MAILBOX_SEEN_SYNC_EVERY, MAILBOX_UNNAMED_FOR, MAILBOX_HOLD_EPOCHS, TAG_EPOCH,
     MAILBOX_TOTAL_CAP_FREE_DISK_PERCENT, MAILBOX_UNREACHABLE,
 };
 use hp_wire::devrecord::{MailboxDuty, MailboxOwn};
@@ -660,7 +660,8 @@ pub fn choose_now(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &m
 /// What [`on_answer`] did.
 #[derive(Debug)]
 pub enum AnswerOutcome {
-    /// Not an answer to one of our asks (another account in that slot, or none).
+    /// Not an answer to one of our asks (another account in that slot, or none; an `accept` of an
+    /// older ask).
     Ignored,
     /// Already active: nothing changed.
     Unchanged,
@@ -678,8 +679,10 @@ pub enum AnswerOutcome {
 /// `asked_ms` set to now (the 6d/6e seam, §6.4: `OwnMailbox::since_ms`); `full` marks the contact
 /// full for today and chooses again, so another contact takes the slot. An `accept` for an ask that
 /// is `MAILBOX_ACCEPT_WITHIN` old or more doesn't count: the mailbox is asked again, with the same key.
+/// Nor does one that was sent (`sent_ms`, the mailbox's clock) more than `MAILBOX_ANSWER_SKEW` before
+/// the row's ask: it was given to an older one. A `full` always counts.
 #[allow(clippy::too_many_arguments)]
-pub fn on_answer(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut ChoiceMemory, from: &Acc, answer: &MailboxAnswer, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<AnswerOutcome> {
+pub fn on_answer(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut ChoiceMemory, from: &Acc, answer: &MailboxAnswer, sent_ms: u64, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<AnswerOutcome> {
     let Some(row) = slot_row(store.conn(), store.sealer(), answer.slot)? else { return Ok(AnswerOutcome::Ignored) };
     if row.account_id != *from {
         return Ok(AnswerOutcome::Ignored);
@@ -691,6 +694,10 @@ pub fn on_answer(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mu
         }
         mem.full(from, now_ms);
         return Ok(AnswerOutcome::Replaced(choose_now(store, hk, own, mem, now_ms, rng)?));
+    }
+    // sent for an older ask. An ask of a clock that ran ahead says nothing about that: see below
+    if row.asked_ms <= now_ms && sent_ms.saturating_add(ms(MAILBOX_ANSWER_SKEW)) < row.asked_ms {
+        return Ok(AnswerOutcome::Ignored);
     }
     if row.state == ACTIVE {
         // asked again with a new key, and that is accepted
