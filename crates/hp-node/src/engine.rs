@@ -587,6 +587,8 @@ struct Live {
     search: Option<Box<restoring::Searching>>,
     /// M5a §6.3 step 1, as a mailbox: the backup pieces held here, as the internet node knows them.
     pieces: serving::Pieces,
+    /// And whose piece each link gets, when several owners filed under one tag.
+    turns: serving::Turns,
     /// Conversations whose graph gained messages since the last commit (graph positions are
     /// rewritten from the first one that moved).
     reorder: BTreeMap<[u8; 32], Vec<[u8; 8]>>,
@@ -1420,6 +1422,7 @@ impl Engine {
             backable: -1,
             search: None,
             pieces: serving::Pieces::default(),
+            turns: serving::Turns::default(),
             reorder: BTreeMap::new(),
             last_order: HashMap::new(),
             link_bind: HashMap::new(),
@@ -2208,6 +2211,7 @@ impl Engine {
                 live.backups.link_down(id);
                 live.keeper.link_down(id);
                 live.recovery_link_down(id);
+                live.turns.link_down(id);
                 live.drop_posts(id);
                 let lost = live.bound.remove(&id);
                 if lost.is_some() {
@@ -2415,7 +2419,7 @@ impl Engine {
             let want: Vec<[u8; 8]> = secs.iter().map(|(_, s)| s.invite_tag).collect();
             n.send(hp_net::node::NetCmd::FetchInvites(hp_net::tagdir::Tags(want)));
             // review fix 5: the recovery tags only to anchors and relays, not to every link
-            n.send(hp_net::node::NetCmd::FetchRecovery(hp_net::tagdir::Tags(live.recovery_tags(now))));
+            n.send(live.recovery_round(now));
             live.ask_pieces(n, now);
             // M5a §6.3 step 1, as a mailbox: the backup pieces held here
             if let Some(c) = live.kept_pieces(now) {

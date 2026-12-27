@@ -83,7 +83,7 @@ fn answers(keep: &mut Keep) -> Vec<(LinkId, u8, Option<usize>)> {
 async fn answers_of_the_search_come_with_their_link() {
     let (mut a, mut keep) = actor(Quiet::default());
     let reply = |t: [u8; 8], n: Option<usize>| NetMsg::BundleReply { invite_tag: t, bundle: n.map(|n| vec![0; n]) };
-    a.fetch_recovery(vec![FIRST]);
+    a.fetch_recovery(vec![FIRST], &[], &[]);
     a.relay_peers.insert(1);
     a.anchors.push(AnchorLink { link: 2, relay_node_key: [2; 32], addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1), full: false });
     events(&mut keep);
@@ -106,10 +106,55 @@ async fn answers_of_the_search_come_with_their_link() {
     assert_eq!(answers(&mut keep), vec![(1, 2, Some(8)), (1, 3, None)]);
     // the search is over
     a.ask_pieces(1, vec![SECOND]);
-    a.fetch_recovery(vec![]);
+    a.fetch_recovery(vec![], &[], &[]);
     a.on_net_msg(1, reply(SECOND, Some(8)));
     a.on_net_msg(1, reply(FIRST, Some(5)));
     a.ask_pieces(1, vec![OTHER]);
     a.on_net_msg(1, reply(OTHER, Some(5)));
     assert_eq!(answers(&mut keep), vec![]);
+}
+
+/// A client that knows an owner's tags caches rubbish under them here. The held backup has its turn
+/// all the same, on each link, and its further pieces go with it. What a client cached under a tag
+/// that an owner filed a piece under is not hidden either.
+#[tokio::test]
+async fn a_held_backup_and_a_cached_bundle_under_one_tag_take_turns() {
+    let (mut a, mut keep) = actor(Quiet::default());
+    for t in [FIRST, SECOND, OTHER] {
+        a.cached.insert(t, ([9; 32], u64::MAX, vec![9; 9]));
+    }
+    a.set_kept(vec![FIRST, SECOND], vec![FIRST]);
+    let mut held = |a: &mut Actor<Quiet>, link: LinkId, tag: [u8; 8]| {
+        let before = sent(a, link);
+        a.on_net_msg(link, NetMsg::FetchBundle { invite_tag: tag });
+        let told = events(&mut keep).iter().any(|e| matches!(e, NetEvent::PieceAsked { link: l, tag: t } if *l == link && t.0 == tag));
+        assert_eq!(sent(a, link) - before, u16::from(!told), "one answer");
+        told
+    };
+    assert!(!held(&mut a, 1, SECOND), "nobody asked for the first piece: an invite, say");
+    for _ in 0..2 {
+        assert!(!held(&mut a, 1, FIRST) && !held(&mut a, 1, SECOND));
+        assert!(!held(&mut a, 2, FIRST), "another link's turns are its own");
+        assert!(held(&mut a, 1, FIRST) && held(&mut a, 1, SECOND) && held(&mut a, 1, SECOND));
+        assert!(!held(&mut a, 1, OTHER));
+        assert!(held(&mut a, 2, FIRST));
+    }
+    held(&mut a, 1, FIRST);
+    a.kept.link_down(1);
+    a.kept.link_down(2);
+    assert!(a.kept.from_cache.is_empty() && a.kept.held_set.is_empty());
+    // the cached one went
+    a.cached.clear();
+    assert!(held(&mut a, 1, FIRST) && held(&mut a, 1, FIRST) && held(&mut a, 1, SECOND));
+}
+
+/// While a set is fetched on a link its holder isn't asked for first pieces there, or it would give
+/// another owner's set; for everything else it is.
+#[tokio::test]
+async fn a_busy_link_is_not_asked_for_first_pieces() {
+    let (mut a, _keep) = actor(Quiet::default());
+    a.relay_peers.extend([1, 2]);
+    let before = [sent(&a, 1), sent(&a, 2)];
+    a.fetch_recovery(vec![FIRST, OTHER], &[FIRST], &[2]);
+    assert_eq!([sent(&a, 1) - before[0], sent(&a, 2) - before[1]], [2, 1]);
 }
