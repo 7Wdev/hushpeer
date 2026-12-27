@@ -63,6 +63,14 @@ pub struct RestoreState {
     v1: BTreeMap<Id, u32>,
 }
 
+impl RestoreState {
+    /// Whether the search has found anything of the account and put it in: a blob, or a block of a
+    /// version 1 copy that still stands.
+    pub fn found(&self) -> bool {
+        self.chosen.is_some() || !self.v1.is_empty()
+    }
+}
+
 /// Starts the search (in the transaction that makes a restored account).
 pub(crate) fn begin_search(tx: &Transaction<'_>, now_ms: u64) -> Result<()> {
     tx.execute("INSERT OR REPLACE INTO restore_state (id, deadline_ms) VALUES (1, ?1)", [now_ms.saturating_add(RESTORE_SEARCH_MS) as i64])?;
@@ -105,6 +113,32 @@ fn v1_bytes(v1: &BTreeMap<Id, u32>) -> Vec<u8> {
 
 fn seal_blob(store: &Store, col: &str, b: &AccountBackupV2, rng: &mut dyn CryptoRng) -> Result<Vec<u8>> {
     Ok(store.sealer().seal(rng, "restore_state", col, &ROW, &b.encode()?)?)
+}
+
+/// When the search under way ends, `None` when there is none. Never further away than a whole
+/// search: a clock set back since must not keep this device from posting and linking, so a later
+/// deadline is written down. Unlike [`state`] this opens nothing sealed.
+pub fn deadline(store: &mut Store, now_ms: u64) -> Result<Option<u64>> {
+    let at: Option<i64> = store.conn().query_row("SELECT deadline_ms FROM restore_state WHERE id = 1", [], |r| r.get(0)).optional()?;
+    let Some(at) = at.map(|x| x.max(0) as u64) else { return Ok(None) };
+    let most = now_ms.saturating_add(RESTORE_SEARCH_MS);
+    if at <= most {
+        return Ok(Some(at));
+    }
+    txn(store, |tx, _| {
+        tx.execute("UPDATE restore_state SET deadline_ms = ?1 WHERE id = 1", [most as i64])?;
+        Ok(())
+    })?;
+    Ok(Some(most))
+}
+
+/// Drops the blob that waits for the unlock ([`keep_newer`]): the slot was open and it could not be
+/// applied all the same, so it would keep the search for good.
+pub fn drop_newer(store: &mut Store) -> Result<()> {
+    txn(store, |tx, _| {
+        tx.execute("UPDATE restore_state SET newer_sealed = NULL WHERE id = 1", [])?;
+        Ok(())
+    })
 }
 
 /// Where a restored device's sync clock starts by the time (orch): below `SYNC_COUNTER_JUMP`, so
@@ -679,6 +713,10 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
                 params![slot, &acc[..], sealed, state, now_ms as i64],
             )?;
             account::asked_anew(tx, *slot)?;
+        }
+        if !rows.is_empty() {
+            // each got a new key: it is asked again with it, also after a stop (M5a §5.2)
+            account::mark_unsent(tx, "mailbox_asks", next_i)?;
         }
         for ((c, to), (set, reintro)) in contacts.iter().zip(&contact_seals) {
             put_contact(tx, c, to, reintro.as_deref(), now_ms)?;

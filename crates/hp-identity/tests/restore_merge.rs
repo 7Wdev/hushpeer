@@ -537,6 +537,57 @@ fn a_restart_keeps_the_search_and_the_base() {
     assert!(restore::state(&n.store).unwrap().is_none());
 }
 
+#[test]
+fn a_deadline_is_never_further_away_than_a_whole_search() {
+    let whole = restore::RESTORE_SEARCH_MS;
+    let mut r = searching("rm-late", 760);
+    assert_eq!(restore::deadline(&mut r.store, NOW + 5).unwrap(), Some(NOW + whole), "as it was set");
+    assert_eq!(restore::deadline(&mut r.store, NOW + 2 * whole).unwrap(), Some(NOW + whole), "one that has passed stays");
+    // the clock is set back by a year
+    let back = NOW - 365 * 86_400_000;
+    assert_eq!(restore::deadline(&mut r.store, back).unwrap(), Some(back + whole));
+    let mut r = reopened(r);
+    assert_eq!(restore::state(&r.store).unwrap().unwrap().deadline_ms, back + whole, "and it is written");
+    assert_eq!(restore::deadline(&mut r.store, back + 60_000).unwrap(), Some(back + whole), "not moved again");
+    restore::end_search(&mut r.store, back).unwrap();
+    assert_eq!(restore::deadline(&mut r.store, back).unwrap(), None);
+}
+
+#[test]
+fn a_blob_that_waits_can_be_dropped_and_is_nothing_found() {
+    let mut r = searching("rm-drop", 762);
+    let found = |r: &Node| restore::state(&r.store).unwrap().unwrap().found();
+    let b = blob(&first(), &mut r.rng);
+    assert!(restore::keep_newer(&mut r.store, &b, &mut r.rng).unwrap());
+    assert!(!found(&r), "it is not put in yet");
+    restore::drop_newer(&mut r.store).unwrap();
+    let st = restore::state(&r.store).unwrap().expect("the search goes on");
+    assert!(st.newer.is_none());
+    // another copy of it may come again
+    assert!(restore::keep_newer(&mut r.store, &b, &mut r.rng).unwrap());
+    replace(&mut r, &first(), NOW);
+    assert!(found(&r));
+    let mut r = searching("rm-drop1", 764);
+    v1(&mut r, &[50], hp_identity::backup::week_of(NOW), NOW);
+    assert!(found(&r));
+}
+
+#[test]
+fn the_mailboxes_of_a_blob_are_asked_with_their_new_keys_also_after_a_stop() {
+    let mut r = searching("rm-asks", 766);
+    replace(&mut r, &first(), NOW);
+    let mut r = reopened(r);
+    let v = account::own_aks(&r.store, &r.account).unwrap().aks_version;
+    let owed = account::set_owed(&r.store).unwrap();
+    assert_eq!(owed.mailbox_asks, Some(v as i64));
+    assert!(!account::mailbox_asks_now(&r.store).unwrap().is_empty());
+    // a newer blob's set owes them in its place
+    replace(&mut r, &second(), NOW + 1);
+    let v2 = account::own_aks(&r.store, &r.account).unwrap().aks_version;
+    assert!(v2 > v);
+    assert_eq!(account::set_owed(&r.store).unwrap().mailbox_asks, Some(v2 as i64));
+}
+
 // ---------------------------------------------------------------------- the version 1 copy
 
 fn v1(r: &mut Node, blocks: &[u8], week: u32, at: u64) -> Vec<u8> {
