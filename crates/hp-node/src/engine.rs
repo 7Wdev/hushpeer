@@ -4882,7 +4882,8 @@ impl Live {
     /// lost to a stop or a failed commit, and the next message had its key again.
     fn send_typing(&mut self, peer: &[u8; 32], on: bool, now: u64, rng: &mut dyn CryptoRng) {
         // each device's newest link (two to one device are crossing dials, the older is retired)
-        let links: BTreeMap<[u8; 16], u64> = self.bound.iter().filter(|(_, k)| &k.0 == peer).map(|(l, k)| (k.1, *l)).collect();
+        // not on a link where nobody seems to read it: each frame costs a message key
+        let links: BTreeMap<[u8; 16], u64> = self.talking().into_iter().filter(|(_, k)| &k.0 == peer).map(|(l, k)| (k.1, l)).collect();
         let c = ContentObject { ctype: ctype::TYPING, sent_ms: now, parents: Vec::new(), payload: vec![u8::from(on)] };
         for (dev, link) in links {
             let Ok(evs) = self.dev.send_ephemeral_to(peer, &dev, &c, now, rng) else { continue };

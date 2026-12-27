@@ -896,6 +896,11 @@ fn a_sender_whose_link_lost_its_binding_does_not_wait_with_every_message() {
     let took: Vec<u64> = (0..5).map(|k| n.text_takes(&mut w, A, &format!("after {k}"))).collect();
     eprintln!("REVIEW flood: bound at A {}, at B {}; a text took {before} ms before, {took:?} ms after", n.bound(A).len(), n.bound(B).len());
     assert!(took.iter().skip(1).all(|t| *t < 5_000), "{took:?}");
+    // B reads no typing there either: each frame would cost a message key of the session for nothing
+    let before = n.sent[A].len();
+    n.types(A, true);
+    n.types(A, false);
+    assert_eq!(n.sent[A].len(), before, "no typing on a link that B hasn't bound");
 }
 
 impl Net {
