@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use hp_crypto::{hash, postage_bits, tag, CoverKey, SecretBytes, TagKind};
 use hp_wire::route::{split, Bloom, Hello, Reassembly, RouteMsg, RoutePart};
 use hp_wire::{Bundle, BundleKind, Frame, FrameSize};
-use hp_wire::consts::{BUNDLE_PAYLOAD_LEN, FIRST_SUMMARY_WAIT, INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP, REFUSED_BATCH, REFUSED_MAX};
+use hp_wire::consts::{ANSWERS_WAIT_MAX, BUNDLE_PAYLOAD_LEN, FIRST_SUMMARY_WAIT, GATEWAY_IDS_KEPT, INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP, REFUSED_BATCH, REFUSED_MAX};
 use rand_core::CryptoRng;
 
 use crate::filter::{bloom_build, bloom_filled, bloom_honest, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
@@ -336,6 +336,10 @@ struct Link {
     metered: bool,
     peer: Peer,
     out: VecDeque<Vec<u8>>,
+    /// The peer asked while too much waited in `out` (`ANSWERS_WAIT_MAX`): answered once, when all
+    /// of it has gone, however often it asked.
+    owes_sketch: bool,
+    owes_acks: bool,
     seq: u16,
     reasm: Reassembly,
     d_queue: VecDeque<[u8; 16]>,
@@ -1670,7 +1674,10 @@ impl Router {
             self.new_day(now_ms, &mut out);
         }
         match input {
-            Input::Tick => self.tick(now_ms, &mut out),
+            Input::Tick => {
+                self.tick(now_ms, &mut out);
+                self.answer_owed(now_ms, rng, &mut out);
+            }
             Input::SetSources { own, duties } => {
                 self.own = Some(own);
                 self.set_duties(duties, &mut out);
@@ -2152,6 +2159,8 @@ impl Router {
             metered,
             peer: Peer::default(),
             out: VecDeque::new(),
+            owes_sketch: false,
+            owes_acks: false,
             seq: 0,
             reasm: Reassembly::default(),
             d_queue: VecDeque::new(),
@@ -2389,6 +2398,65 @@ impl Router {
         }
     }
 
+    /// Whether so much waits for `link` that what the peer asks for now is answered later. A message
+    /// of a few bytes asks for up to 16 KiB, and a peer may ask as often as it likes; nothing leaves
+    /// while the relay store or the storage takes nothing (M2 §6.4).
+    fn answers_wait(&self, link: LinkId) -> bool {
+        self.links.get(&link).is_some_and(|k| k.out.len() >= ANSWERS_WAIT_MAX)
+    }
+
+    /// What peers asked for while too much waited for their links, for each link that has sent it.
+    fn answer_owed(&mut self, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
+        let due: Vec<LinkId> = self.links.iter().filter(|(_, k)| (k.owes_sketch || k.owes_acks) && k.out.is_empty()).map(|(l, _)| *l).collect();
+        for l in due {
+            let Some(k) = self.links.get_mut(&l) else { continue };
+            let (sketch, acks) = (std::mem::take(&mut k.owes_sketch), std::mem::take(&mut k.owes_acks));
+            if acks {
+                self.answer_offer(l, now_ms, rng, out);
+            }
+            if sketch {
+                self.give_sketch(l);
+            }
+        }
+    }
+
+    fn give_sketch(&mut self, link: LinkId) {
+        let e = self.sketch.export(self.p.heard_bits_log2);
+        self.queue_msg(link, RouteMsg::SketchReply(Box::new(e)));
+    }
+
+    /// M2 §4.4: what the peer's newest `AckOffer` is answered with.
+    fn answer_offer(&mut self, link: LinkId, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
+        let Some(offer) = self.links.get(&link).and_then(|k| k.peer.ack_offer.clone()) else { return };
+        self.ask_acks(link, &offer, now_ms, rng, out);
+        // E1: push the secrets the peer's offer lacks, newest first
+        if let Some(salt) = self.links.get(&link).map(|k| SecretBytes::<32>::from_array(*k.salt.expose_secret())) {
+            let mut push: Vec<[u8; 16]> = Vec::new();
+            for c in self.acks.newest(self.p.ack_table_max) {
+                if push.len() >= self.p.ack_push_max {
+                    break;
+                }
+                if !bloom_test(&salt, &offer, &c)
+                    && let Some(s) = self.acks.secret(&c)
+                {
+                    push.push(s);
+                }
+            }
+            for (c, s) in self.gossip.newest(self.p.ack_gossip_max) {
+                if push.len() >= self.p.ack_push_max {
+                    break;
+                }
+                if !bloom_test(&salt, &offer, &c) {
+                    push.push(s);
+                }
+            }
+            if !push.is_empty() {
+                out.push(Output::Event(RouteEvent::AckPushed { n: push.len() }));
+                self.queue_msg(link, RouteMsg::AckPush(push));
+            }
+        }
+    }
+
     fn on_msg(&mut self, link: LinkId, m: RouteMsg, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
         match m {
             RouteMsg::Refused(ids) => {
@@ -2509,8 +2577,13 @@ impl Router {
                 self.maybe_plan(link);
             }
             RouteMsg::SketchRequest => {
-                let e = self.sketch.export(self.p.heard_bits_log2);
-                self.queue_msg(link, RouteMsg::SketchReply(Box::new(e)));
+                if self.answers_wait(link) {
+                    if let Some(k) = self.links.get_mut(&link) {
+                        k.owes_sketch = true;
+                    }
+                } else {
+                    self.give_sketch(link);
+                }
             }
             RouteMsg::SketchReply(b) => {
                 let v: Vec<(u64, BitFilter)> = b.iter().map(|(p, s)| (*p, BitFilter::from_set(s))).collect();
@@ -2530,39 +2603,20 @@ impl Router {
                 // M5a, M2 §4.4: one that claims every ack would be answered with the commits of all
                 // that this device holds. It counts as an empty one
                 let b = if bloom_honest(&b) { b } else { Bloom { n: 0, bits: Vec::new() } };
-                self.ask_acks(link, &b, now_ms, rng, out);
+                let wait = self.answers_wait(link);
                 if let Some(k) = self.links.get_mut(&link) {
                     k.peer.ack_offer = Some(b);
+                    k.owes_acks = wait;
                 }
-                // E1: push the secrets the peer's offer lacks, newest first
-                let offer = self.links.get(&link).and_then(|k| k.peer.ack_offer.clone());
-                if let (Some(offer), Some(salt)) = (offer, self.links.get(&link).map(|k| SecretBytes::<32>::from_array(*k.salt.expose_secret()))) {
-                    let mut push: Vec<[u8; 16]> = Vec::new();
-                    for c in self.acks.newest(self.p.ack_table_max) {
-                        if push.len() >= self.p.ack_push_max {
-                            break;
-                        }
-                        if !bloom_test(&salt, &offer, &c)
-                            && let Some(s) = self.acks.secret(&c)
-                        {
-                            push.push(s);
-                        }
-                    }
-                    for (c, s) in self.gossip.newest(self.p.ack_gossip_max) {
-                        if push.len() >= self.p.ack_push_max {
-                            break;
-                        }
-                        if !bloom_test(&salt, &offer, &c) {
-                            push.push(s);
-                        }
-                    }
-                    if !push.is_empty() {
-                        out.push(Output::Event(RouteEvent::AckPushed { n: push.len() }));
-                        self.queue_msg(link, RouteMsg::AckPush(push));
-                    }
+                if !wait {
+                    self.answer_offer(link, now_ms, rng, out);
                 }
             }
             RouteMsg::AckRequest(cs) => {
+                // the peer names them again after a later offer
+                if self.answers_wait(link) {
+                    return;
+                }
                 let mut reply = Vec::new();
                 for c in cs {
                     if !self.take_token(link, now_ms) {
@@ -2579,6 +2633,10 @@ impl Router {
             RouteMsg::GatewayIds(ids) => {
                 if let Some(k) = self.links.get_mut(&link) {
                     k.gateway_in.extend(ids);
+                    // one that is forgotten is carried on like any other
+                    while k.gateway_in.len() > GATEWAY_IDS_KEPT {
+                        k.gateway_in.pop_first();
+                    }
                 }
             }
             RouteMsg::AckPush(ss) => {
