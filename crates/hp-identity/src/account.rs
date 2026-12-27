@@ -252,6 +252,44 @@ fn delete_device_state(tx: &Transaction<'_>, account_id: &[u8; 32], device_id: &
     Ok(())
 }
 
+/// A statement that the caller adds to the transaction that applies a received object: the
+/// identity op's own transaction (M5a §7.7, `identity_pending`, the main commit and the identity
+/// ops). It runs inside the transaction that stores what the object changes, so it is committed
+/// with that change or not at all. When the object changes nothing (a duplicate, a record not
+/// newer, a refused object) it does not run, and the caller ends the op in a transaction of its
+/// own.
+pub type InApply<'a> = Option<&'a dyn Fn(&Transaction<'_>) -> core::result::Result<(), hp_store::sql::Error>>;
+
+fn in_apply(tx: &Transaction<'_>, then: InApply<'_>) -> Result<()> {
+    if let Some(f) = then {
+        f(tx)?;
+    }
+    Ok(())
+}
+
+/// What waits of an account that is blocked or removed goes, in that transaction (M5a §7.7,
+/// `identity_pending`): applied at a later start, an address key set would make it a contact again.
+/// While a join under way goes on (a removal by a contact that opened a new invite of it), what the
+/// join waits for stays; the mailbox objects go in any case. The rows of contact requests name no
+/// account; their sessions are gone with the contact.
+pub(crate) fn drop_pending(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    tx.execute(
+        "DELETE FROM identity_pending WHERE peer = ?1 AND (op IN (4, 5) OR NOT EXISTS (SELECT 1 FROM joining WHERE inviter_account = ?1))",
+        [&account_id[..]],
+    )?;
+    Ok(())
+}
+
+/// `slot`'s mailbox is asked with a new key: an answer of it that still waits (M5a §7.7) answers an
+/// ask before this one, and goes.
+pub(crate) fn asked_anew(tx: &Transaction<'_>, slot: u8) -> Result<()> {
+    tx.execute(
+        "DELETE FROM identity_pending WHERE op = 4 AND ctype = ?2 AND peer = (SELECT account_id FROM mailbox_own WHERE slot = ?1)",
+        params![slot, i64::from(hp_wire::session::ctype::MAILBOX_ANSWER)],
+    )?;
+    Ok(())
+}
+
 /// Stores manifest `m` (`bytes`, already verified) over `old`, as `Store { removed }` decided
 /// (M1a §5.3), with what follows for any account: the state of each removed device goes, and the
 /// prekey records that waited for a manifest listing their device are checked (M1a §5.4). For a
@@ -337,7 +375,13 @@ pub(crate) fn take_added_manifest_in(tx: &Transaction<'_>, sealer: &ColumnSealer
 
 /// Verifies and accepts a received (or own) manifest (M1a §5.2, §5.3).
 pub fn accept_manifest(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 32]>, now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
-    accept_manifest_in(store, bytes, expected, None, now_ms, |_| Ok(()))
+    accept_manifest_with(store, bytes, expected, None, now_ms, None, |_| Ok(()))
+}
+
+/// As [`accept_manifest`], with `then` in the transaction that stores the manifest (or records
+/// the conflict).
+pub fn accept_manifest_in(store: &mut Store, bytes: &[u8], expected: Option<&[u8; 32]>, now_ms: u64, then: InApply<'_>) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
+    accept_manifest_with(store, bytes, expected, None, now_ms, then, |_| Ok(()))
 }
 
 /// E at a link's commit point (M5a §2.5 step 5): accepts the new own manifest, which adds
@@ -366,15 +410,16 @@ pub fn accept_linked_manifest_with(
     if !verify_manifest(bytes, Some(&own))?.devices.iter().any(|d| d.device_id == *linked) {
         return Err(IdentityError::InvalidInput("the manifest does not list the linked device"));
     }
-    accept_manifest_in(store, bytes, Some(&own), Some((linked, sent)), now_ms, also)
+    accept_manifest_with(store, bytes, Some(&own), Some((linked, sent)), now_ms, None, also)
 }
 
-fn accept_manifest_in(
+fn accept_manifest_with(
     store: &mut Store,
     bytes: &[u8],
     expected: Option<&[u8; 32]>,
     linked: Option<(&[u8; DEVICE_ID_LEN], &[StateItem])>,
     now_ms: u64,
+    then: InApply<'_>,
     also: impl FnOnce(&Transaction<'_>) -> Result<()>,
 ) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
     let m = verify_manifest(bytes, expected)?;
@@ -392,6 +437,7 @@ fn accept_manifest_in(
                     // M5a §4.1 (opkinds): a contact complete now goes to the own other devices, and
                     // so do the records that waited, as records accepted at once would have
                     crate::syncstore::contact_changed_in(tx, sealer, &m.account_id, &late, now_ms)?;
+                    in_apply(tx, then)?;
                     return Ok((late, None));
                 } else if let Some((old, _)) = &stored {
                     // an own device linked since: it must show it holds every Unblock row here
@@ -411,6 +457,7 @@ fn accept_manifest_in(
                     crate::pair::drop_unlisted(tx, &m)?;
                 }
                 also(tx)?;
+                in_apply(tx, then)?;
                 // an own manifest that removes a device (§3.2 step 4; orch 7812318125 and
                 // 7812439098): the removed device's open links and this device's own are closed
                 if own.is_some() && !removed.is_empty() {
@@ -430,7 +477,10 @@ fn accept_manifest_in(
         }
         ManifestDecision::Duplicate => {}
         ManifestDecision::Conflict => {
-            txn(store, |tx, _| note_conflict_in(tx, &m, bytes, now_ms))?;
+            txn(store, |tx, _| {
+                note_conflict_in(tx, &m, bytes, now_ms)?;
+                in_apply(tx, then)
+            })?;
             event = Some(IdentityEvent::ManifestConflict { account_id: m.account_id });
         }
     }
@@ -700,6 +750,11 @@ pub fn own_prekey_record(store: &Store) -> Result<Vec<u8>> {
 /// has no stored manifest, or whose device it does not list, is refused (`UnknownDevice`). A
 /// record received in a session goes through [`receive_prekey`], which keeps such a record waiting.
 pub fn accept_prekey(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now_ms: u64) -> Result<PrekeyOutcome> {
+    accept_prekey_in(store, account_id, bytes, now_ms, None)
+}
+
+/// As [`accept_prekey`], with `then` in the transaction that stores the record.
+pub fn accept_prekey_in(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now_ms: u64, then: InApply<'_>) -> Result<PrekeyOutcome> {
     let (m, _) = load_manifest(store, account_id)?.ok_or(IdentityError::UnknownDevice)?;
     let dev = hp_wire::PrekeyRecord::decode(bytes)?.device_id;
     let stored = stored_prekey_created(store.conn(), account_id, &dev)?;
@@ -709,7 +764,7 @@ pub fn accept_prekey(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now
             store_prekey_row(tx, account_id, &rec, bytes)?;
             // M5a §4.1 (opkinds): a contact's record follows it to the own other devices
             crate::syncstore::contact_changed_in(tx, sealer, account_id, &[rec.device_id], now_ms)?;
-            Ok(())
+            in_apply(tx, then)
         })?;
     }
     Ok(out)
@@ -747,10 +802,16 @@ fn store_prekey_row(tx: &Transaction<'_>, account_id: &[u8; 32], rec: &hp_wire::
 /// - A waiting record goes after `SPK_ROTATION`, with its contact, on a block and when its device
 ///   is revoked.
 pub fn receive_prekey(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<PrekeyOutcome> {
+    receive_prekey_in(store, account_id, bytes, now_ms, rng, None)
+}
+
+/// As [`receive_prekey`], with `then` in the transaction that stores the record, or that keeps it
+/// waiting for its manifest.
+pub fn receive_prekey_in(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], now_ms: u64, rng: &mut dyn CryptoRng, then: InApply<'_>) -> Result<PrekeyOutcome> {
     let rec = hp_wire::PrekeyRecord::decode(bytes)?;
     let held = load_manifest(store, account_id)?.map(|(m, _)| m);
     if held.as_ref().is_some_and(|m| m.devices.iter().any(|d| d.device_id == rec.device_id)) {
-        return accept_prekey(store, account_id, bytes, now_ms);
+        return accept_prekey_in(store, account_id, bytes, now_ms, then);
     }
     if held.as_ref().is_some_and(|m| m.revoked.contains(&rec.device_id)) || is_blocked(store, account_id)? {
         return Err(IdentityError::UnknownDevice);
@@ -780,6 +841,7 @@ pub fn receive_prekey(store: &mut Store, account_id: &[u8; 32], bytes: &[u8], no
              ON CONFLICT (account_id, device_id) DO UPDATE SET created_s = excluded.created_s, record_sealed = excluded.record_sealed, received_ms = excluded.received_ms",
             params![&account_id[..], &rec.device_id[..], created, sealed, now_ms as i64],
         )?;
+        in_apply(tx, then)?;
         Ok(PrekeyOutcome::Waiting)
     })
 }
@@ -1317,6 +1379,14 @@ fn claim_seen(conn: &Connection, account_id: &[u8; 32], device: &[u8; DEVICE_ID_
 
 /// Inviter side of M1a §6.5–§6.8 and §7.
 pub fn process_request(store: &mut Store, account: &Account, request: &[u8], opener: &mut dyn SetupOpener, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<(RequestOutcome, Option<IdentityEvent>)> {
+    process_request_in(store, account, request, opener, now_ms, rng, None)
+}
+
+/// As [`process_request`], with `then` in the transaction that accepts a single-use request (the
+/// provisional contact, its session and the used invite; M5a §7.7). It runs for nothing else: a
+/// single-use request seen again changes nothing, and a reusable one is stored in a transaction
+/// of its own and is a duplicate when it comes again.
+pub fn process_request_in(store: &mut Store, account: &Account, request: &[u8], opener: &mut dyn SetupOpener, now_ms: u64, rng: &mut dyn CryptoRng, then: InApply<'_>) -> Result<(RequestOutcome, Option<IdentityEvent>)> {
     use RequestOutcome::*;
     // 1. outer object and invite
     let Ok(req) = ContactRequest::decode(request) else { return Ok((Dropped("malformed"), None)) };
@@ -1392,6 +1462,7 @@ pub fn process_request(store: &mut Store, account: &Account, request: &[u8], ope
             tx.execute("UPDATE invite SET state = 2 WHERE invite_id = ?1", [invite_id])?;
             // M5a §4.1: the other own devices show it used (opkinds)
             crate::syncstore::invite_changed_in(tx, seal, invite_id, now_ms)?;
+            in_apply(tx, then)?;
             Ok(sid)
         })?;
         // after the commit: the prekey goes
@@ -1556,6 +1627,11 @@ pub fn invite_protection(store: &Store, invite_id: i64) -> Result<(bool, u8)> {
 /// The user accepts a stored request on a reusable link (§6.8): provisional contact and session.
 /// Returns the session id and the session state for the session layer to send the acknowledgement.
 pub fn accept_request(store: &mut Store, request_id: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<([u8; 32], [u8; 16], Vec<u8>)> {
+    accept_request_in(store, request_id, now_ms, rng, None)
+}
+
+/// As [`accept_request`], with `then` in the transaction that accepts the request (M5a §7.7).
+pub fn accept_request_in(store: &mut Store, request_id: &[u8; 16], now_ms: u64, rng: &mut dyn CryptoRng, then: InApply<'_>) -> Result<([u8; 32], [u8; 16], Vec<u8>)> {
     let (invite_id, requester, name, sealed): (i64, Vec<u8>, String, Vec<u8>) = store.conn().query_row(
         "SELECT invite_id, requester_id, display_name, body_sealed FROM request WHERE request_id = ?1",
         [&request_id[..]],
@@ -1574,9 +1650,17 @@ pub fn accept_request(store: &mut Store, request_id: &[u8; 16], now_ms: u64, rng
         tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])?;
         // M5a §4.2: it leaves the other own devices' lanes (opkinds)
         crate::syncstore::request_done_in(tx, request_id, now_ms)?;
+        in_apply(tx, then)?;
         Ok(sid)
     })?;
     Ok((requester, sid, u.session_state))
+}
+
+/// The id of the session that accepting a stored request makes.
+pub fn request_session(store: &Store, request_id: &[u8; 16]) -> Result<[u8; 16]> {
+    let sealed: Vec<u8> = store.conn().query_row("SELECT body_sealed FROM request WHERE request_id = ?1", [&request_id[..]], |r| r.get(0))?;
+    let packed = store.sealer().open("request", "body_sealed", request_id, &sealed)?;
+    Ok(unpack_request(packed.expose_secret())?.ids.0)
 }
 
 /// The user declines a stored request. It leaves the other own devices' lanes too (M5a §4.2).
@@ -1679,6 +1763,11 @@ pub struct Settled {
 /// its messages no longer acknowledged, and so that the account is a contact here. It ends with the
 /// manifest its own session brings ([`confirm_claim`]), or with its time (orch, 8005889815, point 6).
 pub fn settle_claims(store: &mut Store, account: Option<&[u8; 32]>, now_ms: u64) -> Result<Settled> {
+    settle_claims_in(store, account, None, now_ms)
+}
+
+/// As [`settle_claims`]; `of`: a claim, and a statement for this transaction if it proves that claim.
+fn settle_claims_in(store: &mut Store, account: Option<&[u8; 32]>, of: Option<(&[u8; 32], InApply<'_>)>, now_ms: u64) -> Result<Settled> {
     let claims = load_claims(store.conn(), account)?;
     if claims.is_empty() {
         return Ok(Settled::default());
@@ -1693,6 +1782,11 @@ pub fn settle_claims(store: &mut Store, account: Option<&[u8; 32]>, now_ms: u64)
                 // the own other devices hear of the contact once it is whole (M5a §4.1)
                 crate::syncstore::contact_changed_in(tx, sealer, &c.account, &[], now_ms)?;
             }
+        }
+        if let Some((contact, then)) = of
+            && out.proven.iter().any(|p| p.from == *contact)
+        {
+            in_apply(tx, then)?;
         }
         Ok(out)
     })
@@ -1763,6 +1857,13 @@ fn drop_conversation(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> 
 /// and the contact stands under its account; else the unproven contact goes with all it had. The
 /// manifest may prove other claims to be that account too.
 pub fn confirm_claim(store: &mut Store, contact: &[u8; 32], manifest_bytes: &[u8], now_ms: u64) -> Result<core::result::Result<Settled, IdentityEvent>> {
+    confirm_claim_in(store, contact, manifest_bytes, now_ms, None)
+}
+
+/// As [`confirm_claim`], with `then` in the transaction that ends the claim (M5a §7.7): the one
+/// that proves it, or the one that deletes the unproven contact. A stop before it leaves the claim
+/// as it was, and the manifest stored in between only as one that came from anywhere.
+pub fn confirm_claim_in(store: &mut Store, contact: &[u8; 32], manifest_bytes: &[u8], now_ms: u64, then: InApply<'_>) -> Result<core::result::Result<Settled, IdentityEvent>> {
     let Some(c) = unproven(store)?.into_iter().find(|c| c.contact == *contact) else { return Err(IdentityError::Corrupt("no provisional contact")) };
     let listed = match (verify_manifest(manifest_bytes, Some(&c.account)), &c.device) {
         (Ok(m), Some((dev, dik))) => claim_verdict(&m, dev, dik) == Some(true),
@@ -1775,18 +1876,18 @@ pub fn confirm_claim(store: &mut Store, contact: &[u8; 32], manifest_bytes: &[u8
             Err(IdentityError::StaleVersion { .. } | IdentityError::RevivedDevice) => None,
             Err(e) => return Err(e),
         };
-        let mut settled = settle_claims(store, Some(&c.account), now_ms)?;
+        let mut settled = settle_claims_in(store, Some(&c.account), Some((contact, then)), now_ms)?;
         settled.event = event;
         if settled.proven.iter().any(|p| p.from == c.contact) {
             return Ok(Ok(settled));
         }
         if !settled.proven.is_empty() {
             // the manifest here is newer: it has revoked this device, and proves another claim
-            drop_contact(store, contact)?;
+            drop_contact(store, contact, then)?;
             return Ok(Ok(settled));
         }
     }
-    drop_contact(store, contact)?;
+    drop_contact(store, contact, then)?;
     Ok(Err(IdentityEvent::RequestIdentityMismatch { claimed: c.account }))
 }
 
@@ -1808,6 +1909,7 @@ fn drop_contact_in(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
     tx.execute("DELETE FROM message WHERE sender_account_id = ?1", [&account_id[..]])?;
     crate::mailbox_store::end_duty(tx, account_id)?;
     drop_forwards(tx, account_id)?;
+    drop_pending(tx, account_id)?;
     if own_id {
         // nothing else can stand under an id of its own
         drop_conversation(tx, account_id)?;
@@ -1828,8 +1930,11 @@ pub(crate) fn drop_claims(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result
     Ok(())
 }
 
-fn drop_contact(store: &mut Store, account_id: &[u8; 32]) -> Result<()> {
-    txn(store, |tx, _| drop_contact_in(tx, account_id))?;
+fn drop_contact(store: &mut Store, account_id: &[u8; 32], then: InApply<'_>) -> Result<()> {
+    txn(store, |tx, _| {
+        drop_contact_in(tx, account_id)?;
+        in_apply(tx, then)
+    })?;
     crate::mailbox_store::drop_owner_bucket(store, account_id);
     store.note_key_deletion();
     Ok(())
@@ -1846,7 +1951,7 @@ pub fn provisional_tick(store: &mut Store, now_ms: u64) -> Result<Vec<[u8; 32]>>
     let mut out = Vec::with_capacity(ids.len());
     for id in &ids {
         let id = arr(id, "account_id")?;
-        drop_contact(store, &id)?;
+        drop_contact(store, &id, None)?;
         out.push(id);
     }
     Ok(out)
@@ -2298,6 +2403,7 @@ pub(crate) fn block_rows(tx: &Transaction<'_>, account_id: &[u8; 32], source: u8
     drop_forwards(tx, account_id)?;
     drop_finished_join(tx, account_id)?;
     end_join(tx, account_id)?;
+    drop_pending(tx, account_id)?;
     drop_claims(tx, account_id)?;
     tx.execute("UPDATE rotation_state SET pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
     Ok(())
@@ -2479,6 +2585,7 @@ pub(crate) fn apply_mailbox_plan_tx(tx: &Transaction<'_>, sealer: &ColumnSealer,
         let key = new_key32(rng);
         let sealed = sealer.seal(rng, "mailbox_own", "key_sealed", &[*slot], key.expose_secret())?;
         tx.execute("INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, 1, ?4)", params![slot, &acc[..], sealed, now_ms as i64])?;
+        asked_anew(tx, *slot)?;
         asks.push((*acc, hp_wire::sync::MailboxAsk { slot: *slot, key, quota: MAILBOX_QUOTA_PER_OWNER }));
     }
     prune_held(tx, epoch)?;
@@ -2510,6 +2617,12 @@ pub(crate) fn mailbox_dropped(conn: &Connection, slot: u8) -> Result<bool> {
 /// nothing. An active mailbox that is asked again, with a new key, has not answered yet.
 pub(crate) fn mailbox_accepted(conn: &Connection, slot: u8) -> Result<bool> {
     Ok(conn.query_row("SELECT accepted FROM mailbox_own WHERE slot = ?1", [slot], |r| r.get::<_, i64>(0)).optional()? == Some(1))
+}
+
+/// When the mailbox of `slot` was last asked by this device with a new key, 0 if not since its row was
+/// written (`mailbox_own.rekeyed_ms`).
+pub(crate) fn mailbox_rekeyed_ms(conn: &Connection, slot: u8) -> Result<u64> {
+    Ok(conn.query_row("SELECT rekeyed_ms FROM mailbox_own WHERE slot = ?1", [slot], |r| r.get::<_, i64>(0)).optional()?.unwrap_or(0).max(0) as u64)
 }
 
 /// The asked and active mailboxes' slots whose key may leave this device: what a set with new
@@ -2722,7 +2835,8 @@ pub fn mailbox_update(store: &mut Store, account: &Account, chooser: bool, now_m
     };
     txn(store, |tx, _| {
         for (slot, sealed) in &seals {
-            tx.execute("UPDATE mailbox_own SET key_sealed = ?1, dropped = 0, op_ms = NULL, accepted = 0 WHERE slot = ?2", params![sealed, slot])?;
+            tx.execute("UPDATE mailbox_own SET key_sealed = ?1, dropped = 0, op_ms = NULL, accepted = 0, rekeyed_ms = ?3 WHERE slot = ?2", params![sealed, slot, now_ms as i64])?;
+            asked_anew(tx, *slot)?;
         }
         supersede_own_set(tx, &account.account_id, &cur.set, &gone, epoch)?;
         tx.execute(
@@ -3004,7 +3118,8 @@ fn new_mailbox_keys(
 /// Writes the keys [`new_mailbox_keys`] drew; asked mailboxes are asked again from now.
 fn store_mailbox_keys(tx: &Transaction<'_>, seals: &[(u8, Vec<u8>)], now_ms: u64) -> Result<()> {
     for (slot, sealed) in seals {
-        tx.execute("UPDATE mailbox_own SET key_sealed = ?1, dropped = 0, op_ms = NULL, accepted = 0 WHERE slot = ?2", params![sealed, slot])?;
+        tx.execute("UPDATE mailbox_own SET key_sealed = ?1, dropped = 0, op_ms = NULL, accepted = 0, rekeyed_ms = ?3 WHERE slot = ?2", params![sealed, slot, now_ms as i64])?;
+        asked_anew(tx, *slot)?;
     }
     tx.execute("UPDATE mailbox_own SET asked_ms = ?1 WHERE state = 1", [now_ms as i64])?;
     Ok(())

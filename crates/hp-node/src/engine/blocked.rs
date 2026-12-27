@@ -48,6 +48,14 @@ pub(super) struct Step {
     pub(super) repos: Repos,
     pub(super) late: BTreeMap<[u8; 16], i64>,
     pub(super) pair_changes: Vec<hp_identity::pair::Change>,
+    /// The identity ops of what this commit stores, each with its `identity_pending` row (M5a
+    /// §7.7), and those rows, sealed once: the ops run only once the commit has written them.
+    pub(super) ops: Vec<(IdOp, Option<i64>)>,
+    pub(super) waiting: Vec<crate::idpending::NewRow>,
+    /// The rows of ops applied before, whose sends are in `out`.
+    pub(super) sends_due: Vec<i64>,
+    /// The joins' first messages that are in `out`: they leave their queue.
+    pub(super) join_sent: Vec<([u8; 32], i64)>,
 }
 
 /// Graph positions to write, by conversation.
@@ -192,17 +200,14 @@ impl Engine {
         for f in fx {
             live.emit_effect(&f, &self.ev);
         }
-        let mut refresh = false;
-        for op in std::mem::take(&mut live.identity) {
-            refresh |= live.identity_op(op, now, &mut *self.plat.rng, &self.ev);
-        }
+        let Some(refresh) = self.run_ops(now) else { return };
         if refresh {
             self.refresh_contacts();
             self.refresh_extra_tags();
         }
         if let Some(live) = self.live.as_mut() {
             live.drop_stale_bindings(now, &mut *self.plat.rng);
-            if live.dirty || !live.out.is_empty() {
+            if live.dirty || !live.out.is_empty() || !live.sends_due.is_empty() {
                 let _ = self.me.send(EngineInput::Tick);
             }
         }
@@ -377,6 +382,16 @@ impl Live {
         self.sync_frames.retain(|(x, _)| *x != l);
         if let Some(s) = self.unwritten.as_mut() {
             s.sync_frames.retain(|(x, _)| *x != l);
+        }
+    }
+
+    /// Link `l` is down: a post that came on it goes no further here, also one whose step waits.
+    pub(super) fn drop_posts(&mut self, l: u64) {
+        let stays = |op: &IdOp| !matches!(op, IdOp::Backup(b) if b.link == l && b.ctype != ctype::MAILBOX_BACKUP_HELD);
+        self.identity.retain(stays);
+        self.ops_after.retain(|(op, _)| stays(op));
+        if let Some(s) = self.unwritten.as_mut() {
+            s.ops.retain(|(op, _)| stays(op));
         }
     }
 

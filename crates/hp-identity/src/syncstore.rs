@@ -518,6 +518,8 @@ fn drop_contact_state(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> R
     crate::account::drop_forwards(tx, account)?;
     // and the finished join by its invite: only a new one lets it be a contact again (§2.5)
     crate::account::drop_finished_join(tx, account)?;
+    // nor does anything of it that waits here come back at a later start (§7.7)
+    crate::account::drop_pending(tx, account)?;
     Ok(())
 }
 
