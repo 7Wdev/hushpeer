@@ -539,11 +539,15 @@ fn a_newer_blob_replaces_the_restore_in_memory_too() {
         let k = p.e.live().dev.known.iter().find(|k| k.account == mk).unwrap().clone();
         let live = r.n.e.live.as_mut().unwrap();
         live.dev.known.push(k.clone());
-        live.dev.setup(&k, None, t, &mut TestRng::seeded(9)).unwrap();
+        let evs = live.dev.setup(&k, None, t, &mut TestRng::seeded(9)).unwrap();
+        live.emit_rows(&mk, evs);
         assert!(live.dev.sessions.iter().any(|s| s.peer_account == mk));
         r.n.e.command(1, Command::SetSetting(api::Setting::LinkPreviews(false)));
         r.events();
         r.serve(8, &then);
+        assert!(r.n.live().out.iter().any(|x| x.to_account == Some(mk)));
+        r.n.e.search_step(t + 500);
+        assert!(!r.n.live().out.iter().any(|x| x.to_account == Some(mk)), "what was queued for it goes too");
         r.tick(t + 500);
         let e = r.events();
         assert!(e.contains(&Event::RestoreRemoved { conv: ConvId(conv_of(&mk)), display_name: "m".into(), blocked: is_blocked }) || e.iter().any(|e| matches!(e, Event::RestoreRemoved { blocked, .. } if *blocked == is_blocked)), "{e:?}");
@@ -620,6 +624,17 @@ fn a_block_from_a_backup_ends_what_was_under_way() {
     let evs = live.dev.setup(&k, None, t, &mut TestRng::seeded(9)).unwrap();
     live.emit_rows(&mk, evs);
     assert!(live.out.iter().any(|x| x.to_account == Some(mk)));
+    let duty = hp_route::MailboxDuty {
+        owner: mk,
+        quota: 1 << 20,
+        owner_tag_key: SecretBytes::from_array([1; 32]),
+        prev_tag_keys: vec![],
+        mbox_key: SecretBytes::from_array([2; 32]),
+        owner_devices: vec![[3; 16]],
+        serving: true,
+    };
+    live.router.step(RIn::SetDuties(vec![duty]), t, &mut TestRng::seeded(9));
+    assert!(!live.router.duty_tags().is_empty());
     let tag = keys.tag(week_of(t));
     let plain = Backup { blocked: vec![mk], own_aks: vec![], contacts: vec![] }.encode().0;
     r.serve(7, &[(tag, keys.seal(&tag, &plain, &mut TestRng::seeded(3)))].into());
@@ -628,6 +643,7 @@ fn a_block_from_a_backup_ends_what_was_under_way() {
     assert!(live.dev.blocked.contains(&mk) && live.dev.sessions.is_empty());
     assert!(!live.out.iter().any(|x| x.to_account == Some(mk)), "nothing goes to it any more");
     assert!(live.resending.is_empty(), "the join is over");
+    assert!(live.router.duty_tags().is_empty(), "nothing is kept for it");
     assert!(live.dev.link_devices.is_empty());
 }
 
