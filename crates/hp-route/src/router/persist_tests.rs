@@ -674,11 +674,14 @@ fn the_row_of_an_own_bundle_goes_when_its_header_ends_or_no_store_takes_it() {
         n.step(Input::OwnAgain { bundle, ack_secret: None, kept: Some(OwnKept { given_ms: if place == OwnPlace::Shown { 0 } else { T0 }, copies: 0, handed_on: place == OwnPlace::Dropped, place }) }, T0, &mut Seen::new());
         (n, id)
     };
-    let (mut n, id) = start(ITEM_SIZE, OwnPlace::Dropped);
-    n.step(Input::Tick, T0 + MIN, &mut Seen::new());
-    assert!(!n.r.persist_pending(), "written already");
-    n.step(Input::Tick, T0 + 61 * MIN, &mut Seen::new());
-    assert_eq!(n.changes(), [PersistChange::Own { id, kept: None }]);
+    for place in [OwnPlace::Dropped, OwnPlace::Aside] {
+        let (mut n, id) = start(ITEM_SIZE, place);
+        n.changes();
+        n.step(Input::Tick, T0 + MIN, &mut Seen::new());
+        assert!(!n.r.persist_pending(), "written already");
+        n.step(Input::Tick, T0 + 61 * MIN, &mut Seen::new());
+        assert_eq!(n.changes(), [PersistChange::Own { id, kept: None }]);
+    }
     let (mut n, id) = start(0, OwnPlace::Shown);
     assert_eq!(n.changes(), [PersistChange::Own { id, kept: None }]);
 }
