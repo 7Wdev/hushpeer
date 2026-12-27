@@ -12,7 +12,7 @@ use hp_identity::manifest::verify_manifest;
 use hp_identity::syncstore::OwnDevices;
 use hp_identity::{account, restore, syncstore, Account, IdentityError};
 use hp_platform::{InMemoryVault, NoAuth};
-use hp_store::Store;
+use hp_store::{sql::params, Store};
 use hp_wire::backup::{AccountBackupV2, BackupBlock, BackupContact, BackupInvitePrekey};
 use hp_wire::consts::SYNC_COUNTER_MAX;
 use hp_wire::devrecord::{InviteRow, MailboxOwn, Setting, UserText};
@@ -749,4 +749,47 @@ fn a_contact_the_newer_blob_dropped_is_served_no_more() {
     };
     assert_eq!(left, vec![4]);
     assert!(!keeps_backup(&mut r.store, 2, NOW + 1) && keeps_backup(&mut r.store, 4, NOW + 1));
+}
+
+/// Of a contact that a newer blob lets go, a join under way keeps its session, as at any removal
+/// (M5a §2.5). An account that a blob or a version 1 copy blocks keeps nothing, a stranger too: no
+/// session, no join, no request.
+#[test]
+fn a_join_outlives_the_contact_a_blob_dropped_but_no_block() {
+    let mut r = searching("rm-joins", 800);
+    replace(&mut r, &first(), NOW);
+    let invite: i64 = r.store.conn().query_row("SELECT min(invite_id) FROM invite", [], |x| x.get(0)).unwrap();
+    // 2 is a contact that the second blob dropped, 70 and 71 are strangers
+    for n in [2u8, 70, 71] {
+        let c = r.store.conn();
+        put_join(&r.store, n);
+        c.execute("UPDATE joining SET setup = ?1 WHERE inviter_account = ?2", params![&[n][..], &[n; 32][..]]).unwrap();
+        for (id, setup) in [(n, [n]), (n + 100, [0])] {
+            c.execute(
+                "INSERT INTO session (session_id, setup_id, peer_account_id, peer_device_id, status, state_version, state_sealed, updated_ms) VALUES (?1, ?2, ?3, zeroblob(16), 2, 2, x'00', 0)",
+                params![&[id; 16][..], if setup[0] == 0 { [id; 16].to_vec() } else { hp_crypto::hash(&setup)[..16].to_vec() }, &[n; 32][..]],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO request (request_id, invite_id, requester_id, dik_hash, lane, work_level, arrival_ms, size, display_name, name_skeleton, body_sealed) VALUES (?1, ?2, ?3, zeroblob(16), 1, 1, 1, 1, '', '', x'00')",
+            params![&[n; 16][..], invite, &[n; 32][..]],
+        )
+        .unwrap();
+    }
+    let left = |s: &Store, sql: &str| -> Vec<u8> {
+        let mut st = s.conn().prepare(sql).unwrap();
+        st.query_map([], |x| Ok(x.get::<_, Vec<u8>>(0)?[0])).unwrap().map(Result::unwrap).collect()
+    };
+    let week = hp_identity::backup::week_of(NOW);
+    let mut says = Says { week: week - 1, ..second() };
+    says.blocks.push(70);
+    replace(&mut r, &says, NOW + 1);
+    let sessions = "SELECT session_id FROM session ORDER BY session_id";
+    let requests = "SELECT requester_id FROM request ORDER BY requester_id";
+    assert_eq!(left(&r.store, sessions), vec![2, 71, 171]);
+    assert_eq!((joins(&r.store), left(&r.store, requests)), (vec![2, 71], vec![71]));
+    assert_eq!(v1(&mut r, &[71], week, NOW + 2), vec![71]);
+    assert_eq!(left(&r.store, sessions), vec![2]);
+    assert_eq!((joins(&r.store), left(&r.store, requests)), (vec![2], vec![]));
 }

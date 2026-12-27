@@ -294,6 +294,18 @@ struct InviteSeals {
     prekeys: Vec<Prekey>,
 }
 
+/// What goes with a block that a backup brings, as with an own device's (M1a §8.5): every session,
+/// what is stored of the account, its requests too, a join under way (M5a §2.5), the mailbox duty
+/// (§5.6) and the claims to be it. Its bucket goes after the commit.
+fn cut_off_in(tx: &Transaction<'_>, a: &Id) -> Result<()> {
+    tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&a[..]])?;
+    tx.execute("DELETE FROM session_number WHERE account_id = ?1", [&a[..]])?;
+    syncstore::drop_contact_state(tx, a)?;
+    account::end_join(tx, a)?;
+    mailbox_store::end_duty(tx, a)?;
+    account::drop_claims(tx, a)
+}
+
 fn to_i64(v: u64, what: &'static str) -> Result<i64> {
     i64::try_from(v).map_err(|_| IdentityError::Corrupt(what))
 }
@@ -607,8 +619,12 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
         )?;
         // the accounts that go, before anything new is written
         for a in &dropped {
-            tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&a[..]])?;
-            tx.execute("DELETE FROM session_number WHERE account_id = ?1", [&a[..]])?;
+            if blocked.contains(a) {
+                cut_off_in(tx, a)?;
+                continue;
+            }
+            // as a removal: a join under way with it keeps its session
+            account::drop_contact_sessions(tx, a)?;
             syncstore::drop_contact_state(tx, a)?;
             // nor is a contact that went served any more (§5.6); its bucket goes after the commit
             mailbox_store::end_duty(tx, a)?;
@@ -618,10 +634,7 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
         }
         for (a, ms, source) in &block {
             tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, ?3)", params![&a[..], ms, source])?;
-            // a block ends a join under way too (M5a §2.5), and the mailbox duty (§5.6)
-            account::end_join(tx, a)?;
-            mailbox_store::end_duty(tx, a)?;
-            account::drop_claims(tx, a)?;
+            cut_off_in(tx, a)?;
         }
         // own sets
         if unsent {
@@ -852,9 +865,7 @@ pub fn add_v1_blocks(store: &mut Store, account: &Account, blocks: &[Id], week: 
                 account::block_rows(tx, a, 1, now_ms)?;
             } else {
                 tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, 1)", params![&a[..], now_ms as i64])?;
-                account::end_join(tx, a)?;
-                mailbox_store::end_duty(tx, a)?;
-                account::drop_claims(tx, a)?;
+                cut_off_in(tx, a)?;
             }
         }
         tx.execute("UPDATE restore_state SET v1_blocks = ?1 WHERE id = 1", [v1_bytes(&v1)])?;
