@@ -11,7 +11,7 @@ fn events(keep: &mut Keep) -> Vec<NetEvent> {
 }
 
 fn sent(a: &Actor<Quiet>, link: LinkId) -> u16 {
-    a.netlinks[&link].seq.into()
+    a.netlinks[&link].seq
 }
 
 /// A held piece is the engine's to answer; for any other tag this node says at once that it has
@@ -38,7 +38,7 @@ async fn a_held_piece_is_asked_of_the_engine_and_no_other_tag() {
 async fn a_relay_announces_the_first_pieces_only() {
     let dht = Quiet::default();
     let (mut a, _keep) = actor(dht.clone());
-    let mut round = async |a: &mut Actor<Quiet>, now: u64| {
+    let round = async |a: &mut Actor<Quiet>, now: u64| {
         let before = dht.0.load(Ordering::Relaxed);
         a.tick_tags(now);
         tokio::time::sleep(Duration::from_millis(30)).await;
