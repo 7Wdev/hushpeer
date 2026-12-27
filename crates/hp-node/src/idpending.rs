@@ -28,6 +28,10 @@
 //! (`OP_MAILBOX_SEND`), which goes in the main commit that writes the send. A start makes such a
 //! send again only while it still says what the store holds (`duty::still_said`).
 //!
+//! An op that stops the process would do so at every start (the stand-in, issue #1, 8116426101): a start
+//! counts the try in the op's row before it runs it, and gives a row up that has had its
+//! `IDENTITY_OP_STARTS`. What the storage refuses is no try.
+//!
 //! The object is sealed under the column key, as key rows are: an address key set carries keys.
 //! The row key binds the cleartext columns, so a payload cannot be moved to another op, peer,
 //! type or sender. Nothing here logs.
@@ -151,6 +155,16 @@ pub(crate) fn delete(tx: &Transaction<'_>, id: i64) -> Result<(), hp_store::sql:
     Ok(())
 }
 
+/// Before a start runs the op of row `id`: the try counts, also if the op stops the process.
+pub(crate) fn count_try(store: &mut Store, id: i64) -> hp_store::Result<()> {
+    store.transaction(|tx, _| Ok(tx.execute("UPDATE identity_pending SET tries = tries + 1 WHERE id = ?1", [id]).map(|_| ())?))
+}
+
+/// The storage refused the op, so that was no try.
+pub(crate) fn uncount_try(store: &mut Store, id: i64) -> hp_store::Result<()> {
+    store.transaction(|tx, _| Ok(tx.execute("UPDATE identity_pending SET tries = max(tries, 1) - 1 WHERE id = ?1", [id]).map(|_| ())?))
+}
+
 /// The payload of an `OP_MAILBOX` row.
 pub(crate) fn mailbox_payload(sent_ms: u64, object: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut p = Zeroizing::new(Vec::with_capacity(8 + object.len()));
@@ -191,20 +205,22 @@ pub(crate) struct Waiting {
     pub payload: Zeroizing<Vec<u8>>,
     /// 0: the op waits; otherwise it was applied and these sends wait.
     pub sends: u8,
+    /// How often a start has run the op, and a stop came before its end.
+    pub tries: u32,
 }
 
 /// The rows left by a stop, in the order their objects arrived. A row that does not open, or
 /// does not parse, can never be applied: it is deleted.
 pub(crate) fn load(store: &mut Store) -> Vec<Waiting> {
-    type Raw = (i64, i64, Vec<u8>, i64, Option<Vec<u8>>, Vec<u8>, i64);
+    type Raw = (i64, i64, Vec<u8>, i64, Option<Vec<u8>>, Vec<u8>, i64, i64);
     let raw: Vec<Raw> = store
         .conn()
-        .prepare("SELECT id, op, peer, ctype, from_device, payload_sealed, sends FROM identity_pending ORDER BY id")
-        .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).map(|it| it.flatten().collect()))
+        .prepare("SELECT id, op, peer, ctype, from_device, payload_sealed, sends, tries FROM identity_pending ORDER BY id")
+        .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).map(|it| it.flatten().collect()))
         .unwrap_or_default();
     let mut out = Vec::with_capacity(raw.len());
     let mut bad = Vec::new();
-    for (id, op, peer, ct, from, sealed, sends) in raw {
+    for (id, op, peer, ct, from, sealed, sends, tries) in raw {
         let op = u8::try_from(op).ok().filter(|o| matches!(*o, OP_CONTROL | OP_REQUEST | OP_PEER_ACK | OP_ANSWER | OP_MAILBOX | OP_MAILBOX_SEND));
         let peer = <[u8; 32]>::try_from(peer.as_slice()).ok();
         let ct = u8::try_from(ct).ok().filter(|c| match op {
@@ -226,7 +242,7 @@ pub(crate) fn load(store: &mut Store) -> Vec<Waiting> {
             continue;
         };
         match store.sealer().open(TABLE, COLUMN, &row_key(id, op, &peer, ct, from.as_ref()), &sealed) {
-            Ok(v) => out.push(Waiting { id, op, peer, ct, from, payload: Zeroizing::new(v.expose_secret().to_vec()), sends }),
+            Ok(v) => out.push(Waiting { id, op, peer, ct, from, payload: Zeroizing::new(v.expose_secret().to_vec()), sends, tries: u32::try_from(tries).unwrap_or(u32::MAX) }),
             Err(_) => bad.push(id),
         }
     }

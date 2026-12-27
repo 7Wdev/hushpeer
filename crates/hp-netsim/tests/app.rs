@@ -1259,8 +1259,8 @@ fn latency_relink_with_anchors() {
 // ------------------------------------------------------------------------------------------------
 // M5a §9.2 M6, recovery from the mailboxes. Written before 6d (mailbox duty) and 6e (backup
 // posting and the restore lookup) against their agreed seam (issue #1, comment 7797045695; spec
-// §6.4): `hp_identity::account::current_mailboxes`, the relay store's `store_piece`,
-// `retag_pieces` and `piece_by_tag`, and the restore of a version 2 blob. Run with
+// §6.4): `hp_identity::account::current_mailboxes`, the relay store's `store_set`, `retag_set`
+// and `piece_by_tag`, and the restore of a version 2 blob. Run with
 //   cargo test -p hp-netsim --test app m6_ -- --ignored --nocapture --test-threads 1
 
 impl App {
@@ -1324,6 +1324,82 @@ fn held_backup(s: &mut Store, keys: &RecoveryKeys, week: u32, now_ms: u64) -> Op
         sealed.extend_from_slice(&p.data);
     }
     Some((count, sealed))
+}
+
+/// M5a §6.3 step 1 over the simulated internet: R, which strangers can reach, is A's contact and
+/// mailbox. A's device is lost, and A2, restored from the 24 words, finds R by the first piece's tag
+/// in the DHT, is given every piece by its tag, and has A's contact, block and settings back. While
+/// it searches it links no device.
+#[test]
+fn a_restored_device_is_given_the_backup_by_a_mailbox() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 220), None);
+    let nat = |last: u8| behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, last));
+    let (ha, hx, ha2) = (nat(61), nat(62), nat(63));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut r = App::start("mb-r", &world, &store, hr, true, 9);
+    let mut a = App::start("mb-a", &world, &store, ha, false, 1);
+    let mut x = App::start("mb-x", &world, &store, hx, false, 2);
+    for (n, name) in [(&mut r, "R"), (&mut a, "A"), (&mut x, "X")] {
+        n.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
+        n.tx.send(Command::CreateAccount { display_name: name.into() });
+        n.wait(60, "account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    }
+    a.wait(120, "A registered at an anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:")).then_some(()));
+    for (peer, name) in [(&mut r, "R"), (&mut x, "X")] {
+        a.log.clear();
+        a.tx.send(Command::CreateInvite { reusable: false });
+        let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+        peer.tx.send(Command::OpenInvite { link });
+        let conv = a.conv_named(120, name);
+        peer.conv_named(60, "A");
+        if name == "X" {
+            a.tx.send(Command::Block { conv });
+            a.wait(10, "the block", |e| matches!(e, Event::Blocked { blocked: true, .. }).then_some(()));
+        }
+    }
+    drop(x);
+    a.tx.send(Command::SetSetting(hp_node::api::Setting::ReadReceipts(false)));
+    a.tx.send(Command::ShowPhrase);
+    let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
+    let keys = RecoveryKeys::derive(&words.with_words(hp_crypto::bip39::seed_from_mnemonic).expect("the phrase"));
+    let r_id = r.peek(|s| hp_identity::Account::load(s).unwrap().account_id);
+    // the first choice ran before there was a contact, and the next comes a day later: as if that
+    // day were over
+    let saved = a.stop();
+    saved.peek(|s| s.conn().execute("DELETE FROM settings WHERE key = 'mailbox_choice_ms'", []).unwrap());
+    let mut a = App::reopen(saved);
+    a.wait(30, "A started again", |e| matches!(e, Event::Started { .. }).then_some(()));
+    a.until_store(300, "R as A's mailbox", |s| hp_identity::account::current_mailboxes(s).ok()?.iter().any(|m| m.active && m.account_id == r_id).then_some(()));
+    let week = || hp_identity::backup::week_of(SystemClock.now_ms());
+    let (pieces, _) = r.until_store(300, "A's backup at R", |s| {
+        let w = week();
+        held_backup(s, &keys, w, SystemClock.now_ms()).or_else(|| held_backup(s, &keys, w.saturating_sub(1), SystemClock.now_ms()))
+    });
+    let saved = a.stop();
+    let _ = std::fs::remove_dir_all(&saved.dir);
+    drop(saved);
+
+    let mut a2 = App::start("mb-a2", &world, &store, ha2, false, 4);
+    a2.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
+    let t = Instant::now();
+    a2.tx.send(Command::RestoreAccount { words, display_name: "A".into() });
+    a2.wait(60, "account restored", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    let got = a2.wait(180, "the backup from the mailbox", |e| if let Event::RestoreApplied { contacts, left_out, newer } = e { Some((*contacts, *left_out, *newer)) } else { None });
+    eprintln!("[backup] {pieces} pieces from the mailbox, restored after {:?}", t.elapsed());
+    assert_eq!(got, (1, 0, false));
+    let blocked = a2.wait(10, "the block", |e| if let Event::BackupRestored { blocked } = e { Some(*blocked) } else { None });
+    assert_eq!(blocked, 1);
+    let (contacts, receipts) = a2.peek(|s| {
+        let ids: Vec<u8> = s.conn().query_row("SELECT account_id FROM contact", [], |r| r.get(0)).unwrap();
+        let v: Vec<u8> = s.conn().query_row("SELECT value FROM settings WHERE key = 'read_receipts'", [], |r| r.get(0)).unwrap();
+        (ids, v)
+    });
+    assert_eq!((contacts, receipts), (r_id.to_vec(), vec![0]));
+    a2.tx.send(Command::LinkDevice);
+    a2.wait(10, "no link while it searches", |e| matches!(e, Event::Error { kind: hp_node::api::ErrorKind::Restoring, .. }).then_some(()));
 }
 
 /// HLD §16 M5 / M5a §9.2 **M6**: A has 3 mailboxes and posts its backup; every anchor restarts
@@ -1404,7 +1480,7 @@ fn m6_recovery_from_the_mailboxes() {
 
     // 3. A posts its backup (6e, §6.1): the change of mailboxes marks it (`on_mailboxes_changed`),
     //    and one full post goes to each mailbox as `MailboxBackup` pieces (`send_to_mailbox`). Each
-    //    mailbox files them in A's recovery bucket (`store_piece`, kind 5) under this week's piece
+    //    mailbox files them in A's recovery bucket (`store_set`, kind 5) under this week's piece
     //    tags. *If the week turns during the run, the post is under the new week's tags.*
     let week = || hp_identity::backup::week_of(SystemClock.now_ms());
     let mut held = Vec::new();

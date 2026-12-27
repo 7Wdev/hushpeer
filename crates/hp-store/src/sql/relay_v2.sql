@@ -15,3 +15,10 @@ CREATE TABLE own (
   handed_on   INTEGER NOT NULL,     -- 1: its last copies went over
   place       INTEGER NOT NULL      -- 0 held, 1 for its recipient alone, 2 dropped by a full store, 3 shown only (no stranger had it; the other columns are 0)
 );
+-- A recovery bucket holds one whole post (step 6e, in place): when it was made, and by which device.
+-- Its week is its items' rank. NULL in every other bucket.
+ALTER TABLE bucket ADD COLUMN post_ms INTEGER CHECK (post_ms IS NULL OR post_ms >= 0);
+ALTER TABLE bucket ADD COLUMN post_device BLOB CHECK (post_device IS NULL OR length(post_device) = 16);
+-- A restorer asks for pieces by their tags, and the internet node learns all of them (step 6e, in
+-- place): both answered from the index alone, since `tag` lies behind the piece in the row.
+CREATE INDEX item_tag ON item (tag, bucket_id, item_id, expires_ms) WHERE tag IS NOT NULL;

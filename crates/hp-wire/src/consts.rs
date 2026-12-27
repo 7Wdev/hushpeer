@@ -321,6 +321,9 @@ pub const BLOCKED_INPUTS_MAX: usize = 256;
 /// Bundles that came while the storage was blocked and are opened in one step afterwards (M3 §5.2).
 /// Implementation.
 pub const GIVEN_PER_STEP: usize = 64;
+/// Starts at which an identity op left by a stop is run (M5a §7.7): one that was cut short each time
+/// is given up at the next one. Implementation.
+pub const IDENTITY_OP_STARTS: u32 = 2;
 /// The room kept for a full disk (M1a §2.9), for what removes something then. Implementation.
 pub const STORE_RESERVE: u64 = 4 * MIB;
 /// How often it is tried to make it, while it is missing. Implementation.

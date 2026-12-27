@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use hp_crypto::{ack_tag, CoverKey, CoverKind, SecretBytes, XWingPublicKey, XWingSecretKey};
 use hp_identity::own_again::OwnRef;
+use hp_identity::posting;
 use hp_identity::account::{self, InviteOptions, RequestClaim, RequestOutcome};
 use hp_identity::invite::{build_request_on, InviteSecrets};
 use hp_identity::manifest::ManifestDecision;
@@ -30,6 +31,7 @@ use rand_core::CryptoRng;
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
+use crate::backup_post::{HandOver, Mailboxes, Poster};
 use crate::api::{self, Command, CommandId, ConvId, ConversationItem, ErrorKind, Event, MessageId};
 use crate::cover::Covers;
 use crate::late::LateStamps;
@@ -44,6 +46,8 @@ mod blocked;
 mod claims;
 mod linking;
 mod pairing;
+mod restoring;
+mod serving;
 
 /// Node configuration.
 pub struct Config {
@@ -145,6 +149,9 @@ pub enum CrashAt {
     /// Right after the n-th mailbox object is applied: what it makes this account send is not yet
     /// in the outbox.
     AfterMailboxOp(u32),
+    /// In the n-th identity op that this start runs because a stop left it (M5a §7.7; the stand-in,
+    /// 8116426101): its try is counted.
+    OpAtStart(u32),
 }
 
 impl Config {
@@ -351,12 +358,11 @@ impl NewSets {
 
 /// Why [`Live::send_to_mailbox`] sent nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code, reason = "returned by the 6d/6e seam"))]
 enum MailboxSendError {
     /// Not one of this account's active mailboxes (`account::current_mailboxes`), or an object
     /// that is not a valid `MAILBOX_BACKUP` or `MAILBOX_BACKUP_RETAG`, or none at all.
     NotAllowed,
-    /// No device of the mailbox has a live bound link ([`Live::backup_route`]) and a session.
+    /// No device of the mailbox has a live bound link ([`backup_route`]) and a session.
     NoLink,
 }
 
@@ -377,6 +383,30 @@ enum Taken {
     No,
     /// As `No`, but it is given again once there may be room (M1b §6.3).
     NoRoom,
+}
+
+/// M5a §6.1 (the 6d/6e seam, issue #1, 7945099729): the live bound link a backup post for `mbox`
+/// goes on now: the newest to any of its devices. Another number than before: what was handed over
+/// may be lost with its link.
+fn backup_route(bound: &BTreeMap<u64, DevKey>, mbox: &account::OwnMailbox) -> Option<u64> {
+    bound.iter().rev().find(|(_, k)| k.0 == mbox.account_id).map(|(l, _)| *l)
+}
+
+/// The posting's way to the mailboxes for one step ([`crate::backup_post::Mailboxes`]).
+struct MailboxWay<'a> {
+    bound: &'a BTreeMap<u64, DevKey>,
+    /// What goes to [`Live::send_to_mailbox`] once the step is over.
+    out: Vec<(account::OwnMailbox, HandOver)>,
+}
+
+impl Mailboxes for MailboxWay<'_> {
+    fn route(&self, mbox: &account::OwnMailbox) -> Option<u64> {
+        backup_route(self.bound, mbox)
+    }
+    fn hand_over(&mut self, mbox: &account::OwnMailbox, h: HandOver) -> bool {
+        self.out.push((*mbox, h));
+        true
+    }
 }
 
 /// A loaded account.
@@ -485,6 +515,8 @@ struct Live {
     /// address key sets are listened to per epoch), and the last rotation check.
     extra_epoch: u64,
     rotation_checked_ms: u64,
+    /// When the backups of blocked accounts were last looked for (M5a §5.6); 0: not since the start.
+    blocked_backups_ms: u64,
     /// The own prekey and address key set whose notice to contacts is in `out` (reviewer, upkeep
     /// B4): the commit that writes those rows clears their `rotation_unsent` marks, and until then
     /// they are not queued a second time.
@@ -541,14 +573,20 @@ struct Live {
     /// inviter), and the builds to start after the identity work.
     pending_requests: BTreeMap<[u8; 32], PendingRequest>,
     request_jobs: Vec<RequestJob>,
-    /// M4 §6.6: the backup's keys (from the root seed, once per start), the week last posted,
-    /// whether the contents changed since, and the recovery tags a restored account looks up
-    /// until `restore_until_ms`.
+    /// M4 §6.6: the backup's keys (from the root seed, once per start), the week last posted, and
+    /// whether the contents changed since.
     recovery: Option<hp_identity::backup::RecoveryKeys>,
     backup_week: u32,
     backup_dirty: bool,
-    restoring: Vec<[u8; 8]>,
-    restore_until_ms: u64,
+    /// M5a §6.1: the version 2 backup's posting to the mailboxes.
+    poster: Poster,
+    /// How many contacts can be backed up, as last seen: a change is the posting's to look at.
+    backable: i64,
+    /// M5a §6.3 step 1: a restored account looks for its backups. As long as the store's
+    /// `restore_state` row stands.
+    search: Option<Box<restoring::Searching>>,
+    /// M5a §6.3 step 1, as a mailbox: the backup pieces held here, as the internet node knows them.
+    pieces: serving::Pieces,
     /// Conversations whose graph gained messages since the last commit (graph positions are
     /// rewritten from the first one that moved).
     reorder: BTreeMap<[u8; 32], Vec<[u8; 8]>>,
@@ -668,7 +706,11 @@ struct Live {
     low_frames: Vec<(u64, Vec<u8>)>,
     /// M5a §6.1 (6e B), as a mailbox: the owners' posts being put together.
     keeper: crate::backup_keep::Keeper,
-    /// What each mailbox last said that it holds (until 6e's posting keeps it).
+    /// What mailboxes said they hold (week, time, pieces) that the storage did not take yet: the
+    /// next [`Self::backup_step`] takes it.
+    held_later: BTreeMap<[u8; 32], (u32, u64, u8)>,
+    /// Tests only: what each mailbox last said that it holds.
+    #[cfg(test)]
     backup_held: BTreeMap<[u8; 32], hp_wire::sync::MailboxBackupHeld>,
     /// The link of the `Flow` frame the session is opening now.
     flow_link: Option<u64>,
@@ -989,7 +1031,7 @@ pub(crate) struct Engine {
     foreground: bool,
     live: Option<Live>,
     /// Crash-point counters (`crash_here`'s kinds) and the stop flag.
-    crash_n: [u32; 9],
+    crash_n: [u32; 10],
     crashed: bool,
     /// Engine time spent in iterations, µs (benchmarks).
     busy_us: u64,
@@ -1042,9 +1084,6 @@ const BLOCK_SOURCE_CONTACT: u8 = 1;
 /// M4 §6.3: fragment indexes whose ack commitments are looked up for a sent request (a request
 /// is 24 fragments since M4c, 13 before; an index beyond the last finds nothing).
 const REQUEST_FRAGMENTS_CHECKED: u8 = 32;
-
-/// M4 §6.6: how long a restored account looks for its backup before giving up.
-const RESTORE_SEARCH_MS: u64 = 10 * 60_000;
 
 /// M4 §6.4: how often a pending (batched) address-key-set rotation is checked.
 const ROTATION_CHECK_MS: u64 = 60_000;
@@ -1106,13 +1145,13 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 9], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default() }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 10], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default() }
     }
 
     /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt, 3 before
     /// the main commit of an own set's sends, 4 before a waiting control op, 5 after an identity op
     /// that left sends waiting, 6 before a waiting request or ack op, 7 before and 8 after a mailbox
-    /// op) and says whether the test asked to die here. Always false without `crash-points`.
+    /// op, 9 before an op that a start runs) and says whether the test asked to die here. Always false without `crash-points`.
     fn crash_here(&mut self, kind: usize) -> bool {
         self.crash_n[kind] += 1;
         #[cfg(feature = "crash-points")]
@@ -1128,6 +1167,7 @@ impl Engine {
                 Some(CrashAt::BeforeJoinOp(k)) => kind == 6 && n == k,
                 Some(CrashAt::BeforeMailboxOp(k)) => kind == 7 && n == k,
                 Some(CrashAt::AfterMailboxOp(k)) => kind == 8 && n == k,
+                Some(CrashAt::OpAtStart(k)) => kind == 9 && n == k,
                 None => false,
             };
             if hit {
@@ -1155,6 +1195,9 @@ impl Engine {
         }
         if has && let Err(e) = self.open_existing() {
             err(&self.ev, None, ErrorKind::Storage, &e);
+        }
+        if self.crashed {
+            return;
         }
         let _ = self.ev.send(Event::Started { api_version: api::API_VERSION, node_version: env!("CARGO_PKG_VERSION"), has_account: self.live.is_some() });
         if self.live.is_some() {
@@ -1349,6 +1392,7 @@ impl Engine {
             own_off_anchor: 0,
             extra_epoch: u64::MAX,
             rotation_checked_ms: 0,
+            blocked_backups_ms: 0,
             queued_spk: None,
             id_got: Vec::new(),
             id_shown: BTreeSet::new(),
@@ -1372,8 +1416,10 @@ impl Engine {
             recovery: None,
             backup_week: u32::MAX,
             backup_dirty: true,
-            restoring: Vec::new(),
-            restore_until_ms: 0,
+            poster: Poster::new(),
+            backable: -1,
+            search: None,
+            pieces: serving::Pieces::default(),
             reorder: BTreeMap::new(),
             last_order: HashMap::new(),
             link_bind: HashMap::new(),
@@ -1467,6 +1513,8 @@ impl Engine {
             backups: Default::default(),
             low_frames: Vec::new(),
             keeper: Default::default(),
+            held_later: BTreeMap::new(),
+            #[cfg(test)]
             backup_held: BTreeMap::new(),
             flow_link: None,
             contact_node: BTreeMap::new(),
@@ -1512,11 +1560,31 @@ impl Engine {
         trace(format_args!("{} identity ops left from before {}", rows.len(), if only.is_some() { "a refusal of the storage" } else { "a stop" }));
         let mut refresh = false;
         for w in rows {
+            let Some(live) = self.live.as_mut() else { return refresh };
             if w.sends != 0 {
                 // applied, its sends lost with the stop: made again, for the next main commit
                 refresh |= live.redo_sends(&w, now, &mut *self.plat.rng);
                 continue;
             }
+            // an op that stops the process must not do so at every start
+            if only.is_none() {
+                if w.tries >= hp_wire::consts::IDENTITY_OP_STARTS {
+                    trace(format_args!("an identity op is given up: a stop came at each of its tries"));
+                    let _ = live.store.transaction(|tx, _| Ok(crate::idpending::delete(tx, w.id)?));
+                    live.store.note_key_deletion();
+                    continue;
+                }
+                if crate::idpending::count_try(&mut live.store, w.id).is_err() {
+                    // nor would the storage take the op
+                    live.ops_refused.push(w.id);
+                    continue;
+                }
+                // tests only: the op stops the process
+                if self.crash_here(9) {
+                    return refresh;
+                }
+            }
+            let Some(live) = self.live.as_mut() else { return refresh };
             let op = match w.op {
                 crate::idpending::OP_REQUEST => IdOp::Request(w.payload.to_vec(), None),
                 crate::idpending::OP_PEER_ACK => IdOp::PeerAck(w.peer),
@@ -1528,8 +1596,23 @@ impl Engine {
                 _ => IdOp::Control(w.peer, w.ct, w.payload, w.from),
             };
             refresh |= live.identity_op(op, Some(w.id), now, &mut *self.plat.rng, &self.ev);
+            if only.is_none() && live.ops_refused.contains(&w.id) {
+                self.no_try(w.id);
+            }
         }
         refresh
+    }
+
+    /// The storage refused the op of row `id`, whose try was counted: it does not count (M5a §7.7).
+    /// A full disk gives up the reserve for that, as for a commit.
+    fn no_try(&mut self, id: i64) {
+        let Some(live) = self.live.as_mut() else { return };
+        if let Err(e) = crate::idpending::uncount_try(&mut live.store, id)
+            && self.use_reserve(&e)
+            && let Some(live) = self.live.as_mut()
+        {
+            let _ = crate::idpending::uncount_try(&mut live.store, id);
+        }
     }
 
     /// Starts the internet node on link manager `links` (M4). `hosts`: bootstrap from the public
@@ -1583,6 +1666,7 @@ impl Engine {
         // M4 §6.6: the backup's keys, derived once from the root seed (needs authentication on a
         // real device)
         // M5a §4.4: an account made before `sync_hash_key` was kept gets it here, from the same seed
+        let mut slot = None;
         if let Some(live) = self.live.as_mut()
             && (live.recovery.is_none() || !live.repair.has_key())
         {
@@ -1597,6 +1681,7 @@ impl Engine {
                             Err(e) => trace(format_args!("sync hash key: {e:?}")),
                         }
                     }
+                    slot = Some(seed);
                 }
                 Err(e) => trace(format_args!("backup keys: {e:?}")),
             }
@@ -1650,6 +1735,8 @@ impl Engine {
         if let Some(live) = self.live.as_mut() {
             live.dirty = true;
         }
+        let now = self.now();
+        self.resume_search(slot.as_ref(), now);
         self.policy(true);
     }
 
@@ -1689,6 +1776,14 @@ impl Engine {
             }
             let announced = announced || (prov == 0 && c.tag_key.is_some());
             live.contacts.insert(acc, Contact { announced, ..c });
+        }
+        // M5a §6.1: a contact added, or its manifest or key set just arrived, or one gone
+        let backable = "SELECT count(*) FROM contact c WHERE c.provisional = 0 AND EXISTS (SELECT 1 FROM manifest m WHERE m.account_id = c.account_id) \
+             AND EXISTS (SELECT 1 FROM address_key_set a WHERE a.account_id = c.account_id)";
+        let backable: i64 = live.store.conn().query_row(backable, [], |r| r.get(0)).unwrap_or(live.backable);
+        if backable != live.backable {
+            live.backable = backable;
+            live.poster.look();
         }
         // joiners: the inviter as known from its bundle until its manifest arrives
         let joins: Vec<Vec<u8>> = {
@@ -1876,6 +1971,9 @@ impl Engine {
             EngineInput::Link(e) => self.link(e, now),
             EngineInput::NetReady(h) => {
                 self.net = Some(h);
+                if let Some(live) = self.live.as_mut() {
+                    live.pieces.new_node();
+                }
                 self.net_sync();
                 self.net_poll();
             }
@@ -1885,6 +1983,22 @@ impl Engine {
                     && live.set_relay_hint((account, device_id), relayed, now)
                 {
                     self.net_sync();
+                }
+            }
+            // M5a §6.3 step 1: what a holder has under a recovery tag. Kept in memory only, so it
+            // is taken in while a commit waits too
+            EngineInput::Net(hp_net::node::NetEvent::Recovery { link, tag, bundle }) => {
+                if let Some(live) = self.live.as_mut() {
+                    live.recovery_answer(link, &tag.0, bundle.as_ref().map(|b| &b.0[..]), now);
+                    if let Some(n) = &self.net {
+                        live.ask_pieces(n, now);
+                    }
+                }
+            }
+            // M5a §6.3 step 1, as a mailbox: a restorer asks for a piece of a backup held here
+            EngineInput::Net(hp_net::node::NetEvent::PieceAsked { link, tag }) => {
+                if let (Some(live), Some(n)) = (self.live.as_mut(), &self.net) {
+                    n.send(live.piece_for(link, tag, now));
                 }
             }
             EngineInput::Net(e) => {
@@ -1967,13 +2081,8 @@ impl Engine {
                 if let hp_net::node::NetEvent::InviteBundle(s) = &e
                     && let Some(live) = self.live.as_mut()
                 {
-                    // M4 §6.6: a restored account's backup, else an invite bundle
-                    if let Some(n) = live.try_restore(&s.0, now, &mut *self.plat.rng) {
-                        let _ = self.ev.send(Event::BackupRestored { blocked: n as u32 });
-                    } else {
-                        live.identity.push(IdOp::Bundle(s.0.clone()));
-                        live.dirty = true;
-                    }
+                    live.identity.push(IdOp::Bundle(s.0.clone()));
+                    live.dirty = true;
                 }
                 let _ = self.ev.send(Event::NetStage { stage: format!("{e:?}") });
             }
@@ -2098,6 +2207,7 @@ impl Engine {
                 // post that came on it: the post starts again on the next link
                 live.backups.link_down(id);
                 live.keeper.link_down(id);
+                live.recovery_link_down(id);
                 live.drop_posts(id);
                 let lost = live.bound.remove(&id);
                 if lost.is_some() {
@@ -2193,6 +2303,8 @@ impl Engine {
             self.open_link_sessions(now);
         }
         self.policy(false);
+        // M5a §6.3 step 1: what a restored account's search found, and its end
+        self.search_step(now);
         // M4 §6.4: a batched rotation that became due; a new tag epoch for the previous sets' tags
         let (mut rotated, mut new_epoch, mut flood_changed, mut contacts_dropped) = (false, false, false, false);
         if let Some(live) = self.live.as_mut() {
@@ -2301,17 +2413,18 @@ impl Engine {
             let links: Vec<_> = joins.iter().filter_map(|ls| open_link(&live.store, ls)).collect();
             let secs: Vec<_> = links.iter().map(|l| (l.kind, hp_identity::invite::InviteSecrets::derive(&SecretBytes::from_array(*l.seed.expose_secret())))).collect();
             let want: Vec<[u8; 8]> = secs.iter().map(|(_, s)| s.invite_tag).collect();
-            // M4 §6.6: a restored account looks up its backup on the recent weeks' tags
-            if now >= live.restore_until_ms {
-                live.restoring.clear();
-            }
             n.send(hp_net::node::NetCmd::FetchInvites(hp_net::tagdir::Tags(want)));
             // review fix 5: the recovery tags only to anchors and relays, not to every link
-            n.send(hp_net::node::NetCmd::FetchRecovery(hp_net::tagdir::Tags(live.restoring.clone())));
+            n.send(hp_net::node::NetCmd::FetchRecovery(hp_net::tagdir::Tags(live.recovery_tags(now))));
+            live.ask_pieces(n, now);
+            // M5a §6.3 step 1, as a mailbox: the backup pieces held here
+            if let Some(c) = live.kept_pieces(now) {
+                n.send(c);
+            }
             // M4 §6.6: this week's backup, again when the week or its contents change (not while
             // a restored account is still looking for the previous one)
             let week = hp_identity::backup::week_of(now);
-            if live.restoring.is_empty()
+            if live.search.is_none()
                 && (week != live.backup_week || live.backup_dirty)
                 && let Some(keys) = live.recovery.as_ref()
                 && let Ok(b) = hp_identity::backup::contents(&live.store, &live.account)
@@ -2374,7 +2487,10 @@ impl Engine {
             live.bind_mailbox_links(now, &mut *self.plat.rng);
             // what waits of a backup whose last frames have left
             live.pump_backups(now, &mut *self.plat.rng);
-            if live.repair_step(now, &mut *self.plat.rng, &self.ev) || live.take_back_due(now) {
+            let refresh = live.repair_step(now, &mut *self.plat.rng, &self.ev) || live.take_back_due(now);
+            // M5a §6.1: the backup's posting to the mailboxes
+            live.backup_step(now, &mut *self.plat.rng);
+            if refresh {
                 self.refresh_contacts();
                 self.refresh_extra_tags();
             }
@@ -2460,12 +2576,6 @@ impl Engine {
                             live.dirty = true;
                         }
                         self.after_account();
-                        if let Some(live) = self.live.as_mut()
-                            && let Some(k) = live.recovery.as_ref()
-                        {
-                            live.restoring = k.lookback_tags(now);
-                            live.restore_until_ms = now + RESTORE_SEARCH_MS;
-                        }
                         // M5a §4.4: a restore sends a digest to every own device
                         if let Some(live) = self.live.as_mut() {
                             live.repair.restored();
@@ -2514,6 +2624,10 @@ impl Engine {
                         }
                         let text = link.to_link().unwrap_or_default();
                         let _ = self.ev.send(Event::InviteCreated { id: iid, link: text });
+                        // M5a §6.1: a reusable invite is in the backup, a single-use one never
+                        if reusable {
+                            live.poster.look();
+                        }
                         self.refresh_extra_tags();
                     }
                     Err(e) => err(&self.ev, Some(id), ErrorKind::Storage, &format!("{e:?}")),
@@ -2523,6 +2637,7 @@ impl Engine {
                 if let Err(e) = account::revoke_invite(&mut live.store, iid, now) {
                     err(&self.ev, Some(id), ErrorKind::NotFound, &format!("{e:?}"));
                 }
+                live.poster.look();
                 self.refresh_extra_tags();
             }
             Command::OpenInvite { link } => {
@@ -2590,7 +2705,7 @@ impl Engine {
                 live.dev.block(peer);
                 live.end_join(&peer, &join, now, rng);
                 live.dev.link_devices.retain(|(a, _)| *a != peer);
-                live.backup_dirty = true;
+                live.backup_changed();
                 live.contacts.remove(&peer);
                 // M5a §5.6 (test M5): a blocked owner's duty and bucket go from the router too
                 let outs = live.router.step(RIn::DropDuty(peer), now, rng);
@@ -2621,6 +2736,10 @@ impl Engine {
                     Ok(k) => k,
                     Err(_) => return err(&self.ev, Some(id), ErrorKind::NotAllowed, "user authentication failed"),
                 };
+                // M5a §6.3 step 1: this unlock also serves a restored blob that waits for one
+                self.unlocked(&root, now);
+                let Some(live) = self.live.as_mut() else { return };
+                let rng = &mut *self.plat.rng;
                 let (cur, base) = match account::revocation_base(&live.store, &live.account, &device.0) {
                     Ok(b) => b,
                     Err(e) => return revoke_error(&self.ev, id, e),
@@ -2630,9 +2749,12 @@ impl Engine {
                 sign_revocation(&self.rt, self.me.clone(), self.cfg.sim_cpu, root, job);
                 return;
             }
-            Command::ShowPhrase => match live.account.phrase(&live.store, &mut *self.plat.vault, &mut *self.plat.auth) {
-                Ok(m) => {
+            Command::ShowPhrase => match live.account.root_seed(&live.store, &mut *self.plat.vault, &mut *self.plat.auth) {
+                Ok(seed) => {
+                    let m = hp_crypto::mnemonic_from_seed(&seed);
                     let _ = self.ev.send(Event::Phrase(crate::api::Phrase::new(m.expose_secret().to_string())));
+                    // M5a §6.3 step 1: this unlock also serves a restored blob that waits for one
+                    self.unlocked(&seed, now);
                 }
                 Err(e) => err(&self.ev, Some(id), ErrorKind::NotAllowed, &format!("{e:?}")),
             },
@@ -2648,7 +2770,7 @@ impl Engine {
                 }
                 // the keys were rotated: talking again needs a new invite (HLD §5.6)
                 live.dev.blocked.remove(&peer);
-                live.backup_dirty = true;
+                live.backup_changed();
                 let _ = self.ev.send(Event::Blocked { conv, blocked: false });
             }
             Command::SendText { conv, text, reply_to, preview } => {
@@ -2815,7 +2937,11 @@ impl Engine {
                     }
                 };
                 match hp_identity::syncstore::set_setting_with_op(&mut live.store, w, now) {
-                    Ok(()) => live.reload_settings(),
+                    Ok(()) => {
+                        live.reload_settings();
+                        // M5a §6.1: the settings and the name are in the backup
+                        live.poster.look();
+                    }
                     Err(e) => err(&self.ev, Some(id), ErrorKind::Invalid, &format!("{e:?}")),
                 }
             }
@@ -5913,6 +6039,9 @@ impl Live {
             refresh = true;
         }
         self.rebuild_own(now, rng);
+        if step.backup {
+            self.poster.look();
+        }
         refresh
     }
 
@@ -6262,13 +6391,13 @@ impl Live {
                 // M5a §4.5 (B9): its rows went with the op; the devices a forward may name too
                 self.dev.link_devices.retain(|(a, _)| *a != acc);
                 self.contacts.remove(&acc);
-                self.backup_dirty = true;
+                self.backup_changed();
                 let _ = ev.send(Event::Blocked { conv: ConvId(conv_of(&acc)), blocked: true });
                 true
             }
             S::Unblocked(acc) => {
                 self.dev.blocked.remove(&acc);
-                self.backup_dirty = true;
+                self.backup_changed();
                 let _ = ev.send(Event::Blocked { conv: ConvId(conv_of(&acc)), blocked: false });
                 false
             }
@@ -6277,16 +6406,16 @@ impl Live {
                 // the held setups' rows go with the next commit
                 self.dirty = true;
                 self.contacts.remove(&acc);
-                self.backup_dirty = true;
+                self.backup_changed();
                 true
             }
             S::ContactChanged(_) => {
-                self.backup_dirty = true;
+                self.backup_changed();
                 true
             }
             // a contact added on another own device (opkinds): the contact list is read again
             S::ContactAdded(_) => {
-                self.backup_dirty = true;
+                self.backup_changed();
                 true
             }
             // a contact's prekey record from another own device (opkinds): the devices known for
@@ -6301,19 +6430,19 @@ impl Live {
                 if let Err(e) = account::reseal_invite(&mut self.store, &self.account, &tag, rng) {
                     trace(format_args!("sync: invite bundle: {e:?}"));
                 }
-                self.backup_dirty = true;
+                self.backup_changed();
                 true
             }
             S::InviteRevoked(_) => {
                 self.store.note_key_deletion();
-                self.backup_dirty = true;
+                self.backup_changed();
                 true
             }
             // a request answered on another own device left the lanes here
             S::RequestDone(_) => false,
             S::SettingChanged => {
                 self.reload_settings();
-                self.backup_dirty = true;
+                self.backup_changed();
                 false
             }
             S::ConversationChanged(_) => {
@@ -6322,7 +6451,7 @@ impl Live {
             }
             // the router's sources follow in `repair_step`
             S::AksChanged => {
-                self.backup_dirty = true;
+                self.backup_changed();
                 false
             }
             S::MailboxesChanged => {
@@ -6551,7 +6680,7 @@ impl Live {
         // the router listens on the new set at once; the old one's tags stay for `AKS_OLD_LISTEN`
         self.own_source(&r.aks.tag_key, now, rng);
         // §3.2: the backup is posted again
-        self.backup_dirty = true;
+        self.backup_changed();
         // held first: the manifest's rows wait apart until a commit has written them
         self.aks_held = true;
         // on a full disk at the first tick with space: it goes to every contact
@@ -6570,15 +6699,44 @@ impl Live {
     /// (one accepted, released or replaced, or a new key after a rotation): the backup is posted
     /// again, as for any other change of its contents.
     fn on_mailboxes_changed(&mut self) {
-        self.backup_dirty = true;
+        self.backup_changed();
     }
 
-    /// M5a §6.1 (the 6d/6e seam, issue #1, 7945099729): the live bound link a backup post for
-    /// `mbox` goes on now: the newest to any of its devices. Another number than before: what was
-    /// handed over may be lost with its link.
-    #[cfg_attr(not(test), allow(dead_code, reason = "called by 6e's backup posting"))]
-    fn backup_route(&self, mbox: &account::OwnMailbox) -> Option<u64> {
-        self.bound.iter().rev().find(|(_, k)| k.0 == mbox.account_id).map(|(l, _)| *l)
+    /// The backup's contents changed, or may have: the version 1 copy is parked again, and the
+    /// posting to the mailboxes looks at them.
+    fn backup_changed(&mut self) {
+        self.backup_dirty = true;
+        self.poster.look();
+    }
+
+    /// M5a §6.1, once a second: the backup's posting. What it hands over goes on the mailboxes'
+    /// live bound links ([`Self::send_to_mailbox`]).
+    fn backup_step(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        for (from, (week, post_ms, count)) in std::mem::take(&mut self.held_later) {
+            self.on_backup_confirmed(&from, week, post_ms, count, now);
+        }
+        let mut way = MailboxWay { bound: &self.bound, out: Vec::new() };
+        if let Err(e) = self.poster.step(&mut self.store, &self.account, self.recovery.as_ref(), now, rng, &mut way) {
+            trace(format_args!("backup post: {e:?}"));
+        }
+        for (mbox, h) in way.out {
+            if let Err(e) = self.send_to_mailbox(&mbox, h.sent_ms(), &crate::backup_post::payloads(&h), now, rng) {
+                trace(format_args!("backup post: {e:?}"));
+                self.poster.not_sent(&mbox.account_id);
+            }
+        }
+    }
+
+    /// M5a §6.1: own device `maker` sent a newer own manifest, which is stored now. The change is
+    /// explained by it and waits for a post, as an op's does.
+    fn own_manifest_heard(&mut self, maker: &[u8; 16], before: &posting::Digests, now: u64) {
+        let heard = self.store.transaction_with(|tx, _| posting::heard(tx, maker, None, now));
+        if heard.is_ok()
+            && let Ok(after) = posting::digests(&self.store, &self.account)
+        {
+            let _ = posting::explained(&mut self.store, before, &after);
+        }
+        self.poster.look();
     }
 
     /// M5a §6.1 (the 6d/6e seam): sends the mailbox `mbox` a whole post made at `sent_ms` (a
@@ -6586,9 +6744,8 @@ impl Live {
     /// has not been sent yet of an earlier one. All of it goes as `Flow` frames on the live bound
     /// link of each of its devices that has one, below every message, and nowhere else: never an
     /// outbox row, so never a stamp nor a carrier. A link that goes down takes the rest with it:
-    /// [`Self::backup_route`] then changes, and the post is handed over again. The mailbox holds
+    /// [`backup_route`] then changes, and the post is handed over again. The mailbox holds
     /// it once it says so ([`Self::on_backup_confirmed`]).
-    #[cfg_attr(not(test), allow(dead_code, reason = "called by 6e's backup posting"))]
     fn send_to_mailbox(&mut self, mbox: &account::OwnMailbox, sent_ms: u64, objects: &[crate::backup_send::Object], now: u64, rng: &mut dyn CryptoRng) -> Result<(), MailboxSendError> {
         use hp_wire::sync::{MailboxBackup, MailboxBackupRetag};
         let valid = |(ct, p): &crate::backup_send::Object| match *ct {
@@ -6627,8 +6784,11 @@ impl Live {
                     Err(_) => Vec::new(),
                 };
                 if frames.is_empty() {
-                    // no session with that device: the post cannot be whole there
-                    self.backups.give_up(&to);
+                    // no session with that device: the post cannot be whole there. The same link
+                    // can be bound to it again, so the posting must not take it for handed over
+                    if self.backups.give_up(&to) {
+                        self.poster.not_sent(&to.0);
+                    }
                     break;
                 }
                 self.backups.frames.extend(frames.into_iter().map(|pt| (link, pt)));
@@ -6640,22 +6800,27 @@ impl Live {
     /// the answer once a post is whole. As an owner: a mailbox's answer.
     fn backup_in(&mut self, b: BackupIn, now: u64, rng: &mut dyn CryptoRng) {
         use hp_wire::sync::{MailboxBackup, MailboxBackupHeld, MailboxBackupRetag};
+        // the room left on a full disk isn't for what others keep here (M3 §5.2): nothing is stored
+        // or answered, and the post comes again on the next link
+        if b.ctype != ctype::MAILBOX_BACKUP_HELD && self.disk_full() {
+            return self.keeper.link_down(b.link);
+        }
         let owner = b.from.0;
-        let mut sets = crate::backup_keep::PieceSets(&mut self.store);
-        let quota = hp_identity::mailbox_store::serving_quota(sets.0.conn(), &owner).unwrap_or(None);
+        let quota = hp_identity::mailbox_store::serving_quota(self.store.conn(), &owner).unwrap_or(None);
         let answer = match b.ctype {
             ctype::MAILBOX_BACKUP => {
                 let Ok(p) = MailboxBackup::decode(&b.payload) else { return };
-                self.keeper.piece(&mut sets, b.link, (&owner, &b.from.1), b.sent_ms, p, quota, now)
+                self.keeper.piece(self.store.relay(), b.link, (&owner, &b.from.1), b.sent_ms, p, quota, now)
             }
             ctype::MAILBOX_BACKUP_RETAG => {
                 let Ok(r) = MailboxBackupRetag::decode(&b.payload) else { return };
-                self.keeper.retag(&mut sets, &owner, b.sent_ms, &r, quota.is_some(), now).map(Some)
+                self.keeper.retag(self.store.relay(), &owner, b.sent_ms, &r, quota.is_some(), now).map(Some)
             }
             _ => {
                 if let Ok(h) = MailboxBackupHeld::decode(&b.payload)
                     && self.is_active_mailbox(&owner)
                 {
+                    self.backups.answered(&b.from, h.week, h.post_ms);
                     self.on_backup_confirmed(&owner, h.week, h.post_ms, h.count, now);
                 }
                 return;
@@ -6667,6 +6832,7 @@ impl Live {
             // not known what is held now: no answer, and the post comes again on the next link
             Err(e) => return trace(format_args!("backup of an owner: {e:?}")),
         };
+        self.pieces.changed();
         let Ok(payload) = h.encode() else { return };
         let c = ContentObject { ctype: ctype::MAILBOX_BACKUP_HELD, sent_ms: now, parents: Vec::new(), payload };
         let Ok(evs) = self.dev.send_mailbox_to(&owner, &b.from.1, &c, now, rng) else { return };
@@ -6681,9 +6847,24 @@ impl Live {
 
     /// M5a §6.1 (the 6d/6e seam): mailbox `from` says what it holds now: `count` pieces of the post
     /// made at `post_ms`, under `week`; all zero when it holds none. The answer to a whole post or
-    /// a retag, a refused one too. (6e's posting takes it from here.)
-    fn on_backup_confirmed(&mut self, from: &[u8; 32], week: u32, post_ms: u64, count: u8, _now: u64) {
+    /// a retag, a refused one too. The posting takes it from here.
+    fn on_backup_confirmed(&mut self, from: &[u8; 32], week: u32, post_ms: u64, count: u8, now: u64) {
+        #[cfg(test)]
         self.backup_held.insert(*from, hp_wire::sync::MailboxBackupHeld { week, post_ms, count });
+        // its last word counts
+        self.held_later.remove(from);
+        if self.disk_full() {
+            self.held_later.insert(*from, (week, post_ms, count));
+            return;
+        }
+        let r = self.poster.answered(&mut self.store, &self.account, from, (week, post_ms, count), now);
+        if crate::duty::refused(&r) {
+            self.held_later.insert(*from, (week, post_ms, count));
+        }
+        match r {
+            Ok(holds) => trace(format_args!("backup post: a mailbox holds it: {holds}")),
+            Err(e) => trace(format_args!("backup post, an answer: {e:?}")),
+        }
     }
 
     /// M5a §6.1: a backup goes on a bound link only, and an existing contact's link is bound only
@@ -6913,7 +7094,7 @@ impl Live {
             }
             self.dev.known = known_devices(&self.store, &self.account.account_id, &self.dev);
             self.claims_proven = true;
-            self.backup_dirty = true;
+            self.backup_changed();
             self.dirty = true;
             self.owner_changed(&p.to, now, rng);
         }
@@ -7038,6 +7219,14 @@ impl Live {
     /// other devices (step 6a). Returns whether invites
     /// changed (their tags and cached bundles are refreshed) and whether contacts were dropped.
     fn upkeep(&mut self, now: u64, rng: &mut dyn CryptoRng) -> (bool, bool) {
+        // M5a §5.6: a backup still kept for an account that is blocked, or neither a contact nor
+        // served any more, once a day; one that fails, with the next upkeep
+        if self.blocked_backups_ms == 0 || hp_identity::due::due(self.blocked_backups_ms, 86_400_000, now) {
+            match hp_identity::mailbox_store::drop_ownerless_backups(&mut self.store) {
+                Ok(_) => self.blocked_backups_ms = now,
+                Err(e) => trace(format_args!("upkeep: the backups without an owner: {e:?}")),
+            }
+        }
         let u = run_upkeep(&mut self.store, &self.account, &mut self.dev, now, rng);
         if let (Some((rec, to)), Some(id)) = (&u.prekey, u.prekey_id)
             && self.queued_spk != Some(id)
@@ -7092,38 +7281,14 @@ impl Live {
         }
         if let Some(aks) = &k.rotated {
             self.own_source(&aks.tag_key, now, rng);
+            // M5a §6.1: the new set is in the backup
+            self.poster.look();
             self.dirty = true;
         }
         // M5a §4.3, §5.2: the new set's sync op, and the mailboxes asked again with their new keys
         // (also those of a set made before a stop)
         self.after_own_set(now, rng);
         k.rotated.is_some()
-    }
-
-    /// M4 §6.6: `sealed` opened as this account's backup on one of the tags being looked up:
-    /// its blocklist is restored (and the sessions' blocklist follows). The number of blocked
-    /// accounts in it, or `None` if it is not the backup.
-    fn try_restore(&mut self, sealed: &[u8], now: u64, rng: &mut dyn CryptoRng) -> Option<usize> {
-        if self.restoring.is_empty() {
-            return None;
-        }
-        let keys = self.recovery.as_ref()?;
-        let mut plain = self.restoring.iter().find_map(|t| keys.open(t, sealed))?;
-        let b = hp_identity::backup::Backup::decode(&plain);
-        zeroize::Zeroize::zeroize(&mut plain);
-        let b = b.ok()?;
-        let added = hp_identity::backup::restore_blocklist(&mut self.store, &b, now).ok()?;
-        for a in &b.blocked {
-            self.dev.block(*a);
-            // M5a §5.6: a blocked owner's duty and bucket go from the router too
-            let outs = self.router.step(RIn::DropDuty(*a), now, rng);
-            self.handle_router(outs, now, rng);
-        }
-        trace(format_args!("backup restored: {} blocked ({added} new)", b.blocked.len()));
-        self.restoring.clear();
-        self.backup_dirty = true;
-        self.dirty = true;
-        Some(b.blocked.len())
     }
 
     /// What the router hands over of a bundle that brings `env` to this device, on `now`'s day: under
@@ -7647,16 +7812,22 @@ impl Live {
                     let queued = queued_bundles(&self.store, &peer);
                     let own_set = |live: &Live| (peer == live.account.account_id).then(|| account::own_aks(&live.store, &live.account).ok()).flatten();
                     let stood = own_set(self);
+                    // M5a §6.1: an own manifest is another own device's change of the
+                    // backup, which that device posts
+                    let before = from.filter(|_| peer == self.account.account_id).and_then(|d| Some((d, posting::digests(&self.store, &self.account).ok()?)));
                     let r = account::accept_manifest_in(&mut self.store, bytes, Some(&peer), now, done);
                     refused(crate::duty::refused(&r));
                     if let Ok((decision, ev)) = r {
+                        if let (Some((maker, before)), ManifestDecision::Store { .. }) = (before, &decision) {
+                            self.own_manifest_heard(&maker, &before, now);
+                        }
                         // M5a §3.2 step 4: an own manifest that removes a device closed the
                         // links it made and this device's own (each with its sync op);
                         // the invite tags are refreshed after this op, the backup goes
                         // again. No app event yet (step 7), as for the revoker's links.
                         if let Some(account::IdentityEvent::LinksClosed { revoked_invites, replaced_links, late_prekeys }) = &ev {
                             trace(format_args!("own manifest: {} single-use and {} reusable links closed, {} prekey records accepted late", revoked_invites.len(), replaced_links.len(), late_prekeys.len()));
-                            self.backup_dirty = true;
+                            self.backup_changed();
                         }
                         if let ManifestDecision::Store { removed } = &decision {
                             let ids: Vec<[u8; 16]> = queued.iter().filter(|(d, _)| removed.contains(d)).map(|(_, b)| *b).collect();
@@ -9626,7 +9797,7 @@ mod aks_sender_tests {
 /// Two own devices of one account, linked (M5a §2.5): E with a session to N and to contact B's
 /// device, both stores holding the manifest that lists E and N and each other's prekey record.
 #[cfg(test)]
-mod own_fixture {
+pub(crate) mod own_fixture {
     use super::{known_devices, set_held_prekeys};
     use hp_crypto::test_rng::TestRng;
     use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
@@ -9640,11 +9811,11 @@ mod own_fixture {
     use hp_store::sql::params;
     use hp_store::Store;
 
-    pub(super) const T0: u64 = 1_800_000_000_000;
-    pub(super) const B: [u8; 32] = [0xB; 32];
-    pub(super) const BD: [u8; 16] = [3; 16];
+    pub(crate) const T0: u64 = 1_800_000_000_000;
+    pub(crate) const B: [u8; 32] = [0xB; 32];
+    pub(crate) const BD: [u8; 16] = [3; 16];
 
-    pub(super) struct Own {
+    pub(crate) struct Own {
         pub dirs: [std::path::PathBuf; 2],
         pub vault_e: InMemoryVault,
         pub vault_n: InMemoryVault,
@@ -9667,13 +9838,13 @@ mod own_fixture {
     }
 
     /// Contact B's one device, as E knows it.
-    pub(super) fn b_known() -> Known {
+    pub(crate) fn b_known() -> Known {
         let b = Device::new(B, BD, XWingSecretKey::from_seed(SecretBytes::from_array([4; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([5; 32])));
         let (spk_id, spk_pub) = b.spk_public();
         Known { account: B, device_id: BD, dik_pub: b.dik_public(), spk_id, spk_pub }
     }
 
-    pub(super) fn linked(name: &str, seed: u64) -> Own {
+    pub(crate) fn linked(name: &str, seed: u64) -> Own {
         let dirs = ["e", "n"].map(|x| {
             let d = std::env::temp_dir().join(format!("hp-node-{name}-{x}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&d);
@@ -9756,7 +9927,7 @@ mod own_fixture {
     }
 
     /// The (account, device) of each envelope of `evs` sent to one device.
-    pub(super) fn targets(evs: &[SEv]) -> Vec<([u8; 32], [u8; 16])> {
+    pub(crate) fn targets(evs: &[SEv]) -> Vec<([u8; 32], [u8; 16])> {
         evs.iter().filter_map(|e| if let SEv::Emit { to: Some(t), .. } = e { Some((t.account, t.device)) } else { None }).collect()
     }
 }
@@ -10178,6 +10349,38 @@ mod repair_tests {
         assert!(!account::blocked(&o.store_e, &X).unwrap());
         assert_eq!(syncstore::clock(o.store_e.conn()).unwrap(), clock);
         assert!(lww(&o.store_e, sync_kind::BLOCK, &X).is_none());
+        o.cleanup();
+    }
+
+    /// M5a §6.1 (orch): a repair can bring thousands of ops at once; the backup's contents are read
+    /// once before and once after the batch, not around every op, and not at all for a batch that
+    /// changes nothing of them.
+    #[test]
+    fn a_batch_of_a_thousand_ops_reads_the_backups_contents_once() {
+        use hp_identity::posting;
+        use hp_wire::sync::{OpId, SyncBody, SyncOp};
+        let mut o = linked("bp-batch", 940);
+        let e_id = o.e.device.device_id;
+        let mut r = Repair::new(&o.store_n, T0);
+        let op = |i: u64, body: SyncBody| SyncOp { id: OpId { counter: i, device_id: e_id }, body }.encode().unwrap().to_vec();
+        for i in 0..1_000u64 {
+            let mut a = [7; 32];
+            a[..8].copy_from_slice(&i.to_be_bytes());
+            r.heard(e_id, op(i + 1, SyncBody::Block { account_id: a, blocked_ms: T0, source: 1 }));
+        }
+        let step = |r: &mut Repair, o: &mut Own| r.step(&mut o.store_n, &o.n, &mut o.dev_n, false, T0 + 1, &mut o.rng);
+        let out = step(&mut r, &mut o);
+        assert_eq!((out.effects.len(), out.backup, r.digest_pairs), (1_000, true, 1));
+        let now = posting::digests(&o.store_n, &o.n).unwrap();
+        assert!(!posting::own_change(posting::state(o.store_n.conn()).unwrap().as_ref(), &now), "all of it is E's to post");
+        assert_eq!(posting::waiting(o.store_n.conn()).unwrap().iter().map(|w| (w.maker, w.counter)).collect::<Vec<_>>(), vec![(e_id, None)]);
+        // a label is not in the backup; a post is looked at, but changes nothing in it
+        r.heard(e_id, op(1_001, SyncBody::DeviceLabel { device_id: e_id, label: UserText(b"desk".to_vec()) }));
+        let out = step(&mut r, &mut o);
+        assert_eq!((out.backup, r.digest_pairs), (false, 1));
+        r.heard(e_id, op(1_002, SyncBody::BackupPosted { week: hp_identity::backup::week_of(T0), posted_ms: T0 }));
+        let out = step(&mut r, &mut o);
+        assert_eq!((out.backup, r.digest_pairs), (true, 1));
         o.cleanup();
     }
 }
@@ -13590,8 +13793,9 @@ mod mailbox_seam_tests {
         let (mut eng, rt, dir) = engine("mbox-seam");
         let live = eng.live.as_mut().unwrap();
         live.backup_dirty = false;
+        *live.poster.looks() = false;
         live.on_mailboxes_changed();
-        assert!(live.backup_dirty, "the backup is posted again");
+        assert!(live.backup_dirty && *live.poster.looks(), "the backup is posted again");
         let mbox = account::OwnMailbox { slot: 0, account_id: [0xB; 32], active: true, since_ms: T0 };
         let out = live.out.len();
         // not one of this account's mailboxes
@@ -13603,6 +13807,158 @@ mod mailbox_seam_tests {
         assert_eq!(got, Err(MailboxSendError::NotAllowed));
         let live = eng.live.as_ref().unwrap();
         assert_eq!(live.out.len(), out, "nothing queued");
+        drop(eng);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stop between a block's commit and the deletion of the backup kept for that account (two
+    /// databases): the first upkeep after the start deletes it, and from then on one a day. If the
+    /// deletion fails, the next upkeep tries again.
+    #[test]
+    fn a_blocked_owners_backup_goes_with_the_upkeep() {
+        let (mut eng, rt, dir) = engine("mbox-owed");
+        let _g = rt.enter();
+        let day = 86_400_000;
+        let live = eng.live.as_mut().unwrap();
+        let block = |live: &mut super::Live, n: u8, t: u64| {
+            let week = hp_identity::backup::week_of(t);
+            assert!(live.store.relay().store_set(&[n; 32], 1 << 20, week, t, &[1; 16], &[([n; 8], vec![n; 50])], t, t + 90 * day).unwrap().0);
+            // the block's commit, and then the app is gone
+            live.store.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 1, 1)", [&[n; 32][..]]).unwrap();
+        };
+        let kept = |live: &mut super::Live, n: u8, t: u64| live.store.relay().held_set(&[n; 32], t).unwrap().is_some();
+        let mut rng = TestRng::seeded(95);
+        block(live, 0x51, T0);
+        live.store.relay().fail_drops_for_test(true).unwrap();
+        live.upkeep(T0, &mut rng);
+        assert!(kept(live, 0x51, T0), "control: it failed");
+        live.store.relay().fail_drops_for_test(false).unwrap();
+        live.upkeep(T0 + 60_000, &mut rng);
+        assert!(!kept(live, 0x51, T0 + 60_000), "tried again a minute later");
+        block(live, 0x52, T0 + 120_000);
+        live.upkeep(T0 + day, &mut rng);
+        assert!(kept(live, 0x52, T0 + day), "once a day");
+        live.upkeep(T0 + day + 60_000, &mut rng);
+        assert!(!kept(live, 0x52, T0 + day + 60_000));
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A mailbox with no live bound link gets nothing, and no own device is told of a post. An
+    /// answer about no post is not taken.
+    #[test]
+    fn without_a_link_no_post_is_made_nor_announced() {
+        let (mut eng, rt, dir) = engine("mbox-no-link");
+        let live = eng.live.as_mut().unwrap();
+        let seed = live.account.root_seed(&live.store, &mut *eng.plat.vault, &mut NoAuth).unwrap();
+        live.recovery = Some(hp_identity::backup::RecoveryKeys::derive(&seed));
+        let mut rng = TestRng::seeded(93);
+        account::apply_mailbox_plan(&mut live.store, &hp_identity::mailbox::plan(&[], &[[0xB; 32]]), T0, &mut rng).unwrap();
+        live.store.conn().execute("UPDATE mailbox_own SET state = 2", []).unwrap();
+        live.on_mailboxes_changed();
+        for h in 0..4 {
+            live.backup_step(T0 + h * 3_600_000, &mut rng);
+        }
+        live.on_backup_confirmed(&[0xB; 32], 1, T0, 7, T0);
+        for t in ["backup_out", "backup_post", "backup_state", "backup_mailbox", "outbox"] {
+            let n: i64 = live.store.conn().query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "{t}");
+        }
+        assert!(live.out.is_empty());
+        drop(eng);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M5a §6.1 (orch): what the user does to the backup's contents is looked at at once, not at
+    /// the next hourly check, since the app may be closed soon after.
+    #[test]
+    fn every_place_that_changes_the_backup_reports_it() {
+        let (mut eng, rt, dir) = engine("mbox-report");
+        let _g = rt.enter();
+        let mut rng = TestRng::seeded(97);
+        let looked = |eng: &mut Engine| std::mem::take(eng.live.as_mut().unwrap().poster.looks());
+        looked(&mut eng);
+        eng.refresh_contacts();
+        looked(&mut eng);
+        eng.refresh_contacts();
+        assert!(!looked(&mut eng), "nothing changed");
+        eng.command(1, Command::CreateInvite { reusable: false });
+        assert!(!looked(&mut eng), "a single-use invite is never in it");
+        eng.command(2, Command::CreateInvite { reusable: true });
+        assert!(looked(&mut eng), "a reusable invite");
+        let iid: i64 = eng.live.as_ref().unwrap().store.conn().query_row("SELECT invite_id FROM invite WHERE kind = 2", [], |r| r.get(0)).unwrap();
+        eng.command(3, Command::RevokeInvite { id: iid });
+        assert!(looked(&mut eng), "its revocation");
+        for s in [api::Setting::ReadReceipts(false), api::Setting::LinkPreviews(true), api::Setting::DisappearDefault(3_600), api::Setting::DisplayName("Eve".into())] {
+            eng.command(4, Command::SetSetting(s));
+            assert!(looked(&mut eng), "a setting");
+        }
+        // a contact: its key set first, then its manifest, which makes it one to back up
+        let cdir = dir.with_extension("c");
+        let _ = std::fs::remove_dir_all(&cdir);
+        let (cs, c) = Account::create(&cdir, &mut InMemoryVault::new(&mut rng), &mut NoAuth, &mut rng, T0, "C").unwrap();
+        let set = account::own_aks(&cs, &c).unwrap();
+        account::add_contact(&mut eng.live.as_mut().unwrap().store, &c.account_id, "C", &set, T0, &mut rng).unwrap();
+        eng.refresh_contacts();
+        assert!(!looked(&mut eng), "it cannot be backed up yet");
+        let (_, m) = account::load_manifest(&cs, &c.account_id).unwrap().unwrap();
+        account::accept_manifest(&mut eng.live.as_mut().unwrap().store, &m, Some(&c.account_id), T0).unwrap();
+        eng.refresh_contacts();
+        assert!(looked(&mut eng), "a contact");
+        // the rotation that follows a block, when it was batched
+        let live = eng.live.as_mut().unwrap();
+        live.store.conn().execute("UPDATE rotation_state SET pending_since_ms = 1", []).unwrap();
+        assert!(live.rotate_keys(T0 + 5, &mut rng));
+        assert!(looked(&mut eng), "a rotation");
+        drop(cs);
+        drop(eng);
+        drop(_g);
+        drop(rt);
+        for d in [dir, cdir] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// An own manifest from another own device is that device's change: this one waits for its
+    /// post instead of making one of its own.
+    #[test]
+    fn an_own_manifest_from_another_own_device_is_its_change_to_post() {
+        let (mut eng, rt, dir) = engine("mbox-manifest");
+        let live = eng.live.as_mut().unwrap();
+        let own = live.account.account_id;
+        // another own device, listed; the contents as they are now are posted
+        let keys = live.account.aik(&live.store, &mut *eng.plat.vault, &mut NoAuth).unwrap();
+        let mut rng = TestRng::seeded(94);
+        let entry = |seed: u64, at: u64| {
+            let k = hp_identity::keys::DeviceKeys::generate(&mut TestRng::seeded(seed), &[]);
+            let id = k.device_id;
+            (Account { account_id: own, aik_pub: keys.aik_pub.clone(), device: k, display_name: String::new() }.device_entry(at), id)
+        };
+        let (other, other_id) = entry(95, 2);
+        let me = live.account.device_entry(1);
+        let manifest = |devs: Vec<hp_wire::DeviceEntry>, live: &Live, rng: &mut TestRng| {
+            let (cur, _) = account::load_manifest(&live.store, &own).unwrap().unwrap();
+            hp_identity::manifest::build_manifest(&keys.aik, devs, vec![], cur.version, 1, rng).unwrap()
+        };
+        let m = manifest(vec![me.clone(), other.clone()], live, &mut rng);
+        account::accept_manifest(&mut live.store, &m, Some(&own), T0).unwrap();
+        let d = posting::digests(&live.store, &live.account).unwrap();
+        live.store
+            .conn()
+            .execute("INSERT INTO backup_state (id, user_digest, drift_digest, pieces, seen_user) VALUES (1, ?1, ?2, ?3, ?1)", params![&d.user[..], &d.drift[..], d.pieces])
+            .unwrap();
+        // it links a third one and sends the manifest
+        let m = manifest(vec![me, other, entry(96, 3).0], live, &mut rng);
+        let (ev, _rx) = mpsc::unbounded_channel();
+        live.identity_op(IdOp::Control(own, ctype::MANIFEST, m.clone().into(), Some(other_id)), None, T0 + 5, &mut rng, &ev);
+        assert_eq!(account::load_manifest(&live.store, &own).unwrap().unwrap().1, m);
+        let now = posting::digests(&live.store, &live.account).unwrap();
+        assert_ne!(now.user, d.user);
+        assert!(!posting::own_change(posting::state(live.store.conn()).unwrap().as_ref(), &now));
+        let waits = posting::waiting(live.store.conn()).unwrap();
+        assert_eq!(waits.iter().map(|w| (w.maker, w.counter)).collect::<Vec<_>>(), vec![(other_id, None)]);
         drop(eng);
         drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
@@ -13817,11 +14173,15 @@ mod duty_tests {
         let live = m.e.live.as_mut().unwrap();
         let keys = hp_identity::backup::RecoveryKeys::derive(&SecretBytes::from_array([7; 32]));
         let list = hp_identity::backup::Backup { blocked: vec![b], own_aks: vec![], contacts: vec![] }.encode().0;
-        let tag = [3; 8];
+        let tag = keys.tag(hp_identity::backup::week_of(T0));
         let sealed = keys.seal(&tag, &list, &mut TestRng::seeded(2));
         live.recovery = Some(keys);
-        live.restoring = vec![tag];
-        assert_eq!(live.try_restore(&sealed, T0 + 1, &mut TestRng::seeded(3)), Some(1));
+        live.store.conn().execute("INSERT INTO restore_state (id, deadline_ms) VALUES (1, ?1)", [T0 as i64 + 60_000]).unwrap();
+        m.e.resume_search(None, T0);
+        let live = m.e.live.as_mut().unwrap();
+        assert!(live.recovery_tags(T0).contains(&tag));
+        live.recovery_answer(1, &tag, Some(&sealed), T0);
+        m.e.search_step(T0 + 1);
         assert_eq!(m.duty_tags(), 0, "the blocked account's");
     }
 

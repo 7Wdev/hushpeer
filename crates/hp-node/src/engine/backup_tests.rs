@@ -5,11 +5,12 @@ use super::*;
 use crate::backup_send::{Object, WINDOW};
 use crate::power::SimulatedPower;
 use hp_crypto::test_rng::TestRng;
-use hp_identity::backup::week_of;
+use hp_identity::backup::{week_of, RecoveryKeys};
 use hp_link::LinkKind;
 use hp_platform::{InMemoryVault, NoAuth};
-use hp_wire::backup::BackupPiece;
+use hp_wire::backup::{AccountBackupV2, BackupPiece};
 use hp_wire::consts::{BACKUP_PIECES_MAX, BACKUP_PIECE_DATA_MAX};
+use hp_wire::devrecord::Setting;
 use hp_wire::sync::{MailboxAsk, MailboxBackup, MailboxBackupHeld, MailboxBackupRetag};
 use hp_wire::SecretKey32;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,7 +62,7 @@ impl Node {
         let now = self.e.now();
         self.e.link(LinkEvent::Up { id, peer, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind, dialed: self.node < peer }, now);
     }
-    fn down(&mut self, id: u64) {
+    pub(super) fn down(&mut self, id: u64) {
         let now = self.e.now();
         self.e.link(LinkEvent::Down { id, reason: None }, now);
     }
@@ -90,14 +91,14 @@ impl Node {
     }
 }
 
-fn start(name: &str, dir: &std::path::Path, vault: InMemoryVault, clock: &At, seed: u64, node: u8) -> Node {
+pub(super) fn start(name: &str, dir: &std::path::Path, vault: Box<dyn hp_platform::KeyVault + Send>, clock: &At, seed: u64, node: u8) -> Node {
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     let (me, inputs) = mpsc::unbounded_channel();
     let (ev, evr) = mpsc::unbounded_channel();
     let mut cfg = Config::new(dir.to_path_buf());
     cfg.discovery = false;
     let plat = Platform {
-        vault: Box::new(vault),
+        vault,
         auth: Box::new(NoAuth),
         power: Arc::new(SimulatedPower::full()),
         lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
@@ -135,7 +136,7 @@ pub(super) fn pair(name: &str, seed: u64) -> Pair {
     }
     let [(de, ve, se, _), (dm, vm, sm, _)] = made;
     drop((se, sm));
-    let mut p = Pair { e: start("e", &de, ve, &clock, seed + 1, 0xE1), m: start("m", &dm, vm, &clock, seed + 2, 0xA1), clock };
+    let mut p = Pair { e: start("e", &de, Box::new(ve), &clock, seed + 1, 0xE1), m: start("m", &dm, Box::new(vm), &clock, seed + 2, 0xA1), clock };
     let (ek, mk) = (p.e.key(), p.m.key());
     p.e.e.refresh_contacts();
     p.m.e.refresh_contacts();
@@ -178,7 +179,7 @@ impl Pair {
         self.m.down(id);
     }
     /// The bundles of both sides, delivered, until none is left.
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         for _ in 0..20 {
             let (a, b) = (self.e.rows(), self.m.rows());
             self.e.e.commit_and_release();
@@ -233,10 +234,10 @@ impl Pair {
     }
     fn route(&mut self) -> Option<u64> {
         let m = self.mbox();
-        self.e.live().backup_route(&m)
+        backup_route(&self.e.live().bound, &m)
     }
     /// What E last heard that M holds.
-    fn heard(&mut self) -> Option<MailboxBackupHeld> {
+    pub(super) fn heard(&mut self) -> Option<MailboxBackupHeld> {
         let m = self.m.key().0;
         self.e.live().backup_held.get(&m).copied()
     }
@@ -515,4 +516,291 @@ fn a_post_goes_through_the_links_writer() {
     assert!(windows <= 21usize.div_ceil(WINDOW), "one `LowSent` per window: {windows}");
     a.shutdown();
     b.shutdown();
+}
+
+// ------------------------------------------------------------------ the posting over all of it
+
+/// What M holds of E's backup, opened as a restoring device would: by its tags.
+pub(super) fn opened(p: &mut Pair, keys: &RecoveryKeys) -> AccountBackupV2 {
+    let (ek, now) = (p.e.key().0, p.clock.now_ms());
+    let store = &mut p.m.live().store;
+    let h = store.relay().held_set(&ek, now).unwrap().unwrap();
+    let tags = keys.piece_tags(h.week, usize::from(h.count)).unwrap();
+    let pieces: Vec<BackupPiece> = tags.iter().map(|t| BackupPiece::decode(&store.relay().piece_by_tag(t, now).unwrap().unwrap()).unwrap()).collect();
+    AccountBackupV2::decode(&keys.open_v2(&ek, &BackupPiece::join(&pieces).unwrap()).unwrap()).unwrap()
+}
+
+/// The account slot was unlocked in this run, so the posting has its keys; link 7 is up and E past
+/// the start's delay. Its first post is at M.
+pub(super) fn posting(name: &str, seed: u64) -> (Pair, RecoveryKeys, u64) {
+    let mut p = pair(name, seed);
+    let live = p.e.e.live.as_mut().unwrap();
+    let root = live.account.root_seed(&live.store, &mut *p.e.e.plat.vault, &mut NoAuth).unwrap();
+    live.recovery = Some(RecoveryKeys::derive(&root));
+    let keys = RecoveryKeys::derive(&root);
+    p.link(7);
+    p.tick(T0);
+    p.run(7);
+    assert_eq!(p.m.pieces_held(), 0, "not in the first minute");
+    let t = T0 + 61_000;
+    assert!(p.post_at(t) > 0);
+    assert_eq!(p.heard().map(|h| (h.week, h.post_ms)), Some((week_of(t), t)));
+    (p, keys, t)
+}
+
+impl Pair {
+    /// E's driver tick at `now`. M was seen in the hour, so it stays the mailbox.
+    fn tick(&mut self, now: u64) {
+        self.clock.0.store(now, Ordering::Relaxed);
+        let m = self.m.key().0;
+        hp_identity::mailbox_store::record_seen(&mut self.e.live().store, &m, now, true).unwrap();
+        self.e.e.tick(now);
+    }
+    /// A tick at `now`, and all that follows on link 7: how many frames of a backup went.
+    pub(super) fn post_at(&mut self, now: u64) -> usize {
+        self.tick(now);
+        self.run(7)
+    }
+    /// E's `backup_mailbox` row: the post, its name at M, its week.
+    fn confirmed(&mut self) -> Option<(u64, u64, u32)> {
+        let row = self.e.live().store.conn().query_row("SELECT post_ms, sent_ms, week FROM backup_mailbox", [], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get(2)?)));
+        row.optional().unwrap()
+    }
+    /// The post that E's `BackupPosted` op names: its week and time.
+    fn op(&mut self) -> Option<(u32, u64)> {
+        hp_identity::syncstore::backup_posts(self.e.live().store.conn()).unwrap().first().map(|x| (x.week, x.posted_ms))
+    }
+}
+
+/// M5a §6.1, end to end: what the owner changes is in the mailbox's store after the next tick, and
+/// the mailbox's answer makes the op. Then nothing more goes, and nothing of it was a bundle.
+#[test]
+fn an_owners_change_reaches_the_mailboxs_store_and_the_mailbox_answers() {
+    let (mut p, keys, t) = posting("owner", 391);
+    let (wk, m) = (week_of(t), p.m.key().0);
+    let b = opened(&mut p, &keys);
+    assert_eq!((b.mailboxes.len(), b.mailboxes[0].account_id), (1, m));
+    assert!(!b.settings.contains(&Setting::ReadReceipts(false)));
+    assert_eq!((p.confirmed(), p.op()), (Some((t, t, wk)), Some((wk, t))));
+    let (rows, seq) = (p.outbox(), b.seq);
+    p.e.e.command(1, Command::SetSetting(api::Setting::ReadReceipts(false)));
+    assert_eq!(p.post_at(t + HOUR - 1_000), 0, "one post an hour");
+    let t = t + HOUR;
+    assert!(p.post_at(t) > 0);
+    let b = opened(&mut p, &keys);
+    assert!(b.settings.contains(&Setting::ReadReceipts(false)) && b.seq > seq);
+    assert_eq!((p.confirmed(), p.op()), (Some((t, t, wk)), Some((wk, t))));
+    assert_eq!(p.post_at(t + 2 * HOUR), 0);
+    p.unlink(7);
+    p.link(7);
+    assert_eq!(p.post_at(t + 3 * HOUR), 0, "nor on another link");
+    assert_eq!(p.outbox(), rows, "never a bundle");
+}
+
+/// The week turns: the pieces move to its tags. A mailbox that lost them refuses that, and gets
+/// the whole post on the same link; one that refuses the post too gets it again an hour later,
+/// still on that link.
+#[test]
+fn the_weekly_retag_and_a_mailbox_that_lost_the_backup() {
+    let (mut p, keys, t) = posting("weekly", 401);
+    let (wk, ek, count) = (week_of(t), p.e.key().0, p.heard().unwrap().count);
+    let turn = |k: u32| T0 + u64::from(k) * 7 * 24 * HOUR;
+    assert!(p.post_at(turn(1)) <= 2, "one retag, no piece");
+    assert_eq!((p.heard(), p.confirmed(), p.op()), (held(wk + 1, t, count), Some((t, t, wk + 1)), Some((wk + 1, t))));
+    assert_eq!(opened(&mut p, &keys).made_week, wk);
+    p.m.live().store.relay().drop_bucket(BucketKind::Recovery, &ek).unwrap();
+    p.post_at(turn(2));
+    assert_eq!((p.heard(), p.confirmed()), (held(0, 0, 0), None));
+    assert!(p.post_at(turn(2) + 1_000) > 2);
+    assert_eq!((p.heard(), p.confirmed()), (held(wk + 2, t, count), Some((t, t, wk + 2))));
+    opened(&mut p, &keys);
+    // it serves nobody for a while
+    let serves = |p: &mut Pair, state: u8| p.m.live().store.conn().execute("UPDATE mailbox_duty SET state = ?1 WHERE owner = ?2", params![state, &ek[..]]).unwrap();
+    p.m.live().store.relay().drop_bucket(BucketKind::Recovery, &ek).unwrap();
+    serves(&mut p, 2);
+    let at = turn(3);
+    p.post_at(at);
+    assert!(p.post_at(at + 1_000) > 2, "the whole post, refused");
+    assert_eq!((p.heard(), p.confirmed()), (held(0, 0, 0), None));
+    serves(&mut p, 1);
+    assert_eq!(p.post_at(at + HOUR / 2), 0, "not before the next batch");
+    assert!(p.post_at(at + HOUR + 2_000) > 2);
+    assert_eq!((p.heard(), p.confirmed()), (held(wk + 3, t, count), Some((t, t, wk + 3))));
+    opened(&mut p, &keys);
+}
+
+/// Another device of E's, whose clock is three days ahead, posted to M. E's next post is refused,
+/// and goes again at once under the time after that one.
+#[test]
+fn a_change_gets_past_a_set_from_a_fast_clock() {
+    let (mut p, keys, t) = posting("fast", 411);
+    let (ek, fast) = (p.e.key().0, t + 3 * 24 * HOUR);
+    let at = t + HOUR;
+    let set = [([9; 8], vec![9; 50])];
+    assert!(p.m.live().store.relay().store_set(&ek, 100 << 20, week_of(fast), fast, &[0xF; 16], &set, at, at + 90 * 24 * HOUR).unwrap().0);
+    p.e.e.command(1, Command::SetSetting(api::Setting::ReadReceipts(false)));
+    p.post_at(at);
+    assert_eq!(p.heard(), held(week_of(fast), fast, 1));
+    p.post_at(at + 1_000);
+    assert_eq!(p.heard().map(|h| (h.week, h.post_ms)), Some((week_of(fast), fast + 1)));
+    assert!(opened(&mut p, &keys).settings.contains(&Setting::ReadReceipts(false)));
+    assert_eq!((p.confirmed(), p.op()), (Some((at, fast + 1, week_of(fast))), Some((week_of(at), at))), "the op has the post's own time");
+}
+
+/// The session with M goes in the middle of a post, and the link stays: the rest cannot be sealed.
+/// The whole post goes again once that link is bound to a new session, not only on the next link.
+#[test]
+fn a_post_that_lost_its_session_goes_again_on_the_same_link() {
+    let (mut p, keys, t) = posting("resession", 421);
+    let mk = p.m.key();
+    // more than one window of pieces
+    for i in 0..1_500u32 {
+        let mut a = [0xCC; 32];
+        a[..4].copy_from_slice(&i.to_be_bytes());
+        p.e.live().store.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 1, 1)", [&a[..]]).unwrap();
+    }
+    let t = t + 2 * HOUR;
+    p.tick(t);
+    p.round(7);
+    assert!(p.e.live().backups.waiting(&mk) > 0, "in the middle of it");
+    let k = p.e.live().dev.known.iter().find(|k| k.account == mk.0).unwrap().clone();
+    p.e.live().dev.forget_device(&mk.0, &mk.1);
+    p.run(7);
+    assert_eq!(opened(&mut p, &keys).blocks.len(), 0);
+    let live = p.e.e.live.as_mut().unwrap();
+    live.dev.known.push(k.clone());
+    let evs = live.dev.setup(&k, None, t, &mut *p.e.e.plat.rng).unwrap();
+    live.emit_rows(&mk.0, evs);
+    p.settle();
+    assert_eq!(p.route(), None, "the link was that device's no more");
+    let ek = p.e.key();
+    p.e.live().bound.insert(7, mk);
+    p.m.live().bound.insert(7, ek);
+    for s in 1..5 {
+        p.post_at(t + s * 1_000);
+    }
+    assert_eq!(opened(&mut p, &keys).blocks.len(), 1_500);
+}
+
+// ------------------------------------------------------------- while the storage is blocked
+
+/// `n`'s disk is full, and its next step is the one that finds it so.
+fn fill(n: &mut Node, to: &[u8; 32], now: u64) {
+    let live = n.live();
+    // no page of the file is free
+    live.store.conn().execute_batch("VACUUM").unwrap();
+    if !live.store.has_reserve() {
+        live.store.make_reserve(&mut TestRng::seeded(3)).unwrap();
+    }
+    live.store.fill_disk_for_test(true);
+    for _ in 0..60 {
+        live.send_quiet(to, ctype::MAILBOX_RELEASE, vec![4], now, &mut TestRng::seeded(4));
+    }
+}
+
+/// `n` has space again at `now`.
+fn space(n: &mut Node, now: u64) {
+    n.live().store.fill_disk_for_test(false);
+    for _ in 0..3 {
+        n.e.tick(now);
+        n.e.commit_and_release();
+    }
+    assert!(!n.live().disk_full());
+}
+
+/// M3 §5.2, M5a §6.1: the step that finds the mailbox's disk full brings a whole post or a retag.
+/// The room of the reserve is not for it: nothing is stored nor answered, and it is taken on the
+/// next link once there is space.
+#[test]
+fn a_mailbox_with_a_full_disk_stores_no_post_and_answers_none() {
+    for retagged in [false, true] {
+        let (mut p, _keys, t) = posting(&format!("mfull{retagged}"), 431);
+        let (ek, wk, was) = (p.e.key().0, week_of(t), p.heard());
+        let now = t + 1_000;
+        p.clock.0.store(now, Ordering::Relaxed);
+        let (sent, objects) = if retagged { (t, retag(wk, wk + 1, was.unwrap().count)) } else { (now, post(wk, 9, 1)) };
+        let will = if retagged { held(wk + 1, t, was.unwrap().count) } else { held(wk, now, 1) };
+        p.send(sent, &objects).unwrap();
+        let frames = p.e.frames();
+        p.e.e.commit_and_release();
+        fill(&mut p.m, &ek, now);
+        for (id, pt, _) in frames {
+            p.m.e.link(LinkEvent::Frame { id, plain: Box::new(pt.try_into().unwrap()) }, now);
+        }
+        p.m.e.commit_and_release();
+        let live = p.m.live();
+        assert!(live.disk_full() && live.unwritten.is_none(), "control: the step is written");
+        assert!(live.keeper.is_empty() && live.sync_frames.is_empty());
+        let has = |p: &mut Pair| p.m.live().store.relay().held_set(&ek, now).unwrap().map(|h| MailboxBackupHeld { week: h.week, post_ms: h.post_ms, count: h.count });
+        assert_eq!(has(&mut p), was, "retag {retagged}: as before");
+        space(&mut p.m, now + 40_000);
+        p.unlink(7);
+        p.link(7);
+        p.send(sent, &objects).unwrap();
+        p.run(7);
+        assert_eq!((has(&mut p), p.heard()), (will, will), "retag {retagged}");
+    }
+}
+
+/// The mailbox's answer comes in the step that finds the owner's disk full, or the storage refuses
+/// what it changes: it is taken once there is room, without a new post.
+#[test]
+fn a_mailboxs_answer_is_kept_until_the_owners_storage_takes_it() {
+    let (mut p, _keys, t) = posting("ofull", 441);
+    let m = p.m.key().0;
+    p.e.e.command(1, Command::SetSetting(api::Setting::ReadReceipts(false)));
+    let at = t + HOUR;
+    p.tick(at);
+    while p.m.frames().is_empty() {
+        p.round(7);
+    }
+    let answer = p.m.frames();
+    p.m.e.commit_and_release();
+    fill(&mut p.e, &m, at);
+    for (id, pt, _) in answer {
+        p.e.e.link(LinkEvent::Frame { id, plain: Box::new(pt.try_into().unwrap()) }, at);
+    }
+    p.e.e.commit_and_release();
+    assert!(p.e.live().disk_full(), "control");
+    assert_eq!((p.confirmed(), p.op(), p.e.live().held_later.len()), (Some((t, t, week_of(t))), Some((week_of(t), t)), 1));
+    space(&mut p.e, at + 40_000);
+    let done = (Some((at, at, week_of(at))), Some((week_of(at), at)));
+    assert_eq!((p.confirmed(), p.op(), p.e.live().held_later.len()), (done.0, done.1, 0));
+    // refused by a storage that is not full
+    let (week, post_ms, count) = p.m.live().store.relay().held_set(&p.e.key().0, at).unwrap().map(|h| (h.week, h.post_ms, h.count)).unwrap();
+    p.e.live().store.conn().execute("DELETE FROM backup_mailbox", []).unwrap();
+    p.e.live().store.conn().execute_batch("PRAGMA query_only = 1").unwrap();
+    p.e.live().on_backup_confirmed(&m, week, post_ms, count, at + 41_000);
+    p.e.live().store.conn().execute_batch("PRAGMA query_only = 0").unwrap();
+    assert_eq!(p.confirmed(), None);
+    p.tick(at + 42_000);
+    assert_eq!((p.confirmed(), p.e.live().held_later.len()), (done.0, 0));
+}
+
+/// While a commit of the owner's waits, its posting reads, makes and sends nothing, though a change
+/// is due.
+#[test]
+fn an_owner_whose_commit_waits_posts_nothing() {
+    let (mut p, keys, t) = posting("oblocked", 451);
+    p.e.e.command(1, Command::SetSetting(api::Setting::ReadReceipts(false)));
+    p.run(7);
+    let out = |p: &mut Pair| p.e.live().store.conn().query_row("SELECT post_ms FROM backup_out", [], |r| r.get::<_, i64>(0)).unwrap() as u64;
+    p.e.live().store.conn().execute_batch("PRAGMA query_only = 1").unwrap();
+    p.e.live().dirty = true;
+    p.e.e.commit_and_release();
+    let checks = p.e.live().poster.checks;
+    for h in 1..4 {
+        p.clock.0.store(t + h * HOUR, Ordering::Relaxed);
+        p.e.e.tick(t + h * HOUR);
+        p.e.e.commit_and_release();
+        assert!(p.e.live().unwritten.is_some(), "control");
+        assert!(p.e.frames().is_empty());
+        assert_eq!((out(&mut p), p.e.live().poster.checks), (t, checks));
+    }
+    p.e.live().store.conn().execute_batch("PRAGMA query_only = 0").unwrap();
+    let at = t + 4 * HOUR;
+    for s in 0..3 {
+        p.post_at(at + s * 1_000);
+    }
+    assert!(opened(&mut p, &keys).settings.contains(&Setting::ReadReceipts(false)));
 }
