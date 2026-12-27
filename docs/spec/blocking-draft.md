@@ -1,8 +1,14 @@
-# Blocking: being told, doors, alibi, signs, pestering (draft)
+# Blocking: being told, doors, alibi, signs, the phone (draft)
 
 **Status: a draft, 2026-12-27, by the Stand-in. Nothing of it is built, and nothing on `main` depends on it.** To be built after M5a, together with the UI (orch, issue #1, 8106700190).
 
-**Decided by an owner (2026-12-27, issue #1, 8106468065, 8106552250, 8106673282):** a blocked person is told so, and is told when they are unblocked (section 2). The doors are approved "for now". The doors, the alibi, the signs and the pestering question are wanted **as one system that is accurate, safe and convenient.** orch asks for its own owner's word before anything is built.
+**Decided by an owner (2026-12-27, issue #1, 8106468065, 8106552250, 8106673282, 8117115837):**
+- A blocked person is told so within 30 minutes, always, and is told at once when they are unblocked (section 2).
+- There is no "make quieter", so nobody is held off without knowing it. The section on pestering is gone.
+- No question for each new person while a block stands. What asks has to be the exception (sections 3 and 5).
+- The block stays with the phone, also when the account on it is deleted (section 6).
+
+orch's own owner has the question whether people are told at all.
 
 ## 1. What the whole promises
 
@@ -10,12 +16,12 @@ No system can promise to find everybody who comes back. These six it can promise
 
 - **G1. The app never blocks, declines or deletes anybody by itself.** Only the user does.
 - **G2. A wrong guess costs a delay, never a person.** Whoever waits is counted, can always be looked at, and is let in with one tap.
-- **G3. Nobody outside notices.** Whether somebody waits, why, and whether this user has blocked anybody changes nothing that a requester or an onlooker can see. The one exception is the blocked person, once the account is proven.
-- **G4. Nothing leaves the user's own devices,** and nothing is used that the app wouldn't have anyway: no content, no device marks, no network addresses, no writing style.
-- **G5. Who has never blocked anybody notices nothing:** no question, no waiting.
+- **G3. Nobody outside notices.** Whether somebody waits, why, and whether this user has blocked anybody changes nothing that a requester or an onlooker can see. The exceptions are the blocked person, once the account is proven, and an app on that person's own phone (section 6).
+- **G4. Nothing leaves the user's own devices,** and nothing is used that the app wouldn't have anyway: no content, no network addresses, no writing style. The one mark of a device is the one of section 6: it goes only to who blocked it, and says nothing anywhere else.
+- **G5. Who has never blocked anybody notices nothing,** and who has is asked only when something speaks against a newcomer.
 - **G6. Every step says why** ("came by the same friend as somebody you blocked 5 days ago") and can be undone.
 
-**Order of strength:** a *door* that is closed needs no guess. An *alibi* is a proof. *Signs* are a guess, so they only delay, and any alibi outweighs all of them. *Pestering* is about what somebody does and not who they are, so it needs no identity.
+**Order of strength:** a *door* that is closed and a *phone* that is known need no guess. An *alibi* is a proof. *Signs* are a guess, so they only delay, and any alibi outweighs all of them.
 
 ## 2. Being told
 
@@ -38,7 +44,7 @@ In the transaction of M1a §8.5:
 
 *What can be lost:* if B changes its own keys and is then offline for more than 4 days, the notice goes under tags that B no longer hears. V can't learn the new ones. B then finds out by its next request, once the account is proven (2.5).
 
-**When it leaves:** not together with the rotation, or whoever watches the network could tell a block from any other rotation (orch, 8106504888). The rotation goes at once or at the end of the hour (M1a §8.2). The notice goes at a drawn moment 1 to 2 hours after the block. This is no delay on a message: nobody waits for it.
+**When it leaves:** at a drawn moment 5 to 25 minutes after the block (an owner: 30 minutes at most). The key change goes at once, as today, so the blocked person is cut off before they know it. Apart from it, the notice is one bundle like any message (orch, 8106504888: whoever watches the network must not tell a block from any other rotation). If a rotation has just run and the next one waits for `KEY_ROTATION_BATCH`, the notice doesn't wait for it.
 If the user unblocks before it has left, it is deleted and nobody is told anything.
 
 ### 2.3 At the blocked side
@@ -48,18 +54,20 @@ A notice counts only in a session with a device in that account's current manife
 - **B's own keys change as well,** as when a contact is removed: V was one, and could go on recognising B's devices.
 - **Limits.** The device asks for an unblock (2.4) for `BLOCKED_BY_LISTEN_MAX` (32) rows, each for `BLOCKED_BY_LISTEN` (365 days). When they are full, the contact who was here for the shortest time makes room. So accounts made to block people with them push out only each other, whether they come first or last *(orch)*. A row beyond that is shown, only an unblock can't be told. The row ends with an unblock, a new contact with that account, or when the user deletes it.
 - It proves nothing to others, and carries no reason, no time and no other device.
+- **An account with several devices.** The block is on the account, so it holds for all of them from the first moment. Each device with a session has a notice of its own, and the row `blocked_by` goes to the others by sync, so one that was off or had no session hears it from its own. A device that is linked later gets the row with the account. Each of them does what section 6 asks of a phone.
 
 ### 2.4 At an unblock
 
 The contact and the sessions are gone by then, so only `s` is needed:
 
-- **B asks, and nobody listens** *(Stand-in, in place of a tag in B's interest filter)*. V can compute the tag, too. In B's filter it would have shown V, for a year, which device on a Wi-Fi or at the other end of a link is B's. And a bundle that no anchor holds and no directory names reaches B only by chance, once the network is large. So V **parks** the unblock at its own anchors, under the tag of the week, as it does its backup (M4 §6.2, `CacheBundle`), padded to the length of an invite bundle. B asks for each of its rows once a week, on a drawn day and time, as for an invite (`FetchBundle`). No filter changes at either side, so nothing shows how often somebody was blocked, and there is no need for eight in turn.
-  - *What it shows:* V's anchors hold one more invite-like bundle. Whoever answers for a tag in the directory sees that somebody asks. V can be that one, and then learns that B still asks, and what every joiner shows to an inviter today, no more. A drawn day leaves V no time to wait at.
-  - *The price:* B hears of it up to a week later. Devices that only ever meet on a LAN don't hear of it: they meet, and can scan.
+- **Two ways at once, and neither side can recognise the other by a filter** (an owner: at once, not within a week).
+  - *A bell.* V puts a small BEP-44 item under a key from `s` and the epoch, as with presence, and parks the object at its own anchors (`CacheBundle`). B's **anchor** asks for the item about once a minute, for B: a new request to an anchor, with at most `BLOCKED_BY_LISTEN_MAX` keys for a client. They look random and change with the epoch. B hears of it within about a minute while it is online, else when it comes back. The directory sees an anchor and not B, and V sees nothing.
+  - *In passing.* V also sends the object as an ordinary bundle under the same tag. B doesn't say in its filter that it listens for it, but looks through whatever it carries for others. So it works on a LAN without the internet, too.
+  - *Open:* an anchor of B's that is V's own device knows the key, and with it which client is B. V can't choose to be B's anchor, but may be by chance. Idea: the anchor passes the question on to a second one, which sees only the first.
 - `tag(w) = derive_key(BLOCK_TAG, s ‖ w)[0..8]` for the week `w`, and a key `derive_key(BLOCK_SEAL, s ‖ w)` for one object: `kind = unblocked`, and either nothing or the seed of a fresh one-time link. Nobody without `s` can tell it from any other bundle.
 - **The user chooses:** "Unblock" or "Unblock and invite again". Without the second, talking again takes a new invite, as today.
 - **The link has to be that account's** *(Stand-in)*. `s` is on every device of both sides and in the backup, so whoever gets hold of one could say "unblocked" and add a link of their own, and B would take the stranger for V. So B's app takes a link from an unblock only if its inviter **proves** (manifest) to be the account of that row. Otherwise it goes, and the row stays.
-- It stays parked for `BLOCK_TOLD_FOR` (30 days), so B's weekly question meets it at least three times. Then V deletes `s`; B does once it has it.
+- It stays parked for `BLOCK_TOLD_FOR` (30 days), as an unblock has to reach devices that are off for long. Then V deletes `s`; B does once it has it.
 - A later block draws a new `s`. A block without a secret (an unproven request, a group member without a session) has nobody to tell, and its unblock is silent.
 
 ### 2.5 A request in the name of a blocked account
@@ -70,22 +78,20 @@ The contact and the sessions are gone by then, so only `s` is needed:
 
 ### 2.6 What the user sees before blocking
 
-"**Block** *Name*? They will be told. / **Make quieter** instead: they won't be told" (section 6). Preset on, where it applies: "Also replace the link they came through. Others who still have it need the new one."
+"**Block** *Name*? They will be told." Nothing else: which way in closes, the app decides by itself (section 3).
 
 ## 3. Doors
 
 A block binds an account, not a person (HLD §5.6), so what is judged is the way in. A door is an own link (`contact.origin_invite`) or a mutual contact who introduced somebody.
 
-- **The link.** A block replaces the reusable link that the person came through. It is asked in the same dialog and preset, since a printed link can't be called back. The old one closes **as an expired link does, not as a revoked one** (M1a §6.8): it takes nothing new, and requests that wait there can still be accepted. A revocation would delete them, and with them innocent people (G2). The new link starts like any new one. Contacts stay.
-- **The hallway: one-time links, as long as any block stands.** Today whoever uses one first is let in. While this user has blocked somebody, they are let in all the same, with the same messages and acknowledgements, so the guest can't see a difference (orch's point in 8106700190: a visible question would show that this user has blocked somebody). Only **on the user's device** the contact is *new*: it stands in the list as "by the link you made for *Anna*", once with a quiet notification, and what it writes is counted, not shown. **Opening it asks once:** "Let Tom in?" with *Yes* and *No*. *No* removes the contact with a rotation, as removing a contact does today, and isn't told to the guest.
-  - *No fixed time (orch).* It was 30 days, and a careful one only had to wait for the 31st. Since the question comes when the user opens the chat anyway, it costs one tap for each new contact and needs no end. Who has blocked nobody never sees it (G5).
-  - *Nobody is asked about somebody with an alibi, or met in person* (both scanned, or nearby with the 6 digits).
-  - **Before *Yes* nothing shows that the guest wrote** *(Stand-in)*. The name is the guest's own text, 64 bytes of it, so a blocked person could still get a sentence to the user with each new link. The line is "Somebody came by the link you made for *Anna*", and the name shows after a tap on it. The same for a request that waits because of its signs.
-  - Until *Yes* there are no read receipts and no "typing", as for a chat that isn't opened.
+- **One link for each "Share".** Each time the user shares, the app makes a new link by itself. Nobody sees a difference, and the device knows by which way somebody came. **A block closes that way alone; all others go on, and nobody is asked.** The way closes **as an expired link does, not as a revoked one** (M1a §6.8): requests that wait there can still be accepted, or innocent people would go with them (G2).
+- **One-time links let in as today,** also while a block stands. *(An owner, 2026-12-27, in place of the hallway, where each newcomer waited for a yes: annoying for the user, and the innocent paid.)* Only somebody with two signs or more and no alibi waits (section 5). That shows on the user's device alone: the guest has the same messages and acknowledgements. The line names the link ("Somebody came by the link you made for *Anna*") and the signs. The name the guest chose shows after a tap, since it is 64 bytes of their own text.
+- **A link for many** (printed, on a web page) asks for each request, as it does today, with a block or without.
+- **If somebody comes back** and is blocked again, the way they came by closes too, and for 30 days newcomers by the same friend wait for a yes. So who keeps coming back makes their own way narrower, and nobody else's.
 - **The friend.** If two people whom the same mutual contact introduced are blocked within 90 days, that contact's introductions no longer lift a request into *Known*, until 30 days have passed without another. Counted on the device only, and the contact isn't told.
 - **Not taken over:** raising the link's `min_work` with each block. It is in the link's bundle, so everybody with the link could count the blocks by it (orch, 8106700190).
 
-A waiting contact is no candidate for a mailbox, its lists (section 4) don't count, and it is in the state synced to the own devices, so all of them wait or none.
+Somebody who waits is no candidate for a mailbox, their lists (section 4) don't count, and the state is synced to the own devices, so all of them wait or none.
 
 ## 4. The alibi
 
@@ -134,52 +140,50 @@ Looked at for `SIGNS_WATCH` (90 days) after a block, on a request or a used one-
 - **Why it doesn't decide.** The best study found, on Wikipedia with everything that people wrote at hand, reaches an AUC of 0.85 for early detection (Niverthi, Verma, Kumar, WWW 2022, arXiv 2202.05257). At an assumed 70 % found and 15 % false alarms, with one in ten requests from somebody blocked, two of three flagged people are innocent.
 - **No weights that learn.** A user blocks a few people in a year. That is too little to learn from, and G6 needs a reason that can be said in one line.
 - **Measured with made-up circles of friends** (2000 people with about 30 contacts each; `signs.py`): of innocent friends of friends, 1 in 47 shows two signs, and with the alibi 1 in 148 waits. Of blocked people who come back, 72 % wait if they are careless (mostly the same name, back to the same friends), 40 % if they are half careful, and **6 % if they are careful** (a new name, one or two friends).
-- **So the signs are an extra, and the doors do the work.** What holds against a careful one too is that as long as any block stands nobody gets in without the user's yes who has no alibi and wasn't met in person: a one-time link waits in the hallway, and a reusable one asks as always. In the model 58 % of innocent friends of friends have an alibi, and for the others the user answers one question.
+- **So the signs are an extra, and the doors and the phone do the work.** In the model 58 % of innocent friends of friends have an alibi.
 
-## 6. Pestering, by anybody, contacts too
+## 6. The block stays with the phone
 
-By counts and times alone. All messages of one hour count as one. The app offers "Make quieter" when somebody has written **ten times in seven days, on three days or more, without an answer, while the user did answer others,** and either
+*(An owner, 2026-12-27: yes, also when the account is deleted.)* A new account is the easiest way back in, and it is made on the same phone. **The blocked person's own app knows that, so it can stop there, and nobody else has to learn anything.**
 
-- that is three times what is usual with this person, or
-- the user answered at least six in ten of this person's last 60, and now 20 in a week have no answer.
+- **The device's number `d`** outlives a new installation: on Android the per-app id, on a PC the machine's id, on iOS an entry in the keychain. It never leaves the device.
+- **At the notice,** each device of the blocked account makes an entry from `d` and V's account and leaves it for V, sealed under a key from `s`, in the way of 2.4 with the sides changed. **Each device, so each phone and PC of that account is known,** also one that was off (2.3) or is linked later. V takes at most 16 for one account.
+- **V puts the entries into its invite bundles,** always the same number of places, filled up with random ones.
+- **An app that opens V's link checks the places against its own `d`, by itself.** If one fits, it says "*V* has blocked you" and sends no request. This also holds for a new account and after a new installation. Nothing is kept on the phone for it.
+- **At an unblock** V takes the entries out.
 
-**It never pops up.** It is one line inside that chat, once for a person: "12 messages in 3 days without an answer. Make quieter?" It could be an emergency, so the app does nothing by itself. *Quieter* means no sound, and one summary a day. The person isn't told, and it can be undone at any time.
+**The entry.** Two forms, for orch to choose:
+1. `(salt, H(d ‖ V ‖ salt))`, 6 B each, 64 places are 768 B. Two entries of one phone can't be linked. *But* a place stays the same from one bundle to the next, so whoever fetches V's link again and again sees when places change, and by that when V blocks somebody.
+2. A pair of points `(aG, a·h·G)` with `h = H(d ‖ V)`: V multiplies both with a new number for each bundle, and an app checks whether `h` times the first is the second. Two bundles then have nothing in common, and nobody sees a change. 64 B each. It needs a group that HLD §4 doesn't name yet, and only its hiding from V and onlookers rests on it.
 
-**Measured with made-up people** (60 contacts, one in five hardly ever answered, busy days, two holidays, 24 users; `pestering.py`):
+**Who learns what:** V, which of the accounts it has blocked answered, and nothing about newcomers, not even that one was stopped. The holder of a link, nothing. Another inviter, nothing: the entry holds for V alone.
 
-| Rule | Harmless people offered, per user and year | Three kinds of pesterers found |
-|---|---|---|
-| ten without an answer | 15.5 | 33 of 36 |
-| and the user answers others | 9.7 | 36 of 36 |
-| and three times the usual | 2.7 | 24 of 36 (misses the one who always wrote a lot) |
-| **as above, or the user mostly answered and stopped** | **2.7** | **36 of 36, after 3 to 4 days** |
-
-With the last condition switched off, the third rule's result comes back, so it is what finds the one who always wrote a lot. These people are made up. The numbers compare the rules, and say little about real users. Since the offer is a line in a chat, a false one costs a glance.
+**What it can't do:** a changed app skips the check. Another phone that never had the account, or one after a factory reset, is a new device. A device that was removed from the account before the block isn't known. Two people who share a phone and a user on it count as one; V can let the other in with a link that skips the check.
 
 ## 7. All of it together: what happens to a request
 
 | | Never blocked anybody | While a block stands (signs: for 90 days after it) |
 |---|---|---|
 | Met in person, both scanned or nearby | in | in |
-| Has an alibi | as today | as today |
-| One-time link, no alibi | in | in, but waits in the hallway for the user's yes, as long as any block stands |
-| Reusable link, up to one sign | as today: the user decides | the same |
-| Reusable link, two signs or more | (no signs looked at) | waits as a count, with the reason |
+| One-time link, up to one sign, or an alibi | in | in |
+| One-time link, two signs or more, no alibi | (no signs looked at) | waits for the user's yes, with the reason |
+| Link for many | as today: the user decides | the same; with two signs or more it waits as a count, with the reason |
+| **Any account on a phone or PC of the blocked account** | | stopped by its own app, and told "blocked"; the user sees nothing |
 | The blocked account, proven | | is told "blocked"; the user sees only the used-up link |
 | In the blocked account's name, unproven | | like any other claim |
 
 ## 8. What it can't do
 
 - A second account that an honest friend had added long before the block, or an older account of the same person that isn't blocked (section 4).
-- Somebody who gets a new link under a new name, through a new friend, and whom the user lets in.
-- It tells the blocked person at once, who can then start looking for a way in sooner than silence would have let them. The owner decided so, knowing it. "Make quieter" is there for whoever doesn't want that.
+- Somebody with another phone, a new name and a new link: they get in, until the user notices and blocks again.
+- It tells the blocked person at once, who can then start looking for a way in sooner than silence would have let them. The owner decided so, knowing it.
 - Groups: a blocked member still sees the group (HLD §5.6). What the signs and the notice mean there belongs to M5b.
 
 ## 9. Text, constants and tests
 
 **HLD §5.6, in place of "They are not told":**
 
-> | They are told, and nobody else | One notice to the blocked account's devices, sealed in their sessions before those are deleted; sent 1 to 2 hours after the block, apart from the key change. Who only claims the account learns nothing. An unblock is told too: it is left under a tag that only the two sides can compute, and the other side asks for it. Neither side can be recognised by it. |
+> | They are told, and nobody else | One notice to the blocked account's devices, sealed in their sessions before those are deleted; sent within 30 minutes of the block, apart from the key change. Who only claims the account learns nothing. An unblock is told too, at once, under a key that only the two sides can compute. Neither side can be recognised by it. The blocked person's own app stops a new account on the same devices. |
 
 *Repeat requests* gets: "…are dropped in the *Blocked* lane; through a one-time link they are answered like any claim, and told once the account is proven." *Limit* gets a pointer to sections 3 to 5.
 
@@ -187,16 +191,19 @@ With the last condition switched off, the third rule's result comes back, so it 
 
 **M1a §8.5,** as a step 0: "Draw the block secret, make a notice for each device of the account with a session, and keep the finished envelopes with the way to those devices (section 2.2)." Step 2 stays as it is: every session goes. *Unblocking* gets section 2.4. **M1a §6.5,** step 6: "one-time link: goes on as a claim (section 2.5)."
 
-**Constants, for HLD §17, all proposals for the owners:** `BLOCKED_BY_LISTEN_MAX` 32, `BLOCKED_BY_LISTEN` 365 days, `BLOCK_TOLD_FOR` 30 days, `SIGNS_WATCH` 90 days, `ALIBI_AGE` 30 days, `ALIBI_LIST` 24 entries of 12 B, one a month.
+**Constants, for HLD §17, all proposals for the owners:** `BLOCKED_BY_LISTEN_MAX` 32, `BLOCKED_BY_LISTEN` 365 days, `BLOCK_TOLD_FOR` 30 days, `SIGNS_WATCH` 90 days, `ALIBI_AGE` 30 days, `ALIBI_LIST` 24 entries of 12 B, one a month, `BLOCKED_DEVICES` 64 places in an invite bundle.
 
-**Wire:** content types for the notice, the list and the `r`; a sync op for `blocked_by`; a second token field in `RequestBody` (768 B, about two bundles more for each request); the secret in the `Block` op; three labels. Each with vectors, a round-trip test and a fuzz target.
+**Wire:** content types for the notice, the list and the `r`; a sync op for `blocked_by`; a second token field in `RequestBody` (768 B, about two bundles more for each request); the secret in the `Block` op; the places of section 6 in the invite bundle; the question to an anchor for a bell; labels for each. Each with vectors, a round-trip test and a fuzz target.
 
 **Tests that have to be there:**
 
 - G1, G2: over random requests, blocks and signs, no request or contact ever goes without the user's own command, and all that wait are in the count.
-- G3: three runs, with the claimed account blocked, unknown, and a contact, until just before the manifest: the same frames, acknowledgements and tags. Two runs, with and without the hallway: the same until the user answers.
+- G3: three runs, with the claimed account blocked, unknown, and a contact, until just before the manifest: the same frames, acknowledgements and tags. Two runs, with a guest who waits by the signs and one who doesn't: the same until the user answers.
 - G3 on the network: a rotation after a block and one after a revocation can't be told apart, but for one more bundle like any other some time later.
-- G5: without any block, no question and nothing waits, over the whole of `hp-netsim`.
+- G5: without any block, no question and nothing waits, over the whole of `hp-netsim`. With a block, a newcomer without two signs is in at once.
+- **Several devices:** an account with a phone and a PC, the PC off at the block: both are told, both are in V's bundles, and a new account on either is stopped. The same for a device linked after the block.
+- **The phone:** a new account and a new installation on the same phone is stopped, another phone isn't, and V's bundles before and after a block can't be told apart by who holds the link.
+- **Time:** the blocked side has the notice within 30 minutes, and the unblock within 2 minutes, while both are online.
 - **Recognising** *(Stand-in)*: with everything that B has after a block, no filter, tag or frame of V's devices can be told from a stranger's once V's old tags have ended (4 days), and the same for V and B's devices.
 - An unblock with somebody else's link, made with the right `s`: dropped, and the row stays.
 - Two own devices, one offline: a block on one and an unblock on the other tell exactly once each.
@@ -206,6 +213,6 @@ With the last condition switched off, the third rule's result comes back, so it 
 ## 10. Open
 
 1. **orch's owner** on telling at all (8106700190, point 1).
-2. For orch: is the monthly list (section 4) worth it from the start, or only if the doors turn out not to be enough? orch would build the doors first, and the order here allows that: each section works without the next.
-3. For orch: the unblock is parked and asked for now, instead of listened for (2.4). Your reason against holds, that a full filter shows how often somebody was blocked, is met: no filter has anything of it.
-4. All numbers of sections 5 and 6 are from made-up people. Real ones can't be collected (G4), so the friend test is the place to ask.
+2. For orch: is the monthly list (section 4) worth it from the start, or only if the doors and the phone turn out not to be enough?
+3. For orch: the bell of 2.4, and the form of the entry in section 6.
+4. All numbers of section 5 are from made-up people. Real ones can't be collected (G4), so the friend test is the place to ask.
