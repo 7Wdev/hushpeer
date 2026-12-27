@@ -1650,8 +1650,7 @@ impl Engine {
         // their invite punch keys too (never a reusable invite's)
         let mut knocks = Vec::new();
         let (mut punch_own, mut punch_joins) = (Vec::new(), Vec::new());
-        let ids: Vec<i64> = live.store.conn().prepare("SELECT invite_id FROM invite WHERE state = 1 AND kind = 1 AND creator_device_id IS NULL").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
-        for id in ids {
+        for id in live.own_single_use() {
             if let Ok(k) = account::invite_knock(&live.store, id) {
                 knocks.push(k);
             }
@@ -1672,12 +1671,11 @@ impl Engine {
         n.send(hp_net::node::NetCmd::SetInviteKnocks(knocks));
         n.send(hp_net::node::NetCmd::SetInvitePunch { own: punch_own, joins: punch_joins });
         // M4 §6.2 (inviter): the sealed bundles of open invites, cached on the anchors
-        let cache = invite_cache(&live.store).into_iter().map(|(t, s, r)| (t, hp_net::tagdir::Sealed(s), r)).collect();
+        let cache = invite_cache(&live.store, &live.invites()).into_iter().map(|(t, s, r)| (t, hp_net::tagdir::Sealed(s), r)).collect();
         n.send(hp_net::node::NetCmd::SetInviteCache(cache));
         // M4 §6.2 (inviter): single-use bundles also on the DHT, signed with `invite_dht_key`
         let mut items = Vec::new();
-        let single: Vec<i64> = live.store.conn().prepare("SELECT invite_id FROM invite WHERE state = 1 AND kind = 1 AND creator_device_id IS NULL").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
-        for id in single {
+        for id in live.own_single_use() {
             if let (Ok(signer), Ok(s)) = (account::invite_dht_signer(&live.store, id), account::invite_bundle_sealed(&live.store, id)) {
                 items.extend(hp_net::invitedht::items(&signer, &s));
             }
@@ -1710,11 +1708,7 @@ impl Engine {
             let outs = live.router.step(RIn::SetHeldMailboxKeys(keys), now_ms, &mut *self.plat.rng);
             live.handle_router(outs, now_ms, &mut *self.plat.rng);
         }
-        if let Ok(inv) = account::open_invites(&live.store) {
-            for (_, t, _, _) in inv {
-                tags.push(t);
-            }
-        }
+        tags.extend(live.invites().iter().map(|i| i.1));
         let Some(joins) = listened_joins(live.store.conn(), now_ms) else { return };
         let mut shared = Vec::new();
         for (ls, rt, state) in joins {
@@ -1748,7 +1742,7 @@ impl Engine {
     fn set_private_tags(&mut self) {
         let relay = self.cfg.internet.as_ref().is_some_and(|i| i.relay);
         let Some(live) = self.live.as_mut() else { return };
-        let tags: Vec<[u8; 8]> = if relay { private_invite_tags(&live.store) } else { Vec::new() };
+        let tags: Vec<[u8; 8]> = if relay { private_invite_tags(&live.store, &live.invites()) } else { Vec::new() };
         let now = self.plat.clock.now_ms();
         let outs = live.router.step(RIn::SetPrivateTags { tags, links: live.anchor_links.clone() }, now, &mut *self.plat.rng);
         live.handle_router(outs, now, &mut *self.plat.rng);
@@ -3258,6 +3252,8 @@ impl Engine {
                     let outs = self.linking.e.cancel();
                     self.dl_outs(outs, now);
                     self.refresh_contacts();
+                    // its invites are given up
+                    self.refresh_extra_tags();
                     let _ = self.me.send(EngineInput::Tick);
                 }
                 Err(e) => revoke_error(&self.ev, id, e),
@@ -3745,9 +3741,9 @@ fn setting_bool(store: &Store, key: &str, default: bool) -> bool {
 /// its tag (a relay keeps it registered) and sends no `DropBundle` yet, which would make the
 /// anchor purge what it holds on the tag, the joiner's identity included. That goes when the
 /// entry leaves the list, at the end of the drain (reviewer, upkeep B3).
-fn invite_cache(store: &Store) -> Vec<([u8; 8], Vec<u8>, bool)> {
+fn invite_cache(store: &Store, invites: &[account::OpenInvite]) -> Vec<([u8; 8], Vec<u8>, bool)> {
     let mut cache = Vec::new();
-    for (id, t, _, _) in account::open_invites(store).unwrap_or_default() {
+    for &(id, t, _, _) in invites {
         let kind: i64 = store.conn().query_row("SELECT kind FROM invite WHERE invite_id = ?1", [id], |r| r.get(0)).unwrap_or(1);
         if let Ok(s) = account::invite_bundle_sealed(store, id) {
             cache.push((t, s, kind != 1));
@@ -3760,9 +3756,9 @@ fn invite_cache(store: &Store) -> Vec<([u8; 8], Vec<u8>, bool)> {
 /// every listened reusable invite's tag, a drained expired one's too, and the LAN tag its own
 /// bundle fragments travel on (M3 V8; an expired link has none). A reusable invite's bundle never
 /// leaves the inviter except to its anchors (acceptance item 4; orch, 2026-12-09).
-fn private_invite_tags(store: &Store) -> Vec<[u8; 8]> {
+fn private_invite_tags(store: &Store, invites: &[account::OpenInvite]) -> Vec<[u8; 8]> {
     let mut v: Vec<[u8; 8]> = Vec::new();
-    for (id, t, lan, _) in account::open_invites(store).unwrap_or_default() {
+    for &(id, t, lan, _) in invites {
         let kind: i64 = store.conn().query_row("SELECT kind FROM invite WHERE invite_id = ?1", [id], |r| r.get(0)).unwrap_or(1);
         if kind == 2 {
             v.push(t);
@@ -7034,11 +7030,31 @@ impl Live {
         hp_identity::covers::old_tags(&self.store).unwrap_or_default().into_iter().filter(|t| last.contains(&t.epoch)).map(|t| t.tag).collect()
     }
 
+    /// The invites this device listens for. None once it is leaving (M5a §3.4): it answers no
+    /// request any more, and an anchor serves an invite's tag for one client only, so it gives
+    /// them up at once (`DropBundle`, `Unregister`), or the device that takes the reusable links over
+    /// could not put its own bundle there.
+    fn invites(&self) -> Vec<account::OpenInvite> {
+        if self.leave.is_some() {
+            return Vec::new();
+        }
+        account::open_invites(&self.store).unwrap_or_default()
+    }
+
+    /// The open single-use invites made here, by their local ids: those with a knock, an invite
+    /// punch and a bundle on the DHT. As [`Self::invites`], none once it is leaving.
+    fn own_single_use(&self) -> Vec<i64> {
+        if self.leave.is_some() {
+            return Vec::new();
+        }
+        self.store.conn().prepare("SELECT invite_id FROM invite WHERE state = 1 AND kind = 1 AND creator_device_id IS NULL").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default()
+    }
+
     /// This device's tags, each with its cover: the account's, those of the invites it listens on,
     /// and of its joins the reply tag and, while it waits for the bundle, the LAN tag.
     fn load_covers(&self, now: u64) -> Covers {
         let mut c = Covers::load(&self.store, &self.account, outbound::epoch_of(now));
-        for (id, tag, ..) in account::open_invites(&self.store).unwrap_or_default() {
+        for (id, tag, ..) in self.invites() {
             if let Ok((invite, _)) = account::invite_covers(&self.store, id) {
                 c.add(tag, CoverKind::Invite, invite);
             }
@@ -8783,20 +8799,20 @@ mod upkeep_tests {
                 params![&[0xDu8; 32][..], (T0 + 30 * DAY) as i64, inv, T0 as i64],
             )
             .unwrap();
-        let open = invite_cache(&store);
+        let open = invite_cache(&store, &account::open_invites(&store).unwrap());
         assert!(open.len() == 1 && open[0].0 == tag && !open[0].1.is_empty() && open[0].2);
-        assert_eq!(private_invite_tags(&store), vec![tag, lan]);
+        assert_eq!(private_invite_tags(&store, &account::open_invites(&store).unwrap()), vec![tag, lan]);
 
         assert!(run_upkeep(&mut store, &acc, &mut dev, T0 + DAY + 60_000, &mut rng).invites_changed, "the expiry");
-        assert_eq!(invite_cache(&store), vec![(tag, Vec::new(), true)], "the tag stays, without a bundle");
-        assert_eq!(private_invite_tags(&store), vec![tag], "still private; no LAN tag without a bundle");
+        assert_eq!(invite_cache(&store, &account::open_invites(&store).unwrap()), vec![(tag, Vec::new(), true)], "the tag stays, without a bundle");
+        assert_eq!(private_invite_tags(&store, &account::open_invites(&store).unwrap()), vec![tag], "still private; no LAN tag without a bundle");
 
         let life = hp_wire::consts::INVITE_LIFETIME.as_millis() as u64;
         assert!(!run_upkeep(&mut store, &acc, &mut dev, T0 + DAY + life - 60_000, &mut rng).invites_changed);
-        assert_eq!(invite_cache(&store).len(), 1);
+        assert_eq!(invite_cache(&store, &account::open_invites(&store).unwrap()).len(), 1);
         assert!(run_upkeep(&mut store, &acc, &mut dev, T0 + DAY + life, &mut rng).invites_changed, "the end of the drain");
-        assert!(invite_cache(&store).is_empty(), "the entry goes: the anchors drop the tag now");
-        assert!(private_invite_tags(&store).is_empty());
+        assert!(invite_cache(&store, &account::open_invites(&store).unwrap()).is_empty(), "the entry goes: the anchors drop the tag now");
+        assert!(private_invite_tags(&store, &account::open_invites(&store).unwrap()).is_empty());
         assert_eq!(account::contact_state(&store, &[0xD; 32]).unwrap(), Some(true), "the contact itself is left to its own deadline");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
