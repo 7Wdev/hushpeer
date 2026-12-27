@@ -9,7 +9,9 @@
 //!
 //! **A holder may lie.** A piece alone proves nothing; only the whole blob is authenticated. So:
 //! - at most [`SETS_MAX`] sets are collected at once, one per holder, and [`QUEUE_MAX`] first
-//!   pieces wait, which bounds the memory; [`PIECES_IN_MAX`] bounds the traffic;
+//!   pieces wait, which bounds the memory; [`PIECES_IN_MAX`] bounds the traffic, and is given out
+//!   over the search's time ([`SHARES`]): who burns it burns the present minute's only, and an
+//!   honest holder that comes on later has its turn at the next;
 //! - **who is next:** the holder that lied least, then the one that had the fewest places, counting
 //!   those it waits for already. So one that offers many weeks stands behind one that offers its
 //!   first, in the line and when the line is full;
@@ -29,7 +31,8 @@
 //!
 //! *Residual:* a holder is a link, so one that comes back on a new link starts anew. Many links of
 //! one attacker that knows the tags (a mailbox does) can keep an honest holder waiting for
-//! [`GRACE_MS`] per place, and past [`QUEUE_MAX`] out of the line until the next round.
+//! [`GRACE_MS`] per place, or until the next minute's share when they spent this one's, and past
+//! [`QUEUE_MAX`] out of the line until the next round.
 //!
 //! Nothing here logs.
 
@@ -37,6 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hp_crypto::hash;
 use hp_identity::backup::{week_of, Backup, PieceCollector, RecoveryKeys, V2Restore};
+use hp_identity::restore::RESTORE_SEARCH_MS;
 use hp_wire::backup::BackupPiece;
 use hp_wire::consts::{BACKUP_PIECES_MAX, BACKUP_PIECE_DATA_MAX, BACKUP_V2_STEP, RECOVERY_LOOKBACK_WEEKS};
 
@@ -57,6 +61,10 @@ const BACKOFF_MS: u64 = 5_000;
 const BACKOFF_MAX_MS: u64 = 320_000;
 /// Pieces taken in one search (67 MB): 128 of the largest blobs.
 const PIECES_IN_MAX: usize = 128 * BACKUP_PIECES_MAX;
+/// Into how many equal shares that is cut: one at the start and one after each tenth of the search.
+/// What a share leaves goes to the next.
+const SHARES: u64 = 10;
+const SHARE_MS: u64 = RESTORE_SEARCH_MS / SHARES;
 /// The pieces of the smallest blob (§6.2, padding).
 const PIECES_MIN: usize = BACKUP_V2_STEP.div_ceil(BACKUP_PIECE_DATA_MAX);
 /// Holders whose record is kept.
@@ -118,6 +126,9 @@ pub(crate) struct Search {
     /// First pieces of the blobs that opened, and the version 1 copies read.
     opened: BTreeSet<[u8; 32]>,
     pieces_in: usize,
+    /// Shares of [`PIECES_IN_MAX`] given out, and when the last one was.
+    shares: u64,
+    share_ms: u64,
     order: u64,
 }
 
@@ -132,6 +143,8 @@ impl Search {
             holders: BTreeMap::new(),
             opened: BTreeSet::new(),
             pieces_in: 0,
+            shares: 1,
+            share_ms: now,
             order: 0,
         };
         for w in s.week.saturating_sub(RECOVERY_LOOKBACK_WEEKS - 1)..=s.week {
@@ -186,7 +199,14 @@ impl Search {
         for r in self.holders.values_mut() {
             r.wait_until_ms = r.wait_until_ms.min(now.saturating_add(BACKOFF_MAX_MS));
         }
-        while self.pieces_in < PIECES_IN_MAX && self.fill(keys, now) {}
+        // counted, not taken from the clock's distance to the start: no share is lost or given twice
+        self.share_ms = self.share_ms.min(now);
+        while self.shares < SHARES && now.saturating_sub(self.share_ms) >= SHARE_MS {
+            self.shares += 1;
+            self.share_ms += SHARE_MS;
+        }
+        let most = PIECES_IN_MAX * self.shares as usize / SHARES as usize;
+        while self.pieces_in < most && self.fill(keys, now) {}
         let mut out = Vec::new();
         for s in &mut self.sets {
             let mut ask = Vec::new();
@@ -273,9 +293,13 @@ impl Search {
     }
 
     fn record_mut(&mut self, h: Holder) -> &mut Record {
-        // one forgotten here starts anew; `PIECES_IN_MAX` still ends the search's traffic
-        if self.holders.len() >= HOLDERS_MAX && !self.holders.contains_key(&h) {
-            self.holders.pop_first();
+        // one forgotten here starts anew, so the one with the fewest lies goes, the oldest link of
+        // these; `PIECES_IN_MAX` still ends the search's traffic
+        if self.holders.len() >= HOLDERS_MAX
+            && !self.holders.contains_key(&h)
+            && let Some(&k) = self.holders.iter().min_by_key(|(_, r)| r.lies).map(|(k, _)| k)
+        {
+            self.holders.remove(&k);
         }
         self.holders.entry(h).or_default()
     }

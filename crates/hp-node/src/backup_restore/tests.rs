@@ -500,6 +500,13 @@ fn the_holders_records_are_bounded() {
     }
     assert_eq!(s.s.holders.len(), HOLDERS_MAX);
     assert_eq!(s.s.record(2 * HOLDERS_MAX as u64 - 1).lies, 1, "the newest stay");
+    // who lied more than the others is not forgotten for new links
+    let liar = s.s.holders.keys().next().copied().unwrap();
+    s.s.lied(liar, s.now);
+    for h in 0..HOLDERS_MAX as u64 {
+        s.s.lied(10_000 + h, s.now);
+    }
+    assert_eq!((s.s.holders.len(), s.s.record(liar).lies), (HOLDERS_MAX, 2));
 }
 
 /// Two links that hold the places for a post do not keep the third from it.
@@ -568,37 +575,95 @@ fn a_link_that_goes_down_frees_its_place_and_its_record() {
     assert!(!s.has_place(1) && !s.waits(1) && s.s.holders.is_empty());
 }
 
+/// `n` new links of one liar, from `h` on: each offers a blob of its own that knows `big`'s tags.
+fn liars(s: &mut S, h: &mut Holder, n: usize, big: &[Vec<u8>]) {
+    for _ in 0..n {
+        *h += 1;
+        let mut p0 = big[0].clone();
+        p0[20..28].copy_from_slice(&h.to_be_bytes());
+        s.offer(*h, W, &[p0]);
+    }
+}
+
+/// A liar on new links takes all that the search gives at this moment.
+fn burn(s: &mut S, h: &mut Holder, big: &[Vec<u8>]) {
+    loop {
+        liars(s, h, QUEUE_MAX, big);
+        let in_place: Vec<Holder> = s.s.sets.iter().map(|x| x.holder).collect();
+        if in_place.is_empty() {
+            return;
+        }
+        for g in in_place {
+            assert!(s.asked[&g].len() <= ASK_WINDOW);
+            assert!(s.serve(g, W, big, 99).is_none());
+            assert!(s.s.sets.len() * big.len() + s.s.queue.len() <= SETS_MAX * BACKUP_PIECES_MAX + QUEUE_MAX);
+        }
+    }
+}
+
 /// What an attacker with as many links as it likes can make the search hold and take.
 #[test]
 fn the_memory_and_the_traffic_are_bounded() {
     let mut s = S::new();
-    let mut most = 0;
     let big = post(1, W, 12_000);
-    let mut h = 100u64;
-    let mut taken = 0usize;
-    while s.s.pieces_in < PIECES_IN_MAX {
-        // each link offers its own blob, sends all of it but the last piece right, then a bad one
-        for _ in 0..40 {
-            h += 1;
-            let mut p0 = big[0].clone();
-            p0[20..28].copy_from_slice(&h.to_be_bytes());
-            s.offer(h, W, &[p0]);
-        }
-        let held = |s: &S| s.s.sets.len() * big.len() + s.s.queue.len();
-        most = most.max(held(&s));
-        let in_place: Vec<Holder> = s.s.sets.iter().map(|x| x.holder).collect();
-        for g in in_place {
-            assert!(s.asked[&g].len() <= ASK_WINDOW);
-            let before = s.s.pieces_in;
-            assert!(s.serve(g, W, &big, 99).is_none());
-            taken += s.s.pieces_in - before;
-        }
-        assert!(taken <= PIECES_IN_MAX + SETS_MAX * BACKUP_PIECES_MAX);
+    let mut h = 100;
+    let share = PIECES_IN_MAX / SHARES as usize;
+    let over = SETS_MAX * BACKUP_PIECES_MAX;
+    for n in 1..=SHARES as usize {
+        burn(&mut s, &mut h, &big);
+        assert!((n * share..n * share + over).contains(&s.s.pieces_in), "{} pieces after share {n}", s.s.pieces_in);
+        s.wait(SHARE_MS - 1);
+        assert!(s.s.sets.is_empty(), "nothing before the next share");
+        s.wait(1);
     }
-    assert!(most <= SETS_MAX * BACKUP_PIECES_MAX + QUEUE_MAX, "{most} pieces held");
     assert!(s.s.holders.len() <= HOLDERS_MAX);
-    s.s.sets.clear();
-    s.wait(GRACE_MS);
+    s.s.queue.clear();
+    s.wait(RESTORE_SEARCH_MS);
     s.offer(1, W, &big);
     assert!(s.s.sets.is_empty(), "no more after {PIECES_IN_MAX} pieces");
+}
+
+/// A liar that spends all it is given in the first minute does not end the search for an honest
+/// holder that comes on in the second (issue #1, 8122570068).
+#[test]
+fn a_liar_that_burns_the_traffic_does_not_shut_out_one_that_comes_later() {
+    let mut s = S::new();
+    let (big, good) = (post(1, W, 12_000), post(2, W, 3));
+    let mut h = 100;
+    burn(&mut s, &mut h, &big);
+    s.wait(SHARE_MS / 2);
+    burn(&mut s, &mut h, &big);
+    // the liar's links are gone, and it offers no more than the line can hold beside the honest one
+    for g in 100..=h {
+        s.s.gone(g);
+    }
+    s.asked.clear();
+    s.wait(SHARE_MS / 2 - 1);
+    s.offer(1, W, &good);
+    assert!(!s.has_place(1) && s.waits(1));
+    liars(&mut s, &mut h, QUEUE_MAX, &big);
+    assert!(s.waits(1), "it came first");
+    s.wait(1);
+    assert!(s.has_place(1), "its turn is the next share's");
+    assert_eq!(seq(s.serve(1, W, &good, 99)), Some(2));
+}
+
+/// What a quiet minute leaves is there later, and a clock set back or ahead gives no share twice.
+#[test]
+fn the_shares_add_up_whatever_the_clock_does() {
+    let mut s = S::new();
+    let big = post(1, W, 12_000);
+    let mut h = 100;
+    let share = PIECES_IN_MAX / SHARES as usize;
+    let over = SETS_MAX * BACKUP_PIECES_MAX;
+    s.wait(3 * SHARE_MS);
+    burn(&mut s, &mut h, &big);
+    assert!((4 * share..4 * share + over).contains(&s.s.pieces_in), "{}", s.s.pieces_in);
+    // an hour back: the next share comes after a share's time, not after an hour
+    s.now -= 3_600_000;
+    s.asks();
+    assert!(s.s.sets.is_empty());
+    s.wait(SHARE_MS);
+    burn(&mut s, &mut h, &big);
+    assert!((5 * share..5 * share + over).contains(&s.s.pieces_in), "{}", s.s.pieces_in);
 }
