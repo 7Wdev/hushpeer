@@ -611,14 +611,17 @@ fn setting_u64(conn: &Connection, key: &str) -> Result<Option<u64>> {
 }
 
 /// Whether the choice is due (§5.2): a day after the last one here (`MAILBOX_CHOICE_EVERY`), an
-/// ask unanswered for `MAILBOX_ANSWER_WAIT`, or an active mailbox silent for
-/// `MAILBOX_UNREACHABLE`. The driver runs it on the own device [`mailbox::chooser`] names.
+/// ask unanswered for `MAILBOX_ANSWER_WAIT`, an active mailbox silent for
+/// `MAILBOX_UNREACHABLE`, or a mailbox that the user has excluded since. The driver runs it on the own device [`mailbox::chooser`] names.
 pub fn choice_due(store: &Store, now_ms: u64) -> Result<bool> {
     if setting_u64(store.conn(), SETTING_CHOICE)?.is_none_or(|last| due(last, ms(MAILBOX_CHOICE_EVERY), now_ms)) {
         return Ok(true);
     }
     for m in account::current_mailboxes(store)? {
         if !m.active && due(m.since_ms, ms(MAILBOX_ANSWER_WAIT), now_ms) {
+            return Ok(true);
+        }
+        if is_excluded(store, &m.account_id)? {
             return Ok(true);
         }
         if m.active && silent(presence(store.conn(), &m.account_id)?.as_ref(), now_ms) {
@@ -795,6 +798,11 @@ pub fn on_answer_in(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: 
 pub fn set_excluded(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, acc: &Acc, excluded: bool, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<()> {
     syncstore::make_op(store, hk, own, SyncBody::MailboxExclude { account_id: *acc, excluded }, now_ms, rng)?;
     Ok(())
+}
+
+/// Whether the user excluded `acc` from being a mailbox ([`set_excluded`]).
+pub fn is_excluded(store: &Store, acc: &Acc) -> Result<bool> {
+    Ok(store.conn().query_row("SELECT 1 FROM mailbox_exclude WHERE account_id = ?1", [&acc[..]], |_| Ok(())).optional()?.is_some())
 }
 
 /// The `mailbox_own` row of `slot` as its sync body, `None` for an empty slot.

@@ -269,6 +269,8 @@ impl Engine {
                     c,
                     Command::ShowPhrase
                         | Command::ListConversations
+                        | Command::ListOwnDevices
+                        | Command::ListMailboxes
                         | Command::LoadMessages { .. }
                         | Command::Stats
                         | Command::FetchPreview { .. }
