@@ -2036,6 +2036,7 @@ impl Engine {
                     {
                         let tag = live.next_tag;
                         live.next_tag += 1;
+                        live.own_only(now);
                         let evs = live.dev.deliver_flow(tag, env, now, &mut *self.plat.rng);
                         match evs.iter().find_map(|e| if let SEv::Recv { result, .. } = e { Some(*result) } else { None }) {
                             Some("ok" | "held") => {
@@ -5091,6 +5092,7 @@ impl Live {
                     // the pending objects from that account, or from the link (M1b §6.4)
                     let before = self.no_room_by.get(&bundle_id).copied().unwrap_or_default();
                     let from = rl.map_or(before, |l| self.bound.get(&l).map_or(Bringer::Link(l), |k| Bringer::Account(k.0)));
+                    self.own_only(now);
                     let mut evs = self.dev.deliver_on(tag, &envelope[..], now, rng, from, under);
                     self.dirty = true;
                     // M5a §3.4: once a leaving device's manifest is out, what it reads it can hand
@@ -5152,6 +5154,14 @@ impl Live {
         }
     }
 
+    /// M5a §3.4: a leaving device that has waited `BUNDLE_MAX_LIFETIME` for its manifest to go takes
+    /// nothing new from contacts (`Device::own_only`): otherwise one who keeps writing would hold
+    /// the leave up for good, with a forward or a receipt's copy for the own devices each time. Read
+    /// from the store, so it holds after a restart.
+    fn own_only(&mut self, now: u64) {
+        self.dev.own_only = self.leave.as_ref().is_some_and(|l| !l.out) && leave::late(&self.store, &self.account, now).unwrap_or(false);
+    }
+
     fn pending_session(&mut self, evs: Vec<SEv>, now: u64) {
         let (tx, _rx) = mpsc::unbounded_channel();
         self.session_events(evs, &tx, now);
@@ -5160,6 +5170,9 @@ impl Live {
     /// The session layer's events.
     fn session_events(&mut self, evs: Vec<SEv>, api_ev: &mpsc::UnboundedSender<Event>, now: u64) {
         let own = self.account.account_id;
+        // M5a §3.4: a device that takes nothing new from contacts any more tells them of nothing
+        // either: a receipt has a copy for each own device, which the leave would wait for again
+        let quiet = self.dev.own_only || self.leave.as_ref().is_some_and(|l| l.out);
         // a setup acks the bundles of one day only; the others of it are got without an ack
         let acked: BTreeSet<([u8; 8], [u8; 8])> = evs.iter().filter_map(|e| if let SEv::FragmentAck { object_id, slot0: Some(t), .. } = e { Some((*object_id, *t)) } else { None }).collect();
         for (object, slot0) in acked {
@@ -5224,7 +5237,7 @@ impl Live {
                     }
                     // a receipt also for the objects that the contact sends until it has one
                     // (M1a §5.4, `idsent`)
-                    if crate::idsent::needs_receipt(obj.ctype) && direct_dev.is_some() {
+                    if crate::idsent::needs_receipt(obj.ctype) && direct_dev.is_some() && !quiet {
                         let r = self.receipts.entry(conv).or_insert((now, Vec::new()));
                         r.1.push(id);
                     }
@@ -5235,7 +5248,7 @@ impl Live {
                         self.identity.push(control_op(conv, &obj, sender_dev, from_peer));
                         continue;
                     }
-                    if view::is_shown(obj.ctype) && !self.leave.as_ref().is_some_and(|l| l.out) {
+                    if view::is_shown(obj.ctype) && !quiet {
                         let r = self.receipts.entry(conv).or_insert((now, Vec::new()));
                         r.1.push(id);
                     }
@@ -5339,7 +5352,7 @@ impl Live {
                 // M1a §5.4: it came again, so its sender has no receipt: the first one was lost
                 SEv::Again { device, conv, ctype: ct, id } => {
                     self.id_shown.insert((conv, device));
-                    if crate::idsent::needs_receipt(ct) {
+                    if crate::idsent::needs_receipt(ct) && !quiet {
                         let r = self.receipts.entry(conv).or_insert((now, Vec::new()));
                         if !r.1.contains(&id) {
                             r.1.push(id);

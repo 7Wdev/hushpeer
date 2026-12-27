@@ -371,6 +371,11 @@ pub struct Device {
     /// Blocked accounts (M1a §8.5): their messages are dropped after decryption and before
     /// anything is stored.
     pub blocked: BTreeSet<[u8; 32]>,
+    /// M5a §3.4: this device is leaving its account and takes nothing new from others any more: a
+    /// message or a session set-up that isn't of the own account is `refused` with nothing changed
+    /// and no ack, so its sender keeps it. A content whose pointer was taken before still
+    /// completes. Set by the driver; not serialised.
+    pub own_only: bool,
     /// M5a §4.5 rule A: contact devices that a forward may name besides those of the contacts'
     /// current manifests: the devices of the manifests this device got with its link, which a
     /// newer manifest has dropped since. Set by the driver from the store; not serialised.
@@ -553,6 +558,7 @@ impl Device {
             graphs: BTreeMap::new(),
             changed: BTreeSet::new(),
             decrypted: 0,
+            own_only: false,
             blocked: BTreeSet::new(),
             link_devices: BTreeSet::new(),
             dropped_blocked: 0,
@@ -2140,6 +2146,7 @@ impl Device {
                         ev.push(Event::Recv { tag, result: "undecryptable" })
                     }
                     Err(SessionError::NoRoom) => ev.push(Event::Recv { tag, result: "HoldFull" }),
+                    Err(SessionError::NotTaken) => ev.push(Event::Recv { tag, result: "refused" }),
                     Err(_) if !hold => ev.push(Event::Recv { tag, result: "undecryptable" }),
                     Err(_) => {
                         // no session opened it: hold (§6.5)
@@ -2271,6 +2278,8 @@ impl Device {
                     Hold::Full => "HoldFull",
                 }
             }
+            // (an invite's requester is another account, whatever its body says)
+            Ok(Ok(o)) if self.own_only && (o.body.is_some() || o.session.peer_account != self.account) => "refused",
             Ok(Ok(o)) => {
                 ev.extend(rec);
                 for i in (0..FRAGMENTS_MAX as u8).filter(|i| frags.1.has(*i)) {
@@ -2337,6 +2346,9 @@ impl Device {
             // it comes again once the claim is settled (M1b §6.3)
             if self.unproven.contains_key(&acc) && !self.kept_room(&sid, &dm) {
                 return Err(SessionError::NoRoom);
+            }
+            if self.own_only && acc != self.account {
+                return Err(SessionError::NotTaken);
             }
             ev.extend(rec);
             ev.push(Event::Ack { tag: Some(tag), ack, slot0 });

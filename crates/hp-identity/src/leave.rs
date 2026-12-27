@@ -151,9 +151,8 @@ pub fn waiting(store: &Store, account: &Account, now_ms: u64) -> Result<Waiting>
         params![&own[..], &me[..]],
         |r| r.get(0),
     )?;
-    let since: i64 = c.query_row("SELECT received_ms FROM manifest WHERE account_id = ?1", [&own[..]], |r| r.get(0))?;
-    let life = BUNDLE_MAX_LIFETIME.as_millis() as u64;
-    let long = crate::due::due(since.max(0) as u64, life, now_ms);
+    let (since, life) = (since(c, own)?, BUNDLE_MAX_LIFETIME.as_millis() as u64);
+    let long = late(store, account, now_ms)?;
     out.may_go = complete && (long || (out.devices.is_empty() && out.messages == 0));
     if out.may_go {
         // it reads every message, so not while it waits
@@ -167,6 +166,18 @@ pub fn waiting(store: &Store, account: &Account, now_ms: u64) -> Result<Waiting>
         )?;
     }
     Ok(out)
+}
+
+/// When the leave began: the own manifest that stands was stored by [`commit`].
+fn since(c: &Connection, own: &[u8; 32]) -> Result<i64> {
+    Ok(c.query_row("SELECT received_ms FROM manifest WHERE account_id = ?1", [&own[..]], |r| r.get(0))?)
+}
+
+/// Whether a leave that began ([`leaving`]) has waited `BUNDLE_MAX_LIFETIME`: from then on this
+/// device takes nothing new from contacts, so that what it has to hand on comes to an end.
+pub fn late(store: &Store, account: &Account, now_ms: u64) -> Result<bool> {
+    let since = since(store.conn(), &account.account_id)?;
+    Ok(crate::due::due(since.max(0) as u64, BUNDLE_MAX_LIFETIME.as_millis() as u64, now_ms))
 }
 
 /// Keeps what the others lacked when the manifest went to them (`w`), for the app, also after a

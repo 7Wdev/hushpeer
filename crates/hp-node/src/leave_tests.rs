@@ -383,6 +383,11 @@ fn rows_in(s: &Store, table: &str) -> i64 {
     s.conn().query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap()
 }
 
+/// The text messages of contacts and of this account.
+fn texts(s: &Store) -> i64 {
+    s.conn().query_row("SELECT count(*) FROM message WHERE content_type = ?1", [ctype::TEXT], |r| r.get(0)).unwrap()
+}
+
 /// The whole leave: refused commands, the wait for a message and an own bundle, the manifest to the
 /// own devices alone, N's takeover (manifest, then set), no ack by E any more, the receipt, and the
 /// end.
@@ -595,6 +600,137 @@ fn what_expires_while_a_leave_waits_goes_again() {
     w.e.acked(&own);
     w.e.step(late + 500);
     assert_eq!(w.e.waits().last(), Some(&(vec![], 1, true)), "B never had it");
+    w.end();
+}
+
+/// A contact that never stops writing doesn't hold a leave up (Stand-in, issue #1, 8116426101): N is
+/// new and B doesn't know it yet, so everything B writes reaches E alone and is E's to hand on.
+/// Three days after the leave began E takes nothing new from B. What it took before is at N when the
+/// manifest goes, and what it did not take is still B's: N gets that by B's re-send (§4.5 rule B),
+/// so between them nothing is lost.
+#[test]
+fn a_contact_who_keeps_writing_does_not_hold_a_leave_up() {
+    const EVERY: u64 = 20 * 60_000;
+    let mut w = world("lv-chatty", 161);
+    let (own, e_id, n_id) = (w.own, w.e_id, w.n_id);
+    w.e.store().conn().execute("INSERT OR IGNORE INTO forward_watch (new_device, account_id, device_id, since_ms) VALUES (?1, ?2, ?3, ?4)", params![&n_id[..], &B[..], &BD[..], NOW as i64]).unwrap();
+    w.leave();
+    let (mut kept, mut taken, mut out_at) = (Vec::new(), 0, None);
+    let (mut on_the_way, mut waits) = (Vec::new(), Vec::new());
+    let mut now = NOW;
+    while now < NOW + 73 * 3_600_000 {
+        now += EVERY;
+        // what E sent N at the step before arrives, and is acknowledged
+        w.n.at.0.store(now, Ordering::SeqCst);
+        w.e.at.0.store(now, Ordering::SeqCst);
+        w.n.take(&on_the_way);
+        w.e.acked(&own);
+        let c = ContentObject { ctype: ctype::TEXT, sent_ms: now, parents: vec![], payload: format!("at {now}").into_bytes() }.encode().unwrap();
+        let evs = w.b.send_content(&own, &ContentObject::decode(&c).unwrap(), now, &mut w.rng).unwrap();
+        let env: Vec<[u8; ENVELOPE_LEN]> = evs.iter().filter_map(|e| if let SEv::Emit { envelope, to: Some(t) } = e { (t.device == e_id).then_some(*envelope) } else { None }).collect();
+        if w.e.take(&env) {
+            taken += 1;
+        } else {
+            kept.push(c);
+        }
+        w.e.step(now);
+        let rows = w.e.sent();
+        on_the_way = w.for_own(&rows, &n_id);
+        assert!(w.at_b(&rows).iter().all(|(ct, _)| *ct != ctype::MANIFEST), "B hears nothing of the leave from E");
+        waits.extend(w.e.waits());
+        if w.e.eng.live.as_ref().unwrap().leave.as_ref().unwrap().out {
+            out_at = Some(now);
+            break;
+        }
+    }
+    let out_at = out_at.expect("the manifest goes although B keeps writing");
+    assert!(out_at >= NOW + 3 * DAY, "until then it takes what B writes, and hands it on");
+    assert_eq!((waits.first(), waits.last()), (Some(&(vec![n_id], 0, false)), Some(&(vec![], 0, true))), "the app hears what it always hears");
+    // each of B's messages is at N, or B has no ack for it
+    assert!(taken >= 3 * DAY / EVERY - 1 && !kept.is_empty(), "{taken} taken, {} not", kept.len());
+    assert_eq!(texts(w.n.store()), taken as i64);
+    assert_eq!(texts(w.e.store()), taken as i64, "E keeps nothing that it did not acknowledge");
+    // N takes the manifest and B learns of it from N; then B sends N what nobody acknowledged
+    w.n.take(&on_the_way);
+    w.n.step(now + 1000);
+    let rows = w.n.sent();
+    assert_eq!(has(&w.at_b(&rows), ctype::MANIFEST), 1);
+    let mut again = Vec::new();
+    for c in &kept {
+        let evs = w.b.resend_to(&own, c, &[n_id], now + 1000, &mut w.rng).unwrap();
+        again.extend(evs.iter().filter_map(|e| if let SEv::Emit { envelope, .. } = e { Some(*envelope) } else { None }));
+    }
+    assert!(w.n.take(&again), "N acknowledges them");
+    assert_eq!(texts(w.n.store()), (taken + kept.len() as u64) as i64, "nothing is lost");
+    w.end();
+}
+
+/// The same three days over, seen in detail: a contact's message and set-up change nothing at E, not
+/// after a restart either, while what own devices send still goes in; a content whose pointer was
+/// acknowledged before still comes in and goes to N; and `EraseNow` still ends the leave.
+#[test]
+fn after_three_days_a_leaver_takes_only_what_its_own_devices_send() {
+    let mut w = world("lv-late", 162);
+    let (own, e_id, n_id) = (w.own, w.e_id, w.n_id);
+    let to_e = |evs: Vec<SEv>| -> Vec<[u8; ENVELOPE_LEN]> { evs.iter().filter_map(|e| if let SEv::Emit { envelope, to } = e { to.as_ref().is_none_or(|t| t.device == e_id).then_some(*envelope) } else { None }).collect() };
+    let text = |t: &str, at: u64| ContentObject { ctype: ctype::TEXT, sent_ms: at, parents: vec![], payload: t.as_bytes().to_vec() };
+    w.e.store().conn().execute("INSERT OR IGNORE INTO forward_watch (new_device, account_id, device_id, since_ms) VALUES (?1, ?2, ?3, ?4)", params![&n_id[..], &B[..], &BD[..], NOW as i64]).unwrap();
+    w.leave();
+    // N is behind: nobody has everything, so the leave waits on
+    w.e.store().conn().execute("INSERT INTO own_rebuild (device_id) VALUES (?1)", [&n_id[..]]).unwrap();
+    w.e.store().conn().execute("INSERT INTO own_aks_lag (device_id, tag_key_sealed, manifest_version, sent_ms) VALUES (?1, x'01', 1, ?2)", params![&n_id[..], i64::MAX]).unwrap();
+    // a long message: its pointer is in, its chunks are still on their way
+    let long = to_e(w.b.send_content(&own, &text(&"long ".repeat(400), NOW), NOW, &mut w.rng).unwrap());
+    let pointer: Vec<_> = long.iter().filter(|e| matches!(hp_wire::session::Envelope::decode(&e[..]), Ok(hp_wire::session::Envelope::Ratchet(_)))).copied().collect();
+    let chunks: Vec<_> = long.iter().filter(|e| matches!(hp_wire::session::Envelope::decode(&e[..]), Ok(hp_wire::session::Envelope::Chunk(_)))).copied().collect();
+    assert!(pointer.len() == 1 && !chunks.is_empty() && long.len() == 1 + chunks.len());
+    w.e.at.0.store(NOW + 1000, Ordering::SeqCst);
+    assert!(w.e.take(&pointer), "acknowledged: B counts it as arrived");
+    let just = to_e(w.b.send_content(&own, &text("just in time", NOW), NOW, &mut w.rng).unwrap());
+    w.e.step(NOW + 3 * DAY - 1000);
+    assert!(w.e.take(&just));
+    let _ = (w.e.events(), w.e.sent());
+
+    for restarted in [false, true] {
+        let now = NOW + 3 * DAY + 1000 + u64::from(restarted) * 1000;
+        if restarted {
+            w.restart(false, now);
+        }
+        w.e.step(now);
+        assert!(!w.e.eng.live.as_ref().unwrap().leave.as_ref().unwrap().out);
+        if restarted {
+            assert_eq!(w.e.waits(), [(vec![n_id], 0, false)], "the app hears what it always hears");
+        }
+        let (texts_e, sessions) = (texts(w.e.store()), rows_in(w.e.store(), "session"));
+        let late = to_e(w.b.send_content(&own, &text("too late", now), now, &mut w.rng).unwrap());
+        assert!(!w.e.take(&late), "no ack");
+        // a new device of B's account sets up a session
+        let known: Vec<Known> = w.b.known.iter().filter(|k| k.device_id == e_id).cloned().collect();
+        let mut b2 = Device::new(B, BD, XWingSecretKey::from_seed(SecretBytes::from_array([4; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([5; 32])));
+        b2.known = known.clone();
+        let setup = to_e(b2.setup(&known[0], None, now, &mut w.rng).unwrap());
+        assert!(!setup.is_empty() && !w.e.take(&setup));
+        assert_eq!((texts(w.e.store()), rows_in(w.e.store(), "session")), (texts_e, sessions), "nothing of B's is stored");
+        // an own device's op goes in, and is acknowledged
+        let label = format!("new {restarted}");
+        w.n.at.0.store(now, Ordering::SeqCst);
+        w.n.command(20, Command::SendText { conv: ConvId(conv_of(&B)), text: label, reply_to: None, preview: None });
+        let rows = w.n.sent();
+        assert!(w.e.take(&w.for_own(&rows, &e_id)));
+        assert_eq!(texts(w.e.store()), texts_e + 1);
+    }
+    // the rest of the long message: B will not send it again, so it is E's to hand on
+    let _ = w.e.sent();
+    w.e.take(&chunks);
+    w.e.step(NOW + 3 * DAY + 4000);
+    let rows = w.e.sent();
+    w.n.at.0.store(NOW + 3 * DAY + 4000, Ordering::SeqCst);
+    let before = texts(w.n.store());
+    w.n.take(&w.for_own(&rows, &n_id));
+    assert_eq!(texts(w.n.store()), before + 1, "N has it");
+    assert!(w.at_b(&rows).is_empty(), "and B gets no receipt for it: its copies would be waited for");
+    w.e.command(9, Command::EraseNow { auth: Secret::new("passphrase".into()) });
+    assert!(w.e.events().iter().any(|e| matches!(e, Event::Left)) && w.e.eng.live.is_none());
     w.end();
 }
 
