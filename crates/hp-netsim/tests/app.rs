@@ -1366,8 +1366,11 @@ fn a_restored_device_is_given_the_backup_by_a_mailbox() {
     let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
     let keys = RecoveryKeys::derive(&words.with_words(hp_crypto::bip39::seed_from_mnemonic).expect("the phrase"));
     let r_id = r.peek(|s| hp_identity::Account::load(s).unwrap().account_id);
-    // the mailbox is chosen after a start
-    let mut a = App::reopen(a.stop());
+    // the first choice ran before there was a contact, and the next comes a day later: as if that
+    // day were over
+    let saved = a.stop();
+    saved.peek(|s| s.conn().execute("DELETE FROM settings WHERE key = 'mailbox_choice_ms'", []).unwrap());
+    let mut a = App::reopen(saved);
     a.wait(30, "A started again", |e| matches!(e, Event::Started { .. }).then_some(()));
     a.until_store(300, "R as A's mailbox", |s| hp_identity::account::current_mailboxes(s).ok()?.iter().any(|m| m.active && m.account_id == r_id).then_some(()));
     let week = || hp_identity::backup::week_of(SystemClock.now_ms());
