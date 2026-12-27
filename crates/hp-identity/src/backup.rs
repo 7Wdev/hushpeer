@@ -29,7 +29,7 @@ pub const PLAIN_MAX: usize = INVITE_BUNDLE_MAX - NONCE_LEN - TAG_LEN;
 /// The backup week of a time: whole weeks since the Unix epoch, starting on Mondays (the epoch was
 /// a Thursday). Provisional reading of P2's "ISO week": a week count does not wrap at the year.
 pub fn week_of(now_ms: u64) -> u32 {
-    ((now_ms / 86_400_000 + 3) / 7) as u32
+    u32::try_from((now_ms / 86_400_000 + 3) / 7).unwrap_or(u32::MAX)
 }
 
 /// The keys of the backup, derived from the root seed. Holds secrets: neither `Clone` nor `Debug`.

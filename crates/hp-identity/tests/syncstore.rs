@@ -2281,8 +2281,9 @@ fn a_device_whose_clock_is_a_year_ahead_holds_up_nobodys_posts() {
     let week = hp_identity::backup::week_of(T0);
     let year = T0 + 52 * WEEK_MS;
     at_n(&mut p, OpId { counter: 10, device_id: e_id }, posted(year), T0);
-    // a time after its own week, or past what the store can hold
-    for posted_ms in [year, u64::MAX] {
+    // a time after its own week, one whose week is past what a week number holds, or one past what
+    // the store can hold
+    for posted_ms in [year, T0 + (1 << 32) * WEEK_MS, u64::MAX] {
         at_n(&mut p, OpId { counter: 11, device_id: e_id }, SyncBody::BackupPosted { week, posted_ms }, T0);
     }
     at_n(&mut p, OpId { counter: 12, device_id: e_id }, posted(T0 + 2 * WEEK_MS), T0);
