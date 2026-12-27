@@ -32,7 +32,10 @@ impl StoreError {
     /// The disk (or this user's part of it) is full.
     pub fn is_full(&self) -> bool {
         match self {
-            Self::Sql(rusqlite::Error::SqliteFailure(e, _)) => e.code == rusqlite::ErrorCode::DiskFull,
+            Self::Sql(rusqlite::Error::SqliteFailure(e, _)) => {
+                // the WAL's index has an error of its own
+                e.code == rusqlite::ErrorCode::DiskFull || e.extended_code == rusqlite::ffi::SQLITE_IOERR_SHMSIZE
+            }
             Self::Io(e) => matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded),
             _ => false,
         }

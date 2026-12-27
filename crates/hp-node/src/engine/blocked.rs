@@ -5,9 +5,13 @@
 //! memory are that step's: whatever were sealed now would follow messages that no store knows and
 //! nobody was sent. So nothing new happens meanwhile (`Live::blocked`): no command that writes, no
 //! upkeep, no bundle opened, and no frame leaves.
+//!
+//! On a full disk the store gives up its reserve (M1a §2.9), and the step is written with that room.
+//! The same rules hold from then on until the reserve is there again, but what removes something is
+//! still carried out and written: a delete, a block, a revocation, an expiry.
 
 use super::*;
-use hp_wire::consts::{BLOCKED_INPUTS_MAX, GIVEN_PER_STEP};
+use hp_wire::consts::{BLOCKED_INPUTS_MAX, GIVEN_PER_STEP, STORE_RESERVE_EVERY};
 use hp_wire::devlink::CHANNEL_DEVLINK;
 
 /// What one commit writes, and the frames that wait for it.
@@ -62,6 +66,8 @@ pub(super) fn to_session(dev: &Device, r: &OutRow) -> bool {
 pub(super) struct Blocked {
     /// Carried out once it does, in this order.
     later: Vec<EngineInput>,
+    /// The disk is full: it ends only once the reserve could be written again.
+    full: bool,
 }
 
 impl Blocked {
@@ -124,27 +130,88 @@ impl Engine {
     pub(super) fn not_written(&mut self, step: Box<Step>, e: &hp_store::StoreError) {
         let Some(live) = self.live.as_mut() else { return };
         live.unwritten = Some(step);
+        self.block("commit", e);
+        let Some(live) = self.live.as_mut() else { return };
+        live.tell_held(&self.ev);
+    }
+
+    /// The storage is blocked from now on, if it isn't yet: `what` failed with `e`.
+    fn block(&mut self, what: &str, e: &hp_store::StoreError) {
+        let Some(live) = self.live.as_mut() else { return };
         if live.blocked.is_none() {
-            live.blocked = Some(Blocked::default());
             let _ = self.ev.send(Event::StorageBlocked { on: true });
-            err(&self.ev, None, ErrorKind::Storage, &format!("commit: {e:?}"));
+            err(&self.ev, None, ErrorKind::Storage, &format!("{what}: {e:?}"));
             // no timer runs meanwhile, and nobody's typing is heard
             for (p, _) in live.typing_rx.drain() {
                 let _ = self.ev.send(Event::Typing { conv: ConvId(conv_of(&p)), on: false });
             }
         }
-        // M5a §3.2, R1 (orch): a revocation whose manifest step waits; its command is told once
-        if live.aks_held
-            && let Some((cmd @ Some(_), _)) = live.revoke_answer.as_mut()
-        {
-            err(&self.ev, cmd.take(), ErrorKind::Storage, "the revocation is stored, its manifest not yet queued: the commit is retried");
+        live.blocked.get_or_insert_default().full |= e.is_full();
+    }
+
+    /// Whether `e` says that the disk is full and the reserve's room is free now.
+    pub(super) fn use_reserve(&mut self, e: &hp_store::StoreError) -> bool {
+        let Some(live) = self.live.as_mut().filter(|_| e.is_full()) else { return false };
+        let freed = live.store.free_reserve();
+        if freed {
+            live.reserve_ms = self.plat.clock.now_ms();
+            self.block("the disk is full", e);
+        }
+        freed
+    }
+
+    /// The reserve is made if it is missing, and it is tried only so often. `None`: not now.
+    fn try_reserve(&mut self, now: u64) -> Option<Result<(), hp_store::StoreError>> {
+        let live = self.live.as_mut()?;
+        if now < live.reserve_ms.saturating_add(STORE_RESERVE_EVERY.as_millis() as u64) {
+            return None;
+        }
+        live.reserve_ms = now;
+        Some(if live.store.has_reserve() { Ok(()) } else { live.store.make_reserve(&mut *self.plat.rng) })
+    }
+
+    /// Whether the disk has no room for the reserve: then this node adds nothing to it (M1a §2.9).
+    pub(super) fn no_reserve(&mut self, now: u64) -> bool {
+        match self.try_reserve(now) {
+            Some(Err(e)) if e.is_full() => {
+                self.block("no room for the reserve", &e);
+                true
+            }
+            Some(Err(e)) => {
+                trace(format_args!("no reserve: {e:?}"));
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// What a commit on a full disk releases: what the app sees, and the identity work of the
+    /// objects it stored. Nothing leaves.
+    pub(super) fn released_on_full(&mut self, fx: Vec<Effect>, now: u64) {
+        let Some(live) = self.live.as_mut() else { return };
+        for f in fx {
+            live.emit_effect(&f, &self.ev);
+        }
+        let mut refresh = false;
+        for op in std::mem::take(&mut live.identity) {
+            refresh |= live.identity_op(op, now, &mut *self.plat.rng, &self.ev);
+        }
+        if refresh {
+            self.refresh_contacts();
+            self.refresh_extra_tags();
+        }
+        if let Some(live) = self.live.as_mut() {
+            live.drop_stale_bindings(now, &mut *self.plat.rng);
+            if live.dirty || !live.out.is_empty() {
+                let _ = self.me.send(EngineInput::Tick);
+            }
         }
     }
 
     /// The step that waited is written: what links did meanwhile, before anything is released.
     pub(super) fn storage_back(&mut self, now: u64) -> Vec<EngineInput> {
         let Some(live) = self.live.as_mut() else { return Vec::new() };
-        let Some(b) = live.blocked.take() else { return Vec::new() };
+        let Some(b) = live.blocked.take_if(|b| !b.full) else { return Vec::new() };
         let _ = self.ev.send(Event::StorageBlocked { on: false });
         live.rebuild_unseen(now);
         let lost: BTreeSet<DevKey> = live.lost_bound.values().map(|(k, _)| *k).collect();
@@ -156,12 +223,28 @@ impl Engine {
         b.later
     }
 
-    /// Whether the storage is blocked: then a tick only tries the commit again.
+    /// Whether the storage is blocked: then a tick only tries the commit again, or, on a full disk,
+    /// to make the reserve, and removes what is over.
     pub(super) fn blocked_tick(&mut self, now: u64) -> bool {
         let Some(live) = self.live.as_mut().filter(|l| l.blocked.is_some()) else { return false };
-        live.dirty = true;
-        // what the router took meanwhile, a file of its own: a stop doesn't lose it
-        if live.router_has_changes() {
+        if live.unwritten.is_some() || !live.disk_full() {
+            live.dirty = true;
+        } else if let Some(Ok(())) = self.try_reserve(now) {
+            // the next commit ends it (`storage_back`)
+            if let Some(live) = self.live.as_mut() {
+                live.dirty = true;
+                live.blocked.get_or_insert_default().full = false;
+            }
+        } else if let Some(live) = self.live.as_mut() {
+            live.dirty |= view::expiry_due(live.store.conn(), now);
+            live.store.maybe_checkpoint(now);
+        }
+        // what the router took meanwhile, a file of its own: a stop doesn't lose it. A full disk's
+        // room isn't for what neighbours bring
+        if let Some(live) = self.live.as_mut()
+            && !live.disk_full()
+            && live.router_has_changes()
+        {
             let _ = live.persist_relay(now);
         }
         true
@@ -172,6 +255,8 @@ impl Engine {
     pub(super) fn while_blocked(&mut self, i: EngineInput) -> Option<EngineInput> {
         use hp_net::node::NetEvent as N;
         let Some(live) = self.live.as_mut() else { return Some(i) };
+        // on a full disk there is room for what removes something, while no step waits
+        let room = live.unwritten.is_none() && live.disk_full();
         let Some(b) = live.blocked.as_mut() else { return Some(i) };
         match i {
             EngineInput::Command(id, c) => {
@@ -190,7 +275,11 @@ impl Engine {
                 let refused = matches!(c, Command::CreateAccount { .. } | Command::RestoreAccount { .. } | Command::JoinWithCode { .. });
                 #[cfg(feature = "sim")]
                 let refused = refused || matches!(c, Command::DropDevlinkLink | Command::SimLan(_));
-                if reads || refused {
+                let removes = matches!(
+                    c,
+                    Command::Delete { .. } | Command::Block { .. } | Command::RevokeDevice { .. } | Command::RevokeInvite { .. } | Command::AnswerRequest { accept: false, .. }
+                );
+                if reads || refused || (removes && room) {
                     return Some(EngineInput::Command(id, c));
                 }
                 // the messages stay unread; nobody hears of the typing
@@ -199,6 +288,7 @@ impl Engine {
                 }
                 None
             }
+            i @ EngineInput::RevocationSigned(..) if room => Some(i),
             // work of this device's own that is done once: at most one for each row or request
             i @ (EngineInput::Built(_) | EngineInput::Stamped(..) | EngineInput::RequestBuilt(..) | EngineInput::FirstRequestBuilt(..) | EngineInput::RevocationSigned(..)) => {
                 b.later.push(i);
@@ -248,7 +338,14 @@ impl Engine {
     }
 
     /// A checkpoint failed after a commit that counts (M1a §2.7): told once, until one works.
-    pub(super) fn tell_checkpoint(&mut self) {
+    pub(super) fn tell_checkpoint(&mut self, now: u64) {
+        let full = |l: &Live| l.store.checkpoint_error().filter(|e| e.is_full()).map(|_| hp_store::StoreError::Io(std::io::ErrorKind::StorageFull.into()));
+        if let Some(e) = self.live.as_ref().and_then(full)
+            && self.use_reserve(&e)
+            && let Some(live) = self.live.as_mut()
+        {
+            live.store.checkpoint_or_owe(now);
+        }
         let Some(live) = self.live.as_mut() else { return };
         let failed = live.store.checkpoint_error();
         if let Some(e) = failed
@@ -261,6 +358,20 @@ impl Engine {
 }
 
 impl Live {
+    /// The disk is full, and the reserve given up or missing.
+    pub(super) fn disk_full(&self) -> bool {
+        self.blocked.as_ref().is_some_and(|b| b.full)
+    }
+
+    /// M5a §3.2, R1 (orch): a revocation whose manifest step waits; its command is told once.
+    pub(super) fn tell_held(&mut self, ev: &mpsc::UnboundedSender<Event>) {
+        if self.aks_held
+            && let Some((cmd @ Some(_), _)) = self.revoke_answer.as_mut()
+        {
+            err(ev, cmd.take(), ErrorKind::Storage, "the revocation is stored, its manifest not yet queued: the commit is retried");
+        }
+    }
+
     /// Link `l` is down, or isn't its device's any more, while a step waits: its lists don't go.
     pub(super) fn drop_lists(&mut self, l: u64) {
         self.sync_frames.retain(|(x, _)| *x != l);

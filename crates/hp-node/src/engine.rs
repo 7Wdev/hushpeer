@@ -630,6 +630,8 @@ struct Live {
     unwritten: Option<Box<Step>>,
     /// M3 §5.2: the storage is blocked, and what waits until it isn't.
     blocked: Option<Blocked>,
+    /// When the reserve for a full disk was last looked for (M1a §2.9).
+    reserve_ms: u64,
     /// The bundles that came meanwhile and still have to be opened.
     unopened: Unopened,
     /// The app knows that the last checkpoint failed.
@@ -1383,6 +1385,7 @@ impl Engine {
             flow_limit: Default::default(),
             unwritten: None,
             blocked: None,
+            reserve_ms: 0,
             unopened: Unopened::default(),
             checkpoint_told: false,
         });
@@ -2037,7 +2040,7 @@ impl Engine {
     }
 
     fn tick(&mut self, now: u64) {
-        if self.blocked_tick(now) {
+        if self.blocked_tick(now) || self.no_reserve(now) {
             return;
         }
         self.devlink_tick(now);
@@ -2450,7 +2453,10 @@ impl Engine {
                 // M5a §5.6 (test M5): a blocked owner's duty and bucket go from the router too
                 let outs = live.router.step(RIn::DropDuty(peer), now, rng);
                 live.handle_router(outs, now, rng);
-                live.rotate_keys(now, rng);
+                // on a full disk with the next check of the rotation
+                if !live.disk_full() {
+                    live.rotate_keys(now, rng);
+                }
                 // also when the keys do not rotate now (batched): the account leaves `known`, which
                 // is rebuilt from the store, before it can be unblocked, and its join's reply tag
                 // is no longer listened to
@@ -2755,13 +2761,19 @@ impl Engine {
         if self.commit_waits(now) {
             return;
         }
-        self.pair_step(now);
+        let full = self.live.as_ref().is_some_and(Live::disk_full);
+        if !full {
+            self.pair_step(now);
+        }
         // M4 §15.15: a link bound to a device that a command, an op or the upkeep of this step
         // dropped is a stranger's from here on, before any frame of the step goes out
         if let Some(live) = self.live.as_mut() {
             live.drop_stale_bindings(now, &mut *self.plat.rng);
         }
         let idle = self.live.as_ref().is_some_and(|live| !live.dirty && live.out.is_empty() && live.arrivals.is_empty() && live.built_rows.is_empty() && live.purged.is_empty() && live.carried.is_empty());
+        if idle && full {
+            return;
+        }
         if idle {
             // M4 §15.18 (stand-in 2026-12-08; provisional for orch): what a router step queued in
             // this iteration goes out now, not at the engine's next 250 ms tick. The router emits
@@ -2928,7 +2940,7 @@ impl Engine {
         let rr = live.read_receipts;
         let fx_before = fx.len();
         let mut gone_rows: Vec<i64> = Vec::new();
-        let mut pair_gone = false;
+        let (mut pair_gone, mut more_expired) = (false, false);
         let r = sstore::commit_rows(&mut live.store, &mut live.dev, out, now, &mut *self.plat.rng, |tx| {
             for (conv, ids, at) in read_here.iter() {
                 view::read_messages(tx, conv, &own, ids, *at as i64)?;
@@ -2979,7 +2991,9 @@ impl Engine {
                     fx.push(Effect::State { conv, id, state: api::Delivery::Carried });
                 }
             }
-            fx.extend(view::expire(tx, now)?);
+            let (gone, left) = view::expire(tx, now)?;
+            fx.extend(gone);
+            more_expired = left;
             let quotes = view::quotes_of(tx, fx)?;
             fx.extend(quotes);
             // the rotated keys' notices are in the outbox now: the upkeep stops sending them
@@ -3014,8 +3028,13 @@ impl Engine {
         live.dirty = false;
         if let Err(e) = r {
             fx.truncate(fx_before);
+            // a full disk has the reserve's room, once (M1a §2.9)
+            if self.use_reserve(&e) {
+                return self.write_step(step, now);
+            }
             return self.not_written(step, &e);
         }
+        live.dirty = more_expired;
         live.pair_reload |= !pair_changes.is_empty();
         if pair_gone {
             live.store.note_key_deletion();
@@ -3024,15 +3043,16 @@ impl Engine {
         // before anything can return: what the store now holds
         live.take_bodies(fx);
         let Step { built, sync_frames, fx, .. } = *step;
-        // M5a §3.2, R1: a revocation's manifest has had its commit; its set may go now
-        live.aks_held = false;
-        if let Some((_, device)) = live.revoke_answer.take() {
+        // M5a §3.2, R1: a revocation's manifest has had its commit; its set may go now. (Not if this
+        // was one on a full disk, where the manifest waits)
+        live.aks_held &= manifest_waits(&live.store, &own);
+        if let Some((_, device)) = live.revoke_answer.take_if(|_| !live.aks_held) {
             let _ = self.ev.send(Event::DeviceRevoked { device: api::DeviceId(device), root_exposed_if_unlocked: true });
         }
         if self.crash_here(0) {
             return;
         }
-        self.tell_checkpoint();
+        self.tell_checkpoint(now);
         let later = self.storage_back(now);
         let Some(live) = self.live.as_mut() else { return };
         // release
@@ -3112,6 +3132,11 @@ impl Engine {
         if !live.no_room_by.is_empty() {
             let waiting: BTreeSet<[u8; 16]> = live.router.no_room().into_iter().map(|w| w.0).collect();
             live.no_room_by.retain(|id, _| waiting.contains(id));
+        }
+        // M3 §5.2: a full disk: nothing leaves, nothing is opened
+        if live.disk_full() {
+            self.sim_catch_up();
+            return self.released_on_full(fx, now);
         }
         // M3 §5.2: what came while the storage was blocked
         live.open_left(now, &mut *self.plat.rng);
@@ -3209,6 +3234,9 @@ impl Engine {
             Ok(()) => {
                 // answered by the commit that queues the manifest (R1)
                 live.revoke_answer = Some((Some(id), s.device));
+                if live.disk_full() {
+                    live.tell_held(&self.ev);
+                }
                 // M5a 6c: a history copy to that device ends (`devlink_tick`)
                 self.linking.removed.push(s.device);
                 self.after_key_rotation();
@@ -6189,7 +6217,10 @@ impl Live {
         self.backup_dirty = true;
         // held first: the manifest's rows wait apart until a commit has written them
         self.aks_held = true;
-        self.publish_manifest(now, rng);
+        // on a full disk at the first tick with space: it takes some 40 KiB for each contact
+        if !self.disk_full() {
+            self.publish_manifest(now, rng);
+        }
         // M5a §3.2 step 6, §4.3, §5.2: the new set's `AksUpdate` op and the asks with the
         // mailboxes' new keys go with the set, at the next tick after this step's commit (R1),
         // by the marks of the revocation's own transaction (`after_own_set`)

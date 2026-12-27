@@ -283,3 +283,40 @@ fn relay_quota_property() {
     assert!(size <= cap + 1024 * 1024, "relay file {size} B exceeds cap + 1 MiB");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// M1a §2.9: the room kept for a full disk is random bytes, there once it is whole, and given back
+/// at once.
+#[test]
+fn the_reserve_takes_its_room_and_gives_it_back() {
+    let mut rng = TestRng::seeded(41);
+    let dir = tmpdir("reserve");
+    let mut vault = InMemoryVault::new(&mut rng);
+    let mut s = make(&dir, &mut vault, &mut rng);
+    let path = dir.join(hp_store::RESERVE_FILE);
+    let len = hp_wire::consts::STORE_RESERVE;
+    assert!(!s.has_reserve() && !s.free_reserve(), "none yet");
+    s.make_reserve(&mut rng).unwrap();
+    assert!(s.has_reserve());
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes.len() as u64, len);
+    let kinds = bytes.chunks(4096).collect::<std::collections::HashSet<_>>().len() as u64;
+    assert_eq!(kinds, len / 4096, "no page twice: nothing to compress");
+    assert!(s.free_reserve());
+    assert!(!path.exists() && !s.has_reserve());
+    // one that a stop cut off is none, and is made again
+    fs::write(&path, [1u8; 100]).unwrap();
+    assert!(!s.has_reserve() && !s.free_reserve());
+    assert!(!path.exists());
+    // no room: nothing is left of the attempt
+    #[cfg(feature = "insecure-plain-for-tests")]
+    {
+        s.fill_disk_for_test(true);
+        assert!(s.make_reserve(&mut rng).is_err_and(|e| e.is_full()));
+        assert!(!path.exists());
+        s.fill_disk_for_test(false);
+    }
+    s.make_reserve(&mut rng).unwrap();
+    drop(s);
+    assert!(Store::open(&dir, &mut vault, &mut NoAuth).unwrap().has_reserve(), "over a restart");
+    let _ = fs::remove_dir_all(&dir);
+}
