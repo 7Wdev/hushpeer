@@ -6,7 +6,8 @@
 - A blocked person is told so within 30 minutes, always, and is told at once when they are unblocked (section 2).
 - There is no "make quieter", so nobody is held off without knowing it. The section on pestering is gone.
 - No question for each new person while a block stands. What asks has to be the exception (sections 3 and 5).
-- The block stays with the phone, also when the account on it is deleted. Later the same day: with **every** device the account was ever on, also one it was taken off before the block, and with new accounts; and what decides must lie with the blocker, since a phone can be reset (section 6). **Not decided yet:** the use of a hardware number (6.1), which needs an owner's own yes.
+- The block stays with the phone, also when the account on it is deleted. Later the same day: with **every** device the account was ever on, also one it was taken off before the block, and with new accounts; and what decides must lie with the blocker, since a phone can be reset (section 6).
+- The app may use a hardware number that outlives a factory reset (6.1), **for blocking and nothing else.** It never leaves the device.
 
 orch's own owner has the question whether people are told at all.
 
@@ -204,7 +205,7 @@ The model takes it that a hardware number is there and stays. For Android that i
 - **A changed app** skips the check. Against that there is only the way in and the doubt. (Android could prove that app and phone are genuine. That needs Google's word and shuts out changed systems, so not now.)
 - **Two accounts on one phone can be tied together by somebody whom both know.** V, with a changed app, could put a contact's marks into a link without blocking them, and see by the answer of step 3 that whoever has the link is on the same phone. That person sees "V has blocked you", so it isn't silent, but it is a loss for whoever keeps two names. Cure for step 3, for orch: the app leaves the marks only if its account or device was ever told of a block by V, and otherwise keeps to steps 1, 2 and 4. V then only sees that a link isn't used.
 - **App stores** have rules about identifiers that can't be reset. Whether they allow this use has to be read closely before it is built.
-- **A hardware number in an app that promises anonymity.** It never leaves the device, and what contacts get can't be compared between them. Still it is the first thing in the app that a user can't shake off by starting anew, so an owner decides. Without it everything else here stands, and a reset Android phone counts like an erased iPhone.
+- **A hardware number in an app that promises anonymity.** It never leaves the device, and what contacts get can't be compared between them. Still it is the first thing in the app that a user can't shake off by starting anew. An owner has said yes to it (2026-12-27), for blocking alone: no other part of the app may read it, and a test sees to that. Where it is missing, everything else here stands, and a reset phone counts like an erased iPhone.
 - **A phone that was sold or lent** stops its next owner at V, and V's alone, until V sends a link with "let in anyway".
 - **A backup restored on another phone** brings the account's `D`s with it. That is meant.
 
@@ -251,7 +252,7 @@ The model takes it that a hardware number is there and stays. For Android that i
 - G3 on the network: a rotation after a block and one after a revocation can't be told apart, but for one more bundle like any other some time later.
 - G5: without any block, no question and nothing waits, over the whole of `hp-netsim`. With a block, a newcomer without two signs is in at once.
 - **Several devices:** an account with a phone and a PC, the PC off at the block: both are told, both are in V's bundles, and a new account on either is stopped. The same for a device linked after the block.
-- **Devices:** a new account after a new installation, after a reset (with a hardware number played by the test), on a device that was taken off the account before the block, and on a third device of an account that touched a known one: all stopped. Another phone isn't. A contact who shares a phone with a blocked one stays a contact, also after opening a link, and junk answers push no early mark out. An innocent account never is, over a million random ones.
+- **Devices:** a new account after a new installation, after a reset (with a hardware number played by the test), on a device that was taken off the account before the block, and on a third device of an account that touched a known one: all stopped. Another phone isn't. A contact who shares a phone with a blocked one stays a contact, also after opening a link, and junk answers push no early mark out. The hardware number is read in one place only, for the marks, and is in no log, no frame and no backup (only `D` is). An innocent account never is, over a million random ones.
 - **Onlookers:** V's bundles before and after a block can't be told apart by who holds the link, and V can't see by their marks that two contacts share a phone (but for 1 in 4096).
 - **Time:** the blocked side has the notice within 30 minutes, and the unblock within 2 minutes, while both are online.
 - **Recognising** *(Stand-in)*: with everything that B has after a block, no filter, tag or frame of V's devices can be told from a stranger's once V's old tags have ended (4 days), and the same for V and B's devices.
@@ -264,6 +265,6 @@ The model takes it that a hardware number is there and stays. For Android that i
 
 1. **orch's owner** on telling at all (8106700190, point 1).
 2. For orch: is the monthly list (section 4) worth it from the start, or only if the doors and the phone turn out not to be enough?
-3. **An owner:** may the app use a hardware number (6.1, 6.5)?
+3. **Before the hardware number is built:** the app stores' rules on it, read closely, and a measurement on real phones and PCs: is it there, does it stay after a reset, is it ever the same on two.
 4. For orch: the bell of 2.4; the marks of 6.1, above all giving them from the first contact; and the cure in 6.5.
 5. All numbers of section 5 are from made-up people. Real ones can't be collected (G4), so the friend test is the place to ask.
