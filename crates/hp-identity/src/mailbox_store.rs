@@ -680,7 +680,7 @@ pub enum AnswerOutcome {
 /// full for today and chooses again, so another contact takes the slot. An `accept` for an ask that
 /// is `MAILBOX_ACCEPT_WITHIN` old or more doesn't count: the mailbox is asked again, with the same key.
 /// Nor does one that was sent (`sent_ms`, the mailbox's clock) more than `MAILBOX_ANSWER_SKEW` before
-/// the row's ask: it was given to an older one. A `full` always counts.
+/// the newest ask: it was given to an older one. A `full` always counts.
 #[allow(clippy::too_many_arguments)]
 pub fn on_answer(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut ChoiceMemory, from: &Acc, answer: &MailboxAnswer, sent_ms: u64, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<AnswerOutcome> {
     let Some(row) = slot_row(store.conn(), store.sealer(), answer.slot)? else { return Ok(AnswerOutcome::Ignored) };
@@ -696,7 +696,8 @@ pub fn on_answer(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mu
         return Ok(AnswerOutcome::Replaced(choose_now(store, hk, own, mem, now_ms, rng)?));
     }
     // sent for an older ask. An ask of a clock that ran ahead says nothing about that: see below
-    if row.asked_ms <= now_ms && sent_ms.saturating_add(ms(MAILBOX_ANSWER_SKEW)) < row.asked_ms {
+    let asked_ms = row.asked_ms.max(account::mailbox_rekeyed_ms(store.conn(), answer.slot)?);
+    if asked_ms <= now_ms && sent_ms.saturating_add(ms(MAILBOX_ANSWER_SKEW)) < asked_ms {
         return Ok(AnswerOutcome::Ignored);
     }
     if row.state == ACTIVE {

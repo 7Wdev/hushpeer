@@ -1230,22 +1230,24 @@ fn an_accept_counts_if_it_was_sent_at_most_a_day_before_the_ask() {
     }
 }
 
-/// An active mailbox that a rotation asked again with a new key: an `accept` from long before is not
-/// the answer to that, and a `full` still counts.
+/// An active mailbox that a rotation asked again with a new key: an `accept` from long before that is
+/// not the answer to it, also when it was sent after the first `accept` had been read (the contact's
+/// other device answers the first ask late), and a `full` still counts.
 #[test]
 fn an_old_accept_does_not_settle_what_a_rotation_asked() {
-    for old in [true, false] {
+    // days after the first accept was read: when the late one was sent; the rotation is on day 5
+    for (sent_day, settles) in [(0, false), (2, false), (4, true), (5, true)] {
         let (mut m, _, a, k, asked) = asked("mbs-sent-rotation", 329);
         let mut mem = ChoiceMemory::default();
-        let on = asked + 3 * DAY;
+        let on = asked + HOUR;
         assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, on), AnswerOutcome::Accepted));
+        let turn = on + 5 * DAY;
         m.n.store.conn().execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = 1 WHERE id = 1", []).unwrap();
-        account::rotation_tick(&mut m.n.store, &m.n.account, on + 1, &mut m.n.rng).unwrap().expect("rotates");
-        let sent = if old { asked } else { on + 2 };
-        answer_sent(&mut m, &mut mem, &a, k.slot, true, sent, on + 2);
-        let r = answer(&mut m, &mut mem, &a, k.slot, false, on + 3);
-        assert_eq!(matches!(r, AnswerOutcome::Replaced(_)), old, "{r:?}");
-        assert_eq!(matches!(r, AnswerOutcome::Unchanged), !old, "{r:?}");
+        account::rotation_tick(&mut m.n.store, &m.n.account, turn, &mut m.n.rng).unwrap().expect("rotates");
+        answer_sent(&mut m, &mut mem, &a, k.slot, true, on + sent_day * DAY, turn + 2);
+        let r = answer(&mut m, &mut mem, &a, k.slot, false, turn + 3);
+        assert_eq!(matches!(r, AnswerOutcome::Replaced(_)), !settles, "day {sent_day}: {r:?}");
+        assert_eq!(matches!(r, AnswerOutcome::Unchanged), settles, "day {sent_day}: {r:?}");
     }
 }
 
