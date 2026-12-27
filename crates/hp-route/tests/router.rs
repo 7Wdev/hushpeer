@@ -2497,6 +2497,27 @@ fn floods(bucketed: bool, stamped: bool, at: impl Iterator<Item = u64>) -> (Opti
     (None, refused)
 }
 
+/// M4 §15.15: bundles that came before their link's binding and waited for it have taken their tokens.
+/// A full bucket of them is taken whole once the link is bound, and none is counted as too much.
+#[test]
+fn a_bundle_that_waited_for_the_binding_takes_one_token() {
+    let mut rng = TestRng::seeded(61);
+    let mut b = node(2, vec![]);
+    b.step(Input::LinkUp { link: 1, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, T0, &mut rng);
+    let refused = |out: Vec<Output>| out.iter().filter(|o| matches!(o, Output::Event(RouteEvent::Refused { reason: "token bucket", .. }))).count();
+    let mut n = 0;
+    for i in 0..64 {
+        if i == 40 {
+            b.step(Input::SetBucketed(vec![1]), T0, &mut rng);
+            n += refused(b.step(Input::SetBoundLinks(vec![1]), T0, &mut rng));
+        }
+        let x = unstamp(bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 1, 8, 2, T0));
+        let pt = Frame::Bundles(Box::new(x), None).encode(FrameSize::M).unwrap();
+        n += refused(b.step(Input::Frame { link: 1, plaintext: pt }, T0, &mut rng));
+    }
+    assert_eq!(n, 0);
+}
+
 #[test]
 fn a_bound_links_peer_that_keeps_asking_for_too_much_is_named() {
     for bucketed in [true, false] {

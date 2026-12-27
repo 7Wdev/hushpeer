@@ -1888,6 +1888,8 @@ impl Router {
                     // M4 §15.19: one that has waited `PARK_MS` is dropped here as at a tick, so
                     // that the wait does not depend on when the next tick comes
                     if now_ms < at + PARK_MS && self.links.contains_key(&l) {
+                        // it took its token when it came, and `receive_bundle` takes one again
+                        self.give_token_back(l);
                         self.receive_bundle(b, Some(l), now_ms, rng, &mut out);
                     } else {
                         // M4c A6: named to its sender, which offers it again (now to a bound link)
@@ -2803,6 +2805,14 @@ impl Router {
             true
         } else {
             false
+        }
+    }
+
+    /// For a bundle that is read once more: the token that it took on `link` when it came.
+    fn give_token_back(&mut self, link: LinkId) {
+        let burst = u64::from(self.p.token_burst) * 1000;
+        if let Some(k) = self.links.get_mut(&link) {
+            k.tokens_milli = (k.tokens_milli + 1000).min(burst);
         }
     }
 
