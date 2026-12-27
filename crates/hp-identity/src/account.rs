@@ -437,6 +437,7 @@ fn accept_manifest_with(
                     // M5a §4.1 (opkinds): a contact complete now goes to the own other devices, and
                     // so do the records that waited, as records accepted at once would have
                     crate::syncstore::contact_changed_in(tx, sealer, &m.account_id, &late, now_ms)?;
+                    in_apply(tx, then)?;
                     return Ok((late, None));
                 } else if let Some((old, _)) = &stored {
                     // an own device linked since: it must show it holds every Unblock row here
