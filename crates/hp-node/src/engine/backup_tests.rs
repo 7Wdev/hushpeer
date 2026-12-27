@@ -681,3 +681,126 @@ fn a_post_that_lost_its_session_goes_again_on_the_same_link() {
     }
     assert_eq!(opened(&mut p, &keys).blocks.len(), 1_500);
 }
+
+// ------------------------------------------------------------- while the storage is blocked
+
+/// `n`'s disk is full, and its next step is the one that finds it so.
+fn fill(n: &mut Node, to: &[u8; 32], now: u64) {
+    let live = n.live();
+    // no page of the file is free
+    live.store.conn().execute_batch("VACUUM").unwrap();
+    if !live.store.has_reserve() {
+        live.store.make_reserve(&mut TestRng::seeded(3)).unwrap();
+    }
+    live.store.fill_disk_for_test(true);
+    for _ in 0..60 {
+        live.send_quiet(to, ctype::MAILBOX_RELEASE, vec![4], now, &mut TestRng::seeded(4));
+    }
+}
+
+/// `n` has space again at `now`.
+fn space(n: &mut Node, now: u64) {
+    n.live().store.fill_disk_for_test(false);
+    for _ in 0..3 {
+        n.e.tick(now);
+        n.e.commit_and_release();
+    }
+    assert!(!n.live().disk_full());
+}
+
+/// M3 §5.2, M5a §6.1: the step that finds the mailbox's disk full brings a whole post or a retag.
+/// The room of the reserve is not for it: nothing is stored nor answered, and it is taken on the
+/// next link once there is space.
+#[test]
+fn a_mailbox_with_a_full_disk_stores_no_post_and_answers_none() {
+    for retagged in [false, true] {
+        let (mut p, _keys, t) = posting(&format!("mfull{retagged}"), 431);
+        let (ek, wk, was) = (p.e.key().0, week_of(t), p.heard());
+        let now = t + 1_000;
+        p.clock.0.store(now, Ordering::Relaxed);
+        let (sent, objects) = if retagged { (t, retag(wk, wk + 1, was.unwrap().count)) } else { (now, post(wk, 9, 1)) };
+        let will = if retagged { held(wk + 1, t, was.unwrap().count) } else { held(wk, now, 1) };
+        p.send(sent, &objects).unwrap();
+        let frames = p.e.frames();
+        p.e.e.commit_and_release();
+        fill(&mut p.m, &ek, now);
+        for (id, pt, _) in frames {
+            p.m.e.link(LinkEvent::Frame { id, plain: Box::new(pt.try_into().unwrap()) }, now);
+        }
+        p.m.e.commit_and_release();
+        let live = p.m.live();
+        assert!(live.disk_full() && live.unwritten.is_none(), "control: the step is written");
+        assert!(live.keeper.is_empty() && live.sync_frames.is_empty());
+        let has = |p: &mut Pair| p.m.live().store.relay().held_set(&ek, now).unwrap().map(|h| MailboxBackupHeld { week: h.week, post_ms: h.post_ms, count: h.count });
+        assert_eq!(has(&mut p), was, "retag {retagged}: as before");
+        space(&mut p.m, now + 40_000);
+        p.unlink(7);
+        p.link(7);
+        p.send(sent, &objects).unwrap();
+        p.run(7);
+        assert_eq!((has(&mut p), p.heard()), (will, will), "retag {retagged}");
+    }
+}
+
+/// The mailbox's answer comes in the step that finds the owner's disk full, or the storage refuses
+/// what it changes: it is taken once there is room, without a new post.
+#[test]
+fn a_mailboxs_answer_is_kept_until_the_owners_storage_takes_it() {
+    let (mut p, _keys, t) = posting("ofull", 441);
+    let m = p.m.key().0;
+    p.e.e.command(1, Command::SetSetting(api::Setting::ReadReceipts(false)));
+    let at = t + HOUR;
+    p.tick(at);
+    while p.m.frames().is_empty() {
+        p.round(7);
+    }
+    let answer = p.m.frames();
+    p.m.e.commit_and_release();
+    fill(&mut p.e, &m, at);
+    for (id, pt, _) in answer {
+        p.e.e.link(LinkEvent::Frame { id, plain: Box::new(pt.try_into().unwrap()) }, at);
+    }
+    p.e.e.commit_and_release();
+    assert!(p.e.live().disk_full(), "control");
+    assert_eq!((p.confirmed(), p.op(), p.e.live().held_later.len()), (Some((t, t, week_of(t))), Some((week_of(t), t)), 1));
+    space(&mut p.e, at + 40_000);
+    let done = (Some((at, at, week_of(at))), Some((week_of(at), at)));
+    assert_eq!((p.confirmed(), p.op(), p.e.live().held_later.len()), (done.0, done.1, 0));
+    // refused by a storage that is not full
+    let (week, post_ms, count) = p.m.live().store.relay().held_set(&p.e.key().0, at).unwrap().map(|h| (h.week, h.post_ms, h.count)).unwrap();
+    p.e.live().store.conn().execute("DELETE FROM backup_mailbox", []).unwrap();
+    p.e.live().store.conn().execute_batch("PRAGMA query_only = 1").unwrap();
+    p.e.live().on_backup_confirmed(&m, week, post_ms, count, at + 41_000);
+    p.e.live().store.conn().execute_batch("PRAGMA query_only = 0").unwrap();
+    assert_eq!(p.confirmed(), None);
+    p.tick(at + 42_000);
+    assert_eq!((p.confirmed(), p.e.live().held_later.len()), (done.0, 0));
+}
+
+/// While a commit of the owner's waits, its posting reads, makes and sends nothing, though a change
+/// is due.
+#[test]
+fn an_owner_whose_commit_waits_posts_nothing() {
+    let (mut p, keys, t) = posting("oblocked", 451);
+    p.e.e.command(1, Command::SetSetting(api::Setting::ReadReceipts(false)));
+    p.run(7);
+    let out = |p: &mut Pair| p.e.live().store.conn().query_row("SELECT post_ms FROM backup_out", [], |r| r.get::<_, i64>(0)).unwrap() as u64;
+    p.e.live().store.conn().execute_batch("PRAGMA query_only = 1").unwrap();
+    p.e.live().dirty = true;
+    p.e.e.commit_and_release();
+    let checks = p.e.live().poster.checks;
+    for h in 1..4 {
+        p.clock.0.store(t + h * HOUR, Ordering::Relaxed);
+        p.e.e.tick(t + h * HOUR);
+        p.e.e.commit_and_release();
+        assert!(p.e.live().unwritten.is_some(), "control");
+        assert!(p.e.frames().is_empty());
+        assert_eq!((out(&mut p), p.e.live().poster.checks), (t, checks));
+    }
+    p.e.live().store.conn().execute_batch("PRAGMA query_only = 0").unwrap();
+    let at = t + 4 * HOUR;
+    for s in 0..3 {
+        p.post_at(at + s * 1_000);
+    }
+    assert!(opened(&mut p, &keys).settings.contains(&Setting::ReadReceipts(false)));
+}

@@ -702,6 +702,9 @@ struct Live {
     /// Tests only: what each mailbox last said that it holds.
     #[cfg(test)]
     backup_held: BTreeMap<[u8; 32], hp_wire::sync::MailboxBackupHeld>,
+    /// What mailboxes said they hold (week, time, pieces) that the storage did not take yet: the
+    /// next [`Self::backup_step`] takes it.
+    held_later: BTreeMap<[u8; 32], (u32, u64, u8)>,
     /// The link of the `Flow` frame the session is opening now.
     flow_link: Option<u64>,
     /// The node keys of contact devices with a direct internet link (`NetEvent::ContactEndpoint`).
@@ -1509,6 +1512,7 @@ impl Engine {
             pair_in: Vec::new(),
             pair_from: BTreeSet::new(),
             pair_changes: Vec::new(),
+            held_later: BTreeMap::new(),
             pair_reload: false,
             pair_again: false,
             #[cfg(test)]
@@ -6683,6 +6687,9 @@ impl Live {
             return Err(MailboxSendError::NotAllowed);
         }
         // each device's newest link (two to one device are crossing dials, the older is retired)
+        for (from, (week, post_ms, count)) in std::mem::take(&mut self.held_later) {
+            self.on_backup_confirmed(&from, week, post_ms, count, now);
+        }
         let links: BTreeMap<DevKey, u64> = self.bound.iter().filter(|(_, k)| k.0 == mbox.account_id).map(|(l, k)| (*k, *l)).collect();
         if links.is_empty() {
             return Err(MailboxSendError::NoLink);
@@ -6768,10 +6775,25 @@ impl Live {
     /// M5a §6.1 (the 6d/6e seam): mailbox `from` says what it holds now: `count` pieces of the post
     /// made at `post_ms`, under `week`; all zero when it holds none. The answer to a whole post or
     /// a retag, a refused one too. The posting takes it from here.
+        // the room left on a full disk isn't for what others keep here (M3 §5.2): nothing is stored
+        // or answered, and the post comes again on the next link
+        if b.ctype != ctype::MAILBOX_BACKUP_HELD && self.disk_full() {
+            return self.keeper.link_down(b.link);
+        }
     fn on_backup_confirmed(&mut self, from: &[u8; 32], week: u32, post_ms: u64, count: u8, now: u64) {
         #[cfg(test)]
         self.backup_held.insert(*from, hp_wire::sync::MailboxBackupHeld { week, post_ms, count });
-        match self.poster.answered(&mut self.store, &self.account, from, (week, post_ms, count), now) {
+        // its last word counts
+        self.held_later.remove(from);
+        if self.disk_full() {
+            self.held_later.insert(*from, (week, post_ms, count));
+            return;
+        }
+        let r = self.poster.answered(&mut self.store, &self.account, from, (week, post_ms, count), now);
+        if crate::duty::refused(&r) {
+            self.held_later.insert(*from, (week, post_ms, count));
+        }
+        match r {
             Ok(holds) => trace(format_args!("backup post: a mailbox holds it: {holds}")),
             Err(e) => trace(format_args!("backup post, an answer: {e:?}")),
         }

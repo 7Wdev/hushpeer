@@ -366,6 +366,7 @@ loop:
   - *A block or a revocation* is stored and works here at once: its sessions are gone, and nothing of theirs is opened any more. What tells the others is queued and leaves when there is space again: it goes to every contact, and the reserve may not hold so much. A revocation's manifest goes first, then its new address key set. Its command is told that the manifest waits, and `DeviceRevoked` comes with that commit (M5a §3.2).
   - *`relay.db` isn't written:* the room isn't for what neighbours bring. So no frame leaves either.
   - *With the reserve used up too,* the step waits as above, and a delete is refused with its id.
+  - *The backup in the mailboxes* (M5a §6.1): a post or retag that comes to this device as a mailbox is dropped unstored and unanswered, and its owner hands it over again on the next link. What a mailbox says it holds is kept in memory, its last word, and taken when the storage takes it (also when it refuses that one write only).
 - **Crash recovery.**
   - Rows committed with `bundle IS NULL` are rebuilt at start. The new bundle has a new `bundle_id` and postage, but the same envelope, and receivers drop duplicates by envelope hash.
   - Rows with a bundle are re-fed to the router as `Own`; since M5a as `OwnAgain`, with what `relay.db` kept of them once a stranger had them.
