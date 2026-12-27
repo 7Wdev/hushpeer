@@ -315,7 +315,7 @@ impl Driver {
             }
             ctype::MAILBOX_ANSWER => {
                 let Ok(a) = MailboxAnswer::decode(payload) else { return out };
-                let r = mailbox_store::on_answer_in(store, hk, &own, &mut self.mem, from, &a, now, rng, then);
+                let r = mailbox_store::on_answer_in(store, hk, &own, &mut self.mem, from, &a, sent_ms, now, rng, then);
                 out.refused = refused(&r);
                 match r {
                     Ok(AnswerOutcome::Accepted) => out.mailboxes = true,
