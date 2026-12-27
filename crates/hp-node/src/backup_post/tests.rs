@@ -1226,3 +1226,164 @@ fn a_device_linked_during_a_search_waits_for_longer_than_it_lasts() {
         assert!(b.got(1).is_empty(), "hour {h}");
     }
 }
+
+// ------------------------------------------- "none" to a retag of another own device's post
+
+/// How many whole posts mailbox `n` got since the last look; a mailbox that keeps nothing says
+/// "none" to each thing it gets.
+fn keeps_nothing(d: &mut D, b: &mut Boxes, n: u8, now: u64) -> usize {
+    b.0.get_mut(&n).unwrap().held = None;
+    let got = b.got(n);
+    if !got.is_empty() {
+        assert!(!d.none(n, now));
+    }
+    got.iter().filter(|h| matches!(h, HandOver::Post { .. })).count()
+}
+
+/// The stand-in, 8116426101: the mailbox lost its store, and the maker of the last post is away. The other
+/// device has no blob to give it: it makes a new post, at once.
+#[test]
+fn a_mailbox_that_lost_another_devices_post_gets_a_new_one() {
+    let (mut e, mut n, mut b, t) = two_posted("bp-none", 7_100);
+    let at = week_start(week_of(t) + 1) + rank(&n) * HOUR;
+    b.0.get_mut(&1).unwrap().held = None;
+    n.step(at, &mut b);
+    assert!(matches!(&b.got(1)[..], [HandOver::Retag { .. }]));
+    assert!(!n.none(1, at));
+    n.step(at + 1, &mut b);
+    let (sent, week, _) = whole(&b.got(1));
+    assert_eq!((sent, week), (at + 1, week_of(at)));
+    n.opened(1, &b);
+    assert!(n.confirm(1, &b, at + 2));
+    assert_eq!(n.ops(), vec![(week_of(at), at + 1)], "a post like any other");
+    // the maker of the first one hears of it, and all is quiet for the week
+    sync(&mut n, &mut e, at + 3);
+    for h in 0..7 * 24 - 5 {
+        n.step(at + 3 + h * HOUR, &mut b);
+        e.step(at + 3 + h * HOUR, &mut b);
+    }
+    assert!(b.got(1).is_empty());
+    assert_eq!(n.rows("backup_out"), 1, "the blob is here now, for a mailbox that loses it");
+}
+
+/// Another device's post took the place of the one that the mailbox does not hold: none is made.
+#[test]
+fn a_newer_post_of_another_device_ends_the_need_for_one() {
+    let (mut e, mut n, mut b, t) = two_posted("bp-none-over", 7_110);
+    let at = week_start(week_of(t) + 1) + rank(&n) * HOUR;
+    n.step(at, &mut b);
+    b.0.get_mut(&1).unwrap().held = None;
+    b.got(1);
+    assert!(!n.none(1, at));
+    e.block(9, at);
+    e.step(at, &mut b);
+    assert!(e.confirm(1, &b, at));
+    b.got(1);
+    sync(&mut e, &mut n, at);
+    n.step(at + 1, &mut b);
+    n.step(at + 2 * HOUR, &mut b);
+    assert!(b.got(1).is_empty());
+    assert_eq!(n.ops(), vec![(week_of(at), t)], "its retag of the first post, and no post");
+}
+
+/// A mailbox that never holds anything gets one post a week, whatever stops, new links and hours
+/// lie in between. A change goes to it as to any other.
+#[test]
+fn a_mailbox_that_always_says_none_gets_one_post_a_week() {
+    let (_e, mut n, mut b, t) = two_posted("bp-none-always", 7_120);
+    let first = week_start(week_of(t) + 1);
+    let mut link = 100;
+    for w in 0..4 {
+        let mut posts = 0;
+        for h in 0..7 * 24 {
+            let at = first + (w * 7 * 24 + h) * HOUR;
+            // a stop and a new link, each at its own pace
+            if h % 31 == 30 {
+                n.p = Poster::new();
+            }
+            if h % 7 == 6 {
+                link += 1;
+                b.link(1, Some(link));
+            }
+            for m in 0..3 {
+                let at = at + m * 5 * 60_000;
+                n.step(at, &mut b);
+                posts += keeps_nothing(&mut n, &mut b, 1, at);
+            }
+        }
+        assert_eq!(posts, 1, "week {w}");
+        assert_eq!(n.rows("backup_none"), 1);
+    }
+    let at = first + 4 * 7 * 24 * HOUR - 2 * HOUR;
+    n.block(9, at);
+    n.step(at, &mut b);
+    assert_eq!(keeps_nothing(&mut n, &mut b, 1, at), 1, "the change");
+    n.step(at + HOUR + 1, &mut b);
+    assert_eq!(keeps_nothing(&mut n, &mut b, 1, at + HOUR + 1), 0, "not again an hour later");
+    assert!(n.ops().iter().all(|o| o.1 == t), "retags of the first post: no mailbox ever held one of its own");
+}
+
+/// Two devices take turns, week by week, and mailbox 1 never holds anything: one post a week for it
+/// from both together, and mailbox 2 always holds the newest.
+#[test]
+fn two_devices_together_give_a_mailbox_that_says_none_one_post_a_week() {
+    let (mut e, mut n) = two("bp-none-two", 7_130);
+    let mut b = Boxes::default();
+    for x in [&mut e, &mut n] {
+        x.mailbox(1, 2);
+        x.accept();
+        let now = posting::digests(&x.store, &x.account).unwrap();
+        x.store.conn().execute("UPDATE backup_state SET seen_user = ?1", [&now.user[..]]).unwrap();
+    }
+    b.link(1, Some(1));
+    b.link(2, Some(1));
+    let t = T0 + UP;
+    e.p.look();
+    e.step(t, &mut b);
+    assert!(e.confirm(1, &b, t) && e.confirm(2, &b, t));
+    e.step(t, &mut b);
+    sync(&mut e, &mut n, t);
+    n.step(t, &mut b);
+    (b.got(1), b.got(2));
+    let first = week_start(week_of(t) + 1);
+    // E made the last post, so N is here first
+    let (mut here, mut away) = (n, e);
+    for w in 0..4 {
+        let mut posts = 0;
+        for h in 0..7 * 24 - 1 {
+            let at = first + (w * 7 * 24 + h) * HOUR;
+            for s in 0..3 {
+                here.step(at + s, &mut b);
+                posts += keeps_nothing(&mut here, &mut b, 1, at + s);
+                if !b.got(2).is_empty() {
+                    here.confirm(2, &b, at + s);
+                }
+            }
+        }
+        assert_eq!(posts, 1, "week {w}");
+        here.opened(2, &b);
+        let at = first + ((w + 1) * 7 * 24 - 1) * HOUR;
+        sync(&mut here, &mut away, at);
+        away.step(at, &mut b);
+        assert!(b.got(1).is_empty() && b.got(2).is_empty(), "week {w}: the other one has nothing to add");
+        std::mem::swap(&mut here, &mut away);
+    }
+}
+
+#[test]
+fn no_post_is_made_for_a_mailbox_that_says_none_while_a_restore_searches() {
+    let (_e, mut n, mut b, t) = two_posted("bp-none-restore", 7_140);
+    let at = week_start(week_of(t) + 1) + rank(&n) * HOUR;
+    b.0.get_mut(&1).unwrap().held = None;
+    n.step(at, &mut b);
+    b.got(1);
+    assert!(!n.none(1, at));
+    n.store.conn().execute("INSERT INTO restore_state (id, deadline_ms) VALUES (1, ?1)", [(at + 9 * HOUR) as i64]).unwrap();
+    for h in 0..5 {
+        n.step(at + 1 + h * HOUR, &mut b);
+        assert_eq!(keeps_nothing(&mut n, &mut b, 1, at + 1 + h * HOUR), 0);
+    }
+    n.store.conn().execute("DELETE FROM restore_state", []).unwrap();
+    n.step(at + 2 + 5 * HOUR, &mut b);
+    assert_eq!(b.got(1).iter().filter(|h| matches!(h, HandOver::Post { .. })).count(), 1);
+}

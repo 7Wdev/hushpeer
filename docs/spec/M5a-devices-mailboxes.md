@@ -971,7 +971,10 @@ An unchanged backup is not posted again. Each week (`week_of`, M4 §15.8), the d
 - **A post that cannot be made** (an error of the store, or contents over the size limit after every contact made room) is tried again at the next check, one `KEY_ROTATION_BATCH` later or at the next change, not at every step: each try reads all contents and takes an op id.
 - **One sealed blob per post,** kept (`backup_out`) until a newer post takes its place, also when every active mailbox holds it (orch, 7969634348): one that loses it gets it again. So a stop loses nothing, and every mailbox gets the same blob, a mailbox reached after a turn of the week under the new week's tags. What each mailbox confirmed, and under which name, is kept (`backup_mailbox`), and a retag starts from the week it confirmed.
 - **A mailbox that says it holds another set, or none,** does not hold the post, and its confirmation is forgotten.
-  - *It refused a retag:* it gets the whole post at once, if this device has the blob. If another own device made the post, this one can only offer the retag again.
+  - *It refused a retag:* it gets the whole post at once, if this device has the blob. If another own device made the post, this one has no blob: to one that holds another set it can only offer the retag again.
+  - *It says "none" to a retag, and another own device made the post* (the stand-in, 8116426101): it lost its store, and would stay without the backup until the next change, up to `BACKUP_FULL_REPOST`. So the device whose retag was refused makes a new full post, at once, by all the rules above (not while a restore searches, not when a newer post is known by then). It's a post like any other: the other mailboxes get it too.
+    - *At most one for each mailbox and week.* `backup_none` keeps the week of the last one, over a stop. A mailbox that says "none" to that post as well gets it again only once in the next week; a change of the contents goes to it as always.
+    - *Residual:* the other own devices learn of the post by `BackupPosted`, which waits for the first confirmation. If no mailbox at all keeps anything, each own device comes to its own post, so such a mailbox gets up to one a week from each of them.
   - *It refused a post:* the post goes again one `KEY_ROTATION_BATCH` later, on whatever link there is then, not with every new link: a mailbox that is full, or serves this account no more, would else be sent up to 512 KiB on every link.
   - *At most one try for each post and week follows an answer at once,* whatever the answers say, so a mailbox that lies gets the post twice an hour at most.
   - An answer about nothing it was given counts for nothing. Of a mailbox account with several devices, one that has nothing does not undo what another one confirmed for this week.
@@ -1639,6 +1642,11 @@ CREATE TABLE backup_mailbox (        -- §6.1: the post each mailbox last confir
   account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32), post_ms INTEGER NOT NULL,
   sent_ms INTEGER NOT NULL,          -- the time that names it there: post_ms, or a later one (a device whose clock is behind)
   week INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_none (           -- §6.1: the last full post made because this mailbox said "none" to a retag (the stand-in, 8116426101; in place). In no backup or device link's transfer
+  account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
+  week INTEGER NOT NULL, post_ms INTEGER NOT NULL,         -- this device's week then, or when the mailbox last refused one; that post
+  refused INTEGER NOT NULL DEFAULT 0 CHECK (refused IN (0, 1)),   -- 1: it said "none" to that post too
+  ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE restore_state (id INTEGER PRIMARY KEY CHECK (id = 1),   -- §6.3 step 1 (step 6e, in place): the search under way
   deadline_ms INTEGER NOT NULL,
   seq INTEGER, seq_device BLOB, made_week INTEGER,   -- the blob the restore stands on; all NULL: none found yet
