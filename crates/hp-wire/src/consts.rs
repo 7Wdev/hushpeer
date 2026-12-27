@@ -416,10 +416,16 @@ pub const ACK_REQUESTS_LINK: u32 = 64;
 pub const ACK_REQUESTS_STRANGERS: u32 = 128;
 /// Secrets in one `AckPush` (M2 run-1 answer E1).
 pub const ACK_PUSH_MAX: u32 = 64;
+/// Frames of route messages that may wait for a link before what its peer asks for is answered later
+/// (M2 §6.4): more than three answers of the largest kind on an S link. An implementation constant.
+pub const ANSWERS_WAIT_MAX: usize = 128;
 /// Gossip ack table entries (E1); oldest arrival dropped first.
 pub const ACK_GOSSIP_MAX: u32 = 20_000;
 /// Bundle ids in one `GatewayIds` message (M2 run-2 answer F1).
 pub const GATEWAY_IDS_MAX: u32 = 64;
+/// Ids that a peer named in `GatewayIds` and whose bundles have not come, remembered per link. An
+/// implementation constant.
+pub const GATEWAY_IDS_KEPT: usize = 16_384;
 /// Version of the route channel, the first byte of `Hello` (M4 §7.1: 2 adds `Refused`).
 pub const ROUTE_VERSION: u8 = 2;
 /// M4 §7.1: at most this many ids in one `Refused` message, sent at most every `REFUSED_BATCH`.
