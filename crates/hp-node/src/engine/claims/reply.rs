@@ -506,3 +506,336 @@ fn a_contact_that_changes_its_set_all_the_time_makes_no_work_without_end() {
     eprintln!("REVIEW sets: 30 texts wait; bundles made again after each of 10 new sets, one a minute: {made:?}");
     assert!(all <= 3 * made[0], "{made:?}");
 }
+
+const MINUTE: u64 = 60_000;
+
+/// C's address key set number `k` after its first: with its own tags, naming manifest `manifest`.
+fn set_of(j: &Joined, k: u8, manifest: u64) -> hp_wire::AddressKeySet {
+    let mut set = account::own_aks(&j.w.c.store, &j.w.c.acc).unwrap();
+    set.aks_version += u64::from(k);
+    set.manifest_version = manifest;
+    set.tag_key = hp_wire::SecretKey32::from_bytes([k; 32]);
+    set
+}
+
+/// C's manifest as the last one with `devices` and `revoked` (none of them has a session here).
+fn next_manifest(j: &mut Joined, last: &hp_wire::Manifest, devices: Vec<hp_wire::DeviceEntry>, revoked: Vec<[u8; 16]>) -> (hp_wire::Manifest, Vec<u8>) {
+    let c = &mut j.w.c;
+    let keys = c.acc.aik(&c.store, &mut c.vault, &mut NoAuth).unwrap();
+    let b = build_manifest(&keys.aik, devices, revoked, last.version, last.version + 1, &mut j.w.rng).unwrap();
+    (hp_wire::Manifest::decode(&b).unwrap(), b)
+}
+
+impl Joined {
+    /// C is a contact with its first set, and E has nothing that isn't built.
+    fn settled(name: &str) -> Joined {
+        let mut j = joined(name);
+        j.first_set_heard();
+        j.key_set_comes();
+        j.build_all();
+        j
+    }
+
+    fn clock(&mut self, now: u64) {
+        self.w.now = now;
+        self.w.eng.as_mut().unwrap().plat.clock = Arc::new(At(now));
+    }
+
+    fn tick(&mut self) {
+        self.w.eng.as_mut().unwrap().input(EngineInput::Tick);
+        self.w.run();
+    }
+
+    fn text(&mut self, t: &str) {
+        let (ca, now, mut rng) = (self.ca, self.w.now, TestRng::seeded(400 + self.w.tag));
+        self.w.tag += 1;
+        self.w.live().send_obj(&ca, ctype::TEXT, t.as_bytes().to_vec(), now, &mut rng).unwrap();
+        self.w.run();
+    }
+
+    fn c_says(&mut self, ct: u8, p: Vec<u8>) {
+        let evs = self.c.says(&mut self.w, ct, p);
+        self.w.deliver(&evs);
+        self.w.run();
+    }
+
+    /// The version of the manifest C's first set names.
+    fn manifest(&self) -> u64 {
+        account::own_aks(&self.w.c.store, &self.w.c.acc).unwrap().manifest_version
+    }
+
+    fn set(&mut self, k: u8, manifest: u64) {
+        let p = set_of(self, k, manifest).encode().unwrap().to_vec();
+        self.c_says(ctype::ADDRESS_KEY_SET, p);
+    }
+
+    /// Under which of C's sets the bundles of its rows are, each once.
+    fn under(&mut self) -> BTreeSet<u8> {
+        let (now, ca) = (self.w.now, self.ca);
+        let rows: Vec<(Option<Vec<u8>>, Vec<u8>)> = {
+            let mut st = self.w.live().store.conn().prepare("SELECT to_device, bundle FROM outbox WHERE to_account = ?1 AND tag0 IS NULL AND bundle IS NOT NULL").unwrap();
+            st.query_map([&ca[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
+        };
+        let of = |dev: &Option<Vec<u8>>, k: u8| {
+            let key = SecretBytes::from_array([k; 32]);
+            match dev {
+                Some(d) => device_tag(&key, &d.as_slice().try_into().unwrap(), now),
+                None => hp_crypto::tag(&key, hp_crypto::TagKind::Account, epoch_of(now)),
+            }
+        };
+        rows.iter().map(|(d, b)| (1..=20).find(|k| of(d, *k) == Bundle::decode(b).unwrap().tags()[0]).unwrap_or(0)).collect()
+    }
+
+    /// C's rows with their bundles.
+    fn rows(&mut self) -> BTreeMap<i64, Option<Vec<u8>>> {
+        let ca = self.ca;
+        let mut st = self.w.live().store.conn().prepare("SELECT out_id, bundle_id FROM outbox WHERE to_account = ?1 AND tag0 IS NULL").unwrap();
+        st.query_map([&ca[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    /// Builds all that waits: how many of the rows that had a bundle in `before` have another one.
+    fn again(&mut self, before: &BTreeMap<i64, Option<Vec<u8>>>) -> usize {
+        self.build_all();
+        let now = self.rows();
+        before.iter().filter(|(k, b)| b.is_some() && now.get(k).is_some_and(|n| n != *b)).count()
+    }
+}
+
+/// M1b §6.7: the first new set is acted on at once, the next ones once the hour is over, all of
+/// them once and under the newest. What is written meanwhile goes under the newest at once, also
+/// what is still being built at the end of the hour: that isn't built twice. Rows to another device
+/// of C's and to its account go with the rest.
+#[test]
+fn a_contacts_new_sets_are_acted_on_once_an_hour() {
+    let mut j = Joined::settled("sets-hour");
+    let m = j.manifest();
+    for k in 0..3 {
+        j.text(&format!("text {k}"));
+    }
+    let on = |j: &mut Joined, sql: &str| j.w.live().store.conn().execute(sql, []).unwrap();
+    for dev in ["x'dddddddddddddddddddddddddddddddd'", "NULL"] {
+        let sql = format!("INSERT INTO outbox (envelope, to_account, to_device, created_ms, kind, expiry_ms) SELECT zeroblob(length(envelope)), to_account, {dev}, created_ms, kind, expiry_ms FROM outbox ORDER BY out_id DESC LIMIT 1");
+        assert_eq!(on(&mut j, &sql), 1, "{dev}");
+    }
+    j.w.run();
+    j.build_all();
+    let mut was = j.rows();
+    let all = was.len();
+    let t = j.w.now + MINUTE;
+    j.clock(t);
+    j.set(1, m);
+    assert_eq!((j.again(&was), j.under()), (all, BTreeSet::from([1])), "the first one at once");
+    was = j.rows();
+    let n1 = was.len();
+    for k in 2..=4u8 {
+        j.clock(t + u64::from(k) * MINUTE);
+        j.set(k, m);
+        assert_eq!(j.again(&was), 0, "set {k} waits");
+    }
+    j.text("meanwhile");
+    assert_eq!((j.again(&was), j.under()), (0, BTreeSet::from([1, 4])), "what is new goes under the newest");
+    j.clock(t + 60 * MINUTE - 1);
+    j.tick();
+    assert_eq!(j.again(&was), 0, "not before the hour is over");
+    // one more is being built when it is
+    was = j.rows();
+    j.text("just now");
+    let minted = j.mint();
+    assert!(!minted.is_empty(), "control");
+    j.clock(t + 60 * MINUTE);
+    j.tick();
+    j.made(minted.clone());
+    for (row, b, _) in &minted {
+        assert_eq!(j.rows()[row].as_deref(), Some(&b.bundle_id()[..]), "it is under the newest set already, and isn't built twice");
+    }
+    assert_eq!((j.again(&was), j.under()), (n1, BTreeSet::from([4])), "the rest, once, but not what was written meanwhile");
+    // and it is over with that
+    was = j.rows();
+    for h in [1, 60, 61, 130] {
+        j.clock(t + (60 + h) * MINUTE);
+        j.tick();
+        assert_eq!(j.again(&was), 0, "{h} minutes on");
+    }
+    let key = SecretBytes::from_array([4; 32]);
+    let tags = [device_tag(&key, &j.cd, j.w.now)];
+    let texts: Vec<Vec<u8>> = j.hears(&tags).into_iter().filter(|(c, _)| *c == ctype::TEXT).map(|(_, p)| p).collect();
+    assert_eq!(texts, ["text 0", "text 1", "text 2", "meanwhile", "just now"].map(|t| t.as_bytes().to_vec()), "each once, in order");
+    // the hour is over: the next one at once
+    was = j.rows();
+    j.set(5, m);
+    assert_eq!((j.again(&was), j.under()), (was.len(), BTreeSet::from([5])));
+}
+
+/// The app starts again within the hour: what waited goes under the newest set then, once.
+#[test]
+fn a_restart_within_the_hour_makes_one_more_round() {
+    let mut j = Joined::settled("sets-restart");
+    let m = j.manifest();
+    j.text("hello");
+    j.build_all();
+    let t = j.w.now + MINUTE;
+    for k in 1..=2u8 {
+        j.clock(t + u64::from(k) * MINUTE);
+        j.set(k, m);
+        j.build_all();
+    }
+    assert_eq!(j.under(), BTreeSet::from([1]), "control: the second one waits");
+    for n in 0..3 {
+        j.w.restart();
+        j.w.run();
+        j.build_all();
+        assert_eq!(j.under(), BTreeSet::from([2]), "start {n}");
+    }
+    j.set(3, m);
+    j.build_all();
+    let was = j.rows();
+    j.set(4, m);
+    assert_eq!((j.again(&was), j.under()), (0, BTreeSet::from([3])), "the first at once, then the hour again");
+}
+
+/// C revokes a device within the hour. That device knows the tags of the set before, so what waits
+/// for C goes under the revocation's set at once: each revocation once, whatever else C sends.
+#[test]
+fn the_set_of_a_revocation_does_not_wait_for_the_hour() {
+    let mut j = Joined::settled("sets-revoke");
+    let m0 = account::load_manifest(&j.w.c.store, &j.w.c.acc.account_id).unwrap().unwrap().0;
+    let gone: Vec<hp_wire::DeviceEntry> = (0..2u64)
+        .map(|k| {
+            let keys = DeviceKeys::generate(&mut TestRng::seeded(700 + k), &[]);
+            Account { account_id: j.ca, aik_pub: j.w.c.acc.aik_pub.clone(), device: keys, display_name: String::new() }.device_entry(2)
+        })
+        .collect();
+    let with = |j: &mut Joined, last: &hp_wire::Manifest, on: &[usize], off: &[usize]| {
+        let devices = m0.devices.iter().cloned().chain(on.iter().map(|i| gone[*i].clone())).collect();
+        next_manifest(j, last, devices, off.iter().map(|i| gone[*i].device_id).collect())
+    };
+    // C has two more devices
+    let (m1, b) = with(&mut j, &m0, &[0, 1], &[]);
+    j.c_says(ctype::MANIFEST, b);
+    j.text("hello");
+    j.build_all();
+    let t = j.w.now;
+    let mut k = 0;
+    let mut step = |j: &mut Joined, manifest: u64, goes: bool, why: &str| {
+        k += 1;
+        let (was, before) = (j.rows(), j.under());
+        j.clock(t + u64::from(k) * MINUTE);
+        j.set(k, manifest);
+        assert_eq!(j.again(&was), if goes { was.len() } else { 0 }, "{why}");
+        assert_eq!(j.under(), if goes { BTreeSet::from([k]) } else { before }, "{why}");
+    };
+    step(&mut j, m1.version, true, "the first one");
+    step(&mut j, m1.version, false, "within the hour");
+    // it revokes one, and a set from before that comes after the manifest
+    let (m2, b) = with(&mut j, &m1, &[1], &[0]);
+    j.c_says(ctype::MANIFEST, b);
+    step(&mut j, m1.version, false, "a set from before the revocation");
+    step(&mut j, m2.version, true, "the revocation's");
+    step(&mut j, m2.version, false, "another one under the same manifest");
+    let (m3, b) = with(&mut j, &m2, &[1], &[0]);
+    j.c_says(ctype::MANIFEST, b);
+    step(&mut j, m3.version, false, "a newer manifest that revokes nobody");
+    // the list gets shorter and longer again: that isn't a new revocation
+    let (m4, b) = with(&mut j, &m3, &[1], &[]);
+    j.c_says(ctype::MANIFEST, b);
+    step(&mut j, m4.version, false, "a shorter list");
+    let (m5, b) = with(&mut j, &m4, &[1], &[0]);
+    j.c_says(ctype::MANIFEST, b);
+    step(&mut j, m5.version, false, "the same device once more");
+    let (m6, b) = with(&mut j, &m5, &[], &[0, 1]);
+    j.c_says(ctype::MANIFEST, b);
+    step(&mut j, m6.version, true, "the second revocation");
+    step(&mut j, m6.version, false, "within the hour");
+}
+
+/// The user blocks C while a set of its waits for the hour: nothing is built again for it, not at
+/// the block, not when the hour is over, not after a start, nor when C is no longer blocked (it
+/// isn't a contact then).
+#[test]
+fn nothing_goes_again_for_a_contact_blocked_within_the_hour() {
+    for restart in [false, true] {
+        let mut j = Joined::settled(&format!("sets-block-{restart}"));
+        let m = j.manifest();
+        j.text("hello");
+        j.build_all();
+        let t = j.w.now + MINUTE;
+        for k in 1..=2u8 {
+            j.clock(t + u64::from(k) * MINUTE);
+            j.set(k, m);
+            j.build_all();
+        }
+        // (after a start the rows for a blocked contact have no address, and wait)
+        let build = |j: &mut Joined| {
+            for _ in 0..3 {
+                let m = j.mint();
+                j.made(m);
+            }
+        };
+        let conv = ConvId(conv_of(&j.ca));
+        j.w.eng.as_mut().unwrap().input(EngineInput::Command(1, Command::Block { conv }));
+        j.w.run();
+        if restart {
+            j.w.restart();
+            j.w.run();
+        }
+        j.clock(t + 70 * MINUTE);
+        j.tick();
+        build(&mut j);
+        assert!(!j.under().contains(&2), "restart {restart}: nothing under the set that waited");
+        j.w.eng.as_mut().unwrap().input(EngineInput::Command(2, Command::Unblock { conv }));
+        j.w.run();
+        j.clock(t + 71 * MINUTE);
+        j.tick();
+        build(&mut j);
+        assert!(!j.under().contains(&2), "restart {restart}: nor then");
+    }
+}
+
+/// What is built again for C comes after what waits for somebody else, though its rows are older,
+/// and all that waits for C keeps its order.
+#[test]
+fn what_goes_again_for_a_contact_comes_after_what_waits_for_others() {
+    let mut j = Joined::settled("sets-behind");
+    let m = j.manifest();
+    let d = peer("sets-behind-d", 5);
+    let (da, now, mut rng) = (d.acc.account_id, j.w.now, TestRng::seeded(95));
+    {
+        let l = j.w.live();
+        account::accept_manifest(&mut l.store, &manifest_of(&d), Some(&da), now).unwrap();
+        account::add_contact(&mut l.store, &da, "Dee", &account::own_aks(&d.store, &d.acc).unwrap(), now, &mut rng).unwrap();
+    }
+    j.w.eng.as_mut().unwrap().refresh_contacts();
+    j.w.run();
+    j.build_all();
+    for k in 0..2 {
+        j.text(&format!("text {k}"));
+    }
+    j.build_all();
+    // in the step in which C's set comes, the user writes to D and to C
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    j.w.eng.as_mut().unwrap().me = tx;
+    let evs = {
+        let p = set_of(&j, 1, m).encode().unwrap().to_vec();
+        j.c.says(&mut j.w, ctype::ADDRESS_KEY_SET, p)
+    };
+    j.w.deliver(&evs);
+    let ca = j.ca;
+    let l = j.w.live();
+    l.send_obj(&ca, ctype::TEXT, b"text 2".to_vec(), now, &mut rng).unwrap();
+    // (a row as a text to D's device has it; there is no session with D here)
+    let mut row = l.out.iter().rfind(|r| r.to_account == Some(ca)).cloned().unwrap();
+    (row.to_account, row.to_device, row.message_id, row.envelope) = (Some(da), Some(d.acc.device.device_id), None, [7; ENVELOPE_LEN]);
+    l.out.push(row);
+    j.w.run();
+    let wait = j.w.live().building.len();
+    let to = |j: &mut Joined, row: i64| j.w.live().store.conn().query_row("SELECT to_account FROM outbox WHERE out_id = ?1", [row], |r| r.get::<_, Vec<u8>>(0)).unwrap();
+    let mut order = Vec::new();
+    while order.len() < wait {
+        let Some(EngineInput::Built(v)) = rx.blocking_recv() else { continue };
+        order.extend(v.into_iter().map(|(row, ..)| row));
+    }
+    let whose: Vec<bool> = order.iter().map(|r| to(&mut j, *r) == ca).collect();
+    assert!(whose.len() >= 4 && !whose[0] && whose[1..].iter().all(|c| *c), "D's first: {whose:?}");
+    assert!(order[1..].is_sorted() && order[0] == *order.iter().max().unwrap(), "C's in order, and D's row is the youngest: {order:?}");
+    let _ = std::fs::remove_dir_all(&d.dir);
+}
