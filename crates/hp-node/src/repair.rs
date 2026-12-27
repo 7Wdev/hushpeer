@@ -375,14 +375,9 @@ impl Repair {
         });
     }
 
-    /// The lists of [`Step::link`] so far: released after a commit (`sent`), or dropped with it
-    /// when it failed (their stops are lifted).
-    pub fn lists_released(&mut self, sent: bool) {
-        for (_, d, k) in std::mem::take(&mut self.held) {
-            if !sent {
-                self.mem.list_not_sent(d, k);
-            }
-        }
+    /// The lists of [`Step::link`] so far were released, after a commit.
+    pub fn lists_released(&mut self) {
+        self.held.clear();
     }
 
     fn linked(&self, d: &Dev) -> bool {
@@ -468,7 +463,7 @@ impl Repair {
         Ok(())
     }
 
-    /// After the commit (whether or not it went through): the next drain reads the rows again.
+    /// After the commit: the next drain reads the rows again.
     pub fn committed(&mut self) {
         self.draining.clear();
     }

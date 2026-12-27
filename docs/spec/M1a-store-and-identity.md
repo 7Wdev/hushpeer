@@ -189,6 +189,7 @@ Every pragma that returns a value is read back, and a mismatch is `StoreError::C
 - Deleting a message key, a skipped key, a session or any sealed column runs inside the transaction that makes it obsolete.
 - `secure_delete` overwrites the freed content in the database pages.
 - WAL frames holding the old page images are removed by the next checkpoint. `hp-store` runs `PRAGMA wal_checkpoint(TRUNCATE)` after every transaction that deleted key material, at most once per second, and on close ⚑. The rate limit keeps a burst of deletions from costing one checkpoint each.
+- **A checkpoint that fails** does not undo the commit before it, which counts (`synchronous = FULL`). It stays owed: it is tried again with the next commit, at least one second later, until one works, and a store that is opened always owes one, since the log may hold what a failed one left there. The app is told once that deleted keys and texts may still lie in the log (orch, issue #1, 7975627787).
 - Tests as in Q7.
 
 ### 2.8 Transactions and "persist before send"

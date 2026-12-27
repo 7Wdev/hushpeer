@@ -13,7 +13,7 @@
 //! not a whole post's, and a newer post does not wait behind an older one.
 //!
 //! **After the commit** that stores the session state they were sealed with, as a `SyncList`'s
-//! frames; a commit that fails puts the window back.
+//! frames; they wait for one that fails until it is written (M3 §5.2).
 //!
 //! Nothing here logs.
 
@@ -80,25 +80,12 @@ impl Transfers {
         self.by_dev.remove(to);
     }
 
-    /// The commit of this iteration's frames: they leave, or their objects wait again.
-    pub fn committed(&mut self, ok: bool) -> Vec<(u64, Vec<u8>)> {
-        let frames = std::mem::take(&mut self.frames);
-        if !ok {
-            // none of them reaches its link, also those of a transfer that another replaced
-            for t in self.by_dev.values_mut().filter(|t| frames.iter().any(|(l, _)| *l == t.link)) {
-                t.busy = false;
-            }
+    /// The commit of this iteration's frames: they leave.
+    pub fn committed(&mut self) -> Vec<(u64, Vec<u8>)> {
+        for t in self.by_dev.values_mut() {
+            t.window.clear();
         }
-        for t in self.by_dev.values_mut().filter(|t| !t.window.is_empty()) {
-            if ok {
-                t.window.clear();
-            } else {
-                for o in t.window.drain(..).rev() {
-                    t.queue.push_front(o);
-                }
-            }
-        }
-        if ok { frames } else { Vec::new() }
+        std::mem::take(&mut self.frames)
     }
 
     /// The frames on `link` have gone. `true` if more may be sealed now.
@@ -134,24 +121,22 @@ mod tests {
         (0..n).map(|i| (b, vec![i])).collect()
     }
 
-    /// The frames of a post that a newer one replaced in the same iteration never left when the
-    /// commit fails: the newer one does not wait for them.
+    /// The frames of a post that a newer one replaced in the same iteration have the link still:
+    /// the newer one goes after them.
     #[test]
-    fn a_failed_commit_leaves_nobody_waiting_for_frames_that_never_left() {
+    fn a_newer_post_goes_after_the_window_of_the_one_it_replaced() {
         let mut t = Transfers::default();
         t.start(M, 7, 10, &post(1, 9));
         assert_eq!(t.next().map(|x| (x.1, x.2, x.3)), Some((7, 10, post(1, 9)[..WINDOW].to_vec())));
         t.frames.push((7, vec![0]));
         t.start(M, 7, 11, &post(2, 2));
         assert!(t.next().is_none(), "the older window has the link");
-        assert!(t.committed(false).is_empty());
+        assert_eq!(t.committed().len(), 1);
+        assert!(t.next().is_none(), "until its frames have gone");
+        assert!(t.low_sent(7));
         assert_eq!(t.next().map(|x| (x.2, x.3)), Some((11, post(2, 2))));
-        // the same objects again in their order after a failed commit
         t.frames.push((7, vec![0]));
-        assert!(t.committed(false).is_empty());
-        assert_eq!(t.next().map(|x| x.3), Some(post(2, 2)));
-        t.frames.push((7, vec![0]));
-        assert_eq!(t.committed(true).len(), 1);
+        assert_eq!(t.committed().len(), 1);
         assert!(!t.low_sent(7), "all of it has gone");
         assert!(t.next().is_none());
     }
@@ -166,7 +151,7 @@ mod tests {
         assert_eq!([t.next().unwrap().0, t.next().unwrap().0], [M, n]);
         t.frames.extend([(7, vec![7]), (8, vec![8])]);
         t.link_down(7);
-        assert_eq!(t.committed(true), vec![(8, vec![8])]);
+        assert_eq!(t.committed(), vec![(8, vec![8])]);
         assert_eq!((t.waiting(&M), t.waiting(&n)), (0, 9 - WINDOW));
         assert!(!t.low_sent(7) && t.low_sent(8));
         t.give_up(&n);

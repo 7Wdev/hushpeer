@@ -193,11 +193,11 @@ fn encrypted_delete_then_checkpoint() {
     .unwrap();
     s.transaction(|tx, _| Ok(tx.execute("DELETE FROM session", [])?)).unwrap();
     s.note_key_deletion();
-    assert!(s.maybe_checkpoint(10_000).unwrap());
-    assert!(!s.maybe_checkpoint(10_500).unwrap(), "nothing new deleted");
+    assert!(s.maybe_checkpoint(10_000));
+    assert!(!s.maybe_checkpoint(10_500), "nothing new deleted");
     s.note_key_deletion();
-    assert!(!s.maybe_checkpoint(10_900).unwrap(), "rate limit: under one second");
-    assert!(s.maybe_checkpoint(11_000).unwrap());
+    assert!(!s.maybe_checkpoint(10_900), "rate limit: under one second");
+    assert!(s.maybe_checkpoint(11_000));
     assert_eq!(fs::metadata(dir.join(format!("{MAIN_DB}-wal"))).map(|m| m.len()).unwrap_or(0), 0);
     let n: i64 = s.conn().query_row("SELECT count(*) FROM session", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 0);

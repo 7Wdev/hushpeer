@@ -261,7 +261,7 @@ impl Live {
     fn own_link_unproven(&mut self, l: u64, now: u64, rng: &mut dyn CryptoRng) {
         let Some(key) = self.bound.remove(&l) else { return };
         self.repair.own_link_ended(l, now);
-        self.sync_frames.retain(|(x, _)| *x != l);
+        self.drop_lists(l);
         self.share_bound();
         self.router_bound(now, rng);
         self.lost_bound.insert(l, (key, now));
@@ -530,6 +530,40 @@ mod tests {
         // the link ends, and the proof with it
         w.down(7);
         assert_eq!(w.proven(7), [false, false]);
+        w.end();
+    }
+
+    /// Two of the losses listed in 8005507806: the `AksUpdate` that goes again when a link comes up,
+    /// and the digest that confirms the set. A commit that failed with one of them cost a day.
+    #[test]
+    fn a_new_own_set_and_its_confirmation_wait_for_a_failed_commit() {
+        let mut w = Two::new("pair-aks-fail", 241);
+        w.share_a_key();
+        let version = |w: &mut Two, i: usize| -> i64 { w.live(i).store.conn().query_row("SELECT max(aks_version) FROM address_key_set WHERE account_id = (SELECT account_id FROM account)", [], |r| r.get(0)).unwrap() };
+        let lags = |w: &mut Two| -> i64 { w.live(0).store.conn().query_row("SELECT count(*) FROM own_aks_lag", [], |r| r.get(0)).unwrap() };
+        let fail = |w: &mut Two, i: usize, what: &str| w.live(i).store.conn().execute_batch(&format!("CREATE TEMP TRIGGER injected BEFORE {what} BEGIN SELECT RAISE(ABORT, 'injected'); END")).unwrap();
+        let works = |w: &mut Two, i: usize| w.live(i).store.conn().execute_batch("DROP TRIGGER injected").unwrap();
+        // E's keys rotate; what it sends then is lost on its way
+        let now = w.now();
+        w.live(0).store.conn().execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = ?1 WHERE id = 1", [now as i64]).unwrap();
+        w.live(0).rotation_checked_ms = 0;
+        w.run(5);
+        assert_eq!(lags(&mut w), 1, "control: N is behind");
+        assert!(version(&mut w, 1) < version(&mut w, 0));
+        w.live(0).store.conn().execute("DELETE FROM outbox", []).unwrap();
+        // on a link it goes without a row: its commit notes that it went
+        fail(&mut w, 0, "UPDATE ON main.own_aks_lag");
+        fail(&mut w, 1, "INSERT ON main.outbox WHEN NEW.own_ref = x'07'");
+        w.up(7);
+        w.run(5);
+        assert!(version(&mut w, 1) < version(&mut w, 0), "control: the set was in the step that failed");
+        works(&mut w, 0);
+        w.run(20);
+        assert_eq!(version(&mut w, 1), version(&mut w, 0), "the set goes with the commit that works");
+        assert_eq!(lags(&mut w), 1, "control: N's digest was in the step that failed");
+        works(&mut w, 1);
+        w.run(20);
+        assert_eq!(lags(&mut w), 0, "and the digest that confirms it");
         w.end();
     }
 
