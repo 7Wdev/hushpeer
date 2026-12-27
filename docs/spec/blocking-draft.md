@@ -30,7 +30,9 @@ In the transaction of M1a §8.5:
 1. Draw a **block secret** `s` (32 random bytes). It goes into the `Block` op, so every own device and the backup have it. Where several `Block`s stand, the newest one's counts, as for the rest of the row (M5a §4.3).
 2. For each device of the account that has a session, make one notice, `BLOCK_NOTICE { kind = blocked, s }`, as an ordinary own message. Only the device where the user blocked does so, never one that hears it by sync.
 3. **The sessions go at once, as today.** What stays is the finished envelope of each notice and the way to that device (`tag_key`, mailbox keys), in rows of their own, sealed. The envelope is sent again once a day, at a drawn time, each time under the cover of its day (M1b §6.7), so nobody can tie two of them together. It ends with the acknowledgement, at the latest after `BLOCK_TOLD_FOR` (30 days).
-4. **The acknowledgement comes under a tag from `s`** (2.4), not in the session: B isn't told V's new keys, and V hears its old tags for only 4 more days.
+4. **The acknowledgement is the bundle's own** (M1b §6.7, M2 §4): the secret comes out of the envelope when B opens it, goes round as the acks of all bundles do, and is another one under each day's tag. V keeps it, sealed, beside the finished envelope, and **listens on nothing for it.**
+
+*(Stand-in, 2026-12-27, in place of an acknowledgement under a tag from `s`. B can compute such a tag. V's interest filter goes to every neighbour, so B would have recognised V's device by it on any Wi-Fi and on any internet link, for up to 30 days, and B alone decides how long, by not acknowledging. That a blocked person can't do this any more is what the key change at a block is for.)*
 
 *(orch, 2026-12-27, in place of sessions that stay "closing": those kept a ratchet alive for 30 days for somebody who has just been blocked, had to try every envelope of theirs, and lost the acknowledgement once V's old tags were no longer heard. Now nothing of the blocked person is opened any more from the moment of the block.)*
 
@@ -43,17 +45,21 @@ If the user unblocks before it has left, it is deleted and nobody is told anythi
 
 A notice counts only in a session with a device in that account's current manifest. Then, in one transaction: a row `blocked_by (account_id, s sealed, day)`; the sessions with that account and what waits for it in `outbox` go; the app shows "*Name* has blocked you", and that these messages were not delivered. The row is synced to the other own devices, and so is its end, so an unblock that reaches one of them reaches all.
 
-- **Limits.** The device listens on one more tag for each row, `BLOCKED_BY_LISTEN_MAX` (32) rows for `BLOCKED_BY_LISTEN` (365 days). When they are full, the contact who was here for the shortest time makes room. So accounts made to block people with them push out only each other, whether they come first or last *(orch)*. A row beyond that is shown, only an unblock can't be told. The row ends with an unblock, a new contact with that account, or when the user deletes it.
+- **B's own keys change as well,** as when a contact is removed: V was one, and could go on recognising B's devices.
+- **Limits.** The device asks for an unblock (2.4) for `BLOCKED_BY_LISTEN_MAX` (32) rows, each for `BLOCKED_BY_LISTEN` (365 days). When they are full, the contact who was here for the shortest time makes room. So accounts made to block people with them push out only each other, whether they come first or last *(orch)*. A row beyond that is shown, only an unblock can't be told. The row ends with an unblock, a new contact with that account, or when the user deletes it.
 - It proves nothing to others, and carries no reason, no time and no other device.
 
 ### 2.4 At an unblock
 
 The contact and the sessions are gone by then, so only `s` is needed:
 
-- **No holds and no registration at anchors** *(orch)*: V repeats it every day for 30 days, and a carrier keeps each for 72 h. A device listens on eight of its `blocked_by` rows a day, in turn: all 32 at once would fill its interest filter visibly more than a usual one's, and a neighbour could guess that this user has been blocked, and how often.
-- `tag(e) = derive_key(BLOCK_TAG, s ‖ e)[0..8]` for the day `e`, and a key `derive_key(BLOCK_SEAL, s ‖ e)` for one bundle: `kind = unblocked`, and either nothing or the seed of a fresh one-time link. Nobody without `s` can tell it from any other bundle.
+- **B asks, and nobody listens** *(Stand-in, in place of a tag in B's interest filter)*. V can compute the tag, too. In B's filter it would have shown V, for a year, which device on a Wi-Fi or at the other end of a link is B's. And a bundle that no anchor holds and no directory names reaches B only by chance, once the network is large. So V **parks** the unblock at its own anchors, under the tag of the week, as it does its backup (M4 §6.2, `CacheBundle`), padded to the length of an invite bundle. B asks for each of its rows once a week, on a drawn day and time, as for an invite (`FetchBundle`). No filter changes at either side, so nothing shows how often somebody was blocked, and there is no need for eight in turn.
+  - *What it shows:* V's anchors hold one more invite-like bundle. Whoever answers for a tag in the directory sees that somebody asks. V can be that one, and then learns that B still asks, and what every joiner shows to an inviter today, no more. A drawn day leaves V no time to wait at.
+  - *The price:* B hears of it up to a week later. Devices that only ever meet on a LAN don't hear of it: they meet, and can scan.
+- `tag(w) = derive_key(BLOCK_TAG, s ‖ w)[0..8]` for the week `w`, and a key `derive_key(BLOCK_SEAL, s ‖ w)` for one object: `kind = unblocked`, and either nothing or the seed of a fresh one-time link. Nobody without `s` can tell it from any other bundle.
 - **The user chooses:** "Unblock" or "Unblock and invite again". Without the second, talking again takes a new invite, as today.
-- It goes out again once a day, at a drawn time, until it is acknowledged under a second tag from `s`, for at most `BLOCK_TOLD_FOR` (30 days). Then both sides delete `s`.
+- **The link has to be that account's** *(Stand-in)*. `s` is on every device of both sides and in the backup, so whoever gets hold of one could say "unblocked" and add a link of their own, and B would take the stranger for V. So B's app takes a link from an unblock only if its inviter **proves** (manifest) to be the account of that row. Otherwise it goes, and the row stays.
+- It stays parked for `BLOCK_TOLD_FOR` (30 days), so B's weekly question meets it at least three times. Then V deletes `s`; B does once it has it.
 - A later block draws a new `s`. A block without a secret (an unproven request, a group member without a session) has nobody to tell, and its unblock is silent.
 
 ### 2.5 A request in the name of a blocked account
@@ -71,9 +77,10 @@ The contact and the sessions are gone by then, so only `s` is needed:
 A block binds an account, not a person (HLD §5.6), so what is judged is the way in. A door is an own link (`contact.origin_invite`) or a mutual contact who introduced somebody.
 
 - **The link.** A block replaces the reusable link that the person came through. It is asked in the same dialog and preset, since a printed link can't be called back. The old one closes **as an expired link does, not as a revoked one** (M1a §6.8): it takes nothing new, and requests that wait there can still be accepted. A revocation would delete them, and with them innocent people (G2). The new link starts like any new one. Contacts stay.
-- **The hallway: one-time links, as long as any block stands.** Today whoever uses one first is let in. While this user has blocked somebody, they are let in all the same, with the same messages and acknowledgements, so the guest can't see a difference (orch's point in 8106700190: a visible question would show that this user has blocked somebody). Only **on the user's device** the contact is *new*: it stands in the list as "**Tom**, by the link you made for *Anna*", once with a quiet notification, and what it writes is counted, not shown. **Opening it asks once:** "Let Tom in?" with *Yes* and *No*. *No* removes the contact with a rotation, as removing a contact does today, and isn't told to the guest.
+- **The hallway: one-time links, as long as any block stands.** Today whoever uses one first is let in. While this user has blocked somebody, they are let in all the same, with the same messages and acknowledgements, so the guest can't see a difference (orch's point in 8106700190: a visible question would show that this user has blocked somebody). Only **on the user's device** the contact is *new*: it stands in the list as "by the link you made for *Anna*", once with a quiet notification, and what it writes is counted, not shown. **Opening it asks once:** "Let Tom in?" with *Yes* and *No*. *No* removes the contact with a rotation, as removing a contact does today, and isn't told to the guest.
   - *No fixed time (orch).* It was 30 days, and a careful one only had to wait for the 31st. Since the question comes when the user opens the chat anyway, it costs one tap for each new contact and needs no end. Who has blocked nobody never sees it (G5).
   - *Nobody is asked about somebody with an alibi, or met in person* (both scanned, or nearby with the 6 digits).
+  - **Before *Yes* nothing shows that the guest wrote** *(Stand-in)*. The name is the guest's own text, 64 bytes of it, so a blocked person could still get a sentence to the user with each new link. The line is "Somebody came by the link you made for *Anna*", and the name shows after a tap on it. The same for a request that waits because of its signs.
   - Until *Yes* there are no read receipts and no "typing", as for a chat that isn't opened.
 - **The friend.** If two people whom the same mutual contact introduced are blocked within 90 days, that contact's introductions no longer lift a request into *Known*, until 30 days have passed without another. Counted on the device only, and the contact isn't told.
 - **Not taken over:** raising the link's `min_work` with each block. It is in the link's bundle, so everybody with the link could count the blocks by it (orch, 8106700190).
@@ -172,7 +179,7 @@ With the last condition switched off, the third rule's result comes back, so it 
 
 **HLD §5.6, in place of "They are not told":**
 
-> | They are told, and nobody else | One notice to the blocked account's devices, sealed in their sessions before those are deleted; sent 1 to 2 hours after the block, apart from the key change. Who only claims the account learns nothing. An unblock is told too, under a tag that only the two sides can compute. |
+> | They are told, and nobody else | One notice to the blocked account's devices, sealed in their sessions before those are deleted; sent 1 to 2 hours after the block, apart from the key change. Who only claims the account learns nothing. An unblock is told too: it is left under a tag that only the two sides can compute, and the other side asks for it. Neither side can be recognised by it. |
 
 *Repeat requests* gets: "…are dropped in the *Blocked* lane; through a one-time link they are answered like any claim, and told once the account is proven." *Limit* gets a pointer to sections 3 to 5.
 
@@ -190,6 +197,8 @@ With the last condition switched off, the third rule's result comes back, so it 
 - G3: three runs, with the claimed account blocked, unknown, and a contact, until just before the manifest: the same frames, acknowledgements and tags. Two runs, with and without the hallway: the same until the user answers.
 - G3 on the network: a rotation after a block and one after a revocation can't be told apart, but for one more bundle like any other some time later.
 - G5: without any block, no question and nothing waits, over the whole of `hp-netsim`.
+- **Recognising** *(Stand-in)*: with everything that B has after a block, no filter, tag or frame of V's devices can be told from a stranger's once V's old tags have ended (4 days), and the same for V and B's devices.
+- An unblock with somebody else's link, made with the right `s`: dropped, and the row stays.
 - Two own devices, one offline: a block on one and an unblock on the other tell exactly once each.
 - A stop at every step of a block, a notice and an unblock: told or not told, never half.
 - The attacks of section 4, in the real code.
@@ -198,5 +207,5 @@ With the last condition switched off, the third rule's result comes back, so it 
 
 1. **orch's owner** on telling at all (8106700190, point 1).
 2. For orch: is the monthly list (section 4) worth it from the start, or only if the doors turn out not to be enough? orch would build the doors first, and the order here allows that: each section works without the next.
-3. *(Answered, orch: no holds and no anchors, 2.4.)*
+3. For orch: the unblock is parked and asked for now, instead of listened for (2.4). Your reason against holds, that a full filter shows how often somebody was blocked, is met: no filter has anything of it.
 4. All numbers of sections 5 and 6 are from made-up people. Real ones can't be collected (G4), so the friend test is the place to ask.
