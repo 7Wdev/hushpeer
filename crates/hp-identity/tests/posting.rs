@@ -77,7 +77,7 @@ impl Dev {
         }
     }
     fn waits(&self) -> usize {
-        posting::waiting(&self.node.store.conn()).unwrap().len()
+        posting::waiting(self.node.store.conn()).unwrap().len()
     }
     /// The next check: whether this device has a change of its own to post, and how many of the
     /// others' changes still wait.
@@ -251,13 +251,13 @@ fn a_post_ends_the_makers_change_and_the_others_wait() {
     let before = n.posted();
     assert_eq!(n.check(), (false, 1), "the other one waits");
     assert_eq!(n.posted(), before, "nothing is taken as posted while it does");
-    let h = posting::waiting(&n.node.store.conn()).unwrap()[0];
+    let h = posting::waiting(n.node.store.conn()).unwrap()[0];
     assert_eq!((h.maker, h.heard_ms), (e.id(), T0 + 2));
     // a further change does not put the wait off
     e.block(10, T0 + 3);
     let ops = e.leave(&n.id());
     n.hear(&e.id(), ops, T0 + 4);
-    assert_eq!(posting::waiting(&n.node.store.conn()).unwrap()[0].heard_ms, T0 + 2);
+    assert_eq!(posting::waiting(n.node.store.conn()).unwrap()[0].heard_ms, T0 + 2);
     e.post(T0 + HOUR);
     assert_eq!(e.check(), (false, 0));
     let ops = e.leave(&n.id());

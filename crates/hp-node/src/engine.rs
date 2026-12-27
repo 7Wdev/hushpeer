@@ -6247,11 +6247,11 @@ impl Live {
         let answer = match b.ctype {
             ctype::MAILBOX_BACKUP => {
                 let Ok(p) = MailboxBackup::decode(&b.payload) else { return };
-                self.keeper.piece(&mut self.store.relay(), b.link, (&owner, &b.from.1), b.sent_ms, p, quota, now)
+                self.keeper.piece(self.store.relay(), b.link, (&owner, &b.from.1), b.sent_ms, p, quota, now)
             }
             ctype::MAILBOX_BACKUP_RETAG => {
                 let Ok(r) = MailboxBackupRetag::decode(&b.payload) else { return };
-                self.keeper.retag(&mut self.store.relay(), &owner, b.sent_ms, &r, quota.is_some(), now).map(Some)
+                self.keeper.retag(self.store.relay(), &owner, b.sent_ms, &r, quota.is_some(), now).map(Some)
             }
             _ => {
                 if let Ok(h) = MailboxBackupHeld::decode(&b.payload)

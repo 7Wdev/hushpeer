@@ -636,6 +636,14 @@ The mobile renderer passes the surface configuration required by the locked vers
 
 ## Next action
 
+**The backup's posting, step 6e (Cloud helper, team 2, 2026-12-26, for review, not gated).** Branch `claude/m5a-6e-posting` = `main` 806d6ad + `orch/m5a-6e` 2af73ff, merged for real, and the posting connected to the seam. Spec M5a §6.1 ("How a device knows what to post", "The way to a mailbox"), §6.4, §7.7.
+- **What it does now:** the owner's change is posted, one post an hour at most, over the live bound links; the mailbox stores it whole and answers; the first answer makes the `BackupPosted` op. Each week a retag. `Live::backup_step` once a second, `hp-node/src/backup_post.rs`.
+- **From the merge:** the relay store's whole sets (C) replace `PieceSets`, `store_piece` and `retag_pieces`. A mailbox drops an owner's backup with the duty, at a block and at a removal; the daily clean-up takes those of anybody who is neither a contact nor served (`mailbox_store::drop_ownerless_backups`). Of another own device's invite ops, only what changes a reusable invite in the backup waits for a post.
+- **New:** `Poster::answered` takes a refusal too: a mailbox that lost the post gets the whole of it after it refuses the retag, one that refuses the post gets it an hour later, and no answer can drive a loop. The sealed blob stays until the next post. A set from a fast clock is passed under the time after it, at that mailbox alone.
+- **Tests:** `backup_post/tests.rs`, and three end to end with two engines in `engine/backup_tests.rs` (`an_owners_change_reaches_the_mailboxs_store_and_the_mailbox_answers`, `the_weekly_retag_and_a_mailbox_that_lost_the_backup`, `a_change_gets_past_a_set_from_a_fast_clock`). RUNS
+- **Not in it:** the restore's search (step 4 below: `backup_restore.rs` is not in `lib.rs`, has no tests, and must also look one week ahead, §6.1). Until it calls `restore::end_search`, **a restored account posts nothing**, on purpose: it could overwrite a backup that it has not found yet. And the app's count of the mailboxes that hold the last backup (7945506131) needs `hp-api`.
+- **Migration 8 and relay migration 2 changed in place: recreate every dev and friend-test store and account.**
+
 **M5a: multi-device (link, sync, revoke) and mailboxes.** Brief: `docs/briefs/M5a-devices-mailboxes.md` (written by the stand-in in orch's place; orch confirmed it on 2026-12-16).
 - **The owner's decisions, 2026-12-12** (recorded in the brief):
   - M5 is split: M5a first, then M5b, groups (`hp-group`). The README stays at `M5 / M12` until both are done.
