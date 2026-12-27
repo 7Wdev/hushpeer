@@ -1,9 +1,12 @@
 //! Relay store with hard quotas (HLD §13; M1a spec §3.3). Contents come in M2; this is the
 //! bucket and quota mechanism.
 
+use std::collections::BTreeMap;
+
 use hp_wire::consts::{BACKUP_PIECES_MAX, BACKUP_PIECE_MAX, RELAY_ITEM_OVERHEAD};
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::db;
 use crate::error::StoreError;
 use crate::Result;
 
@@ -113,6 +116,21 @@ pub struct OwnRow {
     pub place: u8,
 }
 
+/// SQLCipher 4's page (M1a §2.4).
+const PAGE: u64 = 4096;
+
+/// Free pages that go in one step of [`RelayStore::shrink`], at first and at most. Each step moves as
+/// many pages at most, and needs so much room in the log.
+const SHRINK_PAGES: (i64, i64) = (256, 4096);
+
+/// Rows that go in one transaction of [`RelayStore::empty`]: at least, at first and at most. The
+/// first ones need some 2 MiB for the log, most of it for the indexes.
+const EMPTY_ROWS: (usize, usize, usize) = (32, 512, 24 * 1024);
+
+/// The page cache meanwhile (KiB). It holds all that the largest of them changes: a page that is
+/// thrown out of it goes to the log, also one that the file will not have any more.
+const EMPTY_CACHE_KIB: i64 = 32 * 1024;
+
 /// The relay store. Owns its connection (`relay.db`, `synchronous = NORMAL`).
 pub struct RelayStore {
     pub(crate) conn: Connection,
@@ -122,10 +140,36 @@ fn charge(len: usize) -> i64 {
     len as i64 + RELAY_ITEM_OVERHEAD as i64
 }
 
+/// At most `pages` free pages go from the end of the file, 0: all; what lies there moves first.
+fn cut(c: &Connection, pages: i64) -> Result<()> {
+    let mut st = c.prepare(&format!("PRAGMA incremental_vacuum({pages})"))?;
+    // each row that it returns is a page
+    let mut rows = st.query([])?;
+    while rows.next()?.is_some() {}
+    Ok(())
+}
+
+fn write_low_cap(c: &Connection, low: Option<(u64, u64)>) -> Result<()> {
+    let sql = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+    c.execute("UPDATE totals SET low_cap = ?1, low_ms = ?2 WHERE id = 1", params![low.map(|l| sql(l.0)), low.map(|l| sql(l.1))])?;
+    Ok(())
+}
+
 impl RelayStore {
     pub(crate) fn new(conn: Connection, cap: u64) -> Result<Self> {
         conn.execute("INSERT OR IGNORE INTO totals (id, used, cap) VALUES (1, 0, ?1)", [cap as i64])?;
         conn.execute("UPDATE totals SET cap = ?1 WHERE id = 1", [cap as i64])?;
+        if !db::can_shrink(&conn)? {
+            // A file from before §2.9 is written anew, once. Without room for that it stays as it is,
+            // and the next start tries again
+            if let Err(e) = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;") {
+                let e = StoreError::from(e);
+                if !e.is_storage() {
+                    return Err(e);
+                }
+            }
+            let _ = db::checkpoint(&conn);
+        }
         Ok(Self { conn })
     }
 
@@ -283,6 +327,135 @@ impl RelayStore {
         }
         tx.commit()?;
         Ok(rejected)
+    }
+
+    /// Bytes charged to the carried bundles, and the bytes of the file's free pages: what the
+    /// strangers' part takes of the disk. No free pages in a file that can't give them back.
+    pub fn strangers_part(&self) -> Result<(u64, u64)> {
+        let carried = self.kind_used(BucketKind::Carried)?;
+        let spare = if db::can_shrink(&self.conn)? { self.pragma("freelist_count")?.saturating_mul(PAGE) } else { 0 };
+        Ok((carried, spare))
+    }
+
+    fn pragma(&self, name: &str) -> Result<u64> {
+        let n: i64 = self.conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))?;
+        Ok(n.max(0) as u64)
+    }
+
+    /// The lower cap of the carried bundles after a full disk and when it was set (M1a §2.9); `None`:
+    /// the platform's holds.
+    pub fn low_cap(&self) -> Result<Option<(u64, u64)>> {
+        let (c, at): (Option<i64>, Option<i64>) = self.conn.query_row("SELECT low_cap, low_ms FROM totals WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(c.map(|c| (c.max(0) as u64, at.unwrap_or(0).max(0) as u64)))
+    }
+
+    pub fn set_low_cap(&mut self, low: Option<(u64, u64)>) -> Result<()> {
+        write_low_cap(&self.conn, low)
+    }
+
+    /// The size of the file as SQLite has it, in bytes.
+    pub fn file_len(&self) -> Result<u64> {
+        Ok(self.pragma("page_count")? * PAGE)
+    }
+
+    /// As [`Self::apply`], for a full disk (M1a §2.9): `ops` removes most of what is carried, `low` is
+    /// stored with it, and the file gives the room back as it goes. In parts, each a transaction and
+    /// a checkpoint: a stop between two leaves a whole store. The `Remove`s come first, then the rest
+    /// in one. An error leaves what was done; the same `ops` can be given again.
+    ///
+    /// One part deletes its rows and cuts the file, so that the log gets only the pages that the file
+    /// still has afterwards. The rows that lie last in it go first: then few pages have to move. A
+    /// part that finds no room is tried with fewer rows.
+    pub fn empty(&mut self, ops: &[RelayOp<'_>], low: (u64, u64)) -> Result<u32> {
+        let (mut rows, mut rest) = (Vec::new(), Vec::new());
+        {
+            let mut find = self.conn.prepare("SELECT rowid FROM item WHERE bucket_id = ?1 AND item_id = ?2")?;
+            for op in ops {
+                match op {
+                    RelayOp::Remove { bucket, item_id } => rows.extend(find.query_row(params![bucket, &item_id[..]], |r| r.get::<_, i64>(0)).optional()?),
+                    op => rest.push(*op),
+                }
+            }
+        }
+        rows.sort_unstable();
+        self.shrink();
+        let cache: i64 = self.conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+        self.conn.execute_batch(&format!("PRAGMA cache_size = -{EMPTY_CACHE_KIB};"))?;
+        let r = self.empty_rows(&mut rows, low);
+        self.conn.execute_batch(&format!("PRAGMA cache_size = {cache};"))?;
+        r?;
+        self.apply(&rest)
+    }
+
+    fn empty_rows(&mut self, rows: &mut Vec<i64>, low: (u64, u64)) -> Result<()> {
+        let (least, mut n, most) = EMPTY_ROWS;
+        loop {
+            let from = rows.len().saturating_sub(n);
+            match self.empty_part(&rows[from..], low) {
+                Ok(()) => {
+                    rows.truncate(from);
+                    n = (2 * n).min(most);
+                }
+                Err(e) if e.is_full() && n > least => n /= 2,
+                Err(e) => return Err(e),
+            }
+            if rows.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// One transaction of [`Self::empty`], and its checkpoint.
+    #[doc(hidden)]
+    pub fn empty_part(&mut self, rows: &[i64], low: (u64, u64)) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            // not `RETURNING`, which makes it ten times slower
+            let mut find = tx.prepare("SELECT bucket_id, length(bytes) FROM item WHERE rowid = ?1")?;
+            let mut del = tx.prepare("DELETE FROM item WHERE rowid = ?1")?;
+            let mut gone: BTreeMap<i64, i64> = BTreeMap::new();
+            for row in rows {
+                let (bucket, len): (i64, i64) = find.query_row([row], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                del.execute([row])?;
+                *gone.entry(bucket).or_default() += len + RELAY_ITEM_OVERHEAD as i64;
+            }
+            for (bucket, bytes) in gone {
+                tx.execute("UPDATE bucket SET used = used - ?1 WHERE bucket_id = ?2", params![bytes, bucket])?;
+                tx.execute("UPDATE totals SET used = used - ?1 WHERE id = 1", [bytes])?;
+            }
+        }
+        write_low_cap(&tx, Some(low))?;
+        cut(&tx, 0)?;
+        tx.commit()?;
+        db::checkpoint(&self.conn)
+    }
+
+    /// Gives the file's free pages back to the disk, and returns how many bytes that were. In steps,
+    /// each a transaction and a checkpoint that cuts the file: a stop between two leaves a whole
+    /// store. One that fails (it needs a little room itself) ends it.
+    pub fn shrink(&mut self) -> u64 {
+        let mut given = 0;
+        let mut n = SHRINK_PAGES.0;
+        while let Ok(Some(more)) = self.shrink_step(n) {
+            given += more;
+            n = (2 * n).min(SHRINK_PAGES.1);
+        }
+        given
+    }
+
+    /// One step of [`Self::shrink`]: at most `pages` go. `None`: there was none left.
+    #[doc(hidden)]
+    pub fn shrink_step(&mut self, pages: i64) -> Result<Option<u64>> {
+        // what the last transactions wrote is in the log yet
+        db::checkpoint(&self.conn)?;
+        let before = self.pragma("page_count")?;
+        if !db::can_shrink(&self.conn)? || self.pragma("freelist_count")? == 0 {
+            return Ok(None);
+        }
+        cut(&self.conn, pages)?;
+        db::checkpoint(&self.conn)?;
+        let gone = before.saturating_sub(self.pragma("page_count")?);
+        Ok((gone > 0).then_some(gone * PAGE))
     }
 
     /// Tests only: every write fails while `on`, as with a full disk.

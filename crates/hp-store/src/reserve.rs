@@ -9,6 +9,7 @@ use hp_wire::consts::STORE_RESERVE;
 use rand_core::CryptoRng;
 
 use crate::files::sync_dir;
+use crate::relay::RelayOp;
 use crate::store::Store;
 use crate::Result;
 
@@ -73,6 +74,20 @@ impl Store {
             self.pages_for_test(STORE_RESERVE / 4096);
         }
         there
+    }
+
+    /// Empties `relay.db` of what `ops` removes ([`crate::RelayStore::empty`]), and says how many
+    /// bytes the disk got back, also when it failed on the way.
+    pub fn empty_relay(&mut self, ops: &[RelayOp<'_>], low: (u64, u64)) -> (u64, Result<u32>) {
+        let len = |s: &mut Store| s.relay().file_len().unwrap_or(0);
+        let before = len(self);
+        let r = self.relay().empty(ops, low);
+        let given = before.saturating_sub(len(self));
+        #[cfg(feature = "insecure-plain-for-tests")]
+        if given > 0 && self.full_for_test {
+            self.pages_for_test(given / 4096);
+        }
+        (given, r)
     }
 
     /// Tests only: the disk is full (`on`), as far as the main database and the reserve see it:

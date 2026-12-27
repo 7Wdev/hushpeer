@@ -488,6 +488,22 @@ impl Stores {
         (quota + self.used_bare).saturating_sub(self.used_relay + self.used_handed_on) >= ITEM_SIZE
     }
 
+    /// What the relay quota counts: the bundles carried for others, and the own ones handed on.
+    pub fn relay_bytes(&self) -> u64 {
+        self.used_relay + self.used_handed_on
+    }
+
+    /// M1a §2.9: drops what is over `quota` of the relay store, in the order of every full store. So
+    /// an own bundle that was handed over whole goes when a relay's would, and nobody can tell
+    /// them apart. Nothing else is touched: no own bundle with copies, hold or mailbox bucket.
+    pub fn trim_relay(&mut self, quota: u64) {
+        while self.relay_bytes() > quota {
+            let Some(&(_, id)) = self.relay_keys.iter().next() else { return };
+            let gone = self.remove(&id);
+            self.note_dropped(&id, gone);
+        }
+    }
+
     /// Changes a held bundle (its copies, `handed_on`) and keeps the indexes with it.
     pub fn change(&mut self, id: &[u8; 16], f: impl FnOnce(&mut Held)) {
         // the buckets it is in, and what is unchecked; not those of a copy that is `beside` it
@@ -689,7 +705,10 @@ impl Stores {
                 }
             }
             StoreKind::Relay => {
-                while self.used_relay + self.used_handed_on + ITEM_SIZE > q.relay {
+                // M1a §2.9: a cap that is below what is held drops none of it here. A new bundle takes
+                // one place, and the total does not grow
+                let room = q.relay.max(self.relay_bytes());
+                while self.relay_bytes() + ITEM_SIZE > room {
                     let Some(&(lk, lid)) = self.relay_keys.iter().next() else { return Admit::Refused("relay quota") };
                     if key < lk {
                         return Admit::Refused("lower than every stored bundle");
@@ -974,7 +993,8 @@ impl Stores {
     }
 
     /// `used ≤ quota` for every store (check 7), and for an anchor's holds (M4 §6.1, §6.3). Not for
-    /// the mailboxes' total while a cap that has shrunk is below it (`Input::SetMailboxCap`).
+    /// the relay store and the mailboxes' total while a cap that has shrunk is below it
+    /// (`Router::set_relay_cap`, `Input::SetMailboxCap`).
     pub fn within(&self, q: &Quotas) -> bool {
         self.own_bytes() <= q.own
             && self.used_relay <= q.relay

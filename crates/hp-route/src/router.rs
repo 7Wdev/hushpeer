@@ -769,6 +769,16 @@ impl Router {
     pub fn quotas(&self) -> Quotas {
         Quotas { own: self.p.own_quota, relay: self.p.relay_quota, mailbox_owner: self.p.mailbox_owner_quota, mailbox_total: self.p.mailbox_total_quota }
     }
+    /// The relay store's cap from now on (M1a §2.9). One below what is held drops nothing, but the
+    /// store doesn't grow; `drop`, for a full disk: what is over it goes, lowest first. What goes is in
+    /// the next `persist_changes`.
+    pub fn set_relay_cap(&mut self, cap: u64, drop: bool) {
+        self.p.relay_quota = cap;
+        if drop {
+            self.stores.trim_relay(cap);
+            self.settle();
+        }
+    }
     pub fn stores(&self) -> &Stores {
         &self.stores
     }

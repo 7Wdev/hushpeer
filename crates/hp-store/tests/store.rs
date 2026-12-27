@@ -320,3 +320,85 @@ fn the_reserve_takes_its_room_and_gives_it_back() {
     assert!(Store::open(&dir, &mut vault, &mut NoAuth).unwrap().has_reserve(), "over a restart");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A store whose `relay.db` holds `mib` MiB of strangers' bundles, as they come over days: between
+/// them those of a mailbox, a held backup and rows of own bundles. Returns the carried bucket and the
+/// ids in it.
+fn with_strangers(s: &mut Store, mib: u64, mailbox_every: usize) -> (i64, Vec<[u8; 16]>) {
+    use hp_store::{OwnRow, RelayOp};
+    s.relay().set_cap(1 << 30).unwrap();
+    let r = s.relay();
+    let b = r.ensure_bucket(BucketKind::Carried, b"", 512 << 20).unwrap();
+    let m = r.ensure_bucket(BucketKind::Mailbox, &[7; 32], 512 << 20).unwrap();
+    let mut x = 0x1234_5678_9ABC_DEF1u64;
+    let mut id = || {
+        let mut v = [0u8; 16];
+        v[..8].copy_from_slice(&xorshift(&mut x).to_be_bytes());
+        v
+    };
+    let ids: Vec<[u8; 16]> = (0..(mib << 20) / 551).map(|_| id()).collect();
+    let (day, blob) = (86_400_000u64, [9u8; 487]);
+    for (k, part) in ids.chunks(5000).enumerate() {
+        let others: Vec<[u8; 16]> = part.iter().step_by(mailbox_every).map(|_| id()).collect();
+        let mut ops = Vec::new();
+        for (i, item_id) in part.iter().enumerate() {
+            let at = (k * 5000 + i) as u64;
+            ops.push(RelayOp::Put { bucket: b, item_id, rank: 0, arrival_ms: at, expires_ms: 3 * day - at * 7919 % day, bytes: &blob });
+            if i % mailbox_every == 0 {
+                ops.push(RelayOp::Put { bucket: m, item_id: &others[i / mailbox_every], rank: 0, arrival_ms: at, expires_ms: 30 * day + at, bytes: &blob });
+            }
+        }
+        assert_eq!(r.apply(&ops).unwrap(), 0);
+    }
+    r.apply(&[RelayOp::PutOwn(OwnRow { item_id: [3; 16], written_ms: 1, given_ms: 1, copies: 0, handed_on: true, place: 0 })]).unwrap();
+    assert!(r.store_set(&[8; 32], 1 << 20, 1, day, &[1; 16], &[([4; 8], vec![5; 5000])], day, 90 * day).unwrap().0);
+    s.checkpoint(0).unwrap();
+    (b, ids)
+}
+
+fn len_of(dir: &Path, name: &str) -> u64 {
+    fs::metadata(dir.join(name)).map_or(0, |m| m.len())
+}
+
+/// M1a §2.9: on a full disk most of what is carried for strangers goes, in one transaction with a
+/// small log, and the file gives its room back. The rest of it stays: mailbox buckets, pieces of
+/// backups, the rows of own bundles.
+#[test]
+fn what_strangers_left_goes_and_the_file_gets_smaller() {
+    use hp_store::RelayOp;
+    // `HP_RELAY_MIB` sets another size
+    let mib: u64 = std::env::var("HP_RELAY_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+    let mut rng = TestRng::seeded(43);
+    let dir = tmpdir("empty");
+    let mut vault = InMemoryVault::new(&mut rng);
+    let mut s = make(&dir, &mut vault, &mut rng);
+    let (b, ids) = with_strangers(&mut s, mib, 20);
+    let before = len_of(&dir, "relay.db");
+    let mailbox = s.relay().items(BucketKind::Mailbox).unwrap();
+    let (gone, stay) = ids.split_at(ids.len() * 9 / 10);
+    let ops: Vec<RelayOp> = gone.iter().map(|item_id| RelayOp::Remove { bucket: b, item_id }).collect();
+    let t = std::time::Instant::now();
+    let (given, r) = s.empty_relay(&ops, (4 << 20, 77));
+    assert_eq!(r.unwrap(), 0);
+    let after = len_of(&dir, "relay.db");
+    println!("{mib} MiB: file {before} -> {after}, given {given}, {:?}", t.elapsed());
+    assert_eq!((before - after, len_of(&dir, "relay.db-wal")), (given, 0), "the file itself is smaller");
+    assert!(given > gone.len() as u64 * 487, "{given}");
+    assert_eq!(s.relay().strangers_part().unwrap(), (stay.len() as u64 * 551, 0));
+    let mut left: Vec<[u8; 16]> = s.relay().carried().unwrap().into_iter().map(|c| c.1).collect();
+    left.sort_unstable();
+    let mut want = stay.to_vec();
+    want.sort_unstable();
+    assert_eq!(left, want);
+    assert_eq!(s.relay().items(BucketKind::Mailbox).unwrap(), mailbox);
+    assert!(s.relay().piece_by_tag(&[4; 8], 1).unwrap().is_some() && s.relay().own_rows().unwrap().len() == 1);
+    s.relay().check_invariant().unwrap();
+    // a delete overwrites again, and the cap is there after a restart
+    assert_eq!(s.relay().low_cap().unwrap(), Some((4 << 20, 77)));
+    drop(s);
+    let mut s = Store::open(&dir, &mut vault, &mut NoAuth).unwrap();
+    assert_eq!(s.relay().low_cap().unwrap(), Some((4 << 20, 77)));
+    s.relay().set_low_cap(None).unwrap();
+    assert_eq!(s.relay().low_cap().unwrap(), None);
+    let _ = fs::remove_dir_all(&dir);
+}
