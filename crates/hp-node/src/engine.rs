@@ -46,6 +46,7 @@ mod blocked;
 mod claims;
 mod linking;
 mod pairing;
+mod restoring;
 
 /// Node configuration.
 pub struct Config {
@@ -568,9 +569,8 @@ struct Live {
     /// inviter), and the builds to start after the identity work.
     pending_requests: BTreeMap<[u8; 32], PendingRequest>,
     request_jobs: Vec<RequestJob>,
-    /// M4 §6.6: the backup's keys (from the root seed, once per start), the week last posted,
-    /// whether the contents changed since, and the recovery tags a restored account looks up
-    /// until `restore_until_ms`.
+    /// M4 §6.6: the backup's keys (from the root seed, once per start), the week last posted, and
+    /// whether the contents changed since.
     recovery: Option<hp_identity::backup::RecoveryKeys>,
     backup_week: u32,
     backup_dirty: bool,
@@ -578,8 +578,9 @@ struct Live {
     poster: Poster,
     /// How many contacts can be backed up, as last seen: a change is the posting's to look at.
     backable: i64,
-    restoring: Vec<[u8; 8]>,
-    restore_until_ms: u64,
+    /// M5a §6.3 step 1: a restored account looks for its backups. As long as the store's
+    /// `restore_state` row stands.
+    search: Option<Box<restoring::Searching>>,
     /// Conversations whose graph gained messages since the last commit (graph positions are
     /// rewritten from the first one that moved).
     reorder: BTreeMap<[u8; 32], Vec<[u8; 8]>>,
@@ -1075,9 +1076,6 @@ const BLOCK_SOURCE_CONTACT: u8 = 1;
 /// is 24 fragments since M4c, 13 before; an index beyond the last finds nothing).
 const REQUEST_FRAGMENTS_CHECKED: u8 = 32;
 
-/// M4 §6.6: how long a restored account looks for its backup before giving up.
-const RESTORE_SEARCH_MS: u64 = 10 * 60_000;
-
 /// M4 §6.4: how often a pending (batched) address-key-set rotation is checked.
 const ROTATION_CHECK_MS: u64 = 60_000;
 
@@ -1407,8 +1405,7 @@ impl Engine {
             backup_dirty: true,
             poster: Poster::new(),
             backable: -1,
-            restoring: Vec::new(),
-            restore_until_ms: 0,
+            search: None,
             reorder: BTreeMap::new(),
             last_order: HashMap::new(),
             link_bind: HashMap::new(),
@@ -1619,6 +1616,7 @@ impl Engine {
         // M4 §6.6: the backup's keys, derived once from the root seed (needs authentication on a
         // real device)
         // M5a §4.4: an account made before `sync_hash_key` was kept gets it here, from the same seed
+        let mut slot = None;
         if let Some(live) = self.live.as_mut()
             && (live.recovery.is_none() || !live.repair.has_key())
         {
@@ -1633,6 +1631,7 @@ impl Engine {
                             Err(e) => trace(format_args!("sync hash key: {e:?}")),
                         }
                     }
+                    slot = Some(seed);
                 }
                 Err(e) => trace(format_args!("backup keys: {e:?}")),
             }
@@ -1686,6 +1685,8 @@ impl Engine {
         if let Some(live) = self.live.as_mut() {
             live.dirty = true;
         }
+        let now = self.now();
+        self.resume_search(slot.as_ref(), now);
         self.policy(true);
     }
 
@@ -2011,13 +2012,8 @@ impl Engine {
                 if let hp_net::node::NetEvent::InviteBundle(s) = &e
                     && let Some(live) = self.live.as_mut()
                 {
-                    // M4 §6.6: a restored account's backup, else an invite bundle
-                    if let Some(n) = live.try_restore(&s.0, now, &mut *self.plat.rng) {
-                        let _ = self.ev.send(Event::BackupRestored { blocked: n as u32 });
-                    } else {
-                        live.identity.push(IdOp::Bundle(s.0.clone()));
-                        live.dirty = true;
-                    }
+                    live.identity.push(IdOp::Bundle(s.0.clone()));
+                    live.dirty = true;
                 }
                 let _ = self.ev.send(Event::NetStage { stage: format!("{e:?}") });
             }
@@ -2142,6 +2138,7 @@ impl Engine {
                 // post that came on it: the post starts again on the next link
                 live.backups.link_down(id);
                 live.keeper.link_down(id);
+                live.recovery_link_down(id);
                 live.drop_posts(id);
                 let lost = live.bound.remove(&id);
                 if lost.is_some() {
@@ -2237,6 +2234,8 @@ impl Engine {
             self.open_link_sessions(now);
         }
         self.policy(false);
+        // M5a §6.3 step 1: what a restored account's search found, and its end
+        self.search_step(now);
         // M4 §6.4: a batched rotation that became due; a new tag epoch for the previous sets' tags
         let (mut rotated, mut new_epoch, mut flood_changed, mut contacts_dropped) = (false, false, false, false);
         if let Some(live) = self.live.as_mut() {
@@ -2345,17 +2344,13 @@ impl Engine {
             let links: Vec<_> = joins.iter().filter_map(|ls| open_link(&live.store, ls)).collect();
             let secs: Vec<_> = links.iter().map(|l| (l.kind, hp_identity::invite::InviteSecrets::derive(&SecretBytes::from_array(*l.seed.expose_secret())))).collect();
             let want: Vec<[u8; 8]> = secs.iter().map(|(_, s)| s.invite_tag).collect();
-            // M4 §6.6: a restored account looks up its backup on the recent weeks' tags
-            if now >= live.restore_until_ms {
-                live.restoring.clear();
-            }
             n.send(hp_net::node::NetCmd::FetchInvites(hp_net::tagdir::Tags(want)));
             // review fix 5: the recovery tags only to anchors and relays, not to every link
-            n.send(hp_net::node::NetCmd::FetchRecovery(hp_net::tagdir::Tags(live.restoring.clone())));
+            n.send(hp_net::node::NetCmd::FetchRecovery(hp_net::tagdir::Tags(live.recovery_tags(now))));
             // M4 §6.6: this week's backup, again when the week or its contents change (not while
             // a restored account is still looking for the previous one)
             let week = hp_identity::backup::week_of(now);
-            if live.restoring.is_empty()
+            if live.search.is_none()
                 && (week != live.backup_week || live.backup_dirty)
                 && let Some(keys) = live.recovery.as_ref()
                 && let Ok(b) = hp_identity::backup::contents(&live.store, &live.account)
@@ -2507,12 +2502,6 @@ impl Engine {
                             live.dirty = true;
                         }
                         self.after_account();
-                        if let Some(live) = self.live.as_mut()
-                            && let Some(k) = live.recovery.as_ref()
-                        {
-                            live.restoring = k.lookback_tags(now);
-                            live.restore_until_ms = now + RESTORE_SEARCH_MS;
-                        }
                         // M5a §4.4: a restore sends a digest to every own device
                         if let Some(live) = self.live.as_mut() {
                             live.repair.restored();
@@ -2673,6 +2662,10 @@ impl Engine {
                     Ok(k) => k,
                     Err(_) => return err(&self.ev, Some(id), ErrorKind::NotAllowed, "user authentication failed"),
                 };
+                // M5a §6.3 step 1: this unlock also serves a restored blob that waits for one
+                self.unlocked(&root, now);
+                let Some(live) = self.live.as_mut() else { return };
+                let rng = &mut *self.plat.rng;
                 let (cur, base) = match account::revocation_base(&live.store, &live.account, &device.0) {
                     Ok(b) => b,
                     Err(e) => return revoke_error(&self.ev, id, e),
@@ -2682,9 +2675,12 @@ impl Engine {
                 sign_revocation(&self.rt, self.me.clone(), self.cfg.sim_cpu, root, job);
                 return;
             }
-            Command::ShowPhrase => match live.account.phrase(&live.store, &mut *self.plat.vault, &mut *self.plat.auth) {
-                Ok(m) => {
+            Command::ShowPhrase => match live.account.root_seed(&live.store, &mut *self.plat.vault, &mut *self.plat.auth) {
+                Ok(seed) => {
+                    let m = hp_crypto::mnemonic_from_seed(&seed);
                     let _ = self.ev.send(Event::Phrase(crate::api::Phrase::new(m.expose_secret().to_string())));
+                    // M5a §6.3 step 1: this unlock also serves a restored blob that waits for one
+                    self.unlocked(&seed, now);
                 }
                 Err(e) => err(&self.ev, Some(id), ErrorKind::NotAllowed, &format!("{e:?}")),
             },
@@ -7199,32 +7195,6 @@ impl Live {
         // (also those of a set made before a stop)
         self.after_own_set(now, rng);
         k.rotated.is_some()
-    }
-
-    /// M4 §6.6: `sealed` opened as this account's backup on one of the tags being looked up:
-    /// its blocklist is restored (and the sessions' blocklist follows). The number of blocked
-    /// accounts in it, or `None` if it is not the backup.
-    fn try_restore(&mut self, sealed: &[u8], now: u64, rng: &mut dyn CryptoRng) -> Option<usize> {
-        if self.restoring.is_empty() {
-            return None;
-        }
-        let keys = self.recovery.as_ref()?;
-        let mut plain = self.restoring.iter().find_map(|t| keys.open(t, sealed))?;
-        let b = hp_identity::backup::Backup::decode(&plain);
-        zeroize::Zeroize::zeroize(&mut plain);
-        let b = b.ok()?;
-        let added = hp_identity::backup::restore_blocklist(&mut self.store, &b, now).ok()?;
-        for a in &b.blocked {
-            self.dev.block(*a);
-            // M5a §5.6: a blocked owner's duty and bucket go from the router too
-            let outs = self.router.step(RIn::DropDuty(*a), now, rng);
-            self.handle_router(outs, now, rng);
-        }
-        trace(format_args!("backup restored: {} blocked ({added} new)", b.blocked.len()));
-        self.restoring.clear();
-        self.backup_changed();
-        self.dirty = true;
-        Some(b.blocked.len())
     }
 
     /// What the router hands over of a bundle that brings `env` to this device, on `now`'s day: under
@@ -14109,11 +14079,15 @@ mod duty_tests {
         let live = m.e.live.as_mut().unwrap();
         let keys = hp_identity::backup::RecoveryKeys::derive(&SecretBytes::from_array([7; 32]));
         let list = hp_identity::backup::Backup { blocked: vec![b], own_aks: vec![], contacts: vec![] }.encode().0;
-        let tag = [3; 8];
+        let tag = keys.tag(hp_identity::backup::week_of(T0));
         let sealed = keys.seal(&tag, &list, &mut TestRng::seeded(2));
         live.recovery = Some(keys);
-        live.restoring = vec![tag];
-        assert_eq!(live.try_restore(&sealed, T0 + 1, &mut TestRng::seeded(3)), Some(1));
+        live.store.conn().execute("INSERT INTO restore_state (id, deadline_ms) VALUES (1, ?1)", [T0 as i64 + 60_000]).unwrap();
+        m.e.resume_search(None, T0);
+        let live = m.e.live.as_mut().unwrap();
+        assert!(live.recovery_tags(T0).contains(&tag));
+        live.recovery_answer(1, &tag, Some(&sealed), T0);
+        m.e.search_step(T0 + 1);
         assert_eq!(m.duty_tags(), 0, "the blocked account's");
     }
 

@@ -91,14 +91,14 @@ impl Node {
     }
 }
 
-fn start(name: &str, dir: &std::path::Path, vault: InMemoryVault, clock: &At, seed: u64, node: u8) -> Node {
+pub(super) fn start(name: &str, dir: &std::path::Path, vault: Box<dyn hp_platform::KeyVault + Send>, clock: &At, seed: u64, node: u8) -> Node {
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     let (me, inputs) = mpsc::unbounded_channel();
     let (ev, evr) = mpsc::unbounded_channel();
     let mut cfg = Config::new(dir.to_path_buf());
     cfg.discovery = false;
     let plat = Platform {
-        vault: Box::new(vault),
+        vault,
         auth: Box::new(NoAuth),
         power: Arc::new(SimulatedPower::full()),
         lan_interfaces: Box::new(hp_platform::DefaultLanInterfaces),
@@ -136,7 +136,7 @@ pub(super) fn pair(name: &str, seed: u64) -> Pair {
     }
     let [(de, ve, se, _), (dm, vm, sm, _)] = made;
     drop((se, sm));
-    let mut p = Pair { e: start("e", &de, ve, &clock, seed + 1, 0xE1), m: start("m", &dm, vm, &clock, seed + 2, 0xA1), clock };
+    let mut p = Pair { e: start("e", &de, Box::new(ve), &clock, seed + 1, 0xE1), m: start("m", &dm, Box::new(vm), &clock, seed + 2, 0xA1), clock };
     let (ek, mk) = (p.e.key(), p.m.key());
     p.e.e.refresh_contacts();
     p.m.e.refresh_contacts();
@@ -179,7 +179,7 @@ impl Pair {
         self.m.down(id);
     }
     /// The bundles of both sides, delivered, until none is left.
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         for _ in 0..20 {
             let (a, b) = (self.e.rows(), self.m.rows());
             self.e.e.commit_and_release();
@@ -237,7 +237,7 @@ impl Pair {
         backup_route(&self.e.live().bound, &m)
     }
     /// What E last heard that M holds.
-    fn heard(&mut self) -> Option<MailboxBackupHeld> {
+    pub(super) fn heard(&mut self) -> Option<MailboxBackupHeld> {
         let m = self.m.key().0;
         self.e.live().backup_held.get(&m).copied()
     }
@@ -521,7 +521,7 @@ fn a_post_goes_through_the_links_writer() {
 // ------------------------------------------------------------------ the posting over all of it
 
 /// What M holds of E's backup, opened as a restoring device would: by its tags.
-fn opened(p: &mut Pair, keys: &RecoveryKeys) -> AccountBackupV2 {
+pub(super) fn opened(p: &mut Pair, keys: &RecoveryKeys) -> AccountBackupV2 {
     let (ek, now) = (p.e.key().0, p.clock.now_ms());
     let store = &mut p.m.live().store;
     let h = store.relay().held_set(&ek, now).unwrap().unwrap();
@@ -532,7 +532,7 @@ fn opened(p: &mut Pair, keys: &RecoveryKeys) -> AccountBackupV2 {
 
 /// The account slot was unlocked in this run, so the posting has its keys; link 7 is up and E past
 /// the start's delay. Its first post is at M.
-fn posting(name: &str, seed: u64) -> (Pair, RecoveryKeys, u64) {
+pub(super) fn posting(name: &str, seed: u64) -> (Pair, RecoveryKeys, u64) {
     let mut p = pair(name, seed);
     let live = p.e.e.live.as_mut().unwrap();
     let root = live.account.root_seed(&live.store, &mut *p.e.e.plat.vault, &mut NoAuth).unwrap();
@@ -557,7 +557,7 @@ impl Pair {
         self.e.e.tick(now);
     }
     /// A tick at `now`, and all that follows on link 7: how many frames of a backup went.
-    fn post_at(&mut self, now: u64) -> usize {
+    pub(super) fn post_at(&mut self, now: u64) -> usize {
         self.tick(now);
         self.run(7)
     }

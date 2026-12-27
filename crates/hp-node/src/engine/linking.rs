@@ -199,6 +199,13 @@ impl Engine {
                 err(&self.ev, Some(id), ErrorKind::Busy, "a device link is under way");
             }
             Command::LinkDevice => {
+                // M5a §6.3 step 1: not while this device looks for its backups. The user can end
+                // the wait for an unlock here
+                self.unlock_for_blob(now);
+                if self.searching() {
+                    err(&self.ev, Some(id), ErrorKind::Restoring, "still looking for your backup");
+                    return true;
+                }
                 if self.live.is_none() || self.links.is_none() {
                     err(&self.ev, Some(id), ErrorKind::NoAccount, "no account");
                     return true;

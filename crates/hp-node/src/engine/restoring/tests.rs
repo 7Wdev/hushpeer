@@ -1,0 +1,555 @@
+//! A restored device R as an engine with a real store. The backup is one that the owner E posted to
+//! its mailbox M over all of their engines; the test plays the internet node between R and whoever
+//! holds pieces.
+
+use super::*;
+use crate::engine::backup_tests::{opened, posting, start, At, Node, Pair};
+use hp_crypto::test_rng::TestRng;
+use hp_identity::backup::{build_post, week_of, Backup};
+use hp_platform::{InMemoryVault, KeyVault, UserAuth, VaultError, VaultKind, VaultSlot};
+use hp_wire::backup::{BackupBlock, BackupPiece};
+use hp_wire::devrecord::Setting;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+const MIN: u64 = 60_000;
+const SEARCH: u64 = restore::RESTORE_SEARCH_MS;
+
+/// A vault whose account slot opens only while the user agrees, and how often they were asked.
+#[derive(Clone)]
+struct User {
+    agrees: Arc<AtomicBool>,
+    asked: Arc<AtomicU32>,
+}
+
+impl User {
+    fn says(&self, yes: bool) {
+        self.agrees.store(yes, Ordering::Relaxed);
+    }
+    fn asked(&self) -> u32 {
+        self.asked.swap(0, Ordering::Relaxed)
+    }
+}
+
+struct Guarded(InMemoryVault, User);
+
+impl KeyVault for Guarded {
+    fn kind(&self) -> VaultKind {
+        self.0.kind()
+    }
+    fn wrap(&mut self, slot: VaultSlot, key: &SecretBytes<32>, auth: &mut dyn UserAuth, rng: &mut dyn CryptoRng) -> Result<Vec<u8>, VaultError> {
+        self.0.wrap(slot, key, auth, rng)
+    }
+    fn unwrap(&mut self, slot: VaultSlot, blob: &[u8], auth: &mut dyn UserAuth) -> Result<SecretBytes<32>, VaultError> {
+        if slot == VaultSlot::Account {
+            self.1.asked.fetch_add(1, Ordering::Relaxed);
+            if !self.1.agrees.load(Ordering::Relaxed) {
+                return Err(VaultError::Cancelled);
+            }
+        }
+        self.0.unwrap(slot, blob, auth)
+    }
+}
+
+/// What somebody holds, by tag.
+type Held = BTreeMap<[u8; 8], Vec<u8>>;
+
+/// The restored device.
+struct R {
+    n: Node,
+    user: User,
+    now: u64,
+    clock: At,
+}
+
+impl R {
+    /// Restored at `now` from the words of `from`.
+    fn new(name: &str, from: &mut Pair, now: u64, seed: u64) -> Self {
+        let live = from.e.e.live.as_mut().unwrap();
+        let words = live.account.phrase(&live.store, &mut *from.e.e.plat.vault, &mut hp_platform::NoAuth).unwrap();
+        let mut rng = TestRng::seeded(seed);
+        let dir = std::env::temp_dir().join(format!("hp-node-restoring-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut vault = InMemoryVault::new(&mut rng);
+        drop(Account::restore(&dir, words.expose_secret(), &mut vault, &mut hp_platform::NoAuth, &mut rng, now, "Typed").unwrap());
+        let user = User { agrees: Arc::new(AtomicBool::new(true)), asked: Arc::default() };
+        let clock = from.clock.clone();
+        clock.0.store(now, Ordering::Relaxed);
+        let n = start(name, &dir, Box::new(Guarded(vault, user.clone())), &clock, seed + 1, 0xC1);
+        let mut r = Self { n, user, now, clock };
+        r.began();
+        r
+    }
+
+    /// As `after_account` does at every start.
+    fn began(&mut self) {
+        let live = self.n.e.live.as_mut().unwrap();
+        let seed = live.account.root_seed(&live.store, &mut *self.n.e.plat.vault, &mut hp_platform::NoAuth).ok();
+        live.recovery = seed.as_ref().map(RecoveryKeys::derive);
+        self.n.e.resume_search(seed.as_ref(), self.now);
+        self.user.asked();
+    }
+
+    /// The app is killed and started again at `now`.
+    fn restart(&mut self, now: u64) {
+        self.at(now);
+        self.n.e.live = None;
+        self.n.e.open_existing().unwrap();
+        self.began();
+    }
+
+    fn at(&mut self, now: u64) {
+        self.now = now;
+        self.clock.0.store(now, Ordering::Relaxed);
+    }
+
+    /// A tick at `now`.
+    fn tick(&mut self, now: u64) {
+        self.at(now);
+        self.n.e.tick(now);
+        self.n.e.commit_and_release();
+    }
+
+    /// Link `l`'s holder answers the first tags out of `held`, and then every piece it is asked.
+    /// How many pieces it was asked.
+    fn serve(&mut self, l: u64, held: &Held) -> usize {
+        let now = self.now;
+        let live = self.n.live();
+        let mut n = 0;
+        let mut asks: Vec<(u64, [u8; 8])> = live.recovery_tags(now).into_iter().map(|t| (l, t)).collect();
+        while let Some((to, t)) = asks.pop() {
+            live.recovery_answer(to, &t, held.get(&t).map(Vec::as_slice), now);
+            let more: Vec<_> = live.recovery_asks(now).into_iter().flat_map(|(to, v)| v.into_iter().map(move |t| (to, t))).collect();
+            assert!(more.iter().all(|(to, _)| *to == l), "the pieces come from whoever offered the first");
+            n += more.len();
+            asks.extend(more);
+        }
+        n
+    }
+
+    fn events(&mut self) -> Vec<Event> {
+        let mut v = Vec::new();
+        while let Ok(e) = self.n.evr.try_recv() {
+            v.push(e);
+        }
+        v
+    }
+
+    fn state(&mut self) -> Option<restore::RestoreState> {
+        restore::state(&self.n.live().store).unwrap()
+    }
+
+    /// `LinkDevice` is refused because of the search. (Without links it is refused otherwise.)
+    fn link_refused(&mut self) -> bool {
+        self.events();
+        self.n.e.command(5, Command::LinkDevice);
+        self.events().iter().any(|e| matches!(e, Event::Error { command: Some(5), kind: ErrorKind::Restoring, .. }))
+    }
+
+    fn contacts(&mut self) -> Vec<[u8; 32]> {
+        self.n.live().contacts.keys().copied().collect()
+    }
+}
+
+/// R and M get to know each other's devices and have a session, as the pull (6d) will make it, and
+/// a link: R takes E's place in `p`, whose post is then R's.
+fn meets(r: &mut R, p: &mut Pair) {
+    std::mem::swap(&mut r.n, &mut p.e);
+    let now = r.now;
+    let (ek, mk) = (p.e.key(), p.m.key());
+    let of = |n: &mut Node| {
+        let l = n.live();
+        (account::load_manifest(&l.store, &l.account.account_id).unwrap().unwrap().1, account::own_prekey_record(&l.store).unwrap())
+    };
+    let (a, b) = (of(&mut p.e), of(&mut p.m));
+    for (n, (man, rec), k) in [(&mut p.e, b, mk), (&mut p.m, a, ek)] {
+        let store = &mut n.live().store;
+        account::accept_manifest(store, &man, Some(&k.0), now).unwrap();
+        account::accept_prekey(store, &k.0, &rec, now).unwrap();
+        n.e.refresh_contacts();
+    }
+    let live = p.e.e.live.as_mut().unwrap();
+    let k = live.dev.known.iter().find(|k| k.account == mk.0).unwrap().clone();
+    let evs = live.dev.setup(&k, None, now, &mut TestRng::seeded(11)).unwrap();
+    live.emit_rows(&mk.0, evs);
+    p.settle();
+    p.m.live().send_quiet(&ek.0, ctype::MAILBOX_RELEASE, vec![4], now, &mut TestRng::seeded(12));
+    p.settle();
+    p.link(7);
+}
+
+/// What mailbox M holds, by tag.
+fn held_at(p: &mut Pair, keys: &RecoveryKeys) -> Held {
+    let (ek, now) = (p.e.key().0, p.clock.now_ms());
+    let store = &mut p.m.live().store;
+    let h = store.relay().held_set(&ek, now).unwrap().unwrap();
+    let tags = keys.piece_tags(h.week, usize::from(h.count)).unwrap();
+    tags.iter().map(|t| (*t, store.relay().piece_by_tag(t, now).unwrap().unwrap())).collect()
+}
+
+/// `b` as a post, by tag.
+fn posted(keys: &RecoveryKeys, account: &[u8; 32], b: AccountBackupV2) -> Held {
+    let p = build_post(keys, account, b, &mut TestRng::seeded(77)).unwrap();
+    p.pieces.iter().map(|(t, x): &([u8; 8], BackupPiece)| (*t, x.encode().unwrap())).collect()
+}
+
+/// E's backup as M holds it, changed by `f` and one post newer.
+fn newer(p: &mut Pair, keys: &RecoveryKeys, by: u64, f: impl FnOnce(&mut AccountBackupV2)) -> Held {
+    let ek = p.e.key().0;
+    let mut b = opened(p, keys);
+    b.seq += by;
+    f(&mut b);
+    posted(keys, &ek, b)
+}
+
+fn restored(e: &[Event]) -> Option<u32> {
+    e.iter().find_map(|e| if let Event::BackupRestored { blocked } = e { Some(*blocked) } else { None })
+}
+fn ended(e: &[Event]) -> Option<bool> {
+    e.iter().find_map(|e| if let Event::RestoreSearchEnded { found } = e { Some(*found) } else { None })
+}
+
+const X: [u8; 32] = [0xDD; 32];
+
+/// E's manifest was signed under a clock ahead: the blob goes in only with a new one of R's (§6.3
+/// step 2), which needs the account slot.
+fn needs_unlock(b: &mut AccountBackupV2) {
+    b.manifest_floor = u64::MAX >> 8;
+}
+
+/// E blocks X and turns read receipts off; an hour later that is at M.
+fn owner(name: &str, seed: u64) -> (Pair, RecoveryKeys, u64) {
+    let (mut p, keys, t) = posting(name, seed);
+    p.e.live().store.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 1, 1)", [&X[..]]).unwrap();
+    p.e.e.command(1, Command::SetSetting(api::Setting::ReadReceipts(false)));
+    assert!(p.post_at(t + 60 * MIN) > 0);
+    (p, keys, t + 61 * MIN)
+}
+
+/// The whole way: a mailbox holds the backup, R finds it, has it in the store and in memory, links
+/// nobody and posts nothing until the search is over, and then does both.
+#[test]
+fn a_new_device_takes_the_backup_from_a_mailbox_and_posts_after_the_search() {
+    let (mut p, keys, t) = owner("whole", 501);
+    let (held, mk) = (held_at(&mut p, &keys), p.m.key().0);
+    let mut r = R::new("whole", &mut p, t, 502);
+    assert!(r.link_refused(), "from the start");
+    assert_eq!(r.serve(7, &held), held.len() - 1);
+    assert!(r.contacts().is_empty() && r.state().unwrap().chosen.is_none(), "an answer writes nothing");
+    r.tick(t + 250);
+    let e = r.events();
+    assert_eq!(restored(&e), Some(1));
+    assert!(e.contains(&Event::RestoreApplied { contacts: 1, left_out: 0, newer: false }));
+    assert!(e.iter().any(|e| matches!(e, Event::ContactAdded { conv, .. } if *conv == ConvId(conv_of(&mk)))));
+    let live = r.n.live();
+    assert!(live.dev.blocked.contains(&X) && !live.read_receipts);
+    assert_eq!(live.account.display_name, "Typed", "the name typed at the restore");
+    let own = account::own_aks(&live.store, &live.account).unwrap();
+    let mine = outbound::device_tag(&SecretBytes::from_array(*own.tag_key.expose_secret()), &live.account.device.device_id, t);
+    assert!(live.router.listen_tags().contains(&mine), "the router listens for the new set");
+    assert_eq!(r.contacts(), vec![mk]);
+    assert_eq!(r.serve(7, &held), 0, "it isn't fetched again");
+    // with a mailbox on a live link: nothing is posted meanwhile
+    meets(&mut r, &mut p);
+    assert_eq!(p.post_at(t + 3 * MIN) + p.post_at(t + SEARCH - 1), 0);
+    std::mem::swap(&mut r.n, &mut p.e);
+    assert!(r.link_refused() && r.state().is_some());
+    r.events();
+    std::mem::swap(&mut r.n, &mut p.e);
+    let before = opened(&mut p, &keys);
+    assert!(p.post_at(t + SEARCH) > 0, "then R posts");
+    assert_eq!(p.heard().map(|h| h.post_ms), Some(t + SEARCH));
+    let b = opened(&mut p, &keys);
+    assert!(b.seq > before.seq && b.seq_device != before.seq_device, "above the post it came from");
+    assert_eq!((b.blocks.iter().map(|x| x.account_id).collect::<Vec<_>>(), b.contacts.len()), (vec![X], 1));
+    std::mem::swap(&mut r.n, &mut p.e);
+    assert_eq!(ended(&r.events()), Some(true));
+    assert!(r.state().is_none() && !r.link_refused());
+    assert!(r.n.live().recovery_tags(t + SEARCH).is_empty(), "nobody is asked any more");
+}
+
+/// Nothing is written while a commit waits, and what was found isn't lost by it.
+#[test]
+fn what_is_found_while_a_commit_waits_goes_in_after_it() {
+    let (mut p, keys, t) = owner("waits", 511);
+    let held = held_at(&mut p, &keys);
+    let mut r = R::new("waits", &mut p, t, 512);
+    r.serve(7, &held);
+    r.n.live().blocked = Some(Blocked::default());
+    r.n.e.search_step(t + 250);
+    assert!(r.contacts().is_empty() && r.state().unwrap().chosen.is_none());
+    r.n.live().blocked = None;
+    // a revocation's manifest that waits for its commit (R1)
+    r.n.live().aks_held = true;
+    r.n.e.search_step(t + 500);
+    assert!(r.contacts().is_empty());
+    r.n.e.search_step(t + SEARCH);
+    assert!(r.state().is_some(), "nor does the search end over it");
+    r.n.live().aks_held = false;
+    r.n.e.search_step(t + SEARCH + 250);
+    assert_eq!(r.contacts().len(), 1);
+    assert!(r.state().is_none());
+}
+
+/// A stop before anything was found, and one after it: the search goes on to its first deadline.
+#[test]
+fn a_restart_goes_on_with_the_search() {
+    let (mut p, keys, t) = owner("again", 521);
+    let held = held_at(&mut p, &keys);
+    let mut r = R::new("again", &mut p, t, 522);
+    r.restart(t + MIN);
+    assert!(r.link_refused());
+    r.serve(7, &held);
+    r.tick(t + MIN + 250);
+    assert_eq!(restored(&r.events()), Some(1));
+    r.restart(t + 2 * MIN);
+    assert!(r.link_refused());
+    assert_eq!((r.contacts().len(), r.serve(8, &held)), (1, held.len() - 1), "its memory is new");
+    r.tick(t + 2 * MIN + 250);
+    assert_eq!(restored(&r.events()), None, "the same blob changes nothing");
+    let n = newer(&mut p, &keys, 1, |b| b.settings = vec![Setting::ReadReceipts(true)]);
+    r.serve(9, &n);
+    r.tick(t + 3 * MIN);
+    assert!(r.events().iter().any(|e| matches!(e, Event::RestoreApplied { newer: true, .. })));
+    assert!(r.n.live().read_receipts);
+    r.tick(t + SEARCH - 1);
+    assert!(r.state().is_some());
+    r.restart(t + SEARCH + MIN);
+    r.tick(t + SEARCH + MIN);
+    assert_eq!(ended(&r.events()), Some(true), "found before the stop");
+    assert!(r.state().is_none());
+    r.restart(t + SEARCH + 2 * MIN);
+    assert!(!r.link_refused() && r.n.live().search.is_none(), "over for good");
+}
+
+/// The user refuses to unlock: the blob waits, over a restart and past the deadline. Nobody is asked
+/// twice, a newer one takes its place, and the next unlock puts it in.
+#[test]
+fn a_blob_waits_for_the_unlock() {
+    let (mut p, keys, t) = owner("unlock", 531);
+    let mk = p.m.key().0;
+    let held = newer(&mut p, &keys, 1, needs_unlock);
+    let two = newer(&mut p, &keys, 2, |b| {
+        needs_unlock(b);
+        b.blocks.push(BackupBlock { account_id: [0xEE; 32], blocked_ms: 1, source: 1 });
+    });
+    let mut r = R::new("unlock", &mut p, t, 532);
+    r.user.says(false);
+    r.serve(7, &held);
+    r.tick(t + 250);
+    assert_eq!((r.user.asked(), r.events().contains(&Event::RestoreWaitsForUnlock)), (1, true));
+    r.serve(8, &two);
+    r.tick(t + 500);
+    assert_eq!((r.user.asked(), r.events().contains(&Event::RestoreWaitsForUnlock)), (0, false), "not again");
+    assert!(r.contacts().is_empty() && r.state().unwrap().newer.is_some());
+    r.tick(t + SEARCH + MIN);
+    assert!(r.state().is_some() && ended(&r.events()).is_none(), "it doesn't end without the account's newest state");
+    assert!(r.n.live().recovery_tags(r.now).is_empty(), "but nobody is asked any more");
+    r.restart(t + SEARCH + 2 * MIN);
+    r.tick(t + SEARCH + 2 * MIN);
+    assert!(r.state().is_some() && r.contacts().is_empty());
+    // a new device: the user is asked, and refuses
+    assert!(r.link_refused());
+    assert_eq!(r.user.asked(), 1);
+    r.user.says(true);
+    r.n.e.command(6, Command::ShowPhrase);
+    assert_eq!(r.user.asked(), 1, "one unlock for both");
+    let e = r.events();
+    assert!(e.iter().any(|e| matches!(e, Event::Phrase(_))));
+    assert_eq!((restored(&e), r.contacts()), (Some(2), vec![mk]));
+    r.tick(r.now + 250);
+    assert_eq!(ended(&r.events()), Some(true));
+    assert!(r.state().is_none());
+}
+
+/// Asked for a new device, the user unlocks: the blob goes in, and once the time is over too the
+/// device can be linked in the same step.
+#[test]
+fn asking_for_a_new_device_unlocks_and_is_never_locked_out() {
+    let (mut p, keys, t) = owner("tolink", 541);
+    let held = newer(&mut p, &keys, 1, needs_unlock);
+    let mut r = R::new("tolink", &mut p, t, 542);
+    r.user.says(false);
+    r.serve(7, &held);
+    r.tick(t + 250);
+    r.user.says(true);
+    assert!(r.link_refused(), "still looking");
+    assert_eq!(r.contacts().len(), 1);
+    // and with the deadline over
+    let mut r = R::new("tolink", &mut p, t, 543);
+    r.user.says(false);
+    r.serve(7, &held);
+    r.tick(t + 250);
+    r.tick(t + SEARCH);
+    assert!(r.link_refused());
+    r.user.says(true);
+    assert!(!r.link_refused() && r.state().is_none());
+    assert_eq!(r.contacts().len(), 1);
+    // at a start
+    let mut r = R::new("tolink", &mut p, t, 544);
+    r.user.says(false);
+    r.serve(7, &held);
+    r.tick(t + 250);
+    r.user.says(true);
+    r.restart(t + SEARCH + MIN);
+    assert_eq!((r.contacts().len(), restored(&r.events())), (1, Some(1)));
+    r.tick(r.now);
+    assert!(r.state().is_none());
+}
+
+/// A blob in the store that can't go in although the slot is open doesn't keep the search for good.
+#[test]
+fn a_waiting_blob_that_cannot_go_in_is_dropped() {
+    let (mut p, keys, t) = owner("broken", 551);
+    let mut r = R::new("broken", &mut p, t, 552);
+    let mut b = opened(&mut p, &keys);
+    let twice = hp_wire::backup::AccountBackupV2::decode(&b.encode().unwrap()).unwrap().contacts.remove(0);
+    b.contacts.push(twice);
+    let rng = &mut TestRng::seeded(5);
+    assert!(restore::keep_newer(&mut r.n.live().store, &b, rng).unwrap());
+    r.user.says(false);
+    r.restart(t + MIN);
+    r.tick(t + SEARCH);
+    assert!(r.link_refused());
+    r.user.says(true);
+    assert!(!r.link_refused());
+    assert!(r.state().is_none() && r.contacts().is_empty());
+}
+
+/// Nothing is found, with the account's keys and without them (the unlock was refused at the start).
+#[test]
+fn a_search_that_finds_nothing_ends_too() {
+    let (mut p, _, t) = owner("nothing", 561);
+    for unlocked in [true, false] {
+        let mut r = R::new("nothing", &mut p, t, 562);
+        r.user.says(unlocked);
+        r.restart(t + MIN);
+        assert_eq!(r.n.live().recovery_tags(t + MIN).is_empty(), !unlocked);
+        r.serve(7, &Held::new());
+        r.tick(t + SEARCH - 1);
+        assert!(r.link_refused());
+        r.events();
+        r.tick(t + SEARCH);
+        assert_eq!(ended(&r.events()), Some(false));
+        assert!(r.state().is_none() && !r.link_refused());
+    }
+}
+
+/// The clock was a year ahead at the restore, and is right from then on: the search is a search long.
+#[test]
+fn a_clock_set_back_does_not_keep_the_search_for_good() {
+    let (mut p, _, t) = owner("clock", 571);
+    let year = 365 * 24 * 60 * MIN;
+    let mut r = R::new("clock", &mut p, t + year, 572);
+    r.tick(t);
+    r.tick(t + SEARCH - 1);
+    assert!(r.state().is_some());
+    r.tick(t + SEARCH);
+    assert!(r.state().is_none());
+    let mut r = R::new("clock", &mut p, t + year, 573);
+    r.restart(t);
+    r.restart(t + SEARCH - MIN);
+    r.tick(t + SEARCH);
+    assert!(r.state().is_none(), "a start doesn't begin it anew");
+}
+
+/// An account of M4's: only a version 1 copy, at an anchor. Its blocks go in, and the search ends
+/// and posts like any other.
+#[test]
+fn a_version_1_copy_goes_in_and_does_not_end_the_search() {
+    let (mut p, keys, t) = owner("v1", 581);
+    let mk = p.m.key().0;
+    let copy = |week: u32, blocked: Vec<[u8; 32]>| -> Held {
+        let tag = keys.tag(week);
+        let plain = Backup { blocked, own_aks: vec![], contacts: vec![] }.encode().0;
+        [(tag, keys.seal(&tag, &plain, &mut TestRng::seeded(3)))].into()
+    };
+    let wk = week_of(t);
+    let mut r = R::new("v1", &mut p, t, 582);
+    r.serve(7, &copy(wk - 1, vec![X]));
+    r.tick(t + 250);
+    assert_eq!(restored(&r.events()), Some(1));
+    assert!(r.n.live().dev.blocked.contains(&X) && r.link_refused());
+    r.tick(t + SEARCH);
+    assert_eq!(ended(&r.events()), Some(true));
+    assert!(r.state().is_none());
+
+    // beside a blob: one from a later week blocks a contact that the blob has
+    let held = held_at(&mut p, &keys);
+    let mut r = R::new("v1", &mut p, t, 583);
+    r.serve(7, &held);
+    r.tick(t + 250);
+    assert_eq!(r.contacts(), vec![mk]);
+    r.events();
+    r.serve(8, &copy(wk - 1, vec![mk]));
+    r.tick(t + 500);
+    assert_eq!((restored(&r.events()), r.contacts()), (None, vec![mk]), "an older copy says nothing");
+    let next = t + 7 * 24 * 60 * MIN;
+    let mut r = R::new("v1", &mut p, next, 584);
+    r.serve(7, &held);
+    r.serve(8, &copy(wk + 1, vec![mk]));
+    r.tick(next + 250);
+    r.tick(next + 500);
+    let e = r.events();
+    assert!(r.contacts().is_empty() && r.n.live().dev.blocked.contains(&mk));
+    assert!(e.iter().any(|e| matches!(e, Event::BackupRestored { blocked: 1 })));
+}
+
+/// One mailbox offers pieces that open to nothing, and a week of them; the other is honest.
+#[test]
+fn a_lying_mailbox_beside_a_good_one() {
+    let (mut p, keys, t) = owner("liar", 591);
+    let held = held_at(&mut p, &keys);
+    let mut bad = held.clone();
+    for (_, v) in bad.iter_mut().filter(|(k, _)| **k != keys.piece_tag(week_of(t), 0)) {
+        *v.last_mut().unwrap() ^= 1;
+    }
+    let mut r = R::new("liar", &mut p, t, 592);
+    assert_eq!(r.serve(7, &bad), held.len() - 1);
+    r.tick(t + 250);
+    assert!(r.contacts().is_empty() && restored(&r.events()).is_none());
+    r.serve(7, &bad);
+    assert_eq!(r.serve(8, &held), held.len() - 1);
+    r.tick(t + 500);
+    assert_eq!((restored(&r.events()), r.contacts().len()), (Some(1), 1));
+}
+
+/// A newer blob no longer has a contact, and blocks another one's account: both go here, with their
+/// sessions, and the app is told which. What the user set since stays.
+#[test]
+fn a_newer_blob_replaces_the_restore_in_memory_too() {
+    let (mut p, keys, t) = owner("newer", 601);
+    let mk = p.m.key().0;
+    let one = held_at(&mut p, &keys);
+    let gone = newer(&mut p, &keys, 1, |b| {
+        b.contacts.clear();
+        b.mailboxes.clear();
+        b.blocks.clear();
+    });
+    let blocked = newer(&mut p, &keys, 1, |b| {
+        b.contacts.clear();
+        b.mailboxes.clear();
+        b.blocks.push(BackupBlock { account_id: mk, blocked_ms: 1, source: 1 });
+    });
+    for (then, is_blocked) in [(gone, false), (blocked, true)] {
+        let mut r = R::new("newer", &mut p, t, 602);
+        r.serve(7, &one);
+        r.tick(t + 250);
+        // a session, as the pull would make it
+        let k = p.e.live().dev.known.iter().find(|k| k.account == mk).unwrap().clone();
+        let live = r.n.e.live.as_mut().unwrap();
+        live.dev.known.push(k.clone());
+        live.dev.setup(&k, None, t, &mut TestRng::seeded(9)).unwrap();
+        assert!(live.dev.sessions.iter().any(|s| s.peer_account == mk));
+        r.n.e.command(1, Command::SetSetting(api::Setting::LinkPreviews(false)));
+        r.events();
+        r.serve(8, &then);
+        r.tick(t + 500);
+        let e = r.events();
+        assert!(e.contains(&Event::RestoreRemoved { conv: ConvId(conv_of(&mk)), display_name: "m".into(), blocked: is_blocked }) || e.iter().any(|e| matches!(e, Event::RestoreRemoved { blocked, .. } if *blocked == is_blocked)), "{e:?}");
+        let live = r.n.live();
+        assert!(live.contacts.is_empty() && live.dev.sessions.is_empty());
+        assert_eq!((live.dev.blocked.contains(&mk), live.dev.blocked.contains(&X)), (is_blocked, is_blocked));
+        assert!(!live.link_previews && !live.read_receipts);
+    }
+}
