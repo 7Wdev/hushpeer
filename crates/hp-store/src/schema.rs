@@ -337,6 +337,11 @@ mod tests {
         ] {
             assert!(ok(bad).is_err(), "{bad}");
         }
+        // the starts that ran an op and did not end it
+        let tries: i64 = c.query_row("SELECT sum(tries) FROM identity_pending", [], |r| r.get(0)).unwrap();
+        assert_eq!(tries, 0);
+        ok("UPDATE identity_pending SET tries = 2 WHERE id = 1").unwrap();
+        assert!(ok("UPDATE identity_pending SET tries = -1 WHERE id = 1").is_err());
         // §6.3: one restore under way; its blob's order, week and bytes come together
         ok("INSERT INTO restore_state (id, deadline_ms) VALUES (1, 5)").unwrap();
         assert!(ok("INSERT INTO restore_state (id, deadline_ms) VALUES (2, 5)").is_err());
