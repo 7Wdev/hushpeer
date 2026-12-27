@@ -748,6 +748,36 @@ fn the_set_of_a_revocation_does_not_wait_for_the_hour() {
     step(&mut j, m6.version, false, "within the hour");
 }
 
+/// The same when the app was killed between the revocation's manifest and its set, and a set that C
+/// made before the revocation comes first: that one starts the hour, and the revocation's goes at once.
+#[test]
+fn the_set_of_a_revocation_does_not_wait_after_a_restart_before_it() {
+    let mut j = Joined::settled("sets-revoke-restart");
+    let m0 = account::load_manifest(&j.w.c.store, &j.w.c.acc.account_id).unwrap().unwrap().0;
+    let keys = DeviceKeys::generate(&mut TestRng::seeded(710), &[]);
+    let gone = Account { account_id: j.ca, aik_pub: j.w.c.acc.aik_pub.clone(), device: keys, display_name: String::new() }.device_entry(2);
+    let (m1, b) = next_manifest(&mut j, &m0, m0.devices.iter().cloned().chain([gone.clone()]).collect(), vec![]);
+    j.c_says(ctype::MANIFEST, b);
+    j.set(1, m1.version);
+    j.text("hello");
+    j.build_all();
+    let (m2, b) = next_manifest(&mut j, &m1, m0.devices.clone(), vec![gone.device_id]);
+    j.c_says(ctype::MANIFEST, b);
+    j.w.restart();
+    j.w.run();
+    j.build_all();
+    assert_eq!(j.under(), BTreeSet::from([1]), "control: the set before is in force");
+    let was = j.rows();
+    j.set(2, m1.version);
+    assert_eq!((j.again(&was), j.under()), (was.len(), BTreeSet::from([2])), "control: this one starts the hour");
+    let was = j.rows();
+    j.set(3, m2.version);
+    assert_eq!((j.again(&was), j.under()), (was.len(), BTreeSet::from([3])), "the revocation's");
+    let was = j.rows();
+    j.set(4, m2.version);
+    assert_eq!((j.again(&was), j.under()), (0, BTreeSet::from([3])), "the next one waits");
+}
+
 /// The user blocks C while a set of its waits for the hour: nothing is built again for it, not at
 /// the block, not when the hour is over, not after a start, nor when C is no longer blocked (it
 /// isn't a contact then).

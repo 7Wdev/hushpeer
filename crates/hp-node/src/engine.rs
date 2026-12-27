@@ -5842,10 +5842,12 @@ impl Live {
     fn new_set(&mut self, acc: &[u8; 32], key: &SecretBytes<32>, (first, new, manifest): (bool, bool, u64), now: u64, rng: &mut dyn CryptoRng) {
         let mut at_once = first;
         if new {
-            let revoked = account::load_manifest(&self.store, acc).ok().flatten().map_or(0, |(m, _)| m.revoked.len());
+            let (newest, revoked) = account::load_manifest(&self.store, acc).ok().flatten().map_or((0, 0), |(m, _)| (m.version, m.revoked.len()));
             let s = self.new_sets.entry(*acc).or_default();
             if first {
-                (s.manifest, s.revoked) = (manifest, s.revoked.max(revoked));
+                // (after a start the set of the newest manifest's revocation may still be to come)
+                let still = usize::from(manifest < newest);
+                (s.manifest, s.revoked) = (manifest, s.revoked.max(revoked.saturating_sub(still)));
             } else {
                 at_once = s.with_revocation(manifest, revoked);
             }
