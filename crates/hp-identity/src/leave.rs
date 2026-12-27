@@ -20,16 +20,23 @@ use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::Store;
 use hp_wire::consts::{BUNDLE_LEN, BUNDLE_MAX_LIFETIME, DEVICE_ID_LEN, ENVELOPE_LEN};
 use hp_wire::session::ctype;
+use hp_wire::sync::sync_kind;
 use hp_wire::Manifest;
+use rand_core::CryptoRng;
 
 use crate::account::{accept_manifest_in, check_revocation, load_manifest, txn, Account, IdentityEvent};
 use crate::error::{IdentityError, Result};
 use crate::manifest::ManifestDecision;
+use crate::syncrepair::SyncHashKey;
+use crate::syncstore::{self, OwnDevices};
 
 /// `settings` key: a remaining own device holds the manifest by which this device leaves.
 const CONFIRMED: &str = "leave_confirmed";
 /// `settings` key: the own manifest that stood before the leave ([`shown_manifest`]).
 const BEFORE: &str = "leave_manifest_before";
+/// `settings` key: the own devices that have shown since the leave began which ops they hold
+/// ([`heard`]), their ids in a row.
+const HEARD: &str = "leave_heard";
 /// `settings` key: what the others lacked when it went out ([`note_lacked`]).
 const LACKED: &str = "leave_lacked";
 
@@ -83,7 +90,7 @@ pub fn commit(store: &mut Store, account: &Account, base: &[u8; 32], manifest: &
             "INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
             [version as i64],
         )?;
-        tx.execute("DELETE FROM settings WHERE key IN (?1, ?2)", [CONFIRMED, LACKED])?;
+        tx.execute("DELETE FROM settings WHERE key IN (?1, ?2, ?3)", [CONFIRMED, LACKED, HEARD])?;
         Ok(())
     })
 }
@@ -109,9 +116,11 @@ pub struct Waiting {
 /// nothing more from this device, and the manifest can overtake what was sent before it. So it goes
 /// only when
 ///
-/// - for every own device that stays nothing waits: no sync op, no forward or copy, no own set it
-///   has not confirmed, nothing to be sealed anew, no history copy, and no bundle it could
-///   acknowledge and has not. (A chunk is never acknowledged, so it does not count.)
+/// - every own device that stays has shown since [`commit`] which ops it holds ([`heard`]; an op
+///   that expired on its way before the leave waits nowhere), and nothing waits for it: no sync op,
+///   no forward or copy, no own set it has not confirmed, nothing to be sealed anew, no history
+///   copy, and no bundle it could acknowledge and has not. (A chunk is never acknowledged, so it
+///   does not count.)
 /// - every message written here is acknowledged by a device of its contact, or its rows expired.
 ///
 /// `BUNDLE_MAX_LIFETIME` after [`commit`] it goes anyway, if at least one own device has everything
@@ -124,19 +133,9 @@ pub fn waiting(store: &Store, account: &Account, now_ms: u64) -> Result<Waiting>
     let c = store.conn();
     let mut out = Waiting::default();
     let mut complete = false;
+    let heard_of = heard_from(c)?;
     for d in m.devices.iter().filter(|d| &d.device_id != me) {
-        let waits: bool = c.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sync_pending WHERE to_device = ?2) \
-             OR EXISTS (SELECT 1 FROM forward_out WHERE to_account = ?1 AND to_device = ?2) \
-             OR EXISTS (SELECT 1 FROM own_aks_lag WHERE device_id = ?2) \
-             OR EXISTS (SELECT 1 FROM own_again WHERE to_device = ?2) \
-             OR EXISTS (SELECT 1 FROM own_rebuild WHERE device_id = ?2) \
-             OR EXISTS (SELECT 1 FROM history_out WHERE device_id = ?2 AND secret_sealed IS NOT NULL) \
-             OR EXISTS (SELECT 1 FROM outbox WHERE to_account = ?1 AND to_device = ?2 AND ack_secret_sealed IS NOT NULL)",
-            params![&own[..], &d.device_id[..]],
-            |r| r.get(0),
-        )?;
-        if waits {
+        if !heard_of.contains(&d.device_id) || waits_for(c, own, &d.device_id)? {
             out.devices.push(d.device_id);
         } else {
             complete = true;
@@ -166,6 +165,82 @@ pub fn waiting(store: &Store, account: &Account, now_ms: u64) -> Result<Waiting>
         )?;
     }
     Ok(out)
+}
+
+/// Whether anything waits here for own device `d` ([`waiting`]).
+fn waits_for(c: &Connection, own: &[u8; 32], d: &[u8; DEVICE_ID_LEN]) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sync_pending WHERE to_device = ?2) \
+         OR EXISTS (SELECT 1 FROM forward_out WHERE to_account = ?1 AND to_device = ?2) \
+         OR EXISTS (SELECT 1 FROM own_aks_lag WHERE device_id = ?2) \
+         OR EXISTS (SELECT 1 FROM own_again WHERE to_device = ?2) \
+         OR EXISTS (SELECT 1 FROM own_rebuild WHERE device_id = ?2) \
+         OR EXISTS (SELECT 1 FROM history_out WHERE device_id = ?2 AND secret_sealed IS NOT NULL) \
+         OR EXISTS (SELECT 1 FROM outbox WHERE to_account = ?1 AND to_device = ?2 AND ack_secret_sealed IS NOT NULL)",
+        params![&own[..], &d[..]],
+        |r| r.get(0),
+    )?)
+}
+
+/// The devices of [`heard`].
+fn heard_from(c: &Connection) -> Result<Vec<[u8; DEVICE_ID_LEN]>> {
+    let v: Vec<u8> = c.query_row("SELECT value FROM settings WHERE key = ?1", [HEARD], |r| r.get(0)).optional()?.unwrap_or_default();
+    let (ids, rest) = v.as_chunks::<DEVICE_ID_LEN>();
+    if !rest.is_empty() {
+        return Err(IdentityError::Corrupt("leave_heard"));
+    }
+    Ok(ids.to_vec())
+}
+
+/// Whether this leaving device has not heard yet which ops own device `d` holds ([`heard`]).
+pub(crate) fn unheard(c: &Connection, d: &[u8; DEVICE_ID_LEN]) -> Result<bool> {
+    Ok(!heard_from(c)?.contains(d))
+}
+
+/// Own device `d` showed by its digest (§4.4) which ops it holds, the first time since the leave
+/// began: for each kind of `differs`, where its entries are not the ones here, everything this device
+/// has waits for it, once. So `d` has all of it once nothing waits any more, whatever `d` made
+/// itself meanwhile: the digests need not become equal.
+pub fn heard(tx: &Transaction<'_>, d: &[u8; DEVICE_ID_LEN], differs: &[u8]) -> Result<()> {
+    let mut ids = heard_from(tx)?;
+    if ids.contains(d) {
+        return Ok(());
+    }
+    for kind in differs {
+        tx.execute("INSERT OR IGNORE INTO sync_pending (to_device, kind, key) SELECT ?1, kind, key FROM sync_lww WHERE kind = ?2", params![&d[..], kind])?;
+    }
+    ids.push(*d);
+    tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![HEARD, ids.concat()])?;
+    Ok(())
+}
+
+/// Asks the own devices that stay and that it has not [`heard`] of since the leave began which ops
+/// they hold, each once nothing else waits for it. The question is the own set (`AksUpdate`): a
+/// device that holds it answers with its digest at once (§4.3), so nothing new goes over the wire.
+/// `lately`: those asked a short while ago, whose answer may be on its way. Gives those asked now.
+pub fn ask(store: &mut Store, account: &Account, hk: &SyncHashKey, lately: &dyn Fn(&[u8; DEVICE_ID_LEN]) -> bool, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<[u8; DEVICE_ID_LEN]>> {
+    let own = OwnDevices::load(store, account)?;
+    let mut who = Vec::new();
+    for d in own.others() {
+        if !lately(&d) && unheard(store.conn(), &d)? && !waits_for(store.conn(), &own.account, &d)? {
+            who.push(d);
+        }
+    }
+    if who.is_empty() {
+        return Ok(who);
+    }
+    // an account whose set never changed has no op of it yet
+    if syncstore::rebuild(store, sync_kind::AKS_UPDATE, &own.account)?.is_none() {
+        let set = syncstore::body_now(store, sync_kind::AKS_UPDATE, &own.account)?.ok_or(IdentityError::Corrupt("own address key set"))?;
+        syncstore::make_op(store, hk, &own, set, now_ms, rng)?;
+    }
+    txn(store, |tx, _| {
+        for d in &who {
+            tx.execute("INSERT OR IGNORE INTO sync_pending (to_device, kind, key) VALUES (?1, ?2, ?3)", params![&d[..], sync_kind::AKS_UPDATE, &own.account[..]])?;
+        }
+        Ok(())
+    })?;
+    Ok(who)
 }
 
 /// When the leave began: the own manifest that stands was stored by [`commit`].
@@ -261,7 +336,7 @@ pub fn delete_rows(store: &mut Store, now_ms: u64) -> Result<()> {
             tx.execute(&format!("DELETE FROM {t}"), [])?;
         }
         tx.execute("UPDATE contact SET reintro_secret_sealed = NULL", [])?;
-        tx.execute("DELETE FROM settings WHERE key IN (?1, ?2)", [BEFORE, LACKED])?;
+        tx.execute("DELETE FROM settings WHERE key IN (?1, ?2, ?3)", [BEFORE, LACKED, HEARD])?;
         Ok(())
     })?;
     store.note_key_deletion();

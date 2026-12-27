@@ -1987,8 +1987,19 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
             if mine.get(sync_kind::UNBLOCK).is_some() && mine.get(sync_kind::UNBLOCK) == theirs.get(sync_kind::UNBLOCK) {
                 txn(store, |tx, _| Ok(tx.execute("DELETE FROM sync_mark WHERE to_device = ?1", [&peer[..]])?))?;
             }
+            // M5a §3.4: this device is leaving, and hears for the first time since then what the peer
+            // holds. Of each kind that differs it gets everything there is here, and of the one kind
+            // no digest covers (kind 12): these ops wait, and go also with no link up, where no
+            // list would
+            let leaving = !own.current.contains(&own.device) && crate::leave::unheard(store.conn(), &peer)?;
+            if leaving {
+                let pairs = DIGEST_KINDS.iter().zip(mine.digests.iter()).zip(theirs.digests.iter());
+                let mut differs: Vec<u8> = pairs.filter(|((k, a), b)| a != b && **k != sync_kind::AKS_UPDATE).map(|((k, _), _)| *k).collect();
+                differs.push(sync_kind::REQUEST_DONE);
+                txn(store, |tx, _| crate::leave::heard(tx, &peer, &differs))?;
+            }
             for ((k, a), b) in DIGEST_KINDS.iter().zip(mine.digests.iter()).zip(theirs.digests.iter()) {
-                if a != b {
+                if a != b && (!leaving || *k == sync_kind::AKS_UPDATE) {
                     if *k == sync_kind::AKS_UPDATE {
                         ans.send.extend(resend_aks(store, own, mem, peer, Some((*a, *b)))?);
                     }

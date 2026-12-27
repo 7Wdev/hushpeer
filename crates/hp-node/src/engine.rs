@@ -1024,11 +1024,13 @@ struct Leave {
     told: bool,
     /// What the app was last told that this device waits for, and whether the manifest was out.
     shown: Option<(leave::Waiting, bool)>,
+    /// When each own device was last asked which ops it holds (`leave::ask`).
+    asked: BTreeMap<[u8; 16], u64>,
 }
 
 impl Leave {
     fn new(cmd: Option<CommandId>, out: bool) -> Self {
-        Self { cmd, out, sent_ms: 0, receipt: false, erase: false, told: false, shown: None }
+        Self { cmd, out, sent_ms: 0, receipt: false, erase: false, told: false, shown: None, asked: BTreeMap::new() }
     }
 }
 
@@ -6341,6 +6343,17 @@ impl Live {
         let (out, shown) = (l.out, l.shown.is_some());
         // what a contact's device sent here only, not a day later by an offer (§4.5 rule A)
         let _ = crate::forward::forward_now(&mut self.store, &self.account.account_id, now);
+        // what expired on its way before the leave waits nowhere: each own device says what it holds
+        if !out && let Some(hk) = self.repair.hash_key() {
+            let gap = hp_wire::consts::SYNC_DIGEST_GAP.as_millis() as u64;
+            let lately = |d: &[u8; 16]| l.asked.get(d).is_some_and(|t| !hp_identity::due::due(*t, gap, now));
+            if let Ok(who) = leave::ask(&mut self.store, &self.account, hk, &lately, now, rng) && !who.is_empty() {
+                self.dirty = true;
+                if let Some(l) = self.leave.as_mut() {
+                    l.asked.extend(who.into_iter().map(|d| (d, now)));
+                }
+            }
+        }
         // once the manifest went, what the others lacked then stands: they get no more of it
         let waiting = match (out, shown) {
             (true, true) => None,

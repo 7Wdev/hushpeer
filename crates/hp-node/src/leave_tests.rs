@@ -285,8 +285,38 @@ impl World {
         rows.iter().filter(|r| r.to == Some(self.own) && r.dev.is_none_or(|x| &x == d)).map(|r| r.env).collect()
     }
 
-    /// `RevokeDevice` of E at E, and the step that takes its signature.
+    /// E leaves ([`Self::leaves`]), and N, which was on all along, has shown already that it has all
+    /// of E's ops (the leave waits for that from each device that stays).
     fn leave(&mut self) {
+        self.leaves();
+        let n = self.n_id;
+        self.e.store().transaction(|tx, _| {
+            leave::heard(tx, &n, &[]).unwrap();
+            Ok(())
+        }).unwrap();
+    }
+
+    /// One step of each at `now`; what they send each other arrives, and is acknowledged. What E
+    /// sent, besides.
+    fn talk(&mut self, now: u64) -> Vec<Row> {
+        self.e.step(now);
+        self.n.step(now);
+        let (e, n, own) = (self.e.sent(), self.n.sent(), self.own);
+        self.n.take(&self.for_own(&e, &self.n_id));
+        self.e.take(&self.for_own(&n, &self.e_id));
+        let more = self.e.sent();
+        self.n.take(&self.for_own(&more, &self.n_id));
+        self.e.acked(&own);
+        // (N's to E: what it sent while it took E's goes with the next call)
+        e.into_iter().chain(more).collect()
+    }
+
+    fn out(&self) -> bool {
+        self.e.eng.live.as_ref().unwrap().leave.as_ref().unwrap().out
+    }
+
+    /// `RevokeDevice` of E at E, and the step that takes its signature.
+    fn leaves(&mut self) {
         self.e.command(1, Command::RevokeDevice { device: DeviceId(self.e_id), auth: Secret::new("passphrase".into()) });
         let end = Instant::now() + Duration::from_secs(900);
         while Instant::now() < end {
@@ -528,7 +558,11 @@ fn the_last_device_is_refused() {
     w.e.store().conn().execute("UPDATE manifest SET bytes = ?1 WHERE account_id = ?2", params![alone.encode().unwrap(), &w.own[..]]).unwrap();
     w.e.command(1, Command::RevokeDevice { device: DeviceId(w.e_id), auth: Secret::new("passphrase".into()) });
     assert!(w.e.events().iter().any(|e| matches!(e, Event::Error { command: Some(1), kind: ErrorKind::NotAllowed, .. })));
-    assert!(w.e.eng.live.as_ref().unwrap().revoking.is_none() && w.e.inputs.try_recv().is_err());
+    assert!(w.e.eng.live.as_ref().unwrap().revoking.is_none());
+    // (another input may be there: what the network's threads tell the engine)
+    while let Ok(i) = w.e.inputs.try_recv() {
+        assert!(!matches!(i, EngineInput::RevocationSigned(..)), "nothing is signed");
+    }
     w.end();
 }
 
@@ -732,6 +766,55 @@ fn after_three_days_a_leaver_takes_only_what_its_own_devices_send() {
     w.e.command(9, Command::EraseNow { auth: Secret::new("passphrase".into()) });
     assert!(w.e.events().iter().any(|e| matches!(e, Event::Left)) && w.e.eng.live.is_none());
     w.end();
+}
+
+/// N was off for longer than a bundle lives (80 h), and what E made meanwhile expired on its way
+/// before E left: nothing waits at E, but only E has it (Stand-in, issue #1, 8116426101). So E asks
+/// N what it holds, and its manifest goes only once N has all of E's ops: also while N makes ops of
+/// its own that E lacks, over a restart of E, and with N coming back only later.
+#[test]
+fn an_op_that_expired_before_the_leave_is_at_the_others_before_the_manifest_goes() {
+    for (k, case) in ["back", "restart", "later"].into_iter().enumerate() {
+        let mut w = world(&format!("lv-off-{case}"), 170 + k as u64);
+        let (own, n_id) = (w.own, w.n_id);
+        w.e.command(9, Command::CreateInvite { reusable: true });
+        w.e.step(NOW + 1000);
+        let went = w.e.sent();
+        assert!(!w.for_own(&went, &n_id).is_empty() && rows_in(w.e.store(), "sync_pending") == 0);
+        let mut now = NOW + 80 * 3_600_000;
+        for x in [&mut w.e, &mut w.n] {
+            x.at.0.store(now, Ordering::SeqCst);
+        }
+        // its bundles' lives are over
+        w.e.acked(&own);
+        let _ = w.e.events();
+        w.leaves();
+        if case == "later" {
+            for t in 1..4 {
+                w.e.step(now + t * DAY);
+                assert!(!w.out(), "N has not said what it holds");
+            }
+            assert_eq!(w.e.waits(), [(vec![n_id], 0, false)], "and the app hears whom it waits for");
+            now += 4 * DAY;
+        }
+        for t in 0..20 {
+            if w.out() {
+                break;
+            }
+            now += 2000;
+            if t == 1 && case == "restart" {
+                w.restart(false, now);
+            }
+            // N's own ops keep the two apart for good
+            w.n.command(30 + t, Command::CreateInvite { reusable: true });
+            w.talk(now);
+        }
+        assert!(w.out(), "{case}: the manifest goes");
+        let tag: Vec<u8> = w.e.store().conn().query_row("SELECT invite_tag FROM invite ORDER BY invite_id LIMIT 1", [], |r| r.get(0)).unwrap();
+        let at_n: i64 = w.n.store().conn().query_row("SELECT count(*) FROM invite WHERE invite_tag = ?1", [&tag], |r| r.get(0)).unwrap();
+        assert_eq!(at_n, 1, "{case}: N has E's invite");
+        w.end();
+    }
 }
 
 /// A stop once the manifest is out: the next start is still leaving, sends the manifest to N again
