@@ -47,6 +47,9 @@ pub enum IdentityError {
     SyncRefused,
     /// Signing failed (ML-DSA rejection sampling gave up; retry).
     SigningFailed,
+    /// The account slot has to be unlocked for this (the AIK signs a new manifest); nothing was
+    /// changed.
+    NeedsUnlock,
     /// A step not built yet (an M5a step 6 seam); nothing was changed.
     NotYet(&'static str),
     Store(StoreError),

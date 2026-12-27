@@ -1259,8 +1259,8 @@ fn latency_relink_with_anchors() {
 // ------------------------------------------------------------------------------------------------
 // M5a §9.2 M6, recovery from the mailboxes. Written before 6d (mailbox duty) and 6e (backup
 // posting and the restore lookup) against their agreed seam (issue #1, comment 7797045695; spec
-// §6.4): `hp_identity::account::current_mailboxes`, the relay store's `store_piece`,
-// `retag_pieces` and `piece_by_tag`, and the restore of a version 2 blob. Run with
+// §6.4): `hp_identity::account::current_mailboxes`, the relay store's `store_set`, `retag_set`
+// and `piece_by_tag`, and the restore of a version 2 blob. Run with
 //   cargo test -p hp-netsim --test app m6_ -- --ignored --nocapture --test-threads 1
 
 impl App {
@@ -1404,7 +1404,7 @@ fn m6_recovery_from_the_mailboxes() {
 
     // 3. A posts its backup (6e, §6.1): the change of mailboxes marks it (`on_mailboxes_changed`),
     //    and one full post goes to each mailbox as `MailboxBackup` pieces (`send_to_mailbox`). Each
-    //    mailbox files them in A's recovery bucket (`store_piece`, kind 5) under this week's piece
+    //    mailbox files them in A's recovery bucket (`store_set`, kind 5) under this week's piece
     //    tags. *If the week turns during the run, the post is under the new week's tags.*
     let week = || hp_identity::backup::week_of(SystemClock.now_ms());
     let mut held = Vec::new();

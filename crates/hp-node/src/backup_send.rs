@@ -19,6 +19,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use hp_wire::session::ctype;
+use hp_wire::sync::{MailboxBackup, MailboxBackupRetag};
+
 type Dev = ([u8; 32], [u8; 16]);
 /// A content object to send: its type and payload (`MailboxBackup` or `MailboxBackupRetag`).
 pub(crate) type Object = (u8, Vec<u8>);
@@ -32,6 +35,8 @@ struct Transfer {
     link: u64,
     /// The time of the post, which all its objects carry.
     sent_ms: u64,
+    /// The week its pieces are to be under.
+    week: Option<u32>,
     /// The first object, which tells a post, its week and a retag of it apart.
     head: Object,
     queue: VecDeque<Object>,
@@ -39,6 +44,8 @@ struct Transfer {
     window: Vec<Object>,
     /// The link still has frames of the last window.
     busy: bool,
+    /// All of it went, and the mailbox does not hold it: the same may go again.
+    refused: bool,
 }
 
 /// The transfers of one loaded account.
@@ -51,15 +58,20 @@ pub(crate) struct Transfers {
 
 impl Transfers {
     /// `objects` (a whole post or one retag, made at `sent_ms`) is to go to mailbox device `to` on
-    /// `link`, in place of whatever still waits for it. Nothing if they went on this link already.
+    /// `link`, in place of whatever still waits for it. Nothing if they went on this link already,
+    /// unless the mailbox refused them since.
     pub fn start(&mut self, to: Dev, link: u64, sent_ms: u64, objects: &[Object]) {
         let Some(head) = objects.first() else { return };
-        if self.by_dev.get(&to).is_some_and(|t| t.link == link && t.sent_ms == sent_ms && t.head == *head) {
+        if self.by_dev.get(&to).is_some_and(|t| t.link == link && t.sent_ms == sent_ms && t.head == *head && !t.refused) {
             return;
         }
         // frames of an older post may still be on their way there
+        let week = match head.0 {
+            ctype::MAILBOX_BACKUP => MailboxBackup::decode(&head.1).ok().map(|p| p.week),
+            _ => MailboxBackupRetag::decode(&head.1).ok().map(|r| r.to_week),
+        };
         let busy = self.by_dev.get(&to).is_some_and(|t| t.link == link && t.busy);
-        self.by_dev.insert(to, Transfer { link, sent_ms, head: head.clone(), queue: objects.iter().cloned().collect(), window: Vec::new(), busy });
+        self.by_dev.insert(to, Transfer { link, sent_ms, week, head: head.clone(), queue: objects.iter().cloned().collect(), window: Vec::new(), busy, refused: false });
     }
 
     /// The next objects to seal, for a device whose link has room: at most [`WINDOW`].
@@ -75,9 +87,21 @@ impl Transfers {
         self.by_dev.contains_key(to)
     }
 
+    /// Mailbox device `to` said that it holds the post made at `post_ms` under `week`: something
+    /// else than it was given is a refusal. An answer that comes before all of the present transfer
+    /// has left is about an earlier one.
+    pub fn answered(&mut self, to: &Dev, week: u32, post_ms: u64) {
+        if let Some(t) = self.by_dev.get_mut(to) {
+            let holds = t.sent_ms == post_ms && t.week.is_none_or(|w| w == week);
+            t.refused |= !holds && t.queue.is_empty() && t.window.is_empty();
+        }
+    }
+
     /// Nothing can be sealed for `to` (no session): given up until it is handed over again.
-    pub fn give_up(&mut self, to: &Dev) {
+    /// Whether that leaves no transfer to any device of its account.
+    pub fn give_up(&mut self, to: &Dev) -> bool {
         self.by_dev.remove(to);
+        !self.by_dev.keys().any(|d| d.0 == to.0)
     }
 
     /// The commit of this iteration's frames: they leave.
@@ -156,5 +180,50 @@ mod tests {
         assert!(!t.low_sent(7) && t.low_sent(8));
         t.give_up(&n);
         assert!(t.next().is_none() && !t.has(&n));
+    }
+
+    /// The same post goes twice on one link only after a refusal of the whole of it.
+    #[test]
+    fn a_post_goes_again_on_its_link_after_a_refusal_only() {
+        let mut t = Transfers::default();
+        let p = post(1, WINDOW as u8 + 1);
+        t.start(M, 7, 10, &p);
+        t.answered(&M, 0, 0);
+        assert!(t.next().is_some());
+        t.answered(&M, 0, 0);
+        t.committed();
+        t.answered(&M, 0, 0);
+        t.start(M, 7, 10, &p);
+        assert_eq!(t.waiting(&M), 1, "refusals of something else: it goes on");
+        t.low_sent(7);
+        assert!(t.next().is_some());
+        t.committed();
+        t.low_sent(7);
+        t.start(M, 7, 10, &p);
+        assert_eq!(t.waiting(&M), 0);
+        t.answered(&M, 5, 10);
+        t.start(M, 7, 10, &p);
+        assert_eq!(t.waiting(&M), 0, "it holds it");
+        t.answered(&M, 0, 0);
+        t.start(M, 7, 10, &p);
+        assert_eq!(t.waiting(&M), p.len());
+    }
+
+    /// A retag's answer must name the week it moves to: the set under the old one is a refusal.
+    #[test]
+    fn a_retag_goes_again_when_the_set_stayed_where_it_was() {
+        let mut t = Transfers::default();
+        let retag = MailboxBackupRetag { from_week: 5, to_week: 6, piece_tags: vec![[1; 8]] };
+        let p = vec![(ctype::MAILBOX_BACKUP_RETAG, retag.encode().unwrap())];
+        for (week, again) in [(6, 0), (5, 1)] {
+            t.start(M, 7, 10, &p);
+            t.next();
+            t.committed();
+            t.low_sent(7);
+            t.answered(&M, week, 10);
+            t.start(M, 7, 10, &p);
+            assert_eq!(t.waiting(&M), again);
+            t.link_down(7);
+        }
     }
 }
