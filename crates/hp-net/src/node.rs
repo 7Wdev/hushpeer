@@ -33,9 +33,11 @@ use crate::race::{self, Candidates, Race};
 use crate::dht::DhtApi;
 use crate::punch::{self, PunchPlain};
 use crate::stream_dgram::{StreamDatagrams, CIRCUIT_PEER};
-use crate::tagdir::{self, Sealed, Served, Tags};
+use crate::tagdir::{self, Sealed, Served, Tag, Tags};
 use crate::relay::{self as relay_id, RelayIdentity};
 use crate::{knock, portmap, presence, HookSocket};
+
+mod recovery;
 
 /// A client looks for relays this often while it has fewer than `ANCHORS_MIN` anchors.
 const ANCHOR_SEARCH: Duration = Duration::from_secs(30);
@@ -359,6 +361,12 @@ pub enum NetCmd {
     /// (`FetchBundle`) on anchor links and links to relays only (review fix 5: a recovery tag is
     /// not shown to contacts or strangers), and looked up (`IH_tag`/`IH_held`).
     FetchRecovery(Tags),
+    /// M5a §6.3, mailbox: the tags of every backup piece held here for an owner, and those of each
+    /// backup's first piece. A `FetchBundle` for one of `tags` goes to the engine (`PieceAsked`);
+    /// a relay announces `IH_held` for `first` (V10).
+    SetKept { tags: Tags, first: Tags },
+    /// M5a §6.3, mailbox: the answer to `PieceAsked`; `None` if the piece is gone meanwhile.
+    SendPiece { link: LinkId, tag: Tag, piece: Option<Sealed> },
     /// §6.2, inviter: the signed DHT items of its open single-use invites' bundles, published
     /// now and every `PRESENCE_REPUBLISH` while online (they lapse about 2 h after it goes away).
     SetInviteDht(Vec<n0_mainline::MutableItem>),
@@ -471,6 +479,8 @@ pub enum NetEvent {
     /// Anchor: the served tags that carry a reserved hold, i.e. cached invites (§6.3; router
     /// `SetReservedTags`, which keeps each within `INVITE_TAG_QUOTA`).
     ReservedTags(Tags),
+    /// M5a §6.3, mailbox: a held backup piece was asked for on `link` (answer: `SendPiece`).
+    PieceAsked { link: LinkId, tag: Tag },
 }
 
 #[derive(Clone)]
@@ -877,6 +887,8 @@ struct Actor<D: DhtApi> {
     recovery: Vec<[u8; 8]>,
     recovery_sought: HashMap<[u8; 8], (u64, u64)>,
     relay_peers: std::collections::HashSet<LinkId>,
+    /// M5a §6.3, mailbox: the backup pieces held for their owners (`NetCmd::SetKept`).
+    kept: recovery::Kept,
     fetch_sought: HashMap<[u8; 8], (u64, u64)>,
     /// Inviter: the DHT items of open single-use invites, and when they were last published.
     invite_dht: Vec<n0_mainline::MutableItem>,
@@ -914,7 +926,7 @@ impl<D: DhtApi> Actor<D> {
     /// `quic`: the endpoint, the IPv6 one with its addresses, and their `node_key`.
     fn new(cfg: NetConfig, dht: D, quic: (Arc<QuicNode>, Option<Arc<QuicNode>>, Vec<SocketAddrV6>, NodeId), links: ManagerHandle, events: mpsc::UnboundedSender<NetEvent>, port: u16, (itx, t0): (mpsc::UnboundedSender<Internal>, u64)) -> Self {
         let (quic, quic6, v6_addrs, node_key) = quic;
-        Self { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), anchors_full: HashMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: HashMap::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, announced: std::collections::BTreeSet::new(), served_changed: false, served_told: std::collections::BTreeSet::new(), ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() }
+        Self { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), anchors_full: HashMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: HashMap::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), collected_ms: 0, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), kept: recovery::Kept::default(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, announced: std::collections::BTreeSet::new(), served_changed: false, served_told: std::collections::BTreeSet::new(), ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() }
     }
 
     /// Spec §3.1: sends the routing table's nodes for the node cache (nothing if it is empty).
@@ -1093,6 +1105,8 @@ impl<D: DhtApi> Actor<D> {
                         }
                     }
                     Some(NetCmd::FetchRecovery(Tags(v))) => self.fetch_recovery(v),
+                    Some(NetCmd::SetKept { tags, first }) => self.set_kept(tags.0, first.0),
+                    Some(NetCmd::SendPiece { link, tag, piece }) => self.send_net(link, NetMsg::BundleReply { invite_tag: tag.0, bundle: piece.map(|p| p.0) }),
                     Some(NetCmd::SetInviteDht(v)) => {
                         let changed = v.len() != self.invite_dht.len() || v.iter().zip(&self.invite_dht).any(|(a, b)| a.target() != b.target() || a.value() != b.value());
                         if changed {
@@ -1761,6 +1775,9 @@ impl<D: DhtApi> Actor<D> {
                 // an anchor answers from its cache; an inviter from its own single-use invites
                 // (a reusable bundle never comes from the inviter itself: address privacy)
                 let b = self.cached.get(&invite_tag).map(|(_, _, b)| b.clone()).or_else(|| self.invite_cache.iter().find(|(t, b, r)| *t == invite_tag && !*r && !b.is_empty()).map(|(_, b, _)| b.clone()));
+                if b.is_none() && self.ask_engine(link, invite_tag) {
+                    return;
+                }
                 self.send_net(link, NetMsg::BundleReply { invite_tag, bundle: b });
                 return;
             }
@@ -2298,7 +2315,7 @@ impl<D: DhtApi> Actor<D> {
                 self.reserved_changed();
             }
             let all = now >= self.served_announced_ms + RELAY_ANNOUNCE.as_millis() as u64;
-            if self.served.is_empty() {
+            if self.served.is_empty() && self.kept.is_empty() {
                 self.announced.clear();
             } else if std::mem::take(&mut self.served_changed) || all {
                 let linked: std::collections::HashSet<NodeId> = self.netlinks.values().map(|n| n.peer).collect();
@@ -2312,6 +2329,8 @@ impl<D: DhtApi> Actor<D> {
                         let away = c.0.iter().any(|x| !linked.contains(&x.key)).then(|| tagdir::held_infohash(t));
                         here.into_iter().chain(away)
                     })
+                    // M5a §6.3: the owners' backups held here
+                    .chain(self.kept.infohashes())
                     .collect();
                 // between two rounds only what is new: a client that registers would otherwise have
                 // every tag of the anchor announced again
@@ -3280,7 +3299,7 @@ mod register_again_tests {
     use n0_mainline::MutableItem;
 
     #[derive(Clone, Default)]
-    struct Quiet(Arc<std::sync::atomic::AtomicUsize>);
+    pub(super) struct Quiet(pub(super) Arc<std::sync::atomic::AtomicUsize>);
     impl DhtApi for Quiet {
         async fn bootstrapped(&self) -> bool {
             true
@@ -3310,9 +3329,9 @@ mod register_again_tests {
         async fn send_datagram(&self, _: Vec<u8>, _: SocketAddrV4) {}
     }
 
-    type Keep = (mpsc::UnboundedReceiver<NetEvent>, mpsc::UnboundedReceiver<Internal>, mpsc::UnboundedReceiver<hp_link::LinkEvent>);
+    pub(super) type Keep = (mpsc::UnboundedReceiver<NetEvent>, mpsc::UnboundedReceiver<Internal>, mpsc::UnboundedReceiver<hp_link::LinkEvent>);
 
-    fn actor(dht: Quiet) -> (Actor<Quiet>, Keep) {
+    pub(super) fn actor(dht: Quiet) -> (Actor<Quiet>, Keep) {
         let mut rng = hp_link::rng::OsRng;
         let mut mc = hp_link::ManagerConfig::lan(Vec::new());
         mc.bind = std::net::IpAddr::V4(Ipv4Addr::LOCALHOST);

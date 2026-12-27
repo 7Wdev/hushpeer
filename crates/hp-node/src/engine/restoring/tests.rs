@@ -553,3 +553,44 @@ fn a_newer_blob_replaces_the_restore_in_memory_too() {
         assert!(!live.link_previews && !live.read_receipts);
     }
 }
+
+/// The mailbox's side: the internet node learns of the held set within a tick, gets a piece by its
+/// tag, and is told when the set moves to other tags or goes with its owner.
+#[test]
+fn a_mailbox_tells_the_internet_node_what_it_holds() {
+    use hp_net::node::NetCmd;
+    use hp_net::tagdir::Tag;
+    let (mut p, keys, t) = owner("serve", 611);
+    let held = held_at(&mut p, &keys);
+    let told = |p: &mut Pair, now: u64| match p.m.live().kept_pieces(now) {
+        Some(NetCmd::SetKept { tags, first }) => Some((tags.0, first.0)),
+        None => None,
+        _ => panic!(),
+    };
+    let first = vec![keys.piece_tag(week_of(t), 0)];
+    assert_eq!(told(&mut p, t), Some((held.keys().copied().collect(), first.clone())));
+    assert_eq!((told(&mut p, t + 2_000), told(&mut p, t + 2 * MIN)), (None, None), "once");
+    let piece = |p: &mut Pair, tag: [u8; 8]| match p.m.live().piece_for(9, Tag(tag), t) {
+        NetCmd::SendPiece { link: 9, tag: x, piece } if x.0 == tag => piece.map(|s| s.0),
+        _ => panic!(),
+    };
+    for (tag, bytes) in &held {
+        assert_eq!(piece(&mut p, *tag).as_ref(), Some(bytes));
+    }
+    assert_eq!(piece(&mut p, [9; 8]), None);
+    // another internet node knows nothing
+    p.m.live().pieces.new_node();
+    assert_eq!(told(&mut p, t + 2 * MIN + 1), Some((held.keys().copied().collect(), first)));
+    // the week turns: the same post under other tags, told with the next tick
+    let next = t + 7 * 24 * 60 * MIN;
+    assert!(p.post_at(next) > 0);
+    let (tags, first) = told(&mut p, next + 1).unwrap();
+    assert_eq!((tags.len(), first), (held.len(), vec![keys.piece_tag(week_of(next), 0)]));
+    // the owner is blocked: nothing is served, and in a minute nothing announced
+    let ek = p.e.key().0;
+    p.m.e.command(1, Command::Block { conv: ConvId(conv_of(&ek)) });
+    assert_eq!(piece(&mut p, keys.piece_tag(week_of(next), 0)), None);
+    assert_eq!(told(&mut p, next + 1 + MIN), Some((vec![], vec![])));
+    p.m.live().pieces.new_node();
+    assert_eq!(told(&mut p, next + 2 * MIN), None, "nothing to say to a new node");
+}

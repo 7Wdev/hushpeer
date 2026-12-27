@@ -47,6 +47,7 @@ mod claims;
 mod linking;
 mod pairing;
 mod restoring;
+mod serving;
 
 /// Node configuration.
 pub struct Config {
@@ -581,6 +582,8 @@ struct Live {
     /// M5a §6.3 step 1: a restored account looks for its backups. As long as the store's
     /// `restore_state` row stands.
     search: Option<Box<restoring::Searching>>,
+    /// M5a §6.3 step 1, as a mailbox: the backup pieces held here, as the internet node knows them.
+    pieces: serving::Pieces,
     /// Conversations whose graph gained messages since the last commit (graph positions are
     /// rewritten from the first one that moved).
     reorder: BTreeMap<[u8; 32], Vec<[u8; 8]>>,
@@ -1406,6 +1409,7 @@ impl Engine {
             poster: Poster::new(),
             backable: -1,
             search: None,
+            pieces: serving::Pieces::default(),
             reorder: BTreeMap::new(),
             last_order: HashMap::new(),
             link_bind: HashMap::new(),
@@ -1921,6 +1925,9 @@ impl Engine {
             EngineInput::Link(e) => self.link(e, now),
             EngineInput::NetReady(h) => {
                 self.net = Some(h);
+                if let Some(live) = self.live.as_mut() {
+                    live.pieces.new_node();
+                }
                 self.net_sync();
                 self.net_poll();
             }
@@ -1930,6 +1937,12 @@ impl Engine {
                     && live.set_relay_hint((account, device_id), relayed, now)
                 {
                     self.net_sync();
+                }
+            }
+            // M5a §6.3 step 1, as a mailbox: a restorer asks for a piece of a backup held here
+            EngineInput::Net(hp_net::node::NetEvent::PieceAsked { link, tag }) => {
+                if let (Some(live), Some(n)) = (self.live.as_mut(), &self.net) {
+                    n.send(live.piece_for(link, tag, now));
                 }
             }
             EngineInput::Net(e) => {
@@ -2347,6 +2360,10 @@ impl Engine {
             n.send(hp_net::node::NetCmd::FetchInvites(hp_net::tagdir::Tags(want)));
             // review fix 5: the recovery tags only to anchors and relays, not to every link
             n.send(hp_net::node::NetCmd::FetchRecovery(hp_net::tagdir::Tags(live.recovery_tags(now))));
+            // M5a §6.3 step 1, as a mailbox: the backup pieces held here
+            if let Some(c) = live.kept_pieces(now) {
+                n.send(c);
+            }
             // M4 §6.6: this week's backup, again when the week or its contents change (not while
             // a restored account is still looking for the previous one)
             let week = hp_identity::backup::week_of(now);
@@ -6749,6 +6766,7 @@ impl Live {
             // not known what is held now: no answer, and the post comes again on the next link
             Err(e) => return trace(format_args!("backup of an owner: {e:?}")),
         };
+        self.pieces.changed();
         let Ok(payload) = h.encode() else { return };
         let c = ContentObject { ctype: ctype::MAILBOX_BACKUP_HELD, sent_ms: now, parents: Vec::new(), payload };
         let Ok(evs) = self.dev.send_mailbox_to(&owner, &b.from.1, &c, now, rng) else { return };
