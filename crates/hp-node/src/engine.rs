@@ -6229,8 +6229,11 @@ impl Live {
                     Err(_) => Vec::new(),
                 };
                 if frames.is_empty() {
-                    // no session with that device: the post cannot be whole there
-                    self.backups.give_up(&to);
+                    // no session with that device: the post cannot be whole there. The same link
+                    // can be bound to it again, so the posting must not take it for handed over
+                    if self.backups.give_up(&to) {
+                        self.poster.not_sent(&to.0);
+                    }
                     break;
                 }
                 self.backups.frames.extend(frames.into_iter().map(|pt| (link, pt)));

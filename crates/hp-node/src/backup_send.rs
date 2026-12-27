@@ -98,8 +98,10 @@ impl Transfers {
     }
 
     /// Nothing can be sealed for `to` (no session): given up until it is handed over again.
-    pub fn give_up(&mut self, to: &Dev) {
+    /// Whether that leaves no transfer to any device of its account.
+    pub fn give_up(&mut self, to: &Dev) -> bool {
         self.by_dev.remove(to);
+        !self.by_dev.keys().any(|d| d.0 == to.0)
     }
 
     /// The commit of this iteration's frames: they leave, or their objects wait again.

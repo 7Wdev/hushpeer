@@ -641,3 +641,38 @@ fn a_change_gets_past_a_set_from_a_fast_clock() {
     assert!(opened(&mut p, &keys).settings.contains(&Setting::ReadReceipts(false)));
     assert_eq!((p.confirmed(), p.op()), (Some((at, fast + 1, week_of(fast))), Some((week_of(at), at))), "the op has the post's own time");
 }
+
+/// The session with M goes in the middle of a post, and the link stays: the rest cannot be sealed.
+/// The whole post goes again once that link is bound to a new session, not only on the next link.
+#[test]
+fn a_post_that_lost_its_session_goes_again_on_the_same_link() {
+    let (mut p, keys, t) = posting("resession", 421);
+    let mk = p.m.key();
+    // more than one window of pieces
+    for i in 0..1_500u32 {
+        let mut a = [0xCC; 32];
+        a[..4].copy_from_slice(&i.to_be_bytes());
+        p.e.live().store.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 1, 1)", [&a[..]]).unwrap();
+    }
+    let t = t + 2 * HOUR;
+    p.tick(t);
+    p.round(7);
+    assert!(p.e.live().backups.waiting(&mk) > 0, "in the middle of it");
+    let k = p.e.live().dev.known.iter().find(|k| k.account == mk.0).unwrap().clone();
+    p.e.live().dev.forget_device(&mk.0, &mk.1);
+    p.run(7);
+    assert_eq!(opened(&mut p, &keys).blocks.len(), 0);
+    let live = p.e.e.live.as_mut().unwrap();
+    live.dev.known.push(k.clone());
+    let evs = live.dev.setup(&k, None, t, &mut *p.e.e.plat.rng).unwrap();
+    live.emit_rows(&mk.0, evs);
+    p.settle();
+    assert_eq!(p.route(), None, "the link was that device's no more");
+    let ek = p.e.key();
+    p.e.live().bound.insert(7, mk);
+    p.m.live().bound.insert(7, ek);
+    for s in 1..5 {
+        p.post_at(t + s * 1_000);
+    }
+    assert_eq!(opened(&mut p, &keys).blocks.len(), 1_500);
+}
