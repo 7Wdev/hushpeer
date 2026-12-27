@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use hp_crypto::{hash, postage_bits, tag, CoverKey, SecretBytes, TagKind};
 use hp_wire::route::{split, Bloom, Hello, Reassembly, RouteMsg, RoutePart};
 use hp_wire::{Bundle, BundleKind, Frame, FrameSize};
-use hp_wire::consts::{ANSWERS_WAIT_MAX, BUNDLE_PAYLOAD_LEN, FIRST_SUMMARY_WAIT, GATEWAY_IDS_KEPT, INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP, REFUSED_BATCH, REFUSED_MAX, SKETCH_ANSWER_EVERY};
+use hp_wire::consts::{ANSWERS_AT_ONCE, ANSWERS_WAIT_MAX, ANSWER_EVERY, BUNDLE_PAYLOAD_LEN, FIRST_SUMMARY_WAIT, GATEWAY_IDS_KEPT, INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP, REFUSED_BATCH, REFUSED_MAX, SKETCH_ANSWER_EVERY};
 use rand_core::CryptoRng;
 
 use crate::filter::{bloom_build, bloom_filled, bloom_honest, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
@@ -342,6 +342,10 @@ struct Link {
     /// of it has gone, however often it asked.
     owes_sketch: bool,
     owes_acks: bool,
+    owes_interest: bool,
+    /// How often the peer's offers and its filters are answered (M2 §6.4).
+    pace_acks: Pace,
+    pace_interest: Pace,
     /// When the peer was last given the sketch: again only after `SKETCH_ANSWER_EVERY`.
     sketch_ms: Option<u64>,
     seq: u16,
@@ -613,6 +617,30 @@ impl Bucket {
     }
     fn take(&mut self, n: usize) {
         self.left = self.left.saturating_sub(n as u64 * 1000);
+    }
+}
+
+/// How often one kind of question of one peer is answered: `ANSWERS_AT_ONCE` times at once, then
+/// once in `ANSWER_EVERY`.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pace {
+    /// When all that was answered is paid off.
+    paid_ms: u64,
+}
+
+impl Pace {
+    /// Whether a question may be answered now; if so, it counts as answered.
+    fn may(&mut self, now_ms: u64) -> bool {
+        let every = ANSWER_EVERY.as_millis() as u64;
+        let all = u64::from(ANSWERS_AT_ONCE) * every;
+        // a clock that was set back makes nobody wait longer than for one answer
+        let paid = self.paid_ms.clamp(now_ms, now_ms.saturating_add(all));
+        if paid - now_ms > all - every {
+            self.paid_ms = paid;
+            return false;
+        }
+        self.paid_ms = paid + every;
+        true
     }
 }
 
@@ -2239,6 +2267,9 @@ impl Router {
             out: VecDeque::new(),
             owes_sketch: false,
             owes_acks: false,
+            owes_interest: false,
+            pace_acks: Pace::default(),
+            pace_interest: Pace::default(),
             sketch_ms: None,
             seq: 0,
             reasm: Reassembly::default(),
@@ -2484,14 +2515,30 @@ impl Router {
         self.links.get(&link).is_some_and(|k| k.out.len() >= ANSWERS_WAIT_MAX)
     }
 
-    /// What peers asked for while too much waited for their links, for each link that has sent it, and
-    /// the sketch that one asked for too soon.
+    /// Whether a filter or an offer of the peer's is answered now. Not while too much waits for the link,
+    /// and not when it says that kind of thing again and again: each is held against all that is here, so
+    /// a peer with a few hundred small frames a second would keep this device busy with nothing else
+    /// (M2 §6.4).
+    fn answers_now(&mut self, link: LinkId, pace: fn(&mut Link) -> &mut Pace, now_ms: u64) -> bool {
+        !self.answers_wait(link) && self.links.get_mut(&link).is_some_and(|k| pace(k).may(now_ms))
+    }
+
+    /// What peers asked for while too much waited for their links, or too soon after the last answer,
+    /// for each link that has sent what waited.
     fn answer_owed(&mut self, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
-        let due: Vec<LinkId> = self.links.iter().filter(|(_, k)| (k.owes_acks || k.owes_sketch && !k.had_sketch(now_ms)) && k.out.is_empty()).map(|(l, _)| *l).collect();
-        for l in due {
-            let Some(k) = self.links.get_mut(&l) else { continue };
-            let sketch = k.owes_sketch && !k.had_sketch(now_ms);
-            if std::mem::take(&mut k.owes_acks) {
+        let mut due = Vec::new();
+        for (l, k) in self.links.iter_mut().filter(|(_, k)| (k.owes_sketch || k.owes_acks || k.owes_interest) && k.out.is_empty()) {
+            let interest = k.owes_interest && k.pace_interest.may(now_ms);
+            let acks = k.owes_acks && k.pace_acks.may(now_ms);
+            k.owes_interest &= !interest;
+            k.owes_acks &= !acks;
+            due.push((*l, interest, acks, k.owes_sketch && !k.had_sketch(now_ms)));
+        }
+        for (l, interest, acks, sketch) in due {
+            if interest {
+                self.answer_interest(l, now_ms);
+            }
+            if acks {
                 self.answer_offer(l, now_ms, rng, out);
             }
             if sketch {
@@ -2507,6 +2554,25 @@ impl Router {
         }
         let e = self.sketch.export(self.p.heard_bits_log2);
         self.queue_msg(link, RouteMsg::SketchReply(Box::new(e)));
+    }
+
+    /// Contact step 4: what the peer's newest interest filter is answered with. Case-D bundles,
+    /// priority then oldest (an anchor's held requests after the rest, `order`), then the summary.
+    fn answer_interest(&mut self, link: LinkId, now_ms: u64) {
+        let mut d: Vec<(u8, u64, [u8; 16])> = Vec::new();
+        for (id, h) in self.stores.kept_all() {
+            if self.decide(id, link, true).is_some() {
+                d.push((order(h), h.arrival_seq, *id));
+            }
+        }
+        d.sort();
+        let ids = d.into_iter().map(|(_, _, id)| id);
+        let (wait, go): (VecDeque<[u8; 16]>, VecDeque<[u8; 16]>) = ids.partition(|id| self.first_waits(link, id));
+        if let Some(k) = self.links.get_mut(&link) {
+            k.d_queue = go;
+            k.first_wait = wait;
+        }
+        self.queue_summary(link, now_ms);
     }
 
     /// M2 §4.4: what the peer's newest `AckOffer` is answered with.
@@ -2590,22 +2656,13 @@ impl Router {
                 if let Some(k) = self.links.get_mut(&link) {
                     k.peer.interest = Some((period, f));
                 }
-                // contact step 4: case-D bundles, priority then oldest (an anchor's held requests
-                // after the rest, `order`)
-                let mut d: Vec<(u8, u64, [u8; 16])> = Vec::new();
-                for (id, h) in self.stores.kept_all() {
-                    if self.decide(id, link, true).is_some() {
-                        d.push((order(h), h.arrival_seq, *id));
-                    }
-                }
-                d.sort();
-                let ids = d.into_iter().map(|(_, _, id)| id);
-                let (wait, go): (VecDeque<[u8; 16]>, VecDeque<[u8; 16]>) = ids.partition(|id| self.first_waits(link, id));
+                let now = self.answers_now(link, |k| &mut k.pace_interest, now_ms);
                 if let Some(k) = self.links.get_mut(&link) {
-                    k.d_queue = go;
-                    k.first_wait = wait;
+                    k.owes_interest = !now;
                 }
-                self.queue_summary(link, now_ms);
+                if now {
+                    self.answer_interest(link, now_ms);
+                }
             }
             RouteMsg::Summary(b) => {
                 // M4 deferred delete: what this peer lists it received; the rest comes back
@@ -2685,12 +2742,12 @@ impl Router {
                 // M5a, M2 §4.4: one that claims every ack would be answered with the commits of all
                 // that this device holds. It counts as an empty one
                 let b = if bloom_honest(&b) { b } else { Bloom { n: 0, bits: Vec::new() } };
-                let wait = self.answers_wait(link);
+                let now = self.answers_now(link, |k| &mut k.pace_acks, now_ms);
                 if let Some(k) = self.links.get_mut(&link) {
                     k.peer.ack_offer = Some(b);
-                    k.owes_acks = wait;
+                    k.owes_acks = !now;
                 }
-                if !wait {
+                if now {
                     self.answer_offer(link, now_ms, rng, out);
                 }
             }
