@@ -1939,6 +1939,16 @@ impl Engine {
                     self.net_sync();
                 }
             }
+            // M5a §6.3 step 1: what a holder has under a recovery tag. Kept in memory only, so it
+            // is taken in while a commit waits too
+            EngineInput::Net(hp_net::node::NetEvent::Recovery { link, tag, bundle }) => {
+                if let Some(live) = self.live.as_mut() {
+                    live.recovery_answer(link, &tag.0, bundle.as_ref().map(|b| &b.0[..]), now);
+                    if let Some(n) = &self.net {
+                        live.ask_pieces(n, now);
+                    }
+                }
+            }
             // M5a §6.3 step 1, as a mailbox: a restorer asks for a piece of a backup held here
             EngineInput::Net(hp_net::node::NetEvent::PieceAsked { link, tag }) => {
                 if let (Some(live), Some(n)) = (self.live.as_mut(), &self.net) {
@@ -2360,6 +2370,7 @@ impl Engine {
             n.send(hp_net::node::NetCmd::FetchInvites(hp_net::tagdir::Tags(want)));
             // review fix 5: the recovery tags only to anchors and relays, not to every link
             n.send(hp_net::node::NetCmd::FetchRecovery(hp_net::tagdir::Tags(live.recovery_tags(now))));
+            live.ask_pieces(n, now);
             // M5a §6.3 step 1, as a mailbox: the backup pieces held here
             if let Some(c) = live.kept_pieces(now) {
                 n.send(c);

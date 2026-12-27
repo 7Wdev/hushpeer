@@ -103,10 +103,17 @@ impl Live {
     }
 
     /// The pieces to ask of the links now.
-    pub(super) fn recovery_asks(&mut self, now: u64) -> Vec<(u64, Vec<[u8; 8]>)> {
+    fn recovery_asks(&mut self, now: u64) -> Vec<(u64, Vec<[u8; 8]>)> {
         match (self.search.as_mut().and_then(|s| s.search.as_mut()), self.recovery.as_ref()) {
             (Some(s), Some(k)) => s.asks(k, now),
             _ => Vec::new(),
+        }
+    }
+
+    /// Has the internet node ask for them.
+    pub(super) fn ask_pieces(&mut self, n: &hp_net::node::NetHandle, now: u64) {
+        for (link, tags) in self.recovery_asks(now) {
+            n.send(hp_net::node::NetCmd::AskPieces { link, tags: hp_net::tagdir::Tags(tags) });
         }
     }
 

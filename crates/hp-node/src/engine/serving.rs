@@ -11,11 +11,14 @@ use hp_net::tagdir::{Sealed, Tag, Tags};
 /// its owner. The piece itself is refused at once.
 const AGAIN_MS: u64 = ROTATION_CHECK_MS;
 
+/// All tags, and the first pieces'.
+type Held = (Vec<[u8; 8]>, Vec<[u8; 8]>);
+
 /// What the internet node knows of the pieces held here.
 #[derive(Default)]
 pub(super) struct Pieces {
-    /// All tags, and the first pieces'. `None`: this internet node was told nothing yet.
-    told: Option<(Vec<[u8; 8]>, Vec<[u8; 8]>)>,
+    /// `None`: this internet node was told nothing yet.
+    told: Option<Held>,
     next_ms: u64,
 }
 
@@ -45,8 +48,8 @@ impl Live {
                 return None;
             }
         };
-        let first: Vec<[u8; 8]> = held.iter().filter(|(_, first)| *first).map(|(t, _)| *t).collect();
-        let new: (Vec<[u8; 8]>, _) = (held.iter().map(|(t, _)| *t).collect(), first);
+        let first = held.iter().filter(|(_, first)| *first).map(|(t, _)| *t).collect();
+        let new: Held = (held.iter().map(|(t, _)| *t).collect(), first);
         if self.pieces.told.as_ref().map_or(new.0.is_empty(), |t| *t == new) {
             return None;
         }

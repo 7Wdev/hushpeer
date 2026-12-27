@@ -7,6 +7,9 @@
 //!
 //! `IH_held` is announced for a set's first piece and for nothing else (V10), and only by a node
 //! that strangers can reach (a relay): an address behind a NAT would send a restorer nowhere.
+//!
+//! And the restored device's: what came for its recovery tags goes to the engine with the link it
+//! came on, since the other pieces are asked of that holder only.
 
 use super::*;
 
@@ -45,6 +48,24 @@ impl<D: DhtApi> Actor<D> {
             let _ = self.events.send(NetEvent::PieceAsked { link, tag: Tag(tag) });
         }
         ours
+    }
+
+    /// Asks `link` for further pieces.
+    pub(super) fn ask_pieces(&mut self, link: LinkId, tags: Vec<[u8; 8]>) {
+        if self.recovery.is_empty() || !self.netlinks.contains_key(&link) {
+            return;
+        }
+        for t in tags {
+            self.pieces_asked.insert((link, t));
+            self.send_net(link, NetMsg::FetchBundle { invite_tag: t });
+        }
+    }
+
+    /// Whether a `BundleReply` on `link` is an answer of the search: to a piece asked there, or to
+    /// a recovery tag from where these are asked. On any other link it was not asked for, so each
+    /// link that offers something has shown a relay's proof of work.
+    pub(super) fn is_recovery(&mut self, link: LinkId, tag: &[u8; 8]) -> bool {
+        self.pieces_asked.remove(&(link, *tag)) || (self.recovery.contains(tag) && (self.relay_peers.contains(&link) || self.anchors.iter().any(|a| a.link == link)))
     }
 }
 

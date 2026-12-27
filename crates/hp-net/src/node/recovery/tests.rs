@@ -65,3 +65,50 @@ fn no_tag_is_shown() {
     let e = NetEvent::PieceAsked { link: 1, tag: Tag([0xAB; 8]) };
     assert_eq!(format!("{e:?}"), "PieceAsked { link: 1, tag: Tag(..) }");
 }
+
+fn answers(keep: &mut Keep) -> Vec<(LinkId, u8, Option<usize>)> {
+    events(keep)
+        .into_iter()
+        .filter_map(|e| match e {
+            NetEvent::Recovery { link, tag, bundle } => Some((link, tag.0[0], bundle.map(|b| b.0.len()))),
+            NetEvent::InviteBundle(_) => panic!("not an invite's"),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A restored device: what a relay says of the tags it was asked for goes to the engine with its
+/// link, a "nothing" too; nothing that a link wasn't asked for does.
+#[tokio::test]
+async fn answers_of_the_search_come_with_their_link() {
+    let (mut a, mut keep) = actor(Quiet::default());
+    let reply = |t: [u8; 8], n: Option<usize>| NetMsg::BundleReply { invite_tag: t, bundle: n.map(|n| vec![0; n]) };
+    a.fetch_recovery(vec![FIRST]);
+    a.relay_peers.insert(1);
+    a.anchors.push(AnchorLink { link: 2, relay_node_key: [2; 32], addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1), full: false });
+    events(&mut keep);
+    for l in 1..=3 {
+        a.on_net_msg(l, reply(FIRST, Some(5)));
+        a.on_net_msg(l, reply(SECOND, Some(6)));
+    }
+    a.on_net_msg(1, reply(FIRST, None));
+    assert_eq!(answers(&mut keep), vec![(1, 1, Some(5)), (2, 1, Some(5)), (1, 1, None)], "link 3 showed no relay's hello; nobody was asked for the second piece");
+    // the further pieces, of one holder; each answer once
+    let before = [sent(&a, 1), sent(&a, 2)];
+    a.ask_pieces(1, vec![SECOND, OTHER]);
+    a.ask_pieces(9, vec![SECOND]);
+    assert_eq!([sent(&a, 1) - before[0], sent(&a, 2) - before[1]], [2, 0]);
+    a.on_net_msg(2, reply(SECOND, Some(7)));
+    a.on_net_msg(1, reply(SECOND, Some(8)));
+    a.on_net_msg(1, reply(SECOND, Some(9)));
+    a.on_net_msg(1, reply(OTHER, None));
+    assert_eq!(answers(&mut keep), vec![(1, 2, Some(8)), (1, 3, None)]);
+    // the search is over
+    a.ask_pieces(1, vec![SECOND]);
+    a.fetch_recovery(vec![]);
+    a.on_net_msg(1, reply(SECOND, Some(8)));
+    a.on_net_msg(1, reply(FIRST, Some(5)));
+    a.ask_pieces(1, vec![OTHER]);
+    a.on_net_msg(1, reply(OTHER, Some(5)));
+    assert_eq!(answers(&mut keep), vec![]);
+}
