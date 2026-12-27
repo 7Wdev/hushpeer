@@ -25,12 +25,14 @@ enum Far {
     Between(Box<Router>, u64),
 }
 
+/// Frames that wait for an engine, each with its link.
+type Waiting = Vec<(u64, Vec<u8>)>;
 /// A `Flow` frame that an engine sent: link, time since the link came up, envelope.
 type Sent = (u64, u64, Vec<u8>);
 
 struct Net {
     /// Engines whose app is paused: no step of theirs runs, and what comes for them waits here.
-    paused: [Option<Vec<(u64, Vec<u8>)>>; 2],
+    paused: [Option<Waiting>; 2],
     /// Nothing gets through between the engines.
     lost: bool,
     p: Pair,
