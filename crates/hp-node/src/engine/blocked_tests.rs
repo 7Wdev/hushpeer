@@ -773,3 +773,34 @@ fn what_removes_something_fits_into_the_reserve() {
     let session: i64 = p.e.live().store.conn().query_row("SELECT max(length(state_sealed)) FROM session", [], |r| r.get(0)).unwrap();
     println!("500 rows to one device: {} KiB; a session's state: {session} B", rows / 1024);
 }
+
+/// A stranger on a link, while the storage is blocked, and no device is being linked: frames of the
+/// device-link channel are kept for later whoever sends them. 256 of them fill the list
+/// (`BLOCKED_INPUTS_MAX`), and what this device itself has to keep then finds no room: where a
+/// contact's device is now, an invite that was found.
+#[test]
+fn a_strangers_frames_do_not_take_the_room_of_what_waits() {
+    for stranger in [false, true] {
+        let mut p = linked_pair(&format!("b-room-{stranger}"), 560 + u64::from(stranger));
+        let (_, m) = p.ids();
+        let dev = p.m.key().1;
+        let (node, now) = ([0x77; 32], p.clock.now_ms());
+        p.e.e.link(LinkEvent::Up { id: 9, peer: [0x99; 32], link_secret: [9; 32], rtt_ms: 1, metered: false, kind: hp_link::LinkKind::Lan, dialed: false }, now);
+        p.e.e.commit_and_release();
+        p.e.block();
+        if stranger {
+            for _ in 0..BLOCKED_JUNK {
+                let pt = Frame::Control(vec![hp_wire::devlink::CHANNEL_DEVLINK, 1, 2, 3]).encode(FrameSize::M).unwrap();
+                p.e.e.input(EngineInput::Link(LinkEvent::Frame { id: 9, plain: Box::new(pt.try_into().unwrap()) }));
+            }
+        }
+        let c = hp_net::node::ContactEndpoint { account: m, device_id: dev, node_key: node, addr: "192.0.2.9:4000".parse().unwrap() };
+        p.e.e.input(EngineInput::Net(hp_net::node::NetEvent::ContactEndpoint(c)));
+        p.e.fails(false);
+        p.turns(20);
+        let knows = p.e.live().contact_node.get(&(m, dev)) == Some(&node);
+        println!("REVIEW stranger {stranger}: where the contact's device is was {} (blocked at {now})", if knows { "kept" } else { "LOST" });
+        assert!(knows, "stranger {stranger}");
+    }
+}
+const BLOCKED_JUNK: usize = 300;

@@ -374,3 +374,32 @@ fn what_a_peer_asks_for_without_end_waits_in_bounded_memory() {
     r.step(Input::Tick, now + 250, &mut rng);
     assert_eq!(sent(&mut r, &mut p, now + 250, &mut rng).0, 0, "and nothing is owed any more");
 }
+
+/// The same peer on a link that takes everything: nothing waits, so nothing is held back. What does a
+/// question of one frame, asked ten times a second for an hour, cost this device in frames to send? An
+/// honest peer asks at most once in 30 s (`CONTACT_REEVALUATE`).
+#[test]
+fn a_peer_that_asks_without_end_does_not_make_this_device_send_without_end() {
+    let mut rng = TestRng::seeded(10);
+    let mut r = node();
+    // what a device on the move has heard in a day: some neighbours' filters
+    for l in 20..24 {
+        let mut n = Peer::new(&mut r, l, false, T0, &mut rng);
+        n.interest(&mut r, set(l as u16 * 1_000, 1_500, &[], T0), T0, &mut rng);
+    }
+    let mut p = Peer::new(&mut r, 5, false, T0, &mut rng);
+    sent(&mut r, &mut p, T0, &mut rng);
+    let (mut frames, mut asked) = (0, 0);
+    // a minute of it is enough to see the rate
+    for i in 0..600 {
+        let now = T0 + 100 * i;
+        p.say(&mut r, RouteMsg::SketchRequest, now, &mut rng);
+        asked += 1;
+        if i % 3 == 0 {
+            r.step(Input::Tick, now, &mut rng);
+        }
+        frames += sent(&mut r, &mut p, now, &mut rng).0;
+    }
+    println!("REVIEW asked {asked} times in a minute with one frame each: {frames} frames to send back, {} KiB on an S link", frames * hp_wire::consts::FRAME_S / 1024);
+    assert!(frames < 100, "{frames} frames in a minute for one peer");
+}
