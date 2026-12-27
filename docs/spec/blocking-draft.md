@@ -181,26 +181,56 @@ V sees one quiet line in the list of blocked people: "Stopped 2 times since May.
 
 ### 6.3 A new account on a new device
 
-*(An owner asked for more here, 2026-12-27. Steps 1 and 2 are proposed, not decided.)* Nothing of the account and nothing of the device is known. What is left is what the *person* brings along, and what a stranger can do at all.
+*(An owner asked for more here, 2026-12-27, liked the backup number and the quiet start, and asked for something that uses the network. Proposed, not decided.)* Nothing of the account and nothing of the device is known. What is left is what the *person* brings along, how *old* the account is, who *introduces* it, and what a stranger can do at all.
 
 1. **The person's own backup.** At its first start the app puts a random number `c` (32 B) where the phone's own backup keeps it: on an iPhone the synced keychain, on Android a single file in the phone's backup, and only if that is encrypted end to end. It comes back to an erased phone and along to a new one, as long as the person keeps the same Apple or Google account and restores. It counts as a third number in 6.1. An app that finds one takes it and makes none. Two that meet are both kept.
    - It says nothing: it is random, is no key, and stands for no account. Apple or Google can see at most that the app is installed, which their store knows.
    - Android's backup is off for this app today (`allowBackup="false"`), for good reason. It would have to go on for this one file, with a test that lists what a backup holds.
    - A family with one Apple account is one person to it: as with a shared phone, contacts stay contacts, V's own family is left out, and "let in anyway" helps the others.
-2. **A quiet start.** While a block is younger than `SIGNS_WATCH` (90 days), a newcomer for whom nothing speaks (no alibi, not met in person) is in at once, without a question, but quietly **until V writes back for the first time**:
+2. **The network remembers how old an account is.** An account that is clearly older than the quarrel wasn't made because of it. A changed app can claim anything but this, since what others have written down long ago can't be changed afterwards. How it works stands in 6.3.1. Proven older than the block by 30 days or more: no quiet start. Younger: the chat says so, and that is never wrong: "This account can't show that it is older than your block of Tom."
+3. **A friend introduces.** C taps "Introduce Ben to V", and C's app tells V in the session that the two have: "account X is coming". X is then let in as usual. It needs no new cryptography, and nobody can forge it who isn't C. If X turns out to be Tom, C's introductions count for nothing for a while (section 3).
+4. **A quiet start.** While a block is younger than `SIGNS_WATCH` (90 days), a newcomer for whom nothing speaks (no alibi, no proof of age, not introduced, not met in person) is in at once, without a question, but quietly **until V writes back for the first time**:
    - The first message notifies. Further ones wait in the chat without a sound, 20 at most, text only. Links in them can't be tapped.
    - Calls don't ring and stand in the chat as missed. Pictures and files are not fetched. No invitation to a group gets through.
-   - The chat says: "New here. None of your friends has known this account for long."
+   - The chat says: "New here. None of your friends has known this account for long," or how old it can't show itself to be.
    - **V's answer is the yes.** There is nothing to tap and nothing to decide. "This is Tom" stands beside the text field.
    - All of it happens on V's device. The newcomer sees what one sees of somebody who hasn't answered yet.
    - *One part has to hold for everybody, always, or it would show that a block stands:* the keys by which V's devices can be **found** go out with V's first answer, not at the acceptance. Until then the newcomer has an address for messages and no more. (For orch: which keys, and what the first messages go by.) So a stranger, changed app or not, can't look where V is.
-3. **"This is Tom"**, one tap in that chat: the account, its devices, its backup number and its way in go into the *same* record, and it is told. Unblocking *Tom* ends all of it.
-4. **Two signs and no alibi:** waits, with the reason (section 5).
-5. **After the second comeback** the app offers to be strict for 30 days: who has no alibi and isn't met in person waits for a yes, and a link can carry a **word** that V says on the phone or in person (HLD §5.3 item 3 has it for links for many). A link that was passed on is worth nothing without it. Offered, never switched on by itself.
+5. **"This is Tom"**, one tap in that chat: the account, its devices, its backup number and its way in go into the *same* record, and it is told. Unblocking *Tom* ends all of it.
+6. **Two signs, no alibi and no proof of age:** waits, with the reason (section 5).
+7. **After the second comeback** the app offers to be strict for 30 days: who has no alibi and isn't met in person waits for a yes, and a link can carry a **word** that V says on the phone or in person (HLD §5.3 item 3 has it for links for many). A link that was passed on is worth nothing without it. Offered, never switched on by itself.
 
 So a comeback costs Tom a new phone, a new Apple or Google account, a new account here and a new link, and what he gets is one notification and some lines of text that nobody has to read.
 
-**Looked at and left out:** *writing style* (too often wrong, section 5, and G4); *the place or the network* (nobody may learn that here); *a phone number or an identity card* (needs a server, and ends anonymity); *friends who report a new account of Tom's to V* (could be a choice of V's one day, as a hint and never as a block, but it makes friends into informers).
+**Looked at and left out:** *a list of blocked people for the whole network, or "blocked by three, warned for all"* (a weapon: a few people could silence anybody, and it shows who blocks whom); *guessing false accounts by the shape of the network of friends* (SybilLimit and its kind need the whole graph to be well connected and find a careful account badly; nobody here may see that graph anyway); *writing style* (too often wrong, section 5, and G4); *the place or the network* (nobody may learn that here); *a phone number or an identity card* (needs a server, and ends anonymity); *friends who report a new account of Tom's to V* (could be a choice of V's one day, as a hint and never as a block, but it makes friends into informers).
+
+#### 6.3.1 The network's memory of time
+
+The idea is old and proven (Haber and Stornetta; Maniatis and Baker, *timeline entanglement*, USENIX Security 2002): whoever holds a fingerprint of a day knows that everything in it existed on that day. Here each device holds its own, so nobody has to be trusted.
+
+- **A fingerprint.** On about 8 drawn days a month an account sends `H(AGE, account_id ‖ nonce)`, 32 B with a new nonce each time, to 3 *collectors*, devices that are mostly on (anchors do it as part of what they give). It says nothing to them.
+- **One root for all.** Collectors put what they got into a hash tree, exchange the roots, and put those into one more tree. So each honest root of a day covers nearly everybody. Roots cost postage, and devices pass them on when they meet.
+- **Each device keeps 64 of a day's roots, by a lot that only it knows,** with the day on which *it* got them. Nobody can aim at what a device keeps. About 2 KB for such a day, thinned out later.
+- **The proof.** V's invite bundle names some of its roots (4 B each) for a few fixed ages, say 1, 6 and 24 months, always and for everybody. P's request brings the hashes from its fingerprint up to one of them, about 700 B, always for the oldest age it can. V needs nothing but its own store to check.
+- **What V learns:** that the account is older than 1, 6 or 24 months, not its birthday. (So a quiet start is measured by these steps, and a block that is 90 days old at most needs steps that fit, for orch.)
+- **What it can't do:** see through an account that was made long ago and put aside. Whoever wants one has to know it months before a quarrel, use a changed app or another phone (6.1 finds it otherwise), and has it once. An old account that is bought is old.
+
+**Tried** (`age.py`): devices that are on for a tenth or a third of the time, each with habits of its own. How many pairs have a proof after 1, 4 and 8 such days:
+
+| Devices | On | Attacker's roots for each honest one | 1 | 4 | 8 |
+|---|---|---|---|---|---|
+| 20 | 30 % | none | 85 % | 97 % | **99 %** |
+| 2000 | 30 % | none | 85 % | 97 % | **99 %** |
+| 2000 | 10 % | none | 47 % | 80 % | **90 %** |
+| 2000 | 10 % | 4 | 46 % | 78 % | 88 % |
+| 2000 | 10 % | 20 | 25 % | 58 % | 73 % |
+| 2000 | 10 % | 100 | 4 % | 15 % | 26 % |
+
+**Flooding makes nobody older.** It only takes the proof from innocent people, who then have the quiet start that they would have had without all this.
+
+**Whom it helps:** if the network doubles in a year, about 20 % of all accounts are younger than a block of 90 days ago (less the 30 days), and with them 8 % have no proof. So the quiet start would meet about 1 in 8 friends of friends in place of 4 in 10 *(a rough estimate: it multiplies two models)*.
+
+**The price:** a new kind of traffic, a request that is about 700 B longer, and a memory that has to begin early: **an account can only prove the time since this was built in.** So the part that writes down fingerprints and roots should come long before the part that uses them.
 
 ### 6.4 A changed app
 
@@ -211,7 +241,8 @@ So a comeback costs Tom a new phone, a new Apple or Google account, a new accoun
 | Sends no marks or false ones, ignores "blocked" | is a stranger: a quiet start (6.3), on V's device, where it can't change anything |
 | Uses the blocked account | refused by V: the account is proven by its key, not by the app |
 | Claims an alibi | none: the lists came from the friends, before the block (section 4) |
-| **Claims mutual contacts** | **today it works:** a token shows that somebody holds C's `intro_key`, and Tom has it from C since long ago. So a new account of his can come into *Known*. Cure: while a block stands, a mutual contact that the blocked person had as well lifts nobody into *Known* without an alibi. |
+| Claims to be older than it is | nothing: V's own roots of that time don't have it (6.3.1) |
+| **Claims mutual contacts** | **today it works:** a token shows that somebody holds C's `intro_key`, and Tom has it from C since long ago. So a new account of his can come into *Known*. Cure: while a block stands, a mutual contact that the blocked person had as well lifts nobody into *Known* without an alibi. Better still, for good: C introduces by its own message to V (6.3, step 3), and tokens only sort. |
 | Tries often | every try needs a link of its own from V or a friend, and burns it |
 | Floods V with false marks | they push no real ones out (6.2) |
 | Looks where V is | has nothing to look with before V's first answer (6.3) |
@@ -241,7 +272,7 @@ The model takes it that a hardware number is there and stays. For Android that i
 
 ### 6.6 The price, to be known
 
-- **A quiet start also meets innocent people:** in the model 42 % of the friends of friends (no alibi), and everybody whom no friend knows, for 90 days after a block. It costs them that a call doesn't ring before V has written back once.
+- **A quiet start also meets innocent people,** for 90 days after a block: in the model 42 % of the friends of friends (no alibi) and everybody whom no friend knows, or about 12 % and 28 % once the network remembers ages (6.3.1). It costs them that a call doesn't ring before V has written back once.
 - **Two accounts on one phone can be tied together by somebody whom both know.** V, with a changed app, could put a contact's marks into a link without blocking them, and see by the answer of step 3 that whoever has the link is on the same phone. That person sees "V has blocked you", so it isn't silent, but it is a loss for whoever keeps two names. Cure for step 3, for orch: the app leaves the marks only if its account or device was ever told of a block by V, and otherwise keeps to steps 1, 2 and 4. V then only sees that a link isn't used.
 - **App stores** have rules about identifiers that can't be reset. Whether they allow this use has to be read closely before it is built.
 - **A hardware number in an app that promises anonymity.** It never leaves the device, and what contacts get can't be compared between them. Still it is the first thing in the app that a user can't shake off by starting anew. An owner has said yes to it (2026-12-27), for blocking alone: no other part of the app may read it, and a test sees to that. Where it is missing, everything else here stands, and a reset phone counts like an erased iPhone.
@@ -253,9 +284,9 @@ The model takes it that a hardware number is there and stays. For Android that i
 | | Never blocked anybody | While a block stands (signs: for 90 days after it) |
 |---|---|---|
 | Met in person, both scanned or nearby | in | in |
-| One-time link, an alibi | in | in |
-| One-time link, no alibi, up to one sign | in | in at once, with a quiet start until the user writes back |
-| One-time link, two signs or more, no alibi | (no signs looked at) | waits for the user's yes, with the reason |
+| One-time link, and an alibi, a proof of age or an introduction | in | in |
+| One-time link, none of these, up to one sign | in | in at once, with a quiet start until the user writes back |
+| One-time link, two signs or more, none of these | (no signs looked at) | waits for the user's yes, with the reason |
 | Link for many | as today: the user decides | the same; with two signs or more it waits as a count, with the reason |
 | **Any account that was ever on a device of a stopped one,** also after a reset | | stopped by its app, told "blocked"; the user has a count |
 | The blocked account, proven | | is told "blocked"; the user sees only the used-up link |
@@ -280,7 +311,7 @@ The model takes it that a hardware number is there and stays. For Android that i
 
 **M1a §8.5,** as a step 0: "Draw the block secret, make a notice for each device of the account with a session, and keep the finished envelopes with the way to those devices (section 2.2)." Step 2 stays as it is: every session goes. *Unblocking* gets section 2.4. **M1a §6.5,** step 6: "one-time link: goes on as a claim (section 2.5)."
 
-**Constants, for HLD §17, all proposals for the owners:** `BLOCKED_BY_LISTEN_MAX` 32, `BLOCKED_BY_LISTEN` 365 days, `BLOCK_TOLD_FOR` 30 days, `SIGNS_WATCH` 90 days, `ALIBI_AGE` 30 days, `ALIBI_LIST` 24 entries of 12 B, one a month, `MARKS` 32 for a contact, `MARK_X` 12 bits, `BLOCKED_PLACES` 64 in an invite bundle, `DEVICES_EVER` 16, `QUIET_TEXTS` 20.
+**Constants, for HLD §17, all proposals for the owners:** `BLOCKED_BY_LISTEN_MAX` 32, `BLOCKED_BY_LISTEN` 365 days, `BLOCK_TOLD_FOR` 30 days, `SIGNS_WATCH` 90 days, `ALIBI_AGE` 30 days, `ALIBI_LIST` 24 entries of 12 B, one a month, `MARKS` 32 for a contact, `MARK_X` 12 bits, `BLOCKED_PLACES` 64 in an invite bundle, `DEVICES_EVER` 16, `QUIET_TEXTS` 20, `AGE_DAYS` 8 a month, `AGE_ROOTS` 64 a day, `AGE_LISTED` 8 for each such day.
 
 **Wire:** content types for the notice, the list and the `r`; a sync op for `blocked_by`; a second token field in `RequestBody` (768 B, about two bundles more for each request); the secret in the `Block` op; the marks between contacts and the places in the invite bundle; the question to an anchor for a bell; labels for each. Each with vectors, a round-trip test and a fuzz target.
 
@@ -293,6 +324,7 @@ The model takes it that a hardware number is there and stays. For Android that i
 - **Several devices:** an account with a phone and a PC, the PC off at the block: both are told, both are in V's bundles, and a new account on either is stopped. The same for a device linked after the block.
 - **Devices:** a new account after a new installation, after a reset (with a hardware number played by the test), on a device that was taken off the account before the block, and on a third device of an account that touched a known one: all stopped. Another phone isn't. A contact who shares a phone with a blocked one stays a contact, also after opening a link, and junk answers push no early mark out. The hardware number is read in one place only, for the marks, and is in no log, no frame and no backup (only `D` is). An innocent account never is, over a million random ones.
 - **A changed app,** played by the test: no marks, false marks, tokens made with an old `intro_key`, 1000 messages, calls, files, a group: one notification, 20 lines of text, nothing else, no way to find V's devices, and never in *Known*. The user's first answer ends all of it, and the newcomer's frames are the same with and without a block.
+- **Age:** an account of yesterday can't show a month, with any app, any number of collectors of its own, and any roots, over a million tries; a true one can, on real devices with real habits. V's list of roots is there with and without a block.
 - **Onlookers:** V's bundles before and after a block can't be told apart by who holds the link, and V can't see by their marks that two contacts share a phone (but for 1 in 4096).
 - **Time:** the blocked side has the notice within 30 minutes, and the unblock within 2 minutes, while both are online.
 - **Recognising** *(Stand-in)*: with everything that B has after a block, no filter, tag or frame of V's devices can be told from a stranger's once V's old tags have ended (4 days), and the same for V and B's devices.
@@ -306,6 +338,6 @@ The model takes it that a hardware number is there and stays. For Android that i
 1. **orch's owner** on telling at all (8106700190, point 1).
 2. For orch: is the monthly list (section 4) worth it from the start, or only if the doors and the phone turn out not to be enough?
 3. **Before the hardware number is built:** the app stores' rules on it, read closely, and a measurement on real phones and PCs: is it there, does it stay after a reset, is it ever the same on two.
-4. **An owner:** the number in the person's own backup, and the quiet start (6.3).
-5. For orch: which keys may wait for V's first answer (6.3); the forged mutual contact (6.4), which is there today; the bell of 2.4; the marks of 6.1, above all giving them from the first contact; and the cure in 6.6.
+4. **An owner:** the number in the person's own backup, the quiet start, the memory of ages and the introduction (6.3).
+5. For orch: 6.3.1 as a whole, above all what carries the roots, who may be a collector, and which steps of age; which keys may wait for V's first answer (6.3); the forged mutual contact (6.4), which is there today; the bell of 2.4; the marks of 6.1, above all giving them from the first contact; and the cure in 6.6.
 6. All numbers of section 5 are from made-up people. Real ones can't be collected (G4), so the friend test is the place to ask.
