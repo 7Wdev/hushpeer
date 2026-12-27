@@ -554,6 +554,156 @@ fn a_newer_blob_replaces_the_restore_in_memory_too() {
     }
 }
 
+/// Two posts found within one tick, the older one last: the newer goes in, and the older never.
+#[test]
+fn the_newest_blob_of_a_tick_goes_in() {
+    let (mut p, keys, t) = owner("newest", 651);
+    let one = held_at(&mut p, &keys);
+    let two = newer(&mut p, &keys, 1, |b| b.blocks.push(BackupBlock { account_id: [0xEE; 32], blocked_ms: 1, source: 1 }));
+    let mut r = R::new("newest", &mut p, t, 652);
+    r.serve(7, &two);
+    r.serve(8, &one);
+    r.tick(t + 250);
+    assert_eq!(restored(&r.events()), Some(2));
+}
+
+/// The user refused the unlock at the start, so the search has no keys. Any later unlock gives it
+/// them.
+#[test]
+fn a_start_without_the_unlock_searches_after_the_next() {
+    let (mut p, keys, t) = owner("nokeys", 661);
+    let held = held_at(&mut p, &keys);
+    let mut r = R::new("nokeys", &mut p, t, 662);
+    let live = r.n.live();
+    (live.recovery, live.search) = (None, None);
+    r.n.e.resume_search(None, t + 1);
+    r.tick(t + 250);
+    assert!(r.n.live().recovery_tags(t + 250).is_empty() && r.link_refused());
+    r.n.e.command(6, Command::ShowPhrase);
+    assert_eq!(r.serve(7, &held), held.len() - 1);
+    r.tick(t + 500);
+    assert_eq!(restored(&r.events()), Some(1));
+}
+
+/// A link that is down has no place any more: what still comes under its number is nobody's.
+#[test]
+fn a_link_that_went_down_is_forgotten() {
+    let (mut p, keys, t) = owner("down", 671);
+    let held = held_at(&mut p, &keys);
+    let mut r = R::new("down", &mut p, t, 672);
+    let live = r.n.live();
+    let first = keys.piece_tag(week_of(t), 0);
+    live.recovery_answer(7, &first, held.get(&first).map(Vec::as_slice), t);
+    let asks = live.recovery_asks(t);
+    assert_eq!((asks.len(), asks[0].1.len()), (1, held.len() - 1));
+    r.n.down(7);
+    for tag in &asks[0].1 {
+        r.n.live().recovery_answer(7, tag, held.get(tag).map(Vec::as_slice), t);
+    }
+    r.tick(t + 250);
+    assert!(r.contacts().is_empty() && restored(&r.events()).is_none());
+}
+
+/// What a backup blocks loses all it had here (M1a §8.5): a join under way, what is queued for it,
+/// the devices a forward may name.
+#[test]
+fn a_block_from_a_backup_ends_what_was_under_way() {
+    let (mut p, keys, t) = owner("ends", 621);
+    let mk = p.m.key().0;
+    let k = p.e.live().dev.known.iter().find(|k| k.account == mk).unwrap().clone();
+    let mut r = R::new("ends", &mut p, t, 622);
+    let live = r.n.live();
+    live.store.conn().execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, created_ms) VALUES (?1, x'00', zeroblob(8), 2, 0)", [&mk[..]]).unwrap();
+    live.resending.insert(mk);
+    live.dev.link_devices.insert((mk, [1; 16]));
+    live.dev.known.push(k.clone());
+    let evs = live.dev.setup(&k, None, t, &mut TestRng::seeded(9)).unwrap();
+    live.emit_rows(&mk, evs);
+    assert!(live.out.iter().any(|x| x.to_account == Some(mk)));
+    let tag = keys.tag(week_of(t));
+    let plain = Backup { blocked: vec![mk], own_aks: vec![], contacts: vec![] }.encode().0;
+    r.serve(7, &[(tag, keys.seal(&tag, &plain, &mut TestRng::seeded(3)))].into());
+    r.n.e.search_step(t + 250);
+    let live = r.n.live();
+    assert!(live.dev.blocked.contains(&mk) && live.dev.sessions.is_empty());
+    assert!(!live.out.iter().any(|x| x.to_account == Some(mk)), "nothing goes to it any more");
+    assert!(live.resending.is_empty(), "the join is over");
+    assert!(live.dev.link_devices.is_empty());
+}
+
+/// A newer blob has another choice of mailboxes and fewer settings: the mailbox that is no longer
+/// one is told at once, and has R's new set; a setting that nobody made is the app's own again.
+#[test]
+fn a_mailbox_the_newer_blob_dropped_is_released() {
+    let (mut p, keys, t) = owner("release", 631);
+    let one = held_at(&mut p, &keys);
+    let two = newer(&mut p, &keys, 1, |b| {
+        assert_eq!(b.mailboxes.len(), 1);
+        b.mailboxes.clear();
+        b.settings.clear();
+    });
+    let ek = p.e.key().0;
+    let mut r = R::new("release", &mut p, t, 632);
+    r.serve(7, &one);
+    r.tick(t + 250);
+    assert!(!r.n.live().read_receipts);
+    meets(&mut r, &mut p);
+    let serves = |p: &mut Pair| p.m.live().store.conn().query_row("SELECT state FROM mailbox_duty WHERE owner = ?1", [&ek[..]], |r| r.get::<_, i64>(0)).unwrap() == 1;
+    assert!(serves(&mut p));
+    r.at(t + 500);
+    std::mem::swap(&mut r.n, &mut p.e);
+    r.serve(8, &two);
+    r.n.e.search_step(t + 500);
+    let live = r.n.live();
+    assert!(live.read_receipts && live.link_previews);
+    let v = account::own_aks(&live.store, &live.account).unwrap().aks_version;
+    std::mem::swap(&mut r.n, &mut p.e);
+    p.settle();
+    assert!(!serves(&mut p));
+    assert_eq!(account::current_aks(&p.m.live().store, &ek).unwrap().unwrap().aks_version, v);
+}
+
+/// The storage takes nothing: what was found is kept, tried again a little later, also after a
+/// clock set back, and the search does not end over it.
+#[test]
+fn what_the_storage_refuses_is_tried_again() {
+    let (mut p, keys, t) = owner("refuses", 641);
+    let mut held = held_at(&mut p, &keys);
+    let tag = keys.tag(week_of(t) - 1);
+    let plain = Backup { blocked: vec![[0xCC; 32]], own_aks: vec![], contacts: vec![] }.encode().0;
+    let copy: Held = [(tag, keys.seal(&tag, &plain, &mut TestRng::seeded(3)))].into();
+    let refuses = |r: &mut R, on: bool| r.n.live().store.conn().execute_batch(&format!("PRAGMA query_only = {}", u8::from(on))).unwrap();
+    let mut r = R::new("refuses", &mut p, t, 642);
+    r.serve(7, &copy);
+    refuses(&mut r, true);
+    r.n.e.search_step(t + 250);
+    r.serve(7, &held);
+    r.n.e.search_step(t + 300);
+    assert!(r.contacts().is_empty() && restored(&r.events()).is_none());
+    r.n.e.search_step(t + 250 + AGAIN_MS);
+    r.n.e.search_step(t + SEARCH);
+    refuses(&mut r, false);
+    assert!(r.state().is_some(), "it does not end over it");
+    r.n.e.search_step(t + SEARCH + AGAIN_MS - 1);
+    assert!(r.contacts().is_empty(), "not before its time");
+    r.n.e.search_step(t + SEARCH + AGAIN_MS);
+    assert_eq!(r.contacts().len(), 1);
+    assert!(r.state().is_none());
+
+    // the copy alone, and a clock set back an hour after the refusal
+    held.clear();
+    let mut r = R::new("refuses", &mut p, t, 643);
+    r.serve(7, &copy);
+    refuses(&mut r, true);
+    r.n.e.search_step(t + 250);
+    refuses(&mut r, false);
+    let back = t - 60 * MIN;
+    r.n.e.search_step(back);
+    assert_eq!(restored(&r.events()), None);
+    r.n.e.search_step(back + AGAIN_MS);
+    assert_eq!(restored(&r.events()), Some(1));
+}
+
 /// The mailbox's side: the internet node learns of the held set within a tick, gets a piece by its
 /// tag, and is told when the set moves to other tags or goes with its owner.
 #[test]
@@ -583,6 +733,7 @@ fn a_mailbox_tells_the_internet_node_what_it_holds() {
     assert_eq!(told(&mut p, t + 2 * MIN + 1), Some((held.keys().copied().collect(), first)));
     // the week turns: the same post under other tags, told with the next tick
     let next = t + 7 * 24 * 60 * MIN;
+    assert_eq!(told(&mut p, next), None);
     assert!(p.post_at(next) > 0);
     let (tags, first) = told(&mut p, next + 1).unwrap();
     assert_eq!((tags.len(), first), (held.len(), vec![keys.piece_tag(week_of(next), 0)]));
@@ -590,7 +741,9 @@ fn a_mailbox_tells_the_internet_node_what_it_holds() {
     let ek = p.e.key().0;
     p.m.e.command(1, Command::Block { conv: ConvId(conv_of(&ek)) });
     assert_eq!(piece(&mut p, keys.piece_tag(week_of(next), 0)), None);
-    assert_eq!(told(&mut p, next + 1 + MIN), Some((vec![], vec![])));
+    assert_eq!(told(&mut p, next + 2), None);
+    // also when the clock was set back meanwhile
+    assert_eq!(told(&mut p, next - 60 * MIN), Some((vec![], vec![])));
     p.m.live().pieces.new_node();
     assert_eq!(told(&mut p, next + 2 * MIN), None, "nothing to say to a new node");
 }

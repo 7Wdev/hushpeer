@@ -97,6 +97,7 @@ async fn answers_of_the_search_come_with_their_link() {
     let before = [sent(&a, 1), sent(&a, 2)];
     a.ask_pieces(1, vec![SECOND, OTHER]);
     a.ask_pieces(9, vec![SECOND]);
+    assert!(!a.pieces_asked.iter().any(|(l, _)| *l == 9), "there is no such link");
     assert_eq!([sent(&a, 1) - before[0], sent(&a, 2) - before[1]], [2, 0]);
     a.on_net_msg(2, reply(SECOND, Some(7)));
     a.on_net_msg(1, reply(SECOND, Some(8)));
