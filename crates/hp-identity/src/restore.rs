@@ -701,6 +701,8 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
         }
         account::prune_held(tx, epoch)?;
         put_own(&new, next_i, None, &new_sealed)?;
+        // §6.3 step 3: contacts who hold only the blob's set look for the beacon under that one
+        crate::beacon_store::restored_in(tx, old_i, old_until as i64, &cur.beacon_pub, &new.set.beacon_pub)?;
         tx.execute("UPDATE rotation_state SET last_rotation_ms = ?1, pending_since_ms = NULL WHERE id = 1", [now_ms as i64])?;
         if !unsent {
             // contacts with a session get it by the rotation's path, the others as theirs forms

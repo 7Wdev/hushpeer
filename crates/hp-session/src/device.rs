@@ -729,6 +729,12 @@ impl Device {
         self.hints.retain(|_, v| v != id);
     }
 
+    /// The account of each held setup, and when it arrived (M5a §6.3, case d: its beacon says
+    /// whether the device that made it is one of the account's).
+    pub fn held_senders(&self) -> Vec<([u8; 32], u64)> {
+        self.held_setups.iter().map(|h| (h.account, h.arrived_ms)).collect()
+    }
+
     /// Drops the held setups older than `HISTORY_RESUME` (M5a §2.5).
     fn expire_held_setups(&mut self, now_ms: u64) {
         let life = HISTORY_RESUME.as_millis() as u64;

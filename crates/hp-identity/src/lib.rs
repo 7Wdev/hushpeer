@@ -6,6 +6,7 @@
 //! - [`lanes`]: tokens, access word, lanes, eviction, flood detection (pure, `now_ms`).
 //! - [`aks`]: address key sets and rotation batching.
 //! - [`beacon`]: the account beacon, manifest object and reintroduction notice (M5a §6.3).
+//! - [`beacon_store`]: what the account beacon keeps in the store (M5a §3.6, §6.3).
 //! - [`reintro`]: the live reintroduction handshake (M5a §6.3).
 //! - [`devlink`]: the device-link handshake, digits, sealed channel and resume (M5a §2, §7.2).
 //! - [`devstate`]: the account-state stream's order, padding and `End` check (M5a §2.5, §7.3).
@@ -28,6 +29,7 @@ pub mod aks;
 pub mod aks_lag;
 pub mod backup;
 pub mod beacon;
+pub mod beacon_store;
 pub mod devhistory;
 pub mod covers;
 pub mod devlink;

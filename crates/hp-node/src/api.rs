@@ -373,6 +373,10 @@ pub enum Event {
     /// M5a §3.2, §3.3: an own device was revoked. A device whose vault was open to someone can
     /// still sign a newer manifest (`root_exposed_if_unlocked`, always true): the UI says so.
     DeviceRevoked { device: DeviceId, root_exposed_if_unlocked: bool },
+    /// M5a §3.6: this account has another list of devices somewhere, and own-device sync brought
+    /// nothing of it: it was changed on a device the user may not know. `added` can be revoked with
+    /// `RevokeDevice`; `removed` can hold this device. Once per version of the list.
+    AccountChangedElsewhere { added: Vec<DeviceId>, removed: Vec<DeviceId> },
     /// M4 §6.6: a restored account found a backup that names blocked accounts; `blocked` of them
     /// are in it (a version 1 copy) or blocked here now (a version 2 blob, after
     /// `RestoreApplied`).

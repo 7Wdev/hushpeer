@@ -3269,14 +3269,19 @@ pub fn revoke_device(store: &mut Store, account: &Account, keys: &AccountKeys, d
 /// The first part of a revocation (M5a §3.2), before its signature: the current own manifest
 /// that the revoking one is made from, and the hash of its stored bytes, which
 /// [`commit_revocation`] checks again. Refuses this device itself (the "leave" path of §3.4) and a
-/// device that is not in the manifest.
+/// device that is neither in the manifest nor in one the user was told of (§3.6, `beacon_store::alert`).
 pub fn revocation_base(store: &Store, account: &Account, device_id: &[u8; DEVICE_ID_LEN]) -> Result<(Manifest, [u8; 32])> {
     if device_id == &account.device.device_id {
         return Err(IdentityError::InvalidInput("revoking this device is the leave path"));
     }
-    let (cur, bytes) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
+    let (mut cur, bytes) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
     if !cur.devices.iter().any(|d| &d.device_id == device_id) {
-        return Err(IdentityError::InvalidInput("not a device of this account"));
+        // §3.6: a device that only the account's beacon showed. This device's own list stays; the
+        // new manifest has to rank above the one that has the other
+        match crate::beacon_store::alert(store)? {
+            Some(m) if m.devices.iter().any(|d| &d.device_id == device_id) => cur.version = cur.version.max(m.version),
+            _ => return Err(IdentityError::InvalidInput("not a device of this account")),
+        }
     }
     Ok((cur, hash(&bytes)))
 }

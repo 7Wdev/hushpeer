@@ -40,6 +40,7 @@ use crate::power::{contribution, router_level, Clock, PowerState};
 use crate::view::{self, Effect};
 use blocked::{Blocked, Repos, Step, Unopened};
 
+mod beacon;
 mod blocked;
 
 #[cfg(test)]
@@ -585,6 +586,8 @@ struct Live {
     /// M5a §6.3 step 1: a restored account looks for its backups. As long as the store's
     /// `restore_state` row stands.
     search: Option<Box<restoring::Searching>>,
+    /// M5a §6.3, §3.6: the account beacon, the own one and the contacts'.
+    beacon: beacon::State,
     /// M5a §6.3 step 1, as a mailbox: the backup pieces held here, as the internet node knows them.
     pieces: serving::Pieces,
     /// Conversations whose graph gained messages since the last commit (graph positions are
@@ -1420,6 +1423,7 @@ impl Engine {
             backable: -1,
             search: None,
             pieces: serving::Pieces::default(),
+            beacon: beacon::State::default(),
             reorder: BTreeMap::new(),
             last_order: HashMap::new(),
             link_bind: HashMap::new(),
@@ -1973,6 +1977,7 @@ impl Engine {
                 self.net = Some(h);
                 if let Some(live) = self.live.as_mut() {
                     live.pieces.new_node();
+                    live.beacon.new_node();
                 }
                 self.net_sync();
                 self.net_poll();
@@ -1999,6 +2004,18 @@ impl Engine {
             EngineInput::Net(hp_net::node::NetEvent::PieceAsked { link, tag }) => {
                 if let (Some(live), Some(n)) = (self.live.as_mut(), &self.net) {
                     n.send(live.piece_for(link, tag, now));
+                }
+            }
+            // M5a §6.3: the account beacon's reads and objects. Kept in memory only, and not traced
+            EngineInput::Net(
+                e @ (hp_net::node::NetEvent::BeaconItem { .. }
+                | hp_net::node::NetEvent::BeaconEnd { .. }
+                | hp_net::node::NetEvent::BeaconPut { .. }
+                | hp_net::node::NetEvent::ObjectPiece { .. }
+                | hp_net::node::NetEvent::Anchors(_)),
+            ) => {
+                if let Some(live) = self.live.as_mut() {
+                    live.beacon.heard(&e, now);
                 }
             }
             EngineInput::Net(e) => {
@@ -2208,6 +2225,7 @@ impl Engine {
                 live.backups.link_down(id);
                 live.keeper.link_down(id);
                 live.recovery_link_down(id);
+                live.beacon.link_down(id);
                 live.drop_posts(id);
                 let lost = live.bound.remove(&id);
                 if lost.is_some() {
@@ -2305,6 +2323,8 @@ impl Engine {
         self.policy(false);
         // M5a §6.3 step 1: what a restored account's search found, and its end
         self.search_step(now);
+        // M5a §6.3, §3.6: the account beacon
+        self.beacon_step(now);
         // M4 §6.4: a batched rotation that became due; a new tag epoch for the previous sets' tags
         let (mut rotated, mut new_epoch, mut flood_changed, mut contacts_dropped) = (false, false, false, false);
         if let Some(live) = self.live.as_mut() {
@@ -2953,6 +2973,9 @@ impl Engine {
                 let _ = self.ev.send(Event::Stats { outbox: outbox as u32, built: live.stats_built, flow_sent: live.stats_flow, commits: self.crash_n[0], busy_us: self.busy_us, own_off_anchor: live.own_off_anchor, unreadable_rows: live.dev.unreadable_rows });
             }
             Command::LoadMessages { conv, limit } => {
+                if let Some(p) = live.peer_of(&conv.0) {
+                    live.beacon.opened(&p);
+                }
                 let items = live.messages(&conv.0, limit);
                 let _ = self.ev.send(Event::Messages { conv, items });
             }
@@ -5154,6 +5177,10 @@ impl Live {
         };
         self.waits.extend(crate::forward::waiting(&evs, &self.account.account_id, peer));
         self.id_missed.extend(crate::forward::identity_missed(&evs, ct, peer));
+        // M5a §6.3 (a), (b): does it still go to the right devices?
+        if evs.iter().any(|e| matches!(e, SEv::Msg { .. })) {
+            self.beacon.wrote(peer, now);
+        }
         self.emit_rows(peer, evs)
     }
 

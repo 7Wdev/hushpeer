@@ -10,6 +10,7 @@ mod backup_keep;
 mod backup_post;
 mod backup_restore;
 mod backup_send;
+mod beacon;
 mod endpoints;
 mod cover;
 mod duty;
