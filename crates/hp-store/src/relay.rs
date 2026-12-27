@@ -415,6 +415,21 @@ impl RelayStore {
             .optional()?)
     }
 
+    /// The tags of every backup piece held and not expired at `now_ms`, whoever the owner, and
+    /// whether it is the first of its set (M5a §6.3: a restorer finds the holder by that one). What
+    /// [`Self::piece_by_tag`] answers with a piece.
+    pub fn recovery_tags(&self, now_ms: u64) -> Result<Vec<([u8; 8], bool)>> {
+        let mut st = self.conn.prepare_cached("SELECT i.tag, i.item_id FROM item i CROSS JOIN bucket b ON b.bucket_id = i.bucket_id WHERE b.kind = ?1 AND i.tag IS NOT NULL AND i.expires_ms > ?2 ORDER BY i.tag")?;
+        let it = st.query_map(params![BucketKind::Recovery as i64, now_ms as i64], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut v = Vec::new();
+        for row in it {
+            let (tag, id) = row?;
+            let (Ok(tag), Some(index)) = (<[u8; 8]>::try_from(tag.as_slice()), id.get(4)) else { return Err(StoreError::Corrupt("recovery bucket")) };
+            v.push((tag, *index == 0));
+        }
+        Ok(v)
+    }
+
     /// Every item of the buckets of `kind`, oldest first (restore).
     pub fn items(&self, kind: BucketKind) -> Result<Vec<RelayItem>> {
         let mut st = self.conn.prepare(
@@ -660,6 +675,11 @@ mod set_tests {
         assert!(put(&mut r, B, (W, NOW - 5, D2), 1, 9));
         assert_eq!(found(&r, A, W, 4), vec![Some(7), Some(7), Some(7), None]);
         assert_eq!(found(&r, B, W, 1), vec![Some(9)]);
+        // what the internet node serves and announces
+        let mut want: Vec<([u8; 8], bool)> = tags(A, W, 3).iter().chain(&tags(B, W, 1)).map(|t| (*t, *t == tag(A, W, 0) || *t == tag(B, W, 0))).collect();
+        want.sort_unstable();
+        assert_eq!(r.recovery_tags(NOW).unwrap(), want);
+        assert_eq!(r.recovery_tags(NOW + HOLD).unwrap(), vec![]);
         // expired: neither served nor held, and any set takes its place
         let end = NOW + HOLD;
         assert_eq!((r.piece_by_tag(&tag(A, W, 0), end).unwrap(), r.held_set(A, end).unwrap()), (None, None));
@@ -671,7 +691,26 @@ mod set_tests {
         r.put(m, &[1; 16], 0, NOW, NOW + HOLD, &[5; 50], PutPolicy::Reject).unwrap();
         r.conn.execute("UPDATE item SET tag = ?1 WHERE bucket_id = ?2", params![&tag(A, W, 9)[..], m]).unwrap();
         assert_eq!(r.piece_by_tag(&tag(A, W, 9), NOW).unwrap(), None);
+        assert!(!r.recovery_tags(NOW).unwrap().iter().any(|(t, _)| *t == tag(A, W, 9)));
         r.check_invariant().unwrap();
+    }
+
+    /// A stranger's question and the list of tags are answered from the index: neither reads the
+    /// pieces that lie before a row's tag.
+    #[test]
+    fn pieces_are_found_through_the_index() {
+        let mut r = store(Q * 4);
+        for o in 0..40u8 {
+            put(&mut r, &[o; 32], (W, NOW, D1), 8, o);
+        }
+        let plan = |sql: &str| -> String {
+            let mut st = r.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            st.query_map(params![5i64, &[0u8; 8][..], 0i64], |x| x.get::<_, String>(3)).unwrap().map(|x| x.unwrap()).collect::<Vec<_>>().join("; ")
+        };
+        let one = plan("SELECT i.bytes FROM bucket b JOIN item i ON i.bucket_id = b.bucket_id WHERE b.kind = ?1 AND i.tag = ?2 AND i.expires_ms > ?3 ORDER BY i.arrival_ms LIMIT 1");
+        let all = plan("SELECT i.tag, i.item_id FROM item i CROSS JOIN bucket b ON b.bucket_id = i.bucket_id WHERE b.kind = ?1 AND i.tag IS NOT NULL AND ?2 IS NOT NULL AND i.expires_ms > ?3 ORDER BY i.tag");
+        assert!(one.contains("INDEX item_tag (tag=?"), "{one}");
+        assert!(all.contains("COVERING INDEX item_tag"), "{all}");
     }
 
     /// The order is the week, then the time, then the device; an equal or lower one changes

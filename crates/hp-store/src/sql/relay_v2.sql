@@ -19,3 +19,6 @@ CREATE TABLE own (
 -- Its week is its items' rank. NULL in every other bucket.
 ALTER TABLE bucket ADD COLUMN post_ms INTEGER CHECK (post_ms IS NULL OR post_ms >= 0);
 ALTER TABLE bucket ADD COLUMN post_device BLOB CHECK (post_device IS NULL OR length(post_device) = 16);
+-- A restorer asks for pieces by their tags, and the internet node learns all of them (step 6e, in
+-- place): both answered from the index alone, since `tag` lies behind the piece in the row.
+CREATE INDEX item_tag ON item (tag, bucket_id, item_id, expires_ms) WHERE tag IS NOT NULL;
