@@ -606,6 +606,7 @@ fn s1_a_sent_message_its_state_and_read_reach_both_own_devices() {
 /// contact stopped. `at_e[i]` is contact `i`'s conversation on E (and on N), `at_c[i]` E's on it.
 struct Family {
     world: World,
+    dht: SimDhtStore,
     r: App,
     e: App,
     n: App,
@@ -651,7 +652,7 @@ fn family(tag: &str, seed: u64, names: &[&str]) -> Family {
     let cs = stopped.into_iter().map(App::reopen).collect();
     let mut n = App::open(&format!("{tag}-n"), &world, &store, hn, false, n_seed, n_dir, None);
     n.wait(30, "N started", |e| matches!(e, Event::Started { has_account: true, .. }).then_some(()));
-    Family { world, r, e, n, cs, at_e, at_c, hosts }
+    Family { world, dht: store, r, e, n, cs, at_e, at_c, hosts }
 }
 
 /// The text `text` received at `a` within `secs`.
@@ -687,9 +688,13 @@ fn invite_state(s: &Store, tag: &[u8]) -> Option<i64> {
 }
 
 fn invite(a: &mut App, reusable: bool) -> i64 {
+    invite_link(a, reusable).0
+}
+
+fn invite_link(a: &mut App, reusable: bool) -> (i64, String) {
     a.forget(|e| matches!(e, Event::InviteCreated { .. }));
     a.tx.send(Command::CreateInvite { reusable });
-    a.wait(30, "invite", |e| if let Event::InviteCreated { id, .. } = e { Some(*id) } else { None })
+    a.wait(30, "invite", |e| if let Event::InviteCreated { id, link, .. } = e { Some((*id, link.clone())) } else { None })
 }
 
 /// `RevokeDevice` of `dev` at `a`: `Ok` on `DeviceRevoked`, the error's text otherwise.
@@ -714,7 +719,8 @@ fn revoke(a: &mut App, dev: [u8; 16]) -> Result<(), String> {
 /// and its store has no key to open any more. If E's leave fails, the move is finished from N
 /// (`RevokeDevice { E }`, §3.4's other way) to check the rest. B hears of it from N, which takes the
 /// manifest first; E's end comes with N's receipt, a bundle that is stamped like any other, so the
-/// test waits for it.
+/// test waits for it. E's reusable link outlives E (the owner, issue #1, 8116808955): a new person
+/// who opens it then reaches N, and N alone. Its single-use link does not.
 #[test]
 fn r3_move_to_a_new_phone_e_leaves_and_contacts_reach_n_only() {
     const TARGET: f64 = 60.0;
@@ -729,6 +735,8 @@ fn r3_move_to_a_new_phone_e_leaves_and_contacts_reach_n_only() {
     let (at_e, at_n) = contacts_write(&mut f, "before", 120);
     assert!(at_e, "R3 setup: B reaches E");
     m.check(at_n, "R3 baseline: N reads B's messages");
+    let links = [true, false].map(|reusable| invite_link(&mut f.e, reusable));
+    let tags = links.each_ref().map(|(id, _)| f.e.peek(|s| s.conn().query_row("SELECT invite_tag FROM invite WHERE invite_id = ?1", [id], |r| r.get::<_, Vec<u8>>(0)).unwrap()));
     let left = revoke(&mut f.e, e_dev);
     eprintln!("[r3] E leaves: {left:?}");
     m.check(left.is_ok(), format!("R3: E leaves (RevokeDevice of itself): {left:?}"));
@@ -757,6 +765,29 @@ fn r3_move_to_a_new_phone_e_leaves_and_contacts_reach_n_only() {
     }
     eprintln!("[r3] E's vault holds no key: {left_now}, seen {:.1} s after the command's answer", secs(t0.elapsed()));
     m.check(left.is_ok() && left_now, "R3: E's keys and sealed columns are gone after it left");
+    if left_now {
+        let at_n = |f: &Family| tags.each_ref().map(|t| f.n.peek(|s| invite_state(s, t)));
+        m.check(at_n(&f) == [Some(1), Some(4)], format!("R3: N keeps E's reusable link and closes the single-use one: {:?}", at_n(&f)));
+        let h = behind(&f.world, Ipv4Addr::new(192, 0, 2, 75));
+        let mut x = App::start("r3-x", &f.world, &f.dht, h, false, 97, None);
+        x.account("X");
+        x.tx.send(Command::OpenInvite { link: links[1].1.clone() });
+        f.n.forget(|_| true);
+        f.e.forget(|_| true);
+        let t = Instant::now();
+        x.tx.send(Command::OpenInvite { link: links[0].1.clone() });
+        let req = f.n.try_wait(180, &mut |e: &Event| if let Event::ContactRequest { id, .. } = e { Some(*id) } else { None });
+        eprintln!("[r3] a new person's request by E's old link at N after {:.1} s: {}", secs(t.elapsed()), req.is_some());
+        m.check(req.is_some(), "R3: a new person reaches N by E's reusable link after the move");
+        if let Some(id) = req {
+            f.n.tx.send(Command::AnswerRequest { id, accept: true });
+            let met = x.until_store(120, |s| (live_sessions(s, &own, &f.n.device_id()) > 0).then_some(())).is_some();
+            m.check(met, "R3: and has a session with N");
+        }
+        m.check(x.peek(|s| live_sessions(s, &own, &e_dev)) == 0, "R3: and none with E");
+        let contacts: i64 = f.n.peek(|s| s.conn().query_row("SELECT count(*) FROM contact", [], |r| r.get(0)).unwrap());
+        m.check(contacts <= 2 && at_n(&f)[1] == Some(4), format!("R3: nobody came by the single-use link, which stays closed: {contacts} contacts at N"));
+    }
     drop((f.r, f.cs));
     m.assert_none("R3");
 }

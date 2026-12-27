@@ -6363,7 +6363,8 @@ impl Live {
         let goes = out || (self.out.is_empty() && self.fwd_sent.is_empty() && waiting.as_ref().is_some_and(|w| w.may_go && leave::note_lacked(&mut self.store, w).is_ok()));
         let Some(l) = self.leave.as_mut() else { return (false, None) };
         let news = waiting.map(|w| (w, goes)).filter(|w| l.shown.as_ref() != Some(w));
-        if news.is_some() {
+        if let Some((w, goes)) = &news {
+            trace(format_args!("leave: {} own devices and {} messages to wait for, the manifest goes: {goes}", w.devices.len(), w.messages));
             l.shown.clone_from(&news);
         }
         if !goes {

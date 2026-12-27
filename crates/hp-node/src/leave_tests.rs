@@ -817,6 +817,31 @@ fn an_op_that_expired_before_the_leave_is_at_the_others_before_the_manifest_goes
     }
 }
 
+/// N, which was on all along, says at once which ops it holds, because E asks (it would send its
+/// digest only once a day): also in an account whose address key set never changed, so that no op
+/// of it was ever made. (R3 found this: such a leave never went out.)
+#[test]
+fn a_device_that_is_on_shows_at_once_what_it_holds() {
+    for (k, first_set) in [false, true].into_iter().enumerate() {
+        let mut w = world(&format!("lv-ask-{k}"), 180 + k as u64);
+        let (own, e_id) = (w.own, w.e_id);
+        for x in [&mut w.e, &mut w.n] {
+            assert_eq!(x.store().conn().query_row("SELECT count(*) FROM sync_lww WHERE kind = 7", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "no op of the first set");
+            if !first_set {
+                x.store().conn().execute("INSERT INTO sync_lww (kind, key, counter, device_id) VALUES (7, ?1, 1, ?2)", params![&own[..], &e_id[..]]).unwrap();
+            }
+        }
+        w.leaves();
+        let mut now = NOW;
+        while !w.out() && now < NOW + 60_000 {
+            now += 2000;
+            w.talk(now);
+        }
+        assert!(w.out(), "the manifest goes, first set: {first_set}");
+        w.end();
+    }
+}
+
 /// A stop once the manifest is out: the next start is still leaving, sends the manifest to N again
 /// at its first tick (N may have lost it) and not to B, tells the app that it waits, and takes N's
 /// receipt.

@@ -236,10 +236,14 @@ pub fn ask(store: &mut Store, account: &Account, hk: &SyncHashKey, lately: &dyn 
     if who.is_empty() {
         return Ok(who);
     }
-    // an account whose set never changed has no op of it yet
+    // an account whose set never changed has no op of it yet. This device makes it as one of the
+    // account, which it still is for the others: a revoked device's would be refused, here too
     if syncstore::rebuild(store, sync_kind::AKS_UPDATE, &own.account)?.is_none() {
         let set = syncstore::body_now(store, sync_kind::AKS_UPDATE, &own.account)?.ok_or(IdentityError::Corrupt("own address key set"))?;
-        syncstore::make_op(store, hk, &own, set, now_ms, rng)?;
+        let mut before = own.clone();
+        before.revoked.retain(|d| d != &own.device);
+        before.current.push(own.device);
+        syncstore::make_op(store, hk, &before, set, now_ms, rng)?;
     }
     txn(store, |tx, _| {
         for d in &who {
