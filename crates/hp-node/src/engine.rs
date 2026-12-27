@@ -6217,7 +6217,7 @@ impl Live {
         self.backup_dirty = true;
         // held first: the manifest's rows wait apart until a commit has written them
         self.aks_held = true;
-        // on a full disk at the first tick with space: it takes some 40 KiB for each contact
+        // on a full disk at the first tick with space: it goes to every contact
         if !self.disk_full() {
             self.publish_manifest(now, rng);
         }

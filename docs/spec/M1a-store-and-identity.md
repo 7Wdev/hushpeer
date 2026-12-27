@@ -205,7 +205,7 @@ Every pragma that returns a value is read back, and a mismatch is `StoreError::C
 
 - **Why.** A delete needs room as well: `secure_delete` writes each page that it clears into the WAL first.
 - **The reserve.** `reserve.bin` holds `STORE_RESERVE` (4 MiB) of random bytes, synced: a file system that compresses, or keeps empty blocks as holes, would give zeros no room. It is made only if the disk has room for two, so that the disk isn't full again at the next commit.
-- **Its use.** A commit or a checkpoint that finds the disk full deletes the file and is tried once more. So does opening the databases, which needs some room for the WAL's index. The node then tries every `STORE_RESERVE_EVERY` to make the file again.
+- **Its use.** A step's commit or a checkpoint that finds the disk full deletes the file and is tried once more. So does opening the databases, which needs some room for the WAL's index. The node then tries every `STORE_RESERVE_EVERY` to make the file again.
 - **What removes a lot goes in parts.** One commit takes the texts of at most `EXPIRE_PER_COMMIT` expired messages, or `EXPIRE_BYTES_PER_COMMIT` of them; the next ones follow at once. Each part is a state that is fine to stop in.
 - **Limits.** A delete frees pages inside the database file, which doesn't shrink, so the disk gets no space back from it. With the reserve used up as well, every write waits. A start on a full disk without a reserve can't open the databases.
 

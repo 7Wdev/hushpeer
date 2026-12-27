@@ -363,7 +363,7 @@ loop:
   - *A checkpoint that fails after a commit* is no failed commit (M1a §2.7).
 - **A full disk** (*built 2026-12-27*) is the normal case of a commit that fails. The store gives up its reserve (M1a §2.9), and the same step is written with that room at once, so normally nothing waits. The rules above hold all the same from then on (`StorageBlocked { on: true }`), until the reserve could be made again. A node that finds no room for it at its start begins like that.
   - *Only what removes something is carried out and written meanwhile:* `Delete`, `Block`, `RevokeDevice`, `RevokeInvite`, a declined request, messages whose time is over, checkpoints.
-  - *A block or a revocation* is stored and works here at once: its sessions are gone, and nothing of theirs is opened any more. What tells the others is queued and leaves when there is space again: for each contact it takes more than a small room holds. A revocation's manifest goes first, then its new address key set. Its command is told that the manifest waits, and `DeviceRevoked` comes with that commit (M5a §3.2).
+  - *A block or a revocation* is stored and works here at once: its sessions are gone, and nothing of theirs is opened any more. What tells the others is queued and leaves when there is space again: it goes to every contact, and the reserve may not hold so much. A revocation's manifest goes first, then its new address key set. Its command is told that the manifest waits, and `DeviceRevoked` comes with that commit (M5a §3.2).
   - *`relay.db` isn't written:* the room isn't for what neighbours bring. So no frame leaves either.
   - *With the reserve used up too,* the step waits as above, and a delete is refused with its id.
 - **Crash recovery.**
