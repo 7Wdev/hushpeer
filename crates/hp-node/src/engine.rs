@@ -149,6 +149,9 @@ pub enum CrashAt {
     /// Right after the n-th mailbox object is applied: what it makes this account send is not yet
     /// in the outbox.
     AfterMailboxOp(u32),
+    /// In the n-th identity op that this start runs because a stop left it (M5a §7.7; the stand-in,
+    /// 8116426101): its try is counted.
+    OpAtStart(u32),
 }
 
 impl Config {
@@ -703,6 +706,9 @@ struct Live {
     low_frames: Vec<(u64, Vec<u8>)>,
     /// M5a §6.1 (6e B), as a mailbox: the owners' posts being put together.
     keeper: crate::backup_keep::Keeper,
+    /// What mailboxes said they hold (week, time, pieces) that the storage did not take yet: the
+    /// next [`Self::backup_step`] takes it.
+    held_later: BTreeMap<[u8; 32], (u32, u64, u8)>,
     /// Tests only: what each mailbox last said that it holds.
     #[cfg(test)]
     backup_held: BTreeMap<[u8; 32], hp_wire::sync::MailboxBackupHeld>,
@@ -1025,7 +1031,7 @@ pub(crate) struct Engine {
     foreground: bool,
     live: Option<Live>,
     /// Crash-point counters (`crash_here`'s kinds) and the stop flag.
-    crash_n: [u32; 9],
+    crash_n: [u32; 10],
     crashed: bool,
     /// Engine time spent in iterations, µs (benchmarks).
     busy_us: u64,
@@ -1139,13 +1145,13 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 9], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default() }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, crash_n: [0; 10], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default() }
     }
 
     /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt, 3 before
     /// the main commit of an own set's sends, 4 before a waiting control op, 5 after an identity op
     /// that left sends waiting, 6 before a waiting request or ack op, 7 before and 8 after a mailbox
-    /// op) and says whether the test asked to die here. Always false without `crash-points`.
+    /// op, 9 before an op that a start runs) and says whether the test asked to die here. Always false without `crash-points`.
     fn crash_here(&mut self, kind: usize) -> bool {
         self.crash_n[kind] += 1;
         #[cfg(feature = "crash-points")]
@@ -1161,6 +1167,7 @@ impl Engine {
                 Some(CrashAt::BeforeJoinOp(k)) => kind == 6 && n == k,
                 Some(CrashAt::BeforeMailboxOp(k)) => kind == 7 && n == k,
                 Some(CrashAt::AfterMailboxOp(k)) => kind == 8 && n == k,
+                Some(CrashAt::OpAtStart(k)) => kind == 9 && n == k,
                 None => false,
             };
             if hit {
@@ -1188,6 +1195,9 @@ impl Engine {
         }
         if has && let Err(e) = self.open_existing() {
             err(&self.ev, None, ErrorKind::Storage, &e);
+        }
+        if self.crashed {
+            return;
         }
         let _ = self.ev.send(Event::Started { api_version: api::API_VERSION, node_version: env!("CARGO_PKG_VERSION"), has_account: self.live.is_some() });
         if self.live.is_some() {
@@ -1503,6 +1513,7 @@ impl Engine {
             backups: Default::default(),
             low_frames: Vec::new(),
             keeper: Default::default(),
+            held_later: BTreeMap::new(),
             #[cfg(test)]
             backup_held: BTreeMap::new(),
             flow_link: None,
@@ -1549,11 +1560,31 @@ impl Engine {
         trace(format_args!("{} identity ops left from before {}", rows.len(), if only.is_some() { "a refusal of the storage" } else { "a stop" }));
         let mut refresh = false;
         for w in rows {
+            let Some(live) = self.live.as_mut() else { return refresh };
             if w.sends != 0 {
                 // applied, its sends lost with the stop: made again, for the next main commit
                 refresh |= live.redo_sends(&w, now, &mut *self.plat.rng);
                 continue;
             }
+            // an op that stops the process must not do so at every start
+            if only.is_none() {
+                if w.tries >= hp_wire::consts::IDENTITY_OP_STARTS {
+                    trace(format_args!("an identity op is given up: a stop came at each of its tries"));
+                    let _ = live.store.transaction(|tx, _| Ok(crate::idpending::delete(tx, w.id)?));
+                    live.store.note_key_deletion();
+                    continue;
+                }
+                if crate::idpending::count_try(&mut live.store, w.id).is_err() {
+                    // nor would the storage take the op
+                    live.ops_refused.push(w.id);
+                    continue;
+                }
+                // tests only: the op stops the process
+                if self.crash_here(9) {
+                    return refresh;
+                }
+            }
+            let Some(live) = self.live.as_mut() else { return refresh };
             let op = match w.op {
                 crate::idpending::OP_REQUEST => IdOp::Request(w.payload.to_vec(), None),
                 crate::idpending::OP_PEER_ACK => IdOp::PeerAck(w.peer),
@@ -1565,8 +1596,23 @@ impl Engine {
                 _ => IdOp::Control(w.peer, w.ct, w.payload, w.from),
             };
             refresh |= live.identity_op(op, Some(w.id), now, &mut *self.plat.rng, &self.ev);
+            if only.is_none() && live.ops_refused.contains(&w.id) {
+                self.no_try(w.id);
+            }
         }
         refresh
+    }
+
+    /// The storage refused the op of row `id`, whose try was counted: it does not count (M5a §7.7).
+    /// A full disk gives up the reserve for that, as for a commit.
+    fn no_try(&mut self, id: i64) {
+        let Some(live) = self.live.as_mut() else { return };
+        if let Err(e) = crate::idpending::uncount_try(&mut live.store, id)
+            && self.use_reserve(&e)
+            && let Some(live) = self.live.as_mut()
+        {
+            let _ = crate::idpending::uncount_try(&mut live.store, id);
+        }
     }
 
     /// Starts the internet node on link manager `links` (M4). `hosts`: bootstrap from the public
@@ -3501,10 +3547,11 @@ impl Engine {
                 return None;
             }
             let live = self.live.as_mut()?;
-            let due = live.sends_due.len();
+            let due = live.sends_due.len() + live.id_sent.len();
             refresh |= live.identity_op(op, row, now, &mut *self.plat.rng, &self.ev);
-            // tests only: a stop after the op, before the commit that carries its sends
-            if (mailbox || live.sends_due.len() > due) && self.crash_here(if mailbox { 8 } else { 5 }) {
+            // tests only: a stop after the op, before the commit that carries its sends (what a
+            // proven claim sends has marks of its own, `identity_due`)
+            if (mailbox || live.sends_due.len() + live.id_sent.len() > due) && self.crash_here(if mailbox { 8 } else { 5 }) {
                 return None;
             }
         }
@@ -6665,6 +6712,9 @@ impl Live {
     /// M5a §6.1, once a second: the backup's posting. What it hands over goes on the mailboxes'
     /// live bound links ([`Self::send_to_mailbox`]).
     fn backup_step(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        for (from, (week, post_ms, count)) in std::mem::take(&mut self.held_later) {
+            self.on_backup_confirmed(&from, week, post_ms, count, now);
+        }
         let mut way = MailboxWay { bound: &self.bound, out: Vec::new() };
         if let Err(e) = self.poster.step(&mut self.store, &self.account, self.recovery.as_ref(), now, rng, &mut way) {
             trace(format_args!("backup post: {e:?}"));
@@ -6750,6 +6800,11 @@ impl Live {
     /// the answer once a post is whole. As an owner: a mailbox's answer.
     fn backup_in(&mut self, b: BackupIn, now: u64, rng: &mut dyn CryptoRng) {
         use hp_wire::sync::{MailboxBackup, MailboxBackupHeld, MailboxBackupRetag};
+        // the room left on a full disk isn't for what others keep here (M3 §5.2): nothing is stored
+        // or answered, and the post comes again on the next link
+        if b.ctype != ctype::MAILBOX_BACKUP_HELD && self.disk_full() {
+            return self.keeper.link_down(b.link);
+        }
         let owner = b.from.0;
         let quota = hp_identity::mailbox_store::serving_quota(self.store.conn(), &owner).unwrap_or(None);
         let answer = match b.ctype {
@@ -6796,7 +6851,17 @@ impl Live {
     fn on_backup_confirmed(&mut self, from: &[u8; 32], week: u32, post_ms: u64, count: u8, now: u64) {
         #[cfg(test)]
         self.backup_held.insert(*from, hp_wire::sync::MailboxBackupHeld { week, post_ms, count });
-        match self.poster.answered(&mut self.store, &self.account, from, (week, post_ms, count), now) {
+        // its last word counts
+        self.held_later.remove(from);
+        if self.disk_full() {
+            self.held_later.insert(*from, (week, post_ms, count));
+            return;
+        }
+        let r = self.poster.answered(&mut self.store, &self.account, from, (week, post_ms, count), now);
+        if crate::duty::refused(&r) {
+            self.held_later.insert(*from, (week, post_ms, count));
+        }
+        match r {
             Ok(holds) => trace(format_args!("backup post: a mailbox holds it: {holds}")),
             Err(e) => trace(format_args!("backup post, an answer: {e:?}")),
         }

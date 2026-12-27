@@ -773,3 +773,43 @@ fn what_removes_something_fits_into_the_reserve() {
     let session: i64 = p.e.live().store.conn().query_row("SELECT max(length(state_sealed)) FROM session", [], |r| r.get(0)).unwrap();
     println!("500 rows to one device: {} KiB; a session's state: {session} B", rows / 1024);
 }
+
+/// The stand-in, 8116574800: while the storage is blocked, others send more than `BLOCKED_INPUTS_MAX`
+/// of what this device could keep for later. A stranger's frames of the device-link channel aren't
+/// kept at all, since no device is being linked. Invites an anchor made up are, but where a contact's
+/// device is now takes no room of theirs, and only its newest word is kept.
+#[test]
+fn what_others_send_does_not_take_the_room_of_what_waits() {
+    use hp_net::node::NetEvent;
+    const JUNK: usize = 300;
+    for from in ["nobody", "stranger", "anchor", "contact"] {
+        let mut p = linked_pair(&format!("b-room-{from}"), 560);
+        let (_, m) = p.ids();
+        let dev = p.m.key().1;
+        let (node, now) = ([0x77; 32], p.clock.now_ms());
+        let at = |node_key| EngineInput::Net(NetEvent::ContactEndpoint(hp_net::node::ContactEndpoint { account: m, device_id: dev, node_key, addr: "192.0.2.9:4000".parse().unwrap() }));
+        p.e.e.link(LinkEvent::Up { id: 9, peer: [0x99; 32], link_secret: [9; 32], rtt_ms: 1, metered: false, kind: hp_link::LinkKind::Lan, dialed: false }, now);
+        p.e.e.commit_and_release();
+        p.e.block();
+        for i in 0..JUNK {
+            match from {
+                "stranger" => {
+                    let pt = Frame::Control(vec![hp_wire::devlink::CHANNEL_DEVLINK, 1, 2, 3]).encode(FrameSize::M).unwrap();
+                    p.e.e.input(EngineInput::Link(LinkEvent::Frame { id: 9, plain: Box::new(pt.try_into().unwrap()) }));
+                }
+                "anchor" => p.e.e.input(EngineInput::Net(NetEvent::InviteBundle(hp_net::tagdir::Sealed(vec![i as u8; 40])))),
+                "contact" => {
+                    p.e.e.input(at([i as u8; 32]));
+                    p.e.e.input(EngineInput::Net(NetEvent::ContactPath { account: m, device_id: dev, relayed: i % 2 == 0 }));
+                }
+                _ => {}
+            }
+        }
+        p.e.e.input(at(node));
+        let kept = p.e.live().kept_inputs();
+        assert_eq!(kept, 1 + match from { "anchor" => hp_wire::consts::BLOCKED_INPUTS_MAX, "contact" => 1, _ => 0 }, "{from}");
+        p.e.fails(false);
+        p.turns(20);
+        assert_eq!(p.e.live().contact_node.get(&(m, dev)), Some(&node), "{from}: where the contact's device is");
+    }
+}

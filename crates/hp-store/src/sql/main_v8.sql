@@ -510,4 +510,13 @@ CREATE TABLE identity_pending (
   from_device BLOB CHECK (from_device IS NULL OR (op = 0 AND length(from_device) = 16)),
   payload_sealed BLOB NOT NULL,
   sends INTEGER NOT NULL DEFAULT 0 CHECK (sends BETWEEN 0 AND 7 OR (sends = 8 AND op = 5)),   -- applied; waiting for the main commit: 1 the own identity to peer, 2 peer's join queue, 4 the request's acknowledgement, 8 the object itself (op 5)
+  tries INTEGER NOT NULL DEFAULT 0 CHECK (tries >= 0),     -- the starts at which the op was begun and not ended (the stand-in, 8116426101)
+  ver INTEGER NOT NULL DEFAULT 1);
+-- M5a §6.1 (the stand-in, 8116426101): the last full post made because this mailbox said that it holds
+-- nothing of another own device's post: at most one a week. In no backup or device link's transfer.
+CREATE TABLE backup_none (
+  account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
+  week INTEGER NOT NULL,                                   -- this device's week then, or when the mailbox last refused one
+  post_ms INTEGER NOT NULL,                                -- that post, or the one last refused
+  refused INTEGER NOT NULL DEFAULT 0 CHECK (refused IN (0, 1)),   -- 1: it said "none" to that post too
   ver INTEGER NOT NULL DEFAULT 1);

@@ -337,6 +337,17 @@ mod tests {
         ] {
             assert!(ok(bad).is_err(), "{bad}");
         }
+        // the starts that ran an op and did not end it
+        let tries: i64 = c.query_row("SELECT sum(tries) FROM identity_pending", [], |r| r.get(0)).unwrap();
+        assert_eq!(tries, 0);
+        ok("UPDATE identity_pending SET tries = 2 WHERE id = 1").unwrap();
+        assert!(ok("UPDATE identity_pending SET tries = -1 WHERE id = 1").is_err());
+        // §6.1: a mailbox that said "none", once
+        let none = |a: &str, refused: u8| ok(&format!("INSERT INTO backup_none (account_id, week, post_ms, refused) VALUES (zeroblob({a}), 2900, 5, {refused})"));
+        none("32", 1).unwrap();
+        for (a, refused) in [("32", 0), ("31", 0), ("33", 0), ("30 + 2", 2)] {
+            assert!(none(a, refused).is_err(), "{a} {refused}");
+        }
         // §6.3: one restore under way; its blob's order, week and bytes come together
         ok("INSERT INTO restore_state (id, deadline_ms) VALUES (1, 5)").unwrap();
         assert!(ok("INSERT INTO restore_state (id, deadline_ms) VALUES (2, 5)").is_err());
@@ -359,7 +370,7 @@ mod tests {
         assert!(ok("INSERT INTO prekey_waiting (account_id, device_id, created_s, record_sealed, received_ms) VALUES (zeroblob(32), zeroblob(16), 2, x'02', 6)").is_err());
         assert!(ok("INSERT INTO prekey_waiting (account_id, device_id, created_s, record_sealed, received_ms) VALUES (zeroblob(32), zeroblob(15), 1, x'01', 5)").is_err());
         assert!(ok("INSERT INTO prekey_waiting (account_id, device_id, created_s, received_ms) VALUES (zeroblob(32), x'01010101010101010101010101010101', 1, 5)").is_err());
-        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "link_setup_pending", "backup_state", "backup_heard", "backup_post", "backup_out", "backup_retag", "backup_mailbox", "restore_state", "restored_device", "rotation_unsent", "held_setup", "prekey_waiting", "identity_pending"] {
+        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "link_setup_pending", "backup_state", "backup_heard", "backup_post", "backup_out", "backup_retag", "backup_mailbox", "restore_state", "restored_device", "rotation_unsent", "held_setup", "prekey_waiting", "identity_pending", "backup_none"] {
             let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
@@ -453,7 +464,7 @@ mod tests {
         ok("INSERT INTO session_day (id, last_ms) VALUES (1, 1)").unwrap();
         assert!(ok("INSERT INTO session_day (id, last_ms) VALUES (2, 1)").is_err());
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "own_aks_lag", "own_rebuild", "own_again", "own_pair_key", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "backup_heard", "backup_post", "backup_out", "backup_retag", "backup_mailbox", "restore_state", "restored_device", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "identity_due", "pending_receipt", "link_contact_device", "held_setup", "prekey_waiting", "session_day", "session_number", "identity_sent", "history_out", "history_out_conv", "history_in", "identity_pending"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "own_aks_lag", "own_rebuild", "own_again", "own_pair_key", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "backup_heard", "backup_post", "backup_out", "backup_retag", "backup_mailbox", "restore_state", "restored_device", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "identity_due", "pending_receipt", "link_contact_device", "held_setup", "prekey_waiting", "session_day", "session_number", "identity_sent", "history_out", "history_out_conv", "history_in", "identity_pending", "backup_none"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }

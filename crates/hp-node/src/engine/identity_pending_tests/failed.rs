@@ -197,7 +197,7 @@ fn what_the_storage_refuses_to_an_op_is_applied_later() {
             5 => CrashAt::BeforeJoinOp(1),
             _ => CrashAt::BeforeMailboxOp(1),
         });
-        eng.crash_n = [0; 9];
+        eng.crash_n = [0; 10];
         match kind {
             0 => to_e(&mut eng, &w.evs, NOW),
             1 => comes(&mut eng, &w, ctype::MAILBOX_ASK, NOW, &ask(5)),
@@ -263,7 +263,7 @@ fn an_accept_that_waited_over_a_long_stop_asks_again() {
         let key = |eng: &Engine| account::mailbox_asks_now(store(eng)).unwrap().iter().map(|(_, a)| *a.key.expose_secret()).collect::<Vec<_>>();
         let first = key(&eng);
         eng.cfg.crash = Some(CrashAt::BeforeMailboxOp(1));
-        eng.crash_n = [0; 9];
+        eng.crash_n = [0; 10];
         comes(&mut eng, &w, ctype::MAILBOX_ANSWER, NOW + 1, &answer(true).unwrap());
         assert_eq!((eng.crashed, waiting(store(&eng))), (true, 1), "{what}: control");
         let vault = kill(eng, rt);
@@ -298,7 +298,7 @@ fn an_old_accept_and_the_false_after_it_wait_together() {
     another(&mut eng);
     eng.commit_and_release();
     eng.cfg.crash = Some(CrashAt::BeforeMailboxOp(1));
-    eng.crash_n = [0; 9];
+    eng.crash_n = [0; 10];
     let live = eng.live.as_mut().unwrap();
     live.identity.push(IdOp::Mailbox(w.cid, ctype::MAILBOX_ANSWER, NOW, zeroize::Zeroizing::new(answer(true).unwrap())));
     comes(&mut eng, &w, ctype::MAILBOX_ANSWER, NOW + 1, &answer(false).unwrap());
@@ -345,4 +345,77 @@ fn an_ask_in_the_step_that_fills_the_disk_is_applied() {
     assert_eq!(answers, 1);
     drop(kill(eng, rt));
     w.cleanup();
+}
+
+fn tries(s: &Store) -> Vec<i64> {
+    let mut st = s.conn().prepare("SELECT tries FROM identity_pending ORDER BY id").unwrap();
+    st.query_map([], |r| r.get(0)).unwrap().flatten().collect()
+}
+
+/// C's manifest, prekey record and address key set wait, and E stopped before the first op.
+fn three_wait(name: &str, seed: u64) -> (World, Engine, tokio::runtime::Runtime) {
+    let (w, vault) = world(name, seed);
+    let (mut eng, rt) = start(&w.dirs[0], vault, NOW, 1, Some(CrashAt::BeforeIdentityOp(1)));
+    to_e(&mut eng, &w.evs, NOW);
+    assert_eq!((eng.crashed, tries(store(&eng))), (true, vec![0, 0, 0]), "control");
+    (w, eng, rt)
+}
+
+/// The stand-in, 8116426101: an op that stops the process does so at two starts, and the third gives it up.
+/// What waits behind it is applied then, and the object can come again.
+#[test]
+fn an_op_that_stops_the_process_is_given_up_at_the_third_start() {
+    let (w, eng, rt) = three_wait("idf-tries", 490);
+    let mut vault = kill(eng, rt);
+    for k in 1..=2 {
+        let (eng, rt) = start(&w.dirs[0], vault, NOW + k, k, Some(CrashAt::OpAtStart(1)));
+        assert_eq!((eng.crashed, tries(store(&eng))), (true, vec![k as i64, 0, 0]), "start {k}: those behind it had no try");
+        vault = kill(eng, rt);
+    }
+    let (mut eng, rt) = start(&w.dirs[0], vault, NOW + 3, 3, None);
+    assert_eq!(waiting(store(&eng)), 0);
+    let spk: u32 = store(&eng).conn().query_row("SELECT spk_id FROM prekey WHERE account_id = ?1 AND device_id = ?2", params![&w.cid[..], &w.c1[..]], |r| r.get(0)).unwrap();
+    assert_eq!((spk, w.applied(store(&eng))), (2, false), "the prekey record, not the manifest");
+    // the manifest comes again: nothing of the first one is in its way
+    eng.live.as_mut().unwrap().identity.push(IdOp::Control(w.cid, ctype::MANIFEST, zeroize::Zeroizing::new(w.payloads[0].clone()), Some(w.c1)));
+    commits(&mut eng);
+    commits(&mut eng);
+    assert_eq!((w.applied(store(&eng)), waiting(store(&eng))), (true, 0));
+    drop(kill(eng, rt));
+    w.cleanup();
+}
+
+/// What the storage refuses is no try, at however many starts: neither when it refuses the count,
+/// nor when it takes that and refuses the op.
+#[test]
+fn an_op_that_the_storage_refuses_is_kept_over_many_starts() {
+    for full in [false, true] {
+        let (w, mut eng, rt) = three_wait(&format!("idf-kept{full}"), 500);
+        (eng.crashed, eng.cfg.crash) = (false, None);
+        if full {
+            let live = eng.live.as_mut().unwrap();
+            // no page of the file is free
+            live.store.conn().execute_batch("VACUUM").unwrap();
+            live.store.fill_disk_for_test(true);
+        } else {
+            fails(&eng, true);
+        }
+        for k in 0..5 {
+            // as a start does it
+            eng.live.as_mut().unwrap().ops_refused.clear();
+            eng.replay_identity(None);
+            let left = rows(store(&eng));
+            assert_eq!(left.first().map(|r| r.2), Some(i64::from(ctype::MANIFEST)), "full {full}, start {k}");
+            assert_eq!(tries(store(&eng)), vec![0; left.len()], "full {full}, start {k}");
+            assert!(!w.applied(store(&eng)));
+        }
+        eng.live.as_mut().unwrap().store.fill_disk_for_test(false);
+        fails(&eng, false);
+        // the next commit runs them, without a start
+        commits(&mut eng);
+        commits(&mut eng);
+        assert_eq!((w.applied(store(&eng)), waiting(store(&eng))), (true, 0), "full {full}");
+        drop(kill(eng, rt));
+        w.cleanup();
+    }
 }

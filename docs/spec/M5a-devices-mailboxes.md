@@ -971,7 +971,10 @@ An unchanged backup is not posted again. Each week (`week_of`, M4 §15.8), the d
 - **A post that cannot be made** (an error of the store, or contents over the size limit after every contact made room) is tried again at the next check, one `KEY_ROTATION_BATCH` later or at the next change, not at every step: each try reads all contents and takes an op id.
 - **One sealed blob per post,** kept (`backup_out`) until a newer post takes its place, also when every active mailbox holds it (orch, 7969634348): one that loses it gets it again. So a stop loses nothing, and every mailbox gets the same blob, a mailbox reached after a turn of the week under the new week's tags. What each mailbox confirmed, and under which name, is kept (`backup_mailbox`), and a retag starts from the week it confirmed.
 - **A mailbox that says it holds another set, or none,** does not hold the post, and its confirmation is forgotten.
-  - *It refused a retag:* it gets the whole post at once, if this device has the blob. If another own device made the post, this one can only offer the retag again.
+  - *It refused a retag:* it gets the whole post at once, if this device has the blob. If another own device made the post, this one has no blob: to one that holds another set it can only offer the retag again.
+  - *It says "none" to a retag, and another own device made the post* (the stand-in, 8116426101): it lost its store, and would stay without the backup until the next change, up to `BACKUP_FULL_REPOST`. So the device whose retag was refused makes a new full post, at once, by all the rules above (not while a restore searches, not when a newer post is known by then). It's a post like any other: the other mailboxes get it too.
+    - *At most one for each mailbox and week.* `backup_none` keeps the week of the last one, over a stop. A mailbox that says "none" to that post as well gets it again only once in the next week; a change of the contents goes to it as always.
+    - *Residual:* the other own devices learn of the post by `BackupPosted`, which waits for the first confirmation. If no mailbox at all keeps anything, each own device comes to its own post, so such a mailbox gets up to one a week from each of them.
   - *It refused a post:* the post goes again one `KEY_ROTATION_BATCH` later, on whatever link there is then, not with every new link: a mailbox that is full, or serves this account no more, would else be sent up to 512 KiB on every link.
   - *At most one try for each post and week follows an answer at once,* whatever the answers say, so a mailbox that lies gets the post twice an hour at most.
   - An answer about nothing it was given counts for nothing. Of a mailbox account with several devices, one that has nothing does not undo what another one confirmed for this week.
@@ -1639,6 +1642,11 @@ CREATE TABLE backup_mailbox (        -- §6.1: the post each mailbox last confir
   account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32), post_ms INTEGER NOT NULL,
   sent_ms INTEGER NOT NULL,          -- the time that names it there: post_ms, or a later one (a device whose clock is behind)
   week INTEGER NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE backup_none (           -- §6.1: the last full post made because this mailbox said "none" to a retag (the stand-in, 8116426101; in place). In no backup or device link's transfer
+  account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
+  week INTEGER NOT NULL, post_ms INTEGER NOT NULL,         -- this device's week then, or when the mailbox last refused one; that post
+  refused INTEGER NOT NULL DEFAULT 0 CHECK (refused IN (0, 1)),   -- 1: it said "none" to that post too
+  ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE restore_state (id INTEGER PRIMARY KEY CHECK (id = 1),   -- §6.3 step 1 (step 6e, in place): the search under way
   deadline_ms INTEGER NOT NULL,
   seq INTEGER, seq_device BLOB, made_week INTEGER,   -- the blob the restore stands on; all NULL: none found yet
@@ -1741,6 +1749,7 @@ CREATE TABLE identity_pending (
   from_device BLOB CHECK (from_device IS NULL OR (op = 0 AND length(from_device) = 16)),
   payload_sealed BLOB NOT NULL,
   sends INTEGER NOT NULL DEFAULT 0 CHECK (sends BETWEEN 0 AND 7 OR (sends = 8 AND op = 5)),   -- 1 own identity, 2 join queue, 4 the request's acknowledgement, 8 the object itself (op 5)
+  tries INTEGER NOT NULL DEFAULT 0 CHECK (tries >= 0),     -- the starts at which the op was begun and not ended (the stand-in, 8116426101; in place)
   ver INTEGER NOT NULL DEFAULT 1);
 ```
 
@@ -1764,6 +1773,10 @@ CREATE TABLE identity_pending (
 - The main commit writes each such object (a contact's, or an own other device's from the own conversation) to `identity_pending`, with the peer account, the type and the sending device the op is given (§4.3's rule for sets; step 6a's for own records). The object is sealed under the column key (M1a §2.3), as key rows are: a set carries keys. The row key binds the cleartext columns. Ids rise in arrival order.
 - Each op deletes its row in the transaction that applies the object: for a manifest the one that stores it, or, from an unproven contact, the one that proves its claim or deletes it (M1a §6.9, `confirm_claim_in`; the manifest itself was stored a transaction earlier, and the start settles what it proves); for a prekey record the one that stores it, or that keeps it waiting for the manifest that lists its device (`prekey_waiting`, M1a §5.4); for a set the one that ends the join (`joining` state 4), so a stop after the set is stored and before the join's end applies it again. An object that changes nothing (a duplicate, a record not newer, an own manifest from a device not in the own manifest) has its row deleted in a transaction of its own. A row that does not open is deleted.
 - At every start, before anything else (before the links, the ticks and the publish of §2.6), the rows left are applied in id order, by the same ops.
+- *An op that stops the process* (the stand-in, 8116426101): a contact picks the object, and one that made its op panic or run out of memory would stop the app at every start. So a start counts the try in the row (`tries`), in a transaction of its own, before it runs the op, and deletes a row that already had `IDENTITY_OP_STARTS` (2) of them: the op runs when its object comes, at two starts, and the third start gives it up. A stop from outside that falls into the op counts too.
+  - What the storage refuses is no try. If the count can't be written, the op isn't run at that start; if the op's own transaction is refused, the count is taken back, on a full disk with the reserve's room. In the running node nothing is counted, and no commit is added.
+  - The row is all that waits for such an op: what the op writes goes in the transaction that deletes the row. So a given-up object is as one that never came, and the next one of its kind is applied as always. Two objects store something a transaction earlier (above), and neither is left half done: what a stored manifest proves is settled at each start, and a join whose set is stored ends with the inviter's next acknowledgement or set. What waits behind it is applied at that same start, and nothing names the object or its sender in a log.
+  - A row whose op was applied (`sends` set) isn't counted: it only makes sends of what this store holds.
 - Applying an object twice changes nothing: the versions decide (a manifest not newer is a duplicate, M1a §5.3; a record not newer is not stored, §5.4; a set repeated from the same sending device is ignored, §4.3).
 - `SYNC` is not kept here: the digests repair a lost op (§4.4).
 - Contact requests and peers' acknowledgements (orch's ruling 7812318125) wait here too: `op` 1 holds a received single-use request (its `peer` is zeros, the requester being a claim inside it), `op` 2 a peer's acknowledgement of this device's request (no payload); `ctype` is 0 and `from_device` NULL for both. A request is accepted in the transaction that stores its acceptance (`process_request_in`); one seen again is answered by its stored acknowledgement, and an acknowledgement is written only while the join it answers is in state 2, since any other changes nothing.

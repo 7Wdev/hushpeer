@@ -29,6 +29,11 @@
 //! goes again one `KEY_ROTATION_BATCH` later, not with every new link. At most one try per post and
 //! week follows an answer at once, so no answer can drive a loop.
 //!
+//! **"None" to a retag of another own device's post** (the stand-in, 8116426101): its blob is not here, so
+//! this device makes a new full post, at most one for each mailbox and week (`backup_none`). A
+//! mailbox that says "none" to that one too gets no post again before the next week, unless the
+//! contents change.
+//!
 //! **Behind a set from the future** (orch, 8023138057). A mailbox takes a post up to a week ahead
 //! of its clock, and refuses all lower ones after it: the account's devices with a right clock
 //! would be shut out until then. So to a mailbox whose set is not below the post, and at most a
@@ -204,6 +209,9 @@ pub(crate) struct Poster {
     /// Something may be left to hand over.
     serving: bool,
     offers: BTreeMap<[u8; 32], Offer>,
+    /// The mailboxes that said "none" to a retag of this post, whose blob is not here: a full post
+    /// is due. A stop loses only that the retag has to be refused once more.
+    none: BTreeMap<[u8; 32], u64>,
     /// Tests only: how many checks read the contents.
     #[cfg(test)]
     pub checks: u32,
@@ -279,6 +287,38 @@ fn name_above(p: Name, held: Option<Name>, now: u64) -> Name {
     if week <= last { Name { sent_ms, week } } else { p }
 }
 
+/// `backup_none`: the last full post made because a mailbox said that it holds nothing.
+struct Remade {
+    /// This device's week when it was made, or when the mailbox last refused one.
+    week: u32,
+    /// The post the mailbox said "none" to as well.
+    refused: Option<u64>,
+}
+
+impl Remade {
+    /// Whether the mailbox's one post of this week is used up. A clock set back over the turn of a
+    /// week gives it no second one; a row from a clock that ran further ahead counts for nothing.
+    fn spent(&self, now: u64) -> bool {
+        let w = week_of(now);
+        (w..=w.saturating_add(1)).contains(&self.week)
+    }
+}
+
+fn remade_row(c: &Connection, mbox: &[u8; 32]) -> Result<Option<Remade>> {
+    let r: Option<(u32, i64, bool)> = c.query_row("SELECT week, post_ms, refused FROM backup_none WHERE account_id = ?1", [&mbox[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    Ok(r.map(|(week, post, refused)| Remade { week, refused: refused.then_some(post.max(0) as u64) }))
+}
+
+/// Whether the post made at `post_ms` was made because a mailbox said "none".
+fn remade(c: &Connection, post_ms: u64) -> Result<bool> {
+    Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM backup_none WHERE post_ms = ?1)", [post_ms as i64], |r| r.get(0))?)
+}
+
+fn set_remade(c: &Connection, mbox: &[u8; 32], now: u64, post_ms: u64, refused: bool) -> Result<()> {
+    c.execute("INSERT OR REPLACE INTO backup_none (account_id, week, post_ms, refused) VALUES (?1, ?2, ?3, ?4)", params![&mbox[..], week_of(now), post_ms as i64, refused])?;
+    Ok(())
+}
+
 fn active(store: &Store) -> Result<Vec<OwnMailbox>> {
     Ok(account::current_mailboxes(store)?.into_iter().filter(|m| m.active).collect())
 }
@@ -293,6 +333,7 @@ impl Poster {
             plan: Plan::Nothing,
             serving: true,
             offers: BTreeMap::new(),
+            none: BTreeMap::new(),
             #[cfg(test)]
             checks: 0,
         }
@@ -334,6 +375,7 @@ impl Poster {
         if checking {
             self.look = false;
             self.next_ms = now.saturating_add(ms(KEY_ROTATION_BATCH));
+            self.none.retain(|a, _| mailboxes.iter().any(|b| b.account_id == *a));
             // with no mailbox there is nothing to compare for: the first one asks for a look
             self.plan = if mailboxes.is_empty() || restore::state(store)?.is_some() { Plan::Nothing } else { self.check(store, account, now)? };
         }
@@ -398,6 +440,10 @@ impl Poster {
             // a time from a clock that ran fast counts as now
             at(h.heard_ms.min(now).saturating_add(turns * batch));
         }
+        // a mailbox holds nothing of the last post, and no other device's newer one is known
+        if last.is_some_and(|l| self.none.values().any(|t| *t == l.full_ms)) {
+            at(0);
+        }
         match &last {
             Some(l) => {
                 if let Some(since) = st.as_ref().and_then(|s| s.drift_since_ms) {
@@ -454,8 +500,12 @@ impl Poster {
                 params![id.counter as i64, &id.device_id[..], sent as i64, post.week, &d.user[..], &d.drift[..], d.pieces, sealed],
             )?;
             tx.execute("DELETE FROM backup_retag", [])?;
+            for m in self.none.keys() {
+                set_remade(tx, m, now, sent, false)?;
+            }
             Ok::<_, IdentityError>(())
         })?;
+        self.none.clear();
         self.made_ms = now;
         Ok(())
     }
@@ -482,6 +532,11 @@ impl Poster {
             };
             left = true;
             let Some(route) = m.route(b) else { continue };
+            // once in the new week, and only when its tags are the post's: until then a new post can
+            // still take its place
+            if from_week.is_none() && remade_row(store.conn(), &b.account_id)?.is_some_and(|r| r.refused == Some(p.post_ms) && (r.spent(now) || p.week < week_of(now))) {
+                continue;
+            }
             let o = self.offers.entry(b.account_id).or_default();
             if o.wait.is_some_and(|(post, until)| post == p.post_ms && now < until && !due::ahead(until, now.saturating_add(ms(KEY_ROTATION_BATCH)))) {
                 continue;
@@ -528,6 +583,7 @@ impl Poster {
                 tx.execute("DELETE FROM backup_retag", [])?;
                 // what an account that is no mailbox any more once confirmed
                 tx.execute("DELETE FROM backup_mailbox WHERE account_id NOT IN (SELECT account_id FROM mailbox_own WHERE state = 2)", [])?;
+                tx.execute("DELETE FROM backup_none WHERE account_id NOT IN (SELECT account_id FROM mailbox_own WHERE state = 2)", [])?;
                 Ok::<_, IdentityError>(())
             })?;
         }
@@ -571,12 +627,14 @@ impl Poster {
                     "INSERT OR REPLACE INTO backup_mailbox (account_id, post_ms, sent_ms, week) VALUES (?1, ?2, ?3, ?4)",
                     params![&from[..], p.post_ms as i64, sent_ms as i64, week],
                 )?;
+                tx.execute("UPDATE backup_none SET refused = 0 WHERE account_id = ?1", [&from[..]])?;
                 if let Some(o) = &p.first {
                     posting::record_full(tx, &own, o.id, (o.post_ms, o.week), &o.digests, now)?;
                     tx.execute("UPDATE backup_out SET announced = 1 WHERE id = 1", [])?;
                 }
                 Ok::<_, IdentityError>(())
             })?;
+            self.none.remove(from);
             o.holds = None;
             if week < p.week {
                 // behind the others: the retag starts from the week it names
@@ -591,6 +649,20 @@ impl Poster {
             return Ok(false);
         }
         let retagged = o.handed.is_some_and(|h| h.from_week.is_some());
+        let r = remade_row(store.conn(), from)?;
+        // "none" to a post, by a mailbox that has had one for that reason: not before next week
+        let still_none = count == 0 && p.blob && !retagged && (r.as_ref().is_some_and(|r| r.refused.is_some()) || remade(store.conn(), p.post_ms)?);
+        store.transaction_with(|tx, _| {
+            tx.execute("DELETE FROM backup_mailbox WHERE account_id = ?1 AND post_ms = ?2", params![&from[..], p.post_ms as i64])?;
+            if still_none {
+                set_remade(tx, from, now, p.post_ms, true)?;
+            }
+            Ok::<_, IdentityError>(())
+        })?;
+        if count == 0 && retagged && !p.blob && !r.is_some_and(|r| r.spent(now)) {
+            self.none.insert(*from, p.post_ms);
+            self.look = true;
+        }
         o.handed = None;
         o.holds = (count > 0).then_some(said);
         // another device's post, whose op is still on its way, gets the time to be heard of: only a
@@ -600,7 +672,6 @@ impl Poster {
             name_above(own, Some(h), now) != own
         });
         try_again(o, p.blob && (retagged || later));
-        store.transaction_with(|tx, _| Ok::<_, IdentityError>(tx.execute("DELETE FROM backup_mailbox WHERE account_id = ?1 AND post_ms = ?2", params![&from[..], p.post_ms as i64])?))?;
         self.serving = true;
         Ok(false)
     }
