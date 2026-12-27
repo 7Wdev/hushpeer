@@ -6,6 +6,8 @@ use super::backup_tests::{pair, Node, Pair};
 use super::*;
 use std::sync::atomic::Ordering;
 
+mod room;
+
 const STEP: u64 = 250;
 
 impl Node {
@@ -520,6 +522,19 @@ fn a_full_disk_still_deletes_and_gets_space_again() {
     a_full_disk(&mut p, |p, on| p.e.live().store.fill_disk_for_test(on));
 }
 
+/// Fills the file system of `dir` to the last byte, or gives the room back.
+fn fill_disk(dir: &std::path::Path, on: bool) {
+    let filler = dir.join("filler");
+    let _ = std::fs::remove_file(&filler);
+    if on {
+        let mut f = std::fs::File::create(&filler).unwrap();
+        for size in [1 << 20, 4096, 1] {
+            while std::io::Write::write(&mut f, &vec![7u8; size]).is_ok_and(|n| n > 0) {}
+        }
+        let _ = f.sync_all();
+    }
+}
+
 /// The same on a disk that is really full, which `HP_SMALL_DISK` names: an empty file system of
 /// some 64 MiB that the test may fill. A start on it is tried too.
 #[test]
@@ -527,17 +542,7 @@ fn a_full_disk_still_deletes_and_gets_space_again() {
 fn a_disk_that_is_really_full() {
     let dir = std::path::PathBuf::from(std::env::var_os("HP_SMALL_DISK").expect("HP_SMALL_DISK"));
     assert!(std::env::temp_dir().starts_with(&dir), "TMPDIR must lie on it");
-    let filler = dir.join("filler");
-    let full = |on: bool| {
-        let _ = std::fs::remove_file(&filler);
-        if on {
-            let mut f = std::fs::File::create(&filler).unwrap();
-            for size in [1 << 20, 4096, 1] {
-                while std::io::Write::write(&mut f, &vec![7u8; size]).is_ok_and(|n| n > 0) {}
-            }
-            let _ = f.sync_all();
-        }
-    };
+    let full = |on: bool| fill_disk(&dir, on);
     let mut p = linked_pair("b-real", 591);
     a_full_disk(&mut p, |_, on| full(on));
     // a start on a full disk: the reserve gives it the room to open

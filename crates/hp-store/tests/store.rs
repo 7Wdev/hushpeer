@@ -402,3 +402,83 @@ fn what_strangers_left_goes_and_the_file_gets_smaller() {
     assert_eq!(s.relay().low_cap().unwrap(), None);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Every step of the emptying is a commit of its own (M1a §2.9). A stop after any of them: the store
+/// is whole, nothing went but what was to go, and the same removals again finish it.
+#[test]
+fn a_stop_between_two_parts_of_the_emptying_loses_nothing() {
+    use hp_store::RelayOp;
+    let mut rng = TestRng::seeded(44);
+    let (dir, copy) = (tmpdir("empty-stop"), tmpdir("empty-stop-copy"));
+    let mut vault = InMemoryVault::new(&mut rng);
+    let mut s = make(&dir, &mut vault, &mut rng);
+    let (b, ids) = with_strangers(&mut s, 4, 10);
+    let mailbox = s.relay().items(BucketKind::Mailbox).unwrap();
+    // the engine drops by its own order, here every second one
+    let gone: std::collections::HashSet<[u8; 16]> = ids.iter().step_by(2).copied().collect();
+    let ops: Vec<RelayOp> = gone.iter().map(|item_id| RelayOp::Remove { bucket: b, item_id }).chain([RelayOp::RemoveOwn { item_id: &[3; 16] }]).collect();
+    let rows = s.relay().rows_of(&ops).unwrap();
+    assert_eq!(rows.len(), gone.len());
+    let mut left = ids.len();
+    for part in rows.rchunks(rows.len() / 4 + 1) {
+        s.relay().empty_part(part, (4 << 20, 5)).unwrap();
+        left -= part.len();
+        let _ = fs::remove_dir_all(&copy);
+        fs::create_dir_all(&copy).unwrap();
+        for f in fs::read_dir(&dir).unwrap() {
+            let f = f.unwrap();
+            fs::copy(f.path(), copy.join(f.file_name())).unwrap();
+        }
+        let mut c = Store::open(&copy, &mut vault, &mut NoAuth).unwrap();
+        c.relay().set_cap(1 << 30).unwrap();
+        let r = c.relay();
+        r.check_invariant().unwrap();
+        assert_eq!((r.carried().unwrap().len(), r.own_rows().unwrap().len()), (left, 1));
+        assert_eq!(r.low_cap().unwrap(), Some((4 << 20, 5)), "with the first part");
+        assert!(r.empty(&ops, (4 << 20, 6)).is_ok());
+        r.check_invariant().unwrap();
+        let held = r.carried().unwrap();
+        assert!(held.len() == ids.len() - gone.len() && held.iter().all(|x| !gone.contains(&x.1)));
+        assert!(r.items(BucketKind::Mailbox).unwrap() == mailbox && r.piece_by_tag(&[4; 8], 1).unwrap().is_some());
+        assert_eq!((r.own_rows().unwrap().len(), r.strangers_part().unwrap().1), (0, 0));
+    }
+    assert_eq!(left, ids.len() - gone.len());
+    let _ = (fs::remove_dir_all(&dir), fs::remove_dir_all(&copy));
+}
+
+/// The same on a disk that is really full, which `HP_SMALL_DISK` names: an empty file system of some
+/// 80 MiB that the test may fill. The emptying itself finds no room; the reserve's is enough.
+#[test]
+#[ignore = "needs a small file system of its own (HP_SMALL_DISK)"]
+fn the_reserve_has_room_to_empty_a_large_store() {
+    use hp_store::RelayOp;
+    let disk = PathBuf::from(std::env::var_os("HP_SMALL_DISK").expect("HP_SMALL_DISK"));
+    let mib: u64 = std::env::var("HP_RELAY_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+    let mut rng = TestRng::seeded(45);
+    let dir = disk.join("room");
+    let _ = fs::remove_dir_all(&dir);
+    let mut vault = InMemoryVault::new(&mut rng);
+    let mut s = make(&dir, &mut vault, &mut rng);
+    let (b, ids) = with_strangers(&mut s, mib, 20);
+    s.make_reserve(&mut rng).unwrap();
+    let mut f = fs::File::create(disk.join("filler")).unwrap();
+    for size in [1 << 20, 4096, 1] {
+        while std::io::Write::write(&mut f, &vec![7u8; size]).is_ok_and(|n| n > 0) {}
+    }
+    let gone = ids.len() * 9 / 10;
+    let ops: Vec<RelayOp> = ids[..gone].iter().map(|item_id| RelayOp::Remove { bucket: b, item_id }).collect();
+    let (given, r) = s.empty_relay(&ops, (4 << 20, 77));
+    assert!(given == 0 && r.is_err_and(|e| e.is_full()), "nothing fits");
+    assert_eq!(s.relay().carried().unwrap().len(), ids.len(), "and nothing is lost");
+    assert!(s.free_reserve());
+    let t = std::time::Instant::now();
+    let (given, r) = s.empty_relay(&ops, (4 << 20, 77));
+    println!("{mib} MiB on a full disk: {given} back, {:?}", t.elapsed());
+    assert_eq!(r.unwrap(), 0);
+    assert!(given > gone as u64 * 487);
+    s.make_reserve(&mut rng).unwrap();
+    s.relay().check_invariant().unwrap();
+    assert_eq!(s.relay().carried().unwrap().len(), ids.len() - gone);
+    drop(f);
+    let _ = (fs::remove_dir_all(&dir), fs::remove_file(disk.join("filler")));
+}

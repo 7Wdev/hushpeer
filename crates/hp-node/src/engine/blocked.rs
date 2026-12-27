@@ -160,7 +160,7 @@ impl Engine {
     }
 
     /// The storage is blocked from now on, if it isn't yet: `what` failed with `e`.
-    fn block(&mut self, what: &str, e: &hp_store::StoreError) {
+    pub(super) fn block(&mut self, what: &str, e: &hp_store::StoreError) {
         let Some(live) = self.live.as_mut() else { return };
         if live.blocked.is_none() {
             let _ = self.ev.send(Event::StorageBlocked { on: true });
@@ -173,9 +173,16 @@ impl Engine {
         live.blocked.get_or_insert_default().full |= e.is_full();
     }
 
-    /// Whether `e` says that the disk is full and the reserve's room is free now.
+    /// Whether `e` says that the disk is full and there is room now: what strangers left here gave it
+    /// back, or, if that is too little, the reserve.
     pub(super) fn use_reserve(&mut self, e: &hp_store::StoreError) -> bool {
-        let Some(live) = self.live.as_mut().filter(|_| e.is_full()) else { return false };
+        if !e.is_full() {
+            return false;
+        }
+        if self.strangers_give(e) {
+            return true;
+        }
+        let Some(live) = self.live.as_mut() else { return false };
         let freed = live.store.free_reserve();
         if freed {
             live.reserve_ms = self.plat.clock.now_ms();
@@ -191,7 +198,16 @@ impl Engine {
             return None;
         }
         live.reserve_ms = now;
-        Some(if live.store.has_reserve() { Ok(()) } else { live.store.make_reserve(&mut *self.plat.rng) })
+        let r = if live.store.has_reserve() { Ok(()) } else { live.store.make_reserve(&mut *self.plat.rng) };
+        // it is made after what strangers left here gave room
+        if let Err(e) = &r
+            && e.is_full()
+            && self.strangers_give(e)
+            && self.live.as_ref().is_some_and(|l| l.store.has_reserve())
+        {
+            return Some(Ok(()));
+        }
+        Some(r)
     }
 
     /// Whether the disk has no room for the reserve: then this node adds nothing to it (M1a §2.9).

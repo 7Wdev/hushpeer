@@ -328,6 +328,9 @@ pub const IDENTITY_OP_STARTS: u32 = 2;
 pub const STORE_RESERVE: u64 = 4 * MIB;
 /// How often it is tried to make it, while it is missing. Implementation.
 pub const STORE_RESERVE_EVERY: Duration = Duration::from_secs(30);
+/// How often the relay store's cap may double again after a full disk has lowered it (M1a §2.9).
+/// Implementation.
+pub const RELAY_CAP_RISE_EVERY: Duration = secs(DAY);
 /// Expired messages whose texts go in one commit, and how many bytes of texts: it must fit into
 /// `STORE_RESERVE` (M1a §2.9). The rest goes with the next ones. Implementation.
 pub const EXPIRE_PER_COMMIT: usize = 64;

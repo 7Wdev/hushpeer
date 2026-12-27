@@ -367,17 +367,8 @@ impl RelayStore {
     /// still has afterwards. The rows that lie last in it go first: then few pages have to move. A
     /// part that finds no room is tried with fewer rows.
     pub fn empty(&mut self, ops: &[RelayOp<'_>], low: (u64, u64)) -> Result<u32> {
-        let (mut rows, mut rest) = (Vec::new(), Vec::new());
-        {
-            let mut find = self.conn.prepare("SELECT rowid FROM item WHERE bucket_id = ?1 AND item_id = ?2")?;
-            for op in ops {
-                match op {
-                    RelayOp::Remove { bucket, item_id } => rows.extend(find.query_row(params![bucket, &item_id[..]], |r| r.get::<_, i64>(0)).optional()?),
-                    op => rest.push(*op),
-                }
-            }
-        }
-        rows.sort_unstable();
+        let rest: Vec<RelayOp<'_>> = ops.iter().filter(|op| !matches!(op, RelayOp::Remove { .. })).copied().collect();
+        let mut rows = self.rows_of(ops)?;
         self.shrink();
         let cache: i64 = self.conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
         self.conn.execute_batch(&format!("PRAGMA cache_size = -{EMPTY_CACHE_KIB};"))?;
@@ -385,6 +376,20 @@ impl RelayStore {
         self.conn.execute_batch(&format!("PRAGMA cache_size = {cache};"))?;
         r?;
         self.apply(&rest)
+    }
+
+    /// Where the items lie that `ops` removes, in the order of the file.
+    #[doc(hidden)]
+    pub fn rows_of(&self, ops: &[RelayOp<'_>]) -> Result<Vec<i64>> {
+        let mut find = self.conn.prepare("SELECT rowid FROM item WHERE bucket_id = ?1 AND item_id = ?2")?;
+        let mut rows = Vec::new();
+        for op in ops {
+            if let RelayOp::Remove { bucket, item_id } = op {
+                rows.extend(find.query_row(params![bucket, &item_id[..]], |r| r.get::<_, i64>(0)).optional()?);
+            }
+        }
+        rows.sort_unstable();
+        Ok(rows)
     }
 
     fn empty_rows(&mut self, rows: &mut Vec<i64>, low: (u64, u64)) -> Result<()> {
@@ -456,6 +461,13 @@ impl RelayStore {
         db::checkpoint(&self.conn)?;
         let gone = before.saturating_sub(self.pragma("page_count")?);
         Ok((gone > 0).then_some(gone * PAGE))
+    }
+
+    /// Tests only: the disk is full (`on`), as far as this file sees it: it can't grow.
+    #[cfg(feature = "insecure-plain-for-tests")]
+    pub fn fill_for_test(&self, on: bool) -> Result<()> {
+        let most = if on { self.pragma("page_count")? } else { u64::from(u32::MAX / 2) };
+        Ok(self.conn.query_row(&format!("PRAGMA max_page_count = {most}"), [], |_| Ok(()))?)
     }
 
     /// Tests only: every write fails while `on`, as with a full disk.

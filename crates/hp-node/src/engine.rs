@@ -41,6 +41,7 @@ use crate::view::{self, Effect};
 use blocked::{Blocked, Repos, Step, Unopened};
 
 mod blocked;
+mod relay_room;
 
 #[cfg(test)]
 mod claims;
@@ -440,6 +441,10 @@ struct Live {
     own_after: Vec<OwnUnseen>,
     /// The last relay commit failed: the frames that go with it wait (`Engine::store_and_flush`).
     relay_behind: bool,
+    /// The cap of what is carried for strangers, lower after a full disk (M1a §2.9).
+    relay_room: relay_room::RelayRoom,
+    /// What the last emptying of `relay.db` gave back to the disk, in bytes.
+    relay_given: u64,
     /// Own bundles that have ended in the router. The row of each in `relay.db` goes once the outbox
     /// row has gone (`write_relay`).
     own_ended: BTreeSet<[u8; 16]>,
@@ -1362,6 +1367,10 @@ impl Engine {
         // and by the free disk only now: a cap that has shrunk drops nothing that was held
         let mut duty = crate::duty::Driver::new(&store, platform_cap);
         router.step(RIn::SetMailboxCap(duty.read_disk(self.plat.power.free_disk_bytes(), now)), now, &mut *self.plat.rng);
+        // the same for the lower cap that a full disk left (M1a §2.9)
+        let low = store.relay().low_cap().map_err(|e| format!("relay: {e:?}"))?;
+        let relay_room = relay_room::RelayRoom::new(router.quotas().relay, low);
+        router.set_relay_cap(relay_room.cap());
         let read_receipts = setting_bool(&store, "read_receipts", true);
         let link_previews = setting_bool(&store, "link_previews", true);
         let relay_hint = load_relay_hint(&store);
@@ -1464,6 +1473,8 @@ impl Engine {
             no_ack_after: Vec::new(),
             own_after,
             relay_behind: false,
+            relay_room,
+            relay_given: 0,
             own_ended: BTreeSet::new(),
             built_rows: Vec::new(),
             purged: Vec::new(),
@@ -2322,6 +2333,7 @@ impl Engine {
             if live.set_ops_wait {
                 live.own_set_ops(now, &mut *self.plat.rng);
             }
+            live.empty_on(now);
             // M4 §15.21: first messages still queued go as soon as they can
             live.flush_join_queues(now, &mut *self.plat.rng);
             if now >= live.rotation_checked_ms.saturating_add(ROTATION_CHECK_MS) {
@@ -2339,6 +2351,7 @@ impl Engine {
                     let power = &self.plat.power;
                     live.duty_tick(|| power.free_disk_bytes(), now, &mut *self.plat.rng);
                 }
+                live.raise_relay_cap(|| self.plat.power.free_disk_bytes(), now);
                 rotated |= live.rotate_keys(now, &mut *self.plat.rng);
                 // M5a §4.5 rule A: the offers of ids that are due, and the windows that ended
                 live.forward_offers(now, &mut *self.plat.rng);
@@ -3007,7 +3020,19 @@ impl Engine {
             }
             if let Some(live) = self.live.as_mut() {
                 let was_behind = live.relay_behind;
-                if let Err(e) = live.persist_relay(now) {
+                let mut r = live.persist_relay(now);
+                // what strangers bring finds the disk full: what they left makes room (M1a §2.9)
+                if let Err(e) = &r
+                    && e.is_full()
+                    && self.strangers_give(e)
+                    && let Some(live) = self.live.as_mut()
+                {
+                    if live.disk_full() {
+                        return true;
+                    }
+                    r = live.persist_relay(now);
+                }
+                if let Err(e) = r {
                     // told once, not at each new try
                     if !was_behind {
                         err(&self.ev, None, ErrorKind::Storage, &format!("relay commit: {e:?}"));
@@ -4684,6 +4709,11 @@ impl Live {
     /// The router's store changes, in one relay transaction (M3 spec §5.2). If it fails they wait for
     /// the next one.
     fn persist_relay(&mut self, now: u64) -> Result<(), hp_store::StoreError> {
+        self.persist_relay_and(now, None)
+    }
+
+    /// `low`: on a full disk, with the lower cap that is stored (`Live::empty_relay`).
+    fn persist_relay_and(&mut self, now: u64, low: Option<(u64, u64)>) -> Result<(), hp_store::StoreError> {
         let changes = self.router.persist_changes();
         // Of an own bundle that has ended, the row here goes after the one in the outbox: a stop
         // between the two would bring its author back as if no stranger had had it (M5a §5.3)
@@ -4693,8 +4723,9 @@ impl Live {
             }
         }
         let gone: Vec<[u8; 16]> = self.own_ended.iter().filter(|id| !self.in_outbox(id)).copied().collect();
-        let r = self.write_relay(&changes, &gone, now);
+        let r = self.write_relay(&changes, &gone, now, low);
         if r.is_ok() {
+            self.relay_room.owed = 0;
             self.own_ended.retain(|id| !gone.contains(id));
         }
         self.relay_behind = r.is_err();
@@ -4704,10 +4735,11 @@ impl Live {
         r
     }
 
-    fn write_relay(&mut self, changes: &[PersistChange], gone: &[[u8; 16]], now: u64) -> Result<(), hp_store::StoreError> {
+    fn write_relay(&mut self, changes: &[PersistChange], gone: &[[u8; 16]], now: u64, low: Option<(u64, u64)>) -> Result<(), hp_store::StoreError> {
         let q = self.router.quotas();
         let relay = self.store.relay();
-        let carried = relay.ensure_bucket(BucketKind::Carried, b"", relay_rows(q.relay))?;
+        // the platform's cap: a lower one drops nothing that is held
+        let carried = relay.ensure_bucket(BucketKind::Carried, b"", relay_rows(self.relay_room.platform))?;
         let mut buckets: HashMap<Option<[u8; 32]>, i64> = HashMap::new();
         buckets.insert(None, carried);
         for c in changes {
@@ -4748,7 +4780,14 @@ impl Live {
             })
             .chain(gone.iter().map(|item_id| RelayOp::RemoveOwn { item_id }))
             .collect();
-        let rejected = relay.apply(&ops)?;
+        let rejected = match low {
+            None => relay.apply(&ops)?,
+            Some(low) => {
+                let (given, r) = self.store.empty_relay(&ops, low);
+                self.relay_given = given;
+                r?
+            }
+        };
         if rejected > 0 {
             trace(format_args!("relay store refused {rejected} bundles over its quota"));
         }
