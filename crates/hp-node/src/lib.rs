@@ -8,6 +8,7 @@
 pub mod api;
 mod backup_keep;
 mod backup_post;
+mod backup_restore;
 mod backup_send;
 mod endpoints;
 mod cover;
