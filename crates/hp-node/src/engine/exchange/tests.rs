@@ -1474,6 +1474,35 @@ fn a_long_message_on_a_dead_link_has_all_its_postage_soon() {
     }
 }
 
+/// The same with an identity object of many pieces that went just before: what the user wrote gets its
+/// postage first.
+#[test]
+fn on_a_dead_link_a_message_has_its_postage_before_an_identity() {
+    let (mut n, mut w) = bound_pair("ex-long-id", 1_320, LinkKind::Lan);
+    n.run(5_000);
+    n.pause(B);
+    let (b, now) = (n.key(B), n.now());
+    assert!(n.live(A).identity_to_device(&b.0, &b.1, ctype::PREKEY, vec![7; 12_000], now, &mut TestRng::seeded(5)));
+    w.done(&mut n);
+    n.says(&mut w, A, &"a long message ".repeat(300));
+    let direct = |n: &mut Net, shown: bool| {
+        let l = n.live(A);
+        let sql = "SELECT bundle_id FROM outbox o WHERE bundle_id IS NOT NULL AND ?1 = EXISTS (SELECT 1 FROM message m WHERE m.conv_id = o.conv_id AND m.message_id = o.message_id AND m.content_type < ?2)";
+        let ids: Vec<Vec<u8>> = l.store.conn().prepare(sql).unwrap().query_map(params![shown, ctype::MANIFEST], |r| r.get(0)).unwrap().flatten().collect();
+        ids.into_iter().filter(|id| l.router.is_direct(&id[..].try_into().unwrap())).count()
+    };
+    let (text, id) = (direct(&mut n, true), direct(&mut n, false));
+    assert!(text > 10 && id > 20, "control: {text} pieces of the text, {id} of the identity");
+    let from = n.now();
+    while direct(&mut n, true) > 0 && n.now() - from < 60_000 {
+        n.run(TICK);
+        w.done(&mut n);
+    }
+    let left = direct(&mut n, false);
+    eprintln!("REVIEW long: {text} pieces of the text have their postage after {} ms, {left} of {id} others have none yet", n.now() - from);
+    assert!(left > id / 2, "{left} of {id}");
+}
+
 /// Review: the same promise with postage after `LINK_QUIET_MS` already. The peer's app is paused for 3 s,
 /// or for a minute, while three messages are written: each comes, and is shown, once.
 #[test]

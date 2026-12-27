@@ -569,6 +569,13 @@ impl Live {
         }
     }
 
+    /// Whether outbox row `row` is a piece of a message of the user's, or of a setup, without which the
+    /// other device can't open one: not of a manifest, a prekey record or a control object.
+    pub(super) fn users_own(&self, row: i64) -> bool {
+        let sql = "SELECT o.kind = ?2 OR EXISTS (SELECT 1 FROM message m WHERE m.conv_id = o.conv_id AND m.message_id = o.message_id AND m.content_type < ?3) FROM outbox o WHERE o.out_id = ?1";
+        self.store.conn().prepare_cached(sql).and_then(|mut st| st.query_row(params![row, KIND_SETUP, ctype::MANIFEST], |r| r.get(0))).unwrap_or(false)
+    }
+
     /// `link` showed that its other end has it bound (`Exchange::shown`).
     pub(super) fn link_shown(&mut self, link: u64, now: u64) {
         if self.exchange.shown(link, now) {
