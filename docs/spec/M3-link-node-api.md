@@ -352,7 +352,7 @@ loop:
 ```
 
 - **Receiving.** A burst of incoming bundles is processed in one iteration. Routing acks (`AckProduced`) reach the router only after the commit (M1b §11).
-- **The relay transaction comes before the frames** (M5a §5.3, 2026-12-23), also when an iteration had nothing to commit on the main DB, and at the tick. What a neighbour has seen of a bundle, a stop must not undo. If it fails, its frames wait for the next one, and no more are pulled meanwhile (`Engine::store_and_flush`).
+- **The relay transaction comes before the frames** (M5a §5.3, 2026-12-23), also when an iteration had nothing to commit on the main DB, and at the tick. What a neighbour has seen of a bundle, a stop must not undo. If it fails, its frames wait for the next one, and no more are pulled meanwhile (`Engine::store_and_flush`). What it writes: M5a §5.4, "Written: what has changed".
 - **Crash recovery.**
   - Rows committed with `bundle IS NULL` are rebuilt at start. The new bundle has a new `bundle_id` and postage, but the same envelope, and receivers drop duplicates by envelope hash.
   - Rows with a bundle are re-fed to the router as `Own`; since M5a as `OwnAgain`, with what `relay.db` kept of them once a stranger had them.
