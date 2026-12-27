@@ -8,6 +8,7 @@
 - No question for each new person while a block stands. What asks has to be the exception (sections 3 and 5).
 - The block stays with the phone, also when the account on it is deleted. Later the same day: with **every** device the account was ever on, also one it was taken off before the block, and with new accounts; and what decides must lie with the blocker, since a phone can be reset (section 6).
 - The app may use a hardware number that outlives a factory reset (6.1), **for blocking and nothing else.** It never leaves the device.
+- Against a new account on a new device, and against a changed app (6.3, 6.4), all four: a random number in the person's own phone backup, the network's memory of how old an account is, introductions by a friend, and the quiet start. **How they are built is still orch's to attack and to change.** The part that writes ages down is to come early, right after M5a, since an age can only be proven from then on.
 
 orch's own owner has the question whether people are told at all.
 
@@ -181,7 +182,7 @@ V sees one quiet line in the list of blocked people: "Stopped 2 times since May.
 
 ### 6.3 A new account on a new device
 
-*(An owner asked for more here, 2026-12-27, liked the backup number and the quiet start, and asked for something that uses the network. Proposed, not decided.)* Nothing of the account and nothing of the device is known. What is left is what the *person* brings along, how *old* the account is, who *introduces* it, and what a stranger can do at all.
+*(An owner asked for more here, 2026-12-27, asked for something that uses the network, and said yes to steps 1 to 4 the same day.)* Nothing of the account and nothing of the device is known. What is left is what the *person* brings along, how *old* the account is, who *introduces* it, and what a stranger can do at all.
 
 1. **The person's own backup.** At its first start the app puts a random number `c` (32 B) where the phone's own backup keeps it: on an iPhone the synced keychain, on Android a single file in the phone's backup, and only if that is encrypted end to end. It comes back to an erased phone and along to a new one, as long as the person keeps the same Apple or Google account and restores. It counts as a third number in 6.1. An app that finds one takes it and makes none. Two that meet are both kept.
    - It says nothing: it is random, is no key, and stands for no account. Apple or Google can see at most that the app is installed, which their store knows.
@@ -338,6 +339,5 @@ The model takes it that a hardware number is there and stays. For Android that i
 1. **orch's owner** on telling at all (8106700190, point 1).
 2. For orch: is the monthly list (section 4) worth it from the start, or only if the doors and the phone turn out not to be enough?
 3. **Before the hardware number is built:** the app stores' rules on it, read closely, and a measurement on real phones and PCs: is it there, does it stay after a reset, is it ever the same on two.
-4. **An owner:** the number in the person's own backup, the quiet start, the memory of ages and the introduction (6.3).
-5. For orch: 6.3.1 as a whole, above all what carries the roots, who may be a collector, and which steps of age; which keys may wait for V's first answer (6.3); the forged mutual contact (6.4), which is there today; the bell of 2.4; the marks of 6.1, above all giving them from the first contact; and the cure in 6.6.
-6. All numbers of section 5 are from made-up people. Real ones can't be collected (G4), so the friend test is the place to ask.
+4. For orch: 6.3.1 as a whole, above all what carries the roots, who may be a collector, and which steps of age; which keys may wait for V's first answer (6.3); the forged mutual contact (6.4), which is there today; the bell of 2.4; the marks of 6.1, above all giving them from the first contact; and the cure in 6.6.
+5. All numbers of section 5 are from made-up people. Real ones can't be collected (G4), so the friend test is the place to ask.
