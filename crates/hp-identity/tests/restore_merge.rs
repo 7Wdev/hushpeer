@@ -731,3 +731,22 @@ fn a_blob_that_blocks_an_owner_ends_the_keeping_of_its_backup() {
     assert!(keeps_backup(&mut r.store, 60, NOW + 3));
     assert_eq!(joins(&r.store), vec![60]);
 }
+
+/// A contact that only a newer blob lets go is served no more (§5.6), as one that the user removes:
+/// its duty goes with its bucket.
+#[test]
+fn a_contact_the_newer_blob_dropped_is_served_no_more() {
+    let mut r = searching("rm-duty", 790);
+    replace(&mut r, &first(), NOW);
+    for owner in [2u8, 4] {
+        r.store.conn().execute("INSERT INTO mailbox_duty (owner, key_sealed, slot, accepted_ms, last_owner_seen_ms, state) VALUES (?1, x'00', 0, 1, 1, 1)", [&[owner; 32][..]]).unwrap();
+        keep_backup(&mut r.store, owner, NOW);
+    }
+    assert_eq!(replace(&mut r, &second(), NOW + 1).dropped, vec![[2; 32], [3; 32]]);
+    let left: Vec<u8> = {
+        let mut st = r.store.conn().prepare("SELECT owner FROM mailbox_duty").unwrap();
+        st.query_map([], |x| Ok(x.get::<_, Vec<u8>>(0)?[0])).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(left, vec![4]);
+    assert!(!keeps_backup(&mut r.store, 2, NOW + 1) && keeps_backup(&mut r.store, 4, NOW + 1));
+}

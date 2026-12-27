@@ -610,6 +610,8 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
             tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&a[..]])?;
             tx.execute("DELETE FROM session_number WHERE account_id = ?1", [&a[..]])?;
             syncstore::drop_contact_state(tx, a)?;
+            // nor is a contact that went served any more (§5.6); its bucket goes after the commit
+            mailbox_store::end_duty(tx, a)?;
         }
         for a in &unblock {
             tx.execute("DELETE FROM blocklist WHERE account_id = ?1", [&a[..]])?;
