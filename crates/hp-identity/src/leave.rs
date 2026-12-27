@@ -37,6 +37,13 @@ const BEFORE: &str = "leave_manifest_before";
 /// `settings` key: the own devices that have shown since the leave began which ops they hold
 /// ([`heard`]), their ids in a row.
 const HEARD: &str = "leave_heard";
+/// `settings` key, on a device that stays: the devices that left by themselves, as this device
+/// heard from each itself ([`take`]), and to which device each one's reusable links passed.
+/// Pairs of ids in a row.
+const LEFT: &str = "left_by_themselves";
+/// `settings` key, on a device that stays: the reusable links made here get new prekeys, whatever
+/// the age of theirs ([`account::invite_tick`](crate::account::invite_tick)).
+const NEW_PREKEYS: &str = "invite_new_prekeys";
 /// `settings` key: what the others lacked when it went out ([`note_lacked`]).
 const LACKED: &str = "leave_lacked";
 
@@ -374,24 +381,29 @@ pub struct Receipt {
 ///   the leaver sent it to its own devices only;
 /// - a rotation of the address key set is due at once, outside the batch window (V4), with new keys
 ///   for every mailbox;
-/// - the open links the leaver made, and this device's own, are closed, as for any own manifest that
-///   removes a device;
+/// - the open single-use links the leaver made, and this device's own, are closed, as for any own
+///   manifest that removes a device. The reusable ones stay open ([`links_stay`]);
 /// - `receipts` are stored, each for its day ([`release`]), although the leaver's session is deleted
 ///   here. So the leaver destroys its keys only when this device holds the manifest for good.
 pub fn take(store: &mut Store, account: &Account, bytes: &[u8], leaver: &[u8; DEVICE_ID_LEN], receipts: &[Receipt], now_ms: u64) -> Result<(ManifestDecision, Option<IdentityEvent>)> {
     if !is_leave(bytes, leaver) || leaver == &account.device.device_id || receipts.is_empty() {
         return Err(IdentityError::InvalidInput("not a manifest by which this device leaves"));
     }
-    let version = Manifest::decode(bytes)?.version;
-    accept_manifest_in(store, bytes, Some(&account.account_id), None, now_ms, |tx| take_over(tx, version, leaver, receipts, now_ms))
+    let m = Manifest::decode(bytes)?;
+    accept_manifest_in(store, bytes, Some(&account.account_id), None, now_ms, |tx| take_over(tx, &m, leaver, receipts, now_ms))
 }
 
-/// The rest of [`take`], in the transaction that stores the manifest (`version`).
-fn take_over(tx: &Transaction<'_>, version: u64, leaver: &[u8; DEVICE_ID_LEN], receipts: &[Receipt], now_ms: u64) -> Result<()> {
+/// The rest of [`take`], in the transaction that stores the manifest `m`.
+fn take_over(tx: &Transaction<'_>, m: &Manifest, leaver: &[u8; DEVICE_ID_LEN], receipts: &[Receipt], now_ms: u64) -> Result<()> {
     tx.execute(
         "INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET version = excluded.version",
-        [version as i64],
+        [m.version as i64],
     )?;
+    // every device that stays finds the same one
+    let heir = m.devices.iter().map(|d| d.device_id).min().ok_or(IdentityError::LastDevice)?;
+    let mut left = left_by_themselves(tx)?;
+    left.push((*leaver, heir));
+    put_left(tx, &left)?;
     tx.execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = coalesce(pending_since_ms, ?1) WHERE id = 1", [now_ms as i64])?;
     for r in receipts {
         tx.execute(
@@ -399,6 +411,76 @@ fn take_over(tx: &Transaction<'_>, version: u64, leaver: &[u8; DEVICE_ID_LEN], r
             params![&r.tag[..], &leaver[..], &r.envelope[..], &r.bundle[..], r.due_ms as i64, r.expires_ms as i64],
         )?;
     }
+    Ok(())
+}
+
+type Dev = [u8; DEVICE_ID_LEN];
+
+fn left_by_themselves(c: &Connection) -> Result<Vec<(Dev, Dev)>> {
+    let v: Vec<u8> = c.query_row("SELECT value FROM settings WHERE key = ?1", [LEFT], |r| r.get(0)).optional()?.unwrap_or_default();
+    let (ids, rest) = v.as_chunks::<DEVICE_ID_LEN>();
+    let (pairs, odd) = ids.as_chunks::<2>();
+    if !rest.is_empty() || !odd.is_empty() {
+        return Err(IdentityError::Corrupt("left_by_themselves"));
+    }
+    Ok(pairs.iter().map(|[d, heir]| (*d, *heir)).collect())
+}
+
+fn put_left(tx: &Transaction<'_>, left: &[(Dev, Dev)]) -> Result<()> {
+    let v: Vec<u8> = left.iter().flat_map(|(d, heir)| [*d, *heir]).flatten().collect();
+    tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![LEFT, v])?;
+    Ok(())
+}
+
+/// The device that a reusable link made by `maker` belongs to now: `maker`, or, if it left by
+/// itself, the one its links passed to ([`links_stay`]), which may have left since too.
+pub(crate) fn maker_now(c: &Connection, maker: &Dev) -> Result<Dev> {
+    let left = left_by_themselves(c)?;
+    let mut d = *maker;
+    // each device leaves once, so this ends
+    for _ in 0..=left.len() {
+        match left.iter().find(|(l, _)| *l == d) {
+            Some((_, heir)) => d = *heir,
+            None => break,
+        }
+    }
+    Ok(d)
+}
+
+/// Whether the reusable links stay open under an own manifest that removes `removed`, applied in this
+/// transaction: only if it is the leave of that one device, which this device heard from the leaver
+/// itself ([`take`]; the owner's decision, issue #1, 8116808955). Then the leaver's pass to one of
+/// the devices that stay (`own` is this one), and those made here get new prekeys at the next
+/// [`account::invite_tick`](crate::account::invite_tick): the leaver had the old ones.
+pub(crate) fn links_stay(tx: &Transaction<'_>, own: &OwnDevices, removed: &[Dev]) -> Result<bool> {
+    let mut left = left_by_themselves(tx)?;
+    let heir = match removed {
+        [d] => left.iter().find(|(l, _)| l == d).map(|(_, heir)| (*d, *heir)),
+        _ => None,
+    };
+    let Some((leaver, heir)) = heir else {
+        // with a revocation this device had not heard of: the leaver counts as revoked too
+        let n = left.len();
+        left.retain(|(l, _)| !removed.contains(l));
+        if left.len() != n {
+            put_left(tx, &left)?;
+        }
+        return Ok(false);
+    };
+    let heir = (heir != own.device).then_some(&heir[..]);
+    tx.execute("UPDATE invite SET creator_device_id = ?1 WHERE kind = 2 AND creator_device_id = ?2", params![heir, &leaver[..]])?;
+    tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, x'01')", [NEW_PREKEYS])?;
+    Ok(true)
+}
+
+/// Whether the reusable links made here owe new prekeys ([`links_stay`]).
+pub(crate) fn new_prekeys_due(c: &Connection) -> Result<bool> {
+    Ok(c.query_row("SELECT 1 FROM settings WHERE key = ?1", [NEW_PREKEYS], |_| Ok(())).optional()?.is_some())
+}
+
+/// Each of them has one.
+pub(crate) fn new_prekeys_made(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute("DELETE FROM settings WHERE key = ?1", [NEW_PREKEYS])?;
     Ok(())
 }
 

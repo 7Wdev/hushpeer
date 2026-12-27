@@ -129,6 +129,17 @@ fn the_manifest_waits_for_every_device_that_stays_and_for_unread_messages() {
     leaves(&mut a, now);
     let at = |a: &Node, t: u64| leave::waiting(&a.store, &a.account, t).unwrap();
     let ready = |a: &Node, t: u64| at(a, t).may_go;
+    // neither has shown yet which ops it holds: one that expired before the leave would wait nowhere
+    assert_eq!(at(&a, now).devices.len(), 2);
+    assert!(!ready(&a, now) && !ready(&a, now + 400 * DAY));
+    for d in [&n, &m] {
+        a.store
+            .transaction(|tx, _| {
+                leave::heard(tx, &d.device_id, &[]).unwrap();
+                Ok(())
+            })
+            .unwrap();
+    }
     assert!(ready(&a, now) && at(&a, now).devices.is_empty());
     let run = |a: &Node, sql: &str| a.store.conn().execute(sql, []).unwrap();
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
@@ -322,7 +333,8 @@ fn erasing_leaves_no_key_no_session_and_no_bucket() {
 
 /// A remaining device takes the leaver's manifest with what a revoker owes, in one transaction: the
 /// manifest marked for publishing, a rotation due at once inside the batch window, the open
-/// links of the leaver and of this device closed, its rows gone, and its receipts stored.
+/// single-use links of the leaver and of this device closed, its rows gone, and its receipts
+/// stored. The reusable links stay (the owner, 8116808955; `revoke_links.rs`).
 #[test]
 fn a_remaining_device_takes_over_the_revocation() {
     let e = entry(1);
@@ -351,7 +363,7 @@ fn a_remaining_device_takes_over_the_revocation() {
     assert_eq!(account::unpublished_manifest(&mut n.store, &n.account).unwrap().map(|x| x.0), Some(stored.version));
     assert_eq!(count(&n, "SELECT count(*) FROM session"), 0);
     let state = |id: i64| count(&n, &format!("SELECT state FROM invite WHERE invite_id = {id}"));
-    assert_eq!((state(mine), state(es), state(reusable)), (4, 4, 4));
+    assert_eq!((state(mine), state(es), state(reusable)), (4, 4, 1));
     assert_eq!(count(&n, &format!("SELECT count(*) FROM invite_prekey WHERE invite_id = {es}")), 0);
     // its rows are gone, and its receipts wait: nothing of them is secret
     assert_eq!((count(&n, "SELECT count(*) FROM outbox"), count(&n, "SELECT count(*) FROM leave_receipt")), (0, 3));

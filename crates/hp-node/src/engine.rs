@@ -7386,6 +7386,12 @@ impl Live {
                                         self.aks_after_revoke = true;
                                         self.backup_dirty = true;
                                         self.dirty = true;
+                                        // and new prekeys for the reusable links, which stay open:
+                                        // the leaver had the old ones. (If it fails, or the app
+                                        // stops here, the upkeep makes them.)
+                                        if let Err(e) = account::invite_tick(&mut self.store, &self.account, now, rng) {
+                                            trace(format_args!("leave: invite prekeys: {e:?}"));
+                                        }
                                     }
                                 }
                                 // after the dropped devices' rows went: prekey records that came

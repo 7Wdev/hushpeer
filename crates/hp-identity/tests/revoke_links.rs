@@ -10,6 +10,7 @@ use common::*;
 use hp_crypto::test_rng::TestRng;
 use hp_identity::account::{self, IdentityEvent, InviteOptions, ReplacedLink};
 use hp_identity::keys::{AccountKeys, DeviceKeys};
+use hp_identity::leave::{self, Receipt};
 use hp_identity::manifest::build_manifest;
 use hp_identity::prekey::create_spk;
 use hp_identity::syncrepair::{RepairMemory, SyncHashKey};
@@ -454,4 +455,174 @@ fn a_revoked_makers_link_held_before_the_revocation_is_closed_and_stays_closed()
     assert!(!eff.contains(&Effect::InviteChanged(ls)), "{eff:?}");
     assert_eq!(link_view(&t.e.store, &ls), Some((4, false, false, 0)));
     assert!(!open_tags(&t.e.store).contains(&ls));
+}
+
+/// What the leave's tests start from: each of the three devices has made a reusable and a single-use
+/// link, and every device holds all of them. `(reusable, single)` of E, D and S.
+type Links = [([u8; 8], [u8; 8]); 3];
+
+fn shared_links(t: &mut Trio) -> Links {
+    let (ed, dd, sd) = (t.e.account.device.device_id, t.d.dev(), t.s.dev());
+    let mut out = Links::default();
+    let hk = &t.hk;
+    let mut stores = [(ed, &mut t.e.store, &t.e.account), (dd, &mut t.d.store, &t.d.account), (sd, &mut t.s.store, &t.s.account)];
+    for (i, (_, store, account)) in stores.iter_mut().enumerate() {
+        let mut made = [InviteKind::Reusable, InviteKind::SingleUse].map(|k| {
+            let (id, _) = account::create_invite(store, account, k, InviteOptions::default(), T0 + 10, &mut rng()).unwrap();
+            tag_of(store, id)
+        });
+        out[i] = (std::mem::take(&mut made[0]), made[1]);
+    }
+    for i in 0..3 {
+        for j in (0..3).filter(|j| *j != i) {
+            let ops = waiting_ops(stores[i].1, &stores[j].0);
+            let own = OwnDevices::load(stores[j].1, stores[j].2).unwrap();
+            let from = stores[i].0;
+            receive(stores[j].1, &own, hk, from, &ops, T0 + 20);
+        }
+    }
+    for (_, store, _) in &mut stores {
+        store.conn().execute("DELETE FROM sync_pending", []).unwrap();
+    }
+    out
+}
+
+/// The manifest by which `leaver` leaves, from E's stored one, and a receipt for it.
+fn leave_of(t: &mut Trio, leaver: &Dev, now: u64) -> (Vec<u8>, Vec<Receipt>) {
+    let (cur, _) = account::load_manifest(&t.e.store, &t.e.account.account_id).unwrap().unwrap();
+    let m = hp_identity::manifest::revoke_device(&t.keys.aik, &cur, leaver, now / 1000, &mut rng()).unwrap();
+    (m, vec![Receipt { envelope: [6; 400], bundle: [16; 480], tag: [26; 8], due_ms: now, expires_ms: now + 1 }])
+}
+
+/// `(newest prekey id, how many of the others have no end)` of the link `tag`.
+fn prekeys(store: &Store, tag: &[u8; 8]) -> (i64, i64) {
+    let id = id_of(store, tag);
+    store
+        .conn()
+        .query_row("SELECT max(prekey_id), (SELECT count(*) FROM invite_prekey q WHERE q.invite_id = ?1 AND q.delete_after_ms IS NULL) - 1 FROM invite_prekey WHERE invite_id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+}
+
+/// S leaves the account by itself (M5a §3.4; the owner's decision of 2026-12-27, issue #1,
+/// 8116808955): every reusable link stays open, S's own passes to one device, the same one on
+/// both that stay, and each device makes new prekeys for its links at once, over a stop, so what S
+/// had of them opens nothing asked for later. The single-use links close as before: S's, which
+/// nobody could answer, and each device's own.
+#[test]
+fn a_leave_keeps_the_reusable_links_and_gives_them_new_prekeys() {
+    let mut t = trio("rl-lv", 2700);
+    let (ed, dd, sd) = (t.e.account.device.device_id, t.d.dev(), t.s.dev());
+    let [(re, oe), (rd, od), (rs, os)] = shared_links(&mut t);
+    // S's ops as they stood, for later
+    t.s.store.conn().execute("INSERT INTO sync_pending (to_device, kind, key) SELECT ?1, kind, key FROM sync_lww WHERE kind IN (8, 10)", [&ed[..]]).unwrap();
+    let s_ops = waiting_ops(&t.s.store, &ed);
+    let old = prekeys(&t.e.store, &rs).0;
+    let (m, r) = leave_of(&mut t, &sd, T0 + 30_000);
+    let (_, ev_e) = leave::take(&mut t.e.store, &t.e.account, &m, &sd, &r, T0 + 30_000).unwrap();
+    let (_, ev_d) = leave::take(&mut t.d.store, &t.d.account, &m, &sd, &r, T0 + 30_000).unwrap();
+    for (ev, store, mine, others) in [(ev_e, &t.e.store, oe, od), (ev_d, &t.d.store, od, oe)] {
+        let (single, reusable) = closed(ev);
+        assert_eq!(reusable, Vec::<i64>::new(), "no reusable link to share again");
+        let mut want = vec![id_of(store, &mine), id_of(store, &os)];
+        want.sort_unstable();
+        assert_eq!(single, want, "its own single-use link and S's");
+        for tag in [re, rd, rs] {
+            assert!(open_tags(store).contains(&tag) && link_view(store, &tag).is_some_and(|v| v.0 == 1 && v.1 && v.3 > 0));
+        }
+        assert_eq!(link_view(store, &os), Some((4, false, false, 0)));
+        assert_eq!(link_view(store, &others).unwrap().0, 1, "the other device closes its own");
+    }
+    // a stop, then the upkeep: new prekeys, once
+    t.d.reopen();
+    let heir = ed.min(dd);
+    let own_e = OwnDevices::load(&t.e.store, &t.e.account).unwrap();
+    let own_d = t.d.own();
+    for (me, store, account, mine) in [(ed, &mut t.e.store, &t.e.account, re), (dd, &mut t.d.store, &t.d.account, rd)] {
+        assert!(account::invite_tick(store, account, T0 + 31_000, &mut rng()).unwrap(), "new bundles");
+        assert_eq!(prekeys(store, &mine), (old + 1, 0));
+        assert_eq!(prekeys(store, &rs), (old + i64::from(me == heir), 0), "S's link: only the device it passed to");
+        assert!(!account::invite_tick(store, account, T0 + 32_000, &mut rng()).unwrap(), "once");
+    }
+    // each other's ops: both hold the same prekeys
+    let (to_d, to_e) = (waiting_ops(&t.e.store, &dd), waiting_ops(&t.d.store, &ed));
+    receive(&mut t.d.store, &own_d, &t.hk, ed, &to_d, T0 + 33_000);
+    receive(&mut t.e.store, &own_e, &t.hk, dd, &to_e, T0 + 33_000);
+    for store in [&t.e.store, &t.d.store] {
+        assert_eq!([re, rd, rs].map(|l| prekeys(store, &l)), [(old + 1, 0); 3]);
+    }
+    assert_eq!(syncstore::digest(&t.e.store, &t.hk, &own_e.account).unwrap(), syncstore::digest(&t.d.store, &t.hk, &own_d.account).unwrap());
+    // S's ops come again, over D: its reusable link stays open here, its single-use one closed
+    receive(&mut t.e.store, &own_e, &t.hk, dd, &s_ops, T0 + 34_000);
+    assert_eq!((link_view(&t.e.store, &rs).unwrap().0, link_view(&t.e.store, &os).unwrap().0), (1, 4));
+
+    // and a revocation closes all of them, S's too
+    let r = account::revoke_device(&mut t.e.store, &t.e.account, &t.keys, &dd, T0 + 40_000, &mut rng()).unwrap();
+    assert_eq!(r.replaced_links.len(), 3);
+    assert!(open_tags(&t.e.store).is_empty());
+}
+
+/// An op of S's reusable link that a device gets only after S left opens the link there, as one of
+/// the device it passed to; a single-use one is stored closed, as after a revocation.
+#[test]
+fn a_leavers_link_that_comes_late_belongs_to_the_device_it_passed_to() {
+    let mut t = trio("rl-ll", 2720);
+    let (ed, dd, sd) = (t.e.account.device.device_id, t.d.dev(), t.s.dev());
+    let mk = |t: &mut Trio, k| {
+        let (id, _) = account::create_invite(&mut t.s.store, &t.s.account, k, InviteOptions::default(), T0 + 10, &mut rng()).unwrap();
+        tag_of(&t.s.store, id)
+    };
+    let (rs, os) = (mk(&mut t, InviteKind::Reusable), mk(&mut t, InviteKind::SingleUse));
+    let s_ops = waiting_ops(&t.s.store, &ed);
+    let (m, r) = leave_of(&mut t, &sd, T0 + 30_000);
+    leave::take(&mut t.e.store, &t.e.account, &m, &sd, &r, T0 + 30_000).unwrap();
+    let own = OwnDevices::load(&t.e.store, &t.e.account).unwrap();
+    receive(&mut t.e.store, &own, &t.hk, dd, &s_ops, T0 + 31_000);
+    assert_eq!(link_view(&t.e.store, &rs), Some((1, true, false, 1)));
+    let maker: Option<Vec<u8>> = t.e.store.conn().query_row("SELECT creator_device_id FROM invite WHERE invite_tag = ?1", [&rs[..]], |r| r.get(0)).unwrap();
+    assert_eq!(maker, (dd < ed).then(|| dd.to_vec()));
+    assert_eq!(link_view(&t.e.store, &os).unwrap().0, 4);
+}
+
+/// Only a leave that came from the leaving device itself keeps the links: the same manifest from
+/// another own device closes S's and the own ones, as a revocation's does, and the devices end
+/// with the same links open.
+#[test]
+fn a_leave_that_another_device_brings_closes_the_links() {
+    let mut t = trio("rl-lo", 2740);
+    let (ed, dd, sd) = (t.e.account.device.device_id, t.d.dev(), t.s.dev());
+    let [(re, oe), (rd, _), (rs, os)] = shared_links(&mut t);
+    let (m, r) = leave_of(&mut t, &sd, T0 + 30_000);
+    leave::take(&mut t.d.store, &t.d.account, &m, &sd, &r, T0 + 30_000).unwrap();
+    let own = t.e.account.account_id;
+    let (_, ev) = account::accept_manifest(&mut t.e.store, &m, Some(&own), T0 + 31_000).unwrap();
+    let (single, reusable) = closed(ev);
+    assert_eq!((single.len(), reusable.len()), (2, 2), "S's and E's own, to be shared again");
+    for tag in [re, oe, rs, os] {
+        assert_eq!(link_view(&t.e.store, &tag), Some((4, false, false, 0)));
+    }
+    account::invite_tick(&mut t.d.store, &t.d.account, T0 + 32_000, &mut rng()).unwrap();
+    let (on_d, on_e) = (t.d.own(), own_e(&t));
+    let (to_d, to_e) = (waiting_ops(&t.e.store, &dd), waiting_ops(&t.d.store, &ed));
+    receive(&mut t.d.store, &on_d, &t.hk, ed, &to_d, T0 + 33_000);
+    receive(&mut t.e.store, &on_e, &t.hk, dd, &to_e, T0 + 33_000);
+    assert_eq!((open_tags(&t.e.store), open_tags(&t.d.store)), (vec![rd], vec![rd]), "D's own reusable link alone");
+}
+
+/// S's own leave that also brings a revocation this device had not heard of closes them all.
+#[test]
+fn a_leave_that_brings_a_revocation_closes_the_links() {
+    let mut t = trio("rl-lr", 2760);
+    let (dd, sd) = (t.d.dev(), t.s.dev());
+    let links = shared_links(&mut t);
+    let (m, _) = leave_of(&mut t, &dd, T0 + 29_000);
+    let cur = hp_wire::Manifest::decode(&m).unwrap();
+    let m = hp_identity::manifest::revoke_device(&t.keys.aik, &cur, &sd, T0 / 1000 + 30, &mut rng()).unwrap();
+    let (_, r) = leave_of(&mut t, &sd, T0 + 30_000);
+    leave::take(&mut t.e.store, &t.e.account, &m, &sd, &r, T0 + 30_000).unwrap();
+    for (a, b) in links {
+        for tag in [a, b] {
+            assert_eq!(link_view(&t.e.store, &tag), Some((4, false, false, 0)));
+        }
+    }
+    assert!(!account::invite_tick(&mut t.e.store, &t.e.account, T0 + 31_000, &mut rng()).unwrap(), "no link left to make a prekey for");
 }
