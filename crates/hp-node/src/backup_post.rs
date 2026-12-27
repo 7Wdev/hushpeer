@@ -270,7 +270,7 @@ fn present(store: &Store, now: u64) -> Result<Option<Present>> {
 /// ahead, so there is no name for such a one, and it gets the post under its own (module docs).
 fn name_above(p: Name, held: Option<Name>, now: u64) -> Name {
     let last = week_of(now).saturating_add(1);
-    let Some(h) = held.filter(|h| p.kept_out_by(h) && h.sent_ms <= now.saturating_add(WEEK_MS) && h.week <= last) else { return p };
+    let Some(h) = held.filter(|h| p.kept_out_by(h) && h.sent_ms <= now.saturating_add(WEEK_MS)) else { return p };
     let sent_ms = now.max(h.sent_ms.saturating_add(1));
     let week = p.week.max(h.week).max(week_of(sent_ms));
     if week <= last { Name { sent_ms, week } } else { p }
@@ -585,7 +585,7 @@ impl Poster {
         }
         let retagged = o.handed.is_some_and(|h| h.from_week.is_some());
         o.handed = None;
-        o.holds = Some(said).filter(|_| count > 0);
+        o.holds = (count > 0).then_some(said);
         // another device's post, whose op is still on its way, gets the time to be heard of: only a
         // set from the future is passed at once
         let later = o.holds.filter(|h| h.sent_ms > now).is_some_and(|h| {

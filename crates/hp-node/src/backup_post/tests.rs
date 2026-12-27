@@ -579,6 +579,20 @@ fn a_clock_set_back_does_not_stop_the_posts() {
 
 // ----------------------------------------------- a mailbox that holds another set, or none
 
+/// A word about a post that the mailbox was not given yet, as a late one from before a restart,
+/// does not put the post off.
+#[test]
+fn an_answer_to_nothing_changes_nothing() {
+    let (mut d, mut b, t) = with_boxes("unasked", 49, 2);
+    b.link(2, None);
+    d.step(t, &mut b);
+    assert!(!d.none(2, t));
+    assert!(!d.p.answered(&mut d.store, &d.account, &[2; 32], (week_of(t), t + HOUR, 3), t).unwrap());
+    b.link(2, Some(20));
+    d.step(t + 1, &mut b);
+    assert_eq!(whole(&b.got(2)).0, t, "at once, under its own time");
+}
+
 /// The name and the data of the one whole post in `got`.
 fn whole(got: &[HandOver]) -> (u64, u32, Vec<BackupPiece>) {
     match got {
