@@ -15,6 +15,7 @@ use crate::db::{self, Sync, MAIN_CACHE_KIB, RELAY_CACHE_KIB};
 use crate::error::StoreError;
 use crate::files::{sync_dir, write_atomic};
 use crate::relay::RelayStore;
+use crate::reserve;
 use crate::schema::{migrate, Db};
 use crate::seal::ColumnSealer;
 use crate::Result;
@@ -33,8 +34,36 @@ pub struct Store {
     relay: RelayStore,
     sealer: ColumnSealer,
     vault_file: VaultFile,
-    deleted_keys: bool,
-    last_checkpoint_ms: u64,
+    owed: Checkpoint,
+    #[cfg(feature = "insecure-plain-for-tests")]
+    pub(crate) full_for_test: bool,
+}
+
+/// The checkpoint owed after a deletion of key material (M1a spec §2.7).
+struct Checkpoint {
+    /// Key material may lie in the WAL: something was deleted since the last checkpoint that
+    /// worked.
+    owed: bool,
+    /// When the last one was tried.
+    last_ms: u64,
+    /// Why the last one failed.
+    error: Option<StoreError>,
+    #[cfg(feature = "insecure-plain-for-tests")]
+    fail: bool,
+}
+
+impl Checkpoint {
+    /// As an installation is opened: the WAL may hold what a checkpoint that failed left there, so
+    /// the first one is always owed.
+    fn owed() -> Self {
+        Checkpoint {
+            owed: true,
+            last_ms: 0,
+            error: None,
+            #[cfg(feature = "insecure-plain-for-tests")]
+            fail: false,
+        }
+    }
 }
 
 /// A newly created installation in its temporary directory (C4). Fill it, then [`finalize`].
@@ -119,7 +148,7 @@ impl Store {
         };
         write_atomic(&tmp.join(VAULT_FILE), &vault_file.encode().map_err(|_| StoreError::Corrupt("vault blob size"))?)?;
         let (main, relay, sealer) = open_dbs(&tmp, &dmk, RELAY_STORE_DEFAULT)?;
-        let store = Store { dir: tmp, main, relay, sealer, vault_file, deleted_keys: false, last_checkpoint_ms: 0 };
+        let store = Store { dir: tmp, main, relay, sealer, vault_file, owed: Checkpoint::owed(), #[cfg(feature = "insecure-plain-for-tests")] full_for_test: false };
         Ok(PendingStore { store, final_dir: dir.to_path_buf(), dmk, auk })
     }
 
@@ -144,8 +173,12 @@ impl Store {
         }
         let vault_file = VaultFile::decode(&fs::read(&vf_path)?).map_err(|_| StoreError::Corrupt("vault.bin"))?;
         let dmk = vault.unwrap(VaultSlot::Device, &vault_file.device_blob, auth)?;
-        let (main, relay, sealer) = open_dbs(dir, &dmk, relay_cap)?;
-        Ok(Store { dir: dir.to_path_buf(), main, relay, sealer, vault_file, deleted_keys: false, last_checkpoint_ms: 0 })
+        // even opening takes some room (the WAL's index): on a full disk the reserve's (§2.9)
+        let (main, relay, sealer) = match open_dbs(dir, &dmk, relay_cap) {
+            Err(e) if e.is_full() && reserve::give_up(dir) => open_dbs(dir, &dmk, relay_cap)?,
+            r => r?,
+        };
+        Ok(Store { dir: dir.to_path_buf(), main, relay, sealer, vault_file, owed: Checkpoint::owed(), #[cfg(feature = "insecure-plain-for-tests")] full_for_test: false })
     }
 
     pub fn dir(&self) -> &Path {
@@ -186,31 +219,58 @@ impl Store {
     /// Records that a committed transaction deleted key material; the next
     /// [`Store::maybe_checkpoint`] then checkpoints.
     pub fn note_key_deletion(&mut self) {
-        self.deleted_keys = true;
+        self.owed.owed = true;
     }
 
     /// Checkpoints if key material was deleted and the last checkpoint is at least one second
-    /// old (M1a spec §2.7). Returns whether it ran.
-    pub fn maybe_checkpoint(&mut self, now_ms: u64) -> Result<bool> {
-        if !self.deleted_keys || now_ms < self.last_checkpoint_ms.saturating_add(CHECKPOINT_SPACING_MS) {
-            return Ok(false);
+    /// old (M1a spec §2.7). Returns whether it ran. One that fails stays owed
+    /// ([`Store::checkpoint_error`]) and is no error here: what was committed before it counts.
+    pub fn maybe_checkpoint(&mut self, now_ms: u64) -> bool {
+        self.owed.owed && now_ms >= self.owed.last_ms.saturating_add(CHECKPOINT_SPACING_MS) && self.checkpoint_or_owe(now_ms)
+    }
+
+    /// Checkpoints now, after a committed transaction that deleted key material. Returns whether
+    /// it worked; if not, it stays owed, also over a restart.
+    pub fn checkpoint_or_owe(&mut self, now_ms: u64) -> bool {
+        self.owed.owed = true;
+        match self.checkpoint(now_ms) {
+            Ok(()) => true,
+            Err(e) => {
+                self.owed.last_ms = now_ms;
+                self.owed.error = Some(e);
+                false
+            }
         }
-        self.checkpoint(now_ms)?;
-        Ok(true)
+    }
+
+    /// Why the last checkpoint failed; `None` once one worked.
+    pub fn checkpoint_error(&self) -> Option<&StoreError> {
+        self.owed.error.as_ref()
     }
 
     /// Checkpoints both databases now.
     pub fn checkpoint(&mut self, now_ms: u64) -> Result<()> {
+        #[cfg(feature = "insecure-plain-for-tests")]
+        if self.owed.fail {
+            return Err(StoreError::Config("wal_checkpoint busy"));
+        }
         db::checkpoint(&self.main)?;
         db::checkpoint(&self.relay.conn)?;
-        self.deleted_keys = false;
-        self.last_checkpoint_ms = now_ms;
+        self.owed.owed = false;
+        self.owed.last_ms = now_ms;
+        self.owed.error = None;
         Ok(())
+    }
+
+    /// Tests only: every checkpoint fails while `on`.
+    #[cfg(feature = "insecure-plain-for-tests")]
+    pub fn fail_checkpoints_for_test(&mut self, on: bool) {
+        self.owed.fail = on;
     }
 
     /// Checkpoints and closes (M1a spec §2.7: "and on close").
     pub fn close(mut self) -> Result<()> {
-        let now = self.last_checkpoint_ms;
+        let now = self.owed.last_ms;
         self.checkpoint(now)?;
         let Store { main, relay, .. } = self;
         main.close().map_err(|(_, e)| StoreError::Sql(e))?;
@@ -231,7 +291,7 @@ impl Store {
         migrate(&mut relay, Db::Relay)?;
         let col_key = SecretBytes::<32>::random(rng);
         let vault_file = VaultFile { device_blob: vec![0], account_blob: vec![0] };
-        Ok(Store { dir: dir.to_path_buf(), main, relay: RelayStore::new(relay, RELAY_STORE_DEFAULT)?, sealer: ColumnSealer::new(col_key), vault_file, deleted_keys: false, last_checkpoint_ms: 0 })
+        Ok(Store { dir: dir.to_path_buf(), main, relay: RelayStore::new(relay, RELAY_STORE_DEFAULT)?, sealer: ColumnSealer::new(col_key), vault_file, owed: Checkpoint::owed(), #[cfg(feature = "insecure-plain-for-tests")] full_for_test: false })
     }
 
     /// Test-only: an unencrypted main database with every other setting identical (M1a spec Q7).
@@ -284,7 +344,7 @@ impl PendingStore {
         let parent = final_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         sync_dir(parent)?;
         let (main, relay, sealer) = open_dbs(&final_dir, &copy(&dmk), RELAY_STORE_DEFAULT)?;
-        Ok(Store { dir: final_dir, main, relay, sealer, vault_file, deleted_keys: false, last_checkpoint_ms: 0 })
+        Ok(Store { dir: final_dir, main, relay, sealer, vault_file, owed: Checkpoint::owed(), #[cfg(feature = "insecure-plain-for-tests")] full_for_test: false })
     }
 }
 

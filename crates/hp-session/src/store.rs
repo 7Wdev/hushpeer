@@ -105,9 +105,8 @@ fn session_mark(enc: &[u8], quiet: Option<u32>) -> [u8; 32] {
 type PointerRow = ([u8; 16], Vec<u8>, u32, u16, [u8; 32], [u8; 32], [u8; 16], u64);
 
 /// Commits the device's state, its row changes and `out` in one transaction, then checkpoints
-/// per M1a §2.7. Returns the size of the unsealed `engine_state`. On an error the device must be
-/// reloaded from the store (its row changes were taken). M1 entry point; [`commit_rows`] is the
-/// node's.
+/// per M1a §2.7. Returns the size of the unsealed `engine_state`. An error means that nothing was
+/// written ([`commit_rows`]). M1 entry point; [`commit_rows`] is the node's.
 pub fn commit(store: &mut Store, dev: &mut Device, out: &[[u8; ENVELOPE_LEN]], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<usize, StoreError> {
     let rows: Vec<OutRow> = out.iter().map(|e| OutRow::bare(*e)).collect();
     Ok(commit_rows(store, dev, &rows, now_ms, rng, |_| Ok(()))?.rest_len)
@@ -117,9 +116,31 @@ pub fn commit(store: &mut Store, dev: &mut Device, out: &[[u8; ENVELOPE_LEN]], n
 /// fragments, held chunks, pending pointers, `seen_setup` and held setups (M5a §2.5) as rows, written only where they
 /// changed since the last commit; graph rows; the outbox rows; and whatever `extra` writes (the
 /// node's own tables), all in one transaction.
+///
+/// An error means that nothing was written, and then nothing was taken either: `dev` has its row
+/// changes back, and the next call with the same `out` and an equal `extra` writes what this one
+/// would have. A checkpoint that fails after the transaction is no error (M1a §2.7): it stays owed.
 pub fn commit_rows(
     store: &mut Store,
     dev: &mut Device,
+    out: &[OutRow],
+    now_ms: u64,
+    rng: &mut dyn CryptoRng,
+    extra: impl FnOnce(&hp_store::sql::Transaction<'_>) -> Result<(), StoreError>,
+) -> Result<CommitStats, StoreError> {
+    let rows = dev.take_rows();
+    let r = write_rows(store, dev, &rows, out, now_ms, rng, extra);
+    if r.is_err() {
+        dev.give_rows_back(rows);
+    }
+    r
+}
+
+/// [`commit_rows`] with the device's row changes taken.
+fn write_rows(
+    store: &mut Store,
+    dev: &mut Device,
+    rows: &[RowChange],
     out: &[OutRow],
     now_ms: u64,
     rng: &mut dyn CryptoRng,
@@ -129,7 +150,6 @@ pub fn commit_rows(
     dev.prune_setups();
     let rest = zeroize::Zeroizing::new(dev.save_rest());
     stats.rest_len = rest.len();
-    let rows = dev.take_rows();
     let sealer = store.sealer();
     let sealed_rest = sealer.seal(rng, TABLE, COLUMN, &ROW, &rest)?;
     // sessions that changed since the last commit
@@ -172,7 +192,7 @@ pub fn commit_rows(
     }
     // M1b §6.7: the acks still to be given, as those of the outbox
     let mut late_sealed: std::collections::BTreeMap<[u8; 16], Vec<u8>> = std::collections::BTreeMap::new();
-    for r in &rows {
+    for r in rows {
         if let RowChange::LateAck { hash, ack: Some(a) } = r {
             late_sealed.insert(*hash, sealer.seal(rng, "seen_envelope", "late_ack_sealed", hash, a.expose_secret())?);
         }
@@ -281,7 +301,7 @@ pub fn commit_rows(
         for (sid, n) in committed.held_content.iter().filter(|k| !kept_now.contains(*k)) {
             tx.execute("DELETE FROM held_content WHERE session_id = ?1 AND n = ?2", params![&sid[..], *n as i64])?;
         }
-        for r in &rows {
+        for r in rows {
             match r {
                 RowChange::Message { conv, id, node } => {
                     let cid = conv_id(conv);
@@ -344,7 +364,7 @@ pub fn commit_rows(
     dev.committed.held_setups = hold_now;
     dev.committed.held_content = kept_now;
     store.note_key_deletion();
-    store.maybe_checkpoint(now_ms)?;
+    store.maybe_checkpoint(now_ms);
     Ok(stats)
 }
 

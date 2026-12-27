@@ -2,6 +2,8 @@
 //! relaying A's messages to C. Set up once and snapshotted; each case restores the snapshot, sends
 //! 20 messages A → C, stops one node dead at one persist point (as a kill would), restarts it, and
 //! checks that C holds every message exactly once and in send order, and A each own message once.
+//! Then (M5a §7.7) joins with a stop between the main commit and an identity op (`join_case`), and
+//! the same for a mailbox ask, its answer and a release (`mailbox_case`).
 //!
 //! M5a step 6d: C is also A's mailbox; A is stopped between a rotation's commit and the commit of
 //! its sends, and after the restart A, its address key set at C and C's duty name the same keys.
@@ -190,6 +192,84 @@ fn case(k: usize, who: usize, at: CrashAt, ca: ConvId, cc: ConvId) -> (String, b
     (line, ok && crashed)
 }
 
+/// M5a §7.7 (the PC agent's review point B1): a stop between the main commit and an identity op,
+/// during a join. A fresh chain; A invites C, and node `who` (A or C) stops at `at`: before its
+/// `k`-th waiting control op (the other side's manifest, prekey record and address key set, in
+/// that order), before its `k`-th waiting request or ack, or (orch's ruling 7812318125) after
+/// its `k`-th op that left sends waiting, before the commit that carries them. After the restart, which applies what waited, both hold the other as a contact and a
+/// message from A reaches C.
+fn join_case(i: usize, who: usize, at: CrashAt, reusable: bool) -> (String, bool) {
+    let dirs: Vec<PathBuf> = (0..3).map(|j| base().join(format!("join{i}-{j}"))).collect();
+    for d in &dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    let mut n: Vec<Option<Node>> = (0..3).map(|j| Some(node(&dirs[j], j, (j == who).then_some(at)))).collect();
+    for (j, name) in ["A", "B", "C"].into_iter().enumerate() {
+        let x = n[j].as_mut().unwrap();
+        x.tx.send(Command::CreateAccount { display_name: name.into() });
+        x.must(60, "AccountReady", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    }
+    let a = n[0].as_mut().unwrap();
+    a.tx.send(Command::CreateInvite { reusable });
+    let link = a.must(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    n[2].as_mut().unwrap().tx.send(Command::OpenInvite { link });
+    if reusable {
+        // a reusable link's request waits for A's user
+        let a = n[0].as_mut().unwrap();
+        let id = a.must(120, "C's request", |e| if let Event::ContactRequest { id, .. } = e { Some(*id) } else { None });
+        a.tx.send(Command::AnswerRequest { id, accept: true });
+    }
+    let crashed = n[who].as_mut().unwrap().wait(300, "the crash point", |e| matches!(e, Event::Error { detail, .. } if detail.starts_with("crash point")).then_some(())).is_some();
+    if crashed {
+        drop(n[who].take());
+        std::thread::sleep(Duration::from_secs(1));
+        n[who] = Some(node(&dirs[who], who, None));
+    }
+    // the conversation as listed: a restarted node announces its contacts while it starts,
+    // before `node` returns
+    let contact = |x: &mut Node| {
+        let end = Instant::now() + Duration::from_secs(300);
+        while Instant::now() < end {
+            x.tx.send(Command::ListConversations);
+            if let Some(Some(c)) = x.wait(5, "conversations", |e| if let Event::Conversations(v) = e { Some(v.first().map(|i| i.conv)) } else { None }) {
+                return Some(c);
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        None
+    };
+    let ca = contact(n[0].as_mut().unwrap());
+    let cc = contact(n[2].as_mut().unwrap());
+    let mut got = false;
+    if let (Some(ca), Some(cc)) = (ca, cc) {
+        n[0].as_mut().unwrap().tx.send(Command::SendText { conv: ca, text: "j0".into(), reply_to: None, preview: None });
+        let end = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < end && !got {
+            got = n[2].as_mut().unwrap().texts(cc).iter().any(|t| t == "j0");
+            if !got {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+    }
+    let line = format!(
+        "{} {:?} in a join{}: crash {}; contact at A {}, at C {}; A's message {}",
+        ["A", "B", "C"][who],
+        at,
+        if reusable { " on a reusable link" } else { "" },
+        if crashed { "hit" } else { "NOT REACHED" },
+        if ca.is_some() { "yes" } else { "NO" },
+        if cc.is_some() { "yes" } else { "NO" },
+        if got { "reached C" } else { "LOST" }
+    );
+    for x in n.into_iter().flatten() {
+        x.stop();
+    }
+    for d in &dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    (line, crashed && got)
+}
+
 #[test]
 fn crash_points_through_the_engine() {
     let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -211,6 +291,29 @@ fn crash_points_through_the_engine() {
     let mut all = true;
     for (k, (who, at)) in cases.into_iter().enumerate() {
         let (line, ok) = case(k, who, at, ca, cc);
+        eprintln!("{} {line}", if ok { "PASS" } else { "FAIL" });
+        all &= ok;
+    }
+    // M5a §7.7: the joiner C before A's manifest and before A's set; the inviter A before C's
+    // manifest (the provisional contact's confirmation) and before C's prekey record. Orch's
+    // ruling 7812318125: the inviter A before C's request and the joiner C before A's ack; A
+    // after accepting C's request (its ack not yet in the outbox), A after making C final (its
+    // identity not yet in the outbox), C after A's ack (its identity not yet in the outbox). Orch's
+    // ruling 7985128225: on a reusable link, A right after its user accepts C's request
+    let joins = [
+        (2, CrashAt::BeforeIdentityOp(1), false),
+        (2, CrashAt::BeforeIdentityOp(3), false),
+        (0, CrashAt::BeforeIdentityOp(1), false),
+        (0, CrashAt::BeforeIdentityOp(2), false),
+        (0, CrashAt::BeforeJoinOp(1), false),
+        (2, CrashAt::BeforeJoinOp(1), false),
+        (0, CrashAt::AfterIdentityOp(1), false),
+        (0, CrashAt::AfterIdentityOp(2), false),
+        (2, CrashAt::AfterIdentityOp(1), false),
+        (0, CrashAt::AfterIdentityOp(1), true),
+    ];
+    for (i, (who, at, reusable)) in joins.into_iter().enumerate() {
+        let (line, ok) = join_case(i, who, at, reusable);
         eprintln!("{} {line}", if ok { "PASS" } else { "FAIL" });
         all &= ok;
     }
@@ -291,4 +394,85 @@ fn a_crash_between_a_rotation_and_its_sends_leaves_the_mailbox_with_the_new_key(
     assert_eq!(duty_keys(&c), named, "and C serves A under it");
     assert_eq!(hp_identity::account::set_owed(&a).unwrap().mailbox_asks, None, "the asks are sent");
     let _ = std::fs::remove_dir_all(base());
+}
+
+/// One stop while A asks C to be its mailbox, or releases it (`releases`; the snapshot has C as
+/// A's mailbox then): node `who` stops at `at`, and starts again. Returns a line for the report,
+/// and whether A and C agree in the end.
+fn mailbox_case(k: usize, who: usize, at: CrashAt, releases: bool) -> (String, bool) {
+    let dirs: Vec<PathBuf> = (0..3).map(|i| base().join(format!("mbox{k}-{i}"))).collect();
+    for (i, d) in dirs.iter().enumerate() {
+        copy_dir(&base().join(format!("snap{i}")), d);
+    }
+    let run = |crash: Option<CrashAt>| -> Vec<Node> { (0..3).map(|i| node(&dirs[i], i, if i == who { crash } else { None })).collect() };
+    {
+        // the choice is due at once instead of a day after A's first start; C is left out of it
+        let a = open(&dirs[0]);
+        a.conn().execute("DELETE FROM settings WHERE key = 'mailbox_choice_ms'", []).unwrap();
+        if releases {
+            a.conn().execute("INSERT INTO mailbox_exclude (account_id) SELECT account_id FROM contact", []).unwrap();
+        }
+    }
+    let mut n = run(Some(at));
+    let crashed = n[who].wait(90, "the crash point", |e| matches!(e, Event::Error { detail, .. } if detail.starts_with("crash point")).then_some(())).is_some();
+    if crashed {
+        drop(n.remove(who));
+        std::thread::sleep(Duration::from_secs(1));
+        n.insert(who, node(&dirs[who], who, None));
+        std::thread::sleep(Duration::from_secs(20));
+    }
+    n.into_iter().for_each(Node::stop);
+    let (a, c) = (open(&dirs[0]), open(&dirs[2]));
+    let active = hp_identity::account::current_mailboxes(&a).unwrap().iter().filter(|m| m.active).count();
+    let (own, duty) = (own_keys(&a), duty_keys(&c));
+    let ok = if releases { own.is_empty() && duty.is_empty() } else { active == 1 && own == duty };
+    let line = format!(
+        "{} {at:?} at {}: crash {}; A has {} mailbox(es), {active} accepted; C {}",
+        ["A", "B", "C"][who],
+        if releases { "a release" } else { "an ask" },
+        if crashed { "hit" } else { "NOT REACHED" },
+        own.len(),
+        if duty.is_empty() { "serves nobody" } else if duty == own { "serves A" } else { "serves A UNDER ANOTHER KEY" },
+    );
+    drop((a, c));
+    for d in &dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    (line, crashed && ok)
+}
+
+/// M5a §7.7 (orch, issue #1, 8005355588, point 3): a mailbox ask, its answer and a release, each
+/// with a stop before it is applied and one right after it, before the commit that carries what it
+/// makes the node send. Before, the ask and the answer were lost for days and the release for good.
+#[test]
+fn a_crash_around_a_mailbox_object_loses_none() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = setup();
+    let mut all = true;
+    let mut case = |k: usize, who: usize, at: CrashAt, releases: bool| {
+        let (line, ok) = mailbox_case(k, who, at, releases);
+        eprintln!("{} {line}", if ok { "PASS" } else { "FAIL" });
+        all &= ok;
+    };
+    // C takes A's ask; A takes C's answer
+    case(0, 2, CrashAt::BeforeMailboxOp(1), false);
+    case(1, 2, CrashAt::AfterMailboxOp(1), false);
+    case(2, 0, CrashAt::BeforeMailboxOp(1), false);
+    case(3, 0, CrashAt::AfterMailboxOp(1), false);
+    // C is A's mailbox, in the snapshot, and takes its release
+    let dirs: Vec<PathBuf> = (0..3).map(|i| base().join(format!("snap{i}"))).collect();
+    for _ in 0..4 {
+        open(&dirs[0]).conn().execute("DELETE FROM settings WHERE key = 'mailbox_choice_ms'", []).unwrap();
+        let n: Vec<Node> = (0..3).map(|i| node(&dirs[i], i, None)).collect();
+        std::thread::sleep(Duration::from_secs(20));
+        n.into_iter().for_each(Node::stop);
+        if duty_keys(&open(&dirs[2])).len() == 1 {
+            break;
+        }
+    }
+    assert_eq!(duty_keys(&open(&dirs[2])), own_keys(&open(&dirs[0])), "control: C serves A");
+    case(4, 2, CrashAt::BeforeMailboxOp(1), true);
+    case(5, 2, CrashAt::AfterMailboxOp(1), true);
+    let _ = std::fs::remove_dir_all(base());
+    assert!(all, "a crash case failed (see the lines above)");
 }

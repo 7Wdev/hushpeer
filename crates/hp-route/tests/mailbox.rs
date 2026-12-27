@@ -353,7 +353,8 @@ fn a_larger_ask_is_clamped_and_a_lower_quota_trims_the_bucket() {
 fn m3_quotas_hold_over_100000_random_bundles_and_a_ninth_owner_is_full() {
     let mut rng = TestRng::seeded(8);
     let (per_owner, cap) = (40 * ITEM_SIZE, 200 * ITEM_SIZE);
-    let p = params().with_quotas(50 << 20, 200 << 20, per_owner, cap);
+    // slot 0 names nobody: they go on as well, and a small relay store is enough for that
+    let p = params().with_quotas(50 << 20, cap, per_owner, cap);
     let owners: Vec<[u8; 32]> = (0..8u8).map(|i| [0x10 + i; 32]).collect();
     let asks = [10, 25, 40, 60, 100, 30, 15, 45];
     let duties: Vec<MailboxDuty> = owners.iter().enumerate().map(|(i, o)| duty(*o, 100 + 2 * i as u8, asks[i] * ITEM_SIZE)).collect();
@@ -381,7 +382,7 @@ fn m3_quotas_hold_over_100000_random_bundles_and_a_ninth_owner_is_full() {
         let st = m.stores();
         let mut total = 0;
         for ow in &owners {
-            let count = st.held.values().filter(|h| h.store == StoreKind::Mailbox(*ow)).count() as u64;
+            let count = st.held.values().chain(st.beside.values()).filter(|h| h.store == StoreKind::Mailbox(*ow)).count() as u64;
             let used = st.used_mailbox.get(ow).copied().unwrap_or(0);
             assert_eq!(used, count * ITEM_SIZE, "bundle {n}: used = Σ charged");
             assert!(used <= m.mailbox_quota(ow).unwrap(), "bundle {n}: used ≤ quota");
@@ -1636,4 +1637,64 @@ fn a_device_takes_out_only_what_is_for_itself() {
     m.step(Input::MailboxFetched { owner: O, device: [5; 16], bundles: all }, T0, &mut rng);
     assert!(!in_box(&m, &own, &O) && !m.holds(&own));
     assert!([other, account, unknown].iter().all(|id| in_box(&m, id, &O)));
+}
+
+/// A phone's cap is as large as one owner's quota for now (`orch/memory-caps`). O has 20 bundles
+/// here. A second owner, a contact as well, fills the rest and goes on, a minute later each: are O's
+/// messages still here, though O has far less than its share?
+#[test]
+fn an_owner_who_fills_the_mailbox_pushes_out_nobody_who_has_less() {
+    let mut rng = TestRng::seeded(78);
+    let p = params().with_quotas(50 << 20, 200 << 20, 100 * ITEM_SIZE, 100 * ITEM_SIZE);
+    let mut m = node_with(7, p, vec![duty(O, 5, 100 * ITEM_SIZE), duty([0x0B; 32], 20, 100 * ITEM_SIZE)]);
+    let mut mine = Vec::new();
+    for i in 0..20 {
+        let b = to_owner(i, &mut rng, T0);
+        mine.push(*b.bundle_id());
+        m.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+    }
+    assert!(mine.iter().all(|id| m.holds(id)), "control");
+    let mut left = Vec::new();
+    for i in 0..200u8 {
+        let now = T0 + (u64::from(i) + 1) * 60_000;
+        let b = bundle([dev_tag(20, now), mbox_tag(20, now), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], i, 8, 2, now);
+        m.step(Input::OracleBundle { bundle: b }, now, &mut rng);
+        if i % 40 == 39 {
+            left.push(mine.iter().filter(|id| m.holds(id)).count());
+        }
+    }
+    assert_eq!(left, vec![20; 5], "O's, after 40, 80, .. 200 of the other owner");
+    assert!(m.stores().used_mailbox_total <= 100 * ITEM_SIZE);
+}
+
+/// A bundle in the buckets of both leaves only the one that is fullest: O still has it.
+#[test]
+fn a_shared_bundle_leaves_the_fullest_mailbox_only() {
+    let mut rng = TestRng::seeded(79);
+    const P: [u8; 32] = [0x0B; 32];
+    let p = params().with_quotas(50 << 20, 200 << 20, 40 * ITEM_SIZE, 40 * ITEM_SIZE);
+    let mut m = node_with(7, p, vec![duty(O, 5, 40 * ITEM_SIZE), duty(P, 20, 40 * ITEM_SIZE)]);
+    let both: Vec<[u8; 16]> = (0..10u8)
+        .map(|i| {
+            let b = bundle([rand_tag(&mut rng), mbox_tag(5, T0), mbox_tag(20, T0), rand_tag(&mut rng), rand_tag(&mut rng)], i, 8, 2, T0);
+            let id = *b.bundle_id();
+            m.step(Input::OracleBundle { bundle: b }, T0, &mut rng);
+            id
+        })
+        .collect();
+    assert!(both.iter().all(|id| in_bucket_of(&m, id, O) && in_bucket_of(&m, id, P)), "control: in both");
+    for i in 0..100u8 {
+        let now = T0 + (u64::from(i) + 1) * 60_000;
+        let b = bundle([dev_tag(20, now), mbox_tag(20, now), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], i, 8, 2, now);
+        m.step(Input::OracleBundle { bundle: b }, now, &mut rng);
+    }
+    assert!(both.iter().all(|id| in_bucket_of(&m, id, O)), "O has them all");
+    // the bucket keeps the most postage, so how many of these go is up to that; some do
+    let gone = both.iter().filter(|id| !in_bucket_of(&m, id, P)).count();
+    assert!(gone > 0, "P's went for its own newer ones");
+    assert!(m.stores().used_mailbox_total <= 40 * ITEM_SIZE);
+}
+
+fn in_bucket_of(m: &Router, id: &[u8; 16], owner: [u8; 32]) -> bool {
+    m.stores().in_mailbox(id, &owner)
 }

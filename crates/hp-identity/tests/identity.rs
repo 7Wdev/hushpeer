@@ -572,3 +572,131 @@ fn an_invite_label_over_64_bytes_is_refused() {
     let after: i64 = a.store.conn().query_row("SELECT count(*) FROM invite", [], |r| r.get(0)).unwrap();
     assert_eq!(after, n, "nothing was stored");
 }
+
+/// M5a §7.7 (`identity_pending`; the PC agent's review point B1): the caller's statement runs
+/// inside the transaction that applies a received object, so the two are committed together or
+/// not at all, and it does not run when the object changes nothing.
+#[test]
+fn the_callers_statement_is_committed_with_what_an_object_changes() {
+    use std::cell::Cell;
+    let mut a = Node::new("in-apply-a", 90);
+    let mut b = Node::new("in-apply-b", 91);
+    let own = a.account.account_id;
+    let ran = Cell::new(0);
+    let ok = |_: &hp_store::sql::Transaction<'_>| {
+        ran.set(ran.get() + 1);
+        Ok(())
+    };
+    let fail = |_: &hp_store::sql::Transaction<'_>| Err(hp_store::sql::Error::InvalidQuery);
+    let (_, mbytes) = account::load_manifest(&a.store, &own).unwrap().unwrap();
+    // a failing statement takes the manifest with it
+    assert!(account::accept_manifest_in(&mut b.store, &mbytes, Some(&own), T0, Some(&fail)).is_err());
+    assert!(account::load_manifest(&b.store, &own).unwrap().is_none(), "rolled back with the statement");
+    assert!(matches!(account::accept_manifest_in(&mut b.store, &mbytes, Some(&own), T0, Some(&ok)).unwrap().0, ManifestDecision::Store { .. }));
+    assert_eq!(ran.get(), 1);
+    assert!(account::load_manifest(&b.store, &own).unwrap().is_some());
+    // a duplicate changes nothing: the statement does not run
+    assert_eq!(account::accept_manifest_in(&mut b.store, &mbytes, Some(&own), T0, Some(&ok)).unwrap().0, ManifestDecision::Duplicate);
+    assert_eq!(ran.get(), 1);
+    // the same for a prekey record
+    let rec = account::own_prekey_record(&a.store).unwrap();
+    let spk = |s: &hp_store::Store| s.conn().query_row("SELECT count(*) FROM prekey WHERE account_id = ?1", [&own[..]], |r| r.get::<_, i64>(0)).unwrap();
+    assert!(account::accept_prekey_in(&mut b.store, &own, &rec, T0, Some(&fail)).is_err());
+    assert_eq!(spk(&b.store), 0);
+    assert_eq!(account::accept_prekey_in(&mut b.store, &own, &rec, T0, Some(&ok)).unwrap(), PrekeyOutcome::Store);
+    assert_eq!((ran.get(), spk(&b.store)), (2, 1));
+    assert_ne!(account::accept_prekey_in(&mut b.store, &own, &rec, T0, Some(&ok)).unwrap(), PrekeyOutcome::Store);
+    assert_eq!(ran.get(), 2);
+    // a claim proven, in the transaction that makes the contact final
+    let (_, link, bundle) = invite(&mut a, InviteKind::SingleUse, None);
+    let r = Node::new("in-apply-r", 92);
+    let q = make_request(&link, &bundle, &Req::from_node(&r, "R"), &mut TestRng::seeded(93));
+    let mut op = StubOpener { opened: 0 };
+    assert!(matches!(account::process_request(&mut a.store, &a.account, &q, &mut op, T0, &mut a.rng).unwrap().0, RequestOutcome::AcceptedProvisional { .. }));
+    let rid = r.account.account_id;
+    let (_, rbytes) = account::load_manifest(&r.store, &rid).unwrap().unwrap();
+    let c = account::unproven(&a.store).unwrap()[0].contact;
+    assert!(account::confirm_claim_in(&mut a.store, &c, &rbytes, T0, Some(&fail)).is_err());
+    assert_eq!(account::contact_state(&a.store, &c).unwrap(), Some(true), "still a claim");
+    assert_eq!(account::confirm_claim_in(&mut a.store, &c, &rbytes, T0, Some(&ok)).unwrap().unwrap().proven.len(), 1);
+    assert_eq!((ran.get(), account::contact_state(&a.store, &rid).unwrap()), (3, Some(false)));
+    // one that its manifest does not prove goes, in the transaction that carries the statement
+    let (_, link, bundle) = invite(&mut a, InviteKind::SingleUse, None);
+    let x = Node::new("in-apply-x", 94);
+    let q = make_request(&link, &bundle, &Req::from_node(&x, "X"), &mut TestRng::seeded(95));
+    assert!(matches!(account::process_request(&mut a.store, &a.account, &q, &mut op, T0, &mut a.rng).unwrap().0, RequestOutcome::AcceptedProvisional { .. }));
+    let c = account::unproven(&a.store).unwrap()[0].contact;
+    assert!(account::confirm_claim_in(&mut a.store, &c, &rbytes, T0, Some(&fail)).is_err());
+    assert_eq!(account::contact_state(&a.store, &c).unwrap(), Some(true), "still a claim");
+    assert!(account::confirm_claim_in(&mut a.store, &c, &rbytes, T0, Some(&ok)).unwrap().is_err());
+    assert_eq!((ran.get(), account::contact_state(&a.store, &c).unwrap()), (4, None));
+}
+
+/// M5a §7.7 (orch's ruling 7812318125: a contact request waits in `identity_pending` too): the
+/// caller's statement runs in the transaction that accepts a single-use request, and not for the
+/// same request again (its acknowledgement is re-sent) nor for one refused.
+#[test]
+fn the_callers_statement_is_committed_with_an_accepted_request() {
+    use std::cell::Cell;
+    let mut a = Node::new("in-req-a", 94);
+    let ran = Cell::new(0);
+    let ok = |_: &hp_store::sql::Transaction<'_>| {
+        ran.set(ran.get() + 1);
+        Ok(())
+    };
+    let fail = |_: &hp_store::sql::Transaction<'_>| Err(hp_store::sql::Error::InvalidQuery);
+    let (_, link, bundle) = invite(&mut a, InviteKind::SingleUse, None);
+    let r = Node::new("in-req-r", 95);
+    let rid = r.account.account_id;
+    let q = make_request(&link, &bundle, &Req::from_node(&r, "R"), &mut TestRng::seeded(96));
+    let mut op = StubOpener { opened: 0 };
+    // a failing statement takes the provisional contact and the used invite with it
+    assert!(account::process_request_in(&mut a.store, &a.account, &q, &mut op, T0, &mut a.rng, Some(&fail)).is_err());
+    assert!(account::unproven(&a.store).unwrap().is_empty(), "rolled back with the statement");
+    let ack = match account::process_request_in(&mut a.store, &a.account, &q, &mut op, T0, &mut a.rng, Some(&ok)).unwrap().0 {
+        RequestOutcome::AcceptedProvisional { ack, .. } => ack,
+        other => panic!("{other:?}"),
+    };
+    let claims = account::unproven(&a.store).unwrap();
+    assert_eq!((ran.get(), claims.len(), claims[0].account), (1, 1, rid));
+    // the same request again changes nothing: the statement does not run
+    assert_eq!(account::process_request_in(&mut a.store, &a.account, &q, &mut op, T0, &mut a.rng, Some(&ok)).unwrap().0, RequestOutcome::ResendAck(ack));
+    assert_eq!(ran.get(), 1);
+}
+
+/// Orch's ruling 7985128225: the user's own acceptance of a request on a reusable link carries the
+/// caller's statement, which can name the session before it is made.
+#[test]
+fn the_callers_statement_is_committed_with_the_users_acceptance() {
+    use std::cell::Cell;
+    let mut a = Node::new("in-ans-a", 97);
+    let ran = Cell::new(0);
+    let ok = |_: &hp_store::sql::Transaction<'_>| {
+        ran.set(ran.get() + 1);
+        Ok(())
+    };
+    let fail = |_: &hp_store::sql::Transaction<'_>| Err(hp_store::sql::Error::InvalidQuery);
+    let (_, link, bundle) = invite(&mut a, InviteKind::Reusable, None);
+    let r = Node::new("in-ans-r", 98);
+    let who = r.account.account_id;
+    let q = make_request(&link, &bundle, &Req::from_node(&r, "R"), &mut TestRng::seeded(99));
+    let mut op = StubOpener { opened: 0 };
+    let id = match account::process_request(&mut a.store, &a.account, &q, &mut op, T0, &mut a.rng).unwrap().0 {
+        RequestOutcome::Stored { request_id, .. } => request_id,
+        other => panic!("{other:?}"),
+    };
+    let named = account::request_session(&a.store, &id).unwrap();
+    // a failing statement takes the acceptance with it: the request still waits for the user
+    assert!(account::accept_request_in(&mut a.store, &id, T0 + 1, &mut a.rng, Some(&fail)).is_err());
+    assert!(account::unproven(&a.store).unwrap().is_empty(), "rolled back with the statement");
+    let sessions = |a: &Node| a.store.conn().query_row("SELECT count(*) FROM session", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(sessions(&a), 0);
+    assert_eq!(account::request_session(&a.store, &id).unwrap(), named);
+    let (requester, sid, _) = account::accept_request_in(&mut a.store, &id, T0 + 1, &mut a.rng, Some(&ok)).unwrap();
+    assert_eq!((requester, sid), (who, named));
+    let claims = account::unproven(&a.store).unwrap();
+    assert_eq!((ran.get(), sessions(&a), claims.len(), claims[0].account), (1, 1, 1, who));
+    // nothing left to accept: the statement does not run
+    assert!(account::accept_request_in(&mut a.store, &id, T0 + 2, &mut a.rng, Some(&ok)).is_err());
+    assert_eq!(ran.get(), 1);
+}

@@ -302,6 +302,8 @@ fn cut_off_in(tx: &Transaction<'_>, a: &Id) -> Result<()> {
     tx.execute("DELETE FROM session_number WHERE account_id = ?1", [&a[..]])?;
     syncstore::drop_contact_state(tx, a)?;
     account::end_join(tx, a)?;
+    // now that no join under way needs it (M5a §7.7)
+    account::drop_pending(tx, a)?;
     mailbox_store::end_duty(tx, a)?;
     account::drop_claims(tx, a)
 }
@@ -676,6 +678,7 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
                 "INSERT INTO mailbox_own (slot, account_id, key_sealed, state, asked_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![slot, &acc[..], sealed, state, now_ms as i64],
             )?;
+            account::asked_anew(tx, *slot)?;
         }
         for ((c, to), (set, reintro)) in contacts.iter().zip(&contact_seals) {
             put_contact(tx, c, to, reintro.as_deref(), now_ms)?;
@@ -718,8 +721,7 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
     for a in block.iter().map(|b| &b.0).chain(&dropped) {
         mailbox_store::drop_owner_bucket(store, a);
     }
-    store.note_key_deletion();
-    store.checkpoint(now_ms)?;
+    store.checkpoint_or_owe(now_ms);
     Ok(RestoredV2 {
         manifest,
         old_aks_version: old_v,

@@ -193,11 +193,11 @@ fn encrypted_delete_then_checkpoint() {
     .unwrap();
     s.transaction(|tx, _| Ok(tx.execute("DELETE FROM session", [])?)).unwrap();
     s.note_key_deletion();
-    assert!(s.maybe_checkpoint(10_000).unwrap());
-    assert!(!s.maybe_checkpoint(10_500).unwrap(), "nothing new deleted");
+    assert!(s.maybe_checkpoint(10_000));
+    assert!(!s.maybe_checkpoint(10_500), "nothing new deleted");
     s.note_key_deletion();
-    assert!(!s.maybe_checkpoint(10_900).unwrap(), "rate limit: under one second");
-    assert!(s.maybe_checkpoint(11_000).unwrap());
+    assert!(!s.maybe_checkpoint(10_900), "rate limit: under one second");
+    assert!(s.maybe_checkpoint(11_000));
     assert_eq!(fs::metadata(dir.join(format!("{MAIN_DB}-wal"))).map(|m| m.len()).unwrap_or(0), 0);
     let n: i64 = s.conn().query_row("SELECT count(*) FROM session", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 0);
@@ -281,5 +281,42 @@ fn relay_quota_property() {
     let size = fs::metadata(dir.join(RELAY_DB)).unwrap().len();
     println!("relay puts {n}: stored {stored}, rejected {rejected}, evicted {evicted}; charged {used} B of cap {cap}; file {size} B");
     assert!(size <= cap + 1024 * 1024, "relay file {size} B exceeds cap + 1 MiB");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// M1a §2.9: the room kept for a full disk is random bytes, there once it is whole, and given back
+/// at once.
+#[test]
+fn the_reserve_takes_its_room_and_gives_it_back() {
+    let mut rng = TestRng::seeded(41);
+    let dir = tmpdir("reserve");
+    let mut vault = InMemoryVault::new(&mut rng);
+    let mut s = make(&dir, &mut vault, &mut rng);
+    let path = dir.join(hp_store::RESERVE_FILE);
+    let len = hp_wire::consts::STORE_RESERVE;
+    assert!(!s.has_reserve() && !s.free_reserve(), "none yet");
+    s.make_reserve(&mut rng).unwrap();
+    assert!(s.has_reserve());
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes.len() as u64, len);
+    let kinds = bytes.chunks(4096).collect::<std::collections::HashSet<_>>().len() as u64;
+    assert_eq!(kinds, len / 4096, "no page twice: nothing to compress");
+    assert!(s.free_reserve());
+    assert!(!path.exists() && !s.has_reserve());
+    // one that a stop cut off is none, and is made again
+    fs::write(&path, [1u8; 100]).unwrap();
+    assert!(!s.has_reserve() && !s.free_reserve());
+    assert!(!path.exists());
+    // no room: nothing is left of the attempt
+    #[cfg(feature = "insecure-plain-for-tests")]
+    {
+        s.fill_disk_for_test(true);
+        assert!(s.make_reserve(&mut rng).is_err_and(|e| e.is_full()));
+        assert!(!path.exists());
+        s.fill_disk_for_test(false);
+    }
+    s.make_reserve(&mut rng).unwrap();
+    drop(s);
+    assert!(Store::open(&dir, &mut vault, &mut NoAuth).unwrap().has_reserve(), "over a restart");
     let _ = fs::remove_dir_all(&dir);
 }

@@ -142,6 +142,7 @@ One directory per device installation:
 | `vault.bin` | the two wrapped blobs | `hp-wire` type `VaultFile`: `suite (1) ‖ fmt (1) ‖ device_len (2) ‖ device_blob ‖ account_len (2) ‖ account_blob`; each blob 1–512 B. Written atomically: temp file, `fsync`, rename, `fsync` of the directory. |
 | `hushpeer.db` (+ `-wal`, `-shm`) | main database, key `db_key` | SQLCipher 4 |
 | `relay.db` (+ `-wal`, `-shm`) | relay store, key `relay_db_key` | SQLCipher 4 |
+| `reserve.bin` | room for a full disk (§2.9) | `STORE_RESERVE` random bytes, no content |
 
 File names are fixed ⚑. The relay store can be wiped by deleting `relay.db*`, and is recreated empty on the next open.
 
@@ -189,6 +190,7 @@ Every pragma that returns a value is read back, and a mismatch is `StoreError::C
 - Deleting a message key, a skipped key, a session or any sealed column runs inside the transaction that makes it obsolete.
 - `secure_delete` overwrites the freed content in the database pages.
 - WAL frames holding the old page images are removed by the next checkpoint. `hp-store` runs `PRAGMA wal_checkpoint(TRUNCATE)` after every transaction that deleted key material, at most once per second, and on close ⚑. The rate limit keeps a burst of deletions from costing one checkpoint each.
+- **A checkpoint that fails** does not undo the commit before it, which counts (`synchronous = FULL`). It stays owed: it is tried again with the next commit, at least one second later, until one works, and a store that is opened always owes one, since the log may hold what a failed one left there. The app is told once that deleted keys and texts may still lie in the log (orch, issue #1, 7975627787).
 - Tests as in Q7.
 
 ### 2.8 Transactions and "persist before send"
@@ -196,6 +198,16 @@ Every pragma that returns a value is read back, and a mismatch is `StoreError::C
 - `Store::transaction(|tx| …)` is the only way to write. One message's ratchet state, body, graph edges, deleted keys and outgoing bundles are one transaction.
 - Outgoing bundles are written to `outbox` in that transaction and released by the driver only after the commit returns (M1b §8).
 - The receive path commits a burst of incoming messages in one transaction and acknowledges after the commit (answer 9).
+
+### 2.9 A full disk
+
+(orch, issue #1, 7975627787 and 7978219974; *built 2026-12-27,* `hp-store` `reserve.rs`; what the node does with it is in M3 §5.2.)
+
+- **Why.** A delete needs room as well: `secure_delete` writes each page that it clears into the WAL first.
+- **The reserve.** `reserve.bin` holds `STORE_RESERVE` (4 MiB) of random bytes, synced: a file system that compresses, or keeps empty blocks as holes, would give zeros no room. It is made only if the disk has room for two, so that the disk isn't full again at the next commit.
+- **Its use.** A step's commit or a checkpoint that finds the disk full deletes the file and is tried once more. So does opening the databases, which needs some room for the WAL's index. The node then tries every `STORE_RESERVE_EVERY` to make the file again.
+- **What removes a lot goes in parts.** One commit takes the texts of at most `EXPIRE_PER_COMMIT` expired messages, or `EXPIRE_BYTES_PER_COMMIT` of them; the next ones follow at once. Each part is a state that is fine to stop in.
+- **Limits.** A delete frees pages inside the database file, which doesn't shrink, so the disk gets no space back from it. With the reserve used up as well, every write waits. A start on a full disk without a reserve can't open the databases.
 
 ---
 
@@ -596,6 +608,7 @@ After a restore, a new manifest that omits all old devices makes contacts drop t
   - *When it goes again:* the upkeep (once a minute) sends it again to that device only, unchanged, so with the same id (as M5a §4.5 rule B does), once no outbox row of it is left, so at most once in `BUNDLE_MAX_LIFETIME`. The first time it does so by itself. After that, only if the device has shown since the last sending that it is there: a message of it opened, or a link with it was bound. So an account that is gone for good gets each object twice.
   - *After everything else* (orch, 7989174512)*:* these further sendings are up to about 90 bundles, and they become due just when a device comes back. So they are built one bundle at a time, each only while no other outbox row waits to be built and no other postage is minted or due (M4 §15.15, §15.16). A message written meanwhile waits for one bundle at most. The first sending goes as any other object.
   - *What others can see:* no more than of the weekly record or a new manifest today, which go to the same tags in the same envelopes. Over a bound link they go on that link alone. A sending that follows a sign of the device goes at the upkeep's next minute, not with the answer to it.
+  - *A new contact whose address key set isn't here yet* (in place, 2026-12-26; orch's ruling of 2026-12-23). Everything goes to it under its reply tag (§6.6), which it listens on only until it has this account's first manifest and prekey record (M4 §15.14, Fix 4). So a manifest, a record or a key set published after that (a device linked, one revoked) is not heard. When its key set comes, each of these that has no ack yet, or is still being built, goes at once under the tags of that set, in the envelopes it had, by the rule of M1b §6.7. The receipts are the net below, and send nothing beside it, since the outbox rows are still there. What had run out by then (72 h) goes by the receipts, at the upkeep's next minute. *Provisional, for orch:* the ruling had a fresh sending of what stands then, by a mark in `identity_due`. The cover came after it and moves the rows themselves, so a mark would send everything twice. With two manifests in between both arrive, and the newer counts (§5.3).
   - *Not covered:* an own other device (it gets records by sync, M5a §4.4).
 - **A record that ran out** (orch, 7972740741): `SPK_ROTATION` + `SPK_GRACE` (14 days) after its `created_at`, a device that was on since has deleted the secret. Only the session rule (M5a §2.5 step 6) looks at this: it sends no setup under such a record. The cost: a device that was off for longer still has the secret and could have opened one; it gets its setup when its newer record comes. Nothing else checks a stored record's age.
 - Acceptance (identity, brief item 4) over simulated time:
