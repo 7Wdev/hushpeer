@@ -2410,6 +2410,8 @@ impl Engine {
                                 let mut r = OutRow::bare(f);
                                 r.kind = 3;
                                 r.tag0 = Some(lan);
+                                // no receiver can make it (M1b §6.7): for `call_links_back`
+                                r.ack_secret = Some(*SecretBytes::<16>::random(rng).expose_secret());
                                 r.expiry_ms = now + outbound::LIFETIME_MS;
                                 live.out.push(r);
                             }
@@ -6332,6 +6334,9 @@ impl Live {
     /// Whether the keys may go (the receipt is recorded, or the user waits no longer), and what it
     /// waits for, when that is news for the app.
     fn leave_step(&mut self, now: u64, rng: &mut dyn CryptoRng) -> (bool, Option<(leave::Waiting, bool)>) {
+        if self.leave.is_some() {
+            self.call_links_back(now, rng);
+        }
         let Some(l) = self.leave.as_ref() else { return (false, None) };
         if l.erase || leave::confirmed(&self.store).unwrap_or(false) {
             return (true, None);
@@ -6385,6 +6390,28 @@ impl Live {
             }
         }
         (false, news)
+    }
+
+    /// M5a §3.4: the bundles of this device's links, which travel for up to three days on their LAN
+    /// tags (M3 §5.6), name it as the device to set up with. A leaving device gives their acks itself:
+    /// they end wherever the acks come, and a joiner gets the bundle of the device that took the link
+    /// over. A row goes with the commit after its ack; one still to be built has its turn at a later
+    /// tick, and after a stop the rows left are done again.
+    fn call_links_back(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        type R = (Vec<u8>, [u8; 8], Vec<u8>);
+        let rows: Vec<R> = self
+            .store
+            .conn()
+            .prepare_cached("SELECT envelope, tag0, ack_secret_sealed FROM outbox WHERE kind = 3 AND bundle IS NOT NULL AND tag0 IS NOT NULL AND ack_secret_sealed IS NOT NULL")
+            .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        for (env, tag0, sealed) in rows {
+            let secret = self.store.sealer().open("outbox", "ack_secret_sealed", &h16(&env), &sealed).ok().and_then(|v| <[u8; 16]>::try_from(v.expose_secret()).ok());
+            if let Some(s) = secret {
+                let outs = self.router.step(RIn::OracleAck { ack_secret: ack_tag(&s, &tag0) }, now, rng);
+                self.handle_router(outs, now, rng);
+            }
+        }
     }
 
     /// M5a §3.4: own device `leaver`'s manifest revokes itself. Its receipts are sealed in the session

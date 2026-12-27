@@ -866,6 +866,50 @@ fn a_restart_while_waiting_goes_on() {
     w.end();
 }
 
+/// The bundles of E's links travel for three days on their LAN tags, and one names E as the device
+/// to set up with. When E leaves it acknowledges them itself, so they go wherever they are carried,
+/// also after a stop, and nobody sets up with a device that is gone. Not before the leave.
+#[test]
+fn a_leaver_calls_the_bundles_of_its_links_back() {
+    let mut w = world("lv-links", 125);
+    for reusable in [true, false] {
+        w.e.command(7, Command::CreateInvite { reusable });
+        w.e.step(NOW);
+    }
+    let tags: Vec<[u8; 8]> = account::open_invites(w.e.store()).unwrap().into_iter().filter_map(|i| i.2).collect();
+    assert_eq!(tags.len(), 2);
+    let commits = |w: &mut World| -> Vec<[u8; 8]> {
+        let c = w.e.store().conn();
+        let mut st = c.prepare("SELECT bundle FROM outbox WHERE kind = 3").unwrap();
+        st.query_map([], |r| r.get::<_, Option<Vec<u8>>>(0)).unwrap().flatten().map(|b| Bundle::decode(&b.expect("built")).unwrap().tags()[4]).collect()
+    };
+    let end = Instant::now() + Duration::from_secs(600);
+    while w.e.store().conn().query_row("SELECT count(*) FROM outbox WHERE kind = 3 AND bundle IS NULL", [], |r| r.get::<_, i64>(0)).unwrap() > 0 {
+        assert!(Instant::now() < end, "not built");
+        match w.e.inputs.try_recv() {
+            Ok(i) => {
+                w.e.eng.input(i);
+                w.e.eng.commit_and_release();
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    w.e.step(NOW);
+    let all = commits(&mut w);
+    assert!(all.len() > 2);
+    let knows = |w: &World, c: &[u8; 8]| w.e.eng.live.as_ref().unwrap().router.knows_ack(c);
+    assert!(!all.iter().any(|c| knows(&w, c)), "an open link's bundles stay");
+    w.leaves();
+    w.restart(false, NOW + 1000);
+    // after a start the router gets the own bundles with a commit, and their acks a tick later
+    for k in 1..=3 {
+        w.e.step(NOW + k * 1000);
+    }
+    assert!(all.iter().all(|c| knows(&w, c)), "each has its ack, which goes to every neighbour");
+    assert!(commits(&mut w).is_empty(), "and E has none left");
+    w.end();
+}
+
 /// A receipt of N for each day of `LEAVE_RECEIPT_DAYS`, each with its own tag and bytes. E is off
 /// while the first ones come: back on day 3 it finds one that still travels. Back on day 20 there is
 /// none, it goes on waiting and says so, and the one of day 29 ends it.
