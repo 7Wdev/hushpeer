@@ -321,6 +321,14 @@ pub const BLOCKED_INPUTS_MAX: usize = 256;
 /// Bundles that came while the storage was blocked and are opened in one step afterwards (M3 §5.2).
 /// Implementation.
 pub const GIVEN_PER_STEP: usize = 64;
+/// The room kept for a full disk (M1a §2.9), for what removes something then. Implementation.
+pub const STORE_RESERVE: u64 = 4 * MIB;
+/// How often it is tried to make it, while it is missing. Implementation.
+pub const STORE_RESERVE_EVERY: Duration = Duration::from_secs(30);
+/// Expired messages whose texts go in one commit, and how many bytes of texts: it must fit into
+/// `STORE_RESERVE` (M1a §2.9). The rest goes with the next ones. Implementation.
+pub const EXPIRE_PER_COMMIT: usize = 64;
+pub const EXPIRE_BYTES_PER_COMMIT: usize = 512 * KIB as usize;
 /// Incomplete fragmented objects pending per device (M1b §6.4).
 pub const FRAGMENT_OBJECTS_MAX: u32 = 64;
 /// Of those, at most from the devices of one account over bound links, and from each other link

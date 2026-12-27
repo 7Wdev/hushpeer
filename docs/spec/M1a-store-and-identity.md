@@ -142,6 +142,7 @@ One directory per device installation:
 | `vault.bin` | the two wrapped blobs | `hp-wire` type `VaultFile`: `suite (1) ‖ fmt (1) ‖ device_len (2) ‖ device_blob ‖ account_len (2) ‖ account_blob`; each blob 1–512 B. Written atomically: temp file, `fsync`, rename, `fsync` of the directory. |
 | `hushpeer.db` (+ `-wal`, `-shm`) | main database, key `db_key` | SQLCipher 4 |
 | `relay.db` (+ `-wal`, `-shm`) | relay store, key `relay_db_key` | SQLCipher 4 |
+| `reserve.bin` | room for a full disk (§2.9) | `STORE_RESERVE` random bytes, no content |
 
 File names are fixed ⚑. The relay store can be wiped by deleting `relay.db*`, and is recreated empty on the next open.
 
@@ -197,6 +198,16 @@ Every pragma that returns a value is read back, and a mismatch is `StoreError::C
 - `Store::transaction(|tx| …)` is the only way to write. One message's ratchet state, body, graph edges, deleted keys and outgoing bundles are one transaction.
 - Outgoing bundles are written to `outbox` in that transaction and released by the driver only after the commit returns (M1b §8).
 - The receive path commits a burst of incoming messages in one transaction and acknowledges after the commit (answer 9).
+
+### 2.9 A full disk
+
+(orch, issue #1, 7975627787 and 7978219974; *built 2026-12-27,* `hp-store` `reserve.rs`; what the node does with it is in M3 §5.2.)
+
+- **Why.** A delete needs room as well: `secure_delete` writes each page that it clears into the WAL first.
+- **The reserve.** `reserve.bin` holds `STORE_RESERVE` (4 MiB) of random bytes, synced: a file system that compresses, or keeps empty blocks as holes, would give zeros no room. It is made only if the disk has room for two, so that the disk isn't full again at the next commit.
+- **Its use.** A commit or a checkpoint that finds the disk full deletes the file and is tried once more. So does opening the databases, which needs some room for the WAL's index. The node then tries every `STORE_RESERVE_EVERY` to make the file again.
+- **What removes a lot goes in parts.** One commit takes the texts of at most `EXPIRE_PER_COMMIT` expired messages, or `EXPIRE_BYTES_PER_COMMIT` of them; the next ones follow at once. Each part is a state that is fine to stop in.
+- **Limits.** A delete frees pages inside the database file, which doesn't shrink, so the disk gets no space back from it. With the reserve used up as well, every write waits. A start on a full disk without a reserve can't open the databases.
 
 ---
 

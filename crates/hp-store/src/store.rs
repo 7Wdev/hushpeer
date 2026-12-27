@@ -15,6 +15,7 @@ use crate::db::{self, Sync, MAIN_CACHE_KIB, RELAY_CACHE_KIB};
 use crate::error::StoreError;
 use crate::files::{sync_dir, write_atomic};
 use crate::relay::RelayStore;
+use crate::reserve;
 use crate::schema::{migrate, Db};
 use crate::seal::ColumnSealer;
 use crate::Result;
@@ -34,6 +35,8 @@ pub struct Store {
     sealer: ColumnSealer,
     vault_file: VaultFile,
     owed: Checkpoint,
+    #[cfg(feature = "insecure-plain-for-tests")]
+    pub(crate) full_for_test: bool,
 }
 
 /// The checkpoint owed after a deletion of key material (M1a spec §2.7).
@@ -145,7 +148,7 @@ impl Store {
         };
         write_atomic(&tmp.join(VAULT_FILE), &vault_file.encode().map_err(|_| StoreError::Corrupt("vault blob size"))?)?;
         let (main, relay, sealer) = open_dbs(&tmp, &dmk, RELAY_STORE_DEFAULT)?;
-        let store = Store { dir: tmp, main, relay, sealer, vault_file, owed: Checkpoint::owed() };
+        let store = Store { dir: tmp, main, relay, sealer, vault_file, owed: Checkpoint::owed(), #[cfg(feature = "insecure-plain-for-tests")] full_for_test: false };
         Ok(PendingStore { store, final_dir: dir.to_path_buf(), dmk, auk })
     }
 
@@ -170,8 +173,12 @@ impl Store {
         }
         let vault_file = VaultFile::decode(&fs::read(&vf_path)?).map_err(|_| StoreError::Corrupt("vault.bin"))?;
         let dmk = vault.unwrap(VaultSlot::Device, &vault_file.device_blob, auth)?;
-        let (main, relay, sealer) = open_dbs(dir, &dmk, relay_cap)?;
-        Ok(Store { dir: dir.to_path_buf(), main, relay, sealer, vault_file, owed: Checkpoint::owed() })
+        // even opening takes some room (the WAL's index): on a full disk the reserve's (§2.9)
+        let (main, relay, sealer) = match open_dbs(dir, &dmk, relay_cap) {
+            Err(e) if e.is_full() && reserve::give_up(dir) => open_dbs(dir, &dmk, relay_cap)?,
+            r => r?,
+        };
+        Ok(Store { dir: dir.to_path_buf(), main, relay, sealer, vault_file, owed: Checkpoint::owed(), #[cfg(feature = "insecure-plain-for-tests")] full_for_test: false })
     }
 
     pub fn dir(&self) -> &Path {
@@ -284,7 +291,7 @@ impl Store {
         migrate(&mut relay, Db::Relay)?;
         let col_key = SecretBytes::<32>::random(rng);
         let vault_file = VaultFile { device_blob: vec![0], account_blob: vec![0] };
-        Ok(Store { dir: dir.to_path_buf(), main, relay: RelayStore::new(relay, RELAY_STORE_DEFAULT)?, sealer: ColumnSealer::new(col_key), vault_file, owed: Checkpoint::owed() })
+        Ok(Store { dir: dir.to_path_buf(), main, relay: RelayStore::new(relay, RELAY_STORE_DEFAULT)?, sealer: ColumnSealer::new(col_key), vault_file, owed: Checkpoint::owed(), #[cfg(feature = "insecure-plain-for-tests")] full_for_test: false })
     }
 
     /// Test-only: an unencrypted main database with every other setting identical (M1a spec Q7).
@@ -337,7 +344,7 @@ impl PendingStore {
         let parent = final_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         sync_dir(parent)?;
         let (main, relay, sealer) = open_dbs(&final_dir, &copy(&dmk), RELAY_STORE_DEFAULT)?;
-        Ok(Store { dir: final_dir, main, relay, sealer, vault_file, owed: Checkpoint::owed() })
+        Ok(Store { dir: final_dir, main, relay, sealer, vault_file, owed: Checkpoint::owed(), #[cfg(feature = "insecure-plain-for-tests")] full_for_test: false })
     }
 }
 
