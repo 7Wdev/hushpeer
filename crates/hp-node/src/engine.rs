@@ -1983,7 +1983,9 @@ impl Engine {
                 // send it: only what a session opens now is taken (`deliver_flow`), and frames
                 // that none opens are limited
                 if let Ok(Frame::Flow(body)) = Frame::decode(FrameSize::M, &plain[..]) {
-                    let proven = live.bound.contains_key(&id) || live.repair.is_own_link(id);
+                    // what comes in one step with the value that proves the link too: it is bound
+                    // after the step's commit
+                    let proven = live.bound.contains_key(&id) || live.repair.is_own_link(id) || live.exchange.agreed(id);
                     // M4 §15.15: on a link that is not, the peer's offer and its answer alone
                     let read = live.exchange.came(id, now) || proven;
                     // each of these two has a commit, whatever becomes of it, and also when it isn't
@@ -4469,6 +4471,14 @@ impl Live {
             if peer == self.account.account_id || !self.may_be_bound(&key) || self.exchange.flooder(&key) || hit.is_some_and(|l| self.exchange.barred(l)) {
                 continue;
             }
+            // a device that has bound the link sends no stamped value of it: it lost the binding
+            if let Some(l) = hit
+                && arrived.is_some()
+                && self.bound.get(&l) == Some(&key)
+                && self.exchange.say_again(l)
+            {
+                self.hinted.remove(&(peer, l));
+            }
             if let Some(l) = hit
                 && self.bound.insert(l, key) != Some(key)
             {
@@ -4549,7 +4559,7 @@ impl Live {
             let gone: BTreeSet<[u8; 32]> = accs.into_iter().filter(|a| self.dev.blocked.contains(a) || (!self.dev.known.iter().any(|k| k.account == *a) && !self.in_first_contact(a))).collect();
             self.hinted.retain(|(a, _)| !gone.contains(a));
         }
-        let keys: BTreeSet<DevKey> = self.bound.values().chain(self.lost_bound.values().map(|(k, _)| k)).chain(self.node_of.keys()).chain(self.contact_node.keys()).copied().collect();
+        let keys: BTreeSet<DevKey> = self.bound.values().chain(self.lost_bound.values().map(|(k, _)| k)).chain(self.node_of.keys()).chain(self.contact_node.keys()).copied().chain(self.exchange.told()).collect();
         let gone: BTreeSet<DevKey> = keys.into_iter().filter(|k| !self.may_be_bound(k)).collect();
         if gone.is_empty() {
             return;
@@ -4559,6 +4569,7 @@ impl Live {
         self.lost_bound.retain(|_, (k, _)| !gone.contains(k));
         self.node_of.retain(|k, _| !gone.contains(k));
         self.contact_node.retain(|k, _| !gone.contains(k));
+        self.exchange.forget(&gone);
         self.hinted.retain(|(a, l)| !(links.contains(l) && gone.iter().any(|k| k.0 == *a)));
         for (ls, _) in self.direct_rows.values_mut() {
             if ls.iter().any(|l| !links.contains(l)) {

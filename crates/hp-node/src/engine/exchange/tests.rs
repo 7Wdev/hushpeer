@@ -1215,3 +1215,124 @@ fn a_device_that_floods_is_barred_on_every_link_for_ten_minutes() {
     n.run(TICK);
     assert!(!n.live(B).exchange.flooder(&a));
 }
+
+impl Net {
+    /// As `resume`, but all that waited is read in one step of the engine, as `Engine::run` takes up
+    /// to 256 inputs for one commit.
+    fn resume_at_once(&mut self, i: usize) {
+        let now = self.now();
+        for (id, pt) in self.paused[i].take().unwrap() {
+            let n = if i == A { &mut self.p.e } else { &mut self.p.m };
+            n.e.link(LinkEvent::Frame { id, plain: Box::new(pt.try_into().unwrap()) }, now);
+        }
+        self.carry();
+    }
+    /// The clocks of both are set back by `ms`.
+    fn set_back(&mut self, ms: u64) {
+        self.p.clock.0.fetch_sub(ms, Ordering::Relaxed);
+        self.up_ms.values_mut().for_each(|t| *t -= ms);
+    }
+}
+
+/// B's value and what B sends right behind it on the link come to A in one step, before the commit
+/// that binds the link at A. Whoever proved the link is read there, past the two frames of a link that
+/// isn't proven.
+#[test]
+fn what_comes_in_one_step_with_the_peers_value_is_read() {
+    let mut n = Net::new("ex-behind", 1_060);
+    let (a, b) = (n.key(A), n.key(B));
+    // B's offer is made up, so its answer brings its value
+    let now = n.now();
+    n.live(B).exchange.offered(a, true, NODE_X, now);
+    n.up(7, LinkKind::Lan);
+    n.run(1_000);
+    assert_eq!((n.told(A, 7), n.told(B, 7)), (Some(b), None));
+    n.pause(A);
+    n.run(1_000);
+    assert_eq!(n.bound(B), vec![(7, a)], "control: B may use it");
+    n.types(B, true);
+    n.types(B, false);
+    n.types(B, true);
+    n.resume_at_once(A);
+    assert_eq!(n.bound(A), vec![(7, b)]);
+    assert!(n.live(A).typing_rx.contains_key(&b.0), "all three are read");
+    // but not once the link has lost its binding
+    n.types(B, false);
+    assert!(!n.live(A).typing_rx.contains_key(&b.0));
+    n.live(A).handle_router(vec![ROut::Event(RouteEvent::Flooded { link: 7 })], 0, &mut TestRng::seeded(1));
+    n.carry();
+    n.types(B, true);
+    assert!(n.bound(A).is_empty() && !n.live(A).typing_rx.contains_key(&b.0));
+}
+
+/// A message without postage waits for its ack by the clock, and a lost link for its replacement: not
+/// longer when the clock is set back.
+#[test]
+fn a_clock_set_back_does_not_hold_a_message_without_postage() {
+    let (mut n, mut w) = bound_pair("ex-clock-2", 1_070, LinkKind::Internet);
+    let b = n.key(B);
+    n.lost = true;
+    n.says(&mut w, A, "lost");
+    n.lost = false;
+    assert!(n.unstamped(A) > 0);
+    let now = n.now();
+    n.live(A).lost_bound.insert(99, (b, now));
+    n.set_back(2 * HOUR);
+    n.run(REBIND_MS + 2 * TICK);
+    let now = n.now();
+    assert!(n.live(A).lost_bound.values().all(|(_, t)| *t <= now));
+    n.run(STAMP_LATER_MS);
+    w.done(&mut n);
+    assert_eq!(n.unstamped(A), 0, "it has its postage");
+    assert!(n.live(A).lost_bound.is_empty());
+}
+
+/// B is blocked, unblocked and joins again, while its link to A stays up all the time: the link was
+/// proven before, and is bound again at both ends, not at one.
+#[test]
+fn a_contact_that_joins_again_on_the_same_link_is_bound_at_both_ends() {
+    for (k, inviter) in [A, B].into_iter().enumerate() {
+        let (mut n, mut w) = bound_pair(&format!("ex-rejoin-{k}"), 1_080 + 10 * k as u64, LinkKind::Lan);
+        let (a, b) = (n.key(A), n.key(B));
+        // what the pair still had to say is said
+        for _ in 0..4 {
+            n.run(2_000);
+            w.done(&mut n);
+        }
+        let mut told = [n.listen(A), n.listen(B)];
+        let conv = ConvId(conv_of(&b.0));
+        n.side(A).e.input(EngineInput::Command(1, Command::Block { conv }));
+        n.carry();
+        assert!(n.bound(A).is_empty() && n.far.contains_key(&(A, 7)), "control: a stranger's, and up");
+        n.side(A).e.input(EngineInput::Command(2, Command::Unblock { conv }));
+        n.carry();
+        n.side(inviter).e.input(EngineInput::Command(3, Command::CreateInvite { reusable: false }));
+        n.carry();
+        let link = std::iter::from_fn(|| told[inviter].try_recv().ok()).find_map(|e| if let Event::InviteCreated { link, .. } = e { Some(link) } else { None }).unwrap();
+        n.side(1 - inviter).e.input(EngineInput::Command(4, Command::OpenInvite { link }));
+        // no tick while postage is sought: that takes no time here
+        let busy = |n: &mut Net, i| {
+            let l = n.live(i);
+            !(l.building.is_empty() && l.stamping.is_empty() && l.pending_requests.is_empty())
+        };
+        let (from, end) = (n.now(), std::time::Instant::now() + std::time::Duration::from_secs(120));
+        while n.now() < from + 15_000 && std::time::Instant::now() < end {
+            for i in [A, B] {
+                while let Ok(x) = w.0[i].try_recv() {
+                    n.side(i).e.input(x);
+                    n.side(i).e.commit_and_release();
+                }
+            }
+            if busy(&mut n, A) || busy(&mut n, B) {
+                n.carry();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            } else {
+                n.run(TICK);
+            }
+        }
+        assert_eq!((n.bound(A), n.bound(B)), (vec![(7, b)], vec![(7, a)]), "inviter {inviter}");
+        for (i, k) in [(A, b), (B, a)] {
+            assert!(n.live(i).contacts.contains_key(&k.0), "{inviter} invited, and each has the other's identity");
+        }
+    }
+}

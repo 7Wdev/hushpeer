@@ -72,6 +72,8 @@ struct OnLink {
     /// When the device that this link is bound to last showed that it has the link bound too
     /// (`Exchange::shown`), at first when it was bound here.
     shown_ms: u64,
+    /// This end's value went once more, to a device that had lost its binding (`say_again`).
+    again: bool,
 }
 
 /// One of this end's two frames.
@@ -101,7 +103,7 @@ struct Wait {
 
 impl Exchange {
     pub(super) fn up(&mut self, link: u64, peer: [u8; 32], lan: bool, now: u64) {
-        self.links.insert(link, OnLink { peer, lan, up_ms: now, offer: Turn::default(), answer: Turn::default(), came: 0, offer_came_ms: None, theirs: None, ours: None, barred: false, shown_ms: now });
+        self.links.insert(link, OnLink { peer, lan, up_ms: now, offer: Turn::default(), answer: Turn::default(), came: 0, offer_came_ms: None, theirs: None, ours: None, barred: false, shown_ms: now, again: false });
     }
 
     pub(super) fn down(&mut self, link: u64) {
@@ -154,6 +156,35 @@ impl Exchange {
         self.links.get(&link).is_some_and(|l| l.ours.is_some_and(|k| &k.0 == peer && l.theirs.is_some_and(|t| t.0 == k)))
     }
 
+    /// Whether both ends' values of `link` have gone, and the link has not lost its binding since: the
+    /// commit of this step binds it, if it is not bound yet.
+    pub(super) fn agreed(&self, link: u64) -> bool {
+        self.links.get(&link).is_some_and(|l| !l.barred && l.agreed().is_some_and(|b| !self.flooder(&(b.0, b.1))))
+    }
+
+    /// The devices whose value of a link has come, or that have this end's.
+    pub(super) fn told(&self) -> impl Iterator<Item = DevKey> + '_ {
+        self.links.values().flat_map(|l| [l.ours, l.theirs.map(|t| t.0)]).flatten()
+    }
+
+    /// These devices lost their bindings: what went and came with them on links that stay up counts
+    /// no more, so that a later first contact sends it again.
+    pub(super) fn forget(&mut self, gone: &BTreeSet<DevKey>) {
+        for l in self.links.values_mut() {
+            l.ours = l.ours.filter(|k| !gone.contains(k));
+            l.theirs = l.theirs.filter(|t| !gone.contains(&t.0));
+        }
+    }
+
+    /// The device that `link` is bound to here asks for this end's value again. It gets it once in the
+    /// link's life, or two ends could go on asking each other.
+    pub(super) fn say_again(&mut self, link: u64) -> bool {
+        let Some(l) = self.links.get_mut(&link).filter(|l| !l.again) else { return false };
+        l.again = true;
+        l.ours = None;
+        true
+    }
+
     pub(super) fn bar(&mut self, link: u64) {
         if let Some(l) = self.links.get_mut(&link) {
             l.barred = true;
@@ -200,8 +231,8 @@ impl Exchange {
     }
 
     /// A clock that was set back: every time goes back with it, so that no frame waits for the time
-    /// up to where the clock was.
-    fn follow(&mut self, now: u64) {
+    /// up to where the clock was. Returns by how much.
+    fn follow(&mut self, now: u64) -> u64 {
         let back = self.at_ms.saturating_sub(now);
         self.at_ms = now;
         self.flooders.retain(|_, at| {
@@ -209,7 +240,7 @@ impl Exchange {
             now < at.saturating_add(ms(TOKEN_FLOOD_BAR))
         });
         if back == 0 {
-            return;
+            return 0;
         }
         for l in self.links.values_mut() {
             l.up_ms = l.up_ms.saturating_sub(back);
@@ -221,6 +252,7 @@ impl Exchange {
         for w in self.waits.values_mut() {
             w.at_ms = w.at_ms.saturating_sub(back);
         }
+        back
     }
 }
 
@@ -269,7 +301,12 @@ impl Turn {
 impl Live {
     /// The frames whose time has come, and those to be made now for later.
     pub(super) fn exchange_tick(&mut self, now: u64, rng: &mut dyn CryptoRng) {
-        self.exchange.follow(now);
+        let back = self.exchange.follow(now);
+        if back != 0 {
+            // so do the waits for an ack and for a lost link's replacement
+            let times = self.direct_rows.values_mut().map(|(_, at)| at).chain(self.lost_bound.values_mut().map(|(_, at)| at));
+            times.for_each(|at| *at = at.saturating_sub(back).min(now));
+        }
         let links: Vec<u64> = self.exchange.links.keys().copied().collect();
         for id in links {
             let Some(l) = self.exchange.links.get_mut(&id) else { continue };
