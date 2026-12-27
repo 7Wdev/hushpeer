@@ -1146,6 +1146,7 @@ impl Device {
     }
 
     /// The transaction that should have written `rows` failed: they come before what changed since.
+    #[cfg(feature = "store")]
     pub(crate) fn give_rows_back(&mut self, mut rows: Vec<RowChange>) {
         rows.append(&mut self.rows);
         self.rows = rows;

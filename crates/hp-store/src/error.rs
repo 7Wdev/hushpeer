@@ -40,6 +40,20 @@ impl StoreError {
             _ => false,
         }
     }
+
+    /// The storage refused it (a full disk, a file that can't be written or read, a lock): nothing
+    /// of the transaction is stored, and the same one can work later. A row that breaks a
+    /// constraint, or that can't be read, is none of these.
+    pub fn is_storage(&self) -> bool {
+        use rusqlite::ErrorCode as C;
+        match self {
+            Self::Sql(rusqlite::Error::SqliteFailure(e, _)) => {
+                matches!(e.code, C::DiskFull | C::SystemIoFailure | C::ReadOnly | C::CannotOpen | C::PermissionDenied | C::DatabaseBusy | C::DatabaseLocked | C::OutOfMemory)
+            }
+            Self::Io(_) => true,
+            _ => false,
+        }
+    }
 }
 
 impl core::fmt::Display for StoreError {

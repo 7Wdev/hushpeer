@@ -13,6 +13,7 @@ use hp_identity::account;
 use hp_identity::mailbox_store::{self, AnswerOutcome, AskOutcome, ChoiceMemory};
 use hp_identity::syncrepair::{RepairMemory, SyncHashKey};
 use hp_identity::syncstore::{self, Effect, OwnDevices};
+use hp_store::sql::params;
 use hp_store::{BucketKind, PutPolicy};
 use hp_wire::consts::{MAILBOXES_MAX, MAILBOX_QUOTA_PER_OWNER};
 use hp_wire::sync::{MailboxAnswer, MailboxAsk, MailboxRelease, OpId, SyncBody, SyncOp};
@@ -1036,6 +1037,90 @@ fn accepted_ms(m: &Me, c: &Acc) -> u64 {
     m.n.store.conn().query_row("SELECT accepted_ms FROM mailbox_duty WHERE owner = ?1", [&c[..]], |r| r.get::<_, i64>(0)).unwrap() as u64
 }
 
+/// Rows of `identity_pending` (M5a §7.7) as the node writes them, of `peer`.
+fn put_waiting(m: &Me, id: i64, op: i64, peer: &Acc, ct: u8, sends: i64) {
+    m.n.store
+        .conn()
+        .execute("INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed, sends) VALUES (?1, ?2, ?3, ?4, x'01', ?5)", params![id, op, &peer[..], ct, sends])
+        .unwrap();
+}
+
+fn waiting(m: &Me) -> Vec<i64> {
+    let mut st = m.n.store.conn().prepare("SELECT id FROM identity_pending ORDER BY id").unwrap();
+    st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+}
+
+/// M5a §7.7: an answer that still waits for its op answers the ask that was out when it came. A
+/// newer ask, with another key, ends it: by a rotation, by a revocation, by a choice, or by another
+/// own device's. The same ask heard again from an own device leaves it.
+#[test]
+fn a_waiting_answer_goes_with_a_newer_ask_and_not_with_the_same_one() {
+    use hp_wire::session::ctype::{MAILBOX_ANSWER, MAILBOX_ASK};
+    let mut m = me("mbs-wait", 320);
+    let now_h = T0 / HOUR + 100;
+    six(&mut m, now_h);
+    let now = now_h * HOUR;
+    let mut mem = ChoiceMemory::default();
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+    let (a, slot) = (out.asks[0].0, out.asks[0].1.slot);
+    let b = out.asks[1].0;
+    let other = [0x5E; 16];
+    m.own.current.push(other);
+    let op = |m: &mut Me, key: SecretKey32, counter: u64| {
+        let row = hp_wire::devrecord::MailboxOwn { slot, account_id: a, key, state: 1, asked_ms: now, listen_until_epoch: None };
+        let op = SyncOp { id: OpId { counter, device_id: other }, body: SyncBody::MailboxChoice(row) };
+        syncstore::receive(&mut m.n.store, &m.hk, &m.own, &mut RepairMemory::default(), other, &op.encode().unwrap(), None, now + 1, &mut m.n.rng).unwrap();
+    };
+    put_waiting(&m, 1, 4, &a, MAILBOX_ANSWER, 0);
+    put_waiting(&m, 2, 4, &b, MAILBOX_ANSWER, 0);
+    put_waiting(&m, 3, 4, &a, MAILBOX_ASK, 0);
+    let same = SecretKey32::from_bytes(*out.asks[0].1.key.expose_secret());
+    op(&mut m, same, 1_000);
+    assert_eq!(waiting(&m), [1, 2, 3], "the same ask");
+    op(&mut m, key(0x77), 1_001);
+    assert_eq!(waiting(&m), [2, 3], "asked anew by another own device: a's answer alone");
+    // a rotation asks all of them with new keys
+    m.n.store.conn().execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = 1 WHERE id = 1", []).unwrap();
+    account::rotation_tick(&mut m.n.store, &m.n.account, now + 2, &mut m.n.rng).unwrap().expect("rotates");
+    assert_eq!(waiting(&m), [3]);
+    // a choice that gives b's slot away and takes b again
+    put_waiting(&m, 4, 4, &b, MAILBOX_ANSWER, 0);
+    syncstore::remove_contact_with_op(&mut m.n.store, &m.n.account, &a, now + 3, &mut m.n.rng).unwrap();
+    assert_eq!(waiting(&m), [4], "what waits of a removed contact goes with it");
+    m.n.store.conn().execute("DELETE FROM mailbox_own", []).unwrap();
+    let again = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now + 4, &mut m.n.rng).unwrap();
+    assert!(again.asks.iter().any(|(c, _)| *c == b), "control");
+    assert_eq!(waiting(&m), Vec::<i64>::new());
+}
+
+/// M5a §7.7: a block ends all that waits of the account. A removal does too, but while a join by a
+/// new invite of it goes on, what the join waits for stays.
+#[test]
+fn what_waits_of_an_account_goes_with_its_block_or_removal() {
+    use hp_wire::session::ctype::{ADDRESS_KEY_SET, MAILBOX_ASK, MAILBOX_RELEASE};
+    for (blocks, joins) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut m = me(&format!("mbs-gone-{blocks}-{joins}"), 330);
+        let (a, b) = (acc(0x71), acc(0x72));
+        add_contacts(&mut m, &[a, b]);
+        if joins {
+            m.n.store.conn().execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, created_ms) VALUES (?1, x'00', zeroblob(8), 2, 1)", params![&a[..]]).unwrap();
+        }
+        put_waiting(&m, 1, 0, &a, ADDRESS_KEY_SET, 0);
+        put_waiting(&m, 2, 2, &a, 0, 0);
+        put_waiting(&m, 3, 4, &a, MAILBOX_ASK, 0);
+        put_waiting(&m, 4, 5, &a, MAILBOX_RELEASE, 8);
+        put_waiting(&m, 5, 0, &b, ADDRESS_KEY_SET, 0);
+        put_waiting(&m, 6, 1, &[0; 32], 0, 0);
+        if blocks {
+            syncstore::block_with_op(&mut m.n.store, Some(&m.hk), &m.n.account, &a, 1, T0, &mut m.n.rng).unwrap();
+        } else {
+            syncstore::remove_contact_with_op(&mut m.n.store, &m.n.account, &a, T0, &mut m.n.rng).unwrap();
+        }
+        let left: &[i64] = if !blocks && joins { &[1, 2, 5, 6] } else { &[5, 6] };
+        assert_eq!(waiting(&m), left, "blocks {blocks}, joins {joins}");
+    }
+}
+
 // ------------------------------------------------------- an `accept` that is read late (§5.2)
 
 /// Orch (8022094850, point 2): the mailbox ends a duty whose key the owner's sets don't name 7 days
@@ -1128,6 +1213,25 @@ fn a_late_accept_whose_false_was_lost_asks_the_same_mailbox_again() {
     assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + HOUR), AnswerOutcome::Accepted));
     assert!(update(&mut m, now + HOUR).expect("published now").contains(k.key.expose_secret()));
     assert_eq!(slot_of(&m, k.slot), Some((a, true, now + HOUR)));
+}
+
+/// M5a §7.7: the new ask of a late `accept` and what its caller does with it are one commit. If the
+/// caller's statement fails, nothing is asked, and the answer can be applied again.
+#[test]
+fn a_late_accept_asks_again_in_one_commit_with_its_caller() {
+    let (mut m, ids, a, k, asked) = asked("mbs-late-then", 325);
+    let now = asked + LATE;
+    let mut mem = back(&mut m, &ids, now);
+    let at = clock(&m);
+    let accept = MailboxAnswer { slot: k.slot, accept: true };
+    let fails = mailbox_store::on_answer_in(&mut m.n.store, &m.hk, &m.own, &mut mem, &a, &accept, now, now, &mut m.n.rng, Some(&|_, _, _, sends| {
+        assert!(sends.again.is_some_and(|x| x.slot == k.slot && x.key.expose_secret() == k.key.expose_secret()), "the caller is told of the ask");
+        Err(hp_identity::IdentityError::InviteNotOpen)
+    }));
+    assert!(fails.is_err());
+    assert_eq!((clock(&m), slot_of(&m, k.slot)), (at, Some((a, false, asked))), "nothing of it is stored");
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + 1), AnswerOutcome::AskedAgain(_)));
+    assert_eq!(slot_of(&m, k.slot), Some((a, false, now + 1)));
 }
 
 /// To the millisecond, and each ask has its own six days.
