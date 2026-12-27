@@ -1056,7 +1056,7 @@ fn waiting(m: &Me) -> Vec<i64> {
 #[test]
 fn a_waiting_answer_goes_with_a_newer_ask_and_not_with_the_same_one() {
     use hp_wire::session::ctype::{MAILBOX_ANSWER, MAILBOX_ASK};
-    let mut m = me("mbs-wait", 320);
+    let mut m = me("mbs-newer", 320);
     let now_h = T0 / HOUR + 100;
     six(&mut m, now_h);
     let now = now_h * HOUR;

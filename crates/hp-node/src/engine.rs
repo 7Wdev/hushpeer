@@ -3523,10 +3523,11 @@ impl Engine {
                 return None;
             }
             let live = self.live.as_mut()?;
-            let due = live.sends_due.len();
+            let due = live.sends_due.len() + live.id_sent.len();
             refresh |= live.identity_op(op, row, now, &mut *self.plat.rng, &self.ev);
-            // tests only: a stop after the op, before the commit that carries its sends
-            if (mailbox || live.sends_due.len() > due) && self.crash_here(if mailbox { 8 } else { 5 }) {
+            // tests only: a stop after the op, before the commit that carries its sends (what a
+            // proven claim sends has marks of its own, `identity_due`)
+            if (mailbox || live.sends_due.len() + live.id_sent.len() > due) && self.crash_here(if mailbox { 8 } else { 5 }) {
                 return None;
             }
         }
