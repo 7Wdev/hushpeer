@@ -318,6 +318,37 @@ struct Contact {
     announced: bool,
 }
 
+/// M1b §6.7: what decides whether a contact's new set is acted on at once. A contact can send sets
+/// without end, and each one acted on has everything that waits for it built and stamped again.
+#[derive(Default)]
+struct NewSets {
+    /// When bundles were last taken back because a set took the place of another.
+    at: Option<u64>,
+    /// The manifest version that the set in force names.
+    manifest: u64,
+    /// The devices the contact had revoked at the first look, and one more for each set since that
+    /// came with a revocation. At most `MANIFEST_MAX_REVOKED` such sets, therefore.
+    revoked: usize,
+}
+
+impl NewSets {
+    /// Whether another set may be acted on: at most one in `KEY_ROTATION_BATCH`.
+    fn due(&self, now: u64) -> bool {
+        self.at.is_none_or(|at| hp_identity::due::due(at, hp_wire::consts::KEY_ROTATION_BATCH.as_millis() as u64, now))
+    }
+
+    /// Whether the new set, which names `manifest`, came with a revocation that no set before it
+    /// came with; `revoked`: how many devices the contact has revoked. The set of a revocation names
+    /// a newer manifest than the one before it. The number of them alone doesn't say it: a set from
+    /// before the revocation can come after its manifest.
+    fn with_revocation(&mut self, manifest: u64, revoked: usize) -> bool {
+        let yes = manifest > self.manifest && revoked > self.revoked;
+        self.manifest = manifest;
+        self.revoked += usize::from(yes);
+        yes
+    }
+}
+
 /// Why [`Live::send_to_mailbox`] sent nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code, reason = "returned by the 6d/6e seam"))]
@@ -545,9 +576,16 @@ struct Live {
     /// M1b §6.7: the messages (ids) of this account's first identity to a contact whose key set isn't
     /// here yet. What is being built of them when it comes goes on under the reply tag.
     first_ids: BTreeMap<[u8; 32], BTreeSet<[u8; 8]>>,
-    /// Contacts with a new set whose bundles under the old tags couldn't be taken back: again at the
-    /// next tick (`under_new_set`).
+    /// Contacts with a new set whose bundles under the old tags weren't taken back: they couldn't be,
+    /// or the last time is less than an hour ago. At the next tick when it is time (`take_back_due`).
     take_back: BTreeSet<[u8; 32]>,
+    /// M1b §6.7: what the once-an-hour rule for a contact's new sets goes by. Not stored.
+    new_sets: BTreeMap<[u8; 32], NewSets>,
+    /// Contacts whose bundles were taken back and are not all being built yet: what waits for them
+    /// is built after what waits for others.
+    behind: BTreeSet<[u8; 32]>,
+    /// The first tag of each bundle being built, by row.
+    building_tag: BTreeMap<i64, [u8; 8]>,
     /// Bundles being built without postage: outbox row → each (link bound when the job started,
     /// its contact device). A link can go down before the bundle is built (`direct_link_now`).
     building_direct: BTreeMap<i64, Vec<(u64, DevKey)>>,
@@ -1346,6 +1384,9 @@ impl Engine {
             building_old: BTreeSet::new(),
             first_ids: BTreeMap::new(),
             take_back: BTreeSet::new(),
+            new_sets: BTreeMap::new(),
+            behind: BTreeSet::new(),
+            building_tag: BTreeMap::new(),
             building_direct: BTreeMap::new(),
             link_node: HashMap::new(),
             node_of: HashMap::new(),
@@ -1626,7 +1667,9 @@ impl Engine {
         let again = std::mem::take(&mut live.take_back);
         for (acc, name, prov) in rows {
             let Ok(acc) = <[u8; 32]>::try_from(acc.as_slice()) else { continue };
-            let tag_key = account::current_aks(&live.store, &acc).ok().flatten().map(|a| SecretBytes::from_array(*a.tag_key.expose_secret()));
+            let set = account::current_aks(&live.store, &acc).ok().flatten();
+            let manifest = set.as_ref().map_or(0, |a| a.manifest_version);
+            let tag_key = set.map(|a| SecretBytes::from_array(*a.tag_key.expose_secret()));
             let route_tag: Option<[u8; 8]> = live.store.conn().query_row("SELECT tag FROM contact_route WHERE account_id = ?1", [&acc[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok());
             let announced = live.contacts.get(&acc).is_some_and(|c| c.announced);
             // a set with other tags since the last look, or the first look after a start
@@ -1634,12 +1677,10 @@ impl Engine {
                 && let Some(k) = &tag_key
             {
                 let had = live.contacts.get(&acc).and_then(|c| c.tag_key.as_ref());
-                if again.contains(&acc) || had.is_none_or(|h| !bool::from(subtle::ConstantTimeEq::ct_eq(&h.expose_secret()[..], &k.expose_secret()[..]))) {
-                    if live.under_new_set(&acc, k, now, &mut *self.plat.rng) {
-                        live.first_ids.remove(&acc);
-                    } else {
-                        live.take_back.insert(acc);
-                    }
+                let first = had.is_none();
+                let new = had.is_none_or(|h| !bool::from(subtle::ConstantTimeEq::ct_eq(&h.expose_secret()[..], &k.expose_secret()[..])));
+                if new || again.contains(&acc) {
+                    live.new_set(&acc, k, (first, new, manifest), now, &mut *self.plat.rng);
                 }
             }
             let c = Contact { name: name.clone(), tag_key, route_tag, announced };
@@ -1955,6 +1996,7 @@ impl Engine {
                     for (row, b, direct) in v {
                         live.stats_built += 1;
                         live.building.remove(&row);
+                        live.building_tag.remove(&row);
                         // built under a set its own device doesn't hold any more: once more
                         // (`rebuild_own`)
                         if live.building_old.remove(&row) {
@@ -2332,7 +2374,7 @@ impl Engine {
             live.bind_mailbox_links(now, &mut *self.plat.rng);
             // what waits of a backup whose last frames have left
             live.pump_backups(now, &mut *self.plat.rng);
-            if live.repair_step(now, &mut *self.plat.rng, &self.ev) || !live.take_back.is_empty() {
+            if live.repair_step(now, &mut *self.plat.rng, &self.ev) || live.take_back_due(now) {
                 self.refresh_contacts();
                 self.refresh_extra_tags();
             }
@@ -3514,6 +3556,17 @@ impl Engine {
             let Ok(mut st) = live.store.conn().prepare_cached(sql) else { return };
             st.query_map([&live.account.account_id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))).map(|it| it.flatten().collect()).unwrap_or_default()
         };
+        // M1b §6.7: what goes again under a contact's new set keeps its number, so it would come
+        // before all that was written since. It goes after what waits for others, and with it all
+        // that waits for that contact, so that the order of its rows stays
+        let mut rows = rows;
+        let behind = std::mem::take(&mut live.behind);
+        let to = |r: &R| r.2.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok()).filter(|a| behind.contains(a));
+        if !behind.is_empty() {
+            rows.sort_by_key(|r| (r.9, to(r).is_some()));
+            // one whose first bundle is still being built comes when that is done
+            live.behind = rows.iter().filter(|r| live.building_old.contains(&r.0)).filter_map(to).collect();
+        }
         // the keys of the covers, by tag: a burst goes to a few tags
         let mut covers: HashMap<([u8; 8], bool), Option<Arc<CoverKey>>> = HashMap::new();
         let mut no_way: Vec<i64> = Vec::new();
@@ -3605,6 +3658,7 @@ impl Engine {
                 (None, _) => Vec::new(),
             };
             live.building.insert(row);
+            live.building_tag.insert(row, tag0);
             live.building_env.insert(row, Box::new(env));
             jobs.push((row, env, (tag0, cover), mbox, ack, expiry, direct, keys));
         }
@@ -5988,8 +6042,8 @@ impl Live {
     /// contact listens until it has it, and making it twice would hold up every first contact. The
     /// prekey records of an account with more than one device don't (`heard_on_reply_tag`).
     ///
-    /// `false`: not written, so they go as they are, and it is to be done again.
-    fn under_new_set(&mut self, acc: &[u8; 32], key: &SecretBytes<32>, now: u64, rng: &mut dyn CryptoRng) -> bool {
+    /// How many go again. `None`: not written, so they go as they are, and it is to be done again.
+    fn under_new_set(&mut self, acc: &[u8; 32], key: &SecretBytes<32>, now: u64, rng: &mut dyn CryptoRng) -> Option<usize> {
         type R = (i64, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
         let rows: Vec<R> = self
             .store
@@ -5998,7 +6052,7 @@ impl Live {
             .and_then(|mut st| st.query_map([&acc[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|it| it.flatten().collect()))
             .unwrap_or_default();
         if rows.is_empty() {
-            return true;
+            return Some(0);
         }
         let on_reply_tag = self.heard_on_reply_tag(acc);
         let first = |id: Option<Vec<u8>>| id.and_then(|i| <[u8; 8]>::try_from(i).ok()).is_some_and(|i| on_reply_tag.contains(&i));
@@ -6009,24 +6063,23 @@ impl Live {
         let mut old = hp_identity::own_again::Dropped::default();
         for (row, dev, bundle, id) in rows {
             let bundle = bundle.and_then(|b| Bundle::decode(&b).ok()).or_else(|| self.built_rows.iter().find(|(r, ..)| *r == row).map(|(_, b, _)| b.clone()));
+            let of = tags.entry(dev.clone()).or_insert_with(|| {
+                let dev: Option<[u8; 16]> = dev.as_deref().and_then(|d| d.try_into().ok());
+                let kind = dev.as_ref().map_or(hp_crypto::TagKind::Account, hp_crypto::TagKind::Device);
+                days.clone().map(|d| hp_crypto::tag(key, kind, d)).collect()
+            });
             match bundle {
-                Some(b) => {
-                    let id: Option<[u8; 16]> = dev.as_deref().and_then(|d| d.try_into().ok());
-                    let of = tags.entry(dev.clone()).or_insert_with(|| {
-                        let kind = id.as_ref().map_or(hp_crypto::TagKind::Account, hp_crypto::TagKind::Device);
-                        days.clone().map(|d| hp_crypto::tag(key, kind, d)).collect()
-                    });
-                    if !of.contains(&b.tags()[0]) {
-                        old.rows.push(row);
-                        old.bundles.push(*b.bundle_id());
-                    }
+                Some(b) if !of.contains(&b.tags()[0]) => {
+                    old.rows.push(row);
+                    old.bundles.push(*b.bundle_id());
                 }
-                None if self.building.contains(&row) && !first(id) => old.rows.push(row),
-                None => {}
+                // (what was begun since the set came is under it already)
+                None if self.building.contains(&row) && !first(id) && !self.building_tag.get(&row).is_some_and(|t| of.contains(t)) => old.rows.push(row),
+                _ => {}
             }
         }
         if old.rows.is_empty() {
-            return true;
+            return Some(0);
         }
         let r = self.store.transaction(|tx, _| {
             for row in &old.rows {
@@ -6036,11 +6089,58 @@ impl Live {
         });
         if let Err(e) = r {
             trace(format_args!("bundles under an old set: {e:?}"));
-            return false;
+            return None;
         }
-        trace(format_args!("{} bundles go again under a contact's new set", old.rows.len()));
+        let n = old.rows.len();
+        trace(format_args!("{n} bundles go again under a contact's new set"));
+        self.behind.insert(*acc);
         self.dropped(old, now, rng);
-        true
+        Some(n)
+    }
+
+    /// M1b §6.7: contact `acc` has a set with tags that this device hasn't moved its bundles to yet.
+    /// `first`: none was known to this run, `new`: it came just now, `manifest`: the version it names.
+    ///
+    /// The first set is acted on at once: what went under the reply tag isn't heard any more. So is
+    /// the first one that takes another's place. After that at most one in `KEY_ROTATION_BATCH`, and
+    /// then the newest: until then the contact listens on the tags of the sets before
+    /// (`AKS_OLD_LISTEN`), and what is written meanwhile goes under the newest set. Only a set that
+    /// came with a revocation doesn't wait: the revoked device knows the tags of the one before it.
+    fn new_set(&mut self, acc: &[u8; 32], key: &SecretBytes<32>, (first, new, manifest): (bool, bool, u64), now: u64, rng: &mut dyn CryptoRng) {
+        let mut at_once = first;
+        if new {
+            let (newest, revoked) = account::load_manifest(&self.store, acc).ok().flatten().map_or((0, 0), |(m, _)| (m.version, m.revoked.len()));
+            let s = self.new_sets.entry(*acc).or_default();
+            if first {
+                // (after a start the set of the newest manifest's revocation may still be to come)
+                let still = usize::from(manifest < newest);
+                (s.manifest, s.revoked) = (manifest, s.revoked.max(revoked.saturating_sub(still)));
+            } else {
+                at_once = s.with_revocation(manifest, revoked);
+            }
+        }
+        if !at_once && self.new_sets.get(acc).is_some_and(|s| !s.due(now)) {
+            self.take_back.insert(*acc);
+            return;
+        }
+        let done = self.under_new_set(acc, key, now, rng);
+        let s = self.new_sets.entry(*acc).or_default();
+        let Some(n) = done else {
+            // soon again, also when this one didn't wait for the hour
+            s.at = None;
+            self.take_back.insert(*acc);
+            return;
+        };
+        // (nothing waited: that was no work, and the next set needn't wait for it)
+        if n > 0 && !first {
+            s.at = Some(now);
+        }
+        self.first_ids.remove(acc);
+    }
+
+    /// Whether it is time to take back bundles that `new_set` left.
+    fn take_back_due(&self, now: u64) -> bool {
+        self.take_back.iter().any(|a| self.new_sets.get(a).is_none_or(|s| s.due(now)))
     }
 
     /// The messages of the first identity to `acc` that it surely listens for on its reply tag until it
