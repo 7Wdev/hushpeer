@@ -12235,6 +12235,7 @@ mod blocked_tests;
 /// M5a §5 (step 6d, chunk E): the engine's mailbox duty driver, over real engines' `Live`s.
 #[cfg(test)]
 mod duty_tests {
+    mod carried_on;
     mod review_cover;
 
     use super::*;

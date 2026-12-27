@@ -353,7 +353,8 @@ fn a_larger_ask_is_clamped_and_a_lower_quota_trims_the_bucket() {
 fn m3_quotas_hold_over_100000_random_bundles_and_a_ninth_owner_is_full() {
     let mut rng = TestRng::seeded(8);
     let (per_owner, cap) = (40 * ITEM_SIZE, 200 * ITEM_SIZE);
-    let p = params().with_quotas(50 << 20, 200 << 20, per_owner, cap);
+    // slot 0 names nobody: they go on as well, and a small relay store is enough for that
+    let p = params().with_quotas(50 << 20, cap, per_owner, cap);
     let owners: Vec<[u8; 32]> = (0..8u8).map(|i| [0x10 + i; 32]).collect();
     let asks = [10, 25, 40, 60, 100, 30, 15, 45];
     let duties: Vec<MailboxDuty> = owners.iter().enumerate().map(|(i, o)| duty(*o, 100 + 2 * i as u8, asks[i] * ITEM_SIZE)).collect();
@@ -381,7 +382,7 @@ fn m3_quotas_hold_over_100000_random_bundles_and_a_ninth_owner_is_full() {
         let st = m.stores();
         let mut total = 0;
         for ow in &owners {
-            let count = st.held.values().filter(|h| h.store == StoreKind::Mailbox(*ow)).count() as u64;
+            let count = st.held.values().chain(st.beside.values()).filter(|h| h.store == StoreKind::Mailbox(*ow)).count() as u64;
             let used = st.used_mailbox.get(ow).copied().unwrap_or(0);
             assert_eq!(used, count * ITEM_SIZE, "bundle {n}: used = Σ charged");
             assert!(used <= m.mailbox_quota(ow).unwrap(), "bundle {n}: used ≤ quota");
