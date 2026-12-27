@@ -1210,6 +1210,25 @@ fn a_late_accept_whose_false_was_lost_asks_the_same_mailbox_again() {
     assert_eq!(slot_of(&m, k.slot), Some((a, true, now + HOUR)));
 }
 
+/// M5a §7.7: the new ask of a late `accept` and what its caller does with it are one commit. If the
+/// caller's statement fails, nothing is asked, and the answer can be applied again.
+#[test]
+fn a_late_accept_asks_again_in_one_commit_with_its_caller() {
+    let (mut m, ids, a, k, asked) = asked("mbs-late-then", 325);
+    let now = asked + LATE;
+    let mut mem = back(&mut m, &ids, now);
+    let at = clock(&m);
+    let accept = MailboxAnswer { slot: k.slot, accept: true };
+    let fails = mailbox_store::on_answer_in(&mut m.n.store, &m.hk, &m.own, &mut mem, &a, &accept, now, &mut m.n.rng, Some(&|_, _, _, sends| {
+        assert!(sends.again.is_some_and(|x| x.slot == k.slot && x.key.expose_secret() == k.key.expose_secret()), "the caller is told of the ask");
+        Err(hp_identity::IdentityError::InviteNotOpen)
+    }));
+    assert!(fails.is_err());
+    assert_eq!((clock(&m), slot_of(&m, k.slot)), (at, Some((a, false, asked))), "nothing of it is stored");
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + 1), AnswerOutcome::AskedAgain(_)));
+    assert_eq!(slot_of(&m, k.slot), Some((a, false, now + 1)));
+}
+
 /// To the millisecond, and each ask has its own six days.
 #[test]
 fn an_accept_counts_until_just_before_six_days_after_the_ask() {
