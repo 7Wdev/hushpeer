@@ -1344,7 +1344,8 @@ fn two_devices_together_give_a_mailbox_that_says_none_one_post_a_week() {
     e.step(t, &mut b);
     sync(&mut e, &mut n, t);
     n.step(t, &mut b);
-    (b.got(1), b.got(2));
+    b.got(1);
+    b.got(2);
     let first = week_start(week_of(t) + 1);
     // E made the last post, so N is here first
     let (mut here, mut away) = (n, e);

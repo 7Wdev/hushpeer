@@ -10,7 +10,7 @@ use hp_platform::{InMemoryVault, KeyVault, UserAuth, VaultError, VaultKind, Vaul
 use hp_wire::backup::{BackupBlock, BackupPiece};
 use hp_wire::devrecord::Setting;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const MIN: u64 = 60_000;
 const SEARCH: u64 = restore::RESTORE_SEARCH_MS;
