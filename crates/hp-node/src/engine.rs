@@ -1968,6 +1968,9 @@ impl Engine {
                 }
             }
             LinkEvent::Frame { id, plain } => {
+                if live.exchange.spoke(id) {
+                    live.share_bound();
+                }
                 // M4 §5: net-channel control frames go to the internet node, never to the router
                 // (the router knows only the route channel and would close the link)
                 if let Ok(Frame::Control(body)) = Frame::decode(FrameSize::M, &plain[..])
@@ -3042,13 +3045,19 @@ impl Engine {
             }
             // each link as planned, or its device's replacement if it went down meanwhile
             let mut links: Vec<u64> = match planned {
-                Some(p) => p.iter().map(|(l, key)| direct_link_now(&live.bound, key, *l)).collect(),
+                Some(p) => {
+                    let talking = live.talking();
+                    p.iter().map(|(l, key)| direct_link_now(&talking, key, *l)).collect()
+                }
                 None => direct,
             };
             links.sort_unstable();
             links.dedup();
             live.direct_rows.insert(row, (links.clone(), now));
             for link in links {
+                if ack.is_some() {
+                    live.exchange.asked(link, now);
+                }
                 let outs = live.router.step(RIn::OwnDirect { bundle: b.clone(), ack_secret: ack, link }, now, &mut *self.plat.rng);
                 live.handle_router(outs, now, &mut *self.plat.rng);
             }
@@ -3214,9 +3223,15 @@ impl Engine {
         if live.direct_rows.is_empty() {
             return;
         }
+        live.leave_quiet(now, &mut *self.plat.rng);
         live.give_up_silent(now, &mut *self.plat.rng);
-        let due: Vec<i64> = live.direct_rows.iter().filter(|(_, (l, at))| direct_row_due(l, *at, &live.bound, &live.lost_bound, now)).map(|(r, _)| *r).collect();
+        let mut due: Vec<i64> = live.direct_rows.iter().filter(|(_, (l, at))| direct_row_due(l, *at, &live.bound, &live.lost_bound, now)).map(|(r, _)| *r).collect();
         live.lost_bound.retain(|_, (_, t)| now < *t + REBIND_MS);
+        // on a quiet link one after the other, and no more once it talks again: a link that was only
+        // slow costs one postage, not that of all that went on it
+        if due.is_empty() && live.stamping.is_empty() {
+            due.extend(live.direct_rows.iter().find(|(_, (ls, _))| ls.iter().any(|l| live.exchange.quiet(*l))).map(|(r, _)| *r));
+        }
         let mut jobs = Vec::new();
         for row in due {
             // the postage of a deleted row's bundle whose number this row has got: after that
@@ -3272,6 +3287,7 @@ impl Engine {
         // the keys of the covers, by tag: a burst goes to a few tags
         let mut covers: HashMap<([u8; 8], bool), Option<Arc<CoverKey>>> = HashMap::new();
         let mut no_way: Vec<i64> = Vec::new();
+        let talking = live.talking();
         // one bundle of it at a time, and only while nothing else is built or waits for postage. The
         // next one comes with the commit that stores this one
         let mut free = live.building.is_empty() && live.stamping.is_empty() && live.late.idle();
@@ -3340,7 +3356,7 @@ impl Engine {
             let direct: Vec<(u64, DevKey)> = match acc {
                 Some(a) => {
                     let listed: Vec<[u8; 16]> = live.dev.known.iter().filter(|k| k.account == a && k.device_id != me).map(|k| k.device_id).collect();
-                    direct_links_for(&live.bound, &live.lost_bound, &a, to_dev, &listed, now)
+                    direct_links_for(&talking, &live.lost_bound, &a, to_dev, &listed, now)
                         .into_iter()
                         .filter_map(|l| live.bound.get(&l).copied().or_else(|| live.lost_bound.get(&l).map(|(k, _)| *k)).map(|k| (l, k)))
                         .collect()
@@ -4636,7 +4652,7 @@ impl Live {
 
     /// Publishes `bound` to the build jobs (`bound_share`), by contact device.
     fn share_bound(&self) {
-        let by_dev: BTreeMap<DevKey, u64> = self.bound.iter().map(|(l, k)| (*k, *l)).collect();
+        let by_dev: BTreeMap<DevKey, u64> = self.talking().into_iter().map(|(l, k)| (k, l)).collect();
         if let Ok(mut m) = self.bound_share.lock() {
             *m = by_dev;
         }

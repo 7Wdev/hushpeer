@@ -33,6 +33,10 @@ use hp_wire::consts::{EXCHANGE_ANSWER, EXCHANGE_ANSWER_LATEST, EXCHANGE_COMMIT, 
 
 use super::*;
 
+/// How long nothing at all comes on a link after a bundle without postage went there, until the link
+/// counts as quiet (as a history copy's, M5a §2.7: `devlink::LINK_SILENT_MS`).
+pub(super) const LINK_QUIET_MS: u64 = 2_000;
+
 const fn ms(d: std::time::Duration) -> u64 {
     d.as_millis() as u64
 }
@@ -72,6 +76,11 @@ struct OnLink {
     /// When the device that this link is bound to last showed that it has the link bound too
     /// (`Exchange::shown`), at first when it was bound here.
     shown_ms: u64,
+    /// Since when something that has to be answered waits here without any frame having come.
+    asked_ms: Option<u64>,
+    /// Nothing came for `LINK_QUIET_MS` after that: until the next frame, no bundle without postage
+    /// goes here, and what went looks for another way.
+    quiet: bool,
 }
 
 /// One of this end's two frames.
@@ -101,7 +110,7 @@ struct Wait {
 
 impl Exchange {
     pub(super) fn up(&mut self, link: u64, peer: [u8; 32], lan: bool, now: u64) {
-        self.links.insert(link, OnLink { peer, lan, up_ms: now, offer: Turn::default(), answer: Turn::default(), came: 0, offer_came_ms: None, theirs: None, ours: None, barred: false, shown_ms: now });
+        self.links.insert(link, OnLink { peer, lan, up_ms: now, offer: Turn::default(), answer: Turn::default(), came: 0, offer_came_ms: None, theirs: None, ours: None, barred: false, shown_ms: now, asked_ms: None, quiet: false });
     }
 
     pub(super) fn down(&mut self, link: u64) {
@@ -179,6 +188,31 @@ impl Exchange {
         }
     }
 
+    /// A bundle without postage that is to be acknowledged went on `link`.
+    pub(super) fn asked(&mut self, link: u64, now: u64) {
+        if let Some(l) = self.links.get_mut(&link) {
+            l.asked_ms.get_or_insert(now);
+        }
+    }
+
+    /// A frame came on `link`, whatever it is. Whether the link was quiet until now.
+    pub(super) fn spoke(&mut self, link: u64) -> bool {
+        self.links.get_mut(&link).is_some_and(|l| {
+            l.asked_ms = None;
+            std::mem::take(&mut l.quiet)
+        })
+    }
+
+    pub(super) fn quiet(&self, link: u64) -> bool {
+        self.links.get(&link).is_some_and(|l| l.quiet)
+    }
+
+    /// The links that count as quiet from now on.
+    fn fall_quiet(&mut self, now: u64) -> Vec<u64> {
+        let due = |l: &OnLink| !l.quiet && l.asked_ms.is_some_and(|t| now >= t.saturating_add(LINK_QUIET_MS));
+        self.links.iter_mut().filter(|(_, l)| due(l)).map(|(id, l)| { l.quiet = true; *id }).collect()
+    }
+
     /// Whether nothing on `link` has shown since `at_ms` that the other end has it bound.
     fn silent_since(&self, link: u64, at_ms: u64) -> bool {
         self.links.get(&link).is_some_and(|l| l.shown_ms <= at_ms)
@@ -214,6 +248,7 @@ impl Exchange {
         for l in self.links.values_mut() {
             l.up_ms = l.up_ms.saturating_sub(back);
             l.shown_ms = l.shown_ms.saturating_sub(back);
+            l.asked_ms = l.asked_ms.map(|t| t.saturating_sub(back));
             for t in [l.offer_came_ms.as_mut(), l.offer.made.as_mut().map(|m| &mut m.at_ms), l.answer.made.as_mut().map(|m| &mut m.at_ms)].into_iter().flatten() {
                 *t = t.saturating_sub(back);
             }
@@ -418,6 +453,32 @@ impl Live {
             }
         }
         silent
+    }
+
+    /// The bound links on which a bundle may go without postage now: not the quiet ones.
+    pub(super) fn talking(&self) -> BTreeMap<u64, DevKey> {
+        self.bound.iter().filter(|(l, _)| !self.exchange.quiet(**l)).map(|(l, k)| (*l, *k)).collect()
+    }
+
+    /// Links that nothing comes on any more: what waits there goes on another bound link of that
+    /// device, if one talks. With none it gets its postage (`Engine::stamp_later`).
+    pub(super) fn leave_quiet(&mut self, now: u64, rng: &mut dyn CryptoRng) {
+        let quiet = self.exchange.fall_quiet(now);
+        if quiet.is_empty() {
+            return;
+        }
+        self.share_bound();
+        for from in quiet {
+            trace(format_args!("link {from} is quiet: nothing came for {LINK_QUIET_MS} ms after a bundle without postage"));
+            let Some(key) = self.bound.get(&from).copied() else { continue };
+            let Some(to) = self.talking().iter().find(|(_, k)| **k == key).map(|(l, _)| *l) else { continue };
+            for (ls, _) in self.direct_rows.values_mut() {
+                ls.iter_mut().filter(|l| **l == from).for_each(|l| *l = to);
+            }
+            self.exchange.asked(to, now);
+            let outs = self.router.step(RIn::Repoint { from, to }, now, rng);
+            self.handle_router(outs, now, rng);
+        }
     }
 
     /// Gives the bindings of `silent_links` up, before what waits on them is stamped.
