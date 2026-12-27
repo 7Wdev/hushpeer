@@ -1968,7 +1968,7 @@ impl Engine {
                 }
             }
             LinkEvent::Frame { id, plain } => {
-                if live.exchange.spoke(id) {
+                if live.exchange.spoke(id, now) {
                     live.share_bound();
                 }
                 // M4 §5: net-channel control frames go to the internet node, never to the router
@@ -3228,16 +3228,24 @@ impl Engine {
         live.leave_silent(now, &mut *self.plat.rng);
         let mut due: Vec<i64> = live.direct_rows.iter().filter(|(_, (l, at))| direct_row_due(l, *at, &live.bound, &live.lost_bound, now) || l.iter().any(|l| live.exchange.postage(*l))).map(|(r, _)| *r).collect();
         live.lost_bound.retain(|_, (_, t)| now < *t + REBIND_MS);
-        // on a quiet link one after the other, and no more once it talks again: a link that was only
-        // slow costs one postage, not that of all that went on it
-        let one = due.is_empty() && live.stamping.is_empty();
-        if one {
-            due.extend(live.direct_rows.iter().filter(|(_, (ls, _))| ls.iter().any(|l| live.exchange.quiet(*l))).map(|(r, _)| *r));
+        // on a quiet link a few at a time (`Exchange::quiet_batches`), and no more once it talks again:
+        // one that was only slow doesn't cost the postage of all that went on it. First what went since
+        // the last frame came
+        let mut left = if due.is_empty() && live.stamping.is_empty() { live.exchange.quiet_batches() } else { BTreeMap::new() };
+        let quiet_of = |ls: &[u64], left: &BTreeMap<u64, usize>| ls.iter().find(|l| left.get(l).is_some_and(|n| *n > 0)).copied();
+        if !left.is_empty() {
+            let mut rows: Vec<(bool, i64)> = live.direct_rows.iter().filter_map(|(r, (ls, at))| Some((live.exchange.heard_since(quiet_of(ls, &left)?, *at), *r))).collect();
+            rows.sort_unstable();
+            due.extend(rows.into_iter().map(|(_, r)| r));
         }
         let mut jobs = Vec::new();
         for row in due {
-            if one && !jobs.is_empty() {
-                break;
+            let mut on = None;
+            if !left.is_empty() {
+                on = live.direct_rows.get(&row).and_then(|(ls, _)| quiet_of(ls, &left));
+                if on.is_none() {
+                    continue;
+                }
             }
             // the postage of a deleted row's bundle whose number this row has got: after that
             if live.stamping.contains(&row) {
@@ -3251,6 +3259,10 @@ impl Engine {
                 continue;
             }
             jobs.push((row, *b.bundle_id()));
+            if let Some(l) = on {
+                live.exchange.quiet_stamped(l, 1);
+                left.entry(l).and_modify(|n| *n -= 1);
+            }
         }
         if jobs.is_empty() {
             return;

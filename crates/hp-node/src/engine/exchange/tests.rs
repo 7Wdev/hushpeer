@@ -1436,6 +1436,44 @@ fn a_message_to_a_device_that_has_just_left_does_not_wait_on_the_dead_link() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
+/// A long message has many pieces. On a dead link each needs its postage, and the sender may be gone
+/// a few seconds later: they don't wait for one another. A link that speaks again after the first
+/// one's costs no more than that.
+#[test]
+fn a_long_message_on_a_dead_link_has_all_its_postage_soon() {
+    let direct = |n: &mut Net| {
+        let l = n.live(A);
+        let ids: Vec<Vec<u8>> = l.store.conn().prepare("SELECT bundle_id FROM outbox WHERE bundle_id IS NOT NULL").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        ids.into_iter().filter(|id| l.router.is_direct(&id[..].try_into().unwrap())).count()
+    };
+    for speaks in [false, true] {
+        let (mut n, mut w) = bound_pair(&format!("ex-long-{speaks}"), 1_300 + u64::from(speaks), LinkKind::Lan);
+        n.run(5_000);
+        n.pause(B);
+        let (from, before) = (n.now(), direct(&mut n));
+        n.says(&mut w, A, &"a long message ".repeat(900));
+        let all = direct(&mut n) - before;
+        assert!(all > 30, "control: {all} pieces without postage");
+        if speaks {
+            // the link was only slow: it takes one postage to find out
+            n.run(2_000);
+            w.done(&mut n);
+            let left = direct(&mut n) - before;
+            assert_eq!(left + 1, all, "of {all}");
+            n.resume(B);
+            assert!(n.live(A).exchange.quiet_batches().is_empty(), "and no more once it speaks");
+            continue;
+        }
+        while direct(&mut n) > 0 && n.now() - from < 60_000 {
+            n.run(TICK);
+            w.done(&mut n);
+        }
+        let took = n.now() - from;
+        eprintln!("REVIEW long: {all} pieces ({before} older ones) have their postage after {took} ms");
+        assert!(took < 5_000, "{took} ms for {all} pieces");
+    }
+}
+
 /// Review: the same promise with postage after `LINK_QUIET_MS` already. The peer's app is paused for 3 s,
 /// or for a minute, while three messages are written: each comes, and is shown, once.
 #[test]

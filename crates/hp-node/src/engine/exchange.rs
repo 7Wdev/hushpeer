@@ -81,6 +81,10 @@ struct OnLink {
     /// Nothing came for `LINK_QUIET` after that: until the next frame, no bundle without postage
     /// goes here, and what went looks for another way.
     quiet: bool,
+    /// How many of those bundles got their postage since the link is quiet (`quiet_batches`).
+    stamped: usize,
+    /// When the last frame came, at first when the link came up.
+    heard_ms: u64,
     /// The other end seems to have the link bound no more (`Live::give_up_silent`): what goes to its
     /// device needs postage, until the link shows otherwise. What comes from there is taken as ever,
     /// since this end can't know.
@@ -114,7 +118,7 @@ struct Wait {
 
 impl Exchange {
     pub(super) fn up(&mut self, link: u64, peer: [u8; 32], lan: bool, now: u64) {
-        self.links.insert(link, OnLink { peer, lan, up_ms: now, offer: Turn::default(), answer: Turn::default(), came: 0, offer_came_ms: None, theirs: None, ours: None, barred: false, shown_ms: now, again: false, asked_ms: None, quiet: false, postage: false });
+        self.links.insert(link, OnLink { peer, lan, up_ms: now, offer: Turn::default(), answer: Turn::default(), came: 0, offer_came_ms: None, theirs: None, ours: None, barred: false, shown_ms: now, again: false, asked_ms: None, quiet: false, stamped: 0, heard_ms: now, postage: false });
     }
 
     pub(super) fn down(&mut self, link: u64) {
@@ -237,15 +241,34 @@ impl Exchange {
     }
 
     /// A frame came on `link`, whatever it is. Whether the link was quiet until now.
-    pub(super) fn spoke(&mut self, link: u64) -> bool {
+    pub(super) fn spoke(&mut self, link: u64, now: u64) -> bool {
         self.links.get_mut(&link).is_some_and(|l| {
-            l.asked_ms = None;
+            (l.asked_ms, l.stamped, l.heard_ms) = (None, 0, now);
             std::mem::take(&mut l.quiet)
         })
     }
 
     pub(super) fn quiet(&self, link: u64) -> bool {
         self.links.get(&link).is_some_and(|l| l.quiet)
+    }
+
+    /// How many bundles of each quiet link get their postage next: one, and twice as many each time while
+    /// the link stays quiet. So one that was only slow costs little, and the many pieces of a long
+    /// message don't wait for one another on one that is dead.
+    pub(super) fn quiet_batches(&self) -> BTreeMap<u64, usize> {
+        self.links.iter().filter(|(_, l)| l.quiet).map(|(id, l)| (*id, l.stamped.saturating_add(1))).collect()
+    }
+
+    /// `n` more bundles of a quiet link get their postage.
+    pub(super) fn quiet_stamped(&mut self, link: u64, n: usize) {
+        if let Some(l) = self.links.get_mut(&link) {
+            l.stamped = l.stamped.saturating_add(n);
+        }
+    }
+
+    /// Whether a frame came on `link` after `at_ms`: what went before may well have arrived.
+    pub(super) fn heard_since(&self, link: u64, at_ms: u64) -> bool {
+        self.links.get(&link).is_some_and(|l| l.heard_ms > at_ms)
     }
 
     /// The links that count as quiet from now on. Not for a time in which this device itself slept:
@@ -293,6 +316,7 @@ impl Exchange {
         for l in self.links.values_mut() {
             l.up_ms = l.up_ms.saturating_sub(back);
             l.shown_ms = l.shown_ms.saturating_sub(back);
+            l.heard_ms = l.heard_ms.saturating_sub(back);
             l.asked_ms = l.asked_ms.map(|t| t.saturating_sub(back));
             for t in [l.offer_came_ms.as_mut(), l.offer.made.as_mut().map(|m| &mut m.at_ms), l.answer.made.as_mut().map(|m| &mut m.at_ms)].into_iter().flatten() {
                 *t = t.saturating_sub(back);
