@@ -1143,6 +1143,26 @@ fn a_post_from_the_far_future_that_nobody_took_is_made_new() {
     assert_eq!(whole(&b.got(1)).0, name);
 }
 
+/// A post that cannot be made (here: more blocks than a backup holds) is tried once per check, not
+/// at every step: each try reads all contents and takes an op id.
+#[test]
+fn a_post_that_cannot_be_made_is_not_tried_at_every_step() {
+    let (mut d, mut b, t) = posted("toobig", 51, 1);
+    for i in 0..13_000u32 {
+        let mut a = [0xCC; 32];
+        a[..4].copy_from_slice(&i.to_be_bytes());
+        d.store.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, 1, 1)", [&a[..]]).unwrap();
+    }
+    let ids = |d: &D| d.store.conn().query_row("SELECT counter FROM sync_clock", [], |r| r.get::<_, i64>(0)).unwrap();
+    let (at, from) = (t + 2 * HOUR, ids(&d));
+    d.p.look();
+    for i in 0..60 {
+        let r = d.p.step(&mut d.store, &d.account, Some(&d.keys), at + i * 1_000, &mut d.rng, &mut b);
+        assert_eq!(r.is_err(), i == 0, "second {i}");
+    }
+    assert_eq!(ids(&d) - from, 1);
+}
+
 /// What the mailboxes see says nothing of the number of contacts but the padding step: accounts
 /// of the same step hand over the same number of pieces of the same sizes, in the same order.
 #[test]
@@ -1177,4 +1197,32 @@ fn kind_19_ops_wait_for_the_other_devices_only_once_a_mailbox_has_the_post() {
     assert_eq!(waits(&e), 1);
     let w = syncstore::waiting(&e.store, &to).unwrap().into_iter().find(|w| w.kind == sync_kind::BACKUP_POSTED).unwrap();
     assert!(matches!(w.op.unwrap().body, SyncBody::BackupPosted { posted_ms, .. } if posted_ms == T0 + UP));
+}
+
+/// A device linked while the restore's search runs knows nothing of the search. It waits for a post
+/// of the device that linked it for longer than the search lasts, and that one's post, made once
+/// the search has ended, covers all it has.
+#[test]
+fn a_device_linked_during_a_search_waits_for_longer_than_it_lasts() {
+    let search = restore::RESTORE_SEARCH_MS;
+    let (mut e, mut n) = two("bp-search", 7_110);
+    let mut b = Boxes::default();
+    b.link(1, Some(1));
+    e.store.conn().execute("INSERT INTO restore_state (id, deadline_ms) VALUES (1, ?1)", [(T0 + search) as i64]).unwrap();
+    for t in (T0..T0 + search).step_by(30_000) {
+        e.step(t, &mut b);
+        n.step(t, &mut b);
+        assert!(b.got(1).is_empty());
+    }
+    restore::end_search(&mut e.store, T0 + search).unwrap();
+    e.p.look();
+    let t = T0 + search;
+    e.step(t, &mut b);
+    whole(&b.got(1));
+    assert!(e.confirm(1, &b, t));
+    sync(&mut e, &mut n, t);
+    for h in 0..DAY / HOUR {
+        n.step(t + h * HOUR, &mut b);
+        assert!(b.got(1).is_empty(), "hour {h}");
+    }
 }

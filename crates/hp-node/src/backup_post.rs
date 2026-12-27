@@ -339,7 +339,8 @@ impl Poster {
         }
         let Some(keys) = keys else { return Ok(()) };
         if self.plan != Plan::Nothing && mailboxes.iter().any(|b| m.route(b).is_some()) {
-            match self.plan {
+            // one that fails is due again at the next check, not at every step
+            match std::mem::replace(&mut self.plan, Plan::Nothing) {
                 Plan::Full => self.make(store, account, keys, now, rng)?,
                 Plan::Retag { from_week, to_week, post_ms } => {
                     let own = OwnDevices::load(store, account)?;
@@ -351,7 +352,6 @@ impl Poster {
                 }
                 Plan::Nothing => {}
             }
-            self.plan = Plan::Nothing;
             self.serving = true;
         }
         if self.serving {
