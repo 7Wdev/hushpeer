@@ -1206,7 +1206,6 @@ impl Router {
     ///
     /// Only what `settle` has listed is looked at, not everything that is held (M5a §5.4).
     pub fn persist_changes(&mut self) -> Vec<PersistChange> {
-        self.settle();
         let before = std::mem::take(&mut self.stores.changed);
         let open = self.unconfirmed();
         let (mut v, mut puts) = (Vec::new(), Vec::new());
@@ -1318,7 +1317,7 @@ impl Router {
         out
     }
 
-    /// M5a §5.3: what leaves this device shows the own bundle `id`; or it is gone.
+    /// M5a §5.3: what leaves this device shows the own bundle `id`.
     fn no_longer_unseen(&mut self, id: &[u8; 16]) {
         if self.unseen.remove(id) {
             self.stores.touch(id);
@@ -1784,7 +1783,6 @@ impl Router {
             Input::DropOwn(ids) => {
                 for id in ids {
                     self.direct.remove(&id);
-                    self.stores.touch(&id);
                     self.take_handed(|h| h.id == id);
                     if self.stores.held.get(&id).is_some_and(|h| h.from == From::Own) {
                         self.stores.remove(&id);
@@ -2041,12 +2039,8 @@ impl Router {
         // what is kept beside the bundles goes with them, looked for only when one has gone
         let left = std::mem::take(&mut self.stores.left);
         if left {
-            let gone: Vec<[u8; 16]> = self.direct.keys().filter(|id| !self.stores.held.contains_key(*id)).copied().collect();
-            for id in gone {
-                self.direct.remove(&id);
-                self.stores.touch(&id);
-            }
             let stores = &self.stores;
+            self.direct.retain(|id, _| stores.held.contains_key(id));
             self.waited.retain(|id, _| stores.kept(id).is_some());
         }
         // M4 §7.1: pending refusals, at most every REFUSED_BATCH per link
@@ -2127,10 +2121,7 @@ impl Router {
             self.stores.ends_from = self.stores.first_end();
         }
         if left || self.stores.left {
-            let gone: Vec<[u8; 16]> = self.unseen.iter().filter(|id| !self.stores.held.contains_key(*id)).copied().collect();
-            for id in gone {
-                self.no_longer_unseen(&id);
-            }
+            self.unseen.retain(|id| self.stores.held.contains_key(id));
         }
         // standing links: re-offer acks, re-evaluate, reach
         let ids: Vec<LinkId> = self.links.keys().copied().collect();

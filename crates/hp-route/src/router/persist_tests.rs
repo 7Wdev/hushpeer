@@ -662,3 +662,23 @@ fn copies_that_changed_and_changed_back_are_not_written_again() {
     assert!(copies(3));
     assert!(matches!(&n.changes()[..], [PersistChange::Remove { .. }, PersistChange::Put { .. }]));
 }
+
+/// What is noted of an own bundle ends with it, also when the bundle is in no store: a full one dropped it,
+/// or there is no room for it at a start.
+#[test]
+fn the_row_of_an_own_bundle_goes_when_its_header_ends_or_no_store_takes_it() {
+    let start = |own: u64, place: OwnPlace| {
+        let mut n = Node::new(router(0, RouteParams::production().with_min_postage(0, 0).with_quotas(own, 0, 0, 0), T0), 9);
+        let bundle = strange(&mut TestRng::seeded(9), T0, 60);
+        let id = *bundle.bundle_id();
+        n.step(Input::OwnAgain { bundle, ack_secret: None, kept: Some(OwnKept { given_ms: if place == OwnPlace::Shown { 0 } else { T0 }, copies: 0, handed_on: place == OwnPlace::Dropped, place }) }, T0, &mut Seen::new());
+        (n, id)
+    };
+    let (mut n, id) = start(ITEM_SIZE, OwnPlace::Dropped);
+    n.step(Input::Tick, T0 + MIN, &mut Seen::new());
+    assert!(!n.r.persist_pending(), "written already");
+    n.step(Input::Tick, T0 + 61 * MIN, &mut Seen::new());
+    assert_eq!(n.changes(), [PersistChange::Own { id, kept: None }]);
+    let (mut n, id) = start(0, OwnPlace::Shown);
+    assert_eq!(n.changes(), [PersistChange::Own { id, kept: None }]);
+}

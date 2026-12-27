@@ -698,7 +698,6 @@ impl Stores {
         if h.store == StoreKind::Own {
             self.remove_dropped(&id);
         }
-        self.touch(&id);
         self.index(id, &h);
         self.hold(id, h);
         Admit::Stored
