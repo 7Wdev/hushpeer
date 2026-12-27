@@ -49,6 +49,9 @@ CREATE TABLE mailbox_own (           -- this account's mailboxes. row_key = u8(s
   -- in place (§5.2, orch 8005355588): 1: an accept has come since the newest ask, so a full answer
   -- (another device of that contact) changes nothing. Every new ask sets it to 0.
   accepted INTEGER NOT NULL DEFAULT 0 CHECK (accepted IN (0, 1)),
+  -- in place (§5.2, orch 8105419355): when this device gave the row a new key and asked again. asked_ms
+  -- of an active row is the time of its accept, not of that ask. 0: not since the row was written.
+  rekeyed_ms INTEGER NOT NULL DEFAULT 0,
   ver INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE mailbox_key_held (      -- own mailbox keys kept after a release or a rotation (§5.2). row_key = u64(id)
   id INTEGER PRIMARY KEY, key_sealed BLOB NOT NULL,

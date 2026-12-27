@@ -879,6 +879,9 @@ pub const MAILBOX_ANSWER_WAIT: Duration = secs(72 * HOUR);
 /// `MAILBOX_UNNAMED_FOR` after its answer, so a day less, in which the set with the key gets there
 /// (M5a §5.2; orch, issue #1, 8022094850, point 2; implementation).
 pub const MAILBOX_ACCEPT_WITHIN: Duration = secs(MAILBOX_UNNAMED_FOR.as_secs() - DAY);
+/// An `accept` sent more than this before the ask that it would answer belongs to an older ask.
+/// The day is for the two clocks (M5a §5.2; orch, issue #1, 8105419355, section 2; implementation).
+pub const MAILBOX_ANSWER_SKEW: Duration = secs(DAY);
 /// A contact with no device seen for this long is not chosen, and a chosen mailbox is replaced
 /// (M5a §5.2, ALGORITHMS §10: "silent for 72 h").
 pub const MAILBOX_UNREACHABLE: Duration = secs(72 * HOUR);
