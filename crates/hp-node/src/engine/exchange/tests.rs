@@ -35,6 +35,8 @@ struct Net {
     paused: [Option<Waiting>; 2],
     /// Nothing gets through between the engines.
     lost: bool,
+    /// Nor on these links, though both ends still have them up.
+    dead: BTreeSet<u64>,
     p: Pair,
     far: BTreeMap<(usize, u64), Far>,
     up_ms: BTreeMap<u64, u64>,
@@ -60,7 +62,7 @@ impl Net {
             n.live().tap.clear();
         }
         p.clock.0.fetch_add(10_000, Ordering::Relaxed);
-        Net { paused: [None, None], lost: false, p, far: BTreeMap::new(), up_ms: BTreeMap::new(), rng: TestRng::seeded(seed + 9), sent: [Vec::new(), Vec::new()] }
+        Net { paused: [None, None], lost: false, dead: BTreeSet::new(), p, far: BTreeMap::new(), up_ms: BTreeMap::new(), rng: TestRng::seeded(seed + 9), sent: [Vec::new(), Vec::new()] }
     }
     fn now(&self) -> u64 {
         self.p.clock.now_ms()
@@ -162,7 +164,7 @@ impl Net {
                         self.sent[i].push((id, now - self.up_ms[&id], b[..ENVELOPE_LEN].to_vec()));
                     }
                     match (far, frame) {
-                        (Far::Peer, _) if self.lost => {}
+                        (Far::Peer, _) if self.lost || self.dead.contains(&id) => {}
                         (Far::Peer, _) => to.push((1 - i, id, pt)),
                         (Far::Between(_, on), Frame::Flow(_)) => to.push((1 - i, *on, pt)),
                         (_, Frame::Flow(_)) => {}
@@ -1214,4 +1216,81 @@ fn a_device_that_floods_is_barred_on_every_link_for_ten_minutes() {
     n.sleep(10 * MIN);
     n.run(TICK);
     assert!(!n.live(B).exchange.flooder(&a));
+}
+
+/// B walks out of the Wi-Fi: the LAN link stays up at both ends for up to `LINK_IDLE_TIMEOUT` (30 s),
+/// but nothing gets through on it. With the exchange that link is bound, so A's message goes there
+/// without postage. How long until it has its postage, and so can go to an anchor; and how long until it
+/// arrives if there is a second bound link, over the internet, newer or older than the dead one?
+#[test]
+fn a_message_to_a_device_that_has_just_left_does_not_wait_on_the_dead_link() {
+    let mut bad = Vec::new();
+    // alone: until the message has its postage
+    let (mut n, mut w) = bound_pair("rb-left", 1_100, LinkKind::Lan);
+    n.run(5_000);
+    n.dead.insert(7);
+    n.run(1_000);
+    let from = n.now();
+    n.says(&mut w, A, "are you there?");
+    while n.unstamped(A) > 0 && n.now() - from < 60_000 {
+        n.run(TICK);
+        w.done(&mut n);
+    }
+    let first = n.now() - from;
+    let from = n.now();
+    n.says(&mut w, A, "hello?");
+    while n.unstamped(A) > 0 && n.now() - from < 60_000 {
+        n.run(TICK);
+        w.done(&mut n);
+    }
+    eprintln!("REVIEW left: postage after {first} ms, the next one's after {} ms", n.now() - from);
+    if first > 3_000 {
+        bad.push(format!("alone {first} ms"));
+    }
+    // with a second bound link
+    for (k, (old, new)) in [(LinkKind::Lan, LinkKind::Internet), (LinkKind::Internet, LinkKind::Lan)].into_iter().enumerate() {
+        let (mut n, mut w) = bound_pair(&format!("rb-left-{k}"), 1_110 + 10 * k as u64, old);
+        n.up(8, new);
+        n.run(5_000);
+        assert_eq!((n.bound(A).len(), n.bound(B).len()), (2, 2));
+        n.dead.insert(if old == LinkKind::Lan { 7 } else { 8 });
+        n.run(1_000);
+        let took: Vec<u64> = (0..3).map(|k| n.text_takes(&mut w, A, &format!("text {k}"))).collect();
+        eprintln!("REVIEW left, {old:?} link older: the LAN link is dead, three texts took {took:?} ms");
+        if took.iter().any(|t| *t > 3_000) {
+            bad.push(format!("{old:?} older {took:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// Review: the same promise with postage after `LINK_QUIET_MS` already. The peer's app is paused for 3 s,
+/// or for a minute, while three messages are written: each comes, and is shown, once.
+#[test]
+fn a_paused_peer_gets_each_message_once_also_when_postage_comes_early() {
+    for (k, (pause, then)) in [(3_000, 30_000), (60_000, 30_000), (60_000, 60_000)].into_iter().enumerate() {
+        for (j, kind) in [LinkKind::Lan, LinkKind::Internet].into_iter().enumerate() {
+            let (mut n, mut w) = bound_pair(&format!("ex-early-{k}-{j}"), 1_200 + 10 * k as u64 + 5 * j as u64, kind);
+            let had = n.got(B);
+            let mut told = n.listen(B);
+            n.pause(B);
+            for t in ["one", "two", "three"] {
+                n.says(&mut w, A, t);
+            }
+            n.run(pause);
+            w.done(&mut n);
+            let left = n.unstamped(A);
+            n.resume(B);
+            n.run(TICK);
+            w.done(&mut n);
+            n.run(then);
+            w.done(&mut n);
+            let bound = (n.bound(A).len(), n.bound(B).len());
+            assert_eq!((n.got(B), told_new(&mut told)), (had + 3, 3), "{pause} {kind:?}: each once");
+            assert!(n.live(A).direct_rows.is_empty(), "{pause} {kind:?}");
+            let next = (n.text_takes(&mut w, A, "after"), n.text_takes(&mut w, B, "back"));
+            println!("REVIEW paused {pause} ms, {kind:?}: {left} of 3 still without postage; {then} ms later bound {bound:?}, the next texts of A and B took {next:?} ms");
+            assert_eq!(next.0, 0, "{pause} {kind:?}: A's goes at once again");
+        }
+    }
 }
