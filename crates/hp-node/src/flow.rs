@@ -18,9 +18,10 @@
 //! to a bound link alone, and on a link that is not proven only two frames are tried at all, the
 //! exchange's (M4 §15.15), so an honest device stays far below.
 //!
-//! **What an attacker still gets:** while it keeps using up the shared part with ever new links, the
-//! exchange on other new links binds nothing, so typing doesn't show there. A link that is proven
-//! already isn't affected.
+//! **What an attacker still gets:** while it keeps using up the shared part with ever new links, a
+//! frame on another new link is not read if its hint names no session here. One whose hint does is
+//! read by that session alone and never comes here (`Device::hint_opens`), so the exchange with a
+//! contact goes on. A link that is proven already isn't affected.
 //!
 //! Nothing here logs.
 

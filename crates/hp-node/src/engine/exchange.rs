@@ -12,7 +12,7 @@
 //! the same tick. A real one goes only if the commit of the session's step was done before its time;
 //! else the made-up one goes at that time, and the real one is dropped, since a late one would say
 //! that it was real. A commit shows too, by the time it takes, so a made-up frame has one as well, and
-//! so has each frame of the other end that is tried, whether a session opened it or not.
+//! so has each of the other end's two, whether a session opened it or not, and if it wasn't read too.
 //!
 //! **Which offer is real.** On a LAN an identity changes, so there it goes by the link's interest
 //! filter, and that is a claim that every contact of the claimed device can make. So a claim costs
@@ -24,6 +24,10 @@
 //! **A link is bound here once the other end's value has come and this end's has gone,** whatever
 //! came first. Since both go before anything else that needs the binding, the other end has bound the
 //! link too when such a thing arrives.
+//!
+//! **An end that takes a binding away can't say so.** So the other one gives it up by itself when what
+//! goes on the link without postage isn't acknowledged (`Live::silent_links`). And a device that lost
+//! it for asking too much gets no other for a while (`Live::flooded_on`).
 
 use hp_wire::consts::{EXCHANGE_ANSWER, EXCHANGE_ANSWER_LATEST, EXCHANGE_COMMIT, EXCHANGE_MAKE, EXCHANGE_OFFER, OFFER_CROSSING, OFFER_WAIT_MAX, OFFER_WAIT_MIN, TOKEN_FLOOD_BAR};
 
