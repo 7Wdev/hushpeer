@@ -1089,6 +1089,60 @@ fn a_device_a_year_ahead_blocks_nobodys_posts() {
     assert_eq!(n.blocks_at(1, &b), vec![9, 10]);
 }
 
+/// A post named after one of a fast clock lies ahead of this device's own clock. The next one still
+/// waits its hour: a mailbox that saw each change at once would learn when the user makes them.
+#[test]
+fn posts_behind_a_fast_clocks_are_a_batch_apart_too() {
+    let (mut e, mut n, mut b, t) = two_posted("bp-ahead", 7_070);
+    // E's clock is two days ahead: every mailbox takes that
+    let fast = t + 2 * DAY;
+    e.block(9, fast);
+    e.step(fast, &mut b);
+    assert!(e.confirm(1, &b, fast));
+    let t = t + 2 * HOUR;
+    sync(&mut e, &mut n, t);
+    n.step(t, &mut b);
+    b.got(1);
+    n.block(10, t);
+    n.step(t, &mut b);
+    assert_eq!(whole(&b.got(1)).0, fast + 1);
+    assert!(n.confirm(1, &b, t));
+    for i in 1..60 {
+        n.block(10 + i, t + u64::from(i) * 60_000);
+        n.step(t + u64::from(i) * 60_000, &mut b);
+        assert!(b.got(1).is_empty(), "minute {i}");
+    }
+    n.step(t + HOUR, &mut b);
+    assert_eq!(whole(&b.got(1)).0, fast + 2);
+    assert_eq!(n.blocks_at(1, &b).len(), 61);
+}
+
+/// A post made under a clock that ran far ahead, which no mailbox ever took: once the clock is
+/// right it is not waited for until that time comes.
+#[test]
+fn a_post_from_the_far_future_that_nobody_took_is_made_new() {
+    let (mut d, mut b, t) = posted("future", 50, 1);
+    let far = t + 400 * DAY;
+    d.block(9, far);
+    d.step(far, &mut b);
+    b.got(1);
+    // the clock is right again, the contents are the same, and the mailbox holds nothing
+    b.0.get_mut(&1).unwrap().held = None;
+    let t = d.restart(t + 3 * HOUR);
+    d.step(t, &mut b);
+    assert_eq!(whole(&b.got(1)).0, t);
+    assert!(d.confirm(1, &b, t));
+    assert_eq!(d.blocks_at(1, &b), vec![9]);
+    // one in the next week, by a clock a little fast, is still the one to hand over
+    let near = week_start(week_of(t) + 1);
+    d.block(10, near);
+    d.step(near, &mut b);
+    let name = whole(&b.got(1)).0;
+    let t = d.restart(near - HOUR);
+    d.step(t, &mut b);
+    assert_eq!(whole(&b.got(1)).0, name);
+}
+
 /// What the mailboxes see says nothing of the number of contacts but the padding step: accounts
 /// of the same step hand over the same number of pieces of the same sizes, in the same order.
 #[test]

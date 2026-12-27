@@ -197,6 +197,9 @@ pub(crate) struct Poster {
     look: bool,
     /// When the next check is due.
     next_ms: u64,
+    /// When this device last made a post, by its own clock: the post's name can lie ahead of it
+    /// (behind one of a fast clock), and then says nothing of the pace. 0: not since the start.
+    made_ms: u64,
     plan: Plan,
     /// Something may be left to hand over.
     serving: bool,
@@ -286,6 +289,7 @@ impl Poster {
             start_ms: 0,
             look: true,
             next_ms: 0,
+            made_ms: 0,
             plan: Plan::Nothing,
             serving: true,
             offers: BTreeMap::new(),
@@ -377,9 +381,10 @@ impl Poster {
             o => 1 + o.iter().filter(|d| **d < own.device).count() as u64,
         };
         // a post not announced yet may be at a mailbox already: contents that moved on, or a new
-        // week, need another one, also when they moved back to what the last post held
+        // week, need another one, also when they moved back to what the last post held; and one
+        // more than a week ahead, made while this clock ran fast, is taken by no mailbox
         let open = out.as_ref().filter(|o| !o.announced);
-        if open.is_some_and(|o| o.digests == d && o.week >= week_of(now)) {
+        if open.is_some_and(|o| o.digests == d && (week_of(now)..=week_of(now).saturating_add(1)).contains(&o.week)) {
             return Ok(Plan::Nothing);
         }
         let mut full: Option<u64> = None;
@@ -405,7 +410,7 @@ impl Poster {
             None => {}
         }
         // at most one per batch, this device's own under way included
-        let made = last.as_ref().map(|l| l.full_ms).into_iter().chain(out.as_ref().map(|o| o.post_ms)).filter(|t| !due::ahead(*t, now)).max();
+        let made = last.as_ref().map(|l| l.full_ms).into_iter().chain(out.as_ref().map(|o| o.post_ms)).chain([self.made_ms]).filter(|t| !due::ahead(*t, now)).max();
         let limit = made.map_or(0, |t| t.saturating_add(batch));
         let soon = full.map(|t| t.max(limit));
         if soon.is_some_and(|t| t <= now) {
@@ -450,7 +455,9 @@ impl Poster {
             )?;
             tx.execute("DELETE FROM backup_retag", [])?;
             Ok::<_, IdentityError>(())
-        })
+        })?;
+        self.made_ms = now;
+        Ok(())
     }
 
     /// Hands every mailbox in reach what it has not confirmed, once per route.
