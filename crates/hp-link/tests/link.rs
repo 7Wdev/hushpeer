@@ -808,3 +808,161 @@ async fn a_release_without_a_hold_does_nothing() {
     while ae.recv().await.is_some() {}
     assert_eq!(tokio::task::spawn_blocking(move || a.current_addrs()).await.unwrap(), None);
 }
+
+/// The Stand-in, issue #1, 8105373358: a stranger on the same network opened links as fast as it liked, and
+/// each brought a few frames that cost this device a try. One address has 16 links at once now. The links
+/// that are here stay, this device's own dials go through, and a place is free again when a link ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_gets_no_more_than_its_places() {
+    let _g = SERIAL.lock().await;
+    let (a, mut rx) = LinkManager::start(cfg(), Box::new(TestRng::seeded(51)), 0).unwrap();
+    let saddr = a.local_addrs()[0];
+    let mut rng = TestRng::seeded(52);
+    let mut strangers = Vec::new();
+    let mut up = 0;
+    for _ in 0..40 {
+        let ident = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+        let n = QuicNode::bind(ident, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let l = tokio::time::timeout(Duration::from_secs(5), n.connect(saddr)).await;
+        up += usize::from(matches!(l, Ok(Ok(_))));
+        strangers.push((n, l));
+    }
+    assert_eq!(up, 16, "links of one address");
+    for _ in 0..16 {
+        next_up(&mut rx).await;
+    }
+    // they all go, and a peer that was refused gets in when it comes back
+    strangers.clear();
+    let end = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let ident = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+        let n = QuicNode::bind(ident, "127.0.0.1:0".parse().unwrap()).unwrap();
+        if matches!(tokio::time::timeout(Duration::from_secs(5), n.connect(saddr)).await, Ok(Ok(_))) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < end, "no place came free");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// From the Stand-in's review of `gate.rs` (issue #1, 8106368005): the opening packets of 64 handshakes, from four addresses of 127/8, and never
+/// another packet (whoever writes made-up sender addresses needs not even have them). How long does a
+/// device with its own address wait for a link then?
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handshakes_that_never_go_on_keep_nobody_out() {
+    half_open(0).await;
+}
+
+/// The same from a host that has the addresses, so it can answer a Retry: it gets A's first packet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nor_do_those_of_a_host_that_has_the_addresses() {
+    half_open(1).await;
+}
+
+async fn half_open(answers: usize) {
+    let _g = SERIAL.lock().await;
+    let (a, _rx) = LinkManager::start(cfg(), Box::new(TestRng::seeded(61)), 0).unwrap();
+    let saddr = a.local_addrs()[0];
+    let mut rng = TestRng::seeded(62);
+    let honest = async |rng: &mut TestRng| {
+        let t = tokio::time::Instant::now();
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let ident = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), rng).unwrap();
+            let n = QuicNode::bind(ident, "127.0.0.99:0".parse().unwrap()).unwrap();
+            if matches!(tokio::time::timeout(Duration::from_secs(5), n.connect(saddr)).await, Ok(Ok(_))) || t.elapsed() > Duration::from_secs(30) {
+                return (t.elapsed(), tries);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    assert!(honest(&mut rng).await.0 < Duration::from_secs(2), "control");
+    let mut keep = Vec::new();
+    for i in 0..64u8 {
+        let out = tokio::net::UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 10 + i / 16), 0)).await.unwrap();
+        let inn = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = inn.local_addr().unwrap();
+        // from the stranger to A; of what A answers, the first `answers` packets go back
+        keep.push(tokio::spawn(async move {
+            let (mut b, mut c, mut left, mut from) = ([0u8; 2048], [0u8; 2048], answers, None);
+            loop {
+                tokio::select! {
+                    Ok((n, f)) = inn.recv_from(&mut b) => {
+                        from = Some(f);
+                        let _ = out.send_to(&b[..n], saddr).await;
+                    }
+                    Ok((n, _)) = out.recv_from(&mut c), if left > 0 => {
+                        left -= 1;
+                        if let Some(f) = from {
+                            let _ = inn.send_to(&c[..n], f).await;
+                        }
+                    }
+                    else => break,
+                }
+            }
+        }));
+        let ident = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+        let n = QuicNode::bind(ident, "127.0.0.1:0".parse().unwrap()).unwrap();
+        keep.push(tokio::spawn(async move {
+            let _ = n.connect(at).await;
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let busy = honest(&mut rng).await;
+    keep.iter().for_each(|k| k.abort());
+    a.shutdown();
+    assert!(busy.0 < Duration::from_secs(2), "shut out for {:?}", busy.0);
+}
+
+/// The Stand-in, issue #1, 8106368005: whoever announces many instances is dialed once for each. The links
+/// that come of it are no more for one address than those that it could open itself, and a real peer is still
+/// found among a thousand made-up announcements.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_announces_many_devices_gets_no_more_links_than_its_places() {
+    let _g = SERIAL.lock().await;
+    let mut rng = TestRng::seeded(72);
+    let (a, mut rx) = LinkManager::start(cfg(), Box::new(TestRng::seeded(71)), 0).unwrap();
+    // real nodes of one stranger, each announced
+    let mut nodes = Vec::new();
+    for _ in 0..40 {
+        let ident = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+        let name = hp_link::identity::instance_name(ident.node_id());
+        let n = Arc::new(QuicNode::bind(ident, "127.0.0.1:0".parse().unwrap()).unwrap());
+        a.announced(name, n.local_addr().unwrap());
+        let n2 = n.clone();
+        nodes.push(tokio::spawn(async move {
+            let mut links = Vec::new();
+            while let Some(l) = n2.accept().await {
+                links.push(l);
+            }
+        }));
+    }
+    let mut up = 0;
+    let end = tokio::time::Instant::now() + Duration::from_secs(12);
+    while let Ok(Some(e)) = tokio::time::timeout_at(end, rx.recv()).await {
+        up += usize::from(matches!(e, LinkEvent::Up { .. }));
+    }
+    assert_eq!(up, 16, "links to one address");
+    // a thousand made-up ones at other addresses, then a real one at its own
+    for i in 0..1_000u32 {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&i.to_be_bytes());
+        a.announced(hp_link::identity::instance_name(&id), format!("127.1.{}.{}:9", i / 250, i % 250 + 1).parse().unwrap());
+    }
+    let ident = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
+    let name = hp_link::identity::instance_name(ident.node_id());
+    let real = QuicNode::bind(ident, "127.0.0.77:0".parse().unwrap()).unwrap();
+    let addr = real.local_addr().unwrap();
+    let found = tokio::spawn(async move { real.accept().await.is_some_and(|l| l.is_ok()) });
+    let end = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !found.is_finished() {
+        assert!(tokio::time::Instant::now() < end, "the real one is not found");
+        // it is announced again and again, as mDNS does
+        a.announced(name.clone(), addr);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(found.await.unwrap());
+    nodes.iter().for_each(|n| n.abort());
+    a.shutdown();
+}

@@ -315,6 +315,20 @@ pub const PQ_UNSEALED_CHAINS_MAX: u32 = 8;
 pub const HINT_WINDOW: u32 = 32;
 /// Ratchet envelopes held per device while no session opens them (M1b §6.5); 72 h each.
 pub const HELD_ENVELOPES_MAX: u32 = 1000;
+/// Inputs kept while the storage is blocked, to carry out afterwards (M3 §5.2): frames of a device
+/// link, invites found. Beyond that the link closes, and an invite is looked up again. Implementation.
+pub const BLOCKED_INPUTS_MAX: usize = 256;
+/// Bundles that came while the storage was blocked and are opened in one step afterwards (M3 §5.2).
+/// Implementation.
+pub const GIVEN_PER_STEP: usize = 64;
+/// The room kept for a full disk (M1a §2.9), for what removes something then. Implementation.
+pub const STORE_RESERVE: u64 = 4 * MIB;
+/// How often it is tried to make it, while it is missing. Implementation.
+pub const STORE_RESERVE_EVERY: Duration = Duration::from_secs(30);
+/// Expired messages whose texts go in one commit, and how many bytes of texts: it must fit into
+/// `STORE_RESERVE` (M1a §2.9). The rest goes with the next ones. Implementation.
+pub const EXPIRE_PER_COMMIT: usize = 64;
+pub const EXPIRE_BYTES_PER_COMMIT: usize = 512 * KIB as usize;
 /// Incomplete fragmented objects pending per device (M1b §6.4).
 pub const FRAGMENT_OBJECTS_MAX: u32 = 64;
 /// Of those, at most from the devices of one account over bound links, and from each other link
@@ -416,10 +430,16 @@ pub const ACK_REQUESTS_LINK: u32 = 64;
 pub const ACK_REQUESTS_STRANGERS: u32 = 128;
 /// Secrets in one `AckPush` (M2 run-1 answer E1).
 pub const ACK_PUSH_MAX: u32 = 64;
+/// Frames of route messages that may wait for a link before what its peer asks for is answered later
+/// (M2 §6.4): more than three answers of the largest kind on an S link. An implementation constant.
+pub const ANSWERS_WAIT_MAX: usize = 128;
 /// Gossip ack table entries (E1); oldest arrival dropped first.
 pub const ACK_GOSSIP_MAX: u32 = 20_000;
 /// Bundle ids in one `GatewayIds` message (M2 run-2 answer F1).
 pub const GATEWAY_IDS_MAX: u32 = 64;
+/// Ids that a peer named in `GatewayIds` and whose bundles have not come, remembered per link. An
+/// implementation constant.
+pub const GATEWAY_IDS_KEPT: usize = 16_384;
 /// Version of the route channel, the first byte of `Hello` (M4 §7.1: 2 adds `Refused`).
 pub const ROUTE_VERSION: u8 = 2;
 /// M4 §7.1: at most this many ids in one `Refused` message, sent at most every `REFUSED_BATCH`.
@@ -855,6 +875,10 @@ pub const MBOX_EXPIRY_JITTER: Duration = secs(6 * HOUR);
 pub const MAILBOX_CHOICE_EVERY: Duration = secs(DAY);
 /// A `MailboxAsk` with no answer for this long counts as `full` (M5a §5.2).
 pub const MAILBOX_ANSWER_WAIT: Duration = secs(72 * HOUR);
+/// An `accept` counts only for an ask younger than this: the mailbox may have ended the duty
+/// `MAILBOX_UNNAMED_FOR` after its answer, so a day less, in which the set with the key gets there
+/// (M5a §5.2; orch, issue #1, 8022094850, point 2; implementation).
+pub const MAILBOX_ACCEPT_WITHIN: Duration = secs(MAILBOX_UNNAMED_FOR.as_secs() - DAY);
 /// A contact with no device seen for this long is not chosen, and a chosen mailbox is replaced
 /// (M5a §5.2, ALGORITHMS §10: "silent for 72 h").
 pub const MAILBOX_UNREACHABLE: Duration = secs(72 * HOUR);

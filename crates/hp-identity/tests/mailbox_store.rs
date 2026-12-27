@@ -602,6 +602,43 @@ fn a_full_answer_hands_the_slot_to_another_contact_for_the_day() {
     assert!(!mem.is_full(a, now + 1 + DAY), "for the day");
 }
 
+/// The contact that takes a released slot serves it: its `accept` counts, its key reaches the set,
+/// and the released mailbox's key alone is held. The release's op, made after the slot had its new
+/// row, had emptied it: the new key was held as one that is gone, its `accept` was ignored, and the
+/// slot had no mailbox until the next rotation.
+#[test]
+fn a_mailbox_that_takes_a_released_slot_serves_once_it_accepts() {
+    for unanswered in [false, true] {
+        let mut m = me("mbs-taken", 211);
+        let now_h = T0 / HOUR + 100;
+        let ids = six(&mut m, now_h);
+        let mut now = now_h * HOUR;
+        let mut mem = ChoiceMemory::default();
+        let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+        let (a, k) = &out.asks[0];
+        let o = if unanswered {
+            now += 72 * HOUR;
+            for (b, x) in &out.asks[1..] {
+                assert!(matches!(answer(&mut m, &mut mem, b, x.slot, true, now), AnswerOutcome::Accepted));
+            }
+            for id in &ids {
+                mailbox_store::record_seen(&mut m.n.store, id, now, true).unwrap();
+            }
+            mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap()
+        } else {
+            let AnswerOutcome::Replaced(o) = answer(&mut m, &mut mem, a, k.slot, false, now) else { panic!("full: chosen again") };
+            o
+        };
+        assert_eq!((o.releases.clone(), o.asks[0].0, o.asks[0].1.slot), (vec![(*a, k.slot)], ids[5], k.slot));
+        let r = answer(&mut m, &mut mem, &ids[5], k.slot, true, now + 1);
+        assert!(matches!(r, AnswerOutcome::Accepted), "unanswered {unanswered}: {r:?}");
+        let set = account::mailbox_update_tick(&mut m.n.store, &m.n.account, now + 1, &mut m.n.rng).unwrap().expect("its key is published").aks;
+        assert!(set.mbox_keys.iter().any(|x| x.expose_secret() == o.asks[0].1.key.expose_secret()));
+        let held: i64 = m.n.store.conn().query_row("SELECT count(*) FROM mailbox_key_held", [], |r| r.get(0)).unwrap();
+        assert_eq!(held, 1, "the released mailbox's key");
+    }
+}
+
 #[test]
 fn an_ask_unanswered_for_seventy_two_hours_counts_as_full() {
     let mut m = me("mbs-wait", 220);
@@ -992,4 +1029,171 @@ fn an_own_device_whose_days_ran_keeps_the_row_when_another_one_ends_the_duty() {
 
 fn accepted_ms(m: &Me, c: &Acc) -> u64 {
     m.n.store.conn().query_row("SELECT accepted_ms FROM mailbox_duty WHERE owner = ?1", [&c[..]], |r| r.get::<_, i64>(0)).unwrap() as u64
+}
+
+// ------------------------------------------------------- an `accept` that is read late (§5.2)
+
+/// Orch (8022094850, point 2): the mailbox ends a duty whose key the owner's sets don't name 7 days
+/// after its answer at the earliest, so an `accept` counts for less than 6 days after the ask.
+const LATE: u64 = 6 * DAY;
+
+/// V asked its five mailboxes at the returned time. Four accepted at once and their keys are
+/// published; the fifth's answer didn't come: its account and the ask.
+fn asked(name: &str, seed: u64) -> (Me, Vec<Acc>, Acc, MailboxAsk, u64) {
+    let mut m = me(name, seed);
+    let now_h = T0 / HOUR + 100;
+    let ids = six(&mut m, now_h);
+    let now = now_h * HOUR;
+    let mut mem = ChoiceMemory::default();
+    let mut out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+    let (a, k) = out.asks.remove(0);
+    for (b, k) in &out.asks {
+        assert!(matches!(answer(&mut m, &mut mem, b, k.slot, true, now), AnswerOutcome::Accepted));
+    }
+    assert_eq!(update(&mut m, now).expect("their keys").len(), 4);
+    (m, ids, a, k, now)
+}
+
+/// V was off, and is back at `now`: its contacts are seen again, and the choice hasn't run yet.
+fn back(m: &mut Me, ids: &[Acc], now: u64) -> ChoiceMemory {
+    for id in ids {
+        mailbox_store::record_seen(&mut m.n.store, id, now, true).unwrap();
+    }
+    ChoiceMemory::default()
+}
+
+/// The mailbox keys of the set that a mailbox update makes at `now`, if it makes one.
+fn update(m: &mut Me, now: u64) -> Option<Vec<[u8; 32]>> {
+    let r = account::mailbox_update_tick(&mut m.n.store, &m.n.account, now, &mut m.n.rng).unwrap()?;
+    Some(r.aks.mbox_keys.iter().map(|k| *k.expose_secret()).collect())
+}
+
+/// `(account, active, since)` of `slot`.
+fn slot_of(m: &Me, slot: u8) -> Option<(Acc, bool, u64)> {
+    account::current_mailboxes(&m.n.store).unwrap().iter().find(|x| x.slot == slot).map(|x| (x.account_id, x.active, x.since_ms))
+}
+
+/// V was off for ten days. The mailbox accepted on the first and ended the duty on the eighth, so
+/// its `accept` and its `false` wait for V, in either order: another contact takes the slot, and the
+/// key that nobody serves reaches no set.
+#[test]
+fn a_late_accept_and_the_false_after_it_leave_the_slot_to_another_contact() {
+    for accept_first in [true, false] {
+        let (mut m, ids, a, k, asked) = asked("mbs-late-both", 320);
+        let now = asked + 10 * DAY;
+        let mut mem = back(&mut m, &ids, now);
+        let first = answer(&mut m, &mut mem, &a, k.slot, accept_first, now);
+        let old = if accept_first {
+            let AnswerOutcome::AskedAgain(again) = first else { panic!("too old to count: {first:?}") };
+            assert_eq!((again.slot, again.key.expose_secret(), again.quota), (k.slot, k.key.expose_secret(), k.quota));
+            assert_eq!(update(&mut m, now), None, "the key is not published");
+            answer(&mut m, &mut mem, &a, k.slot, false, now + 1)
+        } else {
+            first
+        };
+        let AnswerOutcome::Replaced(o) = old else { panic!("it counts for the new ask: {old:?}") };
+        assert_eq!(o.releases, vec![(a, k.slot)]);
+        assert_eq!(o.asks.iter().map(|(b, x)| (*b, x.slot)).collect::<Vec<_>>(), vec![(ids[5], k.slot)]);
+        if !accept_first {
+            assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + 1), AnswerOutcome::Ignored));
+        }
+        assert_eq!(update(&mut m, now + 2), None);
+        let r = answer(&mut m, &mut mem, &ids[5], k.slot, true, now + HOUR);
+        assert!(matches!(r, AnswerOutcome::Accepted), "accept first {accept_first}: {r:?}, {:?}", slot_of(&m, k.slot));
+        let keys = update(&mut m, now + HOUR).expect("the other contact's key");
+        assert!(keys.len() == 5 && keys.contains(o.asks[0].1.key.expose_secret()) && !keys.contains(k.key.expose_secret()));
+        assert_eq!(slot_of(&m, k.slot), Some((ids[5], true, now + HOUR)));
+    }
+}
+
+/// The same with the `false` lost. V would have counted on a mailbox that serves it no more.
+#[test]
+fn a_late_accept_whose_false_was_lost_asks_the_same_mailbox_again() {
+    let (mut m, ids, a, k, asked) = asked("mbs-late-lost", 321);
+    let now = asked + 10 * DAY;
+    let mut mem = back(&mut m, &ids, now);
+    let at = clock(&m);
+    let r = answer(&mut m, &mut mem, &a, k.slot, true, now);
+    let AnswerOutcome::AskedAgain(again) = r else { panic!("too old to count: {r:?}") };
+    assert_eq!((again.slot, again.key.expose_secret()), (k.slot, k.key.expose_secret()));
+    assert!(clock(&m) > at, "the own other devices hear of the new ask by an op");
+    assert_eq!(slot_of(&m, k.slot), Some((a, false, now)), "asked from now");
+    assert_eq!(update(&mut m, now), None, "the key is not published");
+    // the mailbox answers the new ask
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + HOUR), AnswerOutcome::Accepted));
+    assert!(update(&mut m, now + HOUR).expect("published now").contains(k.key.expose_secret()));
+    assert_eq!(slot_of(&m, k.slot), Some((a, true, now + HOUR)));
+}
+
+/// To the millisecond, and each ask has its own six days.
+#[test]
+fn an_accept_counts_until_just_before_six_days_after_the_ask() {
+    for (after, counts) in [(LATE - 1, true), (LATE, false), (LATE + 1, false)] {
+        let (mut m, ids, a, k, asked) = asked("mbs-late-edge", 322);
+        let now = asked + after;
+        let mut mem = back(&mut m, &ids, now);
+        let r = answer(&mut m, &mut mem, &a, k.slot, true, now);
+        assert_eq!(matches!(r, AnswerOutcome::Accepted), counts, "{after}: {r:?}");
+        assert_eq!(matches!(r, AnswerOutcome::AskedAgain(_)), !counts, "{after}: {r:?}");
+        if !counts {
+            assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + LATE), AnswerOutcome::AskedAgain(_)));
+            assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + 2 * LATE - 1), AnswerOutcome::Accepted));
+        }
+    }
+}
+
+/// V's clock went back since the ask: nobody can say how old it is, so it doesn't count, and the new
+/// ask has a time of the clock as it is now. Within the skew allowed anywhere it is a new ask's.
+#[test]
+fn an_accept_for_an_ask_from_the_future_does_not_count() {
+    let skew = hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64;
+    for (before, counts) in [(skew, true), (skew + 1, false), (30 * DAY, false)] {
+        let (mut m, _, a, k, asked) = asked("mbs-late-clock", 323);
+        let mut mem = ChoiceMemory::default();
+        let now = asked - before;
+        let r = answer(&mut m, &mut mem, &a, k.slot, true, now);
+        assert_eq!(matches!(r, AnswerOutcome::Accepted), counts, "{before}: {r:?}");
+        if !counts {
+            assert_eq!(slot_of(&m, k.slot), Some((a, false, now)));
+            assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + HOUR), AnswerOutcome::Accepted), "and that one counts");
+        }
+    }
+}
+
+/// The new ask is unanswered (M5a §5.2, "the first answer settles the ask"), also where an own
+/// device's op had left the mark of an earlier `accept` in the row: a `false` to it counts.
+#[test]
+fn asking_again_clears_the_mark_of_an_earlier_accept() {
+    let (mut m, ids, a, k, asked) = asked("mbs-late-mark", 324);
+    m.n.store.conn().execute("UPDATE mailbox_own SET accepted = 1 WHERE slot = ?1", [k.slot]).unwrap();
+    let now = asked + LATE;
+    let mut mem = back(&mut m, &ids, now);
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now), AnswerOutcome::AskedAgain(_)));
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, false, now + 1), AnswerOutcome::Replaced(_)));
+}
+
+/// An own other device took the `accept` in time and published the key; this one was off, and reads
+/// its copy late, before that device's op. Its op for the new ask makes the row an asked one there
+/// too, but the key stays in the set that names it, so the mailbox goes on serving, and its next
+/// `accept` makes the row active again.
+#[test]
+fn a_late_ask_again_by_an_own_other_device_takes_no_published_key_away() {
+    let (mut m, ids, a, k, asked) = asked("mbs-late-peer", 325);
+    let other = [0x5E; 16];
+    m.own.current.push(other);
+    let mut mem = ChoiceMemory::default();
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, asked + HOUR), AnswerOutcome::Accepted));
+    assert!(update(&mut m, asked + 5 * DAY).expect("published in time").contains(k.key.expose_secret()));
+
+    let now = asked + 10 * DAY;
+    let mut mem = back(&mut m, &ids, now);
+    let row = hp_wire::devrecord::MailboxOwn { slot: k.slot, account_id: a, key: SecretKey32::from_bytes(*k.key.expose_secret()), state: 1, asked_ms: now, listen_until_epoch: None };
+    let op = SyncOp { id: OpId { counter: 900, device_id: other }, body: SyncBody::MailboxChoice(row) };
+    syncstore::receive(&mut m.n.store, &m.hk, &m.own, &mut RepairMemory::default(), other, &op.encode().unwrap(), None, now, &mut m.n.rng).unwrap();
+    assert_eq!(slot_of(&m, k.slot), Some((a, false, now)), "control: asked again here too");
+    assert_eq!(update(&mut m, now + DAY), None, "no set without the key");
+    let set = account::own_aks(&m.n.store, &m.n.account).unwrap();
+    assert!(set.mbox_keys.iter().any(|x| x.expose_secret() == k.key.expose_secret()));
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + DAY), AnswerOutcome::Accepted));
+    assert_eq!(update(&mut m, now + 2 * DAY), None, "published already");
 }

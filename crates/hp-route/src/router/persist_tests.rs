@@ -24,7 +24,8 @@ struct Whole {
 }
 
 impl Whole {
-    /// What the relay store should hold now: every held bundle is looked at.
+    /// What the relay store should hold now: every held bundle is looked at, and every bucket's copy of one
+    /// that goes on as a relay's too.
     fn wanted(r: &Router) -> (Rows, OwnRows) {
         let open: BTreeSet<[u8; 16]> = r.handed.iter().filter(|h| h.comes_back(&r.p)).map(|h| h.id).collect();
         let copies = |id: &[u8; 16], h: &Held| match h.copies {
@@ -33,7 +34,7 @@ impl Whole {
             n => n,
         };
         let mut relay = Rows::new();
-        for (id, h) in &r.stores.held {
+        for (id, h) in r.stores.held.iter().chain(&r.stores.beside) {
             let owners: Vec<Option<[u8; 32]>> = match h.store {
                 StoreKind::Own => vec![],
                 StoreKind::Relay | StoreKind::Anchor(_) | StoreKind::Reserved(_) => vec![None],
@@ -71,8 +72,8 @@ impl Whole {
         }
         for ((id, m), p) in &relay {
             if self.relay.get(&(*id, *m)) != Some(p) {
-                let h = &r.stores.held[id];
-                let mut blob = vec![1, p.0, u8::from(h.from == From::Internet)];
+                let h = if m.is_some() { r.stores.in_buckets(id).unwrap() } else { &r.stores.held[id] };
+                let mut blob = vec![1, p.0, u8::from(h.from == From::Internet) + 2 * u8::from(h.beside)];
                 blob.extend_from_slice(&h.stored_expiry_min.to_be_bytes());
                 blob.extend_from_slice(&h.bundle.encode()[..]);
                 v.push(PersistChange::Put { id: *id, mailbox: *m, expires_ms: u64::from(h.stored_expiry_min) * 60_000, blob });
@@ -142,10 +143,16 @@ impl Node {
             _ => {}
         }
         let kept = matches!(input, Input::Tick).then(|| self.r.stores.kept_all().map(|(id, _)| *id).collect::<BTreeSet<_>>());
+        // each bucket below its owner's quota, as it was
+        let buckets: Vec<([u8; 32], BTreeSet<[u8; 16]>)> = OWNERS
+            .iter()
+            .map(|o| ([*o; 32], self.r.stores.held.keys().chain(self.r.stores.beside.keys()).filter(|id| self.r.stores.in_mailbox(id, &[*o; 32])).copied().collect::<BTreeSet<_>>()))
+            .filter(|(o, b)| (b.len() as u64) * ITEM_SIZE < self.r.mailbox_quota(o).unwrap_or(0))
+            .collect();
         let out = self.r.step(input, now, &mut self.rng);
         // a row that found its place again is there already
         if let Some((id, mailbox, written)) = restored
-            && let Some(h) = self.r.stores.held.get(&id)
+            && let Some(h) = if mailbox.is_some() { self.r.stores.in_buckets(&id) } else { self.r.stores.held.get(&id) }
             && mailbox.map_or(h.store == StoreKind::Relay, |o| self.r.stores.in_mailbox(&id, &o))
         {
             self.whole.relay.insert((id, mailbox), (h.copies, written));
@@ -155,7 +162,13 @@ impl Node {
                 Output::ToSession { bundle_id, .. } => self.session.push(*bundle_id),
                 Output::Event(RouteEvent::Purged { bundle_id }) => drop(self.outbox.remove(bundle_id)),
                 Output::Event(RouteEvent::Transfer { case, .. }) => count(seen, format!("case {case:?}")),
-                Output::Event(RouteEvent::Evicted { .. }) => count(seen, "evicted"),
+                Output::Event(RouteEvent::Evicted { bundle_id }) => {
+                    count(seen, "evicted");
+                    // not for its owner's quota: the mailbox was full
+                    if buckets.iter().any(|(o, b)| b.contains(bundle_id) && !self.r.stores.in_mailbox(bundle_id, o)) {
+                        count(seen, "evicted for another owner");
+                    }
+                }
                 _ => {}
             }
         }
@@ -175,7 +188,7 @@ impl Node {
     /// there was before it; the marks of what this very tick took go at the next.
     fn ticked(&self, kept: &BTreeSet<[u8; 16]>, now: u64) {
         let (s, min) = (&self.r.stores, min_of(now));
-        assert!(s.held.values().chain(s.aside.values()).all(|h| h.stored_expiry_min > min), "expired");
+        assert!(s.held.values().chain(s.aside.values()).chain(s.beside.values()).all(|h| h.stored_expiry_min > min), "expired");
         assert!(s.dropped.values().all(|d| d.2 > min), "ended");
         assert!(self.r.unseen.iter().all(|id| s.held.contains_key(id)), "unseen, and gone");
         assert!(self.r.direct.keys().chain(self.r.waited.keys()).all(|id| kept.contains(id)), "marks of bundles that are gone");
@@ -189,8 +202,20 @@ impl Node {
     fn changes(&mut self) -> Vec<PersistChange> {
         let v = self.r.persist_changes();
         assert_eq!(v, self.whole.changes(&self.r));
+        self.marks();
         assert!(!self.r.persist_pending(), "all of it was given");
         v
+    }
+
+    /// Once all is given, the marks alone say what is written (`Held::written`), of both copies of a bundle
+    /// that a mailbox carries on.
+    fn marks(&self) {
+        for (id, h) in self.r.stores.held.iter().chain(&self.r.stores.beside) {
+            let row = self.whole.relay.iter().find(|((x, m), _)| x == id && m.is_some() == matches!(h.store, StoreKind::Mailbox(_)));
+            if h.store != StoreKind::Own {
+                assert_eq!(h.written, row.map(|(_, (copies, min))| Written::new(*copies, *min)));
+            }
+        }
     }
 
     fn failed(&mut self) {
@@ -205,6 +230,9 @@ impl Node {
             match c {
                 PersistChange::Put { id, mailbox, blob, .. } => {
                     count(seen, if mailbox.is_some() { "put in a bucket" } else { "put" });
+                    if blob[2] & 2 != 0 {
+                        count(seen, if self.r.stores.held.contains_key(&id) { "put beside a relay's" } else { "put beside, alone" });
+                    }
                     if refuse.is_some_and(|n| self.rng.next_u64().is_multiple_of(n)) {
                         count(seen, "refused by the store");
                     } else {
@@ -332,7 +360,9 @@ fn run(seed: u64, ops: usize, seen: &mut Seen) {
     let stays = seed % 8 != 6;
     let items = |n: u64| n * ITEM_SIZE;
     let params = || {
-        RouteParams::production()
+        // so that buckets' copies end by their time too: before the relay's, with it or long after
+        let hold = [30, 2, 5, 1][(seed / 4 % 4) as usize] * DAY;
+        RouteParams { mailbox_hold_ms: hold, ..RouteParams::production() }
             .with_min_postage(4, 4)
             .with_stays(stays, back)
             .with_dd_restore_on_down(seed % 8 == 5)
@@ -348,6 +378,8 @@ fn run(seed: u64, ops: usize, seen: &mut Seen) {
     let mut links: BTreeMap<LinkId, (usize, usize)> = BTreeMap::new();
     let mut next_link = 0;
     let mut secrets: BTreeMap<[u8; 16], [u8; 16]> = BTreeMap::new();
+    // a disk that is full: so many transactions fail, one after the other
+    let mut full = [0u64; NODES];
     // a link that a router has given up is down
     fn failed(out: &[Output]) -> Option<LinkId> {
         out.iter().find_map(|o| if let Output::Event(RouteEvent::LinkFailed { link }) = o { Some(*link) } else { None })
@@ -509,7 +541,7 @@ fn run(seed: u64, ops: usize, seen: &mut Seen) {
                 // a stop, with a transaction that is through or is not
                 count(seen, "started again");
                 let v = nodes[i].changes();
-                if rng.next_u64().is_multiple_of(2) {
+                if full[i] == 0 && rng.next_u64().is_multiple_of(2) {
                     nodes[i].commit(v, now, None, seen);
                 }
                 for l in &mine {
@@ -530,6 +562,14 @@ fn run(seed: u64, ops: usize, seen: &mut Seen) {
         }
         // the driver writes when there is something; here not after each step, so that more comes together
         match rng.next_u64() % 12 {
+            _ if full[i] > 0 => {
+                full[i] -= 1;
+                if !nodes[i].changes().is_empty() {
+                    count(seen, "failed on a full disk");
+                }
+                nodes[i].failed();
+            }
+            8 if rng.next_u64().is_multiple_of(8) => full[i] = 1 + rng.next_u64() % 30,
             0..=4 => {
                 let v = nodes[i].changes();
                 nodes[i].commit(v, now, None, seen);
@@ -564,7 +604,7 @@ fn the_list_of_changes_is_what_the_whole_comparison_finds() {
     }
     println!("{seen:?}");
     for what in [
-        "put", "put in a bucket", "removed", "refused by the store", "failed", "started again", "evicted", "own Held", "own Aside", "own Dropped", "own Shown", "own ended", "case D", "case Dm", "case Dp", "case L", "case G", "case R",
+        "put", "put in a bucket", "put beside a relay's", "put beside, alone", "evicted for another owner", "failed on a full disk", "removed", "refused by the store", "failed", "started again", "evicted", "own Held", "own Aside", "own Dropped", "own Shown", "own ended", "case D", "case Dm", "case Dp", "case L", "case G", "case R",
         "case F",
     ] {
         assert!(seen.get(what).copied().unwrap_or(0) >= 20, "too few: {what}");
@@ -684,4 +724,30 @@ fn the_row_of_an_own_bundle_goes_when_its_header_ends_or_no_store_takes_it() {
     }
     let (mut n, id) = start(0, OwnPlace::Shown);
     assert_eq!(n.changes(), [PersistChange::Own { id, kept: None }]);
+}
+
+/// A row of a relay's copy, read back for a bundle that is here as an own one, changes nothing: it must
+/// not take the own one's place and leave it in the counts and the indexes. One transaction writes a
+/// bundle's rows of both kinds, so `relay.db` never has the two; and the outbox's own ones without a row
+/// come last, and take the relay copy's place in order (`own_bundle`).
+#[test]
+fn a_relay_row_for_a_bundle_that_is_held_as_an_own_one_changes_nothing() {
+    let (now, mut seen) = (T0, Seen::new());
+    let b = strange(&mut TestRng::seeded(9), now, 60);
+    let id = *b.bundle_id();
+    let Some(PersistChange::Put { blob, mailbox: None, .. }) = carrier(now).0.changes().into_iter().next() else { panic!("a relay's row") };
+    let row = || Input::Restore { blob: blob.clone(), mailbox: None };
+    let own = |kept| Input::OwnAgain { bundle: b.clone(), ack_secret: Some([1; 16]), kept };
+    let kept = OwnKept { given_ms: now, copies: 2, handed_on: true, place: OwnPlace::Held };
+    for relay_first in [true, false] {
+        let mut n = Node::new(router(0, RouteParams::production().with_min_postage(0, 0), now), 9);
+        for input in if relay_first { [row(), own(Some(kept))] } else { [own(Some(kept)), row()] } {
+            n.step(input, now, &mut seen);
+        }
+        let used = |n: &Node| (n.r.stores.used_own, n.r.stores.used_relay, n.r.stores.relay_has_room(ITEM_SIZE), n.r.stores.own_acting().count());
+        assert!(n.r.stores.held.get(&id).is_some_and(|h| h.store == StoreKind::Own && h.copies == 2), "relay first: {relay_first}");
+        assert_eq!(used(&n), (ITEM_SIZE, 0, false, 0));
+        n.step(Input::DropOwn(vec![id]), now, &mut seen);
+        assert_eq!((used(&n), n.r.stores.ids_with_commit(&b.tags()[4])), ((0, 0, true, 0), vec![]), "nothing is left of it");
+    }
 }
