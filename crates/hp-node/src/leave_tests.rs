@@ -791,7 +791,7 @@ impl KeyVault for Checked {
         self.0.wrap(slot, key, auth, rng)
     }
     fn unwrap(&mut self, slot: hp_platform::VaultSlot, blob: &[u8], auth: &mut dyn hp_platform::UserAuth) -> Result<SecretBytes<32>, hp_platform::VaultError> {
-        if slot == hp_platform::VaultSlot::Account && auth.passphrase(hp_platform::AuthPurpose::UnlockAccount).ok().is_none_or(|p| &p.expose_secret()[..] != b"passphrase") {
+        if slot == hp_platform::VaultSlot::Account && auth.passphrase(hp_platform::AuthPurpose::UnlockAccount).ok().is_none_or(|p| p.expose_secret() != b"passphrase") {
             return Err(hp_platform::VaultError::AuthFailed);
         }
         self.0.unwrap(slot, blob, auth)
@@ -836,7 +836,8 @@ fn a_leaver_shows_others_the_manifest_before_the_leave() {
     w.e.step(NOW + 2000);
     let rows = w.e.sent();
     let got: Vec<Vec<u8>> = w.at_b(&rows).into_iter().filter(|(c, _)| *c == ctype::MANIFEST).map(|x| x.1).collect();
-    assert_eq!(got, [before.clone()]);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0], before);
     let live = w.e.eng.live.as_ref().unwrap();
     let recs = super::own_records(&live.store, &live.account).unwrap();
     assert_eq!(recs[0], (ctype::MANIFEST, before));
