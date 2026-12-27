@@ -310,6 +310,7 @@ Every decoder rejects trailing bytes, out-of-range counts, `m_bits` not a multip
   4. `Reach` if the device has other neighbours.
 - **On receiving the peer's `Interest`**: queue case-D bundles (§7.3) by priority, then oldest first. Then send `Summary`, and `SketchRequest` if the device holds any focus-phase bundle (copies 1, not `mine`, no D match).
 - **On receiving the peer's `AckOffer`**: queue an `AckRequest`. On an `AckRequest`: queue an `AckReply`.
+- **A peer may ask as often as it likes; what waits for it stays bounded** (orch, 2026-12-27). While `ANSWERS_WAIT_MAX` (128) or more frames of route messages wait for a link, its `SketchRequest` and its `AckOffer` are answered later: once, the newest one, at the first tick at which all of them have gone. Its `AckRequest` is dropped; it names them again after a later offer. Of the ids it lists in `GatewayIds`, `GATEWAY_IDS_KEPT` (16 384) are remembered.
 - **On receiving the peer's `Summary`** (and `SketchReply` if requested): evaluate the forwarding cases for every held bundle and queue the transfers in transmit order (§8.2).
 - Steps 5–7 (`Summary`, sketch, transfers) are re-evaluated every 30 s (`CONTACT_REEVALUATE`) on a standing link. Steps 2–3 (`AckOffer`, `Interest`) are re-sent when their content changed: a new period, or new ack-table entries.
 

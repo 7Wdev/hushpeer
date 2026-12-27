@@ -2252,7 +2252,10 @@ fn only_a_relay_copy_is_held_72_h() {
     let mt = tag(&key(0x70), TagKind::Mailbox, T0 / 86_400_000);
     let y = long_bundle(mt, 2, 30, T0);
     mb.step(Input::OracleBundle { bundle: y.clone() }, at, &mut rng);
-    assert_eq!(hold_h(&mb, y.bundle_id()), Some(30 * 24 + 1), "a mailbox's copy, from its arrival");
+    let in_bucket = mb.stores().in_buckets(y.bundle_id()).map(|h| (u64::from(h.stored_expiry_min) * 60_000 - T0) / H);
+    assert_eq!(in_bucket, Some(30 * 24 + 1), "a mailbox's copy, from its arrival");
+    // its slot 0 names nobody whom the mailbox knows, so it goes on too (M5a §5.4)
+    assert_eq!(hold_h(&mb, y.bundle_id()), Some(73), "and as a relay's");
 
     let mut r = node(2, vec![]);
     r.step(Input::OracleBundle { bundle: x.clone() }, at, &mut rng);
