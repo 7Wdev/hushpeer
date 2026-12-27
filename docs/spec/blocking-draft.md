@@ -29,9 +29,12 @@ In the transaction of M1a §8.5:
 
 1. Draw a **block secret** `s` (32 random bytes). It goes into the `Block` op, so every own device and the backup have it. Where several `Block`s stand, the newest one's counts, as for the rest of the row (M5a §4.3).
 2. For each device of the account that has a session, make one notice, `BLOCK_NOTICE { kind = blocked, s }`, as an ordinary own message. Only the device where the user blocked does so, never one that hears it by sync.
-3. Those sessions become **closing** instead of being deleted: they take the acknowledgement of the notice and nothing else. What comes in them is dropped and not acknowledged, as after any block. A session and the account's `tag_key` and mailbox keys go when its notice is acknowledged, at the latest after `BLOCK_TOLD_FOR` (30 days). All else goes at once, as today.
+3. **The sessions go at once, as today.** What stays is the finished envelope of each notice and the way to that device (`tag_key`, mailbox keys), in rows of their own, sealed. The envelope is sent again once a day, at a drawn time, each time under the cover of its day (M1b §6.7), so nobody can tie two of them together. It ends with the acknowledgement, at the latest after `BLOCK_TOLD_FOR` (30 days).
+4. **The acknowledgement comes under a tag from `s`** (2.4), not in the session: B isn't told V's new keys, and V hears its old tags for only 4 more days.
 
-So the notice gets there as surely as a message does. *(First written with the sessions deleted and one bundle of 72 h: who was offline for three days would never have heard of it.)*
+*(orch, 2026-12-27, in place of sessions that stay "closing": those kept a ratchet alive for 30 days for somebody who has just been blocked, had to try every envelope of theirs, and lost the acknowledgement once V's old tags were no longer heard. Now nothing of the blocked person is opened any more from the moment of the block.)*
+
+*What can be lost:* if B changes its own keys and is then offline for more than 4 days, the notice goes under tags that B no longer hears. V can't learn the new ones. B then finds out by its next request, once the account is proven (2.5).
 
 **When it leaves:** not together with the rotation, or whoever watches the network could tell a block from any other rotation (orch, 8106504888). The rotation goes at once or at the end of the hour (M1a §8.2). The notice goes at a drawn moment 1 to 2 hours after the block. This is no delay on a message: nobody waits for it.
 If the user unblocks before it has left, it is deleted and nobody is told anything.
@@ -40,13 +43,14 @@ If the user unblocks before it has left, it is deleted and nobody is told anythi
 
 A notice counts only in a session with a device in that account's current manifest. Then, in one transaction: a row `blocked_by (account_id, s sealed, day)`; the sessions with that account and what waits for it in `outbox` go; the app shows "*Name* has blocked you", and that these messages were not delivered. The row is synced to the other own devices, and so is its end, so an unblock that reaches one of them reaches all.
 
-- **Limits.** The device listens on one more tag for each row, `BLOCKED_BY_LISTEN_MAX` (32) rows for `BLOCKED_BY_LISTEN` (365 days). The first ones stay, so somebody who makes accounts to block people with them pushes no real one out. A row beyond that is shown, only an unblock can't be told. The row ends with an unblock, a new contact with that account, or when the user deletes it.
+- **Limits.** The device listens on one more tag for each row, `BLOCKED_BY_LISTEN_MAX` (32) rows for `BLOCKED_BY_LISTEN` (365 days). When they are full, the contact who was here for the shortest time makes room. So accounts made to block people with them push out only each other, whether they come first or last *(orch)*. A row beyond that is shown, only an unblock can't be told. The row ends with an unblock, a new contact with that account, or when the user deletes it.
 - It proves nothing to others, and carries no reason, no time and no other device.
 
 ### 2.4 At an unblock
 
 The contact and the sessions are gone by then, so only `s` is needed:
 
+- **No holds and no registration at anchors** *(orch)*: V repeats it every day for 30 days, and a carrier keeps each for 72 h. A device listens on eight of its `blocked_by` rows a day, in turn: all 32 at once would fill its interest filter visibly more than a usual one's, and a neighbour could guess that this user has been blocked, and how often.
 - `tag(e) = derive_key(BLOCK_TAG, s ‖ e)[0..8]` for the day `e`, and a key `derive_key(BLOCK_SEAL, s ‖ e)` for one bundle: `kind = unblocked`, and either nothing or the seed of a fresh one-time link. Nobody without `s` can tell it from any other bundle.
 - **The user chooses:** "Unblock" or "Unblock and invite again". Without the second, talking again takes a new invite, as today.
 - It goes out again once a day, at a drawn time, until it is acknowledged under a second tag from `s`, for at most `BLOCK_TOLD_FOR` (30 days). Then both sides delete `s`.
@@ -67,7 +71,10 @@ The contact and the sessions are gone by then, so only `s` is needed:
 A block binds an account, not a person (HLD §5.6), so what is judged is the way in. A door is an own link (`contact.origin_invite`) or a mutual contact who introduced somebody.
 
 - **The link.** A block replaces the reusable link that the person came through. It is asked in the same dialog and preset, since a printed link can't be called back. The old one closes **as an expired link does, not as a revoked one** (M1a §6.8): it takes nothing new, and requests that wait there can still be accepted. A revocation would delete them, and with them innocent people (G2). The new link starts like any new one. Contacts stay.
-- **The hallway: one-time links for `DOOR_WATCH` (30 days) after a block.** Today whoever uses one first is let in. In this time they are let in all the same, with the same messages and acknowledgements, so the guest can't see a difference (orch's point in 8106700190: a visible question would show that this user has blocked somebody). Only **on the user's device** the contact waits: what it writes is stored and counted, not shown, until the user has answered "Someone used the link you made for *Anna* and calls themselves *Tom*. Let them in?" "No" removes the contact with a rotation. *Nobody is asked about somebody with an alibi, or met in person* (both scanned, or nearby with the 6 digits).
+- **The hallway: one-time links, as long as any block stands.** Today whoever uses one first is let in. While this user has blocked somebody, they are let in all the same, with the same messages and acknowledgements, so the guest can't see a difference (orch's point in 8106700190: a visible question would show that this user has blocked somebody). Only **on the user's device** the contact is *new*: it stands in the list as "**Tom**, by the link you made for *Anna*", once with a quiet notification, and what it writes is counted, not shown. **Opening it asks once:** "Let Tom in?" with *Yes* and *No*. *No* removes the contact with a rotation, as removing a contact does today, and isn't told to the guest.
+  - *No fixed time (orch).* It was 30 days, and a careful one only had to wait for the 31st. Since the question comes when the user opens the chat anyway, it costs one tap for each new contact and needs no end. Who has blocked nobody never sees it (G5).
+  - *Nobody is asked about somebody with an alibi, or met in person* (both scanned, or nearby with the 6 digits).
+  - Until *Yes* there are no read receipts and no "typing", as for a chat that isn't opened.
 - **The friend.** If two people whom the same mutual contact introduced are blocked within 90 days, that contact's introductions no longer lift a request into *Known*, until 30 days have passed without another. Counted on the device only, and the contact isn't told.
 - **Not taken over:** raising the link's `min_work` with each block. It is in the link's bundle, so everybody with the link could count the blocks by it (orch, 8106700190).
 
@@ -77,14 +84,15 @@ A waiting contact is no candidate for a mailbox, its lists (section 4) don't cou
 
 **An account that a mutual contact knew well before the block can't have been made because of it.** That can be proven without asking the contact, and without a new primitive.
 
-- **Lists.** Every contact C sends each of its contacts one list a month, on a drawn day for each: 24 entries of 12 B, shuffled, with the month they are for. An entry is `H(ALIBI, account_id ‖ r ‖ month)`, where `r` (16 random bytes, one for each contact of C, for good) was given to that contact alone. New contacts come first, then the older ones in turn, then random entries. It goes out every month, whatever happened. That is one bundle for each contact and month: with 500 contacts about two and a half minutes of a phone's core in a month, for the postage.
+- **Lists.** Every contact C sends each of its contacts one list a month, on a drawn day for each: 24 entries of 12 B, shuffled, with the month they are for. An entry is `H(ALIBI, account_id ‖ r_m)` with `r_m = KDF(r, month)`, where `r` (16 random bytes, one for each contact of C, for good) was given to that contact alone. The lists of one month have the same entries for all of C's contacts, in an order drawn for each. New contacts come first, then the older ones in turn, then random entries. It goes out every month, whatever happened. That is one bundle for each contact and month: with 500 contacts about two and a half minutes of a phone's core in a month, for the postage.
 - **Why in turn, and why the month is in it:** somebody who met C late still gets to hold a list with C's older friends, and nobody without `r` can see that an entry is a repeat, that C has a new contact, or how many contacts C has beyond 24.
-- **In a request:** up to 48 `r`s, filled up with random ones, in the way of the intro tokens (M1a §7.2) and with the same setting to turn it off.
-- **The check** at V: `H(ALIBI, claimed account ‖ r ‖ month of the list)` is in a stored list. 48 against 12 000 lists (500 contacts, two years) are 576 000 hashes, about 0.09 s at 0.15 µs each. **A list counts only if all of these hold:**
+- **In a request:** up to 48 values, one `r_m` for each friend, from the newest month at least five months back in whose list P found itself (P gets C's lists, too), filled up with random ones, in the way of the intro tokens (M1a §7.2) and with the same setting to turn it off.
+- **The check** at V: `H(ALIBI, claimed account ‖ r_m)` is in a stored list. 48 against 12 000 lists (500 contacts, two years) are 576 000 hashes, about 0.09 s at 0.15 µs each. **A list counts only if all of these hold:**
   1. V itself had received it at least `ALIBI_AGE` (30 days) before the block, by V's own clock, whatever it says about itself. So nobody can date anything back, C included.
   2. It doesn't come from a blocked account. *(orch's hole: a blocked person is a contact, too, and could list accounts made in advance.)*
   3. V has known its sender for longer than the blocked person, or has verified them in person. So a second or third account of the blocked person, taken in later, vouches for nothing. orch's other way, two different contacts, isn't enough by itself: the model has two such accounts vouch for a third.
   With several blocks in the last `SIGNS_WATCH`, it has to hold for each of them.
+- **Not from anybody whom the blocked person brought** *(orch)*: a contact who came by an introduction or a link of the blocked account doesn't vouch until the user has looked at them. At the block the app names them once: "Lea came to you through Tom. Keep her?" That also finds older accounts of the same person.
 - **It is proven only with the account** (the manifest check): an `r` that V passes on is worth nothing under another account.
 - **Kept:** the lists by day, on all own devices, as long as the contact stands (3.5 MB for 500 contacts and two years). Not in the backup, which has 512 KiB: after a restore there are no alibis for a while, so people wait more. The own `r`s are in it (16 B for each contact).
 
@@ -102,7 +110,7 @@ A waiting contact is no candidate for a mailbox, its lists (section 4) don't cou
 
 Forging an entry takes about 2^78 hashes against all lists of 500 contacts.
 
-**What it shows:** V learns that the requester and C have known each other at least since a certain month. The tokens of today show that they know each other, not since when. The setting's text has to say so.
+**What it shows** *(orch)*: that the requester and C have known each other for five months or longer, and nothing about the time after. With one `r` for good, V could have looked P up in every later list of C's and seen month by month whether the two still know each other. Who has known a friend for a shorter time has no alibi from that one.
 
 ## 5. Signs of a comeback
 
@@ -119,7 +127,7 @@ Looked at for `SIGNS_WATCH` (90 days) after a block, on a request or a used one-
 - **Why it doesn't decide.** The best study found, on Wikipedia with everything that people wrote at hand, reaches an AUC of 0.85 for early detection (Niverthi, Verma, Kumar, WWW 2022, arXiv 2202.05257). At an assumed 70 % found and 15 % false alarms, with one in ten requests from somebody blocked, two of three flagged people are innocent.
 - **No weights that learn.** A user blocks a few people in a year. That is too little to learn from, and G6 needs a reason that can be said in one line.
 - **Measured with made-up circles of friends** (2000 people with about 30 contacts each; `signs.py`): of innocent friends of friends, 1 in 47 shows two signs, and with the alibi 1 in 148 waits. Of blocked people who come back, 72 % wait if they are careless (mostly the same name, back to the same friends), 40 % if they are half careful, and **6 % if they are careful** (a new name, one or two friends).
-- **So the signs are an extra, and the doors do the work.** What holds against a careful one too is that for `DOOR_WATCH` nobody gets in without the user's yes who has no alibi and wasn't met in person: a one-time link waits in the hallway, and a reusable one asks as always. In the model 58 % of innocent friends of friends have an alibi, and for the others the user answers one question.
+- **So the signs are an extra, and the doors do the work.** What holds against a careful one too is that as long as any block stands nobody gets in without the user's yes who has no alibi and wasn't met in person: a one-time link waits in the hallway, and a reusable one asks as always. In the model 58 % of innocent friends of friends have an alibi, and for the others the user answers one question.
 
 ## 6. Pestering, by anybody, contacts too
 
@@ -143,11 +151,11 @@ With the last condition switched off, the third rule's result comes back, so it 
 
 ## 7. All of it together: what happens to a request
 
-| | Never blocked anybody | In the 30 or 90 days after a block |
+| | Never blocked anybody | While a block stands (signs: for 90 days after it) |
 |---|---|---|
 | Met in person, both scanned or nearby | in | in |
 | Has an alibi | as today | as today |
-| One-time link, no alibi | in | in, but waits in the hallway for the user's yes |
+| One-time link, no alibi | in | in, but waits in the hallway for the user's yes, as long as any block stands |
 | Reusable link, up to one sign | as today: the user decides | the same |
 | Reusable link, two signs or more | (no signs looked at) | waits as a count, with the reason |
 | The blocked account, proven | | is told "blocked"; the user sees only the used-up link |
@@ -164,15 +172,15 @@ With the last condition switched off, the third rule's result comes back, so it 
 
 **HLD §5.6, in place of "They are not told":**
 
-> | They are told, and nobody else | One notice to the blocked account's devices, in their sessions, which take nothing else any more and go once it is acknowledged; sent 1 to 2 hours after the block, apart from the key change. Who only claims the account learns nothing. An unblock is told too, under a tag that only the two sides can compute. |
+> | They are told, and nobody else | One notice to the blocked account's devices, sealed in their sessions before those are deleted; sent 1 to 2 hours after the block, apart from the key change. Who only claims the account learns nothing. An unblock is told too, under a tag that only the two sides can compute. |
 
 *Repeat requests* gets: "…are dropped in the *Blocked* lane; through a one-time link they are answered like any claim, and told once the account is proven." *Limit* gets a pointer to sections 3 to 5.
 
 **M1a §8.4,** in place of "so the blocked account learns nothing (HLD §5.6) and remaining contacts cannot tell why": "so nobody can tell from it why. The blocked account hears of the block by its own notice (§8.5), never by this one."
 
-**M1a §8.5,** as a step 0: "Draw the block secret and make a notice for each device of the account with a session (section 2.2)." Step 2 becomes: "The sessions with a notice are *closing*; every other session, and every skipped key and prekey record, is deleted." *Unblocking* gets section 2.4. **M1a §6.5,** step 6: "one-time link: goes on as a claim (section 2.5)."
+**M1a §8.5,** as a step 0: "Draw the block secret, make a notice for each device of the account with a session, and keep the finished envelopes with the way to those devices (section 2.2)." Step 2 stays as it is: every session goes. *Unblocking* gets section 2.4. **M1a §6.5,** step 6: "one-time link: goes on as a claim (section 2.5)."
 
-**Constants, for HLD §17, all proposals for the owners:** `BLOCKED_BY_LISTEN_MAX` 32, `BLOCKED_BY_LISTEN` 365 days, `BLOCK_TOLD_FOR` 30 days, `DOOR_WATCH` 30 days, `SIGNS_WATCH` 90 days, `ALIBI_AGE` 30 days, `ALIBI_LIST` 24 entries of 12 B, one a month.
+**Constants, for HLD §17, all proposals for the owners:** `BLOCKED_BY_LISTEN_MAX` 32, `BLOCKED_BY_LISTEN` 365 days, `BLOCK_TOLD_FOR` 30 days, `SIGNS_WATCH` 90 days, `ALIBI_AGE` 30 days, `ALIBI_LIST` 24 entries of 12 B, one a month.
 
 **Wire:** content types for the notice, the list and the `r`; a sync op for `blocked_by`; a second token field in `RequestBody` (768 B, about two bundles more for each request); the secret in the `Block` op; three labels. Each with vectors, a round-trip test and a fuzz target.
 
@@ -190,5 +198,5 @@ With the last condition switched off, the third rule's result comes back, so it 
 
 1. **orch's owner** on telling at all (8106700190, point 1).
 2. For orch: is the monthly list (section 4) worth it from the start, or only if the doors turn out not to be enough? orch would build the doors first, and the order here allows that: each section works without the next.
-3. For orch: `Reserved` holds and anchors for the unblock's tag, when the blocked person is offline for days.
+3. *(Answered, orch: no holds and no anchors, 2.4.)*
 4. All numbers of sections 5 and 6 are from made-up people. Real ones can't be collected (G4), so the friend test is the place to ask.
