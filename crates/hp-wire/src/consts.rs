@@ -433,6 +433,10 @@ pub const ACK_PUSH_MAX: u32 = 64;
 /// Frames of route messages that may wait for a link before what its peer asks for is answered later
 /// (M2 §6.4): more than three answers of the largest kind on an S link. An implementation constant.
 pub const ANSWERS_WAIT_MAX: usize = 128;
+/// A peer is given the sketch at most this often on one link, however often it asks (M2 §6.4). It
+/// asks with its summary: once in `CONTACT_REEVALUATE`, and after an `Interest`. An implementation
+/// constant.
+pub const SKETCH_ANSWER_EVERY: Duration = secs(10);
 /// Gossip ack table entries (E1); oldest arrival dropped first.
 pub const ACK_GOSSIP_MAX: u32 = 20_000;
 /// Bundle ids in one `GatewayIds` message (M2 run-2 answer F1).

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use hp_crypto::{hash, postage_bits, tag, CoverKey, SecretBytes, TagKind};
 use hp_wire::route::{split, Bloom, Hello, Reassembly, RouteMsg, RoutePart};
 use hp_wire::{Bundle, BundleKind, Frame, FrameSize};
-use hp_wire::consts::{ANSWERS_WAIT_MAX, BUNDLE_PAYLOAD_LEN, FIRST_SUMMARY_WAIT, GATEWAY_IDS_KEPT, INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP, REFUSED_BATCH, REFUSED_MAX};
+use hp_wire::consts::{ANSWERS_WAIT_MAX, BUNDLE_PAYLOAD_LEN, FIRST_SUMMARY_WAIT, GATEWAY_IDS_KEPT, INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, MBOX_EXPIRY_JITTER, MBOX_HANDOVER_SKIP, REFUSED_BATCH, REFUSED_MAX, SKETCH_ANSWER_EVERY};
 use rand_core::CryptoRng;
 
 use crate::filter::{bloom_build, bloom_filled, bloom_honest, bloom_test, link_salt, positions, positions_with, salt_key, BitFilter, HeardSketch};
@@ -342,6 +342,8 @@ struct Link {
     /// of it has gone, however often it asked.
     owes_sketch: bool,
     owes_acks: bool,
+    /// When the peer was last given the sketch: again only after `SKETCH_ANSWER_EVERY`.
+    sketch_ms: Option<u64>,
     seq: u16,
     reasm: Reassembly,
     d_queue: VecDeque<[u8; 16]>,
@@ -405,6 +407,14 @@ struct Link {
     /// F2 diagnostics: the peer's exact held ids, and its timestamped sketch (cur, prev).
     diag_peer_ids: Option<std::collections::HashSet<[u8; 16]>>,
     diag_peer_tbf: Option<(Vec<u16>, Vec<u16>)>,
+}
+
+impl Link {
+    /// Whether the peer was given the sketch so short a time ago that it has to wait for the next. A
+    /// clock that was set back holds nothing up.
+    fn had_sketch(&self, now_ms: u64) -> bool {
+        self.sketch_ms.is_some_and(|t| now_ms.abs_diff(t) < SKETCH_ANSWER_EVERY.as_millis() as u64)
+    }
 }
 
 /// See `Link::dp_offers`.
@@ -2187,6 +2197,7 @@ impl Router {
             out: VecDeque::new(),
             owes_sketch: false,
             owes_acks: false,
+            sketch_ms: None,
             seq: 0,
             reasm: Reassembly::default(),
             d_queue: VecDeque::new(),
@@ -2431,22 +2442,27 @@ impl Router {
         self.links.get(&link).is_some_and(|k| k.out.len() >= ANSWERS_WAIT_MAX)
     }
 
-    /// What peers asked for while too much waited for their links, for each link that has sent it.
+    /// What peers asked for while too much waited for their links, for each link that has sent it, and
+    /// the sketch that one asked for too soon.
     fn answer_owed(&mut self, now_ms: u64, rng: &mut dyn CryptoRng, out: &mut Vec<Output>) {
-        let due: Vec<LinkId> = self.links.iter().filter(|(_, k)| (k.owes_sketch || k.owes_acks) && k.out.is_empty()).map(|(l, _)| *l).collect();
+        let due: Vec<LinkId> = self.links.iter().filter(|(_, k)| (k.owes_acks || k.owes_sketch && !k.had_sketch(now_ms)) && k.out.is_empty()).map(|(l, _)| *l).collect();
         for l in due {
             let Some(k) = self.links.get_mut(&l) else { continue };
-            let (sketch, acks) = (std::mem::take(&mut k.owes_sketch), std::mem::take(&mut k.owes_acks));
-            if acks {
+            let sketch = k.owes_sketch && !k.had_sketch(now_ms);
+            if std::mem::take(&mut k.owes_acks) {
                 self.answer_offer(l, now_ms, rng, out);
             }
             if sketch {
-                self.give_sketch(l);
+                self.give_sketch(l, now_ms);
             }
         }
     }
 
-    fn give_sketch(&mut self, link: LinkId) {
+    fn give_sketch(&mut self, link: LinkId, now_ms: u64) {
+        if let Some(k) = self.links.get_mut(&link) {
+            k.owes_sketch = false;
+            k.sketch_ms = Some(now_ms);
+        }
         let e = self.sketch.export(self.p.heard_bits_log2);
         self.queue_msg(link, RouteMsg::SketchReply(Box::new(e)));
     }
@@ -2603,12 +2619,12 @@ impl Router {
                 self.maybe_plan(link);
             }
             RouteMsg::SketchRequest => {
-                if self.answers_wait(link) {
+                if self.answers_wait(link) || self.links.get(&link).is_some_and(|k| k.had_sketch(now_ms)) {
                     if let Some(k) = self.links.get_mut(&link) {
                         k.owes_sketch = true;
                     }
                 } else {
-                    self.give_sketch(link);
+                    self.give_sketch(link, now_ms);
                 }
             }
             RouteMsg::SketchReply(b) => {
