@@ -268,6 +268,13 @@ Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`
 | 0x11 | `ProbeDone` | peer → device | `nonce` 16, `sent` u8 |
 | 0x12 | `InvitePunch` | joiner → anchor | `invite_tag` 8, `len` u16 (= `PUNCH_SEALED_LEN`, 151), `sealed` under `derive_key(LABEL_INVITE_PUNCH, seed)` (§15.28; single-use invites only) |
 
+- **Relayed circuits are bounded** (orch, 2026-12-28; `hp-net` `node/circuits.rs`; the numbers are implementation constants).
+  - *At the relay* a link takes part in at most 16 circuits (`CIRCUITS_PER_LINK`, as many as its streams beside the frame stream), and asks for at most 4 to one target (`CIRCUITS_PER_PAIR`). More are refused as `gone`.
+  - A `circuit_id` in use is not given away: whoever else asks for it is refused, and the same question from its initiator changes nothing. Only the circuit's own two links accept and close it.
+  - A circuit goes when either link goes (the other end gets `RelayClose`), when its streams end, and when both streams were not there within 30 s (`CIRCUIT_JOIN_WAIT`).
+  - *At the called device* at most 16 calls (`RelayIncoming`) are under way on a link; more are dropped without an answer. A call's end-to-end endpoint is given up once neither its handshake nor a link uses it.
+  - Before, an entry at the relay stayed until a `RelayClose` with its number, which any link could send; whoever asked for a number in use got the circuit; and a called device kept every endpoint until it stopped.
+  - *Residual:* sixteen links that all call one device can keep its 16 places busy, 30 s at a time. Its direct links and its messages by anchors are not affected.
 - **What waits for a link is bounded** (the Stand-in's finding, issue #1, 8129323754; *provisional, for orch*). A peer that keeps its link up and reads nothing never empties the queue of its link.
   - `hp-link` counts the urgent frames that wait for each link (`ManagerHandle::urgent_waiting`); net messages are sent as such.
   - A `FetchBundle` is dropped while 512 frames or more wait for its link (`ANSWERS_WAIT_MAX`). The backup pieces that the engine was asked for and has not given yet count as 8 frames each, the most one answer takes.
