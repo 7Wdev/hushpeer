@@ -328,6 +328,11 @@ fn listens(inviters: &BTreeSet<String>, askers: &BTreeSet<String>, d: &str, kind
 
 /// Runs a script (M1b §13.4) and returns the transcript (§13.3, §13.5).
 pub fn run(script: &Script) -> Result<String, String> {
+    Ok(run_devices(script)?.0)
+}
+
+/// As [`run`], with the devices as the script leaves them: name, state and generator.
+pub fn run_devices(script: &Script) -> Result<(String, Vec<(String, Device, Drbg)>), String> {
     let mut out = format!("hushpeer-m1-transcript 1\nscript {} seed {}\n", script.name, script.seed);
     let mut devs: Vec<(String, Device, Drbg)> = Vec::new();
     for d in &script.devices {
@@ -503,7 +508,7 @@ pub fn run(script: &Script) -> Result<String, String> {
             }
         }
     }
-    Ok(out)
+    Ok((out, devs))
 }
 
 /// `BLAKE3(id_1 ‖ … ‖ id_count)[0..16]` of a display order (§13.3, D4).

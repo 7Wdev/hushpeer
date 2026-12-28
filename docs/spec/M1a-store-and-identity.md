@@ -952,7 +952,7 @@ The device keeps listening on its previous own set until `listen_until_epoch = e
 
 ### 8.4 `AddressKeySet` payload: the notice to remaining contacts, and part of the accept reply
 
-`hp-wire` type `AddressKeySet`, key-carrying object, carried as a session content type whose code M1b assigns ⚑. Fixed size 278 B (unused key slots zero):
+`hp-wire` type `AddressKeySet`, key-carrying object, carried as a session content type whose code M1b assigns ⚑. Fixed size 278 B (unused key slots zero). *(Replaced: the layout in use is format 3, 318 B, in M5a §7.4. The rules for the fields below still hold.)*
 
 | Offset | Len | Field | Rules |
 |---|---|---|---|

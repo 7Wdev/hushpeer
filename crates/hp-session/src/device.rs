@@ -94,7 +94,8 @@ pub enum Event {
     /// session's peer device, never a claimed `orig_device`. Never put in the message graph, never
     /// persisted here: the node applies it through `hp-identity`. `sent_ms` is the content
     /// object's, so the node can order two objects for one key that arrive out of order (step 6d).
-    /// Also a `PAIR_KEY` that an own other device sent to this one, in the same way (§4.6).
+    /// Also a `PAIR_KEY` that an own other device sent to this one, in the same way (§4.6), and a
+    /// `LINK_BINDING` of [`Device::send_binding_to`] (M4 §15.15).
     /// Not a transcript record.
     Control { account: [u8; 32], device: [u8; 16], ctype: u8, sent_ms: u64, payload: ControlPayload },
     /// M5a §4.1: messages `ids` of contact `conv`'s conversation were read on own device `device`
@@ -1825,23 +1826,50 @@ impl Device {
     /// envelopes on direct links only, never as bundles.
     pub fn send_ephemeral(&mut self, to_account: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         let mut ev = Vec::new();
-        if *to_account == self.account {
-            return Ok(ev);
-        }
-        let bytes = c.encode()?;
-        let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ephemeral(bytes) }.encode()?;
         let devs: Vec<[u8; 16]> = self.known.iter().filter(|k| &k.account == to_account).map(|k| k.device_id).collect();
         for dev in devs {
-            // typing starts no session
-            let Some(i) = self.active(to_account, &dev) else { continue };
-            if self.new_session_due(i) || self.sessions[i].status != Status::Established || !self.sessions[i].fits(dm.len()) {
-                continue;
-            }
-            let sid = self.sessions[i].id;
-            let (env, _ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
-            ev.push(Event::Emit { envelope: env, to: Some(To { account: *to_account, device: dev }) });
-            self.reindex(sid);
+            ev.extend(self.send_ephemeral_to(to_account, &dev, c, now_ms, rng)?);
         }
+        Ok(ev)
+    }
+
+    /// [`Self::send_ephemeral`] to device `device` of `to_account` alone.
+    pub fn send_ephemeral_to(&mut self, to_account: &[u8; 32], device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        self.send_on_link(to_account, device, DmBody::Ephemeral(c.encode()?), now_ms, rng)
+    }
+
+    /// M4 §15.15: a `LINK_BINDING` for the `Flow` frame of the exchange that proves a link, to device
+    /// `device` of `to_account` alone. It is not in the message graph on either side, since such a
+    /// frame may well be dropped, and nothing may name it as a parent then. It says so itself, by a
+    /// `sent_ms` of 0: whoever got the frame may bring its envelope in another way. The own account is
+    /// refused (`WrongConversation`).
+    pub fn send_binding_to(&mut self, to_account: &[u8; 32], device: &[u8; 16], payload: Vec<u8>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        if *to_account == self.account {
+            return Err(SessionError::WrongConversation);
+        }
+        let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: 0, parents: Vec::new(), payload };
+        Content::parse(&c)?;
+        self.send_on_link(to_account, device, DmBody::Inline(zeroize::Zeroizing::new(c.encode()?)), now_ms, rng)
+    }
+
+    /// Whether [`Self::send_binding_to`] and [`Self::send_ephemeral_to`] have a session to send in:
+    /// they start none.
+    pub fn sends_on_link(&self, account: &[u8; 32], device: &[u8; 16]) -> bool {
+        *account != self.account && self.active(account, device).is_some_and(|i| !self.new_session_due(i) && self.sessions[i].status == Status::Established)
+    }
+
+    /// One envelope for a direct link to one device; none if there is no session for it.
+    fn send_on_link(&mut self, to_account: &[u8; 32], device: &[u8; 16], body: DmBody, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let mut ev = Vec::new();
+        let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body }.encode()?;
+        let Some(i) = self.active(to_account, device).filter(|_| self.sends_on_link(to_account, device)) else { return Ok(ev) };
+        if !self.sessions[i].fits(dm.len()) {
+            return Ok(ev);
+        }
+        let sid = self.sessions[i].id;
+        let (env, _ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
+        ev.push(Event::Emit { envelope: env, to: Some(To { account: *to_account, device: *device }) });
+        self.reindex(sid);
         Ok(ev)
     }
 
@@ -1913,6 +1941,17 @@ impl Device {
             }
             Ok(Envelope::Ratchet(_)) => self.deliver_marked(tag, env, now_ms, rng, false, under),
         }
+    }
+
+    /// Which session the hint of ratchet envelope `env` names, and whether that one opens its header:
+    /// `None` if it names none. One lookup, and one session's header keys. Only the two ends of a
+    /// session can make its hints, so a frame that has one is no stranger's; if that one session
+    /// doesn't open it, no other needs to be asked (M4 §15.15). [`Self::deliver_flow`] then opens it
+    /// in the session that is named, which it asks first.
+    pub fn hint_opens(&self, env: &[u8]) -> Option<bool> {
+        let Ok(Envelope::Ratchet(r)) = Envelope::decode(env) else { return None };
+        let sid = self.hints.get(&r.hint)?;
+        Some(self.sessions.iter().find(|s| &s.id == sid)?.open_header(&r).is_some())
     }
 
     /// Whether something left a hold or a pointer came since the last call: what found no room
@@ -2514,6 +2553,14 @@ impl Device {
             // not name another one. Then its parser.
             let ok = if obj.ctype == ctype::SYNC { own_sender && own_conv } else { !own_sender && conv == sender_account && from_peer };
             if ok && Content::parse(&obj).is_ok() {
+                ev.push(Event::Control { account: sender_account, device: sender_device, ctype: obj.ctype, sent_ms: obj.sent_ms, payload: ControlPayload(zeroize::Zeroizing::new(core::mem::take(&mut obj.payload))) });
+            }
+            return;
+        }
+        // M4 §15.15: the binding of the link that its frame came on, from the session's own peer
+        // device: to the node, never in the graph, whatever way it came (`send_binding_to`)
+        if obj.ctype == ctype::LINK_BINDING && obj.sent_ms == 0 {
+            if !own_sender && conv == sender_account && direct && from_peer && Content::parse(&obj).is_ok() {
                 ev.push(Event::Control { account: sender_account, device: sender_device, ctype: obj.ctype, sent_ms: obj.sent_ms, payload: ControlPayload(zeroize::Zeroizing::new(core::mem::take(&mut obj.payload))) });
             }
             return;

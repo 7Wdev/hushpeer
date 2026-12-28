@@ -311,7 +311,7 @@ Form `hushpeer/v1/<module>/<purpose>`. All live in `hp_crypto::labels`. M1 label
 | `INVITE_BUNDLE` | `hushpeer/v1/invite/bundle` | `invite_seed` | 32 B XChaCha20-Poly1305 key | M1 |
 | `INVITE_ACCESS` | `hushpeer/v1/invite/access` | `invite_seed ‖ u8(len(word)) ‖ word` | 32 B key for the access-word MAC | M1 |
 | `ACCOUNT_AIK` | `hushpeer/v1/identity/aik` | `root_seed` | 64 B = Ed25519 seed ‖ ML-DSA ξ | M1 |
-| `ACCOUNT_BACKUP` | `hushpeer/v1/identity/backup-key` | `root_seed` | 32 B XChaCha20-Poly1305 key | M1 |
+| `ACCOUNT_BACKUP` | `hushpeer/v1/identity/backup-key` | `root_seed` | 32 B ChaCha20-Poly1305 key (nonce 12 B, M5a §7.4) | M1 |
 | `RECOVERY_TAG` | `hushpeer/v1/identity/recovery-tag` | `root_seed` | first 8 B | M1 |
 | `RECOVERY_DHT` | `hushpeer/v1/identity/recovery-dht` | `root_seed` | 32 B Ed25519 seed | M1 |
 | `SAFETY_CODE` | `hushpeer/v1/identity/safety-code` | sorted pair of `account_id`s ‖ invite or handshake transcript hash | 16 B → 6 words / 12 digits | M1 |

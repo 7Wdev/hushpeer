@@ -247,7 +247,7 @@ For live paths (HLD §8.5) a node needs to know which tags are reachable right n
   - **An anchor's holds** (M5a, M4 §6.1): one that a client of its tag has had goes before those that nobody has had, in that client's quota or on that reserved tag.
 - **Three stores with separate quotas**: own outgoing (never evicted, only expired; one handed over whole is evicted where a relay's would be, §4.2 Notes), mailbox duty (per-owner quota, then total cap), strangers' relay store. A bundle is charged to exactly one.
 - **Admission**: reject if postage is below the minimum for its kind, if it is a duplicate, if its ack is known, or if it would evict something with a higher key.
-- **Per-neighbour fairness**: a token bucket per link identity (burst 64 bundles, refill 8 per second on M links, 2 per second on S links). Bundles arriving over an authenticated contact session bypass it. Those from an own other device whose pair key proved the link (M5a §4.6) need no postage either, but keep to the bucket.
+- **Per-neighbour fairness**: a token bucket per link identity (burst 64 bundles, refill 8 per second on M links, 2 per second on S links). Bundles arriving over an authenticated contact session bypass it. Those from an own other device whose pair key proved the link (M5a §4.6) need no postage either, but keep to the bucket. So do those of a contact on a LAN link that is bound (M4 §15.15). A contact that keeps asking for more than the bucket gives, on a bound link of either kind, loses the link's binding.
 - **Acks**: 16 B each plus expiry; at most 50 000 kept (800 KB), oldest expiry dropped first.
 
 ## 7. Leg selection [tested: A3]

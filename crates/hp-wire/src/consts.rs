@@ -485,6 +485,34 @@ pub const MIX_DELAY_MAX: Duration = secs(2);
 pub const TOKEN_BURST: u32 = 64;
 pub const TOKEN_RATE_M: u32 = 8;
 pub const TOKEN_RATE_S: u32 = 2;
+/// M4 §15.15: a contact that keeps asking for more than the bucket gives for this long loses the
+/// binding of its link. Node-local, not HLD §17; *provisional, for orch* (M4 §15.15).
+pub const TOKEN_FLOOD: Duration = secs(10);
+/// And no link of that device is bound for this long, so that a new link doesn't bring it `TOKEN_FLOOD`
+/// more each time. Node-local, not HLD §17, and kept in memory only (orch, issue #1, 8105419355).
+pub const TOKEN_FLOOD_BAR: Duration = secs(10 * MIN);
+/// Nothing at all came on a bound link for this long after a bundle without postage went there: the
+/// link counts as quiet until the next frame (M4 §15.15; as a history copy's link, M5a §2.7). Node-local.
+pub const LINK_QUIET: Duration = secs(2);
+/// The exchange that proves a link (M4 §15.15), on every link. Each end's offer goes this long after
+/// the link came up. These are node-local, not HLD §17; orch's numbers (issue #1, 8028724370) but for
+/// `EXCHANGE_MAKE` and `OFFER_CROSSING`, which are *provisional, for orch*.
+pub const EXCHANGE_OFFER: Duration = secs(1);
+/// Its answer goes this long after the other end's offer came,
+pub const EXCHANGE_ANSWER: Duration = secs(1);
+/// or this long after the link came up if none came.
+pub const EXCHANGE_ANSWER_LATEST: Duration = secs(3);
+/// Each is made at the first tick from this long before its time, and goes `EXCHANGE_COMMIT` after
+/// that at the earliest: the commit of what it was sealed from comes in between.
+pub const EXCHANGE_MAKE: Duration = millis(500);
+pub const EXCHANGE_COMMIT: Duration = millis(250);
+/// After a real offer that wasn't answered, a device gets no other one for this long, then for twice
+/// as long each time, up to `OFFER_WAIT_MAX`.
+pub const OFFER_WAIT_MIN: Duration = secs(10 * MIN);
+pub const OFFER_WAIT_MAX: Duration = secs(DAY);
+/// But for one on a second link to the same node that comes up within this time: crossing dials leave
+/// two for a moment, and the older one is closed (`hp-link`'s `ROTATE_OVERLAP`).
+pub const OFFER_CROSSING: Duration = secs(5);
 /// Store for own outgoing bundles (M2 §10.1).
 pub const OWN_STORE_MAX: u64 = 50 * MIB;
 /// Accounting overhead per stored bundle (M2 §10.1).

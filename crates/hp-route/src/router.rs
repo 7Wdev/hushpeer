@@ -96,6 +96,9 @@ impl MailboxDuty {
     }
 }
 
+/// The engine ticks every 250 ms. No step for this long: the device itself was paused (M4 §15.15).
+const OWN_PAUSE_MS: u64 = 1_000;
+
 /// (h) How long a bundle sent on a link is not offered there again without a newer summary
 /// (orchestrator decision; an implementation constant of the as-built router, not HLD §17).
 const SENT_SINCE_EXPIRY_MS: u64 = 5_000;
@@ -130,7 +133,8 @@ pub enum Input {
     /// (ALGORITHMS §6, M2 §10.4). Replaces the set.
     SetBoundLinks(Vec<LinkId>),
     /// M5a §4.6: those of the bound links that the token bucket stays on, against floods (the links
-    /// proven to be to an own device by its pair key). Replaces the set.
+    /// proven to be to an own device by its pair key, and a contact's on a LAN, M4 §15.15). Replaces
+    /// the set.
     SetBucketed(Vec<LinkId>),
     /// M5a §5.4: the bound links with the contact device each is proven to be to, as (link, account,
     /// device): inside an end-to-end session with that device it showed that it holds the link's
@@ -281,6 +285,10 @@ pub enum RouteEvent {
     /// The peer broke the route channel on `link` (M2 §6.1: a gap or a repeat in a message's
     /// parts). The router has dropped the link; the caller closes it.
     LinkFailed { link: LinkId },
+    /// M4 §15.15: the peer of bound link `link` has asked for more than the token bucket gives for
+    /// `TOKEN_FLOOD`, by at least half a bucket, without the bucket being half full in between. The
+    /// caller takes the binding away.
+    Flooded { link: LinkId },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -367,6 +375,13 @@ struct Link {
     requests: Bucket,
     tokens_milli: u64,
     tokens_at: u64,
+    /// M4 §15.15, on a bound link: when the peer first asked for more than the bucket had, and how
+    /// many bundles too many since. `None` once the bucket is half full again.
+    over: Option<(u64, u32)>,
+    /// M4 §15.15: what this device's own pause cost the link in tokens, beyond a full bucket
+    /// (milli-tokens), and until when it counts (`own_pause`).
+    paused_milli: u64,
+    paused_until: u64,
     /// M4 §6.1: the peer's token bucket for bundles from this router, as far as this router can
     /// tell (the same burst and rate, full when the link came up, less each bundle sent).
     peer_tokens_milli: u64,
@@ -758,6 +773,11 @@ impl Router {
         self.bound.contains(&link)
     }
 
+    /// Whether bundles on `link` take tokens from its bucket and are refused without one.
+    pub fn has_bucket(&self, link: LinkId) -> bool {
+        !self.no_bucket(link)
+    }
+
     /// Whether `link` bypasses the token bucket: a bound link that isn't `bucketed`.
     fn no_bucket(&self, link: LinkId) -> bool {
         self.bound.contains(&link) && !self.bucketed.contains(&link)
@@ -1135,7 +1155,6 @@ impl Router {
         }
     }
 
-    /// Links whose peer's interest filter holds any of `tags` (M3 §6.7: a direct link to a device).
     /// M4 §6.1, sender: the first tag of each held own bundle that no current link's interest
     /// covers (its recipient is not on a link): the internet node looks up its anchor or holder.
     /// Not one handed over whole (M5a): no relay looks up a recipient.
@@ -1147,17 +1166,16 @@ impl Router {
         v
     }
 
+    /// Links whose peer's interest filter holds any of `tags`.
     pub fn links_for_tags(&self, tags: &[[u8; 8]]) -> Vec<LinkId> {
-        self.links
-            .iter()
-            .filter(|(_, k)| {
-                k.peer.interest.as_ref().is_some_and(|(p, f)| {
-                    let s = salt_key(*p);
-                    tags.iter().any(|t| f.contains(&positions_with(&s, t)))
-                })
-            })
-            .map(|(l, _)| *l)
-            .collect()
+        self.links.keys().copied().filter(|l| !self.tags_on_link(*l, tags).is_empty()).collect()
+    }
+
+    /// Those of `tags` that the interest filter of `link`'s peer holds (M4 §15.15).
+    pub fn tags_on_link(&self, link: LinkId, tags: &[[u8; 8]]) -> Vec<[u8; 8]> {
+        let Some((p, f)) = self.links.get(&link).and_then(|k| k.peer.interest.as_ref()) else { return Vec::new() };
+        let s = salt_key(*p);
+        tags.iter().copied().filter(|t| f.contains(&positions_with(&s, t))).collect()
     }
 
     /// Queued transfers on a link: (contact-step-4 D queue, own plan, others' plan). Diagnostics.
@@ -1731,6 +1749,7 @@ impl Router {
 
     fn apply(&mut self, input: Input, now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Output> {
         let no_room = matches!(input, Input::NoRoom { .. });
+        self.own_pause(now_ms);
         self.now_ms = now_ms;
         let mut out = Vec::new();
         // the first input of a new day may come before its first tick (just after midnight, or when
@@ -1949,6 +1968,8 @@ impl Router {
                     // M4 §15.19: one that has waited `PARK_MS` is dropped here as at a tick, so
                     // that the wait does not depend on when the next tick comes
                     if now_ms < at + PARK_MS && self.links.contains_key(&l) {
+                        // it took its token when it came, and `receive_bundle` takes one again
+                        self.give_token_back(l);
                         self.receive_bundle(b, Some(l), now_ms, rng, &mut out);
                     } else {
                         // M4c A6: named to its sender, which offers it again (now to a bound link)
@@ -2254,6 +2275,9 @@ impl Router {
             requests: Bucket::new(self.p.ack_requests_link, now_ms),
             tokens_milli: u64::from(self.p.token_burst) * 1000,
             tokens_at: now_ms,
+            over: None,
+            paused_milli: 0,
+            paused_until: 0,
             peer_tokens_milli: u64::from(self.p.token_burst) * 1000,
             peer_tokens_at: now_ms,
             summaries: 0,
@@ -2925,11 +2949,59 @@ impl Router {
         let dt = now_ms.saturating_sub(k.tokens_at);
         k.tokens_milli = (k.tokens_milli + dt * rate).min(burst);
         k.tokens_at = now_ms;
+        if k.tokens_milli >= burst / 2 {
+            k.over = None;
+        }
         if k.tokens_milli >= 1000 {
             k.tokens_milli -= 1000;
             true
+        } else if k.paused_milli >= 1000 && now_ms < k.paused_until {
+            k.paused_milli -= 1000;
+            true
         } else {
             false
+        }
+    }
+
+    /// M4 §15.15: no step for a while: the app was paused, or the device slept. What the links
+    /// brought meanwhile is read at once, so for a short time each has the tokens too that a full
+    /// bucket had no room for. It still gets no more than the burst and the rate for the whole time.
+    fn own_pause(&mut self, now_ms: u64) {
+        let from = self.now_ms;
+        let gap = now_ms.saturating_sub(from);
+        if gap < OWN_PAUSE_MS {
+            return;
+        }
+        let burst = u64::from(self.p.token_burst) * 1000;
+        // a peer that hears nothing for longer closes the link
+        let most = hp_wire::consts::LINK_IDLE_TIMEOUT.as_millis() as u64;
+        for k in self.links.values_mut() {
+            let rate = u64::from(if k.frame == FrameSize::S { self.p.token_rate_s } else { self.p.token_rate_m });
+            let had = (k.tokens_milli + from.saturating_sub(k.tokens_at) * rate).min(burst);
+            let all = had + gap.min(most) * rate;
+            k.paused_milli = all.saturating_sub(burst);
+            k.paused_until = now_ms.saturating_add(hp_wire::consts::TOKEN_FLOOD.as_millis() as u64);
+        }
+    }
+
+    /// For a bundle that is read once more: the token that it took on `link` when it came.
+    fn give_token_back(&mut self, link: LinkId) {
+        let burst = u64::from(self.p.token_burst) * 1000;
+        if let Some(k) = self.links.get_mut(&link) {
+            k.tokens_milli = (k.tokens_milli + 1000).min(burst);
+        }
+    }
+
+    /// M4 §15.15: one bundle more than bound link `link` has a token for. A few of them prove
+    /// nothing: an honest peer counts by the same bucket, but its bundles take different times to come.
+    fn over_asked(&mut self, link: LinkId, now_ms: u64, out: &mut Vec<Output>) {
+        let few = self.p.token_burst / 2;
+        let Some(k) = self.links.get_mut(&link).filter(|_| self.bound.contains(&link)) else { return };
+        let (since, n) = k.over.get_or_insert((now_ms, 0));
+        *n = n.saturating_add(1);
+        if *n >= few && now_ms.saturating_sub(*since) >= hp_wire::consts::TOKEN_FLOOD.as_millis() as u64 {
+            k.over = None;
+            out.push(Output::Event(RouteEvent::Flooded { link }));
         }
     }
 
@@ -3214,12 +3286,22 @@ impl Router {
             && !self.no_bucket(l)
             && !self.take_token(l, now_ms)
         {
+            self.over_asked(l, now_ms, out);
             // M4 §7.1: name it to the sender, so it re-offers exactly this one
             self.name_refused(l, id, now_ms);
             return refuse(out, "token bucket");
         }
         let pb = postage_bits(b.bundle_id(), b.postage_nonce());
         let unstamped = pb < u32::from(self.p.min_postage(b.kind() == BundleKind::Symbol));
+        // M4 §15.15: an internet link that is bound refuses nothing for want of a token, but what
+        // comes without postage is counted by the same bucket
+        if let Some(l) = link
+            && unstamped
+            && self.no_bucket(l)
+            && !self.take_token(l, now_ms)
+        {
+            self.over_asked(l, now_ms, out);
+        }
         if unstamped {
             // M4 §15.15 (HLD §8.4: "bundles arriving over an authenticated contact session need
             // none"): only a message bundle for this device itself (not a mailbox, served,
