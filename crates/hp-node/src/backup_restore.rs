@@ -345,17 +345,17 @@ impl Search {
         {
             self.queue.swap_remove(i);
         }
-        let until = self.bad_until(holder, &first);
-        if until > now {
-            self.next_first(holder, week, first, until, now);
+        // one never tried goes before every one that didn't open, also when that may be tried again
+        if self.bads.contains_key(&(holder, first)) {
+            self.next_first(holder, week, first, self.bad_until(holder, &first), now);
         } else if let Some(l) = self.laps.get_mut(&(holder, week)) {
             (l.open, l.last_ms) = (false, now);
         }
     }
 
-    /// `holder` gave a first piece that can't be tried before `until`: it is asked for the next
-    /// one, until all have had their turn. Then for as long again, if it isn't at the one that may
-    /// be tried first.
+    /// `holder` gave a first piece that is of no use, or that didn't open and may be tried again at
+    /// `until`: it is asked for the next one, until all have had their turn. Then for as long
+    /// again, if it isn't at the one that may be tried first.
     fn next_first(&mut self, holder: Holder, week: u32, first: [u8; 32], until: u64, now: u64) {
         // no question between the pieces of a set
         if self.sets.iter().any(|s| s.holder == holder && !stuck(s, now)) {

@@ -191,8 +191,12 @@ fn a_forged_piece_ends_the_set_and_the_holder_waits_longer_each_time() {
     let mut forged = p.clone();
     *forged[2].last_mut().unwrap() ^= 1;
     let mut wait = BACKOFF_MS;
-    for _ in 0..9 {
+    for n in 0..9 {
         s.offer(1, W, &forged);
+        if n > 0 {
+            assert!(!s.has_place(1) && s.asked[&1] == [s.tag(W, 0)], "has it another one?");
+            s.offer(1, W, &forged);
+        }
         assert!(s.has_place(1));
         assert!(s.serve(1, W, &forged, 99).is_none(), "it does not open");
         assert!(!s.has_place(1));
@@ -208,9 +212,10 @@ fn a_forged_piece_ends_the_set_and_the_holder_waits_longer_each_time() {
         wait = (2 * wait).min(BACKOFF_MAX_MS);
     }
     assert_eq!(wait, BACKOFF_MAX_MS);
-    // a mailbox that was given something else under the account's tags is honest all the same: when
-    // it has the post, it comes through
+    // what did not open may be the post itself, with a piece of a newer one: it comes through
     s.now += BACKOFF_MAX_MS;
+    assert_eq!(hash(&p[0]), hash(&forged[0]));
+    s.offer(1, W, &p);
     s.offer(1, W, &p);
     assert_eq!(seq(s.serve(1, W, &p, 99)), Some(7));
 }
@@ -711,7 +716,7 @@ impl Mailbox {
         self.answers(s, h)
     }
 
-    /// Answers all it is asked; the blobs that opened.
+    /// Answers what it is asked until a blob opened; which.
     fn answers(&mut self, s: &mut S, h: Holder) -> Vec<u64> {
         let mut v = Vec::new();
         for n in 0.. {
@@ -719,6 +724,9 @@ impl Mailbox {
             let Some(t) = s.asked.get(&h).and_then(|a| a.first()).copied() else { break };
             let b = self.piece(s, &t);
             v.extend(seq(s.give(h, t, b.as_deref())));
+            if !v.is_empty() {
+                break;
+            }
         }
         v
     }
@@ -727,10 +735,12 @@ impl Mailbox {
     fn until(&mut self, s: &mut S, h: Holder, want: u64) -> u64 {
         let begun = s.now;
         for sec in 0..RESTORE_SEARCH_MS / 1_000 {
-            let mut got = if sec % 60 == 0 { self.round(s, h) } else { vec![] };
-            got.extend(self.answers(s, h));
-            if got.contains(&want) {
-                return s.now - begun;
+            let mut got = if sec % 60 == 0 { self.round(s, h) } else { self.answers(s, h) };
+            while let Some(seq) = got.pop() {
+                if seq == want {
+                    return s.now - begun;
+                }
+                got = self.answers(s, h);
             }
             s.wait(1_000);
         }

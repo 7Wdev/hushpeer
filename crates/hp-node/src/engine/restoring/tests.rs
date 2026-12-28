@@ -773,9 +773,8 @@ fn a_mailbox_tells_the_internet_node_what_it_holds() {
 /// Files a set of somebody else's at mailbox M under `tags` (Mallory, M5a §6.3): an old one of
 /// Mallory's own, now moved to these tags. It looks like a backup and opens to nothing. Its first
 /// piece.
-fn file_as(p: &mut Pair, keys: &RecoveryKeys, by: u8, tags: &[[u8; 8]], t: u64) -> Vec<u8> {
+fn file_as(p: &mut Pair, by: u8, like: AccountBackupV2, tags: &[[u8; 8]], t: u64) -> Vec<u8> {
     let theirs = RecoveryKeys::derive(&SecretBytes::from_array([by; 32]));
-    let like = opened(p, keys);
     let set = build_post(&theirs, &[by; 32], like, &mut TestRng::seeded(by.into())).unwrap().pieces;
     let set: Vec<([u8; 8], Vec<u8>)> = set.iter().map(|(t, x)| (*t, x.encode().unwrap())).collect();
     assert_eq!(set.len(), tags.len());
@@ -797,11 +796,11 @@ fn search_at(r: &mut R, p: &mut Pair, l: u64) -> Option<(u64, usize)> {
     for sec in 0..SEARCH / 1_000 {
         let now = begun + sec * 1_000;
         r.at(now);
+        asks.extend(r.n.live().recovery_asks(now).into_iter().flat_map(|(_, t)| t));
         if sec % 60 == 0 {
             let NetCmd::FetchRecovery { tags, first, busy } = r.n.live().recovery_round(now) else { panic!() };
             asks.extend(tags.0.iter().filter(|t| !(busy.contains(&l) && first.0.contains(t))));
         }
-        asks.extend(r.n.live().recovery_asks(now).into_iter().flat_map(|(_, t)| t));
         while !asks.is_empty() {
             let t = asks.remove(0);
             let NetCmd::SendPiece { piece, .. } = p.m.live().piece_for(l, hp_net::tagdir::Tag(t), now) else { panic!() };
@@ -825,7 +824,8 @@ fn a_bad_mailbox_does_not_hide_the_backup_at_a_good_one() {
     let (mut p, keys, t) = owner("hide", 621);
     let n = held_at(&mut p, &keys).len();
     let tags = keys.piece_tags(week_of(t), n).unwrap();
-    let theirs = file_as(&mut p, &keys, 0x3A, &tags, t);
+    let like = opened(&mut p, &keys);
+    let theirs = file_as(&mut p, 0x3A, like, &tags, t);
     assert_eq!(p.m.live().store.relay().piece_by_tag(&tags[0], t).unwrap(), Some(theirs), "it is the first there");
     let mut r = R::new("hide", &mut p, t, 622);
     let (ms, _) = search_at(&mut r, &mut p, 9).expect("found");
@@ -841,14 +841,16 @@ fn bad_mailboxes_together_cost_the_restore_a_try_each() {
     let (mut p, keys, t) = owner("many", 631);
     let n = held_at(&mut p, &keys).len();
     let tags = keys.piece_tags(week_of(t), n).unwrap();
-    for by in 0..12 {
-        file_as(&mut p, &keys, 0x30 + by, &tags, t);
+    let like: Vec<_> = (0..12).map(|_| opened(&mut p, &keys)).collect();
+    for (by, like) in (0x30..).zip(like) {
+        file_as(&mut p, by, like, &tags, t);
     }
     let mut r = R::new("many", &mut p, t, 632);
     let (ms, pieces) = search_at(&mut r, &mut p, 9).expect("found");
     // 4 × 5 s, 4 × 10 s and 4 × 20 s
     assert!(ms <= 155_000, "{ms}");
-    assert!((13 * n..=15 * n + 13).contains(&pieces), "{pieces} pieces of sets of {n}");
+    // each set once, and in the end the first pieces of all once more round, twice at most
+    assert!((13 * n..=13 * n + 2 * 13 + n + 1).contains(&pieces), "{pieces} pieces of sets of {n}");
 }
 
 /// Mallory files the first piece under another week's tag and the further ones under this week's,
@@ -860,13 +862,14 @@ fn a_set_filed_across_the_weeks_does_not_hide_the_backup() {
     let week = week_of(t);
     let mine = keys.piece_tags(week, n).unwrap();
     // last week's is asked for before this week's; those of a set that took this week's place too
-    for (by, other) in [(0x3A, week - 1), (0x3B, week - 2), (0x3C, week)] {
+    let like: Vec<_> = (0..3).map(|_| opened(&mut p, &keys)).collect();
+    for ((by, other), like) in [(0x3A, week - 1), (0x3B, week - 2), (0x3C, week)].into_iter().zip(like) {
         let mut tags = mine.clone();
         tags[0] = keys.piece_tag(other, 0);
         if other == week {
             tags.rotate_left(1);
         }
-        file_as(&mut p, &keys, by, &tags, t);
+        file_as(&mut p, by, like, &tags, t);
     }
     let mut r = R::new("across", &mut p, t, 642);
     let (ms, _) = search_at(&mut r, &mut p, 9).expect("found");

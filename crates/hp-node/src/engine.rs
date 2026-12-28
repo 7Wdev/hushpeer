@@ -2419,8 +2419,9 @@ impl Engine {
             let want: Vec<[u8; 8]> = secs.iter().map(|(_, s)| s.invite_tag).collect();
             n.send(hp_net::node::NetCmd::FetchInvites(hp_net::tagdir::Tags(want)));
             // review fix 5: the recovery tags only to anchors and relays, not to every link
-            n.send(live.recovery_round(now));
+            // the asks first: a set that is begun now makes its holder busy for the round
             live.ask_pieces(n, now);
+            n.send(live.recovery_round(now));
             // M5a §6.3 step 1, as a mailbox: the backup pieces held here
             if let Some(c) = live.kept_pieces(now) {
                 n.send(c);
