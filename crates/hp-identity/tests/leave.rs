@@ -280,6 +280,7 @@ fn erasing_leaves_no_key_no_session_and_no_bucket() {
              INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, created_ms, setup_secret_sealed) VALUES (zeroblob(32), x'01', zeroblob(8), 1, 0, x'01');
              INSERT INTO outgoing_request (inviter_id, link_sealed, work_level, last_sent_ms) VALUES (zeroblob(32), x'01', 0, 0);
              UPDATE joining SET reply_key_sealed = x'01';
+             INSERT INTO join_secret (inviter_account, setup_id, secret_sealed) VALUES (zeroblob(32), zeroblob(16), x'01');
              INSERT OR REPLACE INTO contact_route (account_id, tag, until_ms, cover_sealed) VALUES (zeroblob(32), zeroblob(8), 1, x'01');
              INSERT INTO held_content (session_id, n, content_sealed, arrived_ms) VALUES (zeroblob(16), 0, x'01', 5);
              INSERT INTO own_aks_lag (device_id, tag_key_sealed, manifest_version) VALUES (zeroblob(16), x'01', 1);

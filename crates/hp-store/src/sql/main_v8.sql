@@ -476,6 +476,15 @@ DELETE FROM contact_route;
 ALTER TABLE contact_route ADD COLUMN cover_sealed BLOB;
 -- The joiner's reply_key (M1a §6.6), 32 B, sealed; row key = inviter_account.
 ALTER TABLE joining ADD COLUMN reply_key_sealed BLOB;
+-- The joiner's reintro_secret (M5a §6.3) of each request that is not answered yet, the newest four for an
+-- inviter. Sealed as contact.reintro_secret_sealed of the inviter, where that of the answered one goes.
+-- In no backup or device link's transfer.
+CREATE TABLE join_secret (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  inviter_account BLOB NOT NULL CHECK (length(inviter_account) = 32),
+  setup_id BLOB NOT NULL UNIQUE CHECK (length(setup_id) = 16),   -- session.setup_id of the request's session
+  secret_sealed BLOB NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);
 -- The tags of replaced own sets for each day on which a bundle for them can have been built, and the
 -- finished keys of their covers (hp-identity::covers); 74 rows at most for a set. Gone 31 days after
 -- their day. Never in a backup or a device link's transfer. row_key = tag.

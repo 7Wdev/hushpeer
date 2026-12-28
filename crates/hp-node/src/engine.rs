@@ -8477,6 +8477,8 @@ impl Live {
                     let queued: bool = self.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM join_queue WHERE inviter_account = ?1)", [&peer[..]], |r| r.get(0)).unwrap_or(false);
                     let bits = if asked { crate::idpending::SEND_IDENTITY } else { 0 } | if queued { crate::idpending::SEND_JOIN_QUEUE } else { 0 };
                     let ended = self.store.transaction(|tx, _| {
+                        // (a contact whose set was here before has not got it with that)
+                        account::take_join_secret(tx, &peer)?;
                         tx.execute("UPDATE joining SET state = 4 WHERE inviter_account = ?1", [&peer[..]])?;
                         if let Some(t) = &then {
                             if bits != 0 { (t.sends)(tx, bits)? } else { (t.done)(tx)? }
@@ -8664,6 +8666,11 @@ impl Live {
                 )?;
                 Ok(())
             });
+        }
+        // M5a §6.3: this side's half of the secret that a restore's push goes by
+        let secret = hp_identity::beacon::reintro_secret(&setup_secret, &sess.session_ad);
+        if let Err(e) = account::keep_join_secret(&mut self.store, &link.account_id, &sess.setup_id, &secret, rng) {
+            trace(format_args!("the join's reintro secret: {e:?}"));
         }
         self.push_request(invite_tag, &req, &setup_secret, now);
         // the setup goes now, with the request
