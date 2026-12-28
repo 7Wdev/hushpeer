@@ -268,6 +268,11 @@ Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`
 | 0x11 | `ProbeDone` | peer → device | `nonce` 16, `sent` u8 |
 | 0x12 | `InvitePunch` | joiner → anchor | `invite_tag` 8, `len` u16 (= `PUNCH_SEALED_LEN`, 151), `sealed` under `derive_key(LABEL_INVITE_PUNCH, seed)` (§15.28; single-use invites only) |
 
+- **What waits for a link is bounded** (the Stand-in's finding, issue #1, 8129323754; *provisional, for orch*). A peer that keeps its link up and reads nothing never empties the queue of its link.
+  - `hp-link` counts the urgent frames that wait for each link (`ManagerHandle::urgent_waiting`); net messages are sent as such.
+  - A `FetchBundle` is dropped while 512 frames or more wait for its link (`ANSWERS_WAIT_MAX`). The backup pieces that the engine was asked for and has not given yet count as 8 frames each, the most one answer takes.
+  - `Register`, `CacheBundle`, `RelayOpen`, `RelayIncoming` and `RelayAccept` are dropped from 1,024 on (`CONTROL_WAIT_MAX`). What would go to a third peer's link that has as many waiting (`PunchForward`, `RelayIncoming`, `RelayAccept`) is not sent: a circuit to it is refused as `gone`.
+  - Dropped means without an answer, as if the frame had been lost. `BundleReply` with nothing would send a restorer away from a holder that has the piece; without an answer it asks again. An honest restorer has at most 44 questions out for one holder, which is 352 frames.
 - **Flow frames** (§4.7) use the M3 `Frame::Flow` body with a 1-byte `flow_type` (0x01 open, 0x02 data, 0x03 resume, 0x04 end).
 - **Route channel:** `Refused` (§7.1) is `msg_type 0x0C`; `ROUTE_VERSION` goes from 1 to 2.
 - **Golden vectors** for every type are regenerated in the same commit.
