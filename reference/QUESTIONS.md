@@ -1560,3 +1560,51 @@ Q-LB-n. The reference builds on the readings below until orch rules.
   - 2: Ephemeral is `dtype 0x05`; M3 §4 and §6.7 are wrong, and M1b §7.1 lacks it. Both get corrected.
   - 4: rule 4 never applies. A real offer or answer goes only in an established session; for rule 5 it counts as any envelope.
   - The vector has two cases: the session started by the dialer, and by the acceptor.
+
+## M5a §3.4, the receipts for a device that leaves (`origin/orch/train-3` `beae223`, docs only, 2026-12-28)
+
+Q-LR-n. N is the device that stays, E the one that leaves. The reference builds on the readings below until orch rules.
+
+**What the bytes need**
+- **Q-LR-1, the id.** *Reading:* `BLAKE3(manifest)[0..8]`: plain BLAKE3 over the whole encoded manifest that drops E (M0 §6.5, `sig_aik` included), as N stores it.
+- **Q-LR-2, the content object.**
+  - *Reading:* `01 ‖ 06 ‖ sent_ms ‖ parent_count 0 ‖ payload_len 9 ‖ count 01 ‖ id`, 22 B.
+  - `sent_ms` is N's clock at the commit that takes the leave. There are no parents, since a receipt is in no graph.
+  - All seven receipts use the same content object.
+- **Q-LR-3, the device message.**
+  - *Reading:* Inline, `self_sync`, and `conv_peer` = the own `account_id` ("the own conversation"). So `dm = 01 01 ‖ account_id ‖ content`, 56 B.
+  - Pieces follow M1b §7.3.
+- **Q-LR-4, the order.**
+  - *Reading:* N uses its session in use with E (M1b §3.7 rule 1), at the commit's time.
+  - It seals the seven in day order (0, 1, 2, 4, 8, 16, 29), each the next ratchet message.
+  - Only the ratchet draws from N's generator. The spare tags and the drawn part of the expiry are inputs of the vector.
+- **Q-LR-5, the day and the tag.**
+  - *Reading:* the epoch `e_d = ⌊commit_ms / 86 400 000⌋ + d`: the UTC tag epoch (M0 §2.9), not the commit time plus `d` × 24 h.
+  - `tag = BLAKE3_keyed(tag_key, "dev" ‖ E.device_id ‖ u64(e_d))[0..8]`, where `tag_key` is from the set E has (an input).
+- **Q-LR-6, slots 1 to 4.**
+  - *Reading:* slots 1 to 3 are random ("like any bundle without a mailbox tag").
+  - Slot 4 is `BLAKE3(ack_t)[0..8]`, with `ack_t = DERIVE(SESSION_ACK_TAG, DERIVE(SESSION_ACK, mk, 16) ‖ slot 0, 16)`, as for any ratchet message.
+  - *Question:* §3.4 says a leaving E "acknowledges nothing it receives". §7.7's row keeps no ack secret ("Nothing in it is secret"). Is slot 4 still the commitment, so the bundle looks like any message? Or is it random? And does E acknowledge a receipt, so that carriers drop it?
+- **Q-LR-7, the cover.** *Reading:* kind 1 (a device tag), secret `tag_key`, ctx E's `device_id`, epoch `e_d`, over the five tags and the envelope (M1b §6.7).
+- **Q-LR-8, the header.**
+  - *Reading:* `01 ‖ class 0x40 (priority 2, kind msg) ‖ hops 32 ‖ copies 8 ‖ expiry (u32 minutes) ‖ bundle_id ‖ postage_nonce ‖ tags ‖ payload`.
+  - `postage_nonce` is 8 zero bytes until the postage is made.
+  - `bundle_id = BLAKE3(b[0..2] ‖ b[4..8] ‖ b[32..480])[0..16]`. It doesn't cover the nonce, so the bundle "but for its postage" is final, and minting fills only `b[24..32]`.
+- **Q-LR-9, the expiry** (an input of the vector).
+  - *Reading:* `expiry = ⌊t_d / 60 000⌋ + 72·60 − j` minutes, with `j` the drawn part in whole minutes, 0 to 360.
+  - `t_d` is the commit for day 0. For the other days it is the start of epoch `e_d`, when the receipt goes "on its day".
+  - *Question:* is "72 h from then" counted from the start of the day, or from the commit plus `d` days? And is `j` drawn in minutes, or in ms and then rounded?
+
+**In the text**
+- **Q-LR-10, "the cover, which has the header in it" (§3.4, "It goes on its day").** The cover's `s` is over the tags and the envelope only (M1b §6.7). The expiry is covered by `bundle_id` (M0 §6.2), and the postage is over `bundle_id`. So the right reason is that the stored `bundle_id` covers the expiry.
+- **Q-LR-11, `n = 1`** (§3.4) is the field that §7.4 and M1b §9.2 call `count`.
+- **Q-LR-12, §7.7 `leave_receipt`.** The text describes it in prose only. Unlike the other tables, it has no `CREATE TABLE`.
+- **Q-LR-13, the gaps.**
+  - With the reading of Q-LR-9, receipt `d` lives from its day's start for 72 h, less up to 6 h. So days 0 to 6, 8 to 10, 16 to 18 and 29 to 31 are covered, as §3.4 says.
+  - The exception is up to 6 h at the end of days 6, 10, 18 and 31, which the drawn part takes off.
+  - §3.4 says "E listens on the tag of day *d* on the days *d* to *d* + 3". M1b §6.7 gives a device a table of its tags "from `COVER_KEY_HOLD` back to 3 ahead". Which window is meant? It decides nothing in the bytes.
+- **Ruled (orch, 2026-12-28):** 1, 2, 3, 4, 5, 7 and 8 as read.
+  - 6: slot 4 is random, like slots 1 to 3. Nobody acknowledges a receipt: the leaving device gives no acks, and N keeps no secret for one. The four spare tags are inputs.
+  - 9: `t_d = commit_ms + d × 86 400 000`, when the receipt is released. `expiry = ⌊(t_d + 259 200 000 − j) / 60 000⌋`, with `j` in ms, drawn evenly from 0 to 21 600 000, both included. Reading 5 holds with it, since `⌊t_d / 86 400 000⌋ = e_d`.
+  - 10 to 13: the text gets corrected (the expiry is under `bundle_id`; `count` everywhere; a `CREATE TABLE`; each receipt lives 66 to 72 h from `t_d`; E hears the tag of day `d` at least on days `d` to `d` + 3, with the exact window in M1b §6.7).
+  - The Rust device draws the ratchet's randomness, `j` and the spare tags from one generator in turn; the vector feeds them apart, as inputs.
