@@ -971,8 +971,14 @@ async fn who_announces_many_devices_gets_no_more_links_than_its_places() {
 /// answers a peer can stop. The peer here reads nothing at first. Each frame counts until it is
 /// written; what goes to a link that is gone doesn't count.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn urgent_frames_count_until_they_are_written() {
+async fn waiting_frames_count_until_they_are_written() {
     let _g = SERIAL.lock().await;
+    for urgent in [true, false] {
+        count(urgent).await;
+    }
+}
+
+async fn count(urgent: bool) {
     let (a, mut ae) = LinkManager::start(cfg(), Box::new(TestRng::seeded(31)), 0).unwrap();
     let mut rng = TestRng::seeded(32);
     let ia = NodeIdentity::generate(0, 0, &hp_link::tls::provider(), &mut rng).unwrap();
@@ -989,13 +995,19 @@ async fn urgent_frames_count_until_they_are_written() {
     let peer = acc.await.unwrap();
     a.attach(la, hp_link::LinkKind::Internet, ka);
     let (id, _) = up_kind(&mut ae).await;
+    let send = |id, f| if urgent { a.send_urgent(id, f) } else { a.send(id, f) };
+    let waits = |id| {
+        let (this, other) = if urgent { (a.urgent_waiting(id), a.waiting(id)) } else { (a.waiting(id), a.urgent_waiting(id)) };
+        assert_eq!(other, 0);
+        this
+    };
     // more than the windows of a link take
     const N: u32 = 6_000;
     for i in 0..N {
-        a.send_urgent(id, frame(i, 1));
+        send(id, frame(i, 1));
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let waiting = a.urgent_waiting(id);
+    let waiting = waits(id);
     assert!(waiting > 0 && waiting < N as usize, "{waiting}");
     let mut next = 0;
     while next < N {
@@ -1008,7 +1020,7 @@ async fn urgent_frames_count_until_they_are_written() {
     }
     let none = async |id: u64| {
         for _ in 0..200 {
-            if a.urgent_waiting(id) == 0 {
+            if waits(id) == 0 {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1018,12 +1030,12 @@ async fn urgent_frames_count_until_they_are_written() {
     assert!(none(id).await, "all are written");
     // the link goes while frames wait, and more are sent after
     for i in 0..N {
-        a.send_urgent(id, frame(i, 1));
+        send(id, frame(i, 1));
     }
     a.close(id);
     for i in 0..100 {
-        a.send_urgent(id, frame(i, 1));
-        a.send_urgent(id + 1, frame(i, 1));
+        send(id, frame(i, 1));
+        send(id + 1, frame(i, 1));
     }
     assert!(none(id).await && none(id + 1).await, "nothing waits for a link that is gone");
     a.shutdown();

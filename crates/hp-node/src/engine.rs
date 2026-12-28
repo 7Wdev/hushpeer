@@ -24,7 +24,7 @@ use hp_session::store::{self as sstore, OutRow};
 use hp_session::{Bringer, Device, Event as SEv, Known, NoTrace, SessionError};
 use hp_store::sql::{params, OptionalExtension};
 use hp_store::{BucketKind, OwnRow, RelayOp, Store};
-use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, ENVELOPE_LEN, FRAME_M_PLAIN, LINK_IDLE_TIMEOUT, LINK_KEEPALIVE, POSTAGE_BITS_MSG, RECEIPT_BATCH, TYPING_RESEND, TYPING_TIMEOUT};
+use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, ENVELOPE_LEN, FRAME_M_PLAIN, LINK_FRAMES_WAIT_MAX, LINK_IDLE_TIMEOUT, LINK_KEEPALIVE, POSTAGE_BITS_MSG, RECEIPT_BATCH, TYPING_RESEND, TYPING_TIMEOUT};
 use hp_wire::session::{ctype, ContentObject, Envelope, SetupMode, ETYPE_INVITE_BUNDLE, ETYPE_REQUEST};
 use hp_wire::{AddressKeySet, Bundle, Frame, FrameSize, Invite, InviteKind, RequestBody};
 use rand_core::CryptoRng;
@@ -2455,7 +2455,7 @@ impl Engine {
                 trace(format_args!("link {l}: queues {:?}, sendable {:?}, not sendable {c:?}", live.router.queued(*l), live.router.sendable(*l)));
             }
         }
-        live.pull_links(&self.lan_links, now, &mut *self.plat.rng);
+        live.pull_links(&self.lan_links, self.links.as_ref(), now, &mut *self.plat.rng);
         // tests only: the work so far at the simulated device's speed, before frames go
         self.sim_catch_up();
         if !self.store_and_flush(now) {
@@ -3051,7 +3051,7 @@ impl Engine {
             // link's opening exchange waited up to 250 ms. The router's store changes are
             // committed before the frames leave, as on the full path below.
             if let Some(live) = self.live.as_mut() {
-                live.pull_links(&self.lan_links, now, &mut *self.plat.rng);
+                live.pull_links(&self.lan_links, self.links.as_ref(), now, &mut *self.plat.rng);
             }
             self.sim_catch_up();
             self.store_and_flush(now);
@@ -3486,7 +3486,7 @@ impl Engine {
         for f in fx {
             live.emit_effect(&f, &self.ev);
         }
-        live.pull_links(&self.lan_links, now, &mut *self.plat.rng);
+        live.pull_links(&self.lan_links, self.links.as_ref(), now, &mut *self.plat.rng);
         if !self.store_and_flush(now) {
             return;
         }
@@ -6510,12 +6510,18 @@ impl Live {
     }
 
     /// The router's frames for these links. None while frames wait for a relay commit that failed:
-    /// they must not pile up.
-    fn pull_links(&mut self, links: &BTreeSet<u64>, now: u64, rng: &mut dyn CryptoRng) {
+    /// they must not pile up. Nor for a link for which `LINK_FRAMES_WAIT_MAX` wait already, for the
+    /// peer's tokens or for the link itself: a peer that keeps its link up and reads nothing never
+    /// empties that queue, and what stays with the router is still there for the next link.
+    fn pull_links(&mut self, links: &BTreeSet<u64>, m: Option<&ManagerHandle>, now: u64, rng: &mut dyn CryptoRng) {
         if self.relay_behind {
             return;
         }
         for link in links {
+            let paced = self.pace.get(link).map_or(0, |p| p.queue.len());
+            if paced + m.map_or(0, |m| m.waiting(*link)) >= LINK_FRAMES_WAIT_MAX {
+                continue;
+            }
             let outs = self.router.step(RIn::Pull { link: *link, max_frames: 64 }, now, rng);
             self.handle_router(outs, now, rng);
         }
@@ -18951,6 +18957,8 @@ mod own_copy_tests {
 /// M5a §5.3: the 72 h of an own bundle, from its first hand-over to a stranger, over a restart.
 #[cfg(test)]
 mod given_tests {
+    mod room;
+
     use super::own_fixture::{linked, Own, B, T0};
     use super::{params, Config, Engine, OwnRow, Platform, RIn, ROut, RelayOp, Store};
     use crate::power::{Clock, SimulatedPower};
@@ -19033,7 +19041,7 @@ mod given_tests {
             live.handle_router(outs, now, &mut rng);
             for _ in 0..4 {
                 let live = eng.live.as_mut().unwrap();
-                live.pull_links(&[7].into(), now, &mut rng);
+                live.pull_links(&[7].into(), None, now, &mut rng);
                 let frames = live.frames.clone();
                 eng.store_and_flush(now);
                 let live = eng.live.as_mut().unwrap();
@@ -19234,7 +19242,7 @@ mod given_tests {
             let live = eng.live.as_mut().unwrap();
             let outs = live.router.step(RIn::Tick, now, &mut rng);
             live.handle_router(outs, now, &mut rng);
-            live.pull_links(&[7].into(), now, &mut rng);
+            live.pull_links(&[7].into(), None, now, &mut rng);
             let frames = live.frames.clone();
             eng.store_and_flush(now);
             if !fails && let Some(r) = kept(&mut eng, &ids[0]) {
@@ -19310,7 +19318,7 @@ mod given_tests {
             let live = eng.live.as_mut().unwrap();
             let outs = live.router.step(RIn::Tick, at, &mut rng);
             live.handle_router(outs, at, &mut rng);
-            live.pull_links(&[7].into(), at, &mut rng);
+            live.pull_links(&[7].into(), None, at, &mut rng);
             n += live.frames.len();
             eng.store_and_flush(at);
         }

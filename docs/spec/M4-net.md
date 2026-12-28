@@ -273,6 +273,7 @@ Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`
   - A `FetchBundle` is dropped while 512 frames or more wait for its link (`ANSWERS_WAIT_MAX`). The backup pieces that the engine was asked for and has not given yet count as 8 frames each, the most one answer takes.
   - `Register`, `CacheBundle`, `RelayOpen`, `RelayIncoming` and `RelayAccept` are dropped from 1,024 on (`CONTROL_WAIT_MAX`). What would go to a third peer's link that has as many waiting (`PunchForward`, `RelayIncoming`, `RelayAccept`) is not sent: a circuit to it is refused as `gone`.
   - Dropped means without an answer, as if the frame had been lost. `BundleReply` with nothing would send a restorer away from a holder that has the piece; without an answer it asks again. An honest restorer has at most 44 questions out for one holder, which is 352 frames.
+  - *What the router has for a link* (orch, 2026-12-28): the node takes no more frames from it while `LINK_FRAMES_WAIT_MAX` (256) wait, for the peer's tokens or for the link (`ManagerHandle::waiting`). Nothing is dropped: what stays with the router goes when the link has room, or over the next one. Before, a stranger that read nothing and said each second that it holds nothing made the queue grow by 4 frames a second.
 - **Flow frames** (§4.7) use the M3 `Frame::Flow` body with a 1-byte `flow_type` (0x01 open, 0x02 data, 0x03 resume, 0x04 end).
 - **Route channel:** `Refused` (§7.1) is `msg_type 0x0C`; `ROUTE_VERSION` goes from 1 to 2.
 - **Golden vectors** for every type are regenerated in the same commit.
