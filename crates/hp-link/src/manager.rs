@@ -100,10 +100,42 @@ enum Cmd {
     Shutdown,
 }
 
+/// How many urgent frames of each link were given to `ManagerHandle::send_urgent` and are not
+/// written yet. A link that has none, or is gone, has no entry.
+#[derive(Clone, Default)]
+struct Waiting(Arc<std::sync::Mutex<HashMap<LinkId, usize>>>);
+
+impl Waiting {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<LinkId, usize>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn add(&self, id: LinkId) {
+        *self.map().entry(id).or_default() += 1;
+    }
+
+    /// One frame was written, or found no link.
+    fn done(&self, id: LinkId) {
+        let mut m = self.map();
+        if let Some(n) = m.get_mut(&id) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&id);
+            }
+        }
+    }
+
+    /// The link's writer ended, and what it had is dropped.
+    fn forget(&self, id: LinkId) {
+        self.map().remove(&id);
+    }
+}
+
 /// Cheap to clone; dropping every handle does not stop the manager (use `shutdown`).
 #[derive(Clone)]
 pub struct ManagerHandle {
     cmd: mpsc::UnboundedSender<Cmd>,
+    waiting: Waiting,
     pub local: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
 }
 
@@ -115,7 +147,16 @@ impl ManagerHandle {
     /// 2026-12-03; provisional for orch): for small control messages whose delay costs latency,
     /// such as a relayed circuit's set-up. Frames of one kind keep their order.
     pub fn send_urgent(&self, id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]>) {
-        let _ = self.cmd.send(Cmd::Send(id, ToWriter::Urgent(plain)));
+        self.waiting.add(id);
+        if self.cmd.send(Cmd::Send(id, ToWriter::Urgent(plain))).is_err() {
+            self.waiting.done(id);
+        }
+    }
+    /// How many frames given to `send_urgent` wait for link `id`: 0 when there is no such link. The
+    /// queue has no bound of its own, and a peer that reads nothing never empties it, so whoever
+    /// answers a peer's questions looks here first (the Stand-in, issue #1, 8129323754).
+    pub fn urgent_waiting(&self, id: LinkId) -> usize {
+        self.waiting.map().get(&id).copied().unwrap_or(0)
     }
     /// Sends `plains` in order, behind every other frame queued on the link, also those queued
     /// later (M5a §6.1: backup pieces never hold up a message). When the last one has gone,
@@ -333,8 +374,10 @@ impl LinkManager {
             (None, None)
         };
         let _ = ev_tx.send(LinkEvent::Interfaces(cfg.lan.clone()));
+        let waiting = Waiting::default();
         let st = State {
             cfg,
+            waiting: waiting.clone(),
             rng,
             gens: vec![first],
             links: HashMap::new(),
@@ -354,7 +397,7 @@ impl LinkManager {
             started: Instant::now(),
         };
         tokio::spawn(st.run(cmd_rx, mdns_rx));
-        Ok((ManagerHandle { cmd: cmd_tx, local }, ev_rx))
+        Ok((ManagerHandle { cmd: cmd_tx, waiting, local }, ev_rx))
     }
 }
 
@@ -378,6 +421,8 @@ fn bind_gen(id: NodeIdentity, bind: SocketAddr) -> Result<Gen, LinkError> {
 }
 
 struct State {
+    /// Shared with every handle.
+    waiting: Waiting,
     cfg: ManagerConfig,
     rng: Box<dyn CryptoRng + Send>,
     gens: Vec<Gen>,
@@ -665,6 +710,7 @@ impl State {
         // the stream and closes the link with ROTATED
         let w = link.clone();
         let wev = self.ev.clone();
+        let waiting = self.waiting.clone();
         tokio::spawn(async move {
             let mut ok = true;
             let mut q = WriteQueue::default();
@@ -677,6 +723,7 @@ impl State {
                         Err(mpsc::error::TryRecvError::Disconnected) => open = false,
                     }
                 }
+                let urgent = !q.urgent.is_empty();
                 let Some((p, last_low)) = q.pop() else {
                     if !open {
                         break;
@@ -692,10 +739,15 @@ impl State {
                     ok = false;
                     break;
                 }
+                if urgent {
+                    waiting.done(id);
+                }
                 if last_low {
                     let _ = wev.send(LinkEvent::LowSent { id });
                 }
             }
+            drop((wrx, q));
+            waiting.forget(id);
             if ok {
                 w.finish_and_close(CloseReason::Rotated).await;
             }
@@ -850,10 +902,10 @@ impl State {
                 c = cmd.recv() => match c {
                     None | Some(Cmd::Shutdown) => break,
                     Some(Cmd::Send(id, f)) => {
-                        if let Some(e) = self.links.get(&id)
-                            && let Some(tx) = &e.tx
-                        {
-                            let _ = tx.send(f);
+                        let urgent = matches!(f, ToWriter::Urgent(_));
+                        let taken = self.links.get(&id).and_then(|e| e.tx.as_ref()).is_some_and(|tx| tx.send(f).is_ok());
+                        if urgent && !taken {
+                            self.waiting.done(id);
                         }
                     }
                     Some(Cmd::Close(id)) => {

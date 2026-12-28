@@ -79,9 +79,10 @@ impl<D: DhtApi> Actor<D> {
     }
 
     /// `FetchBundle` for `tag` on `link`: whether the engine answers it, as it is a held piece's.
-    pub(super) fn ask_engine(&self, link: LinkId, tag: [u8; 8]) -> bool {
+    pub(super) fn ask_engine(&mut self, link: LinkId, tag: [u8; 8]) -> bool {
         let ours = self.kept.tags.contains(&tag);
         if ours {
+            *self.pieces_out.entry(link).or_default() += 1;
             let _ = self.events.send(NetEvent::PieceAsked { link, tag: Tag(tag) });
         }
         ours
