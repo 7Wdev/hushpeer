@@ -123,9 +123,12 @@ const PAGE: u64 = 4096;
 /// many pages at most, and needs so much room in the log.
 const SHRINK_PAGES: (i64, i64) = (256, 4096);
 
-/// Rows that go in one transaction of [`RelayStore::empty`]: at least, at first and at most. The
-/// first ones need some 2 MiB for the log, most of it for the indexes.
+/// Rows of `item` that one transaction of [`RelayStore::empty`] goes through: at least, at first and at
+/// most. The first ones need some 2 MiB for the log, most of it for the indexes.
 const EMPTY_ROWS: (usize, usize, usize) = (32, 512, 24 * 1024);
+
+/// So many bundles lie on a page of `item`.
+const ROWS_PER_PAGE: usize = 8;
 
 /// The page cache meanwhile (KiB). It holds all that the largest of them changes: a page that is
 /// thrown out of it goes to the log, also one that the file will not have any more.
@@ -368,37 +371,37 @@ impl RelayStore {
     /// part that finds no room is tried with fewer rows.
     pub fn empty(&mut self, ops: &[RelayOp<'_>], low: (u64, u64)) -> Result<u32> {
         let rest: Vec<RelayOp<'_>> = ops.iter().filter(|op| !matches!(op, RelayOp::Remove { .. })).copied().collect();
-        let mut rows = self.rows_of(ops)?;
         self.shrink();
         let cache: i64 = self.conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
         self.conn.execute_batch(&format!("PRAGMA cache_size = -{EMPTY_CACHE_KIB};"))?;
-        let r = self.empty_rows(&mut rows, low);
+        let r = self.rows_of(ops).and_then(|rows| self.empty_rows(&rows, low));
         self.conn.execute_batch(&format!("PRAGMA cache_size = {cache};"))?;
         r?;
         self.apply(&rest)
     }
 
-    /// Where the items lie that `ops` removes, in the order of the file.
+    /// All items' rows in the order of the file, and whether `ops` removes them.
     #[doc(hidden)]
-    pub fn rows_of(&self, ops: &[RelayOp<'_>]) -> Result<Vec<i64>> {
+    pub fn rows_of(&self, ops: &[RelayOp<'_>]) -> Result<Vec<(i64, bool)>> {
+        let mut gone: BTreeMap<i64, bool> = self.conn.prepare("SELECT rowid FROM item")?.query_map([], |r| Ok((r.get(0)?, false)))?.collect::<core::result::Result<_, _>>()?;
         let mut find = self.conn.prepare("SELECT rowid FROM item WHERE bucket_id = ?1 AND item_id = ?2")?;
-        let mut rows = Vec::new();
         for op in ops {
-            if let RelayOp::Remove { bucket, item_id } = op {
-                rows.extend(find.query_row(params![bucket, &item_id[..]], |r| r.get::<_, i64>(0)).optional()?);
+            if let RelayOp::Remove { bucket, item_id } = op
+                && let Some(row) = find.query_row(params![bucket, &item_id[..]], |r| r.get(0)).optional()?
+            {
+                gone.insert(row, true);
             }
         }
-        rows.sort_unstable();
-        Ok(rows)
+        Ok(gone.into_iter().collect())
     }
 
-    fn empty_rows(&mut self, rows: &mut Vec<i64>, low: (u64, u64)) -> Result<()> {
+    fn empty_rows(&mut self, mut rows: &[(i64, bool)], low: (u64, u64)) -> Result<()> {
         let (least, mut n, most) = EMPTY_ROWS;
         loop {
-            let from = rows.len().saturating_sub(n);
-            match self.empty_part(&rows[from..], low) {
+            let (before, part) = rows.split_at(rows.len().saturating_sub(n));
+            match self.empty_part(part, low) {
                 Ok(()) => {
-                    rows.truncate(from);
+                    rows = before;
                     n = (2 * n).min(most);
                 }
                 Err(e) if e.is_full() && n > least => n /= 2,
@@ -410,16 +413,19 @@ impl RelayStore {
         }
     }
 
-    /// One transaction of [`Self::empty`], and its checkpoint.
+    /// One transaction of [`Self::empty`], and its checkpoint. What stays of a part moves together, to
+    /// new pages: SQLite joins two pages only once they are two thirds empty, so between the rows of
+    /// a mailbox, say, those that go would leave no page free.
     #[doc(hidden)]
-    pub fn empty_part(&mut self, rows: &[i64], low: (u64, u64)) -> Result<()> {
+    pub fn empty_part(&mut self, rows: &[(i64, bool)], low: (u64, u64)) -> Result<()> {
+        let going = rows.iter().filter(|r| r.1).count();
         let tx = self.conn.transaction()?;
         {
             // not `RETURNING`, which makes it ten times slower
             let mut find = tx.prepare("SELECT bucket_id, length(bytes) FROM item WHERE rowid = ?1")?;
             let mut del = tx.prepare("DELETE FROM item WHERE rowid = ?1")?;
             let mut gone: BTreeMap<i64, i64> = BTreeMap::new();
-            for row in rows {
+            for (row, _) in rows.iter().filter(|r| r.1) {
                 let (bucket, len): (i64, i64) = find.query_row([row], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 del.execute([row])?;
                 *gone.entry(bucket).or_default() += len + RELAY_ITEM_OVERHEAD as i64;
@@ -427,6 +433,14 @@ impl RelayStore {
             for (bucket, bytes) in gone {
                 tx.execute("UPDATE bucket SET used = used - ?1 WHERE bucket_id = ?2", params![bytes, bucket])?;
                 tx.execute("UPDATE totals SET used = used - ?1 WHERE id = 1", [bytes])?;
+            }
+            // not for less than a row of each page
+            if going * ROWS_PER_PAGE >= rows.len() {
+                let last: i64 = tx.query_row("SELECT coalesce(max(rowid), 0) FROM item", [], |r| r.get(0))?;
+                let mut to_end = tx.prepare("UPDATE item SET rowid = ?1 WHERE rowid = ?2")?;
+                for ((row, _), end) in rows.iter().filter(|r| !r.1).zip(last + 1..) {
+                    to_end.execute([end, *row])?;
+                }
             }
         }
         write_low_cap(&tx, Some(low))?;

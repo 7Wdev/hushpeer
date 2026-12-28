@@ -91,6 +91,7 @@ fn strangers_make_room(p: &mut Pair, mib: u64, fill: impl Fn(&mut Pair, bool)) {
     p.unlink(7);
     p.m.left_by_strangers(&e, mib, now);
     let all = p.m.carried();
+    let order: BTreeMap<_, _> = p.m.live().router.stores().held.iter().map(|(id, h)| (*id, h.key())).collect();
     let kept = p.m.kept(now);
     assert_eq!(kept, (500, true, 500));
     assert!(p.m.live().store.has_reserve());
@@ -100,22 +101,18 @@ fn strangers_make_room(p: &mut Pair, mib: u64, fill: impl Fn(&mut Pair, bool)) {
     // nobody notices
     assert!(p.m.events().iter().all(|e| !matches!(e, Event::StorageBlocked { .. } | Event::Error { .. })));
     assert!(p.m.live().blocked.is_none() && p.m.live().store.has_reserve());
-    let first = p.m.relay_len();
-    assert!(before - first >= 16 * MIB, "the file itself is smaller: {before}, {first}");
-    // the rest goes with the next ticks
-    for _ in 0..mib / 16 + 1 {
-        p.m.turn(Vec::new());
-    }
-    let left = p.m.carried();
-    assert_eq!(left.len() as u64, STORE_RESERVE / ITEM_SIZE, "down to the lower cap, no further");
-    assert!(p.m.relay_len() < 2 * STORE_RESERVE, "{}", p.m.relay_len());
-    let ends = |p: &mut Pair, ids: &BTreeSet<[u8; 16]>| ids.iter().filter_map(|id| p.m.live().router.stores().held.get(id).map(|h| h.bundle.expiry())).min().unwrap();
-    assert!(ends(p, &left) >= (now / 60_000) as u32 + 50 * 60, "those that end last stay");
+    let (left, after) = (p.m.carried(), p.m.relay_len());
+    let cap = p.m.live().relay_room.cap();
+    assert!(cap >= STORE_RESERVE && cap <= (mib * MIB / 9).max(STORE_RESERVE), "{cap}");
+    assert_eq!(left.len() as u64, cap / ITEM_SIZE, "down to the lower cap, no further");
+    assert!(before - after > (all.len() - left.len()) as u64 * 520, "the file itself is smaller: {before}, {after}");
+    let lowest = left.iter().map(|id| order[id]).min().unwrap();
+    assert!(all.difference(&left).all(|id| order[id] < lowest), "the lowest go, as in every full store");
     assert!(left.is_subset(&all) && p.m.kept(now) == kept, "mailbox buckets and pieces stay");
     // over a restart, and strangers don't fill it again
     p.m.restart();
     assert_eq!(p.m.carried(), left);
-    assert_eq!((p.m.live().relay_room.cap(), p.m.live().router.quotas().relay), (STORE_RESERVE, STORE_RESERVE));
+    assert_eq!((p.m.live().relay_room.cap(), p.m.live().router.quotas().relay), (cap, cap));
     assert_eq!(p.m.kept(now), kept);
     fill(p, false);
     p.up(8);
@@ -125,17 +122,17 @@ fn strangers_make_room(p: &mut Pair, mib: u64, fill: impl Fn(&mut Pair, bool)) {
 #[test]
 fn what_strangers_left_makes_room_on_a_full_disk() {
     let mut p = linked_pair("b-room", 641);
-    strangers_make_room(&mut p, 36, |p, on| p.m.live().store.fill_disk_for_test(on));
+    strangers_make_room(&mut p, 44, |p, on| p.m.live().store.fill_disk_for_test(on));
 }
 
-/// The same on a disk that is really full (`a_disk_that_is_really_full`), some 110 MiB.
+/// The same on a disk that is really full (`a_disk_that_is_really_full`), some 150 MiB.
 #[test]
 #[ignore = "needs a small file system of its own (HP_SMALL_DISK, and TMPDIR on it)"]
 fn what_strangers_left_makes_room_on_a_disk_that_is_really_full() {
     let dir = std::path::PathBuf::from(std::env::var_os("HP_SMALL_DISK").expect("HP_SMALL_DISK"));
     assert!(std::env::temp_dir().starts_with(&dir), "TMPDIR must lie on it");
     let mut p = linked_pair("b-room-real", 651);
-    strangers_make_room(&mut p, 36, |_, on| fill_disk(&dir, on));
+    strangers_make_room(&mut p, 44, |_, on| fill_disk(&dir, on));
 }
 
 /// What strangers bring finds the disk full, not the user: they make the room themselves.
@@ -185,7 +182,7 @@ fn an_emptying_that_fails_leaves_the_reserve() {
     p.clock.0.fetch_add(31_000, Ordering::Relaxed);
     p.m.turn(Vec::new());
     assert_eq!(p.m.carried().len() as u64, STORE_RESERVE / ITEM_SIZE);
-    assert!(before - p.m.relay_len() > 8 * MIB);
+    assert!(before - p.m.relay_len() > (all as u64 - STORE_RESERVE / ITEM_SIZE) * 520);
     p.m.live().store.fill_disk_for_test(false);
     p.clock.0.fetch_add(31_000, Ordering::Relaxed);
     p.up(8);

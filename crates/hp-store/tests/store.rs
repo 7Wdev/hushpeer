@@ -372,7 +372,9 @@ fn what_strangers_left_goes_and_the_file_gets_smaller() {
     let dir = tmpdir("empty");
     let mut vault = InMemoryVault::new(&mut rng);
     let mut s = make(&dir, &mut vault, &mut rng);
-    let (b, ids) = with_strangers(&mut s, mib, 20);
+    // `HP_MAILBOX_EVERY`: one row of a mailbox after so many of strangers'
+    let every: usize = std::env::var("HP_MAILBOX_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+    let (b, ids) = with_strangers(&mut s, mib, every);
     let before = len_of(&dir, "relay.db");
     let mailbox = s.relay().items(BucketKind::Mailbox).unwrap();
     let (gone, stay) = ids.split_at(ids.len() * 9 / 10);
@@ -383,7 +385,7 @@ fn what_strangers_left_goes_and_the_file_gets_smaller() {
     let after = len_of(&dir, "relay.db");
     println!("{mib} MiB: file {before} -> {after}, given {given}, {:?}", t.elapsed());
     assert_eq!((before - after, len_of(&dir, "relay.db-wal")), (given, 0), "the file itself is smaller");
-    assert!(given > gone.len() as u64 * 487, "{given}");
+    assert!(given > gone.len() as u64 * 520, "a row and its indexes: {given}");
     assert_eq!(s.relay().strangers_part().unwrap(), (stay.len() as u64 * 551, 0));
     let mut left: Vec<[u8; 16]> = s.relay().carried().unwrap().into_iter().map(|c| c.1).collect();
     left.sort_unstable();
@@ -418,11 +420,11 @@ fn a_stop_between_two_parts_of_the_emptying_loses_nothing() {
     let gone: std::collections::HashSet<[u8; 16]> = ids.iter().step_by(2).copied().collect();
     let ops: Vec<RelayOp> = gone.iter().map(|item_id| RelayOp::Remove { bucket: b, item_id }).chain([RelayOp::RemoveOwn { item_id: &[3; 16] }]).collect();
     let rows = s.relay().rows_of(&ops).unwrap();
-    assert_eq!(rows.len(), gone.len());
+    assert_eq!((rows.iter().filter(|r| r.1).count(), rows.len()), (gone.len(), ids.len() + mailbox.len() + 1));
     let mut left = ids.len();
     for part in rows.rchunks(rows.len() / 4 + 1) {
         s.relay().empty_part(part, (4 << 20, 5)).unwrap();
-        left -= part.len();
+        left -= part.iter().filter(|r| r.1).count();
         let _ = fs::remove_dir_all(&copy);
         fs::create_dir_all(&copy).unwrap();
         for f in fs::read_dir(&dir).unwrap() {

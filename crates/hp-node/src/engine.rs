@@ -2333,7 +2333,6 @@ impl Engine {
             if live.set_ops_wait {
                 live.own_set_ops(now, &mut *self.plat.rng);
             }
-            live.empty_on(now);
             // M4 §15.21: first messages still queued go as soon as they can
             live.flush_join_queues(now, &mut *self.plat.rng);
             if now >= live.rotation_checked_ms.saturating_add(ROTATION_CHECK_MS) {
