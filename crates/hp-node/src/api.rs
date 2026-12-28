@@ -219,6 +219,15 @@ pub enum Command {
     /// alone (§3.5); a wrong one gives `Error { NotAllowed }` and changes nothing. Revoking this
     /// device itself ("leave", §3.4) is not built yet (`NotYet`).
     RevokeDevice { device: DeviceId, auth: Secret },
+    /// M5a §8: this account's devices (`Event::OwnDevices`).
+    ListOwnDevices,
+    /// M5a §8: this account's mailboxes, and what this device holds for others (`Event::Mailboxes`).
+    /// It only reads: no command changes the duty (D17).
+    ListMailboxes,
+    /// M5a §5.1: takes the contact of `conv` out of the choice of this account's own mailboxes
+    /// (`excluded`), or lets it in again. If it is one now, the next check releases it. Whom this
+    /// device serves stays as it is. Answered by an event only if it fails.
+    ExcludeMailbox { conv: ConvId, excluded: bool },
     /// Diagnostics (tests): counts only.
     Stats,
     /// The app is in the foreground (true) or not (M4: the knock is polled every
@@ -298,6 +307,33 @@ pub struct ConversationItem {
     pub display_name: String,
     pub disappear_s: u32,
     pub last_ms: u64,
+}
+
+/// One of this account's devices (`Event::OwnDevices`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnDeviceItem {
+    pub device: DeviceId,
+    /// The label its user gave it; empty if none.
+    pub label: String,
+    pub this_device: bool,
+    /// When this device last heard from it (to the hour after a restart); for this device, now.
+    /// `None`: not yet.
+    pub last_seen_ms: Option<u64>,
+}
+
+/// One of this account's own mailboxes (`Event::Mailboxes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MailboxItem {
+    pub conv: ConvId,
+    pub state: MailboxState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailboxState {
+    /// Asked, no answer yet.
+    Asked,
+    /// It accepted.
+    Active,
 }
 
 /// The contribution level (ALGORITHMS §8), with the state that caused it.
@@ -448,6 +484,12 @@ pub enum Event {
     /// M5a §2.5 step 7 (E): the new device never confirmed; offer the user to remove it
     /// (`RevokeDevice`, step 6a). `confirmed: true` withdraws the offer.
     LinkUnconfirmed { device: DeviceId, confirmed: bool },
+    /// The answer to `ListOwnDevices`: this device first.
+    OwnDevices { items: Vec<OwnDeviceItem> },
+    /// The answer to `ListMailboxes`. `mine`: this account's mailboxes. `serving`: how many contacts
+    /// this device is a mailbox for; `used_bytes`: what it holds for all of them, their backups too,
+    /// as it counts against the caps.
+    Mailboxes { mine: Vec<MailboxItem>, serving: u32, used_bytes: u64 },
     /// The answer to `Shutdown`, and the last event: the links and the account's databases are closed.
     Stopped,
 }

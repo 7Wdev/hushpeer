@@ -713,6 +713,36 @@ fn an_excluded_contact_is_never_chosen_and_an_excluded_mailbox_is_released() {
     assert_eq!(out.asks.iter().map(|(a, _)| *a).collect::<Vec<_>>(), vec![ids[0]]);
 }
 
+/// M5a §5.1, §5.2: the user excludes a mailbox, and it is released now, not at the choice a day later.
+/// The exclusion of a contact that is none makes nothing due.
+#[test]
+fn a_mailbox_that_is_excluded_makes_the_choice_due_until_it_is_released() {
+    let mut m = me("mbs-excl-due", 245);
+    let now_h = T0 / HOUR + 100;
+    let ids = six(&mut m, now_h);
+    let now = now_h * HOUR;
+    let mut mem = ChoiceMemory::default();
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+    let chosen: BTreeSet<Acc> = out.asks.iter().map(|(a, _)| *a).collect();
+    let none = *ids.iter().find(|a| !chosen.contains(*a)).unwrap();
+    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &none, true, now + 1, &mut m.n.rng).unwrap();
+    assert!(!mailbox_store::choice_due(&m.n.store, now + 1).unwrap(), "it is no mailbox");
+    // one that has only been asked, and one that has accepted
+    let asked = &out.asks[0].0;
+    let active = out.asks[1].0;
+    let accept = MailboxAnswer { slot: out.asks[1].1.slot, accept: true };
+    mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, &active, &accept, now + 1, now + 1, &mut m.n.rng).unwrap();
+    for (i, gone) in [*asked, active].into_iter().enumerate() {
+        let at = now + 2 + i as u64 * 2;
+        mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &gone, true, at, &mut m.n.rng).unwrap();
+        assert!(mailbox_store::is_excluded(&m.n.store, &gone).unwrap());
+        assert!(mailbox_store::choice_due(&m.n.store, at).unwrap(), "due at once");
+        let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, at + 1, &mut m.n.rng).unwrap();
+        assert_eq!(out.releases.iter().map(|(a, _)| *a).collect::<Vec<_>>(), vec![gone]);
+        assert!(!mailbox_store::choice_due(&m.n.store, at + 1).unwrap(), "and then no more");
+    }
+}
+
 #[test]
 fn an_accepted_mailbox_reaches_the_address_key_set_by_a_mailbox_update() {
     let mut m = me("mbs-update", 250);

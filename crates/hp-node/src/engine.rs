@@ -40,6 +40,7 @@ use crate::power::{contribution, router_level, Clock, PowerState};
 use crate::view::{self, Effect};
 use blocked::{Blocked, Repos, Step, Unopened};
 
+mod app_commands;
 mod blocked;
 
 #[cfg(test)]
@@ -2961,6 +2962,7 @@ impl Engine {
                 let items = live.messages(&conv.0, limit);
                 let _ = self.ev.send(Event::Messages { conv, items });
             }
+            c @ (Command::ListOwnDevices | Command::ListMailboxes | Command::ExcludeMailbox { .. }) => live.app_command(id, &c, &self.ev, now, rng),
             _ => err(&self.ev, Some(id), ErrorKind::NotYet, "not in M3"),
         }
         if keys_changed {
@@ -5547,7 +5549,7 @@ impl Live {
                     if ct == ctype::SYNC {
                         if let Some((d, p)) = own_sync(&own, &account, device, &payload) {
                             // M5a §5.2: the choice's chooser counts the own devices heard from
-                            self.duty.heard_from(d, now);
+                            self.own_device_heard(d, now);
                             self.repair.heard(d, p);
                         }
                         continue;
@@ -14670,6 +14672,10 @@ mod duty_tests {
             | Command::ListConversations
             | Command::LoadMessages { .. }
             | Command::RevokeDevice { .. }
+            | Command::ListOwnDevices
+            | Command::ListMailboxes
+            // who holds this account's own bundles, not whom it serves
+            | Command::ExcludeMailbox { .. }
             | Command::LinkDevice
             | Command::JoinWithCode { .. }
             | Command::ConfirmJoin { .. }

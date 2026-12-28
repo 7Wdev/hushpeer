@@ -1,0 +1,204 @@
+//! The app's commands on own devices and mailboxes (M5a §8), over a real engine: E with an own other
+//! device N and contact B.
+
+use super::super::own_fixture::{linked, B, T0};
+use super::super::revoke_step_tests::{kill, start, Events};
+use super::*;
+use hp_crypto::test_rng::TestRng;
+use hp_platform::InMemoryVault;
+use hp_wire::sync::{MailboxAnswer, MailboxAsk};
+use hp_wire::SecretKey32;
+
+const HOUR: u64 = 3_600_000;
+
+struct E {
+    eng: Engine,
+    evr: Events,
+    n: [u8; 16],
+    next: CommandId,
+    _rt: tokio::runtime::Runtime,
+    // last, so that the stores are closed when it goes
+    dirs: Dirs,
+}
+
+struct Dirs([PathBuf; 2]);
+
+impl Drop for Dirs {
+    fn drop(&mut self) {
+        for d in &self.0 {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+impl E {
+    fn new(name: &str, seed: u64, now: u64) -> E {
+        let mut o = linked(name, seed);
+        let (dirs, n) = (o.dirs.clone(), o.n.device.device_id);
+        let vault = std::mem::replace(&mut o.vault_e, InMemoryVault::new(&mut TestRng::seeded(1)));
+        drop(o);
+        let (eng, _rt, _, evr) = start(&dirs[0], Box::new(vault), now, seed);
+        E { eng, evr, n, next: 0, _rt, dirs: Dirs(dirs) }
+    }
+
+    /// The engine stops and starts again on its stored state at `now`.
+    fn restarted(self, now: u64) -> E {
+        let E { eng, n, dirs, .. } = self;
+        let (eng, _rt, _, evr) = start(&dirs.0[0], kill(eng), now, 5);
+        E { eng, evr, n, next: 0, _rt, dirs }
+    }
+
+    fn live(&mut self) -> &mut Live {
+        self.eng.live.as_mut().unwrap()
+    }
+
+    /// What the engine says to `c`, but for the events that are no answer.
+    fn ask(&mut self, c: Command) -> Vec<Event> {
+        while self.evr.try_recv().is_ok() {}
+        self.next += 1;
+        self.eng.input(EngineInput::Command(self.next, c));
+        self.eng.commit_and_release();
+        std::iter::from_fn(|| self.evr.try_recv().ok()).filter(|e| matches!(e, Event::OwnDevices { .. } | Event::Mailboxes { .. } | Event::Error { .. })).collect()
+    }
+
+    fn devices(&mut self) -> Vec<OwnDeviceItem> {
+        match &self.ask(Command::ListOwnDevices)[..] {
+            [Event::OwnDevices { items }] => items.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn mailboxes(&mut self) -> (Vec<MailboxItem>, u32, u64) {
+        match &self.ask(Command::ListMailboxes)[..] {
+            [Event::Mailboxes { mine, serving, used_bytes }] => (mine.clone(), *serving, *used_bytes),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn exclude(&mut self, excluded: bool) -> Vec<Event> {
+        self.ask(Command::ExcludeMailbox { conv: ConvId(conv_of(&B)), excluded })
+    }
+
+    /// The duty driver's check at `now`, as the engine runs it once a minute.
+    fn check(&mut self, now: u64) {
+        let mut rng = TestRng::seeded(now);
+        self.live().duty_tick(|| None, now, &mut rng);
+    }
+
+    fn mailbox_object(&mut self, ct: u8, payload: Vec<u8>, now: u64) {
+        let (mut rng, ev) = (TestRng::seeded(now), self.eng.ev.clone());
+        self.live().identity_op(IdOp::Mailbox(B, ct, now, zeroize::Zeroizing::new(payload)), None, now, &mut rng, &ev);
+    }
+
+    /// B, seen now, is chosen as a mailbox; it answers if `accept`.
+    fn choose_b(&mut self, now: u64, accept: bool) {
+        mailbox_store::record_seen(&mut self.live().store, &B, now, true).unwrap();
+        self.check(now);
+        if accept {
+            self.mailbox_object(ctype::MAILBOX_ANSWER, MailboxAnswer { slot: 0, accept: true }.encode().unwrap().to_vec(), now);
+        }
+    }
+
+    /// The op of B's exclusion that waits for own device N.
+    fn op_waits(&mut self) -> bool {
+        let n = self.n;
+        let q = "SELECT count(*) FROM sync_pending WHERE to_device = ?1 AND kind = 16 AND key = ?2";
+        self.live().store.conn().query_row(q, params![&n[..], &B[..]], |r| r.get::<_, i64>(0)).unwrap() > 0
+    }
+}
+
+/// This device first, then the others of the manifest with the label and the last sighting that are
+/// stored. What was heard since the start counts at once, and stays after a stop; a device that is
+/// in the manifest no more isn't listed.
+#[test]
+fn the_own_devices_are_listed_with_their_labels_and_when_they_were_heard() {
+    let mut e = E::new("app-devices", 301, T0);
+    let (me, n) = (e.live().account.device.device_id, e.n);
+    let item = |d: [u8; 16], label: &str, this_device, last_seen_ms| OwnDeviceItem { device: DeviceId(d), label: label.into(), this_device, last_seen_ms };
+    assert_eq!(e.devices(), [item(me, "", true, Some(T0)), item(n, "", false, None)]);
+
+    let s = &e.live().store;
+    s.conn().execute("UPDATE device_self SET label = 'phone' WHERE id = 1", []).unwrap();
+    s.conn().execute("INSERT INTO own_device (device_id, label) VALUES (?1, 'tablet'), (?2, 'sold')", params![&n[..], &[9u8; 16][..]]).unwrap();
+    e.live().own_device_heard(n, T0 + 5);
+    assert_eq!(e.devices(), [item(me, "phone", true, Some(T0)), item(n, "tablet", false, Some(T0 + 5))]);
+
+    // stored at most once an hour, shown at once
+    e.live().own_device_heard(n, T0 + HOUR);
+    let row = |e: &mut E| own_device_row(&e.live().store, &n).unwrap().unwrap();
+    assert_eq!(row(&mut e), ("tablet".into(), Some(T0 + 5)));
+    assert_eq!(e.devices()[1].last_seen_ms, Some(T0 + HOUR));
+    e.live().own_device_heard(n, T0 + HOUR + 5);
+    assert_eq!(row(&mut e), ("tablet".into(), Some(T0 + HOUR + 5)));
+    // a clock that was set back: the older time stands, and is shown until the next one
+    e.live().own_device_heard(n, T0 - 2 * HOUR);
+    assert_eq!(row(&mut e).1, Some(T0 - 2 * HOUR));
+
+    let seen = T0 + 9 * HOUR;
+    e.live().own_device_heard(n, seen);
+    let mut e = e.restarted(T0 + 10 * HOUR);
+    assert_eq!(e.devices()[1], item(n, "tablet", false, Some(seen)), "after a restart");
+}
+
+/// Every mailbox of this account with its state; and a count and a sum for what this device does for
+/// others, never who.
+#[test]
+fn the_mailboxes_are_listed_with_what_this_device_holds() {
+    let mut e = E::new("app-mailboxes", 311, T0);
+    let b = |state| vec![MailboxItem { conv: ConvId(conv_of(&B)), state }];
+    assert_eq!(e.mailboxes(), (vec![], 0, 0));
+    e.choose_b(T0, false);
+    assert_eq!(e.mailboxes(), (b(MailboxState::Asked), 0, 0));
+    e.choose_b(T0 + 1, true);
+    assert_eq!(e.mailboxes(), (b(MailboxState::Active), 0, 0));
+
+    // B asks this device to be a mailbox; then a bundle and a backup's piece lie here for it
+    let ask = MailboxAsk { slot: 0, key: SecretKey32::from_bytes([5; 32]), quota: 1 << 20 }.encode().unwrap().to_vec();
+    e.mailbox_object(ctype::MAILBOX_ASK, ask, T0 + 2);
+    assert_eq!(e.mailboxes(), (b(MailboxState::Active), 1, 0));
+    let relay = e.live().store.relay();
+    let bucket = relay.ensure_bucket(BucketKind::Mailbox, &B, 1 << 20).unwrap();
+    relay.put(bucket, &[1; 16], 1, T0, T0 + HOUR, &[0; 1_000], hp_store::PutPolicy::Reject).unwrap();
+    let one = relay.kind_used(BucketKind::Mailbox).unwrap();
+    let week = hp_identity::backup::week_of(T0);
+    assert!(relay.store_set(&B, 1 << 20, week, T0, &[6; 16], &[([2; 8], vec![0; 1_000])], T0, T0 + HOUR).unwrap().0);
+    assert!(one >= 1_000);
+    assert_eq!(e.mailboxes(), (b(MailboxState::Active), 1, 2 * one));
+}
+
+/// §5.1: an excluded contact that is a mailbox is released at the next check, not a day later, and
+/// isn't chosen again until the user takes the exclusion back. The own other devices get both.
+#[test]
+fn an_excluded_mailbox_is_released_at_the_next_check_and_not_chosen_again() {
+    let mut e = E::new("app-exclude", 321, T0);
+    e.choose_b(T0, true);
+    assert_eq!(e.mailboxes().0.len(), 1);
+    assert!(!e.op_waits());
+    assert_eq!(e.exclude(true), []);
+    assert!(e.op_waits(), "the other own device gets it");
+    e.check(T0 + 60_000);
+    assert_eq!(e.mailboxes().0, [], "released a minute later");
+    let day = 24 * HOUR;
+    e.choose_b(T0 + 2 * day, false);
+    assert_eq!(e.mailboxes().0, [], "not chosen again");
+    assert_eq!(e.exclude(false), []);
+    e.choose_b(T0 + 4 * day, false);
+    assert_eq!(e.mailboxes().0.len(), 1, "chosen again");
+}
+
+/// Asking for what is so already makes no op; what names no contact is refused.
+#[test]
+fn an_exclusion_that_changes_nothing_makes_no_op() {
+    let mut e = E::new("app-exclude-same", 331, T0);
+    assert_eq!(e.exclude(false), []);
+    assert!(!e.op_waits(), "B wasn't excluded");
+    let kind = |v: Vec<Event>| match &v[..] {
+        [Event::Error { command: Some(_), kind, .. }] => *kind,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(kind(e.ask(Command::ExcludeMailbox { conv: ConvId([7; 16]), excluded: true })), ErrorKind::NotFound);
+    let own = e.live().account.account_id;
+    let k = kind(e.ask(Command::ExcludeMailbox { conv: ConvId(conv_of(&own)), excluded: true }));
+    assert!(matches!(k, ErrorKind::NotFound | ErrorKind::Invalid), "{k:?}");
+    assert!(!mailbox_store::is_excluded(&e.live().store, &own).unwrap());
+}

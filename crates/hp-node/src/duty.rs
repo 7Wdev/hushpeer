@@ -199,6 +199,11 @@ impl Driver {
         self.heard.insert(d, now);
     }
 
+    /// When own device `d` was last heard since this start.
+    pub fn heard_ms(&self, d: &[u8; 16]) -> Option<u64> {
+        self.heard.get(d).copied()
+    }
+
     /// Whether this device runs the choice (§5.2): the lowest device id among this one and the own
     /// devices of the current manifest heard from in the last 24 h.
     fn chooser(&self, own: &OwnDevices, now: u64) -> bool {

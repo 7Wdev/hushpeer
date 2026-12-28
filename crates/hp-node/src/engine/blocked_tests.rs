@@ -312,6 +312,26 @@ fn nothing_leaves_while_the_storage_is_blocked() {
     assert!(read(&mut p).is_some());
 }
 
+/// M5a §8: the lists of devices and mailboxes only read, so they are answered meanwhile. An exclusion
+/// changes something, and is refused.
+#[test]
+fn own_devices_and_mailboxes_are_listed_while_the_storage_is_blocked() {
+    let mut p = both_in_a_failed_step("b-lists", 541);
+    let m = p.ids().1;
+    p.e.events();
+    p.e.command(71, Command::ListOwnDevices);
+    p.e.command(72, Command::ListMailboxes);
+    p.e.command(73, Command::ExcludeMailbox { conv: ConvId(conv_of(&m)), excluded: true });
+    let evs = p.e.events();
+    assert!(evs.iter().any(|e| matches!(e, Event::OwnDevices { items } if items.len() == 1)), "{evs:?}");
+    assert!(evs.iter().any(|e| matches!(e, Event::Mailboxes { .. })), "{evs:?}");
+    assert_eq!(storage_errors(&evs), [Some(73)]);
+    p.e.fails(false);
+    p.until("both texts at both ends", |p| delivered(p, 4));
+    p.e.command(74, Command::ExcludeMailbox { conv: ConvId(conv_of(&m)), excluded: true });
+    assert_eq!(storage_errors(&p.e.events()), []);
+}
+
 /// A checkpoint that fails after a good commit (M1a §2.7): the commit counts. It is told once, as
 /// what it is, and stays owed.
 #[test]
