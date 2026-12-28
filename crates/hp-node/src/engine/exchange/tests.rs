@@ -1050,7 +1050,8 @@ fn bound_pair(name: &str, seed: u64, kind: LinkKind) -> (Net, Work) {
 }
 
 /// B took the binding away and goes on writing to A, with postage. A's messages wait all the same,
-/// so what B says that way must not count for the link: only the first of A's waits.
+/// so what B says that way must not count for the link: only the first of A's waits. The link talks all
+/// the while, or it would be quiet between B's messages, and A's would have its postage after 2 s.
 #[test]
 fn a_contact_that_writes_with_postage_does_not_keep_a_lost_binding_up() {
     let (mut n, mut w) = bound_pair("ex-silent-talk", 970, LinkKind::Internet);
@@ -1059,7 +1060,7 @@ fn a_contact_that_writes_with_postage_does_not_keep_a_lost_binding_up() {
     n.says(&mut w, A, "first");
     let (had, heard) = (n.got(B), n.got(A));
     for k in 0..4 {
-        n.run(4_500);
+        n.run_talking(A, 7, 4_500);
         n.says(&mut w, B, &format!("with postage {k}"));
     }
     assert_eq!((n.got(B), n.got(A)), (had, heard + 4), "B's come, and A's waits");
@@ -1067,6 +1068,35 @@ fn a_contact_that_writes_with_postage_does_not_keep_a_lost_binding_up() {
     w.done(&mut n);
     assert_eq!((n.got(B), n.live(A).exchange.postage(7)), (had + 1, true));
     assert_eq!(n.text_takes(&mut w, A, "second"), 0);
+}
+
+/// The same when the link is quiet between B's messages: A's first message has its postage after a few
+/// seconds then, since what the user wrote goes first, and those after it wait no longer than that.
+#[test]
+fn a_contact_that_lost_the_binding_and_seldom_writes_costs_no_message_the_long_wait() {
+    let (mut n, mut w) = bound_pair("ex-silent-seldom", 970, LinkKind::Internet);
+    n.live(B).handle_router(vec![ROut::Event(RouteEvent::Flooded { link: 7 })], 0, &mut TestRng::seeded(1));
+    n.carry();
+    n.says(&mut w, A, "first");
+    let had = n.messages(B);
+    let mut took = 0;
+    for k in 0..4 {
+        for _ in 0..18 {
+            n.run(TICK);
+            w.done(&mut n);
+            took += if n.messages(B) == had { TICK } else { 0 };
+        }
+        n.says(&mut w, B, &format!("with postage {k}"));
+    }
+    let mut all = vec![took];
+    for k in 0..4 {
+        all.push(n.text_takes(&mut w, A, &format!("text {k}")));
+        n.run(4_500);
+        n.says(&mut w, B, &format!("again {k}"));
+        w.done(&mut n);
+    }
+    eprintln!("each of A's messages took {all:?} ms");
+    assert!(all.iter().all(|t| *t < STAMP_LATER_MS), "{all:?}");
 }
 
 /// Orch's condition (8105419355, 1): the other end is only slow, or its app is paused. Every message
