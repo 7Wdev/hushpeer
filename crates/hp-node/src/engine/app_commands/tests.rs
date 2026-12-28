@@ -160,7 +160,8 @@ fn the_mailboxes_are_listed_with_what_this_device_holds() {
     let bucket = relay.ensure_bucket(BucketKind::Mailbox, &B, 1 << 20).unwrap();
     relay.put(bucket, &[1; 16], 1, T0, T0 + HOUR, &[0; 1_000], hp_store::PutPolicy::Reject).unwrap();
     let one = relay.kind_used(BucketKind::Mailbox).unwrap();
-    relay.store_piece(&B, 1 << 20, 1, 0, &[2; 8], &[0; 1_000], T0, T0 + HOUR).unwrap();
+    let week = hp_identity::backup::week_of(T0);
+    assert!(relay.store_set(&B, 1 << 20, week, T0, &[6; 16], &[([2; 8], vec![0; 1_000])], T0, T0 + HOUR).unwrap().0);
     assert!(one >= 1_000);
     assert_eq!(e.mailboxes(), (b(MailboxState::Active), 1, 2 * one));
 }

@@ -321,6 +321,9 @@ pub const BLOCKED_INPUTS_MAX: usize = 256;
 /// Bundles that came while the storage was blocked and are opened in one step afterwards (M3 §5.2).
 /// Implementation.
 pub const GIVEN_PER_STEP: usize = 64;
+/// Starts at which an identity op left by a stop is run (M5a §7.7): one that was cut short each time
+/// is given up at the next one. Implementation.
+pub const IDENTITY_OP_STARTS: u32 = 2;
 /// The room kept for a full disk (M1a §2.9), for what removes something then. Implementation.
 pub const STORE_RESERVE: u64 = 4 * MIB;
 /// How often it is tried to make it, while it is missing. Implementation.
@@ -433,6 +436,10 @@ pub const ACK_PUSH_MAX: u32 = 64;
 /// Frames of route messages that may wait for a link before what its peer asks for is answered later
 /// (M2 §6.4): more than three answers of the largest kind on an S link. An implementation constant.
 pub const ANSWERS_WAIT_MAX: usize = 128;
+/// A peer is given the sketch at most this often on one link, however often it asks (M2 §6.4). It
+/// asks with its summary: once in `CONTACT_REEVALUATE`, and after an `Interest`. An implementation
+/// constant.
+pub const SKETCH_ANSWER_EVERY: Duration = secs(10);
 /// Gossip ack table entries (E1); oldest arrival dropped first.
 pub const ACK_GOSSIP_MAX: u32 = 20_000;
 /// Bundle ids in one `GatewayIds` message (M2 run-2 answer F1).

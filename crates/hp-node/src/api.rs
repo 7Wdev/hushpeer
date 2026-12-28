@@ -189,8 +189,11 @@ pub enum LinkStage {
 pub enum Command {
     CreateAccount { display_name: String },
     /// M4 §6.6 (owner decision, 2026-12-02): an account restored from its 24 words on a new
-    /// device (same account, new device keys). The device then looks for its account-state
-    /// backup on the recent weeks' recovery tags and restores the blocklist (`BackupRestored`).
+    /// device (same account, new device keys). The device then looks for the account's backups for
+    /// 10 minutes, also after a restart (M5a §6.3): `RestoreApplied`, `BackupRestored`,
+    /// `RestoreRemoved` and `RestoreWaitsForUnlock` say what it found, `RestoreSearchEnded` that
+    /// it is over. Until then it backs nothing up itself and `LinkDevice` is refused
+    /// (`ErrorKind::Restoring`).
     RestoreAccount { words: Phrase, display_name: String },
     /// The account's 24 words (`Event::Phrase`; needs user authentication on a real device).
     ShowPhrase,
@@ -354,6 +357,9 @@ pub enum ErrorKind {
     Storage,
     NotYet,
     Busy,
+    /// M5a §6.3 step 1: a restored account still looks for its backup (`RestoreSearchEnded` ends
+    /// it, 10 minutes after the restore, or later if it waits for an unlock). The app says so.
+    Restoring,
 }
 
 /// What this device knows of the account that a contact request claims to be from (M1a §6.9). No
@@ -403,8 +409,25 @@ pub enum Event {
     /// M5a §3.2, §3.3: an own device was revoked. A device whose vault was open to someone can
     /// still sign a newer manifest (`root_exposed_if_unlocked`, always true): the UI says so.
     DeviceRevoked { device: DeviceId, root_exposed_if_unlocked: bool },
-    /// M4 §6.6: a restored account found its backup; `blocked` accounts are blocked again.
+    /// M4 §6.6: a restored account found a backup that names blocked accounts; `blocked` of them
+    /// are in it (a version 1 copy) or blocked here now (a version 2 blob, after
+    /// `RestoreApplied`).
     BackupRestored { blocked: u32 },
+    /// M5a §6.3 step 1: the account was restored from a backup: its contacts, blocks, invites,
+    /// mailboxes and settings. `left_out`: that many contacts are not in it, because all did not
+    /// fit (the app says how many are missing). `newer`: it replaced an older one restored a
+    /// moment before, and may have more or less in it.
+    RestoreApplied { contacts: u32, left_out: u32, newer: bool },
+    /// M5a §6.3 step 1: a contact that was here went with a backup found now: it is `blocked`
+    /// there, or no longer in it.
+    RestoreRemoved { conv: ConvId, display_name: String, blocked: bool },
+    /// M5a §6.3 step 1: a backup was found, and restoring from it needs the user's authentication,
+    /// which was refused. It is kept; `ShowPhrase`, `LinkDevice` or the next start asks again.
+    /// Until then this device makes no backup and links no device.
+    RestoreWaitsForUnlock,
+    /// M5a §6.3 step 1: the search for the account's backups is over. `found`: there was one.
+    /// Without one the contacts are gone, and the app says so.
+    RestoreSearchEnded { found: bool },
     Conversations(Vec<ConversationItem>),
     Messages { conv: ConvId, items: Vec<MessageItem> },
     MessageReceived { conv: ConvId, item: MessageItem },

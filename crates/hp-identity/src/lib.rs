@@ -16,6 +16,8 @@
 //! - [`syncstore`]: own-device sync and the lost-op repair over the store (M5a §4.2 to §4.4).
 //! - [`pair`]: the pair-key proof by which own devices recognise each other on a link (M5a §4.6).
 //! - [`names`], [`safety`]: display names and the safety code.
+//! - [`posting`]: what is known of the backup's posts: digests, other devices' changes, names (M5a §6.1).
+//! - [`restore`]: the restore from version 2 backups: the merge of a newer blob (M5a §6.1, §6.3).
 //! - [`account`]: everything above persisted through `hp-store`.
 
 #![forbid(unsafe_code)]
@@ -41,8 +43,10 @@ pub mod manifest;
 pub mod names;
 pub mod own_again;
 pub mod pair;
+pub mod posting;
 pub mod prekey;
 pub mod reintro;
+pub mod restore;
 pub mod safety;
 pub mod sync;
 pub mod syncrepair;

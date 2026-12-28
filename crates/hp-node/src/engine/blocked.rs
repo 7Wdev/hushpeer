@@ -11,6 +11,7 @@
 //! still carried out and written: a delete, a block, a revocation, an expiry.
 
 use super::*;
+use hp_net::node::NetEvent;
 use hp_wire::consts::{BLOCKED_INPUTS_MAX, GIVEN_PER_STEP, STORE_RESERVE_EVERY};
 use hp_wire::devlink::CHANNEL_DEVLINK;
 
@@ -79,13 +80,28 @@ pub(super) struct Blocked {
 }
 
 impl Blocked {
-    /// Keeps `i` for later, unless too much waits already.
+    /// Keeps `i` for later, a frame of a device link or an invite that was found, unless too many of
+    /// them wait already.
     fn keep(&mut self, i: EngineInput) -> bool {
-        let room = self.later.len() < BLOCKED_INPUTS_MAX;
+        let counts = |x: &&EngineInput| matches!(x, EngineInput::Link(_) | EngineInput::Net(NetEvent::InviteBundle(_)));
+        let room = self.later.iter().filter(counts).count() < BLOCKED_INPUTS_MAX;
         if room {
             self.later.push(i);
         }
         room
+    }
+
+    /// Keeps what the network says about a contact's device, or about its own cache. Only the newest
+    /// counts, so the one before it goes: it needs no room, and what others send takes none from it.
+    fn keep_newest(&mut self, e: NetEvent) {
+        let same = |x: &EngineInput| match (x, &e) {
+            (EngineInput::Net(NetEvent::ContactPath { account: a, device_id: d, .. }), NetEvent::ContactPath { account, device_id, .. }) => (a, d) == (account, device_id),
+            (EngineInput::Net(NetEvent::ContactEndpoint(a)), NetEvent::ContactEndpoint(b)) => (a.account, a.device_id) == (b.account, b.device_id),
+            (EngineInput::Net(NetEvent::CacheStale), NetEvent::CacheStale) => true,
+            _ => false,
+        };
+        self.later.retain(|x| !same(x));
+        self.later.push(EngineInput::Net(e));
     }
 }
 
@@ -258,7 +274,6 @@ impl Engine {
     /// While the storage is blocked: what of `i` goes on as always. The rest is kept, refused or
     /// dropped here.
     pub(super) fn while_blocked(&mut self, i: EngineInput) -> Option<EngineInput> {
-        use hp_net::node::NetEvent as N;
         let Some(live) = self.live.as_mut() else { return Some(i) };
         // on a full disk there is room for what removes something, while no step waits
         let room = live.unwritten.is_none() && live.disk_full();
@@ -301,8 +316,12 @@ impl Engine {
                 b.later.push(i);
                 None
             }
-            EngineInput::Net(N::NodesCached(_)) => None,
-            i @ EngineInput::Net(N::ContactPath { .. } | N::ContactEndpoint(_) | N::CacheStale | N::InviteBundle(_)) => {
+            EngineInput::Net(NetEvent::NodesCached(_)) => None,
+            EngineInput::Net(e @ (NetEvent::ContactPath { .. } | NetEvent::ContactEndpoint(_) | NetEvent::CacheStale)) => {
+                b.keep_newest(e);
+                None
+            }
+            i @ EngineInput::Net(NetEvent::InviteBundle(_)) => {
                 b.keep(i);
                 None
             }
@@ -310,7 +329,12 @@ impl Engine {
                 // what they carry comes again: typing, the sync lists, a backup on the next link
                 Ok(Frame::Flow(_)) => None,
                 Ok(Frame::Control(body)) if body.first() == Some(&CHANNEL_DEVLINK) => {
-                    if !b.keep(EngineInput::Link(LinkEvent::Frame { id, plain }))
+                    // only from a device that is being linked, or that this one is linked by: anybody
+                    // can send such a frame (the stand-in, 8116574800). A new `Hello` or `ResumeHello`
+                    // goes too: the other side starts again
+                    let known = self.linking.e.links().contains(&id) || self.linking.n.as_ref().and_then(crate::devlink::NLink::link) == Some(id);
+                    if known
+                        && !b.keep(EngineInput::Link(LinkEvent::Frame { id, plain }))
                         && let Some(m) = &self.links
                     {
                         // the copy goes on over the next link
@@ -365,6 +389,12 @@ impl Engine {
 }
 
 impl Live {
+    /// Tests only: how many inputs are kept for later.
+    #[cfg(test)]
+    pub(super) fn kept_inputs(&self) -> usize {
+        self.blocked.as_ref().map_or(0, |b| b.later.len())
+    }
+
     /// The disk is full, and the reserve given up or missing.
     pub(super) fn disk_full(&self) -> bool {
         self.blocked.as_ref().is_some_and(|b| b.full)
