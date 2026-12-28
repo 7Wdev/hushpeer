@@ -636,6 +636,13 @@ The mobile renderer passes the surface configuration required by the locked vers
 
 ## Next action
 
+**One bad mailbox does not hide another one's backup (Cloud helper, team 2, 2026-12-28, for review, not gated).** Branch `claude/m5a-held-turns` on `claude/m5a-train-2` 0b673e7: cure (a) of issue #1, 8129350510. Spec M5a §6.3 ("Several sets under one tag"), §6.4. No wire change, no migration.
+- **What it does now:** a mailbox gives each owner that filed under a tag its turn, on each link for itself (`engine/serving.rs`, `Turns`). The restore's search asks no first piece between the pieces of a set, and after each set asks the same holder for the next (`backup_restore.rs`, `Lap`). `k` sets of others cost `k` tries.
+- **Two things differ from the plan in the issue.** (1) What did not open is remembered per holder, not for all: the hash is the first piece's, and a bad mailbox holds the true one, so with a forged rest it could make the restorer refuse the true set everywhere. (2) The anchor's cache had the same hole and needed no ownership: whatever a client cached under a tag was answered before the held piece. They take turns now too (`hp-net/src/node/recovery.rs`).
+- **`hp-net/src/node.rs` was touched:** `NetCmd::FetchRecovery` carries the first pieces' tags and the busy links; `FetchBundle` asks `piece_before_cache` first.
+- **For orch:** cure (b), tags that differ per mailbox slot, would take the case away for good; nothing here stands in its way. Without it about 20 colluding owners at the honest mailbox outlast the 10 minutes.
+- TESTS_HERE
+
 **The restore's search for backups, step 6e step 4 (Cloud helper, team 2, 2026-12-27, for review, not gated).** Branch `claude/m5a-6e-restore` on `claude/m5a-6e-joined` 3610799a. Spec M5a §6.3 (with what the search asks of whom), §6.4, §7.7; M4 §6.6.
 - **What it does now:** a restored device looks for 10 minutes, also after a restart, finds the first piece's holder, asks it for the others by their tags, and has contacts, blocks, settings, mailboxes and invites back. A newer blob found later replaces it, a version 1 copy adds its blocks. Then `end_search`, and only then it posts and links. In the simulator a device behind a NAT had its backup 1.3 s after the 24 words, from a mailbox that is a relay (one run).
 - **Where:** `backup_restore.rs` (pure: which pieces of whom, against holders that lie), `engine/restoring.rs` (apply, tell the app, end), `engine/serving.rs` and `hp-net/src/node/recovery.rs` (a mailbox serves pieces, a relay announces `IH_held` for the first).
