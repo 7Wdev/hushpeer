@@ -411,7 +411,10 @@ pub fn run_devices(script: &Script) -> Result<(String, Vec<Run>), String> {
                 let (_, d, r) = &mut devs[fi];
                 let parents = d.graphs.get(to_account).map(|g| g.parents_for_new()).unwrap_or_default();
                 let c = ContentObject { ctype: ctype::TEXT, sent_ms: *t, parents, payload: text.clone() };
-                let evs = d.send_content(to_account, &c, *t, r).map_err(|e| format!("line {line}: {e}"))?;
+                // the own account's devices among themselves: the app sends them no text, but a script
+                // may, to have a session answered
+                let evs = if *to_account == d.account { d.send_own_unchecked(&c, *t, r) } else { d.send_content(to_account, &c, *t, r) };
+                let evs = evs.map_err(|e| format!("line {line}: {e}"))?;
                 write(&mut out, from, evs, &mut envs);
             }
             Op::Deliver { r: rf, to, came } | Op::DeliverChanged { r: rf, to, came, .. } => {

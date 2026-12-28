@@ -1877,6 +1877,23 @@ impl Device {
         *account != self.account && self.active(account, device).is_some_and(|i| !self.new_session_due(i) && self.sessions[i].status == Status::Established)
     }
 
+    /// Scripts only (`testkit`): `c`, whatever it is, inline in the own conversation, to every own
+    /// other device with a session. The app sends only control objects there.
+    #[cfg(feature = "testkit")]
+    pub(crate) fn send_own_unchecked(&mut self, c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let me = self.account;
+        let dm = DeviceMessage { conv_peer: Some(me), orig_device: None, forward: false, body: DmBody::Inline(zeroize::Zeroizing::new(c.encode()?)) }.encode()?;
+        let mut ev = Vec::new();
+        for device in self.known.iter().filter(|k| k.account == me).map(|k| k.device_id).collect::<Vec<_>>() {
+            let Some(i) = self.active(&me, &device) else { continue };
+            let sid = self.sessions[i].id;
+            let (env, _ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
+            ev.push(Event::Emit { envelope: env, to: Some(To { account: me, device }) });
+            self.reindex(sid);
+        }
+        Ok(ev)
+    }
+
     /// One envelope for a direct link to one device; none if there is no session for it.
     fn send_on_link(&mut self, to_account: &[u8; 32], device: &[u8; 16], body: DmBody, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         let mut ev = Vec::new();
