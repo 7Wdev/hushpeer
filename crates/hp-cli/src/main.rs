@@ -154,6 +154,10 @@ fn event(e: &Event) -> Value {
         Event::Stats { outbox, built, flow_sent, commits, busy_us, own_off_anchor, unreadable_rows } => {
             json!({"ev": "Stats", "outbox": outbox, "built": built, "flow_sent": flow_sent, "commits": commits, "busy_us": busy_us, "own_off_anchor": own_off_anchor, "unreadable_rows": unreadable_rows})
         }
+        Event::AccountChangedElsewhere { added, removed } => {
+            let ids = |v: &[DeviceId]| v.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+            json!({"ev": "AccountChangedElsewhere", "added": ids(added), "removed": ids(removed)})
+        }
         Event::DeviceRevoked { device, root_exposed_if_unlocked } => json!({"ev": "DeviceRevoked", "device": device.to_string(), "root_exposed_if_unlocked": root_exposed_if_unlocked}),
         Event::OwnDevices { items } => json!({"ev": "OwnDevices", "items": items.iter().map(|d| json!({"device": d.device.to_string(), "label": d.label, "this_device": d.this_device, "last_seen_ms": d.last_seen_ms})).collect::<Vec<_>>()}),
         Event::Mailboxes { mine, serving, used_bytes } => json!({"ev": "Mailboxes", "mine": mine.iter().map(|m| json!({"conv": m.conv.to_string(), "state": format!("{:?}", m.state)})).collect::<Vec<_>>(), "serving": serving, "used_bytes": used_bytes}),

@@ -520,3 +520,31 @@ CREATE TABLE backup_none (
   post_ms INTEGER NOT NULL,                                -- that post, or the one last refused
   refused INTEGER NOT NULL DEFAULT 0 CHECK (refused IN (0, 1)),   -- 1: it said "none" to that post too
   ver INTEGER NOT NULL DEFAULT 1);
+-- M5a §6.3 step 2: this account's manifest object as its anchors hold it, and the digest of what is
+-- in it. It is made again only when that changes. Sealed, row key = u8(1). None of the four beacon
+-- tables is in a backup or a device link's transfer.
+CREATE TABLE beacon_object (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  manifest_version INTEGER NOT NULL,
+  content_hash BLOB NOT NULL CHECK (length(content_hash) = 32),
+  key_sealed BLOB NOT NULL,                                -- object_key
+  object BLOB NOT NULL,                                    -- the sealed ManifestObject
+  ver INTEGER NOT NULL DEFAULT 1);
+-- §6.3: when a contact's beacon was last read, and the hash of the last object taken from it.
+CREATE TABLE beacon_read (
+  account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
+  read_ms INTEGER NOT NULL,
+  object_hash BLOB CHECK (object_hash IS NULL OR length(object_hash) = 32),
+  ver INTEGER NOT NULL DEFAULT 1);
+-- §6.3 step 3: the own set of a restore's backup, under which the beacon is published too, until
+-- that epoch and only while the set with beacon key with_pub stands (the next rotation ends it).
+CREATE TABLE beacon_old (
+  aks_version INTEGER PRIMARY KEY,
+  until_epoch INTEGER NOT NULL,
+  with_pub BLOB NOT NULL CHECK (length(with_pub) = 32),
+  ver INTEGER NOT NULL DEFAULT 1);
+-- §3.6: the newest own manifest that own-device sync did not bring and the user was told of.
+CREATE TABLE beacon_alert (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  manifest BLOB NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);

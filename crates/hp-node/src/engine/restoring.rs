@@ -110,7 +110,7 @@ impl Live {
     }
 
     /// The pieces to ask of the links now.
-    fn recovery_asks(&mut self, now: u64) -> Vec<(u64, Vec<[u8; 8]>)> {
+    pub(super) fn recovery_asks(&mut self, now: u64) -> Vec<(u64, Vec<[u8; 8]>)> {
         match (self.search.as_mut().and_then(|s| s.search.as_mut()), self.recovery.as_ref()) {
             (Some(s), Some(k)) => s.asks(k, now),
             _ => Vec::new(),
@@ -193,9 +193,11 @@ impl Live {
         Ok(())
     }
 
-    /// For step 6d: a blob is in the store and in memory. §6.3 steps 4 to 6 start here (the beacon,
-    /// the pull in `r.contacts`' order, the push); none of them is built yet.
-    fn on_restored(&mut self, _r: &account::RestoredV2) {}
+    /// For step 6d: a blob is in the store and in memory. §6.3 steps 4 to 6 start here: the beacon
+    /// and the pull in `r.contacts`' order (`engine::beacon`); the push is not built yet.
+    fn on_restored(&mut self, r: &account::RestoredV2) {
+        self.beacon.restored(r.contacts.iter().map(|(a, _)| *a));
+    }
 }
 
 /// Every account blocked in the store.
