@@ -71,7 +71,7 @@ async fn an_answer_counts_from_whom_it_was_asked_of() {
     a.on_net_msg(1, reply(5, Some(4)));
     a.on_net_msg(1, reply(6, None));
     a.on_net_msg(2, reply(7, Some(5)));
-    assert_eq!(got(&mut keep), vec![(1, 5, Some(3)), (1, 6, None), (2, 7, Some(5))]);
+    assert_eq!(got(&mut keep), vec![(0, 8, None), (1, 5, Some(3)), (1, 6, None), (2, 7, Some(5))], "no link 9: the next holder's turn at once");
     // this device is the anchor itself
     a.cached.insert([8; 8], ([3; 32], u64::MAX, vec![1; 7]));
     let me = Anchor { endpoint: Endpoint::ipv4([192, 0, 2, 1], 1), node_key: a.node_key };

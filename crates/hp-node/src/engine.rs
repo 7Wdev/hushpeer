@@ -5177,8 +5177,9 @@ impl Live {
         };
         self.waits.extend(crate::forward::waiting(&evs, &self.account.account_id, peer));
         self.id_missed.extend(crate::forward::identity_missed(&evs, ct, peer));
-        // M5a §6.3 (a), (b): does it still go to the right devices?
-        if evs.iter().any(|e| matches!(e, SEv::Msg { .. })) {
+        // M5a §6.3 (a), (b): does it still go to the right devices? Not for what this device sends by
+        // itself: a new address key set goes to every contact, and would read every beacon
+        if hp_session::device::peer_may_send(ct) && evs.iter().any(|e| matches!(e, SEv::Msg { .. })) {
             self.beacon.wrote(peer, now);
         }
         self.emit_rows(peer, evs)

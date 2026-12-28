@@ -275,14 +275,17 @@ impl Live {
     /// A contact is read again only `BEACON_ACK_WAIT` after its last read, whatever the user sends.
     fn beacon_wanted(&mut self, now: u64) -> Vec<[u8; 32]> {
         let me = self.account.account_id;
-        // the messages nobody acknowledged: their rows are in the outbox until somebody does
+        // the user's messages that nobody acknowledged: their rows are in the outbox until somebody
+        // does. (What this device sends by itself, as a new address key set, goes to everybody.)
+        let kinds: Vec<String> = (0..=u8::MAX).filter(|c| hp_session::device::peer_may_send(*c)).map(|c| c.to_string()).collect();
         let waiting: Vec<(Vec<u8>, i64)> = self
             .store
             .conn()
-            .prepare(
+            .prepare(&format!(
                 "SELECT o.to_account, max(o.created_ms) FROM outbox o JOIN message m ON m.conv_id = o.conv_id AND m.message_id = o.message_id \
-                 WHERE o.to_account <> ?1 AND m.sender_account_id = ?1 AND m.acked = 0 AND m.delivery < 2 AND m.deleted = 0 AND o.created_ms <= ?2 GROUP BY o.to_account",
-            )
+                 WHERE o.to_account <> ?1 AND m.sender_account_id = ?1 AND m.acked = 0 AND m.delivery < 2 AND m.deleted = 0 AND o.created_ms <= ?2 AND m.content_type IN ({}) GROUP BY o.to_account",
+                kinds.join(", ")
+            ))
             .and_then(|mut st| st.query_map(hp_store::sql::params![&me[..], now.saturating_sub(ms(BEACON_ACK_WAIT)) as i64], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()))
             .unwrap_or_default();
         let mut due: BTreeMap<[u8; 32], u64> = BTreeMap::new();
@@ -482,7 +485,11 @@ impl Live {
 
     /// What the last step took in is in the store: the reads are written down, and what the user
     /// wrote to a contact that had no known device goes.
-    fn note_reads(&mut self, now: u64) {
+    ///
+    /// What waits for a new device (`forward_out`) goes once there is a session, so one is set up
+    /// with it then. With the others one is set up at the user's next message, as always: a pull
+    /// after a restore must not send a setup to every contact at once.
+    fn note_reads(&mut self, now: u64, rng: &mut dyn CryptoRng) {
         for n in std::mem::take(&mut self.beacon.noted) {
             if let Err(e) = beacon_store::note_read(&mut self.store, &n.account, n.object.as_ref(), now) {
                 trace(format_args!("beacon: a read: {e:?}"));
@@ -492,6 +499,10 @@ impl Live {
                 let (own, device) = (self.account.account_id, self.account.device.device_id);
                 let _ = crate::forward::queue_resends(&mut self.store, &own, &device, &n.account, &conv_of(&n.account), &devices, now);
                 self.dirty = true;
+            }
+            let waits = n.object.is_some() && self.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM forward_out WHERE to_account = ?1)", [&n.account[..]], |r| r.get(0)).unwrap_or(false);
+            if waits {
+                self.set_up_contacts(&[n.account], now, rng);
             }
         }
     }
@@ -524,11 +535,20 @@ impl Live {
 impl Engine {
     /// Once per tick, so never while a commit waits.
     pub(super) fn beacon_step(&mut self, now: u64) {
-        let Some(live) = self.live.as_mut() else { return };
+        for c in self.beacon_work(self.net.is_some(), now) {
+            if let Some(n) = &self.net {
+                n.send(c);
+            }
+        }
+    }
+
+    /// What the step does; `node`: there is an internet node, for which this gives the commands.
+    fn beacon_work(&mut self, node: bool, now: u64) -> Vec<NetCmd> {
+        let Some(live) = self.live.as_mut() else { return Vec::new() };
         let rng = &mut *self.plat.rng;
         // the ops of the step before are applied: `identity` is empty after each commit
         if live.identity.is_empty() {
-            live.note_reads(now);
+            live.note_reads(now, rng);
         }
         for e in std::mem::take(&mut live.beacon.ended) {
             if e.account == live.account.account_id {
@@ -538,7 +558,9 @@ impl Engine {
             }
         }
         live.own_watch(now, &self.ev);
-        let Some(n) = &self.net else { return };
+        if !node {
+            return Vec::new();
+        }
         if now < live.beacon.looked_ms || now - live.beacon.looked_ms >= LOOK_MS {
             live.beacon.looked_ms = now;
             for a in live.beacon_wanted(now) {
@@ -578,9 +600,7 @@ impl Engine {
         }
         let out = live.beacon.reader.tick(now);
         live.beacon.took(out);
-        for c in std::mem::take(&mut live.beacon.asks) {
-            n.send(c);
-        }
+        std::mem::take(&mut live.beacon.asks)
     }
 }
 

@@ -330,6 +330,11 @@ This is the defence against someone who has the phrase, or an open vault (§3.3,
   - It offers to revoke the unknown devices, which needs user authentication (§3.5) and is the usual `RevokeDevice` (§3.2).
 - A restore done by the owner shows the same alert on an old device that is still running, which is correct: that device was dropped. The alert never revokes anything by itself.
 - Reading the beacon each epoch adds one DHT get per device per 6 h, the same as reading one contact's presence.
+- **As built** (`hp-node::engine::beacon`; the notes marked so are *provisional, for orch*):
+  - The read is the one that comes before each publication (§6.3, step 2), so it runs every `PRESENCE_REPUBLISH` too, not only once in an epoch. The device publishes under a set only what is not older than what it read there: a beacon that names a manifest version above its own is left alone. Otherwise an old phone that is still on would hide the restored one from every contact.
+  - The wait of `BEACON_ALERT_WAIT` is in memory: a stop begins it again. That the user was told is in the store (`beacon_alert`, §7.7), so a version is told of once.
+  - Of two versions seen within the wait the higher one counts. An own manifest at this device's version with other devices counts as one from elsewhere.
+  - `RevokeDevice` takes a device of the alert that this device's own manifest doesn't list. The new manifest gets a version above the alert's and lists the devices this device knew, without the revoked one. So every device that came only with the unknown manifest goes with it (*provisional, for orch*: the other way is to keep those the user did not name).
 
 ## 4. Own-device sync
 
@@ -1151,6 +1156,15 @@ R does not have the contacts' manifests or prekey records, and contacts do not k
    - On a metered link (ALGORITHMS §8), it pulls only the `REINTRO_PARALLEL` most active contacts. It pulls each of the others when its chat is opened, when it writes, or once the link is unmetered.
    - R can now message every contact, online or not. Its first message to a device sets up an M1b session from the stored prekey record.
    - A contact whose beacon is not found (its devices have been offline longer than an epoch) is pulled again when it writes, and gets the push below.
+   - **As built** (steps 2, 4 and 5; `hp-node::engine::beacon`, `hp-identity::beacon_store`, `hp-net::node::beacon`; what the text above leaves open is *provisional, for orch*):
+     - *Order.* The anchors get the object's pieces before a beacon names it, and nothing is published before there is an anchor. The pieces of the object before it stay for 10 minutes more, for whoever read the older item.
+     - *One object for each change.* `beacon_object` (§7.7) keeps the object over a stop. It is made anew only when the manifest or an own prekey record changes, and not while an own device's record is missing here.
+     - *Several own devices* each make an object of the same contents, under their own random keys. All take the one with the lower hash as soon as they read it, so a contact fetches one object, not one for each device.
+     - *`seq`* is the higher of the time in seconds and the highest number found + 1.
+     - *The backup's set v* is published under until `RESTORE_BEACON_HOLD` is over or the next rotation, whichever is first (`beacon_old`). A set is rotated so that somebody who holds it finds this account no more.
+     - *A read* takes the set that stands and two epochs, this one and the one before: a device that was on until an hour ago may not have published in this one. The first item that opens is enough to begin the fetch. A piece is asked of up to two holders at once, of links to that account first and then of the anchors the beacon names; a holder that does not answer within 10 s is passed over.
+     - *What comes* is applied as a received manifest and received prekey records (M1a §5.3, §5.4), in the main commit's order (`identity_pending`). What the user wrote to a contact without a known device goes out after that.
+     - *A stop during the pull:* contacts that have no manifest and were never read (`beacon_read`) are pulled at the next start.
 6. **Push in the background.** This is for an old device that is still running with its account slot locked (§3.3, first bullet). Contacts' races to it still succeed, so they would never look at the beacon. The push is not on the 10-minute path.
    - It runs the live handshake below with every contact device it can reach.
    - It sends one `ReintroNotice` to each contact that has a device it did not reach.
@@ -1161,6 +1175,8 @@ R does not have the contacts' manifests or prekey records, and contacts do not k
 - (c) a message to that account has had no acknowledgement for `BEACON_ACK_WAIT`;
 - (d) a setup arrives from a device of that account that is not in its stored manifest;
 - (e) a `ReintroNotice` or a `ReintroOffer` arrives, which carries the `ObjectRef` itself, so no beacon read is needed.
+
+*As built (provisional, for orch):* in (a) to (c) only what the user writes counts (text, reply, reaction, edit, delete, timer), not what a device sends by itself: a new address key set goes to every contact, and would read every beacon. (a) counts as failed when 15 s after the user wrote no link to any device of that account is up. One contact's beacon is read at most once in `BEACON_ACK_WAIT`, whatever its messages do; case (c) reads it once for each newest message and then once an epoch, as long as one waits. The beacon of a contact that is blocked, or not proven yet (M1a §6.9), is never read. Case (e) has its way in (`Live::fetch_object`) but nothing calls it before step 6 is built.
 
 If the version is newer, the device fetches the object, checks it, and accepts the manifest by M1a §5.3, which drops the lost devices. It then sends to the new device.
 
@@ -1778,6 +1794,20 @@ CREATE TABLE identity_pending (
   sends INTEGER NOT NULL DEFAULT 0 CHECK (sends BETWEEN 0 AND 7 OR (sends = 8 AND op = 5)),   -- 1 own identity, 2 join queue, 4 the request's acknowledgement, 8 the object itself (op 5)
   tries INTEGER NOT NULL DEFAULT 0 CHECK (tries >= 0),     -- the starts at which the op was begun and not ended (the stand-in, 8116426101; in place)
   ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE beacon_object (         -- §6.3 step 2: this account's manifest object as its anchors hold it. None of the four beacon tables is in a backup or a device link's transfer
+  id INTEGER PRIMARY KEY CHECK (id = 1), manifest_version INTEGER NOT NULL,
+  content_hash BLOB NOT NULL CHECK (length(content_hash) = 32),   -- of the ManifestObject: another one is made when it changes
+  key_sealed BLOB NOT NULL,          -- object_key; row key u8(1)
+  object BLOB NOT NULL,              -- the sealed ManifestObject
+  ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE beacon_read (           -- §6.3: when a contact's beacon was last read, and the last object taken from it
+  account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32), read_ms INTEGER NOT NULL,
+  object_hash BLOB CHECK (object_hash IS NULL OR length(object_hash) = 32), ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE beacon_old (            -- §6.3 step 3: a restore's set v, published under until then and only while the set with beacon key with_pub stands
+  aks_version INTEGER PRIMARY KEY, until_epoch INTEGER NOT NULL,
+  with_pub BLOB NOT NULL CHECK (length(with_pub) = 32), ver INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE beacon_alert (          -- §3.6: the newest own manifest the user was told of
+  id INTEGER PRIMARY KEY CHECK (id = 1), manifest BLOB NOT NULL, ver INTEGER NOT NULL DEFAULT 1);
 ```
 
 `prekey_waiting` (M1a §5.4, "A record that comes before its manifest", added in place): the sealed value is the record's bytes as received, under the row key `account_id ‖ device_id`. A row is written by `receive_prekey`, at most `MANIFEST_MAX_DEVICES` per account, and deleted in the transaction of the manifest that checks it, after `SPK_ROTATION`, with its contact, on a block, or when its device is revoked.
@@ -1848,7 +1878,7 @@ Both migrations are additive. A store at migration 7 opens and migrates; a store
 - `ExcludeMailbox { conv, excluded }`.
 - `ListMailboxes` → `Event::Mailboxes { mine: [{ conv, state }], serving: count, used_bytes }` (read-only; there is no command that changes duty).
 
-**Events:** `LinkProgress { stage, percent }` (stages: connecting, waiting for digits, sending account, storing, history), `LinkDone { device }`, `LinkFailed { reason }`, `LinkAccount { account_name, existing_label, device_count }` (N, above), `DeviceAdded { device, label }`, `DeviceRevoked { device, root_exposed_if_unlocked }`, `Left`, `HistoryCopied { conversations, complete }`.
+**Events:** `LinkProgress { stage, percent }` (stages: connecting, waiting for digits, sending account, storing, history), `LinkDone { device }`, `LinkFailed { reason }`, `LinkAccount { account_name, existing_label, device_count }` (N, above), `DeviceAdded { device, label }`, `DeviceRevoked { device, root_exposed_if_unlocked }`, `Left`, `HistoryCopied { conversations, complete }`, `AccountChangedElsewhere { added, removed }` (§3.6; both are lists of device ids).
 
 **`hp-cli`:** the same commands as JSON lines on stdin (as today), `LinkCode` printed on stdout, and `hp-cli run --join-code <code>` for scripts. Nothing prints the digits, codes or passphrases to stderr. The digits go to stdout only, where the test script reads them over adb.
 

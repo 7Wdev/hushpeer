@@ -192,7 +192,14 @@ impl<D: DhtApi> Actor<D> {
             }
             Holder::Anchor(a) => Some(a.node_key),
         };
-        let Some(peer) = peer else { return };
+        let Some(peer) = peer else {
+            // a link of the local network, or one that is gone: it has no net channel, and whoever
+            // asked goes on to the next holder at once
+            for t in tags {
+                let _ = self.events.send(NetEvent::ObjectPiece { by: By([0; 32]), tag: Tag(t), piece: None });
+            }
+            return;
+        };
         for t in tags {
             if self.objects.asked.len() >= ASKED_MAX {
                 return;

@@ -236,9 +236,12 @@ impl Job {
             Ok((sealed, checked)) => {
                 let Some(f) = self.fetch.take() else { return };
                 self.tried.push(f.of.object.object_hash);
-                if self.got.as_ref().is_none_or(|g| g.checked.manifest.version <= checked.manifest.version) {
+                let version = checked.manifest.version;
+                if self.got.as_ref().is_none_or(|g| g.checked.manifest.version <= version) {
                     self.got = Some(Box::new(Object { object: f.of.object, sealed, checked }));
                 }
+                // an older one, or another object of the same manifest, adds nothing
+                self.waiting.retain(|w| w.version > version);
             }
         }
     }

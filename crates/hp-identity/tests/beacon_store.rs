@@ -195,7 +195,11 @@ fn an_own_manifest_from_elsewhere_is_told_once_unless_sync_brought_it() {
     assert_eq!(elsewhere(&make(&mut n, seen.version, true, &[&x, &y]), &seen, &me), None);
     // a later one of this device's own making that never heard of y
     let later = make(&mut n, seen.version, true, &[]);
-    assert_eq!(elsewhere(&later, &seen, &me).unwrap().added, vec![ix, iy]);
+    let mut both = vec![ix, iy];
+    both.sort_unstable();
+    let mut added = elsewhere(&later, &seen, &me).unwrap().added;
+    added.sort_unstable();
+    assert_eq!(added, both);
     // unless it is the one that revoked it
     let mut revoked = later.clone();
     revoked.revoked = vec![ix, iy];
