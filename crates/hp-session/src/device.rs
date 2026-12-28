@@ -137,9 +137,10 @@ pub fn is_control(ct: u8) -> bool {
 }
 
 /// The types the own conversation carries (M5a §4.1): a `SYNC` op, and the account's own
-/// `MANIFEST` and `PREKEY` records sent to own other devices (§2.5 step 5, §3.2 step 6, step 6a).
+/// `MANIFEST` and `PREKEY` records sent to own other devices (§2.5 step 5, §3.2 step 6, step 6a),
+/// and the `DELIVERED` that answers a leaving device's manifest (§3.4, `send_own_receipt`).
 pub fn own_conv_type(ct: u8) -> bool {
-    matches!(ct, ctype::SYNC | ctype::MANIFEST | ctype::PREKEY)
+    matches!(ct, ctype::SYNC | ctype::MANIFEST | ctype::PREKEY | ctype::DELIVERED)
 }
 
 /// M5a §4.5: the content types a contact may send that an own device forwards and that a
@@ -371,6 +372,11 @@ pub struct Device {
     /// Blocked accounts (M1a §8.5): their messages are dropped after decryption and before
     /// anything is stored.
     pub blocked: BTreeSet<[u8; 32]>,
+    /// M5a §3.4: this device is leaving its account and takes nothing new from others any more: a
+    /// message or a session set-up that isn't of the own account is `refused` with nothing changed
+    /// and no ack, so its sender keeps it. A content whose pointer was taken before still
+    /// completes. Set by the driver; not serialised.
+    pub own_only: bool,
     /// M5a §4.5 rule A: contact devices that a forward may name besides those of the contacts'
     /// current manifests: the devices of the manifests this device got with its link, which a
     /// newer manifest has dropped since. Set by the driver from the store; not serialised.
@@ -553,6 +559,7 @@ impl Device {
             graphs: BTreeMap::new(),
             changed: BTreeSet::new(),
             decrypted: 0,
+            own_only: false,
             blocked: BTreeSet::new(),
             link_devices: BTreeSet::new(),
             dropped_blocked: 0,
@@ -1494,6 +1501,18 @@ impl Device {
         self.send_parsed(&me, c, Some(*device), now_ms, rng)
     }
 
+    /// M5a §3.4: a `DELIVERED` to own device `device` only, in the own conversation: this device
+    /// has stored the manifest by which `device` leaves the account. Anything but a `DELIVERED` is
+    /// refused (`WrongConversation`); a device not known, or with no session, gets nothing.
+    pub fn send_own_receipt(&mut self, device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        if c.ctype != ctype::DELIVERED {
+            return Err(SessionError::WrongConversation);
+        }
+        Content::parse(c)?;
+        let me = self.account;
+        self.send_parsed(&me, c, Some(*device), now_ms, rng)
+    }
+
     /// M5a §6.1: a mailbox object to device `device` of contact `to_account` only (backup objects
     /// travel on that device's live link; a mailbox answers the device that posted). Anything but
     /// a mailbox object, or the own account, is refused (`WrongConversation`); a device not known
@@ -2179,6 +2198,7 @@ impl Device {
                         ev.push(Event::Recv { tag, result: "undecryptable" })
                     }
                     Err(SessionError::NoRoom) => ev.push(Event::Recv { tag, result: "HoldFull" }),
+                    Err(SessionError::NotTaken) => ev.push(Event::Recv { tag, result: "refused" }),
                     Err(_) if !hold => ev.push(Event::Recv { tag, result: "undecryptable" }),
                     Err(_) => {
                         // no session opened it: hold (§6.5)
@@ -2310,6 +2330,8 @@ impl Device {
                     Hold::Full => "HoldFull",
                 }
             }
+            // (an invite's requester is another account, whatever its body says)
+            Ok(Ok(o)) if self.own_only && (o.body.is_some() || o.session.peer_account != self.account) => "refused",
             Ok(Ok(o)) => {
                 ev.extend(rec);
                 for i in (0..FRAGMENTS_MAX as u8).filter(|i| frags.1.has(*i)) {
@@ -2376,6 +2398,9 @@ impl Device {
             // it comes again once the claim is settled (M1b §6.3)
             if self.unproven.contains_key(&acc) && !self.kept_room(&sid, &dm) {
                 return Err(SessionError::NoRoom);
+            }
+            if self.own_only && acc != self.account {
+                return Err(SessionError::NotTaken);
             }
             ev.extend(rec);
             ev.push(Event::Ack { tag: Some(tag), ack, slot0 });

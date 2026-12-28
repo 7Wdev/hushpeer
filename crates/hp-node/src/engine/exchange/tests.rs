@@ -1526,9 +1526,11 @@ fn a_message_to_a_device_that_has_just_left_does_not_wait_on_the_dead_link() {
 /// one's costs no more than that.
 #[test]
 fn a_long_message_on_a_dead_link_has_all_its_postage_soon() {
+    // the message's own pieces alone: now and then an address key set goes beside them
     let direct = |n: &mut Net| {
         let l = n.live(A);
-        let ids: Vec<Vec<u8>> = l.store.conn().prepare("SELECT bundle_id FROM outbox WHERE bundle_id IS NOT NULL").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        let sql = "SELECT o.bundle_id FROM outbox o JOIN message m ON m.conv_id = o.conv_id AND m.message_id = o.message_id WHERE o.bundle_id IS NOT NULL AND m.content_type = ?1";
+        let ids: Vec<Vec<u8>> = l.store.conn().prepare(sql).unwrap().query_map([ctype::TEXT], |r| r.get(0)).unwrap().flatten().collect();
         ids.into_iter().filter(|id| l.router.is_direct(&id[..].try_into().unwrap())).count()
     };
     for speaks in [false, true] {
@@ -1537,14 +1539,13 @@ fn a_long_message_on_a_dead_link_has_all_its_postage_soon() {
         n.pause(B);
         let (from, before) = (n.now(), direct(&mut n));
         n.says(&mut w, A, &"a long message ".repeat(900));
-        let all = direct(&mut n) - before;
-        assert!(all > 30, "control: {all} pieces without postage");
+        let all = direct(&mut n);
+        assert!(before == 0 && all > 30, "control: {all} pieces without postage, {before} before");
         if speaks {
             // the link was only slow: it takes one postage to find out
             n.run(2_000);
             w.done(&mut n);
-            let left = direct(&mut n) - before;
-            assert_eq!(left + 1, all, "of {all}");
+            assert_eq!(direct(&mut n) + 1, all, "of {all}");
             n.resume(B);
             assert!(n.live(A).exchange.quiet_batches().is_empty(), "and no more once it speaks");
             continue;
@@ -1554,7 +1555,7 @@ fn a_long_message_on_a_dead_link_has_all_its_postage_soon() {
             w.done(&mut n);
         }
         let took = n.now() - from;
-        eprintln!("REVIEW long: {all} pieces ({before} older ones) have their postage after {took} ms");
+        eprintln!("REVIEW long: {all} pieces have their postage after {took} ms");
         assert!(took < 5_000, "{took} ms for {all} pieces");
     }
 }

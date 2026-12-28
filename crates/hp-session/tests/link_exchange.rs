@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use hp_crypto::{derive_key, keyed_hash, labels, sha256, SecretBytes};
-use hp_session::testkit::{hex, run_devices, unhex, Drbg, Script};
+use hp_session::testkit::{hex, run_devices, unhex, Run, Script};
 use hp_session::{Device, Event};
 use hp_wire::session::{ctype, ContentObject, Envelope};
 use hp_wire::{Frame, FrameSize};
@@ -19,8 +19,6 @@ use hp_wire::{Frame, FrameSize};
 /// The SHA-256 of the reference's lines, less its four `pieces`. Both sides had theirs before either
 /// saw the other's (orch, 2026-12-28).
 const REFERENCE: &str = "2f1ae8a2b30a653ca8ed83771931d8b3078acb249c1a2465f7a04699e8c1ba86";
-
-type Dev = (String, Device, Drbg);
 
 fn cases() -> Vec<Vec<(String, String)>> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../reference/vectors/m4-link-exchange-inputs.kat");
@@ -51,7 +49,7 @@ fn the_results_are_the_references() {
         let script = Script::parse(&script).unwrap();
         let now = script.ops.last().unwrap().1;
         let (_, mut devs) = run_devices(&script).unwrap();
-        let at = |devs: &[Dev], n: &str| devs.iter().position(|d| d.0 == n).unwrap();
+        let at = |devs: &[Run], n: &str| devs.iter().position(|d| d.0 == n).unwrap();
         let (dialer, acceptor) = (at(&devs, get("dialer")), at(&devs, get("acceptor")));
         let secret = unhex(get("link_secret")).unwrap();
         let k = [0u8, 1].map(|kind| derive_key::<32>(&labels::ROUTE_LINK_BINDING, &[&secret[..], &[kind]].concat()));

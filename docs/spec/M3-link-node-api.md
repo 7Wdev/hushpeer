@@ -363,7 +363,7 @@ loop:
   - *A stop meanwhile* tries once more. If that fails too, nothing was stored, sent or acknowledged: whoever sent something still has it. What the user wrote in that one step is lost.
   - *A checkpoint that fails after a commit* is no failed commit (M1a §2.7).
 - **A full disk** (*built 2026-12-27*) is the normal case of a commit that fails. The store gives up its reserve (M1a §2.9), and the same step is written with that room at once, so normally nothing waits. The rules above hold all the same from then on (`StorageBlocked { on: true }`), until the reserve could be made again. A node that finds no room for it at its start begins like that.
-  - *Only what removes something is carried out and written meanwhile:* `Delete`, `Block`, `RevokeDevice`, `RevokeInvite`, a declined request, messages whose time is over, checkpoints.
+  - *Only what removes something is carried out and written meanwhile:* `Delete`, `Block`, `RevokeDevice`, `RevokeInvite`, a declined request, messages whose time is over, checkpoints. `EraseNow` (M5a §3.4) is carried out in any case, also while a step waits.
   - *A block or a revocation* is stored and works here at once: its sessions are gone, and nothing of theirs is opened any more. What tells the others is queued and leaves when there is space again: it goes to every contact, and the reserve may not hold so much. A revocation's manifest goes first, then its new address key set. Its command is told that the manifest waits, and `DeviceRevoked` comes with that commit (M5a §3.2).
   - *`relay.db` isn't written:* the room isn't for what neighbours bring. So no frame leaves either.
   - *The backup in the mailboxes* (M5a §6.1): a post or retag that comes to this device as a mailbox is dropped unstored and unanswered, and its owner hands it over again on the next link. What a mailbox says it holds is kept in memory, its last word, and taken when the storage takes it (also when it refuses that one write only).
@@ -416,7 +416,7 @@ The builder is one pure function, `hp_node::outbound::build(envelope, dest, now,
 - **Router sources.** `SetSources { own: TagSource { device tag key, account tag key }, duties: [] }` is sent at start, at every tag epoch and at every address-key-set rotation (`rotation_tick`).
 - **Inviter (`CreateInvite`).**
   1. `create_invite` builds the invite.
-  2. The sealed invite bundle (`invite_bundle_sealed`) is fragmented into bundles with the invite's LAN tag in slot 0 and inserted as own bundles with `expiry = invite expiry` (at most 7 days, as HLD §7.4 holds).
+  2. The sealed invite bundle (`invite_bundle_sealed`) is fragmented into bundles with the invite's LAN tag in slot 0 and inserted as own bundles with `expiry = invite expiry` (at most 7 days, as HLD §7.4 holds). Each has an ack secret of the inviter's own choice, which nobody else has, so the inviter can call it back when its device leaves the account (M5a §3.4).
   3. The router's own interest includes `invite_tag` while the invite is live, so requests reach it.
 - **Joiner (`OpenInvite { link }`).**
   1. Parse the link.

@@ -331,8 +331,11 @@ pub fn run(script: &Script) -> Result<String, String> {
     Ok(run_devices(script)?.0)
 }
 
-/// As [`run`], with the devices as the script leaves them: name, state and generator.
-pub fn run_devices(script: &Script) -> Result<(String, Vec<(String, Device, Drbg)>), String> {
+/// A script's device: its name, its state and its generator.
+pub type Run = (String, Device, Drbg);
+
+/// As [`run`], with the devices as the script leaves them.
+pub fn run_devices(script: &Script) -> Result<(String, Vec<Run>), String> {
     let mut out = format!("hushpeer-m1-transcript 1\nscript {} seed {}\n", script.name, script.seed);
     let mut devs: Vec<(String, Device, Drbg)> = Vec::new();
     for d in &script.devices {

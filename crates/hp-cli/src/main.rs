@@ -161,6 +161,8 @@ fn event(e: &Event) -> Value {
         Event::DeviceRevoked { device, root_exposed_if_unlocked } => json!({"ev": "DeviceRevoked", "device": device.to_string(), "root_exposed_if_unlocked": root_exposed_if_unlocked}),
         Event::OwnDevices { items } => json!({"ev": "OwnDevices", "items": items.iter().map(|d| json!({"device": d.device.to_string(), "label": d.label, "this_device": d.this_device, "last_seen_ms": d.last_seen_ms})).collect::<Vec<_>>()}),
         Event::Mailboxes { mine, serving, used_bytes } => json!({"ev": "Mailboxes", "mine": mine.iter().map(|m| json!({"conv": m.conv.to_string(), "state": format!("{:?}", m.state)})).collect::<Vec<_>>(), "serving": serving, "used_bytes": used_bytes}),
+        Event::LeaveWaiting { devices, messages, told } => json!({"ev": "LeaveWaiting", "devices": devices.iter().map(|d| d.to_string()).collect::<Vec<_>>(), "messages": messages, "told": told}),
+        Event::Left => json!({"ev": "Left"}),
         Event::Stopped => json!({"ev": "Stopped"}),
         other => json!({"ev": format!("{other:?}")}),
     }
@@ -220,6 +222,7 @@ fn command(v: &Value) -> Result<Command, String> {
         "ListOwnDevices" => Command::ListOwnDevices,
         "ListMailboxes" => Command::ListMailboxes,
         "ExcludeMailbox" => Command::ExcludeMailbox { conv: conv(v, "conv")?, excluded: b(v, "excluded")? },
+        "EraseNow" => Command::EraseNow { auth: Secret::new(s(v, "auth")?.to_string()) },
         "Stats" => Command::Stats,
         "Shutdown" => Command::Shutdown,
         "Foreground" => Command::Foreground(b(v, "on")?),

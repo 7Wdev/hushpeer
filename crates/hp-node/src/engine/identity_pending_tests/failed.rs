@@ -197,7 +197,7 @@ fn what_the_storage_refuses_to_an_op_is_applied_later() {
             5 => CrashAt::BeforeJoinOp(1),
             _ => CrashAt::BeforeMailboxOp(1),
         });
-        eng.crash_n = [0; 10];
+        eng.crash_n = [0; 11];
         match kind {
             0 => to_e(&mut eng, &w.evs, NOW),
             1 => comes(&mut eng, &w, ctype::MAILBOX_ASK, NOW, &ask(5)),
@@ -263,7 +263,7 @@ fn an_accept_that_waited_over_a_long_stop_asks_again() {
         let key = |eng: &Engine| account::mailbox_asks_now(store(eng)).unwrap().iter().map(|(_, a)| *a.key.expose_secret()).collect::<Vec<_>>();
         let first = key(&eng);
         eng.cfg.crash = Some(CrashAt::BeforeMailboxOp(1));
-        eng.crash_n = [0; 10];
+        eng.crash_n = [0; 11];
         comes(&mut eng, &w, ctype::MAILBOX_ANSWER, NOW + 1, &answer(true).unwrap());
         assert_eq!((eng.crashed, waiting(store(&eng))), (true, 1), "{what}: control");
         let vault = kill(eng, rt);
@@ -298,7 +298,7 @@ fn an_old_accept_and_the_false_after_it_wait_together() {
     another(&mut eng);
     eng.commit_and_release();
     eng.cfg.crash = Some(CrashAt::BeforeMailboxOp(1));
-    eng.crash_n = [0; 10];
+    eng.crash_n = [0; 11];
     let live = eng.live.as_mut().unwrap();
     live.identity.push(IdOp::Mailbox(w.cid, ctype::MAILBOX_ANSWER, NOW, zeroize::Zeroizing::new(answer(true).unwrap())));
     comes(&mut eng, &w, ctype::MAILBOX_ANSWER, NOW + 1, &answer(false).unwrap());

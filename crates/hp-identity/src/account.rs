@@ -422,7 +422,7 @@ pub fn accept_linked_manifest_with(
     accept_manifest_with(store, bytes, Some(&own), Some((linked, sent)), now_ms, None, also)
 }
 
-fn accept_manifest_with(
+pub(crate) fn accept_manifest_with(
     store: &mut Store,
     bytes: &[u8],
     expected: Option<&[u8; 32]>,
@@ -1108,8 +1108,10 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
         it.collect::<core::result::Result<_, _>>()?
     };
     let mut rotated = false;
+    // M5a §3.4: an own device left, and it had the prekeys that stand
+    let anew = crate::leave::new_prekeys_due(store.conn())?;
     for (invite_id, pid, created) in reusable {
-        if rotation_due(created as u64, secs(now_ms), REUSABLE_PREKEY_ROTATION.as_secs()).rotate {
+        if anew || rotation_due(created as u64, secs(now_ms), REUSABLE_PREKEY_ROTATION.as_secs()).rotate {
             let new_id = pid + 1;
             let seed = SecretBytes::<32>::random(rng);
             let pubk = *XwhSecretKey::from_seed(copy32(&seed)).public_key().as_bytes();
@@ -1137,6 +1139,10 @@ pub fn invite_tick(store: &mut Store, account: &Account, now_ms: u64, rng: &mut 
             reseal_bundle(store, account, invite_id, rng)?;
             rotated = true;
         }
+    }
+    if anew {
+        // (a stop before this makes them once more)
+        txn(store, |tx, _| crate::leave::new_prekeys_made(tx))?;
     }
     let graced = txn(store, |tx, _| {
         clamp_deadlines(tx, "invite_prekey", now_ms, ms_of(REUSABLE_PREKEY_GRACE))?;
@@ -3297,15 +3303,7 @@ pub fn revocation_base(store: &Store, account: &Account, device_id: &[u8; DEVICE
 /// mailboxes in slot order; asked mailboxes (`state` 1) get a new key too and are asked again,
 /// their key going into the set only after `accept` (§5.2).
 pub fn commit_revocation(store: &mut Store, account: &Account, device_id: &[u8; DEVICE_ID_LEN], base: &[u8; 32], manifest: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Revocation> {
-    let (cur, bytes) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
-    if hash(&bytes) != *base {
-        return Err(IdentityError::StaleVersion { stored: cur.version });
-    }
-    let new = verify_manifest(manifest, Some(&account.account_id))?;
-    let kept = |m: &Manifest| m.devices.iter().map(|d| d.device_id).filter(|d| d != device_id).collect::<Vec<_>>();
-    if new.version <= cur.version || new.devices.iter().any(|d| &d.device_id == device_id) || !new.revoked.contains(device_id) || kept(&new) != kept(&cur) {
-        return Err(IdentityError::InvalidInput("not a revocation of this device"));
-    }
+    let new = check_revocation(store, account, device_id, base, manifest)?;
     let manifest = manifest.to_vec();
     let version = new.version;
     let staying = other_devices(&new, account);
@@ -3387,6 +3385,22 @@ pub fn commit_revocation(store: &mut Store, account: &Account, device_id: &[u8; 
     })?;
     store.checkpoint_or_owe(now_ms);
     Ok(Revocation { manifest, aks: new.set, notify, mailbox_asks, revoked_invites, replaced_links })
+}
+
+/// That `manifest` is the revocation of `device_id` made from the own manifest whose stored bytes
+/// hash to `base`, and that this one still stands ([`commit_revocation`], and the leave of §3.4).
+/// Returns it.
+pub(crate) fn check_revocation(store: &Store, account: &Account, device_id: &[u8; DEVICE_ID_LEN], base: &[u8; 32], manifest: &[u8]) -> Result<Manifest> {
+    let (cur, bytes) = load_manifest(store, &account.account_id)?.ok_or(IdentityError::Corrupt("own manifest missing"))?;
+    if hash(&bytes) != *base {
+        return Err(IdentityError::StaleVersion { stored: cur.version });
+    }
+    let new = verify_manifest(manifest, Some(&account.account_id))?;
+    let kept = |m: &Manifest| m.devices.iter().map(|d| d.device_id).filter(|d| d != device_id).collect::<Vec<_>>();
+    if new.version <= cur.version || new.devices.iter().any(|d| &d.device_id == device_id) || !new.revoked.contains(device_id) || kept(&new) != kept(&cur) {
+        return Err(IdentityError::InvalidInput("not a revocation of this device"));
+    }
+    Ok(new)
 }
 
 // ------------------------------------------------------------------------------ restore, v2
