@@ -68,7 +68,10 @@ impl R {
         let live = from.e.e.live.as_mut().unwrap();
         let words = live.account.phrase(&live.store, &mut *from.e.e.plat.vault, &mut hp_platform::NoAuth).unwrap();
         let mut rng = TestRng::seeded(seed);
-        let dir = std::env::temp_dir().join(format!("hp-node-restoring-{name}-{}", std::process::id()));
+        // one of its own for each: the device before it may still be open, and Windows deletes no
+        // folder with an open file in it
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!("hp-node-restoring-{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
         let mut vault = InMemoryVault::new(&mut rng);
         drop(Account::restore(&dir, words.expose_secret(), &mut vault, &mut hp_platform::NoAuth, &mut rng, now, "Typed").unwrap());
