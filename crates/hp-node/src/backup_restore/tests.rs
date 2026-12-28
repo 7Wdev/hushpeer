@@ -140,6 +140,10 @@ fn a_whole_post_opens_and_is_not_fetched_again() {
     // the same post moved to another week by a retag
     s.offer(c, W - 1, &p);
     assert!(s.s.sets.is_empty() && s.s.queue.is_empty());
+    // it was asked whether it has another one there, and has not
+    assert!(s.asked[&c].contains(&s.tag(W, 0)));
+    s.offer(c, W, &p);
+    s.offer(c, W - 1, &p);
     // another post is fetched, an older one too: the restore chooses
     let old = post(5, W - 1, 0);
     s.offer(c, W - 1, &old);
@@ -187,8 +191,12 @@ fn a_forged_piece_ends_the_set_and_the_holder_waits_longer_each_time() {
     let mut forged = p.clone();
     *forged[2].last_mut().unwrap() ^= 1;
     let mut wait = BACKOFF_MS;
-    for _ in 0..9 {
+    for n in 0..9 {
         s.offer(1, W, &forged);
+        if n > 0 {
+            assert!(!s.has_place(1) && s.asked[&1] == [s.tag(W, 0)], "has it another one?");
+            s.offer(1, W, &forged);
+        }
         assert!(s.has_place(1));
         assert!(s.serve(1, W, &forged, 99).is_none(), "it does not open");
         assert!(!s.has_place(1));
@@ -204,9 +212,10 @@ fn a_forged_piece_ends_the_set_and_the_holder_waits_longer_each_time() {
         wait = (2 * wait).min(BACKOFF_MAX_MS);
     }
     assert_eq!(wait, BACKOFF_MAX_MS);
-    // a mailbox that was given something else under the account's tags is honest all the same: when
-    // it has the post, it comes through
+    // what did not open may be the post itself, with a piece of a newer one: it comes through
     s.now += BACKOFF_MAX_MS;
+    assert_eq!(hash(&p[0]), hash(&forged[0]));
+    s.offer(1, W, &p);
     s.offer(1, W, &p);
     assert_eq!(seq(s.serve(1, W, &p, 99)), Some(7));
 }
@@ -249,20 +258,22 @@ fn pieces_that_do_not_fit_or_are_not_there_end_the_set_at_once() {
         s.offer(1, W, &p);
         assert!(s.give(1, s.tag(W, 1), bad.as_deref()).is_none());
         assert!(!s.has_place(1), "{:?}", bad.map(|b| b.len()));
-        assert_eq!(s.s.record(1).lies, 1);
+        let counted = |s: &S| (s.s.record(1).lies, s.s.record(1).bad);
+        let once = (u32::from(bad.is_none()), u32::from(bad.is_some()));
+        assert_eq!(counted(&s), once, "a lie is only what is not there");
         // what else it was asked comes too late, and counts for nothing
         assert!(s.give(1, s.tag(W, 2), Some(&p[2])).is_none());
-        assert_eq!(s.s.record(1).lies, 1);
+        assert_eq!(counted(&s), once);
     }
 }
 
 #[test]
-fn a_post_moved_to_a_week_before_it_was_made_is_a_lie() {
+fn a_post_moved_to_a_week_before_it_was_made_does_not_open() {
     let mut s = S::new();
     let p = post(7, W, 0);
     s.offer(1, W - 1, &p);
     assert!(s.serve(1, W - 1, &p, 99).is_none());
-    assert_eq!(s.s.record(1).lies, 1);
+    assert_eq!((s.s.record(1).lies, s.s.record(1).bad), (0, 1));
     s.offer(2, W, &p);
     assert_eq!(seq(s.serve(2, W, &p, 99)), Some(7), "and the post itself is not spoilt by it");
 }
@@ -666,4 +677,270 @@ fn the_shares_add_up_whatever_the_clock_does() {
     s.wait(SHARE_MS);
     burn(&mut s, &mut h, &big);
     assert!((5 * share..5 * share + over).contains(&s.s.pieces_in), "{}", s.s.pieces_in);
+}
+
+/// An honest mailbox with the sets of several owners, each under one week's tags: at every question
+/// for a first piece the next owner's turn, the further ones from the set asked for last.
+struct Mailbox {
+    sets: Vec<(u32, Vec<Vec<u8>>)>,
+    turn: BTreeMap<u32, usize>,
+    of: usize,
+    /// First pieces it gave.
+    firsts: usize,
+}
+
+impl Mailbox {
+    fn new(sets: Vec<(u32, Vec<Vec<u8>>)>) -> Self {
+        Self { sets, turn: BTreeMap::new(), of: 0, firsts: 0 }
+    }
+
+    fn piece(&mut self, s: &S, t: &Tag) -> Option<Vec<u8>> {
+        if let Some(w) = self.sets.iter().map(|x| x.0).find(|w| s.tag(*w, 0) == *t) {
+            let here: Vec<usize> = (0..self.sets.len()).filter(|i| self.sets[*i].0 == w).collect();
+            let n = self.turn.entry(w).or_default();
+            self.of = here[*n % here.len()];
+            *n += 1;
+            self.firsts += 1;
+            return Some(self.sets[self.of].1[0].clone());
+        }
+        let (w, p) = &self.sets[self.of];
+        p.get(s.index(*w, t)?).cloned()
+    }
+
+    /// The internet node's round: every week's first piece, unless `h` is busy.
+    fn round(&mut self, s: &mut S, h: Holder) -> Vec<u64> {
+        if s.s.busy(s.now).contains(&h) {
+            return vec![];
+        }
+        s.asked.entry(h).or_default().extend((0..RECOVERY_LOOKBACK_WEEKS).map(|w| s.k.piece_tag(W - w, 0)));
+        self.answers(s, h)
+    }
+
+    /// Answers what it is asked until a blob opened; which.
+    fn answers(&mut self, s: &mut S, h: Holder) -> Vec<u64> {
+        let mut v = Vec::new();
+        for n in 0.. {
+            assert!(n < 10_000, "the questions never end");
+            let Some(t) = s.asked.get(&h).and_then(|a| a.first()).copied() else { break };
+            let b = self.piece(s, &t);
+            v.extend(seq(s.give(h, t, b.as_deref())));
+            if !v.is_empty() {
+                break;
+            }
+        }
+        v
+    }
+
+    /// Goes on until blob `want` opened, with a round a minute; how long that took.
+    fn until(&mut self, s: &mut S, h: Holder, want: u64) -> u64 {
+        let begun = s.now;
+        for sec in 0..RESTORE_SEARCH_MS / 1_000 {
+            let mut got = if sec % 60 == 0 { self.round(s, h) } else { self.answers(s, h) };
+            while let Some(seq) = got.pop() {
+                if seq == want {
+                    return s.now - begun;
+                }
+                got = self.answers(s, h);
+            }
+            s.wait(1_000);
+        }
+        panic!("never found");
+    }
+}
+
+/// Rubbish that looks like a post: its pieces fit, and it opens to nothing.
+fn rubbish(n: u64) -> Vec<Vec<u8>> {
+    let mut p = post(n, W, 0);
+    for x in &mut p {
+        x[20..28].copy_from_slice(&n.to_be_bytes());
+    }
+    p
+}
+
+/// The other mailboxes of the account, or whoever they told its tags, filed sets of their own at
+/// this one, before the account's: `k` of them cost `k` tries, not the backup.
+#[test]
+fn sets_of_others_under_the_same_tag_cost_a_try_each() {
+    for k in [1, 4, 8, 12] {
+        let good = post(9, W, 3);
+        let mut m = Mailbox::new((0..k).map(|i| (W, rubbish(100 + i))).chain([(W, good.clone())]).collect());
+        let mut s = S::new();
+        let ms = m.until(&mut s, 1, 9);
+        let r = s.s.record(1);
+        assert_eq!((u64::from(r.bad), u64::from(r.sets), r.lies), (k, k + 1, 0));
+        // 5 s for each of the first four, 10 s for the next four, and so on
+        let most: u64 = (0..k).map(|i| BACKOFF_MS << (i / 4)).sum::<u64>() + 1_000 * k;
+        assert!(ms <= most && most < RESTORE_SEARCH_MS / 3, "{k} sets: {ms} ms");
+    }
+}
+
+/// Another owner filed old blobs of the account itself, which it holds as a mailbox: they open, and
+/// don't hide the newest either.
+#[test]
+fn old_blobs_of_the_account_do_not_hide_the_newest() {
+    let old = (1..=6).map(|i| (W, post(i, W, 3)));
+    let mut m = Mailbox::new(old.chain([(W, post(9, W, 3))]).collect());
+    let mut s = S::new();
+    assert!(m.until(&mut s, 1, 9) < GRACE_MS, "no round is needed for it");
+    // all known: a round costs a question for each, no more
+    let before = m.firsts;
+    s.wait(60_000);
+    assert_eq!((m.round(&mut s, 1), m.firsts - before), (vec![], 8));
+}
+
+/// A liar gives the account's own first piece with a forged rest. That must not keep the search
+/// from the honest holder's set, which begins with the same piece.
+#[test]
+fn a_true_first_piece_with_a_forged_rest_spoils_no_other_holders_set() {
+    let p = post(9, W, 0);
+    let mut forged = p.clone();
+    *forged[1].last_mut().unwrap() ^= 1;
+    let mut s = S::new();
+    for h in 1..=3 {
+        s.offer(h, W, &forged);
+        s.serve(h, W, &forged, 2);
+        assert_eq!(s.s.record(h).bad, 1);
+    }
+    s.offer(9, W, &p);
+    assert!(s.has_place(9), "at once");
+    assert_eq!(seq(s.serve(9, W, &p, 99)), Some(9));
+}
+
+/// Nor is the honest mailbox a liar for what another owner filed there: beside holders that drip
+/// it has its turn as one that never gave a set.
+#[test]
+fn an_honest_mailbox_with_rubbish_still_takes_the_place_of_one_that_drips() {
+    let mut m = Mailbox::new(vec![(W, rubbish(100)), (W, post(9, W, 0))]);
+    let mut s = S::new();
+    assert_eq!(m.round(&mut s, 9), vec![]);
+    assert_eq!(s.s.record(9).bad, 1);
+    for h in 1..=4 {
+        s.offer(h, W, &post(h, W, 12_000));
+    }
+    assert_eq!(s.s.sets.len(), SETS_MAX);
+    let ms = m.until(&mut s, 9, 9);
+    assert!(ms <= GRACE_MS + 1_000, "{ms}");
+}
+
+/// A mailbox's own set waits while it gives another week's: its pieces would be of that one.
+#[test]
+fn what_is_not_the_last_its_holder_gave_is_asked_for_again() {
+    let mut s = S::new();
+    for h in 1..=4 {
+        s.offer(h, W, &post(h, W, 0));
+    }
+    let (a, b) = (post(8, W, 0), post(9, W - 1, 0));
+    s.offer(9, W, &a);
+    s.offer(9, W - 1, &b);
+    s.s.gone(1);
+    s.asks();
+    assert_eq!((s.has_place(9), &s.asked[&9]), (false, &vec![s.tag(W, 0)]));
+    assert_eq!(s.s.busy(s.now), vec![2, 3, 4, 9]);
+    s.wait(1_000);
+    assert_eq!(s.asked[&9].len(), 1, "once");
+    s.offer(9, W, &a);
+    assert!(s.has_place(9));
+    assert_eq!(seq(s.serve(9, W, &a, a.len() - 1)), Some(8));
+    // and it is asked for this week's next; then the other week's again
+    s.offer(9, W, &a);
+    assert_eq!(s.asked[&9], vec![s.tag(W - 1, 0)]);
+    s.offer(9, W - 1, &b);
+    assert_eq!(seq(s.serve(9, W - 1, &b, b.len() - 1)), Some(9));
+    // an answer that is lost costs GRACE_MS
+    s.asked.clear();
+    let c = post(10, W - 2, 0);
+    s.offer(9, W - 2, &c);
+    assert!(!s.has_place(9));
+    s.wait(GRACE_MS);
+    assert!(s.has_place(9));
+    assert!(s.s.busy(s.now).contains(&9));
+    s.wait(GRACE_MS);
+    assert_eq!(s.s.busy(s.now), vec![], "nor is one that answers no more busy for good");
+}
+
+/// A holder that says it has nothing under a tag any more.
+#[test]
+fn what_a_holder_no_longer_has_waits_no_longer() {
+    let mut s = S::new();
+    for h in 1..=4 {
+        s.offer(h, W, &post(h, W, 0));
+    }
+    s.offer(9, W, &post(9, W, 0));
+    s.offer(9, W - 1, &post(8, W - 1, 0));
+    s.give(9, s.tag(W, 0), None);
+    assert_eq!(s.s.queue.iter().map(|q| q.week).collect::<Vec<_>>(), vec![W - 1]);
+}
+
+/// However a holder answers for first pieces: one round's questions end, and its memory is bounded.
+#[test]
+fn a_holder_cannot_keep_the_search_asking() {
+    let p = post(7, W, 0);
+    let junk = |n: usize| [vec![0xFF; 40], n.to_be_bytes().to_vec()].concat();
+    for (what, most) in [("new junk", LAP_MAX), ("the same", 2), ("a changing set that opens to nothing", 2 * 9)] {
+        let mut s = S::new();
+        let mut n = 0;
+        // eight known ones, for the last case
+        let known: Vec<_> = (0..8).map(|i| rubbish(100 + i)).collect();
+        for k in &known {
+            s.s.bad(1, hash(&k[0]), T0);
+        }
+        s.asked.insert(1, vec![s.k.piece_tag(W, 0)]);
+        while s.asked[&1].first().is_some_and(|t| *t == s.tag(W, 0)) {
+            n += 1;
+            assert!(n <= most, "{what}");
+            let b = match what {
+                "new junk" => junk(n),
+                "the same" => junk(0),
+                _ => known[n % 8][0].clone(),
+            };
+            s.give(1, s.tag(W, 0), Some(&b));
+        }
+        // unasked, more of it begins nothing so soon
+        s.give(1, s.tag(W, 0), Some(&junk(0)));
+        assert!(s.asked[&1].is_empty());
+        s.wait(BACKOFF_MS);
+        assert!(s.s.laps.is_empty());
+        s.offer(1, W, &p);
+        s.wait(BACKOFF_MS);
+        assert_eq!(seq(s.serve(1, W, &p, 99)), Some(7));
+    }
+}
+
+/// Who fills the memory of what did not open loses its own part of it.
+#[test]
+fn the_memory_of_what_did_not_open_is_bounded() {
+    let mut s = S::new();
+    let mine = [7; 32];
+    s.s.bad(1, mine, s.now);
+    s.s.bad(1, mine, s.now);
+    for i in 0..2 * BADS_MAX as u64 {
+        s.s.bad(2 + i % 2, hash(&i.to_be_bytes()), s.now);
+    }
+    assert_eq!(s.s.bads.len(), BADS_MAX);
+    assert_eq!(s.s.bads[&(1, mine)].tries, 2);
+    // a clock set back keeps nothing out for good
+    s.s.bads.get_mut(&(1, mine)).unwrap().until_ms = s.now + DAY;
+    s.asks();
+    assert_eq!(s.s.bad_until(1, &mine), s.now + BACKOFF_MAX_MS);
+    s.s.gone(2);
+    s.s.gone(3);
+    assert_eq!(s.s.bads.len(), 1);
+}
+
+/// One link that has new rubbish each time cannot burn a share alone.
+#[test]
+fn new_rubbish_each_time_costs_less_than_a_share() {
+    let mut s = S::new();
+    let big = post(1, W, 12_000);
+    let mut n = 0u64;
+    while s.now < T0 + SHARE_MS {
+        n += 1;
+        let mut p = big.clone();
+        p[0][20..28].copy_from_slice(&n.to_be_bytes());
+        s.offer(1, W, &p);
+        s.serve(1, W, &p, 99);
+        s.wait(1_000);
+    }
+    assert!(s.s.record(1).bad >= 7);
+    assert!(s.s.pieces_in < PIECES_IN_MAX / SHARES as usize, "{}", s.s.pieces_in);
 }

@@ -415,6 +415,35 @@ impl RelayStore {
             .optional()?)
     }
 
+    /// Every piece filed under `tag` in a recovery bucket and not expired at `now_ms`, as its
+    /// owner's number and its place in that owner's set, the newest owner first. Nobody checks
+    /// whose tags an owner files under, so there may be several (M5a §6.3), and
+    /// [`Self::piece_by_tag`] shows the oldest only.
+    pub fn filed_under(&self, tag: &[u8; 8], now_ms: u64) -> Result<Vec<(i64, u8)>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT b.bucket_id, i.item_id FROM bucket b JOIN item i ON i.bucket_id = b.bucket_id WHERE b.kind = ?1 AND i.tag = ?2 AND i.expires_ms > ?3 ORDER BY b.bucket_id DESC, i.item_id",
+        )?;
+        let it = st.query_map(params![BucketKind::Recovery as i64, &tag[..], now_ms as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut v = Vec::new();
+        for row in it {
+            let (owner, id) = row?;
+            v.push((owner, *id.get(4).ok_or(StoreError::Corrupt("recovery bucket"))?));
+        }
+        Ok(v)
+    }
+
+    /// One piece that [`Self::filed_under`] named for `tag`.
+    pub fn filed_piece(&self, tag: &[u8; 8], (owner, index): (i64, u8), now_ms: u64) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT i.bytes FROM bucket b JOIN item i ON i.bucket_id = b.bucket_id WHERE b.kind = ?1 AND b.bucket_id = ?2 AND i.tag = ?3 AND i.expires_ms > ?4 AND substr(i.item_id, 5, 1) = ?5",
+                params![BucketKind::Recovery as i64, owner, &tag[..], now_ms as i64, &[index][..]],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// The tags of every backup piece held and not expired at `now_ms`, whoever the owner, and
     /// whether it is the first of its set (M5a §6.3: a restorer finds the holder by that one). What
     /// [`Self::piece_by_tag`] answers with a piece.
@@ -852,6 +881,33 @@ mod set_tests {
         assert_eq!(r.drop_bucket(BucketKind::Mailbox, A).unwrap(), 0);
         assert_eq!(r.kind_used(BucketKind::Hold).unwrap(), 0);
         r.check_invariant().unwrap();
+    }
+
+    /// M5a §6.3: a bad mailbox of the account files a set of its own at another one, and moves it to
+    /// the account's tags of the week. Its set is the older one there, and both are found.
+    #[test]
+    fn another_owners_set_under_the_same_tags_does_not_hide_a_backup() {
+        let mut r = store(Q * 4);
+        assert!(put(&mut r, B, (W - 1, 5, [1; 16]), 3, 0xBB));
+        assert!(put(&mut r, A, (W, at(W), [2; 16]), 2, 0xAA));
+        let first = tag(A, W, 0);
+        assert_eq!(r.filed_under(&first, NOW).unwrap().len(), 1);
+        let under = [first, tag(A, W, 1), tag(A, W, 2)];
+        assert_eq!(r.retag_set(B, 5, W - 1, W, &under, NOW, NOW + HOLD).unwrap().map(|h| h.week), Some(W));
+        for (i, t) in (0u8..).zip(&under[..2]) {
+            let filed = r.filed_under(t, NOW).unwrap();
+            assert!(filed.len() == 2 && filed[0].0 > filed[1].0 && filed.iter().all(|f| f.1 == i), "the newest owner first");
+            let bytes: Vec<u8> = filed.iter().map(|f| r.filed_piece(t, *f, NOW).unwrap().unwrap()[0]).collect();
+            assert_eq!(bytes, [0xAA, 0xBB]);
+        }
+        let last = r.filed_under(&under[2], NOW).unwrap();
+        assert_eq!(last.len(), 1);
+        assert_eq!(r.filed_piece(&first, last[0], NOW).unwrap(), None, "another piece's tag");
+        assert_eq!(r.filed_piece(&under[2], last[0], NOW).unwrap().unwrap()[0], 0xBB);
+        // expired, gone, and nobody's
+        assert!(r.filed_under(&first, NOW + HOLD).unwrap().is_empty());
+        assert_eq!(r.filed_piece(&under[2], last[0], NOW + HOLD).unwrap(), None);
+        assert!(r.filed_under(&[0; 8], NOW).unwrap().is_empty());
     }
 
     /// M5a §5.6: whether an owner's mailbox bucket holds anything unexpired (a released duty is

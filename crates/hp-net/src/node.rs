@@ -361,7 +361,9 @@ pub enum NetCmd {
     /// (`FetchBundle`) on anchor links and links to relays only (review fix 5: a recovery tag is
     /// not shown to contacts or strangers), and looked up (`IH_tag`/`IH_held`). The answers come
     /// as `NetEvent::Recovery`. With no tag the search is over.
-    FetchRecovery(Tags),
+    /// M5a §6.3: a backup's first pieces are `first`, and the links in `busy` aren't asked for these
+    /// now. Each such question may turn a mailbox to another owner's set, and one is being fetched.
+    FetchRecovery { tags: Tags, first: Tags, busy: Vec<LinkId> },
     /// M5a §6.3, a restored device: asks `link`, which answered for a backup's first piece, for
     /// further ones. Their tags are shown to this holder only, and looked up nowhere.
     AskPieces { link: LinkId, tags: Tags },
@@ -1113,7 +1115,7 @@ impl<D: DhtApi> Actor<D> {
                             }
                         }
                     }
-                    Some(NetCmd::FetchRecovery(Tags(v))) => self.fetch_recovery(v),
+                    Some(NetCmd::FetchRecovery { tags, first, busy }) => self.fetch_recovery(tags.0, &first.0, &busy),
                     Some(NetCmd::AskPieces { link, tags }) => self.ask_pieces(link, tags.0),
                     Some(NetCmd::SetKept { tags, first }) => self.set_kept(tags.0, first.0),
                     Some(NetCmd::SendPiece { link, tag, piece }) => self.send_net(link, NetMsg::BundleReply { invite_tag: tag.0, bundle: piece.map(|p| p.0) }),
@@ -1203,6 +1205,7 @@ impl<D: DhtApi> Actor<D> {
                         self.bound_links.remove(&id);
                         self.relay_peers.remove(&id);
                         self.pieces_asked.retain(|(l, _)| *l != id);
+                        self.kept.link_down(id);
                         if let Some(i) = self.anchors.iter().position(|a| a.link == id) {
                             self.anchors.remove(i);
                             self.anchor_search_ms = 0;
@@ -1785,6 +1788,10 @@ impl<D: DhtApi> Actor<D> {
             NetMsg::FetchBundle { invite_tag } => {
                 // an anchor answers from its cache; an inviter from its own single-use invites
                 // (a reusable bundle never comes from the inviter itself: address privacy)
+                // M5a §6.3: a held backup's piece has its turn beside what a client cached under its tag
+                if self.piece_before_cache(link, &invite_tag) && self.ask_engine(link, invite_tag) {
+                    return;
+                }
                 let b = self.cached.get(&invite_tag).map(|(_, _, b)| b.clone()).or_else(|| self.invite_cache.iter().find(|(t, b, r)| *t == invite_tag && !*r && !b.is_empty()).map(|(_, b, _)| b.clone()));
                 if b.is_none() && self.ask_engine(link, invite_tag) {
                     return;
@@ -2400,8 +2407,8 @@ impl<D: DhtApi> Actor<D> {
 
     /// §6.6, a restored device (review fix 5): asks its anchors and the relays it is linked to for
     /// the recovery tags due, and looks up their holders (`IH_tag`/`IH_held`; a holder found is a
-    /// relay, asked once its hello checks out). Never on other links.
-    fn fetch_recovery(&mut self, tags: Vec<[u8; 8]>) {
+    /// relay, asked once its hello checks out). Never on other links, and none of `first` on `busy`.
+    fn fetch_recovery(&mut self, tags: Vec<[u8; 8]>, first: &[[u8; 8]], busy: &[LinkId]) {
         self.recovery = tags.clone();
         if tags.is_empty() {
             self.pieces_asked.clear();
@@ -2415,7 +2422,7 @@ impl<D: DhtApi> Actor<D> {
         links.sort_unstable();
         links.dedup();
         for l in links {
-            for t in &due {
+            for t in due.iter().filter(|t| !(busy.contains(&l) && first.contains(t))) {
                 self.send_net(l, NetMsg::FetchBundle { invite_tag: *t });
             }
         }

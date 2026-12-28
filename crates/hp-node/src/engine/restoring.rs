@@ -102,6 +102,13 @@ impl Live {
         }
     }
 
+    /// The round of questions for these tags, which the internet node spaces out.
+    pub(super) fn recovery_round(&mut self, now: u64) -> hp_net::node::NetCmd {
+        let tags = hp_net::tagdir::Tags(self.recovery_tags(now));
+        let (first, busy) = self.search.as_ref().and_then(|s| s.search.as_ref()).map(|s| (s.firsts(), s.busy(now))).unwrap_or_default();
+        hp_net::node::NetCmd::FetchRecovery { tags, first: hp_net::tagdir::Tags(first), busy }
+    }
+
     /// The pieces to ask of the links now.
     fn recovery_asks(&mut self, now: u64) -> Vec<(u64, Vec<[u8; 8]>)> {
         match (self.search.as_mut().and_then(|s| s.search.as_mut()), self.recovery.as_ref()) {
