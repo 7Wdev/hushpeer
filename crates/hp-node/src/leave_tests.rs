@@ -1207,7 +1207,7 @@ fn a_crash_at_any_step_of_a_leave_is_continued_or_harmless() {
         eprintln!("[leave] crash point {point}");
         let mut w = world(&format!("lv-crash-{point}"), 130 + k as u64);
         if point == "stored" {
-            w.e.eng.cfg.crash = Some(CrashAt::Leave(w.e.eng.crash_n[4] + 1));
+            w.e.eng.cfg.crash = Some(CrashAt::Leave(w.e.eng.crash_n[10] + 1));
         }
         w.leave();
         if point == "queued" {
@@ -1219,7 +1219,7 @@ fn a_crash_at_any_step_of_a_leave_is_continued_or_harmless() {
         let mut rows = w.e.sent();
         if point == "confirmed" || point == "erased" {
             let b = w.n_takes(&rows, NOW + 1000);
-            w.e.eng.cfg.crash = Some(CrashAt::Leave(w.e.eng.crash_n[4] + if point == "confirmed" { 1 } else { 2 }));
+            w.e.eng.cfg.crash = Some(CrashAt::Leave(w.e.eng.crash_n[10] + if point == "confirmed" { 1 } else { 2 }));
             assert!(w.e.gets(&b));
             w.e.step(NOW + 2000);
         }
