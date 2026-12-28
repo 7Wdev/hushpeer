@@ -100,26 +100,33 @@ enum Cmd {
     Shutdown,
 }
 
-/// How many urgent frames of each link were given to `ManagerHandle::send_urgent` and are not
-/// written yet. A link that has none, or is gone, has no entry.
+/// How many frames of each link were given to `ManagerHandle::send_urgent` and to `send`, and are
+/// not written yet. A link that has none, or is gone, has no entry.
 #[derive(Clone, Default)]
-struct Waiting(Arc<std::sync::Mutex<HashMap<LinkId, usize>>>);
+struct Waiting(Arc<std::sync::Mutex<HashMap<LinkId, [usize; 2]>>>);
+
+const URGENT: usize = 0;
+const NORMAL: usize = 1;
 
 impl Waiting {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<LinkId, usize>> {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<LinkId, [usize; 2]>> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn add(&self, id: LinkId) {
-        *self.map().entry(id).or_default() += 1;
+    fn add(&self, id: LinkId, kind: usize) {
+        self.map().entry(id).or_default()[kind] += 1;
+    }
+
+    fn of(&self, id: LinkId, kind: usize) -> usize {
+        self.map().get(&id).map_or(0, |n| n[kind])
     }
 
     /// One frame was written, or found no link.
-    fn done(&self, id: LinkId) {
+    fn done(&self, id: LinkId, kind: usize) {
         let mut m = self.map();
         if let Some(n) = m.get_mut(&id) {
-            *n -= 1;
-            if *n == 0 {
+            n[kind] = n[kind].saturating_sub(1);
+            if *n == [0, 0] {
                 m.remove(&id);
             }
         }
@@ -141,22 +148,30 @@ pub struct ManagerHandle {
 
 impl ManagerHandle {
     pub fn send(&self, id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]>) {
-        let _ = self.cmd.send(Cmd::Send(id, ToWriter::Normal(plain)));
+        self.waiting.add(id, NORMAL);
+        if self.cmd.send(Cmd::Send(id, ToWriter::Normal(plain))).is_err() {
+            self.waiting.done(id, NORMAL);
+        }
     }
     /// As `send`, ahead of the link's queued non-urgent frames (M4 latency pass, stand-in
     /// 2026-12-03; provisional for orch): for small control messages whose delay costs latency,
     /// such as a relayed circuit's set-up. Frames of one kind keep their order.
     pub fn send_urgent(&self, id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]>) {
-        self.waiting.add(id);
+        self.waiting.add(id, URGENT);
         if self.cmd.send(Cmd::Send(id, ToWriter::Urgent(plain))).is_err() {
-            self.waiting.done(id);
+            self.waiting.done(id, URGENT);
         }
     }
     /// How many frames given to `send_urgent` wait for link `id`: 0 when there is no such link. The
     /// queue has no bound of its own, and a peer that reads nothing never empties it, so whoever
     /// answers a peer's questions looks here first (the Stand-in, issue #1, 8129323754).
     pub fn urgent_waiting(&self, id: LinkId) -> usize {
-        self.waiting.map().get(&id).copied().unwrap_or(0)
+        self.waiting.of(id, URGENT)
+    }
+    /// The same for the frames given to `send`: whoever has more to send holds it back meanwhile
+    /// (M4 §5).
+    pub fn waiting(&self, id: LinkId) -> usize {
+        self.waiting.of(id, NORMAL)
     }
     /// Sends `plains` in order, behind every other frame queued on the link, also those queued
     /// later (M5a §6.1: backup pieces never hold up a message). When the last one has gone,
@@ -723,7 +738,8 @@ impl State {
                         Err(mpsc::error::TryRecvError::Disconnected) => open = false,
                     }
                 }
-                let urgent = !q.urgent.is_empty();
+                // as `pop` takes them; the low ones have their own `LowSent`
+                let kind = if !q.urgent.is_empty() { Some(URGENT) } else { (!q.normal.is_empty()).then_some(NORMAL) };
                 let Some((p, last_low)) = q.pop() else {
                     if !open {
                         break;
@@ -739,8 +755,8 @@ impl State {
                     ok = false;
                     break;
                 }
-                if urgent {
-                    waiting.done(id);
+                if let Some(kind) = kind {
+                    waiting.done(id, kind);
                 }
                 if last_low {
                     let _ = wev.send(LinkEvent::LowSent { id });
@@ -902,10 +918,14 @@ impl State {
                 c = cmd.recv() => match c {
                     None | Some(Cmd::Shutdown) => break,
                     Some(Cmd::Send(id, f)) => {
-                        let urgent = matches!(f, ToWriter::Urgent(_));
+                        let kind = match f {
+                            ToWriter::Urgent(_) => Some(URGENT),
+                            ToWriter::Normal(_) => Some(NORMAL),
+                            ToWriter::Low(_) => None,
+                        };
                         let taken = self.links.get(&id).and_then(|e| e.tx.as_ref()).is_some_and(|tx| tx.send(f).is_ok());
-                        if urgent && !taken {
-                            self.waiting.done(id);
+                        if let Some(kind) = kind.filter(|_| !taken) {
+                            self.waiting.done(id, kind);
                         }
                     }
                     Some(Cmd::Close(id)) => {

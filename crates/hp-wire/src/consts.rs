@@ -41,6 +41,9 @@ pub const NODE_KEY_ROTATION_LAN: Duration = secs(15 * MIN);
 /// QUIC link timers (M3 spec §2.4.2, §2.7).
 pub const LINK_CONNECT_TIMEOUT: Duration = secs(10);
 pub const LINK_IDLE_TIMEOUT: Duration = secs(30);
+/// The node takes no more from its router for a link while so many of its frames wait (M4 §5): more
+/// than a second's worth on a link of 2 Mbit/s. An implementation constant.
+pub const LINK_FRAMES_WAIT_MAX: usize = 256;
 pub const LINK_KEEPALIVE: Duration = secs(10);
 pub const LINK_DIAL_BACKOFF: Duration = secs(3);
 pub const LINK_RECONNECT_MAX: Duration = secs(30);
