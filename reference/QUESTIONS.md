@@ -1541,3 +1541,22 @@ Where the text doesn't settle the bytes, with the reading the reference takes un
   - Invite prekeys only of the invites in section 5. The vector has only open invites and states 1 and 2 of mailboxes.
 - **Q-BR-23, contact names.** *Reading:* the stored, normalised UTF-8, 0 to 64 B; a nickname of 0 B is none. Device ids in the stored order, distinct and not zero.
 - **Q-BR-24, a size the text gives** (an observation, no question). §6.3 says "an 8-device object is about 94 KB in 14 pieces". With `PREKEY_RECORD_LEN` = 6 860 and the longest manifest (31 705 B, M0), the sealed object is 86 663 B, 13 pieces. 14 would need about 7 KB more.
+
+## M4 §15.15, the exchange that proves every link (`claude/m5a-bind-exchange` `6edb8bd`, docs only, 2026-12-28)
+
+Q-LB-n. The reference builds on the readings below until orch rules.
+- **Q-LB-1, the frame.** M3 §6.7 says a `Flow` frame's body is "the 400 B envelope, without a cover, plus zeros". M0 §6.1 has link frame type `0x04` "flow data" with `len` `1..=cap`, and `body[len..cap]` all zero. M4 §5 says "Flow frames (§4.7) use the M3 `Frame::Flow` body with a 1-byte `flow_type` (0x01 open, 0x02 data, 0x03 resume, 0x04 end)".
+  - *Reading:* the exchange's frame is `ver 0x01 ‖ type 0x04 ‖ flags 0 ‖ len = 400 ‖ envelope ‖ zeros to cap`, with no `flow_type` byte: that byte is for M4's reliable flows. The vector gives the plaintext of an M frame (1 008 B) and of an S frame (496 B). The link's AEAD isn't in it.
+  - *Question:* is `len` 400, or `cap` with zeros as body bytes? Either way the plaintext is the same, but not the `len` field. And is there a `flow_type`?
+- **Q-LB-2, the device message.** *Reading:* Inline (`dtype 0x01`, flags 0), with the content object `ver 0x01 ‖ ctype 0x14 ‖ sent_ms 0 ‖ parent_count 0 ‖ payload_len 17 ‖ kind ‖ value`. That's M1b §7.1 with a binding as content, not M3's Ephemeral.
+  - *A conflict seen on the way:* M3 §4 and §6.7 give `DeviceMessage dtype 0x03 Ephemeral`, while M1b §7.1 has `0x03` as Ack. One of them is wrong.
+- **Q-LB-3, which session.** *Reading:* the one in use with that device (M1b §3.7 rule 1). The binding is that session's next ratchet message, with pieces as M1b §7.3 says. The vector's session is set up by an M1 script given in the inputs, and answered once both ways.
+- **Q-LB-4, M1b §3.7 and a binding.** A binding in a `Flow` frame uses a message key.
+  - *Reading:* it counts as a message for rule 5 (`PN + Ns`). It counts as an envelope carried for rule 4, but no setup copy goes with it, since fragments are never taken from a `Flow` frame (M3 §6.7). Copies wait for the next bundle or tick.
+  - *Question:* or does it count for rule 4 not at all?
+- **Q-LB-5, the value.** *Reading:* the sender uses its own role's key (0 if it dialed) and its own ids. The receiver computes the other role's value with the ids of the session's peer device. `keyed_hash(…)[..16]` is the first 16 B of the 32 B output.
+- **Ruled (orch, 2026-12-28):** 1, 2, 3 and 5 as read.
+  - 1: in the app the exchange goes as M frames only. A made-up frame has the same header and `len`, and a body of `0x11` and 399 random bytes.
+  - 2: Ephemeral is `dtype 0x05`; M3 §4 and §6.7 are wrong, and M1b §7.1 lacks it. Both get corrected.
+  - 4: rule 4 never applies. A real offer or answer goes only in an established session; for rule 5 it counts as any envelope.
+  - The vector has two cases: the session started by the dialer, and by the acceptor.
