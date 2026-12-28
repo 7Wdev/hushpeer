@@ -9,7 +9,7 @@ fn events(keep: &mut Keep) -> Vec<NetEvent> {
 }
 
 fn sent(a: &Actor<Quiet>, link: LinkId) -> u16 {
-    a.netlinks[&link].seq.into()
+    a.netlinks[&link].seq
 }
 
 fn pieces(n: u8, from: u8) -> Vec<([u8; 8], Vec<u8>)> {

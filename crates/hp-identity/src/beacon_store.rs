@@ -52,7 +52,9 @@ fn contents(store: &Store, account: &Account) -> Result<Option<ManifestObject>> 
 
 /// The stored object, with the digest of what it holds.
 fn stored(store: &Store) -> Result<Option<(OwnObject, [u8; 32])>> {
-    let row: Option<(i64, Vec<u8>, Vec<u8>, Vec<u8>)> =
+    // manifest_version, content_hash, key_sealed, object
+    type Row = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
+    let row: Option<Row> =
         store.conn().query_row("SELECT manifest_version, content_hash, key_sealed, object FROM beacon_object WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
     let Some((version, content, key, object)) = row else { return Ok(None) };
     let key = store.sealer().open("beacon_object", "key_sealed", ROW, &key)?;

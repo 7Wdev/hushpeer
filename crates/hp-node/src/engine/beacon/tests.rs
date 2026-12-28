@@ -17,7 +17,7 @@ const HOUR: u64 = 60 * MIN;
 #[derive(Default)]
 struct Net {
     items: BTreeMap<[u8; 32], (i64, Vec<u8>)>,
-    parked: BTreeMap<u8, Vec<([u8; 8], Vec<u8>)>>,
+    parked: BTreeMap<u8, Pieces>,
     /// The anchors that don't answer.
     down: Vec<u8>,
     /// How many keys each device has read, items put, and pieces asked.
@@ -117,7 +117,10 @@ fn devices(m: &Manifest) -> Vec<[u8; 16]> {
     m.devices.iter().map(|d| d.device_id).collect()
 }
 
-fn alerts(n: &mut Node) -> Vec<(Vec<[u8; 16]>, Vec<[u8; 16]>)> {
+/// The devices added and removed, of each alert.
+type Alert = (Vec<[u8; 16]>, Vec<[u8; 16]>);
+
+fn alerts(n: &mut Node) -> Vec<Alert> {
     let ids = |v: Vec<api::DeviceId>| v.into_iter().map(|d| d.0).collect();
     std::iter::from_fn(|| n.evr.try_recv().ok()).filter_map(|e| if let Event::AccountChangedElsewhere { added, removed } = e { Some((ids(added), ids(removed))) } else { None }).collect()
 }
