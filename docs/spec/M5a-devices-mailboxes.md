@@ -1157,7 +1157,7 @@ R does not have the contacts' manifests or prekey records, and contacts do not k
    - R can now message every contact, online or not. Its first message to a device sets up an M1b session from the stored prekey record.
    - A contact whose beacon is not found (its devices have been offline longer than an epoch) is pulled again when it writes, and gets the push below.
    - **As built** (steps 2, 4 and 5; `hp-node::engine::beacon`, `hp-identity::beacon_store`, `hp-net::node::beacon`; what the text above leaves open is *provisional, for orch*):
-     - *Order.* The anchors get the object's pieces before a beacon names it, and nothing is published before there is an anchor. The pieces of the object before it stay for 10 minutes more, for whoever read the older item.
+     - *Order.* The anchors get the object's pieces before a beacon names it, and nothing is published before there is an anchor. A relay takes no anchors (M4 §6.2), so an account whose devices are all relays publishes no beacon (open, for orch). The pieces of the object before it stay for 10 minutes more, for whoever read the older item.
      - *One object for each change.* `beacon_object` (§7.7) keeps the object over a stop. It is made anew only when the manifest or an own prekey record changes, and not while an own device's record is missing here.
      - *Several own devices* each make an object of the same contents, under their own random keys. All take the one with the lower hash as soon as they read it, so a contact fetches one object, not one for each device.
      - *`seq`* is the higher of the time in seconds and the highest number found + 1.
