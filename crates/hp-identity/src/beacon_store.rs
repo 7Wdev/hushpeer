@@ -236,3 +236,22 @@ pub fn elsewhere(held: &Manifest, seen: &Manifest, me: &[u8; 16]) -> Option<Else
 pub fn same_object(a: &ObjectRef, b: &ObjectRef) -> bool {
     bool::from(a.object_hash.ct_eq(&b.object_hash))
 }
+
+/// The secret that this account shares with each contact (M5a §6.3, `reintro_secret`): of every proven
+/// one that is not blocked and has one. A row that does not open is left out.
+pub fn reintro_secrets(store: &Store) -> Result<Vec<([u8; 32], SecretKey32)>> {
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = {
+        let mut st = store.conn().prepare(
+            "SELECT account_id, reintro_secret_sealed FROM contact WHERE provisional = 0 AND reintro_secret_sealed IS NOT NULL \
+             AND account_id NOT IN (SELECT account_id FROM blocklist) ORDER BY rowid",
+        )?;
+        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        it.collect::<core::result::Result<_, _>>()?
+    };
+    let open = |(a, s): &(Vec<u8>, Vec<u8>)| {
+        let a: [u8; 32] = a.as_slice().try_into().ok()?;
+        let k = store.sealer().open_array::<32>("contact", "reintro_secret_sealed", &a, s).ok()?;
+        Some((a, SecretKey32::from_bytes(*k.expose_secret())))
+    };
+    Ok(rows.iter().filter_map(open).collect())
+}

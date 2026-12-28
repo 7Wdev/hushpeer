@@ -29,6 +29,7 @@ pub struct Session {
     /// Alice (A2B) or Bob.
     pub a2b: bool,
     pub status: Status,
+    /// `TH`, the setup's transcript hash (M1b §3.2 step 9).
     pub session_ad: [u8; 32],
     pub created_ms: u64,
     pub last_recv_ms: u64,

@@ -1231,6 +1231,8 @@ A probe made without the secret matches nothing, so C's silence tells the prober
 **`reintro_secret`.** A 32-byte secret per pair of accounts, known only to those two accounts:
 
 - Both sides derive it locally, with no wire change, from the session set up by the **contact request that created the contact** (the request's setup, on the joiner's side and on the inviter's): `reintro_secret = derive_key(REINTRO_SECRET, S ‖ TH)`, where `S` and `TH` are that setup's 128-byte output and its transcript hash (M1b §3.2 step 9 for Alice, the same values on Bob's side). A contact made again later (after a removal or an unblock, by a new request) gets a new `reintro_secret` from its new request.
+- *As built (2026-12-28):* the inviter takes it when it opens the request; it waits with the request on a reusable link, stands with the unproven contact, and goes to the contact when the claim is proven (M1a §6.9). The joiner keeps one for each request it sends (`join_secret`, §7.7), since a link that is opened again makes a new request while the inviter may have accepted the one before. The contact gets that of the newest request that was answered, with the inviter's address key set and before the own other devices hear of the contact. A request that is only sent again is the same setup, and so has the same secret. *Provisional, for orch:* if one side still had the other as a contact, the new request's secret takes the old one's place there. That side's own other devices keep the old one, since a stored `ContactAdded` is not made again; they find a restored account by its beacon.
+- Until 2026-12-28 nothing made it: a contact from before has none, on any branch.
 - It is stored sealed in the `contact` row on both sides (§7.7), carried to the account's other devices in the `ContactAdded` sync op and in the link transfer, and kept in backup V2.
 - Contacts made before migration 8 (test accounts only so far, M4c decision 2) have none. They get no notice and no handshake, and still find the account by its beacon.
 
@@ -1558,6 +1560,8 @@ None of the HLD §17 constants changes. New ones: the owner decided those marked
 ```sql
 ALTER TABLE device_self ADD COLUMN label TEXT;
 ALTER TABLE contact ADD COLUMN reintro_secret_sealed BLOB;   -- §6.3; NULL for contacts made before migration 8
+CREATE TABLE join_secret (id INTEGER PRIMARY KEY AUTOINCREMENT, inviter_account BLOB NOT NULL CHECK (length(inviter_account) = 32),   -- §6.3 (in place, 2026-12-28): the joiner's reintro_secret of each
+  setup_id BLOB NOT NULL UNIQUE CHECK (length(setup_id) = 16), secret_sealed BLOB NOT NULL, ver INTEGER NOT NULL DEFAULT 1);   -- request not answered yet, at most 4 for an inviter; sealed as its contact column
 ALTER TABLE contact ADD COLUMN claimed_account_id BLOB CHECK (claimed_account_id IS NULL OR length(claimed_account_id) = 32);   -- M1a §6.9 (in place, 2026-12-24): the account an unproven contact claims to be
 CREATE TABLE held_content (          -- M1a §6.9 (in place): what an unproven session brought, until its claim is proven
   session_id BLOB NOT NULL REFERENCES session(session_id) ON DELETE CASCADE, n INTEGER NOT NULL,   -- n: the order of arrival

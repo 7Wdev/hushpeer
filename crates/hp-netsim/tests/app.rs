@@ -265,6 +265,9 @@ fn invite_and_chat_over_the_simulated_internet() {
     b.wait(60, "A's message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "hello B").then_some(()));
     b.tx.send(Command::SendText { conv: cb, text: "hello A".into(), reply_to: None, preview: None });
     a.wait(60, "B's message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "hello A").then_some(()));
+    // M5a §6.3: both have made the same secret of that request, for a restore's push
+    let secret = |n: &mut App| n.until_store(60, "the shared secret", |s| hp_identity::beacon_store::reintro_secrets(s).ok()?.first().map(|(_, k)| *k.expose_secret()));
+    assert_eq!(secret(&mut a), secret(&mut b));
 }
 
 /// Two engines become contacts over the internet; B anchors at a relay R, then goes offline.
@@ -1941,4 +1944,68 @@ fn mailbox_m2_the_owner_returns_through_another_anchor_and_collects_from_its_mai
 #[ignore = "heavy: about 5 min in a release build; run as the comment above says"]
 fn mailbox_m1_the_owner_collects_from_its_mailbox_alone() {
     mailbox_delivery("m1a", Back::Alone);
+}
+
+/// M5a §6.3: both ends of a join hold the same `reintro_secret`, by a reusable link and by a single-use
+/// one, and also when the joiner opens a reusable link again after its request went out: that makes a
+/// second request, and the inviter may have accepted the first. (A single-use link opened again so has
+/// no join at all: the inviter answers the first request only, under a tag not listened on any more.)
+#[test]
+fn both_ends_of_a_join_hold_the_same_secret() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 231), None);
+    let nat = |last: u8| behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, last));
+    let hosts = [nat(81), nat(82), nat(83), nat(84)];
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut r = App::start("rs-relay", &world, &store, hr, true, 9);
+    let mut a = App::start("rs-a", &world, &store, hosts[0], false, 1);
+    let mut js: Vec<App> = (1..4u64).map(|i| App::start(&format!("rs-j{i}"), &world, &store, hosts[i as usize], false, 1 + i)).collect();
+    accounts(&mut [&mut r, &mut a], &["R", "A"]);
+    accounts(&mut js.iter_mut().collect::<Vec<_>>(), &["J1", "J2", "J3"]);
+    a.wait(120, "A registered at an anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:")).then_some(()));
+    let a_id = a.peek(|s| hp_identity::Account::load(s).unwrap().account_id);
+    let secret = |n: &App, of: &[u8; 32]| n.peek(|s| hp_identity::beacon_store::reintro_secrets(s).unwrap().into_iter().find(|(x, _)| x == of).map(|(_, k)| *k.expose_secret()));
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, j) in js.iter_mut().enumerate() {
+        let (reusable, twice) = (i < 2, i % 2 == 1);
+        let j_id = j.peek(|s| hp_identity::Account::load(s).unwrap().account_id);
+        a.log.clear();
+        a.tx.send(Command::CreateInvite { reusable });
+        let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+        j.tx.send(Command::OpenInvite { link: link.clone() });
+        if twice {
+            j.until_store(120, "the request is out", |s| s.conn().query_row("SELECT 1 FROM joining WHERE state >= 2", [], |_| Ok(())).ok());
+            j.tx.send(Command::OpenInvite { link });
+        }
+        let end = Instant::now() + Duration::from_secs(300);
+        let both = loop {
+            while let Some(e) = a.rx.recv_timeout(Duration::from_millis(200)) {
+                if let Event::ContactRequest { id, .. } = &e {
+                    a.tx.send(Command::AnswerRequest { id: *id, accept: true });
+                }
+                a.log.push(e);
+            }
+            let both = (secret(&a, &j_id), secret(j, &a_id));
+            if both.0.is_some() && both.1.is_some() {
+                break both;
+            }
+            assert!(Instant::now() < end, "reusable {reusable}, twice {twice}: {:?}", (both.0.is_some(), both.1.is_some()));
+            std::thread::sleep(Duration::from_secs(1));
+        };
+        // a second request can be answered after the first: what stands in the end counts
+        let mut both = both;
+        for _ in 0..if twice { 30 } else { 5 } {
+            while let Some(e) = a.rx.recv_timeout(Duration::from_millis(200)) {
+                if let Event::ContactRequest { id, .. } = &e {
+                    a.tx.send(Command::AnswerRequest { id: *id, accept: true });
+                }
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            both = (secret(&a, &j_id), secret(j, &a_id));
+        }
+        assert!(both.0 == both.1, "reusable {reusable}, twice {twice}: not the same");
+        assert!(seen.insert(both.0), "each contact has one of its own");
+    }
 }

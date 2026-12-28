@@ -11,7 +11,7 @@ use hp_wire::consts::{
     AKS_HELD_KEYS_MAX, DEVICE_ID_LEN, KEY_ROTATION_BATCH, MAILBOXES_MAX, INVITE_LIFETIME, MAILBOX_QUOTA_PER_OWNER, OWN_ADDRESS_KEY_SET_LEN, REQUEST_INBOX_BYTES, REQUEST_INBOX_MAX, REQUEST_KNOWN_MAX, REQUEST_WORK_BASE, REUSABLE_PREKEY_GRACE,
     REUSABLE_PREKEY_ROTATION, SPK_GRACE, SPK_ROTATION, UNPROVEN_PER_ACCOUNT_MAX, XWH_PUBLIC_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };
-use hp_wire::{AddressKeySet, ContactRequest, OwnAddressKeySet, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody};
+use hp_wire::{AddressKeySet, ContactRequest, OwnAddressKeySet, DeviceEntry, Invite, InviteBundle, InviteKind, InviteSeed, Manifest, RequestBody, SecretKey32};
 use hp_wire::devrecord::StateItem;
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
@@ -1196,6 +1196,9 @@ pub struct OpenedSetup {
     /// `session_id` and `setup_id` derived from the setup (M1b §3.6, §12).
     pub session_id: [u8; 16],
     pub setup_id: [u8; 16],
+    /// `reintro_secret` of the setup (M5a §6.3, [`crate::beacon::reintro_secret`]): the requester has
+    /// the same one.
+    pub reintro_secret: SecretKey32,
 }
 
 /// The session layer's half of request processing (implemented by `hp-session` in M1b).
@@ -1268,9 +1271,10 @@ fn is_blocked(store: &Store, account_id: &[u8; 32]) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// Stored request material: `u16 len ‖ body ‖ device_id ‖ dik_pub ‖ session_id ‖ setup_id ‖ u32 len ‖ session_state`.
+/// Stored request material: `u16 len ‖ body ‖ device_id ‖ dik_pub ‖ session_id ‖ setup_id ‖ u32 len ‖ session_state ‖
+/// reintro_secret`.
 fn pack_request(o: &OpenedSetup) -> Vec<u8> {
-    let mut v = Vec::with_capacity(2 + o.body.len() + 48 + XWING_PUBLIC_KEY_LEN + 4 + o.session_state.len());
+    let mut v = Vec::with_capacity(2 + o.body.len() + 48 + XWING_PUBLIC_KEY_LEN + 4 + o.session_state.len() + 32);
     v.extend_from_slice(&(o.body.len() as u16).to_be_bytes());
     v.extend_from_slice(&o.body);
     v.extend_from_slice(&o.device_id);
@@ -1279,6 +1283,7 @@ fn pack_request(o: &OpenedSetup) -> Vec<u8> {
     v.extend_from_slice(&o.setup_id);
     v.extend_from_slice(&(o.session_state.len() as u32).to_be_bytes());
     v.extend_from_slice(&o.session_state);
+    v.extend_from_slice(o.reintro_secret.expose_secret());
     v
 }
 
@@ -1287,6 +1292,7 @@ struct Unpacked {
     dik_pub: Vec<u8>,
     ids: ([u8; 16], [u8; 16]),
     session_state: Vec<u8>,
+    reintro_secret: SecretKey32,
 }
 
 fn unpack_request(v: &[u8]) -> Result<Unpacked> {
@@ -1303,7 +1309,8 @@ fn unpack_request(v: &[u8]) -> Result<Unpacked> {
     let sl = u32::from_be_bytes(arr(v.get(p..p + 4).ok_or_else(bad)?, "len")?) as usize;
     p += 4;
     let session_state = v.get(p..p + sl).ok_or_else(bad)?.to_vec();
-    Ok(Unpacked { device_id, dik_pub, ids: (sid, setup), session_state })
+    let reintro_secret = SecretKey32::from_bytes(arr(v.get(p + sl..).ok_or_else(bad)?, "reintro_secret")?);
+    Ok(Unpacked { device_id, dik_pub, ids: (sid, setup), session_state, reintro_secret })
 }
 
 /// Creates a provisional contact and its session in `tx` (M1a §6.9), under a random account id of
@@ -1311,17 +1318,20 @@ fn unpack_request(v: &[u8]) -> Result<Unpacked> {
 /// contact may be (orch, 8005696475). [`settle_claims`] puts them there once a manifest proves the
 /// claim. At most `UNPROVEN_PER_ACCOUNT_MAX` for one claimed account: the oldest goes.
 #[allow(clippy::too_many_arguments)]
-fn create_provisional(tx: &Transaction<'_>, seal: &ColumnSealer, rng: &mut dyn CryptoRng, requester_id: &[u8; 32], reply_key: &[u8; 32], name: &str, invite_id: i64, device_id: &[u8; 16], dik_pub: &[u8], ids: ([u8; 16], [u8; 16]), session_state: &[u8], now_ms: u64) -> Result<[u8; 16]> {
+fn create_provisional(tx: &Transaction<'_>, seal: &ColumnSealer, rng: &mut dyn CryptoRng, requester_id: &[u8; 32], reply_key: &[u8; 32], name: &str, invite_id: i64, device_id: &[u8; 16], dik_pub: &[u8], ids: ([u8; 16], [u8; 16]), session_state: &[u8], reintro_secret: &SecretKey32, now_ms: u64) -> Result<[u8; 16]> {
     let (sid, setup_id) = ids;
     let claims = claims_of(tx, requester_id)?;
     for old in claims.iter().take((claims.len() + 1).saturating_sub(UNPROVEN_PER_ACCOUNT_MAX as usize)) {
         drop_contact_in(tx, &old.contact)?;
     }
     let contact = *SecretBytes::<32>::random(rng).expose_secret();
+    // sealed for the claimed account already: nothing uses it before the claim is proven, and
+    // `prove_in` moves it there as it is
+    let reintro = seal.seal(rng, "contact", REINTRO, requester_id, reintro_secret.expose_secret())?;
     tx.execute(
-        "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, origin_invite, added_ms, claimed_account_id) \
-         VALUES (?1, ?2, ?3, 0, 1, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![&contact[..], name, skeleton(name), (now_ms + ms_of(INVITE_LIFETIME)) as i64, &device_id[..], &dik_hash(dik_pub)[..], invite_id, now_ms as i64, &requester_id[..]],
+        "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, provisional_until_ms, claimed_device_id, claimed_dik_hash, origin_invite, added_ms, claimed_account_id, reintro_secret_sealed) \
+         VALUES (?1, ?2, ?3, 0, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![&contact[..], name, skeleton(name), (now_ms + ms_of(INVITE_LIFETIME)) as i64, &device_id[..], &dik_hash(dik_pub)[..], invite_id, now_ms as i64, &requester_id[..], reintro],
     )?;
     let sealed = seal.seal(rng, "session", "state_sealed", &sid, session_state)?;
     tx.execute(
@@ -1332,6 +1342,47 @@ fn create_provisional(tx: &Transaction<'_>, seal: &ColumnSealer, rng: &mut dyn C
     let key = SecretBytes::from_array(*reply_key);
     put_route_in(tx, seal, rng, &contact, &hp_crypto::reply_tag(&key), &CoverKey::undated(CoverKind::Reply, &key), now_ms + ROUTE_MS)?;
     Ok(sid)
+}
+
+/// The column of `contact` that holds `reintro_secret` (M5a §6.3).
+const REINTRO: &str = "reintro_secret_sealed";
+
+/// The joiner's `reintro_secret` of the request with setup `setup_id`, which goes out now. It waits in
+/// `join_secret`, sealed as it will stand in the inviter's `contact` row, until that request is answered
+/// ([`take_join_secret`]).
+///
+/// One for each request, since a link that is opened again makes another one: the inviter may have
+/// accepted the one before, and only the one that it answered counts.
+pub fn keep_join_secret(store: &mut Store, inviter: &[u8; 32], setup_id: &[u8; 16], secret: &SecretKey32, rng: &mut dyn CryptoRng) -> Result<()> {
+    let sealed = store.sealer().seal(rng, "contact", REINTRO, inviter, secret.expose_secret())?;
+    txn(store, |tx, _| {
+        tx.execute("INSERT INTO join_secret (inviter_account, setup_id, secret_sealed) VALUES (?1, ?2, ?3)", params![&inviter[..], &setup_id[..], sealed])?;
+        // whoever opens a link again and again leaves no more than these
+        tx.execute(
+            "DELETE FROM join_secret WHERE inviter_account = ?1 AND id NOT IN (SELECT id FROM join_secret WHERE inviter_account = ?1 ORDER BY id DESC LIMIT 4)",
+            [&inviter[..]],
+        )?;
+        Ok(())
+    })
+}
+
+/// Contact `account` gets the secret of the newest request to it that was answered: the one whose
+/// session is not `initiated` any more. The inviter has that one from the same request. The older ones
+/// go; one that is still unanswered stays, since its answer may come.
+///
+/// Called when the contact is made and at every answer of the inviter with its key set. Without a
+/// contact or an answered request it changes nothing.
+pub fn take_join_secret(tx: &Transaction<'_>, account: &[u8; 32]) -> core::result::Result<(), hp_store::sql::Error> {
+    let newest: Option<i64> = tx.query_row(
+        "SELECT max(j.id) FROM join_secret j JOIN session s ON s.setup_id = j.setup_id WHERE j.inviter_account = ?1 AND s.status <> 1",
+        [&account[..]],
+        |r| r.get(0),
+    )?;
+    let Some(id) = newest else { return Ok(()) };
+    if tx.execute("UPDATE contact SET reintro_secret_sealed = (SELECT secret_sealed FROM join_secret WHERE id = ?1) WHERE account_id = ?2", params![id, &account[..]])? > 0 {
+        tx.execute("DELETE FROM join_secret WHERE inviter_account = ?1 AND id <= ?2", params![&account[..], id])?;
+    }
+    Ok(())
 }
 
 /// How long an interim route is used at most (M3 §5.6).
@@ -1463,7 +1514,7 @@ pub fn process_request_in(store: &mut Store, account: &Account, request: &[u8], 
     // 7. single-use: first valid wins
     if req.kind == InviteKind::SingleUse {
         let sid = txn(store, |tx, seal| {
-            let sid = create_provisional(tx, seal, rng, &body.requester_id, &body.reply_key, &name, invite_id, &opened.device_id, &opened.dik_pub[..], (opened.session_id, opened.setup_id), &opened.session_state, now_ms)?;
+            let sid = create_provisional(tx, seal, rng, &body.requester_id, &body.reply_key, &name, invite_id, &opened.device_id, &opened.dik_pub[..], (opened.session_id, opened.setup_id), &opened.session_state, &opened.reintro_secret, now_ms)?;
             tx.execute(
                 "INSERT INTO invite_used (invite_id, requester_id, dik_hash, request_id, reply, used_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![invite_id, &body.requester_id[..], &dh[..], &request_id[..], &opened.ack, now_ms as i64],
@@ -1655,7 +1706,7 @@ pub fn accept_request_in(store: &mut Store, request_id: &[u8; 16], now_ms: u64, 
     let bl = usize::from(u16::from_be_bytes(arr(v.get(..2).ok_or_else(bad)?, "len")?));
     let reply_key = RequestBody::decode(v.get(2..2 + bl).ok_or_else(bad)?, InviteKind::Reusable)?.reply_key;
     let sid = txn(store, |tx, seal| {
-        let sid = create_provisional(tx, seal, rng, &requester, &reply_key, &name, invite_id, &u.device_id, &u.dik_pub, u.ids, &u.session_state, now_ms)?;
+        let sid = create_provisional(tx, seal, rng, &requester, &reply_key, &name, invite_id, &u.device_id, &u.dik_pub, u.ids, &u.session_state, &u.reintro_secret, now_ms)?;
         tx.execute("DELETE FROM request WHERE request_id = ?1", [&request_id[..]])?;
         // M5a §4.2: it leaves the other own devices' lanes (opkinds)
         crate::syncstore::request_done_in(tx, request_id, now_ms)?;
@@ -1804,7 +1855,8 @@ fn settle_claims_in(store: &mut Store, account: Option<&[u8; 32]>, of: Option<(&
 /// Unproven contact `c` becomes the account it claims: a new final contact, or, if that account is
 /// one already, a device more of it. Its session, its rows not yet sent and what is known of its
 /// device go with it. What stood in the conversation here under the old id (the link bindings)
-/// goes: the session layer gives it the new one.
+/// goes: the session layer gives it the new one. The `reintro_secret` of the request takes the place
+/// of a held contact's: the requester has made the contact anew, and has no other one.
 fn prove_in(tx: &Transaction<'_>, c: &Claim, device: &[u8; DEVICE_ID_LEN]) -> Result<Proven> {
     let (from, to) = (&c.contact[..], &c.account[..]);
     let done = |held| Proven { from: c.contact, to: c.account, device: *device, held };
@@ -1817,10 +1869,10 @@ fn prove_in(tx: &Transaction<'_>, c: &Claim, device: &[u8; DEVICE_ID_LEN]) -> Re
     // a contact held already keeps its name; the new device's identity is still under way through
     // the link (`UNDER_WAY`)
     tx.execute(
-        "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, origin_invite, added_ms) \
-         SELECT ?2, display_name, name_skeleton, 0, 0, origin_invite, added_ms FROM contact WHERE account_id = ?1 \
+        "INSERT INTO contact (account_id, display_name, name_skeleton, verified, provisional, origin_invite, added_ms, reintro_secret_sealed) \
+         SELECT ?2, display_name, name_skeleton, 0, 0, origin_invite, added_ms, reintro_secret_sealed FROM contact WHERE account_id = ?1 \
          ON CONFLICT (account_id) DO UPDATE SET provisional = 0, provisional_until_ms = NULL, claimed_device_id = ?3, claimed_dik_hash = NULL, \
-         claimed_account_id = NULL, origin_invite = excluded.origin_invite",
+         claimed_account_id = NULL, origin_invite = excluded.origin_invite, reintro_secret_sealed = coalesce(excluded.reintro_secret_sealed, reintro_secret_sealed)",
         params![from, to, &device[..]],
     )?;
     tx.execute("UPDATE session SET peer_account_id = ?2 WHERE peer_account_id = ?1", params![from, to])?;
@@ -2049,6 +2101,8 @@ pub fn accept_contact_aks(store: &mut Store, account_id: &[u8; 32], name: &str, 
             "INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (account_id) DO NOTHING",
             params![&account_id[..], n, skeleton(&n), now_ms as i64],
         )?;
+        // before the own other devices are told of the contact
+        take_join_secret(tx, account_id)?;
         tx.execute(
             "INSERT INTO address_key_set (account_id, aks_version, manifest_version, from_device, effective_epoch, intro_permitted, keys_sealed, received_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -2362,6 +2416,7 @@ pub fn joins_under_way(conn: &Connection) -> Result<Vec<([u8; 32], JoinOut)>> {
 /// block's own transaction: its row, the outbox rows of its request and to the inviter, the first
 /// messages waiting (M4 §15.21) and the route to the invite's tag. Joining later takes a new invite.
 pub(crate) fn end_join(tx: &Transaction<'_>, account_id: &[u8; 32]) -> Result<()> {
+    tx.execute("DELETE FROM join_secret WHERE inviter_account = ?1", [&account_id[..]])?;
     if tx.execute("DELETE FROM joining WHERE inviter_account = ?1 AND state < 4", [&account_id[..]])? == 0 {
         return Ok(());
     }
