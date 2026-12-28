@@ -121,7 +121,7 @@ fn strangers_make_room(p: &mut Pair, mib: u64, fill: impl Fn(&mut Pair, bool)) {
 
 #[test]
 fn what_strangers_left_makes_room_on_a_full_disk() {
-    let mut p = linked_pair("b-room", 641);
+    let mut p = linked_pair("b-strangers", 641);
     strangers_make_room(&mut p, 44, |p, on| p.m.live().store.fill_disk_for_test(on));
 }
 
@@ -131,14 +131,14 @@ fn what_strangers_left_makes_room_on_a_full_disk() {
 fn what_strangers_left_makes_room_on_a_disk_that_is_really_full() {
     let dir = std::path::PathBuf::from(std::env::var_os("HP_SMALL_DISK").expect("HP_SMALL_DISK"));
     assert!(std::env::temp_dir().starts_with(&dir), "TMPDIR must lie on it");
-    let mut p = linked_pair("b-room-real", 651);
+    let mut p = linked_pair("b-strangers-real", 651);
     strangers_make_room(&mut p, 44, |_, on| fill_disk(&dir, on));
 }
 
 /// What strangers bring finds the disk full, not the user: they make the room themselves.
 #[test]
 fn a_strangers_bundle_that_finds_the_disk_full_makes_the_room() {
-    let mut p = linked_pair("b-room2", 661);
+    let mut p = linked_pair("b-strangers2", 661);
     let (e, _) = p.ids();
     let now = p.clock.now_ms();
     p.unlink(7);
@@ -165,7 +165,7 @@ fn a_strangers_bundle_that_finds_the_disk_full_makes_the_room() {
 /// while the disk is full.
 #[test]
 fn an_emptying_that_fails_leaves_the_reserve() {
-    let mut p = linked_pair("b-room3", 671);
+    let mut p = linked_pair("b-strangers3", 671);
     let (e, _) = p.ids();
     let now = p.clock.now_ms();
     p.unlink(7);
@@ -194,7 +194,7 @@ fn an_emptying_that_fails_leaves_the_reserve() {
 /// a stranger who brings it back would make this device write without end.
 #[test]
 fn a_small_store_is_not_emptied() {
-    let mut p = linked_pair("b-room4", 681);
+    let mut p = linked_pair("b-strangers4", 681);
     let (e, _) = p.ids();
     let now = p.clock.now_ms();
     p.unlink(7);
@@ -216,7 +216,7 @@ fn a_small_store_is_not_emptied() {
 /// platform tells the free disk, not over a tenth of it. Lowered, it drops nothing.
 #[test]
 fn the_lower_cap_comes_up_again() {
-    let mut p = linked_pair("b-room5", 691);
+    let mut p = linked_pair("b-strangers5", 691);
     let platform = crate::duty::relay_quota(false);
     let mut t = p.clock.now_ms() + 1000;
     let live = p.m.live();
