@@ -1482,3 +1482,62 @@ Questions met while building the harness side. Each has a proposal; the harness 
 - M1b §6.4 names only the refusal of M5a §2.5 step 6 and "finds no place to be held".
 - **Question:** is the harness meant to differ from the node here? If not, both sides change, and the scripts with such a completion move.
 - **Ruled (orch, f003c013):** the harness isn't meant to differ. A completed setup that gives no session leaves all its fragments unseen, the last one included; `ok` and `dup` keep them seen. Padding that isn't zero, and a request that doesn't decode, keep theirs seen but for the last. Built; none of the 52 transcripts moves. The inputs of a script for it are in `reference/s8-proposed/` (`setup_no_session_script.py`).
+
+## M5a backup v2, beacon and reintroduction formats (`299e2a1`, docs only, building since 2026-12-28)
+
+Where the text doesn't settle the bytes, with the reading the reference takes until orch rules. Q-BR-n.
+
+**Beacon and manifest object (M5a §6.3 step 2, §7.4)**
+- **Q-BR-1, the blinding factor.** `h = H(IDENTITY_BEACON_BLIND ‖ addr_key ‖ BK_pub ‖ epoch)`.
+  - *Reading:* as M0 §4.3 for presence: `h_raw = derive_key("hushpeer/v1/identity/beacon-blind", addr_key ‖ BK_pub ‖ u64_be(epoch))[0..32]`, Tor's clamp, `s_h` mod ℓ, `A' = s_h·BK_pub`, `a' = s_h·a`, `RH' = SHA-512("Derive temporary signing key hash input" ‖ RH)[0..32]`.
+  - There is no `device_id`. `addr_key` is that of the own set the beacon is published under (v or v + 1).
+- **Q-BR-2, the epoch.** *Reading:* `PRESENCE_EPOCH`, `unix_s / 21600`, as `u64_be` in the blinding, the seal key and the AD.
+- **Q-BR-3, the lookup key.** *Reading:* the BEP-44 item's key is `A'`, with no salt. The DHT target is `SHA-1(A')` (BEP-44). The signed bytes are `3:seqi<seq>e1:v<len>:<value>`, as M4 §3.2 for presence. The vector gives `A'`, the target, and the signature for a given `seq`.
+- **Q-BR-4, `BK`.** *Reading:* the Ed25519 key with seed `derive_key(IDENTITY_BEACON, beacon_seed)` (32 B). `BK_pub` is its RFC 8032 public key, and is the address key set's `beacon_pub`.
+- **Q-BR-5, the beacon's anchors.** *Reading:* `anchor_count` is followed by that many 50 B entries (`addr 16 ‖ port 2 ‖ node_key 32`), then zeros up to 512 B. That equals three fixed slots with the unused ones zero. A used entry has `port ≠ 0`.
+- **Q-BR-6, the manifest object's plaintext.** It isn't padded: `ver ‖ manifest_len ‖ manifest ‖ count ‖ (record_len ‖ record) × count`, sealed as `nonce (24) ‖ XChaCha20-Poly1305(object_key, nonce, 0x02 ‖ 0x11 ‖ account_id, plain)`.
+  - The manifest and the prekey records are opaque inputs in the vector. Checking them (AIK, DSK, `account_id`) is the identity layer's, not this format's.
+  - *Question:* should the vector carry a valid signed manifest and records? That needs M1a's manifest and the AIK triple signature in the reference; it can be done, but it's slow (SLH-DSA).
+- **Q-BR-7, the object's pieces.** "In the `BackupPiece` format": *reading* `ver = 0x02 ‖ index ‖ count ‖ data`, the same `ver` as a backup piece, with 7 197 B of data in every piece but the last.
+  - `object_hash = BLAKE3(nonce ‖ ciphertext)`, all 32 B.
+  - `MANIFEST_OBJECT_MAX` bounds the sealed object.
+
+**Reintroduction (§6.3 step 6, §7.4)**
+- **Q-BR-8, `lb`.** *Reading:* `derive_key("hushpeer/v1/route/link-binding", link_secret (32) ‖ 0x02)` taken to its first 16 B, with the same label as M4 decision 2 (`ROUTE_LINK_BINDING`).
+- **Q-BR-9, `mac_A` with `setup_len = 0`.** *Reading:* `BLAKE3(setup)` is that of the empty string, `af1349b9…`.
+- **Q-BR-10, the bodies.** *Reading:* the vector gives each body as `ver 0x01 ‖ fields` (33, 49, 98, 37 or 7 213 B). The type travels in the part header, which isn't part of the body.
+- **Q-BR-11, the notice as a fragment: the text is stale.** §7.4 says "exactly one Fragment (`count = 1`) with `obj = 0x04`" and "a fragment is 393 B anyway".
+  - Since the cover it's type `0x16` (M1b §6.1, §6.4): fragment 0 with `count = 1`, `total_len = 266`, 121 zero bytes after it, and `object_id` as §6.4.
+  - *Reading:* the vector gives the 400 B fragment of the cover's layout.
+- **Q-BR-12, `reintro_secret`.** *Reading:* `derive_key("hushpeer/v1/identity/reintro-secret", S (128) ‖ TH (32))`.
+
+**Backup version 2 (§6.1, §6.2, §7.4)**
+- **Q-BR-13, the seal.** §6.2 has ChaCha20-Poly1305 and "+ 28 B", so a 12 B nonce. M0 §5.2 calls `ACCOUNT_BACKUP` "a 32 B XChaCha20-Poly1305 key".
+  - *Reading:* IETF ChaCha20-Poly1305 with a random 12 B nonce, sealed as `nonce ‖ ciphertext ‖ tag`, and `backup_key = derive_key("hushpeer/v1/identity/backup-key", root_seed)`.
+- **Q-BR-14, `NET_RECOVERY_BACKUP` in the AD.** No list gives its string; M4 §15.8 names `net/recovery-backup`.
+  - *Reading:* the ASCII bytes of `hushpeer/v1/net/recovery-backup`, without a length, then `0x02 ‖ account_id`, as M4's version 1 had `label ‖ tag`.
+- **Q-BR-15, `week_of`.** "Weeks since the epoch, starting on Mondays" doesn't say which week is 0.
+  - *Reading:* `floor((unix_days + 3) / 7)`. The week of 1970-01-01, a Thursday, is week 0, and it began on Monday 1969-12-29. So week 2 920 (`0x00000b68`) began on Monday 2025-12-15.
+  - The other reading, week 0 starting on Monday 1970-01-05, gives one less. `week_be4` is that number as 4 bytes.
+- **Q-BR-16, the padding of the blob.** *Reading:* the whole plaintext (the 33 B header, the body and `pad`) is the smallest multiple of 16 KiB that is ≥ 33 + `body_len`. So `pad` can be empty, and the smallest blob is 16 KiB.
+- **Q-BR-17, the sections.** "Each once and in this order": *reading* all nine are always there, in that order. A section can have `count = 0` (2 to 7). Sections 1, 8 and 9 have `count = 1`.
+  - Settings (7) are entries `id (1) ‖ value` as in the state record (kind 12), in ascending `id`, each id at most once.
+  - Mailboxes (4) are `MailboxOwn` rows (82 B), in ascending slot. Invites (5) are `Invite` rows (169 B), kind 2 only. Invite prekeys (6) are 68 B rows.
+  - Contacts (2) come in backup order, most active first, which is an input.
+- **Q-BR-18, the address key set's `suite_id`.** With `fmt = 0x02` (`AKS_FMT_V2`) and `beacon_pub` at 276, does `suite_id` stay `0x01`?
+  - *Reading:* yes, `0x01`; only `fmt` changes. Then `beacon_pub` (276..308) and two zero bytes give 310 B.
+- **Q-BR-19, which week goes into `piece_tag`.** *Reading:* the post's week, the week of its `sent_ms` (§6.1). In the vector it's an input, with two weeks for the retag.
+
+**Ruled 2026-12-28 (orch):** 1 to 5, 7 to 17 and 19 as read. 18: a new layout of 318 B (`suite 0x02 ‖ fmt 0x03 ‖ aks_version ‖ manifest_version ‖ effective_epoch ‖ tag_key ‖ addr_key ‖ intro_permitted ‖ intro_key ‖ mbox_count ‖ 5 × mbox_key ‖ beacon_pub ‖ 0x0000`, `beacon_pub` at 284). Section 1 is that set ‖ `beacon_seed`, 350 B. 6: opaque bytes, crossing a piece boundary. 7: the object's nonce is 24 B. 13: IETF, 12 B nonce; M0 §5.2 corrected.
+
+**Choices left in the rows of sections 4 to 7** (orch asked for these; the vector follows the reading):
+- **Q-BR-20, setting 4 (the display name).** "Names are length-prefixed here, since the whole blob is padded" is said of contacts.
+  - *Reading:* a setting keeps the state record's form, `u8 len ‖ 64 B zero-padded`, so setting 4 is 66 B as an entry.
+- **Q-BR-21, the order of entries in sections 3 to 7.**
+  - *Reading:* blocks, invites and invite prekeys in the device's order, which is an input. Mailboxes in ascending slot. Settings in ascending id, each id once.
+  - Should the order be fixed (for example, ascending by key) so that one backup has one encoding?
+- **Q-BR-22, which rows.**
+  - *Reading:* an invite row as stored, with any `state`, and `has_access = 1` exactly when `access_key` isn't zero. A mailbox row as stored (state 1 to 3, `listen_until_epoch`).
+  - Invite prekeys only of the invites in section 5. The vector has only open invites and states 1 and 2 of mailboxes.
+- **Q-BR-23, contact names.** *Reading:* the stored, normalised UTF-8, 0 to 64 B; a nickname of 0 B is none. Device ids in the stored order, distinct and not zero.
+- **Q-BR-24, a size the text gives** (an observation, no question). §6.3 says "an 8-device object is about 94 KB in 14 pieces". With `PREKEY_RECORD_LEN` = 6 860 and the longest manifest (31 705 B, M0), the sealed object is 86 663 B, 13 pieces. 14 would need about 7 KB more.
