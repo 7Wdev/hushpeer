@@ -453,7 +453,7 @@ For every pending transfer:
 |---|---|---|---|
 | own | bundles this node originated | `OWN_STORE_MAX` 50 MB ⚑ | never evicted; expire only (a full own store refuses new own bundles). M5a: one handed over whole counts against the relay quota too and is evicted there; a full own store drops one past its 72 h, then one with 0 copies, for a new one (M4 §14.1, M5a §5.3) |
 | mailbox | bundles held for served owners | `MAILBOX_QUOTA_PER_OWNER` per owner, `MAILBOX_TOTAL_CAP_PHONE` total | per owner by §10.2 key |
-| relay | everything else | `RELAY_STORE_DEFAULT` | §10.2 key |
+| relay | everything else | `RELAY_STORE_DEFAULT`; for a time less after a full disk (M1a §2.9) | §10.2 key |
 
 - A bundle is charged to exactly one store, at 480 B plus `STORE_ITEM_OVERHEAD` 64 B.
 - **Invariant**, checked by the sim at every step (check 7): `used ≤ quota` for every store.
