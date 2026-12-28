@@ -1491,6 +1491,8 @@ mod tests {
     fn a_change_of_the_order_touches_nothing_before_it() {
         let mut d = db("late-before");
         arrive_in_graph(&mut d, 1, BOB, timer(T0 + 10_000, 3_600), 10, &[], &THIS);
+        // one that covers nothing here by its time: the pass begins at it, so it comes past 2
+        arrive_in_graph(&mut d, 7, BOB, timer(T0 + 90_000, 0), 15, &[], &THIS);
         arrive_in_graph(&mut d, 2, BOB, obj(ctype::TEXT, T0 + 5_000, b"older than the timer".to_vec()), 20, &[], &THIS);
         arrive_in_graph(&mut d, 9, BOB, timer(T0 + 25_000, 0), 25, &[], &THIS);
         arrive_in_graph(&mut d, 3, BOB, obj(ctype::TEXT, T0 + 30_000, b"under the first".to_vec()), 30, &[], &THIS);
