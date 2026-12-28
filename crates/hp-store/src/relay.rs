@@ -774,6 +774,48 @@ impl RelayStore {
 mod apply_tests {
     use super::*;
 
+    /// A file from before M1a §2.9 can't give a page back: the next start writes it anew, once, with
+    /// all that is in it, and from then on it gets smaller.
+    #[test]
+    fn an_older_file_is_written_anew_once_and_gets_smaller_then() {
+        let path = std::env::temp_dir().join(format!("hp-store-older-{}.db", std::process::id()));
+        let tidy = || ["", "-wal", "-shm"].map(|end| drop(std::fs::remove_file(format!("{}{end}", path.display()))));
+        tidy();
+        let key = hp_crypto::SecretBytes::from_array([3; 32]);
+        let open = || {
+            let mut c = db::open(&path, Some(&key), db::Sync::Normal, 2048).unwrap();
+            crate::schema::migrate(&mut c, crate::schema::Db::Relay).unwrap();
+            c
+        };
+        let old = open();
+        old.execute_batch("PRAGMA auto_vacuum = NONE; VACUUM;").unwrap();
+        assert!(!db::can_shrink(&old).unwrap());
+        drop(old);
+        let ids: Vec<[u8; 16]> = (0..8_000u64).map(|i| hp_crypto::hash(&i.to_be_bytes())[..16].try_into().unwrap()).collect();
+        {
+            // as an older version filled it
+            let c = open();
+            assert!(!db::can_shrink(&c).unwrap(), "opening alone changes no file that is there");
+            c.execute("INSERT INTO totals (id, used, cap) VALUES (1, 0, ?1)", [64 << 20]).unwrap();
+            let mut r = RelayStore { conn: c };
+            let b = r.ensure_bucket(BucketKind::Carried, b"", 64 << 20).unwrap();
+            let puts: Vec<_> = ids.iter().map(|id| RelayOp::Put { bucket: b, item_id: id, rank: 0, arrival_ms: 1, expires_ms: 9, bytes: &[7; 487] }).collect();
+            assert_eq!(r.apply(&puts).unwrap(), 0);
+        }
+        let mut r = RelayStore::new(open(), 64 << 20).unwrap();
+        assert!(db::can_shrink(&r.conn).unwrap());
+        assert_eq!(r.items(BucketKind::Carried).unwrap().len(), ids.len());
+        let (len, b) = (std::fs::metadata(&path).unwrap().len(), r.ensure_bucket(BucketKind::Carried, b"", 64 << 20).unwrap());
+        let gone: Vec<_> = ids[1_000..].iter().map(|id| RelayOp::Remove { bucket: b, item_id: id }).collect();
+        r.empty(&gone, (1, 1)).unwrap();
+        let after = std::fs::metadata(&path).unwrap().len();
+        assert!(after < len / 4, "{len} B, then {after} B");
+        assert_eq!(r.items(BucketKind::Carried).unwrap().len(), 1_000);
+        r.check_invariant().unwrap();
+        drop(r);
+        tidy();
+    }
+
     #[test]
     fn apply_is_one_transaction_with_quotas() {
         let conn = Connection::open_in_memory().unwrap();
