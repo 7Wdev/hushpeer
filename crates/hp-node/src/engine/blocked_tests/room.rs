@@ -144,6 +144,8 @@ fn a_strangers_bundle_that_finds_the_disk_full_makes_the_room() {
     p.unlink(7);
     p.m.left_by_strangers(&e, 12, now);
     p.m.live().store.relay().fill_for_test(true).unwrap();
+    // the reserve was used before: it is made again from what comes back
+    assert!(p.m.live().store.free_reserve());
     let live = p.m.e.live.as_mut().unwrap();
     let new: Vec<[u8; 16]> = (0..12)
         .map(|i| {
@@ -156,9 +158,32 @@ fn a_strangers_bundle_that_finds_the_disk_full_makes_the_room() {
         .collect();
     p.m.e.store_and_flush(now);
     assert!(!p.m.live().relay_behind && p.m.live().blocked.is_none() && p.m.events().is_empty());
+    assert!(p.m.live().store.has_reserve());
     let left = p.m.carried();
     assert!(left.len() as u64 == STORE_RESERVE / ITEM_SIZE && new.iter().all(|id| left.contains(id)), "{}", left.len());
     assert_eq!(p.m.kept(now), (500, true, 500));
+}
+
+/// The node stopped in the middle of the emptying, so it holds more than its cap: all of it is there
+/// again, and it takes one for one, in the router as in `relay.db`.
+#[test]
+fn a_stop_in_the_middle_leaves_more_than_the_cap_and_no_growth() {
+    let mut p = linked_pair("b-strangers6", 701);
+    let (e, _) = p.ids();
+    let now = p.clock.now_ms();
+    p.unlink(7);
+    p.m.left_by_strangers(&e, 8, now);
+    p.m.live().store.relay().set_low_cap(Some((4 * MIB, now))).unwrap();
+    let all = p.m.carried();
+    p.m.restart();
+    assert_eq!((p.m.carried(), p.m.live().relay_room.cap()), (all.clone(), 4 * MIB));
+    let mut b = bundle(u32::MAX, now, 71);
+    b.set_postage_nonce(hp_crypto::postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
+    let live = p.m.e.live.as_mut().unwrap();
+    live.router.step(RIn::OracleBundle { bundle: b.clone() }, now, &mut *p.m.e.plat.rng);
+    p.m.e.store_and_flush(now);
+    let new = p.m.carried();
+    assert!(new.len() == all.len() && new.contains(b.bundle_id()));
 }
 
 /// The emptying fails: the reserve is used as before, and nothing is lost by it. It is tried again

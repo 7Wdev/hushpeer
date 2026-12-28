@@ -377,8 +377,9 @@ fn what_strangers_left_goes_and_the_file_gets_smaller() {
     let (b, ids) = with_strangers(&mut s, mib, every);
     let before = len_of(&dir, "relay.db");
     let mailbox = s.relay().items(BucketKind::Mailbox).unwrap();
-    let (gone, stay) = ids.split_at(ids.len() * 9 / 10);
-    let ops: Vec<RelayOp> = gone.iter().map(|item_id| RelayOp::Remove { bucket: b, item_id }).collect();
+    // one of ten stays, all over the file: the pages between them must become free all the same
+    let (stay, gone): (Vec<_>, Vec<_>) = ids.iter().enumerate().partition(|(i, _)| i % 10 == 9);
+    let ops: Vec<RelayOp> = gone.iter().map(|(_, item_id)| RelayOp::Remove { bucket: b, item_id: *item_id }).collect();
     let t = std::time::Instant::now();
     let (given, r) = s.empty_relay(&ops, (4 << 20, 77));
     assert_eq!(r.unwrap(), 0);
@@ -389,7 +390,7 @@ fn what_strangers_left_goes_and_the_file_gets_smaller() {
     assert_eq!(s.relay().strangers_part().unwrap(), (stay.len() as u64 * 551, 0));
     let mut left: Vec<[u8; 16]> = s.relay().carried().unwrap().into_iter().map(|c| c.1).collect();
     left.sort_unstable();
-    let mut want = stay.to_vec();
+    let mut want: Vec<[u8; 16]> = stay.iter().map(|(_, id)| **id).collect();
     want.sort_unstable();
     assert_eq!(left, want);
     assert_eq!(s.relay().items(BucketKind::Mailbox).unwrap(), mailbox);
