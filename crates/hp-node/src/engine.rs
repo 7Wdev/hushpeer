@@ -49,6 +49,7 @@ mod claims;
 mod linking;
 mod pairing;
 mod push;
+mod reopened;
 mod restoring;
 mod serving;
 
@@ -283,13 +284,23 @@ struct Resend {
     setup: Vec<u8>,
 }
 
+/// M4 §6.3: rebuilds a request that goes again, off the engine thread (the work).
+fn rebuild_request(rt: &tokio::runtime::Handle, me: &mpsc::UnboundedSender<EngineInput>, r: Resend, threads: usize) {
+    let me = me.clone();
+    rt.spawn_blocking(move || {
+        if let Ok((req, _)) = build_request_on(r.kind, r.invite_tag, r.work, r.setup, threads) {
+            let _ = me.send(EngineInput::RequestBuilt(r.inviter, req, r.work));
+        }
+    });
+}
+
 /// M4 §6.3: a first request whose work and postage are minted off the engine thread. What it
 /// keeps of the join (session, setup secret) stays here on the engine thread, in memory only,
 /// until the request is built; dropping it wipes them (both zeroize on drop).
 struct PendingRequest {
     /// The build's number (`REQUEST_BUILD`): a result is used only by the build that asked for it.
     build: u64,
-    /// The join as it was when the build started: a join opened again since (a new sealed link,
+    /// The join as it was when the build started: a join begun anew since (a new sealed link,
     /// a new reply tag) does not take this request.
     link_sealed: Vec<u8>,
     reply_tag: Vec<u8>,
@@ -2403,12 +2414,7 @@ impl Engine {
                 let threads = live.mint_threads;
                 for r in live.due_resends(now) {
                     live.resending.insert(r.inviter);
-                    let me = self.me.clone();
-                    self.rt.spawn_blocking(move || {
-                        if let Ok((req, _)) = build_request_on(r.kind, r.invite_tag, r.work, r.setup, threads) {
-                            let _ = me.send(EngineInput::RequestBuilt(r.inviter, req, r.work));
-                        }
-                    });
+                    rebuild_request(&self.rt, &self.me, r, threads);
                 }
             }
             // M5a §2.5 step 6: the start check's next batch, after the first tick's own sends
@@ -2684,21 +2690,28 @@ impl Engine {
                 if inv.account_id == live.account.account_id {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "own invite");
                 }
-                // the answer's tag and cover come from a key of this device's own choice, for either
-                // kind of link: nobody else who has seen the link knows them (M1a §6.6)
-                let reply = SecretBytes::<32>::random(rng);
-                let reply_tag = hp_crypto::reply_tag(&reply);
-                let Ok(reply_sealed) = live.store.sealer().seal(rng, "joining", "reply_key_sealed", &inv.account_id, reply.expose_secret()) else { return };
-                let Ok(sealed) = live.store.sealer().seal(rng, "joining", "link_sealed", &inv.account_id, link.as_bytes()) else { return };
-                let r = live.store.transaction(|tx, _| {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO joining (inviter_account, link_sealed, reply_tag, state, bundle, created_ms, reply_key_sealed) VALUES (?1, ?2, ?3, 1, NULL, ?4, ?5)",
-                        params![&inv.account_id[..], sealed, &reply_tag[..], now as i64, reply_sealed],
-                    )?;
-                    Ok(())
-                });
-                if r.is_err() {
-                    return err(&self.ev, Some(id), ErrorKind::Storage, "joining");
+                if live.join_stands(&inv, now) {
+                    if let Some(r) = live.request_again(&inv, now) {
+                        live.resending.insert(r.inviter);
+                        rebuild_request(&self.rt, &self.me, r, live.mint_threads);
+                    }
+                } else {
+                    // the answer's tag and cover come from a key of this device's own choice, for
+                    // either kind of link: nobody else who has seen the link knows them (M1a §6.6)
+                    let reply = SecretBytes::<32>::random(rng);
+                    let reply_tag = hp_crypto::reply_tag(&reply);
+                    let Ok(reply_sealed) = live.store.sealer().seal(rng, "joining", "reply_key_sealed", &inv.account_id, reply.expose_secret()) else { return };
+                    let Ok(sealed) = live.store.sealer().seal(rng, "joining", "link_sealed", &inv.account_id, link.as_bytes()) else { return };
+                    let r = live.store.transaction(|tx, _| {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO joining (inviter_account, link_sealed, reply_tag, state, bundle, created_ms, reply_key_sealed) VALUES (?1, ?2, ?3, 1, NULL, ?4, ?5)",
+                            params![&inv.account_id[..], sealed, &reply_tag[..], now as i64, reply_sealed],
+                        )?;
+                        Ok(())
+                    });
+                    if r.is_err() {
+                        return err(&self.ev, Some(id), ErrorKind::Storage, "joining");
+                    }
                 }
                 let _ = self.ev.send(Event::JoinStarted { conv: ConvId(conv_of(&inv.account_id)) });
                 // M4 §15.16: the invite's bundle is sought now (anchors, the inviter's knock link
@@ -8150,7 +8163,7 @@ impl Live {
     /// M4 §6.3: a first request built off the engine thread goes out, with everything that went
     /// with it when it was built here: the join's state and bundle, the invite tag's route, the
     /// sealed setup secret for the re-send schedule, the fragments, the session, then the first
-    /// messages. A failed build, or a join opened again or finished meanwhile, drops the request
+    /// messages. A failed build, or a join begun anew or finished meanwhile, drops the request
     /// (its session and setup secret are wiped on drop); a join still at state 1 has its bundle
     /// sought again and a new request built. Returns whether contacts or tags changed.
     fn finish_request(&mut self, inviter: [u8; 32], build: u64, req: Option<Vec<u8>>, now: u64, rng: &mut dyn CryptoRng) -> bool {
@@ -8244,7 +8257,7 @@ impl Live {
                 continue;
             }
             let Some(link) = open_link(&self.store, &ls) else { continue };
-            if link.expiry != 0 && now / 60_000 > u64::from(link.expiry) {
+            if reopened::expired(&link, now) {
                 continue;
             }
             let Some(secret) = self.request_secret(&acc) else { continue };
