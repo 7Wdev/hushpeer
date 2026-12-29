@@ -77,11 +77,11 @@ impl Store {
     }
 
     /// Empties `relay.db` of what `ops` removes ([`crate::RelayStore::empty`]), and says how many
-    /// bytes the disk got back, also when it failed on the way.
-    pub fn empty_relay(&mut self, ops: &[RelayOp<'_>], low: (u64, u64)) -> (u64, Result<u32>) {
+    /// bytes the disk got back, also when it failed on the way. `part` is called after each part.
+    pub fn empty_relay(&mut self, ops: &[RelayOp<'_>], low: (u64, u64), part: &dyn Fn()) -> (u64, Result<u32>) {
         let len = |s: &mut Store| s.relay().file_len().unwrap_or(0);
         let before = len(self);
-        let r = self.relay().empty(ops, low);
+        let r = self.relay().empty(ops, low, part);
         let given = before.saturating_sub(len(self));
         #[cfg(feature = "insecure-plain-for-tests")]
         if given > 0 && self.full_for_test {

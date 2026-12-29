@@ -49,6 +49,19 @@ impl Node {
         self.live().store.checkpoint(0).unwrap();
         self.events();
     }
+    /// `n` new bundles that strangers bring now; the router takes them, `relay.db` not yet.
+    fn brought(&mut self, n: u32, now: u64) -> Vec<[u8; 16]> {
+        let live = self.e.live.as_mut().unwrap();
+        (0..n)
+            .map(|i| {
+                let mut b = bundle(0xFFFF_0000 + i, now, 71);
+                b.set_postage_nonce(hp_crypto::postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
+                let id = *b.bundle_id();
+                live.router.step(RIn::OracleBundle { bundle: b }, now, &mut *self.e.plat.rng);
+                id
+            })
+            .collect()
+    }
     fn relay_len(&self) -> u64 {
         std::fs::metadata(self.e.cfg.dir.join("relay.db")).unwrap().len()
     }
@@ -146,22 +159,44 @@ fn a_strangers_bundle_that_finds_the_disk_full_makes_the_room() {
     p.m.live().store.relay().fill_for_test(true).unwrap();
     // the reserve was used before: it is made again from what comes back
     assert!(p.m.live().store.free_reserve());
-    let live = p.m.e.live.as_mut().unwrap();
-    let new: Vec<[u8; 16]> = (0..12)
-        .map(|i| {
-            let mut b = bundle(0xFFFF_0000 + i, now, 71);
-            b.set_postage_nonce(hp_crypto::postage_mint(b.bundle_id(), POSTAGE_BITS_MSG).unwrap());
-            let id = *b.bundle_id();
-            live.router.step(RIn::OracleBundle { bundle: b }, now, &mut *p.m.e.plat.rng);
-            id
-        })
-        .collect();
+    let new = p.m.brought(12, now);
     p.m.e.store_and_flush(now);
     assert!(!p.m.live().relay_behind && p.m.live().blocked.is_none() && p.m.events().is_empty());
     assert!(p.m.live().store.has_reserve());
     let left = p.m.carried();
     assert!(left.len() as u64 == STORE_RESERVE / ITEM_SIZE && new.iter().all(|id| left.contains(id)), "{}", left.len());
     assert_eq!(p.m.kept(now), (500, true, 500));
+}
+
+/// The end of a process waits as long as the engine gets something done (`EventReceiver`'s drop). An
+/// emptying is one step of the engine and can take longer than that patience, on an old phone say, but
+/// none of its parts does (orch, issue #1, 8196200267).
+#[test]
+fn the_end_waits_for_an_emptying_that_takes_longer_than_its_patience() {
+    const PATIENCE: Duration = Duration::from_secs(3);
+    let mut p = linked_pair("b-strangers7", 711);
+    let (e, _) = p.ids();
+    let now = p.clock.now_ms();
+    p.unlink(7);
+    p.m.left_by_strangers(&e, 12, now);
+    p.m.live().store.relay().fill_for_test(true).unwrap();
+    assert!(p.m.live().store.free_reserve());
+    p.m.live().relay_room.part_takes = Duration::from_millis(700);
+    p.m.brought(12, now);
+    // the engine's thread, as whoever drops the receiver sees it
+    let (end, ended) = std::sync::mpsc::channel::<()>();
+    let engine = std::thread::spawn(move || {
+        let _ = ended.recv();
+    });
+    let steps = p.m.e.steps();
+    let waits = std::thread::spawn(move || crate::wait_for_end(engine, &steps, PATIENCE));
+    let t0 = std::time::Instant::now();
+    p.m.e.store_and_flush(now);
+    let took = t0.elapsed();
+    drop(end);
+    assert!(took > PATIENCE, "{took:?}");
+    assert!(waits.join().unwrap(), "given up in the middle of the emptying");
+    assert!(p.m.live().relay_room.low.is_some() && p.m.live().blocked.is_none());
 }
 
 /// The node stopped in the middle of the emptying, so it holds more than its cap: all of it is there

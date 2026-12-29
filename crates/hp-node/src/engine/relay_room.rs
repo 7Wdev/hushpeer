@@ -23,6 +23,18 @@ pub(super) struct RelayRoom {
     pub(super) owed: u64,
     /// The last try failed: not again before.
     again_ms: u64,
+    /// Tests only: each part of an emptying takes so long.
+    #[cfg(test)]
+    pub(super) part_takes: std::time::Duration,
+}
+
+/// An emptying of `relay.db`, for `Live::persist_relay_and`.
+#[derive(Clone, Copy)]
+pub(super) struct Emptying<'a> {
+    /// The lower cap and when it was set: stored with it.
+    pub(super) low: (u64, u64),
+    /// Called after each part.
+    pub(super) part: &'a dyn Fn(),
 }
 
 /// The cap when the strangers' part takes `part` bytes of a disk that has `free` left: the share that
@@ -34,7 +46,7 @@ fn cap_for(platform: u64, free: u64, part: u64) -> u64 {
 
 impl RelayRoom {
     pub(super) fn new(platform: u64, low: Option<(u64, u64)>) -> Self {
-        Self { platform, low: low.filter(|l| l.0 < platform), owed: 0, again_ms: 0 }
+        Self { platform, low: low.filter(|l| l.0 < platform), owed: 0, again_ms: 0, #[cfg(test)] part_takes: std::time::Duration::ZERO }
     }
 
     pub(super) fn cap(&self) -> u64 {
@@ -50,12 +62,21 @@ impl Engine {
         let now = self.plat.clock.now_ms();
         let Some(live) = self.live.as_mut().filter(|l| now >= l.relay_room.again_ms) else { return false };
         let Some(cap) = live.worth_emptying() else { return false };
-        let (mut given, mut r) = live.empty_relay(cap, now);
+        // each part counts as a step done: whoever waits for the engine's end waits on (`EventReceiver`)
+        let steps = self.steps.clone();
+        #[cfg(test)]
+        let takes = live.relay_room.part_takes;
+        let part = || {
+            #[cfg(test)]
+            std::thread::sleep(takes);
+            steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
+        let (mut given, mut r) = live.empty_relay(cap, now, &part);
         let mut freed = false;
         if r.as_ref().is_err_and(hp_store::StoreError::is_full) && live.store.free_reserve() {
             freed = true;
             live.reserve_ms = now;
-            let (more, again) = live.empty_relay(cap, now);
+            let (more, again) = live.empty_relay(cap, now, &part);
             (given, r) = (given + more, again);
         }
         trace(format_args!("full disk: relay.db gave {} KiB back", given >> 10));
@@ -89,7 +110,7 @@ impl Live {
     /// Drops what is over `cap` in the router and in `relay.db`, in this step of the engine: 2 to 4 s
     /// for 64 MiB on a PC (M1a §2.9). How many bytes the disk got back; an error leaves the rest to the next
     /// relay transaction.
-    fn empty_relay(&mut self, cap: u64, now: u64) -> (u64, Result<(), hp_store::StoreError>) {
+    fn empty_relay(&mut self, cap: u64, now: u64, part: &dyn Fn()) -> (u64, Result<(), hp_store::StoreError>) {
         let held = self.router.stores().relay_bytes();
         self.router.set_relay_cap(cap);
         self.router.trim_relay(cap);
@@ -97,7 +118,7 @@ impl Live {
         // until it is written (`Live::persist_relay_and`)
         self.relay_room.owed += held - self.router.stores().relay_bytes();
         self.relay_given = 0;
-        let r = self.persist_relay_and(now, self.relay_room.low);
+        let r = self.persist_relay_and(now, Some(Emptying { low: (cap, now), part }));
         (std::mem::take(&mut self.relay_given), r)
     }
 

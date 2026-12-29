@@ -381,8 +381,10 @@ fn what_strangers_left_goes_and_the_file_gets_smaller() {
     let (stay, gone): (Vec<_>, Vec<_>) = ids.iter().enumerate().partition(|(i, _)| i % 10 == 9);
     let ops: Vec<RelayOp> = gone.iter().map(|(_, item_id)| RelayOp::Remove { bucket: b, item_id }).collect();
     let t = std::time::Instant::now();
-    let (given, r) = s.empty_relay(&ops, (4 << 20, 77));
+    let parts = std::cell::Cell::new(0);
+    let (given, r) = s.empty_relay(&ops, (4 << 20, 77), &|| parts.set(parts.get() + 1));
     assert_eq!(r.unwrap(), 0);
+    assert!(parts.get() > 5, "whoever waits hears of each part: {}", parts.get());
     let after = len_of(&dir, "relay.db");
     println!("{mib} MiB: file {before} -> {after}, given {given}, {:?}", t.elapsed());
     assert_eq!((before - after, len_of(&dir, "relay.db-wal")), (given, 0), "the file itself is smaller");
@@ -438,7 +440,7 @@ fn a_stop_between_two_parts_of_the_emptying_loses_nothing() {
         r.check_invariant().unwrap();
         assert_eq!((r.carried().unwrap().len(), r.own_rows().unwrap().len()), (left, 1));
         assert_eq!(r.low_cap().unwrap(), Some((4 << 20, 5)), "with the first part");
-        assert!(r.empty(&ops, (4 << 20, 6)).is_ok());
+        assert!(r.empty(&ops, (4 << 20, 6), &|| ()).is_ok());
         r.check_invariant().unwrap();
         let held = r.carried().unwrap();
         assert!(held.len() == ids.len() - gone.len() && held.iter().all(|x| !gone.contains(&x.1)));
@@ -470,12 +472,12 @@ fn the_reserve_has_room_to_empty_a_large_store() {
     }
     let gone = ids.len() * 9 / 10;
     let ops: Vec<RelayOp> = ids[..gone].iter().map(|item_id| RelayOp::Remove { bucket: b, item_id }).collect();
-    let (given, r) = s.empty_relay(&ops, (4 << 20, 77));
+    let (given, r) = s.empty_relay(&ops, (4 << 20, 77), &|| ());
     assert!(given == 0 && r.is_err_and(|e| e.is_full()), "nothing fits");
     assert_eq!(s.relay().carried().unwrap().len(), ids.len(), "and nothing is lost");
     assert!(s.free_reserve());
     let t = std::time::Instant::now();
-    let (given, r) = s.empty_relay(&ops, (4 << 20, 77));
+    let (given, r) = s.empty_relay(&ops, (4 << 20, 77), &|| ());
     println!("{mib} MiB on a full disk: {given} back, {:?}", t.elapsed());
     assert_eq!(r.unwrap(), 0);
     assert!(given > gone as u64 * 487);

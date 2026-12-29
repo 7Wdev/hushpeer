@@ -5082,8 +5082,8 @@ impl Live {
         self.persist_relay_and(now, None)
     }
 
-    /// `low`: on a full disk, with the lower cap that is stored (`Live::empty_relay`).
-    fn persist_relay_and(&mut self, now: u64, low: Option<(u64, u64)>) -> Result<(), hp_store::StoreError> {
+    /// `emptying`: on a full disk (`Live::empty_relay`).
+    fn persist_relay_and(&mut self, now: u64, emptying: Option<relay_room::Emptying<'_>>) -> Result<(), hp_store::StoreError> {
         let changes = self.router.persist_changes();
         // Of an own bundle that has ended, the row here goes after the one in the outbox: a stop
         // between the two would bring its author back as if no stranger had had it (M5a §5.3)
@@ -5093,7 +5093,7 @@ impl Live {
             }
         }
         let gone: Vec<[u8; 16]> = self.own_ended.iter().filter(|id| !self.in_outbox(id)).copied().collect();
-        let r = self.write_relay(&changes, &gone, now, low);
+        let r = self.write_relay(&changes, &gone, now, emptying);
         if r.is_ok() {
             self.relay_room.owed = 0;
             self.own_ended.retain(|id| !gone.contains(id));
@@ -5105,7 +5105,7 @@ impl Live {
         r
     }
 
-    fn write_relay(&mut self, changes: &[PersistChange], gone: &[[u8; 16]], now: u64, low: Option<(u64, u64)>) -> Result<(), hp_store::StoreError> {
+    fn write_relay(&mut self, changes: &[PersistChange], gone: &[[u8; 16]], now: u64, emptying: Option<relay_room::Emptying<'_>>) -> Result<(), hp_store::StoreError> {
         let q = self.router.quotas();
         let relay = self.store.relay();
         // the platform's cap: a lower one drops nothing that is held
@@ -5150,10 +5150,10 @@ impl Live {
             })
             .chain(gone.iter().map(|item_id| RelayOp::RemoveOwn { item_id }))
             .collect();
-        let rejected = match low {
+        let rejected = match emptying {
             None => relay.apply(&ops)?,
-            Some(low) => {
-                let (given, r) = self.store.empty_relay(&ops, low);
+            Some(e) => {
+                let (given, r) = self.store.empty_relay(&ops, e.low, e.part);
                 self.relay_given = given;
                 r?
             }

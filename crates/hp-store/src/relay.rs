@@ -368,13 +368,17 @@ impl RelayStore {
     ///
     /// One part deletes its rows and cuts the file, so that the log gets only the pages that the file
     /// still has afterwards. The rows that lie last in it go first: then few pages have to move. A
-    /// part that finds no room is tried with fewer rows.
-    pub fn empty(&mut self, ops: &[RelayOp<'_>], low: (u64, u64)) -> Result<u32> {
+    /// part that finds no room is tried with fewer rows. `part` is called after each: whoever waits for
+    /// this to end sees that it goes on.
+    pub fn empty(&mut self, ops: &[RelayOp<'_>], low: (u64, u64), part: &dyn Fn()) -> Result<u32> {
         let rest: Vec<RelayOp<'_>> = ops.iter().filter(|op| !matches!(op, RelayOp::Remove { .. })).copied().collect();
-        self.shrink();
+        self.shrink(part);
         let cache: i64 = self.conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
         self.conn.execute_batch(&format!("PRAGMA cache_size = -{EMPTY_CACHE_KIB};"))?;
-        let r = self.rows_of(ops).and_then(|rows| self.empty_rows(&rows, low));
+        let r = self.rows_of(ops).and_then(|rows| {
+            part();
+            self.empty_rows(&rows, low, part)
+        });
         self.conn.execute_batch(&format!("PRAGMA cache_size = {cache};"))?;
         r?;
         self.apply(&rest)
@@ -395,11 +399,13 @@ impl RelayStore {
         Ok(gone.into_iter().collect())
     }
 
-    fn empty_rows(&mut self, mut rows: &[(i64, bool)], low: (u64, u64)) -> Result<()> {
+    fn empty_rows(&mut self, mut rows: &[(i64, bool)], low: (u64, u64), part: &dyn Fn()) -> Result<()> {
         let (least, mut n, most) = EMPTY_ROWS;
         loop {
-            let (before, part) = rows.split_at(rows.len().saturating_sub(n));
-            match self.empty_part(part, low) {
+            let (before, last) = rows.split_at(rows.len().saturating_sub(n));
+            let r = self.empty_part(last, low);
+            part();
+            match r {
                 Ok(()) => {
                     rows = before;
                     n = (2 * n).min(most);
@@ -452,10 +458,11 @@ impl RelayStore {
     /// Gives the file's free pages back to the disk, and returns how many bytes that were. In steps,
     /// each a transaction and a checkpoint that cuts the file: a stop between two leaves a whole
     /// store. One that fails (it needs a little room itself) ends it.
-    pub fn shrink(&mut self) -> u64 {
+    pub fn shrink(&mut self, part: &dyn Fn()) -> u64 {
         let mut given = 0;
         let mut n = SHRINK_PAGES.0;
         while let Ok(Some(more)) = self.shrink_step(n) {
+            part();
             given += more;
             n = (2 * n).min(SHRINK_PAGES.1);
         }
@@ -848,7 +855,7 @@ mod apply_tests {
         assert_eq!(r.items(BucketKind::Carried).unwrap().len(), ids.len());
         let (len, b) = (std::fs::metadata(&path).unwrap().len(), r.ensure_bucket(BucketKind::Carried, b"", 64 << 20).unwrap());
         let gone: Vec<_> = ids[1_000..].iter().map(|id| RelayOp::Remove { bucket: b, item_id: id }).collect();
-        r.empty(&gone, (1, 1)).unwrap();
+        r.empty(&gone, (1, 1), &|| ()).unwrap();
         let after = std::fs::metadata(&path).unwrap().len();
         assert!(after < len / 4, "{len} B, then {after} B");
         assert_eq!(r.items(BucketKind::Carried).unwrap().len(), 1_000);
