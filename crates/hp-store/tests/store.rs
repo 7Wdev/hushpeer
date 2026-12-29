@@ -379,7 +379,7 @@ fn what_strangers_left_goes_and_the_file_gets_smaller() {
     let mailbox = s.relay().items(BucketKind::Mailbox).unwrap();
     // one of ten stays, all over the file: the pages between them must become free all the same
     let (stay, gone): (Vec<_>, Vec<_>) = ids.iter().enumerate().partition(|(i, _)| i % 10 == 9);
-    let ops: Vec<RelayOp> = gone.iter().map(|(_, item_id)| RelayOp::Remove { bucket: b, item_id: *item_id }).collect();
+    let ops: Vec<RelayOp> = gone.iter().map(|(_, item_id)| RelayOp::Remove { bucket: b, item_id }).collect();
     let t = std::time::Instant::now();
     let (given, r) = s.empty_relay(&ops, (4 << 20, 77));
     assert_eq!(r.unwrap(), 0);

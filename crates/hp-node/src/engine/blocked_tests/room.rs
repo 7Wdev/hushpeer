@@ -262,7 +262,7 @@ fn the_lower_cap_comes_up_again() {
     t += RISE;
     live.raise_relay_cap(|| Some(100 * MIB), t);
     let cap = caps(live).0;
-    assert!(cap >= 10 * MIB && cap < 11 * MIB, "a tenth: {cap}");
+    assert!((10 * MIB..11 * MIB).contains(&cap), "a tenth: {cap}");
     t += RISE;
     live.raise_relay_cap(|| Some(0), t);
     assert_eq!(caps(live).0, cap, "never lower");
