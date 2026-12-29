@@ -413,3 +413,30 @@ async fn a_client_goes_to_nobody_who_announces_a_tag_that_others_know() {
     c.shutdown();
     r.shutdown();
 }
+
+/// M4 §6.1, *Senders* (orch, issue #1, 8198191634): Rita's contacts all know her tags. One of them, X,
+/// announces an address of its own as her anchor. Somebody else who writes to her must not come
+/// there: X would learn that one's address, and when they are on.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_sender_goes_to_nobody_who_announces_the_tag_it_writes_to() {
+    use hp_net::dht::DhtApi;
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let (mut r, _, hs) = relay_and_client(&world, &store);
+    let hx = world.add_host(Ipv4Addr::new(203, 0, 113, 66), None);
+    let _x = world.bind(hx, hp_netsim::NODE_PORT);
+    world.tap(hx);
+    let x = SimDht::new(&world, hx, hp_netsim::NODE_PORT, &store);
+    let rita = [0x52; 8];
+    x.announce(hp_net::tagdir::tag_infohash(&rita), Some(hp_netsim::NODE_PORT)).await.unwrap();
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    // the sender has an anchor of its own
+    let mut s = client(&world, &store, hs, 1, &TAGS);
+    assert!(wait_for(&mut s.events, 120, registered).await.is_some(), "registered");
+    assert_eq!(world.tapped().len(), 0, "control: nobody comes to X before");
+    s.net.send(NetCmd::SeekTags(Tags(vec![rita])));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(world.tapped().len(), 0, "the sender came to somebody who only said to be her anchor");
+    s.shutdown();
+    r.shutdown();
+}
