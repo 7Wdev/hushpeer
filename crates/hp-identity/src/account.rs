@@ -2331,6 +2331,22 @@ pub fn load_aks(store: &Store, account_id: &[u8; 32], version: u64) -> Result<Op
     Ok(Some(AddressKeySet::decode(v.expose_secret())?))
 }
 
+/// M4 §6.1: whether somebody who was blocked, removed or revoked still knows the own set that stands,
+/// because the next one isn't here yet: the rotation waits for its hour (`KEY_ROTATION_BATCH`), or
+/// another own device blocked, and its set is on its way. Until then this device follows nobody's
+/// word that something is held under its tags.
+///
+/// A block that another own device made is dated by that one's clock. If it runs ahead, this says yes
+/// for as much longer; nothing is lost by that, since the device goes back to its own anchors.
+pub fn own_set_is_known_outside(store: &Store, account_id: &[u8; 32]) -> Result<bool> {
+    Ok(store.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM rotation_state WHERE pending_since_ms IS NOT NULL) \
+         OR EXISTS (SELECT 1 FROM blocklist WHERE blocked_ms > (SELECT received_ms FROM address_key_set WHERE account_id = ?1 AND from_device IS NULL ORDER BY aks_version DESC LIMIT 1))",
+        [&account_id[..]],
+        |r| r.get(0),
+    )?)
+}
+
 /// The newest own address key set.
 pub fn own_aks(store: &Store, account: &Account) -> Result<AddressKeySet> {
     Ok(own_aks_full(store, account)?.set)

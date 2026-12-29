@@ -7,7 +7,7 @@
 //! - item 3, "B sends a request and a message": a joiner has no conversation until the inviter
 //!   replies, and first messages carried with a request are not built;
 //! - item 3, "A returns through a different relay" is read as HLD §7.4 states it: A returns
-//!   anchored at another relay (R2) and collects from the holder (R1) through `IH_held`. The test
+//!   anchored at another relay (R2) and collects from the holder (R1), its anchor of before. The test
 //!   blocks A from R1 until A has anchored at R2 (`World::block`), then lets the collection reach R1;
 //! - item 6, "presence lookups fail": the internet node's clock is real time and the simulated DHT
 //!   never expires items, so the lapse of the old record cannot be shown here yet.
@@ -254,7 +254,8 @@ fn registered(e: &Event) -> Option<()> {
 /// until B's identity arrives, after B's return (orch, 2026-12-08: the end state is what counts).
 ///
 /// `different_relay`: A comes back unable to reach R1, so it anchors at R2 only; then R1 becomes
-/// reachable and A collects the request from it as a holder (`IH_held`), as HLD §7.4 describes.
+/// reachable and A collects the request from it, as HLD §7.4 describes: it remembers its anchors of
+/// before (M4 §6.1), over the restart too.
 ///
 /// "B sends a request and a message": right after opening the link, before the bundle is in hand,
 /// B writes a first message into the inviter's conversation (`JoinStarted`). It is queued, then sent

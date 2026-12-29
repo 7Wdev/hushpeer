@@ -559,6 +559,14 @@ CREATE TABLE beacon_alert (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   manifest BLOB NOT NULL,
   ver INTEGER NOT NULL DEFAULT 1);
+-- M4 §6.1: the anchors this device had, newest first, and when each last was one: it goes back to
+-- them for what waits under tags that others know, too. Sealed, row key = u8(n). In no backup and in
+-- no device link's transfer.
+CREATE TABLE past_anchor (
+  n INTEGER PRIMARY KEY CHECK (n BETWEEN 0 AND 255),
+  addr_sealed BLOB NOT NULL,
+  last_ms INTEGER NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);
 -- M5a §3.4: the receipts for an own device that left, sealed and covered in the transaction that took
 -- its manifest, one for each of its days (LEAVE_RECEIPT_DAYS). Nothing in them is secret and no key
 -- is kept for them: the bundle is finished but for its postage. Each goes into the outbox on its day,

@@ -700,8 +700,7 @@ fn a_block_survives_phrase_recovery_through_the_backup_at_the_anchor() {
     a.tx.send(Command::ShowPhrase);
     let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
     assert_eq!(words.word_count(), 24);
-    let first = words.with_words(|w| w.split_whitespace().next().unwrap_or("x").to_string());
-    assert!(!format!("{words:?}").contains(&first), "Debug never shows the words");
+    assert_eq!(format!("{words:?}"), "Phrase(24 words)", "Debug never shows the words"); // word for word: "word" is a word of the list, too
     a.tx.send(Command::Block { conv: ab });
     a.wait(10, "the block", |e| matches!(e, Event::Blocked { blocked: true, .. }).then_some(()));
     a.log.clear();
