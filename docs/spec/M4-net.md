@@ -321,7 +321,7 @@ Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`
 - **Reusable:**
   - each request needs confirmation (M1 lanes);
   - **no knock and no DHT items**, and the inviter never dials a requester before acceptance;
-  - a publicly reachable inviter registers `invite_tag` with another relay (address-privacy rule, tested with the tap, §9.2).
+  - a publicly reachable inviter registers `invite_tag` with another relay (address-privacy rule, tested with the tap, §9.2). It takes anchors for its manifest object in the same way (M5a §6.3).
 - **Revocation:** `DropBundle` and `Unregister` on every anchor; the M1 prekeys are deleted; held requests for the tag are dropped.
 
 ### 6.3 Flooding (HLD §5.3 item 4–6, ALGORITHMS §14)

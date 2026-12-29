@@ -1134,7 +1134,7 @@ R does not have the contacts' manifests or prekey records, and contacts do not k
   - Each piece is cached at each own device's anchors with `CacheBundle`, under `object_tag(i) = keyed_hash(derive_key(IDENTITY_MANIFEST_OBJECT, object_key), u8(i))[..8]`.
   - The anchors hold it for `RESTORE_BEACON_HOLD`, renewed while the account is in use, and within `ANCHOR_HOLD_QUOTA`. An 8-device object is about 94 KB in 14 pieces.
   - It costs no postage: an anchor holds for its registered client, as M4 parks the backup.
-  - Every own device also serves it on any link (`FetchBundle` by tag).
+  - Every own device also serves it on any link (`FetchBundle` by tag); one that is a relay only to those who know it ("As built" below, *A relay*).
   - A new object is made when the manifest changes or a prekey record rotates.
 
 **The restore, step by step** (R; ALGORITHMS §15 plans each step's path):
@@ -1177,7 +1177,7 @@ R does not have the contacts' manifests or prekey records, and contacts do not k
      - A setup that found no place is a reason to read the beacon too. Otherwise a false claim in the name of the contact's own device, made while its beacon could not be found, would keep the contact out: its setup would find the place taken, and nothing would look again.
      - However many claims come, a contact's beacon is read once in `BEACON_ACK_WAIT`.
    - **As built** (steps 2, 4 and 5; `hp-node::engine::beacon`, `hp-identity::beacon_store`, `hp-net::node::beacon`; what the text above leaves open is *provisional, for orch*):
-     - *Order.* The anchors get the object's pieces before a beacon names it, and nothing is published before there is an anchor. A relay takes no anchors (M4 §6.2), so an account whose devices are all relays publishes no beacon (open, for orch). The pieces of the object before it stay for 10 minutes more, for whoever read the older item.
+     - *Order.* The anchors get the object's pieces before a beacon names it, and nothing is published before there is an anchor. *A relay* takes anchors for its own object, as it does for a reusable invite (M4 §6.2; orch, 2026-12-29), so its beacon names other relays and never its own address. All relays are in the swarm, so a reader of the beacon could ask each of them for the object, and one that has it and is not named would be the account's own device. So a relay gives its own object only on the link of a contact's or an own device (by the node key that the device published, or by the binding it proved in the session; a tag that somebody claims is none), and on a link where it has made an `Offer` (step 6). Anybody else gets the answer for a tag that nobody ever used, for each piece, and the tag is not even looked at. The relay announces none of these tags, and neither its interest filter nor its served tags have them. The same object posted here by a client (another own device has this relay for its anchor, and its beacon says so) is served and announced as any other. A relay is never its own anchor. When it has neither an object nor a reusable invite any more, it looks for no new anchors, and the links to those it has stay until they go down, as after its last reusable invite. The pieces of the object before it stay for 10 minutes more, for whoever read the older item.
      - *One object for each change.* `beacon_object` (§7.7) keeps the object over a stop. It is made anew only when the manifest or an own prekey record changes, and not while an own device's record is missing here.
      - *Several own devices* each make an object of the same contents, under their own random keys. All take the one with the lower hash as soon as they read it, so a contact fetches one object, not one for each device.
      - *`seq`* is the higher of the time in seconds and the highest number found + 1.
@@ -1193,7 +1193,7 @@ R does not have the contacts' manifests or prekey records, and contacts do not k
      - *No link has to be bound for it,* and none gets bound by it.
      - *Reached* is a device that gave a valid answer, or that has a session with R which it began or has spoken in: a contact that found R by the beacon and wrote needs no push.
      - *When a race ends:* 15 s after R knows the contact's manifest and has an anchor, as in case (a) below, or when its handshake is over. A contact whose beacon was not found has no race.
-     - *When a notice goes:* once the pull is over, so that no stamp is minted before it, and once the beacon stands, since C needs the anchors for the object. A device that takes no anchors (a relay) sends none. At most 32 wait for their stamp at a time, in backup order.
+     - *When a notice goes:* once the pull is over, so that no stamp is minted before it, and once the beacon stands, since C needs the anchors for the object. So a device without an anchor sends none. At most 32 wait for their stamp at a time, in backup order.
      - *A hello* goes at most twice on a link, 30 s apart. A handshake ends `LINK_OFFER_TIMEOUT` after its last step, at both ends.
      - *Several devices of R's account:* the handshake does not say which one R is. C makes the setup for the first in the manifest that it has no session with. If that was another one, R cannot open it, but C has the manifest, which is what the push is for. C sets up a session with the others in bundles.
      - *The answer's setup* goes again if C made one before that R has not answered, so an answer that got lost costs nothing. It leaves after the commit that stores the session.
@@ -1281,6 +1281,8 @@ A probe made without the secret matches nothing, so C's silence tells the prober
 
 **What the restore reveals:**
 - **To a DHT node:** the publisher's IP next to one more opaque, rotating key per account, as with presence today. Beacon reads come from many addresses; with "hide my IP" they go over Tor (tier 6).
+- **A residual, to a DHT node that stores the beacon** (orch, 2026-12-29). It sees the address that put the item, so it learns that this address publishes *some* beacon. If it can also read this one, as a contact can, or whoever has a contact's lost phone, it learns whose address that is. This holds for every device, and it weighs more for a relay, whose address is public and stays the same. An idea for later, not built: the put goes by way of an anchor.
+- **A residual, to an anchor that can read the beacon** (orch, 2026-12-29). The publisher's link and the tags of its object come together at its anchors. So a reader of the beacon who runs one of the anchors that it names learns the publisher's address, a relay's too.
 - **A residual, to a DHT node during R's pull** (the stand-in, 2026-12-12). R reads up to 1 300 beacons in about a minute, so a node that stores several of them sees one IP read many opaque keys at once.
   - The keys are blinded per epoch, so the node cannot tell whose they are.
   - Once a mix circuit is up, R sends these reads through the mix exit (`DhtProxyGet`), as presence reads do (M4 §7.2).
@@ -1288,6 +1290,7 @@ A probe made without the secret matches nothing, so C's silence tells the prober
 - **To an anchor:** that its client cached a few pieces under random tags.
 - **To a carrier:** a notice is one message-kind bundle to a contact's account and mailbox tags, like any other.
 - **To a holder of the address key set (a contact):** the manifest and the anchors, which contacts receive anyway; that the account restored from its phrase; and, on a direct link (tier 2), the new device's address.
+- **Residual: a single relay** (orch, 2026-12-29). Where a network has only one relay, an account whose devices are all relays, that one, has no anchor and so no beacon: a restored contact finds it by its own message only, and its own restore is found by nobody. It ends when a second relay is there.
 - **To a removed contact or a revoked device:** nothing new after the next rotation. Its key set no longer finds the beacon.
 - **To nobody else:** whether the two accounts are contacts.
 

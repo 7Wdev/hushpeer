@@ -3072,6 +3072,7 @@ impl Engine {
                 }
             }
         }
+        self.show_offered();
         if let Some(live) = self.live.as_mut() {
             // also when what could not be written is gone by itself (its ack came): nothing waits
             live.relay_behind = false;
