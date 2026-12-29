@@ -637,6 +637,13 @@ The mobile renderer passes the surface configuration required by the locked vers
 
 ## Next action
 
+**After a push the link is bound in the session (orch's implementor, 2026-12-29; for train 4, not gated).** Spec M5a §6.3, "As built". No new frame or type.
+- **What was wrong:** the exchange makes its one offer before the push's session is there. In two traced runs one of six links between the restored device and its contacts was bound.
+- **What it does now:** the restored device sends a stamped `LINK_BINDING` in that session, once for a link, and the contact answers with its own.
+- **Where:** `answer_part` and `bind_pushed` in `hp-node` `engine/push.rs`, `may_bind` in `engine/exchange.rs`. **Tests:** five new in `engine::push::tests`, and two older ones ask for it too. `engine::push::` 26/0/0 on 15bf5b62 with this and the change below (Windows, release).
+- **Measured, the small M10 run, three runs with both changes:** the message that had taken 34 s is there after 9.9, 10.8 and 11.1 s; 3, 4 and 4 of 4 links bound (the restored device's mailbox is the fourth). The first run's miss led to the case of a setup that came in bundles first, cured since; not measured again.
+- **Not run yet:** anything on 46436867, the whole of `hp-node`, clippy.
+
 **What the user wrote goes before old manifests and prekey records (orch's implementor, 2026-12-29; for train 4, not gated).** Spec M1b §6.7. No wire change, no migration.
 - **What was wrong:** in the small M10 run a contact's message took 34 s to the restored device. It lay behind 159 bundles of the contact's own manifests and prekey records, which nobody acknowledges, on a link that gives 8 bundles a second. By the code a contact of years has up to about 80 of them.
 - **What it does now:** the bundles to one contact are built in four groups: a setup, a manifest that its device lacks and a notice, what the user wrote, the rest. Rows of other contacts keep their places.

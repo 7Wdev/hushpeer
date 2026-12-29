@@ -16,7 +16,15 @@
 //! device has published: anybody else sees no hello at all. Not on a LAN: there a device is known by its
 //! tag alone, and every contact of that device can claim it. A hello there would tell the claimer
 //! whom R knows. A contact in the same network gets the notice, which goes over the LAN too.
-//! No link has to be bound for any of this, and none gets bound by it.
+//!
+//! **The link is bound afterwards** (orch, 2026-12-29). No link has to be bound for the handshake, and the
+//! handshake can't bind one: the pair's secret is on every device of the account, the lost one too, so it
+//! proves the account and not the device. Only a session does. The exchange (`engine::exchange`) makes its one
+//! offer when a link comes up, and the session is there a second or two later, so nearly every link of a push
+//! stayed unbound: 8 bundles a second, and a stamp for each. So once C's answer was valid and R has the
+//! session, R sends its value of the link in that session in a stamped bundle, as at a first contact, and C
+//! answers with its own. It hides nothing from C, who has just proven the pair's secret on this very link; for
+//! anybody else it is one more bundle.
 //!
 //! **What a peer can make this device keep:** one handshake for each link, for `SHAKE_MS` after its
 //! last step; the parts of one `Answer`, and those only after an `Offer`; one notice for each contact.
@@ -461,13 +469,40 @@ impl Live {
         let Some(setup) = whole else { return trace(format_args!("push: a wrong answer on link {id}")) };
         self.push.answered.insert(to);
         self.push.looked_ms = 0;
-        let Some(Ok(setup)) = setup.map(|s| s.encode()) else { return };
+        let Some(setup) = setup else {
+            // C has a session with this device already
+            if let Some(sid) = self.dev.active_session(&to.0, &to.1) {
+                self.bind_pushed(id, &to, sid, now, rng);
+            }
+            return;
+        };
+        let Ok(setup) = setup.encode() else { return };
+        let had: BTreeSet<[u8; 16]> = self.dev.sessions.iter().map(|s| s.id).collect();
         let tag = self.next_tag;
         self.next_tag += 1;
         let evs = self.dev.open_setup(tag, &setup, now, rng);
-        trace(format_args!("push: a contact answered on link {id}, with a setup"));
+        let became = evs.iter().find_map(|e| if let SEv::Recv { tag: t, result } = e { (*t == tag).then_some(*result) } else { None }).unwrap_or("nothing");
+        trace(format_args!("push: a contact answered on link {id}, with a setup: {became}"));
         self.dirty = true;
         self.session_events(evs, ev, now);
+        // none for a setup that this device could not open, or that is another device's. One that is a copy
+        // was opened when it came in bundles, which are quicker at times
+        let sid = match became {
+            "dup" if self.dev.heard_from(&to.0, &to.1) => self.dev.active_session(&to.0, &to.1),
+            _ => self.dev.sessions.iter().find(|s| !had.contains(&s.id) && (s.peer_account, s.peer_device) == to).map(|s| s.id),
+        };
+        if let Some(sid) = sid {
+            self.bind_pushed(id, &to, sid, now, rng);
+        }
+    }
+
+    /// The push has succeeded on link `id` with device `to`, in session `sid`: this end's value of the link
+    /// goes to it there, once in the link's life, unless the link is bound or may not be.
+    fn bind_pushed(&mut self, id: u64, to: &DevKey, sid: [u8; 16], now: u64, rng: &mut dyn CryptoRng) {
+        if self.may_bind(id, to) {
+            self.send_link_binding(&to.0, Some(sid), id, now, rng);
+            self.dirty = true;
+        }
     }
 
     /// Whether contact device `k` knows this device.

@@ -172,11 +172,15 @@ impl World {
     }
     /// What each has in its outbox for the other gets there, and what follows from it.
     fn mail(&mut self) {
+        self.mail_of(&[true, false]);
+    }
+    /// The same of these sides alone (`true`: R's).
+    fn mail_of(&mut self, sides: &[bool]) {
         for _ in 0..6 {
             self.later(1_000);
             self.net.step(R, &mut self.r, self.t);
             self.net.step(M, &mut self.p.m, self.t);
-            for from_r in [true, false] {
+            for from_r in sides.iter().copied() {
                 let (from, to) = if from_r { (&mut self.r, &mut self.p.m) } else { (&mut self.p.m, &mut self.r) };
                 let (acc, dev) = to.key();
                 let last = &mut self.mailed[usize::from(!from_r)];
@@ -458,7 +462,8 @@ fn a_set_that_is_due_waits_for_a_late_manifest() {
 }
 
 /// Step 6 over a link: M drops the lost device and gives R a session, though it never looked for R, no
-/// link is bound and the lost device still runs. Then each can write to the other.
+/// link is bound and the lost device still runs. Then each can write to the other. In that session R sends
+/// its value of the link, once, and M its own, so that both have it bound.
 #[test]
 fn a_restored_device_tells_its_contact_over_their_link() {
     let mut w = world("push-live", 701);
@@ -485,9 +490,14 @@ fn a_restored_device_tells_its_contact_over_their_link() {
     let steps: Vec<(bool, u8)> = [(true, 1), (false, 2), (true, 3)].into_iter().chain([(false, 4); 8]).collect();
     assert_eq!(seen, steps, "one handshake, and no more");
     assert_eq!(w.net.reads.get(&M), None, "M read no beacon");
-    assert!(w.r.live().bound.is_empty() && w.p.m.live().bound.is_empty());
-    w.told();
+    assert_eq!(bound(&mut w), (vec![], vec![]), "not by the handshake");
     let (rk, mk) = (w.r.key(), w.p.m.key());
+    assert_eq!((bindings(&mut w.r), bindings(&mut w.p.m)), (vec![mk.1], vec![]), "R's comes first, to M's device alone");
+    w.told();
+    assert_eq!(bound(&mut w), (vec![(8, mk)], vec![(8, rk)]), "by the session");
+    w.rounds(8);
+    w.mail();
+    assert_eq!((bindings(&mut w.r), bindings(&mut w.p.m)), (vec![mk.1], vec![rk.1]), "each once");
     // the backup's set is rotated: M gets the new one in this session (step 3)
     assert_eq!(w.sets_came(), 1);
     // both ways, in that session
@@ -1011,6 +1021,7 @@ fn of_two_restored_devices_the_one_without_a_session_gets_the_setup() {
         assert!(w.p.m.live().dev.active_session(&rk.0, &rk.1).is_some());
         assert!(w.p.m.live().dev.active_session(&rk.0, &d).is_some());
         assert_eq!(w.r.live().dev.heard_from(&mk.0, &mk.1), known, "{known}: whether R could open it");
+        assert_eq!(bindings(&mut w.r).len(), usize::from(known), "{known}: no binding after a setup that R can't open");
         w.later(2 * RACE_MS);
         w.rounds(6);
         assert!(restore::restored_accounts(&w.r.live().store).unwrap().is_empty() && notices(&mut w.r).is_empty(), "{known}");
@@ -1031,4 +1042,151 @@ fn of_two_restored_devices_the_one_without_a_session_gets_the_setup() {
             assert!(live.dev.graphs.get(&mk.0).is_some_and(has), "and R has it");
         }
     }
+}
+
+/// To which devices `n` has sent a stamped `LINK_BINDING`, one entry for each envelope.
+fn bindings(n: &mut Node) -> Vec<[u8; 16]> {
+    let sql = "SELECT o.to_device FROM outbox o JOIN message m ON m.conv_id = o.conv_id AND m.message_id = o.message_id WHERE m.content_type = ?1 ORDER BY o.out_id";
+    let mut st = n.live().store.conn().prepare(sql).unwrap();
+    st.query_map([ctype::LINK_BINDING], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+}
+
+/// The links that R and M have bound.
+fn bound(w: &mut World) -> (Vec<(u64, DevKey)>, Vec<(u64, DevKey)>) {
+    let of = |n: &mut Node| n.live().bound.iter().map(|(l, k)| (*l, *k)).collect();
+    (of(&mut w.r), of(&mut w.p.m))
+}
+
+/// The handshake's answer says that M has a session with R already: the link is bound in that one.
+#[test]
+fn an_answer_without_a_setup_binds_the_link_too() {
+    let mut w = world("push-bind-has", 1001);
+    let (rk, mk) = (w.r.key(), w.p.m.key());
+    // R writes first. M reads it, and R has heard nothing of M yet
+    write(&mut w.r, &mk.0, "a new phone");
+    w.mail_of(&[true]);
+    assert!(w.p.m.live().dev.heard_from(&rk.0, &rk.1), "control: M has heard R");
+    assert!(!w.r.live().dev.heard_from(&mk.0, &mk.1), "control: R hasn't heard M");
+    w.link(8);
+    let seen = w.rounds(12);
+    assert_eq!(seen, [(true, 1), (false, 2), (true, 3), (false, 4)], "an answer in one part: no setup");
+    w.mail();
+    assert_eq!(bound(&mut w), (vec![(8, mk)], vec![(8, rk)]));
+}
+
+/// R has written to M already, and its own setup is still on its way when M's comes over the link. Whichever
+/// session the two go on with, the link is bound in it.
+#[test]
+fn crossing_setups_bind_the_link_too() {
+    for later in [false, true] {
+        let mut w = world(&format!("push-bind-cross-{later}"), 1101 + u64::from(later));
+        let (rk, mk) = (w.r.key(), w.p.m.key());
+        // `later`: R's session has the higher number, by a clock that was ahead
+        let t = w.t;
+        w.net.at(&w.p.clock, t + if later { 600_000 } else { 0 });
+        write(&mut w.r, &mk.0, "a new phone");
+        w.net.at(&w.p.clock, t);
+        assert!(w.r.live().dev.active_session(&mk.0, &mk.1).is_some(), "control: R has begun a session");
+        w.link(8);
+        let seen = w.rounds(16);
+        assert_eq!(seen.iter().filter(|s| **s == (false, 4)).count(), 8, "control: M's answer has a setup");
+        assert_eq!(bindings(&mut w.r), [mk.1], "{later}");
+        w.mail();
+        assert_eq!(bound(&mut w), (vec![(8, mk)], vec![(8, rk)]), "{later}");
+    }
+}
+
+/// M's setup goes in bundles too, and they are quicker than the answer: R has opened it when the answer
+/// brings it once more. The link is bound all the same.
+#[test]
+fn a_setup_that_came_in_bundles_first_binds_the_link_too() {
+    let mut w = world("push-bind-dup", 1111);
+    let (ek, rk, mk) = (w.p.e.key(), w.r.key(), w.p.m.key());
+    // M finds R by its beacon, and has a session that R knows nothing of
+    write(&mut w.p.m, &ek.0, "are you there?");
+    w.net.step(M, &mut w.p.m, w.t);
+    assert_eq!(w.known_at_m(), [rk.1], "control");
+    w.link(8);
+    let mut seen = Vec::new();
+    while !seen.contains(&(true, msg_type::OFFER)) {
+        assert!(seen.len() < 9, "control: R makes its offer");
+        seen = [seen, w.round()].concat();
+    }
+    assert!(!w.r.live().dev.heard_from(&mk.0, &mk.1), "control");
+    w.mail_of(&[false]);
+    assert!(w.r.live().dev.heard_from(&mk.0, &mk.1), "control: R has opened M's setup");
+    w.rounds(4);
+    w.mail();
+    assert_eq!((bound(&mut w), bindings(&mut w.r)), ((vec![(8, mk)], vec![(8, rk)]), vec![mk.1]));
+}
+
+/// No binding goes for a link that lost its binding for good, for a device that asked for too much, or for
+/// a link that is bound already; and M answers none on a link that it has barred.
+#[test]
+fn a_barred_link_a_flooder_and_a_bound_link_get_no_binding() {
+    for (i, case) in ["control", "barred at R", "barred at M", "a flooder", "bound already"].into_iter().enumerate() {
+        let mut w = world(&format!("push-bind-{i}"), 1011 + 10 * i as u64);
+        let (rk, mk) = (w.r.key(), w.p.m.key());
+        w.link(8);
+        let t = w.t;
+        match case {
+            "barred at R" => w.r.live().exchange.bar(8),
+            "barred at M" => w.p.m.live().exchange.bar(8),
+            "a flooder" => {
+                w.r.live().bound.insert(7, mk);
+                w.r.live().flooded_on(7, t, &mut TestRng::seeded(6));
+            }
+            "bound already" => {
+                w.r.live().bound.insert(8, mk);
+            }
+            _ => {}
+        }
+        w.rounds(16);
+        let sent = usize::from(matches!(case, "control" | "barred at M"));
+        assert_eq!(bindings(&mut w.r).len(), sent, "{case}");
+        w.mail();
+        assert!(w.r.live().dev.heard_from(&mk.0, &mk.1), "control, {case}: the session is there all the same");
+        assert_eq!(bindings(&mut w.p.m).len(), usize::from(case == "control"), "{case}: M's");
+        let at_r = if matches!(case, "control" | "bound already") { vec![(8, mk)] } else { vec![] };
+        assert_eq!(bound(&mut w), (at_r, if case == "control" { vec![(8, rk)] } else { vec![] }), "{case}");
+    }
+}
+
+/// The lost device has the pair's secret too, so the handshake says nothing of the device: only a session
+/// does. What the lost one says of the link between M and R binds nothing and is not answered, neither before
+/// M has R's manifest nor after: not R's own value, had it got hold of it, nor any other. M's value goes
+/// to R alone.
+#[test]
+fn the_lost_device_gets_no_binding() {
+    let mut w = world("push-bind-lost", 1071);
+    let (rk, mk) = (w.r.key(), w.p.m.key());
+    w.link(8);
+    let of_r = w.r.live().link_bind[&8].payload(&rk);
+    let other = [&of_r[..1], &[0x77; 16][..]].concat();
+    let from_e = |w: &mut World, seed: u64| {
+        let mut n = 0;
+        for p in [&of_r, &other] {
+            let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: seed, parents: Vec::new(), payload: p.clone() };
+            let t = w.t;
+            let evs = w.p.e.live().dev.send_content(&mk.0, &c, t, &mut TestRng::seeded(seed)).unwrap();
+            for e in evs {
+                if let SEv::Emit { envelope, to: Some(d) } = e
+                    && (d.account, d.device) == mk
+                {
+                    w.p.m.bundle(&envelope);
+                    n += 1;
+                }
+            }
+            w.p.m.e.commit_and_release();
+        }
+        assert!(n >= 2, "control: the lost device has a session with M");
+    };
+    from_e(&mut w, 21);
+    assert_eq!((bound(&mut w).1, bindings(&mut w.p.m)), (vec![], vec![]), "before M has R's manifest");
+    w.rounds(16);
+    assert_eq!(w.known_at_m(), [rk.1]);
+    from_e(&mut w, 31);
+    assert_eq!((bound(&mut w).1, bindings(&mut w.p.m)), (vec![], vec![]), "after");
+    w.mail();
+    assert_eq!((bound(&mut w), bindings(&mut w.p.m)), ((vec![(8, mk)], vec![(8, rk)]), vec![rk.1]), "control: R's own binds it, and M's goes to R alone");
 }
