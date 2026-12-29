@@ -470,3 +470,96 @@ async fn a_sender_goes_to_nobody_who_announces_the_tag_it_writes_to() {
     s.shutdown();
     r.shutdown();
 }
+
+/// M5a §6.3: a mailbox behind a NAT holds a backup of three pieces, and a restored device R asks for it
+/// by the mailbox's anchor. How long R takes, from its first question, while `others` links ask that
+/// anchor for four of the mailbox's own tags, 50 times a second.
+async fn a_backup_fetched_beside(others: u8) -> Duration {
+    use hp_net::tagdir::Sealed;
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 50), None);
+    let behind = |last: u8| {
+        let n = world.add_nat(NatCfg::new(Mapping::EndpointIndependent, Filtering::AddressPortDependent), Ipv4Addr::new(192, 0, 2, last), None);
+        world.add_host(Ipv4Addr::new(10, 0, 0, last), Some(n))
+    };
+    let (own_tags, pieces) = ([[0x74u8; 8], [0x75; 8], [0x76; 8], [0x77; 8]], [[1u8; 8], [2; 8], [3; 8]]);
+    let mut rcfg = NetConfig::new(false);
+    (rcfg.relay, rcfg.pow_bits) = (true, 4);
+    let mut relay = SimNode::start(&world, &store, hr, rcfg, 1);
+    relay.net.send(NetCmd::SetOwn(own(1)));
+    assert!(wait_for(&mut relay.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some(), "relay identity");
+    let mut b = client(&world, &store, behind(2), 2, &own_tags);
+    b.net.send(NetCmd::SetKept { tags: Tags(pieces.to_vec()), first: Tags(vec![pieces[0]]) });
+    // its own tags and the first piece's
+    for n in [own_tags.len(), 1] {
+        assert!(wait_for(&mut b.events, 120, |e| matches!(e, NetEvent::Registered { ok, refused: 0 } if *ok == n)).await.is_some(), "the mailbox's tags");
+    }
+    let net = b.net.clone();
+    let mailbox = tokio::spawn(async move {
+        while let Some(e) = b.events.recv().await {
+            if let NetEvent::PieceAsked { link, ask, tag } = e {
+                assert!(pieces.contains(&tag.0), "it is asked for its backups only");
+                net.send(NetCmd::SendPiece { link, ask, tag, piece: Some(Sealed(vec![tag.0[0]; 7_000])) });
+            }
+        }
+    });
+    let answers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for i in 0..others {
+        let mut o = client(&world, &store, behind(10 + i), 10 + i, &[]);
+        assert!(wait_for(&mut o.events, 120, |e| matches!(e, NetEvent::Anchored { .. })).await.is_some(), "one of the others at the anchor");
+        o.net.send(NetCmd::FetchRecovery { tags: Tags(own_tags.to_vec()), first: Tags(own_tags.to_vec()), busy: Vec::new() });
+        let answers = answers.clone();
+        tasks.push(tokio::spawn(async move {
+            let (mut at, mut again) = (None, tokio::time::interval(Duration::from_millis(20)));
+            loop {
+                tokio::select! {
+                    e = o.events.recv() => match e {
+                        Some(NetEvent::Recovery { link, bundle, .. }) => {
+                            assert!(bundle.is_none());
+                            answers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            at = Some(link);
+                        }
+                        Some(_) => {}
+                        None => break,
+                    },
+                    _ = again.tick() => if let Some(link) = at {
+                        o.net.send(NetCmd::AskPieces { link, first: None, tags: Tags(own_tags.to_vec()) });
+                    },
+                }
+            }
+        }));
+    }
+    let mut r = client(&world, &store, behind(3), 3, &[]);
+    assert!(wait_for(&mut r.events, 120, |e| matches!(e, NetEvent::Anchored { .. })).await.is_some(), "R at the anchor");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let before = answers.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(before >= 50 * usize::from(others), "the others ask on and on: {before}");
+    let t = tokio::time::Instant::now();
+    r.net.send(NetCmd::FetchRecovery { tags: Tags(vec![pieces[0]]), first: Tags(vec![pieces[0]]), busy: Vec::new() });
+    let mut got = std::collections::BTreeSet::new();
+    while got.len() < pieces.len() {
+        let e = tokio::time::timeout_at(t + Duration::from_secs(60), r.events.recv()).await.expect("the backup within a minute").unwrap();
+        if let NetEvent::Recovery { link, tag, bundle: Some(_) } = e {
+            if tag.0 == pieces[0] {
+                r.net.send(NetCmd::AskPieces { link, first: Some(tag), tags: Tags(pieces[1..].to_vec()) });
+            }
+            got.insert(tag.0);
+        }
+    }
+    let took = t.elapsed();
+    tasks.iter().chain([&mailbox]).for_each(|t| t.abort());
+    r.shutdown();
+    relay.shutdown();
+    took
+}
+
+/// Whoever knows tags that the mailbox registered for itself, as each of its contacts does, can't
+/// keep a restored device from the backup with them (orch, issue #1, 8201444963).
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn five_links_that_ask_for_a_mailboxs_own_tags_do_not_delay_a_restore() {
+    let (alone, beside) = (a_backup_fetched_beside(0).await, a_backup_fetched_beside(5).await);
+    eprintln!("the backup after {alone:?} alone, {beside:?} beside five that ask on and on");
+    assert!(beside <= alone + Duration::from_millis(50), "{alone:?}, {beside:?}");
+}

@@ -24,18 +24,29 @@
 //! all who come by one anchor come on one link: without the number they would take each other's turns,
 //! and one of them could mix the pieces of its own set into another one's.
 //!
-//! **Bounds.** At most [`ASKERS_MAX`] links ask one client at once. What a link has asked for and not
+//! **Bounds.** At most [`ASKERS_MAX`] links have a place at one client, and the others wait. **Only an
+//! answer with something in it gives a place** (orch, issue #1, 8201444963): a client's own tags are
+//! registered as well, and its contacts know them. Whoever asks for those again and again is told
+//! "nothing" each time and keeps nobody out, not even while its question is on its way. Without a
+//! place a link has at most [`FIRSTS_OPEN_MAX`] questions open at a client. A place that was earned
+//! isn't lost by a "nothing": or a few links that know a held tag could hand the places round, and the
+//! client, which remembers only so many askers' turns, would forget an honest one's.
+//!
+//! What a link has asked for and not
 //! been given counts as an answer that waits for it (`takes`), so it is never more than
 //! `ANSWERS_WAIT_MAX / PIECE_FRAMES` (64) pieces. Nothing is kept here.
 
 use super::*;
 
-/// Links whose questions one client is asked at once.
+/// Links that have a place at one client at once.
 pub(super) const ASKERS_MAX: usize = 4;
 /// A link that asked nothing of a client for this long has no place there any more.
 const PLACE_IDLE_MS: u64 = 15_000;
 /// While others wait, a link has its place for this long.
 const PLACE_MS: u64 = 60_000;
+/// Questions that a link without a place may have open at a client. A mailbox holds an
+/// account's set under one week's tags.
+const FIRSTS_OPEN_MAX: usize = 4;
 /// How long a client has for its answer while another one could be asked, and in all. What comes
 /// later is nobody's.
 const NEXT_MS: u64 = 10_000;
@@ -58,12 +69,19 @@ enum Who {
     Client(NodeId),
 }
 
-/// A link's place at a client.
+/// A link at a client.
 struct Place {
-    /// `AskClient::ask`.
+    /// `AskClient::ask`. It stays the same whether the link has a place or not.
     number: u32,
     since_ms: u64,
+    /// 0: it has no place.
     used_ms: u64,
+}
+
+impl Place {
+    fn held(&self, now: u64) -> bool {
+        now.saturating_sub(self.used_ms) < PLACE_IDLE_MS
+    }
 }
 
 struct Question {
@@ -113,20 +131,24 @@ impl Passing {
         a.turns.push((tag, w));
     }
 
-    /// The number of `link` at client `k`, if it may ask there now.
-    fn place(&mut self, link: LinkId, k: NodeId, now: u64) -> Option<u32> {
-        let has = |p: &Place| now.saturating_sub(p.used_ms) < PLACE_IDLE_MS;
-        if let Some(p) = self.0.get_mut(&link).and_then(|a| a.places.get_mut(&k)).filter(|p| has(p)) {
+    /// The links with a place at client `k`, and since when.
+    fn placed(&self, k: NodeId, now: u64) -> Vec<(u64, LinkId)> {
+        self.0.iter().filter_map(|(l, a)| a.places.get(&k).filter(|p| p.held(now)).map(|p| (p.since_ms, *l))).collect()
+    }
+
+    /// The number of `link` at client `k`, if it may ask there now: if it has a place there, or could
+    /// have one.
+    fn number(&mut self, link: LinkId, k: NodeId, now: u64) -> Option<u32> {
+        if let Some(p) = self.0.get_mut(&link).and_then(|a| a.places.get_mut(&k)).filter(|p| p.held(now)) {
             p.used_ms = now;
             return Some(p.number);
         }
-        let there: Vec<(u64, LinkId)> = self.0.iter().filter_map(|(l, a)| a.places.get(&k).filter(|p| has(p)).map(|p| (p.since_ms, *l))).collect();
-        if there.len() >= ASKERS_MAX {
-            // the one that has been there longest makes way, if it had its time
-            let (_, longest) = there.into_iter().min().filter(|(since, _)| now.saturating_sub(*since) >= PLACE_MS)?;
-            if let Some(p) = self.0.get_mut(&longest).and_then(|a| a.places.get_mut(&k)) {
-                p.used_ms = 0;
-            }
+        let there = self.placed(k, now);
+        if there.len() >= ASKERS_MAX && !there.iter().any(|(since, _)| now.saturating_sub(*since) >= PLACE_MS) {
+            return None;
+        }
+        if self.0.get(&link).is_some_and(|a| a.open.values().filter(|q| q.of == k).count() >= FIRSTS_OPEN_MAX) {
+            return None;
         }
         let taken: Vec<u32> = self.0.values().filter_map(|a| a.places.get(&k).map(|p| p.number)).collect();
         let p = self.0.entry(link).or_default().places.entry(k).or_insert_with(|| {
@@ -140,8 +162,26 @@ impl Passing {
             }
             Place { number: u32::from_be_bytes(number), since_ms: 0, used_ms: 0 }
         });
-        (p.since_ms, p.used_ms) = (now, now);
         Some(p.number)
+    }
+
+    /// Client `k` gave `link` something: that is what a link has a place for.
+    fn given(&mut self, link: LinkId, k: NodeId, now: u64) {
+        let there = self.placed(k, now);
+        let had = there.iter().any(|(_, l)| *l == link);
+        if !had && there.len() >= ASKERS_MAX {
+            // the one that has been there longest makes way, if it had its time
+            let Some((_, longest)) = there.into_iter().min().filter(|(since, _)| now.saturating_sub(*since) >= PLACE_MS) else { return };
+            if let Some(p) = self.0.get_mut(&longest).and_then(|a| a.places.get_mut(&k)) {
+                p.used_ms = 0;
+            }
+        }
+        if let Some(p) = self.0.get_mut(&link).and_then(|a| a.places.get_mut(&k)) {
+            if !had {
+                p.since_ms = now;
+            }
+            p.used_ms = now;
+        }
     }
 }
 
@@ -215,7 +255,7 @@ impl<D: DhtApi> Actor<D> {
                 Who::Client(k) => k,
             };
             let Some(to) = self.netlinks.iter().find(|(_, n)| n.peer == k).map(|(l, _)| *l) else { continue };
-            let number = if self.link_has_room(to) { self.passing.place(link, k, now) } else { None };
+            let number = if self.link_has_room(to) { self.passing.number(link, k, now) } else { None };
             let Some(ask) = number else {
                 put_off = true;
                 continue;
@@ -236,11 +276,9 @@ impl<D: DhtApi> Actor<D> {
         let waits = |a: &Asker| a.places.get(&peer).is_some_and(|p| p.number == ask) && a.open.get(&tag).is_some_and(|q| q.of == peer);
         let Some((link, a)) = self.passing.0.iter_mut().find(|(_, a)| waits(a)).map(|(l, a)| (*l, a)) else { return };
         let Some(q) = a.open.remove(&tag) else { return };
-        if let Some(p) = a.places.get_mut(&peer) {
-            p.used_ms = p.used_ms.max(now_ms());
-        }
         match bundle {
             Some(b) => {
+                self.passing.given(link, peer, now_ms());
                 if self.served.get(&tag).and_then(|c| c.get(&peer)).is_some() {
                     self.passing.gave(link, tag, Who::Client(peer));
                 }

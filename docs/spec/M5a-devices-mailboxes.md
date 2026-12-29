@@ -1159,7 +1159,10 @@ After `RestoreAccount` (M4 §15.8), the new device looks for 14 weeks of recover
    - *An invite's tag* (`REG_RESERVED_INVITE_TAG`) is never passed on: its bundle is at the anchor or nowhere.
    - *B answers `AskClient` with pieces of the backups it holds,* and with nothing else it has. It answers whoever asks, as it does for a `FetchBundle`: a tag names the piece, and that is all it takes.
    - *A question can be lost with a link of B's.* The anchor sends it again over the link that took its place, and when R asks again after 4 s or more.
-4. **Bounds** (implementation constants). At most 4 links ask one client at once; a link that others wait for keeps its place for a minute at most. What a link was promised by a client counts as an answer that waits for it (M4 §5), so at most 64 pieces are under way for it. The anchor keeps none of them. A question that finds no place gets no answer and is asked again, since a "nothing" would send R away.
+4. **Bounds** (implementation constants). At most 4 links have a place at one client; one that others wait for keeps it for a minute at most.
+   - ***Only an answer with something in it gives a place*** (orch, 8201444963). A client's own tags are registered at the anchor as well, and its contacts know them. Whoever asks for those hears "nothing" and keeps nobody out, however many links ask and how fast. It isn't enough to take the place back after the "nothing": five links that ask again at once always have a question on its way. Without a place a link has at most 4 questions open at a client.
+   - A "nothing" doesn't take an earned place away. Otherwise a co-mailbox could hand the 4 places round among many links of its own, and B, which remembers the turns of 64 askers on a link, would forget R's: R would be given pieces of two sets.
+   - What a link was promised by a client counts as an answer that waits for it (M4 §5), so at most 64 pieces are under way for it. The anchor keeps none of them. A question that finds no place gets no answer and is asked again, since a "nothing" would send R away.
 - **What each learns.**
   - R and the DHT: that a relay speaks for somebody who has the backup, as before for a relay that has it. Not who, and no address.
   - *The anchor: that its client B holds a backup,* once somebody asks for it, and the size of it. It sees B's address anyway, and it sees R's. It can't tell whose backup it is, nor open it.
@@ -1170,6 +1173,7 @@ After `RestoreAccount` (M4 §15.8), the new device looks for 14 weeks of recover
   - register them at the same anchor, on many links, and give a first piece and nothing after it: each of these costs R a lie of that anchor, 5 s and twice as long each time, so 7 of them outlast the search there. B's other anchors and the other mailboxes are not affected, unless it does it there too;
   - ask B by its anchor again and again, and use up its connection and data, as it can on a link of its own;
   - register one as an invite's at an anchor before B does (M4 §6.1), and keep B's registration out there.
+  Whoever knows a tag that B registered for itself, such as a contact, can have up to 4 small questions a link at B at once by its anchor, each answered with "nothing".
   An anchor can say that nobody has anything. R then has B's other anchors, and the other mailboxes'.
 
 From a version 2 blob the device restores the blocklist (as M4), its own address key set and mailbox assignments (it keeps listening on the old tags, so contacts' new messages reach it), the contact list, invites and settings, and raises its manifest version above `manifest_floor`.
