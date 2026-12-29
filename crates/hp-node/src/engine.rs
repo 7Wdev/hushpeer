@@ -8305,7 +8305,9 @@ impl Live {
                 continue;
             }
             let conv = conv_of(acc);
-            let last: i64 = self.store.conn().query_row("SELECT coalesce(max(sent_ms), 0) FROM message WHERE conv_id = ?1", [&conv[..]], |r| r.get(0)).unwrap_or(0);
+            // by what the user sees; a contact with whom nobody has written yet, by its adding
+            let sql = format!("SELECT coalesce((SELECT max(sent_ms) FROM message WHERE conv_id = ?1 AND {}), (SELECT added_ms FROM contact WHERE account_id = ?2), 0)", hp_identity::backup::SHOWN_ROW);
+            let last: i64 = self.store.conn().query_row(&sql, params![&conv[..], &acc[..]], |r| r.get(0)).unwrap_or(0);
             let ds: Option<i64> = self.store.conn().query_row("SELECT disappearing_s FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get(0)).ok().flatten();
             v.push(ConversationItem { conv: ConvId(conv), display_name: c.name.clone(), disappear_s: ds.unwrap_or(0) as u32, last_ms: last as u64 });
         }
