@@ -380,3 +380,36 @@ async fn a_client_registers_its_first_64_tags() {
     c.shutdown();
     r.shutdown();
 }
+
+/// M4 §6.1: a client registers the tags of its invites, its joins and its old sets, but it never asks
+/// who holds something under them: others know them too, could announce an address there, and would
+/// learn the client's when it comes. It goes to who is announced under the tags that only its
+/// contacts know, and to its own anchors.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_client_goes_to_nobody_who_announces_a_tag_that_others_know() {
+    use hp_net::dht::DhtApi;
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let (mut r, _, hc) = relay_and_client(&world, &store);
+    let hx = world.add_host(Ipv4Addr::new(203, 0, 113, 66), None);
+    let _x = world.bind(hx, hp_netsim::NODE_PORT);
+    world.tap(hx);
+    let x = SimDht::new(&world, hx, hp_netsim::NODE_PORT, &store);
+    for t in TAGS {
+        x.announce(hp_net::tagdir::held_infohash(&t), Some(hp_netsim::NODE_PORT)).await.unwrap();
+    }
+    assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    let mut c = inviter(&world, &store, hc, 1, &TAGS);
+    assert!(wait_for(&mut c.events, 120, registered).await.is_some(), "registered");
+    // what a client tells its engine to keep for the next start
+    let had = |e: &NetEvent| matches!(e, NetEvent::AnchorsHad(h) if h.0.len() == 1);
+    assert!(wait_for(&mut c.events, 10, had).await.is_some(), "it remembers its anchor");
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(world.tapped().len(), 0, "the client came to somebody who only said to hold something for it");
+    // control: under a tag that only its contacts know it does ask, once a minute
+    c.net.send(NetCmd::AskHoldersOf(Tags(vec![TAGS[0]])));
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    assert!(!world.tapped().is_empty(), "control: X is found under a tag that the client asks for");
+    c.shutdown();
+    r.shutdown();
+}

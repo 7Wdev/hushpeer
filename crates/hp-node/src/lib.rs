@@ -25,6 +25,7 @@ pub mod devlink;
 pub mod linkhistory;
 mod linkresume;
 pub mod outbound;
+mod pastanchors;
 pub mod power;
 pub mod preview;
 mod repair;

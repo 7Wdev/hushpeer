@@ -1,0 +1,111 @@
+# M5a report: several devices, and mailboxes at friends (goals M1 to M9)
+
+**Draft (2026-12-29), Cloud helper (report), branch `claude/m5a-report` on `main` 35b3d84.** It covers the mailbox goals M1 to M9 of spec §9.2, run again on the code that has every step of M5a. Three parts are still to come: M10 (orch measures it), the runs on real phones (§9.3, the Stand-in's), and the rows L, S and R of §9.1.
+
+- Spec: `docs/spec/M5a-devices-mailboxes.md` (approved 2026-12-12). Brief: `docs/briefs/M5a-devices-mailboxes.md`.
+- Earlier reports of parts: `M5a-step8-mailbox.md` (M1, M2, M9), `M5a-step8.md` (S1, S2, R3), `M5a-linking-phone.md` (linking on a phone).
+
+## Failures, misses, gaps and NOT MEASURED first
+
+### Gaps and failures
+
+1. **M6, a backup that nobody finds: if all of an account's mailboxes are behind NATs, a restore from the 24 words doesn't find the backup.** All three mailboxes held it, whole and readable, and the restored device had nothing after 180 s (1 run of 1; the test stops there, the search itself goes on for 10 min).
+   - It follows from spec §6.3: only a mailbox that strangers can reach (a relay) announces the backup's first piece, and the restored device doesn't know who the mailboxes were. HANDOFF names it for orch ("The restore's search for backups", point 2). No test showed it before.
+   - `m6_recovery_from_mailboxes_behind_nats` shows it now. It is ignored as a known gap, and fails until there is a cure.
+   - So M6 is met only for an account with at least one mailbox that is a relay.
+2. **M6 failed 4 times on an overloaded machine.** Four runs were started at once beside three runs of M9 (load about 45 on 4 cores).
+   - One of them found the backup after **34.29 s**, over the 30 s.
+   - In the other three, one of them the run with every mailbox behind a NAT, the backup had not reached mailbox B 300 s after A had its mailboxes.
+   - Alone, 5 runs of 5 pass. The cause under load wasn't looked for. That a busy or slow phone meets the same is possible, not shown.
+3. **M6's test had never run to its end.** It was ignored as "needs 6d/6e" and couldn't pass as written: all its mailboxes were behind NATs, and it expected a new choice of mailboxes at every start, while the choice comes a day after the last one. It is repaired on this branch; what changed is under "M6".
+
+### Not measured
+
+1. **No real phone.** Nothing here ran on a phone or on a real network. Open until the Stand-in's runs: D1 to D5 of §9.3. D5 is the mailbox itself on a phone.
+2. **M10,** the restore's speed with 1 300 contacts: orch's, its numbers follow.
+3. **The rows L, S and R of §9.1** weren't run for this draft. The last full gate ran their tests that aren't ignored.
+4. **M1, M2, M6 and M9's week weren't run on Windows** on this code. M1 and M2 passed there on `0a54d05` (orch; `M5a-step8-mailbox.md`).
+5. **M1 and M2 ran once each.** The simulated network has no delay and no loss, so their seconds show the protocol's round trips and timers, not a mobile network.
+
+## The goals
+
+Every row: `main` 35b3d84, Linux, release build, 2026-12-29.
+
+| Goal | Result | Number, and its target ⚑ | Test |
+|---|---|---|---|
+| **M1** 48 h away, 200 messages | met | 200 of 200, the last after 2.60 s (≥ 99 % within 60 s); none lost, none twice | `hp-netsim` `app`: `mailbox_m1_the_owner_collects_from_its_mailbox_after_48_hours`, `…_from_its_mailbox_alone` |
+| **M2** the same, through another anchor | met | 200 of 200, the last after 2.61 s; nothing announced for a mailbox tag (V10) | `mailbox_m2_the_owner_returns_through_another_anchor_and_collects_from_its_mailbox` |
+| **M3** quotas | met | 100 000 bundles, 8 owners: used ≤ quota and total ≤ cap after each one; the ninth owner is answered `full` and asks another contact | `hp-route` `mailbox`: `m3_quotas_hold_over_100000_random_bundles_and_a_ninth_owner_is_full`; `hp-node`: `m3_a_ninth_owner_past_the_cap_is_answered_full_and_takes_another_contact` |
+| **M4** choosing | met | the 5 of 30 are the formula's; the excluded contact never; one silent for 72 h replaced | `hp-identity` `mailbox_store`: `m4_the_five_chosen_match_the_formula_and_an_unreachable_mailbox_is_replaced` |
+| **M5** a blocked owner | met | duty ended, bucket deleted, the other owner's kept | `mailbox_store`: `m5_a_blocked_owners_duty_ends_and_its_bucket_is_deleted`, `m5_a_removal_and_a_restored_block_end_the_duty_and_delete_the_bucket` |
+| **M6** recovery from the mailboxes | **met with a mailbox that is a relay, not met without** (gap 1) | with a relay among the three: found after 1.31 s at p50, 1.37 s at most, in 5 runs (p50 ≤ 30 s); block, contacts, key set and mailboxes back, and a message each way with each contact | `app`: `m6_recovery_from_the_mailboxes`; the gap: `m6_recovery_from_mailboxes_behind_nats` |
+| **M7** duty can't be turned off | met | no `Command` and no `Setting` touches it | `hp-node`: `m7_no_setting_or_command_turns_duty_off` |
+| **M8** the Q5 rules | met | 7 of 7 tests, one or more for each rule | `hp-route` `mailbox`: the seven `m8_…` |
+| **M9** the Q5 leak | measured, no gate | best guesser right in 5.8 to 6.2 % of its guesses, base rate 5.1 to 5.7 % | `hp-sim m9`, 3 seeds |
+
+**The code is that of the last full gate:** 35b3d84 differs from 0d231cb4 in `docs/HANDOFF.md` only. In that gate (orch, issue #1, 8191815159) the tests of M3, M4, M5, M7 and M8 ran on Windows and Linux without a failure. M1, M2 and M6 are ignored as heavy, and M9's week is no test, so no gate runs these four.
+
+**The machine:** a cloud VM, 4 cores of an Intel Xeon at 2.1 GHz, 15 GB, Linux, rustc 1.100.1. For M1, M2 and the runs of M6 "alone", one test ran at a time, and nothing else, but where it says so.
+
+## M1 and M2: messages from the mailbox
+
+    cargo test --release -p hp-netsim --test app mailbox_ -- --ignored --nocapture --test-threads 1
+
+The setup is the one in `M5a-step8-mailbox.md`. The mailbox had every message before the owner came back, which the tests assert.
+
+| Test | Up when the owner returns | Received | Within 60 s | p50 / p95 / max | Before, on `123ec84` (Dec 24), max |
+|---|---|---|---|---|---|
+| M1 | the mailbox and the relay | 200 of 200 | 200 | 0.42 / 2.59 / 2.60 s | 16.01 s |
+| M1, the mailbox alone | the mailbox, nobody else | 200 of 200 | 200 | 2.50 / 2.58 / 2.60 s | 33.32 s |
+| M2 | the mailbox, a relay out of reach, a new relay | 200 of 200 | 200 | 0.35 / 2.59 / 2.61 s | 17.26 s |
+
+- They are much faster than five days ago. The three ran side by side then and one at a time now, so not all of the difference is the code's.
+- The tests still exclude the senders by a call on the stopped store. The command for it, `ExcludeMailbox`, is on `main` now and has a test of its own (`an_excluded_mailbox_is_released_at_the_next_check_and_not_chosen_again`, passed).
+
+## M6: recovery from the mailboxes
+
+    cargo test --release -p hp-netsim --test app m6_recovery_from_the_mailboxes -- --ignored --nocapture
+
+A has three mailboxes B, C and D, and has blocked E. A's device is lost, both anchors come back empty, and A restores from the 24 words on a new device.
+
+| Runs | Beside | The backup found after | Everything else in the test |
+|---|---|---|---|
+| 5 | nothing; one of them for a part beside the run with NATs only | 1.09, 1.14, 1.31, 1.37, 1.37 s | passed, 5 of 5 |
+| 1 | three runs of M9 (3 of the 4 cores) | 1.85 s | passed |
+| 1 | three more of M6 and three of M9 | 34.29 s, **a miss** | stopped at the miss |
+| 2 | the same | – | no backup at B within 300 s |
+
+"Everything else": the block of E, the contacts, a new own key set and the three mailboxes in their slots are back, and a message goes both ways with each contact.
+
+**What changed in the test** (no limit and no check is looser):
+- B is a relay. Before, every mailbox was behind a NAT. That case is now the second test (gap 1).
+- B is stopped and started on its store together with the anchors, because a relay may be somebody's anchor. So nothing is left in any anchor's memory, and the backup can come from a mailbox's store only.
+- The day until the next choice of mailboxes is skipped as in M10's small test, by deleting the time of the last choice.
+
+## M9: what a mailbox can guess about the sender
+
+    hp-sim m9 --seeds 1      # and 2, 3: 200 accounts, 7 days, 2 400 messages
+
+The base rate is the share of the bundles a mailbox receives that came first-hand from their sender. Each guesser says "the link peer is the sender".
+
+| | Seed 1 | Seed 2 | Seed 3 | Dec 23, seed 1 |
+|---|---|---|---|---|
+| Delivered, median delay | 100.0 %, 90 min | 100.0 %, 69 min | 100.0 %, 70 min | 99.3 %, 117 min |
+| Receipts at chosen mailboxes, first-hand | 4 134, 235 | 4 154, 213 | 4 215, 229 | 3 588, 138 |
+| **Base rate** | **5.7 %** | **5.1 %** | **5.4 %** | **3.8 %** |
+| every bundle from a peer: precision, recall | 5.7 %, 100 % | 5.1 %, 100 % | 5.4 %, 100 % | 3.8 %, 100 % |
+| the first 4 on a fresh link | 5.7 %, 100 % | 5.1 %, 100 % | 5.4 %, 100 % | 3.8 %, 100 % |
+| the first on a fresh link | 5.2 %, 88.1 % | 4.7 %, 88.7 % | 4.7 %, 84.7 % | 3.4 %, 84.1 % |
+| within 30 s of link-up | 5.8 %, 97.0 % | 5.3 %, 96.2 % | 5.6 %, 95.6 % | 4.2 %, 94.2 % |
+| **expiry within 6 h of the maximum** | **6.2 %**, 83.0 % | **5.8 %**, 91.1 % | **5.9 %**, 86.5 % | **5.0 %**, 92.8 % |
+
+- **The best guesser is still the expiry, but it gains less:** 1.08 to 1.13 times the base rate, against 1.3 times on Dec 23. This is the baseline for the mixnet (milestone M8).
+- **The base rate itself is higher than on Dec 23.** More bundles reach a mailbox straight from their sender. Which change since then does it wasn't looked for.
+- **The gap of Q-6d-1 is closed:** a mailbox's tag was in its filter at every one of 3 826, 3 609 and 3 722 chances to hand it a bundle. On Dec 23 it was missing at 6.7 %.
+
+## Checks on this branch
+
+- The branch changes one test file, this report and HANDOFF. No product code, wire format, constant or check.
+- `cargo clippy -p hp-netsim --all-targets -- -D warnings`: clean on 1.100.1.
+- `tools/privacy-check.py --tree`: clean.
+- The full gate wasn't run. `hp-netsim` has one more ignored test than on `main`.

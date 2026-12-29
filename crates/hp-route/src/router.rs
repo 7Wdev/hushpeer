@@ -1126,6 +1126,15 @@ impl Router {
     /// extra tags): the ones registered at its anchors (`SetMyTags`). Never a duty's mailbox tag:
     /// a mailbox's anchor would learn whose mailbox it is, and announce it in the DHT (V10).
     pub fn own_listen_tags(&self) -> Vec<[u8; 8]> {
+        let mut v = self.own_set_tags();
+        v.extend_from_slice(&self.extra);
+        v
+    }
+
+    /// M4 §6.1: of these, the device and account tags of the own set that stands. Only its contacts
+    /// and own devices can compute them; the extra tags others know too (whoever has an invite's
+    /// link, a join's inviter, a contact that was blocked).
+    pub fn own_set_tags(&self) -> Vec<[u8; 8]> {
         let e = self.tags_epoch;
         let mut v = Vec::new();
         if let Some(own) = &self.own {
@@ -1135,7 +1144,6 @@ impl Router {
                 v.push(tag(&own.tag_key, TagKind::Account, ep));
             }
         }
-        v.extend_from_slice(&self.extra);
         v
     }
 
