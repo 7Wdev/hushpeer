@@ -4,7 +4,7 @@
 
 **Two steps.** *The base* (sections 2, 3.1, 3.2, 3.4 and 4): the lock, the notice, the personal link, the list behind it, "This is Tom", V's address only after an answer. It is alike on every system, needs nobody, and orch would build it. *The papers* (3.3) come on top and make it hold against a changed app. They have a price, and orch would leave them out; an owner decides.
 
- Section 2 has the cures of the helper's attack (8196083479).
+Section 2 has the cures of the helper's attack (8196083479).
 
 **What an owner asked for** (2026-12-27 to 2026-12-29): a blocked person always knows it, within 30 minutes, and hears at once when it ends; the block holds on every device of the account, and new accounts are made hard; no question for a new person, no silence, no waiting; one permanent link; it works on **all systems**, and holds against a **changed app**, since the source is open.
 
@@ -21,7 +21,7 @@
 | **PC with Windows or Linux** | the security chip (TPM 2.0) has a number of its own, signed by its maker, that no program can change | can't change the number |
 | **Mac, a PC without such a chip, a phone with an unlocked system, an own build** | none. It comes in as everybody does, until somebody blocked has come back that way (3.3) | comes in once; after that it needs one of the other papers |
 
-- **An original app on a phone is an official.** It can't be made to lie, so what it says counts.
+- **An original app on a phone is an official.** Only somebody who breaks the phone open can make it lie, so what it says counts.
 - **Every original app, on every system, keeps to V's block by itself** (3.2). The papers are only for those who change it.
 
 **What it promises**, each with a test in section 8:
