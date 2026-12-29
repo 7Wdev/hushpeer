@@ -68,6 +68,15 @@ class LReadings:
     # Who may Accept: anybody the transfer names ("any", as proposed), or only
     # a member in the Accept's standing ancestors ("member").
     accept_member: str = "any"
+    # Cut(X) voids X's ops that are not its ancestors ("not_ancestor": then X,
+    # added again, can never act), or only those concurrent with it
+    # ("concurrent", orch's decision).
+    cut: str = "not_ancestor"
+    # A Cut has the right only if X is out in its standing ancestors.
+    cut_needs_out: bool = False
+    # The owner is always in, and an act against the owner (one who becomes
+    # owner by a concurrent Accept) doesn't count.
+    owner_in: bool = False
 
 
 LTEXT = LReadings()
@@ -109,8 +118,11 @@ class BState:
 
 
 class Levels:
-    def __init__(self, log: Log, cfg: LReadings = LTEXT, limit=4):
+    def __init__(self, log: Log, cfg: LReadings = LTEXT, limit=4, kept=frozenset()):
+        """kept: transfers that the app has kept (orch: each app keeps the
+        first one whose Accept it has seen); at most one for each owner."""
         self.log, self.cfg, self.limit = log, cfg, limit
+        self.kept = frozenset(kept)
         self.cache = {}
 
     # -- B ---------------------------------------------------------------------
@@ -168,6 +180,8 @@ class Levels:
                                      (self.cfg.promotion == "adds" and is_promotion(o))))
             gone = any(o.kind in ("Remove", "Leave") for o in mem)
             inn = (x == create.author or bool(mem)) and not gone
+            if self.cfg.owner_in and x == owner:
+                inn = True
             if not inn:
                 if x == owner:
                     S.flags.append(f"owner {x} is not a member")
@@ -244,7 +258,7 @@ class Levels:
             if o.arg("member") == o.author:
                 return False
             if k == "Cut":
-                return lv == 1
+                return lv == 1 and (not self.cfg.cut_needs_out or o.arg("member") not in S.roles)
             return lv == 1 or (lv == 2 and (t is None or LEVEL[t] > 2))
         if k == "SetRole":
             if o.arg("role") == "admin":
@@ -266,6 +280,8 @@ class Levels:
         a = o.author
         # Cut: every op of the account that isn't an ancestor of the Cut
         if r.kind == "Cut" and r.arg("member") == a and o.h not in L.anc[r.h]:
+            if c.cut == "concurrent" and r.h in L.anc[o.h]:
+                return False
             return self._level_at(r, st) < self._level_at(o, st)
         # L0a: a revoked device
         if r.kind == "Devices" and r.author == a and r.arg("revoke") == o.device \
@@ -302,9 +318,11 @@ class Levels:
         """B's precedence: an admin's act loses to a concurrent owner's op about
         the same account, and an admin's Remove or Mute to a concurrent
         promotion of it."""
+        L, x = self.log, r.arg("member")
+        if self.cfg.owner_in and x == self.bstate(h for h in L.order if st.get(h)).owner:
+            return False
         if lr != 2:
             return True
-        L, x = self.log, r.arg("member")
         for q in L.order:
             if not st.get(q) or not L.concurrent(q, r.h):
                 continue
@@ -323,6 +341,10 @@ class Levels:
 
     def right(self, h, st):
         o = self.log.ops[h]
+        if o.kind == "TransferOwner" and any(
+                k != h and self.log.ops[k].author == o.author and self.log.concurrent(k, h)
+                for k in self.kept if k in self.log.ops):
+            return False                  # another transfer of this owner is kept
         S = self.bstate(x for x in self.log.anc[h] if st.get(x))
         return self.permitted(o, S)
 
@@ -405,6 +427,6 @@ class Levels:
         return list(states.values())
 
 
-def outcome(ops, cfg=LTEXT):
+def outcome(ops, cfg=LTEXT, kept=()):
     """[(state, statuses)] for every distinct final state (one if the rules hold)."""
-    return Levels(Log(ops), cfg).run()
+    return Levels(Log(ops), cfg, kept=kept).run()

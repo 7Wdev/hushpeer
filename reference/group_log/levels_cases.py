@@ -415,6 +415,134 @@ def two_transfers_need_seen():
 FINAL = replace(FIX4, owner_leave="noeffect", accept_member="member")
 
 
+DECIDED = replace(FINAL, cut="concurrent", owner_in=True)
+DECIDED_OUT = replace(DECIDED, cut_needs_out=True)
+
+
+def _two_transfers():
+    ops, last = chain(*add("Y", "Z"))
+    t1 = mk("O", "O1", "TransferOwner", [last], to="Y")
+    t2 = mk("O", "O2", "TransferOwner", [last], to="Z")
+    a1 = mk("Y", "Y1", "Accept", [t1], transfer=t1.h)
+    a2 = mk("Z", "Z1", "Accept", [t2], transfer=t2.h)
+    return ops + [t1, t2, a1, a2], t1, t2
+
+
+@case
+def two_transfers_kept():
+    """Orch's decision: each app keeps the first transfer whose Accept it has
+    seen, an input beside the set. One kept: one state. But the state is then
+    a function of the set *and* of what the app saw first: an app that saw
+    Y's Accept first and one that saw Z's first stay apart for ever."""
+    ops, t1, t2 = _two_transfers()
+    for kept in ((), (t1.h,), (t2.h,)):
+        ss = LV.outcome(ops, DECIDED, kept=kept)
+        name = "kept " + ({t1.h: "T(Y)", t2.h: "T(Z)"}[kept[0]] if kept else "nothing")
+        print(f"  {name:14} states={len(ss)} owners={[S.owner for S, _ in ss]}")
+    assert len(LV.outcome(ops, DECIDED, kept=(t1.h,))) == 1
+    assert LV.outcome(ops, DECIDED, kept=(t1.h,))[0][0].owner == "Y"
+    assert LV.outcome(ops, DECIDED, kept=(t2.h,))[0][0].owner == "Z"
+
+
+@case
+def manifest_fork():
+    """Orch's decision: of two Devices with the same manifest_version, the
+    devices that either revokes are revoked. D1 and D2 revoke each other at
+    version 2: both are revoked, and an Add that D2 writes later is void."""
+    ops, last = chain(("SetPolicy", dict(add_members="all")), *add("D"))
+    r1 = mk("D", "D1", "Devices", [last], revoke="D2", mv=2)
+    r2 = mk("D", "D2", "Devices", [last], revoke="D1", mv=2)
+    late = mk("D", "D2", "Add", [r1, r2], member="T")
+    S, st = one(ops + [r1, r2, late], DECIDED)
+    print(f"  revoked={sorted(S.revoked)}; D2's later Add stands: {st[late.h]}")
+    assert S.revoked == {"D1", "D2"} and not st[late.h]
+
+
+@case
+def departed_admin_decided():
+    """Orch's decision: a departed admin's late restrictions stand until the
+    owner's Cut. The same history as departed_admin_still_removes, under the
+    decided rules (Cut voids what is concurrent with it)."""
+    ops, last = chain(*add("A", "D"), *admin("A"))
+    lv = mk("A", "A1", "Leave", [last])
+    later = mk("O", "O1", "SetProfile", [lv], name="much later")
+    rm = mk("A", "A1", "Remove", [last], member="D")
+    S, st = one(ops + [lv, later, rm], DECIDED)
+    cut = mk("O", "O1", "Cut", [later], member="A")
+    S2, st2 = one(ops + [lv, later, rm, cut], DECIDED)
+    print(f"  without Cut: D in = {'D' in S.roles}; with Cut(A) after: D in = {'D' in S2.roles}")
+    assert "D" not in S.roles and "D" in S2.roles
+
+
+@case
+def cut_then_added_again():
+    """Orch's decision on Cut: it voids what is concurrent with it. The owner
+    removes X and cuts X; later an admin adds X again, and X adds Z. Under
+    "not an ancestor" X's Add is void for ever; under "concurrent" it stands,
+    and X's late ops from before the Cut are still void."""
+    ops, last = chain(*add("A", "X"), *admin("A"), ("SetPolicy", dict(add_members="all")))
+    old = mk("X", "X1", "Add", [last], member="W")          # late: concurrent with the Cut
+    rm = mk("O", "O1", "Remove", [last], member="X")
+    cut = mk("O", "O1", "Cut", [rm], member="X")
+    back = mk("A", "A1", "Add", [cut], member="X")
+    xa = mk("X", "X1", "Add", [back], member="Z")
+    ops2 = ops + [old, rm, cut, back, xa]
+    a, _ = one(ops2, FINAL)
+    b, st = one(ops2, DECIDED)
+    print(f"  not an ancestor: Z in = {'Z' in a.roles}; concurrent: Z in = {'Z' in b.roles}, "
+          f"W (X's op concurrent with the Cut) in = {'W' in b.roles}")
+    assert "Z" not in a.roles and "Z" in b.roles and "W" not in b.roles
+
+
+@case
+def cut_with_cut_as_ancestor():
+    """Orch's question. Somebody cut who writes with the Cut as an ancestor,
+    without being added again, is out in its standing ancestors and has no
+    right - if the Cut's own ancestors have X out. If they don't (the owner
+    cut X before removing X, or without having seen X's Leave), X writes with
+    the Cut as parent and stands. Here: admin A leaves; the owner, not having
+    seen the Leave, cuts A; A writes Remove(D) after the Cut. Concurrent Cut:
+    it stands (D is removed by somebody who left). With "a Cut needs X out in
+    its ancestors", that Cut has no right; the owner removes A first, and then
+    every op with the Cut as ancestor has A out."""
+    ops, last = chain(*add("A", "D"), *admin("A"))
+    lv = mk("A", "A1", "Leave", [last])
+    cut = mk("O", "O1", "Cut", [last], member="A")
+    rm = mk("A", "A1", "Remove", [cut], member="D")
+    S, st = one(ops + [lv, cut, rm], DECIDED)
+    S2, st2 = one(ops + [lv, cut, rm], DECIDED_OUT)
+    # the owner removes first, then cuts
+    rma = mk("O", "O1", "Remove", [last], member="A")
+    cut2 = mk("O", "O1", "Cut", [rma], member="A")
+    rm2 = mk("A", "A1", "Remove", [cut2], member="D")
+    S3, st3 = one(ops + [lv, rma, cut2, rm2], DECIDED_OUT)
+    print(f"  concurrent Cut: A's Remove(D) after the Cut stands = {st[rm.h]}")
+    print(f"  Cut needs A out: that Cut stands = {st2[cut.h]}; "
+          f"after Remove(A) + Cut(A), A's Remove(D) stands = {st3[rm2.h]}")
+    assert st[rm.h] and "D" not in S.roles
+    assert not st2[cut.h]
+    assert not st3[rm2.h] and "D" in S3.roles
+
+
+@case
+def admin_removes_incoming_owner():
+    """Found by the random search after the decisions: the owner transfers to
+    D; admin A, who has seen the transfer but not D's Accept, removes D. D's
+    Accept stands, so D is owner, and A's Remove counts in B: the owner is not
+    a member. Fix: the owner is always in, and an act against the owner
+    doesn't count (so it voids none of D's ops either)."""
+    ops, last = chain(("SetPolicy", dict(add_members="all")), *add("A", "D"), *admin("A"))
+    t = mk("O", "O1", "TransferOwner", [last], to="D")
+    acc = mk("D", "D1", "Accept", [t], transfer=t.h)
+    dadd = mk("D", "D2", "Add", [t], member="Z")            # D's member op beside the Accept
+    rm = mk("A", "A1", "Remove", [t], member="D")
+    ops2 = ops + [t, acc, dadd, rm]
+    out = show(ops2, [("before", replace(DECIDED, owner_in=False)), ("owner always in", DECIDED)])
+    assert out["before"][0][0].flags
+    S = out["owner always in"][0][0]
+    assert S.owner == "D" and S.roles["D"] == "owner" and "Z" in S.roles
+
+
 def main():
     names = sys.argv[1:] or list(CASES)
     fails = 0

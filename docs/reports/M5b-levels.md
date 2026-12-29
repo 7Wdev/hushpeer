@@ -131,8 +131,7 @@ The membership cycle and the `Accept` cycle are rare at random, about 1 in 20 00
 
 These are the rules with the fixes above, as the model computes them in `levels.py`. The `final` reading in `levels_explore.py` sets `promotion="adds"`, `accept_level="L0"`, `accept_member="member"`, `revoked="all"`, `owner_leave="noeffect"`, `leave_voids_accept`, `act_counts` and `role_reset="reset"`.
 
-Three things remain open, for an owner: two transfers by one owner, a fork of one account's manifest, and what a departed admin may still do (2, question 4).
-- **Two transfers by one owner.** Without §6.6's `Seen`, two concurrent accepted ones are a 2-cycle. The random search missed this, because both targets rarely accept, and a hand-made case found it.
+This text includes orch's four decisions on the points that were open, with the two corrections that §4 shows: the kept transfer is chosen in every group, and the owner is always in. It matches the `decided` reading of `levels_explore.py`.
 
 > **Terms.**
 > - **Ancestors** are an op's parents and theirs.
@@ -141,24 +140,26 @@ Three things remain open, for an owner: two transfers by one owner, a fork of on
 > - An op **gives** if it is an `Add`, a `SetRole` to admin, or an `Accept`.
 >
 > **1. The state B(S) of a set S of standing ops,** without order:
-> - **(a) Owner.** Start from the creator. Follow every `TransferOwner` in S by the current owner whose `Accept` is in S. A former owner is an admin.
+> - **(a) Owner.** Start from the creator. Follow every `TransferOwner` in S by the current owner whose `Accept` is in S. A former owner is an admin. The owner is always in.
 > - **(b) Precedence about X.** Leave out an admin's op about X that is concurrent with an owner's op about X. Leave out an admin's `Remove` or `Mute` of X that is concurrent with a promotion of X. Also leave out every `SetRole`, `Mute` and `Unmute` of X that is an ancestor of a `Remove` or `Leave` of X in S.
 > - **(c) What counts.** Among the ops that remain, those *count* that no op of the same group has among its ancestors. The groups are: membership (`Add`, promotion, `Remove`, `Leave`, but not the owner's `Leave`), role (`SetRole`), and mute (`Mute`, `Unmute`).
-> - **(d) Membership.** X is in if X is the owner, or if a counting membership op is an `Add` or a promotion and none is a `Remove` or `Leave`.
+> - **(d) Membership.** X is in if X is the owner, whatever else counts. Otherwise X is in if a counting membership op is an `Add` or a promotion, and none is a `Remove` or `Leave`.
 > - **(e) Role and mute.** X is an admin if every counting role op is a promotion. X is muted if a `Mute` counts.
 > - **(f) Policy and profile.** Among the `SetPolicy` ops that name a field and that no other such op has among its ancestors: `send` is `admins_only` and `add_members` is `admins` if any of them says so. For `name` and `picture`, among the `SetProfile` ops chosen the same way, the one with the largest (depth, hash) counts.
-> - **(g) Revoked devices.** These are the devices that a `Devices` op in S revokes.
+> - **(g) Revoked devices.** These are the devices that a `Devices` op in S revokes. If two `Devices` ops of one account have the same `manifest_version` (a fork), the devices that either one revokes are revoked.
 >
 > **2. Levels.**
 > - `Devices`, `Leave`, `Accept` and `TransferOwner` are level 0.
 > - Any other op takes its author's role in B of its standing ancestors: owner 1, admin 2, member 3. An author with no role there has no right.
 >
+> **Kept transfers** (an input beside the set). Group an owner's `TransferOwner` ops so that each group holds transfers that are concurrent with each other. In every group, each app keeps the first transfer it has seen whose `Accept` stands. Every other transfer in the group is void.
+>
 > **3. Standing.** An op stands if it has the right by HLD §10.4's table in B of its standing ancestors, and none of the following stands. For the right, only the author's role and the target's role are asked, never whether the target is in. An `Accept` also needs its transfer among its ancestors, the transfer must name the `Accept`'s author, and that author must be in.
 > - **(a) Revocation.** A `Devices` op of its account that revokes its device and doesn't have it among its ancestors. Against another `Devices` op, only one with a higher `manifest_version` counts.
 > - **(b) Own `Leave`.** A concurrent `Leave` of its author, if the op gives, and unless that `Leave` is the owner's.
-> - **(c) `Cut`.** A `Cut` of its author that doesn't have it among its ancestors.
-> - **(d) Own transfer.** Its author's `TransferOwner` whose `Accept` stands, if the op is level 1 or is another `TransferOwner` of the same author, and isn't among the transfer's ancestors. **Two concurrent transfers by one owner that are both accepted void each other, and that gives two states** (`two_transfers_need_seen`). So §6.6 must settle them before 3, leaving one of the two. How it does so (`Seen`) is open, and isn't in the model.
-> - **(e) Acts.** A concurrent op of a lower level that removes, demotes or mutes its author, and that still counts after 1(b).
+> - **(c) `Cut`.** A `Cut` of its author that is concurrent with it. A `Cut` has the right only if its target is out in the `Cut`'s standing ancestors, so the owner removes first and then cuts.
+> - **(d) Own transfer.** Its author's `TransferOwner` whose `Accept` stands, if the op is level 1 and isn't among the transfer's ancestors. Other transfers of the same owner are settled by the kept ones above.
+> - **(e) Acts.** A concurrent op of a lower level that removes, demotes or mutes its author, and that still counts after 1(b). An act against the owner never counts.
 > - **(f) Closing.** For a member's `Add`, a concurrent `SetPolicy{add_members: admins}` of a lower level.
 >
 > **4. The state** is B of all standing ops.
@@ -167,3 +168,32 @@ Three things remain open, for an owner: two transfers by one owner, a fork of on
 > - Every voider in 3(a) to 3(f) comes earlier in this sequence than the op it voids.
 > - The level and right of an op at levels 1 and 2 need only levels 0 to 2: a promotion makes its target a member, and a `Remove` or `Leave` ends a role.
 > - So every program that follows this sequence reaches the same state. The model, which solves the conditions without any sequence, found exactly one state in every random history.
+
+## 4. Orch's four decisions, in the model
+
+Orch decided the four open points as proposals for the spec. The model carries them as the `decided` reading (`cut="concurrent"`, `owner_in`, kept transfers as an input) and, beside it, `decided_out` (with `cut_needs_out`). There are 6 new cases (`levels_cases.py`: 21 cases, 0 failures).
+
+**The random search** now has transfers accepted far more often: an `Accept` is added to 90 % of the transfers that have none, and 40 % of transfers get a concurrent second transfer from the owner's other device. With seed 9, 9 725 histories and 628 late ops:
+- `decided` and `decided_out` give one state in every history;
+- no owner is out, and no void op changes anything;
+- the only late ops that still change the state are `Devices` forks (now by decision) and authors who left (by decision, until the owner's `Cut`).
+
+The first two runs failed, which led to the two corrections below.
+
+1. **Two transfers: "settled outside the set; each app keeps the first one whose `Accept` it has seen."**
+   - **One kept transfer per owner isn't enough.** With seed 8, an owner's kept transfer had an `Accept` that is void, because the `Accept`'s device was revoked at the same moment. That transfer never counts, so the owner stays owner, and two later concurrent accepted transfers have no kept one among them: two states.
+   - **Correction:** keep one in every group of concurrent transfers, among those whose `Accept` stands. With that, every history had one state.
+   - **By design, the state is no longer a function of the set alone** (`two_transfers_kept`). Two apps that saw different `Accept`s first stay apart for ever. In the random histories, the choice of kept transfer changed the state in 6.3 % of them.
+   - If that isn't wanted, a rule that depends only on the set would do: both void (the owner stays and tries again), or the transfer whose `Accept` has the lower hash. That is for an owner to decide.
+2. **Manifest fork: the devices that either one revokes are revoked** (`manifest_fork`). This was already what the model did. Both versions stand, and a later op by either device is void.
+3. **The departed admin stays as it is, until the owner's `Cut`** (`departed_admin_decided`).
+4. **A `Cut` voids what is concurrent with it** (`cut_then_added_again`). Someone added again can act, and their ops from before the `Cut` stay void.
+   - **Orch's question:** someone cut who writes with the `Cut` as an ancestor, without having been added again (`cut_with_cut_as_ancestor`). That person is out, and has no right, *if* they are out in the `Cut`'s own ancestors.
+   - **The hole is when they aren't:** the owner cut A without having seen A's `Leave`, or cut before removing. Then A writes `Remove(D)` with the `Cut` as its parent, and it stands.
+   - **Fix (`cut_needs_out`):** a `Cut` has the right only if its target is out in its standing ancestors, so the owner removes first and then cuts. Then every op with the `Cut` among its ancestors has A out. The text in §3 includes it.
+
+**A further hole after the decisions** (`admin_removes_incoming_owner`):
+- The owner transfers to D, and admin A, who saw the transfer but not D's `Accept`, removes D.
+- D's `Accept` stands, so D is owner, but A's `Remove` counts in B, and the owner is not a member.
+- **Correction:** the owner is always in, and an act against the owner never counts, so it voids none of D's ops either. The text in §3 includes it.
+
