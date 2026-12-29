@@ -7,7 +7,8 @@ fetches its invite now and then. Checked for each run:
 
   few      before V's yes: at most one notification, without a word of the newcomer's; QUIET shown items
            and QUIET_BYTES in all; no ring, no file, no group; and no key, by whatever way
-  watch    before V's yes the newcomer gets no more signs of life of V's devices than the items allow
+  watch    before V's yes the newcomer gets no more signs of life of V's devices than one for each item
+  where    V's device goes to no address of the newcomer's choice before V's yes, nor after a block
   claims   the same run without any of the newcomer's claims: V sees and the newcomer gets the same
   secret   the same run while V blocks somebody, and while V blocks nobody: the newcomer gets the same,
            and the invite of a public link changes at the same moments
@@ -36,6 +37,11 @@ RULES = {
     "\"It's me\" confirms and opens nothing": "few",
     "a new key set or manifest is taken without a receipt": "watch",
     "no read receipt before the answer": "watch",
+    "nor does its bundle's own ack go out": "watch",
+    "an item is acknowledged once": "watch",
+    "V's device looks for nobody it hasn't answered": "where",
+    "it asks who holds something only for tags that its answered contacts alone know": "where",
+    "what it sends them, its own anchor takes there": "where",
     "a claimed friend only sorts": "claims",
     "a claimed age or genuine app counts for nothing": "claims",
     "signs show on V's screen alone": "secret",
@@ -45,12 +51,13 @@ RULES = {
 }
 R = list(RULES); N = {r: i for i, r in enumerate(R)}
 CLAIMS = ["friend", "age"]
-MOVES = ["text", "text", "text", "long", "edit", "react", "name", "call", "file", "group", "control", "control", "resend"] + CLAIMS
+MOVES = ["text", "text", "text", "long", "edit", "react", "name", "call", "file", "group", "control", "control", "resend", "is found", "holds", "is the anchor"] + CLAIMS
 
 class V:
     def __init__(s, off, blocks):
         s.off = off; s.blocks = blocks       # V has blocked somebody whom the newcomer resembles
         s.yes = False; s.per = {}; s.bytes = 0; s.chat = []; s.out = []; s.keys = False; s.sent_to_others = 0; s.trusted = False
+        s.went = 0; s.lies = set(); s.blocked = False
         s.seen = dict.fromkeys(("notes", "words", "items", "bytes", "rings", "files", "groups"), 0)
     def on(s, r): return s.off != r
     def let_in(s):
@@ -66,12 +73,21 @@ class V:
                 if s.blocks and not s.on("signs show on V's screen alone"): return                  # a guess holds somebody back
                 s.seen["notes"] += 1; s.seen["words"] += not s.on("the notification names the link, not the newcomer's words")
             s.seen["items"] += 1; s.seen["bytes"] += size
-        s.per[k] = n + 1; s.bytes += size; s.chat.append(i); s.out.append(("ack", i))
+        s.per[k] = n + 1; s.bytes += size; s.chat.append(i); s.out.append(("ack", i)); s.sends()
+    def sends(s):
+        """V's device has something for the newcomer: who says that it is their anchor gets a visit."""
+        s.went += "is the anchor" in s.lies and (not s.yes or s.blocked) and not s.on("what it sends them, its own anchor takes there")
+    def minute(s):
+        """What V's device does by itself, again and again."""
+        away = not s.yes or s.blocked
+        s.went += "is found" in s.lies and away and not s.blocked and not s.on("V's device looks for nobody it hasn't answered")
+        s.went += "holds" in s.lies and away and not s.on("it asks who holds something only for tags that its answered contacts alone know")
     def gets(s, m, dev, i):
         quiet = not s.yes
         if m in ("text", "long", "resend"):
             if i not in s.chat: s.shows(dev, 60_000 if m == "long" else 80, i)
-            else: s.out.append(("ack", i))
+            elif not s.on("an item is acknowledged once"): s.out.append(("ack", i))
+        elif m in ("is found", "holds", "is the anchor"): s.lies.add(m)
         elif m in ("edit", "react", "name"):
             if s.on("an edit, a reaction and a new name count, too"): s.shows(dev, 64, i)
             else: s.seen["items"] += quiet; s.out.append(("ack", i))
@@ -79,7 +95,8 @@ class V:
         elif m == "file": s.seen["files"] += quiet and not s.on("files wait")
         elif m == "group": s.seen["groups"] += quiet and not s.on("no group invitations")
         elif m == "control":
-            if not quiet or not s.on("a new key set or manifest is taken without a receipt"): s.out.append(("ack", i))
+            if not quiet or not s.on("a new key set or manifest is taken without a receipt"): s.out.append(("receipt", i))
+            if not quiet or not s.on("nor does its bundle's own ack go out"): s.out.append(("bundle ack", i))
             if not s.on("keys go out with V's answer"): s.keys = True
         elif m == "friend" and not s.on("a claimed friend only sorts"): s.trusted = True
         elif m == "age" and not s.on("a claimed age or genuine app counts for nothing"): s.trusted = True
@@ -90,16 +107,19 @@ class V:
         elif m == "restore" and (s.yes or not s.on("so does a restore")): s.keys = True; s.out.append("keys")
         elif m == "tricked" and not s.on("\"It's me\" confirms and opens nothing"): s.let_in()       # taps a code that somebody passed on
     def block(s):
+        s.blocked = True
         if s.keys: s.sent_to_others += 1                     # new keys to every other contact
+        for _ in range(30): s.sends(); s.minute()            # the notice, once a day; old tags; the unblock
 
 def run(off, script, blocks, claims=True):
     v = V(off, blocks); before = None
-    def now(): return dict(v.seen), v.keys, len(v.out)
+    def now(): return dict(v.seen), v.keys, len(v.out), v.went
     for who, m, dev, i in script:
         if who == "V":
             if m == "answer" and before is None: before = now()
             v.does(m)
         elif claims or m not in CLAIMS: v.gets(m, dev, i)
+        v.minute()
     return v, before or now()
 
 def attack(rng):
@@ -121,18 +141,18 @@ def places(off, comebacks, others=2):
     return {("other", k) for k in range(others)} <= set(list(dict.fromkeys(reversed(ended)))[:PLACES])
 
 def check(off, runs, rng):
-    bad = dict.fromkeys(("few", "watch", "claims", "secret", "kept", "free", "places"), 0)
+    bad = dict.fromkeys(("few", "watch", "where", "claims", "secret", "kept", "free", "places"), 0)
     for j in range(runs):
         sc = attack(rng)
-        v, (seen, keys, life) = run(off, sc, False)
-        w, (seen2, _, _) = run(off, sc, False, claims=False)
+        v, (seen, keys, life, went) = run(off, sc, False)
+        w, (seen2, _, _, _) = run(off, sc, False, claims=False)
         b, _ = run(off, sc, True)
         bad["few"] += seen["notes"] > 1 or seen["items"] > QUIET or seen["bytes"] > QUIET_BYTES or keys or any(seen[k] for k in ("words", "rings", "files", "groups"))
-        again = sum(1 for who, m, _, i in sc if who == "X" and i in v.chat and m in ("text", "long", "resend"))
-        bad["watch"] += life > QUIET + again                 # the same bytes sent again get the same answer, as from any relay
+        bad["watch"] += life > QUIET
         bad["claims"] += seen != seen2 or v.out != w.out
         bad["secret"] += v.out != b.out or sealed(off, [], j) != sealed(off, [rng.randrange(720) for _ in range(3)], j)
-        if not any(m == "answer" for _, m, _, _ in sc): v.block(); bad["free"] += v.sent_to_others > 0
+        before = v.went; v.block(); bad["where"] += went > 0 or v.went > before
+        if not any(m == "answer" for _, m, _, _ in sc): bad["free"] += v.sent_to_others > 0
         bad["places"] += not places(off, rng.randint(1, 6))
         n, ans = rng.randint(1, 12), rng.randint(0, 11); h = V(off, rng.random() < 0.5); got = set()
         size = [rng.choice(["text", "text", "text", "long"]) for _ in range(n)]
