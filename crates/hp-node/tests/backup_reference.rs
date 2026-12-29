@@ -16,8 +16,10 @@ use hp_identity::reintro::{link_binding, PairKey, Reintroducer, Responder};
 use hp_wire::backup::{AccountBackupV2, BackupBlock, BackupContact, BackupInvitePrekey, BackupPiece};
 use hp_wire::beacon::{manifest_object_ad, AccountBeacon, ManifestObjectSealed, ObjectRef, ReintroNoticePlain};
 use hp_wire::devrecord::{InviteRow, MailboxOwn, Setting, UserText};
+use hp_wire::consts::SETUP_CONTACT_LEN;
 use hp_wire::presence::Anchor;
-use hp_wire::{AddressKeySet, Endpoint, OwnAddressKeySet, SecretKey32};
+use hp_wire::reintro::{msg_type, split, ReintroMsg, ReintroPart, ReintroReassembly, CHANNEL_REINTRO};
+use hp_wire::{AddressKeySet, Endpoint, Frame, FrameSize, OwnAddressKeySet, SecretKey32};
 
 /// Gives the bytes it was made with, and no others.
 struct Feed(std::collections::VecDeque<u8>);
@@ -232,6 +234,50 @@ fn handshake(c: &Case, o: &mut Out) {
     o.bytes(c, "answer", &answer);
 }
 
+/// The four messages of a handshake as the frames they leave in.
+fn handshake_frames(c: &Case, o: &mut Out) {
+    for (name, from, ty, seq) in [("hello", "R", msg_type::HELLO, 0), ("proof", "C", msg_type::PROOF, 0), ("offer", "R", msg_type::OFFER, 1), ("answer", "C", msg_type::ANSWER, 1)] {
+        let parts = split(ty, &unhex(c.s(&format!("{name}_body"))), seq).unwrap();
+        o.put(c, &format!("{name}_from"), from);
+        o.put(c, &format!("{name}_msg_type"), ty);
+        o.put(c, &format!("{name}_msg_seq"), seq);
+        o.put(c, &format!("{name}_parts"), parts.len());
+        for (i, p) in parts.iter().enumerate() {
+            let f = Frame::Control(p.encode().unwrap().to_vec()).encode(FrameSize::M).unwrap();
+            o.bytes(c, &format!("{name}_frame_{i}"), &f);
+        }
+    }
+}
+
+/// What the frames of one direction bring, up to the first one that is refused: as `engine::push`
+/// takes them, which puts only answers together.
+fn join(c: &Case, o: &mut Out) {
+    let mut answer = ReintroReassembly::default();
+    let mut n = 0;
+    let mut say = |o: &mut Out, s: String| {
+        o.put(c, &format!("result_{n}"), s);
+        n += 1;
+    };
+    for (i, (_, f)) in c.0.iter().filter(|(k, _)| k.starts_with("frame_")).enumerate() {
+        let whole = match Frame::decode(FrameSize::M, &unhex(f)) {
+            Ok(Frame::Control(b)) if b.first() == Some(&CHANNEL_REINTRO) => match ReintroPart::decode(&b) {
+                Ok(p) if p.msg_type == msg_type::ANSWER => answer.push(p).map_err(|_| ()),
+                Ok(p) => Ok(Some((p.msg_type, p.data))),
+                Err(_) => Err(()),
+            },
+            Ok(_) => Ok(None),
+            Err(_) => Err(()),
+        };
+        // the setups of the cases are opaque, and the app takes only one that parses
+        let opaque = |b: &[u8]| b.len() == 37 + SETUP_CONTACT_LEN && b[0] == 1 && b[33..37] == (SETUP_CONTACT_LEN as u32).to_be_bytes();
+        match whole {
+            Ok(None) => {}
+            Ok(Some((ty, b))) if ReintroMsg::decode(ty, &b).is_ok() || (ty == msg_type::ANSWER && opaque(&b)) => say(o, format!("whole {ty} {}", hex(&hash(&b)))),
+            _ => return say(o, format!("refused {i}")),
+        }
+    }
+}
+
 fn notice(c: &Case, o: &mut Out) {
     let rs = key(c.s("reintro_secret"));
     let p = ReintroNoticePlain { manifest_version: c.n("manifest_version"), object: object_ref(c.s("object_ref")), anchors: anchors(c) };
@@ -363,6 +409,8 @@ fn results(part: &str) -> String {
             }
             "text:handshake" => handshake(c, &mut o),
             "text:notice" => notice(c, &mut o),
+            "text:handshake_frames" => handshake_frames(c, &mut o),
+            "text:join" => join(c, &mut o),
             "text:week_of" => {
                 for s in c.split("unix_s") {
                     o.put(c, &format!("week_{s}"), week_of(s.parse::<u64>().unwrap() * 1_000));
@@ -376,10 +424,11 @@ fn results(part: &str) -> String {
 }
 
 /// The SHA-256 of the reference's lines, less those that no function of the app gives (`beacon`).
-/// Both sides had theirs before either saw the other's (orch, 2026-12-28).
-const REFERENCE: [(&str, usize, &str); 3] = [
+/// Both sides had theirs before either saw the other's (orch, 2026-12-28 and 29).
+const REFERENCE: [(&str, usize, &str); 4] = [
     ("beacon", 83, "a6a7dc2f4a44bfbe3750341c34cd0b857afdbc196f255999ad774141b849d88c"),
     ("reintro", 31, "a5c8f2d7ef93f77332e0a5dea7ea79e3beca09c9dec347523470cd41769aad08"),
+    ("reintro-parts", 80, "59ea9c93d16a4811f0c5e34a94d610dc6482792ccc3b3ed3e1afc2580ee33b53"),
     ("backupv2", 43, "352c6071553c6ef664840b9d46cdfdb3db70a086c5e7627644767e9caaf76f6c"),
 ];
 
