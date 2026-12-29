@@ -1217,9 +1217,11 @@ Tests: `hp-node` `binding_step_tests` and `binding_tests`; `hp-link` `one_end_of
 | Frame | When it goes |
 |---|---|
 | Offer | 1 s after the link came up (`EXCHANGE_OFFER`), whether the other end's interest filter has come or not |
-| Answer | 1 s after the other end's offer came (`EXCHANGE_ANSWER`), or 3 s after the link came up if none came (`EXCHANGE_ANSWER_LATEST`); never before this end's offer |
+| Answer | 1 s after the other end's offer came (`EXCHANGE_ANSWER`), or 10 s after the link came up if none came (`EXCHANGE_ANSWER_LATEST`); never before this end's offer |
 
 Every link gets the same four frames at the same times: one to a contact, a stranger, an anchor, a relay, an own device, or somebody who claims a contact's tag. The times are fixed, with no random delay, on the engine's tick (250 ms).
+
+*An end that is held up* (2026-12-30; *provisional, for orch*). The answer without an offer went 3 s after the link came up. An engine that was held up for longer than about 2 s made its real offer after the other end's answer had gone, made up, and the link was never proven. So that answer waits 10 s now. It is the same on every link, whoever is at the other end, so it shows nothing; where both ends are on time, nothing changes.
 
 *Commit first.* A frame is made at the first tick from 500 ms before its time (`EXCHANGE_MAKE`) and goes 250 ms after that at the earliest (`EXCHANGE_COMMIT`). In between comes the commit of the session's step that it was sealed from. A made-up frame is made each time, and takes the same tick. If the commit of the real one is not done when its time has come, the made-up one goes and the real one is dropped: it is never sent later, because a late one would show that it was real.
 
@@ -1228,6 +1230,8 @@ Every link gets the same four frames at the same times: one to a contact, a stra
 *Which offer is real.*
 - **On a LAN:** only if the link's interest filter has the current **device** tag of a contact's device, and this device has an established session with it. An account tag doesn't count. If several devices match, one is drawn.
 - **On an internet link:** only if the link's node key is the one that this very device of the contact has published. The filter is never asked there: an anchor's holds the tags of everybody it serves.
+  - *Whose key it is stands in the link's own event* (orch, 8199126055, 2026-12-30; found by M6 under load, `docs/reports/M5a.md`). The internet node gives a contact device's node key to the link manager when it learns it, before it dials (`ManagerHandle::name_node`), and `LinkEvent::Up` carries the devices that have the link's key, whichever end dialed and for what. Before, it stood only in an event of its own (`ContactEndpoint`). A busy engine read that after it had made the offer, and since there is no second one, the link was never proven.
+  - *Residual:* a link whose key turns out to be a contact's only later, by a lookup, stays unproven for as long as it is up. So does one between devices that have no session yet when it comes up, like a restored device's.
 - **Everybody else** gets a made-up one: anchors, relays, strangers, unknown keys, and own devices, which prove their links by their pair key as before (M5a §4.6).
 - A contact without a session gets a made-up one too. First contact stays as it is: a stamped bundle with the request. No offer starts a session, and an offer that is held back gets no stamped bundle in its place.
 
