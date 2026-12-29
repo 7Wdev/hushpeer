@@ -5,11 +5,12 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::{Command as Process, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hp_node::api::{Command, Event};
-use hp_node::power::{SimulatedPower, SystemClock};
+use hp_node::power::{Clock, SimulatedPower, SystemClock};
 use hp_node::{start, CommandSender, Config, EventReceiver, Platform};
 use hp_platform::{DefaultLanInterfaces, FixedAuth, PassphraseVault};
 
@@ -17,6 +18,10 @@ const HOW: &str = "HP_NODE_TEST_EXIT";
 const DIR: &str = "HP_NODE_TEST_EXIT_DIR";
 
 fn node(dir: &std::path::Path) -> (CommandSender, EventReceiver) {
+    node_with(dir, Arc::new(SystemClock))
+}
+
+fn node_with(dir: &std::path::Path, clock: Arc<dyn Clock>) -> (CommandSender, EventReceiver) {
     let mut cfg = Config::new(dir.to_path_buf());
     cfg.discovery = false;
     cfg.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -27,7 +32,7 @@ fn node(dir: &std::path::Path) -> (CommandSender, EventReceiver) {
         auth: Box::new(FixedAuth::new("exit test passphrase")),
         power: Arc::new(SimulatedPower::full()),
         lan_interfaces: Box::new(DefaultLanInterfaces),
-        clock: Arc::new(SystemClock),
+        clock,
         rng: Box::new(hp_link::rng::OsRng),
         net: Arc::new(hp_node::preview::OsNet),
         internet: Arc::new(hp_node::ProductionNet),
@@ -88,4 +93,43 @@ fn a_process_ends_well_after_a_shutdown() {
 #[test]
 fn a_process_ends_well_without_one() {
     assert_eq!(processes("drop", 50), Vec::<String>::new());
+}
+
+/// A clock that makes the next few who ask it wait: an engine on a machine that is very busy.
+struct SlowClock(AtomicI32);
+
+impl Clock for SlowClock {
+    fn now_ms(&self) -> u64 {
+        if self.0.fetch_sub(1, Ordering::SeqCst) > 0 {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        SystemClock.now_ms()
+    }
+}
+
+/// The crash itself comes seldom, since the engine has to touch a page in the few milliseconds in which
+/// the process ends. So this looks at what leads to it: once the receiver is dropped, the engine's
+/// thread must have ended, also when it had 8 s of work left. The engine holds the clock as long as it lives.
+#[test]
+fn dropping_waits_for_an_engine_that_is_still_at_work() {
+    let dir = std::env::temp_dir().join(format!("hp-node-exit-slow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let clock = Arc::new(SlowClock(AtomicI32::new(0)));
+    let (tx, mut rx) = node_with(&dir, clock.clone());
+    tx.send(Command::CreateAccount { display_name: "A".into() });
+    wait(&mut rx, "AccountReady", |e| matches!(e, Event::AccountReady { .. }));
+    clock.0.store(4, Ordering::SeqCst);
+    for _ in 0..20 {
+        tx.send(Command::CreateInvite { reusable: false });
+    }
+    drop(rx);
+    let at_work = Arc::strong_count(&clock) - 1;
+    // let one that is still there end, so that this process doesn't crash
+    let end = Instant::now() + Duration::from_secs(30);
+    while Arc::strong_count(&clock) > 1 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(clock.0.load(Ordering::SeqCst) <= 0, "the engine wasn't slowed down");
+    assert_eq!(at_work, 0, "the engine's thread was still at work");
 }

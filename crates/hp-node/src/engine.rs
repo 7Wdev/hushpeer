@@ -1081,6 +1081,8 @@ pub(crate) struct Engine {
     /// M5a step 6c: device linking (`engine/linking.rs`).
     linking: linking::Linking,
     pairing: pairing::Pairing,
+    /// Goes up with every step done: an input, a commit, a part of the end (`EventReceiver`'s drop).
+    steps: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Stage trace for debugging (`HP_NODE_TRACE=1`): stages and counts only, never keys, tags,
@@ -1216,7 +1218,15 @@ fn err(ev: &mpsc::UnboundedSender<Event>, id: Option<CommandId>, kind: ErrorKind
 
 impl Engine {
     pub(crate) fn new(cfg: Config, plat: Platform, rt: tokio::runtime::Handle, me: mpsc::UnboundedSender<EngineInput>, ev: mpsc::UnboundedSender<Event>) -> Self {
-        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, left: false, crash_n: [0; 11], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default() }
+        Self { cfg, plat, rt, me, ev, links: None, lan_links: BTreeSet::new(), #[cfg(feature = "sim")] sim_lan: BTreeSet::new(), net: None, net_restarted: false, foreground: false, live: None, left: false, crash_n: [0; 11], crashed: false, busy_us: 0, sim_t0: None, sim_done: std::time::Duration::ZERO, sim_slept: std::time::Duration::ZERO, linking: linking::Linking::default(), pairing: pairing::Pairing::default(), steps: Default::default() }
+    }
+
+    pub(crate) fn steps(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.steps.clone()
+    }
+
+    fn step_done(&self) {
+        self.steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Counts persist point `kind` (0 main commit, 1 before relay commit, 2 BundlesBuilt, 3 before
@@ -1318,6 +1328,7 @@ impl Engine {
                     break;
                 }
                 self.input(i);
+                self.step_done();
                 if self.crashed {
                     break;
                 }
@@ -1326,6 +1337,7 @@ impl Engine {
                 self.commit_and_release();
                 self.report_refused(None);
             }
+            self.step_done();
             self.sim_catch_up();
             self.busy_us += t0.elapsed().saturating_sub(self.sim_slept).as_micros() as u64;
             if self.crashed {
@@ -1349,12 +1361,14 @@ impl Engine {
         if let Some(l) = &self.links {
             l.shutdown();
         }
+        self.step_done();
         // the account goes here, not with the engine after `Stopped`: its databases are closed (and
         // its keys wiped) when the node reports that it stopped
         if let Some(mut live) = self.live.take() {
             let now = self.plat.clock.now_ms();
             let _ = sstore::background(&mut live.store, now);
         }
+        self.step_done();
         // and a device link under way: its session keys, and the store a new device is making
         self.linking.stop();
         let _ = self.ev.send(Event::Stopped);
