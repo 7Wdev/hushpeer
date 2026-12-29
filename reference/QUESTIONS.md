@@ -1608,3 +1608,13 @@ Q-LR-n. N is the device that stays, E the one that leaves. The reference builds 
   - 9: `t_d = commit_ms + d × 86 400 000`, when the receipt is released. `expiry = ⌊(t_d + 259 200 000 − j) / 60 000⌋`, with `j` in ms, drawn evenly from 0 to 21 600 000, both included. Reading 5 holds with it, since `⌊t_d / 86 400 000⌋ = e_d`.
   - 10 to 13: the text gets corrected (the expiry is under `bundle_id`; `count` everywhere; a `CREATE TABLE`; each receipt lives 66 to 72 h from `t_d`; E hears the tag of day `d` at least on days `d` to `d` + 3, with the exact window in M1b §6.7).
   - The Rust device draws the ratchet's randomness, `j` and the spare tags from one generator in turn; the vector feeds them apart, as inputs.
+
+## The manifest's all-zero `device_id` (orch, 2026-12-29; text read at `origin/orch/train-3` `d82d8bd2`, before the implementor's new text)
+
+The reference had no manifest codec until now. `session/manifest_wire.py` adds one, for structure only (M0 §6.5, M1a §5.2 step 1). Its encoder and decoder refuse an all-zero id in `devices`, as orch asked.
+- **Q-MZ-1, `revoked`.** Should an all-zero id in `revoked` be refused too? *How the text reads:*
+  - The only rule is in M1a §4, under "Device keys are random": "`device_id` is 16 B, and must not be all-zero or equal to any `device_id` in the current manifest". It's said of an id when it is drawn, not of a field of the manifest.
+  - Neither M0 §6.5 (the layout's "Rules" column) nor M1a §5.2 step 1 (what the decode checks) says anything about a zero id, for `devices` or for `revoked`. So the text, as it stands, makes neither decoder refuse it. The rule for `devices` comes from orch's message, not from the text.
+  - `revoked` holds ids of devices that were in a manifest once, so an honest one is never zero. But nothing in the text says that a list of them is checked for it.
+  - The reference leaves `revoked` unchecked until this is ruled.
+- **Q-MZ-2, which section.** Orch's message says M1a §5.2 forbade the zero id. At `d82d8bd2` the sentence is in M1a §4. Is §5.2 (or M0 §6.5's "Rules") the place the new text puts the decoder's rule?
