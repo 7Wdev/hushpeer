@@ -594,7 +594,7 @@ fn a_flood_of_hellos_costs_little_and_leaves_nothing() {
     assert_eq!(reintro(&tap(&mut p.m)), [(200, 2)]);
     assert_eq!(p.m.live().push.links.values().filter(|l| l.asked.is_some()).count(), 1);
     // the rest of an answer to nothing, a proof and an offer to nobody, and what is no message
-    let part = |ty: u8, part: u16, parts: u16| Frame::Control(ReintroPart { msg_type: ty, msg_seq: 0, part, parts, data: vec![1; 40].into() }.encode().unwrap().to_vec()).encode(FrameSize::M).unwrap();
+    let part = |ty: u8, part: u16, parts: u16| Frame::Control(ReintroPart { msg_type: ty, msg_seq: 0, part, parts, data: vec![1; if parts > 1 { 995 } else { 40 }].into() }.encode().unwrap().to_vec()).encode(FrameSize::M).unwrap();
     for f in [part(4, 0, 8), part(4, 1, 8), part(2, 0, 1), part(3, 0, 1), Frame::Control(vec![CHANNEL_REINTRO, 9, 9]).encode(FrameSize::M).unwrap()] {
         frame(&mut p.m, 150, f);
     }
@@ -619,7 +619,7 @@ fn parts_that_come_too_early_are_not_kept() {
             break tap(&mut w.r);
         }
     };
-    let early = ReintroPart { msg_type: msg_type::ANSWER, msg_seq: 0, part: 0, parts: 8, data: vec![1; 40].into() };
+    let early = ReintroPart { msg_type: msg_type::ANSWER, msg_seq: 0, part: 0, parts: 8, data: vec![1; 995].into() };
     frame(&mut w.r, 8, Frame::Control(early.encode().unwrap().to_vec()).encode(FrameSize::M).unwrap());
     for (l, f) in hello {
         frame(&mut w.p.m, l, f);
