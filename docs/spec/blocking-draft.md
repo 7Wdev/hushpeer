@@ -1,6 +1,6 @@
 # Blocking: the lock is on your door (draft)
 
-**Status: a draft, version 6, 2026-12-29, by the Stand-in, for attack. An owner decided against two parts of version 4 (87293e7b): the quiet start of every newcomer, and a link for each person. An owner asked for a design that uses the network: section 3.2 is new. What orch found in versions 2 and 3 (8194200554, 8194426160) is kept where it still applies.**
+**Status: a draft, version 7, 2026-12-29, by the Stand-in, with orch. An owner decided against two parts of version 4 (87293e7b): the quiet start of every newcomer, and a link for each person, and asked for a design that uses the network. What orch found in version 6 (8195183776) is in sections 3 and 4. Nothing is built before an owner has said yes to it.**
 
 **What an owner asked for** (2026-12-27 and 2026-12-29): a blocked person always knows it, within 30 minutes, and hears at once when it ends; the block holds on every device of the account, and new accounts are made hard; no question for every new person; it works on **all systems**, not on Android alone; and it holds against a **changed app**, since the source is open.
 
@@ -10,28 +10,28 @@
 
 **A changed app can say anything and leave out anything. So nothing that a newcomer's app says of itself counts, neither for them nor against them.** *(The helper came to the same by itself, 8193997938.)* What has to hold runs on the devices of the person who blocks (V).
 
-**And nobody innocent notices anything** (an owner): one link does for everybody, and whoever comes by it can write, ring and send at once. The one exception: for 90 days after somebody blocked has come back, V is asked once about each newcomer whom no friend has known for long.
+**And nobody innocent notices anything** (an owner): one link does for everybody, and whoever comes by it can write, ring and send at once. *One exception, for 90 days after somebody blocked has come back:* the calls of a newcomer whom no friend has known for long don't ring until V has tapped once. The newcomer sees a call that nobody picks up.
 
 | Layer | Works on | A changed app |
 |---|---|---|
 | A. The account is locked out and told (section 2) | all systems | can't get around it |
 | B. A block replaces V's link, and one tap ends a comeback (section 3) | all systems | needs the new link each time |
-| C. After a comeback, friends' devices vouch for newcomers; V is asked about the others (section 3.2) | all systems | can't forge a word |
-| D. V's devices don't go to somebody blocked (section 4) | all systems | can't get around it |
+| C. After a comeback, friends' devices vouch for newcomers; V is asked about the others, and they aren't told (section 3.2) | all systems | can't forge a word |
+| D. V's devices go to nobody blocked, and to nobody whom V hasn't answered (section 4) | all systems | can't get around it |
 | E. The device remembers that it was blocked (section 5) | all systems, how well differs | leaves it out |
 
 **What it promises**, each with a test in section 8:
 
 - **G1. Only the user blocks.** The app never blocks, declines, holds back or deletes anybody by itself, and no guess decides anything.
 - **G2. No innocent person is lost for good.** Somebody with V's old link reads that it was replaced. Somebody on a device that a blocked person used is told by their app, and V has a link that lets them in (section 5).
-- **G3. Nobody is told that V has blocked somebody** but the blocked person and an app on a device of theirs. That V's link has changed can be seen by who has the old one. It can change for any reason, and the app gives none.
+- **G3. Nobody is told that V has blocked somebody** but the blocked person and an app on a device of theirs. Whoever comes by the link sees the same whether V has blocked anybody or not, and whether V is asked about them or not *(orch)*. That V's link has changed can be seen by who has the old one. It can change for any reason, and the app gives none.
 - **G4. V learns nothing about anybody's devices,** and nobody leaves a trace for the case that they are blocked one day.
 - **G5. A comeback takes the new link, each time.**
-- **G6. V's devices go to nobody whom V has blocked,** so that person doesn't learn V's address any more, or when V is there.
+- **G6. V's devices go to nobody whom V has blocked or hasn't answered,** so such a person doesn't learn V's address, or when V is there.
 
 **What nobody can promise.** Without a central office that checks passports, one person can always be many accounts: Douceur, *The Sybil Attack* (IPTPS 2002). So "immune" can't mean that Tom with a new account is always recognised. It can mean this, and that is what is built here: the blocked account never comes back; a new one needs a person who lets it in; one tap ends it; and after the first comeback each further one uses up a friend, whom V sees by name.
 
-**What it doesn't promise** *(the price of the owner's decision)*: the first time, somebody who gets hold of the new link with a new account and another phone is a contact like any other until V notices. They can ring, send files, and see V's address, as every contact can.
+**What it doesn't promise** *(the price of the owner's decision)*: the first time, somebody who gets hold of the new link with a new account and another phone is a contact like any other until V notices. They can ring and send files. They don't see V's address before V has answered (section 4).
 
 ## 2. Being told
 
@@ -43,7 +43,7 @@
 
 In the transaction of M1a §8.5:
 
-1. Draw a **block secret** `s` (32 random bytes), or, if the account belongs to somebody who is blocked already ("This is Tom", section 4), take that one's. It goes into the `Block` op, so every own device and the backup have it. Where several `Block`s stand, the newest one's counts, as for the rest of the row (M5a §4.3).
+1. Draw a **block secret** `s` (32 random bytes), or, if the account belongs to somebody who is blocked already ("This is Tom", section 3.1), take that one's. It goes into the `Block` op, so every own device and the backup have it. Where several `Block`s stand, the newest one's counts, as for the rest of the row (M5a §4.3).
 2. For each device of the account that has a session, make one notice, `BLOCK_NOTICE { kind = blocked, s }`, as an ordinary own message. Only the device where the user blocked does so, never one that hears it by sync.
 3. **The sessions go at once, as today.** What stays is the finished envelope of each notice and the way to that device (`tag_key`, mailbox keys), in rows of their own, sealed. The envelope is sent again once a day, at a drawn time, **by V's anchor and never by V's device itself** (section 4), each time under the cover of its day (M1b §6.7), so nobody can tie two of them together. It ends with the acknowledgement, at the latest after `BLOCK_TOLD_FOR` (30 days).
 4. **The acknowledgement is the bundle's own** (M1b §6.7, M2 §4): the secret comes out of the envelope when B opens it, goes round as the acks of all bundles do, and is another one under each day's tag. V keeps it, sealed, beside the finished envelope, and **listens on nothing for it.**
@@ -102,7 +102,7 @@ It runs as any other claim (M1a §6.9): accepted, acknowledged, held under `P`. 
   - *A switch* "Ask me first" on the link, for who puts it on a web page. Off by default.
 - **A block replaces the link,** at once and by itself. Tom knew the old one, so a new account of Tom's can't come in by it.
   - Everybody who is in stays in, and notices nothing.
-  - Whoever opens the old link later reads: "This link is no longer valid. Ask *Vera* for the new one."
+  - Whoever opens the old link later reads: "This link is no longer valid. Ask *Vera* for the new one." For that something signed with the link's key has to stay at the anchors, since a bundle that is gone looks like a V who is offline *(orch)*: V's anchors keep it for `ENDED_KEPT` (90 days). After that the app says "*Vera* can't be reached by this link. Ask for a new one."
   - V's app says "Your link is new" and offers to share it. In the block dialog V can choose "Keep my link", for a printed one, say. Then Tom can come back by it.
   - It is done as a revocation is today: the anchors drop the bundle (`DropBundle`), and what is still under way under the old tag ends. All of V's devices take the new link by sync, in the same op as the block, so two devices don't make two.
 - **"This is Tom."** One tap on a contact puts the account into the record of somebody who is blocked. It is blocked and told like the first one, with the same block secret *(orch)*, so all of Tom's accounts are one row wherever there is a limit, and unblocking *Tom* ends it for all of them. The link is replaced again. If V guessed wrong, the other person hears "blocked", and V can undo it.
@@ -111,36 +111,43 @@ It runs as any other claim (M1a §6.9): accepted, acknowledged, held under `P`. 
 
 The one thing that a new account can't make up is other people. Tom can have a thousand accounts, but none of them has been in Clara's contacts since before the block, unless Clara's phone says so.
 
-**What V sees and does.** From the first "This is Tom" on, for `GUARD_FOR` (90 days since the last comeback):
+**What happens.** From the first "This is Tom" on, for `GUARD_FOR` (90 days since the last comeback):
 
-| Who comes with the link | What happens |
-|---|---|
-| Somebody whom a friend of V's has had as a contact **since before the block** | in at once, as ever. Nobody notices anything |
-| Somebody else | V is asked once: "*Ben* wants to join. None of your friends has known them for long." *Let in* / *This is Tom* / *Decline*. Until then Ben reads "Waiting for *Vera*", as with today's link for many |
+| Who comes with the link | On V's side | On their side |
+|---|---|---|
+| Somebody whom a friend of V's has had as a contact **since before the block** | as ever | as ever |
+| Somebody else | with the first message one line more: "*Ben* is new, and none of your friends has known them for long. *It's fine* / *This is Tom*". **Until V taps, the chat doesn't ring,** and one notification does for all its messages | **as ever:** connected, delivered, and a call that nobody picks up |
 
-Without a comeback nobody is asked about, blocked people or not; the word stands beside the newcomer only ("*Clara* has known them for long"). V can switch the asking off, or on for good.
+*(orch's idea. In version 6 Ben read "Waiting for Vera", and everybody with a link and a new account could have seen by it that somebody had come back to V.)* Writing back or ringing Ben is the same as "It's fine". Without a comeback V is never asked. V can switch the asking off, or on for good.
 
 **How the word is made** *(replaces the 48 tokens of M1a §7.2)*:
 
-1. **V gives each contact C a key of its own,** once, in the session: `vk = keyed_hash(vouch_master_V, C)`. V stores nothing for it, and nobody but V and C has it.
-2. **C's word for V about X** is `H(vk, "vouch" ‖ X ‖ month ‖ seed ‖ since)[0..14]`, and `since` (2 B, the month X became C's contact) under a mask from `vk`: 16 B, bound to X's account.
-3. **Once a month C's device gives each contact X a table** in which X finds C's word for *every* contact V of C's who hasn't it switched off (`intro_permitted`). X looks up an account id. If that is a contact of C's, the word comes out, else random bytes, **and X can't tell which.** So X doesn't learn who C's contacts are, and C isn't asked and doesn't learn whom X joins. It is an oblivious key-value store (Garimella and others, CRYPTO 2021, ePrint 2021/883): `row(key) · table = word`, over GF(2), with 40 columns to spare. Two sizes, 256 and 1 024 places: 4 752 B and 17 040 B.
-4. **Whoever joins sends 256 places** of 24 B (`seed ‖ word`) in the session right after the claim, always, filled up with random ones: 6 146 B. V's device tries each against its contacts' keys, for two months. 120 contacts: 61 440 hashes.
+1. **V gives each contact C a key of its own,** with V's key set: `vk = keyed_hash(vouch_master_V, C ‖ C's manifest version)`. V stores nothing for it, and nobody but V and C has it. A device that C revokes, a stolen phone say, can't vouch on *(orch)*. `vouch_master_V` stays at a block and is in V's backup.
+2. **C's word for V about X** is `H(vk, "vouch" ‖ X ‖ quarter ‖ seed ‖ step)[0..15]` and the step under a mask from `vk`: 16 B, bound to X's account. The step says for how long X has been C's contact when the table was made: under a quarter, 1, 2, or 4 quarters and more. Not the month, which nobody needs to know *(orch)*.
+3. **Once a quarter C's device gives each contact X a table** in which X finds C's word for *every* contact V of C's, unless V or C has it switched off (`intro_permitted`). X looks up an account id. If that is a contact of C's, the word comes out, else random bytes, **and X can't tell which.** So X doesn't learn who C's contacts are, and C isn't asked and doesn't learn whom X joins. It is an oblivious key-value store (Garimella and others, CRYPTO 2021, ePrint 2021/883): `row(key) · table = word`, over GF(2), with 40 columns to spare. Two sizes, 256 and 1 024 places: 4 752 B and 17 040 B.
+   - *Only over a bound link,* on a drawn day of the quarter, and it waits for one *(orch)*. Otherwise it would cost stamps: 11 minutes of work on a phone of 2018 for 120 contacts.
+   - *C's device with the lowest id* of those that were on lately makes it. If two do, no harm is done.
+   - **Each table has a new random seed.** Tried: without one, X compares two tables and finds 50 of 50 contacts of C's. *The same with a seed that C's devices work out from a shared secret (orch's other cure):* as soon as one device has a contact more than the other, 50 of 50.
+4. **Whoever joins sends 256 places** of 24 B (`seed ‖ word`) in the session, after the first messages, always, filled up with random ones: 6 146 B. V's device tries each against its contacts' keys, for two quarters. 120 contacts: 61 440 hashes. Until they are there, V's screen shows the line if V is asking, and takes it away when a word counts.
 
-**What counts, for letting in without a question:** the word is bound to this account; `since` is before the block; it is from who is V's contact *now*; and not from who vouched for a comeback before ("burnt", kept by V alone, silently, until V takes it back).
+**What counts:** the word is bound to this account; it shows a friendship from before the block, also at the step's shortest; it is from who is V's contact *now*, by C's present manifest; and not from who vouched for a comeback before ("burnt", kept by V alone, silently, until V takes it back).
 
-- **The new account of Tom's** has no such word, whoever adds it as a contact now. Clara believing Tom's story doesn't help him: her app says "since this month".
-- **What gets through:** an account that Tom made before the block and that a friend of V's has had since then; or a friend who helps him with a changed app. Each time V taps "This is Tom" and sees on whose word it came. **So comebacks without a question are at most one more than the friends who are burnt.**
+- **A new account of Tom's** has no such word, whoever adds it as a contact now. Clara believing Tom's story doesn't help him: her app says "for less than a quarter".
+- **What gets through:** an account that Tom made before the block and that a friend of V's has had since then; or a friend who helps him with a changed app. Each time V taps "This is Tom" and sees on whose word it came. **So comebacks that V isn't asked about are at most one more than the friends who are burnt.**
 - **By hand:** C can tap "Introduce Ben to V" for somebody C met lately. Then the word says so, and V reads "*Clara* introduces *Ben*". That counts as before the block, and burns like it.
+- **V reads "a friend of yours has known them for long",** and who it is only on a tap: Ben and Clara may have reasons *(orch)*.
 
-**What it costs in privacy, for orch:**
-- V learns that X and C are contacts, and since which month. Today V learns the first, and Tom can make it up: whoever has C's `intro_key`, so each contact of C's, can do it for any account.
-- X learns from being let in at once that some contact of X's has V, if V didn't just tap quickly. Only while V is asking.
-- X learns whether C has more than 256 contacts.
-- **The seed in the word is needed:** without it C's word is the same in two tables of one month, and everything else isn't. Tried: X then finds 50 of 50 contacts of C's.
-- C's table is sent to each contact each month: 0.6 MB a month at 120 contacts, 8.5 MB at 500.
+**What it costs in privacy:**
+- V learns that X and C are contacts, and one of four steps. Today V learns the first, and Tom can make it up: whoever has C's `intro_key`, so each contact of C's, can do it for any account.
+- X learns whether C has more than 256 contacts, and nothing else.
+- V could make up such a word, having every `vk`. So it proves nothing to anybody else *(orch)*.
+- 0.6 MB a quarter at 120 contacts, 8.5 MB at 500.
 
-**Tried:** `docs/reports/blocking-models/witness.py` makes the tables with real sizes: five ways to use Clara's word for another account, none works; what isn't in the table looks like a coin. `network.py` attacks the rules in 60 000 made-up worlds of two years, in which Tom has older accounts, helpers with changed apps, and comes back every month: no promise broken. Take out one of the first five rules and one breaks. The friendships in it are made up, so it says nothing about how often an innocent person is asked about. **In the first months few newcomers will share a friend, and the question will come for most.**
+**Two things around it that must change** *(orch)*, or contacts who come in by themselves do damage:
+- **The backup** gets the step of each friendship (`BackupContact`). A restore gives every contact today's date, and C's words would be worth nothing for a year.
+- **A contact to whom V has never written comes last in the backup,** and isn't chosen as a mailbox. A backup holds about 1 250 contacts, the newest first: 60 days of a robot with 20 accounts a day, and V's old friends would be gone after a restore.
+
+**Tried:** `docs/reports/blocking-models/witness.py` makes the tables with real sizes: five ways to use Clara's word for another account, none works; what isn't in the table looks like a coin; in 57 100 cases no friendship passes for older than it is, and 5.6 % of the older ones aren't recognised, so V is asked. `network.py` attacks the rules in 60 000 made-up worlds of two years, in which Tom has older accounts, helpers with changed apps, and comes back every month: no promise broken. Take out one of the first five rules and one breaks. The friendships in it are made up, so it says nothing about how often V is asked about an innocent person. **In the first months few newcomers will share a friend, and V will be asked about most.**
 
 ### 3.3 If that isn't enough
 
@@ -148,22 +155,33 @@ Without a comeback nobody is asked about, blocked people or not; the word stands
 
 **An open one-time link shows where V is, before anybody asks for anything** *(the helper, 8193997938, 2a)*: V announces its address under `invite_knock` while the link is open. The same goes for V's one link if it ever knocked, so it doesn't: requests go by the anchor. For one-time links it is an item of its own, with a price to be measured first *(orch, 8194020112)*.
 
-## 4. V's devices go to nobody whom V has blocked
+## 4. V's devices go to nobody whom V has blocked or hasn't answered
 
 *(orch, 8194426160, and the Stand-in, by going through the places where `hp-net` opens a link, by reading only.)*
 
+**A newcomer can do everything at once, but the way goes by anchors until V has answered.** V's answer is a message, a reaction, picking up a call, or "It's fine". Then V's keys go out, and the direct way opens. *(orch: "the difference between 'somebody may write to me' and 'somebody knows where I live'".)* It holds for everybody, always, so it doesn't show a block.
+
+| Before V's answer | What one notices |
+|---|---|
+| Messages | nothing |
+| A call | rings as ever. When V picks up, the direct way opens: about a second more *(orch's estimate; to be measured)* |
+| A picture, a file | is fetched by a relay, not from the newcomer, so a large one is slower |
+| V's address, whether V is on | aren't to be seen |
+
+- **It pays a second time at a block:** who was never answered has no key of V's. No key change, no message to all the contacts, no four days of old tags. Who comes back ten times costs V ten taps, and V's friends nothing.
+- *The parts are worked out in version 4 (87293e7b, section 4, "The keys wait"),* with orch's cures: "not answered yet" is a state of the contact, asked for by one function that all paths to "all contacts" use; it is in the `ContactAdded` op, the device link and the backup; the newcomer writes to a tag of its own that all of V's devices hear.
+- *Without the limits of version 4:* no five texts, nothing that waits.
+
 | How a device comes to somebody | What changes |
 |---|---|
-| It looks for every contact's presence, knocks, punches and dials (`SetContacts`); after a restore it reads the contact's beacon | nothing: a blocked account isn't a contact any more |
+| It looks for every contact's presence, knocks, punches and dials (`SetContacts`); after a restore it reads the contact's beacon | only for contacts whom V has answered |
 | Every minute it asks the DHT who holds something under its tags (`IH_held`), and connects to **whoever says "I do"** | it asks only for the tags of the set that stands, and for none while a blocked person still knows that set. **Being cured in `main` now**, since everybody with a public link can use this today |
-| It has something for somebody and connects to **whoever says that they are that one's anchor**: the notice of a block once a day for up to 30 days, an unblock | **V's anchor takes it there** |
+| It has something for somebody and connects to **whoever says that they are that one's anchor**: the notice of a block once a day for up to 30 days, an unblock, a receipt for a newcomer | **V's anchor takes it there** |
 
 - **"Take it there"** is a request to an anchor, with a bundle: look the tag up, connect, hand it over, and pass the acknowledgement back, as V's device would have done. Tom then sees an anchor of V's.
   - *Limits (orch, 8194679218):* a relay counts for the **target**: one try for each address in 10 minutes, whoever asks, and a cap on all such tries in an hour. A limit for each client would be none, since clients cost nothing.
   - *The price (orch):* the anchor sees that this client sends to that tag. Today V's device goes itself, and no relay sees both ends. And by chance V's anchor can be Tom's own; then Tom sees V's address.
   - A device without any anchor sends such things in passing only.
-
-**Open, for orch: V's address only for whom V has written to.** Nobody would notice it: a newcomer does everything at once, but by V's anchor, until V first writes back or picks up. Then V's keys go out, and the direct way opens. It would mean that a link on a web page doesn't show V's address, and that a block before the first answer costs no key change. Version 4 has how the keys can wait (the state in the `ContactAdded` op, the device link and the backup; the newcomer's own tag). *What is to be found out:* what a call or a file by an anchor costs, and whether first contact gets slower. **If it isn't built, a link that lets everybody in shows V's address to everybody who opens it,** which today's link for many doesn't (M4 §9.2).
 
 ## 5. The device remembers
 
@@ -197,10 +215,10 @@ For the many who don't change their app. It costs nobody else anything, and V le
 | A new account with the link of before the block | the link is dead | the link is dead |
 | A new account with the new link, on a device that heard of the block | stopped by the app, told | in, until V taps "This is Tom" |
 | A new account with the new link, another phone | in, until V taps "This is Tom" | the same |
-| … once V has tapped "This is Tom" | waits, and V is asked | the same |
+| … once V has tapped "This is Tom" | in, but silent: V is asked, and it ends with a tap. Tom sees a contact who doesn't pick up | the same |
 | … with an account from before the block that a friend of V's has had since then | in, and V sees on whose word; that friend's word doesn't count after that | the same |
 | … while the link has a word | not in without the word | the same |
-| An innocent newcomer with the new link | in at once; after a comeback, in at once if a friend has known them for long, else V is asked once | |
+| An innocent newcomer with the new link | in at once, always. After a comeback V may be asked about them, which they don't notice | |
 | An innocent newcomer with the old link | asks V for the new one | |
 
 **So a comeback costs Tom the new link, each time, from V or from a friend of V's. For V it is one tap,** and the link is new again.
@@ -229,7 +247,7 @@ For the many who don't change their app. It costs nobody else anything, and V le
 
 **M1a §8.4,** in place of "so the blocked account learns nothing (HLD §5.6) and remaining contacts cannot tell why": "so nobody can tell from it why. The blocked account hears of the block by its own notice (§8.5), never by this one." **M1a §8.5,** as a step 0: "Draw the block secret, make a notice for each device of the account with a session, and keep the finished envelopes with the way to those devices (section 2.2)." Step 2 stays: every session goes. Step 4 becomes: "Request a rotation, if the account ever had an address key set of this one." *Unblocking* gets section 2.4. **M1a §6.5,** step 6: "goes on as a claim (section 2.5)."
 
-**Constants, for HLD §17, proposals for the owner:** `GUARD_FOR` 90 days, `VOUCH_SLOTS` 256, `VOUCH_TABLE` 256 or 1 024 places and 40 to spare, `AUTO_IN_MAX` 20 a day, `TAKE_THERE_EVERY` one try for each address in 10 minutes, `ENDED_PLACES` 3 of 4 B, `BLOCKED_BY_LISTEN_MAX` 32, `BLOCKED_BY_LISTEN` 365 days, `BLOCK_TOLD_FOR` 30 days, `HINT_FOR` 30 days, `WORD_TRIES` 3.
+**Constants, for HLD §17, proposals for the owner:** `GUARD_FOR` 90 days, `ENDED_KEPT` 90 days, `VOUCH_SLOTS` 256, `VOUCH_TABLE` 256 or 1 024 places and 40 to spare, `AUTO_IN_MAX` 20 a day, `TAKE_THERE_EVERY` one try for each address in 10 minutes, `ENDED_PLACES` 3 of 4 B, `BLOCKED_BY_LISTEN_MAX` 32, `BLOCKED_BY_LISTEN` 365 days, `BLOCK_TOLD_FOR` 30 days, `HINT_FOR` 30 days, `WORD_TRIES` 3.
 
 **Wire:** content types for the notice, `vk`, the table and the 256 words (`INTRO_TOKENS` go from the request, which gets 768 B shorter); a sync op for `blocked_by`; the secret and the new link in the `Block` op; the 3 places in the invite; the mark "held" in `Register`; a frame to an anchor, "take it there"; the content of the unblock object; an invite that names the account it is for; labels `NOTE`, `ENDED`, `BLOCK_TAG`, `BLOCK_SEAL`. Each with vectors, a round-trip test and a fuzz target. No new primitive, and no new dependency.
 
@@ -240,7 +258,9 @@ For the many who don't change their app. It costs nobody else anything, and V le
 - **"This is Tom"** on a contact and on somebody not proven yet: blocked, told, one record, a new link; undone by one unblock.
 - **Where V is, after a block:** the blocked person waits on every knock, and announces an address of their own under every tag they know: the old link's, V's old ones, the unblock's. Over a day, a second block within the hour, a restore, 30 days of notices and an unblock, no packet of V's devices comes there. The test lists every place in the code that opens a link, and fails when one is added that isn't on it.
 - **The hint** stands on V's screen, and what goes out is the same with it and without.
-- **Friends' words:** `network.py`'s promises against the real engine; vectors for word and table; a table with 256 random contacts can't be told from random bytes; two tables of one month have nothing in common; a word for another account, another month, from a blocked, removed or burnt contact: V is asked. No joiner sends anything else when V asks than when V doesn't.
+- **Friends' words:** `network.py`'s promises against the real engine; vectors for word and table; a table with 256 random contacts can't be told from random bytes; two tables of one quarter have nothing in common; a word for another account, another quarter, from a revoked device, from a blocked, removed or burnt contact: V is asked.
+- **G3:** the joiner's side of everything that is sent, and when, is the same with a comeback and without, with a word and without, before V's tap and after it, but for the call that isn't picked up.
+- **Before V's answer** no packet of V's devices goes to the newcomer: text, call, file, restart, restore, a second device.
 - **G1, G2:** over random joins and blocks no contact, request or text goes without the user's own command.
 - **The note:** a new account after a new installation, after a restore, on a second device of an account that took the note: stopped. A guest, a contact on the same device, another phone: not. After an unblock, by the notice or only by a fresh link: in, also after two later unblocks of others, and with "let in anyway". After ten comebacks and one unblock of the same person: one place. No note on a device of somebody who was never blocked, and none in a log or a frame.
 - **Time:** the blocked side has the notice within 30 minutes, and the unblock within 2 minutes, while both are online.
@@ -270,7 +290,6 @@ For the many who don't change their app. It costs nobody else anything, and V le
 
 ## 10. Open
 
-1. **For the owner:** does V's app begin to ask by itself after a comeback (section 3.2), or only when V switches it on?
-2. **For orch:** section 3.2: the four points of privacy, BLAKE3 for word, mask and rows and no other primitive (`witness.py` uses what Python has), whether `vk` for each contact fits the key sets, and whether the words may go in the session in place of the request. And V's address only for whom V has written to (end of section 4): what it costs, and whether it is worth it. "Take it there", with the limits for the target.
-3. A joiner looks up the link's tag and connects to whoever announces it, so somebody with the link can see the addresses of the people who open it. *Cure (orch): the joiner's own anchor fetches the bundle, by "take it there".*
-4. To be measured first: the notes on real devices (section 5); the first contact without a knock.
+1. **For the owner:** yes or no to all of this. Above all: a link that lets everybody in by itself, that a block replaces it, and the asking after a comeback, which starts by itself.
+2. A joiner looks up the link's tag and connects to whoever announces it, so somebody with the link can see the addresses of the people who open it. *Cure (orch): the joiner's own anchor fetches the bundle, by "take it there".*
+3. To be measured first: the first call by an anchor and the change to the direct way; a file by a relay; the notes on real devices (section 5); the first contact without a knock.

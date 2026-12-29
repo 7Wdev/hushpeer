@@ -1,4 +1,6 @@
-"""Friends' words let newcomers in: attacked (blocking-draft.md, section 3.2).
+"""Friends' words sort the newcomers after a comeback: attacked (blocking-draft.md, section 3.2).
+
+"Question" is the line that V sees; the newcomer isn't told of it. "In" is without that line.
 
 Made-up worlds: V with friends, Tom with old accounts, second accounts that he made before the block,
 friends of V's who help him with a changed app, and innocent newcomers. Tom plays at random and as
@@ -61,7 +63,7 @@ def play(rng, off=None):
                 continue
             silent += 1; contact[x] = month
             if guard and x.startswith("tom-n"):
-                assert all(w[0] in cheats or w[0] == "tom-b" for w in by), "B2: a new account came in by itself"
+                assert all(w[0] in cheats or w[0] == "tom-b" for w in by), "B2: a new account came in unasked"
             del contact[x]; blocked.add(x); burnt |= {w[0] for w in by} if guard else set()     # V taps "This is Tom"
             contact.pop("tom-b", None) if "tom-b" in burnt else None
             if on("a new link after a comeback"): link += 1
