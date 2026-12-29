@@ -1,13 +1,13 @@
 # M5b spec: groups (`hp-group`)
 
-**Status: second draft, 2026-12-30, for review. Nothing is approved and no code is written.** Drafted by a Cloud helper from `docs/briefs/M5b-groups.md` (orch), on `main` a9c430e2.
+**Status: third draft, 2026-12-30, for review. Nothing is approved and no code is written.** Drafted by a Cloud helper from `docs/briefs/M5b-groups.md` (orch), on `main` a9c430e2.
 
-**What is new since the first draft (6018dad6),** from orch's review (issue #1, 8198191634 to 8199920368):
-- No member can learn a writer's address: a device sends and fetches by way of its own anchor only (§1.5, rule 7).
-- §1.6 says what the *time* of messages gives away, and §1.2 has the times for more phones that are asleep.
-- The rules for operations at the same moment are new (§6.3), and simpler: no `Seen`, no `Cut`, no `Checkpoint`.
-- A first message can't be made a weapon (§5.3). Relays aren't told which tags are a group's (§3.3).
-- Two more questions for the owner (§13, 11 and 12).
+**What is new since the second draft (222cfc92)**
+- **The owner decided question 1 on 2026-12-30: groups are hidden, and they should be faster.**
+- **Faster (§1.2, §1.5, rule 2):** a device shares the work with those it has a direct link to anyway. *The second draft's times were too low:* they left out that the receiver's relay holds each bundle, too.
+- Orch's answers to §14 (issue #1, 8202375192): §7.2 at a revoked device, §6.3 on an admin who has left, §6.6 on the majority.
+
+*Since the first (6018dad6),* from orch's review (8198191634 to 8199920368): no member learns a writer's address (§1.5, rule 7); what the time gives away (§1.6); new and simpler rules for operations at the same moment (§6.3); a limit for first messages (§5.3).
 
 **How to read it.** §1 is point 1 of the brief, how a message reaches a group over the internet. It stands by itself and is decided first. Everything after it is a proposal that rests on §1's pick; §2.3 says what changes if another way is taken.
 
@@ -83,15 +83,28 @@ Unchanged: the roles and the table of §10.4, 250 members, no history for newcom
 
 **What the model leaves out:** loss, slow uplinks, a relay's caps, direct links between contacts (they make (e) and (f) faster and cheaper), and links that are already there. It takes a tenth of what a device believes about who is on to be wrong. In (d) a member has links to 4 others on average.
 
-**(e) and (f) with the cure for the addresses** (§1.5, rule 7), which the table above doesn't have yet: each bundle and each ack waits 0.2 to 2 s more at the user's own anchor. And with more phones that are believed to be on and aren't, since the system has put them to sleep. S24 / slow end of 2018, 200 runs each (`hand_on2.py`):
+**All of these times are too low, by the same omission:** a relay holds every bundle that it gets for 0.2 to 2 s before it passes it on (M2 §8.3), and with the cure for the addresses (§1.5, rule 7) the user's own anchor does so as well. That is for privacy, and nothing here touches it. (c) then takes about 2.5 s in place of 0.3 (calculated). For (e) and (f) this is the model with both (`speed.py`, 200 runs each). S24 / slow end of 2018, seconds until 95 % of those who are on have the message:
 
-| Believed on, but off | 5 members (f) | 30 members (e) | 250 members (e) |
+| | 5 members | 30 members | 250 members |
 |---|---|---|---|
-| 1 in 10 | 2.7 / 3.8 s | 8.0 / 12.0 s | **12.7 / 21.6 s** |
-| 3 in 10 | 2.8 / 4.6 s | 13.3 / 18.1 s | **22.4 / 32.2 s** |
-| 5 in 10 | 2.9 / 5.0 s | 19.4 / 26.4 s | 37.0 / 48.1 s |
+| The second draft, corrected | 3.6 / 4.6 | 10.0 / 12.7 | 16.0 / 20.2 |
+| **Now,** nobody has a contact in the group | 3.2 / 4.1 | 6.3 / 11.6 | 11.6 / 18.6 |
+| **Now,** 2 contacts for each member | 2.3 / 2.7 | 3.5 / 5.5 | **6.0 / 9.7** |
+| **Now,** 4 contacts for each member | 0.2 / 0.2 | 3.1 / 4.0 | **3.9 / 6.9** |
+| **Now,** 7 contacts for each member | 0.2 / 0.2 | 0.5 / 0.5 | 1.8 / 2.5 |
 
-So with (e) it's how well a device knows who is on that decides the time, more than the stamps do. *How many are asleep on real phones hasn't been measured.*
+*If 3 in 10 are believed to be on and aren't,* in place of 1 in 10: 250 members with 4 contacts 4.4 / 8.2 s, with 2 contacts 7.6 / 13.8 s, with none 19.3 / 29.5 s. The second draft would take 28.6 / 33.7 s.
+
+- **2 contacts for each member is the least that there is while people are added directly:** whoever is added was a contact of somebody who was in. Half of a group with 4 contacts each has the message after 0.8 s. *With group links (M5b-2) there can be fewer.*
+- The stamps are the same, about 1 for each device and message. The busiest device makes up to 41 on the S24 and 23 at the slow end of 2018, where it was 16.
+- *Assumed:* 7 in 10 pairs of contacts who are both on have a direct link, the rest sit behind NATs that let none through. How many are asleep on real phones hasn't been measured.
+- **1 in 10 devices that take a part and do nothing** (they don't say that they took it): 4.2 / 7.7 s for 250 members with 4 contacts, and nobody is left out.
+
+**Tried and left out**
+- *Every part given to two helpers at once:* 8.6 in place of 11.6 s without contacts, and next to nothing with them. It doubles everybody's stamps.
+- *A shorter hold at the relays:* it would save the most of all that is left, and it's what makes it hard to follow a message through a relay.
+- *Several members' tags in one bundle,* one stamp for four: the relay would see which tags belong together.
+- *A sign to the helpers while the user is still typing:* it would tell when somebody writes.
 
 ### 1.3 The pick: (f) for small groups, (e) for the others
 
@@ -107,21 +120,26 @@ HLD §10.2's one bundle is right there, above all over Bluetooth. A shared tag f
 
 ### 1.5 The rules of (e)
 
-1. **Contacts first.** A device gives a new message at once to every member device it has a direct, bound link to, as `Flow` frames, without a stamp. Whoever gets one does the same, once.
-2. **Parts.** Every device has a place on a ring of 65 536: the first 2 bytes of `BLAKE3(message ‖ device_id)`. A bundle says which arc its receiver is to serve. The sender cuts the ring into `GROUP_PARTS` (8) arcs, each with the same number of the devices that it believes to be on, and gives each arc to one of them. That one does the same with its arc. With 8 devices or fewer left, each gets its own copy with an empty arc.
+1. **Contacts first.** A device gives a new message at once to every member device it has a direct, bound link to, as `Flow` frames, without a stamp and without a relay. Whoever gets one does the same, once.
+2. **Parts.** Every device has a place on a ring of 65 536: the first 2 bytes of `BLAKE3(message ‖ device_id)`. An arc of the ring says whom its receiver is to serve. The sender starts with the whole ring.
+   - **Shared over the links first.** Whoever has an arc whose stamps would take more than 0.3 s cuts it into equal arcs, one for itself and one for each linked member device, and gives these out as `Flow` frames. Whoever gets one does the same. *That is where the time goes down:* it takes 0.05 to 0.2 s in place of some 3 s by way of two relays, and a device with a link is certainly on.
+   - It leaves out those that it is linked to, since they have the message already.
+   - A linked device answers that it took the arc. If it doesn't within 1 s, the arc is shared out again without it. A paused device (HLD §7.4) says no.
+   - **What is left goes by way of relays:** the arc is cut into `GROUP_PARTS` arcs, each with the same number of the devices that are believed to be on, and each goes to one of them, which does the same. `GROUP_PARTS` is 24 for a device that makes a stamp in less than 0.1 s, else 8. With that many devices or fewer left, each gets its own copy with an empty arc.
    - An arc and not a list, so two devices whose view of the members differs still leave nobody out that either of them knows.
    - *Believed to be on:* it acknowledged something in the last hour.
 3. **Those who seem to be off** come in a second round, after everybody else, with their mailboxes' tags in the slots (§3.3).
-4. **The ack** is the ordinary one (M1b §6.7), made with a random key for each pair of devices that is told in their session. So no third member can clear away others' copies. A helper without a session with the receiver sends without an ack. A paused device doesn't ack a bundle with an arc until it has served it. If nothing comes in `GROUP_HAND_WAIT` (5 s), the arc goes to another device in it.
+4. **The ack** is the ordinary one (M1b §6.7), made with a random key for each pair of devices that is told in their session. So no third member can clear away others' copies. A helper without a session with the receiver sends without an ack. A paused device doesn't ack a bundle with an arc until it has served it. If nothing comes in `GROUP_HAND_WAIT` (4.5 s), the arc goes to another device in it.
 5. **An arc is good for 60 s** after the message's `sent_ms`. Whoever gets it later, from a mailbox say, serves nobody.
-6. **What is still missing** (a helper went off, or a changed app took an arc and did nothing): §5.5. Which devices help is drawn anew by each message's hash, so a bad member can hold up a part of one message, never the same people again and again.
+6. **What is still missing** (a helper went off, or a changed app took an arc and did nothing): §5.5. Whom a helper serves is drawn anew by each message's hash. So a bad member, also one with a link to the writer, can hold up a part of one message, never the same people again and again.
 7. **A device never goes anywhere itself for a group,** and never to a member who isn't a contact.
    - *Why:* every member can work out everybody's inbox tags. So Mallory could announce herself under all of them, and each writer and helper would come to her with its address. An operation or a manifest with her relay in it would bring all devices of the group (orch, 8198191634, point 1).
    - **It hands each bundle to its own anchor, and that one looks for the tag and goes there.** The same for all that it fetches: operations, manifests, `ObjectRef`s. That is train 5's common piece for 1:1 chats, *"take it there"* (8199698247, 8199861527), and groups wait for it. A relay that has shown a valid `RelayHello` counts against none of its limits, or a chat would stop.
-   - The anchor hands a bundle to several of those that answer, not only to the first, so somebody who takes it and says nothing stops nobody.
+   - The anchor hands a bundle to all of the receiver's relays that answer, 2 or 3, and not only to the first. So somebody who takes it and says nothing stops nobody, and the relay with the shortest hold decides the time.
    - **Without an anchor just now it waits for one.** It doesn't go itself, however long that takes.
    - It collects from its own anchors and mailboxes alone (M4 §6.1, `claude/review-collect`). No presence, knock or punch. A test lists every place that opens a link.
-   - *Price:* some seconds (§1.2), and the user's own anchor sees that this client sends to 8 to 23 tags at one moment, and to which.
+   - *Price:* some seconds (§1.2), and the user's own anchor sees that this client sends to up to about 40 tags at one moment, and to which. *With arcs of 8 it was 8 to 23 for each message;* over a few dozen messages an anchor sees all tags of the group either way.
+   - **Whoever watches a member's line,** its internet provider say, sees that several direct links carry something at the same moment. It sees these links in 1:1 chats as well, and now also that they belong together. The first draft's rule 1 had that already and didn't say so.
 
 ### 1.6 What the time gives away
 
@@ -381,7 +399,7 @@ An operation waits until all its parents are here, its signature holds and its k
 - **Beside the reference's model:** 4 500 histories without transfers and revocations. The two differ in about 1 of 60. With three changes taken back (rule 6(e) "have seen every", 5's *settled*, and a promotion that has itself lost), 4 498 are the same. In the other two an admin's role hangs on a member's `Add`, which is what 6(e) cures as well.
 
 **What still works for somebody with a changed app**
-- **An admin who has *left*, and wasn't removed,** can go on removing and muting members with old parents, and can take back what they did. It ends when the owner removes them. *So the owner's app writes that `Remove` by itself* when it sees an admin's `Leave`, and shows what came late.
+- **An admin who has *left*, and wasn't removed,** can go on removing and muting members with old parents, and can take back what they did. It ends when the owner removes them. *So the owner's app writes that `Remove` by itself* when it sees an admin's `Leave`, and shows what came late. The log shows it as "*A* has left" and not as "*O* has removed *A*", since the owner tapped nothing (orch, 8202375192).
 - An admin can add and remove as many as they like until the owner acts.
 - **An open offer can be accepted at any time,** by its target alone, also after the owner has removed them. To withdraw it the owner offers the group to themself and accepts, which ends the reign. The owner's app does so before it removes somebody who has an open offer. *The random search left this case out; withdrawing is one of the 32 cases.*
 - **Two offers of one reign that are both accepted:** apps that got different ones first stay apart for good (§6.6).
@@ -401,7 +419,7 @@ An operation waits until all its parents are here, its signature holds and its k
 - `TransferOwner` is signed with an owner's key of this group. It is kept in the account slot, so it takes the passphrase, as revoking a device does. So a thief with an unlocked phone can't make an offer. It has no effect before the new owner's `Accept`.
 - **Two offers in one reign,** by an owner of before with a changed app, or by an honest one who taps on two devices: each app takes the `Accept` that it got first, and keeps to it. No rule on the operations alone can tell which was first (orch, 8199563602). The other choice, a fixed rule such as the lower hash, has everybody agree but lets an owner of before try hashes until they win. *That's question 12 in §13.*
   - If two apps took different ones, their `state_tag`s differ. The app then says: *"This group has two owners. Members see different ones."* A new group is the way out.
-  - **A device that was off and gets both at once** has no first one of its own. It asks its other devices, then takes what most of the members say that it knew before (each says it with its heads, §5.5). *Not tried.*
+  - **A device that was off and gets both at once** has no first one of its own. It asks its other devices, then takes what most of the members say that were in before both offers (each says it with its heads, §5.5). Only those count, or an owner of before could make up members. With a tie the app asks its user, with both names. *Not tried.*
 
 ### 6.7 No checkpoints in M5b-1
 
@@ -426,7 +444,7 @@ An operation waits until all its parents are here, its signature holds and its k
 | What | What the group does | Limit |
 |---|---|---|
 | **A device is linked** | `Devices`. The old device hands over the state, all chains as they stand, and with the history the group's messages. So it reads at once | — |
-| **A device is revoked** | the manifest goes to the contacts first (M5a §3.2), then `Devices` and `RotateSecret` for each group. **The device first brings its log up to date, for at most 1 min,** or what the lost phone did as an admin before is undone with the rest. Every writer makes a new chain | the thief reads until each writer knows of it. With 20 groups of 250: about 10 000 stamps, 12 min on the S24's CPU, 64 min at the slow end of 2018; the smaller groups go first |
+| **A device is revoked** | the manifest goes to the contacts first (M5a §3.2), then `Devices` and `RotateSecret` for each group. **The device first brings its log up to date, for at most 1 min,** or what the lost phone did as an admin before is undone with the rest. Every writer makes a new chain. *If the thief's deeds were settled before the revocation* (§6.3, rule 5), the owner's app shows what this device did since a day that the owner picks, and takes it back with one tap | the thief reads until each writer knows of it. With 20 groups of 250: about 10 000 stamps, 12 min on the S24's CPU, 64 min at the slow end of 2018; the smaller groups go first |
 | **A thief leaves the group** with an unlocked phone | the account is out, and somebody adds it again (§6.3) | the owner can't be made to leave |
 | **A device leaves by itself** (M5a §3.4) | a device that stays does the same for it | — |
 | **Restored from the 24 words** | the backup has each group's id, secret, door key and name, 170 B. The new device makes `Devices` and brings it to a contact who is a member, or to a door | no old messages, as in 1:1 chats. If the group's door key changed twice since the last backup and no contact is a member, somebody has to add the account again. In a full backup 50 groups take the place of about 20 contacts |
@@ -441,7 +459,7 @@ An operation waits until all its parents are here, its signature holds and its k
 
 | Part | A member | A removed member | A relay, a carrier, the DHT | The user's mailbox |
 |---|---|---|---|---|
-| **That there is a group** | yes | knew it | nothing by the tags. **By the time:** one that serves two members can notice it (§1.6). The user's own anchor sees that 8 to 23 bundles leave at one moment, and to which tags | that its owner is in a group with strangers, and how much comes. If it serves two members, by the time that they share one |
+| **That there is a group** | yes | knew it | nothing by the tags. **By the time:** one that serves two members can notice it (§1.6). The user's own anchor sees that up to about 40 bundles leave at one moment, and to which tags. The provider of a member's line sees direct links between contacts that carry something together (§1.5) | that its owner is in a group with strangers, and how much comes. If it serves two members, by the time that they share one |
 | **Who is in it** | every account id, name, role, the number and ids of the devices | as of the removal. Later ones only if a member tells | no | no |
 | **What is written** | all from its joining on | all until each writer knows of the removal | no | no |
 | **The user's address (IP)** | no, unless they are contacts (§1.5, rule 7) | no | the user's own anchors, as today | as today |
@@ -474,7 +492,7 @@ As HLD §10.5, with three changes that can be said today:
 - **`hp-group`:** pure, `step(state, input) -> (state, outputs)`: the log, the rules of §6.3, the arcs of §1.5, chains, cut-offs. No clock, network or files.
 - **Main database, migration 9:** groups, operations, members and their devices, own and others' chains (sealed), who has which chain, secrets and door keys (sealed), kept envelopes, cut-offs, the first `Accept` of each reign. `conversation.kind = 2`; reading, the graph, edits and reactions use the tables of 1:1 chats.
 - **Wire:** envelope `0x17`, cover kind 6, `dtype 0x06`, content types for the notice, `SenderKey`, asking for a key, for a secret or for messages, heads, the welcome, the mailbox's group key; new records for a device link; one backup section (10). Each with a version byte, golden vectors, a fuzz target and the Python reference. *The exact layouts come after §1 is decided, since it changes several of them.*
-- **New constants, none in HLD §17 but the first two, if the owner wants them there:** `GROUPS_MAX` 50, `GROUP_PAIRWISE_MAX` 24 (back at 16), `GROUP_PARTS` 8, `GROUP_HAND_WAIT` 5 s, `GROUP_SETUP_WAIT` 10 min, `GROUP_SETUPS_DAY` 30, `GROUP_RATE` 60 in 10 min and 1 000 a day, `GROUP_KEEP` 30 days and 16 MiB, `GROUP_DOORS` 3 and 90 days, `ANCHOR_CLIENT_TAGS_MAX` 128 (was 64).
+- **New constants, none in HLD §17 but the first two, if the owner wants them there:** `GROUPS_MAX` 50, `GROUP_PAIRWISE_MAX` 24 (back at 16), `GROUP_PARTS` 24 or 8, `GROUP_HAND_WAIT` 4.5 s, `GROUP_SHARE_WAIT` 1 s, `GROUP_SETUP_WAIT` 10 min, `GROUP_SETUPS_DAY` 30, `GROUP_RATE` 60 in 10 min and 1 000 a day, `GROUP_KEEP` 30 days and 16 MiB, `GROUP_DOORS` 3 and 90 days, `ANCHOR_CLIENT_TAGS_MAX` 128 (was 64).
 - **Crypto:** no new primitive and none left out. Every setup is the one of 1:1 chats, with HQC.
 
 **Ways to save time that were left out, because they lower security**
@@ -491,7 +509,7 @@ All with 2 devices for each member, except where it says 250 members with 1 to 3
 | # | Test | Goal |
 |---|---|---|
 | **Delivery** | | |
-| G1 | 5, 30 and 250 members in `hp-sim` with anchors, a third on, by way of the own anchor | in the median run, 95 % of those who are on have a message within 4 / 10 / 15 s ⚑ at the S24's rates and 6 / 15 / 25 s ⚑ at the slow end of 2018, if 1 in 10 is wrongly believed to be on. If 3 in 10: 4 / 16 / 27 s ⚑ and 6 / 22 / 38 s ⚑ |
+| G1 | 5, 30 and 250 members in `hp-sim` with anchors, a third on, by way of the own anchor, both holds in it, 2 and 4 contacts for each member | with 4 contacts and 1 in 10 wrongly believed to be on: in the median run 95 % of those who are on have a message within 1 / 4 / 5 s ⚑ at the S24's rates and 1 / 5 / 8 s ⚑ at the slow end of 2018. With 2 contacts: 3 / 5 / 8 s ⚑ and 4 / 7 / 12 s ⚑ |
 | G2 | The same; a tap at every relay, mailbox and DHT node | by the tags none can tie two to one group, and no tag has more announcers than an ordinary one. *By the time:* the report says how many pairs stand out after a day, with 5, 20 and 200 messages (§1.6) |
 | G3 | A fifth of the members take arcs and serve nobody | nobody lacks a message for more than 6 h ⚑ after coming on |
 | G4 | A day with 249 strangers, one of whom announces a relay of theirs under everybody's tags, and writes operations and manifests that name it: no address of the user's reaches one of them; a list of every place that opens a link | none |
@@ -537,11 +555,11 @@ Step 5 comes before 6 on purpose: most groups are small, and it uses what M5a ha
 
 ## 13. For the owner
 
-Each with a pick. The first is needed before the rest goes on. 11 and 12 are orch's, with orch's picks.
+Each with a pick. The first is decided. 11 and 12 are orch's, with orch's picks.
 
 | # | Question | Pick and why |
 |---|---|---|
-| **1** | **Should groups be hidden from outsiders, though that is slower?** In a group of 250 a message takes about 13 s to reach those who are on, 22 s if all phones are slow ones from 2018, and longer if many phones are asleep. Members' phones help to pass it on. *Not hidden from everybody:* a relay or mailbox that happens to serve two members can notice by the time of the messages that they belong together, and your own relay sees how many you write to at once. The fastest way takes 0.3 s and shows three strangers' computers the list of all members' addresses. | **Yes.** Speed is not worth the list of who belongs together. Small groups take 3 to 4 s |
+| **1** | **Should groups be hidden from outsiders, though that is slower?** | **Decided by the owner, 2026-12-30: hidden, and as fast as that allows.** §1.2 has what was found. What stays visible is in §1.6 and §8 |
 | 2 | **Two kinds of encryption by size?** Up to 24 devices (about 12 people) exactly what 1:1 chats have. Above that one key for each writer, as other messengers do. | **Yes.** The strongest where it's possible. It's more to build and to test |
 | 3 | **Should nobody be able to prove to outsiders that somebody was in a group or did something there?** | **Yes,** as in 1:1 chats. It costs some more data for each change in the group |
 | 4 | **Should giving the group to a new owner need the passphrase, and the new owner's yes?** | **Yes.** Otherwise a stolen, unlocked phone is enough to give it away |
@@ -558,10 +576,8 @@ Not asked yet: a new account of a blocked person in a common group (§9). That b
 
 ## 14. For orch
 
-*Answered in 8198191634:* `hp-sim` for 250 members and what a relay sees, `hp-netsim` for about 30 devices with the real engine; no mark in `Register`; a key for each pair for the acks.
+*Answered:* 8198191634 (where the anchors go, no mark in `Register`, a key for each pair) and 8202375192 (*settled*, the final `Leave`, the majority, the limits of §5.3). The reference builds §6.3 from the text alone now.
 
-1. **§6.3 differs from your final text.** §6.4 has the reason for each change, H1 to H10. Please have the reference build it from the text alone again. `docs/reports/group-models/reigns.py` is my model of it, so the reference shouldn't read that before.
-2. *Settled* (§6.3, rule 5) has a price: if a thief acts with an admin's phone and the owner removes that admin before the phone is revoked, what the thief did stays, and the owner has to put it right by hand. Without it a removed admin can bring back everybody whom they ever removed (H6). Is that the right side?
-3. **A `Leave` is final, also a thief's.** If the revocation of the phone could void it, whoever has left could come back by themself, years later (found by the random search).
-4. A device that was off and gets two `Accept`s of one reign at once (§6.6): is the majority of those that it knew good enough?
-5. `GROUP_SETUPS_DAY` 30 and 2 for each account (§5.3): enough against what you asked?
+1. **Sharing over direct links (§1.5, rule 2):** is there anything in it that a relay, a provider or a member learns beyond what rule 1 shows already?
+2. **24 parts in place of 8** at a fast device shows its own anchor up to about 40 of the group's tags with one message, not 8 to 23. I think that this changes nothing, since the anchor sees them all within some dozen messages. Do you agree? With 8 parts and no contacts, 250 members take about 14 s on an S24 in place of 12.
+3. **The hold at the receiver's relay** was missing in all my times, and in yours with `beliefs.py`, which uses my model. Does M4's "take it there" need the second hold at the own anchor? *I don't propose to leave it out;* I ask since it's the largest part of what is left.
