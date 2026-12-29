@@ -130,4 +130,8 @@ if __name__ == "__main__":
     for mail in (0.0, .95, 1.0):
         x = [devices(s, (0.95, 0.4), mail) for s in range(8)]; y = [devices(s, (0.5, 0.5), mail) for s in range(8)]
         print(f"   a device that comes on reads its mailbox first in {100*mail:3.0f} % of the cases: {S.mean(x):4.1f} comebacks, {max(x)} at most; both on half of the time: {S.mean(y):4.1f}, {max(y)} at most")
+    print("7. Tom fills the places of strangers whom V hasn't answered with silent accounts: who of the others, not sent by friends, gets in at once?")
+    rest = {k: v for k, v in PRIVATE.items() if k != "friend"}; tot = sum(rest.values())
+    for name, his in (("V's link without a mark, and one common group", rest["bare"] + rest["group"] / 3), ("and both public copies", rest["bare"] + rest["group"] / 3 + rest["public"])):
+        print(f"   he has {name}: 20 places for all: none; 20 for each way: {100*(1-his/tot):.0f} %")
     print("\nall hold" if ok else "\nBROKEN"); sys.exit(not ok)
