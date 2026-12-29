@@ -365,36 +365,37 @@ fn zero_range(v: &mut [u8], at: usize, n: usize) {
 
 // ------------------------------------------------------------------------------- request body
 
-/// Request body (M1a spec §6.6, C1), 912 B, inside the session.
+/// Request body (M1a spec §6.6, C1), 936 B, inside the session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestBody {
     /// The claimed account (M1a spec §6.9).
     pub requester_id: [u8; ACCOUNT_ID_LEN],
     pub name: Vec<u8>,
-    /// Single-use: all zero; reusable: random, not all zero.
-    pub reply_tag: [u8; TAG_LEN],
+    /// Random, not all zero, for either kind of link: the inviter's answer goes under the tag that
+    /// both ends derive from it, and under a cover that nobody else with the link can take off
+    /// (M1b §6.7).
+    pub reply_key: [u8; 32],
     pub access_mac: Option<[u8; 32]>,
     /// Single-use: empty; reusable: exactly 48.
     pub tokens: Vec<[u8; INTRO_TOKEN_LEN]>,
 }
 
-const TOKENS_OFFSET: usize = 141;
+const TOKENS_OFFSET: usize = 165;
 
 impl RequestBody {
     fn validate(&self, kind: InviteKind) -> Result<()> {
         if self.name.len() > DISPLAY_NAME_MAX {
             return Err(WireError::new(ErrorKind::OutOfRange(Field::Name), 34));
         }
-        let zero_tag = self.reply_tag == [0u8; TAG_LEN];
-        let (tag_ok, tokens_ok) = match kind {
-            InviteKind::SingleUse => (zero_tag, self.tokens.is_empty()),
-            InviteKind::Reusable => (!zero_tag, self.tokens.len() == INTRO_TOKENS as usize),
+        let tokens_ok = match kind {
+            InviteKind::SingleUse => self.tokens.is_empty(),
+            InviteKind::Reusable => self.tokens.len() == INTRO_TOKENS as usize,
         };
-        if !tag_ok {
+        if self.reply_key == [0u8; 32] {
             return Err(WireError::new(ErrorKind::OutOfRange(Field::ReplyTag), 99));
         }
         if !tokens_ok {
-            return Err(WireError::new(ErrorKind::OutOfRange(Field::TokenCount), 140));
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::TokenCount), 164));
         }
         Ok(())
     }
@@ -406,7 +407,7 @@ impl RequestBody {
         write_header(&mut w)?;
         w.bytes(&self.requester_id)?;
         write_name(&mut w, &self.name)?;
-        w.bytes(&self.reply_tag)?;
+        w.bytes(&self.reply_key)?;
         w.u8(u8::from(self.access_mac.is_some()))?;
         match &self.access_mac {
             Some(m) => w.bytes(m)?,
@@ -427,7 +428,7 @@ impl RequestBody {
         header(&mut r)?;
         let requester_id = *r.array::<ACCOUNT_ID_LEN>()?;
         let name = read_name(&mut r)?;
-        let reply_tag = *r.array::<TAG_LEN>()?;
+        let reply_key = *r.array::<32>()?;
         let flags_at = r.offset();
         let flags = r.u8()?;
         if flags & !1 != 0 {
@@ -455,7 +456,7 @@ impl RequestBody {
         r.zeros(3, ErrorKind::PaddingNonZero)?;
         r.finish()?;
         debug_assert_eq!(TOKENS_OFFSET, tc_at + 1);
-        let b = Self { requester_id, name, reply_tag, access_mac, tokens };
+        let b = Self { requester_id, name, reply_key, access_mac, tokens };
         b.validate(kind)?;
         Ok(b)
     }

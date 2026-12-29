@@ -19,6 +19,11 @@ pub enum SessionError {
     NoPrekey,
     BadIdentityBlock,
     UnknownInitiator,
+    /// Opened, but what an unproven session may keep is full (M1a §6.9): nothing was taken.
+    NoRoom,
+    /// Opened, but it is a contact's and this device is leaving its account (M5a §3.4): nothing was
+    /// taken.
+    NotTaken,
     KeyConfirmationFailed,
     /// Content too large for the chosen path.
     TooLarge,

@@ -98,6 +98,31 @@ fn two_cli_nodes_chat() {
     a.wait(60, "MessageReceived", |v| v["item"]["text"] == "hello from b");
 }
 
+/// The commands on own devices and mailboxes (M5a §8) as JSON lines, on an account of one device
+/// without contacts.
+#[test]
+fn own_devices_and_mailboxes_are_listed_as_json() {
+    let mut a = Cli::start("m5a", 47133, None);
+    a.wait(30, "Started", |_| true);
+    a.send(json!({"cmd": "ListOwnDevices"}));
+    a.wait(10, "Error", |v| v["kind"] == "NoAccount");
+    a.send(json!({"cmd": "CreateAccount", "display_name": "Alice"}));
+    a.wait(60, "AccountReady", |_| true);
+    a.send(json!({"cmd": "ListOwnDevices"}));
+    let v = a.wait(10, "OwnDevices", |_| true);
+    let items = v["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1);
+    assert!(items[0]["this_device"] == true && items[0]["label"] == "" && items[0]["last_seen_ms"].is_u64(), "{v}");
+    assert_eq!(items[0]["device"].as_str().map(str::len), Some(32), "{v}");
+    a.send(json!({"cmd": "ListMailboxes"}));
+    let v = a.wait(10, "Mailboxes", |_| true);
+    assert_eq!(v, json!({"ev": "Mailboxes", "mine": [], "serving": 0, "used_bytes": 0}));
+    a.send(json!({"cmd": "ExcludeMailbox", "conv": "00".repeat(16)}));
+    a.wait(10, "Error", |v| v["kind"] == "Invalid");
+    a.send(json!({"cmd": "ExcludeMailbox", "conv": "00".repeat(16), "excluded": true}));
+    a.wait(10, "Error", |v| v["kind"] == "NotFound");
+}
+
 /// D17 (M3 spec §5.8): no `hp-api` command and no `hp-cli` option disables relaying, carrying or
 /// mailbox duty. `--sim-power` only simulates the device's state and is exempt.
 #[test]

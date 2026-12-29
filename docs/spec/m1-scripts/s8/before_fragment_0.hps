@@ -1,0 +1,89 @@
+hushpeer-m1-script 1
+name before_fragment_0
+seed 801
+now 1764000000000
+device A1 account a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 device_id 11111111111111111111111111111111 dik_seed 2121212121212121212121212121212121212121212121212121212121212121 spk_id 1 spk_seed 3131313131313131313131313131313131313131313131313131313131313131
+device B1 account b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2 device_id 13131313131313131313131313131313 dik_seed 2323232323232323232323232323232323232323232323232323232323232323 spk_id 7 spk_seed 3333333333333333333333333333333333333333333333333333333333333333
+1764000000001 setup A1 B1
+# link 1 brings 6 real fragments, link 2 the same places made up, five for each of the first two: the fifth finds no room
+1764000000002 deliver 1 B1 via link 1
+1764000000003 deliver 2 B1 via link 1
+1764000000004 deliver 3 B1 via link 1
+1764000000005 deliver 4 B1 via link 1
+1764000000006 deliver 5 B1 via link 1
+1764000000007 deliver 6 B1 via link 1
+1764000000008 deliver_changed 1 B1 byte 200 xor 01 via link 2
+1764000000009 deliver_changed 1 B1 byte 200 xor 02 via link 2
+1764000000010 deliver_changed 1 B1 byte 200 xor 03 via link 2
+1764000000011 deliver_changed 1 B1 byte 200 xor 04 via link 2
+1764000000012 deliver_changed 1 B1 byte 200 xor 05 via link 2
+1764000000013 deliver_changed 2 B1 byte 200 xor 01 via link 2
+1764000000014 deliver_changed 2 B1 byte 200 xor 02 via link 2
+1764000000015 deliver_changed 2 B1 byte 200 xor 03 via link 2
+1764000000016 deliver_changed 2 B1 byte 200 xor 04 via link 2
+1764000000017 deliver_changed 2 B1 byte 200 xor 05 via link 2
+1764000000018 deliver_changed 3 B1 byte 399 xor 80 via link 2
+1764000000019 deliver_changed 4 B1 byte 399 xor 80 via link 2
+1764000000020 deliver_changed 5 B1 byte 399 xor 80 via link 2
+1764000000021 deliver_changed 6 B1 byte 399 xor 80 via link 2
+1764000000022 deliver_changed 7 B1 byte 399 xor 80 via link 2
+1764000000023 deliver_changed 8 B1 byte 399 xor 80 via link 2
+# a contact has real ones too, and one comes from nobody known; a real one over a second link is a duplicate
+1764000000024 deliver 7 B1 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000025 deliver 8 B1 via account c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+1764000000026 deliver 9 B1
+1764000000027 deliver 1 B1 via link 3
+1764000000027 pending B1
+# a fragment 0 with another object_id, count or length doesn't come in, and ends nothing
+1764000000028 deliver_changed 0 B1 byte 1 xor 01 via link 2
+1764000000029 deliver_changed 0 B1 byte 10 xor 01 via link 2
+1764000000030 deliver_changed 0 B1 byte 11 xor 40 via link 2
+1764000000031 deliver_changed 0 B1 byte 12 xor 01 via link 2
+1764000000032 deliver_changed 0 B1 byte 13 xor 01 via link 2
+1764000000033 deliver_changed 0 B1 byte 399 xor 01 via link 2
+1764000000033 pending B1
+# the real fragment 0 from link 4: one object is left, link 1's, with everything that fits the list
+1764000000034 deliver 0 B1 via link 4
+1764000000034 pending B1
+# now a made-up one is refused at once, one that went may come again and is refused, and an index beyond count is, too
+1764000000035 deliver_changed 10 B1 byte 200 xor 01 via link 2
+1764000000036 deliver_changed 1 B1 byte 200 xor 01 via link 2
+1764000000037 deliver_changed 10 B1 byte 9 xor 10 via link 2
+# an index beyond every object
+1764000000038 deliver_changed 10 B1 byte 9 xor 2b via link 2
+# link 1's own flood may hit it, link 4's doesn't
+1764000000039 pieces B1 object 9e3779b97f4a7c15 count 20 pieces 19 via link 4
+1764000000040 pieces B1 object 6fecc3ec50dd6918 count 20 pieces 19 via link 4
+1764000000041 pieces B1 object 41a20e1f2270561b count 20 pieces 19 via link 4
+1764000000042 pieces B1 object 13575851f403431e count 20 pieces 19 via link 4
+1764000000043 pieces B1 object e50ca284c5963021 count 20 pieces 19 via link 4
+1764000000044 pieces B1 object b6c1ecb797291d24 count 20 pieces 19 via link 4
+1764000000045 pieces B1 object 887736ea68bc0a27 count 20 pieces 19 via link 4
+1764000000046 pieces B1 object 5a2c811d3a4ef72a count 20 pieces 19 via link 4
+1764000000047 pieces B1 object 2be1cb500be1e42d count 20 pieces 19 via link 4
+1764000000048 pieces B1 object fd971582dd74d130 count 20 pieces 19 via link 4
+1764000000049 pieces B1 object cf4c5fb5af07be33 count 20 pieces 19 via link 4
+1764000000050 pieces B1 object a101a9e8809aab36 count 20 pieces 19 via link 4
+1764000000051 pieces B1 object 72b6f41b522d9839 count 20 pieces 19 via link 4
+1764000000052 pieces B1 object 446c3e4e23c0853c count 20 pieces 19 via link 4
+1764000000053 pieces B1 object 16218880f553723f count 20 pieces 19 via link 4
+1764000000054 pieces B1 object e7d6d2b3c6e65f42 count 20 pieces 19 via link 4
+1764000000055 pieces B1 object b98c1ce698794c45 count 20 pieces 19 via link 4
+1764000000056 pieces B1 object 8b4167196a0c3948 count 20 pieces 19 via link 4
+1764000000057 pieces B1 object 5cf6b14c3b9f264b count 20 pieces 19 via link 4
+1764000000058 pieces B1 object 2eabfb7f0d32134e count 20 pieces 19 via link 4
+1764000000058 pending B1
+1764000000059 deliver 10 B1 via link 5
+1764000000060 deliver 11 B1 via link 5
+1764000000061 deliver 12 B1 via link 5
+1764000000062 deliver 13 B1 via link 5
+1764000000063 deliver 14 B1 via link 5
+1764000000064 deliver 15 B1 via link 5
+1764000000065 deliver 16 B1 via link 5
+1764000000066 deliver 17 B1 via link 5
+1764000000067 deliver 18 B1 via link 5
+1764000000067 pending B1
+1764000000068 send A1 b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2 text 68656c6c6f
+1764000000069 deliver 19 B1
+# what B1 draws next comes after the bytes above
+1764000000070 setup B1 A1

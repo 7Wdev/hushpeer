@@ -4,7 +4,7 @@
 use hp_crypto::{SecretBytes, XWingSecretKey, XwhSecretKey};
 use hp_session::testkit::Drbg;
 use hp_session::{Device, Event, Known, SessionError};
-use hp_wire::session::{ctype, ContentObject, Envelope};
+use hp_wire::session::{ctype, ContentObject, DeviceMessage, DmBody, Envelope};
 
 const A: [u8; 32] = [0xA; 32];
 const B: [u8; 32] = [0xB; 32];
@@ -41,12 +41,12 @@ fn sync_block() -> ContentObject {
 }
 
 /// Emitted envelopes with their recipient.
-fn emits(ev: &[Event]) -> Vec<([u8; 408], Option<[u8; 16]>)> {
+fn emits(ev: &[Event]) -> Vec<([u8; 400], Option<[u8; 16]>)> {
     ev.iter().filter_map(|e| if let Event::Emit { envelope, to } = e { Some((*envelope, to.map(|t| t.device))) } else { None }).collect()
 }
 
 /// An emitted envelope with its recipient.
-type Sent = ([u8; 408], Option<[u8; 16]>);
+type Sent = ([u8; 400], Option<[u8; 16]>);
 
 /// [`emits`], the content chunks apart from the rest.
 fn chunks(ev: &[Event]) -> (Vec<Sent>, Vec<Sent>) {
@@ -273,6 +273,34 @@ fn own_manifest_and_prekey_records_reach_own_devices_only_and_never_a_graph() {
     assert!(!w.e.graphs.contains_key(&A) && !w.n.graphs.contains_key(&A), "no own-conversation graph");
 }
 
+/// M5a §3.4: the receipt of a leave's manifest is a `DELIVERED` in the own conversation, to the
+/// one own device that left: a control object from the session's own peer device, in no graph, and
+/// shown to nobody. A contact's `DELIVERED` stays in its own conversation, and nothing but a
+/// `DELIVERED` goes this way.
+#[test]
+fn a_leave_receipt_reaches_the_one_own_device_and_never_a_graph() {
+    let mut w = World::new();
+    w.n.known.push(known(&dev(4, A)));
+    let hello = w.e.send_content(&A, &sync_block(), 9, &mut w.re).unwrap();
+    let _ = w.to(N, &hello);
+    let c = obj(ctype::DELIVERED, [&[1u8][..], &[7; 8][..]].concat());
+    let ev = w.n.send_own_receipt(&E, &c, 10, &mut w.rn).unwrap();
+    assert_eq!(emits(&ev).iter().map(|(_, to)| *to).collect::<Vec<_>>(), vec![Some(E)], "one envelope, to E alone");
+    let got = w.to(E, &ev);
+    assert_eq!(controls(&got), vec![(&A, &N, ctype::DELIVERED, c.payload.clone())]);
+    assert_eq!((msgs(&ev), msgs(&got)), (0, 0));
+    assert!(!w.e.graphs.contains_key(&A) && !w.n.graphs.contains_key(&A), "no own-conversation graph");
+    for ct in [ctype::MANIFEST, ctype::SYNC, ctype::TEXT] {
+        assert_eq!(w.n.send_own_receipt(&E, &obj(ct, vec![1; 9]), 10, &mut w.rn).err(), Some(SessionError::WrongConversation));
+    }
+    // a contact's receipt is no own control object
+    let hi = obj(ctype::TEXT, b"hi".to_vec());
+    let ev = w.e.send_content(&B, &hi, 10, &mut w.re).unwrap();
+    let _ = w.to(BD, &ev);
+    let ev = w.b.send_content(&A, &c, 11, &mut w.rb).unwrap();
+    assert!(controls(&w.to(E, &ev)).is_empty());
+}
+
 /// A contact's prekey record sent to the account is the contact's, in its own conversation: it
 /// never comes up as an own record.
 #[test]
@@ -331,6 +359,46 @@ fn mailbox_objects_go_to_the_contact_only_and_come_from_contacts_only() {
     let got = w.to(E, &ev);
     assert_eq!(results(&got), vec!["ok"]);
     assert!(controls(&got).is_empty());
+}
+
+/// M5a §6.1 (6e A and B): backup objects travel on one device's live link, so they are sealed for
+/// that device alone; the mailbox answers the posting device alone.
+#[test]
+fn a_mailbox_object_can_go_to_one_device_of_the_contact() {
+    let mut w = World::new();
+    let b2 = dev(4, B);
+    let k2 = known(&b2);
+    w.e.known.push(k2.clone());
+    w.e.setup(&k2, None, 0, &mut w.re).unwrap();
+    let retag = obj(ctype::MAILBOX_BACKUP_RETAG, unhex(include_str!("../../hp-wire/tests/vectors/mbox_backup_retag.hex")));
+    let held = obj(ctype::MAILBOX_BACKUP_HELD, unhex(include_str!("../../hp-wire/tests/vectors/mbox_backup_held.hex")));
+    // the fan-out names both devices, the send to one device only that one
+    let all: Vec<_> = emits(&w.e.send_content(&B, &retag, 10, &mut w.re).unwrap()).into_iter().filter_map(|(_, t)| t).collect();
+    assert!(all.contains(&BD) && all.contains(&[4; 16]));
+    let ev = w.e.send_mailbox_to(&B, &BD, &retag, 10, &mut w.re).unwrap();
+    assert!(!emits(&ev).is_empty() && emits(&ev).iter().all(|(_, t)| *t == Some(BD)));
+    assert_eq!(msgs(&ev), 0);
+    let got = w.to(BD, &ev);
+    assert_eq!(controls(&got), vec![(&A, &E, ctype::MAILBOX_BACKUP_RETAG, retag.payload.clone())]);
+    let ev = w.b.send_mailbox_to(&A, &E, &held, 11, &mut w.rb).unwrap();
+    assert_eq!(emits(&ev).len(), 1, "one envelope, for the posting device");
+    let got = w.to(E, &ev);
+    assert_eq!(controls(&got), vec![(&B, &BD, ctype::MAILBOX_BACKUP_HELD, held.payload.clone())]);
+    assert!(w.e.graphs.get(&B).is_none_or(|g| g.order().is_empty()), "never in the graph");
+    // a device that is not known gets nothing
+    assert!(emits(&w.e.send_mailbox_to(&B, &[9; 16], &retag, 12, &mut w.re).unwrap()).is_empty());
+    // one that claims to be another device's (`orig_device`) is dropped: a post is its device's
+    let dm = hp_wire::session::DeviceMessage { conv_peer: None, orig_device: Some([4; 16]), forward: false, body: hp_wire::session::DmBody::Inline(zeroize::Zeroizing::new(held.encode().unwrap())) };
+    let i = w.b.sessions.iter().position(|s| s.peer_device == E).unwrap();
+    let env = w.b.sessions[i].encrypt(&dm.encode().unwrap(), 11, &mut w.rb, &mut hp_session::NoTrace).unwrap();
+    let got = w.e.deliver(99, &env, 11, &mut w.re);
+    assert_eq!((results(&got), controls(&got).len()), (vec!["ok"], 0));
+    // only mailbox objects, only to a contact, and only what the parser takes
+    for (to, c) in [(B, obj(ctype::TEXT, b"hi".to_vec())), (B, sync_block()), (A, sync_block()), (A, retag.clone())] {
+        assert_eq!(w.e.send_mailbox_to(&to, &BD, &c, 12, &mut w.re).err(), Some(SessionError::WrongConversation));
+    }
+    let bad = obj(ctype::MAILBOX_BACKUP_HELD, vec![0; 12]);
+    assert_eq!(w.e.send_mailbox_to(&B, &BD, &bad, 12, &mut w.re).err(), Some(SessionError::Malformed));
 }
 
 #[test]
@@ -446,4 +514,71 @@ fn only_an_own_devices_read_without_parents_skips_the_graph() {
     for d in [E, BD, [0x77; 16]] {
         assert_eq!(w.e.send_own_read(&B, &read(1, vec![], 9), &d, 10, &mut w.re).err(), Some(SessionError::WrongConversation), "{d:?}");
     }
+}
+
+/// The content `PAIR_KEY` that gives a key made at 5.
+fn pair_give() -> ContentObject {
+    obj(ctype::PAIR_KEY, unhex(include_str!("../../hp-wire/tests/vectors/pair_key_give.hex")))
+}
+
+/// M5a §4.6: a pair key goes to one own device, inline, in the own conversation, and never through
+/// `send_content`, which would give it to every own device or a contact.
+#[test]
+fn a_pair_key_goes_to_one_own_device_alone_and_never_enters_a_graph() {
+    let mut w = World::new();
+    w.e.known.push(known(&dev(4, A)));
+    let c = pair_give();
+    let ev = w.e.send_pair_key_to(&N, &c, 10, &mut w.re).unwrap();
+    let (chunks, out) = chunks(&ev);
+    assert!(chunks.is_empty(), "always inline");
+    assert_eq!(out.iter().map(|(_, to)| *to).collect::<Vec<_>>(), vec![Some(N)]);
+    assert!(!ev.iter().any(|e| matches!(e, Event::NoSession { .. })), "the third device is not asked");
+    let got = w.to(N, &ev);
+    assert_eq!(controls(&got), vec![(&A, &E, ctype::PAIR_KEY, c.payload.clone())]);
+    assert_eq!(msgs(&ev) + msgs(&got), 0);
+    assert!(!w.e.graphs.contains_key(&A) && !w.n.graphs.contains_key(&A));
+    assert!(!w.n.save().windows(32).any(|x| x == &c.payload[9..41]), "the key is not in the saved state");
+    // never to a contact, itself or an unknown device, never by `send_content`, no other type
+    for d in [BD, E, [9; 16]] {
+        assert_eq!(w.e.send_pair_key_to(&d, &c, 10, &mut w.re).err(), Some(SessionError::WrongConversation), "{d:?}");
+    }
+    for to in [A, B] {
+        assert_eq!(w.e.send_content(&to, &c, 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+    }
+    assert_eq!(w.e.send_sync_to(&N, &c, 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+    assert_eq!(w.e.send_pair_key_to(&N, &sync_block(), 10, &mut w.re).err(), Some(SessionError::WrongConversation));
+}
+
+/// M5a §4.6: a pair key counts only from the session's own peer device, in the own conversation.
+/// From a contact, about a contact's conversation, or re-sent under another device's name it is
+/// dropped: no event, no message, nothing in a graph.
+#[test]
+fn a_pair_key_from_anywhere_else_is_dropped() {
+    let mut w = World::new();
+    let c = pair_give();
+    let bytes = c.encode().unwrap();
+    let mut from = |b: bool, conv_peer: Option<[u8; 32]>, orig_device: Option<[u8; 16]>| {
+        let dm = DeviceMessage { conv_peer, orig_device, forward: false, body: DmBody::Inline(zeroize::Zeroizing::new(bytes.clone())) }.encode().unwrap();
+        w.tag += 1;
+        if b {
+            let i = w.e.sessions.iter().position(|s| s.peer_device == BD).unwrap();
+            let env = w.e.sessions[i].encrypt(&dm, 10, &mut w.re, &mut hp_session::NoTrace).unwrap();
+            w.b.deliver(w.tag, &env, 10, &mut w.rb)
+        } else {
+            let i = w.e.sessions.iter().position(|s| s.peer_device == N).unwrap();
+            let env = w.e.sessions[i].encrypt(&dm, 10, &mut w.re, &mut hp_session::NoTrace).unwrap();
+            w.n.deliver(w.tag, &env, 10, &mut w.rn)
+        }
+    };
+    let good = from(false, Some(A), None);
+    assert_eq!(controls(&good).len(), 1, "from the own device itself");
+    for (what, ev) in [
+        ("from a contact", from(true, None, None)),
+        ("in a contact's conversation", from(false, Some(B), None)),
+        ("under another device's name", from(false, Some(A), Some([4; 16]))),
+    ] {
+        assert_eq!(results(&ev), vec!["ok"], "{what}: it opens");
+        assert!(controls(&ev).is_empty() && msgs(&ev) == 0, "{what}");
+    }
+    assert!(w.b.graphs.is_empty() && w.n.graphs.is_empty());
 }

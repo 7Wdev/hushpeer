@@ -420,6 +420,47 @@ fn resume_after_a_drop_table() {
     }
 }
 
+/// L5 over a restart (the Stand-in's phone, issue #1, 8005764887; orch, 8005789664): an app is ended
+/// in the middle of the copy, on either device or on both, and started again. The new device finds
+/// the old one again, with no discovery on, and the copy ends whole, each message once.
+#[test]
+fn a_copy_goes_on_after_the_app_was_ended() {
+    let cpu = Some(BUDGET);
+    let msgs = 10_000;
+    for (tag, end_a, end_n) in [("ka", true, false), ("kn", false, true), ("kb", true, true)] {
+        let mut s = setup(tag, Access::named("lte"), cpu, 7_700);
+        s.fill_e(20, msgs, 2_000, cpu);
+        let (mut n, hn, _) = s.join_to_the_answer(cpu, true);
+        n.wait(300, "N linked", |e| matches!(e, Event::LinkDone { device: None }).then_some(()));
+        std::thread::sleep(Duration::from_secs(3));
+        let gone_a = end_a.then(|| s.a.take().expect("E runs").stop());
+        let gone_n = end_n.then(|| {
+            let o = std::mem::replace(&mut n, open("none", &s.world, &s.dht, hn, 1, &s.dir("tmp"), None, SLOW_ROTATION)).stop();
+            let had = history(&o.0, o.1).len();
+            assert!(had > 0 && had < msgs, "{tag}: control: in the middle of the copy ({had})");
+            o
+        });
+        if let Some(o) = gone_a {
+            let a = s.again("a", s.ha, o, cpu);
+            s.a = Some(a);
+        }
+        if let Some(o) = gone_n {
+            let _ = std::mem::replace(&mut n, s.again("n", hn, o, cpu)).stop();
+        }
+        let t = Instant::now();
+        n.wait(300, "history copied", |e| matches!(e, Event::HistoryCopied { complete: true, .. }).then_some(()));
+        println!("{tag}: copied {:.1} s after the start", t.elapsed().as_secs_f64());
+        assert!(!n.log.iter().any(|e| matches!(e, Event::HistoryCopied { complete: false, .. })));
+        let (ndir, nseed) = n.stop();
+        let got = history(&ndir, nseed);
+        assert!(s.expected.iter().all(|m| got.binary_search(m).is_ok()), "{tag}: every message as E has it ({} of {})", got.len(), s.expected.len());
+        let left: i64 = store_of(&ndir, nseed).conn().query_row("SELECT count(*) FROM history_in", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "{tag}");
+        s.done();
+        let _ = std::fs::remove_dir_all(ndir);
+    }
+}
+
 /// L1 over internet paths (one contact, `lte` phones): after the link, Bob's next message reaches
 /// both of Alice's devices (6b's rule A, and the hold of N's early set-up).
 #[test]

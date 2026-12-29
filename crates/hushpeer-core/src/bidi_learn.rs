@@ -13,9 +13,9 @@
 //!   ([`settled_direction`]) is learnt a little; states it showed right teach nothing, so
 //!   ordinary use does not move the model.
 //!
-//! What is learnt is nineteen numbers added to the shared model's bias and weights, each bounded
-//! by [`MAX_ADJUSTMENT`] (and all together by [`MAX_TOTAL_ADJUSTMENT`]) and pulled back towards zero with every lesson, so no run of lessons can
-//! take the model far from the shared one. No words, text or counts of words are kept.
+//! What is learnt is a number for the bias and one for every feature but the reader's, added to the shared model's bias and weights, each
+//! bounded by [`MAX_ADJUSTMENT`] (and all together by [`MAX_TOTAL_ADJUSTMENT`]) and pulled back
+//! towards zero with every lesson, so no run of lessons can take the model far from the shared one. No words, text or counts of words are kept.
 //!
 //! Where the personal model and the shared one disagree on a paragraph being sent, the composer
 //! starts that paragraph with a direction mark (`bidi_intent::direction_mark`), so the receiver
@@ -32,7 +32,7 @@ const MAX_TOTAL_ADJUSTMENT: f32 = 2.0;
 /// corrected direction at least [`CORRECTION_MARGIN`].
 const CORRECTION_RATE: f32 = 0.4;
 const CORRECTION_STEPS: usize = 25;
-const CORRECTION_MARGIN: f32 = 0.75;
+const CORRECTION_MARGIN: f32 = 0.6;
 /// Learning rate of each typing state of a corrected or of a sent paragraph.
 const CORRECTION_STATE_RATE: f32 = 0.1;
 const SENT_STATE_RATE: f32 = 0.08;
@@ -40,6 +40,8 @@ const SENT_STATE_RATE: f32 = 0.08;
 const FINISHED_MARGIN: f32 = 0.6;
 /// Pull of the adjustments towards zero (the shared model) with every step.
 const DECAY: f32 = 0.002;
+/// How freely what is not a habit moves, beside what is (`step`).
+const NO_HABIT: f32 = 0.35;
 /// At most this many typing states are learnt from one paragraph.
 const MAX_STATES: usize = 40;
 
@@ -131,7 +133,24 @@ impl Personal {
         let error = self.model().probability_rtl(f) - if rtl { 1.0 } else { 0.0 };
         let keep = 1.0 - DECAY;
         self.bias = (self.bias * keep - rate * error).clamp(-MAX_ADJUSTMENT, MAX_ADJUSTMENT);
-        for (w, x) in self.weights.iter_mut().zip(f.as_array()) {
+        // A person teaches habits ("after an English opener I go on in Arabic"): they show in how
+        // a message begins and ends and in the chat it is written in. What its words say of its
+        // grammar moves less, and how they are read not at all.
+        let grammar = Features {
+            first: 0.0,
+            last: 0.0,
+            prior: 0.0,
+            rtl_opening: 0.0,
+            ltr_opening: 0.0,
+            rtl_first_of_quiet: 0.0,
+            ltr_first_of_quiet: 0.0,
+            quiet_prior: 0.0,
+            reader: 0.0,
+            ..*f
+        };
+        let all = Features { reader: 0.0, ..*f };
+        for ((w, x), grammar) in self.weights.iter_mut().zip(all.as_array()).zip(grammar.as_array()) {
+            let x = x - (1.0 - NO_HABIT) * grammar;
             *w = (*w * keep - rate * error * x).clamp(-MAX_ADJUSTMENT, MAX_ADJUSTMENT);
         }
         let total = self.weights.iter().chain([&self.bias]).map(|w| w * w).sum::<f32>().sqrt();
@@ -157,12 +176,12 @@ impl Personal {
         out
     }
 
-    /// Reads [`Personal::encode`]'s form, and those of versions 1 to 3, whose models had the first
-    /// ten, sixteen and eighteen of today's weights (the others start unadjusted). Anything else is
+    /// Reads [`Personal::encode`]'s form, and those of versions 1 to 4, whose models had the first
+    /// ten, sixteen, eighteen and twenty-two of today's weights (the others start unadjusted). Anything else is
     /// rejected: another length, magic or version, a wrong checksum, or a value that is not finite or out of
     /// bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        if ![ENCODED_LEN, ENCODED_LEN_V3, ENCODED_LEN_V2, ENCODED_LEN_V1].contains(&bytes.len()) {
+        if ![ENCODED_LEN, ENCODED_LEN_V4, ENCODED_LEN_V3, ENCODED_LEN_V2, ENCODED_LEN_V1].contains(&bytes.len()) {
             return Err(DecodeError::Length);
         }
         let (body, crc) = bytes.split_at(bytes.len() - 4);
@@ -171,6 +190,7 @@ impl Personal {
         }
         let stored = match body.get(MAGIC.len()) {
             Some(&VERSION) => FEATURES,
+            Some(4) => FEATURES_V4,
             Some(3) => FEATURES_V3,
             Some(2) => FEATURES_V2,
             Some(1) => FEATURES_V1,
@@ -201,13 +221,15 @@ impl Personal {
 }
 
 const MAGIC: &[u8; 6] = b"HPDIR1";
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 /// The weights of a version 1 record.
 const FEATURES_V1: usize = 10;
 /// Those of a version 2 record.
 const FEATURES_V2: usize = 16;
 /// Those of a version 3 record.
 const FEATURES_V3: usize = 18;
+/// Those of a version 4 record.
+const FEATURES_V4: usize = 22;
 /// Magic, version, lessons, bias, weights, CRC-32.
 const fn encoded_len(weights: usize) -> usize {
     MAGIC.len() + 1 + 4 + 4 + 4 * weights + 4
@@ -216,6 +238,7 @@ pub const ENCODED_LEN: usize = encoded_len(FEATURES);
 const ENCODED_LEN_V1: usize = encoded_len(FEATURES_V1);
 const ENCODED_LEN_V2: usize = encoded_len(FEATURES_V2);
 const ENCODED_LEN_V3: usize = encoded_len(FEATURES_V3);
+const ENCODED_LEN_V4: usize = encoded_len(FEATURES_V4);
 
 /// Why stored learning was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,9 +284,9 @@ mod tests {
         let mut version = bytes.clone();
         version[6] = VERSION + 1;
         assert_eq!(Personal::decode(&version), Err(DecodeError::Version));
-        // Records of versions 1 to 3 keep what they learnt; their version on today's length is
+        // Records of versions 1 to 4 keep what they learnt; their version on today's length is
         // rejected.
-        for (old_version, weights) in [(1, FEATURES_V1), (2, FEATURES_V2), (3, FEATURES_V3)] {
+        for (old_version, weights) in [(1, FEATURES_V1), (2, FEATURES_V2), (3, FEATURES_V3), (4, FEATURES_V4)] {
             let mut old = bytes[..encoded_len(weights) - 4].to_vec();
             old[6] = old_version;
             old.extend_from_slice(&crate::storage::crc32(&old).to_le_bytes());

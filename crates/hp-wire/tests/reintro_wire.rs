@@ -36,7 +36,7 @@ fn all() -> Vec<(&'static str, ReintroMsg, usize)> {
 fn constants() {
     assert_eq!(CHANNEL_REINTRO, 0x04);
     assert_eq!(REINTRO_LINK_VERSION, 0x01);
-    assert_eq!(REINTRO_MSG_MAX, 7_221);
+    assert_eq!(REINTRO_MSG_MAX, 7_213);
 }
 
 #[test]
@@ -116,4 +116,55 @@ fn debug_prints_no_nonce_probe_mac_or_hash() {
     assert_eq!(format!("{:?}", ReintroMsg::Answer { mac_a: pat(1), setup: Some(Box::new(setup(SetupMode::Contact))) }), "ReintroAnswer { setup: true }");
     assert_eq!(format!("{:?}", ReintroMsg::Answer { mac_a: pat(1), setup: None }), "ReintroAnswer { setup: false }");
     assert_eq!(format!("{:?}", oref()), "ObjectRef { piece_count: 3, .. }");
+}
+
+/// The carriage: every message in parts of M frames and back, and the refusals. Only an `Answer` has
+/// more than one part, so nobody makes a device keep a piece of anything else.
+#[test]
+fn parts_round_trip_and_bad_ones_are_refused() {
+    for (name, m, len) in all() {
+        let body = m.encode().unwrap();
+        let parts = split(m.msg_type(), &body, 9).unwrap();
+        assert_eq!(parts.len(), len.div_ceil(FRAME_M_CAP - 8), "{name}");
+        let mut r = ReintroReassembly::default();
+        for (i, p) in parts.iter().enumerate() {
+            let v = p.encode().unwrap();
+            assert!(v.len() <= FRAME_M_CAP);
+            assert_eq!(v[..8], [0x04, m.msg_type(), 0, 9, 0, i as u8, 0, parts.len() as u8], "{name}");
+            let got = r.push(ReintroPart::decode(&v).unwrap()).unwrap();
+            assert_eq!(got.is_some(), i + 1 == parts.len());
+            if let Some((ty, b)) = got {
+                assert_eq!((ty, &b[..]), (m.msg_type(), &body[..]), "{name}");
+            }
+        }
+    }
+    assert_eq!(REINTRO_PARTS_MAX, 8);
+    let head = |ty: u8, part: u8, parts: u8, data: &[u8]| [&[0x04, ty, 0, 1, 0, part, 0, parts][..], data].concat();
+    let out = ErrorKind::OutOfRange(Field::ReintroPart);
+    assert_eq!(kind(ReintroPart::decode(&[&[0x03][..], &head(1, 0, 1, b"x")[1..]].concat())), out, "another channel");
+    for ty in [0, 5] {
+        assert_eq!(kind(ReintroPart::decode(&head(ty, 0, 1, b"x"))), ErrorKind::UnknownType);
+    }
+    for (ty, part, parts) in [(1, 0, 0), (1, 0, 2), (2, 0, 2), (3, 0, 2), (3, 1, 1), (4, 8, 8), (4, 0, 9)] {
+        assert_eq!(kind(ReintroPart::decode(&head(ty, part, parts, b"x"))), out, "{ty} {part} {parts}");
+    }
+    assert_eq!(kind(ReintroPart::decode(&head(1, 0, 1, b""))), out, "empty");
+    assert_eq!(kind(ReintroPart::decode(&head(1, 0, 1, b"x")[..7])), ErrorKind::Truncated);
+    assert!(split(msg_type::OFFER, &[1; FRAME_M_CAP], 0).is_err() && split(msg_type::HELLO, &[], 0).is_err());
+    // out of order, of another message, or too long
+    let part = |seq: u16, part: u16, len: usize| ReintroPart { msg_type: msg_type::ANSWER, msg_seq: seq, part, parts: 3, data: vec![7; len].into() };
+    for (a, b) in [((1, 1, 5), None), ((1, 0, 5), Some((1, 2, 5))), ((1, 0, 5), Some((2, 1, 5))), ((1, 0, REINTRO_MSG_MAX), Some((1, 1, 1)))] {
+        let mut r = ReintroReassembly::default();
+        let first = r.push(part(a.0, a.1, a.2));
+        match b {
+            None => assert!(first.is_err()),
+            Some(b) => {
+                assert!(matches!(first, Ok(None)));
+                assert!(r.push(part(b.0, b.1, b.2)).is_err());
+                // and it begins anew
+                assert!(matches!(r.push(part(3, 0, 5)), Ok(None)));
+            }
+        }
+    }
+    assert_eq!(format!("{:?}", part(1, 0, 5)), "ReintroPart(type 0x04, 0 of 3, 5 B)");
 }

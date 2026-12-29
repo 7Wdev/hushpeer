@@ -1,7 +1,7 @@
 //! Presence on the DHT (HLD §7.2; M4 spec §3.2). The layout is M0 §6.7 (`PresencePlain`,
 //! `PresenceSealed`); the blinding is M0 §4.3 (`BlindingFactor`, `blind_ed25519`, `blind`).
 
-use hp_crypto::{derive_key, labels, BlindingFactor, Ed25519PublicKey, HybridSigningKey, RandomNonceAead, SecretBytes};
+use hp_crypto::{derive_key, labels, BlindedSigningKey, BlindingFactor, Ed25519PublicKey, HybridSigningKey, RandomNonceAead, SecretBytes};
 use hp_wire::consts::{PRESENCE_PLAIN_LEN, PRESENCE_SEALED_LEN};
 use hp_wire::presence::{PresencePlain, PresenceSealed};
 use n0_mainline::MutableItem;
@@ -54,6 +54,11 @@ pub fn signed_item(dsk: &HybridSigningKey, addr_key: &SecretBytes<32>, device_id
     let a = dsk.verifying_key().ed25519();
     let h = BlindingFactor::derive(addr_key, device_id, &a, epoch);
     let bsk = dsk.blind_ed25519(&h);
+    blinded_item(&bsk, seq, value)
+}
+
+/// The item of a blinded key: a device's presence, or the account beacon (M5a §6.3).
+pub fn blinded_item(bsk: &BlindedSigningKey, seq: i64, value: &[u8]) -> MutableItem {
     let sig = bsk.sign(&signable(seq, value));
     MutableItem::new_signed_unchecked(*bsk.public_key().as_bytes(), *sig.as_bytes(), value, seq, None)
 }

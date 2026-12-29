@@ -472,6 +472,8 @@ pub struct RepairMemory {
     /// A digest held back by the pace, or due after a cut, goes at this time.
     due: BTreeMap<[u8; DEVICE_ID_LEN], u64>,
     rounds: BTreeMap<[u8; DEVICE_ID_LEN], Round>,
+    /// The two kind 7 digests that the own set last went out for ([`Self::aks_differs`]).
+    aks_stop: BTreeMap<[u8; DEVICE_ID_LEN], ([u8; SYNC_DIGEST_LEN], [u8; SYNC_DIGEST_LEN])>,
     pages: BTreeMap<([u8; DEVICE_ID_LEN], u8), Vec<SyncList>>,
 }
 
@@ -522,6 +524,14 @@ impl RepairMemory {
         ListGate::Send
     }
 
+    /// Whether the own kind 7 set may be re-sent to `peer` after a digest of its that differs: not
+    /// twice for the same two digests until [`Self::clear_stops`], as [`Self::take_list`]. A
+    /// device answers an `AksUpdate` with a digest outside the pace (`aks_lag`), so one that will
+    /// never hold the set would otherwise be sent it again at each answer.
+    pub fn aks_differs(&mut self, peer: [u8; DEVICE_ID_LEN], own: [u8; SYNC_DIGEST_LEN], theirs: [u8; SYNC_DIGEST_LEN]) -> bool {
+        self.aks_stop.insert(peer, (own, theirs)) != Some((own, theirs)) && self.aks_once(peer)
+    }
+
     /// Whether the own kind 7 set may be re-sent to `peer` in this round (Q-S11): once.
     pub fn aks_once(&mut self, peer: [u8; DEVICE_ID_LEN]) -> bool {
         let r = self.rounds.entry(peer).or_default();
@@ -565,6 +575,7 @@ impl RepairMemory {
     /// (Q-S4). A link coming up does not.
     pub fn clear_stops(&mut self) {
         self.stop.clear();
+        self.aks_stop.clear();
     }
 
     /// One page of a peer's list arrived (already parsed). When as many pages as it says have come
@@ -588,6 +599,7 @@ impl RepairMemory {
         self.stop.retain(|(p, _), _| p != peer);
         self.due.remove(peer);
         self.rounds.remove(peer);
+        self.aks_stop.remove(peer);
         self.pages.retain(|(p, _), _| p != peer);
     }
 }

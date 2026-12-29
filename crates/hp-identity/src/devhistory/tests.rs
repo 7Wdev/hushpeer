@@ -743,7 +743,8 @@ fn deleted_head(conv: usize, index: u32) -> MessageHead {
 }
 
 /// One random copy: units loaded, messages, commits and acks each at their own pace, with drops
-/// (commits in progress lost or kept), seeks, deletions and expiries at any moment.
+/// (commits in progress lost or kept), restarts of either end from what it stored, seeks,
+/// deletions and expiries at any moment.
 fn random_copy(seed: u64) -> std::result::Result<(), String> {
     use std::collections::BTreeMap;
     let mut r = Rand(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
@@ -759,6 +760,12 @@ fn random_copy(seed: u64) -> std::result::Result<(), String> {
     };
     let mutate = r.n(3); // 0: never
     let drops = r.n(3);
+    let restarts = r.n(2) == 0;
+    // E's store: how many messages of each conversation are with N (`None`: not its row either),
+    // as of the last ack it wrote; and where the indices of the sender it has now start
+    let mut place: Vec<Option<u32>> = vec![None; sizes.len()];
+    let mut base: Vec<u32> = vec![0; sizes.len()];
+    let mut again = false;
     let p = plan(&sizes);
     let mut state: BTreeMap<(usize, u32), St> = sizes.iter().enumerate().flat_map(|(c, &n)| (0..n).map(move |i| ((c, i), St::Live))).collect();
     let keys: Vec<(usize, u32)> = state.keys().copied().collect();
@@ -788,10 +795,16 @@ fn random_copy(seed: u64) -> std::result::Result<(), String> {
                 let Some(u) = e.next_unit() else { continue };
                 match u {
                     Unit::Row { conv } => e.push_row(&row(conv)).unwrap(),
-                    Unit::Message { conv, index } => match state[&(conv, index)] {
-                        St::Live => e.push_message(&head(conv, index, body), &[reaction(conv, index)], &[edge(conv, index)], 0).unwrap(),
-                        St::Deleted => e.push_message(&deleted_head(conv, index), &[], &[edge(conv, index)], 0).unwrap(),
-                        St::Expired => {}
+                    Unit::Message { conv, index } if state[&(conv, base[conv] + index)] == St::Expired => {}
+                    Unit::Message { conv, index } => match state[&(conv, base[conv] + index)] {
+                        St::Live => {
+                            let index = base[conv] + index;
+                            e.push_message(&head(conv, index, body), &[reaction(conv, index)], &[edge(conv, index)], 0).unwrap()
+                        }
+                        _ => {
+                            let index = base[conv] + index;
+                            e.push_message(&deleted_head(conv, index), &[], &[edge(conv, index)], 0).unwrap()
+                        }
                     },
                 }
             }
@@ -840,6 +853,21 @@ fn random_copy(seed: u64) -> std::result::Result<(), String> {
                     if e_done && !n_done {
                         return Err(format!("seed {seed}: E is done before N"));
                     }
+                    // E writes it, or is killed before it does
+                    if r.n(6) != 0 {
+                        for u in e.progress() {
+                            match u {
+                                Unit::Row { conv } => place[conv] = Some(place[conv].unwrap_or(0)),
+                                Unit::Message { conv, index } => {
+                                    let at = base[conv] + index + 1;
+                                    if place[conv].is_some_and(|p| p >= at) {
+                                        return Err(format!("seed {seed}: a conversation's place went back"));
+                                    }
+                                    place[conv] = Some(at);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             95..=96 if mutate > 0 && !keys.is_empty() => {
@@ -864,7 +892,20 @@ fn random_copy(seed: u64) -> std::result::Result<(), String> {
                 if n_done {
                     return Ok(()); // the final ack was lost: N is complete and does not resume
                 }
-                let upto = n.resume_upto();
+                let mut upto = n.resume_upto();
+                if restarts && r.n(2) == 0 {
+                    n = HistoryReceiver::restored(upto, txn);
+                    upto = n.resume_upto();
+                }
+                if restarts && r.n(2) == 0 {
+                    again = true;
+                    base = place.iter().map(|p| p.unwrap_or(0)).collect();
+                    let left: Vec<ConvLeft> = p.iter().zip(&place).map(|(c, &sent)| ConvLeft { plan: ConvPlan { messages: c.messages - sent.unwrap_or(0), ..*c }, sent }).collect();
+                    e = HistorySender::restored(&left, txn);
+                    if e.wants_units() || e.next_unit().is_some() || e.next_message().is_some() || e.on_ack(0).is_ok() {
+                        return Err(format!("seed {seed}: E goes on before N's resume"));
+                    }
+                }
                 gone.clear();
                 e.on_resume(upto, |_, id| match state[&by_id[id]] {
                     St::Live => Fresh::Keep,
@@ -888,7 +929,19 @@ fn random_copy(seed: u64) -> std::result::Result<(), String> {
     // what N holds
     let mut seen: BTreeMap<[u8; 8], bool> = BTreeMap::new();
     let mut rows = 0;
+    // what comes a second time after a restart of E, N has already: its store leaves it out
+    let mut had = std::collections::BTreeSet::new();
     for i in &stored {
+        let key = match i {
+            HistoryItem::Conversation { conv_id, .. } => (0, *conv_id, [0; 8]),
+            HistoryItem::Message(h) => (1, h.conv_id, h.message_id),
+            HistoryItem::Reaction { conv_id, target, .. } => (2, *conv_id, *target),
+            HistoryItem::ParentEdge { conv_id, message_id, .. } => (3, *conv_id, *message_id),
+            HistoryItem::MessageMore { .. } => return Err(format!("seed {seed}: a piece was given to store")),
+        };
+        if !had.insert(key) && again {
+            continue;
+        }
         match i {
             HistoryItem::Conversation { .. } => rows += 1,
             HistoryItem::Message(h) => {
@@ -916,10 +969,81 @@ fn random_copy(seed: u64) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// E restarts between N's commit and its own write: what comes again is only what E had not
+/// written, the tails still go first, and positions go on from N's.
+#[test]
+fn after_a_restart_e_goes_on_behind_what_it_wrote() {
+    let p = plan(&[80, 3, 60]);
+    let mut e = HistorySender::with_txn(&p, 30);
+    let mut n = HistoryReceiver::new(30);
+    let mut wrote = vec![];
+    let mut upto;
+    'copy: loop {
+        fill(&mut e, 40);
+        let Some(SealedInner::HistoryRecords(r)) = e.next_message() else { panic!("more") };
+        for c in n.on_records(&r).unwrap() {
+            n.committed(c.upto).unwrap();
+            upto = c.upto;
+            if upto > 200 {
+                break 'copy; // N's last commit, whose ack E never got
+            }
+            e.on_ack(c.upto).unwrap();
+            wrote = e.progress();
+        }
+    }
+    // 3 records a message: row 0 and 50 messages are 151, row 1 and 3 messages 10, row 2, then its
+    assert_eq!(upto, 210);
+    let u = |conv, index| Unit::Message { conv, index };
+    assert_eq!(wrote, vec![u(0, 49), u(1, 2), u(2, 5)], "what the ack at 180, the last one E wrote, brought");
+    let left = [
+        ConvLeft { plan: ConvPlan { messages: 30, ..p[0] }, sent: Some(50) },
+        ConvLeft { plan: ConvPlan { messages: 0, ..p[1] }, sent: Some(3) },
+        ConvLeft { plan: ConvPlan { messages: 54, ..p[2] }, sent: Some(6) },
+    ];
+    let mut e = HistorySender::restored(&left, 30);
+    assert!(e.next_unit().is_none() && e.next_message().is_none(), "nothing before Resume");
+    e.on_resume(upto, |_, _| panic!("nothing was kept")).unwrap();
+    let mut units = vec![];
+    while let Some(u) = e.next_unit() {
+        units.push(u);
+    }
+    let mut want: Vec<Unit> = (0..44).map(|index| Unit::Message { conv: 2, index }).collect(); // to 50 of them
+    want.extend((0..30).map(|index| Unit::Message { conv: 0, index }));
+    want.extend((44..54).map(|index| Unit::Message { conv: 2, index }));
+    assert_eq!(units, want);
+    // and nothing left at all: the end, at N's position
+    let done: Vec<ConvLeft> = p.iter().map(|&plan| ConvLeft { plan: ConvPlan { messages: 0, ..plan }, sent: Some(9) }).collect();
+    let mut e = HistorySender::restored(&done, 30);
+    e.on_resume(446, |_, _| panic!("nothing was kept")).unwrap();
+    assert!(matches!(e.next_message(), Some(SealedInner::HistoryEnd(446))));
+    assert_eq!(e.on_ack(446).unwrap(), Acked::Done);
+}
+
+/// An `upto` inside a message is not one N can have acknowledged.
+#[test]
+fn an_ack_or_a_resume_inside_a_message_is_refused() {
+    let mut e = HistorySender::with_txn(&plan(&[2]), 1);
+    let mut sent = 0;
+    fill(&mut e, 64_000);
+    while let Some(SealedInner::HistoryRecords(r)) = e.next_message() {
+        sent += r.len();
+        fill(&mut e, 64_000);
+    }
+    assert!(sent > 4, "control: the row, two pieces, and the rest");
+    assert!(e.on_ack(1).is_ok(), "control: after the row");
+    assert!(e.on_ack(2).is_err(), "after the first piece");
+    let mut e = HistorySender::with_txn(&plan(&[2]), 1);
+    fill(&mut e, 64_000);
+    while e.next_message().is_some() {
+        fill(&mut e, 64_000);
+    }
+    assert!(e.on_resume(2, |_, _| Fresh::Keep).is_err(), "a resume there");
+}
+
 #[test]
 fn y2_random_copies() {
     let mut bad: std::collections::BTreeMap<String, (u32, String)> = Default::default();
-    let runs = 500; // the stand-in ran 20 000 (about 100 s); 500 in the normal suite
+    let runs: u64 = std::env::var("HP_RANDOM_COPIES").ok().and_then(|x| x.parse().ok()).unwrap_or(500); // the stand-in ran 20 000 (about 100 s); 500 in the normal suite
     for s in 1..=runs {
         if let Err(x) = random_copy(s) {
             let kind = x.split_once(": ").map(|(_, k)| k.split('(').next().unwrap_or(k).to_string()).unwrap_or_default();

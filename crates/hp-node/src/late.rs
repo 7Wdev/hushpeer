@@ -47,6 +47,11 @@ impl LateStamps {
         FirstPostage { late: self.clone(), n }
     }
 
+    /// Whether no first postage is being minted or queued.
+    pub(crate) fn idle(&self) -> bool {
+        self.state().first == 0
+    }
+
     /// How many first postages are open.
     #[cfg(test)]
     pub(crate) fn open(&self) -> usize {

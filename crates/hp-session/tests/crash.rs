@@ -57,14 +57,14 @@ impl Node {
 
     /// One transaction: the engine state and the outgoing envelopes, then the checkpoint policy
     /// (`hp_session::store::commit`, M1-review D8).
-    fn commit(&mut self, out: &[[u8; 408]], now: u64) {
+    fn commit(&mut self, out: &[[u8; 400]], now: u64) {
         let mut r = TestRng::seeded(now);
         let s = self.store.as_mut().unwrap();
         store::commit(s, &mut self.dev, out, now, &mut r).unwrap();
     }
 
     /// Takes everything committed to the outbox (released to the channel).
-    fn release(&mut self) -> Vec<[u8; 408]> {
+    fn release(&mut self) -> Vec<[u8; 400]> {
         store::release(self.store()).unwrap()
     }
 
@@ -109,7 +109,7 @@ fn run(at: Option<(usize, Crash)>) -> usize {
     let peers = [vec![kb.clone()], vec![ka.clone()]];
     // the users' send queues (a message stays queued until its step committed)
     let mut queue: VecDeque<(usize, String)> = (0..MESSAGES).map(|i| (if (i / 3) % 2 == 0 { 0 } else { 1 }, format!("message {i}"))).collect();
-    let mut channel: [VecDeque<[u8; 408]>; 2] = [VecDeque::new(), VecDeque::new()];
+    let mut channel: [VecDeque<[u8; 400]>; 2] = [VecDeque::new(), VecDeque::new()];
     // message keys of each node's own released encryptions
     let mut released_mks: [HashSet<Vec<u8>>; 2] = [HashSet::new(), HashSet::new()];
     let mut point = 0usize;

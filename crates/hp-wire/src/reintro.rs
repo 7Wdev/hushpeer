@@ -22,8 +22,9 @@ use zeroize::Zeroizing;
 
 use crate::beacon::ObjectRef;
 use crate::codec::Reader;
-use crate::consts::{OBJECT_REF_LEN, REINTRO_LINK_VERSION, REINTRO_MSG_MAX, REINTRO_NONCE_LEN, REINTRO_PROBE_LEN, SETUP_CONTACT_LEN};
+use crate::consts::{FRAME_M_CAP, OBJECT_REF_LEN, REINTRO_LINK_VERSION, REINTRO_MSG_MAX, REINTRO_NONCE_LEN, REINTRO_PROBE_LEN, SETUP_CONTACT_LEN};
 use crate::error::{ErrorKind, Field, Result, WireError};
+use crate::route::PART_HEADER_LEN;
 use crate::session::{SetupMessage, SetupMode};
 
 /// The reintroduction channel of link-control frames.
@@ -147,5 +148,120 @@ impl ReintroMsg {
         };
         r.finish()?;
         Ok(m)
+    }
+}
+
+// ------------------------------------------------------------------------------ carriage
+
+/// The most parts a message of this channel has: an `Answer` with a setup, in M frames. Every other
+/// message is one part.
+pub const REINTRO_PARTS_MAX: u16 = REINTRO_MSG_MAX.div_ceil(FRAME_M_CAP - PART_HEADER_LEN) as u16;
+
+fn bad_part(at: usize) -> WireError {
+    WireError::new(ErrorKind::OutOfRange(Field::ReintroPart), at)
+}
+
+/// One part of a message, the body of a link-control frame (the header of `RoutePart`, channel
+/// [`CHANNEL_REINTRO`]). Wiped on drop: an `Offer` holds a key. `Debug` prints no data.
+pub struct ReintroPart {
+    pub msg_type: u8,
+    pub msg_seq: u16,
+    pub part: u16,
+    pub parts: u16,
+    pub data: Zeroizing<Vec<u8>>,
+}
+
+impl core::fmt::Debug for ReintroPart {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "ReintroPart(type {:#04x}, {} of {}, {} B)", self.msg_type, self.part, self.parts, self.data.len())
+    }
+}
+
+impl ReintroPart {
+    /// Whether a message of `msg_type` may have `parts` parts, and this number is one of them.
+    fn fits(msg_type: u8, part: u16, parts: u16) -> bool {
+        let most = if msg_type == msg_type::ANSWER { REINTRO_PARTS_MAX } else { 1 };
+        (1..=most).contains(&parts) && part < parts
+    }
+
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        if !Self::fits(self.msg_type, self.part, self.parts) || self.data.is_empty() {
+            return Err(bad_part(4));
+        }
+        let mut v = Zeroizing::new(Vec::with_capacity(PART_HEADER_LEN + self.data.len()));
+        v.push(CHANNEL_REINTRO);
+        v.push(self.msg_type);
+        v.extend_from_slice(&self.msg_seq.to_be_bytes());
+        v.extend_from_slice(&self.part.to_be_bytes());
+        v.extend_from_slice(&self.parts.to_be_bytes());
+        v.extend_from_slice(&self.data);
+        Ok(v)
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(body);
+        if r.u8()? != CHANNEL_REINTRO {
+            return Err(bad_part(0));
+        }
+        let msg_type = r.u8()?;
+        if !(msg_type::HELLO..=msg_type::ANSWER).contains(&msg_type) {
+            return Err(WireError::new(ErrorKind::UnknownType, 1));
+        }
+        let (msg_seq, part, parts) = (r.u16()?, r.u16()?, r.u16()?);
+        if !Self::fits(msg_type, part, parts) {
+            return Err(bad_part(4));
+        }
+        let data = Zeroizing::new(r.bytes(r.remaining())?.to_vec());
+        if data.is_empty() || data.len() > REINTRO_MSG_MAX {
+            return Err(bad_part(PART_HEADER_LEN));
+        }
+        Ok(Self { msg_type, msg_seq, part, parts, data })
+    }
+}
+
+/// Splits a message body ([`ReintroMsg::encode`]) of type `msg_type` into parts for M frames.
+pub fn split(msg_type: u8, body: &[u8], msg_seq: u16) -> Result<Vec<ReintroPart>> {
+    let chunks: Vec<&[u8]> = body.chunks(FRAME_M_CAP - PART_HEADER_LEN).collect();
+    let parts = u16::try_from(chunks.len()).map_err(|_| bad_part(0))?;
+    if parts == 0 || !ReintroPart::fits(msg_type, 0, parts) {
+        return Err(bad_part(0));
+    }
+    Ok((0u16..).zip(chunks).map(|(part, c)| ReintroPart { msg_type, msg_seq, part, parts, data: Zeroizing::new(c.to_vec()) }).collect())
+}
+
+/// Puts one message together: its parts come in order, and it holds at most `REINTRO_MSG_MAX`
+/// bytes. `msg_seq` counts one direction's messages; here it only says which parts belong together.
+/// The messages of one part are complete as they come. An error ends the handshake on the link.
+#[derive(Default)]
+pub struct ReintroReassembly {
+    pending: Option<Pending>,
+}
+
+/// A message whose first `got` of `parts` parts are here.
+struct Pending {
+    msg_type: u8,
+    msg_seq: u16,
+    parts: u16,
+    got: u16,
+    data: Zeroizing<Vec<u8>>,
+}
+
+impl ReintroReassembly {
+    /// Feeds one part. `Ok(Some((msg_type, body)))`: a whole message; `Ok(None)`: more to come.
+    pub fn push(&mut self, p: ReintroPart) -> Result<Option<(u8, Zeroizing<Vec<u8>>)>> {
+        // as large as it can get at once, so that no growth leaves a copy behind
+        let room = if p.parts > 1 { REINTRO_MSG_MAX } else { p.data.len() };
+        let first = || Pending { msg_type: p.msg_type, msg_seq: p.msg_seq, parts: p.parts, got: 0, data: Zeroizing::new(Vec::with_capacity(room)) };
+        let mut m = self.pending.take().unwrap_or_else(first);
+        if (p.msg_type, p.msg_seq, p.parts, p.part) != (m.msg_type, m.msg_seq, m.parts, m.got) || m.data.len() + p.data.len() > REINTRO_MSG_MAX {
+            return Err(bad_part(2));
+        }
+        m.data.extend_from_slice(&p.data);
+        m.got += 1;
+        if m.got == m.parts {
+            return Ok(Some((m.msg_type, m.data)));
+        }
+        self.pending = Some(m);
+        Ok(None)
     }
 }

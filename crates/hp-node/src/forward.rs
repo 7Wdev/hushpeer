@@ -32,11 +32,13 @@
 
 use std::collections::BTreeSet;
 
+use hp_identity::account::DEVICES_UNKNOWN;
 use hp_session::graph::message_id;
 use hp_session::{peer_may_send, Device};
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
 use hp_store::{Store, StoreError};
 use hp_wire::consts::{BUNDLE_MAX_LIFETIME_MAILBOX, HAVE_IDS_EVERY, HAVE_IDS_MAX, MBOX_EXPIRY_JITTER, RULE_B_RESEND_MAX, SYNC_TOMBSTONE};
+use hp_wire::Bundle;
 use hp_wire::session::{ctype, ContentObject};
 
 fn ms(d: std::time::Duration) -> u64 {
@@ -125,19 +127,51 @@ pub(crate) fn manifest_sent(store: &mut Store, peer: &[u8; 32], id: &[u8; 8]) ->
     })
 }
 
+/// Whether the purge of own bundle `bundle_id`, of a row with these columns, is its routing ack: it
+/// came well before the expiry the bundle was built with.
+fn by_ack(bundle_id: &[u8; 16], expiry: Option<i64>, created: Option<i64>, bundle: Option<Vec<u8>>, now: u64) -> bool {
+    // expiry_ms 0 is the usual lifetime from created_ms (`row_expiry`). A bundle that carried
+    // mailbox tags was built with the mailbox lifetime (`build_pending`), which its stored copy
+    // carries (whole minutes, rounded down): the later of the two is the lifetime it was built
+    // with (orch's ruling, issue #1 7951587530: late acks of mailbox bundles count)
+    let (row, _) = crate::engine::row_expiry(expiry.unwrap_or(0), created.unwrap_or(0).max(0) as u64);
+    let built = bundle.and_then(|b| Bundle::decode(&b).ok()).filter(|b| b.bundle_id() == bundle_id).map_or(0, |b| u64::from(b.expiry()) * 60_000);
+    row.max(built) >= now.saturating_add(ack_margin_ms())
+}
+
+/// Before the commit that deletes the rows of the purged own bundles `ids`: the setups to other own
+/// devices (rows of kind `kind`) that one of them acknowledges, by object id. A fragment's ack secret
+/// comes from the setup's own secret, so one ack shows that the setup was opened.
+pub(crate) fn setups_acked(store: &Store, own: &[u8; 32], kind: u8, ids: &[[u8; 16]], now: u64) -> Vec<[u8; 8]> {
+    type Row = (Vec<u8>, Option<i64>, Option<i64>, Option<Vec<u8>>);
+    let mut out = Vec::new();
+    let Ok(mut st) = store.conn().prepare_cached("SELECT envelope, expiry_ms, created_ms, bundle FROM outbox WHERE bundle_id = ?1 AND kind = ?2 AND to_account = ?3 AND ack_secret_sealed IS NOT NULL") else { return out };
+    for id in ids {
+        let rows: Vec<Row> = st.query_map(params![&id[..], kind, &own[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|it| it.flatten().collect()).unwrap_or_default();
+        for (env, expiry, created, bundle) in rows {
+            if let Ok(hp_wire::session::Envelope::Fragment(f)) = hp_wire::session::Envelope::decode(&env)
+                && by_ack(id, expiry, created, bundle, now)
+            {
+                out.push(f.object_id);
+            }
+        }
+    }
+    out
+}
+
 /// In the commit, before the outbox rows of a purged own bundle are deleted: a purge well before
-/// the row's expiry is its routing ack. It marks the message acknowledged by the conversation's
+/// the expiry the bundle was built with is its routing ack. It marks the message acknowledged by the conversation's
 /// account (rule B) and, for a `MANIFEST` that a watch waits on, that device's ack (rule A).
 pub(crate) fn purged(tx: &Transaction<'_>, bundle_id: &[u8; 16], now: u64) -> Result<(), StoreError> {
-    // (to_account, to_device, conv_id, message_id, expiry_ms)
-    type Row = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<i64>);
+    // (to_account, to_device, conv_id, message_id, expiry_ms, created_ms, bundle)
+    type Row = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<i64>, Option<i64>, Option<Vec<u8>>);
     let rows: Vec<Row> = {
-        let mut st = tx.prepare("SELECT to_account, to_device, conv_id, message_id, expiry_ms FROM outbox WHERE bundle_id = ?1")?;
-        st.query_map([&bundle_id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.flatten().collect()
+        let mut st = tx.prepare("SELECT to_account, to_device, conv_id, message_id, expiry_ms, created_ms, bundle FROM outbox WHERE bundle_id = ?1")?;
+        st.query_map([&bundle_id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.flatten().collect()
     };
-    for (acc, dev, conv, mid, expiry) in rows {
+    for (acc, dev, conv, mid, expiry, created, bundle) in rows {
         let (Some(acc), Some(conv), Some(mid)) = (acc, conv, mid) else { continue };
-        if (expiry.unwrap_or(0).max(0) as u64) < now.saturating_add(ack_margin_ms()) {
+        if !by_ack(bundle_id, expiry, created, bundle, now) {
             continue;
         }
         tx.execute("UPDATE message SET acked = 1 WHERE conv_id = ?1 AND message_id = ?2", params![&conv, &mid])?;
@@ -150,6 +184,26 @@ pub(crate) fn purged(tx: &Transaction<'_>, bundle_id: &[u8; 16], now: u64) -> Re
                  AND NOT EXISTS (SELECT 1 FROM outbox WHERE to_account = ?2 AND message_id = ?4 AND (to_device IS NULL OR to_device = ?3) AND bundle_id IS NOT ?5)",
                 params![now as i64, &acc, &dev, &mid, &bundle_id[..]],
             )?;
+            crate::idsent::acked(tx, &acc, &dev, &mid, bundle_id)?;
+        }
+    }
+    Ok(())
+}
+
+/// On a device that leaves the account and still waits (M5a §3.4), in the commit, before the outbox rows
+/// of a purged own bundle are deleted: what expired on its way to an own device goes again, so the
+/// leave goes on waiting for that device. An ack ends the wait.
+pub(crate) fn expired_while_leaving(tx: &Transaction<'_>, own: &[u8; 32], bundle_id: &[u8; 16], now: u64) -> Result<(), StoreError> {
+    type Row = (Vec<u8>, Vec<u8>, Option<i64>, Option<i64>, Option<Vec<u8>>);
+    let rows: Vec<Row> = {
+        let mut st = tx.prepare("SELECT to_device, own_ref, expiry_ms, created_ms, bundle FROM outbox WHERE bundle_id = ?1 AND to_account = ?2 AND to_device IS NOT NULL AND own_ref IS NOT NULL")?;
+        st.query_map(params![&bundle_id[..], &own[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<Result<_, _>>()?
+    };
+    for (dev, carried, expiry, created, bundle) in rows {
+        if let Ok(dev) = <[u8; 16]>::try_from(dev.as_slice())
+            && !by_ack(bundle_id, expiry, created, bundle, now)
+        {
+            hp_identity::own_again::again(tx, &dev, &carried, now)?;
         }
     }
     Ok(())
@@ -393,7 +447,7 @@ pub(crate) fn read_since(conn: &Connection, own: &[u8; 32], since: u64, sent: &s
 }
 
 /// The marks whose device `reachable` says has a session: for each device the manifest, then the
-/// prekey records, then the key set, then the read state.
+/// prekey records, then the key set, then the mailbox ask or the read state.
 pub(crate) fn identity_due(conn: &Connection, reachable: &dyn Fn(&[u8; 32], &[u8; 16]) -> bool) -> Result<Vec<Due>, StoreError> {
     let rows: Vec<(Vec<u8>, Vec<u8>, i64, i64)> = {
         let mut st = conn.prepare("SELECT to_account, to_device, what, since_ms FROM identity_due ORDER BY to_account, to_device, what = 7, what")?;
@@ -409,6 +463,10 @@ pub(crate) fn mark_identity(tx: &Transaction<'_>, sent: &[Due], missed: &[Due]) 
     }
     // the earliest stays: `READ` counts from it, and after a clock was set back that is not the first
     for (a, d, w, since) in missed {
+        if *d == DEVICES_UNKNOWN {
+            hp_identity::account::owe_contact_in(tx, a, *w)?;
+            continue;
+        }
         tx.execute("INSERT INTO identity_due (to_account, to_device, what, since_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO UPDATE SET since_ms = min(since_ms, excluded.since_ms)", params![&a[..], &d[..], w, *since as i64])?;
     }
     Ok(())
@@ -621,6 +679,7 @@ pub(crate) fn expire(store: &mut Store, now: u64) -> Result<(), StoreError> {
         tx.execute("DELETE FROM forward_offer WHERE NOT EXISTS (SELECT 1 FROM forward_watch w WHERE w.new_device = forward_offer.new_device AND w.account_id = forward_offer.account_id)", [])?;
         tx.execute("DELETE FROM link_contact_device WHERE until_ms < ?1", [now])?;
         tx.execute("DELETE FROM forward_out WHERE until_ms < ?1", [now])?;
+        hp_identity::own_again::expire(tx, now.max(0) as u64)?;
         Ok(())
     })
 }
@@ -649,6 +708,22 @@ pub(crate) fn note_dropped(store: &mut Store, own_added_ms: Option<u64>, peer: &
         for d in removed {
             tx.execute("INSERT OR REPLACE INTO link_contact_device (account_id, device_id, until_ms) VALUES (?1, ?2, ?3)", params![&peer[..], &d[..], until as i64])?;
         }
+        Ok(())
+    })
+}
+
+/// Rule A on a device that leaves the account (M5a §3.4): the ids it would offer day by day are
+/// forwarded at once, since it will not be there to answer. The new device drops what it holds.
+pub(crate) fn forward_now(store: &mut Store, own: &[u8; 32], now: u64) -> Result<(), StoreError> {
+    if store.conn().query_row("SELECT 1 FROM forward_offer LIMIT 1", [], |_| Ok(())).optional()?.is_none() {
+        return Ok(());
+    }
+    store.transaction(|tx, _| {
+        tx.execute(
+            "INSERT OR IGNORE INTO forward_out (kind, to_account, to_device, conv_account, message_id, until_ms) SELECT ?1, ?2, new_device, account_id, message_id, ?3 FROM forward_offer",
+            params![KIND_FORWARD, &own[..], now.saturating_add(ms(BUNDLE_MAX_LIFETIME_MAILBOX)) as i64],
+        )?;
+        tx.execute("DELETE FROM forward_offer", [])?;
         Ok(())
     })
 }

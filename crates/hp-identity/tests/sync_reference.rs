@@ -779,23 +779,40 @@ fn check_scenario(recs: &[Rec], scenario: &str, build: fn(u64) -> (Net, &'static
     assert_eq!(finals[0], finals[1], "{scenario}: both orders end alike");
 }
 
+type Scenario = (&'static str, fn(u64) -> (Net, &'static str));
+
+const SCENARIOS: [Scenario; 14] = [
+    ("lost_update", sc_lost_update),
+    ("unblock_after_revoke", sc_unblock_after_revoke),
+    ("block_newer_than_unblock", sc_block_newer_than_unblock),
+    ("aks_tie", sc_aks_tie),
+    ("pending_unblock_target", sc_pending_unblock_target),
+    ("orphan_update", sc_orphan_update),
+    ("aks_tie_one_side", sc_aks_tie_one_side),
+    ("off_91_days", sc_off_91_days),
+    ("quiet_after_no_change", sc_quiet),
+    ("paging_and_cut", sc_paging_and_cut),
+    ("aks_revoked_maker", sc_aks_revoked_maker),
+    ("older_block_survives", sc_older_block_survives),
+    ("unblock_waits_for_match", sc_unblock_waits_for_match),
+    ("late_block_after_shrink", sc_late_block_after_shrink),
+];
+
 #[test]
 fn scenarios_match_the_reference_message_for_message() {
     let recs = load();
-    check_scenario(&recs, "lost_update", sc_lost_update);
-    check_scenario(&recs, "unblock_after_revoke", sc_unblock_after_revoke);
-    check_scenario(&recs, "block_newer_than_unblock", sc_block_newer_than_unblock);
-    check_scenario(&recs, "aks_tie", sc_aks_tie);
-    check_scenario(&recs, "pending_unblock_target", sc_pending_unblock_target);
-    check_scenario(&recs, "orphan_update", sc_orphan_update);
-    check_scenario(&recs, "aks_tie_one_side", sc_aks_tie_one_side);
-    check_scenario(&recs, "off_91_days", sc_off_91_days);
-    check_scenario(&recs, "quiet_after_no_change", sc_quiet);
-    check_scenario(&recs, "paging_and_cut", sc_paging_and_cut);
-    check_scenario(&recs, "aks_revoked_maker", sc_aks_revoked_maker);
-    check_scenario(&recs, "older_block_survives", sc_older_block_survives);
-    check_scenario(&recs, "unblock_waits_for_match", sc_unblock_waits_for_match);
-    check_scenario(&recs, "late_block_after_shrink", sc_late_block_after_shrink);
+    for (name, build) in SCENARIOS {
+        check_scenario(&recs, name, build);
+    }
+}
+
+/// Every scenario of the `.kat` is replayed here: a scenario the reference adds cannot be missed.
+#[test]
+fn every_scenario_of_the_reference_is_replayed() {
+    let mut in_kat: Vec<String> = load().iter().filter(|r| r.has("scenario")).map(|r| r.text("scenario")).collect();
+    in_kat.dedup();
+    let replayed: Vec<String> = SCENARIOS.iter().map(|(n, _)| n.to_string()).collect();
+    assert_eq!(in_kat, replayed);
 }
 
 // ------------------------------------------------------------- beyond the reference's scenarios
@@ -908,6 +925,45 @@ fn a_removal_is_sent_back_once_per_key_per_round() {
     n.queue.push_back((dev('B'), dev('A'), Item::Op(Op { kind: 1, key: x(), id: OpId { counter: 1, device_id: dev('A') }, val: s("contact X") })));
     n.run();
     assert_eq!(backs(&n), 2);
+}
+
+/// Orch's rule (issue #1, 7800012353): a dropped op still moves the receiver's clock, since the
+/// counter check of §4.2 runs before any kind's own rule. So does an `AksUpdate` refused because
+/// its maker is revoked (Q-6d-3), with or without a stored kind 7 row; one for another account
+/// or with another body; an op guarded by a newer removal; one whose contact is missing; one that
+/// loses by last writer wins. Only the sender check and a counter out of range leave the clock.
+#[test]
+fn a_dropped_op_still_moves_the_clock() {
+    let mut b = SyncDevice::new(dev('B'), acct(), root_seed(), &[dev('A'), dev('B'), dev('C')], &[dev('D')]);
+    let aks_at = |mv, av, tag| Val::Aks { manifest_version: mv, aks_version: av, set: pat(tag, 318) };
+    // rows stored without the clock seeing their counters (as after a link transfer)
+    let key18 = dev('C').to_vec();
+    b.lww.insert((4, y()), hp_identity::syncsm::Row { id: id(100, 'C'), val: s("removed Y"), until: Some(T0 + DAY) });
+    b.lww.insert((18, key18.clone()), hp_identity::syncsm::Row { id: id(200, 'C'), val: s("label"), until: None });
+    let before = b.lww.clone();
+    let cases: Vec<(&str, Op)> = vec![
+        ("a revoked maker's AksUpdate, no kind 7 row", Op { kind: 7, key: acct().to_vec(), id: id(10, 'D'), val: aks_at(9, 9, 70) }),
+        ("an AksUpdate naming another account", Op { kind: 7, key: x(), id: id(20, 'A'), val: aks_at(9, 9, 71) }),
+        ("an AksUpdate without a set", Op { kind: 7, key: acct().to_vec(), id: id(30, 'A'), val: s("not a set") }),
+        ("an op whose contact is missing", Op { kind: 3, key: x(), id: id(40, 'A'), val: s("nickname") }),
+        ("an op a newer removal guards", Op { kind: 3, key: y(), id: id(80, 'A'), val: s("nickname") }),
+        ("an op that loses by last writer wins", Op { kind: 18, key: key18.clone(), id: id(150, 'A'), val: s("older label") }),
+    ];
+    for (what, op) in cases {
+        let c = op.id.counter;
+        assert!(b.recv(dev('A'), &Item::Op(op), T0).unwrap().is_empty(), "{what}");
+        assert_eq!(b.lww, before, "{what}: no row changed");
+        assert_eq!(b.clock.counter(), c, "{what}: the clock moved");
+    }
+    // with a stored kind 7 row, a revoked maker's higher pair is refused too, and the clock moves
+    b.lww.insert((7, acct().to_vec()), hp_identity::syncsm::Row { id: id(300, 'A'), val: aks_at(1, 1, 72), until: None });
+    let before = b.lww.clone();
+    b.recv(dev('A'), &Item::Op(Op { kind: 7, key: acct().to_vec(), id: id(250, 'D'), val: aks_at(9, 9, 73) }), T0).unwrap();
+    assert_eq!((&b.lww, b.clock.counter()), (&before, 250), "a revoked maker's set over a stored one");
+    // the sender check and a counter out of range leave the clock
+    b.recv(dev('D'), &Item::Op(Op { kind: 3, key: x(), id: id(260, 'D'), val: s("from a revoked session") }), T0).unwrap();
+    b.recv(dev('A'), &Item::Op(Op { kind: 3, key: x(), id: id(250 + (1 << 32) + 1, 'A'), val: s("too far") }), T0).unwrap();
+    assert_eq!((&b.lww, b.clock.counter()), (&before, 250), "dropped before the counter check");
 }
 
 fn digest_item(by: Dev, counter: u64, d: SyncDigest) -> Item {

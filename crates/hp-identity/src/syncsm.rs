@@ -340,7 +340,9 @@ impl SyncDevice {
     }
 
     /// Kind 7: the set that wins by §4.3 (makers in the manifest, the version pair, then the lower
-    /// BLAKE3 of the public encoding); the counter is not used.
+    /// BLAKE3 of the public encoding); the counter is not used. A set whose maker the current own
+    /// manifest lists as revoked is refused, with or without a stored row (Q-6d-3). Whatever is
+    /// refused here, the clock has already moved (§4.2).
     fn apply_aks(&mut self, op: &Op, now: u64) {
         let Val::Aks { manifest_version, aks_version, set } = &op.val else { return };
         if op.key != self.account_id {

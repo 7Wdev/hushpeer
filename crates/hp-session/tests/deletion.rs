@@ -35,7 +35,7 @@ fn known(d: &Device) -> Known {
     let (spk_id, spk_pub) = d.spk_public();
     Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
 }
-fn emits(ev: Vec<Event>) -> Vec<[u8; 408]> {
+fn emits(ev: Vec<Event>) -> Vec<[u8; 400]> {
     ev.into_iter().filter_map(|e| if let Event::Emit { envelope, .. } = e { Some(envelope) } else { None }).collect()
 }
 fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
@@ -109,7 +109,7 @@ fn run(secure: bool, gap_ms: u64, after: After) -> (Vec<String>, Vec<String>, us
     store::commit(&mut st, &mut b, &[], now, &mut rng).unwrap();
     match after {
         After::Nothing => {}
-        After::Tick(ms) => store::tick(&mut st, &mut b, now + ms, &mut rng).unwrap(),
+        After::Tick(ms) => drop(store::tick(&mut st, &mut b, now + ms, &mut rng).unwrap()),
         After::Background => store::background(&mut st, now).unwrap(),
     }
     let f = files(&dir);

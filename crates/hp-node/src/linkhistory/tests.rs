@@ -113,12 +113,12 @@ fn take(mem: &mut Mem, n: &Store, out: Imported) {
 }
 
 /// Runs a whole copy from `e` to `n` through devhistory, with the store side on both ends. N's
-/// graph in memory holds after it what its store holds.
+/// graph in memory holds after it what its store holds. Every commit has an importer of its own,
+/// as when N restarts between any two.
 fn copy(e: &mut Store, n: &mut Store, now: u64) -> Importer {
     let snap = e.transaction(|tx, _| Snapshot::take(tx)).unwrap();
-    let mut tx_e = HistorySender::new(&snap.plan);
-    let mut rx = HistoryReceiver::default();
-    let mut imp = Importer::new();
+    let mut tx_e = HistorySender::with_txn(&snap.plan, 2);
+    let mut rx = HistoryReceiver::new(2);
     let mut mem = stored(n);
     loop {
         while tx_e.wants_units() {
@@ -132,6 +132,7 @@ fn copy(e: &mut Store, n: &mut Store, now: u64) -> Importer {
             _ => unreachable!(),
         };
         for c in cs {
+            let mut imp = Importer::new();
             let out = n.transaction(|tx, _| imp.import(tx, &c.items, c.last.then_some(&FIN))).unwrap();
             take(&mut mem, n, out);
             rx.committed(c.upto).unwrap();
@@ -177,12 +178,65 @@ fn a_copy_gives_n_the_same_rows_and_repeating_it_changes_nothing() {
 
 /// A conversation whose contact E removed or blocked (`account::block` removes the contact) is
 /// not sent at all.
+/// After a restart of E: each conversation goes on behind the last message that N acknowledged, in
+/// the first order. Of two received at the same time the order goes on by when they were sent, then
+/// by their ids. One that is gone moves nothing, one that came since the commit point is not the
+/// copy's, and a contact removed since takes its conversation along.
+#[test]
+fn after_a_restart_the_snapshot_is_what_n_has_not_got() {
+    use crate::linkresume::{out_listed, out_progress};
+    let mut s = e_store();
+    // Bob: 3, then 7, 6 and 5 received together (6 and 7 sent together, so by id), 2, 1
+    for (id, sent) in [(5u8, 40), (6, 50), (7, 50)] {
+        msg(&s, &BOB, id, &BOB, 400, vec![]);
+        s.conn().execute("UPDATE message SET sent_ms = ?1 WHERE message_id = ?2", params![sent, &[id; 8][..]]).unwrap();
+    }
+    let dev = [9u8; 16];
+    s.conn().execute("INSERT INTO history_out (device_id, th_hs, port, what, last_ms) VALUES (?1, zeroblob(32), 1, 1, 1)", [&dev[..]]).unwrap();
+    let snap = s.transaction(|tx, _| Snapshot::take(tx)).unwrap();
+    assert_eq!(snap.ids[0], [3u8, 6, 7, 5, 2, 1].map(|i| [i; 8]));
+    out_listed(&mut s, &dev, Some(&snap)).unwrap();
+    let left = |s: &mut Store| {
+        let (snap, left) = s.transaction(|tx, _| Snapshot::left(tx, &dev, snap.max_rowid)).unwrap();
+        assert_eq!(snap.plan, left.iter().map(|l| l.plan).collect::<Vec<_>>());
+        (snap, left)
+    };
+    let ids = |s: &Snapshot, c: usize| s.ids[c].iter().map(|i| i[0]).collect::<Vec<_>>();
+    let sent = |l: &[ConvLeft]| l.iter().map(|x| x.sent).collect::<Vec<_>>();
+    let (n0, l0) = left(&mut s);
+    assert_eq!((n0.ids.clone(), sent(&l0)), (snap.ids.clone(), vec![None; 3]), "nothing acknowledged: all of it");
+    // N has Bob's row and two messages, and Carol's row
+    let u = |conv, index| Unit::Message { conv, index };
+    out_progress(&mut s, &dev, Some(&snap), &[u(0, 1), Unit::Row { conv: 1 }], 5).unwrap();
+    let (n1, l1) = left(&mut s);
+    assert_eq!((ids(&n1, 0), ids(&n1, 1), sent(&l1)), (vec![7, 5, 2, 1], vec![4], vec![Some(2), Some(0), None]));
+    // a newer message, and the last acknowledged one is gone: the place stays
+    msg(&s, &BOB, 9, &BOB, 450, vec![]);
+    s.conn().execute("DELETE FROM message WHERE message_id = ?1", [&[6u8; 8][..]]).unwrap();
+    assert_eq!(ids(&left(&mut s).0, 0), [7, 5, 2, 1]);
+    // from the second sender on, whose indices start at 0 again: 7 and 5 are with N too
+    out_progress(&mut s, &dev, Some(&n1), &[u(0, 1), u(1, 0)], 6).unwrap();
+    s.conn().execute("DELETE FROM message WHERE message_id = ?1", [&[2u8; 8][..]]).unwrap();
+    let (n2, l2) = left(&mut s);
+    assert_eq!((ids(&n2, 0), ids(&n2, 1), sent(&l2)), (vec![1], vec![], vec![Some(4), Some(1), None]));
+    // Carol is removed: the others keep their places
+    s.conn().execute("DELETE FROM contact WHERE account_id = ?1", [&CAROL[..]]).unwrap();
+    let (n3, l3) = left(&mut s);
+    assert_eq!((n3.plan.iter().map(|p| p.conv_id).collect::<Vec<_>>(), sent(&l3)), (vec![cv(&BOB), cv(&[0xDD; 32])], vec![Some(4), None]));
+    out_progress(&mut s, &dev, Some(&n3), &[Unit::Row { conv: 1 }], 7).unwrap();
+    assert_eq!(sent(&left(&mut s).1), [Some(4), Some(0)], "its own row, not Carol's");
+}
+
 #[test]
 fn the_snapshot_leaves_out_a_conversation_without_a_contact() {
     let mut s = e_store();
     s.conn().execute("DELETE FROM contact WHERE account_id = ?1", [&CAROL[..]]).unwrap();
     let snap = s.transaction(|tx, _| Snapshot::take(tx)).unwrap();
     assert_eq!(snap.plan.iter().map(|p| p.conv_id).collect::<Vec<_>>(), vec![cv(&BOB), cv(&[0xDD; 32])]);
+    // nor one of an unproven contact, whose id is E's own (M1a §6.9)
+    s.conn().execute("UPDATE contact SET provisional = 1, claimed_account_id = ?2 WHERE account_id = ?1", [&BOB[..], &CAROL[..]]).unwrap();
+    let snap = s.transaction(|tx, _| Snapshot::take(tx)).unwrap();
+    assert_eq!(snap.plan.iter().map(|p| p.conv_id).collect::<Vec<_>>(), vec![cv(&[0xDD; 32])]);
 }
 
 /// A deleted message goes as the store's marker and keeps its edges, not its reactions; an
@@ -1085,4 +1139,24 @@ fn a_copied_timer_counts_from_when_it_was_first_received() {
         let got: Vec<Option<i64>> = st.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
         assert_eq!(got, vec![None, Some(2_000_000 + 3_600_000)]);
     }
+}
+
+/// A reply that came with the history knows what it answers: when that message is deleted on N later,
+/// the app is given the reply again, and nothing of the text is in N's store.
+#[test]
+fn a_copied_reply_follows_the_message_it_answers() {
+    let mut e = n_with_bob("reply-e");
+    let mut n = n_with_bob("reply-n");
+    live(&mut e, &BOB, 0x81, &BOB, &text(2_000, vec![], "a secret question"));
+    let reply = ContentObject { ctype: ctype::REPLY, sent_ms: 2_001, parents: vec![[0x81; 8]], payload: [&[0x81u8; 8][..], b"an answer"].concat() }.encode().unwrap();
+    live(&mut e, &BOB, 0x82, &ALICE, &reply);
+    copy(&mut e, &mut n, 0);
+    let quote = |n: &Store| crate::view::item(n.conn(), &cv(&BOB), &[0x82; 8], &ALICE).unwrap().unwrap().reply_to.unwrap().quote;
+    assert_eq!(quote(&n), crate::api::Quote::Text { from_me: false, text: "a secret question".into(), edited: false });
+    live(&mut n, &BOB, 0x83, &BOB, &del(2_002, 0x81));
+    assert_eq!(quote(&n), crate::api::Quote::Deleted);
+    assert!(crate::view::found_in(n.conn(), "secret").is_empty());
+    let mut fx = Vec::new();
+    n.transaction(|tx, _| { fx = crate::view::quotes_of(tx, &[Effect::Changed { conv: cv(&BOB), id: [0x81; 8] }])?; Ok(()) }).unwrap();
+    assert_eq!(fx, vec![Effect::Changed { conv: cv(&BOB), id: [0x82; 8] }]);
 }

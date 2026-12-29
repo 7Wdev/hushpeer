@@ -211,10 +211,10 @@ fn current_mailboxes_lists_the_restored_ones_in_slot_order() {
     assert_eq!(account::current_mailboxes(&r.store).unwrap().iter().map(|m| m.slot).collect::<Vec<_>>(), vec![0, 3]);
 }
 
-/// `replace_restore_v2` (a later blob with a greater `(seq, seq_device)`, §6.1) is 6e's: until it
-/// is built it says so and changes nothing.
+/// `replace_restore_v2` belongs to a restore whose search is under way (its rules are in
+/// `restore_merge.rs`): any other store refuses it and changes nothing.
 #[test]
-fn replacing_a_restore_is_not_yet_built_and_changes_nothing() {
+fn a_store_with_no_search_under_way_takes_no_newer_blob() {
     let mut r = Node::new("r2-rp", 67);
     let keys = r.account.aik(&r.store, &mut r.vault, &mut NoAuth).unwrap();
     let b = backup(1, &mut r.rng);
@@ -224,7 +224,7 @@ fn replacing_a_restore_is_not_yet_built_and_changes_nothing() {
     newer.seq += 1;
     newer.contacts.pop();
     newer.blocks.clear();
-    assert!(matches!(account::replace_restore_v2(&mut r.store, &r.account, &keys, &newer, T0 + 1, &mut r.rng), Err(IdentityError::NotYet(_))));
+    assert!(matches!(account::replace_restore_v2(&mut r.store, &r.account, Some(&keys), &newer, T0 + 1, &mut r.rng), Err(IdentityError::InvalidInput(_))));
     let after = (count(&r, "SELECT count(*) FROM contact"), count(&r, "SELECT count(*) FROM blocklist"), count(&r, "SELECT count(*) FROM mailbox_own"));
     assert_eq!(before, after);
 }

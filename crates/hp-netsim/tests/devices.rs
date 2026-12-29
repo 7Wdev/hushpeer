@@ -606,6 +606,7 @@ fn s1_a_sent_message_its_state_and_read_reach_both_own_devices() {
 /// contact stopped. `at_e[i]` is contact `i`'s conversation on E (and on N), `at_c[i]` E's on it.
 struct Family {
     world: World,
+    dht: SimDhtStore,
     r: App,
     e: App,
     n: App,
@@ -651,7 +652,7 @@ fn family(tag: &str, seed: u64, names: &[&str]) -> Family {
     let cs = stopped.into_iter().map(App::reopen).collect();
     let mut n = App::open(&format!("{tag}-n"), &world, &store, hn, false, n_seed, n_dir, None);
     n.wait(30, "N started", |e| matches!(e, Event::Started { has_account: true, .. }).then_some(()));
-    Family { world, r, e, n, cs, at_e, at_c, hosts }
+    Family { world, dht: store, r, e, n, cs, at_e, at_c, hosts }
 }
 
 /// The text `text` received at `a` within `secs`.
@@ -687,9 +688,13 @@ fn invite_state(s: &Store, tag: &[u8]) -> Option<i64> {
 }
 
 fn invite(a: &mut App, reusable: bool) -> i64 {
+    invite_link(a, reusable).0
+}
+
+fn invite_link(a: &mut App, reusable: bool) -> (i64, String) {
     a.forget(|e| matches!(e, Event::InviteCreated { .. }));
     a.tx.send(Command::CreateInvite { reusable });
-    a.wait(30, "invite", |e| if let Event::InviteCreated { id, .. } = e { Some(*id) } else { None })
+    a.wait(30, "invite", |e| if let Event::InviteCreated { id, link, .. } = e { Some((*id, link.clone())) } else { None })
 }
 
 /// `RevokeDevice` of `dev` at `a`: `Ok` on `DeviceRevoked`, the error's text otherwise.
@@ -710,13 +715,16 @@ fn revoke(a: &mut App, dev: [u8; 16]) -> Result<(), String> {
 // R3
 
 /// M5a §9.1 **R3**, the move to a new phone: N is linked, then E leaves (`RevokeDevice` of
-/// itself, §3.3). Contacts then reach N only, and E's sealed columns are gone. Leave answers
-/// `NotYet` in the engine today, so the move is then finished from N (`RevokeDevice { E }`, §3.3's
-/// other way) to check the rest.
+/// itself, §3.4). Contacts then reach N only, and E's sealed columns are gone: E reports `Left`,
+/// and its store has no key to open any more. If E's leave fails, the move is finished from N
+/// (`RevokeDevice { E }`, §3.4's other way) to check the rest. B hears of it from N, which takes the
+/// manifest first; E's end comes with N's receipt, a bundle that is stamped like any other, so the
+/// test waits for it. E's reusable link outlives E (the owner, issue #1, 8116808955): a new person
+/// who opens it then reaches N, and N alone. Its single-use link does not.
 #[test]
-#[ignore = "needs the leave of M5a §3.3: RevokeDevice of this device answers NotYet"]
 fn r3_move_to_a_new_phone_e_leaves_and_contacts_reach_n_only() {
     const TARGET: f64 = 60.0;
+    const LEFT_WITHIN_S: u64 = 180;
     let _h = heavy();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
@@ -727,6 +735,8 @@ fn r3_move_to_a_new_phone_e_leaves_and_contacts_reach_n_only() {
     let (at_e, at_n) = contacts_write(&mut f, "before", 120);
     assert!(at_e, "R3 setup: B reaches E");
     m.check(at_n, "R3 baseline: N reads B's messages");
+    let links = [true, false].map(|reusable| invite_link(&mut f.e, reusable));
+    let tags = links.each_ref().map(|(id, _)| f.e.peek(|s| s.conn().query_row("SELECT invite_tag FROM invite WHERE invite_id = ?1", [id], |r| r.get::<_, Vec<u8>>(0)).unwrap()));
     let left = revoke(&mut f.e, e_dev);
     eprintln!("[r3] E leaves: {left:?}");
     m.check(left.is_ok(), format!("R3: E leaves (RevokeDevice of itself): {left:?}"));
@@ -745,9 +755,39 @@ fn r3_move_to_a_new_phone_e_leaves_and_contacts_reach_n_only() {
     let to_e = got(&mut f.e, 10, "after the move");
     m.check(to_n, "R3: B reaches N after the move");
     m.check(!to_e, "R3: B no longer reaches E");
-    // §3.3 step 3: the leaving device deletes its sealed columns
-    let sealed = f.e.peek(|s| s.conn().query_row("SELECT (SELECT COUNT(*) FROM session) + (SELECT COUNT(*) FROM address_key_set)", [], |r| r.get::<_, i64>(0)).unwrap_or(-1));
-    m.check(left.is_ok() && sealed == 0, format!("R3: E's sealed columns are gone after it left: {sealed} session and address key set rows remain"));
+    // §3.4 steps 2 to 4: the leaving device destroys its keys and deletes its sealed columns, then
+    // reports it. (`f.e.forget` above may have dropped the event: the store tells as well)
+    let gone = |f: &Family| matches!(Store::open(&f.e.dir, &mut vault(f.e.seed), &mut NoAuth), Err(hp_store::StoreError::Left));
+    let mut left_now = gone(&f);
+    while !left_now && left.is_ok() && t0.elapsed() < Duration::from_secs(LEFT_WITHIN_S) {
+        std::thread::sleep(Duration::from_secs(1));
+        left_now = gone(&f);
+    }
+    eprintln!("[r3] E's vault holds no key: {left_now}, seen {:.1} s after the command's answer", secs(t0.elapsed()));
+    m.check(left.is_ok() && left_now, "R3: E's keys and sealed columns are gone after it left");
+    if left_now {
+        let at_n = |f: &Family| tags.each_ref().map(|t| f.n.peek(|s| invite_state(s, t)));
+        m.check(at_n(&f) == [Some(1), Some(4)], format!("R3: N keeps E's reusable link and closes the single-use one: {:?}", at_n(&f)));
+        let h = behind(&f.world, Ipv4Addr::new(192, 0, 2, 75));
+        let mut x = App::start("r3-x", &f.world, &f.dht, h, false, 97, None);
+        x.account("X");
+        x.tx.send(Command::OpenInvite { link: links[1].1.clone() });
+        f.n.forget(|_| true);
+        f.e.forget(|_| true);
+        let t = Instant::now();
+        x.tx.send(Command::OpenInvite { link: links[0].1.clone() });
+        let req = f.n.try_wait(180, &mut |e: &Event| if let Event::ContactRequest { id, .. } = e { Some(*id) } else { None });
+        eprintln!("[r3] a new person's request by E's old link at N after {:.1} s: {}", secs(t.elapsed()), req.is_some());
+        m.check(req.is_some(), "R3: a new person reaches N by E's reusable link after the move");
+        if let Some(id) = req {
+            f.n.tx.send(Command::AnswerRequest { id, accept: true });
+            let met = x.until_store(120, |s| (live_sessions(s, &own, &f.n.device_id()) > 0).then_some(())).is_some();
+            m.check(met, "R3: and has a session with N");
+        }
+        m.check(x.peek(|s| live_sessions(s, &own, &e_dev)) == 0, "R3: and none with E");
+        let contacts: i64 = f.n.peek(|s| s.conn().query_row("SELECT count(*) FROM contact", [], |r| r.get(0)).unwrap());
+        m.check(contacts <= 2 && at_n(&f)[1] == Some(4), format!("R3: nobody came by the single-use link, which stays closed: {contacts} contacts at N"));
+    }
     drop((f.r, f.cs));
     m.assert_none("R3");
 }
@@ -767,12 +807,18 @@ fn sync_state(a: &App) -> String {
     })
 }
 
-/// The own keys and the own other devices: a block on E rotates E's address key set (M4 §6.4), and
-/// what E then sends to N carries tags of the new set. N listens on the tags of the set it holds,
-/// and learns the new one only by a bundle with those same new tags (6d's `AksUpdate`): neither
-/// the block nor the set arrives, and E reaches N no more. The same holds for every rotation.
+/// The outbox rows by kind, whether they go to a device, and whether their bundle is built.
+fn outbox(s: &mut Store) -> Vec<(i64, bool, bool, i64)> {
+    let mut st = s.conn().prepare("SELECT kind, to_device IS NOT NULL, bundle IS NOT NULL, COUNT(*) FROM outbox GROUP BY 1, 2, 3").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect()
+}
+
+/// The own keys and the own other devices: a block on E rotates E's address key set (M4 §6.4). N
+/// listens on the tags of the set it holds, so what E sent it under the new set's tags never
+/// arrived, 6d's `AksUpdate` with that set included, and E reached N no more. Now the newest
+/// `AksUpdate` goes under the key N knows, and the rest once N has shown that it holds the new set
+/// (M5a §4.3, step 8).
 #[test]
-#[ignore = "known gap: after a key rotation an own device sends to the others under keys they do not have yet (found by S2; proposal on issue #1)"]
 fn a_block_and_the_new_keys_reach_the_other_own_device() {
     let _h = heavy();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -799,6 +845,73 @@ fn a_block_and_the_new_keys_reach_the_other_own_device() {
     m.check(set_on_n.is_some(), "E's new address key set reaches N");
     drop((f.r, f.n, f.cs));
     m.assert_none("a block and the new keys");
+}
+
+/// The same with N off for longer than E listens on its old set (M4 §6.4): N comes back, knows only
+/// that set and writes to a contact before it has heard anything. The block and the new set still
+/// reach N, and N's messages reach E, although N built them for E under tags E has left.
+#[test]
+fn a_device_that_was_away_gets_the_new_keys_and_what_it_wrote_arrives() {
+    let _h = heavy();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut f = family("aw", 160, &["B", "C"]);
+    let b = f.cs[0].account_id();
+    let own = f.e.account_id();
+    let (at_e, at_n) = contacts_write(&mut f, "before", 120);
+    assert!(at_e && at_n, "both own devices hear the contacts");
+    let Family { r, mut e, n, mut cs, at_e, .. } = f;
+    let n = n.stop();
+    e.tx.send(Command::Block { conv: at_e[0] });
+    e.wait(30, "B blocked on E", |e| matches!(e, Event::Blocked { blocked: true, .. }).then_some(()));
+    let version = |s: &mut Store| account::own_aks(s, &Account::load(s).unwrap()).unwrap().aks_version;
+    let old = peek_dir(&n.dir, n.seed, version);
+    let new = e.until_store(10, |s| Some(version(s)).filter(|v| *v != old)).expect("the block rotates E's keys");
+    // C has E's new keys, or it could not carry anything for E
+    if cs[1].until_store(60, |s| account::current_aks(s, &own).unwrap().is_some_and(|a| a.aks_version == new).then_some(())).is_none() {
+        let held = |s: &mut Store| -> (Vec<(i64, i64)>, u64) {
+            let v = s.conn().prepare("SELECT manifest_version, aks_version FROM address_key_set WHERE account_id = ?1").unwrap().query_map([&own[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
+            (v, account::load_manifest(s, &own).unwrap().unwrap().0.version)
+        };
+        panic!("C has E's new set v{new}: E's sets and manifest at C {:?}, at E {:?}; E's outbox {:?}", cs[1].peek(held), e.peek(held), e.peek(outbox));
+    }
+    // four epochs later, as far as E is concerned: it listens on the new set only
+    let e = e.stop();
+    let gone = peek_dir(&e.dir, e.seed, |s| s.conn().execute("UPDATE address_key_set SET listen_until_epoch = 0 WHERE account_id = ?1 AND aks_version < ?2", params![&own[..], new as i64]).unwrap());
+    assert!(gone > 0, "E had kept its old set for the listening period");
+    // N alone: it writes to C, and builds the copies for E under the set it knows
+    let mut n = App::reopen(n);
+    let texts = ["from away 1", "from away 2"];
+    for t in texts {
+        n.tx.send(Command::SendText { conv: at_e[1], text: t.into(), reply_to: None, preview: None });
+        if !got(&mut cs[1], 60, t) {
+            let mut errs = Vec::new();
+            n.try_wait(1, &mut |e: &Event| -> Option<()> {
+                if matches!(e, Event::Error { .. }) {
+                    errs.push(format!("{e:?}"));
+                }
+                None
+            });
+            panic!("C hears N: N's errors {errs:?}, its outbox {:?}; {}", n.peek(outbox), sync_state(&n));
+        }
+    }
+    let built = n.until_store(60, |s| Some(built_to(s, &own).len()).filter(|k| *k >= texts.len()));
+    assert!(built.is_some(), "N built its copies for E");
+    assert_eq!(n.peek(version), old, "N has heard nothing yet");
+    let mut e = App::reopen(e);
+    let t = Instant::now();
+    let on_n = n.until_store(90, |s| (blocked_at(s, &b) && version(s) == new).then_some(())).map(|_| secs(t.elapsed()));
+    let held = |s: &mut Store| -> i64 { texts.iter().map(|t| s.conn().query_row("SELECT COUNT(*) FROM message WHERE INSTR(body, ?1) > 0", [t.as_bytes()], |r| r.get::<_, i64>(0)).unwrap()).sum() };
+    let at_e = e.until_store(90, |s| (held(s) == texts.len() as i64).then_some(())).map(|_| secs(t.elapsed()));
+    eprintln!("[aw] after E's return: the block and the set on N {on_n:?} s, N's messages on E {at_e:?} s");
+    if on_n.is_none() || at_e.is_none() {
+        eprintln!("[aw] E: {}, {} of the messages; N: {}", sync_state(&e), e.peek(held), sync_state(&n));
+    }
+    let mut m = Misses::default();
+    m.check(on_n.is_some(), "E's block and new address key set reach N");
+    m.check(at_e.is_some(), "what N wrote while it was away reaches E");
+    drop((r, e, n, cs));
+    m.assert_none("a device that was away");
 }
 
 /// A content object longer than one bundle goes to the own other devices as a pointer to each and
@@ -935,8 +1048,9 @@ fn s2_concurrent_changes_on_two_offline_devices_converge_and_a_concurrent_block_
 // ------------------------------------------------------------------------------------------------
 // A second single-use join (issue #1, 7808314509, 7808337845 point 6)
 
-/// Relay R, and A, B and C, each behind its own NAT, with accounts.
-fn three(tag: &str, seed: u64) -> (App, App, App, App) {
+/// Relay R, and A, B and C, each behind its own NAT, with accounts. B is the phone `b_cpu`, or this
+/// machine.
+fn three(tag: &str, seed: u64, b_cpu: Option<SimCpu>) -> (App, App, App, App) {
     let world = World::new();
     let store = SimDhtStore::new(&world);
     let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 99), None);
@@ -944,7 +1058,11 @@ fn three(tag: &str, seed: u64) -> (App, App, App, App) {
     r.account("R");
     let dev = |i: u8, name: &str| {
         let h = behind(&world, Ipv4Addr::new(192, 0, 2, 90 + i));
-        let mut a = App::start(&format!("{tag}-{}", name.to_lowercase()), &world, &store, h, false, seed + u64::from(i), None);
+        let (tag, seed) = (format!("{tag}-{}", name.to_lowercase()), seed + u64::from(i));
+        let mut a = match b_cpu {
+            Some(cpu) if name == "B" => App::start_on(&tag, &world, &store, h, seed, cpu),
+            _ => App::start(&tag, &world, &store, h, false, seed, None),
+        };
         a.account(name);
         a
     };
@@ -960,7 +1078,7 @@ fn a_second_single_use_join_completes() {
     let _h = heavy();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
-    let (r, mut a, mut b, mut c) = three("sj", 110);
+    let (r, mut a, mut b, mut c) = three("sj", 110, None);
     let t = Instant::now();
     befriend(&mut a, "A", &mut b, "B");
     eprintln!("[sj] first contact after {:.1} s", secs(t.elapsed()));
@@ -970,12 +1088,156 @@ fn a_second_single_use_join_completes() {
     drop((r, a, b, c));
 }
 
+/// M1b §6.7: a first contact with two devices on either side. A setup goes under no invite's tag and no
+/// answer's, since one device alone listens on those: it waits for the contact's address key set. In
+/// the end every device has a session with each of the other account's, and no row waits for a tag.
+#[test]
+fn a_first_contact_with_two_devices_on_either_side_leaves_nobody_out() {
+    let _h = heavy();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let mut r = App::start("two2-r", &world, &store, world.add_host(Ipv4Addr::new(203, 0, 113, 98), None), true, 330, None);
+    r.account("R");
+    // an account with two devices behind one home NAT, no contacts yet
+    let two = |name: &str, seed: u64, ip: u8| {
+        let (h1, h2) = home(&world, Ipv4Addr::new(192, 0, 2, ip));
+        let mut e = App::start(&format!("two2-{name}1"), &world, &store, h1, false, seed, None);
+        e.account(name);
+        let s = e.stop();
+        let n_dir = link_offline(&s, &format!("two2-{name}2"), seed + 5, &[]);
+        let e = App::reopen(s);
+        let mut n = App::open(&format!("two2-{name}2"), &world, &store, h2, false, seed + 5, n_dir, None);
+        n.wait(30, "the second device started", |e| matches!(e, Event::Started { has_account: true, .. }).then_some(()));
+        (e, n)
+    };
+    let (mut a1, mut a2) = two("A", 331, 71);
+    let (mut b1, mut b2) = two("B", 341, 72);
+    let t = Instant::now();
+    let (_, at_b) = befriend(&mut a1, "A", &mut b1, "B");
+    eprintln!("[two2] contact after {:.1} s", secs(t.elapsed()));
+    b1.tx.send(Command::SendText { conv: at_b, text: "to both".into(), reply_to: None, preview: None });
+    assert!(got(&mut a1, 120, "to both") && got(&mut a2, 120, "to both"), "both devices of A get it");
+    let (aa, ba) = (a1.account_id(), b1.account_id());
+    let (ad, bd) = ([a1.device_id(), a2.device_id()], [b1.device_id(), b2.device_id()]);
+    let mut m = Misses::default();
+    for (who, app, peer, devs) in [("A1", &mut a1, ba, bd), ("A2", &mut a2, ba, bd), ("B1", &mut b1, aa, ad), ("B2", &mut b2, aa, ad)] {
+        let all = app.until_store(180, |s| devs.iter().all(|d| live_sessions(s, &peer, d) > 0).then_some(()));
+        m.check(all.is_some(), format!("{who} has a session with both devices of the other account"));
+        // setups that waited for the set went once it was here
+        let none = app.until_store(60, |s| {
+            let n: i64 = s.conn().query_row("SELECT count(*) FROM outbox WHERE to_account = ?1 AND bundle IS NULL", [&peer[..]], |r| r.get(0)).unwrap();
+            (n == 0).then_some(())
+        });
+        m.check(none.is_some(), format!("{who} has no row left waiting"));
+    }
+    eprintln!("[two2] all sessions after {:.1} s", secs(t.elapsed()));
+    drop((r, a1, a2, b1, b2));
+    m.assert_none("two2");
+}
+
 /// The outbox rows of `s` to account `acc` whose bundle is built: `out_id`, and whether it
 /// carries postage (a bundle sent without has the nonce 0).
 fn built_to(s: &Store, acc: &[u8; 32]) -> Vec<(i64, bool)> {
     let mut st = s.conn().prepare("SELECT out_id, bundle FROM outbox WHERE to_account = ?1 AND bundle IS NOT NULL").unwrap();
     let rows: Vec<(i64, Vec<u8>)> = st.query_map([&acc[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
     rows.into_iter().map(|(i, b)| (i, *hp_wire::Bundle::decode(&b).expect("a stored bundle").postage_nonce() != [0; 8])).collect()
+}
+
+/// How many messages wait for pieces in this store.
+fn waits(s: &mut Store) -> i64 {
+    s.conn().query_row("SELECT COUNT(*) FROM pending_content", [], |r| r.get::<_, i64>(0)).unwrap()
+}
+
+/// A contact's long message, whose pieces travel once for all devices under the account tag, with
+/// both own devices at one anchor: whether each has it whole.
+fn contacts_long_message(tag: &str, seed: u64) -> (bool, bool) {
+    let mut f = family(tag, seed, &["B"]);
+    let (at_e, at_n) = contacts_write(&mut f, "before", 120);
+    assert!(at_e && at_n, "both own devices hear the contact");
+    let text = "a long message ".repeat(300);
+    let t = Instant::now();
+    f.cs[0].tx.send(Command::SendText { conv: f.at_c[0], text: text.clone(), reply_to: None, preview: None });
+    let e = got(&mut f.e, 90, &text);
+    let te = secs(t.elapsed());
+    let n = got(&mut f.n, 90, &text);
+    let (we, wn) = (f.e.peek(waits), f.n.peek(waits));
+    eprintln!("[{tag}] a contact's {} bytes: whole at E {e} after {te:.1} s, at N {n} after {:.1} s; waiting for pieces: E {we}, N {wn}", text.len(), secs(t.elapsed()));
+    (e, n)
+}
+
+/// Everybody is online.
+#[test]
+fn a_contacts_long_message_reaches_both_own_devices_at_one_anchor() {
+    let _h = heavy();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    assert_eq!(contacts_long_message("cl", 180), (true, true));
+}
+
+/// One own device (`e`: the first, E) is off while the contact writes, and the contact is off when it
+/// comes back: only the anchor and the other own device have the pieces then. The anchor serves the
+/// account's tags for both and holds the pieces for each (M4 §6.1; before, for one of them only).
+fn contacts_long_message_while_one_is_away(tag: &str, seed: u64, e_away: bool) {
+    let mut f = family(tag, seed, &["B"]);
+    // whether an anchor serves this device its tags. The fixture copies E's store, so N has the invite
+    // that B joined by too, and an invite's tag has one client: one of them is refused that one
+    let served = |a: &App| {
+        a.log.iter().any(|e| {
+            let Event::NetStage { stage } = e else { return false };
+            let n: Vec<u32> = stage.strip_prefix("Registered {").map(|s| s.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+            matches!(n[..], [ok, refused] if ok > 1 && refused <= 1)
+        })
+    };
+    let (at_e, at_n) = contacts_write(&mut f, "before", 120);
+    assert!(at_e && at_n, "both own devices hear the contact");
+    let end = Instant::now() + Duration::from_secs(90);
+    while !(served(&f.e) && served(&f.n)) && Instant::now() < end {
+        for a in [&mut f.e, &mut f.n] {
+            a.try_wait(1, &mut |_: &Event| None::<()>);
+        }
+    }
+    assert!(served(&f.e) && served(&f.n), "control: both are clients of the anchor");
+    let Family { r, e, n, mut cs, at_c, .. } = f;
+    let (away, mut here) = if e_away { (e, n) } else { (n, e) };
+    let name = away.name.clone();
+    let away = away.stop();
+    let text = "a long message ".repeat(300);
+    cs[0].tx.send(Command::SendText { conv: at_c[0], text: text.clone(), reply_to: None, preview: None });
+    assert!(got(&mut here, 60, &text), "the other one has it whole");
+    std::thread::sleep(Duration::from_secs(10));
+    let b = cs.remove(0).stop();
+    let t = Instant::now();
+    let mut back = App::reopen(away);
+    let whole = got(&mut back, 150, &text);
+    eprintln!("[{tag}] {name} is back: the contact's {} bytes whole {whole} after {:.1} s; waiting for pieces: {}", text.len(), secs(t.elapsed()), back.peek(waits));
+    drop((r, here, b));
+    assert!(whole, "the device that was away gets the pieces too");
+    // its first search finds the relay, which it is dialing already for a message to the contact's
+    // anchor: that link is its anchor's too, not only the one of the next search 30 s later (M4 §15.15)
+    let searches = back.log.iter().map_while(|e| match e {
+        Event::NetStage { stage } if stage.starts_with("Anchored") => None,
+        Event::NetStage { stage } => Some(usize::from(stage.starts_with("RelaysFound { n: 1 }"))),
+        _ => Some(0),
+    });
+    assert_eq!(searches.sum::<usize>(), 1, "it has its anchor from the first search");
+}
+
+#[test]
+fn a_contacts_long_message_waits_at_the_anchor_for_one_own_device() {
+    let _h = heavy();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    contacts_long_message_while_one_is_away("cs", 190, true);
+}
+
+#[test]
+fn a_contacts_long_message_waits_at_the_anchor_for_the_other_own_device_too() {
+    let _h = heavy();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    contacts_long_message_while_one_is_away("co", 200, false);
 }
 
 /// Why a second join was slow. B's identity goes to A as pieces without postage on their bound
@@ -991,7 +1253,10 @@ fn late_stamps_do_not_slow_the_next_contact_request() {
     let _h = heavy();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
-    let (r, mut a, mut b, mut c) = three("ls", 120);
+    // B is the budget phone of `app.rs`: a fast PC mints the whole request within 0.2 s, between two
+    // looks at the store, and then the test can't tell
+    let budget = SimCpu { mint_threads: 4, slowdown: 6.4, mint_slowdown: 10.1, gpu_mint_rate: 32e6 };
+    let (r, mut a, mut b, mut c) = three("ls", 120, Some(budget));
     let t = Instant::now();
     befriend(&mut a, "A", &mut b, "B");
     let first = secs(t.elapsed());

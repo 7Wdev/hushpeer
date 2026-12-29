@@ -367,7 +367,8 @@ mod tests {
     #[test]
     fn a_preview_looks_like_its_bubble() {
         let mut mixed = 0;
-        let studied = [crate::intent_corpus::LABELLED, crate::intent_blind::DEVELOPMENT, crate::intent_blind::ROUND_13, crate::intent_blind::DEVELOPMENT_14, crate::intent_blind::ROUND_17];
+        use crate::intent_blind::{DEVELOPMENT, DEVELOPMENT_14, ROUND_13, ROUND_17, ROUND_18, ROUND_18_CHOICE};
+        let studied = [crate::intent_corpus::LABELLED, DEVELOPMENT, ROUND_13, DEVELOPMENT_14, ROUND_17, ROUND_18, ROUND_18_CHOICE];
         for &(case, _) in studied.iter().copied().flatten() {
             if case.contains('\n') {
                 continue;

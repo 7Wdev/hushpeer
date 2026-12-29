@@ -60,7 +60,7 @@ fn p3_no_resume_before_the_digits() {
     let mut keepers = vec![e.resume_keeper()];
     let (_, rh) = n.resume(&mut rng).unwrap();
     if let Some((_, mut e2, _)) = on_resume_hello(&mut keepers, &rh.1, &mut rng).unwrap() {
-        let r = e2.seal(&SealedInner::AccountHello(AccountHello { name: b"Ada".to_vec(), device_count: 1, label: vec![] }));
+        let r = e2.seal(&SealedInner::AccountHello(AccountHello { name: b"Ada".to_vec(), device_count: 1, label: vec![], node_again: [7; 32] }));
         assert!(r.is_err(), "E sealed the account name though no digits were typed");
     }
 }

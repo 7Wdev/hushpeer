@@ -1,5 +1,5 @@
 #![no_main]
-//! Feeds arbitrary 408 B envelopes to a device that holds two established sessions (two devices
+//! Feeds arbitrary 400 B envelopes to a device that holds two established sessions (two devices
 //! of the peer account, M1b §15). Any input must be handled without a panic,
 //! and the session must still decrypt the next real message afterwards. As the envelope of a
 //! `Flow` frame (M3 §6.7), one that is not taken must leave the device as it was.
@@ -24,7 +24,7 @@ fn known(d: &Device) -> Known {
 struct Fixture {
     b_state: Vec<u8>,
     a_state: Vec<u8>,
-    next: [u8; 408],
+    next: [u8; 400],
 }
 
 fn fixture() -> &'static Fixture {
@@ -66,8 +66,8 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let (mut b, mut c) = (load(), load());
     let untouched = c.save();
     let mut rng = Drbg::new(2, "fuzz");
-    for (i, chunk) in data.chunks(408).enumerate() {
-        let mut e = [0u8; 408];
+    for (i, chunk) in data.chunks(400).enumerate() {
+        let mut e = [0u8; 400];
         e[..chunk.len()].copy_from_slice(chunk);
         let _ = b.deliver(10 + i as u64, &e, 10 + i as u64, &mut rng);
         b.tick(10 + i as u64);

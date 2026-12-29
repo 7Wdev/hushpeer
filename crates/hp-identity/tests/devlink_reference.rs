@@ -12,7 +12,7 @@
 use core::convert::Infallible;
 use std::collections::{HashMap, VecDeque};
 
-use hp_crypto::sha3_256;
+use hp_crypto::{sha3_256, SecretBytes, XWingSecretKey};
 use hp_identity::devlink::*;
 use hp_identity::devstate::{pack, pad_bodies};
 use hp_identity::IdentityError;
@@ -92,23 +92,43 @@ fn known(all: &[Scenario]) -> Known {
         Want::Bytes(b) => Some(b.clone()),
         Want::Hash(..) => None,
     });
-    let made = history(2, 6_000, 400).into_iter().chain(history(1, 200, 59_800));
+    let made = [history(2, 6_000, 400), history(1, 200, 59_800), history_long(2, 40), history_long(1, 6), history_long(1, 60)].into_iter().flatten();
     whole.chain(made).map(|p| (sha3_256(&p).to_vec(), p)).collect()
 }
 
 /// The reference's synthetic history, as `HistoryRecords` plaintexts packed greedily: the rows of
 /// `convs` conversations, then `messages` messages of `len` bytes in each, round-robin.
 fn history(convs: u8, messages: u64, len: usize) -> Vec<Vec<u8>> {
+    history_of(convs, messages, |_| len)
+}
+
+/// The reference's history with bodies longer than a record: 65 000 B, and 400 B in every third
+/// message.
+fn history_long(convs: u8, messages: u64) -> Vec<Vec<u8>> {
+    history_of(convs, messages, |i| if i % 3 == 2 { 400 } else { 65_000 })
+}
+
+/// What a `Message` of the reference's long histories holds of its body; the rest is one
+/// `MessageMore`.
+const FIRST_PART: usize = 61_000;
+
+fn history_of(convs: u8, messages: u64, len: impl Fn(u64) -> usize) -> Vec<Vec<u8>> {
     let rec = |kind, body: Vec<u8>| Record { kind, body: Zeroizing::new(body) };
     let (conv, sender) = (|c: u8| [0x70 + c; 16], |c: u8| [0xB0 + c; 32]);
     let mut recs: Vec<Record> = (0..convs).map(|c| rec(history_kind::CONVERSATION, [&conv(c)[..], &[1], &sender(c), &[0; 4]].concat())).collect();
     for i in 0..messages {
         for c in 0..convs {
+            let len = len(i);
             let mut body = format!("message {i} in conversation {c} ").into_bytes();
             body.resize(len, b'.');
             let sent = T0 * 1_000 - i * 1_000;
             let head = [&conv(c)[..], &(i * 16 + u64::from(c)).to_be_bytes(), &sender(c), &[0x11; 16], &sent.to_be_bytes(), &(sent + 50).to_be_bytes(), &[1, 2, 3, 0], &[0; 16], &i.to_be_bytes(), &(len as u32).to_be_bytes()].concat();
+            let more = body.split_off(len.min(FIRST_PART));
             recs.push(rec(history_kind::MESSAGE, [head, body].concat()));
+            if !more.is_empty() {
+                let at = (FIRST_PART as u32).to_be_bytes();
+                recs.push(rec(history_kind::MESSAGE_MORE, [&conv(c)[..], &(i * 16 + u64::from(c)).to_be_bytes(), &at, &more].concat()));
+            }
         }
     }
     let mut out = Vec::new();
@@ -309,6 +329,13 @@ fn replay(mut sc: Scenario, known: &Known) -> usize {
                 if st.from == "E" && !live.e.as_ref().unwrap().confirmed() {
                     digits(&sc, live.e.as_mut().unwrap(), inner.inner_type() == inner_type::ABORT);
                 }
+                if let SealedInner::AccountHello(hello) = &inner {
+                    // §2.7: E's node after a restart, from its device key and `resume_secret`
+                    let dik = XWingSecretKey::from_seed(SecretBytes::from_slice(sc.key("E", "dik_seed_E (fixed input)")).unwrap());
+                    let seed = live.e.as_ref().unwrap().resumable().node_seed(&dik);
+                    assert!(seed.expose_secret()[..] == *sc.key("E", "resume-node seed"), "{what}: the seed of E's node");
+                    assert_eq!(hello.node_again[..], *sc.key("E", "node_again"), "{what}: node_again");
+                }
                 let (me, peer, dir) = if st.from == "E" { (&mut live.e, &mut live.n, Dir::EToN) } else { (&mut live.n, &mut live.e, Dir::NToE) };
                 let m = me.as_mut().unwrap().seal(&inner).unwrap_or_else(|e| panic!("{what}: not sealed: {e:?}"));
                 assert_eq!(t.dir, dir as u8, "{what}: direction");
@@ -451,7 +478,7 @@ fn every_message_is_the_references() {
         println!("{}: {n} messages", seen.last().unwrap());
         made += n;
     }
-    assert_eq!(seen.len(), 24, "{seen:?}");
+    assert_eq!(seen.len(), 27, "{seen:?}");
     assert!(made > 600, "only {made} messages compared");
 }
 

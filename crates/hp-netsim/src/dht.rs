@@ -67,6 +67,12 @@ impl SimDhtStore {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).mutable.clear();
     }
 
+    /// How many peers are announced (BEP-5) on `ih` now: what any `get_peers` on it would answer
+    /// (M5a §9.2 M2, V10: none on a mailbox tag's `IH_held` or `IH_tag`).
+    pub fn announced(&self, ih: &[u8; 20]) -> usize {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).peers.get(ih).map_or(0, Vec::len)
+    }
+
     /// A point in the order of puts, for `lapse_items_put_before`.
     pub fn mark(&self) -> u64 {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).puts

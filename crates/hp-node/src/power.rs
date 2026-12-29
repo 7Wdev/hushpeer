@@ -41,6 +41,11 @@ impl PowerSnapshot {
 /// `hp-platform::PowerState` in the spec; here because the node owns the policy.
 pub trait PowerState: Send + Sync {
     fn snapshot(&self) -> PowerSnapshot;
+    /// The free disk space of the data folder's volume, in bytes, if the platform can tell it
+    /// (M5a §5.4: the mailbox storage takes at most 10 % of it). `None`: the platform cap alone.
+    fn free_disk_bytes(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A settable state (tests, `--sim-power`, desktops without battery information).

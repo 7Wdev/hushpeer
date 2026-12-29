@@ -61,7 +61,6 @@ fn render() -> String {
         let _ = writeln!(s, "invite_seed = {}", hex(seed.expose_secret()));
         let _ = writeln!(s, "invite_psk = {}", hex(x.psk.expose_secret()));
         let _ = writeln!(s, "invite_tag = {}", hex(&x.invite_tag));
-        let _ = writeln!(s, "reply_tag = {}", hex(&x.reply_tag));
         let _ = writeln!(s, "invite_knock = {}", hex(&x.knock));
         let _ = writeln!(s, "invite_dht_public = {}", hex(x.dht_public.as_bytes()));
         let _ = writeln!(s, "invite_onion_public = {}", hex(x.onion_public.as_bytes()));

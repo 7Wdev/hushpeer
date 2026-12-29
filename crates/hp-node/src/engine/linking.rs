@@ -32,8 +32,11 @@ pub(crate) struct Linking {
     /// Conversations copied by a history copy: their graph positions are rewritten once, when
     /// the copy ends.
     copied: BTreeSet<[u8; 32]>,
-    /// Own devices revoked since the last tick: a history copy to them ends.
+    /// Own devices revoked since the last tick: a history copy to them ends, and one from them.
     pub(crate) removed: Vec<[u8; 16]>,
+    /// For the start of the LAN links: this device was copying its history when it stopped, and the
+    /// new device looks for this identity, at this port ([`ELink::restore`]).
+    pub(crate) again: Option<(SecretBytes<32>, u16)>,
     /// The link manager holds this device's LAN identity (`Engine::sync_lan_hold`).
     lan_held: bool,
 }
@@ -116,6 +119,29 @@ pub(super) fn frame_route(plain: &[u8], has_account: bool) -> FrameRoute {
 }
 
 impl Engine {
+    /// At a start with an account, before the LAN links come up: a history copy that was under way
+    /// goes on, at whichever end this device is ([`crate::linkresume`]). A store that can't be read
+    /// there costs the copy, never the start.
+    pub(super) fn restore_copies(&mut self, now: u64) {
+        let Some(live) = self.live.as_mut() else { return };
+        let own = live.account.account_id;
+        match self.linking.e.restore(&mut live.store, &own, &live.account.device.dik, now) {
+            Ok(again) => self.linking.again = again,
+            Err(e) => trace(format_args!("devlink: copies not restored: {e:?}")),
+        }
+        match NLink::restore(&mut live.store, &own, now) {
+            Ok((n, outs)) => {
+                if n.is_some() || !outs.is_empty() {
+                    // their order is still E's, unless the copy had ended before
+                    self.linking.copied = crate::linkresume::in_copied(&live.store).unwrap_or_default().into_iter().collect();
+                }
+                self.linking.n = n;
+                self.dl_outs(outs, now);
+            }
+            Err(e) => trace(format_args!("devlink: the history copy was not restored: {e:?}")),
+        }
+    }
+
     /// The link commands of §8, and the refusals while a link is under way. `true` when `c` was
     /// one of them.
     pub(super) fn link_command(&mut self, id: CommandId, c: &Command, now: u64) -> bool {
@@ -173,6 +199,13 @@ impl Engine {
                 err(&self.ev, Some(id), ErrorKind::Busy, "a device link is under way");
             }
             Command::LinkDevice => {
+                // M5a §6.3 step 1: not while this device looks for its backups. The user can end
+                // the wait for an unlock here
+                self.unlock_for_blob(now);
+                if self.searching() {
+                    err(&self.ev, Some(id), ErrorKind::Restoring, "still looking for your backup");
+                    return true;
+                }
                 if self.live.is_none() || self.links.is_none() {
                     err(&self.ev, Some(id), ErrorKind::NoAccount, "no account");
                     return true;
@@ -194,7 +227,8 @@ impl Engine {
                 }
             }
             Command::JoinWithCode { code, label } => {
-                if self.live.is_some() {
+                // nor into the directory of an account that this device left (M5a §3.4)
+                if self.live.is_some() || self.left {
                     err(&self.ev, Some(id), ErrorKind::AlreadyExists, "an account exists");
                     return true;
                 }
@@ -366,8 +400,13 @@ impl Engine {
         }
         if let Some(live) = self.live.as_mut() {
             let own = live.account.account_id;
+            // by this device, and by an own manifest that came
+            self.linking.removed.append(&mut live.own_dropped);
             for d in std::mem::take(&mut self.linking.removed) {
                 outs.extend(self.linking.e.device_removed(&own, &d));
+                if let Some(n) = self.linking.n.as_mut() {
+                    outs.extend(n.device_removed(&d));
+                }
             }
             for d in std::mem::take(&mut live.own_seen) {
                 outs.extend(self.linking.e.seen_device(&own, &d));
@@ -418,6 +457,11 @@ impl Engine {
                             trace(format_args!("devlink: snapshot failed: {e:?}"));
                             queue.extend(self.linking.e.on_snapshot_failed(copy, &mut live.store, now));
                         }
+                    }
+                }
+                DlOut::Note(n) => {
+                    if let Some(live) = self.live.as_mut() {
+                        crate::devlink::note(&mut live.store, n);
                     }
                 }
                 DlOut::Publish { prekey } => self.publish_link(&prekey, now),
@@ -490,7 +534,7 @@ impl Engine {
         for k in todo {
             match live.dev.setup(&k, None, now, &mut *self.plat.rng) {
                 Ok(evs) => {
-                    live.emit_rows(&k.account, evs, now);
+                    live.emit_rows(&k.account, evs);
                 }
                 Err(e) => trace(format_args!("devlink: no session set up with a device: {e:?}")),
             }
@@ -530,6 +574,8 @@ impl Engine {
             let own = live.account.account_id;
             live.id_missed.retain(|(a, d, ..)| a != &own || d != &r.device_id);
         }
+        // M5a §6.1: the manifest's version is in the backup, and the new device waits for this post
+        live.backup_changed();
         live.dirty = true;
         // the new device is an own device now: hp-net's list of devices has it (6b's repair)
         self.net_sync();
@@ -720,15 +766,19 @@ mod tests {
     fn whole_set_ups(s: &Store) -> Vec<Vec<u8>> {
         let mut st = s.conn().prepare("SELECT to_device, envelope FROM outbox WHERE to_device IS NOT NULL").unwrap();
         let rows: Vec<(Vec<u8>, Vec<u8>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|x| x.unwrap()).collect();
-        /// By device and object id: how many fragments there are, and those found.
-        type Parts = std::collections::BTreeMap<(Vec<u8>, [u8; 8]), (u8, std::collections::BTreeSet<u8>)>;
+        /// By device and object id: how many fragments there are, as the first says, and those found.
+        type Parts = std::collections::BTreeMap<(Vec<u8>, [u8; 8]), (usize, std::collections::BTreeSet<u8>)>;
         let mut parts = Parts::new();
         for (d, e) in rows {
             if let Ok(hp_wire::session::Envelope::Fragment(f)) = hp_wire::session::Envelope::decode(&e) {
-                parts.entry((d, f.object_id)).or_insert((f.count, Default::default())).1.insert(f.index);
+                let p = parts.entry((d, f.object_id)).or_default();
+                p.1.insert(f.index());
+                if let hp_wire::session::FragmentPart::First { list, .. } = &f.part {
+                    p.0 = list.len() + 1;
+                }
             }
         }
-        parts.into_iter().filter(|(_, (n, got))| usize::from(*n) == got.len()).map(|((d, _), _)| d).collect()
+        parts.into_iter().filter(|(_, (n, got))| *n == got.len()).map(|((d, _), _)| d).collect()
     }
 
     /// N with E and a third own device, both still to be set up: its engine, just started.
@@ -792,15 +842,15 @@ mod tests {
         }
     }
 
-    /// The set-ups and a revocation's manifest (R1) can wait for the same commit. Each keeps its own
-    /// rows over a failed one, for its own reason, and both are written once, the set-ups first:
-    /// the manifest is sealed in the sessions they make.
+    /// The set-ups and a revocation's manifest (R1) can wait for the same commit, over failed ones.
+    /// Both are written once, the set-ups first: the manifest is sealed in the sessions they make.
+    /// What else was in that commit comes after them.
     #[test]
     fn set_ups_and_a_revocations_manifest_wait_for_the_same_commit() {
         let now = 1_800_000_060_000;
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let (mut eng, _, _, own, devices) = n_with_two_to_set_up(now, &rt);
-        tick_with_a_failed_commit(&mut eng, now);
+        eng.open_link_sessions(now);
         // as a revocation leaves it: the manifest marked, its key set held
         let live = eng.live.as_mut().unwrap();
         let v = account::load_manifest(&live.store, &own).unwrap().unwrap().0.version;
@@ -809,21 +859,25 @@ mod tests {
         live.publish_manifest(now, &mut hp_crypto::test_rng::TestRng::seeded(5));
         let waiting = |eng: &Engine| {
             let l = eng.live.as_ref().unwrap();
-            let keys = |r: &[OutRow]| r.iter().map(|r| (r.to_device, r.envelope)).collect::<Vec<_>>();
-            (keys(&l.link_rows), keys(&l.manifest_rows))
+            l.unwritten.as_ref().map(|s| (s.kept_rows, keys(&s.out)))
         };
-        let first = waiting(&eng);
+        fn keys(r: &[OutRow]) -> Vec<(Option<[u8; 16]>, [u8; ENVELOPE_LEN])> {
+            r.iter().map(|r| (r.to_device, r.envelope)).collect()
+        }
+        let l = eng.live.as_mut().unwrap();
+        let first = (keys(&l.link_rows), keys(&l.manifest_rows));
         assert!(!first.0.is_empty() && !first.1.is_empty(), "control: both wait");
-        for k in 1..4 {
-            // what else was in that commit is not kept with them
-            eng.live.as_mut().unwrap().send_obj(&own, ctype::PREKEY, vec![1], now, &mut hp_crypto::test_rng::TestRng::seeded(k));
-            assert!(!eng.live.as_ref().unwrap().out.is_empty(), "control: another row");
+        l.send_obj(&own, ctype::PREKEY, vec![1], now, &mut hp_crypto::test_rng::TestRng::seeded(1));
+        let all: Vec<_> = first.0.iter().chain(&first.1).copied().chain(keys(&l.out)).collect();
+        let kept = first.0.len() + first.1.len();
+        assert!(all.len() > kept, "control: another row");
+        for k in 0..4 {
             tick_with_a_failed_commit(&mut eng, now + k * 1_000);
-            assert!(waiting(&eng) == first, "the same rows, each kind in its place, after failure {k}");
+            assert!(waiting(&eng) == Some((kept, all.clone())), "the same rows, each kind in its place, after failure {k}");
         }
         eng.live.as_mut().unwrap().dirty = true;
         eng.commit_and_release();
-        assert!(waiting(&eng) == (vec![], vec![]));
+        assert!(waiting(&eng).is_none());
         let live = eng.live.as_ref().unwrap();
         assert!(!live.aks_held);
         let (mark, sessions, rows) = set_ups(&live.store);
@@ -1091,6 +1145,51 @@ mod lan_hold_tests {
         assert!(changes(&mut e.eng, &a, e.now), "both are over");
     }
 
+    /// The stand-in, 8116574800: what comes on the link of a copy waits while the storage is blocked,
+    /// whatever a stranger sends meanwhile, and the copy ends as it would have. So does what comes to
+    /// a device that is being linked. A frame of any other link is not kept.
+    #[test]
+    fn a_copy_goes_on_after_a_blocked_storage_and_a_strangers_frames() {
+        let rt = runtime();
+        let mut e = e_at(Stage::Copy, &rt, NEVER);
+        let frame = |id: u64, b: Vec<u8>| EngineInput::Link(LinkEvent::Frame { id, plain: Frame::Control(b).encode(FrameSize::M).unwrap().into_boxed_slice().try_into().unwrap() });
+        let fails = |eng: &Engine, on: bool| eng.live.as_ref().unwrap().store.conn().execute_batch(&format!("PRAGMA query_only = {}", u8::from(on))).unwrap();
+        let commit = |eng: &mut Engine| {
+            eng.live.as_mut().unwrap().dirty = true;
+            eng.commit_and_release();
+        };
+        e.eng.commit_and_release();
+        assert_eq!(e.eng.linking.e.links(), vec![e.link], "control: the copy is open");
+        fails(&e.eng, true);
+        commit(&mut e.eng);
+        let kept = |eng: &Engine| eng.live.as_ref().unwrap().kept_inputs();
+        let other = e.link + 1_000;
+        for _ in 0..300 {
+            e.eng.input(frame(other, vec![hp_wire::devlink::CHANNEL_DEVLINK, 1, 2, 3]));
+        }
+        assert_eq!(kept(&e.eng), 0);
+        let ack = std::mem::take(&mut e.ack);
+        let n = ack.len();
+        for b in ack {
+            e.eng.input(frame(e.link, b));
+        }
+        assert!(n > 0 && kept(&e.eng) == n && !e.eng.linking.e.links().is_empty(), "the last answer waits");
+        // this device as the one that is linked
+        let mut p = Pair::new(1, 10, HISTORY_TXN_RECORDS);
+        p.run();
+        let l = p.n.link().expect("control: N's link is up");
+        assert_ne!(l, e.link);
+        e.eng.linking.n = Some(p.n);
+        e.eng.input(frame(l, vec![hp_wire::devlink::CHANNEL_DEVLINK, 1, 2, 3]));
+        e.eng.input(frame(l + 1_000, vec![hp_wire::devlink::CHANNEL_DEVLINK, 1, 2, 3]));
+        assert_eq!(kept(&e.eng), n + 1);
+        e.eng.linking.n = None;
+        fails(&e.eng, false);
+        commit(&mut e.eng);
+        assert!(e.eng.linking.e.links().is_empty(), "the copy is over");
+        drop(e.rx);
+    }
+
     fn n_engine(name: &str, now: u64, rt: &tokio::runtime::Runtime, rotation: Duration) -> (Engine, Rx) {
         let dir = std::env::temp_dir().join(format!("hp-node-hold-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1331,9 +1430,12 @@ mod revoke_race_tests {
         let r = x.r;
         assert!(x.lists(&n) && x.lists(&r), "control: linked, not removed yet");
         // E has a session with neither: the third device missed the new manifest, the new one
-        // got it with its link
+        // got it with its link. Bob's devices are not known here: it is due to whichever his first
+        // manifest names (M5a §6.3 step 3)
+        let (bob, unknown) = ([0xB0; 32], account::DEVICES_UNKNOWN);
         let marks = crate::forward::identity_due(x.eng.live.as_ref().unwrap().store.conn(), &|_, _| true).unwrap();
-        assert_eq!(marks, vec![(x.own, r, hp_wire::session::ctype::MANIFEST, 0), (x.own, r, hp_wire::session::ctype::PREKEY, 0)]);
+        let (m, p) = (hp_wire::session::ctype::MANIFEST, hp_wire::session::ctype::PREKEY);
+        assert_eq!(marks, vec![(x.own, r, m, 0), (x.own, r, p, 0), (bob, unknown, m, 0), (bob, unknown, p, 0)]);
         let linked = x.manifest();
         x.signed();
         x.ticks();
@@ -1347,6 +1449,21 @@ mod revoke_race_tests {
         assert!(x.has(|e| matches!(e, Event::DeviceRevoked { device, .. } if device.0 == r)), "{:?}", x.log);
         assert!(!x.lists(&r) && x.manifest().revoked.contains(&r) && x.lists(&n));
         assert!(!x.has(|e| matches!(e, Event::LinkFailed { .. })), "{:?}", x.log);
+    }
+
+    /// M5a §6.1: a link changes the backup (the manifest's floor), and the new device leaves that
+    /// post to this one: it is looked at right after the commit point, not an hour later.
+    #[test]
+    fn a_link_is_looked_at_for_the_backup_at_once() {
+        let rt = runtime();
+        let mut x = Race::new(&rt);
+        let live = x.eng.live.as_mut().unwrap();
+        live.backup_dirty = false;
+        *live.poster.looks() = false;
+        x.stored();
+        assert!(x.added().is_some(), "the commit point");
+        let live = x.eng.live.as_mut().unwrap();
+        assert!(live.backup_dirty && *live.poster.looks());
     }
 
     /// The new device itself is removed right after it was linked, its copy still open: the copy

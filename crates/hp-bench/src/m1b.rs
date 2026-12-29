@@ -76,7 +76,7 @@ pub fn run(base: &Path) {
     let bob = Bob { dik: XWingSecretKey::from_seed(SecretBytes::from_array([2; 32])), spk: XwhSecretKey::from_seed(SecretBytes::from_array([3; 32])), a_dik: a_dik.public_key() };
     let spk_pub = bob.spk.public_key();
     let dik_pub = bob.dik.public_key();
-    let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &spk_pub, dik_b: &dik_pub, psk: None, body: None };
+    let to = SetupTo { mode: SetupMode::Contact, peer_account: [2; 32], peer_device: [2; 16], spk_id: 1, spk: &spk_pub, dik_b: &dik_pub, psk: None, body: None, number: 1, known: 0 };
 
     // ---- setup, both sides
     let mut last_setup = Vec::new();
@@ -169,6 +169,7 @@ pub fn run(base: &Path) {
     row("hint lookup, 2000 sessions", format!("{:.1} M/s", 1.0 / per), "higher is better");
 
     // ---- text message: encrypt / decrypt including the database write
+    cover();
     text_with_db(base, &mut rng);
 
     // ---- incremental ML-KEM (O2)
@@ -201,10 +202,32 @@ fn known(d: &Device) -> Known {
 
 /// Commits as the node will: `hp_session::store::commit` (sealed engine state and outbox in one
 /// transaction, then the key-deletion checkpoint policy), then releases the outbox.
-fn commit(store: &mut Store, dev: &mut Device, out: &[[u8; 408]], now_ms: u64, rng: &mut TestRng) -> usize {
+fn commit(store: &mut Store, dev: &mut Device, out: &[[u8; hp_wire::consts::ENVELOPE_LEN]], now_ms: u64, rng: &mut TestRng) -> usize {
     let n = hp_session::store::commit(store, dev, out, now_ms, rng).unwrap();
     let _ = hp_session::store::release(store).unwrap();
     n
+}
+
+/// The cover (M1b §6.7): a bundle's when it is built, one that fits, one that doesn't, and the table of a
+/// device's own tags, which is made once a day.
+fn cover() {
+    use hp_crypto::{tag, CoverKey, TagKind};
+    let (key, dev) = (SecretBytes::from_array([7; 32]), [8u8; 16]);
+    let tags = [[1; 8], [2; 8], [3; 8], [4; 8], [5; 8]];
+    let k = CoverKey::device(&key, &dev, 20_446);
+    let env = [9u8; hp_wire::consts::ENVELOPE_LEN];
+    let p = k.cover(&tags, &env);
+    let other = CoverKey::device(&key, &dev, 20_447);
+    let us = |f: &mut dyn FnMut()| med_us(2_000, 9, f);
+    row("cover an envelope", format!("{:.2} µs", us(&mut || _ = std::hint::black_box(k.cover(&tags, &env)))), "lower is better");
+    row("take a cover off", format!("{:.2} µs", us(&mut || _ = std::hint::black_box(k.uncover(&tags, &p)))), "lower is better");
+    row("a cover that doesn't fit", format!("{:.2} µs", us(&mut || _ = std::hint::black_box(other.uncover(&tags, &p)))), "lower is better");
+    let table = || {
+        for e in 0..35u64 {
+            std::hint::black_box((tag(&key, TagKind::Device(&dev), e), CoverKey::device(&key, &dev, e), tag(&key, TagKind::Account, e), CoverKey::account(&key, e)));
+        }
+    };
+    row("own tags and covers of 35 days", format!("{:.0} µs", med_us(50, 9, table)), "lower is better; once a day");
 }
 
 fn text_with_db(base: &Path, rng: &mut TestRng) {
@@ -223,7 +246,7 @@ fn text_with_db(base: &Path, rng: &mut TestRng) {
     b.known = vec![known(&a)];
     let mut ra = TestRng::seeded(1);
     let mut rb = TestRng::seeded(2);
-    let emits = |ev: Vec<Event>| -> Vec<[u8; 408]> { ev.into_iter().filter_map(|e| if let Event::Emit { envelope, .. } = e { Some(envelope) } else { None }).collect() };
+    let emits = |ev: Vec<Event>| -> Vec<[u8; hp_wire::consts::ENVELOPE_LEN]> { ev.into_iter().filter_map(|e| if let Event::Emit { envelope, .. } = e { Some(envelope) } else { None }).collect() };
     let mut tag = 0u64;
     for e in emits(a.setup(&known(&b), None, 0, &mut ra).unwrap()) {
         tag += 1;

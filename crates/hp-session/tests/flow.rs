@@ -8,7 +8,7 @@ use hp_wire::consts::{FRAGMENT_OBJECTS_MAX, HELD_ENVELOPES_MAX};
 use hp_wire::session::{ctype, ContentObject, Envelope};
 
 const B: [u8; 32] = [0xB; 32];
-type Env = [u8; 408];
+type Env = [u8; 400];
 
 fn dev(i: u8, account: u8) -> Device {
     Device::new([account; 32], [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([i ^ 0x55; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([i ^ 0xAA; 32])))
@@ -128,7 +128,7 @@ fn a_chunk_is_taken_only_after_its_message_and_only_if_it_opens() {
     let before = state(&mut w.b);
     for (n, c) in chunks.iter().enumerate() {
         let mut bad = *c;
-        bad[407] ^= 1;
+        bad[399] ^= 1;
         assert_eq!(result(&w.b.deliver_flow(5100 + n as u64, &bad, 6, &mut w.rb)), "undecryptable");
     }
     assert_eq!(state(&mut w.b), before);
@@ -172,4 +172,101 @@ fn frames_of_strangers_take_no_room() {
         }
     }
     assert_eq!(state(&mut w.b), before);
+}
+
+/// M4 §15.15: a link's binding in a `Flow` frame goes to one device, as a control object that is in no
+/// message graph: one that is dropped is missed by nobody. In a bundle it is in the graph, as ever.
+#[test]
+fn a_binding_on_a_link_is_in_no_graph() {
+    const A: [u8; 32] = [0xA; 32];
+    let mut w = world(5, true);
+    let c = |v: u8| ContentObject { ctype: ctype::LINK_BINDING, sent_ms: 5, parents: vec![], payload: [&[1][..], &[v; 16]].concat() };
+    // A's session is established once B has said something
+    assert!(!w.a.sends_on_link(&B, &[2; 16]));
+    assert!(w.a.send_binding_to(&B, &[2; 16], c(1).payload.clone(), 5, &mut w.ra).unwrap().is_empty(), "no session is started for it");
+    for e in emits(&w.b.send_content(&A, &text(3, 5), 3, &mut w.rb).unwrap()) {
+        w.a.deliver(900, &e, 4, &mut w.ra);
+    }
+    assert!(w.a.sends_on_link(&B, &[2; 16]) && !w.a.sends_on_link(&B, &[3; 16]) && !w.a.sends_on_link(&A, &[1; 16]));
+    let nodes = |d: &Device, acc: &[u8; 32]| d.graphs.get(acc).map_or(0, |g| g.nodes.len());
+    let before = (nodes(&w.a, &B), nodes(&w.b, &A));
+    let dropped = emits(&w.a.send_binding_to(&B, &[2; 16], c(1).payload.clone(), 5, &mut w.ra).unwrap());
+    assert_eq!(dropped.len(), 1);
+    let sent = emits(&w.a.send_binding_to(&B, &[2; 16], c(2).payload.clone(), 6, &mut w.ra).unwrap());
+    let ev = w.b.deliver_flow(901, &sent[0], 7, &mut w.rb);
+    assert_eq!((result(&ev), msgs(&ev)), ("ok", 0));
+    let got: Vec<_> = ev.iter().filter_map(|e| if let Event::Control { account, device, ctype, payload, .. } = e { Some((*account, *device, *ctype, payload.0.to_vec())) } else { None }).collect();
+    assert_eq!(got, vec![(A, [1; 16], ctype::LINK_BINDING, c(2).payload.clone())]);
+    assert_eq!((nodes(&w.a, &B), nodes(&w.b, &A)), before);
+    // the next message names nothing that B misses
+    for (i, e) in emits(&w.a.send_content(&B, &text(8, 5), 8, &mut w.ra).unwrap()).iter().enumerate() {
+        assert_eq!(msgs(&w.b.deliver(910 + i as u64, e, 9, &mut w.rb)), 1);
+    }
+    assert!(w.b.graphs[&A].gaps().is_empty());
+    // in a bundle it is a message as before, also in a `Flow` frame's stead
+    let ev = w.a.send_content(&B, &c(3), 10, &mut w.ra).unwrap();
+    assert_eq!(msgs(&ev), 1);
+    let ev = w.b.deliver(920, &emits(&ev)[0], 11, &mut w.rb);
+    assert_eq!(msgs(&ev), 1);
+    // nothing but a contact's binding goes this way
+    assert!(w.a.send_binding_to(&B, &[2; 16], text(12, 5).payload.clone(), 12, &mut w.ra).is_err());
+    assert!(w.a.send_binding_to(&A, &[1; 16], c(4).payload.clone(), 12, &mut w.ra).is_err());
+}
+
+/// The two kinds of binding are told apart by what is in them, not by the way they came: who carries
+/// one, or got one for another link, can put it into the other form (M4 §15.15). Taken by the way it
+/// came, a binding from a link would enter B's graph in a bundle and A would miss it for good, and
+/// one from a bundle would not enter it on a link and B would.
+#[test]
+fn a_binding_that_changes_its_way_leaves_no_gap() {
+    const A: [u8; 32] = [0xA; 32];
+    let mut w = world(6, true);
+    let value = [&[1][..], &[7; 16]].concat();
+    for e in emits(&w.b.send_content(&A, &text(3, 5), 3, &mut w.rb).unwrap()) {
+        w.a.deliver(900, &e, 4, &mut w.ra);
+    }
+    // made for a link, and passed on in a bundle
+    let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: 5, parents: vec![], payload: value.clone() };
+    let e = emits(&w.a.send_binding_to(&B, &[2; 16], value, 5, &mut w.ra).unwrap());
+    let ev = w.b.deliver(901, &e[0], 6, &mut w.rb);
+    assert_eq!((result(&ev), msgs(&ev)), ("ok", 0));
+    for e in emits(&w.b.send_content(&A, &text(8, 5), 8, &mut w.rb).unwrap()) {
+        w.a.deliver(902, &e, 9, &mut w.ra);
+    }
+    assert!(w.a.graphs[&B].gaps().is_empty(), "A misses nothing");
+    // made for a bundle, and passed on on a link
+    let e = emits(&w.a.send_content(&B, &c, 10, &mut w.ra).unwrap());
+    let ev = w.b.deliver_flow(903, &e[0], 11, &mut w.rb);
+    assert_eq!((result(&ev), msgs(&ev)), ("ok", 1));
+    for e in emits(&w.a.send_content(&B, &text(12, 5), 12, &mut w.ra).unwrap()) {
+        w.b.deliver(904, &e, 13, &mut w.rb);
+    }
+    assert!(w.b.graphs[&A].gaps().is_empty(), "B misses nothing");
+}
+
+/// Which session a hint names, and whether that one opens the envelope: asked of a frame on a link
+/// that nothing has proven, before anything is tried (M4 §15.15). Asking changes nothing.
+#[test]
+fn a_hint_names_one_session_and_only_that_one_is_asked() {
+    let mut w = world(7, true);
+    let e = emits(&w.a.send_content(&B, &text(5, 5), 5, &mut w.ra).unwrap())[0];
+    let before = state(&mut w.b);
+    assert_eq!(w.b.hint_opens(&e), Some(true));
+    // the hint of a session of B's, on what that session doesn't open
+    let mut junk = e;
+    junk[9..].iter_mut().for_each(|b| *b ^= 0x5A);
+    assert_eq!(w.b.hint_opens(&junk), Some(false));
+    // a hint that names none: also if a session would open the rest
+    let mut none = e;
+    none[1..9].iter_mut().for_each(|b| *b ^= 0x5A);
+    assert_eq!(w.b.hint_opens(&none), None);
+    assert_eq!((w.b.hint_opens(&[]), w.b.hint_opens(&e[..399])), (None, None));
+    assert_eq!(state(&mut w.b), before);
+    // once read, its hint names nothing any more
+    assert_eq!(result(&w.b.deliver_flow(900, &e, 6, &mut w.rb)), "ok");
+    assert_eq!(w.b.hint_opens(&e), None);
+    // a fragment has no hint
+    let k = known(&w.b);
+    let f = emits(&w.a.setup(&k, None, 7, &mut w.ra).unwrap())[0];
+    assert_eq!(w.b.hint_opens(&f), None);
 }

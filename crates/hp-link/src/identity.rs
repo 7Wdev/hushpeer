@@ -32,6 +32,25 @@ pub fn node_id_from_spki(spki: &[u8]) -> Option<NodeId> {
     Some(k)
 }
 
+/// The node id of [`NodeIdentity::from_seed`].
+pub fn node_id_of(seed: &SecretBytes<32>) -> Result<NodeId, IdentityError> {
+    ed_of(&crate::tls::provider(), seed).map(|(pk, _)| pk)
+}
+
+/// The Ed25519 key of an RFC 8032 secret key: the node id, and the key for TLS.
+fn ed_of(provider: &rustls::crypto::CryptoProvider, seed: &SecretBytes<32>) -> Result<(NodeId, Arc<CertifiedKey>), IdentityError> {
+    let mut der = Zeroizing::new(Vec::with_capacity(48));
+    der.extend_from_slice(&PKCS8_ED25519);
+    der.extend_from_slice(seed.expose_secret());
+    let key = provider
+        .key_provider
+        .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der.to_vec())))
+        .map_err(|_| IdentityError)?;
+    let spki = key.public_key().ok_or(IdentityError)?.to_vec();
+    let ed_pk = node_id_from_spki(&spki).ok_or(IdentityError)?;
+    Ok((ed_pk, Arc::new(CertifiedKey::new(vec![CertificateDer::from(spki)], key))))
+}
+
 /// One generation of the node identity. Secret; not `Clone`, not `Debug` beyond the name.
 pub struct NodeIdentity {
     pub generation: u32,
@@ -54,19 +73,15 @@ impl NodeIdentity {
     /// A fresh pair from independent randomness.
     pub fn generate(generation: u32, created_ms: u64, provider: &rustls::crypto::CryptoProvider, rng: &mut dyn CryptoRng) -> Result<Self, IdentityError> {
         let r_ed = SecretBytes::<32>::random(rng);
-        let r_x = SecretBytes::<32>::random(rng);
-        let seed_ed = derive_key::<32>(&labels::LINK_NODE_ED, r_ed.expose_secret());
-        let seed_x = derive_key::<32>(&labels::LINK_NODE_X, r_x.expose_secret());
-        let mut der = Zeroizing::new(Vec::with_capacity(48));
-        der.extend_from_slice(&PKCS8_ED25519);
-        der.extend_from_slice(seed_ed.expose_secret());
-        let key = provider
-            .key_provider
-            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der.to_vec())))
-            .map_err(|_| IdentityError)?;
-        let spki = key.public_key().ok_or(IdentityError)?.to_vec();
-        let ed_pk = node_id_from_spki(&spki).ok_or(IdentityError)?;
-        let certified = Arc::new(CertifiedKey::new(vec![CertificateDer::from(spki)], key));
+        Self::from_seed(generation, created_ms, provider, &derive_key::<32>(&labels::LINK_NODE_ED, r_ed.expose_secret()), rng)
+    }
+
+    /// The Ed25519 key is `seed` (an RFC 8032 secret key), the same every time, the X25519 key
+    /// fresh. A device that restarted during a device link's history copy is found again by the
+    /// new device, which it told the node id (M5a §2.7).
+    pub fn from_seed(generation: u32, created_ms: u64, provider: &rustls::crypto::CryptoProvider, seed: &SecretBytes<32>, rng: &mut dyn CryptoRng) -> Result<Self, IdentityError> {
+        let (ed_pk, certified) = ed_of(provider, seed)?;
+        let seed_x = derive_key::<32>(&labels::LINK_NODE_X, SecretBytes::<32>::random(rng).expose_secret());
         Ok(Self { generation, created_ms, ed_pk, certified, x: X25519Secret::from_seed(seed_x) })
     }
 
@@ -85,5 +100,22 @@ impl NodeIdentity {
     /// The X25519 half (HLink, M6).
     pub fn x25519_public(&self) -> [u8; 32] {
         self.x.public()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Python reference's values (`reference/vectors/m5a-devlink.kat`, "resume-node seed" and
+    /// "node_again" of the first scenario): the seed is the Ed25519 secret key itself.
+    #[test]
+    fn the_node_of_a_seed_is_the_references() {
+        let hex = |s: &str| -> [u8; 32] { core::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()) };
+        let seed = SecretBytes::from_slice(&hex("f9dd07d19828add459cc86d6df8528b4c8d95cb8d8feb7eb8eca714a97fee46f")).unwrap();
+        let node = hex("8a87f311f5b0ba25fb2300ab87973d796bb34df42f5a8a502d926a3f9c491be7");
+        assert_eq!(node_id_of(&seed).unwrap(), node);
+        let id = NodeIdentity::from_seed(0, 0, &crate::tls::provider(), &seed, &mut hp_crypto::test_rng::TestRng::seeded(1)).unwrap();
+        assert_eq!(*id.node_id(), node);
     }
 }

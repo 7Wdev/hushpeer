@@ -48,7 +48,7 @@ fn offer() -> DeviceOffer {
 
 fn inners() -> Vec<(&'static str, SealedInner)> {
     vec![
-        ("devlink_in_account_hello", SealedInner::AccountHello(AccountHello { name: b"Ada".to_vec(), device_count: 2, label: b"work laptop".to_vec() })),
+        ("devlink_in_account_hello", SealedInner::AccountHello(AccountHello { name: b"Ada".to_vec(), device_count: 2, label: b"work laptop".to_vec(), node_again: [7; 32] })),
         ("devlink_in_join_answer", SealedInner::JoinAnswer(JoinAnswer { accept: true, label: b"phone".to_vec() })),
         ("devlink_in_join_decline", SealedInner::JoinAnswer(JoinAnswer { accept: false, label: vec![] })),
         ("devlink_in_device_offer", SealedInner::DeviceOffer(Box::new(offer()))),
@@ -257,7 +257,7 @@ fn inner_golden_and_round_trips() {
         assert!(SealedInner::decode(&t).is_err(), "{name}: trailing byte");
         assert!(SealedInner::decode(&data[..data.len() - 1]).is_err(), "{name}: truncated");
     }
-    assert_eq!(SealedInner::AccountHello(AccountHello { name: vec![], device_count: 1, label: vec![] }).encode().unwrap().len(), 100);
+    assert_eq!(SealedInner::AccountHello(AccountHello { name: vec![], device_count: 1, label: vec![], node_again: [7; 32] }).encode().unwrap().len(), 132);
     assert_eq!(SealedInner::JoinAnswer(JoinAnswer { accept: true, label: vec![] }).encode().unwrap().len(), 35);
     assert_eq!(SealedInner::DeviceOffer(Box::new(offer())).encode().unwrap().len(), DEVICE_OFFER_PLAIN_LEN);
     assert_eq!(DEVICE_OFFER_PLAIN_LEN, 10_085);
@@ -266,7 +266,7 @@ fn inner_golden_and_round_trips() {
         assert_eq!(m.encoded_len(), m.encode().unwrap().len(), "{name}");
     }
     // nothing the user typed is printed
-    let dbg = format!("{:?}", SealedInner::AccountHello(AccountHello { name: b"Ada Lovelace".to_vec(), device_count: 2, label: b"work laptop".to_vec() }));
+    let dbg = format!("{:?}", SealedInner::AccountHello(AccountHello { name: b"Ada Lovelace".to_vec(), device_count: 2, label: b"work laptop".to_vec(), node_again: [7; 32] }));
     assert!(!dbg.contains("Lovelace") && !dbg.contains("laptop") && !dbg.contains("65"), "{dbg}");
     assert!(dbg.contains("name_len: 12") && dbg.contains("device_count: 2") && dbg.contains("label_len: 11"), "{dbg}");
     let dbg = format!("{:?}", JoinAnswer { accept: true, label: b"kitchen tablet".to_vec() });
@@ -302,7 +302,7 @@ fn inner_rejections() {
     assert!(SealedInner::HistorySeek([0; 16]).encode().is_err());
     assert_eq!(format!("{:?}", SealedInner::HistorySeek(pat(0x5A))), "HistorySeek(..)");
     // AccountHello: device count, name padding, label length
-    let good = enc(SealedInner::AccountHello(AccountHello { name: b"Ada".to_vec(), device_count: 2, label: b"x".to_vec() }));
+    let good = enc(SealedInner::AccountHello(AccountHello { name: b"Ada".to_vec(), device_count: 2, label: b"x".to_vec(), node_again: [7; 32] }));
     for c in [0u8, 9] {
         let mut v = good.clone();
         v[66] = c;
@@ -314,9 +314,15 @@ fn inner_rejections() {
     let mut v = good.clone();
     v[67] = 33;
     assert_eq!(kind(&v), ErrorKind::OutOfRange(Field::DeviceLabel));
-    assert!(SealedInner::AccountHello(AccountHello { name: vec![1; 65], device_count: 1, label: vec![] }).encode().is_err());
-    assert!(SealedInner::AccountHello(AccountHello { name: vec![], device_count: 1, label: vec![1; 33] }).encode().is_err());
+    assert!(SealedInner::AccountHello(AccountHello { name: vec![1; 65], device_count: 1, label: vec![], node_again: [7; 32] }).encode().is_err());
+    assert!(SealedInner::AccountHello(AccountHello { name: vec![], device_count: 1, label: vec![1; 33], node_again: [7; 32] }).encode().is_err());
     // JoinAnswer: accept byte, a declining answer carries no label
+    // the node id after a restart: never zero
+    assert!(SealedInner::AccountHello(AccountHello { name: vec![], device_count: 1, label: vec![], node_again: [0; 32] }).encode().is_err());
+    let mut v = good.to_vec();
+    let at = v.len() - 32;
+    v[at..].fill(0);
+    assert!(SealedInner::decode(&v).is_err());
     let mut v = enc(SealedInner::JoinAnswer(JoinAnswer { accept: true, label: vec![] }));
     v[1] = 2;
     assert_eq!(kind(&v), ErrorKind::OutOfRange(Field::DevlinkAccept));

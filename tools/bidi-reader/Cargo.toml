@@ -1,0 +1,12 @@
+[package]
+name = "bidi-reader-tools"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# On its own, outside the app's workspace: these programs only prepare training text.
+[workspace]
+
+[dependencies]
+hushpeer-core = { path = "../../crates/hushpeer-core" }

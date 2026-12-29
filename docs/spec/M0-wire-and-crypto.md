@@ -164,7 +164,7 @@ Use: HKDF inside handshakes and ratchets only; `derive_key` for everything else 
 
 - `enum TagKind<'a> { Device(&'a [u8; 16]), Mailbox, Group }`.
 - `tag(key: &SecretBytes<32>, kind: TagKind, epoch: u64) -> [u8; 8]` = `BLAKE3_keyed(key, code ‖ ctx ‖ u64_be(epoch))[0..8]`, with `code` = ASCII `"dev"` (3 B), `"mbox"` (4 B) or `"grp"` (3 B), and `ctx` = the 16 B `device_id` for `Device` and empty otherwise. The caller computes `epoch = unix_seconds / 86400` (`TAG_EPOCH`).
-- Constant tags (§5.3, §5.5): `invite_tag(seed)`, `reply_tag(seed)` = `derive_key::<32>(label, seed)[0..8]` with the labels of §5.2. The recovery tag is M1.
+- Constant tags (§5.3, §5.5): `invite_tag(seed)`, `reply_tag(reply_key)` = `derive_key::<32>(label, key)[0..8]` with the labels of §5.2. The recovery tag is M1.
 
 ### 2.10 Argon2id
 
@@ -304,14 +304,14 @@ Form `hushpeer/v1/<module>/<purpose>`. All live in `hp_crypto::labels`. M1 label
 | `PRESENCE_SEAL` | `hushpeer/v1/net/presence-seal` | `addr_key ‖ u64_be(presence_epoch)` | 32 B XChaCha20-Poly1305 key | M0 |
 | `INVITE_PSK` | `hushpeer/v1/invite/psk` | `invite_seed` | 32 B | M1 |
 | `INVITE_TAG` | `hushpeer/v1/invite/tag` | `invite_seed` | first 8 B = `invite_tag` | M1 |
-| `INVITE_REPLY` | `hushpeer/v1/invite/reply` | `invite_seed` | first 8 B = `reply_tag` | M1 |
+| `INVITE_REPLY` | `hushpeer/v1/invite/reply` | `reply_key` (M1a §6.6; `invite_seed` for single-use links before the cover, 2026-12-24) | first 8 B = `reply_tag` | M1 |
 | `INVITE_KNOCK` | `hushpeer/v1/invite/knock` | `invite_seed` | 20 B DHT infohash | M1 |
 | `INVITE_DHT` | `hushpeer/v1/invite/dht` | `invite_seed` | 32 B Ed25519 seed | M1 |
 | `INVITE_ONION` | `hushpeer/v1/invite/onion` | `invite_seed` | 32 B Ed25519 seed | M1 |
 | `INVITE_BUNDLE` | `hushpeer/v1/invite/bundle` | `invite_seed` | 32 B XChaCha20-Poly1305 key | M1 |
 | `INVITE_ACCESS` | `hushpeer/v1/invite/access` | `invite_seed ‖ u8(len(word)) ‖ word` | 32 B key for the access-word MAC | M1 |
 | `ACCOUNT_AIK` | `hushpeer/v1/identity/aik` | `root_seed` | 64 B = Ed25519 seed ‖ ML-DSA ξ | M1 |
-| `ACCOUNT_BACKUP` | `hushpeer/v1/identity/backup-key` | `root_seed` | 32 B XChaCha20-Poly1305 key | M1 |
+| `ACCOUNT_BACKUP` | `hushpeer/v1/identity/backup-key` | `root_seed` | 32 B ChaCha20-Poly1305 key (nonce 12 B, M5a §7.4) | M1 |
 | `RECOVERY_TAG` | `hushpeer/v1/identity/recovery-tag` | `root_seed` | first 8 B | M1 |
 | `RECOVERY_DHT` | `hushpeer/v1/identity/recovery-dht` | `root_seed` | 32 B Ed25519 seed | M1 |
 | `SAFETY_CODE` | `hushpeer/v1/identity/safety-code` | sorted pair of `account_id`s ‖ invite or handshake transcript hash | 16 B → 6 words / 12 digits | M1 |
@@ -440,9 +440,9 @@ Sizes: link payload 73–145 B; QR payload at most 175 B. Both are under the HLD
 | 34 | 1984 | `aik_pub` | hybrid verifying key, `ed (32) ‖ mldsa (1952)` |
 | 2018 | 8 | `version` | `≥ 1` |
 | 2026 | 1 | `device_count` | `1..=8` (`MANIFEST_MAX_DEVICES`) |
-| 2027 | 3224 × d | devices | each `device_id (16) ‖ dsk_pub (1984) ‖ dik_pub (1216) ‖ added_at (8)`; strictly ascending by `device_id` (rejects duplicates and makes the encoding canonical) |
+| 2027 | 3224 × d | devices | each `device_id (16) ‖ dsk_pub (1984) ‖ dik_pub (1216) ‖ added_at (8)`; strictly ascending by `device_id` (rejects duplicates and makes the encoding canonical); no `device_id` is all-zero, here or in `revoked` (2026-12-29) |
 | … | 1 | `revoked_count` | `0..=32` (`MANIFEST_MAX_REVOKED`) |
-| … | 16 × r | revoked | `device_id`s, strictly ascending; none may also appear in `devices` |
+| … | 16 × r | revoked | `device_id`s, strictly ascending, none all-zero; none may also appear in `devices` |
 | … | 3373 | `sig_aik` | hybrid signature, label `SIG_MANIFEST`, over all preceding bytes |
 
 Size: 8 625 B (1 device, 0 revoked) to 31 705 B (8 and 32).

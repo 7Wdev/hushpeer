@@ -136,7 +136,8 @@ pub fn invite_tag(seed: &SecretBytes<32>) -> [u8; 8] {
     first8(derive_key::<32>(&labels::INVITE_TAG, seed.expose_secret()).expose_secret())
 }
 
-/// `reply_tag = derive_key("hushpeer/v1/invite/reply", invite_seed)[0..8]` (HLD §5.3).
-pub fn reply_tag(seed: &SecretBytes<32>) -> [u8; 8] {
-    first8(derive_key::<32>(&labels::INVITE_REPLY, seed.expose_secret()).expose_secret())
+/// `reply_tag = derive_key("hushpeer/v1/invite/reply", reply_key)[0..8]` (M1a §6.6): the tag of the
+/// answer to a contact request, from the key that the request carries.
+pub fn reply_tag(reply_key: &SecretBytes<32>) -> [u8; 8] {
+    first8(derive_key::<32>(&labels::INVITE_REPLY, reply_key.expose_secret()).expose_secret())
 }

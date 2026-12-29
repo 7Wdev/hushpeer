@@ -28,7 +28,7 @@ fn both_ends_produce_the_same_acks() {
     for e in &ev {
         match e {
             Event::Emit { envelope, .. } => frags.push(*envelope),
-            Event::FragmentAck { object_id, index, ack } => sent_frag.push((*object_id, *index, *ack)),
+            Event::FragmentAck { object_id, index, ack, slot0: None } => sent_frag.push((*object_id, *index, *ack)),
             _ => {}
         }
     }
@@ -36,7 +36,7 @@ fn both_ends_produce_the_same_acks() {
     let mut got_frag = Vec::new();
     for (i, f) in frags.iter().enumerate() {
         for e in b.deliver(i as u64, f, 1, &mut rb) {
-            if let Event::FragmentAck { object_id, index, ack } = e {
+            if let Event::FragmentAck { object_id, index, ack, slot0: Some(_) } = e {
                 got_frag.push((object_id, index, ack));
             }
         }
@@ -45,7 +45,7 @@ fn both_ends_produce_the_same_acks() {
     // each fragment's object id and index are the fragment header's
     for (f, (oid, idx, _)) in frags.iter().zip(&sent_frag) {
         let Envelope::Fragment(fr) = Envelope::decode(f).unwrap() else { panic!() };
-        assert_eq!((&fr.object_id, fr.index), (oid, *idx));
+        assert_eq!((&fr.object_id, fr.index()), (oid, *idx));
     }
     // ratchet messages: the sender's Ack follows its Emit; the recipient's carries the tag
     for t in 0..20u64 {
@@ -56,13 +56,13 @@ fn both_ends_produce_the_same_acks() {
         for e in &ev {
             match e {
                 Event::Emit { envelope, .. } => env = Some(*envelope),
-                Event::Ack { tag: None, ack } => sent = Some(*ack),
+                Event::Ack { tag: None, ack, .. } => sent = Some(*ack),
                 _ => {}
             }
         }
         let (env, sent) = (env.unwrap(), sent.unwrap());
         let tag = 1000 + t;
-        let got: Vec<[u8; 16]> = b.deliver(tag, &env, 10 + t, &mut rb).into_iter().filter_map(|e| if let Event::Ack { tag: Some(x), ack } = e { (x == tag).then_some(ack) } else { None }).collect();
+        let got: Vec<[u8; 16]> = b.deliver(tag, &env, 10 + t, &mut rb).into_iter().filter_map(|e| if let Event::Ack { tag: Some(x), ack, slot0: Some(_) } = e { (x == tag).then_some(ack) } else { None }).collect();
         assert_eq!(got, vec![sent], "message {t}: one ack at the recipient, equal to the sender's");
         // the commit is what goes in tag slot 4
         assert_ne!(hash(&sent)[..8], [0u8; 8]);

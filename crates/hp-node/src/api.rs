@@ -4,7 +4,7 @@
 use std::fmt;
 
 /// The API version (M3 spec §7.1): a changed field bumps it; new commands and events do not.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -189,8 +189,11 @@ pub enum LinkStage {
 pub enum Command {
     CreateAccount { display_name: String },
     /// M4 §6.6 (owner decision, 2026-12-02): an account restored from its 24 words on a new
-    /// device (same account, new device keys). The device then looks for its account-state
-    /// backup on the recent weeks' recovery tags and restores the blocklist (`BackupRestored`).
+    /// device (same account, new device keys). The device then looks for the account's backups for
+    /// 10 minutes, also after a restart (M5a §6.3): `RestoreApplied`, `BackupRestored`,
+    /// `RestoreRemoved` and `RestoreWaitsForUnlock` say what it found, `RestoreSearchEnded` that
+    /// it is over. Until then it backs nothing up itself and `LinkDevice` is refused
+    /// (`ErrorKind::Restoring`).
     RestoreAccount { words: Phrase, display_name: String },
     /// The account's 24 words (`Event::Phrase`; needs user authentication on a real device).
     ShowPhrase,
@@ -212,10 +215,29 @@ pub enum Command {
     FetchPreview { url: String },
     ListConversations,
     LoadMessages { conv: ConvId, limit: u32 },
-    /// M5a §3.2: revokes another own device. `auth` unlocks the account slot for this command
-    /// alone (§3.5); a wrong one gives `Error { NotAllowed }` and changes nothing. Revoking this
-    /// device itself ("leave", §3.4) is not built yet (`NotYet`).
+    /// M5a §3.2: revokes an own device. `auth` unlocks the account slot for this command alone
+    /// (§3.5); a wrong one gives `Error { NotAllowed }` and changes nothing. Naming this device
+    /// itself leaves the account (§3.4): `LeaveWaiting` says what it waits for, `DeviceRevoked`
+    /// answers once the own other devices are told, and `Left` comes when one of them has the
+    /// manifest and the keys here are gone. In between only reading and `EraseNow` are allowed. The
+    /// account's last device is refused (`NotAllowed`).
     RevokeDevice { device: DeviceId, auth: Secret },
+    /// M5a §8: this account's devices (`Event::OwnDevices`).
+    ListOwnDevices,
+    /// M5a §8: this account's mailboxes, and what this device holds for others (`Event::Mailboxes`).
+    /// It only reads: no command changes the duty (D17).
+    ListMailboxes,
+    /// M5a §5.1: takes the contact of `conv` out of the choice of this account's own mailboxes
+    /// (`excluded`), or lets it in again. If it is one now, the next check releases it. Whom this
+    /// device serves stays as it is. Answered by an event only if it fails.
+    ExcludeMailbox { conv: ConvId, excluded: bool },
+    /// M5a §3.4: ends a leave under way at once (after `LeaveWaiting`): the keys here go without
+    /// waiting any longer, and `Left` follows. **No other device may know that this one left:** the
+    /// own other devices and the contacts then still list it, until one of the own devices removes
+    /// it (`RevokeDevice`), and what `LeaveWaiting` names is lost if it has not arrived. The app says
+    /// so before. `auth` as for `RevokeDevice`; a wrong one, or a device that is not leaving, gives
+    /// `Error { NotAllowed }` and changes nothing.
+    EraseNow { auth: Secret },
     /// Diagnostics (tests): counts only.
     Stats,
     /// The app is in the foreground (true) or not (M4: the knock is polled every
@@ -245,6 +267,29 @@ pub enum Command {
     Shutdown,
 }
 
+/// What a reply answers. A reply carries only the id of that message, no text of it: the quote is
+/// made here, from this device's own copy. When that copy is edited, deleted or expires, or comes
+/// late, the reply's item is sent again (`Event::MessageChanged`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyTo {
+    /// The message as it is shown here (an edit shown in its place has its own id).
+    pub id: MessageId,
+    pub quote: Quote,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Quote {
+    /// The start of its text as it is now, after edits: at most `QUOTE_MAX` bytes.
+    Text { from_me: bool, text: String, edited: bool },
+    /// Deleted for everyone, or expired: nothing of its text is left here.
+    Deleted,
+    /// This device does not have it.
+    Unavailable,
+}
+
+/// A quote's text is cut at this many bytes, at a character's end.
+pub const QUOTE_MAX: usize = 64;
+
 /// One message as the UI shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MessageItem {
@@ -253,7 +298,8 @@ pub struct MessageItem {
     pub sent_ms: u64,
     /// The text (after edits); empty when deleted or expired.
     pub text: String,
-    pub reply_to: Option<(MessageId, String)>,
+    /// The message this one answers, as this device has it now.
+    pub reply_to: Option<ReplyTo>,
     pub preview: Option<Preview>,
     pub edited: bool,
     /// Deleted for everyone, or expired (disappearing).
@@ -271,6 +317,33 @@ pub struct ConversationItem {
     pub display_name: String,
     pub disappear_s: u32,
     pub last_ms: u64,
+}
+
+/// One of this account's devices (`Event::OwnDevices`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnDeviceItem {
+    pub device: DeviceId,
+    /// The label its user gave it; empty if none.
+    pub label: String,
+    pub this_device: bool,
+    /// When this device last heard from it (to the hour after a restart); for this device, now.
+    /// `None`: not yet.
+    pub last_seen_ms: Option<u64>,
+}
+
+/// One of this account's own mailboxes (`Event::Mailboxes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MailboxItem {
+    pub conv: ConvId,
+    pub state: MailboxState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailboxState {
+    /// Asked, no answer yet.
+    Asked,
+    /// It accepted.
+    Active,
 }
 
 /// The contribution level (ALGORITHMS §8), with the state that caused it.
@@ -294,6 +367,22 @@ pub enum ErrorKind {
     Storage,
     NotYet,
     Busy,
+    /// M5a §6.3 step 1: a restored account still looks for its backup (`RestoreSearchEnded` ends
+    /// it, 10 minutes after the restore, or later if it waits for an unlock). The app says so.
+    Restoring,
+}
+
+/// What this device knows of the account that a contact request claims to be from (M1a §6.9). No
+/// request proves it; the requester's manifest does, after the request was accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestClaim {
+    /// No contact here.
+    New,
+    /// A contact's account: theirs with a new device, or somebody else in their name.
+    Contact,
+    /// A known account's, and false by the manifest held here.
+    Contradicted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -302,7 +391,18 @@ pub enum Event {
     Started { api_version: u32, node_version: &'static str, has_account: bool },
     AccountReady { display_name: String },
     InviteCreated { id: i64, link: String },
-    ContactRequest { id: RequestId, display_name: String },
+    /// `claim`: what is known here of the account the request claims to be from. Before the user
+    /// accepts one that is not `New`, the app says that it is not proven, or false.
+    ContactRequest { id: RequestId, display_name: String, claim: RequestClaim },
+    /// M1a §6.9: a request on a single-use invite was accepted, as always, and claims to be from the
+    /// account of `conv`, which is a contact here (or was). Nothing of it shows there unless its
+    /// manifest proves the claim.
+    UnprovenContact { conv: ConvId, claim: RequestClaim },
+    /// M1a §6.9: an accepted request's claim to be from the account of `conv` is settled. `proven`:
+    /// that account's manifest lists its device, and what it wrote meanwhile shows there now. Not
+    /// proven: the manifest it sent doesn't fit, or none came in 7 days; all of it is gone, and
+    /// the contact, if there is one, is as it was.
+    ClaimSettled { conv: ConvId, proven: bool },
     ContactAdded { conv: ConvId, display_name: String },
     /// M4 §15.21: an invite was opened; `conv` is the inviter's conversation. Messages sent to it
     /// before the contact exists are first messages: queued until the request goes, then sent in
@@ -319,8 +419,44 @@ pub enum Event {
     /// M5a §3.2, §3.3: an own device was revoked. A device whose vault was open to someone can
     /// still sign a newer manifest (`root_exposed_if_unlocked`, always true): the UI says so.
     DeviceRevoked { device: DeviceId, root_exposed_if_unlocked: bool },
-    /// M4 §6.6: a restored account found its backup; `blocked` accounts are blocked again.
+    /// M5a §3.4: this device is leaving its account and waits. Sent when what it waits for changes,
+    /// and at every start until it ends. The app says so and offers `EraseNow`.
+    ///
+    /// - `told: false`: the own other devices do not know of the leave yet. `devices` are those that
+    ///   do not have everything this one holds, `messages` counts the messages written here that no
+    ///   device of their contact has. It waits for both, 72 hours at most (longer only while no own
+    ///   device at all has everything).
+    /// - `told: true`: they are being told, and it waits until one of them says that it knows. The
+    ///   fields say what was still missing then: `devices` may not have everything, and `messages`
+    ///   may not have arrived.
+    LeaveWaiting { devices: Vec<DeviceId>, messages: u32, told: bool },
+    /// M5a §3.4, §8: this device left its account. Its keys are destroyed and nothing in its
+    /// directory can be read any more; deleting the files is left to the user. Also sent right
+    /// after `Started { has_account: false }` at every later start on that directory.
+    Left,
+    /// M5a §3.6: this account has another list of devices somewhere, and own-device sync brought
+    /// nothing of it: it was changed on a device the user may not know. `added` can be revoked with
+    /// `RevokeDevice`; `removed` can hold this device. Once per version of the list.
+    AccountChangedElsewhere { added: Vec<DeviceId>, removed: Vec<DeviceId> },
+    /// M4 §6.6: a restored account found a backup that names blocked accounts; `blocked` of them
+    /// are in it (a version 1 copy) or blocked here now (a version 2 blob, after
+    /// `RestoreApplied`).
     BackupRestored { blocked: u32 },
+    /// M5a §6.3 step 1: the account was restored from a backup: its contacts, blocks, invites,
+    /// mailboxes and settings. `left_out`: that many contacts are not in it, because all did not
+    /// fit (the app says how many are missing). `newer`: it replaced an older one restored a
+    /// moment before, and may have more or less in it.
+    RestoreApplied { contacts: u32, left_out: u32, newer: bool },
+    /// M5a §6.3 step 1: a contact that was here went with a backup found now: it is `blocked`
+    /// there, or no longer in it.
+    RestoreRemoved { conv: ConvId, display_name: String, blocked: bool },
+    /// M5a §6.3 step 1: a backup was found, and restoring from it needs the user's authentication,
+    /// which was refused. It is kept; `ShowPhrase`, `LinkDevice` or the next start asks again.
+    /// Until then this device makes no backup and links no device.
+    RestoreWaitsForUnlock,
+    /// M5a §6.3 step 1: the search for the account's backups is over. `found`: there was one.
+    /// Without one the contacts are gone, and the app says so.
+    RestoreSearchEnded { found: bool },
     Conversations(Vec<ConversationItem>),
     Messages { conv: ConvId, items: Vec<MessageItem> },
     MessageReceived { conv: ConvId, item: MessageItem },
@@ -340,6 +476,11 @@ pub enum Event {
     /// addresses or keys), e.g. `Dialed { tier: MappedUnverified, ok: true, ms: 21 }`.
     NetStage { stage: String },
     ContributionChanged { level: Contribution, reason: String },
+    /// M3 §5.2. `on`: the storage doesn't take what it should. Nothing is stored, sent or
+    /// acknowledged until it does; what was written last is kept and goes by itself. Commands that
+    /// change something are answered with `Error { Storage }`. An `Error` beside it says why. Sent
+    /// once with `on`, and once without when it works again.
+    StorageBlocked { on: bool },
     Error { command: Option<CommandId>, kind: ErrorKind, detail: String },
     /// Answer to `Stats`: outbox rows, bundles built so far, envelopes sent on links as Flow
     /// frames (typing).
@@ -372,6 +513,12 @@ pub enum Event {
     /// M5a §2.5 step 7 (E): the new device never confirmed; offer the user to remove it
     /// (`RevokeDevice`, step 6a). `confirmed: true` withdraws the offer.
     LinkUnconfirmed { device: DeviceId, confirmed: bool },
+    /// The answer to `ListOwnDevices`: this device first.
+    OwnDevices { items: Vec<OwnDeviceItem> },
+    /// The answer to `ListMailboxes`. `mine`: this account's mailboxes. `serving`: how many contacts
+    /// this device is a mailbox for; `used_bytes`: what it holds for all of them, their backups too,
+    /// as it counts against the caps.
+    Mailboxes { mine: Vec<MailboxItem>, serving: u32, used_bytes: u64 },
     /// The answer to `Shutdown`, and the last event: the links and the account's databases are closed.
     Stopped,
 }

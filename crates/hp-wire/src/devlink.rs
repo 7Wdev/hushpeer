@@ -518,6 +518,9 @@ pub struct AccountHello {
     pub device_count: u8,
     /// E's device label, `len (1) ‖ 32 B` zero padded.
     pub label: Vec<u8>,
+    /// The LAN node id by which E is found after a restart of its app, while the history copy is
+    /// under way (§2.7). 32 B, not zero.
+    pub node_again: [u8; 32],
 }
 
 /// `JoinAnswer` (§2.4 step 4). A declining answer carries no label. `Debug` prints only the
@@ -549,7 +552,8 @@ pub struct DeviceOffer {
 
 /// The plaintext of a `Sealed` message: `inner_type (1) ‖ body`.
 pub enum SealedInner {
-    /// E → N: `name (1 + 64) ‖ device_count (1) ‖ label (1 + 32)`; 100 B with the type.
+    /// E → N: `name (1 + 64) ‖ device_count (1) ‖ label (1 + 32) ‖ node_again (32)`; 132 B with
+    /// the type.
     AccountHello(AccountHello),
     /// N → E: `accept (1: 0 or 1) ‖ label (1 + 32)`; 35 B with the type.
     JoinAnswer(JoinAnswer),
@@ -719,7 +723,7 @@ impl SealedInner {
     pub fn encoded_len(&self) -> usize {
         let records = |r: &[Record]| 2 + r.iter().map(|x| DEVLINK_RECORD_HEADER_LEN + x.body.len()).sum::<usize>();
         1 + match self {
-            Self::AccountHello(_) => 1 + DISPLAY_NAME_MAX + 1 + 1 + DEVICE_LABEL_MAX,
+            Self::AccountHello(_) => 1 + DISPLAY_NAME_MAX + 1 + 1 + DEVICE_LABEL_MAX + 32,
             Self::JoinAnswer(_) => 1 + 1 + DEVICE_LABEL_MAX,
             Self::DeviceOffer(_) => MANIFEST_DEVICE_ENTRY_LEN + PREKEY_RECORD_LEN,
             Self::StateRecords(r) | Self::HistoryRecords(r) => records(r),
@@ -747,6 +751,10 @@ impl SealedInner {
                 }
                 v.push(h.device_count);
                 write_padded(&mut v, &h.label, DEVICE_LABEL_MAX, Field::DeviceLabel)?;
+                if h.node_again == [0; 32] {
+                    return Err(oor(Field::DevlinkValue, v.len()));
+                }
+                v.extend_from_slice(&h.node_again);
             }
             Self::JoinAnswer(a) => {
                 if !a.accept && !a.label.is_empty() {
@@ -795,7 +803,12 @@ impl SealedInner {
                     return Err(oor(Field::DeviceCount, at));
                 }
                 let label = read_padded(&mut r, DEVICE_LABEL_MAX, Field::DeviceLabel)?;
-                Self::AccountHello(AccountHello { name, device_count, label })
+                let at = r.offset();
+                let node_again = *r.array::<32>()?;
+                if node_again == [0; 32] {
+                    return Err(oor(Field::DevlinkValue, at));
+                }
+                Self::AccountHello(AccountHello { name, device_count, label, node_again })
             }
             JOIN_ANSWER => {
                 let at = r.offset();

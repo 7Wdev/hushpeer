@@ -35,6 +35,16 @@ impl std::fmt::Debug for Tags {
     }
 }
 
+/// One such tag; `Debug` does not show it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Tag(pub [u8; 8]);
+
+impl std::fmt::Debug for Tag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tag(..)")
+    }
+}
+
 /// Anchor: the tags it serves, each with its client (an opaque key, the same for all the tags of
 /// one client: the first 8 bytes of the client's node key), for the router's per-client holds
 /// (M4 §6.1). `Debug` prints only their number.

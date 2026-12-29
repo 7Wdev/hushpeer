@@ -1,0 +1,98 @@
+hushpeer-m1-script 1
+name merge_place
+seed 803
+now 1764000000000
+device A1 account a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 device_id 11111111111111111111111111111111 dik_seed 2121212121212121212121212121212121212121212121212121212121212121 spk_id 1 spk_seed 3131313131313131313131313131313131313131313131313131313131313131
+device B1 account b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2 device_id 13131313131313131313131313131313 dik_seed 2323232323232323232323232323232323232323232323232323232323232323 spk_id 7 spk_seed 3333333333333333333333333333333333333333333333333333333333333333
+# link 1's share is full; it brings the fragment 0 of what link 2 has begun: link 2's place goes over, nothing is drawn
+1764000000001 pieces B1 object daa66d2c7ddf743f count 9 pieces 1-3 via link 2
+1764000000002 pieces B1 object ac5bb75f4f726142 count 9 pieces 2 via link 1
+1764000000003 pieces B1 object 7e11019221054e45 count 9 pieces 3 via link 1
+1764000000004 pieces B1 object 4fc64bc4f2983b48 count 9 pieces 4 via link 1
+1764000000005 pieces B1 object 217b95f7c42b284b count 9 pieces 5 via link 1
+1764000000006 pieces B1 object f330e02a95be154e count 9 pieces 6 via link 1
+1764000000007 pieces B1 object c4e62a5d67510251 count 9 pieces 7 via link 1
+1764000000008 pieces B1 object 969b749038e3ef54 count 9 pieces 8 via link 1
+1764000000009 pieces B1 object 6850bec30a76dc57 count 9 pieces 1 via link 1
+1764000000010 pieces B1 object 3a0608f5dc09c95a count 9 pieces 2 via link 1
+1764000000011 pieces B1 object 0bbb5328ad9cb65d count 9 pieces 3 via link 1
+1764000000012 pieces B1 object dd709d5b7f2fa360 count 9 pieces 4 via link 1
+1764000000013 pieces B1 object af25e78e50c29063 count 9 pieces 5 via link 1
+1764000000014 pieces B1 object 80db31c122557d66 count 9 pieces 6 via link 1
+1764000000015 pieces B1 object 52907bf3f3e86a69 count 9 pieces 7 via link 1
+1764000000016 pieces B1 object 2445c626c57b576c count 9 pieces 8 via link 1
+1764000000017 pieces B1 object f5fb1059970e446f count 9 pieces 1 via link 1
+1764000000018 pieces B1 object daa66d2c7ddf743f count 9 pieces 1 via link 1
+1764000000018 pending B1
+# the same with one fragment of link 3: a tie, and link 3's came first
+1764000000019 pieces B1 object 3cd03924dd59f87b count 9 pieces 3-3 via link 3
+1764000000020 pieces B1 object 3cd03924dd59f87b count 9 pieces 1 via link 1
+1764000000020 pending B1
+# what link 3 has doesn't fit the list: link 1 owns it with fragment 0 alone, and one of its own goes
+1764000000021 pieces B1 object 0e858357aeece57e count 9 pieces 3-3 wrong 01 via link 3
+1764000000022 pieces B1 object 0e858357aeece57e count 9 pieces 1 via link 1
+1764000000022 pending B1
+# four links have the same setup, a few fragments each: they weigh as much together as one with all of them
+1764000000023 pieces B1 object e03acd8a807fd281 count 20 pieces 1-4 via link 4
+1764000000024 pieces B1 object e03acd8a807fd281 count 20 pieces 5-8 via link 5
+1764000000025 pieces B1 object e03acd8a807fd281 count 20 pieces 9-12 via link 6
+1764000000026 pieces B1 object e03acd8a807fd281 count 20 pieces 13-16 via link 7
+1764000000027 pieces B1 object 4e115049ec25924c count 9 pieces 1-1 via link 8
+1764000000028 pieces B1 object 1fc69a7cbdb87f4f count 9 pieces 1-1 via link 8
+1764000000029 pieces B1 object f17be4af8f4b6c52 count 9 pieces 1-1 via link 8
+1764000000030 pieces B1 object c3312ee260de5955 count 9 pieces 1-1 via link 8
+1764000000031 pieces B1 object 94e6791532714658 count 9 pieces 1-1 via link 8
+1764000000032 pieces B1 object 669bc3480404335b count 9 pieces 1-1 via link 8
+1764000000033 pieces B1 object 38510d7ad597205e count 9 pieces 1-1 via link 8
+1764000000034 pieces B1 object 0a0657ada72a0d61 count 9 pieces 1-1 via link 8
+1764000000035 pieces B1 object dbbba1e078bcfa64 count 9 pieces 1-1 via link 8
+1764000000036 pieces B1 object ad70ec134a4fe767 count 9 pieces 1-1 via link 8
+1764000000037 pieces B1 object 7f2636461be2d46a count 9 pieces 1-1 via link 8
+1764000000038 pieces B1 object 50db8078ed75c16d count 9 pieces 1-1 via link 8
+1764000000039 pieces B1 object 2290caabbf08ae70 count 9 pieces 1-1 via link 8
+1764000000040 pieces B1 object f44614de909b9b73 count 9 pieces 1-1 via link 8
+1764000000041 pieces B1 object c5fb5f11622e8876 count 9 pieces 1-1 via link 8
+1764000000042 pieces B1 object 97b0a94433c17579 count 9 pieces 1-1 via link 8
+1764000000043 pieces B1 object ec48ca036b700e61 count 9 pieces 1-1 via link 9
+1764000000044 pieces B1 object bdfe14363d02fb64 count 9 pieces 1-1 via link 9
+1764000000045 pieces B1 object 8fb35e690e95e867 count 9 pieces 1-1 via link 9
+1764000000046 pieces B1 object 6168a89be028d56a count 9 pieces 1-1 via link 9
+1764000000047 pieces B1 object 331df2ceb1bbc26d count 9 pieces 1-1 via link 9
+1764000000048 pieces B1 object 04d33d01834eaf70 count 9 pieces 1-1 via link 9
+1764000000049 pieces B1 object d688873454e19c73 count 9 pieces 1-1 via link 9
+1764000000050 pieces B1 object a83dd16726748976 count 9 pieces 1-1 via link 9
+1764000000051 pieces B1 object 79f31b99f8077679 count 9 pieces 1-1 via link 9
+1764000000052 pieces B1 object 4ba865ccc99a637c count 9 pieces 1-1 via link 9
+1764000000053 pieces B1 object 1d5dafff9b2d507f count 9 pieces 1-1 via link 9
+1764000000054 pieces B1 object ef12fa326cc03d82 count 9 pieces 1-1 via link 9
+1764000000055 pieces B1 object c0c844653e532a85 count 9 pieces 1-1 via link 9
+1764000000056 pieces B1 object 927d8e980fe61788 count 9 pieces 1-1 via link 9
+1764000000057 pieces B1 object 6432d8cae179048b count 9 pieces 1-1 via link 9
+1764000000058 pieces B1 object 35e822fdb30bf18e count 9 pieces 1-1 via link 9
+1764000000059 pieces B1 object 8a8043bceaba8a76 count 9 pieces 1-1 via link 10
+1764000000060 pieces B1 object 5c358defbc4d7779 count 9 pieces 1-1 via link 10
+1764000000061 pieces B1 object 2dead8228de0647c count 9 pieces 1-1 via link 10
+1764000000062 pieces B1 object ffa022555f73517f count 9 pieces 1-1 via link 10
+1764000000063 pieces B1 object d1556c8831063e82 count 9 pieces 1-1 via link 10
+1764000000064 pieces B1 object a30ab6bb02992b85 count 9 pieces 1-1 via link 10
+1764000000065 pieces B1 object 74c000edd42c1888 count 9 pieces 1-1 via link 10
+1764000000066 pieces B1 object 46754b20a5bf058b count 9 pieces 1-1 via link 10
+1764000000067 pieces B1 object 182a95537751f28e count 9 pieces 1-1 via link 10
+1764000000068 pieces B1 object e9dfdf8648e4df91 count 9 pieces 1-1 via link 10
+1764000000069 pieces B1 object bb9529b91a77cc94 count 9 pieces 1-1 via link 10
+1764000000070 pieces B1 object 8d4a73ebec0ab997 count 9 pieces 1-1 via link 10
+1764000000071 pieces B1 object 5effbe1ebd9da69a count 9 pieces 1-1 via link 10
+1764000000072 pieces B1 object 30b508518f30939d count 9 pieces 1-1 via link 10
+1764000000073 pieces B1 object 026a528460c380a0 count 9 pieces 1-1 via link 10
+1764000000074 pieces B1 object d41f9cb732566da3 count 9 pieces 1-1 via link 10
+1764000000074 pending B1
+1764000000075 pieces B1 object e03acd8a807fd281 count 20 pieces 1 via link 11
+1764000000075 pending B1
+# complete when its fragment 0 comes: no place, no draw, though all are taken; and one of a single fragment
+1764000000076 pieces B1 object b1f017bd5212bf84 count 4 pieces 1-3 via link 9
+1764000000077 pieces B1 object b1f017bd5212bf84 count 4 pieces 1 via link 12
+1764000000077 pending B1
+1764000000078 pieces B1 object 0000000000000001 count 1 pieces 1 type 16 via link 12
+1764000000078 pending B1
+# what B1 draws next comes after the bytes above
+1764000000079 setup B1 A1

@@ -320,6 +320,8 @@ pub struct SmartInput {
     /// keyboard layout after a switch (before a letter is typed with it). Numbers typed follow
     /// it (`bidi_islands::typed_number_island`).
     typing_rtl: Option<bool>,
+    /// The direction of the keyboard's language, where the platform tells it.
+    keyboard_rtl: Option<bool>,
     _keyboard_watch: Subscription,
 }
 
@@ -369,25 +371,33 @@ impl SmartInput {
             shown_directions: Vec::new(),
             islands: Vec::new(),
             typing_rtl: keyboard_direction(cx),
+            keyboard_rtl: keyboard_direction(cx),
             _keyboard_watch: {
                 let this = cx.entity().downgrade();
                 cx.on_keyboard_layout_change(move |cx| {
                     let rtl = keyboard_direction(cx);
                     let _ = this.update(cx, |input, cx| {
-                        if rtl.is_some() {
-                            input.typing_rtl = rtl;
-                            // The next letter is of the new language, wherever that one goes.
-                            if input.aim == Aim::Still {
-                                input.aim = Aim::Flow;
-                            }
-                            if let Some((_, original_language)) = &mut input.composition_origin {
-                                *original_language = rtl;
-                            }
-                            cx.notify();
-                        }
+                        input.keyboard_changed(rtl);
+                        cx.notify();
                     });
                 })
             },
+        }
+    }
+
+    /// The person switched the keyboard to a language of direction `rtl` (`None`: not known).
+    fn keyboard_changed(&mut self, rtl: Option<bool>) {
+        self.keyboard_rtl = rtl;
+        if rtl.is_none() {
+            return;
+        }
+        self.typing_rtl = rtl;
+        // The next letter is of the new language, wherever that one goes.
+        if self.aim == Aim::Still {
+            self.aim = Aim::Flow;
+        }
+        if let Some((_, original_language)) = &mut self.composition_origin {
+            *original_language = rtl;
         }
     }
 
@@ -510,15 +520,28 @@ impl SmartInput {
 
     /// The direction of each paragraph as shown.
     pub fn directions(&self) -> Vec<bool> {
+        if self.content.is_empty() && self.forced_direction.is_none() && self.typing_rtl.is_none() {
+            // No keyboard says what is coming. The composer begins on the side the conversation
+            // is written from; a box of its own, like a search, on the side of its placeholder.
+            return vec![if self.single_line {
+                self.placeholder.chars().find_map(bidi::strong_direction).unwrap_or(false)
+            } else {
+                bidi::conversation_prior() > 0.3
+            }];
+        }
         let shown: Vec<Option<bool>> = self.shown_directions.iter().copied().map(Some).collect();
-        self.directions_of(&self.content, self.forced_direction, &shown)
+        let caret = self.content.floor_char_boundary(self.cursor());
+        let paragraph = self.content[..caret].matches('\n').count();
+        self.directions_of(&self.content, self.forced_direction, &shown, paragraph)
     }
 
-    fn directions_of(&self, text: &str, forced: Option<bool>, shown: &[Option<bool>]) -> Vec<bool> {
+    /// The directions of the paragraphs of `text`, with the caret in number `paragraph`.
+    fn directions_of(&self, text: &str, forced: Option<bool>, shown: &[Option<bool>], paragraph: usize) -> Vec<bool> {
+        let next = self.typing_rtl.map(|rtl| bidi::NextLetter { paragraph, rtl, sure: self.keyboard_rtl.is_some() });
         if self.single_line {
-            bidi::field_directions(text, forced, shown)
+            bidi::field_directions(text, forced, shown, next)
         } else {
-            bidi::composer_directions(text, forced, shown)
+            bidi::composer_directions(text, forced, shown, next)
         }
     }
 
@@ -526,7 +549,7 @@ impl SmartInput {
     fn settle_directions(&mut self, edited: usize) {
         let count = self.content.matches('\n').count() + 1;
         let kept = hushpeer_core::bidi_intent::directions_after_edit(&self.shown_directions, edited, count);
-        self.shown_directions = self.directions_of(&self.content, None, &kept);
+        self.shown_directions = self.directions_of(&self.content, None, &kept, edited);
     }
 
     pub fn set_value(&mut self, text: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -537,7 +560,7 @@ impl SmartInput {
         self.push_undo(EditKind::Other);
         self.content = text;
         // Another text: nothing was shown of it yet.
-        self.shown_directions = self.directions_of(&self.content, None, &[]);
+        self.shown_directions = self.directions_of(&self.content, None, &[], usize::MAX);
         self.islands.clear();
         self.selected_range = self.content.len()..self.content.len();
         self.selection_reversed = false;
@@ -556,7 +579,9 @@ impl SmartInput {
         let range = self.selected_range.clone();
         self.begin_session(&range);
         self.push_undo(EditKind::Other);
+        let language = self.typing_rtl;
         self.replace(range, text, window, cx);
+        self.typing_rtl = language.or(self.typing_rtl);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -652,6 +677,7 @@ impl SmartInput {
         self.erasing = None;
         let range = self.clamp(range.start)..self.clamp(range.end);
         // The language being typed: a letter says it (else the keyboard's, or the last letter's).
+        // What is pasted is placed by its own language, and [`SmartInput::paste`] takes this back.
         if let Some(rtl) = text.chars().rev().find_map(bidi::strong_direction) {
             self.typing_rtl = Some(rtl);
         }
@@ -741,7 +767,7 @@ impl SmartInput {
         let shown: Vec<Option<bool>> = self.shown_directions.iter().copied().map(Some).collect();
         bidi::with_phrase_memory(|memory| {
             session.edit(&self.content, range.clone(), text, self.typing_rtl, memory, |after| {
-                self.directions_of(after, self.forced_direction, &shown).get(paragraph).copied().unwrap_or(false)
+                self.directions_of(after, self.forced_direction, &shown, paragraph).get(paragraph).copied().unwrap_or(false)
             })
         })
     }
@@ -830,6 +856,22 @@ impl SmartInput {
     /// Where the caret is drawn now, whatever it stands for.
     fn drawn_caret(&self, layout: &InputLayout) -> DrawnCaret {
         self.flowing_caret(layout).unwrap_or_else(|| (self.cursor(), self.effective_affinity(layout)))
+    }
+
+    /// The way the flag on the caret points (`true` to the left), when it has one.
+    fn caret_flag(&self, layout: &InputLayout) -> Option<bool> {
+        let (cursor, affinity) = self.drawn_caret(layout);
+        let ix = Self::line_index(layout, cursor, affinity);
+        let line = layout.lines.get(ix)?;
+        // What is typed next is the keyboard's language; where the platform does not tell it, a
+        // caret put somewhere else in the text stands for the text there.
+        let next = self.typing_rtl.filter(|_| self.keyboard_rtl.is_some() || self.flowing_caret(layout).is_some());
+        let mixed = line.glyphs.iter().any(|g| g.rtl) && line.glyphs.iter().any(|g| !g.rtl);
+        if !mixed {
+            return next.filter(|&rtl| rtl != line.rtl);
+        }
+        next.or_else(|| self.erased_direction(line, Self::caret_x(layout, ix, cursor, affinity)))
+            .or_else(|| Some(Self::caret_direction(layout, line, cursor, affinity)))
     }
 
     // Re-evaluate each revision against the same original caret and islands.
@@ -1575,7 +1617,10 @@ impl SmartInput {
             let text = self.on_one_line(text.replace("\r\n", "\n"));
             let text = hushpeer_core::bidi_islands::without_overrides(&text);
             let (text, islands) = hushpeer_core::bidi_islands::extract(&bidi::strip_direction_marks(&text).0);
+            let language = self.typing_rtl;
             let start = self.apply_edit(r, &text);
+            // Pasting says nothing about the letter typed next.
+            self.typing_rtl = language.or(self.typing_rtl);
             if !islands.is_empty() {
                 self.islands.extend(
                     islands.into_iter().map(|i| bidi::Island { range: i.range.start + start..i.range.end + start, rtl: i.rtl }),
@@ -2227,17 +2272,9 @@ fn layout_text(
     let rem = window.rem_size();
     let font_size = style.font_size.to_pixels(rem);
     let line_height = style.line_height_in_pixels(rem);
-    let prior = bidi::conversation_prior();
 
     let is_placeholder = content.is_empty();
     let shown: &str = if is_placeholder { placeholder.as_ref() } else { content };
-    let directions = match (is_placeholder, single_line) {
-        // The composer begins on the side the conversation is written from; a box of its own, like
-        // a search, on the side of its placeholder.
-        (true, false) => vec![prior > 0.3],
-        (true, true) => vec![placeholder.chars().find_map(bidi::strong_direction).unwrap_or(false)],
-        (false, _) => directions.to_vec(),
-    };
     let starts: Vec<usize> = std::iter::once(0)
         .chain(shown.match_indices('\n').map(|(b, _)| b + 1))
         .collect();
@@ -2370,6 +2407,29 @@ fn underline_range(runs: Vec<TextRun>, range: Range<usize>) -> Vec<TextRun> {
     out
 }
 
+/// The letters drawn by one glyph ("لا", "ffi"), each with its share of the glyph's width, so that
+/// the caret can stand between them; what nobody sees stays with the letter before it.
+fn letters_of(glyph: CaretGlyph, text: &str) -> Vec<CaretGlyph> {
+    let unseen = |c: char| matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{061C}' | '\u{FEFF}');
+    let starts: Vec<usize> = graphemes(&text[glyph.start..glyph.end])
+        .filter(|(i, g)| *i == 0 || !g.chars().all(unseen))
+        .map(|(i, _)| glyph.start + i)
+        .collect();
+    if starts.len() < 2 {
+        return vec![glyph];
+    }
+    let (count, share) = (starts.len(), glyph.width / starts.len() as f32);
+    (0..count)
+        .map(|i| CaretGlyph {
+            start: starts[i],
+            end: starts.get(i + 1).copied().unwrap_or(glyph.end),
+            x: glyph.x + share * if glyph.rtl { count - 1 - i } else { i } as f32,
+            width: share,
+            rtl: glyph.rtl,
+        })
+        .collect()
+}
+
 /// Glyph clusters of a shaped line in visual order, with content offsets and direction.
 fn caret_glyphs(shaped: &ShapedLine, display: &DisplayLine, range: &Range<usize>, text: &str, rtl_line: bool) -> Vec<CaretGlyph> {
     // (x, content offset) for every glyph that belongs to a character of the line (glyphs of
@@ -2443,6 +2503,7 @@ fn caret_glyphs(shaped: &ShapedLine, display: &DisplayLine, range: &Range<usize>
     for (g, d) in glyphs.iter_mut().zip(dirs) {
         g.rtl = d.unwrap_or(rtl_line);
     }
+    let mut glyphs = glyphs.into_iter().flat_map(|g| letters_of(g, text)).collect::<Vec<_>>();
     glyphs.sort_by(|a, b| f32::from(a.x).total_cmp(&f32::from(b.x)));
     glyphs
 }
@@ -2560,13 +2621,13 @@ impl Element for SmartInputElement {
         };
         layout.origin = bounds.origin;
         self.input.update(cx, |input, _| input.slide_into_view(&mut layout));
-        let (focus, selection, (cursor, affinity), next_rtl, stale, wants_scroll, scroll) = {
+        let (focus, selection, (cursor, affinity), flag, stale, wants_scroll, scroll) = {
             let input = self.input.read(cx);
             (
                 input.focus_handle.clone(),
                 input.selected_range.clone(),
                 input.drawn_caret(&layout),
-                input.flowing_caret(&layout).and(input.typing_rtl),
+                input.caret_flag(&layout),
                 layout.content != input.content,
                 input.scroll_to_cursor,
                 input.scroll.clone(),
@@ -2633,21 +2694,13 @@ impl Element for SmartInputElement {
                 Bounds::new(point(bounds.origin.x + x, y + px(2.0)), size(px(2.0), lh - px(4.0))),
                 ink,
             ));
-            // In a line that mixes directions, a small flag on top of the caret points the
-            // way the next letter will run: that of the language being typed where the caret
-            // follows it, else that of the text the caret belongs to.
-            if let Some(line) = layout.lines.get(ix) {
-                let mixed = line.glyphs.iter().any(|g| g.rtl) && line.glyphs.iter().any(|g| !g.rtl);
-                if mixed {
-                    let rtl = next_rtl
-                        .or_else(|| self.input.read(cx).erased_direction(line, SmartInput::caret_x(&layout, ix, cursor, affinity)))
-                        .unwrap_or_else(|| SmartInput::caret_direction(&layout, line, cursor, affinity));
-                    let flag_x = if rtl { x - px(3.0) } else { x + px(2.0) };
-                    window.paint_quad(fill(
-                        Bounds::new(point(bounds.origin.x + flag_x, y + px(2.0)), size(px(3.0), px(2.0))),
-                        ink,
-                    ));
-                }
+            // A small flag on top of the caret points the way the next letter will run.
+            if let Some(rtl) = flag {
+                let flag_x = if rtl { x - px(3.0) } else { x + px(2.0) };
+                window.paint_quad(fill(
+                    Bounds::new(point(bounds.origin.x + flag_x, y + px(2.0)), size(px(3.0), px(2.0))),
+                    ink,
+                ));
             }
         }
         // Keep the caret inside the scroll viewport.
@@ -2685,7 +2738,7 @@ impl Element for SmartInputElement {
 
 #[cfg(test)]
 mod caret_tests {
-    use super::{Affinity, CaretGlyph, InputLayout, InputLine, SmartInput};
+    use super::{Affinity, CaretGlyph, InputLayout, InputLine, SmartInput, letters_of};
     use gpui::{ShapedLine, point, px};
 
     /// The owner's case in miniature: the right-to-left line "عن hi بل" (an Arabic word, an
@@ -2776,6 +2829,20 @@ mod caret_tests {
         // After a letter, typing behaves as `Before`.
         assert_eq!(x_of(&layout, 7, Affinity::Typed), 50.0);
         assert_eq!(x_of(&layout, 4, Affinity::Typed), x_of(&layout, 4, Affinity::Before));
+    }
+
+    #[test]
+    fn the_caret_can_stand_between_letters_drawn_as_one() {
+        let glyph = |end: usize, rtl: bool| CaretGlyph { start: 0, end, x: px(10.0), width: px(20.0), rtl };
+        let parts = |g: CaretGlyph, text: &str| -> Vec<(usize, usize, f32, f32)> {
+            letters_of(g, text).iter().map(|g| (g.start, g.end, f32::from(g.x), f32::from(g.width))).collect()
+        };
+        // The lam of "لا" is the right half, the f of "fi" the left one.
+        assert_eq!(parts(glyph(4, true), "لا"), [(0, 2, 20.0, 10.0), (2, 4, 10.0, 10.0)]);
+        assert_eq!(parts(glyph(2, false), "fi"), [(0, 1, 10.0, 10.0), (1, 2, 20.0, 10.0)]);
+        // A letter with its vowel mark is one, and what nobody sees has no place of its own.
+        assert_eq!(parts(glyph(4, true), "بَ"), [(0, 4, 10.0, 20.0)]);
+        assert_eq!(parts(glyph(5, true), "ب\u{200F}"), [(0, 5, 10.0, 20.0)]);
     }
 
     #[test]

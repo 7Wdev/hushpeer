@@ -240,7 +240,7 @@ The QR and link are under 200 B: they carry no post-quantum keys. In the QR and 
 ```
 invite_psk        = KDF(seed, "psk")        mixed into the session setup; single use
 invite_tag        = KDF(seed, "tag")[..8]   where requests for the inviter are sent; constant for the invite's life
-reply_tag         = KDF(seed, "reply")[..8] where the inviter's answer is sent
+reply_tag         = KDF(reply_key, "reply")[..8]  where the inviter's answer is sent; `reply_key` is in the request, so nobody else with the link knows it (M1a §6.6)
 invite_knock      = KDF(seed, "knock")      DHT infohash both sides announce on (§7.3 tier 4)
 invite_punch_key  = KDF(seed, "punch")     seals a single-use invite's punch request through the inviter's anchor (M4 §15.28)
 invite_dht_key    = Ed25519 key from KDF(seed, "dht")   signs the cached bundle's DHT items
@@ -371,7 +371,7 @@ Every item below is a typed message inside the ratchet (or the group sender-key 
 | Feature | Behaviour |
 |---|---|
 | Text, image, video, voice note | §11 for media. |
-| Reply | Carries the target `message_id` and a 64 B excerpt, so it renders even if the target has not arrived. |
+| Reply | Carries the target `message_id` and no text of the target (the owner, 2026-12-22). Each device builds the quote from its own copy of the message, as it is now: edited text after an edit, no text once it is deleted or has expired, and "not available" when the device does not have it. So a delete reaches every quote, a new device or a later group member gets no deleted text through a reply, and nobody can put words into a quote. It cannot stop someone who has received a message from keeping a copy with a modified app. |
 | Reaction | `{target message_id, emoji, add \| remove}`; one reaction per account per emoji per message; latest in causal order wins. |
 | Edit | `{target, new body}` from the original sender only, within 24 h of the original; receivers show "edited" and keep no earlier versions. An edit that arrives before its target is held until the target arrives. |
 | Delete for everyone | `{target}` from the original sender, or from a group admin for any message in that group. Receivers remove body and media and show a "deleted" marker. Best-effort: it cannot reach a device that never comes back, and a modified app can ignore it; the UI says so on first use. |
@@ -534,7 +534,7 @@ Epoch = 24 hours. Only holders of the relevant key (A's contacts; a group's memb
 
 The algorithms and their measurements are in `docs/ALGORITHMS.md` §1, §2 and §5; this is the summary.
 
-- After link setup each side sends an **interest filter**: a Bloom filter of 32 768 bits, 4 positions per tag, containing every tag it listens for: its own, those of contacts it serves as mailbox, its groups'. Positions are derived with a public salt that changes every hour, so filters can be combined across neighbours but cannot be compared across hours. It is sent as a compressed position list, about 390 B.
+- After link setup each side sends an **interest filter**: a Bloom filter of 32 768 bits, 4 positions per tag, containing every tag it listens for: its own, those of contacts it serves as mailbox, its groups'. Positions are derived with a public salt that changes every hour, so filters can be combined across neighbours but cannot be compared across hours. It is sent as a compressed position list, about 390 B. One with more than a quarter of its bits set counts as none, because it would match nearly every bundle.
 - Each node keeps a **heard sketch**: four Bloom filters, one per half hour, each the union of the interest filters of the devices it met in that half hour. A carrier uses a neighbour's sketch to ask "were you recently near a device that listens for tag T?" without either side learning who that device is. This is the steering signal that replaces cleartext encounter histories. Knowledge is first-hand only; sketches are never merged from neighbours.
 - For live paths, each node also tells its neighbours the union of its current neighbours' interest filters, which gives a **live horizon of 2 links**.
 - Limit: because the salt is public and hourly, a node that connects to the same device twice within one hour can recognise it by its filter, even though the device's link identity rotated in between.
@@ -758,8 +758,9 @@ T3: with independent carriers, coded delivery needs 1.03–1.06× the file size 
 | Malicious mesh relay or mailbox | Cannot read, forge or attribute bundles. Can drop them (countered by multi-copy and multiple mailboxes), can learn which neighbour accepts a given tag for one epoch, can track a tag it has seen for up to 4 days, and can recognise a device it connects to twice within one hour by its interest filter. A carrier can look up which relay serves a bundle's tags (not the recipient's own address). Can tell a ratchet message from a session-setup fragment or a content chunk, and a multi-bundle object's size to 370 B (M1; M2 revisits). |
 | Malicious internet relay / anchor | Sees its clients' IPs and opaque tags; one hop of a circuit. Guard + exit collusion links sender and recipient. |
 | DHT observer | Sees IPs publishing and fetching opaque rotating keys. Can enumerate relay IPs (public by design). Cannot enumerate users or the social graph without `addr_key`s. |
-| A contact | Can learn your IP when a direct flow is used (unless "hide my IP"), can see your presence and can address you; can be cut off by rotating `tag_key`/`addr_key`. |
+| A contact | Can learn your IP when a direct flow is used (unless "hide my IP"), can see your presence and can address you. Can register your address tags at your anchor, since it knows them (M4 §6.1): it then gets copies of the sealed bundles that reach you there, which it cannot open, and sees how many come and when; you still get all of them. Can be cut off by rotating `tag_key`/`addr_key`. |
 | Holder of a reusable invite link | Cannot learn the inviter's IP, show the inviter any content, or flood the *Known* lane. Can delay unknown requesters on that link while the inviter is offline, at a compute cost that grows with every genuine retry; ends on revocation. |
+| Holder of an invite who claims to be someone else (a contact's account and device ids are known to that contact's contacts) | Can be asked about and accepted, as anyone can, but nothing it sends is shown or takes effect, and nothing meant for the real contact goes to it, before a manifest signed by the claimed account lists its device. Cannot tell from how the inviter's device answers whether that account is a contact there. |
 | A contact who sends a link to a site they control | Learns nothing: a receiving device never makes a network request because of message content (§6.5). The receiver contacts the site only by choosing to open the link. |
 | Blocked account | Loses the ability to address, locate or call the user after key rotation. Still receives the user's messages in shared groups. Can return only as a new, unknown account through a fresh invite. |
 | Thief with a locked device | Hardware-wrapped keys; database unreadable. |
@@ -911,8 +912,8 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `SKIPPED_KEY_LIFETIME` | 30 d | `SKIPPED_PER_SESSION_MAX` | 4000 |
 | `PQ_UNSEALED_CHAINS_MAX` | 8 | `HINT_WINDOW` | 32 |
 | `HELD_ENVELOPES_MAX` | 1000 per device, 72 h | `FRAGMENT_OBJECTS_MAX` | 64 |
-| `FRAGMENT_DATA_LEN` | 393 B | `CONTENT_CHUNK_DATA_LEN` | 370 B |
-| `SESSIONS_PER_PEER_DEVICE` | 2 | `SESSION_RETIRE_AFTER` | 7 d |
+| `FRAGMENT_DATA_LEN` | 390 B; 387 B with the list in the first one (owner, 2026-12-24; was 393) | `CONTENT_CHUNK_DATA_LEN` | 363 B (owner, 2026-12-24; was 370) |
+| `SESSIONS_PER_PEER_DEVICE` | 2 not leaving; 6 held in all (`SESSIONS_HELD_MAX`, implementation) | `SESSION_RETIRE_AFTER` | 7 d |
 | `SETUP_RESEND` | 10 min | `GAP_REQUEST_DELAY` | 60 s |
 | `PENDING_EDITS_MAX` | 1000 per conversation | `PQ_PIECE_LEN` / `PQ_PIECES_MAX` | 32 B / 9 per message |
 | `MAILBOX_HOLD_EPOCHS` | 31 (own and served tags recognised) | `ACK_SECRET_LEN` / `ACK_COMMIT_LEN` | 16 B / 8 B |

@@ -20,7 +20,7 @@ fn known(d: &Device) -> Known {
     Known { account: d.account, device_id: d.device_id, dik_pub: d.dik_public(), spk_id, spk_pub }
 }
 
-fn emits(ev: &[Event]) -> Vec<[u8; 408]> {
+fn emits(ev: &[Event]) -> Vec<[u8; 400]> {
     ev.iter().filter_map(|e| if let Event::Emit { envelope, .. } = e { Some(*envelope) } else { None }).collect()
 }
 
@@ -84,7 +84,7 @@ fn reordered_and_duplicated_delivery() {
     b.known = vec![known(&a)];
     let mut ra = Drbg::new(2, "A1");
     let mut rb = Drbg::new(2, "B1");
-    let mut queue: Vec<[u8; 408]> = emits(&a.setup(&known(&b), None, 0, &mut ra).unwrap());
+    let mut queue: Vec<[u8; 400]> = emits(&a.setup(&known(&b), None, 0, &mut ra).unwrap());
     let mut sent = 0;
     for i in 0..120u64 {
         queue.extend(emits(&a.send_content(&[0xB; 32], &text(i, &format!("m{i}")), i, &mut ra).unwrap()));
