@@ -1358,13 +1358,14 @@ const REINTRO: &str = "reintro_secret_sealed";
 /// `join_secret`, sealed as it will stand in the inviter's `contact` row, until that request is answered
 /// ([`take_join_secret`]).
 ///
-/// One for each request, since a link that is opened again makes another one: the inviter may have
-/// accepted the one before, and only the one that it answered counts.
+/// One for each request, since another invite of the same account makes another one, and so does a link
+/// that is opened again after its join was over (M1a §6.6): the inviter may have accepted the one
+/// before, and only the one that it answered counts.
 pub fn keep_join_secret(store: &mut Store, inviter: &[u8; 32], setup_id: &[u8; 16], secret: &SecretKey32, rng: &mut dyn CryptoRng) -> Result<()> {
     let sealed = store.sealer().seal(rng, "contact", REINTRO, inviter, secret.expose_secret())?;
     txn(store, |tx, _| {
         tx.execute("INSERT INTO join_secret (inviter_account, setup_id, secret_sealed) VALUES (?1, ?2, ?3)", params![&inviter[..], &setup_id[..], sealed])?;
-        // whoever opens a link again and again leaves no more than these
+        // however many joins with one account are begun, no more than these stay
         tx.execute(
             "DELETE FROM join_secret WHERE inviter_account = ?1 AND id NOT IN (SELECT id FROM join_secret WHERE inviter_account = ?1 ORDER BY id DESC LIMIT 4)",
             [&inviter[..]],

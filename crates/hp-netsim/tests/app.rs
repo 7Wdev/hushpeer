@@ -2049,23 +2049,23 @@ fn m10_every_contact_drops_the_old_device_that_still_runs() {
 }
 
 /// M5a §6.3: both ends of a join hold the same `reintro_secret`, by a reusable link and by a single-use
-/// one, and also when the joiner opens a reusable link again after its request went out: that makes a
-/// second request, and the inviter may have accepted the first. (A single-use link opened again so has
-/// no join at all: the inviter answers the first request only, under a tag not listened on any more.)
+/// one, and also when the joiner opens the link again after its request went out: the join goes on
+/// (M1a §6.6). It used to begin anew, and with a single-use link it then never ended: the inviter
+/// answers the first request only, under a tag that nobody listened on any more.
 #[test]
 fn both_ends_of_a_join_hold_the_same_secret() {
     let world = World::new();
     let store = SimDhtStore::new(&world);
     let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 231), None);
     let nat = |last: u8| behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, last));
-    let hosts = [nat(81), nat(82), nat(83), nat(84)];
+    let hosts = [nat(81), nat(82), nat(83), nat(84), nat(85)];
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
     let mut r = App::start("rs-relay", &world, &store, hr, true, 9);
     let mut a = App::start("rs-a", &world, &store, hosts[0], false, 1);
-    let mut js: Vec<App> = (1..4u64).map(|i| App::start(&format!("rs-j{i}"), &world, &store, hosts[i as usize], false, 1 + i)).collect();
+    let mut js: Vec<App> = (1..5u64).map(|i| App::start(&format!("rs-j{i}"), &world, &store, hosts[i as usize], false, 1 + i)).collect();
     accounts(&mut [&mut r, &mut a], &["R", "A"]);
-    accounts(&mut js.iter_mut().collect::<Vec<_>>(), &["J1", "J2", "J3"]);
+    accounts(&mut js.iter_mut().collect::<Vec<_>>(), &["J1", "J2", "J3", "J4"]);
     a.wait(120, "A registered at an anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:")).then_some(()));
     let a_id = a.peek(|s| hp_identity::Account::load(s).unwrap().account_id);
     let secret = |n: &App, of: &[u8; 32]| n.peek(|s| hp_identity::beacon_store::reintro_secrets(s).unwrap().into_iter().find(|(x, _)| x == of).map(|(_, k)| *k.expose_secret()));
