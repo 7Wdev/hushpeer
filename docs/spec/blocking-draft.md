@@ -88,7 +88,7 @@ It runs as any other claim (M1a §6.9): accepted, acknowledged, held under `P`. 
 
 ### 2.6 What the user sees before blocking
 
-"**Block** *Name*? They will be told." Nothing else. A way in is one link for one person (section 3), so none is left open that has to be asked about.
+"**Block** *Name*? They will be told, and your link changes, so they can't come back by it." Below it, small: "Keep my link" (section 3).
 
 ## 3. One link, and a block replaces it
 
@@ -180,7 +180,7 @@ For the many who don't change their app. It costs nobody else anything, and V le
 
 > | They are told, and nobody else | One notice to the blocked account's devices, sealed in their sessions before those are deleted; sent within 30 minutes of the block, apart from the key change. Who only claims the account learns nothing. An unblock is told too, at once, under a key that only the two sides can compute. Neither side can be recognised by it. The device keeps a note, so a new account on it is stopped by the app. |
 
-*Repeat requests* gets: "…are dropped in the *Blocked* lane; through a one-time link they are answered like any claim, and told once the account is proven." *Limit* gets: "A block binds an account. Whoever comes back with a new one needs a new way in, and starts as every newcomer does (§5.3)."
+*Repeat requests* gets: "…are dropped in the *Blocked* lane; through a one-time link they are answered like any claim, and told once the account is proven." *Limit* gets: "A block binds an account. Whoever comes back with a new one needs the new link (§5.3)."
 
 **HLD §5.3** and D11 get section 3: one link that lets people in by itself, up to `AUTO_IN_MAX` a day, and that a block replaces; and for *Known* that a token sorts and the contact's own word lifts.
 
