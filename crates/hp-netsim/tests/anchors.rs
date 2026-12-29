@@ -416,27 +416,57 @@ async fn a_client_goes_to_nobody_who_announces_a_tag_that_others_know() {
 
 /// M4 §6.1, *Senders* (orch, issue #1, 8198191634): Rita's contacts all know her tags. One of them, X,
 /// announces an address of its own as her anchor. Somebody else who writes to her must not come
-/// there: X would learn that one's address, and when they are on.
+/// there: X would learn that one's address, and when they are on. The sender's anchor comes instead.
+/// Without one the sender waits a minute, and goes only for a contact.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_sender_goes_to_nobody_who_announces_the_tag_it_writes_to() {
     use hp_net::dht::DhtApi;
     let world = World::new();
     let store = SimDhtStore::new(&world);
-    let (mut r, _, hs) = relay_and_client(&world, &store);
+    let (mut r, hr, hs) = relay_and_client(&world, &store);
     let hx = world.add_host(Ipv4Addr::new(203, 0, 113, 66), None);
     let _x = world.bind(hx, hp_netsim::NODE_PORT);
     world.tap(hx);
     let x = SimDht::new(&world, hx, hp_netsim::NODE_PORT, &store);
-    let rita = [0x52; 8];
-    x.announce(hp_net::tagdir::tag_infohash(&rita), Some(hp_netsim::NODE_PORT)).await.unwrap();
+    let (rita, group) = ([0x52; 8], [0x53; 8]);
+    for t in [rita, group] {
+        x.announce(hp_net::tagdir::tag_infohash(&t), Some(hp_netsim::NODE_PORT)).await.unwrap();
+    }
     assert!(wait_for(&mut r.events, 60, |e| matches!(e, NetEvent::RelayReady { .. })).await.is_some());
+    let relay = Ipv4Addr::new(203, 0, 113, 100);
+    let sender = |w: &World| w.tapped().iter().filter(|a| *a.ip() != relay).count();
     // the sender has an anchor of its own
     let mut s = client(&world, &store, hs, 1, &TAGS);
     assert!(wait_for(&mut s.events, 120, registered).await.is_some(), "registered");
     assert_eq!(world.tapped().len(), 0, "control: nobody comes to X before");
-    s.net.send(NetCmd::SeekTags(Tags(vec![rita])));
+    let seek = |contacts: &[[u8; 8]], others: &[[u8; 8]]| NetCmd::SeekTags { contacts: Tags(contacts.to_vec()), others: Tags(others.to_vec()) };
+    s.net.send(seek(&[rita], &[group]));
     tokio::time::sleep(Duration::from_secs(60)).await;
-    assert_eq!(world.tapped().len(), 0, "the sender came to somebody who only said to be her anchor");
+    assert_eq!(sender(&world), 0, "the sender came to somebody who only said to be her anchor");
+    let came = world.tapped().len();
+    assert!(came > 0, "control: its anchor did");
+    // X shows no relay's hello: the anchor doesn't try it again at every asking
+    for _ in 0..8 {
+        s.net.send(seek(&[rita], &[group]));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+    assert_eq!(world.tapped().len(), came, "one try in ten minutes");
+    // its anchor goes away. For a minute it waits for another one
+    world.block(hr, hs);
+    assert!(wait_for(&mut s.events, 120, |e| matches!(e, NetEvent::AnchorLost { .. })).await.is_some());
+    for _ in 0..50 {
+        s.net.send(seek(&[rita], &[group]));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(sender(&world), 0, "it waits");
+    for _ in 0..90 {
+        s.net.send(seek(&[], &[rita, group]));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(sender(&world), 0, "to nobody who is no contact, however long");
+    s.net.send(seek(&[rita], &[group]));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(sender(&world) > 0, "for a contact it goes itself then");
     s.shutdown();
     r.shutdown();
 }

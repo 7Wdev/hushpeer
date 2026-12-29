@@ -159,10 +159,15 @@ impl<D: DhtApi> Actor<D> {
         self.dial_holders(due);
     }
 
+    /// The hello of `peer` that came before it was known whether it matters.
+    pub(super) fn early_hello(&mut self, peer: &NodeId) -> Option<RelayHello> {
+        let links: Vec<LinkId> = self.netlinks.iter().filter(|(_, n)| n.peer == *peer).map(|(id, _)| *id).collect();
+        links.iter().find_map(|l| self.past.early.remove(l))
+    }
+
     /// `peer` answered where an anchor was before: its hello, if it is here already, is checked now.
     pub(super) fn past_answered(&mut self, peer: NodeId) {
-        let links: Vec<LinkId> = self.netlinks.iter().filter(|(_, n)| n.peer == peer).map(|(id, _)| *id).collect();
-        if let Some(h) = links.iter().find_map(|l| self.past.early.remove(l)) {
+        if let Some(h) = self.early_hello(&peer) {
             let valid = relay_id::verify_hello(&h, &peer, relay_id::week_of(now_ms() / 1000), self.cfg.pow_bits);
             if self.past.checked(&peer, valid) {
                 self.tell_anchor_links();

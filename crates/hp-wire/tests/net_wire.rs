@@ -29,6 +29,7 @@ fn msgs() -> Vec<(&'static str, NetMsg)> {
         ("net_punch_request", NetMsg::PunchRequest { target: pat::<32>(13), sealed: boxed::<PUNCH_SEALED_LEN>(14) }),
         ("net_punch_forward", NetMsg::PunchForward { observed: ep(15, 51_234), sealed: boxed::<PUNCH_SEALED_LEN>(16) }),
         ("net_invite_punch", NetMsg::InvitePunch { invite_tag: pat::<8>(23), sealed: boxed::<PUNCH_SEALED_LEN>(24) }),
+        ("net_take_there", NetMsg::TakeThere(vec![pat::<8>(25), pat::<8>(26)])),
         ("net_relay_open", NetMsg::RelayOpen { circuit_id: 0xdead_beef, target: pat::<32>(17) }),
         ("net_relay_incoming", NetMsg::RelayIncoming { circuit_id: 7 }),
         ("net_relay_accept", NetMsg::RelayAccept { circuit_id: 7 }),
@@ -44,7 +45,7 @@ fn golden_vectors_and_round_trips() {
     let all = msgs();
     // every type is covered
     let types: std::collections::BTreeSet<u8> = all.iter().map(|(_, m)| m.msg_type()).collect();
-    assert_eq!(types, (0x01..=0x12).collect());
+    assert_eq!(types, (0x01..=0x12).chain([0x16]).collect());
     for (name, m) in all {
         let data = m.encode().unwrap();
         assert_eq!(data[0], NET_VERSION);
@@ -63,7 +64,7 @@ fn golden_vectors_and_round_trips() {
 
 #[test]
 fn unknown_types_are_ignored() {
-    for ty in [0x00u8, 0x13, 0x7f, 0xff] {
+    for ty in [0x00u8, 0x13, 0x15, 0x17, 0x7f, 0xff] {
         assert_eq!(NetMsg::decode(ty, &[NET_VERSION, 1, 2, 3]).unwrap(), None);
     }
 }
@@ -80,6 +81,8 @@ fn limits_are_enforced() {
     assert!(NetMsg::decode(msg_type::REGISTER, &over).is_err());
     let mut zero = vec![NET_VERSION, 0];
     assert!(NetMsg::decode(msg_type::UNREGISTER, &zero).is_err());
+    assert!(NetMsg::decode(msg_type::TAKE_THERE, &zero).is_err());
+    assert!(NetMsg::TakeThere(vec![[0; 8]; REGISTER_MAX as usize + 1]).encode().is_err());
     zero[1] = 1;
     // register flags: reserved bits
     let mut bad = NetMsg::Register(reg(1)).encode().unwrap();

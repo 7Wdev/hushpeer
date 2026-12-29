@@ -40,6 +40,8 @@ pub mod msg_type {
     pub const PROBE_ASK: u8 = 0x10;
     pub const PROBE_DONE: u8 = 0x11;
     pub const INVITE_PUNCH: u8 = 0x12;
+    // 0x13 to 0x15: M5a §6.3 (a mailbox behind a NAT), on its way
+    pub const TAKE_THERE: u8 = 0x16;
 }
 
 /// `RelayHello` caps (bit 0 metered, bit 1 data relay, bit 2 holding).
@@ -114,6 +116,9 @@ pub enum NetMsg {
     /// `invite_tag`, sent to an anchor that serves the tag; `sealed` as in `PunchRequest`, under
     /// the invite's punch key. The anchor forwards it as `PunchForward`.
     InvitePunch { invite_tag: [u8; 8], sealed: Box<[u8; PUNCH_SEALED_LEN]> },
+    /// M4 §6.1: a sender has its own anchor look up the anchors of these recipient tags, go there
+    /// and hand over what it holds for them. The sender itself goes to nobody it doesn't know. No answer.
+    TakeThere(Vec<[u8; 8]>),
 }
 
 fn put_endpoint(v: &mut Vec<u8>, e: &Endpoint) {
@@ -149,6 +154,7 @@ impl NetMsg {
             Self::ProbeRequest { .. } => PROBE_REQUEST,
             Self::ProbeAsk { .. } => PROBE_ASK,
             Self::ProbeDone { .. } => PROBE_DONE,
+            Self::TakeThere(_) => TAKE_THERE,
         }
     }
 
@@ -187,7 +193,7 @@ impl NetMsg {
                     v.extend_from_slice(&i.hold_until_min.to_be_bytes());
                 }
             }
-            Self::Unregister(tags) => {
+            Self::Unregister(tags) | Self::TakeThere(tags) => {
                 v.push(count(tags.len())?);
                 for t in tags {
                     v.extend_from_slice(t);
@@ -259,7 +265,7 @@ impl NetMsg {
     /// ignored (§5). Errors: unknown `NET_VERSION`, out-of-range fields, trailing bytes.
     pub fn decode(msg_type: u8, data: &[u8]) -> Result<Option<Self>> {
         use msg_type::*;
-        if !(RELAY_HELLO..=INVITE_PUNCH).contains(&msg_type) {
+        if !(RELAY_HELLO..=INVITE_PUNCH).contains(&msg_type) && msg_type != TAKE_THERE {
             return Ok(None);
         }
         let mut r = Reader::new(data);
@@ -320,13 +326,13 @@ impl NetMsg {
                 }
                 Self::Registered(items)
             }
-            UNREGISTER => {
+            UNREGISTER | TAKE_THERE => {
                 let n = count(&mut r)?;
                 let mut tags = Vec::with_capacity(n);
                 for _ in 0..n {
                     tags.push(*r.array::<8>()?);
                 }
-                Self::Unregister(tags)
+                if msg_type == TAKE_THERE { Self::TakeThere(tags) } else { Self::Unregister(tags) }
             }
             CACHE_BUNDLE => {
                 let invite_tag = *r.array::<8>()?;

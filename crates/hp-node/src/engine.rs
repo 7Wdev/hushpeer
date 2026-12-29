@@ -2148,10 +2148,22 @@ impl Engine {
                 }
                 // M4 §6.2: the anchor links changed; private tags follow them
                 if let hp_net::node::NetEvent::AnchorLinks(v) = &e {
+                    // M4 §6.1: they take own bundles to the recipients' anchors. A relay goes itself
+                    let relay = self.cfg.internet.as_ref().is_some_and(|i| i.relay);
                     if let Some(live) = self.live.as_mut() {
                         live.anchor_links = v.clone();
+                        let couriers = if relay { Vec::new() } else { v.clone() };
+                        let outs = live.router.step(RIn::SetCouriers(couriers), now, &mut *self.plat.rng);
+                        live.handle_router(outs, now, &mut *self.plat.rng);
                     }
                     self.set_private_tags();
+                }
+                // M4 §6.1 (anchor): the tags that clients have it take bundles to
+                if let hp_net::node::NetEvent::TakenTags(t) = &e
+                    && let Some(live) = self.live.as_mut()
+                {
+                    let outs = live.router.step(RIn::SetTakenTags(t.0.clone()), now, &mut *self.plat.rng);
+                    live.handle_router(outs, now, &mut *self.plat.rng);
                 }
                 // M4 §6.3 (anchor): cached invites' tags are kept within INVITE_TAG_QUOTA (N7)
                 if let hp_net::node::NetEvent::ReservedTags(t) = &e
@@ -2597,7 +2609,10 @@ impl Engine {
             n.send(hp_net::node::NetCmd::AskHoldersOf(hp_net::tagdir::Tags(ask)));
             let seek = live.router.own_unlinked_tags();
             if !seek.is_empty() {
-                n.send(hp_net::node::NetCmd::SeekTags(hp_net::tagdir::Tags(seek)));
+                // which of them are a contact's matters only while no anchor can go there
+                let known = if live.anchor_links.is_empty() { live.contact_tags(now) } else { BTreeSet::new() };
+                let (contacts, others) = seek.into_iter().partition(|t| known.contains(t));
+                n.send(hp_net::node::NetCmd::SeekTags { contacts: hp_net::tagdir::Tags(contacts), others: hp_net::tagdir::Tags(others) });
             }
             // M4 §6.2 (joiner): invite tags of joins whose bundle is still missing
             let joins: Vec<Vec<u8>> = live.store.conn().prepare("SELECT link_sealed FROM joining WHERE state = 1").and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect())).unwrap_or_default();
@@ -5239,6 +5254,20 @@ impl Live {
     /// The tag to address a device (or its account, for chunks): `address_of`.
     fn address(&self, acc: &[u8; 32], dev: Option<[u8; 16]>, now: u64) -> Option<[u8; 8]> {
         address_of(&self.store, &self.account, &self.contacts, acc, dev, now)
+    }
+
+    /// M4 §6.1: the tags of yesterday, today and tomorrow under which what waits goes to contacts and to
+    /// the own account. Not a newcomer's, before its manifest has proven who it is.
+    fn contact_tags(&self, now: u64) -> BTreeSet<[u8; 8]> {
+        let own = self.account.account_id;
+        let known = |a: &[u8; 32]| *a == own || self.contacts.get(a).is_some_and(|c| c.announced && c.tag_key.is_some());
+        let mut to: BTreeSet<([u8; 32], Option<[u8; 16]>)> = self.contacts.keys().chain([&own]).map(|a| (*a, None)).collect();
+        let rows = self.store.conn().prepare_cached("SELECT DISTINCT to_account, to_device FROM outbox WHERE bundle IS NOT NULL AND to_account IS NOT NULL AND to_device IS NOT NULL");
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = rows.and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect())).unwrap_or_default();
+        to.extend(rows.into_iter().filter_map(|(a, d)| Some((a.try_into().ok()?, Some(d.try_into().ok()?)))));
+        let day = hp_wire::consts::TAG_EPOCH.as_millis() as u64;
+        let days = [now.saturating_sub(day), now, now.saturating_add(day)];
+        to.into_iter().filter(|(a, _)| known(a)).flat_map(|(a, d)| days.map(|at| self.address(&a, d, at))).flatten().collect()
     }
 
     /// M5a §5.3 (orch, issue #1, 7994988137): before a link comes up, each own bundle that nobody can

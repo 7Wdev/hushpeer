@@ -33,6 +33,9 @@ pub enum Case {
     G,
     R,
     F,
+    /// M4 §6.1: an own bundle for this device's anchor, which takes it to the recipient's
+    /// (`Input::SetCouriers`). It costs no copy.
+    T,
 }
 
 impl Case {
@@ -41,7 +44,7 @@ impl Case {
             Case::D | Case::Dm | Case::Dp => 0,
             Case::L => 1,
             Case::G => 2,
-            Case::R => 3,
+            Case::R | Case::T => 3,
             Case::F => 4,
         }
     }
@@ -202,6 +205,14 @@ pub enum Input {
     /// publicly reachable inviter's reusable invite tags, shown only to its own anchors). They
     /// must also be listen tags (extra tags) for bundles on them to be taken.
     SetPrivateTags { tags: Vec<[u8; 8]>, links: Vec<LinkId> },
+    /// M4 §6.1, sender: the links to this device's anchors, which take its bundles to the recipients'
+    /// anchors. Such a link gets an own bundle whose recipient is on no link also when its copies are
+    /// spent (case T): the anchor may be a new one. Replaces the set.
+    SetCouriers(Vec<LinkId>),
+    /// M4 §6.1 (anchor): the tags that clients have it take bundles to. Whoever is announced for one
+    /// can be anybody, so a bundle on it is not given away with its last copy (case D): it stays for
+    /// the next one that says it is the recipient's anchor, until the ack. Replaces the set.
+    SetTakenTags(Vec<[u8; 8]>),
     /// M4 §6.2 (anchor): a revoked invite. Held relay copies whose first tag is one of these are
     /// purged (the requests held for it); own bundles are kept.
     DropTags(Vec<[u8; 8]>),
@@ -518,6 +529,9 @@ pub struct Router {
     /// M4 §6.2: see `Input::SetPrivateTags`; `interest_private` is the filter with them.
     private: Vec<[u8; 8]>,
     private_links: Vec<LinkId>,
+    /// M4 §6.1: see `Input::SetCouriers` and `Input::SetTakenTags`.
+    couriers: Vec<LinkId>,
+    taken: BTreeSet<[u8; 8]>,
     interest_private: BitFilter,
     /// M4 §6.2: own bundles on a private tag that arrived over a non-private link. They are
     /// treated as foreign relay copies (carried like any carrier would) and reach this device's
@@ -720,6 +734,8 @@ impl Router {
             link_client: BTreeMap::new(),
             private: Vec::new(),
             private_links: Vec::new(),
+            couriers: Vec::new(),
+            taken: BTreeSet::new(),
             interest_private: BitFilter::new(15),
             cloaked: BTreeSet::new(),
             shared: BTreeSet::new(),
@@ -1877,6 +1893,15 @@ impl Router {
                     self.tick(now_ms, &mut out);
                 }
             }
+            Input::SetCouriers(links) => {
+                if links != self.couriers {
+                    // decided again there: what waited for an anchor goes to it
+                    let new: Vec<LinkId> = links.iter().copied().filter(|l| !self.couriers.contains(l)).collect();
+                    self.couriers = links;
+                    self.plan_needed.extend(new.into_iter().filter(|l| self.links.get(l).is_some_and(|k| k.peer.summary.is_some())));
+                }
+            }
+            Input::SetTakenTags(tags) => self.taken = tags.into_iter().collect(),
             Input::DropTags(tags) => {
                 let gone: Vec<[u8; 16]> = self.stores.held.iter().filter(|(_, h)| h.from != From::Own && tags.contains(&h.bundle.tags()[0])).map(|(id, _)| *id).collect();
                 for id in gone {
@@ -3700,6 +3725,10 @@ impl Router {
         // M4 (C2): a peer announcing no free store (paused, or full) takes no foreign copies:
         // only D and D′ (above) go to it
         let peer_full = self.p.m4_announce_full && k.peer.hello.as_ref().is_some_and(|hh| hh.store_free_kib == 0);
+        // M4 §6.1: an own bundle whose copies are spent goes to this device's anchor all the same
+        if h.copies <= 1 && !d_only && !peer_full && h.bundle.hops_left() > 0 && h.acts_own() && self.couriers.contains(&link) && self.links_for_tags(&tags[..1]).is_empty() {
+            return Ok(Case::T);
+        }
         // M5a: a bundle whose copies are all handed over goes straight to its recipient only
         if h.copies == 0 {
             return Err(false);
@@ -4062,7 +4091,7 @@ impl Router {
         let mut b = h.bundle.clone();
         let copies = h.copies;
         let give = match case {
-            Case::D | Case::Dm | Case::Dp | Case::G | Case::F => 1,
+            Case::D | Case::Dm | Case::Dp | Case::G | Case::F | Case::T => 1,
             Case::L => copies,
             Case::R => copies / 2,
         };
@@ -4077,6 +4106,8 @@ impl Router {
         // summary lists it (M5a). Bundles that are never acknowledged (request fragments, the chunks
         // of long content) stay until they expire, but make room first (`Held::had`)
         let anchored = matches!(h.store, StoreKind::Anchor(_) | StoreKind::Reserved(_)) && case == Case::D;
+        // M4 §6.1: an anchor cannot tell who took it: the recipient's anchor, or one who says so
+        let taken = case == Case::D && h.from != From::Own && self.taken.contains(&h.bundle.tags()[0]);
         // M4 deferred delete: L, F and R's given copies wait for the peer's next summary
         let defer = self.p.m4_deferred_delete && h.bundle.kind() != BundleKind::Symbol && matches!(case, Case::L | Case::F | Case::R);
         // M5a: L and F take the copies, not the bundle. A hand-over can be lost (the link ends before
@@ -4097,6 +4128,9 @@ impl Router {
                 Case::D | Case::Dm => {
                     if anchored {
                         // stays
+                    } else if taken && h.copies <= 1 {
+                        // stays, for its recipient only
+                        h.copies = 0;
                     } else if h.copies > 1 {
                         h.copies -= 1;
                     } else if !self.p.diag_keep_last {
@@ -4113,6 +4147,7 @@ impl Router {
                     }
                 }
                 Case::R => h.copies -= give,
+                Case::T => {}
             }
         }
         if case == Case::G {

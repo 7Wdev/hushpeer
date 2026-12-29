@@ -2177,3 +2177,144 @@ fn both_ends_of_a_join_hold_the_same_secret() {
         assert!(seen.insert(both.0), "each contact has one of its own");
     }
 }
+
+// ------------------------------------------------------------------------------------------------
+// M4 §6.1, *Senders*: a sender's anchor takes its messages to the recipient's (orch, issue #1,
+// 8199861527).
+
+/// Two contacts who can't reach each other, each at relays of its own.
+struct Apart {
+    world: World,
+    store: SimDhtStore,
+    relays: Vec<App>,
+    a: App,
+    b: App,
+    /// The conversation at A and at B.
+    conv: (ConvId, ConvId),
+}
+
+const A_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 11);
+
+/// `split`: there are two relays, and each of A and B reaches one of them only. Else there are six,
+/// which both can reach.
+fn apart(tag: &str, split: bool) -> Apart {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, A_IP);
+    let hb = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, 12));
+    let hr: Vec<HostId> = (0..if split { 2 } else { 6 }).map(|i| world.add_host(Ipv4Addr::new(203, 0, 113 + i, 20), None)).collect();
+    if split {
+        world.block(ha, hr[1]);
+        world.block(hb, hr[0]);
+    }
+    let mut relays: Vec<App> = hr.iter().enumerate().map(|(i, h)| App::start(&format!("{tag}-r{i}"), &world, &store, *h, true, 20 + i as u64)).collect();
+    for r in &mut relays {
+        accounts(&mut [r], &["R"]);
+        r.wait(60, "relay", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("RelayReady")).then_some(()));
+    }
+    let mut a = App::start(&format!("{tag}-a"), &world, &store, ha, false, 1);
+    let mut b = App::start(&format!("{tag}-b"), &world, &store, hb, false, 2);
+    accounts(&mut [&mut a, &mut b], &["A", "B"]);
+    a.tx.send(Command::CreateInvite { reusable: false });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    b.tx.send(Command::OpenInvite { link });
+    let added = |e: &Event| if let Event::ContactAdded { conv, .. } = e { Some(*conv) } else { None };
+    let cb = b.wait(120, "contact at B", added);
+    let ca = a.wait(60, "contact at A", added);
+    reachable(&mut a, &mut b);
+    for n in [&mut a, &mut b] {
+        n.wait(120, "registered at an anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:") && !stage.starts_with("Registered { ok: 0")).then_some(()));
+    }
+    // the sets and manifests settle, then there is no way between the two any more
+    std::thread::sleep(Duration::from_secs(10));
+    world.block(ha, hb);
+    let (sa, sb) = (a.stop(), b.stop());
+    Apart { a: App::reopen(sa), b: App::reopen(sb), world, store, relays, conv: (ca, cb) }
+}
+
+/// Somebody who knows B's tags, X, says that it is B's anchor, takes what comes and says nothing.
+/// B's message is at B's anchor all the same within 30 s, and B has it soon after it comes back. A's
+/// address never comes to X.
+#[test]
+fn a_message_is_taken_to_the_recipients_anchor_past_one_who_only_says_so() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut p = apart("past", true);
+    p.a.wait(60, "A's account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    p.b.wait(60, "B's account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    let tags: Vec<[u8; 8]> = p.b.peek(|s| {
+        let me = hp_identity::account::Account::load(s).unwrap();
+        let k = hp_crypto::SecretBytes::from_array(*hp_identity::account::own_aks(s, &me).unwrap().tag_key.expose_secret());
+        let now = SystemClock.now_ms() / hp_wire::consts::TAG_EPOCH.as_millis() as u64;
+        [now, now + 1].iter().map(|e| hp_crypto::tag(&k, hp_crypto::TagKind::Device(&me.device.device_id), *e)).collect()
+    });
+    p.b.wait(120, "B at its anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:") && !stage.starts_with("Registered { ok: 0")).then_some(()));
+    // X, a relay with a client of its own that registers B's tags. Neither A nor B anchors there
+    let hx = p.world.add_host(Ipv4Addr::new(203, 0, 119, 20), None);
+    p.world.block(p.a.host, hx);
+    p.world.block(p.b.host, hx);
+    let mut x = App::start("past-x", &p.world, &p.store, hx, true, 9);
+    accounts(&mut [&mut x], &["X"]);
+    x.wait(60, "relay", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("RelayReady")).then_some(()));
+    let hy = p.world.add_host(Ipv4Addr::new(192, 0, 2, 66), None);
+    for r in &p.relays {
+        p.world.block(r.host, hy);
+    }
+    let mut cfg = hp_net::node::NetConfig::new(false);
+    cfg.pow_bits = 4;
+    let mut y = hp_netsim::SimNode::start(&p.world, &p.store, hy, cfg, 77);
+    y.net.send(hp_net::node::NetCmd::SetMyTags(hp_net::tagdir::Tags(tags)));
+    let end = Instant::now() + Duration::from_secs(120);
+    while !std::iter::from_fn(|| y.events.try_recv().ok()).any(|e| matches!(e, hp_net::node::NetEvent::Registered { ok: 2.., .. })) {
+        assert!(Instant::now() < end, "X never said that it is B's anchor");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    p.world.tap(hx);
+    let saved = p.b.stop();
+    std::thread::sleep(Duration::from_secs(5));
+    let bundles = |s: &mut Store| -> Vec<Vec<u8>> { s.conn().prepare("SELECT bundle_id FROM outbox WHERE bundle_id IS NOT NULL").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect() };
+    let before = p.a.peek(bundles);
+    let t = Instant::now();
+    p.a.tx.send(Command::SendText { conv: p.conv.0, text: "past X".into(), reply_to: None, preview: None });
+    let ids = p.a.until_store(20, "the message's bundle", |s| Some(bundles(s).into_iter().filter(|i| !before.contains(i)).collect::<Vec<_>>()).filter(|v| !v.is_empty()));
+    let has = |s: &mut Store| s.relay().carried().unwrap().iter().any(|c| ids.iter().any(|i| i[..] == c.1[..])).then_some(());
+    p.relays[1].until_store(30, "it at B's anchor", has);
+    eprintln!("[past] at B's anchor after {:?}", t.elapsed());
+    x.until_store(10, "X took it too", has);
+    let t = Instant::now();
+    p.b = App::reopen(saved);
+    p.b.wait(60, "the message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "past X").then_some(()));
+    eprintln!("[past] B has it {:?} after it came back", t.elapsed());
+    assert!(!p.world.tapped().is_empty(), "control: somebody came to X");
+    assert!(p.world.tapped().iter().all(|s| *s.ip() != A_IP), "X saw A's address");
+    y.shutdown();
+}
+
+/// What a message takes between two contacts whose punch fails, both on, 30 each way: over what the
+/// two have found for it (`HP_SIM_SPLIT` unset: a relayed link, or a link to the other one's anchor),
+/// or from anchor to anchor alone (`HP_SIM_SPLIT=1`: neither reaches the other's relay).
+#[test]
+#[ignore]
+fn latency_chat_without_a_direct_link() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let split = std::env::var("HP_SIM_SPLIT").is_ok_and(|v| v == "1");
+    let mut p = apart("chat", split);
+    for (n, who) in [(&mut p.a, "A"), (&mut p.b, "B")] {
+        n.wait(60, who, |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+        n.wait(120, "at its anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:") && !stage.starts_with("Registered { ok: 0")).then_some(()));
+    }
+    let (mut first, mut rest) = (Vec::new(), Vec::new());
+    for i in 0..60 {
+        let (from, to, conv) = if i % 2 == 0 { (&mut p.a, &mut p.b, p.conv.0) } else { (&mut p.b, &mut p.a, p.conv.1) };
+        to.log.clear();
+        let text = format!("message {i}");
+        let t = Instant::now();
+        from.tx.send(Command::SendText { conv, text: text.clone(), reply_to: None, preview: None });
+        to.wait(120, "the message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == text).then_some(()));
+        if i < 2 { &mut first } else { &mut rest }.push(t.elapsed().as_secs_f64());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    eprintln!("[latency] the first each way: {first:.2?}");
+    report(if split { "chat from anchor to anchor" } else { "chat, punch fails, six relays" }, &rest, "none; information");
+}
