@@ -275,23 +275,29 @@ fn a_contact_gets_the_new_set_whoever_begins_the_session() {
 
 /// Step 5: what the user writes to a device without a session makes one at once, but not with somebody
 /// met just now. Their other devices don't know this account yet and would refuse it; they set one up
-/// themselves. If none has by `MET_WAIT_MS`, this device does, and what waited goes.
+/// themselves. If none has by `MET_WAIT_MS`, this device does, and what waited goes. A device that their
+/// account got after the two met is not waited for.
 #[test]
 fn somebody_met_just_now_sets_the_session_up_themselves() {
-    for met in [false, true] {
-        let mut w = world(&format!("push-met-{met}"), 921 + u64::from(met));
+    for (i, (met, there)) in [(false, true), (true, true), (true, false)].into_iter().enumerate() {
+        let mut w = world(&format!("push-met-{i}"), 921 + i as u64);
         let mk = w.p.m.key();
         w.r.live().store.conn().execute("DELETE FROM restored_device", []).unwrap();
         w.r.live().push.restored();
         if met {
             let t = w.t;
-            w.r.live().met.insert(mk.0, t);
+            w.r.live().meets(mk.0, t);
+            let devices = w.r.live().met[&mk.0].1.clone();
+            assert_eq!(devices, Some(BTreeSet::from([mk.1])), "those of the manifest here");
+            if !there {
+                w.r.live().met.insert(mk.0, (t, Some(BTreeSet::from([[0xD0; 16]]))));
+            }
         }
         write(&mut w.r, &mk.0, "hello");
         let has = |w: &mut World| w.r.live().dev.active_session(&mk.0, &mk.1).is_some();
         let waits = |w: &mut World| -> i64 { w.r.live().store.conn().query_row("SELECT count(*) FROM forward_out WHERE kind = 2 AND to_device = ?1", [&mk.1[..]], |r| r.get(0)).unwrap() };
-        assert_eq!(has(&mut w), !met);
-        if met {
+        assert_eq!(has(&mut w), !met || !there);
+        if met && there {
             assert_eq!(waits(&mut w), 1);
             w.later(MET_WAIT_MS - 1_000);
             let t = w.t;
@@ -306,8 +312,8 @@ fn somebody_met_just_now_sets_the_session_up_themselves() {
             tick(&mut w.r, t);
             w.later(1_000);
         }
-        assert!(has(&mut w) && waits(&mut w) == 0, "{met}: the message went in the session");
-        assert!(w.r.live().met.is_empty());
+        assert!(has(&mut w) && waits(&mut w) == 0, "{met} {there}: the message went in the session");
+        assert_eq!(w.r.live().met.is_empty(), !met || there);
     }
 }
 
