@@ -4039,22 +4039,27 @@ impl Engine {
     /// Outbox rows without a bundle: compute the address, mint postage off the engine thread.
     fn build_pending(&mut self, now: u64) {
         let Some(live) = self.live.as_mut() else { return };
-        type R = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64, u8, bool);
+        type R = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64, u8, bool, u8);
         // M1a §5.4: the own identity that goes to a contact's device again (`again`) comes last
         let rows: Vec<R> = {
             // not the rows that wait for an own device behind the own set (`address_of` gives them no
             // tag): there can be a month of them, and this runs in every iteration
             let sql = "SELECT o.out_id, o.envelope, o.to_account, o.to_device, o.tag0, o.ack_secret_sealed, o.expiry_ms, o.created_ms, o.kind, \
-                       EXISTS (SELECT 1 FROM identity_sent s WHERE s.message_id = o.message_id AND s.account_id = o.to_account AND s.sends > 1) AS again \
-                       FROM outbox o WHERE o.bundle IS NULL \
+                       EXISTS (SELECT 1 FROM identity_sent s WHERE s.message_id = o.message_id AND s.account_id = o.to_account AND s.sends > 1) AS again, \
+                       CASE WHEN o.kind = ?2 THEN 0 \
+                       WHEN o.kind = ?3 OR m.content_type = ?4 AND EXISTS (SELECT 1 FROM identity_sent s WHERE s.account_id = o.to_account AND s.ctype = ?4 \
+                       AND s.message_id = o.message_id AND (o.to_device IS NULL OR s.device_id = o.to_device)) THEN 1 \
+                       WHEN m.content_type < ?4 AND m.content_type NOT IN (?5, ?6) THEN 2 ELSE 3 END \
+                       FROM outbox o LEFT JOIN message m ON m.conv_id = o.conv_id AND m.message_id = o.message_id WHERE o.bundle IS NULL \
                        AND NOT (o.tag0 IS NULL AND o.to_account = ?1 AND o.to_device IN (SELECT device_id FROM own_aks_lag)) ORDER BY again, o.out_id";
             let Ok(mut st) = live.store.conn().prepare_cached(sql) else { return };
-            st.query_map([&live.account.account_id[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+            let values = params![&live.account.account_id[..], KIND_SETUP, push::KIND_NOTICE, ctype::MANIFEST, ctype::DELIVERED, ctype::READ];
+            st.query_map(values, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?))).map(|it| it.flatten().collect()).unwrap_or_default()
         };
         // M1b §6.7: what goes again under a contact's new set keeps its number, so it would come
         // before all that was written since. It goes after what waits for others, and with it all
         // that waits for that contact, so that the order of its rows stays
-        let mut rows = rows;
+        let mut rows = users_first(rows, |r| r.2.as_deref().filter(|a| !r.9 && *a != live.account.account_id), |r| r.10);
         let behind = std::mem::take(&mut live.behind);
         let to = |r: &R| r.2.as_deref().and_then(|a| <[u8; 32]>::try_from(a).ok()).filter(|a| behind.contains(a));
         if !behind.is_empty() {
@@ -4071,7 +4076,7 @@ impl Engine {
         let mut free = live.building.is_empty() && live.stamping.is_empty() && live.late.idle();
         let mut jobs = Vec::new();
         let mut bindings = std::collections::BTreeSet::new();
-        for (row, env, to_acc, to_dev, tag0, ack, expiry, created, kind, again) in rows {
+        for (row, env, to_acc, to_dev, tag0, ack, expiry, created, kind, again, _) in rows {
             if live.building.contains(&row) {
                 continue;
             }
@@ -4270,6 +4275,35 @@ impl Engine {
             }
         });
     }
+}
+
+/// M1b §6.7: the rows to one contact (`to`) in the order in which they are built. The contact can hold
+/// back what the user wrote for dozens of chunks: a manifest and a prekey record go in chunks that nobody
+/// acknowledges, so they stay in the outbox until they run out, and all go again under a new set. So by
+/// `group`: 0 a setup, without which the rest can't be opened; 1 a manifest that the device still lacks,
+/// and a notice, which leads it to one; 2 what the user wrote; 3 the rest. Each group keeps its order, and
+/// every other row its place, so no contact's rows wait longer for another's.
+fn users_first<R>(rows: Vec<R>, to: impl Fn(&R) -> Option<&[u8]>, group: impl Fn(&R) -> u8) -> Vec<R> {
+    let mut places: BTreeMap<&[u8], Vec<usize>> = BTreeMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        if let Some(a) = to(r) {
+            places.entry(a).or_default().push(i);
+        }
+    }
+    let mut key: Vec<usize> = (0..rows.len()).collect();
+    for at in places.into_values() {
+        let mut by = at.clone();
+        by.sort_by_key(|i| rows.get(*i).map(&group));
+        // the row `from` goes to the place `place`
+        for (from, place) in by.into_iter().zip(at) {
+            if let Some(k) = key.get_mut(from) {
+                *k = place;
+            }
+        }
+    }
+    let mut rows: Vec<(usize, R)> = key.into_iter().zip(rows).collect();
+    rows.sort_by_key(|(k, _)| *k);
+    rows.into_iter().map(|(_, r)| r).collect()
 }
 
 /// What a row's bundle is made of: its slot 0 and the key of the cover for it, or it is made already.
@@ -15136,6 +15170,85 @@ mod duty_tests {
         }
         out.sort_by_key(|(row, _, _)| *row);
         out.into_iter().map(|(_, b, _)| b).collect()
+    }
+
+    /// M1b §6.7: in which order the bundles to one contact are built. What the user wrote doesn't wait for
+    /// the contact's dozens of chunks of manifests and prekey records, which stay in the outbox until they
+    /// run out; only a setup, a manifest that its device still lacks and a notice go before it. Each
+    /// group keeps its order, and the rows of others their places.
+    #[test]
+    fn what_the_user_wrote_is_built_before_manifests_and_prekeys_that_a_contact_has() {
+        let mut m = engine("user-first", 171);
+        let (c, d) = ([0x61u8; 32], [0x62u8; 32]);
+        for a in [&c, &d] {
+            let set = m.set();
+            m.add(a, &set);
+        }
+        m.e.refresh_contacts();
+        // (its name, to whom, the row's kind, what it is of: message and content type)
+        let rows: [(&str, [u8; 32], u8, Option<(u8, u8)>); 12] = [
+            ("prekey", c, 0, Some((1, ctype::PREKEY))),
+            ("old manifest", c, 0, Some((2, ctype::MANIFEST))),
+            ("D's prekey", d, 0, Some((1, ctype::PREKEY))),
+            ("manifest", c, 0, Some((3, ctype::MANIFEST))),
+            ("key set", c, 0, Some((4, ctype::ADDRESS_KEY_SET))),
+            ("text 1", c, 0, Some((5, ctype::TEXT))),
+            ("receipt", c, 0, Some((6, ctype::DELIVERED))),
+            ("no message's", c, 0, None),
+            ("setup", c, KIND_SETUP, None),
+            ("notice", c, push::KIND_NOTICE, None),
+            ("text 2", c, 0, Some((7, ctype::REPLY))),
+            ("D's text", d, 0, Some((8, ctype::TEXT))),
+        ];
+        let live = m.e.live.as_ref().unwrap();
+        for a in [&c, &d] {
+            live.store.conn().execute("INSERT OR IGNORE INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&conv_of(a)[..], &a[..]]).unwrap();
+        }
+        for (_, to, _, what) in &rows {
+            if let Some((id, ct)) = what {
+                let sql = "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (?1, ?2, ?3, zeroblob(16), ?4, ?4, ?5, x'00', 1)";
+                live.store.conn().execute(sql, params![&conv_of(to)[..], &[*id; 8][..], &live.account.account_id[..], T0 as i64, ct]).unwrap();
+            }
+        }
+        // `sends`: the manifest went so many times to C's device, whose receipt hasn't come (0: it has)
+        let mut order = |sends: u8, built: bool| -> Vec<&str> {
+            let (me, mut from_worker) = mpsc::unbounded_channel();
+            m.e.me = me;
+            let live = m.e.live.as_mut().unwrap();
+            live.building.clear();
+            live.store.conn().execute_batch("DELETE FROM outbox; DELETE FROM identity_sent").unwrap();
+            if sends > 0 {
+                live.store.conn().execute("INSERT INTO identity_sent (account_id, device_id, ctype, message_id, sends) VALUES (?1, ?2, ?3, ?4, ?5)", params![&c[..], &[7u8; 16][..], ctype::MANIFEST, &[3u8; 8][..], sends]).unwrap();
+            }
+            let mut names = HashMap::new();
+            for (i, (name, to, kind, what)) in rows.iter().enumerate() {
+                // a chunk is for every device of the contact
+                let dev = (!name.contains("manifest") && !name.contains("prekey")).then_some([7u8; 16]);
+                let sql = "INSERT INTO outbox (envelope, to_account, to_device, created_ms, kind, expiry_ms, conv_id, message_id) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)";
+                live.store.conn().execute(sql, params![vec![i as u8 + 1; ENVELOPE_LEN], &to[..], dev.as_ref().map(|d| &d[..]), T0 as i64, kind, &conv_of(to)[..], what.map(|(id, _)| vec![id; 8])]).unwrap();
+                let row = live.store.conn().last_insert_rowid();
+                if built && *name == "manifest" {
+                    // it has gone, and stays until it runs out
+                    live.store.conn().execute("UPDATE outbox SET bundle = zeroblob(480), bundle_id = zeroblob(16) WHERE out_id = ?1", [row]).unwrap();
+                    continue;
+                }
+                names.insert(row, *name);
+            }
+            m.e.build_pending(T0);
+            let mut out = Vec::new();
+            // (one that goes a second time waits until nothing else is built)
+            while out.len() < names.len() - usize::from(sends == 2) {
+                let Some(EngineInput::Built(v)) = from_worker.blocking_recv() else { panic!("the worker stopped") };
+                out.extend(v.iter().map(|(row, _, _)| names[row]));
+            }
+            out
+        };
+        assert_eq!(order(1, false), ["setup", "manifest", "D's text", "notice", "text 1", "text 2", "prekey", "old manifest", "key set", "receipt", "no message's", "D's prekey"], "C's device lacks the manifest");
+        assert_eq!(order(0, false), ["setup", "notice", "D's text", "text 1", "text 2", "prekey", "old manifest", "manifest", "key set", "receipt", "no message's", "D's prekey"], "it has it");
+        // the receipt never comes: what is written waits for the manifest's one sending and no longer
+        let gone = ["setup", "notice", "D's text", "text 1", "text 2", "prekey", "old manifest", "key set", "receipt", "no message's", "D's prekey"];
+        assert_eq!(order(1, true), gone, "the manifest has gone once");
+        assert_eq!(order(2, false), gone, "it goes a second time, after everything else");
     }
 
     /// A contact M that has this device's tags can send it a setup in another account's name. Whether

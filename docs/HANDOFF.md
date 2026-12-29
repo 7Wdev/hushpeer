@@ -641,11 +641,23 @@ The mobile renderer passes the surface configuration required by the locked vers
 - **What was wrong, since 2026-12-02:** the relays found were sorted and the first free ones dialed, by every device alike. M4 §4.3 asks for different /16 networks. Whoever ran three relays with low addresses became the only anchors of all who found them, saw when these are on, and could hold back what comes for them. The implementor met it in M10's harness, where the lowest addresses filled up first.
 - **Now:** drawn at random, every /16 with the same chance, different ones as long as there are any. Four tests in `choice.rs`.
 - **Not done:** metered relays and round-trip times aren't looked at. `QuotaFull` means "I'm full" as well as "you have your 64 tags": a client with more than 64 tags takes every relay for full, leaves 64 tags at each, and has no lasting anchor (read in the code; train 5).
+**After a push the link is bound in the session (orch's implementor, 2026-12-29; for train 4, not gated).** Spec M5a §6.3, "As built". No new frame or type.
+- **What was wrong:** the exchange makes its one offer before the push's session is there. In two traced runs one of six links between the restored device and its contacts was bound.
+- **What it does now:** the restored device sends a stamped `LINK_BINDING` in that session, once for a link, and the contact answers with its own.
+- **Where:** `answer_part` and `bind_pushed` in `hp-node` `engine/push.rs`, `may_bind` in `engine/exchange.rs`. **Tests:** five new in `engine::push::tests`, and two older ones ask for it too. `engine::push::` 26/0/0 on 15bf5b62 with this and the change below (Windows, release).
+- **Measured, the small M10 run, three runs with both changes:** the message that had taken 34 s is there after 9.9, 10.8 and 11.1 s; 3, 4 and 4 of 4 links bound (the restored device's mailbox is the fourth). The first run's miss led to the case of a setup that came in bundles first, cured since; not measured again.
+- **Not run yet:** anything on 46436867, the whole of `hp-node`, clippy.
 
-**Train 4, being joined on `orch/train-4` (orch, 2026-12-29; not built or gated as a whole yet).** Lands on `main` after the full gate on Windows and Linux. **Every store must be made anew** (table `past_anchor`).
+**What the user wrote goes before old manifests and prekey records (orch's implementor, 2026-12-29; for train 4, not gated).** Spec M1b §6.7. No wire change, no migration.
+- **What was wrong:** in the small M10 run a contact's message took 34 s to the restored device. It lay behind 159 bundles of the contact's own manifests and prekey records, which nobody acknowledges, on a link that gives 8 bundles a second. By the code a contact of years has up to about 80 of them.
+- **What it does now:** the bundles to one contact are built in four groups: a setup, a manifest that its device lacks and a notice, what the user wrote, the rest. Rows of other contacts keep their places.
+- **Where:** `build_pending` and `users_first` in `hp-node` `engine.rs`. **Test:** `what_the_user_wrote_is_built_before_manifests_and_prekeys_that_a_contact_has`; it failed before, and passes on 15bf5b62 with this change (Windows, release).
+- **Not run yet:** anything on 46436867, the whole of `hp-node`, clippy.
+
+**Train 4, joined on `orch/train-4b` (orch, 2026-12-29; everything is in it, not built or gated as a whole yet).** Lands on `main` after the full gate on Windows and Linux. **Every store must be made anew** (table `past_anchor`).
 - **In it:** only the devices of a meeting are waited for (`orch/met-devices`); paces for `Interest` and `AckOffer` (`claude/review-interest`); a process that ends with a node in it (`claude/exit-crash`); the M5a report for M1 to M9 (`claude/m5a-report`); **the address leak** (`claude/review-collect`, M4 §6.1): whoever had an open invite's link could announce themselves as a holder of its tag, and the inviter's device came to them and showed its address. Now a device asks for holders only under the tags of its own standing set, and goes back to its own past anchors for the rest.
 - **The room a full disk gets** (`claude/m5a-relay-room`) is in it as well: what strangers left makes way, and the end of a process waits for it.
-- **Still to come:** from orch's implementor the order of a device's bundles and the link proof after a push.
+- **And the last three:** anchors are drawn from different networks; what the user wrote goes before old manifests and prekey records; after a push the link is bound in the session. Each has its own entry here.
 - **Train 5:** relays that do something in a client's name, on one common piece: the joiner's own anchor fetches the bundle, "take it there", and a backup held by a mailbox behind a NAT (M6).
 
 **A process that ends with a node in it still crashed now and then (Cloud helper, branch `claude/exit-crash` from `main` `35b3d84`, 2026-12-29, for review, not gated).** `hp-node` `lib.rs` (`EventReceiver`'s drop), `engine.rs` (`Engine::steps`); M3 §7.2. No wire change, no schema change.
