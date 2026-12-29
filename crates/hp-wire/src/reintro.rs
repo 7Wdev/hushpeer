@@ -184,8 +184,15 @@ impl ReintroPart {
         (1..=most).contains(&parts) && part < parts
     }
 
+    /// Whether `part` of `parts` may hold `len` bytes: every one but the last is full, so a message
+    /// has one way to be cut (M5a §7.4).
+    fn filled(part: u16, parts: u16, len: usize) -> bool {
+        const FULL: usize = FRAME_M_CAP - PART_HEADER_LEN;
+        if part + 1 < parts { len == FULL } else { (1..=FULL).contains(&len) }
+    }
+
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
-        if !Self::fits(self.msg_type, self.part, self.parts) || self.data.is_empty() {
+        if !Self::fits(self.msg_type, self.part, self.parts) || !Self::filled(self.part, self.parts, self.data.len()) {
             return Err(bad_part(4));
         }
         let mut v = Zeroizing::new(Vec::with_capacity(PART_HEADER_LEN + self.data.len()));
@@ -212,7 +219,7 @@ impl ReintroPart {
             return Err(bad_part(4));
         }
         let data = Zeroizing::new(r.bytes(r.remaining())?.to_vec());
-        if data.is_empty() || data.len() > REINTRO_MSG_MAX {
+        if !Self::filled(part, parts, data.len()) {
             return Err(bad_part(PART_HEADER_LEN));
         }
         Ok(Self { msg_type, msg_seq, part, parts, data })
