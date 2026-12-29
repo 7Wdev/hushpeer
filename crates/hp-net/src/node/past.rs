@@ -11,6 +11,7 @@
 //! ([`NetEvent::AnchorsHad`], `NetConfig::past_anchors`).
 
 use super::*;
+use hp_wire::net::RelayHello;
 
 /// An anchor keeps an invite's tag this long after its client left, so nothing waits for longer.
 const KEEP: Duration = hp_wire::consts::ANCHOR_HOLD_MAX_RESERVED;
@@ -43,8 +44,15 @@ struct Had {
 #[derive(Default)]
 pub(super) struct Past {
     at: HashMap<SocketAddrV4, Had>,
-    /// Who answered at those addresses: a link to one of them is a link to an anchor.
+    /// Who answered at those addresses and has shown since that it is a relay: a link to one of them
+    /// is a link to an anchor. An address moves on: after a few days whoever has it now may be
+    /// anybody, and the private tags aren't for them (orch, 8197076264).
     peers: std::collections::HashSet<NodeId>,
+    /// Who answered there and hasn't shown it yet.
+    unproven: std::collections::HashSet<NodeId>,
+    /// Hellos that came before it was known whether they matter: a link's first frame and the end
+    /// of its dial reach the actor by two channels, in either order.
+    early: HashMap<LinkId, RelayHello>,
     told_ms: u64,
 }
 
@@ -103,9 +111,28 @@ impl Past {
         AnchorsHad(v)
     }
 
-    /// `peer` answered at `addr`. Whether that is an anchor of before.
+    /// `peer` answered at `addr`. Whether an anchor was there before, so that its hello matters.
     pub(super) fn answered(&mut self, addr: SocketAddrV4, peer: NodeId) -> bool {
-        self.at.contains_key(&addr) && self.peers.insert(peer)
+        self.at.contains_key(&addr) && !self.peers.contains(&peer) && self.unproven.insert(peer)
+    }
+
+    /// Whether `peer`'s hello is worth checking (the proof of work costs an Argon2id evaluation).
+    pub(super) fn awaits_hello(&self, peer: &NodeId) -> bool {
+        self.unproven.contains(peer)
+    }
+
+    /// The hello of `peer` was checked, once for each time it answered. Whether it is new among the
+    /// anchors of before.
+    pub(super) fn checked(&mut self, peer: &NodeId, valid: bool) -> bool {
+        self.unproven.remove(peer) && valid && self.peers.insert(*peer)
+    }
+
+    pub(super) fn keep_hello(&mut self, link: LinkId, h: RelayHello) {
+        self.early.insert(link, h);
+    }
+
+    pub(super) fn link_down(&mut self, link: LinkId) {
+        self.early.remove(&link);
     }
 
     pub(super) fn is_one(&self, peer: &NodeId) -> bool {
@@ -113,6 +140,7 @@ impl Past {
     }
 
     pub(super) fn gone(&mut self, peer: &NodeId) -> bool {
+        self.unproven.remove(peer);
         self.peers.remove(peer)
     }
 }
@@ -129,6 +157,17 @@ impl<D: DhtApi> Actor<D> {
             let _ = self.events.send(NetEvent::AnchorsHad(had));
         }
         self.dial_holders(due);
+    }
+
+    /// `peer` answered where an anchor was before: its hello, if it is here already, is checked now.
+    pub(super) fn past_answered(&mut self, peer: NodeId) {
+        let links: Vec<LinkId> = self.netlinks.iter().filter(|(_, n)| n.peer == peer).map(|(id, _)| *id).collect();
+        if let Some(h) = links.iter().find_map(|l| self.past.early.remove(l)) {
+            let valid = relay_id::verify_hello(&h, &peer, relay_id::week_of(now_ms() / 1000), self.cfg.pow_bits);
+            if self.past.checked(&peer, valid) {
+                self.tell_anchor_links();
+            }
+        }
     }
 
     /// The links to this device's anchors, those of before included: only there are its private

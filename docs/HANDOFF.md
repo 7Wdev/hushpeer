@@ -756,6 +756,7 @@ The mobile renderer passes the surface configuration required by the locked vers
 **M5a: multi-device (link, sync, revoke) and mailboxes.** Brief: `docs/briefs/M5a-devices-mailboxes.md` (written by the stand-in in orch's place; orch confirmed it on 2026-12-16).
 - **The owner's decisions, 2026-12-12** (recorded in the brief):
   - M5 is split: M5a first, then M5b, groups (`hp-group`). The README stays at `M5 / M12` until both are done.
+  - **M5b's brief is written (orch, 2026-12-29): `docs/briefs/M5b-groups.md`.** The Cloud helpers draft the spec beside the rest of M5a, first and by itself how a group message reaches everybody over the internet: today a sender hands a bundle to the first relay that answers for a tag, which is right for one recipient only. No code of the product before an owner approves the spec.
   - Mailboxes (HLD §8.4) are built in M5a, and the account-state backup moves into their persisted store (owner decision 2026-12-02, earlier in this file).
   - Linking can copy the message history; the user chooses each time.
   - Tests in the simulator and on real devices: this PC and the owner's Galaxy S24 Ultra on the same Wi-Fi, `hp-cli` over adb.
