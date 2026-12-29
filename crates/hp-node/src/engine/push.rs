@@ -85,6 +85,8 @@ pub(super) struct Push {
     /// at the next look, which comes after it.
     ended: Vec<[u8; 32]>,
     looked_ms: u64,
+    /// R: the links on which the object was offered in this step ([`Engine::show_offered`]).
+    offered: Vec<u64>,
 }
 
 struct OnLink {
@@ -188,6 +190,16 @@ impl Engine {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// The internet node gives the object to whoever asks on a link where it was offered, also when it is
+    /// a relay and can't tell whose link that is. It hears of it before the offer leaves, and before
+    /// whatever comes on that link afterwards.
+    pub(super) fn show_offered(&mut self) {
+        let (Some(live), Some(n)) = (self.live.as_mut(), &self.net) else { return };
+        for l in std::mem::take(&mut live.push.offered) {
+            n.send(hp_net::node::NetCmd::ShowObject(l));
         }
     }
 
@@ -427,6 +439,7 @@ impl Live {
         match offer {
             Some(o) => {
                 (s.offered, s.until) = (true, now.saturating_add(SHAKE_MS));
+                self.push.offered.push(id);
                 self.reintro_send(id, o, false);
             }
             None => l.said = None,
@@ -540,7 +553,7 @@ impl Live {
     ///
     /// *Provisional, for orch:* a race ends `RACE_MS` after R could begin it, as in case (a) of §6.3,
     /// and one without a manifest has none. No notice goes before the beacon stands: C needs the
-    /// anchors for the object. So a device without anchors, a relay, sends none.
+    /// anchors for the object. So a device without anchors sends none.
     fn send_notices(&mut self, left: &mut Vec<[u8; 32]>, devices: &BTreeMap<[u8; 32], Vec<[u8; 16]>>, now: u64, rng: &mut dyn CryptoRng) {
         let anchors: Vec<_> = self.beacon.published().iter().take(usize::from(ANCHORS_MAX)).copied().collect();
         if anchors.is_empty() {

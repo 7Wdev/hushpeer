@@ -51,6 +51,7 @@ mod exchange;
 mod linking;
 mod pairing;
 mod push;
+mod reopened;
 mod restoring;
 mod serving;
 
@@ -289,13 +290,23 @@ struct Resend {
     setup: Vec<u8>,
 }
 
+/// M4 §6.3: rebuilds a request that goes again, off the engine thread (the work).
+fn rebuild_request(rt: &tokio::runtime::Handle, me: &mpsc::UnboundedSender<EngineInput>, r: Resend, threads: usize) {
+    let me = me.clone();
+    rt.spawn_blocking(move || {
+        if let Ok((req, _)) = build_request_on(r.kind, r.invite_tag, r.work, r.setup, threads) {
+            let _ = me.send(EngineInput::RequestBuilt(r.inviter, req, r.work));
+        }
+    });
+}
+
 /// M4 §6.3: a first request whose work and postage are minted off the engine thread. What it
 /// keeps of the join (session, setup secret) stays here on the engine thread, in memory only,
 /// until the request is built; dropping it wipes them (both zeroize on drop).
 struct PendingRequest {
     /// The build's number (`REQUEST_BUILD`): a result is used only by the build that asked for it.
     build: u64,
-    /// The join as it was when the build started: a join opened again since (a new sealed link,
+    /// The join as it was when the build started: a join begun anew since (a new sealed link,
     /// a new reply tag) does not take this request.
     link_sealed: Vec<u8>,
     reply_tag: Vec<u8>,
@@ -568,6 +579,8 @@ struct Live {
     /// M5a §2.5 step 6 (the session rule): the contacts the start check has still to look at, a
     /// batch per tick (`start_setups`).
     setup_check: VecDeque<[u8; 32]>,
+    /// The contacts made here by an invite a short while ago, either way, and when ([`Self::met_long_enough`]).
+    met: BTreeMap<[u8; 32], u64>,
     /// The session rule's setups (orch, 7972740741): their outbox rows, apart from `out` until a
     /// commit has written them with their sessions: a stored session is what tells the next start
     /// that there is nothing to do. Rows for a device forgotten meanwhile go. A stop
@@ -1112,6 +1125,8 @@ const REQUEST_FRAGMENTS_CHECKED: u8 = 32;
 
 /// M4 §6.4: how often a pending (batched) address-key-set rotation is checked.
 const ROTATION_CHECK_MS: u64 = 60_000;
+/// How long a new contact's other devices have to set a session up themselves (M5a §6.3 step 5).
+const MET_WAIT_MS: u64 = hp_wire::consts::SETUP_RESEND.as_millis() as u64;
 
 fn conv_of(peer: &[u8; 32]) -> [u8; 16] {
     sstore::conv_id(peer)
@@ -1477,6 +1492,7 @@ impl Engine {
             manifest_rows: Vec::new(),
             aks_after_revoke: false,
             setup_check,
+            met: BTreeMap::new(),
             setup_rows: Vec::new(),
             revoke_answer: None,
             leave,
@@ -2501,14 +2517,10 @@ impl Engine {
                 let threads = live.mint_threads;
                 for r in live.due_resends(now) {
                     live.resending.insert(r.inviter);
-                    let me = self.me.clone();
-                    self.rt.spawn_blocking(move || {
-                        if let Ok((req, _)) = build_request_on(r.kind, r.invite_tag, r.work, r.setup, threads) {
-                            let _ = me.send(EngineInput::RequestBuilt(r.inviter, req, r.work));
-                        }
-                    });
+                    rebuild_request(&self.rt, &self.me, r, threads);
                 }
             }
+            live.met_long_enough(now);
             // M5a §2.5 step 6: the start check's next batch, after the first tick's own sends
             live.start_setups(now, &mut *self.plat.rng);
             new_epoch = outbound::epoch_of(now) != live.extra_epoch;
@@ -2789,21 +2801,28 @@ impl Engine {
                 if inv.account_id == live.account.account_id {
                     return err(&self.ev, Some(id), ErrorKind::Invalid, "own invite");
                 }
-                // the answer's tag and cover come from a key of this device's own choice, for either
-                // kind of link: nobody else who has seen the link knows them (M1a §6.6)
-                let reply = SecretBytes::<32>::random(rng);
-                let reply_tag = hp_crypto::reply_tag(&reply);
-                let Ok(reply_sealed) = live.store.sealer().seal(rng, "joining", "reply_key_sealed", &inv.account_id, reply.expose_secret()) else { return };
-                let Ok(sealed) = live.store.sealer().seal(rng, "joining", "link_sealed", &inv.account_id, link.as_bytes()) else { return };
-                let r = live.store.transaction(|tx, _| {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO joining (inviter_account, link_sealed, reply_tag, state, bundle, created_ms, reply_key_sealed) VALUES (?1, ?2, ?3, 1, NULL, ?4, ?5)",
-                        params![&inv.account_id[..], sealed, &reply_tag[..], now as i64, reply_sealed],
-                    )?;
-                    Ok(())
-                });
-                if r.is_err() {
-                    return err(&self.ev, Some(id), ErrorKind::Storage, "joining");
+                if live.join_stands(&inv, now) {
+                    if let Some(r) = live.request_again(&inv, now) {
+                        live.resending.insert(r.inviter);
+                        rebuild_request(&self.rt, &self.me, r, live.mint_threads);
+                    }
+                } else {
+                    // the answer's tag and cover come from a key of this device's own choice, for
+                    // either kind of link: nobody else who has seen the link knows them (M1a §6.6)
+                    let reply = SecretBytes::<32>::random(rng);
+                    let reply_tag = hp_crypto::reply_tag(&reply);
+                    let Ok(reply_sealed) = live.store.sealer().seal(rng, "joining", "reply_key_sealed", &inv.account_id, reply.expose_secret()) else { return };
+                    let Ok(sealed) = live.store.sealer().seal(rng, "joining", "link_sealed", &inv.account_id, link.as_bytes()) else { return };
+                    let r = live.store.transaction(|tx, _| {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO joining (inviter_account, link_sealed, reply_tag, state, bundle, created_ms, reply_key_sealed) VALUES (?1, ?2, ?3, 1, NULL, ?4, ?5)",
+                            params![&inv.account_id[..], sealed, &reply_tag[..], now as i64, reply_sealed],
+                        )?;
+                        Ok(())
+                    });
+                    if r.is_err() {
+                        return err(&self.ev, Some(id), ErrorKind::Storage, "joining");
+                    }
                 }
                 let _ = self.ev.send(Event::JoinStarted { conv: ConvId(conv_of(&inv.account_id)) });
                 // M4 §15.16: the invite's bundle is sought now (anchors, the inviter's knock link
@@ -3185,6 +3204,7 @@ impl Engine {
                 }
             }
         }
+        self.show_offered();
         if let Some(live) = self.live.as_mut() {
             // also when what could not be written is gone by itself (its ack came): nothing waits
             live.relay_behind = false;
@@ -5509,8 +5529,11 @@ impl Live {
         self.waits.extend(crate::forward::waiting(&evs, &self.account.account_id, peer));
         self.id_missed.extend(crate::forward::identity_missed(&evs, ct, peer));
         // M5a §6.3 step 5: what the user writes to a device without a session makes one, and goes in it
-        // (`forward_out`). What this device sends by itself does not: it would set up every contact
-        if hp_session::device::peer_may_send(ct) && evs.iter().any(|e| matches!(e, SEv::NoSession { to } if to.account == *peer)) {
+        // (`forward_out`). What this device sends by itself does not: it would set up every contact.
+        // Nor for somebody met just now: their other devices don't know this account yet, would refuse
+        // the setup, and what is sealed in that session would wait for its next copy. They set one up
+        // themselves once they hear of the contact (§2.5 step 6)
+        if hp_session::device::peer_may_send(ct) && !self.met.contains_key(peer) && evs.iter().any(|e| matches!(e, SEv::NoSession { to } if to.account == *peer)) {
             self.set_up_contacts(&[*peer], now, rng);
         }
         // M5a §6.3 step 3: nor may it be lost for a contact with no device here yet
@@ -6565,6 +6588,19 @@ impl Live {
         let n = self.setup_check.len().min(hp_wire::consts::START_SETUP_CONTACTS_PER_TICK);
         let batch: Vec<[u8; 32]> = self.setup_check.drain(..n).collect();
         self.set_up_contacts(&batch, now, rng);
+    }
+
+    /// Somebody met `MET_WAIT_MS` ago is met no longer. If something of the user's still waits for a
+    /// session with one of their devices, this device sets it up now.
+    fn met_long_enough(&mut self, now: u64) {
+        let over: Vec<[u8; 32]> = self.met.iter().filter(|(_, t)| now < **t || now - **t >= MET_WAIT_MS).map(|(a, _)| *a).collect();
+        for a in over {
+            self.met.remove(&a);
+            let waits = "SELECT EXISTS (SELECT 1 FROM forward_out WHERE kind = 2 AND to_account = ?1)";
+            if self.store.conn().query_row(waits, [&a[..]], |r| r.get(0)).unwrap_or(true) {
+                self.setup_check.push_back(a);
+            }
+        }
     }
 
     /// Whether `ev`, from a contact's manifest just accepted, says that prekey records which
@@ -7662,6 +7698,7 @@ impl Live {
             }
             self.claims.remove(&p.from);
             self.claims_told.push((p.to, true));
+            self.met.insert(p.to, now);
             for r in self.out.iter_mut().filter(|r| r.to_account == Some(p.from)) {
                 r.to_account = Some(p.to);
             }
@@ -8538,7 +8575,8 @@ impl Live {
                     // the inviter's set may come ahead of its acknowledgement, when this
                     // account's manifest went with a first message: an answer as good. One
                     // transaction ends the join and marks what it sends (M5a §7.7)
-                    let asked = self.join_state(&peer) == Some(2);
+                    let state = self.join_state(&peer);
+                    let asked = state == Some(2);
                     let queued: bool = self.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM join_queue WHERE inviter_account = ?1)", [&peer[..]], |r| r.get(0)).unwrap_or(false);
                     let bits = if asked { crate::idpending::SEND_IDENTITY } else { 0 } | if queued { crate::idpending::SEND_JOIN_QUEUE } else { 0 };
                     let ended = self.store.transaction(|tx, _| {
@@ -8553,6 +8591,9 @@ impl Live {
                     refused(ended.as_ref().is_err_and(hp_store::StoreError::is_storage));
                     if asked && ended.is_ok() {
                         self.send_identity(&peer, now, rng);
+                    }
+                    if state.is_some_and(|s| s < 4) {
+                        self.met.insert(peer, now);
                     }
                     // the join is done: anything still queued goes now
                     self.flush_join_queue(&peer, now, rng);
@@ -8701,7 +8742,7 @@ impl Live {
     /// M4 §6.3: a first request built off the engine thread goes out, with everything that went
     /// with it when it was built here: the join's state and bundle, the invite tag's route, the
     /// sealed setup secret for the re-send schedule, the fragments, the session, then the first
-    /// messages. A failed build, or a join opened again or finished meanwhile, drops the request
+    /// messages. A failed build, or a join begun anew or finished meanwhile, drops the request
     /// (its session and setup secret are wiped on drop); a join still at state 1 has its bundle
     /// sought again and a new request built. Returns whether contacts or tags changed.
     fn finish_request(&mut self, inviter: [u8; 32], build: u64, req: Option<Vec<u8>>, now: u64, rng: &mut dyn CryptoRng) -> bool {
@@ -8795,7 +8836,7 @@ impl Live {
                 continue;
             }
             let Some(link) = open_link(&self.store, &ls) else { continue };
-            if link.expiry != 0 && now / 60_000 > u64::from(link.expiry) {
+            if reopened::expired(&link, now) {
                 continue;
             }
             let Some(secret) = self.request_secret(&acc) else { continue };
@@ -8842,7 +8883,9 @@ impl Live {
                 continue;
             }
             let conv = conv_of(acc);
-            let last: i64 = self.store.conn().query_row("SELECT coalesce(max(sent_ms), 0) FROM message WHERE conv_id = ?1", [&conv[..]], |r| r.get(0)).unwrap_or(0);
+            // by what the user sees; a contact with whom nobody has written yet, by its adding
+            let sql = format!("SELECT coalesce((SELECT max(sent_ms) FROM message WHERE conv_id = ?1 AND {}), (SELECT added_ms FROM contact WHERE account_id = ?2), 0)", hp_identity::backup::SHOWN_ROW);
+            let last: i64 = self.store.conn().query_row(&sql, params![&conv[..], &acc[..]], |r| r.get(0)).unwrap_or(0);
             let ds: Option<i64> = self.store.conn().query_row("SELECT disappearing_s FROM conversation WHERE conv_id = ?1", [&conv[..]], |r| r.get(0)).ok().flatten();
             v.push(ConversationItem { conv: ConvId(conv), display_name: c.name.clone(), disappear_s: ds.unwrap_or(0) as u32, last_ms: last as u64 });
         }

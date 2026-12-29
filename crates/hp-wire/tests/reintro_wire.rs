@@ -150,6 +150,13 @@ fn parts_round_trip_and_bad_ones_are_refused() {
     }
     assert_eq!(kind(ReintroPart::decode(&head(1, 0, 1, b""))), out, "empty");
     assert_eq!(kind(ReintroPart::decode(&head(1, 0, 1, b"x")[..7])), ErrorKind::Truncated);
+    // every part but the last is full, and none is more than that
+    let full = FRAME_M_CAP - 8;
+    for (part, parts, len, ok) in [(0, 3, full, true), (1, 3, full, true), (2, 3, 1, true), (2, 3, full, true), (0, 1, full, true), (0, 3, full - 1, false), (1, 3, 1, false), (0, 3, full + 1, false), (2, 3, full + 1, false)] {
+        assert_eq!(ReintroPart::decode(&head(4, part, parts, &vec![7; len])).is_ok(), ok, "part {part} of {parts}, {len} B");
+        let p = ReintroPart { msg_type: msg_type::ANSWER, msg_seq: 1, part: part.into(), parts: parts.into(), data: vec![7; len].into() };
+        assert_eq!(p.encode().is_ok(), ok, "part {part} of {parts}, {len} B");
+    }
     assert!(split(msg_type::OFFER, &[1; FRAME_M_CAP], 0).is_err() && split(msg_type::HELLO, &[], 0).is_err());
     // out of order, of another message, or too long
     let part = |seq: u16, part: u16, len: usize| ReintroPart { msg_type: msg_type::ANSWER, msg_seq: seq, part, parts: 3, data: vec![7; len].into() };

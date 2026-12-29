@@ -419,7 +419,7 @@ The builder is one pure function, `hp_node::outbound::build(envelope, dest, now,
   2. The sealed invite bundle (`invite_bundle_sealed`) is fragmented into bundles with the invite's LAN tag in slot 0 and inserted as own bundles with `expiry = invite expiry` (at most 7 days, as HLD §7.4 holds). Each has an ack secret of the inviter's own choice, which nobody else has, so the inviter can call it back when its device leaves the account (M5a §3.4).
   3. The router's own interest includes `invite_tag` while the invite is live, so requests reach it.
 - **Joiner (`OpenInvite { link }`).**
-  1. Parse the link.
+  1. Parse the link. If its join is under way already, that one goes on (M1a §6.6, "Opened again").
   2. Listen on the invite's LAN tag (added to the router's sources), never on `invite_tag`: with a reusable link the joiner would take other people's requests (M1b §6.7).
   3. Receive the invite bundle by case D.
   4. `open_link_bundle` → `build_request` → send the request fragments to `invite_tag`.

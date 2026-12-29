@@ -273,6 +273,44 @@ fn a_contact_gets_the_new_set_whoever_begins_the_session() {
     }
 }
 
+/// Step 5: what the user writes to a device without a session makes one at once, but not with somebody
+/// met just now. Their other devices don't know this account yet and would refuse it; they set one up
+/// themselves. If none has by `MET_WAIT_MS`, this device does, and what waited goes.
+#[test]
+fn somebody_met_just_now_sets_the_session_up_themselves() {
+    for met in [false, true] {
+        let mut w = world(&format!("push-met-{met}"), 921 + u64::from(met));
+        let mk = w.p.m.key();
+        w.r.live().store.conn().execute("DELETE FROM restored_device", []).unwrap();
+        w.r.live().push.restored();
+        if met {
+            let t = w.t;
+            w.r.live().met.insert(mk.0, t);
+        }
+        write(&mut w.r, &mk.0, "hello");
+        let has = |w: &mut World| w.r.live().dev.active_session(&mk.0, &mk.1).is_some();
+        let waits = |w: &mut World| -> i64 { w.r.live().store.conn().query_row("SELECT count(*) FROM forward_out WHERE kind = 2 AND to_device = ?1", [&mk.1[..]], |r| r.get(0)).unwrap() };
+        assert_eq!(has(&mut w), !met);
+        if met {
+            assert_eq!(waits(&mut w), 1);
+            w.later(MET_WAIT_MS - 1_000);
+            let t = w.t;
+            tick(&mut w.r, t);
+            assert!(!has(&mut w) && waits(&mut w) == 1, "theirs may still come");
+            w.later(61_000);
+        } else {
+            w.later(1_000);
+        }
+        for _ in 0..3 {
+            let t = w.t;
+            tick(&mut w.r, t);
+            w.later(1_000);
+        }
+        assert!(has(&mut w) && waits(&mut w) == 0, "{met}: the message went in the session");
+        assert!(w.r.live().met.is_empty());
+    }
+}
+
 /// Claims to be M, whose manifest is not here, have R read M's beacon, and that once in `BEACON_ACK_WAIT`
 /// however many come. One in the name of M's own device doesn't keep M out. And what is due to M goes with
 /// M, when the user blocks it.
@@ -419,7 +457,24 @@ fn a_set_that_is_due_waits_for_a_late_manifest() {
 fn a_restored_device_tells_its_contact_over_their_link() {
     let mut w = world("push-live", 701);
     w.link(8);
-    let seen = w.rounds(16);
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        if seen.contains(&(true, msg_type::OFFER)) {
+            break;
+        }
+        assert!(w.r.live().push.offered.is_empty(), "nothing is shown before it is offered");
+        seen.extend(w.round());
+    }
+    // there was no internet node here to be told; one that is there hears of that link, once
+    assert_eq!(w.r.live().push.offered, [8], "the link of the offer");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    w.r.e.net = Some(hp_net::node::NetHandle::from(tx));
+    w.r.e.commit_and_release();
+    w.r.e.commit_and_release();
+    w.r.e.net = None;
+    let shown: Vec<u64> = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|c| if let hp_net::node::NetCmd::ShowObject(l) = c { Some(l) } else { None }).collect();
+    assert_eq!(shown, [8]);
+    seen.extend(w.rounds(12));
     // an answer with a setup has 8 parts
     let steps: Vec<(bool, u8)> = [(true, 1), (false, 2), (true, 3)].into_iter().chain([(false, 4); 8]).collect();
     assert_eq!(seen, steps, "one handshake, and no more");
@@ -594,7 +649,7 @@ fn a_flood_of_hellos_costs_little_and_leaves_nothing() {
     assert_eq!(reintro(&tap(&mut p.m)), [(200, 2)]);
     assert_eq!(p.m.live().push.links.values().filter(|l| l.asked.is_some()).count(), 1);
     // the rest of an answer to nothing, a proof and an offer to nobody, and what is no message
-    let part = |ty: u8, part: u16, parts: u16| Frame::Control(ReintroPart { msg_type: ty, msg_seq: 0, part, parts, data: vec![1; 40].into() }.encode().unwrap().to_vec()).encode(FrameSize::M).unwrap();
+    let part = |ty: u8, part: u16, parts: u16| Frame::Control(ReintroPart { msg_type: ty, msg_seq: 0, part, parts, data: vec![1; if parts > 1 { 995 } else { 40 }].into() }.encode().unwrap().to_vec()).encode(FrameSize::M).unwrap();
     for f in [part(4, 0, 8), part(4, 1, 8), part(2, 0, 1), part(3, 0, 1), Frame::Control(vec![CHANNEL_REINTRO, 9, 9]).encode(FrameSize::M).unwrap()] {
         frame(&mut p.m, 150, f);
     }
@@ -619,7 +674,7 @@ fn parts_that_come_too_early_are_not_kept() {
             break tap(&mut w.r);
         }
     };
-    let early = ReintroPart { msg_type: msg_type::ANSWER, msg_seq: 0, part: 0, parts: 8, data: vec![1; 40].into() };
+    let early = ReintroPart { msg_type: msg_type::ANSWER, msg_seq: 0, part: 0, parts: 8, data: vec![1; 995].into() };
     frame(&mut w.r, 8, Frame::Control(early.encode().unwrap().to_vec()).encode(FrameSize::M).unwrap());
     for (l, f) in hello {
         frame(&mut w.p.m, l, f);

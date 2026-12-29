@@ -969,7 +969,7 @@ pub const REINTRO_LINK_VERSION: u8 = 0x01;
 pub const REINTRO_NONCE_LEN: usize = 16;
 /// `probe` of `ReintroHello`: the first 16 B of a keyed hash.
 pub const REINTRO_PROBE_LEN: usize = 16;
-/// Largest message on `CHANNEL_REINTRO`: `ReintroAnswer` with a contact-mode setup (7 221 B).
+/// Largest message on `CHANNEL_REINTRO`: `ReintroAnswer` with a contact-mode setup (7 213 B).
 pub const REINTRO_MSG_MAX: usize = 1 + 32 + 4 + SETUP_CONTACT_LEN;
 /// `ReintroNotice`'s plaintext: `manifest_version (8) ‖ ObjectRef (65) ‖ anchor_count (1) ‖
 /// anchors ‖ zeros`, padded to three anchors so every notice has one size (M5a §7.4; provisional).

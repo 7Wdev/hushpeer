@@ -767,6 +767,13 @@ Working on the claim is safe here (C1):
 - Inside the encrypted body, `reply_tag` is visible only to the inviter, so reusable-link requesters cannot learn each other's reply tags (acceptance, brief item 5).
 - A test with two requesters on one link checks that neither's stored state or received bytes contain the other's `reply_tag`.
 
+**Opened again** *(orch, 2026-12-28)*. The same link opened again while its join is under way keeps that join: its row, the `reply_key` and the request. The app hears `JoinStarted` as before. A new join would listen under another reply tag, and the inviter answers only the first request of a single-use link (§6.7), so the second tap would use the link up for nothing.
+- *The same* is the same invite, by its seed, not the same text: a link can name other DHT nodes and be the same invite.
+- A request that is out and has no answer yet goes again at once, with the same bytes and the same ack secrets. It doesn't while its fragments still wait for their stamps, while it is being rebuilt, or once the link is past its date. An acknowledged one doesn't either.
+- *When a join is over, so that the link opens a new one* (orch, 2026-12-29): `INVITE_LIFETIME` after the link's date, when the inviter keeps nothing of the invite any more. For a reusable link also `INVITE_LIFETIME` after the join began, since nobody is told that a request was declined.
+- *A join that is done* (orch, 2026-12-29): a single-use link stays with it, since it can give no other. A reusable one opens a new join, as before.
+- Another invite of the same account replaces the join under way, as before.
+
 ### 6.7 Single-use: first valid request wins
 
 - **Accept.** The first request that passes §6.5 is accepted automatically. In one transaction:
