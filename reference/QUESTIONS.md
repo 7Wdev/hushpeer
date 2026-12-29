@@ -1622,3 +1622,44 @@ The reference had no manifest codec until now. `session/manifest_wire.py` adds o
   - Q-MZ-1: `revoked` too. An all-zero id is refused in both lists, by decode and by encode, since the store uses the zero id for "a contact without a manifest yet".
   - Q-MZ-2: the decoder's rule goes in the Rules column of M0 §6.5, for both lists, and in M1a §5.2 step 1. M1a §4 stays about drawing an id.
   - `session/manifest_wire.py` follows the ruling.
+
+## M5a §6.3 and §7.4, the reintroduction handshake in parts on a link (`orch/train-3` `2ce6ced3`, docs only, 2026-12-29)
+
+Q-RP-n. §6.3 and §7.4 say only "with the M4 net-message part header". M4 §5 sends that to M2 §6.1 (route parts). M5a §7.2 and §7.2a use the same header for the device link and the pair frame. These are questions first; the reference builds nothing on them until orch rules.
+- **Q-RP-1, the frame.**
+  - *Reading:* an M0 link-control frame (type `0x05`), body `channel 0x04 ‖ msg_type (1) ‖ msg_seq (2) ‖ part (2) ‖ parts (2) ‖ data`, with `len = 8 + len(data)` and zeros to `cap`.
+  - All integers are big-endian. `msg_type` is the §7.4 type (1 Hello, 2 Proof, 3 Offer, 4 Answer). The body (`ver ‖ fields`) is the concatenation of the parts' `data`.
+- **Q-RP-2, the length of a part.**
+  - M2 §6.3 says only that "the encoder splits a message into parts of `cap − 8` bytes" (995 on M, 483 on S).
+  - *Reading:* every part but the last carries exactly `cap − 8` bytes, and the last 1 to `cap − 8`. `parts = ⌈len / (cap − 8)⌉`, so a message of exactly `k × 995` B has no empty part after it.
+  - *Question:* does the receiver refuse a part that isn't the last and is shorter (one message, one encoding)? The reading is yes.
+- **Q-RP-3, which messages have more than one part.**
+  - *Reading:* only a `ReintroAnswer` with a setup: 7 213 B is 8 parts on M (7 × 995 + 248) and 15 on S. Hello (33), Proof (49), Offer (98) and an Answer without a setup (37) are always one part.
+  - Since every type has one or two sizes, `parts` follows from the type, and a receiver can refuse a wrong `parts` at the first part, before it holds anything. Is that meant? Or is only `parts ≤ ⌈REINTRO_MSG_MAX / (cap − 8)⌉` checked (8 on M), with the size checked once the message is whole?
+- **Q-RP-4, `REINTRO_MSG_MAX` = 7 221 B** (§7.4) is 37 + 7 184, the setup before the cover. With `SETUP_CONTACT_LEN` = 7 176 since the cover, the largest body is 7 213 B, as §7.4's own table says. HANDOFF's 3b entry says "Answer 37 B or 7 221 B".
+  - *Reading:* the bound is 7 213. If it stays 7 221, a body of 7 214 to 7 221 B gets past the size bound and is refused by the parse.
+- **Q-RP-5, `msg_seq`.**
+  - *Reading:* it counts the messages of channel `0x04` per link and direction, from 0 on each new link, plus 1 for each message, whatever its parts. All parts of one message have the same `msg_seq`. This follows M2 §6.1 ("counts route messages per link direction from 0") and the pair frame, whose `msg_seq` is its own count.
+  - So R sends Hello 0 and Offer 1, and C sends Proof 0 and Answer 1. A second handshake on the same link (after one failed, or for another contact) goes on counting.
+  - *Question:* or is it one count for the link, over every channel with the part header?
+- **Q-RP-6, what is refused, and what that does.** The candidates:
+  - (a) a part out of order, or a part repeated;
+  - (b) a part of another message (another `msg_seq` or `msg_type`) before the last part of the one being joined;
+  - (c) `parts = 0`, `part ≥ parts`, or a `parts` that changes within a message;
+  - (d) a part with no data (`len = 8`);
+  - (e) a `msg_seq` that isn't the next one (a gap or a repeat);
+  - (f) too many parts, or a body over the bound;
+  - (g) a `msg_type` outside 1 to 4, or a whole message of the wrong size or with an unknown `ver`.
+  - *The conflict:* M2 §6.1 says "a gap or a repeat is a protocol error that closes the link". M5a §6.3 and §7.4 say "a wrong size, an unknown type or an unknown `ver` ends the handshake on that link with no answer … and the link stays up for other traffic".
+  - *Reading:* (a) to (e) are framing errors on an ordered pipe and close the link, as for route parts. (f) and (g) end the handshake only, and the link stays up. A part that comes when no handshake is under way, or the wrong type for the state or the direction (a Hello at R, an Offer before a Proof), ends the handshake only.
+  - Is that the line? For the vector both give "refused"; only what follows differs.
+- **Q-RP-7, other frames between the parts.**
+  - *Reading:* bundle frames and the frames of other channels may come between two parts of one reintroduction message (the object's `FetchBundle` on the net channel does, between Offer and Answer). Only the same channel's own frames must not interleave (Q-RP-6 b).
+- **Q-RP-8, the frame size.**
+  - *Reading:* the link's own size, S or M. The vector gives M, as orch asked. Does the handshake run on S links at all (§6.3: "a live handshake on every internet link")?
+- **Ruled (orch, 2026-12-29):** 1, 4, 5 and 7 as read (5: per link and direction, this channel alone).
+  - 2: a part that isn't the last and holds fewer than 995 B is refused.
+  - 3: only an `Answer` has more than one part, at most 8. A Hello, Proof or Offer with `parts` ≠ 1 is refused at that part. The exact size is checked when the message is whole; an `Answer` of 2 to 7 parts may be refused sooner. The reference refuses it when whole.
+  - 5: the receiver doesn't check that `msg_seq` is the next one, or where it begins. It only says which parts belong together.
+  - 6: nothing on this channel closes the link. (a) to (d), (f) and (g) end the handshake on that link without an answer, and (e) is no error. A one-part message between two parts of an `Answer` is taken by itself; a part of another `Answer` there is refused. A message that nobody waits for is ignored; a `Hello` is always looked at; a second `Offer` ends the handshake.
+  - 8: M frames only. The handshake runs on internet links; an S link doesn't run it.
