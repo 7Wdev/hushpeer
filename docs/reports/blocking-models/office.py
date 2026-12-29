@@ -4,8 +4,9 @@ Three kinds of devices. *Phone*: its chip proves that the app is the original, s
 official: it looks whether its own phone is on V's list, and signs for an account that it holds
 itself. *PC with a security chip*: the app may be a changed one, but the chip has a number that nobody
 can change, and V's phone works a mark out from it with a key of V's, for itself alone. *Any other* (a Mac, an old PC, a second user on a phone):
-it proves nothing. It comes in as everybody does, until somebody blocked came back that way; from then
-on it needs a phone to confirm it once.
+it proves nothing, and needs a phone to confirm it once.
+Nobody shows papers before somebody blocked came back without any: until then a changed app comes in
+as everybody does, whatever it is on.
 A signature is a MAC under a key that only the original app, or the chip, has.
 
 Tom has phones, PCs, changed apps, leaked chip keys, friends who lend him a phone, and V's permanent
@@ -17,12 +18,14 @@ link, always. He plays at random and repeats everything he ever saw.
       before a comeback of that kind. V is never asked.
   O3  V can't tell whether two contacts share a device.
   O4  V's list, to somebody without the devices, is random bytes of one size.
+  O5  Somebody who opens the link every day can't count from what stays and what changes how many
+      places are real: a free place stays as long as a real one.
 Then each rule is taken out by itself, and a promise has to break.
 """
 import hashlib, random, sys
 RULES = ("names the account", "names V", "only for its own accounts", "against today's list", "each phone of an account gives its mark", "a leaked key is used up", "a device that proves nothing needs a phone after a comeback", "V's phone works out a PC's mark", "papers in the main user only")
 H = lambda k, *p: hashlib.blake2b(b"".join(len(x).to_bytes(2, "big") + x for x in p), key=k, digest_size=32).digest()
-SLOTS = 128
+SLOTS, STAY = 128, 730                                                  # places, and days that each stays, free or not
 class Phone:
     n = 0
     def __init__(s, rng, whose): s.rng, s.whose = rng, whose; s.accounts = set(); s.wipe()
@@ -31,13 +34,25 @@ class Phone:
 CHIP = b"only the original app on a locked phone has this"
 def sign(key, *p): return H(key, b"seal", *p)[:16]
 class V:
-    def __init__(s, rng, name): s.rng, s.name = rng, name; s.contacts = {}; s.marks = {}; s.listed = []; s.blocked = set(); s.burnt = set(); s.day = 0; s.guard = False
+    def __init__(s, rng, name):
+        s.rng, s.name = rng, name; s.contacts = {}; s.marks = {}; s.places = []; s.blocked = set(); s.burnt = set(); s.day = 0; s.guard = False
+        while len(s.places) < SLOTS: s.free(rng.randrange(STAY))
+        s.places = s.places[:SLOTS]
+    def free(s, left):
+        """random places, one to three with one end, as an account has devices"""
+        s.places += [[s.day + left, s.rng.randbytes(8), False] for _ in range(s.rng.choice((1, 1, 2, 3)))]
     def bundle(s):
-        """what the permanent link gives: the same size and new random filling each day"""
-        l = s.listed[-SLOTS:]; l = l + [(s.rng.randbytes(4), s.rng.randbytes(4)) for _ in range(SLOTS - len(l))]; s.rng.shuffle(l)
-        return b"".join(r + m for r, m in l)
+        """what the permanent link gives: always the same size, and a free place lives as long as a real one"""
+        s.places = [p for p in s.places if p[0] > s.day]
+        while len(s.places) < SLOTS: s.free(STAY)
+        s.places = s.places[:SLOTS]; return b"".join(sorted(p[1] for p in s.places))
+    def put(s, marks):
+        """a real mark takes the free place that would have ended first"""
+        for r, m in marks:
+            if any(p[1] == r + m for p in s.places): continue
+            free = [p for p in s.places if not p[2]]; s.places.remove(min(free or s.places)); s.places.append([s.day + STAY, r + m, True])
     def block(s, x):
-        s.contacts.pop(x, None); s.blocked.add(x); s.listed += [m for m in s.marks.get(x, []) if m not in s.listed]
+        s.contacts.pop(x, None); s.blocked.add(x); s.put(s.marks.get(x, []))
 def original_app(on, phone, x, v, lst, own=True):
     """None: the phone is on the list, and the app says so to its user and to nobody else"""
     if on("only for its own accounts") and x not in phone.accounts: return None
@@ -93,9 +108,10 @@ def play(rng, off=None):
             assert ok, "O2: an innocent phone was stopped"
             share.append((x, id(p)))
             if rng.random() < .3:
-                ok = plain(rng.randbytes(8)); assert ok or v.guard, "O2: a Mac was stopped though nobody had come back that way"
+                ok = plain(rng.randbytes(8)); assert ok or v.guard, "O2: a Mac was stopped though nobody had come back without papers"
         for _ in range(rng.randint(0, 3)):
             how = rng.choice(["new", "new", "wipe", "changed", "old list", "leak", "lent", "other's app", "replay", "to walt", "pc", "pc", "wiped pc", "plain", "plain", "second user", "second user"]); x = None; p = rng.choice(tom); got = None; res = None
+            if not v.guard and how in ("changed", "replay", "other's app", "leak", "pc", "wiped pc"): how = "plain"   # no papers are asked for yet
             if how == "wipe": p.wipe(); counted.discard(id(p)); how = "new"
             if how == "lent" and lent: p = rng.choice(lent); how = "new"
             if how == "new": x = account(p); got = join(v, x, p); res = id(p)
@@ -135,10 +151,17 @@ if __name__ == "__main__":
     for _ in range(N):
         b, a = play(rng); hist[b] = hist.get(b, 0) + 1; tot += b
     print(f"{N} worlds of 60 days, about {1.5 * 59:.0f} tries each: no promise broken; comebacks a world {tot / N:.2f}, each with a device, a wipe or a leaked key of its own")
-    v = V(random.Random(5), b"vera"); empty = b"".join(v.bundle() for _ in range(400)); p = Phone(random.Random(6), "t")
-    for _ in range(128): r = random.randbytes(4); v.listed.append((r, p.mark(r, b"vera")))
-    full = b"".join(v.bundle() for _ in range(400)); ones = lambda s: int.from_bytes(s, "big").bit_count() / (8 * len(s))
-    print(f"O4: V's list, bits set: nobody blocked {ones(empty):.4f}, 128 blocked {ones(full):.4f}")
+    def watch(blocks, seed):
+        """a year of V's, then 90 days of somebody who opens the link daily"""
+        r = random.Random(seed); v = V(r, b"vera"); p = Phone(r, "t"); days = set(r.sample(range(365), blocks)); seen = []
+        for v.day in range(455):
+            if v.day in days: v.put([(x, p.mark(x, b"vera")) for x in (r.randbytes(4) for _ in range(r.choice((1, 1, 2, 3))))])
+            if v.day >= 365: seen.append(v.bundle())
+        cut = [{b[i:i + 8] for i in range(0, len(b), 8)} for b in seen]
+        return seen[0], len(cut[0] & cut[-1]), sum(a != b for a, b in zip(cut, cut[1:]))
+    for blocks in (0, 5, 30):
+        w = [watch(blocks, s) for s in range(150)]; b = b"".join(x[0] for x in w); mean = lambda k: sum(x[k] for x in w) / len(w); sd = lambda k: (sum((x[k] - mean(k)) ** 2 for x in w) / len(w)) ** .5
+        print(f"O4, O5: {blocks:2} blocked: bits set {int.from_bytes(b, 'big').bit_count() / (8 * len(b)):.4f}; in 90 days {mean(1):.1f} of {SLOTS} places stay (spread {sd(1):.1f}), changes on {mean(2):.1f} days ({sd(2):.1f})")
     for rule in RULES:
         rng = random.Random(3)
         for i in range(N):
