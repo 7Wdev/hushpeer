@@ -1,4 +1,5 @@
-"""Way (e) and (f) of the spec's second draft: every bundle and every ack goes by way of the sender's own anchor, which takes one more mix delay
+"""A record: speed.py has the present numbers. This left out that the receiver's relay holds a bundle, too, and held acks, which aren't.
+Way (e) and (f) of the spec's second draft: every bundle and every ack goes by way of the sender's own anchor, which takes one more mix delay
 (0.2 to 2 s, evenly), and more of those who are believed to be on aren't (phones that the system has put to sleep). hand_on.py has the rest.
    python hand_on2.py [runs]"""
 import random, sys, hand_on as H
