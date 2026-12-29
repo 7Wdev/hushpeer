@@ -1,16 +1,17 @@
 """The door that sets its own price (blocking-draft.md, section 3.3). Times are in days.
 
-Somebody whom nobody has introduced comes in at once, until V blocks one of them. Then the door is shut for
-such people for a while: 12 times as long at each comeback, half as long after each 30 quiet days. All of it
-is worked out by V's own devices from what V did, so there is nobody to trust, to fool or to ask.
+Somebody whom nobody has introduced comes in at once, until V says of one of them "this one keeps coming back".
+Then the door is shut for such people for a while: 12 times as long at each comeback, half as long after each
+30 quiet days. All of it is worked out by V's own devices from what V did, so there is nobody to trust, to fool
+or to ask. With orch's cures (8201878471): V's word and not every block, 30 days at most, a clock that runs ahead.
 
   python turnstile.py           needs numpy; under a minute
 """
-import math, random, sys
+import collections, math, random, sys
 import numpy as np
 
 MIN = 1 / 1440
-FIRST, FACTOR, CAP, HALF = 10 * MIN, 12.0, 90.0, 30.0     # DOOR_FIRST, DOOR_FACTOR, DOOR_MAX, DOOR_HALF
+FIRST, FACTOR, CAP, HALF = 10 * MIN, 12.0, 30.0, 30.0     # DOOR_FIRST, DOOR_FACTOR, DOOR_MAX, DOOR_HALF
 OPEN_CAP = 60 * MIN                                        # DOOR_MAX of a link that many strangers use
 
 def faded(w, quiet): return w * 0.5 ** (quiet / HALF)
@@ -18,13 +19,15 @@ def raised(w, quiet, cap=CAP): return min(cap, max(FIRST, FACTOR * faded(w, quie
 def gap(w): return min(1.0, w) if w >= FIRST else 0.0       # while the trouble is remembered they come in one by one, this far apart
 
 def door(ops, cap=CAP):
-    """(wait, time of the last rise) from the set of V's ops ("in"|"block", time, account), in whatever order they came."""
-    came, blocked = {}, {}
+    """(wait, time of the last rise) from the set of V's ops, in whatever order they came: "in" and "tom" (V says that this one
+    keeps coming back) with the time and the account, and "heard": when the first device got an op of that account from the future."""
+    came, tom, heard = {}, {}, {}
     for kind, t, a in ops:
-        d = came if kind == "in" else blocked; d[a] = min(t, d.get(a, 1e9))
+        d = {"in": came, "tom": tom, "heard": heard}[kind]; d[a] = min(t, d.get(a, 1e9))
+    at = lambda d, a: min(d.get(a, -1e9), heard.get(a, 1e9))
     w = 0.0; last = -1e9
-    for t, a in sorted((t, a) for a, t in blocked.items()):
-        if came.get(a, -1e9) >= last: w = raised(w, t - last, cap); last = t   # one rise for all who came in before the last one
+    for t, a in sorted((at(tom, a), a) for a in tom):
+        if at(came, a) >= last: w = raised(w, t - last, cap); last = t      # one rise for all who came in before the last one
     return w, last
 
 def stubborn(T, tap=lambda: 0.0, cap=CAP, power=None):
@@ -70,6 +73,31 @@ def honest(k, T=365.0, cap=CAP):
 
 def law(N, T): return T / (2 * (N + 1))       # see 4
 
+PLACES, PLACE_FOR = 20, 7.0                    # strangers whom V hasn't answered: so many at a time, each for so long
+
+def patient(seed, q, quiet, places=True, sweep=True, T=365.0):
+    """Tom lets accounts in quietly for `quiet` days whenever the door is open, and then uses them one after another. V takes a
+    share q of them for real people and answers. At a block all whom V hasn't really talked to go back to the door; sweep: at the
+    second "friend" who turns out to be him, V sends back everybody who has come as a stranger since."""
+    r = random.Random(seed); t = 0.0; w = 0.0; last = -1e9; blocks = 0
+    while t < T:
+        t = max(t, last + w); end = min(T, t + quiet); inside = []; new = collections.deque()
+        while t <= end and t < T:
+            while new and new[0] + PLACE_FOR <= t + 1e-9: new.popleft()
+            if places and len(new) >= PLACES: t = new[0] + PLACE_FOR; continue
+            a = r.random() < q; inside.append(a)
+            if not a: new.append(t)
+            t += max(1 / 20, gap(faded(w, t - last)))
+            if quiet == 0: break
+        t = min(t, T); rose = False; friends = 0
+        for a in sorted(inside):
+            if rose and not a or sweep and friends >= 2: continue
+            t += 1 / 24
+            if t > T: break
+            blocks += 1; friends += a
+            if not rose: w = raised(w, t - last); last = t; rose = True
+    return blocks
+
 def two_devices(seed, on, T=365.0, step=5 * MIN):
     """V's phone and PC, each on for a part of the time, tell each other what they know while both are on. Tom tries both, all the time."""
     r = random.Random(seed); known = [set(), set()]; state = [(0.0, -1e9)] * 2; up = [True, True]; n = 0; t = 0.0
@@ -82,7 +110,7 @@ def two_devices(seed, on, T=365.0, step=5 * MIN):
             u = known[0] | known[1]; known = [set(u), set(u)]; state = [door(u)] * 2
         for d in (0, 1):
             w, last = state[d]
-            if up[d] and t >= last + w: n += 1; known[d] |= {("in", t, n), ("block", t, n)}; state[d] = door(known[d])
+            if up[d] and t >= last + w: n += 1; known[d] |= {("in", t, n), ("tom", t, n)}; state[d] = door(known[d])
     return n
 
 if __name__ == "__main__":
@@ -113,7 +141,7 @@ if __name__ == "__main__":
     print("   Other rules, Tom all year / Tom only once:")
     for name, g in (("one stranger a day", 1.0), ("one stranger a week", 7.0), ("one in 90 days", 90.0)):
         print(f"   {name:24} {int(365/g)+1:4} comebacks, mean wait {u(g/2):8} / the same      law: {law(int(365/g)+1,365):5.1f} days")
-    for c in (7.0, 30.0, 90.0):
+    for c in (7.0, CAP, 90.0):
         n, _, m, _ = honest(99, cap=c); print(f"   this door, up to {c:3.0f} days {n:4} comebacks, mean wait {u(m):8} / {u(honest(1,cap=c)[2]):8}      law: {law(n,365):5.1f} days")
         show("nobody can beat the law, and it doesn't either", m >= law(n, 365) * 0.999)
 
@@ -134,14 +162,17 @@ if __name__ == "__main__":
         r = random.Random(s); ops = []; t = 0
         for a in range(r.randrange(1, 12)):
             t += r.expovariate(0.3); ops.append(("in", t, a))
-            if r.random() < .6: ops.append(("block", t + r.random() * 5, a))
+            if r.random() < .6: ops.append(("tom", t + r.random() * 5, a))
+            if r.random() < .1: ops.append(("heard", t + r.random(), a))
         x = door(ops); r.shuffle(ops); good &= door(ops) == x and door(ops + ops[:3]) == x
     show("the same door on every device, in whatever order the ops came, also twice", good)
-    w, _ = door([("in", i * MIN, i) for i in range(20)] + [("block", 1 + i * MIN, i) for i in range(20)])
+    w, _ = door([("in", i * MIN, i) for i in range(20)] + [("tom", 1 + i * MIN, i) for i in range(20)])
     show(f"20 accounts let in beforehand and blocked one by one are one comeback (wait {w*1440:.0f} min)", abs(w - FIRST) < 1e-9)
     for on, name in (((0.95, 0.4), "phone nearly always on, PC 40 %"), ((0.5, 0.5), "both on half of the time, by chance")):
         x = [two_devices(s, on) for s in range(12)]; print(f"   {name}: {np.mean(x):.1f} comebacks a year on average, {max(x)} at most")
 
+    ops = [("in", 365.0, 1), ("tom", 365.01, 1)]; w, l = door(ops); w2, l2 = door(ops + [("heard", 0.02, 1)])
+    show(f"a PC whose clock is a year ahead: shut until day {l2+w2:.2f}, and until day {l+w:.0f} without a note of when it was heard", l2 + w2 < 0.03)
     print("7. A link that many strangers use, with robots among them that V blocks at once (180 days)")
     for perday, bad in ((2, 0.5), (10, 3), (50, 20)):
         for c in (CAP, OPEN_CAP):
@@ -155,6 +186,14 @@ if __name__ == "__main__":
                 res.append((np.mean(waits), max(waits)))
             m = np.mean(res, 0); print(f"   {perday:3} honest and {bad:3} robots a day, shut for at most {u(c):7}: mean wait {u(m[0]):8} longest {u(m[1])}")
 
-    print("8. Tom's accounts and one honest stranger at the door, one is drawn when it opens")
+    print("8. A patient Tom, who lets accounts in quietly and uses them later: comebacks in a year")
+    print("   V takes for real people:   no limits   20 places   and V sends back all recent strangers after the second")
+    worst = 0
+    for q in (0, .05, .2, .5):
+        m = lambda pl, sw: max(np.mean([patient(s, q, d, pl, sw) for s in range(8)]) for d in (0, 7, 30))
+        a, b, c = m(False, False), m(True, False), m(True, True); worst = max(worst, c)
+        print(f"   {100*q:3.0f} % of his accounts {a:17.0f} {b:11.0f} {c:11.0f}")
+    show("with both, never more than 45", worst <= 45)
+    print("9. Tom's accounts and one honest stranger at the door, one is drawn when it opens")
     print("   " + "; ".join(f"{N} of his: {100/(N+1):.3g} %" for N in (0, 1, 10, 1000)))
     print("\nall hold" if ok else "\nBROKEN"); sys.exit(not ok)

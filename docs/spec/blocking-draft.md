@@ -1,6 +1,6 @@
 # Blocking: a door that sets its own price (draft)
 
-**Status: a draft, version 13, 2026-12-30, by the Stand-in, not yet attacked by orch. Nothing is built before an owner has said yes to it.** An owner said no to the quiet start and to a link for each person (version 4, 87293e7b), to a chat that doesn't ring until V taps (version 7, 34106b45) and to proofs by the makers' chips (version 10, 8769e6d2), and wanted something bolder than version 12 (75cc9120): *a system that does without a third party as Bitcoin does.* New is 3.4, the door. 3.3, introductions, has orch's last changes (8197369993), the hint of version 12 is gone, and the rest is the base that orch would build (8196588214).
+**Status: a draft, version 14, 2026-12-30, by the Stand-in, with orch's attack on version 13 (8201878471) and all four of its cures. Nothing is built before an owner has said yes to it.** An owner said no to the quiet start and to a link for each person (version 4, 87293e7b), to a chat that doesn't ring until V taps (version 7, 34106b45) and to proofs by the makers' chips (version 10, 8769e6d2), and wanted something bolder than version 12 (75cc9120): *a system that does without a third party as Bitcoin does.* New is 3.4, the door. 3.3, introductions, has orch's last changes (8197369993), the hint of version 12 is gone, and the rest is the base that orch would build (8196588214).
 
 **What an owner asked for** (2026-12-27 to 2026-12-29): a blocked person always knows it, within 30 minutes, and hears at once when it ends; the block holds on every device of the account, and new accounts are made hard; V is never asked about a new person, and nobody is kept silent; one permanent link; it works on **all systems**, and holds against a **changed app**, since the source is open.
 
@@ -8,7 +8,7 @@
 
 **An office would look at a person's papers.** Without papers nobody can tell that two accounts are one person: Douceur, *The Sybil Attack* (IPTPS 2002). A device, an address, a name and an account's age can all be made up by somebody who changes the app.
 
-**Bitcoin never asks who anybody is either. It sets a price on cheating, and the price sets itself.** So does V's door. It doesn't have to find out that a newcomer is Tom. V blocks whoever is a pest, as anywhere, and each time that one of them came in as a stranger, the door stays shut for strangers 12 times as long as the last time. **The price is paid in time and not in computing work,** since time is the one thing that nobody can rent, buy, or do in parallel: somebody with a hundred phones' computing power would come back 410 times a year if he paid in work, and 8 times if he pays in time (`turnstile.py`, 3).
+**Bitcoin never asks who anybody is either. It sets a price on cheating, and the price sets itself.** So does V's door. It doesn't have to find out that a newcomer is Tom. V blocks whoever is a pest, as anywhere. If V says that this one keeps coming back, the door shuts for strangers, each time 12 times as long as the last time. **The price is paid in time and not in computing work,** since time is the one thing that nobody can rent, buy, or do in parallel: somebody with a hundred phones' computing power would come back 1 200 times a year if he paid in work, and 16 times if he pays in time (`turnstile.py`, 3).
 
 **And whoever has a friend of V's behind them doesn't pay at all.**
 
@@ -24,14 +24,14 @@
 **What it promises**, each with a test in section 8:
 
 - **G1. Only the user blocks.** The app never blocks, declines, holds back or deletes anybody by itself, and no guess decides anything.
-- **G2. V is never asked about anybody,** and nobody who is in is kept silent: they write and ring as anybody. Whoever is introduced, whom V has invited, or who is next to V comes in at once, always. Everybody else does too, as long as nobody has come back. *Who waits:* a stranger while the door is shut, who reads until when and what is faster; and somebody on a device that a blocked person used before.
-- **G3. Nobody is told that V has blocked somebody** but the blocked person and an app on a device of theirs. *What can be seen:* a stranger at a shut door reads until when. V can shut it by hand as well, for as long as V likes, and it says the same.
+- **G2. V is never asked about anybody,** and nobody who is in is kept silent: they write and ring as anybody. Whoever is introduced, whom V has invited, or who is next to V comes in at once, always. Everybody else does too, as long as nobody has come back. *Who waits:* a stranger while the door is shut, who reads that and what is faster; and somebody on a device that a blocked person used before.
+- **G3. Nobody is told that V has blocked somebody** but the blocked person and an app on a device of theirs. *What can be seen:* a stranger at a shut door sees that it's shut, not since when or how long. V can shut it by hand as well, and it says the same.
 - **G4. Nobody learns who knows whom,** but what a friend tells V on purpose by an introduction. And V learns nothing about anybody's devices, not even that two contacts share one.
-- **G5. A person who comes back with new accounts as a stranger does so at most 8 times in the first year and 4 times in each one after it,** with any app, any number of accounts, devices and computers, and V ends each with one tap. By working out the best moments: 9 at most. With two devices of V's that hear of each other late: 10 on average, 12 at most in the runs. Besides these, one for each friend of V's whom he fools, in 90 days, and those accounts of his that V has already answered as friends (section 7).
+- **G5. A person who keeps coming back as a stranger does so 16 times in the first year, five of them in the first two weeks, and then once a month,** with any app, any number of accounts, devices and computers. V ends each with one tap. By working out the best moments: 17 at most. With two devices of V's that hear of each other late: 21 on average, 26 at most in the runs. If he lets accounts in quietly, waits, and V takes half of them for real people: 39 *(`turnstile.py`, 1, 2, 6, 8)*. Not in these numbers: accounts that he let in as different people before the first block, one for each friend of V's whom he fools, in 90 days, and comebacks that V blocks without saying that it's him again.
 - **G6. V's devices go to nobody whom V has blocked or hasn't answered,** so such a person doesn't learn V's address. *That V is there* a newcomer can see, as every contact can: their messages are acknowledged at once *(orch)*.
 - **G7. V's link stays the same.** A block doesn't change it.
 
-**What it doesn't promise:** to tell Tom from an honest stranger. Nobody can, and there's a law in it. *Whoever can't be told from Tom pays the same as Tom:* if strangers come in N times in T days and he is always at the door, then N of them are his, and an honest stranger who comes at any moment waits T/(2(N+1)) on average, by whatever rule. So no rule can keep him out and let them in. What a rule can choose is when honest people pay. **Here they pay only while somebody really keeps coming back:** if Tom gives up after one comeback, a stranger waits 10 minutes at most; after two, 2 hours; after three, a day.
+**What it doesn't promise:** to tell Tom from an honest stranger. Nobody can, and there's a law in it. *Whoever can't be told from Tom pays the same as Tom:* if strangers come in N times in T days and he is always at the door, then N of them are his, and an honest stranger who comes at any moment waits T/(2(N+1)) on average, by whatever rule. So no rule can keep him out and let them in. What a rule can choose is when honest people pay. **Here they pay only while somebody really keeps coming back:** if Tom gives up after one comeback, a stranger waits 10 minutes at most; after two, 2 hours; after three, a day. And V's everyday blocks of other people don't cost strangers anything *(orch)*.
 
 ## 2. Being told
 
@@ -124,27 +124,31 @@ It runs as any other claim (M1a §6.9): accepted, acknowledged, held under `P`. 
 
 - **One word in the link, for everybody** *(orch, 8197369993, in place of a message to V)*: `word = keyed_hash(derive_key(INTRO, V's and Clara's secret), day ‖ n ‖ account, or zeros)[..16]`, good for one person and for `INTRO_FOR` (7 days), `n < INTRO_A_DAY` (10), shared out between Clara's devices. With the account in it, if Nora is on Hushpeer already. V's link itself stays the same.
 - The word goes sealed in the join, never in a knock. **V tells nobody whether it counted.**
+- **Introduced people write to a tag of their own** *(orch, 8201878471, 4: an anchor holds 232 KB for the tag of a link, 17 requests, so a flood at the door would have pushed out the introduced as well while V is offline)*. It is one tag for all of them, `derive_key(INTRO_TAG, V's address key set ‖ week)[0..8]`: V's friends can make it, and it stands in the link that they share. Who only has V's plain link doesn't know it. It changes each week and at each block, with the key set, so V's devices listen on two, and on the ones before a block for 7 more days. *Left:* somebody whom a friend has introduced can flood it for up to two weeks.
 - **V reads** "*Clara* introduced *Nora*" if the account is in the word, and "came with the link that *Clara* shared" if not.
 - **Clara reads, before she shares:** "*Vera* will see that it came from you." She can take that off, and then it's a plain link.
 - *Limits:* only from somebody to whom V has written. A blocked friend's introductions are void, and so are those of anybody who came in as a stranger while the door still remembers a comeback.
-- **If V blocks somebody whom Clara introduced,** her introductions are a plain link's for 90 days (`INTRO_REST`), by themselves. So each friend can be fooled once in 90 days. The app names nobody as guilty, and V isn't asked. *Clara can find out, if the door happens to be shut and Nora tells her that she had to wait.*
+- **If V says of somebody whom Clara introduced that this one keeps coming back** (3.4), her introductions are a plain link's for 90 days (`INTRO_REST`), by themselves. So each friend can be fooled once in 90 days. The app names nobody as guilty, and V isn't asked. *Clara can find out, if the door happens to be shut and Nora tells her that she had to wait. V reads that at the block, in one line (orch).*
 - *What it costs in privacy:* V learns that Clara knows Nora, because Clara has told her. Nobody else learns anything, and no device writes down who knows whom.
 
 ### 3.4 The door
 
 **For strangers only:** who comes by V's link with no introduction that counts. Everybody else goes past it: contacts, introduced people, one-time links, whoever scans V's code next to V, whose link V has opened.
 
-**The rule.** `w` is how long the door was shut last. When V blocks somebody who came in as a stranger after the last rise:
+**Only V's word makes it rise** *(orch, in place of every block of a stranger: people block a rude seller now and then, and with two strangers a week and one block in ten the door would have been shut for two thirds of the time without any Tom, `door_ordinary.py`)*. At a block of somebody who came in as a stranger, below the button: "**Does this one keep coming back?** Then new people whom nobody has introduced wait a little longer each time." It's the same as "This is Tom" (3.5). A plain block does nothing at the door.
 
-> `w = clamp(12 · w · ½^(days since the last rise / 30), 10 minutes, 90 days)`, and the door is shut for strangers for `w` from now on.
+**The rule.** `w` is how long the door was shut last. When V says so of somebody who came in after the last rise:
 
-So 10 minutes, 2 hours, a day, 12 days, 90 days. After 30 quiet days half of it is forgotten. The blocked one is told as ever (section 2), and with "This is Tom" both accounts are one record.
+> `w = clamp(12 · w · ½^(days since the last rise / 30), 10 minutes, 30 days)`, and the door is shut for strangers for `w` from now on.
 
-- **It is worked out, not kept.** Every device of V's gets `w` from the ops that it has anyway, who came in how and whom V blocked, in the order of their times; a time in the future counts as now. So all have the same door, after a restore as well, and an unblock takes its part away again.
-- **Several accounts beforehand help nothing at the door:** all that came in before the last rise count as one comeback. In the question at a block stands, ticked: "And send 5 others back to the door, whom you've never answered." They aren't blocked, and hear nothing but what a stranger hears.
-- **While the door remembers** (`w` halved down to not less than 10 minutes), strangers come in one by one, `w` apart, a day at most. Otherwise 5 in an hour and 20 in a day (`PLAIN_AT_ONCE`, `PLAIN_A_DAY`).
+So 10 minutes, 2 hours, a day, 12 days, 30 days. After 30 quiet days half of it is forgotten. The blocked one is told as ever (section 2).
+
+- **It is worked out, not kept.** Every device of V's gets `w` from the ops that it has anyway, who came in how and of whom V said it, in the order of their times. So all have the same door, after a restore as well, and an unblock takes its part away again.
+- **A clock that runs ahead** *(orch: "a time in the future counts as now" would have kept the door shut until that day)*: the first device of V's that gets an op from the future writes down when that was, in an op of its own, and the earliest such time counts on all.
+- **Accounts that he let in beforehand:** all that came in before the last rise count as one comeback. In the question at a block stands: "And send 5 others back to the door," for those who came as strangers and to whom V has written fewer than 3 messages, ticked; the others who came as strangers stand below, not ticked. **The second time that somebody V had talked with turns out to be him,** V is offered to send back everybody who has come as a stranger since the first. They aren't blocked, and hear nothing but what a stranger hears.
+- **While the door remembers** (`w` halved down to not less than 10 minutes), strangers come in one by one, `w` apart, a day at most. **And never more than 20 whom V hasn't answered,** each for 7 days (`PLAIN_PLACES`), 20 in a day in all.
 - **Who waits** has a place with V's devices, 256 of them, a few hundred bytes each. If there are more, a draw by a secret of V's devices decides who keeps one, and at an opening who comes in. So it's no use to be first or to pick an account's number. The winner gets "you're in" by an anchor ("take it there", section 4), and the app does the rest; nobody has to come back to look.
-- **What a stranger reads:** "*V* lets in new people again on 14 January. You'll be in by yourself then. Faster: ask a friend of *V*'s to share the link, or *V* for a one-time link." It's in V's answer and not behind the link, so only who tries to come in sees it.
+- **What a stranger reads:** "*V* isn't taking new people just now. You'll be in by yourself. Faster: ask a friend of *V*'s to share the link, or *V* for a one-time link." **No date** *(orch: the step would have told everybody with the link how often V has blocked, and since when)*. It's in V's answer and not behind the link, so only who tries to come in sees it.
 - **What V sees:** at the block, "New people whom nobody has introduced now wait 2 hours." On the link's page, until when, how many are waiting, without their names, and "Open now". Nothing rings, and nothing is asked. *(No names, since a name would be a way to shout at V through a shut door.)*
 - **"Many strangers use this link"** is a switch for a shop or a public profile, off by default: then an hour is the most. Otherwise robots alone would keep it shut (`turnstile.py`, 7).
 - **"Ask me first"** stays as a switch *(3.2)*. **"Only introduced people"** of version 12 is gone: it's a door that V shuts by hand.
@@ -157,16 +161,16 @@ So 10 minutes, 2 hours, a day, 12 days, 90 days. After 30 quiet days half of it 
 | once | 10 minutes | 0 | 10 minutes |
 | 3 times | 0.3 % | 2 minutes | a day |
 | 4 times | 3.5 % | 5 hours | 12 days |
-| 5 times | 28 % | 11 days | 90 days |
-| whenever he can: 8 times | always | 44 days | 90 days |
+| 5 times | 12 % | 34 hours | 30 days |
+| whenever he can: 16 times | always | 15 days | 30 days |
 
-*With at most 30 days in place of 90 he comes 16 times, and a stranger waits 15 days on average in that worst case. That is a choice for the owner.*
+*With at most 90 days in place of 30 he comes 8 times, and a stranger waits 44 days on average in that worst case. orch and the Stand-in are for 30.* **orch tried to bend the draw** by collecting accounts with good numbers: with half of those waiting Tom gets 50 to 51 % of the openings.
 
 **Where it comes from.** Tor's onion services ask for more computing work the more they are flooded, and for none otherwise (proposals 327 and 362). ERGO sets what a newcomer pays by how many have just come, so that honest people pay far less than an attacker under a large attack (Gupta, Saia, Young, arXiv 2010.06834). *Beyond Identity Creation* (arXiv 2611.06268) has every account pay in sequential time, and finds that the money it costs is below a cent for an account and month. **None of them is about one person who wants to get at one other,** and all three are paid in work. *New here, as far as we have found, which is no search of patents:* the price belongs to one person's door, rises only by what that person did, is paid in waiting, and is nil for whoever a friend sends.
 
 ### 3.5 "This is Tom"
 
-One tap on a contact puts the account into the record of somebody who is blocked. It is blocked and told like the first one, its marks go on the list, so **that device is used up as well,** and the door shuts for longer, as at any block of a stranger. Unblocking *Tom* ends it for all of them. If V guessed wrong, the other person hears "blocked", and V can undo it. **V doesn't have to be sure, or to use it at all:** a plain block does the same at the door.
+One tap on a contact puts the account into the record of somebody who is blocked. It is blocked and told like the first one, its marks go on the list, so **that device is used up as well,** and the door shuts for longer. Unblocking *Tom* ends it for all of them. If V guessed wrong, the other person hears "blocked", and V can undo it. **V doesn't have to be sure** who it is: whoever keeps coming back is enough.
 
 - **A line for V, and for V alone,** while V has blocked somebody in the last 90 days: "New, nobody has introduced them", at a newcomer who isn't, on the chat and on the call screen, with the button beside it; and if it is so, "came 20 minutes after you blocked *Tom*". It holds nobody back, asks nothing, and goes after 30 days, or when V taps it away.
 - **Somebody else on a used-up device** (a sister, the buyer of a used phone) reads: "Ask *V* for a one-time link." That lets them in.
@@ -220,17 +224,17 @@ One tap on a contact puts the account into the record of somebody who is blocked
 |---|---|---|
 | The blocked account, any device, any app, also years later | refused, told | refused, told |
 | A new account of Tom's on a device V has blocked, original app | stopped, told | stopped, told |
-| A new account of Tom's, any other device, or a changed app | in, marked "New, nobody has introduced them"; V's block shuts the door 12 times as long as the last time | waits |
+| A new account of Tom's, any other device, or a changed app | in, marked "New, nobody has introduced them"; one tap of V's ends it and shuts the door 12 times as long as the last time | waits |
 | … that a friend of V's has sent | in, with that friend's name; once in 90 days for each friend | the same |
 | Somebody honest whom a friend has sent | in at once, with the friend's name | in at once |
-| Somebody honest with a link from elsewhere | in at once | waits until the day that stands there, or asks a friend of V's or V |
+| Somebody honest with a link from elsewhere | in at once | waits, or asks a friend of V's or V |
 
 **The list was tried** in `docs/reports/blocking-models/office.py`: somebody who looks at it daily for 90 days sees the same with nobody, 5 and 30 blocked in 455 days (112.2, 111.9 and 111.2 of 128 places stay, spread 7; changes on 6.1, 6.2 and 6.5 days; the largest step 5.4, 5.4 and 5.5 places; two different lists in one join: about 2 in 10 000 each). *Its parts about chips belong to version 10.*
 
 ## 7. What it can't do
 
 - **Know a new person.** The first account that Tom makes comes in like any stranger's, and at each opening it may be his again.
-- **Let in honest strangers while somebody floods the door.** With 1 000 accounts waiting he is drawn nearly every time. He gains nothing by it, V isn't rung more often, but strangers need an introduction or V's own invitation then. He can do that out of spite. "Open now" is V's answer.
+- **Let in honest strangers while somebody floods the door.** With 1 000 accounts waiting he is drawn nearly every time. He gains nothing by it, V isn't rung more often, but strangers need an introduction or V's own invitation then. He can do that out of spite. V can leave out the word that shuts it and block each time, or tap "Open now": then it's as in version 12 *(orch)*.
 - **A friend who is fooled,** or helps Tom, can send him V's link, once in 90 days, and V sees who did.
 - **An account that V has already answered stays,** also when Tom has let in several as different people before V noticed the first. Those who came as strangers stand in the question at the block, not ticked, one tap each, and are marked as new (3.5).
 - *Since the link is renewed within minutes of a change, and changes come while V uses the app, somebody who watches a public link sees about six times in 90 days that V was using it just then (orch).*
@@ -251,14 +255,14 @@ One tap on a contact puts the account into the record of somebody who is blocked
 
 **M1a §8.4,** in place of "so the blocked account learns nothing (HLD §5.6) and remaining contacts cannot tell why": "so nobody can tell from it why. The blocked account hears of the block by its own notice (§8.5), never by this one." **M1a §8.5,** as a step 0: "Draw the block secret, make a notice for each device of the account with a session, and keep the finished envelopes with the way to those devices (section 2.2)." Step 2 stays: every session goes. Step 4 becomes: "Request a rotation, if the account ever had an address key set of this one." *Unblocking* gets section 2.4. **M1a §6.5,** step 6: "goes on as a claim (section 2.5)."
 
-**Constants, for HLD §17, proposals for the owner:** `MARK_SLOTS` 128 of 8 B, `MARK_FOR` 2 years, `LINKS_A_DAY` 10, `DOOR_FIRST` 10 minutes, `DOOR_FACTOR` 12, `DOOR_MAX` 90 days (an hour for a link that many strangers use), `DOOR_HALF` 30 days, `DOOR_PLACES` 256, `PLAIN_AT_ONCE` 5, `PLAIN_A_DAY` 20, `INTRO_FOR` 7 days, `INTRO_A_DAY` 10, `INTRO_REST` 90 days, `NEW_LINE_FOR` 90 days after a block and 30 for each newcomer, `TAKE_THERE_EVERY` one try for each address in 10 minutes, `BLOCKED_BY_LISTEN_MAX` 32, `BLOCKED_BY_LISTEN` 365 days, `BLOCK_TOLD_FOR` 30 days. `INVITE_BUNDLE_MAX` grows by 1 KB for the personal link, which has no DHT items.
+**Constants, for HLD §17, proposals for the owner:** `MARK_SLOTS` 128 of 8 B, `MARK_FOR` 2 years, `LINKS_A_DAY` 10, `DOOR_FIRST` 10 minutes, `DOOR_FACTOR` 12, `DOOR_MAX` 30 days (an hour for a link that many strangers use), `DOOR_HALF` 30 days, `DOOR_PLACES` 256, `PLAIN_PLACES` 20 for 7 days, `PLAIN_A_DAY` 20, `INTRO_FOR` 7 days, `INTRO_A_DAY` 10, `INTRO_REST` 90 days, `NEW_LINE_FOR` 90 days after a block and 30 for each newcomer, `TAKE_THERE_EVERY` one try for each address in 10 minutes, `BLOCKED_BY_LISTEN_MAX` 32, `BLOCKED_BY_LISTEN` 365 days, `BLOCK_TOLD_FOR` 30 days. `INVITE_BUNDLE_MAX` grows by 1 KB for the personal link, which has no DHT items.
 
-**Wire:** content types for the notice, the marks, the list and the introduction; a place for an introduction's word in the link; how somebody came in (`ContactAdded`), and sync ops for the switches, for the door shut or opened by hand and for who waits; the answer "not before" and "you're in"; a sync op for `blocked_by`; `S`, the marks and who was told in the `Block` op; the list behind the personal link; the mark "held" in `Register`; a frame to an anchor, "take it there"; the content of the unblock object. Each with vectors, a round-trip test and a fuzz target.
+**Wire:** content types for the notice, the marks, the list and the introduction; a place for an introduction's word in the link; how somebody came in (`ContactAdded`), and sync ops for the switches, for the door shut or opened by hand, for a time heard from the future and for who waits; the answer "not before" and "you're in"; a sync op for `blocked_by`; `S`, the marks and who was told in the `Block` op; the list behind the personal link; the mark "held" in `Register`; a frame to an anchor, "take it there"; the content of the unblock object. Each with vectors, a round-trip test and a fuzz target.
 
 **Tests that have to be there:**
 
 - **Introductions,** with a changed app played by the test: a word used twice, after 7 days, for another V, made up; an introduction in the name of another friend, by a blocked one, by one V never wrote to; the introduction later than the newcomer; two devices of V's.
-- **The door:** the constants against `turnstile.py`; the same door on three devices with the ops in any order, twice, after a restore, after an unblock; a changed app that comes as often as it can from many accounts, over 400 days of the simulator, 9 times a year at most with one device of V's; nobody introduced ever waits; the clock of a device of V's set back and forward; more than 256 waiting; no name of somebody who waits is shown or logged.
+- **The door:** the constants against `turnstile.py`; the same door on three devices with the ops in any order, twice, after a restore, after an unblock; a changed app that comes as often as it can from many accounts, over 400 days of the simulator, 17 times a year at most with one device of V's; a year of everyday blocks, and the door never shuts; 200 requests to the link's tag while V is offline, and an introduced one comes through; nobody introduced ever waits; the clock of a device of V's set back and forward; more than 256 waiting; no name of somebody who waits is shown or logged.
 - **The link stays the same** over blocks, unblocks, a move to a new phone, a device that leaves, a restore. After a device removed as stolen it is a new one.
 - **"This is Tom"** on a contact and on somebody not proven yet: blocked, told, one record, its devices on the list; undone for Ben alone, Tom hears nothing.
 - **Two and three devices of V's:** a block on one while a newcomer comes in on another; an answer on one and a block on the other; two blocks at the same moment.
@@ -293,10 +297,11 @@ One tap on a contact puts the account into the record of somebody who is blocked
 | Monthly lists of acquaintances (alibi) | Were needed to let innocent people past a guess. No guess holds anybody back any more |
 | Signs that hold somebody back | Wrong too often: two of three flagged people would be innocent (version 1, section 5). They are lines to read now |
 | A shared list of blocked people | A weapon in the hands of a few, and it shows who blocks whom |
-| **More work for the sender,** also as the price at the door | A day of a phone's work for honest people is minutes on a rented PC. With a hundred phones' power Tom would come back 410 times a year in place of 8 (`turnstile.py`, 3), and an old phone would pay with its battery |
+| **More work for the sender,** also as the price at the door | A day of a phone's work for honest people is minutes on a rented PC. With a hundred phones' power Tom would come back 1 200 times a year in place of 16 (`turnstile.py`, 3), and an old phone would pay with its battery |
 | **A hint by the way somebody writes** (version 12, 3.5) | More innocent people than Toms would be named *(orch)*. Tried on our own posts: 65 % found, 16 % wrong with 400 words |
 | **Proof that somebody belongs to the network, by chance walks over friendships** (after SybilLimit, IEEE S&P 2008) | It bounds how many false accounts get in for each friendship with an honest person, some ten each. That helps against an army, not against one person who has real friends of his own. And it needs traffic from everybody all the time |
 | **Anonymous lists of blocked people** (SNARKBlock, eprint 2021/1577; for chat groups, arXiv 2511.03486) | They stop who has one identity for good. Both take it from an issuer who sees to that |
+| **A door that every block of a stranger shuts, and a date on it** (version 13) | orch, 8201878471: 3.4 |
 | **A door that adapts to how many strangers V keeps** | Tried: on a busy link robots shut it, fewer people were kept, and so it shut for longer and longer. A switch does it |
 | One credential for each person | Needs somebody who issues it |
 
@@ -305,7 +310,7 @@ One tap on a contact puts the account into the record of somebody who is blocked
 ## 10. Open
 
 1. **For the owner:** yes or no.
-2. **For orch and the helper:** attack 3.4, above all: who waits and the draw, the times in the ops when a device's clock is wrong, two devices of V's that hear of each other late, and what somebody can learn or do to V by a shut door.
-3. `DOOR_MAX`: 90 days or 30 (3.4).
+2. **For orch and the helper:** the introduction's own tag (3.3), and the rule of 3.4 written a second time from the text alone.
+3. `DOOR_MAX`: 30 days, or 90 (3.4).
 4. A joiner looks up the link's tag and connects to whoever announces it, so somebody with the link can see the addresses of the people who open it. *Cure (orch): the joiner's own anchor fetches the bundle, by "take it there".* With a public link that stays, this matters more.
 5. To be measured first: section 5, and the first call by an anchor and the change to the direct way.
