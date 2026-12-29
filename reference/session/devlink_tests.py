@@ -286,5 +286,32 @@ k1 = D.resume_keys(rs, bytes(16), bytes(16))[0]
 k2 = D.resume_keys(rs, bytes(16), bytes([1]) * 16)[0]
 check("resume keys differ with nonce_E'", k1 != k2)
 
+# §2.7 (0379f98): node_again, E's LAN node id after a restart
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
+from cryptography.hazmat.primitives import serialization  # noqa: E402
+_rfc = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(
+    "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")).public_key().public_bytes(
+    serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+check("Ed25519 from a seed: RFC 8032 section 7.1 test 1",
+      _rfc.hex() == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+seed_a, node_a = D.resume_node(bytes([1]) * 32, rs)
+seed_b, node_b = D.resume_node(bytes([2]) * 32, rs)
+check("node_again depends on E's DIK seed, so N's resume_secret alone doesn't make it",
+      node_a != node_b and seed_a != prims.derive(D.L_RESUME_NODE, rs, 32) and len(node_a) == 32)
+import devlink_sm as SM  # noqa: E402
+_keep = SM.resume_node
+SM.resume_node = lambda dik, r: (bytes(32), bytes(32))
+try:
+    e0, code0 = DV.link_code_and_parties(9001)
+    n0 = SM.N(9002, code0, DV.T0)
+    net0 = DV.Net("zero_node_again", e0, n0)
+    DV.handshake(net0, e0, n0)
+    net0.send("E", e0.type_digits(n0.shown_sas, net0.now))
+    net0.run()
+finally:
+    SM.resume_node = _keep
+check("an AccountHello whose node_again is zero aborts with BadRecord",
+      any("node_again zero" in what + d or "BadRecord" in what + d for _, what, d in n0.events))
+
 print("FAILURES:", fails)
 raise SystemExit(1 if fails else 0)

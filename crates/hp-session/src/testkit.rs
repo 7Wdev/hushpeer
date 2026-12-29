@@ -328,6 +328,14 @@ fn listens(inviters: &BTreeSet<String>, askers: &BTreeSet<String>, d: &str, kind
 
 /// Runs a script (M1b §13.4) and returns the transcript (§13.3, §13.5).
 pub fn run(script: &Script) -> Result<String, String> {
+    Ok(run_devices(script)?.0)
+}
+
+/// A script's device: its name, its state and its generator.
+pub type Run = (String, Device, Drbg);
+
+/// As [`run`], with the devices as the script leaves them.
+pub fn run_devices(script: &Script) -> Result<(String, Vec<Run>), String> {
     let mut out = format!("hushpeer-m1-transcript 1\nscript {} seed {}\n", script.name, script.seed);
     let mut devs: Vec<(String, Device, Drbg)> = Vec::new();
     for d in &script.devices {
@@ -403,7 +411,10 @@ pub fn run(script: &Script) -> Result<String, String> {
                 let (_, d, r) = &mut devs[fi];
                 let parents = d.graphs.get(to_account).map(|g| g.parents_for_new()).unwrap_or_default();
                 let c = ContentObject { ctype: ctype::TEXT, sent_ms: *t, parents, payload: text.clone() };
-                let evs = d.send_content(to_account, &c, *t, r).map_err(|e| format!("line {line}: {e}"))?;
+                // the own account's devices among themselves: the app sends them no text, but a script
+                // may, to have a session answered
+                let evs = if *to_account == d.account { d.send_own_unchecked(&c, *t, r) } else { d.send_content(to_account, &c, *t, r) };
+                let evs = evs.map_err(|e| format!("line {line}: {e}"))?;
                 write(&mut out, from, evs, &mut envs);
             }
             Op::Deliver { r: rf, to, came } | Op::DeliverChanged { r: rf, to, came, .. } => {
@@ -503,7 +514,7 @@ pub fn run(script: &Script) -> Result<String, String> {
             }
         }
     }
-    Ok(out)
+    Ok((out, devs))
 }
 
 /// `BLAKE3(id_1 ‖ … ‖ id_count)[0..16]` of a display order (§13.3, D4).

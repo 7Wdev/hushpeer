@@ -8,6 +8,9 @@ use hp_identity::account::{self, Account};
 use hp_session::Under;
 use hp_store::Store;
 use hp_wire::consts::{BUNDLE_PAYLOAD_LEN, COVER_KEY_HOLD, ENVELOPE_LEN, TAG_LISTEN_EPOCHS};
+use hp_wire::session::ETYPE_RATCHET;
+use hp_wire::{Frame, FrameSize};
+use rand_core::CryptoRng;
 
 /// This device's tags that can be in slot 0 of a bundle with an envelope for it, and the key for
 /// each: those of the own set for every day from `COVER_KEY_HOLD` back to 3 ahead, those of replaced
@@ -61,4 +64,17 @@ pub fn of_tag_key(tag_key: &SecretBytes<32>, device: Option<&[u8; 16]>, tag0: &[
 pub fn of_lan_tag(store: &Store, tag0: &[u8; 8]) -> Option<CoverKey> {
     let id = account::open_invites(store).ok()?.into_iter().find(|(_, _, lan, _)| lan.as_ref() == Some(tag0))?.0;
     Some(account::invite_covers(store, id).ok()?.1)
+}
+
+/// A `Flow` frame that looks like one with a session's ratchet envelope to everybody who doesn't have
+/// that session (M4 §15.15). An envelope in such a frame has no cover (M1b §6.7), so its type byte
+/// shows, and the rest is ciphertext and a hint that is new with each message. If that ever changes,
+/// it changes here too.
+pub fn made_up_frame(rng: &mut dyn CryptoRng) -> Vec<u8> {
+    let mut e = vec![0u8; ENVELOPE_LEN];
+    rng.fill_bytes(&mut e);
+    if let Some(t) = e.first_mut() {
+        *t = ETYPE_RATCHET;
+    }
+    Frame::Flow(e).encode(FrameSize::M).unwrap_or_default()
 }

@@ -215,10 +215,29 @@ pub enum Command {
     FetchPreview { url: String },
     ListConversations,
     LoadMessages { conv: ConvId, limit: u32 },
-    /// M5a §3.2: revokes another own device. `auth` unlocks the account slot for this command
-    /// alone (§3.5); a wrong one gives `Error { NotAllowed }` and changes nothing. Revoking this
-    /// device itself ("leave", §3.4) is not built yet (`NotYet`).
+    /// M5a §3.2: revokes an own device. `auth` unlocks the account slot for this command alone
+    /// (§3.5); a wrong one gives `Error { NotAllowed }` and changes nothing. Naming this device
+    /// itself leaves the account (§3.4): `LeaveWaiting` says what it waits for, `DeviceRevoked`
+    /// answers once the own other devices are told, and `Left` comes when one of them has the
+    /// manifest and the keys here are gone. In between only reading and `EraseNow` are allowed. The
+    /// account's last device is refused (`NotAllowed`).
     RevokeDevice { device: DeviceId, auth: Secret },
+    /// M5a §8: this account's devices (`Event::OwnDevices`).
+    ListOwnDevices,
+    /// M5a §8: this account's mailboxes, and what this device holds for others (`Event::Mailboxes`).
+    /// It only reads: no command changes the duty (D17).
+    ListMailboxes,
+    /// M5a §5.1: takes the contact of `conv` out of the choice of this account's own mailboxes
+    /// (`excluded`), or lets it in again. If it is one now, the next check releases it. Whom this
+    /// device serves stays as it is. Answered by an event only if it fails.
+    ExcludeMailbox { conv: ConvId, excluded: bool },
+    /// M5a §3.4: ends a leave under way at once (after `LeaveWaiting`): the keys here go without
+    /// waiting any longer, and `Left` follows. **No other device may know that this one left:** the
+    /// own other devices and the contacts then still list it, until one of the own devices removes
+    /// it (`RevokeDevice`), and what `LeaveWaiting` names is lost if it has not arrived. The app says
+    /// so before. `auth` as for `RevokeDevice`; a wrong one, or a device that is not leaving, gives
+    /// `Error { NotAllowed }` and changes nothing.
+    EraseNow { auth: Secret },
     /// Diagnostics (tests): counts only.
     Stats,
     /// The app is in the foreground (true) or not (M4: the knock is polled every
@@ -300,6 +319,33 @@ pub struct ConversationItem {
     pub last_ms: u64,
 }
 
+/// One of this account's devices (`Event::OwnDevices`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnDeviceItem {
+    pub device: DeviceId,
+    /// The label its user gave it; empty if none.
+    pub label: String,
+    pub this_device: bool,
+    /// When this device last heard from it (to the hour after a restart); for this device, now.
+    /// `None`: not yet.
+    pub last_seen_ms: Option<u64>,
+}
+
+/// One of this account's own mailboxes (`Event::Mailboxes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MailboxItem {
+    pub conv: ConvId,
+    pub state: MailboxState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailboxState {
+    /// Asked, no answer yet.
+    Asked,
+    /// It accepted.
+    Active,
+}
+
 /// The contribution level (ALGORITHMS §8), with the state that caused it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Contribution {
@@ -373,6 +419,25 @@ pub enum Event {
     /// M5a §3.2, §3.3: an own device was revoked. A device whose vault was open to someone can
     /// still sign a newer manifest (`root_exposed_if_unlocked`, always true): the UI says so.
     DeviceRevoked { device: DeviceId, root_exposed_if_unlocked: bool },
+    /// M5a §3.4: this device is leaving its account and waits. Sent when what it waits for changes,
+    /// and at every start until it ends. The app says so and offers `EraseNow`.
+    ///
+    /// - `told: false`: the own other devices do not know of the leave yet. `devices` are those that
+    ///   do not have everything this one holds, `messages` counts the messages written here that no
+    ///   device of their contact has. It waits for both, 72 hours at most (longer only while no own
+    ///   device at all has everything).
+    /// - `told: true`: they are being told, and it waits until one of them says that it knows. The
+    ///   fields say what was still missing then: `devices` may not have everything, and `messages`
+    ///   may not have arrived.
+    LeaveWaiting { devices: Vec<DeviceId>, messages: u32, told: bool },
+    /// M5a §3.4, §8: this device left its account. Its keys are destroyed and nothing in its
+    /// directory can be read any more; deleting the files is left to the user. Also sent right
+    /// after `Started { has_account: false }` at every later start on that directory.
+    Left,
+    /// M5a §3.6: this account has another list of devices somewhere, and own-device sync brought
+    /// nothing of it: it was changed on a device the user may not know. `added` can be revoked with
+    /// `RevokeDevice`; `removed` can hold this device. Once per version of the list.
+    AccountChangedElsewhere { added: Vec<DeviceId>, removed: Vec<DeviceId> },
     /// M4 §6.6: a restored account found a backup that names blocked accounts; `blocked` of them
     /// are in it (a version 1 copy) or blocked here now (a version 2 blob, after
     /// `RestoreApplied`).
@@ -448,6 +513,12 @@ pub enum Event {
     /// M5a §2.5 step 7 (E): the new device never confirmed; offer the user to remove it
     /// (`RevokeDevice`, step 6a). `confirmed: true` withdraws the offer.
     LinkUnconfirmed { device: DeviceId, confirmed: bool },
+    /// The answer to `ListOwnDevices`: this device first.
+    OwnDevices { items: Vec<OwnDeviceItem> },
+    /// The answer to `ListMailboxes`. `mine`: this account's mailboxes. `serving`: how many contacts
+    /// this device is a mailbox for; `used_bytes`: what it holds for all of them, their backups too,
+    /// as it counts against the caps.
+    Mailboxes { mine: Vec<MailboxItem>, serving: u32, used_bytes: u64 },
     /// The answer to `Shutdown`, and the last event: the links and the account's databases are closed.
     Stopped,
 }

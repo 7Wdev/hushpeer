@@ -216,9 +216,11 @@ CREATE TABLE forward_out (           -- a content object still to go: kind 1 a f
 CREATE TABLE identity_due (          -- a device that had no session when one of this account's identity objects was
                                      -- sent: it gets the current one once there is a session, never the one of then
   to_account BLOB NOT NULL CHECK (length(to_account) = 32),
-  to_device BLOB NOT NULL CHECK (length(to_device) = 16),
-  what INTEGER NOT NULL CHECK (what IN (7, 16, 17, 18)),   -- the content type: MANIFEST, PREKEY, ADDRESS_KEY_SET;
-                                     -- READ, own devices only: what was read here since `since_ms` (§4.1)
+  to_device BLOB NOT NULL CHECK (length(to_device) = 16),   -- zeros: every device of a contact whose manifest is
+                                     -- not here yet; the transaction that stores the manifest names them
+  what INTEGER NOT NULL CHECK (what IN (7, 16, 17, 18, 22)),   -- the content type: MANIFEST, PREKEY, ADDRESS_KEY_SET;
+                                     -- READ, own devices only: what was read here since `since_ms` (§4.1);
+                                     -- MAILBOX_ASK, contacts only: what `mailbox_own` asks it for by then
   since_ms INTEGER NOT NULL DEFAULT 0,
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (to_account, to_device, what));
 CREATE TABLE pending_receipt (       -- a receipt whose message is not here yet (§4.1): kind 2 delivered and 3 read, from
@@ -476,6 +478,15 @@ DELETE FROM contact_route;
 ALTER TABLE contact_route ADD COLUMN cover_sealed BLOB;
 -- The joiner's reply_key (M1a §6.6), 32 B, sealed; row key = inviter_account.
 ALTER TABLE joining ADD COLUMN reply_key_sealed BLOB;
+-- The joiner's reintro_secret (M5a §6.3) of each request that is not answered yet, the newest four for an
+-- inviter. Sealed as contact.reintro_secret_sealed of the inviter, where that of the answered one goes.
+-- In no backup or device link's transfer.
+CREATE TABLE join_secret (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  inviter_account BLOB NOT NULL CHECK (length(inviter_account) = 32),
+  setup_id BLOB NOT NULL UNIQUE CHECK (length(setup_id) = 16),   -- session.setup_id of the request's session
+  secret_sealed BLOB NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);
 -- The tags of replaced own sets for each day on which a bundle for them can have been built, and the
 -- finished keys of their covers (hp-identity::covers); 74 rows at most for a set. Gone 31 days after
 -- their day. Never in a backup or a device link's transfer. row_key = tag.
@@ -504,9 +515,9 @@ ALTER TABLE seen_envelope ADD COLUMN late_ack_sealed BLOB;
 -- row_key = u64_be(id) ‖ u8(op) ‖ peer ‖ u8(ctype) ‖ from_device (if set).
 CREATE TABLE identity_pending (
   id INTEGER PRIMARY KEY CHECK (id >= 1),
-  op INTEGER NOT NULL DEFAULT 0 CHECK (op IN (0, 1, 2, 3, 4, 5)),   -- 0 a control object, 1 a contact request, 2 a peer's acknowledgement, 3 a request on a reusable link the user accepted, 4 a contact's mailbox object, 5 a mailbox object owed to peer
+  op INTEGER NOT NULL DEFAULT 0 CHECK (op IN (0, 1, 2, 3, 4, 5, 6)),   -- 0 a control object, 1 a contact request, 2 a peer's acknowledgement, 3 a request on a reusable link the user accepted, 4 a contact's mailbox object, 5 a mailbox object owed to peer, 6 a contact's ReintroNotice, until its object is here (M5a §6.3 case e)
   peer BLOB NOT NULL CHECK (length(peer) = 32),            -- ops 1 and 3: zeros
-  ctype INTEGER NOT NULL CHECK ((op = 0 AND ctype IN (16, 17, 18)) OR (op IN (1, 2, 3) AND ctype = 0) OR (op IN (4, 5) AND ctype IN (22, 23, 24))),   -- MANIFEST 0x10, PREKEY 0x11, ADDRESS_KEY_SET 0x12; MAILBOX_ASK 0x16, MAILBOX_ANSWER 0x17, MAILBOX_RELEASE 0x18
+  ctype INTEGER NOT NULL CHECK ((op = 0 AND ctype IN (16, 17, 18)) OR (op IN (1, 2, 3, 6) AND ctype = 0) OR (op IN (4, 5) AND ctype IN (22, 23, 24))),   -- MANIFEST 0x10, PREKEY 0x11, ADDRESS_KEY_SET 0x12; MAILBOX_ASK 0x16, MAILBOX_ANSWER 0x17, MAILBOX_RELEASE 0x18
   from_device BLOB CHECK (from_device IS NULL OR (op = 0 AND length(from_device) = 16)),
   payload_sealed BLOB NOT NULL,
   sends INTEGER NOT NULL DEFAULT 0 CHECK (sends BETWEEN 0 AND 7 OR (sends = 8 AND op = 5)),   -- applied; waiting for the main commit: 1 the own identity to peer, 2 peer's join queue, 4 the request's acknowledgement, 8 the object itself (op 5)
@@ -519,4 +530,44 @@ CREATE TABLE backup_none (
   week INTEGER NOT NULL,                                   -- this device's week then, or when the mailbox last refused one
   post_ms INTEGER NOT NULL,                                -- that post, or the one last refused
   refused INTEGER NOT NULL DEFAULT 0 CHECK (refused IN (0, 1)),   -- 1: it said "none" to that post too
+  ver INTEGER NOT NULL DEFAULT 1);
+-- M5a §6.3 step 2: this account's manifest object as its anchors hold it, and the digest of what is
+-- in it. It is made again only when that changes. Sealed, row key = u8(1). None of the four beacon
+-- tables is in a backup or a device link's transfer.
+CREATE TABLE beacon_object (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  manifest_version INTEGER NOT NULL,
+  content_hash BLOB NOT NULL CHECK (length(content_hash) = 32),
+  key_sealed BLOB NOT NULL,                                -- object_key
+  object BLOB NOT NULL,                                    -- the sealed ManifestObject
+  ver INTEGER NOT NULL DEFAULT 1);
+-- §6.3: when a contact's beacon was last read, and the hash of the last object taken from it.
+CREATE TABLE beacon_read (
+  account_id BLOB PRIMARY KEY CHECK (length(account_id) = 32),
+  read_ms INTEGER NOT NULL,
+  object_hash BLOB CHECK (object_hash IS NULL OR length(object_hash) = 32),
+  ver INTEGER NOT NULL DEFAULT 1);
+-- §6.3 step 3: the own set of a restore's backup, under which the beacon is published too, until
+-- that epoch and only while the set with beacon key with_pub stands (the next rotation ends it).
+CREATE TABLE beacon_old (
+  aks_version INTEGER PRIMARY KEY,
+  until_epoch INTEGER NOT NULL,
+  with_pub BLOB NOT NULL CHECK (length(with_pub) = 32),
+  ver INTEGER NOT NULL DEFAULT 1);
+-- §3.6: the newest own manifest that own-device sync did not bring and the user was told of.
+CREATE TABLE beacon_alert (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  manifest BLOB NOT NULL,
+  ver INTEGER NOT NULL DEFAULT 1);
+-- M5a §3.4: the receipts for an own device that left, sealed and covered in the transaction that took
+-- its manifest, one for each of its days (LEAVE_RECEIPT_DAYS). Nothing in them is secret and no key
+-- is kept for them: the bundle is finished but for its postage. Each goes into the outbox on its day,
+-- and its row stays until it expires, so that a stop before the bundle is stored builds the same one.
+CREATE TABLE leave_receipt (
+  tag BLOB PRIMARY KEY CHECK (length(tag) = 8),   -- the leaver's device tag of its day: slot 0
+  leaver BLOB NOT NULL CHECK (length(leaver) = 16),
+  envelope BLOB NOT NULL CHECK (length(envelope) = 400),
+  bundle BLOB NOT NULL CHECK (length(bundle) = 480),
+  due_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL,
+  released INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1)),   -- 1: it is in the outbox, or was
   ver INTEGER NOT NULL DEFAULT 1);

@@ -50,6 +50,10 @@ pub enum IdentityError {
     /// The account slot has to be unlocked for this (the AIK signs a new manifest); nothing was
     /// changed.
     NeedsUnlock,
+    /// The account's last device cannot leave it (M5a §3.4): nobody would hold the account.
+    LastDevice,
+    /// This device is leaving its account already (M5a §3.4).
+    Leaving,
     /// A step not built yet (an M5a step 6 seam); nothing was changed.
     NotYet(&'static str),
     Store(StoreError),

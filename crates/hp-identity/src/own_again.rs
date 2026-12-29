@@ -125,6 +125,19 @@ pub fn reseal(tx: &Transaction<'_>, own: &[u8; ACCOUNT_ID_LEN], device: &Dev, ke
     Ok(out)
 }
 
+/// What a send to own device `device` carried goes to it again, sealed anew: its rows went with no ack.
+/// For a device that leaves the account (M5a §3.4), which no repair can ask later; so only what a
+/// repair would bring: an op, a message, a forward.
+pub fn again(tx: &Transaction<'_>, device: &Dev, carried: &[u8], now_ms: u64) -> SqlResult<()> {
+    let until = now_ms.saturating_add(BUNDLE_MAX_LIFETIME_MAILBOX.as_millis() as u64).min(i64::MAX as u64) as i64;
+    match OwnRef::decode(carried) {
+        Some(OwnRef::Op { kind, key }) => tx.execute("INSERT OR IGNORE INTO sync_pending (to_device, kind, key) VALUES (?1, ?2, ?3)", params![&device[..], kind, key])?,
+        Some(OwnRef::Message { .. } | OwnRef::Forward { .. }) => tx.execute("INSERT OR IGNORE INTO own_again (to_device, own_ref, until_ms) VALUES (?1, ?2, ?3)", params![&device[..], carried, until])?,
+        _ => 0,
+    };
+    Ok(())
+}
+
 /// One thing to send again.
 #[derive(Clone, Debug)]
 pub struct Again {

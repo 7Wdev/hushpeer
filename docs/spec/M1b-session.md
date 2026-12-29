@@ -940,7 +940,7 @@ ack_commit  = BLAKE3(ack_t)[0..8]                                      # slot 4
 
 | Field | Len | Rules |
 |---|---|---|
-| `dtype` | 1 | `0x01` Inline, `0x02` Pointer, `0x03` Ack, `0x04` Setup |
+| `dtype` | 1 | `0x01` Inline, `0x02` Pointer, `0x03` Ack, `0x04` Setup, `0x05` Ephemeral (M3 §6.7: typing; its body is a content object that is never in the graph nor sent again) |
 | `flags` | 1 | bit 0 `self_sync`, bit 1 `resend` (answer to a gap request); from M5a step 6b bit 2 `forward`, only with bits 0 and 1 and an Inline or Pointer body, between own devices only (M5a §4.5); others zero |
 | `conv_peer` | 32 | present iff `self_sync`: the other account of the conversation |
 | `orig_device` | 16 | present iff `resend`: the device that originally sent the content (C6) |

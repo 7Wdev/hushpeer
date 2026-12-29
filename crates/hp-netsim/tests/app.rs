@@ -265,6 +265,9 @@ fn invite_and_chat_over_the_simulated_internet() {
     b.wait(60, "A's message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "hello B").then_some(()));
     b.tx.send(Command::SendText { conv: cb, text: "hello A".into(), reply_to: None, preview: None });
     a.wait(60, "B's message", |e| matches!(e, Event::MessageReceived { item, .. } if item.text == "hello A").then_some(()));
+    // M5a §6.3: both have made the same secret of that request, for a restore's push
+    let secret = |n: &mut App| n.until_store(60, "the shared secret", |s| hp_identity::beacon_store::reintro_secrets(s).ok()?.first().map(|(_, k)| *k.expose_secret()));
+    assert_eq!(secret(&mut a), secret(&mut b));
 }
 
 /// Two engines become contacts over the internet; B anchors at a relay R, then goes offline.
@@ -1941,4 +1944,171 @@ fn mailbox_m2_the_owner_returns_through_another_anchor_and_collects_from_its_mai
 #[ignore = "heavy: about 5 min in a release build; run as the comment above says"]
 fn mailbox_m1_the_owner_collects_from_its_mailbox_alone() {
     mailbox_delivery("m1a", Back::Alone);
+}
+
+// ------------------------------------------------------------------------------------------------
+// M5a §9.2 M10: the restore's speed, and the push (§6.3 step 6).
+
+/// The devices of account `id` as `s` has them.
+fn devices_of(s: &mut Store, id: &[u8; 32]) -> Vec<[u8; 16]> {
+    hp_identity::account::load_manifest(s, id).ok().flatten().map(|(m, _)| m.devices.iter().map(|d| d.device_id).collect()).unwrap_or_default()
+}
+
+/// M10's fourth run in small: A's old device goes on running, with its links to every contact, so no
+/// contact has a reason to look for another one, and none writes. A2, restored from the words, tells
+/// them: every contact has A2 alone in its manifest of A, also Y, which is off meanwhile and hears it
+/// from its anchor when it comes back. Then the contacts write, and A2 gets it, from R too, which is a
+/// relay: its beacon names the other relay R2, where its object is (§6.3).
+#[test]
+fn m10_every_contact_drops_the_old_device_that_still_runs() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 230), None);
+    let hr2 = world.add_host(Ipv4Addr::new(203, 0, 113, 229), None);
+    let nat = |last: u8| behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, last));
+    let (ha, hx, hy, hz, ha2) = (nat(71), nat(72), nat(73), nat(74), nat(75));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut r = App::start("m10-r", &world, &store, hr, true, 9);
+    let mut r2 = App::start("m10-r2", &world, &store, hr2, true, 8);
+    let mut a = App::start("m10-a", &world, &store, ha, false, 1);
+    let mut x = App::start("m10-x", &world, &store, hx, false, 2);
+    let mut y = App::start("m10-y", &world, &store, hy, false, 3);
+    let mut z = App::start("m10-z", &world, &store, hz, false, 5);
+    accounts(&mut [&mut r, &mut r2, &mut a, &mut x, &mut y, &mut z], &["R", "R2", "A", "X", "Y", "Z"]);
+    a.wait(120, "A registered at an anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:")).then_some(()));
+    let mut convs = Vec::new();
+    for (peer, name) in [(&mut r, "R"), (&mut x, "X"), (&mut y, "Y"), (&mut z, "Z")] {
+        a.log.clear();
+        a.tx.send(Command::CreateInvite { reusable: false });
+        let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+        peer.tx.send(Command::OpenInvite { link });
+        a.conv_named(120, name);
+        convs.push(peer.conv_named(60, "A"));
+    }
+    a.tx.send(Command::ShowPhrase);
+    let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
+    let keys = RecoveryKeys::derive(&words.with_words(hp_crypto::bip39::seed_from_mnemonic).expect("the phrase"));
+    let id = |n: &App| n.peek(|s| hp_identity::Account::load(s).unwrap().account_id);
+    let (a_id, r_id) = (id(&a), id(&r));
+    // as if the day to the next choice of mailboxes were over
+    let saved = a.stop();
+    saved.peek(|s| s.conn().execute("DELETE FROM settings WHERE key = 'mailbox_choice_ms'", []).unwrap());
+    let mut a = App::reopen(saved);
+    a.wait(30, "A started again", |e| matches!(e, Event::Started { .. }).then_some(()));
+    a.until_store(300, "R as A's mailbox", |s| hp_identity::account::current_mailboxes(s).ok()?.iter().any(|m| m.active && m.account_id == r_id).then_some(()));
+    let week = || hp_identity::backup::week_of(SystemClock.now_ms());
+    r.until_store(300, "a backup with all four at R", |s| {
+        let w = week();
+        let (_, sealed) = held_backup(s, &keys, w, SystemClock.now_ms()).or_else(|| held_backup(s, &keys, w.saturating_sub(1), SystemClock.now_ms()))?;
+        let blob = hp_wire::backup::AccountBackupV2::decode(&keys.open_v2(&a_id, &sealed)?).ok()?;
+        (blob.contacts.len() == 4).then_some(())
+    });
+    let old = a.peek(|s| devices_of(s, &a_id));
+    // Y is off from here on; its anchor keeps what comes
+    let y = y.stop();
+
+    let mut a2 = App::start("m10-b", &world, &store, ha2, false, 4);
+    a2.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
+    let t = Instant::now();
+    a2.tx.send(Command::RestoreAccount { words, display_name: "A".into() });
+    a2.wait(60, "account restored", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    a2.wait(180, "the backup", |e| matches!(e, Event::RestoreApplied { contacts: 4, .. }).then_some(()));
+    eprintln!("[m10] the backup is in after {:.1} s", t.elapsed().as_secs_f64());
+    let new = a2.peek(|s| devices_of(s, &a_id));
+    assert!(new.len() == 1 && new != old);
+    for (n, name) in [(&mut r, "R"), (&mut x, "X"), (&mut z, "Z")] {
+        n.until_store(180, &format!("A2 alone at {name}"), |s| (devices_of(s, &a_id) == new).then_some(()));
+        eprintln!("[m10] {name} knows A2 after {:.1} s", t.elapsed().as_secs_f64());
+    }
+    a2.until_store(180, "the push's end", |s| hp_identity::restore::restored_accounts(s).ok()?.is_empty().then_some(()));
+    let notices: i64 = a2.peek(|s| s.conn().query_row("SELECT count(*) FROM outbox WHERE kind = 5", [], |r| r.get(0)).unwrap());
+    eprintln!("[m10] the push ended after {:.1} s, {notices} of its notices in the outbox", t.elapsed().as_secs_f64());
+    assert!(notices >= 1, "Y was reached by none");
+    let back = Instant::now();
+    let mut y = App::reopen(y);
+    y.until_store(180, "A2 alone at Y", |s| (devices_of(s, &a_id) == new).then_some(()));
+    eprintln!("[m10] Y knows A2 {:.1} s after it came back", back.elapsed().as_secs_f64());
+    // §6.3 step 3: they have A2's new address key set too, before anybody has written. The one of the
+    // backup is listened on for a while only
+    let own = a2.peek(|s| hp_identity::account::current_aks_version(s, &a_id).unwrap().unwrap());
+    for (n, name) in [(&mut r, "R"), (&mut x, "X"), (&mut y, "Y"), (&mut z, "Z")] {
+        n.until_store(180, &format!("A2's set at {name}"), |s| (hp_identity::account::current_aks_version(s, &a_id).unwrap() == Some(own)).then_some(()));
+        eprintln!("[m10] {name} has A2's set after {:.1} s", t.elapsed().as_secs_f64());
+    }
+    // the old device ran all the time, and has nothing of what comes now
+    for ((n, name), conv) in [(&mut r, "R"), (&mut x, "X"), (&mut y, "Y"), (&mut z, "Z")].into_iter().zip(convs) {
+        let text = format!("{name} to A's new phone");
+        n.tx.send(Command::SendText { conv, text: text.clone(), reply_to: None, preview: None });
+        a2.wait(180, &format!("{name}'s message"), |e| matches!(e, Event::MessageReceived { item, .. } if item.text == text).then_some(()));
+    }
+    std::thread::sleep(Duration::from_secs(5));
+    while let Some(e) = a.rx.recv_timeout(Duration::from_millis(10)) {
+        a.log.push(e);
+    }
+    assert!(!a.log.iter().any(|e| matches!(e, Event::MessageReceived { .. })), "the old phone gets nothing");
+}
+
+/// M5a §6.3: both ends of a join hold the same `reintro_secret`, by a reusable link and by a single-use
+/// one, and also when the joiner opens the link again after its request went out: the join goes on
+/// (M1a §6.6). It used to begin anew, and with a single-use link it then never ended: the inviter
+/// answers the first request only, under a tag that nobody listened on any more.
+#[test]
+fn both_ends_of_a_join_hold_the_same_secret() {
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 231), None);
+    let nat = |last: u8| behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, last));
+    let hosts = [nat(81), nat(82), nat(83), nat(84), nat(85)];
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let mut r = App::start("rs-relay", &world, &store, hr, true, 9);
+    let mut a = App::start("rs-a", &world, &store, hosts[0], false, 1);
+    let mut js: Vec<App> = (1..5u64).map(|i| App::start(&format!("rs-j{i}"), &world, &store, hosts[i as usize], false, 1 + i)).collect();
+    accounts(&mut [&mut r, &mut a], &["R", "A"]);
+    accounts(&mut js.iter_mut().collect::<Vec<_>>(), &["J1", "J2", "J3", "J4"]);
+    a.wait(120, "A registered at an anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:")).then_some(()));
+    let a_id = a.peek(|s| hp_identity::Account::load(s).unwrap().account_id);
+    let secret = |n: &App, of: &[u8; 32]| n.peek(|s| hp_identity::beacon_store::reintro_secrets(s).unwrap().into_iter().find(|(x, _)| x == of).map(|(_, k)| *k.expose_secret()));
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, j) in js.iter_mut().enumerate() {
+        let (reusable, twice) = (i < 2, i % 2 == 1);
+        let j_id = j.peek(|s| hp_identity::Account::load(s).unwrap().account_id);
+        a.log.clear();
+        a.tx.send(Command::CreateInvite { reusable });
+        let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+        j.tx.send(Command::OpenInvite { link: link.clone() });
+        if twice {
+            j.until_store(120, "the request is out", |s| s.conn().query_row("SELECT 1 FROM joining WHERE state >= 2", [], |_| Ok(())).ok());
+            j.tx.send(Command::OpenInvite { link });
+        }
+        let end = Instant::now() + Duration::from_secs(300);
+        let both = loop {
+            while let Some(e) = a.rx.recv_timeout(Duration::from_millis(200)) {
+                if let Event::ContactRequest { id, .. } = &e {
+                    a.tx.send(Command::AnswerRequest { id: *id, accept: true });
+                }
+                a.log.push(e);
+            }
+            let both = (secret(&a, &j_id), secret(j, &a_id));
+            if both.0.is_some() && both.1.is_some() {
+                break both;
+            }
+            assert!(Instant::now() < end, "reusable {reusable}, twice {twice}: {:?}", (both.0.is_some(), both.1.is_some()));
+            std::thread::sleep(Duration::from_secs(1));
+        };
+        // a second request can be answered after the first: what stands in the end counts
+        let mut both = both;
+        for _ in 0..if twice { 30 } else { 5 } {
+            while let Some(e) = a.rx.recv_timeout(Duration::from_millis(200)) {
+                if let Event::ContactRequest { id, .. } = &e {
+                    a.tx.send(Command::AnswerRequest { id: *id, accept: true });
+                }
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            both = (secret(&a, &j_id), secret(j, &a_id));
+        }
+        assert!(both.0 == both.1, "reusable {reusable}, twice {twice}: not the same");
+        assert!(seen.insert(both.0), "each contact has one of its own");
+    }
 }
