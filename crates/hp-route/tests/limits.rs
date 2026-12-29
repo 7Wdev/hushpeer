@@ -6,7 +6,7 @@ use hp_crypto::test_rng::TestRng;
 use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
 use hp_route::filter::{bloom_build, link_salt, positions, BitFilter};
 use hp_route::{Case, Input, LinkId, MailboxDuty, Output, RouteEvent, RouteParams, Router, Served, TagSource};
-use hp_wire::consts::{ANSWERS_WAIT_MAX, HEARD_SATURATION, INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, SKETCH_ANSWER_EVERY};
+use hp_wire::consts::{ANSWERS_AT_ONCE, ANSWERS_WAIT_MAX, ANSWER_EVERY, FIRST_SUMMARY_WAIT, HEARD_SATURATION, INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, SKETCH_ANSWER_EVERY};
 use hp_wire::route::{split, Hello, PositionSet, Reassembly, RouteMsg, RoutePart};
 use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload};
 
@@ -355,22 +355,27 @@ fn what_a_peer_asks_for_without_end_waits_in_bounded_memory() {
         p.say(&mut r, RouteMsg::AckOffer(offer.clone()), now, &mut rng);
         assert_eq!(kinds(&sent(&mut r, &mut p, now, &mut rng).1), (1, 1));
     }
+    // some minutes of it, since each is answered at a pace too (`SKETCH_ANSWER_EVERY`, `ANSWER_EVERY`)
     let from = T0 + 3 * every;
-    for i in 0..2_000 {
-        p.say(&mut r, RouteMsg::SketchRequest, from + i, &mut rng);
-        p.say(&mut r, RouteMsg::AckOffer(offer.clone()), from + i, &mut rng);
-        if i % 100 == 0 {
-            r.step(Input::Tick, from + i, &mut rng);
+    for i in 0..3_000 {
+        let now = from + 100 * i;
+        p.say(&mut r, RouteMsg::SketchRequest, now, &mut rng);
+        p.say(&mut r, RouteMsg::AckOffer(offer.clone()), now, &mut rng);
+        if i % 3 == 0 {
+            r.step(Input::Tick, now, &mut rng);
         }
     }
-    // the sketch was given once in there
-    let now = from + every;
+    let now = from + 300_000 + every;
     let (frames, _) = sent(&mut r, &mut p, now, &mut rng);
     // 35 frames is the largest answer
     assert!((ANSWERS_WAIT_MAX..ANSWERS_WAIT_MAX + 40).contains(&frames), "{frames}");
     assert_eq!(sent(&mut r, &mut p, now, &mut rng).0, 0, "control: not before the tick");
-    r.step(Input::Tick, now, &mut rng);
-    let (_, msgs) = sent(&mut r, &mut p, now, &mut rng);
+    // the first tick may bring the device's own summary, which goes out before the answers
+    let mut msgs = Vec::new();
+    for i in 0..5 {
+        r.step(Input::Tick, now + 1_000 * i, &mut rng);
+        msgs.extend(sent(&mut r, &mut p, now + 1_000 * i, &mut rng).1);
+    }
     assert_eq!(kinds(&msgs), (1, 1), "each is answered once");
     let mut pushed: Vec<[u8; 16]> = msgs.into_iter().filter_map(|m| if let RouteMsg::AckPush(s) = m { Some(s) } else { None }).flatten().collect();
     pushed.sort_unstable();
@@ -433,4 +438,130 @@ fn a_sketch_asked_for_too_soon_comes_once_when_the_time_is_over() {
     assert_eq!(sketches(&mut r, &mut p[0], T0 + 3 * every, &mut rng), 1);
     p[0].say(&mut r, RouteMsg::SketchRequest, T0 - every, &mut rng);
     assert_eq!(sketches(&mut r, &mut p[0], T0 - every, &mut rng), 1, "the clock was set back");
+}
+
+/// The same with an offer and with an interest filter, on a link that takes everything: each is held
+/// against all that is here, so it is answered at its own pace however often it comes.
+#[test]
+fn a_peer_that_offers_or_filters_without_end_is_answered_at_a_pace() {
+    let none: Vec<&[u8]> = Vec::new();
+    let offer = bloom_build(&link_salt(&[5; 32]), none.into_iter());
+    for (kind, question) in [("offer", RouteMsg::AckOffer(offer)), ("interest", RouteMsg::Interest { period: T0 / HOUR, set: set(0, 20, &[], T0) })] {
+        let mut rng = TestRng::seeded(13);
+        let mut r = node();
+        let mut n = Peer::new(&mut r, 20, false, T0, &mut rng);
+        n.say(&mut r, RouteMsg::AckPush((0..64).map(|i| [i ^ 0x40; 16]).collect()), T0, &mut rng);
+        let mut p = Peer::new(&mut r, 5, false, T0, &mut rng);
+        sent(&mut r, &mut p, T0, &mut rng);
+        let mut frames = 0;
+        for i in 0..600 {
+            let now = T0 + 100 * i;
+            p.say(&mut r, question.clone(), now, &mut rng);
+            if i % 3 == 0 {
+                r.step(Input::Tick, now, &mut rng);
+            }
+            frames += sent(&mut r, &mut p, now, &mut rng).0;
+        }
+        println!("{kind}: said 600 times in a minute, {frames} frames sent");
+        assert!(frames < 250, "{kind}: {frames} frames in a minute for one peer");
+    }
+}
+
+/// An interest filter that comes again and again while nothing leaves adds little to what waits, and
+/// once it has gone the newest filter is answered.
+#[test]
+fn a_filter_said_without_end_waits_in_bounded_memory() {
+    let mut rng = TestRng::seeded(11);
+    let t = [0x77; 8];
+    let mut r = node();
+    let x = bundle(t, 9, 1);
+    let id = *x.bundle_id();
+    r.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
+    r.step(Input::Tick, T0 + 5_000, &mut rng);
+    let mut p = Peer::new(&mut r, 5, false, T0 + 5_000, &mut rng);
+    sent(&mut r, &mut p, T0 + 5_000, &mut rng);
+    let mut now = T0 + 5_000;
+    for i in 0..3_000 {
+        now += 100;
+        p.interest(&mut r, set(0, 20, &[], now), now, &mut rng);
+        if i % 3 == 0 {
+            r.step(Input::Tick, now, &mut rng);
+        }
+    }
+    p.interest(&mut r, set(0, 0, &[t], now), now, &mut rng);
+    let mut frames = 0;
+    let mut given = Vec::new();
+    let mut takes = |r: &mut Router, now: u64, rng: &mut TestRng| {
+        let mut n = 0;
+        for o in r.step(Input::Pull { link: 5, max_frames: 1_000 }, now, rng) {
+            match o {
+                Output::Event(RouteEvent::Transfer { bundle_id, case, .. }) => given.push((bundle_id, case)),
+                Output::Frame { .. } => n += 1,
+                _ => {}
+            }
+        }
+        n
+    };
+    frames += takes(&mut r, now, &mut rng);
+    assert!(frames < ANSWERS_WAIT_MAX + 40, "{frames} frames waited");
+    r.step(Input::Tick, now, &mut rng);
+    takes(&mut r, now, &mut rng);
+    assert!(given.contains(&(id, Case::D)), "the newest filter's bundle: {given:?}");
+}
+
+/// The first questions are answered at once; what comes too soon after them, once and with the newest
+/// filter, at the first tick a second later.
+#[test]
+fn a_changed_filter_is_answered_within_a_second() {
+    let mut rng = TestRng::seeded(12);
+    let tags: Vec<[u8; 8]> = (0..6).map(|i| [0x70 + i; 8]).collect();
+    let mut r = node();
+    let ids: Vec<[u8; 16]> = tags
+        .iter()
+        .zip(30..)
+        .map(|(t, seed)| {
+            let x = bundle(*t, seed, 1);
+            let id = *x.bundle_id();
+            r.step(Input::OracleBundle { bundle: x }, T0, &mut rng);
+            id
+        })
+        .collect();
+    // two hours on, so that the clock can be set back by one below, with the bundles still there
+    let now = T0 + 2 * HOUR;
+    // what was here before the link waits for the peer's first summary (`FIRST_SUMMARY_WAIT`)
+    let up = now - FIRST_SUMMARY_WAIT.as_millis() as u64;
+    r.step(Input::Tick, up, &mut rng);
+    let mut p = Peer::new(&mut r, 5, false, up, &mut rng);
+    r.step(Input::Tick, now, &mut rng);
+    sent(&mut r, &mut p, now, &mut rng);
+    let by_d = |r: &mut Router, now: u64, rng: &mut TestRng| -> Vec<[u8; 16]> {
+        let outs = r.step(Input::Pull { link: 5, max_frames: 1_000 }, now, rng);
+        outs.into_iter().filter_map(|o| if let Output::Event(RouteEvent::Transfer { bundle_id, case: Case::D, .. }) = o { Some(bundle_id) } else { None }).collect()
+    };
+    for (i, id) in ids.iter().enumerate() {
+        p.interest(&mut r, set(0, 0, &tags[i..=i], now), now, &mut rng);
+        r.step(Input::Tick, now, &mut rng);
+        let got = by_d(&mut r, now, &mut rng);
+        assert_eq!(got.contains(id), i < ANSWERS_AT_ONCE as usize, "filter {i}: {got:?}");
+    }
+    let later = now + ANSWER_EVERY.as_millis() as u64;
+    r.step(Input::Tick, later - 1, &mut rng);
+    assert_eq!(by_d(&mut r, later - 1, &mut rng), Vec::<[u8; 16]>::new(), "not sooner");
+    r.step(Input::Tick, later, &mut rng);
+    assert_eq!(by_d(&mut r, later, &mut rng), vec![ids[5]], "the newest one's");
+    // a clock that is set back doesn't hold the answers back (after the peer's first summary, whose
+    // own wait counts by the same clock)
+    let nothing: Vec<&[u8]> = Vec::new();
+    p.say(&mut r, RouteMsg::Summary(bloom_build(&link_salt(&[5; 32]), nothing.into_iter())), later, &mut rng);
+    sent(&mut r, &mut p, later, &mut rng);
+    let back = now - HOUR;
+    p.interest(&mut r, set(0, 0, &tags[4..=4], back), back, &mut rng);
+    // (the device's own summary may go out first)
+    let mut got = Vec::new();
+    for i in 1..=3 {
+        let at = back + i * ANSWER_EVERY.as_millis() as u64;
+        r.step(Input::Tick, at, &mut rng);
+        got.extend(by_d(&mut r, at, &mut rng));
+    }
+    assert_eq!(got, vec![ids[4]]);
 }
