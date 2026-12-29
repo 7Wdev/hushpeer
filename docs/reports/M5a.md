@@ -13,10 +13,9 @@
    - It follows from spec §6.3: only a mailbox that strangers can reach (a relay) announces the backup's first piece, and the restored device doesn't know who the mailboxes were. HANDOFF names it for orch ("The restore's search for backups", point 2). No test showed it before.
    - `m6_recovery_from_mailboxes_behind_nats` shows it now. It is ignored as a known gap, and fails until there is a cure.
    - So M6 is met only for an account with at least one mailbox that is a relay.
-2. **M6 failed 4 times on an overloaded machine.** Four runs were started at once beside three runs of M9 (load about 45 on 4 cores).
-   - One of them found the backup after **34.29 s**, over the 30 s.
-   - In the other three, one of them the run with every mailbox behind a NAT, the backup had not reached mailbox B 300 s after A had its mailboxes.
-   - Alone, 5 runs of 5 pass. The cause under load wasn't looked for. That a busy or slow phone meets the same is possible, not shown.
+2. **A link between two contacts can stay unproven for as long as it is up, and then no backup goes over it.** That is why M6 failed on an overloaded machine, and it isn't the load's fault alone: a busy phone can meet it too. Details under "M6 under load".
+   - `a_link_is_proven_also_if_its_contact_is_named_after_the_offer` (`hp-node`, `engine/exchange/tests.rs`) shows it in simulated time and without load. It is ignored as a known gap, and fails until there is a cure.
+   - Everything else that needs a proven link misses it as well (by reading): messages on that link need postage, and typing isn't shown.
 3. **M6's test had never run to its end.** It was ignored as "needs 6d/6e" and couldn't pass as written: all its mailboxes were behind NATs, and it expected a new choice of mailboxes at every start, while the choice comes a day after the last one. It is repaired on this branch; what changed is under "M6".
 
 ### Not measured
@@ -74,6 +73,8 @@ A has three mailboxes B, C and D, and has blocked E. A's device is lost, both an
 | 1 | three runs of M9 (3 of the 4 cores) | 1.85 s | passed |
 | 1 | three more of M6 and three of M9 | 34.29 s, **a miss** | stopped at the miss |
 | 2 | the same | – | no backup at B within 300 s |
+| 4 | the same again, with `HP_NODE_TRACE=1` | 4.19, 7.13, 7.21, 7.96 s | passed, 4 of 4 |
+| 8, in two rounds of 4 | 30 busy loops on the 4 cores, traced | 6.24, 13.08, 20.00, 29.73 s and 33.01 s, **a miss** | 4 passed, 1 stopped at the miss, **3 with no backup at B or C within 300 s** |
 
 "Everything else": the block of E, the contacts, a new own key set and the three mailboxes in their slots are back, and a message goes both ways with each contact.
 
@@ -81,6 +82,24 @@ A has three mailboxes B, C and D, and has blocked E. A's device is lost, both an
 - B is a relay. Before, every mailbox was behind a NAT. That case is now the second test (gap 1).
 - B is stopped and started on its store together with the anchors, because a relay may be somebody's anchor. So nothing is left in any anchor's memory, and the backup can come from a mailbox's store only.
 - The day until the next choice of mailboxes is skipped as in M10's small test, by deleting the time of the last choice.
+
+### M6 under load: a link that is never proven
+
+A post of the backup goes only over a link that is proven to be the mailbox's (M5a §6.1). In all three traced runs without a backup, A had links to B, C and D within a second of its restart, and they stayed up. But of the three only one, one and none was ever proven, so the others got nothing.
+
+**Cause** (M4 §15.15, "the exchange, on every link"):
+- Each end sends one offer, made half a second after the link came up. It is a real one only if the engine already knows that the link's node key is a contact's. If not, a made-up one goes.
+- The internet node says so in an event of its own (`ContactEndpoint`). When the engine is busy it reads that event after the offer was made. In the trace the offers were made 540 to 716 ms after the links came up, and the contacts were named 2.1 and 3.3 s after.
+- The other end can't help: A had just started, so its node key was new, and nobody else had named it either. Its offer was made up too.
+- There is no second offer, and a real one that came late would show that it was real. So the link stays unproven until it goes down.
+
+**How sure:** two of the three runs had a line in the trace for each frame made and each contact named (added for this, not on the branch), and show this order for each of the five links without a proof. The third run, without those lines, fits: the contacts of its two links were named 1.5 s after. The small test has the same order: named after 0.25 s, the link is proven; named after 1.5 s, it still isn't 5 min later.
+
+**Two ways to cure it** (for orch; nothing is built):
+1. *Name the contact with the link.* The end that dialed knows whom it dialed. If the link's own event said so, there would be no order to get wrong, and no frame more. That closes the case found here.
+2. *The four frames again at fixed times on every link,* proven or not, so that a real one shows nothing. That also covers a frame whose commit came too late, and an end that learns the key only by a lookup. Price: 4 frames of 400 B on every link each time, and message keys.
+
+The two misses of the 30 s are another matter: everything was slow then. In the run with 33.01 s, about half of the time went by before the restored device had its network up.
 
 ## M9: what a mailbox can guess about the sender
 
@@ -100,12 +119,16 @@ The base rate is the share of the bundles a mailbox receives that came first-han
 | **expiry within 6 h of the maximum** | **6.2 %**, 83.0 % | **5.8 %**, 91.1 % | **5.9 %**, 86.5 % | **5.0 %**, 92.8 % |
 
 - **The best guesser is still the expiry, but it gains less:** 1.08 to 1.13 times the base rate, against 1.3 times on Dec 23. This is the baseline for the mixnet (milestone M8).
-- **The base rate itself is higher than on Dec 23.** More bundles reach a mailbox straight from their sender. Which change since then does it wasn't looked for.
+- **The base rate rose by one rule of 23 December, on purpose: a bundle handed over whole stays with its holder** until its ack (`ca8c935a`; M4, "The same rule for every holder"). Before, a sender that had given its last copies away held nothing more. Now it still has the bundle, and gives it to the mailbox itself when it meets it.
+  - *Found by* short runs (2 000 steps, seed 1) of six commits: 3.9 % on `c9df25be`, 5.8 % on all from `0a54d05a` on, both of 23 December. Then today's code with one rule of that day turned off at a time: 3.9 % without this rule, 5.8 to 5.9 % without any of the others.
+  - *At full length,* today's code without the rule: base rate 3.8, 3.2 and 3.2 % (139 of 3 668, 118 of 3 726, 122 of 3 789) with seeds 1, 2 and 3; delivered 100.0, 99.9 and 100.0 %, median 117, 94 and 95 min.
+  - *It isn't the exchange that proves links:* the simulator has none, and the rate was there three days before it.
+  - *What it buys:* nothing is lost when a hand-over is, and relays keep their bundles in the same way, so the author does nothing that a relay wouldn't. Bundles also arrive sooner: with the rule the median is 90, 69 and 70 min, 25 to 27 min less. The price is this rate, 1.5 to 1.7 times as high.
 - **The gap of Q-6d-1 is closed:** a mailbox's tag was in its filter at every one of 3 826, 3 609 and 3 722 chances to hand it a bundle. On Dec 23 it was missing at 6.7 %.
 
 ## Checks on this branch
 
-- The branch changes one test file, this report and HANDOFF. No product code, wire format, constant or check.
-- `cargo clippy -p hp-netsim --all-targets -- -D warnings`: clean on 1.100.1.
+- The branch changes two test files, this report and HANDOFF. No product code, wire format, constant or check.
+- `cargo clippy -p <crate> --all-targets -- -D warnings`: clean on 1.100.1 for `hp-netsim` and `hp-node`.
 - `tools/privacy-check.py --tree`: clean.
-- The full gate wasn't run. `hp-netsim` has one more ignored test than on `main`.
+- The full gate wasn't run. `hp-netsim` and `hp-node` have one more ignored test each than on `main`.

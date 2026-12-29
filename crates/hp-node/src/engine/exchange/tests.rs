@@ -755,6 +755,31 @@ fn on_the_internet_an_offer_goes_to_the_node_key_that_the_device_has_published()
     assert_eq!(n.told(A, 8), None);
 }
 
+/// The internet node says whose a link is (`ContactEndpoint`), and a busy device may read that only
+/// after its offer was made, half a second after the link came up. That offer is made up, and there
+/// is no other one: the link has to be proven all the same. Found by M6 under load
+/// (`docs/reports/M5a.md`): A had links to its three mailboxes and one was bound, so the other two
+/// got no backup for as long as the links were up.
+#[test]
+#[ignore = "known gap: a link gets one real offer from each end, or none for its whole life (docs/reports/M5a.md)"]
+fn a_link_is_proven_also_if_its_contact_is_named_after_the_offer() {
+    let mut n = Net::new("ex-late", 741);
+    let (b, bn) = (n.key(B), n.p.m.node);
+    // control: named in time
+    n.up(7, LinkKind::Internet);
+    n.run(250);
+    n.found(A, bn);
+    n.run(4_000);
+    assert_eq!(n.bound(A), vec![(7, b)], "named after a quarter of a second");
+    n.down(7);
+    n.live(A).contact_node.clear();
+    n.up(8, LinkKind::Internet);
+    n.run(1_500);
+    n.found(A, bn);
+    n.run(300_000);
+    assert_eq!(n.bound(A), vec![(8, b)], "named after 1.5 s, and 5 min later");
+}
+
 /// A clock that is set back holds no frame back.
 #[test]
 fn a_clock_set_back_holds_nothing_back() {
