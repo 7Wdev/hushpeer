@@ -810,3 +810,31 @@ fn an_owner_whose_commit_waits_posts_nothing() {
     }
     assert!(opened(&mut p, &keys).settings.contains(&Setting::ReadReceipts(false)));
 }
+
+/// A chat's time in the list is that of the last message the user sees in it. An own key set goes to
+/// every contact at once: it would give all chats its time. A new contact with whom nobody has written
+/// yet has the time it was added.
+#[test]
+fn a_chats_time_is_that_of_what_the_user_sees() {
+    let (mut p, _, _) = posting("chat-time", 730);
+    let (own, m) = (p.e.key(), p.m.key().0);
+    let live = p.e.live();
+    let conv = conv_of(&m);
+    let added: i64 = live.store.conn().query_row("SELECT added_ms FROM contact WHERE account_id = ?1", [&m[..]], |r| r.get(0)).unwrap();
+    live.store.conn().execute("INSERT OR IGNORE INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&conv[..], &m[..]]).unwrap();
+    let time = |live: &Live| live.conversations().into_iter().find(|c| c.conv.0 == conv).unwrap().last_ms;
+    let write = |live: &Live, id: u8, what: u8, at: i64| {
+        live.store
+            .conn()
+            .execute(
+                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, x'00', 1)",
+                params![&conv[..], &[id; 8][..], &own.0[..], &own.1[..], at, what],
+            )
+            .unwrap();
+    };
+    write(live, 1, ctype::ADDRESS_KEY_SET, added + 5_000);
+    assert_eq!(time(live), added as u64, "nobody has written yet");
+    write(live, 2, ctype::TEXT, added + 6_000);
+    write(live, 3, ctype::ADDRESS_KEY_SET, added + 7_000);
+    assert_eq!(time(live), added as u64 + 6_000);
+}

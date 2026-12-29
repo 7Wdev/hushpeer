@@ -139,3 +139,123 @@ fn nothing_is_shown() {
     let e = NetEvent::ObjectPiece { by: By([0xAB; 32]), tag: Tag([1; 8]), piece: None };
     assert_eq!(format!("{e:?}"), "ObjectPiece { by: By(..), tag: Tag(..), piece: None }");
 }
+
+fn relay() -> (Actor<Quiet>, Keep) {
+    let (mut a, keep) = actor(Quiet::default());
+    a.relay = Some(RelayIdentity::new([7; 32], 2_918, 1));
+    (a, keep)
+}
+
+fn contact(n: u8) -> ContactDevice {
+    ContactDevice { account: [n; 32], device_id: [n; 16], a: hp_crypto::Ed25519PublicKey::from_bytes([n; 32]), addr_key: hp_crypto::SecretBytes::from_array([n; 32]) }
+}
+
+/// What the node answers on `link` to whoever asks for `[t; 8]`.
+fn answer(a: &mut Actor<Quiet>, link: u64, t: u8) -> Option<Vec<u8>> {
+    match a.fetch_answer(link, [t; 8]) {
+        Some(NetMsg::BundleReply { invite_tag, bundle }) if invite_tag == [t; 8] => bundle,
+        _ => panic!("no answer, or another one"),
+    }
+}
+
+/// A relay takes anchors while it has an object, and they get it as a client's do.
+#[tokio::test]
+async fn a_relay_has_anchors_for_its_object() {
+    let (mut a, mut keep) = relay();
+    assert!(!a.wants_anchors(), "control: a relay with nothing of its own");
+    a.set_object(pieces(2, 10));
+    assert!(a.wants_anchors());
+    anchor(&mut a, 1);
+    a.post_own_object(1);
+    assert_eq!(sent(&a, 1), 3, "one registration and two pieces");
+    a.tick_object(now_ms());
+    let told = events(&mut keep).into_iter().find_map(|e| if let NetEvent::Anchors(v) = e { Some(v) } else { None }).unwrap();
+    assert_eq!(told.0.iter().map(|x| x.node_key).collect::<Vec<_>>(), [[1; 32]], "its beacon can name that one");
+    a.set_object(Vec::new());
+    assert!(!a.wants_anchors());
+}
+
+/// The relay never becomes its own anchor, whatever address it was found under.
+#[tokio::test]
+async fn a_relay_is_not_its_own_anchor() {
+    let (mut a, _keep) = relay();
+    a.set_object(pieces(2, 10));
+    a.cfg.pow_bits = 1;
+    let id = RelayIdentity::new([8; 32], relay_id::week_of(now_ms() / 1000), 1);
+    let (me, at) = (a.node_key, |n: u8| SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, n), 7));
+    for (link, key) in [(1, me), (2, [2; 32])] {
+        a.netlinks.get_mut(&link).unwrap().peer = key;
+        a.anchor_pending.insert(key, (at(link as u8), u64::MAX));
+        a.on_net_msg(link, NetMsg::RelayHello(Box::new(id.hello(&key, CAP_DATA_RELAY, 256))));
+    }
+    assert_eq!(a.anchors.iter().map(|x| x.relay_node_key).collect::<Vec<_>>(), [[2; 32]], "the other one only");
+}
+
+/// A relay gives its own object only to those who know that it is this account's: on the link of a
+/// contact's device while it is one, and where the engine offered it. Anybody else hears for each piece
+/// what is said of a tag that nobody has ever used, down to the byte.
+#[tokio::test]
+async fn a_relay_does_not_show_that_an_object_is_its_own() {
+    // control: a client gives it to anybody, being in no swarm
+    let (mut c, _k) = actor(Quiet::default());
+    c.set_object(pieces(3, 10));
+    assert_eq!(answer(&mut c, 3, 11), Some(vec![11; 100]));
+
+    let (mut a, _keep) = relay();
+    a.set_object(pieces(3, 10));
+    // link 1: a device that published its link's node key; link 2: one whose binding was proven
+    a.set_contacts(vec![contact(1), contact(2)]);
+    a.peers.get_mut(&([1; 32], [1; 16])).unwrap().node_key = Some([1; 32]);
+    a.by_link.insert(1, ([1; 32], [1; 16]));
+    a.link_bound(([2; 32], [2; 16]), 2);
+    for t in 10..13 {
+        assert_eq!((answer(&mut a, 1, t), answer(&mut a, 2, t)), (Some(vec![t; 100]), Some(vec![t; 100])));
+        assert_eq!(answer(&mut a, 3, t), None);
+        let said = |a: &mut Actor<Quiet>, t: u8| {
+            let mut b = a.fetch_answer(3, [t; 8]).unwrap().encode().unwrap();
+            // but for the tag, which the asker gave
+            let at = b.windows(8).position(|w| w == [t; 8]).unwrap();
+            b[at..at + 8].fill(0);
+            b
+        };
+        assert_eq!(said(&mut a, t), said(&mut a, 99), "piece {t}");
+    }
+    // a binding that is for no contact's device counts for nothing
+    a.bound_links.insert(3, ([9; 32], [9; 16]));
+    a.link_bound(([9; 32], [9; 16]), 3);
+    assert_eq!(answer(&mut a, 3, 10), None);
+    // the engine offers it there, until the link is gone
+    a.show_object(3);
+    assert_eq!((10..13).map(|t| answer(&mut a, 3, t).is_some()).collect::<Vec<_>>(), [true; 3]);
+    a.objects.link_down(3);
+    assert_eq!(answer(&mut a, 3, 10), None);
+    a.show_object(77);
+    assert!(a.objects.shown.is_empty(), "no such link");
+    // a contact that is removed or blocked is anybody
+    a.set_contacts(vec![contact(2)]);
+    assert_eq!((answer(&mut a, 1, 10), answer(&mut a, 2, 10)), (None, Some(vec![10; 100])));
+}
+
+/// Nothing else tells of it: a relay's own object is not among what it serves for clients, and is
+/// announced nowhere. The same object from a client is served and announced as any other.
+#[tokio::test]
+async fn a_relays_own_object_leaves_no_other_trace() {
+    let (mut a, mut keep) = relay();
+    anchor(&mut a, 1);
+    a.set_object(pieces(3, 10));
+    let start = now_ms();
+    a.tick_tags(start);
+    a.tick_object(start);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let served = |keep: &mut Keep| events(keep).into_iter().filter(|e| matches!(e, NetEvent::ServedTags(_) | NetEvent::ReservedTags(_))).count();
+    assert!(a.served.is_empty() && a.cached.is_empty() && a.announced.is_empty());
+    assert_eq!((served(&mut keep), a.dht.0.load(std::sync::atomic::Ordering::Relaxed)), (0, 0));
+    // another device of the account has this relay for its anchor, and its beacon says so
+    a.on_net_msg(2, NetMsg::Register(vec![RegisterItem { tag: [10; 8], hold_until_min: ((start + DAY) / 60_000) as u32, flags: REG_RESERVED_INVITE_TAG | REG_INVITE_BUNDLE_FOLLOWS }]));
+    a.on_net_msg(2, NetMsg::CacheBundle { invite_tag: [10; 8], bundle: vec![10; 100] });
+    assert_eq!((answer(&mut a, 3, 10), answer(&mut a, 3, 11)), (Some(vec![10; 100]), None), "what was posted here, and no more");
+    a.tick_tags(start + 1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(a.announced.iter().copied().collect::<Vec<_>>(), [tagdir::tag_infohash(&[10; 8])]);
+    assert!(served(&mut keep) > 0);
+}

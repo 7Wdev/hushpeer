@@ -384,9 +384,11 @@ pub enum NetCmd {
     /// M5a §6.3: this account's signed beacon, onto the DHT (`BeaconPut`).
     PutBeacon(n0_mainline::MutableItem),
     /// M5a §6.3: the pieces of this account's manifest object, by tag: parked at every anchor with
-    /// the hold `RESTORE_BEACON_HOLD`, and given to whoever asks for one. What leaves the list is
-    /// dropped there.
+    /// the hold `RESTORE_BEACON_HOLD`, and given to whoever asks for one (a relay: only on the links
+    /// of contacts and own devices, and on those of `ShowObject`). What leaves the list is dropped there.
     SetObject(Vec<([u8; 8], Sealed)>),
+    /// M5a §6.3 step 6: the engine offers that object on `link`, so whoever asks there gets it.
+    ShowObject(LinkId),
     /// M5a §6.3: asks `from` for the pieces under `tags` of another account's manifest object
     /// (`ObjectPiece`).
     AskObject { from: Holder, tags: Tags },
@@ -523,6 +525,13 @@ pub enum NetEvent {
 #[derive(Clone)]
 pub struct NetHandle {
     tx: mpsc::UnboundedSender<NetCmd>,
+}
+
+/// A handle whose commands go to `tx`: for whoever stands in for the node.
+impl From<mpsc::UnboundedSender<NetCmd>> for NetHandle {
+    fn from(tx: mpsc::UnboundedSender<NetCmd>) -> Self {
+        NetHandle { tx }
+    }
 }
 
 impl NetHandle {
@@ -1171,6 +1180,7 @@ impl<D: DhtApi> Actor<D> {
                     Some(NetCmd::ReadBeacon { ask, keys }) => self.read_beacon(ask, keys),
                     Some(NetCmd::PutBeacon(item)) => self.put_beacon(item),
                     Some(NetCmd::SetObject(v)) => self.set_object(v.into_iter().map(|(t, p)| (t, p.0)).collect()),
+                    Some(NetCmd::ShowObject(link)) => self.show_object(link),
                     Some(NetCmd::AskObject { from, tags }) => self.ask_object(from, tags.0),
                     Some(NetCmd::SetInviteDht(v)) => {
                         let changed = v.len() != self.invite_dht.len() || v.iter().zip(&self.invite_dht).any(|(a, b)| a.target() != b.target() || a.value() != b.value());
@@ -1256,6 +1266,7 @@ impl<D: DhtApi> Actor<D> {
                         }
                         self.netlinks.remove(&id);
                         self.bound_links.remove(&id);
+                        self.objects.link_down(id);
                         self.relay_peers.remove(&id);
                         self.pieces_asked.retain(|(l, _)| *l != id);
                         self.kept.link_down(id);
@@ -1846,17 +1857,9 @@ impl<D: DhtApi> Actor<D> {
                 return;
             }
             NetMsg::FetchBundle { invite_tag } => {
-                // an anchor answers from its cache; an inviter from its own single-use invites
-                // (a reusable bundle never comes from the inviter itself: address privacy)
-                // M5a §6.3: a held backup's piece has its turn beside what a client cached under its tag
-                if self.piece_before_cache(link, &invite_tag) && self.ask_engine(link, invite_tag) {
-                    return;
+                if let Some(m) = self.fetch_answer(link, invite_tag) {
+                    self.send_net(link, m);
                 }
-                let b = self.cached.get(&invite_tag).map(|(_, _, b)| b.clone()).or_else(|| self.invite_cache.iter().find(|(t, b, r)| *t == invite_tag && !*r && !b.is_empty()).map(|(_, b, _)| b.clone())).or_else(|| self.objects.piece(&invite_tag));
-                if b.is_none() && self.ask_engine(link, invite_tag) {
-                    return;
-                }
-                self.send_net(link, NetMsg::BundleReply { invite_tag, bundle: b });
                 return;
             }
             NetMsg::BundleReply { invite_tag, bundle } => {
@@ -2013,7 +2016,9 @@ impl<D: DhtApi> Actor<D> {
                 return;
             }
             let Some((addr, _)) = self.anchor_pending.remove(&peer) else { return };
-            if !valid {
+            // a relay finds itself in the swarm: by its address it is left out (`is_self`), unless that
+            // is not what it takes it for
+            if !valid || peer == self.node_key {
                 self.links.close(link);
                 return;
             }
@@ -2041,6 +2046,22 @@ impl<D: DhtApi> Actor<D> {
                 self.post_own_object(link);
             }
         }
+    }
+
+    /// The answer to `FetchBundle` on `link`; `None`: the engine gives it.
+    ///
+    /// An anchor answers from its cache; an inviter from its own single-use invites (a reusable bundle
+    /// never comes from the inviter itself: address privacy).
+    fn fetch_answer(&mut self, link: LinkId, invite_tag: [u8; 8]) -> Option<NetMsg> {
+        // M5a §6.3: a held backup's piece has its turn beside what a client cached under its tag
+        if self.piece_before_cache(link, &invite_tag) && self.ask_engine(link, invite_tag) {
+            return None;
+        }
+        let bundle = self.cached.get(&invite_tag).map(|(_, _, b)| b.clone()).or_else(|| self.invite_cache.iter().find(|(t, b, r)| *t == invite_tag && !*r && !b.is_empty()).map(|(_, b, _)| b.clone())).or_else(|| self.own_piece(link, &invite_tag));
+        if bundle.is_none() && self.ask_engine(link, invite_tag) {
+            return None;
+        }
+        Some(NetMsg::BundleReply { invite_tag, bundle })
     }
 
     /// Relay: announce on today's swarm every `RELAY_ANNOUNCE` (with the mapped port if any).
@@ -2336,10 +2357,10 @@ impl<D: DhtApi> Actor<D> {
         }
     }
 
-    /// A client always anchors; a relay only for its reusable invites, which it must not serve
-    /// from its own (public) address (§6.2, address privacy).
+    /// A client always anchors; a relay only for its reusable invites and its manifest object
+    /// (M5a §6.3), which it must not serve from its own (public) address (§6.2, address privacy).
     fn wants_anchors(&self) -> bool {
-        self.relay.is_none() || self.invite_cache.iter().any(|(_, _, r)| *r)
+        self.relay.is_none() || self.invite_cache.iter().any(|(_, _, r)| *r) || self.objects.any()
     }
 
     fn register(&mut self, link: LinkId) {

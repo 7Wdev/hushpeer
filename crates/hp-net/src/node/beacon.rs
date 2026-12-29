@@ -7,7 +7,8 @@
 //! - **A read** gives every item as it arrives, if its `seq` is above those before it: a reader acts
 //!   on the first answer (about 250 ms), and a publisher needs the highest number.
 //! - **The object** is parked at every anchor with the hold `RESTORE_BEACON_HOLD`, again every
-//!   [`OBJECT_RENEW`], and given to whoever asks for a piece by its tag, on any link.
+//!   [`OBJECT_RENEW`], and given to whoever asks for a piece by its tag, on any link. A relay gives it on
+//!   the links of its contacts and own devices only ([`Actor::own_piece`]).
 //! - **An answer counts only from whom it was asked of**, once.
 
 use super::*;
@@ -70,11 +71,21 @@ pub(super) struct Objects {
     asked: HashMap<(NodeId, [u8; 8]), u64>,
     /// The anchors the engine was told of.
     told: Anchors,
+    /// The links on which the engine offered the object (`ShowObject`).
+    shown: std::collections::HashSet<LinkId>,
 }
 
 impl Objects {
     pub(super) fn piece(&self, tag: &[u8; 8]) -> Option<Vec<u8>> {
         self.own.iter().find(|(t, _)| t == tag).map(|(_, b)| b.clone())
+    }
+
+    pub(super) fn link_down(&mut self, link: LinkId) {
+        self.shown.remove(&link);
+    }
+
+    pub(super) fn any(&self) -> bool {
+        !self.own.is_empty()
     }
 
     pub(super) fn has(&self, tag: &[u8; 8]) -> bool {
@@ -135,6 +146,31 @@ impl<D: DhtApi> Actor<D> {
             for l in self.anchors.iter().map(|a| a.link).collect::<Vec<_>>() {
                 self.post_object(l, &new);
             }
+        }
+    }
+
+    /// The piece of this account's object under `tag`, for whoever asks on `link`.
+    ///
+    /// Every relay is in the swarm, and whoever can read the beacon can ask them all: one that has
+    /// the object and is not named in the beacon would be the account's own device, and its address
+    /// is what the beacon keeps to itself. So a relay gives the object to those who know it already:
+    /// - on the link of a contact's or an own device, by the node key that the device published or by
+    ///   the binding that it proved in the session (`by_link`), while it is one;
+    /// - on a link where it offered the object itself (step 6).
+    ///
+    /// On any other link the tag is not even looked at, so neither the answer nor its time differs from
+    /// those for a tag that this node has never heard of.
+    pub(super) fn own_piece(&self, link: LinkId, tag: &[u8; 8]) -> Option<Vec<u8>> {
+        let known = || self.objects.shown.contains(&link) || self.by_link.get(&link).is_some_and(|k| self.peers.contains_key(k));
+        if self.relay.is_some() && !known() {
+            return None;
+        }
+        self.objects.piece(tag)
+    }
+
+    pub(super) fn show_object(&mut self, link: LinkId) {
+        if self.netlinks.contains_key(&link) {
+            self.objects.shown.insert(link);
         }
     }
 

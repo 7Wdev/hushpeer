@@ -203,7 +203,7 @@ After both confirmations:
 
 When `copy_history` is on, after the commit point E sends `HistoryRecord`s (sealed, §7.3) over the same session, **newest first**. N is usable from the commit point, and the chat list works as soon as the first round is in. The owner, 2026-12-12: "for message history i know it will take time, just try to keep it as fast as possible".
 
-1. **The order is fixed at the commit point.** E reads one snapshot: the conversations, ordered by last activity, newest first. Messages whose `expires_ms` has passed are not sent; disappearing timers keep their absolute `expires_ms`. An edit expires with the message it edited: it is sent with the earlier of the two `expires_ms`, and not at all once that message has expired on E, since the edit holds the text that was to disappear.
+1. **The order is fixed at the commit point.** E reads one snapshot: the conversations, ordered by last activity, newest first: the last message that the user sees, or else when the contact was added (as in the backup, §6.2). Messages whose `expires_ms` has passed are not sent; disappearing timers keep their absolute `expires_ms`. An edit expires with the message it edited: it is sent with the earlier of the two `expires_ms`, and not at all once that message has expired on E, since the edit holds the text that was to disappear.
 2. **Tails first.** In the first round, for each conversation in that order, E sends its row, then its newest `HISTORY_TAIL` (50) messages, newest first, each with its reactions and parent edges.
 3. **Then the rest**, newest first, round-robin across the conversations in batches of `HISTORY_TAIL`.
 4. **Seek.** When the user opens a conversation whose older part is not copied yet, N sends `HistorySeek { conv_id }` (sealed, §7.2). E then sends the rest of that conversation next, after the records already in flight.
@@ -1123,7 +1123,7 @@ The device that posts is the one that made the change; the weekly post is made b
 - settings;
 - the `manifest_floor` (the newest own manifest version, M1a §0.4, C5).
 
-If the contacts do not fit, the newest-active contacts are kept and the blob says how many were left out. No messages, no sessions, no device keys, no `root_seed`.
+If the contacts do not fit, the newest-active contacts are kept and the blob says how many were left out. A contact is as active as the last message in its chat that the user sees (a text, a reply, a text with a preview, or an edit shown in place of a message that is not here), or else as recent as its adding. What a device sends to every contact by itself, like a new address key set, does not count: it would put all of them level *(corrected 2026-12-29)*. No messages, no sessions, no device keys, no `root_seed`.
 
 **Padding.** Before sealing, the blob is padded with zero bytes to the next multiple of `BACKUP_V2_STEP` (16 KiB). A mailbox then sees the contact count only to within about 40 contacts (16 KiB at about 400 B each), not exactly, week after week.
 
@@ -1181,7 +1181,7 @@ R does not have the contacts' manifests or prekey records, and contacts do not k
   - Each piece is cached at each own device's anchors with `CacheBundle`, under `object_tag(i) = keyed_hash(derive_key(IDENTITY_MANIFEST_OBJECT, object_key), u8(i))[..8]`.
   - The anchors hold it for `RESTORE_BEACON_HOLD`, renewed while the account is in use, and within `ANCHOR_HOLD_QUOTA`. An 8-device object with the longest manifest is 86 663 B in 13 pieces.
   - It costs no postage: an anchor holds for its registered client, as M4 parks the backup.
-  - Every own device also serves it on any link (`FetchBundle` by tag).
+  - Every own device also serves it on any link (`FetchBundle` by tag); one that is a relay only to those who know it ("As built" below, *A relay*).
   - A new object is made when the manifest changes or a prekey record rotates.
 
 **The restore, step by step** (R; ALGORITHMS §15 plans each step's path):
@@ -1225,7 +1225,7 @@ R does not have the contacts' manifests or prekey records, and contacts do not k
      - A setup that found no place is a reason to read the beacon too. Otherwise a false claim in the name of the contact's own device, made while its beacon could not be found, would keep the contact out: its setup would find the place taken, and nothing would look again.
      - However many claims come, a contact's beacon is read once in `BEACON_ACK_WAIT`.
    - **As built** (steps 2, 4 and 5; `hp-node::engine::beacon`, `hp-identity::beacon_store`, `hp-net::node::beacon`; what the text above leaves open is *provisional, for orch*):
-     - *Order.* The anchors get the object's pieces before a beacon names it, and nothing is published before there is an anchor. A relay takes no anchors (M4 §6.2), so an account whose devices are all relays publishes no beacon (open, for orch). The pieces of the object before it stay for 10 minutes more, for whoever read the older item.
+     - *Order.* The anchors get the object's pieces before a beacon names it, and nothing is published before there is an anchor. *A relay* takes anchors for its own object, as it does for a reusable invite (M4 §6.2; orch, 2026-12-29), so its beacon names other relays and never its own address. All relays are in the swarm, so a reader of the beacon could ask each of them for the object, and one that has it and is not named would be the account's own device. So a relay gives its own object only on the link of a contact's or an own device (by the node key that the device published, or by the binding it proved in the session; a tag that somebody claims is none), and on a link where it has made an `Offer` (step 6). Anybody else gets the answer for a tag that nobody ever used, for each piece, and the tag is not even looked at. The relay announces none of these tags, and neither its interest filter nor its served tags have them. The same object posted here by a client (another own device has this relay for its anchor, and its beacon says so) is served and announced as any other. A relay is never its own anchor. When it has neither an object nor a reusable invite any more, it looks for no new anchors, and the links to those it has stay until they go down, as after its last reusable invite. The pieces of the object before it stay for 10 minutes more, for whoever read the older item.
      - *One object for each change.* `beacon_object` (§7.7) keeps the object over a stop. It is made anew only when the manifest or an own prekey record changes, and not while an own device's record is missing here.
      - *Several own devices* each make an object of the same contents, under their own random keys. All take the one with the lower hash as soon as they read it, so a contact fetches one object, not one for each device.
      - *`seq`* is the higher of the time in seconds and the highest number found + 1.
@@ -1241,7 +1241,7 @@ R does not have the contacts' manifests or prekey records, and contacts do not k
      - *No link has to be bound for it,* and none gets bound by it.
      - *Reached* is a device that gave a valid answer, or that has a session with R which it began or has spoken in: a contact that found R by the beacon and wrote needs no push.
      - *When a race ends:* 15 s after R knows the contact's manifest and has an anchor, as in case (a) below, or when its handshake is over. A contact whose beacon was not found has no race.
-     - *When a notice goes:* once the pull is over, so that no stamp is minted before it, and once the beacon stands, since C needs the anchors for the object. A device that takes no anchors (a relay) sends none. At most 32 wait for their stamp at a time, in backup order.
+     - *When a notice goes:* once the pull is over, so that no stamp is minted before it, and once the beacon stands, since C needs the anchors for the object. So a device without an anchor sends none. At most 32 wait for their stamp at a time, in backup order.
      - *A hello* goes at most twice on a link, 30 s apart. A handshake ends `LINK_OFFER_TIMEOUT` after its last step, at both ends.
      - *Several devices of R's account:* the handshake does not say which one R is. C makes the setup for the first in the manifest that it has no session with. If that was another one, R cannot open it, but C has the manifest, which is what the push is for. C sets up a session with the others in bundles.
      - *The answer's setup* goes again if C made one before that R has not answered, so an answer that got lost costs nothing. It leaves after the commit that stores the session.
@@ -1320,15 +1320,23 @@ A probe made without the secret matches nothing, so C's silence tells the prober
 | Pull: beacons (32 at a time, 0.25 s each) | about 10 s | the same |
 | Pull: objects (about 30 MB) and their checks (about 7 ms a contact on an A53) | about 30 s on Wi-Fi | about 30–60 s, plus 3 s of CPU on 4 cores |
 | **R can message every contact** | **about 1 min** | **about 1.5–2 min** |
+| One first message to a contact without a link, 1 device (20 stamps) | 0.1 s with the GPU, 1.4 s on 4 CPU threads | 3.7 s (fast end) to 7.7 s (slow end) |
+| The same, 2 devices (40 stamps) | 0.2 s with the GPU, 2.8 s on 4 CPU threads | 7.4 s (fast end) to 15.3 s (slow end) |
 | Background push: live handshakes | 0 stamps | 0 stamps |
 | Background push: notices to the unreached contacts | ≤ 1 300 stamps: about 5 s with the GPU, about 1.5 min on 4 CPU threads | 4 min (fast end) to 8.3 min (slow end) |
 
-- The **10-minute target is met on every chip, whoever is online**, and with no stamp on its path. A contact can message R at its next send: within about 1 min, the time for its race to the old devices to fail (15 s, 40 s for tier 4) plus one beacon read and one object fetch.
+- The **10-minute target is met on every chip, whoever is online**, as the target is worded above: every contact *can* message R, and R *can* message it. The pull needs no stamp, and neither does a message to a contact with a direct link.
+- **R's first message to a contact device without a link costs 20 stamps** *(corrected 2026-12-29; this text said "no stamp on its path")*: it takes the setup along, which has 19 fragments (M1b §6.4), and each of these and the message itself is a bundle of its own. The table has the time.
+- **To write to all 1 300 contacts at once,** none of them with a link, takes 1 950 × 20 = 39 000 stamps. *Calculated from the stamp rates in the table, not measured, and without the network:* 2.5 min on the S24 with the GPU, 45 min on its 4 CPU threads, 2 h at the fast end and 4 h 10 min at the slow end of 2018. The 32 most active contacts (48 devices, 960 stamps): 4 s, 1.1 min, 3 min and 6 min. This has no target: **the owner decided on 2026-12-29 that it is enough that R and its contacts *can* write to each other** within the 10 min, the 32 most active within 2 min. M10 (§9.2) reports it as a number without a pass mark.
+  - *An idea for later, not built:* R sends each contact one stamped bundle only, as the notice is, and the contact makes the setup when it is back. The price: R's message waits for the contact's answer.
+- A contact can message R at its next send: within about 1 min, the time for its race to the old devices to fail (15 s, 40 s for tier 4) plus one beacon read and one object fetch.
 - The push is background work. A chip at the slow end of its 2018 range finishes it in about 8 min.
 - Contacts the owner talks to most come first at every step.
 
 **What the restore reveals:**
 - **To a DHT node:** the publisher's IP next to one more opaque, rotating key per account, as with presence today. Beacon reads come from many addresses; with "hide my IP" they go over Tor (tier 6).
+- **A residual, to a DHT node that stores the beacon** (orch, 2026-12-29). It sees the address that put the item, so it learns that this address publishes *some* beacon. If it can also read this one, as a contact can, or whoever has a contact's lost phone, it learns whose address that is. This holds for every device, and it weighs more for a relay, whose address is public and stays the same. An idea for later, not built: the put goes by way of an anchor.
+- **A residual, to an anchor that can read the beacon** (orch, 2026-12-29). The publisher's link and the tags of its object come together at its anchors. So a reader of the beacon who runs one of the anchors that it names learns the publisher's address, a relay's too.
 - **A residual, to a DHT node during R's pull** (the stand-in, 2026-12-12). R reads up to 1 300 beacons in about a minute, so a node that stores several of them sees one IP read many opaque keys at once.
   - The keys are blinded per epoch, so the node cannot tell whose they are.
   - Once a mix circuit is up, R sends these reads through the mix exit (`DhtProxyGet`), as presence reads do (M4 §7.2).
@@ -1336,6 +1344,7 @@ A probe made without the secret matches nothing, so C's silence tells the prober
 - **To an anchor:** that its client cached a few pieces under random tags.
 - **To a carrier:** a notice is one message-kind bundle to a contact's account and mailbox tags, like any other.
 - **To a holder of the address key set (a contact):** the manifest and the anchors, which contacts receive anyway; that the account restored from its phrase; and, on a direct link (tier 2), the new device's address.
+- **Residual: a single relay** (orch, 2026-12-29). Where a network has only one relay, an account whose devices are all relays, that one, has no anchor and so no beacon: a restored contact finds it by its own message only, and its own restore is found by nobody. It ends when a second relay is there.
 - **To a removed contact or a revoked device:** nothing new after the next rotation. Its key set no longer finds the beacon.
 - **To nobody else:** whether the two accounts are contacts.
 
@@ -2032,7 +2041,7 @@ Numbers marked ⚑ are proposed targets for the owner to approve (Q7); HLD gives
 | M7 | No setting or command turns duty off (D17): a test lists `Command` and `Setting` variants | none touches mailbox duty |
 | M8 | The Q5 rules (§5.3), router tests: an own bundle that matches a neighbour only in a mailbox slot | it is not placed by `place_own` and is queued as carried; with other bundles queued it is not among the link's first 4; with nothing else queued it goes at once (no added wait); after another carrier took a copy it is not sent directly to that mailbox; alone on a LAN it is handed over with no hold; its expiry has the jitter; a match on the owner's device tag is still delivered at once |
 | M9 | The Q5 leak, in `hp-sim`: 200 accounts with mailboxes, mixed LAN meetings, a week of sim time. Each mailbox guesses "the link peer is the sender" with four simple guessers: every bundle from a peer; the first bundles on a fresh link; bundles within 30 s of link-up; bundles whose expiry is within 6 h of the maximum lifetime | **a measurement, not a gate:** the report gives each guesser's precision and the base rate (the share of all bundles a mailbox receives that came first-hand from their sender), as the baseline that the mixnet (milestone M8) must improve |
-| M10 | Restore speed (§6.3): A has 1 300 contacts (1.5 devices each) and a full backup at its mailboxes, and restores from its 24 words. Three runs: every contact online, half online, none online. Each runs with A's rates as the PC, the S24, and the 2018 farm's slow and fast ends (M4c A6), 10 runs each. A fourth run leaves A's old device running with its account slot locked | **Clock 1, the target**, from the end of the phrase entry: the restored device's first message reaches every contact (an offline contact on its return), and a contact that writes reaches the restored device, **all within 10 min** ⚑, with the 32 most active within 2 min ⚑. No stamp is minted before the pull is done. **Clock 2, the background notices:** the report gives their stamp count and the time until the last one is minted (burst path, GPU where there is one, most active first) for each rate. In the fourth run, every contact drops the old device once the push reaches it |
+| M10 | Restore speed (§6.3): A has 1 300 contacts (1.5 devices each) and a full backup at its mailboxes, and restores from its 24 words. Three runs: every contact online, half online, none online. Each runs with A's rates as the PC, the S24, and the 2018 farm's slow and fast ends (M4c A6), 10 runs each. A fourth run leaves A's old device running with its account slot locked | **Clock 1, the target**, from the end of the phrase entry: the restored device holds the keys to write to every contact, and a contact that writes reaches the restored device, **all within 10 min** ⚑, with the 32 most active within 2 min ⚑ (the owner, 2026-12-29: it is enough that they can write to each other). The report also gives, **without a pass mark**, the time of a first message to one contact without a link, and to all 1 300 at once, and says what was measured and what calculated. No stamp is minted before the pull is done. **Clock 2, the background notices:** the report gives their stamp count and the time until the last one is minted (burst path, GPU where there is one, most active first) for each rate. In the fourth run, every contact drops the old device once the push reaches it |
 
 ### 9.3 Real devices (decision 4)
 

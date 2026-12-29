@@ -84,17 +84,18 @@ impl core::fmt::Debug for Snapshot {
 }
 
 impl Snapshot {
-    /// One read transaction: the conversations with a contact, by last activity (newest first; a
-    /// conversation with no message last, by id), each with its message ids newest first. It
+    /// One read transaction: the conversations with a contact, by last activity (newest first): the
+    /// last message that the user sees, else when the contact was added. Each with its message ids newest first. It
     /// reads every message id, so the driver runs it off the engine thread.
     pub fn take(tx: &Transaction<'_>) -> R<Self> {
         type ConvRow = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>);
         let convs: Vec<ConvRow> = {
-            let mut st = tx.prepare(
+            let mut st = tx.prepare(&format!(
                 "SELECT c.conv_id, c.kind, c.peer_account_id, c.disappearing_s FROM conversation c \
-                 WHERE EXISTS (SELECT 1 FROM contact k WHERE k.account_id = c.peer_account_id AND k.claimed_account_id IS NULL) \
-                 ORDER BY (SELECT max(m.received_ms) FROM message m WHERE m.conv_id = c.conv_id) DESC NULLS LAST, c.conv_id",
-            )?;
+                 JOIN contact k ON k.account_id = c.peer_account_id AND k.claimed_account_id IS NULL \
+                 ORDER BY coalesce((SELECT max(m.received_ms) FROM message m WHERE m.conv_id = c.conv_id AND {}), k.added_ms) DESC, c.conv_id",
+                hp_identity::backup::SHOWN_ROW
+            ))?;
             let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             it.collect::<Result<_, _>>()?
         };

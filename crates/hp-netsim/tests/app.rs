@@ -1957,23 +1957,25 @@ fn devices_of(s: &mut Store, id: &[u8; 32]) -> Vec<[u8; 16]> {
 /// M10's fourth run in small: A's old device goes on running, with its links to every contact, so no
 /// contact has a reason to look for another one, and none writes. A2, restored from the words, tells
 /// them: every contact has A2 alone in its manifest of A, also Y, which is off meanwhile and hears it
-/// from its anchor when it comes back. Then the contacts write, and A2 gets it, but for R: a relay takes
-/// no anchors and so publishes no beacon (§6.3, open), and A2 can't learn its devices.
+/// from its anchor when it comes back. Then the contacts write, and A2 gets it, from R too, which is a
+/// relay: its beacon names the other relay R2, where its object is (§6.3).
 #[test]
 fn m10_every_contact_drops_the_old_device_that_still_runs() {
     let world = World::new();
     let store = SimDhtStore::new(&world);
     let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 230), None);
+    let hr2 = world.add_host(Ipv4Addr::new(203, 0, 113, 229), None);
     let nat = |last: u8| behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, last));
     let (ha, hx, hy, hz, ha2) = (nat(71), nat(72), nat(73), nat(74), nat(75));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
     let mut r = App::start("m10-r", &world, &store, hr, true, 9);
+    let mut r2 = App::start("m10-r2", &world, &store, hr2, true, 8);
     let mut a = App::start("m10-a", &world, &store, ha, false, 1);
     let mut x = App::start("m10-x", &world, &store, hx, false, 2);
     let mut y = App::start("m10-y", &world, &store, hy, false, 3);
     let mut z = App::start("m10-z", &world, &store, hz, false, 5);
-    accounts(&mut [&mut r, &mut a, &mut x, &mut y, &mut z], &["R", "A", "X", "Y", "Z"]);
+    accounts(&mut [&mut r, &mut r2, &mut a, &mut x, &mut y, &mut z], &["R", "R2", "A", "X", "Y", "Z"]);
     a.wait(120, "A registered at an anchor", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:")).then_some(()));
     let mut convs = Vec::new();
     for (peer, name) in [(&mut r, "R"), (&mut x, "X"), (&mut y, "Y"), (&mut z, "Z")] {
@@ -2028,15 +2030,14 @@ fn m10_every_contact_drops_the_old_device_that_still_runs() {
     y.until_store(180, "A2 alone at Y", |s| (devices_of(s, &a_id) == new).then_some(()));
     eprintln!("[m10] Y knows A2 {:.1} s after it came back", back.elapsed().as_secs_f64());
     // §6.3 step 3: they have A2's new address key set too, before anybody has written. The one of the
-    // backup is listened on for a while only. (R's devices are not known to A2)
+    // backup is listened on for a while only
     let own = a2.peek(|s| hp_identity::account::current_aks_version(s, &a_id).unwrap().unwrap());
-    for (n, name) in [(&mut x, "X"), (&mut y, "Y"), (&mut z, "Z")] {
+    for (n, name) in [(&mut r, "R"), (&mut x, "X"), (&mut y, "Y"), (&mut z, "Z")] {
         n.until_store(180, &format!("A2's set at {name}"), |s| (hp_identity::account::current_aks_version(s, &a_id).unwrap() == Some(own)).then_some(()));
         eprintln!("[m10] {name} has A2's set after {:.1} s", t.elapsed().as_secs_f64());
     }
     // the old device ran all the time, and has nothing of what comes now
-    assert!(a2.peek(|s| devices_of(s, &r_id)).is_empty(), "R has a beacon now: its message is to be waited for too");
-    for ((n, name), conv) in [(&mut x, "X"), (&mut y, "Y"), (&mut z, "Z")].into_iter().zip(convs.into_iter().skip(1)) {
+    for ((n, name), conv) in [(&mut r, "R"), (&mut x, "X"), (&mut y, "Y"), (&mut z, "Z")].into_iter().zip(convs) {
         let text = format!("{name} to A's new phone");
         n.tx.send(Command::SendText { conv, text: text.clone(), reply_to: None, preview: None });
         a2.wait(180, &format!("{name}'s message"), |e| matches!(e, Event::MessageReceived { item, .. } if item.text == text).then_some(()));

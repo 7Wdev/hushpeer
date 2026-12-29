@@ -457,7 +457,24 @@ fn a_set_that_is_due_waits_for_a_late_manifest() {
 fn a_restored_device_tells_its_contact_over_their_link() {
     let mut w = world("push-live", 701);
     w.link(8);
-    let seen = w.rounds(16);
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        if seen.contains(&(true, msg_type::OFFER)) {
+            break;
+        }
+        assert!(w.r.live().push.offered.is_empty(), "nothing is shown before it is offered");
+        seen.extend(w.round());
+    }
+    // there was no internet node here to be told; one that is there hears of that link, once
+    assert_eq!(w.r.live().push.offered, [8], "the link of the offer");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    w.r.e.net = Some(hp_net::node::NetHandle::from(tx));
+    w.r.e.commit_and_release();
+    w.r.e.commit_and_release();
+    w.r.e.net = None;
+    let shown: Vec<u64> = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|c| if let hp_net::node::NetCmd::ShowObject(l) = c { Some(l) } else { None }).collect();
+    assert_eq!(shown, [8]);
+    seen.extend(w.rounds(12));
     // an answer with a setup has 8 parts
     let steps: Vec<(bool, u8)> = [(true, 1), (false, 2), (true, 3)].into_iter().chain([(false, 4); 8]).collect();
     assert_eq!(seen, steps, "one handshake, and no more");

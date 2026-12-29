@@ -191,6 +191,11 @@ fn the_own_beacon_is_published_when_due() {
     assert_eq!((Net::take(&mut net.reads, E), Net::take(&mut net.puts, E), net.items.len()), (1, 1, 1));
     let object = net.parked[&E].clone();
     assert!(!object.is_empty());
+    // the anchors have it, and nobody else hears of its tags from this device
+    let router = &p.e.live().router;
+    let seen = |x: &[u8; 8]| anchor_tags(router).contains(x) || router.interest().contains(&hp_route::router::tag_positions(x, t));
+    assert!(anchor_tags(router).iter().all(seen), "control: the device's own tags are shown");
+    assert!(!object.iter().any(|(x, _)| seen(x)));
     let at = net.at(&p.clock, t + 45 * MIN - 1);
     net.step(E, &mut p.e, at);
     assert_eq!(net.puts.len(), 0, "not due");
