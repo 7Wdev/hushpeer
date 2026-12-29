@@ -1,42 +1,34 @@
-# Blocking: an office in every device (draft)
+# Blocking: an office made of people (draft)
 
-**Status: a draft, version 10, 2026-12-29, by the Stand-in, with what orch found in versions 8 and 9 (8196356797, 8196588214). Nothing is built before an owner has said yes to it.** An owner said no to the quiet start and to a link for each person (version 4, 87293e7b), and to a chat that doesn't ring until V taps (version 7, 34106b45). The owner wants a personal link that stays the same, a system in our network that does what a central office would do, and all of it on every platform. Sections 1, 3, 5 and 6 are new.
+**Status: a draft, version 11, 2026-12-29, by the Stand-in, for attack. Nothing is built before an owner has said yes to it.** An owner said no to the quiet start and to a link for each person (version 4, 87293e7b), to a chat that doesn't ring until V taps (version 7, 34106b45), and to proofs by the makers' chips (version 10, 8769e6d2). The owner wants our own network to do what a central office would do, a way for a newcomer to prove themselves in it, and Tom noticed in every case. New is 3.3, the chain of people. The rest is version 10's base, which orch would build (8196588214).
 
-**Two steps.** *The base* (sections 2, 3.1, 3.2, 3.4 and 4): the lock, the notice, the personal link, the list behind it, "This is Tom", V's address only after an answer. It is alike on every system, needs nobody, and orch would build it. *The papers* (3.3) come on top and make it hold against a changed app. They have a price, and orch would leave them out; an owner decides.
-
-Section 2 has the cures of the helper's attack (8196083479).
-
-**What an owner asked for** (2026-12-27 to 2026-12-29): a blocked person always knows it, within 30 minutes, and hears at once when it ends; the block holds on every device of the account, and new accounts are made hard; no question for a new person, no silence, no waiting; one permanent link; it works on **all systems**, and holds against a **changed app**, since the source is open.
+**What an owner asked for** (2026-12-27 to 2026-12-29): a blocked person always knows it, within 30 minutes, and hears at once when it ends; the block holds on every device of the account, and new accounts are made hard; V is never asked about a new person, and nobody is kept silent; one permanent link; it works on **all systems**, and holds against a **changed app**, since the source is open.
 
 ## 1. The idea
 
-**What an office would do** is look at a person's papers and say "that one is barred". Without papers nobody can tell that two accounts are one person: Douceur, *The Sybil Attack* (IPTPS 2002). A network can keep and check papers, but it can't make them. **Devices have papers already:** a chip whose maker has signed for it. We need no office of our own to check that signature. Any device can do it.
+**What an office would do** is look at a person's papers and say "that one is barred". Without papers nobody can tell that two accounts are one person: Douceur, *The Sybil Attack* (IPTPS 2002). A device, an address, a name and an account's age can all be made up by somebody who changes the app. **One thing can't be: other people.** Tom can have a thousand accounts, but nobody has known them for a month unless a real person has.
 
-**So the office sits in every device.** In the base, each device looks by itself whether it is on V's list. With the papers it can also prove that it did. Whoever comes by V's link shows, without noticing, one of these:
+**So the office is the network itself.** Three doors, one behind the other, and each of them is alike on every system:
 
-| Device | Its papers | What a changed app can do |
+| | Who does it | Whom it stops |
 |---|---|---|
-| **Android phone** (8 and later) | the chip signs: "locked phone, original app" (key attestation) | has none |
-| **iPhone, iPad** (iOS 14 and later) | the same from Apple (App Attest) | has none |
-| **PC with Windows or Linux** | the security chip (TPM 2.0) has a number of its own, signed by its maker, that no program can change | can't change the number |
-| **Mac, a PC without such a chip, a phone with an unlocked system, an own build** | none. It comes in as everybody does, until V's link asks for papers (3.3) | none to change; it needs one of the other papers then |
+| **1. The account** (section 2) | V's devices, by its key | the blocked account, on every device, for good, whatever app it uses |
+| **2. The list** (3.2) | the newcomer's own app | a new account on a device that V has blocked, with the original app |
+| **3. The chain of people** (3.3) | the devices of people who know each other | a new account of anybody whom nobody knows, whatever app or device it uses |
 
-- **An original app on a phone is an official.** Only somebody who breaks the phone open can make it lie, so what it says counts.
-- **Every original app, on every system, keeps to V's block by itself** (3.2). The papers are only for those who change it, and V's link asks for them only after somebody blocked has come back without any (3.3).
+That such a chain bounds what false accounts can do is well known: a system like SybilLimit (Yu and others, IEEE S&P 2008) lets in a few for each real person who takes a false one for a friend. And friends' devices can find out how far apart two people are without telling whom they know: Social PaL (Nagy and others, arXiv 1412.2433). New here is that **the chain is made in advance, nobody on it is asked or learns whose door it is for, and a comeback burns the person on whose word it came,** for this V alone.
 
 **What it promises**, each with a test in section 8:
 
 - **G1. Only the user blocks.** The app never blocks, declines, holds back or deletes anybody by itself, and no guess decides anything.
-- **G2. Nobody innocent is asked, made to wait or kept silent,** on any system, and V is never asked about anybody. *Two exceptions:* somebody on a device that a blocked person used before; and, once V's link asks for papers, devices without any. Both read what to do (3.4).
-- **G3. Nobody is told that V has blocked somebody** but the blocked person and an app on a device of theirs. *What can be seen:* whoever opens V's link sees whether it asks for papers (3.3).
+- **G2. V is never asked about anybody,** and nobody is kept silent. Whoever is known (3.3) comes in at once, always. *Who doesn't:* somebody on a device that a blocked person used before; and, while V lets in only known people, somebody whom nobody knows. Both read what to do.
+- **G3. Nobody is told that V has blocked somebody** but the blocked person and an app on a device of theirs. *What can be seen:* somebody whom nobody knows sees whether V lets in only known people. V can have that switched on without ever having blocked anybody.
 - **G4. V learns nothing about anybody's devices,** not even that two contacts share one.
-- **G5. With the papers, every comeback uses up a device:** another phone or PC, a phone that is wiped, or a chip key that leaked. What came in before V's link asked for papers comes on top. Each ends with one tap, and that device is used up for good. *With the base alone that holds for the original app; a changed one comes back with each new account, and each time it takes V one tap.*
+- **G5. Tom is noticed in every case.** Each new account of his is stopped, or stands before V as "nobody you know knows them", with "This is Tom" beside it, or has come on the word of a real person. And that person's word is used up by it. **So while V lets in only known people, comebacks are at most one for each person at two steps who took one of his accounts in for a month or helps him, and three for each friend of V's who did,** with any app, on any number of devices.
 - **G6. V's devices go to nobody whom V has blocked or hasn't answered,** so such a person doesn't learn V's address. *That V is there* a newcomer can see, as every contact can: their messages are acknowledged at once *(orch)*.
 - **G7. V's link stays the same.** A block doesn't change it.
 
-**What it doesn't promise:** Tom with a phone that he never used here, a new account and the original app is a contact like any other, until V taps "This is Tom". Nobody can tell before that, no office could without a passport. He can ring and send files. He doesn't see V's address before V has answered (section 4).
-
-**What the papers cost, for an owner to say yes or no to:** we rely on the makers of the chips. Google, Apple and the makers of PC chips are the ones whose stamps we check. We ask none of them about anybody; an iPhone asks Apple once for its stamp, when an account is made. And whoever holds the key that our app is signed with decides what "original" means; in Google's shop that is Google. Own builds, other shops' builds and phones with an unlocked system count as devices without papers *(orch)*. It is code to look after for years. Neither has anything to do with who can read messages.
+**What it doesn't promise:** to tell Tom from an honest stranger whom nobody knows. Nobody can, no office could without a passport. Both stand before V as unknown, and V decides whether unknown people come in (3.4). He doesn't see V's address before V has answered (section 4).
 
 ## 2. Being told
 
@@ -105,7 +97,7 @@ It runs as any other claim (M1a §6.9): accepted, acknowledged, held under `P`. 
 - **It changes only** if V wants a new one, or if a device of V's is removed as stolen, since that device knows the link's seed (an owner's decision, M5a V5). Not at a block, not at a move to a new phone, not when a device leaves by itself.
 - What lies behind it is sealed anew once a day at a drawn time, for everybody, always.
 - **One-time links stay.** They let one person in, without papers: V has chosen that person.
-- *Against robots:* an original app opens at most `LINKS_A_DAY` (10) personal links a day, and no robot can change that. Devices without papers: `PLAIN_A_DAY` (20) a day for one link, the others the next day, by themselves. V isn't asked. A contact to whom V has never written comes last in the backup, and isn't chosen as a mailbox *(orch, 8195183776)*.
+- *Against robots:* an original app opens at most `LINKS_A_DAY` (10) personal links a day, and no robot can change that. People whom nobody knows: `PLAIN_A_DAY` (20) a day for one link, the others the next day, by themselves. V isn't asked. A contact to whom V has never written comes last in the backup, and isn't chosen as a mailbox *(orch, 8195183776)*.
 
 ### 3.2 The list at the door
 
@@ -123,31 +115,42 @@ It runs as any other claim (M1a §6.9): accepted, acknowledged, held under `P`. 
 
 *This takes the place of the note on the blocked person's device (version 7, section 5): the truth lies with V, so it doesn't matter whether the notice ever reached Tom's device, nor what he deletes there.*
 
-### 3.3 The papers (second step)
+### 3.3 The chain of people
 
-**Nobody shows any until they are needed** *(orch)*. V's link begins to ask when V has tapped "This is Tom" on an account that came by the link without papers, and stops `PLAIN_CLOSED` (a year) after the last such tap. Then it asks all devices alike; an original app on a phone or a PC with a chip answers by itself, in the background. For nearly everybody there are never any papers: no chip's number leaves a PC, and no first contact gets slower.
+**Being known** means: V – a friend C – a friend X – the newcomer N, each of them friends for `KNOWN_FOR` (30 days) at least, and both have written, on three days or more. Or shorter: C knows N. The devices do it by themselves. Nobody is asked, and nobody but V's device learns anything.
 
-- **On a phone the chip holds a key for each account** that only the original app can use. With it the app signs: this account, the list it looked at, its mark. **It signs only for accounts that it holds itself,** so nobody can have an untouched phone sign for an account elsewhere *(that was the reason to drop this in version 2)*. **And only in the phone's main user:** a second user or a work profile would be a new device in a minute, with a perfect chip *(orch)*. The app can tell (`isSystemUser`, Android 6 and later); there it counts as a device without papers. *To be tried on a tablet: where the system's user isn't the person's own, an honest owner would count as without papers too (orch).*
-- **A device shows its papers to an official only:** an original app on a phone that has shown its own first. As a rule that is V's phone, whose app looks at them, notes "in order", and forgets them. V never sees them: they would say which make the phone is, and show whether two accounts are on one phone. If V has no phone, another phone in the network does it for phones, and signs for it; it isn't told whom the newcomer comes to, nor who the newcomer is.
-- **A PC proves its chip to V's phone:** the phone seals a salt to the chip's own key, only that chip can open a session with it, and the chip's signed answer names the account's key. Two round trips. *Tried on a Windows 11 PC, without admin rights: `tpm_probe.py`. The usual way, credential activation, is blocked there for such programs.*
-  - **The chip's number is no secret:** every program on that PC can read it. So nothing made from it is on the list behind the link, or an employer with V's link could look whether V has blocked somebody on that PC *(orch)*. V's phone works out `keyed_hash(a key of V's, number)`, compares it with those that are used up, keeps that, and forgets the number. V sees neither.
-  - If V has no phone, PCs count as devices without papers.
-- **Leaked chip keys.** Some keys of older Android phones have leaked, and whoever has one can sign anything. Google keeps a list of them that anybody can fetch. An official fetches it once a day, asks nothing about anybody, and one leaked key is used up by a block like a device. Android 16 and later phones get keys that can't leak that way; only these and iPhones can be officials for others.
-- **No papers:** a Mac (Apple gives none there), a PC without the chip, a phone with an unlocked system, an own build. *GrapheneOS counts as papers, by its own known key.* While V's link asks, such a device reads: "Confirm once with a phone: scan this with Hushpeer", or uses a one-time link from V.
-- **What gets through** *(orch, points 4 and 5)*: a phone that is broken open while it runs can have the original app lie; and somebody else's PC on which Tom can start a program counts as one PC more. Both cost a device each time, and V one tap. And somebody with a phone that is broken open collects the chip numbers of everybody who opens their link from a PC while it asks *(orch)*.
-- While V's link asks, a device without papers waits for its confirmation, and nobody else.
+**How a word is made**, once a month:
+
+1. **V gives each friend C a key,** `k1 = keyed_hash(root_V, C)`, and one that all friends have, `g`.
+2. **C gives each friend X a list of 128 places** of 46 B, one for each door C has a key to, the others random: `k2 = keyed_hash(k1, "next" ‖ slot)`, X's **mark** `m = keyed_hash(g, X)[0..8]` under a mask from `k1`, and a seal from `k1` over it. X can't read the mark, can't change it, and can't tell which places are real, how many there are or whose they are. *Two lists from two friends with the same doors in them have nothing in common.*
+3. **X gives each friend N a list of 256 words** of 21 B, for the doors X has keys to, drawn if they are more, the others random: `keyed_hash(k2, "find" ‖ N ‖ month)[0..7]`, the masked mark, the seal. The word is for this account and this month alone.
+4. **N shows V 16 such lists,** the same ones to everybody all month, 86 KB, filled up with random ones, after the first messages. Always, to everybody, so nothing shows whether V looks at them.
+5. **V's device tries each friend and each slot** (150 friends: 19 350, for two months) and finds X's mark, the same one whichever friend it came by. V reads "known", and no name.
+
+**What a comeback burns:** at "This is Tom", the marks of all words this account showed. The person X stays V's friend or whoever they are, notices nothing, and only their word doesn't count for V any more. **After three on the word of people behind one friend C, all that comes by C is burnt,** and V reads, on a tap: "Tom's last three accounts came by way of *Clara*." *That also finds a helper, or an account of Tom's that has been V's contact all along.* A blocked account's own mark is burnt at the block. V can take each of it back.
+
+**Who hasn't a word:** somebody who has just installed the app, or lives in another circle. That's what the mark "nobody you know knows them" says, no more and no less. Such a person gets known by itself, after a month with a friend.
+
+**What each one learns:**
+- C and X learn nothing, not even that N joins somebody.
+- N learns nothing, unless V lets in only known people and N isn't one.
+- V's device learns that somebody known to C knows N, and by a changed app V could find out which of the people whose accounts V knows it was. *Price, for orch and an owner.* Everybody can switch off giving words.
+
+**What it costs:** 5.9 KB and 5.4 KB for each friend a month, over a bound link when there is one: 0.6 MB a month with 50 friends. 86 KB once for each join.
+
+**Tried:** `docs/reports/blocking-models/chain.py`, with real keys: a word is of no use for another account, door or month, and each of its bytes changed is noticed. Hundreds of made-up worlds in which Tom has his old account, people who took him in, helpers with changed apps at both places, words that he collected from others, and shows as little as he can each time: never more comebacks than G5 says. Each of the seven rules is needed.
+
+**How many honest people are known** (friendships made up, so it's a hint, not a number to rely on): of those who got the link by way of people, 82 to 100 %. Of those who found it somewhere and live anywhere in the network, 62 % among 300 people with 8 friends each, 35 % among 3 000 with 15, 7 % among 20 000 with 15. A friend in common, version 7's rule, would have been 16, 5 and 1 %.
 
 ### 3.4 "This is Tom"
 
 One tap on a contact puts the account into the record of somebody who is blocked. It is blocked and told like the first one, and its marks go on the list, so **that device is used up as well.** Unblocking *Tom* ends it for all of them. If V guessed wrong, the other person hears "blocked", and V can undo it.
 
-- **A line for V, and for V alone:** "New since you blocked *Tom*", for 30 days, at everybody who comes in, with the button beside it. It holds nobody back, asks nothing, and goes by itself.
+- **A line for V, and for V alone,** while V has blocked somebody in the last 90 days: "Nobody you know knows them", at a newcomer without a word, on the chat and on the call screen, with the button beside it. It holds nobody back, asks nothing, and goes by itself once a word counts. Nobody who is known has it. *(It takes the place of "New since you blocked Tom" at everybody.)*
+- **"Only known people"** is a switch on the link. At "This is Tom" the app offers it in the same question, for 90 days: "Let in only people somebody you know knows?" V answers once, not for each newcomer. While it's on, somebody unknown reads: "*V*'s link lets in people whom somebody there knows. Ask *V* for a one-time link, or a friend who knows *V*." The app tries again by itself once there is a word.
+- **By hand:** X can tap "I know them" for somebody they met lately. The word then counts at once, and burns like any other.
 - **Somebody else on a used-up device** (a sister, the buyer of a used phone) reads: "Ask *V* for a one-time link." That lets them in.
 - *A comeback by a one-time link* is V's own invitation.
-
-### 3.5 In reserve: friends vouch
-
-Worked out in version 7 (34106b45, section 3.2; `witness.py`, `network.py`): friends' devices make a word, in secret, for how long they have known somebody. It works on every system without any chip, but newcomers seldom share a friend with V in a young network, and the helper found eight things to mend (8196083479). It could be one more kind of papers for devices that have none. Not in the first build.
 
 ## 4. V's devices go to nobody whom V has blocked or hasn't answered
 
@@ -186,28 +189,30 @@ Worked out in version 7 (34106b45, section 3.2; `witness.py`, `network.py`): fri
 | The original app stops a new account on a device that V blocked | yes | yes | yes | yes |
 | … after the app was deleted and installed again | yes *(to be measured)* | yes *(to be measured)* | yes | yes *(to be measured)* |
 | … after a reset, or in a second user | no, it counts as a new phone | with the same Apple account | no | with the same Apple account |
-| *With the papers:* a changed app is stopped | yes, by the chip | yes, by the chip | yes, by the chip, also after a reset; without one after its first comeback | after its first comeback |
-| *With the papers:* a second user | is asked for them after such a comeback | – | makes no difference, the chip is the same | – |
+| "Nobody you know knows them", and "only known people", whatever the app | yes | yes | yes | yes |
 
-**Checked so far:** Android's and Apple's own pages for what the chip signs and what it needs; one Windows 11 PC, without admin rights: its chip proves itself, names the account's key, and has its maker's certificate in it. **Not checked:** other PCs, and how many have no certificate in the chip; Linux, where a group often has to be allowed; a chip that is plugged in, which costs a few euros and counts as a new PC; the keychain after deleting the app.
+**Not checked yet:** the first line of "deleted and installed again" on real devices, and the keychain. *The chain needs nothing from the system at all.*
 
-## 6. All of it together, with the papers
+## 6. All of it together
 
-| Who comes by V's link | Original app | Changed app |
+| Who comes by V's link | At first | While V lets in only known people |
 |---|---|---|
-| The blocked account, any device, any system, also years later | refused, told | refused |
-| A new account on a device that was used before the block | stopped, told | in, until V's link asks for papers. Then: refused |
-| A new account on another phone or PC, or a wiped phone | in, until V taps "This is Tom"; then that device is used up, too | the same as the row above; a PC with a chip counts as another PC |
-| A new account from a device without papers, once V's link asks for them | needs a phone that isn't used up | the same |
-| Anybody innocent | in at once | in at once |
+| The blocked account, any device, any app, also years later | refused, told | refused, told |
+| A new account of Tom's on a device V has blocked, original app | stopped, told | stopped, told |
+| A new account of Tom's, any other device, or a changed app | in, and marked "nobody you know knows them" | stopped |
+| … that a real person took in for a month | in | in, once; then that person's word is burnt |
+| Somebody honest whom somebody knows | in at once | in at once |
+| Somebody honest whom nobody knows | in at once, marked | needs a one-time link, or somebody who knows them |
 
-**Tried, with the papers:** `docs/reports/blocking-models/office.py`, 1 000 made-up worlds of 60 days with about 88 tries each: Tom has phones, PCs, changed apps, leaked keys, second users, friends who lend a phone, and always the link, and repeats whatever he has seen. Never more comebacks than devices, wipes and leaked keys, and one without papers *(V taps at once there; several can be in before that, section 7)*. No innocent phone or PC stopped, and somebody who looks at V's list daily for 90 days sees the same with nobody, 5 and 30 blocked in 455 days (112.2, 111.9 and 111.2 of 128 places stay, spread 7; changes on 6.1, 6.2 and 6.5 days; the largest step 5.4, 5.4 and 5.5 places; two different lists in one join: about 2 in 10 000 each). Eight of the nine rules are needed, each tried by taking it out; the ninth (that the signature names V) isn't, since the list is V's own. *The chips' signatures are taken as sound there, which is what "Leaked chip keys" is about.*
+**The list was tried** in `docs/reports/blocking-models/office.py`: somebody who looks at it daily for 90 days sees the same with nobody, 5 and 30 blocked in 455 days (112.2, 111.9 and 111.2 of 128 places stay, spread 7; changes on 6.1, 6.2 and 6.5 days; the largest step 5.4, 5.4 and 5.5 places; two different lists in one join: about 2 in 10 000 each). *Its parts about chips belong to version 10.*
 
 ## 7. What it can't do
 
-- **Know a new person.** Somebody with a phone that was never used here, a new account and the original app is a stranger to everybody. They are in until V notices, and then one tap ends it, for that phone as well.
-- A device that blocked people used only with a changed app that kept its mark back isn't on the list. It counts as one device more.
-- **An account that is V's contact already stays one,** also when Tom has let in several before V noticed the first. They all stand under "New since you blocked *Tom*" (3.4), one tap each.
+- **Know a new person.** Somebody whom nobody knows may be Tom or may not. V sees that much at once, and decides.
+- **A real person who takes Tom in** for a month, writing back and forth, gives him one more try. That takes him a month and a person each time.
+- **In a network with few people in it,** or for somebody whose link stands in public, many honest people are unknown. Then "only known people" keeps out many of them, and V may leave it off.
+- *Since the link is renewed within minutes of a change, and changes come while V uses the app, somebody who watches a public link sees about six times in 90 days that V was using it just then (orch).*
+- **An account that is V's contact already stays one,** also when Tom has let in several before V noticed the first. Those whom nobody knows are marked (3.4), one tap each.
 - **For up to four days after a block** (`AKS_OLD_LISTEN`) V's devices still listen on the old tags, for contacts who haven't the new ones. Whoever was blocked can see in the DHT by these whether V's devices are online, since anchors announce a tag of a linked client and of one that is away differently (`IH_tag`, `IH_held`), and how many sealed messages still come under them. *Cure (orch agrees: for every old tag, always):* they are registered with the mark "held" (2.4) from the key change on, and V's device doesn't go to whoever says to hold something under them (section 4). Then only the number of messages is left, and that ends as the contacts take the new keys.
 - A second block within an hour of the first waits up to an hour for its key change (`KEY_ROTATION_BATCH`).
 - A blocked person who is told can start looking for a way in sooner. The owner decided so, knowing it.
@@ -219,25 +224,23 @@ Worked out in version 7 (34106b45, section 3.2; `witness.py`, `network.py`): fri
 
 > | They are told, and nobody else | One notice to the blocked account's devices, sealed in their sessions before those are deleted; sent within 30 minutes of the block, apart from the key change. Who only claims the account learns nothing. An unblock is told too, at once, under a key that only the two sides can compute. Neither side can be recognised by it. A new account on one of their devices is stopped too, by the list behind the user's link (§5.3). |
 
-*Repeat requests* gets: "…are dropped in the *Blocked* lane; through a one-time link they are answered like any claim, and told once the account is proven." *Limit* gets: "A block binds an account. Whoever comes back with a new one needs a device that wasn't used before (§5.3)."
+*Repeat requests* gets: "…are dropped in the *Blocked* lane; through a one-time link they are answered like any claim, and told once the account is proven." *Limit* gets: "A block binds an account. Whoever comes back with a new one is marked as unknown, or kept out, unless somebody knows them (§5.3)."
 
-**HLD §5.3** and D11 get section 3: a personal link that lets people in by itself and stays, with a list and papers behind it.
+**HLD §5.3** and D11 get section 3: a personal link that lets people in by itself and stays, with a list behind it, and the chain of people.
 
 **M1a §8.4,** in place of "so the blocked account learns nothing (HLD §5.6) and remaining contacts cannot tell why": "so nobody can tell from it why. The blocked account hears of the block by its own notice (§8.5), never by this one." **M1a §8.5,** as a step 0: "Draw the block secret, make a notice for each device of the account with a session, and keep the finished envelopes with the way to those devices (section 2.2)." Step 2 stays: every session goes. Step 4 becomes: "Request a rotation, if the account ever had an address key set of this one." *Unblocking* gets section 2.4. **M1a §6.5,** step 6: "goes on as a claim (section 2.5)."
 
-**Constants, for HLD §17, proposals for the owner:** `MARK_SLOTS` 128 of 8 B, `MARK_FOR` 2 years, `LINKS_A_DAY` 10, `PLAIN_A_DAY` 20, `PLAIN_CLOSED` a year, `HINT_FOR` 30 days, `TAKE_THERE_EVERY` one try for each address in 10 minutes, `BLOCKED_BY_LISTEN_MAX` 32, `BLOCKED_BY_LISTEN` 365 days, `BLOCK_TOLD_FOR` 30 days. `INVITE_BUNDLE_MAX` grows by 1 KB for the personal link, which has no DHT items.
+**Constants, for HLD §17, proposals for the owner:** `MARK_SLOTS` 128 of 8 B, `MARK_FOR` 2 years, `LINKS_A_DAY` 10, `PLAIN_A_DAY` 20, `KNOWN_FOR` 30 days, 128 keys, 256 words and 16 lists, `CHAIN_BURN` 3, `ONLY_KNOWN_FOR` and `HINT_FOR` 90 days, `TAKE_THERE_EVERY` one try for each address in 10 minutes, `BLOCKED_BY_LISTEN_MAX` 32, `BLOCKED_BY_LISTEN` 365 days, `BLOCK_TOLD_FOR` 30 days. `INVITE_BUNDLE_MAX` grows by 1 KB for the personal link, which has no DHT items.
 
-**Wire:** content types for the notice, the marks, the list and the papers; a sync op for `blocked_by`; `S`, the marks and who was told in the `Block` op; the list behind the personal link; the mark "held" in `Register`; a frame to an anchor, "take it there"; the content of the unblock object. Each with vectors, a round-trip test and a fuzz target.
-
-**New, and an owner's decision:** checking the makers' signatures needs algorithms that HLD §4 doesn't have (X.509 with ECDSA P-256 and P-384, RSA) and a library or code for it, for papers alone and never for messages.
+**Wire:** content types for the notice, the marks, the list, the keys and the words; sync ops for burnt words, for a word that counted and for the switch; a sync op for `blocked_by`; `S`, the marks and who was told in the `Block` op; the list behind the personal link; the mark "held" in `Register`; a frame to an anchor, "take it there"; the content of the unblock object. Each with vectors, a round-trip test and a fuzz target.
 
 **Tests that have to be there:**
 
-- **`office.py`'s promises against the real engine,** on every pair of systems, with a changed app played by the test: made-up papers, papers for another account, an old list, a mark of another device, a repeated signature, a leaked key, an official that isn't one.
+- **`chain.py`'s promises against the real engine,** with a changed app played by the test: words of another account, door or month, a changed mark, a collected word, one word at a time, a helper at either place; with two and three devices on each side, over a linked device, a revocation, a restore and a new month.
 - **The link stays the same** over blocks, unblocks, a move to a new phone, a device that leaves, a restore. After a device removed as stolen it is a new one.
 - **"This is Tom"** on a contact and on somebody not proven yet: blocked, told, one record, its devices on the list; undone for Ben alone, Tom hears nothing.
 - **Two and three devices of V's:** a block on one while a newcomer comes in on another; an answer on one and a block on the other; two blocks at the same moment.
-- **G2:** over random joins on all kinds of devices nobody innocent waits, is silent or is asked about.
+- **G2:** over random joins nobody who is known waits, is silent or is asked about.
 - **G4:** V's store and everything that V's devices receive is the same for two accounts on one device and on two, but for random values.
 - **Where V is, after a block:** the blocked person waits on every knock, and announces an address of their own under every tag they know: the old link's, V's old ones, the unblock's. Over a day, a second block within the hour, a restore, 30 days of notices and an unblock, no packet of V's devices comes there. The test lists every place in the code that opens a link, and fails when one is added that isn't on it.
 - **G1, G2:** over random joins and blocks no contact, request or text goes without the user's own command.
@@ -251,14 +254,17 @@ Worked out in version 7 (34106b45, section 3.2; `witness.py`, `network.py`): fri
 
 | | Why |
 |---|---|
-| **A hardware number that is sent to others** *(an owner had said yes to one)* | An iPhone has none, a changed app sends a false one, and it is a proof, for good, that this phone once held that account *(orch)*. Now the device works out by itself whether it is on V's list, and a PC's number goes to an official only |
+| **A hardware number that is sent to others** *(an owner had said yes to one)* | An iPhone has none, a changed app sends a false one, and it is a proof, for good, that this phone once held that account *(orch)*. Now the device works out by itself whether it is on V's list |
 | A number in the phone's backup, and marks between all contacts *(an owner had said yes to the first)* | V's list does the same job |
 | **A chat that doesn't ring until V has tapped,** for 90 days after a comeback (version 7) | An owner decided against it, and against asking V |
 | **A link that a block replaces** (versions 5 to 7) | An owner wants a link that stays |
 | **A note on the blocked person's device** (versions 2 to 7) | V's list does the same, and doesn't depend on the notice having arrived |
+| **Proofs by the makers' chips** (versions 8 to 10: key attestation, App Attest, TPM; `office.py`, 8769e6d2) | An owner wants our own solution. They prove an app or a device, not a person, and rest on Google, Apple and whoever signs our app *(orch)* |
+| **A newcomer's internet address as a sign,** seen by V's anchor | Tom has another one with a phone in his hand, his sister has the same, and the anchor would learn something of whom V has blocked |
 | **A passport's chip** | It would tell people apart, not devices. But many have none or won't show it, the proofs need cryptography that a quantum computer breaks and work beyond a small phone, and a state could work out who it was |
 | **Friends share whom they have blocked** | It would tell others whom V has blocked (G3), and a few people could shut somebody out everywhere |
-| **V asks the friends whether they know X** | It would tell all of them that X has come to V |
+| **V asks the friends whether they know X** | It would tell all of them that X has come to V. In 3.3 the words are made before, for everybody |
+| **Friends' words as in version 7** (34106b45: one step, tables to look up an account in) | One step reaches few people: 1 to 16 % of strangers. The chain reaches 7 to 62 % with smaller lists, and burns a person instead of a friend of V's |
 | **A quiet start for every newcomer, and a link for each person** (version 4) | An owner decided against both: nobody innocent should notice anything |
 | **The network's memory of ages** *(an owner had said yes to it)* | One fingerprint can make any number of accounts old *(the helper tried it, 8193997938, 2b)*, so old accounts can be made in bulk and given away. Every device would pay for it with traffic and show collectors its address. And most people who come by a link have installed the app that very day, so "new account" says nothing about them. If ever, then as a line for V to read, and measured first |
 | Monthly lists of acquaintances (alibi) | Were needed to let innocent people past a guess. No guess holds anybody back any more |
@@ -271,8 +277,8 @@ Worked out in version 7 (34106b45, section 3.2; `witness.py`, `network.py`): fri
 
 ## 10. Open
 
-1. **For the owner:** yes or no to the base, and to the papers as a second step. orch's word against the papers: they prove that an app is genuine, not that a person or a phone is new. The Stand-in's word for them: with the cures above a new device costs Tom a new device, and without them a changed app costs him nothing.
-2. **For orch:** the cures of your five points, above all the main user and V's own key for a PC's number.
-3. In what order to build: first the base on all systems, and before any link lets people in by itself point 4; then the papers of phones; then those of PCs.
+1. **For the owner:** yes or no.
+2. **For orch and the helper:** the chain, above all what V's device learns, what happens with several devices (the helper's 4 to 6 in 8196083479: keys that hang on C's last *revocation*, ops for what counted and what is burnt, the same words to everybody all month), and whether three for a friend is right.
+3. **Longer chains** for a large network. SybilLimit's random routes reach everybody with about the square root of all friendships as effort for each device. Not needed before there are many thousands.
 4. A joiner looks up the link's tag and connects to whoever announces it, so somebody with the link can see the addresses of the people who open it. *Cure (orch): the joiner's own anchor fetches the bundle, by "take it there".* With a public link that stays, this matters more.
 5. To be measured first: section 5, and the first call by an anchor and the change to the direct way.
