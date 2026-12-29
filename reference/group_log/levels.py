@@ -375,7 +375,10 @@ class Levels:
             if len(sols) >= self.limit:
                 return
             if i == len(order):
-                sols.append(dict(st))
+                # every equation again, now that all inputs are assigned: `last` does not
+                # cover the final owner that owner_in reads (H9 of M5b-groups.md §6.4)
+                if all(self._eq(x, st, cand) for x in order):
+                    sols.append(dict(st))
                 return
             h = order[i]
             ok = self.right(h, st)
