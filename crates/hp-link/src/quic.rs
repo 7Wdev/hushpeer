@@ -225,6 +225,11 @@ impl QuicNode {
         self.endpoint.close((reason as u32).into(), b"");
     }
 
+    /// Whether no connection is open or closing on it.
+    pub fn idle(&self) -> bool {
+        self.endpoint.open_connections() == 0
+    }
+
     pub async fn wait_idle(&self) {
         self.endpoint.wait_idle().await;
     }

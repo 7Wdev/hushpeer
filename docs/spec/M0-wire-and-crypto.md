@@ -311,7 +311,7 @@ Form `hushpeer/v1/<module>/<purpose>`. All live in `hp_crypto::labels`. M1 label
 | `INVITE_BUNDLE` | `hushpeer/v1/invite/bundle` | `invite_seed` | 32 B XChaCha20-Poly1305 key | M1 |
 | `INVITE_ACCESS` | `hushpeer/v1/invite/access` | `invite_seed ‖ u8(len(word)) ‖ word` | 32 B key for the access-word MAC | M1 |
 | `ACCOUNT_AIK` | `hushpeer/v1/identity/aik` | `root_seed` | 64 B = Ed25519 seed ‖ ML-DSA ξ | M1 |
-| `ACCOUNT_BACKUP` | `hushpeer/v1/identity/backup-key` | `root_seed` | 32 B XChaCha20-Poly1305 key | M1 |
+| `ACCOUNT_BACKUP` | `hushpeer/v1/identity/backup-key` | `root_seed` | 32 B ChaCha20-Poly1305 key (nonce 12 B, M5a §7.4) | M1 |
 | `RECOVERY_TAG` | `hushpeer/v1/identity/recovery-tag` | `root_seed` | first 8 B | M1 |
 | `RECOVERY_DHT` | `hushpeer/v1/identity/recovery-dht` | `root_seed` | 32 B Ed25519 seed | M1 |
 | `SAFETY_CODE` | `hushpeer/v1/identity/safety-code` | sorted pair of `account_id`s ‖ invite or handshake transcript hash | 16 B → 6 words / 12 digits | M1 |
@@ -440,9 +440,9 @@ Sizes: link payload 73–145 B; QR payload at most 175 B. Both are under the HLD
 | 34 | 1984 | `aik_pub` | hybrid verifying key, `ed (32) ‖ mldsa (1952)` |
 | 2018 | 8 | `version` | `≥ 1` |
 | 2026 | 1 | `device_count` | `1..=8` (`MANIFEST_MAX_DEVICES`) |
-| 2027 | 3224 × d | devices | each `device_id (16) ‖ dsk_pub (1984) ‖ dik_pub (1216) ‖ added_at (8)`; strictly ascending by `device_id` (rejects duplicates and makes the encoding canonical) |
+| 2027 | 3224 × d | devices | each `device_id (16) ‖ dsk_pub (1984) ‖ dik_pub (1216) ‖ added_at (8)`; strictly ascending by `device_id` (rejects duplicates and makes the encoding canonical); no `device_id` is all-zero, here or in `revoked` (2026-12-29) |
 | … | 1 | `revoked_count` | `0..=32` (`MANIFEST_MAX_REVOKED`) |
-| … | 16 × r | revoked | `device_id`s, strictly ascending; none may also appear in `devices` |
+| … | 16 × r | revoked | `device_id`s, strictly ascending, none all-zero; none may also appear in `devices` |
 | … | 3373 | `sig_aik` | hybrid signature, label `SIG_MANIFEST`, over all preceding bytes |
 
 Size: 8 625 B (1 device, 0 revoked) to 31 705 B (8 and 32).

@@ -49,6 +49,10 @@ pub(super) struct Step {
     pub(super) repos: Repos,
     pub(super) late: BTreeMap<[u8; 16], i64>,
     pub(super) pair_changes: Vec<hp_identity::pair::Change>,
+    /// M5a §3.4, on a leaving device: a remaining own device holds the manifest without this one.
+    pub(super) left_for_good: bool,
+    /// And: what expires on its way goes again, since this device still waits.
+    pub(super) leave_waits: bool,
     /// The identity ops of what this commit stores, each with its `identity_pending` row (M5a
     /// §7.7), and those rows, sealed once: the ops run only once the commit has written them.
     pub(super) ops: Vec<(IdOp, Option<i64>)>,
@@ -284,11 +288,15 @@ impl Engine {
                     c,
                     Command::ShowPhrase
                         | Command::ListConversations
+                        | Command::ListOwnDevices
+                        | Command::ListMailboxes
                         | Command::LoadMessages { .. }
                         | Command::Stats
                         | Command::FetchPreview { .. }
                         | Command::Foreground(_)
                         | Command::CancelLink
+                        // M5a §3.4: it needs the vault's file alone
+                        | Command::EraseNow { .. }
                         | Command::Shutdown
                 );
                 // answered with `AlreadyExists`

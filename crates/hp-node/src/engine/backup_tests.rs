@@ -34,7 +34,7 @@ pub(super) struct Node {
     pub(super) evr: mpsc::UnboundedReceiver<Event>,
     /// The results of the engine's work off its thread.
     pub(super) inputs: mpsc::UnboundedReceiver<EngineInput>,
-    node: [u8; 32],
+    pub(super) node: [u8; 32],
 }
 
 /// E, M and the clock of both.
@@ -58,7 +58,7 @@ impl Node {
         let a = &self.live().account;
         (a.account_id, a.device.device_id)
     }
-    fn up(&mut self, id: u64, peer: [u8; 32], kind: LinkKind) {
+    pub(super) fn up(&mut self, id: u64, peer: [u8; 32], kind: LinkKind) {
         let now = self.e.now();
         self.e.link(LinkEvent::Up { id, peer, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind, dialed: self.node < peer }, now);
     }
@@ -77,7 +77,7 @@ impl Node {
         self.live().out.iter().map(|r| r.envelope.to_vec()).collect()
     }
     /// An envelope as a bundle would bring it.
-    fn bundle(&mut self, env: &[u8]) {
+    pub(super) fn bundle(&mut self, env: &[u8]) {
         let now = self.e.now();
         let ev = self.ev.clone();
         let live = self.e.live.as_mut().unwrap();
@@ -431,45 +431,51 @@ fn no_piece_is_taken_from_a_bundle_and_no_answer_from_anyone_but_a_mailbox() {
     assert!(p.m.live().backup_held.is_empty());
 }
 
-/// Orch's rulings 7797045695 (b) and 7969634348 (1, 2): the owner offers a direct internet link to
-/// its mailbox for binding, once, in the session with that device; both ends then have it bound
-/// and a post can go. Never a LAN link, never one to another contact, never a second offer.
+/// Orch's rulings 7797045695 (b), 7969634348 (1, 2) and 8028724370 (2): an internet link between the
+/// owner and its mailbox is bound at both ends by the exchange that every link has (M4 §15.15), with
+/// no stamped message, and a post can go. Not one to a node that isn't known as the mailbox's, nor a
+/// LAN link whose filter has none of its tags.
 #[test]
-fn a_mailboxs_internet_link_is_bound_once_and_a_lan_link_never() {
+fn a_mailboxs_internet_link_is_bound_by_the_exchange_and_a_post_goes() {
     let mut p = pair("bind", 371);
     let (wk, en, mn, ek, mk) = (week_of(T0), p.e.node, p.m.node, p.e.key(), p.m.key());
-    let found = |p: &mut Pair| {
-        let c = hp_net::node::ContactEndpoint { account: mk.0, device_id: mk.1, node_key: mn, addr: "192.0.2.9:4000".parse().unwrap() };
-        p.e.e.input(EngineInput::Net(hp_net::node::NetEvent::ContactEndpoint(c)));
+    // `secs` seconds of ticks at both ends, and every frame between them
+    let run = |p: &mut Pair, secs: u64| {
+        for _ in 0..secs * 4 {
+            let now = p.clock.0.fetch_add(250, Ordering::Relaxed) + 250;
+            for n in [&mut p.e, &mut p.m] {
+                n.e.tick(now);
+                n.e.commit_and_release();
+            }
+            for from_e in [true, false] {
+                let (a, b) = if from_e { (&mut p.e, &mut p.m) } else { (&mut p.m, &mut p.e) };
+                for (id, pt) in std::mem::take(&mut a.live().tap) {
+                    if matches!(Frame::decode(FrameSize::M, &pt), Ok(Frame::Flow(_))) {
+                        b.e.link(LinkEvent::Frame { id, plain: Box::new(pt.try_into().unwrap()) }, now);
+                        b.e.commit_and_release();
+                    }
+                }
+            }
+        }
     };
-    let second = |p: &mut Pair| {
-        let t = p.clock.0.fetch_add(1_000, Ordering::Relaxed) + 1_000;
-        p.e.live().bind_mailbox_links(t, &mut TestRng::seeded(9));
-        p.e.rows().len()
-    };
-    // a LAN link to the same node, and no link at all
-    found(&mut p);
-    assert_eq!(second(&mut p), 0);
+    // a LAN link without a filter, and an internet link to a node that E doesn't know as M's
     p.e.up(5, mn, LinkKind::Lan);
     p.m.up(5, en, LinkKind::Lan);
-    assert_eq!(second(&mut p), 0, "a LAN link stays unbound");
     p.e.up(6, mn, LinkKind::Internet);
     p.m.up(6, en, LinkKind::Internet);
-    p.e.live().store.conn().execute("UPDATE mailbox_own SET state = 1", []).unwrap();
-    assert_eq!(second(&mut p), 0, "not a mailbox (yet)");
-    p.e.live().store.conn().execute("UPDATE mailbox_own SET state = 2", []).unwrap();
-    assert_eq!(second(&mut p), 1, "one envelope, to the device at the other end");
-    let offer = p.e.rows();
-    p.e.e.commit_and_release();
-    assert_eq!(second(&mut p), 0, "once per link");
-    offer.iter().for_each(|x| p.m.bundle(x));
-    p.settle();
-    assert_eq!((p.e.live().bound.get(&6), p.m.live().bound.get(&6)), (Some(&mk), Some(&ek)));
-    assert!(!p.e.live().bound.contains_key(&5) && !p.m.live().bound.contains_key(&5));
-    assert_eq!(p.route(), Some(6));
+    run(&mut p, 5);
+    assert_eq!((p.route(), p.m.live().bound.len()), (None, 0));
+    let c = hp_net::node::ContactEndpoint { account: mk.0, device_id: mk.1, node_key: mn, addr: "192.0.2.9:4000".parse().unwrap() };
+    p.e.e.input(EngineInput::Net(hp_net::node::NetEvent::ContactEndpoint(c)));
+    p.e.up(7, mn, LinkKind::Internet);
+    p.m.up(7, en, LinkKind::Internet);
+    run(&mut p, 3);
+    assert_eq!((p.e.live().bound.clone(), p.m.live().bound.clone()), (BTreeMap::from([(7, mk)]), BTreeMap::from([(7, ek)])));
+    assert!(p.e.live().hinted.is_empty() && p.m.live().hinted.is_empty(), "without a stamped message");
+    assert_eq!(p.route(), Some(7));
     let now = p.clock.now_ms();
     p.send(now, &post(wk, 1, 2)).unwrap();
-    p.run(6);
+    p.run(7);
     assert_eq!(p.heard(), held(wk, now, 2));
 }
 
@@ -803,4 +809,32 @@ fn an_owner_whose_commit_waits_posts_nothing() {
         p.post_at(at + s * 1_000);
     }
     assert!(opened(&mut p, &keys).settings.contains(&Setting::ReadReceipts(false)));
+}
+
+/// A chat's time in the list is that of the last message the user sees in it. An own key set goes to
+/// every contact at once: it would give all chats its time. A new contact with whom nobody has written
+/// yet has the time it was added.
+#[test]
+fn a_chats_time_is_that_of_what_the_user_sees() {
+    let (mut p, _, _) = posting("chat-time", 730);
+    let (own, m) = (p.e.key(), p.m.key().0);
+    let live = p.e.live();
+    let conv = conv_of(&m);
+    let added: i64 = live.store.conn().query_row("SELECT added_ms FROM contact WHERE account_id = ?1", [&m[..]], |r| r.get(0)).unwrap();
+    live.store.conn().execute("INSERT OR IGNORE INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&conv[..], &m[..]]).unwrap();
+    let time = |live: &Live| live.conversations().into_iter().find(|c| c.conv.0 == conv).unwrap().last_ms;
+    let write = |live: &Live, id: u8, what: u8, at: i64| {
+        live.store
+            .conn()
+            .execute(
+                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, x'00', 1)",
+                params![&conv[..], &[id; 8][..], &own.0[..], &own.1[..], at, what],
+            )
+            .unwrap();
+    };
+    write(live, 1, ctype::ADDRESS_KEY_SET, added + 5_000);
+    assert_eq!(time(live), added as u64, "nobody has written yet");
+    write(live, 2, ctype::TEXT, added + 6_000);
+    write(live, 3, ctype::ADDRESS_KEY_SET, added + 7_000);
+    assert_eq!(time(live), added as u64 + 6_000);
 }

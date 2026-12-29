@@ -213,6 +213,79 @@ fn a_setup_from_a_blocked_account_is_not_held() {
     assert_eq!(w.b.held_setups(), 0);
 }
 
+/// A device with the id of `i` of `account`, and keys that are not its own.
+fn false_dev(i: u8, account: [u8; 32]) -> Device {
+    Device::new(account, [i; 16], XWingSecretKey::from_seed(SecretBytes::from_array([77; 32])), 1, XwhSecretKey::from_seed(SecretBytes::from_array([78; 32])))
+}
+
+/// M5a §6.3: a restore brings contacts without their manifests. The setup of such a contact is held, with
+/// the bounds of every held setup; one in any other unknown name, or in a blocked one, is refused as
+/// before, and nobody is answered either way.
+#[test]
+fn a_contact_whose_manifest_is_missing_has_its_setup_held() {
+    for (what, waits, blocked, want) in [("waits", true, false, "held"), ("a stranger", false, false, "UnknownInitiator"), ("blocked", true, true, "UnknownInitiator")] {
+        let mut w = World::new();
+        w.b.known.clear();
+        w.b.no_manifest.extend(waits.then_some(A));
+        if blocked {
+            w.b.block(A);
+        }
+        let mut n = dev(3, A);
+        let b = known(&w.b);
+        n.known = vec![b.clone()];
+        let setup = n.setup(&b, None, T0, &mut Drbg::new(3, "N")).unwrap();
+        let got = w.deliver(&setup, T0);
+        assert_eq!(results(&got).last(), Some(&want), "{what}");
+        assert!(got.iter().all(|e| matches!(e, Event::Recv { .. })), "{what}: nothing goes out");
+        assert_eq!(w.b.held_setups(), usize::from(want == "held"), "{what}");
+        w.b.known.push(known(&n));
+        w.b.no_manifest.clear();
+        let ev = w.b.open_held_setups(T0 + 1, &mut w.rb);
+        assert_eq!(results(&ev).contains(&"ok"), want == "held", "{what}");
+    }
+}
+
+/// Nothing in a held setup is proven: any contact can claim to be another one that waits for its
+/// manifest. A claim takes a place as all do: it pushes out nothing that is held, one bringer has
+/// `SETUP_HOLD_PER_SENDER` of them, and once the manifest is here it is dropped, and the contact's own
+/// setup opens, whichever of the two came first.
+#[test]
+fn a_false_claim_keeps_nobody_out_once_the_manifest_is_here() {
+    for false_first in [true, false] {
+        let mut w = World::new();
+        w.b.known.clear();
+        w.b.no_manifest.insert(A);
+        let b = known(&w.b);
+        let setup = |mut n: Device, seed: u64| {
+            n.known = vec![b.clone()];
+            n.setup(&b, None, T0, &mut Drbg::new(seed, "N")).unwrap()
+        };
+        let (real, liar) = (setup(dev(3, A), 3), setup(false_dev(3, A), 4));
+        let (first, second) = if false_first { (&liar, &real) } else { (&real, &liar) };
+        w.via = Some(C);
+        assert_eq!(results(&w.deliver(first, T0)).last(), Some(&"held"));
+        assert_eq!(results(&w.deliver(second, T0 + 5)).last(), Some(&"HoldFull"), "what is held stays");
+        assert_eq!(w.b.held_senders(), [(A, T0 + 5)], "and it is a reason to look for the manifest again");
+        // C claims more devices of A: its share, and no more
+        for i in 0..SETUP_HOLD_PER_SENDER as u8 {
+            let want = if u32::from(i) + 1 < SETUP_HOLD_PER_SENDER { "held" } else { "HoldFull" };
+            assert_eq!(results(&w.deliver(&setup(false_dev(100 + i, A), 50 + u64::from(i)), T0)).last(), Some(&want), "{i}");
+        }
+        w.via = Some([0xE; 32]);
+        assert_eq!(results(&w.deliver(&setup(dev(4, A), 5), T0)).last(), Some(&"held"), "another device of A, by another way");
+        // the manifest lists devices 3 and 4
+        w.b.known.extend([known(&dev(3, A)), known(&dev(4, A))]);
+        w.b.no_manifest.clear();
+        let ev = w.b.open_held_setups(T0 + 1, &mut w.rb);
+        assert_eq!(results(&ev).iter().filter(|r| **r == "ok").count(), if false_first { 1 } else { 2 });
+        if false_first {
+            // A's device sends it until it is acknowledged
+            assert_eq!(results(&w.deliver(&real, T0 + 2)).last(), Some(&"ok"), "A's own opens at its next sending");
+        }
+        assert_eq!((w.sessions_with(&dev(3, A)), w.sessions_with(&dev(4, A))), (1, 1));
+    }
+}
+
 /// Whatever becomes of a setup that opened, it was for this device (`setup_opened`): only one that
 /// doesn't open says otherwise.
 #[test]

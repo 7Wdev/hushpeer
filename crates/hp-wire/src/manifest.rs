@@ -83,8 +83,15 @@ impl Manifest {
             return Err(WireError::new(ErrorKind::OutOfRange(Field::RevokedCount), 0));
         }
         check_ids(self.devices.iter().map(|d| &d.device_id), Field::Device, DEVICES_OFFSET + 1, MANIFEST_DEVICE_ENTRY_LEN)?;
+        // no all-zero id (M0 §6.5); in ascending order only the first can be one
+        if self.devices.first().is_some_and(|d| d.device_id == [0; DEVICE_ID_LEN]) {
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::Device), DEVICES_OFFSET + 1));
+        }
         let rev_at = DEVICES_OFFSET + 2 + self.devices.len() * MANIFEST_DEVICE_ENTRY_LEN;
         check_ids(self.revoked.iter(), Field::Revoked, rev_at, DEVICE_ID_LEN)?;
+        if self.revoked.first() == Some(&[0; DEVICE_ID_LEN]) {
+            return Err(WireError::new(ErrorKind::OutOfRange(Field::Revoked), rev_at));
+        }
         for (i, r) in self.revoked.iter().enumerate() {
             if self.devices.iter().any(|d| &d.device_id == r) {
                 return Err(WireError::new(ErrorKind::Duplicate(Field::Revoked), rev_at + i * DEVICE_ID_LEN));
@@ -141,6 +148,9 @@ impl Manifest {
         for _ in 0..dc {
             let at = r.offset();
             let device_id = *r.array::<DEVICE_ID_LEN>()?;
+            if device_id == [0; DEVICE_ID_LEN] {
+                return Err(WireError::new(ErrorKind::OutOfRange(Field::Device), at));
+            }
             if let Some(prev) = devices.last() {
                 if prev.device_id == device_id {
                     return Err(WireError::new(ErrorKind::Duplicate(Field::Device), at));
@@ -166,6 +176,9 @@ impl Manifest {
         for _ in 0..rc {
             let at = r.offset();
             let id = *r.array::<DEVICE_ID_LEN>()?;
+            if id == [0; DEVICE_ID_LEN] {
+                return Err(WireError::new(ErrorKind::OutOfRange(Field::Revoked), at));
+            }
             if let Some(prev) = revoked.last() {
                 if *prev == id {
                     return Err(WireError::new(ErrorKind::Duplicate(Field::Revoked), at));

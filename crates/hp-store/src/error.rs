@@ -21,6 +21,9 @@ pub enum StoreError {
     AlreadyExists,
     /// No installation at the path.
     NotFound,
+    /// This device left its account (M5a §3.4): `vault.bin` holds no key any more, so nothing in
+    /// the directory can be opened again. The files are the user's to delete.
+    Left,
     /// A relay-store quota or the total cap was violated (invariant check).
     Quota(&'static str),
     Vault(VaultError),

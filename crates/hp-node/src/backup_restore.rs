@@ -19,12 +19,27 @@
 //!   that drips costs the next one [`GRACE_MS`]; an honest holder on a slow link loses nothing when
 //!   it is alone, and has more time at each try when it is not. Being slow is no lie: an attacker
 //!   can make a link slow;
-//! - **a lie** is a set that does not open, a piece that does not fit, or one that is not there.
-//!   The holder then waits, twice as long each time ([`BACKOFF_MS`]). It is never shut out: an
-//!   honest mailbox lies too when somebody else filed something under the account's tags there, or
-//!   when a newer post took the place of the one being fetched;
+//! - **a lie** is a piece that the holder of the first one hasn't got. The holder then waits, twice
+//!   as long each time ([`BACKOFF_MS`]). It is never shut out: a newer post may have taken the
+//!   place of the one being fetched;
+//! - **a set that does not open** says little about its holder: an honest mailbox gives what another
+//!   of its owners filed under the account's tags. So it is no lie. What waits twice as long each
+//!   time is that very set (its first piece) at this holder, and the holder itself only a little,
+//!   and longer after every [`BAD_STEP`] of them ([`Search::bad`]). *Never for all holders at
+//!   once:* a liar can give the true first piece and forge the rest, and no other holder may lose
+//!   the account's own set by that;
 //! - a first piece that is none says nothing about its holder: an anchor caches what a stranger
 //!   gives it under any tag.
+//!
+//! **A holder may have several sets under one tag**, and gives them in turn, the next one at each
+//! question for the first piece; the further pieces are of the set whose first piece was asked for
+//! last (`engine/serving.rs`). So:
+//! - while a set is fetched, its holder is asked for no first piece ([`Search::busy`]);
+//! - when one is done, opened or not, or a first piece is of no use, the holder is asked again for
+//!   the first piece ([`Lap`]), until there is one to try or all have had their turn. `k` sets of
+//!   others cost `k` tries, not the backup;
+//! - what waits for its place is asked for again before it is fetched, unless it is the last that
+//!   its holder gave.
 //!
 //! A blob that opened is not fetched again from another holder: the same piece 0 is the same post.
 //! While it has not opened, two holders at most are asked for the same one.
@@ -36,6 +51,7 @@
 //!
 //! Nothing here logs.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hp_crypto::hash;
@@ -59,6 +75,13 @@ const PIECE_MS: u64 = 800;
 /// How long a holder waits after its first lie, and at most.
 const BACKOFF_MS: u64 = 5_000;
 const BACKOFF_MAX_MS: u64 = 320_000;
+/// Sets of one holder that did not open until it waits twice as long: 8 of them cost a minute,
+/// and one link alone cannot burn a share.
+const BAD_STEP: u32 = 4;
+/// Sets that did not open and are remembered, of all holders.
+const BADS_MAX: usize = 512;
+/// First pieces that one holder is asked for on end under one tag.
+const LAP_MAX: usize = 64;
 /// Pieces taken in one search (67 MB): 128 of the largest blobs.
 const PIECES_IN_MAX: usize = 128 * BACKUP_PIECES_MAX;
 /// Into how many equal shares that is cut: one at the start and one after each tenth of the search.
@@ -104,15 +127,36 @@ struct Waiting {
     first: [u8; 32],
     piece0: BackupPiece,
     order: u64,
+    /// The last first piece its holder gave: what it has further is of this set.
+    last: bool,
 }
 
 #[derive(Clone, Copy, Default)]
 struct Record {
     lies: u32,
+    /// Sets that did not open.
+    bad: u32,
     /// Places it had.
     sets: u32,
     /// No new place before this.
     wait_until_ms: u64,
+}
+
+/// A set that did not open, at one holder.
+struct Bad {
+    tries: u32,
+    /// Not tried again before this.
+    until_ms: u64,
+}
+
+/// One holder's first pieces under one tag, asked for one after the other.
+struct Lap {
+    /// Those that came, and from when each may be tried.
+    seen: Vec<([u8; 32], u64)>,
+    asks: usize,
+    /// One is asked for.
+    open: bool,
+    last_ms: u64,
 }
 
 /// The search's memory. A restart begins it anew; what was applied is in the store.
@@ -123,6 +167,10 @@ pub(crate) struct Search {
     sets: Vec<Set>,
     queue: Vec<Waiting>,
     holders: BTreeMap<Holder, Record>,
+    bads: BTreeMap<(Holder, [u8; 32]), Bad>,
+    laps: BTreeMap<(Holder, u32), Lap>,
+    /// First pieces to ask for now.
+    ask_first: Vec<(Holder, u32)>,
     /// First pieces of the blobs that opened, and the version 1 copies read.
     opened: BTreeSet<[u8; 32]>,
     pieces_in: usize,
@@ -141,6 +189,9 @@ impl Search {
             sets: Vec::new(),
             queue: Vec::new(),
             holders: BTreeMap::new(),
+            bads: BTreeMap::new(),
+            laps: BTreeMap::new(),
+            ask_first: Vec::new(),
             opened: BTreeSet::new(),
             pieces_in: 0,
             shares: 1,
@@ -168,13 +219,28 @@ impl Search {
         self.v1.keys().chain(self.v2.keys()).copied().collect()
     }
 
+    /// The first pieces' among them.
+    pub fn firsts(&self) -> Vec<Tag> {
+        self.v2.keys().copied().collect()
+    }
+
+    /// The holders that must not be asked for first pieces beside what [`Self::asks`] says, or the
+    /// further ones would be another set's: a set is being fetched, or will be when its holder has
+    /// waited, or its first piece is asked for.
+    pub fn busy(&self, now: u64) -> Vec<Holder> {
+        let sets = self.sets.iter().filter(|s| !stuck(s, now)).map(|s| s.holder);
+        let next = self.queue.iter().filter(|q| q.last && self.record(q.holder).wait_until_ms > now && self.bad_until(q.holder, &q.first) <= now).map(|q| q.holder);
+        let laps = self.laps.iter().filter(|(_, l)| l.runs(now)).map(|((h, _), _)| *h);
+        sets.chain(next).chain(laps).collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
     /// `holder` answered `tag` with `bytes`, or that it holds nothing under it. Anything not
     /// looked for is ignored.
     pub fn answer(&mut self, keys: &RecoveryKeys, account_id: &[u8; 32], holder: Holder, tag: &Tag, bytes: Option<&[u8]>, now: u64) -> Option<Found> {
         match (self.v1.get(tag), self.v2.get(tag)) {
             (Some(&week), _) => self.v1_copy(keys, tag, week, bytes?),
             (_, Some(&week)) => {
-                self.first_piece(holder, week, bytes?, now);
+                self.first_piece(holder, week, bytes, now);
                 None
             }
             _ => self.piece(keys, account_id, holder, tag, bytes, now),
@@ -187,6 +253,9 @@ impl Search {
         self.sets.retain(|s| s.holder != holder);
         self.queue.retain(|w| w.holder != holder);
         self.holders.remove(&holder);
+        self.bads.retain(|(h, _), _| *h != holder);
+        self.laps.retain(|(h, _), _| *h != holder);
+        self.ask_first.retain(|(h, _)| *h != holder);
     }
 
     /// Gives the places away, and returns the pieces to ask now, each holder's together.
@@ -199,6 +268,13 @@ impl Search {
         for r in self.holders.values_mut() {
             r.wait_until_ms = r.wait_until_ms.min(now.saturating_add(BACKOFF_MAX_MS));
         }
+        for b in self.bads.values_mut() {
+            b.until_ms = b.until_ms.min(now.saturating_add(BACKOFF_MAX_MS));
+        }
+        for l in self.laps.values_mut() {
+            l.last_ms = l.last_ms.min(now);
+        }
+        self.laps.retain(|_, l| l.runs(now) || now.saturating_sub(l.last_ms) < BACKOFF_MS);
         // counted, not taken from the clock's distance to the start: no share is lost or given twice
         self.share_ms = self.share_ms.min(now);
         while self.shares < SHARES && now.saturating_sub(self.share_ms) >= SHARE_MS {
@@ -207,7 +283,8 @@ impl Search {
         }
         let most = PIECES_IN_MAX * self.shares as usize / SHARES as usize;
         while self.pieces_in < most && self.fill(keys, now) {}
-        let mut out = Vec::new();
+        // before any further piece, which is then of that set
+        let mut out: Vec<(Holder, Vec<Tag>)> = std::mem::take(&mut self.ask_first).into_iter().map(|(h, w)| (h, vec![keys.piece_tag(w, 0)])).collect();
         for s in &mut self.sets {
             let mut ask = Vec::new();
             while s.asked.len() < ASK_WINDOW
@@ -235,24 +312,93 @@ impl Search {
         Some(Found::V1 { week, blocked: b.blocked.clone() })
     }
 
-    fn first_piece(&mut self, holder: Holder, week: u32, bytes: &[u8], now: u64) {
-        let Ok(piece0) = BackupPiece::decode(bytes) else { return };
-        if piece0.index != 0 || usize::from(piece0.count) < PIECES_MIN {
+    fn first_piece(&mut self, holder: Holder, week: u32, bytes: Option<&[u8]>, now: u64) {
+        let same = |h: Holder, w: u32| (h, w) == (holder, week);
+        let Some(bytes) = bytes else {
+            self.queue.retain(|q| !same(q.holder, q.week));
+            self.laps.remove(&(holder, week));
+            return;
+        };
+        for q in self.queue.iter_mut().filter(|q| q.holder == holder) {
+            q.last = false;
+        }
+        if self.sets.iter().any(|s| same(s.holder, s.week) && !stuck(s, now)) {
             return;
         }
         let first = hash(bytes);
-        let same = |h: Holder, w: u32| (h, w) == (holder, week);
-        if self.opened.contains(&first) || self.sets.iter().any(|s| same(s.holder, s.week) && !stuck(s, now)) || self.queue.iter().any(|q| same(q.holder, q.week)) {
-            return;
+        let piece0 = BackupPiece::decode(bytes).ok().filter(|p| p.index == 0 && usize::from(p.count) >= PIECES_MIN && !self.opened.contains(&first));
+        let Some(piece0) = piece0 else {
+            // of no use, and what it gave before is not the last any more
+            self.queue.retain(|q| !same(q.holder, q.week));
+            return self.next_first(holder, week, first, u64::MAX, now);
+        };
+        if let Some(q) = self.queue.iter_mut().find(|q| same(q.holder, q.week)) {
+            // the holder's further pieces are this one's now; it keeps its place in the line
+            (q.first, q.piece0, q.last) = (first, piece0, true);
+        } else {
+            self.order += 1;
+            self.queue.push(Waiting { holder, week, first, piece0, order: self.order, last: true });
         }
-        self.order += 1;
-        self.queue.push(Waiting { holder, week, first, piece0, order: self.order });
         // over the limit the last in line goes
         if self.queue.len() > QUEUE_MAX
             && let Some(i) = (0..self.queue.len()).max_by_key(|&i| self.place(i))
         {
             self.queue.swap_remove(i);
         }
+        // one never tried goes before every one that didn't open, also when that may be tried again
+        if self.bads.contains_key(&(holder, first)) {
+            self.next_first(holder, week, first, self.bad_until(holder, &first), now);
+        } else if let Some(l) = self.laps.get_mut(&(holder, week)) {
+            (l.open, l.last_ms) = (false, now);
+        }
+    }
+
+    /// `holder` gave a first piece that is of no use, or that didn't open and may be tried again at
+    /// `until`: it is asked for the next one, until all have had their turn. Then for as long
+    /// again, if it isn't at the one that may be tried first.
+    fn next_first(&mut self, holder: Holder, week: u32, first: [u8; 32], until: u64, now: u64) {
+        // no question between the pieces of a set
+        if self.sets.iter().any(|s| s.holder == holder && !stuck(s, now)) {
+            return;
+        }
+        let new = Lap { seen: Vec::new(), asks: 0, open: true, last_ms: now };
+        let l = match self.laps.entry((holder, week)) {
+            Entry::Vacant(e) => e.insert(new),
+            Entry::Occupied(e) => {
+                let l = e.into_mut();
+                if !l.runs(now) {
+                    // an answer that nobody asked for begins none so soon
+                    if now.saturating_sub(l.last_ms) < BACKOFF_MS {
+                        return;
+                    }
+                    *l = new;
+                }
+                l
+            }
+        };
+        l.last_ms = now;
+        if l.seen.iter().any(|(f, _)| *f == first) {
+            let best = l.seen.iter().map(|(_, u)| *u).min();
+            l.open = best.is_some_and(|b| b < until) && l.asks < 2 * l.seen.len();
+        } else {
+            l.seen.push((first, until));
+            l.open = l.seen.len() < LAP_MAX;
+        }
+        if l.open {
+            l.asks += 1;
+            self.ask_first.push((holder, week));
+        }
+    }
+
+    /// Asks `holder` for its first piece of `week`; `done` is the one that was just tried.
+    fn ask_anew(&mut self, holder: Holder, week: u32, done: Option<[u8; 32]>, now: u64) {
+        let seen = done.map(|f| (f, if self.opened.contains(&f) { u64::MAX } else { self.bad_until(holder, &f) }));
+        self.laps.insert((holder, week), Lap { seen: seen.into_iter().collect(), asks: 1, open: true, last_ms: now });
+        self.ask_first.push((holder, week));
+    }
+
+    fn asked_first(&self, holder: Holder, now: u64) -> bool {
+        self.laps.range((holder, 0)..=(holder, u32::MAX)).any(|(_, l)| l.runs(now))
     }
 
     fn piece(&mut self, keys: &RecoveryKeys, account_id: &[u8; 32], holder: Holder, tag: &Tag, bytes: Option<&[u8]>, now: u64) -> Option<Found> {
@@ -270,7 +416,12 @@ impl Search {
         if whole == Some(true) {
             return self.whole(keys, account_id, s, now);
         }
-        self.lied(holder, now);
+        if bytes.is_some() {
+            self.bad(holder, s.first, now);
+        } else {
+            self.lied(holder, now);
+        }
+        self.ask_anew(holder, s.week, Some(s.first), now);
         None
     }
 
@@ -278,13 +429,16 @@ impl Search {
         let mut got = V2Restore::default();
         s.collector.finish(keys, account_id, &mut got);
         if got.best().is_none() {
-            self.lied(s.holder, now);
+            self.bad(s.holder, s.first, now);
+            self.ask_anew(s.holder, s.week, Some(s.first), now);
             return None;
         }
         self.opened.insert(s.first);
         // the same post from others is not needed any more
         self.queue.retain(|q| q.first != s.first);
         self.sets.retain(|q| q.first != s.first);
+        // an older one of the account's may have been filed there too, before the newest
+        self.ask_anew(s.holder, s.week, Some(s.first), now);
         Some(Found::V2(Box::new(got)))
     }
 
@@ -297,7 +451,7 @@ impl Search {
         // these; `PIECES_IN_MAX` still ends the search's traffic
         if self.holders.len() >= HOLDERS_MAX
             && !self.holders.contains_key(&h)
-            && let Some(&k) = self.holders.iter().min_by_key(|(_, r)| r.lies).map(|(k, _)| k)
+            && let Some(&k) = self.holders.iter().min_by_key(|(_, r)| (r.lies, r.bad)).map(|(k, _)| k)
         {
             self.holders.remove(&k);
         }
@@ -311,6 +465,32 @@ impl Search {
         r.lies = r.lies.saturating_add(1);
     }
 
+    /// The set of `first` that `holder` gave does not open. Whose fault that is nobody knows.
+    fn bad(&mut self, holder: Holder, first: [u8; 32], now: u64) {
+        let r = self.record_mut(holder);
+        let wait = BACKOFF_MS.saturating_mul(1 << (r.bad / BAD_STEP).min(16)).min(BACKOFF_MAX_MS);
+        r.wait_until_ms = now.saturating_add(wait);
+        r.bad = r.bad.saturating_add(1);
+        if self.bads.len() >= BADS_MAX && !self.bads.contains_key(&(holder, first)) {
+            // one forgotten here is tried again, so it is one of the holder with the most
+            let mut of: BTreeMap<Holder, usize> = BTreeMap::new();
+            for (h, _) in self.bads.keys() {
+                *of.entry(*h).or_default() += 1;
+            }
+            let most = of.into_iter().max_by_key(|(_, n)| *n).map(|(h, _)| h);
+            if let Some(k) = self.bads.iter().filter(|((h, _), _)| Some(*h) == most).min_by_key(|(_, b)| b.until_ms).map(|(k, _)| *k) {
+                self.bads.remove(&k);
+            }
+        }
+        let b = self.bads.entry((holder, first)).or_insert(Bad { tries: 0, until_ms: 0 });
+        b.until_ms = now.saturating_add(BACKOFF_MS.saturating_mul(1 << b.tries.min(16)).min(BACKOFF_MAX_MS));
+        b.tries = b.tries.saturating_add(1);
+    }
+
+    fn bad_until(&self, holder: Holder, first: &[u8; 32]) -> u64 {
+        self.bads.get(&(holder, *first)).map_or(0, |b| b.until_ms)
+    }
+
     /// Where waiting piece `i` stands in line, the first is the least.
     fn place(&self, i: usize) -> (u32, u32, u64) {
         let Some(q) = self.queue.get(i) else { return (u32::MAX, u32::MAX, u64::MAX) };
@@ -320,11 +500,11 @@ impl Search {
     }
 
     /// Whether `s` may lose its place: it is behind the pace. Its holder has more time at every
-    /// further try after one that was no lie, so that one on a slow link comes through beside others at last.
+    /// further try after one that was only too slow, so that one on a slow link comes through beside others at last.
     fn late(&self, s: &Set, now: u64) -> bool {
         let pace = GRACE_MS.saturating_add(s.got.saturating_mul(PIECE_MS));
         let r = self.record(s.holder);
-        now.saturating_sub(s.begun_ms) >= pace.saturating_mul(u64::from(r.sets.saturating_sub(r.lies).max(1)))
+        now.saturating_sub(s.begun_ms) >= pace.saturating_mul(u64::from(r.sets.saturating_sub(r.lies).saturating_sub(r.bad).max(1)))
     }
 
     /// Gives one place to the first in line that can have one: free, or that of a late set whose
@@ -335,18 +515,28 @@ impl Search {
         for i in line {
             let Some(q) = self.queue.get(i) else { continue };
             let r = self.record(q.holder);
-            if r.wait_until_ms > now {
+            if r.wait_until_ms > now || self.bad_until(q.holder, &q.first) > now || self.asked_first(q.holder, now) {
                 continue;
             }
             let same = self.sets.iter().filter(|s| s.first == q.first).count() >= SAME_MAX;
+            let mut goes = None;
             if let Some(k) = self.sets.iter().position(|s| s.holder == q.holder) {
                 if !self.sets.get(k).is_some_and(|s| stuck(s, now)) {
                     continue;
                 }
-                self.sets.swap_remove(k);
+                goes = Some(k);
             } else if same || self.sets.len() >= SETS_MAX {
                 let gives = |s: &Set| (!same || s.first == q.first) && r.lies <= self.record(s.holder).lies && self.late(s, now);
                 let Some(k) = self.sets.iter().position(gives) else { continue };
+                goes = Some(k);
+            }
+            if !q.last {
+                // it gave another one since: the place is taken when it is back at this tag
+                let (h, w) = (q.holder, q.week);
+                self.ask_anew(h, w, None, now);
+                continue;
+            }
+            if let Some(k) = goes {
                 self.sets.swap_remove(k);
             }
             let q = self.queue.swap_remove(i);
@@ -360,6 +550,13 @@ impl Search {
             return true;
         }
         false
+    }
+}
+
+impl Lap {
+    /// Whether the holder's answer may still come.
+    fn runs(&self, now: u64) -> bool {
+        self.open && now.saturating_sub(self.last_ms) < GRACE_MS
     }
 }
 

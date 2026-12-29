@@ -701,6 +701,8 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
         }
         account::prune_held(tx, epoch)?;
         put_own(&new, next_i, None, &new_sealed)?;
+        // §6.3 step 3: contacts who hold only the blob's set look for the beacon under that one
+        crate::beacon_store::restored_in(tx, old_i, old_until as i64, &cur.beacon_pub, &new.set.beacon_pub)?;
         tx.execute("UPDATE rotation_state SET last_rotation_ms = ?1, pending_since_ms = NULL WHERE id = 1", [now_ms as i64])?;
         if !unsent {
             // contacts with a session get it by the rotation's path, the others as theirs forms
@@ -729,6 +731,14 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
                 account::prune_contact_sets(tx, sealer, &c.account_id)?;
             }
         }
+        mailbox_store::restored_in(tx, now_ms)?;
+        // §6.3 step 3: the new set is due to every contact without a manifest here, in whichever session
+        // comes first. One that a join is with has its device by the invite
+        tx.execute(
+            "INSERT OR IGNORE INTO identity_due (to_account, to_device, what) SELECT account_id, ?1, ?2 FROM contact c WHERE provisional = 0 \
+             AND NOT EXISTS (SELECT 1 FROM manifest m WHERE m.account_id = c.account_id) AND NOT EXISTS (SELECT 1 FROM joining j WHERE j.inviter_account = c.account_id)",
+            params![&account::DEVICES_UNKNOWN[..], hp_wire::session::ctype::ADDRESS_KEY_SET],
+        )?;
         // §6.3 step 6: the devices of the contacts this blob brings, in place of the last one's
         tx.execute("DELETE FROM restored_device", [])?;
         for (c, _) in contacts.iter().filter(|(_, to)| !matches!(to, ContactTo::Keep)) {
@@ -933,6 +943,24 @@ pub fn restored_devices(store: &Store, account_id: &Id) -> Result<Vec<[u8; DEVIC
 pub fn forget_restored_devices(store: &mut Store, account_id: &Id) -> Result<()> {
     txn(store, |tx, _| {
         tx.execute("DELETE FROM restored_device WHERE account_id = ?1", [&account_id[..]])?;
+        Ok(())
+    })
+}
+
+/// The contacts whose push has not ended (§6.3 step 6), the most active first: in the order in which
+/// the backup had them.
+pub fn restored_accounts(store: &Store) -> Result<Vec<Id>> {
+    let mut st = store.conn().prepare_cached("SELECT c.account_id FROM contact c WHERE c.provisional = 0 AND EXISTS (SELECT 1 FROM restored_device r WHERE r.account_id = c.account_id) ORDER BY c.rowid")?;
+    let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?.collect::<core::result::Result<Vec<_>, _>>()?;
+    rows.iter().map(|a| arr(a, "contact.account_id")).collect()
+}
+
+/// The push to each of `accounts` has ended ([`forget_restored_devices`]), in one transaction.
+pub fn end_push(store: &mut Store, accounts: &[Id]) -> Result<()> {
+    txn(store, |tx, _| {
+        for a in accounts {
+            tx.execute("DELETE FROM restored_device WHERE account_id = ?1", [&a[..]])?;
+        }
         Ok(())
     })
 }

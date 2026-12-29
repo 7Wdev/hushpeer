@@ -360,6 +360,19 @@ mod tests {
         for (a, d, until) in [("zeroblob(32)", "zeroblob(16)", "10"), ("zeroblob(31)", "zeroblob(16)", "9"), ("zeroblob(32)", "zeroblob(15)", "9"), ("x'01'", "zeroblob(16)", "9"), ("zeroblob(32)", "x'01010101010101010101010101010101'", "NULL")] {
             assert!(dev(a, d, until).is_err(), "{a} {d} {until}");
         }
+        // §6.3: one own object, a contact's read once, the old set with the key it goes with; §3.6
+        let object = |id: u8, h: u8| ok(&format!("INSERT INTO beacon_object (id, manifest_version, content_hash, key_sealed, object) VALUES ({id}, 3, zeroblob({h}), x'01', x'02')"));
+        let read = |a: u8, h: &str| ok(&format!("INSERT INTO beacon_read (account_id, read_ms, object_hash) VALUES (zeroblob({a}), 5, {h})"));
+        let old = |v: u8, p: u8| ok(&format!("INSERT INTO beacon_old (aks_version, until_epoch, with_pub) VALUES ({v}, 9, zeroblob({p}))"));
+        for r in [object(2, 32), object(1, 31), read(31, "NULL"), read(32, "zeroblob(16)"), old(1, 31)] {
+            assert!(r.is_err());
+        }
+        for r in [object(1, 32), read(32, "NULL"), ok("UPDATE beacon_read SET object_hash = zeroblob(32)"), old(1, 32), old(2, 32), ok("INSERT INTO beacon_alert (id, manifest) VALUES (1, x'01')")] {
+            r.unwrap();
+        }
+        for r in [object(1, 32), read(32, "NULL"), old(1, 32), ok("INSERT INTO beacon_alert (id, manifest) VALUES (2, x'01')")] {
+            assert!(r.is_err());
+        }
         // §2.5 step 6: a held setup, sealed, keyed by its setup id
         ok("INSERT INTO held_setup (setup_id, setup_sealed, arrived_ms) VALUES (zeroblob(16), x'01', 5)").unwrap();
         assert!(ok("INSERT INTO held_setup (setup_id, setup_sealed, arrived_ms) VALUES (zeroblob(16), x'02', 6)").is_err());
@@ -370,7 +383,7 @@ mod tests {
         assert!(ok("INSERT INTO prekey_waiting (account_id, device_id, created_s, record_sealed, received_ms) VALUES (zeroblob(32), zeroblob(16), 2, x'02', 6)").is_err());
         assert!(ok("INSERT INTO prekey_waiting (account_id, device_id, created_s, record_sealed, received_ms) VALUES (zeroblob(32), zeroblob(15), 1, x'01', 5)").is_err());
         assert!(ok("INSERT INTO prekey_waiting (account_id, device_id, created_s, received_ms) VALUES (zeroblob(32), x'01010101010101010101010101010101', 1, 5)").is_err());
-        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "link_setup_pending", "backup_state", "backup_heard", "backup_post", "backup_out", "backup_retag", "backup_mailbox", "restore_state", "restored_device", "rotation_unsent", "held_setup", "prekey_waiting", "identity_pending", "backup_none"] {
+        for t in ["mailbox_exclude", "sync_tombstone_contact", "manifest_publish_pending", "link_setup_pending", "backup_state", "backup_heard", "backup_post", "backup_out", "backup_retag", "backup_mailbox", "restore_state", "restored_device", "rotation_unsent", "held_setup", "prekey_waiting", "identity_pending", "backup_none", "beacon_object", "beacon_read", "beacon_old", "beacon_alert"] {
             let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }
@@ -464,7 +477,7 @@ mod tests {
         ok("INSERT INTO session_day (id, last_ms) VALUES (1, 1)").unwrap();
         assert!(ok("INSERT INTO session_day (id, last_ms) VALUES (2, 1)").is_err());
         // every new table carries `ver` (§7.1)
-        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "own_aks_lag", "own_rebuild", "own_again", "own_pair_key", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "backup_heard", "backup_post", "backup_out", "backup_retag", "backup_mailbox", "restore_state", "restored_device", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "identity_due", "pending_receipt", "link_contact_device", "held_setup", "prekey_waiting", "session_day", "session_number", "identity_sent", "history_out", "history_out_conv", "history_in", "identity_pending", "backup_none"] {
+        for t in ["own_device", "sync_clock", "sync_lww", "sync_pending", "sync_gone", "sync_mark", "manifest_publish_pending", "link_setup_pending", "mailbox_own", "own_aks_lag", "own_rebuild", "own_again", "own_pair_key", "mailbox_exclude", "mailbox_duty", "contact_presence", "backup_state", "backup_heard", "backup_post", "backup_out", "backup_retag", "backup_mailbox", "restore_state", "restored_device", "sync_tombstone_contact", "rotation_unsent", "forward_device", "forward_watch", "forward_day", "forward_offer", "forward_out", "identity_due", "pending_receipt", "link_contact_device", "held_setup", "prekey_waiting", "session_day", "session_number", "identity_sent", "history_out", "history_out_conv", "history_in", "identity_pending", "backup_none", "beacon_object", "beacon_read", "beacon_old", "beacon_alert"] {
             let n: i64 = c.query_row(&format!("SELECT count(*) FROM pragma_table_info('{t}') WHERE name = 'ver'"), [], |r| r.get(0)).unwrap();
             assert_eq!(n, 1, "{t}");
         }

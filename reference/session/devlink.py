@@ -30,6 +30,7 @@ L_SEAL_NE = "hushpeer/v1/devlink/seal-ne"
 L_SAS = "hushpeer/v1/devlink/sas"
 L_RESUME = "hushpeer/v1/devlink/resume"
 L_RESUME_ID = "hushpeer/v1/devlink/resume-id"
+L_RESUME_NODE = "hushpeer/v1/devlink/resume-node"   # §2.7 (0379f98)
 L_RESUME_KEY = "hushpeer/v1/devlink/resume-key"
 
 # --- constants (§7.5) -----------------------------------------------------------------------------
@@ -57,7 +58,7 @@ BODY_LEN = {HELLO: 1265, OFFER: 2353, ACCEPT: 1153, CONFIRM: 33, ABORT: 2, RESUM
 # inner types (§7.2)
 I_ACCOUNT_HELLO, I_JOIN_ANSWER, I_DEVICE_OFFER, I_STATE, I_STORED, I_HISTORY, I_HISTORY_ACK, \
     I_RESUME, I_ABORT, I_HISTORY_SEEK, I_HISTORY_END = range(1, 12)
-INNER_LEN = {I_ACCOUNT_HELLO: 100, I_JOIN_ANSWER: 35, I_DEVICE_OFFER: 10085, I_STORED: 33,
+INNER_LEN = {I_ACCOUNT_HELLO: 132, I_JOIN_ANSWER: 35, I_DEVICE_OFFER: 10085, I_STORED: 33,
              I_HISTORY_ACK: 9, I_RESUME: 9, I_ABORT: 2, I_HISTORY_SEEK: 17, I_HISTORY_END: 9}
 # abort reasons (§7.2)
 DECLINED, WRONG_DIGITS, AUTH_REFUSED, TIMEOUT, TOO_MANY_DEVICES, BAD_ACCOUNT, BAD_RECORD, \
@@ -529,3 +530,17 @@ def th_resume(th_hs, resume_hello_body, resume_offer_body):
     """`th_r = BLAKE3(th_hs ‖ ResumeHello ‖ ResumeOffer)`. READING (Q-M5a-7): each message as the
     transcript takes it, `msg_type ‖ body`; and always from th_hs, never from an earlier th_r."""
     return prims.blake3(th_hs + enc(RESUME_HELLO, resume_hello_body) + enc(RESUME_OFFER, resume_offer_body))
+
+
+def resume_node(dik_seed_e, resume_secret):
+    """§2.7 (0379f98): E's LAN identity after a restart. Seed = derive_key(DEVLINK_RESUME_NODE,
+    dik_seed_E ‖ resume_secret); READING (Q-M5a-35): the node id is the Ed25519 public key of that
+    seed as an RFC 8032 secret key, as M3 §2.3 makes a node id an Ed25519 public key.
+    Returns (seed, node_id)."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives import serialization
+    assert len(dik_seed_e) == 32 and len(resume_secret) == 32
+    seed = prims.derive(L_RESUME_NODE, dik_seed_e + resume_secret, 32)
+    pk = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return seed, pk

@@ -383,6 +383,19 @@ fn rejects_manifests() {
     b[d1] = 0x00;
     b[d1 + 1] = 0x00;
     assert_eq!(kind(Manifest::decode(&b)), ErrorKind::NotSorted(Field::Device));
+    // No id is all zeros, of a device or a revoked one (M0 §6.5).
+    let mut b = manifest_max().encode().unwrap();
+    b[rc + 1..rc + 17].copy_from_slice(&[0; 16]);
+    assert_eq!(kind(Manifest::decode(&b)), ErrorKind::OutOfRange(Field::Revoked));
+    let mut m = manifest_max();
+    m.revoked[0] = [0; 16];
+    assert_eq!(kind(m.encode()), ErrorKind::OutOfRange(Field::Revoked));
+    let mut b = manifest_max().encode().unwrap();
+    b[dc + 1..dc + 17].copy_from_slice(&[0; 16]);
+    assert_eq!(kind(Manifest::decode(&b)), ErrorKind::OutOfRange(Field::Device));
+    let mut m = manifest_max();
+    m.devices[0].device_id = [0; 16];
+    assert_eq!(kind(m.encode()), ErrorKind::OutOfRange(Field::Device));
     // Revoked out of order / duplicate / also present.
     let r1 = rc + 1 + 16;
     let mut b = good.clone();

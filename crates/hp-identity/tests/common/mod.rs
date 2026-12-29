@@ -88,7 +88,9 @@ impl SetupOpener for StubOpener {
         setup_id.copy_from_slice(&h[..16]);
         let mut session_id = [0u8; 16];
         session_id.copy_from_slice(&h[16..]);
-        Some(OpenedSetup { device_id, dik_pub: dik, body: setup[1244..].to_vec(), session_state: state, ack, session_id, setup_id })
+        // any secret of the setup
+        let reintro_secret = hp_wire::SecretKey32::from_bytes(hash(&h));
+        Some(OpenedSetup { device_id, dik_pub: dik, body: setup[1244..].to_vec(), session_state: state, ack, session_id, setup_id, reintro_secret })
     }
 }
 

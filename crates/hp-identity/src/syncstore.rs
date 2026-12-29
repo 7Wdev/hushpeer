@@ -591,8 +591,10 @@ fn put_invite(tx: &Transaction<'_>, sealing: &mut Sealing<'_>, own: &OwnDevices,
     let label = text(&r.label).filter(|l| !l.is_empty());
     let here: Option<(i64, i64)> = tx.query_row("SELECT invite_id, state FROM invite WHERE invite_tag = ?1", [&r.invite_tag[..]], |q| Ok((q.get(0)?, q.get(1)?))).optional()?;
     // a link whose maker the own manifest lists as revoked is stored revoked, with no seed, access
-    // key or prekey seed: the revoked device knows them (orch 7812318125, ruling B)
-    let revoked_maker = own.revoked.contains(&r.creator_device_id);
+    // key or prekey seed: the revoked device knows them (orch 7812318125, ruling B). Not a reusable
+    // one whose maker left by itself: it belongs to another device now (M5a §3.4)
+    let maker = if r.kind == 2 { crate::leave::maker_now(tx, &r.creator_device_id)? } else { r.creator_device_id };
+    let revoked_maker = own.revoked.contains(&maker);
     match here {
         Some((_, state)) if state >= 3 => return Ok(None),
         Some((id, _)) if revoked_maker => {
@@ -619,7 +621,7 @@ fn put_invite(tx: &Transaction<'_>, sealing: &mut Sealing<'_>, own: &OwnDevices,
                 Some(k) => Some(sealing.sealer.seal(sealing.rng, "invite", "access_key_sealed", &rk, k.expose_secret())?),
                 None => None,
             };
-            let creator = (r.creator_device_id != own.device).then_some(&r.creator_device_id[..]);
+            let creator = (maker != own.device).then_some(&maker[..]);
             tx.execute(
                 "INSERT INTO invite (invite_id, kind, seed_sealed, invite_tag, access_key_sealed, label, created_ms, expiry_min, state, min_work, bundle_sealed, creator_device_id) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, x'', ?11)",
@@ -1342,9 +1344,13 @@ pub(crate) fn invite_revoked_in(tx: &Transaction<'_>, invite_id: i64, now_ms: u6
 /// replacement links stay open. Returns the links closed, `None` when none was, in the form the
 /// revoker reports them ([`account::Revocation`]): the single-use ones, and the reusable ones for
 /// the user to replace.
+///
+/// If the manifest is a leave that came from the leaving device itself, the reusable links stay
+/// open ([`crate::leave::links_stay`]); the single-use ones close as said.
 #[allow(clippy::type_complexity)]
 pub(crate) fn links_closed_by_removal_in(tx: &Transaction<'_>, removed: &[Dev], now_ms: u64) -> Result<Option<(Vec<i64>, Vec<account::ReplacedLink>)>> {
     let Some(own) = OwnDevices::load_here(tx)? else { return Ok(None) };
+    let stay = crate::leave::links_stay(tx, &own, removed)?;
     let open: Vec<(i64, Vec<u8>, i64, Option<String>, i64, bool, Option<Vec<u8>>)> = {
         let mut st = tx.prepare(
             "SELECT invite_id, invite_tag, kind, label, expiry_min, access_key_sealed IS NOT NULL, creator_device_id FROM invite WHERE state = 1 ORDER BY invite_id",
@@ -1358,7 +1364,7 @@ pub(crate) fn links_closed_by_removal_in(tx: &Transaction<'_>, removed: &[Dev], 
             Some(c) => arr(&c, "creator_device_id")?,
             None => own.device,
         };
-        if maker != own.device && !removed.contains(&maker) && !own.revoked.contains(&maker) {
+        if (maker != own.device && !removed.contains(&maker) && !own.revoked.contains(&maker)) || (stay && kind == 2) {
             continue;
         }
         let tag: [u8; TAG_LEN] = arr(&tag, "invite_tag")?;
@@ -2099,8 +2105,19 @@ pub fn receive(store: &mut Store, hk: &SyncHashKey, own: &OwnDevices, mem: &mut 
             if mine.get(sync_kind::UNBLOCK).is_some() && mine.get(sync_kind::UNBLOCK) == theirs.get(sync_kind::UNBLOCK) {
                 txn(store, |tx, _| Ok(tx.execute("DELETE FROM sync_mark WHERE to_device = ?1", [&peer[..]])?))?;
             }
+            // M5a §3.4: this device is leaving, and hears for the first time since then what the peer
+            // holds. Of each kind that differs it gets everything there is here, and of the one kind
+            // no digest covers (kind 12): these ops wait, and go also with no link up, where no
+            // list would
+            let leaving = !own.current.contains(&own.device) && crate::leave::unheard(store.conn(), &peer)?;
+            if leaving {
+                let pairs = DIGEST_KINDS.iter().zip(mine.digests.iter()).zip(theirs.digests.iter());
+                let mut differs: Vec<u8> = pairs.filter(|((k, a), b)| a != b && **k != sync_kind::AKS_UPDATE).map(|((k, _), _)| *k).collect();
+                differs.push(sync_kind::REQUEST_DONE);
+                txn(store, |tx, _| crate::leave::heard(tx, &peer, &differs))?;
+            }
             for ((k, a), b) in DIGEST_KINDS.iter().zip(mine.digests.iter()).zip(theirs.digests.iter()) {
-                if a != b {
+                if a != b && (!leaving || *k == sync_kind::AKS_UPDATE) {
                     if *k == sync_kind::AKS_UPDATE {
                         ans.send.extend(resend_aks(store, own, mem, peer, Some((*a, *b)))?);
                     }

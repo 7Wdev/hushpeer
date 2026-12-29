@@ -102,8 +102,15 @@ impl Live {
         }
     }
 
+    /// The round of questions for these tags, which the internet node spaces out.
+    pub(super) fn recovery_round(&mut self, now: u64) -> hp_net::node::NetCmd {
+        let tags = hp_net::tagdir::Tags(self.recovery_tags(now));
+        let (first, busy) = self.search.as_ref().and_then(|s| s.search.as_ref()).map(|s| (s.firsts(), s.busy(now))).unwrap_or_default();
+        hp_net::node::NetCmd::FetchRecovery { tags, first: hp_net::tagdir::Tags(first), busy }
+    }
+
     /// The pieces to ask of the links now.
-    fn recovery_asks(&mut self, now: u64) -> Vec<(u64, Vec<[u8; 8]>)> {
+    pub(super) fn recovery_asks(&mut self, now: u64) -> Vec<(u64, Vec<[u8; 8]>)> {
         match (self.search.as_mut().and_then(|s| s.search.as_mut()), self.recovery.as_ref()) {
             (Some(s), Some(k)) => s.asks(k, now),
             _ => Vec::new(),
@@ -176,6 +183,8 @@ impl Live {
         self.own_source(&r.aks.tag_key, now, rng);
         // the manifest, the set and the asks to the mailboxes, to whom has a session, by their marks
         self.rotate_keys(now, rng);
+        // no session comes about without this manifest and its records, so they are due to nobody
+        self.id_missed.retain(|(_, d, what, _)| *d != DEVICES_UNKNOWN || !matches!(*what, ctype::MANIFEST | ctype::PREKEY));
         for (slot, acc) in &r.mailbox_releases {
             self.send_quiet(acc, ctype::MAILBOX_RELEASE, hp_wire::sync::MailboxRelease { slot: *slot }.encode().map(|p| p.to_vec()).unwrap_or_default(), now, rng);
         }
@@ -186,9 +195,12 @@ impl Live {
         Ok(())
     }
 
-    /// For step 6d: a blob is in the store and in memory. §6.3 steps 4 to 6 start here (the beacon,
-    /// the pull in `r.contacts`' order, the push); none of them is built yet.
-    fn on_restored(&mut self, _r: &account::RestoredV2) {}
+    /// For step 6d: a blob is in the store and in memory. §6.3 steps 4 to 6 start here: the beacon
+    /// and the pull in `r.contacts`' order (`engine::beacon`), and the push (`engine::push`).
+    fn on_restored(&mut self, r: &account::RestoredV2) {
+        self.beacon.restored(r.contacts.iter().map(|(a, _)| *a));
+        self.push.restored();
+    }
 }
 
 /// Every account blocked in the store.

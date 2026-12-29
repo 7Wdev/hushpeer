@@ -415,6 +415,35 @@ impl RelayStore {
             .optional()?)
     }
 
+    /// Every piece filed under `tag` in a recovery bucket and not expired at `now_ms`, as its
+    /// owner's number and its place in that owner's set, the newest owner first. Nobody checks
+    /// whose tags an owner files under, so there may be several (M5a §6.3), and
+    /// [`Self::piece_by_tag`] shows the oldest only.
+    pub fn filed_under(&self, tag: &[u8; 8], now_ms: u64) -> Result<Vec<(i64, u8)>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT b.bucket_id, i.item_id FROM bucket b JOIN item i ON i.bucket_id = b.bucket_id WHERE b.kind = ?1 AND i.tag = ?2 AND i.expires_ms > ?3 ORDER BY b.bucket_id DESC, i.item_id",
+        )?;
+        let it = st.query_map(params![BucketKind::Recovery as i64, &tag[..], now_ms as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut v = Vec::new();
+        for row in it {
+            let (owner, id) = row?;
+            v.push((owner, *id.get(4).ok_or(StoreError::Corrupt("recovery bucket"))?));
+        }
+        Ok(v)
+    }
+
+    /// One piece that [`Self::filed_under`] named for `tag`.
+    pub fn filed_piece(&self, tag: &[u8; 8], (owner, index): (i64, u8), now_ms: u64) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT i.bytes FROM bucket b JOIN item i ON i.bucket_id = b.bucket_id WHERE b.kind = ?1 AND b.bucket_id = ?2 AND i.tag = ?3 AND i.expires_ms > ?4 AND substr(i.item_id, 5, 1) = ?5",
+                params![BucketKind::Recovery as i64, owner, &tag[..], now_ms as i64, &[index][..]],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// The tags of every backup piece held and not expired at `now_ms`, whoever the owner, and
     /// whether it is the first of its set (M5a §6.3: a restorer finds the holder by that one). What
     /// [`Self::piece_by_tag`] answers with a piece.
@@ -466,6 +495,18 @@ impl RelayStore {
         tx.execute("UPDATE totals SET used = used - ?1 WHERE id = 1", [used])?;
         tx.commit()?;
         Ok(n as u32)
+    }
+
+    /// Deletes every bucket, every item and what is noted of the own bundles (M5a §3.4: this device
+    /// left its account). The cap stays.
+    pub fn clear(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM own", [])?;
+        tx.execute("DELETE FROM item", [])?;
+        tx.execute("DELETE FROM bucket", [])?;
+        tx.execute("UPDATE totals SET used = 0 WHERE id = 1", [])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Bytes charged to all buckets of `kind` (M5a §5.4: the mailbox storage against its total
@@ -854,6 +895,33 @@ mod set_tests {
         r.check_invariant().unwrap();
     }
 
+    /// M5a §6.3: a bad mailbox of the account files a set of its own at another one, and moves it to
+    /// the account's tags of the week. Its set is the older one there, and both are found.
+    #[test]
+    fn another_owners_set_under_the_same_tags_does_not_hide_a_backup() {
+        let mut r = store(Q * 4);
+        assert!(put(&mut r, B, (W - 1, 5, [1; 16]), 3, 0xBB));
+        assert!(put(&mut r, A, (W, at(W), [2; 16]), 2, 0xAA));
+        let first = tag(A, W, 0);
+        assert_eq!(r.filed_under(&first, NOW).unwrap().len(), 1);
+        let under = [first, tag(A, W, 1), tag(A, W, 2)];
+        assert_eq!(r.retag_set(B, 5, W - 1, W, &under, NOW, NOW + HOLD).unwrap().map(|h| h.week), Some(W));
+        for (i, t) in (0u8..).zip(&under[..2]) {
+            let filed = r.filed_under(t, NOW).unwrap();
+            assert!(filed.len() == 2 && filed[0].0 > filed[1].0 && filed.iter().all(|f| f.1 == i), "the newest owner first");
+            let bytes: Vec<u8> = filed.iter().map(|f| r.filed_piece(t, *f, NOW).unwrap().unwrap()[0]).collect();
+            assert_eq!(bytes, [0xAA, 0xBB]);
+        }
+        let last = r.filed_under(&under[2], NOW).unwrap();
+        assert_eq!(last.len(), 1);
+        assert_eq!(r.filed_piece(&first, last[0], NOW).unwrap(), None, "another piece's tag");
+        assert_eq!(r.filed_piece(&under[2], last[0], NOW).unwrap().unwrap()[0], 0xBB);
+        // expired, gone, and nobody's
+        assert!(r.filed_under(&first, NOW + HOLD).unwrap().is_empty());
+        assert_eq!(r.filed_piece(&under[2], last[0], NOW + HOLD).unwrap(), None);
+        assert!(r.filed_under(&[0; 8], NOW).unwrap().is_empty());
+    }
+
     /// M5a §5.6: whether an owner's mailbox bucket holds anything unexpired (a released duty is
     /// forgotten once it holds nothing).
     #[test]
@@ -865,6 +933,28 @@ mod set_tests {
         r.put(a, &[1; 16], 0, 10, 1_000, &[1; 100], PutPolicy::Reject).unwrap();
         assert!(!r.bucket_empty(BucketKind::Mailbox, A, 999).unwrap());
         assert!(r.bucket_empty(BucketKind::Mailbox, A, 1_000).unwrap(), "expired at its expiry");
+    }
+
+    /// M5a §3.4: a leave deletes every bucket, of every kind, what is noted of the own bundles, and
+    /// the total; the cap and
+    /// the invariant stand, and the store still takes items.
+    #[test]
+    fn clear_deletes_every_bucket() {
+        let mut r = store(100_000);
+        for (kind, owner) in [(BucketKind::Mailbox, A), (BucketKind::Carried, &b""[..]), (BucketKind::Hold, &[7; 8][..])] {
+            let b = r.ensure_bucket(kind, owner, 10_000).unwrap();
+            assert!(matches!(r.put(b, &[1; 16], 0, 1, 2, &[9; 50], PutPolicy::Reject).unwrap(), PutOutcome::Stored { .. }));
+        }
+        assert!(put(&mut r, A, (W, NOW, D1), 3, 0), "a backup kept for an owner");
+        r.apply(&[RelayOp::PutOwn(OwnRow { item_id: [1; 16], written_ms: 1, given_ms: 5, copies: 1, handed_on: false, place: 0 })]).unwrap();
+        r.clear().unwrap();
+        let rows: i64 = r.conn.query_row("SELECT (SELECT count(*) FROM item) + (SELECT count(*) FROM bucket) + (SELECT count(*) FROM own)", [], |x| x.get(0)).unwrap();
+        assert_eq!((rows, r.totals().unwrap()), (0, (0, 100_000)));
+        r.check_invariant().unwrap();
+        r.clear().unwrap();
+        let b = r.ensure_bucket(BucketKind::Carried, b"", 10_000).unwrap();
+        assert!(matches!(r.put(b, &[1; 16], 0, 1, 2, &[9; 50], PutPolicy::Reject).unwrap(), PutOutcome::Stored { .. }));
+        r.check_invariant().unwrap();
     }
 
     /// A cap set later: a larger one lets more in, one below what is stored deletes nothing and
