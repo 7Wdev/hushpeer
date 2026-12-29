@@ -23,7 +23,8 @@ The joiner, from an empty state, for one direction of one link:
   - msg_seq is not checked between messages (Q-RP-5): it says only which parts belong together;
   - a message that is whole is refused if its size isn't its type's (Hello 33, Proof 49, Offer 98,
     Answer 37 with setup_len 0 or 7 213 with setup_len 7 176; REINTRO_MSG_MAX 7 213, Q-RP-4) or its
-    ver isn't 01. The setup inside an Answer is not parsed here.
+    ver isn't 01, or an Offer's ObjectRef breaks §7.4 (object_key all zero, piece_count outside
+    1..=MANIFEST_OBJECT_PIECES_MAX = 14). The setup inside an Answer is not parsed here.
 Nothing on this channel closes the link (Q-RP-6): a refusal ends the handshake on that link.
 """
 
@@ -45,6 +46,7 @@ NAMES = {HELLO: "Hello", PROOF: "Proof", OFFER: "Offer", ANSWER: "Answer"}
 SIZES = {HELLO: (33,), PROOF: (49,), OFFER: (98,), ANSWER: (37, 7213)}
 SETUP_CONTACT_LEN = 7176
 REINTRO_MSG_MAX = 7213
+MANIFEST_OBJECT_PIECES_MAX = 14     # M5a §7.5
 ANSWER_PARTS_MAX = -(-REINTRO_MSG_MAX // PART_DATA)     # 8
 BODY_VER = 0x01
 
@@ -72,6 +74,10 @@ def split(msg_type, msg_seq, body):
 def check_whole(msg_type, body):
     if len(body) not in SIZES[msg_type] or body[0] != BODY_VER:
         raise Refused("size or ver")
+    if msg_type == OFFER:
+        # ver ‖ mac_R (32) ‖ ObjectRef: object_key (32, not zero) ‖ object_hash (32) ‖ piece_count (1..=14), §7.4
+        if not any(body[33:65]) or not 1 <= body[97] <= MANIFEST_OBJECT_PIECES_MAX:
+            raise Refused("ObjectRef")
     if msg_type == ANSWER:
         setup_len = int.from_bytes(body[33:37], "big")
         if setup_len != len(body) - 37 or setup_len not in (0, SETUP_CONTACT_LEN):
@@ -166,7 +172,8 @@ def refusal_cases():
     A = answer_body(pattern("setup", SETUP_CONTACT_LEN))                 # 7 213 B, 8 parts
     a = split(ANSWER, 1, A)
     hello = u8(BODY_VER) + pattern("hello", 32)
-    offer = u8(BODY_VER) + pattern("offer", 97)
+    offer = handshake_bodies()["handshake_with_setup"]["offer"]          # a valid ObjectRef (orch, 2026-12-29)
+    with_count = lambda c: offer[:97] + u8(c)
     short = answer_body(b"")
     P = lambda t, s, i, n, d: frame(part_body(t, s, i, n, d))
     A_data = [A[i * PART_DATA:(i + 1) * PART_DATA] for i in range(8)]
@@ -202,6 +209,11 @@ def refusal_cases():
         ("unknown_ver", "a Hello whose ver is 02", split(HELLO, 0, u8(2) + hello[1:])),
         ("wrong_size_hello", "a Hello of 34 B", split(HELLO, 0, hello + b"\0")),
         ("setup_len_wrong", "an Answer of 37 B with setup_len 7 176", split(ANSWER, 1, short[:33] + SETUP_CONTACT_LEN.to_bytes(4, "big"))),
+        ("offer_piece_count_0", "an Offer whose ObjectRef has piece_count 0", split(OFFER, 1, with_count(0))),
+        ("offer_piece_count_15", "an Offer whose ObjectRef has piece_count 15, one over MANIFEST_OBJECT_PIECES_MAX",
+         split(OFFER, 1, with_count(MANIFEST_OBJECT_PIECES_MAX + 1))),
+        ("offer_object_key_zero", "an Offer whose ObjectRef has an all-zero object_key",
+         split(OFFER, 1, offer[:33] + bytes(32) + offer[65:])),
         ("other_frames_between", "a route-channel control frame and a keep-alive frame between parts of an Answer",
          a[:4] + [frame(u8(0x01) + u8(0x07) + bytes(6)), u8(FRAME_VER) + u8(0x01) + u8(0) + u16(0) + bytes(CAP_M)] + a[4:]),
     ]
@@ -310,6 +322,9 @@ def tests():
         "wrong_size_hello": ("refused", 0, []),
         "setup_len_wrong": ("refused", 0, []),
         "other_frames_between": ("whole", [ANSWER]),
+        "offer_piece_count_0": ("refused", 0, []),
+        "offer_piece_count_15": ("refused", 0, []),
+        "offer_object_key_zero": ("refused", 0, []),
     }
     fails = 0
     cases = refusal_cases()
