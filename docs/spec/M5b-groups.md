@@ -1,12 +1,19 @@
 # M5b spec: groups (`hp-group`)
 
-**Status: first draft, 2026-12-29, for review. Nothing is approved and no code is written.** Drafted by a Cloud helper from `docs/briefs/M5b-groups.md` (orch), on `main` a9c430e2.
+**Status: second draft, 2026-12-30, for review. Nothing is approved and no code is written.** Drafted by a Cloud helper from `docs/briefs/M5b-groups.md` (orch), on `main` a9c430e2.
+
+**What is new since the first draft (6018dad6),** from orch's review (issue #1, 8198191634 to 8199920368):
+- No member can learn a writer's address: a device sends and fetches by way of its own anchor only (§1.5, rule 7).
+- §1.6 says what the *time* of messages gives away, and §1.2 has the times for more phones that are asleep.
+- The rules for operations at the same moment are new (§6.3), and simpler: no `Seen`, no `Cut`, no `Checkpoint`.
+- A first message can't be made a weapon (§5.3). Relays aren't told which tags are a group's (§3.3).
+- Two more questions for the owner (§13, 11 and 12).
 
 **How to read it.** §1 is point 1 of the brief, how a message reaches a group over the internet. It stands by itself and is decided first. Everything after it is a proposal that rests on §1's pick; §2.3 says what changes if another way is taken.
 
 **What the numbers are.**
 - *Measured* are only the parts the project had before: stamps, signatures and setups (M4c A6, A8; M5a §6.3) and DHT lookups (`docs/spikes/dht-punch.md`).
-- *Modelled* are the times of §1 and the attacks of §6.4, in small Python programs (`docs/reports/group-models/`). **They aren't `hp-sim`, which the brief asks for:** its internet is an oracle without anchors, so it can't tell the ways apart today. Step 1 of §12 changes that.
+- *Modelled* are the times of §1, orch's numbers in §1.6 and the rules of §6.4, in small Python programs (`docs/reports/group-models/`). **They aren't `hp-sim`, which the brief asks for:** its internet is an oracle without anchors, so it can't tell the ways apart today. Step 1 of §12 changes that.
 - *Calculated* is all the rest.
 - **Stamps** are given for the S24 (0.07 s each on 4 cores, 0.005 s with its GPU) and for 2018 chips (0.185 s at the fast end, 0.385 s at the slow end, both without a GPU).
 - A "member" has two devices unless it says otherwise, as in the brief.
@@ -23,12 +30,13 @@ Each of these is a deviation to be approved with the spec and then written into 
 | W2 | §10.2: sender keys for every group | Up to `GROUP_PAIRWISE_MAX` (24) devices: the ordinary sessions, as in a 1:1 chat. More: sender keys (§5) | It costs a small group nothing more over the internet, and it's stronger: post-quantum sender authentication, healing with every answer, no signature |
 | W3 | §10.2: pairwise sessions "are created from manifests exchanged through the group log" | Members who aren't contacts have no address for each other today: a device tag needs the account's `tag_key`, which only contacts get. The address comes from the group's secret (§3), and the reader sets up the session (§5.3) | Otherwise the sessions can't exist, or strangers get a key that contacts have |
 | W4 | §10.2: mailboxes get the `group_tag_key` and learn "how much traffic its owner's groups carry, and nothing else" | A mailbox gets a key that is good for its owner alone (§3.3) | With one key for all, a mailbox that serves two members sees that they share a group, and can test every neighbour for it |
-| W5 | §10.1: three rules for operations at the same moment; "a tie goes to the lower hash" | §6.3 | Under the rules as they stand, somebody who has left, was removed or has given the group away can go on acting in it (§6.4) |
+| W5 | §10.1: three rules for operations at the same moment; "a tie goes to the lower hash" | §6.3 | Under the rules of HLD, somebody who has left, was removed or has given the group away can go on acting in it (§6.4) |
 | W6 | §10.1: an operation is signed with the device's DSK | With a key made for this group alone (§6.1) | A DSK signature proves to anybody that this account was in this group (brief, point 13) |
 | W7 | §10.4: `RotateSecret` has no row; `Leave` changes no key; no operation says that a device was revoked | §4, §6.2 | Somebody who leaves could go on reading, and a stolen device could go on acting |
 | W8 | §10.4: a cut-off is a counter for each member | For each device, on a counter that never starts again (§6.5) | A member has up to 8 devices, and chains change every week |
 | W9 | §10.5: a newcomer gets the log and the manifests | The state, and manifests only of those who write (§7.1) | 8.4 MB of manifests and prekeys for 250 members |
-| W10 | §10.4: `TransferOwner` by the owner alone | Under a key that needs the passphrase, accepted by the new owner, and final once more than half of the members have seen it (§6.6) | A thief with an unlocked phone could give the group away. And two transfers by one owner can't be told apart by a hash that the forger chooses |
+| W10 | §10.4: `TransferOwner` by the owner alone | Under a key that needs the passphrase, accepted by the new owner, and each app keeps the first one that it got (§6.6) | A thief with an unlocked phone could give the group away. And two transfers by one owner can't be told apart by a hash that the forger chooses |
+| W11 | A sender goes to the relay that answers for a tag (M4 §6.1) | In a group only the user's own anchor goes there (§1.5) | Every member knows everybody's tags, could announce itself under them, and would get the address of all who write |
 
 Unchanged: the roles and the table of §10.4, 250 members, no history for newcomers, no automatic successor, the content types of the 1:1 chat, every constant of HLD §17.
 
@@ -70,18 +78,28 @@ Unchanged: the roles and the table of §10.4, 250 members, no history for newcom
 | **b** | 7 KB | **5.9 MB for each message** | the same, and one relay has the list of all others | the same |
 | **c** | 3 KB | 168 KB | **all 500 devices with their addresses,** at each of the 3 relays | an ordinary tag |
 | **d** | 5 KB | 3 KB | as (a) | as (a) |
-| **e** | 140 KB | 8 KB | **one device, and nothing that ties it to another** | ordinary tags |
+| **e** | 140 KB | 8 KB | **one device by its tag.** One that serves two members can tell by the time (§1.6) | ordinary tags |
 | **f** | 3.5 MB | 8 KB | the same | the same |
 
 **What the model leaves out:** loss, slow uplinks, a relay's caps, direct links between contacts (they make (e) and (f) faster and cheaper), and links that are already there. It takes a tenth of what a device believes about who is on to be wrong. In (d) a member has links to 4 others on average.
 
+**(e) and (f) with the cure for the addresses** (§1.5, rule 7), which the table above doesn't have yet: each bundle and each ack waits 0.2 to 2 s more at the user's own anchor. And with more phones that are believed to be on and aren't, since the system has put them to sleep. S24 / slow end of 2018, 200 runs each (`hand_on2.py`):
+
+| Believed on, but off | 5 members (f) | 30 members (e) | 250 members (e) |
+|---|---|---|---|
+| 1 in 10 | 2.7 / 3.8 s | 8.0 / 12.0 s | **12.7 / 21.6 s** |
+| 3 in 10 | 2.8 / 4.6 s | 13.3 / 18.1 s | **22.4 / 32.2 s** |
+| 5 in 10 | 2.9 / 5.0 s | 19.4 / 26.4 s | 37.0 / 48.1 s |
+
+So with (e) it's how well a device knows who is on that decides the time, more than the stamps do. *How many are asleep on real phones hasn't been measured.*
+
 ### 1.3 The pick: (f) for small groups, (e) for the others
 
-- **Security first.** With (a) to (d) somebody outside can see that a group exists, how large it is, or who is in it. With (e) and (f) every bundle looks like one of a 1:1 chat, to relays, mailboxes, carriers and the DHT.
+- **Security first.** With (a) to (d) somebody outside can see that a group exists, how large it is, or who is in it. With (e) and (f) every bundle looks like one of a 1:1 chat, to relays, mailboxes, carriers and the DHT. *What is left is the time, §1.6.*
 - **(c) is by far the fastest, and the worst:** three strangers would have the list of all members' addresses, for every group and every day. (b) lets one message cost a relay 5.9 MB, which is also a weapon.
 - **The price** is one stamp for each device, once in the whole group instead of once in all, and some seconds. In a group of 250 the sender makes about 20 of them, and everybody else one for each message on average; the busiest device made 44 in the median run.
-- *For everybody's battery:* a group of 250 with 1 000 messages a day costs each member's device about 1 000 stamps a day: 70 s on the 4 cores of an S24, 5 s with its GPU, 6.4 min at the slow end of 2018. A device that is paused by HLD §7.4 (battery below 20 %, battery saver) passes nothing on.
-- **The limit between the two is `GROUP_PAIRWISE_MAX` = 24 devices.** There (f) takes the sender at most 23 stamps, 1.6 s on the S24 and 8.9 s at the slow end of 2018.
+- *For everybody's battery:* a group of 250 with 1 000 messages a day costs each member's device about 1 000 stamps a day: 70 s on the 4 cores of an S24, 5 s with its GPU, 6.4 min at the slow end of 2018. Stamps aren't all of it: each message passed on also wakes the radio. The lookups and dials are the anchor's, over the one link that the device has anyway. *The battery has to be measured on a phone (G17).* A device that is paused by HLD §7.4 (battery below 20 %, battery saver) passes nothing on.
+- **The limit between the two is `GROUP_PAIRWISE_MAX` = 24 devices.** There (f) takes the sender at most 23 stamps, 1.6 s on the S24 and 8.9 s at the slow end of 2018. *Orch: yes.*
 
 ### 1.4 On a mesh without internet
 
@@ -94,10 +112,29 @@ HLD §10.2's one bundle is right there, above all over Bluetooth. A shared tag f
    - An arc and not a list, so two devices whose view of the members differs still leave nobody out that either of them knows.
    - *Believed to be on:* it acknowledged something in the last hour.
 3. **Those who seem to be off** come in a second round, after everybody else, with their mailboxes' tags in the slots (§3.3).
-4. **The ack** is the ordinary one (M1b §6.7). A paused device doesn't ack a bundle with an arc until it has served it. If nothing comes in `GROUP_HAND_WAIT` (5 s), the arc goes to another device in it.
+4. **The ack** is the ordinary one (M1b §6.7), made with a random key for each pair of devices that is told in their session. So no third member can clear away others' copies. A helper without a session with the receiver sends without an ack. A paused device doesn't ack a bundle with an arc until it has served it. If nothing comes in `GROUP_HAND_WAIT` (5 s), the arc goes to another device in it.
 5. **An arc is good for 60 s** after the message's `sent_ms`. Whoever gets it later, from a mailbox say, serves nobody.
 6. **What is still missing** (a helper went off, or a changed app took an arc and did nothing): §5.5. Which devices help is drawn anew by each message's hash, so a bad member can hold up a part of one message, never the same people again and again.
-7. **Never a direct link to a member who isn't a contact,** in either direction: no presence, knock or punch, only by way of anchors. Nor is anybody asked who says that they hold something for a group's tag (M4 §6.1, `claude/review-collect`): a device collects from its own anchors and mailboxes. A test lists every place that opens a link.
+7. **A device never goes anywhere itself for a group,** and never to a member who isn't a contact.
+   - *Why:* every member can work out everybody's inbox tags. So Mallory could announce herself under all of them, and each writer and helper would come to her with its address. An operation or a manifest with her relay in it would bring all devices of the group (orch, 8198191634, point 1).
+   - **It hands each bundle to its own anchor, and that one looks for the tag and goes there.** The same for all that it fetches: operations, manifests, `ObjectRef`s. That is train 5's common piece for 1:1 chats, *"take it there"* (8199698247, 8199861527), and groups wait for it. A relay that has shown a valid `RelayHello` counts against none of its limits, or a chat would stop.
+   - The anchor hands a bundle to several of those that answer, not only to the first, so somebody who takes it and says nothing stops nobody.
+   - **Without an anchor just now it waits for one.** It doesn't go itself, however long that takes.
+   - It collects from its own anchors and mailboxes alone (M4 §6.1, `claude/review-collect`). No presence, knock or punch. A test lists every place that opens a link.
+   - *Price:* some seconds (§1.2), and the user's own anchor sees that this client sends to 8 to 23 tags at one moment, and to which.
+
+### 1.6 What the time gives away
+
+The tags differ, but the bundles of one message come within seconds of each other. **A relay or mailbox that serves two members of a group can notice that they belong together,** by watching for a while. Orch's numbers, from a model with both reached within 15 s:
+
+| Messages a day in the group | Pairs of one group that stand out from strangers |
+|---|---|
+| 5 | 99 % after one day |
+| 20 and more | all after one day |
+
+- With 2 000 relays and 250 members, 46 % of a member's places at relays have another device of the group beside them. With fewer relays it's more.
+- *It stays better than (a) to (d):* the DHT shows nothing, no single party has the list, and it takes watching instead of one look.
+- **Hiding the time is the mixnet's work (M8).** Holding each bundle back by minutes would do it now, and nobody wants to chat like that. This draft leaves it as a stated limit, and question 1 to the owner says it.
 
 ---
 
@@ -114,7 +151,7 @@ Group calls, any UI, old messages for newcomers, more than 250 members, a shared
 
 ### 2.3 If another way of §1 is taken
 
-With a shared tag (a to d), §3 becomes HLD §10.2's one key, §5.1 falls away, and §8's table gets a line for each party that then sees the group. §4 to §7 hold as they are.
+With a shared tag (a to d), rule 7 of §1.5 is needed all the same. §3 becomes HLD §10.2's one key, §5.1 falls away, and §8's table gets a line for each party that then sees the group. §4 to §7 hold as they are.
 
 ---
 
@@ -150,7 +187,7 @@ cover             = as M1b §6.7, a new kind 6, with secret = inbox_key and ctx 
 - **Group messages are acknowledged,** since each bundle has one receiver. So a mailbox and the carriers drop them, unlike in HLD §8.4.
 - **A share of its own:** groups take at most a quarter of an owner's 100 MB, and one group at most half of that. So no group pushes out what contacts write.
 - **What stops one member from filling them:** a bundle for each device costs its writer a stamp, unless others pass it on. They do that for one device for at most `GROUP_RATE` (60 messages in 10 min, 1 000 a day). Beyond it the writer has to serve all by itself: 24 000 messages of a full 12.5 MB share for 249 members are 6 million stamps, about 5 days on an S24.
-- Anchors hold group bundles as others, within the client's 256 KB, but **a bundle for a group's tag goes before one for an ordinary tag.** The client marks such tags in `Register`. *Price:* the anchor sees that a tag is a group's, and not which. *For orch:* is that worth it?
+- Anchors hold group bundles as others, within the client's 256 KB, and **one tag gets at most a quarter of these.** So a lively group fills only its own share, and no relay is told which tags are a group's (orch, 8198191634).
 
 ---
 
@@ -209,6 +246,7 @@ A device needs a session with everybody it writes to. For 498 devices, all stran
 **A first message in a group of 250 strangers** is readable by 95 % of those who are on after about 25 s on an S24 and 90 s at the slow end of 2018 (calculated: the notice, one setup, 166 keys). Later ones take §1's time.
 
 - A newcomer sets up with those who wrote in the last 30 days, in that order. With 30 such members: 1 200 stamps, 84 s on the S24, 7.7 min at the slow end of 2018, in the background. **So joining costs the newcomer and not the group,** and joining and leaving again and again is no weapon.
+- **A notice could be one:** a member with a changed app who links new devices again and again makes 498 devices do 20 stamps each time (orch's question). So a device answers at most 2 notices of one account in a day, and `GROUP_SETUPS_DAY` (30) in all groups together: at most 600 stamps, 42 s on the S24 and 3.9 min at the slow end of 2018. Whoever is over that waits for the writer, who then pays by step 4.
 - A writer keeps its chain as it stood when it learned of an `Add` until the newcomer has asked, so a newcomer reads from its joining on, and nothing before.
 
 ### 5.4 Who counts
@@ -235,7 +273,8 @@ A message is taken if its device belonged to a member in the receiver's state, w
 - About 5.5 KB. `group_id` is the hash of the first one (`Create`), so nobody can make another log for the same group.
 - **The key is made for this group by each device** (Ed25519 + ML-DSA-65, as the DSK). Which account it belongs to is said in sessions only. So members are sure of each other, by post-quantum means, and what a member shows an outsider could have been made up by anybody (point 13).
   - The adder tells a newcomer all of these keys as hashes. Each member's device then says its own in its own session. If the two differ, the app says that the one who added you gave you a false list.
-- **How it travels:** one bundle with the hash and an object key, over the way of §1, for one stamp. The operation itself is fetched as one piece (two with long cut-offs) from its author's anchors (as M5a §6.3), without a stamp, or from any member who has it. Whoever has a direct link gets it there.
+- **How it travels:** one bundle with the hash and an object key, over the way of §1, for one stamp. The operation itself is fetched by the user's own anchor (§1.5, rule 7), as one piece (two with long cut-offs), from its author's anchors (as M5a §6.3), without a stamp, or from any member who has it. Whoever has a direct link gets it there.
+- **The hash** covers everything but the key and the signature, and the signature covers the hash. So a newcomer can check the whole graph without them (§7.1).
 
 ### 6.2 New operations beside HLD §10.4
 
@@ -243,59 +282,111 @@ A message is taken if its device belonged to a member in the receiver's state, w
 |---|---|---|
 | `Devices { manifest_version, manifest hash, ObjectRef, removed }` | every account, for itself | a device was linked, revoked or restored. The manifest carries the account key's signature |
 | `RotateSecret { hash }` | owner, admins; the account in the case of §4; anybody after 24 h | §4 |
-| `Accept`, `Seen` | the new owner; everybody | §6.6 |
+| `Accept` | the new owner | §6.6 |
 | `SetTimer` | owner, admins | §5.4 |
-| `Checkpoint { state hash }` | owner | §6.7 |
 
 `Remove`, `Mute` and `SetPolicy` carry cut-offs (§6.5). An `Add` may name up to 16 accounts.
 
-### 6.3 Operations at the same moment (point 8)
+### 6.3 Which operations count (point 8)
 
-The state is a function of the set of operations and of nothing else, so whoever has the same set has the same state. *Concurrent* means that neither has the other among its ancestors.
+*New in this draft.* It takes orch's text (`docs/reports/M5b-levels.md` §3 on `orch/ref-sessions` 9223857) and changes it where §6.4 shows that it failed. The idea is kept: levels, one settled after the other.
 
-1. **Park** an operation until all its parents are here, its signature holds, and its key is the author's.
-2. **Order:** by (depth, hash), as ALGORITHMS §13.
-3. **Rank:** what the author was in the state made by the operation's own ancestors. 0: `Create`, `Devices`, `Leave`. 1: the owner. 2: an admin. 3: a member.
-4. **Go through the ranks from 0 to 3,** each in the order of 2. An operation *stands* if its author had the right to it in the state made by **those of its ancestors that stand** (rank 0: by all of them), and none of these is so. Transfers by one owner are settled before this (§6.6).
+**Words used**
+- An operation *has seen* another one if that one is among its parents, or their parents, and so on. Two operations are *beside* each other if neither has seen the other.
+- An operation *about* X: `Add(X)`, `Remove(X)`, `Mute(X)`, `Unmute(X)`, `SetRole(X, …)`, and X's own `Leave`.
+- An *act against* X: `Remove(X)`, `Mute(X)`, `SetRole(X, member)`. A *promotion* of X: `SetRole(X, admin)`. An operation *gives* if it's an `Add` or a promotion.
+- The *last* ones of some operations: those that none of the others has seen.
 
-| It is void if a concurrent operation that stands | |
-|---|---|
-| is `Devices` of the same account and revokes its device | the thief of a phone |
-| is `Leave` of its author | who has left |
-| removes, demotes or mutes its author | as HLD |
-| is the author's own `TransferOwner`, for what only an owner may do | who gave the group away |
-| is the owner's and sets the role of the same target, and this one is an admin's `Remove`, `Mute` or `SetRole` | the owner's word on a person stands above an admin's |
-| closes adding for members, and this one is a member's `Add` | |
-| removes the same account, or is its `Leave`, and this one is an `Add` | as HLD |
-| is a `Mute` of the same account, and this one is an `Unmute` | the safer one, as with blocks (M5a §4.2) |
-| is a `Leave` of the account that this one makes the owner | the old owner stays |
-| is a `Checkpoint` | §6.7 |
+An operation waits until all its parents are here, its signature holds and its key is the author's.
 
-5. If a `Remove` or `Mute` stands only after an `Add` or `Unmute` that it voids, that one goes on a list of void ones and step 4 begins again. The list only grows, so this ends.
-6. **Apply** what stands, in the order of 2. A `SetRole` to admin counts as an `Add` too, if the target was a member for its author. An `Add` past 250 has no effect. Of two `SetProfile` or `SetPolicy` the later one counts. An owner's `Leave` has no effect.
+**1. Reigns.** The first reign starts with `Create`, and its owner is the author of that.
+- A reign ends with an `Accept` whose offer (`TransferOwner`) is by the reign's owner, has seen the reign's start, and names the author of the `Accept`, which has seen the offer. **Of all these the app takes the first one that it got.** The next reign starts there, and its owner is that author. An `Accept` of the same offer from another device of that author is the same start.
+- All other offers and `Accept`s have no effect.
+- The *reign of an operation* is the last one whose start it has seen. For an `Accept` that is a start, it's the one that it starts.
 
-`Devices` can't be undone by anybody, and a `Leave` only by the revocation of the device that made it.
+**2. These always stand:** `Create`, `Devices`, `Leave`, `TransferOwner`, `Accept`. A `Leave` written by the owner of its reign has no effect.
 
-- **If the removing operation is void itself,** it voids nothing. An admin can't act against an admin, so "A removes B while B removes C" ends with rank: the owner first, then admins, then members.
-- **Different operations to different members:** both reach everybody in the end, since each names its parents, and then they are concurrent.
-- **What that costs honest people:** if the owner removes an admin while the two can't reach each other, everything that this admin did in the meantime is undone, for two weeks if need be. *People that were let in that way aren't thrown out in silence:* they show as join requests, and any admin takes them again with one tap.
+**3. The level of any other operation** is 1 if its author is the owner of its reign. Otherwise rule 6 says what the author was, from the standing operations that it has seen, in its reign: an admin 2, a member 3. Anybody else has no right to it.
+
+**4. An operation stands** if its author had the right to it and nothing in rule 5 makes it void.
+- Nobody has a right to an operation about themself, other than `Leave`.
+- *Level 1:* everything.
+- *Level 2:* `Add`, `SetPolicy`, `SetProfile`, `SetTimer`. And a promotion, `Remove`, `Mute` and `Unmute`, if the target was neither owner nor admin by what the operation has seen. Whether the target was in the group isn't asked.
+- *Level 3:* `Add`, if by what it has seen members may add.
+
+**5. It is void if**
+- **(a)** a `Devices` of its author's account revokes its device and hasn't seen it, unless it's settled;
+- **(b)** at level 2 or 3, it gives and a `Leave` of its author is beside it, unless it's settled;
+- **(c)** at level 1, its reign has ended and the offer that ended it hasn't seen it;
+- **(d)** at level 2 or 3, an act against its author stands beside it, comes from a level above (1 is above 2, 2 above 3), and counts;
+- **(e)** at level 3, a `SetPolicy` that closes adding for members stands beside it.
+
+*Settled* against that `Devices` or `Leave` is an operation if somebody above has drawn a line after it: something has seen the operation and not the `Devices` or `Leave`. At level 1 that is the offer that ended its reign. At levels 2 and 3 it's an act against its author that stands, comes from a level above, and counts.
+
+*An act counts* if it's of level 1. One of level 2 against X counts unless one of these is beside it:
+- a standing operation of level 1 about X;
+- a standing promotion of X, except one of level 2 that itself has a standing operation of level 1 about X beside it;
+- a reign that X began or gave away: its offer hasn't seen the act, and the act hasn't seen its start.
+
+**6. A person X,** from a set of standing operations and a reign:
+- **(a)** The reign's owner is in, the owner, and not muted. That's all.
+- **(b)** *Start.* If X was the owner of an earlier reign: in and an admin, and only operations that have seen the end of X's last reign go into (c). Otherwise: out.
+- **(c)** Take the operations about X, without a `Leave` that X wrote as the owner. Drop those of level 2 that have one of level 1 beside them. *Then* drop each `Remove` and `Mute` of level 2 that has a remaining promotion beside it. The rest is used below. A `Leave` has no level and is never dropped here.
+- **(d)** *In or out:* the last ones of `Add`, promotion, `Remove` and `Leave`. Out if a `Remove` or `Leave` is among them, else in. If there are none: as the start.
+- **(e)** *Admin:* of the `SetRole`s that have seen every remaining `Remove` and `Leave`, the last ones. An admin if all of them are promotions. If there are none: as the start if no `Remove` or `Leave` remains, else a member.
+- **(f)** *Muted:* of the `Mute`s and `Unmute`s that no remaining `Remove` or `Leave` has seen, the last ones. Muted if a `Mute` is among them.
+- **(g)** *Full:* if more than `GROUP_MAX_MEMBERS` are in, the owner and all admins stay, then members by the smallest (depth, hash) of the remaining `Add`s and promotions of each. The others are out for every rule, and wait as join requests.
+
+**7. Settings.** Each field for itself, from the last operations that name it: for who may write and who may add, the stricter value if any of them has it; the shortest timer; name, picture and description from the one with the largest (depth, hash).
+
+**8. The state** is rules 6 and 7 for all standing operations and the last reign.
+
+**The order of work:** the reigns; then levels 1, 2 and 3, and within each those first that others have seen. Nothing in a level needs a later one: at level 1 nobody's role is asked, and a member's `Add` makes nobody an admin.
+
+**What a device has to keep beside the log** is one thing: for each reign, which `Accept` came first. It goes with the state to a linked device, to a newcomer and from a door. Everything else follows from the set of operations.
+
+**What it costs honest people**
+- If the owner removes an admin while the two can't reach each other, what that admin did meanwhile is undone, for two weeks if need be. *People who were let in that way aren't thrown out in silence:* they show as join requests, and any admin takes them again with one tap.
+- What an owner did after making an offer is void once it's accepted. So the new owner's app writes again what it had seen of that.
+- **A `Leave` can't be taken back.** Whoever steals an unlocked phone can leave its groups, and somebody has to add the account again. The owner can't be made to leave.
+- **Two devices of one owner that promote and remove the same person at once:** out, and after a new `Add` a member and no admin.
 
 ### 6.4 Tried
 
-Both sets of rules in a small model: HLD §10.1 with ALGORITHMS §13 as I read them, and §6.3. *A changed app writes an operation with old predecessors:*
+*In a small model (`docs/reports/group-models/reigns.py`), not in `hp-group`.* The histories that broke the first draft are orch's (issue #1, 8198191634 and 8198660490).
 
-| Attack | HLD's rules | §6.3 |
-|---|---|---|
-| an admin leaves, and later removes a member | works | fails |
-| an admin removes another one, dated before that one's promotion | works | fails |
-| the owner of before makes a second transfer, with a hash that is lower | works | fails |
-| the owner of before removes an admin, dated before the transfer | works | fails |
-| an admin's revoked phone removes a member | works | fails |
-| a member adds somebody, dated to when members could | works | fails |
-| a removed admin adds a helper, makes it an admin, and the helper acts | works | fails |
-| a revoked phone does the same | works | fails |
+**What fails under orch's text of 9223857.** The shortest histories, run in the reference's own model, reading `decided_out`:
 
-Then 20 000 random groups (8 accounts, 2 devices each, partitions, up to 120 operations), with about 45 000 late operations by people who had lost the right, and the same by way of a hidden helper where one could be made: **none changed the state, and there was always exactly one owner.** 300 of the sets, taken in 3 random orders each, gave the same state each time. *Not in the model:* `Checkpoint`, `RotateSecret`, group links, the limit of 250. HLD says nothing about a revoked device or a `Leave`; "works" there means that no rule stops it.
+| # | What happens | Orch's text | §6.3 |
+|---|---|---|---|
+| H1 | One device of the owner removes admin A. Beside it the other gives the group to D, whom A had added; D accepts | **two outcomes,** each agreeing with itself | D is the owner |
+| H2 | O gives the group to D, D gives it back | **no end:** following the transfers goes round for ever. And by 3(d) O could never act as the owner again | O is the owner and acts |
+| H3 | O offers it to D, then to E, who accepts. Much later D accepts the old offer | D takes the group from E, also after E has removed D | E stays |
+| H4 | O gave it to D, who removed and cut O. O revokes the phone that made the offer, dated back | **O is the owner again** | D stays |
+| H4b | O to D to E. D leaves, dated back to before the `Accept` | **O is the owner again,** E a member | E stays |
+| H5 | The new owner demotes the old one, or removes them and somebody adds them again | an admin for ever | a member |
+| H6 | An admin removed V and added Y, and is then removed and cut. They revoke a device of theirs, or leave, dated back | by the revocation V is back in and Y out, by the `Leave` Y is out | nothing changes |
+| H7 | Somebody who is muted becomes the owner | a muted owner | not muted |
+| H8 | X is muted; A removes X while the owner promotes X | text and model differ: "in S" would unmute X, the model doesn't | X is a muted admin |
+| H9 | D was removed once, while adding Z. Years later D becomes the owner | text and model differ on whether Z is in | Z stays out |
+| H10 | The owner's two devices promote and remove X and Y; two members add them again; X and Y remove these two members | **two outcomes** | one: X and Y are members and can't remove anybody |
+
+**`Cut` isn't needed any more.** An owner's `Remove` of somebody who is out already does the same: it stands beside everything of theirs that it hasn't seen, and by 5(d) that is void.
+
+**The rules in the model**
+- 32 cases, among them H1 to H10 and the attacks on the first draft: all as they should be.
+- 12 000 random histories (5 accounts with 2 devices, 9 operations after the start, parents from anywhere in the log). In the 11 049 that were small enough, *every* set of standing operations was tried: **exactly one agrees with itself, and it's the one that the order of work finds.** Always one owner, who is in. Nothing void changes anything.
+- *26 264 times* an owner of before made an offer, had it accepted and revoked a device, all dated back: never the owner again.
+- *29 314 times* somebody whom the owner had removed wrote up to three operations, dated back, alone or by way of a helper, a `Leave` and `Devices` among them: nothing changed.
+- **Beside the reference's model:** 4 500 histories without transfers and revocations. The two differ in about 1 of 60. With three changes taken back (rule 6(e) "have seen every", 5's *settled*, and a promotion that has itself lost), 4 498 are the same. In the other two an admin's role hangs on a member's `Add`, which is what 6(e) cures as well.
+
+**What still works for somebody with a changed app**
+- **An admin who has *left*, and wasn't removed,** can go on removing and muting members with old parents, and can take back what they did. It ends when the owner removes them. *So the owner's app writes that `Remove` by itself* when it sees an admin's `Leave`, and shows what came late.
+- An admin can add and remove as many as they like until the owner acts.
+- **An open offer can be accepted at any time,** by its target alone, also after the owner has removed them. To withdraw it the owner offers the group to themself and accepts, which ends the reign. The owner's app does so before it removes somebody who has an open offer. *The random search left this case out; withdrawing is one of the 32 cases.*
+- **Two offers of one reign that are both accepted:** apps that got different ones first stay apart for good (§6.6).
+
+*Not in the model:* signatures, manifests as such, `RotateSecret`, group links, cut-offs. The limit of 250 has one case and no random search.
 
 ### 6.5 Cut-offs (point 9)
 
@@ -307,15 +398,14 @@ Then 20 000 random groups (8 accounts, 2 devices each, partitions, up to 120 ope
 
 ### 6.6 The owner
 
-- `TransferOwner` is signed with an owner's key of this group. It is kept in the account slot, so it takes the passphrase, as revoking a device does. It counts once the new owner's `Accept` stands.
-- **Two transfers by one owner,** from two devices or by a changed app years later: each member's app signs `Seen` for the first one that it gets, and never for a second. The one with more of them stands. So nobody can take a group back with an operation that is dated back, unless half of the members help. *Price:* one operation from every member, once for each transfer: for 250 about 250 stamps for each device.
+- `TransferOwner` is signed with an owner's key of this group. It is kept in the account slot, so it takes the passphrase, as revoking a device does. So a thief with an unlocked phone can't make an offer. It has no effect before the new owner's `Accept`.
+- **Two offers in one reign,** by an owner of before with a changed app, or by an honest one who taps on two devices: each app takes the `Accept` that it got first, and keeps to it. No rule on the operations alone can tell which was first (orch, 8199563602). The other choice, a fixed rule such as the lower hash, has everybody agree but lets an owner of before try hashes until they win. *That's question 12 in §13.*
+  - If two apps took different ones, their `state_tag`s differ. The app then says: *"This group has two owners. Members see different ones."* A new group is the way out.
+  - **A device that was off and gets both at once** has no first one of its own. It asks its other devices, then takes what most of the members say that it knew before (each says it with its heads, §5.5). *Not tried.*
 
-### 6.7 A log that doesn't grow for ever
+### 6.7 No checkpoints in M5b-1
 
-An open link lets 10 join in an hour. If all of them leave again, the log grows by 2.6 MB a day. So the owner's app makes a `Checkpoint` after 256 operations: a hash of the state. Everything that isn't among its ancestors is void, and everything before it can be deleted. If that voids an honest operation, such as a removal by an admin who was away, its author's app makes it again at once.
-
-- Only the owner can, since a checkpoint undoes what others did. If the owner is gone, the log only grows.
-- *Not tried in the model. For orch and the reference to attack.*
+*Orch, 8198191634, point 6.* 256 operations are 1.4 MB, and only open links make a log grow much, which come in M5b-2. The first draft's `Checkpoint` could let removed people in again, so M5b-2 needs another one: it may never undo a `Remove`, `Mute`, `Leave` or `Devices`, and takes the owner's key.
 
 ---
 
@@ -326,8 +416,9 @@ An open link lets 10 join in an hour. If all of them leave again, the log grows 
 `Add` by somebody who may, for one of their contacts. The setting "who can add me" stays as HLD §10.5 has it.
 
 - **The welcome** is the state: for each account its id, role, manifest version and hash, its devices with the hashes of their keys, and an `ObjectRef` with anchors. About 385 B each, **96 KB for 250 members in place of 8.4 MB.** Over a direct link, else as chunks (270 stamps).
+- **And the log without its keys and signatures,** since the newcomer has to judge operations that come late: about 200 B each, 100 KB for 500. With it goes which `Accept` came first in each reign. Keys and signatures (5.4 KB each) follow in the background, by way of the own anchor.
 - **Manifests** (33.5 KB with prekeys for two devices) come from their owner's anchors, and only of those the newcomer gets a session with.
-- **What a lying adder can do:** show a false state. The newcomer checks it against the owner's last checkpoint and against the `state_tag` in every message of others. A difference is shown.
+- **What a lying adder can do:** show a false state, until the signatures are here. The newcomer also checks it against the `state_tag` in every message of others. A difference is shown.
 - Every account sends its `ObjectRef` anew once a week, when its prekeys change.
 
 ### 7.2 What happens when
@@ -335,13 +426,14 @@ An open link lets 10 join in an hour. If all of them leave again, the log grows 
 | What | What the group does | Limit |
 |---|---|---|
 | **A device is linked** | `Devices`. The old device hands over the state, all chains as they stand, and with the history the group's messages. So it reads at once | — |
-| **A device is revoked** | the manifest goes to the contacts first (M5a §3.2), then `Devices` and `RotateSecret` for each group. Every writer makes a new chain | the thief reads until each writer knows of it. With 20 groups of 250: about 10 000 stamps, 12 min on the S24's CPU, 64 min at the slow end of 2018; the smaller groups go first |
+| **A device is revoked** | the manifest goes to the contacts first (M5a §3.2), then `Devices` and `RotateSecret` for each group. **The device first brings its log up to date, for at most 1 min,** or what the lost phone did as an admin before is undone with the rest. Every writer makes a new chain | the thief reads until each writer knows of it. With 20 groups of 250: about 10 000 stamps, 12 min on the S24's CPU, 64 min at the slow end of 2018; the smaller groups go first |
+| **A thief leaves the group** with an unlocked phone | the account is out, and somebody adds it again (§6.3) | the owner can't be made to leave |
 | **A device leaves by itself** (M5a §3.4) | a device that stays does the same for it | — |
 | **Restored from the 24 words** | the backup has each group's id, secret, door key and name, 170 B. The new device makes `Devices` and brings it to a contact who is a member, or to a door | no old messages, as in 1:1 chats. If the group's door key changed twice since the last backup and no contact is a member, somebody has to add the account again. In a full backup 50 groups take the place of about 20 contacts |
 | **Whoever has the 24 words** | the same: joins as a new device, reads from then on | every member sees "X has a new device", and X's other devices raise the alert of M5a §3.6 |
 | **A member is away** for up to 30 days | mailboxes | — |
 | **For longer** | contacts in the group or a door bring state and secret. What was written meanwhile comes from other members if it is less than 30 days old and the group has more than 24 devices | older messages are lost, and the app says that there is a gap |
-| **The owner's account is lost** | HLD §10.4: the admins go on | no checkpoint, no new owner |
+| **The owner's account is lost** | HLD §10.4: the admins go on | no new owner |
 
 ---
 
@@ -349,10 +441,10 @@ An open link lets 10 join in an hour. If all of them leave again, the log grows 
 
 | Part | A member | A removed member | A relay, a carrier, the DHT | The user's mailbox |
 |---|---|---|---|---|
-| **That there is a group** | yes | knew it | nothing by the tags. The first relays that a writer goes to can count that about 8 to 23 bundles leave at one moment | that its owner is in a group with strangers, and how much comes |
+| **That there is a group** | yes | knew it | nothing by the tags. **By the time:** one that serves two members can notice it (§1.6). The user's own anchor sees that 8 to 23 bundles leave at one moment, and to which tags | that its owner is in a group with strangers, and how much comes. If it serves two members, by the time that they share one |
 | **Who is in it** | every account id, name, role, the number and ids of the devices | as of the removal. Later ones only if a member tells | no | no |
 | **What is written** | all from its joining on | all until each writer knows of the removal | no | no |
-| **The user's address (IP)** | no, unless they are contacts | no | the user's own anchors, as today | as today |
+| **The user's address (IP)** | no, unless they are contacts (§1.5, rule 7) | no | the user's own anchors, as today | as today |
 | **When the user is on** | yes, at the anchors that serve the tag; and by the acks | until the next change of the secret; for the three doors up to 180 days | the user's anchors, as today | as today |
 | **Who did what** (operations) | yes | as of the removal | no | no |
 | **A proof for outsiders** | none, of messages or operations | none | — | — |
@@ -380,9 +472,9 @@ As HLD §10.5, with three changes that can be said today:
 ## 10. Storage, wire and constants
 
 - **`hp-group`:** pure, `step(state, input) -> (state, outputs)`: the log, the rules of §6.3, the arcs of §1.5, chains, cut-offs. No clock, network or files.
-- **Main database, migration 9:** groups, operations, members and their devices, own and others' chains (sealed), who has which chain, secrets and door keys (sealed), kept envelopes, cut-offs. `conversation.kind = 2`; reading, the graph, edits and reactions use the tables of 1:1 chats.
+- **Main database, migration 9:** groups, operations, members and their devices, own and others' chains (sealed), who has which chain, secrets and door keys (sealed), kept envelopes, cut-offs, the first `Accept` of each reign. `conversation.kind = 2`; reading, the graph, edits and reactions use the tables of 1:1 chats.
 - **Wire:** envelope `0x17`, cover kind 6, `dtype 0x06`, content types for the notice, `SenderKey`, asking for a key, for a secret or for messages, heads, the welcome, the mailbox's group key; new records for a device link; one backup section (10). Each with a version byte, golden vectors, a fuzz target and the Python reference. *The exact layouts come after §1 is decided, since it changes several of them.*
-- **New constants, none in HLD §17 but the first two, if the owner wants them there:** `GROUPS_MAX` 50, `GROUP_PAIRWISE_MAX` 24 (back at 16), `GROUP_PARTS` 8, `GROUP_HAND_WAIT` 5 s, `GROUP_SETUP_WAIT` 10 min, `GROUP_RATE` 60 in 10 min and 1 000 a day, `GROUP_KEEP` 30 days and 16 MiB, `GROUP_DOORS` 3 and 90 days, `ANCHOR_CLIENT_TAGS_MAX` 128 (was 64).
+- **New constants, none in HLD §17 but the first two, if the owner wants them there:** `GROUPS_MAX` 50, `GROUP_PAIRWISE_MAX` 24 (back at 16), `GROUP_PARTS` 8, `GROUP_HAND_WAIT` 5 s, `GROUP_SETUP_WAIT` 10 min, `GROUP_SETUPS_DAY` 30, `GROUP_RATE` 60 in 10 min and 1 000 a day, `GROUP_KEEP` 30 days and 16 MiB, `GROUP_DOORS` 3 and 90 days, `ANCHOR_CLIENT_TAGS_MAX` 128 (was 64).
 - **Crypto:** no new primitive and none left out. Every setup is the one of 1:1 chats, with HQC.
 
 **Ways to save time that were left out, because they lower security**
@@ -399,17 +491,17 @@ All with 2 devices for each member, except where it says 250 members with 1 to 3
 | # | Test | Goal |
 |---|---|---|
 | **Delivery** | | |
-| G1 | 5, 30 and 250 members in `hp-sim` with anchors, a third on | in the median run, 95 % of those who are on have a message within 3 / 10 / 10 s ⚑ at the S24's rates and 5 / 15 / 25 s ⚑ at the slow end of 2018 |
-| G2 | The same; a tap at every relay, mailbox and DHT node | none has two tags that it can tie to one group, and no tag has more announcers than an ordinary one |
+| G1 | 5, 30 and 250 members in `hp-sim` with anchors, a third on, by way of the own anchor | in the median run, 95 % of those who are on have a message within 4 / 10 / 15 s ⚑ at the S24's rates and 6 / 15 / 25 s ⚑ at the slow end of 2018, if 1 in 10 is wrongly believed to be on. If 3 in 10: 4 / 16 / 27 s ⚑ and 6 / 22 / 38 s ⚑ |
+| G2 | The same; a tap at every relay, mailbox and DHT node | by the tags none can tie two to one group, and no tag has more announcers than an ordinary one. *By the time:* the report says how many pairs stand out after a day, with 5, 20 and 200 messages (§1.6) |
 | G3 | A fifth of the members take arcs and serve nobody | nobody lacks a message for more than 6 h ⚑ after coming on |
-| G4 | A day with 249 strangers: no address of the user's reaches one of them; a list of every place that opens a link | none |
+| G4 | A day with 249 strangers, one of whom announces a relay of theirs under everybody's tags, and writes operations and manifests that name it: no address of the user's reaches one of them; a list of every place that opens a link | none |
 | G5 | One member writes 10 000 messages in an hour | the 1:1 messages in the others' mailboxes are all there |
 | **The log** | | |
 | G6 | 250 members, partitions, random operations | the same state on every device |
-| G7 | §6.4's attacks, and each line of §6.3's table | as in the table, in Rust and in the reference |
+| G7 | H1 to H10 of §6.4, the attacks on the first draft, and random histories | as §6.3 says, the same in Rust and in the reference, each built from the text alone |
 | G8 | HLD §10.4's table, each row for each role and with a second device | as in the table |
 | G9 | 5 000 operations with 500 branches | 1 s ⚑ on the S24, 5 s ⚑ at the slow end of 2018 |
-| G10 | A checkpoint against concurrent removals | whoever was removed is out in the end |
+| G10 | An owner of before, and somebody whom the owner removed, write all kinds of operations, dated back | nothing changes |
 | **Reading** | | |
 | G11 | A member removed, a device revoked, an `Add` that turns out void | reads nothing from a device that knows of it |
 | G12 | A newcomer | reads nothing from before its `Add`, and all from every writer after it |
@@ -431,6 +523,7 @@ M5b-2 has HLD §16's tests of group links beside these.
 |---|---|---|
 | 1 | Point 1 in `hp-sim`: anchors, a DHT and stamps, the six ways of §1.1 | a Cloud helper, beside M5a |
 | 2 | The owner decides §1; orch and the reference attack §6.3 | owner, orch |
+| — | *Before step 5:* "take it there" (§1.5, rule 7), for 1:1 chats in train 5 | the lead of the Cloud helpers |
 | 3 | The exact layouts; the owner approves the spec | a Cloud helper, owner |
 | 4 | `hp-group`: the log, against the reference | a Cloud helper, orch's implementor |
 | 5 | Groups up to 24 devices, end to end | shared |
@@ -444,11 +537,11 @@ Step 5 comes before 6 on purpose: most groups are small, and it uses what M5a ha
 
 ## 13. For the owner
 
-Each with a pick. The first is needed before the rest goes on.
+Each with a pick. The first is needed before the rest goes on. 11 and 12 are orch's, with orch's picks.
 
 | # | Question | Pick and why |
 |---|---|---|
-| **1** | **Should nobody outside a group be able to see that it exists?** That costs time and battery: in a group of 250 a message takes about 9 s to reach those who are on, 19 s if all phones are slow ones from 2018, and members' phones help to pass it on. The fastest way takes 0.3 s and shows three strangers' computers the list of all members' addresses. | **Yes.** Speed is not worth the list of who belongs together. Small groups take 1 to 3 s either way |
+| **1** | **Should groups be hidden from outsiders, though that is slower?** In a group of 250 a message takes about 13 s to reach those who are on, 22 s if all phones are slow ones from 2018, and longer if many phones are asleep. Members' phones help to pass it on. *Not hidden from everybody:* a relay or mailbox that happens to serve two members can notice by the time of the messages that they belong together, and your own relay sees how many you write to at once. The fastest way takes 0.3 s and shows three strangers' computers the list of all members' addresses. | **Yes.** Speed is not worth the list of who belongs together. Small groups take 3 to 4 s |
 | 2 | **Two kinds of encryption by size?** Up to 24 devices (about 12 people) exactly what 1:1 chats have. Above that one key for each writer, as other messengers do. | **Yes.** The strongest where it's possible. It's more to build and to test |
 | 3 | **Should nobody be able to prove to outsiders that somebody was in a group or did something there?** | **Yes,** as in 1:1 chats. It costs some more data for each change in the group |
 | 4 | **Should giving the group to a new owner need the passphrase, and the new owner's yes?** | **Yes.** Otherwise a stolen, unlocked phone is enough to give it away |
@@ -458,13 +551,17 @@ Each with a pick. The first is needed before the rest goes on.
 | 8 | **Does a group's invite link close when an admin is removed?** It then has to be shared anew. (Second half) | **Yes,** as was decided for lost devices |
 | 9 | **The numbers:** at most 50 groups for each account, and the targets marked ⚑ in §11 | **As proposed.** Both can be raised once they are measured |
 | 10 | **On the same Wi-Fi without internet, members who aren't contacts don't find each other** until Bluetooth comes (M6). Is that all right? | **Yes.** Otherwise everybody on that Wi-Fi could test who belongs to a group |
+| **11** | **The owner has removed somebody. May an admin who knows that add them again?** | **Yes,** as in other messengers. The owner sees who did it, and can remove both |
+| **12** | **Two transfers at the same moment,** by a cheating owner of before, or by an honest one on two devices. Either each app keeps the one that it got first: nobody can take a group back later, but if apps got different ones first, the group stays split, and the app says so. Or a fixed rule decides: all agree always, but an owner of before can take the group back at any time. | **Each app keeps the first.** A split is rare and is seen; a group that is taken back isn't |
 
 Not asked yet: a new account of a blocked person in a common group (§9). That belongs to the blocking design.
 
 ## 14. For orch
 
-1. §1 is a model with assumed dial times and without loss. Is `hp-sim` with anchors the place, or `hp-netsim`? The first has no internet, the second no 500 devices.
-2. §6.3 against the reference's findings, and `Checkpoint` (§6.7), which nobody has tried.
-3. `Seen` (§6.6) is the only cure found for an owner who signs two transfers. Is there a smaller one?
-4. The mark for group tags in `Register` (§3.3): a relay learns that a tag is a group's, and in return a lively group doesn't push out 1:1 messages.
-5. The ack secret of a bundle in §1.5 must be known to the helper and the receiver only, not to all members, or one of them could clear away others' copies. *Proposed:* a random key for each pair, told in their session; the receiver tries those of all members, about 500 short hashes. A helper without a session with the receiver sends without an ack.
+*Answered in 8198191634:* `hp-sim` for 250 members and what a relay sees, `hp-netsim` for about 30 devices with the real engine; no mark in `Register`; a key for each pair for the acks.
+
+1. **§6.3 differs from your final text.** §6.4 has the reason for each change, H1 to H10. Please have the reference build it from the text alone again. `docs/reports/group-models/reigns.py` is my model of it, so the reference shouldn't read that before.
+2. *Settled* (§6.3, rule 5) has a price: if a thief acts with an admin's phone and the owner removes that admin before the phone is revoked, what the thief did stays, and the owner has to put it right by hand. Without it a removed admin can bring back everybody whom they ever removed (H6). Is that the right side?
+3. **A `Leave` is final, also a thief's.** If the revocation of the phone could void it, whoever has left could come back by themself, years later (found by the random search).
+4. A device that was off and gets two `Accept`s of one reign at once (§6.6): is the majority of those that it knew good enough?
+5. `GROUP_SETUPS_DAY` 30 and 2 for each account (§5.3): enough against what you asked?
