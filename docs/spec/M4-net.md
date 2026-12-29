@@ -245,7 +245,7 @@ The class goes into presence (`NatClass` of M0) and the race planner (§4.1).
 ## 5. Wire: the net channel (`hp-wire`, new; version bump)
 
 Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`**, with the same part header (channel, `msg_type`, `msg_seq`, `part`, `parts`), so long messages span frames.
-- `NET_VERSION` is the first byte of every net message body: 1, and **2 since `InvitePunch` (§15.28, 2026-12-09)**. A peer on version 1 refuses version-2 bodies, so both sides of a friend test take the same build.
+- `NET_VERSION` is the first byte of every net message body: 1, 2 since `InvitePunch` (§15.28, 2026-12-09), and **3 since `AskClient`, `ClientReply` and `FetchPiece` (M5a §6.3, 2026-12-29)**. A peer refuses the bodies of another version, so both sides of a friend test take the same build.
 - Unknown types are ignored; a malformed known type closes the link with `FrameError` (M3 rule).
 - Endpoints use M0's `Endpoint`: address 16 B (IPv4 as IPv4-mapped IPv6) ‖ port u16 = **18 B**. (Corrected at C2; this line said "family u8 ‖ 16 B ‖ port = 19 B".)
 
@@ -269,6 +269,9 @@ Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`
 | 0x10 | `ProbeAsk` | peer → other peer | `nonce` 16, `target` Endpoint 18 |
 | 0x11 | `ProbeDone` | peer → device | `nonce` 16, `sent` u8 |
 | 0x12 | `InvitePunch` | joiner → anchor | `invite_tag` 8, `len` u16 (= `PUNCH_SEALED_LEN`, 151), `sealed` under `derive_key(LABEL_INVITE_PUNCH, seed)` (§15.28; single-use invites only) |
+| 0x13 | `AskClient` | anchor → client | `ask` u32, `tag` 8 (M5a §6.3: somebody's `FetchBundle`, passed on; `ask` tells the askers apart) |
+| 0x14 | `ClientReply` | client → anchor | `ask` u32, `tag` 8, `found` u8, then (if found) `len` u16 and the bytes, as `BundleReply` |
+| 0x15 | `FetchPiece` | any → any | `first` 8, `tag` 8 (M5a §6.3: a further piece of the backup whose first one the other end gave under `first`; answered with `BundleReply`) |
 
 - **Relayed circuits are bounded** (orch, 2026-12-28; `hp-net` `node/circuits.rs`; the numbers are implementation constants).
   - *At the relay* a link takes part in at most 16 circuits (`CIRCUITS_PER_LINK`, as many as its streams beside the frame stream), and asks for at most 4 to one target (`CIRCUITS_PER_PAIR`). More are refused as `gone`.
@@ -279,7 +282,7 @@ Link-control frames carry route parts (M2 §6.1). M4 adds **`CHANNEL_NET = 0x02`
   - *Residual:* sixteen links that all call one device can keep its 16 places busy, 30 s at a time. Its direct links and its messages by anchors are not affected.
 - **What waits for a link is bounded** (the Stand-in's finding, issue #1, 8129323754; *provisional, for orch*). A peer that keeps its link up and reads nothing never empties the queue of its link.
   - `hp-link` counts the urgent frames that wait for each link (`ManagerHandle::urgent_waiting`); net messages are sent as such.
-  - A `FetchBundle` is dropped while 512 frames or more wait for its link (`ANSWERS_WAIT_MAX`). The backup pieces that the engine was asked for and has not given yet count as 8 frames each, the most one answer takes.
+  - A `FetchBundle`, `FetchPiece` or `AskClient` is dropped while 512 frames or more wait for its link (`ANSWERS_WAIT_MAX`). The backup pieces that the engine or a client (M5a §6.3) was asked for and has not given yet count as 8 frames each, the most one answer takes.
   - `Register`, `CacheBundle`, `RelayOpen`, `RelayIncoming` and `RelayAccept` are dropped from 1,024 on (`CONTROL_WAIT_MAX`). What would go to a third peer's link that has as many waiting (`PunchForward`, `RelayIncoming`, `RelayAccept`) is not sent: a circuit to it is refused as `gone`.
   - Dropped means without an answer, as if the frame had been lost. `BundleReply` with nothing would send a restorer away from a holder that has the piece; without an answer it asks again. An honest restorer has at most 44 questions out for one holder, which is 352 frames.
   - *What the router has for a link* (orch, 2026-12-28): the node takes no more frames from it while `LINK_FRAMES_WAIT_MAX` (256) wait, for the peer's tokens or for the link (`ManagerHandle::waiting`). Nothing is dropped: what stays with the router goes when the link has room, or over the next one. Before, a stranger that read nothing and said each second that it holds nothing made the queue grow by 4 frames a second.
