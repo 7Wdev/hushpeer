@@ -25,6 +25,7 @@ Then each rule is taken out by itself, and a promise has to break.
 import hashlib, random, sys
 RULES = ("names the account", "names V", "only for its own accounts", "against today's list", "each phone of an account gives its mark", "a leaked key is used up", "a device that proves nothing needs a phone after a comeback", "V's phone works out a PC's mark", "papers in the main user only")
 H = lambda k, *p: hashlib.blake2b(b"".join(len(x).to_bytes(2, "big") + x for x in p), key=k, digest_size=32).digest()
+DEVICES = (1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 4, 5, 8)                    # drawn for a free step; an account, or a few taps in a row
 SLOTS, STAY = 128, 730                                                  # places, and days that each stays, free or not
 class Phone:
     n = 0
@@ -39,8 +40,8 @@ class V:
         while len(s.places) < SLOTS: s.free(rng.randrange(STAY))
         s.places = s.places[:SLOTS]
     def free(s, left):
-        """random places, one to three with one end, as an account has devices"""
-        s.places += [[s.day + left, s.rng.randbytes(8), False] for _ in range(s.rng.choice((1, 1, 2, 3)))]
+        """random places with one end, as many as an account has devices"""
+        s.places += [[s.day + left, s.rng.randbytes(8), False] for _ in range(s.rng.choice(DEVICES))]
     def bundle(s):
         """what the permanent link gives: always the same size, and a free place lives as long as a real one"""
         s.places = [p for p in s.places if p[0] > s.day]
@@ -152,16 +153,19 @@ if __name__ == "__main__":
         b, a = play(rng); hist[b] = hist.get(b, 0) + 1; tot += b
     print(f"{N} worlds of 60 days, about {1.5 * 59:.0f} tries each: no promise broken; comebacks a world {tot / N:.2f}, each with a device, a wipe or a leaked key of its own")
     def watch(blocks, seed):
-        """a year of V's, then 90 days of somebody who opens the link daily"""
-        r = random.Random(seed); v = V(r, b"vera"); p = Phone(r, "t"); days = set(r.sample(range(365), blocks)); seen = []
+        """a year of V's, then 90 days of somebody who opens the link daily and joins at 20 drawn minutes a day; blocks go on"""
+        r = random.Random(seed); v = V(r, b"vera"); p = Phone(r, "t"); days = set(r.sample(range(455), blocks)); seen = []; diff = 0
         for v.day in range(455):
-            if v.day in days: v.put([(x, p.mark(x, b"vera")) for x in (r.randbytes(4) for _ in range(r.choice((1, 1, 2, 3))))])
-            if v.day >= 365: seen.append(v.bundle())
-        cut = [{b[i:i + 8] for i in range(0, len(b), 8)} for b in seen]
-        return seen[0], len(cut[0] & cut[-1]), sum(a != b for a, b in zip(cut, cut[1:]))
+            before = v.bundle() if not seen else seen[-1]
+            if v.day in days: v.put([(x, p.mark(x, b"vera")) for x in (r.randbytes(4) for _ in range(r.choice(DEVICES)))])
+            if v.day < 365: continue
+            seen.append(v.bundle())
+            if seen[-1] != before: c = r.randrange(1440); lag = r.uniform(1, 10); diff += sum(c < r.randrange(1440) < c + lag for _ in range(20))
+        cut = [{b[i:i + 8] for i in range(0, len(b), 8)} for b in seen]; steps = [len(b - a) for a, b in zip(cut, cut[1:])]
+        return seen[0], len(cut[0] & cut[-1]), sum(s > 0 for s in steps), max(steps), diff
     for blocks in (0, 5, 30):
         w = [watch(blocks, s) for s in range(150)]; b = b"".join(x[0] for x in w); mean = lambda k: sum(x[k] for x in w) / len(w); sd = lambda k: (sum((x[k] - mean(k)) ** 2 for x in w) / len(w)) ** .5
-        print(f"O4, O5: {blocks:2} blocked: bits set {int.from_bytes(b, 'big').bit_count() / (8 * len(b)):.4f}; in 90 days {mean(1):.1f} of {SLOTS} places stay (spread {sd(1):.1f}), changes on {mean(2):.1f} days ({sd(2):.1f})")
+        print(f"O4, O5: {blocks:2} blocked in 455 days: bits set {int.from_bytes(b, 'big').bit_count() / (8 * len(b)):.4f}; in 90 days {mean(1):.1f} of {SLOTS} places stay ({sd(1):.1f}), changes on {mean(2):.1f} days ({sd(2):.1f}), largest step {mean(3):.1f} ({sd(3):.1f}), joins with two lists {mean(4) / 1800:.3%}")
     for rule in RULES:
         rng = random.Random(3)
         for i in range(N):
