@@ -1,9 +1,9 @@
 """The device manifest's structure (M0 §6.5), encoder and decoder, as `hp-wire` checks it: structure
 only (M1a §5.2 step 1); the account id and the signature are `hp-identity`'s (M1a §5.2 steps 2 to 5).
 
-An all-zero `device_id` in `devices` is refused by both (orch, 2026-12-29; M1a §4: a `device_id`
-"must not be all-zero"). Whether the same holds for the ids in `revoked` is the reference's question
-Q-MZ-1, open: they are not checked for it here.
+An all-zero `device_id` is refused by both, in `devices` and in `revoked` (orch, 2026-12-29, on the
+reference's Q-MZ-1 and Q-MZ-2: every revoked id was a device once, and the store uses the zero id for
+"a contact without a manifest yet"; the rule goes to M0 §6.5 and M1a §5.2 step 1).
 
     python manifest_wire.py        runs the tests below
 """
@@ -46,6 +46,8 @@ def _check(account_id, aik_pub, version, devices, revoked, sig):
         raise ManifestError("DeviceOrder")
     if any(len(r) != 16 for r in revoked):
         raise ManifestError("Length")
+    if ZERO_ID in revoked:
+        raise ManifestError("ZeroDeviceId")
     if any(a >= b for a, b in zip(revoked, revoked[1:])):
         raise ManifestError("RevokedOrder")
     if set(ids) & set(revoked):
@@ -141,8 +143,19 @@ def t_zero_second_device_id():
     assert _refused(decode, bad) == "ZeroDeviceId"
 
 
+def t_zero_revoked_id():
+    acc, aik, ver, devs, _, sig = _fields(bytes([0x11] * 16))
+    assert _refused(encode, acc, aik, ver, devs, [ZERO_ID], sig) == "ZeroDeviceId"
+    assert _refused(encode, acc, aik, ver, devs, [ZERO_ID, bytes([0x13] * 16)], sig) == "ZeroDeviceId"
+    good = encode(*_fields(bytes([0x11] * 16)))
+    at = 2027 + 2 * DEVICE_LEN + 1                            # the one revoked id
+    bad = good[:at] + ZERO_ID + good[at + 16:]
+    assert _refused(decode, bad) == "ZeroDeviceId"
+    assert decode(good)                                       # the valid one beside it still decodes
+
+
 def main():
-    tests = [t_valid, t_zero_device_id, t_zero_second_device_id]
+    tests = [t_valid, t_zero_device_id, t_zero_second_device_id, t_zero_revoked_id]
     for t in tests:
         t()
     print(f"{len(tests)} tests, 0 failures")

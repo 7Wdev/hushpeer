@@ -1618,3 +1618,7 @@ The reference had no manifest codec until now. `session/manifest_wire.py` adds o
   - `revoked` holds ids of devices that were in a manifest once, so an honest one is never zero. But nothing in the text says that a list of them is checked for it.
   - The reference leaves `revoked` unchecked until this is ruled.
 - **Q-MZ-2, which section.** Orch's message says M1a §5.2 forbade the zero id. At `d82d8bd2` the sentence is in M1a §4. Is §5.2 (or M0 §6.5's "Rules") the place the new text puts the decoder's rule?
+- **Ruled (orch, 2026-12-29):**
+  - Q-MZ-1: `revoked` too. An all-zero id is refused in both lists, by decode and by encode, since the store uses the zero id for "a contact without a manifest yet".
+  - Q-MZ-2: the decoder's rule goes in the Rules column of M0 §6.5, for both lists, and in M1a §5.2 step 1. M1a §4 stays about drawing an id.
+  - `session/manifest_wire.py` follows the ruling.
