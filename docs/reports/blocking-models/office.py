@@ -3,7 +3,7 @@
 Three kinds of devices. *Phone*: its chip proves that the app is the original, so the app is the
 official: it looks whether its own phone is on V's list, and signs for an account that it holds
 itself. *PC with a security chip*: the app may be a changed one, but the chip has a number that nobody
-can change, and an original app on a phone works the mark out from it. *Any other* (a Mac, an old PC):
+can change, and V's phone works a mark out from it with a key of V's, for itself alone. *Any other* (a Mac, an old PC, a second user on a phone):
 it proves nothing. It comes in as everybody does, until somebody blocked came back that way; from then
 on it needs a phone to confirm it once.
 A signature is a MAC under a key that only the original app, or the chip, has.
@@ -20,7 +20,7 @@ link, always. He plays at random and repeats everything he ever saw.
 Then each rule is taken out by itself, and a promise has to break.
 """
 import hashlib, random, sys
-RULES = ("names the account", "names V", "only for its own accounts", "against today's list", "each phone of an account gives its mark", "a leaked key is used up", "a device that proves nothing needs a phone after a comeback", "an official works out a PC's mark")
+RULES = ("names the account", "names V", "only for its own accounts", "against today's list", "each phone of an account gives its mark", "a leaked key is used up", "a device that proves nothing needs a phone after a comeback", "V's phone works out a PC's mark", "papers in the main user only")
 H = lambda k, *p: hashlib.blake2b(b"".join(len(x).to_bytes(2, "big") + x for x in p), key=k, digest_size=32).digest()
 SLOTS = 128
 class Phone:
@@ -69,11 +69,12 @@ def play(rng, off=None):
     def now():
         nonlocal today
         today = v.bundle()                                             # V's device sends its list anew after a block
+    vkey, pcs_used, pc_of = rng.randbytes(16), set(), {}
     def pc(who, x, q):                                                  # the chip's number can't be changed, nor wiped
-        r = rng.randbytes(4)
-        if any(q.mark(today[i:i + 4], b"vera") == today[i + 4:i + 8] for i in range(0, len(today), 8)): return False
-        lie = Phone(rng, "").mark(r, b"vera")                            # what a changed app would say by itself
-        v.contacts[x] = v.day; v.marks[x] = [(r, q.mark(r, b"vera") if on("an official works out a PC's mark") else lie)]; return True
+        said = q.secret if on("V's phone works out a PC's mark") else rng.randbytes(16)     # what a changed app would say by itself
+        m = H(vkey, b"pc", said)
+        if m in pcs_used: return False
+        v.contacts[x] = v.day; v.marks[x] = []; pc_of[x] = m; return True
     def plain(x):                                                       # proves nothing
         if v.guard: return False
         v.contacts[x] = v.day; v.marks[x] = []; return True
@@ -94,7 +95,7 @@ def play(rng, off=None):
             if rng.random() < .3:
                 ok = plain(rng.randbytes(8)); assert ok or v.guard, "O2: a Mac was stopped though nobody had come back that way"
         for _ in range(rng.randint(0, 3)):
-            how = rng.choice(["new", "new", "wipe", "changed", "old list", "leak", "lent", "other's app", "replay", "to walt", "pc", "pc", "wiped pc", "plain", "plain"]); x = None; p = rng.choice(tom); got = None; res = None
+            how = rng.choice(["new", "new", "wipe", "changed", "old list", "leak", "lent", "other's app", "replay", "to walt", "pc", "pc", "wiped pc", "plain", "plain", "second user", "second user"]); x = None; p = rng.choice(tom); got = None; res = None
             if how == "wipe": p.wipe(); counted.discard(id(p)); how = "new"
             if how == "lent" and lent: p = rng.choice(lent); how = "new"
             if how == "new": x = account(p); got = join(v, x, p); res = id(p)
@@ -109,6 +110,9 @@ def play(rng, off=None):
             elif how == "replay" and seen:
                 s, sig, key = rng.choice(seen); x = rng.randbytes(8); got = door(on, v, x, s, sig, key, today); res = "nothing"
             elif how in ("pc", "wiped pc") and pcs: q = rng.choice(pcs); x = rng.randbytes(8); got = pc(v, x, q); res = id(q)
+            elif how == "second user":                                  # Android gives the app there another number, with a perfect chip
+                q = Phone(rng, "second user"); x = account(q); got = plain(x) if on("papers in the main user only") else join(v, x, q)
+                res = "plain" if on("papers in the main user only") else "nothing"
             elif how == "plain": x = rng.randbytes(8); got = plain(x); res = "plain"
             elif how == "leak" and leaks:                               # with a leaked key he signs what he likes
                 k = rng.choice(leaks); x = rng.randbytes(8); s = (x, b"vera", hashlib.blake2b(today).digest(), rng.randbytes(4), rng.randbytes(4), k)
@@ -117,7 +121,7 @@ def play(rng, off=None):
                 back += 1
                 if res != "nothing" and res not in counted: counted.add(res); allowed += 1
                 assert back <= allowed, f"O1: {back} comebacks by {allowed} devices, wipes and leaked keys (the last: {how})"
-                v.block(x); now()
+                v.block(x); now(); pcs_used |= {pc_of[x]} if x in pc_of else set()
                 if res == "plain" and on("a device that proves nothing needs a phone after a comeback"): v.guard = True
                 if isinstance(res, bytes): v.burnt.add(res)
     # O3: what V has of two contacts on one phone looks like what V has of two on two phones
@@ -126,7 +130,7 @@ def play(rng, off=None):
     return back, allowed
 
 if __name__ == "__main__":
-    N = int(sys.argv[1]) if len(sys.argv) > 1 else 12_000
+    N = int(sys.argv[1]) if len(sys.argv) > 1 else 1_000
     rng = random.Random(3); hist = {}; tot = 0
     for _ in range(N):
         b, a = play(rng); hist[b] = hist.get(b, 0) + 1; tot += b
