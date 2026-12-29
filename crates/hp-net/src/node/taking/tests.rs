@@ -117,7 +117,7 @@ async fn a_sender_asks_its_anchor_and_goes_itself_only_when_it_has_none() {
     a.taking.alone_since = Some(now_ms() - ALONE_MS);
     a.seek(c.clone(), o.clone());
     assert_eq!(a.sought.keys().copied().collect::<Vec<_>>(), c, "to its contact's");
-    a.anchors.push(AnchorLink { link: 1, relay_node_key: [1; 32], addr: at(1, 1), full: false });
+    a.anchors.push(AnchorLink { link: 1, relay_node_key: [1; 32], addr: at(1, 1), full: false, kept: Vec::new() });
     let before = a.netlinks[&1].seq;
     a.sought.clear();
     a.seek(c.clone(), o.clone());

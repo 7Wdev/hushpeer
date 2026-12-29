@@ -9,7 +9,7 @@
 
 ### Gaps and failures
 
-1. **M6, a backup that nobody finds: if all of an account's mailboxes are behind NATs, a restore from the 24 words doesn't find the backup.** All three mailboxes held it, whole and readable, and the restored device had nothing after 180 s (1 run of 1; the test stops there, the search itself goes on for 10 min).
+1. *Cured since, on `claude/m5a-relay-ask` (see "M6 with every mailbox behind a NAT" below); the rest of this point is as it was on 35b3d84.* **M6, a backup that nobody finds: if all of an account's mailboxes are behind NATs, a restore from the 24 words doesn't find the backup.** All three mailboxes held it, whole and readable, and the restored device had nothing after 180 s (1 run of 1; the test stops there, the search itself goes on for 10 min).
    - It follows from spec §6.3: only a mailbox that strangers can reach (a relay) announces the backup's first piece, and the restored device doesn't know who the mailboxes were. HANDOFF names it for orch ("The restore's search for backups", point 2). No test showed it before.
    - `m6_recovery_from_mailboxes_behind_nats` shows it now. It is ignored as a known gap, and fails until there is a cure.
    - So M6 is met only for an account with at least one mailbox that is a relay.
@@ -100,6 +100,21 @@ A post of the backup goes only over a link that is proven to be the mailbox's (M
 2. *The four frames again at fixed times on every link,* proven or not, so that a real one shows nothing. That also covers a frame whose commit came too late, and an end that learns the key only by a lookup. Price: 4 frames of 400 B on every link each time, and message keys.
 
 The two misses of the 30 s are another matter: everything was slow then. In the run with 33.01 s, about half of the time went by before the restored device had its network up.
+
+### M6 with every mailbox behind a NAT, on `claude/m5a-relay-ask`
+
+The mailbox's anchor announces the backup and passes the questions on (M5a §6.3). It isn't on `main` yet. Same machine, Linux, release:
+
+| All behind NATs | Found after, each run |
+|---|---|
+| all three mailboxes on | 0.90, 0.93, 1.95 s |
+| two of three off | 0.99, 1.38 s |
+| three on, beside two relays that lie and a client that registered the tag too | 0.96, 1.65, 2.88, 2.91 s |
+| *for comparison:* one mailbox is a relay | 1.19, 1.23, 2.71 s |
+
+- The larger numbers are from runs beside other tests on the same 4 cores (load up to 26). Without the cure, the first row's test found nothing in 180 s.
+- **3 of 15 finished runs failed before the restore began:** the backup never reached one of the mailboxes in 300 s. One of them had a trace, and it shows the fault above, "a link that is never proven": A made its offers to B and C 0.75 s after the links came up, and heard 0.2 s later that they were contacts. *For the other two the cause is inferred.* It needs no overload: one of the three ran beside a single other test on 4 cores. In all 12 runs in which the backup was there, it was found.
+- The tests wait until each mailbox that is left has registered at an anchor again, before the restore begins. All anchors are restarted at once in M6. A mailbox that looks for one just then looks again after 30 s (`ANCHOR_SEARCH`), and until then nobody finds it. Before the tests waited, two of eight runs, on a busy machine, took 41.9 and 87.9 s; a third one that took 40.1 s was run with a trace, which showed this cause. For the first two it is inferred.
 
 ## M9: what a mailbox can guess about the sender
 

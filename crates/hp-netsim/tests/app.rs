@@ -11,7 +11,7 @@ use hp_crypto::test_rng::TestRng;
 use hp_node::api::{Command, ConvId, Event};
 use hp_node::power::{Clock, SimulatedPower, SystemClock};
 use hp_node::{start, CommandSender, Config, EventReceiver, InternetConfig, Platform, SimCpu};
-use hp_netsim::{Access, Filtering, HostId, Mapping, NatCfg, PathModel, SimDhtStore, SimNetFactory, World};
+use hp_netsim::{Access, Filtering, HostId, Mapping, NatCfg, PathModel, SimDht, SimDhtStore, SimNetFactory, SimNode, World};
 use hp_platform::{DefaultLanInterfaces, InMemoryVault, NoAuth};
 use hp_identity::backup::RecoveryKeys;
 use hp_store::Store;
@@ -1455,23 +1455,77 @@ fn a_restored_device_is_given_the_backup_by_a_mailbox() {
 /// several); blocklist, contacts and own address key set restored; by the beacon and the push
 /// (§6.3), a conversation with each contact works again.
 ///
-/// One of the three mailboxes, B, is a device that strangers can reach (a relay), and it alone can be
-/// found: §6.3 has only such a mailbox announce the first piece's tag. C and D are behind NATs.
+/// One of the three mailboxes, B, is a device that strangers can reach (a relay), which announces the
+/// first piece's tag itself. C and D are behind NATs, and found through their anchors.
 #[test]
 #[ignore = "heavy: about 4 min in a release build; run as the comment above says"]
 fn m6_recovery_from_the_mailboxes() {
-    recovery("m6", true);
+    recovery("m6", Case { reachable: true, ..Case::default() });
 }
 
 /// M6 with every mailbox behind a NAT: none can announce the first piece, and the restored device
-/// doesn't know who they were (§6.3), so the backup is there and isn't found.
+/// doesn't know who they were (§6.3). Their anchors announce it, and pass its questions on to them.
 #[test]
-#[ignore = "known gap: a mailbox that strangers can't reach is not found by a restore (M5a §6.3)"]
+#[ignore = "heavy, as M6"]
 fn m6_recovery_from_mailboxes_behind_nats() {
-    recovery("m6n", false);
+    recovery("m6n", Case::default());
 }
 
-fn recovery(tag: &str, reachable: bool) {
+/// The same with two of the three mailboxes switched off.
+#[test]
+#[ignore = "heavy, as M6"]
+fn m6_recovery_from_the_one_mailbox_left() {
+    recovery("m6o", Case { one_left: true, ..Case::default() });
+}
+
+/// The same with one mailbox left, and three who know the tags and claim to have the backup: a relay
+/// that has the first piece only, one that forged the others, and a client that registered the tag at
+/// the honest anchors beside the mailbox and has the first piece only.
+#[test]
+#[ignore = "heavy, as M6"]
+fn m6_recovery_beside_relays_and_a_client_that_lie() {
+    recovery("m6l", Case { one_left: true, liars: true, ..Case::default() });
+}
+
+/// Who holds A's backup when it is restored.
+#[derive(Clone, Copy, Default)]
+struct Case {
+    /// B is a relay.
+    reachable: bool,
+    /// C and D are switched off before.
+    one_left: bool,
+    /// Others claim to have it.
+    liars: bool,
+}
+
+/// A node that says it holds the backup in `set` (tag and piece, the first one first), and gives for
+/// each piece what `gives` makes of it.
+fn liar(world: &World, store: &SimDhtStore, host: HostId, relay: bool, set: Vec<([u8; 8], Vec<u8>)>, gives: fn(usize, &[u8]) -> Option<Vec<u8>>) -> SimNode {
+    use hp_net::node::{NetCmd, NetConfig, NetEvent};
+    use hp_net::tagdir::{Sealed, Tags};
+    let mut cfg = NetConfig::new(false);
+    (cfg.relay, cfg.pow_bits) = (relay, 4);
+    let mut n = SimNode::start(world, store, host, cfg, 0);
+    n.net.send(NetCmd::SetKept { tags: Tags(set.iter().map(|(t, _)| *t).collect()), first: Tags(vec![set[0].0]) });
+    let (net, (_, none)) = (n.net.clone(), tokio::sync::mpsc::unbounded_channel());
+    let mut events = std::mem::replace(&mut n.events, none);
+    tokio::spawn(async move {
+        let mut asked = 0;
+        while let Some(e) = events.recv().await {
+            if let NetEvent::PieceAsked { link, ask, tag } = e {
+                asked += 1;
+                if asked == 1 {
+                    eprintln!("[liar] asked, a relay: {relay}");
+                }
+                let piece = set.iter().position(|(t, _)| *t == tag.0).and_then(|i| gives(i, &set[i].1)).map(Sealed);
+                net.send(NetCmd::SendPiece { link, ask, tag, piece });
+            }
+        }
+    });
+    n
+}
+
+fn recovery(tag: &str, Case { reachable, one_left, liars }: Case) {
     let world = World::new();
     let store = SimDhtStore::new(&world);
     let hr1 = world.add_host(Ipv4Addr::new(203, 0, 113, 210), None);
@@ -1562,6 +1616,14 @@ fn recovery(tag: &str, reachable: bool) {
         eprintln!("[{tag}] mailbox {name} holds A's backup: {count} pieces, {} contacts", blob.contacts.len());
         held.push(count);
     }
+    let left = if one_left { &["B"][..] } else { &["B", "C", "D"] };
+    let mut off = Vec::new();
+    let (mut c, mut d) = if one_left {
+        off.extend([c.stop(), d.stop()]);
+        (None, None)
+    } else {
+        (Some(c), Some(d))
+    };
 
     // 4. A's device is lost: its own address key set version is noted for step 7, then its data
     //    goes. (A goes before the anchors restart, so that it cannot park its version 1 copy and
@@ -1582,6 +1644,10 @@ fn recovery(tag: &str, reachable: bool) {
     b.wait(30, "B started again", |e| matches!(e, Event::Started { .. }).then_some(()));
     drop(r1);
     drop(r2);
+    for n in [Some(&mut b), c.as_mut(), d.as_mut()].into_iter().flatten() {
+        while n.rx.recv_timeout(Duration::ZERO).is_some() {}
+        n.log.clear();
+    }
     let mut r1 = App::start(&name("r1"), &world, &store, hr1, true, 19);
     let mut r2 = App::start(&name("r2"), &world, &store, hr2, true, 20);
     for n in [&mut r1, &mut r2] {
@@ -1589,10 +1655,51 @@ fn recovery(tag: &str, reachable: bool) {
         n.tx.send(Command::CreateAccount { display_name: "R".into() });
         n.wait(60, "account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
     }
+    // a mailbox behind a NAT is found once it has an anchor again. One that looked while both were
+    // away looks again after `ANCHOR_SEARCH`, 30 s
+    for n in [(!reachable).then_some(&mut b), c.as_mut(), d.as_mut()].into_iter().flatten() {
+        n.wait(90, "registered at an anchor again", |e| matches!(e, Event::NetStage { stage } if stage.starts_with("Registered { ok:")).then_some(()));
+    }
+    let w = week();
+    let mut liars = if liars {
+        let set: Vec<([u8; 8], Vec<u8>)> = b.peek(|s| {
+            let n = held[0];
+            let mut at = |w: u32| (0..n).map(|i| Some((keys.piece_tag(w, i), s.relay().piece_by_tag(&keys.piece_tag(w, i), SystemClock.now_ms()).ok()??))).collect::<Option<Vec<_>>>();
+            at(w).or_else(|| at(w - 1)).expect("the pieces at B")
+        });
+        let half = |i: usize, p: &[u8]| (i == 0).then(|| p.to_vec());
+        // the header is right, so it goes into the set, and spoils it
+        let forged = |i: usize, p: &[u8]| Some(if i == 0 { p.to_vec() } else { p.iter().enumerate().map(|(at, b)| if at < 3 { *b } else { !*b }).collect() });
+        let hosts = [world.add_host(Ipv4Addr::new(203, 0, 113, 213), None), world.add_host(Ipv4Addr::new(203, 0, 113, 214), None), nat(57)];
+        vec![liar(&world, &store, hosts[0], true, set.clone(), half), liar(&world, &store, hosts[1], true, set.clone(), forged), liar(&world, &store, hosts[2], false, set, half)]
+    } else {
+        Vec::new()
+    };
+    // whoever can be found by the first piece's tag is a relay: nobody learns a mailbox's address
+    {
+        use hp_net::tagdir::{held_infohash, tag_infohash};
+        let looker = world.add_host(Ipv4Addr::new(203, 0, 113, 230), None);
+        let dht = SimDht::new(&world, looker, 6000, &store);
+        let relays: Vec<Ipv4Addr> = (210..=214).map(|i| Ipv4Addr::new(203, 0, 113, i)).collect();
+        let end = Instant::now() + Duration::from_secs(120);
+        loop {
+            let t = keys.piece_tag(week(), 0);
+            let at = |ih: [u8; 20]| rt.block_on(hp_net::dht::DhtApi::get_peers(&dht, ih));
+            let (tag, held) = (at(tag_infohash(&t)), at(held_infohash(&t)));
+            assert!(tag.iter().chain(&held).all(|a| relays.contains(a.ip())), "a relay's address");
+            // with liars, all of them are there before the search begins
+            let ready = if reachable { !held.is_empty() } else { !tag.is_empty() };
+            if ready && held.len() >= liars.iter().take(2).count() {
+                break;
+            }
+            assert!(Instant::now() < end, "nobody announces the backup");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
 
     // 6. A restores from its 24 words on a new device A2 (6e, §6.3 step 1): it looks up 14 weeks
-    //    of piece-0 tags (`IH_held` at the DHT, `FetchBundle` on every link), a mailbox serves
-    //    each piece (`piece_by_tag`), and the first blob that opens is restored at once
+    //    of piece-0 tags (`IH_tag` and `IH_held` at the DHT, `FetchBundle` on links to relays), a
+    //    mailbox serves each piece, itself or through its anchor, and the first blob that opens is restored at once
     //    (`begin_restore_v2`). The clock starts at the end of the phrase entry.
     let mut a2 = App::start(&name("a2"), &world, &store, ha2, false, 4);
     a2.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
@@ -1628,7 +1735,8 @@ fn recovery(tag: &str, reachable: bool) {
     // 8. A conversation with each contact works again (§6.3 steps 4 to 6): A2 publishes its
     //    beacon and manifest object, pulls each contact's, and pushes to the devices it reaches;
     //    each contact accepts A2's new manifest, so a message goes both ways.
-    for (peer, name) in [(&mut b, "B"), (&mut c, "C"), (&mut d, "D")] {
+    for (peer, name) in [(Some(&mut b), "B"), (c.as_mut(), "C"), (d.as_mut(), "D")].into_iter().filter(|(_, n)| left.contains(n)) {
+        let peer = peer.unwrap();
         let (_, conv_at_peer, conv_at_a) = *at_peer.iter().find(|(n, _, _)| *n == name).unwrap();
         // a conversation's id is the contact's account (`conv_of`), so A2's is A's
         let to_peer = format!("restored A to {name}");
@@ -1637,6 +1745,9 @@ fn recovery(tag: &str, reachable: bool) {
         let to_a = format!("{name} to restored A");
         peer.tx.send(Command::SendText { conv: conv_at_peer, text: to_a.clone(), reply_to: None, preview: None });
         a2.wait(300, &format!("{name}'s message at A2"), |e| matches!(e, Event::MessageReceived { conv, item } if *conv == conv_at_a && item.text == to_a).then_some(()));
+    }
+    for l in liars.drain(..) {
+        l.shutdown();
     }
     eprintln!("[{tag}] held at the mailboxes: {held:?} pieces; restore {found:.2} s");
 }

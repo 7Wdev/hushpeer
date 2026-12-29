@@ -29,7 +29,11 @@ fn msgs() -> Vec<(&'static str, NetMsg)> {
         ("net_punch_request", NetMsg::PunchRequest { target: pat::<32>(13), sealed: boxed::<PUNCH_SEALED_LEN>(14) }),
         ("net_punch_forward", NetMsg::PunchForward { observed: ep(15, 51_234), sealed: boxed::<PUNCH_SEALED_LEN>(16) }),
         ("net_invite_punch", NetMsg::InvitePunch { invite_tag: pat::<8>(23), sealed: boxed::<PUNCH_SEALED_LEN>(24) }),
-        ("net_take_there", NetMsg::TakeThere(vec![pat::<8>(25), pat::<8>(26)])),
+        ("net_ask_client", NetMsg::AskClient { ask: 0x0102_0304, tag: pat::<8>(25) }),
+        ("net_client_reply_found", NetMsg::ClientReply { ask: 0x0102_0304, tag: pat::<8>(26), bundle: Some(vec![0xcd; 100]) }),
+        ("net_client_reply_none", NetMsg::ClientReply { ask: 5, tag: pat::<8>(27), bundle: None }),
+        ("net_fetch_piece", NetMsg::FetchPiece { first: pat::<8>(28), tag: pat::<8>(29) }),
+        ("net_take_there", NetMsg::TakeThere(vec![pat::<8>(30), pat::<8>(31)])),
         ("net_relay_open", NetMsg::RelayOpen { circuit_id: 0xdead_beef, target: pat::<32>(17) }),
         ("net_relay_incoming", NetMsg::RelayIncoming { circuit_id: 7 }),
         ("net_relay_accept", NetMsg::RelayAccept { circuit_id: 7 }),
@@ -45,7 +49,7 @@ fn golden_vectors_and_round_trips() {
     let all = msgs();
     // every type is covered
     let types: std::collections::BTreeSet<u8> = all.iter().map(|(_, m)| m.msg_type()).collect();
-    assert_eq!(types, (0x01..=0x12).chain([0x16]).collect());
+    assert_eq!(types, (0x01..=0x16).collect());
     for (name, m) in all {
         let data = m.encode().unwrap();
         assert_eq!(data[0], NET_VERSION);
@@ -64,7 +68,7 @@ fn golden_vectors_and_round_trips() {
 
 #[test]
 fn unknown_types_are_ignored() {
-    for ty in [0x00u8, 0x13, 0x15, 0x17, 0x7f, 0xff] {
+    for ty in [0x00u8, 0x17, 0x7f, 0xff] {
         assert_eq!(NetMsg::decode(ty, &[NET_VERSION, 1, 2, 3]).unwrap(), None);
     }
 }
@@ -113,6 +117,17 @@ fn limits_are_enforced() {
     let mut br = NetMsg::BundleReply { invite_tag: [0; 8], bundle: None }.encode().unwrap();
     br[9] = 2;
     assert!(NetMsg::decode(msg_type::BUNDLE_REPLY, &br).is_err());
+    let mut cr = NetMsg::ClientReply { ask: 1, tag: [0; 8], bundle: None }.encode().unwrap();
+    cr[13] = 2;
+    assert!(NetMsg::decode(msg_type::CLIENT_REPLY, &cr).is_err());
+    for n in [0, INVITE_BUNDLE_MAX + 1] {
+        assert!(NetMsg::ClientReply { ask: 1, tag: [0; 8], bundle: Some(vec![1; n]) }.encode().is_err());
+    }
+    let full = NetMsg::ClientReply { ask: 1, tag: [0; 8], bundle: Some(vec![1; INVITE_BUNDLE_MAX]) }.encode().unwrap();
+    assert!(NetMsg::decode(msg_type::CLIENT_REPLY, &full).unwrap().is_some());
+    let mut empty = full;
+    empty[14..16].fill(0);
+    assert!(NetMsg::decode(msg_type::CLIENT_REPLY, &empty).is_err());
     assert!(NetMsg::ProbeDone { nonce: [0; 16], sent: 2 }.encode().is_err());
 }
 

@@ -41,6 +41,7 @@ mod bound;
 mod beacon;
 mod choice;
 mod circuits;
+mod passing;
 mod past;
 mod recovery;
 mod taking;
@@ -380,15 +381,16 @@ pub enum NetCmd {
     /// M5a §6.3: a backup's first pieces are `first`, and the links in `busy` aren't asked for these
     /// now. Each such question may turn a mailbox to another owner's set, and one is being fetched.
     FetchRecovery { tags: Tags, first: Tags, busy: Vec<LinkId> },
-    /// M5a §6.3, a restored device: asks `link`, which answered for a backup's first piece, for
-    /// further ones. Their tags are shown to this holder only, and looked up nowhere.
-    AskPieces { link: LinkId, tags: Tags },
+    /// M5a §6.3, a restored device: asks `link`, which gave a backup's first piece under `first`, for
+    /// further ones. Their tags are shown to this holder only, and looked up nowhere. Without `first`:
+    /// for first pieces.
+    AskPieces { link: LinkId, first: Option<Tag>, tags: Tags },
     /// M5a §6.3, mailbox: the tags of every backup piece held here for an owner, and those of each
     /// backup's first piece. A `FetchBundle` for one of `tags` goes to the engine (`PieceAsked`);
-    /// a relay announces `IH_held` for `first` (V10).
+    /// a relay announces `IH_held` for `first` (V10), any other device registers them at its anchors.
     SetKept { tags: Tags, first: Tags },
     /// M5a §6.3, mailbox: the answer to `PieceAsked`; `None` if the piece is gone meanwhile.
-    SendPiece { link: LinkId, tag: Tag, piece: Option<Sealed> },
+    SendPiece { link: LinkId, ask: Option<u32>, tag: Tag, piece: Option<Sealed> },
     /// M5a §6.3: looks up the account beacons under these DHT keys, all at once; answered by
     /// `BeaconItem` for each and one `BeaconEnd`, all with `ask`.
     ReadBeacon { ask: u64, keys: Vec<[u8; 32]> },
@@ -522,8 +524,9 @@ pub enum NetEvent {
     /// Anchor: the served tags that carry a reserved hold, i.e. cached invites (§6.3; router
     /// `SetReservedTags`, which keeps each within `INVITE_TAG_QUOTA`).
     ReservedTags(Tags),
-    /// M5a §6.3, mailbox: a held backup piece was asked for on `link` (answer: `SendPiece`).
-    PieceAsked { link: LinkId, tag: Tag },
+    /// M5a §6.3, mailbox: a held backup piece was asked for on `link` (answer: `SendPiece`). `ask`:
+    /// by somebody whose question an anchor passed on, with this number there.
+    PieceAsked { link: LinkId, ask: Option<u32>, tag: Tag },
     /// M5a §6.3: an item found under key number `at` of `ReadBeacon { ask, .. }`. One with a higher
     /// `seq` may follow. Its signature is the key's.
     BeaconItem { ask: u64, at: usize, seq: i64, value: Sealed },
@@ -678,6 +681,8 @@ struct AnchorLink {
     /// M5a: it had no room for some of our tags (`RegStatus::QuotaFull`). It counts as none in the
     /// search for anchors, and gives way to one that has room.
     full: bool,
+    /// M5a §6.3: the tags of the backups held here that are registered there (`passing`).
+    kept: Vec<[u8; 8]>,
 }
 
 /// An IPv6 socket for the node (N4: IPv6 QUIC on its own socket, the DHT being IPv4 only), and
@@ -800,7 +805,8 @@ pub fn start_with<D: DhtApi>(dht: D, port: u16, sock: Arc<dyn quinn::AsyncUdpSoc
 /// Anchor: a client of a served tag.
 struct Client {
     key: NodeId,
-    /// When its registration ends (Unix ms).
+    /// When it registered first, and when its registration ends (Unix ms).
+    since: u64,
     until: u64,
     /// Registered as an invite's or a backup's tag (`REG_RESERVED_INVITE_TAG`), or with a bundle.
     reserved: bool,
@@ -837,8 +843,9 @@ impl Clients {
     /// A client that is linked always gets a place, so nobody can keep another out. Of those that are
     /// not, the tag remembers as many as an account has devices; the first to register go first. A
     /// device that comes back registers again and gets what is held, on the list or not.
-    fn register(&mut self, new: Client, linked: &std::collections::HashSet<NodeId>) {
+    fn register(&mut self, mut new: Client, linked: &std::collections::HashSet<NodeId>) {
         let k = new.key;
+        new.since = self.get(&k).map_or(new.since, |c| c.since);
         self.0.retain(|c| c.key != k);
         self.0.push(new);
         let gone = |c: &Client| c.key != k && !linked.contains(&c.key);
@@ -969,6 +976,11 @@ struct Actor<D: DhtApi> {
     taking: taking::Taking,
     /// M5a §6.3, mailbox: the backup pieces held for their owners (`NetCmd::SetKept`).
     kept: recovery::Kept,
+    /// M5a §6.3, relay: the questions passed on to clients.
+    passing: passing::Passing,
+    /// What went out, for the tests of who is told what.
+    #[cfg(test)]
+    said: Vec<(LinkId, NetMsg)>,
     /// M5a §6.3: this account's manifest object, and what was asked of another's.
     objects: beacon::Objects,
     /// M5a §6.3, a restored device: the further pieces asked for and not answered yet.
@@ -1013,7 +1025,7 @@ impl<D: DhtApi> Actor<D> {
     fn new(cfg: NetConfig, dht: D, quic: (Arc<QuicNode>, Option<Arc<QuicNode>>, Vec<SocketAddrV6>, NodeId), links: ManagerHandle, events: mpsc::UnboundedSender<NetEvent>, port: u16, (itx, t0): (mpsc::UnboundedSender<Internal>, u64)) -> Self {
         let (quic, quic6, v6_addrs, node_key) = quic;
         let past = past::Past::new(cfg.past_anchors.clone(), now_ms());
-        Self { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), tags_refused: BTreeSet::new(), anchors_full: HashMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: HashMap::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), circuit_serial: 0, called: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), asked_tags: Vec::new(), collected_ms: 0, past, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), taking: taking::Taking::default(), kept: recovery::Kept::default(), objects: beacon::Objects::default(), pieces_asked: std::collections::HashSet::new(), pieces_out: HashMap::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, announced: std::collections::BTreeSet::new(), served_changed: false, served_told: std::collections::BTreeSet::new(), ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() }
+        Self { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), tags_refused: BTreeSet::new(), anchors_full: HashMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: HashMap::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), circuit_serial: 0, called: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), asked_tags: Vec::new(), collected_ms: 0, past, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), relay_peers: std::collections::HashSet::new(), taking: taking::Taking::default(), kept: recovery::Kept::default(), passing: passing::Passing::default(), #[cfg(test)] said: Vec::new(), objects: beacon::Objects::default(), pieces_asked: std::collections::HashSet::new(), pieces_out: HashMap::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, announced: std::collections::BTreeSet::new(), served_changed: false, served_told: std::collections::BTreeSet::new(), ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() }
     }
 
     /// Spec §3.1: sends the routing table's nodes for the node cache (nothing if it is empty).
@@ -1197,9 +1209,9 @@ impl<D: DhtApi> Actor<D> {
                         }
                     }
                     Some(NetCmd::FetchRecovery { tags, first, busy }) => self.fetch_recovery(tags.0, &first.0, &busy),
-                    Some(NetCmd::AskPieces { link, tags }) => self.ask_pieces(link, tags.0),
+                    Some(NetCmd::AskPieces { link, first, tags }) => self.ask_pieces(link, first.map(|t| t.0), tags.0),
                     Some(NetCmd::SetKept { tags, first }) => self.set_kept(tags.0, first.0),
-                    Some(NetCmd::SendPiece { link, tag, piece }) => self.send_piece(link, tag.0, piece.map(|p| p.0)),
+                    Some(NetCmd::SendPiece { link, ask, tag, piece }) => self.send_piece(link, ask, tag.0, piece.map(|p| p.0)),
                     Some(NetCmd::ReadBeacon { ask, keys }) => self.read_beacon(ask, keys),
                     Some(NetCmd::PutBeacon(item)) => self.put_beacon(item),
                     Some(NetCmd::SetObject(v)) => self.set_object(v.into_iter().map(|(t, p)| (t, p.0)).collect()),
@@ -1302,6 +1314,9 @@ impl<D: DhtApi> Actor<D> {
                             if self.past.gone(&p) {
                                 self.tell_anchor_links();
                             }
+                        }
+                        if let Some(p) = was {
+                            self.passing_link_down(id, &p);
                         }
                         self.bound_links.remove(&id);
                         self.objects.link_down(id);
@@ -1745,6 +1760,8 @@ impl<D: DhtApi> Actor<D> {
 
     fn send_net_msg(&mut self, link: LinkId, m: NetMsg) {
         let Some(nl) = self.netlinks.get_mut(&link) else { return };
+        #[cfg(test)]
+        self.said.push((link, m.clone()));
         let seq = nl.seq;
         nl.seq = nl.seq.wrapping_add(1);
         let Ok(parts) = hp_wire::net::split(&m, seq, FrameSize::M.cap()) else { return };
@@ -1847,7 +1864,7 @@ impl<D: DhtApi> Actor<D> {
                         default_until
                     };
                     if free {
-                        self.served.entry(i.tag).or_default().register(Client { key: peer, until, reserved }, &linked);
+                        self.served.entry(i.tag).or_default().register(Client { key: peer, since: now, until, reserved }, &linked);
                     }
                     reply.push(RegisteredItem { tag: i.tag, status: if free { RegStatus::Ok } else { RegStatus::Refused }, hold_until_min: (until / 60_000) as u32 });
                 }
@@ -1890,7 +1907,7 @@ impl<D: DhtApi> Actor<D> {
                 let registered = self.served.get(&invite_tag).and_then(|c| c.get(&peer)).map_or(0, |c| c.until);
                 let until = (now_ms() + hp_wire::consts::ANCHOR_HOLD_MAX_RESERVED.as_millis() as u64).max(registered);
                 let reserved_new = self.cached.insert(invite_tag, (peer, until, bundle)).is_none();
-                let fresh = self.served.insert(invite_tag, Clients(vec![Client { key: peer, until, reserved: true }])).is_none_or(|c| c.get(&peer).is_none());
+                let fresh = self.served.insert(invite_tag, Clients(vec![Client { key: peer, since: now_ms(), until, reserved: true }])).is_none_or(|c| c.get(&peer).is_none());
                 self.served_changed = true;
                 if fresh {
                     self.tell_served();
@@ -1910,9 +1927,28 @@ impl<D: DhtApi> Actor<D> {
                 return;
             }
             NetMsg::FetchBundle { invite_tag } => {
-                if let Some(m) = self.fetch_answer(link, invite_tag) {
+                // M5a §6.3: a client of this anchor may have it
+                if !self.pass_on(link, invite_tag)
+                    && let Some(m) = self.fetch_answer(link, invite_tag)
+                {
                     self.send_net(link, m);
                 }
+                return;
+            }
+            NetMsg::FetchPiece { first, tag } => {
+                if !self.pass_on_piece(link, first, tag)
+                    && let Some(m) = self.fetch_answer(link, tag)
+                {
+                    self.send_net(link, m);
+                }
+                return;
+            }
+            NetMsg::AskClient { ask, tag } => {
+                self.asked_by_anchor(link, ask, tag);
+                return;
+            }
+            NetMsg::ClientReply { ask, tag, bundle } => {
+                self.client_reply(peer, ask, tag, bundle);
                 return;
             }
             NetMsg::BundleReply { invite_tag, bundle } => {
@@ -1940,7 +1976,7 @@ impl<D: DhtApi> Actor<D> {
             NetMsg::Registered(items) => {
                 let ok = items.iter().filter(|i| i.status == RegStatus::Ok).count();
                 // M5a: the anchor has no room: another one is looked for at once
-                if items.iter().any(|i| i.status == RegStatus::QuotaFull)
+                if self.no_room_for_own(link, &items)
                     && let Some(a) = self.anchors.iter_mut().find(|a| a.link == link && !a.full)
                 {
                     a.full = true;
@@ -2098,7 +2134,7 @@ impl<D: DhtApi> Actor<D> {
                 }
             }
             if self.anchors.len() < usize::from(ANCHORS_MAX) {
-                self.anchors.push(AnchorLink { link, relay_node_key: peer, addr, full: false });
+                self.anchors.push(AnchorLink { link, relay_node_key: peer, addr, full: false, kept: Vec::new() });
                 let _ = self.events.send(NetEvent::Anchored { anchors: self.anchors.len() });
                 self.tell_anchor_links();
                 self.register(link);
@@ -2115,7 +2151,7 @@ impl<D: DhtApi> Actor<D> {
         }
     }
 
-    /// The answer to `FetchBundle` on `link`; `None`: the engine gives it.
+    /// This node's own answer to `FetchBundle` on `link`; `None`: the engine gives it.
     ///
     /// An anchor answers from its cache; an inviter from its own single-use invites (a reusable bundle
     /// never comes from the inviter itself: address privacy).
@@ -2124,11 +2160,20 @@ impl<D: DhtApi> Actor<D> {
         if self.piece_before_cache(link, &invite_tag) && self.ask_engine(link, invite_tag) {
             return None;
         }
-        let bundle = self.cached.get(&invite_tag).map(|(_, _, b)| b.clone()).or_else(|| self.invite_cache.iter().find(|(t, b, r)| *t == invite_tag && !*r && !b.is_empty()).map(|(_, b, _)| b.clone())).or_else(|| self.own_piece(link, &invite_tag));
+        let bundle = self.bundle_here(link, &invite_tag);
         if bundle.is_none() && self.ask_engine(link, invite_tag) {
             return None;
         }
         Some(NetMsg::BundleReply { invite_tag, bundle })
+    }
+
+    /// What this node itself has under `tag` for whoever asks on `link`, but for what the engine holds.
+    fn bundle_here(&self, link: LinkId, tag: &[u8; 8]) -> Option<Vec<u8>> {
+        self.cached.get(tag).map(|(_, _, b)| b.clone()).or_else(|| self.invite_cache.iter().find(|(t, b, r)| t == tag && !*r && !b.is_empty()).map(|(_, b, _)| b.clone())).or_else(|| self.own_piece(link, tag))
+    }
+
+    fn has_here(&self, link: LinkId, tag: &[u8; 8]) -> bool {
+        self.kept.has(tag) || self.bundle_here(link, tag).is_some()
     }
 
     /// Relay: announce on today's swarm every `RELAY_ANNOUNCE` (with the mapped port if any).
@@ -2440,11 +2485,13 @@ impl<D: DhtApi> Actor<D> {
         }
         // no more than an anchor takes from one client: the own tags come first (`listen_tags`)
         let most = hp_wire::consts::ANCHOR_CLIENT_TAGS_MAX as usize - usize::from(self.backup.is_some());
-        for chunk in tags[..tags.len().min(most)].chunks(hp_wire::consts::REGISTER_MAX as usize) {
-            let reserved = |t: &[u8; 8]| self.invite_cache.iter().any(|(x, _, _)| x == t);
-            let items = chunk.iter().map(|t| RegisterItem { tag: *t, hold_until_min: 0, flags: if reserved(t) { REG_RESERVED_INVITE_TAG } else { 0 } }).collect();
-            self.send_net(link, NetMsg::Register(items));
-        }
+        self.register_kept(link, true, |x| {
+            for chunk in tags[..tags.len().min(most)].chunks(hp_wire::consts::REGISTER_MAX as usize) {
+                let reserved = |t: &[u8; 8]| x.invite_cache.iter().any(|(u, _, _)| u == t);
+                let items = chunk.iter().map(|t| RegisterItem { tag: *t, hold_until_min: 0, flags: if reserved(t) { REG_RESERVED_INVITE_TAG } else { 0 } }).collect();
+                x.send_net(link, NetMsg::Register(items));
+            }
+        });
     }
 
     /// Anchor: announces `IH_tag` for tags with a linked client and `IH_held` for those with another
@@ -2755,6 +2802,7 @@ impl<D: DhtApi> Actor<D> {
         let now = now_ms();
         self.early_streams.retain(|_, e| e.until_ms > now);
         self.tick_circuits(now);
+        self.tick_passing(now);
         self.tick_anchors(now);
         self.tick_tags(now);
         self.tick_object(now);
@@ -3230,17 +3278,17 @@ mod clients_tests {
         let mut linked: HashSet<NodeId> = (1..=50).map(key).collect();
         for i in 1..=50 {
             assert_eq!(c.free(&key(i), false, false, &linked), Free::Beside);
-            c.register(Client { key: key(i), until: 1, reserved: false }, &linked);
+            c.register(Client { key: key(i), since: 0, until: 1, reserved: false }, &linked);
         }
         assert_eq!(c.0.len(), 50);
         // 30 of them leave; the owner's device is one of 21 linked then
         linked.retain(|k| k[0] > 30);
         linked.insert(key(100));
-        c.register(Client { key: key(100), until: 1, reserved: false }, &linked);
+        c.register(Client { key: key(100), since: 0, until: 1, reserved: false }, &linked);
         let left: Vec<u8> = c.0.iter().map(|x| x.key[0]).collect();
         assert_eq!(left, (23..=50).chain([100]).collect::<Vec<u8>>());
         // to register again is not a second place
-        c.register(Client { key: key(23), until: 2, reserved: false }, &linked);
+        c.register(Client { key: key(23), since: 0, until: 2, reserved: false }, &linked);
         assert_eq!((c.0.len(), c.get(&key(23)).map(|x| x.until)), (29, Some(2)));
     }
 
@@ -3249,7 +3297,7 @@ mod clients_tests {
     #[test]
     fn an_anchor_has_room_for_64_tags_of_a_client_and_2000_in_all() {
         let tag = |i: u32| (u64::from(i) << 8).to_be_bytes();
-        let of = |i: u8| Clients(vec![Client { key: key(i), until: 1, reserved: false }]);
+        let of = |i: u8| Clients(vec![Client { key: key(i), since: 0, until: 1, reserved: false }]);
         let mut served: HashMap<[u8; 8], Clients> = (0..63).map(|i| (tag(i), of(1))).collect();
         assert!(has_room(&served, 8, &key(1), &tag(63)));
         served.insert(tag(63), of(1));
@@ -3269,7 +3317,7 @@ mod clients_tests {
     fn a_reserved_tag_has_one_client_and_a_devices_tag_does_not_become_one() {
         let all: HashSet<NodeId> = [key(1), key(2)].into();
         let only2: HashSet<NodeId> = [key(2)].into();
-        let with = |reserved| Clients(vec![Client { key: key(1), until: 1, reserved }]);
+        let with = |reserved| Clients(vec![Client { key: key(1), since: 0, until: 1, reserved }]);
         assert_eq!(Clients::default().free(&key(2), true, false, &all), Free::Alone);
         // key 1 has it as an invite's
         for reserved in [false, true] {
@@ -3539,7 +3587,7 @@ mod register_again_tests {
     fn asked(a: &mut Actor<Quiet>, n: u8) -> usize {
         let tags: Vec<[u8; 8]> = (0..n).map(|i| [i + 1; 8]).collect();
         a.my_tags = tags.clone();
-        a.anchors.push(AnchorLink { link: 1, relay_node_key: [1; 32], addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1), full: false });
+        a.anchors.push(AnchorLink { link: 1, relay_node_key: [1; 32], addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1), full: false, kept: Vec::new() });
         let refused = [tags[tags.len() - 1]];
         let mut times = 0;
         let start = now_ms();
@@ -3617,7 +3665,7 @@ mod register_again_tests {
         let (t, b) = ([1u8; 8], [9u8; 8]);
         a.my_tags = vec![t];
         a.backup = Some((b, vec![0; 100]));
-        a.anchors.push(AnchorLink { link: 1, relay_node_key: [1; 32], addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1), full: false });
+        a.anchors.push(AnchorLink { link: 1, relay_node_key: [1; 32], addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1), full: false, kept: Vec::new() });
         let seq = |a: &Actor<Quiet>| a.netlinks.get(&1).map(|n| n.seq).unwrap();
         a.register(1);
         a.post_backup(1);
@@ -3641,7 +3689,7 @@ mod register_again_tests {
         let (mut a, _keep) = actor(Quiet::default());
         let (t, u) = ([1u8; 8], [2u8; 8]);
         a.my_tags = vec![t, u];
-        a.anchors.push(AnchorLink { link: 1, relay_node_key: [1; 32], addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1), full: false });
+        a.anchors.push(AnchorLink { link: 1, relay_node_key: [1; 32], addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1), full: false, kept: Vec::new() });
         let seq = |a: &Actor<Quiet>| a.netlinks.get(&1).map(|n| n.seq).unwrap();
         a.register(1);
         a.on_net_msg(1, answer(&[t, u], &[t]));

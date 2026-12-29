@@ -120,7 +120,11 @@ impl Live {
     /// Has the internet node ask for them.
     pub(super) fn ask_pieces(&mut self, n: &hp_net::node::NetHandle, now: u64) {
         for (link, tags) in self.recovery_asks(now) {
-            n.send(hp_net::node::NetCmd::AskPieces { link, tags: hp_net::tagdir::Tags(tags) });
+            let first = match (self.search.as_ref().and_then(|s| s.search.as_ref()), self.recovery.as_ref()) {
+                (Some(s), Some(k)) => s.first_of(k, link, &tags),
+                _ => None,
+            };
+            n.send(hp_net::node::NetCmd::AskPieces { link, first: first.map(hp_net::tagdir::Tag), tags: hp_net::tagdir::Tags(tags) });
         }
     }
 

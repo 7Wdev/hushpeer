@@ -745,8 +745,8 @@ fn a_mailbox_tells_the_internet_node_what_it_holds() {
     let first = vec![keys.piece_tag(week_of(t), 0)];
     assert_eq!(told(&mut p, t), Some((held.keys().copied().collect(), first.clone())));
     assert_eq!((told(&mut p, t + 2_000), told(&mut p, t + 2 * MIN)), (None, None), "once");
-    let piece = |p: &mut Pair, tag: [u8; 8]| match p.m.live().piece_for(9, Tag(tag), t) {
-        NetCmd::SendPiece { link: 9, tag: x, piece } if x.0 == tag => piece.map(|s| s.0),
+    let piece = |p: &mut Pair, tag: [u8; 8]| match p.m.live().piece_for((9, None), Tag(tag), t) {
+        NetCmd::SendPiece { link: 9, ask: None, tag: x, piece } if x.0 == tag => piece.map(|s| s.0),
         _ => panic!(),
     };
     for (tag, bytes) in &held {
@@ -791,6 +791,12 @@ fn file_as(p: &mut Pair, by: u8, like: AccountBackupV2, tags: &[[u8; 8]], t: u64
 /// R searches at mailbox M on link `l`, with the questions as the internet node sends them and M's
 /// own answers, until it has the backup. How long that took, and how many pieces.
 fn search_at(r: &mut R, p: &mut Pair, l: u64) -> Option<(u64, usize)> {
+    search_as(r, p, (l, None), |_, _| ())
+}
+
+/// The same as asker `who`, with `between` before each question.
+fn search_as(r: &mut R, p: &mut Pair, who: (u64, Option<u32>), mut between: impl FnMut(&mut Pair, u64)) -> Option<(u64, usize)> {
+    let l = who.0;
     use hp_net::node::NetCmd;
     let begun = r.now;
     p.m.live().link_node.insert(l, [1; 32]);
@@ -806,7 +812,8 @@ fn search_at(r: &mut R, p: &mut Pair, l: u64) -> Option<(u64, usize)> {
         }
         while !asks.is_empty() {
             let t = asks.remove(0);
-            let NetCmd::SendPiece { piece, .. } = p.m.live().piece_for(l, hp_net::tagdir::Tag(t), now) else { panic!() };
+            between(p, now);
+            let NetCmd::SendPiece { piece, .. } = p.m.live().piece_for(who, hp_net::tagdir::Tag(t), now) else { panic!() };
             pieces += usize::from(piece.is_some());
             r.n.live().recovery_answer(l, &t, piece.as_ref().map(|x| &x.0[..]), now);
             asks.extend(r.n.live().recovery_asks(now).into_iter().flat_map(|(_, t)| t));
@@ -836,6 +843,30 @@ fn a_bad_mailbox_does_not_hide_the_backup_at_a_good_one() {
     assert_eq!(restored(&r.events()), Some(1));
     p.m.down(9);
     assert_eq!(p.m.live().turns.links(), 0, "the link's turns go with it");
+}
+
+/// Mallory again, and M is behind a NAT, so all who ask it come on its anchor's link. Mallory's set at
+/// M has its first piece under a tag of Mallory's own and the further ones under E's, and Mallory asks
+/// for that first piece before each question of E's new device. The numbers that the anchor gives
+/// them keep them apart; with one for both, the backup wouldn't be found.
+#[test]
+fn somebody_at_the_same_anchor_does_not_mix_a_set_into_the_backup() {
+    for (apart, seed) in [(true, 623), (false, 626)] {
+        let name = format!("apart-{apart}");
+        let (mut p, keys, t) = owner(&name, seed);
+        let n = held_at(&mut p, &keys).len();
+        let mut tags = keys.piece_tags(week_of(t), n).unwrap();
+        tags[0] = [0x4D; 8];
+        let like = opened(&mut p, &keys);
+        file_as(&mut p, 0x3A, like, &tags, t);
+        let mut r = R::new(&name, &mut p, t, seed + 1);
+        let mallory = (9, Some(if apart { 2 } else { 1 }));
+        let found = search_as(&mut r, &mut p, (9, Some(1)), |p, now| {
+            p.m.live().piece_for(mallory, hp_net::tagdir::Tag([0x4D; 8]), now);
+        });
+        assert_eq!(found.is_some(), apart, "{found:?}");
+        assert!(found.is_none_or(|(ms, _)| ms <= 2_000), "{found:?}");
+    }
 }
 
 /// Twelve owners at M do it together, each with another set: twelve tries.

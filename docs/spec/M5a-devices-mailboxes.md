@@ -993,7 +993,7 @@ The mailbox account is already the owner's contact. Contacts already know the ow
 | When each owner device collects, and over which link. | Any content: every bundle is sealed per session. |
 | The owner's recovery tag for each week it holds a backup (§6.2), so it can link those weeks. | The backup's content (sealed under `backup_key`). |
 
-A **stranger** that carries a bundle sees 5 tags it cannot tell apart (HLD §8.4: mailbox tags look like device tags). A DHT observer sees `IH_held` only for recovery tags (V10), which only the owner can compute.
+A **stranger** that carries a bundle sees 5 tags it cannot tell apart (HLD §8.4: mailbox tags look like device tags). A DHT observer sees `IH_held` only for recovery tags (V10), which only the owner can compute, and `IH_tag` for them at the anchors of a mailbox behind a NAT (§6.3).
 
 **Residuals, not removed in M5a:**
 
@@ -1129,7 +1129,7 @@ If the contacts do not fit, the newest-active contacts are kept and the blob say
 
 ### 6.3 Restoring
 
-After `RestoreAccount` (M4 §15.8), the new device looks for 14 weeks of recovery tags (`RECOVERY_LOOKBACK_WEEKS`) as in M4: `FetchBundle` on its anchor links and on links whose peer showed a valid relay hello, `IH_tag` and `IH_held` lookups, for up to `RESTORE_SEARCH_MS`. A mailbox that strangers can reach (a relay) announces `IH_held` for piece 0's tag, and every mailbox serves each piece it holds like an anchor serves a cached bundle, to whoever names its tag; the restorer reads `count` from piece 0 and fetches pieces 1 to `count − 1` by their tags from the same holder, joins them and opens the blob. Among version 2 blobs the greatest `(seq, seq_device)` wins, whatever week's tags it was found under (§6.1). A version 2 blob wins over any version 1 blob; a version 1 blob from a later week than the chosen blob's `made_week` only adds its blocks.
+After `RestoreAccount` (M4 §15.8), the new device looks for 14 weeks of recovery tags (`RECOVERY_LOOKBACK_WEEKS`) as in M4: `FetchBundle` on its anchor links and on links whose peer showed a valid relay hello, `IH_tag` and `IH_held` lookups, for up to `RESTORE_SEARCH_MS`. A mailbox that strangers can reach (a relay) announces `IH_held` for piece 0's tag, a mailbox behind a NAT is found through its anchors (below); and every mailbox serves each piece it holds like an anchor serves a cached bundle, to whoever names its tag; the restorer reads `count` from piece 0 and fetches pieces 1 to `count − 1` by their tags from the same holder, joins them and opens the blob. Among version 2 blobs the greatest `(seq, seq_device)` wins, whatever week's tags it was found under (§6.1). A version 2 blob wins over any version 1 blob; a version 1 blob from a later week than the chosen blob's `made_week` only adds its blocks.
 
 **What the search asks of whom** (`hp-node::backup_restore`; its numbers are node-local). A piece alone proves nothing, only the whole blob is authenticated, so a holder may lie:
 - At most 4 sets are collected at once, one per holder and 2 of the same post, and at most 32 first pieces wait. That bounds the memory.
@@ -1146,6 +1146,31 @@ After `RestoreAccount` (M4 §15.8), the new device looks for 14 weeks of recover
   - *The memory of what did not open is per holder, never for all.* The hash is the first piece's only, and M holds the true one: it could give that with a forged rest, and the restorer would refuse the true set everywhere.
   - *What it shows:* whoever knows a tag and asks for it again and again on one link learns how many sets lie under it there, not whose. Only the account's own devices and mailboxes know the tags, or whoever these told, and there is more than one set only if one of them filed it. The DHT sees one `IH_held` as before.
 - *Residual:* a holder is a link. Somebody who knows the tags (a mailbox does) and comes back on new links again and again starts anew each time, and can keep an honest holder waiting.
+
+**A mailbox behind a NAT is found through its own anchor** (orch, issue #1, 8196938879; `hp-net` `node/passing.rs`). It must not announce itself: its address would be in the DHT (V10), and strangers can't reach it there. But it has anchors, relays that speak for its other tags already.
+1. **The mailbox B registers the tag of piece 0 of each backup it holds at its anchors,** with a plain `Register` (M4 §6.1). They announce it as every client's tag, and can't tell it from one. A relay registers none, since it announces them itself.
+   - *Apart from B's own tags.* They aren't among the tags B listens for, so they are neither in its interest filter nor among those it asks holders for. A tag that is B's own as well, because an owner filed under it, stays B's own: it is registered as such, and isn't given up with the backup.
+   - *Room.* B's own tags come first. The backups' have what is left of `ANCHOR_CLIENT_TAGS_MAX` (64) beside them, the pieces of B's manifest object and a few to spare: about 25 to 40. If B has more, each of its anchors has others of them.
+2. **The restored device R finds the anchor** by `IH_tag`, as it finds any holder, checks its relay hello and asks it with `FetchBundle`. For the further pieces it says that they are such: `FetchPiece { first, tag }`, with the tag under which this holder gave the first one. A holder that has them itself answers as before.
+3. **The anchor passes the question on** if a linked client registered the tag: `AskClient { ask, tag }`, and B's `ClientReply { ask, tag, bundle }` goes back to R as a `BundleReply`. A `FetchPiece` goes to the client that gave `first` on that link, since nobody registers the tags of pieces 1 to n.
+   - *Why R names the first tag.* If the anchor passed on whatever comes next on the link, B would hear what else R asks this relay for. After the restore that is the pieces of its contacts' manifest objects, whose tags B can work out for the contacts that it has too: it would learn whom both know.
+   - *`ask` is R's number at B,* drawn at random, and all that B learns of R. B gives its owners' sets in turn to each asker (above, *Several sets under one tag*), and everybody who comes by one anchor comes on one link. Without the number they would take each other's turns. A bad mailbox that is an owner at B could file forged pieces under the account's further tags, come by the same anchor again and again, and have them mixed into R's set each time.
+   - *Several clients with one tag* take turns on each link, first piece by first piece, the one that registered first first, and with them what the anchor itself has under the tag (a cached bundle, a held backup). Any client may register any tag, so nobody can hide another. Whoever has nothing, or is gone, is followed by the next; so is one that doesn't answer for 10 s.
+   - *An invite's tag* (`REG_RESERVED_INVITE_TAG`) is never passed on: its bundle is at the anchor or nowhere.
+   - *B answers `AskClient` with pieces of the backups it holds,* and with nothing else it has. It answers whoever asks, as it does for a `FetchBundle`: a tag names the piece, and that is all it takes.
+   - *A question can be lost with a link of B's.* The anchor sends it again over the link that took its place, and when R asks again after 4 s or more.
+4. **Bounds** (implementation constants). At most 4 links ask one client at once; a link that others wait for keeps its place for a minute at most. What a link was promised by a client counts as an answer that waits for it (M4 §5), so at most 64 pieces are under way for it. The anchor keeps none of them. A question that finds no place gets no answer and is asked again, since a "nothing" would send R away.
+- **What each learns.**
+  - R and the DHT: that a relay speaks for somebody who has the backup, as before for a relay that has it. Not who, and no address.
+  - *The anchor: that its client B holds a backup,* once somebody asks for it, and the size of it. It sees B's address anyway, and it sees R's. It can't tell whose backup it is, nor open it.
+  - B: that somebody looks for that backup now, as a mailbox that is asked itself.
+  - A stranger that names tags at random hears "nothing" at once, the same whether clients are there or not, and no client hears of it. Whoever knows a tag that a client registered for itself, such as a contact, can tell by the time an answer takes that the client is linked here; `IH_tag` says so already.
+- *Its cost:* the tags of the backups count among an anchor's 2,000 (`LISTEN_TAGS_MAX`), 3 to 5 more for a client with as many owners.
+- *Residuals.* A co-mailbox knows the tags, and with them it can
+  - register them at the same anchor, on many links, and give a first piece and nothing after it: each of these costs R a lie of that anchor, 5 s and twice as long each time, so 7 of them outlast the search there. B's other anchors and the other mailboxes are not affected, unless it does it there too;
+  - ask B by its anchor again and again, and use up its connection and data, as it can on a link of its own;
+  - register one as an invite's at an anchor before B does (M4 §6.1), and keep B's registration out there.
+  An anchor can say that nobody has anything. R then has B's other anchors, and the other mailboxes'.
 
 From a version 2 blob the device restores the blocklist (as M4), its own address key set and mailbox assignments (it keeps listening on the old tags, so contacts' new messages reach it), the contact list, invites and settings, and raises its manifest version above `manifest_floor`.
 

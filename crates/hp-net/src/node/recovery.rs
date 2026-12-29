@@ -6,7 +6,8 @@
 //! engine ([`NetEvent::PieceAsked`], [`NetCmd::SendPiece`]).
 //!
 //! `IH_held` is announced for a set's first piece and for nothing else (V10), and only by a node
-//! that strangers can reach (a relay): an address behind a NAT would send a restorer nowhere.
+//! that strangers can reach (a relay): an address behind a NAT would send a restorer nowhere. Any
+//! other node registers these tags at its anchors, which speak for it (`passing`).
 //!
 //! And the restored device's: what came for its recovery tags goes to the engine with the link it
 //! came on, since the other pieces are asked of that holder only.
@@ -38,6 +39,15 @@ impl Kept {
         self.first.is_empty()
     }
 
+    pub(super) fn has(&self, tag: &[u8; 8]) -> bool {
+        self.tags.contains(tag)
+    }
+
+    /// The tags of the sets' first pieces.
+    pub(super) fn firsts(&self) -> &[[u8; 8]] {
+        &self.first
+    }
+
     /// What is announced for them.
     pub(super) fn infohashes(&self) -> impl Iterator<Item = [u8; 20]> + '_ {
         self.first.iter().map(tagdir::held_infohash)
@@ -53,6 +63,10 @@ impl<D: DhtApi> Actor<D> {
         self.kept.tags = tags.into_iter().collect();
         self.kept.from_cache.retain(|(_, t)| first.contains(t));
         self.kept.first = first;
+        // what is gone leaves the anchors, what is new goes there
+        for l in self.anchors.iter().map(|a| a.link).collect::<Vec<_>>() {
+            self.register_kept(l, false, |_| ());
+        }
     }
 
     /// `FetchBundle` for `tag` on `link`: whether a held piece goes before what this anchor has in
@@ -82,20 +96,31 @@ impl<D: DhtApi> Actor<D> {
     pub(super) fn ask_engine(&mut self, link: LinkId, tag: [u8; 8]) -> bool {
         let ours = self.kept.tags.contains(&tag);
         if ours {
-            *self.pieces_out.entry(link).or_default() += 1;
-            let _ = self.events.send(NetEvent::PieceAsked { link, tag: Tag(tag) });
+            self.piece_asked(link, None, tag);
         }
         ours
     }
 
-    /// Asks `link` for further pieces.
-    pub(super) fn ask_pieces(&mut self, link: LinkId, tags: Vec<[u8; 8]>) {
+    /// Asks the engine for a held piece, for `link` or for whoever has the number `ask` there.
+    pub(super) fn piece_asked(&mut self, link: LinkId, ask: Option<u32>, tag: [u8; 8]) {
+        *self.pieces_out.entry(link).or_default() += 1;
+        let _ = self.events.send(NetEvent::PieceAsked { link, ask, tag: Tag(tag) });
+    }
+
+    /// Asks `link` for further pieces of what it gave under `first`, or for first ones.
+    pub(super) fn ask_pieces(&mut self, link: LinkId, first: Option<[u8; 8]>, tags: Vec<[u8; 8]>) {
         if self.recovery.is_empty() || !self.netlinks.contains_key(&link) {
             return;
         }
         for t in tags {
             self.pieces_asked.insert((link, t));
-            self.send_net(link, NetMsg::FetchBundle { invite_tag: t });
+            self.send_net(
+                link,
+                match first {
+                    None => NetMsg::FetchBundle { invite_tag: t },
+                    Some(first) => NetMsg::FetchPiece { first, tag: t },
+                },
+            );
         }
     }
 

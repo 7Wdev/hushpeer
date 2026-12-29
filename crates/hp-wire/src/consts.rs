@@ -709,7 +709,7 @@ pub const RELAY_POW_BITS: u32 = 11;
 /// M4 §4.2: a relay announces on `IH_relay(day)` this often.
 pub const RELAY_ANNOUNCE: Duration = secs(20 * MIN);
 /// M4 §5: the net channel's message format version (first byte of every net message).
-pub const NET_VERSION: u8 = 2;
+pub const NET_VERSION: u8 = 3;
 /// M4 §6.1: tags an anchor serves for one client. Two key sets, own and old, with 20 invites are 64.
 pub const ANCHOR_CLIENT_TAGS_MAX: u32 = 64;
 /// M4 §8: tags per `Register` / `Registered` / `Unregister` message.

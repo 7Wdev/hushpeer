@@ -40,7 +40,9 @@ pub mod msg_type {
     pub const PROBE_ASK: u8 = 0x10;
     pub const PROBE_DONE: u8 = 0x11;
     pub const INVITE_PUNCH: u8 = 0x12;
-    // 0x13 to 0x15: M5a §6.3 (a mailbox behind a NAT), on its way
+    pub const ASK_CLIENT: u8 = 0x13;
+    pub const CLIENT_REPLY: u8 = 0x14;
+    pub const FETCH_PIECE: u8 = 0x15;
     pub const TAKE_THERE: u8 = 0x16;
 }
 
@@ -116,6 +118,15 @@ pub enum NetMsg {
     /// `invite_tag`, sent to an anchor that serves the tag; `sealed` as in `PunchRequest`, under
     /// the invite's punch key. The anchor forwards it as `PunchForward`.
     InvitePunch { invite_tag: [u8; 8], sealed: Box<[u8; PUNCH_SEALED_LEN]> },
+    /// M5a §6.3: an anchor passes on to its client what somebody asked it for (`FetchBundle`).
+    /// `ask` stands for the asker, whom the client learns nothing else about: whoever asks again
+    /// has the same number, and no two have one at the same client.
+    AskClient { ask: u32, tag: [u8; 8] },
+    /// M5a §6.3: the client's answer, which the anchor passes back as a `BundleReply`.
+    ClientReply { ask: u32, tag: [u8; 8], bundle: Option<Vec<u8>> },
+    /// M5a §6.3: asks for a further piece of the backup whose first piece the other end gave under
+    /// `first`; answered as a `FetchBundle` is.
+    FetchPiece { first: [u8; 8], tag: [u8; 8] },
     /// M4 §6.1: a sender has its own anchor look up the anchors of these recipient tags, go there
     /// and hand over what it holds for them. The sender itself goes to nobody it doesn't know. No answer.
     TakeThere(Vec<[u8; 8]>),
@@ -132,6 +143,37 @@ fn get_endpoint(r: &mut Reader<'_>) -> Result<Endpoint> {
     Ok(Endpoint { addr, port })
 }
 
+/// `found` u8, and then, if there is one, `len` u16 and the bundle.
+fn put_found(v: &mut Vec<u8>, bundle: Option<&[u8]>) -> Result<()> {
+    let Some(b) = bundle else {
+        v.push(0);
+        return Ok(());
+    };
+    if b.is_empty() || b.len() > INVITE_BUNDLE_MAX {
+        return Err(oor(Field::NetLen, v.len() + 1));
+    }
+    v.push(1);
+    v.extend_from_slice(&(b.len() as u16).to_be_bytes());
+    v.extend_from_slice(b);
+    Ok(())
+}
+
+fn get_found(r: &mut Reader<'_>) -> Result<Option<Vec<u8>>> {
+    let at = r.offset();
+    match r.u8()? {
+        0 => Ok(None),
+        1 => {
+            let at = r.offset();
+            let len = usize::from(r.u16()?);
+            if len == 0 || len > INVITE_BUNDLE_MAX {
+                return Err(oor(Field::NetLen, at));
+            }
+            Ok(Some(r.bytes(len)?.to_vec()))
+        }
+        _ => Err(oor(Field::NetStatus, at)),
+    }
+}
+
 impl NetMsg {
     pub fn msg_type(&self) -> u8 {
         use msg_type::*;
@@ -146,6 +188,9 @@ impl NetMsg {
             Self::DropBundle { .. } => DROP_BUNDLE,
             Self::PunchRequest { .. } => PUNCH_REQUEST,
             Self::InvitePunch { .. } => INVITE_PUNCH,
+            Self::AskClient { .. } => ASK_CLIENT,
+            Self::ClientReply { .. } => CLIENT_REPLY,
+            Self::FetchPiece { .. } => FETCH_PIECE,
             Self::PunchForward { .. } => PUNCH_FORWARD,
             Self::RelayOpen { .. } => RELAY_OPEN,
             Self::RelayIncoming { .. } => RELAY_INCOMING,
@@ -210,17 +255,20 @@ impl NetMsg {
             Self::FetchBundle { invite_tag } | Self::DropBundle { invite_tag } => v.extend_from_slice(invite_tag),
             Self::BundleReply { invite_tag, bundle } => {
                 v.extend_from_slice(invite_tag);
-                match bundle {
-                    None => v.push(0),
-                    Some(b) => {
-                        if b.is_empty() || b.len() > INVITE_BUNDLE_MAX {
-                            return Err(oor(Field::NetLen, 10));
-                        }
-                        v.push(1);
-                        v.extend_from_slice(&(b.len() as u16).to_be_bytes());
-                        v.extend_from_slice(b);
-                    }
-                }
+                put_found(&mut v, bundle.as_deref())?;
+            }
+            Self::AskClient { ask, tag } => {
+                v.extend_from_slice(&ask.to_be_bytes());
+                v.extend_from_slice(tag);
+            }
+            Self::FetchPiece { first, tag } => {
+                v.extend_from_slice(first);
+                v.extend_from_slice(tag);
+            }
+            Self::ClientReply { ask, tag, bundle } => {
+                v.extend_from_slice(&ask.to_be_bytes());
+                v.extend_from_slice(tag);
+                put_found(&mut v, bundle.as_deref())?;
             }
             Self::PunchRequest { target, sealed } => {
                 v.extend_from_slice(target);
@@ -265,7 +313,7 @@ impl NetMsg {
     /// ignored (§5). Errors: unknown `NET_VERSION`, out-of-range fields, trailing bytes.
     pub fn decode(msg_type: u8, data: &[u8]) -> Result<Option<Self>> {
         use msg_type::*;
-        if !(RELAY_HELLO..=INVITE_PUNCH).contains(&msg_type) && msg_type != TAKE_THERE {
+        if !(RELAY_HELLO..=TAKE_THERE).contains(&msg_type) {
             return Ok(None);
         }
         let mut r = Reader::new(data);
@@ -346,20 +394,20 @@ impl NetMsg {
             FETCH_BUNDLE => Self::FetchBundle { invite_tag: *r.array::<8>()? },
             BUNDLE_REPLY => {
                 let invite_tag = *r.array::<8>()?;
-                let at = r.offset();
-                let bundle = match r.u8()? {
-                    0 => None,
-                    1 => {
-                        let at = r.offset();
-                        let len = usize::from(r.u16()?);
-                        if len == 0 || len > INVITE_BUNDLE_MAX {
-                            return Err(oor(Field::NetLen, at));
-                        }
-                        Some(r.bytes(len)?.to_vec())
-                    }
-                    _ => return Err(oor(Field::NetStatus, at)),
-                };
-                Self::BundleReply { invite_tag, bundle }
+                Self::BundleReply { invite_tag, bundle: get_found(&mut r)? }
+            }
+            ASK_CLIENT => {
+                let ask = r.u32()?;
+                Self::AskClient { ask, tag: *r.array::<8>()? }
+            }
+            FETCH_PIECE => {
+                let first = *r.array::<8>()?;
+                Self::FetchPiece { first, tag: *r.array::<8>()? }
+            }
+            CLIENT_REPLY => {
+                let ask = r.u32()?;
+                let tag = *r.array::<8>()?;
+                Self::ClientReply { ask, tag, bundle: get_found(&mut r)? }
             }
             DROP_BUNDLE => Self::DropBundle { invite_tag: *r.array::<8>()? },
             PUNCH_REQUEST => {
