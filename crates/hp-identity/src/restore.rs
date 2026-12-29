@@ -938,3 +938,21 @@ pub fn forget_restored_devices(store: &mut Store, account_id: &Id) -> Result<()>
         Ok(())
     })
 }
+
+/// The contacts whose push has not ended (§6.3 step 6), the most active first: in the order in which
+/// the backup had them.
+pub fn restored_accounts(store: &Store) -> Result<Vec<Id>> {
+    let mut st = store.conn().prepare_cached("SELECT c.account_id FROM contact c WHERE c.provisional = 0 AND EXISTS (SELECT 1 FROM restored_device r WHERE r.account_id = c.account_id) ORDER BY c.rowid")?;
+    let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?.collect::<core::result::Result<Vec<_>, _>>()?;
+    rows.iter().map(|a| arr(a, "contact.account_id")).collect()
+}
+
+/// The push to each of `accounts` has ended ([`forget_restored_devices`]), in one transaction.
+pub fn end_push(store: &mut Store, accounts: &[Id]) -> Result<()> {
+    txn(store, |tx, _| {
+        for a in accounts {
+            tx.execute("DELETE FROM restored_device WHERE account_id = ?1", [&a[..]])?;
+        }
+        Ok(())
+    })
+}

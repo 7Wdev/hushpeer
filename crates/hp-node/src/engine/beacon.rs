@@ -8,8 +8,8 @@
 //!   the anchors change. That read is also the watch of §3.6. A beacon that names a newer own
 //!   manifest is never written over: an old phone that comes on again must not hide the restored one.
 //! - **Contacts are read on demand**, never by a sweep ([`Live::beacon_wanted`]): cases (a) to (d) of
-//!   §6.3. Case (e), a notice or an offer that names the object itself, is [`Live::fetch_object`],
-//!   for the push of step 6.
+//!   §6.3. Case (e), a notice or an offer that names the object itself, is [`Live::fetch_from`], for
+//!   the push of step 6 (`engine::push`).
 //! - **The pull after a restore** ([`Live::pull_contacts`]) reads every contact once, in the backup's
 //!   order.
 //!
@@ -37,7 +37,7 @@ const LOOK_MS: u64 = 5_000;
 const OWN_LOOK_MS: u64 = 30_000;
 /// Case (a): a race that has brought no link by then has failed (ALGORITHMS §9: a direct dial, the
 /// punch and the relayed circuit are all under way after 10 s).
-const RACE_MS: u64 = 15_000;
+pub(super) const RACE_MS: u64 = 15_000;
 /// The pieces of the object before this one stay at the anchors for so long after the beacon names
 /// the new one: somebody may be fetching them, or read the old item yet.
 const OLD_OBJECT_MS: u64 = 10 * 60_000;
@@ -169,6 +169,28 @@ impl State {
         self.own_looked_ms = 0;
     }
 
+    /// A read or a fetch for `account` goes on, or what it brought is not applied and written yet.
+    pub(super) fn at_work(&self, account: &[u8; 32]) -> bool {
+        self.reader.busy(account) || self.ended.iter().any(|e| e.account == *account) || self.noted.iter().any(|n| n.account == *account)
+    }
+
+    /// The pull after a restore is not over for one of `accounts`. Those that a metered network keeps
+    /// from being pulled don't count.
+    pub(super) fn pulling(&self, accounts: &[[u8; 32]]) -> bool {
+        let queued: BTreeSet<&[u8; 32]> = self.queue.iter().collect();
+        !self.resumed || !self.restored.is_empty() || accounts.iter().any(|a| queued.contains(a) || self.at_work(a))
+    }
+
+    /// The internet node has the own object, for whoever asks.
+    pub(super) fn object_given(&self) -> bool {
+        self.own.object.is_some()
+    }
+
+    /// The anchors that hold the own object, once the beacon names it; none before.
+    pub(super) fn published(&self) -> &[Anchor] {
+        if self.own.done.is_some() && self.own.object.is_some() { &self.anchors } else { &[] }
+    }
+
     fn want(&mut self, account: [u8; 32], first: bool) {
         if self.reader.busy(&account) {
             return;
@@ -183,7 +205,7 @@ impl State {
     }
 }
 
-fn copy_ref(r: &ObjectRef) -> ObjectRef {
+pub(super) fn copy_ref(r: &ObjectRef) -> ObjectRef {
     ObjectRef { object_key: hp_wire::SecretKey32::from_bytes(*r.object_key.expose_secret()), object_hash: r.object_hash, piece_count: r.piece_count }
 }
 
@@ -204,23 +226,23 @@ fn next_seq(seen: Option<i64>, now: u64) -> Option<i64> {
 impl Live {
     /// Whether `account` is a contact whose beacon may be read: its key set came from itself or a
     /// backup, and the user did not block it.
-    fn is_contact(&self, account: &[u8; 32]) -> bool {
+    pub(super) fn is_contact(&self, account: &[u8; 32]) -> bool {
         !self.dev.blocked.contains(account)
             && self.store.conn().query_row("SELECT count(*) FROM contact WHERE account_id = ?1 AND provisional = 0", [&account[..]], |r| r.get::<_, i64>(0)).is_ok_and(|n| n > 0)
     }
 
-    fn links_to(&self, account: &[u8; 32]) -> Vec<u64> {
+    pub(super) fn links_to(&self, account: &[u8; 32]) -> Vec<u64> {
         self.bound.iter().filter(|(_, d)| d.0 == *account).map(|(l, _)| *l).collect()
     }
 
     /// §6.3, case (e): fetches the object that a `ReintroNotice` or `ReintroOffer` of contact
-    /// `account` names. What comes is taken as from a beacon. (Part C's way in.)
-    #[allow(dead_code)]
-    pub(super) fn fetch_object(&mut self, account: &[u8; 32], manifest_version: u64, object: &ObjectRef, anchors: &[Anchor], now: u64) {
+    /// `account` names, from `links` first and then from `anchors`. What comes is taken as from a
+    /// beacon.
+    pub(super) fn fetch_from(&mut self, account: &[u8; 32], manifest_version: u64, object: &ObjectRef, anchors: &[Anchor], links: Vec<u64>, now: u64) {
         if self.beacon.reader.busy(account) || !self.is_contact(account) {
             return;
         }
-        let r = Request { account: *account, keys: Vec::new(), stored: self.object_held(account), skip: Vec::new(), links: self.links_to(account) };
+        let r = Request { account: *account, keys: Vec::new(), stored: self.object_held(account), skip: Vec::new(), links };
         let out = self.beacon.reader.fetch(r, manifest_version, copy_ref(object), anchors.to_vec(), now);
         self.beacon.took(out);
     }
@@ -255,7 +277,7 @@ impl Live {
     }
 
     /// The manifest version and the last object held of `account`.
-    fn object_held(&self, account: &[u8; 32]) -> Option<(u64, [u8; 32])> {
+    pub(super) fn object_held(&self, account: &[u8; 32]) -> Option<(u64, [u8; 32])> {
         let (m, _) = account::load_manifest(&self.store, account).ok()??;
         let read = beacon_store::read_state(&self.store, account).unwrap_or_default();
         Some((m.version, read.object_hash.unwrap_or_default()))
@@ -469,6 +491,11 @@ impl Live {
         if let Some(o) = e.object {
             let Object { object, checked, .. } = *o;
             let stored = account::load_manifest(&self.store, &e.account).ok().flatten();
+            // an offer names no version, so this can be the object of a device that was left behind
+            if stored.as_ref().is_some_and(|(m, _)| m.version > checked.manifest.version) {
+                self.beacon.noted.push(noted);
+                return;
+            }
             trace(format_args!("beacon: a contact's object, {} devices, new manifest: {}", checked.manifest.devices.len(), stored.as_ref().is_none_or(|(_, b)| *b != checked.manifest_bytes)));
             if stored.as_ref().is_none_or(|(_, b)| *b != checked.manifest_bytes) {
                 self.identity.push(IdOp::Control(e.account, ctype::MANIFEST, zeroize::Zeroizing::new(checked.manifest_bytes), None));
@@ -605,4 +632,4 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

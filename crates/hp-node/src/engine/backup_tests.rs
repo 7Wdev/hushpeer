@@ -77,7 +77,7 @@ impl Node {
         self.live().out.iter().map(|r| r.envelope.to_vec()).collect()
     }
     /// An envelope as a bundle would bring it.
-    fn bundle(&mut self, env: &[u8]) {
+    pub(super) fn bundle(&mut self, env: &[u8]) {
         let now = self.e.now();
         let ev = self.ev.clone();
         let live = self.e.live.as_mut().unwrap();

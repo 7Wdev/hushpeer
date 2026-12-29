@@ -15,18 +15,21 @@ const HOUR: u64 = 60 * MIN;
 
 /// The DHT's items, and what the anchor of each device holds for it.
 #[derive(Default)]
-struct Net {
+pub(in crate::engine) struct Net {
     items: BTreeMap<[u8; 32], (i64, Vec<u8>)>,
     parked: BTreeMap<u8, Pieces>,
     /// The anchors that don't answer.
-    down: Vec<u8>,
+    pub(in crate::engine) down: Vec<u8>,
+    /// The internet links that the test plays, with their two ends: what is asked on one, the other
+    /// end's node answers.
+    pub(in crate::engine) links: BTreeMap<u64, (u8, u8)>,
     /// How many keys each device has read, items put, and pieces asked.
-    reads: BTreeMap<u8, usize>,
+    pub(in crate::engine) reads: BTreeMap<u8, usize>,
     puts: BTreeMap<u8, usize>,
-    asked: BTreeMap<u8, usize>,
+    pub(in crate::engine) asked: BTreeMap<u8, usize>,
 }
 
-fn anchor(who: u8) -> Anchor {
+pub(in crate::engine) fn anchor(who: u8) -> Anchor {
     Anchor { endpoint: Endpoint::ipv4([192, 0, 2, who], 7), node_key: [who; 32] }
 }
 
@@ -61,6 +64,12 @@ impl Net {
                 let held = self.parked.get(&of);
                 tags.0.iter().map(|t| NetEvent::ObjectPiece { by: By(a.node_key), tag: Tag(*t), piece: held.and_then(|h| h.iter().find(|(u, _)| u == t)).map(|(_, b)| Sealed(b.clone())) }).collect()
             }
+            NetCmd::AskObject { from: Holder::Link(l), tags } if self.links.contains_key(&l) => {
+                *self.asked.entry(who).or_default() += tags.0.len();
+                let of = self.links.get(&l).map(|(a, b)| if *a == who { *b } else { *a });
+                let held = of.and_then(|o| self.parked.get(&o));
+                tags.0.iter().map(|t| NetEvent::ObjectPiece { by: By([of.unwrap_or(0); 32]), tag: Tag(*t), piece: held.and_then(|h| h.iter().find(|(u, _)| u == t)).map(|(_, b)| Sealed(b.clone())) }).collect()
+            }
             // links are in the local network here: the node has no channel there
             NetCmd::AskObject { tags, .. } => tags.0.into_iter().map(|t| NetEvent::ObjectPiece { by: By([0; 32]), tag: Tag(t), piece: None }).collect(),
             _ => vec![],
@@ -69,7 +78,7 @@ impl Net {
 
     /// Device `who` at `now`: all that its beacon work asks for is answered at once, then a tick and
     /// its commit.
-    fn step(&mut self, who: u8, n: &mut Node, now: u64) {
+    pub(in crate::engine) fn step(&mut self, who: u8, n: &mut Node, now: u64) {
         for _ in 0..50 {
             let asks = n.e.beacon_work(true, now);
             let answers: Vec<NetEvent> = asks.into_iter().flat_map(|c| self.answer(who, c)).collect();
@@ -90,12 +99,12 @@ impl Net {
     }
 
     /// Device `who` has an anchor now.
-    fn join(&mut self, who: u8, n: &mut Node, now: u64) {
+    pub(in crate::engine) fn join(&mut self, who: u8, n: &mut Node, now: u64) {
         n.e.input(EngineInput::Net(NetEvent::Anchors(Anchors(vec![anchor(who)]))));
         self.step(who, n, now);
     }
 
-    fn at(&mut self, clock: &At, now: u64) -> u64 {
+    pub(in crate::engine) fn at(&mut self, clock: &At, now: u64) -> u64 {
         clock.0.store(now, Ordering::Relaxed);
         now
     }
@@ -105,11 +114,11 @@ impl Net {
     }
 }
 
-const E: u8 = 0xE1;
-const M: u8 = 0xA1;
-const R: u8 = 0xC1;
+pub(in crate::engine) const E: u8 = 0xE1;
+pub(in crate::engine) const M: u8 = 0xA1;
+pub(in crate::engine) const R: u8 = 0xC1;
 
-fn manifest(n: &mut Node, of: &[u8; 32]) -> Option<Manifest> {
+pub(in crate::engine) fn manifest(n: &mut Node, of: &[u8; 32]) -> Option<Manifest> {
     account::load_manifest(&n.live().store, of).unwrap().map(|(m, _)| m)
 }
 
@@ -138,7 +147,7 @@ fn addressed(n: &mut Node, to: &[u8; 32]) -> BTreeSet<[u8; 16]> {
 }
 
 /// E's account restored from its words on a new device at `now`, with the backup that M holds.
-fn restore(name: &str, p: &mut Pair, keys: &RecoveryKeys, now: u64, seed: u64) -> Node {
+pub(in crate::engine) fn restore(name: &str, p: &mut Pair, keys: &RecoveryKeys, now: u64, seed: u64) -> Node {
     let live = p.e.e.live.as_mut().unwrap();
     let words = live.account.phrase(&live.store, &mut *p.e.e.plat.vault, &mut NoAuth).unwrap();
     let ek = live.account.account_id;
@@ -411,8 +420,8 @@ fn an_object_that_a_notice_names_is_taken() {
     let live = p.e.e.live.as_mut().unwrap();
     let o = beacon_store::own_object(&mut live.store, &live.account, &mut TestRng::seeded(4)).unwrap().unwrap();
     let live = p.m.live();
-    live.fetch_object(&ek.0, o.manifest_version, &o.sealed.object, &[anchor(E)], t);
-    live.fetch_object(&[9; 32], o.manifest_version, &o.sealed.object, &[anchor(E)], t);
+    live.fetch_from(&ek.0, o.manifest_version, &o.sealed.object, &[anchor(E)], vec![], t);
+    live.fetch_from(&[9; 32], o.manifest_version, &o.sealed.object, &[anchor(E)], vec![], t);
     net.step(M, &mut p.m, t);
     assert_eq!(manifest(&mut p.m, &ek.0).unwrap().version, o.manifest_version);
     assert_eq!(net.asked[&M], usize::from(o.sealed.object.piece_count), "nobody else is asked of");

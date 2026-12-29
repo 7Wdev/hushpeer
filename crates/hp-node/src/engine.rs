@@ -50,6 +50,7 @@ mod claims;
 mod exchange;
 mod linking;
 mod pairing;
+mod push;
 mod restoring;
 mod serving;
 
@@ -730,6 +731,8 @@ struct Live {
     flow_link: Option<u64>,
     /// The node keys of contact devices with a direct internet link (`NetEvent::ContactEndpoint`).
     contact_node: BTreeMap<DevKey, [u8; 32]>,
+    /// M5a §6.3 step 6: the push after a restore, on both sides.
+    push: push::Push,
     /// M5a §4.6: the `PAIR_KEY`s own devices sent, for `Engine::pair_step`.
     pair_in: Vec<([u8; 16], hp_session::ControlPayload)>,
     /// The own other devices that something came from in this step.
@@ -1015,6 +1018,8 @@ enum IdOp {
     Mailbox([u8; 32], u8, u64, zeroize::Zeroizing<Vec<u8>>),
     /// M5a §6.1 (step 6e): a backup piece, a retag, or a mailbox's answer.
     Backup(BackupIn),
+    /// M5a §6.3 case (e): a contact's `ReintroNotice` (`push::Live::notice_heard`).
+    Notice([u8; 32], zeroize::Zeroizing<Vec<u8>>),
 }
 
 type InTx<'a> = &'a dyn Fn(&hp_store::sql::Transaction<'_>) -> Result<(), hp_store::sql::Error>;
@@ -1585,6 +1590,7 @@ impl Engine {
             backup_held: BTreeMap::new(),
             flow_link: None,
             contact_node: BTreeMap::new(),
+            push: Default::default(),
             pair_in: Vec::new(),
             pair_from: BTreeSet::new(),
             pair_changes: Vec::new(),
@@ -1662,6 +1668,7 @@ impl Engine {
                     let (sent_ms, object) = crate::idpending::mailbox_parts(&w.payload).unwrap_or_default();
                     IdOp::Mailbox(w.peer, w.ct, sent_ms, object)
                 }
+                crate::idpending::OP_NOTICE => IdOp::Notice(w.peer, w.payload),
                 _ => IdOp::Control(w.peer, w.ct, w.payload, w.from),
             };
             refresh |= live.identity_op(op, Some(w.id), now, &mut *self.plat.rng, &self.ev);
@@ -1812,6 +1819,7 @@ impl Engine {
     fn refresh_contacts(&mut self) {
         let now = self.now();
         let Some(live) = self.live.as_mut() else { return };
+        live.push.contacts_changed();
         live.follow_claims();
         for (account, proven) in std::mem::take(&mut live.claims_told) {
             let _ = self.ev.send(Event::ClaimSettled { conv: ConvId(conv_of(&account)), proven });
@@ -2230,6 +2238,9 @@ impl Engine {
         if self.devlink_link_event(&e, now) {
             return;
         }
+        if self.push_link_event(&e, now) {
+            return;
+        }
         let Some(live) = self.live.as_mut() else { return };
         match e {
             LinkEvent::Up { id, link_secret, metered, kind, peer, dialed, .. } => {
@@ -2422,6 +2433,8 @@ impl Engine {
             self.search_step(now);
             // M5a §6.3, §3.6: the account beacon
             self.beacon_step(now);
+            // M5a §6.3 step 6: the contacts are told
+            self.push_step(now);
         }
         // M4 §6.4: a batched rotation that became due; a new tag epoch for the previous sets' tags
         let (mut rotated, mut new_epoch, mut flood_changed, mut contacts_dropped) = (false, false, false, false);
@@ -3298,7 +3311,7 @@ impl Engine {
         let mut waiting = Vec::new();
         let mut next = crate::idpending::next_id(&live.store).ok();
         for op in std::mem::take(&mut live.identity) {
-            use crate::idpending::{mailbox_payload, seal, OP_CONTROL, OP_MAILBOX, OP_PEER_ACK, OP_REQUEST};
+            use crate::idpending::{mailbox_payload, seal, OP_CONTROL, OP_MAILBOX, OP_NOTICE, OP_PEER_ACK, OP_REQUEST};
             let rng = &mut *self.plat.rng;
             let row = match (&op, next) {
                 (IdOp::Control(peer, ct, bytes, from), Some(id)) if crate::idpending::waits(*ct) => seal(&live.store, rng, id, OP_CONTROL, peer, *ct, *from, bytes).ok(),
@@ -3306,6 +3319,7 @@ impl Engine {
                 // every message of a peer can carry one: only the one that a join waits for is kept
                 (IdOp::PeerAck(acc), Some(id)) if live.join_state(acc) == Some(2) => seal(&live.store, rng, id, OP_PEER_ACK, acc, 0, None, &[]).ok(),
                 (IdOp::Mailbox(acc, ct, sent_ms, object), Some(id)) => seal(&live.store, rng, id, OP_MAILBOX, acc, *ct, None, &mailbox_payload((*sent_ms).min(now), object)).ok(),
+                (IdOp::Notice(acc, payload), Some(id)) => seal(&live.store, rng, id, OP_NOTICE, acc, 0, None, payload).ok(),
                 _ => None,
             };
             let id = row.as_ref().map(|r| r.id());
@@ -5898,6 +5912,7 @@ impl Live {
                 }
                 SEv::ContactRequest { request, .. } => self.identity.push(IdOp::Request(request, self.deliver_link)),
                 SEv::InviteBundle { sealed } => self.identity.push(IdOp::Bundle(sealed)),
+                SEv::ReintroNotice { sealed } => self.notice_heard(&sealed, now),
                 SEv::PeerAck { account, .. } => {
                     if account != own {
                         self.sighting(account);
@@ -7966,7 +7981,7 @@ impl Live {
     /// key set would make it a contact again.
     fn op_too_late(&self, op: &IdOp) -> bool {
         let peer = match op {
-            IdOp::Control(peer, ..) | IdOp::PeerAck(peer) | IdOp::Mailbox(peer, ..) => peer,
+            IdOp::Control(peer, ..) | IdOp::PeerAck(peer) | IdOp::Mailbox(peer, ..) | IdOp::Notice(peer, _) => peer,
             _ => return false,
         };
         *peer != self.account.account_id
@@ -8122,6 +8137,7 @@ impl Live {
                 IdOp::Control(_, c, _, _) => format!("control {c:#04x}"),
                 IdOp::Mailbox(_, c, _, _) => format!("mailbox {c:#04x}"),
                 IdOp::Backup(b) => format!("backup {:#04x}", b.ctype),
+                IdOp::Notice(..) => "notice".to_string(),
             }
         ));
         // M5a §3.4: a leaving device takes no new contact, join or mailbox duty: they would be lost
@@ -8286,6 +8302,10 @@ impl Live {
                 // the first messages still queued go at every advance of the join
                 self.flush_join_queue(&acc, now, rng);
                 true
+            }
+            IdOp::Notice(peer, payload) => {
+                self.notice_in(&peer, row, &payload, now);
+                false
             }
             IdOp::Control(peer, ct, bytes, from) => {
                 let done = std::cell::Cell::new(false);

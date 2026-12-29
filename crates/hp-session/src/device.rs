@@ -1474,6 +1474,43 @@ impl Device {
         Ok((id, ev))
     }
 
+    /// M5a §6.3, the live handshake's step 5: the setup message for contact device `to`, which goes
+    /// to it over a link of its own and not in fragments. That of the session it has not answered
+    /// yet, if there is one: the peer may never have got it. `None`: there is a session, and the
+    /// peer has spoken in it (or it began with a contact request, which the peer has).
+    ///
+    /// The session is new state: the bytes may leave only after the commit that stores it. Should
+    /// they get lost, the setup goes again with later messages, as every other does (§3.7 rule 4).
+    pub fn setup_for_link(&mut self, to: &Known, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Option<Vec<u8>>, SessionError> {
+        let kept = |d: &Self, id: &[u8; 16]| d.setups.get(id).and_then(|o| o.split_first()).filter(|(t, _)| **t == ETYPE_SETUP).map(|(_, b)| b.to_vec());
+        if let Some(i) = self.active(&to.account, &to.device_id).filter(|&i| !self.new_session_due(i)) {
+            let s = &self.sessions[i];
+            return Ok(if s.unanswered() { kept(self, &s.id) } else { None });
+        }
+        let (id, _) = self.start(to, None, now_ms, rng)?;
+        kept(self, &id).map(Some).ok_or(SessionError::CannotSend)
+    }
+
+    /// Opens a setup message that came whole over a link (M5a §6.3, the live handshake's step 6), as
+    /// one whose last fragment has come. Nothing acknowledges it, and one of a device that this one
+    /// does not know is refused, not held: its fragments may still come. `tag` is a delivery tag of
+    /// the caller's.
+    pub fn open_setup(&mut self, tag: u64, setup: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Event> {
+        let (mut ev, mut tmp) = (Vec::new(), Vec::new());
+        let result = self.on_setup(setup, None, false, ([0; 8], Acked::default()), tag, now_ms, rng, &mut tmp);
+        recv_then_msgs(&mut ev, tmp, Event::Recv { tag, result });
+        if result == "ok" {
+            self.retry_held(now_ms, rng, &mut ev, tag);
+        }
+        ev
+    }
+
+    /// Whether contact device `device` of `account` has spoken in a session that the two still have. A
+    /// setup of its own counts: it carries a first message. Then it knows this device.
+    pub fn heard_from(&self, account: &[u8; 32], device: &[u8; 16]) -> bool {
+        self.sessions.iter().any(|s| s.received_any && !s.forgotten && s.peer_account == *account && s.peer_device == *device)
+    }
+
     /// `send` of a content object to an account (M1b §7.2).
     ///
     /// M5a §4.1: a `SYNC` goes to the own account only, and reaches own other devices with
