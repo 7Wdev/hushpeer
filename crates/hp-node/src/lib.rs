@@ -7,7 +7,10 @@
 
 pub mod api;
 mod backup_keep;
+mod backup_post;
+mod backup_restore;
 mod backup_send;
+mod beacon;
 mod endpoints;
 mod cover;
 mod duty;
@@ -15,6 +18,7 @@ mod engine;
 mod flow;
 mod forward;
 mod gpu_gate;
+mod idpending;
 mod idsent;
 mod late;
 pub mod devlink;

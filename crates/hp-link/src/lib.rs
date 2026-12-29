@@ -6,6 +6,7 @@
 
 pub mod envelope;
 pub mod frames;
+mod gate;
 pub mod identity;
 pub mod manager;
 pub mod mdns;

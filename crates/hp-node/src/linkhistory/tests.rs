@@ -227,6 +227,24 @@ fn after_a_restart_the_snapshot_is_what_n_has_not_got() {
     assert_eq!(sent(&left(&mut s).1), [Some(4), Some(0)], "its own row, not Carol's");
 }
 
+/// What a device sends to every contact by itself does not move a conversation: only what the user sees in
+/// it does. One in which there is nothing to see is as recent as its contact.
+#[test]
+fn a_key_set_to_everybody_leaves_the_snapshots_order() {
+    let mut s = e_store();
+    let empty = [0xDD; 32];
+    let order = |s: &mut Store| s.transaction(|tx, _| Snapshot::take(tx)).unwrap().plan.iter().map(|p| p.conv_id).collect::<Vec<_>>();
+    for (i, p) in [&BOB, &CAROL, &empty].into_iter().enumerate() {
+        msg(&s, p, 20 + i as u8, &ALICE, 900 + i as i64, vec![]);
+        s.conn().execute("UPDATE message SET content_type = ?1 WHERE message_id = ?2", params![ctype::ADDRESS_KEY_SET, &[20 + i as u8; 8][..]]).unwrap();
+    }
+    assert_eq!(order(&mut s), [cv(&BOB), cv(&CAROL), cv(&empty)]);
+    s.conn().execute("UPDATE contact SET added_ms = 300 WHERE account_id = ?1", [&empty[..]]).unwrap();
+    assert_eq!(order(&mut s), [cv(&BOB), cv(&empty), cv(&CAROL)], "met between their messages");
+    msg(&s, &CAROL, 30, &CAROL, 600, vec![]);
+    assert_eq!(order(&mut s), [cv(&CAROL), cv(&BOB), cv(&empty)]);
+}
+
 #[test]
 fn the_snapshot_leaves_out_a_conversation_without_a_contact() {
     let mut s = e_store();

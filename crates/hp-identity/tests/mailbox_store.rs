@@ -13,6 +13,7 @@ use hp_identity::account;
 use hp_identity::mailbox_store::{self, AnswerOutcome, AskOutcome, ChoiceMemory};
 use hp_identity::syncrepair::{RepairMemory, SyncHashKey};
 use hp_identity::syncstore::{self, Effect, OwnDevices};
+use hp_store::sql::params;
 use hp_store::{BucketKind, PutPolicy};
 use hp_wire::consts::{MAILBOXES_MAX, MAILBOX_QUOTA_PER_OWNER};
 use hp_wire::sync::{MailboxAnswer, MailboxAsk, MailboxRelease, OpId, SyncBody, SyncOp};
@@ -540,7 +541,7 @@ fn m4_the_five_chosen_match_the_formula_and_an_unreachable_mailbox_is_replaced()
     assert!(!mailbox_store::choice_due(&m.n.store, now + HOUR).unwrap(), "not again within the day");
     // all five accept
     for (a, k) in &out.asks {
-        let r = mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 1000, &mut m.n.rng).unwrap();
+        let r = mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 1000, now + 1000, &mut m.n.rng).unwrap();
         assert!(matches!(r, AnswerOutcome::Accepted));
     }
     assert!(account::current_mailboxes(&m.n.store).unwrap().iter().all(|x| x.active));
@@ -591,15 +592,52 @@ fn a_full_answer_hands_the_slot_to_another_contact_for_the_day() {
     assert_eq!(asked, ids[..5].iter().copied().collect());
     let (a, k) = &out.asks[0];
     // an answer from another account for that slot is not ours
-    let r = mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, &ids[5], &MailboxAnswer { slot: k.slot, accept: true }, now, &mut m.n.rng).unwrap();
+    let r = mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, &ids[5], &MailboxAnswer { slot: k.slot, accept: true }, now, now, &mut m.n.rng).unwrap();
     assert!(matches!(r, AnswerOutcome::Ignored));
-    let r = mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: false }, now + 1, &mut m.n.rng).unwrap();
+    let r = mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: false }, now + 1, now + 1, &mut m.n.rng).unwrap();
     let AnswerOutcome::Replaced(o) = r else { panic!("full: chosen again") };
     assert_eq!(o.releases, vec![(*a, k.slot)]);
     assert_eq!(o.asks.len(), 1);
     assert_eq!((o.asks[0].0, o.asks[0].1.slot), (ids[5], k.slot));
     assert!(mem.is_full(a, now + 1));
     assert!(!mem.is_full(a, now + 1 + DAY), "for the day");
+}
+
+/// The contact that takes a released slot serves it: its `accept` counts, its key reaches the set,
+/// and the released mailbox's key alone is held. The release's op, made after the slot had its new
+/// row, had emptied it: the new key was held as one that is gone, its `accept` was ignored, and the
+/// slot had no mailbox until the next rotation.
+#[test]
+fn a_mailbox_that_takes_a_released_slot_serves_once_it_accepts() {
+    for unanswered in [false, true] {
+        let mut m = me("mbs-taken", 211);
+        let now_h = T0 / HOUR + 100;
+        let ids = six(&mut m, now_h);
+        let mut now = now_h * HOUR;
+        let mut mem = ChoiceMemory::default();
+        let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+        let (a, k) = &out.asks[0];
+        let o = if unanswered {
+            now += 72 * HOUR;
+            for (b, x) in &out.asks[1..] {
+                assert!(matches!(answer(&mut m, &mut mem, b, x.slot, true, now), AnswerOutcome::Accepted));
+            }
+            for id in &ids {
+                mailbox_store::record_seen(&mut m.n.store, id, now, true).unwrap();
+            }
+            mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap()
+        } else {
+            let AnswerOutcome::Replaced(o) = answer(&mut m, &mut mem, a, k.slot, false, now) else { panic!("full: chosen again") };
+            o
+        };
+        assert_eq!((o.releases.clone(), o.asks[0].0, o.asks[0].1.slot), (vec![(*a, k.slot)], ids[5], k.slot));
+        let r = answer(&mut m, &mut mem, &ids[5], k.slot, true, now + 1);
+        assert!(matches!(r, AnswerOutcome::Accepted), "unanswered {unanswered}: {r:?}");
+        let set = account::mailbox_update_tick(&mut m.n.store, &m.n.account, now + 1, &mut m.n.rng).unwrap().expect("its key is published").aks;
+        assert!(set.mbox_keys.iter().any(|x| x.expose_secret() == o.asks[0].1.key.expose_secret()));
+        let held: i64 = m.n.store.conn().query_row("SELECT count(*) FROM mailbox_key_held", [], |r| r.get(0)).unwrap();
+        assert_eq!(held, 1, "the released mailbox's key");
+    }
 }
 
 #[test]
@@ -612,7 +650,7 @@ fn an_ask_unanswered_for_seventy_two_hours_counts_as_full() {
     let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
     // all but ids[0] accept; all stay seen
     for (a, k) in out.asks.iter().filter(|(a, _)| *a != ids[0]) {
-        mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 1, &mut m.n.rng).unwrap();
+        mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 1, now + 1, &mut m.n.rng).unwrap();
     }
     for h in now_h + 1..=now_h + 72 {
         for id in &ids {
@@ -636,7 +674,7 @@ fn a_silent_active_mailbox_makes_the_choice_due_within_the_day() {
     mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &ids[5], true, now, &mut m.n.rng).unwrap();
     let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
     for (a, k) in &out.asks {
-        mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 1, &mut m.n.rng).unwrap();
+        mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 1, now + 1, &mut m.n.rng).unwrap();
     }
     // ids[1] is not seen again; the others are; the choice runs again 60 h on
     let feed_others = |m: &mut Me, from: u64, to: u64| {
@@ -675,6 +713,36 @@ fn an_excluded_contact_is_never_chosen_and_an_excluded_mailbox_is_released() {
     assert_eq!(out.asks.iter().map(|(a, _)| *a).collect::<Vec<_>>(), vec![ids[0]]);
 }
 
+/// M5a §5.1, §5.2: the user excludes a mailbox, and it is released now, not at the choice a day later.
+/// The exclusion of a contact that is none makes nothing due.
+#[test]
+fn a_mailbox_that_is_excluded_makes_the_choice_due_until_it_is_released() {
+    let mut m = me("mbs-excl-due", 245);
+    let now_h = T0 / HOUR + 100;
+    let ids = six(&mut m, now_h);
+    let now = now_h * HOUR;
+    let mut mem = ChoiceMemory::default();
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+    let chosen: BTreeSet<Acc> = out.asks.iter().map(|(a, _)| *a).collect();
+    let none = *ids.iter().find(|a| !chosen.contains(*a)).unwrap();
+    mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &none, true, now + 1, &mut m.n.rng).unwrap();
+    assert!(!mailbox_store::choice_due(&m.n.store, now + 1).unwrap(), "it is no mailbox");
+    // one that has only been asked, and one that has accepted
+    let asked = &out.asks[0].0;
+    let active = out.asks[1].0;
+    let accept = MailboxAnswer { slot: out.asks[1].1.slot, accept: true };
+    mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, &active, &accept, now + 1, now + 1, &mut m.n.rng).unwrap();
+    for (i, gone) in [*asked, active].into_iter().enumerate() {
+        let at = now + 2 + i as u64 * 2;
+        mailbox_store::set_excluded(&mut m.n.store, &m.hk, &m.own, &gone, true, at, &mut m.n.rng).unwrap();
+        assert!(mailbox_store::is_excluded(&m.n.store, &gone).unwrap());
+        assert!(mailbox_store::choice_due(&m.n.store, at).unwrap(), "due at once");
+        let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, at + 1, &mut m.n.rng).unwrap();
+        assert_eq!(out.releases.iter().map(|(a, _)| *a).collect::<Vec<_>>(), vec![gone]);
+        assert!(!mailbox_store::choice_due(&m.n.store, at + 1).unwrap(), "and then no more");
+    }
+}
+
 #[test]
 fn an_accepted_mailbox_reaches_the_address_key_set_by_a_mailbox_update() {
     let mut m = me("mbs-update", 250);
@@ -686,9 +754,9 @@ fn an_accepted_mailbox_reaches_the_address_key_set_by_a_mailbox_update() {
     let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
     assert!(account::mailbox_update_tick(&mut m.n.store, &m.n.account, now, &mut m.n.rng).unwrap().is_none(), "asked is not active");
     let (a, k) = &out.asks[0];
-    let r = mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 10, &mut m.n.rng).unwrap();
+    let r = mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 10, now + 10, &mut m.n.rng).unwrap();
     assert!(matches!(r, AnswerOutcome::Accepted));
-    let r = mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 20, &mut m.n.rng).unwrap();
+    let r = mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, &mut mem, a, &MailboxAnswer { slot: k.slot, accept: true }, now + 20, now + 20, &mut m.n.rng).unwrap();
     assert!(matches!(r, AnswerOutcome::Unchanged));
     let cur = account::current_mailboxes(&m.n.store).unwrap();
     let row = cur.iter().find(|x| x.account_id == *a).unwrap();
@@ -720,7 +788,12 @@ fn presence_is_kept_only_for_contacts() {
 }
 
 fn answer(m: &mut Me, mem: &mut ChoiceMemory, from: &Acc, slot: u8, accept: bool, now: u64) -> AnswerOutcome {
-    mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, mem, from, &MailboxAnswer { slot, accept }, now, &mut m.n.rng).unwrap()
+    answer_sent(m, mem, from, slot, accept, now, now)
+}
+
+/// An answer sent at `sent` and read at `now`.
+fn answer_sent(m: &mut Me, mem: &mut ChoiceMemory, from: &Acc, slot: u8, accept: bool, sent: u64, now: u64) -> AnswerOutcome {
+    mailbox_store::on_answer(&mut m.n.store, &m.hk, &m.own, mem, from, &MailboxAnswer { slot, accept }, sent, now, &mut m.n.rng).unwrap()
 }
 
 /// M5a §5.2: an ask goes to every device of the contact, and the first to answer settles it. A
@@ -992,4 +1065,348 @@ fn an_own_device_whose_days_ran_keeps_the_row_when_another_one_ends_the_duty() {
 
 fn accepted_ms(m: &Me, c: &Acc) -> u64 {
     m.n.store.conn().query_row("SELECT accepted_ms FROM mailbox_duty WHERE owner = ?1", [&c[..]], |r| r.get::<_, i64>(0)).unwrap() as u64
+}
+
+/// Rows of `identity_pending` (M5a §7.7) as the node writes them, of `peer`.
+fn put_waiting(m: &Me, id: i64, op: i64, peer: &Acc, ct: u8, sends: i64) {
+    m.n.store
+        .conn()
+        .execute("INSERT INTO identity_pending (id, op, peer, ctype, payload_sealed, sends) VALUES (?1, ?2, ?3, ?4, x'01', ?5)", params![id, op, &peer[..], ct, sends])
+        .unwrap();
+}
+
+fn waiting(m: &Me) -> Vec<i64> {
+    let mut st = m.n.store.conn().prepare("SELECT id FROM identity_pending ORDER BY id").unwrap();
+    st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+}
+
+/// M5a §7.7: an answer that still waits for its op answers the ask that was out when it came. A
+/// newer ask, with another key, ends it: by a rotation, by a revocation, by a choice, or by another
+/// own device's. The same ask heard again from an own device leaves it.
+#[test]
+fn a_waiting_answer_goes_with_a_newer_ask_and_not_with_the_same_one() {
+    use hp_wire::session::ctype::{MAILBOX_ANSWER, MAILBOX_ASK};
+    let mut m = me("mbs-newer", 320);
+    let now_h = T0 / HOUR + 100;
+    six(&mut m, now_h);
+    let now = now_h * HOUR;
+    let mut mem = ChoiceMemory::default();
+    let out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+    let (a, slot) = (out.asks[0].0, out.asks[0].1.slot);
+    let b = out.asks[1].0;
+    let other = [0x5E; 16];
+    m.own.current.push(other);
+    let op = |m: &mut Me, key: SecretKey32, counter: u64| {
+        let row = hp_wire::devrecord::MailboxOwn { slot, account_id: a, key, state: 1, asked_ms: now, listen_until_epoch: None };
+        let op = SyncOp { id: OpId { counter, device_id: other }, body: SyncBody::MailboxChoice(row) };
+        syncstore::receive(&mut m.n.store, &m.hk, &m.own, &mut RepairMemory::default(), other, &op.encode().unwrap(), None, now + 1, &mut m.n.rng).unwrap();
+    };
+    put_waiting(&m, 1, 4, &a, MAILBOX_ANSWER, 0);
+    put_waiting(&m, 2, 4, &b, MAILBOX_ANSWER, 0);
+    put_waiting(&m, 3, 4, &a, MAILBOX_ASK, 0);
+    let same = SecretKey32::from_bytes(*out.asks[0].1.key.expose_secret());
+    op(&mut m, same, 1_000);
+    assert_eq!(waiting(&m), [1, 2, 3], "the same ask");
+    op(&mut m, key(0x77), 1_001);
+    assert_eq!(waiting(&m), [2, 3], "asked anew by another own device: a's answer alone");
+    // a rotation asks all of them with new keys
+    m.n.store.conn().execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = 1 WHERE id = 1", []).unwrap();
+    account::rotation_tick(&mut m.n.store, &m.n.account, now + 2, &mut m.n.rng).unwrap().expect("rotates");
+    assert_eq!(waiting(&m), [3]);
+    // a choice that gives b's slot away and takes b again
+    put_waiting(&m, 4, 4, &b, MAILBOX_ANSWER, 0);
+    syncstore::remove_contact_with_op(&mut m.n.store, &m.n.account, &a, now + 3, &mut m.n.rng).unwrap();
+    assert_eq!(waiting(&m), [4], "what waits of a removed contact goes with it");
+    m.n.store.conn().execute("DELETE FROM mailbox_own", []).unwrap();
+    let again = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now + 4, &mut m.n.rng).unwrap();
+    assert!(again.asks.iter().any(|(c, _)| *c == b), "control");
+    assert_eq!(waiting(&m), Vec::<i64>::new());
+}
+
+/// M5a §7.7: a block ends all that waits of the account. A removal does too, but while a join by a
+/// new invite of it goes on, what the join waits for stays.
+#[test]
+fn what_waits_of_an_account_goes_with_its_block_or_removal() {
+    use hp_wire::session::ctype::{ADDRESS_KEY_SET, MAILBOX_ASK, MAILBOX_RELEASE};
+    for (blocks, joins) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut m = me(&format!("mbs-gone-{blocks}-{joins}"), 330);
+        let (a, b) = (acc(0x71), acc(0x72));
+        add_contacts(&mut m, &[a, b]);
+        if joins {
+            m.n.store.conn().execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, created_ms) VALUES (?1, x'00', zeroblob(8), 2, 1)", params![&a[..]]).unwrap();
+        }
+        put_waiting(&m, 1, 0, &a, ADDRESS_KEY_SET, 0);
+        put_waiting(&m, 2, 2, &a, 0, 0);
+        put_waiting(&m, 3, 4, &a, MAILBOX_ASK, 0);
+        put_waiting(&m, 4, 5, &a, MAILBOX_RELEASE, 8);
+        put_waiting(&m, 5, 0, &b, ADDRESS_KEY_SET, 0);
+        put_waiting(&m, 6, 1, &[0; 32], 0, 0);
+        if blocks {
+            syncstore::block_with_op(&mut m.n.store, Some(&m.hk), &m.n.account, &a, 1, T0, &mut m.n.rng).unwrap();
+        } else {
+            syncstore::remove_contact_with_op(&mut m.n.store, &m.n.account, &a, T0, &mut m.n.rng).unwrap();
+        }
+        let left: &[i64] = if !blocks && joins { &[1, 2, 5, 6] } else { &[5, 6] };
+        assert_eq!(waiting(&m), left, "blocks {blocks}, joins {joins}");
+    }
+}
+
+// ------------------------------------------------------- an `accept` that is read late (§5.2)
+
+/// Orch (8022094850, point 2): the mailbox ends a duty whose key the owner's sets don't name 7 days
+/// after its answer at the earliest, so an `accept` counts for less than 6 days after the ask.
+const LATE: u64 = 6 * DAY;
+
+/// V asked its five mailboxes at the returned time. Four accepted at once and their keys are
+/// published; the fifth's answer didn't come: its account and the ask.
+fn asked(name: &str, seed: u64) -> (Me, Vec<Acc>, Acc, MailboxAsk, u64) {
+    let mut m = me(name, seed);
+    let now_h = T0 / HOUR + 100;
+    let ids = six(&mut m, now_h);
+    let now = now_h * HOUR;
+    let mut mem = ChoiceMemory::default();
+    let mut out = mailbox_store::choose_now(&mut m.n.store, &m.hk, &m.own, &mut mem, now, &mut m.n.rng).unwrap();
+    let (a, k) = out.asks.remove(0);
+    for (b, k) in &out.asks {
+        assert!(matches!(answer(&mut m, &mut mem, b, k.slot, true, now), AnswerOutcome::Accepted));
+    }
+    assert_eq!(update(&mut m, now).expect("their keys").len(), 4);
+    (m, ids, a, k, now)
+}
+
+/// V was off, and is back at `now`: its contacts are seen again, and the choice hasn't run yet.
+fn back(m: &mut Me, ids: &[Acc], now: u64) -> ChoiceMemory {
+    for id in ids {
+        mailbox_store::record_seen(&mut m.n.store, id, now, true).unwrap();
+    }
+    ChoiceMemory::default()
+}
+
+/// The mailbox keys of the set that a mailbox update makes at `now`, if it makes one.
+fn update(m: &mut Me, now: u64) -> Option<Vec<[u8; 32]>> {
+    let r = account::mailbox_update_tick(&mut m.n.store, &m.n.account, now, &mut m.n.rng).unwrap()?;
+    Some(r.aks.mbox_keys.iter().map(|k| *k.expose_secret()).collect())
+}
+
+/// `(account, active, since)` of `slot`.
+fn slot_of(m: &Me, slot: u8) -> Option<(Acc, bool, u64)> {
+    account::current_mailboxes(&m.n.store).unwrap().iter().find(|x| x.slot == slot).map(|x| (x.account_id, x.active, x.since_ms))
+}
+
+/// V was off for ten days. The mailbox accepted on the first and ended the duty on the eighth, so
+/// its `accept` and its `false` wait for V, in either order: another contact takes the slot, and the
+/// key that nobody serves reaches no set.
+#[test]
+fn a_late_accept_and_the_false_after_it_leave_the_slot_to_another_contact() {
+    for accept_first in [true, false] {
+        let (mut m, ids, a, k, asked) = asked("mbs-late-both", 320);
+        let now = asked + 10 * DAY;
+        let mut mem = back(&mut m, &ids, now);
+        let first = answer(&mut m, &mut mem, &a, k.slot, accept_first, now);
+        let old = if accept_first {
+            let AnswerOutcome::AskedAgain(again) = first else { panic!("too old to count: {first:?}") };
+            assert_eq!((again.slot, again.key.expose_secret(), again.quota), (k.slot, k.key.expose_secret(), k.quota));
+            assert_eq!(update(&mut m, now), None, "the key is not published");
+            answer(&mut m, &mut mem, &a, k.slot, false, now + 1)
+        } else {
+            first
+        };
+        let AnswerOutcome::Replaced(o) = old else { panic!("it counts for the new ask: {old:?}") };
+        assert_eq!(o.releases, vec![(a, k.slot)]);
+        assert_eq!(o.asks.iter().map(|(b, x)| (*b, x.slot)).collect::<Vec<_>>(), vec![(ids[5], k.slot)]);
+        if !accept_first {
+            assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + 1), AnswerOutcome::Ignored));
+        }
+        assert_eq!(update(&mut m, now + 2), None);
+        let r = answer(&mut m, &mut mem, &ids[5], k.slot, true, now + HOUR);
+        assert!(matches!(r, AnswerOutcome::Accepted), "accept first {accept_first}: {r:?}, {:?}", slot_of(&m, k.slot));
+        let keys = update(&mut m, now + HOUR).expect("the other contact's key");
+        assert!(keys.len() == 5 && keys.contains(o.asks[0].1.key.expose_secret()) && !keys.contains(k.key.expose_secret()));
+        assert_eq!(slot_of(&m, k.slot), Some((ids[5], true, now + HOUR)));
+    }
+}
+
+/// The same with the `false` lost. V would have counted on a mailbox that serves it no more.
+#[test]
+fn a_late_accept_whose_false_was_lost_asks_the_same_mailbox_again() {
+    let (mut m, ids, a, k, asked) = asked("mbs-late-lost", 321);
+    let now = asked + 10 * DAY;
+    let mut mem = back(&mut m, &ids, now);
+    let at = clock(&m);
+    let r = answer(&mut m, &mut mem, &a, k.slot, true, now);
+    let AnswerOutcome::AskedAgain(again) = r else { panic!("too old to count: {r:?}") };
+    assert_eq!((again.slot, again.key.expose_secret()), (k.slot, k.key.expose_secret()));
+    assert!(clock(&m) > at, "the own other devices hear of the new ask by an op");
+    assert_eq!(slot_of(&m, k.slot), Some((a, false, now)), "asked from now");
+    assert_eq!(update(&mut m, now), None, "the key is not published");
+    // the mailbox answers the new ask
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + HOUR), AnswerOutcome::Accepted));
+    assert!(update(&mut m, now + HOUR).expect("published now").contains(k.key.expose_secret()));
+    assert_eq!(slot_of(&m, k.slot), Some((a, true, now + HOUR)));
+}
+
+/// M5a §7.7: the new ask of a late `accept` and what its caller does with it are one commit. If the
+/// caller's statement fails, nothing is asked, and the answer can be applied again.
+#[test]
+fn a_late_accept_asks_again_in_one_commit_with_its_caller() {
+    let (mut m, ids, a, k, asked) = asked("mbs-late-then", 325);
+    let now = asked + LATE;
+    let mut mem = back(&mut m, &ids, now);
+    let at = clock(&m);
+    let accept = MailboxAnswer { slot: k.slot, accept: true };
+    let fails = mailbox_store::on_answer_in(&mut m.n.store, &m.hk, &m.own, &mut mem, &a, &accept, now, now, &mut m.n.rng, Some(&|_, _, _, sends| {
+        assert!(sends.again.is_some_and(|x| x.slot == k.slot && x.key.expose_secret() == k.key.expose_secret()), "the caller is told of the ask");
+        Err(hp_identity::IdentityError::InviteNotOpen)
+    }));
+    assert!(fails.is_err());
+    assert_eq!((clock(&m), slot_of(&m, k.slot)), (at, Some((a, false, asked))), "nothing of it is stored");
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + 1), AnswerOutcome::AskedAgain(_)));
+    assert_eq!(slot_of(&m, k.slot), Some((a, false, now + 1)));
+}
+
+/// To the millisecond, and each ask has its own six days.
+#[test]
+fn an_accept_counts_until_just_before_six_days_after_the_ask() {
+    for (after, counts) in [(LATE - 1, true), (LATE, false), (LATE + 1, false)] {
+        let (mut m, ids, a, k, asked) = asked("mbs-late-edge", 322);
+        let now = asked + after;
+        let mut mem = back(&mut m, &ids, now);
+        let r = answer(&mut m, &mut mem, &a, k.slot, true, now);
+        assert_eq!(matches!(r, AnswerOutcome::Accepted), counts, "{after}: {r:?}");
+        assert_eq!(matches!(r, AnswerOutcome::AskedAgain(_)), !counts, "{after}: {r:?}");
+        if !counts {
+            assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + LATE), AnswerOutcome::AskedAgain(_)));
+            assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + 2 * LATE - 1), AnswerOutcome::Accepted));
+        }
+    }
+}
+
+/// V's clock went back since the ask: nobody can say how old it is, so it doesn't count, and the new
+/// ask has a time of the clock as it is now. Within the skew allowed anywhere it is a new ask's.
+#[test]
+fn an_accept_for_an_ask_from_the_future_does_not_count() {
+    let skew = hp_wire::consts::PREKEY_FUTURE_SKEW.as_millis() as u64;
+    for (before, counts) in [(skew, true), (skew + 1, false), (30 * DAY, false)] {
+        let (mut m, _, a, k, asked) = asked("mbs-late-clock", 323);
+        let mut mem = ChoiceMemory::default();
+        let now = asked - before;
+        let r = answer(&mut m, &mut mem, &a, k.slot, true, now);
+        assert_eq!(matches!(r, AnswerOutcome::Accepted), counts, "{before}: {r:?}");
+        if !counts {
+            assert_eq!(slot_of(&m, k.slot), Some((a, false, now)));
+            assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + HOUR), AnswerOutcome::Accepted), "and that one counts");
+        }
+    }
+}
+
+/// The new ask is unanswered (M5a §5.2, "the first answer settles the ask"), also where an own
+/// device's op had left the mark of an earlier `accept` in the row: a `false` to it counts.
+#[test]
+fn asking_again_clears_the_mark_of_an_earlier_accept() {
+    let (mut m, ids, a, k, asked) = asked("mbs-late-mark", 324);
+    m.n.store.conn().execute("UPDATE mailbox_own SET accepted = 1 WHERE slot = ?1", [k.slot]).unwrap();
+    let now = asked + LATE;
+    let mut mem = back(&mut m, &ids, now);
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now), AnswerOutcome::AskedAgain(_)));
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, false, now + 1), AnswerOutcome::Replaced(_)));
+}
+
+/// Orch (8105419355, section 2): both devices of the contact answered the first ask, and V reads both
+/// answers late. The first makes it ask again. The second was given to the old ask, too, by its own
+/// time: it had settled the new one, and the contact's `false` to that no longer counted.
+#[test]
+fn a_second_late_accept_is_not_the_answer_to_the_new_ask() {
+    let (mut m, ids, a, k, asked) = asked("mbs-sent-second", 326);
+    let now = asked + 10 * DAY;
+    let mut mem = back(&mut m, &ids, now);
+    assert!(matches!(answer_sent(&mut m, &mut mem, &a, k.slot, true, asked + HOUR, now), AnswerOutcome::AskedAgain(_)));
+    let r = answer_sent(&mut m, &mut mem, &a, k.slot, true, asked + 2 * HOUR, now + 1);
+    assert!(matches!(r, AnswerOutcome::Ignored), "given to the first ask: {r:?}");
+    assert_eq!(slot_of(&m, k.slot), Some((a, false, now)), "still asked, and nothing else changed");
+    assert_eq!(update(&mut m, now + 1), None, "the key is not published");
+    // the contact is at its cap by now
+    let r = answer(&mut m, &mut mem, &a, k.slot, false, now + HOUR);
+    let AnswerOutcome::Replaced(o) = r else { panic!("the false counts: {r:?}") };
+    assert_eq!((o.releases[0], o.asks[0].0), ((a, k.slot), ids[5]));
+}
+
+/// Two own devices, both off: the other one read the old `accept` first and asked again, and its op
+/// is here before this one reads its own copy of that `accept`.
+#[test]
+fn an_old_accept_read_after_an_own_devices_new_ask_does_not_count() {
+    let (mut m, ids, a, k, asked) = asked("mbs-sent-peer", 327);
+    let other = [0x5E; 16];
+    m.own.current.push(other);
+    let now = asked + 10 * DAY;
+    let mut mem = back(&mut m, &ids, now);
+    let row = hp_wire::devrecord::MailboxOwn { slot: k.slot, account_id: a, key: SecretKey32::from_bytes(*k.key.expose_secret()), state: 1, asked_ms: now, listen_until_epoch: None };
+    let op = SyncOp { id: OpId { counter: 900, device_id: other }, body: SyncBody::MailboxChoice(row) };
+    syncstore::receive(&mut m.n.store, &m.hk, &m.own, &mut RepairMemory::default(), other, &op.encode().unwrap(), None, now, &mut m.n.rng).unwrap();
+    let r = answer_sent(&mut m, &mut mem, &a, k.slot, true, asked + HOUR, now + 1);
+    assert!(matches!(r, AnswerOutcome::Ignored), "given to the first ask: {r:?}");
+    assert_eq!(slot_of(&m, k.slot), Some((a, false, now)));
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + HOUR), AnswerOutcome::Accepted), "the answer to the new one does");
+}
+
+/// To the millisecond. The mailbox's clock may be a day slow, and a `full` counts whatever its time.
+#[test]
+fn an_accept_counts_if_it_was_sent_at_most_a_day_before_the_ask() {
+    for (before, counts) in [(0, true), (DAY, true), (DAY + 1, false), (30 * DAY, false)] {
+        let (mut m, _, a, k, asked) = asked("mbs-sent-edge", 328);
+        let mut mem = ChoiceMemory::default();
+        let r = answer_sent(&mut m, &mut mem, &a, k.slot, true, asked - before, asked + HOUR);
+        assert_eq!(matches!(r, AnswerOutcome::Accepted), counts, "{before}: {r:?}");
+        assert_eq!(matches!(r, AnswerOutcome::Ignored), !counts, "{before}: {r:?}");
+        if !counts {
+            let r = answer_sent(&mut m, &mut mem, &a, k.slot, false, asked - before, asked + HOUR);
+            assert!(matches!(r, AnswerOutcome::Replaced(_)), "{before}: {r:?}");
+        }
+    }
+}
+
+/// An active mailbox that a rotation asked again with a new key: an `accept` from long before that is
+/// not the answer to it, also when it was sent after the first `accept` had been read (the contact's
+/// other device answers the first ask late), and a `full` still counts.
+#[test]
+fn an_old_accept_does_not_settle_what_a_rotation_asked() {
+    // days after the first accept was read: when the late one was sent; the rotation is on day 5
+    for (sent_day, settles) in [(0, false), (2, false), (4, true), (5, true)] {
+        let (mut m, _, a, k, asked) = asked("mbs-sent-rotation", 329);
+        let mut mem = ChoiceMemory::default();
+        let on = asked + HOUR;
+        assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, on), AnswerOutcome::Accepted));
+        let turn = on + 5 * DAY;
+        m.n.store.conn().execute("UPDATE rotation_state SET last_rotation_ms = NULL, pending_since_ms = 1 WHERE id = 1", []).unwrap();
+        account::rotation_tick(&mut m.n.store, &m.n.account, turn, &mut m.n.rng).unwrap().expect("rotates");
+        answer_sent(&mut m, &mut mem, &a, k.slot, true, on + sent_day * DAY, turn + 2);
+        let r = answer(&mut m, &mut mem, &a, k.slot, false, turn + 3);
+        assert_eq!(matches!(r, AnswerOutcome::Replaced(_)), !settles, "day {sent_day}: {r:?}");
+        assert_eq!(matches!(r, AnswerOutcome::Unchanged), settles, "day {sent_day}: {r:?}");
+    }
+}
+
+/// An own other device took the `accept` in time and published the key; this one was off, and reads
+/// its copy late, before that device's op. Its op for the new ask makes the row an asked one there
+/// too, but the key stays in the set that names it, so the mailbox goes on serving, and its next
+/// `accept` makes the row active again.
+#[test]
+fn a_late_ask_again_by_an_own_other_device_takes_no_published_key_away() {
+    let (mut m, ids, a, k, asked) = asked("mbs-late-peer", 325);
+    let other = [0x5E; 16];
+    m.own.current.push(other);
+    let mut mem = ChoiceMemory::default();
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, asked + HOUR), AnswerOutcome::Accepted));
+    assert!(update(&mut m, asked + 5 * DAY).expect("published in time").contains(k.key.expose_secret()));
+
+    let now = asked + 10 * DAY;
+    let mut mem = back(&mut m, &ids, now);
+    let row = hp_wire::devrecord::MailboxOwn { slot: k.slot, account_id: a, key: SecretKey32::from_bytes(*k.key.expose_secret()), state: 1, asked_ms: now, listen_until_epoch: None };
+    let op = SyncOp { id: OpId { counter: 900, device_id: other }, body: SyncBody::MailboxChoice(row) };
+    syncstore::receive(&mut m.n.store, &m.hk, &m.own, &mut RepairMemory::default(), other, &op.encode().unwrap(), None, now, &mut m.n.rng).unwrap();
+    assert_eq!(slot_of(&m, k.slot), Some((a, false, now)), "control: asked again here too");
+    assert_eq!(update(&mut m, now + DAY), None, "no set without the key");
+    let set = account::own_aks(&m.n.store, &m.n.account).unwrap();
+    assert!(set.mbox_keys.iter().any(|x| x.expose_secret() == k.key.expose_secret()));
+    assert!(matches!(answer(&mut m, &mut mem, &a, k.slot, true, now + DAY), AnswerOutcome::Accepted));
+    assert_eq!(update(&mut m, now + 2 * DAY), None, "published already");
 }

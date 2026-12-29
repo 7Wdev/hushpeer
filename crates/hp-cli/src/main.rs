@@ -144,6 +144,7 @@ fn event(e: &Event) -> Value {
         Event::MessageStateChanged { conv, id, state: s } => json!({"ev": "MessageStateChanged", "conv": conv.to_string(), "id": id.to_string(), "state": state(*s)}),
         Event::MessageRemoved { conv, id } => json!({"ev": "MessageRemoved", "conv": conv.to_string(), "id": id.to_string()}),
         Event::Typing { conv, on } => json!({"ev": "Typing", "conv": conv.to_string(), "on": on}),
+        Event::StorageBlocked { on } => json!({"ev": "StorageBlocked", "on": on}),
         Event::PreviewReady { url, title, description } => json!({"ev": "PreviewReady", "url": url, "title": title, "description": description}),
         Event::PreviewFailed { url, reason } => json!({"ev": "PreviewFailed", "url": url, "reason": reason}),
         Event::LinkStateChanged { lan_links } => json!({"ev": "LinkStateChanged", "lan_links": lan_links}),
@@ -153,7 +154,15 @@ fn event(e: &Event) -> Value {
         Event::Stats { outbox, built, flow_sent, commits, busy_us, own_off_anchor, unreadable_rows } => {
             json!({"ev": "Stats", "outbox": outbox, "built": built, "flow_sent": flow_sent, "commits": commits, "busy_us": busy_us, "own_off_anchor": own_off_anchor, "unreadable_rows": unreadable_rows})
         }
+        Event::AccountChangedElsewhere { added, removed } => {
+            let ids = |v: &[DeviceId]| v.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+            json!({"ev": "AccountChangedElsewhere", "added": ids(added), "removed": ids(removed)})
+        }
         Event::DeviceRevoked { device, root_exposed_if_unlocked } => json!({"ev": "DeviceRevoked", "device": device.to_string(), "root_exposed_if_unlocked": root_exposed_if_unlocked}),
+        Event::OwnDevices { items } => json!({"ev": "OwnDevices", "items": items.iter().map(|d| json!({"device": d.device.to_string(), "label": d.label, "this_device": d.this_device, "last_seen_ms": d.last_seen_ms})).collect::<Vec<_>>()}),
+        Event::Mailboxes { mine, serving, used_bytes } => json!({"ev": "Mailboxes", "mine": mine.iter().map(|m| json!({"conv": m.conv.to_string(), "state": format!("{:?}", m.state)})).collect::<Vec<_>>(), "serving": serving, "used_bytes": used_bytes}),
+        Event::LeaveWaiting { devices, messages, told } => json!({"ev": "LeaveWaiting", "devices": devices.iter().map(|d| d.to_string()).collect::<Vec<_>>(), "messages": messages, "told": told}),
+        Event::Left => json!({"ev": "Left"}),
         Event::Stopped => json!({"ev": "Stopped"}),
         other => json!({"ev": format!("{other:?}")}),
     }
@@ -210,6 +219,10 @@ fn command(v: &Value) -> Result<Command, String> {
         // M5a §3.5: the command's own passphrase, from its `auth` field (tests only, until the
         // platform vaults); never printed
         "RevokeDevice" => Command::RevokeDevice { device: DeviceId::parse(s(v, "device")?).ok_or("bad id in device")?, auth: Secret::new(s(v, "auth")?.to_string()) },
+        "ListOwnDevices" => Command::ListOwnDevices,
+        "ListMailboxes" => Command::ListMailboxes,
+        "ExcludeMailbox" => Command::ExcludeMailbox { conv: conv(v, "conv")?, excluded: b(v, "excluded")? },
+        "EraseNow" => Command::EraseNow { auth: Secret::new(s(v, "auth")?.to_string()) },
         "Stats" => Command::Stats,
         "Shutdown" => Command::Shutdown,
         "Foreground" => Command::Foreground(b(v, "on")?),

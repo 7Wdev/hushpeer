@@ -3,7 +3,7 @@
 
 use hp_store::sql::{params, OptionalExtension, Transaction};
 use hp_store::StoreError;
-use hp_wire::consts::EDIT_WINDOW;
+use hp_wire::consts::{EDIT_WINDOW, EXPIRE_BYTES_PER_COMMIT, EXPIRE_PER_COMMIT};
 use hp_wire::session::{ctype, Content, ContentObject};
 
 use crate::api::{Delivery, MessageId, MessageItem, Preview, Quote, ReplyTo, QUOTE_MAX};
@@ -780,28 +780,43 @@ fn drop_edits(tx: &Transaction<'_>, conv: &[u8; 16], target: &[u8; 8], sender: &
 }
 
 /// Expiry pass (M3 spec §6.3): bodies of expired messages are replaced by the marker, and so are
-/// their edits'.
-pub fn expire(tx: &Transaction<'_>, now_ms: u64) -> Result<Vec<Effect>, StoreError> {
-    let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = {
+/// their edits'. And whether more are left, for the next commit.
+pub fn expire(tx: &Transaction<'_>, now_ms: u64) -> Result<(Vec<Effect>, bool), StoreError> {
+    // so many in one commit that it fits into the room kept for a full disk (M1a §2.9)
+    let (mut due, mut bytes, mut more) = (Vec::new(), 0, false);
+    {
         let mut st = tx.prepare("SELECT conv_id, message_id, body FROM message WHERE expires_ms IS NOT NULL AND expires_ms <= ?1 AND deleted = 0")?;
-        let it = st.query_map([now_ms as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        it.collect::<Result<_, _>>()?
-    };
+        let mut rows = st.query([now_ms as i64])?;
+        while let Some(r) = rows.next()? {
+            let (c, i, body): (Vec<u8>, Vec<u8>, Vec<u8>) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            let (Ok(conv), Ok(id)) = (<[u8; 16]>::try_from(c.as_slice()), <[u8; 8]>::try_from(i.as_slice())) else { continue };
+            let Some(marker) = ContentObject::decode(&body).ok().and_then(|o| deleted_body(&o, &id)) else { continue };
+            if due.len() >= EXPIRE_PER_COMMIT || bytes >= EXPIRE_BYTES_PER_COMMIT {
+                more = true;
+                break;
+            }
+            bytes += body.len();
+            due.push((conv, id, marker));
+        }
+    }
     let mut fx = Vec::new();
-    for (c, i, body) in rows {
-        let (Ok(conv), Ok(id)) = (<[u8; 16]>::try_from(c.as_slice()), <[u8; 8]>::try_from(i.as_slice())) else { continue };
-        let Ok(orig) = ContentObject::decode(&body) else { continue };
-        let Some(marker) = deleted_body(&orig, &id) else { continue };
-        tx.execute("UPDATE message SET body = ?1, deleted = 2 WHERE conv_id = ?2 AND message_id = ?3", params![marker, &c, &i])?;
+    for (conv, id, marker) in due {
+        let (c, i) = (&conv[..], &id[..]);
+        tx.execute("UPDATE message SET body = ?1, deleted = 2 WHERE conv_id = ?2 AND message_id = ?3", params![marker, c, i])?;
         // (of an edit shown in a message's place: those of the message)
-        tx.execute("DELETE FROM reaction WHERE conv_id = ?1 AND target IN (?2, (SELECT stand_in_for FROM message WHERE conv_id = ?1 AND message_id = ?2))", params![&c, &i])?;
+        tx.execute("DELETE FROM reaction WHERE conv_id = ?1 AND target IN (?2, (SELECT stand_in_for FROM message WHERE conv_id = ?1 AND message_id = ?2))", params![c, i])?;
         // B8: an edit shown in its target's place keeps its text nowhere once it expires
-        tx.execute("DELETE FROM pending_edit WHERE conv_id = ?1 AND message_id = ?2", params![&c, &i])?;
+        tx.execute("DELETE FROM pending_edit WHERE conv_id = ?1 AND message_id = ?2", params![c, i])?;
         fx.push(Effect::Body { conv, id });
         strip_edits(tx, &conv, &id, None, 2, &mut fx)?;
         fx.push(Effect::Changed { conv, id });
     }
-    Ok(fx)
+    Ok((fx, more))
+}
+
+/// Whether a message's time is over whose text is still here.
+pub fn expiry_due(conn: &hp_store::sql::Connection, now_ms: u64) -> bool {
+    conn.query_row("SELECT EXISTS (SELECT 1 FROM message WHERE expires_ms <= ?1 AND deleted = 0)", [now_ms as i64], |r| r.get(0)).unwrap_or(false)
 }
 
 /// The message that a command on the shown message `id` is about: `id` itself, or, for an edit
@@ -1182,6 +1197,31 @@ mod tests {
         assert_eq!(times(&d, 4), (Some(T0 as i64 + 100), None));
     }
 
+    /// M1a §2.9: what is over goes in parts, each small enough for the room kept for a full disk.
+    #[test]
+    fn many_expired_messages_go_in_parts() {
+        let mut d = db("parts");
+        let big = "x".repeat(EXPIRE_BYTES_PER_COMMIT / 10 + 1);
+        for (n, text, parts) in [(150u8, "a", vec![64, 64, 22]), (25, &big[..], vec![10, 10, 5])] {
+            for i in 0..n {
+                arrive_msg(&mut d, i, BOB, obj(ctype::TEXT, T0, text.as_bytes().to_vec()), i64::from(i));
+            }
+            d.store.conn().execute("UPDATE message SET expires_ms = 5", []).unwrap();
+            assert!(expiry_due(d.store.conn(), T0));
+            let mut got = Vec::new();
+            loop {
+                let (fx, more) = d.store.transaction(|tx, _| expire(tx, T0)).unwrap();
+                got.push(fx.iter().filter(|f| matches!(f, Effect::Changed { .. })).count());
+                if !more {
+                    break;
+                }
+            }
+            assert_eq!(got, parts);
+            assert!(!expiry_due(d.store.conn(), T0));
+            d.store.conn().execute("DELETE FROM message", []).unwrap();
+        }
+    }
+
     /// The graph decides, not the clocks: a message that descends from the timer was sent under it
     /// though its sender's clock is behind, and one that comes before it in the graph was not though
     /// its clock is ahead. A reading long ago: the message goes at the next pass.
@@ -1451,6 +1491,8 @@ mod tests {
     fn a_change_of_the_order_touches_nothing_before_it() {
         let mut d = db("late-before");
         arrive_in_graph(&mut d, 1, BOB, timer(T0 + 10_000, 3_600), 10, &[], &THIS);
+        // one that covers nothing here by its time: the pass begins at it, so it comes past 2
+        arrive_in_graph(&mut d, 7, BOB, timer(T0 + 90_000, 0), 15, &[], &THIS);
         arrive_in_graph(&mut d, 2, BOB, obj(ctype::TEXT, T0 + 5_000, b"older than the timer".to_vec()), 20, &[], &THIS);
         arrive_in_graph(&mut d, 9, BOB, timer(T0 + 25_000, 0), 25, &[], &THIS);
         arrive_in_graph(&mut d, 3, BOB, obj(ctype::TEXT, T0 + 30_000, b"under the first".to_vec()), 30, &[], &THIS);
@@ -1755,7 +1797,7 @@ mod tests {
         // expired
         d.store.conn().execute("UPDATE message SET expires_ms = 1 WHERE message_id = ?1", [&[5u8; 8][..]]).unwrap();
         let mut fx = Vec::new();
-        d.store.transaction(|tx, _| { fx = expire(tx, T0)?; Ok(()) }).unwrap();
+        d.store.transaction(|tx, _| { fx = expire(tx, T0)?.0; Ok(()) }).unwrap();
         assert_eq!((after(&mut d, fx), quoted(&d, 6)), (vec![6], Quote::Deleted), "expired");
         // an edit shown in the place of a message that is not here
         arrive_msg(&mut d, 21, BOB, obj(ctype::REPLY, T0 + 8_000, reply(20, "to a missing one")), 21);
@@ -2064,13 +2106,13 @@ mod tests {
         assert_eq!(e, Some((T0 + 10 + 3_600_000) as i64), "the sender counts from sending");
         let mut fx = Vec::new();
         d.store.transaction(|tx, _| {
-            fx = expire(tx, T0 + 3_600_000)?;
+            fx = expire(tx, T0 + 3_600_000)?.0;
             Ok(())
         })
         .unwrap();
         assert!(fx.is_empty(), "not yet");
         d.store.transaction(|tx, _| {
-            fx = expire(tx, T0 + 10 + 3_600_000)?;
+            fx = expire(tx, T0 + 10 + 3_600_000)?.0;
             Ok(())
         })
         .unwrap();
@@ -2191,7 +2233,7 @@ mod tests {
         let mut fx = Vec::new();
         d.store
             .transaction(|tx, _| {
-                fx = expire(tx, at)?;
+                fx = expire(tx, at)?.0;
                 Ok(())
             })
             .unwrap();

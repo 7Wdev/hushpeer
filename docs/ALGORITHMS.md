@@ -169,7 +169,7 @@ H  hold      otherwise keep x
 Notes:
 
 - **A bundle handed over whole stays (M5a; orch, 2026-12-23).** After L and F the holder, the author or any relay, keeps the bundle with 0 copies: only D still sends it, until its ack or its expiry. When the link ends before the peer's summary confirmed the hand-over, one copy comes back after L, none after F. The author behaves as a relay from then on, and 72 h after its first hand-over to a stranger it shows the bundle no longer, as a relay whose copy has gone; it still gives it by D. Rules, numbers and residuals: M4 spec §14.1 and M5a spec §5.3.
-- **Mailboxes need no special code.** A mailbox's interest filter contains the tags it serves, so `mine()` is true and the bundle is held (cases D, R and F are all guarded by `not mine`). It leaves only by case D to the real owner (whose filter also matches) and by P.
+- **Mailboxes need no special code.** A mailbox's interest filter contains the tags it serves, so `mine()` is true and the bundle is held (cases D, R and F are all guarded by `not mine`). It leaves only by case D to the real owner (whose filter also matches) and by P. *(As built in M5a: by D′ to the owner's devices; and a bundle whose slot 0 names none of the owner's devices nor its account is carried on as well, as by any relay, M5a spec §5.4.)*
 - **A mailbox recognises its owner** exactly, not by filter: it holds the owner's keys and checks the neighbour's device tag after the owner proves it inside a session. Bundles are handed over, then acknowledged, then purged.
 - **False positives are harmless**: the receiver of a case-D bundle that cannot decrypt it simply becomes its carrier with one copy.
 - **Recipients acknowledge** every bundle they decrypt. The ack returns over the same contact and spreads by step 2 of §3.
@@ -247,7 +247,7 @@ For live paths (HLD §8.5) a node needs to know which tags are reachable right n
   - **An anchor's holds** (M5a, M4 §6.1): one that a client of its tag has had goes before those that nobody has had, in that client's quota or on that reserved tag.
 - **Three stores with separate quotas**: own outgoing (never evicted, only expired; one handed over whole is evicted where a relay's would be, §4.2 Notes), mailbox duty (per-owner quota, then total cap), strangers' relay store. A bundle is charged to exactly one.
 - **Admission**: reject if postage is below the minimum for its kind, if it is a duplicate, if its ack is known, or if it would evict something with a higher key.
-- **Per-neighbour fairness**: a token bucket per link identity (burst 64 bundles, refill 8 per second on M links, 2 per second on S links). Bundles arriving over an authenticated contact session bypass it. Those from an own other device whose pair key proved the link (M5a §4.6) need no postage either, but keep to the bucket.
+- **Per-neighbour fairness**: a token bucket per link identity (burst 64 bundles, refill 8 per second on M links, 2 per second on S links). Bundles arriving over an authenticated contact session bypass it. Those from an own other device whose pair key proved the link (M5a §4.6) need no postage either, but keep to the bucket. So do those of a contact on a LAN link that is bound (M4 §15.15). A contact that keeps asking for more than the bucket gives, on a bound link of either kind, loses the link's binding.
 - **Acks**: 16 B each plus expiry; at most 50 000 kept (800 KB), oldest expiry dropped first.
 
 ## 7. Leg selection [tested: A3]

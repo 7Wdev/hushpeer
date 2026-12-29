@@ -13,6 +13,7 @@ use hp_wire::consts::{FRAME_M_PLAIN, LINK_DIAL_BACKOFF, LINK_RECONNECT_MAX, NODE
 use rand_core::CryptoRng;
 use tokio::sync::mpsc;
 
+use crate::gate::{Gate, Place};
 use crate::identity::{instance_name, NodeId, NodeIdentity};
 use crate::mdns::{Mdns, MdnsEvent};
 use crate::quic::{CloseReason, LinkError, QuicLink, QuicNode};
@@ -84,6 +85,8 @@ enum ToWriter {
 }
 
 enum Cmd {
+    #[cfg(feature = "tap")]
+    Announced(String, Vec<SocketAddr>),
     Send(LinkId, ToWriter),
     Close(LinkId),
     AddPeer(SocketAddr),
@@ -97,22 +100,78 @@ enum Cmd {
     Shutdown,
 }
 
+/// How many frames of each link were given to `ManagerHandle::send_urgent` and to `send`, and are
+/// not written yet. A link that has none, or is gone, has no entry.
+#[derive(Clone, Default)]
+struct Waiting(Arc<std::sync::Mutex<HashMap<LinkId, [usize; 2]>>>);
+
+const URGENT: usize = 0;
+const NORMAL: usize = 1;
+
+impl Waiting {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<LinkId, [usize; 2]>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn add(&self, id: LinkId, kind: usize) {
+        self.map().entry(id).or_default()[kind] += 1;
+    }
+
+    fn of(&self, id: LinkId, kind: usize) -> usize {
+        self.map().get(&id).map_or(0, |n| n[kind])
+    }
+
+    /// One frame was written, or found no link.
+    fn done(&self, id: LinkId, kind: usize) {
+        let mut m = self.map();
+        if let Some(n) = m.get_mut(&id) {
+            n[kind] = n[kind].saturating_sub(1);
+            if *n == [0, 0] {
+                m.remove(&id);
+            }
+        }
+    }
+
+    /// The link's writer ended, and what it had is dropped.
+    fn forget(&self, id: LinkId) {
+        self.map().remove(&id);
+    }
+}
+
 /// Cheap to clone; dropping every handle does not stop the manager (use `shutdown`).
 #[derive(Clone)]
 pub struct ManagerHandle {
     cmd: mpsc::UnboundedSender<Cmd>,
+    waiting: Waiting,
     pub local: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
 }
 
 impl ManagerHandle {
     pub fn send(&self, id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]>) {
-        let _ = self.cmd.send(Cmd::Send(id, ToWriter::Normal(plain)));
+        self.waiting.add(id, NORMAL);
+        if self.cmd.send(Cmd::Send(id, ToWriter::Normal(plain))).is_err() {
+            self.waiting.done(id, NORMAL);
+        }
     }
     /// As `send`, ahead of the link's queued non-urgent frames (M4 latency pass, stand-in
     /// 2026-12-03; provisional for orch): for small control messages whose delay costs latency,
     /// such as a relayed circuit's set-up. Frames of one kind keep their order.
     pub fn send_urgent(&self, id: LinkId, plain: Box<[u8; FRAME_M_PLAIN]>) {
-        let _ = self.cmd.send(Cmd::Send(id, ToWriter::Urgent(plain)));
+        self.waiting.add(id, URGENT);
+        if self.cmd.send(Cmd::Send(id, ToWriter::Urgent(plain))).is_err() {
+            self.waiting.done(id, URGENT);
+        }
+    }
+    /// How many frames given to `send_urgent` wait for link `id`: 0 when there is no such link. The
+    /// queue has no bound of its own, and a peer that reads nothing never empties it, so whoever
+    /// answers a peer's questions looks here first (the Stand-in, issue #1, 8129323754).
+    pub fn urgent_waiting(&self, id: LinkId) -> usize {
+        self.waiting.of(id, URGENT)
+    }
+    /// The same for the frames given to `send`: whoever has more to send holds it back meanwhile
+    /// (M4 §5).
+    pub fn waiting(&self, id: LinkId) -> usize {
+        self.waiting.of(id, NORMAL)
     }
     /// Sends `plains` in order, behind every other frame queued on the link, also those queued
     /// later (M5a §6.1: backup pieces never hold up a message). When the last one has gone,
@@ -123,6 +182,11 @@ impl ManagerHandle {
     }
     pub fn close(&self, id: LinkId) {
         let _ = self.cmd.send(Cmd::Close(id));
+    }
+    /// Tests only: an announcement, as mDNS brings one.
+    #[cfg(feature = "tap")]
+    pub fn announced(&self, instance: String, a: SocketAddr) {
+        let _ = self.cmd.send(Cmd::Announced(instance, vec![a]));
     }
     /// Tests only (M3 spec §3.2): dial this address as if discovered.
     pub fn add_peer(&self, a: SocketAddr) {
@@ -213,6 +277,11 @@ struct Entry {
 const DUP_HOLD: Duration = Duration::from_secs(3);
 /// Held duplicates in all (a peer cannot make this side keep more connections open).
 const DUP_HELD_MAX: usize = 8;
+
+/// Announced instances that are remembered (node-local; the Stand-in, issue #1, 8106368005).
+const DISC_MAX: usize = 256;
+/// When an announced peer is considered again whose address has no place for another dial.
+const DIAL_WAIT: Duration = Duration::from_secs(1);
 
 /// An inbound duplicate held back (see `DUP_HOLD`); `old`: the link it would replace.
 struct DupHeld {
@@ -320,14 +389,18 @@ impl LinkManager {
             (None, None)
         };
         let _ = ev_tx.send(LinkEvent::Interfaces(cfg.lan.clone()));
+        let waiting = Waiting::default();
         let st = State {
             cfg,
+            waiting: waiting.clone(),
             rng,
             gens: vec![first],
             links: HashMap::new(),
             held: Vec::new(),
             dup_held: Vec::new(),
             disc: BTreeMap::new(),
+            gate: Gate::new(Instant::now()),
+            dials: Gate::new(Instant::now()),
             next_id: 1,
             ev: ev_tx,
             mdns,
@@ -339,7 +412,7 @@ impl LinkManager {
             started: Instant::now(),
         };
         tokio::spawn(st.run(cmd_rx, mdns_rx));
-        Ok((ManagerHandle { cmd: cmd_tx, local }, ev_rx))
+        Ok((ManagerHandle { cmd: cmd_tx, waiting, local }, ev_rx))
     }
 }
 
@@ -363,6 +436,8 @@ fn bind_gen(id: NodeIdentity, bind: SocketAddr) -> Result<Gen, LinkError> {
 }
 
 struct State {
+    /// Shared with every handle.
+    waiting: Waiting,
     cfg: ManagerConfig,
     rng: Box<dyn CryptoRng + Send>,
     gens: Vec<Gen>,
@@ -372,6 +447,10 @@ struct State {
     /// Inbound duplicates held for `DUP_HOLD`.
     dup_held: Vec<DupHeld>,
     disc: BTreeMap<String, Disc>,
+    /// How many incoming links are taken, over all generations of the identity.
+    gate: Arc<std::sync::Mutex<Gate>>,
+    /// The same for this device's own dials to what is announced.
+    dials: Arc<std::sync::Mutex<Gate>>,
     next_id: LinkId,
     ev: mpsc::UnboundedSender<LinkEvent>,
     mdns: Option<Mdns>,
@@ -410,18 +489,61 @@ impl State {
         let Some(itx) = self.internal_tx.clone() else { return };
         let node = g.node.clone();
         let generation = node.identity.generation;
+        let gate = self.gate.clone();
         tokio::spawn(async move {
             while let Some(inc) = node.incoming().await {
                 let (itx, table) = (itx.clone(), node.table());
+                if !inc.remote_address_validated() && Gate::busy(&gate) {
+                    let _ = inc.retry();
+                    continue;
+                }
+                // refused at once, so that an honest peer knows it and comes back later
+                let Some(mut place) = Gate::enter(&gate, inc.remote_address().ip(), Instant::now()) else {
+                    inc.refuse();
+                    continue;
+                };
                 tokio::spawn(async move {
-                    let r = QuicNode::complete(table, inc).await;
+                    let mut r = tokio::select! {
+                        r = QuicNode::complete(table, inc) => r,
+                        () = place.ended() => Err(LinkError::Timeout),
+                    };
+                    place.up();
+                    if let Ok(link) = &mut r {
+                        link.keep(place);
+                    }
                     let _ = itx.send(Internal::Accepted(generation, r));
                 });
             }
         });
     }
 
-    fn dial(&mut self, addr: SocketAddr, expect: Option<String>, rotation_of: Option<LinkId>) {
+    /// An instance is announced at `addrs`.
+    fn announced(&mut self, instance: String, addrs: Vec<SocketAddr>) {
+        if !self.disc.contains_key(&instance) && self.disc.len() >= DISC_MAX {
+            // anybody can announce as many as it likes: one drawn at random goes, so no order of
+            // announcing keeps the real ones out for long. A linked one stays
+            let idle: Vec<String> = self.disc.iter().filter(|(i, d)| !d.dialing && !self.linked(i)).map(|(i, _)| i.clone()).collect();
+            if idle.is_empty() {
+                return;
+            }
+            let mut b = [0u8; 8];
+            self.rng.fill_bytes(&mut b);
+            self.disc.remove(&idle[(u64::from_le_bytes(b) % idle.len() as u64) as usize]);
+        }
+        let d = self.disc.entry(instance.clone()).or_insert(Disc { addrs: Vec::new(), attempts: 0, next_try: None, dialing: false });
+        d.addrs = addrs;
+        // a fresh announcement of a peer whose dials failed (it came back, e.g. after
+        // Wi-Fi off and on): the redial backoff restarts, so it is dialed at once
+        // (orchestrator, M3). Without failures nothing changes: resetting `next_try`
+        // on every announcement would keep postponing the higher instance's dial.
+        if d.attempts > 0 {
+            d.attempts = 0;
+            d.next_try = None;
+        }
+        self.consider(&instance);
+    }
+
+    fn dial(&mut self, addr: SocketAddr, expect: Option<String>, rotation_of: Option<LinkId>, place: Option<Place>) {
         let Some(itx) = self.internal_tx.clone() else { return };
         let node = self.current().node.clone();
         let generation = node.identity.generation;
@@ -432,7 +554,20 @@ impl State {
         }
         let instance = expect.clone();
         tokio::spawn(async move {
-            let result = node.connect(addr).await;
+            let result = match place {
+                None => node.connect(addr).await,
+                Some(mut place) => {
+                    let mut r = tokio::select! {
+                        r = node.connect(addr) => r,
+                        () = place.ended() => Err(LinkError::Timeout),
+                    };
+                    place.up();
+                    if let Ok(link) = &mut r {
+                        link.keep(place);
+                    }
+                    r
+                }
+            };
             let _ = itx.send(Internal::Dialed { generation, expect, rotation_of, instance, result });
         });
     }
@@ -461,7 +596,12 @@ impl State {
             }
         };
         if due && let Some(a) = d.addrs.first().copied() {
-            self.dial(a, Some(inst.to_string()), None);
+            // whoever announces many instances at one address gets no more links that way than by dialing
+            // here itself
+            match Gate::enter(&self.dials, a.ip(), now) {
+                Some(place) => self.dial(a, Some(inst.to_string()), None, Some(place)),
+                None => d.next_try = Some(now + DIAL_WAIT),
+            }
         }
     }
 
@@ -585,6 +725,7 @@ impl State {
         // the stream and closes the link with ROTATED
         let w = link.clone();
         let wev = self.ev.clone();
+        let waiting = self.waiting.clone();
         tokio::spawn(async move {
             let mut ok = true;
             let mut q = WriteQueue::default();
@@ -597,6 +738,8 @@ impl State {
                         Err(mpsc::error::TryRecvError::Disconnected) => open = false,
                     }
                 }
+                // as `pop` takes them; the low ones have their own `LowSent`
+                let kind = if !q.urgent.is_empty() { Some(URGENT) } else { (!q.normal.is_empty()).then_some(NORMAL) };
                 let Some((p, last_low)) = q.pop() else {
                     if !open {
                         break;
@@ -612,10 +755,15 @@ impl State {
                     ok = false;
                     break;
                 }
+                if let Some(kind) = kind {
+                    waiting.done(id, kind);
+                }
                 if last_low {
                     let _ = wev.send(LinkEvent::LowSent { id });
                 }
             }
+            drop((wrx, q));
+            waiting.forget(id);
             if ok {
                 w.finish_and_close(CloseReason::Rotated).await;
             }
@@ -678,7 +826,7 @@ impl State {
             && let Some(e) = self.links.get_mut(&id)
         {
             e.rehoming = true;
-            self.dial(remote, None, Some(id));
+            self.dial(remote, None, Some(id), None);
         }
     }
 
@@ -730,7 +878,7 @@ impl State {
             if let Some(e) = self.links.get_mut(&id) {
                 e.rehoming = true;
             }
-            self.dial(a, None, Some(id));
+            self.dial(a, None, Some(id), None);
         }
         self.rotated_at = Instant::now();
         let _ = self.ev.send(LinkEvent::Rotated { generation });
@@ -770,10 +918,14 @@ impl State {
                 c = cmd.recv() => match c {
                     None | Some(Cmd::Shutdown) => break,
                     Some(Cmd::Send(id, f)) => {
-                        if let Some(e) = self.links.get(&id)
-                            && let Some(tx) = &e.tx
-                        {
-                            let _ = tx.send(f);
+                        let kind = match f {
+                            ToWriter::Urgent(_) => Some(URGENT),
+                            ToWriter::Normal(_) => Some(NORMAL),
+                            ToWriter::Low(_) => None,
+                        };
+                        let taken = self.links.get(&id).and_then(|e| e.tx.as_ref()).is_some_and(|tx| tx.send(f).is_ok());
+                        if let Some(kind) = kind.filter(|_| !taken) {
+                            self.waiting.done(id, kind);
                         }
                     }
                     Some(Cmd::Close(id)) => {
@@ -781,7 +933,9 @@ impl State {
                             e.link.close(CloseReason::Done);
                         }
                     }
-                    Some(Cmd::AddPeer(a)) => self.dial(a, None, None),
+                    Some(Cmd::AddPeer(a)) => self.dial(a, None, None, None),
+                    #[cfg(feature = "tap")]
+                    Some(Cmd::Announced(instance, addrs)) => self.announced(instance, addrs),
                     Some(Cmd::Attach(link, kind, own)) => self.add_link_kind(ATTACHED, *link, None, kind, instance_name(&own)),
                     Some(Cmd::OpenStream(id, reply)) => {
                         match self.links.get(&id) {
@@ -821,19 +975,7 @@ impl State {
                     }
                 },
                 Some(m) = async { match &mut mdns_rx { Some(r) => r.recv().await, None => std::future::pending().await } } => match m {
-                    MdnsEvent::Resolved { instance, addrs } => {
-                        let d = self.disc.entry(instance.clone()).or_insert(Disc { addrs: Vec::new(), attempts: 0, next_try: None, dialing: false });
-                        d.addrs = addrs;
-                        // a fresh announcement of a peer whose dials failed (it came back, e.g. after
-                        // Wi-Fi off and on): the redial backoff restarts, so it is dialed at once
-                        // (orchestrator, M3). Without failures nothing changes: resetting `next_try`
-                        // on every announcement would keep postponing the higher instance's dial.
-                        if d.attempts > 0 {
-                            d.attempts = 0;
-                            d.next_try = None;
-                        }
-                        self.consider(&instance);
-                    }
+                    MdnsEvent::Resolved { instance, addrs } => self.announced(instance, addrs),
                     MdnsEvent::Removed { instance } => {
                         self.disc.remove(&instance);
                     }

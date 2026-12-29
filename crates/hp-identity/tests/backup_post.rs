@@ -52,6 +52,44 @@ fn keys(a: &mut Node) -> RecoveryKeys {
     RecoveryKeys::derive(&a.account.root_seed(&a.store, &mut a.vault, &mut NoAuth).unwrap())
 }
 
+/// Only what the user sees in a chat makes its contact active. An own address key set goes to every
+/// contact at once, and the message table has it too: counted, it would put all of them level, and which
+/// contacts stay in a blob that is too large would hang on their ids.
+#[test]
+fn what_goes_to_every_contact_by_itself_makes_none_active() {
+    use hp_wire::session::ctype;
+    let (a, bea, dan) = alice("bp-active", 806);
+    let order = |t: u64| -> Vec<[u8; 32]> { contents_v2(&a.store, &a.account, 7, [3; 16], t).unwrap().contacts.iter().map(|c| c.account_id).collect() };
+    let conv = |of: &[u8; 32]| if *of == dan { [0x44u8; 16] } else { [0x55; 16] };
+    a.store.conn().execute("INSERT INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![&conv(&bea)[..], &bea[..]]).unwrap();
+    let write = |of: &[u8; 32], id: u8, what: u8, at: u64| {
+        a.store
+            .conn()
+            .execute(
+                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, x'00', 1)",
+                params![&conv(of)[..], &[id; 8][..], &a.account.account_id[..], &[7u8; 16][..], at as i64, what],
+            )
+            .unwrap();
+    };
+    let (mut id, mut at) = (10, T0 + 6_000);
+    for what in [ctype::MANIFEST, ctype::PREKEY, ctype::ADDRESS_KEY_SET, ctype::MAILBOX_ASK, ctype::LINK_BINDING, ctype::DELIVERED, ctype::READ, ctype::REACTION, ctype::EDIT] {
+        write(&bea, id, what, at);
+        assert_eq!(order(at), [dan, bea], "type {what}");
+        (id, at) = (id + 1, at + 1);
+    }
+    for (n, what) in [ctype::TEXT, ctype::REPLY, ctype::TEXT_PREVIEW].into_iter().enumerate() {
+        let (now, before) = if n % 2 == 0 { (bea, dan) } else { (dan, bea) };
+        write(&now, id, what, at);
+        assert_eq!(order(at), [now, before], "type {what}");
+        (id, at) = (id + 1, at + 1);
+    }
+    // an edit whose message is not here is shown in its place
+    write(&dan, id, ctype::EDIT, at);
+    assert_eq!(order(at), [bea, dan]);
+    a.store.conn().execute("UPDATE message SET stand_in_for = zeroblob(8) WHERE message_id = ?1", [&[id; 8][..]]).unwrap();
+    assert_eq!(order(at), [dan, bea]);
+}
+
 /// §6.2's list, and nothing else: a single-use invite and its seeds never go.
 #[test]
 fn the_backup_holds_what_the_spec_lists_and_never_a_single_use_invite() {

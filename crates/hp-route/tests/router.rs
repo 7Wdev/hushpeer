@@ -9,7 +9,7 @@ use hp_route::{commit_of, Case, Input, MailboxDuty, Output, PersistChange, Route
 use hp_route::store::ITEM_SIZE;
 use hp_route::filter::{bloom_build, bloom_test, link_salt};
 use hp_wire::consts::MAILBOX_QUOTA_PER_OWNER;
-use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload, SymbolPayload};
+use hp_wire::{Bundle, BundleFields, BundleKind, Frame, FrameSize, Payload, SymbolPayload};
 
 const T0: u64 = 1_764_000_000_000;
 
@@ -2252,7 +2252,10 @@ fn only_a_relay_copy_is_held_72_h() {
     let mt = tag(&key(0x70), TagKind::Mailbox, T0 / 86_400_000);
     let y = long_bundle(mt, 2, 30, T0);
     mb.step(Input::OracleBundle { bundle: y.clone() }, at, &mut rng);
-    assert_eq!(hold_h(&mb, y.bundle_id()), Some(30 * 24 + 1), "a mailbox's copy, from its arrival");
+    let in_bucket = mb.stores().in_buckets(y.bundle_id()).map(|h| (u64::from(h.stored_expiry_min) * 60_000 - T0) / H);
+    assert_eq!(in_bucket, Some(30 * 24 + 1), "a mailbox's copy, from its arrival");
+    // its slot 0 names nobody whom the mailbox knows, so it goes on too (M5a §5.4)
+    assert_eq!(hold_h(&mb, y.bundle_id()), Some(73), "and as a relay's");
 
     let mut r = node(2, vec![]);
     r.step(Input::OracleBundle { bundle: x.clone() }, at, &mut rng);
@@ -2469,4 +2472,92 @@ fn an_unstamped_bundle_that_finds_no_room_is_forgotten() {
     assert_eq!(sessions_of(&got, 1), vec![id]);
     b.step(Input::NoRoom { bundle_id: id }, T0, &mut rng);
     assert!(!b.holds(&id) && b.no_room().is_empty() && a.holds(&id));
+}
+
+/// M4 §15.15 (orch, issue #1, 8015927209, 8028724370): what the peer of a bound link asks for is
+/// counted by the token bucket, whether the link is refused anything by it (a LAN one) or not.
+/// `Flooded` comes once it has been too much for 10 s, by half a bucket, without the bucket being
+/// half full in between. Returns when it came, and how many bundles were refused for want of a token.
+fn floods(bucketed: bool, stamped: bool, at: impl Iterator<Item = u64>) -> (Option<u64>, usize) {
+    let mut rng = TestRng::seeded(60);
+    let mut b = node(2, vec![]);
+    b.step(Input::LinkUp { link: 1, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, T0, &mut rng);
+    b.step(Input::SetBucketed(if bucketed { vec![1] } else { vec![] }), T0, &mut rng);
+    b.step(Input::SetBoundLinks(vec![1]), T0, &mut rng);
+    let mut refused = 0;
+    for ms in at {
+        let x = bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 1, 8, 2, T0);
+        let x = if stamped { x } else { unstamp(x) };
+        let pt = Frame::Bundles(Box::new(x), None).encode(FrameSize::M).unwrap();
+        for o in b.step(Input::Frame { link: 1, plaintext: pt }, T0 + ms, &mut rng) {
+            match o {
+                Output::Event(RouteEvent::Flooded { link: 1 }) => return (Some(ms), refused),
+                Output::Event(RouteEvent::Refused { reason: "token bucket", .. }) => refused += 1,
+                _ => {}
+            }
+        }
+    }
+    (None, refused)
+}
+
+/// M4 §15.15: this device's app is paused while a contact sends a backlog by the same bucket. All that
+/// came meanwhile is read at once: no more than the link may bring in that time, so the contact is no
+/// flooder, and a LAN link refuses none of that. What comes beside that is counted as ever.
+#[test]
+fn a_backlog_that_came_in_an_own_pause_is_no_flood() {
+    for pause in (4_000..30_000).step_by(1_300) {
+        for bucketed in [false, true] {
+            // for two minutes; what it sends takes 300 ms, and from 12 s after the pause on nothing
+            let paced = || (0..64 + 120 * 8).map(|i: u64| i.saturating_sub(63) * 125).map(|t| if t < pause + 12_000 { t + 300 } else { t.max(pause + 12_300) });
+            let read = |t: u64| if (400..pause).contains(&t) { pause } else { t };
+            let (at, refused) = floods(bucketed, false, paced().map(read));
+            // a few come 300 ms early, pause or not
+            assert!(at.is_none() && refused < 8, "{pause} {bucketed}: {at:?} {refused}");
+            // twice as much is one, however long the pause was
+            let twice = (0..200 * 16).map(|i| read(i * 62));
+            let at = floods(bucketed, false, twice).0;
+            assert!(at.is_some_and(|t| t < pause + 25_000), "{pause} {bucketed}: {at:?}");
+        }
+    }
+}
+
+/// M4 §15.15: bundles that came before their link's binding and waited for it have taken their tokens.
+/// A full bucket of them is taken whole once the link is bound, and none is counted as too much.
+#[test]
+fn a_bundle_that_waited_for_the_binding_takes_one_token() {
+    let mut rng = TestRng::seeded(61);
+    let mut b = node(2, vec![]);
+    b.step(Input::LinkUp { link: 1, frame: FrameSize::M, link_secret: [7; 32], uplink: false, metered: false }, T0, &mut rng);
+    let refused = |out: Vec<Output>| out.iter().filter(|o| matches!(o, Output::Event(RouteEvent::Refused { reason: "token bucket", .. }))).count();
+    let mut n = 0;
+    for i in 0..64 {
+        if i == 40 {
+            b.step(Input::SetBucketed(vec![1]), T0, &mut rng);
+            n += refused(b.step(Input::SetBoundLinks(vec![1]), T0, &mut rng));
+        }
+        let x = unstamp(bundle([dev_tag(2, T0), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng), rand_tag(&mut rng)], 1, 8, 2, T0));
+        let pt = Frame::Bundles(Box::new(x), None).encode(FrameSize::M).unwrap();
+        n += refused(b.step(Input::Frame { link: 1, plaintext: pt }, T0, &mut rng));
+    }
+    assert_eq!(n, 0);
+}
+
+#[test]
+fn a_bound_links_peer_that_keeps_asking_for_too_much_is_named() {
+    for bucketed in [true, false] {
+        // 20 a second: the bucket is empty after 5 s, and 10 s later it is too much
+        let (at, refused) = floods(bucketed, false, (0..2_000).map(|i| i * 50));
+        assert!((15_000..15_500).contains(&at.unwrap()), "{bucketed}: {at:?}");
+        assert_eq!(refused > 32, bucketed, "without a bucket nothing is refused");
+        // a message of the greatest size, at once, and another one every 10 s: the bucket is half
+        // full again in between
+        assert_eq!(floods(bucketed, false, (0..20 * 180).map(|i| i / 180 * 10_000)).0, None, "{bucketed}");
+        // a sender that counts by the same bucket, for two minutes; what it sends takes up to
+        // 300 ms, now more and now less
+        let paced = (0..64 + 120 * 8).map(|i: u64| i.saturating_sub(63) * 125 + [300, 0, 150][i as usize / 40 % 3]);
+        assert_eq!(floods(bucketed, false, paced).0, None, "{bucketed}");
+    }
+    // what has postage has cost its sender something: counted only where the bucket stands
+    assert_eq!(floods(false, true, (0..2_000).map(|i| i * 50)), (None, 0));
+    assert!(floods(true, true, (0..2_000).map(|i| i * 50)).0.is_some());
 }

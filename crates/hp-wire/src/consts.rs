@@ -41,6 +41,9 @@ pub const NODE_KEY_ROTATION_LAN: Duration = secs(15 * MIN);
 /// QUIC link timers (M3 spec §2.4.2, §2.7).
 pub const LINK_CONNECT_TIMEOUT: Duration = secs(10);
 pub const LINK_IDLE_TIMEOUT: Duration = secs(30);
+/// The node takes no more from its router for a link while so many of its frames wait (M4 §5): more
+/// than a second's worth on a link of 2 Mbit/s. An implementation constant.
+pub const LINK_FRAMES_WAIT_MAX: usize = 256;
 pub const LINK_KEEPALIVE: Duration = secs(10);
 pub const LINK_DIAL_BACKOFF: Duration = secs(3);
 pub const LINK_RECONNECT_MAX: Duration = secs(30);
@@ -286,6 +289,9 @@ pub const AKS_OLD_LISTEN: u32 = TAG_LISTEN_EPOCHS;
 /// Tag epochs for which the cover of an old tag can still be taken off: the longest life of a bundle,
 /// at a mailbox, and a day (M1b §6.7). Implementation.
 pub const COVER_KEY_HOLD: u32 = 31;
+/// The days after a device's leave for which a device that stays seals it a receipt, each under the
+/// leaver's tag of that day (M5a §3.4; orch, issue #1, 8005355588). Implementation.
+pub const LEAVE_RECEIPT_DAYS: [u32; 7] = [0, 1, 2, 4, 8, 16, 29];
 /// Own mailbox keys kept only to recognise bundles a mailbox still holds (M5a §5.2,
 /// `mailbox_key_held` mode 2: an old set's mailbox keys, and released keys whose listening a block
 /// or revocation ended early): at most this many; the oldest goes first. They are never listened
@@ -315,6 +321,23 @@ pub const PQ_UNSEALED_CHAINS_MAX: u32 = 8;
 pub const HINT_WINDOW: u32 = 32;
 /// Ratchet envelopes held per device while no session opens them (M1b §6.5); 72 h each.
 pub const HELD_ENVELOPES_MAX: u32 = 1000;
+/// Inputs kept while the storage is blocked, to carry out afterwards (M3 §5.2): frames of a device
+/// link, invites found. Beyond that the link closes, and an invite is looked up again. Implementation.
+pub const BLOCKED_INPUTS_MAX: usize = 256;
+/// Bundles that came while the storage was blocked and are opened in one step afterwards (M3 §5.2).
+/// Implementation.
+pub const GIVEN_PER_STEP: usize = 64;
+/// Starts at which an identity op left by a stop is run (M5a §7.7): one that was cut short each time
+/// is given up at the next one. Implementation.
+pub const IDENTITY_OP_STARTS: u32 = 2;
+/// The room kept for a full disk (M1a §2.9), for what removes something then. Implementation.
+pub const STORE_RESERVE: u64 = 4 * MIB;
+/// How often it is tried to make it, while it is missing. Implementation.
+pub const STORE_RESERVE_EVERY: Duration = Duration::from_secs(30);
+/// Expired messages whose texts go in one commit, and how many bytes of texts: it must fit into
+/// `STORE_RESERVE` (M1a §2.9). The rest goes with the next ones. Implementation.
+pub const EXPIRE_PER_COMMIT: usize = 64;
+pub const EXPIRE_BYTES_PER_COMMIT: usize = 512 * KIB as usize;
 /// Incomplete fragmented objects pending per device (M1b §6.4).
 pub const FRAGMENT_OBJECTS_MAX: u32 = 64;
 /// Of those, at most from the devices of one account over bound links, and from each other link
@@ -416,10 +439,20 @@ pub const ACK_REQUESTS_LINK: u32 = 64;
 pub const ACK_REQUESTS_STRANGERS: u32 = 128;
 /// Secrets in one `AckPush` (M2 run-1 answer E1).
 pub const ACK_PUSH_MAX: u32 = 64;
+/// Frames of route messages that may wait for a link before what its peer asks for is answered later
+/// (M2 §6.4): more than three answers of the largest kind on an S link. An implementation constant.
+pub const ANSWERS_WAIT_MAX: usize = 128;
+/// A peer is given the sketch at most this often on one link, however often it asks (M2 §6.4). It
+/// asks with its summary: once in `CONTACT_REEVALUATE`, and after an `Interest`. An implementation
+/// constant.
+pub const SKETCH_ANSWER_EVERY: Duration = secs(10);
 /// Gossip ack table entries (E1); oldest arrival dropped first.
 pub const ACK_GOSSIP_MAX: u32 = 20_000;
 /// Bundle ids in one `GatewayIds` message (M2 run-2 answer F1).
 pub const GATEWAY_IDS_MAX: u32 = 64;
+/// Ids that a peer named in `GatewayIds` and whose bundles have not come, remembered per link. An
+/// implementation constant.
+pub const GATEWAY_IDS_KEPT: usize = 16_384;
 /// Version of the route channel, the first byte of `Hello` (M4 §7.1: 2 adds `Refused`).
 pub const ROUTE_VERSION: u8 = 2;
 /// M4 §7.1: at most this many ids in one `Refused` message, sent at most every `REFUSED_BATCH`.
@@ -455,6 +488,34 @@ pub const MIX_DELAY_MAX: Duration = secs(2);
 pub const TOKEN_BURST: u32 = 64;
 pub const TOKEN_RATE_M: u32 = 8;
 pub const TOKEN_RATE_S: u32 = 2;
+/// M4 §15.15: a contact that keeps asking for more than the bucket gives for this long loses the
+/// binding of its link. Node-local, not HLD §17; *provisional, for orch* (M4 §15.15).
+pub const TOKEN_FLOOD: Duration = secs(10);
+/// And no link of that device is bound for this long, so that a new link doesn't bring it `TOKEN_FLOOD`
+/// more each time. Node-local, not HLD §17, and kept in memory only (orch, issue #1, 8105419355).
+pub const TOKEN_FLOOD_BAR: Duration = secs(10 * MIN);
+/// Nothing at all came on a bound link for this long after a bundle without postage went there: the
+/// link counts as quiet until the next frame (M4 §15.15; as a history copy's link, M5a §2.7). Node-local.
+pub const LINK_QUIET: Duration = secs(2);
+/// The exchange that proves a link (M4 §15.15), on every link. Each end's offer goes this long after
+/// the link came up. These are node-local, not HLD §17; orch's numbers (issue #1, 8028724370) but for
+/// `EXCHANGE_MAKE` and `OFFER_CROSSING`, which are *provisional, for orch*.
+pub const EXCHANGE_OFFER: Duration = secs(1);
+/// Its answer goes this long after the other end's offer came,
+pub const EXCHANGE_ANSWER: Duration = secs(1);
+/// or this long after the link came up if none came.
+pub const EXCHANGE_ANSWER_LATEST: Duration = secs(3);
+/// Each is made at the first tick from this long before its time, and goes `EXCHANGE_COMMIT` after
+/// that at the earliest: the commit of what it was sealed from comes in between.
+pub const EXCHANGE_MAKE: Duration = millis(500);
+pub const EXCHANGE_COMMIT: Duration = millis(250);
+/// After a real offer that wasn't answered, a device gets no other one for this long, then for twice
+/// as long each time, up to `OFFER_WAIT_MAX`.
+pub const OFFER_WAIT_MIN: Duration = secs(10 * MIN);
+pub const OFFER_WAIT_MAX: Duration = secs(DAY);
+/// But for one on a second link to the same node that comes up within this time: crossing dials leave
+/// two for a moment, and the older one is closed (`hp-link`'s `ROTATE_OVERLAP`).
+pub const OFFER_CROSSING: Duration = secs(5);
 /// Store for own outgoing bundles (M2 §10.1).
 pub const OWN_STORE_MAX: u64 = 50 * MIB;
 /// Accounting overhead per stored bundle (M2 §10.1).
@@ -855,6 +916,13 @@ pub const MBOX_EXPIRY_JITTER: Duration = secs(6 * HOUR);
 pub const MAILBOX_CHOICE_EVERY: Duration = secs(DAY);
 /// A `MailboxAsk` with no answer for this long counts as `full` (M5a §5.2).
 pub const MAILBOX_ANSWER_WAIT: Duration = secs(72 * HOUR);
+/// An `accept` counts only for an ask younger than this: the mailbox may have ended the duty
+/// `MAILBOX_UNNAMED_FOR` after its answer, so a day less, in which the set with the key gets there
+/// (M5a §5.2; orch, issue #1, 8022094850, point 2; implementation).
+pub const MAILBOX_ACCEPT_WITHIN: Duration = secs(MAILBOX_UNNAMED_FOR.as_secs() - DAY);
+/// An `accept` sent more than this before the ask that it would answer belongs to an older ask.
+/// The day is for the two clocks (M5a §5.2; orch, issue #1, 8105419355, section 2; implementation).
+pub const MAILBOX_ANSWER_SKEW: Duration = secs(DAY);
 /// A contact with no device seen for this long is not chosen, and a chosen mailbox is replaced
 /// (M5a §5.2, ALGORITHMS §10: "silent for 72 h").
 pub const MAILBOX_UNREACHABLE: Duration = secs(72 * HOUR);
@@ -901,7 +969,7 @@ pub const REINTRO_LINK_VERSION: u8 = 0x01;
 pub const REINTRO_NONCE_LEN: usize = 16;
 /// `probe` of `ReintroHello`: the first 16 B of a keyed hash.
 pub const REINTRO_PROBE_LEN: usize = 16;
-/// Largest message on `CHANNEL_REINTRO`: `ReintroAnswer` with a contact-mode setup (7 221 B).
+/// Largest message on `CHANNEL_REINTRO`: `ReintroAnswer` with a contact-mode setup (7 213 B).
 pub const REINTRO_MSG_MAX: usize = 1 + 32 + 4 + SETUP_CONTACT_LEN;
 /// `ReintroNotice`'s plaintext: `manifest_version (8) ‖ ObjectRef (65) ‖ anchor_count (1) ‖
 /// anchors ‖ zeros`, padded to three anchors so every notice has one size (M5a §7.4; provisional).

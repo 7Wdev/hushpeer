@@ -6,7 +6,7 @@ use hp_crypto::test_rng::TestRng;
 use hp_crypto::{postage_mint, tag, SecretBytes, TagKind};
 use hp_route::filter::{bloom_build, link_salt, positions, BitFilter};
 use hp_route::{Case, Input, LinkId, MailboxDuty, Output, RouteEvent, RouteParams, Router, Served, TagSource};
-use hp_wire::consts::{HEARD_SATURATION, INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX};
+use hp_wire::consts::{ANSWERS_WAIT_MAX, HEARD_SATURATION, INTEREST_BITS_MAX, INTEREST_BITS_PERIOD_MAX, LISTEN_TAGS_MAX, SKETCH_ANSWER_EVERY};
 use hp_wire::route::{split, Hello, PositionSet, Reassembly, RouteMsg, RoutePart};
 use hp_wire::{Bundle, BundleFields, BundleKind, FrameSize, Payload};
 
@@ -312,4 +312,125 @@ fn a_full_filter_ends_what_was_planned_under_the_good_one() {
         let by_d = ids.iter().filter(|id| given.contains(&(**id, Case::D))).count();
         assert_eq!(by_d, if full { 0 } else { 6 }, "{given:?}");
     }
+}
+
+/// The route messages that the router has for the peer, and how many frames they took.
+fn sent(r: &mut Router, p: &mut Peer, now: u64, rng: &mut TestRng) -> (usize, Vec<RouteMsg>) {
+    let (mut frames, mut msgs) = (0, Vec::new());
+    loop {
+        let n = frames;
+        for o in r.step(Input::Pull { link: p.link, max_frames: 64 }, now, rng) {
+            let Output::Frame { plaintext, .. } = o else { continue };
+            frames += 1;
+            let hp_wire::Frame::Control(body) = hp_wire::Frame::decode(FrameSize::S, &plaintext).unwrap() else { continue };
+            msgs.extend(p.re.push(RoutePart::decode(&body).unwrap()).unwrap());
+        }
+        if n == frames {
+            return (frames, msgs);
+        }
+    }
+}
+
+/// A peer that asks again and again while nothing leaves (the relay store or the storage takes
+/// nothing) makes the router keep little, and each kind of question is answered once when it has
+/// gone: the newest offer's, with what the peer lacks by it.
+#[test]
+fn what_a_peer_asks_for_without_end_waits_in_bounded_memory() {
+    let mut rng = TestRng::seeded(9);
+    let mut r = node();
+    let mut p = Peer::new(&mut r, 5, false, T0, &mut rng);
+    // acks that the peer lacks: E1, secrets that prove themselves
+    let secrets: Vec<[u8; 16]> = (1..=3).map(|i| [i; 16]).collect();
+    let mut q = Peer::new(&mut r, 6, false, T0, &mut rng);
+    q.say(&mut r, RouteMsg::AckPush(secrets.clone()), T0, &mut rng);
+    sent(&mut r, &mut p, T0, &mut rng);
+    let none: Vec<&[u8]> = Vec::new();
+    let offer = bloom_build(&link_salt(&[5; 32]), none.into_iter());
+    let kinds = |m: &[RouteMsg]| (m.iter().filter(|x| matches!(x, RouteMsg::SketchReply(_))).count(), m.iter().filter(|x| matches!(x, RouteMsg::AckPush(_))).count());
+    // asked now and then, it is answered each time
+    let every = SKETCH_ANSWER_EVERY.as_millis() as u64;
+    for i in 0..3 {
+        let now = T0 + i * every;
+        p.say(&mut r, RouteMsg::SketchRequest, now, &mut rng);
+        p.say(&mut r, RouteMsg::AckOffer(offer.clone()), now, &mut rng);
+        assert_eq!(kinds(&sent(&mut r, &mut p, now, &mut rng).1), (1, 1));
+    }
+    let from = T0 + 3 * every;
+    for i in 0..2_000 {
+        p.say(&mut r, RouteMsg::SketchRequest, from + i, &mut rng);
+        p.say(&mut r, RouteMsg::AckOffer(offer.clone()), from + i, &mut rng);
+        if i % 100 == 0 {
+            r.step(Input::Tick, from + i, &mut rng);
+        }
+    }
+    // the sketch was given once in there
+    let now = from + every;
+    let (frames, _) = sent(&mut r, &mut p, now, &mut rng);
+    // 35 frames is the largest answer
+    assert!((ANSWERS_WAIT_MAX..ANSWERS_WAIT_MAX + 40).contains(&frames), "{frames}");
+    assert_eq!(sent(&mut r, &mut p, now, &mut rng).0, 0, "control: not before the tick");
+    r.step(Input::Tick, now, &mut rng);
+    let (_, msgs) = sent(&mut r, &mut p, now, &mut rng);
+    assert_eq!(kinds(&msgs), (1, 1), "each is answered once");
+    let mut pushed: Vec<[u8; 16]> = msgs.into_iter().filter_map(|m| if let RouteMsg::AckPush(s) = m { Some(s) } else { None }).flatten().collect();
+    pushed.sort_unstable();
+    assert_eq!(pushed, secrets);
+    r.step(Input::Tick, now + 250, &mut rng);
+    assert_eq!(sent(&mut r, &mut p, now + 250, &mut rng).0, 0, "and nothing is owed any more");
+}
+
+/// The same peer on a link that takes everything: nothing waits, so that holds nothing back. A question
+/// of one frame, asked ten times a second, costs this device little to send all the same
+/// (`SKETCH_ANSWER_EVERY`). An honest peer asks once in 30 s (`CONTACT_REEVALUATE`) and after an `Interest`.
+#[test]
+fn a_peer_that_asks_without_end_does_not_make_this_device_send_without_end() {
+    let mut rng = TestRng::seeded(10);
+    let mut r = node();
+    // what a device on the move has heard in a day: some neighbours' filters
+    for l in 20..24 {
+        let mut n = Peer::new(&mut r, l, false, T0, &mut rng);
+        n.interest(&mut r, set(l as u16 * 1_000, 1_500, &[], T0), T0, &mut rng);
+    }
+    let mut p = Peer::new(&mut r, 5, false, T0, &mut rng);
+    sent(&mut r, &mut p, T0, &mut rng);
+    let mut frames = 0;
+    // a minute of it is enough to see the rate
+    for i in 0..600 {
+        let now = T0 + 100 * i;
+        p.say(&mut r, RouteMsg::SketchRequest, now, &mut rng);
+        if i % 3 == 0 {
+            r.step(Input::Tick, now, &mut rng);
+        }
+        frames += sent(&mut r, &mut p, now, &mut rng).0;
+    }
+    assert!(frames < 100, "{frames} frames in a minute for one peer");
+}
+
+/// A question that comes too soon isn't lost: it is answered once, when the time is over. Each link has
+/// a time of its own, and a clock that was set back holds nothing up.
+#[test]
+fn a_sketch_asked_for_too_soon_comes_once_when_the_time_is_over() {
+    let mut rng = TestRng::seeded(11);
+    let mut r = node();
+    let mut p = [5, 6].map(|l| Peer::new(&mut r, l, false, T0, &mut rng));
+    let sketches = |r: &mut Router, p: &mut Peer, now: u64, rng: &mut TestRng| {
+        r.step(Input::Tick, now, rng);
+        sent(r, p, now, rng).1.iter().filter(|m| matches!(m, RouteMsg::SketchReply(_))).count()
+    };
+    let every = SKETCH_ANSWER_EVERY.as_millis() as u64;
+    p[0].say(&mut r, RouteMsg::SketchRequest, T0, &mut rng);
+    assert_eq!(sketches(&mut r, &mut p[0], T0, &mut rng), 1, "the first at once");
+    for i in 1..5 {
+        p[0].say(&mut r, RouteMsg::SketchRequest, T0 + i, &mut rng);
+        assert_eq!(sketches(&mut r, &mut p[0], T0 + i, &mut rng), 0);
+    }
+    p[1].say(&mut r, RouteMsg::SketchRequest, T0 + 5, &mut rng);
+    assert_eq!(sketches(&mut r, &mut p[1], T0 + 5, &mut rng), 1, "another link has nothing to do with it");
+    assert_eq!(sketches(&mut r, &mut p[0], T0 + every - 1, &mut rng), 0);
+    assert_eq!(sketches(&mut r, &mut p[0], T0 + every, &mut rng), 1, "it wasn't forgotten");
+    assert_eq!(sketches(&mut r, &mut p[0], T0 + 3 * every, &mut rng), 0, "and is answered once");
+    p[0].say(&mut r, RouteMsg::SketchRequest, T0 + 3 * every, &mut rng);
+    assert_eq!(sketches(&mut r, &mut p[0], T0 + 3 * every, &mut rng), 1);
+    p[0].say(&mut r, RouteMsg::SketchRequest, T0 - every, &mut rng);
+    assert_eq!(sketches(&mut r, &mut p[0], T0 - every, &mut rng), 1, "the clock was set back");
 }

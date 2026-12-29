@@ -94,7 +94,8 @@ pub enum Event {
     /// session's peer device, never a claimed `orig_device`. Never put in the message graph, never
     /// persisted here: the node applies it through `hp-identity`. `sent_ms` is the content
     /// object's, so the node can order two objects for one key that arrive out of order (step 6d).
-    /// Also a `PAIR_KEY` that an own other device sent to this one, in the same way (§4.6).
+    /// Also a `PAIR_KEY` that an own other device sent to this one, in the same way (§4.6), and a
+    /// `LINK_BINDING` of [`Device::send_binding_to`] (M4 §15.15).
     /// Not a transcript record.
     Control { account: [u8; 32], device: [u8; 16], ctype: u8, sent_ms: u64, payload: ControlPayload },
     /// M5a §4.1: messages `ids` of contact `conv`'s conversation were read on own device `device`
@@ -136,9 +137,10 @@ pub fn is_control(ct: u8) -> bool {
 }
 
 /// The types the own conversation carries (M5a §4.1): a `SYNC` op, and the account's own
-/// `MANIFEST` and `PREKEY` records sent to own other devices (§2.5 step 5, §3.2 step 6, step 6a).
+/// `MANIFEST` and `PREKEY` records sent to own other devices (§2.5 step 5, §3.2 step 6, step 6a),
+/// and the `DELIVERED` that answers a leaving device's manifest (§3.4, `send_own_receipt`).
 pub fn own_conv_type(ct: u8) -> bool {
-    matches!(ct, ctype::SYNC | ctype::MANIFEST | ctype::PREKEY)
+    matches!(ct, ctype::SYNC | ctype::MANIFEST | ctype::PREKEY | ctype::DELIVERED)
 }
 
 /// M5a §4.5: the content types a contact may send that an own device forwards and that a
@@ -370,10 +372,22 @@ pub struct Device {
     /// Blocked accounts (M1a §8.5): their messages are dropped after decryption and before
     /// anything is stored.
     pub blocked: BTreeSet<[u8; 32]>,
+    /// M5a §3.4: this device is leaving its account and takes nothing new from others any more: a
+    /// message or a session set-up that isn't of the own account is `refused` with nothing changed
+    /// and no ack, so its sender keeps it. A content whose pointer was taken before still
+    /// completes. Set by the driver; not serialised.
+    pub own_only: bool,
     /// M5a §4.5 rule A: contact devices that a forward may name besides those of the contacts'
     /// current manifests: the devices of the manifests this device got with its link, which a
     /// newer manifest has dropped since. Set by the driver from the store; not serialised.
     pub link_devices: BTreeSet<([u8; 32], [u8; 16])>,
+    /// Contacts whose manifest is not here, so that `known` has no device of them (a restore brings
+    /// them so, M5a §6.3). Their setups are held like any contact's new device's. Set by the driver
+    /// from the store; not serialised.
+    pub no_manifest: BTreeSet<[u8; 32]>,
+    /// When a setup last claimed a device that its account's manifest does not list, for each account
+    /// that setups are held for ([`Self::held_senders`]). In memory only.
+    unlisted: BTreeMap<[u8; 32], u64>,
     /// Messages dropped because of the blocklist.
     pub dropped_blocked: u64,
     /// Message rows whose content did not decode at the last `store::load`, loaded without
@@ -552,8 +566,11 @@ impl Device {
             graphs: BTreeMap::new(),
             changed: BTreeSet::new(),
             decrypted: 0,
+            own_only: false,
             blocked: BTreeSet::new(),
             link_devices: BTreeSet::new(),
+            no_manifest: BTreeSet::new(),
+            unlisted: BTreeMap::new(),
             dropped_blocked: 0,
             unreadable_rows: 0,
             #[cfg(feature = "testkit")]
@@ -729,9 +746,22 @@ impl Device {
         self.hints.retain(|_, v| v != id);
     }
 
+    /// The accounts whose manifest did not list the device of a setup, and when the last such setup
+    /// arrived (M5a §6.3, case d: the account's beacon says whether the device is one of its own). One
+    /// that found no place counts too: a false claim may have taken it.
+    pub fn held_senders(&self) -> Vec<([u8; 32], u64)> {
+        let mut last = self.unlisted.clone();
+        for h in &self.held_setups {
+            let t = last.entry(h.account).or_default();
+            *t = (*t).max(h.arrived_ms);
+        }
+        last.into_iter().collect()
+    }
+
     /// Drops the held setups older than `HISTORY_RESUME` (M5a §2.5).
     fn expire_held_setups(&mut self, now_ms: u64) {
         let life = HISTORY_RESUME.as_millis() as u64;
+        self.unlisted.retain(|_, t| now_ms.saturating_sub(*t) <= life);
         self.drop_held_setups(|h| now_ms.saturating_sub(h.arrived_ms) > life);
     }
 
@@ -1052,6 +1082,9 @@ impl Device {
         self.expire_held_setups(now_ms);
         let mut ev = Vec::new();
         let mut opened = false;
+        let mut unlisted = core::mem::take(&mut self.unlisted);
+        unlisted.retain(|a, _| self.holds_for(a));
+        self.unlisted = unlisted;
         for h in core::mem::take(&mut self.held_setups) {
             if !self.holds_for(&h.account) {
                 self.unsee(ETYPE_SETUP, &h.setup);
@@ -1079,10 +1112,10 @@ impl Device {
     }
 
     /// A setup claiming an unlisted device of `account` may be held: the account is known (a
-    /// contact's or the own manifest, a joiner's inviter, or what an unproven session claims to be)
-    /// and not blocked.
+    /// contact's or the own manifest, a contact without one here, a joiner's inviter, or what an
+    /// unproven session claims to be) and not blocked.
     fn holds_for(&self, account: &[u8; 32]) -> bool {
-        !self.blocked.contains(account) && (self.known.iter().any(|k| &k.account == account) || self.unproven.values().any(|a| a == account))
+        !self.blocked.contains(account) && (self.known.iter().any(|k| &k.account == account) || self.no_manifest.contains(account) || self.unproven.values().any(|a| a == account))
     }
 
     /// Takes a place for a setup that opened and gave no session (`SetupPlace`; caps by orch, issue
@@ -1116,6 +1149,7 @@ impl Device {
         if !self.holds_for(&h.account) {
             return Hold::NotKnown;
         }
+        self.unlisted.insert(h.account, h.arrived_ms);
         if self.held_setups.iter().any(|x| x.setup_id == h.setup_id) {
             return Hold::Held;
         }
@@ -1138,11 +1172,18 @@ impl Device {
     }
 
     /// Takes the row changes made since the last call (D9). The driver writes them in the
-    /// transaction that also writes the engine state; if that transaction fails, the driver must
-    /// reload the device from the store.
+    /// transaction that also writes the engine state; if that transaction fails, it gives them back
+    /// ([`Device::give_rows_back`]).
     pub fn take_rows(&mut self) -> Vec<RowChange> {
         self.acks_of.clear();
         core::mem::take(&mut self.rows)
+    }
+
+    /// The transaction that should have written `rows` failed: they come before what changed since.
+    #[cfg(feature = "store")]
+    pub(crate) fn give_rows_back(&mut self, mut rows: Vec<RowChange>) {
+        rows.append(&mut self.rows);
+        self.rows = rows;
     }
 
     /// Restores a stored graph message (loading; records no row change).
@@ -1453,6 +1494,43 @@ impl Device {
         Ok((id, ev))
     }
 
+    /// M5a §6.3, the live handshake's step 5: the setup message for contact device `to`, which goes
+    /// to it over a link of its own and not in fragments. That of the session it has not answered
+    /// yet, if there is one: the peer may never have got it. `None`: there is a session, and the
+    /// peer has spoken in it (or it began with a contact request, which the peer has).
+    ///
+    /// The session is new state: the bytes may leave only after the commit that stores it. Should
+    /// they get lost, the setup goes again with later messages, as every other does (§3.7 rule 4).
+    pub fn setup_for_link(&mut self, to: &Known, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Option<Vec<u8>>, SessionError> {
+        let kept = |d: &Self, id: &[u8; 16]| d.setups.get(id).and_then(|o| o.split_first()).filter(|(t, _)| **t == ETYPE_SETUP).map(|(_, b)| b.to_vec());
+        if let Some(i) = self.active(&to.account, &to.device_id).filter(|&i| !self.new_session_due(i)) {
+            let s = &self.sessions[i];
+            return Ok(if s.unanswered() { kept(self, &s.id) } else { None });
+        }
+        let (id, _) = self.start(to, None, now_ms, rng)?;
+        kept(self, &id).map(Some).ok_or(SessionError::CannotSend)
+    }
+
+    /// Opens a setup message that came whole over a link (M5a §6.3, the live handshake's step 6), as
+    /// one whose last fragment has come. Nothing acknowledges it, and one of a device that this one
+    /// does not know is refused, not held: its fragments may still come. `tag` is a delivery tag of
+    /// the caller's.
+    pub fn open_setup(&mut self, tag: u64, setup: &[u8], now_ms: u64, rng: &mut dyn CryptoRng) -> Vec<Event> {
+        let (mut ev, mut tmp) = (Vec::new(), Vec::new());
+        let result = self.on_setup(setup, None, false, ([0; 8], Acked::default()), tag, now_ms, rng, &mut tmp);
+        recv_then_msgs(&mut ev, tmp, Event::Recv { tag, result });
+        if result == "ok" {
+            self.retry_held(now_ms, rng, &mut ev, tag);
+        }
+        ev
+    }
+
+    /// Whether contact device `device` of `account` has spoken in a session that the two still have. A
+    /// setup of its own counts: it carries a first message. Then it knows this device.
+    pub fn heard_from(&self, account: &[u8; 32], device: &[u8; 16]) -> bool {
+        self.sessions.iter().any(|s| s.received_any && !s.forgotten && s.peer_account == *account && s.peer_device == *device)
+    }
+
     /// `send` of a content object to an account (M1b §7.2).
     ///
     /// M5a §4.1: a `SYNC` goes to the own account only, and reaches own other devices with
@@ -1473,6 +1551,18 @@ impl Device {
     /// refused (`WrongConversation`); a device not known gets nothing.
     pub fn send_sync_to(&mut self, device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         if c.ctype != ctype::SYNC {
+            return Err(SessionError::WrongConversation);
+        }
+        Content::parse(c)?;
+        let me = self.account;
+        self.send_parsed(&me, c, Some(*device), now_ms, rng)
+    }
+
+    /// M5a §3.4: a `DELIVERED` to own device `device` only, in the own conversation: this device
+    /// has stored the manifest by which `device` leaves the account. Anything but a `DELIVERED` is
+    /// refused (`WrongConversation`); a device not known, or with no session, gets nothing.
+    pub fn send_own_receipt(&mut self, device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        if c.ctype != ctype::DELIVERED {
             return Err(SessionError::WrongConversation);
         }
         Content::parse(c)?;
@@ -1812,23 +1902,67 @@ impl Device {
     /// envelopes on direct links only, never as bundles.
     pub fn send_ephemeral(&mut self, to_account: &[u8; 32], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
         let mut ev = Vec::new();
-        if *to_account == self.account {
-            return Ok(ev);
-        }
-        let bytes = c.encode()?;
-        let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ephemeral(bytes) }.encode()?;
         let devs: Vec<[u8; 16]> = self.known.iter().filter(|k| &k.account == to_account).map(|k| k.device_id).collect();
         for dev in devs {
-            // typing starts no session
-            let Some(i) = self.active(to_account, &dev) else { continue };
-            if self.new_session_due(i) || self.sessions[i].status != Status::Established || !self.sessions[i].fits(dm.len()) {
-                continue;
-            }
+            ev.extend(self.send_ephemeral_to(to_account, &dev, c, now_ms, rng)?);
+        }
+        Ok(ev)
+    }
+
+    /// [`Self::send_ephemeral`] to device `device` of `to_account` alone.
+    pub fn send_ephemeral_to(&mut self, to_account: &[u8; 32], device: &[u8; 16], c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        self.send_on_link(to_account, device, DmBody::Ephemeral(c.encode()?), now_ms, rng)
+    }
+
+    /// M4 §15.15: a `LINK_BINDING` for the `Flow` frame of the exchange that proves a link, to device
+    /// `device` of `to_account` alone. It is not in the message graph on either side, since such a
+    /// frame may well be dropped, and nothing may name it as a parent then. It says so itself, by a
+    /// `sent_ms` of 0: whoever got the frame may bring its envelope in another way. The own account is
+    /// refused (`WrongConversation`).
+    pub fn send_binding_to(&mut self, to_account: &[u8; 32], device: &[u8; 16], payload: Vec<u8>, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        if *to_account == self.account {
+            return Err(SessionError::WrongConversation);
+        }
+        let c = ContentObject { ctype: ctype::LINK_BINDING, sent_ms: 0, parents: Vec::new(), payload };
+        Content::parse(&c)?;
+        self.send_on_link(to_account, device, DmBody::Inline(zeroize::Zeroizing::new(c.encode()?)), now_ms, rng)
+    }
+
+    /// Whether [`Self::send_binding_to`] and [`Self::send_ephemeral_to`] have a session to send in:
+    /// they start none.
+    pub fn sends_on_link(&self, account: &[u8; 32], device: &[u8; 16]) -> bool {
+        *account != self.account && self.active(account, device).is_some_and(|i| !self.new_session_due(i) && self.sessions[i].status == Status::Established)
+    }
+
+    /// Scripts only (`testkit`): `c`, whatever it is, inline in the own conversation, to every own
+    /// other device with a session. The app sends only control objects there.
+    #[cfg(feature = "testkit")]
+    pub(crate) fn send_own_unchecked(&mut self, c: &ContentObject, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let me = self.account;
+        let dm = DeviceMessage { conv_peer: Some(me), orig_device: None, forward: false, body: DmBody::Inline(zeroize::Zeroizing::new(c.encode()?)) }.encode()?;
+        let mut ev = Vec::new();
+        for device in self.known.iter().filter(|k| k.account == me).map(|k| k.device_id).collect::<Vec<_>>() {
+            let Some(i) = self.active(&me, &device) else { continue };
             let sid = self.sessions[i].id;
             let (env, _ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
-            ev.push(Event::Emit { envelope: env, to: Some(To { account: *to_account, device: dev }) });
+            ev.push(Event::Emit { envelope: env, to: Some(To { account: me, device }) });
             self.reindex(sid);
         }
+        Ok(ev)
+    }
+
+    /// One envelope for a direct link to one device; none if there is no session for it.
+    fn send_on_link(&mut self, to_account: &[u8; 32], device: &[u8; 16], body: DmBody, now_ms: u64, rng: &mut dyn CryptoRng) -> Result<Vec<Event>, SessionError> {
+        let mut ev = Vec::new();
+        let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body }.encode()?;
+        let Some(i) = self.active(to_account, device).filter(|_| self.sends_on_link(to_account, device)) else { return Ok(ev) };
+        if !self.sessions[i].fits(dm.len()) {
+            return Ok(ev);
+        }
+        let sid = self.sessions[i].id;
+        let (env, _ack) = self.sessions[i].encrypt_acked(&dm, now_ms, rng, &mut Rec(&mut ev))?;
+        ev.push(Event::Emit { envelope: env, to: Some(To { account: *to_account, device: *device }) });
+        self.reindex(sid);
         Ok(ev)
     }
 
@@ -1900,6 +2034,17 @@ impl Device {
             }
             Ok(Envelope::Ratchet(_)) => self.deliver_marked(tag, env, now_ms, rng, false, under),
         }
+    }
+
+    /// Which session the hint of ratchet envelope `env` names, and whether that one opens its header:
+    /// `None` if it names none. One lookup, and one session's header keys. Only the two ends of a
+    /// session can make its hints, so a frame that has one is no stranger's; if that one session
+    /// doesn't open it, no other needs to be asked (M4 §15.15). [`Self::deliver_flow`] then opens it
+    /// in the session that is named, which it asks first.
+    pub fn hint_opens(&self, env: &[u8]) -> Option<bool> {
+        let Ok(Envelope::Ratchet(r)) = Envelope::decode(env) else { return None };
+        let sid = self.hints.get(&r.hint)?;
+        Some(self.sessions.iter().find(|s| &s.id == sid)?.open_header(&r).is_some())
     }
 
     /// Whether something left a hold or a pointer came since the last call: what found no room
@@ -2127,6 +2272,7 @@ impl Device {
                         ev.push(Event::Recv { tag, result: "undecryptable" })
                     }
                     Err(SessionError::NoRoom) => ev.push(Event::Recv { tag, result: "HoldFull" }),
+                    Err(SessionError::NotTaken) => ev.push(Event::Recv { tag, result: "refused" }),
                     Err(_) if !hold => ev.push(Event::Recv { tag, result: "undecryptable" }),
                     Err(_) => {
                         // no session opened it: hold (§6.5)
@@ -2258,6 +2404,8 @@ impl Device {
                     Hold::Full => "HoldFull",
                 }
             }
+            // (an invite's requester is another account, whatever its body says)
+            Ok(Ok(o)) if self.own_only && (o.body.is_some() || o.session.peer_account != self.account) => "refused",
             Ok(Ok(o)) => {
                 ev.extend(rec);
                 for i in (0..FRAGMENTS_MAX as u8).filter(|i| frags.1.has(*i)) {
@@ -2324,6 +2472,9 @@ impl Device {
             // it comes again once the claim is settled (M1b §6.3)
             if self.unproven.contains_key(&acc) && !self.kept_room(&sid, &dm) {
                 return Err(SessionError::NoRoom);
+            }
+            if self.own_only && acc != self.account {
+                return Err(SessionError::NotTaken);
             }
             ev.extend(rec);
             ev.push(Event::Ack { tag: Some(tag), ack, slot0 });
@@ -2501,6 +2652,14 @@ impl Device {
             // not name another one. Then its parser.
             let ok = if obj.ctype == ctype::SYNC { own_sender && own_conv } else { !own_sender && conv == sender_account && from_peer };
             if ok && Content::parse(&obj).is_ok() {
+                ev.push(Event::Control { account: sender_account, device: sender_device, ctype: obj.ctype, sent_ms: obj.sent_ms, payload: ControlPayload(zeroize::Zeroizing::new(core::mem::take(&mut obj.payload))) });
+            }
+            return;
+        }
+        // M4 §15.15: the binding of the link that its frame came on, from the session's own peer
+        // device: to the node, never in the graph, whatever way it came (`send_binding_to`)
+        if obj.ctype == ctype::LINK_BINDING && obj.sent_ms == 0 {
+            if !own_sender && conv == sender_account && direct && from_peer && Content::parse(&obj).is_ok() {
                 ev.push(Event::Control { account: sender_account, device: sender_device, ctype: obj.ctype, sent_ms: obj.sent_ms, payload: ControlPayload(zeroize::Zeroizing::new(core::mem::take(&mut obj.payload))) });
             }
             return;

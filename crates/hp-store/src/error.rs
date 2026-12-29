@@ -21,11 +21,42 @@ pub enum StoreError {
     AlreadyExists,
     /// No installation at the path.
     NotFound,
+    /// This device left its account (M5a §3.4): `vault.bin` holds no key any more, so nothing in
+    /// the directory can be opened again. The files are the user's to delete.
+    Left,
     /// A relay-store quota or the total cap was violated (invariant check).
     Quota(&'static str),
     Vault(VaultError),
     Sql(rusqlite::Error),
     Io(std::io::Error),
+}
+
+impl StoreError {
+    /// The disk (or this user's part of it) is full.
+    pub fn is_full(&self) -> bool {
+        match self {
+            Self::Sql(rusqlite::Error::SqliteFailure(e, _)) => {
+                // the WAL's index has an error of its own
+                e.code == rusqlite::ErrorCode::DiskFull || e.extended_code == rusqlite::ffi::SQLITE_IOERR_SHMSIZE
+            }
+            Self::Io(e) => matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded),
+            _ => false,
+        }
+    }
+
+    /// The storage refused it (a full disk, a file that can't be written or read, a lock): nothing
+    /// of the transaction is stored, and the same one can work later. A row that breaks a
+    /// constraint, or that can't be read, is none of these.
+    pub fn is_storage(&self) -> bool {
+        use rusqlite::ErrorCode as C;
+        match self {
+            Self::Sql(rusqlite::Error::SqliteFailure(e, _)) => {
+                matches!(e.code, C::DiskFull | C::SystemIoFailure | C::ReadOnly | C::CannotOpen | C::PermissionDenied | C::DatabaseBusy | C::DatabaseLocked | C::OutOfMemory)
+            }
+            Self::Io(_) => true,
+            _ => false,
+        }
+    }
 }
 
 impl core::fmt::Display for StoreError {

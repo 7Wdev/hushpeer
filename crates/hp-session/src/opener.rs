@@ -45,9 +45,10 @@ impl SetupOpener for InviteOpener<'_> {
     fn open(&mut self, setup_bytes: &[u8], keys: &SetupKeys<'_>) -> Option<OpenedSetup> {
         let o = setup::respond(setup_bytes, &Keys { k: keys }, Some(keys.psk), self.now_ms, self.rng, &mut NoTrace).ok()?;
         let body = o.body?;
+        let reintro_secret = hp_identity::beacon::reintro_secret(&o.setup_secret, &o.session.session_ad);
         let mut s = o.session;
         let dm = DeviceMessage { conv_peer: None, orig_device: None, forward: false, body: DmBody::Ack }.encode().ok()?;
         let ack = s.encrypt(&dm, self.now_ms, self.rng, &mut NoTrace).ok()?;
-        Some(OpenedSetup { device_id: o.initiator_device, dik_pub: o.initiator_dik, body, session_state: state::encode(&s), ack: ack.to_vec(), session_id: s.id, setup_id: s.setup_id })
+        Some(OpenedSetup { device_id: o.initiator_device, dik_pub: o.initiator_dik, body, session_state: state::encode(&s), ack: ack.to_vec(), session_id: s.id, setup_id: s.setup_id, reintro_secret })
     }
 }

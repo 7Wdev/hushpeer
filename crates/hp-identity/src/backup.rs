@@ -29,7 +29,7 @@ pub const PLAIN_MAX: usize = INVITE_BUNDLE_MAX - NONCE_LEN - TAG_LEN;
 /// The backup week of a time: whole weeks since the Unix epoch, starting on Mondays (the epoch was
 /// a Thursday). Provisional reading of P2's "ISO week": a week count does not wrap at the year.
 pub fn week_of(now_ms: u64) -> u32 {
-    ((now_ms / 86_400_000 + 3) / 7) as u32
+    u32::try_from((now_ms / 86_400_000 + 3) / 7).unwrap_or(u32::MAX)
 }
 
 /// The keys of the backup, derived from the root seed. Holds secrets: neither `Clone` nor `Debug`.
@@ -358,12 +358,17 @@ fn arr32(v: &[u8], what: &'static str) -> Result<[u8; 32]> {
     <[u8; 32]>::try_from(v).map_err(|_| IdentityError::Corrupt(what))
 }
 
+/// SQL: a row of `message` that the user sees in the chat: a text, a reply, a text with a preview, and an
+/// edit that stands in for a message that is not here. The others act on messages or on the contact; an
+/// own key set goes to every contact at once. So how active a chat is hangs on these rows alone.
+pub const SHOWN_ROW: &str = "(content_type IN (1, 2, 11) OR stand_in_for IS NOT NULL)";
+
 /// The account-state backup, version 2, as the store holds it now (M5a §6.2), for a post whose
 /// order is `(seq, seq_device)` (its own `BackupPosted` op) made at `now_ms`. Only what §6.2
 /// lists:
 /// - the own address key set, with its `beacon_seed`;
-/// - every final contact, newest-active first (its conversation's last message, else when it was
-///   added): name, nickname, verified flag, newest address key set, device ids from its stored
+/// - every final contact, newest-active first (its conversation's last message that the user sees, else
+///   when it was added; what goes to every contact by itself, like an own key set, makes none active): name, nickname, verified flag, newest address key set, device ids from its stored
 ///   manifest, `reintro_secret`. A contact with no address key set or no manifest yet (the
 ///   identity exchange has not finished) cannot be restored and is not in the blob; it is counted
 ///   in `left_out`, so the user is told it was not backed up (orch);
@@ -380,8 +385,11 @@ pub fn contents_v2(store: &Store, account: &Account, seq: u64, seq_device: [u8; 
     type ContactCols = (Vec<u8>, String, Option<String>, i64, Option<Vec<u8>>);
     let cs: Vec<ContactCols> = rows(
         store,
-        "SELECT c.account_id, c.display_name, c.nickname, c.verified, c.reintro_secret_sealed FROM contact c WHERE c.provisional = 0 \
-         ORDER BY coalesce((SELECT max(m.received_ms) FROM message m JOIN conversation v ON m.conv_id = v.conv_id WHERE v.peer_account_id = c.account_id), c.added_ms) DESC, c.account_id",
+        &format!(
+            "SELECT c.account_id, c.display_name, c.nickname, c.verified, c.reintro_secret_sealed FROM contact c WHERE c.provisional = 0 \
+             ORDER BY coalesce((SELECT max(m.received_ms) FROM message m JOIN conversation v ON m.conv_id = v.conv_id \
+             WHERE v.peer_account_id = c.account_id AND {SHOWN_ROW}), c.added_ms) DESC, c.account_id"
+        ),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     let mut contacts = Vec::with_capacity(cs.len());
@@ -470,7 +478,10 @@ pub fn contents_v2(store: &Store, account: &Account, seq: u64, seq_device: [u8; 
         let s: [u8; 4] = v.as_slice().try_into().map_err(|_| IdentityError::Corrupt("disappear_default"))?;
         settings.push(Setting::DisappearDefault(u32::from_be_bytes(s)));
     }
-    settings.push(Setting::DisplayName(UserText(account.display_name.clone().into_bytes())));
+    // from the table: an own device's op changes it there first, in the transaction whose
+    // difference is that device's change (`posting::heard`)
+    let name: String = store.conn().query_row("SELECT display_name FROM account WHERE id = 1", [], |r| r.get(0))?;
+    settings.push(Setting::DisplayName(UserText(name.into_bytes())));
     let manifest_floor = crate::account::load_manifest(store, &account.account_id)?.map_or(0, |(m, _)| m.version);
     Ok(AccountBackupV2 { seq, seq_device, made_week: week_of(now_ms), own_aks, contacts, blocks, mailboxes, invites, invite_prekeys, settings, manifest_floor, left_out })
 }
@@ -564,6 +575,7 @@ pub fn restore_blocklist(store: &mut Store, b: &Backup, now_ms: u64) -> Result<u
         for a in &b.blocked {
             added += tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, 1)", params![&a[..], now_ms as i64])?;
             crate::mailbox_store::end_duty(tx, a)?;
+            crate::account::end_join(tx, a)?;
         }
         Ok::<_, IdentityError>(added)
     })?;
