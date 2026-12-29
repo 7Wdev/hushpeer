@@ -202,8 +202,9 @@ async fn clients_with_one_tag_take_turns() {
     }
 }
 
-/// A client is asked by a few links at once, each with a number of its own. The others wait without
-/// an answer, since a "nothing" would send them away, and have a place when one had its time.
+/// A few links have a place at a client at once, each with a number of its own, and whoever was given
+/// something has one. The others wait without an answer, since a "nothing" would send them away, and
+/// have a place when one had its time.
 #[tokio::test]
 async fn a_few_links_ask_one_client_at_once() {
     let (mut a, _keep) = relay();
@@ -216,28 +217,99 @@ async fn a_few_links_ask_one_client_at_once() {
         if numbers.len() == ASKERS_MAX {
             assert!(said(&mut a).is_empty());
         } else {
-            assert!(numbers.insert(passed(&mut a).1));
+            let (_, ask, _) = passed(&mut a);
+            assert!(numbers.insert(ask));
+            a.on_net_msg(1, reply(ask, FIRST, Some(1)));
+            said(&mut a);
         }
     }
     let waits = askers[ASKERS_MAX];
     let now = now_ms();
-    let place = |a: &mut Actor<Quiet>, l: LinkId, now: u64| a.passing.place(l, [1; 32], now).is_some();
+    let may = |a: &mut Actor<Quiet>, l: LinkId, now: u64| a.passing.number(l, [1; 32], now).is_some();
+    let places = |a: &Actor<Quiet>, now: u64| -> BTreeSet<LinkId> { a.passing.placed([1; 32], now).into_iter().map(|(_, l)| l).collect() };
     // those that go on asking keep their places for a time, then the longest there makes way
     for t in [now + 10_000, now + 20_000, now + 30_000, now + 40_000, now + 50_000] {
-        assert!(askers[..ASKERS_MAX].iter().all(|l| place(&mut a, *l, t)));
-        assert!(!place(&mut a, waits, t));
+        assert!(askers[..ASKERS_MAX].iter().all(|l| may(&mut a, *l, t)));
+        assert!(!may(&mut a, waits, t));
     }
     let t = now + PLACE_MS + 1_000;
-    assert!(place(&mut a, waits, t));
-    assert_eq!(askers.iter().filter(|l| place(&mut a, **l, t)).count(), ASKERS_MAX, "all had their time, so each goes and one stays out");
-    let out: Vec<LinkId> = askers.iter().copied().filter(|l| !place(&mut a, *l, t + 1_000)).collect();
-    assert_eq!(out.len(), 1);
-    // one that stopped asking has none after a while
-    assert!(place(&mut a, out[0], t + 1_000 + PLACE_IDLE_MS));
+    assert!(askers.iter().all(|l| may(&mut a, *l, t)));
+    // not for a question alone
+    assert_eq!(places(&a, t), askers[..ASKERS_MAX].iter().copied().collect());
+    a.passing.given(waits, [1; 32], t);
+    assert!(places(&a, t).contains(&waits));
+    assert_eq!(places(&a, t).len(), ASKERS_MAX);
+    // all have had their time, so each goes in its turn, and one stays out
+    let out = *askers.iter().find(|l| !places(&a, t).contains(l)).unwrap();
+    a.passing.given(out, [1; 32], t);
+    assert!(places(&a, t).contains(&out) && places(&a, t).contains(&waits));
+    assert_eq!(places(&a, t).len(), ASKERS_MAX);
+    // a place that nobody uses is gone after a while
+    assert!(places(&a, t + PLACE_IDLE_MS).is_empty());
     // another client is another matter
     register(&mut a, 2, &[OTHER]);
     fetch(&mut a, 3, OTHER);
     assert_eq!(passed(&mut a).0, 2);
+}
+
+/// Answers that come at the same time make no more places than there are, and a link without one has
+/// few questions out.
+#[tokio::test]
+async fn first_questions_at_once_make_no_more_places() {
+    let (mut a, _keep) = relay();
+    let own: Vec<[u8; 8]> = (20..40).map(|i| [i; 8]).collect();
+    register(&mut a, 1, &[&[FIRST][..], &own].concat());
+    let mut asked = Vec::new();
+    for l in 10..20 {
+        add_link(&mut a, l);
+        fetch(&mut a, l, FIRST);
+        asked.push(passed(&mut a).1);
+        for t in &own {
+            fetch(&mut a, l, *t);
+        }
+        assert_eq!((said(&mut a).len(), a.passing.open(l)), (FIRSTS_OPEN_MAX - 1, FIRSTS_OPEN_MAX));
+    }
+    for ask in asked {
+        a.on_net_msg(1, reply(ask, FIRST, Some(1)));
+    }
+    assert_eq!(said(&mut a).len(), 10, "what came is passed on");
+    assert_eq!(a.passing.placed([1; 32], now_ms()).len(), ASKERS_MAX);
+}
+
+/// Whoever only hears "nothing" of a client keeps nobody from it (orch, issue #1, 8201444963). A
+/// contact of B's knows tags that B registered for itself, and can ask for them on many links, over
+/// and over. R is asked for at once all the same, and hears the same as without them.
+#[tokio::test]
+async fn whoever_is_given_nothing_keeps_nobody_out() {
+    let (mut a, _keep) = relay();
+    // OTHER is B's own: it says nothing about it
+    register(&mut a, 1, &[FIRST, OTHER]);
+    let bad: Vec<LinkId> = (10..15).collect();
+    for l in &bad {
+        add_link(&mut a, *l);
+    }
+    let mut at_b: Vec<u32> = Vec::new();
+    for (i, tag) in [FIRST, SECOND, THIRD].into_iter().cycle().take(30).enumerate() {
+        // each has a question at B at any time, the next one as soon as the last is answered
+        for l in &bad {
+            fetch(&mut a, *l, OTHER);
+        }
+        at_b.extend(said(&mut a).iter().filter_map(|(_, m)| if let NetMsg::AskClient { ask, .. } = m { Some(*ask) } else { None }));
+        a.on_net_msg(2, if tag == FIRST { NetMsg::FetchBundle { invite_tag: tag } } else { NetMsg::FetchPiece { first: FIRST, tag } });
+        let (to, ask, t) = passed(&mut a);
+        assert_eq!((to, t), (1, tag), "question {i}");
+        a.on_net_msg(1, reply(ask, tag, Some(5)));
+        assert_eq!(said(&mut a), vec![(2, answer(tag, Some(5)))]);
+        for ask in at_b.split_off(at_b.len() / 2) {
+            a.on_net_msg(1, reply(ask, OTHER, None));
+        }
+        assert!(said(&mut a).iter().all(|(_, m)| *m == answer(OTHER, None)));
+    }
+    let places = |a: &Actor<Quiet>| -> Vec<LinkId> { a.passing.placed([1; 32], now_ms()).into_iter().map(|(_, l)| l).collect() };
+    assert_eq!(places(&a), vec![2]);
+    // it isn't lost by a "nothing" either
+    ask_all(&mut a, 2, OTHER, &|_| None);
+    assert_eq!(places(&a), vec![2]);
 }
 
 /// A client that goes, or doesn't answer, is followed by the next one.
