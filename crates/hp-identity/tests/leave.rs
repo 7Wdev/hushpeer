@@ -296,6 +296,7 @@ fn erasing_leaves_no_key_no_session_and_no_bucket() {
              INSERT INTO restore_state (id, deadline_ms, seq, seq_device, made_week, base_sealed, newer_sealed) VALUES (1, 5, 1, zeroblob(16), 1, x'01', x'01');
              INSERT INTO backup_out (id, counter, device_id, post_ms, week, user_digest, drift_digest, pieces, sealed, announced) VALUES (1, 1, zeroblob(16), 1, 1, zeroblob(32), zeroblob(32), 1, x'01', 0);
              INSERT INTO leave_receipt (tag, leaver, envelope, bundle, due_ms, expires_ms) VALUES (zeroblob(8), zeroblob(16), zeroblob(400), zeroblob(480), 1, 2);
+             INSERT INTO past_anchor (n, addr_sealed, last_ms) VALUES (0, x'01', 1);
              INSERT INTO conversation (conv_id, kind) VALUES (zeroblob(16), 1);
              INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state) VALUES (zeroblob(16), zeroblob(8), zeroblob(32), zeroblob(16), 1, 1, 1, x'6869', 1);",
         )

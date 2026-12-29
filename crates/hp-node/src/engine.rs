@@ -1736,6 +1736,8 @@ impl Engine {
         // dialed before any DHT step
         let last: Vec<hp_net::node::KnownEndpoint> = self.live.as_ref().map(|l| crate::endpoints::load(&l.store, now)).unwrap_or_default().into_iter().map(|e| hp_net::node::KnownEndpoint { account: e.account, device_id: e.device_id, node_key: e.node_key, addr: e.addr }).collect();
         trace(format_args!("last known endpoints given to the internet node: {}", last.len()));
+        // M4 §6.1: and the anchors it had, for what waits there
+        let past = self.live.as_ref().map(|l| crate::pastanchors::load(&l.store)).unwrap_or_default();
         // §15.35: the contact devices too, so a tier-1 link counts at once (they otherwise arrive
         // with `SetContacts` after `NetReady`)
         let contacts = self.live.as_ref().map(contact_devices).unwrap_or_default();
@@ -1750,6 +1752,7 @@ impl Engine {
             cfg.cached_nodes = cached;
             cfg.cached_only = cached_only;
             cfg.last_endpoints = last;
+            cfg.past_anchors = past;
             cfg.contacts = contacts;
             if let Some(b) = ic.pow_bits {
                 cfg.pow_bits = b;
@@ -2172,6 +2175,13 @@ impl Engine {
                         Err(e) => trace(format_args!("last endpoint not kept: {e:?}")),
                     }
                 }
+                // M4 §6.1: the anchors this device has and had, for the next start
+                if let hp_net::node::NetEvent::AnchorsHad(had) = &e
+                    && let Some(live) = self.live.as_mut()
+                    && let Err(e) = crate::pastanchors::save(&mut live.store, had, &mut *self.plat.rng)
+                {
+                    trace(format_args!("past anchors not kept: {e:?}"));
+                }
                 // §15.35: the cache alone did not bootstrap: it is aged (the next start uses the
                 // hosts), and this node restarts once with the hosts; tier 1 dials again
                 if matches!(e, hp_net::node::NetEvent::CacheStale) {
@@ -2554,7 +2564,7 @@ impl Engine {
         self.stamp_later(now);
         let Some(live) = self.live.as_mut() else { return };
         // M4 §6.1: every 2 s, the internet node learns this device's tags (to register with its
-        // anchors and collect from holders) and the tags of own bundles no link takes (to seek)
+        // anchors), whose holders it asks for, and the tags of own bundles no link takes (to seek)
         if let Some(n) = &self.net
             && (live.net_tags_now || (now / 2000) != (live.last_net_tags_ms / 2000))
         {
@@ -2565,6 +2575,11 @@ impl Engine {
                 live.net_tags = mine.clone();
                 n.send(hp_net::node::NetCmd::SetMyTags(hp_net::tagdir::Tags(mine)));
             }
+            // the holders of the own set's tags alone are asked for, and of none while somebody who
+            // was blocked knows that set: whoever is announced there gets a visit
+            let known = account::own_set_is_known_outside(&live.store, &live.account.account_id).unwrap_or(true);
+            let ask = if known { Vec::new() } else { live.router.own_set_tags() };
+            n.send(hp_net::node::NetCmd::AskHoldersOf(hp_net::tagdir::Tags(ask)));
             let seek = live.router.own_unlinked_tags();
             if !seek.is_empty() {
                 n.send(hp_net::node::NetCmd::SeekTags(hp_net::tagdir::Tags(seek)));

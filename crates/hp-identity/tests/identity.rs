@@ -529,6 +529,34 @@ fn blocking_rotates_keys_once_per_hour_and_drops_requests() {
     assert_eq!(account::process_request(&mut me.store, &me.account, &q, &mut op, T0, &mut me.rng).unwrap().0, RequestOutcome::Blocked);
 }
 
+/// M4 §6.1: from a block until the next own set stands, whoever was blocked knows the set, so the
+/// device follows nobody's word that something is held under its tags. The same after a block that
+/// another own device made, whose set hasn't come yet.
+#[test]
+fn the_own_set_is_known_outside_from_a_block_until_the_next_one() {
+    let mut me = Node::new("known", 123);
+    let mut rng = TestRng::seeded(124);
+    for i in 1..=2u8 {
+        let set = aks::generate(1, 1, 1, true, 0, &mut rng).set;
+        account::add_contact(&mut me.store, &[i; 32], &format!("C{i}"), &set, T0, &mut rng).unwrap();
+    }
+    let known = |n: &Node| account::own_set_is_known_outside(&n.store, &n.account.account_id).unwrap();
+    assert!(!known(&me), "a new account's set");
+    account::block(&mut me.store, &[1; 32], 1, T0 + 1_000).unwrap();
+    assert!(known(&me), "blocked, and the set still stands");
+    account::rotation_tick(&mut me.store, &me.account, T0 + 1_000, &mut me.rng).unwrap().expect("rotates");
+    assert!(!known(&me), "the new set stands");
+    // a second block within the hour waits for its rotation
+    account::block(&mut me.store, &[2; 32], 1, T0 + 600_000).unwrap();
+    assert!(account::rotation_tick(&mut me.store, &me.account, T0 + 600_000, &mut me.rng).unwrap().is_none());
+    assert!(known(&me), "the rotation waits for its hour, the blocked account doesn't");
+    account::rotation_tick(&mut me.store, &me.account, T0 + 3_601_000, &mut me.rng).unwrap().expect("rotates");
+    assert!(!known(&me));
+    // another own device's block came by sync: no rotation is due here
+    me.store.conn().execute("INSERT INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, 1)", hp_store::sql::params![&[3u8; 32][..], (T0 + 4_000_000) as i64]).unwrap();
+    assert!(known(&me), "its set hasn't come yet");
+}
+
 // ---------------------------------------------------------------------------------- item 9
 
 #[test]

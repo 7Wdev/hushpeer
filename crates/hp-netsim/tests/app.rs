@@ -503,6 +503,51 @@ fn a_reusable_link_requester_never_sees_the_inviters_address_before_acceptance()
     eprintln!("[tap] contact {:?} after B opened the link", t.elapsed());
 }
 
+/// §9.2 item 4 from the other side: X has A's reusable link and opens nothing. The link's tag gives
+/// `IH_held`, the key under which a device looks every minute for whoever holds something for it.
+/// X announces itself there. A must not come to X, or everybody with a public link learns A's
+/// address, and when A is on, without a request that A could see.
+#[test]
+fn whoever_has_a_reusable_link_cannot_make_the_inviter_come() {
+    use hp_net::dht::DhtApi;
+    let world = World::new();
+    let store = SimDhtStore::new(&world);
+    let hr = world.add_host(Ipv4Addr::new(203, 0, 113, 200), None);
+    let hx = world.add_host(Ipv4Addr::new(203, 0, 113, 66), None);
+    let a_ip = Ipv4Addr::new(192, 0, 2, 31);
+    let ha = behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, a_ip);
+    world.tap(hx);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    // the tap sees only what a socket gets: control
+    let at_x = std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 66), 4_433);
+    let _x = world.bind(hx, at_x.port());
+    world.send(hr, 9, at_x, vec![0]);
+    assert_eq!(world.tapped().len(), 1, "control: the tap sees what comes to X");
+    let mut r = App::start("callr", &world, &store, hr, true, 9);
+    let mut a = App::start("calla", &world, &store, ha, false, 1);
+    for (n, name) in [(&mut r, "R"), (&mut a, "A")] {
+        n.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
+        n.tx.send(Command::CreateAccount { display_name: name.into() });
+        n.wait(60, "account", |e| matches!(e, Event::AccountReady { .. }).then_some(()));
+    }
+    a.tx.send(Command::CreateInvite { reusable: true });
+    let link = a.wait(30, "invite", |e| if let Event::InviteCreated { link, .. } = e { Some(link.clone()) } else { None });
+    a.wait(120, "the bundle cached at R", |e| matches!(e, Event::NetStage { stage } if stage == "InviteCached").then_some(()));
+    let seed = *hp_wire::invite::Invite::from_link(&link).unwrap().seed.expose_secret();
+    let tag = hp_crypto::invite_tag(&hp_crypto::SecretBytes::from_array(seed));
+    let x = hp_netsim::SimDht::new(&world, hx, at_x.port(), &store);
+    rt.block_on(x.announce(hp_net::tagdir::held_infohash(&tag), Some(at_x.port()))).unwrap();
+    let t = Instant::now();
+    let came = || world.tapped().iter().any(|s| *s.ip() == a_ip);
+    // the device looks once a minute (`COLLECT_EVERY`)
+    while t.elapsed() < Duration::from_secs(70) && !came() {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    eprintln!("[call] A came to X: {} after {:?}", came(), t.elapsed());
+    assert!(!came(), "whoever has the link made the inviter come to it, and so learned its address");
+}
+
 /// M4 §6.4: A has two contacts, B and C, and blocks B. A reports the block, its address key set
 /// rotates and goes to C; A and C keep talking both ways; a message B sends to A afterwards is
 /// never shown at A.
@@ -655,8 +700,7 @@ fn a_block_survives_phrase_recovery_through_the_backup_at_the_anchor() {
     a.tx.send(Command::ShowPhrase);
     let words = a.wait(10, "the phrase", |e| if let Event::Phrase(p) = e { Some(p.clone()) } else { None });
     assert_eq!(words.word_count(), 24);
-    let first = words.with_words(|w| w.split_whitespace().next().unwrap_or("x").to_string());
-    assert!(!format!("{words:?}").contains(&first), "Debug never shows the words");
+    assert_eq!(format!("{words:?}"), "Phrase(24 words)", "Debug never shows the words"); // word for word: "word" is a word of the list, too
     a.tx.send(Command::Block { conv: ab });
     a.wait(10, "the block", |e| matches!(e, Event::Blocked { blocked: true, .. }).then_some(()));
     a.log.clear();

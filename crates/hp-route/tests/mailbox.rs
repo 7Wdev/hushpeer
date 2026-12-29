@@ -498,6 +498,11 @@ fn own_listen_tags_leave_out_the_duties_tags_and_the_interest_filter_has_both() 
     let own = m.own_listen_tags();
     let duty = m.duty_tags();
     assert!(own.contains(&dev_tag(7, T0)) && own.contains(&[0x51; 8]));
+    // M4 §6.1: whose holders the device asks for. An extra tag (an invite's, a join's, an old set's)
+    // is known to others, who could announce themselves there
+    let set = m.own_set_tags();
+    assert!(set.contains(&dev_tag(7, T0)) && own.starts_with(&set));
+    assert_eq!(own[set.len()..], [[0x51; 8]], "only the own set's tags");
     assert!(duty.contains(&mbox_tag(5, T0)));
     assert!(own.iter().all(|t| !duty.contains(t)), "no duty tag among the own tags");
     for t in own.iter().chain(duty.iter()) {
