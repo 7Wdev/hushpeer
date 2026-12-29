@@ -60,11 +60,57 @@ fn the_engine_is_told_what_to_keep() {
 #[tokio::test]
 async fn a_link_to_an_anchor_of_before_counts_as_an_anchors_link() {
     let (mut a, (mut events, _i, _l)) = actor(Quiet::default());
+    a.cfg.pow_bits = 1;
     a.past = Past::new(AnchorsHad(vec![(at(2), T)]), T);
     a.anchors.push(AnchorLink { link: 1, relay_node_key: [1; 32], addr: at(1), full: false });
     assert!(!a.past.answered(at(9), [3; 32]), "a stranger's address");
     assert!(a.past.answered(at(2), [2; 32]));
+    a.past_answered([2; 32]);
+    a.on_net_msg(2, hello(&a, 2));
+    assert_eq!(told(&mut events), Some(vec![1, 2]), "of the links 1 to 3");
+}
+
+fn hello(a: &Actor<Quiet>, peer: u8) -> NetMsg {
+    let id = RelayIdentity::new([9; 32], relay_id::week_of(now_ms() / 1000), a.cfg.pow_bits);
+    NetMsg::RelayHello(Box::new(id.hello(&[peer; 32], CAP_DATA_RELAY, 256)))
+}
+
+fn told(events: &mut mpsc::UnboundedReceiver<NetEvent>) -> Option<Vec<LinkId>> {
+    std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| if let NetEvent::AnchorLinks(v) = e { Some(v) } else { None }).last()
+}
+
+/// An address moves on: whoever has an anchor's now gets the private tags only as a relay that has
+/// shown itself, and not for a hello that isn't its own. The hello counts in whichever order it and
+/// the end of the dial are heard of.
+#[tokio::test]
+async fn whoever_has_an_anchors_address_now_is_no_anchor_until_its_hello() {
+    let (mut a, (mut events, _i, _l)) = actor(Quiet::default());
+    a.cfg.pow_bits = 1;
+    a.past = Past::new(AnchorsHad(vec![(at(1), T), (at(2), T), (at(3), T)]), T);
+    assert!(a.past.answered(at(1), [1; 32]));
+    a.past_answered([1; 32]);
     a.tell_anchor_links();
-    let links = std::iter::from_fn(|| events.try_recv().ok()).find_map(|e| if let NetEvent::AnchorLinks(v) = e { Some(v) } else { None });
-    assert_eq!(links, Some(vec![1, 2]), "of the links 1 to 3");
+    assert_eq!(told(&mut events), Some(vec![]), "a passer-by");
+    // somebody else's hello, passed on: one check, and that was it
+    let other = hello(&a, 7);
+    a.on_net_msg(1, other);
+    assert!(!a.past.awaits_hello(&[1; 32]));
+    let own = hello(&a, 1);
+    a.on_net_msg(1, own);
+    a.tell_anchor_links();
+    assert_eq!(told(&mut events), Some(vec![]), "nor on a second try on this link");
+    // a relay whose hello was there first
+    let early = hello(&a, 2);
+    a.on_net_msg(2, early);
+    assert_eq!(told(&mut events), None);
+    assert!(a.past.answered(at(2), [2; 32]));
+    a.past_answered([2; 32]);
+    assert_eq!(told(&mut events), Some(vec![2]));
+    // and one whose link went down in between keeps nothing
+    let early = hello(&a, 3);
+    a.on_net_msg(3, early);
+    a.past.link_down(3);
+    assert!(a.past.answered(at(3), [3; 32]));
+    a.past_answered([3; 32]);
+    assert_eq!(told(&mut events), None);
 }

@@ -1295,6 +1295,7 @@ impl<D: DhtApi> Actor<D> {
                         self.bound_links.remove(&id);
                         self.objects.link_down(id);
                         self.relay_peers.remove(&id);
+                        self.past.link_down(id);
                         self.pieces_asked.retain(|(l, _)| *l != id);
                         self.kept.link_down(id);
                         self.pieces_out.remove(&id);
@@ -1478,9 +1479,8 @@ impl<D: DhtApi> Actor<D> {
                         let wanted = self.holder_dialing.remove(&addr).unwrap_or(false);
                         if let Some(p) = peer
                             && self.past.answered(addr, p)
-                            && self.netlinks.values().any(|n| n.peer == p)
                         {
-                            self.tell_anchor_links();
+                            self.past_answered(p);
                         }
                         // the anchor search wanted it: a relay candidate, as if it had dialed it
                         if let (Some(peer), true) = (peer, wanted) {
@@ -2035,9 +2035,17 @@ impl<D: DhtApi> Actor<D> {
             let week = relay_id::week_of(now_ms() / 1000);
             // §6.6: while a restored device seeks its backup, a link whose peer is a relay (its
             // hello checks out) is asked for the recovery tags (review fix 5); the check costs an
-            // Argon2id evaluation, so it is made only then, or for an anchor candidate below
+            // Argon2id evaluation, so it is made only then, for an anchor candidate below, or for who
+            // answered where an anchor was before
             let pending = self.anchor_pending.contains_key(&peer);
-            let valid = (pending || !self.recovery.is_empty()) && relay_id::verify_hello(&h, &peer, week, self.cfg.pow_bits);
+            let past = self.past.awaits_hello(&peer);
+            let check = pending || past || !self.recovery.is_empty();
+            let valid = check && relay_id::verify_hello(&h, &peer, week, self.cfg.pow_bits);
+            if past && self.past.checked(&peer, valid) {
+                self.tell_anchor_links();
+            } else if !check {
+                self.past.keep_hello(link, *h);
+            }
             if valid && self.relay_peers.insert(link) {
                 for t in self.recovery.clone() {
                     self.send_net(link, NetMsg::FetchBundle { invite_tag: t });
