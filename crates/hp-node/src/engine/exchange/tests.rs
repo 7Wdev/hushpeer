@@ -114,6 +114,16 @@ impl Net {
         self.p.m.up(id, a, kind);
         self.carry();
     }
+    /// An internet link that A dialed: its event names `whose` at A, and nobody at B.
+    fn up_named(&mut self, id: u64, whose: Vec<DevKey>) {
+        let (a, b) = (self.p.e.node, self.p.m.node);
+        self.far.insert((A, id), Far::Peer);
+        self.far.insert((B, id), Far::Peer);
+        self.up_ms.insert(id, self.now());
+        self.p.e.up_of(id, b, LinkKind::Internet, whose);
+        self.p.m.up(id, a, LinkKind::Internet);
+        self.carry();
+    }
     fn up_to(&mut self, i: usize, id: u64, peer: [u8; 32], kind: LinkKind, far: Far) {
         self.far.insert((i, id), far);
         self.up_ms.insert(id, self.now());
@@ -755,29 +765,34 @@ fn on_the_internet_an_offer_goes_to_the_node_key_that_the_device_has_published()
     assert_eq!(n.told(A, 8), None);
 }
 
-/// The internet node says whose a link is (`ContactEndpoint`), and a busy device may read that only
-/// after its offer was made, half a second after the link came up. That offer is made up, and there
-/// is no other one: the link has to be proven all the same. Found by M6 under load
-/// (`docs/reports/M5a.md`): A had links to its three mailboxes and one was bound, so the other two
-/// got no backup for as long as the links were up.
+/// The internet node says whose a link is in an event of its own too (`ContactEndpoint`), and a busy
+/// device may read that only after its one offer was made. So the link's own event names the contact
+/// (`LinkEvent::Up`). Found by M6 under load (`docs/reports/M5a.md`): A had links to its three mailboxes
+/// and one was bound, so the other two got no backup for as long as the links were up.
 #[test]
-#[ignore = "known gap: a link gets one real offer from each end, or none for its whole life (docs/reports/M5a.md)"]
-fn a_link_is_proven_also_if_its_contact_is_named_after_the_offer() {
+fn a_link_is_proven_also_if_its_contact_is_found_after_the_offer() {
     let mut n = Net::new("ex-late", 741);
-    let (b, bn) = (n.key(B), n.p.m.node);
-    // control: named in time
-    n.up(7, LinkKind::Internet);
-    n.run(250);
-    n.found(A, bn);
-    n.run(4_000);
-    assert_eq!(n.bound(A), vec![(7, b)], "named after a quarter of a second");
-    n.down(7);
-    n.live(A).contact_node.clear();
-    n.up(8, LinkKind::Internet);
+    let (a, b, bn) = (n.key(A), n.key(B), n.p.m.node);
+    n.up_named(7, vec![b]);
     n.run(1_500);
     n.found(A, bn);
-    n.run(300_000);
-    assert_eq!(n.bound(A), vec![(8, b)], "named after 1.5 s, and 5 min later");
+    n.run(2_500);
+    assert_eq!((n.bound(A), n.bound(B)), (vec![(7, b)], vec![(7, a)]));
+    n.down(7);
+    // the name holds for that link alone, and only for a contact's device: not for this device, nor
+    // for one that is no contact, and not for one that is blocked
+    n.live(A).contact_node.clear();
+    for (id, whose) in [(8, vec![]), (9, vec![a, ([0x77; 32], [7; 16])])] {
+        n.up_named(id, whose);
+        n.run(5_000);
+        assert_eq!((n.told(A, id), n.bound(A)), (None, vec![]));
+        n.down(id);
+    }
+    n.p.clock.0.fetch_add(ms(OFFER_WAIT_MIN), Ordering::Relaxed);
+    n.live(A).dev.block(b.0);
+    n.up_named(10, vec![b]);
+    n.run(5_000);
+    assert_eq!((n.told(A, 10), n.bound(A)), (None, vec![]), "blocked");
 }
 
 /// A clock that is set back holds no frame back.
