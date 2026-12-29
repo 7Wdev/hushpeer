@@ -265,6 +265,20 @@ pub const FLOOD_THRESHOLD_FACTOR: u32 = 5;
 pub const PROTECTED_MODE_WORK_INCREASE: u8 = 3;
 /// Quiet period that ends protected mode (HLD §5.3).
 pub const PROTECTED_MODE_QUIET: Duration = secs(72 * HOUR);
+/// How long the door for public copies of the user's link is shut at the first comeback (M5c §3.4).
+pub const DOOR_FIRST: Duration = secs(2 * HOUR);
+/// Each further comeback shuts it this many times as long (M5c §3.4).
+pub const DOOR_FACTOR: u64 = 12;
+/// The longest that it is ever shut (M5c §3.4).
+pub const DOOR_MAX: Duration = secs(60 * DAY);
+/// What the door remembers halves in this time (M5c §3.4). `hp-identity` `door.rs` has a table for it.
+pub const DOOR_HALF: Duration = secs(30 * DAY);
+/// How long a friend's introductions don't count after somebody they sent turned out to be a pest,
+/// and how long if it happens again (M5c §3.3).
+pub const INTRO_REST: [Duration; 2] = [secs(90 * DAY), secs(365 * DAY)];
+/// The key in each copy of the user's link, and the tag in it (M5c §3.1).
+pub const INVITE_KEY_LEN: usize = 16;
+pub const INVITE_KEY_TAG_LEN: usize = 12;
 /// Most frequent address-key-set rotation (HLD §5.6).
 pub const KEY_ROTATION_BATCH: Duration = secs(HOUR);
 /// Grace period of the previous signed prekey (HLD §5.1; M1a spec §12).

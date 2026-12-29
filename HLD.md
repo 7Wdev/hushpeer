@@ -909,6 +909,8 @@ Each milestone ends with all earlier tests still passing. "Sim" tests run in CI 
 | `ANCHOR_HOLD_MAX` | 72 h (7 d for reserved tags) | `DISPLAY_NAME_MAX` | 64 B |
 | `RECOVERY_BACKUP_HOLD` | 90 d (anchor hold of an account-state backup; owner, 2026-12-02, M4 §6.6) | `RECOVERY_LOOKBACK_WEEKS` | 14 (weeks of recovery tags a restoring device looks up; owner, 2026-12-02, M4 §6.6) |
 | `SPK_GRACE` | 7 d | `REQUEST_KNOWN_MAX` | 1000 per link, never evicted |
+| `DOOR_FIRST` / `DOOR_FACTOR` / `DOOR_MAX` | 2 h / 12 / 60 d (owner, 2026-12-30, M5c §3.4) | `DOOR_HALF` | 30 d |
+| `INTRO_REST` | 90 d, then 365 d (owner, 2026-12-30, M5c §3.3) | `INVITE_KEY_LEN` / `_TAG_LEN` | 16 B / 12 B |
 | `REQUEST_INBOX_BYTES` | 25 MiB per link (*Others*) | `ACCESS_WORD_MAX` | 32 B |
 | `AKS_OLD_LISTEN` | 4 tag epochs | `PREKEY_FUTURE_SKEW` | 10 min |
 | `SETUP_MAX_LEN` | 16 KiB | `RELAY_ITEM_OVERHEAD` | 64 B per item |

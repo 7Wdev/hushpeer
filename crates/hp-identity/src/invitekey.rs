@@ -1,0 +1,223 @@
+//! The key in each copy of the user's link (M5c §3.1). Whenever the user shares the link, the app
+//! writes a word of 16 B into it that only their own devices can make. They read from the word itself
+//! which copy it is, without any list; for everybody else it's random.
+//!
+//! `word = (plain ^ mask) ‖ tag`, where `plain` is 2 bits for the kind and 30 bits drawn at random,
+//! `tag = keyed_hash(derive_key(INVITE_KEY_TAG, secret), plain)[..12]` and
+//! `mask = keyed_hash(derive_key(INVITE_KEY_MASK, secret), tag)[..4]`. The nonce is made from the
+//! content, so nothing has to be counted: a device that was restored doesn't know how far it had
+//! counted. Nobody guesses 96 bits, and a try costs a whole contact request.
+//!
+//! **The secret is drawn with the link and never follows from its seed,** which everybody with the
+//! link has.
+
+use hp_crypto::labels::{INVITE_KEY_MASK, INVITE_KEY_TAG};
+use hp_crypto::{derive_key, keyed_hash, SecretBytes};
+use hp_wire::consts::{INVITE_KEY_LEN, INVITE_KEY_TAG_LEN};
+use rand_core::CryptoRng;
+use subtle::ConstantTimeEq;
+
+use crate::door::Way;
+
+const PLAIN_LEN: usize = INVITE_KEY_LEN - INVITE_KEY_TAG_LEN;
+const NUMBER_BITS: u32 = 30;
+
+/// For whom a copy is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InviteKeyKind {
+    /// Sent to somebody, or shown to somebody who stands beside the user.
+    Given,
+    /// Printed, saved as a picture, or copied for a profile.
+    Public,
+}
+
+/// What a real key says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InviteKey {
+    pub kind: InviteKeyKind,
+    /// 30 bits.
+    number: u32,
+}
+
+impl InviteKey {
+    /// A new copy. That any two of 1 000 copies are alike has a chance of 0.05 %.
+    pub fn draw(kind: InviteKeyKind, rng: &mut dyn CryptoRng) -> Self {
+        let mut b = [0u8; 4];
+        rng.fill_bytes(&mut b);
+        Self { kind, number: u32::from_be_bytes(b) >> (32 - NUMBER_BITS) }
+    }
+
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+
+    /// The way in that this copy is.
+    pub fn way(&self) -> Way {
+        match self.kind {
+            InviteKeyKind::Given => Way::Given(self.number),
+            InviteKeyKind::Public => Way::Public(self.number),
+        }
+    }
+
+    /// The word for the link.
+    pub fn word(&self, secret: &SecretBytes<32>) -> [u8; INVITE_KEY_LEN] {
+        let kind: u32 = match self.kind {
+            InviteKeyKind::Given => 0,
+            InviteKeyKind::Public => 1,
+        };
+        let plain = (kind << NUMBER_BITS | self.number).to_be_bytes();
+        let tag = tag(secret, &plain);
+        let mut out = [0u8; INVITE_KEY_LEN];
+        let (p, t) = out.split_at_mut(PLAIN_LEN);
+        p.copy_from_slice(&masked(secret, &tag, plain));
+        t.copy_from_slice(&tag);
+        out
+    }
+
+    /// Reads a word. `None` for whatever this link's owner never made; the same work for all of them,
+    /// so the time says nothing about how near a guess was.
+    pub fn read(secret: &SecretBytes<32>, word: &[u8; INVITE_KEY_LEN]) -> Option<Self> {
+        let (mut p, mut t) = ([0u8; PLAIN_LEN], [0u8; INVITE_KEY_TAG_LEN]);
+        p.copy_from_slice(&word[..PLAIN_LEN]);
+        t.copy_from_slice(&word[PLAIN_LEN..]);
+        let plain = masked(secret, &t, p);
+        if !bool::from(tag(secret, &plain).ct_eq(&t)) {
+            return None;
+        }
+        let v = u32::from_be_bytes(plain);
+        let kind = match v >> NUMBER_BITS {
+            0 => InviteKeyKind::Given,
+            1 => InviteKeyKind::Public,
+            _ => return None, // two kinds for later; no version yet makes them
+        };
+        Some(Self { kind, number: v & ((1 << NUMBER_BITS) - 1) })
+    }
+}
+
+fn tag(secret: &SecretBytes<32>, plain: &[u8; PLAIN_LEN]) -> [u8; INVITE_KEY_TAG_LEN] {
+    let mut t = [0u8; INVITE_KEY_TAG_LEN];
+    t.copy_from_slice(&keyed_hash(&derive_key(&INVITE_KEY_TAG, secret.expose_secret()), plain)[..INVITE_KEY_TAG_LEN]);
+    t
+}
+
+fn masked(secret: &SecretBytes<32>, tag: &[u8; INVITE_KEY_TAG_LEN], mut b: [u8; PLAIN_LEN]) -> [u8; PLAIN_LEN] {
+    let mask = keyed_hash(&derive_key(&INVITE_KEY_MASK, secret.expose_secret()), tag);
+    for (x, m) in b.iter_mut().zip(mask) {
+        *x ^= m;
+    }
+    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::invite::InviteSecrets;
+    use hp_crypto::test_rng::TestRng;
+    use rand_core::Rng;
+
+    fn all(rng: &mut TestRng) -> [InviteKey; 2] {
+        [InviteKey::draw(InviteKeyKind::Given, rng), InviteKey::draw(InviteKeyKind::Public, rng)]
+    }
+
+    #[test]
+    fn a_real_key_says_which_copy_it_is_on_every_device_that_has_the_secret() {
+        let mut rng = TestRng::seeded(1);
+        for _ in 0..500 {
+            let secret = SecretBytes::<32>::random(&mut rng);
+            let restored = SecretBytes::from_array(*secret.expose_secret());
+            for k in all(&mut rng) {
+                assert!(k.number() < 1 << 30);
+                assert_eq!(InviteKey::read(&restored, &k.word(&secret)), Some(k));
+            }
+        }
+        for number in [0, (1 << 30) - 1] {
+            for kind in [InviteKeyKind::Given, InviteKeyKind::Public] {
+                let (s, k) = (SecretBytes::from_array([9; 32]), InviteKey { kind, number });
+                assert_eq!(InviteKey::read(&s, &k.word(&s)), Some(k));
+            }
+        }
+    }
+
+    #[test]
+    fn a_made_up_a_changed_and_a_foreign_key_are_none() {
+        let mut rng = TestRng::seeded(2);
+        let (secret, other) = (SecretBytes::<32>::random(&mut rng), SecretBytes::<32>::random(&mut rng));
+        for k in all(&mut rng) {
+            let word = k.word(&secret);
+            assert_eq!(InviteKey::read(&other, &word), None);
+            for bit in 0..8 * INVITE_KEY_LEN {
+                let mut w = word;
+                w[bit / 8] ^= 1 << (bit % 8);
+                assert_eq!(InviteKey::read(&secret, &w), None, "bit {bit}");
+            }
+        }
+        for _ in 0..20_000 {
+            let mut w = [0u8; INVITE_KEY_LEN];
+            rng.fill_bytes(&mut w);
+            assert_eq!(InviteKey::read(&secret, &w), None);
+        }
+        assert_eq!(InviteKey::read(&secret, &[0; INVITE_KEY_LEN]), None);
+    }
+
+    /// Everybody with the link has its seed, and with it all that follows from the seed.
+    #[test]
+    fn nothing_that_stands_in_the_link_makes_a_key() {
+        let mut rng = TestRng::seeded(3);
+        let (seed, secret) = (SecretBytes::<32>::random(&mut rng), SecretBytes::<32>::random(&mut rng));
+        let x = InviteSecrets::derive(&seed);
+        let known = [&seed, &x.bundle_key];
+        for k in all(&mut rng) {
+            for s in known {
+                assert_eq!(InviteKey::read(&secret, &k.word(s)), None);
+                assert_eq!(InviteKey::read(s, &k.word(&secret)), None);
+            }
+        }
+    }
+
+    /// Whoever could match a part of the tag alone would have less to guess. And kinds that come with a
+    /// later version are none to this one, though the user's own device made them.
+    #[test]
+    fn the_whole_tag_counts_and_no_kind_is_guessed() {
+        let mut rng = TestRng::seeded(5);
+        let secret = SecretBytes::<32>::random(&mut rng);
+        let word = |plain: [u8; PLAIN_LEN], t: [u8; INVITE_KEY_TAG_LEN]| {
+            let mut w = [0u8; INVITE_KEY_LEN];
+            w[..PLAIN_LEN].copy_from_slice(&masked(&secret, &t, plain));
+            w[PLAIN_LEN..].copy_from_slice(&t);
+            w
+        };
+        let k = InviteKey::draw(InviteKeyKind::Given, &mut rng);
+        let plain = k.number().to_be_bytes();
+        let good = tag(&secret, &plain);
+        assert_eq!(InviteKey::read(&secret, &word(plain, good)), Some(k));
+        for i in 0..INVITE_KEY_TAG_LEN {
+            let mut t = good;
+            t[i] ^= 1;
+            assert_eq!(InviteKey::read(&secret, &word(plain, t)), None, "byte {i} of the tag");
+        }
+        for kind in [2u32, 3] {
+            let plain = (kind << NUMBER_BITS | k.number()).to_be_bytes();
+            assert_eq!(InviteKey::read(&secret, &word(plain, tag(&secret, &plain))), None);
+        }
+    }
+
+    /// From outside, two copies of one link have nothing in common, and a kind can't be seen.
+    #[test]
+    fn a_key_looks_random_from_outside() {
+        let mut rng = TestRng::seeded(4);
+        let secret = SecretBytes::<32>::random(&mut rng);
+        const N: usize = 4_000;
+        for kind in [InviteKeyKind::Given, InviteKeyKind::Public] {
+            let mut ones = [0usize; 8 * INVITE_KEY_LEN];
+            for _ in 0..N {
+                let w = InviteKey::draw(kind, &mut rng).word(&secret);
+                for (bit, n) in ones.iter_mut().enumerate() {
+                    *n += usize::from(w[bit / 8] >> (bit % 8) & 1);
+                }
+            }
+            // 5.5 standard deviations: one false alarm in about 200 000 such runs; the seed is fixed
+            let far = ones.iter().map(|n| n.abs_diff(N / 2)).max().unwrap();
+            assert!(far < 174, "{kind:?}: a bit stands on one side by {far} of {N}");
+        }
+    }
+}

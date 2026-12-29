@@ -54,6 +54,9 @@ pub const INVITE_ACCESS: Label = Label("hushpeer/v1/invite/access");
 /// M4 §15.28: `invite_punch_key`, which seals a single-use invite's `InvitePunch`: only holders of
 /// the link can make one its inviter accepts.
 pub const INVITE_PUNCH: Label = Label("hushpeer/v1/invite/punch");
+/// The key in each copy of the user's link: its tag, and the mask over what it says (M5c §3.1).
+pub const INVITE_KEY_TAG: Label = Label("hushpeer/v1/invite/key-tag");
+pub const INVITE_KEY_MASK: Label = Label("hushpeer/v1/invite/key-mask");
 pub const ACCOUNT_AIK: Label = Label("hushpeer/v1/identity/aik");
 /// M4c spec §3.1: the AIK's SLH-DSA-SHA2-128s seed, `derive_key::<48>(label, root_seed)`.
 pub const ACCOUNT_AIK_SLH: Label = Label("hushpeer/v1/identity/aik-slh");
@@ -191,6 +194,8 @@ pub const ALL: &[Label] = &[
     INVITE_BUNDLE,
     INVITE_ACCESS,
     INVITE_PUNCH,
+    INVITE_KEY_TAG,
+    INVITE_KEY_MASK,
     ACCOUNT_AIK,
     ACCOUNT_AIK_SLH,
     ACCOUNT_BACKUP,
