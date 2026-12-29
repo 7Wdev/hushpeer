@@ -435,14 +435,9 @@ impl Live {
         Made { at_ms: now, made_up, real }
     }
 
-    /// Whether link `id`, not bound yet, may be bound to device `key`.
-    pub(super) fn may_bind(&self, id: u64, key: &DevKey) -> bool {
-        !self.bound.contains_key(&id) && !self.exchange.barred(id) && !self.exchange.flooder(key) && self.may_be_bound(key)
-    }
-
     /// Whether device `key` may get this end's value of link `id`.
     fn may_be_told(&self, id: u64, key: &DevKey) -> bool {
-        self.may_bind(id, key) && self.dev.sends_on_link(&key.0, &key.1)
+        !self.bound.contains_key(&id) && !self.exchange.barred(id) && !self.exchange.flooder(key) && self.may_be_bound(key) && self.dev.sends_on_link(&key.0, &key.1)
     }
 
     /// Whom the offer on link `id` is for: on a LAN a contact's device whose tag the link's filter has,
