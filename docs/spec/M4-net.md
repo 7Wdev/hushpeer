@@ -194,6 +194,8 @@ The class goes into presence (`NatClass` of M0) and the race planner (§4.1).
 
 - A non-reachable device keeps `ANCHORS` (2–3) anchor links. Relays are found with `get_peers(IH_relay(today))` and yesterday's.
 - **Choice** (ALGORITHMS §8 unmetered-first): unmetered first; then relays run by own contacts (none are recognisable in M4, since relay keys are not linked to accounts; ⚑Q4); then distinct /16 (IPv4) or /32 (IPv6) prefixes; then lowest RTT.
+  - *Built (`hp-net` `node/choice.rs`, orch, 2026-12-29):* the relays found are drawn at random, every /16 network with the same chance however many relays it has, and anchors come from different networks as long as there are any. Metered relays and round-trip times aren't looked at yet.
+  - *Before that* every device took the lowest free addresses that it found. So whoever ran three relays with low addresses became the only anchors of all who found them: they saw when these were on, how much came for them, and could hold it back.
 - **On link-up** the relay sends `RelayHello` (§5); the client checks the PoW and the binding signature, then sends `Register` with its current tags (§6.1).
 
 ### 4.4 The knock (tier 4)

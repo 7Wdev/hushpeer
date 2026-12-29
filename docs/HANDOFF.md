@@ -637,6 +637,11 @@ The mobile renderer passes the surface configuration required by the locked vers
 
 ## Next action
 
+**A device chose its anchors by the lowest address (orch and orch's implementor, 2026-12-29, `orch/anchor-choice` on `orch/train-4`; written, not built or run yet).** `hp-net` `node/choice.rs`, `node.rs` `dial_relays`; M4 §4.3. No wire change, no store change.
+- **What was wrong, since 2026-12-02:** the relays found were sorted and the first free ones dialed, by every device alike. M4 §4.3 asks for different /16 networks. Whoever ran three relays with low addresses became the only anchors of all who found them, saw when these are on, and could hold back what comes for them. The implementor met it in M10's harness, where the lowest addresses filled up first.
+- **Now:** drawn at random, every /16 with the same chance, different ones as long as there are any. Four tests in `choice.rs`.
+- **Not done:** metered relays and round-trip times aren't looked at. `QuotaFull` means "I'm full" as well as "you have your 64 tags": a client with more than 64 tags takes every relay for full, leaves 64 tags at each, and has no lasting anchor (read in the code; train 5).
+
 **Train 4, being joined on `orch/train-4` (orch, 2026-12-29; not built or gated as a whole yet).** Lands on `main` after the full gate on Windows and Linux. **Every store must be made anew** (table `past_anchor`).
 - **In it:** only the devices of a meeting are waited for (`orch/met-devices`); paces for `Interest` and `AckOffer` (`claude/review-interest`); a process that ends with a node in it (`claude/exit-crash`); the M5a report for M1 to M9 (`claude/m5a-report`); **the address leak** (`claude/review-collect`, M4 §6.1): whoever had an open invite's link could announce themselves as a holder of its tag, and the inviter's device came to them and showed its address. Now a device asks for holders only under the tags of its own standing set, and goes back to its own past anchors for the rest.
 - **The room a full disk gets** (`claude/m5a-relay-room`) is in it as well: what strangers left makes way, and the end of a process waits for it.

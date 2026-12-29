@@ -39,6 +39,7 @@ use crate::{knock, portmap, presence, HookSocket};
 
 mod bound;
 mod beacon;
+mod choice;
 mod circuits;
 mod past;
 mod recovery;
@@ -2142,7 +2143,7 @@ impl<D: DhtApi> Actor<D> {
         });
     }
 
-    /// Dials relay candidates (any key; the hello is checked on arrival).
+    /// Dials relay candidates (any key; the hello is checked on arrival), chosen as §4.3 has it.
     fn dial_relays(&mut self, v: Vec<SocketAddrV4>) {
         // a holder dial to the same address is under way: it becomes the relay candidate when it
         // connects (`HolderDialDone`), instead of a second connection (§15.15). So does a dial for a
@@ -2161,7 +2162,9 @@ impl<D: DhtApi> Actor<D> {
         let room = usize::from(ANCHORS_MAX).saturating_sub(anchors + self.anchor_pending.len() + wanted);
         let now = now_ms();
         self.anchors_full.retain(|_, until| *until > now);
-        let picked: Vec<SocketAddrV4> = v.into_iter().filter(|a| !self.is_self(*a) && !busy.contains(a) && !self.anchors_full.contains_key(a)).take(room).collect();
+        let free: Vec<SocketAddrV4> = v.into_iter().filter(|a| !self.is_self(*a) && !busy.contains(a) && !self.anchors_full.contains_key(a)).collect();
+        let have: Vec<SocketAddrV4> = self.anchors.iter().filter(|a| !a.full).map(|a| a.addr).chain(self.anchor_pending.values().map(|(a, _)| *a)).chain(self.relay_dialing.keys().copied()).collect();
+        let picked = choice::choose(free, &have, room, &mut hp_link::rng::OsRng);
         for addr in picked {
             self.relay_dialing.insert(addr, true);
             let quic = self.quic.clone();
