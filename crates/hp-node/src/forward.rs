@@ -32,6 +32,7 @@
 
 use std::collections::BTreeSet;
 
+use hp_identity::account::DEVICES_UNKNOWN;
 use hp_session::graph::message_id;
 use hp_session::{peer_may_send, Device};
 use hp_store::sql::{params, Connection, OptionalExtension, Transaction};
@@ -446,7 +447,7 @@ pub(crate) fn read_since(conn: &Connection, own: &[u8; 32], since: u64, sent: &s
 }
 
 /// The marks whose device `reachable` says has a session: for each device the manifest, then the
-/// prekey records, then the key set, then the read state.
+/// prekey records, then the key set, then the mailbox ask or the read state.
 pub(crate) fn identity_due(conn: &Connection, reachable: &dyn Fn(&[u8; 32], &[u8; 16]) -> bool) -> Result<Vec<Due>, StoreError> {
     let rows: Vec<(Vec<u8>, Vec<u8>, i64, i64)> = {
         let mut st = conn.prepare("SELECT to_account, to_device, what, since_ms FROM identity_due ORDER BY to_account, to_device, what = 7, what")?;
@@ -462,6 +463,10 @@ pub(crate) fn mark_identity(tx: &Transaction<'_>, sent: &[Due], missed: &[Due]) 
     }
     // the earliest stays: `READ` counts from it, and after a clock was set back that is not the first
     for (a, d, w, since) in missed {
+        if *d == DEVICES_UNKNOWN {
+            hp_identity::account::owe_contact_in(tx, a, *w)?;
+            continue;
+        }
         tx.execute("INSERT INTO identity_due (to_account, to_device, what, since_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO UPDATE SET since_ms = min(since_ms, excluded.since_ms)", params![&a[..], &d[..], w, *since as i64])?;
     }
     Ok(())

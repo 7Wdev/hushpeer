@@ -559,7 +559,7 @@ Wire layouts are M0 §6.5 and §6.6. `hp-wire` checks structure; `hp-identity` c
 
 In order; the first failure is the error:
 
-1. `hp-wire` decode: structure, counts, ascending order, `devices` and `revoked` disjoint.
+1. `hp-wire` decode: structure, counts, ascending order, `devices` and `revoked` disjoint, and no all-zero id in either (`OutOfRange`; `encode` refuses the same). *(2026-12-29:)* the store uses the all-zero id for "every device of a contact whose manifest is not here yet" (M5a §6.3 step 3), so none may come from outside.
 2. `BLAKE3(0x01 ‖ aik_pub) == account_id` field, else `WrongAccountId`.
 3. If `expected_account_id` is given, the field equals it, else `WrongAccountId`.
 4. `aik_pub` decodes (`HybridVerifyingKey::from_bytes`), and `sig_aik` verifies under `SIG_MANIFEST` over bytes `0..len−3373`, else `BadSignature`.

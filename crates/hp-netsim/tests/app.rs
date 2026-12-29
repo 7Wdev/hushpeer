@@ -2027,6 +2027,13 @@ fn m10_every_contact_drops_the_old_device_that_still_runs() {
     let mut y = App::reopen(y);
     y.until_store(180, "A2 alone at Y", |s| (devices_of(s, &a_id) == new).then_some(()));
     eprintln!("[m10] Y knows A2 {:.1} s after it came back", back.elapsed().as_secs_f64());
+    // §6.3 step 3: they have A2's new address key set too, before anybody has written. The one of the
+    // backup is listened on for a while only. (R's devices are not known to A2)
+    let own = a2.peek(|s| hp_identity::account::current_aks_version(s, &a_id).unwrap().unwrap());
+    for (n, name) in [(&mut x, "X"), (&mut y, "Y"), (&mut z, "Z")] {
+        n.until_store(180, &format!("A2's set at {name}"), |s| (hp_identity::account::current_aks_version(s, &a_id).unwrap() == Some(own)).then_some(()));
+        eprintln!("[m10] {name} has A2's set after {:.1} s", t.elapsed().as_secs_f64());
+    }
     // the old device ran all the time, and has nothing of what comes now
     assert!(a2.peek(|s| devices_of(s, &r_id)).is_empty(), "R has a beacon now: its message is to be waited for too");
     for ((n, name), conv) in [(&mut x, "X"), (&mut y, "Y"), (&mut z, "Z")].into_iter().zip(convs.into_iter().skip(1)) {

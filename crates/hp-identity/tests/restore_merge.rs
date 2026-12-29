@@ -242,7 +242,8 @@ fn a_newer_blob_replaces_the_restore_whole() {
     assert_eq!(h.blocks, vec![3, 20], "an unblock there wins too");
     assert_eq!(h.mailboxes, vec![(0, 1), (2, 5)]);
     assert_eq!(h.open_invites(), vec![Some("team".into()), Some("desk".into())]);
-    assert_eq!(h.settings, vec![("read_receipts".to_string(), vec![0])]);
+    // (the next choice of mailboxes is a day after the ones that came)
+    assert_eq!(h.settings, vec![("mailbox_choice_ms".to_string(), (NOW + 1).to_be_bytes().to_vec()), ("read_receipts".to_string(), vec![0])]);
     assert_eq!(out.dropped, vec![[2; 32], [3; 32]]);
     assert_eq!(out.contacts.iter().map(|c| c.0[0]).collect::<Vec<_>>(), vec![1, 4, 5]);
     // a mailbox that goes with its contact gets no release; both new ones are asked
@@ -586,6 +587,29 @@ fn the_mailboxes_of_a_blob_are_asked_with_their_new_keys_also_after_a_stop() {
     let v2 = account::own_aks(&r.store, &r.account).unwrap().aks_version;
     assert!(v2 > v);
     assert_eq!(account::set_owed(&r.store).unwrap().mailbox_asks, Some(v2 as i64));
+}
+
+/// §6.3 step 3: every contact without a manifest here is owed the new set, by whichever blob it came,
+/// until its manifest names its devices; and it is owed to nobody once the contact is gone. A contact that
+/// a join is with has its device by the invite, so the rotation's own way serves it.
+#[test]
+fn a_blobs_contacts_are_owed_the_new_set() {
+    let owed = |r: &Node| -> Vec<(u8, u8, i64)> {
+        let mut st = r.store.conn().prepare("SELECT to_account, to_device, what FROM identity_due ORDER BY to_account").unwrap();
+        st.query_map([], |x| Ok((x.get::<_, Vec<u8>>(0)?[0], x.get::<_, Vec<u8>>(1)?[0], x.get(2)?))).unwrap().map(|x| x.unwrap()).collect()
+    };
+    let mut r = searching("rm-owed", 768);
+    r.store.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'J', 'j', 0)", [&[77u8; 32][..]]).unwrap();
+    r.store.conn().execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, created_ms) VALUES (?1, x'00', zeroblob(8), 4, 0)", [&[77u8; 32][..]]).unwrap();
+    let all = |s: &Says| -> Vec<(u8, u8, i64)> {
+        let mut v: Vec<u8> = s.contacts.iter().filter(|c| !s.blocks.contains(c)).copied().collect();
+        v.sort();
+        v.into_iter().map(|c| (c, 0, 18)).collect()
+    };
+    replace(&mut r, &first(), NOW);
+    assert_eq!(owed(&r), all(&first()));
+    replace(&mut r, &second(), NOW + 1);
+    assert_eq!(owed(&r), all(&second()));
 }
 
 // ---------------------------------------------------------------------- the version 1 copy

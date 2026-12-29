@@ -381,6 +381,13 @@ pub struct Device {
     /// current manifests: the devices of the manifests this device got with its link, which a
     /// newer manifest has dropped since. Set by the driver from the store; not serialised.
     pub link_devices: BTreeSet<([u8; 32], [u8; 16])>,
+    /// Contacts whose manifest is not here, so that `known` has no device of them (a restore brings
+    /// them so, M5a §6.3). Their setups are held like any contact's new device's. Set by the driver
+    /// from the store; not serialised.
+    pub no_manifest: BTreeSet<[u8; 32]>,
+    /// When a setup last claimed a device that its account's manifest does not list, for each account
+    /// that setups are held for ([`Self::held_senders`]). In memory only.
+    unlisted: BTreeMap<[u8; 32], u64>,
     /// Messages dropped because of the blocklist.
     pub dropped_blocked: u64,
     /// Message rows whose content did not decode at the last `store::load`, loaded without
@@ -562,6 +569,8 @@ impl Device {
             own_only: false,
             blocked: BTreeSet::new(),
             link_devices: BTreeSet::new(),
+            no_manifest: BTreeSet::new(),
+            unlisted: BTreeMap::new(),
             dropped_blocked: 0,
             unreadable_rows: 0,
             #[cfg(feature = "testkit")]
@@ -737,15 +746,22 @@ impl Device {
         self.hints.retain(|_, v| v != id);
     }
 
-    /// The account of each held setup, and when it arrived (M5a §6.3, case d: its beacon says
-    /// whether the device that made it is one of the account's).
+    /// The accounts whose manifest did not list the device of a setup, and when the last such setup
+    /// arrived (M5a §6.3, case d: the account's beacon says whether the device is one of its own). One
+    /// that found no place counts too: a false claim may have taken it.
     pub fn held_senders(&self) -> Vec<([u8; 32], u64)> {
-        self.held_setups.iter().map(|h| (h.account, h.arrived_ms)).collect()
+        let mut last = self.unlisted.clone();
+        for h in &self.held_setups {
+            let t = last.entry(h.account).or_default();
+            *t = (*t).max(h.arrived_ms);
+        }
+        last.into_iter().collect()
     }
 
     /// Drops the held setups older than `HISTORY_RESUME` (M5a §2.5).
     fn expire_held_setups(&mut self, now_ms: u64) {
         let life = HISTORY_RESUME.as_millis() as u64;
+        self.unlisted.retain(|_, t| now_ms.saturating_sub(*t) <= life);
         self.drop_held_setups(|h| now_ms.saturating_sub(h.arrived_ms) > life);
     }
 
@@ -1066,6 +1082,9 @@ impl Device {
         self.expire_held_setups(now_ms);
         let mut ev = Vec::new();
         let mut opened = false;
+        let mut unlisted = core::mem::take(&mut self.unlisted);
+        unlisted.retain(|a, _| self.holds_for(a));
+        self.unlisted = unlisted;
         for h in core::mem::take(&mut self.held_setups) {
             if !self.holds_for(&h.account) {
                 self.unsee(ETYPE_SETUP, &h.setup);
@@ -1093,10 +1112,10 @@ impl Device {
     }
 
     /// A setup claiming an unlisted device of `account` may be held: the account is known (a
-    /// contact's or the own manifest, a joiner's inviter, or what an unproven session claims to be)
-    /// and not blocked.
+    /// contact's or the own manifest, a contact without one here, a joiner's inviter, or what an
+    /// unproven session claims to be) and not blocked.
     fn holds_for(&self, account: &[u8; 32]) -> bool {
-        !self.blocked.contains(account) && (self.known.iter().any(|k| &k.account == account) || self.unproven.values().any(|a| a == account))
+        !self.blocked.contains(account) && (self.known.iter().any(|k| &k.account == account) || self.no_manifest.contains(account) || self.unproven.values().any(|a| a == account))
     }
 
     /// Takes a place for a setup that opened and gave no session (`SetupPlace`; caps by orch, issue
@@ -1130,6 +1149,7 @@ impl Device {
         if !self.holds_for(&h.account) {
             return Hold::NotKnown;
         }
+        self.unlisted.insert(h.account, h.arrived_ms);
         if self.held_setups.iter().any(|x| x.setup_id == h.setup_id) {
             return Hold::Held;
         }

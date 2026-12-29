@@ -440,9 +440,9 @@ Sizes: link payload 73–145 B; QR payload at most 175 B. Both are under the HLD
 | 34 | 1984 | `aik_pub` | hybrid verifying key, `ed (32) ‖ mldsa (1952)` |
 | 2018 | 8 | `version` | `≥ 1` |
 | 2026 | 1 | `device_count` | `1..=8` (`MANIFEST_MAX_DEVICES`) |
-| 2027 | 3224 × d | devices | each `device_id (16) ‖ dsk_pub (1984) ‖ dik_pub (1216) ‖ added_at (8)`; strictly ascending by `device_id` (rejects duplicates and makes the encoding canonical) |
+| 2027 | 3224 × d | devices | each `device_id (16) ‖ dsk_pub (1984) ‖ dik_pub (1216) ‖ added_at (8)`; strictly ascending by `device_id` (rejects duplicates and makes the encoding canonical); no `device_id` is all-zero, here or in `revoked` (2026-12-29) |
 | … | 1 | `revoked_count` | `0..=32` (`MANIFEST_MAX_REVOKED`) |
-| … | 16 × r | revoked | `device_id`s, strictly ascending; none may also appear in `devices` |
+| … | 16 × r | revoked | `device_id`s, strictly ascending, none all-zero; none may also appear in `devices` |
 | … | 3373 | `sig_aik` | hybrid signature, label `SIG_MANIFEST`, over all preceding bytes |
 
 Size: 8 625 B (1 device, 0 revoked) to 31 705 B (8 and 32).
