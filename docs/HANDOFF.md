@@ -639,7 +639,8 @@ The mobile renderer passes the surface configuration required by the locked vers
 
 **Train 4, being joined on `orch/train-4` (orch, 2026-12-29; not built or gated as a whole yet).** Lands on `main` after the full gate on Windows and Linux. **Every store must be made anew** (table `past_anchor`).
 - **In it:** only the devices of a meeting are waited for (`orch/met-devices`); paces for `Interest` and `AckOffer` (`claude/review-interest`); a process that ends with a node in it (`claude/exit-crash`); the M5a report for M1 to M9 (`claude/m5a-report`); **the address leak** (`claude/review-collect`, M4 §6.1): whoever had an open invite's link could announce themselves as a holder of its tag, and the inviter's device came to them and showed its address. Now a device asks for holders only under the tags of its own standing set, and goes back to its own past anchors for the rest.
-- **Still to come:** `claude/m5a-relay-room`, with a step counted for each part of emptying the relay store (`STOP_WAIT`); from orch's implementor the order of a device's bundles and the link proof after a push.
+- **The room a full disk gets** (`claude/m5a-relay-room`) is in it as well: what strangers left makes way, and the end of a process waits for it.
+- **Still to come:** from orch's implementor the order of a device's bundles and the link proof after a push.
 - **Train 5:** relays that do something in a client's name, on one common piece: the joiner's own anchor fetches the bundle, "take it there", and a backup held by a mailbox behind a NAT (M6).
 
 **A process that ends with a node in it still crashed now and then (Cloud helper, branch `claude/exit-crash` from `main` `35b3d84`, 2026-12-29, for review, not gated).** `hp-node` `lib.rs` (`EventReceiver`'s drop), `engine.rs` (`Engine::steps`); M3 §7.2. No wire change, no schema change.

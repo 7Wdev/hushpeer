@@ -430,6 +430,9 @@ impl Mailboxes for MailboxWay<'_> {
     }
 }
 
+/// When somebody made a contact here, and the devices they had then, if their manifest is here.
+type Met = (u64, Option<BTreeSet<[u8; 16]>>);
+
 /// A loaded account.
 struct Live {
     store: Store,
@@ -586,7 +589,7 @@ struct Live {
     setup_check: VecDeque<[u8; 32]>,
     /// The contacts made here by an invite a short while ago, either way: when, and their devices at that
     /// time, `None` as long as their manifest isn't here ([`Self::just_met`], [`Self::met_long_enough`]).
-    met: BTreeMap<[u8; 32], (u64, Option<BTreeSet<[u8; 16]>>)>,
+    met: BTreeMap<[u8; 32], Met>,
     /// The session rule's setups (orch, 7972740741): their outbox rows, apart from `out` until a
     /// commit has written them with their sessions: a stored session is what tells the next start
     /// that there is nothing to do. Rows for a device forgotten meanwhile go. A stop
