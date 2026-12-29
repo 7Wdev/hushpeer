@@ -15185,8 +15185,9 @@ mod duty_tests {
             m.add(a, &set);
         }
         m.e.refresh_contacts();
-        // (its name, to whom, the row's kind, what it is of: message and content type)
-        let rows: [(&str, [u8; 32], u8, Option<(u8, u8)>); 12] = [
+        /// Its name, to whom, the row's kind, what it is of: message and content type.
+        type Row = (&'static str, [u8; 32], u8, Option<(u8, u8)>);
+        let rows: [Row; 12] = [
             ("prekey", c, 0, Some((1, ctype::PREKEY))),
             ("old manifest", c, 0, Some((2, ctype::MANIFEST))),
             ("D's prekey", d, 0, Some((1, ctype::PREKEY))),
