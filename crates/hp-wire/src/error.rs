@@ -85,6 +85,7 @@ pub enum Field {
     LinkHintCount,
     LinkHint,
     DevlinkPart,
+    ReintroPart,
     DevlinkLen,
     DevlinkCounter,
     DevlinkCount,

@@ -194,9 +194,10 @@ impl Live {
     }
 
     /// For step 6d: a blob is in the store and in memory. §6.3 steps 4 to 6 start here: the beacon
-    /// and the pull in `r.contacts`' order (`engine::beacon`); the push is not built yet.
+    /// and the pull in `r.contacts`' order (`engine::beacon`), and the push (`engine::push`).
     fn on_restored(&mut self, r: &account::RestoredV2) {
         self.beacon.restored(r.contacts.iter().map(|(a, _)| *a));
+        self.push.restored();
     }
 }
 

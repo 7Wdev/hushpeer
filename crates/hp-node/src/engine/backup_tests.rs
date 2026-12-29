@@ -58,7 +58,7 @@ impl Node {
         let a = &self.live().account;
         (a.account_id, a.device.device_id)
     }
-    fn up(&mut self, id: u64, peer: [u8; 32], kind: LinkKind) {
+    pub(super) fn up(&mut self, id: u64, peer: [u8; 32], kind: LinkKind) {
         let now = self.e.now();
         self.e.link(LinkEvent::Up { id, peer, link_secret: [id as u8; 32], rtt_ms: 1, metered: false, kind, dialed: self.node < peer }, now);
     }
@@ -77,7 +77,7 @@ impl Node {
         self.live().out.iter().map(|r| r.envelope.to_vec()).collect()
     }
     /// An envelope as a bundle would bring it.
-    fn bundle(&mut self, env: &[u8]) {
+    pub(super) fn bundle(&mut self, env: &[u8]) {
         let now = self.e.now();
         let ev = self.ev.clone();
         let live = self.e.live.as_mut().unwrap();

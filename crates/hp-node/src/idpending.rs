@@ -62,6 +62,10 @@ pub(crate) const OP_MAILBOX: u8 = 4;
 /// `SEND_OBJECT`.
 pub(crate) const OP_MAILBOX_SEND: u8 = 5;
 
+/// A contact's `ReintroNotice` (M5a §6.3 case e): `u64_be(came_ms) ‖ ReintroNoticePlain`. Its row
+/// stays while its object is still to be fetched, over any number of starts.
+pub(crate) const OP_NOTICE: u8 = 6;
+
 /// The `sends` column, set by the transaction that applies the op: the own identity to the peer.
 pub(crate) const SEND_IDENTITY: u8 = 1;
 /// The first messages queued for the peer (the joiner's `join_queue`).
@@ -221,7 +225,7 @@ pub(crate) fn load(store: &mut Store) -> Vec<Waiting> {
     let mut out = Vec::with_capacity(raw.len());
     let mut bad = Vec::new();
     for (id, op, peer, ct, from, sealed, sends, tries) in raw {
-        let op = u8::try_from(op).ok().filter(|o| matches!(*o, OP_CONTROL | OP_REQUEST | OP_PEER_ACK | OP_ANSWER | OP_MAILBOX | OP_MAILBOX_SEND));
+        let op = u8::try_from(op).ok().filter(|o| matches!(*o, OP_CONTROL | OP_REQUEST | OP_PEER_ACK | OP_ANSWER | OP_MAILBOX | OP_MAILBOX_SEND | OP_NOTICE));
         let peer = <[u8; 32]>::try_from(peer.as_slice()).ok();
         let ct = u8::try_from(ct).ok().filter(|c| match op {
             Some(OP_CONTROL) => waits(*c),
@@ -234,7 +238,7 @@ pub(crate) fn load(store: &mut Store) -> Vec<Waiting> {
         };
         let sends = u8::try_from(sends).ok().filter(|s| match op {
             Some(OP_MAILBOX_SEND) => *s == SEND_OBJECT,
-            Some(OP_MAILBOX) => *s == 0,
+            Some(OP_MAILBOX | OP_NOTICE) => *s == 0,
             _ => *s <= SEND_IDENTITY | SEND_JOIN_QUEUE | SEND_ACK && (op != Some(OP_ANSWER) || *s != 0),
         });
         let (Some(op), Some(peer), Some(ct), Some(from), Some(sends)) = (op, peer, ct, from, sends) else {

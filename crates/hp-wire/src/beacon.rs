@@ -15,7 +15,7 @@
 //!   XChaCha20-Poly1305 of [`ReintroNoticePlain`] (`manifest_version (8) ‖ ObjectRef ‖
 //!   anchor_count (1) ‖ anchors ‖ zeros`, padded to `REINTRO_NOTICE_PLAIN_LEN`) under
 //!   `derive_key(REINTRODUCE, reintro_secret)` and [`reintro_notice_ad`], 266 B, one fragment
-//!   (`obj 0x04`). It replaces `Reintroduce` (`ver = 0x01`), which is accepted nowhere.
+//!   (type `0x16`, `ETYPE_REINTRO`, M1b §6.4). It replaces `Reintroduce` (`ver = 0x01`), which is accepted nowhere.
 //!
 //! Sealing, opening, the blinded BEP-44 key and the signature checks are done by `hp-identity`;
 //! this module checks layout only. Layouts are provisional, for orch.
@@ -422,7 +422,7 @@ impl ReintroNoticePlain {
 }
 
 /// A restored account's notice to one contact (M5a §6.3), `REINTRO_NOTICE_LEN` B: one fragment
-/// with `obj = 0x04` in one message-kind bundle.
+/// of type `0x16` (`ETYPE_REINTRO`, M1b §6.4) in one message-kind bundle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReintroNotice {
     pub nonce: [u8; XNONCE_LEN],
