@@ -5,11 +5,13 @@ hold out. An ack is no bundle and isn't held: 0.3-0.8 s (M4 15.27 measured 0.10-
    python speed.py [runs]"""
 import heapq, random, sys
 from multiprocessing import Pool
-def one(m, st, wrong, seed, parts=8, wait=5.0, both=False, deg=0, trees=1, linked=.7, share=False, bad=0.0):
+def one(m, st, wrong, seed, parts=8, wait=5.0, both=False, deg=0, trees=1, linked=.7, share=False, bad=0.0, idle=0.0, served=0.0, liar=False):
     """m members with 2 devices, a third on. parts: 8, or 0 = by one's own speed. both: the anchor gives the bundle to all relays of the receiver (2 or 3)
     and not to one. deg: contacts that a member has in the group on average, from 2 on: 2 is a tree, where everybody who joined was the contact of one who was in. 0: none. trees: 1, or 2 ways through the group beside each other.
     linked: how many pairs of contacts who are both on have a direct link (some are behind NATs that don't let one through).
-    share: a device shares its part with those it has a direct link to, first. bad: so many of the devices that are on take a part and do nothing."""
+    share: a device shares its part with those it has a direct link to, first. bad: so many of the devices that are on take a part and do nothing.
+    idle: so many say that they took a part, and do nothing. served: seconds after which a part comes back that nobody said "served" to (0: never; over direct links only).
+    liar: those who are idle say "served" as well."""
     g = random.Random(seed); n = 2 * m; on = [True] + [g.random() < 1 / 3 for _ in range(n - 1)]
     bel = [o if g.random() >= wrong else not o for o in on]; U = g.uniform
     nb = [[] for _ in range(n)]
@@ -22,7 +24,7 @@ def one(m, st, wrong, seed, parts=8, wait=5.0, both=False, deg=0, trees=1, linke
         for i in range(n):
             for j in range(i):
                 if on[i] and on[j] and (i // 2 == j // 2 or con[i // 2][j // 2] and g.random() < linked): nb[i].append(j); nb[j].append(i)
-    ev, seq = [], 0; got = {0: 0.0}; busy = [0.0] * n; cost = [0] * n; acked = set(); lazy = [i > 0 and g.random() < bad for i in range(n)]; slow = [set() for _ in range(n)]
+    ev, seq = [], 0; got = {0: 0.0}; busy = [0.0] * n; cost = [0] * n; acked = set(); lazy = [i > 0 and g.random() < bad for i in range(n)]; slow = [set() for _ in range(n)]; idler = [i > 0 and g.random() < idle for i in range(n)]
     def push(t, *x):
         nonlocal seq; seq += 1; heapq.heappush(ev, (t, seq, x))
     def leg():
@@ -42,6 +44,7 @@ def one(m, st, wrong, seed, parts=8, wait=5.0, both=False, deg=0, trees=1, linke
             g.shuffle(q); q = q[:max(1, round(k * st / .3))]; f = len(q) + 1
             for i, j in enumerate(q):
                 p = (a[i * len(a) // f:(i + 1) * len(a) // f], b[i * len(b) // f:(i + 1) * len(b) // f]); push(t + U(.05, .2), "in", j, p, None, who)
+                if idler[j] and served and not liar: slow[who].add(j); push(t + served, "back", who, p)
                 if lazy[j]: slow[who].add(j); push(t + 1.0, "back", who, p)   # it says "taken" over the link, or the part comes back after 1 s
             i = f - 1; a = a[i * len(a) // f:]; b = b[i * len(b) // f:]; k = len(a) + len(b)
             if not k: return
@@ -75,7 +78,7 @@ def one(m, st, wrong, seed, parts=8, wait=5.0, both=False, deg=0, trees=1, linke
             if not on[to]: continue
             if to not in got: got[to] = t; links(t, to)
             if key and not lazy[to]: push(t + U(.3, .8), "ack", key)
-            if not lazy[to]: hand(t, to, part, frm)
+            if not lazy[to] and not idler[to]: hand(t, to, part, frm)
         elif x[0] == "back": hand(t, x[1], x[2])
         elif x[0] == "ack": acked.add(x[1])
         else:
