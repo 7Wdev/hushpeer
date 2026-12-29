@@ -27,7 +27,7 @@
 - **G3. Nobody is told that V has blocked somebody** but the blocked person and an app on a device of theirs. Whoever comes by the link sees the same whether V has blocked anybody or not, and whether V is asked about them or not *(orch)*. That V's link has changed can be seen by who has the old one. It can change for any reason, and the app gives none.
 - **G4. V learns nothing about anybody's devices,** and nobody leaves a trace for the case that they are blocked one day.
 - **G5. A comeback takes the new link, each time.**
-- **G6. V's devices go to nobody whom V has blocked or hasn't answered,** so such a person doesn't learn V's address, or when V is there.
+- **G6. V's devices go to nobody whom V has blocked or hasn't answered,** so such a person doesn't learn V's address. *That V is there* a newcomer can see, as every contact can: their messages are acknowledged at once *(orch)*.
 
 **What nobody can promise.** Without a central office that checks passports, one person can always be many accounts: Douceur, *The Sybil Attack* (IPTPS 2002). So "immune" can't mean that Tom with a new account is always recognised. It can mean this, and that is what is built here: the blocked account never comes back; a new one needs a person who lets it in; one tap ends it; and after the first comeback each further one uses up a friend, whom V sees by name.
 
@@ -118,7 +118,7 @@ The one thing that a new account can't make up is other people. Tom can have a t
 | Somebody whom a friend of V's has had as a contact **since before the block** | as ever | as ever |
 | Somebody else | with the first message one line more: "*Ben* is new, and none of your friends has known them for long. *It's fine* / *This is Tom*". **Until V taps, the chat doesn't ring,** and one notification does for all its messages | **as ever:** connected, delivered, and a call that nobody picks up |
 
-*(orch's idea. In version 6 Ben read "Waiting for Vera", and everybody with a link and a new account could have seen by it that somebody had come back to V.)* Writing back or ringing Ben is the same as "It's fine". Without a comeback V is never asked. V can switch the asking off, or on for good.
+*(orch's idea. In version 6 Ben read "Waiting for Vera", and everybody with a link and a new account could have seen by it that somebody had come back to V.)* Writing back or ringing Ben ends the asking as well. **"It's fine" ends the asking and nothing else:** V's keys don't go out with it, or a changed app would get them without a word from V, and see by that that V is being asked *(orch)*. Without a comeback V is never asked. V can switch the asking off, or on for good.
 
 **How the word is made** *(replaces the 48 tokens of M1a §7.2)*:
 
@@ -159,14 +159,14 @@ The one thing that a new account can't make up is other people. Tom can have a t
 
 *(orch, 8194426160, and the Stand-in, by going through the places where `hp-net` opens a link, by reading only.)*
 
-**A newcomer can do everything at once, but the way goes by anchors until V has answered.** V's answer is a message, a reaction, picking up a call, or "It's fine". Then V's keys go out, and the direct way opens. *(orch: "the difference between 'somebody may write to me' and 'somebody knows where I live'".)* It holds for everybody, always, so it doesn't show a block.
+**A newcomer can do everything at once, but the way goes by anchors until V has answered.** V's answer is a message, a reaction, a call, or picking one up. Then V's keys go out, and the direct way opens. *(orch: "the difference between 'somebody may write to me' and 'somebody knows where I live'".)* It holds for everybody, always, so it doesn't show a block.
 
 | Before V's answer | What one notices |
 |---|---|
 | Messages | nothing |
 | A call | rings as ever. When V picks up, the direct way opens: about a second more *(orch's estimate; to be measured)* |
 | A picture, a file | is fetched by a relay, not from the newcomer, so a large one is slower |
-| V's address, whether V is on | aren't to be seen |
+| V's address | isn't to be seen |
 
 - **It pays a second time at a block:** who was never answered has no key of V's. No key change, no message to all the contacts, no four days of old tags. Who comes back ten times costs V ten taps, and V's friends nothing.
 - *The parts are worked out in version 4 (87293e7b, section 4, "The keys wait"),* with orch's cures: "not answered yet" is a state of the contact, asked for by one function that all paths to "all contacts" use; it is in the `ContactAdded` op, the device link and the backup; the newcomer writes to a tag of its own that all of V's devices hear.
