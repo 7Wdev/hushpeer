@@ -1,4 +1,4 @@
-"""Friends' words sort the newcomers after a comeback: attacked (blocking-draft.md, section 3.2).
+"""Friends' words sort the newcomers after a comeback: attacked (docs/spec/M5c-blocking.md, section 3.2).
 
 "Question" is the line that V sees; the newcomer isn't told of it. "In" is without that line.
 

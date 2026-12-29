@@ -1,4 +1,4 @@
-"""The door that sets its own price (blocking-draft.md, section 3.3). Times are in days.
+"""The door that sets its own price (docs/spec/M5c-blocking.md, section 3.3). Times are in days.
 
 Somebody whom nobody has introduced comes in at once, until V says of one of them "this one keeps coming back".
 Then the door is shut for such people for a while: 12 times as long at each comeback, half as long after each

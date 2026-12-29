@@ -1,4 +1,4 @@
-"""No key, no entry (blocking-draft.md, section 3). Times are in days.
+"""No key, no entry (docs/spec/M5c-blocking.md, section 3). Times are in days.
 
 Every copy of V's link is a key of its own. V's devices can tell a real key from a made-up one without a list, and a made-up one
 opens nothing. So Tom doesn't come back by being patient, he needs a key that he hasn't used up. Kinds of keys:

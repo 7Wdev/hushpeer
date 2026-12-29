@@ -1,4 +1,4 @@
-"""Every way in has a memory (blocking-draft.md, section 3.4). Times are in days.
+"""Every way in has a memory (docs/spec/M5c-blocking.md, section 3.4). Times are in days.
 
 turnstile.py knows two kinds of newcomers: introduced or not. Here each copy of V's link carries a mark that says which copy it
 is, so V's devices know by which way somebody came. A way is free until V says of somebody who came by it "this one keeps coming

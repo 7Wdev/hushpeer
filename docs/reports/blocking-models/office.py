@@ -1,4 +1,4 @@
-"""An office in every device: attacked (blocking-draft.md, section 3).
+"""An office in every device: attacked (docs/spec/M5c-blocking.md, section 3).
 
 Three kinds of devices. *Phone*: its chip proves that the app is the original, so the app is the
 official: it looks whether its own phone is on V's list, and signs for an account that it holds

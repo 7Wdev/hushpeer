@@ -1,4 +1,4 @@
-"""Which comebacks does the block's note catch, and why not the others? (blocking-draft.md, section 5)
+"""Which comebacks does the block's note catch, and why not the others? (docs/spec/M5c-blocking.md, section 5)
 
 Somebody with one to three devices is blocked, then deletes the app, resets a phone, signs in
 elsewhere, makes accounts, buys phones. At the end an account of theirs opens a new link of the

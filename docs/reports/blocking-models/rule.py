@@ -1,4 +1,4 @@
-"""The whole rule of who comes in by V's link (blocking-draft.md, section 3), as one small program, and the laws it has to keep.
+"""The whole rule of who comes in by V's link (docs/spec/M5c-blocking.md, section 3), as one small program, and the laws it has to keep.
 
 V's devices work it out from a set of ops, so there is no state of its own to go wrong. Times are in days.
   ("in", t, who, key)    somebody came in; key = ("given" | "public" | "group" | "friend", which one)

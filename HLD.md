@@ -271,6 +271,8 @@ The invitee fetches the bundle from whichever source answers first, runs the ses
 
 Reasons for the reusable column: a reusable link may be public, so anyone holding it must not be able to learn the inviter's IP address. Therefore no knock announcement and no direct connection before acceptance, and a publicly reachable inviter MUST register a reusable `invite_tag` with a relay other than itself. Because the tag is long-lived, the inviter renews its hold reservations (maximum 7 days each) whenever it is online; if it stays offline longer than that, requesters' devices keep retrying and the link works again when it returns.
 
+**Changed by an owner on 2026-12-30: one personal link for good, which lets people in by itself.** Every copy of it is a key that only the user's devices can make; a block closes the key by which that person came, and a public copy leads through a door that shuts longer at each comeback (`docs/spec/M5c-blocking.md`, section 3; D11 as well). It takes the place of what this section says of reusable links once M5c is built.
+
 **Abuse resistance for reusable links (D13).** Accounts are free, so abuse cannot be prevented by identity. The design instead guarantees two properties: *a genuine request is delayed at worst, never lost*, and *nothing an unknown requester chose is shown to the inviter without the inviter asking for it*.
 
 1. **Three lanes.** Every request is sorted on the inviter's device into:
@@ -312,6 +314,8 @@ Revoking a reusable link deletes its prekeys, cancels its reservations and remov
 ### 5.6 Blocking (D12)
 
 Blocking targets an `account_id` (all of its devices, present and future) and is available on a contact, a group member, or a pending request.
+
+**Changed by an owner on 2026-12-30: the blocked person is told, within 30 minutes, and hears of an unblock at once; nobody else is told** (`docs/spec/M5c-blocking.md`, section 2). It takes the place of "They are not told" once M5c is built.
 
 | Effect | Mechanism |
 |---|---|

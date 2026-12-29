@@ -1,4 +1,4 @@
-"""A friend's device vouches: tried out with real sizes (blocking-draft.md, section 3).
+"""A friend's device vouches: tried out with real sizes (docs/spec/M5c-blocking.md, section 3).
 
 C's device gives each contact X a table. X looks up in it the account id of whoever X wants to join.
 If that is a contact V of C's, what comes out is C's word for V: "X has been my contact for so long", under

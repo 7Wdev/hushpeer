@@ -1,6 +1,6 @@
-# Blocking: no key, no entry (draft)
+# M5c: blocking. No key, no entry
 
-**Status: a draft, version 18, 2026-12-30, by the Stand-in, with orch's cures (8203037604). Nothing is built before an owner has said yes to it.** orch on version 18: "it holds. Yes from my side to all of it" (8203274609, with 6 000 random histories of its own). On version 17: "the best version by far, and simpler than all before it", and yes to all of it once two holes are closed. They are: a silent second account no longer keeps a key alive, and V reads one line when a key dies that others have. New besides: every key that an account has used is closed with it, and the door's rule can be proven (3.6).
+**Status: approved. An owner said "Yes, build it" on 2026-12-30, to version 18, by the Stand-in with orch's cures (8203037604).** The pieces and who builds them are in `docs/briefs/M5c-blocking.md`. orch on version 18: "it holds. Yes from my side to all of it" (8203274609, with 6 000 random histories of its own). On version 17: "the best version by far, and simpler than all before it", and yes to all of it once two holes are closed. They are: a silent second account no longer keeps a key alive, and V reads one line when a key dies that others have. New besides: every key that an account has used is closed with it, and the door's rule can be proven (3.6).
 
 **What an owner asked for** (2026-12-27 to 2026-12-29): a blocked person always knows it, within 30 minutes, and hears at once when it ends; the block holds on every device of the account, and new accounts are made hard; V is never asked about a new person, and nobody is kept silent; one permanent link; it works on **all systems**, and holds against a **changed app**, since the source is open.
 
@@ -102,7 +102,7 @@ It runs as any other claim (M1a §6.9): accepted, acknowledged, held under `P`. 
 - **V has one link, for everybody and for good:** to print, to put in a profile, to send on. Whoever opens it is V's contact as soon as their account is proven, without V doing anything. That is new: today such a link asks V each time (HLD §5.3, D11).
 - **It changes only** if V wants a new one, or if a device of V's is removed as stolen, since that device knows the link's seed (an owner's decision, M5a V5). Not at a block, not at a move to a new phone, not when a device leaves by itself.
 - What lies behind it is sealed anew once a day at a drawn time, for everybody, always.
-- **Every copy is a key.** Whenever V shares the link, the app writes a word of 16 B into it that only V's devices can make: 2 bits for the kind and 30 bits drawn at random, under a mask, and a tag of 12 B: `tag = keyed_hash(derive_key(KEY_TAG, a secret of V's account), the 4 bytes)[..12]`, `mask = keyed_hash(derive_key(KEY_MASK, the same secret), tag)[..4]` *(orch: two separate keys; and drawn, not counted, since a device that is restored from the words alone doesn't know how far it had counted. That any two of 1 000 copies are alike has a chance of 0.05 %)*. So every device of V's knows a real one and its kind without any list, also after such a restore, and nobody else can tell anything from it. For V it's one link: all copies work for good, and there's nothing to keep in order.
+- **Every copy is a key.** Whenever V shares the link, the app writes a word of 16 B into it that only V's devices can make: 2 bits for the kind and 30 bits drawn at random, under a mask, and a tag of 12 B: `tag = keyed_hash(derive_key(KEY_TAG, the link's key secret), the 4 bytes)[..12]`, `mask = keyed_hash(derive_key(KEY_MASK, the same secret), tag)[..4]` *(orch: two separate keys; and drawn, not counted, since a device that is restored from the words alone doesn't know how far it had counted. That any two of 1 000 copies are alike has a chance of 0.05 %)*. So every device of V's knows a real one and its kind without any list, also after such a restore, and nobody else can tell anything from it. *The key secret is drawn with the link and stands beside its seed, in the sync and in the backup, so it comes back with the link, and goes with it when a stolen device closes the link.* For V it's one link: all copies work for good, and there's nothing to keep in order.
   - **To somebody or in public?** What V sends in a chat or by another app is to somebody. What is printed, saved as a picture or copied for a profile is public from the start *(orch)*, and V reads so there. The code on V's screen, for somebody who stands beside V, is a new one each time.
   - **What V reads about a copy later:** the day and the app by which it was shared, if the system says so, and the name, if it was sent in Hushpeer or if V has written one beside it, which nobody has to. It stands in an op, `LinkShared`, so all of V's devices have it. After a restore from the words alone it only says "a link that you shared before".
   - **A made-up word opens nothing,** nor does a link without one. **Every link has a real key from the very first one that any app makes** *(not random bytes as in version 16: those would have had to be let in for ever, and Tom would come by them)*.
@@ -166,6 +166,8 @@ It runs as any other claim (M1a §6.9): accepted, acknowledged, held under `P`. 
 > **`w` = 12 times the longest `w` of all words after which this account came, each halved for every 30 days since;** at least 2 hours, at most 60 days. Words after which it didn't come, since it was there already, count once and not 12 times. The door is shut while any of these times runs, and "Open now" ends them all.
 
 So 2 hours, a day, 12 days, 60 days, for a Tom who comes back each time. Three accounts of his that V sweeps out in one go count as one comeback.
+
+**On the device it's whole milliseconds,** without floating point, so that every system gets the same: halving takes a table of 2^(−d/30) for d = 0 to 30 days, in 2^−30, and a straight line between two days.
 
 *(Stand-in: version 17 kept one `w` and a "last rise". That did the same for everything that we had tried, but in rare orders one more word opened the door a little sooner. Written like this it can't, and that can be proven, 3.6.)*
 
@@ -390,7 +392,7 @@ One tap on a contact puts the account into the record of somebody who is blocked
 
 **Open:**
 
-1. **For the owner:** yes or no.
+1. ~~For the owner: yes or no.~~ Yes, 2026-12-30.
 2. **For orch and the helper:** the keys (3.1), the table in 3.4, and `rule.py` written a second time from the text alone.
 3. `DOOR_FIRST` and `DOOR_MAX`: 2 hours and 60 days, or shorter for a public profile (3.4).
 4. A joiner looks up the link's tag and connects to whoever announces it, so somebody with the link can see the addresses of the people who open it. *Cure (orch): the joiner's own anchor fetches the bundle, by "take it there".* With a public link that stays, this matters more.
