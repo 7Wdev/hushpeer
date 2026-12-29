@@ -579,8 +579,9 @@ struct Live {
     /// M5a §2.5 step 6 (the session rule): the contacts the start check has still to look at, a
     /// batch per tick (`start_setups`).
     setup_check: VecDeque<[u8; 32]>,
-    /// The contacts made here by an invite a short while ago, either way, and when ([`Self::met_long_enough`]).
-    met: BTreeMap<[u8; 32], u64>,
+    /// The contacts made here by an invite a short while ago, either way: when, and their devices at that
+    /// time, `None` as long as their manifest isn't here ([`Self::just_met`], [`Self::met_long_enough`]).
+    met: BTreeMap<[u8; 32], (u64, Option<BTreeSet<[u8; 16]>>)>,
     /// The session rule's setups (orch, 7972740741): their outbox rows, apart from `out` until a
     /// commit has written them with their sessions: a stored session is what tells the next start
     /// that there is nothing to do. Rows for a device forgotten meanwhile go. A stop
@@ -5533,7 +5534,8 @@ impl Live {
         // Nor for somebody met just now: their other devices don't know this account yet, would refuse
         // the setup, and what is sealed in that session would wait for its next copy. They set one up
         // themselves once they hear of the contact (§2.5 step 6)
-        if hp_session::device::peer_may_send(ct) && !self.met.contains_key(peer) && evs.iter().any(|e| matches!(e, SEv::NoSession { to } if to.account == *peer)) {
+        let without: Vec<[u8; 16]> = evs.iter().filter_map(|e| if let SEv::NoSession { to } = e { (to.account == *peer).then_some(to.device) } else { None }).collect();
+        if hp_session::device::peer_may_send(ct) && without.iter().any(|d| !self.just_met(peer, d)) {
             self.set_up_contacts(&[*peer], now, rng);
         }
         // M5a §6.3 step 3: nor may it be lost for a contact with no device here yet
@@ -6590,10 +6592,26 @@ impl Live {
         self.set_up_contacts(&batch, now, rng);
     }
 
+    /// Whether `device` was `account`'s when the two met a short while ago. One that came later, a new or
+    /// a restored one, took this account over with the rest and knows it.
+    fn just_met(&mut self, account: &[u8; 32], device: &[u8; 16]) -> bool {
+        let Some((_, devices)) = self.met.get_mut(account) else { return false };
+        if devices.is_none() {
+            *devices = account::load_manifest(&self.store, account).ok().flatten().map(|(m, _)| m.devices.iter().map(|d| d.device_id).collect());
+        }
+        devices.as_ref().is_none_or(|d| d.contains(device))
+    }
+
+    /// Somebody made a contact here by an invite just now.
+    fn meets(&mut self, account: [u8; 32], now: u64) {
+        self.met.insert(account, (now, None));
+        self.just_met(&account, &[0; 16]);
+    }
+
     /// Somebody met `MET_WAIT_MS` ago is met no longer. If something of the user's still waits for a
     /// session with one of their devices, this device sets it up now.
     fn met_long_enough(&mut self, now: u64) {
-        let over: Vec<[u8; 32]> = self.met.iter().filter(|(_, t)| now < **t || now - **t >= MET_WAIT_MS).map(|(a, _)| *a).collect();
+        let over: Vec<[u8; 32]> = self.met.iter().filter(|(_, (t, _))| now < *t || now - *t >= MET_WAIT_MS).map(|(a, _)| *a).collect();
         for a in over {
             self.met.remove(&a);
             let waits = "SELECT EXISTS (SELECT 1 FROM forward_out WHERE kind = 2 AND to_account = ?1)";
@@ -7698,7 +7716,6 @@ impl Live {
             }
             self.claims.remove(&p.from);
             self.claims_told.push((p.to, true));
-            self.met.insert(p.to, now);
             for r in self.out.iter_mut().filter(|r| r.to_account == Some(p.from)) {
                 r.to_account = Some(p.to);
             }
@@ -7715,6 +7732,7 @@ impl Live {
                 }
             }
             self.dev.known = known_devices(&self.store, &self.account.account_id, &self.dev);
+            self.meets(p.to, now);
             self.claims_proven = true;
             self.backup_changed();
             self.dirty = true;
@@ -8593,7 +8611,7 @@ impl Live {
                         self.send_identity(&peer, now, rng);
                     }
                     if state.is_some_and(|s| s < 4) {
-                        self.met.insert(peer, now);
+                        self.meets(peer, now);
                     }
                     // the join is done: anything still queued goes now
                     self.flush_join_queue(&peer, now, rng);
