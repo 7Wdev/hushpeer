@@ -4,7 +4,7 @@
 
 **What is new since the second draft (222cfc92)**
 - **The owner decided question 1 on 2026-12-30: groups are hidden, and they should be faster.**
-- **Faster (§1.2, §1.5, rule 2):** a device shares the work with those it has a direct link to anyway. *The second draft's times were too low:* they left out that the receiver's relay holds each bundle, too.
+- **Faster (§1.2, §1.5, rule 2):** a device shares the work with those it has a direct link to anyway. *The second draft's times were wrong:* they left out that the receiver's relay holds each bundle, too, and held acks, which aren't held.
 - Orch's answers to §14 (issue #1, 8202375192): §7.2 at a revoked device, §6.3 on an admin who has left, §6.6 on the majority.
 
 *Since the first (6018dad6),* from orch's review (8198191634 to 8199920368): no member learns a writer's address (§1.5, rule 7); what the time gives away (§1.6); new and simpler rules for operations at the same moment (§6.3); a limit for first messages (§5.3).
