@@ -82,9 +82,10 @@ impl Live {
 /// A restorer: the link it is asked on, and its number there if an anchor passes its questions on.
 pub(super) type Asker = (u64, Option<u32>);
 
-/// Restorers whose turns are remembered on one anchor's link. An anchor lets four ask at once
-/// (`hp-net`, `ASKERS_MAX`); the one that asked longest ago makes room.
-const ASKERS_KEPT: usize = 8;
+/// Restorers whose turns are remembered on one anchor's link; the one that asked longest ago makes
+/// room. An anchor gives four a place at once (`hp-net`, `ASKERS_MAX`), but as long as one is free any
+/// number may ask for a first piece at the same moment.
+const ASKERS_KEPT: usize = 64;
 
 /// First pieces' tags whose turn is remembered on one link: a restorer asks for one per week of
 /// `RECOVERY_LOOKBACK_WEEKS`, and for the next when the week turns.
