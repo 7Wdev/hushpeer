@@ -86,8 +86,8 @@ impl Live {
         (over.saturating_add(room.owed).saturating_add(spare) >= STORE_RESERVE).then_some(cap)
     }
 
-    /// Drops what is over `cap` in the router and in `relay.db`, in this step of the engine: about 30 ms
-    /// for each MiB on a PC. How many bytes the disk got back; an error leaves the rest to the next
+    /// Drops what is over `cap` in the router and in `relay.db`, in this step of the engine: 2 to 4 s
+    /// for 64 MiB on a PC (M1a §2.9). How many bytes the disk got back; an error leaves the rest to the next
     /// relay transaction.
     fn empty_relay(&mut self, cap: u64, now: u64) -> (u64, Result<(), hp_store::StoreError>) {
         let held = self.router.stores().relay_bytes();

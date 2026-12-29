@@ -219,7 +219,7 @@ Every pragma that returns a value is read back, and a mismatch is `StoreError::C
   - *A stop between two parts* leaves a whole store that holds more than its cap, which only doesn't grow; the next full disk goes on. The cap is stored with the first part, and what the router had to write besides comes last.
   - *If it fails,* the reserve is used as before, and the emptying is tried again `STORE_RESERVE_EVERY` later at the earliest.
   - *What others learn or can cause.* Only the state of this disk starts it. A stranger can fill the relay part, as always, and now gets less by it. A neighbour sees that this device has no room for more, as of any full store.
-  - *Limits.* It runs in one step of the engine, about 30 ms for each MiB on a PC. The pages cut off aren't overwritten on the disk: they hold sealed bundles of strangers, under the store's key. A file from before has to be written anew once, which needs its size in free room; until that works, it gives none back.
+  - *Limits.* It runs in one step of the engine, so the app's commands and the links wait meanwhile. Measured on a Linux machine with 4 cores (2026-12-29; one bundle in ten stays, spread over the file): 64 MiB, a phone's cap, in 2.3 s with few mailbox rows between them and 3.7 s with many; 200 MiB, a desktop's, in 16.7 s with many. An old phone will take longer; *not measured*. The pages cut off aren't overwritten on the disk: they hold sealed bundles of strangers, under the store's key. A file from before has to be written anew once, which needs its size in free room; until that works, it gives none back.
 
 ---
 
