@@ -183,6 +183,8 @@ impl Live {
         self.own_source(&r.aks.tag_key, now, rng);
         // the manifest, the set and the asks to the mailboxes, to whom has a session, by their marks
         self.rotate_keys(now, rng);
+        // no session comes about without this manifest and its records, so they are due to nobody
+        self.id_missed.retain(|(_, d, what, _)| *d != DEVICES_UNKNOWN || !matches!(*what, ctype::MANIFEST | ctype::PREKEY));
         for (slot, acc) in &r.mailbox_releases {
             self.send_quiet(acc, ctype::MAILBOX_RELEASE, hp_wire::sync::MailboxRelease { slot: *slot }.encode().map(|p| p.to_vec()).unwrap_or_default(), now, rng);
         }

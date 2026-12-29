@@ -1429,9 +1429,12 @@ mod revoke_race_tests {
         let r = x.r;
         assert!(x.lists(&n) && x.lists(&r), "control: linked, not removed yet");
         // E has a session with neither: the third device missed the new manifest, the new one
-        // got it with its link
+        // got it with its link. Bob's devices are not known here: it is due to whichever his first
+        // manifest names (M5a §6.3 step 3)
+        let (bob, unknown) = ([0xB0; 32], account::DEVICES_UNKNOWN);
         let marks = crate::forward::identity_due(x.eng.live.as_ref().unwrap().store.conn(), &|_, _| true).unwrap();
-        assert_eq!(marks, vec![(x.own, r, hp_wire::session::ctype::MANIFEST, 0), (x.own, r, hp_wire::session::ctype::PREKEY, 0)]);
+        let (m, p) = (hp_wire::session::ctype::MANIFEST, hp_wire::session::ctype::PREKEY);
+        assert_eq!(marks, vec![(x.own, r, m, 0), (x.own, r, p, 0), (bob, unknown, m, 0), (bob, unknown, p, 0)]);
         let linked = x.manifest();
         x.signed();
         x.ticks();

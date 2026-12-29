@@ -517,7 +517,7 @@ All derivations use the labels already fixed in M0 §5.2. `derive_key` is BLAKE3
 
 Device keys are random, from the injected RNG:
 
-- `device_id` is 16 B, and must not be all-zero or equal to any `device_id` in the current manifest.
+- `device_id` is 16 B, and must not be all-zero or equal to any `device_id` in the current manifest. A manifest with an all-zero one is refused by `Manifest::decode` and `encode` (`OutOfRange(Device)`; 2026-12-29).
 - The DSK is a fresh hybrid seed (64 B), the DIK a fresh X-Wing seed (32 B).
 
 **Create account** (`hp-identity::create_account(store, vault, auth, rng, now_ms, display_name)`), one transaction after the vault file is written:

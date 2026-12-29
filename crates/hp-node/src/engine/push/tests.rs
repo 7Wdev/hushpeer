@@ -11,6 +11,7 @@ use hp_wire::Manifest;
 use std::sync::atomic::Ordering;
 
 const HOUR: u64 = 3_600_000;
+const T_LATER: u64 = 1_800_010_000_000;
 const M_NODE: [u8; 32] = [0xA1; 32];
 const R_NODE: [u8; 32] = [0xC1; 32];
 const SECRET: [u8; 32] = [0x5E; 32];
@@ -21,6 +22,8 @@ struct World {
     r: Node,
     net: Net,
     t: u64,
+    /// The last outbox row carried, of R and of M ([`World::mail`]).
+    mailed: [i64; 2],
 }
 
 fn give_secret(n: &mut Node, to: &[u8; 32], secret: &[u8; 32]) {
@@ -31,11 +34,21 @@ fn give_secret(n: &mut Node, to: &[u8; 32], secret: &[u8; 32]) {
 }
 
 fn world(name: &str, seed: u64) -> World {
+    let mut w = world_of(name, seed, true);
+    let mk = w.p.m.key();
+    assert!(manifest(&mut w.r, &mk.0).is_some(), "the pull");
+    w
+}
+
+/// `beacon`: M's beacon stands, so that R's pull finds M's manifest.
+fn world_of(name: &str, seed: u64, beacon: bool) -> World {
     let (mut p, keys, t) = posting(name, seed);
     let mut net = Net::default();
     let (ek, mk) = (p.e.key(), p.m.key());
     net.join(E, &mut p.e, t);
-    net.join(M, &mut p.m, t);
+    if beacon {
+        net.join(M, &mut p.m, t);
+    }
     p.unlink(7);
     let t = net.at(&p.clock, t + HOUR);
     let mut r = restore(name, &mut p, &keys, t, seed + 1);
@@ -43,12 +56,11 @@ fn world(name: &str, seed: u64) -> World {
     give_secret(&mut r, &mk.0, &SECRET);
     assert_eq!(restore::restored_accounts(&r.live().store).unwrap(), [mk.0], "to be told");
     net.join(R, &mut r, t);
-    assert!(manifest(&mut r, &mk.0).is_some(), "the pull");
     // M's own beacon is due again after that hour
     net.step(M, &mut p.m, t);
     net.reads.clear();
     net.asked.clear();
-    let mut w = World { p, r, net, t };
+    let mut w = World { p, r, net, t, mailed: [0; 2] };
     assert_eq!(w.known_at_m(), [ek.1], "M knows the lost device alone");
     assert_eq!(w.said(), 0);
     w
@@ -156,7 +168,249 @@ impl World {
         assert_eq!(self.p.m.live().dev.sessions.iter().filter(|s| (s.peer_account, s.peer_device) == rk).count(), 1, "one session");
         assert!(restore::restored_accounts(&self.r.live().store).unwrap().is_empty(), "nobody is left");
         assert!(notices(&mut self.r).is_empty(), "no stamp for a contact that was reached");
+        self.has_the_keys(1);
     }
+    /// What each has in its outbox for the other gets there, and what follows from it.
+    fn mail(&mut self) {
+        for _ in 0..6 {
+            self.later(1_000);
+            self.net.step(R, &mut self.r, self.t);
+            self.net.step(M, &mut self.p.m, self.t);
+            for from_r in [true, false] {
+                let (from, to) = if from_r { (&mut self.r, &mut self.p.m) } else { (&mut self.p.m, &mut self.r) };
+                let (acc, dev) = to.key();
+                let last = &mut self.mailed[usize::from(!from_r)];
+                let rows: Vec<(i64, Vec<u8>)> = {
+                    let live = from.live();
+                    let mut st = live.store.conn().prepare("SELECT out_id, envelope FROM outbox WHERE out_id > ?1 AND to_account = ?2 AND (to_device IS NULL OR to_device = ?3) ORDER BY out_id").unwrap();
+                    st.query_map(params![*last, &acc[..], &dev[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|x| x.unwrap()).collect()
+                };
+                for (id, env) in rows {
+                    *last = id;
+                    to.bundle(&env);
+                    to.e.commit_and_release();
+                }
+            }
+        }
+    }
+    /// The version of R's account's address key set that M holds, and R's own.
+    fn sets(&mut self) -> (u64, u64) {
+        let live = self.r.live();
+        let own = account::own_aks(&live.store, &live.account).unwrap().aks_version;
+        let r = self.r.key().0;
+        (account::current_aks_version(&self.p.m.live().store, &r).unwrap().unwrap(), own)
+    }
+    /// How many key sets of R's M has got.
+    fn sets_came(&mut self) -> usize {
+        let (r, d) = self.r.key();
+        let live = self.p.m.live();
+        live.dev.graphs.get(&r).map_or(0, |g| g.nodes.values().filter(|n| (n.sender_account, n.sender_device) == (r, d) && ContentObject::decode(&n.content).unwrap().ctype == ctype::ADDRESS_KEY_SET).count())
+    }
+    /// §6.3 step 3: M holds the set that stands at R, which it got in `times` messages; and M, R's
+    /// mailbox by the backup, serves the key that this set names. Nothing is due any more.
+    fn has_the_keys(&mut self, times: usize) {
+        self.mail();
+        let (at_m, own) = self.sets();
+        assert_eq!((at_m, self.sets_came()), (own, times), "R's new set is at M");
+        let (rk, mk) = (self.r.key(), self.p.m.key());
+        let asks = account::mailbox_asks_now(&self.r.live().store).unwrap();
+        let key = |k: &hp_wire::SecretKey32| *k.expose_secret();
+        let ask = asks.iter().find(|(a, _)| *a == mk.0).map(|(_, a)| key(&a.key)).expect("M is R's mailbox");
+        let live = self.p.m.live();
+        let duty = hp_identity::mailbox_store::duty_row(live.store.conn(), live.store.sealer(), &rk.0).unwrap().unwrap();
+        assert_eq!(key(&duty.key), ask, "M has been asked with the new key");
+        assert_eq!(due(&mut self.r), 0, "nothing is due any more");
+    }
+}
+
+fn due(n: &mut Node) -> i64 {
+    n.live().store.conn().query_row("SELECT count(*) FROM identity_due", [], |r| r.get(0)).unwrap()
+}
+
+/// What is due to M, by its type; all of it to `device`.
+fn due_to(n: &mut Node, device: [u8; 16]) -> Vec<u8> {
+    let own = n.key().0;
+    let mut st = n.live().store.conn().prepare("SELECT to_device, what FROM identity_due WHERE to_account <> ?1 ORDER BY what").unwrap();
+    let rows: Vec<(Vec<u8>, u8)> = st.query_map([&own[..]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|x| x.unwrap()).collect();
+    assert!(rows.iter().all(|(d, _)| *d == device), "{rows:?}");
+    rows.into_iter().map(|r| r.1).collect()
+}
+
+/// R makes a new own set at its next tick.
+fn rotates(w: &mut World) {
+    let had = w.sets().1;
+    w.r.live().store.conn().execute("UPDATE rotation_state SET last_rotation_ms = 0, pending_since_ms = 1", []).unwrap();
+    w.later(HOUR);
+    w.net.step(R, &mut w.r, w.t);
+    assert!(w.sets().1 > had, "another set");
+}
+
+fn write(n: &mut Node, to: &[u8; 32], text: &str) {
+    n.e.command(1, Command::SendText { conv: ConvId(conv_of(to)), text: text.into(), reply_to: None, preview: None });
+    n.e.commit_and_release();
+}
+
+/// Step 3: the restored device's new set, and its asks to the mailboxes, are made before any contact's
+/// device is known. A contact gets them in its first session, whoever begins it: with no link here.
+#[test]
+fn a_contact_gets_the_new_set_whoever_begins_the_session() {
+    for (i, (from_r, again)) in [(true, false), (false, false), (true, true)].into_iter().enumerate() {
+        let mut w = world(&format!("push-set-{i}"), 861 + 10 * i as u64);
+        let (rk, mk) = (w.r.key(), w.p.m.key());
+        let (at_m, own) = w.sets();
+        assert!(at_m < own);
+        if again {
+            // a set made once M's device is known, and still without a session
+            w.r.live().store.conn().execute("DELETE FROM identity_due", []).unwrap();
+            rotates(&mut w);
+        }
+        assert_eq!(due_to(&mut w.r, mk.1), [ctype::ADDRESS_KEY_SET, ctype::MAILBOX_ASK], "due to M's device, whose manifest the pull brought");
+        // the push is another test's
+        w.r.live().store.conn().execute("DELETE FROM restored_device", []).unwrap();
+        w.r.live().push.restored();
+        if from_r { write(&mut w.r, &mk.0, "a new phone") } else { write(&mut w.p.m, &rk.0, "are you there?") }
+        w.has_the_keys(1);
+    }
+}
+
+/// Claims to be M, whose manifest is not here, have R read M's beacon, and that once in `BEACON_ACK_WAIT`
+/// however many come. One in the name of M's own device doesn't keep M out. And what is due to M goes with
+/// M, when the user blocks it.
+#[test]
+fn false_claims_cost_little_and_keep_nobody_out() {
+    let mut w = world_of("push-claims", 901, false);
+    let (rk, mk) = (w.r.key(), w.p.m.key());
+    let to = {
+        let d = &w.r.live().dev;
+        let (spk_id, spk_pub) = d.spk_public();
+        Known { account: rk.0, device_id: rk.1, dik_pub: d.dik_public(), spk_id, spk_pub }
+    };
+    let mut rng = TestRng::seeded(12);
+    let mut claim = |w: &mut World, device: [u8; 16], n: u8| {
+        let spk = hp_crypto::XwhSecretKey::from_seed(SecretBytes::from_array([n; 32]));
+        let dik = hp_crypto::XWingSecretKey::from_seed(SecretBytes::from_array([n; 32]));
+        let mut d = Device::new(mk.0, device, dik, 1, spk);
+        for e in d.setup(&to, None, w.t, &mut rng).unwrap() {
+            if let SEv::Emit { envelope, .. } = e {
+                w.r.bundle(&envelope);
+            }
+        }
+        w.r.e.commit_and_release();
+    };
+    // R's own beacon is not due while this runs
+    w.later(4 * 60_000);
+    w.net.step(R, &mut w.r, w.t);
+    let mut reads = Vec::new();
+    for n in 0..9u8 {
+        claim(&mut w, if n == 0 { mk.1 } else { [n; 16] }, 100 + n);
+        w.net.reads.clear();
+        w.later(30_000);
+        w.net.step(R, &mut w.r, w.t);
+        reads.push(w.net.reads.get(&R).copied().unwrap_or(0));
+    }
+    assert_eq!(w.r.live().dev.held_setups(), 9);
+    // a read has the keys of two epochs
+    assert_eq!(reads, [2, 0, 0, 0, 2, 0, 0, 0, 2], "once in {} s", BEACON_ACK_WAIT.as_secs());
+    let last_claim = w.t;
+    // M comes on, and knows of R by its beacon
+    w.net.join(M, &mut w.p.m, w.t);
+    write(&mut w.p.m, &rk.0, "is that you?");
+    w.mail();
+    w.later(BEACON_ACK_WAIT.as_millis() as u64);
+    w.mail();
+    assert!(manifest(&mut w.r, &mk.0).is_some());
+    // what nobody acknowledged is sent again
+    w.mailed[1] = 0;
+    w.has_the_keys(1);
+    // the false claims go by themselves, and with the last one R looks no more
+    w.later((last_claim + hp_wire::consts::HISTORY_RESUME.as_millis() as u64 + 60_000).saturating_sub(w.t));
+    w.net.step(R, &mut w.r, w.t);
+    w.net.step(R, &mut w.r, w.t + LOOK_MS);
+    assert_eq!((w.r.live().dev.held_setups(), w.r.live().dev.held_senders()), (0, vec![]));
+
+    // a contact that is blocked, or that nothing has proven yet, does not wait for its manifest
+    let mut w = world_of("push-claims-b", 906, false);
+    let m = w.p.m.key().0;
+    assert_eq!(w.r.live().dev.no_manifest, BTreeSet::from([m]));
+    assert_eq!(due(&mut w.r), 2);
+    w.r.live().store.conn().execute("UPDATE contact SET provisional = 1", []).unwrap();
+    w.r.e.refresh_contacts();
+    assert!(w.r.live().dev.no_manifest.is_empty());
+    w.r.live().store.conn().execute("UPDATE contact SET provisional = 0", []).unwrap();
+    w.r.e.refresh_contacts();
+    w.r.e.command(1, Command::Block { conv: ConvId(conv_of(&m)) });
+    w.r.e.commit_and_release();
+    w.r.e.refresh_contacts();
+    assert!(w.r.live().dev.no_manifest.is_empty());
+    assert_eq!(due(&mut w.r), 0, "nothing is due to a blocked account");
+}
+
+/// A device that R's account gets, or loses, before a contact's manifest is here: the contact hears of
+/// it in its first session, since its copy of R's manifest may be older. What the restore itself made is
+/// not due: no session comes about without it.
+#[test]
+fn a_new_manifest_is_due_to_a_contact_whose_devices_are_unknown() {
+    let mut w = world_of("push-newman", 896, false);
+    let ek = w.r.key();
+    assert_eq!(due_to(&mut w.r, DEVICES_UNKNOWN), [ctype::ADDRESS_KEY_SET, ctype::MAILBOX_ASK]);
+    let m = manifest(&mut w.r, &ek.0).unwrap();
+    let next = with_another(&mut w, m.devices.clone(), m.version);
+    let v = hp_wire::Manifest::decode(&next).unwrap().version;
+    let store = &mut w.r.live().store;
+    account::accept_manifest(store, &next, Some(&ek.0), T_LATER).unwrap();
+    store.conn().execute("INSERT INTO manifest_publish_pending (id, version) VALUES (1, ?1)", [v as i64]).unwrap();
+    w.r.e.refresh_contacts();
+    w.later(61_000);
+    w.net.step(R, &mut w.r, w.t);
+    let due = due_to(&mut w.r, DEVICES_UNKNOWN);
+    assert_eq!(due, [ctype::MANIFEST, ctype::PREKEY, ctype::ADDRESS_KEY_SET, ctype::MAILBOX_ASK]);
+}
+
+/// The mailboxes of the backup stay over this device's first choices, though it has heard from nobody
+/// yet. One that stays silent goes after `MAILBOX_UNREACHABLE`, as any other.
+#[test]
+fn the_backups_mailboxes_are_not_dropped_before_they_can_answer() {
+    let mut w = world_of("push-mbox", 891, false);
+    let from = w.t;
+    for (h, n) in [(0, 1), (1, 1), (25, 1), (49, 1), (71, 1), (74, 0)] {
+        w.t = w.net.at(&w.p.clock, from + h * HOUR + 120_000);
+        restart(&mut w.r);
+        w.net.join(R, &mut w.r, w.t);
+        w.later(61_000);
+        w.net.step(R, &mut w.r, w.t);
+        assert_eq!(account::mailbox_asks_now(&w.r.live().store).unwrap().len(), n, "after {h} h");
+    }
+}
+
+/// The manifest of a contact that was off comes after its notice went, over a restart, and after R has
+/// rotated once more: it gets the set that stands then, and that alone.
+#[test]
+fn a_set_that_is_due_waits_for_a_late_manifest() {
+    let mut w = world_of("push-late", 881, false);
+    let mk = w.p.m.key();
+    assert!(manifest(&mut w.r, &mk.0).is_none(), "M has no beacon");
+    for _ in 0..3 {
+        w.later(RACE_MS);
+        w.net.step(R, &mut w.r, w.t);
+    }
+    let n = notices(&mut w.r);
+    assert_eq!(n.len(), 1);
+    assert!(restore::restored_accounts(&w.r.live().store).unwrap().is_empty(), "the push is over");
+    restart(&mut w.r);
+    w.net.join(R, &mut w.r, w.t);
+    let first = w.sets().1;
+    rotates(&mut w);
+    restart(&mut w.r);
+    w.net.join(R, &mut w.r, w.t);
+    assert_eq!(due_to(&mut w.r, DEVICES_UNKNOWN), [ctype::ADDRESS_KEY_SET, ctype::MAILBOX_ASK]);
+    assert!(w.sets().0 < first);
+    // M comes on
+    w.p.m.bundle(&n[0]);
+    w.p.m.e.commit_and_release();
+    w.net.join(M, &mut w.p.m, w.t);
+    w.mail();
+    assert!(manifest(&mut w.r, &mk.0).is_some(), "M's setup had R look for M's manifest");
+    w.has_the_keys(1);
 }
 
 /// Step 6 over a link: M drops the lost device and gives R a session, though it never looked for R, no
@@ -169,13 +423,12 @@ fn a_restored_device_tells_its_contact_over_their_link() {
     // an answer with a setup has 8 parts
     let steps: Vec<(bool, u8)> = [(true, 1), (false, 2), (true, 3)].into_iter().chain([(false, 4); 8]).collect();
     assert_eq!(seen, steps, "one handshake, and no more");
-    w.told();
     assert_eq!(w.net.reads.get(&M), None, "M read no beacon");
     assert!(w.r.live().bound.is_empty() && w.p.m.live().bound.is_empty());
+    w.told();
     let (rk, mk) = (w.r.key(), w.p.m.key());
     // the backup's set is rotated: M gets the new one in this session (step 3)
-    let to_m: i64 = w.r.live().store.conn().query_row("SELECT count(*) FROM outbox WHERE to_account = ?1 AND to_device = ?2", params![&mk.0[..], &mk.1[..]], |r| r.get(0)).unwrap();
-    assert!(to_m > 0);
+    assert_eq!(w.sets_came(), 1);
     // both ways, in that session
     let c = |t: &[u8]| ContentObject { ctype: ctype::TEXT, sent_ms: 1, parents: Vec::new(), payload: t.to_vec() };
     for (text, from_r) in [(&b"from R"[..], true), (b"from M", false)] {

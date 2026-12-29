@@ -216,9 +216,11 @@ CREATE TABLE forward_out (           -- a content object still to go: kind 1 a f
 CREATE TABLE identity_due (          -- a device that had no session when one of this account's identity objects was
                                      -- sent: it gets the current one once there is a session, never the one of then
   to_account BLOB NOT NULL CHECK (length(to_account) = 32),
-  to_device BLOB NOT NULL CHECK (length(to_device) = 16),
-  what INTEGER NOT NULL CHECK (what IN (7, 16, 17, 18)),   -- the content type: MANIFEST, PREKEY, ADDRESS_KEY_SET;
-                                     -- READ, own devices only: what was read here since `since_ms` (§4.1)
+  to_device BLOB NOT NULL CHECK (length(to_device) = 16),   -- zeros: every device of a contact whose manifest is
+                                     -- not here yet; the transaction that stores the manifest names them
+  what INTEGER NOT NULL CHECK (what IN (7, 16, 17, 18, 22)),   -- the content type: MANIFEST, PREKEY, ADDRESS_KEY_SET;
+                                     -- READ, own devices only: what was read here since `since_ms` (§4.1);
+                                     -- MAILBOX_ASK, contacts only: what `mailbox_own` asks it for by then
   since_ms INTEGER NOT NULL DEFAULT 0,
   ver INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (to_account, to_device, what));
 CREATE TABLE pending_receipt (       -- a receipt whose message is not here yet (§4.1): kind 2 delivered and 3 read, from

@@ -731,6 +731,14 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
                 account::prune_contact_sets(tx, sealer, &c.account_id)?;
             }
         }
+        mailbox_store::restored_in(tx, now_ms)?;
+        // §6.3 step 3: the new set is due to every contact without a manifest here, in whichever session
+        // comes first. One that a join is with has its device by the invite
+        tx.execute(
+            "INSERT OR IGNORE INTO identity_due (to_account, to_device, what) SELECT account_id, ?1, ?2 FROM contact c WHERE provisional = 0 \
+             AND NOT EXISTS (SELECT 1 FROM manifest m WHERE m.account_id = c.account_id) AND NOT EXISTS (SELECT 1 FROM joining j WHERE j.inviter_account = c.account_id)",
+            params![&account::DEVICES_UNKNOWN[..], hp_wire::session::ctype::ADDRESS_KEY_SET],
+        )?;
         // §6.3 step 6: the devices of the contacts this blob brings, in place of the last one's
         tx.execute("DELETE FROM restored_device", [])?;
         for (c, _) in contacts.iter().filter(|(_, to)| !matches!(to, ContactTo::Keep)) {

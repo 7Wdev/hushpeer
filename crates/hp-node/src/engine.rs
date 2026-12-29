@@ -11,7 +11,7 @@ use std::time::Duration;
 use hp_crypto::{ack_tag, CoverKey, CoverKind, SecretBytes, XWingPublicKey, XWingSecretKey};
 use hp_identity::own_again::OwnRef;
 use hp_identity::posting;
-use hp_identity::account::{self, InviteOptions, RequestClaim, RequestOutcome};
+use hp_identity::account::{self, InviteOptions, RequestClaim, RequestOutcome, DEVICES_UNKNOWN};
 use hp_identity::invite::{build_request_on, InviteSecrets};
 use hp_identity::manifest::ManifestDecision;
 use hp_identity::Account;
@@ -1815,6 +1815,7 @@ impl Engine {
             }
         }
         live.dev.known = known_devices(&live.store, &live.account.account_id, &live.dev);
+        live.dev.no_manifest = no_manifest(&live.store);
         live.dev.link_devices = crate::forward::link_devices(live.store.conn(), now);
         // M1a §6.9: what sessions brought before their claim was proven, now that it is, and
         // envelopes that found no room to be kept then
@@ -3150,7 +3151,7 @@ impl Engine {
         let waits = std::mem::take(&mut live.waits);
         let id_sent = std::mem::take(&mut live.id_sent);
         let mut id_missed = std::mem::take(&mut live.id_missed);
-        id_missed.retain(|(a, d, ..)| live.identity_goes_to(a, d));
+        id_missed.retain(|(a, d, ..)| if *d == DEVICES_UNKNOWN { live.is_contact(a) } else { live.identity_goes_to(a, d) });
         let own_reads = std::mem::take(&mut live.own_reads);
         let read_here = std::mem::take(&mut live.read_here);
         let offers_sent = std::mem::take(&mut live.offers_sent);
@@ -4649,6 +4650,16 @@ fn contact_setups(store: &Store, own: &[u8; 32], dev: &mut Device, accounts: &[[
     out
 }
 
+/// The contacts without a manifest here (`Device::no_manifest`).
+fn no_manifest(store: &Store) -> BTreeSet<[u8; 32]> {
+    let rows: Vec<Vec<u8>> = store
+        .conn()
+        .prepare("SELECT account_id FROM contact c WHERE provisional = 0 AND NOT EXISTS (SELECT 1 FROM manifest m WHERE m.account_id = c.account_id)")
+        .and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect()))
+        .unwrap_or_default();
+    rows.iter().filter_map(|a| a.as_slice().try_into().ok()).collect()
+}
+
 /// The contacts the session rule's start check looks at: every final one that is not blocked.
 fn setup_contacts(store: &Store) -> VecDeque<[u8; 32]> {
     let rows: Vec<Vec<u8>> = store
@@ -5197,6 +5208,15 @@ impl Live {
         };
         self.waits.extend(crate::forward::waiting(&evs, &self.account.account_id, peer));
         self.id_missed.extend(crate::forward::identity_missed(&evs, ct, peer));
+        // M5a §6.3 step 5: what the user writes to a device without a session makes one, and goes in it
+        // (`forward_out`). What this device sends by itself does not: it would set up every contact
+        if hp_session::device::peer_may_send(ct) && evs.iter().any(|e| matches!(e, SEv::NoSession { to } if to.account == *peer)) {
+            self.set_up_contacts(&[*peer], now, rng);
+        }
+        // M5a §6.3 step 3: nor may it be lost for a contact with no device here yet
+        if matches!(ct, ctype::MANIFEST | ctype::PREKEY | ctype::ADDRESS_KEY_SET) && !self.dev.known.iter().any(|k| k.account == *peer) {
+            self.id_missed.push((*peer, DEVICES_UNKNOWN, ct, 0));
+        }
         // M5a §6.3 (a), (b): does it still go to the right devices? Not for what this device sends by
         // itself: a new address key set goes to every contact, and would read every beacon
         if hp_session::device::peer_may_send(ct) && evs.iter().any(|e| matches!(e, SEv::Msg { .. })) {
@@ -5945,6 +5965,10 @@ impl Live {
                 self.read_step(x, now, rng);
                 continue;
             }
+            if what == ctype::MAILBOX_ASK {
+                self.ask_step(x, now, rng);
+                continue;
+            }
             let objects: Vec<Vec<u8>> = match what {
                 ctype::ADDRESS_KEY_SET => account::own_aks(&self.store, &self.account).ok().and_then(|s| s.encode().ok()).map(|b| b.to_vec()).into_iter().collect(),
                 _ => {
@@ -5971,6 +5995,22 @@ impl Live {
         for acc in new {
             self.first_identity(&acc, from);
         }
+    }
+
+    /// M5a §5.2: a contact's device that no session was there for when its contact was asked to be a
+    /// mailbox (its mark `x`) is asked now, for what it is to hold by now. If it is not to be
+    /// one any more, the mark just goes.
+    fn ask_step(&mut self, x: crate::forward::Due, now: u64, rng: &mut dyn CryptoRng) {
+        let (acc, dev, ..) = x;
+        let Ok(asks) = account::mailbox_asks_now(&self.store) else { return };
+        for (_, a) in asks.iter().filter(|(to, _)| *to == acc) {
+            let Ok(p) = a.encode() else { return };
+            let c = ContentObject { ctype: ctype::MAILBOX_ASK, sent_ms: now, parents: Vec::new(), payload: p.to_vec() };
+            let Ok(evs) = self.dev.send_mailbox_to(&acc, &dev, &c, now, rng) else { return };
+            self.emit_rows(&acc, evs);
+        }
+        self.id_sent.push(x);
+        self.dirty = true;
     }
 
     /// Sends one identity object to one device of `acc`: the message the account's other devices
@@ -6990,7 +7030,12 @@ impl Live {
     /// ops to the own other devices, the router's duties, the backup mark.
     fn duty_out(&mut self, out: crate::duty::Out, now: u64, rng: &mut dyn CryptoRng) {
         for snd in out.sends {
-            self.send_quiet(&snd.to, snd.ctype, snd.payload.to_vec(), now, rng);
+            let went = self.send_quiet(&snd.to, snd.ctype, snd.payload.to_vec(), now, rng);
+            // the next ask is days away, or never comes for a mailbox that is active. (A release needs no
+            // mark: the own set that doesn't name the mailbox any more ends its duty, §5.4)
+            if !went && snd.ctype == ctype::MAILBOX_ASK {
+                self.id_missed.push((snd.to, DEVICES_UNKNOWN, snd.ctype, 0));
+            }
         }
         let own = self.account.account_id;
         for op in out.own_sync {

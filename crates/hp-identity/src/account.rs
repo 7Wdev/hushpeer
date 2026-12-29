@@ -318,6 +318,7 @@ fn store_manifest_in(tx: &Transaction<'_>, sealer: &ColumnSealer, m: &Manifest, 
     }
     let late = check_waiting_prekeys(tx, sealer, m, now_ms)?;
     if contact {
+        name_owed_devices(tx, &m.account_id, m.devices.iter().map(|d| &d.device_id))?;
         if let Some(old) = old {
             drop_unlisted_waiting(tx, &m.account_id, old.version, &m.devices)?;
         }
@@ -1903,6 +1904,33 @@ fn identity_due(tx: &Transaction<'_>, account_id: &[u8; 32], device: &[u8; DEVIC
     for what in [ctype::MANIFEST, ctype::PREKEY, ctype::ADDRESS_KEY_SET] {
         tx.execute("INSERT OR IGNORE INTO identity_due (to_account, to_device, what) VALUES (?1, ?2, ?3)", params![&account_id[..], &device[..], what])?;
     }
+    Ok(())
+}
+
+/// The `to_device` of an `identity_due` row for every device of a contact whose manifest is not here
+/// yet: a restore brings contacts without their devices (M5a §6.3 step 3).
+pub const DEVICES_UNKNOWN: [u8; DEVICE_ID_LEN] = [0; DEVICE_ID_LEN];
+
+/// Marks what this account sends of type `what` as due to every device of contact `account_id`: to
+/// those of its manifest, or, without one here, to whichever its first manifest names.
+pub fn owe_contact_in(tx: &Transaction<'_>, account_id: &[u8; 32], what: u8) -> core::result::Result<(), hp_store::sql::Error> {
+    tx.execute("INSERT OR IGNORE INTO identity_due (to_account, to_device, what) VALUES (?1, ?2, ?3)", params![&account_id[..], &DEVICES_UNKNOWN[..], what])?;
+    let bytes: Option<Vec<u8>> = tx.query_row("SELECT bytes FROM manifest WHERE account_id = ?1", [&account_id[..]], |r| r.get(0)).optional()?;
+    match bytes.map(|b| Manifest::decode(&b)) {
+        Some(Ok(m)) => name_owed_devices(tx, account_id, m.devices.iter().map(|d| &d.device_id)),
+        _ => Ok(()),
+    }
+}
+
+/// The devices of contact `account_id` are known: what was due to all of them is due to each.
+fn name_owed_devices<'a>(tx: &Transaction<'_>, account_id: &[u8; 32], devices: impl Iterator<Item = &'a [u8; DEVICE_ID_LEN]>) -> core::result::Result<(), hp_store::sql::Error> {
+    for d in devices {
+        tx.execute(
+            "INSERT OR IGNORE INTO identity_due (to_account, to_device, what) SELECT to_account, ?2, what FROM identity_due WHERE to_account = ?1 AND to_device = ?3",
+            params![&account_id[..], &d[..], &DEVICES_UNKNOWN[..]],
+        )?;
+    }
+    tx.execute("DELETE FROM identity_due WHERE to_account = ?1 AND to_device = ?2", params![&account_id[..], &DEVICES_UNKNOWN[..]])?;
     Ok(())
 }
 
