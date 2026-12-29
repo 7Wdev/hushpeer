@@ -821,8 +821,9 @@ fn nothing_goes_again_for_a_contact_blocked_within_the_hour() {
     }
 }
 
-/// What is built again for C comes after what waits for somebody else, though its rows are older,
-/// and all that waits for C keeps its order.
+/// What is built again for C comes after what waits for somebody else, though its rows are older.
+/// Among C's own, what the user wrote doesn't wait behind control objects, and each group keeps its
+/// order (M1b §6.7).
 #[test]
 fn what_goes_again_for_a_contact_comes_after_what_waits_for_others() {
     let mut j = Joined::settled("sets-behind");
@@ -866,6 +867,16 @@ fn what_goes_again_for_a_contact_comes_after_what_waits_for_others() {
     }
     let whose: Vec<bool> = order.iter().map(|r| to(&mut j, *r) == ca).collect();
     assert!(whose.len() >= 4 && !whose[0] && whose[1..].iter().all(|c| *c), "D's first: {whose:?}");
-    assert!(order[1..].is_sorted() && order[0] == *order.iter().max().unwrap(), "C's in order, and D's row is the youngest: {order:?}");
+    assert_eq!(order[0], *order.iter().max().unwrap(), "D's row is the youngest: {order:?}");
+    // C's: first the manifest that its device lacks, then the three texts, then the rest
+    let sql = "SELECT m.content_type FROM outbox o JOIN message m ON m.conv_id = o.conv_id AND m.message_id = o.message_id WHERE o.out_id = ?1";
+    let types: Vec<Option<u8>> = order[1..].iter().map(|r| j.w.live().store.conn().query_row(sql, [r], |r| r.get(0)).ok()).collect();
+    let text = |t: &Option<u8>| *t == Some(ctype::TEXT);
+    let (from, n) = (types.iter().position(text).unwrap(), types.iter().filter(|t| text(t)).count());
+    assert_eq!(n, 3, "{types:?}");
+    assert!(types[..from].iter().all(|t| *t == Some(ctype::MANIFEST)), "only a manifest that C lacks goes before a text: {types:?}");
+    assert!(types[from..from + n].iter().all(text), "the texts together: {types:?}");
+    let c = &order[1..];
+    assert!([&c[..from], &c[from..from + n], &c[from + n..]].iter().all(|g| g.is_sorted()), "each group in order: {order:?}");
     let _ = std::fs::remove_dir_all(&d.dir);
 }
