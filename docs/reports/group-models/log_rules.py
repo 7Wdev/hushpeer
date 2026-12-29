@@ -1,4 +1,5 @@
-"""Model of the group log. Two rule sets: "hld" (HLD 10.1, ALGORITHMS 13) and "m5b" (the draft).
+"""A record: the rules of the spec's FIRST draft (6018dad6), given up since. reigns.py has the present ones.
+Model of the group log. Two rule sets: "hld" (HLD 10.1, ALGORITHMS 13) and "m5b" (the first draft).
 state(ops, rules) is a pure function of the set of operations, so every member with the same set agrees."""
 import hashlib, random, sys
 OWNER, ADMIN, MEMBER, NONE = 3, 2, 1, 0
