@@ -62,7 +62,7 @@ async fn a_link_to_an_anchor_of_before_counts_as_an_anchors_link() {
     let (mut a, (mut events, _i, _l)) = actor(Quiet::default());
     a.cfg.pow_bits = 1;
     a.past = Past::new(AnchorsHad(vec![(at(2), T)]), T);
-    a.anchors.push(AnchorLink { link: 1, relay_node_key: [1; 32], addr: at(1), full: false });
+    a.anchors.push(AnchorLink { link: 1, relay_node_key: [1; 32], addr: at(1), full: false, kept: Vec::new() });
     assert!(!a.past.answered(at(9), [3; 32]), "a stranger's address");
     assert!(a.past.answered(at(2), [2; 32]));
     a.past_answered([2; 32]);

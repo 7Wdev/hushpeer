@@ -2119,9 +2119,9 @@ impl Engine {
                 }
             }
             // M5a §6.3 step 1, as a mailbox: a restorer asks for a piece of a backup held here
-            EngineInput::Net(hp_net::node::NetEvent::PieceAsked { link, tag }) => {
+            EngineInput::Net(hp_net::node::NetEvent::PieceAsked { link, ask, tag }) => {
                 if let (Some(live), Some(n)) = (self.live.as_mut(), &self.net) {
-                    n.send(live.piece_for(link, tag, now));
+                    n.send(live.piece_for((link, ask), tag, now));
                 }
             }
             // M5a §6.3: the account beacon's reads and objects. Kept in memory only, and not traced

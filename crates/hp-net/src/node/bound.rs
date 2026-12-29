@@ -28,9 +28,10 @@ impl<D: DhtApi> Actor<D> {
     /// Whether `m`, which came on `link`, is handled now.
     pub(super) fn takes(&self, link: LinkId, m: &NetMsg) -> bool {
         match m {
-            NetMsg::FetchBundle { .. } => {
-                // the pieces the engine was asked for wait as well, in its store or on their way
-                let pieces = self.pieces_out.get(&link).copied().unwrap_or(0);
+            NetMsg::FetchBundle { .. } | NetMsg::FetchPiece { .. } | NetMsg::AskClient { .. } => {
+                // the pieces the engine was asked for wait as well, in its store or on their way, and
+                // what a client was asked for (`passing`)
+                let pieces = self.pieces_out.get(&link).copied().unwrap_or(0) + self.passing.open(link);
                 self.links.urgent_waiting(link).saturating_add(pieces.saturating_mul(PIECE_FRAMES)) < ANSWERS_WAIT_MAX
             }
             // answered on the same link
@@ -40,14 +41,20 @@ impl<D: DhtApi> Actor<D> {
     }
 
     /// The engine's answer to `PieceAsked`.
-    pub(super) fn send_piece(&mut self, link: LinkId, tag: [u8; 8], piece: Option<Vec<u8>>) {
+    pub(super) fn send_piece(&mut self, link: LinkId, ask: Option<u32>, tag: [u8; 8], piece: Option<Vec<u8>>) {
         if let Some(n) = self.pieces_out.get_mut(&link) {
             *n = n.saturating_sub(1);
             if *n == 0 {
                 self.pieces_out.remove(&link);
             }
         }
-        self.send_net(link, NetMsg::BundleReply { invite_tag: tag, bundle: piece });
+        self.send_net(
+            link,
+            match ask {
+                None => NetMsg::BundleReply { invite_tag: tag, bundle: piece },
+                Some(ask) => NetMsg::ClientReply { ask, tag, bundle: piece },
+            },
+        );
     }
 }
 

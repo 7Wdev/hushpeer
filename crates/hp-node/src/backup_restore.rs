@@ -300,6 +300,11 @@ impl Search {
         out
     }
 
+    /// The first tag of the set that `holder` is asked for `tags` of. `None`: they are first ones.
+    pub fn first_of(&self, keys: &RecoveryKeys, holder: Holder, tags: &[Tag]) -> Option<Tag> {
+        self.sets.iter().find(|s| s.holder == holder && tags.iter().all(|t| s.asked.contains(t))).map(|s| keys.piece_tag(s.week, 0))
+    }
+
     fn v1_copy(&mut self, keys: &RecoveryKeys, tag: &Tag, week: u32, bytes: &[u8]) -> Option<Found> {
         let h = hash(bytes);
         if self.opened.contains(&h) {

@@ -61,6 +61,13 @@ impl S {
 
     fn asks(&mut self) {
         for (h, t) in self.s.asks(&self.k, self.now) {
+            // a further piece is asked for by its set's first tag, a first one by itself
+            let first = self.s.first_of(&self.k, h, &t);
+            assert_eq!(first.is_none(), t.iter().all(|t| self.s.firsts().contains(t)));
+            if let Some(f) = first {
+                let week = self.s.v2[&f];
+                assert!(t.iter().all(|t| (1..=255).any(|i| self.k.piece_tag(week, i) == *t)));
+            }
             self.asked.entry(h).or_default().extend(t);
         }
     }
