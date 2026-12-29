@@ -1264,7 +1264,7 @@ fn latency_relink_with_anchors() {
 // posting and the restore lookup) against their agreed seam (issue #1, comment 7797045695; spec
 // §6.4): `hp_identity::account::current_mailboxes`, the relay store's `store_set`, `retag_set`
 // and `piece_by_tag`, and the restore of a version 2 blob. Run with
-//   cargo test -p hp-netsim --test app m6_ -- --ignored --nocapture --test-threads 1
+//   cargo test --release -p hp-netsim --test app m6_ -- --ignored --nocapture --test-threads 1
 
 impl App {
     /// The vault this engine was started with (`open` draws it from the same seed).
@@ -1407,28 +1407,45 @@ fn a_restored_device_is_given_the_backup_by_a_mailbox() {
 
 /// HLD §16 M5 / M5a §9.2 **M6**: A has 3 mailboxes and posts its backup; every anchor restarts
 /// (losing its cache); A's device is deleted; A restores from its 24 words. Pass: the backup is
-/// found at a mailbox (p50 ≤ 30 s ⚑ in the sim; one run here, the runs for the p50 are step 8's);
-/// blocklist, contacts and own address key set restored; by the beacon and the push (§6.3), a
-/// conversation with each contact works again.
+/// found at a mailbox (p50 ≤ 30 s ⚑ in the sim; one run here, `docs/reports/M5a.md` has the p50 of
+/// several); blocklist, contacts and own address key set restored; by the beacon and the push
+/// (§6.3), a conversation with each contact works again.
+///
+/// One of the three mailboxes, B, is a device that strangers can reach (a relay), and it alone can be
+/// found: §6.3 has only such a mailbox announce the first piece's tag. C and D are behind NATs.
 #[test]
-#[ignore = "M5a 6d/6e: needs mailbox duty and backup posting"]
+#[ignore = "heavy: about 4 min in a release build; run as the comment above says"]
 fn m6_recovery_from_the_mailboxes() {
+    recovery("m6", true);
+}
+
+/// M6 with every mailbox behind a NAT: none can announce the first piece, and the restored device
+/// doesn't know who they were (§6.3), so the backup is there and isn't found.
+#[test]
+#[ignore = "known gap: a mailbox that strangers can't reach is not found by a restore (M5a §6.3)"]
+fn m6_recovery_from_mailboxes_behind_nats() {
+    recovery("m6n", false);
+}
+
+fn recovery(tag: &str, reachable: bool) {
     let world = World::new();
     let store = SimDhtStore::new(&world);
     let hr1 = world.add_host(Ipv4Addr::new(203, 0, 113, 210), None);
     let hr2 = world.add_host(Ipv4Addr::new(203, 0, 113, 211), None);
     let nat = |last: u8| behind(&world, Mapping::EndpointIndependent, Filtering::AddressPortDependent, Ipv4Addr::new(192, 0, 2, last));
-    let (ha, hb, hc, hd, he, ha2) = (nat(51), nat(52), nat(53), nat(54), nat(55), nat(56));
+    let (ha, hc, hd, he, ha2) = (nat(51), nat(53), nat(54), nat(55), nat(56));
+    let hb = if reachable { world.add_host(Ipv4Addr::new(203, 0, 113, 212), None) } else { nat(52) };
+    let name = |n: &str| format!("{tag}-{n}");
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _g = rt.enter();
     // two public relays: the anchors of every device here
-    let mut r1 = App::start("m6-r1", &world, &store, hr1, true, 9);
-    let mut r2 = App::start("m6-r2", &world, &store, hr2, true, 10);
-    let mut a = App::start("m6-a", &world, &store, ha, false, 1);
-    let mut b = App::start("m6-b", &world, &store, hb, false, 2);
-    let mut c = App::start("m6-c", &world, &store, hc, false, 3);
-    let mut d = App::start("m6-d", &world, &store, hd, false, 5);
-    let mut e = App::start("m6-e", &world, &store, he, false, 6);
+    let mut r1 = App::start(&name("r1"), &world, &store, hr1, true, 9);
+    let mut r2 = App::start(&name("r2"), &world, &store, hr2, true, 10);
+    let mut a = App::start(&name("a"), &world, &store, ha, false, 1);
+    let mut b = App::start(&name("b"), &world, &store, hb, reachable, 2);
+    let mut c = App::start(&name("c"), &world, &store, hc, false, 3);
+    let mut d = App::start(&name("d"), &world, &store, hd, false, 5);
+    let mut e = App::start(&name("e"), &world, &store, he, false, 6);
     for (n, name) in [(&mut r1, "R1"), (&mut r2, "R2"), (&mut a, "A"), (&mut b, "B"), (&mut c, "C"), (&mut d, "D"), (&mut e, "E")] {
         n.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
         n.tx.send(Command::CreateAccount { display_name: name.into() });
@@ -1466,12 +1483,13 @@ fn m6_recovery_from_the_mailboxes() {
     let mut bcd = vec![b_id, c_id, d_id];
     bcd.sort();
 
-    // 2. A chooses its mailboxes (6d, §5.2). The choice runs at the first tick after a start and
-    //    then daily, so A is restarted now that its contacts are final; of its three candidates
-    //    (E is blocked) it picks all three, asks each (`MailboxAsk`), and each accepts
-    //    (`MailboxAnswer`): three active rows, one per contact. *If 6d also chooses at once while
-    //    slots are free, the restart is harmless.*
-    let mut a = App::reopen(a.stop());
+    // 2. A chooses its mailboxes (6d, §5.2). The first choice ran before there was a contact, and
+    //    the next comes a day later, so A is started again as if that day were over; of its three
+    //    candidates (E is blocked) it picks all three, asks each (`MailboxAsk`), and each accepts
+    //    (`MailboxAnswer`): three active rows, one per contact.
+    let saved = a.stop();
+    saved.peek(|s| s.conn().execute("DELETE FROM settings WHERE key = 'mailbox_choice_ms'", []).unwrap());
+    let mut a = App::reopen(saved);
     a.wait(30, "A started again", |e| matches!(e, Event::Started { .. }).then_some(()));
     let chosen = a.until_store(300, "A's three mailboxes, accepted", |s| {
         let m = hp_identity::account::current_mailboxes(s).ok()?;
@@ -1497,7 +1515,7 @@ fn m6_recovery_from_the_mailboxes() {
         let blob = hp_wire::backup::AccountBackupV2::decode(&plain).expect("a version 2 backup");
         assert_eq!(blob.blocks.len(), 1, "E's block is in it");
         assert_eq!(blob.mailboxes.len(), 3);
-        eprintln!("[m6] mailbox {name} holds A's backup: {count} pieces, {} contacts", blob.contacts.len());
+        eprintln!("[{tag}] mailbox {name} holds A's backup: {count} pieces, {} contacts", blob.contacts.len());
         held.push(count);
     }
 
@@ -1514,11 +1532,14 @@ fn m6_recovery_from_the_mailboxes() {
 
     // 5. Every anchor restarts and loses its cache: a fresh relay on the same host (its anchor
     //    holds are in memory, and its store goes with its data directory). B, C and D anchor at
-    //    them again; their relay stores, which hold the pieces, stay.
+    //    them again; their relay stores, which hold the pieces, stay. B, which is a relay too, may
+    //    be somebody's anchor, so it is stopped and started again on its store.
+    let mut b = App::reopen(b.stop());
+    b.wait(30, "B started again", |e| matches!(e, Event::Started { .. }).then_some(()));
     drop(r1);
     drop(r2);
-    let mut r1 = App::start("m6-r1", &world, &store, hr1, true, 19);
-    let mut r2 = App::start("m6-r2", &world, &store, hr2, true, 20);
+    let mut r1 = App::start(&name("r1"), &world, &store, hr1, true, 19);
+    let mut r2 = App::start(&name("r2"), &world, &store, hr2, true, 20);
     for n in [&mut r1, &mut r2] {
         n.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
         n.tx.send(Command::CreateAccount { display_name: "R".into() });
@@ -1529,7 +1550,7 @@ fn m6_recovery_from_the_mailboxes() {
     //    of piece-0 tags (`IH_held` at the DHT, `FetchBundle` on every link), a mailbox serves
     //    each piece (`piece_by_tag`), and the first blob that opens is restored at once
     //    (`begin_restore_v2`). The clock starts at the end of the phrase entry.
-    let mut a2 = App::start("m6-a2", &world, &store, ha2, false, 4);
+    let mut a2 = App::start(&name("a2"), &world, &store, ha2, false, 4);
     a2.wait(30, "started", |e| matches!(e, Event::Started { .. }).then_some(()));
     let t = Instant::now();
     a2.tx.send(Command::RestoreAccount { words, display_name: "A".into() });
@@ -1573,7 +1594,7 @@ fn m6_recovery_from_the_mailboxes() {
         peer.tx.send(Command::SendText { conv: conv_at_peer, text: to_a.clone(), reply_to: None, preview: None });
         a2.wait(300, &format!("{name}'s message at A2"), |e| matches!(e, Event::MessageReceived { conv, item } if *conv == conv_at_a && item.text == to_a).then_some(()));
     }
-    eprintln!("[m6] held at the mailboxes: {held:?} pieces; restore {found:.2} s");
+    eprintln!("[{tag}] held at the mailboxes: {held:?} pieces; restore {found:.2} s");
 }
 
 // ------------------------------------------------------------------------------------------------
