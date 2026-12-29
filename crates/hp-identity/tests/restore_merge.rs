@@ -590,8 +590,9 @@ fn the_mailboxes_of_a_blob_are_asked_with_their_new_keys_also_after_a_stop() {
 }
 
 /// §6.3 step 3: every contact without a manifest here is owed the new set, by whichever blob it came,
-/// until its manifest names its devices; and it is owed to nobody once the contact is gone. A contact that
-/// a join is with has its device by the invite, so the rotation's own way serves it.
+/// until its manifest names its devices; and it is owed to nobody once the contact is gone. The rotation's
+/// own way serves a contact whose manifest is here, and one that a join is with, whose device is known by
+/// the invite: a debt to unknown devices would wait there for the next manifest and send the set again.
 #[test]
 fn a_blobs_contacts_are_owed_the_new_set() {
     let owed = |r: &Node| -> Vec<(u8, u8, i64)> {
@@ -601,6 +602,8 @@ fn a_blobs_contacts_are_owed_the_new_set() {
     let mut r = searching("rm-owed", 768);
     r.store.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'J', 'j', 0)", [&[77u8; 32][..]]).unwrap();
     r.store.conn().execute("INSERT INTO joining (inviter_account, link_sealed, reply_tag, state, created_ms) VALUES (?1, x'00', zeroblob(8), 4, 0)", [&[77u8; 32][..]]).unwrap();
+    r.store.conn().execute("INSERT INTO contact (account_id, display_name, name_skeleton, added_ms) VALUES (?1, 'M', 'm', 0)", [&[78u8; 32][..]]).unwrap();
+    r.store.conn().execute("INSERT INTO manifest (account_id, version, bytes, hash, received_ms) VALUES (?1, 1, x'00', zeroblob(32), 0)", [&[78u8; 32][..]]).unwrap();
     let all = |s: &Says| -> Vec<(u8, u8, i64)> {
         let mut v: Vec<u8> = s.contacts.iter().filter(|c| !s.blocks.contains(c)).copied().collect();
         v.sort();
@@ -610,6 +613,7 @@ fn a_blobs_contacts_are_owed_the_new_set() {
     assert_eq!(owed(&r), all(&first()));
     replace(&mut r, &second(), NOW + 1);
     assert_eq!(owed(&r), all(&second()));
+    assert!([77, 78].iter().all(|n| holds(&r.store).ids().contains(n)), "both are still contacts");
 }
 
 // ---------------------------------------------------------------------- the version 1 copy
