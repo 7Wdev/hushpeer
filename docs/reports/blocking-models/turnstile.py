@@ -3,7 +3,7 @@
 Somebody whom nobody has introduced comes in at once, until V says of one of them "this one keeps coming back".
 Then the door is shut for such people for a while: 12 times as long at each comeback, half as long after each
 30 quiet days. All of it is worked out by V's own devices from what V did, so there is nobody to trust, to fool
-or to ask. With orch's cures (8201878471): V's word and not every block, 30 days at most, a clock that runs ahead.
+or to ask. With orch's cures (8201878471): V's word and not every block, and a clock that runs ahead. Version 15: 2 hours to 60 days.
 
   python turnstile.py           needs numpy; under a minute
 """
@@ -11,7 +11,7 @@ import collections, math, random, sys
 import numpy as np
 
 MIN = 1 / 1440
-FIRST, FACTOR, CAP, HALF = 10 * MIN, 12.0, 30.0, 30.0     # DOOR_FIRST, DOOR_FACTOR, DOOR_MAX, DOOR_HALF
+FIRST, FACTOR, CAP, HALF = 120 * MIN, 12.0, 60.0, 30.0    # DOOR_FIRST, DOOR_FACTOR, DOOR_MAX, DOOR_HALF
 OPEN_CAP = 60 * MIN                                        # DOOR_MAX of a link that many strangers use
 
 def faded(w, quiet): return w * 0.5 ** (quiet / HALF)
@@ -141,7 +141,7 @@ if __name__ == "__main__":
     print("   Other rules, Tom all year / Tom only once:")
     for name, g in (("one stranger a day", 1.0), ("one stranger a week", 7.0), ("one in 90 days", 90.0)):
         print(f"   {name:24} {int(365/g)+1:4} comebacks, mean wait {u(g/2):8} / the same      law: {law(int(365/g)+1,365):5.1f} days")
-    for c in (7.0, CAP, 90.0):
+    for c in (7.0, 30.0, CAP, 90.0):
         n, _, m, _ = honest(99, cap=c); print(f"   this door, up to {c:3.0f} days {n:4} comebacks, mean wait {u(m):8} / {u(honest(1,cap=c)[2]):8}      law: {law(n,365):5.1f} days")
         show("nobody can beat the law, and it doesn't either", m >= law(n, 365) * 0.999)
 
@@ -172,7 +172,7 @@ if __name__ == "__main__":
         x = [two_devices(s, on) for s in range(12)]; print(f"   {name}: {np.mean(x):.1f} comebacks a year on average, {max(x)} at most")
 
     ops = [("in", 365.0, 1), ("tom", 365.01, 1)]; w, l = door(ops); w2, l2 = door(ops + [("heard", 0.02, 1)])
-    show(f"a PC whose clock is a year ahead: shut until day {l2+w2:.2f}, and until day {l+w:.0f} without a note of when it was heard", l2 + w2 < 0.03)
+    show(f"a PC whose clock is a year ahead: shut until day {l2+w2:.2f}, and until day {l+w:.0f} without a note of when it was heard", l2 + w2 <= 0.02 + FIRST + 1e-9)
     print("7. A link that many strangers use, with robots among them that V blocks at once (180 days)")
     for perday, bad in ((2, 0.5), (10, 3), (50, 20)):
         for c in (CAP, OPEN_CAP):
@@ -193,7 +193,7 @@ if __name__ == "__main__":
         m = lambda pl, sw: max(np.mean([patient(s, q, d, pl, sw) for s in range(8)]) for d in (0, 7, 30))
         a, b, c = m(False, False), m(True, False), m(True, True); worst = max(worst, c)
         print(f"   {100*q:3.0f} % of his accounts {a:17.0f} {b:11.0f} {c:11.0f}")
-    show("with both, never more than 45", worst <= 45)
+    show("with both, never more than 30", worst <= 30)
     print("9. Tom's accounts and one honest stranger at the door, one is drawn when it opens")
     print("   " + "; ".join(f"{N} of his: {100/(N+1):.3g} %" for N in (0, 1, 10, 1000)))
     print("\nall hold" if ok else "\nBROKEN"); sys.exit(not ok)
