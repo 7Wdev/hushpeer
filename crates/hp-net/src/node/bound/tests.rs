@@ -55,7 +55,7 @@ async fn a_restorers_questions_are_all_answered() {
     }
     assert_eq!(pieces_asked(&mut keep), 44);
     for _ in 0..44 {
-        a.send_piece(2, TAG, Some(vec![7; 7_200]));
+        a.send_piece(2, None, TAG, Some(vec![7; 7_200]));
     }
     assert_eq!(waiting(&a, 2), 44 * PIECE_FRAMES);
 }
@@ -71,14 +71,14 @@ async fn the_engine_is_asked_for_a_bounded_number_of_pieces() {
     assert_eq!(pieces_asked(&mut keep), ANSWERS_WAIT_MAX / PIECE_FRAMES);
     // answered, they wait for the link instead: no more questions go to the engine
     for _ in 0..ANSWERS_WAIT_MAX / PIECE_FRAMES {
-        a.send_piece(2, TAG, Some(vec![7; 7_200]));
+        a.send_piece(2, None, TAG, Some(vec![7; 7_200]));
     }
     a.on_net_msg(2, NetMsg::FetchBundle { invite_tag: TAG });
     assert_eq!((pieces_asked(&mut keep), waiting(&a, 2)), (0, ANSWERS_WAIT_MAX));
     read_all(&a, 2).await;
     a.on_net_msg(2, NetMsg::FetchBundle { invite_tag: TAG });
     assert_eq!(pieces_asked(&mut keep), 1);
-    a.send_piece(2, TAG, None);
+    a.send_piece(2, None, TAG, None);
     assert!(a.pieces_out.is_empty());
 }
 
