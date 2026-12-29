@@ -3,7 +3,7 @@
 V's devices work it out from a set of ops, so there is no state of its own to go wrong. Times are in days.
   ("in", t, who, key)    somebody came in; key = ("given" | "public" | "group" | "friend", which one)
   ("block", t, who)      V blocked them                 ("word", t, who)   ... and said "this one keeps coming back"
-  ("undo", t, who)       V took it back                 ("open", t, key)   "Open now" at a public link (key: None = all)
+  ("undo", t, who)       V took it back                 ("open", t, key)   "Open now": all public links (None), or a group
 A made-up key opens nothing and never becomes an op.
 
   python rule.py         tries the laws on all small histories and many larger ones, on several cores; under a minute
@@ -13,38 +13,34 @@ import itertools, multiprocessing as mp, random, sys
 FIRST, FACTOR, MOST, HALF, REST = 2 / 24, 12.0, 60.0, 30.0, (90.0, 365.0)
 
 def work_out(ops):
-    came, key, word, plain, undo = {}, {}, {}, {}, {}; opened = []
+    came, said, undo, opened = {}, {}, {}, {}
     for o in ops:
-        if o[0] == "in":
-            if o[2] not in came or (o[1], o[3]) < (came[o[2]], key[o[2]]): came[o[2]], key[o[2]] = o[1], o[3]
-        elif o[0] == "open": opened.append(o[1])
-        else: d = {"word": word, "block": plain, "undo": undo}[o[0]]; d[o[2]] = max(o[1], d.get(o[2], -1e9))      # the newest counts
-    word = {a: t for a, t in word.items() if undo.get(a, -1e9) < t and a in came}
-    plain = {a: t for a, t in plain.items() if undo.get(a, -1e9) < t and a in came}
-    void, rest, used = set(), {}, {}
-    users = {}
-    for a in came: users.setdefault(key[a], set()).add(a)
-    for a in plain:
-        if key[a][0] == "given" and users[key[a]] == {a}: void.add(key[a])           # his own key, that nobody else has used
-    for a, t in word.items():
-        k = key[a]
-        if k[0] in ("given", "group"): void.add(k)
-        elif k[0] == "friend": rest.setdefault(k, []).append(t)
-        else: used[k] = min(t, used.get(k, 1e9))
-    w, rise, last, until = 0.0, -1e9, -1e9, -1e9
-    steps = [(t, 1, a) for a, t in word.items() if key[a][0] == "public"] + [(t, 0, None) for t in opened]
-    for t, kind, a in sorted(steps, key=lambda x: (x[0], x[1], str(x[2]))):
-        if not kind: until = min(until, t); continue
-        if came[a] >= rise: w = min(MOST, max(FIRST, FACTOR * w * 0.5 ** ((t - last) / HALF))); rise = t
-        last = t; until = max(until, t + w)                                           # the quiet days begin anew with each word
-    return void, {k: sorted(v) for k, v in rest.items()}, used, until
+        if o[0] == "in": came.setdefault(o[2], set()).add((o[1], o[3]))               # every key that this account has used
+        elif o[0] == "undo": undo[o[2]] = max(o[1], undo.get(o[2], -1e9))
+        elif o[0] == "open": opened.setdefault(o[2], []).append(o[1])
+        else: said[o[0], o[2]] = max(o[1], said.get((o[0], o[2]), -1e9))              # the newest counts
+    said = {(what, a): t for (what, a), t in said.items() if undo.get(a, -1e9) < t and a in came}
+    dead, rest, used, words = set(), {}, {}, []
+    for (what, a), t in said.items():
+        for k in {k for _, k in came[a]}:
+            if k[0] == "given": dead.add(k)                                           # a key that a blocked one has used is dead
+            elif what == "word" and k[0] == "friend": rest.setdefault(k, set()).add((t, a))
+            elif what == "word": used.setdefault(k, set()).add((t, a))
+        public = [c for c, k in came[a] if k[0] == "public" and c <= t]
+        if what == "word" and public: words.append((t, str(a), max(public)))
+    words.sort(); w = []
+    for n, (t, _, c) in enumerate(words):                                             # 12 times the longest that he came back after
+        w.append(min(MOST, max([FIRST] + [(FACTOR if c >= words[j][0] else 1) * w[j] * 0.5 ** ((t - words[j][0]) / HALF) for j in range(n)])))
+    shut = [(t, min([t + x] + [o for o in opened.get(None, ()) if o > t])) for (t, _, _), x in zip(words, w)]
+    closed = {k for k, v in used.items() if k[0] == "group" and max(t for t, _ in v) > max(opened.get(k, [-1e9]))}
+    return dead | closed, {k: sorted(t for t, _ in v) for k, v in rest.items()}, {k: min(t for t, _ in v) for k, v in used.items()}, shut
 
 def answer(state, key, now):
     """What V's device says to somebody who comes by this key: "in", "wait" or "new key"."""
-    void, rest, used, until = state
-    if key in void: return "new key"
+    dead, rest, used, shut = state
+    if key in dead: return "new key"
     if key[0] == "friend": return "new key" if any(t <= now < t + REST[min(n, 1)] for n, t in enumerate(rest.get(key, ()))) else "in"
-    return "wait" if key[0] == "public" and used.get(key, 1e9) <= now < until else "in"
+    return "wait" if key[0] == "public" and used.get(key, 1e9) <= now and any(a <= now < b for a, b in shut) else "in"
 
 KEYS = [("given", 1), ("public", 1), ("public", 2), ("friend", 1), ("group", 1)]
 NOW = (0.0, .05, .5, 1.2, 14.0, 45.0, 80.0, 130.0, 300.0, 500.0)
@@ -63,8 +59,8 @@ def laws(hist, rng):
         hit = [o for o in words if hist[o[2]][0] == k]; own = [o for o in blocks if hist[o[2]][0] == k]
         for now in NOW:
             a = answer(s, k, now)
-            if a != "in" and not hit and not (own and k[0] == "given"): return "a key that no pest has used is always open"
-            if a != "in" and not hit and sum(h[0] == k for h in hist) > 1: return "a plain block closes no key that others have used"
+            if a != "in" and not hit and not (own and k[0] == "given"): return "a key that no blocked one has used is always open"
+            if k[0] == "given" and (hit or own) and a != "new key": return "a given key is dead from the block on, whoever else has it"
             if k[0] == "friend":
                 x = sorted(o[1] for o in hit)
                 want = any(t <= now < t + (90 if n == 0 else 365) for n, t in enumerate(x))
@@ -77,9 +73,16 @@ def laws(hist, rng):
         for k in KEYS:
             for now in NOW:
                 if now >= o[1] and OPEN[answer(s, k, now)] > OPEN[answer(less, k, now)]: return "one more word never opens anything"
+    for a, (k, t, what, d) in enumerate(hist):                    # newcomers: the same account by another key, and silent friends of his
+        for k2 in KEYS:
+            for who in (a, 90):
+                more = work_out(ops + [("in", rng.choice((0.0, t, t + .02, t + 5)), who, k2)])
+                if any(OPEN[answer(more, x, now)] > OPEN[answer(s, x, now)] for x in KEYS for now in NOW): return "nothing that a newcomer does opens anything"
     if words:
         t = max(o[1] for o in words) + .001; opened = work_out(ops + [("open", t, None)])
         if any(answer(opened, k, t + .01) == "wait" for k in KEYS): return "'Open now' opens every public link"
+        g = work_out(ops + [("open", t, ("group", 1))])
+        if answer(g, ("group", 1), t + .01) != "in": return "V can let a group's members write again"
     for a in words:                                               # who has been told of can't come back by the same personal key
         k = hist[a[2]][0]
         if k[0] in ("given", "group") and any(answer(s, k, n) != "new key" for n in NOW): return "a used personal key is dead for good"

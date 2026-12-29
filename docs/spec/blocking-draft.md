@@ -1,12 +1,12 @@
 # Blocking: no key, no entry (draft)
 
-**Status: a draft, version 17, 2026-12-30, by the Stand-in, not yet attacked by orch. Nothing is built before an owner has said yes to it.** orch has said yes to version 16 (1dfbeea7, 8202496790). An owner likes it and asked for one more round of research. New: every copy of V's link is a key that can't be made up (3.1), so the door is there for public links only (3.4); the rule as a program with laws that it keeps (3.6, `rule.py`); what a stranger can do before V has answered, and the record for the police (3.7).
+**Status: a draft, version 18, 2026-12-30, by the Stand-in, with orch's cures (8203037604). Nothing is built before an owner has said yes to it.** orch on version 17: "the best version by far, and simpler than all before it", and yes to all of it once two holes are closed. They are: a silent second account no longer keeps a key alive, and V reads one line when a key dies that others have. New besides: every key that an account has used is closed with it, and the door's rule can be proven (3.6).
 
 **What an owner asked for** (2026-12-27 to 2026-12-29): a blocked person always knows it, within 30 minutes, and hears at once when it ends; the block holds on every device of the account, and new accounts are made hard; V is never asked about a new person, and nobody is kept silent; one permanent link; it works on **all systems**, and holds against a **changed app**, since the source is open.
 
 ## 1. The idea
 
-**Until version 16 we made Tom wait. Now he needs a key.** Every copy of V's link is a key of its own, which only V's devices can make. A made-up one opens nothing. The one that Tom has is dead from the moment V blocks him. So he doesn't come back by being patient or by having many computers: **somebody has to give him another key,** and V sees whose it was. The door that shuts for longer each time is left for keys that stand in public, where anybody can take one.
+**Until version 16 we made Tom wait. Now he needs a key.** Every copy of V's link is a key of its own, which only V's devices can make. A made-up one opens nothing. The one by which Tom came is dead from the moment V blocks him. So he doesn't come back by being patient or by having many computers: **somebody has to give him another key,** and V sees whose it was. The door that shuts for longer each time is left for keys that stand in public, where anybody can take one.
 
 **An office would look at a person's papers.** Without papers nobody can tell that two accounts are one person: Douceur, *The Sybil Attack* (IPTPS 2002). A device, an address, a name and an account's age can all be made up by somebody who changes the app.
 
@@ -18,7 +18,7 @@
 |---|---|---|
 | **1. The account** (section 2) | V's devices, by its key | the blocked account is refused on every device, for good, whatever app it uses |
 | **2. The list** (3.2) | the newcomer's own app | stops a new account on a device that V has blocked |
-| **3. The keys** (3.1, 3.3) | V's devices, and V's friends for people they send | let in whoever has one, at once. Tom's is dead from the block on, and each other one that he gets works once |
+| **3. The keys** (3.1, 3.3) | V's devices, and V's friends for people they send | let in whoever has one, at once. The one by which Tom came is dead from the block on, and each other one that he has or gets works once |
 | **4. The door** (3.4) | V's own devices, all alike, from what V did | for public links only: makes each comeback 12 times slower, whatever app, device or account it comes with |
 
 **Nobody has to be trusted.** The door is worked out by V's devices from V's own blocks, so a changed app of Tom's has nothing in it to change, no relay can let anybody in, and there's no list anywhere of who is who. *No chain of blocks is needed:* Bitcoin has to make strangers agree on one order of things. Here only V's own devices have to agree, and they do, since the order in which they hear of things doesn't matter.
@@ -27,9 +27,9 @@
 
 - **G1. Only the user blocks.** The app never blocks, declines, holds back or deletes anybody by itself, and no guess decides anything.
 - **G2. V is never asked about anybody,** and nobody who is in is kept silent: they write and ring as anybody. Whoever has a key that no pest has used comes in at once, always. *Who doesn't:* somebody with a key that a pest has used up, who reads how to get another one; a stranger by a public link while the door is shut; and somebody on a device that a blocked person used before.
-- **G3. Nobody is told that V has blocked somebody** but the blocked person and an app on a device of theirs. *What can be seen:* a stranger at a shut door sees that it's shut, not since when or how long. V can shut it by hand as well, and it says the same. Who has two shared links of one week can see that V's keys changed in between, as they do at a removal or a lost device too *(orch)*.
+- **G3. Nobody is told that V has blocked somebody** but the blocked person and an app on a device of theirs. *What can be seen:* a stranger at a shut door sees that it's shut, not since when or how long. V can shut it by hand as well, and it says the same. *Two people who have the same copy:* if one is in, and the other reads that it doesn't work any more, they can guess at a block *(orch)*. Who has two shared links of one week can see that V's keys changed in between, as they do at a removal or a lost device too *(orch)*.
 - **G4. Nobody learns who knows whom,** but what a friend tells V on purpose by an introduction, and by which copy of V's link somebody came (3.1). *The price of that (orch):* V learns that Max passed on what V had sent him. Max is told so when he gets it, and V's app shows it only at the question about Tom. A changed app of V's can read it always. And V learns nothing about anybody's devices, not even that two contacts share one.
-- **G5. If V has no public link, a blocked person comes back only by a key that somebody gives him:** once for each key of others that reaches him, once for each group that both are in, and twice a year for each friend of V's whom he fools. **With none of these, never,** with any app, any number of accounts, devices and computers. *(`keys.py`, a year: one key, one group and one friend make 4 comebacks; version 14 had 19.)*
+- **G5. If V has no public link, a blocked person comes back only by another key:** once for each copy that he has or gets *(orch: if V has sent him the link twice, by two apps, the second copy is still good)*, once for each group that both are in, and twice a year for each friend of V's whom he fools. **With none of these, never again,** with any app, any number of accounts, devices and computers. *(`keys.py`, a year: one key, one group and one friend make 4 comebacks; version 14 had 19.)*
   **By a public link** he comes 9 times in the first year, four of them in the first two weeks, and then once in two months; by working out the best moments 10 at most. Each comeback ends with one tap of V's. *Not in these numbers:* accounts that he let in as different people before the block, and comebacks that V blocks without saying that it's him again.
 - **G6. V's devices go to nobody whom V has blocked or hasn't answered,** so such a person doesn't learn V's address. *That V is there* a newcomer can see, as every contact can: their messages are acknowledged at once *(orch)*.
 - **G7. V's link stays the same.** A block doesn't change it.
@@ -102,9 +102,11 @@ It runs as any other claim (M1a §6.9): accepted, acknowledged, held under `P`. 
 - **V has one link, for everybody and for good:** to print, to put in a profile, to send on. Whoever opens it is V's contact as soon as their account is proven, without V doing anything. That is new: today such a link asks V each time (HLD §5.3, D11).
 - **It changes only** if V wants a new one, or if a device of V's is removed as stolen, since that device knows the link's seed (an owner's decision, M5a V5). Not at a block, not at a move to a new phone, not when a device leaves by itself.
 - What lies behind it is sealed anew once a day at a drawn time, for everybody, always.
-- **Every copy is a key.** Whenever V taps "Share my link", the app writes a word of 16 B into it that only V's devices can make: `tag = keyed_hash(derive_key(KEY, a secret of V's account), kind ‖ device ‖ n)[..12]`, and before it `kind ‖ device ‖ n` (4 B) under a mask from the tag. So every device of V's reads from the word which copy it is, without a list, also after a restore from the words alone, and nobody else can tell anything from it. For V it's one link: all copies work for good, there's nothing to choose but "to somebody" or "in public" *(or by the app that V shares into, if the system says so)*, and nothing to keep in order.
+- **Every copy is a key.** Whenever V shares the link, the app writes a word of 16 B into it that only V's devices can make: 2 bits for the kind and 30 bits drawn at random, under a mask, and a tag of 12 B: `tag = keyed_hash(derive_key(KEY_TAG, a secret of V's account), the 4 bytes)[..12]`, `mask = keyed_hash(derive_key(KEY_MASK, the same secret), tag)[..4]` *(orch: two separate keys; and drawn, not counted, since a device that is restored from the words alone doesn't know how far it had counted. That any two of 1 000 copies are alike has a chance of 0.05 %)*. So every device of V's knows a real one and its kind without any list, also after such a restore, and nobody else can tell anything from it. For V it's one link: all copies work for good, and there's nothing to keep in order.
+  - **To somebody or in public?** What V sends in a chat or by another app is to somebody. What is printed, saved as a picture or copied for a profile is public from the start *(orch)*, and V reads so there. The code on V's screen, for somebody who stands beside V, is a new one each time.
+  - **What V reads about a copy later:** the day and the app by which it was shared, if the system says so, and the name, if it was sent in Hushpeer or if V has written one beside it, which nobody has to. It stands in an op, `LinkShared`, so all of V's devices have it. After a restore from the words alone it only says "a link that you shared before".
   - **A made-up word opens nothing,** nor does a link without one. **Every link has a real key from the very first one that any app makes** *(not random bytes as in version 16: those would have had to be let in for ever, and Tom would come by them)*.
-  - **A dead key and a made-up one get the same answer:** "This link doesn't work any more. Ask whoever gave it to you for a new one." So nobody learns from it that somebody was blocked.
+  - **A dead key and a made-up one get the same answer,** in the same time: "This link doesn't work any more. Ask whoever gave it to you for a new one." So nobody learns from it that somebody was blocked.
   - **Max is told when he gets it,** in the text that the app sends along: "This link is yours. If you pass it on, *V* can see that." *(orch: it isn't enough to tell whoever opens a link, since Max is the one who is shown.)*
   - **V's app shows by which copy somebody came only at the question "Does this one keep coming back?",** never at an ordinary newcomer *(orch)*.
   - **Tags:** four for keys, chosen by a secret of V's and written into the copy, so that a flood with one copy hits a quarter of the others *(orch)*. Introductions have two of their own (3.3).
@@ -143,27 +145,34 @@ It runs as any other claim (M1a §6.9): accepted, acknowledged, held under `P`. 
 
 ### 3.4 When a pest has used a key
 
-**Only V's word counts** *(orch, in place of every block: people block a rude seller now and then)*. At a block of somebody who came by V's link, below the button: "**Does this one keep coming back?**" It's the same as "This is Tom" (3.5). A plain block does one thing: a key that V gave to somebody and that nobody but the blocked one has used is dead. That is nearly always Tom's own, so **his first comeback with the link that he has fails, without any tap but the block.**
+**A block closes the key by which the blocked one came, whoever else has it. That's the whole rule for keys that V has given to somebody.** No question, no exception, and so nothing that Tom could use. *(In version 17 a key stayed alive if somebody else had come by it. orch let in a second account of Tom's that says nothing, and then came back 57 times in 57 days. orch's cure was to count only those to whom V has written. This one needs no such count, and `rule.py` has it as a law: nothing that a newcomer does opens anything.)* If one account has come by two keys, both are closed *(Stand-in)*.
 
-| The key by which he came | What happens to it at V's word | Who else is hit |
+- **If others have come by the same copy,** or V has sent it to a group chat, V reads one line at the block: "The link that you shared on *3 January, by WhatsApp,* stops working. Send a new one?" *(orch)* Else V reads nothing: it was his own.
+- **And "Send these back as well?"** with those who came by the same copy and to whom V has written fewer than 3 messages, ticked; the others stand below, not ticked. They aren't blocked, and need another key. So accounts that Tom let in beforehand go in the same tap.
+
+**For the other three kinds of key only V's word counts** *(orch: people block a rude seller now and then, and that must not shut anything for others)*. At a block of somebody who came by one: "**Does this one keep coming back?**" It's the same as "This is Tom" (3.5).
+
+| The key by which he came | What happens to it | Who else is hit |
 |---|---|---|
-| **given by V to somebody** | dead for good. V reads "He came by the link that you sent to *Max* on 3 January", and can send Max a new one with a tap | whoever has a copy of it and hasn't come yet: asks Max |
-| **a common group** | whoever V has never written to alone can't write to V alone, whenever they joined *(orch)*. In the group they stand as ever, and V can write to them | new members, until V writes |
-| **a friend's introduction** | that friend's introductions don't count for 90 days, and for a year from the second time on. V can tell the friend with a tap, and needn't | who is sent by that friend meanwhile |
-| **a public copy** | leads through the door. "He looks here. A new link would bring him straight back." *(orch: 315 times a year, if V shared a new one there each time)* | strangers by this copy, while the door is shut |
+| **given by V to somebody** | dead for good, at any block. V can send Max a new one with a tap | whoever has a copy of it and hasn't come yet: asks Max |
+| **a common group** | at V's word: whoever V has never written to alone can't write to V alone, whenever they joined *(orch)*. In the group they stand as ever, V can write to them, and there's "Let members write to me again" *(orch: V may be the one who runs the group)* | new members, until V writes or opens it |
+| **a friend's introduction** | at V's word: that friend's introductions don't count for 90 days, and for a year from the second time on. V can tell the friend with a tap, and needn't | who is sent by that friend meanwhile |
+| **a public copy** | at V's word: leads through the door. "He looks here. A new link would bring him straight back." *(orch: 315 times a year, if V shared a new one there each time)* | strangers by a public copy that he has used, while the door is shut |
 
-*A given copy that V has pasted in public by hand* dies as well. At that moment V reads "4 others came by it. Does it stand somewhere public?", and one tap makes it a public one.
+*A given copy that V has pasted in public by hand:* V reads "4 others came by it", and one tap makes it a public one.
 
-**The door, for public copies that he has used.** `w` is how long it was shut last. When V says the word of somebody who came by a public copy after the last rise:
+**The door, for public copies that he has used.** Each word of V's shuts it for a time of its own:
 
-> `w = clamp(12 · w · ½^(days since V's last word / 30), 2 hours, 60 days)`, and the door is shut until `w` from now on.
+> **`w` = 12 times the longest `w` of all words after which this account came, each halved for every 30 days since;** at least 2 hours, at most 60 days. Words after which it didn't come, since it was there already, count once and not 12 times. The door is shut while any of these times runs, and "Open now" ends them all.
 
-So 2 hours, a day, 12 days, 60 days. A word about somebody who came before the last rise doesn't raise it, but it shuts for `w` from then, and the quiet days begin anew *(Stand-in, `rule.py`: in version 16 one more word could open the door a little sooner)*.
+So 2 hours, a day, 12 days, 60 days, for a Tom who comes back each time. Three accounts of his that V sweeps out in one go count as one comeback.
+
+*(Stand-in: version 17 kept one `w` and a "last rise". That did the same for everything that we had tried, but in rare orders one more word opened the door a little sooner. Written like this it can't, and that can be proven, 3.6.)*
 
 - **It is worked out, not kept,** from ops that V's devices have anyway: who came by which key, and of whom V said what, in the order of their times. So all have the same, after a restore as well, and an unblock takes its part away again.
 - **A device that comes on reads its mail before it lets strangers in.** If it can't reach a mailbox, it does so after an hour. 9 comebacks with two devices, 10 at most, in place of 16 (`ways.py`, 6).
 - **A clock that runs ahead** *(orch)*: the first device of V's that gets an op from the future writes down when that was, in an op of its own, and the earliest such time counts on all.
-- **Accounts that he let in beforehand:** in the question at a block stands: "And send 5 others back who came by the same key," for those to whom V has written fewer than 3 messages, ticked; the others stand below, not ticked. **The second time that somebody V had talked with turns out to be him,** V is offered to send back everybody who has come by that key. They aren't blocked, and need another one.
+- **Accounts that he let in beforehand by a public copy** stand in the question as well, as above. *(With 5, 10 and 20 silent ones that V doesn't sweep he comes 14, 19 and 29 times in the first year in place of 9.)* **The second time that somebody V had talked with turns out to be him,** V is offered to send back everybody who has come by that key. They aren't blocked, and need another one.
 - **While the door remembers** (`w` halved down to not less than 2 hours), strangers come in one by one, `w` apart, a day at most.
 - **Never more than 20 by one public copy whom V hasn't answered** (`PLAIN_PLACES`). When a 21st comes, the one who has been silent longest goes back, without a word to V *(orch)*. 20 in a day in all by a public copy (`PLAIN_A_DAY`), drawn from those who wait.
 - **Who waits** has a place with V's devices, 256 of them, a few hundred bytes each. A draw by a secret of V's devices decides who keeps one, and at an opening who comes in. The winner gets "you're in" by an anchor ("take it there", section 4); nobody has to come back to look. *orch tried to bend the draw:* with half of those waiting Tom gets 50 to 51 %.
@@ -211,21 +220,25 @@ One tap on a contact puts the account into the record of somebody who is blocked
 **`rule.py` is the whole rule in 40 lines,** without a state of its own: from the ops to "in", "wait" or "new key" for each key. The product is compared with it. These hold on all histories with one or two people, a third of those with three, and 42 000 with up to eight (about 228 000):
 
 1. Any order of the ops, also twice, gives the same answer on every device.
-2. **A key that no pest has used is always open.** A plain block closes none that others have used.
-3. Only a public link ever makes anybody wait, and nobody longer than 60 days after V's last word.
-4. **One more word of V's never opens anything.**
-5. Taking a word back leaves nothing of it.
-6. A used personal key is dead for good. A friend rests 90 days, and a year from the second time on.
-7. "Open now" opens every public link.
+2. **A key that no blocked person has used is always open.**
+3. **A given key by which a blocked person came is dead,** whoever else has it.
+4. **Nothing that a newcomer does opens anything:** no second account, no second key *(orch)*.
+5. **One more word of V's never opens anything.**
+6. Taking a word back leaves nothing of it.
+7. Only a public link ever makes anybody wait, and nobody longer than 60 days after V's last word.
+8. A friend rests 90 days, and a year from the second time on.
+9. "Open now" opens every public link, and "Let members write to me again" a group.
 
-*The check was checked:* ten mistakes put into the rule on purpose, one of them version 16's own, are all found.
+**4 and 5 are also proven, for any number of people and words.** Each `w` is the largest of some terms, and each term grows with the `w` before it. A further word only adds terms, and coming later only makes a 1 into a 12. So, going through the words in the order of their times, no `w` ever gets smaller by either, and the door is shut at least whenever it was before.
+
+*The check was checked:* twelve mistakes put into the rule on purpose are all found, and version 17's rule breaks three of these laws. **orch's attack, 57 comebacks in 57 days: none now.** The best that Tom gets out of a public copy by working out his moments, in 4 000 ways of timing: 9 times in a year, no more than by coming whenever he can.
 
 ### 3.7 Before V has answered, and afterwards
 
 **A first message can't hurt.** From somebody who came by V's link and whom V hasn't answered yet:
 
 - it arrives and rings as any other. **Pictures and link previews are covered** until V taps them, for everybody, always, on V's device alone. *(Bumble blurs what its program takes for a nude picture. Ours needs no program that looks at pictures.)*
-- **three calls an hour,** and 30 messages a day *(for the owner: a limit nobody honest should notice; not the quiet start of version 4)*.
+- **three calls an hour,** and 30 messages a day. The fourth call rings on their side as one that nobody picks up *(orch: or the limit would tell them that they haven't been answered)* *(for the owner: a limit nobody honest should notice; not the quiet start of version 4)*.
 - **"Block" stands on the ringing screen itself** and on the notification, so V doesn't have to open the chat.
 
 **The record.** All that belongs to one blocked person stands in one place on V's devices: the accounts, when each came and by which key, the messages and calls. V can keep it when blocking (ticked), and hand it on as a file: for the police, a lawyer, a friend. People who are being pestered need that, and blocking takes it from them elsewhere (Goyal and others, CHI 2022, arXiv 2202.11168, on what they need for a report). *It proves nothing by itself: V's device could have written it. It says so.*
@@ -277,9 +290,10 @@ One tap on a contact puts the account into the record of somebody who is blocked
 |---|---|
 | The blocked account, any device, any app, also years later | refused, told |
 | Tom's new account on a device V has blocked, original app | stopped, told |
-| Tom's new account, any app, with the link that he had | the key is dead |
+| Tom's new account, any app, with the link by which he came | the key is dead, however many accounts he let in by it |
+| … with a second copy that he had beforehand | in, once |
 | … with a link without a key, or a made-up one | opens nothing |
-| … with a key that V gave to somebody else | in, once. Then that key is dead, and V knows whose it was |
+| … with a key that V gave to somebody else | in, once. Then that key is dead, and V sees which copy it was |
 | … sent by a friend of V's whom he fools | in, twice a year for each friend, with that friend's name |
 | … from a group that both are in | in, once for each group |
 | … by a public copy | in, and each time the door shuts 12 times as long |
@@ -291,7 +305,7 @@ One tap on a contact puts the account into the record of somebody who is blocked
 ## 7. What it can't do
 
 - **Know a new person at a public link.** There he comes in like any stranger, and at each opening it may be his account again. With 1 000 accounts waiting he is drawn nearly every time. He gains nothing by it, but strangers need a key from somebody then. "Open now" is V's answer.
-- **Stop somebody whom others help.** A friend who is fooled, or a person who hands him V's link, lets him in once. V sees who it was.
+- **Stop somebody whom others help.** A friend who is fooled, or a person who hands him V's link, lets him in once. V sees which copy it was.
 - **Keys that he collects:** ten made-up people who each ask V for the link have ten keys, and each is worth one comeback. The word at "Share" is all there is against it: "Give it to people you know." *(orch)*
 - **Keys and groups that he uses up for others.** One comeback costs whoever holds the same key a new one. Nobody loses their place in a group *(orch)*.
 - **An account that V has already answered stays,** also when Tom has let in several as different people before V noticed the first. Those who came as strangers stand in the question at the block, not ticked, one tap each, and are marked as new (3.5).
@@ -315,12 +329,12 @@ One tap on a contact puts the account into the record of somebody who is blocked
 
 **Constants, for HLD §17, proposals for the owner:** `MARK_SLOTS` 128 of 8 B, `MARK_FOR` 2 years, `LINKS_A_DAY` 10, `DOOR_FIRST` 2 hours, `DOOR_FACTOR` 12, `DOOR_MAX` 60 days (an hour for a link that many strangers use), `DOOR_HALF` 30 days, `DOOR_PLACES` 256, `CALLS_UNANSWERED` 3 an hour, `TEXTS_UNANSWERED` 30 a day, `PLAIN_PLACES` 20, `PLAIN_A_DAY` 20, `INTRO_FOR` 7 days, `INTRO_A_DAY` 10, `INTRO_REST` 90 days and a year, `KEY_TAGS` 4, `NEW_LINE_FOR` 90 days after a block and 30 for each newcomer, `TAKE_THERE_EVERY` one try for each address in 10 minutes, `BLOCKED_BY_LISTEN_MAX` 32, `BLOCKED_BY_LISTEN` 365 days, `BLOCK_TOLD_FOR` 30 days. `INVITE_BUNDLE_MAX` grows by 1 KB for the personal link, which has no DHT items.
 
-**Wire:** content types for the notice, the marks, the list and the introduction; a place for an introduction's word in the link; how somebody came in (`ContactAdded`), and sync ops for the switches, for the door shut or opened by hand, for a time heard from the future and for who waits; the answer "not before" and "you're in"; a sync op for `blocked_by`; `S`, the marks and who was told in the `Block` op; the list behind the personal link; the mark "held" in `Register`; a frame to an anchor, "take it there"; the content of the unblock object. Each with vectors, a round-trip test and a fuzz target.
+**Wire:** content types for the notice, the marks, the list and the introduction; the word in the link, for keys and introductions; the op `LinkShared`; how somebody came in (`ContactAdded`), and sync ops for the switches, for the door shut or opened by hand, for a group's members let in again, for a time heard from the future and for who waits; the answer "not before" and "you're in"; a sync op for `blocked_by`; `S`, the marks and who was told in the `Block` op; the list behind the personal link; the mark "held" in `Register`; a frame to an anchor, "take it there"; the content of the unblock object. Each with vectors, a round-trip test and a fuzz target.
 
 **Tests that have to be there:**
 
 - **Introductions,** with a changed app played by the test: a word used twice, after 7 days, for another V, made up; an introduction in the name of another friend, by a blocked one, by one V never wrote to; the introduction later than the newcomer; two devices of V's.
-- **The keys:** made up, taken out, changed by one bit, of another V, after a restore from the words alone; two of V's devices that share at the same moment; a dead one and a made-up one get the same answer, byte for byte and in the same time; no two links can be told apart by what they are; the product against `rule.py` over random ops on three devices.
+- **The keys:** made up, taken out, changed by one bit, of another V, after a restore from the words alone; two of V's devices that share at the same moment; a dead one and a made-up one get the same answer, byte for byte and in the same time; no two links can be told apart by what they are; the product against `rule.py` over random ops on three devices; orch's attack with silent accounts, on one device and on two.
 - **The door:** the constants against `turnstile.py`; the same door on three devices with the ops in any order, twice, after a restore, after an unblock; a changed app that comes as often as it can from many accounts, over 400 days of the simulator, 10 times a year at most by one way; a year of everyday blocks, and the door never shuts; 200 requests to the link's tag while V is offline, and an introduced one comes through; nobody introduced ever waits; the clock of a device of V's set back and forward; more than 256 waiting; no name of somebody who waits is shown or logged.
 - **The link stays the same** over blocks, unblocks, a move to a new phone, a device that leaves, a restore. After a device removed as stolen it is a new one.
 - **"This is Tom"** on a contact and on somebody not proven yet: blocked, told, one record, its devices on the list; undone for Ben alone, Tom hears nothing.
@@ -371,7 +385,7 @@ One tap on a contact puts the account into the record of somebody who is blocked
 
 ## 10. The order, and what is open
 
-**All in one step** *(Stand-in, for orch to attack: two steps made sense since the numbers for the ways rested on how people come. With keys they hardly do: without a public link there's no door at all. And a link that is given away without a real key could never be made to have one.)*
+**All in one step.** *(The Stand-in, and orch agrees: a link that is given away without a real key would have to be let in for good.)*
 
 **Open:**
 
