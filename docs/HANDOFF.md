@@ -637,6 +637,12 @@ The mobile renderer passes the surface configuration required by the locked vers
 
 ## Next action
 
+**What the user wrote goes before old manifests and prekey records (orch's implementor, 2026-12-29; for train 4, not gated).** Spec M1b §6.7. No wire change, no migration.
+- **What was wrong:** in the small M10 run a contact's message took 34 s to the restored device. It lay behind 159 bundles of the contact's own manifests and prekey records, which nobody acknowledges, on a link that gives 8 bundles a second. By the code a contact of years has up to about 80 of them.
+- **What it does now:** the bundles to one contact are built in four groups: a setup, a manifest that its device lacks and a notice, what the user wrote, the rest. Rows of other contacts keep their places.
+- **Where:** `build_pending` and `users_first` in `hp-node` `engine.rs`. **Test:** `what_the_user_wrote_is_built_before_manifests_and_prekeys_that_a_contact_has`; it failed before, and passes on 15bf5b62 with this change (Windows, release).
+- **Not run yet:** anything on 46436867, the whole of `hp-node`, clippy.
+
 **Train 4, being joined on `orch/train-4` (orch, 2026-12-29; not built or gated as a whole yet).** Lands on `main` after the full gate on Windows and Linux. **Every store must be made anew** (table `past_anchor`).
 - **In it:** only the devices of a meeting are waited for (`orch/met-devices`); paces for `Interest` and `AckOffer` (`claude/review-interest`); a process that ends with a node in it (`claude/exit-crash`); the M5a report for M1 to M9 (`claude/m5a-report`); **the address leak** (`claude/review-collect`, M4 §6.1): whoever had an open invite's link could announce themselves as a holder of its tag, and the inviter's device came to them and showed its address. Now a device asks for holders only under the tags of its own standing set, and goes back to its own past anchors for the rest.
 - **The room a full disk gets** (`claude/m5a-relay-room`) is in it as well: what strangers left makes way, and the end of a process waits for it.

@@ -58,7 +58,7 @@ const NOTICES_LOW: usize = NOTICES_MAX / 2;
 const NOTICE_AGAIN_MS: u64 = BEACON_ACK_WAIT.as_millis() as u64;
 const NOTICE_AGAIN_MAX_MS: u64 = 3_600_000;
 /// The outbox kind of a notice (0 to 3: `main_v2.sql`; 4: `KIND_AKS_UPDATE`).
-const KIND_NOTICE: u8 = 5;
+pub(super) const KIND_NOTICE: u8 = 5;
 
 /// The secrets shared with the contacts, and the keys made of them, in the same order.
 struct Keys {
