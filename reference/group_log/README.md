@@ -23,6 +23,8 @@ The model has no cryptography:
 | `explore.py` | Random histories with partitions, rogue devices and random arrival orders. It checks the readings against each other and against invariants, and shrinks the first example of each kind. |
 | `draft.py` | The rules of the first spec draft, `docs/spec/M5b-groups.md` §6.3 on `claude/m5b-draft` at 6018dad6: the walk by rank, the table of step 4, the restart of step 5 and the effects of step 6. The choices the draft leaves open are `DReadings`. |
 | `draft_cases.py` | The shortest history for each open spot of the draft (16 cases). |
+| `walk.py`, `walk_cases.py`, `walk_explore.py` | Orch's first proposal (a walk with a list of void ones). Kept as a record: its rule 2 is wrong in principle (`docs/reports/M5b-levels.md`). |
+| `levels.py`, `levels_cases.py` (15), `levels_explore.py` | Orch's second proposal (levels, then each target by itself), solved as equations, with the fixes as `LReadings`. |
 | `draft_explore.py` | Random histories against the draft: forks from an early point, two devices for each account, late operations from devices that lost a right, transfers with `Seen` and `Accept`. |
 
 ```
