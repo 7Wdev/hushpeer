@@ -1076,7 +1076,7 @@ The device that posts is the one that made the change; the weekly post is made b
 - settings;
 - the `manifest_floor` (the newest own manifest version, M1a §0.4, C5).
 
-If the contacts do not fit, the newest-active contacts are kept and the blob says how many were left out. No messages, no sessions, no device keys, no `root_seed`.
+If the contacts do not fit, the newest-active contacts are kept and the blob says how many were left out. A contact is as active as the last message in its chat that the user sees (a text, a reply, a text with a preview, or an edit shown in place of a message that is not here), or else as recent as its adding. What a device sends to every contact by itself, like a new address key set, does not count: it would put all of them level *(corrected 2026-12-29)*. No messages, no sessions, no device keys, no `root_seed`.
 
 **Padding.** Before sealing, the blob is padded with zero bytes to the next multiple of `BACKUP_V2_STEP` (16 KiB). A mailbox then sees the contact count only to within about 40 contacts (16 KiB at about 400 B each), not exactly, week after week.
 
