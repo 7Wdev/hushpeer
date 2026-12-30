@@ -600,7 +600,7 @@ class Harness:
         EK_A = setup[7:39]
         ct_s = setup[39:39 + CT_S_LEN]                       # 39..5592
         ct_d = setup[5592:6712]
-        elen = 64 if mode == 1 else 16 + 2168
+        elen = 64 if mode == 1 else 16 + 1232 + REQUEST_BODY_LEN     # tag || dev_id || DIK_A || body
         E = setup[6712:6712 + elen]
         F = setup[6712 + elen:]
         assert len(F) == ENVELOPE_LEN

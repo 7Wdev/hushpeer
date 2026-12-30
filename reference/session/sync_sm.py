@@ -117,6 +117,20 @@ class Device:
             self.pending.setdefault(d, set()).add((kind, key))
         return op
 
+    def say_came(self, key, val, counter, now):
+        """A Came under the counter that this device knew when the account came (M5c-layouts s.4 at
+        e11e4680): not a new one, so the id may be below others of this device, shared by several
+        Cames, or that of another op of it. The clock doesn't move."""
+        assert counter <= max(1, self.clock)
+        counter = max(1, counter)        # READING: a device that knew no op yet says 1 (M5a: counter >= 1)
+        op = ("op", K_CAME, key, counter, self.dev, val)
+        out = self._apply(None, op, now, local=True)
+        assert not out
+        if (K_CAME, key) in self.lww and self.lww[(K_CAME, key)]["id"] == (counter, self.dev):
+            for d in self.manifest - {self.dev}:
+                self.pending.setdefault(d, set()).add((K_CAME, key))
+        return op
+
     def set_aks(self, mv, av, set318, now):
         return self.make(W.K_AKS, self.acct, (mv, av, set318), now)
 

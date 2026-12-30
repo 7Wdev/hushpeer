@@ -2,7 +2,13 @@
 HeardAhead): random histories with three own devices over links that lose and reorder, then quiet
 days with repair, as sync_fuzz.py does for kinds 1 to 20.
 
-    python sync_m5c_fuzz.py SEEDS [long] [cap N] [tomb DAYS]
+    python sync_m5c_fuzz.py SEEDS [long] [cap N] [tomb DAYS] [newids] [camesfirst]
+
+Came ids (M5c-layouts s.4 at e11e4680): a Came's counter is the highest that its device knew when
+the account came, not a new one. A request stands as a claim on the device that took it, with the
+time and the clock of when it came; the Cames are said when the account is proven (ContactAdded),
+or at a block of it, maybe days later, maybe twice; a claim may lapse. "newids": the old way, each
+Came a new op said at once.
 
 "tomb DAYS" sets SYNC_TOMBSTONE to that many days (90 in the spec), so that removals and block
 pairs shrink within ordinary histories, and Came rows that only their key keeps come up; the fresh
@@ -37,6 +43,7 @@ OTHERS = [bytes([0x60 + i]) * 32 for i in range(2)]      # accounts that blocked
 OWN = b"\x99" * 32
 TAGS = [bytes([0x40]) * 8, bytes([0x41]) * 8]           # 0: the personal link, 1: a one-time link
 GROUP = bytes([0x77]) * 32
+CAMES_FIRST = "camesfirst" in sys.argv
 
 
 def came_key(acct, at, way, r):
@@ -45,7 +52,7 @@ def came_key(acct, at, way, r):
     return W.key_bytes(23, acct, at, way, by)
 
 
-def history(seed, steps=30, loss=0.3, long=False, cap=2):
+def history(seed, steps=30, loss=0.3, long=False, cap=2, newids=False, snap_at=None):
     r = random.Random(seed)
     ids = [bytes([0xA0 + i]) * 16 for i in range(3)]
     ds = {i: Device(i.hex()[:2], i, OWN, b"\x07" * 32, ids) for i in ids}
@@ -76,23 +83,66 @@ def history(seed, steps=30, loss=0.3, long=False, cap=2):
         made.append(op)
         return op
 
+    def say(d, key, counter):
+        op = d.say_came(key, ("came",), counter, now)
+        made.append(op)
+        if r.random() < 0.15:                            # said twice (at proof and at a block): one
+            made.append(d.say_came(key, ("came",), counter, now))
+
+    claims = {i: {} for i in ids}                         # device -> account -> [(Came key, clock)]
+    snap = None
+
+    def came(d, a, way):
+        key = came_key(a, now, way, r)
+        if newids:
+            mk(d, 23, key, ("came",))
+        else:
+            claims[d.dev].setdefault(a, []).append((key, d.clock))
+
+    def prove(d, a):
+        for key, c in claims[d.dev].pop(a, []):
+            say(d, key, c)
+
     bb = {a: [0, None] for a in OTHERS}                    # BlockedBy: s_id number, state
-    for _ in range(steps):
+    for step in range(steps):
+        if step == snap_at:
+            snap = [d0._rebuild(k, key) for (k, key) in sorted(ds[ids[0]].lww) if k in (K_CAME, K_MARK)
+                    for d0 in [ds[ids[0]]]]
         now += r.choice(gaps)
         d = ds[r.choice(ids)]
         a = r.choice(ACC)
         contact, blocked = (1, a) in d.lww, d.blocked(a)
         k = r.choice(["add", "add", "remove", "block", "unblock", "mark", "answered", "shared", "opened",
-                      "list", "blocked_by", "link", "unlink", "came_again"])
-        if k == "add" and not contact and not blocked:
+                      "list", "blocked_by", "link", "unlink", "came_again", "request", "prove", "lapse"])
+        if k == "add" and not contact and not blocked:      # comes and is proven at once
+            if newids:
+                mk(d, 1, a, "c")
+                mk(d, 23, came_key(a, now, r.choice((1, 1, 2, 3, 4)), r), ("came",))
+            else:
+                came(d, a, r.choice((1, 1, 2, 3, 4)))
+                mk(d, 1, a, "c")
+                prove(d, a)
+        elif k == "request" and not contact and not blocked and not newids:   # a claim, proven later
+            came(d, a, r.choice((1, 2, 3, 4)))
+        elif k == "prove" and claims[d.dev].get(a) and not contact and not blocked:
             mk(d, 1, a, "c")
-            mk(d, 23, came_key(a, now, r.choice((1, 1, 2, 3, 4)), r), ("came",))
+            prove(d, a)
+        elif k == "lapse" and claims[d.dev].get(a):
+            claims[d.dev].pop(a)
         elif k == "came_again" and contact:                  # another device lets it in as well
-            mk(d, 23, came_key(a, now, r.choice((1, 2)), r), ("came",))
+            if newids:
+                mk(d, 23, came_key(a, now, r.choice((1, 2)), r), ("came",))
+            else:
+                say(d, came_key(a, now, r.choice((1, 2)), r), d.clock)
         elif k == "remove" and contact:
             mk(d, 4, a, None)
         elif k == "block" and not blocked:
+            # the claim's Cames after the Block: said before it they find nothing that keeps
+            # their account and are dropped on the device itself (CAMES_FIRST shows it)
+            if CAMES_FIRST:
+                prove(d, a)
             mk(d, 5, a, ("b",))
+            prove(d, a)
         elif k == "unblock" and blocked:
             made.extend(d.unblock(a, now))
         elif k == "mark" and (contact or blocked):
@@ -140,7 +190,7 @@ def history(seed, steps=30, loss=0.3, long=False, cap=2):
             if h % 24 == 0:
                 post(x, ds[x].trigger(now, "daily"))
         deliver(False)
-    return ds, made, now, log, r
+    return ds, made, now, log, r, snap
 
 
 def rows(d):
@@ -178,8 +228,45 @@ def oracle(made, now, r, cap):
     return f
 
 
-def check(seed, steps, long=False, cap=2, tomb=None):
-    ds, made, now, log, r = history(seed, steps, long=long, cap=cap)
+def merge_backup(ds, snap, now):
+    """An older backup's section 11 (device 0's Came and Mark rows at a step of the history) merged
+    into device 2 at the end: none of its rows may go, and after a repair all agree again."""
+    devs = list(ds.values())
+    d2 = devs[2]
+    before = {(k, key) for (k, key) in d2.lww if k in (K_CAME, K_MARK)}
+    order = snap[:]
+    random.Random(len(snap)).shuffle(order)
+    for op in order:
+        d2._apply(None, op, now, local=True)
+    bad = []
+    if not before <= {(k, key) for (k, key) in d2.lww if k in (K_CAME, K_MARK)}:
+        bad.append("a backup merge took a Came or Mark row")
+    wire = []
+    ids = list(ds)
+    for x in ids:
+        for y in ids:
+            if x != y:
+                wire += [(o[0], x, o[1]) for o in ds[x].link_up(y, now)]
+    for h in range(24 * 3):
+        now += H
+        for x in ids:
+            wire += [(o[0], x, o[1]) for o in ds[x].tick(now)]
+            if h % 24 == 0:
+                wire += [(o[0], x, o[1]) for o in ds[x].trigger(now, "daily")]
+        n = 0
+        while wire:
+            n += 1
+            assert n < 40000
+            to, frm, it = wire.pop(0)
+            wire += [(o[0], to, o[1]) for o in ds[to].recv(frm, it, now)]
+    if len({tuple(rows(d)) for d in devs}) > 1:
+        bad.append("rows differ after a backup merge and a repair")
+    return bad
+
+
+def check(seed, steps, long=False, cap=2, tomb=None, newids=False):
+    ds, made, now, log, r, snap = history(seed, steps, long=long, cap=cap, newids=newids,
+                                          snap_at=steps // 2)
     devs = list(ds.values())
     bad = []
     if len({tuple(rows(d)) for d in devs}) > 1:
@@ -199,7 +286,20 @@ def check(seed, steps, long=False, cap=2, tomb=None):
         for kinds, what in (((25,), "25"), ((2, 3), "2 and 3")):
             if [x for x in rows(f) if x[0] in kinds] != [x for x in rows(devs[0]) if x[0] in kinds]:
                 bad.append(f"(M5a's orphan rule: a fresh device has other rows of kinds {what})")
-    return bad, ds, made, log
+    # no Came that its account keeps is missing (a removal, a cut or an old id took none)
+    for d in devs:
+        for op in made:
+            if op[1] == K_CAME and d._lives(K_CAME, op[2]) is True and (K_CAME, op[2]) not in d.lww:
+                bad.append("a Came that its account keeps is missing")
+                break
+    ids_of = {}
+    for op in made:
+        ids_of.setdefault((op[3], op[4]), set()).add((op[1], op[2]))
+    stats = {"cames": sum(op[1] == K_CAME for op in made),
+             "id_shared": sum(1 for v in ids_of.values() if len(v) > 1)}
+    if snap is not None:
+        bad += merge_backup(ds, snap, now)
+    return bad, ds, made, log, stats
 
 
 def main():
@@ -209,10 +309,13 @@ def main():
     tomb = int(sys.argv[sys.argv.index("tomb") + 1]) if "tomb" in sys.argv else None
     if tomb is not None:
         W.SYNC_TOMBSTONE_MS = tomb * DAY
-    res, first, m5c_rows, key_only = {}, {}, 0, 0
+    newids = "newids" in sys.argv
+    res, first, m5c_rows, key_only, st = {}, {}, 0, 0, {"cames": 0, "id_shared": 0}
     for s in range(n):
         for steps in (8, 20, 40):
-            bad, ds, made, _ = check(s, steps, long, cap, tomb)
+            bad, ds, made, _, stats = check(s, steps, long, cap, tomb, newids)
+            for k in st:
+                st[k] += stats[k]
             d0 = next(iter(ds.values()))
             m5c_rows += sum(1 for (k, _) in d0.lww if k >= 23)
             key_only += sum(1 for (k, key) in d0.lww if k == K_CAME and d0._lives(k, key) == "key")
@@ -221,7 +324,8 @@ def main():
                 first.setdefault(b, (s, steps))
     print(f"{n} seeds x 3 lengths{' (long)' if long else ''}, cap {cap}"
           f"{f', tombstone {tomb} days' if tomb else ''}: {m5c_rows} M5c rows at the end, {key_only} Came rows "
-          f"kept by their key alone")
+          f"kept by their key alone; {st['cames']} Cames said, {st['id_shared']} ids that two or more ops share"
+          f"{' (newids)' if newids else ''}")
     for b, c in sorted(res.items()):
         print(f"  {b}: {c} (first: seed {first[b][0]}, {first[b][1]} steps)")
     if not any(not b.startswith("(") for b in res):
