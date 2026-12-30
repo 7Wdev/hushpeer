@@ -1133,7 +1133,7 @@ pub(crate) fn first_changed(prev: Option<&[[u8; 8]]>, new: &[[u8; 8]]) -> usize 
 const BLOCK_SOURCE_CONTACT: u8 = 1;
 
 /// M4 §6.3: fragment indexes whose ack commitments are looked up for a sent request (a request
-/// is 24 fragments since M4c, 13 before; an index beyond the last finds nothing).
+/// is 25 fragments, M1b §6.4; an index beyond the last finds nothing).
 const REQUEST_FRAGMENTS_CHECKED: u8 = 32;
 
 /// M4 §6.4: how often a pending (batched) address-key-set rotation is checked.

@@ -170,8 +170,23 @@ impl<D: DhtApi> Actor<D> {
         if let Some(h) = self.early_hello(&peer) {
             let valid = relay_id::verify_hello(&h, &peer, relay_id::week_of(now_ms() / 1000), self.cfg.pow_bits);
             if self.past.checked(&peer, valid) {
-                self.tell_anchor_links();
+                self.back_at(&peer);
             }
+        }
+    }
+
+    /// `peer`, an anchor of before, is on a link and has shown that it is a relay. What waits there is for
+    /// the clients of its tags, and since its last start this device has another node key. So it
+    /// registers there at once, and doesn't wait until its search for anchors is over.
+    pub(super) fn back_at(&mut self, peer: &NodeId) {
+        self.tell_anchor_links();
+        let links: Vec<LinkId> = self.netlinks.iter().filter(|(id, n)| n.peer == *peer && !self.anchors.iter().any(|a| a.link == **id)).map(|(id, _)| *id).collect();
+        // (one link to it is enough: the anchor knows its clients by their node key)
+        if self.wants_anchors()
+            && !self.anchors.iter().any(|a| a.relay_node_key == *peer)
+            && let Some(l) = links.first()
+        {
+            self.register(*l);
         }
     }
 

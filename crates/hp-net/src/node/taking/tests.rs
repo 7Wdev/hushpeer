@@ -27,55 +27,79 @@ fn a_device_is_alone_only_after_a_minute_among_relays() {
     assert!(!t.alone(T + 80 * MIN), "it has one");
 }
 
-/// Of the addresses found, those of known relays are all gone to. A stranger's gets one try in ten
-/// minutes, its IP two, all strangers together 120 in an hour.
+/// Of the addresses found, those of known relays are all gone to, at once. A stranger's gets one try in
+/// ten minutes, its IP two, all strangers together 120 in an hour.
 #[test]
 fn strangers_are_tried_seldom_and_known_relays_always() {
     let rng = &mut hp_link::rng::OsRng;
+    // a whole lookup, whose answers come one by one
+    fn look(t: &mut Taking, found: &[SocketAddrV4], now: u64) -> Vec<SocketAddrV4> {
+        let rng = &mut hp_link::rng::OsRng;
+        let mut go: Vec<_> = found.iter().flat_map(|a| t.choose([1; 20], vec![*a], now, rng)).collect();
+        go.extend(t.ended(&[1; 20], now, rng));
+        assert!(t.found.is_empty());
+        go
+    }
     let mut t = Taking::default();
-    assert_eq!(t.choose(vec![at(1, 1)], T, rng), vec![at(1, 1)]);
-    assert_eq!(t.choose(vec![at(1, 1)], T + 10 * MIN - 1, rng), vec![]);
+    assert_eq!(look(&mut t, &[at(1, 1)], T), [at(1, 1)]);
+    assert_eq!(look(&mut t, &[at(1, 1)], T + 10 * MIN - 1), []);
     // it answered as a relay: no stranger any more
     t.peers.insert([1; 32], (at(1, 1), Some(T + 10_000), T));
     t.checked(&[1; 32], true, T);
     for s in 0..100 {
-        assert_eq!(t.choose(vec![at(1, 1)], T + s, rng), vec![at(1, 1)]);
+        assert_eq!(t.choose([1; 20], vec![at(1, 1)], T + s, rng), [at(1, 1)]);
     }
+    t.found.clear();
     // one IP with many ports
     let many: Vec<SocketAddrV4> = (1..=50).map(|p| at(2, p)).collect();
-    let tries: usize = (0..60).map(|m| t.choose(many.clone(), T + m * MIN, rng).len()).sum();
+    let tries: usize = (0..60).map(|m| look(&mut t, &many, T + m * MIN).len()).sum();
     assert_eq!(tries, 2 * 6, "two in ten minutes");
-    // many IPs: four at once, 120 in an hour, and the known one still among them
+    // many IPs: two for each lookup, 120 in an hour, and the known one still among them
     let mut t2 = Taking { known: t.known.clone(), ..Default::default() };
     let mut all: Vec<SocketAddrV4> = (10..=250).map(|n| at(n, 1)).collect();
     all.push(at(1, 1));
     let mut strangers = 0;
-    for s in 0..59 * 60 {
-        let go = t2.choose(all.clone(), T + s * 1_000, rng);
-        assert!(go.contains(&at(1, 1)) && go.len() <= 5);
+    for s in 0..59 * 6 {
+        let go = look(&mut t2, &all, T + s * 10_000);
+        assert!(go.contains(&at(1, 1)) && go.len() <= 1 + STRANGERS_EARLY + STRANGERS_LATER);
         strangers += go.len() - 1;
     }
     assert_eq!(strangers, STRANGERS_HOUR);
 }
 
-/// One client can't have the anchor ask the DHT without end, and takes nobody else's room.
+/// Whoever answers a lookup first, with many addresses, takes the first place and no more: the others
+/// have theirs drawn at the end.
+#[test]
+fn who_answers_first_does_not_take_every_place() {
+    let rng = &mut hp_link::rng::OsRng;
+    let mut honest = 0;
+    for n in 0..400 {
+        let mut t = Taking::default();
+        let first = t.choose([1; 20], vec![at(3, 1)], T, rng);
+        assert_eq!(first, [at(3, 1)]);
+        assert_eq!(t.choose([1; 20], vec![at(4, 1), at(5, 1), at(6, 1)], T, rng), []);
+        honest += usize::from(t.choose([1; 20], vec![at(7, 1)], T, rng).contains(&at(7, 1)) || t.ended(&[1; 20], T + n, rng).contains(&at(7, 1)));
+    }
+    assert!((60..=140).contains(&honest), "one in four: {honest} of 400");
+}
+
+/// One client can't have the anchor ask the DHT without end, and takes nobody else's room. A tag is
+/// looked up more and more rarely, whoever asks.
 #[test]
 fn a_client_has_its_own_room_for_lookups() {
     let mut t = Taking::default();
     let tags = |c: u8, n: u16| -> Vec<[u8; 8]> { (0..n).map(|i| [c, (i >> 8) as u8, i as u8, 0, 0, 0, 0, 0]).collect() };
-    t.asked([1; 32], &tags(1, 1_000), T);
-    assert_eq!(t.wait.len() as u64, CLIENT_TAGS_BURST);
-    t.asked([2; 32], &tags(2, 3), T);
-    assert_eq!(t.wait.len() as u64, CLIENT_TAGS_BURST + 3);
-    t.wait.clear();
-    // the same tag from both: one lookup in five seconds
-    t.asked([3; 32], &tags(2, 3), T + LOOKUP_AGAIN_MS - 1);
-    assert!(t.wait.is_empty());
-    t.asked([3; 32], &tags(2, 3), T + LOOKUP_AGAIN_MS);
-    assert_eq!(t.wait.len(), 3);
-    t.wait.clear();
-    t.asked([1; 32], &tags(1, 1_000), T + 10_000);
-    assert_eq!(t.wait.len(), 10, "one a second");
+    let mut asked = |c: u8, tags: &[[u8; 8]], now: u64| t.asked([c; 32], tags, 512, now);
+    assert_eq!(asked(1, &tags(1, 1_000), T).len() as u64, CLIENT_TAGS_BURST);
+    assert_eq!(asked(2, &tags(2, 3), T).len(), 3);
+    // the same tag from both: one lookup in five seconds, and no new one any more
+    assert!(asked(3, &tags(2, 3), T + LOOKUP_AGAIN_MS - 1).is_empty());
+    assert_eq!(asked(3, &tags(2, 3), T + LOOKUP_AGAIN_MS), tags(2, 3).into_iter().map(|t| (t, true)).collect::<Vec<_>>());
+    assert_eq!(asked(1, &tags(4, 1_000), T + 10_000).len(), 10, "one a second");
+    // somebody who asks every five seconds for an hour
+    let n = (2..720).filter(|i| !asked(3, &tags(2, 1), T + i * 5_000).is_empty()).count();
+    assert!((14..=18).contains(&n), "{n} in an hour");
+    assert!(t.asked([5; 32], &tags(5, 9), 2, T).len() == 2, "no more than there is room for");
 }
 
 /// Only a relay takes anything anywhere, and only for its clients.
@@ -93,8 +117,8 @@ async fn an_anchor_works_for_its_clients_only() {
     a.on_net_msg(2, ask.clone());
     assert!(a.taking.tags.is_empty(), "another one's client");
     a.on_net_msg(1, ask);
-    assert_eq!((a.taking.tags.len(), a.taking.running), (1, 1));
-    a.tick_taking(now_ms() + LOOKUP_AGAIN_MS + 1);
+    assert_eq!((a.taking.tags.len(), a.lookups.waits(For::Taken)), (1, 0), "looked up at once");
+    a.tick_taking(now_ms() + LOOKUP_AGAIN_MS + ASKED_KEEP_MS + 1);
     assert!(a.taking.tags.is_empty());
 }
 

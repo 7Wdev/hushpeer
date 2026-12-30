@@ -16,21 +16,28 @@ use std::collections::{HashSet, VecDeque};
 
 /// A device that wants anchors and has found none for this long goes itself (orch, 8199861527).
 const ALONE_MS: u64 = 60_000;
-/// An anchor asks the DHT for a tag at most this often, whoever wants it (`SEEK_FIRST_RETRY`).
+/// An anchor asks the DHT for a tag again after this time (`SEEK_FIRST_RETRY`), then after twice the time
+/// before, whoever wants it. Its links to where the tag led stay (`LINK_KEEP_MS`), so what comes
+/// meanwhile goes there at once.
 const LOOKUP_AGAIN_MS: u64 = 5_000;
-/// Tags looked up at the same time, and how many more wait.
-const LOOKUPS_MAX: usize = 16;
-const LOOKUPS_WAIT_MAX: usize = 512;
+const LOOKUP_AGAIN_MAX_MS: u64 = 300_000;
+/// How many lookups wait for a place ([`lookups::TAKEN`]).
+const LOOKUPS_WAIT_MAX: usize = 1_024;
+/// A tag that nobody has asked for in so long, when it may be looked up again, is forgotten.
+const ASKED_KEEP_MS: u64 = 120_000;
 /// What one client can have looked up: so many tags at once, and one a second after that.
-const CLIENT_TAGS_BURST: u64 = 256;
+const CLIENT_TAGS_BURST: u64 = 64;
 const CLIENT_TAG_MS: u64 = 1_000;
-/// Tags that were looked up less than `LOOKUP_AGAIN_MS` ago, at most.
+/// Tags remembered, at most.
 const TAKEN_MAX: usize = 4_096;
-/// An address without a valid `RelayHello` so far: one try in this time, two for an IP, at most
-/// `STRANGERS_AT_ONCE` of those found under a tag, and `STRANGERS_HOUR` in an hour.
+/// An address without a valid `RelayHello` so far: one try in this time, two for an IP,
+/// `STRANGERS_HOUR` in an hour, and of those that one lookup finds (a tag has two) at most
+/// `STRANGERS_EARLY` as they come and `STRANGERS_LATER` drawn from all the others at its end. So
+/// whoever answers first, or announces many, doesn't take every place.
 const STRANGER_AGAIN_MS: u64 = 600_000;
 const STRANGERS_PER_IP: usize = 2;
-const STRANGERS_AT_ONCE: usize = 4;
+const STRANGERS_EARLY: usize = 1;
+const STRANGERS_LATER: usize = 1;
 const STRANGERS_HOUR: usize = 120;
 /// An address where a relay has shown itself is no stranger for this long.
 const KNOWN_KEEP_MS: u64 = 86_400_000;
@@ -42,10 +49,10 @@ const LINK_KEEP_MS: u64 = 900_000;
 pub(super) struct Taking {
     /// Sender: since when it has looked for an anchor and found relays, but got none.
     alone_since: Option<u64>,
-    /// Anchor: the tags looked up, with when each may be again.
-    tags: BTreeMap<[u8; 8], u64>,
-    wait: VecDeque<[u8; 8]>,
-    running: usize,
+    /// Anchor: the tags looked up, with when each may be again, and the time to that.
+    tags: BTreeMap<[u8; 8], (u64, u64)>,
+    /// The strangers that a lookup under way has found: how many were gone to, and the others.
+    found: HashMap<[u8; 20], (usize, Vec<SocketAddrV4>)>,
     /// Each client's room for lookups: how much is used, and when that was so.
     used: HashMap<NodeId, (u64, u64)>,
     known: HashMap<SocketAddrV4, u64>,
@@ -75,35 +82,58 @@ impl Taking {
         self.alone_since.is_some_and(|t| now >= t + ALONE_MS)
     }
 
-    /// Anchor: `peer` wants these tags looked up.
-    fn asked(&mut self, peer: NodeId, tags: &[[u8; 8]], now: u64) {
+    /// Anchor: `peer` wants these tags looked up, and there is `room` for so many. The ones to look up
+    /// now, and whether each was asked for lately.
+    fn asked(&mut self, peer: NodeId, tags: &[[u8; 8]], room: usize, now: u64) -> Vec<([u8; 8], bool)> {
+        let mut due = Vec::new();
         let (used, at) = self.used.get(&peer).copied().unwrap_or((0, now));
         let mut used = used.saturating_sub(now.saturating_sub(at) / CLIENT_TAG_MS);
         for t in tags {
             if used >= CLIENT_TAGS_BURST || (!self.tags.contains_key(t) && self.tags.len() >= TAKEN_MAX) {
                 break;
             }
-            used += 1;
-            let again = self.tags.entry(*t).or_insert(0);
-            if *again <= now && self.wait.len() < LOOKUPS_WAIT_MAX && !self.wait.contains(t) {
-                *again = now + LOOKUP_AGAIN_MS;
-                self.wait.push_back(*t);
+            let (next, gap) = self.tags.get(t).copied().unwrap_or_default();
+            if next > now || due.len() >= room {
+                continue;
             }
+            used += 1;
+            let wait = if gap == 0 { LOOKUP_AGAIN_MS } else { (gap * 2).min(LOOKUP_AGAIN_MAX_MS) };
+            self.tags.insert(*t, (now + wait, wait));
+            due.push((*t, gap != 0));
         }
         self.used.insert(peer, (used, now));
+        due
     }
 
-    /// Anchor: which of the addresses found under a tag to go to now: those where a relay is known,
-    /// and a few of the others, drawn at random: whoever announces many addresses would come first in
-    /// any order.
-    fn choose(&mut self, found: Vec<SocketAddrV4>, now: u64, rng: &mut impl rand_core::Rng) -> Vec<SocketAddrV4> {
+    /// Anchor: where to go of the addresses that lookup `ih` has found just now: those where a relay is
+    /// known, and one of the others. The rest waits for the lookup's end.
+    fn choose(&mut self, ih: [u8; 20], found: Vec<SocketAddrV4>, now: u64, rng: &mut impl rand_core::Rng) -> Vec<SocketAddrV4> {
         self.known.retain(|_, until| *until > now);
+        let (mut go, others): (Vec<_>, Vec<_>) = found.into_iter().partition(|a| self.known.contains_key(a));
+        let (gone, mut rest) = self.found.remove(&ih).unwrap_or_default();
+        rest.extend(others);
+        let early = self.strangers(&mut rest, STRANGERS_EARLY.saturating_sub(gone), now, rng);
+        self.found.insert(ih, (gone + early.len(), rest));
+        go.extend(early);
+        go
+    }
+
+    /// Anchor: lookup `ih` has ended.
+    fn ended(&mut self, ih: &[u8; 20], now: u64, rng: &mut impl rand_core::Rng) -> Vec<SocketAddrV4> {
+        let (_, mut rest) = self.found.remove(ih).unwrap_or_default();
+        rest.retain(|a| !self.known.contains_key(a));
+        self.strangers(&mut rest, STRANGERS_LATER, now, rng)
+    }
+
+    /// At most `most` of `others`, drawn at random and taken out, of those that may be tried again.
+    fn strangers(&mut self, others: &mut Vec<SocketAddrV4>, most: usize, now: u64, rng: &mut impl rand_core::Rng) -> Vec<SocketAddrV4> {
         while self.tried.front().is_some_and(|(_, at)| now >= at + 3_600_000) {
             self.tried.pop_front();
         }
-        let (mut go, mut others): (Vec<_>, Vec<_>) = found.into_iter().partition(|a| self.known.contains_key(a));
-        let mut n = 0;
-        while n < STRANGERS_AT_ONCE && !others.is_empty() && self.tried.len() < STRANGERS_HOUR {
+        others.sort_unstable();
+        others.dedup();
+        let mut go = Vec::new();
+        while go.len() < most && !others.is_empty() && self.tried.len() < STRANGERS_HOUR {
             let a = others.swap_remove(rng.next_u32() as usize % others.len());
             let recent = |b: &&(SocketAddrV4, u64)| now < b.1 + STRANGER_AGAIN_MS;
             if self.tried.iter().filter(recent).any(|(b, _)| *b == a) || self.tried.iter().filter(recent).filter(|(b, _)| b.ip() == a.ip()).count() >= STRANGERS_PER_IP {
@@ -111,7 +141,6 @@ impl Taking {
             }
             self.tried.push_back((a, now));
             go.push(a);
-            n += 1;
         }
         go
     }
@@ -148,6 +177,8 @@ impl<D: DhtApi> Actor<D> {
         // a relay is reachable for everybody: its address is no secret
         let itself = self.relay.is_some();
         if !itself && !self.anchors.is_empty() {
+            // what still waits to be looked up here is the anchor's now
+            self.lookups.only(For::Seek, &[]);
             let due = due_tags(&mut self.sought, &all, now);
             for chunk in due.chunks(hp_wire::consts::REGISTER_MAX as usize) {
                 self.tell_anchors(|| NetMsg::TakeThere(chunk.to_vec()));
@@ -162,10 +193,7 @@ impl<D: DhtApi> Actor<D> {
             Vec::new()
         };
         let due = due_tags(&mut self.sought, &go, now);
-        let ihs: Vec<[u8; 20]> = due.iter().flat_map(|t| [tagdir::tag_infohash(t), tagdir::held_infohash(t)]).collect();
-        if !ihs.is_empty() {
-            self.lookup_dial(ihs);
-        }
+        self.look_up(For::Seek, &go, &due);
     }
 
     /// Anchor: a client's `TakeThere`. Nobody else is served, and nobody gets an answer.
@@ -173,33 +201,17 @@ impl<D: DhtApi> Actor<D> {
         if self.relay.is_none() || !self.served.values().any(|c| c.get(&peer).is_some()) {
             return;
         }
-        self.taking.asked(peer, &tags, now_ms());
-        self.look_up_taken();
-    }
-
-    fn look_up_taken(&mut self) {
-        while self.taking.running < LOOKUPS_MAX
-            && let Some(t) = self.taking.wait.pop_front()
-        {
-            self.taking.running += 1;
-            let dht = self.dht.clone();
-            let itx = self.itx.clone();
-            tokio::spawn(async move {
-                // both at once: a recipient that is on is waited for by its sender
-                let (tag, held) = (tagdir::tag_infohash(&t), tagdir::held_infohash(&t));
-                let (mut v, w) = tokio::join!(dht.get_peers(tag), dht.get_peers(held));
-                v.extend(w);
-                v.sort_unstable();
-                v.dedup();
-                let _ = itx.send(Internal::Taken(v));
-            });
+        let room = LOOKUPS_WAIT_MAX.saturating_sub(self.lookups.waits(For::Taken)) / 2;
+        for (t, again) in self.taking.asked(peer, &tags, room, now_ms()) {
+            // a recipient that is on is waited for by its sender
+            self.lookups.add(For::Taken, t, tagdir::tag_infohash(&t), again);
+            self.lookups.add(For::Taken, t, tagdir::held_infohash(&t), again);
         }
+        self.start_lookups();
     }
 
-    /// Anchor: what a lookup for a client's tag found.
-    pub(super) fn on_taken(&mut self, found: Vec<SocketAddrV4>) {
-        self.taking.running = self.taking.running.saturating_sub(1);
-        self.look_up_taken();
+    /// Anchor: a lookup for a client's tag has found these, and may find more.
+    pub(super) fn on_taken(&mut self, l: &lookups::Lookup, found: Vec<SocketAddrV4>) {
         let _ = self.events.send(NetEvent::TakenPeers { found: found.len() });
         let now = now_ms();
         // the links that a tag leads to are still of use
@@ -208,9 +220,24 @@ impl<D: DhtApi> Actor<D> {
                 *used = now;
             }
         }
+        let free = self.not_linked(found);
+        let go = self.taking.choose(l.1, free, now, &mut hp_link::rng::OsRng);
+        self.go_there(go);
+    }
+
+    /// Anchor: that lookup has ended.
+    pub(super) fn taken_ended(&mut self, l: &lookups::Lookup) {
+        let go = self.taking.ended(&l.1, now_ms(), &mut hp_link::rng::OsRng);
+        let go = self.not_linked(go);
+        self.go_there(go);
+    }
+
+    fn not_linked(&self, found: Vec<SocketAddrV4>) -> Vec<SocketAddrV4> {
         let linked: HashSet<SocketAddr> = self.netlinks.values().filter_map(|n| self.remote_of.get(&n.peer)).copied().collect();
-        let free: Vec<SocketAddrV4> = found.into_iter().filter(|a| !linked.contains(&SocketAddr::V4(*a)) && !self.is_self(*a) && !self.holder_dialing.contains_key(a)).collect();
-        let go = self.taking.choose(free, now, &mut hp_link::rng::OsRng);
+        found.into_iter().filter(|a| !linked.contains(&SocketAddr::V4(*a)) && !self.is_self(*a) && !self.holder_dialing.contains_key(a)).collect()
+    }
+
+    fn go_there(&mut self, go: Vec<SocketAddrV4>) {
         self.taking.dialing.extend(&go);
         self.dial_holders(go);
     }
@@ -259,7 +286,7 @@ impl<D: DhtApi> Actor<D> {
         if self.relay.is_none() {
             return;
         }
-        self.taking.tags.retain(|_, again| *again > now);
+        self.taking.tags.retain(|_, (next, _)| *next + ASKED_KEEP_MS > now);
         self.taking.used.retain(|_, (used, at)| now.saturating_sub(*at) / CLIENT_TAG_MS < *used);
         let over: Vec<NodeId> = self.taking.peers.iter().filter(|(_, (_, wait, used))| wait.is_some_and(|w| now >= w) || now >= used + LINK_KEEP_MS).map(|(k, _)| *k).collect();
         for p in over {

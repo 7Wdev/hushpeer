@@ -1,0 +1,182 @@
+use super::*;
+use super::super::register_again_tests::actor;
+use super::super::{now_ms, tagdir, Internal};
+use crate::dht::DhtApi;
+use crate::NetError;
+use n0_mainline::MutableItem;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+fn ih(what: u8, n: u16) -> Infohash {
+    let mut i = [what; 20];
+    i[..2].copy_from_slice(&n.to_be_bytes());
+    i
+}
+
+fn tag(n: u16) -> Tag {
+    let mut t = [0; 8];
+    t[..2].copy_from_slice(&n.to_be_bytes());
+    t
+}
+
+fn started(l: &mut Lookups) -> Vec<Lookup> {
+    std::iter::from_fn(|| l.next()).collect()
+}
+
+/// A restore and a thousand messages that wait leave a join its places, and each other theirs.
+#[test]
+fn no_purpose_takes_the_places_of_another() {
+    let mut l = Lookups::default();
+    for n in 0..1_000 {
+        l.add(For::Seek, tag(n), ih(1, n), false);
+    }
+    for n in 0..56 {
+        l.add(For::Backup, tag(n), ih(2, n), false);
+    }
+    let run = started(&mut l);
+    let of = |v: &[Lookup], w: For| v.iter().filter(|x| x.0 == w).count();
+    assert_eq!((of(&run, For::Seek), of(&run, For::Backup), run.len()), (SEEK, BACKUP, SEEK + BACKUP));
+    // a join comes: at once
+    l.add(For::Join, tag(7), ih(3, 0), false);
+    l.add(For::Join, tag(7), ih(3, 1), false);
+    assert_eq!(started(&mut l), [(For::Join, ih(3, 0)), (For::Join, ih(3, 1))]);
+    // many joins: never more than all
+    for n in 2..100 {
+        l.add(For::Join, tag(7), ih(3, n), false);
+    }
+    started(&mut l);
+    assert_eq!(l.running.len(), ALL);
+    // an anchor's for its clients have their own places beside these, and take none of the others'
+    for n in 0..100 {
+        l.add(For::Taken, tag(n), ih(4, n), false);
+    }
+    let taken = started(&mut l);
+    assert_eq!((of(&taken, For::Taken), taken.len(), l.waits(For::Taken)), (TAKEN, TAKEN, 100 - TAKEN));
+    // whoever ends makes room for one
+    l.done(&run[0]);
+    assert_eq!(started(&mut l), [(For::Join, ih(3, ALL as u16 - (SEEK + BACKUP) as u16))]);
+}
+
+/// What runs or waits isn't taken twice, a new message's lookup doesn't wait for the old ones, and what is
+/// not sought any more isn't looked up.
+#[test]
+fn each_is_looked_up_once_the_new_ones_first() {
+    let mut l = Lookups::default();
+    for n in 0..100 {
+        l.add(For::Seek, tag(n), ih(1, n), true);
+    }
+    let run = started(&mut l);
+    assert_eq!(run, (0..SEEK as u16).map(|n| (For::Seek, ih(1, n))).collect::<Vec<_>>());
+    // the same again: those that run and those that wait aren't taken twice
+    for n in 0..100 {
+        l.add(For::Seek, tag(n), ih(1, n), true);
+    }
+    assert_eq!(l.waiting.iter().flatten().map(VecDeque::len).sum::<usize>(), 100 - SEEK);
+    // a new message's goes ahead of them
+    l.add(For::Seek, tag(500), ih(1, 500), false);
+    l.done(&run[3]);
+    assert_eq!(started(&mut l), [(For::Seek, ih(1, 500))]);
+    // what is not sought any more isn't looked up
+    l.only(For::Seek, &[tag(90)]);
+    l.done(&run[0]);
+    l.done(&run[1]);
+    assert_eq!(started(&mut l), [(For::Seek, ih(1, 90))]);
+    // and the same infohash may be looked up again once it is through
+    l.done(&run[2]);
+    l.add(For::Seek, tag(0), ih(1, 0), true);
+    assert_eq!(started(&mut l), [(For::Seek, ih(1, 0))]);
+}
+
+/// A DHT as slow as the real one: a lookup's first answer comes after 250 ms, its end after 4 s. One holder
+/// is announced, under `at`. It counts the lookups under way, and the most there were.
+#[derive(Clone)]
+struct Slow {
+    at: Infohash,
+    runs: Arc<Mutex<(usize, usize)>>,
+}
+
+const HOLDER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 40), 4_000);
+
+impl DhtApi for Slow {
+    async fn bootstrapped(&self) -> bool {
+        true
+    }
+    async fn public_v4(&self) -> Option<SocketAddrV4> {
+        None
+    }
+    async fn local_port(&self) -> Option<u16> {
+        None
+    }
+    async fn announce(&self, _: Infohash, _: Option<u16>) -> Result<(), NetError> {
+        Ok(())
+    }
+    async fn get_peers(&self, ih: Infohash) -> Vec<SocketAddrV4> {
+        let found = Arc::new(Mutex::new(Vec::new()));
+        let f = found.clone();
+        self.get_peers_each(ih, move |v| f.lock().unwrap().extend(v)).await;
+        std::mem::take(&mut *found.lock().unwrap())
+    }
+    async fn get_peers_each<F: FnMut(Vec<SocketAddrV4>) + Send + 'static>(&self, ih: Infohash, mut each: F) {
+        {
+            let mut r = self.runs.lock().unwrap();
+            r.0 += 1;
+            r.1 = r.1.max(r.0);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if ih == self.at {
+            each(vec![HOLDER]);
+        }
+        tokio::time::sleep(Duration::from_millis(3_750)).await;
+        self.runs.lock().unwrap().0 -= 1;
+    }
+    async fn put_mutable(&self, _: MutableItem) -> Result<(), NetError> {
+        Ok(())
+    }
+    async fn get_mutable_first<F: FnMut(&MutableItem) -> bool + Send + 'static>(&self, _: [u8; 32], _: F) -> Option<MutableItem> {
+        None
+    }
+    async fn get_mutable_salted(&self, _: [u8; 32], _: Vec<u8>) -> Option<MutableItem> {
+        None
+    }
+    async fn send_datagram(&self, _: Vec<u8>, _: SocketAddrV4) {}
+}
+
+/// A restore looks for 28 tags, and a mailbox is announced under one of them. It is known after the first
+/// answer when it is this week's, and within three rounds of lookups when it is the oldest: never only after all 56.
+#[tokio::test(start_paused = true)]
+async fn a_restore_dials_the_holder_as_soon_as_it_is_found() {
+    let tags: Vec<Tag> = (0..28).map(|n| tag(n + 1)).collect();
+    for (of, within) in [(0, 1), (27, 20)] {
+        let dht = Slow { at: tagdir::held_infohash(&tags[of]), runs: Default::default() };
+        let (mut a, (_events, mut inner, _links)) = actor(dht.clone());
+        let t = now_ms();
+        a.fetch_recovery(tags.clone(), &[], &[]);
+        let found = loop {
+            match inner.recv().await.expect("the actor") {
+                Internal::TagPeers(v) => break v,
+                Internal::LookedUp(l) => a.looked_up(&l),
+                _ => {}
+            }
+        };
+        let ms = now_ms() - t;
+        assert_eq!(found, [HOLDER]);
+        assert!(ms <= within * 1_000, "tag {of}: found after {ms} ms");
+        let most = dht.runs.lock().unwrap().1;
+        assert!(most <= BACKUP, "{most} lookups at once");
+    }
+}
+
+/// While a restore searches, a join's holder is dialed as soon as it is found.
+#[tokio::test(start_paused = true)]
+async fn a_join_does_not_wait_for_a_restore() {
+    let tags: Vec<Tag> = (0..28).map(|n| tag(n + 1)).collect();
+    let dht = Slow { at: tagdir::held_infohash(&tag(900)), runs: Default::default() };
+    let (mut a, (_events, mut inner, _links)) = actor(dht);
+    a.fetch_recovery(tags, &[], &[]);
+    let t = now_ms();
+    a.fetch(vec![tag(900)]);
+    while !matches!(inner.recv().await.expect("the actor"), Internal::TagPeers(_)) {}
+    let ms = now_ms() - t;
+    assert!(ms <= 1_000, "found after {ms} ms");
+}
