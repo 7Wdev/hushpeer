@@ -221,17 +221,12 @@ impl Ref {
 /// Rows whose maker isn't in the product yet. Each leaves this list with the piece that brings it.
 const LATER: [&str; 9] = ["1.s", "1.s_id", "1.intro_word_named", "1.intro_word_unnamed", "1.intro_tag", "1.intro_days", "1.unblock", "1.mark", "1.mark_2"];
 
-/// `HeardAhead` was taken out again (orch, 8230980270), and its kind stays free. The reference's file was
-/// made before that, so its bytes stand here as an op that has to be refused.
-const TAKEN_OUT: &str = "4.28.HeardAhead";
-
 /// A row that is neither made here nor known to come later would be one that nobody checks.
 #[test]
 fn every_row_of_the_reference_is_looked_at() {
     let r = Ref::load();
     let mut here: Vec<&str> = r.ops().iter().map(|o| o.0).collect();
     here.extend(LATER);
-    here.push(TAKEN_OUT);
     here.extend(["1.key_tag0", "1.key_tag1", "1.key_tag2", "1.key_tag3", "1.key_word_given", "1.key_word_public"]);
     here.extend(["2.invite_tail_key", "2.invite_tail_intro", "2.request_tail_key", "2.request_tail_one_time", "2.bundle_marks"]);
     here.extend(["3.0x1F.BlockNotice", "3.0x20.Marks_1", "3.0x20.Marks_2", "3.0x21.DoorList", "6.backup_block", "6.section_3", "6.section_11"]);
@@ -329,7 +324,9 @@ fn what_the_reference_says_to_refuse_is_refused() {
         n += 1;
     }
     assert_eq!(n, 19);
-    assert!(SyncOp::decode(&r.hex(TAKEN_OUT, "op")).is_err(), "a kind that no version has");
+    // kind 28 was `HeardAhead`, which was taken out again (orch, 8230980270): it stays free
+    let was = "031c00000000000000075152535455565758595a5b5c5d5e5f600000002105000000000000002a4142434445464748494a4b4c4d4e4f500000019b717d5d80";
+    assert!(SyncOp::decode(&unhex(was)).is_err(), "a kind that no version has");
 }
 
 #[test]
@@ -374,10 +371,8 @@ fn the_backups_sections_for_blocks_and_whole_ops() {
     assert!(enc.windows(section_3.len()).any(|w| w == section_3), "section 3");
     let entry = r.hex("6.backup_block", "entry");
     assert!(section_3.ends_with(&entry), "the reference's own rows agree");
-    // each op has been held against its row above. The row's own hash counts the op that was taken out
+    r.same("6.section_11", "bytes", &section_11);
     assert!(enc.windows(section_11.len()).any(|w| w == section_11), "section 11");
-    let old = section_11.len() + 2 + r.hex(TAKEN_OUT, "op").len();
-    assert!(r.row("6.section_11", "bytes").starts_with(&format!("len {old} ")));
     let back = AccountBackupV2::decode(&enc).unwrap();
     assert_eq!((back.blocks.len(), back.ops.len()), (2, 9));
     assert_eq!(back.encode().unwrap().to_vec(), enc.to_vec());
