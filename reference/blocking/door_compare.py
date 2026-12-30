@@ -67,6 +67,11 @@ def their_history(R, rng):
     return ops, nows
 
 
+def acc_mine(a):
+    """rule.py: the friend of ("friend", n) is account 100 + n."""
+    return f"F{a - 100}" if a > 100 else a
+
+
 def key_mine(k):
     return ("intro", f"F{k[1]}") if k[0] == "friend" else k
 
@@ -81,15 +86,16 @@ def to_mine(ops):
 
     for o in sorted(ops, key=lambda o: (o[1], ("in", "block", "word", "undo", "open").index(o[0]))):
         kind, t = o[0], o[1]
+        a = acc_mine(o[2]) if kind in ("in", "block", "word", "undo") else None
         if kind == "in":
-            add(t, "came", o[2], key_mine(o[3]))
+            add(t, "came", a, key_mine(o[3]))
         elif kind == "block":
-            add(t, "block", o[2], f"P{o[2]}")
+            add(t, "block", a, f"P{a}")
         elif kind == "word":
-            add(t, "block", o[2], f"P{o[2]}")
-            add(t, "word", o[2])
+            add(t, "block", a, f"P{a}")
+            add(t, "word", a)
         elif kind == "undo":
-            add(t, "unblock", f"P{o[2]}")
+            add(t, "unblock", f"P{a}")
         elif kind == "open":
             if o[2] is None:
                 add(t, "open_now")
@@ -108,9 +114,10 @@ def theirs_at(R, ops, now, keys):
     return "".join(R.answer(s, k, now)[0] for k in keys)
 
 
-def mine_at(ops_m, now, keys, cfg):
+def mine_at(ops_m, now, keys, cfg, remembers=False):
     a = D.answer(ops_m, now, cfg)
-    return "".join(mine_letter(a.get(key_mine(k), ("in",))) for k in keys)
+    letters = "".join(mine_letter(a.get(key_mine(k), ("in",))) for k in keys)
+    return f"{int(a['remembers'])} {letters}" if remembers else letters
 
 
 def run(R, hists, cfg):
@@ -180,7 +187,7 @@ def parse_vectors(text):
             continue
         f = line.split()
         if f[0] == "at":
-            at.append((int(f[1]), f[2]))
+            at.append((int(f[1]), " ".join(f[2:])))
         elif f[0] == "in":
             ops.append(("in", int(f[1]), int(f[2]), key(f[3])))
         elif f[0] in ("block", "word", "undo"):
@@ -209,7 +216,7 @@ def my_vectors(R, cfg=D.TEXT):
         ops_m = to_mine(ops)
         for now, theirs in at:
             n += 1
-            a = mine_at(ops_m, now, keys, cfg)
+            a = mine_at(ops_m, now, keys, cfg, remembers=True)
             if a != theirs:
                 diffs.append((ops, now, a, theirs))
     # the same text with my letters
@@ -235,7 +242,7 @@ def my_vectors(R, cfg=D.TEXT):
         elif line.startswith("at "):
             f = line.split()
             hops = parse_vectors("\n" + "\n".join(cur_ops) + "\n")[0][0]
-            res.append(f"at {f[1]} {mine_at(to_mine(hops), int(f[1]), keys, cfg)}")
+            res.append(f"at {f[1]} {mine_at(to_mine(hops), int(f[1]), keys, cfg, remembers=True)}")
         else:
             cur_ops.append(line)
             res.append(line)

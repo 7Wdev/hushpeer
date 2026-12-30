@@ -67,7 +67,7 @@ TRICKLE_MAX = DAY
 
 @dataclass(frozen=True)
 class Readings:
-    # Defaults: what "Exactly" in §3.4 of 3017f557 says. My first readings (814ce468) in comments.
+    # Defaults: what "Exactly" in §3.4 says (97f676f3). My first readings (814ce468) in comments.
     came: str = "public_before"   # first: "last"
     table: str = "round"
     line: str = "drop_floor"
@@ -240,6 +240,9 @@ def answer(ops, now, cfg=TEXT):
             shut = {k for a in accs for k in keys_of(a) if k[0] == "public"}
         ws.append((t, wo[1], w, shut))
     opens = [pos[o[1]] for o in L if o[2] == "open_now"]
+    # 97f676f3: the door remembers a comeback while the largest w of all words at the door, each
+    # halved by the time since, is 2 hours or more, open or not; Open now doesn't change that
+    out["remembers"] = any(t <= now and halve(w, now - t, cfg) >= DOOR_FIRST for (t, _, w, _) in ws)
     for k in keys:
         if k[0] != "public":
             continue
@@ -275,9 +278,14 @@ def answer(ops, now, cfg=TEXT):
         if cfg.open_tie == "position":
             closed = any(k in keys_of(w[3]) and not any(p > pos[w[1]] for p in lets) for w in fg)
         else:
-            closed = any(k in keys_of(w[3]) and not any(L[p][0] >= w[0] for p in lets) for w in fg)
+            # 97f676f3: a Let in the same ms counts as before the word ("ties go against the one
+            # who comes back"); 3017f557 had "at or after"
+            closed = any(k in keys_of(w[3]) and not any(L[p][0] > w[0] for p in lets) for w in fg)
         out[k] = ("new key", frozenset(wrote)) if closed else ("in",)
-    # introductions
+    # introductions. A blocked friend's are void, by whatever way that friend came (law 2's
+    # exception), also when nobody has come by them yet
+    for a in person_of:
+        keys.add(("intro", a))
     for k in keys:
         if k[0] != "intro":
             continue
@@ -310,7 +318,9 @@ RANK = {"in": 0, "plain": 1, "trickle": 2, "wait": 3, "new key": 4}
 
 
 def closed_at_least(a, b):
-    """Is answer a at least as closed as answer b?"""
+    """Is answer a at least as closed as answer b? (For "remembers": True is the closer one.)"""
+    if isinstance(a, bool):
+        return a >= b
     if RANK[a[0]] != RANK[b[0]]:
         return RANK[a[0]] > RANK[b[0]]
     if a[0] in ("plain", "wait", "trickle"):

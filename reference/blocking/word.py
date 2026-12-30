@@ -16,10 +16,13 @@ Readings (the text doesn't say; each is a question in the report):
 - K-6 derive_key = BLAKE3 derive-key mode with the label as context, 32 B (M0 §2.8);
   keyed_hash = BLAKE3 keyed mode.
 
-Introduction word (§3.3): keyed_hash(derive_key(INTRO, V's and Clara's secret),
-    day ‖ n ‖ account, or zeros)[..16]
-- I-1 day = u32 big-endian days since 1970-01-01 UTC; n = u8; account 32 B, or 32 zero bytes.
-- I-2 the label INTRO: placeholder.
+Introduction word (§3.3 of 97f676f3, "Exactly", proposed):
+    word = keyed_hash(derive_key(INTRO_WORD, reintro_secret), V ‖ day ‖ n ‖ account)[..16]
+    V: V's account id, 32 B; day: whole days since 1970 UTC, u32 big-endian; n: 1 byte, 0 to 9;
+    account: Nora's id, 32 B, or 32 zero bytes.
+Its tag: derive_key(INTRO_TAG, V's tag_key ‖ week)[0..8], tag_key 32 B, week = day div 7, u32 BE.
+- I-1 derive_key(label, material)[0..8]: BLAKE3 derive-key mode, the first 8 bytes of its output.
+- I-2 the labels INTRO_WORD and INTRO_TAG: the text gives names only. Placeholders below.
 """
 from __future__ import annotations
 
@@ -32,7 +35,8 @@ import prims  # noqa: E402
 
 LABEL_KEY_TAG = "hushpeer/v1/invite/key-tag"
 LABEL_KEY_MASK = "hushpeer/v1/invite/key-mask"
-LABEL_INTRO = "hushpeer/v1/block/intro"            # placeholder (I-2)
+LABEL_INTRO_WORD = "hushpeer/v1/invite/intro-word"   # placeholder (I-2)
+LABEL_INTRO_TAG = "hushpeer/v1/invite/intro-tag"     # placeholder (I-2)
 
 KINDS = {0: "given", 1: "public"}           # 2 and 3: for later, made up
 
@@ -71,18 +75,24 @@ def read_word(key_secret, word):
     return v >> 30, v & ((1 << 30) - 1)
 
 
-def intro_word(pair_secret, day, n, account=None):
-    assert len(pair_secret) == 32 and 0 <= n < 256
-    body = day.to_bytes(4, "big") + bytes([n]) + (account if account is not None else bytes(32))
-    return prims.keyed_hash(derive_key(LABEL_INTRO, pair_secret), body)[:16]
+def intro_word(reintro_secret, v_account, day, n, account=None):
+    assert len(reintro_secret) == 32 and len(v_account) == 32 and 0 <= n < 10 and 0 <= day < 1 << 32
+    body = v_account + day.to_bytes(4, "big") + bytes([n]) + (account if account is not None else bytes(32))
+    assert len(body) == 69
+    return prims.keyed_hash(derive_key(LABEL_INTRO_WORD, reintro_secret), body)[:16]
 
 
-def read_intro(pair_secret, word, today, account, intro_for=7, a_day=10):
-    """(day, n, named) if the word is one of this friend's, of the last `intro_for` days (today
-    included), for this account or for nobody; else None."""
+def intro_tag(tag_key, day):
+    assert len(tag_key) == 32
+    return prims.derive(LABEL_INTRO_TAG, tag_key + (day // 7).to_bytes(4, "big"), 32)[:8]
+
+
+def read_intro(reintro_secret, v_account, word, today, account, intro_for=7, a_day=10):
+    """(day, n, named) if the word is one of this friend's for V's link, of the last `intro_for`
+    days (today included), for this account or for nobody; else None."""
     for day in range(today, today - intro_for, -1):
         for n in range(a_day):
             for acc in (account, None):
-                if hmac.compare_digest(intro_word(pair_secret, day, n, acc), word):
+                if hmac.compare_digest(intro_word(reintro_secret, v_account, day, n, acc), word):
                     return day, n, acc is not None
     return None

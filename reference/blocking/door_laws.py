@@ -118,7 +118,11 @@ def check(ops, rng, cfg, hit, stat):
             hit("1 order")
     for now, a in base.items():
         blocked, used = blocked_users(ops, now)
+        if a["remembers"] and not any(o[2] == "word" for o in ops if o[0] <= now):
+            hit("the door remembers without a word")
         for k, v in a.items():
+            if k == "remembers":
+                continue
             # 2. a key that no blocked person used is open
             if k not in used and v[0] != "in":
                 hit("2 unused key not open" + (" (intro of a blocked friend)" if k[0] == "intro" and k[1] in blocked else ""))
@@ -193,9 +197,11 @@ def check(ops, rng, cfg, hit, stat):
     # 10 (3017f557; 9 before). Open now opens every public link; Let members, a group
     t = rng.randrange(450 * DAY)
     b = D.answer(ops + [(t, n, "open_now")], t, cfg)
-    if any(k[0] == "public" and v[0] == "wait" for k, v in b.items()):
+    if any(k != "remembers" and k[0] == "public" and v[0] == "wait" for k, v in b.items()):
         hit("10 Open now left a door shut")
-    if any(k[0] == "public" and v[0] == "trickle" for k, v in b.items()):
+    if b["remembers"] != D.answer(ops, t, cfg)["remembers"]:
+        hit("10 Open now changed whether the door remembers")
+    if any(k != "remembers" and k[0] == "public" and v[0] == "trickle" for k, v in b.items()):
         hit("10 Open now: the door still remembers (trickle)")
     b = D.answer(ops + [(t, n + 1, "let_members", "G")], t, cfg)
     if b.get(("group", "G"), ("in",))[0] != "in":

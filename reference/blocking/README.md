@@ -6,6 +6,7 @@ The reference model of `docs/spec/M5c-blocking.md` §3.1, §3.3, §3.4 and §3.6
 |---|---|
 | `word.py` | the 16-byte words: a key word (making, reading, telling a real one from a made-up one) and an introduction word. Readings K-1 to K-6 and I-1, I-2 |
 | `word_vectors.py` | ten key words from given inputs, with two refusals for each |
+| `intro_vectors.py` | ten introduction words and ten `INTRO_TAG`s (§3.3 of 97f676f3), placeholder labels |
 | `door.py` | the rule: from V's ops to an answer for each key, in whole ms, with the 31-step table. The choices the text leaves open are `Readings` |
 | `door_cases.py` | 6 cases |
 | `door_laws.py` | the laws of §3.6 over random histories, under each reading |

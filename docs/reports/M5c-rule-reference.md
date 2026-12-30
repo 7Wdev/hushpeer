@@ -173,3 +173,24 @@ My default readings are now what §3.1 and "Exactly" in §3.4 say. My first read
    - "Came by them at or after an earlier such word" doesn't say whether arrivals after the word itself count. `rule.py` takes the last arrival by that friend at or before the word.
 
 Taking words of the same ms as not "before it" (`same_ms=skip`), my strict `c > t'`, halving after the table, and per-person copies made no difference here, neither in 4 000 to 10 000 random histories nor in the vectors.
+
+## 7. Against 97f676f3
+
+My defaults now follow 97f676f3's "Exactly":
+- every word counts for friends and groups, and only words at the door make up the door;
+- the whole set answers every moment;
+- a Let or an Open now in the word's millisecond counts as before it;
+- a blocked friend's introductions are void, whatever way they came, even before anybody came by them;
+- the door *remembers* while the largest halved `w` is 2 h or more, whether or not it is open.
+
+`word.py` has §3.3's layout of the introduction's word, `keyed_hash(derive_key(INTRO_WORD, reintro_secret), V ‖ day ‖ n ‖ account)[..16]`, and of `INTRO_TAG`. `intro_vectors.py` has ten of each. The labels are placeholders (`hushpeer/v1/invite/intro-word`, `…/intro-tag`), since §3.3 gives the names only.
+
+**Results:**
+- **Vectors:** with LF line ends, my file for `rule.py vectors` of 97f676f3 is byte for byte `rule.py`'s own: 300 histories, 2 856 moments, the "remembers" column included. Its SHA-256 is `28d26615ac8d7336f00897cc7f1aeddcc61d5014044d9ab78d0b9220ccfa83a6`. Getting there took one fix: a blocked friend's introductions had been void only once somebody had come by them.
+- **Laws** (`door_laws.py 8000 5`): all hold, including 9, and 10 with "Open now doesn't change whether the door remembers". The only exception is law 2's own.
+- **Readings that make no difference any more:** same-ms words, the tie of a later arrival, the tie of Open now.
+
+**Still open:**
+1. **The labels** `INTRO_WORD` and `INTRO_TAG`: no strings.
+2. **"Good for `INTRO_FOR` (7 days)":** which days V accepts. I took the word's day and the 6 after it, by V's UTC day, which is 7 calendar days and not 7 × 24 h. How Clara's devices share out `n` isn't said either, but no vector needs it.
+3. **"The largest `w` of all words"** in "remembers": a `w` is defined for words at the door only. "of all words at the door" would say it.
