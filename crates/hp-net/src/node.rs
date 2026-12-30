@@ -14,14 +14,14 @@
 //! Not in this step: tiers 3–5, anchors, the knock, IPv6 sockets, the 24 h identity rotation,
 //! last-known endpoints (P3), NAT classification in presence (sent as `Unknown`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hp_crypto::{Ed25519PublicKey, HybridSigningKey, SecretBytes};
 use hp_link::{CloseReason, LinkId, LinkKind, ManagerHandle, NodeId, NodeIdentity, QuicNode};
-use hp_wire::consts::{ANCHORS_MAX, ANCHORS_MIN, FRAME_M_PLAIN, KNOCK_POLL, KNOCK_POLL_FAST, LEG_REPROBE, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH, PUNCH_WINDOW, RELAY_ANNOUNCE};
+use hp_wire::consts::{ANCHORS_MAX, ANCHORS_MIN, FRAME_M_PLAIN, KNOCK_POLL, KNOCK_POLL_FAST, LEG_REPROBE, PRESENCE_EPOCH, PRESENCE_LOOKUP_RETRY, PRESENCE_REPUBLISH, RELAY_ANNOUNCE};
 use hp_wire::net::{CloseReason as RelayCloseReason, NetMsg, NetPart, NetReassembly, RegStatus, RegisterItem, RegisteredItem, CAP_DATA_RELAY, CHANNEL_NET, REG_INVITE_BUNDLE_FOLLOWS, REG_RESERVED_INVITE_TAG};
 use hp_wire::presence::{Anchor, NatClass, PresencePlain};
 use hp_wire::{Endpoint, Frame, FrameSize};
@@ -46,6 +46,7 @@ mod lookups;
 mod passing;
 mod past;
 mod recovery;
+mod targets;
 
 pub use beacon::{Anchors, By, Holder};
 pub use past::AnchorsHad;
@@ -109,9 +110,6 @@ const CIRCUIT_TRIES: u8 = 3;
 /// (implementation constants, not HLD §17).
 const EARLY_STREAM_HOLD: Duration = Duration::from_secs(5);
 const EARLY_STREAMS_PER_LINK: usize = 4;
-
-/// Interval of the target's punch datagrams during `PUNCH_WINDOW`.
-const PUNCH_EVERY: Duration = Duration::from_millis(200);
 
 /// A client registers again at an anchor that refused some of its tags after this long, then after
 /// twice the time before, at most `REGISTER_AGAIN_MAX_MS` (not HLD §17 constants).
@@ -567,28 +565,44 @@ fn now_ms() -> u64 {
     wall0 + tokio::time::Instant::now().into_std().saturating_duration_since(base).as_millis() as u64
 }
 
-/// M4 spec §15.26: `get_peers` on every infohash at once; `each` gets the addresses not given
-/// before, as the lookups find them. Returns how many distinct addresses were found in all.
-async fn lookup_each<D: DhtApi>(dht: &D, ihs: Vec<[u8; 20]>, each: impl FnMut(Vec<SocketAddrV4>) + Send + 'static) -> usize {
-    let seen = Arc::new(std::sync::Mutex::new((std::collections::BTreeSet::new(), each)));
+/// One lookup, whoever asks: `all` gets every answer, `early` a few addresses of it at once. Returns those
+/// for the end, also when it was given up after `wait` ([`targets::Answers`]).
+async fn lookup_few<D: DhtApi>(dht: &D, ih: [u8; 20], linked: Arc<HashSet<SocketAddr>>, wait: Option<Duration>, all: impl Fn(&[SocketAddrV4]) + Send + 'static, early: impl Fn(Vec<SocketAddrV4>) + Send + 'static) -> Vec<SocketAddrV4> {
+    let answers = Arc::new(std::sync::Mutex::new(targets::Answers::new(linked)));
+    let a = answers.clone();
+    let each = dht.get_peers_each(ih, move |v| {
+        all(&v);
+        let few = a.lock().unwrap_or_else(|p| p.into_inner()).answer(v);
+        if !few.is_empty() {
+            early(few);
+        }
+    });
+    match wait {
+        Some(w) => drop(tokio::time::timeout(w, each).await),
+        None => each.await,
+    }
+    answers.lock().unwrap_or_else(|p| p.into_inner()).end()
+}
+
+/// M4 spec §15.26: `get_peers` on every infohash at once; `each` gets a few addresses of every answer
+/// as they come, and at the end of each lookup those that most answers named, with `true`
+/// ([`targets::Answers`]). Returns how many distinct addresses were named in all.
+async fn lookup_each<D: DhtApi>(dht: &D, ihs: Vec<[u8; 20]>, linked: HashSet<SocketAddr>, each: impl Fn(Vec<SocketAddrV4>, bool) + Send + Sync + 'static) -> usize {
+    let linked = Arc::new(linked);
+    let (each, seen) = (Arc::new(each), Arc::new(std::sync::Mutex::new(BTreeSet::new())));
     let mut set = tokio::task::JoinSet::new();
     for ih in ihs {
-        let dht = dht.clone();
-        let seen = seen.clone();
+        let (dht, each, seen, linked) = (dht.clone(), each.clone(), seen.clone(), linked.clone());
         set.spawn(async move {
-            dht.get_peers_each(ih, move |v| {
-                let mut g = seen.lock().unwrap_or_else(|p| p.into_inner());
-                let (known, each) = &mut *g;
-                let new: Vec<SocketAddrV4> = v.into_iter().filter(|a| known.insert(*a)).collect();
-                if !new.is_empty() {
-                    each(new);
-                }
-            })
-            .await;
+            let (all, sure) = (seen, each.clone());
+            let few = lookup_few(&dht, ih, linked, None, move |v| all.lock().unwrap_or_else(|p| p.into_inner()).extend(v.iter().copied()), move |v| each(v, false)).await;
+            if !few.is_empty() {
+                sure(few, true);
+            }
         });
     }
     while set.join_next().await.is_some() {}
-    seen.lock().unwrap_or_else(|p| p.into_inner()).0.len()
+    seen.lock().unwrap_or_else(|p| p.into_inner()).len()
 }
 
 struct Peer {
@@ -614,10 +628,10 @@ enum Internal {
     /// node key: the device restarted, and its new presence is looked up.
     KeyMismatch(([u8; 32], [u8; 16])),
     DialDone { key: ([u8; 32], [u8; 16]), addr: SocketAddr, ok: bool },
-    /// Announcers found on this device's knock infohash.
-    Knocked(Vec<SocketAddrV4>),
-    /// Addresses found on an `invite_knock` infohash.
-    InviteFound(Vec<SocketAddrV4>),
+    /// Announcers found on this device's knock infohash, and whether the lookup is over.
+    Knocked(Vec<SocketAddrV4>, bool),
+    /// Addresses found on an `invite_knock` infohash, in the same way.
+    InviteFound(Vec<SocketAddrV4>, bool),
     Published,
     RelayReady(Box<RelayIdentity>, u64),
     Relays(Vec<SocketAddrV4>),
@@ -643,8 +657,8 @@ enum Internal {
     CircuitOver(u32, u64),
     /// Called device: what a `RelayIncoming` on this link began is over, or has its link.
     CallOver(LinkId),
-    /// Addresses of anchors or holders found for tags (to dial).
-    TagPeers(Vec<SocketAddrV4>),
+    /// Addresses of anchors or holders found for tags (to dial), and whether the lookup is over.
+    TagPeers(Vec<SocketAddrV4>, bool),
     /// A lookup of them has ended.
     LookedUp(lookups::Lookup),
 }
@@ -833,7 +847,7 @@ impl Clients {
     /// Whether `k` may have the tag: for itself (`reserved`), or beside its other clients. The first
     /// asks for a tag that nobody else has, but for a client that left with it (a device restarts
     /// with a new node key). `cached`: a bundle is held on the tag.
-    fn free(&self, k: &NodeId, reserved: bool, cached: bool, linked: &std::collections::HashSet<NodeId>) -> Free {
+    fn free(&self, k: &NodeId, reserved: bool, cached: bool, linked: &HashSet<NodeId>) -> Free {
         if !reserved && !cached && self.others(k).all(|c| !c.reserved) {
             return Free::Beside;
         }
@@ -842,7 +856,7 @@ impl Clients {
     /// A client that is linked always gets a place, so nobody can keep another out. Of those that are
     /// not, the tag remembers as many as an account has devices; the first to register go first. A
     /// device that comes back registers again and gets what is held, on the list or not.
-    fn register(&mut self, mut new: Client, linked: &std::collections::HashSet<NodeId>) {
+    fn register(&mut self, mut new: Client, linked: &HashSet<NodeId>) {
         let k = new.key;
         new.since = self.get(&k).map_or(new.since, |c| c.since);
         self.0.retain(|c| c.key != k);
@@ -940,7 +954,7 @@ struct Actor<D: DhtApi> {
     /// Initiator: circuits it opened, by id: the contact and its expected `node_key`.
     my_circuits: HashMap<u32, (DevKey, NodeId)>,
     /// Initiator: contacts whose accepted circuit is running its end-to-end handshake.
-    circuit_dialing: std::collections::HashSet<DevKey>,
+    circuit_dialing: HashSet<DevKey>,
     /// Initiator: circuits whose stream went with their `RelayOpen` (§15.15), by contact: the
     /// circuit, its anchor link, and its dial (ended if the circuit is closed or given up first).
     early_dials: HashMap<DevKey, (u32, LinkId, tokio::task::AbortHandle)>,
@@ -972,7 +986,7 @@ struct Actor<D: DhtApi> {
     recovery_sought: HashMap<[u8; 8], (u64, u64)>,
     /// The lookups of anchors and holders under way, for every purpose.
     lookups: lookups::Lookups,
-    relay_peers: std::collections::HashSet<LinkId>,
+    relay_peers: HashSet<LinkId>,
     /// M5a §6.3, mailbox: the backup pieces held for their owners (`NetCmd::SetKept`).
     kept: recovery::Kept,
     /// M5a §6.3, relay: the questions passed on to clients.
@@ -983,16 +997,16 @@ struct Actor<D: DhtApi> {
     /// M5a §6.3: this account's manifest object, and what was asked of another's.
     objects: beacon::Objects,
     /// M5a §6.3, a restored device: the further pieces asked for and not answered yet.
-    pieces_asked: std::collections::HashSet<(LinkId, [u8; 8])>,
+    pieces_asked: HashSet<(LinkId, [u8; 8])>,
     /// How many `PieceAsked` of each link the engine has not answered (`bound`).
     pieces_out: HashMap<LinkId, usize>,
     fetch_sought: HashMap<[u8; 8], (u64, u64)>,
     /// Inviter: the DHT items of open single-use invites, and when they were last published.
     invite_dht: Vec<n0_mainline::MutableItem>,
     /// Links reported as relayed legs (`NetCmd::RelayedLink`).
-    relayed_links: std::collections::HashSet<LinkId>,
+    relayed_links: HashSet<LinkId>,
     /// Contact devices whose tier 5 starts with the knock dial (`NetCmd::SetRelayFirst`).
-    relay_first: std::collections::HashSet<([u8; 32], [u8; 16])>,
+    relay_first: HashSet<([u8; 32], [u8; 16])>,
     invite_dht_ms: u64,
     /// Joiner: DHT keys of wanted bundles, and their lookup backoff.
     dht_sought: HashMap<[u8; 32], (u64, u64)>,
@@ -1011,6 +1025,12 @@ struct Actor<D: DhtApi> {
     ip: InvitePunchState,
     /// Tier 3 (§4.5): nonces of forwarded punch requests acted on → forget after (Unix ms).
     punch_nonces: HashMap<[u8; 16], u64>,
+    /// How often this device punches addresses that others name.
+    punch_budget: targets::Budget,
+    /// And dials those found for an open single-use link.
+    invite_budget: targets::Budget,
+    /// And those found as anchors or holders of a tag.
+    holder_budget: targets::Budget,
     itx: mpsc::UnboundedSender<Internal>,
     t0: u64,
     /// §15.31: the DHT is usable (its routing table is non-empty) and start-up is done.
@@ -1024,7 +1044,7 @@ impl<D: DhtApi> Actor<D> {
     fn new(cfg: NetConfig, dht: D, quic: (Arc<QuicNode>, Option<Arc<QuicNode>>, Vec<SocketAddrV6>, NodeId), links: ManagerHandle, events: mpsc::UnboundedSender<NetEvent>, port: u16, (itx, t0): (mpsc::UnboundedSender<Internal>, u64)) -> Self {
         let (quic, quic6, v6_addrs, node_key) = quic;
         let past = past::Past::new(cfg.past_anchors.clone(), now_ms());
-        Self { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), tags_refused: BTreeSet::new(), anchors_full: HashMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: HashMap::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), circuit_serial: 0, called: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: std::collections::HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), asked_tags: Vec::new(), collected_ms: 0, past, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), lookups: Default::default(), relay_peers: std::collections::HashSet::new(), kept: recovery::Kept::default(), passing: passing::Passing::default(), #[cfg(test)] said: Vec::new(), objects: beacon::Objects::default(), pieces_asked: std::collections::HashSet::new(), pieces_out: HashMap::new(), invite_dht: Vec::new(), relayed_links: std::collections::HashSet::new(), relay_first: std::collections::HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, announced: std::collections::BTreeSet::new(), served_changed: false, served_told: std::collections::BTreeSet::new(), ip: InvitePunchState::default(), punch_nonces: HashMap::new(), itx, t0, started: false, bound_links: HashMap::new() }
+        Self { cfg, dht, quic, quic6, v6_addrs, node_key, links, events, port, peers: BTreeMap::new(), by_link: HashMap::new(), own: None, mapping: None, mapped: None, reflexive: None, published_ms: 0, published_epoch: u64::MAX, published_mapped: None, knock_slot: 0, knock_seen: HashMap::new(), invite_knocks: Vec::new(), poll_fast: false, last_poll_ms: 0, invite_announced_ms: 0, invite_dialed: HashMap::new(), relay: None, relay_announced_ms: 0, netlinks: HashMap::new(), anchors: Vec::new(), register_again: BTreeMap::new(), tags_refused: BTreeSet::new(), anchors_full: HashMap::new(), anchor_pending: HashMap::new(), anchor_search_ms: 0, published_anchors: Vec::new(), remote_of: HashMap::new(), relay_dialing: HashMap::new(), waiting_addr: HashMap::new(), waiting: HashMap::new(), circuits: HashMap::new(), circuit_serial: 0, called: HashMap::new(), my_circuits: HashMap::new(), circuit_dialing: HashSet::new(), early_dials: HashMap::new(), early_streams: HashMap::new(), holder_dialing: HashMap::new(), circuit_nodes: Vec::new(), my_tags: Vec::new(), asked_tags: Vec::new(), collected_ms: 0, past, sought: HashMap::new(), invite_cache: Vec::new(), backup: None, fetching: Vec::new(), fetch_sought: HashMap::new(), recovery: Vec::new(), recovery_sought: HashMap::new(), lookups: Default::default(), relay_peers: HashSet::new(), kept: recovery::Kept::default(), passing: passing::Passing::default(), #[cfg(test)] said: Vec::new(), objects: beacon::Objects::default(), pieces_asked: HashSet::new(), pieces_out: HashMap::new(), invite_dht: Vec::new(), relayed_links: HashSet::new(), relay_first: HashSet::new(), invite_dht_ms: 0, dht_sought: HashMap::new(), cached: HashMap::new(), served: HashMap::new(), served_announced_ms: 0, announced: std::collections::BTreeSet::new(), served_changed: false, served_told: std::collections::BTreeSet::new(), ip: InvitePunchState::default(), punch_nonces: HashMap::new(), punch_budget: targets::Budget::new(targets::PUNCHES), invite_budget: targets::Budget::new(targets::INVITE_DIALS), holder_budget: targets::Budget::new(targets::HOLDER_DIALS), itx, t0, started: false, bound_links: HashMap::new() }
     }
 
     /// Spec §3.1: sends the routing table's nodes for the node cache (nothing if it is empty).
@@ -1433,8 +1453,8 @@ impl<D: DhtApi> Actor<D> {
                             self.dial_all(key, out);
                         }
                     }
-                    Internal::Knocked(v) => self.punch(v),
-                    Internal::InviteFound(v) => {
+                    Internal::Knocked(v, sure) => self.punch(v, sure),
+                    Internal::InviteFound(v, sure) => {
                         let now = now_ms();
                         for a in v {
                             if self.is_self(a) {
@@ -1444,8 +1464,11 @@ impl<D: DhtApi> Actor<D> {
                             if self.invite_dialed.get(&a).is_some_and(|t| now < t + INVITE_REDIAL.as_millis() as u64) {
                                 continue;
                             }
+                            if !self.invite_budget.take(*a.ip(), sure, now) {
+                                continue;
+                            }
                             self.invite_dialed.insert(a, now);
-                            self.punch(vec![a]);
+                            self.punch(vec![a], true);
                             self.knock_connect(SocketAddr::V4(a), None, None);
                         }
                     }
@@ -1477,9 +1500,9 @@ impl<D: DhtApi> Actor<D> {
                     Internal::KeepNode(n) => self.circuit_nodes.push(n),
                     Internal::CircuitOver(id, serial) => self.circuit_over(id, serial),
                     Internal::CallOver(link) => self.call_over(link),
-                    Internal::TagPeers(v) => {
+                    Internal::TagPeers(v, sure) => {
                         let _ = self.events.send(NetEvent::TagPeers { found: v.len() });
-                        self.dial_holders(v);
+                        self.dial_holders(v, Some(sure));
                     }
                     Internal::LookedUp(l) => self.looked_up(&l),
                     Internal::CircuitStream(cid, link, send, recv) => self.on_circuit_stream(cid, link, send, recv),
@@ -1602,9 +1625,10 @@ impl<D: DhtApi> Actor<D> {
         let ev = self.events.clone();
         let itx = self.itx.clone();
         // §15.26: both slots at once, and announcers are punched as the lookups find them
+        let linked = self.linked_addrs();
         tokio::spawn(async move {
-            let found = lookup_each(&dht, ihs, move |v| {
-                let _ = itx.send(Internal::Knocked(v));
+            let found = lookup_each(&dht, ihs, linked, move |v, sure| {
+                let _ = itx.send(Internal::Knocked(v, sure));
             })
             .await;
             let _ = ev.send(NetEvent::KnockPolled { announcers: found });
@@ -1643,49 +1667,57 @@ impl<D: DhtApi> Actor<D> {
         // §15.26 (b): addresses are dialed as the lookups find them (the first after about
         // 0.23 s), not at the end of the lookup (about 2.5 s, p95 10.7 s); one that comes later in
         // the same lookup is dialed too, so a stale first answer costs no new lookup
+        let linked = self.linked_addrs();
         tokio::spawn(async move {
-            let found = lookup_each(&dht, ihs, move |v| {
-                let _ = itx.send(Internal::InviteFound(v));
+            let found = lookup_each(&dht, ihs, linked, move |v, sure| {
+                let _ = itx.send(Internal::InviteFound(v, sure));
             })
             .await;
             let _ = ev.send(NetEvent::InvitePolled { found });
         });
     }
 
-    /// Punch datagrams for `PUNCH_WINDOW` toward `to` (a forwarded punch request: no dedup).
-    fn punch_now(&mut self, to: Vec<SocketAddrV4>) {
+    /// The addresses that a link is open to.
+    fn linked_addrs(&self) -> HashSet<SocketAddr> {
+        self.netlinks.values().filter_map(|n| self.remote_of.get(&n.peer).copied()).collect()
+    }
+
+    /// Punch datagrams ([`targets::PUNCH_AT`]) toward `to` (a forwarded punch request: no dedup).
+    fn punch_now(&mut self, mut to: Vec<SocketAddrV4>) {
+        let now = now_ms();
+        to.retain(|a| self.punch_budget.take(*a.ip(), true, now));
         if to.is_empty() {
             return;
         }
         let dht = self.dht.clone();
         tokio::spawn(async move {
             let mut rng = hp_link::rng::OsRng;
-            let end = tokio::time::Instant::now() + PUNCH_WINDOW;
-            while tokio::time::Instant::now() < end {
+            let start = tokio::time::Instant::now();
+            for ms in targets::PUNCH_AT {
+                tokio::time::sleep_until(start + Duration::from_millis(ms)).await;
                 for a in &to {
                     dht.send_datagram(knock::punch_datagram(&mut rng), *a).await;
                 }
-                tokio::time::sleep(PUNCH_EVERY).await;
             }
         });
     }
 
-    /// Punch datagrams for `PUNCH_WINDOW` from the DHT socket toward new announcers, so the
-    /// initiator's Initials get through this device's NAT.
-    fn punch(&mut self, from: Vec<SocketAddrV4>) {
+    /// Punch datagrams ([`targets::PUNCH_AT`]) from the DHT socket toward new announcers, so the
+    /// initiator's Initials get through this device's NAT. `sure`: see `targets::Budget`.
+    fn punch(&mut self, from: Vec<SocketAddrV4>, sure: bool) {
         let others: Vec<SocketAddrV4> = from.into_iter().filter(|a| !self.is_self(*a)).collect();
         // Latency pass (stand-in, 2026-12-02; provisional for orch): an announcer is punched again
-        // once the previous punch window has passed while no link to its address exists. With a
+        // (after `PUNCH_AGAIN`) while no link to its address exists. With a
         // once-per-slot rule, a contact that restarted within the 10 min slot behind the same
         // NAT mapping (the same reflexive address) was never punched again, and its knock failed
         // until the slot changed.
         let now = now_ms();
-        let linked: std::collections::HashSet<SocketAddr> = self.netlinks.values().filter_map(|n| self.remote_of.get(&n.peer).copied()).collect();
-        let window = PUNCH_WINDOW.as_millis() as u64;
+        let linked = self.linked_addrs();
         let new: Vec<SocketAddrV4> = others
             .into_iter()
             .filter(|a| !linked.contains(&SocketAddr::V4(*a)))
-            .filter(|a| self.knock_seen.get(a).is_none_or(|last| now >= last + window))
+            .filter(|a| self.knock_seen.get(a).is_none_or(|last| now >= last + targets::PUNCH_AGAIN))
+            .filter(|a| self.punch_budget.take(*a.ip(), sure, now))
             .collect();
         for a in &new {
             self.knock_seen.insert(*a, now);
@@ -1697,12 +1729,12 @@ impl<D: DhtApi> Actor<D> {
         let dht = self.dht.clone();
         tokio::spawn(async move {
             let mut rng = hp_link::rng::OsRng;
-            let end = tokio::time::Instant::now() + PUNCH_WINDOW;
-            while tokio::time::Instant::now() < end {
+            let start = tokio::time::Instant::now();
+            for ms in targets::PUNCH_AT {
+                tokio::time::sleep_until(start + Duration::from_millis(ms)).await;
                 for a in &new {
                     dht.send_datagram(knock::punch_datagram(&mut rng), *a).await;
                 }
-                tokio::time::sleep(PUNCH_EVERY).await;
             }
         });
     }
@@ -1828,7 +1860,7 @@ impl<D: DhtApi> Actor<D> {
                 let now = now_ms();
                 let default_until = now + hp_wire::consts::ANCHOR_HOLD_MAX.as_millis() as u64;
                 let mut reply = Vec::new();
-                let linked: std::collections::HashSet<NodeId> = self.netlinks.values().map(|n| n.peer).collect();
+                let linked: HashSet<NodeId> = self.netlinks.values().map(|n| n.peer).collect();
                 for i in &items {
                     // M5a: a tag has every client that registers it, but a reserved one only its
                     // inviter: it is not taken over while that client is linked, and is once it left,
@@ -1855,6 +1887,11 @@ impl<D: DhtApi> Actor<D> {
                     // account-state backup), up to RECOVERY_BACKUP_HOLD
                     let until = if i.flags & REG_INVITE_BUNDLE_FOLLOWS != 0 && i.hold_until_min != 0 {
                         (u64::from(i.hold_until_min) * 60_000).clamp(default_until, now + hp_wire::consts::RECOVERY_BACKUP_HOLD.as_millis() as u64)
+                    } else if reserved && let Some((_, held, _)) = self.cached.get_mut(&i.tag).filter(|(k, _, _)| *k == peer) {
+                        // an invite whose bundle is here: both are held for as long (§15.4), from the
+                        // client's last registration on
+                        *held = (*held).max(now + hp_wire::consts::ANCHOR_HOLD_MAX_RESERVED.as_millis() as u64);
+                        *held
                     } else {
                         default_until
                     };
@@ -1889,7 +1926,7 @@ impl<D: DhtApi> Actor<D> {
             NetMsg::CacheBundle { invite_tag, bundle } => {
                 // anchor: hold an invite bundle for its inviter (reserved hold, §6.2); the tag is
                 // served for the inviter, so requests sent to it are held here too
-                let linked: std::collections::HashSet<NodeId> = self.netlinks.values().map(|n| n.peer).collect();
+                let linked: HashSet<NodeId> = self.netlinks.values().map(|n| n.peer).collect();
                 let cached = self.cached.contains_key(&invite_tag);
                 if self.relay.is_none() || self.served.get(&invite_tag).is_some_and(|c| c.free(&peer, true, cached, &linked) == Free::No) || !self.has_room(&peer, &invite_tag) {
                     return;
@@ -2065,13 +2102,18 @@ impl<D: DhtApi> Actor<D> {
             _ => {}
         }
         if let NetMsg::PunchForward { observed, sealed } = m {
-            // target: only a request sealed to this device's address key is acted on
+            // target: only from an anchor, since it says where the request came from (M4 §4.5): anybody
+            // else could name whom they like. By its key, since a link may just have been replaced
+            if !self.anchors.iter().any(|a| a.relay_node_key == peer) && !self.past.is_one(&peer) {
+                return;
+            }
+            // and only a request sealed to this device's address key is acted on
             let now = now_ms();
             let now_s = now / 1000;
             let tier3 = self.own.as_ref().and_then(|own| punch::open(&sealed, &own.addr_key, presence::epoch_of(now_s), now_s));
             let Some(p) = tier3 else {
                 // M4 §15.28: or an invite punch for one of this device's open single-use invites
-                self.on_invite_punch(link, &observed, &sealed, now_s);
+                self.on_invite_punch(&observed, &sealed, now_s);
                 return;
             };
             // hardening (2026-12-10, approved by orch): `observed` and the candidates on its IP
@@ -2535,7 +2577,7 @@ impl<D: DhtApi> Actor<D> {
             if self.served.is_empty() && self.kept.is_empty() {
                 self.announced.clear();
             } else if std::mem::take(&mut self.served_changed) || all {
-                let linked: std::collections::HashSet<NodeId> = self.netlinks.values().map(|n| n.peer).collect();
+                let linked: HashSet<NodeId> = self.netlinks.values().map(|n| n.peer).collect();
                 // both, if some of a tag's clients are linked and some are not: a sender finds the
                 // anchor by the first, and a client that comes back finds what is held by the other
                 let now_served: std::collections::BTreeSet<[u8; 20]> = self
@@ -2602,14 +2644,19 @@ impl<D: DhtApi> Actor<D> {
     }
 
     fn start_lookups(&mut self) {
+        let mut linked = None;
         while let Some(l) = self.lookups.next() {
+            let linked = linked.get_or_insert_with(|| Arc::new(self.linked_addrs())).clone();
             let (dht, itx, found) = (self.dht.clone(), self.itx.clone(), self.itx.clone());
             tokio::spawn(async move {
-                let each = dht.get_peers_each(l.1, move |v| {
-                    let _ = found.send(Internal::TagPeers(v));
-                });
                 // one that never ends must not keep its place
-                let _ = tokio::time::timeout(LOOKUP_MAX, each).await;
+                let end = lookup_few(&dht, l.1, linked, Some(LOOKUP_MAX), |_| (), move |v| {
+                    let _ = found.send(Internal::TagPeers(v, false));
+                })
+                .await;
+                if !end.is_empty() {
+                    let _ = itx.send(Internal::TagPeers(end, true));
+                }
                 let _ = itx.send(Internal::LookedUp(l));
             });
         }
@@ -2742,14 +2789,19 @@ impl<D: DhtApi> Actor<D> {
     }
 
     /// Dials anchors or holders found for tags (any key: the router decides what to hand over),
-    /// skipping this device and addresses already linked.
-    fn dial_holders(&mut self, v: Vec<SocketAddrV4>) {
+    /// skipping this device and addresses already linked. `found`: a lookup named them, within
+    /// `holder_budget`, and whether that is its end; `None`: this device's own memory.
+    fn dial_holders(&mut self, v: Vec<SocketAddrV4>, found: Option<bool>) {
+        let now = now_ms();
         let linked: Vec<SocketAddr> = self.remote_of.iter().filter(|(k, _)| self.netlinks.values().any(|n| n.peer == **k)).map(|(_, a)| *a).collect();
         // nor addresses already being dialed as a relay or anchor: a second connection to the same
         // peer at start-up is a duplicate, and what was sent on the one closed was lost (§15.15)
         let busy: Vec<SocketAddrV4> = self.anchors.iter().map(|a| a.addr).chain(self.anchor_pending.values().map(|(a, _)| *a)).chain(self.relay_dialing.keys().copied()).chain(self.holder_dialing.keys().copied()).collect();
         for a in v {
             if self.is_self(a) || linked.contains(&SocketAddr::V4(a)) || busy.contains(&a) {
+                continue;
+            }
+            if found.is_some_and(|sure| !self.holder_budget.take(*a.ip(), sure, now)) {
                 continue;
             }
             self.holder_dialing.insert(a, false);
@@ -3027,10 +3079,7 @@ impl<D: DhtApi> Actor<D> {
     /// M4 §15.28 (lever 1), inviter: a `PunchForward` from an anchor that did not open under the
     /// address key; acted on as an address found on the invite knock (punches, and a dial
     /// expecting the joiner's `node_key`) if `invite_punch_targets` accepts it.
-    fn on_invite_punch(&mut self, link: LinkId, observed: &Endpoint, sealed: &[u8; hp_wire::consts::PUNCH_SEALED_LEN], now_s: u64) {
-        if !self.anchors.iter().any(|a| a.link == link) {
-            return;
-        }
+    fn on_invite_punch(&mut self, observed: &Endpoint, sealed: &[u8; hp_wire::consts::PUNCH_SEALED_LEN], now_s: u64) {
         let now = now_ms();
         let Some((mut to, joiner)) = invite_punch_targets(&self.ip.own, &mut self.ip.nonces, observed, sealed, now_s, now) else { return };
         to.retain(|a| !self.is_self(*a));

@@ -156,7 +156,7 @@ impl<D: DhtApi> Actor<D> {
         if let Some(had) = tell {
             let _ = self.events.send(NetEvent::AnchorsHad(had));
         }
-        self.dial_holders(due);
+        self.dial_holders(due, None);
     }
 
     /// `peer` answered where an anchor was before: its hello, if it is here already, is checked now.

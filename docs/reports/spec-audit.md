@@ -10,6 +10,8 @@ For orch's question in 8201803626 (issue #1), 30 December 2026. Code: read on `o
 
 ## A. Tried: seven faults
 
+*Cured since, on `claude/net-faults`: 1, 2 and 7, and 17 of the list below. The text below is as it was found.*
+
 ### 1. One DHT node can make a device flood somebody else, or send into its own network
 - **Rule:** HLD §7.3: "Forged entries cost a few probe packets and fail the handshake."
 - **Code:** `hp-net` `dht.rs` `get_peers`, `get_peers_each` hand on every address in every answer, and `node.rs` `punch` sends each of them 1,252 B every 200 ms for 5 s. Nobody looks at how many there are, or whether they're public. For an open single-use link `run` (`InviteFound`) also dials each, about 70 times in 35 s. `n0-mainline` 0.8.0 filters local addresses among *nodes* only, not among the peers found.

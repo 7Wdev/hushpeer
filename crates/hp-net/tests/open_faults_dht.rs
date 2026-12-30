@@ -1,4 +1,4 @@
-//! An open fault (`docs/reports/spec-audit.md`, 1): one made-up DHT node, on the loopback, answers every lookup with
+//! Fault 1 of `docs/reports/spec-audit.md`: one made-up DHT node, on the loopback, answers every lookup with
 //! addresses of its choice. The product's own start, no simulator.
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -12,7 +12,8 @@ fn find<'a>(b: &'a [u8], k: &[u8]) -> Option<&'a [u8]> {
     b.windows(k.len()).position(|w| w == k).map(|i| &b[i + k.len()..])
 }
 
-/// `values`: the ports of 127.0.0.1 it names.
+/// `values`: the ports of 127.0.0.1 it names. Those are local, and none of them gets anything; how many
+/// public ones would is `node/targets/tests.rs`.
 fn liar(ports: Vec<u16>, asked: Arc<AtomicUsize>) -> u16 {
     let s = UdpSocket::bind("127.0.0.1:0").unwrap();
     let port = s.local_addr().unwrap().port();
@@ -92,7 +93,6 @@ async fn run(invite: bool) -> (usize, usize, usize) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "an open fault: docs/reports/spec-audit.md, 1"]
 async fn one_dht_node_points_the_knock_at_others() {
     let (asked, hit, bytes) = run(false).await;
     assert!(asked > 0, "control: it was asked");
@@ -100,7 +100,6 @@ async fn one_dht_node_points_the_knock_at_others() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "an open fault: docs/reports/spec-audit.md, 1"]
 async fn one_dht_node_points_the_invite_knock_at_others() {
     let (asked, hit, bytes) = run(true).await;
     assert!(asked > 0, "control: it was asked");
