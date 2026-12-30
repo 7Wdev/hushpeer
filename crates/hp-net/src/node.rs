@@ -1396,6 +1396,9 @@ impl<D: DhtApi> Actor<D> {
                             if p.node_key.is_some_and(|k| k != pl.node_key) && !p.race.linked() {
                                 p.race = Race::new();
                             }
+                            // its first record after a start names no anchors yet. The next one does, and
+                            // the race sees nothing new in it: the same key and addresses
+                            let anchored = p.node_key == Some(pl.node_key) && pl.anchors.first().is_some_and(|a| p.anchors.first() != Some(a));
                             p.node_key = Some(pl.node_key);
                             // before the dials below: their links then say whose they are
                             self.links.name_node(key, pl.node_key);
@@ -1426,7 +1429,12 @@ impl<D: DhtApi> Actor<D> {
                                 c.ipv6.push(SocketAddr::new(std::net::IpAddr::V6(e.addr.into()), e.port));
                             }
                             let out = p.race.step(race::Input::Candidates(c), now_ms());
+                            // a round that begins now goes by the anchor itself
+                            let by_anchor = anchored && !p.race.linked() && !out.iter().any(|race::Output::Dial { tier, .. }| *tier == race::Tier::Knock);
                             self.dial_all(key, out);
+                            if by_anchor {
+                                self.reach_by_anchor(key, pl.node_key);
+                            }
                         }
                     }
                     Internal::KeyMismatch(key) => {
@@ -2990,8 +2998,13 @@ impl<D: DhtApi> Actor<D> {
                 let _ = dht.announce(ih, None).await;
             }
         });
-        self.punch_via_anchor(key, expect);
         self.knock_connect(addr, Some(expect), Some(key));
+        self.reach_by_anchor(key, expect);
+    }
+
+    /// Asks the contact's anchor to have it punch this device, and for a circuit after [`RELAY_GRACE`].
+    fn reach_by_anchor(&mut self, key: ([u8; 32], [u8; 16]), expect: NodeId) {
+        self.punch_via_anchor(key, expect);
         // tier 5 if tiers 3/4 have not linked within RELAY_GRACE (§4.1 as changed by §15.13), at
         // once for a contact whose last link was relayed (§15.15: the tier-5 hint; tiers 3/4 still
         // race, and a direct link that comes up replaces the relayed one in `hp-link`)
