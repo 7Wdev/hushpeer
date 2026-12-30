@@ -12,8 +12,11 @@ From `docs/spec/M6-bluetooth.md` at 51af7b8f: section 3, with 2.1, 4.1 (`D`, `s_
 ```
 python hlink_vectors.py
 python hlink_tests.py flips | fuzz 600 | all       # all: about 85 s
-python hlink_attacks.py dedupe 4000 | skew | nonce | filter | stall | all
+python hlink_attacks.py dedupe 4000 | skew | nonce | filter | stall | wrongclock | all
+HP_HLINK_NO_SLOT=1 python hlink_vectors.py         # orch's variant: D without the slot -> m6-hlink-noslot.kat
 ```
+
+**orch's variant (2026-12-31):** `D = BLAKE3-keyed(s_pub, "hushpeer/v1/ble/adv")[..8]`, with no slot. Switch `HP_HLINK_NO_SLOT=1`, or `hlink.NO_SLOT`. Choices 7 and 11 go. In its vector file, `R.2.seen_two_slots_ago` and `R.2.A_clock_ahead` become `N.D_clock_3h_ahead` and `N.D_clock_1d_behind`, both taken.
 
 ## Choices
 

@@ -39,6 +39,10 @@ SPLIT = "hushpeer/v1/hlink/split"
 ADV = b"hushpeer/v1/ble/adv"
 SLOT_S = 900                     # NODE_KEY_ROTATION_RADIO, 15 min
 HLINK_TIMEOUT_MS = 5000
+# orch's variant (2026-12-31): the slot out of the announcement, D = BLAKE3-keyed(s_pub, ADV)[..8];
+# s is new each quarter hour, so D is as well, and no clock enters a link. HP_HLINK_NO_SLOT=1, or
+# set the module's NO_SLOT
+NO_SLOT = os.environ.get("HP_HLINK_NO_SLOT") == "1"
 
 
 class Refused(Exception):
@@ -92,8 +96,11 @@ def slot_of(ms):
     return ms // 1000 // SLOT_S
 
 
-def adv_value(s_pub, slot):
-    """D = BLAKE3-keyed(s_pub, "hushpeer/v1/ble/adv" || u64_be(slot))[..8] (s.4.1)."""
+def adv_value(s_pub, slot=None):
+    """D = BLAKE3-keyed(s_pub, "hushpeer/v1/ble/adv" || u64_be(slot))[..8] (s.4.1); with NO_SLOT,
+    BLAKE3-keyed(s_pub, "hushpeer/v1/ble/adv")[..8], whatever slot is given."""
+    if NO_SLOT:
+        return P.keyed_hash(s_pub, ADV)[:8]
     return P.keyed_hash(s_pub, ADV + P.u64(slot))[:8]
 
 
@@ -200,7 +207,11 @@ class Dialer:
         k1 = kdf(SEAL, c2, b"", b"\x01")
         s_a = unseal(k1, h2, sealed_s, "message 2: seal of s_A")
         sl = slot_of(now_ms)
-        if not any(adv_value(s_a, sl + d) == self.seen for d in self.slots):
+        if NO_SLOT:
+            ok = adv_value(s_a) == self.seen           # choice 7 goes
+        else:
+            ok = any(adv_value(s_a, sl + d) == self.seen for d in self.slots)
+        if not ok:
             raise Refused("message 2: s_A doesn't give the announcement")
         h3 = H(h2, sealed_s)
         es = dh(self.e, s_a, "X25519 zero: es")
@@ -287,7 +298,7 @@ class Acceptor:
         h6 = H(h5, tag4)
         sl = slot_of(now_ms)
         # s.3.3 "A knows what D would announce" (s.6.2); CHOICE 11: for A's slot and the one before
-        self.peer_adv = (adv_value(s_d, sl), adv_value(s_d, sl - 1))
+        self.peer_adv = (adv_value(s_d),) if NO_SLOT else (adv_value(s_d, sl), adv_value(s_d, sl - 1))
         t.update(k3=k3, ad3=ad3, s_D=s_d, h5=h5, se=se, c4=c4, k4=k4, h6=h6)
         self.state = "up"
         return Keys(c4, h6, False, s_d, t)

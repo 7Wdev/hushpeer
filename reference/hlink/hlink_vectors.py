@@ -90,9 +90,13 @@ def whole(name, e_d, x, e_a, es, now, seen_slot, note):
     r = name
     rin(r, s_D="S_D", s_A="S_A", e_D=e_d, x_seed=x, e_A=e_a, eseed=es, now_ms=now, note=note)
     sl = L.slot_of(now)
-    row(r, slot=sl, s_D_pub=L.pub(I["S_D"]), s_A_pub=s_pub_a, adv_A_slot=L.adv_value(s_pub_a, sl),
-        adv_A_previous=L.adv_value(s_pub_a, sl - 1), seen=seen, e_D_pub=L.pub(I[e_d]), x_pub=d.x.pk,
-        e_A_pub=L.pub(I[e_a]))
+    if L.NO_SLOT:
+        row(r, s_D_pub=L.pub(I["S_D"]), s_A_pub=s_pub_a, adv_A=L.adv_value(s_pub_a), seen=seen,
+            e_D_pub=L.pub(I[e_d]), x_pub=d.x.pk, e_A_pub=L.pub(I[e_a]))
+    else:
+        row(r, slot=sl, s_D_pub=L.pub(I["S_D"]), s_A_pub=s_pub_a, adv_A_slot=L.adv_value(s_pub_a, sl),
+            adv_A_previous=L.adv_value(s_pub_a, sl - 1), seen=seen, e_D_pub=L.pub(I[e_d]), x_pub=d.x.pk,
+            e_A_pub=L.pub(I[e_a]))
     row(r, message1=m1, message1_head=m1[:L.LEN1])
     ta, td = a.t, d.t
     row(r, h0=ta["h0"], h1=ta["h1"], ee=ta["ee"], c1=ta["c1"], ct=ta["ct"], ss=ta["ss"], c2=ta["c2"],
@@ -103,8 +107,11 @@ def whole(name, e_d, x, e_a, es, now, seen_slot, note):
         k4=td["k4"], tag4=td["tag4"], h6=td["h6"])
     row(r, message3=m3, message3_head=m3[:L.LEN3])
     assert ka.link_secret == kd.link_secret and td["h6"] == ta["h6"]
-    row(r, key_d_to_a=kd.d_to_a, key_a_to_d=kd.a_to_d, link_secret=kd.link_secret,
-        adv_D_slot=a.peer_adv[0], adv_D_previous=a.peer_adv[1])
+    if L.NO_SLOT:
+        row(r, key_d_to_a=kd.d_to_a, key_a_to_d=kd.a_to_d, link_secret=kd.link_secret, adv_D=a.peer_adv[0])
+    else:
+        row(r, key_d_to_a=kd.d_to_a, key_a_to_d=kd.a_to_d, link_secret=kd.link_secret,
+            adv_D_slot=a.peer_adv[0], adv_D_previous=a.peer_adv[1])
     # frames: two each way; plaintext i = pat(i, 496)
     for i, (snd, rcv, way) in enumerate(((kd.out, ka.inn, "d_to_a"), (kd.out, ka.inn, "d_to_a"),
                                          (ka.out, kd.inn, "a_to_d"), (ka.out, kd.inn, "a_to_d"))):
@@ -188,10 +195,17 @@ def refusals(m1, m2, m3):
     m2o = a2.on_message1(m1)
     refuse("R.2.other_s_A", "A answers with S_OTHER, the announcement is S_A's", "message 2: s_A doesn't give the announcement",
            at_d(m2o))
-    refuse("R.2.seen_two_slots_ago", "D saw S_A's announcement for slot - 2", "message 2: s_A doesn't give the announcement",
-           at_d(m2, seen=L.adv_value(L.pub(I["S_A"]), SLOT - 2)))
-    refuse("R.2.A_clock_ahead", "S_A's announcement for slot + 1 (A's clock a quarter hour ahead; CHOICE 7)",
-           "message 2: s_A doesn't give the announcement", at_d(m2, seen=L.adv_value(L.pub(I["S_A"]), SLOT + 1)))
+    if L.NO_SLOT:
+        for name, dt, what in (("N.D_clock_3h_ahead", 3 * 3600 * 1000, "D's clock 3 h ahead of A's"),
+                               ("N.D_clock_1d_behind", -86400 * 1000, "D's clock a day behind A's")):
+            m3x, _ = L.Dialer(I["S_D"], L.adv_value(L.pub(I["S_A"])), I["E_D"], I["X_SEED"]).on_message2(m2, NOW + dt)
+            rin(name, change=what + " (no slot in D: no clock enters the link)")
+            row(name, message3=m3x, accepted="yes, by D")
+    else:
+        refuse("R.2.seen_two_slots_ago", "D saw S_A's announcement for slot - 2", "message 2: s_A doesn't give the announcement",
+               at_d(m2, seen=L.adv_value(L.pub(I["S_A"]), SLOT - 2)))
+        refuse("R.2.A_clock_ahead", "S_A's announcement for slot + 1 (A's clock a quarter hour ahead; CHOICE 7)",
+               "message 2: s_A doesn't give the announcement", at_d(m2, seen=L.adv_value(L.pub(I["S_A"]), SLOT + 1)))
     # a liar A with s_A = 32 zero bytes, and an announcement made from that
     a3 = L.Acceptor(I["S_OTHER"], I["E_A"], I["ESEED"], s_pub=bytes(32))
     refuse("R.2.s_A_zero", "A seals s_A = 32 zero bytes and announced from it", "X25519 zero: es",
@@ -285,9 +299,11 @@ def mixed():
 
 def main():
     path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
-                                                               "transcripts", "m6-hlink", "m6-hlink.kat")
+                                                               "transcripts", "m6-hlink",
+                                                               "m6-hlink-noslot.kat" if L.NO_SLOT else "m6-hlink.kat")
     _, _, (m1, m2, m3), _, _ = whole("H.1", "E_D", "X_SEED", "E_A", "ESEED", NOW, 0, "the announcement of this slot")
     whole("H.2", "E_D_2", "X_SEED_2", "E_A_2", "ESEED_2", NOW + 8 * 60 * 1000, -1,
+          "D dials 8 min later, in the next quarter hour by its clock" if L.NO_SLOT else
           "D saw the announcement in the slot before (NOW_MS + 8 min is the next slot)")
     refusals(m1, m2, m3)
     oddities(m1)
@@ -300,6 +316,9 @@ def main():
         "# h1 is over message 1 without its filling (1 249 B); h2 over message 2's first 1 153 B.",
         "# A value longer than 320 B is given as 'len <n> sha256 <hex>'.",
     ]
+    if L.NO_SLOT:
+        head[0:1] = ["# HLink, M6-bluetooth.md s.3 at 51af7b8f, with orch's variant of 2026-12-31: D = BLAKE3-keyed(s_pub, \"hushpeer/v1/ble/adv\")[..8],",
+                     "# no slot (s.4.1 otherwise). Vectors with their inputs. Reference implementor."]
     text = "\n".join(head + [f"input {k}={val(v)}" for k, v in INPUTS.items()] + LINES) + "\n"
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="ascii", newline="\n") as f:

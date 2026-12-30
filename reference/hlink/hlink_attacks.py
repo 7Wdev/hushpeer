@@ -7,6 +7,8 @@ rows of m6-hlink.kat (hlink_vectors.py); this file works out the rest.
     python hlink_attacks.py nonce          what a repeated counter gives a listener
     python hlink_attacks.py filter         what a listener counts after a link comes up
     python hlink_attacks.py stall          places held by somebody who stalls (by s.6.1's rules)
+    python hlink_attacks.py wrongclock     a clock off by whole quarter hours, with and without the
+                                           slot in D (orch's variant, 2026-12-31)
 """
 from __future__ import annotations
 
@@ -150,10 +152,43 @@ def stall():
     print("  The real neighbour dials us as well, and gets in only if an accepted place is free.")
 
 
+# --- orch's variant: no slot in D ------------------------------------------------------------
+def wrongclock():
+    """A device X whose clock is off by whole quarter hours (a wrong time zone set by hand: it still
+    changes at everybody's moment) against a neighbour Y with a right clock; X dials Y and Y dials X.
+    With the slot in D, how far each handshake gets is what a listener sees: three frames each way
+    and the end after message 2 ("dial refused"), against a link."""
+    sx, sy = pat(0x10, 32), pat(0x30, 32)
+    now = 1767225600000 + 7 * 60 * 1000
+    print("X's clock off by | slot in D: X dials Y / Y dials X | no slot: X dials Y / Y dials X")
+    for off_h in (0, 0.25, 1, 3, -5, 24):
+        off = int(off_h * 3600 * 1000)
+        res = []
+        for no_slot in (False, True):
+            L.NO_SLOT = no_slot
+            row = []
+            for dialer_off, accept_off, sd, sa in ((off, 0, sx, sy), (0, off, sy, sx)):
+                seen = L.adv_value(L.pub(sa), L.slot_of(now + accept_off))     # what the acceptor announces
+                d = L.Dialer(sd, seen, pat(0x50, 32), pat(0x70, 32))
+                a = L.Acceptor(sa, pat(0x90, 32), pat(0xB0, 64))
+                try:
+                    m3, _ = d.on_message2(a.on_message1(d.message1()), now + dialer_off)
+                    a.on_message3(m3, now + accept_off)
+                    row.append("link")
+                except L.Refused:
+                    row.append("ends after message 2")
+            res.append(" / ".join(row))
+        print(f"  {off_h:+6} h | {res[0]:<44} | {res[1]}")
+    L.NO_SLOT = False
+    print("With the slot, every handshake with X ends after message 2, in both roles and with every")
+    print("neighbour, quarter hour after quarter hour: a pattern that a listener sees across X's changes.")
+
+
 if __name__ == "__main__":
     what = sys.argv[1] if len(sys.argv) > 1 else "all"
     for name, f in (("dedupe", lambda: dedupe(int(sys.argv[2]) if len(sys.argv) > 2 else 4000)), ("skew", skew),
-                    ("nonce", nonce), ("filter", filter), ("stall", stall)):
+                    ("nonce", nonce), ("filter", filter), ("stall", stall),
+                    ("wrongclock", wrongclock)):
         if what in (name, "all"):
             print(f"== {name}")
             f()
