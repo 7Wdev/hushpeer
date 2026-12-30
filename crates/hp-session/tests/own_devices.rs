@@ -123,8 +123,9 @@ fn a_sync_reaches_own_devices_only_and_never_a_graph() {
     let ev = w.e.send_content(&A, &c, 10, &mut w.re).unwrap();
     assert_eq!(msgs(&ev), 0, "the sender keeps no message");
     let out = emits(&ev);
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].1, Some(N), "only the own other device");
+    // a `Block` with its secret takes two pieces since M5c
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(|o| o.1 == Some(N)), "only the own other device");
     let got = w.to(N, &ev);
     assert_eq!(controls(&got), vec![(&A, &E, ctype::SYNC, c.payload.clone())]);
     assert_eq!(msgs(&got), 0);
@@ -144,8 +145,8 @@ fn a_sync_sent_to_one_own_device_reaches_that_device_alone() {
     let ev = w.e.send_sync_to(&N, &c, 10, &mut w.re).unwrap();
     assert!(!ev.iter().any(|e| matches!(e, Event::NoSession { .. })), "M is not asked");
     let out = emits(&ev);
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].1, Some(N));
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(|o| o.1 == Some(N)));
     assert_eq!(controls(&w.to(N, &ev)), vec![(&A, &E, ctype::SYNC, c.payload.clone())]);
     assert!(w.e.send_sync_to(&[9; 16], &c, 10, &mut w.re).unwrap().is_empty(), "an unknown device gets nothing");
     let not_sync = obj(ctype::MANIFEST, vec![]);

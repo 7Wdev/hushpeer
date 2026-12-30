@@ -760,10 +760,52 @@ fn what_was_written_before_a_block_never_goes_again() {
         writes(&o, at, 5, me, 0, 0);
     }
     o.all_hear();
+    // what added him came while he was blocked there: the repair brings it once more
+    o.repairs();
     for at in 0..3 {
         assert_eq!(account::contact_state(&o.d[at].store, &o.id(0)).unwrap(), Some(false), "{at}: a contact again");
         assert_eq!(acked(&o, at), [(1, 2), (2, 1), (3, 0), (4, 0), (5, 0)], "{at}");
     }
+}
+
+/// The same with a block that a newer backup brings to a device in a restore: what was written on it before the
+/// block is given up, and what came after it is not.
+#[test]
+fn a_block_from_a_backup_gives_up_what_was_written_before_it() {
+    let mut o = Own::new("bl-before-r", 3_510, 1, 1);
+    o.comes(0, 0, None);
+    let copy = |o: &Own| contents_v2(&o.d[0].store, &o.d[0].account, o.now / 1000, o.d[0].id(), o.now).unwrap();
+    let without = copy(&o);
+    o.now += HOUR;
+    o.blocks(0, 0, false);
+    let blocked = o.now;
+    let with = copy(&o);
+    let words = o.d[0].account.phrase(&o.d[0].store, &mut o.vault, &mut NoAuth).unwrap();
+    let mut rng = TestRng::seeded(3_511);
+    let dir = tmpdir("bl-before-r2");
+    let mut vault = InMemoryVault::new(&mut rng);
+    let (mut store, account) = Account::restore(&dir, words.expose_secret(), &mut vault, &mut NoAuth, &mut rng, o.now, "R").unwrap();
+    account::replace_restore_v2(&mut store, &account, None, &without, o.now, &mut rng).unwrap();
+    let conv = &hp_crypto::hash(&o.id(0))[..16];
+    store.conn().execute("INSERT OR IGNORE INTO conversation (conv_id, kind, peer_account_id) VALUES (?1, 1, ?2)", params![conv, &o.id(0)[..]]).unwrap();
+    for (n, at) in [(1u8, blocked - HOUR / 2), (2, blocked + HOUR)] {
+        store
+            .conn()
+            .execute(
+                "INSERT INTO message (conv_id, message_id, sender_account_id, sender_device_id, sent_ms, received_ms, content_type, body, state, acked) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, x'00', 0, 0)",
+                params![conv, &[n; 8][..], &account.account_id[..], &account.device.device_id[..], at as i64],
+            )
+            .unwrap();
+    }
+    account::replace_restore_v2(&mut store, &account, None, &with, o.now + 2 * HOUR, &mut rng).unwrap();
+    assert_eq!(account::contact_state(&store, &o.id(0)).unwrap(), None);
+    let acked: Vec<i64> = {
+        let mut st = store.conn().prepare("SELECT acked FROM message ORDER BY message_id").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+    };
+    assert_eq!(acked, [2, 0]);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// One device removes him while another blocks him, and they hear of each other in either order: the

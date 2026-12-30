@@ -551,6 +551,8 @@ fn refresh_block(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN], first_wor
         None if first_word && lww_id(tx, sync_kind::CONTACT_ADDED, account)?.is_none() && is_contact(tx, account)? => {
             news.duties_changed |= mailbox_store::end_duty(tx, account)?;
             *waiting = cut_off(tx, account)?;
+            // an `Unblock` alone doesn't say when the block was: nothing written until now goes again
+            crate::account::give_up(tx, account, None)?;
             Ok(Some(Effect::ContactRemoved(*account)))
         }
         None => Ok(None),
@@ -588,14 +590,14 @@ fn is_contact(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<bo
 
 /// What a block takes from an account at once: every session, a join under way with all it has, and
 /// the outbox rows to it, which it returns (§5.3). Nothing is taken from a blocked account and
-/// nothing goes to it.
+/// nothing goes to it. What the user wrote before the block is given up where its time is known (`apply_body`):
+/// a device may hear of it only when it's over, and what the user wrote after it is to go.
 fn cut_off(tx: &Transaction<'_>, account: &[u8; ACCOUNT_ID_LEN]) -> Result<Dropped> {
     tx.execute("DELETE FROM session WHERE peer_account_id = ?1", [&account[..]])?;
     tx.execute("DELETE FROM session_number WHERE account_id = ?1", [&account[..]])?;
     drop_contact_state(tx, account)?;
     crate::account::end_join(tx, account)?;
     crate::account::drop_claims(tx, account)?;
-    crate::account::give_up(tx, account, None)?;
     crate::account::drop_waiting_rows(tx, account)
 }
 

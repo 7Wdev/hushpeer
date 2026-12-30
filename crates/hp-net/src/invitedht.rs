@@ -10,8 +10,9 @@ use crate::dht::DhtApi;
 
 /// The largest piece (HLD §5.3: items of at most 900 B).
 pub const INVITE_DHT_PIECE: usize = 900;
-/// The most pieces a bundle can have (`INVITE_BUNDLE_MAX` / 900, rounded up).
-pub const INVITE_DHT_PIECES_MAX: usize = hp_wire::consts::INVITE_BUNDLE_MAX.div_ceil(INVITE_DHT_PIECE);
+/// The pieces of a single-use invite's bundle. Only those are here: a personal link's is longer, by its list
+/// of marks, and never goes onto the DHT.
+pub const INVITE_DHT_PIECES_MAX: usize = hp_wire::consts::INVITE_BUNDLE_SEALED_LEN.div_ceil(INVITE_DHT_PIECE);
 /// The items' sequence number: a single-use bundle never changes.
 const SEQ: i64 = 1;
 
@@ -30,7 +31,7 @@ fn salt(i: usize) -> Vec<u8> {
 
 /// The signed items of `sealed` (empty if it is too large).
 pub fn items(key: &Ed25519SigningKey, sealed: &[u8]) -> Vec<MutableItem> {
-    if sealed.is_empty() || sealed.len() > hp_wire::consts::INVITE_BUNDLE_MAX {
+    if sealed.is_empty() || sealed.len() > hp_wire::consts::INVITE_BUNDLE_SEALED_LEN {
         return Vec::new();
     }
     let pk = *key.public_key().as_bytes();
@@ -103,7 +104,7 @@ mod tests {
         }
         let joined: Vec<u8> = it.iter().flat_map(|i| i.value().to_vec()).collect();
         assert_eq!(joined, sealed);
-        assert!(items(&key, &vec![0u8; hp_wire::consts::INVITE_BUNDLE_MAX + 1]).is_empty());
+        assert!(items(&key, &vec![0u8; hp_wire::consts::INVITE_BUNDLE_SEALED_LEN + 1]).is_empty());
     }
 
     /// M4c D7: a sealed suite-0x02 bundle (7 185 B) is 8 DHT items, and the joiner asks for 8.

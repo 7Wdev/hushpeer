@@ -376,7 +376,6 @@ fn cut_off_in(tx: &Transaction<'_>, a: &Id) -> Result<()> {
     account::drop_pending(tx, a)?;
     mailbox_store::end_duty(tx, a)?;
     account::drop_waiting_rows(tx, a)?;
-    account::give_up(tx, a, None)?;
     account::drop_claims(tx, a)
 }
 
@@ -740,6 +739,8 @@ pub(crate) fn apply(store: &mut Store, account: &Account, keys: Option<&AccountK
         for b in &put {
             if !syncstore::has_row(tx, sync_kind::BLOCK, &b.order())? {
                 blockstore::put_whole_in(tx, &mut syncstore::Sealing { sealer, rng: &mut *rng }, &block_op(b), now_ms)?;
+                // what the user wrote before it is never sent again
+                account::give_up(tx, &b.account_id, Some(b.blocked_ms))?;
             }
         }
         for a in &blocked {
@@ -995,6 +996,7 @@ pub fn add_v1_blocks(store: &mut Store, account: &Account, blocks: &[Id], week: 
             } else {
                 tx.execute("INSERT OR IGNORE INTO blocklist (account_id, blocked_ms, source) VALUES (?1, ?2, 1)", params![&a[..], now_ms as i64])?;
                 cut_off_in(tx, a)?;
+                account::give_up(tx, a, None)?;
             }
         }
         tx.execute("UPDATE restore_state SET v1_blocks = ?1 WHERE id = 1", [v1_bytes(&v1)])?;
