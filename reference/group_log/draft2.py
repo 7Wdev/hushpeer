@@ -1,5 +1,6 @@
-"""M5b-groups.md §6.3, second draft (claude/m5b-draft 222cfc98), from the text alone: reigns, then
-levels, one settled after the other.
+"""M5b-groups.md §6.3 from the text alone: the second draft (claude/m5b-draft 222cfc98), and with
+`rules="v5"` (the default since 2026-12-30) the fifth draft's rule 1, 5(c), settled, counts and 6(g)
+(a7652e39): reigns, then levels, one settled after the other.
 
 The text is solved as equations, not walked: every operation that rule 2 does not make stand has
 the status  stands = right(rule 4) and not void(rule 5),  where right and void are read off the
@@ -40,6 +41,15 @@ class Readings:
     drop_l1: str = "about"
     # 6(g): GROUP_MAX_MEMBERS (None: no limit).
     max_members: int | None = None
+    # Rule 1 and 6(g) of the second draft (222cfc98, "v2") or of the fifth (a7652e39, "v5"): the
+    # first good Accept says who; the starts are all good ones by that account (for an offer to
+    # oneself: the first and others of its offer); once the reign ends, only the starts that one of
+    # its own ending offers has seen are left; an offer or Accept that has seen a revocation of
+    # its own device has no effect. 6(g): no Add first, then by (level, depth, hash).
+    rules: str = "v5"
+    # v5: the ending offers of a reign are the offers of the next reign's starts as they are left
+    # after that next reign has ended ("left"), or of all its starts ("all").
+    ending: str = "left"
 
 
 TEXT = Readings()
@@ -120,7 +130,10 @@ class Group:
         assert len(create) == 1
         self.starts = [frozenset(create)]          # each start: a set of Accepts of one offer
         self.owners = [L.ops[create[0]].author]
-        self.offers = [None]                       # the offer each start accepted
+        self.offers = [frozenset()]                # the offers that led to each reign
+        if self.cfg.rules == "v5":
+            self._reigns_v5()
+            return
         while True:
             s, w = self.starts[-1], self.owners[-1]
             cands = []
@@ -142,7 +155,55 @@ class Group:
                              and L.ops[h].author == fo.author)
             self.starts.append(same)
             self.owners.append(fo.author)
-            self.offers.append(t)
+            self.offers.append(frozenset([t]))
+        self._reign_of_ops()
+
+    def _revoked_seen(self, h):
+        """Has op h seen a Devices that revokes its own device?"""
+        L, o = self.log, self.log.ops[h]
+        return any(L.ops[d].kind == "Devices" and L.ops[d].author == o.author
+                   and L.ops[d].arg("revoke") == o.device for d in L.anc[h])
+
+    def _reigns_v5(self):
+        L = self.log
+        all_starts = []
+        while True:
+            k = len(self.starts) - 1
+            s, w = self.starts[k], self.owners[k]
+            good = []
+            for h, o in L.ops.items():
+                if o.kind != "Accept":
+                    continue
+                t = L.ops.get(o.arg("transfer"))
+                if t is None or t.kind != "TransferOwner" or t.author != w:
+                    continue
+                if not (s & L.anc[t.h]) or t.arg("to") != o.author or t.h not in L.anc[h]:
+                    continue
+                if self._revoked_seen(t.h) or self._revoked_seen(h):
+                    continue
+                good.append(h)
+            if not good:
+                break
+            first = min(good, key=lambda h: self.arrival[h])
+            nxt = L.ops[first].author
+            if nxt == w:                           # an offer to oneself
+                same = frozenset(h for h in good if L.ops[h].arg("transfer") == L.ops[first].arg("transfer"))
+            else:
+                same = frozenset(h for h in good if L.ops[h].author == nxt)
+            ending = frozenset(L.ops[h].arg("transfer") for h in same)
+            all_starts.append(same)
+            if k >= 1:                             # reign k ends: keep the starts its ending offers saw
+                kept = frozenset(a for a in s if any(a in L.anc[t] for t in ending))
+                self.starts[k] = kept
+                if self.cfg.ending == "left":
+                    self.offers[k] = frozenset(L.ops[a].arg("transfer") for a in kept)
+            self.starts.append(same)
+            self.owners.append(nxt)
+            self.offers.append(ending)
+        self._reign_of_ops()
+
+    def _reign_of_ops(self):
+        L = self.log
         self.reign = {}
         for h in L.order:
             k = max(i for i, s in enumerate(self.starts) if (s & L.anc[h]) or h in s)
@@ -255,6 +316,10 @@ class Group:
                     return False
         for k in range(1, len(self.starts)):
             new, old = self.owners[k], self.owners[k - 1]
+            if self.cfg.rules == "v5":             # "a reign that X began" only
+                if x == new and self._reign_beside(k, r):
+                    return False
+                continue
             if self.cfg.gave_away == "transition":
                 if x in (new, old) and self._reign_beside(k, r):
                     return False
@@ -267,8 +332,8 @@ class Group:
 
     def _reign_beside(self, k, r, ended_by=None):
         """"its offer hasn't seen the act, and the act hasn't seen its start"."""
-        offer = self.offers[ended_by if ended_by is not None else k]
-        return not self.seen(offer, r) and not self.seen_start(r, k)
+        offers = self.offers[ended_by if ended_by is not None else k]
+        return not any(self.seen(t, r) for t in offers) and not self.seen_start(r, k)
 
     def strong_act(self, r, h, lo):
         """r is an act against h's author that stands, comes from a level above, and counts."""
@@ -283,8 +348,7 @@ class Group:
             k = self.reign[h]
             if k + 1 >= len(self.starts):
                 return False
-            t = self.offers[k + 1]
-            return self.seen(t, h) and not self.seen(t, d)
+            return any(self.seen(t, h) and not self.seen(t, d) for t in self.offers[k + 1])
         for r in L.order:
             if self.seen(r, h) and not self.seen(r, d) and act_against(L.ops[r]) is not None \
                     and self.strong_act(r, h, lo):
@@ -309,7 +373,7 @@ class Group:
         # (c)
         if lo == 1:
             k = self.reign[h]
-            if k + 1 < len(self.starts) and not self.seen(self.offers[k + 1], h):
+            if k + 1 < len(self.starts) and not any(self.seen(t, h) for t in self.offers[k + 1]):
                 return "c"
         for r in L.order:
             if not self.beside(r, h):
@@ -344,8 +408,12 @@ class Group:
             ins = [x for x, p in persons.items() if p.status != "out"]
             if len(ins) > cap:
                 stay = [x for x in ins if persons[x].status in ("owner", "admin")]
-                rest = sorted((x for x in ins if persons[x].status == "member"),
-                              key=lambda x: keys[x] or (10 ** 9, b""))
+                if self.cfg.rules == "v5":         # no Add first, then (level, depth, hash)
+                    rest = sorted((x for x in ins if persons[x].status == "member"),
+                                  key=lambda x: (0,) if keys[x] is None else (1,) + keys[x])
+                else:
+                    rest = sorted((x for x in ins if persons[x].status == "member"),
+                                  key=lambda x: keys[x] or (10 ** 9, b""))
                 room = max(0, cap - len(stay))
                 for x in rest[room:]:
                     persons[x] = Person()
@@ -414,7 +482,10 @@ class Group:
         mus = last([h for h in ops if L.ops[h].kind in ("Mute", "Unmute")
                     and not any(self.seen(q, h) for q in rl)])
         muted = any(L.ops[h].kind == "Mute" for h in mus)
-        gk = [(L.depth[h], h) for h in ops if L.ops[h].kind == "Add" or is_promotion(L.ops[h])]
+        if self.cfg.rules == "v5":
+            gk = [(self.level(h), L.depth[h], h) for h in ops if L.ops[h].kind == "Add" or is_promotion(L.ops[h])]
+        else:
+            gk = [(L.depth[h], h) for h in ops if L.ops[h].kind == "Add" or is_promotion(L.ops[h])]
         if not inn:
             return Person("out", muted), None
         return Person("admin" if adm else "member", muted), (min(gk) if gk else None)

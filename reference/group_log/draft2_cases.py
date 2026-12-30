@@ -10,6 +10,7 @@ from dataclasses import replace
 
 import draft2 as D2
 from draft2 import TEXT
+V2 = replace(TEXT, rules="v2")
 from draft_cases import add, admin, chain
 from model import Log, mk
 
@@ -266,8 +267,11 @@ def revoked_device_offers():
     rev = mk("O", "O2", "Devices", [last], revoke="O1", mv=2)
     t = mk("O", "O1", "TransferOwner", [rev], to="T")          # O1 has seen its own revocation
     acc = mk("T", "T1", "Accept", [t], transfer=t.h)
-    S, st, g = one(ops + [rev, t, acc])
+    S, st, g = one(ops + [rev, t, acc], V2)
     assert S.owner == "T"
+    print("  fifth draft:")
+    S, st, g = one(ops + [rev, t, acc])
+    assert S.owner == "O"
 
 
 @case
@@ -284,10 +288,14 @@ def two_offers_one_account():
     r2 = mk("D", "D2", "Remove", [a2], member="Y")
     hist = ops + [t1, t2, a1, a2, r1, r2]
     print("  D1's Accept got first:")
-    S1, _, _ = one(hist, arrival=by_arrival(hist, a1))
+    S1, _, _ = one(hist, V2, arrival=by_arrival(hist, a1))
     print("  D2's Accept got first:")
-    S2, _, _ = one(hist, arrival=by_arrival(hist, a2))
+    S2, _, _ = one(hist, V2, arrival=by_arrival(hist, a2))
     assert S1.owner == S2.owner == "D" and S1.key() != S2.key()
+    print("  fifth draft, either order:")
+    T1, _, _ = one(hist, arrival=by_arrival(hist, a1))
+    T2, _, _ = one(hist, arrival=by_arrival(hist, a2), quiet=True)
+    assert T1.key() == T2.key()
 
 
 @case
@@ -307,7 +315,7 @@ def counts_began():
 def full_by_dated_back_add():
     """6(g) with GROUP_MAX_MEMBERS = 3: N has been in for long; member M adds Z with old parents,
     so Z's Add has a smaller depth than N's, and N is out. A member evicts another."""
-    cfg = replace(TEXT, max_members=3)
+    cfg = replace(V2, max_members=3)
     ops, last = chain(("SetPolicy", dict(add_members="all")), *add("M"))
     m_add = last
     filler = []
@@ -322,6 +330,9 @@ def full_by_dated_back_add():
     print("  after M's Add(Z) with old parents:")
     S, st, g = one(ops + filler + [n_add, z], cfg)
     assert "N" in S0.roles and "N" not in S.roles and "Z" in S.roles
+    print("  fifth draft (an owner's Add before a member's):")
+    S5, _, _ = one(ops + filler + [n_add, z], replace(TEXT, max_members=3))
+    assert "N" in S5.roles and "Z" not in S5.roles
 
 
 @case
@@ -438,6 +449,56 @@ def role_and_mute_beside_remove():
     by = mk("O", "O1", "Add", [bx], member="Y")
     S, st, g = one(ops + [px, my, rx, ry, bx, by])
     assert S.roles["X"] == "member" and "Y" in S.muted
+
+
+# --------------------------------------------------------------------------------------------
+# The fifth draft's rule 1 (a7652e39)
+
+@case
+def v5_second_offer_dated_back():
+    """Fifth draft, rule 1: O gives the group to D (T1), then removes X too late (after T1). D gives
+    it on to E. Then O and D, both owners of before, slip in a second offer to D, dated back after
+    O's Remove(X), and D accepts it: it would be a start of D's reign whose offer has seen the
+    Remove. Pruned, since D's ending offer hasn't seen it: X stays in. With every start's offer
+    counting ("ending=all"), X would be out."""
+    ops, last = chain(*add("D", "E", "X"))
+    t1 = mk("O", "O1", "TransferOwner", [last], to="D")
+    rx = mk("O", "O1", "Remove", [t1], member="X")             # too late: after the offer
+    a1 = mk("D", "D1", "Accept", [t1], transfer=t1.h)
+    t2 = mk("D", "D1", "TransferOwner", [a1], to="E")
+    a2 = mk("E", "E1", "Accept", [t2], transfer=t2.h)
+    base = ops + [t1, rx, a1, t2, a2]
+    S0, _, _ = one(base, quiet=True)
+    t1b = mk("O", "O2", "TransferOwner", [rx], to="D")          # dated back, has seen the Remove
+    a1b = mk("D", "D2", "Accept", [t1b], transfer=t1b.h)
+    hist = base + [t1b, a1b]
+    arr = Log(base).order + [t1b.h, a1b.h]
+    print("  fifth draft:")
+    S, st, g = one(hist, arrival=arr)
+    print("  with every start's offer as an ending offer:")
+    S2, _, _ = one(hist, replace(TEXT, ending="all"), arrival=arr)
+    assert "X" in S0.roles and S.key() == S0.key() and "X" not in S2.roles
+
+
+@case
+def v5_pruned_honest_start():
+    """Fifth draft, the honest cost of pruning: O1 and O2 both offer the group to D, D1 and D2
+    accept. D2, which hasn't heard of D1's Accept, removes Y as the owner. D1 gives the group to E
+    before it has heard of anything of D2's. While D owns the group Y is out; once D's reign ends,
+    D2's start is pruned, its Remove is a member's, and Y is back."""
+    ops, last = chain(*add("D", "E", "Y"))
+    t1 = mk("O", "O1", "TransferOwner", [last], to="D")
+    t2 = mk("O", "O2", "TransferOwner", [last], to="D")
+    a1 = mk("D", "D1", "Accept", [t1], transfer=t1.h)
+    a2 = mk("D", "D2", "Accept", [t2], transfer=t2.h)
+    ry = mk("D", "D2", "Remove", [a2], member="Y")
+    print("  while D owns it:")
+    S0, _, _ = one(ops + [t1, t2, a1, a2, ry])
+    te = mk("D", "D1", "TransferOwner", [a1], to="E")
+    ae = mk("E", "E1", "Accept", [te], transfer=te.h)
+    print("  after D1 gives it to E:")
+    S, st, g = one(ops + [t1, t2, a1, a2, ry, te, ae])
+    assert "Y" not in S0.roles and "Y" in S.roles and not st[ry.h]
 
 
 def main():

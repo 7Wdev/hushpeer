@@ -149,3 +149,28 @@ To check that the comparison can find a difference at all, I ran my side under o
 - I'd take `reigns.py`'s choice: an owner of before has been in the longest. The text should say so.
 
 Everywhere else the two programs agree, including on every point of §4 where I took the reading that `reigns.py` takes.
+
+## 7. The fifth draft (a7652e39)
+
+No new model: `draft2.py` has the fifth draft's rule 1, 5(c), settled, counts and 6(g) as `rules="v5"`, now the default. The second draft's rules stay as `rules="v2"`.
+
+**Rule 1 as I read it:**
+- An `Accept` is *good* if its offer is by the reign's owner and has seen a start of the reign, before any pruning. An offer or `Accept` that has seen a revocation of its own device has no effect.
+- The first good one that came says who is next. The starts are all good ones by that account; for an offer to oneself, the first one and others of its offer.
+- When that reign ends, its starts are pruned to those that one of its ending offers has seen. A reign's *ending offers* are the offers of the next reign's starts as they are left after the pruning (`ending="left"`).
+
+**Cases:** 26, all pass.
+- The three breaks that the draft cures now assert the cure under v5 and the break under v2: the revoked device's offer, two offers to one account, and 6(g) with an `Add` dated back.
+- New, `v5_second_offer_dated_back`: O and D, both owners of before, slip in a second offer to D, dated back, that has seen a removal O made too late. Pruned, so nothing changes. If every start's offer counted as an ending offer (`ending="all"`), the removal would stand. The text should say that the ending offers are those of the starts *that are left*.
+- New, `v5_pruned_honest_start`, the honest cost of pruning: O1 and O2 both offer the group to D, and D1 and D2 accept. D2, not having heard of D1's `Accept`, removes Y as the owner. Then D1 gives the group on before it has heard of D2. While D is the owner Y is out. When D's reign ends, D2's start is pruned, its `Remove` becomes a member's and is void, and Y is back. What O did that only O2's offer had seen is undone at that moment too.
+
+**Random search** (`draft2_explore.py 300 21`, v5): 118 046 histories, of which 5 850 have three or more reigns, 81 587 an open offer and 5 503 two accepted offers in one reign.
+- Not exactly one end state: 0. The walk differs: 0. A void operation taken away changes something: 0.
+- Another arrival order changes the state 995 times, each time with other owners. **With the same owners, never**: break 2 is cured.
+- An owner of before never becomes the owner again. The 7 changes by owners of before are owners who had left, taking back what they had done as admins.
+
+**Against `reigns.py` of a7652e39:** the same state over:
+- all 41 of its cases (the three with a limit included);
+- 1 000 of its random histories;
+- 4 000 of mine;
+- the 36 runs of my cases.

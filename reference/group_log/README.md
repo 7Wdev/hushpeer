@@ -28,12 +28,12 @@ The model has no cryptography:
 | `draft_explore.py` | Random histories against the draft: forks from an early point, two devices for each account, late operations from devices that lost a right, transfers with `Seen` and `Accept`. |
 | `levels_h.py` | H1 to H10 of the second draft's §6.4, run against `levels.py` (`decided_out`). |
 | `draft2.py` | The second spec draft's §6.3 (`claude/m5b-draft` at 222cfc98): reigns, then levels, solved as equations, and the walk of its "order of work". The choices the text leaves open are `Readings`. |
-| `draft2_cases.py` (24) | H1 to H10 and the withdrawal, as §6.4 says; then one case for each finding of `docs/reports/M5b-draft2-log-rules.md`. |
+| `draft2_cases.py` (26) | H1 to H10 and the withdrawal, as §6.4 says; then one case for each finding of `docs/reports/M5b-draft2-log-rules.md`. |
 | `draft2_explore.py` | Random histories with many offers, open offers and three and more reigns: one end state, the walk, late operations, void ones taken away, the other readings, other arrival orders. |
 | `draft2_compare.py` | `draft2.py` against the draft author's `reigns.py` (given by its path) over their cases, their random histories and mine. |
 
 ```
-python draft2_cases.py       # the second draft: 24 cases
+python draft2_cases.py       # the second and fifth drafts: 26 cases
 python draft2_explore.py 420 11
 python draft2_compare.py <path of reigns.py> 2000 8000 5
 python draft_cases.py        # the draft: 16 cases
