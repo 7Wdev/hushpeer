@@ -1,6 +1,6 @@
 # M6 spec: Bluetooth links (`hp-link-ble`, HLink)
 
-**Status: first draft, 2026-12-30, by a Cloud helper from `docs/briefs/M6-bluetooth.md`. Not approved; no product code before an owner's yes.** Written against `main` e52497cb. The owner's questions are in §12, orch's in §13.
+**Status: second draft, 2026-12-30, with orch's first review (issue #1, 8205484202: §3, §7 and §13 read), by a Cloud helper from `docs/briefs/M6-bluetooth.md`. Not approved; no product code before an owner's yes.** Written against `main` e52497cb. The questions of §12 are left to orch and the Stand-in by the owner, all but the phones of 12. orch's answers to §13 stand there.
 
 *How sure a statement is:* **[sim]** ran in `hp-sim`; **[calc]** worked out from constants; **[read]** read in the code or in a system's documents, not tried; **[S2]** only a real radio can tell, and the number stays open until the Bluetooth test (§11) has it. Nothing here was tried on a radio.
 
@@ -21,7 +21,7 @@ Recorded in the HLD with the code, if approved.
 | B5 | §7.1: `BLAKE3-keyed(node_key, 15-min slot)[..8]` | The same, with a label, and the *public* key as the key (§4.1) | The HLD doesn't say which key. The other end has to check the value, so it must be one that it gets |
 | B6 | – | **A device whose Bluetooth address is fixed doesn't use Bluetooth** (§8.3) | It would send one and the same mark all its life. *Question 6* |
 | B7 | §8.2: the filter holds the tags a device listens for | It's filled up with random tags to a step: 32, 64, 128, 256, 512, 1 024, 2 000 (§7.3). On every kind of link | The number of tags is a mark |
-| B8 | M4 §14.1: `Hello.uplink` is 0 on every link | It says the truth on radio and LAN links, and what a neighbour hands over goes on to the internet (§6.3) | D1. It's one more bit by which devices differ |
+| B8 | M4 §14.1: `Hello.uplink` is 0 on every link | **Stays 0 in M6.** The way out through a neighbour's internet is a small milestone of its own (orch, §6.3) | D1 needs it, on a LAN as well, and it isn't Bluetooth's |
 | B9 | §5.3 "Nearby": a 6-digit code "over the handshake transcript" | Not in M6, or only with a commitment before the keys (§9.2). *Question 8* | Somebody between the two can try keys until both show the same digits: a million tries |
 
 HLD §14 gets the new rows of §7, whatever is decided.
@@ -101,6 +101,7 @@ Then every frame is `CounterAead` over 496 B of plaintext, counter from 0 in eac
 
 ### 3.3 Checks
 
+- **An `x_pub` or `ct` that isn't well-formed** is refused before anything else is worked out.
 - An X25519 result of all zeros, an unknown `ver`, a filling that isn't zero, a seal that doesn't open: the link closes, and nothing is said about why.
 - **D knows whom it dialed:** `s_A` must give the 8 bytes of the announcement that it answered (§4.1), for the current or the previous quarter hour. Otherwise it closes.
 - **A knows what D would announce,** and so finds a second link to the same device (§6.2).
@@ -114,7 +115,7 @@ Then every frame is `CounterAead` over 496 B of plaintext, counter from 0 in eac
 - *Checked against a quantum computer that is there today:* it could pose as a radio key during its quarter hour. That brings nothing which a device in the middle doesn't have anyway.
 - **It doesn't prove that somebody is near.** Two devices of an attacker can pass the bytes on, from one town to another.
 
-**Tests:** vectors for one whole handshake from fixed seeds; a second program from this text alone; a fuzz target on each message; each byte flipped once; the messages of two handshakes mixed.
+**Tests:** vectors for one whole handshake from fixed seeds; a second program from this text alone; a fuzz target on each message; each byte flipped once; an `x_pub` and a `ct` that aren't well-formed; the messages of two handshakes mixed, and message 2 of one put into another with the same `e_D` (orch).
 
 ---
 
@@ -151,7 +152,7 @@ A device offers one GATT service with that UUID:
 3. **GATT,** otherwise and always with Windows: a frame is cut into pieces of `min(MTU − 3, 512)` bytes, in order, with nothing added. At an MTU of 515 and more a frame is one piece. Below `BLE_MTU_MIN` = 185 the link closes.
    - A lost piece shifts all that follows, the next seal doesn't open, and the link closes. So nothing is ever taken wrongly, and it costs a new link. **[S2: how often]**
    - At most `BLE_CREDITS` = 8 frames are on their way without a `CREDIT`; it's sent after every 4.
-- **`psm` changes with the identity** (the listening socket is opened anew), and it isn't in the announcement: it would be a mark that outlives the change.
+- **`psm` changes with the identity** (the listening socket is opened anew), and it isn't in the announcement. *If the spike shows that phones may read it there,* it goes in as one byte more (30 of 31 bytes; an LE `psm` is 0x80 to 0xFF), and saves the reading of `INFO` (orch). It must then change at the same moment as `D`, or it's a mark.
 - **Never pairing, never bonding.** No characteristic asks for encryption, and a request to pair is refused: a bond carries the device's fixed identity. What HLink gives is stronger than what Bluetooth would add.
 
 ---
@@ -186,11 +187,13 @@ A device offers one GATT service with that UUID:
 
 After the handshake both know both values of `D`. If two links to the same `s` are up, the one dialed by the lower `D` stays. With somebody whom this device has on the LAN as well, two links stay: neither side can know that it's the same stranger, and it mustn't be told. For a contact both get bound, and whatever goes to it takes the LAN one first (the router's "bound link" choice, by `rtt_ms`).
 
-### 6.3 `uplink`
+### 6.3 `uplink`, not in M6
 
-A device with internet sets `Hello.uplink` on radio and LAN links, and `metered` when its internet is metered, both by D1 and ALGORITHMS §8. `battery` stays at its fixed 3: "best battery class" as a tie-break isn't worth a mark.
+*orch, 2026-12-30: a small milestone of its own, by the device's own anchor.* What it has to do, so that it isn't lost:
+- A device with internet sets `Hello.uplink` on radio and LAN links, and `metered` when its internet is metered, both by D1 and ALGORITHMS §8. `battery` stays at its fixed 3: "best battery class" as a tie-break isn't worth a mark.
+- **The other half is missing [read]:** a bundle that comes by case G is kept, but we found no place where `hp-node` then passes it on to the internet. It goes by the device's own anchor, with train 5's "take it there": the neighbour's phone then shows its address to nobody who announces a tag. It costs the carrier's data, under the caps of HLD §7.4.
 
-**The other half is missing [read]:** a bundle that comes by case G is kept, but we found no place where `hp-node` then looks up its tags on the internet. It has to: `IH_tag`, then `IH_held`, as HLD §7.4 says, or by its anchor, as train 5's "take it there" does it. By the anchor is the better way: the neighbour's phone then shows its address to nobody who announces a tag. It costs the carrier's data, under the caps of HLD §7.4. *For orch.*
+*Until then* a phone without internet reaches over Bluetooth only whom other phones carry its messages to.
 
 ### 6.4 What the simulator says
 
@@ -325,7 +328,7 @@ Two phones, no code scanned, both show 6 digits. As HLD §5.3 has it, somebody i
 | T5 | **A changed app,** connected before and after a change, over the hour, with everything that its links gave it but bundles | the same, but for `uplink`, `metered`, paused |
 | T6 | The same with a bundle of its own | it does know the device again. The test shows how long, so that §7.2 stays true |
 | T7 | Contact, stranger, own device: who is dialed, how long links stay, the frames in the first 10 s | no difference |
-| T8 | A phone without internet beside one with: a message to somebody far away and the answer | arrives; the helper's address isn't shown to whoever announces the tag |
+| T8 | *With the milestone of §6.3:* a phone without internet beside one with: a message to somebody far away and the answer | arrives; the helper's address isn't shown to whoever announces the tag |
 | T9 | Two engines over the made-up radio: first contact, 100 messages each way, a long message, typing, a linked device without history | all of M3's and M5a's checks that apply |
 | T10 | Fifty announcements and connections of a disturber | real neighbours still get a link; no crash; nothing grows without a limit |
 
@@ -375,7 +378,7 @@ In the order of what hangs on it. Phone models and Android versions beside every
 
 ## 12. Questions for an owner
 
-Each with what we'd pick and why. None is decided.
+Each with what we'd pick and why. **The owner leaves them to orch and the Stand-in (2026-12-30).** None is decided yet. 12 is about who has a phone to lend, so it stays with the owners. The approval of the whole spec stays with them, too.
 
 1. **When two phones meet again within a day, may they take a shortcut?** The design has one. It would let any stranger's phone know yours again for 24 hours, and it leaves out the post-quantum step. **Our pick: no shortcut.** The full greeting takes about a tenth of a second at the speed the design counts with.
 2. **Every contact of yours can notice when you're within some 30 m of them, also of a small device that they've left somewhere.** It follows from how messages find their way. It ends up to 4 days after you block them. **Our pick: accept it, and say it in the app** where a contact is added. The other way is to have no Bluetooth.
@@ -392,17 +395,20 @@ Each with what we'd pick and why. None is decided.
 
 ---
 
-## 13. For orch
+## 13. For orch: asked, and answered (8205484202)
 
-*Provisional, each ours.*
-1. HLink's key schedule (§3.2), above all: `s` under the key after X-Wing, an empty seal after `es` and `se`, the split over `h6`.
-2. The radio's key apart from the LAN's (B2), and that two links to one stranger stay (§6.2).
-3. The filter in steps (B7): are random tags in it harmless for the sketch and for `R1`? We think so, at 4 bits each.
-4. The packet made for one phone (§7.2): do you see anything that helps and isn't "carry less"?
-5. `uplink` and its missing half (§6.3): by the anchor, with train 5's messages?
-6. A bound radio link keeps its bucket, as a bound LAN link does. With 2 a second, a contact with two devices (some 90 pieces) takes 64 at once and the rest in 14 s. Should it be let off, as on the internet?
-7. Does `meet(c)` (M5a V8) count radio links alone from now on, or LAN links as well? We'd count both: a mailbox can hand over on either.
-8. HLD §9.1 says that a device's own first sending can't be told from relaying. For a listener that hears everything, it can (§7.1). Should own bundles wait a mix delay on radio too? It costs up to 2 s for each message, and an owner said on 2026-12 "random delays will be introduced in the mixnet part not now".
+| | Asked | orch |
+|---|---|---|
+| 1 | HLink's key schedule (§3.2): `s` under the key after X-Wing, an empty seal after `es` and `se`, the split over `h6` | **Right,** by reading. Two tests more (§3.4) |
+| 2 | Two links to one stranger stay (§6.2) | Let them stand |
+| 3 | The filter in steps (B7) | **Harmless.** Can go to `main` on its own, after train 5 |
+| 4 | The packet made for one phone (§7.2) | No way round it while phones carry for strangers. Question 3 of §12 |
+| 5 | `uplink` and its missing half (§6.3) | By the own anchor, a small milestone of its own |
+| 6 | A bound radio link keeps its bucket: a contact with two devices (some 90 pieces) takes 64 at once and the rest in 14 s | Keep it |
+| 7 | Does `meet(c)` (M5a V8) count radio links and LAN links? | Both |
+| 8 | A listener that hears everything can tell a device's own first sending from relaying (§7.1). Should own bundles wait on radio? | **No:** the owner wants no delays before the mixnet. HLD §9.1 gets the sentence |
+
+orch hasn't read the rest yet (§4, §5, §6.1, §8 to §11).
 
 ---
 

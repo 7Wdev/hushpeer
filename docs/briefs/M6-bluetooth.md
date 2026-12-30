@@ -39,7 +39,7 @@ Two devices within some 30 m of each other find each other and connect, without 
 3. **The 24 h ticket of HLD §7.1 would undo the rotation.** Whoever shows one is known again by the other end for a day, over 96 changes of identity. It also saves the post-quantum step at each reconnect, which the owner doesn't want traded for speed. The step costs 7 frames, 3.6 KB. The spec drops the ticket.
 4. **On Linux the address is fixed unless somebody changes a setting** (BlueZ `main.conf`: `Privacy` is "off" by default). A PC like that would send the same address all its life.
 5. **Two marks are left in what the router tells a neighbour.** The number of tags in the interest filter stays about the same from hour to hour, and differs from device to device. And a stranger can hand a phone a packet made for the purpose, and know that phone again by it for up to 72 h. Both are there on a LAN today; with radio it's everybody whom one passes in the street. The first can be closed, the second not.
-6. **Bluetooth has to say `uplink`,** or a phone without internet gets nothing out through its neighbour (D1). The field is 0 on every link today, and we found nothing in `hp-node` that looks up the tags of a bundle taken over in that way.
+6. **A phone without internet gets nothing out through its neighbour's** (D1), on a LAN neither. `Hello.uplink` is 0 on every link today, and we found nothing in `hp-node` that passes on a bundle taken over in that way. orch makes it a small milestone of its own.
 7. **The 6-digit code of HLD §5.3 ("nearby") isn't safe as written.** Whoever stands between two phones can try keys until both show the same 6 digits. It needs a commitment first, as linking a device has. No milestone names it.
 8. **Windows** lets an app add our 8 bytes to its announcement only through its GATT server (Windows 10 1903 and later), and has no L2CAP channels. **A 16-bit number for the service costs 3 450 US dollars;** a 128-bit one is free and still fits the 31 bytes of an announcement.
 
@@ -54,7 +54,7 @@ Two devices within some 30 m of each other find each other and connect, without 
 | **4** | **Android:** the Kotlin part, the background service, and a small test app that runs a node, since `hp-cli` in `adb shell` has no Bluetooth. An app of its own, so nobody touches `android/` | 0, 3 | a Cloud helper writes it, the Stand-in runs it |
 | **5** | **Windows** | 0, 3 | the Stand-in, who has the PC |
 | **6** | **Linux** | 0, 3 | a Cloud helper; it needs somebody with a Linux PC and a Bluetooth adapter to run it |
-| **7** | **What a neighbour learns:** filters in steps, `uplink` with its other half | nothing; the filters can come with any train | a Cloud helper, orch first |
+| **7** | **What a neighbour learns:** filters in steps | train 5 being on `main` (the router) | a Cloud helper |
 | **8** | **Power:** the duties of HLD §7.4 from the phone's real state, scanning by it | 4 | a Cloud helper, the Stand-in measures |
 | **9** | **Linking a device over Bluetooth,** without history | 2 to 4 | a Cloud helper |
 | **10** | **Attacks:** a listener and a changed app in the simulator, everything of spec §7; review | each piece | orch and the reference, then the Stand-in |
