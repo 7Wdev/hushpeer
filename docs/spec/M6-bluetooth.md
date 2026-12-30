@@ -1,6 +1,6 @@
 # M6 spec: Bluetooth links (`hp-link-ble`, HLink)
 
-**Status: second draft, 2026-12-30, with orch's first review (issue #1, 8205484202: §3, §7 and §13 read), by a Cloud helper from `docs/briefs/M6-bluetooth.md`. Not approved; no product code before an owner's yes.** Written against `main` e52497cb. The questions of §12 are left to orch and the Stand-in by the owner, all but the phones of 12. orch's answers to §13 stand there.
+**Status: second draft, 2026-12-30, with orch's first review (issue #1, 8205484202: §3, §7 and §13 read), by a Cloud helper from `docs/briefs/M6-bluetooth.md`. Not approved; no product code before an owner's yes.** Written against `main` e52497cb. Of the questions of §12, six are decided by orch, five wait for the Stand-in, and 12 is the owners'. orch's answers to §13 stand there.
 
 *How sure a statement is:* **[sim]** ran in `hp-sim`; **[calc]** worked out from constants; **[read]** read in the code or in a system's documents, not tried; **[S2]** only a real radio can tell, and the number stays open until the Bluetooth test (§11) has it. Nothing here was tried on a radio.
 
@@ -295,7 +295,7 @@ HLD §7.4 says what a phone does for others at each level, and that stays. This 
 | Bluetooth is off on the phone | – | – | The app says once what that means. It never switches it on |
 
 - **The two pull against each other:** §6.4 wants a link within 10 to 20 s, and Android's thrifty way of looking listens for about a tenth of the time. One side with its ear open is enough, since the one that announces loses little by it. If the phone lies still and nobody new has come for 10 min, the share may go down.
-- **The budget:** at most 5 % of the battery in 24 h alone, 10 % among others, screen off. *Question 5.* Whether both can be had: **[S2]**. If they can't, the owner chooses between battery and delivery, with the numbers.
+- **The budget, a target until a phone has shown it:** at most 5 % of the battery in 24 h alone, 10 % among others, screen off. *Question 5.* Whether both can be had: **[S2]**. If they can't, the owner chooses between battery and delivery, with the numbers.
 
 ---
 
@@ -378,7 +378,12 @@ In the order of what hangs on it. Phone models and Android versions beside every
 
 ## 12. Questions for an owner
 
-Each with what we'd pick and why. **The owner leaves them to orch and the Stand-in (2026-12-30).** None is decided yet. 12 is about who has a phone to lend, so it stays with the owners. The approval of the whole spec stays with them, too.
+Each with what we'd pick and why. **The owner leaves them to orch and the Stand-in (2026-12-30).** 12 is about who has a phone to lend, so it stays with the owners. The approval of the whole spec stays with them, too.
+
+**orch says yes to our pick in all eleven (8217466793):**
+- **Decided, on orch's word alone: 1, 3, 6, 8, 9, 10.**
+- **Still to hear from the Stand-in: 2, 4, 5, 7, 11.** They're about what the user sees and what a real phone does, and `jni` is a new dependency.
+- For 5, the 5 and 10 % are targets until a phone has shown them.
 
 1. **When two phones meet again within a day, may they take a shortcut?** The design has one. It would let any stranger's phone know yours again for 24 hours, and it leaves out the post-quantum step. **Our pick: no shortcut.** The full greeting takes about a tenth of a second at the speed the design counts with.
 2. **Every contact of yours can notice when you're within some 30 m of them, also of a small device that they've left somewhere.** It follows from how messages find their way. It ends up to 4 days after you block them. **Our pick: accept it, and say it in the app** where a contact is added. The other way is to have no Bluetooth.
