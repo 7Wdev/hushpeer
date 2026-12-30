@@ -226,6 +226,18 @@ pub(crate) enum EngineInput {
     RevocationSigned(CommandId, RevokeSigned),
 }
 
+/// The inputs that wait, as one round takes them: however many ticks are among them, one is left, and it
+/// comes last. A timer sends a tick every 250 ms whether the last one was done or not, so with a tick that
+/// takes longer than that, on a slow device with many contacts, the queue would only grow, and with it the
+/// time that every answer lies in it. And what has come already counts before a tick looks what didn't.
+fn one_tick(batch: &mut Vec<EngineInput>) {
+    let n = batch.len();
+    batch.retain(|i| !matches!(i, EngineInput::Tick));
+    if batch.len() < n {
+        batch.push(EngineInput::Tick);
+    }
+}
+
 /// M5a §3.2, R1: the AIK's signature of a revoking manifest, made off the engine thread
 /// (`sign_revocation`); the commit (`Live::commit_revocation`) checks it again.
 pub(crate) struct RevokeSigned {
@@ -1327,6 +1339,7 @@ impl Engine {
                     Err(_) => break,
                 }
             }
+            one_tick(&mut batch);
             let mut stop = false;
             let t0 = std::time::Instant::now();
             self.sim_t0 = Some(t0);
@@ -21586,5 +21599,23 @@ mod typing_step_tests {
         assert_eq!(flows(&mut eng), 1, "control");
         drop((eng, rt));
         w.o.cleanup();
+    }
+}
+
+#[cfg(test)]
+mod one_tick_tests {
+    use super::*;
+
+    /// A round takes one tick, after everything else, however many were sent meanwhile; and none if none was.
+    #[test]
+    fn a_round_has_one_tick_and_it_comes_last() {
+        let other = |i: u64| EngineInput::Command(i, Command::Stats);
+        let order = |v: &[EngineInput]| -> Vec<Option<u64>> { v.iter().map(|i| if let EngineInput::Command(c, _) = i { Some(*c) } else { None }).collect() };
+        let mut v = vec![EngineInput::Tick, other(1), EngineInput::Tick, EngineInput::Tick, other(2)];
+        one_tick(&mut v);
+        assert_eq!(order(&v), [Some(1), Some(2), None]);
+        let mut v = vec![other(1), other(2)];
+        one_tick(&mut v);
+        assert_eq!(order(&v), [Some(1), Some(2)]);
     }
 }
