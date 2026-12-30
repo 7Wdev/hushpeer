@@ -452,7 +452,8 @@ fn whom(net: &mut Net, live: &Live, all: &[[u8; 32]], now: u64) -> Vec<[u8; 32]>
 }
 
 /// A contact that was not found is read again until it is: after 10 s, then every 30 s while the pull goes
-/// on, then after 5 min, 15 min and every hour, over a restart too. One whose beacon the DHT gives only later
+/// on, then after 5 min and more and more rarely, down to once a day. After a restart the next read is an
+/// hour after the last one at the earliest. One whose beacon the DHT gives only later
 /// is found so, and not looked for after that. Nobody writes anything here.
 #[test]
 fn a_contact_that_was_not_found_is_read_again_until_it_is() {
@@ -496,7 +497,7 @@ fn a_contact_that_was_not_found_is_read_again_until_it_is() {
     }
     at += AGAIN_MS;
     assert_eq!(step(&mut net, &mut p, at), rest, "the last one that was due in the pull");
-    for wait in [5 * MIN, 15 * MIN, HOUR, HOUR] {
+    for wait in [5 * MIN, 15 * MIN, HOUR, 2 * HOUR, 4 * HOUR, 8 * HOUR, 24 * HOUR, 24 * HOUR] {
         assert_eq!(step(&mut net, &mut p, at + wait - 1), [[0; 32]; 0], "before {wait} ms");
         at += wait;
         assert_eq!(step(&mut net, &mut p, at), rest, "after {wait} ms");
@@ -506,8 +507,12 @@ fn a_contact_that_was_not_found_is_read_again_until_it_is() {
     p.e.e.open_existing().unwrap();
     at += MIN;
     net.join(E, &mut p.e, at);
-    assert_eq!(step(&mut net, &mut p, at + 4 * MIN - 1), [[0; 32]; 0]);
-    assert_eq!(step(&mut net, &mut p, at + 4 * MIN), rest);
+    at -= MIN;
+    for wait in [HOUR, 2 * HOUR] {
+        assert_eq!(step(&mut net, &mut p, at + wait - 1), [[0; 32]; 0], "before {wait} ms");
+        at += wait;
+        assert_eq!(step(&mut net, &mut p, at), rest, "after {wait} ms");
+    }
 }
 
 /// Who goes first: of those that were not found and are due, the most active before those that were not

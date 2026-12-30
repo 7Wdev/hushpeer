@@ -49,8 +49,14 @@ const OLD_OBJECT_MS: u64 = 10 * 60_000;
 const AGAIN_FIRST_MS: u64 = 10_000;
 /// And from then on after so long, since the same nodes would most likely be asked again.
 const AGAIN_MS: u64 = 30_000;
-/// And after the pull at these intervals, the last one for good, while it has no manifest here.
-const AGAIN_LATER_MS: [u64; 3] = [5 * 60_000, 15 * 60_000, 60 * 60_000];
+/// And after the pull at these intervals, the last one for good, while it has no manifest here. They are
+/// only the second net: a contact that is off gets a notice (step 6) and comes by itself, and with hundreds
+/// of them each read costs data.
+const AGAIN_LATER_MS: [u64; 7] = [5 * 60_000, 15 * 60_000, HOUR_MS, 2 * HOUR_MS, 4 * HOUR_MS, 8 * HOUR_MS, 24 * HOUR_MS];
+/// After a start outside the pull it goes on with this one of them, so that an app that starts often doesn't
+/// begin with the short ones each time.
+const AGAIN_AT_START: usize = 2;
+const HOUR_MS: u64 = 60 * 60_000;
 
 const fn ms(d: core::time::Duration) -> u64 {
     d.as_millis() as u64
@@ -374,11 +380,11 @@ impl Live {
         let rows: Vec<([u8; 32], Option<u64>)> = rows.iter().filter_map(|(a, t)| Some((a.as_slice().try_into().ok()?, t.map(|t| u64::try_from(t).unwrap_or(0))))).collect();
         self.pull_contacts(rows.iter().filter(|(_, t)| t.is_none()).map(|(a, _)| *a), metered, now);
         // the pull is taken up again only if it was not through
-        let wait = if self.beacon.in_pull(now) { AGAIN_MS } else { AGAIN_LATER_MS[0] };
+        let (wait, later) = if self.beacon.in_pull(now) { (AGAIN_MS, 0) } else { (AGAIN_LATER_MS[AGAIN_AT_START], AGAIN_AT_START + 1) };
         for (place, (a, read)) in rows.into_iter().enumerate() {
             self.beacon.places.insert(a, place);
             if let Some(read_ms) = read {
-                self.beacon.again.insert(a, Again { place, read_ms, due: read_ms.saturating_add(wait), later: 1, opened: false, turn: false });
+                self.beacon.again.insert(a, Again { place, read_ms, due: read_ms.saturating_add(wait), later, opened: false, turn: false });
             }
         }
     }
