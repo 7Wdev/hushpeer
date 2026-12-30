@@ -86,8 +86,7 @@ impl Taking {
     /// now, and whether each was asked for lately.
     fn asked(&mut self, peer: NodeId, tags: &[[u8; 8]], room: usize, now: u64) -> Vec<([u8; 8], bool)> {
         let mut due = Vec::new();
-        let (used, at) = self.used.get(&peer).copied().unwrap_or((0, now));
-        let mut used = used.saturating_sub(now.saturating_sub(at) / CLIENT_TAG_MS);
+        let mut used = self.used_by(&peer, now);
         for t in tags {
             if used >= CLIENT_TAGS_BURST || (!self.tags.contains_key(t) && self.tags.len() >= TAKEN_MAX) {
                 break;
@@ -103,6 +102,35 @@ impl Taking {
         }
         self.used.insert(peer, (used, now));
         due
+    }
+
+    /// How much of its room `peer` uses now.
+    fn used_by(&self, peer: &NodeId, now: u64) -> u64 {
+        let (used, at) = self.used.get(peer).copied().unwrap_or((0, now));
+        used.saturating_sub(now.saturating_sub(at) / CLIENT_TAG_MS)
+    }
+
+    /// Anchor: `peer` has a piece fetched, which costs it as much as one tag, if it has the room.
+    pub(super) fn pays(&mut self, peer: NodeId, now: u64) -> bool {
+        let used = self.used_by(&peer, now);
+        let ok = used < CLIENT_TAGS_BURST;
+        self.used.insert(peer, (used + u64::from(ok), now));
+        ok
+    }
+
+    pub(super) fn knows(&self, addr: &SocketAddrV4) -> bool {
+        self.known.contains_key(addr)
+    }
+
+    pub(super) fn remembers(&self, tag: &[u8; 8]) -> bool {
+        self.tags.contains_key(tag)
+    }
+
+    /// The link to `peer` is of use.
+    pub(super) fn used(&mut self, peer: &NodeId, now: u64) {
+        if let Some((_, _, used)) = self.peers.get_mut(peer) {
+            *used = now;
+        }
     }
 
     /// Anchor: where to go of the addresses that lookup `ih` has found just now: those where a relay is
@@ -181,7 +209,7 @@ impl<D: DhtApi> Actor<D> {
             self.lookups.only(For::Seek, &[]);
             let due = due_tags(&mut self.sought, &all, now);
             for chunk in due.chunks(hp_wire::consts::REGISTER_MAX as usize) {
-                self.tell_anchors(|| NetMsg::TakeThere(chunk.to_vec()));
+                self.tell_anchors(|| NetMsg::TakeThere { answer: false, tags: chunk.to_vec() });
             }
             return;
         }
@@ -196,16 +224,23 @@ impl<D: DhtApi> Actor<D> {
         self.look_up(For::Seek, &go, &due);
     }
 
-    /// Anchor: a client's `TakeThere`. Nobody else is served, and nobody gets an answer.
-    pub(super) fn take_there(&mut self, peer: NodeId, tags: Vec<[u8; 8]>) {
+    /// Anchor: a client's `TakeThere`. Nobody else is served. `answer`: see `node/there.rs`.
+    pub(super) fn take_there(&mut self, peer: NodeId, answer: bool, tags: Vec<[u8; 8]>) {
         if self.relay.is_none() || !self.served.values().any(|c| c.get(&peer).is_some()) {
             return;
         }
         let room = LOOKUPS_WAIT_MAX.saturating_sub(self.lookups.waits(For::Taken)) / 2;
-        for (t, again) in self.taking.asked(peer, &tags, room, now_ms()) {
-            // a recipient that is on is waited for by its sender
-            self.lookups.add(For::Taken, t, tagdir::tag_infohash(&t), again);
-            self.lookups.add(For::Taken, t, tagdir::held_infohash(&t), again);
+        let now = now_ms();
+        for (t, again) in self.taking.asked(peer, &tags, room, now) {
+            let ih = [tagdir::tag_infohash(&t), tagdir::held_infohash(&t)];
+            self.there.looks(t, ih);
+            for i in ih {
+                // a recipient that is on is waited for by its sender
+                self.lookups.add(For::Taken, t, i, again);
+            }
+        }
+        if answer {
+            self.wants_word(peer, &tags, now);
         }
         self.start_lookups();
     }
@@ -214,6 +249,9 @@ impl<D: DhtApi> Actor<D> {
     pub(super) fn on_taken(&mut self, l: &lookups::Lookup, found: Vec<SocketAddrV4>) {
         let _ = self.events.send(NetEvent::TakenPeers { found: found.len() });
         let now = now_ms();
+        if found.iter().any(|a| !self.is_self(*a)) {
+            self.there.found(&l.1);
+        }
         // the links that a tag leads to are still of use
         for (a, _, used) in self.taking.peers.values_mut() {
             if found.contains(a) {
@@ -227,7 +265,9 @@ impl<D: DhtApi> Actor<D> {
 
     /// Anchor: that lookup has ended.
     pub(super) fn taken_ended(&mut self, l: &lookups::Lookup) {
-        let go = self.taking.ended(&l.1, now_ms(), &mut hp_link::rng::OsRng);
+        let now = now_ms();
+        self.there.ended(&l.1, now);
+        let go = self.taking.ended(&l.1, now, &mut hp_link::rng::OsRng);
         let go = self.not_linked(go);
         self.go_there(go);
     }
@@ -237,7 +277,7 @@ impl<D: DhtApi> Actor<D> {
         found.into_iter().filter(|a| !linked.contains(&SocketAddr::V4(*a)) && !self.is_self(*a) && !self.holder_dialing.contains_key(a)).collect()
     }
 
-    fn go_there(&mut self, go: Vec<SocketAddrV4>) {
+    pub(super) fn go_there(&mut self, go: Vec<SocketAddrV4>) {
         self.taking.dialing.extend(&go);
         self.dial_holders(go, None);
     }
@@ -247,6 +287,7 @@ impl<D: DhtApi> Actor<D> {
         if !self.taking.dialing.remove(&addr) {
             return;
         }
+        self.named_dialed(addr, peer);
         let Some(peer) = peer else {
             self.taking.known.remove(&addr);
             return;
@@ -263,8 +304,13 @@ impl<D: DhtApi> Actor<D> {
     /// a tag's bundles to take.
     pub(super) fn taken_hello(&mut self, peer: NodeId, valid: bool) {
         self.taking.checked(&peer, valid, now_ms());
+        if valid {
+            self.relay_peers.extend(self.netlinks.iter().filter(|(_, n)| n.peer == peer).map(|(l, _)| *l));
+            self.ask_named(peer);
+        }
         if !valid {
             self.close_taken(peer);
+            self.named_no_relay(peer);
         }
     }
 

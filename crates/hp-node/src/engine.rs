@@ -791,6 +791,9 @@ struct Live {
     exchange: exchange::Exchange,
     /// Links whose contact keeps asking for more than the token bucket gives.
     flooded: Vec<u64>,
+    /// Bundles handed over by case D, each with its link and tags: a relay's clients may wait for word
+    /// (M4 §6.1).
+    handed_over: Vec<(u64, [[u8; 8]; 4])>,
 }
 
 /// The `outbox.kind` of the newest `AksUpdate` to an own device that is behind the own address key
@@ -1656,6 +1659,7 @@ impl Engine {
             checkpoint_told: false,
             exchange: Default::default(),
             flooded: Vec::new(),
+            handed_over: Vec::new(),
         });
         self.refresh_contacts();
         self.refresh_extra_tags();
@@ -3302,6 +3306,13 @@ impl Engine {
         // dropped is a stranger's from here on, before any frame of the step goes out
         if let Some(live) = self.live.as_mut() {
             live.drop_stale_bindings(now, &mut *self.plat.rng);
+            // M4 §6.1: a relay's clients may wait for word of these
+            let handed = std::mem::take(&mut live.handed_over);
+            if let Some(n) = self.net.as_ref().filter(|_| self.cfg.internet.as_ref().is_some_and(|i| i.relay)) {
+                for (link, tags) in handed {
+                    n.send(hp_net::node::NetCmd::HandedOver { link, tags: hp_net::tagdir::Tags(tags.to_vec()) });
+                }
+            }
         }
         let idle = self.live.as_ref().is_some_and(|live| !live.dirty && live.out.is_empty() && live.arrivals.is_empty() && live.built_rows.is_empty() && live.purged.is_empty() && live.carried.is_empty() && live.ops_after.is_empty() && live.sends_due.is_empty() && live.join_sent.is_empty());
         if idle && full {
@@ -5971,8 +5982,13 @@ impl Live {
                     self.send_gaps(now, rng);
                     self.deliver_link = None;
                 }
-                ROut::Event(RouteEvent::Transfer { bundle_id, link, .. }) => {
+                ROut::Event(RouteEvent::Transfer { bundle_id, link, case, .. }) => {
                     self.carried.push(bundle_id);
+                    if case == hp_route::Case::D
+                        && let Some(tags) = self.router.tags_of(&bundle_id)
+                    {
+                        self.handed_over.push((link, tags));
+                    }
                     // M4 §6.2: a cloaked own bundle reaches the session right after its hand-over
                     // to an anchor; it counts as having come through that anchor
                     if self.anchor_links.contains(&link) && self.recv_link.contains_key(&bundle_id) {

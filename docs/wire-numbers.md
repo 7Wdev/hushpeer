@@ -9,7 +9,7 @@
 | **Content types,** the user's (below 0x10: they go before control objects, M1b §6.7) | `hp-wire` `session.rs` `ctype` | 0x01 to 0x0B | – | 0x0C | 0x0D to 0x0F |
 | **Content types,** control objects | the same | 0x10 to 0x1E | – | 0x1F to 0x27 | 0x28 to 0x2F |
 | **Sync ops** | `sync.rs` `sync_kind` | 1 to 22 | – | 23 to 39 | 40 to 59 |
-| **Net messages** (`CHANNEL_NET`) | `net.rs` `msg_type` | 0x01 to 0x15 | 0x16 to 0x1B ("take it there", circuits) | 0x1C to 0x1F | 0x20 to 0x27 |
+| **Net messages** (`CHANNEL_NET`) | `net.rs` `msg_type` | 0x01 to 0x15 | 0x16 to 0x18 ("take it there"), 0x19 to 0x1B (circuits) | 0x1C to 0x1F | 0x20 to 0x27 |
 | **Register flags** | `net.rs` | bits 0 and 1 | bit 2 (*held*) | – | – |
 | **Envelope types** | `session.rs` `ETYPE_*` | 0x11 to 0x16 | – | – | 0x17 (sender keys) |
 | **Device message types** | `session.rs` `dtype` | 0x01 to 0x05 | – | – | 0x06 (group message) |

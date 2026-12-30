@@ -68,7 +68,8 @@ pub(super) struct Objects {
     own: Vec<([u8; 8], Vec<u8>)>,
     renewed_ms: u64,
     /// What was asked of whom, and until when an answer counts.
-    asked: HashMap<(NodeId, [u8; 8]), u64>,
+    /// And who has it, if the one asked has it fetched (`node/there.rs`).
+    asked: HashMap<(NodeId, [u8; 8]), (u64, NodeId)>,
     /// The anchors the engine was told of.
     told: Anchors,
     /// The links on which the engine offered the object (`ShowObject`).
@@ -215,7 +216,7 @@ impl<D: DhtApi> Actor<D> {
     /// Asks `from` for the pieces under `tags`.
     pub(super) fn ask_object(&mut self, from: Holder, tags: Vec<[u8; 8]>) {
         let now = now_ms();
-        self.objects.asked.retain(|_, until| *until > now);
+        self.objects.asked.retain(|_, (until, _)| *until > now);
         let peer = match from {
             Holder::Link(l) => self.netlinks.get(&l).map(|n| n.peer),
             // this device is the anchor
@@ -240,7 +241,7 @@ impl<D: DhtApi> Actor<D> {
             if self.objects.asked.len() >= ASKED_MAX {
                 return;
             }
-            self.objects.asked.insert((peer, t), now + ANSWER_WAIT.as_millis() as u64);
+            self.objects.asked.insert((peer, t), (now + ANSWER_WAIT.as_millis() as u64, peer));
             let m = NetMsg::FetchBundle { invite_tag: t };
             match from {
                 Holder::Link(l) => self.send_net(l, m),
@@ -251,11 +252,24 @@ impl<D: DhtApi> Actor<D> {
 
     /// Whether `bundle` answers a question for an object's piece; the engine gets it then.
     pub(super) fn object_answer(&mut self, peer: NodeId, tag: [u8; 8], bundle: &Option<Vec<u8>>) -> bool {
-        let asked = self.objects.asked.remove(&(peer, tag)).is_some();
-        if asked {
-            let _ = self.events.send(NetEvent::ObjectPiece { by: By(peer), tag: Tag(tag), piece: bundle.clone().map(Sealed) });
+        let Some((_, by)) = self.objects.asked.remove(&(peer, tag)) else { return false };
+        let _ = self.events.send(NetEvent::ObjectPiece { by: By(by), tag: Tag(tag), piece: bundle.clone().map(Sealed) });
+        true
+    }
+
+    /// The anchor `peer` is asked for the piece that `by` has under `tag`: whether an answer will count.
+    pub(super) fn expect_piece(&mut self, peer: NodeId, tag: [u8; 8], by: NodeId) -> bool {
+        let now = now_ms();
+        self.objects.asked.retain(|_, (until, _)| *until > now);
+        let ok = self.objects.asked.len() < ASKED_MAX;
+        if ok {
+            self.objects.asked.insert((peer, tag), (now + ANSWER_WAIT.as_millis() as u64, by));
         }
-        asked
+        ok
+    }
+
+    pub(super) fn no_piece(&mut self, peer: NodeId, tag: [u8; 8]) {
+        self.objects.asked.remove(&(peer, tag));
     }
 }
 
