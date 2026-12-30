@@ -496,7 +496,7 @@ pub enum SyncBody {
 #[derive(Debug)]
 pub struct BlockOp {
     pub account_id: [u8; ACCOUNT_ID_LEN],
-    /// The maker's clock, or the time of the account's last `Came` if that is later.
+    /// The maker's clock.
     pub blocked_ms: u64,
     /// 1 contact, 2 group member, 3 request.
     pub source: u8,

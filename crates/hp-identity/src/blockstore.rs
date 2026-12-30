@@ -588,8 +588,8 @@ pub struct HowBlocked {
     pub told: Vec<Dev>,
 }
 
-/// The body of a `Block` made here: never before the account's last `Came`, with the secret of the
-/// person that it is, if a block of them stands, and else with a new one.
+/// The body of a `Block` made here, with the secret of the person that it is, if a block of them stands,
+/// and else with a new one.
 pub(crate) fn block_body(conn: &Connection, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, who: &Acc, source: u8, how: &HowBlocked, now_ms: u64) -> Result<SyncBody> {
     let standing = |acc: &Acc| -> Result<Option<SecretKey32>> {
         let Some(id) = syncstore::block_state(conn, acc)?.newest_live() else { return Ok(None) };
@@ -607,18 +607,13 @@ pub(crate) fn block_body(conn: &Connection, sealer: &ColumnSealer, rng: &mut dyn
             SecretKey32::from_bytes(*b)
         }
     };
-    let mut blocked_ms = now_ms;
-    let mut st = conn.prepare("SELECT key FROM sync_lww WHERE kind = ?1 AND substr(key, 1, 32) = ?2")?;
-    for key in st.query_map(params![sync_kind::CAME, &who[..]], |r| r.get::<_, Vec<u8>>(0))? {
-        blocked_ms = blocked_ms.max(split_came_key(&key?)?.1);
-    }
     let mut told = how.told.clone();
     told.sort_unstable();
     told.dedup();
     if told.len() > BLOCK_TOLD_DEVICES || told.first() == Some(&[0; DEVICE_ID_LEN]) {
         return Err(IdentityError::InvalidInput("devices told of a block"));
     }
-    Ok(SyncBody::Block(BlockOp { account_id: *who, blocked_ms, source, again: how.again, secret, told }))
+    Ok(SyncBody::Block(BlockOp { account_id: *who, blocked_ms: now_ms, source, again: how.again, secret, told }))
 }
 
 // ------------------------------------------------------------------------------ the list

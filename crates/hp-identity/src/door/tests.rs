@@ -122,7 +122,7 @@ fn the_door_answers_the_cases_of_the_reference() {
         }
         cases += 1;
     }
-    assert_eq!((cases, asked), (314, 5_725));
+    assert_eq!((cases, asked), (317, 5_736));
     assert!(seen.len() == 4 && seen.values().all(|n| *n > 300), "{seen:?}");
     let path = root.join("tests/vectors/door-answers.kat");
     if std::env::var_os("HP_WRITE_VECTORS").is_some() {
@@ -324,6 +324,35 @@ fn one_way_in_after_the_word_is_enough() {
     assert_eq!(long(&h), before);
     h.came.remove(1);
     assert_eq!(long(&h), 2 * H, "with that one alone he was there already");
+}
+
+/// orch's hole (8236584877): he comes on a device that is a day ahead, and is blocked on another one that
+/// hasn't heard of it. Or he comes once more, on a device that hasn't heard of the block. In both orders of
+/// the counters the word is one at the door, and it closes the group and rests the friend by which he came.
+#[test]
+fn a_way_in_that_is_later_than_the_block_counts() {
+    let clara = Way::Friend(id(8));
+    for (came, block) in [(5, 9), (9, 5)] {
+        for way in [PUB, clara, GIVEN, Way::Group(id(7))] {
+            let mut h = History::default();
+            h.blocked.push(Blocked { id: op(block, 1), at_ms: H, who: id(1), again: true });
+            assert_eq!(h.answer(way, 2 * H), Answer::In);
+            h.came.push(Came { id: op(came, 0), at_ms: D, who: id(1), way });
+            for now in [H, 2 * H, 3 * H - 1] {
+                assert_eq!(h.answer(way, now), if way == PUB { Answer::Wait } else { Answer::NewKey }, "{way:?} {now}");
+            }
+            // it's the first word about anybody: it lasts no longer for that
+            assert_eq!(h.answer(PUB, 3 * H), Answer::In);
+            assert_eq!(h.answer(clara, H + 90 * D), Answer::In);
+        }
+    }
+    // it comes after an earlier word by the time or by the counter: the factor holds
+    let mut h = History::default();
+    h.blocked.push(Blocked { id: op(3, 1), at_ms: 0, who: id(1), again: true });
+    h.came.push(Came { id: op(1, 1), at_ms: 0, who: id(1), way: PUB });
+    h.blocked.push(Blocked { id: op(9, 1), at_ms: H, who: id(2), again: true });
+    h.came.push(Came { id: op(2, 0), at_ms: 2 * D, who: id(2), way: PUB });
+    assert!(h.door(H).opens_at().unwrap() > H + 23 * H);
 }
 
 #[test]

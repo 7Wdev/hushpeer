@@ -34,9 +34,9 @@ def work_out(ops):
     for t, name, a, what in sorted(said):
         for k in {k for _, k in came[a]}:
             if k[0] == "given": dead.add(k)                                           # a key that a blocked one has used is dead
-            elif what == "word" and k[0] == "friend": friends.setdefault(k, []).append((t, max([c for c, q in came[a] if q == k and c <= t], default=-1)))
+            elif what == "word" and k[0] == "friend": friends.setdefault(k, []).append((t, max(c for c, q in came[a] if q == k)))
             elif what == "word": used.setdefault(k, []).append(t)
-        public = [c for c, k in came[a] if k[0] == "public" and c <= t]
+        public = [c for c, k in came[a] if k[0] == "public"]                          # whenever that was, also after the word
         if what == "word" and public: words.append((t, max(public)))
     w = []
     for n, (t, c) in enumerate(words):                                                # 12 times the longest that he came back after

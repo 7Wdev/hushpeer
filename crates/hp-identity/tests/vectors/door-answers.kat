@@ -53,6 +53,23 @@ case same_account_two_devices_both
 ask now=349200000 remembers=1 friend:a1=new friend:a2=new friend:x=new public:p=wait:1312968528
 ask now=864000000 remembers=1 friend:a1=new friend:a2=new friend:x=new public:p=wait:1312968528
 
+case hole_came_5_block_9
+ask now=867600000 remembers=1 friend:tom=new friend:tom2=new public:p=wait:953917764
+ask now=878400001 remembers=1 friend:tom=new friend:tom2=new public:p=wait:964471092
+ask now=954000000 remembers=1 friend:tom=new friend:tom2=new public:p=wait:964471092
+ask now=1036800000 remembers=1 friend:tom=new friend:tom2=new public:p=in
+
+case hole_came_9_block_5
+ask now=867600000 remembers=1 friend:tom=new friend:tom2=new public:p=wait:953917764
+ask now=878400001 remembers=1 friend:tom=new friend:tom2=new public:p=wait:964471092
+ask now=954000000 remembers=1 friend:tom=new friend:tom2=new public:p=wait:964471092
+ask now=1036800000 remembers=1 friend:tom=new friend:tom2=new public:p=in
+
+case hole_friend_came_later
+ask now=172800000 remembers=0 friend:F=plain:31708800000 friend:x0=new friend:x1=new
+ask now=262800000 remembers=0 friend:F=plain:31752000000 friend:x0=new friend:x1=new
+ask now=8640000000 remembers=0 friend:F=plain:31752000000 friend:x0=new friend:x1=new
+
 case seed_98_device_0
 ask now=1521933656 remembers=1 friend:tom0=new friend:tom1=new friend:tom2=new friend:tom3=new public:P=wait:1618487112
 ask now=1608333656 remembers=1 friend:tom0=new friend:tom1=new friend:tom2=new friend:tom3=new public:P=wait:1618487112
