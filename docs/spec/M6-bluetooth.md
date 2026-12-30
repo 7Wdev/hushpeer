@@ -132,7 +132,7 @@ Connectable, old style (31 bytes), no scan response, no name, no strength, nothi
 `D = BLAKE3-keyed(s_pub, "hushpeer/v1/ble/adv" ‖ u64_be(slot))[..8]`, `slot = unix time / 900`. Whoever has never been linked with the device can't tie `D` to `s_pub`, and `s_pub` lives for one slot.
 
 - *Android:* `AdvertisingSet`, with the service data; the scan filter takes the same UUID's service data, which a scan with the screen off needs.
-- *Windows:* only `GattServiceProvider` with `ServiceData` (1903 and later) does it; the plain publisher refuses service data **[read]**. Whether it all fits, and what else Windows adds: **[S2]**.
+- *Windows:* only `GattServiceProvider` with `ServiceData` (1903 and later) does it; the plain publisher refuses service data **[read]**. Whether it all fits, and what else Windows adds: **[S2]**. It adds the PC's name if the service is set "discoverable" (Microsoft's documentation, found by the S2 helper), so that stays off.
 - *iOS (M11)* finds a service in the background only if its UUID is in the list of services. That list can go into the scan response later without a change here.
 
 ### 4.2 The bearer
@@ -366,6 +366,10 @@ In the order of what hangs on it. Phone models and Android versions beside every
 | M8 | GATT: does "write without response" or a notification ever get lost? With how many on their way? The MTU that comes out | §4.2, `BLE_CREDITS` |
 | M9 | Does 128-bit service data show up on all three, in the background, with `neverForLocation`? What else does each system add to the announcement? | §4.1, B3 |
 | M10 | Does the service live through a night and a restart? | §8.1, R5 |
+
+**The program is there** (`spikes/ble/` on `claude/m6-ble-spike`, 48a553e8, not yet run on a radio), for the PC and for Android 12 and later. By its README it covers M2, M3, M4, M7, M8 and most of M1 and M9. What it leaves:
+- **M1 the other way round:** its step 4 has the PC look and a phone with a dark screen announce. The harder half is the phone that *looks* with its screen off. The app can do it (`cycle` on the phone, `serve` on the PC); it only isn't among the steps.
+- **M5** beyond two links, **M6** (battery) and **M10** (a night, a restart). They can wait until the first numbers are here.
 
 ---
 

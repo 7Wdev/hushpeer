@@ -47,7 +47,7 @@ Two devices within some 30 m of each other find each other and connect, without 
 
 | | What | Needs | Who (proposal) |
 |---|---|---|---|
-| **0** | **Spike S2:** a test program for Android, Windows and Linux, and its numbers from real devices (spec §11) | nothing | a Cloud helper builds it now; the Stand-in runs it, since the phones and the PC are there |
+| **0** | **Spike S2:** a test program for Android, Windows and Linux, and its numbers from real devices (spec §11) | nothing | built by a Cloud helper (`claude/m6-ble-spike`); the Stand-in runs it, since a phone and the PC are there |
 | **1** | **HLink:** the handshake as a pure state machine in `hp-link`, vectors, fuzz target; a second program from the text alone | the spec's §3 | a Cloud helper; orch's reference |
 | **2** | **512 B frames through the node:** `LinkKind::Ble`, frames of either size in `LinkEvent` and in the 7 files of `hp-node` that write M frames by hand today; whatever asks "is it the LAN?" | M5b's and M5c's work on `engine.rs` being on `main`, or it collides with both | the lead Cloud helper |
 | **3** | **`hp-link-ble`:** who dials whom, how many, how long, rotation, credits; `BleRadio` and a made-up radio for tests | 1 | a Cloud helper |
