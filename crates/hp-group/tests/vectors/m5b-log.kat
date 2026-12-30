@@ -1,0 +1,4393 @@
+# Histories of a group's log, and what they come to by docs/spec/M5b-groups.md §6.3. Generated, not written by hand:
+#   r1 to r41          the cases of docs/reports/group-models/reigns.py
+#   H1 ... v5_...      the cases of reference/group_log/draft2_cases.py on orch/ref-sessions 70466242, those that use the text's reading
+#   honest N           a group that changes hands N times, with nobody cheating
+#   nine more by hand and by search, each for a mistake that the others don't show
+#   reigns.py N, transfers N, reference N     random histories, solved by reigns.py or by the reference's draft2.py
+# Both models had their pruning corrected first: the starts of a reign are pruned from the last reign to the first (see `find_reigns`).
+#
+# cap N                                       room for N people; 250 if it isn't there
+# op NUMBER HASH ACCOUNT DEVICE KIND ARGUMENT PARENTS      HASH is the hash's first 8 bytes, "-" is none; the argument of `accept` is the offer
+# came A B                                    the order in which the `Accept`s came
+# is KEY=VALUE ...                            the state; `name`, `description`, `picture` say which operation gives it
+# stands A B                                  the operations that stand, without those that always do
+case r1 H1 one device of the owner removes A, the other gives the group to D, whom A had added
+op 0 000000009e3779b1 O 1 create - -
+op 1 000000003c6ef362 O 1 add A 0
+op 2 00000000daa66d13 O 1 promote A 1
+op 3 0000000078dde6c4 A 1 add D 2
+op 4 0000000017156075 O 2 remove A 2
+op 5 00000000b54cda26 O 1 offer D 3
+op 6 00000000538453d7 D 1 accept 5 5
+came 6
+is owners=O,D people=A:admin,D:owner,O:admin add=admins write=all
+stands 1 2 3
+case r2 H2 O to D, back to O, who removes V
+op 0 00000000f1bbcd88 O 1 create - -
+op 1 000000008ff34739 O 1 add D 0
+op 2 000000002e2ac0ea O 1 add V 1
+op 3 00000000cc623a9b O 1 offer D 2
+op 4 000000006a99b44c D 1 accept 3 3
+op 5 0000000008d12dfd D 1 offer O 4
+op 6 00000000a708a7ae O 1 accept 5 5
+op 7 000000004540215f O 1 remove V 6
+came 4 6
+is owners=O,D,O people=D:admin,O:owner add=admins write=all
+stands 1 2 7
+case r3 H2 ... and to D again
+op 0 00000000f1bbcd88 O 1 create - -
+op 1 000000008ff34739 O 1 add D 0
+op 2 000000002e2ac0ea O 1 add V 1
+op 3 00000000cc623a9b O 1 offer D 2
+op 4 000000006a99b44c D 1 accept 3 3
+op 5 0000000008d12dfd D 1 offer O 4
+op 6 00000000a708a7ae O 1 accept 5 5
+op 7 000000004540215f O 1 remove V 6
+op 8 00000000e3779b10 O 1 offer D 7
+op 9 0000000081af14c1 D 1 accept 8 8
+came 4 6 9
+is owners=O,D,O,D people=D:owner,O:admin add=admins write=all
+stands 1 2 7
+case r4 H3 offered to D, then to E, who takes it; D takes the old offer later
+op 0 000000001fe68e72 O 1 create - -
+op 1 00000000be1e0823 O 1 add D 0
+op 2 000000005c5581d4 O 1 add E 1
+op 3 00000000fa8cfb85 O 1 offer D 2
+op 4 0000000098c47536 D 1 accept 3 3
+op 5 0000000036fbeee7 O 1 offer E 3
+op 6 00000000d5336898 E 1 accept 5 5
+op 7 00000000736ae249 E 1 remove D 6
+came 6 4
+is owners=O,E people=E:owner,O:admin add=admins write=all
+stands 1 2 7
+case r5 H4 O, removed since, revokes the phone that gave the group away, dated back
+op 0 0000000011a25bfa O 1 create - -
+op 1 00000000afd9d5ab O 1 add D 0
+op 2 000000004e114f5c O 1 add V 1
+op 3 00000000ec48c90d O 1 offer D 2
+op 4 000000008a8042be D 1 accept 3 3
+op 5 0000000028b7bc6f D 1 remove O 4
+op 6 00000000c6ef3620 O 2 devices 1 2
+came 4
+is owners=O,D people=D:owner,V:member add=admins write=all
+stands 1 2 5
+case r6 H4 the owner in between leaves, dated back to before the accept
+op 0 000000006526afd1 O 1 create - -
+op 1 00000000035e2982 O 1 add D 0
+op 2 00000000a195a333 O 1 add E 1
+op 3 000000003fcd1ce4 O 1 offer D 2
+op 4 00000000de049695 D 1 accept 3 3
+op 5 000000007c3c1046 D 1 offer E 4
+op 6 000000001a7389f7 E 1 accept 5 5
+op 7 00000000b8ab03a8 D 2 leave - 3
+came 4 6
+is owners=O,D,E people=D:admin,E:owner,O:admin add=admins write=all
+stands 1 2
+case r7 H5 the new owner takes the old one's admin role
+op 0 0000000056e27d59 O 1 create - -
+op 1 00000000f519f70a O 1 add D 0
+op 2 00000000935170bb O 1 add M 1
+op 3 000000003188ea6c O 1 offer D 2
+op 4 00000000cfc0641d D 1 accept 3 3
+op 5 000000006df7ddce D 1 demote O 4
+came 4
+is owners=O,D people=D:owner,M:member,O:member add=admins write=all
+stands 1 2 5
+case r8 H5 the old owner, removed and added again, is a member
+op 0 0000000056e27d59 O 1 create - -
+op 1 00000000f519f70a O 1 add D 0
+op 2 00000000935170bb O 1 add M 1
+op 3 000000003188ea6c O 1 offer D 2
+op 4 00000000cfc0641d D 1 accept 3 3
+op 5 000000000c2f577f D 1 remove O 4
+op 6 00000000aa66d130 D 1 add O 5
+came 4
+is owners=O,D people=D:owner,M:member,O:member add=admins write=all
+stands 1 2 5 6
+case r9 H5 the old owner is still in after giving it away
+op 0 0000000056e27d59 O 1 create - -
+op 1 00000000f519f70a O 1 add D 0
+op 2 00000000935170bb O 1 add M 1
+op 3 000000003188ea6c O 1 offer D 2
+op 4 00000000cfc0641d D 1 accept 3 3
+came 4
+is owners=O,D people=D:owner,M:member,O:admin add=admins write=all
+stands 1 2
+case r10 H6 a removed admin revokes a device of theirs, dated back: V stays out, Y in
+op 0 00000000489e4ae1 O 1 create - -
+op 1 00000000e6d5c492 O 1 add A 0
+op 2 00000000850d3e43 O 1 add V 1
+op 3 000000002344b7f4 O 1 add X 2
+op 4 00000000c17c31a5 O 1 promote A 3
+op 5 000000005fb3ab56 A 1 remove V 4
+op 6 00000000fdeb2507 A 1 add Y 5
+op 7 000000009c229eb8 O 1 remove A 6
+op 8 000000003a5a1869 A 2 devices 1 4
+is owners=O people=O:owner,X:member,Y:member add=admins write=all
+stands 1 2 3 4 5 6 7
+case r11 H6 a removed admin leaves, dated back: Y stays in
+op 0 00000000489e4ae1 O 1 create - -
+op 1 00000000e6d5c492 O 1 add A 0
+op 2 00000000850d3e43 O 1 add V 1
+op 3 000000002344b7f4 O 1 add X 2
+op 4 00000000c17c31a5 O 1 promote A 3
+op 5 000000005fb3ab56 A 1 remove V 4
+op 6 00000000fdeb2507 A 1 add Y 5
+op 7 000000009c229eb8 O 1 remove A 6
+op 8 00000000d891921a A 2 leave - 4
+is owners=O people=O:owner,X:member,Y:member add=admins write=all
+stands 1 2 3 4 5 6 7
+case r12 H7 somebody muted becomes the owner
+op 0 0000000076c90bcb O 1 create - -
+op 1 000000001500857c O 1 add D 0
+op 2 00000000b337ff2d O 1 mute D 1
+op 3 00000000516f78de O 1 offer D 2
+op 4 00000000efa6f28f D 1 accept 3 3
+came 4
+is owners=O,D people=D:owner,O:admin add=admins write=all
+stands 1 2
+case r13 H8 X is muted; A removes X while the owner promotes X: X is a muted admin
+op 0 000000008dde6c40 O 1 create - -
+op 1 000000002c15e5f1 O 1 add A 0
+op 2 00000000ca4d5fa2 O 1 add X 1
+op 3 000000006884d953 O 1 promote A 2
+op 4 0000000006bc5304 O 1 mute X 3
+op 5 00000000a4f3ccb5 A 1 remove X 4
+op 6 00000000432b4666 O 1 promote X 4
+is owners=O people=A:admin,O:owner,X:admin/muted add=admins write=all
+stands 1 2 3 4 5 6
+case r14 H9 D was removed once while adding Z; D becoming the owner doesn't bring Z in
+op 0 00000000e162c017 O 1 create - -
+op 1 000000007f9a39c8 O 1 add A 0
+op 2 000000001dd1b379 O 1 add D 1
+op 3 00000000bc092d2a O 1 promote A 2
+op 4 000000005a40a6db O 1 policy add=all 3
+op 5 00000000f878208c A 1 remove D 4
+op 6 0000000096af9a3d D 1 add Z 4
+op 7 0000000034e713ee O 1 add D 5,6
+op 8 00000000d31e8d9f O 1 offer D 7
+op 9 0000000071560750 D 1 accept 8 8
+came 9
+is owners=O,D people=A:admin,D:owner,O:admin add=all write=all
+stands 1 2 3 4 5 7
+case r15 H10 promoted and removed at once by the owner's two devices, added again by members
+op 0 000000000f8d8101 O 1 create - -
+op 1 00000000adc4fab2 O 1 add M 0
+op 2 000000004bfc7463 O 1 add N 1
+op 3 00000000ea33ee14 O 1 policy add=all 2
+op 4 00000000886b67c5 O 1 promote X 3
+op 5 0000000026a2e176 O 2 remove X 3
+op 6 00000000c4da5b27 M 1 add X 5
+op 7 000000006311d4d8 X 1 remove N 6,4
+op 8 0000000001494e89 O 1 promote Y 3
+op 9 000000009f80c83a O 2 remove Y 3
+op 10 000000003db841eb N 1 add Y 9
+op 11 00000000dbefbb9c Y 1 remove M 10,8
+is owners=O people=M:member,N:member,O:owner,X:member,Y:member add=all write=all
+stands 1 2 3 4 5 6 8 9 10
+case r16 an offer withdrawn by one to oneself
+op 0 000000007a27354d O 1 create - -
+op 1 00000000185eaefe O 1 add D 0
+op 2 00000000b69628af O 1 offer D 1
+op 3 0000000054cda260 D 1 accept 2 2
+op 4 00000000f3051c11 O 1 offer O 2
+op 5 00000000913c95c2 O 1 accept 4 4
+came 5 3
+is owners=O,O people=D:member,O:owner add=admins write=all
+stands 1
+case r17 an admin who left lets a helper in, dated back: the helper gets nothing
+op 0 000000002f740f73 O 1 create - -
+op 1 00000000cdab8924 O 1 add A 0
+op 2 000000006be302d5 O 1 add M 1
+op 3 000000000a1a7c86 O 1 promote A 2
+op 4 00000000a851f637 A 1 leave - 3
+op 5 00000000e4c0e999 A 1 add Z 3
+op 6 0000000082f8634a A 1 promote Z 5
+op 7 00000000212fdcfb Z 1 mute M 6
+is owners=O people=M:member,O:owner add=admins write=all
+stands 1 2 3
+case r18 an admin who left removes M, dated back: counts until the owner removes them too
+op 0 000000002f740f73 O 1 create - -
+op 1 00000000cdab8924 O 1 add A 0
+op 2 000000006be302d5 O 1 add M 1
+op 3 000000000a1a7c86 O 1 promote A 2
+op 4 00000000a851f637 A 1 leave - 3
+op 5 0000000046896fe8 A 1 remove M 3
+is owners=O people=O:owner add=admins write=all
+stands 1 2 3 5
+case r19 ... and then M is back (an owner's Remove does what Cut did)
+op 0 000000002f740f73 O 1 create - -
+op 1 00000000cdab8924 O 1 add A 0
+op 2 000000006be302d5 O 1 add M 1
+op 3 000000000a1a7c86 O 1 promote A 2
+op 4 00000000a851f637 A 1 leave - 3
+op 5 0000000046896fe8 A 1 remove M 3
+op 6 00000000bf6756ac O 1 remove A 4
+is owners=O people=M:member,O:owner add=admins write=all
+stands 1 2 3 6
+case r20 who left with one phone can't come back by revoking it
+op 0 000000005d9ed05d O 1 create - -
+op 1 00000000fbd64a0e O 1 add A 0
+op 2 000000009a0dc3bf O 1 add M 1
+op 3 0000000038453d70 A 1 leave - 2
+op 4 00000000d67cb721 A 2 devices 1 2
+is owners=O people=M:member,O:owner add=admins write=all
+stands 1 2
+case r21 an admin who left takes back what they did, dated back: works until ...
+op 0 0000000074b430d2 O 1 create - -
+op 1 0000000012ebaa83 O 1 add A 0
+op 2 00000000b1232434 O 1 add V 1
+op 3 000000004f5a9de5 O 1 promote A 2
+op 4 00000000ed921796 A 1 remove V 3
+op 5 000000008bc99147 A 1 leave - 4
+op 6 000000002a010af8 A 2 devices 1 3
+is owners=O people=O:owner,V:member add=admins write=all
+stands 1 2 3
+case r22 ... the owner removes them too, which the owner's app does by itself
+op 0 0000000074b430d2 O 1 create - -
+op 1 0000000012ebaa83 O 1 add A 0
+op 2 00000000b1232434 O 1 add V 1
+op 3 000000004f5a9de5 O 1 promote A 2
+op 4 00000000ed921796 A 1 remove V 3
+op 5 000000008bc99147 A 1 leave - 4
+op 6 000000002a010af8 A 2 devices 1 3
+op 7 00000000c83884a9 O 1 remove A 5
+is owners=O people=O:owner add=admins write=all
+stands 1 2 3 4 7
+case r23 two admins can't remove each other
+op 0 00000000666ffe5a O 1 create - -
+op 1 0000000004a7780b O 1 add A 0
+op 2 00000000a2def1bc O 1 add B 1
+op 3 0000000041166b6d O 1 add M 2
+op 4 00000000df4de51e O 1 promote A 3
+op 5 000000007d855ecf O 1 promote B 4
+op 6 000000001bbcd880 A 1 remove B 5
+op 7 00000000b9f45231 B 1 remove A 5
+is owners=O people=A:admin,B:admin,M:member,O:owner add=admins write=all
+stands 1 2 3 4 5
+case r24 an admin removes B, dated back to before B's promotion
+op 0 00000000582bcbe2 O 1 create - -
+op 1 00000000f6634593 O 1 add A 0
+op 2 00000000949abf44 O 1 add B 1
+op 3 0000000032d238f5 O 1 promote A 2
+op 4 00000000d109b2a6 O 1 promote B 3
+op 5 000000006f412c57 A 1 remove B 3
+is owners=O people=A:admin,B:admin,O:owner add=admins write=all
+stands 1 2 3 4 5
+case r25 a revoked phone of an admin removes M, dated back
+op 0 000000000d78a608 O 1 create - -
+op 1 00000000abb01fb9 O 1 add A 0
+op 2 0000000049e7996a O 1 add M 1
+op 3 00000000e81f131b O 1 promote A 2
+op 4 0000000086568ccc A 2 devices 1 3
+op 5 00000000248e067d A 1 remove M 3
+is owners=O people=A:admin,M:member,O:owner add=admins write=all
+stands 1 2 3
+case r26 the owner removes A, who acts beside it
+op 0 000000000d78a608 O 1 create - -
+op 1 00000000abb01fb9 O 1 add A 0
+op 2 0000000049e7996a O 1 add M 1
+op 3 00000000e81f131b O 1 promote A 2
+op 4 00000000c2c5802e O 1 remove A 3
+op 5 0000000060fcf9df A 1 remove M 3
+op 6 00000000ff347390 A 1 add Z 3
+is owners=O people=M:member,O:owner add=admins write=all
+stands 1 2 3 4
+case r27 A adds Z, the owner makes Z an admin (F4)
+op 0 000000009d6bed41 O 1 create - -
+op 1 000000003ba366f2 O 1 add A 0
+op 2 00000000d9dae0a3 O 1 add X 1
+op 3 0000000078125a54 O 1 promote A 2
+op 4 000000001649d405 A 1 add Z 3
+op 5 00000000b4814db6 O 1 promote Z 4
+is owners=O people=A:admin,O:owner,X:member,Z:admin add=admins write=all
+stands 1 2 3 4 5
+case r28 two offers at once: an app that saw D's accept first
+op 0 0000000052b8c767 O 1 create - -
+op 1 00000000f0f04118 O 1 add D 0
+op 2 000000008f27bac9 O 1 add M 1
+op 3 000000002d5f347a O 1 offer D 2
+op 4 00000000cb96ae2b D 1 accept 3 3
+op 5 0000000069ce27dc O 1 offer M 2
+op 6 000000000805a18d M 1 accept 5 5
+came 4 6
+is owners=O,D people=D:owner,M:member,O:admin add=admins write=all
+stands 1 2
+case r29 two offers at once: an app that saw M's accept first
+op 0 0000000052b8c767 O 1 create - -
+op 1 00000000f0f04118 O 1 add D 0
+op 2 000000008f27bac9 O 1 add M 1
+op 3 000000002d5f347a O 1 offer D 2
+op 4 00000000cb96ae2b D 1 accept 3 3
+op 5 0000000069ce27dc O 1 offer M 2
+op 6 000000000805a18d M 1 accept 5 5
+came 6 4
+is owners=O,M people=D:member,M:owner,O:admin add=admins write=all
+stands 1 2
+case r30 a removed admin added again is a member
+op 0 00000000a63d1b3e O 1 create - -
+op 1 00000000447494ef O 1 add A 0
+op 2 00000000e2ac0ea0 O 1 add B 1
+op 3 0000000080e38851 O 1 add X 2
+op 4 000000001f1b0202 O 1 promote A 3
+op 5 00000000bd527bb3 O 1 promote B 4
+op 6 000000005b89f564 O 1 remove A 5
+op 7 00000000f9c16f15 B 1 add A 6
+is owners=O people=A:member,B:admin,O:owner,X:member add=admins write=all
+stands 1 2 3 4 5 6 7
+case r31 orch's circle of two promotions
+op 0 0000000097f8e8c6 O 1 create - -
+op 1 0000000036306277 O 1 add M 0
+op 2 00000000d467dc28 O 1 add Ra0 1
+op 3 00000000729f55d9 O 1 policy add=all 2
+op 4 0000000010d6cf8a M 1 add P 3
+op 5 00000000af0e493b Ra0 1 add Q 3
+op 6 000000004d45c2ec O 1 promote P 4
+op 7 00000000eb7d3c9d O 2 promote Q 5
+op 8 0000000089b4b64e P 1 remove Ra0 6
+op 9 0000000027ec2fff Q 1 policy add=admins 7
+is owners=O people=M:member,O:owner,P:admin,Q:admin add=admins write=all
+stands 1 2 3 6 7 8 9
+case r32 more join at once than there's room for (6)
+cap 6
+op 0 00000000c623a9b0 O 1 create - -
+op 1 00000000645b2361 O 1 add A 0
+op 2 0000000002929d12 O 1 promote A 1
+op 3 00000000a0ca16c3 A 1 add N0 2
+op 4 000000003f019074 A 1 add N1 2
+op 5 00000000dd390a25 A 1 add N2 2
+op 6 000000007b7083d6 A 1 add N3 2
+op 7 0000000019a7fd87 O 1 add P0 2
+op 8 00000000b7df7738 O 1 add P1 2
+op 9 000000005616f0e9 O 1 add P2 2
+op 10 00000000f44e6a9a O 1 add P3 2
+is owners=O people=A:admin,O:owner,P0:member,P1:member,P2:member,P3:member add=admins write=all
+stands 1 2 3 4 5 6 7 8 9 10
+case r33 an offer from a phone that knew it was revoked
+op 0 000000009285e44b O 1 create - -
+op 1 0000000030bd5dfc O 1 add D 0
+op 2 00000000cef4d7ad O 1 add T 1
+op 3 000000006d2c515e O 2 devices 1 2
+op 4 000000000b63cb0f O 1 offer T 3
+op 5 00000000a99b44c0 T 1 accept 4 4
+came 5
+is owners=O people=D:member,O:owner,T:member add=admins write=all
+stands 1 2
+case r34 an accept from a phone that knew it was revoked
+op 0 000000009285e44b O 1 create - -
+op 1 0000000030bd5dfc O 1 add D 0
+op 2 00000000cef4d7ad O 1 add T 1
+op 3 0000000047d2be71 D 2 devices 1 2
+op 4 00000000e60a3822 O 1 offer D 3
+op 5 000000008441b1d3 D 1 accept 4 4
+came 5
+is owners=O people=D:member,O:owner,T:member add=admins write=all
+stands 1 2
+case r35 two offers to D, D's two devices accept one each, #203 came first
+op 0 0000000022792b84 O 1 create - -
+op 1 00000000c0b0a535 O 1 add D 0
+op 2 000000005ee81ee6 O 1 add X 1
+op 3 00000000fd1f9897 O 1 add Y 2
+op 4 000000009b571248 O 1 add E 3
+op 5 00000000398e8bf9 O 1 offer D 4
+op 6 00000000d7c605aa O 2 offer D 4
+op 7 0000000075fd7f5b D 1 accept 5 5
+op 8 000000001434f90c D 2 accept 6 6
+op 9 00000000b26c72bd D 1 remove X 7
+op 10 0000000050a3ec6e D 2 remove Y 8
+came 7 8
+is owners=O,D people=D:owner,E:member,O:admin add=admins write=all
+stands 1 2 3 4 9 10
+case r36 two offers to D, D's two devices accept one each, #204 came first
+op 0 0000000022792b84 O 1 create - -
+op 1 00000000c0b0a535 O 1 add D 0
+op 2 000000005ee81ee6 O 1 add X 1
+op 3 00000000fd1f9897 O 1 add Y 2
+op 4 000000009b571248 O 1 add E 3
+op 5 00000000398e8bf9 O 1 offer D 4
+op 6 00000000d7c605aa O 2 offer D 4
+op 7 0000000075fd7f5b D 1 accept 5 5
+op 8 000000001434f90c D 2 accept 6 6
+op 9 00000000b26c72bd D 1 remove X 7
+op 10 0000000050a3ec6e D 2 remove Y 8
+came 8 7
+is owners=O,D people=D:owner,E:member,O:admin add=admins write=all
+stands 1 2 3 4 9 10
+case r37 O and D, both owners of before, slip a second offer in, dated back, #203 came first
+op 0 0000000022792b84 O 1 create - -
+op 1 00000000c0b0a535 O 1 add D 0
+op 2 000000005ee81ee6 O 1 add X 1
+op 3 00000000fd1f9897 O 1 add Y 2
+op 4 000000009b571248 O 1 add E 3
+op 5 00000000398e8bf9 O 1 offer D 4
+op 6 0000000075fd7f5b D 1 accept 5 5
+op 7 00000000eedb661f D 1 remove X 6
+op 8 000000008d12dfd0 D 1 offer E 7
+op 9 000000002b4a5981 E 1 accept 8 8
+op 10 00000000c981d332 O 1 remove Y 4
+op 11 0000000067b94ce3 O 1 offer D 10
+op 12 0000000005f0c694 D 2 accept 11 11
+came 6 9 12
+is owners=O,D,E people=D:admin,E:owner,O:admin,Y:member add=admins write=all
+stands 1 2 3 4 7
+case r38 O and D, both owners of before, slip a second offer in, dated back, #212 came first
+op 0 0000000022792b84 O 1 create - -
+op 1 00000000c0b0a535 O 1 add D 0
+op 2 000000005ee81ee6 O 1 add X 1
+op 3 00000000fd1f9897 O 1 add Y 2
+op 4 000000009b571248 O 1 add E 3
+op 5 00000000398e8bf9 O 1 offer D 4
+op 6 0000000075fd7f5b D 1 accept 5 5
+op 7 00000000eedb661f D 1 remove X 6
+op 8 000000008d12dfd0 D 1 offer E 7
+op 9 000000002b4a5981 E 1 accept 8 8
+op 10 00000000c981d332 O 1 remove Y 4
+op 11 0000000067b94ce3 O 1 offer D 10
+op 12 0000000005f0c694 D 2 accept 11 11
+came 12 6 9
+is owners=O,D,E people=D:admin,E:owner,O:admin,Y:member add=admins write=all
+stands 1 2 3 4 7
+case r39 full: a member's Add, dated back, pushes out nobody whom the owner added
+cap 5
+op 0 00000000a4284045 O 1 create - -
+op 1 00000000425fb9f6 O 1 add M 0
+op 2 00000000e09733a7 O 1 add N 1
+op 3 000000007ecead58 O 1 add Q 2
+op 4 000000001d062709 O 1 policy add=all 3
+op 5 00000000bb3da0ba O 1 add N2 4
+op 6 0000000059751a6b M 1 add Z 4
+is owners=O people=M:member,N:member,N2:member,O:owner,Q:member add=all write=all
+stands 1 2 3 4 5 6
+case r40 full: an owner of before, now a member, stays before who came later
+cap 3
+op 0 0000000095e40dcd O 1 create - -
+op 1 00000000341b877e O 1 add D 0
+op 2 00000000d253012f O 1 add M 1
+op 3 00000000708a7ae0 O 1 policy add=all 2
+op 4 000000000ec1f491 O 1 offer D 3
+op 5 00000000acf96e42 D 1 accept 4 4
+op 6 000000004b30e7f3 D 1 demote O 5
+op 7 00000000e96861a4 D 1 add N 6
+came 5
+is owners=O,D people=D:owner,M:member,O:member add=all write=all
+stands 1 2 3 6 7
+case r41 the offer's withdrawal was signed with it; O takes it back, acts, and D accepts months later
+op 0 00000000879fdb55 O 1 create - -
+op 1 0000000025d75506 O 1 add D 0
+op 2 00000000c40eceb7 O 1 add X 1
+op 3 0000000062464868 O 1 add V 2
+op 4 00000000007dc219 O 1 promote X 3
+op 5 000000009eb53bca O 1 offer D 4
+op 6 000000003cecb57b O 1 offer O 5
+op 7 00000000db242f2c X 1 remove V 5
+op 8 00000000795ba8dd O 1 accept 6 6,7
+op 9 000000001793228e O 1 remove X 8
+op 10 00000000b5ca9c3f O 1 add V 9
+op 11 00000000540215f0 D 1 accept 5 5
+came 8 11
+is owners=O,O people=D:member,O:owner,V:member add=admins write=all
+stands 1 2 3 4 7 9 10
+case H1 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 0028d5ef5bc7c3df O 1 promote A 1
+op 3 a5ad6e1bb39e22e1 O 1 remove A 2
+op 4 ce89edec8bb0d1d7 A 1 add D 2
+op 5 26e14cc05604a543 O 2 offer D 4
+op 6 de81be97bf44b6c5 D 1 accept 5 5
+came 6
+is owners=O,D people=A:admin,D:owner,O:admin add=admins write=all timer=0
+stands 1 2 4
+case H2 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 5904c7714293a839 O 1 offer D 1
+op 3 f9d2d732b2ebd6db D 1 accept 2 2
+op 4 356110c8f02a17c9 D 1 offer O 3
+op 5 bb3c92fecb2d0907 O 1 accept 4 4
+op 6 76e2b450e1e081e6 O 1 add Z 5
+came 3 5
+is owners=O,D,O people=D:admin,O:owner,Z:member add=admins write=all timer=0
+stands 1 6
+case H3 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 f19a7ff7ffae2cab O 1 add E 1
+op 3 8f209d0a1cce616e O 1 offer D 2
+op 4 6297f6ebb5c9183a O 1 offer E 3
+op 5 39649b2c50eda494 E 1 accept 4 4
+op 6 da78cbd7e3cb5eae E 1 remove D 5
+op 7 e600ff6644c12d87 D 1 accept 3 6
+came 5 7
+is owners=O,E people=E:owner,O:admin add=admins write=all timer=0
+stands 1 2 6
+case H3 2
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 f19a7ff7ffae2cab O 1 add E 1
+op 3 8f209d0a1cce616e O 1 offer D 2
+op 4 6297f6ebb5c9183a O 1 offer E 3
+op 5 65bd7f68134365ec D 1 accept 3 3
+op 6 39649b2c50eda494 E 1 accept 4 4
+op 7 da78cbd7e3cb5eae E 1 remove D 6
+came 6 5
+is owners=O,E people=E:owner,O:admin add=admins write=all timer=0
+stands 1 2 7
+case H3 3
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 f19a7ff7ffae2cab O 1 add E 1
+op 3 8f209d0a1cce616e O 1 offer D 2
+op 4 6297f6ebb5c9183a O 1 offer E 3
+op 5 65bd7f68134365ec D 1 accept 3 3
+op 6 39649b2c50eda494 E 1 accept 4 4
+op 7 da78cbd7e3cb5eae E 1 remove D 6
+came 5 6
+is owners=O,D people=D:owner,E:member,O:admin add=admins write=all timer=0
+stands 1 2
+case H4 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 8491032d96222c38 O 1 devices - 0
+op 2 573a0a8c231b66f0 O 1 add D 1
+op 3 c08ee511c5ca490e O 1 offer D 2
+op 4 c854a5e7b9ed3bb8 O 2 devices 1 2
+op 5 268077338f59a71b O 2 remove D 4
+op 6 bfd1c586393a3884 D 1 accept 3 3
+op 7 3cd5e7465abef81f D 1 remove O 6
+came 6
+is owners=O,D people=D:owner add=admins write=all timer=0
+stands 2 7
+case H4b 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 f19a7ff7ffae2cab O 1 add E 1
+op 3 8f209d0a1cce616e O 1 offer D 2
+op 4 084d187c7401a114 D 2 leave - 3
+op 5 2b28ff25d8dd3a4f D 1 accept 3 3
+op 6 9e40d64ab8805a8b D 1 offer E 5
+op 7 d04e4eac3f0cc7a2 E 1 accept 6 6
+came 5 7
+is owners=O,D,E people=D:admin,E:owner,O:admin add=admins write=all timer=0
+stands 1 2
+case H5 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 5904c7714293a839 O 1 offer D 1
+op 3 f9d2d732b2ebd6db D 1 accept 2 2
+op 4 f70acd25ceeafa85 D 1 demote O 3
+came 3
+is owners=O,D people=D:owner,O:member add=admins write=all timer=0
+stands 1 4
+case H5 2
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 5904c7714293a839 O 1 offer D 1
+op 3 f9d2d732b2ebd6db D 1 accept 2 2
+op 4 4d55b12632ad8752 D 1 remove O 3
+op 5 a604052bbe0229ac D 1 add O 4
+came 3
+is owners=O,D people=D:owner,O:member add=admins write=all timer=0
+stands 1 4 5
+case H6 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 8491032d96222c38 O 1 devices - 0
+op 2 b169c62c531381f3 O 1 add A 1
+op 3 f737cfb4b9348937 O 1 add V 2
+op 4 737a66570bf5ebb9 O 1 promote A 3
+op 5 27ac4c02dc0f53c0 A 1 remove V 4
+op 6 36bd1630789618cb A 1 add Y 5
+op 7 6c763367611d7fda O 1 remove A 6
+is owners=O people=O:owner,Y:member add=admins write=all timer=0
+stands 2 3 4 5 6 7
+case H6 2
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 8491032d96222c38 O 1 devices - 0
+op 2 b169c62c531381f3 O 1 add A 1
+op 3 f737cfb4b9348937 O 1 add V 2
+op 4 737a66570bf5ebb9 O 1 promote A 3
+op 5 27ac4c02dc0f53c0 A 1 remove V 4
+op 6 c97b0ee7cd08f203 A 2 devices 1 4
+op 7 36bd1630789618cb A 1 add Y 5
+op 8 6c763367611d7fda O 1 remove A 7
+is owners=O people=O:owner,Y:member add=admins write=all timer=0
+stands 2 3 4 5 7 8
+case H6 3
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 8491032d96222c38 O 1 devices - 0
+op 2 b169c62c531381f3 O 1 add A 1
+op 3 f737cfb4b9348937 O 1 add V 2
+op 4 737a66570bf5ebb9 O 1 promote A 3
+op 5 27ac4c02dc0f53c0 A 1 remove V 4
+op 6 e50a9b4bed3fba94 A 2 leave - 4
+op 7 36bd1630789618cb A 1 add Y 5
+op 8 6c763367611d7fda O 1 remove A 7
+is owners=O people=O:owner,Y:member add=admins write=all timer=0
+stands 2 3 4 5 7 8
+case H7 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 acee53b97e9f27a9 O 1 add X 0
+op 2 11cb6ffe314650a5 O 1 mute X 1
+op 3 e0b84b9b2f543c46 O 1 offer X 2
+op 4 ceac2fa39794addf X 1 accept 3 3
+came 4
+is owners=O,X people=O:admin,X:owner add=admins write=all timer=0
+stands 1 2
+case H8 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 d633c895ba67a0ee O 1 add X 1
+op 3 6df1269fec5ea25c O 1 promote A 2
+op 4 af1e5b1ad9db076c O 1 mute X 3
+op 5 3dea64c9ea828ced A 1 remove X 4
+op 6 6ebd66e7a8e65ab2 O 1 promote X 4
+is owners=O people=A:admin,O:owner,X:admin/muted add=admins write=all timer=0
+stands 1 2 3 4 5 6
+case H9 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 f724f149c0864455 O 1 promote D 1
+op 3 5276e293eaa82c9d O 1 remove D 2
+op 4 978c7ca253c4416c D 1 add Z 2
+op 5 b10a0c9ff8212b8c O 1 add D 4,3
+op 6 c8d7ccc7572f0ab7 O 1 offer D 5
+op 7 89f64dcf7cb58b8e D 1 accept 6 6
+came 7
+is owners=O,D people=D:owner,O:admin add=admins write=all timer=0
+stands 1 2 3 5
+case H10 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 8e6471bb593b3d2e O 1 policy add=all 0
+op 2 c74e37446dd6c789 O 1 add M 1
+op 3 119932551259b65f O 1 add N 2
+op 4 dd8762a325f05c12 O 1 add X 3
+op 5 b5d28088a9a69e53 O 1 add Y 4
+op 6 4a141b31e02f77f2 O 2 remove X 5
+op 7 d21181802aad9b62 O 1 promote X 5
+op 8 333b38f5941e102c O 2 remove Y 6
+op 9 fac6f117c19d486a O 1 promote Y 7
+op 10 d2137f61cddfb57c M 1 add X 9,8
+op 11 e2aab9437a1e1f72 N 1 add Y 9,8
+op 12 213f3dc2d7806d7f X 1 remove N 10
+op 13 2b56e39db06756ac Y 1 remove M 11
+is owners=O people=M:member,N:member,O:owner,X:member,Y:member add=all write=all timer=0
+stands 1 2 3 4 5 6 7 8 9 10 11
+case withdraw 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 5904c7714293a839 O 1 offer D 1
+op 3 a1761fdd58328595 O 1 remove D 2
+op 4 f9d2d732b2ebd6db D 1 accept 2 2
+came 4
+is owners=O,D people=D:owner,O:admin add=admins write=all timer=0
+stands 1
+case withdraw 2
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 5904c7714293a839 O 1 offer D 1
+op 3 317d63f8522ab4d0 O 1 offer O 2
+op 4 f9d2d732b2ebd6db D 1 accept 2 2
+op 5 d3c70d7e0d57ead0 O 1 accept 3 3
+op 6 68fea243b3da177b O 1 remove D 5
+came 5 4
+is owners=O,O people=O:owner add=admins write=all timer=0
+stands 1 6
+case revoked_device_offers 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 8491032d96222c38 O 1 devices - 0
+op 2 b169c62c531381f3 O 1 add A 1
+op 3 42b92e7ee4aec83f O 1 add T 2
+op 4 4f5ea6529c54b39c O 2 devices 1 3
+op 5 98f6d558d4686f06 O 1 offer T 4
+op 6 4ce28b2a5a8350a8 T 1 accept 5 5
+came 6
+is owners=O people=A:member,O:owner,T:member add=admins write=all timer=0
+stands 2 3
+case two_offers_one_account 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 3bfd12f528e7da50 O 1 add X 1
+op 3 2217464ee4a02440 O 1 add Y 2
+op 4 10a84f21835c88ec O 2 offer D 3
+op 5 520ab5d21f7cffdf O 1 offer D 3
+op 6 136ff1ab2105691f D 1 accept 5 5
+op 7 15d69a59d0825dd6 D 2 accept 4 4
+op 8 5689ac5f5bd53771 D 1 remove X 6
+op 9 c574f8955a885e7a D 2 remove Y 7
+came 6 7
+is owners=O,D people=D:owner,O:admin add=admins write=all timer=0
+stands 1 2 3 8 9
+case two_offers_one_account 2
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 3bfd12f528e7da50 O 1 add X 1
+op 3 2217464ee4a02440 O 1 add Y 2
+op 4 10a84f21835c88ec O 2 offer D 3
+op 5 520ab5d21f7cffdf O 1 offer D 3
+op 6 136ff1ab2105691f D 1 accept 5 5
+op 7 15d69a59d0825dd6 D 2 accept 4 4
+op 8 5689ac5f5bd53771 D 1 remove X 6
+op 9 c574f8955a885e7a D 2 remove Y 7
+came 7 6
+is owners=O,D people=D:owner,O:admin add=admins write=all timer=0
+stands 1 2 3 8 9
+case counts_began 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 8e6471bb593b3d2e O 1 policy add=all 0
+op 2 bcb48ed2a36a348f O 1 add A 1
+op 3 bf93baced0c5f21f O 1 add D 2
+op 4 86d62a4de37c5035 O 1 promote A 3
+op 5 c1d74439f7e3336a O 1 offer D 4
+op 6 50f99b6a85f2e66f D 1 accept 5 5
+op 7 5ca1f7a8724687b5 D 2 add Z 5
+op 8 e91b9e0f74a89ec0 A 1 remove D 5
+came 6
+is owners=O,D people=A:admin,D:owner,O:admin,Z:member add=all write=all timer=0
+stands 1 2 3 4 7 8
+case full_by_dated_back_add 1
+cap 3
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 8e6471bb593b3d2e O 1 policy add=all 0
+op 2 c74e37446dd6c789 O 1 add M 1
+op 3 4f7706a0a9ecdc62 O 1 profile name 2
+op 4 d971fde7af7aa9de M 1 add Z 2
+op 5 48e90f43e08382c5 O 1 profile name 3
+op 6 7b516587d69d3e0c O 1 profile name 5
+op 7 632d420a88fd4e7f O 1 profile name 6
+op 8 0a108a04a8dbc290 O 1 add N 7
+is owners=O people=M:member,N:member,O:owner add=all write=all timer=0 name=7
+stands 1 2 3 4 5 6 7 8
+case full_old_owner_member 1
+cap 3
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 d72c367027cf19ab O 1 add M 1
+op 3 cb1f15e3767968b8 O 1 offer D 2
+op 4 f6e94a8eb59b7081 D 1 accept 3 3
+op 5 b9afa0fa91fce0e8 D 1 demote O 4
+op 6 822df35fd95a806c D 1 add N 5
+came 4
+is owners=O,D people=D:owner,M:member,O:member add=admins write=all timer=0
+stands 1 2 5 6
+case above_next 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 8e6471bb593b3d2e O 1 policy add=all 0
+op 2 c74e37446dd6c789 O 1 add M 1
+op 3 0fed7413e3ec152e O 1 remove M 2
+op 4 d971fde7af7aa9de M 1 add Z 2
+is owners=O people=O:owner add=all write=all timer=0
+stands 1 2 3
+case owner_leave_in_5b 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 05cc42da48fdd3d9 O 2 leave - 1
+op 3 5904c7714293a839 O 1 offer D 1
+op 4 f9d2d732b2ebd6db D 1 accept 3 3
+op 5 99eede27e494e52a O 1 add Z 4
+came 4
+is owners=O,D people=D:owner,O:admin,Z:member add=admins write=all timer=0
+stands 1 5
+case in_its_reign_only 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 c24d7dcf4996f8e0 O 1 add M 1
+op 3 53c340a0cbce4bee O 1 promote A 2
+op 4 a0e1a53afd433da6 O 1 offer D 3
+op 5 1b70cd09ac73a3b2 D 1 accept 4 4
+op 6 4de28737dbf0a346 A 1 remove M 5
+came 5
+is owners=O,D people=A:admin,D:owner,O:admin add=admins write=all timer=0
+stands 1 2 3 6
+case drop_l1_any 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 c24d7dcf4996f8e0 O 1 add M 1
+op 3 53c340a0cbce4bee O 1 promote A 2
+op 4 4fd32288804c063b A 1 remove M 3
+op 5 f0ad7be58a374548 O 1 profile name 3
+is owners=O people=A:admin,O:owner add=admins write=all timer=0 name=5
+stands 1 2 3 4 5
+case leave_beside_own_accept 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 f19a7ff7ffae2cab O 1 add E 1
+op 3 8f209d0a1cce616e O 1 offer D 2
+op 4 084d187c7401a114 D 2 leave - 3
+op 5 2b28ff25d8dd3a4f D 1 accept 3 3
+op 6 9e40d64ab8805a8b D 1 offer E 5
+op 7 d04e4eac3f0cc7a2 E 1 accept 6 6
+came 5 7
+is owners=O,D,E people=D:admin,E:owner,O:admin add=admins write=all timer=0
+stands 1 2
+case open_offer_undoes_removals 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 3bfd12f528e7da50 O 1 add X 1
+op 3 e724c5e88ac3febc O 1 add V 2
+op 4 7f1042cccc8c507c O 1 promote X 3
+op 5 e2d8c55f9ebdc28b O 1 offer D 4
+op 6 c19284f5648f6ee5 X 1 remove V 5
+op 7 f659529edfe49ca3 O 1 remove X 5
+op 8 711e68600786ccb3 X 1 add Y 6
+op 9 542ad95a39570795 O 1 profile name 7,8
+is owners=O people=D:member,O:owner,V:member add=admins write=all timer=0 name=9
+stands 1 2 3 4 7 9
+case open_offer_undoes_removals 2
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 3bfd12f528e7da50 O 1 add X 1
+op 3 e724c5e88ac3febc O 1 add V 2
+op 4 7f1042cccc8c507c O 1 promote X 3
+op 5 e2d8c55f9ebdc28b O 1 offer D 4
+op 6 c19284f5648f6ee5 X 1 remove V 5
+op 7 f659529edfe49ca3 O 1 remove X 5
+op 8 711e68600786ccb3 X 1 add Y 6
+op 9 542ad95a39570795 O 1 profile name 7,8
+op 10 b934cd1c3f59292c D 1 accept 5 9
+came 10
+is owners=O,D people=D:owner,O:admin,X:admin,Y:member add=admins write=all timer=0
+stands 1 2 3 4 6 8
+case role_and_mute_beside_remove 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 acee53b97e9f27a9 O 1 add X 0
+op 2 dc348f16b65e5fda O 1 add Y 1
+op 3 87fe98c2da324fe0 O 1 promote X 2
+op 4 f7fa1fe38148ab68 O 2 remove X 2
+op 5 2de858473df1c6bf O 2 remove Y 4
+op 6 aba85e5d880c0094 O 1 mute Y 3
+op 7 f32003158e6143a1 O 1 add X 6,5
+op 8 89b7c19bc527ba7c O 1 add Y 7
+is owners=O people=O:owner,X:member,Y:member/muted add=admins write=all timer=0
+stands 1 2 3 4 5 6 7 8
+case v5_second_offer_dated_back 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 f19a7ff7ffae2cab O 1 add E 1
+op 3 41a3ca9dd678b3fd O 1 add X 2
+op 4 10ec552ce7c4983b O 1 offer D 3
+op 5 626dcf1eef533be9 D 1 accept 4 4
+op 6 d55f0c6f50c43e94 O 1 remove X 4
+op 7 51b68e3326287063 D 1 offer E 5
+op 8 6d68c1b1d2338bd7 E 1 accept 7 7
+came 5 8
+is owners=O,D,E people=D:admin,E:owner,O:admin,X:member add=admins write=all timer=0
+stands 1 2 3
+case v5_second_offer_dated_back 2
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 f19a7ff7ffae2cab O 1 add E 1
+op 3 41a3ca9dd678b3fd O 1 add X 2
+op 4 10ec552ce7c4983b O 1 offer D 3
+op 5 626dcf1eef533be9 D 1 accept 4 4
+op 6 d55f0c6f50c43e94 O 1 remove X 4
+op 7 51b68e3326287063 D 1 offer E 5
+op 8 5d07f276ed009a42 O 2 offer D 6
+op 9 6d68c1b1d2338bd7 E 1 accept 7 7
+op 10 ddfcc2fb94a024a5 D 2 accept 8 8
+came 5 9 10
+is owners=O,D,E people=D:admin,E:owner,O:admin,X:member add=admins write=all timer=0
+stands 1 2 3
+case v5_pruned_honest_start 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 f19a7ff7ffae2cab O 1 add E 1
+op 3 b8da3bf9cac1c9f3 O 1 add Y 2
+op 4 2f870f96d43dfd48 O 1 offer D 3
+op 5 8233ad95d56273b3 O 2 offer D 3
+op 6 9a7be79bb5a15ad6 D 1 accept 4 4
+op 7 bd1093d61b9232e0 D 2 accept 5 5
+op 8 ef2f396d24b511bf D 2 remove Y 7
+came 6 7
+is owners=O,D people=D:owner,E:member,O:admin add=admins write=all timer=0
+stands 1 2 3 8
+case v5_pruned_honest_start 2
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 f19a7ff7ffae2cab O 1 add E 1
+op 3 b8da3bf9cac1c9f3 O 1 add Y 2
+op 4 2f870f96d43dfd48 O 1 offer D 3
+op 5 8233ad95d56273b3 O 2 offer D 3
+op 6 9a7be79bb5a15ad6 D 1 accept 4 4
+op 7 bd1093d61b9232e0 D 2 accept 5 5
+op 8 865d3138d7df0e42 D 1 offer E 6
+op 9 ef2f396d24b511bf D 2 remove Y 7
+op 10 8e9eed800e374026 E 1 accept 8 8
+came 6 7 10
+is owners=O,D,E people=D:admin,E:owner,O:admin,Y:member add=admins write=all timer=0
+stands 1 2 3
+case honest 4 times (0)
+op 0 000000009e3779b1 O 1 create - -
+op 1 000000003c6ef362 O 1 add D 0
+op 2 00000000daa66d13 O 1 add E 1
+op 3 0000000078dde6c4 O 1 add X 2
+op 4 0000000017156075 O 1 add Y 3
+op 5 00000000b54cda26 O 1 offer E 4
+op 6 00000000538453d7 E 1 accept 5 5
+op 7 00000000f1bbcd88 E 1 unmute Y 6
+op 8 000000008ff34739 E 1 offer D 7
+op 9 000000002e2ac0ea D 1 accept 8 8
+op 10 00000000cc623a9b D 1 offer E 9
+op 11 000000006a99b44c D 2 remove X 9
+op 12 0000000008d12dfd E 1 accept 10 10
+op 13 00000000a708a7ae E 1 mute Y 12,11
+op 14 000000004540215f E 1 offer O 13
+op 15 00000000e3779b10 E 2 remove Y 13
+op 16 0000000081af14c1 O 1 accept 14 14
+op 17 000000001fe68e72 O 1 mute Y 16,15
+came 6 9 12 16
+is owners=O,E,D,E,O people=D:admin,E:admin,O:owner,X:member,Y:member/muted add=admins write=all
+stands 1 2 3 4 7 13 17
+case honest 4 times (1)
+op 0 00000000be1e0823 O 1 create - -
+op 1 000000005c5581d4 O 1 add D 0
+op 2 00000000fa8cfb85 O 1 add E 1
+op 3 0000000098c47536 O 1 add X 2
+op 4 0000000036fbeee7 O 1 add Y 3
+op 5 00000000d5336898 O 1 offer D 4
+op 6 00000000736ae249 D 1 accept 5 5
+op 7 0000000011a25bfa D 1 offer O 6
+op 8 00000000afd9d5ab D 2 mute Y 6
+op 9 000000004e114f5c O 1 accept 7 7
+op 10 00000000ec48c90d O 1 unmute X 9,8
+op 11 000000008a8042be O 1 offer D 10
+op 12 0000000028b7bc6f O 2 mute Y 10
+op 13 00000000c6ef3620 D 1 accept 11 11
+op 14 000000006526afd1 D 1 mute Y 13,12
+op 15 00000000035e2982 D 1 offer E 14
+op 16 00000000a195a333 E 1 accept 15 15
+op 17 000000003fcd1ce4 E 1 mute Y 16
+came 6 9 13 16
+is owners=O,D,O,D,E people=D:admin,E:owner,O:admin,X:member,Y:member/muted add=admins write=all
+stands 1 2 3 4 10 14 17
+case honest 5 times (2)
+op 0 00000000de049695 O 1 create - -
+op 1 000000007c3c1046 O 1 add D 0
+op 2 000000001a7389f7 O 1 add E 1
+op 3 00000000b8ab03a8 O 1 add X 2
+op 4 0000000056e27d59 O 1 add Y 3
+op 5 00000000f519f70a O 1 offer D 4
+op 6 00000000935170bb O 2 mute X 4
+op 7 000000003188ea6c D 1 accept 5 5
+op 8 00000000cfc0641d D 1 offer E 7
+op 9 000000006df7ddce D 2 remove X 7
+op 10 000000000c2f577f E 1 accept 8 8
+op 11 00000000aa66d130 E 1 mute Y 10,9
+op 12 00000000489e4ae1 E 1 offer D 11
+op 13 00000000e6d5c492 D 1 accept 12 12
+op 14 00000000850d3e43 D 1 offer E 13
+op 15 000000002344b7f4 E 1 accept 14 14
+op 16 00000000c17c31a5 E 1 unmute X 15
+op 17 000000005fb3ab56 E 1 offer O 16
+op 18 00000000fdeb2507 E 2 mute Y 16
+op 19 000000009c229eb8 O 1 accept 17 17
+op 20 000000003a5a1869 O 1 mute X 19,18
+came 7 10 13 15 19
+is owners=O,D,E,D,E,O people=D:admin,E:admin,O:owner,X:member/muted,Y:member/muted add=admins write=all
+stands 1 2 3 4 11 16 20
+case honest 5 times (3)
+op 0 00000000d891921a O 1 create - -
+op 1 0000000076c90bcb O 1 add D 0
+op 2 000000001500857c O 1 add E 1
+op 3 00000000b337ff2d O 1 add X 2
+op 4 00000000516f78de O 1 add Y 3
+op 5 00000000efa6f28f O 1 offer D 4
+op 6 000000008dde6c40 D 1 accept 5 5
+op 7 000000002c15e5f1 D 1 unmute X 6
+op 8 00000000ca4d5fa2 D 1 offer O 7
+op 9 000000006884d953 O 1 accept 8 8
+op 10 0000000006bc5304 O 1 mute X 9
+op 11 00000000a4f3ccb5 O 1 offer E 10
+op 12 00000000432b4666 E 1 accept 11 11
+op 13 00000000e162c017 E 1 unmute X 12
+op 14 000000007f9a39c8 E 1 offer O 13
+op 15 000000001dd1b379 O 1 accept 14 14
+op 16 00000000bc092d2a O 1 offer E 15
+op 17 000000005a40a6db E 1 accept 16 16
+op 18 00000000f878208c E 1 mute X 17
+came 6 9 12 15 17
+is owners=O,D,O,E,O,E people=D:admin,E:owner,O:admin,X:member/muted,Y:member add=admins write=all
+stands 1 2 3 4 7 10 13 18
+case honest 6 times (4)
+op 0 0000000096af9a3d O 1 create - -
+op 1 0000000034e713ee O 1 add D 0
+op 2 00000000d31e8d9f O 1 add E 1
+op 3 0000000071560750 O 1 add X 2
+op 4 000000000f8d8101 O 1 add Y 3
+op 5 00000000adc4fab2 O 1 offer D 4
+op 6 000000004bfc7463 O 2 mute Y 4
+op 7 00000000ea33ee14 D 1 accept 5 5
+op 8 00000000886b67c5 D 1 mute X 7,6
+op 9 0000000026a2e176 D 1 offer E 8
+op 10 00000000c4da5b27 E 1 accept 9 9
+op 11 000000006311d4d8 E 1 mute X 10
+op 12 0000000001494e89 E 1 offer D 11
+op 13 000000009f80c83a E 2 remove X 11
+op 14 000000003db841eb D 1 accept 12 12
+op 15 00000000dbefbb9c D 1 mute Y 14,13
+op 16 000000007a27354d D 1 offer E 15
+op 17 00000000185eaefe D 2 mute Y 15
+op 18 00000000b69628af E 1 accept 16 16
+op 19 0000000054cda260 E 1 unmute X 18,17
+op 20 00000000f3051c11 E 1 offer D 19
+op 21 00000000913c95c2 D 1 accept 20 20
+op 22 000000002f740f73 D 1 mute X 21
+op 23 00000000cdab8924 D 1 offer E 22
+op 24 000000006be302d5 D 2 mute X 22
+op 25 000000000a1a7c86 E 1 accept 23 23
+came 7 10 14 18 21 25
+is owners=O,D,E,D,E,D,E people=D:admin,E:owner,O:admin,X:member/muted,Y:member/muted add=admins write=all
+stands 1 2 3 4 8 11 15 19 22
+case honest 7 times (5)
+op 0 00000000a851f637 O 1 create - -
+op 1 0000000046896fe8 O 1 add D 0
+op 2 00000000e4c0e999 O 1 add E 1
+op 3 0000000082f8634a O 1 add X 2
+op 4 00000000212fdcfb O 1 add Y 3
+op 5 00000000bf6756ac O 1 offer E 4
+op 6 000000005d9ed05d E 1 accept 5 5
+op 7 00000000fbd64a0e E 1 offer O 6
+op 8 000000009a0dc3bf O 1 accept 7 7
+op 9 0000000038453d70 O 1 offer D 8
+op 10 00000000d67cb721 D 1 accept 9 9
+op 11 0000000074b430d2 D 1 offer O 10
+op 12 0000000012ebaa83 D 2 remove Y 10
+op 13 00000000b1232434 O 1 accept 11 11
+op 14 000000004f5a9de5 O 1 mute X 13,12
+op 15 00000000ed921796 O 1 offer D 14
+op 16 000000008bc99147 O 2 remove Y 14
+op 17 000000002a010af8 D 1 accept 15 15
+op 18 00000000c83884a9 D 1 mute X 17,16
+op 19 00000000666ffe5a D 1 offer E 18
+op 20 0000000004a7780b D 2 remove X 18
+op 21 00000000a2def1bc E 1 accept 19 19
+op 22 0000000041166b6d E 1 mute X 21,20
+op 23 00000000df4de51e E 1 offer O 22
+op 24 000000007d855ecf E 2 remove X 22
+op 25 000000001bbcd880 O 1 accept 23 23
+op 26 00000000b9f45231 O 1 mute Y 25,24
+came 6 8 10 13 17 21 25
+is owners=O,E,O,D,O,D,E,O people=D:admin,E:admin,O:owner,X:member/muted,Y:member/muted add=admins write=all
+stands 1 2 3 4 14 18 22 26
+case a promotion that has itself lost doesn't save X's Add
+op 0 00000000582bcbe2 O 1 create - -
+op 1 00000000f6634593 O 1 add A 0
+op 2 00000000949abf44 O 1 add B 1
+op 3 0000000032d238f5 O 1 add X 2
+op 4 00000000d109b2a6 O 1 add V 3
+op 5 000000006f412c57 O 1 promote A 4
+op 6 000000000d78a608 O 1 promote B 5
+op 7 00000000abb01fb9 O 1 policy add=all 6
+op 8 0000000049e7996a B 1 promote X 7
+op 9 00000000e81f131b O 1 unmute X 7
+op 10 0000000086568ccc A 1 remove X 9
+op 11 00000000248e067d X 1 add Z 7
+is owners=O people=A:admin,B:admin,O:owner,V:member add=all write=all
+stands 1 2 3 4 5 6 7 8 9 10
+case an admin's act isn't above another admin's
+op 0 00000000c2c5802e O 1 create - -
+op 1 0000000060fcf9df O 1 add A 0
+op 2 00000000ff347390 O 1 add B 1
+op 3 000000009d6bed41 O 1 add X 2
+op 4 000000003ba366f2 O 1 add V 3
+op 5 00000000d9dae0a3 O 1 promote A 4
+op 6 0000000078125a54 O 1 promote B 5
+op 7 000000001649d405 O 1 policy add=all 6
+op 8 00000000b4814db6 B 1 promote X 7
+op 9 0000000052b8c767 O 1 unmute X 7
+op 10 00000000f0f04118 A 1 remove X 9
+op 11 000000008f27bac9 X 1 remove V 8
+is owners=O people=A:admin,B:admin,O:owner add=all write=all
+stands 1 2 3 4 5 6 7 8 9 10 11
+case two offers taken back on two devices, #2 first
+op 0 000000002d5f347a O 1 create - -
+op 1 00000000cb96ae2b O 1 add X 0
+op 2 0000000069ce27dc O 1 offer O 1
+op 3 000000000805a18d O 2 offer O 1
+op 4 00000000a63d1b3e O 1 accept 2 2
+op 5 00000000447494ef O 2 accept 3 3
+op 6 00000000e2ac0ea0 O 2 remove X 5
+came 4 5
+is owners=O,O people=O:owner,X:member add=admins write=all
+stands 1
+case two offers taken back on two devices, #3 first
+op 0 000000002d5f347a O 1 create - -
+op 1 00000000cb96ae2b O 1 add X 0
+op 2 0000000069ce27dc O 1 offer O 1
+op 3 000000000805a18d O 2 offer O 1
+op 4 00000000a63d1b3e O 1 accept 2 2
+op 5 00000000447494ef O 2 accept 3 3
+op 6 00000000e2ac0ea0 O 2 remove X 5
+came 5 4
+is owners=O,O people=O:owner add=admins write=all
+stands 1 6
+case reigns.py 501960
+op 0 000000009e3779b1 O 1 create - -
+op 1 000000003c6ef362 O 1 add A 0
+op 2 00000000daa66d13 O 1 add B 1
+op 3 0000000078dde6c4 O 1 promote A 2
+op 4 0000000017156075 O 1 policy add=all 3
+op 5 00000000fa8cfb85 B 2 add D 4
+op 6 00000000d5336898 O 2 remove D 5
+op 7 00000000736ae249 O 1 add C 5
+op 8 00000000afd9d5ab O 1 offer C 6
+op 9 000000004e114f5c O 2 devices 1 7,8
+op 10 00000000ec48c90d A 1 promote D 9
+op 11 0000000028b7bc6f C 1 leave - 10
+op 12 00000000a195a333 O 2 remove D 11
+op 13 00000000489e4ae1 B 1 add D 12
+is owners=O people=A:admin,B:member,D:member,O:owner add=all write=all
+stands 1 2 3 4 5 6 7 10 12 13
+case reigns.py 508886
+cap 4
+op 0 000000009e3779b1 O 1 create - -
+op 1 000000003c6ef362 O 1 add A 0
+op 2 00000000daa66d13 O 1 add B 1
+op 3 0000000078dde6c4 O 1 policy add=all 2
+op 4 00000000b54cda26 B 2 demote C 2
+op 5 00000000538453d7 D 1 devices 2 0
+op 6 00000000f1bbcd88 O 2 offer B 3,4,5
+op 7 000000002e2ac0ea O 1 promote C 6
+op 8 00000000cc623a9b C 1 remove B 7
+op 9 000000004540215f O 1 add B 1
+op 10 00000000e3779b10 B 1 add D 3
+op 11 000000001fe68e72 D 2 promote A 8,9,10
+op 12 000000005c5581d4 B 2 leave - 11
+op 13 0000000098c47536 O 1 policy add=all 3
+op 14 00000000d5336898 A 2 devices 1 11
+op 15 00000000736ae249 C 2 add B 12,14
+is owners=O people=A:member,B:member,C:admin,O:owner add=all write=all
+stands 1 2 3 7 8 9 10 13 15
+case reigns.py 502488
+op 0 000000009e3779b1 O 1 create - -
+op 1 000000003c6ef362 O 1 add A 0
+op 2 00000000daa66d13 O 1 add B 1
+op 3 0000000078dde6c4 O 1 promote A 2
+op 4 0000000017156075 O 1 promote D 3
+op 5 00000000b54cda26 D 1 policy add=all 4
+op 6 00000000538453d7 O 2 promote C 5
+op 7 00000000f1bbcd88 O 2 promote A 2
+op 8 00000000cc623a9b O 1 remove D 6
+op 9 000000004540215f O 2 offer C 7,8
+op 10 0000000098c47536 C 1 policy write=all 9
+op 11 00000000d5336898 O 2 policy write=admins 10
+op 12 00000000afd9d5ab O 2 promote B 8
+op 13 000000006526afd1 B 1 unmute O 9
+op 14 00000000035e2982 C 2 accept 9 11,12,13
+op 15 000000003fcd1ce4 B 2 add D 14
+op 16 00000000de049695 C 2 demote B 15
+op 17 000000007c3c1046 C 2 remove B 10
+op 18 000000001a7389f7 A 2 policy add=all 16,17
+op 19 00000000b8ab03a8 A 2 policy add=all 8
+came 14
+is owners=O,C people=A:admin,B:member,C:owner,D:member,O:admin add=all write=all
+stands 1 2 3 4 5 6 7 8 10 15 16 17 18 19
+case reigns.py 506263
+op 0 000000009e3779b1 O 1 create - -
+op 1 000000003c6ef362 O 1 add A 0
+op 2 00000000daa66d13 O 1 add B 1
+op 3 000000008ff34739 C 1 devices 2 2
+op 4 00000000e3779b10 O 1 offer C 3
+op 5 000000001fe68e72 O 2 promote D 4
+op 6 000000005c5581d4 B 2 demote A 0
+op 7 00000000d5336898 O 2 policy write=admins 5,6
+op 8 0000000011a25bfa O 1 promote A 7
+op 9 00000000afd9d5ab B 2 devices 1 1
+op 10 0000000028b7bc6f D 1 mute C 5
+op 11 00000000035e2982 D 1 promote C 8
+is owners=O people=A:admin,B:member,C:admin,D:admin,O:owner add=admins write=admins
+stands 1 2 5 7 8 10 11
+case reigns.py 502981
+op 0 000000009e3779b1 O 1 create - -
+op 1 000000003c6ef362 O 1 add A 0
+op 2 00000000daa66d13 O 1 add B 1
+op 3 0000000078dde6c4 O 1 promote A 2
+op 4 0000000017156075 O 1 mute A 3
+op 5 00000000538453d7 O 2 mute B 4
+op 6 000000006a99b44c O 1 policy add=all 5
+op 7 00000000be1e0823 O 2 add D 6
+op 8 000000005c5581d4 B 1 leave - 5
+op 9 00000000736ae249 O 2 remove A 7,8
+op 10 000000004e114f5c A 2 leave - 8
+op 11 0000000028b7bc6f D 2 add B 9
+op 12 00000000c6ef3620 B 1 add A 10,11
+is owners=O people=A:member,B:member,D:member,O:owner add=all write=all
+stands 1 2 3 4 5 6 7 9 11 12
+case reigns.py 1
+cap 4
+op 0 000000009e3779b1 O 1 create - -
+op 1 000000003c6ef362 O 1 add A 0
+op 2 00000000daa66d13 O 1 add B 1
+op 3 0000000078dde6c4 O 1 promote A 2
+op 4 000000006a99b44c O 2 offer B 3
+op 5 00000000a708a7ae O 1 add D 4
+op 6 000000004540215f A 2 remove B 5
+op 7 00000000e3779b10 D 1 devices 2 2
+op 8 0000000081af14c1 O 1 policy add=all 3,7
+op 9 000000005c5581d4 A 1 add C 6,8
+op 10 00000000736ae249 O 2 offer C 9
+op 11 000000008a8042be O 2 policy write=all 10
+op 12 000000006526afd1 B 1 accept 4 10
+came 12
+is owners=O,B people=A:admin,B:owner,C:member,O:admin add=admins write=all
+stands 1 2 3 6 9
+case reigns.py 2
+op 0 00000000035e2982 O 1 create - -
+op 1 00000000a195a333 O 1 add A 0
+op 2 000000003fcd1ce4 O 1 add B 1
+op 3 00000000de049695 A 2 leave - 1
+op 4 00000000b8ab03a8 B 1 devices 2 2,3
+op 5 00000000935170bb A 2 unmute B 4
+op 6 00000000cfc0641d O 1 offer C 0
+op 7 000000000c2f577f O 2 offer D 5,6
+op 8 00000000e6d5c492 B 2 devices 1 5
+op 9 000000005fb3ab56 B 1 offer C 0
+op 10 000000009c229eb8 O 2 add D 7,8,9
+op 11 000000003a5a1869 A 2 devices 1 10
+is owners=O people=B:member,D:member,O:owner add=admins write=all
+stands 1 2 10
+case reigns.py 3
+cap 4
+op 0 00000000d891921a O 1 create - -
+op 1 0000000076c90bcb O 1 add A 0
+op 2 000000001500857c O 1 add B 1
+op 3 00000000b337ff2d O 1 promote A 2
+op 4 00000000516f78de O 1 policy add=all 3
+op 5 00000000a4f3ccb5 O 1 add D 4
+op 6 0000000034e713ee O 1 policy write=admins 2
+op 7 00000000d31e8d9f O 2 remove D 5,6
+op 8 000000000f8d8101 A 1 add D 6
+op 9 000000006311d4d8 O 2 policy write=all 7,8
+op 10 00000000185eaefe O 1 remove A 9
+op 11 00000000b69628af O 1 promote B 9
+op 12 0000000054cda260 C 2 offer D 10,11
+op 13 000000002f740f73 B 1 devices 2 12
+is owners=O people=B:admin,O:owner add=all write=all
+stands 1 2 3 4 5 6 7 9 10 11
+case reigns.py 4
+op 0 00000000cdab8924 O 1 create - -
+op 1 000000006be302d5 O 1 add A 0
+op 2 000000000a1a7c86 O 1 add B 1
+op 3 00000000a851f637 O 1 promote A 2
+op 4 0000000046896fe8 O 1 policy add=all 3
+op 5 00000000e4c0e999 O 1 offer C 4
+op 6 0000000082f8634a B 1 add C 5
+op 7 000000005d9ed05d A 1 policy add=admins 6
+op 8 000000004f5a9de5 O 2 promote D 7
+op 9 00000000c83884a9 O 2 promote B 7
+op 10 00000000666ffe5a A 2 offer D 8
+op 11 0000000004a7780b O 2 remove C 10
+op 12 00000000a2def1bc C 2 accept 5 11
+op 13 000000007d855ecf D 2 accept 10 9,12
+came 12 13
+is owners=O,C people=A:admin,B:member,C:owner,O:admin add=admins write=all
+stands 1 2 3 4 6 7
+case reigns.py 5
+op 0 000000001bbcd880 O 1 create - -
+op 1 00000000b9f45231 O 1 add A 0
+op 2 00000000582bcbe2 O 1 add B 1
+op 3 00000000f6634593 O 1 promote A 2
+op 4 00000000d109b2a6 A 1 promote B 3
+op 5 00000000e81f131b B 2 leave - 4
+op 6 0000000086568ccc B 2 add D 5
+op 7 0000000060fcf9df O 2 add B 5
+op 8 00000000d9dae0a3 O 2 promote D 6,7
+op 9 00000000f0f04118 O 1 demote D 8
+op 10 0000000036306277 O 1 remove B 6,7
+op 11 00000000d467dc28 O 1 policy add=all 9,10
+op 12 00000000645b2361 O 1 promote B 0
+op 13 0000000002929d12 O 1 promote B 11
+op 14 000000007b7083d6 A 1 add D 12,3
+op 15 00000000f44e6a9a O 1 promote D 13,14
+is owners=O people=A:admin,B:admin,D:admin,O:owner add=all write=all
+stands 1 2 3 4 7 8 9 10 11 12 13 14 15
+case reigns.py 6
+cap 3
+op 0 000000009285e44b O 1 create - -
+op 1 0000000030bd5dfc O 1 add A 0
+op 2 00000000cef4d7ad O 1 add B 1
+op 3 0000000047d2be71 C 1 promote B 2
+op 4 000000009b571248 D 2 devices 1 3
+op 5 00000000398e8bf9 A 2 devices 1 4
+op 6 00000000d7c605aa C 1 policy add=admins 5
+op 7 0000000005f0c694 A 2 promote D 6
+op 8 00000000e09733a7 D 2 devices 1 3
+op 9 00000000f7ac941c D 1 devices 2 7,8
+op 10 00000000acf96e42 O 1 remove B 9
+op 11 00000000879fdb55 O 2 offer C 8
+is owners=O people=A:member,O:owner add=admins write=all
+stands 1 2 10
+case reigns.py 7
+op 0 0000000025d75506 O 1 create - -
+op 1 00000000c40eceb7 O 1 add A 0
+op 2 0000000062464868 O 1 add B 1
+op 3 00000000007dc219 O 1 promote A 2
+op 4 000000009eb53bca O 1 policy add=all 3
+op 5 000000003cecb57b O 1 offer A 4
+op 6 00000000795ba8dd O 1 policy add=all 5
+op 7 000000006b177665 O 2 promote C 6
+op 8 000000002064508b O 2 offer B 7
+op 9 00000000be9bca3c A 2 mute B 8
+op 10 000000009942374f A 2 add D 5
+op 11 000000003779b100 O 2 promote D 10
+op 12 00000000d5b12ab1 O 1 promote B 11,9
+op 13 0000000012201e13 A 1 leave - 12
+op 14 000000004e8f1175 C 1 add A 13
+op 15 000000008afe04d7 O 2 policy write=admins 12
+op 16 0000000029357e88 B 1 accept 8 11,8
+came 16
+is owners=O,B people=A:member,B:owner,C:admin,D:member,O:admin add=all write=all
+stands 1 2 3 4 6 7 9 10 14
+case reigns.py 8
+op 0 00000000c76cf839 O 1 create - -
+op 1 0000000065a471ea O 1 add A 0
+op 2 0000000003dbeb9b O 1 add B 1
+op 3 00000000a213654c O 1 promote A 2
+op 4 00000000404adefd C 1 leave - 3
+op 5 00000000de8258ae B 1 devices 2 2
+op 6 000000007cb9d25f C 1 promote O 3
+op 7 00000000b928c5c1 O 2 remove A 4
+op 8 000000000cad1998 A 2 remove D 5,6,7
+op 9 00000000e75386ab O 2 policy add=admins 8
+op 10 00000000fe68e720 O 1 offer A 9
+op 11 000000003ad7da82 O 1 offer D 10
+op 12 00000000157e4795 D 2 remove O 11
+is owners=O people=B:member,O:owner add=admins write=all
+stands 1 2 3 7 9
+case reigns.py 9
+cap 4
+op 0 00000000b3b5c146 O 1 create - -
+op 1 0000000051ed3af7 O 1 add A 0
+op 2 00000000f024b4a8 O 1 add B 1
+op 3 000000008e5c2e59 O 1 promote A 2
+op 4 000000002c93a80a O 1 policy add=all 3
+op 5 00000000073a151d A 2 devices 1 4
+op 6 0000000043a9087f O 1 remove B 5
+op 7 00000000e1e08230 O 2 demote A 3
+op 8 000000008017fbe1 B 1 devices 2 0
+op 9 000000003564d607 O 1 add D 2
+op 10 0000000071d3c969 C 1 devices 2 6,7,8,9
+op 11 000000004c7a367c O 1 offer B 10
+op 12 0000000001c710a2 O 2 remove A 11
+op 13 000000009ffe8a53 A 1 leave - 10
+op 14 00000000b713eac8 B 1 accept 11 12,13
+op 15 00000000554b6479 A 1 mute O 14
+op 16 00000000ce294b3d O 2 policy add=all 14
+op 17 00000000a8cfb850 D 1 offer A 16
+op 18 00000000bfe518c5 A 2 devices 1 7
+op 19 000000009a8b85d8 D 2 add A 18,11
+op 20 00000000ee0fd9af B 1 devices 2 15,17,19
+came 14
+is owners=O,B people=B:owner,D:member,O:admin add=all write=all
+stands 1 2 3 4 6 7 9 16 19
+case reigns.py 10
+cap 3
+op 0 000000008c475360 O 1 create - -
+op 1 000000002a7ecd11 O 1 add A 0
+op 2 00000000c8b646c2 O 1 add B 1
+op 3 0000000066edc073 O 1 promote A 2
+op 4 0000000005253a24 O 1 policy add=all 3
+op 5 000000006fbeee70 D 2 add O 4
+op 6 000000000df66821 B 1 add O 5
+op 7 000000004a655b83 D 1 devices 2 6
+op 8 0000000086d44ee5 B 2 add D 4
+op 9 00000000c3434247 O 1 add C 5
+op 10 00000000da58a2bc O 1 promote C 6,8
+op 11 000000006a4be9f5 A 2 leave - 7,9,10
+op 12 00000000a6badd57 B 1 leave - 11
+op 13 00000000e329d0b9 C 1 add B 12
+is owners=O people=B:member,C:admin,O:owner add=all write=all
+stands 1 2 3 4 6 8 9 10 13
+case reigns.py 11
+cap 4
+op 0 0000000081614a6a O 1 create - -
+op 1 000000001f98c41b O 1 add A 0
+op 2 00000000bdd03dcc O 1 add B 1
+op 3 000000005c07b77d O 1 promote A 2
+op 4 00000000fa3f312e O 1 policy add=all 3
+op 5 000000002869f218 O 1 remove B 3
+op 6 00000000c6a16bc9 A 1 policy add=admins 4,5
+op 7 00000000a147d8dc D 1 devices 2 6
+op 8 000000003f7f528d A 1 add C 7
+op 9 00000000f4cc2cb3 B 2 offer D 8
+op 10 00000000d843c7c3 A 1 add B 9
+op 11 000000005121ae87 A 1 remove B 10
+op 12 000000002bc81b9a O 1 promote B 11
+op 13 00000000e114f5c0 O 1 offer A 7
+op 14 00000000f82a5635 D 1 accept 9 13,12
+op 15 000000009661cfe6 D 2 accept 9 9
+op 16 000000000f3fb6aa A 1 add D 14,15
+op 17 00000000e9e623bd D 2 devices 1 16
+op 18 00000000881d9d6e D 1 devices 2 17
+op 19 0000000000fb8432 O 2 promote D 2
+op 20 000000009f32fde3 A 2 policy add=all 11
+came 15 14
+is owners=O people=A:admin,B:admin,D:admin,O:owner add=all write=all
+stands 1 2 3 4 5 6 8 10 11 12 16 19 20
+case reigns.py 12
+op 0 000000003d6a7794 O 1 create - -
+op 1 00000000dba1f145 O 1 add A 0
+op 2 0000000079d96af6 O 1 add B 1
+op 3 000000001810e4a7 O 1 promote A 2
+op 4 00000000b6485e58 A 2 add C 3
+op 5 00000000547fd809 C 1 add A 4
+op 6 000000002f26451c C 2 add O 5
+op 7 000000006b95387e A 2 add D 6
+op 8 00000000a8042be0 O 2 offer B 7
+op 9 00000000bf198c55 D 1 devices 2 8
+op 10 00000000fb887fb7 O 1 devices 2 9
+op 11 0000000099bff968 C 1 leave - 6
+op 12 0000000037f77319 B 2 accept 8 9
+op 13 000000007466667b A 2 devices 1 12
+op 14 00000000b0d559dd B 1 mute O 7
+op 15 000000008b7bc6f0 B 2 accept 8 10,11,13,14
+op 16 0000000029b340a1 A 2 remove C 12
+op 17 0000000066223403 A 1 promote C 15,16
+op 18 00000000d0bbe84f B 2 offer A 17
+op 19 000000000d2adbb1 A 2 mute C 9
+came 12 15
+is owners=O,B people=A:admin,B:owner,D:member,O:admin add=admins write=all
+stands 1 2 3 4 7 16 19
+case reigns.py 13
+op 0 00000000ab625562 O 1 create - -
+op 1 000000004999cf13 O 1 add A 0
+op 2 00000000e7d148c4 O 1 add B 1
+op 3 000000008608c275 O 1 promote A 2
+op 4 00000000c277b5d7 O 2 remove A 2
+op 5 0000000077c48ffd A 1 add C 3
+op 6 00000000b433835f B 1 add A 3
+op 7 00000000526afd10 O 1 policy write=all 4,5,6
+op 8 000000002d116a23 O 1 policy add=all 1
+op 9 00000000e25e4449 C 2 devices 1 7,8
+op 10 00000000640d590a O 1 add A 9
+op 11 000000003eb3c61d O 1 devices 2 10
+op 12 000000007b22b97f O 2 offer C 11
+op 13 0000000055c92692 O 1 add B 11
+op 14 000000006cde8707 O 1 add C 12,13
+op 15 00000000e5bc6dcb A 1 add D 14
+is owners=O people=A:member,B:member,C:member,D:member,O:owner add=all write=all
+stands 1 2 3 4 7 8 10 13 14 15
+case reigns.py 14
+cap 4
+op 0 0000000083f3e77c O 1 create - -
+op 1 00000000222b612d O 1 add A 0
+op 2 00000000c062dade O 1 add B 1
+op 3 000000005e9a548f O 1 promote A 2
+op 4 00000000fcd1ce40 A 2 leave - 3
+op 5 0000000075afb504 O 2 devices 1 0
+op 6 000000002afc8f2a O 1 promote A 2
+op 7 00000000a3da75ee A 1 add B 1
+op 8 00000000e0496950 O 1 policy add=all 2
+op 9 00000000f75ec9c5 A 1 promote C 8,6
+op 10 0000000025898aaf D 1 devices 2 5
+op 11 000000009e677173 B 1 devices 2 10
+op 12 000000003c9eeb24 O 2 demote A 3
+is owners=O people=O:owner add=admins write=all
+stands 12
+case reigns.py 15
+op 0 00000000dad664d5 O 1 create - -
+op 1 00000000790dde86 O 1 add A 0
+op 2 0000000017455837 O 1 add B 1
+op 3 00000000b57cd1e8 O 1 policy add=all 2
+op 4 000000002e5ab8ac C 2 add D 3
+op 5 0000000045701921 O 1 offer D 4
+op 6 00000000fabcf347 D 1 accept 5 5
+op 7 00000000372be6a9 D 1 remove O 6
+op 8 00000000d563605a D 1 mute B 7
+op 9 00000000739ada0b D 1 accept 5 5
+op 10 000000004e41471e B 2 leave - 6
+op 11 00000000ec78c0cf B 1 leave - 4
+op 12 00000000038e2144 A 2 add B 8,9,10,11
+came 9 6
+is owners=O,D people=A:member,B:member/muted,D:owner add=all write=all
+stands 1 2 3 7 8 12
+case reigns.py 16
+cap 3
+op 0 00000000a1c59af5 O 1 create - -
+op 1 000000003ffd14a6 O 1 add A 0
+op 2 00000000de348e57 O 1 add B 1
+op 3 000000007c6c0808 O 1 promote A 2
+op 4 000000001aa381b9 O 1 policy add=all 3
+op 5 000000005712751b A 2 add B 4
+op 6 00000000f549eecc B 2 leave - 5
+op 7 000000009381687d D 2 add B 5
+op 8 00000000aa96c8f2 O 2 promote C 1
+op 9 0000000048ce42a3 O 1 devices 2 1
+op 10 00000000d8c189dc O 1 offer C 3
+op 11 0000000076f9038d O 1 add B 6,7,8,9,10
+op 12 0000000015307d3e O 1 offer B 11
+op 13 0000000006ec4ac6 D 1 policy add=all 8,2
+op 14 00000000435b3e28 C 2 accept 10 12,13
+op 15 000000007fca318a B 2 remove C 14
+op 16 000000000fbd78c3 A 1 add B 15
+came 14
+is owners=O,C people=A:admin,C:owner,O:admin add=admins write=all
+stands 1 2 3 5 16
+case reigns.py 17
+op 0 00000000adf4f274 O 1 create - -
+op 1 000000004c2c6c25 O 1 add A 0
+op 2 00000000ea63e5d6 O 1 add B 1
+op 3 00000000889b5f87 O 1 promote A 2
+op 4 0000000026d2d938 B 1 devices 2 3
+op 5 00000000dc1fb35e O 2 add D 2
+op 6 000000007a572d0f A 2 leave - 5
+op 7 00000000b6c62071 D 2 promote A 4,6
+op 8 00000000a881edf9 O 2 policy add=admins 0
+op 9 00000000e4f0e15b C 1 add A 7,8
+op 10 00000000131ba245 C 2 devices 1 9
+op 11 00000000b1531bf6 O 1 add C 5
+op 12 000000002a3102ba O 1 policy add=admins 10,11
+op 13 00000000669ff61c O 2 promote D 12
+op 14 0000000004d76fcd O 2 remove D 13
+op 15 00000000a30ee97e O 1 remove B 10
+op 16 000000004146632f O 2 policy add=admins 14,15
+op 17 00000000df7ddce0 O 2 add B 16
+op 18 0000000094cab706 B 1 devices 2 17
+op 19 000000006f712419 O 2 devices 1 16
+is owners=O people=B:member,C:member,O:owner add=admins write=all
+stands 1 2 3 5 8 11 12 13 14 15 16 17
+case reigns.py 18
+op 0 000000000da89dca O 1 create - -
+op 1 00000000abe0177b O 1 add A 0
+op 2 000000004a17912c O 1 add B 1
+op 3 00000000e84f0add O 1 promote A 2
+op 4 000000008686848e O 2 promote B 3
+op 5 00000000c2f577f0 D 2 devices 1 4
+op 6 00000000ff646b52 A 1 offer B 3
+op 7 000000001679cbc7 D 1 promote A 2
+op 8 00000000f12038da O 1 policy write=admins 5,6,7
+op 9 000000008f57b28b O 2 policy write=admins 3
+op 10 000000002d8f2c3c D 1 devices 2 8,9
+op 11 0000000069fe1f9e C 1 devices 2 8
+op 12 000000000835994f B 2 add C 9,11
+is owners=O people=A:admin,B:admin,C:member,O:owner add=admins write=admins
+stands 1 2 3 4 8 9 12
+case reigns.py 19
+cap 4
+op 0 00000000a66d1300 O 1 create - -
+op 1 0000000044a48cb1 O 1 add A 0
+op 2 00000000e2dc0662 O 1 add B 1
+op 3 0000000081138013 O 1 promote A 2
+op 4 000000009828e088 O 1 remove A 2
+op 5 000000004d75baae D 2 policy add=admins 4
+op 6 000000007ba07b98 O 1 policy add=all 3,4
+op 7 0000000030ed55be B 2 devices 1 3,5
+op 8 000000000b93c2d1 D 2 add O 1
+op 9 000000008471a995 O 2 policy add=all 0
+op 10 00000000c0e09cf7 O 1 offer B 3,8,9
+op 11 000000005f1816a8 D 2 add A 8
+op 12 000000009b870a0a A 1 offer B 10,6
+is owners=O people=B:member,O:owner add=all write=all
+stands 1 2 3 4 6 9
+case reigns.py 20
+op 0 0000000039be83bb O 1 create - -
+op 1 00000000d7f5fd6c O 1 add A 0
+op 2 00000000762d771d O 1 add B 1
+op 3 0000000067e944a5 O 1 policy add=admins 2
+op 4 00000000428fb1b8 A 2 devices 1 2
+op 5 00000000bb6d987c O 1 devices 2 3,4
+op 6 00000000f7dc8bde A 2 policy add=all 5
+op 7 00000000344b7f40 B 1 promote C 3,4
+op 8 000000000ef1ec53 D 2 unmute C 6
+op 9 000000004b60dfb5 D 1 devices 2 8
+op 10 00000000e9985966 A 1 devices 2 7,9
+op 11 0000000026074cc8 O 1 policy add=admins 7,8
+is owners=O people=A:member,B:member,O:owner add=admins write=all
+stands 1 2 3 11
+case reigns.py 21
+cap 3
+op 0 00000000c43ec679 O 1 create - -
+op 1 000000006276402a O 1 add A 0
+op 2 0000000000adb9db O 1 add B 1
+op 3 000000009ee5338c O 1 promote A 2
+op 4 00000000db5426ee A 1 demote B 3
+op 5 000000002ed87ac5 C 1 offer A 1
+op 6 00000000cd0ff476 C 1 leave - 4,5
+op 7 0000000045eddb3a A 1 accept 5 6
+op 8 0000000099722f11 A 2 leave - 7
+op 9 0000000037a9a8c2 A 2 promote C 6
+op 10 000000008b2dfc99 A 1 accept 5 5
+op 11 00000000040be35d A 2 devices 1 10
+op 12 00000000e7837e6d B 1 leave - 8,9,11
+came 7 10
+is owners=O people=O:owner add=admins write=all
+stands 1 2 3
+case reigns.py 22
+op 0 0000000085baf81e O 1 create - -
+op 1 0000000023f271cf O 1 add A 0
+op 2 00000000c229eb80 O 1 add B 1
+op 3 0000000060616531 O 1 policy add=all 2
+op 4 00000000fe98dee2 B 1 mute C 2
+op 5 000000003b07d244 D 1 policy write=all 4
+op 6 000000002cc39fcc A 1 devices 2 3
+op 7 00000000e21079f2 O 2 remove B 5,6
+op 8 000000008047f3a3 D 2 devices 1 7
+op 9 000000001e7f6d54 O 2 promote B 8
+op 10 00000000f925da67 B 2 policy write=all 9
+op 11 000000003594cdc9 B 1 policy write=all 10
+op 12 00000000d3cc477a A 2 add D 8
+is owners=O people=A:member,B:admin,O:owner add=all write=all
+stands 1 2 3 7 9 10 11
+case reigns.py 23
+op 0 000000007203c12b O 1 create - -
+op 1 00000000103b3adc O 1 add A 0
+op 2 00000000ae72b48d O 1 add B 1
+op 3 000000004caa2e3e O 1 policy add=all 2
+op 4 00000000190c68d9 O 1 remove C 2
+op 5 00000000557b5c3b C 2 devices 1 4
+op 6 0000000091ea4f9d O 2 devices 1 5,3
+op 7 00000000a8ffb012 A 2 add D 6
+op 8 00000000fc8403e9 A 2 offer D 7
+op 9 000000001399645e B 1 remove O 4
+op 10 00000000055531e6 O 1 remove B 5
+op 11 0000000058d985bd O 2 policy add=admins 10,8,9
+op 12 000000006feee632 O 2 policy write=all 11
+op 13 00000000e8ccccf6 D 1 remove B 12
+op 14 00000000870446a7 O 2 promote C 13
+is owners=O people=A:member,B:member,C:admin,D:member,O:owner add=admins write=all
+stands 1 2 3 4 7 11 12 14
+case reigns.py 24
+cap 4
+op 0 00000000253bc058 O 1 create - -
+op 1 00000000c3733a09 O 1 add A 0
+op 2 0000000061aab3ba O 1 add B 1
+op 3 00000000da889a7e O 2 remove B 2
+op 4 0000000078c0142f C 2 devices 1 3
+op 5 0000000016f78de0 O 2 promote B 4
+op 6 000000008fd574a4 C 1 add O 5
+op 7 00000000a6ead519 O 1 remove B 6
+op 8 000000001fc8bbdd D 1 devices 2 7
+op 9 00000000fa6f28f0 B 1 policy add=all 5
+op 10 00000000dde6c400 O 1 policy add=all 8,9
+op 11 0000000056c4aac4 B 2 promote D 10
+op 12 00000000e6b7f1fd C 1 devices 2 9
+op 13 0000000084ef6bae O 1 offer C 1
+op 14 0000000076ab3936 A 1 devices 2 11,12,13
+op 15 000000005151a649 D 1 devices 2 14
+op 16 00000000ca2f8d0d O 2 policy add=admins 8
+op 17 00000000a4d5fa20 A 1 mute C 8
+op 18 000000007f7c6733 C 2 accept 13 15,16,17
+came 18
+is owners=O people=A:member,O:owner add=admins write=all
+stands 1 2 3 5 7 10 16
+case reigns.py 25
+op 0 000000001db3e0e4 O 1 create - -
+op 1 00000000bbeb5a95 O 1 add A 0
+op 2 000000005a22d446 O 1 add B 1
+op 3 00000000f85a4df7 O 1 promote A 2
+op 4 00000000d300bb0a O 1 add B 1
+op 5 0000000026850ee1 B 1 devices 2 4
+op 6 00000000012b7bf4 B 2 devices 1 5,2
+op 7 000000007a0962b8 D 2 add A 3,6
+op 8 000000001840dc69 B 1 add C 5
+op 9 00000000911ec32d A 1 policy add=admins 7,8
+op 10 0000000009fca9f1 O 1 add D 0
+op 11 00000000466b9d53 D 2 devices 1 4
+op 12 00000000bf498417 D 1 add C 10,11,9
+op 13 0000000038276adb B 1 leave - 12
+op 14 0000000074965e3d O 2 offer A 13
+op 15 000000008babbeb2 A 1 accept 14 14
+op 16 00000000c81ab214 O 1 devices 2 10,4
+op 17 00000000a2c11f27 O 1 promote D 12
+op 18 0000000040f898d8 A 2 offer D 15,16,17
+op 19 000000001b9f05eb O 1 devices 2 9
+came 15
+is owners=O,A people=A:owner,D:member,O:admin add=admins write=all
+stands 1 2 3 4 9 10
+case reigns.py 26
+op 0 00000000b9d67f9c O 1 create - -
+op 1 00000000580df94d O 1 add A 0
+op 2 00000000f64572fe O 1 add B 1
+op 3 00000000947cecaf O 1 policy add=all 2
+op 4 0000000032b46660 A 2 demote O 3
+op 5 000000008638ba37 O 1 add D 4
+op 6 0000000060df274a O 1 promote B 4
+op 7 00000000ff16a0fb O 1 promote A 5,6
+op 8 000000009d4e1aac A 1 add C 3
+op 9 00000000b4637b21 O 2 remove D 7,8
+op 10 00000000529af4d2 A 2 leave - 9
+op 11 00000000cb78db96 A 1 devices 2 10
+op 12 000000001efd2f6d B 2 devices 1 7
+is owners=O people=B:admin,C:member,O:owner add=all write=all
+stands 1 2 3 5 6 7 8 9
+case reigns.py 27
+op 0 00000000bd34a91e O 1 create - -
+op 1 000000005b6c22cf O 1 add A 0
+op 2 00000000f9a39c80 O 1 add B 1
+op 3 0000000097db1631 O 1 promote A 2
+op 4 0000000036128fe2 A 1 add C 3
+op 5 000000004d27f057 B 1 leave - 3
+op 6 00000000643d50cc O 1 offer A 4,5
+op 7 000000000274ca7d B 2 add C 6
+op 8 00000000926811b6 O 2 offer C 7
+op 9 00000000ced70518 C 2 devices 1 4
+op 10 000000000b45f87a A 1 policy add=admins 9
+op 11 00000000a97d722b O 2 remove A 2
+op 12 000000003970b964 O 2 add D 8
+op 13 0000000075dfacc6 A 1 accept 6 10,11,12
+op 14 0000000014172677 A 1 accept 6 12
+op 15 00000000508619d9 A 1 policy add=admins 12,10
+op 16 000000008cf50d3b O 2 add D 13
+op 17 000000002b2c86ec A 1 devices 2 14,15,16
+op 18 00000000c964009d A 2 add D 14
+op 19 000000004241e761 A 2 offer D 17,18
+came 13 14
+is owners=O,A people=A:owner,C:member,D:member,O:admin add=admins write=all
+stands 1 2 3 4 10 15 16
+case reigns.py 28
+op 0 00000000e0796112 O 1 create - -
+op 1 000000007eb0dac3 O 1 add A 0
+op 2 000000001ce85474 O 1 add B 1
+op 3 00000000bb1fce25 O 1 promote A 2
+op 4 00000000595747d6 O 1 policy add=all 3
+op 5 00000000f78ec187 A 1 add D 4
+op 6 0000000095c63b38 A 2 mute D 5
+op 7 0000000033fdb4e9 B 1 devices 2 6
+op 8 000000000ea421fc O 2 offer D 6
+op 9 000000004b13155e A 2 policy add=all 7,8
+op 10 00000000c3f0fc22 A 1 promote D 9
+op 11 00000000622875d3 O 1 devices 2 6
+op 12 000000009e976935 B 1 add C 10,11
+op 13 0000000053e4435b C 2 leave - 8
+is owners=O people=A:admin,B:member,D:admin/muted,O:owner add=all write=all
+stands 1 2 3 4 5 6 9 10 12
+case reigns.py 29
+op 0 00000000f21bbd0c O 1 create - -
+op 1 00000000905336bd O 1 add A 0
+op 2 000000002e8ab06e O 1 add B 1
+op 3 00000000ccc22a1f O 1 promote A 2
+op 4 000000006af9a3d0 O 1 policy add=all 3
+op 5 00000000a7689732 B 1 leave - 4
+op 6 0000000020467df6 B 1 add O 5
+op 7 00000000b039c52f A 2 promote C 4
+op 8 00000000c74f25a4 O 1 promote B 6,7
+op 9 00000000402d0c68 C 1 promote D 8
+op 10 00000000b90af32c O 2 promote B 0
+op 11 0000000057426cdd O 2 promote D 0
+op 12 0000000031e8d9f0 O 2 remove D 9,10,11
+op 13 00000000d02053a1 A 1 policy write=all 5,10
+is owners=O people=A:admin,B:admin,C:admin,O:owner add=all write=all
+stands 1 2 3 4 7 8 9 10 11 12 13
+case reigns.py 30
+cap 4
+op 0 000000006e57cd52 O 1 create - -
+op 1 000000000c8f4703 O 1 add A 0
+op 2 00000000aac6c0b4 O 1 add B 1
+op 3 0000000048fe3a65 O 1 promote A 2
+op 4 00000000e735b416 O 1 policy add=all 3
+op 5 0000000023a4a778 O 1 devices 2 2
+op 6 000000003aba07ed A 1 promote C 4,5
+op 7 00000000a553bc39 O 1 add D 3
+op 8 00000000ae24ea36 D 1 unmute C 7,6
+op 9 000000004c5c63e7 C 2 policy write=all 8
+op 10 00000000ea93dd98 C 2 promote B 9
+op 11 000000006371c45c A 2 leave - 10
+op 12 000000009fe0b7be C 2 remove D 11
+op 13 00000000dc4fab20 C 1 add D 12
+op 14 00000000919c8546 A 2 promote B 13
+op 15 000000000a7a6c0a A 2 add O 14
+op 16 00000000e520d91d B 1 promote D 14
+is owners=O people=B:admin,C:admin,D:admin,O:owner add=all write=all
+stands 1 2 3 4 6 7 9 10 12 13 16
+case reigns.py 31
+cap 3
+op 0 00000000835852ce O 1 create - -
+op 1 00000000218fcc7f O 1 add A 0
+op 2 00000000bfc74630 O 1 add B 1
+op 3 000000005dfebfe1 O 1 promote A 2
+op 4 00000000fc363992 O 1 policy add=all 3
+op 5 000000009a6db343 O 1 remove B 1
+op 6 0000000038a52cf4 O 1 add D 4,5
+op 7 00000000134b9a07 C 2 policy write=admins 4
+op 8 00000000edf2071a O 1 promote C 6,7
+op 9 000000002a60fa7c D 2 add B 8
+op 10 0000000066cfedde O 1 promote B 9
+op 11 000000007de54e53 O 1 devices 2 10
+op 12 00000000d169a22a B 1 remove D 11
+op 13 00000000e87f029f D 1 leave - 8
+is owners=O people=A:admin,B:admin,C:admin,O:owner add=all write=all
+stands 1 2 3 4 5 6 8 10 12
+case reigns.py 32
+op 0 0000000086b67c50 O 1 create - -
+op 1 0000000024edf601 O 1 add A 0
+op 2 00000000c3256fb2 O 1 add B 1
+op 3 00000000615ce963 O 1 promote A 2
+op 4 00000000ff946314 O 1 policy add=all 3
+op 5 00000000f150309c O 2 add C 2
+op 6 00000000e30bfe24 O 1 policy write=admins 0
+op 7 00000000fa215e99 O 1 offer A 6,4,5
+op 8 00000000ebdd2c21 O 2 offer D 1
+op 9 0000000064bb12e5 A 1 accept 7 7
+op 10 000000005676e06d O 2 policy add=all 7
+op 11 00000000f4ae5a1e C 1 devices 2 9
+op 12 00000000cf54c731 D 1 accept 8 8,10,11
+op 13 00000000a9fb3444 A 2 mute C 12
+came 9 12
+is owners=O,A people=A:owner,B:member,C:member/muted,O:admin add=all write=admins
+stands 1 2 3 4 5 6 13
+case reigns.py 33
+op 0 000000004832adf5 O 1 create - -
+op 1 00000000e66a27a6 O 1 add A 0
+op 2 0000000084a1a157 O 1 add B 1
+op 3 0000000022d91b08 O 1 promote A 2
+op 4 00000000ef3b55a3 O 2 offer A 0
+op 5 00000000a4882fc9 O 2 promote D 2
+op 6 000000007f2e9cdc A 1 remove B 3
+op 7 0000000059d509ef O 2 policy write=all 1
+op 8 00000000f80c83a0 D 2 leave - 4,5,6,7
+op 9 000000009643fd51 A 1 add C 8
+op 10 0000000070ea6a64 A 2 promote C 5,6
+op 11 0000000087ffcad9 A 1 accept 4 9,10
+op 12 0000000000ddb19d B 1 devices 2 3
+came 11
+is owners=O,A people=A:owner,O:admin add=admins write=all
+stands
+case reigns.py 34
+cap 4
+op 0 000000009f152b4e O 1 create - -
+op 1 000000003d4ca4ff O 1 add A 0
+op 2 00000000db841eb0 O 1 add B 1
+op 3 0000000079bb9861 O 1 promote A 2
+op 4 0000000017f31212 O 1 policy add=all 3
+op 5 00000000b62a8bc3 O 2 offer A 4
+op 6 00000000f2997f25 O 1 offer C 4
+op 7 0000000090d0f8d6 O 2 promote C 5,6
+op 8 00000000461dd2fc A 1 accept 5 7
+op 9 00000000e4554cad A 1 accept 5 7
+op 10 00000000828cc65e A 2 accept 5 8,9
+op 11 0000000020c4400f B 2 devices 1 10
+op 12 000000005d333371 B 1 offer O 11
+op 13 00000000fb6aad22 O 2 policy add=all 12
+op 14 00000000d6111a35 B 1 add A 13
+op 15 00000000744893e6 A 1 mute O 11
+op 16 000000004eef00f9 A 2 remove O 15
+came 9 8 10
+is owners=O,A people=A:owner,B:member add=all write=all
+stands 1 2 3 4 15 16
+case reigns.py 35
+op 0 00000000ed267aaa O 1 create - -
+op 1 000000008b5df45b O 1 add A 0
+op 2 0000000029956e0c O 1 add B 1
+op 3 00000000c7cce7bd O 1 promote A 2
+op 4 000000006604616e D 1 offer O 3
+op 5 00000000043bdb1f C 1 add A 2
+op 6 00000000a27354d0 O 2 offer A 4
+op 7 00000000b988b545 B 1 offer D 3
+op 8 0000000057c02ef6 O 1 policy add=all 3
+op 9 000000000d0d091c O 2 accept 4 4,5
+op 10 00000000497bfc7e A 2 accept 6 6,7,8,9
+op 11 00000000fec8d6a4 A 2 promote C 5,7
+op 12 000000009d005055 A 1 promote B 10,11
+op 13 00000000d96f43b7 O 2 policy add=all 12
+op 14 0000000077a6bd68 A 1 policy add=admins 13
+op 15 0000000015de3719 O 1 offer B 9
+came 9 10
+is owners=O,A people=A:owner,B:admin,C:admin,O:admin add=admins write=all
+stands 1 2 3 11 12 13 14
+case reigns.py 36
+op 0 00000000b415b0ca O 1 create - -
+op 1 00000000524d2a7b O 1 add A 0
+op 2 00000000f084a42c O 1 add B 1
+op 3 000000008ebc1ddd O 1 promote A 2
+op 4 00000000cb2b113f C 2 devices 1 3
+op 5 00000000e24071b4 C 1 mute B 4
+op 6 00000000aea2ac4f O 2 offer A 3
+op 7 00000000193c609b O 1 add C 5,6
+op 8 00000000921a475f O 1 add D 7
+op 9 00000000c0450849 A 2 accept 6 8
+op 10 00000000fcb3fbab O 2 mute B 9
+op 11 000000003922ef0d A 1 mute O 10
+op 12 00000000d75a68be O 2 promote D 11
+op 13 0000000013c95c20 O 2 remove B 11
+op 14 00000000b200d5d1 A 1 accept 6 12,13
+op 15 0000000050384f82 A 1 remove D 12
+came 9 14
+is owners=O,A people=A:owner,O:admin/muted add=admins write=all
+stands 1 2 3 10 11 12 13 15
+case reigns.py 37
+cap 4
+op 0 00000000ee6fc933 O 1 create - -
+op 1 000000008ca742e4 O 1 add A 0
+op 2 000000002adebc95 O 1 add B 1
+op 3 00000000c9163646 O 1 promote A 2
+op 4 00000000674daff7 O 1 policy add=all 3
+op 5 000000001c9a8a1d A 1 devices 2 3
+op 6 0000000033afea92 O 2 add B 1
+op 7 00000000701eddf4 B 1 devices 2 5
+op 8 00000000e8fcc4b8 A 1 policy write=all 3
+op 9 00000000256bb81a B 2 add O 2
+op 10 00000000c3a331cb O 1 add C 2
+op 11 00000000dab89240 A 1 remove C 4,6,7,8,9,10
+op 12 0000000078f00bf1 O 1 devices 2 11
+op 13 0000000053967904 D 2 promote C 12
+is owners=O people=A:admin,B:member,O:owner add=all write=all
+stands 1 2 3 4 6 8 10 11
+case reigns.py 38
+cap 3
+op 0 00000000f1cdf2b5 O 1 create - -
+op 1 0000000090056c66 O 1 add A 0
+op 2 000000002e3ce617 O 1 add B 1
+op 3 00000000cc745fc8 O 1 promote A 2
+op 4 000000006aabd979 O 1 policy add=all 3
+op 5 0000000008e3532a B 2 devices 1 4
+op 6 000000001ff8b39f O 1 offer A 2
+op 7 000000005c67a701 A 1 policy add=all 3
+op 8 00000000370e1414 O 1 promote C 5,6,7
+op 9 00000000d5458dc5 O 2 add D 8
+op 10 00000000ec5aee3a O 1 offer D 6
+op 11 000000006538d4fe D 2 promote O 9,10
+op 12 0000000003704eaf D 1 devices 2 9
+op 13 000000003fdf4211 C 1 policy add=all 9
+op 14 000000007c4e3573 B 2 policy add=all 13,10
+op 15 000000001a85af24 B 1 remove O 11,12,14
+op 16 00000000936395e8 C 1 remove D 15
+op 17 000000002356dd21 A 2 promote D 3
+op 18 00000000c18e56d2 O 2 demote A 16
+op 19 00000000fdfd4a34 O 1 policy add=admins 17,18
+op 20 000000003a6c3d96 B 2 leave - 19
+is owners=O people=A:member,C:admin,O:owner add=admins write=all
+stands 1 2 3 4 7 8 9 13 16 18 19
+case reigns.py 39
+op 0 00000000d8a3b747 O 1 create - -
+op 1 0000000076db30f8 O 1 add A 0
+op 2 000000001512aaa9 O 1 add B 1
+op 3 00000000b34a245a O 1 promote A 2
+op 4 0000000051819e0b O 1 policy add=all 3
+op 5 00000000e174e544 O 1 remove D 0
+op 6 000000001de3d8a6 O 1 promote B 2
+op 7 000000005a52cc08 B 1 add C 6,4
+op 8 00000000d330b2cc O 2 demote B 7
+op 9 0000000026b506a3 O 1 mute A 2
+op 10 00000000015b73b6 B 1 policy add=all 6
+op 11 000000007a395a7a O 2 unmute C 5,8,9,10
+op 12 0000000054dfc78d D 1 devices 2 11
+op 13 00000000f317413e O 2 offer A 12
+is owners=O people=A:admin/muted,B:member,C:member,O:owner add=all write=all
+stands 1 2 3 4 5 6 7 8 9 11
+case reigns.py 40
+cap 4
+op 0 00000000914ebaef O 1 create - -
+op 1 000000002f8634a0 O 1 add A 0
+op 2 00000000cdbdae51 O 1 add B 1
+op 3 000000006bf52802 O 1 promote A 2
+op 4 00000000e4d30ec6 C 2 unmute O 3
+op 5 00000000bf797bd9 A 1 policy add=admins 4
+op 6 0000000074c655ff O 2 remove B 2
+op 7 00000000b1354961 A 2 add D 5,6
+op 8 00000000eda43cc3 A 1 add B 4,6
+op 9 00000000a2f116e9 O 2 offer D 2
+op 10 00000000ba06775e B 2 promote O 7,8,9
+op 11 00000000583df10f D 2 accept 9 10
+op 12 00000000d11bd7d3 A 1 unmute D 2
+op 13 000000006f535184 D 1 add C 12,11
+op 14 0000000049f9be97 O 1 devices 2 13
+op 15 00000000e8313848 D 1 remove A 14
+op 16 00000000c2d7a55b D 2 devices 1 10
+op 17 000000009d7e126e D 1 accept 9 13,16
+op 18 000000008f39dff6 B 1 add D 14
+op 19 000000004486ba1c B 1 remove C 15,17,18
+came 11 17
+is owners=O,D people=A:member,B:member,D:owner,O:admin add=admins write=all
+stands 1 2
+case reigns.py 41
+op 0 00000000e2be33cd O 1 create - -
+op 1 0000000080f5ad7e O 1 add A 0
+op 2 000000001f2d272f O 1 add B 1
+op 3 00000000bd64a0e0 O 1 promote A 2
+op 4 000000005b9c1a91 O 1 policy add=all 3
+op 5 0000000072b17b06 A 1 devices 2 4
+op 6 0000000010e8f4b7 O 2 add D 0
+op 7 00000000af206e68 O 2 policy write=all 4
+op 8 0000000089c6db7b A 2 unmute O 3
+op 9 00000000a0dc3bf0 A 2 policy add=all 7,8
+op 10 000000003f13b5a1 O 1 devices 2 6,2
+op 11 0000000056291616 O 1 add C 4,10
+op 12 00000000f4608fc7 B 1 promote O 5,9,11
+op 13 000000005efa4413 B 1 remove A 12
+op 14 00000000760fa488 B 1 add D 4
+op 15 00000000eeed8b4c A 1 policy write=admins 13,14
+op 16 00000000c993f85f D 1 offer C 15
+op 17 0000000067cb7210 B 2 mute O 16
+op 18 00000000e0a958d4 A 2 devices 1 8
+op 19 00000000bb4fc5e7 D 1 leave - 14
+op 20 0000000095f632fa D 1 devices 2 13
+is owners=O people=A:admin,B:member,C:member,O:owner add=all write=all
+stands 1 2 3 4 6 11 14
+case reigns.py 42
+op 0 00000000342dacab O 1 create - -
+op 1 00000000d265265c O 1 add A 0
+op 2 00000000709ca00d O 1 add B 1
+op 3 000000000ed419be O 1 promote A 2
+op 4 00000000ad0b936f O 1 policy add=all 3
+op 5 00000000e97a86d1 C 2 devices 1 1
+op 6 0000000025e97a33 O 1 mute C 4
+op 7 00000000c420f3e4 O 2 devices 1 5,6
+op 8 00000000db365459 A 2 remove B 7
+op 9 0000000017a547bb O 1 devices 2 8
+op 10 00000000ccf221e1 O 1 mute A 5
+op 11 000000006b299b92 A 1 add C 9,10
+op 12 0000000045d008a5 O 2 remove A 7
+op 13 00000000fb1ce2cb B 1 leave - 4
+is owners=O people=A:admin,C:member/muted,O:owner add=all write=all
+stands 1 2 3 4 6 8 11
+case reigns.py 43
+op 0 0000000099545c7c O 1 create - -
+op 1 00000000378bd62d O 1 add A 0
+op 2 00000000d5c34fde O 1 add B 1
+op 3 0000000073fac98f O 1 promote A 2
+op 4 000000008b102a04 O 2 offer B 2
+op 5 0000000065b69717 B 1 accept 4 4,3
+op 6 000000006e87c514 O 2 promote D 5
+op 7 00000000f036d9d5 B 2 offer C 6
+op 8 000000008e6e5386 O 1 add D 4
+op 9 00000000cadd46e8 B 1 offer O 8,6
+op 10 000000006914c099 B 2 accept 4 6
+op 11 000000005ad08e21 D 1 remove A 7
+op 12 00000000973f8183 C 1 accept 7 9,10,11
+came 5 10 12
+is owners=O,B,C people=B:admin,C:owner,D:admin,O:admin add=admins write=all
+stands 1 2 6 11
+case reigns.py 44
+cap 4
+op 0 000000003576fb34 O 1 create - -
+op 1 00000000d3ae74e5 O 1 add A 0
+op 2 0000000071e5ee96 O 1 add B 1
+op 3 00000000101d6847 O 1 promote A 2
+op 4 00000000ae54e1f8 O 1 policy add=all 3
+op 5 00000000eac3d55a B 2 add C 4
+op 6 0000000088fb4f0b O 1 remove C 5
+op 7 000000002732c8bc A 1 leave - 6
+op 8 0000000001d935cf B 2 leave - 0
+op 9 000000003e482931 C 1 devices 2 7,8
+op 10 00000000dc7fa2e2 A 2 add C 3
+op 11 00000000555d89a6 O 2 policy add=all 9,10
+op 12 0000000091cc7d08 B 1 add C 6
+op 13 00000000ce3b706a O 1 remove B 2
+op 14 00000000a8e1dd7d B 1 leave - 12
+op 15 0000000021bfc441 A 1 offer O 4
+op 16 00000000d70c9e67 B 2 leave - 6
+op 17 0000000075441818 A 2 promote D 4,8
+op 18 0000000066ffe5a0 D 2 policy add=admins 7
+op 19 0000000005375f51 O 2 remove A 14
+op 20 000000007e154615 O 2 add A 11,13,15,16,17,18,19
+is owners=O people=A:member,O:owner add=all write=all
+stands 1 2 3 4 6 11 13 19 20
+case reigns.py 45
+cap 3
+op 0 000000001c4cbfc6 O 1 create - -
+op 1 00000000ba843977 O 1 add A 0
+op 2 0000000058bbb328 O 1 add B 1
+op 3 00000000f6f32cd9 O 1 promote A 2
+op 4 00000000952aa68a O 1 policy add=all 3
+op 5 000000006fd1139d A 2 add D 4
+op 6 00000000e8aefa61 A 2 remove D 5
+op 7 00000000251dedc3 D 2 devices 1 6
+op 8 000000009dfbd487 A 2 add D 7
+op 9 000000006a5e0f22 A 2 add C 8
+op 10 0000000045047c35 C 2 devices 1 1
+op 11 00000000e33bf5e6 A 2 offer B 9,10
+op 12 000000001faae948 O 1 remove A 11
+op 13 000000005c19dcaa B 1 accept 11 12
+op 14 00000000fa51565b C 1 policy add=all 5
+op 15 000000009888d00c O 1 promote C 13,14
+op 16 00000000ec0d23e3 O 2 mute D 15
+came 13
+is owners=O people=B:member,C:admin,O:owner add=all write=all
+stands 1 2 3 4 5 6 8 9 12 15 16
+case reigns.py 46
+cap 3
+op 0 000000008a449d94 O 1 create - -
+op 1 00000000287c1745 O 1 add A 0
+op 2 00000000c6b390f6 O 1 add B 1
+op 3 0000000064eb0aa7 O 1 policy add=all 2
+op 4 00000000ddc8f16b O 1 policy write=admins 2
+op 5 00000000b86f5e7e O 1 promote B 3,4
+op 6 000000009315cb91 B 2 devices 1 5
+op 7 00000000cf84bef3 O 1 promote A 6
+op 8 000000000bf3b255 A 1 add C 3
+op 9 00000000aa2b2c06 B 2 promote C 7,8
+op 10 0000000084d19919 B 2 promote A 6
+op 11 00000000fdaf7fdd O 2 offer D 3
+op 12 000000003a1e733f C 1 leave - 11
+is owners=O people=A:admin,B:admin,O:owner add=all write=admins
+stands 1 2 3 4 5 7 8 9 10
+case reigns.py 47
+op 0 00000000d855ecf0 O 1 create - -
+op 1 00000000768d66a1 O 1 add A 0
+op 2 0000000014c4e052 O 1 add B 1
+op 3 00000000b2fc5a03 O 1 promote A 2
+op 4 000000005133d3b4 O 1 policy add=all 3
+op 5 0000000068493429 B 2 leave - 3
+op 6 000000009673f513 D 2 remove O 4,5
+op 7 00000000ad895588 O 2 offer A 6
+op 8 00000000882fc29b D 2 policy add=all 7
+op 9 0000000062d62fae A 2 add B 7
+op 10 000000003d7c9cc1 B 1 add C 8,9
+op 11 000000005491fd36 B 2 add C 1
+op 12 00000000f2c976e7 A 1 add D 10,11
+op 13 000000002f386a49 O 2 offer B 12
+op 14 0000000009ded75c B 2 add O 9,11
+op 15 0000000082bcbe20 A 1 devices 2 12,14
+op 16 00000000bf2bb182 B 1 leave - 13,15
+is owners=O people=A:admin,C:member,D:member,O:owner add=all write=all
+stands 1 2 3 4 9 10 12 14
+case reigns.py 48
+op 0 000000005d632b33 O 1 create - -
+op 1 00000000fb9aa4e4 O 1 add A 0
+op 2 0000000099d21e95 O 1 add B 1
+op 3 0000000038099846 O 1 promote A 2
+op 4 00000000d64111f7 O 1 policy add=all 3
+op 5 0000000012b00559 O 2 offer C 4
+op 6 0000000066345930 O 2 policy add=admins 5
+op 7 00000000df123ff4 C 1 devices 2 6
+op 8 000000007d49b9a5 C 2 remove A 7
+op 9 0000000057f026b8 D 1 devices 2 6
+op 10 00000000f627a069 O 1 remove A 8,9
+op 11 000000000d3d00de A 1 add D 10
+op 12 00000000e7e36df1 O 1 policy add=admins 11
+op 13 0000000060c154b5 O 1 add A 12
+op 14 000000009d304817 B 2 add D 5
+op 15 000000003b67c1c8 C 1 accept 5 7
+op 16 00000000d99f3b79 A 1 add D 9
+came 15
+is owners=O,C people=A:admin,B:member,C:owner,D:member,O:admin add=all write=all
+stands 1 2 3 4 11 14 16
+case reigns.py 49
+op 0 0000000077d6b52a O 1 create - -
+op 1 00000000160e2edb O 1 add A 0
+op 2 00000000b445a88c O 1 add B 1
+op 3 00000000527d223d O 1 promote A 2
+op 4 00000000f0b49bee O 1 policy add=all 3
+op 5 00000000cb5b0901 A 1 leave - 4
+op 6 00000000699282b2 C 2 devices 1 5
+op 7 00000000a6017614 O 2 policy write=all 6
+op 8 000000001edf5cd8 A 1 mute C 7
+op 9 00000000bd16d689 D 2 devices 1 8
+op 10 00000000d42c36fe O 2 promote D 8
+op 11 000000007263b0af B 1 add C 9,10
+op 12 00000000aed2a411 C 2 remove O 3
+op 13 000000004d0a1dc2 O 1 add C 8
+is owners=O people=B:member,C:member,D:admin,O:owner add=all write=all
+stands 1 2 3 4 7 10 11 13
+case reigns.py 50
+op 0 00000000eb419773 O 1 create - -
+op 1 0000000089791124 O 1 add A 0
+op 2 0000000027b08ad5 O 1 add B 1
+op 3 00000000c5e80486 O 1 promote A 2
+op 4 00000000641f7e37 O 1 policy add=all 3
+op 5 000000003ec5eb4a O 1 offer D 4
+op 6 00000000dcfd64fb D 2 accept 5 5
+op 7 00000000196c585d A 1 remove B 5
+op 8 00000000a95f9f96 B 2 leave - 4
+op 9 00000000e5ce92f8 B 1 promote A 6,7,8
+op 10 00000000c075000b A 1 offer O 9
+op 11 00000000d78a6080 D 1 remove A 10
+op 12 0000000075c1da31 D 2 accept 5 11
+op 13 00000000b230cd93 D 2 accept 5 11
+op 14 0000000050684744 D 2 accept 5 10
+op 15 000000008cd73aa6 D 2 accept 5 12,13,14
+op 16 000000002b0eb457 D 2 accept 5 13
+op 17 00000000a3ec9b1b O 2 add A 15,16
+op 18 0000000059397541 D 2 mute O 17
+op 19 0000000033dfe254 O 2 accept 10 17
+op 20 00000000704ed5b6 O 1 promote D 18,19
+came 6 13 14 16 12 15 19
+is owners=O,D people=A:member,D:owner,O:admin/muted add=all write=all
+stands 1 2 3 4 7 11 17 18
+case reigns.py 51
+cap 4
+op 0 000000000e864f67 O 1 create - -
+op 1 00000000acbdc918 O 1 add A 0
+op 2 000000004af542c9 O 1 add B 1
+op 3 00000000e92cbc7a O 1 promote A 2
+op 4 000000008764362b O 1 policy add=all 3
+op 5 000000009e7996a0 D 2 devices 1 4
+op 6 00000000792003b3 C 2 policy write=all 3
+op 7 00000000b58ef715 B 1 devices 2 5,6
+op 8 0000000090356428 O 2 promote B 5
+op 9 0000000009134aec A 1 add C 7
+op 10 00000000a74ac49d B 1 policy write=admins 6
+op 11 000000002028ab61 C 1 add B 8,9,10
+op 12 000000005c979ec3 O 2 mute A 10,4
+op 13 00000000facf1874 O 2 policy add=all 8
+is owners=O people=A:admin/muted,B:admin,O:owner add=all write=all
+stands 1 2 3 4 8 12 13
+case reigns.py 52
+op 0 0000000099069225 O 1 create - -
+op 1 00000000373e0bd6 O 1 add A 0
+op 2 00000000d5758587 O 1 add B 1
+op 3 0000000073acff38 O 1 policy add=all 2
+op 4 00000000b01bf29a O 1 promote D 3
+op 5 0000000028f9d95e O 1 promote C 1
+op 6 000000001ab5a6e6 O 2 devices 1 4,5
+op 7 0000000093938daa A 2 offer B 6
+op 8 000000000c71746e B 2 accept 7 7
+op 9 0000000048e067d0 O 1 offer D 7
+op 10 000000005ff5c845 D 1 policy add=all 6
+op 11 00000000d8d3af09 C 2 add D 8,9,10
+op 12 0000000051b195cd B 2 leave - 11
+op 13 000000002c5802e0 C 1 mute B 11
+op 14 00000000ca8f7c91 C 2 devices 1 7
+op 15 0000000068c6f642 C 1 leave - 13
+came 8
+is owners=O people=A:member,D:admin,O:owner add=all write=all
+stands 1 2 3 4 5 10 11
+case reigns.py 53
+cap 3
+op 0 0000000006fe6ff3 O 1 create - -
+op 1 00000000a535e9a4 O 1 add A 0
+op 2 00000000436d6355 O 1 add B 1
+op 3 00000000e1a4dd06 O 1 promote A 2
+op 4 000000001e13d068 O 1 add C 3
+op 5 00000000bc4b4a19 O 2 devices 1 4
+op 6 000000009fc2e529 A 2 policy add=admins 5
+op 7 000000003dfa5eda O 1 offer C 6
+op 8 00000000b6d8459e A 1 remove C 7
+op 9 00000000550fbf4f A 2 policy write=all 5
+op 10 00000000f3473900 B 2 devices 1 5
+op 11 000000002fb62c62 A 1 policy add=admins 10,8,9
+op 12 000000000a5c9975 D 1 promote C 9
+is owners=O people=A:admin,B:member,O:owner add=admins write=all
+stands 1 2 3 4 6 8 9 11
+case reigns.py 54
+cap 3
+op 0 00000000a8941326 O 1 create - -
+op 1 0000000046cb8cd7 O 1 add A 0
+op 2 00000000e5030688 O 1 add B 1
+op 3 00000000833a8039 O 1 policy add=all 2
+op 4 000000002171f9ea D 1 remove B 3
+op 5 000000005de0ed4c A 1 add D 4
+op 6 000000009a4fe0ae O 1 policy write=all 5
+op 7 00000000b1654123 O 1 policy add=all 0
+op 8 000000008c0bae36 O 1 promote C 6,7
+op 9 0000000066b21b49 C 1 offer D 8
+op 10 00000000a3210eab B 2 add D 3
+op 11 00000000df90020d D 1 accept 9 9,10
+op 12 000000001bfef56f O 1 offer A 1
+came 11
+is owners=O people=A:member,C:admin,O:owner add=all write=all
+stands 1 2 3 5 6 7 8 10
+case reigns.py 55
+op 0 00000000ba366f20 O 1 create - -
+op 1 00000000586de8d1 O 1 add A 0
+op 2 00000000f6a56282 O 1 add B 1
+op 3 0000000094dcdc33 O 1 promote A 2
+op 4 00000000e861300a O 1 offer D 3
+op 5 0000000024d0236c O 2 promote C 3
+op 6 000000009dae0a30 O 2 remove A 4,5
+op 7 000000003be583e1 D 2 accept 4 6
+op 8 00000000b4c36aa5 A 1 remove B 5
+op 9 0000000052fae456 O 2 remove B 6
+op 10 00000000cbd8cb1a C 2 add B 8,9
+op 11 000000000847be7c A 2 policy add=all 7,10
+op 12 0000000044b6b1de D 1 accept 4 10
+came 7 12
+is owners=O,D people=A:admin,D:owner,O:admin add=all write=all
+stands 1 2 3 8 11
+case reigns.py 56
+cap 3
+op 0 00000000e2ee2b8f O 1 create - -
+op 1 000000008125a540 O 1 add A 0
+op 2 000000001f5d1ef1 O 1 add B 1
+op 3 00000000bd9498a2 O 1 policy add=all 2
+op 4 00000000d4a9f917 B 1 add C 3
+op 5 00000000af50662a O 1 policy add=all 4
+op 6 000000004d87dfdb O 2 remove B 4
+op 7 00000000ebbf598c O 1 add D 4
+op 8 00000000c665c69f O 1 remove A 5,6,7
+op 9 00000000649d4050 C 1 add D 6
+op 10 00000000dd7b2714 O 2 mute C 4
+op 11 000000007bb2a0c5 O 1 offer D 8,9,10
+op 12 000000006d6e6e4d O 1 devices 2 11
+is owners=O people=C:member/muted,D:member,O:owner add=all write=all
+stands 1 2 3 4 5 6 7 8 10
+case reigns.py 57
+op 0 000000000ba5e7fe O 1 create - -
+op 1 00000000a9dd61af O 1 add A 0
+op 2 000000004814db60 O 1 add B 1
+op 3 00000000e64c5511 O 1 promote A 2
+op 4 000000008483cec2 O 1 policy add=all 3
+op 5 0000000039d0a8e8 A 1 add D 3
+op 6 00000000d8082299 A 1 add O 5
+op 7 0000000050e6095d A 2 policy write=all 4,5
+op 8 000000008d54fcbf O 1 devices 2 6,7
+op 9 00000000c9c3f021 A 2 policy add=admins 6
+op 10 000000000632e383 D 2 devices 1 4
+op 11 00000000bb7fbda9 B 2 leave - 4
+op 12 00000000345da46d B 2 add C 8
+op 13 00000000d2951e1e A 2 promote D 3
+is owners=O people=A:admin,D:admin,O:owner add=admins write=all
+stands 1 2 3 4 5 6 7 9 13
+case reigns.py 58
+op 0 0000000070cc97cf O 1 create - -
+op 1 000000000f041180 O 1 add A 0
+op 2 00000000ad3b8b31 O 1 add B 1
+op 3 000000004b7304e2 O 1 promote A 2
+op 4 00000000e9aa7e93 O 1 policy add=all 3
+op 5 0000000087e1f844 A 1 promote D 4
+op 6 000000009ef758b9 A 1 leave - 5
+op 7 00000000db664c1b A 2 remove B 4
+op 8 0000000017d53f7d O 1 add B 6,7
+op 9 00000000b60cb92e B 1 offer O 5,7
+op 10 0000000090b32641 O 2 accept 9 8,9
+op 11 0000000009910d05 A 2 devices 1 9
+op 12 00000000e4377a18 B 1 promote C 10,11
+op 13 00000000826ef3c9 D 2 promote A 12
+came 10
+is owners=O people=A:admin,B:member,D:admin,O:owner add=all write=all
+stands 1 2 3 4 5 7 8 13
+case reigns.py 59
+op 0 0000000020a66d7a O 1 create - -
+op 1 00000000bedde72b O 1 add A 0
+op 2 000000005d1560dc O 1 add B 1
+op 3 00000000fb4cda8d O 1 promote A 2
+op 4 000000009984543e O 1 policy add=admins 3
+op 5 000000008b4021c6 A 2 policy write=all 3
+op 6 0000000065e68ed9 O 1 add C 5,4
+op 7 000000001b3368ff O 1 offer B 6
+op 8 000000003248c974 O 2 leave - 7
+op 9 000000006eb7bcd6 B 2 devices 1 1
+op 10 00000000e795a39a O 1 add D 7,9
+op 11 0000000085cd1d4b A 2 remove C 8,10
+op 12 00000000c23c10ad O 1 promote D 11
+is owners=O people=A:admin,B:member,D:admin,O:owner add=admins write=all
+stands 1 2 3 4 5 6 10 11 12
+case reigns.py 60
+op 0 0000000060738a5e O 1 create - -
+op 1 00000000feab040f O 1 add A 0
+op 2 000000009ce27dc0 O 1 add B 1
+op 3 000000003b19f771 O 1 promote A 2
+op 4 00000000d9517122 O 1 policy add=all 3
+op 5 000000007788ead3 O 1 promote D 3
+op 6 0000000015c06484 O 2 promote B 4,5
+op 7 00000000a5b3abbd B 1 promote C 2
+op 8 00000000976f7945 B 1 remove D 2
+op 9 0000000035a6f2f6 C 2 offer A 6,7,8
+op 10 00000000d3de6ca7 A 1 devices 2 9
+op 11 00000000eaf3cd1c B 1 devices 2 10
+op 12 000000002762c07e O 2 policy write=admins 11
+op 13 00000000a040a742 D 2 policy add=all 10
+op 14 00000000b75607b7 B 2 leave - 12,13
+op 15 00000000f3c4fb19 B 2 leave - 14
+op 16 000000003033ee7b O 2 offer B 15
+is owners=O people=A:admin,D:admin,O:owner add=all write=admins
+stands 1 2 3 4 5 6 12 13
+case transfers 1
+op 0 000000009e3779b1 O 1 create - -
+op 1 000000003c6ef362 O 1 add D 0
+op 2 00000000daa66d13 O 1 add E 1
+op 3 0000000078dde6c4 O 1 add X 2
+op 4 0000000017156075 O 1 mute X 3
+op 5 00000000b54cda26 O 2 unmute X 4
+op 6 00000000538453d7 O 2 offer E 5
+op 7 00000000f1bbcd88 E 1 accept 6 6
+op 8 000000008ff34739 E 2 add Z 7
+op 9 000000002e2ac0ea O 1 offer D 0
+op 10 00000000cc623a9b E 2 offer O 8
+op 11 000000006a99b44c O 1 accept 10 10
+came 7 11
+is owners=O,E,O people=D:member,E:admin,O:owner,X:member,Z:member add=admins write=all
+stands 1 2 3 4 5 8
+case transfers 2
+op 0 0000000008d12dfd O 1 create - -
+op 1 00000000a708a7ae O 1 add D 0
+op 2 000000004540215f O 1 add E 1
+op 3 00000000e3779b10 O 1 add X 2
+op 4 0000000081af14c1 O 1 offer E 3
+op 5 000000001fe68e72 E 2 accept 4 4
+op 6 00000000be1e0823 E 1 offer O 5
+op 7 000000005c5581d4 O 1 accept 6 6
+op 8 00000000fa8cfb85 E 2 offer D 6
+op 9 0000000098c47536 D 1 accept 8 8
+op 10 0000000036fbeee7 D 2 offer E 5
+op 11 00000000d5336898 E 1 accept 10 10
+came 5 7 9 11
+is owners=O,E,O people=D:member,E:admin,O:owner,X:member add=admins write=all
+stands 1 2 3
+case transfers 3
+op 0 00000000736ae249 O 1 create - -
+op 1 0000000011a25bfa O 1 add D 0
+op 2 00000000afd9d5ab O 1 add E 1
+op 3 000000004e114f5c O 1 add X 2
+op 4 00000000ec48c90d O 1 mute Z 3
+op 5 000000008a8042be O 1 remove Y 4
+op 6 0000000028b7bc6f O 1 unmute Z 5
+op 7 00000000c6ef3620 O 1 offer D 6
+op 8 000000006526afd1 D 2 accept 7 7
+op 9 00000000035e2982 D 1 add Z 8
+op 10 00000000a195a333 D 2 offer O 9
+op 11 000000003fcd1ce4 D 2 add Y 10
+op 12 00000000de049695 O 2 accept 10 10
+came 8 12
+is owners=O,D,O people=D:admin,E:member,O:owner,X:member,Z:member add=admins write=all
+stands 1 2 3 4 5 6 9
+case transfers 4
+op 0 000000007c3c1046 O 1 create - -
+op 1 000000001a7389f7 O 1 add D 0
+op 2 00000000b8ab03a8 O 1 add E 1
+op 3 0000000056e27d59 O 1 add X 2
+op 4 00000000f519f70a O 2 offer E 3
+op 5 00000000935170bb O 1 remove Y 4
+op 6 000000003188ea6c E 2 accept 4 4
+op 7 00000000cfc0641d O 2 offer D 6
+op 8 000000006df7ddce D 1 accept 7 7
+op 9 000000000c2f577f O 2 offer D 4
+op 10 00000000aa66d130 E 2 offer D 6
+op 11 00000000489e4ae1 D 2 accept 10 10
+op 12 00000000e6d5c492 D 2 offer E 11
+op 13 00000000850d3e43 E 1 accept 12 12
+op 14 000000002344b7f4 E 1 offer D 13
+op 15 00000000c17c31a5 D 2 accept 14 14
+came 6 8 11 13 15
+is owners=O,E,D,E,D people=D:owner,E:admin,O:admin,X:member add=admins write=all
+stands 1 2 3
+case transfers 5
+op 0 000000005fb3ab56 O 1 create - -
+op 1 00000000fdeb2507 O 1 add D 0
+op 2 000000009c229eb8 O 1 add E 1
+op 3 000000003a5a1869 O 1 add X 2
+op 4 00000000d891921a O 1 unmute X 3
+op 5 0000000076c90bcb D 1 offer E 0
+op 6 000000001500857c E 1 accept 5 5
+op 7 00000000b337ff2d O 1 add Y 4
+op 8 00000000516f78de O 1 offer E 7
+op 9 00000000efa6f28f E 1 accept 8 8
+op 10 000000008dde6c40 E 1 offer D 9
+op 11 000000002c15e5f1 E 1 remove X 10
+op 12 00000000ca4d5fa2 D 1 accept 10 10
+op 13 000000006884d953 D 1 offer O 4
+op 14 0000000006bc5304 O 1 accept 13 13
+op 15 00000000a4f3ccb5 D 1 offer E 14
+op 16 00000000432b4666 E 1 accept 15 15
+op 17 00000000e162c017 O 2 offer E 8
+op 18 000000007f9a39c8 D 2 remove Y 12,11
+came 6 9 12 14 16
+is owners=O,E,D people=D:owner,E:admin,O:admin,X:member add=admins write=all
+stands 1 2 3 4 7 18
+case transfers 6
+op 0 000000001dd1b379 O 1 create - -
+op 1 00000000bc092d2a O 1 add D 0
+op 2 000000005a40a6db O 1 add E 1
+op 3 00000000f878208c O 1 add X 2
+op 4 0000000096af9a3d O 1 offer E 3
+op 5 0000000034e713ee O 2 add Y 4
+op 6 00000000d31e8d9f E 2 accept 4 4
+op 7 0000000071560750 E 2 unmute X 6,5
+op 8 000000000f8d8101 O 1 offer E 1
+op 9 00000000adc4fab2 E 2 offer O 7
+op 10 000000004bfc7463 O 2 accept 9 9
+came 6 10
+is owners=O,E,O people=D:member,E:admin,O:owner,X:member add=admins write=all
+stands 1 2 3 7
+case transfers 7
+op 0 00000000ea33ee14 O 1 create - -
+op 1 00000000886b67c5 O 1 add D 0
+op 2 0000000026a2e176 O 1 add E 1
+op 3 00000000c4da5b27 O 1 add X 2
+op 4 000000006311d4d8 E 1 offer O 3
+op 5 0000000001494e89 O 1 offer D 3
+op 6 000000009f80c83a O 2 mute X 5
+op 7 000000003db841eb D 1 accept 5 5
+op 8 00000000dbefbb9c D 1 offer E 7
+op 9 000000007a27354d E 1 accept 8 8
+op 10 00000000185eaefe O 1 offer E 9
+op 11 00000000b69628af E 2 offer O 9
+op 12 0000000054cda260 E 1 add Y 11
+op 13 00000000f3051c11 O 1 accept 11 11
+op 14 00000000913c95c2 O 2 offer D 13
+op 15 000000002f740f73 O 1 add X 14
+op 16 00000000cdab8924 D 1 accept 14 14
+op 17 000000006be302d5 D 2 offer E 16
+op 18 000000000a1a7c86 D 2 mute Y 17
+op 19 00000000a851f637 E 1 accept 17 17
+op 20 0000000046896fe8 E 1 remove Z 19
+op 21 00000000e4c0e999 E 2 offer D 20
+op 22 0000000082f8634a E 1 remove Z 21
+op 23 00000000212fdcfb D 2 accept 21 21
+came 7 9 13 16 19 23
+is owners=O,D,E,O,D,E,D people=D:owner,E:admin,O:admin,X:member add=admins write=all
+stands 1 2 3 20
+case transfers 8
+op 0 00000000bf6756ac O 1 create - -
+op 1 000000005d9ed05d O 1 add D 0
+op 2 00000000fbd64a0e O 1 add E 1
+op 3 000000009a0dc3bf O 1 add X 2
+op 4 0000000038453d70 O 1 offer E 3
+op 5 00000000d67cb721 O 1 remove X 4
+op 6 0000000074b430d2 E 1 accept 4 4
+op 7 0000000012ebaa83 O 1 offer E 4
+op 8 00000000b1232434 E 2 accept 7 7
+op 9 000000004f5a9de5 E 2 offer O 6
+op 10 00000000ed921796 E 1 remove Z 9
+op 11 000000008bc99147 O 2 accept 9 9
+op 12 000000002a010af8 O 2 offer E 11
+op 13 00000000c83884a9 E 2 accept 12 12
+op 14 00000000666ffe5a E 2 offer O 13
+op 15 0000000004a7780b O 2 accept 14 14
+op 16 00000000a2def1bc O 2 offer D 15
+op 17 0000000041166b6d O 1 mute Z 16
+op 18 00000000df4de51e D 1 accept 16 16
+came 6 8 11 13 15 18
+is owners=O,E,O,E,O,D people=D:owner,E:admin,O:admin,X:member add=admins write=all
+stands 1 2 3
+case transfers 9
+op 0 000000007d855ecf O 1 create - -
+op 1 000000001bbcd880 O 1 add D 0
+op 2 00000000b9f45231 O 1 add E 1
+op 3 00000000582bcbe2 O 1 add X 2
+op 4 00000000f6634593 O 2 add X 3
+op 5 00000000949abf44 O 1 offer E 4
+op 6 0000000032d238f5 O 1 add Y 5
+op 7 00000000d109b2a6 E 1 accept 5 5
+op 8 000000006f412c57 E 2 unmute X 7
+op 9 000000000d78a608 E 1 offer O 8
+op 10 00000000abb01fb9 O 1 accept 9 9
+op 11 0000000049e7996a O 2 remove Y 10
+op 12 00000000e81f131b O 2 remove Y 11
+op 13 0000000086568ccc O 1 offer E 12
+op 14 00000000248e067d O 1 mute X 13
+op 15 00000000c2c5802e E 2 accept 13 13
+op 16 0000000060fcf9df O 2 offer D 4
+op 17 00000000ff347390 O 1 offer D 0
+op 18 000000009d6bed41 D 1 accept 17 17
+op 19 000000003ba366f2 E 1 offer O 15
+op 20 00000000d9dae0a3 O 1 accept 19 19
+op 21 0000000078125a54 O 1 offer E 20
+op 22 000000001649d405 E 1 accept 21 21
+op 23 00000000b4814db6 E 1 add Z 22
+came 7 18 10 15 20 22
+is owners=O,E,O,E,O,E people=D:member,E:owner,O:admin,X:member,Z:member add=admins write=all
+stands 1 2 3 4 8 11 12 23
+case transfers 10
+op 0 0000000052b8c767 O 1 create - -
+op 1 00000000f0f04118 O 1 add D 0
+op 2 000000008f27bac9 O 1 add E 1
+op 3 000000002d5f347a O 1 add X 2
+op 4 00000000cb96ae2b O 1 offer D 3
+op 5 0000000069ce27dc O 2 mute Z 4
+op 6 000000000805a18d D 1 accept 4 4
+op 7 00000000a63d1b3e D 2 offer E 6
+op 8 00000000447494ef D 2 remove Y 7
+op 9 00000000e2ac0ea0 E 1 accept 7 7
+op 10 0000000080e38851 E 2 unmute Y 9
+op 11 000000001f1b0202 E 2 offer D 10
+op 12 00000000bd527bb3 E 1 mute Z 11
+op 13 000000005b89f564 D 2 accept 11 11
+came 6 9 13
+is owners=O,D,E,D people=D:owner,E:admin,O:admin,X:member add=admins write=all
+stands 1 2 3 10
+case transfers 11
+op 0 00000000f9c16f15 O 1 create - -
+op 1 0000000097f8e8c6 O 1 add D 0
+op 2 0000000036306277 O 1 add E 1
+op 3 00000000d467dc28 O 1 add X 2
+op 4 00000000729f55d9 D 1 offer O 3
+op 5 0000000010d6cf8a O 1 offer D 3
+op 6 00000000af0e493b O 1 remove Z 5
+op 7 000000004d45c2ec D 1 accept 5 5
+op 8 00000000eb7d3c9d D 2 unmute Z 7
+op 9 0000000089b4b64e D 1 remove X 8
+op 10 0000000027ec2fff O 2 offer E 9
+op 11 00000000c623a9b0 E 1 accept 10 10
+op 12 00000000645b2361 D 2 offer E 9
+op 13 0000000002929d12 D 1 mute Z 12
+op 14 00000000a0ca16c3 E 2 accept 12 12
+op 15 000000003f019074 E 2 offer O 14
+op 16 00000000dd390a25 E 1 add Y 15
+op 17 000000007b7083d6 O 1 accept 15 15
+op 18 0000000019a7fd87 O 2 offer D 17
+op 19 00000000b7df7738 O 2 mute X 18
+op 20 000000005616f0e9 D 1 accept 18 18
+op 21 00000000f44e6a9a O 1 offer D 0
+op 22 000000009285e44b D 2 accept 21 21
+op 23 0000000030bd5dfc D 2 offer O 20
+op 24 00000000cef4d7ad D 2 mute X 23
+op 25 000000006d2c515e O 2 accept 23 23
+op 26 000000000b63cb0f O 1 add X 25,22
+op 27 00000000a99b44c0 O 2 offer D 26
+op 28 0000000047d2be71 D 1 accept 27 27
+came 7 11 14 17 20 22 25 28
+is owners=O,D,E,O,D,O,D people=D:owner,E:admin,O:admin,X:member add=admins write=all
+stands 1 2 3 8 9 26
+case transfers 12
+op 0 00000000e60a3822 O 1 create - -
+op 1 000000008441b1d3 O 1 add D 0
+op 2 0000000022792b84 O 1 add E 1
+op 3 00000000c0b0a535 O 1 add X 2
+op 4 000000005ee81ee6 O 1 offer E 3
+op 5 00000000fd1f9897 O 2 mute Y 4
+op 6 000000009b571248 E 2 accept 4 4
+op 7 00000000398e8bf9 E 1 remove Z 6
+op 8 00000000d7c605aa E 2 offer D 7
+op 9 0000000075fd7f5b E 1 remove Z 8
+op 10 000000001434f90c D 1 accept 8 8
+op 11 00000000b26c72bd D 2 offer E 10
+op 12 0000000050a3ec6e E 1 accept 11 11
+op 13 00000000eedb661f E 1 offer O 12
+op 14 000000008d12dfd0 E 2 mute X 13
+op 15 000000002b4a5981 O 2 accept 13 13
+op 16 00000000c981d332 E 1 offer O 10
+op 17 0000000067b94ce3 O 1 accept 16 16
+op 18 0000000005f0c694 O 2 offer E 15
+op 19 00000000a4284045 O 2 add X 18
+op 20 00000000425fb9f6 E 1 accept 18 18
+op 21 00000000e09733a7 D 2 offer E 8
+op 22 000000007ecead58 E 1 accept 21 21
+op 23 000000001d062709 E 2 offer D 20
+op 24 00000000bb3da0ba E 1 remove Y 23
+op 25 0000000059751a6b D 2 accept 23 23
+op 26 00000000f7ac941c D 1 offer O 25
+op 27 0000000095e40dcd O 1 accept 26 26
+op 28 00000000341b877e O 1 offer D 27
+op 29 00000000d253012f O 2 remove Y 28
+op 30 00000000708a7ae0 D 2 accept 28 28
+op 31 000000000ec1f491 D 2 offer O 30
+op 32 00000000acf96e42 D 2 mute Y 31
+op 33 000000004b30e7f3 O 2 accept 31 31
+came 6 10 12 15 17 20 22 25 27 30 33
+is owners=O,E,D,E,O,E,D,O,D,O people=D:admin,E:admin,O:owner,X:member add=admins write=all
+stands 1 2 3 7
+case transfers 13
+op 0 00000000e96861a4 O 1 create - -
+op 1 00000000879fdb55 O 1 add D 0
+op 2 0000000025d75506 O 1 add E 1
+op 3 00000000c40eceb7 O 1 add X 2
+op 4 0000000062464868 O 1 offer D 3
+op 5 00000000007dc219 D 1 accept 4 4
+op 6 000000009eb53bca D 1 add X 5
+op 7 000000003cecb57b D 2 offer O 5
+op 8 00000000db242f2c O 1 accept 7 7
+op 9 00000000795ba8dd O 2 offer E 2
+op 10 000000001793228e D 2 offer O 4
+op 11 00000000b5ca9c3f D 2 offer E 6
+op 12 00000000540215f0 E 2 accept 11 11
+op 13 00000000f2398fa1 E 2 mute Z 12,7
+op 14 0000000090710952 E 1 unmute Z 13
+op 15 000000002ea88303 E 2 offer O 14
+op 16 00000000ccdffcb4 E 2 mute Y 15
+op 17 000000006b177665 O 2 accept 15 15
+came 5 8 12 17
+is owners=O,D,O people=D:admin,E:member,O:owner,X:member add=admins write=all
+stands 1 2 3
+case transfers 14
+op 0 00000000094ef016 O 1 create - -
+op 1 00000000a78669c7 O 1 add D 0
+op 2 0000000045bde378 O 1 add E 1
+op 3 00000000e3f55d29 O 1 add X 2
+op 4 00000000822cd6da O 1 mute Z 3
+op 5 000000002064508b O 2 offer D 4
+op 6 00000000be9bca3c O 2 mute X 5
+op 7 000000005cd343ed D 2 accept 5 5
+op 8 00000000fb0abd9e D 2 offer E 7
+op 9 000000009942374f E 2 accept 8 8
+op 10 000000003779b100 O 2 offer D 8
+op 11 00000000d5b12ab1 D 1 accept 10 10
+came 7 11 9
+is owners=O,D,E people=D:admin,E:owner,O:admin,X:member add=admins write=all
+stands 1 2 3 4
+case transfers 15
+op 0 0000000073e8a462 O 1 create - -
+op 1 0000000012201e13 O 1 add D 0
+op 2 00000000b05797c4 O 1 add E 1
+op 3 000000004e8f1175 O 1 add X 2
+op 4 00000000ecc68b26 O 1 offer D 3
+op 5 000000008afe04d7 D 1 accept 4 4
+op 6 0000000029357e88 D 2 offer O 5
+op 7 00000000c76cf839 D 2 mute Z 6
+op 8 0000000065a471ea O 2 accept 6 6
+op 9 0000000003dbeb9b O 2 offer E 8
+op 10 00000000a213654c O 1 mute Y 9
+op 11 00000000404adefd E 1 accept 9 9
+op 12 00000000de8258ae E 1 offer D 11
+op 13 000000007cb9d25f D 2 accept 12 12
+op 14 000000001af14c10 D 2 offer E 13
+op 15 00000000b928c5c1 D 2 add Z 14
+op 16 0000000057603f72 E 2 accept 14 14
+op 17 00000000f597b923 E 2 offer O 16
+op 18 0000000093cf32d4 O 1 accept 17 17
+came 5 8 11 13 16 18
+is owners=O,D,O,E,D,E,O people=D:admin,E:admin,O:owner,X:member add=admins write=all
+stands 1 2 3
+case transfers 16
+op 0 000000003206ac85 O 1 create - -
+op 1 00000000d03e2636 O 1 add D 0
+op 2 000000006e759fe7 O 1 add E 1
+op 3 000000000cad1998 O 1 add X 2
+op 4 00000000aae49349 O 2 offer E 3
+op 5 00000000491c0cfa O 1 mute Z 4
+op 6 00000000e75386ab E 2 accept 4 4
+op 7 00000000858b005c E 1 offer O 6
+op 8 0000000023c27a0d E 2 add X 7
+op 9 00000000c1f9f3be O 2 accept 7 7
+op 10 0000000060316d6f O 2 offer D 9
+op 11 00000000fe68e720 O 1 add Z 10
+op 12 000000009ca060d1 D 1 accept 10 10
+op 13 000000003ad7da82 D 1 offer E 12
+op 14 00000000d90f5433 E 2 accept 13 13
+op 15 000000007746cde4 E 2 offer O 14
+op 16 00000000157e4795 E 1 add Y 15
+op 17 00000000b3b5c146 O 1 accept 15 15
+op 18 0000000051ed3af7 O 1 offer D 17
+op 19 00000000f024b4a8 D 1 accept 18 18
+op 20 000000008e5c2e59 D 2 offer E 19
+op 21 000000002c93a80a D 2 remove X 20
+op 22 00000000cacb21bb E 2 accept 20 20
+op 23 0000000069029b6c E 1 unmute Y 22
+op 24 00000000073a151d E 2 offer O 15
+came 6 9 12 14 17 19 22
+is owners=O,E,O,D,E,O,D,E people=D:admin,E:owner,O:admin,X:member add=admins write=all
+stands 1 2 3 23
+case transfers 17
+op 0 00000000a5718ece O 1 create - -
+op 1 0000000043a9087f O 1 add D 0
+op 2 00000000e1e08230 O 1 add E 1
+op 3 000000008017fbe1 O 1 add X 2
+op 4 000000001e4f7592 D 2 offer O 2
+op 5 00000000bc86ef43 O 1 accept 4 4
+op 6 000000005abe68f4 O 2 offer E 3
+op 7 00000000f8f5e2a5 E 2 accept 6 6
+op 8 00000000972d5c56 E 2 add Z 7
+op 9 000000003564d607 E 1 offer O 8
+op 10 00000000d39c4fb8 O 1 accept 9 9
+op 11 0000000071d3c969 O 1 offer D 10
+op 12 00000000100b431a O 1 add Y 11
+op 13 00000000ae42bccb D 1 accept 11 11
+op 14 000000004c7a367c D 2 mute X 13
+op 15 00000000eab1b02d D 2 offer O 14
+op 16 0000000088e929de D 2 mute Z 15
+op 17 000000002720a38f O 1 accept 15 15
+op 18 00000000c5581d40 O 1 offer D 7
+op 19 00000000638f96f1 D 2 accept 18 18
+op 20 0000000001c710a2 O 2 offer D 17
+op 21 000000009ffe8a53 O 1 mute Z 20
+op 22 000000003e360404 D 2 accept 20 20
+op 23 00000000dc6d7db5 O 1 offer E 10
+op 24 000000007aa4f766 D 2 mute X 22
+op 25 0000000018dc7117 D 2 remove Y 24,23
+came 7 10 13 17 22 5 19
+is owners=O,E,O,D,O,D people=D:owner,E:admin,O:admin,X:member/muted,Z:member add=admins write=all
+stands 1 2 3 8 14 24 25
+case transfers 18
+op 0 00000000b713eac8 O 1 create - -
+op 1 00000000554b6479 O 1 add D 0
+op 2 00000000f382de2a O 1 add E 1
+op 3 0000000091ba57db O 1 add X 2
+op 4 000000002ff1d18c O 2 offer E 3
+op 5 00000000ce294b3d O 2 add Y 4
+op 6 000000006c60c4ee E 1 accept 4 4
+op 7 000000000a983e9f E 2 offer D 6
+op 8 00000000a8cfb850 E 1 mute Z 7
+op 9 0000000047073201 D 1 accept 7 7
+op 10 00000000e53eabb2 O 1 offer D 3
+op 11 0000000083762563 D 1 unmute X 9
+op 12 0000000021ad9f14 D 2 offer E 11
+op 13 00000000bfe518c5 D 2 add Y 12
+op 14 000000005e1c9276 E 2 accept 12 12
+op 15 00000000fc540c27 E 1 offer D 9
+op 16 000000009a8b85d8 D 1 accept 15 15
+came 6 9 16 14
+is owners=O,E,D,E people=D:admin,E:owner,O:admin,X:member add=admins write=all
+stands 1 2 3 11
+case transfers 19
+op 0 0000000038c2ff89 O 1 create - -
+op 1 00000000d6fa793a O 1 add D 0
+op 2 000000007531f2eb O 1 add E 1
+op 3 0000000013696c9c O 1 add X 2
+op 4 00000000b1a0e64d O 1 add Y 3
+op 5 000000004fd85ffe E 2 offer O 2
+op 6 00000000ee0fd9af O 2 accept 5 5
+op 7 000000008c475360 O 1 offer E 4
+op 8 000000002a7ecd11 E 2 accept 7 7
+op 9 00000000c8b646c2 E 1 offer O 8
+op 10 0000000066edc073 O 1 accept 9 9
+came 6 8 10
+is owners=O,E,O people=D:member,E:admin,O:owner,X:member,Y:member add=admins write=all
+stands 1 2 3 4
+case transfers 20
+op 0 0000000005253a24 O 1 create - -
+op 1 00000000a35cb3d5 O 1 add D 0
+op 2 0000000041942d86 O 1 add E 1
+op 3 00000000dfcba737 O 1 add X 2
+op 4 000000007e0320e8 O 2 offer D 3
+op 5 000000001c3a9a99 D 1 accept 4 4
+op 6 00000000ba72144a D 1 offer E 5
+op 7 0000000058a98dfb D 2 mute Z 6
+op 8 00000000f6e107ac E 2 accept 6 6
+op 9 000000009518815d E 2 offer O 8
+op 10 00000000334ffb0e O 2 accept 9 9
+op 11 00000000d18774bf O 2 offer D 10
+op 12 000000006fbeee70 O 1 add X 11
+op 13 000000000df66821 D 1 accept 11 11
+op 14 00000000ac2de1d2 D 1 offer O 13
+op 15 000000004a655b83 D 2 mute Z 14
+op 16 00000000e89cd534 O 2 accept 14 14
+op 17 0000000086d44ee5 O 1 offer D 16
+op 18 00000000250bc896 O 1 remove Z 17
+op 19 00000000c3434247 D 1 accept 17 17
+came 5 8 10 13 16 19
+is owners=O,D,E,O,D,O,D people=D:owner,E:admin,O:admin,X:member add=admins write=all
+stands 1 2 3
+case transfers 21
+op 0 00000000617abbf8 O 1 create - -
+op 1 00000000ffb235a9 O 1 add D 0
+op 2 000000009de9af5a O 1 add E 1
+op 3 000000003c21290b O 1 add X 2
+op 4 00000000da58a2bc O 2 offer E 3
+op 5 0000000078901c6d O 1 mute Z 4
+op 6 0000000016c7961e E 1 accept 4 4
+op 7 00000000b4ff0fcf E 1 offer O 6
+op 8 0000000053368980 E 2 remove X 7
+op 9 00000000f16e0331 O 1 accept 7 7
+op 10 000000008fa57ce2 D 2 offer E 0
+op 11 000000002ddcf693 E 2 accept 10 10
+op 12 00000000cc147044 O 2 offer D 9
+op 13 000000006a4be9f5 O 1 remove X 12
+op 14 00000000088363a6 D 2 accept 12 12
+op 15 00000000a6badd57 D 2 offer E 14
+op 16 0000000044f25708 D 1 add X 15
+op 17 00000000e329d0b9 E 2 accept 15 15
+op 18 0000000081614a6a O 1 offer D 7
+op 19 000000001f98c41b D 1 accept 18 18
+came 11 6 9 19 14 17
+is owners=O,E,O,D,E people=D:admin,E:owner,O:admin,X:member add=admins write=all
+stands 1 2 3
+case transfers 22
+op 0 00000000bdd03dcc O 1 create - -
+op 1 000000005c07b77d O 1 add D 0
+op 2 00000000fa3f312e O 1 add E 1
+op 3 000000009876aadf O 1 add X 2
+op 4 0000000036ae2490 O 1 offer E 3
+op 5 00000000d4e59e41 E 2 accept 4 4
+op 6 00000000731d17f2 E 1 add Y 5
+op 7 00000000115491a3 E 2 offer O 6
+op 8 00000000af8c0b54 O 1 accept 7 7
+op 9 000000004dc38505 O 1 mute Y 8
+op 10 00000000ebfafeb6 O 1 offer D 9
+op 11 000000008a327867 D 2 accept 10 10
+op 12 000000002869f218 D 2 offer E 11
+op 13 00000000c6a16bc9 E 1 accept 12 12
+came 5 8 11 13
+is owners=O,E,O,D,E people=D:admin,E:owner,O:admin,X:member,Y:member/muted add=admins write=all
+stands 1 2 3 6 9
+case transfers 23
+op 0 0000000064d8e57a O 1 create - -
+op 1 0000000003105f2b O 1 add D 0
+op 2 00000000a147d8dc O 1 add E 1
+op 3 000000003f7f528d O 1 add X 2
+op 4 00000000ddb6cc3e O 2 offer E 0
+op 5 000000007bee45ef E 2 accept 4 4
+op 6 000000001a25bfa0 O 2 offer D 3
+op 7 00000000b85d3951 O 1 add Y 6
+op 8 000000005694b302 D 1 accept 6 6
+op 9 00000000f4cc2cb3 D 2 offer E 8
+op 10 000000009303a664 D 2 mute X 9
+op 11 00000000313b2015 E 1 accept 9 9
+op 12 00000000cf7299c6 E 2 add Z 11
+op 13 000000006daa1377 E 2 offer D 5
+op 14 000000000be18d28 D 2 accept 13 13
+op 15 00000000aa1906d9 E 2 add Z 12,7
+op 16 000000004850808a E 2 add X 15,5
+op 17 00000000e687fa3b E 1 offer O 16
+op 18 0000000084bf73ec E 2 remove Z 17
+op 19 0000000022f6ed9d O 2 accept 17 17
+op 20 00000000c12e674e E 1 offer D 8
+op 21 000000005f65e0ff D 2 accept 20 20
+came 5 8 11 14 19 21
+is owners=O,E,D people=D:owner,E:admin,O:admin add=admins write=all
+stands
+case transfers 24
+op 0 00000000fd9d5ab0 O 1 create - -
+op 1 000000009bd4d461 O 1 add D 0
+op 2 000000003a0c4e12 O 1 add E 1
+op 3 00000000d843c7c3 O 1 add X 2
+op 4 00000000767b4174 O 1 offer D 1
+op 5 0000000014b2bb25 D 1 accept 4 4
+op 6 00000000b2ea34d6 O 1 mute Z 3
+op 7 000000005121ae87 O 1 offer D 6
+op 8 00000000ef592838 D 2 accept 7 7
+op 9 000000008d90a1e9 D 2 mute Y 8
+op 10 000000002bc81b9a D 2 add Z 9,5
+op 11 00000000c9ff954b E 1 offer D 1
+op 12 0000000068370efc D 2 offer O 10
+op 13 00000000066e88ad D 1 mute Y 12
+op 14 00000000a4a6025e O 2 accept 12 12
+op 15 0000000042dd7c0f O 2 add X 14
+op 16 00000000e114f5c0 O 1 offer D 15
+op 17 000000007f4c6f71 O 1 add Z 16
+op 18 000000001d83e922 D 1 accept 16 16
+op 19 00000000bbbb62d3 D 1 offer E 18
+op 20 0000000059f2dc84 E 1 accept 19 19
+op 21 00000000f82a5635 E 2 offer O 20
+op 22 000000009661cfe6 E 1 mute X 21
+op 23 0000000034994997 O 2 accept 21 21
+op 24 00000000d2d0c348 O 2 offer E 23
+op 25 0000000071083cf9 E 2 accept 24 24
+came 5 8 14 18 20 23 25
+is owners=O,D,O,D,E,O,E people=D:admin,E:owner,O:admin,X:member,Z:member/muted add=admins write=all
+stands 1 2 3 6 9 10 15
+case transfers 25
+op 0 000000000f3fb6aa O 1 create - -
+op 1 00000000ad77305b O 1 add D 0
+op 2 000000004baeaa0c O 1 add E 1
+op 3 00000000e9e623bd O 1 add X 2
+op 4 00000000881d9d6e O 1 add Y 3
+op 5 000000002655171f O 1 offer E 4
+op 6 00000000c48c90d0 O 2 remove Z 5
+op 7 0000000062c40a81 E 1 accept 5 5
+op 8 0000000000fb8432 E 1 mute X 7
+op 9 000000009f32fde3 E 1 offer O 8
+op 10 000000003d6a7794 O 2 accept 9 9
+op 11 00000000dba1f145 O 1 offer D 10
+op 12 0000000079d96af6 D 1 accept 11 11
+op 13 000000001810e4a7 D 1 offer O 12
+op 14 00000000b6485e58 O 1 accept 13 13
+op 15 00000000547fd809 O 1 offer D 14
+op 16 00000000f2b751ba D 2 accept 15 15
+op 17 0000000090eecb6b D 2 offer E 16
+op 18 000000002f26451c D 2 mute X 17
+op 19 00000000cd5dbecd E 1 accept 17 17
+op 20 000000006b95387e E 1 offer D 12
+op 21 0000000009ccb22f D 1 accept 20 20
+op 22 00000000a8042be0 E 1 offer D 19
+op 23 00000000463ba591 D 1 accept 22 22
+op 24 00000000e4731f42 D 1 offer O 23
+op 25 0000000082aa98f3 D 1 mute X 24
+op 26 0000000020e212a4 O 1 accept 24 24
+op 27 00000000bf198c55 O 2 mute Y 26
+came 7 10 12 21 14 16 19 23 26
+is owners=O,E,O,D,O,D,E,D,O people=D:admin,E:admin,O:owner,X:member/muted,Y:member/muted add=admins write=all
+stands 1 2 3 4 8 27
+case transfers 26
+op 0 000000005d510606 O 1 create - -
+op 1 00000000fb887fb7 O 1 add D 0
+op 2 0000000099bff968 O 1 add E 1
+op 3 0000000037f77319 O 1 add X 2
+op 4 00000000d62eecca O 2 remove X 3
+op 5 000000007466667b O 2 offer D 4
+op 6 00000000129de02c D 2 accept 5 5
+op 7 00000000b0d559dd D 1 remove Z 6
+op 8 000000004f0cd38e D 1 offer O 7
+op 9 00000000ed444d3f O 2 accept 8 8
+op 10 000000008b7bc6f0 O 1 offer D 9
+op 11 0000000029b340a1 D 2 accept 10 10
+op 12 00000000c7eaba52 O 1 offer D 8
+op 13 0000000066223403 D 2 accept 12 12
+came 6 9 11 13
+is owners=O,D,O,D people=D:owner,E:member,O:admin add=admins write=all
+stands 1 2 3 4 7
+case transfers 27
+op 0 000000000459adb4 O 1 create - -
+op 1 00000000a2912765 O 1 add D 0
+op 2 0000000040c8a116 O 1 add E 1
+op 3 00000000df001ac7 O 1 add X 2
+op 4 000000007d379478 O 2 add X 3
+op 5 000000001b6f0e29 O 2 offer E 4
+op 6 00000000b9a687da O 2 remove X 5
+op 7 0000000057de018b E 1 accept 5 5
+op 8 00000000f6157b3c E 1 offer O 7
+op 9 00000000944cf4ed O 2 accept 8 8
+op 10 0000000032846e9e O 1 unmute Y 9
+op 11 00000000d0bbe84f D 1 offer E 10
+op 12 000000006ef36200 E 2 accept 11 11
+op 13 000000000d2adbb1 O 1 add X 10,6
+op 14 00000000ab625562 O 1 remove X 13
+op 15 000000004999cf13 O 2 remove X 14
+op 16 00000000e7d148c4 O 2 offer D 15
+op 17 000000008608c275 D 2 accept 16 16
+op 18 0000000024403c26 D 2 offer E 17
+op 19 00000000c277b5d7 D 2 remove Y 18
+op 20 0000000060af2f88 E 1 accept 18 18
+op 21 00000000fee6a939 E 1 offer O 20
+op 22 000000009d1e22ea E 2 add X 21
+op 23 000000003b559c9b O 2 accept 21 21
+op 24 00000000d98d164c O 2 offer D 23
+op 25 0000000077c48ffd O 1 mute Y 24
+op 26 0000000015fc09ae D 1 accept 24 24
+came 7 9 12 17 20 23 26
+is owners=O,E,O,D,E,O,D people=D:owner,E:admin,O:admin add=admins write=all
+stands 1 2 3 4 10 13 14 15
+case transfers 28
+op 0 00000000b433835f O 1 create - -
+op 1 00000000526afd10 O 1 add D 0
+op 2 00000000f0a276c1 O 1 add E 1
+op 3 000000008ed9f072 O 1 add X 2
+op 4 000000002d116a23 O 1 add X 3
+op 5 00000000cb48e3d4 O 1 add X 4
+op 6 0000000069805d85 O 1 offer D 5
+op 7 0000000007b7d736 O 2 remove X 6
+op 8 00000000a5ef50e7 D 1 accept 6 6
+op 9 000000004426ca98 D 1 offer E 8
+op 10 00000000e25e4449 D 2 add X 9
+op 11 000000008095bdfa E 2 accept 9 9
+came 8 11
+is owners=O,D,E people=D:admin,E:owner,O:admin,X:member add=admins write=all
+stands 1 2 3 4 5
+case transfers 29
+op 0 000000001ecd37ab O 1 create - -
+op 1 00000000bd04b15c O 1 add D 0
+op 2 000000005b3c2b0d O 1 add E 1
+op 3 00000000f973a4be O 1 add X 2
+op 4 0000000097ab1e6f O 1 offer E 3
+op 5 0000000035e29820 E 2 accept 4 4
+op 6 00000000d41a11d1 E 1 offer O 5
+op 7 0000000072518b82 E 2 add X 6
+op 8 0000000010890533 O 2 accept 6 6
+op 9 00000000aec07ee4 O 2 offer E 8
+op 10 000000004cf7f895 E 2 accept 9 9
+op 11 00000000eb2f7246 D 1 offer O 3
+op 12 000000008966ebf7 O 2 accept 11 11
+came 5 8 10 12
+is owners=O,E,O,E people=D:member,E:owner,O:admin,X:member add=admins write=all
+stands 1 2 3
+case transfers 30
+op 0 00000000279e65a8 O 1 create - -
+op 1 00000000c5d5df59 O 1 add D 0
+op 2 00000000640d590a O 1 add E 1
+op 3 000000000244d2bb O 1 add X 2
+op 4 00000000a07c4c6c O 1 mute X 3
+op 5 000000003eb3c61d O 1 offer D 4
+op 6 00000000dceb3fce O 1 remove X 5
+op 7 000000007b22b97f D 1 accept 5 5
+op 8 00000000195a3330 E 1 offer D 6
+op 9 00000000b791ace1 D 1 accept 8 8
+op 10 0000000055c92692 D 2 offer O 4
+op 11 00000000f400a043 O 1 accept 10 10
+op 12 00000000923819f4 D 2 add Y 7
+op 13 00000000306f93a5 D 1 offer O 12
+op 14 00000000cea70d56 D 2 remove X 13
+op 15 000000006cde8707 O 2 accept 13 13
+op 16 000000000b1600b8 O 2 offer D 9
+op 17 00000000a94d7a69 D 2 accept 16 16
+op 18 000000004784f41a E 1 offer D 10
+op 19 00000000e5bc6dcb D 1 accept 18 18
+op 20 0000000083f3e77c O 2 offer E 15
+op 21 00000000222b612d E 2 accept 20 20
+came 7 9 11 15 17 19 21
+is owners=O,D,O,E people=D:admin,E:owner,O:admin,X:member/muted,Y:member add=admins write=all
+stands 1 2 3 4 12
+case transfers 31
+op 0 00000000c062dade O 1 create - -
+op 1 000000005e9a548f O 1 add D 0
+op 2 00000000fcd1ce40 O 1 add E 1
+op 3 000000009b0947f1 O 1 add X 2
+op 4 000000003940c1a2 O 1 offer E 3
+op 5 00000000d7783b53 E 1 accept 4 4
+op 6 0000000075afb504 O 1 offer D 4
+op 7 0000000013e72eb5 E 1 offer O 5
+op 8 00000000b21ea866 E 2 add Y 7
+op 9 0000000050562217 O 1 accept 7 7
+op 10 00000000ee8d9bc8 O 2 offer D 1
+op 11 000000008cc51579 D 1 accept 10 10
+came 11 5 9
+is owners=O,D people=D:owner,O:admin add=admins write=all
+stands 1
+case transfers 32
+op 0 000000002afc8f2a O 1 create - -
+op 1 00000000c93408db O 1 add D 0
+op 2 00000000676b828c O 1 add E 1
+op 3 0000000005a2fc3d O 1 add X 2
+op 4 00000000a3da75ee D 2 offer O 1
+op 5 000000004211ef9f O 1 accept 4 4
+op 6 00000000e0496950 O 1 offer E 3
+op 7 000000007e80e301 E 2 accept 6 6
+op 8 000000001cb85cb2 E 1 offer O 7
+op 9 00000000baefd663 O 2 accept 8 8
+op 10 0000000059275014 O 1 mute X 9
+came 7 9 5
+is owners=O,E,O people=D:member,E:admin,O:owner,X:member/muted add=admins write=all
+stands 1 2 3 10
+case transfers 33
+op 0 00000000f75ec9c5 O 1 create - -
+op 1 0000000095964376 O 1 add D 0
+op 2 0000000033cdbd27 O 1 add E 1
+op 3 00000000d20536d8 O 1 add X 2
+op 4 00000000703cb089 O 2 unmute Z 3
+op 5 000000000e742a3a E 2 offer D 4
+op 6 00000000acaba3eb D 1 accept 5 5
+op 7 000000004ae31d9c O 2 offer E 4
+op 8 00000000e91a974d E 2 accept 7 7
+op 9 00000000875210fe D 1 offer O 4
+op 10 0000000025898aaf E 1 offer D 8
+op 11 00000000c3c10460 D 1 accept 10 10
+op 12 0000000061f87e11 D 1 mute X 11
+came 8 11 6
+is owners=O,E,D people=D:owner,E:admin,O:admin,X:member/muted add=admins write=all
+stands 1 2 3 4 12
+case transfers 34
+op 0 00000000002ff7c2 O 1 create - -
+op 1 000000009e677173 O 1 add D 0
+op 2 000000003c9eeb24 O 1 add E 1
+op 3 00000000dad664d5 O 1 add X 2
+op 4 00000000790dde86 O 1 remove Y 3
+op 5 0000000017455837 D 2 offer E 0
+op 6 00000000b57cd1e8 E 1 accept 5 5
+op 7 0000000053b44b99 O 1 offer E 4
+op 8 00000000f1ebc54a E 1 accept 7 7
+op 9 0000000090233efb D 2 offer O 5
+op 10 000000002e5ab8ac E 2 mute Y 8,5
+op 11 00000000cc92325d E 1 offer D 10
+op 12 000000006ac9ac0e D 2 accept 11 11
+op 13 00000000090125bf D 1 offer O 12
+op 14 00000000a7389f70 O 1 accept 13 13
+op 15 0000000045701921 O 1 unmute Y 14,6
+op 16 00000000e3a792d2 O 1 offer E 15
+op 17 0000000081df0c83 E 2 accept 16 16
+came 6 8 12 14 17
+is owners=O,E,D,O,E people=D:admin,E:owner,O:admin,X:member add=admins write=all
+stands 1 2 3 4 10 15
+case transfers 35
+op 0 0000000020168634 O 1 create - -
+op 1 00000000be4dffe5 O 1 add D 0
+op 2 000000005c857996 O 1 add E 1
+op 3 00000000fabcf347 O 1 add X 2
+op 4 0000000098f46cf8 O 2 add Y 3
+op 5 00000000372be6a9 O 2 offer E 4
+op 6 00000000d563605a D 1 offer O 0
+op 7 00000000739ada0b O 2 accept 6 6
+op 8 0000000011d253bc O 2 offer D 4
+op 9 00000000b009cd6d D 1 accept 8 8
+op 10 000000004e41471e D 1 offer E 9
+op 11 00000000ec78c0cf D 1 add X 10
+op 12 000000008ab03a80 E 2 accept 10 10
+op 13 0000000028e7b431 D 1 offer O 1
+op 14 00000000c71f2de2 O 1 accept 13 13
+op 15 000000006556a793 E 2 offer D 12
+op 16 00000000038e2144 E 2 remove Y 15
+op 17 00000000a1c59af5 D 2 accept 15 15
+op 18 000000003ffd14a6 D 1 offer O 17
+op 19 00000000de348e57 O 2 accept 18 18
+op 20 000000007c6c0808 O 2 offer E 19
+op 21 000000001aa381b9 E 2 accept 20 20
+came 14 9 12 17 19 21 7
+is owners=O,D,E,D,O,E people=D:admin,E:owner,O:admin,X:member,Y:member add=admins write=all
+stands 1 2 3 4
+case transfers 36
+op 0 00000000b8dafb6a O 1 create - -
+op 1 000000005712751b O 1 add D 0
+op 2 00000000f549eecc O 1 add E 1
+op 3 000000009381687d O 1 add X 2
+op 4 0000000031b8e22e O 2 offer D 3
+op 5 00000000cff05bdf D 1 accept 4 4
+op 6 000000006e27d590 D 1 offer O 5
+op 7 000000000c5f4f41 D 2 mute Z 6
+op 8 00000000aa96c8f2 O 2 accept 6 6
+op 9 0000000048ce42a3 O 2 offer E 8
+op 10 00000000e705bc54 E 2 accept 9 9
+op 11 00000000853d3605 E 2 add Y 10
+op 12 000000002374afb6 E 1 offer D 11
+op 13 00000000c1ac2967 D 1 accept 12 12
+op 14 000000005fe3a318 D 1 offer E 13
+op 15 00000000fe1b1cc9 D 2 mute X 14
+op 16 000000009c52967a E 1 accept 14 14
+op 17 000000003a8a102b E 1 offer D 16
+op 18 00000000d8c189dc D 2 accept 17 17
+op 19 0000000076f9038d D 1 unmute Z 18
+op 20 0000000015307d3e D 1 offer O 19
+op 21 00000000b367f6ef D 1 remove X 20
+op 22 00000000519f70a0 O 1 accept 20 20
+came 5 8 10 13 16 18 22
+is owners=O,D,O,E,D,E,D,O people=D:admin,E:admin,O:owner,X:member,Y:member add=admins write=all
+stands 1 2 3 11 19
+case transfers 37
+op 0 00000000efd6ea51 O 1 create - -
+op 1 000000008e0e6402 O 1 add D 0
+op 2 000000002c45ddb3 O 1 add E 1
+op 3 00000000ca7d5764 O 1 add X 2
+op 4 0000000068b4d115 E 2 offer D 0
+op 5 0000000006ec4ac6 D 1 accept 4 4
+op 6 00000000a523c477 E 2 offer D 3
+op 7 00000000435b3e28 O 1 offer D 3
+op 8 00000000e192b7d9 O 1 add Y 7
+op 9 000000007fca318a D 2 accept 7 7
+op 10 000000001e01ab3b D 2 mute Z 9
+came 5 9
+is owners=O,D people=D:owner,E:member,O:admin,X:member add=admins write=all
+stands 1 2 3 10
+case transfers 38
+op 0 00000000bc3924ec O 1 create - -
+op 1 000000005a709e9d O 1 add D 0
+op 2 00000000f8a8184e O 1 add E 1
+op 3 0000000096df91ff O 1 add X 2
+op 4 0000000035170bb0 O 1 offer D 3
+op 5 00000000d34e8561 O 2 mute X 4
+op 6 000000007185ff12 D 1 accept 4 4
+op 7 000000000fbd78c3 D 2 mute Z 6
+op 8 00000000adf4f274 D 2 unmute Z 7
+op 9 000000004c2c6c25 D 2 offer O 8
+op 10 00000000ea63e5d6 D 1 remove Y 9
+op 11 00000000889b5f87 O 2 accept 9 9
+op 12 0000000026d2d938 O 1 add Y 11
+op 13 00000000c50a52e9 O 2 offer D 12
+op 14 000000006341cc9a O 2 mute Z 13
+op 15 000000000179464b D 1 accept 13 13
+op 16 000000009fb0bffc D 2 offer E 15
+op 17 000000003de839ad D 2 remove Y 16
+op 18 00000000dc1fb35e E 2 accept 16 16
+op 19 000000007a572d0f E 1 mute X 18
+op 20 00000000188ea6c0 E 2 offer O 19
+op 21 00000000b6c62071 O 1 accept 20 20
+op 22 0000000054fd9a22 O 1 offer E 21
+op 23 00000000f33513d3 E 1 accept 22 22
+op 24 00000000916c8d84 E 1 offer D 23
+op 25 000000002fa40735 E 1 add Y 24
+op 26 00000000cddb80e6 D 1 accept 24 24
+op 27 000000006c12fa97 D 2 offer O 26
+op 28 000000000a4a7448 O 1 accept 27 27
+came 6 11 15 18 21 23 26 28
+is owners=O,D,O,D,E,O,E,D,O people=D:admin,E:admin,O:owner,X:member/muted,Y:member add=admins write=all
+stands 1 2 3 7 8 12 19
+case transfers 39
+op 0 00000000a881edf9 O 1 create - -
+op 1 0000000046b967aa O 1 add D 0
+op 2 00000000e4f0e15b O 1 add E 1
+op 3 0000000083285b0c O 1 add X 2
+op 4 00000000215fd4bd O 1 offer D 3
+op 5 00000000bf974e6e O 1 add Y 4
+op 6 000000005dcec81f D 2 accept 4 4
+op 7 00000000fc0641d0 D 1 mute Z 6
+op 8 000000009a3dbb81 D 1 offer O 7
+op 9 0000000038753532 D 2 remove Y 8
+op 10 00000000d6acaee3 O 2 accept 8 8
+op 11 0000000074e42894 O 2 offer D 10
+op 12 00000000131ba245 O 2 add X 11
+op 13 00000000b1531bf6 D 1 accept 11 11
+op 14 000000004f8a95a7 D 2 unmute Y 13,12
+op 15 00000000edc20f58 E 2 offer D 6
+op 16 000000008bf98909 D 2 accept 15 15
+came 6 10 16 13
+is owners=O,D,O,D people=D:owner,E:member,O:admin,X:member add=admins write=all
+stands 1 2 3 7 14
+case transfers 40
+op 0 000000002a3102ba O 1 create - -
+op 1 00000000c8687c6b O 1 add D 0
+op 2 00000000669ff61c O 1 add E 1
+op 3 0000000004d76fcd O 1 add X 2
+op 4 00000000a30ee97e O 1 add Y 3
+op 5 000000004146632f O 2 offer E 4
+op 6 00000000df7ddce0 E 2 accept 5 5
+op 7 000000007db55691 E 1 offer O 4
+op 8 000000001becd042 O 2 accept 7 7
+op 9 00000000ba2449f3 O 1 offer E 0
+op 10 00000000585bc3a4 E 2 accept 9 9
+op 11 00000000f6933d55 E 2 offer O 6
+op 12 0000000094cab706 O 2 accept 11 11
+op 13 00000000330230b7 O 2 add Z 12
+op 14 00000000d139aa68 O 2 offer E 13
+op 15 000000006f712419 O 1 add X 14
+op 16 000000000da89dca E 2 accept 14 14
+op 17 00000000abe0177b E 1 offer O 16
+op 18 000000004a17912c O 1 accept 17 17
+op 19 00000000e84f0add O 1 offer E 18
+op 20 000000008686848e O 1 mute Y 19
+op 21 0000000024bdfe3f E 1 accept 19 19
+op 22 00000000c2f577f0 E 2 offer D 21
+op 23 00000000612cf1a1 E 1 remove X 22
+op 24 00000000ff646b52 D 1 accept 22 22
+op 25 000000009d9be503 D 1 unmute X 24,23
+op 26 000000003bd35eb4 D 2 offer O 25
+op 27 00000000da0ad865 D 1 remove Y 26
+op 28 0000000078425216 O 1 accept 26 26
+came 10 8 6 12 16 18 21 24 28
+is owners=O,E,O,E,O,E,D,O people=D:admin,E:admin,O:owner,X:member,Y:member,Z:member add=admins write=all
+stands 1 2 3 4 13 25
+case reference 1
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 e18181ea1bb6880b O 1 add E 0
+op 2 31f8bb1f70931f7e O 1 add A 1
+op 3 5a84e331ccce49b5 O 1 add B 2
+op 4 c2ab96ae36b5221d O 1 add D 3
+op 5 39ec43cfab02b6b1 O 1 promote A 4
+op 6 f5a0d0b466a53bf8 E 1 add O 4
+op 7 6280278f84c6c4af O 1 promote B 5
+op 8 c0ed3e7070de6606 O 2 devices 1 5
+op 9 7a8acb1a0fe12bb9 O 1 promote D 7
+op 10 7e3b0d603bfac85b E 1 demote D 6,7
+op 11 716ba18d0b983184 E 1 unmute A 10
+op 12 f8f656afe35aabe6 C 1 promote D 10
+op 13 6df888459ad44e55 E 1 remove O 11,12
+is owners=O people=A:admin,B:member,D:member,E:member,O:owner add=admins write=all timer=0
+stands 1 2 3 4 5
+case reference 2
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 6527f2fad7398fc9 O 1 add E 1
+op 3 08812d4fcce9428c O 1 add B 2
+op 4 1a2cf5e565d74505 B 1 remove E 2
+op 5 3f5fa8603fa0dcda O 1 profile name,picture 1,2
+op 6 51a1e2796213eaff O 1 profile name,picture 4
+op 7 a7940fb2966ee16b O 1 add D 3
+op 8 ceeee192626927d6 D 2 leave - 3
+op 9 881483ae575c71f4 A 1 policy add=admins,write=admins 2,8
+op 10 95d3049551e3076c O 1 policy add=all 7
+op 11 11ddd22a2e072168 O 1 offer D 10
+op 12 c102c7b964d54d77 O 1 profile description 10
+op 13 16ee471db65eb607 D 2 accept 11 11,8
+op 14 31101f1a76c75404 O 2 leave - 11
+op 15 5103537f490fa518 O 2 policy write=all 11
+op 16 acaaa32c17730dc5 B 1 remove A 11
+op 17 e64c8b3321020f28 B 1 promote O 14
+op 18 ec2784b99d7dc241 O 1 profile description 7,17
+came 13
+is owners=O,D people=A:member,B:member,D:owner,E:member,O:admin add=all write=all timer=0
+stands 1 2 3 7 10
+case reference 3
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 e18181ea1bb6880b O 1 add E 0
+op 2 5864751afec13db6 O 1 add B 1
+op 3 5cec23aa919a8e86 O 1 add D 2
+op 4 70551b8f603db739 O 1 add C 3
+op 5 46f88520d1e44821 O 1 promote B 4
+op 6 d2b7a0de3fcc59c2 O 1 leave - 4
+op 7 3a1e29db45dea1e0 O 1 promote E 6
+op 8 ee699b871e9b81d4 O 1 policy add=all 5
+op 9 25292e248050fd68 C 1 promote A 7
+op 10 cf45eef341ecd18b O 2 offer D 7
+op 11 ed5c2f118eeff3f6 O 2 unmute B 8
+op 12 1a98fa97ff3369af D 2 accept 10 10,9
+op 13 fca2cc7c01785394 D 1 devices 2 11
+came 12
+is owners=O,D people=B:member,C:member,D:owner,E:admin,O:admin add=admins write=all timer=0
+stands 1 2 3 4 7
+case reference 4
+cap 4
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 49772ac0c7d4402c O 1 add C 0
+op 2 138f037e0e0967ad O 1 add A 1
+op 3 e1c68fcc51100a5e O 1 add E 2
+op 4 598086b34dce583b O 1 add B 3
+op 5 cf4a9b2f090d620a O 1 unmute C 3
+op 6 a7c48ef6c0d8267e O 1 promote A 4
+op 7 329102add8188701 B 1 unmute E 6
+op 8 c7e9e54b048a23a5 O 1 promote B 6
+op 9 655a483f3a8b20c4 E 1 remove A 8
+op 10 69ff0003753ed6d0 O 1 policy add=all 8
+op 11 719fd9b1d64eb782 O 1 leave - 7,5
+op 12 d54a27985cf6448f A 2 mute O 7
+op 13 ddd7695823132a2e B 1 promote C 7,9
+op 14 fce668c8f4863ec8 O 1 offer C 11
+is owners=O people=A:admin,B:admin,C:member,O:owner add=all write=all timer=0
+stands 1 2 3 4 5 6 8 10 13
+case reference 5
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 49772ac0c7d4402c O 1 add C 0
+op 2 ee9d095a2e4fb590 O 1 add E 1
+op 3 170e4db86899923c O 1 add D 2
+op 4 4358a0c0c624e15f O 2 policy add=all 2
+op 5 584333d4867cd781 D 2 unmute C 3
+op 6 6ae4a181d9f48f8c O 1 add A 3
+op 7 8d4b3e9995d3e009 O 1 policy add=all 6
+op 8 a4e25374ded893ab O 2 offer E 6
+op 9 b0780590aa60e418 E 1 accept 8 8
+op 10 d3c73ce0567381cc B 1 demote C 8,4
+op 11 347e48f3a2dfcf38 E 1 add O 7,9
+op 12 d6117b59502b607d A 1 profile name 10
+op 13 283a3533b49d444c A 1 policy add=all,write=all 7,11
+op 14 a18634426435cc2e E 1 remove A 11
+op 15 8195cec015a1b10f E 1 accept 8 14
+op 16 cece4d53edaabbfb D 2 promote O 14
+op 17 eb300ba8f732301f A 1 policy add=all,write=all 13
+op 18 4421cafe03a87883 E 1 policy add=all 15,4
+op 19 96a98fe20953a2fd O 2 profile name 16
+came 9 15
+is owners=O,E people=C:member,D:member,E:owner,O:admin add=all write=all timer=0 name=19
+stands 1 2 3 6 11 14 18 19
+case reference 6
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 e38ab0ca1cec4eea O 1 add D 1
+op 3 8cb08ca550fe61cf A 2 promote B 2
+op 4 ace34f19ab0ce248 A 1 policy add=all 2
+op 5 b1b38816fd74b060 O 1 add B 2
+op 6 13bd5bcf3d7d3871 O 1 add E 5
+op 7 1f1df5323427e832 A 1 devices 2 4
+op 8 274f3976c119f46d A 2 add E 3
+op 9 c10eae2a744373d5 B 1 remove D 3
+op 10 ce6e05f6cbf1bbfd E 1 promote O 5
+op 11 2b504322c7d69ac3 D 1 unmute B 9
+op 12 cc35837de68434ac O 1 promote A 6
+op 13 d10bad7e0edca5f8 O 2 policy add=admins 9
+op 14 f0df2a62cfa05232 A 2 remove E 8
+op 15 94a4017b82136be5 A 1 policy add=admins,write=admins 13
+op 16 d57811d8f4a8d7bb D 1 unmute O 11,13
+op 17 dc435852b6a18e04 B 1 policy add=admins,write=admins 11
+op 18 e1592238093984e7 A 1 policy write=admins 12
+op 19 7592a774c19f4410 B 1 policy add=all,write=admins 18
+op 20 8b31970b70ba155f B 1 profile name 17,6
+op 21 9d8933e88129ebff A 1 profile name,picture 20
+is owners=O people=A:admin,B:member,D:member,E:member,O:owner add=admins write=admins timer=0
+stands 1 2 5 6 12 13 18
+case reference 7
+cap 4
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 84ec8896a0177b65 O 1 add B 0
+op 2 8690721fc14c7a3b O 1 add D 1
+op 3 0dc977216eb63e65 O 1 add C 2
+op 4 62173e1632b0f36c O 1 add A 3
+op 5 0a4c9c81cd6d79fa B 1 promote D 4
+op 6 5933e5fee11568d7 O 1 promote A 4
+op 7 e646e04845af5055 D 1 profile description 4
+op 8 b1e2614670eed205 O 1 offer A 6
+op 9 ed8d1fb0b068c9b5 O 1 promote B 6
+op 10 30725a4a2f4fb920 D 1 timer 3600 6,8
+op 11 caf7f8236c62febb O 1 policy add=all 9
+op 12 01ed5aaafa6db9e4 O 1 leave - 8,11
+op 13 ff7f6db865ee5d89 O 1 offer D 11
+op 14 42cba7bede71d618 O 2 offer A 13
+op 15 94fee38f552a790b D 1 policy add=admins,write=admins 13
+op 16 ee836094b0c50a48 O 1 offer A 12
+op 17 0cb987cb5c197689 O 2 offer A 12,14
+op 18 5d2760bc82e51eb2 D 1 policy add=all,write=admins 14
+op 19 0fa6ac9a6c4b8cce A 1 devices 2 17
+op 20 24744dd28380aa6d B 1 policy add=all 17
+is owners=O people=A:admin,B:admin,D:member,O:owner add=all write=all timer=0
+stands 1 2 3 4 6 9 11 20
+case reference 8
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 49772ac0c7d4402c O 1 add C 0
+op 2 43891d8fa58e4209 O 1 add D 1
+op 3 f660ca0bbe64e5b0 O 1 add A 2
+op 4 5c59827b62c1062f O 1 add E 3
+op 5 5eecb59286a050b9 D 1 add E 3
+op 6 78200aa9bf5c76e9 A 1 remove D 4
+op 7 7fedf82135b3b534 D 1 profile name 4
+op 8 932f821b988c6f8e O 1 promote B 4
+op 9 60579a9c8a2ec836 C 1 unmute A 8,6
+op 10 b29a66e79ed19aa1 B 1 remove D 6
+op 11 de365c2cac2e060a O 1 policy add=all 8
+op 12 2b43de9413e7b485 O 1 profile name 11
+op 13 4d9d6cfa4ee7d027 C 1 unmute O 9
+op 14 96bec8778365935d O 1 promote D 11
+op 15 bd2ec4fd764c74dd D 1 profile name 10
+op 16 c84baed1e87aec1c O 1 offer D 14
+op 17 9d6565c107a5bf1e O 2 timer 7200 14,16
+is owners=O people=A:member,B:admin,C:member,D:admin,E:member,O:owner add=all write=all timer=7200 name=12
+stands 1 2 3 4 8 11 12 14 17
+case reference 9
+cap 4
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 e18181ea1bb6880b O 1 add E 0
+op 2 631d7111bb7347b5 O 2 policy write=all 1
+op 3 73bbab70cba361c3 O 1 add C 1
+op 4 92a7d5544b3e7396 A 1 demote B 3
+op 5 b8f6187ffbe2b2fe O 1 add B 3
+op 6 167d8289975f4ff5 B 1 remove E 4
+op 7 8dbd031492090c20 O 1 add A 5
+op 8 eb99002fd743694a D 1 profile description 5
+op 9 9c060949bf34e4c5 A 1 profile name 8
+op 10 b449c4409f86799a O 1 promote A 7
+op 11 2e9b181918b8a4cf O 1 policy add=all 10
+op 12 6524677212e9cb1c O 1 offer D 11
+op 13 438fcf7eb6ca2d26 D 1 accept 12 4,12
+op 14 6a16b6e783ceffd5 B 1 policy write=all 12
+op 15 15fdf058cb670b09 D 1 promote A 13
+op 16 1d8aa6ed3eab7f95 A 2 devices 1 13
+op 17 45fd04c2552e1bfb D 2 offer O 13
+op 18 6733163bbc0bd2e8 D 1 accept 12 15
+op 19 bb3ecebb9435bd23 E 1 mute C 15
+came 13 18
+is owners=O,D people=A:admin,D:owner,E:member,O:admin add=all write=all timer=0
+stands 1 3 5 7 10 11 15
+case reference 10
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 e38ab0ca1cec4eea O 1 add D 1
+op 3 38382efd65145152 B 1 leave - 2
+op 4 b1b38816fd74b060 O 1 add B 2
+op 5 13bd5bcf3d7d3871 O 1 add E 4
+op 6 14c2d59b6c53174b A 1 unmute O 4
+op 7 371fa4316980d281 D 1 timer 60 4,1
+op 8 725f86862e0abdfd D 2 remove O 3
+op 9 7c2ceeafe84f3dd0 O 2 leave - 4
+op 10 83e2e8c05fccf268 E 1 remove O 4
+op 11 5cf9d28327a57a11 A 1 leave - 6
+op 12 cc35837de68434ac O 1 promote A 5
+op 13 28ed08d31e4d8c5d D 1 policy add=admins,write=admins 11
+op 14 b04e72dc999c007a A 1 promote D 11
+op 15 fb171128467db08c O 2 promote B 12
+op 16 c612d8c07adcf9e9 D 1 demote O 15
+op 17 f216dc1ed7e0afc9 E 1 promote O 16
+is owners=O people=D:member,E:member,O:owner add=admins write=all timer=0
+stands 1 2 4 5 12 15
+case reference 11
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 e18181ea1bb6880b O 1 add E 0
+op 2 ea5554eda3c0ed53 O 1 add D 1
+op 3 06789b4a5e35efda O 1 add B 2
+op 4 273051e470684e9c A 2 leave - 2
+op 5 187969739c5db13b O 1 profile name 3
+op 6 f91523a4294fccc8 O 1 add A 3
+op 7 fbd4d5d61c1485c5 E 1 policy add=admins 3
+op 8 26348e711b4d96b0 O 2 unmute E 6
+op 9 af1e11ce101409f7 O 1 promote A 6
+op 10 bb19dbe118b8dd11 D 1 mute O 7
+op 11 15b1deb4f08c25fa D 1 profile name,picture 9
+op 12 5dc704239d05ba70 O 1 add E 9
+op 13 dcf91be3b250a882 D 1 devices 2 10,4
+op 14 e7bd388c6f267dac O 1 promote B 9
+op 15 0572213c3ac92eaf O 1 offer D 12
+op 16 7ec0ac2555abba72 O 2 policy add=all 14
+op 17 f198ceff480cc745 O 1 remove B 15
+is owners=O people=D:member,E:member,O:owner add=all write=all timer=0 name=5
+stands 1 2 3 5 6 8 9 12 14 16 17
+case reference 12
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 49772ac0c7d4402c O 1 add C 0
+op 2 1256ac89a5591a7f O 2 offer E 1
+op 3 ee9d095a2e4fb590 O 1 add E 1
+op 4 311d0bd77f6c1d65 O 1 add A 3
+op 5 e90a9b02131f4864 E 1 demote A 3
+op 6 9e5db5c8878edc91 O 1 add B 4
+op 7 3f207b5891056ef7 O 1 promote A 6
+op 8 488c372d3db0dba8 O 1 promote B 7
+op 9 7c764c7aa2e23239 E 1 accept 2 7,2
+op 10 022675fa8a711a9d E 1 accept 2 9
+op 11 c93c2d9484d54336 O 1 policy add=all 8
+op 12 0b0a54d69ec9852d D 1 leave - 11
+op 13 42df6ca2c26cb5b5 E 1 accept 2 2,11,5
+op 14 d9ad6647bbb55060 E 1 mute O 11
+op 15 41092c80bcfa1b54 C 1 leave - 12
+op 16 8fa40d1b5cbf80b9 E 1 accept 2 2,14
+came 9 10 13 16
+is owners=O,E people=E:owner,O:admin add=admins write=all timer=0
+stands 1
+case reference 13
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 49772ac0c7d4402c O 1 add C 0
+op 2 efa92796eba0807d O 1 add B 1
+op 3 67e3e4d1c9cef226 O 2 profile name,picture 2
+op 4 84ba10b37a400201 O 1 add E 2
+op 5 0fce4b92452cbd09 O 2 unmute C 4
+op 6 2bd95cc7a23e60c4 O 1 add A 4
+op 7 2d45d2929660cc94 O 2 devices 1 4
+op 8 ee19e141cb4b17b1 A 1 demote C 4
+op 9 0d24766d06009516 O 1 promote A 6
+op 10 16eea6db642a33bd B 1 add E 8
+op 11 1a0669e518cefb45 D 1 policy add=admins,write=admins 5
+op 12 4bd7d2b2f8aa382c C 1 remove E 9
+op 13 1dd6052804f996ed E 1 remove B 12,7
+op 14 ea5414519c017f65 C 1 promote E 12
+op 15 80c9e075e1c7b109 O 1 offer B 13
+op 16 a4f634fe2c4ae7cd O 1 profile description 13
+op 17 bb29cb1628bdade9 B 1 profile name 15
+is owners=O people=B:member,C:member,E:member,O:owner add=admins write=all timer=0 name=3 picture=3
+stands 1 2 3 4 5
+case reference 14
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 e18181ea1bb6880b O 1 add E 0
+op 2 49401f935c0fdb1d O 2 remove A 1
+op 3 5864751afec13db6 O 1 add B 1
+op 4 0f21701629f9162a B 1 leave - 2
+op 5 284b0716ba9387a4 D 2 demote O 3
+op 6 5cec23aa919a8e86 O 1 add D 3
+op 7 6dca3abea613786d D 2 unmute O 6
+op 8 70551b8f603db739 O 1 add C 6
+op 9 044022cba7d9cb95 O 1 promote A 8
+op 10 c832878ec1570ea9 O 1 promote B 9
+op 11 0731e9f7a591ef5d O 1 remove E 10,7
+op 12 39c1cc2e1714b923 C 1 promote B 10
+op 13 3b30a2d0fc6d3527 C 1 policy add=all 12
+op 14 76165dbddeab28a1 D 1 policy add=all,write=admins 12
+op 15 7815ee6fbe109af6 O 1 profile description 13
+is owners=O people=C:member,D:member,O:owner add=admins write=all timer=0 description=15
+stands 1 2 3 6 8 9 10 11 15
+case reference 15
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 6527f2fad7398fc9 O 1 add E 1
+op 3 2302e2966efef170 O 1 add D 2
+op 4 fba6fc25142a365f A 1 unmute D 2
+op 5 ade2adfb1b74506b O 1 add C 3
+op 6 28b73a908697c9be C 1 demote D 4,5
+op 7 48857a42882fa0d3 O 2 unmute C 5
+op 8 de3b46f77abd8da3 O 1 promote A 5
+op 9 15b114576515aff5 O 2 mute A 7,8
+op 10 18b02b116300f459 A 1 demote O 7,8
+op 11 2485cf764480bb57 D 1 profile name 6
+op 12 a17a94fe64be6526 D 1 policy write=all 8
+op 13 52e05a2c479a6a66 D 1 profile description 1,11
+op 14 5811c59e8d9470ba O 2 unmute D 9
+op 15 8a1a10e806c2785b O 1 timer 3600 9
+op 16 b615fbe48d9a8f82 A 1 demote D 10
+op 17 06471170d0f653c7 O 1 policy write=all 16
+op 18 4d5cee1dbc64e70f A 1 profile description 7,15
+is owners=O people=A:admin/muted,C:member,D:member,E:member,O:owner add=admins write=all timer=3600 description=18
+stands 1 2 3 5 7 8 9 14 15 17 18
+case reference 16
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 21678da6822f0e33 B 1 remove D 1
+op 3 f19a7ff7ffae2cab O 1 add E 1
+op 4 4dc0703f4902b556 O 1 add B 3
+op 5 50bf3bc531efe123 O 1 add C 4
+op 6 665a0b45ba10035c O 1 promote A 5
+op 7 226cb9e8646ec459 O 1 promote B 6
+op 8 30bf158a2aedb544 B 1 profile name 6,4
+op 9 4c67b43784e05e1f O 1 promote C 6
+op 10 e9f029f64860246f O 1 remove D 6
+op 11 5729c050faa9c8af E 1 add B 9,2
+op 12 83c5081b61a5aa06 O 2 offer A 9
+op 13 8512b30fec4bc1aa D 1 policy add=admins,write=admins 10
+op 14 8b494ef3c62ed570 C 1 promote B 7
+op 15 97b2eb547bb358f5 A 2 remove C 14
+op 16 d1659c6aea4f4b05 O 2 demote A 12
+op 17 fa876705fb3769b7 B 1 leave - 15,2
+is owners=O people=A:member,C:admin,E:member,O:owner add=admins write=all timer=0
+stands 1 3 4 5 6 7 9 10 16
+case reference 17
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 8a8f3d4a0769f0b4 B 1 policy add=all 1
+op 3 ff638cea4b07efb2 O 1 add C 1
+op 4 46d3b4a38704cec1 O 1 offer E 3
+op 5 7f96f04ccf97f8e2 O 1 add B 3
+op 6 38d7077bc686a28b O 1 add E 5
+op 7 d8013339abee32ad O 1 offer E 4
+op 8 b1657ab6bc7717ca O 1 promote A 6
+op 9 bb31855c7244ba43 A 1 policy add=all,write=admins 7
+op 10 d863a76b0eccae88 A 2 unmute D 6
+op 11 43eedcf2f907611e A 2 unmute O 10
+op 12 4c60636266cdafcf D 1 timer 60 11
+op 13 8ce8f263384d1915 A 2 add C 11
+op 14 fd7bc1297d98113d A 1 policy write=admins 11
+op 15 61ff3bfa9c0a39e2 E 1 promote O 13
+op 16 afc0daf20262d5b4 A 2 mute O 13,2
+op 17 fe07a5f67359e601 A 1 policy add=admins 13
+op 18 0d79db67b8e4ddf0 O 2 profile name 9,16
+op 19 853c62f9957a179e O 2 mute A 8,16
+is owners=O people=A:admin/muted,B:member,C:member,D:member,E:member,O:owner add=admins write=all timer=0 name=18
+stands 1 3 5 6 8 18 19
+case reference 18
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 e38ab0ca1cec4eea O 1 add D 1
+op 3 b1b38816fd74b060 O 1 add B 2
+op 4 dc2195ebc42888d7 B 1 promote O 2
+op 5 13bd5bcf3d7d3871 O 1 add E 3
+op 6 3fbde9d859ee46bc O 2 offer D 4
+op 7 07c992b271330405 D 2 accept 6 6,5
+op 8 32edb9278957a47a O 2 unmute E 6
+op 9 cc35837de68434ac O 1 promote A 5
+op 10 e901a93d9b2a1a5e A 1 remove D 8
+op 11 fa8401e04bd13f08 O 1 promote B 9
+op 12 b0119ed97656cd76 O 1 devices 2 11
+op 13 c6c259adcc4de3ea D 2 offer A 7,10
+came 7
+is owners=O,D people=A:member,D:owner,O:admin add=admins write=all timer=0
+stands 1 2
+case reference 19
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 6527f2fad7398fc9 O 1 add E 1
+op 3 dca0d576fb514070 O 2 offer C 1
+op 4 15363900394b67a8 O 1 add C 2
+op 5 ce4636d819ede7c8 C 1 unmute E 2
+op 6 0dd7c62d74f3c3c8 B 1 policy add=admins,write=all 4
+op 7 306dc36cd143e7aa O 1 add D 4
+op 8 5c58083fae935753 A 2 demote E 4
+op 9 c016a3be08cfa33c O 1 policy add=admins,write=all 5
+op 10 e90d0fbf3394b154 A 2 promote O 4
+op 11 113c4a9d59cdafa3 O 1 promote A 7
+op 12 2024b126c7858d16 B 1 profile description 8
+op 13 2edebb791c2c1d89 O 2 policy write=admins 6
+op 14 32337ef70ce37dce A 1 profile description 12,7
+op 15 929c7aa6bd7e6329 O 1 policy add=all 11
+op 16 e84f78b04e7c711c O 1 offer A 11
+op 17 ef84a4eaeb349d06 A 1 profile name 11
+op 18 efe9c9e4a6ef3835 O 1 remove D 11
+op 19 1b81f68dcce31fbf A 2 leave - 8,16
+op 20 5d5131ed5bf9ebd2 A 1 mute D 16
+op 21 4f506aacaf956dfa A 1 accept 16 20,5
+op 22 8b427c88304b4f52 A 2 remove O 19,21
+came 21
+is owners=O,A people=A:owner,C:member,D:member/muted,E:member add=admins write=all timer=0 name=17
+stands 1 2 4 7 11 17 20 22
+case reference 20
+cap 4
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 84ec8896a0177b65 O 1 add B 0
+op 2 0e1d56af84d76904 O 1 add C 1
+op 3 246965de003cfabd O 2 policy add=all 1
+op 4 3c0b9e643d3511d5 A 1 timer 60 1
+op 5 65302ff0a6e05877 O 1 add D 2
+op 6 c870072d017cffd2 O 2 promote D 3
+op 7 631cb911d62a1778 B 1 leave - 5
+op 8 6b85ff0a94753bdc B 1 profile description 6
+op 9 90e9a23e17184158 D 2 remove C 5
+op 10 bed9bbb3df1fa553 O 1 add A 5
+op 11 abcf81205750633d O 1 promote B 10
+op 12 e3135a8d62ae0244 O 1 profile name,picture 10
+op 13 ef580e6979f917f3 O 2 devices 1 7,6
+op 14 fab19097e300bbe0 O 2 profile description 7
+op 15 2d0d1eba0a93974b C 1 policy add=all 11
+op 16 34662ce2216fcd1b O 1 policy add=all 11
+op 17 813da6ae5d40f5e4 O 1 promote D 16
+op 18 6ab7619f11b36165 C 1 remove E 17
+op 19 c5255e4598aaee6e O 1 unmute C 17
+op 20 68e15158663b4b03 A 1 leave - 19
+is owners=O people=C:member,D:admin,O:owner add=all write=all timer=0 description=14
+stands 1 2 3 5 6 14
+case reference 21
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 f19a7ff7ffae2cab O 1 add E 1
+op 3 2470cc67c345e98f O 2 policy add=admins,write=admins 2
+op 4 5ca242578c18c9a5 A 1 promote E 2
+op 5 5e36a2b6b0c60c29 O 1 remove C 2
+op 6 f22c08a65f79b85e O 1 add C 2
+op 7 d53f2cfb6ce954b2 A 1 demote O 4
+op 8 d80c7a4533ee64b0 O 1 add B 6
+op 9 fd63f6426a65d768 A 1 profile name,picture 6
+op 10 3029ea154a0c7a6d O 2 offer C 7
+op 11 babbcf731391dd96 O 1 promote A 8
+op 12 7bd3a571aa09ba3b O 1 promote B 11
+op 13 bb1c14ac0c956589 B 1 leave - 12
+op 14 efcf9260ee3a6f9c A 2 remove O 13
+op 15 1569c806e5d4178e A 2 remove E 10,14
+op 16 b4b86b3749dd7bd0 D 1 timer 3600 14
+op 17 fe6cf1ffd9f1c6e6 B 1 policy add=admins,write=admins 16
+is owners=O people=A:admin,D:member,O:owner add=admins write=admins timer=0
+stands 1 2 3 5 6 8 11 12 15
+case reference 22
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 84ec8896a0177b65 O 1 add B 0
+op 2 8b285f924e2e6ba6 O 1 add A 1
+op 3 93ff4029fcd1cd9a E 1 leave - 1
+op 4 5a9546b6c59c5847 A 2 devices 1 2
+op 5 d9dd01ac17b786ec O 1 add C 2
+op 6 e07216a587a97a31 O 1 add E 5
+op 7 fab3fb46d8353758 O 1 promote A 6
+op 8 14963fe419651462 C 1 promote A 7
+op 9 15d50cdae9e500e4 D 1 unmute C 7
+op 10 4ae4c5aeb6679232 O 1 promote B 7
+op 11 0af884c8796a48b3 O 1 offer D 10,3
+op 12 7792489affd7e5dc A 2 policy add=all 10
+op 13 ef16d92b5e614ac4 O 2 remove B 10
+is owners=O people=A:admin,C:member,O:owner add=all write=all timer=0
+stands 1 2 5 6 7 10 12 13
+case reference 23
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 6527f2fad7398fc9 O 1 add E 1
+op 3 c3b325ca4a413b5e B 1 timer 7200 1
+op 4 15363900394b67a8 O 1 add C 2
+op 5 f68438cd2067b253 B 1 leave - 2
+op 6 b4c5f9846e81f2f8 E 1 leave - 4
+op 7 dac50b04998de187 O 1 add B 4
+op 8 4ad16b03ee2276eb O 2 offer E 7
+op 9 dfbaaecef9bffc74 A 2 remove O 7
+op 10 e37b4b963f4daa16 O 1 promote A 7
+op 11 1d858ca72f591565 O 1 promote B 10
+op 12 a07ecebfaa1e9a15 O 2 policy add=all 5,8
+op 13 c124132171c63e8a O 1 policy add=admins 10
+op 14 61380fe71b59d9e1 O 1 offer A 13,6
+op 15 6a4568bd22ea5ed2 C 1 add A 13
+op 16 c076a5aef1ce9e83 O 1 policy add=all 11
+op 17 8f82e8ac3368223e D 1 policy write=all 15,11
+op 18 e8e2404b9a707340 E 1 demote A 14
+is owners=O people=A:admin,C:member,O:owner add=admins write=all timer=0
+stands 1 2 4 7 10 11 12 13 16
+case reference 24
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 fe86d9d1cfe3eb91 O 1 add B 1
+op 3 126262b7409f4d13 O 1 add A 2
+op 4 d402c5a072e40a93 O 1 add C 3
+op 5 d321126578587ab2 O 1 promote A 4
+op 6 2c76080eac65f4ba O 1 policy add=all 5
+op 7 56eb2f9e7e5f3862 O 2 offer A 6
+op 8 997d50c094ffc320 O 2 demote A 6
+op 9 f0eff7fa709a2bce O 1 remove C 6
+op 10 33744609064b1aef O 1 offer D 9
+op 11 430937b4baf921a2 B 1 leave - 7
+op 12 f678edeae99cfd06 O 2 policy add=admins 7
+op 13 b7898a2d5fc793aa A 2 leave - 12
+op 14 4c115b4cb1e542d9 D 1 accept 10 13,10
+op 15 7da69acfee7fbe9b D 2 promote O 13
+op 16 00548cd11bff9ddc O 2 unmute B 15
+came 14
+is owners=O,D people=D:owner,O:admin add=all write=all timer=0
+stands 1 2 3 4 5 6 9
+case reference 25
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 33340b2408ad57b1 O 1 add B 1
+op 3 d43a37ab21a79552 O 1 add D 2
+op 4 dfa167b17a8b2d74 C 1 offer C 2
+op 5 744973d670e8f3e6 B 1 unmute O 4
+op 6 780e2cfa88111a08 O 1 add C 3
+op 7 a0aa9173e0a891d2 O 2 devices 1 3
+op 8 5372a4578998a81d E 1 offer A 6
+op 9 acc72f59116f675a O 1 promote A 6
+op 10 13baf8eaab5e61c3 A 2 promote O 8
+op 11 9510e1e61bfca4a8 A 1 remove C 9
+op 12 9cbf85083b452741 O 1 policy add=all 9
+op 13 6bbeeb321e04e230 O 2 offer E 11
+op 14 7d5105165cf002f8 O 1 profile name,picture 2,10
+op 15 9a64701062740a39 C 1 accept 4 4,10
+op 16 583257de3be376e3 C 1 accept 4 15
+op 17 c782e4272dcabf11 B 1 policy add=all,write=admins 13
+came 15 16
+is owners=O people=A:member,B:member,D:member,O:owner add=admins write=all timer=0
+stands 1 2 3
+case reference 26
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 84ec8896a0177b65 O 1 add B 0
+op 2 c24d8edfee06e883 O 1 add E 1
+op 3 c29fe37ea3c687c2 A 2 mute D 2
+op 4 d91f2904de7f6c35 O 2 offer A 2
+op 5 f42abce36c2f6b7a O 1 add D 2
+op 6 843be55ec9873425 O 2 offer E 5
+op 7 a18d5a02ed96965d O 1 add A 5
+op 8 a33d6828149e1ab6 C 1 offer A 3
+op 9 635a1288407fb75c B 1 offer E 7
+op 10 c7450836ebb1c4e5 O 2 leave - 6
+op 11 c8310ea7a9361dc5 A 1 add E 8
+op 12 d11aa2d893b3f552 O 1 promote A 7
+op 13 a1897fd1d1e2d131 E 1 accept 9 9
+op 14 ec1fcbf86df13977 E 1 policy add=admins 13
+op 15 6467d979a9307a17 E 1 promote D 14
+came 13
+is owners=O people=A:admin,B:member,D:member,E:member,O:owner add=admins write=all timer=0
+stands 1 2 5 7 12
+case reference 27
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 ff638cea4b07efb2 O 1 add C 1
+op 3 7f96f04ccf97f8e2 O 1 add B 2
+op 4 0023fca1e2d8c3aa O 2 demote D 3
+op 5 42a58d82025aaf7d D 1 offer B 3
+op 6 a57fe186b19860d4 O 1 add A 3
+op 7 2945cb0f2837bb0b B 1 promote D 6
+op 8 69f6416e83af600f O 2 leave - 4
+op 9 9b0df9296e67888d O 1 promote A 6
+op 10 27001bddbb6aec6b O 2 add A 8
+op 11 298ffbd03c5f2eb4 A 2 unmute O 8
+op 12 3d00b0fb097a450e O 1 promote B 9
+op 13 daa74b97971df788 B 1 accept 5 7,5
+op 14 86b3842ca60ebdbe C 1 demote A 12
+op 15 a7fab8c3d095e0ee D 1 unmute A 5,12
+op 16 fd81ad36cb101cce B 1 accept 5 13,10
+came 13 16
+is owners=O people=A:admin,B:admin,C:member,D:member,O:owner add=admins write=all timer=0
+stands 1 2 3 4 6 9 10 12
+case reference 28
+cap 4
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 84ec8896a0177b65 O 1 add B 0
+op 2 17a673fe635c09a3 O 1 offer A 1
+op 3 c24d8edfee06e883 O 1 add E 1
+op 4 d82ba448c248fd3f O 2 offer C 1
+op 5 00845b1056ba050f O 1 promote C 3
+op 6 666e05f29bd5a829 E 1 promote O 2
+op 7 870f5b2ea6f4d8d4 B 1 policy add=all,write=all 2
+op 8 a9ea514f7cdcd619 O 1 add A 3
+op 9 47d99c428a671ff1 O 1 add C 8
+op 10 e54390c284b884ec E 1 policy add=all 6
+op 11 e60f368a22bed494 O 2 profile name,picture 8
+op 12 ca79a8c45a3cc78d O 1 policy add=all 9
+op 13 f24112edff795fd9 C 1 offer E 9
+op 14 785fc9ef62ef92af A 1 policy write=all 13
+op 15 bf80a4085a5e5e11 B 1 offer D 12
+op 16 de76334dcace10dc A 1 profile name 15
+op 17 d54ffa4b2b4f516d B 1 policy add=admins,write=admins 16,15
+op 18 b23babf8e21bbeba D 1 policy write=all 17
+is owners=O people=B:member,C:admin,E:member,O:owner add=all write=all timer=0 name=11 picture=11
+stands 1 3 5 8 9 11 12
+case reference 29
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 3312060491701122 O 1 offer D 1
+op 3 c4c416979ffc420e O 1 add C 1
+op 4 dca0d576fb514070 O 2 offer C 1
+op 5 b6e6e5732c76ea97 O 1 add D 3
+op 6 3df5458944ef9adf O 1 add B 5
+op 7 6fb70f77bf6ba7c6 O 2 promote B 5
+op 8 8165466b5d018000 C 1 promote O 5
+op 9 20827cefaf2c3b37 B 1 leave - 6
+op 10 a965f0851837ad62 C 1 demote D 8
+op 11 da818d1d56705390 O 1 promote A 6
+op 12 43bb02a614b5dadc O 1 add A 11
+op 13 955545862f3df5a6 O 1 policy add=all 11
+op 14 06b8f1117c47549b O 1 offer D 12
+op 15 cdf841fc12e93021 A 2 promote B 4,13
+op 16 81164bc347d719d0 O 1 remove A 14
+is owners=O people=C:member,D:member,O:owner add=all write=all timer=0
+stands 1 3 5 6 7 11 12 13 16
+case reference 30
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 49772ac0c7d4402c O 1 add C 0
+op 2 138f037e0e0967ad O 1 add A 1
+op 3 298d4a9408bf330e B 1 policy add=all,write=admins 1
+op 4 36340d9318562ee7 O 1 offer B 1
+op 5 a5b3e3624c83b156 O 1 policy add=admins 4
+op 6 e1c68fcc51100a5e O 1 add E 2
+op 7 3732754dec64edb1 O 1 promote B 5
+op 8 5d18cab76194d45b O 1 add D 6
+op 9 dd4f35ae102b2557 O 2 timer 3600 5
+op 10 d30169e118910fab O 1 promote B 8
+op 11 c327740967b8af10 B 1 remove C 10
+op 12 c4d7ffc78aff870a O 2 promote A 10
+op 13 c6a8867e023fef70 O 1 policy add=all 10
+op 14 02a0018e0c3c3f95 D 1 timer 7200 8,13
+op 15 4c7e240ed8a703a4 C 1 promote O 13
+op 16 66b79abfea30bb91 B 1 leave - 11,12
+op 17 bfab782a5be87591 O 2 leave - 12,4
+op 18 2ae5e86a17580914 O 1 profile name,picture 3,16
+op 19 386eeebf08371192 C 1 policy add=admins 15
+op 20 9c54369392391984 B 1 accept 4 17,16
+op 21 88e6425af533bc57 O 2 profile description 19
+op 22 98b1d4be30aec64d O 2 profile name,picture 19
+came 20
+is owners=O,B people=B:owner,C:member,O:admin add=admins write=all timer=0
+stands 1
+case reference 31
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 496320003093b8b5 O 1 add A 1
+op 3 9b522b255168f2a4 O 1 add B 2
+op 4 34ae3fa4fe3af3b4 O 1 add A 3
+op 5 44df6580a2305062 O 1 add E 3
+op 6 87475020f56816d2 O 1 profile name,picture 3
+op 7 62e9268a69ed47e1 O 1 promote D 4
+op 8 b0378a8d07fcba2c O 1 promote B 5
+op 9 bb972d719545cc3f O 1 timer 3600 4
+op 10 3ee9ecaa8bd02633 O 1 policy add=all 8
+op 11 77aaffe9f6607d5b O 1 remove D 8
+op 12 99c7afd91568ae71 A 1 mute B 8
+op 13 759c6db461b0c94b D 1 devices 2 12
+op 14 de4423bb8d856eab O 1 promote E 10
+op 15 53d33dc93b88e6e4 A 1 unmute O 13,4
+is owners=O people=A:member,B:admin,E:admin,O:owner add=all write=all timer=3600 name=6 picture=6
+stands 1 2 3 4 5 6 7 8 9 10 11 14
+case reference 32
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 84ec8896a0177b65 O 1 add B 0
+op 2 c24d8edfee06e883 O 1 add E 1
+op 3 f42abce36c2f6b7a O 1 add D 2
+op 4 a18d5a02ed96965d O 1 add A 3
+op 5 90c19df12b0574c0 O 2 profile name,picture 1,4
+op 6 a6e21b6254c777f2 O 1 offer A 4
+op 7 d11aa2d893b3f552 O 1 promote A 4
+op 8 092810178e5294a9 O 2 offer E 7
+op 9 1cc12309e789e5b1 O 1 offer B 7,6
+op 10 4814b7a36292d227 O 1 policy add=all 7
+op 11 5b68883f664e5fc7 E 1 leave - 7
+op 12 ac0ef056b93d82b8 D 1 profile description 6
+op 13 17fcfd3af98fb92e D 1 profile name,picture 8
+op 14 5fc53a1bd0901b55 B 1 accept 9 11,9
+op 15 8f14b94be92f0d15 O 1 timer 7200 8
+op 16 c45182661ad9d078 B 1 demote O 14
+op 17 40c17516ddc21bbf B 1 remove A 16
+op 18 64f020d6088a51e1 A 1 timer 7200 10,16
+op 19 424b79090199e883 O 1 timer 7200 17,16
+came 14
+is owners=O,B people=B:owner,D:member,O:member add=admins write=all timer=0
+stands 1 2 3 4 7 16 17
+case reference 33
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 84ec8896a0177b65 O 1 add B 0
+op 2 09e700b09f997926 E 1 demote A 1
+op 3 6b6d8b33c32c84f9 O 2 remove D 1
+op 4 c24d8edfee06e883 O 1 add E 1
+op 5 39a11557b414c71a E 1 leave - 2
+op 6 e7dd703553b116bf E 1 promote B 4
+op 7 f42abce36c2f6b7a O 1 add D 4
+op 8 413bf4601ccb8a73 C 1 remove E 7
+op 9 8d603f28851de2a1 O 1 add C 7
+op 10 5deac5b8cbf752dc E 1 promote D 6,8
+op 11 ff153b4d9982ec4c C 1 unmute O 9
+op 12 26aacc7de24667aa C 1 promote O 11
+op 13 47b2e377e14ea6ff C 1 promote O 10
+op 14 b4544edf7fd8db80 O 1 policy write=admins 10
+op 15 f744fadd8481c0a1 D 1 promote O 11
+op 16 44e75711a73d07a4 A 1 policy write=admins 1,15
+is owners=O people=B:member,C:member,O:owner add=admins write=admins timer=0
+stands 1 3 4 7 9 14
+case reference 34
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 49772ac0c7d4402c O 1 add C 0
+op 2 138f037e0e0967ad O 1 add A 1
+op 3 d65b30ed3c270a36 C 1 policy add=all 2
+op 4 fc0405398e45fb3f O 1 add D 2
+op 5 8d4c0e51b701c09e O 1 add E 4
+op 6 d083712b1cf2f834 O 2 policy add=admins 4
+op 7 dd2960dd2e661e55 C 1 promote E 4
+op 8 1b6aa87341c2616d O 1 promote B 5
+op 9 45903e4536863cf1 D 1 promote E 8
+op 10 4d9be8b8e0e514ef E 1 mute A 8
+op 11 99d0dfff790c9c4d O 1 unmute A 8
+op 12 e4b762e4477991da B 1 policy add=all 8
+op 13 0c3032965295dfc5 B 1 leave - 12
+op 14 1b2426a90722d641 O 1 devices 2 11
+op 15 cae7eb30f1b40777 D 1 leave - 9
+op 16 e1be3751c5f5782b O 1 profile description 9,10
+op 17 6c3a4c003157c39b B 1 timer 7200 16,11
+is owners=O people=A:member,C:member,E:member,O:owner add=all write=all timer=7200 description=16
+stands 1 2 4 5 8 11 12 16 17
+case reference 35
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 49772ac0c7d4402c O 1 add C 0
+op 2 619186ac7a2b6cb8 O 2 promote D 1
+op 3 76e93b739afa1d69 B 1 add O 1
+op 4 efa92796eba0807d O 1 add B 1
+op 5 577981aa02cf63c7 O 2 profile name,picture 3
+op 6 84ba10b37a400201 O 1 add E 4
+op 7 cdd80c1622778972 E 1 remove O 6
+op 8 f4944e1f7396b482 O 1 add D 6
+op 9 ff2469758c4c5fde D 1 offer C 2,6
+op 10 f1fbfe45eb515b3a O 1 promote B 8
+op 11 414d2d1b99a7d32f A 2 demote B 10
+op 12 c32b37744b69d146 D 2 remove E 10
+op 13 0570a1cdeec6c283 O 1 offer A 12
+op 14 613be97011098f0e C 1 unmute E 12
+op 15 6ad751c1f8bb72fe O 2 timer 3600 1,12
+op 16 351382b07fb2da8f A 1 accept 13 13
+op 17 4f82bb9d867a4d7a D 1 profile name,picture 14,9
+op 18 470eeee39af2cb23 A 1 remove E 16
+op 19 d9facbd8bc285e9c A 1 profile name,picture 4,16
+op 20 78327af7630e23ce A 1 profile name,picture 18
+op 21 9300a27d8e65618d B 1 policy write=all 19
+came 16
+is owners=O,A people=A:owner,B:admin,C:member,D:member,O:admin add=admins write=all timer=0 name=20 picture=20
+stands 1 4 6 8 10 18 19 20 21
+case reference 36
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 6527f2fad7398fc9 O 1 add E 1
+op 3 08812d4fcce9428c O 1 add B 2
+op 4 e7fff5a8d9b2fc84 A 1 promote E 2
+op 5 5bdbd82f84191f9d B 1 demote E 4
+op 6 7cb6995d75e82bd5 D 1 profile name,picture 1,3
+op 7 8dd5cf70c65ccdf2 O 2 profile description 4
+op 8 a7940fb2966ee16b O 1 add D 3
+op 9 5efb8dbc77435f44 O 1 promote A 8
+op 10 3b8f8fd6cf662ceb O 2 timer 3600 9
+op 11 498f9db4bbbab91c O 1 policy add=all 9
+op 12 e509e98f4a67ecd3 D 2 devices 1 5,9
+op 13 41635889ad6582f0 O 1 timer 7200 12,9
+op 14 d36e6741fc2a286b E 1 remove A 11
+op 15 da7b2dfeb72b043e O 2 leave - 11
+op 16 f9e87f3e9fc6cdb9 O 1 offer B 11
+op 17 4e57d3d1a5b580f5 B 1 profile name 14,2
+op 18 8f2278680e20d8dc E 1 leave - 14
+op 19 964bea97fcdbfbe8 O 1 unmute B 16
+op 20 05614416364e4a85 A 1 policy write=admins 19
+op 21 7e941406e62ba085 O 2 remove D 19,15
+is owners=O people=A:admin,B:member,O:owner add=all write=admins timer=3600 description=7
+stands 1 2 3 7 8 9 10 11 13 19 20 21
+case reference 37
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 e18181ea1bb6880b O 1 add E 0
+op 2 31f8bb1f70931f7e O 1 add A 1
+op 3 3cc178f09b7be376 B 1 demote A 1
+op 4 730634c3c960fde1 O 1 promote E 3
+op 5 a02ab4d0884fe357 O 1 add C 2
+op 6 2d406a1ae52c0184 A 1 add O 5
+op 7 8795da7f4dca7a91 O 1 add D 5
+op 8 fa4f3a93b7c259fd O 1 promote B 7
+op 9 a8685986e688143b O 2 add B 8
+op 10 e7ad92b945c86db5 O 2 offer A 8
+op 11 19867c223450e901 O 1 remove B 9
+op 12 7e1fd47de9d53e2d O 1 offer A 9
+op 13 f446ea5142d5716e O 2 offer E 10
+op 14 48a475e0384c232e D 1 promote A 11
+op 15 a3818803c071a749 O 1 promote C 3,12
+is owners=O people=A:member,C:admin,D:member,E:admin,O:owner add=admins write=all timer=0
+stands 1 2 4 5 7 8 9 11 15
+case reference 38
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 64d94e339753202c A 1 mute E 1
+op 3 f19a7ff7ffae2cab O 1 add E 1
+op 4 f22c08a65f79b85e O 1 add C 3
+op 5 ce8e7beef65f1d25 O 1 add A 4
+op 6 93a8668b808743b9 O 1 promote A 5
+op 7 23280ed9dd10e0f3 O 1 policy add=all 6
+op 8 8b02149e9a7fcc08 O 2 policy add=admins 6
+op 9 0f2d5591aecbfcd6 O 1 timer 3600 7
+op 10 84fca518561138ff A 1 add C 7
+op 11 02b791f5cb31468a D 1 unmute O 10
+op 12 a03ce38532f32848 B 1 offer C 10
+op 13 8d6fbb4dbef06e59 D 1 policy write=all 12
+op 14 abcf394193775323 C 1 accept 12 12
+op 15 a98704e975e4f47d E 1 add D 14
+op 16 38ac20df0d102db8 E 1 remove O 15
+op 17 bb62a5038e32c286 O 1 offer C 15
+op 18 ee24cab29399d64b E 1 unmute C 15
+came 14
+is owners=O people=A:admin,C:member,D:member,E:member,O:owner add=admins write=all timer=3600
+stands 1 3 4 5 6 7 8 9 10
+case reference 39
+cap 4
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 49772ac0c7d4402c O 1 add C 0
+op 2 43891d8fa58e4209 O 1 add D 1
+op 3 8ec6d07ce4425458 A 2 leave - 1
+op 4 f660ca0bbe64e5b0 O 1 add A 2
+op 5 5c59827b62c1062f O 1 add E 4
+op 6 6ffd677e96b362c7 D 1 policy write=admins 4
+op 7 88f0ff8783413cd7 E 1 unmute O 4
+op 8 963e8bbf3c75115c O 1 promote A 5
+op 9 c246530610932b5f O 2 offer E 7
+op 10 c7979d72092bd034 O 2 profile name 5
+op 11 cdf107491b31c265 B 1 policy add=all,write=all 5
+op 12 7e81b54799c1f8e2 D 1 policy add=admins,write=admins 8
+op 13 9589ac28e60d3e5e C 1 remove E 8
+op 14 9d9ede8df1c9aba9 E 1 accept 9 9
+op 15 f35ec8434f5ddf91 O 1 policy add=all 8
+op 16 4f21253c9cf630e4 A 1 demote E 7,15
+op 17 a51e6f7ca3eb6961 D 2 leave - 14
+op 18 bbc790a9e520e323 O 2 policy write=all 16
+op 19 bdf1422dce2849a9 A 1 timer 60 16
+came 14
+is owners=O,E people=C:member,E:owner,O:admin add=admins write=all timer=0
+stands 1 2 4
+case reference 40
+cap 4
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 e18181ea1bb6880b O 1 add E 0
+op 2 31f8bb1f70931f7e O 1 add A 1
+op 3 6cf20b2ccd9c91d4 B 1 promote O 2
+op 4 b01f4121c53e18f4 O 1 add D 2
+op 5 b26e80536ee205f8 A 1 remove B 2
+op 6 78285f37d961bf34 A 1 add D 5
+op 7 c55124f820d7d27d O 1 add B 4
+op 8 05877c0d26c44db3 B 1 demote A 7
+op 9 8997461ae26984bd O 1 policy add=all 7
+op 10 e48902e01f42bb7f D 1 profile description 7,1
+op 11 f4102abc97d0c971 O 2 policy write=all 7
+op 12 faa7f92c381c1ba2 A 1 policy add=admins 6
+op 13 07a52ed4ac6338eb O 1 offer D 9,6
+op 14 72d9c5cc86340313 O 2 remove E 9
+op 15 d53e19d515b881f8 A 1 devices 2 12
+op 16 aabcb93222bbaf34 C 1 offer E 3,14
+is owners=O people=A:member,B:member,D:member,O:owner add=all write=all timer=0
+stands 1 2 4 7 9 11 14
+case reference 41
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 49772ac0c7d4402c O 1 add C 0
+op 2 8f37b792fb1ad43a O 2 leave - 1
+op 3 efa92796eba0807d O 1 add B 1
+op 4 76922cfaa878d7c3 B 1 profile name,picture 2
+op 5 b0c0fdb4d7614c63 O 1 add A 3
+op 6 081196fe07ac022b O 1 timer 60 3,5
+op 7 10354f7efafa2a8f O 1 add D 5
+op 8 6375b8a4a696acce C 1 demote O 5
+op 9 1b58bccdcdcef43a A 1 policy add=admins,write=admins 7
+op 10 562a3d67d384e7d9 O 1 promote A 7
+op 11 dabb929941595007 D 1 policy add=all 7
+op 12 3f6d82ac29d49155 D 1 remove B 2,11
+op 13 b3ca652c8734e665 O 1 offer C 10
+op 14 3fca377747fac15e O 1 profile description 12
+op 15 73607a59e27d662b O 1 profile description 12
+op 16 9f4d27ededed71db C 1 accept 13 13
+op 17 a086a85e87638acc O 1 remove B 13
+op 18 2c6a0851ae74781c D 1 devices 2 16
+op 19 db6143cbc3352de6 O 1 profile name 18
+op 20 ed85deb10c08724a A 1 demote C 18
+came 16
+is owners=O,C people=A:admin,B:member,C:owner,D:member,O:admin add=admins write=all timer=0 name=19
+stands 1 3 5 7 10 19
+case reference 42
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 6527f2fad7398fc9 O 1 add E 1
+op 3 15363900394b67a8 O 1 add C 2
+op 4 dac50b04998de187 O 1 add B 3
+op 5 7abd1e3c3751d7b1 A 1 leave - 4
+op 6 e37b4b963f4daa16 O 1 promote A 4
+op 7 0c1099490eed8041 O 2 remove E 6
+op 8 1c4f03b6fb75e82a B 1 mute A 6
+op 9 1d858ca72f591565 O 1 promote B 6
+op 10 a6a391cc799dc8f1 O 1 mute A 6
+op 11 39c9f0b56a435e06 C 1 leave - 7
+op 12 c076a5aef1ce9e83 O 1 policy add=all 9
+op 13 e787ae373c77cc4d O 2 devices 1 7
+op 14 4bd5c22d0e46ed8c A 2 devices 1 11
+op 15 6f34b2f15267f97f B 1 profile name 13
+op 16 ac9f97e32340cad8 C 1 leave - 11
+op 17 c865d6d2c8592971 B 1 add C 12
+op 18 9206f9f38dba32a6 B 1 offer D 14,17
+op 19 d70dae49a4925728 O 2 timer 7200 17,18
+is owners=O people=B:member,O:owner add=admins write=all timer=7200
+stands 1 2 3 4 6 7 19
+case reference 43
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 49772ac0c7d4402c O 1 add C 0
+op 2 8708a369fc9cc56b B 1 timer 3600 1
+op 3 c8c229b12ef4f303 O 2 promote E 1
+op 4 efa92796eba0807d O 1 add B 1
+op 5 1143cd7b9a5396dd D 2 devices 1 3,4
+op 6 93078110d46743c8 O 2 policy add=all 3
+op 7 c9c200c8e81a3814 O 2 timer 3600 4
+op 8 d80b78c191c6e0d8 O 1 add D 4
+op 9 e4019fea841e7585 O 2 policy add=all,write=all 3
+op 10 22749a918d413b38 O 1 add E 8
+op 11 3c98474ed51a9801 D 1 profile name 8
+op 12 db0cedfcd6ba587e D 1 add B 6
+op 13 f94c6decdde926c0 O 1 policy add=admins,write=admins 6
+op 14 21ea94cdcc0c9936 O 1 remove B 10
+op 15 5953759884360d0a D 1 policy add=all,write=all 10
+op 16 bd2aa8cf3475018b O 1 demote E 14
+op 17 e112535bd98914ce D 1 promote E 16
+is owners=O people=C:member,D:member,E:member,O:owner add=admins write=admins timer=3600
+stands 1 3 4 6 7 8 9 10 13 14 16
+case reference 44
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 e18181ea1bb6880b O 1 add E 0
+op 2 31f8bb1f70931f7e O 1 add A 1
+op 3 b01f4121c53e18f4 O 1 add D 2
+op 4 c13fcf41637de5e6 B 1 policy add=admins 2
+op 5 c04ba3a2486dd6eb O 1 policy add=all,write=all 3
+op 6 c55124f820d7d27d O 1 add B 3
+op 7 298e02e628d5cbb7 O 1 promote A 6
+op 8 ed01181db17ee7dc B 1 policy add=all,write=all 5
+op 9 20a364e5e2acbd1c O 1 promote B 7
+op 10 773ba679cf29d84b O 2 offer C 7
+op 11 ab124a1ca493a917 O 2 profile description 7
+op 12 b39d2971935c680d O 2 offer B 7
+op 13 c0f7276a73b9418f D 1 timer 60 7
+op 14 f9c2492e8363c983 D 1 profile description 7,4
+op 15 71c262782b714b81 A 2 remove E 12
+op 16 8b57528c81fc9d38 O 2 promote D 10,4
+op 17 a4295f4dcb173645 O 1 remove B 4,9
+op 18 f86ab00e6d509561 O 1 policy add=all 9
+op 19 76b3229375d57cb0 B 1 policy add=all 16
+op 20 83dd1f328c55bb3b O 2 offer B 18,10
+op 21 a5e4678f151c1965 O 1 promote A 18
+op 22 ec9e3359f06e9f63 O 1 timer 3600 21
+is owners=O people=A:admin,D:admin,O:owner add=all write=all timer=3600 description=11
+stands 1 2 3 5 6 7 9 11 15 16 17 18 21 22
+case reference 45
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 f19a7ff7ffae2cab O 1 add E 1
+op 3 f6e0878ff4bd2be2 D 1 timer 3600 1
+op 4 1baf87db8fd696f4 B 1 offer A 2
+op 5 4dc0703f4902b556 O 1 add B 2
+op 6 861011bd3e536f96 A 2 policy add=all 2
+op 7 9de104ca24f48abf O 1 policy write=all 2
+op 8 b1438f59de21a92b O 1 add A 5
+op 9 bc7616f80a253428 D 2 add A 4
+op 10 6be623b8f63a4647 O 1 promote A 8
+op 11 a4f4fdd44455c706 A 2 offer D 10
+op 12 daf96ffcac3604d7 O 1 promote B 10
+op 13 1abe5c5b5017b3e3 O 2 offer A 12
+op 14 6ce1d6223f5730ad B 1 demote O 12
+op 15 b46e03907c7008c3 A 1 accept 4 4,12
+op 16 9802f0030f4e9520 O 2 add E 14
+op 17 294b34328052b3e4 O 2 demote E 16,11
+came 15
+is owners=O people=A:admin,B:admin,D:member,E:member,O:owner add=admins write=all timer=0
+stands 1 2 5 7 8 10 12 16 17
+case reference 46
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ac2726f7eaea6ff2 O 1 add D 0
+op 2 164efcb4d28fc6d9 A 2 promote D 1
+op 3 496320003093b8b5 O 1 add A 1
+op 4 7118a1d6134517f2 O 1 add C 3
+op 5 8ef0f9dc53f71166 B 1 promote A 2
+op 6 aba5cc1e89478359 A 2 demote E 3
+op 7 d6508cbb7ad16c1b O 1 offer C 2
+op 8 0c4321ef96b72d4a B 1 promote O 4
+op 9 3608f6a9b7a4f3d5 O 1 policy write=admins 4
+op 10 cfe8a96a9573e932 O 1 add E 4
+op 11 f051b407810694e0 O 2 timer 60 4,2
+op 12 8e232c38b1cc35c4 A 1 profile name 10
+op 13 b8eec641c31b454a O 1 profile name 10
+op 14 d815129a88de4eed O 1 promote B 10
+op 15 ec6e09fb327d3280 A 1 policy write=admins 10
+op 16 0a7f6c27a0cf5842 O 2 add A 14
+op 17 d2be9dd32b432cdd O 1 policy add=admins,write=admins 15
+op 18 f29d998b5705bbf6 A 1 remove C 16
+is owners=O people=A:member,B:admin,C:member,D:member,E:member,O:owner add=admins write=admins timer=60 name=13
+stands 1 3 4 9 10 11 13 14 16 17
+case reference 47
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 ad1d3e0dd39a1f34 O 1 add A 0
+op 2 e38ab0ca1cec4eea O 1 add D 1
+op 3 aac2b4e20709d4d5 O 1 add C 2
+op 4 c98352b88f6d9159 O 1 add B 3
+op 5 9050883444553427 O 1 promote A 4
+op 6 11a9f2953b4138f6 O 1 promote B 5
+op 7 d56c0d40d1ab26c8 D 1 leave - 5
+op 8 03732d1f085a9ad3 D 1 policy add=all,write=admins 6
+op 9 328765456803174b C 1 promote B 7
+op 10 5a592d43dc15e7cd O 1 policy add=all 6
+op 11 660cf1a6d0075d2a D 1 promote C 7
+op 12 6ca6157a957d3bfb A 1 add C 6
+op 13 be55184c9f987c7e O 2 add A 6
+op 14 c7da69292daa0789 D 2 add B 6
+op 15 43577e0417959e2a B 1 promote O 10
+op 16 95b90af259450367 C 1 mute B 9,12
+op 17 c031a3d4be038c23 B 1 profile name 10,4
+op 18 8d7b9e6aea6d9aac O 1 profile name,picture 17
+op 19 c6815cbd567b1073 E 1 remove A 16
+op 20 fabd1ded8747cc1f O 2 policy add=all,write=all 16
+is owners=O people=A:admin,B:admin,C:member,O:owner add=all write=all timer=0 name=18 picture=18
+stands 1 2 3 4 5 6 10 12 13 17 18 20
+case reference 48
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 49772ac0c7d4402c O 1 add C 0
+op 2 198f1757bde82745 O 2 devices 1 1
+op 3 efa92796eba0807d O 1 add B 1
+op 4 6e31a60acf06b5be O 2 mute C 2
+op 5 84ba10b37a400201 O 1 add E 3
+op 6 ad9dfada63931936 O 2 policy write=admins 3
+op 7 d1a9e0442771819e O 2 profile description 2
+op 8 e9b438b5861b6355 B 1 demote E 3
+op 9 455e90ff877fce01 O 2 remove C 4
+op 10 e6033adcd14b029a A 1 policy add=admins,write=admins 5
+op 11 f4944e1f7396b482 O 1 add D 5
+op 12 06ac22e985c9beb2 O 2 offer E 9
+op 13 c85b1708c20e60e3 A 2 devices 1 11
+op 14 f1fbfe45eb515b3a O 1 promote B 11
+op 15 2ac35dd673838193 O 2 profile name 14
+op 16 48fd63ab927a15b6 O 1 mute C 14
+op 17 5dcbc7d3c80d625e O 2 policy write=admins 12,5
+op 18 6dbb994456200b0e O 2 unmute E 12
+op 19 7c95948a6d3fcf80 B 1 profile name 9,13
+op 20 bb0c22033fb5c20d C 1 remove O 14
+op 21 0b11b1b8e98e11f3 C 1 promote O 9,20
+is owners=O people=O:owner add=admins write=admins timer=0 name=15 description=7
+stands 1 4 6 7 9 15 17 18
+case reference 49
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 49772ac0c7d4402c O 1 add C 0
+op 2 43891d8fa58e4209 O 1 add D 1
+op 3 959b2912b9fde67b B 1 leave - 2
+op 4 f660ca0bbe64e5b0 O 1 add A 2
+op 5 72af08288aef50f8 D 2 promote E 3
+op 6 97fc6812b6a02e10 O 1 add B 4
+op 7 edcea4ce163567e8 O 1 profile description 3
+op 8 ff0ad4a69629b641 B 1 profile name 4
+op 9 5c0a5a68f06ebe5f O 1 promote B 6
+op 10 cacc4044f33cb04f O 2 policy add=all 6
+op 11 0779acac2e4c7716 O 1 policy add=all 9
+op 12 a6d7710e54466b87 B 1 policy write=all 9
+op 13 eb647297b2fcf4c6 O 1 offer E 11
+op 14 f581575f77037151 D 1 profile name,picture 11
+op 15 5842164c0821741c E 1 accept 13 13
+op 16 c3032c813eba992f O 1 promote B 10,13
+op 17 70d9d016a15724ef O 2 add E 15,10
+op 18 9a7a3ae88700e9b2 B 1 profile description 16
+op 19 b86525777da42df3 D 1 profile description 17,14
+came 15
+is owners=O,E people=A:member,C:member,D:member,E:owner,O:admin add=all write=all timer=0 description=18
+stands 1 2 4 6 9 11 12 17 18
+case reference 50
+op 0 6e1e45cb5cebd4d5 O 1 create - -
+op 1 49772ac0c7d4402c O 1 add C 0
+op 2 a1bd1467a629fc1f O 1 promote C 1
+op 3 ee9d095a2e4fb590 O 1 add E 1
+op 4 170e4db86899923c O 1 add D 3
+op 5 98e3bbc1210cdaa2 O 1 remove C 3
+op 6 daabf88dc1b9f9a8 O 1 unmute E 2
+op 7 6ae4a181d9f48f8c O 1 add A 4
+op 8 b43b56766c1569e9 O 2 mute A 5
+op 9 8d4b3e9995d3e009 O 1 policy add=all 7
+op 10 ee77d3aed93026e4 B 1 policy add=all 5,7
+op 11 15612be67304b444 O 1 promote A 10
+op 12 7feb9ad73d3ecd6b D 2 devices 1 9,11
+op 13 3166161b3c7cf361 O 1 offer E 12
+op 14 7db2614cf9c5030e A 2 add O 13
+is owners=O people=A:admin/muted,D:member,E:member,O:owner add=all write=all timer=0
+stands 1 2 3 4 5 6 7 8 9 11
