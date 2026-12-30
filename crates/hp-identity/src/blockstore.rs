@@ -366,12 +366,12 @@ const CAME_LEN: usize = 8 + 8 + WAY_LEN;
 /// row. The own other devices hear of it once the account is proven ([`say_ways_in`]): before that the
 /// contact is on this device alone, under an id of its own, and anybody can claim to be anybody.
 ///
-/// **The op's id is taken now, by `device`, which is this one.** Whoever was here before a word came before it,
-/// and rule 3 of the door goes by the counter too: with an id from when it's said, four people who came
-/// together and are blocked one after the other would shut the door for 60 days (orch, 8237528574).
+/// **The op's counter is the highest that this device (`device`) knows now.** Rule 3 of the door goes by it:
+/// whoever came here before a word was heard has a lower one. With the counter of when it's said, four people
+/// who came together and are blocked one after the other would shut the door for 60 days (orch, 8237528574).
 pub(crate) fn came_in(tx: &Transaction<'_>, device: Dev, contact: &Acc, way: hp_wire::sync::Way, now_ms: u64) -> Result<()> {
-    let id = syncstore::next_id_in(tx, device)?;
-    let entry = [&now_ms.to_be_bytes()[..], &id.counter.to_be_bytes()[..], &way.encode()?[..]].concat();
+    let heard = syncstore::heard_by_now(tx, device)?;
+    let entry = [&now_ms.to_be_bytes()[..], &heard.to_be_bytes()[..], &way.encode()?[..]].concat();
     let n = tx.execute("UPDATE contact SET came = CAST(coalesce(came, x'') || ?2 AS BLOB) WHERE account_id = ?1", params![&contact[..], entry])?;
     if n == 0 {
         return Err(IdentityError::InvalidInput("came in without a contact"));
@@ -415,8 +415,8 @@ fn ways_of(conn: &Connection, which: &str, arg: Option<&Acc>) -> Result<Vec<(Acc
     rows.into_iter().map(|(a, w)| Ok((arr(&a, "account_id")?, w))).collect()
 }
 
-/// A `Came` of `who` for each entry of `ways`, under the id that was taken when it was noted. One that doesn't
-/// stand is left out: two who claimed this account in the same millisecond by the same way have one `Came`.
+/// A `Came` of `who` for each entry of `ways`, with the counter that was noted with it. One that doesn't stand
+/// is left out: two who claimed this account in the same millisecond by the same way have one `Came`.
 /// It's no error, since that would undo the block that it comes with. How many stand.
 fn make_ways(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, own: &OwnDevices, who: &Acc, ways: &[u8], now_ms: u64) -> Result<usize> {
     let (entries, rest) = ways.as_chunks::<CAME_LEN>();

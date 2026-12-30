@@ -1601,8 +1601,19 @@ pub(crate) fn make_op_in(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut 
     Ok((id, applied))
 }
 
-/// This device's own op under an id that it took before ([`next_id_in`]): applied here, and waiting for the
-/// own other devices if it stands. It need not, unlike one that is made with the newest id ([`make_op_in`]).
+/// The highest counter that this device knows, as the counter of a `Came` (M5c layouts §4): at or above that of
+/// every word heard by now, and below that of every one made by a device that has heard as much. No id is taken: one that nobody hears of
+/// would put this clock ahead of the own other devices', and the next word made on one of those would seem to
+/// have been known here. It's at least 1, as no op has 0.
+pub(crate) fn heard_by_now(tx: &Transaction<'_>, device: Dev) -> Result<u64> {
+    match clock(tx)?.counter() {
+        0 => Ok(next_id_in(tx, device)?.counter),
+        c => Ok(c),
+    }
+}
+
+/// This device's own op under a counter from before ([`heard_by_now`]): applied here, and waiting for the own
+/// other devices if it stands. It need not, unlike one that is made with the newest id ([`make_op_in`]).
 pub(crate) fn put_op_in(tx: &Transaction<'_>, sealer: &ColumnSealer, rng: &mut dyn CryptoRng, own: &OwnDevices, op: &SyncOp, now_ms: u64) -> Result<bool> {
     let key = key_of(op, &own.account).ok_or(IdentityError::InvalidInput("sync op kind"))?;
     let stored = apply_op_in(tx, sealer, rng, None, own, &mut RepairMemory::default(), None, op, now_ms)?.stored;

@@ -589,6 +589,33 @@ fn whoever_was_there_before_a_block_came_before_it() {
     }
 }
 
+/// The same with a crowd that nobody hears of: a hundred claims on one device, and V blocks somebody on the
+/// other one, then one of the crowd. The crowd's device hasn't run ahead of the other by them.
+#[test]
+fn claims_that_nobody_hears_of_move_no_clock() {
+    let mut o = Own::new("bl-crowd", 3_440, 2, 2);
+    let (_, way) = o.shares(0, InviteKeyKind::Public);
+    o.comes(1, 1, Some(way));
+    o.all_hear();
+    for n in 0..100u8 {
+        let own_id = [n + 1; 32];
+        unproven(&o.d[0].store, &o.people[0].account, own_id, T0 + 7 * DAY);
+        o.now += 1;
+        let Dev3 { store, account, .. } = &mut o.d[0];
+        blockstore::came(store, account, &own_id, way, o.now, &mut o.rng).unwrap();
+    }
+    o.blocks(1, 1, true);
+    o.all_hear();
+    o.blocks(0, 0, true);
+    let at = o.now;
+    o.all_hear();
+    for d in &o.d {
+        assert_eq!(blockstore::door(&d.store, o.now).unwrap().opens_at(), Some(at + 2 * HOUR));
+        assert_eq!(keys_of(&d.store, sync_kind::CAME).len(), 101);
+    }
+    assert!(o.same());
+}
+
 /// The honest one among them: came before a block of somebody else, proven after it, and then blocked. Once,
 /// and not twelve times as long. Whoever does come after it gets the twelve.
 #[test]
