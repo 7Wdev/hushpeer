@@ -23,17 +23,19 @@ The spec is the owner's decision. **Rejected by them, and not to come back by a 
 | | What | Spec | Needs | Who (proposal) |
 |---|---|---|---|---|
 | **1** | **The rule and the keys,** pure code: `hp-identity` `door.rs`, `invitekey.rs`; labels, constants, vectors, fuzz targets | 3.1, 3.4, 3.6 | nothing | **Stand-in, done; orch: accepted (8203949912)** |
-| **2** | **Wire and stored state, all in one go:** the word in the link; the word and the marks in the request; how somebody came in `ContactAdded`; `Block` with word, marks and block secret; `LinkShared`, `DoorOpened`, "heard from the future", who waits, `blocked_by`; the link row and the backup. Vectors, round trips, fuzz targets | 3.1 to 3.4, 8 | 1 | a Cloud helper |
-| **3** | **Being told:** the notice within 30 minutes, the unblock at once, the limits at the blocked side | 2 | 2, "held" from train 5 | a Cloud helper |
-| **4** | **The link lets in by itself:** a real key comes in, a dead and a made-up one get the same answer in the same time; mail before the door; who is in uses up no key; the door for public copies with its waiting places, the draw, the 20 | 3.1, 3.4 | 1, 2 | a Cloud helper |
-| **5** | **The list behind the link,** and each device's own secret on Android, iPhone, Mac, Windows, Linux | 3.2 | 2, 4 | a Cloud helper; the Stand-in measures on the phone |
+| **2** | **Wire and stored state, all in one go:** the word in the link; the word and the marks in the request; how somebody came in `ContactAdded`; `Block` with word, marks and block secret; `LinkShared`, `DoorOpened`, "heard from the future", who waits, `blocked_by`; the link row and the backup. Vectors, round trips, fuzz targets | 3.1 to 3.4, 8 | 1 | the Stand-in, begun |
+| **3** | **Being told:** the notice within 30 minutes, the unblock at once, the limits at the blocked side | 2 | 2, "held" from train 5 | the Stand-in |
+| **4** | **The link lets in by itself:** a real key comes in, a dead and a made-up one get the same answer in the same time; mail before the door; who is in uses up no key; the door for public copies with its waiting places, the draw, the 20 | 3.1, 3.4 | 1, 2 | the Stand-in |
+| **5** | **The list behind the link,** and each device's own secret on Android, iPhone, Mac, Windows, Linux | 3.2 | 2, 4 | the Stand-in |
 | **6** | **Where the user is stays hidden until they answer:** the keys wait, "take it there", the first contact (B, then A by two relays) | 4 | train 5's common piece | the first-contact helper and orch's implementor, who are at it |
-| **7** | **Introductions** | 3.3 | 2, 4 | a Cloud helper |
-| **8** | **Before the answer, and the record:** three calls an hour, 30 messages a day, the mark for covered pictures, the record as a file | 3.7 | 4 | a Cloud helper |
-| **9** | **`hp-api` and `hp-cli`** for all of it, and the texts for the UI | 2.6, 3 | grows with 3 to 8 | whoever builds the piece |
+| **7** | **Introductions** | 3.3 | 2, 4 | the Stand-in |
+| **8** | **Before the answer, and the record:** three calls an hour, 30 messages a day, the mark for covered pictures, the record as a file | 3.7 | 4 | the Stand-in |
+| **9** | **`hp-api` and `hp-cli`** for all of it, and the texts for the UI | 2.6, 3 | grows with 3 to 8 | the Stand-in |
 | **10** | **Attacks:** a changed app over 400 days in the simulator, everything of spec §8; the rule and the keys a second time from the text alone | 8 | each piece | orch and the reference; the Stand-in on Windows, on the phone and over a real network |
 
-**The order:** 1 now, 2 next, since all the others wait for it. Then 3, 4 and 8 beside each other, 5 and 7 after 4. 6 goes on as it does. *The screens are a piece of their own, with the UI's owner, once 9 stands.*
+**An owner, 2026-12-30:** the Cloud helper finishes everything that is left of M5a and M5b, and the Stand-in builds M5c (8204687252). Piece 6 stays with those who are at it.
+
+**The order:** 1 is done, 2 now, since all the others wait for it. Then 3, 4 and 8 beside each other, 5 and 7 after 4. 6 goes on as it does. *The screens are a piece of their own, with the UI's owner, once 9 stands.*
 
 **What piece 2 has to know** (orch, 8203462871):
 - **Every store is made anew with it:** no store of a version before opens. People have test accounts by now, so say it in the first line of the commit and of the post.
