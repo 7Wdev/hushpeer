@@ -655,7 +655,7 @@ The mobile renderer passes the surface configuration required by the locked vers
 - **orch's target, the last of 64 within 15 s, is missed,** and no number at once meets it: 2.5 % of the measured announcements take 15.7 s. The test is there and ignored: `the_last_of_64_new_tags_is_found_within_15_s`.
 - **For orch to decide:** that target; whether a full anchor behind a home router is wanted at all (some 8.5 GB a day and 8 400 addresses within 30 s, by a made-up network, `docs/spikes/dht-load.md`).
 - **Tests:** `hp-netsim/tests/announce_time.rs`, seven in `node/announce/tests.rs`. `hp-net` has tokio's `test-util` for its tests now. The announcing of tags has its own line in `tests/places.rs`.
-- **Ran (Linux, release):** `hp-net` 92 passed, 0 failed; `hp-netsim` on one thread 82 / 0; clippy clean on `hp-net`, `hp-netsim` and `hp-node`. *Not run:* the whole of `hp-node`, `crash-points`, debug, Windows.
+- **Ran (Linux, release):** on 15bdcf4f with the lookups side by side, `hp-net` 96 passed, 0 failed; `hp-netsim` 85 / 0, three groups of its files beside each other; clippy clean on `hp-net`, `hp-netsim` and `hp-node`. *Not run:* the whole of `hp-node`, `crash-points`, debug, Windows.
 - **With `HP_NETSIM_DHT=real`** `a_client_that_restarts_three_times_within_the_timeout_gets_its_tags_again` fails in 4 of 6 seeds, without this change too: its control wants three restarts within 30 s, and with the DHT's measured times they take longer.
 - **Not touched:** an announcement that fails waits for the next round, as before. The ports of tags that were announced before a port mapping came are right only from the next round on.
 
