@@ -29,8 +29,8 @@ for n, want in zip(body, (46, 106, 1666, 118, 74, 0, 34, 130, 418, 81, 7981, 137
 is_("a first Devices, with the join key's pair", head(1) + body["Devices, 2"] + 2 * (KEY + SIG), 11145)
 is_("the largest: SetPolicy, 2 000 devices, 8 parents", head(8) + 3 + 8 + 2 + 2000 * 16 + KEY + SIG, 37728)
 # --- the welcome
-person = 32 + 1 + 1 + 8 + 32 + REF + anchors(2) + 1 + 2 * 48
-is_("one member of 2 devices in the state object", person, 337); is_("250 of them", 250 * person, 84250)
+person = 32 + 1 + 1 + 8 + 32 + 1 + REF + anchors(2) + 1 + 2 * 48
+is_("one member of 2 devices in the state object", person, 338); is_("250 of them", 250 * person, 84500)
 is_("an operation in the log object (Add, one, one parent)", 2 + 32 + head(1) + 106, 274)
 is_("one group in the backup", 32 + 32 + 32 + 65 + 8 + 1, 170)
 is_("the door's notice, one fragment", 2 + 24 + 32 + 8 + REF + anchors(3) + TAG, 298)
