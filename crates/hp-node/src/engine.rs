@@ -356,6 +356,19 @@ struct Contact {
     tag_key: Option<SecretBytes<32>>,
     route_tag: Option<[u8; 8]>,
     announced: bool,
+    /// What the internet node needs to reach its devices ([`contact_devices`]): the devices of the manifest
+    /// here, and the address key of the set that stands.
+    devices: Vec<([u8; 16], hp_crypto::Ed25519PublicKey)>,
+    addr_key: Option<SecretBytes<32>>,
+}
+
+/// Which contacts have changed ([`Engine::refresh`]).
+#[derive(Default)]
+struct Changed {
+    /// Any of them, or more than their devices.
+    all: bool,
+    /// These have a new manifest or prekey record, and nothing else about them is new.
+    devices: BTreeSet<[u8; 32]>,
 }
 
 /// M1b §6.7: what decides whether a contact's new set is acted on at once. A contact can send sets
@@ -879,10 +892,6 @@ type DevKey = ([u8; 32], [u8; 16]);
 /// contacts with an address key set and a manifest, one entry per manifest device. Sent with
 /// `SetContacts`, and in `NetConfig::contacts` at start (§15.35).
 fn contact_devices(live: &Live) -> Vec<hp_net::node::ContactDevice> {
-    let latest_aks = |acc: &[u8; 32]| {
-        // step 6a: the current set ranks by (manifest_version, aks_version)
-        account::current_aks(&live.store, acc).ok().flatten()
-    };
     let mut devs = Vec::new();
     let (mut n_ann, mut n_aks, mut n_man) = (0, 0, 0);
     for (acc, c) in &live.contacts {
@@ -890,15 +899,10 @@ fn contact_devices(live: &Live) -> Vec<hp_net::node::ContactDevice> {
             continue;
         }
         n_ann += 1;
-        let aks = latest_aks(acc);
-        let man = account::load_manifest(&live.store, acc);
-        n_aks += usize::from(aks.is_some());
-        n_man += usize::from(matches!(man, Ok(Some(_))));
-        let (Some(aks), Ok(Some((m, _)))) = (aks, man) else { continue };
-        for d in &m.devices {
-            let Ok(vk) = hp_crypto::HybridVerifyingKey::from_bytes(&d.dsk_pub) else { continue };
-            devs.push(hp_net::node::ContactDevice { account: *acc, device_id: d.device_id, a: vk.ed25519(), addr_key: SecretBytes::from_array(*aks.addr_key.expose_secret()) });
-        }
+        n_aks += usize::from(c.addr_key.is_some());
+        n_man += usize::from(!c.devices.is_empty());
+        let Some(addr_key) = &c.addr_key else { continue };
+        devs.extend(c.devices.iter().map(|(d, a)| hp_net::node::ContactDevice { account: *acc, device_id: *d, a: *a, addr_key: SecretBytes::from_array(*addr_key.expose_secret()) }));
     }
     // M5a 6c (orch, for 6b's repair trigger): the own other devices too, from the own manifest
     // with the own address key set, so a link to one of them counts as a link coming up
@@ -1885,23 +1889,45 @@ impl Engine {
     }
 
     fn refresh_contacts(&mut self) {
+        self.refresh(None);
+    }
+
+    /// The same for the contacts `only`, of whom nothing but the manifest and the prekey records is new. All
+    /// of them take long with many contacts, and in a restore's pull each contact changes once: with 401 of
+    /// them that was 109 ms on a PC every time, and a slow phone lost the answers that came meanwhile.
+    ///
+    /// Whether one of them has another tag key than before: then `refresh_extra_tags` is due as well.
+    fn refresh(&mut self, only: Option<&BTreeSet<[u8; 32]>>) -> bool {
         let now = self.now();
-        let Some(live) = self.live.as_mut() else { return };
-        live.push.contacts_changed();
+        let Some(live) = self.live.as_mut() else { return false };
+        if only.is_none() {
+            live.push.contacts_changed();
+        }
         live.follow_claims();
         for (account, proven) in std::mem::take(&mut live.claims_told) {
             let _ = self.ev.send(Event::ClaimSettled { conv: ConvId(conv_of(&account)), proven });
         }
         let rows: Vec<(Vec<u8>, String, i64)> = {
-            let Ok(mut st) = live.store.conn().prepare("SELECT account_id, display_name, provisional FROM contact") else { return };
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+            let Ok(mut st) = live.store.conn().prepare_cached(if only.is_some() { "SELECT account_id, display_name, provisional FROM contact WHERE account_id = ?1" } else { "SELECT account_id, display_name, provisional FROM contact WHERE ?1 IS NULL" }) else { return false };
+            let mut read = |a: Option<&[u8]>| -> Vec<(Vec<u8>, String, i64)> { st.query_map([a], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default() };
+            match only {
+                Some(s) => s.iter().flat_map(|a| read(Some(a))).collect(),
+                None => read(None),
+            }
         };
-        let again = std::mem::take(&mut live.take_back);
+        let again: BTreeSet<[u8; 32]> = match only {
+            Some(s) => s.iter().filter(|a| live.take_back.remove(*a)).copied().collect(),
+            None => std::mem::take(&mut live.take_back),
+        };
+        let (mut other_key, mut other_devices) = (false, false);
         for (acc, name, prov) in rows {
             let Ok(acc) = <[u8; 32]>::try_from(acc.as_slice()) else { continue };
             let set = account::current_aks(&live.store, &acc).ok().flatten();
             let manifest = set.as_ref().map_or(0, |a| a.manifest_version);
-            let tag_key = set.map(|a| SecretBytes::from_array(*a.tag_key.expose_secret()));
+            let tag_key = set.as_ref().map(|a| SecretBytes::from_array(*a.tag_key.expose_secret()));
+            let addr_key = set.map(|a| SecretBytes::from_array(*a.addr_key.expose_secret()));
+            let devices = dialed_devices(&live.store, &acc);
+            other_devices |= live.contacts.get(&acc).is_none_or(|c| c.devices != devices);
             let route_tag: Option<[u8; 8]> = live.store.conn().query_row("SELECT tag FROM contact_route WHERE account_id = ?1", [&acc[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok());
             let announced = live.contacts.get(&acc).is_some_and(|c| c.announced);
             // a set with other tags since the last look, or the first look after a start
@@ -1911,11 +1937,12 @@ impl Engine {
                 let had = live.contacts.get(&acc).and_then(|c| c.tag_key.as_ref());
                 let first = had.is_none();
                 let new = had.is_none_or(|h| !bool::from(subtle::ConstantTimeEq::ct_eq(&h.expose_secret()[..], &k.expose_secret()[..])));
+                other_key |= new;
                 if new || again.contains(&acc) {
                     live.new_set(&acc, k, (first, new, manifest), now, &mut *self.plat.rng);
                 }
             }
-            let c = Contact { name: name.clone(), tag_key, route_tag, announced };
+            let c = Contact { name: name.clone(), tag_key, route_tag, announced, devices, addr_key };
             if prov == 0 && c.tag_key.is_some() && !c.announced {
                 let _ = self.ev.send(Event::ContactAdded { conv: ConvId(conv_of(&acc)), display_name: name });
             }
@@ -1931,20 +1958,27 @@ impl Engine {
             live.poster.look();
         }
         // joiners: the inviter as known from its bundle until its manifest arrives
-        let joins: Vec<Vec<u8>> = {
-            let Ok(mut st) = live.store.conn().prepare("SELECT inviter_account FROM joining WHERE bundle IS NOT NULL") else { return };
+        let joins: Vec<Vec<u8>> = if only.is_some() {
+            Vec::new()
+        } else {
+            let Ok(mut st) = live.store.conn().prepare("SELECT inviter_account FROM joining WHERE bundle IS NOT NULL") else { return false };
             st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect()).unwrap_or_default()
         };
         for acc in joins {
             let Ok(acc) = <[u8; 32]>::try_from(acc.as_slice()) else { continue };
             let route_tag: Option<[u8; 8]> = live.store.conn().query_row("SELECT tag FROM contact_route WHERE account_id = ?1", [&acc[..]], |r| r.get::<_, Vec<u8>>(0)).ok().and_then(|v| v.try_into().ok());
-            let c = live.contacts.entry(acc).or_insert(Contact { name: String::new(), tag_key: None, route_tag: None, announced: false });
+            let c = live.contacts.entry(acc).or_insert(Contact { name: String::new(), tag_key: None, route_tag: None, announced: false, devices: Vec::new(), addr_key: None });
             if c.tag_key.is_none() {
                 c.route_tag = route_tag;
             }
         }
-        live.dev.known = known_devices(&live.store, &live.account.account_id, &live.dev);
-        live.dev.no_manifest = no_manifest(&live.store);
+        match only {
+            None => {
+                live.dev.known = known_devices(&live.store, &live.account.account_id, &live.dev);
+                live.dev.no_manifest = no_manifest(&live.store);
+            }
+            Some(s) => live.follow_devices(s),
+        }
         live.dev.link_devices = crate::forward::link_devices(live.store.conn(), now);
         // M1a §6.9: what sessions brought before their claim was proven, now that it is, and
         // envelopes that found no room to be kept then
@@ -1975,7 +2009,32 @@ impl Engine {
                 live.pending_session(opened, now);
             }
         }
-        self.net_sync();
+        if only.is_none() {
+            self.net_sync();
+        } else if other_devices || other_key {
+            // of all that `net_sync` tells the internet node, a contact's manifest changes this alone
+            if let (Some(n), Some(live)) = (&self.net, self.live.as_ref()) {
+                n.send(hp_net::node::NetCmd::SetContacts(contact_devices(live)));
+            }
+        }
+        #[cfg(debug_assertions)]
+        if let Some(live) = self.live.as_ref().filter(|_| only.is_some()) {
+            live.as_a_full_refresh();
+        }
+        other_key
+    }
+
+    /// The contacts have changed as `c` says, by the identity work of a step.
+    fn refresh_changed(&mut self, c: &Changed) {
+        let tags = if c.all {
+            self.refresh_contacts();
+            true
+        } else {
+            !c.devices.is_empty() && self.refresh(Some(&c.devices))
+        };
+        if tags {
+            self.refresh_extra_tags();
+        }
     }
 
     /// M4: gives the internet node this device's presence material and the contact devices to
@@ -3811,16 +3870,13 @@ impl Engine {
                 n.send(hp_net::node::NetCmd::ContactBound { link, account, device_id });
             }
         }
-        let Some(mut refresh) = self.run_ops(now) else { return };
+        let Some(mut changed) = self.run_ops(now) else { return };
         let Some(live) = self.live.as_mut() else { return };
         // M5a §4.4: the own devices' `SYNC`s heard, the waiting ops, the digests
-        refresh |= live.repair_step(now, &mut *self.plat.rng, &self.ev);
+        changed.all |= live.repair_step(now, &mut *self.plat.rng, &self.ev);
         // M5a §5.3: the contacts seen in this iteration (their presence rings, the served owners)
         live.record_sightings(self.plat.power.snapshot().metered, now, &mut *self.plat.rng);
-        if refresh {
-            self.refresh_contacts();
-            self.refresh_extra_tags();
-        }
+        self.refresh_changed(&changed);
         // M4 §15.15: the devices that the identity work of this step dropped (a manifest, a
         // contact that failed its check, an own other device's op), before anything is built
         if let Some(live) = self.live.as_mut() {
@@ -3839,13 +3895,13 @@ impl Engine {
     }
 
     /// The identity ops of what the last commit stored (M5a §7.7), each in a transaction of its own.
-    /// Whether the contacts changed; `None`: a test stopped the node here.
-    fn run_ops(&mut self, now: u64) -> Option<bool> {
+    /// Which contacts changed; `None`: a test stopped the node here.
+    fn run_ops(&mut self, now: u64) -> Option<Changed> {
         let live = self.live.as_mut()?;
         let ops = std::mem::take(&mut live.ops_after);
         let refused = std::mem::take(&mut live.ops_refused);
         // those that the storage refused came first
-        let mut refresh = !refused.is_empty() && self.replay_identity(Some(&refused));
+        let mut changed = Changed { all: !refused.is_empty() && self.replay_identity(Some(&refused)), devices: BTreeSet::new() };
         for (op, row) in ops {
             // tests only: a stop between the main commit and this op (M5a §7.7)
             let mailbox = matches!(op, IdOp::Mailbox(..));
@@ -3859,14 +3915,23 @@ impl Engine {
             }
             let live = self.live.as_mut()?;
             let due = live.sends_due.len() + live.id_sent.len();
-            refresh |= live.identity_op(op, row, now, &mut *self.plat.rng, &self.ev);
+            let only = match &op {
+                IdOp::Control(peer, ctype::MANIFEST | ctype::PREKEY, ..) if live.only_devices(peer) => Some(*peer),
+                _ => None,
+            };
+            if live.identity_op(op, row, now, &mut *self.plat.rng, &self.ev) {
+                match only.filter(|a| live.only_devices(a)) {
+                    Some(a) => drop(changed.devices.insert(a)),
+                    None => changed.all = true,
+                }
+            }
             // tests only: a stop after the op, before the commit that carries its sends (what a
             // proven claim sends has marks of its own, `identity_due`)
             if (mailbox || live.sends_due.len() + live.id_sent.len() > due) && self.crash_here(if mailbox { 8 } else { 5 }) {
                 return None;
             }
         }
-        Some(refresh)
+        Some(changed)
     }
 
     /// M5a §3.2, R1: the revoking manifest signed off the engine thread: the revocation's one
@@ -5091,6 +5156,12 @@ fn contact_setups(store: &Store, own: &[u8; 32], dev: &mut Device, accounts: &[[
     out
 }
 
+/// The devices of `acc`'s manifest here, for [`Contact::devices`].
+fn dialed_devices(store: &Store, acc: &[u8; 32]) -> Vec<([u8; 16], hp_crypto::Ed25519PublicKey)> {
+    let Ok(Some((m, _))) = account::load_manifest(store, acc) else { return Vec::new() };
+    m.devices.iter().filter_map(|d| Some((d.device_id, hp_crypto::HybridVerifyingKey::from_bytes(&d.dsk_pub).ok()?.ed25519()))).collect()
+}
+
 /// The contacts without a manifest here (`Device::no_manifest`).
 fn no_manifest(store: &Store) -> BTreeSet<[u8; 32]> {
     let rows: Vec<Vec<u8>> = store
@@ -5633,6 +5704,48 @@ impl Live {
         let by_dev: BTreeMap<DevKey, u64> = self.talking().into_iter().map(|(l, k)| (k, l)).collect();
         if let Ok(mut m) = self.bound_share.lock() {
             *m = by_dev;
+        }
+    }
+
+    /// A new manifest or prekey record of `acc` changes what is known of its devices and nothing else: it is
+    /// a final contact with a key set, this device doesn't serve it as a mailbox, and no claim to be it, or by
+    /// it, has just been settled.
+    fn only_devices(&self, acc: &[u8; 32]) -> bool {
+        let quiet = self.claims_told.is_empty() && !self.claims_proven;
+        quiet && *acc != self.account.account_id && !self.dev.unproven().contains_key(acc) && self.contacts.get(acc).is_some_and(|c| c.announced) && !crate::duty::serves(&self.store, acc)
+    }
+
+    /// `dev.known` and `dev.no_manifest` for the contacts `accounts`, by their manifests here.
+    fn follow_devices(&mut self, accounts: &BTreeSet<[u8; 32]>) {
+        for a in accounts {
+            let now = known_from_manifest(&self.store, a);
+            if now.is_empty() {
+                // gone, or known by an invite's bundle: not only its devices are new
+                self.dev.known = known_devices(&self.store, &self.account.account_id, &self.dev);
+                self.dev.no_manifest = no_manifest(&self.store);
+                return;
+            }
+            self.dev.no_manifest.remove(a);
+            let known = &mut self.dev.known;
+            let at = known.iter().position(|k| k.account == *a);
+            known.retain(|k| k.account != *a);
+            // (nothing depends on their order; it stays as after a full look)
+            let at = at.unwrap_or(known.len()).min(known.len());
+            known.splice(at..at, now);
+        }
+    }
+
+    /// Debug builds: [`Engine::refresh`] of some contacts leaves what a look at all of them would.
+    #[cfg(debug_assertions)]
+    fn as_a_full_refresh(&self) {
+        let known = |v: &[Known]| -> BTreeSet<([u8; 32], [u8; 16], u32)> { v.iter().map(|k| (k.account, k.device_id, k.spk_id)).collect() };
+        assert_eq!(known(&self.dev.known), known(&known_devices(&self.store, &self.account.account_id, &self.dev)), "the known devices");
+        assert_eq!(self.dev.no_manifest, no_manifest(&self.store), "the contacts without a manifest");
+        for (a, c) in &self.contacts {
+            let set = account::current_aks(&self.store, a).ok().flatten();
+            let same = |x: &Option<SecretBytes<32>>, y: Option<&[u8; 32]>| x.as_ref().map(|k| k.expose_secret()) == y;
+            assert!(c.devices == dialed_devices(&self.store, a), "a contact's devices");
+            assert!(same(&c.tag_key, set.as_ref().map(|s| s.tag_key.expose_secret())) && same(&c.addr_key, set.as_ref().map(|s| s.addr_key.expose_secret())), "a contact's keys");
         }
     }
 
@@ -10457,7 +10570,7 @@ mod own_delivery_tests {
         assert_eq!(address_of(&store, &acc, &contacts, &own, None, now), Some(hp_crypto::tag(&k, hp_crypto::TagKind::Account, crate::outbound::epoch_of(now))));
         assert_eq!(address_of(&store, &acc, &contacts, &own, Some(acc.device.device_id), now), None, "this device is never addressed");
         let kb = SecretBytes::from_array([7; 32]);
-        contacts.insert(B, Contact { name: "B".into(), tag_key: Some(SecretBytes::from_array([7; 32])), route_tag: None, announced: true });
+        contacts.insert(B, Contact { name: "B".into(), tag_key: Some(SecretBytes::from_array([7; 32])), route_tag: None, announced: true, devices: Vec::new(), addr_key: None });
         assert_eq!(address_of(&store, &acc, &contacts, &B, Some(other), now), Some(crate::outbound::device_tag(&kb, &other, now)));
         assert_eq!(address_of(&store, &acc, &contacts, &[0xC; 32], Some(other), now), None, "an unknown account gets no tag");
         drop(store);

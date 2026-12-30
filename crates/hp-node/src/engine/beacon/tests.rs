@@ -468,6 +468,8 @@ fn a_contact_that_was_not_found_is_read_again_until_it_is() {
     let mut order = strangers(live, 40);
     order.insert(35, mk);
     live.store.conn().execute("DELETE FROM manifest WHERE account_id = ?1", [&mk[..]]).unwrap();
+    p.e.e.refresh_contacts();
+    let live = p.e.live();
     net.lost = live.contact_request(&mk, t).unwrap().keys.iter().map(|k| k.lookup).collect();
     live.beacon.restored(order.iter().copied());
     net.looked.clear();
@@ -631,6 +633,35 @@ fn a_newer_manifest_that_comes_later_in_a_read_replaces_the_first() {
     net.step(M, &mut p.m, t + 5_000);
     assert!(!p.m.live().beacon.reader.busy(&ek) && p.m.live().beacon.again.is_empty());
     assert_eq!(manifest(&mut p.m, &ek).unwrap().version, last);
+}
+
+/// A contact's manifest that comes in a restore's pull has the engine look at that contact alone: what it knows
+/// of another one stays as it was, which a look at all of them would have put right.
+#[test]
+fn a_new_manifest_has_the_engine_look_at_its_contact_alone() {
+    let (mut p, keys, t) = posting("bc-alone", 711);
+    let mut net = Net::default();
+    let mk = p.m.key();
+    net.join(E, &mut p.e, t);
+    net.join(M, &mut p.m, t);
+    p.unlink(7);
+    let t = net.at(&p.clock, t + HOUR);
+    let mut r = restore("bc-alone", &mut p, &keys, t, 712);
+    let other = strangers(r.live(), 1)[0];
+    r.e.refresh_contacts();
+    let live = r.live();
+    assert!(live.dev.no_manifest.contains(&mk.0) && live.contacts[&mk.0].devices.is_empty());
+    let wrong = Some([7; 8]);
+    live.contacts.get_mut(&other).unwrap().route_tag = wrong;
+    net.join(R, &mut r, t);
+    assert_eq!(devices(&manifest(&mut r, &mk.0).expect("its beacon was read")), [mk.1]);
+    let live = r.live();
+    assert_eq!(live.contacts[&mk.0].devices.iter().map(|(d, _)| *d).collect::<Vec<_>>(), [mk.1], "the internet node is told of it");
+    assert_eq!(live.dev.known.iter().filter(|k| k.account == mk.0).map(|k| k.device_id).collect::<Vec<_>>(), [mk.1], "a session with it can be set up");
+    assert!(!live.dev.no_manifest.contains(&mk.0) && live.dev.no_manifest.contains(&other));
+    assert_eq!(live.contacts[&other].route_tag, wrong, "nobody looked at the other one");
+    r.e.refresh_contacts();
+    assert_ne!(r.live().contacts[&other].route_tag, wrong, "control: a look at all of them does");
 }
 
 /// The user writes to a contact right after the restore's read has missed it: it is read at once, and again

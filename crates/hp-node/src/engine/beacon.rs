@@ -680,10 +680,12 @@ impl Live {
     /// with it then. With the others one is set up at the user's next message, as always: a pull
     /// after a restore must not send a setup to every contact at once.
     fn note_reads(&mut self, now: u64, rng: &mut dyn CryptoRng) {
-        for n in std::mem::take(&mut self.beacon.noted) {
-            if let Err(e) = beacon_store::note_read(&mut self.store, &n.account, n.object.as_ref(), now) {
-                trace(format_args!("beacon: a read: {e:?}"));
-            }
+        let noted = std::mem::take(&mut self.beacon.noted);
+        let reads: Vec<_> = noted.iter().map(|n| (n.account, n.object)).collect();
+        if let Err(e) = beacon_store::note_reads(&mut self.store, &reads, now) {
+            trace(format_args!("beacon: {} reads: {e:?}", reads.len()));
+        }
+        for n in noted {
             if n.first {
                 let devices: Vec<[u8; 16]> = known_from_manifest(&self.store, &n.account).iter().map(|k| k.device_id).collect();
                 let (own, device) = (self.account.account_id, self.account.device.device_id);

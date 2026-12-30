@@ -1272,6 +1272,7 @@ R does not have the contacts' manifests or prekey records, and contacts do not k
      - At most 64 reads go on at once, 32 of them without their object yet (*provisional, for orch:* each lookup asks dozens of nodes, and what a home router bears of that wasn't measured).
      - The own beacon is still read to the end before it is published: its number has to be above the highest there.
    - A contact that is not found is also pulled when it writes, and gets the push below.
+   - **Each manifest that arrives costs the same, however many contacts there are** (2026-12-30): the engine looks again at the contact whose manifest or prekey record came, not at all of them. With 1 250 contacts the look at all took 272 ms on a PC, for each of them, and 57 to 85 % of the engine's work during the pull.
      *As built (2026-12-29; orch):* its setup is held (§2.5) although no manifest of it is here, and the beacon is read by case (d) below. Before, it was refused with `UnknownInitiator`: the session layer knew a contact by its devices only.
      - Only for a final contact that is not blocked. Any other unknown name is refused as before, and nobody hears a difference.
      - Nothing in it is proven: any contact can claim to be another one. So a claim takes one of the places of §2.5, with their bounds, and pushes out nothing that is held. Once the manifest is here a false claim fails its check and goes, and the contact's own setup opens when it is sent again, whichever came first.

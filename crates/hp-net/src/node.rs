@@ -2929,9 +2929,9 @@ impl<D: DhtApi> Actor<D> {
     }
 
     fn set_contacts(&mut self, v: Vec<ContactDevice>) {
-        let keys: Vec<([u8; 32], [u8; 16])> = v.iter().map(|d| (d.account, d.device_id)).collect();
+        let keys: std::collections::BTreeSet<([u8; 32], [u8; 16])> = v.iter().map(|d| (d.account, d.device_id)).collect();
         self.peers.retain(|k, _| keys.contains(k));
-        self.links.keep_names(keys);
+        self.links.keep_names(keys.into_iter().collect());
         let mut added = false;
         let mut new = Vec::new();
         for d in v {
