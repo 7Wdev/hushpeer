@@ -1,9 +1,6 @@
 //! A group's operations (docs/spec/M5b-layouts.md §4): the log's bytes. What an operation may do and
 //! whose key it has is `hp-group`'s; here is what the bytes alone show.
 //!
-//! *Not here yet* (orch, issue #1, 8205272847): `CreateLink`, `RevokeLink` and `OpenDoor` (15 to 17),
-//! which belong to M5b-2. The decoder refuses them as unknown kinds.
-//!
 //! *`Debug` prints numbers alone: no id, hash or name.*
 
 use core::fmt;
@@ -34,6 +31,9 @@ pub mod op_kind {
     pub const ACCEPT: u8 = 12;
     pub const DEVICES: u8 = 13;
     pub const ROTATE_SECRET: u8 = 14;
+    pub const CREATE_LINK: u8 = 15;
+    pub const REVOKE_LINK: u8 = 16;
+    pub const OPEN_DOOR: u8 = 17;
 }
 
 /// Who may write, or add.
@@ -272,6 +272,11 @@ pub enum OpBody {
     Devices(Devices),
     /// The hashes of the new secret, and of the new door key if that changes, too.
     RotateSecret { secret_hash: [u8; 32], door_key_hash: Option<[u8; 32]> },
+    /// A link by which others can join (spec §9.1). `approval`: an admin lets each one in.
+    CreateLink { link_id: [u8; 8], approval: bool, max_uses: u16, expiry_min: u32, joins_per_hour: u8 },
+    RevokeLink { link_id: [u8; 8] },
+    /// "Open now": the door of the link's public copies (spec §9.2).
+    OpenDoor { link_id: [u8; 8] },
 }
 
 impl fmt::Debug for OpBody {
@@ -443,6 +448,9 @@ impl OpBody {
             Self::Accept { .. } => ACCEPT,
             Self::Devices(_) => DEVICES,
             Self::RotateSecret { .. } => ROTATE_SECRET,
+            Self::CreateLink { .. } => CREATE_LINK,
+            Self::RevokeLink { .. } => REVOKE_LINK,
+            Self::OpenDoor { .. } => OPEN_DOOR,
         }
     }
 
@@ -547,6 +555,14 @@ impl OpBody {
                 v.extend_from_slice(secret_hash);
                 v.extend_from_slice(&door_key_hash.unwrap_or_default());
             }
+            Self::CreateLink { link_id, approval, max_uses, expiry_min, joins_per_hour } => {
+                v.extend_from_slice(link_id);
+                v.push(u8::from(*approval));
+                v.extend_from_slice(&max_uses.to_be_bytes());
+                v.extend_from_slice(&expiry_min.to_be_bytes());
+                v.push(*joins_per_hour);
+            }
+            Self::RevokeLink { link_id } | Self::OpenDoor { link_id } => v.extend_from_slice(link_id),
         }
         Ok(())
     }
@@ -639,6 +655,9 @@ impl OpBody {
                 let (secret_hash, door) = (*r.array()?, *r.array()?);
                 Self::RotateSecret { secret_hash, door_key_hash: (door != [0; 32]).then_some(door) }
             }
+            CREATE_LINK => Self::CreateLink { link_id: *r.array()?, approval: flag(r)?, max_uses: r.u16()?, expiry_min: r.u32()?, joins_per_hour: r.u8()? },
+            REVOKE_LINK => Self::RevokeLink { link_id: *r.array()? },
+            OPEN_DOOR => Self::OpenDoor { link_id: *r.array()? },
             _ => return Err(oor(Field::GroupOp, at)),
         })
     }
