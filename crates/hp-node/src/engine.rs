@@ -4869,6 +4869,11 @@ fn ids_payload(ids: &[[u8; 8]]) -> Vec<u8> {
     p
 }
 
+/// The devices of the own account's stored manifest.
+fn own_device_ids(store: &Store, own: &[u8; 32]) -> Vec<[u8; 16]> {
+    account::load_manifest(store, own).ok().flatten().map_or_else(Vec::new, |(m, _)| m.devices.iter().map(|d| d.device_id).collect())
+}
+
 /// Whether an own manifest sent straight to this device may be applied (M1a §5.3 still decides
 /// whether it is newer): from a current own device, and still listing this device. A manifest
 /// that drops this device is the account beacon watch's to report (§3.6), never applied here.
@@ -8653,6 +8658,8 @@ impl Live {
                     let queued = queued_bundles(&self.store, &peer);
                     let own_set = |live: &Live| (peer == live.account.account_id).then(|| account::own_aks(&live.store, &live.account).ok()).flatten();
                     let stood = own_set(self);
+                    // M5a §8: the devices that another own device's manifest adds are named to the app
+                    let had = (peer == self.account.account_id).then(|| own_device_ids(&self.store, &peer));
                     // M5a §6.1: an own manifest is another own device's change of the
                     // backup, which that device posts
                     let before = from.filter(|_| peer == self.account.account_id).and_then(|d| Some((d, posting::digests(&self.store, &self.account).ok()?)));
@@ -8663,6 +8670,9 @@ impl Live {
                         None => account::accept_manifest_in(&mut self.store, bytes, Some(&peer), now, done),
                     };
                     refused(crate::duty::refused(&r));
+                    if let (Ok((ManifestDecision::Store { removed }, _)), Some(had)) = (&r, &had) {
+                        self.own_devices_changed(had, removed, ev);
+                    }
                     if let Ok((decision, ev)) = r {
                         // (one that left posts no more: its change is this device's to post)
                         if let (Some((maker, before)), ManifestDecision::Store { .. }, None) = (before, &decision, &leaver) {

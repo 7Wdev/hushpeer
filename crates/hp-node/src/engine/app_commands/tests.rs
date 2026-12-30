@@ -231,3 +231,46 @@ fn tags_that_others_know_get_the_mark_and_only_contacts_tags_are_gone_to() {
     let c = live.address(&me, None, T0 + 86_400_000).expect("its tag of tomorrow");
     assert_eq!(live.contacts_among(vec![c], T0 + 2_000), (vec![c], vec![]));
 }
+
+/// M5a §8: another own device links a third one, and later removes it. This device hears of both by
+/// that device's manifests, and says so to its user, once each: whoever has the account's words or an
+/// unlocked device could add one of their own.
+#[test]
+fn a_device_that_another_own_device_adds_or_removes_is_named_to_the_app() {
+    use hp_identity::keys::DeviceKeys;
+    let mut e = E::new("cmd-added", 71, T0);
+    let (n, r) = (e.n, [0x52; 16]);
+    // N's manifest with `r` in it or gone from it, as it reaches E from N
+    let takes = |e: &mut E, add: bool, at: u64| -> Vec<Event> {
+        let mut rng = TestRng::seeded(at);
+        let live = e.eng.live.as_ref().unwrap();
+        let own = live.account.account_id;
+        let keys = live.account.aik(&live.store, &mut *e.eng.plat.vault, &mut hp_platform::NoAuth).unwrap();
+        let (cur, _) = account::load_manifest(&live.store, &own).unwrap().unwrap();
+        let (mut devices, mut revoked) = (cur.devices.clone(), cur.revoked.clone());
+        devices.retain(|d| d.device_id != r);
+        if add {
+            let mut device = DeviceKeys::generate(&mut rng, &[]);
+            device.device_id = r;
+            devices.push(Account { account_id: own, aik_pub: keys.aik_pub.clone(), device, display_name: String::new() }.device_entry(5));
+        } else {
+            revoked.push(r);
+        }
+        let m = hp_identity::manifest::build_manifest(&keys.aik, devices, revoked, cur.version, at / 1000, &mut rng).unwrap();
+        let mut said = Vec::new();
+        // the second time it is no news
+        for _ in 0..2 {
+            while e.evr.try_recv().is_ok() {}
+            let ev = e.eng.ev.clone();
+            let op = IdOp::Control(own, hp_wire::session::ctype::MANIFEST, zeroize::Zeroizing::new(m.clone()), Some(n));
+            e.eng.live.as_mut().unwrap().identity_op(op, None, at, &mut *e.eng.plat.rng, &ev);
+            said.extend(std::iter::from_fn(|| e.evr.try_recv().ok()).filter(|e| matches!(e, Event::DeviceAdded { .. } | Event::DeviceRevoked { .. })));
+        }
+        said
+    };
+    e.live().store.conn().execute("INSERT INTO own_device (device_id, label) VALUES (?1, 'tablet')", params![&r[..]]).unwrap();
+    assert_eq!(takes(&mut e, true, T0 + 1_000), vec![Event::DeviceAdded { device: DeviceId(r), label: "tablet".into() }]);
+    assert_eq!(e.devices().len(), 3);
+    assert_eq!(takes(&mut e, false, T0 + 2_000), vec![Event::DeviceRevoked { device: DeviceId(r), root_exposed_if_unlocked: true }]);
+    assert_eq!(e.devices().len(), 2);
+}

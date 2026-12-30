@@ -2045,6 +2045,8 @@ Both migrations are additive. A store at migration 7 opens and migrates; a store
 
 **Events:** `LinkProgress { stage, percent }` (stages: connecting, waiting for digits, sending account, storing, history), `LinkDone { device }`, `LinkFailed { reason }`, `LinkAccount { account_name, existing_label, device_count }` (N, above), `DeviceAdded { device, label }`, `DeviceRevoked { device, root_exposed_if_unlocked }`, `LeaveWaiting { devices, messages, told }` (§3.4), `Left`, `HistoryCopied { conversations, complete }`, `AccountChangedElsewhere { added, removed }` (§3.6; both are lists of device ids).
 
+*As built (2026-12-30):* `DeviceAdded` and `DeviceRevoked` come from every own device, not only from the one that did it: the others raise them when they take its manifest. There the label can be empty, until the sync brings it. What the DHT alone shows is `AccountChangedElsewhere`.
+
 **`hp-cli`:** the same commands as JSON lines on stdin (as today), `LinkCode` printed on stdout, and `hp-cli run --join-code <code>` for scripts. Nothing prints the digits, codes or passphrases to stderr. The digits go to stdout only, where the test script reads them over adb.
 
 ---
